@@ -17,6 +17,9 @@ use crate::decode::reader::Reader;
 use crate::error::SerializationError;
 use minicbor::data::Type;
 
+/// Initial `Vec` capacity for an open container, independent of its declared length.
+const INITIAL_CAPACITY_HINT: u64 = 4;
+
 /// One open container.
 pub(crate) struct Frame<T, K> {
     /// Caller-defined container kind, handed back to `finish`.
@@ -36,17 +39,16 @@ pub(crate) struct Frame<T, K> {
 impl<T, K> Frame<T, K> {
     /// A frame for a container whose header has just been read. `declared` is the
     /// element count of a definite container or `None` for an indefinite one.
-    pub fn new(
-        r: &Reader<'_>,
-        kind: K,
-        is_map: bool,
-        declared: Option<u64>,
-        close_break: bool,
-    ) -> Self {
+    pub fn new(kind: K, is_map: bool, declared: Option<u64>, close_break: bool) -> Self {
         let width = if is_map { 2 } else { 1 };
         let remaining = declared.map(|n| n.saturating_mul(width));
-        // Hint only: bounded by the bytes that are still in the input.
-        let capacity = remaining.map_or(0, |n| r.safe_alloc_capacity(n));
+        // A small FIXED hint, never derived from the declared length. Each open
+        // level holds its own `Vec`, so a hint of "up to the bytes left in the input"
+        // (what a flat decoder may use) multiplies by the nesting depth: 16,000
+        // levels that each declare 2^32 - 1 items would reserve 16,000 times the
+        // remaining input. With a constant hint the live allocation is linear in the
+        // items actually read, i.e. in the input length.
+        let capacity = remaining.map_or(0, |n| n.min(INITIAL_CAPACITY_HINT) as usize);
         Frame {
             kind,
             is_map,

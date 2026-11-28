@@ -967,14 +967,14 @@ fn decode_bytes(d: &mut Decoder<'_>) -> Result<Vec<u8>, UplcError> {
     }
 }
 
-/// Cap an initial `Vec::with_capacity` value derived from a CBOR
-/// length header so a forged length can't drive a multi-exabyte
-/// allocation. Mirrors `dugite-serialization`'s `safe_alloc_capacity`.
-fn safe_alloc_capacity(declared: u64, input: &[u8], pos: usize) -> usize {
-    let remaining = input.len().saturating_sub(pos);
-    usize::try_from(declared)
-        .unwrap_or(usize::MAX)
-        .min(remaining)
+/// Initial `Vec::with_capacity` for a container, from a CBOR length header.
+///
+/// A small constant, never the declared length or the bytes left in the input: every
+/// open nesting level holds its own `Vec`, so a hint of "the remaining input" would
+/// multiply by the depth (16,000 levels each declaring 2^32 - 1 items would reserve
+/// 16,000 times the input). Vectors grow as items actually arrive.
+fn safe_alloc_capacity(declared: u64, _input: &[u8], _pos: usize) -> usize {
+    usize::try_from(declared).unwrap_or(usize::MAX).min(4)
 }
 
 // ---------------------------------------------------------------------------

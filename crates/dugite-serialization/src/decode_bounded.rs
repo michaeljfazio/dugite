@@ -222,13 +222,12 @@ fn check_collection_cap(
     Ok(())
 }
 
-/// Clamp the pre-allocated `Vec::with_capacity` value to the
-/// `MAX_METADATA_ENTRIES` ceiling. The caller still drives the decode loop by
-/// the declared length, so we never silently truncate — we just cap the
-/// initial allocation. (The cap is enforced separately by
-/// `check_collection_cap`.)
+/// Initial `Vec::with_capacity` for a container: a small constant, never derived
+/// from the declared length. Every open nesting level holds its own `Vec`, so a
+/// length-derived hint multiplies by the depth. The caller still drives the decode
+/// loop by the declared length; the vector grows as items arrive.
 fn cap_capacity(declared: u64) -> usize {
-    declared.min(MAX_METADATA_ENTRIES) as usize
+    declared.min(4) as usize
 }
 
 /// Decode a `TransactionMetadatum` from a raw byte slice using

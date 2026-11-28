@@ -215,11 +215,11 @@ pub fn read_metadatum(r: &mut Reader<'_>) -> Result<TransactionMetadatum, Serial
             Ok(match r.peek_major()? {
                 Type::Map | Type::MapIndef => {
                     let n = r.read_map_header()?;
-                    Open::Branch(Frame::new(r, MetaKind::Map, true, n, false))
+                    Open::Branch(Frame::new(MetaKind::Map, true, n, false))
                 }
                 Type::Array | Type::ArrayIndef => {
                     let n = r.read_array_header()?;
-                    Open::Branch(Frame::new(r, MetaKind::List, false, n, false))
+                    Open::Branch(Frame::new(MetaKind::List, false, n, false))
                 }
                 Type::U8 | Type::U16 | Type::U32 | Type::U64 => {
                     Open::Leaf(TransactionMetadatum::Int(r.read_uint()? as i128))

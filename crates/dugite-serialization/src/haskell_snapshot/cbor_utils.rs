@@ -411,12 +411,11 @@ pub fn skip_cbor_value(data: &[u8]) -> Result<usize, SerializationError> {
         // This value is the next item of the enclosing container.
         match stack.last_mut() {
             Some(SkipFrame::Definite(n)) => *n -= 1,
-            Some(SkipFrame::Indef { is_map, at_value }) => {
-                if *is_map {
-                    *at_value = !*at_value;
-                }
-            }
-            None => {}
+            Some(SkipFrame::Indef {
+                is_map: true,
+                at_value,
+            }) => *at_value = !*at_value,
+            Some(SkipFrame::Indef { .. }) | None => {}
         }
 
         let major = rest[0] >> 5;

@@ -2937,7 +2937,6 @@ fn open_plutus_data(r: &mut Reader<'_>) -> Result<Open<PlutusData, PdKind>, Seri
                     r.read_tag()?; // consume tag
                     let fields = r.read_array_header()?;
                     Ok(Open::Branch(Frame::new(
-                        r,
                         PdKind::Constr(tag_val - 121),
                         false,
                         fields,
@@ -2949,7 +2948,6 @@ fn open_plutus_data(r: &mut Reader<'_>) -> Result<Open<PlutusData, PdKind>, Seri
                     r.read_tag()?; // consume tag
                     let fields = r.read_array_header()?;
                     Ok(Open::Branch(Frame::new(
-                        r,
                         PdKind::Constr(tag_val - 1280 + 7),
                         false,
                         fields,
@@ -2967,7 +2965,6 @@ fn open_plutus_data(r: &mut Reader<'_>) -> Result<Open<PlutusData, PdKind>, Seri
                     // The record's own break (indefinite form) is consumed after the
                     // fields array completes.
                     Ok(Open::Branch(Frame::new(
-                        r,
                         PdKind::Constr(alt),
                         false,
                         fields,
@@ -2986,11 +2983,11 @@ fn open_plutus_data(r: &mut Reader<'_>) -> Result<Open<PlutusData, PdKind>, Seri
         Type::Map | Type::MapIndef => {
             // Both definite-length and indefinite-length maps are valid PlutusData.
             let n = r.read_map_header()?;
-            Ok(Open::Branch(Frame::new(r, PdKind::Map, true, n, false)))
+            Ok(Open::Branch(Frame::new(PdKind::Map, true, n, false)))
         }
         Type::Array | Type::ArrayIndef => {
             let n = r.read_array_header()?;
-            Ok(Open::Branch(Frame::new(r, PdKind::List, false, n, false)))
+            Ok(Open::Branch(Frame::new(PdKind::List, false, n, false)))
         }
         Type::U8
         | Type::U16
