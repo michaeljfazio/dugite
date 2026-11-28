@@ -63,11 +63,9 @@ fn nested_declared_scripts(variant: usize) -> Vec<u8> {
 
 /// Tx `[body, witness_set{1: [script]}, ..]` for the era's wire shape.
 fn tx(era_id: u16, script: &[u8]) -> Vec<u8> {
-    let mut v = vec![if (4..=6).contains(&era_id) {
-        0x84
-    } else {
-        0x83
-    }];
+    // Shelley .. Conway standalone txs are `[body, witness_set, is_valid, aux]`.
+    let _ = era_id;
+    let mut v = vec![0x84];
     v.extend_from_slice(&[0xa3, 0x00, 0x80, 0x01, 0x80, 0x02, 0x00]);
     v.extend_from_slice(&[0xa1, 0x01, 0x81]);
     v.extend_from_slice(script);
@@ -90,13 +88,20 @@ fn native_script_levels_declaring_huge_lengths_do_not_reserve_per_declared_lengt
         for variant in 0..2 {
             let bytes = tx(era_id, &nested_declared_scripts(variant));
             let input_len = bytes.len();
-            let mut result_is_err = false;
+            let mut error = None;
             let peak = peak_during(|| {
-                result_is_err = decode_transaction(era_id, &bytes).is_err();
+                error = decode_transaction(era_id, &bytes).err();
             });
+            let error = error.unwrap_or_else(|| {
+                panic!("era {era_id} variant {variant}: truncated script must be rejected")
+            });
+            eprintln!("era {era_id} variant {variant}: peak {peak} for {input_len} bytes: {error}");
+            // The decode must have got as far as opening the script levels (each open
+            // level allocates a frame), or the bound below would hold vacuously.
             assert!(
-                result_is_err,
-                "era {era_id} variant {variant}: truncated script must be rejected"
+                peak >= 8 * input_len,
+                "era {era_id} variant {variant}: decode failed before reaching the script \
+                 ({peak} bytes peak): {error}"
             );
             // A generous constant factor for the per-level frame and its Vec; a
             // reservation per declared length would be thousands of times the input.
