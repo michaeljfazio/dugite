@@ -124,20 +124,32 @@ pub fn try_decode_cbor_boundary(data: &[u8]) -> Option<usize> {
     }
 }
 
+/// Maximum CBOR nesting depth the mux boundary walk accepts.
+///
+/// The walk runs over a peer-controlled reassembly buffer of up to the ingress limit
+/// (48 MiB on a BlockFetch channel) and is repeated whenever another chunk arrives.
+/// Without a bound, a buffer of `0x81` bytes would cost a work-stack frame per byte,
+/// 16 to 21 times the buffer, on every walk: an unauthenticated memory and CPU
+/// amplification (finding A-004, security audit 2026-05-19, was the stack-overflow
+/// form of the same input).
+///
+/// The bound is safe because nothing legitimate nests anywhere near it at this layer.
+/// Transactions, blocks and headers cross the mux as tag-24 embedded CBOR *bytes*
+/// (TxSubmission2 `MsgReplyTxs`, ChainSync `MsgRollForward`, BlockFetch `MsgBlock`),
+/// so the mux sees an envelope a few levels deep and never the nesting inside. A
+/// transaction nested 16,000 levels deep (valid in Haskell, which bounds messages by
+/// bytes only: `smallByteLimit` / `largeByteLimit` in
+/// `Ouroboros.Network.Protocol.Limits`) is therefore decoded by the typed decoders,
+/// which have no depth limit, and not by this walk.
+pub const MAX_CBOR_DEPTH: usize = 64;
+
 /// Skip one complete CBOR data item, descending into containers.
 ///
-/// This doesn't allocate or interpret values — it just advances the decoder
-/// past a complete item, which is exactly what we need for boundary detection.
-///
-/// There is no nesting limit: the walk keeps its own heap-allocated stack of
-/// open containers, so the native stack use is constant and the memory use is
-/// bounded by the input length. Finding A-004 (security audit 2026-05-19) was a
-/// native-stack overflow from a deeply nested mux frame; the explicit stack
-/// removes that without rejecting what Haskell accepts. The Haskell mini-protocol
-/// codecs bound a message by bytes only (`smallByteLimit`/`largeByteLimit` in
-/// `Ouroboros.Network.Protocol.Limits`) and never by CBOR depth, and cborg's
-/// decoder has no depth limit, so a depth cap here would stall a peer's valid
-/// `MsgReplyTxs` or `MsgRollForward` carrying a deeply nested transaction.
+/// This doesn't allocate or interpret values: it just advances the decoder past a
+/// complete item, which is exactly what we need for boundary detection. The walk
+/// keeps an explicit stack of open containers, so the native stack use is constant,
+/// and rejects nesting beyond [`MAX_CBOR_DEPTH`] with an error (which the mux treats
+/// as "no complete message yet", and the ingress limit then ends the connection).
 pub fn skip_cbor_value(dec: &mut Decoder<'_>) -> Result<(), minicbor::decode::Error> {
     use minicbor::data::Type;
 
@@ -164,6 +176,12 @@ pub fn skip_cbor_value(dec: &mut Decoder<'_>) -> Result<(), minicbor::decode::Er
             return Ok(());
         }
         started = true;
+        // The value about to be read sits at depth `stack.len()`.
+        if stack.len() > MAX_CBOR_DEPTH {
+            return Err(minicbor::decode::Error::message(
+                "CBOR nesting depth exceeded maximum (A-004)",
+            ));
+        }
         // This value is the next item of the enclosing container.
         if let Some(Open(Some(n))) = stack.last_mut() {
             *n -= 1;
@@ -317,14 +335,11 @@ mod tests {
         assert!(decode_point(&mut dec).is_err());
     }
 
-    // ── A-004: CBOR nesting must never overflow the stack ─────────────────────
+    // ── A-004: the mux walk is iterative AND depth-bounded ────────────────────
     //
-    // The recursion guard of audit finding A-004 used to be a depth cap of 64,
-    // which stalled the mux on valid messages Haskell accepts (a transaction's
-    // metadata may be thousands of levels deep; only its byte size is bounded).
-    // The stack safety now comes from the explicit work stack. Every test below
-    // runs on a 2 MiB thread, the size of a test or tokio-worker stack, and
-    // goes far past the depth at which the recursive walk overflowed it.
+    // The walk keeps one work-stack frame per open level, so without a bound a
+    // peer-controlled buffer of `0x81` bytes costs a multiple of its own size on every
+    // walk. Every test runs on a 2 MiB thread.
 
     /// Run `f` on a thread with a 2 MiB stack.
     fn on_small_stack<F: FnOnce() + Send + 'static>(f: F) {
@@ -345,65 +360,76 @@ mod tests {
     }
 
     #[test]
-    fn cbor_depth_has_no_limit_and_is_stack_safe() {
+    fn cbor_depth_at_limit_succeeds() {
+        let buf = build_nested_array(MAX_CBOR_DEPTH);
+        let mut dec = Decoder::new(&buf);
+        assert!(skip_cbor_value(&mut dec).is_ok());
+        assert_eq!(dec.position(), buf.len());
+    }
+
+    #[test]
+    fn cbor_depth_one_over_limit_fails() {
+        let buf = build_nested_array(MAX_CBOR_DEPTH + 1);
+        let mut dec = Decoder::new(&buf);
+        assert!(skip_cbor_value(&mut dec).is_err());
+        assert_eq!(try_decode_cbor_boundary(&buf), None);
+    }
+
+    #[test]
+    fn cbor_depth_lattice() {
+        for depth in 0..=(MAX_CBOR_DEPTH * 4) {
+            let buf = build_nested_array(depth);
+            let mut dec = Decoder::new(&buf);
+            assert_eq!(
+                skip_cbor_value(&mut dec).is_ok(),
+                depth <= MAX_CBOR_DEPTH,
+                "depth {depth}"
+            );
+        }
+    }
+
+    #[test]
+    fn cbor_depth_tag_and_map_nesting_is_bounded() {
+        let mut tags: Vec<u8> = std::iter::repeat_n(0xC0u8, MAX_CBOR_DEPTH + 1).collect();
+        tags.push(0x00);
+        assert!(skip_cbor_value(&mut Decoder::new(&tags)).is_err());
+        let mut maps = Vec::new();
+        for _ in 0..(MAX_CBOR_DEPTH + 2) {
+            maps.extend_from_slice(&[0xa1, 0x00]); // map(1) { 0 => ...
+        }
+        maps.push(0x00);
+        assert!(skip_cbor_value(&mut Decoder::new(&maps)).is_err());
+        let mut indef: Vec<u8> = std::iter::repeat_n(0x9fu8, MAX_CBOR_DEPTH + 2).collect();
+        indef.extend(std::iter::repeat_n(0xffu8, MAX_CBOR_DEPTH + 2));
+        assert!(skip_cbor_value(&mut Decoder::new(&indef)).is_err());
+    }
+
+    #[test]
+    fn cbor_depth_pathological_inputs_do_not_overflow_the_stack() {
         on_small_stack(|| {
-            for depth in [0usize, 63, 64, 65, 1024, 16_057, 100_000, 1_000_000] {
-                let buf = build_nested_array(depth);
-                let mut dec = Decoder::new(&buf);
-                assert!(skip_cbor_value(&mut dec).is_ok(), "depth {depth}");
-                assert_eq!(dec.position(), buf.len(), "depth {depth}");
-                assert_eq!(try_decode_cbor_boundary(&buf), Some(buf.len()));
+            for byte in [0x81u8, 0xC0, 0x9f, 0xa1] {
+                let buf = vec![byte; 1_000_000];
+                assert_eq!(try_decode_cbor_boundary(&buf), None);
             }
         });
     }
 
+    /// A buffer at the BlockFetch ingress limit (48 MiB) of nested-array headers must
+    /// be refused after a bounded amount of work and memory, not walked into a work
+    /// stack as large as the buffer. Measured with a counting allocator in
+    /// `tests/mux_walk_allocation.rs`; here the time bound is asserted.
     #[test]
-    fn cbor_depth_truncated_deep_value_is_incomplete_not_a_panic() {
-        on_small_stack(|| {
-            let mut buf = build_nested_array(100_000);
-            buf.pop(); // drop the leaf: the message is not complete yet
+    fn cbor_boundary_walk_of_48_mib_of_headers_fails_fast() {
+        for byte in [0x81u8, 0xC0] {
+            let buf = vec![byte; 48 * 1024 * 1024];
+            let start = std::time::Instant::now();
             assert_eq!(try_decode_cbor_boundary(&buf), None);
-        });
-    }
-
-    #[test]
-    fn cbor_depth_tag_nesting_is_stack_safe() {
-        on_small_stack(|| {
-            let mut buf: Vec<u8> = std::iter::repeat_n(0xC0u8, 100_000).collect();
-            buf.push(0x00); // leaf integer
-            let mut dec = Decoder::new(&buf);
-            assert!(skip_cbor_value(&mut dec).is_ok());
-            assert_eq!(dec.position(), buf.len());
-        });
-    }
-
-    #[test]
-    fn cbor_depth_map_nesting_is_stack_safe() {
-        on_small_stack(|| {
-            // map(1){ 0 => map(1){ 0 => ... } }
-            let mut buf = Vec::new();
-            for _ in 0..100_000 {
-                buf.push(0xa1); // map(1)
-                buf.push(0x00); // key: integer 0
-            }
-            buf.push(0x00); // leaf value at deepest level
-            let mut dec = Decoder::new(&buf);
-            assert!(skip_cbor_value(&mut dec).is_ok());
-            assert_eq!(dec.position(), buf.len());
-        });
-    }
-
-    #[test]
-    fn cbor_depth_indefinite_nesting_is_stack_safe() {
-        on_small_stack(|| {
-            // 0x9f ... 0xff nested 100k deep.
-            let depth = 100_000;
-            let mut buf: Vec<u8> = std::iter::repeat_n(0x9fu8, depth).collect();
-            buf.extend(std::iter::repeat_n(0xffu8, depth));
-            let mut dec = Decoder::new(&buf);
-            assert!(skip_cbor_value(&mut dec).is_ok());
-            assert_eq!(dec.position(), buf.len());
-        });
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(2),
+                "walk took {:?}",
+                start.elapsed()
+            );
+        }
     }
 
     #[test]

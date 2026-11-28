@@ -425,7 +425,8 @@ impl Data {
     ///
     ///  - No depth limit; the stack grows on demand.
     ///  - Definite-length byte / bignum chunks ≤ 64 bytes.
-    ///  - `Vec::with_capacity` clamped to `min(declared, remaining_bytes)`.
+    ///  - Initial `Vec` capacity is a small constant, never derived from a declared
+    ///    length (one `Vec` per open level would multiply by the depth).
     ///  - Trailing bytes after the outer value cause a `CborDecode` error.
     pub fn from_cbor(bytes: &[u8]) -> Result<Self, UplcError> {
         let mut d = Decoder::new(bytes);

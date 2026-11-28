@@ -10,7 +10,7 @@
 //! The hardened decoder (`decode_bounded::decode_metadatum_bounded`) caps:
 //! - declared length against `MAX_METADATA_ENTRIES`
 //! - declared length against remaining input bytes (physical realisability)
-//! - recursion depth against `MAX_METADATA_DEPTH`
+//! - no depth limit (Haskell has none); each level runs on a growable stack
 //! - field bytes against `MAX_METADATA_FIELD_BYTES`
 //! - rejects indefinite-length arrays/maps/strings
 //!

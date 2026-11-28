@@ -1,15 +1,17 @@
-//! Fuzz target for `skip_cbor_value` depth-limited recursion (D10/D15, audit #544).
+//! Fuzz target for `skip_cbor_value` (snapshot utils): stack safety at any depth (D10/D15,
+//! audit #544).
 //!
-//! Background: `skip_cbor_value` in `haskell_snapshot/cbor_utils.rs` is recursive.
-//! An adversarial snapshot with deeply-nested indefinite-length arrays (e.g. 1000
-//! nested `0x9f ... 0xff`) would exhaust the stack via unbounded recursion.
-//!
-//! The D10 fix introduces `CBOR_SKIP_MAX_DEPTH = 64` and threads a depth counter
-//! through `skip_cbor_value_depth`.  This fuzz target verifies:
+//! Background: `skip_cbor_value` in `haskell_snapshot/cbor_utils.rs` used to be recursive
+//! with a depth cap (64, then 1024). An adversarial snapshot with deeply-nested
+//! indefinite-length arrays would exhaust the stack without the cap. The cap rejected
+//! chain data Haskell accepts (a valid transaction's metadata nests about 16,000
+//! levels; Haskell's decoders have no depth limit), so the walk now keeps an explicit
+//! heap stack and has NO depth limit. This fuzz target verifies:
 //!
 //!   1. No panic on any input — the function must always return Ok or Err.
-//!   2. Deeply-nested structures (depth > 64) return Err, not SIGABRT.
-//!   3. Shallow structures (depth ≤ 64) are handled correctly.
+//!   2. A successful skip never claims more bytes than the input holds.
+//!   3. Deep structures (20,000 levels, far past the old caps) are skipped without
+//!      overflowing the stack, and the skipped span equals the whole input.
 //!   4. D15 fix: indefinite-length byte/text strings (0x5f, 0x7f prefix) are
 //!      handled without panicking or returning a spurious error.
 //!
@@ -23,26 +25,25 @@ use dugite_serialization::haskell_snapshot::cbor_utils::skip_cbor_value;
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
-    // The only invariant: must not panic.
-    // Returns Ok(consumed) or Err — both are acceptable.
-    let _ = skip_cbor_value(data);
+    // Must not panic; a successful skip stays inside the input.
+    if let Ok(consumed) = skip_cbor_value(data) {
+        assert!(consumed <= data.len(), "skip claimed {consumed} of {} bytes", data.len());
+    }
 
-    // Also verify a hand-crafted deeply-nested indefinite array returns Err.
-    //
-    // CBOR_SKIP_MAX_DEPTH = 1024 (raised from 64 in #673), checked as
-    // `depth > CBOR_SKIP_MAX_DEPTH`. The outer call uses depth=0 so up to
-    // depth=1024 (1025 nesting levels) is permitted; the 1026th nesting level
-    // (depth=1025) is rejected. We test significantly past that bound to be
-    // robust against future tweaks to the constant.
+    // A hand-crafted deeply-nested indefinite array is skipped in full: there is no
+    // depth limit, and the walk is iterative so the stack does not overflow.
     if !data.is_empty() && data[0] == 0x01 {
-        let levels = 1100usize;
+        let levels = 20_000usize;
         let mut nested = vec![0x9fu8; levels];
         nested.extend(vec![0xffu8; levels]);
         let result = skip_cbor_value(&nested);
-        assert!(
-            result.is_err(),
-            "{levels}-nested indefinite arrays must return Err, not panic"
+        assert_eq!(
+            result.ok(),
+            Some(nested.len()),
+            "{levels}-nested indefinite arrays must be skipped whole"
         );
+        // Truncated by one break: an error, never a panic.
+        assert!(skip_cbor_value(&nested[..nested.len() - 1]).is_err());
     }
 
     // Verify D15: indefinite-length byte string is handled (0x5f ... chunks ... 0xff)

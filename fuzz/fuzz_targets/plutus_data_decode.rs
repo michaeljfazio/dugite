@@ -11,7 +11,7 @@
 //! controlled bytes is `read_plutus_data` in `dugite-serialization`'s era
 //! decoders (era_alonzo / era_babbage / era_conway), reached via
 //! `decode_transaction` and `decode_block`. That path has an explicit
-//! `MAX_PLUTUS_DATA_DEPTH = 1024` recursion cap.
+//! iterative decoder (`decode/tree.rs`) with no depth limit, as in Haskell.
 //!
 //! # Why upstream `uplc::plutus_data` is no longer called here
 //!
@@ -32,7 +32,7 @@
 //!
 //! Because dugite never invokes `uplc::plutus_data` on attacker-controlled
 //! bytes in production — it always goes through dugite's own CBOR-level
-//! decoders first, which now have a 1024-level recursion cap — the upstream
+//! decoders first, which are iterative and so cannot overflow the stack — the upstream
 //! call here was a fuzz-harness-only liability. It is removed. The target
 //! retains full coverage of the production PlutusData decode path via
 //! `decode_block` and the per-era `decode_transaction` calls below.
