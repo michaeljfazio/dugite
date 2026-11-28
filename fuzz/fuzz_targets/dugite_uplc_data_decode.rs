@@ -3,9 +3,9 @@
 //! `dugite_uplc::Data::from_cbor` is the production decoder used by
 //! phase-2 script validation to materialise datums, redeemers, and inline
 //! UTxO datums. Defensive invariants the decoder documents:
-//!   - depth cap (`DATA_MAX_DEPTH`)
+//!   - no depth limit (Haskell has none); the stack grows on demand
 //!   - 64-byte chunk cap on definite-length byte / bignum chunks
-//!   - clamped `Vec::with_capacity`
+//!   - constant initial `Vec` capacity, never derived from a declared length
 //!   - rejection of trailing bytes
 //!
 //! Any panic, OOM, or successful decode that fails to re-encode round-trip

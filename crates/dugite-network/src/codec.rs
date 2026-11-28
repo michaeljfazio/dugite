@@ -124,133 +124,138 @@ pub fn try_decode_cbor_boundary(data: &[u8]) -> Option<usize> {
     }
 }
 
-/// Maximum CBOR nesting depth allowed by `skip_cbor_value`.
+/// Maximum CBOR nesting depth the mux boundary walk accepts.
 ///
-/// A peer can craft `array(1)[array(1)[...]]` nested D levels deep. Rust's
-/// default stack is 8 MB; each recursive frame is ~64-128 bytes, giving
-/// ~65,000-131,000 safe levels. We cap at 64 which is far above any real
-/// Cardano CBOR (blocks, txs, datums) while providing a large safety margin
-/// before stack overflow. Haskell's CBOR decoder (cborg) avoids recursion by
-/// using heap-allocated continuations; we replicate the same safety guarantee
-/// by enforcing an explicit depth limit.
+/// The walk runs over a peer-controlled reassembly buffer of up to the ingress limit
+/// (48 MiB on a BlockFetch channel) and is repeated whenever another chunk arrives.
+/// Without a bound, a buffer of `0x81` bytes would cost a work-stack frame per byte,
+/// 16 to 21 times the buffer, on every walk: an unauthenticated memory and CPU
+/// amplification (finding A-004, security audit 2026-05-19, was the stack-overflow
+/// form of the same input).
 ///
-/// Finding A-004 (security audit 2026-05-19): a single malformed mux frame
-/// containing deeply-nested CBOR would have caused an unbounded stack
-/// recursion → SIGABRT (remote process crash, unauthenticated).
+/// The bound is safe because nothing legitimate nests anywhere near it at this layer.
+/// Transactions, blocks and headers cross the mux as tag-24 embedded CBOR *bytes*
+/// (TxSubmission2 `MsgReplyTxs`, ChainSync `MsgRollForward`, BlockFetch `MsgBlock`),
+/// so the mux sees an envelope a few levels deep and never the nesting inside. A
+/// transaction nested 16,000 levels deep (valid in Haskell, which bounds messages by
+/// bytes only: `smallByteLimit` / `largeByteLimit` in
+/// `Ouroboros.Network.Protocol.Limits`) is therefore decoded by the typed decoders,
+/// which have no depth limit, and not by this walk.
 pub const MAX_CBOR_DEPTH: usize = 64;
 
-/// Skip one complete CBOR data item, recursively descending into containers.
+/// Skip one complete CBOR data item, descending into containers.
 ///
-/// This doesn't allocate or interpret values — it just advances the decoder
-/// past a complete item, which is exactly what we need for boundary detection.
-///
-/// Returns `Err` if the nesting depth exceeds [`MAX_CBOR_DEPTH`] (A-004).
+/// This doesn't allocate or interpret values: it just advances the decoder past a
+/// complete item, which is exactly what we need for boundary detection. The walk
+/// keeps an explicit stack of open containers, so the native stack use is constant,
+/// and rejects nesting beyond [`MAX_CBOR_DEPTH`] with an error (which the mux treats
+/// as "no complete message yet", and the ingress limit then ends the connection).
 pub fn skip_cbor_value(dec: &mut Decoder<'_>) -> Result<(), minicbor::decode::Error> {
-    skip_cbor_value_depth(dec, 0)
-}
-
-fn skip_cbor_value_depth(
-    dec: &mut Decoder<'_>,
-    depth: usize,
-) -> Result<(), minicbor::decode::Error> {
-    if depth > MAX_CBOR_DEPTH {
-        return Err(minicbor::decode::Error::message(
-            "CBOR nesting depth exceeded maximum (A-004)",
-        ));
-    }
     use minicbor::data::Type;
-    match dec.datatype()? {
-        // Unsigned integers
-        Type::U8 | Type::U16 | Type::U32 | Type::U64 => {
-            dec.u64()?;
-        }
-        // Signed integers
-        Type::I8 | Type::I16 | Type::I32 | Type::I64 => {
-            dec.i64()?;
-        }
-        Type::Bool => {
-            dec.bool()?;
-        }
-        Type::Null => {
-            dec.null()?;
-        }
-        // Byte strings (definite and indefinite length)
-        Type::Bytes | Type::BytesIndef => {
-            dec.bytes()?;
-        }
-        // Text strings (definite and indefinite length)
-        Type::String | Type::StringIndef => {
-            dec.str()?;
-        }
-        // CBOR tags: skip the tag then recursively skip the tagged value
-        Type::Tag => {
-            dec.tag()?;
-            skip_cbor_value_depth(dec, depth + 1)?;
-        }
-        // Definite-length arrays
-        Type::Array => {
-            let len = dec.array()?.expect("definite array");
-            for _ in 0..len {
-                skip_cbor_value_depth(dec, depth + 1)?;
-            }
-        }
-        // Indefinite-length arrays: read until Break marker
-        Type::ArrayIndef => {
-            dec.array()?; // consume the indefinite-length header
-            loop {
-                if dec.datatype()? == Type::Break {
-                    dec.skip()?;
-                    break;
+
+    /// An open container: remaining item count, or `None` for indefinite.
+    struct Open(Option<u64>);
+
+    let mut stack: Vec<Open> = Vec::new();
+    let mut started = false;
+    loop {
+        // Close every container that is complete at this position.
+        loop {
+            match stack.last() {
+                Some(Open(Some(0))) => {
+                    stack.pop();
                 }
-                skip_cbor_value_depth(dec, depth + 1)?;
-            }
-        }
-        // Definite-length maps
-        Type::Map => {
-            let len = dec.map()?.expect("definite map");
-            for _ in 0..len {
-                skip_cbor_value_depth(dec, depth + 1)?; // key
-                skip_cbor_value_depth(dec, depth + 1)?; // value
-            }
-        }
-        // Indefinite-length maps: read until Break marker
-        Type::MapIndef => {
-            dec.map()?; // consume the indefinite-length header
-            loop {
-                if dec.datatype()? == Type::Break {
+                Some(Open(None)) if dec.datatype()? == Type::Break => {
                     dec.skip()?;
-                    break;
+                    stack.pop();
                 }
-                skip_cbor_value_depth(dec, depth + 1)?; // key
-                skip_cbor_value_depth(dec, depth + 1)?; // value
+                _ => break,
             }
         }
-        // Simple values (other than bool/null/undefined)
-        Type::Simple => {
-            dec.simple()?;
+        if started && stack.is_empty() {
+            return Ok(());
         }
-        // Floating point numbers (minicbor 0.25: F16, F32, F64)
-        Type::F16 | Type::F32 | Type::F64 => {
-            dec.f64()?;
+        started = true;
+        // The value about to be read sits at depth `stack.len()`.
+        if stack.len() > MAX_CBOR_DEPTH {
+            return Err(minicbor::decode::Error::message(
+                "CBOR nesting depth exceeded maximum (A-004)",
+            ));
         }
-        // Large integers that span multiple CBOR bytes
-        Type::Int => {
-            dec.i64()?;
+        // This value is the next item of the enclosing container.
+        if let Some(Open(Some(n))) = stack.last_mut() {
+            *n -= 1;
         }
-        Type::Undefined => {
-            dec.undefined()?;
-        }
-        // Break is handled within indefinite containers above
-        Type::Break => {
-            dec.skip()?;
-        }
-        t => {
-            return Err(minicbor::decode::Error::message(format!(
-                "unsupported CBOR type: {t:?}"
-            )));
+        match dec.datatype()? {
+            // Unsigned integers
+            Type::U8 | Type::U16 | Type::U32 | Type::U64 => {
+                dec.u64()?;
+            }
+            // Signed integers
+            Type::I8 | Type::I16 | Type::I32 | Type::I64 => {
+                dec.i64()?;
+            }
+            Type::Bool => {
+                dec.bool()?;
+            }
+            Type::Null => {
+                dec.null()?;
+            }
+            // Byte strings (definite and indefinite length)
+            Type::Bytes | Type::BytesIndef => {
+                dec.bytes()?;
+            }
+            // Text strings (definite and indefinite length)
+            Type::String | Type::StringIndef => {
+                dec.str()?;
+            }
+            // CBOR tags: skip the tag, then exactly one tagged value
+            Type::Tag => {
+                dec.tag()?;
+                stack.push(Open(Some(1)));
+            }
+            Type::Array => {
+                let len = dec.array()?.expect("definite array");
+                stack.push(Open(Some(len)));
+            }
+            Type::ArrayIndef => {
+                dec.array()?; // consume the indefinite-length header
+                stack.push(Open(None));
+            }
+            Type::Map => {
+                let len = dec.map()?.expect("definite map");
+                stack.push(Open(Some(len.saturating_mul(2))));
+            }
+            Type::MapIndef => {
+                dec.map()?; // consume the indefinite-length header
+                stack.push(Open(None));
+            }
+            // Simple values (other than bool/null/undefined)
+            Type::Simple => {
+                dec.simple()?;
+            }
+            // Floating point numbers (minicbor 0.25: F16, F32, F64)
+            Type::F16 | Type::F32 | Type::F64 => {
+                dec.f64()?;
+            }
+            // Large integers that span multiple CBOR bytes
+            Type::Int => {
+                dec.i64()?;
+            }
+            Type::Undefined => {
+                dec.undefined()?;
+            }
+            // A break outside an indefinite container is consumed, as before.
+            Type::Break => {
+                dec.skip()?;
+            }
+            t => {
+                return Err(minicbor::decode::Error::message(format!(
+                    "unsupported CBOR type: {t:?}"
+                )));
+            }
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -330,7 +335,21 @@ mod tests {
         assert!(decode_point(&mut dec).is_err());
     }
 
-    // ── A-004: CBOR depth limit (security audit 2026-05-19) ──────────────────
+    // ── A-004: the mux walk is iterative AND depth-bounded ────────────────────
+    //
+    // The walk keeps one work-stack frame per open level, so without a bound a
+    // peer-controlled buffer of `0x81` bytes costs a multiple of its own size on every
+    // walk. Every test runs on a 2 MiB thread.
+
+    /// Run `f` on a thread with a 2 MiB stack.
+    fn on_small_stack<F: FnOnce() + Send + 'static>(f: F) {
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(f)
+            .expect("spawn")
+            .join()
+            .expect("the walk must not overflow the stack or panic");
+    }
 
     /// Build a deeply-nested definite-length CBOR array: array(1)[array(1)[...]] to depth D.
     fn build_nested_array(depth: usize) -> Vec<u8> {
@@ -342,83 +361,82 @@ mod tests {
 
     #[test]
     fn cbor_depth_at_limit_succeeds() {
-        // Nesting exactly at MAX_CBOR_DEPTH should succeed.
         let buf = build_nested_array(MAX_CBOR_DEPTH);
         let mut dec = Decoder::new(&buf);
-        assert!(
-            skip_cbor_value(&mut dec).is_ok(),
-            "depth == MAX_CBOR_DEPTH should succeed"
-        );
+        assert!(skip_cbor_value(&mut dec).is_ok());
+        assert_eq!(dec.position(), buf.len());
     }
 
     #[test]
     fn cbor_depth_one_over_limit_fails() {
-        // Nesting one level beyond MAX_CBOR_DEPTH must be rejected.
         let buf = build_nested_array(MAX_CBOR_DEPTH + 1);
         let mut dec = Decoder::new(&buf);
-        let result = skip_cbor_value(&mut dec);
-        assert!(
-            result.is_err(),
-            "depth > MAX_CBOR_DEPTH must return Err; got Ok"
-        );
+        assert!(skip_cbor_value(&mut dec).is_err());
+        assert_eq!(try_decode_cbor_boundary(&buf), None);
     }
 
     #[test]
-    fn cbor_depth_deeply_nested_does_not_panic() {
-        // 10× over the limit — must return Err, never panic (no stack overflow).
-        let buf = build_nested_array(MAX_CBOR_DEPTH * 10);
-        let mut dec = Decoder::new(&buf);
-        // Either Ok (impossible at this depth) or Err is fine; panic is not.
-        let _ = skip_cbor_value(&mut dec);
-    }
-
-    #[test]
-    fn cbor_depth_tag_nesting_rejected() {
-        // CBOR tags also count as nesting. Build tag(tag(tag(...(0)...))) past the limit.
-        // CBOR tag: 0xC0 (tag 0), followed by value. Nest MAX_CBOR_DEPTH + 1 times.
-        let mut buf: Vec<u8> = std::iter::repeat_n(0xC0u8, MAX_CBOR_DEPTH + 1).collect();
-        buf.push(0x00); // leaf integer
-        let mut dec = Decoder::new(&buf);
-        let result = skip_cbor_value(&mut dec);
-        assert!(result.is_err(), "tag nesting past limit must be rejected");
-    }
-
-    #[test]
-    fn cbor_depth_map_nesting_rejected() {
-        // Definite-length map(1){ 0 => map(1){ 0 => ... } } past limit.
-        // Each level: 0xa1 (map of length 1) + 0x00 (key) then the nested value.
-        // Build depth MAX_CBOR_DEPTH + 2 levels.
-        let mut buf = Vec::new();
-        let depth = MAX_CBOR_DEPTH + 2;
-        for _ in 0..depth {
-            buf.push(0xa1); // map(1)
-            buf.push(0x00); // key: integer 0
-        }
-        buf.push(0x00); // leaf value at deepest level
-        let mut dec = Decoder::new(&buf);
-        let result = skip_cbor_value(&mut dec);
-        assert!(result.is_err(), "map nesting past limit must be rejected");
-    }
-
-    /// Property test: for any depth in [0, MAX_CBOR_DEPTH] skip succeeds;
-    /// for depth in [MAX_CBOR_DEPTH+1, MAX_CBOR_DEPTH*4] skip fails.
-    #[test]
-    fn cbor_depth_lattice_property() {
-        for depth in 0..=MAX_CBOR_DEPTH {
+    fn cbor_depth_lattice() {
+        for depth in 0..=(MAX_CBOR_DEPTH * 4) {
             let buf = build_nested_array(depth);
             let mut dec = Decoder::new(&buf);
-            assert!(
+            assert_eq!(
                 skip_cbor_value(&mut dec).is_ok(),
-                "depth {depth} <= MAX should succeed"
+                depth <= MAX_CBOR_DEPTH,
+                "depth {depth}"
             );
         }
-        for depth in (MAX_CBOR_DEPTH + 1)..=(MAX_CBOR_DEPTH * 4) {
-            let buf = build_nested_array(depth);
-            let mut dec = Decoder::new(&buf);
+    }
+
+    #[test]
+    fn cbor_depth_tag_and_map_nesting_is_bounded() {
+        let mut tags: Vec<u8> = std::iter::repeat_n(0xC0u8, MAX_CBOR_DEPTH + 1).collect();
+        tags.push(0x00);
+        assert!(skip_cbor_value(&mut Decoder::new(&tags)).is_err());
+        let mut maps = Vec::new();
+        for _ in 0..(MAX_CBOR_DEPTH + 2) {
+            maps.extend_from_slice(&[0xa1, 0x00]); // map(1) { 0 => ...
+        }
+        maps.push(0x00);
+        assert!(skip_cbor_value(&mut Decoder::new(&maps)).is_err());
+        let mut indef: Vec<u8> = std::iter::repeat_n(0x9fu8, MAX_CBOR_DEPTH + 2).collect();
+        indef.extend(std::iter::repeat_n(0xffu8, MAX_CBOR_DEPTH + 2));
+        assert!(skip_cbor_value(&mut Decoder::new(&indef)).is_err());
+    }
+
+    #[test]
+    fn cbor_depth_pathological_inputs_do_not_overflow_the_stack() {
+        on_small_stack(|| {
+            for byte in [0x81u8, 0xC0, 0x9f, 0xa1] {
+                let buf = vec![byte; 1_000_000];
+                assert_eq!(try_decode_cbor_boundary(&buf), None);
+            }
+        });
+    }
+
+    /// A buffer at the BlockFetch ingress limit (48 MiB) of nested-array headers must
+    /// be refused after a bounded amount of work and memory, not walked into a work
+    /// stack as large as the buffer. Measured with a counting allocator in
+    /// `tests/mux_walk_allocation.rs`; here the time bound is asserted.
+    #[test]
+    fn cbor_boundary_walk_of_48_mib_of_headers_fails_fast() {
+        for byte in [0x81u8, 0xC0] {
+            let buf = vec![byte; 48 * 1024 * 1024];
+            let start = std::time::Instant::now();
+            assert_eq!(try_decode_cbor_boundary(&buf), None);
             assert!(
-                skip_cbor_value(&mut dec).is_err(),
-                "depth {depth} > MAX should fail"
+                start.elapsed() < std::time::Duration::from_secs(2),
+                "walk took {:?}",
+                start.elapsed()
             );
         }
+    }
+
+    #[test]
+    fn cbor_skip_stops_at_the_end_of_the_first_value() {
+        let mut buf = build_nested_array(10);
+        let first = buf.len();
+        buf.extend_from_slice(&[0x01, 0x02]);
+        assert_eq!(try_decode_cbor_boundary(&buf), Some(first));
     }
 }

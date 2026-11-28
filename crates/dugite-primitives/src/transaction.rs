@@ -126,11 +126,20 @@ pub enum NativeScript {
 /// Cardano Plutus values are unbounded — real mainnet/preprod blocks routinely
 /// contain BigInts > 2^127, so a fixed `i128` cannot represent them and would
 /// reject legitimate canonical chain data during block decode. Use `num_bigint::BigInt`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// The value can nest as deep as the transaction size allows (about 16,000 levels at
+/// the 16 KiB `maxTxSize`), as in Haskell, which has no depth limit. `Drop`, `Clone`,
+/// `PartialEq`, `Debug` and the serde impls are hand-written in [`crate::nested`] so
+/// that none of them overflows the native stack; the serde wire format is unchanged
+/// from the derived one (the type is bincode-stored in the UTxO set).
+#[derive(Serialize, Deserialize)]
 pub enum PlutusData {
-    Constr(u64, Vec<PlutusData>),
-    Map(Vec<(PlutusData, PlutusData)>),
-    List(Vec<PlutusData>),
+    Constr(
+        u64,
+        #[serde(with = "crate::nested::grow_serde")] Vec<PlutusData>,
+    ),
+    Map(#[serde(with = "crate::nested::grow_serde")] Vec<(PlutusData, PlutusData)>),
+    List(#[serde(with = "crate::nested::grow_serde")] Vec<PlutusData>),
     Integer(num_bigint::BigInt),
     Bytes(Vec<u8>),
 }
@@ -1299,10 +1308,17 @@ pub struct AuxiliaryData {
 }
 
 /// Transaction metadata value
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Nesting is unbounded, as in Haskell's `decodeMetadatum`; see [`PlutusData`] and
+/// [`crate::nested`] for how `Drop`, `Clone`, `PartialEq`, `Debug` and serde stay
+/// stack-safe.
+#[derive(Serialize, Deserialize)]
 pub enum TransactionMetadatum {
-    Map(Vec<(TransactionMetadatum, TransactionMetadatum)>),
-    List(Vec<TransactionMetadatum>),
+    Map(
+        #[serde(with = "crate::nested::grow_serde")]
+        Vec<(TransactionMetadatum, TransactionMetadatum)>,
+    ),
+    List(#[serde(with = "crate::nested::grow_serde")] Vec<TransactionMetadatum>),
     Int(i128),
     Bytes(Vec<u8>),
     Text(String),

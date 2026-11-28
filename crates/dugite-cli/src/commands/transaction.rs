@@ -1126,6 +1126,11 @@ pub(crate) fn parse_execution_units(s: &str) -> Result<ExUnits> {
 /// without depending on it, keeping the CLI crate independent of internal
 /// serialization helpers.
 fn encode_plutus_data_to_cbor(data: &PlutusData) -> Vec<u8> {
+    // No depth limit (Haskell has none); the stack grows on demand.
+    dugite_primitives::grow(|| encode_plutus_data_level(data))
+}
+
+fn encode_plutus_data_level(data: &PlutusData) -> Vec<u8> {
     match data {
         PlutusData::Integer(n) => {
             use num_bigint::Sign;
@@ -1454,6 +1459,11 @@ fn decode_plutus_data_cbor(cbor: &[u8]) -> Option<PlutusData> {
 
 /// Recursive CBOR PlutusData decoder (mirrors `encode_plutus_data`).
 fn decode_plutus_cbor_inner(dec: &mut minicbor::Decoder<'_>) -> Option<PlutusData> {
+    // No depth limit (Haskell has none); the stack grows on demand.
+    dugite_primitives::grow(|| decode_plutus_cbor_level(dec))
+}
+
+fn decode_plutus_cbor_level(dec: &mut minicbor::Decoder<'_>) -> Option<PlutusData> {
     use minicbor::data::Type;
     match dec.datatype().ok()? {
         Type::Tag => {

@@ -8,6 +8,8 @@ pub mod genesis;
 pub mod governance;
 pub mod hash;
 pub mod mempool;
+mod nested;
+pub use nested::grow;
 pub mod network;
 pub mod protocol_params;
 pub mod stake;

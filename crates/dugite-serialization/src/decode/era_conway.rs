@@ -50,10 +50,12 @@
 //! Conway+ wraps set fields with tag 258. `Reader::read_set` handles both
 //! tagged and untagged forms transparently.
 
+use crate::decode::era_alonzo::{pd_finish, PdKind};
 use crate::decode::era_shelley::DecodeMode;
 use crate::decode::helpers::{read_hash28, read_hash32, read_lovelace};
 use crate::decode::raw::KeepRaw;
 use crate::decode::reader::Reader;
+use crate::decode::tree::{read_tree, Frame, Open};
 use crate::error::SerializationError;
 use dugite_primitives::address::Address;
 use dugite_primitives::block::{Block, BlockHeader, OperationalCert, ProtocolVersion, VrfOutput};
@@ -2905,25 +2907,14 @@ pub(crate) fn read_native_script(r: &mut Reader<'_>) -> Result<NativeScript, Ser
 /// - Integer: uint or negative int or tag(2/3) bignum
 /// - Bytes: bytestring (possibly indefinite-length)
 pub(crate) fn read_plutus_data(r: &mut Reader<'_>) -> Result<PlutusData, SerializationError> {
-    read_plutus_data_depth(r, 0)
+    // Iterative and unbounded in depth, like Haskell's `decodeData`; see
+    // `era_alonzo::read_plutus_data_tree` and `decode::tree`.
+    read_tree(r, open_plutus_data, pd_finish)
 }
 
-/// Maximum nesting depth for `read_plutus_data` (Conway era).
-///
-/// See the `MAX_PLUTUS_DATA_DEPTH` constant in `era_alonzo.rs` for the
-/// rationale; the same limit applies to the Conway decoder because the
-/// recursive grammar is identical.
-const MAX_PLUTUS_DATA_DEPTH: usize = 1024;
-
-fn read_plutus_data_depth(
-    r: &mut Reader<'_>,
-    depth: usize,
-) -> Result<PlutusData, SerializationError> {
-    if depth > MAX_PLUTUS_DATA_DEPTH {
-        return Err(SerializationError::CborDecode(format!(
-            "plutus_data nesting depth exceeds limit ({MAX_PLUTUS_DATA_DEPTH})"
-        )));
-    }
+/// Read one `PlutusData` head (Conway grammar): a scalar leaf, or a container
+/// header whose items the driver then reads.
+fn open_plutus_data(r: &mut Reader<'_>) -> Result<Open<PlutusData, PdKind>, SerializationError> {
     let ty = r.peek_major()?;
     match ty {
         Type::Tag => {
@@ -2939,19 +2930,29 @@ fn read_plutus_data_depth(
                     // `read_bigint` (which uses the unbounded `read_bytes_owned`
                     // and is shared with non-PlutusData decode paths).
                     let big = r.read_bounded_plutus_bigint()?;
-                    Ok(PlutusData::Integer(big))
+                    Ok(Open::Leaf(PlutusData::Integer(big)))
                 }
                 121..=127 => {
                     // Alternative 0..=6: tag(121+n) [* plutus_data]
                     r.read_tag()?; // consume tag
-                    let fields = r.read_array(|r| read_plutus_data_depth(r, depth + 1))?;
-                    Ok(PlutusData::Constr(tag_val - 121, fields))
+                    let fields = r.read_array_header()?;
+                    Ok(Open::Branch(Frame::new(
+                        PdKind::Constr(tag_val - 121),
+                        false,
+                        fields,
+                        false,
+                    )))
                 }
                 1280..=1400 => {
                     // Alternative 7+: tag(1280+n) [* plutus_data]
                     r.read_tag()?; // consume tag
-                    let fields = r.read_array(|r| read_plutus_data_depth(r, depth + 1))?;
-                    Ok(PlutusData::Constr(tag_val - 1280 + 7, fields))
+                    let fields = r.read_array_header()?;
+                    Ok(Open::Branch(Frame::new(
+                        PdKind::Constr(tag_val - 1280 + 7),
+                        false,
+                        fields,
+                        false,
+                    )))
                 }
                 102 => {
                     // Explicit alternative: tag(102) [alternative_int, [* plutus_data]]
@@ -2960,9 +2961,15 @@ fn read_plutus_data_depth(
                     r.read_tag()?; // consume tag
                     let indef = r.read_record_header("plutus_data Constr102", 2)?;
                     let alt = r.read_uint()?;
-                    let fields = r.read_array(|r| read_plutus_data_depth(r, depth + 1))?;
-                    r.close_record(indef)?;
-                    Ok(PlutusData::Constr(alt, fields))
+                    let fields = r.read_array_header()?;
+                    // The record's own break (indefinite form) is consumed after the
+                    // fields array completes.
+                    Ok(Open::Branch(Frame::new(
+                        PdKind::Constr(alt),
+                        false,
+                        fields,
+                        indef,
+                    )))
                 }
                 _ => {
                     // Unknown tag — skip and return error
@@ -2975,16 +2982,12 @@ fn read_plutus_data_depth(
         }
         Type::Map | Type::MapIndef => {
             // Both definite-length and indefinite-length maps are valid PlutusData.
-            // read_map() handles both via the None => loop {} branch.
-            let entries = r.read_map(
-                |r| read_plutus_data_depth(r, depth + 1),
-                |r| read_plutus_data_depth(r, depth + 1),
-            )?;
-            Ok(PlutusData::Map(entries))
+            let n = r.read_map_header()?;
+            Ok(Open::Branch(Frame::new(PdKind::Map, true, n, false)))
         }
         Type::Array | Type::ArrayIndef => {
-            let items = r.read_array(|r| read_plutus_data_depth(r, depth + 1))?;
-            Ok(PlutusData::List(items))
+            let n = r.read_array_header()?;
+            Ok(Open::Branch(Frame::new(PdKind::List, false, n, false)))
         }
         Type::U8
         | Type::U16
@@ -2996,14 +2999,14 @@ fn read_plutus_data_depth(
         | Type::I64
         | Type::Int => {
             let big = r.read_bigint()?;
-            Ok(PlutusData::Integer(big))
+            Ok(Open::Leaf(PlutusData::Integer(big)))
         }
         Type::Bytes | Type::BytesIndef => {
             // PlutusData ByteString leaf: enforce the plutus 64-byte-per-chunk
             // bound (Note [The 64-byte limit]). Definite > 64 => Err; each
             // indefinite chunk must be <= 64 (total unbounded). See #28.
             let bytes = r.read_bounded_plutus_bytes()?;
-            Ok(PlutusData::Bytes(bytes))
+            Ok(Open::Leaf(PlutusData::Bytes(bytes)))
         }
         other => Err(SerializationError::CborDecode(format!(
             "plutus_data: unexpected type {other}"

@@ -21,6 +21,7 @@
 //! being decoded.
 
 use crate::decode::reader::Reader;
+use crate::decode::tree::{into_pairs, read_tree, Frame, Open};
 use crate::error::SerializationError;
 use dugite_primitives::hash::{Hash, Hash28, Hash32};
 use dugite_primitives::transaction::TransactionMetadatum;
@@ -205,27 +206,51 @@ pub(crate) fn dedup_redeemers_last_wins(
 /// Shared by every era decoder (Shelley, Alonzo-family, Conway/Dijkstra) so the
 /// three copies cannot drift apart again (#937).
 pub fn read_metadatum(r: &mut Reader<'_>) -> Result<TransactionMetadatum, SerializationError> {
-    match r.peek_major()? {
-        Type::Map | Type::MapIndef => {
-            let entries = r.read_map(read_metadatum, read_metadatum)?;
-            Ok(TransactionMetadatum::Map(entries))
-        }
-        Type::Array | Type::ArrayIndef => {
-            let items = r.read_array(read_metadatum)?;
-            Ok(TransactionMetadatum::List(items))
-        }
-        Type::U8 | Type::U16 | Type::U32 | Type::U64 => {
-            Ok(TransactionMetadatum::Int(r.read_uint()? as i128))
-        }
-        Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Int => {
-            Ok(TransactionMetadatum::Int(r.read_int()?))
-        }
-        Type::Bytes | Type::BytesIndef => Ok(TransactionMetadatum::Bytes(r.read_bytes_owned()?)),
-        Type::String | Type::StringIndef => Ok(TransactionMetadatum::Text(r.read_str_owned()?)),
-        other => Err(SerializationError::CborDecode(format!(
-            "metadatum: unexpected type {other}"
-        ))),
-    }
+    // Iterative: Haskell's `decodeMetadatum` has no depth limit (only the 64-byte leaf
+    // bound and the transaction size), and a valid transaction nests about 16,000
+    // levels. See `decode::tree`.
+    read_tree(
+        r,
+        |r| {
+            Ok(match r.peek_major()? {
+                Type::Map | Type::MapIndef => {
+                    let n = r.read_map_header()?;
+                    Open::Branch(Frame::new(MetaKind::Map, true, n, false))
+                }
+                Type::Array | Type::ArrayIndef => {
+                    let n = r.read_array_header()?;
+                    Open::Branch(Frame::new(MetaKind::List, false, n, false))
+                }
+                Type::U8 | Type::U16 | Type::U32 | Type::U64 => {
+                    Open::Leaf(TransactionMetadatum::Int(r.read_uint()? as i128))
+                }
+                Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Int => {
+                    Open::Leaf(TransactionMetadatum::Int(r.read_int()?))
+                }
+                Type::Bytes | Type::BytesIndef => {
+                    Open::Leaf(TransactionMetadatum::Bytes(r.read_bytes_owned()?))
+                }
+                Type::String | Type::StringIndef => {
+                    Open::Leaf(TransactionMetadatum::Text(r.read_str_owned()?))
+                }
+                other => {
+                    return Err(SerializationError::CborDecode(format!(
+                        "metadatum: unexpected type {other}"
+                    )))
+                }
+            })
+        },
+        |kind, items| match kind {
+            MetaKind::Map => TransactionMetadatum::Map(into_pairs(items)),
+            MetaKind::List => TransactionMetadatum::List(items),
+        },
+    )
+}
+
+/// Container kinds of a [`TransactionMetadatum`].
+enum MetaKind {
+    Map,
+    List,
 }
 
 /// Decode the top-level `metadata` map (`{ word64 => metadatum }`).

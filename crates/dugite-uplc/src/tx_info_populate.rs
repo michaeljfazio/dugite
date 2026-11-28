@@ -289,31 +289,70 @@ pub fn required_signers_to_plutus(signers: &[dugite_primitives::hash::Hash28]) -
     signers.iter().map(hash28_to_array).collect()
 }
 
-/// Recursively translate a primitive [`PrimPlutusData`] value into the
-/// crate-local [`Data`]. The two enums are structurally identical
-/// (`Constr` / `Map` / `List` / `Integer→I` / `Bytes→B`); this is a
-/// pure structural rewrite with no semantic interpretation.
+/// Translate a primitive [`PrimPlutusData`] value into the crate-local [`Data`].
+/// The two enums are structurally identical (`Constr` / `Map` / `List` /
+/// `Integer->I` / `Bytes->B`); this is a pure structural rewrite with no semantic
+/// interpretation.
 ///
-/// Recursion is bounded only by the input depth. Adversarial inputs
-/// reach this path via tx witness sets (datums) and tx outputs (inline
-/// datums); the upstream CBOR decoder has already enforced its own
-/// depth cap before producing the typed `PrimPlutusData`, so we don't
-/// re-cap here.
+/// Iterative, with an explicit work stack. Datums and redeemers reach this function
+/// straight from the wire, and Haskell puts no depth limit on them (plutus-core
+/// `decodeData`), so a valid transaction can carry about 16,000 levels of nesting;
+/// a recursive rewrite overflows a 2 MiB worker stack. The result is assembled
+/// bottom-up exactly as `Data::clone` is: children are pushed in reverse so they
+/// land on `out` in source order.
 pub fn plutus_data_to_data(p: &PrimPlutusData) -> Data {
-    match p {
-        PrimPlutusData::Constr(tag, fields) => Data::Constr(
-            num_bigint::BigInt::from(*tag),
-            fields.iter().map(plutus_data_to_data).collect(),
-        ),
-        PrimPlutusData::Map(entries) => Data::Map(
-            entries
-                .iter()
-                .map(|(k, v)| (plutus_data_to_data(k), plutus_data_to_data(v)))
-                .collect(),
-        ),
-        PrimPlutusData::List(items) => Data::List(items.iter().map(plutus_data_to_data).collect()),
-        PrimPlutusData::Integer(n) => Data::I(n.clone()),
-        PrimPlutusData::Bytes(b) => Data::B(b.clone()),
+    enum Task<'a> {
+        Descend(&'a PrimPlutusData),
+        BuildConstr(u64, usize),
+        BuildList(usize),
+        BuildMap(usize),
+    }
+    let mut tasks: Vec<Task<'_>> = vec![Task::Descend(p)];
+    let mut out: Vec<Data> = Vec::new();
+    while let Some(task) = tasks.pop() {
+        match task {
+            Task::Descend(node) => match node {
+                PrimPlutusData::Constr(tag, fields) => {
+                    tasks.push(Task::BuildConstr(*tag, fields.len()));
+                    tasks.extend(fields.iter().rev().map(Task::Descend));
+                }
+                PrimPlutusData::List(items) => {
+                    tasks.push(Task::BuildList(items.len()));
+                    tasks.extend(items.iter().rev().map(Task::Descend));
+                }
+                PrimPlutusData::Map(entries) => {
+                    tasks.push(Task::BuildMap(entries.len()));
+                    for (k, v) in entries.iter().rev() {
+                        tasks.push(Task::Descend(v));
+                        tasks.push(Task::Descend(k));
+                    }
+                }
+                PrimPlutusData::Integer(n) => out.push(Data::I(n.clone())),
+                PrimPlutusData::Bytes(b) => out.push(Data::B(b.clone())),
+            },
+            Task::BuildConstr(tag, n) => {
+                let args = out.split_off(out.len() - n);
+                out.push(Data::Constr(num_bigint::BigInt::from(tag), args));
+            }
+            Task::BuildList(n) => {
+                let items = out.split_off(out.len() - n);
+                out.push(Data::List(items));
+            }
+            Task::BuildMap(n) => {
+                let flat = out.split_off(out.len() - 2 * n);
+                let mut entries = Vec::with_capacity(n);
+                let mut it = flat.into_iter();
+                while let (Some(k), Some(v)) = (it.next(), it.next()) {
+                    entries.push((k, v));
+                }
+                out.push(Data::Map(entries));
+            }
+        }
+    }
+    match out.pop() {
+        Some(root) => root,
+        // Every completed subtree pushes exactly one node, and `p` is one subtree.
+        None => unreachable!("conversion always reduces to exactly one root node"),
     }
 }
 

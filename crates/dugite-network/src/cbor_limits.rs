@@ -37,12 +37,6 @@
 /// A real-world metadata map never exceeds a few hundred entries.
 pub const MAX_METADATA_ENTRIES: u64 = 16_384;
 
-/// Maximum nesting depth for tx metadata Map/List values.
-///
-/// Haskell's `MetadataValidationError` rejects deeply nested metadata to
-/// prevent stack overflow during recursive decode. 64 mirrors Haskell.
-pub const MAX_METADATA_DEPTH: u32 = 64;
-
 /// Maximum number of multi-asset policy entries in a single tx output.
 ///
 /// The CDDL spec doesn't enforce a hard cap but real-world outputs are
