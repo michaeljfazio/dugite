@@ -351,30 +351,46 @@ pub(super) fn is_pool_metadata_hash_too_big(metadata_hash_bytes: &[u8], pv_major
 }
 
 // ---------------------------------------------------------------------------
-/// Recursively walk a `TransactionMetadatum` looking for `Bytes` or `Text`
+/// Walk a `TransactionMetadatum` looking for `Bytes` or `Text`
 /// leaves that exceed `max_size_bytes` UTF-8 bytes. Mirrors Haskell's
 /// `decodeMetadatum` enforcement
 /// (`libs/cardano-ledger-core/src/Cardano/Ledger/Metadata.hs`) which fires
 /// on any oversize leaf at any depth.
+///
+/// Iterative: metadata can nest about 16,000 levels (Haskell has no depth limit), and
+/// a recursive walk would overflow a 2 MiB worker stack.
 fn metadatum_has_oversize_leaf(
     datum: &dugite_primitives::transaction::TransactionMetadatum,
     max_size_bytes: usize,
 ) -> bool {
     use dugite_primitives::transaction::TransactionMetadatum as M;
-    match datum {
-        M::Int(_) => false,
-        M::Bytes(b) => b.len() > max_size_bytes,
-        M::Text(t) => t.len() > max_size_bytes,
-        M::List(items) => items
-            .iter()
-            .any(|i| metadatum_has_oversize_leaf(i, max_size_bytes)),
-        M::Map(entries) => entries.iter().any(|(k, v)| {
-            metadatum_has_oversize_leaf(k, max_size_bytes)
-                || metadatum_has_oversize_leaf(v, max_size_bytes)
-        }),
+    let mut stack = vec![datum];
+    while let Some(node) = stack.pop() {
+        match node {
+            M::Int(_) => {}
+            M::Bytes(b) => {
+                if b.len() > max_size_bytes {
+                    return true;
+                }
+            }
+            M::Text(t) => {
+                if t.len() > max_size_bytes {
+                    return true;
+                }
+            }
+            M::List(items) => stack.extend(items.iter()),
+            M::Map(entries) => {
+                for (k, v) in entries {
+                    stack.push(k);
+                    stack.push(v);
+                }
+            }
+        }
     }
+    false
 }
 
+// ---------------------------------------------------------------------------
 // Helper: Byron output attribute size cap (Haskell `OutputBootAddrAttrsTooBig`)
 // ---------------------------------------------------------------------------
 

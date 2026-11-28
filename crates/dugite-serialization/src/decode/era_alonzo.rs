@@ -69,6 +69,7 @@ use crate::decode::helpers::{
 };
 use crate::decode::raw::KeepRaw;
 use crate::decode::reader::Reader;
+use crate::decode::tree::{into_pairs, read_tree, Frame, Open};
 use crate::error::SerializationError;
 use dugite_primitives::address::Address;
 use dugite_primitives::block::{Block, BlockHeader, OperationalCert, ProtocolVersion, VrfOutput};
@@ -1202,7 +1203,7 @@ fn read_ex_units(r: &mut Reader<'_>) -> Result<ExUnits, SerializationError> {
 ///   / bounded_bytes              ; bytes (possibly indefinite-length)
 /// ```
 pub(crate) fn read_plutus_data(r: &mut Reader<'_>) -> Result<PlutusData, SerializationError> {
-    read_plutus_data_depth(r, 0)
+    read_plutus_data_tree(r)
 }
 
 /// Recover the original CBOR byte span of each element in a preserved
@@ -1238,30 +1239,39 @@ pub fn plutus_data_element_spans(raw: &[u8]) -> Option<Vec<Vec<u8>>> {
     result.ok().map(|_| spans)
 }
 
-/// Maximum nesting depth for `read_plutus_data`.
-///
-/// Adversarial transactions can encode arbitrarily deep PlutusData via nested
-/// constructors, arrays, and maps. Each level consumes a frame of native stack
-/// (~3 KiB at -C opt-level=3, much larger under AddressSanitizer); without a
-/// cap a fuzz-generated input of a few KiB of repeated `0x9f` (indef array)
-/// bytes overflows the stack and SIGABRTs the decoder.
-///
-/// The cap matches `haskell_snapshot::cbor_utils::CBOR_SKIP_MAX_DEPTH` (1024)
-/// so any structure the skip helper accepts is also accepted here. Haskell's
-/// `cardano-ledger` PlutusData decoder relies on GHC's native stack and
-/// imposes no explicit limit, but in practice never approaches anywhere near
-/// this depth on real-world data. See #673 for the equivalent rationale.
-const MAX_PLUTUS_DATA_DEPTH: usize = 1024;
+/// Container kinds of a [`PlutusData`] tree, shared with the Conway decoder.
+pub(crate) enum PdKind {
+    List,
+    Map,
+    Constr(u64),
+}
 
-fn read_plutus_data_depth(
-    r: &mut Reader<'_>,
-    depth: usize,
-) -> Result<PlutusData, SerializationError> {
-    if depth > MAX_PLUTUS_DATA_DEPTH {
-        return Err(SerializationError::CborDecode(format!(
-            "plutus_data nesting depth exceeds limit ({MAX_PLUTUS_DATA_DEPTH})"
-        )));
+/// Assemble a finished [`PlutusData`] container from its items (a map's arrive
+/// flat, `k0, v0, k1, v1, ..`).
+pub(crate) fn pd_finish(kind: PdKind, items: Vec<PlutusData>) -> PlutusData {
+    match kind {
+        PdKind::List => PlutusData::List(items),
+        PdKind::Map => PlutusData::Map(into_pairs(items)),
+        PdKind::Constr(c) => PlutusData::Constr(c, items),
     }
+}
+
+/// Read a `PlutusData` value, iteratively.
+///
+/// There is deliberately no nesting limit. Haskell's `decodeData` (plutus-core
+/// `PlutusCore.Data`) and the ledger's `Serialise Data` wrapper recurse without a
+/// depth counter; the only bounds are the 64-byte leaf limit and the transaction
+/// size, so a valid datum or redeemer can nest about 16,000 levels. The recursion
+/// lives on an explicit heap stack (`decode::tree`), not on the native stack, so a
+/// fuzz-generated run of `0x9f` bytes (audit #544) costs memory proportional to its
+/// length and cannot overflow.
+fn read_plutus_data_tree(r: &mut Reader<'_>) -> Result<PlutusData, SerializationError> {
+    read_tree(r, open_plutus_data, pd_finish)
+}
+
+/// Read one `PlutusData` head: a scalar leaf, or a container header whose items
+/// the driver then reads.
+fn open_plutus_data(r: &mut Reader<'_>) -> Result<Open<PlutusData, PdKind>, SerializationError> {
     let ty = r.peek_major()?;
     match ty {
         Type::Tag => {
@@ -1277,39 +1287,46 @@ fn read_plutus_data_depth(
             // from the bignum arms and into the "unknown tag" rejection,
             // matching Haskell's acceptance boundary exactly.
             let is_inline_bignum_header = matches!(r.peek_byte(), Some(0xc2) | Some(0xc3));
-            // Peek the tag value without consuming via skip-and-restore trick.
-            // We use the raw underlying bytes to read the tag value.
             let tag_n = read_tag_value(r)?;
             match (is_inline_bignum_header, tag_n) {
                 (true, 2) => {
                     // Positive bignum: tag was already consumed, just read bytes.
-                    // CBOR §3.4.3 + Cardano `bounded_bytes`: the mantissa may
+                    // CBOR 3.4.3 + Cardano `bounded_bytes`: the mantissa may
                     // be encoded as indefinite-length chunks. Use the
                     // chunked-aware reader (#673). The mantissa is a PlutusData
                     // ByteString leaf, so enforce the 64-byte-per-chunk bound
                     // (Note [The 64-byte limit], #28).
                     let bytes = r.read_bounded_plutus_bytes()?;
                     let val = BigInt::from_bytes_be(num_bigint::Sign::Plus, &bytes);
-                    Ok(PlutusData::Integer(val))
+                    Ok(Open::Leaf(PlutusData::Integer(val)))
                 }
                 (true, 3) => {
-                    // Negative bignum: tag was already consumed, just read bytes.
-                    // Mantissa is a PlutusData ByteString leaf — bounded (#28).
+                    // Negative bignum: mantissa is a PlutusData ByteString leaf — bounded (#28).
                     let bytes = r.read_bounded_plutus_bytes()?;
                     let n = BigInt::from_bytes_be(num_bigint::Sign::Plus, &bytes);
-                    Ok(PlutusData::Integer(-BigInt::from(1) - n))
+                    Ok(Open::Leaf(PlutusData::Integer(-BigInt::from(1) - n)))
                 }
                 (_, tag_n @ 121..=127) => {
                     // Constr alternative 0..6: tag = 121 + N
-                    let constructor = tag_n - 121;
-                    let fields = r.read_array(|r| read_plutus_data_depth(r, depth + 1))?;
-                    Ok(PlutusData::Constr(constructor, fields))
+                    let fields = r.read_array_header()?;
+                    Ok(Open::Branch(Frame::new(
+                        r,
+                        PdKind::Constr(tag_n - 121),
+                        false,
+                        fields,
+                        false,
+                    )))
                 }
                 (_, tag_n @ 1280..=1400) => {
                     // Constr alternative 7..127: tag = 1280 + (N - 7)
-                    let constructor = tag_n - 1280 + 7;
-                    let fields = r.read_array(|r| read_plutus_data_depth(r, depth + 1))?;
-                    Ok(PlutusData::Constr(constructor, fields))
+                    let fields = r.read_array_header()?;
+                    Ok(Open::Branch(Frame::new(
+                        r,
+                        PdKind::Constr(tag_n - 1280 + 7),
+                        false,
+                        fields,
+                        false,
+                    )))
                 }
                 (_, 102) => {
                     // Alternative encoding: [constructor_index, [* plutus_data]]
@@ -1322,20 +1339,20 @@ fn read_plutus_data_depth(
                     // consuming the trailing break for the indefinite case.
                     let arr_len = r.read_array_header()?;
                     match arr_len {
-                        Some(2) => {
+                        Some(2) | None => {
                             let constructor = r.read_uint()?;
-                            let fields = r.read_array(|r| read_plutus_data_depth(r, depth + 1))?;
-                            Ok(PlutusData::Constr(constructor, fields))
+                            let fields = r.read_array_header()?;
+                            Ok(Open::Branch(Frame::new(
+                                r,
+                                PdKind::Constr(constructor),
+                                false,
+                                fields,
+                                arr_len.is_none(),
+                            )))
                         }
                         Some(n) => Err(SerializationError::CborDecode(format!(
                             "plutus_data constr(102): expected array(2), got Some({n})"
                         ))),
-                        None => {
-                            let constructor = r.read_uint()?;
-                            let fields = r.read_array(|r| read_plutus_data_depth(r, depth + 1))?;
-                            r.expect_break()?;
-                            Ok(PlutusData::Constr(constructor, fields))
-                        }
                     }
                 }
                 (_, other) => Err(SerializationError::CborDecode(format!(
@@ -1344,30 +1361,27 @@ fn read_plutus_data_depth(
             }
         }
         Type::Map | Type::MapIndef => {
-            let pairs = r.read_map(
-                |r| read_plutus_data_depth(r, depth + 1),
-                |r| read_plutus_data_depth(r, depth + 1),
-            )?;
-            Ok(PlutusData::Map(pairs))
+            let n = r.read_map_header()?;
+            Ok(Open::Branch(Frame::new(r, PdKind::Map, true, n, false)))
         }
         Type::Array | Type::ArrayIndef => {
-            let items = r.read_array(|r| read_plutus_data_depth(r, depth + 1))?;
-            Ok(PlutusData::List(items))
+            let n = r.read_array_header()?;
+            Ok(Open::Branch(Frame::new(r, PdKind::List, false, n, false)))
         }
         Type::U8 | Type::U16 | Type::U32 | Type::U64 => {
             let v = r.read_uint()?;
-            Ok(PlutusData::Integer(BigInt::from(v)))
+            Ok(Open::Leaf(PlutusData::Integer(BigInt::from(v))))
         }
         Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Int => {
             let v = r.read_int()?;
-            Ok(PlutusData::Integer(BigInt::from(v)))
+            Ok(Open::Leaf(PlutusData::Integer(BigInt::from(v))))
         }
         Type::Bytes | Type::BytesIndef => {
             // PlutusData ByteString leaf: enforce the plutus 64-byte-per-chunk
             // bound (Note [The 64-byte limit]). Definite > 64 => Err; each
             // indefinite chunk must be <= 64 (total unbounded). See #28.
             let bytes = r.read_bounded_plutus_bytes()?;
-            Ok(PlutusData::Bytes(bytes))
+            Ok(Open::Leaf(PlutusData::Bytes(bytes)))
         }
         other => Err(SerializationError::CborDecode(format!(
             "plutus_data: unexpected type {other}"

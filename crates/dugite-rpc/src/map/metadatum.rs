@@ -38,7 +38,21 @@ pub fn aux_data_to_proto(aux: &AuxiliaryData) -> pb::AuxData {
     }
 }
 
+/// Deepest metadatum nesting mapped structurally into the protobuf message.
+///
+/// A transaction's metadata may nest about 16,000 levels (Haskell has no limit), but
+/// the generated protobuf types are recursive boxes whose encoder and `Drop` recurse
+/// on the native stack, and protobuf decoders (prost) refuse nesting past 100. Beyond
+/// this depth the remaining subtree is returned as its CBOR bytes in a `bytes`
+/// metadatum, which loses nothing: clients can decode the CBOR. This is an RPC output
+/// shape only; the ledger stores and validates the full structure.
+const MAX_PROTO_DEPTH: usize = 64;
+
 pub fn metadatum_to_proto(m: &Metadatum) -> pb::Metadatum {
+    metadatum_to_proto_at(m, 0)
+}
+
+fn metadatum_to_proto_at(m: &Metadatum, depth: usize) -> pb::Metadatum {
     use pb::metadatum::Metadatum as Inner;
     let inner = match m {
         // dugite stores Int as i128 (CBOR allows >i64); proto Int is
@@ -56,15 +70,21 @@ pub fn metadatum_to_proto(m: &Metadatum) -> pb::Metadatum {
         }
         Metadatum::Bytes(b) => Inner::Bytes(b.clone()),
         Metadatum::Text(s) => Inner::Text(s.clone()),
+        Metadatum::List(_) | Metadatum::Map(_) if depth >= MAX_PROTO_DEPTH => {
+            Inner::Bytes(dugite_serialization::encode_metadatum(m))
+        }
         Metadatum::List(items) => Inner::Array(pb::MetadatumArray {
-            items: items.iter().map(metadatum_to_proto).collect(),
+            items: items
+                .iter()
+                .map(|i| metadatum_to_proto_at(i, depth + 1))
+                .collect(),
         }),
         Metadatum::Map(pairs) => Inner::Map(pb::MetadatumMap {
             pairs: pairs
                 .iter()
                 .map(|(k, v)| pb::MetadatumPair {
-                    key: Some(metadatum_to_proto(k)),
-                    value: Some(metadatum_to_proto(v)),
+                    key: Some(metadatum_to_proto_at(k, depth + 1)),
+                    value: Some(metadatum_to_proto_at(v, depth + 1)),
                 })
                 .collect(),
         }),
@@ -106,5 +126,42 @@ mod tests {
             pb::metadatum::Metadatum::Array(a) => assert_eq!(a.items.len(), 2),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// A 16,000-level metadatum (valid on chain) maps without overflowing a 2 MiB
+    /// stack; the part below the structural depth is returned as CBOR bytes.
+    #[test]
+    fn deep_metadatum_maps_on_a_small_stack_and_keeps_the_tail_as_cbor() {
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let mut m = Metadatum::Int(0);
+                for _ in 0..16_057 {
+                    m = Metadatum::List(vec![m]);
+                }
+                let pb_m = metadatum_to_proto(&m);
+                // Walk down to the cut-off and check the tail is the CBOR of the rest.
+                let mut cur = &pb_m;
+                let mut depth = 0;
+                loop {
+                    match cur.metadatum.as_ref().unwrap() {
+                        pb::metadatum::Metadatum::Array(a) => {
+                            cur = &a.items[0];
+                            depth += 1;
+                        }
+                        pb::metadatum::Metadatum::Bytes(b) => {
+                            assert_eq!(depth, MAX_PROTO_DEPTH);
+                            assert_eq!(b.len(), 16_057 - MAX_PROTO_DEPTH + 1);
+                            break;
+                        }
+                        other => panic!("{other:?}"),
+                    }
+                }
+                // Dropping a message nested at most MAX_PROTO_DEPTH deep is safe.
+                drop(pb_m);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

@@ -352,226 +352,174 @@ pub fn decode_null(data: &[u8]) -> Result<(bool, usize), SerializationError> {
     }
 }
 
-/// Maximum nesting depth for `skip_cbor_value`.
-///
-/// D10 / audit #544: a deeply-nested indefinite CBOR (e.g. 1000 nested arrays) would
-/// exhaust the stack via unbounded recursion. We cap nesting and return an error beyond
-/// the cap.
-///
-/// **Cap revised from 64 → 1024 in #673** after preview chunk replay surfaced legitimate
-/// Babbage blocks containing PlutusData values nested past 64 levels (real DeFi protocol
-/// validators on preview ~slot 17.76M). Haskell cborg imposes no depth limit at all —
-/// it relies on GHC's native stack (8 MB default ≈ several thousand levels). 1024 is
-/// still a hard adversarial bound but accepts all production data Haskell accepts.
-///
-/// See also `decode_bounded::MAX_METADATA_DEPTH` (64) which is a SEPARATE, spec-bounded
-/// limit for tx metadata and is left unchanged.
-const CBOR_SKIP_MAX_DEPTH: usize = 1024;
+/// One open container on the explicit work stack of [`skip_cbor_value`].
+enum SkipFrame {
+    /// A definite-length container with this many items (map keys and values
+    /// counted separately, a tag as one item) still to be skipped.
+    Definite(u64),
+    /// An indefinite-length array, map or chunked string. `at_value` is only
+    /// meaningful for a map: it is `true` while the next item is a map value,
+    /// the one position where a break byte is not a terminator.
+    Indef { is_map: bool, at_value: bool },
+}
 
 /// Skip over any single CBOR value, returning the number of bytes consumed.
 ///
-/// Used for fields we don't need to fully decode (e.g., NonMyopic, pulsingRewUpdate).
+/// Used for fields we don't need to fully decode (e.g., NonMyopic, pulsingRewUpdate)
+/// and to capture the raw span of every block, transaction body, witness set and
+/// auxiliary-data value.
 ///
-/// # D10 / audit #544 — recursion depth limit
+/// # Stack safety without a depth limit
 ///
-/// This is a thin public wrapper that enforces a maximum nesting depth via
-/// `skip_cbor_value_depth`.  Adversarial CBOR with thousands of nested arrays
-/// would otherwise cause a stack overflow.
+/// The walk uses an explicit, heap-allocated work stack, so it is bounded by the
+/// input length and not by the native stack. Haskell's `cborg` has no nesting
+/// limit either (`decodeMetadatum` in `cardano-ledger-core` `Metadata.hs:153`
+/// recurses unconditionally, and the only bound on a transaction is its size),
+/// so a depth cap here is a consensus divergence: preview block 4,821,137
+/// carries a valid transaction whose metadata is about 16,000 arrays deep.
+/// A recursive version with a cap of 1024 (audit #544) rejected that block and
+/// halted every node; the cap is gone, the stack-overflow protection is kept.
 pub fn skip_cbor_value(data: &[u8]) -> Result<usize, SerializationError> {
-    skip_cbor_value_depth(data, 0)
-}
+    let mut off = 0usize;
+    let mut started = false;
+    let mut stack: Vec<SkipFrame> = Vec::new();
+    loop {
+        // Close every container that is complete at this position.
+        loop {
+            match stack.last() {
+                Some(SkipFrame::Definite(0)) => {
+                    stack.pop();
+                }
+                Some(SkipFrame::Indef {
+                    at_value: false, ..
+                }) if off < data.len() && data[off] == 0xff => {
+                    off += 1;
+                    stack.pop();
+                }
+                _ => break,
+            }
+        }
+        if started && stack.is_empty() {
+            return Ok(off);
+        }
+        started = true;
 
-fn skip_cbor_value_depth(data: &[u8], depth: usize) -> Result<usize, SerializationError> {
-    if depth > CBOR_SKIP_MAX_DEPTH {
-        return Err(SerializationError::CborDecode(format!(
-            "CBOR nesting depth exceeds limit ({CBOR_SKIP_MAX_DEPTH})"
-        )));
-    }
-    if data.is_empty() {
-        return Err(eof());
-    }
-    let major = data[0] >> 5;
-    let info = data[0] & 0x1f;
-    match major {
-        // Unsigned or negative integer
-        0 | 1 => {
-            let (_, n) = decode_uint_info(data, info)?;
-            Ok(n)
+        let rest = &data[off.min(data.len())..];
+        if rest.is_empty() {
+            return Err(eof());
         }
-        // Byte string or text string
-        2 | 3 => {
-            if info == 31 {
-                // D15 / audit #544: indefinite-length chunked byte/text string (CBOR §2.2).
-                // Iterate through definite-length chunks until the break byte (0xff).
-                let mut off = 1; // skip the 0x5f/0x7f header
-                while off < data.len() && data[off] != 0xff {
-                    // Each chunk is a definite-length byte/text string with the same major type.
-                    off += skip_cbor_value_depth(&data[off..], depth + 1)?;
+        // This value is the next item of the enclosing container.
+        match stack.last_mut() {
+            Some(SkipFrame::Definite(n)) => *n -= 1,
+            Some(SkipFrame::Indef { is_map, at_value }) => {
+                if *is_map {
+                    *at_value = !*at_value;
                 }
-                if off >= data.len() {
-                    return Err(eof());
+            }
+            None => {}
+        }
+
+        let major = rest[0] >> 5;
+        let info = rest[0] & 0x1f;
+        match major {
+            // Unsigned or negative integer
+            0 | 1 => {
+                let (_, n) = decode_uint_info(rest, info)?;
+                off += n;
+            }
+            // Byte string or text string
+            2 | 3 => {
+                if info == 31 {
+                    // D15 / audit #544: indefinite-length chunked byte/text string
+                    // (CBOR 2.2): items up to the break byte.
+                    off += 1;
+                    stack.push(SkipFrame::Indef {
+                        is_map: false,
+                        at_value: false,
+                    });
+                } else {
+                    let hdr_len = match info {
+                        0..=23 => 1usize,
+                        24 => 2,
+                        25 => 3,
+                        26 => 5,
+                        27 => 9,
+                        _ => {
+                            return Err(SerializationError::CborDecode(
+                                "invalid string length encoding".into(),
+                            ))
+                        }
+                    };
+                    let (payload_len, _) = decode_uint_info(rest, info)?;
+                    let payload_len = usize::try_from(payload_len).map_err(|_| {
+                        SerializationError::CborDecode("string length encoding overflow".into())
+                    })?;
+                    // The declared payload must actually be present in the buffer.
+                    // Without this check a consumed count past the end of `data`
+                    // would leave the caller's `set_position` in an invalid state
+                    // and a later `slice_from` would panic (audit #544 follow-up;
+                    // fuzz-discovered).
+                    let total = hdr_len.checked_add(payload_len).ok_or_else(|| {
+                        SerializationError::CborDecode("string length encoding overflow".into())
+                    })?;
+                    if total > rest.len() {
+                        return Err(eof());
+                    }
+                    off += total;
                 }
-                Ok(off + 1) // +1 for the break byte 0xff
-            } else {
-                let hdr_len = match info {
-                    0..=23 => 1usize,
+            }
+            // Array / map
+            4 | 5 => {
+                let is_map = major == 5;
+                if info == 31 {
+                    off += 1;
+                    stack.push(SkipFrame::Indef {
+                        is_map,
+                        at_value: false,
+                    });
+                } else {
+                    let (count, n) = decode_uint_info(rest, info)?;
+                    off += n;
+                    // A map holds `count` keys and `count` values. A count this
+                    // large cannot be satisfied by any buffer, so saturating is
+                    // exact: the walk fails with end-of-input first.
+                    stack.push(SkipFrame::Definite(if is_map {
+                        count.saturating_mul(2)
+                    } else {
+                        count
+                    }));
+                }
+            }
+            // Tag: skip the tag header, then exactly one tagged value
+            6 => {
+                let (_, n) = decode_uint_info(rest, info)?;
+                off += n;
+                stack.push(SkipFrame::Definite(1));
+            }
+            // Simple values and floats
+            7 => {
+                let size = match info {
+                    0..=23 => 1usize, // simple value (null=22, true=21, false=20, etc.)
                     24 => 2,
-                    25 => 3,
-                    26 => 5,
-                    27 => 9,
+                    25 => 3, // float16
+                    26 => 5, // float32
+                    27 => 9, // float64
+                    31 => 1, // break code (should not appear here, but handle gracefully)
                     _ => {
                         return Err(SerializationError::CborDecode(
-                            "invalid string length encoding".into(),
+                            "invalid simple/float encoding".into(),
                         ))
                     }
                 };
-                let payload_len = match info {
-                    0..=23 => info as usize,
-                    24 => {
-                        if data.len() < 2 {
-                            return Err(eof());
-                        }
-                        data[1] as usize
-                    }
-                    25 => {
-                        if data.len() < 3 {
-                            return Err(eof());
-                        }
-                        u16::from_be_bytes([data[1], data[2]]) as usize
-                    }
-                    26 => {
-                        if data.len() < 5 {
-                            return Err(eof());
-                        }
-                        u32::from_be_bytes([data[1], data[2], data[3], data[4]]) as usize
-                    }
-                    27 => {
-                        if data.len() < 9 {
-                            return Err(eof());
-                        }
-                        u64::from_be_bytes([
-                            data[1], data[2], data[3], data[4], data[5], data[6], data[7], data[8],
-                        ]) as usize
-                    }
-                    _ => {
-                        return Err(SerializationError::CborDecode(
-                            "invalid string length encoding".into(),
-                        ))
-                    }
-                };
-                // The declared payload must actually be present in the buffer.
-                // Without this check, `skip_cbor_value` could return a consumed
-                // count past the end of `data`, causing the caller's
-                // `set_position` to leave the reader in an invalid state and a
-                // later `slice_from` to panic with an out-of-range index
-                // (audit #544 follow-up; fuzz-discovered).
-                let total = hdr_len.checked_add(payload_len).ok_or_else(|| {
-                    SerializationError::CborDecode("string length encoding overflow".into())
-                })?;
-                if total > data.len() {
+                // Validate that the declared payload is actually present in the
+                // buffer, otherwise the consumed count runs past the end.
+                if size > rest.len() {
                     return Err(eof());
                 }
-                Ok(total)
+                off += size;
             }
+            _ => unreachable!("CBOR major type is 3 bits, range 0-7"),
         }
-        // Array
-        4 => {
-            if info == 31 {
-                // Indefinite-length array
-                let mut off = 1;
-                while off < data.len() && data[off] != 0xff {
-                    if off > data.len() {
-                        return Err(eof());
-                    }
-                    off += skip_cbor_value_depth(&data[off..], depth + 1)?;
-                }
-                // Loop exited either by finding the break byte (`data[off]
-                // == 0xff`) or by exhausting the buffer. Only the former is
-                // a well-formed array; the latter is truncated input.
-                if off >= data.len() {
-                    return Err(eof());
-                }
-                Ok(off + 1) // +1 for the break byte 0xff
-            } else {
-                let (count, mut off) = decode_uint_info(data, info)?;
-                for _ in 0..count {
-                    if off > data.len() {
-                        return Err(eof());
-                    }
-                    off += skip_cbor_value_depth(&data[off..], depth + 1)?;
-                }
-                Ok(off)
-            }
-        }
-        // Map
-        5 => {
-            if info == 31 {
-                let mut off = 1;
-                while off < data.len() && data[off] != 0xff {
-                    if off > data.len() {
-                        return Err(eof());
-                    }
-                    off += skip_cbor_value_depth(&data[off..], depth + 1)?; // key
-                    if off > data.len() {
-                        return Err(eof());
-                    }
-                    off += skip_cbor_value_depth(&data[off..], depth + 1)?; // value
-                }
-                // Same post-loop check as the indefinite-array path: only a
-                // 0xff-terminated loop is well-formed.
-                if off >= data.len() {
-                    return Err(eof());
-                }
-                Ok(off + 1) // +1 for the break byte 0xff
-            } else {
-                let (count, mut off) = decode_uint_info(data, info)?;
-                for _ in 0..count {
-                    if off > data.len() {
-                        return Err(eof());
-                    }
-                    off += skip_cbor_value_depth(&data[off..], depth + 1)?; // key
-                    if off > data.len() {
-                        return Err(eof());
-                    }
-                    off += skip_cbor_value_depth(&data[off..], depth + 1)?; // value
-                }
-                Ok(off)
-            }
-        }
-        // Tag: skip the tag header then skip the tagged value
-        6 => {
-            let (_, n) = decode_uint_info(data, info)?;
-            if n > data.len() {
-                return Err(eof());
-            }
-            let inner = skip_cbor_value_depth(&data[n..], depth + 1)?;
-            Ok(n + inner)
-        }
-        // Simple values and floats
-        7 => {
-            let size = match info {
-                0..=23 => 1usize, // simple value (null=22, true=21, false=20, etc.)
-                24 => 2,
-                25 => 3, // float16
-                26 => 5, // float32
-                27 => 9, // float64
-                31 => 1, // break code (should not appear at top level, but handle gracefully)
-                _ => {
-                    return Err(SerializationError::CborDecode(
-                        "invalid simple/float encoding".into(),
-                    ))
-                }
-            };
-            // Validate that the declared payload is actually present in the
-            // buffer. Without this check, `skip_cbor_value` returns a
-            // consumed count past the end of `data`, leaving the reader in
-            // an invalid state and panicking later in `slice_from`.
-            if size > data.len() {
-                return Err(eof());
-            }
-            Ok(size)
-        }
-        _ => unreachable!("CBOR major type is 3 bits, range 0-7"),
     }
 }
 
@@ -940,31 +888,30 @@ mod cap_tests {
         assert!(skip_cbor_value(&[0x59, 0x00]).is_err());
     }
 
+    /// Audit #544 regression, kept: the input that used to overflow the stack must
+    /// still not overflow it. It is no longer rejected, because Haskell accepts any
+    /// depth (a valid preview transaction nests about 16,000 levels); the walk keeps
+    /// its own heap stack. Runs on a 2 MiB stack, the size of a test or tokio worker.
     #[test]
-    fn skip_cbor_value_deeply_nested_rejected() {
-        // Build CBOR_SKIP_MAX_DEPTH+16 nested array(1) wrappers — exceeds the
-        // cap. The depth was raised from 64 → 1024 in #673 after preview
-        // chunk replay surfaced legitimate Babbage blocks with PlutusData
-        // nesting past 64 levels. Haskell cborg has no nesting limit at all.
-        //
-        // The recursion limit guard is what we're testing, so we run on a
-        // worker thread with a generous stack (the depth check fires before
-        // we overflow, but the Rust recursion still walks ~1040 frames
-        // first; default 2 MB stack is tight on macOS).
+    fn skip_cbor_value_deeply_nested_is_stack_safe_and_accepted() {
         let handle = std::thread::Builder::new()
-            .stack_size(16 * 1024 * 1024)
+            .stack_size(2 * 1024 * 1024)
             .spawn(|| {
-                let depth = CBOR_SKIP_MAX_DEPTH + 16;
-                let mut data = vec![0x81u8; depth];
-                data.push(0x00);
-                skip_cbor_value(&data)
+                for depth in [1024usize + 16, 16_057, 100_000, 1_000_000] {
+                    let mut data = vec![0x81u8; depth];
+                    data.push(0x00);
+                    assert_eq!(skip_cbor_value(&data).unwrap(), depth + 1, "depth {depth}");
+                    // Indefinite arrays: the original fuzz shape (runs of 0x9f).
+                    let mut indef = vec![0x9fu8; depth];
+                    indef.extend(std::iter::repeat_n(0xffu8, depth));
+                    assert_eq!(skip_cbor_value(&indef).unwrap(), 2 * depth, "depth {depth}");
+                    // Truncated: an error, never a panic.
+                    assert!(skip_cbor_value(&data[..data.len() - 1]).is_err());
+                    assert!(skip_cbor_value(&indef[..indef.len() - 1]).is_err());
+                }
             })
             .unwrap();
-        let err = handle.join().unwrap().unwrap_err();
-        let SerializationError::CborDecode(msg) = err else {
-            panic!("expected CborDecode");
-        };
-        assert!(msg.contains("CBOR nesting depth exceeds limit"));
+        handle.join().unwrap();
     }
 
     /// Regression for #673: a PlutusData nesting depth of 80 (real preview

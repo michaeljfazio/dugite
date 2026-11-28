@@ -11,28 +11,53 @@ use crate::proto::v1beta::cardano as pb;
 use dugite_primitives::transaction::PlutusData;
 use num_bigint::Sign;
 
+/// Deepest `PlutusData` nesting mapped structurally into the protobuf message.
+///
+/// A datum may nest about 16,000 levels (Haskell has no limit), but the generated
+/// protobuf types are recursive boxes whose encoder and `Drop` recurse on the native
+/// stack, and protobuf decoders (prost) refuse nesting past 100. Beyond this depth the
+/// remaining subtree is returned as its CBOR in a `bounded_bytes` value, which loses
+/// nothing: clients can decode the CBOR. This is an RPC output shape only; the ledger
+/// stores and validates the full structure.
+const MAX_PROTO_DEPTH: usize = 64;
+
 /// Map a dugite `PlutusData` to its protobuf shape.
 pub fn plutus_data_to_proto(d: &PlutusData) -> pb::PlutusData {
+    plutus_data_to_proto_at(d, 0)
+}
+
+fn plutus_data_to_proto_at(d: &PlutusData, depth: usize) -> pb::PlutusData {
     use pb::plutus_data::PlutusData as Inner;
     let inner = match d {
+        PlutusData::Constr(..) | PlutusData::Map(_) | PlutusData::List(_)
+            if depth >= MAX_PROTO_DEPTH =>
+        {
+            Inner::BoundedBytes(dugite_serialization::encode_plutus_data(d))
+        }
         PlutusData::Constr(tag, fields) => Inner::Constr(pb::Constr {
             tag: *tag as u32,
             // `any_constructor` is a future-compat field for >127 tags; we
             // mirror the spec by leaving it 0 when `tag` fits in 7 bits.
             any_constructor: 0,
-            fields: fields.iter().map(plutus_data_to_proto).collect(),
+            fields: fields
+                .iter()
+                .map(|f| plutus_data_to_proto_at(f, depth + 1))
+                .collect(),
         }),
         PlutusData::Map(pairs) => Inner::Map(pb::PlutusDataMap {
             pairs: pairs
                 .iter()
                 .map(|(k, v)| pb::PlutusDataPair {
-                    key: Some(plutus_data_to_proto(k)),
-                    value: Some(plutus_data_to_proto(v)),
+                    key: Some(plutus_data_to_proto_at(k, depth + 1)),
+                    value: Some(plutus_data_to_proto_at(v, depth + 1)),
                 })
                 .collect(),
         }),
         PlutusData::List(items) => Inner::Array(pb::PlutusDataArray {
-            items: items.iter().map(plutus_data_to_proto).collect(),
+            items: items
+                .iter()
+                .map(|i| plutus_data_to_proto_at(i, depth + 1))
+                .collect(),
         }),
         PlutusData::Integer(bi) => Inner::BigInt(bigint_to_proto(bi)),
         PlutusData::Bytes(b) => Inner::BoundedBytes(b.clone()),
@@ -188,5 +213,40 @@ mod tests {
             pb::plutus_data::PlutusData::Map(m) => assert_eq!(m.pairs.len(), 1),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// A 16,000-level datum (valid on chain) maps without overflowing a 2 MiB stack;
+    /// the part below the structural depth is returned as CBOR bytes.
+    #[test]
+    fn deep_plutus_data_maps_on_a_small_stack_and_keeps_the_tail_as_cbor() {
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let mut d = PlutusData::Integer(num_bigint::BigInt::from(0));
+                for _ in 0..16_057 {
+                    d = PlutusData::List(vec![d]);
+                }
+                let pb_d = plutus_data_to_proto(&d);
+                let mut cur = &pb_d;
+                let mut depth = 0;
+                loop {
+                    match cur.plutus_data.as_ref().unwrap() {
+                        pb::plutus_data::PlutusData::Array(a) => {
+                            cur = &a.items[0];
+                            depth += 1;
+                        }
+                        pb::plutus_data::PlutusData::BoundedBytes(b) => {
+                            assert_eq!(depth, MAX_PROTO_DEPTH);
+                            assert_eq!(b.len(), 16_057 - MAX_PROTO_DEPTH + 1);
+                            break;
+                        }
+                        other => panic!("{other:?}"),
+                    }
+                }
+                drop(pb_d);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

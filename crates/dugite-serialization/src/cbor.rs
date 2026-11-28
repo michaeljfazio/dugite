@@ -426,58 +426,55 @@ fn encode_bounded_plutus_bytes(data: &[u8]) -> Vec<u8> {
     buf
 }
 
-/// Encode PlutusData to CBOR
+/// Encode PlutusData to CBOR.
+///
+/// Iterative, with an explicit work stack and a single output buffer: a datum can
+/// nest as deep as the transaction size allows (Haskell has no depth limit), so a
+/// recursive encoder would overflow the native stack, and re-concatenating each
+/// level's buffer would be quadratic. Definite-length headers mean nothing needs
+/// closing, so a pre-order walk that writes each header and then visits the
+/// children in order produces the bytes directly.
 pub fn encode_plutus_data(data: &PlutusData) -> Vec<u8> {
-    match data {
-        PlutusData::Constr(tag, fields) => {
-            let mut buf = Vec::new();
-            // Use CBOR tag 121 + constructor index for small constructors
-            if *tag < 7 {
-                let cbor_tag = 121 + tag;
-                buf.push(0xd8); // tag (1-byte)
-                buf.push(cbor_tag as u8);
-            } else if *tag < 128 {
-                let cbor_tag = 1280 + (tag - 7);
-                buf.push(0xd9); // tag (2-byte)
-                buf.extend_from_slice(&(cbor_tag as u16).to_be_bytes());
-            } else {
-                // General form: tag 102 wrapping [constructor, fields]
-                buf.push(0xd8); // tag (1-byte)
-                buf.push(0x66); // tag 102
-                                // Encode as [constructor_index, [fields...]]
-                let mut inner = encode_array_header(2);
-                inner.extend(encode_uint(*tag));
-                inner.extend(encode_array_header(fields.len()));
-                for field in fields {
-                    inner.extend(encode_plutus_data(field));
+    let mut out = Vec::new();
+    let mut stack: Vec<&PlutusData> = vec![data];
+    while let Some(node) = stack.pop() {
+        match node {
+            PlutusData::Constr(tag, fields) => {
+                // Use CBOR tag 121 + constructor index for small constructors
+                if *tag < 7 {
+                    let cbor_tag = 121 + tag;
+                    out.push(0xd8); // tag (1-byte)
+                    out.push(cbor_tag as u8);
+                } else if *tag < 128 {
+                    let cbor_tag = 1280 + (tag - 7);
+                    out.push(0xd9); // tag (2-byte)
+                    out.extend_from_slice(&(cbor_tag as u16).to_be_bytes());
+                } else {
+                    // General form: tag 102 wrapping [constructor, [fields...]]
+                    out.push(0xd8); // tag (1-byte)
+                    out.push(0x66); // tag 102
+                    out.extend(encode_array_header(2));
+                    out.extend(encode_uint(*tag));
                 }
-                buf.extend(inner);
-                return buf;
+                out.extend(encode_array_header(fields.len()));
+                stack.extend(fields.iter().rev());
             }
-            buf.extend(encode_array_header(fields.len()));
-            for field in fields {
-                buf.extend(encode_plutus_data(field));
+            PlutusData::Map(entries) => {
+                out.extend(encode_map_header(entries.len()));
+                for (k, v) in entries.iter().rev() {
+                    stack.push(v);
+                    stack.push(k);
+                }
             }
-            buf
+            PlutusData::List(items) => {
+                out.extend(encode_array_header(items.len()));
+                stack.extend(items.iter().rev());
+            }
+            PlutusData::Integer(n) => out.extend(encode_plutus_int(n)),
+            PlutusData::Bytes(b) => out.extend(encode_bounded_plutus_bytes(b)),
         }
-        PlutusData::Map(entries) => {
-            let mut buf = encode_map_header(entries.len());
-            for (k, v) in entries {
-                buf.extend(encode_plutus_data(k));
-                buf.extend(encode_plutus_data(v));
-            }
-            buf
-        }
-        PlutusData::List(items) => {
-            let mut buf = encode_array_header(items.len());
-            for item in items {
-                buf.extend(encode_plutus_data(item));
-            }
-            buf
-        }
-        PlutusData::Integer(n) => encode_plutus_int(n),
-        PlutusData::Bytes(b) => encode_bounded_plutus_bytes(b),
     }
+    out
 }
 
 /// Encode a TransactionInput to CBOR [tx_hash, index]
@@ -525,28 +522,32 @@ pub fn encode_null() -> Vec<u8> {
     vec![0xf6]
 }
 
-/// Encode transaction metadata to CBOR
+/// Encode transaction metadata to CBOR.
+///
+/// Iterative for the same reason as [`encode_plutus_data`]: metadata nests as deep as
+/// the transaction size allows (about 16,000 levels), with no limit in Haskell.
 pub fn encode_metadatum(metadatum: &TransactionMetadatum) -> Vec<u8> {
-    match metadatum {
-        TransactionMetadatum::Int(n) => encode_int(*n),
-        TransactionMetadatum::Bytes(b) => encode_bytes(b),
-        TransactionMetadatum::Text(t) => encode_text(t),
-        TransactionMetadatum::List(items) => {
-            let mut buf = encode_array_header(items.len());
-            for item in items {
-                buf.extend(encode_metadatum(item));
+    let mut out = Vec::new();
+    let mut stack: Vec<&TransactionMetadatum> = vec![metadatum];
+    while let Some(node) = stack.pop() {
+        match node {
+            TransactionMetadatum::Int(n) => out.extend(encode_int(*n)),
+            TransactionMetadatum::Bytes(b) => out.extend(encode_bytes(b)),
+            TransactionMetadatum::Text(t) => out.extend(encode_text(t)),
+            TransactionMetadatum::List(items) => {
+                out.extend(encode_array_header(items.len()));
+                stack.extend(items.iter().rev());
             }
-            buf
-        }
-        TransactionMetadatum::Map(entries) => {
-            let mut buf = encode_map_header(entries.len());
-            for (k, v) in entries {
-                buf.extend(encode_metadatum(k));
-                buf.extend(encode_metadatum(v));
+            TransactionMetadatum::Map(entries) => {
+                out.extend(encode_map_header(entries.len()));
+                for (k, v) in entries.iter().rev() {
+                    stack.push(v);
+                    stack.push(k);
+                }
             }
-            buf
         }
     }
+    out
 }
 
 #[cfg(test)]

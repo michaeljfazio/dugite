@@ -34,8 +34,11 @@
 //!
 //! ## Defensive bounds
 //!
-//! The decoder threads an explicit depth counter (capped at
-//! [`DATA_MAX_DEPTH`]) and rejects:
+//! The decoder has NO nesting limit, as in Haskell: plutus-core `decodeData`
+//! recurses without a depth counter and the only bound on a datum or redeemer is the
+//! transaction size, so a valid one nests about 16,000 levels. Native stack safety
+//! comes from `stacker::maybe_grow` at every level, not from a cap. The decoder
+//! rejects:
 //!
 //! - Definite-length `B` chunks longer than 64 bytes (Haskell
 //!   `decodeBoundedBytes` invariant).
@@ -43,26 +46,11 @@
 //! - Pre-allocations on peer-controlled length headers exceeding the
 //!   remaining buffer size (the same `safe_alloc_capacity` pattern as
 //!   `dugite-serialization::decode::reader`).
-//! - Recursion past [`DATA_MAX_DEPTH`].
 
 use crate::UplcError;
 use minicbor::data::{Tag, Type};
 use minicbor::{Decoder, Encoder};
 use num_bigint::{BigInt, Sign};
-
-/// Maximum nesting depth accepted by the [`Data`] CBOR decoder. The
-/// real on-chain limit is much lower than this; the cap is purely a
-/// DoS guard against pathological adversarial input.
-///
-/// Haskell's `decodeData` has no explicit depth limit (it recurses on
-/// the heap via GHC's native stack) and accepts far deeper nesting than
-/// a naive cap would suggest — see #831 finding 3, which pins a
-/// concrete case (258 nested indefinite lists) that Haskell decodes but
-/// a 256 cap here would false-reject. This value matches
-/// `dugite_serialization`'s consensus-path
-/// `era_alonzo::MAX_PLUTUS_DATA_DEPTH`, so this decoder never
-/// false-rejects a structure the consensus decoder accepts.
-pub const DATA_MAX_DEPTH: usize = 1024;
 
 /// Maximum payload length of a single definite-length byte / bignum
 /// chunk, per the Haskell `decodeBoundedBytes` invariant.
@@ -435,7 +423,7 @@ impl Data {
     ///
     /// Defensive invariants:
     ///
-    ///  - Recursion depth is capped at [`DATA_MAX_DEPTH`].
+    ///  - No depth limit; the stack grows on demand.
     ///  - Definite-length byte / bignum chunks ≤ 64 bytes.
     ///  - `Vec::with_capacity` clamped to `min(declared, remaining_bytes)`.
     ///  - Trailing bytes after the outer value cause a `CborDecode` error.
@@ -715,18 +703,10 @@ fn encode_bytes_raw<W: minicbor::encode::Write>(
 // ---------------------------------------------------------------------------
 
 fn decode_data(d: &mut Decoder<'_>, depth: usize) -> Result<Data, UplcError> {
-    if depth > DATA_MAX_DEPTH {
-        return Err(UplcError::CborDecode(format!(
-            "Data nesting depth exceeds limit ({DATA_MAX_DEPTH})"
-        )));
-    }
     // `decode_data` recurses mutually with `decode_tagged`/`decode_array`/
-    // `decode_map`, so raising DATA_MAX_DEPTH to 1024 (to match the
-    // consensus decoder, #831 finding 3) pushes hundreds of stack frames
-    // in debug builds — enough to overflow the default thread stack
-    // before the depth check itself ever fires. Extend the stack
-    // transparently rather than relying on the depth cap alone to bound
-    // native stack usage, mirroring the flat term decoder's identical
+    // `decode_map`. There is no depth limit (Haskell has none, and a valid
+    // transaction nests about 16,000 levels), so the native stack is extended
+    // transparently at every level, mirroring the flat term decoder's identical
     // use of `stacker::maybe_grow` (`flat/term.rs`).
     stacker::maybe_grow(128 * 1024, 1024 * 1024, || decode_data_inner(d, depth))
 }
@@ -1367,20 +1347,24 @@ mod tests {
     }
 
     #[test]
-    fn rejects_overlydeep_data() {
-        // Hand-craft 1100 nested CBOR-tag-121 (Constr 0) wrappers each
-        // wrapping an empty array, terminating in an empty array.
-        // Goes well past DATA_MAX_DEPTH (1024, matching the consensus
-        // decoder's cap — see #831 finding 3).
-        let mut bytes = Vec::new();
-        for _ in 0..1100 {
-            bytes.push(0xd8); // tag, 1-byte argument
-            bytes.push(121); // tag 121
-            bytes.push(0x81); // array(1)
-        }
-        bytes.push(0x80); // innermost empty array
-        let err = Data::from_cbor(&bytes).expect_err("must reject");
-        assert!(matches!(err, UplcError::CborDecode(_)), "got {err:?}");
+    fn accepts_overly_deep_data_on_a_small_stack() {
+        // Haskell has no Data depth limit: 100k nested Constr wrappers decode.
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let depth = 100_000usize;
+                let mut bytes = Vec::new();
+                for _ in 0..depth {
+                    bytes.push(0xd8); // tag, 1-byte argument
+                    bytes.push(121); // tag 121
+                    bytes.push(0x81); // array(1)
+                }
+                bytes.push(0x80); // innermost empty array
+                let d = Data::from_cbor(&bytes).expect("must accept");
+                assert_eq!(Data::from_cbor(&d.to_cbor().unwrap()).unwrap(), d);
+            })
+            .unwrap();
+        handle.join().unwrap();
     }
 
     #[test]
@@ -1402,7 +1386,7 @@ mod tests {
     /// #832: a machine-*constructed* `Data` value (e.g. built via
     /// repeated `constrData`/`mkCons`/`listData` builtin calls) never
     /// passes through the depth-capped CBOR decoder at all, so it can
-    /// be nested far deeper than [`DATA_MAX_DEPTH`] — a script can
+    /// be nested far deeper than any decoded datum — a script can
     /// cheaply reach ~10^5-10^6 levels within budget. This exercises
     /// every recursive `Data` traversal an adversarial script can
     /// trigger on such a value: `equalsData` (`PartialEq`), the deep

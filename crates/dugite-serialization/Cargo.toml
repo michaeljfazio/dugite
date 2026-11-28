@@ -5,6 +5,7 @@ edition.workspace = true
 description = "CBOR serialization for Cardano wire format compatibility"
 
 [dependencies]
+stacker = "0.1"
 dugite-primitives = { workspace = true }
 minicbor = { workspace = true }
 bytes = { workspace = true }
