@@ -41,10 +41,6 @@ use minicbor::{data::Type, Decoder};
 /// exceed a few hundred entries; 16,384 is generous.
 pub const MAX_METADATA_ENTRIES: u64 = 16_384;
 
-/// Maximum recursive nesting depth in tx metadata. Haskell's metadata
-/// validator rejects anything deeper to prevent stack overflow during decode.
-pub const MAX_METADATA_DEPTH: u32 = 64;
-
 /// Maximum text/bytes length within a single metadatum field. CIP-25 caps
 /// individual fields at 64 bytes; we allow 64 KiB as a generous ceiling.
 pub const MAX_METADATA_FIELD_BYTES: u64 = 65_536;
@@ -55,12 +51,13 @@ pub const MAX_METADATA_FIELD_BYTES: u64 = 65_536;
 /// **Defense against:**
 /// - `array(u64::MAX)` / `map(u64::MAX)` declared-length allocation bombs
 ///   (#554).
-/// - Deeply nested `[[[[...]]]]` stack-overflow attacks.
+/// - Deeply nested `[[[[...]]]]` stack-overflow attacks (stack growth, not a cap).
 /// - Pathological single-field byte/text strings up to `u64::MAX`.
 ///
 /// **Caps applied:**
 /// - `MAX_METADATA_ENTRIES` per Map/List (declared length must satisfy).
-/// - `MAX_METADATA_DEPTH` recursive nesting.
+/// - No nesting limit: Haskell's `decodeMetadatum` has none (`Metadata.hs:153`), so
+///   the recursion runs on a growable stack instead.
 /// - `MAX_METADATA_FIELD_BYTES` per Bytes/Text leaf.
 /// - Physical-realisability check: declared length × 1 byte ≤
 ///   `remaining_input_bytes`.
@@ -76,12 +73,16 @@ fn decode_metadatum_with_depth(
     dec: &mut Decoder<'_>,
     depth: u32,
 ) -> Result<TransactionMetadatum, SerializationError> {
-    if depth > MAX_METADATA_DEPTH {
-        return Err(SerializationError::CborDecode(format!(
-            "metadatum nesting exceeded MAX_METADATA_DEPTH ({MAX_METADATA_DEPTH})"
-        )));
-    }
+    // Unbounded depth, like Haskell; each level runs on a stack that can grow.
+    stacker::maybe_grow(64 * 1024, 1024 * 1024, || {
+        decode_metadatum_level(dec, depth)
+    })
+}
 
+fn decode_metadatum_level(
+    dec: &mut Decoder<'_>,
+    depth: u32,
+) -> Result<TransactionMetadatum, SerializationError> {
     let dt = dec
         .datatype()
         .map_err(|e| SerializationError::CborDecode(e.to_string()))?;
@@ -221,13 +222,12 @@ fn check_collection_cap(
     Ok(())
 }
 
-/// Clamp the pre-allocated `Vec::with_capacity` value to the
-/// `MAX_METADATA_ENTRIES` ceiling. The caller still drives the decode loop by
-/// the declared length, so we never silently truncate — we just cap the
-/// initial allocation. (The cap is enforced separately by
-/// `check_collection_cap`.)
+/// Initial `Vec::with_capacity` for a container: a small constant, never derived
+/// from the declared length. Every open nesting level holds its own `Vec`, so a
+/// length-derived hint multiplies by the depth. The caller still drives the decode
+/// loop by the declared length; the vector grows as items arrive.
 fn cap_capacity(declared: u64) -> usize {
-    declared.min(MAX_METADATA_ENTRIES) as usize
+    declared.min(4) as usize
 }
 
 /// Decode a `TransactionMetadatum` from a raw byte slice using
@@ -362,21 +362,19 @@ mod tests {
     }
 
     #[test]
-    fn rejects_excess_nesting_depth() {
-        // Build an array nested MAX_METADATA_DEPTH + 5 deep.
-        let mut buf = Vec::new();
-        let depth = MAX_METADATA_DEPTH as usize + 5;
-        for _ in 0..depth {
-            // 0x81 = array of length 1
-            write_u8_to_vec(&mut buf, &[0x81]);
-        }
-        // Innermost = 0
-        write_u8_to_vec(&mut buf, &[0x00]);
-        let err = decode_metadatum_from_bytes(&buf).unwrap_err();
-        assert!(
-            format!("{err}").contains("MAX_METADATA_DEPTH") || format!("{err}").contains("depth"),
-            "got: {err}"
-        );
+    fn deep_nesting_is_accepted_on_a_small_stack() {
+        // Haskell has no metadata depth limit; 16,057 is the preview block 4,821,137 depth.
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let depth = 20_000usize;
+                let mut buf = vec![0x81u8; depth];
+                write_u8_to_vec(&mut buf, &[0x00]);
+                decode_metadatum_from_bytes(&buf).expect("deep metadata must decode")
+            })
+            .unwrap();
+        let decoded = handle.join().unwrap();
+        drop(decoded);
     }
 
     #[test]
@@ -412,7 +410,7 @@ mod tests {
             enc.u8(0).unwrap(); // each element = single byte 0x00
         }
         let decoded = decode_metadatum_from_bytes(&buf).unwrap();
-        if let TransactionMetadatum::List(items) = decoded {
+        if let TransactionMetadatum::List(items) = &decoded {
             assert_eq!(items.len(), MAX_METADATA_ENTRIES as usize);
         } else {
             panic!("expected list");

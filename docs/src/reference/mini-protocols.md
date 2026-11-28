@@ -201,7 +201,7 @@ per-protocol sections below give the upstream number.
 | Mux SDU payload read timeout | 30 s after a header arrives (header wait is deliberately unbounded) | `mux/ingress.rs` |
 | Inbound connection idle timeout | 300 s | `connection/manager.rs` |
 | Ingress byte limits | default 4 MB; ChainSync 512 KB; BlockFetch 48 MB; TxSubmission 8 MB; N2C channels 1 MB | `node/peer_connection.rs` |
-| Global CBOR nesting depth cap | 64 | `codec.rs` |
+| Mux boundary walk CBOR nesting depth cap | 64 (the mux sees tag-24 byte envelopes, not the nesting of the transactions and blocks inside them; the typed decoders have no depth limit, as in Haskell) | `codec.rs` |
 | LocalStateQuery query blob cap | 4 KB | `protocol/local_state_query/server.rs` |
 
 ---

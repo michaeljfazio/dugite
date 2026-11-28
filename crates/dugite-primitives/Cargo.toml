@@ -21,6 +21,9 @@ minicbor = { workspace = true }
 sha3 = { workspace = true }
 crc32fast = { workspace = true }
 serde_json = { workspace = true }
+# Stack growth for the unbounded-depth recursion of PlutusData / TransactionMetadatum
+# (Clone, PartialEq, Debug, serde). Already used by dugite-uplc.
+stacker = "0.1"
 
 [dev-dependencies]
 proptest = { workspace = true }

@@ -1678,6 +1678,7 @@ dependencies = [
  "dugite-crypto",
  "dugite-ledger",
  "dugite-primitives",
+ "dugite-serialization",
  "num-bigint",
  "parking_lot",
  "proptest",
@@ -1814,6 +1815,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha3",
+ "stacker",
  "thiserror 2.0.18",
 ]
 
@@ -1863,6 +1865,7 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
+ "stacker",
  "thiserror 2.0.18",
  "tracing",
 ]

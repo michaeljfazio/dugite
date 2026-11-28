@@ -40,6 +40,7 @@ pub(crate) mod primitives;
 pub(crate) mod raw;
 #[allow(dead_code)]
 pub(crate) mod reader;
+pub(crate) mod tree;
 
 /// Rule-level entry points for the node-diversity conformance harness.
 #[cfg(feature = "conformance-rules")]
