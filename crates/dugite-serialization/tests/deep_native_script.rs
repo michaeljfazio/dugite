@@ -229,3 +229,60 @@ fn malformed_deep_scripts_are_rejected() {
         assert!(decode_native_script_cbor(&[0x9f, 0x01, 0x80]).is_err());
     });
 }
+
+/// Containers with several DISTINCT children, nested: the encoder must keep the
+/// children in order (a deep single-child chain cannot tell a reversed stack from a
+/// correct one).
+#[test]
+fn multi_child_scripts_encode_in_order_and_round_trip() {
+    use dugite_primitives::hash::Hash28;
+    use dugite_primitives::time::SlotNo;
+    let key = |b: u8| NativeScript::ScriptPubkey(Hash28::from_bytes([b; 28]).to_hash32_padded());
+    let script = NativeScript::ScriptAll(vec![
+        key(1),
+        NativeScript::ScriptAny(vec![
+            key(2),
+            NativeScript::InvalidBefore(SlotNo(5)),
+            NativeScript::ScriptNOfK(
+                2,
+                vec![
+                    NativeScript::InvalidHereafter(SlotNo(9)),
+                    key(3),
+                    key(4),
+                    NativeScript::ScriptAll(vec![key(5), key(6)]),
+                ],
+            ),
+        ]),
+        NativeScript::InvalidHereafter(SlotNo(1000)),
+    ]);
+    let k = |b: u8| {
+        let mut v = vec![0x82, 0x00, 0x58, 0x1c];
+        v.extend_from_slice(&[b; 28]);
+        v
+    };
+    let mut want = vec![0x82, 0x01, 0x83];
+    want.extend(k(1));
+    want.extend([0x82, 0x02, 0x83]);
+    want.extend(k(2));
+    want.extend([0x82, 0x04, 0x05]);
+    want.extend([0x83, 0x03, 0x02, 0x84]);
+    want.extend([0x82, 0x05, 0x09]);
+    want.extend(k(3));
+    want.extend(k(4));
+    want.extend([0x82, 0x01, 0x82]);
+    want.extend(k(5));
+    want.extend(k(6));
+    want.extend([0x82, 0x05, 0x19, 0x03, 0xe8]);
+    assert_eq!(encode_native_script(&script), want);
+    assert!(decode_native_script_cbor(&want).expect("decode") == script);
+}
+
+/// Conway: a LEAF whose outer array declares the wrong length is rejected
+/// (`decodeRecordSum`'s `matchSize`), e.g. `[5, 2000]` written as `array(3)`.
+#[test]
+fn conway_rejects_a_leaf_with_the_wrong_declared_length() {
+    assert!(decode_native_script_cbor(&[0x83, 0x05, 0x19, 0x07, 0xd0]).is_err());
+    assert!(decode_native_script_cbor(&[0x81, 0x05, 0x19, 0x07, 0xd0]).is_err());
+    // The right length is accepted.
+    assert!(decode_native_script_cbor(&[0x82, 0x05, 0x19, 0x07, 0xd0]).is_ok());
+}

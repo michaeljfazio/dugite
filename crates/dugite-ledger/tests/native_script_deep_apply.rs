@@ -39,6 +39,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 const SCRIPT_INPUT_ID: [u8; 32] = [0x38; 32];
 const PLAIN_INPUT_ID: [u8; 32] = [0x77; 32];
+/// A distinct input, hence a distinct tx id, for the negative control: the WARN log
+/// sink is process-global and keyed by tx id, so sharing an id with a positive test
+/// leaks the rejection into it under a single-process runner (`cargo test`).
+const NEGATIVE_INPUT_ID: [u8; 32] = [0x39; 32];
 const FEE: u64 = 2_000_000;
 const INPUT_VALUE: u64 = 10_000_000;
 const BIG_INPUT_VALUE: u64 = 400_000_000;
@@ -400,15 +404,15 @@ fn deep_native_script_that_fails_is_rejected() {
     on_small_stack(|| {
         let build = |d: usize| {
             let s = deep_script(d, 500);
-            tx_cbor(&SCRIPT_INPUT_ID, INPUT_VALUE, Some(&s), None)
+            tx_cbor(&NEGATIVE_INPUT_ID, INPUT_VALUE, Some(&s), None)
         };
         let depth = max_fitting_depth(build);
         let script = deep_script(depth, 500); // `ttl 1000 <= lock 500` is false
-        let cbor = tx_cbor(&SCRIPT_INPUT_ID, INPUT_VALUE, Some(&script), None);
+        let cbor = tx_cbor(&NEGATIVE_INPUT_ID, INPUT_VALUE, Some(&script), None);
         let tx = decode_transaction(CONWAY_ERA_ID, &cbor).expect("decode");
         let (ledger, utxo) = ledger_at(
             10,
-            vec![(txin(SCRIPT_INPUT_ID), native_locked_out(&script))],
+            vec![(txin(NEGATIVE_INPUT_ID), native_locked_out(&script))],
         );
         let errors = mempool_errors(&tx, &utxo, &ledger, cbor.len() as u64);
         assert!(
