@@ -38,69 +38,66 @@ pub fn encode_script_ref(script_ref: &ScriptRef) -> Vec<u8> {
 }
 
 /// Encode a native script
+///
+/// Iterative: nesting is unbounded (as in Haskell, `Allegra/Scripts.hs:235-245`), so a
+/// valid script can be about 5,000 levels deep and recursion would overflow a 2 MiB
+/// thread. The encoding is a pre-order concatenation in which a container's header
+/// carries only its child COUNT, so an explicit stack of pending nodes suffices.
 pub fn encode_native_script(script: &NativeScript) -> Vec<u8> {
-    match script {
-        NativeScript::ScriptPubkey(hash) => {
-            let mut buf = encode_array_header(2);
-            buf.extend(encode_uint(0));
-            // Native script key hashes are 28 bytes (AddrKeyhash) on the wire
-            // Our type stores them padded to Hash32, so truncate back to 28
-            buf.extend(encode_bytes(&hash.as_ref()[..28]));
-            buf
-        }
-        NativeScript::ScriptAll(scripts) => {
-            let mut buf = encode_array_header(2);
-            buf.extend(encode_uint(1));
-            buf.extend(encode_array_header(scripts.len()));
-            for s in scripts {
-                buf.extend(encode_native_script(s));
+    let mut out = Vec::new();
+    let mut pending: Vec<&NativeScript> = vec![script];
+    while let Some(node) = pending.pop() {
+        match node {
+            NativeScript::ScriptPubkey(hash) => {
+                out.extend(encode_array_header(2));
+                out.extend(encode_uint(0));
+                // Native script key hashes are 28 bytes (AddrKeyhash) on the wire
+                // Our type stores them padded to Hash32, so truncate back to 28
+                out.extend(encode_bytes(&hash.as_ref()[..28]));
             }
-            buf
-        }
-        NativeScript::ScriptAny(scripts) => {
-            let mut buf = encode_array_header(2);
-            buf.extend(encode_uint(2));
-            buf.extend(encode_array_header(scripts.len()));
-            for s in scripts {
-                buf.extend(encode_native_script(s));
+            NativeScript::ScriptAll(scripts) => {
+                out.extend(encode_array_header(2));
+                out.extend(encode_uint(1));
+                out.extend(encode_array_header(scripts.len()));
+                pending.extend(scripts.iter().rev());
             }
-            buf
-        }
-        NativeScript::ScriptNOfK(n, scripts) => {
-            let mut buf = encode_array_header(3);
-            buf.extend(encode_uint(3));
-            buf.extend(encode_uint(*n as u64));
-            buf.extend(encode_array_header(scripts.len()));
-            for s in scripts {
-                buf.extend(encode_native_script(s));
+            NativeScript::ScriptAny(scripts) => {
+                out.extend(encode_array_header(2));
+                out.extend(encode_uint(2));
+                out.extend(encode_array_header(scripts.len()));
+                pending.extend(scripts.iter().rev());
             }
-            buf
-        }
-        NativeScript::InvalidBefore(slot) => {
-            let mut buf = encode_array_header(2);
-            buf.extend(encode_uint(4));
-            buf.extend(encode_uint(slot.0));
-            buf
-        }
-        NativeScript::InvalidHereafter(slot) => {
-            let mut buf = encode_array_header(2);
-            buf.extend(encode_uint(5));
-            buf.extend(encode_uint(slot.0));
-            buf
-        }
-        NativeScript::RequireGuard(cred) => {
-            // Dijkstra (PV12+): tag 6 = DijkstraRequireGuard credential.
-            //
-            // Wire shape: `array(2) [uint 6, credential]` where
-            // `credential = [type, hash28]` (the standard Conway encoding).
-            // See `Cardano.Ledger.Dijkstra.Scripts.DijkstraRequireGuard`
-            // (`Sum DijkstraRequireGuard 6`). Issue #475 Phase 3.5.
-            let mut buf = encode_array_header(2);
-            buf.extend(encode_uint(6));
-            buf.extend(super::certificate::encode_credential(cred));
-            buf
+            NativeScript::ScriptNOfK(n, scripts) => {
+                out.extend(encode_array_header(3));
+                out.extend(encode_uint(3));
+                out.extend(encode_uint(*n as u64));
+                out.extend(encode_array_header(scripts.len()));
+                pending.extend(scripts.iter().rev());
+            }
+            NativeScript::InvalidBefore(slot) => {
+                out.extend(encode_array_header(2));
+                out.extend(encode_uint(4));
+                out.extend(encode_uint(slot.0));
+            }
+            NativeScript::InvalidHereafter(slot) => {
+                out.extend(encode_array_header(2));
+                out.extend(encode_uint(5));
+                out.extend(encode_uint(slot.0));
+            }
+            NativeScript::RequireGuard(cred) => {
+                // Dijkstra (PV12+): tag 6 = DijkstraRequireGuard credential.
+                //
+                // Wire shape: `array(2) [uint 6, credential]` where
+                // `credential = [type, hash28]` (the standard Conway encoding).
+                // See `Cardano.Ledger.Dijkstra.Scripts.DijkstraRequireGuard`
+                // (`Sum DijkstraRequireGuard 6`). Issue #475 Phase 3.5.
+                out.extend(encode_array_header(2));
+                out.extend(encode_uint(6));
+                out.extend(super::certificate::encode_credential(cred));
+            }
         }
     }
+    out
 }
 
 /// Encode a redeemer tag
