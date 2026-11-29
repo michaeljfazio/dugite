@@ -16,8 +16,8 @@
 
 use dugite_primitives::block::{Block, BlockHeader};
 use dugite_primitives::transaction::{
-    AuxiliaryData, OutputDatum, SubTransaction, Transaction, TransactionBody, TransactionOutput,
-    TransactionWitnessSet,
+    AuxiliaryData, OutputDatum, ScriptRef, SubTransaction, Transaction, TransactionBody,
+    TransactionOutput, TransactionWitnessSet,
 };
 
 use super::HarnessDefect;
@@ -30,6 +30,7 @@ use super::HarnessDefect;
 pub const PRESERVED_BYTES_FIELDS: &[(&str, &str)] = &[
     ("TransactionOutput", "raw_cbor"),
     ("OutputDatum::InlineDatum", "raw_cbor"),
+    ("ScriptRef::NativeScript", "raw_cbor"),
     ("Transaction", "raw_cbor"),
     ("Transaction", "raw_body_cbor"),
     ("Transaction", "raw_witness_cbor"),
@@ -48,8 +49,6 @@ pub const PRESERVED_BYTES_FIELDS: &[(&str, &str)] = &[
 pub const NOT_PRESERVED_BYTES: &[(&str, &str, &str)] = &[
     ("Addr28Decoded", "address", "an address or reward account: the item's own value"),
     ("AssetName", "0", "the asset name: the item's own value"),
-    ("ByteBuf", "0", "a serde helper inside `raw_bytes_serde`: transient while (de)serializing `TransactionOutput.raw_cbor`, never part of a decoded item"),
-    ("Bytes", "0", "a serde helper inside `raw_bytes_serde`: a borrowed view of `TransactionOutput.raw_cbor` while serializing, never part of a decoded item"),
     ("AuxiliaryData", "plutus_v1_scripts", "a Plutus script: a byte string that is the item's value; the CBOR wrapper around it is not kept"),
     ("AuxiliaryData", "plutus_v2_scripts", "a Plutus script: a byte string that is the item's value; the CBOR wrapper around it is not kept"),
     ("AuxiliaryData", "plutus_v3_scripts", "a Plutus script: a byte string that is the item's value; the CBOR wrapper around it is not kept"),
@@ -172,7 +171,6 @@ no_preserved_bytes!(
     dugite_primitives::transaction::TransactionMetadatum,
     dugite_primitives::transaction::Relay,
     dugite_primitives::transaction::PoolMetadata,
-    dugite_primitives::transaction::ScriptRef,
     dugite_primitives::transaction::AccountBalanceInterval,
     dugite_primitives::credentials::Credential,
     dugite_primitives::block::ProtocolVersion,
@@ -217,9 +215,32 @@ impl Scrub for OutputDatum {
     }
 }
 
+impl Scrub for ScriptRef {
+    fn scrub(&mut self) -> Vec<&'static str> {
+        let mut found = Vec::new();
+        if let ScriptRef::NativeScript { raw_cbor, .. } = self {
+            if raw_cbor.take().is_some() {
+                found.push("NativeScript.raw_cbor");
+            }
+        }
+        found
+    }
+    fn populated(&self) -> Vec<&'static str> {
+        match self {
+            ScriptRef::NativeScript {
+                raw_cbor: Some(_), ..
+            } => vec!["NativeScript.raw_cbor"],
+            _ => Vec::new(),
+        }
+    }
+}
+
 impl Scrub for TransactionOutput {
     fn scrub(&mut self) -> Vec<&'static str> {
         let mut found = self.datum.scrub();
+        if let Some(script_ref) = self.script_ref.as_mut() {
+            found.extend(script_ref.scrub());
+        }
         if self.raw_cbor.take().is_some() {
             found.push("TransactionOutput.raw_cbor");
         }
@@ -227,6 +248,9 @@ impl Scrub for TransactionOutput {
     }
     fn populated(&self) -> Vec<&'static str> {
         let mut found = self.datum.populated();
+        if let Some(script_ref) = &self.script_ref {
+            found.extend(script_ref.populated());
+        }
         if self.raw_cbor.is_some() {
             found.push("TransactionOutput.raw_cbor");
         }

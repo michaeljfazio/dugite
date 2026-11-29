@@ -1,17 +1,25 @@
-//! A stored `TransactionOutput` must keep its ORIGINAL wire bytes (#1275).
+//! A stored reference NATIVE script must keep its ORIGINAL bytes (#1275).
 //!
-//! A reference NATIVE script is hashed over its original bytes:
-//! `hashScript = hashWith (\x -> scriptPrefixTag x <> originalBytes x)`
-//! (cardano-ledger f649f9751074d2ab3de033fc3912f29c9862c1f5,
-//! `libs/cardano-ledger-core/src/Cardano/Ledger/Core.hs:603-608`), and a
-//! `Timelock` is a `MemoBytes` (`eras/allegra/impl/src/Cardano/Ledger/Allegra/Scripts.hs:253`)
-//! whose `originalBytes` is the memoized `mbBytes`
-//! (`libs/cardano-ledger-core/src/Cardano/Ledger/MemoBytes/Internal.hs:194-196`).
-//! dugite recovers those bytes from the output's `raw_cbor`
-//! (`reference_native_script_original_bytes`, the #862 rules). When the LSM
-//! UTxO store or a ledger snapshot dropped `raw_cbor`, a script written with
-//! indefinite-length arrays was hashed over a canonical re-encode instead, and
-//! a transaction cardano-node accepted was rejected with `MissingScriptWitness`.
+//! cardano-ledger f649f9751074d2ab3de033fc3912f29c9862c1f5:
+//!
+//! * `hashScript = hashWith (\x -> scriptPrefixTag x <> originalBytes x)`
+//!   (`libs/cardano-ledger-core/src/Cardano/Ledger/Core.hs:603-608`);
+//! * a native script is `newtype Timelock era = MkTimelock (MemoBytes ...)`
+//!   (`eras/allegra/impl/src/Cardano/Ledger/Allegra/Scripts.hs:253`), whose
+//!   `originalBytes`/`originalBytesSize` are the memoized bytes
+//!   (`libs/cardano-ledger-core/src/Cardano/Ledger/MemoBytes/Internal.hs:194-196`);
+//! * `BabbageTxOut` keeps the reference script as `Script era`
+//!   (`eras/babbage/impl/src/Cardano/Ledger/Babbage/TxOut.hs:145-149`), so the
+//!   memo bytes live as long as the UTxO does.
+//!
+//! dugite now keeps those bytes on `ScriptRef::NativeScript` itself. Before,
+//! it recovered them from the whole output's `raw_cbor`, which the LSM store
+//! and ledger snapshots never persisted. A script written with
+//! indefinite-length arrays then got the wrong hash after a restart, and a
+//! transaction cardano-node accepted was rejected with `MissingScriptWitness`;
+//! TxInfo `referenceScript` was wrong on every path; and the Conway
+//! reference-script fee was sized by the re-encode instead of
+//! `originalBytesSize`.
 //!
 //! Every transaction here is REAL preprod data (see
 //! `tests/fixtures/utxo_raw_cbor_1275/README.md`). Each spending tx has one
@@ -27,7 +35,9 @@ use dugite_ledger::validation::{
 };
 use dugite_ledger::LedgerState;
 use dugite_primitives::protocol_params::ProtocolParameters;
-use dugite_primitives::transaction::{ScriptRef, Transaction, TransactionInput, TransactionOutput};
+use dugite_primitives::transaction::{
+    NativeScript, ScriptRef, Transaction, TransactionInput, TransactionOutput,
+};
 use dugite_serialization::decode_transaction;
 
 const CONWAY_ERA_ID: u16 = 6;
@@ -35,6 +45,32 @@ const FIXTURES: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/utxo_raw_cbor_1275"
 );
+
+// ── API boundary ─────────────────────────────────────────────────────────────
+//
+// The only code here that names the shape of `ScriptRef::NativeScript`.
+
+/// The decoded native reference script of `out`.
+fn native_ref(out: &TransactionOutput) -> &NativeScript {
+    match &out.script_ref {
+        Some(ScriptRef::NativeScript { script, .. }) => script,
+        other => panic!("expected a native reference script, got {other:?}"),
+    }
+}
+
+/// `out` with every copy of its original bytes removed: the output's own
+/// `raw_cbor` and the reference script's memo bytes. What a store that
+/// dropped them would hand back.
+fn without_original_bytes(out: &TransactionOutput) -> TransactionOutput {
+    let mut out = out.clone();
+    out.raw_cbor = None;
+    if let Some(ScriptRef::NativeScript { raw_cbor, .. }) = &mut out.script_ref {
+        *raw_cbor = None;
+    }
+    out
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 
 /// One preprod case: a producing tx whose outputs #0 (reference script) and
 /// #1 (script-locked) are consumed by a spending tx in a later block.
@@ -87,10 +123,6 @@ fn produced_utxos(case: &Case) -> Vec<(TransactionInput, TransactionOutput)> {
     (0..2u32)
         .map(|index| {
             let output = producing.body.outputs[index as usize].clone();
-            assert!(
-                output.raw_cbor.is_some(),
-                "the decoder keeps every output's wire bytes"
-            );
             (
                 TransactionInput {
                     transaction_id: producing.hash,
@@ -100,6 +132,24 @@ fn produced_utxos(case: &Case) -> Vec<(TransactionInput, TransactionOutput)> {
             )
         })
         .collect()
+}
+
+/// The script's original bytes, recovered from the producing tx's wire bytes
+/// independently of the decoder's `ScriptRef`.
+fn original_script_bytes(out: &TransactionOutput) -> Vec<u8> {
+    dugite_serialization::reference_native_script_original_bytes(
+        out.raw_cbor
+            .as_deref()
+            .expect("decoded output keeps its wire bytes"),
+        dugite_primitives::era::Era::Conway,
+    )
+    .expect("original script bytes are recoverable from the output's wire bytes")
+}
+
+fn native_hash_hex(bytes: &[u8]) -> String {
+    let mut tagged = vec![0x00];
+    tagged.extend_from_slice(bytes);
+    dugite_primitives::hash::blake2b_224(&tagged).to_hex()
 }
 
 /// Mainnet-default parameters at PV10 (Conway), as in `redeemer_order_real_txs.rs`.
@@ -113,11 +163,10 @@ fn params() -> ProtocolParameters {
     p
 }
 
-fn validate(case: &Case, utxo: &UtxoSet) -> Result<(), Vec<ValidationError>> {
-    let tx = decode(case.spending_file, case.spending_hash);
+fn validate_tx(case: &Case, tx: &Transaction, utxo: &UtxoSet) -> Result<(), Vec<ValidationError>> {
     let size = tx.raw_cbor.as_ref().map_or(0, |c| c.len() as u64);
     validate_transaction_with_context(
-        &tx,
+        tx,
         utxo,
         &params(),
         case.spending_slot,
@@ -125,6 +174,10 @@ fn validate(case: &Case, utxo: &UtxoSet) -> Result<(), Vec<ValidationError>> {
         None,
         ValidationContext::default(),
     )
+}
+
+fn validate(case: &Case, utxo: &UtxoSet) -> Result<(), Vec<ValidationError>> {
+    validate_tx(case, &decode(case.spending_file, case.spending_hash), utxo)
 }
 
 fn in_memory(utxos: &[(TransactionInput, TransactionOutput)]) -> UtxoSet {
@@ -144,67 +197,93 @@ fn assert_accepted(case: &Case, utxo: &UtxoSet, path: &str) {
     }
 }
 
-fn assert_same_outputs(
+/// The stored reference script must come back whole, original bytes included.
+fn assert_same_script_refs(
     original: &[(TransactionInput, TransactionOutput)],
-    read_back: &dyn Fn(&TransactionInput) -> Option<TransactionOutput>,
+    read_back: &[TransactionOutput],
     path: &str,
 ) {
-    for (input, output) in original {
-        let got = read_back(input).unwrap_or_else(|| panic!("{path}: {input:?} missing"));
+    for ((_, want), got) in original.iter().zip(read_back) {
         assert_eq!(
-            got.raw_cbor, output.raw_cbor,
-            "{path}: the stored output must keep its original wire bytes"
-        );
-        assert_eq!(
-            &got, output,
-            "{path}: the stored output must round-trip whole"
+            got.script_ref, want.script_ref,
+            "{path}: the stored reference script must keep its original bytes"
         );
     }
 }
 
+/// Write the outputs to an LSM store, close it, reopen it and read them back.
+fn lsm_round_trip(utxos: &[(TransactionInput, TransactionOutput)]) -> Vec<TransactionOutput> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("utxo-store");
+    {
+        let mut store = UtxoStore::open(&path).unwrap();
+        for (input, output) in utxos {
+            store.insert(input.clone(), output.clone());
+        }
+    }
+    let store = UtxoStore::open(&path).unwrap();
+    utxos
+        .iter()
+        .map(|(i, _)| store.lookup(i).expect("stored"))
+        .collect()
+}
+
+/// Save the outputs in a ledger snapshot and load it back.
+fn snapshot_round_trip(utxos: &[(TransactionInput, TransactionOutput)]) -> Vec<TransactionOutput> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger-snapshot.bin");
+    let mut state = LedgerState::new(params());
+    for (input, output) in utxos {
+        state.utxo.utxo_set.insert(input.clone(), output.clone());
+    }
+    state.save_snapshot(&path).unwrap();
+    let loaded = LedgerState::load_snapshot(&path).unwrap();
+    utxos
+        .iter()
+        .map(|(i, _)| loaded.utxo.utxo_set.lookup(i).expect("stored"))
+        .collect()
+}
+
+/// The `referenceScript` hash a Plutus script sees for `out` in TxInfo.
+///
+/// Mirrors the production path: `plutus.rs` hands the evaluator the output's
+/// wire bytes, or a re-encode when it has none; `phase_two` decodes them with
+/// `decode_transaction_output`; `output_to_plutus` builds the TxInfo output.
+fn txinfo_reference_script_hash(out: &TransactionOutput) -> String {
+    let cbor = out
+        .raw_cbor
+        .clone()
+        .unwrap_or_else(|| dugite_serialization::encode_transaction_output(out));
+    let decoded = dugite_serialization::decode_transaction_output(CONWAY_ERA_ID, &cbor)
+        .expect("the evaluator decodes the output");
+    let txout = dugite_uplc::tx_info_populate::output_to_plutus(&decoded).expect("TxInfo output");
+    hex::encode(txout.reference_script.expect("referenceScript is set"))
+}
+
 /// The fixtures exercise the defect: output #0's reference script hashes to
 /// the script credential only over its ORIGINAL bytes, never over a
-/// re-encode. Without this, the persistence tests below could pass on a
-/// script whose re-encode happens to be byte-identical.
+/// re-encode. Without this, the tests below could pass on a script whose
+/// re-encode happens to be byte-identical.
 #[test]
 fn fixtures_carry_a_script_whose_reencode_hashes_differently() {
     for case in CASES {
         let utxos = produced_utxos(case);
         let (_, ref_out) = &utxos[0];
-        let Some(ScriptRef::NativeScript(ns)) = &ref_out.script_ref else {
-            panic!(
-                "output #0 of {} carries a native reference script",
-                case.producing_hash
-            );
-        };
-        let original = dugite_serialization::reference_native_script_original_bytes(
-            ref_out.raw_cbor.as_deref().unwrap(),
-            dugite_primitives::era::Era::Conway,
-        )
-        .expect("original script bytes are recoverable from the output's raw CBOR");
-        let hash_of = |bytes: &[u8]| {
-            let mut tagged = vec![0x00];
-            tagged.extend_from_slice(bytes);
-            dugite_primitives::hash::blake2b_224(&tagged).to_hex()
-        };
-        assert_eq!(hash_of(&original), case.script_hash);
-        let reencoded = dugite_serialization::encode_native_script(ns);
+        let original = original_script_bytes(ref_out);
+        assert_eq!(native_hash_hex(&original), case.script_hash);
+        let reencoded = dugite_serialization::encode_native_script(native_ref(ref_out));
         assert_ne!(
-            hash_of(&reencoded),
+            native_hash_hex(&reencoded),
             case.script_hash,
             "the re-encode must differ, or this fixture cannot detect the defect"
-        );
-        assert!(
-            original.contains(&0x9f),
-            "the original script uses an indefinite-length array"
         );
     }
 }
 
 /// Baseline: straight from the decoder, the txs are accepted. Negative
-/// control: with the bytes stripped (what LSM and snapshot round-trips did),
-/// they are rejected for a missing script witness. Together these prove the
-/// persistence tests below measure exactly the lost-bytes defect.
+/// control: with every copy of the original bytes removed, they are rejected
+/// for a missing script witness. Together these prove the persistence tests
+/// below measure exactly the lost-bytes defect.
 #[test]
 fn decoded_outputs_are_accepted_and_stripped_outputs_are_not() {
     for case in CASES {
@@ -213,11 +292,7 @@ fn decoded_outputs_are_accepted_and_stripped_outputs_are_not() {
 
         let stripped: Vec<_> = utxos
             .iter()
-            .map(|(i, o)| {
-                let mut o = o.clone();
-                o.raw_cbor = None;
-                (i.clone(), o)
-            })
+            .map(|(i, o)| (i.clone(), without_original_bytes(o)))
             .collect();
         let errors = validate(case, &in_memory(&stripped)).expect_err("stripped bytes");
         assert!(
@@ -229,9 +304,10 @@ fn decoded_outputs_are_accepted_and_stripped_outputs_are_not() {
     }
 }
 
-/// LSM store: write, close, reopen, read, spend.
+/// LSM store: write, close, reopen, read, spend. Also through the store's
+/// named snapshot (what `snapshot-convert` reads).
 #[test]
-fn lsm_store_keeps_original_output_bytes_across_reopen() {
+fn lsm_store_keeps_original_script_bytes_across_reopen() {
     for case in CASES {
         let utxos = produced_utxos(case);
         let dir = tempfile::tempdir().unwrap();
@@ -244,51 +320,166 @@ fn lsm_store_keeps_original_output_bytes_across_reopen() {
             store.save_snapshot("ledger").unwrap();
         }
 
-        // Reopen the live store (what a restarted node does).
         let mut store = UtxoStore::open(&path).unwrap();
         store.count_entries();
-        let reread: Vec<_> = utxos.iter().map(|(i, _)| store.lookup(i)).collect();
+        let reread: Vec<_> = utxos
+            .iter()
+            .map(|(i, _)| store.lookup(i).unwrap())
+            .collect();
         let mut set = UtxoSet::new();
         set.attach_store(store);
         assert_accepted(case, &set, "LSM reopen");
-        assert_same_outputs(&utxos, &|i| reread[i.index as usize].clone(), "LSM reopen");
+        assert_same_script_refs(&utxos, &reread, "LSM reopen");
         drop(set);
 
-        // And the store's named snapshot (what `snapshot-convert` reads).
         let mut snap = UtxoStore::open_from_snapshot(&path, "ledger").unwrap();
         snap.count_entries();
-        let reread: Vec<_> = utxos.iter().map(|(i, _)| snap.lookup(i)).collect();
+        let reread: Vec<_> = utxos.iter().map(|(i, _)| snap.lookup(i).unwrap()).collect();
         let mut set = UtxoSet::new();
         set.attach_store(snap);
         assert_accepted(case, &set, "LSM snapshot");
-        assert_same_outputs(
-            &utxos,
-            &|i| reread[i.index as usize].clone(),
-            "LSM snapshot",
-        );
+        assert_same_script_refs(&utxos, &reread, "LSM snapshot");
     }
 }
 
 /// Ledger snapshot (in-memory UTxO backend): save, load, spend.
 #[test]
-fn ledger_snapshot_keeps_original_output_bytes() {
+fn ledger_snapshot_keeps_original_script_bytes() {
     for case in CASES {
         let utxos = produced_utxos(case);
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("ledger-snapshot.bin");
+        let reread = snapshot_round_trip(&utxos);
+        let loaded = in_memory(
+            &utxos
+                .iter()
+                .map(|(i, _)| i.clone())
+                .zip(reread.iter().cloned())
+                .collect::<Vec<_>>(),
+        );
+        assert_accepted(case, &loaded, "ledger snapshot");
+        assert_same_script_refs(&utxos, &reread, "ledger snapshot");
+    }
+}
 
-        let mut state = LedgerState::new(params());
-        for (input, output) in &utxos {
-            state.utxo.utxo_set.insert(input.clone(), output.clone());
+/// Plutus TxInfo `referenceScript` is `hashScript` of the script, so it must
+/// be the script's real hash on every path a stored output takes. It used to
+/// re-encode the script on all of them, giving `f9fb32c0...` for
+/// `8ec13824#0` instead of `a5dd2449...`.
+#[test]
+fn txinfo_reference_script_hash_is_the_script_hash_on_every_path() {
+    for case in CASES {
+        let utxos = produced_utxos(case);
+        let paths = [
+            ("decoder", utxos[0].1.clone()),
+            ("LSM round trip", lsm_round_trip(&utxos)[0].clone()),
+            (
+                "snapshot round trip",
+                snapshot_round_trip(&utxos)[0].clone(),
+            ),
+        ];
+        for (path, out) in paths {
+            assert_eq!(
+                txinfo_reference_script_hash(&out),
+                case.script_hash,
+                "TxInfo referenceScript of {}#0 via {path}",
+                case.producing_hash
+            );
         }
-        state.save_snapshot(&path).unwrap();
+    }
+}
 
-        let loaded = LedgerState::load_snapshot(&path).unwrap();
-        assert_accepted(case, &loaded.utxo.utxo_set, "ledger snapshot");
-        assert_same_outputs(
-            &utxos,
-            &|i| loaded.utxo.utxo_set.lookup(i),
-            "ledger snapshot",
+/// A non-canonical but valid native script that is LONGER than its re-encode:
+/// `RequireAnyOf` over 20 `RequireTimeStart 5`, each slot written as an 8-byte
+/// integer (`1b 00 00 00 00 00 00 00 05`) instead of the one-byte `05`. CBOR
+/// decoders accept the long form, as Haskell's does; a re-encode is 160 B
+/// shorter.
+fn long_noncanonical_script() -> Vec<u8> {
+    let mut script = vec![0x82, 0x02, 0x94];
+    for _ in 0..20 {
+        script.extend_from_slice(&[0x82, 0x04, 0x1b, 0, 0, 0, 0, 0, 0, 0, 0x05]);
+    }
+    script
+}
+
+/// `like` with its reference script replaced by `script_cbor`, built the way
+/// block application builds a stored output: by decoding its wire CBOR.
+fn output_with_native_ref(like: &TransactionOutput, script_cbor: &[u8]) -> TransactionOutput {
+    use dugite_serialization::{encode_bytes, encode_map_header, encode_tag, encode_uint};
+    let mut script_ref = vec![0x82, 0x00];
+    script_ref.extend_from_slice(script_cbor);
+    let mut cbor = encode_map_header(3);
+    cbor.extend(encode_uint(0));
+    cbor.extend(encode_bytes(&like.address.to_bytes()));
+    cbor.extend(encode_uint(1));
+    cbor.extend(encode_uint(like.value.coin.0));
+    cbor.extend(encode_uint(3));
+    cbor.extend(encode_tag(24));
+    cbor.extend(encode_bytes(&script_ref));
+    dugite_serialization::decode_transaction_output(CONWAY_ERA_ID, &cbor)
+        .expect("a valid Conway output")
+}
+
+/// The Conway reference-script fee is charged on `originalBytesSize` of each
+/// reference script: `txNonDistinctRefScriptsSize` sums `originalBytesSize`
+/// (cardano-ledger f649f975 `eras/conway/impl/src/Cardano/Ledger/Conway/UTxO.hs:166-170`),
+/// the same total that the per-tx and per-block reference-script size limits
+/// read. Sizing by the re-encode under-charges a script that is longer than
+/// its re-encode, so dugite would accept (or forge) a tx whose fee Haskell
+/// rejects.
+///
+/// The real fixture scripts are as long as their re-encodes (only their
+/// bytes differ), so this test puts a synthetic non-canonical script in the
+/// reference input of the real spending tx. The tx then also fails for a
+/// missing script witness; the test reads only the `FeeTooSmall` minimum.
+#[test]
+fn reference_script_fee_is_charged_on_the_original_script_length() {
+    let case = &CASE_5182921;
+    let mut utxos = produced_utxos(case);
+    let script = long_noncanonical_script();
+    utxos[0].1 = output_with_native_ref(&utxos[0].1, &script);
+
+    let original_len = script.len() as u64;
+    let reencoded_len =
+        dugite_serialization::encode_native_script(native_ref(&utxos[0].1)).len() as u64;
+    assert_eq!((original_len, reencoded_len), (223, 63));
+    let price = params().min_fee_ref_script_cost_per_byte;
+    let ref_fee = |len: u64| len * price.numerator / price.denominator;
+
+    // The minimum fee dugite demands, read from `FeeTooSmall`.
+    let minimum = |utxos: &[(TransactionInput, TransactionOutput)], fee: u64| {
+        let mut tx = decode(case.spending_file, case.spending_hash);
+        tx.body.fee = dugite_primitives::value::Lovelace(fee);
+        let errors = validate_tx(case, &tx, &in_memory(utxos))
+            .err()
+            .unwrap_or_default();
+        errors.iter().find_map(|e| match e {
+            ValidationError::FeeTooSmall { minimum, .. } => Some(*minimum),
+            _ => None,
+        })
+    };
+
+    // Base: the same tx with no reference script at all.
+    let mut no_ref = utxos.clone();
+    no_ref[0].1.script_ref = None;
+    no_ref[0].1.raw_cbor = None;
+    let base = minimum(&no_ref, 0).expect("a zero fee is too small");
+
+    for (path, stored) in [
+        ("decoder", utxos.iter().map(|(_, o)| o.clone()).collect()),
+        ("LSM round trip", lsm_round_trip(&utxos)),
+        ("snapshot round trip", snapshot_round_trip(&utxos)),
+    ] {
+        let stored: Vec<_> = utxos.iter().map(|(i, _)| i.clone()).zip(stored).collect();
+        assert_eq!(
+            minimum(&stored, 0),
+            Some(base + ref_fee(original_len)),
+            "{path}: the reference-script fee is charged on the original \
+             {original_len} B, not the {reencoded_len} B re-encode"
+        );
+        // It decides: a fee covering only the re-encode is too small, as in Haskell.
+        let short = base + ref_fee(reencoded_len);
+        assert!(
+            minimum(&stored, short).is_some(),
+            "{path}: a fee of {short} covers only the re-encode and must be rejected"
         );
     }
 }

@@ -9,7 +9,7 @@ page only covers what you have to **do**.
 
 ## The one thing that matters: `SNAPSHOT_VERSION`
 
-Dugite's ledger state is persisted as a snapshot under `<database-path>/ledger/`,
+Dugite's ledger state is persisted as a snapshot, `<database-path>/ledger-snapshot.bin`,
 stamped with a `SNAPSHOT_VERSION` byte. That number decides how much work an
 upgrade costs you:
 
@@ -17,10 +17,21 @@ upgrade costs you:
 |---|---|
 | `SNAPSHOT_VERSION` unchanged | **Drop-in.** Swap the binary and restart. |
 | `SNAPSHOT_VERSION` bumped | Snapshot rejected on load, ledger rebuilt by **replaying ImmutableDB chunks**. Blocks are kept; expect minutes-to-hours depending on database size. |
+| UTxO store schema bumped | Same as a `SNAPSHOT_VERSION` bump, and the LSM UTxO store is **wiped and rebuilt** by the replay. |
 | Import format changed | **Full `mithril-import` required.** Replay cannot repair it. |
 
-The current value is **31**, defined at
+The current value is **40**, defined at
 `crates/dugite-ledger/src/state/snapshot.rs`.
+
+The LSM UTxO store, `<database-path>/utxo-store/`, has its own value layout,
+recorded in a `UTXO_SCHEMA_VERSION` file in that directory. The current schema
+is **2** (`UTXO_STORE_SCHEMA_VERSION` in `crates/dugite-ledger/src/utxo_store.rs`).
+A store with no marker, which is every store written before the marker existed,
+or with a different schema is never read. The node logs
+`UTxO store cannot be used with this node`, quarantines the ledger snapshot
+beside it, wipes `utxo-store/` and replays from genesis. The snapshot is
+quarantined even if its own version is current, because it describes the store
+being wiped.
 
 A version mismatch is never destructive. The unreadable snapshot is *renamed*,
 not deleted — to `<name>.bin.v<NN>-unreadable` — and the node logs:
@@ -41,8 +52,18 @@ Find the version you are upgrading **from**:
 | **Before v2.1.0** | Pre-v2.1.0 Mithril imports discarded governance roots (`Proposals.pRoots`), which silently corrupts reward calculation (issue #898). A chunk replay will not repair it. | **Full `mithril-import` required** — see below |
 | **v2.1.0 – v2.2.x** | `SNAPSHOT_VERSION` reached 31 in v2.3.0 (from 29 in v2.1.0, 30 in v2.2.x). Snapshot is quarantined and the ledger replays from chunks. | Stop, upgrade, restart. Allow extra time on first start |
 | **v2.3.0 – v2.4.2** | `SNAPSHOT_VERSION` unchanged at 31. | **Drop-in.** Stop, upgrade, restart |
+| **v2.8.0 or earlier, to the first release after v2.8.0** | `SNAPSHOT_VERSION` 40 (v2.8.0 has 38) and UTxO store schema 2 (issue #1275: a native reference script keeps its original bytes). The snapshot is quarantined, `utxo-store/` is wiped, and the ledger replays every chunk from genesis. | Stop, upgrade, restart. Allow time for a **full replay** on first start; blocks are not discarded, no re-import is needed |
 
-### v2.4.3 (current release)
+### Release after v2.8.0
+
+**Full replay, no re-import.** Native reference scripts now keep their original
+bytes in the UTxO store and the ledger snapshot (issue #1275). Older stores lack
+them and cannot be repaired in place, so on first start the node quarantines
+`ledger-snapshot.bin`, wipes `utxo-store/`, and rebuilds both by replaying the
+ImmutableDB from genesis. A node restored with `mithril-import` instead gets the
+bytes from the Haskell snapshot.
+
+### v2.4.3
 
 **Drop-in.** `SNAPSHOT_VERSION` is unchanged at **31**. No re-sync, no
 re-import, no snapshot wipe, no config change. Stop the node with SIGTERM,
@@ -150,6 +171,7 @@ lines are the ones that matter:
 | Log line | Meaning |
 |---|---|
 | `Quarantined unreadable ledger snapshot` | `SNAPSHOT_VERSION` changed — replay is running, this is expected on a version bump |
+| `UTxO store cannot be used with this node` | The UTxO store schema changed — the store is wiped and the ledger replays from genesis, expected on a schema bump |
 | `ImmutableDB: unclean shutdown detected (no clean marker)` | Previous stop was not graceful; the block index is being rebuilt |
 | `Ledger tip is BELOW the ImmutableDB tip after replay` | Ledger/immutable seam — see [Troubleshooting](./troubleshooting.md#ledger-tip-is-below-the-immutabledb-tip) |
 | `database directory is locked by another dugite process` | The old process has not exited yet, or a second node is pointed at the same directory |
@@ -193,5 +215,8 @@ before the fork. See the [Mini-Protocol Reference](./mini-protocols.md).
 Downgrading across a `SNAPSHOT_VERSION` bump does not work: the older binary
 rejects the newer snapshot and there is no forward-compatible reader. It will
 quarantine the snapshot and replay from the ImmutableDB, which is safe but slow.
+Binaries older than the UTxO store marker do not read it, so they rely on that
+snapshot rejection: with no usable snapshot they start from genesis and wipe
+`utxo-store/` before replaying.
 Block storage itself is format-stable and is never the reason to wipe a
 database.

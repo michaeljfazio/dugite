@@ -480,7 +480,7 @@ fn deep_native_reference_script_is_admitted_applied_and_stored() {
                 index: 0,
             })
             .expect("the output was created");
-        let Some(ScriptRef::NativeScript(ns)) = &stored.script_ref else {
+        let Some(ScriptRef::NativeScript { script: ns, .. }) = &stored.script_ref else {
             panic!("the reference script must be a native script");
         };
         let expected = decode_native_script_cbor(&script).expect("decode");

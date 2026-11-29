@@ -11,9 +11,8 @@
 //!   and causes script evaluation to fail.
 //! - N2C `GetUTxO` responses must match what cardano-node would return for the same UTxO.
 //!
-//! The LSM store uses bincode serialization, which since #1275 keeps `raw_cbor` on
-//! `TransactionOutput`. An output with no wire bytes (Mithril import, locally built) has
-//! `raw_cbor == None`, and
+//! The LSM store uses bincode serialization, which skips `raw_cbor` on `TransactionOutput`
+//! (via `#[serde(skip)]`). After an LSM round-trip, `raw_cbor` is `None` and
 //! `encode_transaction_output()` must fall back to re-encoding from the parsed fields.
 //! For inline datums this re-encoding is only byte-exact if the raw datum CBOR bytes are
 //! preserved inside `OutputDatum::InlineDatum.raw_cbor`.
@@ -28,24 +27,19 @@
 use dugite_primitives::transaction::OutputDatum;
 use dugite_serialization::{decode_transaction, encode_transaction_output};
 
-/// An LSM round-trip (bincode, the store's and the snapshot's value layout),
-/// then with `raw_cbor` cleared.
-///
-/// Since #1275 bincode KEEPS `raw_cbor`, which this asserts. The bytes are
-/// then cleared so `encode_transaction_output()` must re-encode from the
-/// parsed fields: the state of an output that never had wire bytes (a Mithril
-/// MemPack import, a locally-built output).
+/// Simulate an LSM round-trip by serializing via bincode (which drops `raw_cbor` on
+/// TransactionOutput) and deserializing back.
 fn lsm_round_trip(
     output: &dugite_primitives::transaction::TransactionOutput,
 ) -> dugite_primitives::transaction::TransactionOutput {
     let bytes = bincode::serialize(output).expect("bincode serialize");
-    let mut restored: dugite_primitives::transaction::TransactionOutput =
+    let restored: dugite_primitives::transaction::TransactionOutput =
         bincode::deserialize(&bytes).expect("bincode deserialize");
-    assert_eq!(
-        restored.raw_cbor, output.raw_cbor,
-        "raw_cbor must survive an LSM round-trip"
+    // The restored output has raw_cbor = None (serde(skip))
+    assert!(
+        restored.raw_cbor.is_none(),
+        "raw_cbor must be None after LSM round-trip (serde skip)"
     );
-    restored.raw_cbor = None;
     restored
 }
 
@@ -75,7 +69,7 @@ const TX_EE50ED: &str = "84aa00838258205dea2b05335efeecec83f88e0916917b120fc6f8b
 /// original wire bytes captured by the in-house decoder into
 /// `TransactionOutput::raw_cbor`, both:
 /// (a) directly after deserialization (raw_cbor is set; should be returned verbatim)
-/// (b) after an LSM round-trip with raw_cbor cleared (re-encoding path must
+/// (b) after simulated LSM round-trip (raw_cbor is None — re-encoding path must
 ///     reproduce the original wire bytes from the parsed fields)
 fn assert_outputs_reencode_exact(tx_cbor_hex: &str, tx_label: &str) {
     let cbor = hex::decode(tx_cbor_hex.trim()).expect("hex decode");
@@ -105,7 +99,7 @@ fn assert_outputs_reencode_exact(tx_cbor_hex: &str, tx_label: &str) {
             hex::encode(&direct),
         );
 
-        // (b) After an LSM round-trip, with raw_cbor cleared.
+        // (b) After LSM round-trip: raw_cbor becomes None (serde skip).
         //     The re-encoding path must still reproduce the wire bytes.
         let restored = lsm_round_trip(output);
         let after_lsm = encode_transaction_output(&restored);
@@ -193,11 +187,11 @@ fn test_inline_datum_raw_cbor_survives_bincode() {
     let restored: dugite_primitives::transaction::TransactionOutput =
         bincode::deserialize(&bytes).expect("bincode deserialize");
 
-    // After bincode both the output's own raw_cbor (#1275) and
-    // OutputDatum::InlineDatum.raw_cbor are preserved.
-    assert_eq!(
-        restored.raw_cbor, output0.raw_cbor,
-        "TransactionOutput.raw_cbor must survive bincode"
+    // After bincode: TransactionOutput.raw_cbor is None (serde skip),
+    // but OutputDatum::InlineDatum.raw_cbor should be preserved.
+    assert!(
+        restored.raw_cbor.is_none(),
+        "TransactionOutput.raw_cbor must be None after bincode (serde skip)"
     );
     match &restored.datum {
         OutputDatum::InlineDatum { raw_cbor, .. } => {

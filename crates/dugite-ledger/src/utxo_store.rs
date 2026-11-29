@@ -5,14 +5,16 @@
 //! (e.g., mainnet with ~20M entries). Matches Haskell cardano-node's UTxO-HD design.
 //!
 //! Key encoding: TransactionInput → 36 bytes (32-byte tx_hash + 4-byte index BE)
-//! Value encoding: TransactionOutput → bincode serialization, including the
-//! output's original wire CBOR (`raw_cbor`).
+//! Value encoding: TransactionOutput → bincode serialization, including a
+//! native reference script's original bytes (`ScriptRef::NativeScript`'s
+//! `raw_cbor`).
 //!
 //! # Schema version
 //!
 //! The value layout is versioned by [`UTXO_STORE_SCHEMA_VERSION`], recorded in
 //! a [`SCHEMA_FILE`] marker in the store's root directory. A store created
-//! before the marker existed (schema 1: `raw_cbor` was not stored) has none.
+//! before the marker existed (schema 1: a native reference script was stored
+//! without its original bytes) has none.
 //! [`UtxoStore::check_schema`] rejects a store whose marker is absent or
 //! different, so old values are never read as the new layout: the node wipes
 //! such a store and replays (see `utxo_store_is_usable` in dugite-node).
@@ -90,10 +92,9 @@ fn decode_key(key: &Key) -> Option<TransactionInput> {
 /// Layout version of the values in this store.
 ///
 /// * 1 (implicit, no marker file): bincode of `TransactionOutput` with
-///   `raw_cbor` skipped.
-/// * 2: `raw_cbor` is serialized (#1275). The original output bytes are the
-///   only source of a reference native script's original bytes, which its
-///   hash is taken over.
+///   `ScriptRef::NativeScript` holding the script tree only.
+/// * 2: `ScriptRef::NativeScript` also holds the script's original bytes
+///   (#1275), which its hash and its reference-script fee are taken over.
 pub const UTXO_STORE_SCHEMA_VERSION: u32 = 2;
 
 /// Marker file in the store root holding [`UTXO_STORE_SCHEMA_VERSION`].
@@ -183,10 +184,21 @@ impl UtxoStore {
             return Self::check_schema(path);
         }
         std::fs::create_dir_all(path)?;
-        // Written before the tree, so no value can exist without a marker.
+        // Written before the tree, so no value can exist without a marker, and
+        // made durable first: file contents, then the rename, then the
+        // directory entry. A crash leaves either no marker on an empty store
+        // (a new store next time) or a complete one.
         let tmp = path.join(format!("{SCHEMA_FILE}.tmp"));
-        std::fs::write(&tmp, format!("{UTXO_STORE_SCHEMA_VERSION}\n"))?;
+        {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(format!("{UTXO_STORE_SCHEMA_VERSION}\n").as_bytes())?;
+            file.sync_all()?;
+        }
         std::fs::rename(&tmp, path.join(SCHEMA_FILE))?;
+        // A directory cannot be opened as a file on Windows.
+        #[cfg(unix)]
+        std::fs::File::open(path)?.sync_all()?;
         Ok(())
     }
 
@@ -1613,18 +1625,25 @@ mod tests {
     //  #1275: the value layout is versioned by a schema marker
     // ===================================================================
 
-    fn output_with_raw() -> TransactionOutput {
+    /// An output whose native reference script carries non-canonical
+    /// original bytes: `RequireTimeStart 1` as an indefinite-length array.
+    fn output_with_script_bytes() -> TransactionOutput {
         let mut out = make_output(3_000_000);
-        out.raw_cbor = Some(vec![0x82, 0x9f, 0x00, 0xff, 0x1a, 0x00, 0x2d, 0xc6, 0xc0]);
+        out.script_ref = Some(dugite_primitives::transaction::ScriptRef::NativeScript {
+            script: dugite_primitives::transaction::NativeScript::InvalidBefore(
+                dugite_primitives::time::SlotNo(1),
+            ),
+            raw_cbor: Some(vec![0x9f, 0x04, 0x01, 0xff]),
+        });
         out
     }
 
     #[test]
-    fn test_raw_cbor_survives_reopen_and_store_snapshot() {
+    fn test_script_bytes_survive_reopen_and_store_snapshot() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("utxo");
         let input = make_input(0x42, 0);
-        let out = output_with_raw();
+        let out = output_with_script_bytes();
         {
             let mut store = UtxoStore::open(&path).unwrap();
             store.insert(input.clone(), out.clone());

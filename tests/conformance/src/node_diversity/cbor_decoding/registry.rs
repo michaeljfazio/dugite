@@ -246,7 +246,7 @@ pub fn registry(era: CborEra) -> BTreeMap<&'static str, Codec> {
         "datum_option",
         scrubbed(dec::datum_option, enc::datum_option),
     );
-    m.insert("script", plain(dec::script, enc::script));
+    m.insert("script", scrubbed(dec::script, enc::script));
     m.insert("address", opaque(dec::address, enc::address));
 
     // ── certificates and governance ─────────────────────────────────────────────────────────

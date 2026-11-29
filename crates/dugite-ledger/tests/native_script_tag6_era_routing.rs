@@ -10,7 +10,11 @@
 //!   differently (this state is unreachable from the wire, where a Conway tx with tag 6
 //!   never decodes; it only distinguishes `tx.era` from a constant).
 //!
-//! Both sites are covered: the witness set and a reference script on a reference input.
+//! Both sites are covered for the Dijkstra tx: the witness set and a reference script on a
+//! reference input. Only the witness set is re-read under `tx.era`: a reference script keeps
+//! the bytes it was decoded from on `ScriptRef::NativeScript` (its `MemoBytes`, fixed when
+//! the output was decoded, as in Haskell), so relabelling the spending tx cannot change its
+//! hash (#1275).
 //! (cardano-ledger f649f9751074d2ab3de033fc3912f29c9862c1f5: Conway's `Timelock`
 //! `decRaw n = Invalid n`, `Allegra/Scripts.hs:245`; `Dijkstra/Scripts.hs:291` accepts 6.)
 
@@ -220,15 +224,21 @@ fn dijkstra_reference_script_hash_uses_the_original_bytes_in_mint_and_extraneous
     );
 }
 
-/// The ledger reads the script under `tx.era`: relabelled Conway, the original bytes are
-/// unreadable, the hash falls back to the canonical re-encode and no longer matches.
+/// The ledger reads a witness script under `tx.era`: relabelled Conway, the original bytes
+/// are unreadable, the hash falls back to the canonical re-encode and no longer matches.
+///
+/// A reference script is not re-read: it carries the bytes its output was decoded from, so
+/// the relabelled tx still validates through a reference input.
 #[test]
 fn the_same_tx_labelled_conway_does_not_validate() {
-    for site in SITES {
-        let errors = validation_errors(Era::Conway, site);
-        assert!(
-            !errors.is_empty(),
-            "{site:?}: validation must depend on tx.era"
-        );
-    }
+    let errors = validation_errors(Era::Conway, Site::Witness);
+    assert!(
+        !errors.is_empty(),
+        "witness: validation must depend on tx.era"
+    );
+    let errors = validation_errors(Era::Conway, Site::ReferenceInput);
+    assert!(
+        errors.is_empty(),
+        "reference input: the script's own bytes decide its hash: {errors:?}"
+    );
 }

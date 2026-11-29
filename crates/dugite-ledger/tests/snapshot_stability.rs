@@ -174,12 +174,13 @@ fn snapshot_format_hash_stability() {
     // `state/snapshot.rs`'s SNAPSHOT_VERSION comment and its own commit
     // message), so this too is a hash-only update.
     //
-    // #1275 — SNAPSHOT_VERSION 39 -> 40. `TransactionOutput.raw_cbor` is now
-    // serialized, a positional addition to every output in `utxo_set`. The
-    // fixture also gained its first UTxO (one entry, carrying `raw_cbor`):
-    // with `utxo_set` empty, `TransactionOutput`'s layout was outside this
-    // hash, so the field could be dropped or added without the hash moving.
-    const EXPECTED_HASH: &str = "4fe2baa82c3c7cea3a205c52678dc477a1d6d103fc6f2d3d781cb24aafeeadb4";
+    // #1275 — SNAPSHOT_VERSION 39 -> 40. `ScriptRef::NativeScript` now carries
+    // the script's original bytes, a positional addition to every native
+    // reference script in `utxo_set`. The fixture also gained its first UTxO
+    // (one entry, with such a script): with `utxo_set` empty,
+    // `TransactionOutput`'s layout was outside this hash, so the field could
+    // be dropped or added without the hash moving.
+    const EXPECTED_HASH: &str = "61db156aa4c3600ba1912f90998c60254c723cd9b65d67ac87f3a87257b218bb";
 
     if EXPECTED_HASH == "COMPUTE_ON_FIRST_RUN" {
         panic!(

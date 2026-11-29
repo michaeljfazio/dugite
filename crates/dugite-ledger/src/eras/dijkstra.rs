@@ -1846,27 +1846,18 @@ fn check_guard_witnesses(tx: &Transaction, _ctx: &RuleContext) -> Result<(), Led
     // resolve against the *currently-satisfied* guard set).
     let mut native_scripts_by_hash: HashMap<Hash28, &NativeScript> = HashMap::new();
     for ns in &ws.native_scripts {
-        let sr = ScriptRef::NativeScript(ns.clone());
-        native_scripts_by_hash.insert(compute_script_ref_hash(&sr, None), ns);
+        let sr = ScriptRef::native(ns.clone());
+        native_scripts_by_hash.insert(compute_script_ref_hash(&sr), ns);
     }
     let mut plutus_script_hashes: HashSet<Hash28> = HashSet::new();
     for s in &ws.plutus_v1_scripts {
-        plutus_script_hashes.insert(compute_script_ref_hash(
-            &ScriptRef::PlutusV1(s.clone()),
-            None,
-        ));
+        plutus_script_hashes.insert(compute_script_ref_hash(&ScriptRef::PlutusV1(s.clone())));
     }
     for s in &ws.plutus_v2_scripts {
-        plutus_script_hashes.insert(compute_script_ref_hash(
-            &ScriptRef::PlutusV2(s.clone()),
-            None,
-        ));
+        plutus_script_hashes.insert(compute_script_ref_hash(&ScriptRef::PlutusV2(s.clone())));
     }
     for s in &ws.plutus_v3_scripts {
-        plutus_script_hashes.insert(compute_script_ref_hash(
-            &ScriptRef::PlutusV3(s.clone()),
-            None,
-        ));
+        plutus_script_hashes.insert(compute_script_ref_hash(&ScriptRef::PlutusV3(s.clone())));
     }
 
     // The declared-guards set: a `RequireGuard(c)` native script node
@@ -5138,10 +5129,8 @@ mod tests {
             let guard_native_script = NativeScript::ScriptAll(vec![NativeScript::RequireGuard(
                 Credential::VerificationKey(inner_vk_kh),
             )]);
-            let script_hash: Hash28 = compute_script_ref_hash(
-                &ScriptRef::NativeScript(guard_native_script.clone()),
-                None,
-            );
+            let script_hash: Hash28 =
+                compute_script_ref_hash(&ScriptRef::native(guard_native_script.clone()));
             let script_cred = Credential::Script(script_hash);
 
             // Tx skeleton: one input, one output, both at a key-locked

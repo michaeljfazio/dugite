@@ -475,17 +475,36 @@ pub(crate) fn encode_query_result_value(
 
 // ─── UTxO encoding ───────────────────────────────────────────────────────────
 
-/// Encode a UTxO output in PostAlonzo format (CBOR map with integer keys).
+/// Encode a UTxO output the way Haskell's `EncCBOR (BabbageTxOut era)` does
+/// (cardano-ledger f649f975 `eras/babbage/impl/src/Cardano/Ledger/Babbage/TxOut.hs:501-506`):
 ///
-/// Format: `{0: address_bytes, 1: value, 2?: datum_option, 3?: script_ref}`
-/// Value: `coin` (integer) or `[coin, {policy_id -> {asset_name -> quantity}}]`
+/// * no datum and no reference script: `[address, value]`;
+/// * a datum hash and no reference script: `[address, value, datum_hash]`;
+/// * otherwise the map `{0: address, 1: value, 2?: datum_option, 3?: script_ref}`
+///   (`encodeTxOut`, `TxOut.hs:581-596`).
 ///
-/// Key 3 (script_ref) is emitted when `utxo.script_ref` is `Some`.  The wire
-/// encoding is `tag(24) bstr(encode_script_ref(sr))` matching the Babbage/Conway
-/// CDDL: `3 => #6.24(bytes .cbor script)`.
+/// The envelope depends only on the output's contents, never on how it was
+/// written on the wire: Haskell stores the decoded output and re-encodes it.
+/// The inline datum and a native reference script keep their original bytes,
+/// as Haskell's `BinaryData` and `MemoBytes` do.
+///
+/// Value: `coin` (integer) or `[coin, {policy_id -> {asset_name -> quantity}}]`.
+/// Key 3 is `tag(24) bstr(encode_script_ref(sr))`, the Babbage/Conway CDDL
+/// `3 => #6.24(bytes .cbor script)`.
 pub(crate) fn encode_utxo_output(enc: &mut minicbor::Encoder<&mut Vec<u8>>, utxo: &UtxoSnapshot) {
-    let has_datum = utxo.datum_hash.is_some() || utxo.inline_datum.is_some();
     let has_script_ref = utxo.script_ref.is_some();
+    if !has_script_ref && utxo.inline_datum.is_none() {
+        // `TxOutCompact` / `TxOutCompactDH`: a definite array.
+        enc.array(2 + utxo.datum_hash.is_some() as u64).ok();
+        enc.bytes(&utxo.address_bytes).ok();
+        encode_utxo_value(enc, utxo);
+        if let Some(ref datum_hash) = utxo.datum_hash {
+            enc.bytes(datum_hash).ok();
+        }
+        return;
+    }
+
+    let has_datum = utxo.datum_hash.is_some() || utxo.inline_datum.is_some();
     let field_count = 2 + has_datum as u64 + has_script_ref as u64;
     enc.map(field_count).ok();
 
@@ -495,23 +514,7 @@ pub(crate) fn encode_utxo_output(enc: &mut minicbor::Encoder<&mut Vec<u8>>, utxo
 
     // 1: value
     enc.u32(1).ok();
-    if utxo.multi_asset.is_empty() {
-        // Coin-only: encode as plain integer
-        enc.u64(utxo.lovelace).ok();
-    } else {
-        // Multi-asset: [coin, {policy_id -> {asset_name -> quantity}}]
-        enc.array(2).ok();
-        enc.u64(utxo.lovelace).ok();
-        enc.map(utxo.multi_asset.len() as u64).ok();
-        for (policy_id, assets) in &utxo.multi_asset {
-            enc.bytes(policy_id).ok();
-            enc.map(assets.len() as u64).ok();
-            for (asset_name, quantity) in assets {
-                enc.bytes(asset_name).ok();
-                enc.u64(*quantity).ok();
-            }
-        }
-    }
+    encode_utxo_value(enc, utxo);
 
     // 2: datum_option
     //
@@ -552,6 +555,27 @@ pub(crate) fn encode_utxo_output(enc: &mut minicbor::Encoder<&mut Vec<u8>>, utxo
     }
 }
 
+/// An output's value: `coin`, or `[coin, {policy_id -> {asset_name -> quantity}}]`.
+fn encode_utxo_value(enc: &mut minicbor::Encoder<&mut Vec<u8>>, utxo: &UtxoSnapshot) {
+    if utxo.multi_asset.is_empty() {
+        // Coin-only: encode as plain integer
+        enc.u64(utxo.lovelace).ok();
+    } else {
+        // Multi-asset: [coin, {policy_id -> {asset_name -> quantity}}]
+        enc.array(2).ok();
+        enc.u64(utxo.lovelace).ok();
+        enc.map(utxo.multi_asset.len() as u64).ok();
+        for (policy_id, assets) in &utxo.multi_asset {
+            enc.bytes(policy_id).ok();
+            enc.map(assets.len() as u64).ok();
+            for (asset_name, quantity) in assets {
+                enc.bytes(asset_name).ok();
+                enc.u64(*quantity).ok();
+            }
+        }
+    }
+}
+
 fn encode_utxo_by_address(enc: &mut minicbor::Encoder<&mut Vec<u8>>, utxos: &[UtxoSnapshot]) {
     // Cardano wire format: Map<[tx_hash, index], TransactionOutput>
     enc.map(utxos.len() as u64).ok();
@@ -561,13 +585,9 @@ fn encode_utxo_by_address(enc: &mut minicbor::Encoder<&mut Vec<u8>>, utxos: &[Ut
         enc.bytes(&utxo.tx_hash).ok();
         enc.u32(utxo.output_index).ok();
 
-        // Value: use pre-encoded raw CBOR if available (preserves original
-        // wire format from the ledger), otherwise re-encode from snapshot fields.
-        if let Some(raw) = &utxo.raw_cbor {
-            enc.writer_mut().extend_from_slice(raw);
-        } else {
-            encode_utxo_output(enc, utxo);
-        }
+        // Value: re-encoded, as Haskell re-encodes the stored output; the wire
+        // bytes the output arrived in are not what cardano-node answers with.
+        encode_utxo_output(enc, utxo);
     }
 }
 
@@ -6714,7 +6734,6 @@ mod tests {
             datum_hash: None,
             inline_datum: None,
             script_ref,
-            raw_cbor: None,
         };
         let result = QueryResult::UtxoByAddress(vec![utxo]);
         let encoded = encode_query_result(&result);
@@ -6731,23 +6750,75 @@ mod tests {
         inner[dec.position()..].to_vec()
     }
 
-    /// UTxO output without a script_ref must encode as map(2) {0: addr, 1: value}.
+    /// The output envelope follows Haskell's `EncCBOR (BabbageTxOut era)`
+    /// (cardano-ledger f649f975 `Babbage/TxOut.hs:501-506`): `[addr, value]`
+    /// with no datum and no script, `[addr, value, datum_hash]` with only a
+    /// datum hash, and the map otherwise. An earlier encoder emitted the map
+    /// for every output, and copied a stored output's wire bytes verbatim when
+    /// it had them.
     #[test]
-    fn utxo_output_no_script_ref_is_map_2() {
-        let output_cbor = encode_utxo_with_script_ref(None);
-        let mut dec = Decoder::new(&output_cbor);
-        let map_len = dec.map().unwrap().unwrap();
-        assert_eq!(
-            map_len, 2,
-            "Output without script_ref must be map(2) {{0: addr, 1: value}}"
-        );
-        // key 0 (address) and key 1 (value) must be present, no key 3
-        let k0 = dec.u32().unwrap();
-        assert_eq!(k0, 0);
-        dec.bytes().unwrap(); // address bytes
-        let k1 = dec.u32().unwrap();
-        assert_eq!(k1, 1);
-        dec.skip().unwrap(); // value
+    fn utxo_output_envelope_is_haskells() {
+        let encode =
+            |datum_hash: Option<Vec<u8>>,
+             inline_datum: Option<Vec<u8>>,
+             script_ref: Option<dugite_primitives::transaction::ScriptRef>| {
+                let mut buf = Vec::new();
+                let mut enc = minicbor::Encoder::new(&mut buf);
+                encode_utxo_output(
+                    &mut enc,
+                    &UtxoSnapshot {
+                        tx_hash: vec![0xAA; 32],
+                        output_index: 0,
+                        address_bytes: vec![0x61u8; 29],
+                        lovelace: 5,
+                        multi_asset: vec![],
+                        datum_hash,
+                        inline_datum,
+                        script_ref,
+                    },
+                );
+                buf
+            };
+        let mut addr = vec![0x58, 29];
+        addr.extend_from_slice(&[0x61u8; 29]);
+        let mut hash = vec![0x58, 32];
+        hash.extend_from_slice(&[0xDD; 32]);
+
+        // TxOutCompact: [addr, value].
+        let mut want = vec![0x82];
+        want.extend_from_slice(&addr);
+        want.push(0x05);
+        assert_eq!(encode(None, None, None), want);
+
+        // TxOutCompactDH: [addr, value, datum_hash] with the bare hash.
+        let mut want = vec![0x83];
+        want.extend_from_slice(&addr);
+        want.push(0x05);
+        want.extend_from_slice(&hash);
+        assert_eq!(encode(Some(vec![0xDD; 32]), None, None), want);
+
+        // TxOutCompactDatum: {0: addr, 1: value, 2: [1, #6.24(datum)]}.
+        let mut want = vec![0xa3, 0x00];
+        want.extend_from_slice(&addr);
+        want.extend_from_slice(&[0x01, 0x05, 0x02, 0x82, 0x01, 0xd8, 0x18, 0x41, 0x07]);
+        assert_eq!(encode(None, Some(vec![0x07]), None), want);
+
+        // TxOutCompactRefScript with a datum hash: the map, key 2 = [0, hash].
+        let native_bytes = vec![0x9f, 0x05, 0x01, 0xff]; // RequireTimeExpire 1, indefinite
+        let script_ref = dugite_primitives::transaction::ScriptRef::NativeScript {
+            script: dugite_primitives::transaction::NativeScript::InvalidHereafter(
+                dugite_primitives::time::SlotNo(1),
+            ),
+            raw_cbor: Some(native_bytes.clone()),
+        };
+        let mut want = vec![0xa4, 0x00];
+        want.extend_from_slice(&addr);
+        want.extend_from_slice(&[0x01, 0x05, 0x02, 0x82, 0x00]);
+        want.extend_from_slice(&hash);
+        // 3: #6.24(bytes [0, <the script's original bytes>])
+        want.extend_from_slice(&[0x03, 0xd8, 0x18, 0x46, 0x82, 0x00]);
+        want.extend_from_slice(&native_bytes);
+        assert_eq!(encode(Some(vec![0xDD; 32]), None, Some(script_ref)), want);
     }
 
     /// UTxO output with a PlutusV2 script_ref must encode as map(3) with key 3 =
@@ -6864,8 +6935,7 @@ mod tests {
         // ScriptPubkey native script
         let key_hash = Hash32::from_bytes([0xCC; 32]);
         let native = NativeScript::ScriptPubkey(key_hash);
-        let output_cbor =
-            encode_utxo_with_script_ref(Some(ScriptRef::NativeScript(native.clone())));
+        let output_cbor = encode_utxo_with_script_ref(Some(ScriptRef::native(native.clone())));
 
         let mut dec = Decoder::new(&output_cbor);
         assert_eq!(dec.map().unwrap().unwrap(), 3);
@@ -6912,7 +6982,6 @@ mod tests {
             datum_hash: Some(vec![0xDD; 32]),
             inline_datum: None,
             script_ref: Some(ScriptRef::PlutusV2(script_bytes)),
-            raw_cbor: None,
         };
         let result = QueryResult::UtxoByAddress(vec![utxo]);
         let encoded = encode_query_result(&result);

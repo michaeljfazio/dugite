@@ -1361,8 +1361,9 @@ fn decode_pool_params_json(decoder: &mut minicbor::Decoder) -> serde_json::Value
 /// see `dugite-node`'s `encode_script_ref`) at the decoder's current position
 /// and return its byte size per `dugite-ledger`'s `script_ref_byte_size`
 /// (`validation/scripts.rs`, CIP-0112): for a native script (`variant == 0`)
-/// the ENCODED byte span of `payload` (the CBOR value itself, since
-/// `encode_native_script` is what upstream measures); for a Plutus script
+/// the ENCODED byte span of `payload` (the CBOR value itself: the node writes a
+/// native script's original bytes there, and upstream measures exactly those,
+/// `originalBytesSize`); for a Plutus script
 /// (`variant` 1-4) the length of the raw program bytes inside the `payload`
 /// bstr, NOT the bstr's own CBOR header. Used by `query ref-script-size`.
 fn script_ref_wire_byte_size(decoder: &mut minicbor::Decoder) -> Result<u64> {

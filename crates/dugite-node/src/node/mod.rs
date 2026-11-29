@@ -477,13 +477,19 @@ fn decode_imported_script_ref(
     use dugite_serialization::mempack::txout::ScriptRefKind;
     match kind {
         ScriptRefKind::Native(cbor) => {
-            let ns = dugite_serialization::decode_native_script_cbor(&cbor).map_err(|e| {
+            let script = dugite_serialization::decode_native_script_cbor(&cbor).map_err(|e| {
                 anyhow::anyhow!(e).context(
                     "import: malformed native reference-script (tag-5) CBOR; refusing to import \
                      a silently-dropped script_ref",
                 )
             })?;
-            Ok(ScriptRef::NativeScript(ns))
+            // `cbor` is the script's MemoBytes (`Timelock`'s MemPack instance packs
+            // them, cardano-ledger f649f975 `Allegra/Scripts.hs:257-260`). Keep them:
+            // the script hashes and is sized over them, never over a re-encode (#1275).
+            Ok(ScriptRef::NativeScript {
+                script,
+                raw_cbor: Some(cbor),
+            })
         }
         ScriptRefKind::Plutus { lang_tag, body } => match lang_tag {
             0 => Ok(ScriptRef::PlutusV1(body)),
@@ -1670,7 +1676,8 @@ impl Node {
             )
         {
             let probe_slot = Self::peek_snapshot_slot(&snapshot_path).unwrap_or(0);
-            let ok = Self::utxo_store_is_usable(
+            let ok = Self::snapshot_and_utxo_store_are_usable(
+                &snapshot_path,
                 &args.database_path.join("utxo-store"),
                 &args.storage_config.utxo,
                 probe_slot,
@@ -9653,19 +9660,6 @@ impl Node {
         utxo_cfg: &dugite_storage::UtxoConfig,
         snapshot_slot: u64,
     ) -> bool {
-        // A store in an older value layout is unusable at ANY slot: every value
-        // would decode as the wrong layout. Checked before the slot shortcuts
-        // below, which would otherwise wave such a store through. Rejecting it
-        // makes the caller wipe the store and replay chunks.
-        if let Err(e) = dugite_ledger::utxo_store::UtxoStore::check_schema(utxo_path) {
-            warn!(
-                path = %utxo_path.display(),
-                snapshot_slot,
-                "UTxO store cannot be used with this node: {e} — ignoring the ledger \
-                 snapshot, wiping the store and replaying from genesis."
-            );
-            return false;
-        }
         // A synced preview testnet has ~3M UTxOs, mainnet ~15M. Below slot 10M
         // a small store is legitimate, so nothing is required of it.
         let min_expected = if snapshot_slot > 10_000_000 {
@@ -9716,6 +9710,38 @@ impl Node {
                 false
             }
         }
+    }
+
+    /// Whether the ledger snapshot at `snapshot_path` can be loaded on top of
+    /// the LSM UTxO store at `utxo_path`: the store must be in this binary's
+    /// value layout, then pass [`Self::utxo_store_is_usable`].
+    ///
+    /// A store in an older value layout is unusable at ANY slot: every value
+    /// would decode as the wrong layout. It is checked before the slot
+    /// shortcuts of `utxo_store_is_usable`, which would otherwise wave such a
+    /// store through, and rejecting it makes the caller wipe the store and
+    /// replay chunks. The snapshot is quarantined with it. It describes the
+    /// store being wiped, and left in place it would be loaded again on top of
+    /// whatever store exists next: by an older binary after a downgrade, which
+    /// checks no marker, it would be paired with the rebuilt store and read
+    /// its values in the old layout.
+    fn snapshot_and_utxo_store_are_usable(
+        snapshot_path: &std::path::Path,
+        utxo_path: &std::path::Path,
+        utxo_cfg: &dugite_storage::UtxoConfig,
+        snapshot_slot: u64,
+    ) -> bool {
+        if let Err(e) = dugite_ledger::utxo_store::UtxoStore::check_schema(utxo_path) {
+            warn!(
+                path = %utxo_path.display(),
+                snapshot_slot,
+                "UTxO store cannot be used with this node: {e} — quarantining the \
+                 ledger snapshot, wiping the store and replaying from genesis."
+            );
+            LedgerState::quarantine_snapshot(snapshot_path);
+            return false;
+        }
+        Self::utxo_store_is_usable(utxo_path, utxo_cfg, snapshot_slot)
     }
 
     #[allow(clippy::too_many_arguments)] // genesis assembly legitimately needs every era's inputs
@@ -11346,15 +11372,24 @@ mod tests {
     use dugite_primitives::hash::Hash32;
     use dugite_primitives::time::{BlockNo, SlotNo};
 
-    /// #1275 — a UTxO store written before `raw_cbor` was persisted (no schema
-    /// marker) is unusable at every snapshot slot, including the low slots the
-    /// size heuristic waves through. A current store stays usable.
+    /// #1275 — a UTxO store written before native reference scripts kept
+    /// their original bytes (no schema marker) is unusable at every snapshot
+    /// slot, including the low slots the size heuristic waves through, and the
+    /// ledger snapshot that came with it is quarantined so nothing loads it
+    /// again. A current store stays usable and its snapshot stays in place.
     #[test]
     fn utxo_store_in_an_older_value_layout_is_not_usable() {
         use super::Node;
         let cfg = dugite_storage::UtxoConfig::default();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("utxo-store");
+        let snapshot = dir.path().join("ledger-snapshot.bin");
+        // A v39 snapshot as the previous binary wrote it: framing and version byte.
+        let mut v39 = b"DUGT".to_vec();
+        v39.push(39);
+        v39.extend_from_slice(&[0u8; 40]);
+        std::fs::write(&snapshot, &v39).unwrap();
+        let quarantined = dir.path().join("ledger-snapshot.bin.v39-unreadable");
         drop(
             dugite_ledger::utxo_store::UtxoStore::open_with_config(
                 &path,
@@ -11367,18 +11402,26 @@ mod tests {
         // An empty current store passes at the slots that require no minimum size.
         for slot in [0, 5_000_000] {
             assert!(
-                Node::utxo_store_is_usable(&path, &cfg, slot),
+                Node::snapshot_and_utxo_store_are_usable(&snapshot, &path, &cfg, slot),
                 "a current store is usable at slot {slot}"
             );
+            assert!(snapshot.exists(), "a usable pair keeps its snapshot");
         }
 
         // The store as a pre-#1275 binary left it: same files, no marker.
         std::fs::remove_file(path.join(dugite_ledger::utxo_store::SCHEMA_FILE)).unwrap();
         for slot in [0, 5_000_000, 120_000_000] {
+            std::fs::write(&snapshot, &v39).unwrap();
             assert!(
-                !Node::utxo_store_is_usable(&path, &cfg, slot),
+                !Node::snapshot_and_utxo_store_are_usable(&snapshot, &path, &cfg, slot),
                 "an old-layout store must be rejected at slot {slot}"
             );
+            assert!(
+                !snapshot.exists(),
+                "the snapshot of a rejected store must not stay loadable (slot {slot})"
+            );
+            assert_eq!(std::fs::read(&quarantined).unwrap(), v39);
+            std::fs::remove_file(&quarantined).unwrap();
         }
     }
 
@@ -11521,7 +11564,7 @@ mod tests {
         cbor.extend_from_slice(&[0x42u8; 28]);
         let sr = super::decode_imported_script_ref(ScriptRefKind::Native(cbor))
             .expect("native script must decode");
-        assert!(matches!(sr, ScriptRef::NativeScript(_)));
+        assert!(matches!(sr, ScriptRef::NativeScript { .. }));
     }
 
     #[test]
@@ -13110,5 +13153,144 @@ mod tests {
             1,
             true
         ));
+    }
+
+    /// A Mithril-imported native reference script must keep its memo bytes.
+    ///
+    /// Haskell's `Timelock` MemPack instance packs and unpacks the MemoBytes
+    /// (cardano-ledger f649f975 `eras/allegra/impl/src/Cardano/Ledger/Allegra/Scripts.hs:257-260`),
+    /// so a UTxO restored from a ledger snapshot still hashes its script over
+    /// the original bytes. The importer used to decode those bytes and keep
+    /// only the parsed script, so a script written with indefinite-length
+    /// arrays got a re-encode hash after a Mithril fast-start. The real preprod
+    /// spend of block 5182921 was then rejected, and TxInfo `referenceScript`
+    /// was wrong.
+    ///
+    /// The fixture is the producing and spending tx of
+    /// `crates/dugite-ledger/tests/fixtures/utxo_raw_cbor_1275/README.md`. The
+    /// MemPack blob is built from the script's real memo bytes in the layout
+    /// `parse_script_ref_kind` reads (tag 0, VarLen length, bytes).
+    #[test]
+    fn mithril_imported_native_reference_script_keeps_its_original_bytes() {
+        use dugite_ledger::utxo::UtxoSet;
+        use dugite_ledger::utxo_store::UtxoStore;
+        use dugite_ledger::validation::{validate_transaction_with_context, ValidationContext};
+        use dugite_primitives::transaction::{Transaction, TransactionInput, TransactionOutput};
+
+        const FIXTURES: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../dugite-ledger/tests/fixtures/utxo_raw_cbor_1275"
+        );
+        const SCRIPT_HASH: &str = "a5dd24497be41c19539be81f8440ac19dced198f6a6fdb6e17907bea";
+        let read = |name: &str| -> Transaction {
+            let text = std::fs::read_to_string(format!("{FIXTURES}/{name}")).unwrap();
+            let bytes = hex::decode(text.trim()).unwrap();
+            let mut tx = dugite_serialization::decode_transaction(6, &bytes).unwrap();
+            tx.raw_cbor = Some(bytes);
+            tx
+        };
+        let producing = read("tx_8ec13824.hex");
+        let spending = read("tx_ebccf64c.hex");
+        assert_eq!(
+            producing.hash.to_hex(),
+            "8ec1382498ff6e73cbbc9da5386b40aa9158a5f3cf30550723b73041235ea451"
+        );
+
+        let memo = dugite_serialization::reference_native_script_original_bytes(
+            producing.body.outputs[0].raw_cbor.as_deref().unwrap(),
+            dugite_primitives::era::Era::Conway,
+        )
+        .unwrap();
+        // MemPack VarLen: big-endian 7-bit groups, continuation bit 0x80.
+        assert!(
+            (0x80..0x4000).contains(&memo.len()),
+            "a two-byte VarLen length"
+        );
+        let mut blob = vec![
+            0u8,
+            0x80 | (memo.len() >> 7) as u8,
+            (memo.len() & 0x7f) as u8,
+        ];
+        blob.extend_from_slice(&memo);
+        let kind = dugite_serialization::mempack::txout::parse_script_ref_kind(&blob).unwrap();
+        let script_ref = super::decode_imported_script_ref(kind).unwrap();
+
+        // What the importer builds: decoded fields, no output wire bytes.
+        let imported = |out: &TransactionOutput, script_ref| TransactionOutput {
+            address: out.address.clone(),
+            value: out.value.clone(),
+            datum: out.datum.clone(),
+            script_ref,
+            is_legacy: false,
+            raw_cbor: None,
+        };
+        let outputs = &producing.body.outputs;
+        let utxos = [
+            (
+                TransactionInput {
+                    transaction_id: producing.hash,
+                    index: 0,
+                },
+                imported(&outputs[0], Some(script_ref)),
+            ),
+            (
+                TransactionInput {
+                    transaction_id: producing.hash,
+                    index: 1,
+                },
+                imported(&outputs[1], outputs[1].script_ref.clone()),
+            ),
+        ];
+
+        // TxInfo `referenceScript`, through the evaluator's own decode.
+        let cbor = dugite_serialization::encode_transaction_output(&utxos[0].1);
+        let decoded = dugite_serialization::decode_transaction_output(6, &cbor).unwrap();
+        let txout = dugite_uplc::tx_info_populate::output_to_plutus(&decoded).unwrap();
+        assert_eq!(
+            hex::encode(txout.reference_script.unwrap()),
+            SCRIPT_HASH,
+            "TxInfo referenceScript of an imported UTxO"
+        );
+
+        let mut params = dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults();
+        params.protocol_version_major = 10;
+        let validate = |utxo: &UtxoSet| {
+            validate_transaction_with_context(
+                &spending,
+                utxo,
+                &params,
+                133_860_142,
+                spending.raw_cbor.as_ref().unwrap().len() as u64,
+                None,
+                ValidationContext::default(),
+            )
+        };
+
+        let mut in_memory = UtxoSet::new();
+        for (input, output) in &utxos {
+            in_memory.insert(input.clone(), output.clone());
+        }
+        if let Err(e) = validate(&in_memory) {
+            panic!(
+                "cardano-node accepted ebccf64c; after a Mithril import dugite rejected it: {e:?}"
+            );
+        }
+
+        // And after the imported UTxOs are written to the LSM store and reopened.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("utxo-store");
+        {
+            let mut store = UtxoStore::open(&path).unwrap();
+            for (input, output) in &utxos {
+                store.insert(input.clone(), output.clone());
+            }
+        }
+        let mut store = UtxoStore::open(&path).unwrap();
+        store.count_entries();
+        let mut on_disk = UtxoSet::new();
+        on_disk.attach_store(store);
+        if let Err(e) = validate(&on_disk) {
+            panic!("after a Mithril import and an LSM reopen dugite rejected ebccf64c: {e:?}");
+        }
     }
 }
