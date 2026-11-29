@@ -237,6 +237,10 @@ pub fn evaluate_native_script_with_guards(
 /// hash is byte-identical across the whole tx (only non-canonically-encoded scripts
 /// actually differ from a re-encode). See issue #862.
 pub(crate) fn witness_native_original_bytes(tx: &Transaction) -> Option<Vec<Vec<u8>>> {
+    // Nothing to recover: skip walking the raw witness set.
+    if tx.witness_set.native_scripts.is_empty() {
+        return None;
+    }
     tx.raw_witness_cbor
         .as_deref()
         .and_then(|raw| dugite_serialization::witness_native_script_original_bytes(raw, tx.era))
@@ -309,7 +313,7 @@ pub(crate) fn compute_script_ref_hash(script_ref: &ScriptRef) -> Hash28 {
 ///
 /// Used for witness completeness checks (Rule 9b) and minting policy checks
 /// (Rule 3c).
-pub(super) fn collect_available_script_hashes(
+pub(crate) fn collect_available_script_hashes(
     tx: &Transaction,
     utxo_set: &dyn UtxoLookup,
 ) -> HashSet<Hash28> {
@@ -370,6 +374,21 @@ pub(super) fn collect_available_script_hashes(
             }
         }
     }
+    // A Dijkstra top-level tx also counts scripts its sub-transactions provide,
+    // because the missing-scripts check is aggregated across levels
+    // (`witnessScripts` and `allRefScriptInputs`,
+    // `eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/Rules/Utxow.hs:251-266`,
+    // cardano-ledger f649f975). Only the native REFERENCE scripts on
+    // sub-transaction inputs are counted, and each is hashed over its original
+    // bytes. Two kinds of script are left out, so both fail closed:
+    // - Sub-tx Plutus scripts (#1286). Haskell requires a redeemer for, and runs,
+    //   every needed Plutus script (`hasExactSetOfRedeemers`, `Rules/Utxow.hs:275`),
+    //   but Dugite's Plutus pipeline reads top-level scripts only. Counting one
+    //   would let a Plutus-locked input through with no redeemer and no execution.
+    // - Sub-tx witness scripts (#1289). They could be hashed only over a re-encode,
+    //   so a non-canonical script would be accepted where Haskell rejects it.
+    // The helper is empty before Dijkstra.
+    hashes.extend(super::phase1::sub_tx_native_scripts_provided(tx, utxo_set).into_keys());
 
     hashes
 }

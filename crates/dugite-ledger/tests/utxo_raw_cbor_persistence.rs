@@ -360,6 +360,64 @@ fn ledger_snapshot_keeps_original_script_bytes() {
     }
 }
 
+/// A stored reference native script is EVALUATED, by its original-bytes hash,
+/// on every path the output takes (#1279 on top of #1275). Haskell's
+/// `validateFailedBabbageScripts` evaluates the needed scripts that are
+/// provided, reference scripts included
+/// (`eras/babbage/impl/src/Cardano/Ledger/Babbage/Rules/Utxow.hs:211-229`,
+/// cardano-ledger f649f975). Here the script locks a spending input, so it is
+/// needed. This test strips the spending tx's vkey witnesses, so the real
+/// `atLeast` script cannot be satisfied. It must then fail as
+/// `NativeScriptFailed`, naming the ORIGINAL-bytes hash, rather than vanishing
+/// as `MissingScriptWitness`. The output's own `raw_cbor` is cleared on
+/// every path, so the bytes can come only from the script's own memo bytes,
+/// the persisted source. The signed tx is accepted on the same paths, which
+/// `assert_accepted` covers in the tests above.
+#[test]
+fn stored_reference_native_script_is_evaluated_by_its_original_hash() {
+    for case in CASES {
+        let utxos = produced_utxos(case);
+        let mut unsigned = decode(case.spending_file, case.spending_hash);
+        unsigned.witness_set.vkey_witnesses.clear();
+        let paths: Vec<(&str, Vec<TransactionOutput>)> = vec![
+            ("decoder", utxos.iter().map(|(_, o)| o.clone()).collect()),
+            ("LSM reopen", lsm_round_trip(&utxos)),
+            ("ledger snapshot", snapshot_round_trip(&utxos)),
+        ];
+        for (path, outputs) in paths {
+            let set = in_memory(
+                &utxos
+                    .iter()
+                    .map(|(i, _)| i.clone())
+                    .zip(outputs.into_iter().map(|mut o| {
+                        o.raw_cbor = None;
+                        o
+                    }))
+                    .collect::<Vec<_>>(),
+            );
+            let errors = validate_tx(case, &unsigned, &set).expect_err("unsigned must fail");
+            let native: Vec<&Vec<String>> = errors
+                .iter()
+                .filter_map(|e| match e {
+                    ValidationError::NativeScriptFailed { hashes } => Some(hashes),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                native,
+                vec![&vec![case.script_hash.to_string()]],
+                "{path}: the stored script must be evaluated under its original hash: {errors:?}"
+            );
+            assert!(
+                !errors
+                    .iter()
+                    .any(|e| matches!(e, ValidationError::MissingScriptWitness(_))),
+                "{path}: the stored script must be found: {errors:?}"
+            );
+        }
+    }
+}
+
 /// Plutus TxInfo `referenceScript` is `hashScript` of the script, so it must
 /// be the script's real hash on every path a stored output takes. It used to
 /// re-encode the script on all of them, giving `f9fb32c0...` for

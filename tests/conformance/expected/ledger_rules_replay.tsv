@@ -3057,14 +3057,6 @@ NEWEPOCH/test_6654	STATE_MISMATCH post=dstate:acct/*,gov:committee/member/*,gov:
 NEWEPOCH/test_6674	STATE_MISMATCH post=dstate:acct/*,gov:committee/member/*,gov:committee/threshold,gov:proposal/*,gov:proposal/order/*,gov:root/committee,gov:vote/*/drep/*,gov:vote/*/pool/*,non_myopic:likelihood/*,vstate:dormant_epochs pre=inputs:drep_pulsing_state,inputs:nes_ru #c8cdfad82dca	#1132,#1196,#1198
 NEWEPOCH/test_7159	STATE_MISMATCH post=dstate:acct/*,gov:committee/member/*,gov:committee/threshold,gov:proposal/*,gov:proposal/order/*,gov:root/committee,gov:vote/*/drep/*,gov:vote/*/pool/*,non_myopic:likelihood/*,vstate:dormant_epochs pre=inputs:drep_pulsing_state,inputs:nes_ru #a6eeea8ec6cb	#1132,#1196,#1198
 
-# 6 vector(s), issue #1192: ACCEPTED_BY_DUGITE_REJECTED_BY_HASKELL validator=ok applied pre=none
-LEDGER/test_5672	ACCEPTED_BY_DUGITE_REJECTED_BY_HASKELL validator=ok applied pre=none #3172c9feb52a	#1192
-LEDGER/test_6097	ACCEPTED_BY_DUGITE_REJECTED_BY_HASKELL validator=ok applied pre=none #3f63e586c792	#1190
-LEDGER/test_6121	ACCEPTED_BY_DUGITE_REJECTED_BY_HASKELL validator=ok applied pre=none #6b60ff6955e1	#1191
-LEDGER/test_6133	ACCEPTED_BY_DUGITE_REJECTED_BY_HASKELL validator=ok applied pre=none #50888fd5056d	#1190
-LEDGER/test_7808	ACCEPTED_BY_DUGITE_REJECTED_BY_HASKELL validator=ok applied pre=none #48e08ed5d2c9	#1192
-LEDGER/test_7811	ACCEPTED_BY_DUGITE_REJECTED_BY_HASKELL validator=ok applied pre=none #3a245f0e8b00	#1192
-
 # 6 vector(s), issue #1132: STATE_MISMATCH post=dstate:acct/*,gov:constitution,gov:proposal/*,gov:proposal/order/*,gov:root/constitution,gov:vote/*/cc/*,gov:vote/*/drep/* pre=inputs:drep_pulsing_state,inputs:nes_ru
 NEWEPOCH/test_5841	STATE_MISMATCH post=dstate:acct/*,gov:constitution,gov:proposal/*,gov:proposal/order/*,gov:root/constitution,gov:vote/*/cc/*,gov:vote/*/drep/* pre=inputs:drep_pulsing_state,inputs:nes_ru #10f1f4d09ea5	#1132
 NEWEPOCH/test_5855	STATE_MISMATCH post=dstate:acct/*,gov:constitution,gov:proposal/*,gov:proposal/order/*,gov:root/constitution,gov:vote/*/cc/*,gov:vote/*/drep/* pre=inputs:drep_pulsing_state,inputs:nes_ru #32a10c04c279	#1132
@@ -3079,6 +3071,12 @@ NEWEPOCH/test_5741	STATE_MISMATCH post=dstate:acct/*,gov:proposal/*,gov:proposal
 NEWEPOCH/test_5754	STATE_MISMATCH post=dstate:acct/*,gov:proposal/*,gov:proposal/order/* pre=inputs:drep_pulsing_state,inputs:nes_ru #7eb4b0c18310	#1132
 NEWEPOCH/test_5767	STATE_MISMATCH post=dstate:acct/*,gov:proposal/*,gov:proposal/order/* pre=inputs:drep_pulsing_state,inputs:nes_ru #84037845160e	#1132
 NEWEPOCH/test_5768	STATE_MISMATCH post=dstate:acct/*,gov:proposal/*,gov:proposal/order/* pre=inputs:drep_pulsing_state,inputs:nes_ru #62c35efe052c	#1132
+
+# 4 vector(s), issue #1192: ACCEPTED_BY_DUGITE_REJECTED_BY_HASKELL validator=ok applied pre=none
+LEDGER/test_5672	ACCEPTED_BY_DUGITE_REJECTED_BY_HASKELL validator=ok applied pre=none #3172c9feb52a	#1192
+LEDGER/test_6097	ACCEPTED_BY_DUGITE_REJECTED_BY_HASKELL validator=ok applied pre=none #3f63e586c792	#1190
+LEDGER/test_6121	ACCEPTED_BY_DUGITE_REJECTED_BY_HASKELL validator=ok applied pre=none #6b60ff6955e1	#1191
+LEDGER/test_6133	ACCEPTED_BY_DUGITE_REJECTED_BY_HASKELL validator=ok applied pre=none #50888fd5056d	#1190
 
 # 4 vector(s), issue -: AGREED_REJECT validator=ProposalCantFollow pre=none
 LEDGER/test_5990	AGREED_REJECT validator=ProposalCantFollow pre=none #3c6228790dd6	-
@@ -3126,6 +3124,10 @@ LEDGER/test_5002	AGREED_REJECT validator=ConwayWithdrawalsMissingAccounts+WdrlNo
 # 2 vector(s), issue -: AGREED_REJECT validator=InvalidGuardrailsScriptHash pre=none
 LEDGER/test_5938	AGREED_REJECT validator=InvalidGuardrailsScriptHash pre=none #7f2f45cda52d	-
 LEDGER/test_5941	AGREED_REJECT validator=InvalidGuardrailsScriptHash pre=none #7f2f45cda52d	-
+
+# 2 vector(s), issue -: AGREED_REJECT validator=NativeScriptFailed pre=none
+LEDGER/test_7808	AGREED_REJECT validator=NativeScriptFailed pre=none #8b6a3af4e119	-
+LEDGER/test_7811	AGREED_REJECT validator=NativeScriptFailed pre=none #8b6a3af4e119	-
 
 # 2 vector(s), issue -: AGREED_REJECT validator=UnelectedCommitteeVoters pre=none
 LEDGER/test_6145	AGREED_REJECT validator=UnelectedCommitteeVoters pre=none #14743a65fe25	-

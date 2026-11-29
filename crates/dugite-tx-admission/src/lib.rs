@@ -647,7 +647,9 @@ pub fn convert_validation_error(
         VE::UnexpectedScriptDataHash => TxValidationError::UnexpectedScriptDataHash,
         VE::MissingScriptDataHash => TxValidationError::MissingScriptDataHash,
         VE::DuplicateInput(input) => TxValidationError::DuplicateInput { input },
-        VE::NativeScriptFailed => TxValidationError::NativeScriptFailed,
+        VE::NativeScriptFailed { hashes } => TxValidationError::NativeScriptFailed {
+            script_hashes: hashes,
+        },
         VE::InvalidWitnessSignature(vkey) => TxValidationError::InvalidWitnessSignature { vkey },
         VE::NetworkMismatch { expected, actual } => TxValidationError::NetworkMismatch {
             expected: format!("{expected:?}"),
