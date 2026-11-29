@@ -62,6 +62,49 @@ pub fn encode_block_header_body(header: &BlockHeader) -> Vec<u8> {
     buf
 }
 
+/// Encode a TPraos (Shelley to Alonzo) block header body, the 15-field flat array
+/// (`TPraos/BlockHeader.hs:175-188`): the two VRF certificates (nonce, then leader), and the
+/// operational certificate and protocol version as inline groups.
+pub fn encode_tpraos_header_body(header: &BlockHeader) -> Vec<u8> {
+    let mut buf = encode_array_header(15);
+    buf.extend(encode_uint(header.block_number.0));
+    buf.extend(encode_uint(header.slot.0));
+    if header.prev_hash == Hash32::ZERO {
+        buf.extend(encode_null());
+    } else {
+        buf.extend(encode_hash32(&header.prev_hash));
+    }
+    buf.extend(encode_bytes(&header.issuer_vkey));
+    buf.extend(encode_bytes(&header.vrf_vkey));
+    // nonce certificate, then leader certificate
+    buf.extend(encode_array_header(2));
+    buf.extend(encode_bytes(&header.nonce_vrf_output));
+    buf.extend(encode_bytes(&header.nonce_vrf_proof));
+    buf.extend(encode_vrf_result(&header.vrf_result));
+    buf.extend(encode_uint(header.body_size));
+    buf.extend(encode_hash32(&header.body_hash));
+    buf.extend(encode_bytes(&header.operational_cert.hot_vkey));
+    buf.extend(encode_uint(header.operational_cert.sequence_number));
+    buf.extend(encode_uint(header.operational_cert.kes_period));
+    buf.extend(encode_bytes(&header.operational_cert.sigma));
+    buf.extend(encode_uint(header.protocol_version.major));
+    buf.extend(encode_uint(header.protocol_version.minor));
+    buf
+}
+
+/// The bytes the KES signature covers when a header carries no wire bytes: Haskell's
+/// `serialize' (pvMajor ..) headerBody`, the canonical encoding of the era's header body.
+/// A TPraos header carries a nonce VRF proof (two certificates, 15 fields); a Praos header has
+/// a single certificate and an empty `nonce_vrf_proof` (10 fields). The decoders set it that
+/// way, so the header's own shape picks the encoder, not its protocol version.
+pub fn encode_header_body_for_kes(header: &BlockHeader) -> Vec<u8> {
+    if !header.nonce_vrf_proof.is_empty() {
+        encode_tpraos_header_body(header)
+    } else {
+        encode_block_header_body(header)
+    }
+}
+
 /// Encode a complete block header: [header_body, body_signature]
 ///
 /// The `kes_signature` parameter is the KES signature over the header body.
