@@ -21,19 +21,50 @@ pub fn script_ref_to_proto(s: &ScriptRef) -> pb::Script {
     }
 }
 
+/// Deepest native-script nesting emitted on the utxorpc wire.
+///
+/// This bounds the PROJECTION only, never the ledger: a valid script can nest about
+/// 5,000 levels at `maxTxSize` (Haskell has no depth limit), and the node stores,
+/// evaluates and re-serves it at any depth. The generated protobuf types, though, drop,
+/// clone and encode recursively, and a protobuf consumer refuses more than 100 levels
+/// of nesting (prost's decode recursion limit), so a deeper message could be neither
+/// built safely here nor read by a client. 64 stays under that limit.
+pub const PROTO_MAX_NATIVE_SCRIPT_DEPTH: usize = 64;
+
 pub fn native_script_to_proto(s: &NativeScript) -> pb::NativeScript {
+    native_script_to_proto_at(s, 0)
+}
+
+fn native_script_to_proto_at(s: &NativeScript, depth: usize) -> pb::NativeScript {
     use pb::native_script::NativeScript as Inner;
+    if depth >= PROTO_MAX_NATIVE_SCRIPT_DEPTH {
+        // Fail closed: `any` of nothing is never satisfied, so a consumer that acts on
+        // the projection cannot take an over-deep sub-script for a passing one.
+        return pb::NativeScript {
+            native_script: Some(Inner::ScriptAny(pb::NativeScriptList { items: Vec::new() })),
+        };
+    }
+    let next = depth + 1;
     let inner = match s {
         NativeScript::ScriptPubkey(hash28) => Inner::ScriptPubkeyHash(hash_bytes(hash28)),
         NativeScript::ScriptAll(items) => Inner::ScriptAll(pb::NativeScriptList {
-            items: items.iter().map(native_script_to_proto).collect(),
+            items: items
+                .iter()
+                .map(|i| native_script_to_proto_at(i, next))
+                .collect(),
         }),
         NativeScript::ScriptAny(items) => Inner::ScriptAny(pb::NativeScriptList {
-            items: items.iter().map(native_script_to_proto).collect(),
+            items: items
+                .iter()
+                .map(|i| native_script_to_proto_at(i, next))
+                .collect(),
         }),
         NativeScript::ScriptNOfK(n, items) => Inner::ScriptNOfK(pb::ScriptNOfK {
             k: *n,
-            scripts: items.iter().map(native_script_to_proto).collect(),
+            scripts: items
+                .iter()
+                .map(|i| native_script_to_proto_at(i, next))
+                .collect(),
         }),
         NativeScript::InvalidBefore(slot) => Inner::InvalidBefore(slot.0),
         NativeScript::InvalidHereafter(slot) => Inner::InvalidHereafter(slot.0),
@@ -96,6 +127,40 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// A maxTxSize-deep script must not overflow the stack when projected: the
+    /// projection is cut at the protobuf depth bound and the source script is intact.
+    #[test]
+    fn deeply_nested_script_projects_without_overflow() {
+        let h = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let mut ns = NativeScript::InvalidBefore(SlotNo(1));
+                for _ in 0..5_450 {
+                    ns = NativeScript::ScriptAll(vec![ns]);
+                }
+                let pb_ns = native_script_to_proto(&ns);
+                let mut depth = 0usize;
+                let mut cur = &pb_ns;
+                while let Some(pb::native_script::NativeScript::ScriptAll(l)) =
+                    cur.native_script.as_ref()
+                {
+                    match l.items.first() {
+                        Some(next) => cur = next,
+                        None => break,
+                    }
+                    depth += 1;
+                }
+                assert_eq!(depth, PROTO_MAX_NATIVE_SCRIPT_DEPTH);
+                // The cut is fail-closed: an empty `any`.
+                assert!(matches!(
+                    cur.native_script,
+                    Some(pb::native_script::NativeScript::ScriptAny(ref l)) if l.items.is_empty()
+                ));
+            })
+            .unwrap();
+        h.join().expect("projection overflowed or panicked");
     }
 
     #[test]

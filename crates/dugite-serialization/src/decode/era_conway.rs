@@ -2839,59 +2839,18 @@ pub(crate) fn read_native_script(r: &mut Reader<'_>) -> Result<NativeScript, Ser
     // `decodeListLenOrIndef` tolerance for the outer array too (same bug class as
     // commit 4b42125fbb, "accept indefinite-length CBOR map/array in Conway
     // redeemers decode"). #10 round-4 F2.
-    let arr_len = r.read_array_header()?;
-    let disc = r.read_uint()?;
-    let script = match disc {
-        0 => {
-            let h28 = read_hash28_cert(r)?;
-            NativeScript::ScriptPubkey(h28.to_hash32_padded())
-        }
-        1 => {
-            let scripts = r.read_array(read_native_script)?;
-            NativeScript::ScriptAll(scripts)
-        }
-        2 => {
-            let scripts = r.read_array(read_native_script)?;
-            NativeScript::ScriptAny(scripts)
-        }
-        3 => {
-            let n = r.read_native_script_threshold()?;
-            let scripts = r.read_array(read_native_script)?;
-            NativeScript::ScriptNOfK(n, scripts)
-        }
-        4 => {
-            let slot = r.read_uint()?;
-            NativeScript::InvalidBefore(SlotNo(slot))
-        }
-        5 => {
-            let slot = r.read_uint()?;
-            NativeScript::InvalidHereafter(SlotNo(slot))
-        }
-        6 => {
-            // Dijkstra (PV12+) only: `DijkstraRequireGuard credential`
-            // wire shape per
-            // `Cardano.Ledger.Dijkstra.Scripts.DijkstraRequireGuard`:
-            //   array(2) [uint 6, credential]
-            // where `credential = [type, hash28]` (0 = key, 1 = script).
-            // Issue #475 Phase 3.5.
-            let cred = read_stake_credential(r)?;
-            NativeScript::RequireGuard(cred)
-        }
-        other => {
-            return Err(SerializationError::CborDecode(format!(
-                "native_script: unknown type {other}"
-            )))
-        }
-    };
-    // Indefinite-length outer array: consume the trailing CBOR break byte
-    // (0xff), exactly as upstream `decodeListLikeT` does for the `Nothing`
-    // (indefinite) case. For a definite-length array nothing further is needed.
     //
-    // For a DEFINITE array the declared length must equal the constructor's element count
-    // (`decodeRecordSum`'s `matchSize`): `[0, h]` is 2, `[3, n, [..]]` is 3.
-    let size = if disc == 3 { 3 } else { 2 };
-    r.close_sum_record(arr_len, size)?;
-    Ok(script)
+    // Iterative and unbounded in depth, exactly as upstream (no depth limit in
+    // `Allegra/Scripts.hs:235-245`, cardano-ledger
+    // f649f9751074d2ab3de033fc3912f29c9862c1f5): the open levels live on the explicit
+    // stack of `decode::tree::read_tree`, see `decode::native_script`. A definite outer
+    // array must declare exactly the constructor's element count (`matchSize`); an
+    // indefinite one is closed by a break (`decodeBreakOr`); tag 6 is Dijkstra's
+    // `RequireGuard`.
+    crate::decode::native_script::read_native_script(
+        r,
+        crate::decode::native_script::Dialect::Conway,
+    )
 }
 
 // ============================================================================

@@ -92,12 +92,23 @@ pub enum ScriptRef {
 }
 
 /// Native script (multi-sig and time-lock)
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Nesting is unbounded, as in Haskell's `Timelock` / `MultiSig` decoders and
+/// `evalTimelock` (cardano-ledger f649f9751074d2ab3de033fc3912f29c9862c1f5,
+/// `Allegra/Scripts.hs:235-245` and `:477-496`), so a valid transaction can carry
+/// about 5,000 levels at the 16 KiB `maxTxSize`. `Drop`, `Clone`, `PartialEq`,
+/// `Debug` and the serde impls are hand-written in [`crate::nested`] so that none of
+/// them overflows the native stack; the serde wire format is unchanged from the
+/// derived one (the type is bincode-stored in the UTxO set inside `ScriptRef`).
+#[derive(Serialize, Deserialize)]
 pub enum NativeScript {
     ScriptPubkey(Hash32),
-    ScriptAll(Vec<NativeScript>),
-    ScriptAny(Vec<NativeScript>),
-    ScriptNOfK(u32, Vec<NativeScript>),
+    ScriptAll(#[serde(with = "crate::nested::grow_serde")] Vec<NativeScript>),
+    ScriptAny(#[serde(with = "crate::nested::grow_serde")] Vec<NativeScript>),
+    ScriptNOfK(
+        u32,
+        #[serde(with = "crate::nested::grow_serde")] Vec<NativeScript>,
+    ),
     InvalidBefore(SlotNo),
     InvalidHereafter(SlotNo),
     /// Dijkstra (PV12+) only: native-script tag 6 `RequireGuard` —

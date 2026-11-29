@@ -3599,7 +3599,7 @@ mod tests {
             ]
         });
         let script = parse_json_native_script(&json).unwrap();
-        match script {
+        match &script {
             dugite_primitives::transaction::NativeScript::ScriptAll(scripts) => {
                 assert_eq!(scripts.len(), 2);
             }
@@ -3640,9 +3640,9 @@ mod tests {
             ]
         });
         let script = parse_json_native_script(&json).unwrap();
-        match script {
+        match &script {
             dugite_primitives::transaction::NativeScript::ScriptNOfK(n, scripts) => {
-                assert_eq!(n, 2);
+                assert_eq!(*n, 2);
                 assert_eq!(scripts.len(), 3);
             }
             _ => panic!("Expected ScriptNOfK"),

@@ -982,6 +982,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha3",
+ "stacker",
  "thiserror 2.0.18",
 ]
 
@@ -1027,6 +1028,7 @@ dependencies = [
  "num-traits",
  "serde",
  "serde_json",
+ "stacker",
  "thiserror 2.0.18",
  "tracing",
 ]

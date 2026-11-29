@@ -88,50 +88,129 @@ pub fn evaluate_native_script_with_guards(
     invalid_hereafter: Option<SlotNo>,
     satisfied_guards: &HashSet<Credential>,
 ) -> bool {
-    match script {
-        NativeScript::ScriptPubkey(keyhash) => signers.contains(keyhash),
-        NativeScript::ScriptAll(scripts) => scripts.iter().all(|s| {
-            evaluate_native_script_with_guards(
-                s,
+    // Iterative post-order evaluation. Nesting is unbounded, as in Haskell's
+    // `evalTimelock` (`Allegra/Scripts.hs:477-496`, cardano-ledger
+    // f649f9751074d2ab3de033fc3912f29c9862c1f5), so a script about 5,000 levels deep
+    // fits `maxTxSize`; recursion would overflow a 2 MiB thread. The result is a pure
+    // function of the tree: identical to the recursive formulation for every depth.
+    //
+    // Each open container is a frame over its remaining children plus a running count.
+    struct Frame<'a> {
+        kind: Combinator,
+        children: std::slice::Iter<'a, NativeScript>,
+        /// Children satisfied so far.
+        satisfied: usize,
+    }
+    #[derive(Clone, Copy)]
+    enum Combinator {
+        All,
+        Any,
+        NOfK(usize),
+    }
+
+    // Open `node`: a leaf yields its verdict, a container a frame.
+    fn open_node<'a>(
+        node: &'a NativeScript,
+        signers: &HashSet<Hash32>,
+        invalid_before: Option<SlotNo>,
+        invalid_hereafter: Option<SlotNo>,
+        satisfied_guards: &HashSet<Credential>,
+    ) -> Result<bool, Frame<'a>> {
+        match node {
+            NativeScript::ScriptPubkey(keyhash) => Ok(signers.contains(keyhash)),
+            NativeScript::ScriptAll(scripts) => Err(Frame {
+                kind: Combinator::All,
+                children: scripts.iter(),
+                satisfied: 0,
+            }),
+            NativeScript::ScriptAny(scripts) => Err(Frame {
+                kind: Combinator::Any,
+                children: scripts.iter(),
+                satisfied: 0,
+            }),
+            NativeScript::ScriptNOfK(n, scripts) => Err(Frame {
+                kind: Combinator::NOfK(*n as usize),
+                children: scripts.iter(),
+                satisfied: 0,
+            }),
+            // `RequireTimeStart lockStart` succeeds iff `txStart = SJust s ∧
+            // lockStart <= s`; `SNothing` ⇒ False. Never the application slot.
+            NativeScript::InvalidBefore(lock_start) => {
+                Ok(invalid_before.is_some_and(|s| *lock_start <= s))
+            }
+            // `RequireTimeExpire lockExp` succeeds iff `txExp = SJust e ∧
+            // e <= lockExp`; `SNothing` ⇒ False. Never the application slot.
+            NativeScript::InvalidHereafter(lock_exp) => {
+                Ok(invalid_hereafter.is_some_and(|e| e <= *lock_exp))
+            }
+            NativeScript::RequireGuard(cred) => Ok(satisfied_guards.contains(cred)),
+        }
+    }
+
+    let mut stack: Vec<Frame<'_>> = Vec::new();
+    // The verdict of the node just finished, waiting for its parent.
+    let mut verdict = match open_node(
+        script,
+        signers,
+        invalid_before,
+        invalid_hereafter,
+        satisfied_guards,
+    ) {
+        Ok(v) => Some(v),
+        Err(frame) => {
+            stack.push(frame);
+            None
+        }
+    };
+    loop {
+        if let Some(v) = verdict.take() {
+            match stack.last_mut() {
+                None => return v,
+                Some(parent) => {
+                    if v {
+                        parent.satisfied += 1;
+                    }
+                    // Short-circuit as soon as the parent's verdict is decided:
+                    // `all` on the first failure, `any` on the first success.
+                    // (`n of k` counts every child, as `count >= n`.)
+                    let decided = match parent.kind {
+                        Combinator::All if !v => Some(false),
+                        Combinator::Any if v => Some(true),
+                        _ => None,
+                    };
+                    if let Some(d) = decided {
+                        stack.pop();
+                        verdict = Some(d);
+                        continue;
+                    }
+                }
+            }
+        }
+        // Advance the innermost open container.
+        let Some(top) = stack.last_mut() else {
+            unreachable!("a verdict was delivered or a frame is open");
+        };
+        match top.children.next() {
+            Some(child) => match open_node(
+                child,
                 signers,
                 invalid_before,
                 invalid_hereafter,
                 satisfied_guards,
-            )
-        }),
-        NativeScript::ScriptAny(scripts) => scripts.iter().any(|s| {
-            evaluate_native_script_with_guards(
-                s,
-                signers,
-                invalid_before,
-                invalid_hereafter,
-                satisfied_guards,
-            )
-        }),
-        NativeScript::ScriptNOfK(n, scripts) => {
-            let count = scripts
-                .iter()
-                .filter(|s| {
-                    evaluate_native_script_with_guards(
-                        s,
-                        signers,
-                        invalid_before,
-                        invalid_hereafter,
-                        satisfied_guards,
-                    )
-                })
-                .count();
-            count >= *n as usize
+            ) {
+                Ok(v) => verdict = Some(v),
+                Err(frame) => stack.push(frame),
+            },
+            None => {
+                let done = match top.kind {
+                    Combinator::All => true,
+                    Combinator::Any => false,
+                    Combinator::NOfK(n) => top.satisfied >= n,
+                };
+                stack.pop();
+                verdict = Some(done);
+            }
         }
-        // `RequireTimeStart lockStart` succeeds iff `txStart = SJust s ∧
-        // lockStart <= s`; `SNothing` ⇒ False. Never the application slot.
-        NativeScript::InvalidBefore(lock_start) => invalid_before.is_some_and(|s| *lock_start <= s),
-        // `RequireTimeExpire lockExp` succeeds iff `txExp = SJust e ∧
-        // e <= lockExp`; `SNothing` ⇒ False. Never the application slot.
-        NativeScript::InvalidHereafter(lock_exp) => {
-            invalid_hereafter.is_some_and(|e| e <= *lock_exp)
-        }
-        NativeScript::RequireGuard(cred) => satisfied_guards.contains(cred),
     }
 }
 
@@ -2665,5 +2744,109 @@ mod tests {
                 prop_assert_eq!(estimated, exact);
             }
         }
+    }
+
+    /// The pre-iterative evaluator, kept verbatim as the reference the iterative one is
+    /// differentially tested against.
+    fn evaluate_reference(
+        script: &NativeScript,
+        signers: &HashSet<Hash32>,
+        before: Option<SlotNo>,
+        hereafter: Option<SlotNo>,
+        guards: &HashSet<Credential>,
+    ) -> bool {
+        let go = |s: &NativeScript| evaluate_reference(s, signers, before, hereafter, guards);
+        match script {
+            NativeScript::ScriptPubkey(keyhash) => signers.contains(keyhash),
+            NativeScript::ScriptAll(scripts) => scripts.iter().all(go),
+            NativeScript::ScriptAny(scripts) => scripts.iter().any(go),
+            NativeScript::ScriptNOfK(n, scripts) => {
+                scripts.iter().filter(|s| go(s)).count() >= *n as usize
+            }
+            NativeScript::InvalidBefore(l) => before.is_some_and(|s| *l <= s),
+            NativeScript::InvalidHereafter(l) => hereafter.is_some_and(|e| e <= *l),
+            NativeScript::RequireGuard(cred) => guards.contains(cred),
+        }
+    }
+
+    /// A random script tree from a xorshift stream, with every constructor (including
+    /// empty `all` / `any` / `n of k` and thresholds above the child count).
+    fn random_script(rng: &mut u64, depth: u32) -> NativeScript {
+        fn next(rng: &mut u64, m: u64) -> u64 {
+            *rng ^= *rng << 13;
+            *rng ^= *rng >> 7;
+            *rng ^= *rng << 17;
+            *rng % m
+        }
+        let kind = if depth == 0 {
+            next(rng, 4) + 3
+        } else {
+            next(rng, 8)
+        };
+        match kind {
+            0 => {
+                let n = next(rng, 4);
+                NativeScript::ScriptAll((0..n).map(|_| random_script(rng, depth - 1)).collect())
+            }
+            1 => {
+                let n = next(rng, 4);
+                NativeScript::ScriptAny((0..n).map(|_| random_script(rng, depth - 1)).collect())
+            }
+            2 => {
+                let threshold = next(rng, 5) as u32;
+                let n = next(rng, 5);
+                NativeScript::ScriptNOfK(
+                    threshold,
+                    (0..n).map(|_| random_script(rng, depth - 1)).collect(),
+                )
+            }
+            3 => {
+                let b = next(rng, 3) as u8;
+                NativeScript::ScriptPubkey(Hash28::from_bytes([b; 28]).to_hash32_padded())
+            }
+            4 => NativeScript::InvalidBefore(SlotNo(next(rng, 10))),
+            5 => NativeScript::InvalidHereafter(SlotNo(next(rng, 10))),
+            _ => {
+                let b = next(rng, 3) as u8;
+                NativeScript::RequireGuard(Credential::VerificationKey(Hash28::from_bytes([b; 28])))
+            }
+        }
+    }
+
+    /// The iterative evaluator returns exactly the recursive formulation's verdict for
+    /// every shallow script, signer set, validity interval and guard set.
+    #[test]
+    fn iterative_evaluator_matches_the_recursive_reference() {
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        let mut seen = [0usize; 2];
+        for round in 0..4_000u64 {
+            let script = random_script(&mut rng, 1 + (round % 5) as u32);
+            let signers: HashSet<Hash32> = (0..3u8)
+                .filter(|i| (round >> i) & 1 == 1)
+                .map(|i| Hash28::from_bytes([i; 28]).to_hash32_padded())
+                .collect();
+            let guards: HashSet<Credential> = (0..3u8)
+                .filter(|i| (round >> (i + 3)) & 1 == 1)
+                .map(|i| Credential::VerificationKey(Hash28::from_bytes([i; 28])))
+                .collect();
+            for (before, hereafter) in [
+                (None, None),
+                (Some(SlotNo(5)), None),
+                (None, Some(SlotNo(5))),
+                (Some(SlotNo(3)), Some(SlotNo(7))),
+            ] {
+                let want = evaluate_reference(&script, &signers, before, hereafter, &guards);
+                let got = evaluate_native_script_with_guards(
+                    &script, &signers, before, hereafter, &guards,
+                );
+                assert_eq!(got, want, "script {script:?} signers {signers:?}");
+                seen[usize::from(want)] += 1;
+            }
+        }
+        // Both verdicts are exercised in volume.
+        assert!(
+            seen[0] > 2_000 && seen[1] > 2_000,
+            "verdict spread {seen:?}"
+        );
     }
 }
