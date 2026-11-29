@@ -251,6 +251,12 @@ fn resolve_cert(
     r: &Redeemer,
     resolved: &[(PrimTxIn, PrimTxOut, Vec<u8>)],
 ) -> Result<ResolvedRedeemer, PhaseTwoError> {
+    // The pointer is a plain list position in every era, as in Haskell's
+    // `redeemerPointerInverse`. Before PV9 a repeated certificate is needed
+    // under its FIRST occurrence's index (`addUniqueTxCertPurpose`), which is
+    // that occurrence's own position, so a redeemer that Phase 1 admitted
+    // always lands on the first occurrence; the repeat's position carries no
+    // redeemer (it is an `ExtraRedeemer`).
     let idx = r.index as usize;
     let cert = tx.body.certificates.get(idx).ok_or_else(|| {
         PhaseTwoError::Internal(format!(
@@ -305,8 +311,8 @@ fn resolve_reward(
     // `(Network, Credential Script<Key, hash)`; the blob `BTreeMap` orders by
     // the raw `[header||hash]` bytes, whose header high-nibble puts key
     // (`0xE_`) before script (`0xF_`) ⇒ Key < Script — INVERTED from the
-    // ledger. Within a tx all reward accounts share one network, so we order
-    // by the stake credential's ledger order (Script < Key, then hash).
+    // ledger. `ledger_ordered_withdrawals` sorts by the full ledger key:
+    // network id first, then Script < Key, then hash.
     let ordered = crate::tx_info_populate::ledger_ordered_withdrawals(&tx.body.withdrawals)?;
     let (stake_cred, _) = ordered.into_iter().nth(idx).ok_or_else(|| {
         PhaseTwoError::Internal(format!(

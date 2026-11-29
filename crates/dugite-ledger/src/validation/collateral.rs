@@ -331,6 +331,33 @@ fn check_ex_units(
     }
 }
 
+/// First protocol version whose ledger (Conway) indexes certificates by plain
+/// list position. Alonzo (PV 5-6) and Babbage (PV 7-8) do not.
+const CONWAY_PV_MAJOR: u64 = 9;
+
+/// The redeemer index each certificate answers to, one entry per list position.
+///
+/// Conway (PV >= 9) is positional: `zipAsIxItem (txBody ^. certsTxBodyL)`
+/// (`Conway/UTxO.hs`, `getConwayScriptsNeeded`).
+///
+/// Alonzo and Babbage (PV < 9) allowed duplicate certificates, and
+/// `getAlonzoScriptsNeeded` (`Alonzo/UTxO.hs`) folds the certificates with
+/// `addUniqueTxCertPurpose`. The counter advances for every certificate, but a
+/// script-witnessed certificate EQUAL (whole `TxCert`, `Map.lookup txCert
+/// seenTxCerts`) to one already seen takes the FIRST occurrence's index. So for
+/// `[c0, c1, c2, c1]` the needed Cert indices are `{0, 1, 2}` and a redeemer at
+/// index 3 is an `ExtraRedeemer`.
+fn cert_redeemer_indices(certs: &[Certificate], pv_major: u64) -> Vec<u32> {
+    if pv_major >= CONWAY_PV_MAJOR {
+        return (0..certs.len() as u32).collect();
+    }
+    certs
+        .iter()
+        .enumerate()
+        .map(|(i, c)| certs.iter().position(|first| first == c).unwrap_or(i) as u32)
+        .collect()
+}
+
 /// Rule 11b: Check that each redeemer's index is within the valid range for
 /// its tag type.
 ///
@@ -411,6 +438,7 @@ pub(crate) fn check_script_redeemers(
     tx: &Transaction,
     utxo_set: &dyn UtxoLookup,
     script_versions: &HashMap<Hash28, u8>,
+    pv_major: u64,
     errors: &mut Vec<ValidationError>,
 ) {
     let body = &tx.body;
@@ -613,6 +641,7 @@ pub(crate) fn check_script_redeemers(
         .map(|r| r.index)
         .collect();
 
+    let cert_ixs = cert_redeemer_indices(&body.certificates, pv_major);
     for (idx, cert) in body.certificates.iter().enumerate() {
         // Extract the script credential that must be witnessed, if any.
         let script_cred: Option<&Credential> = match cert {
@@ -670,10 +699,13 @@ pub(crate) fn check_script_redeemers(
         // `hasExactSetOfRedeemers`, `neededPlutusSet` filter.
         if let Some(Credential::Script(sh)) = script_cred {
             let version = script_versions.get(sh).copied().unwrap_or(0);
-            if version > 0 && !cert_indices.contains(&(idx as u32)) {
+            // A repeat (PV < 9) is the SAME needed purpose as its first
+            // occurrence, so it is reported once, at the first index.
+            let ix = cert_ixs[idx];
+            if version > 0 && ix == idx as u32 && !cert_indices.contains(&ix) {
                 errors.push(ValidationError::MissingRedeemer {
                     tag: "Cert".to_string(),
-                    index: idx as u32,
+                    index: ix,
                     script_hash: sh.to_hex(),
                 });
             }
@@ -794,6 +826,7 @@ pub(crate) fn check_extra_redeemers(
     tx: &Transaction,
     utxo_set: &dyn UtxoLookup,
     script_versions: &HashMap<Hash28, u8>,
+    pv_major: u64,
     errors: &mut Vec<ValidationError>,
 ) {
     let body = &tx.body;
@@ -852,6 +885,7 @@ pub(crate) fn check_extra_redeemers(
     // CBOR redeemer_tag = 2 (Cardano CDDL: 0=spend,1=mint,2=cert,3=reward).
     // Native-script cert credentials are not in `redeemersNeeded`; a Cert
     // redeemer for them is extra.
+    let cert_ixs = cert_redeemer_indices(&body.certificates, pv_major);
     for (idx, cert) in body.certificates.iter().enumerate() {
         let script_hash: Option<&Hash28> = match cert {
             Certificate::StakeDeregistration(Credential::Script(h)) => Some(h),
@@ -920,7 +954,7 @@ pub(crate) fn check_extra_redeemers(
         };
         if let Some(sh) = script_hash {
             if script_versions.get(sh).copied().unwrap_or(0) > 0 {
-                valid_purposes.insert((2, idx as u32));
+                valid_purposes.insert((2, cert_ixs[idx]));
             }
         }
     }
@@ -1191,8 +1225,11 @@ pub(crate) fn redeemer_script_version_map(
     }
 
     // ------------------------------------------------------------------ Cert
-    // Raw positional index (0-based) in the certificate list, matching
-    // Haskell's `zip [0..] (txcerts txb)`.
+    // Raw positional index (0-based) in the certificate list. This is also the
+    // index a redeemer carries before Conway: a repeated certificate (PV < 9)
+    // is needed under its FIRST occurrence's index, which is that occurrence's
+    // list position, and a redeemer at a repeat's position was already
+    // rejected as extra by `check_extra_redeemers`.
     for (idx, cert) in body.certificates.iter().enumerate() {
         let script_hash: Option<Hash28> = match cert {
             Certificate::StakeDeregistration(Credential::Script(h)) => Some(*h),
@@ -1270,7 +1307,8 @@ pub(crate) fn redeemer_script_version_map(
     // BTreeMap byte order).  Script stake
     // credentials occupy bytes 1..29 of the reward address.  The header nibble
     // bit-4 distinguishes script (1) from key (0) credentials:
-    //   0xF0/0xF1 = script stake credential on mainnet/testnet.
+    //   0xF0/0xF1 = script stake credential on testnet/mainnet (the low nibble
+    //   is the network id: 0 = testnet, 1 = mainnet).
     for (idx, reward_addr) in ledger_ordered_withdrawal_accounts(&body.withdrawals)
         .into_iter()
         .enumerate()
@@ -2133,7 +2171,7 @@ mod tests {
 
         let sv = plutus_script_version_map(&tx, &utxo_set);
         let mut errors: Vec<ValidationError> = Vec::new();
-        check_extra_redeemers(&tx, &utxo_set, &sv, &mut errors);
+        check_extra_redeemers(&tx, &utxo_set, &sv, 9, &mut errors);
 
         assert!(
             errors.iter().any(|e| matches!(
@@ -2236,7 +2274,7 @@ mod tests {
 
         let sv = plutus_script_version_map(&tx, &utxo_set);
         let mut errors: Vec<ValidationError> = Vec::new();
-        check_extra_redeemers(&tx, &utxo_set, &sv, &mut errors);
+        check_extra_redeemers(&tx, &utxo_set, &sv, 9, &mut errors);
 
         let extra_errors: Vec<_> = errors
             .iter()
@@ -2427,7 +2465,7 @@ mod tests {
         assert!(sv.is_empty());
 
         let mut errors: Vec<ValidationError> = Vec::new();
-        check_script_redeemers(&tx, &utxo, &sv, &mut errors);
+        check_script_redeemers(&tx, &utxo, &sv, 9, &mut errors);
 
         let reward_errors: Vec<_> = errors
             .iter()
@@ -2464,7 +2502,7 @@ mod tests {
 
         // No Reward redeemer supplied.
         let mut errors: Vec<ValidationError> = Vec::new();
-        check_script_redeemers(&tx, &utxo, &sv, &mut errors);
+        check_script_redeemers(&tx, &utxo, &sv, 9, &mut errors);
 
         assert!(
             errors.iter().any(|e| matches!(
@@ -2503,7 +2541,7 @@ mod tests {
         let sv = plutus_script_version_map(&tx, &utxo);
 
         let mut errors: Vec<ValidationError> = Vec::new();
-        check_script_redeemers(&tx, &utxo, &sv, &mut errors);
+        check_script_redeemers(&tx, &utxo, &sv, 9, &mut errors);
 
         let cert_errors: Vec<_> = errors
             .iter()
@@ -2536,7 +2574,7 @@ mod tests {
 
         // No Cert redeemer supplied.
         let mut errors: Vec<ValidationError> = Vec::new();
-        check_script_redeemers(&tx, &utxo, &sv, &mut errors);
+        check_script_redeemers(&tx, &utxo, &sv, 9, &mut errors);
 
         assert!(
             errors.iter().any(|e| matches!(
@@ -2583,7 +2621,7 @@ mod tests {
         let sv = plutus_script_version_map(&tx, &utxo);
 
         let mut errors: Vec<ValidationError> = Vec::new();
-        check_script_redeemers(&tx, &utxo, &sv, &mut errors);
+        check_script_redeemers(&tx, &utxo, &sv, 9, &mut errors);
 
         let vote_errors: Vec<_> = errors
             .iter()
@@ -2627,7 +2665,7 @@ mod tests {
 
         // No Vote redeemer supplied.
         let mut errors: Vec<ValidationError> = Vec::new();
-        check_script_redeemers(&tx, &utxo, &sv, &mut errors);
+        check_script_redeemers(&tx, &utxo, &sv, 9, &mut errors);
 
         assert!(
             errors.iter().any(|e| matches!(
@@ -2668,7 +2706,7 @@ mod tests {
         let sv = plutus_script_version_map(&tx, &utxo);
 
         let mut errors: Vec<ValidationError> = Vec::new();
-        check_extra_redeemers(&tx, &utxo, &sv, &mut errors);
+        check_extra_redeemers(&tx, &utxo, &sv, 9, &mut errors);
 
         assert!(
             errors.iter().any(|e| matches!(
@@ -2701,7 +2739,7 @@ mod tests {
         let sv = plutus_script_version_map(&tx, &utxo);
 
         let mut errors: Vec<ValidationError> = Vec::new();
-        check_extra_redeemers(&tx, &utxo, &sv, &mut errors);
+        check_extra_redeemers(&tx, &utxo, &sv, 9, &mut errors);
 
         assert!(
             errors.iter().any(|e| matches!(
@@ -2745,7 +2783,7 @@ mod tests {
         let sv = plutus_script_version_map(&tx, &utxo);
 
         let mut errors: Vec<ValidationError> = Vec::new();
-        check_extra_redeemers(&tx, &utxo, &sv, &mut errors);
+        check_extra_redeemers(&tx, &utxo, &sv, 9, &mut errors);
 
         assert!(
             errors.iter().any(|e| matches!(
@@ -2847,7 +2885,7 @@ mod tests {
         assert!(sv.is_empty());
 
         let mut errors: Vec<ValidationError> = Vec::new();
-        check_extra_redeemers(&tx, &utxo_set, &sv, &mut errors);
+        check_extra_redeemers(&tx, &utxo_set, &sv, 9, &mut errors);
 
         assert!(
             errors.iter().any(|e| matches!(
@@ -2920,8 +2958,8 @@ mod tests {
             vec![spend_redeemer(1)],
         );
         let mut errors = Vec::new();
-        super::check_extra_redeemers(&tx, &utxo, &plutus_versions(), &mut errors);
-        super::check_script_redeemers(&tx, &utxo, &plutus_versions(), &mut errors);
+        super::check_extra_redeemers(&tx, &utxo, &plutus_versions(), 9, &mut errors);
+        super::check_script_redeemers(&tx, &utxo, &plutus_versions(), 9, &mut errors);
         assert!(errors.is_empty(), "got {errors:?}");
     }
 
@@ -2934,7 +2972,7 @@ mod tests {
             vec![spend_redeemer(0), spend_redeemer(1)],
         );
         let mut errors = Vec::new();
-        super::check_extra_redeemers(&tx, &utxo, &plutus_versions(), &mut errors);
+        super::check_extra_redeemers(&tx, &utxo, &plutus_versions(), 9, &mut errors);
         assert!(
             errors.iter().any(|e| matches!(
                 e,
@@ -3030,8 +3068,8 @@ mod tests {
             let versions: HashMap<Hash28, u8> = plutus.iter().map(|h| (*h, 3u8)).collect();
             let mut errors = Vec::new();
             check_redeemer_indices(tx, &mut errors);
-            check_script_redeemers(tx, utxo, &versions, &mut errors);
-            check_extra_redeemers(tx, utxo, &versions, &mut errors);
+            check_script_redeemers(tx, utxo, &versions, 9, &mut errors);
+            check_extra_redeemers(tx, utxo, &versions, 9, &mut errors);
             errors
         }
 
@@ -3240,13 +3278,13 @@ mod tests {
 
             tx.witness_set.redeemers = vec![rdm(RedeemerTag::Mint, expected)];
             let mut errors = Vec::new();
-            check_script_redeemers(&tx, &utxo, &versions, &mut errors);
-            check_extra_redeemers(&tx, &utxo, &versions, &mut errors);
+            check_script_redeemers(&tx, &utxo, &versions, 9, &mut errors);
+            check_extra_redeemers(&tx, &utxo, &versions, 9, &mut errors);
             assert!(errors.is_empty(), "{errors:?}");
 
             tx.witness_set.redeemers = vec![rdm(RedeemerTag::Mint, (expected + 1) % 3)];
             let mut errors = Vec::new();
-            check_script_redeemers(&tx, &utxo, &versions, &mut errors);
+            check_script_redeemers(&tx, &utxo, &versions, 9, &mut errors);
             assert!(!errors.is_empty());
         }
 
@@ -3311,6 +3349,195 @@ mod tests {
             let map = redeemer_script_version_map(&tx, &utxo, &versions);
             assert_eq!(map.get(&(4u8, 1u32)), Some(&3u8));
             assert!(!map.contains_key(&(4u8, 2u32)));
+        }
+    }
+    // -----------------------------------------------------------------------
+    // Before PV9 a repeated script certificate answers to the redeemer index of
+    // its FIRST occurrence (cardano-ledger f649f975 `getAlonzoScriptsNeeded` /
+    // `addUniqueTxCertPurpose`); Conway (PV9+) is plain list position
+    // (`getConwayScriptsNeeded`, `zipAsIxItem`). The whole-certificate equality
+    // is the dedup key, so certificates that differ in ANY field stay separate.
+    // -----------------------------------------------------------------------
+    mod pre_pv9_cert_index {
+        use super::*;
+        use crate::validation::collateral::{
+            cert_redeemer_indices, check_extra_redeemers, check_script_redeemers,
+            plutus_script_version_map,
+        };
+
+        fn plutus_cert_script() -> (Vec<u8>, Hash28) {
+            let script = vec![0x30u8, 0x31, 0x32];
+            let sh = dugite_primitives::hash::blake2b_224_tagged(1, &script);
+            (script, sh)
+        }
+
+        fn delegate(sh: Hash28, pool: u8) -> Certificate {
+            Certificate::StakeDelegation {
+                credential: Credential::Script(sh),
+                pool_hash: Hash28::from_bytes([pool; 28]),
+            }
+        }
+
+        fn key_delegate(key: u8, pool: u8) -> Certificate {
+            Certificate::StakeDelegation {
+                credential: Credential::VerificationKey(Hash28::from_bytes([key; 28])),
+                pool_hash: Hash28::from_bytes([pool; 28]),
+            }
+        }
+
+        fn cert_redeemer(index: u32) -> Redeemer {
+            Redeemer {
+                tag: RedeemerTag::Cert,
+                index,
+                data: PlutusData::Integer(0.into()),
+                ex_units: ExUnits { mem: 1, steps: 1 },
+            }
+        }
+
+        /// `(missing Cert indices, extra Cert indices)` at `pv`.
+        fn cert_verdict(
+            certs: Vec<Certificate>,
+            redeemers: &[u32],
+            pv: u64,
+        ) -> (Vec<u32>, Vec<u32>) {
+            let (script, _) = plutus_cert_script();
+            let utxo = UtxoSet::new();
+            let mut tx = make_bare_tx(redeemers.iter().map(|i| cert_redeemer(*i)).collect());
+            tx.witness_set.plutus_v1_scripts = vec![script];
+            tx.body.certificates = certs;
+            let sv = plutus_script_version_map(&tx, &utxo);
+            let mut errors: Vec<ValidationError> = Vec::new();
+            check_script_redeemers(&tx, &utxo, &sv, pv, &mut errors);
+            check_extra_redeemers(&tx, &utxo, &sv, pv, &mut errors);
+            let mut missing = Vec::new();
+            let mut extra = Vec::new();
+            for e in &errors {
+                match e {
+                    ValidationError::MissingRedeemer { tag, index, .. } if tag == "Cert" => {
+                        missing.push(*index)
+                    }
+                    ValidationError::ExtraRedeemer { tag, index } if tag == "Cert" => {
+                        extra.push(*index)
+                    }
+                    _ => {}
+                }
+            }
+            (missing, extra)
+        }
+
+        /// The issue's own example from the Haskell source:
+        /// `[c0, c1, c2, c3, c4, c5]` with `c1 == c4` gives purposes at
+        /// `0, 1, 2, 1, 5` (c3 is not script-witnessed).
+        #[test]
+        fn index_table_matches_the_haskell_source_example() {
+            let c = |p: u8| delegate(Hash28::from_bytes([0xA0; 28]), p);
+            let certs = vec![c(0), c(1), c(2), key_delegate(0x03, 3), c(1), c(5)];
+            assert_eq!(
+                cert_redeemer_indices(&certs, 8),
+                vec![0, 1, 2, 3, 1, 5],
+                "the counter keeps advancing; only the repeat takes the first index"
+            );
+            assert_eq!(cert_redeemer_indices(&certs, 9), vec![0, 1, 2, 3, 4, 5]);
+        }
+
+        #[test]
+        fn first_pv_with_positional_indices_is_nine() {
+            let (_, sh) = plutus_cert_script();
+            let certs = vec![delegate(sh, 1), delegate(sh, 1)];
+            for pv in [5, 6, 7, 8] {
+                assert_eq!(cert_redeemer_indices(&certs, pv), vec![0, 0], "pv {pv}");
+            }
+            for pv in [9, 10, 11] {
+                assert_eq!(cert_redeemer_indices(&certs, pv), vec![0, 1], "pv {pv}");
+            }
+        }
+
+        /// Alonzo (PV5, PV6) and Babbage (PV7, PV8): Cert#0 alone is exact.
+        #[test]
+        fn duplicate_cert_needs_only_the_first_index_before_pv9() {
+            let (_, sh) = plutus_cert_script();
+            for pv in [5, 6, 7, 8] {
+                let (missing, extra) =
+                    cert_verdict(vec![delegate(sh, 1), delegate(sh, 1)], &[0], pv);
+                assert!(
+                    missing.is_empty() && extra.is_empty(),
+                    "pv {pv}: {missing:?} {extra:?}"
+                );
+            }
+        }
+
+        /// The false-accept direction: a redeemer at the repeat's position is extra.
+        #[test]
+        fn duplicate_cert_redeemer_at_the_repeat_is_extra_before_pv9() {
+            let (_, sh) = plutus_cert_script();
+            for pv in [5, 6, 7, 8] {
+                let (missing, extra) =
+                    cert_verdict(vec![delegate(sh, 1), delegate(sh, 1)], &[0, 1], pv);
+                assert!(missing.is_empty(), "pv {pv}: {missing:?}");
+                assert_eq!(extra, vec![1], "pv {pv}");
+
+                let (missing, extra) =
+                    cert_verdict(vec![delegate(sh, 1), delegate(sh, 1)], &[1], pv);
+                assert_eq!(missing, vec![0], "pv {pv}");
+                assert_eq!(extra, vec![1], "pv {pv}");
+            }
+        }
+
+        /// A missing redeemer is reported once, at the first index, not once per
+        /// occurrence.
+        #[test]
+        fn duplicate_cert_without_redeemer_is_missing_once_before_pv9() {
+            let (_, sh) = plutus_cert_script();
+            let (missing, extra) = cert_verdict(vec![delegate(sh, 1), delegate(sh, 1)], &[], 8);
+            assert_eq!(missing, vec![0]);
+            assert!(extra.is_empty());
+        }
+
+        /// Conway: unchanged, one redeemer per position.
+        #[test]
+        fn duplicate_cert_is_positional_from_pv9() {
+            let (_, sh) = plutus_cert_script();
+            for pv in [9, 10, 11] {
+                let (missing, extra) =
+                    cert_verdict(vec![delegate(sh, 1), delegate(sh, 1)], &[0], pv);
+                assert_eq!(missing, vec![1], "pv {pv}");
+                assert!(extra.is_empty(), "pv {pv}");
+
+                let (missing, extra) =
+                    cert_verdict(vec![delegate(sh, 1), delegate(sh, 1)], &[0, 1], pv);
+                assert!(missing.is_empty() && extra.is_empty(), "pv {pv}");
+            }
+        }
+
+        /// Non-duplicates are untouched at every PV: certificates that differ in
+        /// the pool are distinct, so each needs its own redeemer.
+        #[test]
+        fn distinct_certs_are_positional_at_every_pv() {
+            let (_, sh) = plutus_cert_script();
+            for pv in [5, 6, 7, 8, 9, 10] {
+                let certs = || vec![delegate(sh, 1), delegate(sh, 2)];
+                let (missing, extra) = cert_verdict(certs(), &[0, 1], pv);
+                assert!(missing.is_empty() && extra.is_empty(), "pv {pv}");
+                let (missing, extra) = cert_verdict(certs(), &[0], pv);
+                assert_eq!(missing, vec![1], "pv {pv}");
+                assert!(extra.is_empty(), "pv {pv}");
+            }
+        }
+
+        /// A repeat that is NOT the immediately following certificate still
+        /// takes the first index, and certificates in between keep their own.
+        #[test]
+        fn non_adjacent_repeat_takes_the_first_index_before_pv9() {
+            let (_, sh) = plutus_cert_script();
+            let certs = vec![delegate(sh, 1), delegate(sh, 2), delegate(sh, 1)];
+            let (missing, extra) = cert_verdict(certs.clone(), &[0, 1], 8);
+            assert!(
+                missing.is_empty() && extra.is_empty(),
+                "{missing:?} {extra:?}"
+            );
+            let (missing, extra) = cert_verdict(certs, &[0, 1, 2], 8);
+            assert!(missing.is_empty());
+            assert_eq!(extra, vec![2]);
         }
     }
 }
