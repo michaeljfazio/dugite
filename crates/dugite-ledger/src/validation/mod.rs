@@ -4947,7 +4947,13 @@ pub fn validate_transaction_with_pools(
         // key-only transactions.
         let script_versions = collateral::plutus_script_version_map(tx, utxo_set);
         if !script_versions.is_empty() {
-            collateral::check_script_redeemers(tx, utxo_set, &script_versions, &mut errors);
+            collateral::check_script_redeemers(
+                tx,
+                utxo_set,
+                &script_versions,
+                params.protocol_version_major,
+                &mut errors,
+            );
         }
     }
 
