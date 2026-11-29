@@ -321,7 +321,7 @@ pub(crate) fn compute_script_ref_hash(
 ///
 /// Used for witness completeness checks (Rule 9b) and minting policy checks
 /// (Rule 3c).
-pub(super) fn collect_available_script_hashes(
+pub(crate) fn collect_available_script_hashes(
     tx: &Transaction,
     utxo_set: &dyn UtxoLookup,
 ) -> HashSet<Hash28> {

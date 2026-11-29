@@ -1208,7 +1208,7 @@ mod tests {
         let errors = result.unwrap_err();
         assert!(errors
             .iter()
-            .any(|e| matches!(e, ValidationError::NativeScriptFailed)));
+            .any(|e| matches!(e, ValidationError::NativeScriptFailed { .. })));
     }
 
     #[test]
@@ -1487,8 +1487,18 @@ mod tests {
             .or_default()
             .insert(asset, 10);
         let params = ProtocolParameters::mainnet_defaults();
-        let result = validate_transaction(&tx, &utxo_set, &params, 100, 300, None);
-        assert!(result.is_ok());
+        // The reference script SATISFIES the policy-presence check (no
+        // `InvalidMint` / missing-script error), but it is a native script that
+        // must still be EVALUATED: `ScriptPubkey` of a key that never signed
+        // fails, so Haskell answers `ScriptWitnessNotValidatingUTXOW {h}`. This
+        // test used to assert `is_ok()`, which pinned a false accept.
+        let errors = validate_transaction(&tx, &utxo_set, &params, 100, 300, None).unwrap_err();
+        assert_eq!(errors.len(), 1, "only the native failure: {errors:?}");
+        assert!(
+            matches!(&errors[0], ValidationError::NativeScriptFailed { hashes }
+                if *hashes == vec![script_hash.to_hex()]),
+            "{errors:?}"
+        );
     }
 
     // ---------------------------------------------------------------------------
@@ -3988,9 +3998,14 @@ mod tests {
     fn test_within_block_ref_script_for_minting_resolution() {
         let mut utxo_set = UtxoSet::new();
 
-        // The minting policy native script.
-        let signer_hash = Hash32::from_bytes([0x7Fu8; 32]);
-        let native_script = NativeScript::ScriptPubkey(signer_hash);
+        // The minting policy native script. It is EVALUATED even though it is
+        // supplied by reference (Haskell `validateFailedBabbageScripts` filters
+        // `scriptsProvided`, which includes reference scripts), so its key must
+        // really sign. An arbitrary `[0x7F; 32]` key hash used to stand here and
+        // pinned a false accept: the policy was unsatisfiable and the tx passed.
+        let signer = dugite_crypto::keys::PaymentSigningKey::from_bytes(&[0x7Fu8; 32]).unwrap();
+        let native_script =
+            NativeScript::ScriptPubkey(signer.verification_key().hash().to_hash32_padded());
         let script_hash =
             compute_script_ref_hash(&ScriptRef::NativeScript(native_script.clone()), None);
 
@@ -4055,6 +4070,19 @@ mod tests {
             .insert(asset, 10);
 
         let params = ProtocolParameters::mainnet_defaults();
+        // Control: unsigned, the reference policy is found AND evaluated, and fails.
+        let errors = validate_transaction(&tx, &utxo_set, &params, 100, 300, None).unwrap_err();
+        assert!(
+            errors.iter().any(
+                |e| matches!(e, ValidationError::NativeScriptFailed { hashes }
+                if *hashes == vec![script_hash.to_hex()])
+            ),
+            "an unsigned reference policy must fail evaluation: {errors:?}"
+        );
+        tx.witness_set.vkey_witnesses.push(VKeyWitness {
+            vkey: signer.verification_key().to_bytes().to_vec(),
+            signature: signer.sign(tx.hash.as_bytes()),
+        });
         let result = validate_transaction(&tx, &utxo_set, &params, 100, 300, None);
 
         assert!(
@@ -18965,5 +18993,547 @@ mod tests {
         );
         drop(outer);
         assert!(rejected_by_phase2());
+    }
+
+    // ---------------------------------------------------------------------------
+    // Native scripts supplied by REFERENCE INPUT are evaluated (Rule 13).
+    //
+    // Haskell `validateFailedBabbageScripts` (`eras/babbage/impl/src/Cardano/
+    // Ledger/Babbage/Rules/Utxow.hs:211-229`, cardano-ledger f649f975) filters
+    // `scriptsProvided`, and `getBabbageScriptsProvided` (`Babbage/UTxO.hs:136-
+    // 146`) puts the reference scripts of spending AND reference inputs into
+    // that map. So a needed native script that arrives only by reference is
+    // evaluated, and a failing one is `ScriptWitnessNotValidatingUTXOW {h}`.
+    // dugite used to evaluate witness-set scripts only, and accepted such a tx.
+    //
+    // Every purpose is driven through `validate_transaction`. Each case is run
+    // twice: with no signature from K (must be rejected with exactly
+    // `NativeScriptFailed {h}`), and signed by K (that error must vanish, and
+    // NOTHING else may change — the satisfied run's errors are the unsatisfied
+    // run's minus the native failure). Spend, mint, withdrawal and certificate
+    // are also required to be fully accepted when satisfied.
+    // ---------------------------------------------------------------------------
+    mod native_reference_scripts {
+        use super::*;
+        use dugite_primitives::address::EnterpriseAddress;
+        use dugite_primitives::credentials::Credential;
+
+        const NATIVE_KEY_SEED: [u8; 32] = [0x79; 32];
+        const FUND_ID: [u8; 32] = [0x01; 32];
+        const REF_ID: [u8; 32] = [0x03; 32];
+        const REF_ID_2: [u8; 32] = [0x04; 32];
+
+        fn native_key() -> dugite_crypto::keys::PaymentSigningKey {
+            dugite_crypto::keys::PaymentSigningKey::from_bytes(&NATIVE_KEY_SEED).unwrap()
+        }
+
+        /// `ScriptPubkey(K)`: satisfied iff the tx carries a vkey witness of K.
+        fn pubkey_script() -> NativeScript {
+            NativeScript::ScriptPubkey(native_key().verification_key().hash().to_hash32_padded())
+        }
+
+        fn hash_of(script: &NativeScript) -> Hash28 {
+            compute_script_ref_hash(&ScriptRef::NativeScript(script.clone()), None)
+        }
+
+        fn txin(id: [u8; 32]) -> TransactionInput {
+            TransactionInput {
+                transaction_id: Hash32::from_bytes(id),
+                index: 0,
+            }
+        }
+
+        fn byron_out(lovelace: u64, script_ref: Option<ScriptRef>) -> TransactionOutput {
+            TransactionOutput {
+                address: Address::Byron(ByronAddress {
+                    payload: vec![0u8; 32],
+                }),
+                value: Value::lovelace(lovelace),
+                datum: OutputDatum::None,
+                script_ref,
+                is_legacy: false,
+                raw_cbor: None,
+            }
+        }
+
+        fn script_locked_out(h: Hash28, lovelace: u64) -> TransactionOutput {
+            TransactionOutput {
+                address: Address::Enterprise(EnterpriseAddress {
+                    network: dugite_primitives::network::NetworkId::Testnet,
+                    payment: Credential::Script(h),
+                }),
+                value: Value::lovelace(lovelace),
+                datum: OutputDatum::None,
+                script_ref: None,
+                is_legacy: false,
+                raw_cbor: None,
+            }
+        }
+
+        /// A UTxO with a 10 ADA funding input and a reference output that
+        /// carries `script` as its reference script.
+        fn utxo_with_ref(script: &NativeScript) -> UtxoSet {
+            let mut utxo = UtxoSet::new();
+            utxo.insert(txin(FUND_ID), byron_out(10_000_000, None));
+            utxo.insert(
+                txin(REF_ID),
+                byron_out(2_000_000, Some(ScriptRef::NativeScript(script.clone()))),
+            );
+            utxo
+        }
+
+        fn sign_with_native_key(tx: &mut Transaction) {
+            let sk = native_key();
+            tx.witness_set.vkey_witnesses.push(VKeyWitness {
+                vkey: sk.verification_key().to_bytes().to_vec(),
+                signature: sk.sign(tx.hash.as_bytes()),
+            });
+        }
+
+        fn validate(tx: &Transaction, utxo: &UtxoSet) -> Vec<ValidationError> {
+            let params = ProtocolParameters::mainnet_defaults();
+            match validate_transaction(tx, utxo, &params, 100, 300, None) {
+                Ok(()) => vec![],
+                Err(errors) => errors,
+            }
+        }
+
+        /// The hash sets of every `NativeScriptFailed` error, in order.
+        fn native_failures(errors: &[ValidationError]) -> Vec<Vec<String>> {
+            errors
+                .iter()
+                .filter_map(|e| match e {
+                    ValidationError::NativeScriptFailed { hashes } => Some(hashes.clone()),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn without_native(errors: &[ValidationError]) -> Vec<String> {
+            errors
+                .iter()
+                .filter(|e| !matches!(e, ValidationError::NativeScriptFailed { .. }))
+                .map(|e| format!("{e:?}"))
+                .collect()
+        }
+
+        /// Run `tx` unsigned and signed by K; check the native verdict both ways.
+        /// Returns the satisfied run's errors.
+        fn check_both_ways(tx: &Transaction, utxo: &UtxoSet, h: Hash28) -> Vec<ValidationError> {
+            let unsatisfied = validate(tx, utxo);
+            assert_eq!(
+                native_failures(&unsatisfied),
+                vec![vec![h.to_hex()]],
+                "an unsatisfied reference native script must be evaluated and fail: \
+                 {unsatisfied:?}"
+            );
+            let mut signed = tx.clone();
+            sign_with_native_key(&mut signed);
+            let satisfied = validate(&signed, utxo);
+            assert!(
+                native_failures(&satisfied).is_empty(),
+                "a satisfied reference native script must pass: {satisfied:?}"
+            );
+            assert_eq!(
+                without_native(&satisfied),
+                without_native(&unsatisfied),
+                "signing by K may change ONLY the native verdict"
+            );
+            satisfied
+        }
+
+        #[test]
+        fn spend_by_reference_native_script() {
+            let script = pubkey_script();
+            let h = hash_of(&script);
+            let mut utxo = utxo_with_ref(&script);
+            let locked = txin([0x05; 32]);
+            utxo.insert(locked.clone(), script_locked_out(h, 10_000_000));
+            let mut tx = make_simple_tx(locked, 9_800_000, 200_000);
+            tx.body.reference_inputs.push(txin(REF_ID));
+            let satisfied = check_both_ways(&tx, &utxo, h);
+            assert!(satisfied.is_empty(), "{satisfied:?}");
+        }
+
+        #[test]
+        fn mint_by_reference_native_script() {
+            let script = pubkey_script();
+            let h = hash_of(&script);
+            let utxo = utxo_with_ref(&script);
+            let asset = AssetName(b"Token".to_vec());
+            let mut tx = make_simple_tx(txin(FUND_ID), 9_800_000, 200_000);
+            tx.body.reference_inputs.push(txin(REF_ID));
+            tx.body.mint.entry(h).or_default().insert(asset.clone(), 10);
+            tx.body.outputs[0]
+                .value
+                .multi_asset
+                .entry(h)
+                .or_default()
+                .insert(asset, 10);
+            let satisfied = check_both_ways(&tx, &utxo, h);
+            assert!(satisfied.is_empty(), "{satisfied:?}");
+        }
+
+        #[test]
+        fn withdrawal_by_reference_native_script() {
+            let script = pubkey_script();
+            let h = hash_of(&script);
+            let utxo = utxo_with_ref(&script);
+            let mut tx = make_simple_tx(txin(FUND_ID), 10_300_000, 200_000);
+            tx.body.reference_inputs.push(txin(REF_ID));
+            tx.body
+                .withdrawals
+                .insert(make_reward_account_script(h), Lovelace(500_000));
+            let satisfied = check_both_ways(&tx, &utxo, h);
+            assert!(satisfied.is_empty(), "{satisfied:?}");
+        }
+
+        #[test]
+        fn certificate_by_reference_native_script() {
+            let script = pubkey_script();
+            let h = hash_of(&script);
+            let utxo = utxo_with_ref(&script);
+            let key_deposit = ProtocolParameters::mainnet_defaults().key_deposit.0;
+            let mut tx = make_simple_tx(txin(FUND_ID), 9_800_000 + key_deposit, 200_000);
+            tx.body.reference_inputs.push(txin(REF_ID));
+            tx.body
+                .certificates
+                .push(Certificate::StakeDeregistration(Credential::Script(h)));
+            let satisfied = check_both_ways(&tx, &utxo, h);
+            assert!(satisfied.is_empty(), "{satisfied:?}");
+        }
+
+        #[test]
+        fn vote_by_reference_native_script() {
+            let script = pubkey_script();
+            let h = hash_of(&script);
+            let utxo = utxo_with_ref(&script);
+            let mut tx = make_simple_tx(txin(FUND_ID), 9_800_000, 200_000);
+            tx.body.reference_inputs.push(txin(REF_ID));
+            let mut votes = BTreeMap::new();
+            votes.insert(
+                GovActionId {
+                    transaction_id: Hash32::from_bytes([0xB0; 32]),
+                    action_index: 0,
+                },
+                VotingProcedure {
+                    vote: Vote::Yes,
+                    anchor: None,
+                },
+            );
+            tx.body
+                .voting_procedures
+                .insert(Voter::DRep(Credential::Script(h)), votes);
+            check_both_ways(&tx, &utxo, h);
+        }
+
+        #[test]
+        fn constitutional_committee_vote_by_reference_native_script() {
+            let script = pubkey_script();
+            let h = hash_of(&script);
+            let utxo = utxo_with_ref(&script);
+            let mut tx = make_simple_tx(txin(FUND_ID), 9_800_000, 200_000);
+            tx.body.reference_inputs.push(txin(REF_ID));
+            let mut votes = BTreeMap::new();
+            votes.insert(
+                GovActionId {
+                    transaction_id: Hash32::from_bytes([0xB1; 32]),
+                    action_index: 0,
+                },
+                VotingProcedure {
+                    vote: Vote::No,
+                    anchor: None,
+                },
+            );
+            tx.body
+                .voting_procedures
+                .insert(Voter::ConstitutionalCommittee(Credential::Script(h)), votes);
+            check_both_ways(&tx, &utxo, h);
+        }
+
+        #[test]
+        fn proposal_guardrail_by_reference_native_script() {
+            let script = pubkey_script();
+            let h = hash_of(&script);
+            let utxo = utxo_with_ref(&script);
+            let deposit = ProtocolParameters::mainnet_defaults().gov_action_deposit;
+            let mut tx = make_simple_tx(txin(FUND_ID), 9_800_000, 200_000);
+            tx.body.reference_inputs.push(txin(REF_ID));
+            tx.body.proposal_procedures.push(ProposalProcedure {
+                deposit,
+                return_addr: make_reward_account_vkey(Hash28::from_bytes([0x11; 28])),
+                gov_action: GovAction::ParameterChange {
+                    prev_action_id: None,
+                    protocol_param_update: Box::new(ProtocolParamUpdate::default()),
+                    policy_hash: Some(h),
+                },
+                anchor: Anchor {
+                    url: "https://example.com".to_string(),
+                    data_hash: Hash32::from_bytes([0xD0; 32]),
+                },
+            });
+            check_both_ways(&tx, &utxo, h);
+        }
+
+        /// Dijkstra: a `RequireGuard` reference script is evaluated against
+        /// the tx's DECLARED guards (`validateDijkstraNativeScript`,
+        /// `eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/Tx.hs:327-337`).
+        #[test]
+        fn dijkstra_require_guard_reference_script_uses_declared_guards() {
+            let guard = Credential::VerificationKey(Hash28::from_bytes([0x42; 28]));
+            let script = NativeScript::RequireGuard(guard.clone());
+            let h = hash_of(&script);
+            let utxo = utxo_with_ref(&script);
+            let asset = AssetName(b"Token".to_vec());
+            let mut tx = make_simple_tx(txin(FUND_ID), 9_800_000, 200_000);
+            tx.era = dugite_primitives::era::Era::Dijkstra;
+            tx.body.reference_inputs.push(txin(REF_ID));
+            tx.body.mint.entry(h).or_default().insert(asset.clone(), 1);
+            tx.body.outputs[0]
+                .value
+                .multi_asset
+                .entry(h)
+                .or_default()
+                .insert(asset, 1);
+            let errors = validate(&tx, &utxo);
+            assert_eq!(
+                native_failures(&errors),
+                vec![vec![h.to_hex()]],
+                "{errors:?}"
+            );
+            tx.body.guards.push(guard);
+            let errors = validate(&tx, &utxo);
+            assert!(native_failures(&errors).is_empty(), "{errors:?}");
+        }
+
+        /// A timelock reference script is evaluated against the tx's OWN
+        /// validity interval: `RequireTimeStart 50` passes iff the tx's
+        /// `invalid_before` is set and >= 50.
+        #[test]
+        fn timelock_reference_script_uses_the_validity_interval() {
+            let script = NativeScript::InvalidBefore(SlotNo(50));
+            let h = hash_of(&script);
+            let mut utxo = utxo_with_ref(&script);
+            let locked = txin([0x05; 32]);
+            utxo.insert(locked.clone(), script_locked_out(h, 10_000_000));
+            let mut tx = make_simple_tx(locked, 9_800_000, 200_000);
+            tx.body.reference_inputs.push(txin(REF_ID));
+            // No lower bound: `SNothing` evaluates to False.
+            let errors = validate(&tx, &utxo);
+            assert_eq!(
+                native_failures(&errors),
+                vec![vec![h.to_hex()]],
+                "{errors:?}"
+            );
+            // Lower bound 60 >= lock 50 (and <= current slot 100): satisfied.
+            tx.body.validity_interval_start = Some(SlotNo(60));
+            let errors = validate(&tx, &utxo);
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+
+        /// A reference script on a SPENDING input is provided too (the
+        /// `inputsTxBodyL` half of `getBabbageScriptsProvided`'s union).
+        #[test]
+        fn reference_script_on_a_spending_input_is_evaluated() {
+            let script = pubkey_script();
+            let h = hash_of(&script);
+            let mut utxo = UtxoSet::new();
+            // The funding input itself carries the minting policy.
+            utxo.insert(
+                txin(FUND_ID),
+                byron_out(10_000_000, Some(ScriptRef::NativeScript(script.clone()))),
+            );
+            let asset = AssetName(b"Token".to_vec());
+            let mut tx = make_simple_tx(txin(FUND_ID), 9_800_000, 200_000);
+            tx.body.mint.entry(h).or_default().insert(asset.clone(), 1);
+            tx.body.outputs[0]
+                .value
+                .multi_asset
+                .entry(h)
+                .or_default()
+                .insert(asset, 1);
+            let satisfied = check_both_ways(&tx, &utxo, h);
+            assert!(satisfied.is_empty(), "{satisfied:?}");
+        }
+
+        /// The same script both in the witness set AND by reference: Haskell's
+        /// `Map.union` keys by hash, so it is evaluated ONCE (one hash, one
+        /// error). The witness copy is extraneous (`babbageMissingScripts`:
+        /// `extra = sReceived \ (sNeeded \ sRefs)`), and stays so when signed.
+        #[test]
+        fn same_script_in_witness_set_and_by_reference() {
+            let script = pubkey_script();
+            let h = hash_of(&script);
+            let mut utxo = utxo_with_ref(&script);
+            let locked = txin([0x05; 32]);
+            utxo.insert(locked.clone(), script_locked_out(h, 10_000_000));
+            let mut tx = make_simple_tx(locked, 9_800_000, 200_000);
+            tx.body.reference_inputs.push(txin(REF_ID));
+            tx.witness_set.native_scripts.push(script);
+            let satisfied = check_both_ways(&tx, &utxo, h);
+            assert_eq!(satisfied.len(), 1, "{satisfied:?}");
+            assert!(
+                matches!(&satisfied[0], ValidationError::ExtraneousScriptWitness { hashes }
+                    if *hashes == vec![h.to_hex()]),
+                "{satisfied:?}"
+            );
+        }
+
+        /// A reference script that is provided but NOT needed is never
+        /// evaluated, and it is not extraneous: Haskell's extraneous set is
+        /// drawn from the WITNESS scripts only (`sReceived`).
+        #[test]
+        fn unneeded_reference_script_is_not_evaluated() {
+            let script = pubkey_script();
+            let utxo = utxo_with_ref(&script);
+            let mut tx = make_simple_tx(txin(FUND_ID), 9_800_000, 200_000);
+            tx.body.reference_inputs.push(txin(REF_ID));
+            let errors = validate(&tx, &utxo);
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+
+        /// Several failures are ONE error carrying every failing hash, in
+        /// ascending order (Haskell `Set ScriptHash`).
+        #[test]
+        fn several_failures_are_one_error_in_hash_order() {
+            let spend_script = pubkey_script();
+            let mint_script = NativeScript::ScriptAll(vec![pubkey_script()]);
+            let hs = hash_of(&spend_script);
+            let hm = hash_of(&mint_script);
+            let mut utxo = utxo_with_ref(&spend_script);
+            utxo.insert(
+                txin(REF_ID_2),
+                byron_out(2_000_000, Some(ScriptRef::NativeScript(mint_script))),
+            );
+            let locked = txin([0x05; 32]);
+            utxo.insert(locked.clone(), script_locked_out(hs, 10_000_000));
+            let asset = AssetName(b"Token".to_vec());
+            let mut tx = make_simple_tx(locked, 9_800_000, 200_000);
+            tx.body.reference_inputs.push(txin(REF_ID));
+            tx.body.reference_inputs.push(txin(REF_ID_2));
+            tx.body.mint.entry(hm).or_default().insert(asset.clone(), 1);
+            tx.body.outputs[0]
+                .value
+                .multi_asset
+                .entry(hm)
+                .or_default()
+                .insert(asset, 1);
+            let errors = validate(&tx, &utxo);
+            let mut expected = vec![hs.to_hex(), hm.to_hex()];
+            expected.sort();
+            assert_eq!(native_failures(&errors), vec![expected], "{errors:?}");
+            let mut signed = tx.clone();
+            sign_with_native_key(&mut signed);
+            let errors = validate(&signed, &utxo);
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+
+        /// Before Babbage, `validateFailedNativeScripts` (`eras/shelley/impl/src/
+        /// Cardano/Ledger/Shelley/Rules/Utxow.hs:366-373`) evaluates EVERY
+        /// witness native script, needed or not. An unneeded failing witness
+        /// script is therefore both `ScriptWitnessNotValidatingUTXOW` and
+        /// `ExtraneousScriptWitnessesUTXOW` there. The verdict is unchanged
+        /// (rejected either way); only the reported set gains the native error.
+        #[test]
+        fn pre_babbage_evaluates_every_witness_native_script() {
+            for era in [
+                dugite_primitives::era::Era::Shelley,
+                dugite_primitives::era::Era::Allegra,
+                dugite_primitives::era::Era::Mary,
+                dugite_primitives::era::Era::Alonzo,
+            ] {
+                let script = pubkey_script();
+                let h = hash_of(&script);
+                let (utxo, input) = make_simple_utxo_set();
+                let mut tx = make_simple_tx(input, 9_800_000, 200_000);
+                tx.era = era;
+                tx.witness_set.native_scripts.push(script);
+                let errors = validate(&tx, &utxo);
+                assert_eq!(
+                    native_failures(&errors),
+                    vec![vec![h.to_hex()]],
+                    "{era:?}: {errors:?}"
+                );
+                assert!(
+                    errors
+                        .iter()
+                        .any(|e| matches!(e, ValidationError::ExtraneousScriptWitness { .. })),
+                    "{era:?}: {errors:?}"
+                );
+            }
+        }
+
+        /// From Babbage on, the same unneeded failing witness script is only
+        /// extraneous: `validateFailedBabbageScripts` evaluates needed scripts.
+        #[test]
+        fn babbage_onwards_skips_an_unneeded_witness_native_script() {
+            for era in [
+                dugite_primitives::era::Era::Babbage,
+                dugite_primitives::era::Era::Conway,
+            ] {
+                let (utxo, input) = make_simple_utxo_set();
+                let mut tx = make_simple_tx(input, 9_800_000, 200_000);
+                tx.era = era;
+                tx.witness_set.native_scripts.push(pubkey_script());
+                let errors = validate(&tx, &utxo);
+                assert!(native_failures(&errors).is_empty(), "{era:?}: {errors:?}");
+                assert!(
+                    errors
+                        .iter()
+                        .any(|e| matches!(e, ValidationError::ExtraneousScriptWitness { .. })),
+                    "{era:?}: {errors:?}"
+                );
+            }
+        }
+
+        /// A reference native script is hashed over its ORIGINAL bytes. An
+        /// output whose reference script is encoded non-canonically (an
+        /// indefinite-length `ScriptAll` list) has a different hash from the
+        /// re-encode; the script locked to that ORIGINAL hash must still be
+        /// found, evaluated, and fail when unsigned.
+        #[test]
+        fn reference_script_hash_uses_original_bytes() {
+            let inner = pubkey_script();
+            let script = NativeScript::ScriptAll(vec![inner.clone()]);
+            // `[1, [_ [0, h] ]]` with an indefinite-length inner list.
+            let inner_cbor = dugite_serialization::encode_native_script(&inner);
+            let mut original = vec![0x82, 0x01, 0x9f];
+            original.extend_from_slice(&inner_cbor);
+            original.push(0xff);
+            let mut tagged = vec![0x00];
+            tagged.extend_from_slice(&original);
+            let h_original = dugite_primitives::hash::blake2b_224(&tagged);
+            assert_ne!(h_original, hash_of(&script), "the encodings must differ");
+
+            // A Babbage output (map form) carrying `script_ref` = #6.24(bytes
+            // .cbor [0, original]) so the decoder sees the original bytes.
+            let mut script_ref_inner = vec![0x82, 0x00];
+            script_ref_inner.extend_from_slice(&original);
+            let ref_out_raw = {
+                let mut v = Vec::new();
+                let mut e = minicbor::Encoder::new(&mut v);
+                e.map(3).unwrap();
+                e.u8(0).unwrap();
+                e.bytes(&[0x61u8; 29]).unwrap();
+                e.u8(1).unwrap();
+                e.u64(2_000_000).unwrap();
+                e.u8(3).unwrap();
+                e.tag(minicbor::data::Tag::new(24)).unwrap();
+                e.bytes(&script_ref_inner).unwrap();
+                v
+            };
+            let mut ref_out = byron_out(2_000_000, Some(ScriptRef::NativeScript(script)));
+            ref_out.raw_cbor = Some(ref_out_raw);
+
+            let mut utxo = UtxoSet::new();
+            utxo.insert(txin(FUND_ID), byron_out(10_000_000, None));
+            utxo.insert(txin(REF_ID), ref_out);
+            let locked = txin([0x05; 32]);
+            utxo.insert(locked.clone(), script_locked_out(h_original, 10_000_000));
+            let mut tx = make_simple_tx(locked, 9_800_000, 200_000);
+            tx.body.reference_inputs.push(txin(REF_ID));
+            let satisfied = check_both_ways(&tx, &utxo, h_original);
+            assert!(satisfied.is_empty(), "{satisfied:?}");
+        }
     }
 }

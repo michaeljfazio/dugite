@@ -212,7 +212,7 @@ impl EraRules for DijkstraRules {
         //     guard rejects the entire tx with no UTxO side-effects.
         //     Conway-shaped Dijkstra txs (no guards declared) pay no cost
         //     here — the loop is empty.
-        check_guard_witnesses(tx, ctx)?;
+        check_guard_witnesses(tx, ctx, utxo)?;
 
         // 0b) UTXOS predicate `DirectDepositToUnregisteredAccount`
         //     (issue #475 Phase 3.4).
@@ -945,6 +945,39 @@ fn apply_sub_transactions(
                     sub.tx_id.to_hex(),
                     tx.hash.to_hex(),
                     &w.vkey[..8.min(w.vkey.len())]
+                )));
+            }
+        }
+
+        // SubScriptWitnessNotValidatingUTXOW (SubUtxow.hs tag 3). Every native
+        // script the sub-tx PROVIDES (its own witness set, plus the reference
+        // scripts on its own spending and reference inputs) whose hash the
+        // sub-tx NEEDS must validate against the sub-tx's own vkey witnesses,
+        // validity interval and guards. `dijkstraSubUtxowTransition` runs it
+        // right after `validateVerifiedWits` and before `validateNeededWitnesses`
+        // (`eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/Rules/SubUtxow.hs:
+        // 237-243`, cardano-ledger f649f975), with the original UTxO
+        // (`SubUtxoEnv _ pp certState originalUtxo _`) — which is
+        // `utxo.utxo_set` here, since every sub-tx runs before the parent
+        // tx's own effects. A sub-tx cannot mint, vote or propose in dugite
+        // (rejected above), so spending, withdrawing, certifying and guarding
+        // are its only purposes.
+        {
+            let mut native_envelope = envelope.clone();
+            native_envelope.body.reference_inputs = sub.reference_inputs.clone();
+            native_envelope.body.guards = sub.guards.clone();
+            native_envelope.body.ttl = sub.ttl;
+            native_envelope.body.validity_interval_start = sub.validity_interval_start;
+            let failed =
+                crate::validation::failed_native_script_hashes(&native_envelope, &utxo.utxo_set);
+            if !failed.is_empty() {
+                let failed_hex: Vec<String> = failed.iter().map(|h| h.to_hex()).collect();
+                return Err(LedgerError::InvalidTransaction(format!(
+                    "SubScriptWitnessNotValidatingUTXOW: sub-tx {} of parent {} has native \
+                     scripts that do not validate: {:?} — aborting the ENTIRE top-level tx",
+                    sub.tx_id.to_hex(),
+                    tx.hash.to_hex(),
+                    failed_hex
                 )));
             }
         }
@@ -1810,11 +1843,17 @@ fn validate_sub_certificate(
 /// **Failure mode**: returns `LedgerError::InvalidTransaction("MissingGuardWitness: ...")`
 /// containing the offending credential so the block-application path can
 /// surface it via the usual `BlockTxValidationFailed` envelope.
-fn check_guard_witnesses(tx: &Transaction, _ctx: &RuleContext) -> Result<(), LedgerError> {
-    use crate::validation::{compute_script_ref_hash, evaluate_native_script_with_guards};
+fn check_guard_witnesses(
+    tx: &Transaction,
+    _ctx: &RuleContext,
+    utxo: &UtxoSubState,
+) -> Result<(), LedgerError> {
+    use crate::validation::{
+        collect_available_script_hashes, evaluate_native_script_with_guards,
+        native_scripts_provided,
+    };
     use dugite_primitives::credentials::Credential;
-    use dugite_primitives::transaction::{NativeScript, ScriptRef};
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashSet;
 
     if tx.body.guards.is_empty() {
         return Ok(());
@@ -1839,35 +1878,16 @@ fn check_guard_witnesses(tx: &Transaction, _ctx: &RuleContext) -> Result<(), Led
         signed.iter().map(|h| h.to_hash32_padded()).collect();
 
     // ── Script-hash satisfaction map ───────────────────────────────────
-    // For each script the tx makes available (native + Plutus V1-V4),
-    // index it by its 28-byte hash so a Script-typed guard can look it
-    // up. Native scripts are kept verbatim so we can re-evaluate them
-    // recursively (a RequireGuard inside a guarded native script must
-    // resolve against the *currently-satisfied* guard set).
-    let mut native_scripts_by_hash: HashMap<Hash28, &NativeScript> = HashMap::new();
-    for ns in &ws.native_scripts {
-        let sr = ScriptRef::NativeScript(ns.clone());
-        native_scripts_by_hash.insert(compute_script_ref_hash(&sr, None), ns);
-    }
-    let mut plutus_script_hashes: HashSet<Hash28> = HashSet::new();
-    for s in &ws.plutus_v1_scripts {
-        plutus_script_hashes.insert(compute_script_ref_hash(
-            &ScriptRef::PlutusV1(s.clone()),
-            None,
-        ));
-    }
-    for s in &ws.plutus_v2_scripts {
-        plutus_script_hashes.insert(compute_script_ref_hash(
-            &ScriptRef::PlutusV2(s.clone()),
-            None,
-        ));
-    }
-    for s in &ws.plutus_v3_scripts {
-        plutus_script_hashes.insert(compute_script_ref_hash(
-            &ScriptRef::PlutusV3(s.clone()),
-            None,
-        ));
-    }
+    // Every script the tx PROVIDES: its witness set plus the reference
+    // scripts on its spending and reference inputs (`getBabbageScriptsProvided`,
+    // `eras/babbage/impl/src/Cardano/Ledger/Babbage/UTxO.hs:136-146`,
+    // cardano-ledger f649f975), each hashed over its ORIGINAL bytes. A guard
+    // script supplied by a reference input authorises its guard exactly like a
+    // witness-set one. Native scripts are kept so they can be evaluated (a
+    // RequireGuard inside a guarded native script must resolve against the
+    // declared guard set).
+    let native_scripts_by_hash = native_scripts_provided(tx, &utxo.utxo_set);
+    let available_script_hashes = collect_available_script_hashes(tx, &utxo.utxo_set);
 
     // The declared-guards set: a `RequireGuard(c)` native script node
     // is satisfied iff `c` is present here. This matches upstream
@@ -1905,7 +1925,7 @@ fn check_guard_witnesses(tx: &Transaction, _ctx: &RuleContext) -> Result<(), Led
                         invalid_hereafter,
                         &declared_guards,
                     )
-                } else if plutus_script_hashes.contains(&hash28) {
+                } else if available_script_hashes.contains(&hash28) {
                     // Plutus presence is sufficient for the witness-set
                     // check at this layer; the actual UPLC evaluation
                     // is handled by Phase 2 via the `Guarding` redeemer.
@@ -3540,6 +3560,75 @@ mod tests {
                 "a sub-tx declaring a StakeRegistration for an UNREGISTERED credential must be \
                  accepted now that SUBCERTS/SUBDELEG apply-routing has landed (#1011)",
             );
+
+            // ---- SUBUTXOW: SubScriptWitnessNotValidatingUTXOW ----------
+            // A sub-tx spends an output locked by `ScriptPubkey(K)` and
+            // supplies that script ONLY by its own reference input
+            // (`dijkstraSubUtxowTransition` runs `validateFailedBabbageScripts`
+            // over the sub-tx's own provided scripts, `Rules/SubUtxow.hs:234`).
+            // With no signature from K it must be rejected; signed by K over
+            // the sub-tx's own id it must be accepted.
+            let script_key = dugite_crypto::keys::PaymentSigningKey::generate();
+            let native = dugite_primitives::transaction::NativeScript::ScriptPubkey(
+                script_key.verification_key().hash().to_hash32_padded(),
+            );
+            let native_hash = crate::validation::compute_script_ref_hash(
+                &dugite_primitives::transaction::ScriptRef::NativeScript(native.clone()),
+                None,
+            );
+            let mut script_addr_bytes = vec![0x71];
+            script_addr_bytes.extend_from_slice(native_hash.as_bytes());
+            let script_addr = Address::from_bytes(&script_addr_bytes).expect("script addr");
+            let locked_in = make_input(0x07, 0);
+            let locked_out = make_output(script_addr, 10_000_000);
+            let ref_in = make_input(0x08, 0);
+            let mut ref_out = make_output(addr.clone(), 2_000_000);
+            ref_out.script_ref = Some(dugite_primitives::transaction::ScriptRef::NativeScript(
+                native,
+            ));
+            let sub_tx_id = Hash32::from_bytes([0x07; 32]);
+            let make_script_sub = |witness_set: TransactionWitnessSet| SubTransaction {
+                tx_id: sub_tx_id,
+                inputs: vec![locked_in.clone()],
+                outputs: vec![make_output(addr.clone(), 5_000_000)],
+                ttl: None,
+                validity_interval_start: None,
+                reference_inputs: vec![ref_in.clone()],
+                auxiliary_data_hash: None,
+                raw_body_cbor: None,
+                witness_set,
+                ..Default::default()
+            };
+            let seed = vec![
+                (locked_in.clone(), locked_out.clone()),
+                (ref_in.clone(), ref_out.clone()),
+            ];
+            let (result, utxo_after) = run_one_sub(
+                make_script_sub(TransactionWitnessSet::default()),
+                seed.clone(),
+            );
+            let err = result.expect_err(
+                "a sub-tx whose reference native script is unsatisfied must be rejected",
+            );
+            assert!(
+                format!("{err:?}").contains("SubScriptWitnessNotValidatingUTXOW")
+                    && format!("{err:?}").contains(&native_hash.to_hex()),
+                "error must name SubScriptWitnessNotValidatingUTXOW and the hash, got: {err:?}"
+            );
+            assert_eq!(
+                utxo_after.utxo_set.lookup(&locked_in),
+                Some(locked_out),
+                "a rejected sub-tx must not mutate the UTxO set"
+            );
+            let signed = TransactionWitnessSet {
+                vkey_witnesses: vec![dugite_primitives::transaction::VKeyWitness {
+                    vkey: script_key.verification_key().to_bytes().to_vec(),
+                    signature: script_key.sign(sub_tx_id.as_bytes()),
+                }],
+                ..Default::default()
+            };
+            let (result, _) = run_one_sub(make_script_sub(signed), seed);
+            result.expect("the SAME sub-tx signed by K must be accepted");
         }
 
         /// #1011 — SUBDELEG / SUBPOOL / SUBGOVCERT / SUBENTITIES: each
@@ -5417,6 +5506,45 @@ mod tests {
                 assert!(
                     msg.contains("MissingGuardWitness"),
                     "expected MissingGuardWitness, got: {msg}"
+                );
+            }
+
+            // ── Case 5: the guard script by REFERENCE INPUT → evaluated ──
+            //
+            // `getBabbageScriptsProvided` puts reference scripts into the
+            // provided set, so a guard script supplied only by a reference
+            // input authorises its guard like a witness-set one (and is
+            // EVALUATED: dropping the inner guard declaration fails it).
+            {
+                let ref_in = TransactionInput {
+                    transaction_id: Hash32::from_bytes([0xEF; 32]),
+                    index: 0,
+                };
+                let mut ref_out = make_output(2_000_000);
+                ref_out.script_ref = Some(ScriptRef::NativeScript(guard_native_script.clone()));
+                let inner_vk_cred = Credential::VerificationKey(inner_vk_kh);
+                let run = |guards: Vec<Credential>| {
+                    let (mut utxo, mut certs, mut gov, mut epochs) = build_state();
+                    utxo.utxo_set.insert(ref_in.clone(), ref_out.clone());
+                    let mut tx = make_tx(guards, vec![inner_vkey_witness.clone()], vec![]);
+                    tx.body.reference_inputs.push(ref_in.clone());
+                    rules.apply_valid_tx(
+                        &tx,
+                        BlockValidationMode::ApplyOnly,
+                        &make_ctx(),
+                        &mut utxo,
+                        &mut certs,
+                        &mut gov,
+                        &mut epochs,
+                    )
+                };
+                run(vec![script_cred.clone(), inner_vk_cred.clone()])
+                    .expect("Script-guard supplied by a reference input must apply");
+                let err = run(vec![script_cred.clone()])
+                    .expect_err("an unsatisfied reference guard script must reject");
+                assert!(
+                    format!("{err}").contains("MissingGuardWitness"),
+                    "expected MissingGuardWitness, got: {err}"
                 );
             }
         }
