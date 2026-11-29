@@ -4119,6 +4119,122 @@ mod tests {
         }));
     }
 
+    /// Apply `first` (pushed to a fresh seq built from `state`), then `bad`,
+    /// which must be rejected; return the seq for the restore and the
+    /// state's fingerprint from before `bad`.
+    fn reject_after(
+        state: &mut LedgerState,
+        first: &Block,
+        bad: &mut Block,
+    ) -> (
+        crate::ledger_seq::LedgerSeq,
+        (Vec<u8>, Vec<(TransactionInput, TransactionOutput)>),
+    ) {
+        let mut seq = crate::ledger_seq::LedgerSeq::with_defaults(state.clone_without_utxos(), 100);
+        let d1 = state
+            .apply_block_with_delta(first, BlockValidationMode::ApplyOnly)
+            .expect("the first block applies");
+        seq.push(d1);
+        let before = ledger_fingerprint(state);
+        bad.header.prev_hash = first.header.header_hash;
+        state
+            .apply_block_with_delta(bad, BlockValidationMode::ValidateAll)
+            .expect_err("the second block is invalid");
+        (seq, before)
+    }
+
+    /// A rejected first block of a new era: the era transition ran before the
+    /// rejection and set `pending_era_transition`; the restore clears it.
+    #[test]
+    fn test_restore_after_a_rejected_era_boundary_block() {
+        let mut state = conway_state();
+        let first = make_test_block(Era::Babbage, 100, 1, 9, 0, vec![]);
+        let missing = make_simple_tx(
+            0xA1,
+            vec![txin(0xA0)],
+            vec![make_output(1_000_000)],
+            200_000,
+        );
+        let mut bad = make_test_block(Era::Conway, state.epoch_length + 10, 2, 9, 0, vec![missing]);
+        let (seq, before) = reject_after(&mut state, &first, &mut bad);
+        assert!(
+            state.pending_era_transition.is_some(),
+            "precondition: the era transition ran before the rejection"
+        );
+        assert!(state.restore_after_failed_apply(&seq));
+        assert_eq!(state.pending_era_transition, None);
+        assert_eq!(state.era, Era::Babbage);
+        assert!(ledger_fingerprint(&state) == before, "no other trace");
+    }
+
+    /// A rejected block whose first tx donated to the treasury: the donation
+    /// was added to `pending_donations` before the second tx failed; the
+    /// restore takes it back out.
+    #[test]
+    fn test_restore_after_a_rejected_block_with_a_donation() {
+        let sk = spender_key();
+        let mut state = conway_state();
+        seed_utxo(&mut state, txin(0xA2), output_to_key(&sk, 10_000_000));
+        let first = make_test_block(Era::Conway, 100, 1, 9, 0, vec![]);
+        let mut donate = make_simple_tx(
+            0xA3,
+            vec![txin(0xA2)],
+            vec![make_output(10_000_000 - 200_000 - 1_000_000)],
+            200_000,
+        );
+        donate.body.donation = Some(Lovelace(1_000_000));
+        sign_tx(&mut donate, &sk);
+        let missing = make_simple_tx(
+            0xA5,
+            vec![txin(0xA4)],
+            vec![make_output(1_000_000)],
+            200_000,
+        );
+        let mut bad = make_test_block(Era::Conway, 200, 2, 9, 0, vec![donate, missing]);
+        let (seq, before) = reject_after(&mut state, &first, &mut bad);
+        assert_eq!(
+            state.utxo.pending_donations,
+            Lovelace(1_000_000),
+            "precondition: the donation was applied before the rejection"
+        );
+        assert!(state.restore_after_failed_apply(&seq));
+        assert_eq!(state.utxo.pending_donations, Lovelace(0));
+        assert!(ledger_fingerprint(&state) == before, "no other trace");
+    }
+
+    /// A rejected Byron block: the delegation tick activated a scheduled
+    /// certificate before the block's transaction failed; the restore puts
+    /// the Byron state back.
+    #[test]
+    fn test_restore_after_a_rejected_byron_block() {
+        let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
+        state.era = Era::Byron;
+        state.byron_epoch_length = 21_600;
+        state
+            .byron
+            .delegation
+            .scheduled
+            .push(crate::eras::byron::ScheduledDelegation {
+                slot: 150,
+                delegator: dugite_primitives::hash::Hash28::from_bytes([0xD1; 28]),
+                delegate: dugite_primitives::hash::Hash28::from_bytes([0xD2; 28]),
+            });
+        let byron_before = state.byron.clone();
+        let first = make_test_block(Era::Byron, 100, 1, 1, 0, vec![]);
+        let mut missing = Transaction::empty_with_hash(Hash32::from_bytes([0xA7; 32]));
+        missing.era = Era::Byron;
+        missing.body.inputs = vec![txin(0xA6)];
+        let mut bad = make_test_block(Era::Byron, 200, 2, 1, 0, vec![missing]);
+        let (seq, before) = reject_after(&mut state, &first, &mut bad);
+        assert_ne!(
+            state.byron, byron_before,
+            "precondition: the delegation tick ran before the rejection"
+        );
+        assert!(state.restore_after_failed_apply(&seq));
+        assert_eq!(state.byron, byron_before);
+        assert!(ledger_fingerprint(&state) == before, "no other trace");
+    }
+
     /// The restore refuses, changing nothing, when the seq's tip is not the
     /// ledger's tip: the seq cannot describe the pre-block state.
     #[test]
