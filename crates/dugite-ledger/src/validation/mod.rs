@@ -4754,6 +4754,7 @@ pub fn validate_transaction_with_pools(
             tx,
             utxo_set,
             &script_versions_for_redeemers,
+            params.protocol_version_major,
             &mut errors,
         );
 
@@ -4764,6 +4765,7 @@ pub fn validate_transaction_with_pools(
             tx,
             utxo_set,
             &script_versions_for_redeemers,
+            params.protocol_version_major,
             &mut errors,
         );
 
@@ -4932,6 +4934,35 @@ pub fn validate_transaction_with_pools(
                     }
                 }
             }
+        }
+    } else {
+        // Haskell's `hasExactSetOfRedeemers` runs UNCONDITIONALLY in
+        // `babbageUtxowTransition` (Babbage/Rules/Utxow.hs:361, reused by
+        // Conway) over `scriptsNeeded ∩ scriptsProvided`, and Babbage's
+        // `scriptsProvided` includes the reference scripts of
+        // `inputs ∪ referenceInputs` (Babbage/UTxO.hs:143-147). A transaction
+        // whose only Plutus scripts are reference scripts and which carries NO
+        // redeemers therefore fails with `MissingRedeemers` — it must not
+        // slip past the witness-set gate above (#1288).
+        //
+        // Nothing else of the gated block applies here: collateral is required
+        // only when the redeemer set is non-empty (`feesOK`,
+        // `unless (null redeemers)`), there is no redeemer to bounds-check or
+        // execute, and no witness script to validate. So the Haskell failure
+        // set for this shape is exactly the missing-redeemer set.
+        //
+        // An empty version map means no Plutus script is provided at all, so no
+        // purpose can need a redeemer — skip the input walk for ordinary
+        // key-only transactions.
+        let script_versions = collateral::plutus_script_version_map(tx, utxo_set);
+        if !script_versions.is_empty() {
+            collateral::check_script_redeemers(
+                tx,
+                utxo_set,
+                &script_versions,
+                params.protocol_version_major,
+                &mut errors,
+            );
         }
     }
 
