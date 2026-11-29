@@ -529,15 +529,20 @@ fn verify_single_witness<W: HasWitnessFields>(
 //     CBOR of `Address' (ATVerKey, VerKeyASD xpub, attrs)`).
 // ---------------------------------------------------------------------------
 
+/// First protocol version whose decoder requires a 32-byte bootstrap chain code.
+const BOOTSTRAP_CHAIN_CODE_SIZE_PV: u64 = 12;
+
 /// Verify one Byron bootstrap witness (structural + signature check).
 ///
-/// Step 1: Pre-flight: vkey must be 32 bytes, sig 64 bytes, chain_code 32 bytes.
+/// Step 1: Pre-flight: vkey must be 32 bytes, sig 64 bytes, and (from PV 12
+/// only) chain_code 32 bytes.
 /// Step 2: Ed25519 verify over `tx_hash_bytes` using the 32-byte `vkey` directly.
 ///
 /// Byron-input coverage is handled by `check_byron_input_witnesses`.
 fn verify_single_bootstrap_witness(
     bw: &dugite_primitives::transaction::BootstrapWitness,
     tx_hash_bytes: &[u8],
+    pv_major: u64,
 ) -> Option<ValidationError> {
     let vkey = &bw.vkey;
     let sig = &bw.signature;
@@ -552,7 +557,11 @@ fn verify_single_bootstrap_witness(
             sig.len(),
         )));
     }
-    if chain_code.len() != 32 {
+    // `instance DecCBOR ChainCode` (Keys/Bootstrap.hs, cardano-ledger
+    // f649f975) enforces 32 bytes only under `whenDecoderVersionAtLeast
+    // (natVersion @12)`; below that any length decodes, and the witness is
+    // judged by its signature and its address-root hash alone.
+    if pv_major >= BOOTSTRAP_CHAIN_CODE_SIZE_PV && chain_code.len() != 32 {
         return Some(ValidationError::InvalidWitnessSignature(format!(
             "bootstrap: malformed chain_code: {} bytes (expected 32)",
             chain_code.len(),
@@ -590,24 +599,13 @@ fn verify_single_bootstrap_witness(
 pub(crate) fn compute_bootstrap_root(vkey64: &[u8], attrs_cbor: &[u8]) -> Option<[u8; 28]> {
     use sha3::Digest as _;
 
-    // CBOR encode: array(3) [ uint(0), array(2)[uint(0), bytes(vkey64)], attrs_raw ]
+    // Haskell hard-codes the prefix `"\131\00\130\00\88\64"`
+    // (`bootstrapWitKeyHash`, Keys/Bootstrap.hs): array(3), uint(0), array(2),
+    // uint(0), bytes(64). The `0x58 0x40` length is a CONSTANT, not the length
+    // of what follows, so a chain code that is not 32 bytes (decodable before
+    // PV 12) is hashed under the same prefix.
     let mut buf = Vec::with_capacity(8 + vkey64.len() + attrs_cbor.len());
-    buf.push(0x83); // array(3)
-    buf.push(0x00); // uint(0) — AddrType::PubKey
-    buf.push(0x82); // array(2) — SpendingData::PubKey
-    buf.push(0x00); // uint(0)
-                    // bytes(vkey64) length encoding
-    let vkey_len = vkey64.len();
-    if vkey_len <= 23 {
-        buf.push(0x40 | vkey_len as u8);
-    } else if vkey_len <= 0xFF {
-        buf.push(0x58);
-        buf.push(vkey_len as u8);
-    } else {
-        buf.push(0x59);
-        buf.push((vkey_len >> 8) as u8);
-        buf.push(vkey_len as u8);
-    }
+    buf.extend_from_slice(&[0x83, 0x00, 0x82, 0x00, 0x58, 0x40]);
     buf.extend_from_slice(vkey64);
     buf.extend_from_slice(attrs_cbor); // attrs verbatim
 
@@ -654,7 +652,10 @@ fn bootstrap_witness_key_hashes(tx: &Transaction) -> HashSet<Hash28> {
     tx.witness_set
         .bootstrap_witnesses
         .iter()
-        .filter(|bw| bw.vkey.len() == 32 && bw.signature.len() == 64 && bw.chain_code.len() == 32)
+        // The chain-code length is NOT a filter here: below PV 12 any length
+        // decodes and hashes (see `verify_single_bootstrap_witness`), and from
+        // PV 12 a bad length is already a rejection on its own.
+        .filter(|bw| bw.vkey.len() == 32 && bw.signature.len() == 64)
         .filter_map(|bw| {
             // The Byron address root is derived from the 64-byte XPub =
             // public_key (32) || chain_code (32).
@@ -766,12 +767,13 @@ fn verify_bootstrap_witnesses(
     tx: &Transaction,
     utxo_set: &dyn UtxoLookup,
     tx_hash_bytes: &[u8],
+    pv_major: u64,
 ) -> Vec<ValidationError> {
     let mut errors: Vec<ValidationError> = tx
         .witness_set
         .bootstrap_witnesses
         .iter()
-        .filter_map(|bw| verify_single_bootstrap_witness(bw, tx_hash_bytes))
+        .filter_map(|bw| verify_single_bootstrap_witness(bw, tx_hash_bytes, pv_major))
         .collect();
     errors.extend(check_byron_input_witnesses(tx, utxo_set));
     errors
@@ -2249,7 +2251,12 @@ pub(super) fn run_phase1_rules(
             tx_hash_bytes,
             "",
         ));
-        errors.extend(verify_bootstrap_witnesses(tx, utxo_set, tx_hash_bytes));
+        errors.extend(verify_bootstrap_witnesses(
+            tx,
+            utxo_set,
+            tx_hash_bytes,
+            params.protocol_version_major,
+        ));
     }
 }
 
@@ -5717,7 +5724,7 @@ mod tests {
             attributes: vec![0xa0],
         };
         assert!(
-            super::verify_single_bootstrap_witness(&good, &tx_hash).is_none(),
+            super::verify_single_bootstrap_witness(&good, &tx_hash, 10).is_none(),
             "valid 32-byte-vkey bootstrap signature must verify"
         );
 
@@ -5732,7 +5739,7 @@ mod tests {
             attributes: vec![0xa0],
         };
         assert!(
-            super::verify_single_bootstrap_witness(&bad, &tx_hash).is_some(),
+            super::verify_single_bootstrap_witness(&bad, &tx_hash, 10).is_some(),
             "tampered bootstrap signature must be rejected"
         );
     }
@@ -5800,7 +5807,9 @@ mod tests {
         }
     }
 
-    /// Chain-code length check: 32-byte vkey + 64-byte sig but 31-byte chain_code → rejected.
+    /// Chain-code length check from PV 12: 32-byte vkey + 64-byte sig but a
+    /// 31-byte chain_code is rejected FOR the chain code (the signature step is
+    /// never reached).
     #[test]
     fn test_bootstrap_witness_short_chain_code_rejected() {
         let (utxo_set, mut tx, _) = make_valid_tx();
@@ -5810,15 +5819,141 @@ mod tests {
             chain_code: vec![0u8; 31], // wrong size
             attributes: vec![],
         });
-        let params = ProtocolParameters::mainnet_defaults();
+        let mut params = ProtocolParameters::mainnet_defaults();
+        params.protocol_version_major = 12;
         let errors = validate_transaction(&tx, &utxo_set, &params, 100, 300, None)
             .err()
             .unwrap_or_default();
         assert!(
-            errors
-                .iter()
-                .any(|e| matches!(e, ValidationError::InvalidWitnessSignature(_))),
-            "expected InvalidWitnessSignature for 31-byte chain_code, got {errors:?}"
+            errors.iter().any(|e| matches!(
+                e,
+                ValidationError::InvalidWitnessSignature(m) if m.contains("malformed chain_code")
+            )),
+            "expected the chain_code rejection for a 31-byte chain_code at PV12, got {errors:?}"
+        );
+    }
+
+    /// `instance DecCBOR ChainCode` (cardano-ledger f649f975,
+    /// `Keys/Bootstrap.hs`) checks the length only under
+    /// `whenDecoderVersionAtLeast (natVersion @12)`. Below PV 12 a chain code
+    /// of any length decodes, so a witness with a valid signature is accepted.
+    #[test]
+    fn test_bootstrap_witness_chain_code_length_is_enforced_only_from_pv12() {
+        let sk = dugite_crypto::keys::PaymentSigningKey::generate();
+        let tx_hash = [0x22u8; 32];
+        for len in [0usize, 1, 31, 33, 64] {
+            let bw = BootstrapWitness {
+                vkey: sk.verification_key().to_bytes().to_vec(),
+                signature: sk.sign(&tx_hash),
+                chain_code: vec![0x07u8; len],
+                attributes: vec![0xa0],
+            };
+            for pv in [5, 6, 7, 8, 9, 10, 11] {
+                assert!(
+                    super::verify_single_bootstrap_witness(&bw, &tx_hash, pv).is_none(),
+                    "chain_code len {len} at PV{pv}: Haskell decodes it, so no error"
+                );
+            }
+            assert!(
+                matches!(
+                    super::verify_single_bootstrap_witness(&bw, &tx_hash, 12),
+                    Some(ValidationError::InvalidWitnessSignature(m)) if m.contains("malformed chain_code")
+                ),
+                "chain_code len {len} at PV12 must be rejected"
+            );
+        }
+        // A 32-byte chain code is fine at every version.
+        let ok = BootstrapWitness {
+            vkey: sk.verification_key().to_bytes().to_vec(),
+            signature: sk.sign(&tx_hash),
+            chain_code: vec![0x07u8; 32],
+            attributes: vec![0xa0],
+        };
+        for pv in [8, 11, 12, 13] {
+            assert!(super::verify_single_bootstrap_witness(&ok, &tx_hash, pv).is_none());
+        }
+    }
+
+    /// Through `validate_transaction` for a BYRON input whose address root is
+    /// rebuilt from a 31-byte chain code: the witness covers the input and its
+    /// signature verifies, so it is accepted before PV12 and rejected at PV12.
+    #[test]
+    fn test_byron_input_with_non_32_byte_chain_code_witness_is_accepted_before_pv12() {
+        use sha3::Digest as _;
+        let sk = dugite_crypto::keys::PaymentSigningKey::generate();
+        let vkey = sk.verification_key().to_bytes().to_vec();
+        let chain_code = vec![0x22u8; 31];
+        let attrs = vec![0xa0u8];
+        let mut preimage = vec![0x83, 0x00, 0x82, 0x00, 0x58, 0x40];
+        preimage.extend(&vkey);
+        preimage.extend(&chain_code);
+        preimage.extend(&attrs);
+        let root = dugite_primitives::hash::blake2b_224(&sha3::Sha3_256::digest(&preimage)[..]);
+
+        let (utxo_set, mut tx, _) = make_byron_utxo_tx_with_root(root.as_bytes());
+        tx.witness_set.bootstrap_witnesses = vec![BootstrapWitness {
+            vkey,
+            signature: sk.sign(tx.hash.as_bytes()),
+            chain_code,
+            attributes: attrs,
+        }];
+        let witness_errors = |pv: u64| -> Vec<ValidationError> {
+            let mut params = ProtocolParameters::mainnet_defaults();
+            params.protocol_version_major = pv;
+            validate_transaction(&tx, &utxo_set, &params, 100, 300, None)
+                .err()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|e| {
+                    matches!(
+                        e,
+                        ValidationError::InvalidWitnessSignature(_)
+                            | ValidationError::MissingInputWitness(_)
+                    )
+                })
+                .collect()
+        };
+        for pv in [8, 9, 10, 11] {
+            let errors = witness_errors(pv);
+            assert!(errors.is_empty(), "PV{pv}: got {errors:?}");
+        }
+        let errors = witness_errors(12);
+        assert!(
+            errors.iter().any(|e| matches!(
+                e,
+                ValidationError::InvalidWitnessSignature(m) if m.contains("malformed chain_code")
+            )),
+            "PV12: got {errors:?}"
+        );
+    }
+
+    /// The witness key hash for an odd-length chain code uses Haskell's
+    /// CONSTANT prefix `83 00 82 00 58 40`, followed by the raw bytes, so it is
+    /// a function of `prefix || vkey || chain_code || attributes` and not of a
+    /// length computed from them.
+    #[test]
+    fn test_bootstrap_witness_key_hash_uses_the_constant_prefix_for_odd_chain_code() {
+        use sha3::Digest as _;
+        let (_, mut tx, _) = make_valid_tx();
+        let vkey = vec![0x11u8; 32];
+        let chain_code = vec![0x22u8; 31];
+        let attrs = vec![0xa0u8];
+        tx.witness_set.bootstrap_witnesses = vec![BootstrapWitness {
+            vkey: vkey.clone(),
+            signature: vec![0u8; 64],
+            chain_code: chain_code.clone(),
+            attributes: attrs.clone(),
+        }];
+        let mut preimage = vec![0x83, 0x00, 0x82, 0x00, 0x58, 0x40];
+        preimage.extend(&vkey);
+        preimage.extend(&chain_code);
+        preimage.extend(&attrs);
+        let expected = dugite_primitives::hash::blake2b_224(&sha3::Sha3_256::digest(&preimage)[..]);
+        let got = super::bootstrap_witness_key_hashes(&tx);
+        assert_eq!(got.len(), 1);
+        assert!(
+            got.contains(&expected),
+            "got {got:?}, expected {expected:?}"
         );
     }
 

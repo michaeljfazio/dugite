@@ -4745,6 +4745,7 @@ pub fn validate_transaction_with_pools(
             tx,
             utxo_set,
             &script_versions_for_redeemers,
+            params.protocol_version_major,
             &mut errors,
         );
 
@@ -4755,6 +4756,7 @@ pub fn validate_transaction_with_pools(
             tx,
             utxo_set,
             &script_versions_for_redeemers,
+            params.protocol_version_major,
             &mut errors,
         );
 

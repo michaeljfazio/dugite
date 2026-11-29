@@ -4513,6 +4513,7 @@ mod tests {
             &tx,
             &utxo_set,
             &super::super::collateral::plutus_script_version_map(&tx, &utxo_set),
+            9,
             &mut errors,
         );
 
@@ -4629,6 +4630,7 @@ mod tests {
             &tx,
             &utxo_set,
             &super::super::collateral::plutus_script_version_map(&tx, &utxo_set),
+            9,
             &mut errors,
         );
 
@@ -4744,6 +4746,7 @@ mod tests {
             &tx,
             &utxo_set,
             &super::super::collateral::plutus_script_version_map(&tx, &utxo_set),
+            9,
             &mut errors,
         );
 
@@ -4861,6 +4864,7 @@ mod tests {
             &tx,
             &utxo_set,
             &super::super::collateral::plutus_script_version_map(&tx, &utxo_set),
+            9,
             &mut errors,
         );
 
@@ -4994,6 +4998,7 @@ mod tests {
             &tx,
             &utxo_set,
             &super::super::collateral::plutus_script_version_map(&tx, &utxo_set),
+            9,
             &mut errors,
         );
 
@@ -5158,6 +5163,7 @@ mod tests {
             &tx,
             &utxo_set,
             &super::super::collateral::plutus_script_version_map(&tx, &utxo_set),
+            9,
             &mut errors,
         );
 
@@ -5533,6 +5539,7 @@ mod tests {
             &tx,
             &utxo_set,
             &super::super::collateral::plutus_script_version_map(&tx, &utxo_set),
+            9,
             &mut errors,
         );
 
@@ -5676,6 +5683,7 @@ mod tests {
             &tx,
             &utxo_set,
             &super::super::collateral::plutus_script_version_map(&tx, &utxo_set),
+            9,
             &mut errors,
         );
 
@@ -5805,6 +5813,7 @@ mod tests {
             &tx,
             &utxo_set,
             &super::super::collateral::plutus_script_version_map(&tx, &utxo_set),
+            9,
             &mut errors,
         );
 
@@ -5922,6 +5931,7 @@ mod tests {
             &tx,
             &utxo_set,
             &super::super::collateral::plutus_script_version_map(&tx, &utxo_set),
+            9,
             &mut errors,
         );
 
@@ -6031,6 +6041,7 @@ mod tests {
             &tx,
             &utxo_set,
             &super::super::collateral::plutus_script_version_map(&tx, &utxo_set),
+            9,
             &mut errors,
         );
 
@@ -6139,6 +6150,7 @@ mod tests {
             &tx,
             &utxo_set,
             &super::super::collateral::plutus_script_version_map(&tx, &utxo_set),
+            9,
             &mut errors,
         );
 
@@ -6264,6 +6276,7 @@ mod tests {
             &tx_missing,
             &utxo_set,
             &super::super::collateral::plutus_script_version_map(&tx_missing, &utxo_set),
+            9,
             &mut errors,
         );
         assert!(
@@ -6290,6 +6303,7 @@ mod tests {
             &tx_present,
             &utxo_set,
             &super::super::collateral::plutus_script_version_map(&tx_present, &utxo_set),
+            9,
             &mut extra_errors,
         );
         assert!(
@@ -6399,6 +6413,7 @@ mod tests {
             &tx,
             &utxo_set,
             &super::super::collateral::plutus_script_version_map(&tx, &utxo_set),
+            9,
             &mut errors,
         );
 
@@ -6536,6 +6551,7 @@ mod tests {
             &tx,
             &utxo_set,
             &super::super::collateral::plutus_script_version_map(&tx, &utxo_set),
+            9,
             &mut errors,
         );
 
@@ -6672,6 +6688,7 @@ mod tests {
             &tx_reg,
             &utxo_set,
             &super::super::collateral::plutus_script_version_map(&tx_reg, &utxo_set),
+            9,
             &mut reg_errors,
         );
 
@@ -6753,6 +6770,7 @@ mod tests {
             &tx_unreg,
             &utxo_set,
             &super::super::collateral::plutus_script_version_map(&tx_unreg, &utxo_set),
+            9,
             &mut unreg_errors,
         );
 
@@ -6862,6 +6880,7 @@ mod tests {
             &tx,
             &utxo_set,
             &super::super::collateral::plutus_script_version_map(&tx, &utxo_set),
+            9,
             &mut errors,
         );
 
@@ -6992,6 +7011,7 @@ mod tests {
             &tx,
             &utxo_set,
             &super::super::collateral::plutus_script_version_map(&tx, &utxo_set),
+            9,
             &mut errors,
         );
 
@@ -7121,6 +7141,7 @@ mod tests {
             &tx,
             &utxo_set,
             &super::super::collateral::plutus_script_version_map(&tx, &utxo_set),
+            9,
             &mut errors,
         );
 
@@ -7253,6 +7274,7 @@ mod tests {
             &tx,
             &utxo_set,
             &super::super::collateral::plutus_script_version_map(&tx, &utxo_set),
+            9,
             &mut errors,
         );
 
@@ -7380,6 +7402,7 @@ mod tests {
             &tx,
             &utxo_set,
             &super::super::collateral::plutus_script_version_map(&tx, &utxo_set),
+            9,
             &mut errors,
         );
 
@@ -7499,6 +7522,7 @@ mod tests {
             &tx,
             &utxo_set,
             &super::super::collateral::plutus_script_version_map(&tx, &utxo_set),
+            9,
             &mut errors,
         );
 
@@ -7626,6 +7650,7 @@ mod tests {
             &tx,
             &utxo_set,
             &super::super::collateral::plutus_script_version_map(&tx, &utxo_set),
+            9,
             &mut errors,
         );
 
@@ -7749,6 +7774,7 @@ mod tests {
             &tx,
             &utxo_set,
             &super::super::collateral::plutus_script_version_map(&tx, &utxo_set),
+            9,
             &mut errors,
         );
 
@@ -7864,6 +7890,7 @@ mod tests {
             &tx,
             &utxo_set,
             &super::super::collateral::plutus_script_version_map(&tx, &utxo_set),
+            9,
             &mut errors,
         );
 
@@ -7977,6 +8004,7 @@ mod tests {
             &tx,
             &utxo_set,
             &super::super::collateral::plutus_script_version_map(&tx, &utxo_set),
+            9,
             &mut errors,
         );
 
@@ -8102,6 +8130,7 @@ mod tests {
             &tx,
             &utxo_set,
             &super::super::collateral::plutus_script_version_map(&tx, &utxo_set),
+            9,
             &mut errors,
         );
 
@@ -8259,7 +8288,7 @@ mod tests {
 
         let versions = plutus_script_version_map(&tx, &utxo_set);
         let mut errors: Vec<ValidationError> = Vec::new();
-        check_script_redeemers(&tx, &utxo_set, &versions, &mut errors);
+        check_script_redeemers(&tx, &utxo_set, &versions, 9, &mut errors);
 
         // Must produce NO MissingSpendRedeemer at index 1 (native script).
         let missing_at_1 = errors
@@ -8368,7 +8397,7 @@ mod tests {
 
         let versions = plutus_script_version_map(&tx, &utxo_set);
         let mut errors: Vec<ValidationError> = Vec::new();
-        check_script_redeemers(&tx, &utxo_set, &versions, &mut errors);
+        check_script_redeemers(&tx, &utxo_set, &versions, 9, &mut errors);
 
         assert!(
             errors
@@ -8571,7 +8600,7 @@ mod tests {
         );
 
         let mut errors: Vec<ValidationError> = Vec::new();
-        check_script_redeemers(&tx, &utxo_set, &versions, &mut errors);
+        check_script_redeemers(&tx, &utxo_set, &versions, 9, &mut errors);
 
         // Primary assertion: no false-positive MissingSpendRedeemer at index 1.
         let false_positive = errors

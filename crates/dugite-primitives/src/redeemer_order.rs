@@ -21,7 +21,7 @@
 //! |---------|---------------------------|-------------------------------------------------------|
 //! | Spend   | `Set TxIn`                | `TxIn` `Ord` = (`TxId`, `TxIx`)                       |
 //! | Mint    | `Set PolicyID`            | `PolicyID` `Ord` = script hash bytes                  |
-//! | Cert    | `StrictSeq TxCert`        | list position                                         |
+//! | Cert    | `StrictSeq TxCert`        | Conway (PV >= 9): list position. Alonzo/Babbage (PV < 9): list position, EXCEPT a repeated script certificate takes its FIRST occurrence's index |
 //! | Reward  | `Map AccountAddress Coin` | `AccountAddress` `Ord` = (network, credential)        |
 //! | Vote    | `Map Voter ...`           | `Voter` `Ord` = Committee < DRep < StakePool, per-credential `Script < Key` |
 //! | Propose | `OSet ProposalProcedure`  | list position                                         |
@@ -31,6 +31,15 @@
 //! `KeyHashObj`), `Alonzo/UTxO.hs:385-392` (withdrawing purpose = position in
 //! `Map.keys`), `Conway/Governance/Procedures.hs:338-342` (`Voter` `Ord`),
 //! `Conway/UTxO.hs:85-87` (voting purpose = position in `Map.keys`).
+//!
+//! The Cert row is not one rule. `Conway/UTxO.hs:70-80` (`getConwayScriptsNeeded`)
+//! is `zipAsIxItem` over the certificates, but Alonzo and Babbage use
+//! `getAlonzoScriptsNeeded`, whose `addUniqueTxCertPurpose` (`Alonzo/UTxO.hs`)
+//! advances the counter for every certificate and gives a script certificate
+//! equal to an earlier one that earlier one's index. The Cert index is
+//! therefore not a function of the body alone; it also depends on the protocol
+//! version, and the Phase-1 sites that need it go through
+//! `dugite-ledger`'s `cert_redeemer_indices`.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
