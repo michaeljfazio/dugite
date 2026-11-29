@@ -6088,6 +6088,161 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // Tests — a BOOTSTRAP witness satisfies a Shelley key-hash requirement
+    //
+    // `witsKeyHashes = keyHashWitnessesTxWits` (Shelley/Rules/Utxow.hs L295;
+    // Alonzo Utxow L321/L351; Babbage L338/L369) is the union of
+    // `witVKeyHash` and `bootstrapWitKeyHash`, and `validateNeededWitnesses`
+    // checks EVERY needed key hash against it, not only Byron roots. Each test
+    // uses a credential whose 28 bytes equal the bootstrap witness's rebuilt
+    // root, with a no-witness control that must fail first.
+    // -----------------------------------------------------------------------
+
+    fn bootstrap_witness_and_root(
+        sk: &dugite_crypto::keys::PaymentSigningKey,
+        tx_hash: &Hash32,
+    ) -> (BootstrapWitness, [u8; 28]) {
+        let vk = sk.verification_key().to_bytes();
+        let mut xpub = vk.to_vec();
+        xpub.extend_from_slice(&[0x07u8; 32]);
+        let root = super::compute_bootstrap_root(&xpub, &[0xa0]).unwrap();
+        (
+            BootstrapWitness {
+                vkey: vk.to_vec(),
+                signature: sk.sign(tx_hash.as_bytes()),
+                chain_code: vec![0x07u8; 32],
+                attributes: vec![0xa0],
+            },
+            root,
+        )
+    }
+
+    fn certificate_witness_errors(errors: &[ValidationError]) -> usize {
+        errors
+            .iter()
+            .filter(|e| matches!(e, ValidationError::MissingCertificateWitness(_)))
+            .count()
+    }
+
+    #[test]
+    fn bootstrap_witness_covers_a_shelley_key_hash_input() {
+        let sk = dugite_crypto::keys::PaymentSigningKey::generate();
+        let (_, mut tx, input) = make_byron_utxo_tx_with_root(&[0u8; 28]);
+        let (bw, root) = bootstrap_witness_and_root(&sk, &tx.hash);
+        let mut utxo_set = UtxoSet::new();
+        utxo_set.insert(
+            input,
+            TransactionOutput {
+                address: Address::Enterprise(EnterpriseAddress {
+                    network: NetworkId::Mainnet,
+                    payment: Credential::VerificationKey(Hash28::from_bytes(root)),
+                }),
+                value: Value::lovelace(10_000_000),
+                datum: OutputDatum::None,
+                script_ref: None,
+                is_legacy: false,
+                raw_cbor: None,
+            },
+        );
+        let control = byron_errors(&utxo_set, &tx);
+        assert_eq!(
+            missing_input_witness(&control),
+            vec![hex28(root)],
+            "control {control:?}"
+        );
+        tx.witness_set.bootstrap_witnesses.push(bw);
+        let errors = byron_errors(&utxo_set, &tx);
+        assert!(errors.is_empty(), "got {errors:?}");
+    }
+
+    #[test]
+    fn bootstrap_witness_covers_a_required_signer() {
+        let sk = dugite_crypto::keys::PaymentSigningKey::generate();
+        let (_, tx0, _) = make_byron_utxo_tx_with_root(&[0u8; 28]);
+        let (bw, root) = bootstrap_witness_and_root(&sk, &tx0.hash);
+        let (utxo_set, mut tx, _) = make_byron_utxo_tx_with_root(&root);
+        tx.body.required_signers = vec![Hash28::from_bytes(root).to_hash32_padded()];
+        // Control: the Byron input is covered, only the required signer is not.
+        let control = byron_errors(&utxo_set, &tx);
+        assert!(
+            control
+                .iter()
+                .any(|e| matches!(e, ValidationError::MissingRequiredSigner(_))),
+            "control {control:?}"
+        );
+        tx.witness_set.bootstrap_witnesses.push(bw);
+        let errors = byron_errors(&utxo_set, &tx);
+        assert!(errors.is_empty(), "got {errors:?}");
+    }
+
+    #[test]
+    fn bootstrap_witness_covers_a_certificate_credential() {
+        let sk = dugite_crypto::keys::PaymentSigningKey::generate();
+        let (_, tx0, _) = make_byron_utxo_tx_with_root(&[0u8; 28]);
+        let (bw, root) = bootstrap_witness_and_root(&sk, &tx0.hash);
+        let (utxo_set, mut tx, _) = make_byron_utxo_tx_with_root(&root);
+        tx.body.certificates = vec![Certificate::StakeDeregistration(
+            Credential::VerificationKey(Hash28::from_bytes(root)),
+        )];
+        let control = byron_errors(&utxo_set, &tx);
+        assert_eq!(
+            certificate_witness_errors(&control),
+            1,
+            "control {control:?}"
+        );
+        tx.witness_set.bootstrap_witnesses.push(bw);
+        let errors = byron_errors(&utxo_set, &tx);
+        assert_eq!(certificate_witness_errors(&errors), 0, "got {errors:?}");
+    }
+
+    #[test]
+    fn bootstrap_witness_covers_a_withdrawal_credential() {
+        let sk = dugite_crypto::keys::PaymentSigningKey::generate();
+        let (_, tx0, _) = make_byron_utxo_tx_with_root(&[0u8; 28]);
+        let (bw, root) = bootstrap_witness_and_root(&sk, &tx0.hash);
+        let (utxo_set, mut tx, _) = make_byron_utxo_tx_with_root(&root);
+        let mut account = vec![0xe1u8]; // reward address, key hash, mainnet
+        account.extend_from_slice(&root);
+        tx.body.withdrawals.insert(account, Lovelace(0));
+        let withdrawal_errors = |errors: &[ValidationError]| {
+            errors
+                .iter()
+                .filter(|e| matches!(e, ValidationError::MissingWithdrawalWitness(_)))
+                .count()
+        };
+        let control = byron_errors(&utxo_set, &tx);
+        assert_eq!(withdrawal_errors(&control), 1, "control {control:?}");
+        tx.witness_set.bootstrap_witnesses.push(bw);
+        let errors = byron_errors(&utxo_set, &tx);
+        assert_eq!(withdrawal_errors(&errors), 0, "got {errors:?}");
+    }
+
+    #[test]
+    fn bootstrap_witness_covers_a_voter_credential() {
+        let sk = dugite_crypto::keys::PaymentSigningKey::generate();
+        let (_, tx0, _) = make_byron_utxo_tx_with_root(&[0u8; 28]);
+        let (bw, root) = bootstrap_witness_and_root(&sk, &tx0.hash);
+        let (utxo_set, mut tx, _) = make_byron_utxo_tx_with_root(&root);
+        // A voter with no votes cast: only the voter's witness requirement is
+        // under test (the check reports it as MissingCertificateWitness).
+        tx.body.voting_procedures.insert(
+            dugite_primitives::transaction::Voter::DRep(Credential::VerificationKey(
+                Hash28::from_bytes(root),
+            )),
+            BTreeMap::new(),
+        );
+        let control = byron_errors(&utxo_set, &tx);
+        assert_eq!(
+            certificate_witness_errors(&control),
+            1,
+            "control {control:?}"
+        );
+        tx.witness_set.bootstrap_witnesses.push(bw);
+        let errors = byron_errors(&utxo_set, &tx);
+        assert_eq!(certificate_witness_errors(&errors), 0, "got {errors:?}");
+    }
+
+    // -----------------------------------------------------------------------
     // Tests — F2: ConwayDRepNotRegistered (#546 security audit)
     //
     // `UnregDRep` for a non-existent DRep must be rejected to prevent
