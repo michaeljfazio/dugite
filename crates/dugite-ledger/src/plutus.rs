@@ -236,6 +236,10 @@ pub struct Phase2WorkItem {
     /// `BuiltinSemanticsVariant` (VariantA pre-Conway, VariantB at PV9+) for the
     /// per-builtin cost model — see `dugite_uplc::cost_apply`.
     pub protocol_major: u32,
+    /// The transaction's era. Phase-2 decodes `tx_cbor` under this era's grammar: a
+    /// Dijkstra tx carries a Conway-shaped `raw_cbor`, and only Dijkstra accepts
+    /// native-script tag 6.
+    pub era: dugite_primitives::era::Era,
     /// Whether ALL of the transaction's inputs (regular + reference +
     /// collateral) resolved against the UTxO set at capture time. `false`
     /// means a best-effort partial-replay state (UTxO gap) — phase-2
@@ -313,6 +317,7 @@ pub fn capture_phase2_work_item(
         max_ex,
         slot_config,
         protocol_major,
+        era: tx.era,
         utxo_complete,
     }
 }
@@ -412,6 +417,7 @@ pub fn run_phase2_parallel(items: Vec<Phase2WorkItem>) -> Vec<Phase2Outcome> {
                 safe_zone_horizon_slot: item.slot_config.safe_zone_horizon_slot,
             };
             let result = run_single_phase2_eval(
+                item.era,
                 &item.tx_cbor,
                 &item.utxo_pairs,
                 item.cost_models_cbor.as_deref(),
@@ -454,6 +460,7 @@ fn eval_phase2_item(block_idx: usize, item: &Phase2WorkItem) -> (usize, Phase2Ou
         safe_zone_horizon_slot: item.slot_config.safe_zone_horizon_slot,
     };
     let result = run_single_phase2_eval(
+        item.era,
         &item.tx_cbor,
         &item.utxo_pairs,
         item.cost_models_cbor.as_deref(),
@@ -666,6 +673,7 @@ pub fn run_phase2_parallel(items: Vec<Phase2WorkItem>) -> Vec<Phase2Outcome> {
                 safe_zone_horizon_slot: item.slot_config.safe_zone_horizon_slot,
             };
             let result = run_single_phase2_eval(
+                item.era,
                 &item.tx_cbor,
                 &item.utxo_pairs,
                 item.cost_models_cbor.as_deref(),
@@ -694,6 +702,7 @@ pub fn run_phase2_parallel(items: Vec<Phase2WorkItem>) -> Vec<Phase2Outcome> {
 /// `run_phase2_parallel` (deferred-parallel path).  Wrapped in `catch_unwind`
 /// as defense-in-depth against adversarial Plutus scripts.
 fn run_single_phase2_eval(
+    era: dugite_primitives::era::Era,
     tx_cbor: &[u8],
     utxo_pairs: &[(Vec<u8>, Vec<u8>)],
     cost_models_cbor: Option<&[u8]>,
@@ -702,7 +711,8 @@ fn run_single_phase2_eval(
     protocol_major: u32,
 ) -> Result<(), PlutusError> {
     let eval_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        dugite_uplc::phase_two::eval_phase_two_raw(
+        dugite_uplc::phase_two::eval_phase_two_raw_for_era(
+            Some(era),
             tx_cbor,
             utxo_pairs,
             cost_models_cbor,
@@ -864,6 +874,7 @@ pub fn evaluate_plutus_scripts(
         safe_zone_horizon_slot: slot_config.safe_zone_horizon_slot,
     };
     let result = run_single_phase2_eval(
+        tx.era,
         tx_cbor,
         &utxo_pairs,
         cost_models_cbor,
@@ -951,7 +962,8 @@ pub fn evaluate_plutus_scripts_with_reports(
         safe_zone_horizon_slot: slot_config.safe_zone_horizon_slot,
     };
     let eval_outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        dugite_uplc::phase_two::eval_phase_two_raw(
+        dugite_uplc::phase_two::eval_phase_two_raw_for_era(
+            Some(tx.era),
             tx_cbor,
             &utxo_pairs,
             cost_models_cbor,
@@ -1081,6 +1093,7 @@ mod tests {
                 safe_zone_horizon_slot: None,
             },
             protocol_major: 9,
+            era: dugite_primitives::era::Era::Conway,
             utxo_complete: false,
         };
         // Fresh blocks each call (Phase2WorkItem is not Clone). Includes an empty

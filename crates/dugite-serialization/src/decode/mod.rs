@@ -341,6 +341,32 @@ pub fn decode_transaction(era_id: u16, tx_cbor: &[u8]) -> Result<Transaction, Se
     }
 }
 
+/// Decode a transaction of a KNOWN era from raw CBOR that may be either wire shape.
+///
+/// A block-decoded transaction's `raw_cbor` is the Conway-shaped `array(4)`
+/// (`[body, witness_set, is_valid, aux]`) in every Conway-family era, Dijkstra included,
+/// while a standalone Dijkstra mempool tx is `array(3)` (CIP-0167). Phase-2 re-decodes the
+/// block-shaped bytes, so it needs the tx's real era: decoding Dijkstra bytes as Conway
+/// would refuse a native script that only Dijkstra's decoder accepts (tag 6).
+///
+/// `Era::Conway` and `Era::Dijkstra` accept `array(3)` and `array(4)`; every earlier era
+/// goes through [`decode_transaction`].
+pub fn decode_transaction_for_era(
+    era: dugite_primitives::era::Era,
+    tx_cbor: &[u8],
+) -> Result<Transaction, SerializationError> {
+    use dugite_primitives::era::Era;
+    match era {
+        Era::Conway | Era::Dijkstra => era_conway::decode_conway_tx_standalone(tx_cbor, era),
+        Era::Byron => decode_transaction(0, tx_cbor),
+        Era::Shelley => decode_transaction(1, tx_cbor),
+        Era::Allegra => decode_transaction(2, tx_cbor),
+        Era::Mary => decode_transaction(3, tx_cbor),
+        Era::Alonzo => decode_transaction(4, tx_cbor),
+        Era::Babbage => decode_transaction(5, tx_cbor),
+    }
+}
+
 /// Decode a single `transaction_output` CBOR value for a specific era.
 ///
 /// `era_id` follows the same Cardano HFC convention as [`decode_transaction`].

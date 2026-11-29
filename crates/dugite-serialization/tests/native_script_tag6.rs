@@ -285,3 +285,92 @@ fn standalone_script_and_output_decoders_follow_the_era() {
     assert!(decode_transaction_output(6, &out).is_err());
     assert!(decode_transaction_output(7, &out).is_ok());
 }
+
+/// A transaction whose collateral return (body key 16) is an output carrying `script` as
+/// its reference script.
+fn tx_with_collateral_return(era_id: u16, script: &[u8]) -> Vec<u8> {
+    // body `{0: [], 1: [], 2: 0, 16: output}`
+    let mut body = vec![0xa4, 0x00, 0x80, 0x01, 0x80, 0x02, 0x00, 0x10];
+    body.extend(ref_script_output(script));
+    let has_is_valid = era_id != DIJKSTRA;
+    let mut v = vec![if has_is_valid { 0x84 } else { 0x83 }];
+    v.extend(body);
+    v.push(0xa0);
+    if has_is_valid {
+        v.push(0xf5);
+    }
+    v.push(0xf6);
+    v
+}
+
+/// The collateral return (body key 16) is decoded under the transaction's own era: a Conway
+/// tx refuses a tag-6 reference script there, a Dijkstra tx accepts it.
+#[test]
+fn collateral_return_reference_script_follows_the_era() {
+    let s = tag6_script();
+    let err = decode_transaction(CONWAY, &tx_with_collateral_return(CONWAY, &s))
+        .map(|_| ())
+        .expect_err("Conway collateral return with a tag-6 reference script");
+    assert!(err.to_string().contains("not a valid key: 6"), "{err}");
+    assert!(decode_transaction(BABBAGE, &tx_with_collateral_return(BABBAGE, &s)).is_err());
+    let tx = decode_transaction(DIJKSTRA, &tx_with_collateral_return(DIJKSTRA, &s))
+        .expect("Dijkstra collateral return accepts tag 6");
+    assert!(tx.body.collateral_return.is_some());
+    // Control: a legal script decodes in Conway, so the rejection is the script.
+    assert!(
+        decode_transaction(CONWAY, &tx_with_collateral_return(CONWAY, &plain_script())).is_ok()
+    );
+}
+
+/// A Dijkstra tx whose sub-transaction carries `script` at `site`.
+fn tx_with_sub_transaction(script: &[u8], site: Site) -> Vec<u8> {
+    let (mut sub_body, wits, aux) = parts(script, site);
+    // The shared body has a fee (key 2); a sub-transaction body has none. Drop `02 00`.
+    sub_body.truncate(sub_body.len() - 2);
+    sub_body[0] = 0xa2;
+    let mut sub = vec![0x83];
+    sub.extend(sub_body);
+    sub.extend(wits);
+    sub.extend(aux.unwrap_or_else(|| vec![0xf6]));
+    // top-level body `{0: [], 1: [], 2: 0, 23: [sub]}`
+    let mut body = vec![0xa4, 0x00, 0x80, 0x01, 0x80, 0x02, 0x00, 0x17, 0x81];
+    body.extend(sub);
+    let mut t = vec![0x83];
+    t.extend(body);
+    t.extend([0xa0, 0xf6]);
+    t
+}
+
+/// Dijkstra sub-transactions decode a tag-6 script in their outputs, witness set and aux
+/// data (`DijkstraNativeScript` is the era's script type there too).
+#[test]
+fn dijkstra_sub_transaction_accepts_tag6_at_every_site() {
+    for site in SITES {
+        let tx = decode_transaction(DIJKSTRA, &tx_with_sub_transaction(&tag6_script(), site))
+            .unwrap_or_else(|e| panic!("Dijkstra sub-tx {site:?}: {e}"));
+        let sub = &tx.body.sub_transactions[0];
+        let found = match site {
+            Site::Witness => sub.witness_set.native_scripts.len(),
+            Site::ReferenceScript => sub
+                .outputs
+                .iter()
+                .filter(|o| {
+                    matches!(
+                        o.script_ref,
+                        Some(dugite_primitives::transaction::ScriptRef::NativeScript(_))
+                    )
+                })
+                .count(),
+            Site::AuxShelleyMa | Site::AuxPostAlonzo => sub
+                .auxiliary_data
+                .as_ref()
+                .map_or(0, |a| a.native_scripts.len()),
+        };
+        assert_eq!(found, 1, "Dijkstra sub-tx {site:?}: the script decoded");
+        // Control: the same shape with a legal script decodes too.
+        assert!(
+            decode_transaction(DIJKSTRA, &tx_with_sub_transaction(&plain_script(), site)).is_ok(),
+            "{site:?}"
+        );
+    }
+}
