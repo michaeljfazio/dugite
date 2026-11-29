@@ -71,10 +71,10 @@ use crate::decode::reader::Reader;
 use crate::decode::tree::{into_pairs, read_tree, Frame, Open};
 use crate::error::SerializationError;
 use dugite_primitives::address::Address;
-use dugite_primitives::block::{Block, BlockHeader, OperationalCert, ProtocolVersion, VrfOutput};
+use dugite_primitives::block::{Block, BlockHeader};
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::{blake2b_256, Hash28, Hash32};
-use dugite_primitives::time::{BlockNo, SlotNo};
+use dugite_primitives::time::SlotNo;
 use dugite_primitives::transaction::{
     AuxiliaryData, BootstrapWitness, Certificate, NativeScript, OutputDatum, PlutusData, Redeemer,
     RedeemerTag, Transaction, TransactionBody, TransactionInput, TransactionMetadatum,
@@ -378,101 +378,9 @@ fn empty_witness_set() -> TransactionWitnessSet {
 pub(crate) fn decode_alonzo_header_inner(
     r: &mut Reader<'_>,
 ) -> Result<BlockHeader, SerializationError> {
-    // header = [header_body, kes_signature]: `decodeRecordNamed "BHeaderRaw" (const 2)`
-    // (`TPraos/BlockHeader.hs:240`), definite or indefinite.
-    let hdr_indef = r.read_record_header("alonzo header", 2)?;
-
-    // header_body = array(15) — capture raw bytes (the KES-signed message).
-    // `decodeRecordNamed "BHBody" bhBodySize` (`TPraos/BlockHeader.hs:194`): the fifteen
-    // fields are read inline (operational cert and protocol version are flattened groups), so
-    // the indefinite form is `9f <15 fields> ff`.
-    let body_start = r.position();
-    let body_indef = r.read_record_header("alonzo header_body", 15)?;
-
-    let block_number = r.read_uint()?;
-    let slot = r.read_uint()?;
-    let prev_hash = read_optional_hash32(r)?;
-    let issuer_vkey = r.read_bytes_owned()?;
-    let vrf_vkey = r.read_bytes_owned()?;
-    let (nonce_output, nonce_proof) = read_vrf_cert(r)?;
-    // Alonzo uses `leader_vrf` field (not `nonce_vrf`) as the VRF result.
-    // The consensus leader check uses leader_vrf.0 (64-byte output).
-    let (leader_output, leader_proof) = read_vrf_cert(r)?;
-    let body_size = r.read_uint()?;
-    let body_hash = read_hash32(r)?;
-    let op_hot_vkey = r.read_bytes_owned()?;
-    let op_seq_number = r.read_uint()?;
-    let op_kes_period = r.read_uint()?;
-    let op_sigma = r.read_bytes_owned()?;
-    let protocol_major = r.read_uint()?;
-    let protocol_minor = r.read_uint()?;
-    r.close_record(body_indef)?;
-
-    // The KES signature covers `serialize' (pvMajor ..) bhBody` (`TPraos/BlockHeader.hs:171`):
-    // Haskell re-encodes the decoded body, so the wire bytes are the signed message only for
-    // the canonical (definite) form. An indefinite body carries none and verification
-    // re-encodes.
-    let raw_header_body = if body_indef {
-        None
-    } else {
-        Some(r.slice_from(body_start).to_vec())
-    };
-
-    let kes_signature = r.read_bytes_owned()?;
-    r.close_record(hdr_indef)?;
-
-    Ok(BlockHeader {
-        header_hash: Hash32::ZERO,
-        prev_hash,
-        issuer_vkey,
-        vrf_vkey,
-        vrf_result: VrfOutput {
-            output: leader_output,
-            proof: leader_proof,
-        },
-        block_number: BlockNo(block_number),
-        slot: SlotNo(slot),
-        epoch_nonce: Hash32::ZERO,
-        body_size,
-        body_hash,
-        operational_cert: OperationalCert {
-            hot_vkey: op_hot_vkey,
-            sequence_number: op_seq_number,
-            kes_period: op_kes_period,
-            sigma: op_sigma,
-        },
-        protocol_version: ProtocolVersion {
-            major: protocol_major,
-            minor: protocol_minor,
-        },
-        kes_signature,
-        nonce_vrf_output: nonce_output,
-        nonce_vrf_proof: nonce_proof,
-        prev_nonce: None,
-        raw_header_body,
-    })
-}
-
-fn read_optional_hash32(r: &mut Reader<'_>) -> Result<Hash32, SerializationError> {
-    let ty = r.peek_major()?;
-    if ty == Type::Null {
-        r.read_null()?;
-        Ok(Hash32::ZERO)
-    } else {
-        read_hash32(r)
-    }
-}
-
-fn read_vrf_cert(r: &mut Reader<'_>) -> Result<(Vec<u8>, Vec<u8>), SerializationError> {
-    let arr_len = r.read_array_header()?;
-    if !matches!(arr_len, Some(2)) {
-        return Err(SerializationError::CborDecode(format!(
-            "vrf_cert: expected array(2), got {arr_len:?}"
-        )));
-    }
-    let output = r.read_bytes_owned()?;
-    let proof = r.read_bytes_owned()?;
-    Ok((output, proof))
+    // Shelley, Allegra, Mary and Alonzo share the TPraos header (`BHeaderRaw` / `BHBody`,
+    // `Cardano.Protocol.TPraos.BlockHeader`), so one decoder covers all four.
+    crate::decode::era_shelley::decode_shelley_header_inner(r)
 }
 
 // ============================================================================

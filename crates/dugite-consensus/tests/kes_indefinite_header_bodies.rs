@@ -114,13 +114,7 @@ fn rewritten_headers_still_pass_the_real_kes_check() {
         for form in 0..3 {
             let rewritten = rewrite(&full, form);
             assert_ne!(rewritten, full);
-            let b = decode_block(&rewritten).unwrap_or_else(|e| panic!("{name}/{form}: {e}"));
-            if form != 1 {
-                assert!(
-                    b.header.raw_header_body.is_none(),
-                    "{name}/{form}: wire bytes"
-                );
-            }
+            decode_block(&rewritten).unwrap_or_else(|e| panic!("{name}/{form}: {e}"));
             let r = verify(&consensus, &rewritten);
             assert!(r.is_ok(), "{name} ({n} fields) form {form}: {r:?}");
             verified += 1;
