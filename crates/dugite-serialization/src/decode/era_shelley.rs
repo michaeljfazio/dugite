@@ -1198,7 +1198,7 @@ fn read_native_script(r: &mut Reader<'_>) -> Result<NativeScript, SerializationE
     // (`decodeRecordSum` -> `decodeListLenOrIndef`, issue #862).
     crate::decode::native_script::read_native_script(
         r,
-        crate::decode::native_script::Dialect::Shelley,
+        crate::decode::native_script::Dialect::for_era(Era::Shelley),
     )
 }
 
