@@ -135,6 +135,8 @@ pub fn decode_shelley_block_minimal(inner_cbor: &[u8]) -> Result<Block, Serializ
 pub fn decode_shelley_block_header(inner_cbor: &[u8]) -> Result<BlockHeader, SerializationError> {
     let mut r = Reader::new(inner_cbor);
     let raw = KeepRaw::parse_with(&mut r, decode_shelley_header_inner)?;
+    // `decodeFullAnnotator`: a byte after the header is a decode failure (leftover).
+    r.expect_end("block header")?;
     let header_hash = blake2b_256(raw.raw);
     let mut h = raw.value;
     h.header_hash = header_hash;
@@ -149,16 +151,24 @@ fn decode_shelley_block_mode(
     inner_cbor: &[u8],
     mode: DecodeMode,
 ) -> Result<Block, SerializationError> {
+    decode_shelley_block_spans(inner_cbor, mode, None)
+}
+
+/// [`decode_shelley_block_mode`], additionally recording the `(start, end)` offsets (into
+/// `inner_cbor`) of each body component (`tx_bodies`, `tx_witness_sets`, `auxiliary_data_set`)
+/// into `spans`: the typed measure of the segments the block-body hash covers.
+pub(crate) fn decode_shelley_block_spans(
+    inner_cbor: &[u8],
+    mode: DecodeMode,
+    mut spans: Option<&mut Vec<(usize, usize)>>,
+) -> Result<Block, SerializationError> {
     let mut r = Reader::new(inner_cbor);
 
     // block = [header, tx_bodies, tx_witness_sets, auxiliary_data_set]
     // Note: Shelley has 4 elements (no invalid_transactions field).
-    let block_arr = r.read_array_header()?;
-    if !matches!(block_arr, Some(4)) {
-        return Err(SerializationError::CborDecode(format!(
-            "shelley block: expected array(4), got {block_arr:?}"
-        )));
-    }
+    // Haskell `decodeRecordNamed "Block" (const 4)`: definite, or indefinite with the break
+    // after the auxiliary data set.
+    let block_indef = r.read_record_header("shelley block", 4)?;
 
     // -------------------------------------------------------------------------
     // 1. Header — capture raw bytes for hash computation
@@ -180,6 +190,7 @@ fn decode_shelley_block_mode(
     // skipped every body, and then misread the first tx body (a map) as the
     // witness array — "expected array, got map". Read until the break byte for
     // the indefinite case.
+    let bodies_start = r.position();
     let tx_count_hdr = r.read_array_header()?;
     let alloc_cap = r.safe_alloc_capacity(tx_count_hdr.unwrap_or(0));
     let mut raw_bodies: Vec<Vec<u8>> = Vec::with_capacity(alloc_cap);
@@ -200,10 +211,14 @@ fn decode_shelley_block_mode(
         parsed_bodies.push(body.value);
         i += 1;
     }
+    if let Some(spans) = spans.as_mut() {
+        spans.push((bodies_start, r.position()));
+    }
 
     // -------------------------------------------------------------------------
     // 3. tx_witness_sets — array of witness sets, DEFINITE OR INDEFINITE.
     // -------------------------------------------------------------------------
+    let witnesses_start = r.position();
     let witness_count_hdr = r.read_array_header()?;
     let ws_alloc_cap = r.safe_alloc_capacity(witness_count_hdr.unwrap_or(0));
     let mut raw_witnesses: Vec<Vec<u8>> = Vec::with_capacity(ws_alloc_cap);
@@ -231,11 +246,19 @@ fn decode_shelley_block_mode(
         }
         j += 1;
     }
+    if let Some(spans) = spans.as_mut() {
+        spans.push((witnesses_start, r.position()));
+    }
 
     // -------------------------------------------------------------------------
     // 4. auxiliary_data_set — map of tx_index → AuxiliaryData
     // -------------------------------------------------------------------------
+    let aux_start = r.position();
     let aux_map = decode_aux_data_map(&mut r)?;
+    if let Some(spans) = spans.as_mut() {
+        spans.push((aux_start, r.position()));
+    }
+    r.close_record(block_indef)?;
 
     // -------------------------------------------------------------------------
     // Build transactions
@@ -306,25 +329,20 @@ fn empty_witness_set() -> TransactionWitnessSet {
 // Header decoder
 // ============================================================================
 
-fn decode_shelley_header_inner(r: &mut Reader<'_>) -> Result<BlockHeader, SerializationError> {
-    // header = [header_body, kes_signature]
-    let hdr_arr = r.read_array_header()?;
-    if !matches!(hdr_arr, Some(2)) {
-        return Err(SerializationError::CborDecode(format!(
-            "shelley header: expected array(2), got {hdr_arr:?}"
-        )));
-    }
+pub(crate) fn decode_shelley_header_inner(
+    r: &mut Reader<'_>,
+) -> Result<BlockHeader, SerializationError> {
+    // header = [header_body, kes_signature]: `decodeRecordNamed "BHeaderRaw" (const 2)`
+    // (`TPraos/BlockHeader.hs:240`), definite or indefinite.
+    let hdr_indef = r.read_record_header("shelley header", 2)?;
 
     // header_body = array(15) — capture its raw bytes; this is exactly the
     // message the KES signature signs (Haskell `serialize'(pvMajor, BHBody)`,
     // byte-identical to the on-wire body for canonically-encoded blocks).
+    // `decodeRecordNamed "BHBody" bhBodySize` (`TPraos/BlockHeader.hs:194`): fifteen inline
+    // fields, so the indefinite form is `9f <15 fields> ff`.
     let body_start = r.position();
-    let body_arr = r.read_array_header()?;
-    if !matches!(body_arr, Some(15)) {
-        return Err(SerializationError::CborDecode(format!(
-            "shelley header_body: expected array(15), got {body_arr:?}"
-        )));
-    }
+    let body_indef = r.read_record_header("shelley header_body", 15)?;
 
     // 0: block_number
     let block_number = r.read_uint()?;
@@ -356,12 +374,22 @@ fn decode_shelley_header_inner(r: &mut Reader<'_>) -> Result<BlockHeader, Serial
     let protocol_major = r.read_uint()?;
     // 14: protocol_minor
     let protocol_minor = r.read_uint()?;
+    r.close_record(body_indef)?;
 
-    // The header body spans from `body_start` to here (before the KES signature).
-    let raw_header_body = r.slice_from(body_start).to_vec();
+    // The header body spans from `body_start` to here (before the KES signature). The KES
+    // signature covers `serialize' (pvMajor ..) bhBody` (`TPraos/BlockHeader.hs:171`):
+    // Haskell re-encodes the decoded body, so the wire bytes are the signed message only for
+    // the canonical (definite) form. An indefinite body carries none and verification
+    // re-encodes.
+    let raw_header_body = if body_indef {
+        None
+    } else {
+        Some(r.slice_from(body_start).to_vec())
+    };
 
     // KES signature (second element of outer array)
     let kes_signature = r.read_bytes_owned()?;
+    r.close_record(hdr_indef)?;
 
     // header_hash will be filled in by the caller after computing blake2b_256(raw)
     Ok(BlockHeader {
@@ -392,7 +420,7 @@ fn decode_shelley_header_inner(r: &mut Reader<'_>) -> Result<BlockHeader, Serial
         nonce_vrf_output: nonce_output,
         nonce_vrf_proof: nonce_proof,
         prev_nonce: None,
-        raw_header_body: Some(raw_header_body),
+        raw_header_body,
     })
 }
 
@@ -546,18 +574,8 @@ fn decode_shelley_tx_body(r: &mut Reader<'_>) -> Result<TransactionBody, Seriali
 
 /// Read a Shelley `transaction_input = [txhash, index]`.
 fn read_shelley_tx_input(r: &mut Reader<'_>) -> Result<TransactionInput, SerializationError> {
-    let arr_len = r.read_array_header()?;
-    if !matches!(arr_len, Some(2)) {
-        return Err(SerializationError::CborDecode(format!(
-            "shelley tx_in: expected array(2), got {arr_len:?}"
-        )));
-    }
-    let tx_hash = read_hash32(r)?;
-    let index = r.read_uint()? as u32;
-    Ok(TransactionInput {
-        transaction_id: tx_hash,
-        index,
-    })
+    // Haskell `TxIn`: `decodeRecordNamed "TxIn" (const 2)`, identical in every era.
+    crate::decode::era_conway::read_tx_input(r)
 }
 
 /// Read a Shelley/Allegra/Mary `transaction_output = [address, amount]`.
@@ -614,11 +632,13 @@ fn read_shelley_value(r: &mut Reader<'_>) -> Result<Value, SerializationError> {
             Ok(Value::lovelace(coin))
         }
         Type::Array | Type::ArrayIndef => {
-            // [coin, multiasset_map] — `RecD MaryValue` below decoder version 12: definite only.
-            r.read_definite_record_header("shelley value array", 2)?;
+            // [coin, multiasset_map] — `RecD MaryValue` below decoder version 12: the
+            // indefinite form is `9f ff <coin> <multiasset>`.
+            let indef = r.read_recd_header("shelley value array", 2)?;
             let coin = Lovelace(r.read_uint()?);
             // multiasset_map: { policy_id => { asset_name => quantity } }
             let multi_asset = read_multiasset_map_u64(r)?;
+            r.close_record(indef)?;
             if multi_asset.is_empty() {
                 Ok(Value::lovelace(coin.0))
             } else {
@@ -711,15 +731,24 @@ fn read_withdrawals(r: &mut Reader<'_>) -> Result<BTreeMap<Vec<u8>, Lovelace>, S
 ///             / [5, genesis_hash, delegate_hash, vrf_keyhash]  ; GenesisKeyDelegation
 ///             / [6, move_instantaneous_reward]    ; MIR
 /// ```
-fn read_shelley_certificate(r: &mut Reader<'_>) -> Result<Certificate, SerializationError> {
-    let arr_len = r.read_array_header()?;
-    if arr_len.is_none() {
-        return Err(SerializationError::CborDecode(
-            "certificate: expected definite-length array".into(),
-        ));
-    }
+pub(crate) fn read_shelley_certificate(
+    r: &mut Reader<'_>,
+) -> Result<Certificate, SerializationError> {
+    // Haskell `decodeRecordSum "ShelleyTxCert"` (`Shelley/TxCert.hs:475`): a definite array must
+    // declare exactly the constructor's size, an indefinite one is closed by a break right
+    // after the fields (`close_sum_record`).
+    let declared = r.read_array_header()?;
     let cert_type = r.read_uint()?;
-    match cert_type {
+    let size: u64 = match cert_type {
+        0 | 1 => 2,
+        2 | 4 => 3,
+        5 => 4,
+        6 => 2,
+        // `1 + listLenInt (Just group)` with the 9-field `PoolParams` group.
+        3 => 10,
+        _ => 0,
+    };
+    let cert = match cert_type {
         0 => {
             // StakeRegistration
             let cred = read_stake_credential(r)?;
@@ -779,26 +808,15 @@ fn read_shelley_certificate(r: &mut Reader<'_>) -> Result<Certificate, Serializa
                 "certificate: unknown type {other}"
             )))
         }
-    }
+    }?;
+    r.close_sum_record(declared, size)?;
+    Ok(cert)
 }
 
-/// Read a stake_credential = [0, keyhash] | [1, script_hash].
-fn read_stake_credential(r: &mut Reader<'_>) -> Result<Credential, SerializationError> {
-    let arr_len = r.read_array_header()?;
-    if !matches!(arr_len, Some(2)) {
-        return Err(SerializationError::CborDecode(format!(
-            "stake_credential: expected array(2), got {arr_len:?}"
-        )));
-    }
-    let disc = r.read_uint()?;
-    let hash = read_hash28_cert(r)?;
-    match disc {
-        0 => Ok(Credential::VerificationKey(hash)),
-        1 => Ok(Credential::Script(hash)),
-        other => Err(SerializationError::CborDecode(format!(
-            "stake_credential: unknown discriminator {other}"
-        ))),
-    }
+/// Read a stake_credential = [0, keyhash] | [1, script_hash]: Haskell `Credential` is
+/// `decodeRecordSum "Credential"` in every era.
+pub(crate) fn read_stake_credential(r: &mut Reader<'_>) -> Result<Credential, SerializationError> {
+    crate::decode::era_conway::read_stake_credential(r)
 }
 
 /// Read a 28-byte hash used in certificates (pool hash, credential hash).
@@ -1038,12 +1056,8 @@ pub(crate) fn read_pool_metadata(
 /// Read a MoveInstantaneousRewards certificate.
 fn read_mir_cert(r: &mut Reader<'_>) -> Result<Certificate, SerializationError> {
     // move_instantaneous_reward = [0/1, { stake_credential => delta_coin } / coin]
-    let arr_len = r.read_array_header()?;
-    if !matches!(arr_len, Some(2)) {
-        return Err(SerializationError::CborDecode(format!(
-            "mir: expected array(2), got {arr_len:?}"
-        )));
-    }
+    // Haskell `MIRCert` is `decodeRecordNamed "MIRCert" (const 2)` (`Shelley/TxCert.hs:376`).
+    let indef = r.read_record_header("mir", 2)?;
     let source_disc = r.read_uint()?;
     let source = match source_disc {
         0 => MIRSource::Reserves,
@@ -1077,6 +1091,7 @@ fn read_mir_cert(r: &mut Reader<'_>) -> Result<Certificate, SerializationError> 
             )));
         }
     };
+    r.close_record(indef)?;
     Ok(Certificate::MoveInstantaneousRewards { source, target })
 }
 
@@ -1116,14 +1131,11 @@ fn decode_shelley_witness_set(
             0 => {
                 // vkey_witnesses: [* [vkey, signature]]
                 vkey_witnesses = r.read_array(|r| {
-                    let arr_len = r.read_array_header()?;
-                    if !matches!(arr_len, Some(2)) {
-                        return Err(SerializationError::CborDecode(
-                            "vkeywitness: expected array(2)".into(),
-                        ));
-                    }
+                    // Haskell `WitVKey`: `decodeRecordNamed "WitVKey" (const 2)`.
+                    let indef = r.read_record_header("vkeywitness", 2)?;
                     let vkey = r.read_bytes_owned()?;
                     let signature = r.read_bytes_owned()?;
+                    r.close_record(indef)?;
                     Ok(VKeyWitness { vkey, signature })
                 })?;
             }
@@ -1134,16 +1146,13 @@ fn decode_shelley_witness_set(
             2 => {
                 // bootstrap_witnesses: [* [vkey, sig, chain_code, attributes]]
                 bootstrap_witnesses = r.read_array(|r| {
-                    let arr_len = r.read_array_header()?;
-                    if !matches!(arr_len, Some(4)) {
-                        return Err(SerializationError::CborDecode(
-                            "bootstrap_witness: expected array(4)".into(),
-                        ));
-                    }
+                    // Haskell `BootstrapWitness`: `decodeRecordNamed ... (const 4)`.
+                    let indef = r.read_record_header("bootstrap_witness", 4)?;
                     let vkey = r.read_bytes_owned()?;
                     let sig = r.read_bytes_owned()?;
                     let chain_code = r.read_bytes_owned()?;
                     let attrs = r.read_bytes_owned()?;
+                    r.close_record(indef)?;
                     Ok(BootstrapWitness {
                         vkey,
                         signature: sig,
@@ -1198,7 +1207,7 @@ fn read_native_script(r: &mut Reader<'_>) -> Result<NativeScript, SerializationE
     // (`decodeRecordSum` -> `decodeListLenOrIndef`, issue #862).
     crate::decode::native_script::read_native_script(
         r,
-        crate::decode::native_script::Dialect::Legacy,
+        crate::decode::native_script::Dialect::for_era(Era::Shelley),
     )
 }
 
@@ -1225,19 +1234,11 @@ fn decode_aux_data_map(
     Ok(pairs.into_iter().collect())
 }
 
-/// Decode a Shelley/Mary auxiliary data value.
+/// Shelley-era auxiliary data: a metadata map and nothing else.
 ///
-/// Shelley auxiliary data is just a metadata map: `{ label => metadatum }`.
-/// Mary (ShelleyMa) aux data is `[metadata, native_scripts]`.
-/// Alonzo+ aux data is a tag(259) map.
-///
-/// For Shelley, the aux data is always the plain metadata map form.
-/// Shelley-era auxiliary data.
-///
-/// Delegates to the shared decoder. This copy previously had NO `tag(259)`
-/// arm, so any PostAlonzo-shaped auxiliary data reaching it decoded to
-/// entirely empty auxiliary data — metadata included — and its ShelleyMa arm
-/// skipped the native scripts. Issue #984.
+/// Delegates to the shared decoder with `Era::Shelley`, which refuses the Allegra
+/// `[metadata, scripts]` array and tag 259 (`Shelley/TxAuxData.hs:63-68`, cardano-ledger
+/// f649f9751074d2ab3de033fc3912f29c9862c1f5). See `decode_alonzo_auxiliary_data`.
 fn decode_auxiliary_data(r: &mut Reader<'_>) -> Result<AuxiliaryData, SerializationError> {
     super::era_alonzo::decode_alonzo_auxiliary_data(r, Era::Shelley)
 }
@@ -1279,31 +1280,42 @@ pub(crate) fn reconstruct_pre_alonzo_tx_raw_cbor(
     out
 }
 
+/// Open the envelope of a Shelley, Allegra or Mary standalone transaction. Returns whether
+/// the array carries dugite's legacy `is_valid` slot (`[body, wits, is_valid, aux]`).
+///
+/// Haskell `ShelleyTx` is `RecD ShelleyTx <! From <! From <! aux` (`Shelley/Tx.hs:188`), NOT
+/// version-gated: a definite `array(3)` `[body, wits, aux]`, or `9f ff <body> <wits> <aux>`.
+/// dugite has always also accepted the 4-element `[body, wits, is_valid, aux]` shape Pallas
+/// emits; that stays accepted as a definite array only.
+pub(crate) fn open_pre_alonzo_tx_envelope(
+    r: &mut Reader<'_>,
+    name: &str,
+) -> Result<bool, SerializationError> {
+    match r.read_array_header()? {
+        Some(3) => Ok(false),
+        Some(4) => Ok(true),
+        None => {
+            r.expect_recd_break(name)?;
+            Ok(false)
+        }
+        Some(n) => Err(SerializationError::CborDecode(format!(
+            "{name}: expected array(3), got array({n})"
+        ))),
+    }
+}
+
 /// Decode a standalone Shelley-era transaction from raw CBOR bytes.
 ///
-/// The standalone tx format is `[body_map, witness_set_map, is_valid_bool, aux_data]`.
-/// Pallas encodes Shelley txs in a 4-element array (with `is_valid` as the 3rd
-/// element, always `true` for Shelley since invalid txs weren't introduced until Alonzo).
+/// The Haskell wire format is `[body_map, witness_set_map, aux_data]`; the legacy
+/// `[body_map, witness_set_map, is_valid_bool, aux_data]` shape (always `true` for Shelley
+/// since invalid txs weren't introduced until Alonzo) is accepted too. See
+/// [`open_pre_alonzo_tx_envelope`].
 ///
 /// The transaction hash is `blake2b_256(raw_body_cbor)`.
 pub(crate) fn decode_shelley_tx_standalone(cbor: &[u8]) -> Result<Transaction, SerializationError> {
     let mut r = Reader::new(cbor);
 
-    // tx = [body, witness_set, is_valid, aux_data]
-    let arr_len = r.read_array_header()?;
-    match arr_len {
-        Some(4) => {}
-        Some(n) => {
-            return Err(SerializationError::CborDecode(format!(
-                "shelley tx: expected array(4), got array({n})"
-            )));
-        }
-        None => {
-            return Err(SerializationError::CborDecode(
-                "shelley tx: expected definite-length array".into(),
-            ));
-        }
-    }
+    let has_flag_slot = open_pre_alonzo_tx_envelope(&mut r, "shelley tx")?;
 
     // 1. Body — capture raw bytes for hash computation
     let body_raw = KeepRaw::parse_with(&mut r, |r| decode_shelley_tx_body(r))?;
@@ -1316,12 +1328,14 @@ pub(crate) fn decode_shelley_tx_standalone(cbor: &[u8]) -> Result<Transaction, S
     let raw_witness_cbor = ws_raw.raw.to_vec();
     let witness_set = ws_raw.value;
 
-    // 3. is_valid — Shelley always true; read but ignore
-    let ty = r.peek_major()?;
-    if ty == minicbor::data::Type::Bool {
-        let _is_valid = r.read_bool()?;
-    } else {
-        r.skip()?;
+    // 3. is_valid — Shelley always true; read but ignore (legacy 4-element shape only)
+    if has_flag_slot {
+        let ty = r.peek_major()?;
+        if ty == minicbor::data::Type::Bool {
+            let _is_valid = r.read_bool()?;
+        } else {
+            r.skip()?;
+        }
     }
 
     // 4. Auxiliary data (null or a map)
@@ -1370,12 +1384,9 @@ pub(crate) fn read_pre_conway_update_proposal(
     r: &mut Reader<'_>,
     era: Era,
 ) -> Result<UpdateProposal, SerializationError> {
-    let arr_len = r.read_array_header()?;
-    if !matches!(arr_len, Some(2)) {
-        return Err(SerializationError::CborDecode(format!(
-            "pre-conway update: expected array(2), got {arr_len:?}"
-        )));
-    }
+    // Haskell `Update` is `RecD Update <! From <! From` (`Shelley/PParams.hs:267`), NOT
+    // version-gated: the indefinite form is `9f ff <proposals> <epoch>` at every version.
+    r.read_ungated_recd_header("pre-conway update", 2)?;
     let proposed_updates = r.read_map(
         |r| {
             let h28 = read_hash28(r)?;
@@ -1533,30 +1544,31 @@ pub(crate) fn read_pre_conway_protocol_param_update(
                 // TICKN rule (η0 = ηc ⭒ ηh ⭒ extraEntropy). Mainnet injected a
                 // one-time non-neutral value effective epoch 259 — dropping it
                 // here desynchronises every epoch nonce from that point on.
-                let arr = r.read_array_header()?;
+                // Haskell `decodeRecordSum "Nonce"` (`BaseTypes.hs:588`): a definite array must
+                // declare the constructor's size (1 or 2), an indefinite one ends in a break.
+                let declared = r.read_array_header()?;
                 let tag = r.read_uint()?;
-                ppu.extra_entropy = Some(match tag {
-                    0 => Hash32::ZERO,
-                    1 => read_hash32(r)?,
+                let (entropy, size) = match tag {
+                    0 => (Hash32::ZERO, 1),
+                    1 => (read_hash32(r)?, 2),
                     other => {
                         return Err(SerializationError::CborDecode(format!(
                             "extra_entropy: invalid nonce tag {other} (expected 0 or 1)"
                         )));
                     }
-                });
-                let _ = arr;
+                };
+                r.close_sum_record(declared, size)?;
+                ppu.extra_entropy = Some(entropy);
             }
             14 => {
                 // [protocol_version_major, protocol_version_minor] — valid in
                 // every pre-Conway era, no gate.
-                let arr_len = r.read_array_header()?;
-                if !matches!(arr_len, Some(2)) {
-                    return Err(SerializationError::CborDecode(format!(
-                        "protocol_version: expected array(2), got {arr_len:?}"
-                    )));
-                }
+                // `ProtVer` is `CBORGroup`: `decodeRecordNamed "CBORGroup"`, definite or
+                // indefinite.
+                let indef = r.read_record_header("protocol_version", 2)?;
                 ppu.protocol_version_major = Some(r.read_uint()?);
                 ppu.protocol_version_minor = Some(r.read_uint()?);
+                r.close_record(indef)?;
             }
             15 if has_min_utxo_value => {
                 // min_utxo_value (Shelley-Mary only): the flat `minUTxOValue`
@@ -2676,8 +2688,9 @@ mod tests {
 
     #[test]
     fn shelley_witness_set_all_native_script_variants() {
-        // Build native_scripts containing one of each variant (0..=5).
-        let mut scripts_arr = vec![0x86]; // array(6)
+        // Shelley `MultiSig` defines tags 0-3 only (`Shelley/Scripts.hs:264-277`,
+        // `k -> invalidKey k`); 4 and 5 are Allegra `Timelock` constructors.
+        let mut scripts_arr = vec![0x84]; // array(4)
                                           // [0, hash28]
         scripts_arr.push(0x82);
         scripts_arr.extend(cbor_uint(0));
@@ -2695,27 +2708,33 @@ mod tests {
         scripts_arr.extend(cbor_uint(3));
         scripts_arr.extend(cbor_uint(2));
         scripts_arr.push(0x80);
-        // [4, slot]
-        scripts_arr.push(0x82);
-        scripts_arr.extend(cbor_uint(4));
-        scripts_arr.extend(cbor_uint(100));
-        // [5, slot]
-        scripts_arr.push(0x82);
-        scripts_arr.extend(cbor_uint(5));
-        scripts_arr.extend(cbor_uint(200));
 
         let mut ws = vec![0xa1];
         ws.extend(cbor_uint(1));
         ws.extend(&scripts_arr);
         let block = decode_shelley_block(&shelley_block_with_witness_set(&ws)).unwrap();
         let ns = &block.transactions[0].witness_set.native_scripts;
-        assert_eq!(ns.len(), 6);
+        assert_eq!(ns.len(), 4);
         assert!(matches!(ns[0], NativeScript::ScriptPubkey(_)));
         assert!(matches!(ns[1], NativeScript::ScriptAll(_)));
         assert!(matches!(ns[2], NativeScript::ScriptAny(_)));
         assert!(matches!(ns[3], NativeScript::ScriptNOfK(2, _)));
-        assert!(matches!(ns[4], NativeScript::InvalidBefore(SlotNo(100))));
-        assert!(matches!(ns[5], NativeScript::InvalidHereafter(SlotNo(200))));
+    }
+
+    #[test]
+    fn shelley_witness_set_rejects_timelock_tags() {
+        for tag in [4u64, 5] {
+            let mut ws = vec![0xa1];
+            ws.extend(cbor_uint(1));
+            ws.push(0x81);
+            ws.push(0x82);
+            ws.extend(cbor_uint(tag));
+            ws.extend(cbor_uint(100));
+            assert!(
+                decode_shelley_block(&shelley_block_with_witness_set(&ws)).is_err(),
+                "Shelley MultiSig has no tag {tag}"
+            );
+        }
     }
 
     #[test]
@@ -3006,38 +3025,23 @@ mod tests {
         }
     }
 
+    /// Shelley `TxAuxData` is `Map Word64 Metadatum` and nothing else
+    /// (`Shelley/TxAuxData.hs:63-68`), so the Allegra `[metadata, scripts]` array is refused
+    /// (#1169). It decoded to an empty value before.
     #[test]
-    fn shelley_aux_data_mary_form_array() {
-        // aux = [metadata_map, native_scripts]
+    fn shelley_aux_data_mary_form_array_is_rejected() {
         let mut aux = vec![0x82];
         aux.push(0xa1);
         aux.extend(cbor_uint(0));
-        aux.extend(cbor_uint(7)); // metadatum = Int
-        aux.push(0x80); // empty native_scripts
-        let block = decode_shelley_block(&shelley_block_with_aux_for_tx0(&aux)).unwrap();
-        let md = &block.transactions[0]
-            .auxiliary_data
-            .as_ref()
-            .unwrap()
-            .metadata;
-        match md.get(&0).unwrap() {
-            TransactionMetadatum::Int(7) => {}
-            _ => panic!("unexpected"),
-        }
+        aux.extend(cbor_uint(7));
+        aux.push(0x80);
+        assert!(decode_shelley_block(&shelley_block_with_aux_for_tx0(&aux)).is_err());
     }
 
     #[test]
-    fn shelley_aux_data_mary_form_wrong_length_returns_empty() {
-        // [single] — wrong arity, parser should swallow it gracefully.
-        let mut aux = vec![0x81];
-        aux.push(0xa0);
-        let block = decode_shelley_block(&shelley_block_with_aux_for_tx0(&aux)).unwrap();
-        assert!(block.transactions[0]
-            .auxiliary_data
-            .as_ref()
-            .unwrap()
-            .metadata
-            .is_empty());
+    fn shelley_aux_data_wrong_length_array_is_rejected() {
+        let aux = vec![0x81, 0xa0];
+        assert!(decode_shelley_block(&shelley_block_with_aux_for_tx0(&aux)).is_err());
     }
 
     #[test]
@@ -3126,9 +3130,14 @@ mod tests {
 
     #[test]
     fn shelley_standalone_tx_rejects_wrong_arity() {
-        // array(3) instead of array(4)
-        let cbor = [0x83, 0xa0, 0xa0, 0xf6];
-        assert!(decode_shelley_tx_standalone(&cbor).is_err());
+        // Haskell `ShelleyTx` is array(3); dugite also keeps the legacy array(4). Anything
+        // else is wrong.
+        for cbor in [
+            &[0x82, 0xa0, 0xa0][..],
+            &[0x85, 0xa0, 0xa0, 0xf5, 0xf6, 0xf6][..],
+        ] {
+            assert!(decode_shelley_tx_standalone(cbor).is_err());
+        }
     }
 
     #[test]

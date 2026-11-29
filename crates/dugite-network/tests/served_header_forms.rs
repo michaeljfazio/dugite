@@ -1,0 +1,88 @@
+//! The header ChainSync serves for a block is the block's exact original header bytes, in every
+//! indefinite form the decoder accepts.
+//!
+//! A structural skip stops at the `9f ff` of a break-first `RecD` (a Praos header or header body
+//! in that form), so serving the result would hand a peer a truncated header (`8206d818429fff`)
+//! that does not decode. The header is measured by the same version-aware logic as the decoder.
+
+use dugite_network::protocol::chainsync::server::extract_header_for_chainsync;
+use dugite_primitives::hash::blake2b_256;
+use dugite_serialization::{block_header_span, decode_block, decode_wire_wrapped_block_header};
+
+fn vector(name: &str) -> Vec<u8> {
+    let path = format!(
+        "{}/../dugite-serialization/tests/test_vectors/{name}.hex",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    hex::decode(std::fs::read_to_string(path).unwrap().trim()).unwrap()
+}
+
+/// Rewrite the header of `full` to indefinite form `form`, returning the new block and its
+/// header bytes. TPraos (15-field body): `9f <fields> ff`; Praos (10 fields): `9f ff <fields>`.
+/// Form 0 rewrites the body, 1 the header record around a definite body, 2 both.
+fn rewrite(full: &[u8], form: usize) -> (Vec<u8>, Vec<u8>) {
+    let (hs, he) = block_header_span(full).expect("the fixture's header");
+    let header = &full[hs..he];
+    assert_eq!(header[0], 0x82);
+    let body_len =
+        dugite_serialization::haskell_snapshot::cbor_utils::skip_cbor_value(&header[1..]).unwrap();
+    let body = &header[1..1 + body_len];
+    let sig = &header[1 + body_len..];
+    let tpraos = body[0] == 0x8f;
+    assert!(tpraos || body[0] == 0x8a);
+    let fields = &body[1..];
+    let indef_body = if tpraos {
+        [&[0x9f][..], fields, &[0xff]].concat()
+    } else {
+        [&[0x9f, 0xff][..], fields].concat()
+    };
+    let (open, close): (&[u8], &[u8]) = if tpraos {
+        (&[0x9f], &[0xff])
+    } else {
+        (&[0x9f, 0xff], &[])
+    };
+    let new_header = match form {
+        0 => [&[0x82][..], &indef_body, sig].concat(),
+        1 => [open, body, sig, close].concat(),
+        _ => [open, &indef_body, sig, close].concat(),
+    };
+    ([&full[..hs], &new_header, &full[he..]].concat(), new_header)
+}
+
+/// The payload of `[hfc, #6.24(bstr)]`.
+fn tag24_payload(served: &[u8]) -> Vec<u8> {
+    let mut d = minicbor::Decoder::new(served);
+    d.array().unwrap();
+    d.u8().unwrap();
+    d.tag().unwrap();
+    d.bytes().unwrap().to_vec()
+}
+
+#[test]
+fn the_served_header_is_the_original_header_in_every_form() {
+    let mut served_forms = 0;
+    for name in ["shelley", "mary", "alonzo", "babbage", "conway"] {
+        let full = vector(name);
+        let (_, original) = {
+            let (hs, he) = block_header_span(&full).unwrap();
+            (0, full[hs..he].to_vec())
+        };
+        let mut cases = vec![(full.clone(), original)];
+        cases.extend((0..3).map(|f| rewrite(&full, f)));
+        for (i, (block, header)) in cases.into_iter().enumerate() {
+            let served =
+                extract_header_for_chainsync(&block).unwrap_or_else(|e| panic!("{name}/{i}: {e}"));
+            assert_eq!(tag24_payload(&served), header, "{name}/{i}: served bytes");
+            let decoded = decode_wire_wrapped_block_header(&served)
+                .unwrap_or_else(|e| panic!("{name}/{i}: the served header does not decode: {e}"));
+            assert_eq!(decoded.header_hash, blake2b_256(&header), "{name}/{i}");
+            let from_block = decode_block(&block).unwrap_or_else(|e| panic!("{name}/{i}: {e}"));
+            assert_eq!(
+                decoded.header_hash, from_block.header.header_hash,
+                "{name}/{i}: same hash as the stored block"
+            );
+            served_forms += 1;
+        }
+    }
+    assert_eq!(served_forms, 20);
+}

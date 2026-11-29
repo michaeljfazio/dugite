@@ -362,8 +362,8 @@ fn resolve_vote(
     // derived `Voter` `Ord` tie-breaks CC/DRep inner credentials Key < Script,
     // whereas the ledger `Voter`/`Credential` derives Script < Key. Re-order
     // by `Voter::cmp_ledger` to match the ledger index space.
-    let mut voters: Vec<&PrimVoter> = tx.body.voting_procedures.keys().collect();
-    voters.sort_by(|a, b| a.cmp_ledger(b));
+    let voters: Vec<&PrimVoter> =
+        dugite_primitives::redeemer_order::ledger_ordered_voters(&tx.body.voting_procedures);
     let voter = *voters.get(idx).ok_or_else(|| {
         PhaseTwoError::Internal(format!(
             "vote redeemer references voting_procedures[{idx}] but tx has {n}",

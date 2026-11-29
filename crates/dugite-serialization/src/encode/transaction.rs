@@ -2353,14 +2353,15 @@ mod tests {
         assert!(decoded.raw_body_cbor.is_some());
     }
 
-    /// A 4-element CBOR array offered as Dijkstra must fail to decode — the
-    /// Conway shape is rejected, the loosening would mask malformed input.
+    /// A 4-element CBOR array offered as Dijkstra decodes only with a `true` flag.
+    ///
+    /// Haskell `decodeDijkstraTopTx True` (`Dijkstra/Tx.hs:138`, cardano-ledger `f649f975`) is
+    /// `decodeRecordNamed "DijkstraTx" fst`: the `isPhase2Valid` flag is optional, `true` is
+    /// accepted (4 elements) and `false` is a decode failure ("Value `false` not allowed for
+    /// `isPhase2Valid`").
     #[test]
-    fn test_decode_dijkstra_rejects_array4_conway_shape() {
-        // Build a Conway-shaped (array(4)) tx and ask the Dijkstra dispatch
-        // to decode it. The decoder MUST refuse rather than silently accept
-        // the legacy shape — defense in depth per Dugite's adversarial-input
-        // posture.
+    fn test_decode_dijkstra_array4_conway_shape_needs_a_true_flag() {
+        // Build a Conway-shaped (array(4)) tx and ask the Dijkstra dispatch to decode it.
         let body = minimal_body();
         let conway_tx = dugite_primitives::transaction::Transaction {
             hash: Hash32::ZERO,
@@ -2378,16 +2379,19 @@ mod tests {
             conway_encoded[0], 0x84,
             "sanity: Conway encoded as array(4)"
         );
-        // Dispatch as Dijkstra → must error.
-        let err = crate::decode::decode_transaction(7, &conway_encoded)
-            .expect_err("Dijkstra decoder must reject array(4) Conway shape");
-        let msg = format!("{err:?}");
-        assert!(
-            msg.contains("array(3)")
-                || msg.contains("array(4)")
-                || msg.to_lowercase().contains("dijkstra"),
-            "error should explain the array-shape mismatch, got: {msg}"
-        );
+        // `true` flag: accepted, as Haskell does.
+        crate::decode::decode_transaction(7, &conway_encoded)
+            .expect("Dijkstra accepts the 4-element form with a true flag");
+        // `false` flag: a decode failure.
+        let flag_at = conway_encoded
+            .iter()
+            .rposition(|b| *b == 0xf5)
+            .expect("the encoded flag");
+        let mut with_false = conway_encoded.clone();
+        with_false[flag_at] = 0xf4;
+        let err = crate::decode::decode_transaction(7, &with_false)
+            .expect_err("Dijkstra must reject isPhase2Valid = false");
+        assert!(format!("{err:?}").contains("false"), "{err:?}");
     }
 
     // ── Dijkstra TxBody key 26: account_balance_intervals (issue #475 Phase 3.3) ──
@@ -2843,8 +2847,11 @@ mod tests {
         );
         let cbor = encode_native_script(&NativeScript::RequireGuard(cred));
         let mut reader = crate::decode::reader::Reader::new(&cbor);
-        let err = crate::decode::era_alonzo::read_native_script_from_cbor(&mut reader)
-            .expect_err("Alonzo native script decoder must reject tag 6");
+        let err = crate::decode::era_alonzo::read_native_script_from_cbor(
+            &mut reader,
+            dugite_primitives::era::Era::Babbage,
+        )
+        .expect_err("Alonzo native script decoder must reject tag 6");
         let msg = format!("{err:?}");
         assert!(
             msg.contains("unknown type 6"),

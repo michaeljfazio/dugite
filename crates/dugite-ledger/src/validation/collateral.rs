@@ -21,6 +21,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use dugite_primitives::credentials::Credential;
 use dugite_primitives::hash::{Hash28, PolicyId};
 use dugite_primitives::protocol_params::ProtocolParameters;
+use dugite_primitives::redeemer_order::{
+    ledger_ordered_voters, ledger_ordered_withdrawal_accounts,
+};
 use dugite_primitives::transaction::{
     Certificate, GovAction, RedeemerTag, ScriptRef, Transaction, Voter,
 };
@@ -333,9 +336,8 @@ fn check_ex_units(
 ///
 /// For Vote redeemers, the valid index range is `[0, vote_voter_count)` where
 /// `vote_voter_count` is the total number of voters in `voting_procedures` whose
-/// credential is a `Script`.  The index is the position in the full canonically
-/// sorted voter list (BTreeMap iteration order: CC < DRep < SPO by enum
-/// discriminant, then by credential hash within each type).
+/// credential is a `Script`.  The index is the position in the full voter list
+/// in LEDGER order (CC < DRep < SPO, Script before Key inside each, then hash).
 ///
 /// For Propose redeemers, the valid index range is `[0, propose_count)` where
 /// `propose_count` is the number of `proposal_procedures` entries that carry a
@@ -480,9 +482,12 @@ pub(crate) fn check_script_redeemers(
 
     // ----------------------------------------------------------------- Reward
     // Withdrawals are kept in a BTreeMap<Vec<u8>, Lovelace> keyed by the
-    // raw reward address bytes.  The BTreeMap iteration order is the
-    // canonical sorted order, which gives us the deterministic index that
-    // Haskell uses for Reward redeemers.
+    // raw reward address bytes, whose iteration order is BYTE order (key
+    // `0xE_` before script `0xF_`).  The Reward redeemer index is the position
+    // in the ledger `Map AccountAddress Coin` order — (network, credential
+    // with Script < Key, hash) — so index through
+    // `ledger_ordered_withdrawal_accounts`, never the raw map order.
+    // Haskell: `getWithdrawingScriptsNeeded` (Alonzo/UTxO.hs:385-392).
     //
     // A reward address is script-locked when the header nibble is 0xF
     // (i.e., bit 4 of the header byte is set), indicating a script stake
@@ -506,7 +511,10 @@ pub(crate) fn check_script_redeemers(
         .map(|r| r.index)
         .collect();
 
-    for (idx, reward_addr) in body.withdrawals.keys().enumerate() {
+    for (idx, reward_addr) in ledger_ordered_withdrawal_accounts(&body.withdrawals)
+        .into_iter()
+        .enumerate()
+    {
         if reward_addr.len() < 29 {
             continue;
         }
@@ -678,19 +686,18 @@ pub(crate) fn check_script_redeemers(
     // have a matching `Vote` redeemer.  The redeemer index is the voter's 0-based
     // position in the full canonically sorted voter list.
     //
-    // Canonical voter ordering (matching Haskell's `OMap` / CBOR map order in
-    // the `voting_procedures` body field):
-    //   ConstitutionalCommittee < DRep < StakePool  (by enum discriminant order)
-    //   Within each group: sorted by credential hash bytes.
+    // Ledger voter ordering (`Voter` derived `Ord`, Procedures.hs:338-342):
+    //   CommitteeVoter < DRepVoter < StakePoolVoter
+    //   Within CC / DRep: ScriptHashObj before KeyHashObj, then hash bytes.
     //
     // SPO voters (`StakePool(Hash32)`) are identified by a pool ID (a key hash)
     // and can never be a script credential — they never require a Vote redeemer.
     // Only `ConstitutionalCommittee(Credential::Script(_))` and
     // `DRep(Credential::Script(_))` require one.
     //
-    // The `Voter` enum derives `Ord`, which uses Rust's discriminant order followed
-    // by field comparison.  `BTreeMap<Voter, _>` iteration therefore produces the
-    // same canonical order that Haskell uses.
+    // dugite's `Voter` derives `Ord` with Key < Script inside a credential, the
+    // OPPOSITE of the ledger, so `BTreeMap<Voter, _>` iteration is NOT the index
+    // space.  `ledger_ordered_voters` sorts by `Voter::cmp_ledger`.
     let vote_indices: HashSet<u32> = tx
         .witness_set
         .redeemers
@@ -699,7 +706,10 @@ pub(crate) fn check_script_redeemers(
         .map(|r| r.index)
         .collect();
 
-    for (idx, voter) in body.voting_procedures.keys().enumerate() {
+    for (idx, voter) in ledger_ordered_voters(&body.voting_procedures)
+        .into_iter()
+        .enumerate()
+    {
         // Extract the script hash from voters that can carry a script credential.
         // `StakePool` voters are pool key hashes, never scripts.
         // A Vote redeemer is required ONLY when the voter's script is a PLUTUS
@@ -919,7 +929,10 @@ pub(crate) fn check_extra_redeemers(
     // CBOR redeemer_tag = 3 (Cardano CDDL: 0=spend,1=mint,2=cert,3=reward).
     // Native-script reward accounts are not in `redeemersNeeded`; a Reward
     // redeemer for them is extra.
-    for (idx, reward_addr) in body.withdrawals.keys().enumerate() {
+    for (idx, reward_addr) in ledger_ordered_withdrawal_accounts(&body.withdrawals)
+        .into_iter()
+        .enumerate()
+    {
         if reward_addr.len() >= 29 && (reward_addr[0] & 0x10) != 0 {
             if let Ok(hash_arr) = <[u8; 28]>::try_from(&reward_addr[1..29]) {
                 let sh = Hash28::from_bytes(hash_arr);
@@ -933,7 +946,10 @@ pub(crate) fn check_extra_redeemers(
     // Vote: PLUTUS-script-credential voters only.
     // Native-script voters are not in `redeemersNeeded`; a Vote redeemer for
     // them is extra.
-    for (idx, voter) in body.voting_procedures.keys().enumerate() {
+    for (idx, voter) in ledger_ordered_voters(&body.voting_procedures)
+        .into_iter()
+        .enumerate()
+    {
         let script_hash: Option<&Hash28> = match voter {
             Voter::ConstitutionalCommittee(Credential::Script(h))
             | Voter::DRep(Credential::Script(h)) => Some(h),
@@ -1250,11 +1266,15 @@ pub(crate) fn redeemer_script_version_map(
     }
 
     // --------------------------------------------------------------- Reward
-    // Withdrawals are iterated in BTreeMap ascending key order.  Script stake
+    // Withdrawals are iterated in LEDGER `AccountAddress` order (not the raw
+    // BTreeMap byte order).  Script stake
     // credentials occupy bytes 1..29 of the reward address.  The header nibble
     // bit-4 distinguishes script (1) from key (0) credentials:
     //   0xF0/0xF1 = script stake credential on mainnet/testnet.
-    for (idx, reward_addr) in body.withdrawals.keys().enumerate() {
+    for (idx, reward_addr) in ledger_ordered_withdrawal_accounts(&body.withdrawals)
+        .into_iter()
+        .enumerate()
+    {
         if reward_addr.len() < 29 {
             continue;
         }
@@ -1274,10 +1294,13 @@ pub(crate) fn redeemer_script_version_map(
     }
 
     // ------------------------------------------------------------------ Vote
-    // Voters are iterated in BTreeMap<Voter, _> ascending order.  Only
+    // Voters are iterated in LEDGER `Voter` order (`ledger_ordered_voters`).  Only
     // `ConstitutionalCommittee(Script)` and `DRep(Script)` carry a script
     // credential.  `StakePool` voters are key hashes and are never scripts.
-    for (idx, voter) in body.voting_procedures.keys().enumerate() {
+    for (idx, voter) in ledger_ordered_voters(&body.voting_procedures)
+        .into_iter()
+        .enumerate()
+    {
         let script_hash: Option<Hash28> = match voter {
             Voter::ConstitutionalCommittee(Credential::Script(h))
             | Voter::DRep(Credential::Script(h)) => Some(*h),
@@ -2945,5 +2968,349 @@ mod tests {
         let map = super::redeemer_script_version_map(&tx, &utxo, &plutus_versions());
         let keys: std::collections::BTreeSet<(u8, u32)> = map.keys().copied().collect();
         assert_eq!(keys, std::collections::BTreeSet::from([(0u8, 1u32)]));
+    }
+
+    // -----------------------------------------------------------------------
+    // Redeemer index space follows LEDGER order, not dugite container order.
+    //
+    // Reward = position in `Map AccountAddress Coin`: (network, credential with
+    // Script < Key, hash). Vote = position in `Map Voter _`: Committee < DRep <
+    // StakePool, Script < Key inside each. Mint = `Set PolicyID` byte order,
+    // Spend = `Set TxIn`. cardano-ledger f649f9751074d2ab3de033fc3912f29c9862c1f5:
+    // Address.hs:183-187, Credential.hs:98-101, Alonzo/UTxO.hs:385-392,
+    // Conway/Governance/Procedures.hs:338-342, Conway/UTxO.hs:85-87.
+    // -----------------------------------------------------------------------
+
+    mod ledger_order {
+        use std::collections::{BTreeMap, HashMap};
+
+        use dugite_primitives::credentials::Credential;
+        use dugite_primitives::hash::{Hash28, Hash32};
+        use dugite_primitives::transaction::{
+            ExUnits, GovActionId, PlutusData, Redeemer, RedeemerTag, Transaction, Vote, Voter,
+            VotingProcedure,
+        };
+        use dugite_primitives::value::{AssetName, Lovelace};
+
+        use super::{input, make_plutus_tx};
+        use crate::utxo::UtxoSet;
+        use crate::validation::collateral::{
+            check_extra_redeemers, check_redeemer_indices, check_script_redeemers,
+        };
+        use crate::validation::ValidationError;
+
+        fn rdm(tag: RedeemerTag, index: u32) -> Redeemer {
+            Redeemer {
+                tag,
+                index,
+                data: PlutusData::Integer(num_bigint::BigInt::from(0i128)),
+                ex_units: ExUnits {
+                    mem: 100,
+                    steps: 100,
+                },
+            }
+        }
+
+        fn acct(header: u8, fill: u8) -> Vec<u8> {
+            let mut v = vec![header];
+            v.extend_from_slice(&[fill; 28]);
+            v
+        }
+
+        fn h28(fill: u8) -> Hash28 {
+            Hash28::from_bytes([fill; 28])
+        }
+
+        /// Every redeemer-index error the Phase 1 checks can raise for `tx`.
+        fn redeemer_errors(
+            tx: &Transaction,
+            utxo: &UtxoSet,
+            plutus: &[Hash28],
+        ) -> Vec<ValidationError> {
+            let versions: HashMap<Hash28, u8> = plutus.iter().map(|h| (*h, 3u8)).collect();
+            let mut errors = Vec::new();
+            check_redeemer_indices(tx, &mut errors);
+            check_script_redeemers(tx, utxo, &versions, &mut errors);
+            check_extra_redeemers(tx, utxo, &versions, &mut errors);
+            errors
+        }
+
+        fn withdrawal_tx(accounts: &[Vec<u8>], redeemer_indices: &[u32]) -> Transaction {
+            let mut tx = make_plutus_tx(200_000, vec![input(0xC0)]);
+            tx.body.withdrawals = accounts
+                .iter()
+                .map(|a| (a.clone(), Lovelace(0)))
+                .collect::<BTreeMap<_, _>>();
+            tx.witness_set.redeemers = redeemer_indices
+                .iter()
+                .map(|i| rdm(RedeemerTag::Reward, *i))
+                .collect();
+            tx
+        }
+
+        /// One key account (byte order: first) and one Plutus script account
+        /// (byte order: second). Ledger order is script first.
+        #[test]
+        fn reward_script_account_is_index_zero_not_one() {
+            let key = acct(0xe0, 0x11);
+            let script = acct(0xf0, 0x99);
+            let plutus = [h28(0x99)];
+            let utxo = UtxoSet::new();
+
+            let ok = withdrawal_tx(&[key.clone(), script.clone()], &[0]);
+            {
+                let e = redeemer_errors(&ok, &utxo, &plutus);
+                assert!(e.is_empty(), "{e:?}");
+            }
+
+            let byte_order = withdrawal_tx(&[key, script], &[1]);
+            let errors = redeemer_errors(&byte_order, &utxo, &plutus);
+            assert!(errors.iter().any(|e| matches!(
+                e,
+                ValidationError::MissingRedeemer { tag, index: 0, .. } if tag == "Reward"
+            )));
+            assert!(errors.iter().any(|e| matches!(
+                e,
+                ValidationError::ExtraRedeemer { tag, index: 1 } if tag == "Reward"
+            )));
+        }
+
+        /// Five accounts: in byte order the scripts are always last (3 and 4);
+        /// in ledger order they lead (0 and 1).
+        #[test]
+        fn reward_many_accounts_script_accounts_lead() {
+            let accounts = [
+                acct(0xe0, 0x01),
+                acct(0xe0, 0x02),
+                acct(0xe0, 0x03),
+                acct(0xf0, 0x40),
+                acct(0xf0, 0x30),
+            ];
+            let plutus = [h28(0x30), h28(0x40)];
+            let utxo = UtxoSet::new();
+            // Ledger: [script 0x30, script 0x40, key 1, key 2, key 3].
+            let ok = withdrawal_tx(&accounts, &[0, 1]);
+            {
+                let e = redeemer_errors(&ok, &utxo, &plutus);
+                assert!(e.is_empty(), "{e:?}");
+            }
+            let byte_order = withdrawal_tx(&accounts, &[3, 4]);
+            assert!(!redeemer_errors(&byte_order, &utxo, &plutus).is_empty());
+            // With only 0x40 Plutus, its ledger index is 1 (after script 0x30).
+            let only_40 = [h28(0x40)];
+            let ok = withdrawal_tx(&accounts, &[1]);
+            {
+                let e = redeemer_errors(&ok, &utxo, &only_40);
+                assert!(e.is_empty(), "{e:?}");
+            }
+            let wrong = withdrawal_tx(&accounts, &[0]);
+            assert!(!redeemer_errors(&wrong, &utxo, &only_40).is_empty());
+        }
+
+        /// Network id is the FIRST component of `AccountAddress`. A mainnet key
+        /// account sorts AFTER a testnet script account, and a testnet key
+        /// account sorts BEFORE a mainnet script account.
+        #[test]
+        fn reward_network_id_precedes_credential_type() {
+            let utxo = UtxoSet::new();
+            // testnet script (0xf0) < mainnet key (0xe1): script first.
+            let a = [acct(0xe1, 0x11), acct(0xf0, 0x99)];
+            let ok = withdrawal_tx(&a, &[0]);
+            {
+                let e = redeemer_errors(&ok, &utxo, &[h28(0x99)]);
+                assert!(e.is_empty(), "{e:?}");
+            }
+            // testnet key (0xe0) < mainnet script (0xf1): key first, so the
+            // script is index 1 (this one coincides with byte order).
+            let b = [acct(0xe0, 0x11), acct(0xf1, 0x99)];
+            let ok = withdrawal_tx(&b, &[1]);
+            {
+                let e = redeemer_errors(&ok, &utxo, &[h28(0x99)]);
+                assert!(e.is_empty(), "{e:?}");
+            }
+            let wrong = withdrawal_tx(&b, &[0]);
+            assert!(!redeemer_errors(&wrong, &utxo, &[h28(0x99)]).is_empty());
+        }
+
+        fn voter_tx(voters: &[Voter], redeemer_indices: &[u32]) -> Transaction {
+            let mut tx = make_plutus_tx(200_000, vec![input(0xC0)]);
+            let proc = VotingProcedure {
+                vote: Vote::Yes,
+                anchor: None,
+            };
+            let action = GovActionId {
+                transaction_id: Hash32::ZERO,
+                action_index: 0,
+            };
+            let mut vp: BTreeMap<Voter, BTreeMap<GovActionId, VotingProcedure>> = BTreeMap::new();
+            for v in voters {
+                vp.entry(v.clone())
+                    .or_default()
+                    .insert(action.clone(), proc.clone());
+            }
+            tx.body.voting_procedures = vp;
+            tx.witness_set.redeemers = redeemer_indices
+                .iter()
+                .map(|i| rdm(RedeemerTag::Vote, *i))
+                .collect();
+            tx
+        }
+
+        fn key(b: u8) -> Credential {
+            Credential::VerificationKey(h28(b))
+        }
+        fn script(b: u8) -> Credential {
+            Credential::Script(h28(b))
+        }
+
+        /// The preprod shape: DRep key `0c`, DRep scripts `ae` and `d1`.
+        /// Ledger order: `ae`, `d1`, `0c`. Derived order: `0c`, `ae`, `d1`.
+        #[test]
+        fn vote_drep_scripts_precede_drep_key() {
+            let voters = [
+                Voter::DRep(key(0x0c)),
+                Voter::DRep(script(0xae)),
+                Voter::DRep(script(0xd1)),
+            ];
+            let utxo = UtxoSet::new();
+            // Only `d1` is Plutus: ledger index 1.
+            let plutus = [h28(0xd1)];
+            {
+                let e = redeemer_errors(&voter_tx(&voters, &[1]), &utxo, &plutus);
+                assert!(e.is_empty(), "{e:?}");
+            }
+            // The derived-order index (2) is wrong.
+            let errors = redeemer_errors(&voter_tx(&voters, &[2]), &utxo, &plutus);
+            assert!(errors.iter().any(|e| matches!(
+                e,
+                ValidationError::MissingRedeemer { tag, index: 1, .. } if tag == "Vote"
+            )));
+            assert!(errors.iter().any(|e| matches!(
+                e,
+                ValidationError::ExtraRedeemer { tag, index: 2 } if tag == "Vote"
+            )));
+        }
+
+        /// Committee, DRep and SPO voters mixing key and script credentials.
+        #[test]
+        fn vote_committee_drep_spo_mixed_credentials() {
+            let voters = [
+                Voter::StakePool(Hash32::from_bytes([0x07; 32])),
+                Voter::DRep(key(0x01)),
+                Voter::DRep(script(0x02)),
+                Voter::ConstitutionalCommittee(key(0x03)),
+                Voter::ConstitutionalCommittee(script(0x04)),
+                Voter::DRep(script(0x05)),
+            ];
+            // Ledger order:
+            //  0 CC script 04 | 1 CC key 03 | 2 DRep script 02 | 3 DRep script 05
+            //  4 DRep key 01  | 5 SPO
+            // Derived order would be 0 CC key | 1 CC script | 2 DRep key |
+            // 3 DRep script 02 | 4 DRep script 05 | 5 SPO.
+            let plutus = [h28(0x02), h28(0x04), h28(0x05)];
+            let utxo = UtxoSet::new();
+            {
+                let e = redeemer_errors(&voter_tx(&voters, &[0, 2, 3]), &utxo, &plutus);
+                assert!(e.is_empty(), "{e:?}");
+            }
+            let derived = redeemer_errors(&voter_tx(&voters, &[1, 3, 4]), &utxo, &plutus);
+            assert!(
+                !derived.is_empty(),
+                "derived-order indices must be rejected"
+            );
+        }
+
+        /// Mint indexes `Set PolicyID` in byte order of the policy hash.
+        #[test]
+        fn mint_index_is_sorted_policy_position() {
+            let mut tx = make_plutus_tx(200_000, vec![input(0xC0)]);
+            let plutus_script = vec![0x01u8, 0x02, 0x03];
+            let plutus_policy = dugite_primitives::hash::blake2b_224_tagged(2, &plutus_script);
+            tx.witness_set.plutus_v2_scripts = vec![plutus_script];
+            let mut policies = vec![h28(0x00), h28(0xff), plutus_policy];
+            for p in &policies {
+                tx.body
+                    .mint
+                    .insert(*p, BTreeMap::from([(AssetName(b"t".to_vec()), 1i64)]));
+            }
+            policies.sort();
+            let expected = policies.iter().position(|p| *p == plutus_policy).unwrap() as u32;
+            let utxo = UtxoSet::new();
+            let versions: HashMap<Hash28, u8> = HashMap::from([(plutus_policy, 2u8)]);
+
+            tx.witness_set.redeemers = vec![rdm(RedeemerTag::Mint, expected)];
+            let mut errors = Vec::new();
+            check_script_redeemers(&tx, &utxo, &versions, &mut errors);
+            check_extra_redeemers(&tx, &utxo, &versions, &mut errors);
+            assert!(errors.is_empty(), "{errors:?}");
+
+            tx.witness_set.redeemers = vec![rdm(RedeemerTag::Mint, (expected + 1) % 3)];
+            let mut errors = Vec::new();
+            check_script_redeemers(&tx, &utxo, &versions, &mut errors);
+            assert!(!errors.is_empty());
+        }
+
+        /// Spend indexes `Set TxIn` sorted by (TxId, TxIx), not wire order.
+        #[test]
+        fn spend_index_is_sorted_txin_position() {
+            use dugite_primitives::address::{Address, EnterpriseAddress};
+            use dugite_primitives::network::NetworkId;
+            use dugite_primitives::transaction::{OutputDatum, TransactionOutput};
+            use dugite_primitives::value::Value;
+
+            let script_hash = h28(0x77);
+            let mut utxo = UtxoSet::new();
+            let script_in = input(0xF9); // sorts after 0x10
+            let key_in = input(0x10);
+            utxo.insert(
+                script_in.clone(),
+                TransactionOutput {
+                    address: Address::Enterprise(EnterpriseAddress {
+                        network: NetworkId::Mainnet,
+                        payment: Credential::Script(script_hash),
+                    }),
+                    value: Value::lovelace(5_000_000),
+                    datum: OutputDatum::None,
+                    script_ref: None,
+                    is_legacy: false,
+                    raw_cbor: None,
+                },
+            );
+            let mut tx = make_plutus_tx(200_000, vec![input(0xC0)]);
+            // Wire order puts the script input FIRST; sorted order puts it second.
+            tx.body.inputs = vec![script_in, key_in];
+            tx.witness_set.redeemers = vec![rdm(RedeemerTag::Spend, 1)];
+            {
+                let e = redeemer_errors(&tx, &utxo, &[script_hash]);
+                assert!(e.is_empty(), "{e:?}");
+            }
+            tx.witness_set.redeemers = vec![rdm(RedeemerTag::Spend, 0)];
+            assert!(!redeemer_errors(&tx, &utxo, &[script_hash]).is_empty());
+        }
+
+        /// `redeemer_script_version_map` is keyed by (tag, index) and feeds the
+        /// PV11 V3 checks; its Reward and Vote keys are ledger positions too.
+        #[test]
+        fn version_map_keys_reward_and_vote_in_ledger_order() {
+            use crate::validation::collateral::redeemer_script_version_map;
+
+            let utxo = UtxoSet::new();
+            let versions: HashMap<Hash28, u8> = HashMap::from([(h28(0x99), 2u8), (h28(0xd1), 3u8)]);
+
+            let tx = withdrawal_tx(&[acct(0xe0, 0x11), acct(0xf0, 0x99)], &[0]);
+            let map = redeemer_script_version_map(&tx, &utxo, &versions);
+            assert_eq!(map.get(&(3u8, 0u32)), Some(&2u8));
+            assert!(!map.contains_key(&(3u8, 1u32)));
+
+            let voters = [
+                Voter::DRep(key(0x0c)),
+                Voter::DRep(script(0xae)),
+                Voter::DRep(script(0xd1)),
+            ];
+            let tx = voter_tx(&voters, &[1]);
+            let map = redeemer_script_version_map(&tx, &utxo, &versions);
+            assert_eq!(map.get(&(4u8, 1u32)), Some(&3u8));
+            assert!(!map.contains_key(&(4u8, 2u32)));
+        }
     }
 }

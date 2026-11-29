@@ -909,16 +909,19 @@ pub fn datums_to_plutus(
 /// the OPPOSITE of the ledger `RewardAccount` Ord
 /// (`(Network, Credential Script<Key, hash)`). Every Plutus `txInfoWdrl`
 /// map and the `Rewarding` `redeemerPointerInverse` index space follow the
-/// ledger order, so we re-sort here by the stake credential's
-/// [`PrimCred::cmp_ledger`] (Script < Key, then 28-byte hash). All reward
-/// accounts in a single tx share one network, so the `Network` component of
-/// the ledger `RewardAccount` Ord is constant and need not enter the key.
+/// ledger order. The ordering itself is the shared
+/// `dugite_primitives::redeemer_order::cmp_reward_account_ledger` (network,
+/// then Script < Key, then 28-byte hash), the same one Phase 1 uses to index
+/// `Reward` redeemers.
 pub fn ledger_ordered_withdrawals(
     wdrl: &BTreeMap<Vec<u8>, dugite_primitives::value::Lovelace>,
 ) -> Result<Vec<(PrimCred, dugite_primitives::value::Lovelace)>, PhaseTwoError> {
     let mut out: Vec<(PrimCred, dugite_primitives::value::Lovelace)> =
         Vec::with_capacity(wdrl.len());
-    for (reward_account, amount) in wdrl {
+    for reward_account in
+        dugite_primitives::redeemer_order::ledger_ordered_withdrawal_accounts(wdrl)
+    {
+        let amount = &wdrl[reward_account];
         let addr = PrimAddress::from_bytes(reward_account).map_err(|e| {
             PhaseTwoError::Internal(format!("ledger_ordered_withdrawals: reward_account: {e}"))
         })?;
@@ -932,7 +935,6 @@ pub fn ledger_ordered_withdrawals(
         };
         out.push((stake, *amount));
     }
-    out.sort_by(|a, b| a.0.cmp_ledger(&b.0));
     Ok(out)
 }
 

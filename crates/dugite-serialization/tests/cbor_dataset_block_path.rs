@@ -13,7 +13,8 @@
 //!
 //! A future corpus bump must be checked against these deltas and must not push the decoders
 //! the wrong way (these tests only drive `block`, `transaction`, `babbage_transaction_output`,
-//! `data` and `network_id`; the header is covered by `recd_definite_only.rs`).  This
+//! `data` and `network_id`; the header is covered by `recd_indefinite_forms.rs` and
+//! `recd_model_differential.rs`).  This
 //! test drives the samples through the REAL dugite entry points the node uses
 //! (`decode_block`, `decode_block_minimal`, `decode_transaction`, `decode_transaction_output`)
 //! and requires the same verdict.
@@ -163,11 +164,7 @@ fn run(rule: &str, known_over_acceptance: &[&str], decode: &dyn Fn(&[u8]) -> Res
 
 /// Block samples Haskell rejects that `decode_block` still accepts (block-segment consistency).
 const BLOCK_OVER_ACCEPTED: &[&str] = &[
-    "invalid-zap-0/00462-d77730577a5b3986.input.cbor",
-    "invalid-zap-0/00547-070cfd6e9914672a.input.cbor",
     "invalid-zap-1/00061-de40d7fcb83a7099.input.cbor",
-    "invalid-zap-3/00515-7b5fc28dda362af9.input.cbor",
-    "invalid-zap-3/00581-db003ce8b95596e3.input.cbor",
     "manual-invalid/auxiliary-data-key-past-transaction-index.input.cbor",
     "manual-invalid/auxiliary-data-key-twice.input.cbor",
     "manual-invalid/invalid-transactions-repeated.input.cbor",
@@ -175,11 +172,14 @@ const BLOCK_OVER_ACCEPTED: &[&str] = &[
 ];
 
 /// Additional samples only `decode_block_minimal` accepts: it skips the witness sets.
+///
+/// The redeemers entry of a witness set is NOT skipped any more: it is the one place a witness
+/// set holds a `RecD` record (`ExUnits`), whose `9f ff` form a structural skip measures wrongly,
+/// so minimal mode reads it with the typed redeemer decoder. That is why
+/// `invalid-zap-0/00035-80e995ebe3d97a54` (a redeemer defect) left this list.
 const BLOCK_MINIMAL_ONLY: &[&str] = &[
-    "invalid-zap-0/00035-80e995ebe3d97a54.input.cbor",
     "invalid-zap-1/00438-0cff8e86c00c0724.input.cbor",
     "invalid-zap-1/00479-63e09d3ea2c6f651.input.cbor",
-    "invalid-zap-2/00110-fd03bb2f9d4ea0fe.input.cbor",
 ];
 
 fn minimal_over_accepted() -> Vec<&'static str> {
@@ -262,15 +262,11 @@ fn dataset_valid_blocks_pass_body_extraction() {
 
 #[test]
 fn dataset_transaction_decode_transaction() {
-    run(
-        "transaction",
-        &["manual-invalid/auto-array-3-a-value-matching-none-of-60.input.cbor"],
-        &|b| {
-            decode_transaction(6, b)
-                .map(|_| ())
-                .map_err(|e| e.to_string())
-        },
-    );
+    run("transaction", &[], &|b| {
+        decode_transaction(6, b)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    });
 }
 
 fn addr_bytes_item() -> Vec<u8> {

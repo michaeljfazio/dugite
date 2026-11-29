@@ -83,6 +83,11 @@ jobs:
       - name: Guard — fuzz targets still compile
         run: cargo check --manifest-path fuzz/Cargo.toml --all-targets
 
+      # `just fuzz-check` (part of `just check`) also runs fmt on the fuzz crate,
+      # which the workspace `cargo fmt --all` does not reach.
+      - name: Guard — fuzz targets are formatted
+        run: cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check
+
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
 

@@ -48,8 +48,110 @@ fn read_head(buf: &[u8]) -> Option<(u8, Option<u64>, usize)> {
 /// with `decodeRecordNamed "Block"` (`decodeListLenOrIndef`) and hashes the ORIGINAL bytes of
 /// each segment (`withSlice` / `hashAlonzoSegWits`), so an indefinite block array is hashed
 /// over exactly the same component slices.
+///
+/// # Where a structural walk is not exact
+///
+/// The component spans are measured by a structural walk (cheap, and it needs no era). A
+/// structural walk is exact EXCEPT where a value contains a `RecD` record in its indefinite
+/// form: below decoder version 12 that is `9f ff <fields>`, an empty array followed by
+/// sibling fields (see `Reader::read_recd_header`), so the walk ends the record, and then the
+/// enclosing component, early. Such a record is by construction an empty indefinite array, so
+/// a walk that met none (`skip_cbor_value_flagged`) is exact; a walk that did is discarded and
+/// the components are measured by the typed era decoder instead
+/// ([`typed_block_components`]), which is what Haskell's `withSlice` spans correspond to.
 fn locate_block_components(raw_cbor: &[u8]) -> Option<(usize, Vec<(usize, usize)>)> {
-    use crate::haskell_snapshot::cbor_utils::skip_cbor_value;
+    let mut ambiguous = false;
+    let structural = locate_block_components_structural(raw_cbor, &mut ambiguous);
+    if ambiguous {
+        // The structural answer cannot be trusted, in either direction (it may have
+        // truncated a component, or failed on the stray sibling fields): only the typed
+        // decoder's answer stands. There is no fallback to spans known to be wrong.
+        return typed_block_components(raw_cbor);
+    }
+    structural
+}
+
+/// The typed measure of a Shelley-or-later block's body components: the era decoder's own
+/// positions, so a `RecD` in its `9f ff` form is measured exactly as Haskell consumes it.
+fn typed_block_components(raw_cbor: &[u8]) -> Option<(usize, Vec<(usize, usize)>)> {
+    use crate::decode::block::{decode_block_envelope, EraTag};
+    use crate::decode::reader::Reader;
+    use crate::decode::{era_alonzo, era_babbage, era_conway, era_shelley};
+    use dugite_primitives::era::Era;
+
+    let mut r = Reader::new(raw_cbor);
+    let (era_tag, inner) = decode_block_envelope(&mut r).ok()?;
+    let inner_off = raw_cbor.len().checked_sub(inner.len())?;
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let sh = era_shelley::DecodeMode::Minimal;
+    let az = era_alonzo::DecodeMode::Minimal;
+    match era_tag {
+        EraTag::Shelley => {
+            era_shelley::decode_shelley_block_spans(inner, sh, Some(&mut spans)).ok()?;
+        }
+        EraTag::Allegra => {
+            era_alonzo::decode_alonzo_family_block_spans(
+                inner,
+                Era::Allegra,
+                false,
+                az,
+                Some(&mut spans),
+            )
+            .ok()?;
+        }
+        EraTag::Mary => {
+            era_alonzo::decode_alonzo_family_block_spans(
+                inner,
+                Era::Mary,
+                false,
+                az,
+                Some(&mut spans),
+            )
+            .ok()?;
+        }
+        EraTag::Alonzo => {
+            era_alonzo::decode_alonzo_family_block_spans(
+                inner,
+                Era::Alonzo,
+                true,
+                az,
+                Some(&mut spans),
+            )
+            .ok()?;
+        }
+        EraTag::Babbage => {
+            era_babbage::decode_babbage_block_spans(inner, az, Some(&mut spans)).ok()?;
+        }
+        EraTag::Conway => {
+            era_conway::decode_conway_block_spans(inner, sh, Era::Conway, Some(&mut spans)).ok()?;
+        }
+        EraTag::Dijkstra => {
+            era_conway::decode_conway_block_spans(inner, sh, Era::Dijkstra, Some(&mut spans))
+                .ok()?;
+        }
+        EraTag::ByronMain | EraTag::ByronEbb | EraTag::Unknown(_) => return None,
+    }
+    let body_start = spans.first()?.0 + inner_off;
+    Some((
+        body_start,
+        spans
+            .into_iter()
+            .map(|(a, b)| (a + inner_off, b + inner_off))
+            .collect(),
+    ))
+}
+
+fn locate_block_components_structural(
+    raw_cbor: &[u8],
+    ambiguous: &mut bool,
+) -> Option<(usize, Vec<(usize, usize)>)> {
+    use crate::haskell_snapshot::cbor_utils::skip_cbor_value_flagged;
+    let mut skip_cbor_value = |buf: &[u8]| -> Result<usize, crate::error::SerializationError> {
+        let (n, empty_indefinite) = skip_cbor_value_flagged(buf);
+        // set before the fallible step: a failing walk has still met the `9f ff`
+        *ambiguous |= empty_indefinite;
+        n
+    };
 
     // Outer array: [era_tag, inner_block] -- the HFC envelope is a DEFINITE array(2).
     let (major, len, mut off) = read_head(raw_cbor)?;
@@ -104,6 +206,77 @@ fn locate_block_components(raw_cbor: &[u8]) -> Option<(usize, Vec<(usize, usize)
         }
     }
     Some((body_start, spans))
+}
+
+/// The `(start, end)` offsets of the header within a raw `[era, [header, ..]]` block: the exact
+/// original header bytes, as ChainSync serves them and the immutable index records them.
+///
+/// A structural walk is exact unless the header contains an empty indefinite array, which a
+/// break-first `RecD` (the Praos header and header body: `9f ff <fields>`) always is; then the
+/// typed era decoder says where the header ends. Returns `None` for input that is not a block.
+pub fn block_header_span(raw_cbor: &[u8]) -> Option<(usize, usize)> {
+    use crate::haskell_snapshot::cbor_utils::skip_cbor_value_flagged;
+    let (major, len, mut off) = read_head(raw_cbor)?;
+    if major != 4 || len != Some(2) {
+        return None;
+    }
+    let (era_major, _, _) = read_head(raw_cbor.get(off..)?)?;
+    if era_major != 0 {
+        return None;
+    }
+    let (n, _) = skip_cbor_value_flagged(raw_cbor.get(off..)?);
+    off += n.ok()?;
+    let (inner_major, _, hdr_bytes) = read_head(raw_cbor.get(off..)?)?;
+    if inner_major != 4 {
+        return None;
+    }
+    off += hdr_bytes;
+    let (walked, ambiguous) = skip_cbor_value_flagged(raw_cbor.get(off..)?);
+    if !ambiguous {
+        return walked.ok().map(|n| (off, off + n));
+    }
+    typed_block_header_span(raw_cbor)
+}
+
+/// The typed measure of a Shelley-or-later block's header.
+fn typed_block_header_span(raw_cbor: &[u8]) -> Option<(usize, usize)> {
+    use crate::decode::block::{decode_block_envelope, EraTag};
+    use crate::decode::raw::KeepRaw;
+    use crate::decode::reader::Reader;
+    use crate::decode::{era_alonzo, era_babbage, era_conway, era_shelley};
+    use dugite_primitives::era::Era;
+
+    let mut r = Reader::new(raw_cbor);
+    let (era_tag, inner) = decode_block_envelope(&mut r).ok()?;
+    let inner_off = raw_cbor.len().checked_sub(inner.len())?;
+    let era = match era_tag {
+        EraTag::Shelley => Era::Shelley,
+        EraTag::Allegra => Era::Allegra,
+        EraTag::Mary => Era::Mary,
+        EraTag::Alonzo => Era::Alonzo,
+        EraTag::Babbage => Era::Babbage,
+        EraTag::Conway => Era::Conway,
+        EraTag::Dijkstra => Era::Dijkstra,
+        EraTag::ByronMain | EraTag::ByronEbb | EraTag::Unknown(_) => return None,
+    };
+    let mut r = Reader::for_era(inner, era);
+    r.read_array_header().ok()?;
+    let start = r.position();
+    match era {
+        Era::Shelley => {
+            KeepRaw::parse_with(&mut r, era_shelley::decode_shelley_header_inner).ok()?;
+        }
+        Era::Allegra | Era::Mary | Era::Alonzo => {
+            KeepRaw::parse_with(&mut r, era_alonzo::decode_alonzo_header_inner).ok()?;
+        }
+        Era::Babbage => {
+            KeepRaw::parse_with(&mut r, era_babbage::decode_babbage_header_inner).ok()?;
+        }
+        _ => {
+            KeepRaw::parse_with(&mut r, |r| era_conway::decode_conway_header_inner(r, era)).ok()?;
+        }
+    }
+    Some((inner_off + start, inner_off + r.position()))
 }
 
 /// Compute the actual block body size from raw block CBOR bytes.
@@ -272,6 +445,19 @@ mod tests {
     fn compute_body_size_truncated_inner_is_none() {
         // [array(2), uint(2)=Shelley, array(info=24)] without follow-on length.
         assert_eq!(compute_block_body_size_from_cbor(&[0x82, 0x02, 0x98]), None);
+    }
+
+    /// A structural walk that met `9f ff` is not trusted: when the typed decoder cannot measure
+    /// the block either, there is no answer, not the (possibly truncated) structural one.
+    #[test]
+    fn components_fail_instead_of_falling_back_to_ambiguous_spans() {
+        // [Shelley, [header=7, bodies=9f ff, witnesses=[], aux={}]]: structurally complete
+        let cbor = [0x82, 0x02, 0x84, 0x07, 0x9f, 0xff, 0x80, 0xa0];
+        assert!(extract_block_body_components(&cbor).is_none());
+        assert!(compute_block_body_size_from_cbor(&cbor).is_none());
+        // the same shape without the empty indefinite array still measures
+        let plain = [0x82, 0x02, 0x84, 0x07, 0x80, 0x80, 0xa0];
+        assert_eq!(extract_block_body_components(&plain).unwrap().len(), 3);
     }
 
     // ── extract_block_body_cbor ───────────────────────────────────────────────

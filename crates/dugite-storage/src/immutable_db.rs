@@ -173,122 +173,18 @@ impl SecondaryEntry {
 /// Byron blocks (era 0) use the same outer structure but with a different
 /// inner layout; we still extract the first element of the inner structure.
 ///
-/// This function performs minimal CBOR parsing — it only needs to skip the
-/// outer array tag, the era_id integer, the inner array tag, and then read
-/// the header element length. Returns `(header_offset, header_size)` or
-/// `(0, 0)` if parsing fails.
+/// Returns `(header_offset, header_size)` or `(0, 0)` if the header cannot be measured.
 fn extract_header_bounds(cbor: &[u8]) -> (u16, u16) {
-    // Helper: decode a CBOR initial byte and return (major_type, argument, bytes_consumed).
-    // For indefinite-length items (additional info 31), argument is 0.
-    fn decode_cbor_head(data: &[u8]) -> Option<(u8, u64, usize)> {
-        if data.is_empty() {
-            return None;
-        }
-        let major = data[0] >> 5;
-        let additional = data[0] & 0x1f;
-        match additional {
-            0..=23 => Some((major, additional as u64, 1)),
-            24 => {
-                if data.len() < 2 {
-                    return None;
-                }
-                Some((major, data[1] as u64, 2))
-            }
-            25 => {
-                if data.len() < 3 {
-                    return None;
-                }
-                let val = u16::from_be_bytes([data[1], data[2]]);
-                Some((major, val as u64, 3))
-            }
-            26 => {
-                if data.len() < 5 {
-                    return None;
-                }
-                let val = u32::from_be_bytes([data[1], data[2], data[3], data[4]]);
-                Some((major, val as u64, 5))
-            }
-            27 => {
-                if data.len() < 9 {
-                    return None;
-                }
-                let val = u64::from_be_bytes([
-                    data[1], data[2], data[3], data[4], data[5], data[6], data[7], data[8],
-                ]);
-                Some((major, val, 9))
-            }
-            31 => Some((major, 0, 1)), // indefinite length
-            _ => None,
-        }
-    }
-
-    // Helper: skip one complete CBOR data item, returning bytes consumed.
-    fn skip_cbor_item(data: &[u8]) -> Option<usize> {
-        let (major, arg, head_len) = decode_cbor_head(data)?;
-        match major {
-            // 0: unsigned int, 1: negative int — head only
-            0 | 1 => Some(head_len),
-            // 2: byte string, 3: text string — head + arg bytes
-            2 | 3 => Some(head_len + arg as usize),
-            // 4: array — head + skip `arg` items
-            4 => {
-                let mut pos = head_len;
-                for _ in 0..arg {
-                    pos += skip_cbor_item(&data[pos..])?;
-                }
-                Some(pos)
-            }
-            // 5: map — head + skip 2*arg items (key+value pairs)
-            5 => {
-                let mut pos = head_len;
-                for _ in 0..arg * 2 {
-                    pos += skip_cbor_item(&data[pos..])?;
-                }
-                Some(pos)
-            }
-            // 6: tag — head + one nested item
-            6 => {
-                let nested = skip_cbor_item(&data[head_len..])?;
-                Some(head_len + nested)
-            }
-            // 7: simple/float — head only
-            7 => Some(head_len),
-            _ => None,
-        }
-    }
-
-    let result = (|| -> Option<(u16, u16)> {
-        let mut pos = 0;
-
-        // Outer: array(2) [era_id, block_body]
-        let (major, _len, head_len) = decode_cbor_head(&cbor[pos..])?;
-        if major != 4 {
-            return None;
-        }
-        pos += head_len;
-
-        // Skip era_id (unsigned integer)
-        let era_skip = skip_cbor_item(&cbor[pos..])?;
-        pos += era_skip;
-
-        // Inner: array(N) [header, ...]
-        let (major, _len, head_len) = decode_cbor_head(&cbor[pos..])?;
-        if major != 4 {
-            return None;
-        }
-        pos += head_len;
-
-        // `pos` now points to the start of the header element.
-        let header_start = pos;
-        let header_skip = skip_cbor_item(&cbor[pos..])?;
-
-        // Clamp to u16 range (headers should never exceed 64 KiB)
-        let offset = u16::try_from(header_start).ok()?;
-        let size = u16::try_from(header_skip).ok()?;
-        Some((offset, size))
-    })();
-
-    result.unwrap_or((0, 0))
+    // The header is measured by `block_header_span`, not by a structural walk: a break-first
+    // `RecD` (`9f ff <fields>`, the Praos header body in that form) ends a structural walk
+    // early, which would record a truncated header size in the index.
+    dugite_serialization::block_header_span(cbor)
+        .and_then(|(start, end)| {
+            let offset = u16::try_from(start).ok()?;
+            let size = u16::try_from(end.checked_sub(start)?).ok()?;
+            Some((offset, size))
+        })
+        .unwrap_or((0, 0))
 }
 
 /// Storage backed by Cardano immutable chunk files.
@@ -4855,6 +4751,60 @@ mod tests {
         // consecutive offsets grows geometrically.
         for win in offsets.windows(2) {
             assert!(win[1] > win[0]);
+        }
+    }
+
+    /// The header bounds recorded in the secondary index are those of the whole header, also when
+    /// the header or its body is a break-first `RecD` (`9f ff <fields>`), which ends a structural
+    /// walk at the `9f ff`.
+    #[test]
+    fn header_bounds_cover_the_whole_header_in_every_indefinite_form() {
+        fn unhex(s: &str) -> Vec<u8> {
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                .collect()
+        }
+        for name in ["shelley", "mary", "alonzo", "babbage", "conway"] {
+            let path = format!(
+                "{}/../dugite-serialization/tests/test_vectors/{name}.hex",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            let full = unhex(std::fs::read_to_string(path).unwrap().trim());
+            let (hs, he) = dugite_serialization::block_header_span(&full).unwrap();
+            let header = &full[hs..he];
+            assert_eq!(header[0], 0x82);
+            let body_len =
+                dugite_serialization::haskell_snapshot::cbor_utils::skip_cbor_value(&header[1..])
+                    .unwrap();
+            let body = &header[1..1 + body_len];
+            let sig = &header[1 + body_len..];
+            let tpraos = body[0] == 0x8f;
+            let fields = &body[1..];
+            let (open, close): (&[u8], &[u8]) = if tpraos {
+                (&[0x9f], &[0xff])
+            } else {
+                (&[0x9f, 0xff], &[])
+            };
+            let indef_body = if tpraos {
+                [&[0x9f][..], fields, &[0xff]].concat()
+            } else {
+                [&[0x9f, 0xff][..], fields].concat()
+            };
+            let headers = [
+                header.to_vec(),
+                [&[0x82][..], &indef_body, sig].concat(),
+                [open, body, sig, close].concat(),
+                [open, &indef_body, sig, close].concat(),
+            ];
+            for (i, h) in headers.iter().enumerate() {
+                let block = [&full[..hs], h, &full[he..]].concat();
+                assert_eq!(
+                    extract_header_bounds(&block),
+                    (hs as u16, h.len() as u16),
+                    "{name}/{i}"
+                );
+            }
         }
     }
 }

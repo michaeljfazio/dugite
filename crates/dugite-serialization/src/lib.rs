@@ -14,7 +14,8 @@ pub use error::*;
 // Public block / transaction decode API — routes through the in-house
 // multi-era decoder under `decode/`.
 pub use decode::cbor_helpers::{
-    compute_block_body_size_from_cbor, extract_block_body_cbor, extract_block_body_components,
+    block_header_span, compute_block_body_size_from_cbor, extract_block_body_cbor,
+    extract_block_body_components,
 };
 pub use decode::{
     decode_block, decode_block_minimal, decode_block_minimal_with_byron_epoch_length,

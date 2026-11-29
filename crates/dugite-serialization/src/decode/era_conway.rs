@@ -120,8 +120,10 @@ pub fn decode_conway_block_header(
     inner_cbor: &[u8],
     era: Era,
 ) -> Result<BlockHeader, SerializationError> {
-    let mut r = Reader::new(inner_cbor);
+    let mut r = Reader::for_era(inner_cbor, era);
     let raw = KeepRaw::parse_with(&mut r, |r| decode_conway_header_inner(r, era))?;
+    // `decodeFullAnnotator`: a byte after the header is a decode failure (leftover).
+    r.expect_end("block header")?;
     let header_hash = blake2b_256(raw.raw);
     let mut h = raw.value;
     h.header_hash = header_hash;
@@ -151,7 +153,7 @@ pub fn decode_conway_block_header(
 /// under `Era::Dijkstra` — a documented, fail-closed gap (Dijkstra is
 /// unreleased) tracked separately from this decoder's unknown-key fix.
 pub fn ppu_from_cbor(cbor: &[u8], era: Era) -> Result<ProtocolParamUpdate, SerializationError> {
-    let mut r = Reader::new(cbor);
+    let mut r = Reader::for_era(cbor, era);
     read_protocol_param_update(&mut r, era)
 }
 
@@ -164,7 +166,19 @@ fn decode_conway_block_mode(
     mode: DecodeMode,
     era: Era,
 ) -> Result<Block, SerializationError> {
-    let mut r = Reader::new(inner_cbor);
+    decode_conway_block_spans(inner_cbor, mode, era, None)
+}
+
+/// [`decode_conway_block_mode`], additionally recording the `(start, end)` offsets (into
+/// `inner_cbor`) of each body component into `spans`: the typed measure of the segments the
+/// block-body hash covers.
+pub(crate) fn decode_conway_block_spans(
+    inner_cbor: &[u8],
+    mode: DecodeMode,
+    era: Era,
+    mut spans: Option<&mut Vec<(usize, usize)>>,
+) -> Result<Block, SerializationError> {
+    let mut r = Reader::for_era(inner_cbor, era);
 
     // block = [header, tx_bodies, tx_witness_sets, auxiliary_data_set, invalid_txs]
     // 5 elements (Alonzo+).
@@ -187,18 +201,23 @@ fn decode_conway_block_mode(
     // -------------------------------------------------------------------------
     let mut raw_bodies: Vec<Vec<u8>> = Vec::new();
     let mut parsed_bodies: Vec<TransactionBody> = Vec::new();
+    let bodies_start = r.position();
     r.for_each_array_item(|r| {
         let body = KeepRaw::parse_with(r, |r| decode_conway_tx_body(r, era))?;
         raw_bodies.push(body.raw.to_vec());
         parsed_bodies.push(body.value);
         Ok(())
     })?;
+    if let Some(spans) = spans.as_mut() {
+        spans.push((bodies_start, r.position()));
+    }
 
     // -------------------------------------------------------------------------
     // 3. tx_witness_sets (definite OR indefinite)
     // -------------------------------------------------------------------------
     let mut raw_witnesses: Vec<Vec<u8>> = Vec::new();
     let mut parsed_witnesses: Vec<Option<TransactionWitnessSet>> = Vec::new();
+    let witnesses_start = r.position();
     r.for_each_array_item(|r| {
         if mode == DecodeMode::Full {
             let ws = KeepRaw::parse_with(r, |r| decode_conway_witness_set(r, era))?;
@@ -206,17 +225,26 @@ fn decode_conway_block_mode(
             parsed_witnesses.push(Some(ws.value));
         } else {
             let ws_start = r.position();
-            r.skip()?;
+            crate::decode::era_alonzo::skip_witness_set_with(r, |r| {
+                read_redeemers(r, era).map(drop)
+            })?;
             raw_witnesses.push(r.slice_from(ws_start).to_vec());
             parsed_witnesses.push(None);
         }
         Ok(())
     })?;
+    if let Some(spans) = spans.as_mut() {
+        spans.push((witnesses_start, r.position()));
+    }
 
     // -------------------------------------------------------------------------
     // 4. auxiliary_data_set
     // -------------------------------------------------------------------------
+    let aux_start = r.position();
     let aux_map = decode_aux_data_map(&mut r, era)?;
+    if let Some(spans) = spans.as_mut() {
+        spans.push((aux_start, r.position()));
+    }
 
     // -------------------------------------------------------------------------
     // 5. invalid_txs — list of tx indices that failed phase-1.
@@ -229,7 +257,11 @@ fn decode_conway_block_mode(
     // no-duplicate enforcement at any protocol version. Use lenient `read_set`
     // so duplicate indices (e.g. `[0, 0]`) decode the same as Haskell.
     // -------------------------------------------------------------------------
+    let invalid_start = r.position();
     let invalid_tx_indices: Vec<u64> = r.read_set(|r| r.read_uint())?;
+    if let Some(spans) = spans.as_mut() {
+        spans.push((invalid_start, r.position()));
+    }
     let invalid_set: std::collections::HashSet<usize> =
         invalid_tx_indices.into_iter().map(|i| i as usize).collect();
     r.close_record(block_indef)?;
@@ -313,23 +345,27 @@ pub(crate) fn decode_conway_header_inner(
     era: Era,
 ) -> Result<BlockHeader, SerializationError> {
     // header = [header_body, kes_signature]
-    // Praos `HeaderRaw` is `RecD HeaderRaw` (cardano-protocol `Praos/BlockHeader.hs`):
-    // definite only before decoder version 12.
-    r.read_definite_record_header("conway header", 2)?;
+    // Praos `HeaderRaw` is `RecD HeaderRaw` (cardano-protocol `Praos/BlockHeader.hs:229`) and
+    // NOT version-gated: `9f ff <header_body> <kes_signature>` is the indefinite form at every
+    // decoder version, and `9f <body> <sig> ff` is refused.
+    r.read_ungated_recd_header("conway header", 2)?;
 
     // Conway header_body = array(10).
     // Dijkstra may add an optional 11th element: prevNonce (bytes(32) or null).
     // We accept array(10) or array(11) to handle both.
     // Capture raw bytes (the KES-signed message) — includes the 11th element.
     let body_start = r.position();
-    // Haskell's Praos `HeaderBody` is `decodeRecordNamed "HeaderBody" (const 10)`:
-    // exactly 10 elements, definite or indefinite. Only Dijkstra carries the optional
-    // 11th `prevNonce` element.
+    // Haskell's Praos `HeaderBody` is `RecD HeaderBody` (`Praos/BlockHeader.hs:206`), also
+    // ungated: a definite array(10), or `9f ff` with the ten fields as siblings. Only
+    // Dijkstra carries the optional 11th `prevNonce` element.
     let body_arr = r.read_array_header()?;
-    // `HeaderBody` is `RecD HeaderBody` as well: definite only.
-    let body_len = match body_arr {
-        Some(10) => 10,
-        Some(11) if era == Era::Dijkstra => 11,
+    let (body_len, break_first) = match body_arr {
+        Some(10) => (10, false),
+        Some(11) if era == Era::Dijkstra => (11, false),
+        None => {
+            r.expect_recd_break("header_body")?;
+            (10, true)
+        }
         _ => {
             return Err(SerializationError::CborDecode(format!(
                 "header_body: expected array(10), got {body_arr:?}"
@@ -367,14 +403,25 @@ pub(crate) fn decode_conway_header_inner(
     //
     // We read the 11th element when present; both absent and CBOR-null map to
     // `None` in our `prev_nonce: Option<Hash32>` field.
-    let has_prev_nonce = body_len == 11;
+    //
+    // The `9f ff` form is the pinned Praos `HeaderBody` (ten fields, no `prevNonce`): it never
+    // takes the non-pinned 11th element, whatever follows the ten fields.
+    let has_prev_nonce = !break_first && body_len == 11;
     let prev_nonce: Option<Hash32> = if has_prev_nonce {
         read_optional_hash32_nullable(r)?
     } else {
         None
     };
 
-    let raw_header_body = r.slice_from(body_start).to_vec();
+    // The KES signature covers `serialize' (pvMajor ..) headerBody` (`SignableRepresentation
+    // (HeaderBody c)`, `Praos/BlockHeader.hs:117`): Haskell re-encodes the decoded body, so
+    // the wire bytes are the signed message only when they are the canonical encoding. The
+    // `9f ff` form is not, so it carries no wire bytes and verification re-encodes.
+    let raw_header_body = if break_first {
+        None
+    } else {
+        Some(r.slice_from(body_start).to_vec())
+    };
 
     // KES signature (second element of outer array)
     let kes_signature = r.read_bytes_owned()?;
@@ -406,7 +453,7 @@ pub(crate) fn decode_conway_header_inner(
         },
         nonce_vrf_proof: Vec::new(), // Praos has no separate nonce proof
         prev_nonce,
-        raw_header_body: Some(raw_header_body),
+        raw_header_body,
     })
 }
 
@@ -1061,12 +1108,8 @@ pub(crate) fn decode_account_balance_interval(
     use dugite_primitives::transaction::AccountBalanceInterval;
     use dugite_primitives::value::Lovelace;
 
-    let arr_len = r.read_array_header()?;
-    if !matches!(arr_len, Some(2)) {
-        return Err(SerializationError::CborDecode(format!(
-            "AccountBalanceInterval: expected array(2), got {arr_len:?}"
-        )));
-    }
+    // Haskell `decodeRecordNamed "AccountBalanceInterval" (const 2)` (`Dijkstra/Scripts.hs:652`).
+    let indef = r.read_record_header("AccountBalanceInterval", 2)?;
 
     // Helper: read an optional Coin — either null (skipped) or uint.
     let read_opt_coin = |r: &mut Reader<'_>| -> Result<Option<Lovelace>, SerializationError> {
@@ -1081,6 +1124,7 @@ pub(crate) fn decode_account_balance_interval(
 
     let lower = read_opt_coin(r)?;
     let upper = read_opt_coin(r)?;
+    r.close_record(indef)?;
 
     if lower.is_none() && upper.is_none() {
         // Mirror Haskell `Cardano.Ledger.Dijkstra.Scripts`:
@@ -1261,10 +1305,12 @@ pub(crate) fn read_value(r: &mut Reader<'_>) -> Result<Value, SerializationError
             // -> decodeValuePair`, but the pair is `RecD MaryValue` before decoder version 12,
             // and `RecD` demands the break right after the head (`Coders.hs`
             // `decodeCount (RecD cn) n = decodeRecordNamed "RecD" (const n) (pure (n, cn))`),
-            // so an indefinite pair fails in Conway. See `read_definite_record_header`.
-            r.read_definite_record_header("value array", 2)?;
+            // so below version 12 the indefinite pair is `9f ff <coin> <multiasset>`; from
+            // version 12 it is `9f <coin> <multiasset> ff`. See `Reader::read_recd_header`.
+            let indef = r.read_recd_header("value array", 2)?;
             let coin = Lovelace(r.read_uint()?);
             let multi_asset = read_multiasset_map_u64(r)?;
+            r.close_record(indef)?;
             if multi_asset.is_empty() {
                 Ok(Value::lovelace(coin.0))
             } else {
@@ -1502,13 +1548,17 @@ pub fn witness_native_script_original_bytes(
     witness_set_cbor: &[u8],
     era: Era,
 ) -> Option<Vec<Vec<u8>>> {
-    let mut r = Reader::new(witness_set_cbor);
+    let mut r = Reader::for_era(witness_set_cbor, era);
     let len = r.read_map_header().ok()?;
     let mut spans: Option<Vec<Vec<u8>>> = None;
     let mut read_one_entry = |r: &mut Reader<'_>| -> Result<(), SerializationError> {
         let key = r.read_uint()?;
         if key == 1 {
             spans = Some(read_native_script_spans(r, era)?);
+        } else if key == 5 {
+            // The redeemers hold the only `RecD` a witness set carries (`ExUnits`), which a
+            // structural skip measures wrongly in its `9f ff` form.
+            read_redeemers(r, era)?;
         } else {
             r.skip()?;
         }
@@ -1540,14 +1590,18 @@ pub fn witness_native_script_original_bytes(
 /// outputs, non-native reference scripts, missing script_ref, or malformed CBOR — in
 /// which case the ledger falls back to a re-encode. See issue #862.
 pub fn reference_native_script_original_bytes(output_cbor: &[u8], era: Era) -> Option<Vec<u8>> {
-    let mut r = Reader::new(output_cbor);
+    let mut r = Reader::for_era(output_cbor, era);
     // Only post-Alonzo map-form outputs carry a script_ref; a legacy array output
     // fails read_map_header and yields None.
     let len = r.read_map_header().ok()?;
     let mut found: Option<Vec<u8>> = None;
     let mut read_one_entry = |r: &mut Reader<'_>| -> Result<(), SerializationError> {
         let key = r.read_uint()?;
-        if key == 3 && found.is_none() {
+        if key == 1 {
+            // The value may be a `RecD` Mary pair, whose `9f ff` form a structural skip
+            // measures wrongly.
+            read_value(r)?;
+        } else if key == 3 && found.is_none() {
             // script_ref = #6.24(bytes .cbor [type, script])
             let inner = r.read_embedded_cbor_bytes()?.to_vec();
             let mut sr = Reader::new(&inner);
@@ -1916,7 +1970,7 @@ pub(crate) fn read_anchor(r: &mut Reader<'_>) -> Result<Anchor, SerializationErr
     // Conway CDDL: url = text (CBOR major type 3).
     // Some implementations may encode the URL as bytes (major type 2); handle both
     // to stay robust against non-canonical encodings.
-    r.read_definite_record_header("anchor", 2)?;
+    let indef = r.read_recd_header("anchor", 2)?;
     let ty = r.peek_major()?;
     let url = match ty {
         minicbor::data::Type::String => r.read_str()?.to_string(),
@@ -1929,6 +1983,7 @@ pub(crate) fn read_anchor(r: &mut Reader<'_>) -> Result<Anchor, SerializationErr
         }
     };
     let data_hash = read_hash32(r)?;
+    r.close_record(indef)?;
     Ok(Anchor { url, data_hash })
 }
 
@@ -1998,9 +2053,10 @@ pub(crate) fn read_voter(r: &mut Reader<'_>) -> Result<Voter, SerializationError
 
 pub(crate) fn read_gov_action_id(r: &mut Reader<'_>) -> Result<GovActionId, SerializationError> {
     // gov_action_id = [transaction_id, gov_action_index]
-    r.read_definite_record_header("gov_action_id", 2)?;
+    let indef = r.read_recd_header("gov_action_id", 2)?;
     let transaction_id = read_hash32(r)?;
     let action_index = r.read_uint()? as u32;
+    r.close_record(indef)?;
     Ok(GovActionId {
         transaction_id,
         action_index,
@@ -2020,9 +2076,10 @@ pub(crate) fn read_voting_procedure(
     r: &mut Reader<'_>,
 ) -> Result<VotingProcedure, SerializationError> {
     // voting_procedure = [vote, anchor / null]
-    r.read_definite_record_header("voting_procedure", 2)?;
+    let indef = r.read_recd_header("voting_procedure", 2)?;
     let vote = read_vote(r)?;
     let anchor = read_optional_anchor(r)?;
+    r.close_record(indef)?;
     Ok(VotingProcedure { vote, anchor })
 }
 
@@ -2043,11 +2100,12 @@ pub(crate) fn read_proposal_procedure(
     era: Era,
 ) -> Result<ProposalProcedure, SerializationError> {
     // proposal_procedure = [deposit, reward_account, gov_action, anchor]
-    r.read_definite_record_header("proposal_procedure", 4)?;
+    let indef = r.read_recd_header("proposal_procedure", 4)?;
     let deposit = read_lovelace(r)?;
     let return_addr = r.read_bytes_owned()?;
     let gov_action = read_gov_action(r, era)?;
     let anchor = read_anchor(r)?;
+    r.close_record(indef)?;
     Ok(ProposalProcedure {
         deposit,
         return_addr,
@@ -2196,9 +2254,10 @@ pub(crate) fn read_optional_hash28_gov(
 
 pub(crate) fn read_constitution(r: &mut Reader<'_>) -> Result<Constitution, SerializationError> {
     // constitution = [anchor, scripthash / null]
-    r.read_definite_record_header("constitution", 2)?;
+    let indef = r.read_recd_header("constitution", 2)?;
     let anchor = read_anchor(r)?;
     let script_hash = read_optional_hash28_gov(r)?;
+    r.close_record(indef)?;
     Ok(Constitution {
         anchor,
         script_hash,
@@ -2433,9 +2492,10 @@ pub(crate) fn read_cost_models(r: &mut Reader<'_>) -> Result<CostModels, Seriali
 
 pub(crate) fn read_ex_unit_prices(r: &mut Reader<'_>) -> Result<ExUnitPrices, SerializationError> {
     // ex_unit_prices = [mem_price, step_price] — both are rationals
-    r.read_definite_record_header("ex_unit_prices", 2)?;
+    let indef = r.read_recd_header("ex_unit_prices", 2)?;
     let mem = r.read_rational()?;
     let step = r.read_rational()?;
+    r.close_record(indef)?;
     Ok(ExUnitPrices {
         mem_price: Rational {
             numerator: mem.numerator,
@@ -2449,9 +2509,10 @@ pub(crate) fn read_ex_unit_prices(r: &mut Reader<'_>) -> Result<ExUnitPrices, Se
 }
 
 pub(crate) fn read_ex_units(r: &mut Reader<'_>) -> Result<ExUnits, SerializationError> {
-    r.read_definite_record_header("ex_units", 2)?;
+    let indef = r.read_recd_header("ex_units", 2)?;
     let mem = r.read_uint()?;
     let steps = r.read_uint()?;
+    r.close_record(indef)?;
     Ok(ExUnits { mem, steps })
 }
 
@@ -3043,7 +3104,7 @@ pub(crate) fn decode_conway_tx_standalone(
     cbor: &[u8],
     era: Era,
 ) -> Result<Transaction, SerializationError> {
-    let mut r = Reader::new(cbor);
+    let mut r = Reader::for_era(cbor, era);
 
     // tx = [body, witness_set, is_valid, aux_data]
     //
@@ -3135,22 +3196,18 @@ pub(crate) fn decode_conway_tx_standalone(
 pub(crate) fn decode_dijkstra_tx_standalone(
     cbor: &[u8],
 ) -> Result<Transaction, SerializationError> {
-    let mut r = Reader::new(cbor);
+    let mut r = Reader::for_era(cbor, Era::Dijkstra);
 
     // tx = [body, witness_set, aux_data]  -- CIP-0167: NO is_valid bool.
-    let arr_len = r.read_array_header()?;
-    match arr_len {
-        Some(3) => {}
-        Some(n) => {
-            return Err(SerializationError::CborDecode(format!(
-                "Dijkstra tx: expected array(3) per CIP-0167, got array({n})"
-            )));
-        }
-        None => {
-            return Err(SerializationError::CborDecode(
-                "Dijkstra tx: expected definite-length array".to_string(),
-            ));
-        }
+    //
+    // Haskell `decodeDijkstraTopTx` (`Dijkstra/Tx.hs:138`): `decodeRecordNamed "DijkstraTx" fst`
+    // with an optional `true` flag between the witnesses and the auxiliary data (`false` is a
+    // decode failure), so the record is 3 or 4 elements, definite or indefinite.
+    let tx_len = r.read_array_header()?;
+    if !matches!(tx_len, Some(3) | Some(4) | None) {
+        return Err(SerializationError::CborDecode(format!(
+            "Dijkstra tx: expected array(3) per CIP-0167, got {tx_len:?}"
+        )));
     }
 
     // 1. Body — capture raw bytes for hash computation.
@@ -3164,7 +3221,17 @@ pub(crate) fn decode_dijkstra_tx_standalone(
     let raw_witness_cbor = ws_raw.raw.to_vec();
     let witness_set = ws_raw.value;
 
-    // 3. Auxiliary data (null or a value). No is_valid bool in between.
+    // 3. The optional `true` flag, then auxiliary data (null or a value).
+    let flag_supplied = if r.peek_major()? == Type::Bool {
+        if !r.read_bool()? {
+            return Err(SerializationError::CborDecode(
+                "Dijkstra tx: value `false` not allowed for `isPhase2Valid`".into(),
+            ));
+        }
+        true
+    } else {
+        false
+    };
     let auxiliary_data = {
         let ty = r.peek_major()?;
         if ty == Type::Null {
@@ -3174,6 +3241,7 @@ pub(crate) fn decode_dijkstra_tx_standalone(
             Some(decode_auxiliary_data(&mut r, Era::Dijkstra)?)
         }
     };
+    r.close_sum_record(tx_len, if flag_supplied { 4 } else { 3 })?;
 
     Ok(Transaction {
         hash: tx_hash,
@@ -3204,7 +3272,7 @@ pub(crate) fn decode_conway_tx_output_standalone(
     cbor: &[u8],
     era: Era,
 ) -> Result<TransactionOutput, SerializationError> {
-    let mut r = Reader::new(cbor);
+    let mut r = Reader::for_era(cbor, era);
     let raw = KeepRaw::parse_with(&mut r, |r| read_babbage_tx_output(r, era))?;
     let mut output = raw.value;
     output.raw_cbor = Some(raw.raw.to_vec());
