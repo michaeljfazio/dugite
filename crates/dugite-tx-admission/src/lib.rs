@@ -274,8 +274,8 @@ pub fn enrich_validation_errors(
     //
     //   Mint    `body.mint.keys().enumerate()`                 (BTreeMap order)
     //   Cert    raw positional index into `body.certificates`
-    //   Reward  `body.withdrawals.keys().enumerate()`          (BTreeMap order)
-    //   Vote    `body.voting_procedures.keys().enumerate()`    (BTreeMap order)
+    //   Reward  `ledger_ordered_withdrawal_accounts(&body.withdrawals)` (AccountAddress order)
+    //   Vote    `ledger_ordered_voters(&body.voting_procedures)`        (Voter order)
     //   Propose raw positional index into `body.proposal_procedures`
     //
     // Every one of those is a deterministic order over a container this
@@ -312,14 +312,22 @@ pub fn enrich_validation_errors(
                         "Cert" => tx.body.certificates.get(ix).map(|c| {
                             dugite_network::PlutusPurposeItem::Certifying(Box::new(c.clone()))
                         }),
-                        "Reward" => tx.body.withdrawals.keys().nth(ix).map(|a| {
-                            dugite_network::PlutusPurposeItem::Withdrawing {
-                                account: hex::encode(a),
-                            }
-                        }),
-                        "Vote" => tx.body.voting_procedures.keys().nth(ix).map(|v| {
-                            dugite_network::PlutusPurposeItem::Voting(Box::new(v.clone()))
-                        }),
+                        "Reward" => {
+                            dugite_primitives::redeemer_order::ledger_ordered_withdrawal_accounts(
+                                &tx.body.withdrawals,
+                            )
+                            .get(ix)
+                            .map(|a| {
+                                dugite_network::PlutusPurposeItem::Withdrawing {
+                                    account: hex::encode(a.as_slice()),
+                                }
+                            })
+                        }
+                        "Vote" => dugite_primitives::redeemer_order::ledger_ordered_voters(
+                            &tx.body.voting_procedures,
+                        )
+                        .get(ix)
+                        .map(|v| dugite_network::PlutusPurposeItem::Voting(Box::new((*v).clone()))),
                         "Propose" => tx.body.proposal_procedures.get(ix).map(|p| {
                             dugite_network::PlutusPurposeItem::Proposing(Box::new(p.clone()))
                         }),
@@ -2384,5 +2392,73 @@ mod tests {
                 actual: 6000
             }
         ));
+    }
+
+    /// `MissingRedeemersUTXOW` names the purpose item by (tag, index). The
+    /// index space is the LEDGER's, so Reward must name the SCRIPT account at
+    /// index 0 (not the key account that byte order puts there) and Vote must
+    /// name the script DRep at index 1 (not the derived-order voter).
+    #[test]
+    fn enrich_missing_redeemer_names_the_ledger_ordered_item() {
+        use dugite_network::PlutusPurposeItem;
+        use dugite_primitives::credentials::Credential;
+        use dugite_primitives::hash::Hash28;
+        use dugite_primitives::transaction::{GovActionId, Vote, Voter, VotingProcedure};
+
+        let mut key_acct = vec![0xe0u8];
+        key_acct.extend_from_slice(&[0x11; 28]);
+        let mut script_acct = vec![0xf0u8];
+        script_acct.extend_from_slice(&[0x99; 28]);
+
+        let key_drep = Voter::DRep(Credential::VerificationKey(Hash28::from_bytes([0x0c; 28])));
+        let script_a = Voter::DRep(Credential::Script(Hash28::from_bytes([0xae; 28])));
+        let script_d = Voter::DRep(Credential::Script(Hash28::from_bytes([0xd1; 28])));
+
+        let mut body = dugite_primitives::transaction::TransactionBody::default();
+        body.withdrawals.insert(key_acct, Lovelace(1));
+        body.withdrawals.insert(script_acct.clone(), Lovelace(0));
+        for v in [&key_drep, &script_a, &script_d] {
+            body.voting_procedures.entry(v.clone()).or_default().insert(
+                GovActionId {
+                    transaction_id: Hash32::from_bytes([0u8; 32]),
+                    action_index: 0,
+                },
+                VotingProcedure {
+                    vote: Vote::Yes,
+                    anchor: None,
+                },
+            );
+        }
+        let tx = minimal_tx(body);
+
+        let errors = vec![
+            VE::MissingRedeemer {
+                tag: "Reward".to_string(),
+                index: 0,
+                script_hash: "99".repeat(28),
+            },
+            VE::MissingRedeemer {
+                tag: "Vote".to_string(),
+                index: 1,
+                script_hash: "d1".repeat(28),
+            },
+        ];
+        let mapped = enrich_validation_errors(errors, &tx, &EmptyUtxo, 10);
+        assert_eq!(mapped.len(), 1, "one aggregated MissingRedeemers frame");
+        let TxValidationError::MissingRedeemersUTXOW { entries } = &mapped[0] else {
+            panic!("expected MissingRedeemersUTXOW, got {:?}", mapped[0]);
+        };
+        assert_eq!(entries.len(), 2);
+        assert!(
+            matches!(&entries[0].0, PlutusPurposeItem::Withdrawing { account }
+                if *account == hex::encode(&script_acct)),
+            "Reward index 0 is the script account, got {:?}",
+            entries[0].0
+        );
+        assert!(
+            matches!(&entries[1].0, PlutusPurposeItem::Voting(v) if **v == script_d),
+            "Vote index 1 is the second script DRep, got {:?}",
+            entries[1].0
+        );
     }
 }
