@@ -249,6 +249,36 @@ pub fn eval_phase_two_raw<O: RedeemerObserver>(
     initial_budget: (u64, u64),
     slot_config: SlotConfig,
     major_pv: u32,
+    run_phase_one: bool,
+    observer: &mut O,
+) -> Result<Vec<RedeemerResult>, PhaseTwoError> {
+    eval_phase_two_raw_for_era(
+        None,
+        tx_cbor,
+        utxos,
+        cost_models_cbor,
+        initial_budget,
+        slot_config,
+        major_pv,
+        run_phase_one,
+        observer,
+    )
+}
+
+/// [`eval_phase_two_raw`] for a transaction whose era the caller knows.
+///
+/// `era = Some(Era::Dijkstra)` decodes the transaction (and so its native scripts and
+/// reference scripts) under Dijkstra's grammar, which alone accepts native-script tag 6.
+/// `None` and every other era keep the newest-first Conway/Babbage/Alonzo probe.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_phase_two_raw_for_era<O: RedeemerObserver>(
+    era: Option<dugite_primitives::era::Era>,
+    tx_cbor: &[u8],
+    utxos: &[(Vec<u8>, Vec<u8>)],
+    cost_models_cbor: Option<&[u8]>,
+    initial_budget: (u64, u64),
+    slot_config: SlotConfig,
+    major_pv: u32,
     _run_phase_one: bool,
     observer: &mut O,
 ) -> Result<Vec<RedeemerResult>, PhaseTwoError> {
@@ -267,7 +297,7 @@ pub fn eval_phase_two_raw<O: RedeemerObserver>(
     //      c. Build ScriptContext + encode to Data
     //      d. Apply args + evaluate via CEK with budget tracker
     //      e. Push RedeemerResult
-    let decoded = decode_phase_two_inputs(tx_cbor, utxos, cost_models_cbor)?;
+    let decoded = decode_phase_two_inputs(era, tx_cbor, utxos, cost_models_cbor)?;
 
     // Build the resolved-UTxO triple list the eval pipeline expects.
     let resolved_triples: Vec<(
@@ -427,11 +457,12 @@ pub fn eval_phase_two_raw<O: RedeemerObserver>(
 /// could not be decoded (transaction body, input #N, output #N, or cost model)
 /// so the caller's logs surface the offending entry.
 pub(crate) fn decode_phase_two_inputs(
+    era: Option<dugite_primitives::era::Era>,
     tx_cbor: &[u8],
     utxos: &[(Vec<u8>, Vec<u8>)],
     cost_models_cbor: Option<&[u8]>,
 ) -> Result<DecodedPhaseTwoInputs, PhaseTwoError> {
-    let tx = decode_tx_multi_era(tx_cbor)?;
+    let tx = decode_tx_multi_era(era, tx_cbor)?;
     let output_era_id = era_id_for_outputs(&tx);
     let mut decoded_utxos: Vec<(TransactionInput, TransactionOutput, Vec<u8>)> =
         Vec::with_capacity(utxos.len());
@@ -482,7 +513,20 @@ pub(crate) fn decode_phase_two_inputs(
 /// rejects the bytes, we surface the **last** (= oldest-era / least-strict)
 /// decoder's error, which is the most likely to describe a real malformedness
 /// rather than an era mismatch.
-fn decode_tx_multi_era(tx_cbor: &[u8]) -> Result<Transaction, PhaseTwoError> {
+fn decode_tx_multi_era(
+    era: Option<dugite_primitives::era::Era>,
+    tx_cbor: &[u8],
+) -> Result<Transaction, PhaseTwoError> {
+    // A Dijkstra tx is decoded as Dijkstra: its `raw_cbor` is Conway-shaped, and decoding
+    // it as Conway would refuse tag 6 (Dijkstra-only native script). The resolved outputs
+    // follow the tx's era via `era_id_for_outputs`.
+    if era == Some(dugite_primitives::era::Era::Dijkstra) {
+        return dugite_serialization::decode_transaction_for_era(
+            dugite_primitives::era::Era::Dijkstra,
+            tx_cbor,
+        )
+        .map_err(|e| PhaseTwoError::TxDecode(format!("era=Dijkstra: {e}")));
+    }
     // Era ids in dispatch order: Conway, Babbage, Alonzo. (Dijkstra shares
     // Conway's wire shape; the conway decoder accepts both — we don't need to
     // try id=7 separately.) Plutus is impossible in Allegra/Mary/Shelley/Byron
@@ -613,7 +657,7 @@ mod tests {
     #[test]
     fn decode_phase_two_inputs_lifts_minimal_conway_tx() {
         let tx_cbor = minimal_conway_tx_cbor();
-        let decoded = decode_phase_two_inputs(&tx_cbor, &[], None).expect("decode");
+        let decoded = decode_phase_two_inputs(None, &tx_cbor, &[], None).expect("decode");
         assert_eq!(decoded.tx.era, Era::Conway);
         assert_eq!(decoded.tx.body.fee.0, 123_456);
         assert!(decoded.utxos.is_empty());
@@ -632,7 +676,7 @@ mod tests {
                 make_conway_map_output_cbor(2_500_000),
             ),
         ];
-        let decoded = decode_phase_two_inputs(&tx_cbor, &utxos, None).expect("decode");
+        let decoded = decode_phase_two_inputs(None, &tx_cbor, &utxos, None).expect("decode");
         assert_eq!(decoded.utxos.len(), 2);
         assert_eq!(decoded.utxos[0].0.index, 0);
         assert_eq!(decoded.utxos[0].1.value.coin.0, 1_000_000);
@@ -654,7 +698,7 @@ mod tests {
             ),
             (make_input_cbor(0x22, 1), vec![0xff]), // bogus
         ];
-        let err = decode_phase_two_inputs(&tx_cbor, &utxos, None).unwrap_err();
+        let err = decode_phase_two_inputs(None, &tx_cbor, &utxos, None).unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains("utxo #1 output"),
@@ -666,21 +710,21 @@ mod tests {
     fn decode_phase_two_inputs_reports_failing_input() {
         let tx_cbor = minimal_conway_tx_cbor();
         let utxos = vec![(vec![0xff], make_conway_map_output_cbor(1))];
-        let err = decode_phase_two_inputs(&tx_cbor, &utxos, None).unwrap_err();
+        let err = decode_phase_two_inputs(None, &tx_cbor, &utxos, None).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("utxo #0 input"), "got: {msg}");
     }
 
     #[test]
     fn decode_phase_two_inputs_rejects_empty_tx_cbor() {
-        let err = decode_phase_two_inputs(&[], &[], None).unwrap_err();
+        let err = decode_phase_two_inputs(None, &[], &[], None).unwrap_err();
         assert!(matches!(err, PhaseTwoError::TxDecode(_)));
     }
 
     #[test]
     fn decode_phase_two_inputs_rejects_garbage_tx_cbor() {
         // None of the post-Alonzo era decoders accept a bare break byte.
-        let err = decode_phase_two_inputs(&[0xff], &[], None).unwrap_err();
+        let err = decode_phase_two_inputs(None, &[0xff], &[], None).unwrap_err();
         assert!(matches!(err, PhaseTwoError::TxDecode(_)));
     }
 
@@ -701,7 +745,7 @@ mod tests {
         };
         let cm_cbor = prim.to_cbor().unwrap();
         let tx_cbor = minimal_conway_tx_cbor();
-        let decoded = decode_phase_two_inputs(&tx_cbor, &[], Some(&cm_cbor)).expect("decode");
+        let decoded = decode_phase_two_inputs(None, &tx_cbor, &[], Some(&cm_cbor)).expect("decode");
         let cm = decoded.cost_models.expect("cost_models present");
         assert_eq!(cm.plutus_v1.as_deref(), Some(&[1i64, 2, 3][..]));
         assert_eq!(cm.plutus_v2.as_deref(), Some(&[4i64, 5][..]));
@@ -711,7 +755,7 @@ mod tests {
     #[test]
     fn decode_phase_two_inputs_none_cost_models_yields_none() {
         let tx_cbor = minimal_conway_tx_cbor();
-        let decoded = decode_phase_two_inputs(&tx_cbor, &[], None).expect("decode");
+        let decoded = decode_phase_two_inputs(None, &tx_cbor, &[], None).expect("decode");
         assert!(decoded.cost_models.is_none());
     }
 
@@ -719,7 +763,7 @@ mod tests {
     fn decode_phase_two_inputs_surfaces_cost_model_decode_failure() {
         let tx_cbor = minimal_conway_tx_cbor();
         // Bare break byte — not a map; decode_cost_models_cbor must fail.
-        let err = decode_phase_two_inputs(&tx_cbor, &[], Some(&[0xff])).unwrap_err();
+        let err = decode_phase_two_inputs(None, &tx_cbor, &[], Some(&[0xff])).unwrap_err();
         assert!(matches!(err, PhaseTwoError::CostModelDecode(_)));
     }
 

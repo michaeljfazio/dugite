@@ -41,17 +41,45 @@ use dugite_primitives::hash::Hash28;
 use dugite_primitives::time::SlotNo;
 use dugite_primitives::transaction::NativeScript;
 
-/// Which era family's grammar to apply. The two differ in exactly two places, kept
-/// from the per-era copies this module replaces (acceptance sets are unchanged).
+/// Which era family's grammar to apply. `Legacy` and `Conway` differ in the outer-array
+/// length rule only (kept from the per-era copies this module replaces); `Dijkstra`
+/// is `Conway` plus tag 6.
+///
+/// Tag 6 is gated on the ERA, not on the protocol version inside an era. Conway's
+/// `NativeScript ConwayEra = Timelock ConwayEra` (`Conway/Scripts.hs:74`) decodes through
+/// Allegra's `TimelockRaw`, whose `decRaw n = Invalid n` rejects every tag above 5 at
+/// every Conway protocol version. Only `DijkstraNativeScriptRaw`
+/// (`Dijkstra/Scripts.hs:270-293`, `6 -> DijkstraRequireGuard`) accepts it, and it has no
+/// version branch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Dialect {
-    /// Shelley through Babbage: tags 0-5; an indefinite outer array must be closed by a
-    /// break, a definite one is not size-checked.
+    /// Shelley through Babbage (and Conway auxiliary data, which has always read this
+    /// way): tags 0-5; an indefinite outer array must be closed by a break, a definite
+    /// one is not size-checked.
     Legacy,
-    /// Conway and later: also tag 6 (Dijkstra `RequireGuard`), and a definite outer
-    /// array must declare exactly the constructor's element count (`decodeRecordSum`'s
-    /// `matchSize`).
+    /// Conway: tags 0-5, and a definite outer array must declare exactly the
+    /// constructor's element count (`decodeRecordSum`'s `matchSize`). Tag 6 is a decode
+    /// error.
     Conway,
+    /// Dijkstra and later: the `Conway` rules plus tag 6 (`RequireGuard`).
+    Dijkstra,
+}
+
+impl Dialect {
+    /// The dialect for a Conway-family decoder running at `era`. Only Dijkstra accepts
+    /// tag 6.
+    pub(crate) fn for_era(era: dugite_primitives::era::Era) -> Self {
+        if era == dugite_primitives::era::Era::Dijkstra {
+            Dialect::Dijkstra
+        } else {
+            Dialect::Conway
+        }
+    }
+
+    /// Whether a definite outer array is size-checked (`matchSize`).
+    fn checks_record_size(self) -> bool {
+        !matches!(self, Dialect::Legacy)
+    }
 }
 
 /// The constructor of an open container: its tag and (for `RequireMOf`) threshold.
@@ -77,14 +105,13 @@ fn close_record(
     declared: Option<u64>,
     size: u64,
 ) -> Result<(), SerializationError> {
-    match dialect {
-        Dialect::Conway => r.close_sum_record(declared, size),
-        Dialect::Legacy => {
-            if declared.is_none() {
-                r.expect_break()?;
-            }
-            Ok(())
+    if dialect.checks_record_size() {
+        r.close_sum_record(declared, size)
+    } else {
+        if declared.is_none() {
+            r.expect_break()?;
         }
+        Ok(())
     }
 }
 
@@ -128,7 +155,7 @@ fn open_native_script(
                 0
             };
             let size = if disc == 3 { 3 } else { 2 };
-            if dialect == Dialect::Conway {
+            if dialect.checks_record_size() {
                 // A definite outer array must declare exactly `size` elements. Checked
                 // up front: the children cannot change the verdict.
                 if let Some(n) = arr_len {
@@ -159,15 +186,22 @@ fn open_native_script(
             close_record(r, dialect, arr_len, 2)?;
             Ok(Open::Leaf(NativeScript::InvalidHereafter(SlotNo(slot))))
         }
-        6 if dialect == Dialect::Conway => {
-            // Dijkstra (PV12+) only: `DijkstraRequireGuard credential`,
-            // `array(2) [uint 6, [type, hash28]]`. Issue #475 Phase 3.5.
+        6 if dialect == Dialect::Dijkstra => {
+            // Dijkstra only: `DijkstraRequireGuard credential`,
+            // `array(2) [uint 6, [type, hash28]]`. Issue #475 Phase 3.5. Every earlier
+            // era rejects it in the arm below, as `TimelockRaw`'s `decRaw n = Invalid n`
+            // does.
             let cred = crate::decode::era_conway::read_stake_credential(r)?;
             close_record(r, dialect, arr_len, 2)?;
             Ok(Open::Leaf(NativeScript::RequireGuard(cred)))
         }
-        other => Err(SerializationError::CborDecode(format!(
-            "native_script: unknown type {other}"
-        ))),
+        other => Err(SerializationError::CborDecode(match dialect {
+            Dialect::Dijkstra => format!(
+                "native_script: unknown type {other} (DijkstraNativeScriptRaw not a valid key: {other})"
+            ),
+            _ => format!(
+                "native_script: unknown type {other} (TimelockRaw not a valid key: {other})"
+            ),
+        })),
     }
 }
