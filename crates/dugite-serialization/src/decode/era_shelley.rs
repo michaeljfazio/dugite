@@ -1225,19 +1225,11 @@ fn decode_aux_data_map(
     Ok(pairs.into_iter().collect())
 }
 
-/// Decode a Shelley/Mary auxiliary data value.
+/// Shelley-era auxiliary data: a metadata map and nothing else.
 ///
-/// Shelley auxiliary data is just a metadata map: `{ label => metadatum }`.
-/// Mary (ShelleyMa) aux data is `[metadata, native_scripts]`.
-/// Alonzo+ aux data is a tag(259) map.
-///
-/// For Shelley, the aux data is always the plain metadata map form.
-/// Shelley-era auxiliary data.
-///
-/// Delegates to the shared decoder. This copy previously had NO `tag(259)`
-/// arm, so any PostAlonzo-shaped auxiliary data reaching it decoded to
-/// entirely empty auxiliary data — metadata included — and its ShelleyMa arm
-/// skipped the native scripts. Issue #984.
+/// Delegates to the shared decoder with `Era::Shelley`, which refuses the Allegra
+/// `[metadata, scripts]` array and tag 259 (`Shelley/TxAuxData.hs:63-68`, cardano-ledger
+/// f649f9751074d2ab3de033fc3912f29c9862c1f5). See `decode_alonzo_auxiliary_data`.
 fn decode_auxiliary_data(r: &mut Reader<'_>) -> Result<AuxiliaryData, SerializationError> {
     super::era_alonzo::decode_alonzo_auxiliary_data(r, Era::Shelley)
 }
@@ -3013,38 +3005,23 @@ mod tests {
         }
     }
 
+    /// Shelley `TxAuxData` is `Map Word64 Metadatum` and nothing else
+    /// (`Shelley/TxAuxData.hs:63-68`), so the Allegra `[metadata, scripts]` array is refused
+    /// (#1169). It decoded to an empty value before.
     #[test]
-    fn shelley_aux_data_mary_form_array() {
-        // aux = [metadata_map, native_scripts]
+    fn shelley_aux_data_mary_form_array_is_rejected() {
         let mut aux = vec![0x82];
         aux.push(0xa1);
         aux.extend(cbor_uint(0));
-        aux.extend(cbor_uint(7)); // metadatum = Int
-        aux.push(0x80); // empty native_scripts
-        let block = decode_shelley_block(&shelley_block_with_aux_for_tx0(&aux)).unwrap();
-        let md = &block.transactions[0]
-            .auxiliary_data
-            .as_ref()
-            .unwrap()
-            .metadata;
-        match md.get(&0).unwrap() {
-            TransactionMetadatum::Int(7) => {}
-            _ => panic!("unexpected"),
-        }
+        aux.extend(cbor_uint(7));
+        aux.push(0x80);
+        assert!(decode_shelley_block(&shelley_block_with_aux_for_tx0(&aux)).is_err());
     }
 
     #[test]
-    fn shelley_aux_data_mary_form_wrong_length_returns_empty() {
-        // [single] — wrong arity, parser should swallow it gracefully.
-        let mut aux = vec![0x81];
-        aux.push(0xa0);
-        let block = decode_shelley_block(&shelley_block_with_aux_for_tx0(&aux)).unwrap();
-        assert!(block.transactions[0]
-            .auxiliary_data
-            .as_ref()
-            .unwrap()
-            .metadata
-            .is_empty());
+    fn shelley_aux_data_wrong_length_array_is_rejected() {
+        let aux = vec![0x81, 0xa0];
+        assert!(decode_shelley_block(&shelley_block_with_aux_for_tx0(&aux)).is_err());
     }
 
     #[test]

@@ -64,8 +64,7 @@
 
 use crate::decode::era_shelley::read_pre_conway_update_proposal;
 use crate::decode::helpers::{
-    read_hash28, read_hash32, read_lovelace, read_metadata_map as decode_metadata_map,
-    read_network_id,
+    read_hash28, read_hash32, read_lovelace, read_metadatum, read_network_id,
 };
 use crate::decode::raw::KeepRaw;
 use crate::decode::reader::Reader;
@@ -80,7 +79,7 @@ use dugite_primitives::time::{BlockNo, SlotNo};
 use dugite_primitives::transaction::{
     AuxiliaryData, BootstrapWitness, Certificate, ExUnits, MIRSource, MIRTarget, NativeScript,
     OutputDatum, PlutusData, PoolParams, Redeemer, RedeemerTag, Transaction, TransactionBody,
-    TransactionInput, TransactionOutput, TransactionWitnessSet, VKeyWitness,
+    TransactionInput, TransactionMetadatum, TransactionOutput, TransactionWitnessSet, VKeyWitness,
 };
 use dugite_primitives::value::{AssetName, Lovelace, Value};
 use minicbor::data::Type;
@@ -1436,23 +1435,12 @@ pub(crate) fn decode_alonzo_aux_data_map(
 /// (`metadata`) and 1 (`native_scripts`) carry no `guardPlutus` gate and are
 /// valid in every era that reaches this branch.
 ///
-/// `AuxiliaryData` has no `plutus_v4_scripts` field — Dijkstra is unreleased
-/// and its param set is still moving, so key 5 stays a documented
-/// fail-closed gap here (capped at 4, matching Conway) rather than guessing
-/// at wire format for an unmodelled field. This is a KNOWN, INTENTIONAL
-/// deviation from upstream, tracked in #1014: upstream's `guardPlutus
-/// PlutusV4` would accept key 5 the moment decoder PV reaches 12 (Dijkstra),
-/// dugite's ceiling will not until the field is added. Harmless while
-/// Dijkstra is unreleased; becomes a false reject at Dijkstra activation if
-/// left unfixed — do not close #1014 on this decoder alone.
+/// `AuxiliaryData` has no `plutus_v4_scripts` field, so a Dijkstra key 5 (`guardPlutus
+/// PlutusV4`, decoder PV >= 12) is decoded as a list of byte strings and dropped; the
+/// aux-data hash covers `raw_cbor`, which keeps it. Below Dijkstra key 5 is rejected.
 ///
-/// Byron/Shelley/Allegra/Mary never legitimately emit the tag-259 shape at
-/// all (their own `TxAuxData` types are structurally different — a bare map
-/// or `[metadata, scripts]` array, with no `Tag` constructor whatsoever, so
-/// a real peer's decoder would reject the shape outright, not just an
-/// out-of-range key within it); this decoder is shared across every era in
-/// dugite's implementation (#984), so they get the same conservative key cap
-/// as a defense in depth, not because upstream defines a wider set for them.
+/// Byron/Shelley/Allegra/Mary cannot reach the tag-259 branch at all: their `TxAuxData`
+/// has no `Tag` arm, so [`decode_alonzo_auxiliary_data`] rejects the tag before any key.
 ///
 /// **Mechanism caveat**: this cap is a per-era CEILING; upstream's real
 /// mechanism is "all of keys 0-5 always have a match arm, keys 2-5
@@ -1471,49 +1459,133 @@ fn max_aux_data_key(era: Era) -> u64 {
         Era::Alonzo => 2,
         Era::Babbage => 3,
         Era::Conway => 4,
-        Era::Dijkstra => 4,
+        Era::Dijkstra => 5,
     }
 }
 
-/// Decode an Alonzo auxiliary data value.
+/// The `Version` cardano-ledger decodes `era`'s blocks and transactions with
+/// (`eraProtVerLow`). Aux-data grammar branches on it through `ifDecoderVersionAtLeast`:
+/// the `RecD` / `decodeRecordNamed` split and indefinite Plutus bytes at 12, duplicate
+/// metadata labels at 9, and `guardPlutus` (see [`max_aux_data_key`]).
+fn aux_decoder_version(era: Era) -> u8 {
+    match era {
+        Era::Byron | Era::Shelley => 2,
+        Era::Allegra => 3,
+        Era::Mary => 4,
+        Era::Alonzo => 5,
+        Era::Babbage => 7,
+        Era::Conway => 9,
+        Era::Dijkstra => 12,
+    }
+}
+
+/// `Map Word64 Metadatum` (`decCBOR`): a definite or indefinite map. From decoder version 9 a
+/// repeated label is a decode failure (`decodeMapByKey` ->
+/// `decodeMapLikeEnforceNoDuplicates`, `Decoder.hs:810-832`); below 9 the later entry wins
+/// (`Map.fromList`).
+fn read_aux_metadata_map(
+    r: &mut Reader<'_>,
+    era: Era,
+) -> Result<BTreeMap<u64, TransactionMetadatum>, SerializationError> {
+    let enforce_unique = aux_decoder_version(era) >= 9;
+    let mut result = BTreeMap::new();
+    r.for_each_map_entry(|r| {
+        let label = r.read_uint()?;
+        let value = read_metadatum(r)?;
+        if result.insert(label, value).is_some() && enforce_unique {
+            return Err(SerializationError::CborDecode(format!(
+                "{era:?} auxiliary_data metadata: duplicate label {label}"
+            )));
+        }
+        Ok(())
+    })?;
+    Ok(result)
+}
+
+/// `decodeStrictSeq decCBOR :: [NativeScript]`: a definite or indefinite list whose
+/// elements decode with the era's `Timelock` dialect.
+fn read_aux_native_script_list(
+    r: &mut Reader<'_>,
+    era: Era,
+) -> Result<Vec<NativeScript>, SerializationError> {
+    let mut scripts = Vec::new();
+    r.for_each_array_item(|r| {
+        scripts.push(read_aux_native_script(r, era)?);
+        Ok(())
+    })?;
+    Ok(scripts)
+}
+
+/// `decCBOR :: [PlutusBinary]`: a list of byte strings. `PlutusBinary` decodes through
+/// `decodeByteArray`, which accepts an indefinite byte string only from decoder version 12
+/// (`Decoder.hs:1429-1448`).
+fn read_aux_plutus_list(r: &mut Reader<'_>, era: Era) -> Result<Vec<Vec<u8>>, SerializationError> {
+    let indefinite_bytes = aux_decoder_version(era) >= 12;
+    let mut scripts = Vec::new();
+    r.for_each_array_item(|r| {
+        if !indefinite_bytes && r.peek_major()? != Type::Bytes {
+            return Err(SerializationError::CborDecode(format!(
+                "{era:?} auxiliary_data: plutus script must be a definite byte string"
+            )));
+        }
+        scripts.push(r.read_bytes_owned()?);
+        Ok(())
+    })?;
+    Ok(scripts)
+}
+
+/// Close the two-element `[metadata, scripts]` record: `matchSize` for a definite array, the
+/// break for an indefinite one (`decodeListLikeT`, `Decoder.hs:700-720`).
+fn close_aux_array(r: &mut Reader<'_>, len: Option<u64>) -> Result<(), SerializationError> {
+    match len {
+        Some(2) => Ok(()),
+        Some(n) => Err(SerializationError::CborDecode(format!(
+            "auxiliary_data: expected array(2), got array({n})"
+        ))),
+        None => r.expect_break(),
+    }
+}
+
+/// Decode an auxiliary data value with exactly the grammar cardano-ledger
+/// (f649f9751074d2ab3de033fc3912f29c9862c1f5) applies to `era`'s `TxAuxData`.
 ///
-/// Wire formats:
-/// The single auxiliary-data decoder, shared by every era.
+/// The single auxiliary-data decoder, shared by every era (#984).
 ///
-/// Three wire shapes:
-/// - Plain map (Shelley): `{ label => metadatum }`
-/// - ShelleyMa (Allegra/Mary): `[metadata_map, native_scripts]`
-/// - PostAlonzo: `tag(259) { 0 => metadata, 1 => [native_scripts],
-///   2 => [plutus_v1], 3 => [plutus_v2], 4 => [plutus_v3] }`
+/// | era                 | bare map | `[metadata, scripts]`  | `#6.259 {..}` | anything else |
+/// |---------------------|----------|------------------------|---------------|---------------|
+/// | Shelley             | yes      | no                     | no            | no            |
+/// | Allegra, Mary       | yes      | definite 2 only        | no            | no            |
+/// | Alonzo - Conway     | yes      | definite 2 only        | yes           | no            |
+/// | Dijkstra (PV >= 12) | yes      | definite or indefinite | yes           | no            |
 ///
-/// It is shared because it was not. Three copies existed, each populating a
-/// DIFFERENT subset: this one dropped `native_scripts` and both later Plutus
-/// vectors, `era_shelley`'s had no `tag(259)` arm at all (so dugite's own
-/// encoder output decoded to entirely empty auxiliary data), and only
-/// `era_conway`'s was complete — and even that skipped the ShelleyMa scripts.
-/// Issue #984. Same mechanism as #937 (three drifted `read_metadatum` copies),
-/// #932/#938 (triplicated body encoders) and the `read_pool_params` relay gap.
+/// - Shelley (`Shelley/TxAuxData.hs:63-68`) derives `DecCBOR` from `Map Word64 Metadatum`.
+/// - Allegra and Mary (`Allegra/TxAuxData.hs:189-210`) dispatch on `peekTokenType`: any map
+///   token is the bare form, any list token is `RecD`, everything else fails.
+/// - Alonzo and later (`Alonzo/TxAuxData.hs:217-261`, `:302-313`) add `TypeTag` (tag 259
+///   through `SparseKeyed` / `decodeSparseKeyed`); Babbage, Conway and Dijkstra use
+///   `AlonzoTxAuxData` unchanged (`Babbage/TxAuxData.hs:24`, `Conway/TxAuxData.hs:24`,
+///   `Dijkstra/TxAuxData.hs:24`).
+/// - `RecD` below decoder version 12 is `decodeRecordNamed "RecD" (const 2) (pure ..)`: its body
+///   reads nothing, so the length check (definite) or the break (indefinite) happens right
+///   after the header and the fields follow. `9f 82 ..` therefore fails with "Excess terms
+///   in array", while `9f ff <map> <list>` is accepted. From version 12 the record is
+///   `decodeRecordNamed "AlonzoTxAuxDataRaw" (const 2)` around the field reads, so an
+///   indefinite two-element array is accepted.
+/// - Inside tag 259 the keys are 0 metadata, 1 native scripts, 2/3/4/5 Plutus V1/V2/V3/V4
+///   (each behind `guardPlutus`, see [`max_aux_data_key`]). An unknown or repeated key fails,
+///   and the tag number must be exactly 259.
 ///
-/// `raw_cbor` is preserved in every branch, so the `auxiliary_data_hash` check
-/// and byte-exact relay never depended on any of this.
+/// `raw_cbor` is the span the decoder consumed, which is the span the aux-data hash covers.
+/// For every ordinary value that is exactly one CBOR item; the one exception is the
+/// `9f ff <map> <list>` oddity above, where Haskell consumes the bytes of all four items.
 ///
-/// **Unknown/out-of-era tag-259 keys are HARD-REJECTED** (issue #1014), not
-/// silently skipped — see [`max_aux_data_key`] for the full oracle citation.
-/// This is the same defect class #1013 fixed for `ProtocolParamUpdate`: a
-/// tx whose aux-data carries an unrecognised key was silently accepted here
-/// while Haskell's `SparseKeyed`/`decodeSparseKeyed` machinery hard-rejects
-/// it via `invalidField`/`Unknown field key`, on every live era including
-/// Conway (accept-where-Haskell-rejects on a production era).
+/// **Unknown/out-of-era tag-259 keys are HARD-REJECTED** (issue #1014), see
+/// [`max_aux_data_key`] for the full oracle citation.
 pub(crate) fn decode_alonzo_auxiliary_data(
     r: &mut Reader<'_>,
     era: Era,
 ) -> Result<AuxiliaryData, SerializationError> {
     let raw_start = r.position();
-    r.skip()?;
-    let raw_bytes = r.slice_from(raw_start).to_vec();
-
-    let mut aux_r = Reader::new(&raw_bytes);
-    let ty = aux_r.peek_major()?;
 
     let mut metadata = BTreeMap::new();
     let mut native_scripts: Vec<NativeScript> = Vec::new();
@@ -1521,76 +1593,51 @@ pub(crate) fn decode_alonzo_auxiliary_data(
     let mut plutus_v2_scripts: Vec<Vec<u8>> = Vec::new();
     let mut plutus_v3_scripts: Vec<Vec<u8>> = Vec::new();
 
-    match ty {
-        // Bare Shelley-form metadata map — Haskell `encodeMap` emits an
-        // INDEFINITE map for > 23 labels (#932), so accept both forms.
+    let has_array_form = !matches!(era, Era::Byron | Era::Shelley);
+    let has_tag_form = !matches!(era, Era::Byron | Era::Shelley | Era::Allegra | Era::Mary);
+
+    match r.peek_major()? {
+        // Bare metadata map. Haskell `encodeMap` emits an INDEFINITE map for > 23 labels
+        // (#932), so both forms are accepted.
         Type::Map | Type::MapIndef => {
-            metadata = decode_metadata_map(&mut aux_r)?;
+            metadata = read_aux_metadata_map(r, era)?;
         }
-        Type::Array => {
-            // ShelleyMa: [metadata_map, native_scripts]
-            let arr_len = aux_r.read_array_header()?;
-            if matches!(arr_len, Some(2)) {
-                metadata = decode_metadata_map(&mut aux_r)?;
-                aux_r.for_each_array_item(|r| {
-                    native_scripts.push(read_aux_native_script(r, era)?);
-                    Ok(())
-                })?;
+        // `[metadata, native_scripts]`.
+        Type::Array | Type::ArrayIndef if has_array_form => {
+            let len = r.read_array_header()?;
+            if era == Era::Dijkstra {
+                metadata = read_aux_metadata_map(r, era)?;
+                native_scripts = read_aux_native_script_list(r, era)?;
+                close_aux_array(r, len)?;
+            } else {
+                close_aux_array(r, len)?;
+                metadata = read_aux_metadata_map(r, era)?;
+                native_scripts = read_aux_native_script_list(r, era)?;
             }
         }
-        Type::Tag => {
-            // PostAlonzo: tag(259) { ... }
-            // Consume the tag (any value accepted; cardano uses 259)
-            let _ = aux_r.read_tag()?;
+        // PostAlonzo: `#6.259 { 0 => metadata, 1 => [native_scripts], 2.. => [plutus] }`.
+        Type::Tag if has_tag_form => {
+            r.expect_tag(259)?;
             let max_key = max_aux_data_key(era);
-            // Now we have a map — handle BOTH definite and indefinite
-            // length (sibling of #673 — cn 11.0.1 emits indef-length on
-            // preview for some Babbage blocks).
-            aux_r.for_each_field_entry(|r, k| {
+            // `for_each_field_entry` handles both definite and indefinite maps (sibling of
+            // #673) and rejects a repeated key (`applyField` / `decodeSparseKeyed`).
+            r.for_each_field_entry(|r, k| {
                 match k {
-                    0 => {
-                        metadata = decode_metadata_map(r)?;
+                    0 => metadata = read_aux_metadata_map(r, era)?,
+                    1 => native_scripts.extend(read_aux_native_script_list(r, era)?),
+                    // Plutus script vectors, each gated on `max_key` (issue #1014 - the
+                    // `guardPlutus`-derived per-era floor: key 2 needs Alonzo+, key 3
+                    // Babbage+, key 4 Conway+, key 5 Dijkstra).
+                    2 if max_key >= 2 => plutus_v1_scripts = read_aux_plutus_list(r, era)?,
+                    3 if max_key >= 3 => plutus_v2_scripts = read_aux_plutus_list(r, era)?,
+                    4 if max_key >= 4 => plutus_v3_scripts = read_aux_plutus_list(r, era)?,
+                    // `plutus_v4_script`: `AuxiliaryData` has no field for it, so the list is
+                    // validated and dropped. The aux-data hash covers `raw_cbor`.
+                    5 if max_key >= 5 => {
+                        read_aux_plutus_list(r, era)?;
                     }
-                    1 => {
-                        r.for_each_array_item(|r| {
-                            native_scripts.push(read_aux_native_script(r, era)?);
-                            Ok(())
-                        })?;
-                    }
-                    // Plutus script vectors, keys 2/3/4 = V1/V2/V3, each
-                    // gated on `max_key` (issue #1014 — see
-                    // `max_aux_data_key` for the `guardPlutus`-derived
-                    // per-era floor: key 2 needs Alonzo+, key 3 Babbage+,
-                    // key 4 Conway+).
-                    //
-                    // `for_each_array_item` rather than a length-prefixed read
-                    // so indefinite-length arrays do not silently truncate.
-                    2 if max_key >= 2 => {
-                        r.for_each_array_item(|r| {
-                            plutus_v1_scripts.push(r.read_bytes_owned()?);
-                            Ok(())
-                        })?;
-                    }
-                    3 if max_key >= 3 => {
-                        r.for_each_array_item(|r| {
-                            plutus_v2_scripts.push(r.read_bytes_owned()?);
-                            Ok(())
-                        })?;
-                    }
-                    4 if max_key >= 4 => {
-                        r.for_each_array_item(|r| {
-                            plutus_v3_scripts.push(r.read_bytes_owned()?);
-                            Ok(())
-                        })?;
-                    }
-                    // Unknown/out-of-era key — HARD REJECT (issue #1014), per
-                    // upstream `decoderByKey`/`auxDataField`/`invalidField`
-                    // (see `max_aux_data_key`'s doc comment for the full
-                    // oracle citation). This also catches key 5
-                    // (`plutus_v4_script`, Dijkstra — `AuxiliaryData` has no
-                    // field for it yet, a documented fail-closed gap) and
-                    // keys 2/3/4 reached under an era whose guard above did
-                    // not match (e.g. key 4 under `Era::Alonzo`).
+                    // Unknown/out-of-era key: HARD REJECT (#1014), per upstream
+                    // `decoderByKey` / `auxDataField` / `invalidField`.
                     _ => {
                         return Err(SerializationError::CborDecode(format!(
                             "{era:?} auxiliary_data (tag 259): unknown/invalid key {k}"
@@ -1600,11 +1647,19 @@ pub(crate) fn decode_alonzo_auxiliary_data(
                 Ok(())
             })?;
         }
-        _ => {
-            // Unknown format — return raw bytes only
+        other => {
+            return Err(SerializationError::CborDecode(format!(
+                "{era:?} auxiliary_data: expected a metadata map{}, got {other}",
+                match (has_array_form, has_tag_form) {
+                    (false, _) => "",
+                    (true, false) => " or a [metadata, scripts] array",
+                    (true, true) => ", a [metadata, scripts] array or tag 259",
+                }
+            )));
         }
     }
 
+    let raw_bytes = r.slice_from(raw_start).to_vec();
     Ok(AuxiliaryData {
         metadata,
         native_scripts,
@@ -1726,7 +1781,6 @@ pub(crate) fn decode_alonzo_tx_output_standalone(
 mod tests {
     use super::*;
     use dugite_primitives::era::Era;
-    use dugite_primitives::transaction::TransactionMetadatum;
 
     fn hex(s: &str) -> Vec<u8> {
         (0..s.len())
@@ -1982,25 +2036,27 @@ mod tests {
     }
 
     /// Issue #1014: keys 0 (`metadata`) and 1 (`native_scripts`) carry no
-    /// `guardPlutus` gate upstream and must decode in every era this shared
-    /// decoder is reachable from.
+    /// `guardPlutus` gate upstream and decode in every era that has the tag-259 arm
+    /// (`Alonzo/TxAuxData.hs:302-313`). Shelley, Allegra and Mary have no `TypeTag` arm at all
+    /// (`Shelley/TxAuxData.hs:63-68`, `Allegra/TxAuxData.hs:189-197`), so the whole value is
+    /// refused there (#1169).
     #[test]
-    fn aux_data_keys_0_and_1_always_valid_every_era() {
+    fn aux_data_keys_0_and_1_valid_where_tag_259_exists() {
         let data = tag259_aux(&[(0, cbor_map0()), (1, cbor_arr(&[]))]);
-        for era in [
-            Era::Shelley,
-            Era::Allegra,
-            Era::Mary,
-            Era::Alonzo,
-            Era::Babbage,
-            Era::Conway,
-            Era::Dijkstra,
-        ] {
+        for era in [Era::Alonzo, Era::Babbage, Era::Conway, Era::Dijkstra] {
             let mut r = Reader::new(&data);
             let result = decode_alonzo_auxiliary_data(&mut r, era);
             assert!(
                 result.is_ok(),
                 "keys 0/1 must decode under {era:?}, got {result:?}"
+            );
+        }
+        for era in [Era::Shelley, Era::Allegra, Era::Mary] {
+            let mut r = Reader::new(&data);
+            let result = decode_alonzo_auxiliary_data(&mut r, era);
+            assert!(
+                result.is_err(),
+                "tag 259 must be refused under {era:?}, got {result:?}"
             );
         }
     }
@@ -2093,15 +2149,12 @@ mod tests {
     /// from Dijkstra onward (`dijkstra.cddl` caps `auxiliary_data_map` at
     /// 0-5, `guardPlutus PlutusV4` needs decoder PV>=12), but
     /// `AuxiliaryData` has no `plutus_v4_scripts` field to decode it into.
-    /// Documented fail-closed gap, deliberately left as-is — Dijkstra is
-    /// unreleased and its param set is still moving, the same call made for
-    /// `ProtocolParamUpdate` keys 38/39
-    /// (`pparam_update_keys_38_39_rejected_under_dijkstra_known_gap`).
-    /// If this test starts failing because someone added the field, that is
-    /// the intended trigger to invert it — not a regression.
+    /// Key 5 (`plutus_v4_script`) is behind `guardPlutus PlutusV4`, decoder PV >= 12: only
+    /// Dijkstra accepts it (`Alonzo/TxAuxData.hs:299`, `Plutus/Language.hs:645`). Every earlier
+    /// era rejects it. `AuxiliaryData` has no V4 field, so the list is validated and dropped.
     #[test]
-    fn aux_data_key_5_rejected_every_era_known_gap() {
-        let data = tag259_aux(&[(5, cbor_arr(&[]))]);
+    fn aux_data_key_5_accepted_only_by_dijkstra() {
+        let data = tag259_aux(&[(5, cbor_arr(&[&cbor_bytes(&[0xdd])]))]);
         for era in [
             Era::Shelley,
             Era::Allegra,
@@ -2109,17 +2162,18 @@ mod tests {
             Era::Alonzo,
             Era::Babbage,
             Era::Conway,
-            Era::Dijkstra,
         ] {
             let mut r = Reader::new(&data);
             let result = decode_alonzo_auxiliary_data(&mut r, era);
             assert!(
                 matches!(result, Err(SerializationError::CborDecode(_))),
-                "key 5 (plutus_v4_script) has no dugite field yet — must be \
-                 rejected under {era:?} today (known gap, see \
-                 max_aux_data_key), got {result:?}"
+                "key 5 must be rejected under {era:?}, got {result:?}"
             );
         }
+        let mut r = Reader::new(&data);
+        let aux = decode_alonzo_auxiliary_data(&mut r, Era::Dijkstra)
+            .expect("key 5 decodes under Dijkstra");
+        assert_eq!(aux.raw_cbor.as_deref(), Some(&data[..]));
     }
 
     /// Metadata LABEL maps stay LENIENT (last-wins) — metadata is the canonical
@@ -2136,7 +2190,7 @@ mod tests {
         data.extend(cbor_uint(9));
 
         let mut r = Reader::new(&data);
-        let md = decode_metadata_map(&mut r)
+        let md = crate::decode::helpers::read_metadata_map(&mut r)
             .expect("metadata label map must accept duplicate label (lenient last-wins)");
         // Last-wins: BTreeMap keeps the final value, no fail.
         assert_eq!(md.get(&5), Some(&TransactionMetadatum::Int(9i128)));
