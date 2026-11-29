@@ -282,7 +282,7 @@ pub fn issue_for(id: &str, observed: &str) -> Result<Option<String>, String> {
         match id {
             "LEDGER/test_6097" | "LEDGER/test_6133" => issues.push("#1190"),
             "LEDGER/test_6121" => issues.push("#1191"),
-            "LEDGER/test_5672" | "LEDGER/test_7808" | "LEDGER/test_7811" => issues.push("#1192"),
+            "LEDGER/test_5672" => issues.push("#1192"),
             _ => {}
         }
     }
