@@ -31,7 +31,11 @@ or with a different schema is never read. The node logs
 `UTxO store cannot be used with this node`, quarantines the ledger snapshot
 beside it, wipes `utxo-store/` and replays from genesis. The snapshot is
 quarantined even if its own version is current, because it describes the store
-being wiped.
+being wiped. The exception is an in-memory snapshot (`mithril-import` writes
+one): it carries its UTxOs inline and never reads the store, so it is kept,
+the stale store is wiped, and the new store is filled from the snapshot without
+a replay. A directory left holding only `UTXO_SCHEMA_VERSION.tmp` (a crash
+while the marker was being written, before anything else) opens as a new store.
 
 A version mismatch is never destructive. The unreadable snapshot is *renamed*,
 not deleted — to `<name>.bin.v<NN>-unreadable` — and the node logs:

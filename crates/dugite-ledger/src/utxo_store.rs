@@ -100,6 +100,10 @@ pub const UTXO_STORE_SCHEMA_VERSION: u32 = 2;
 /// Marker file in the store root holding [`UTXO_STORE_SCHEMA_VERSION`].
 pub const SCHEMA_FILE: &str = "UTXO_SCHEMA_VERSION";
 
+/// The temporary file [`SCHEMA_FILE`] is written to before it is renamed into
+/// place.
+const SCHEMA_TMP_FILE: &str = "UTXO_SCHEMA_VERSION.tmp";
+
 #[inline]
 fn encode_value(output: &TransactionOutput) -> Value {
     let data = bincode::serialize(output).expect("TransactionOutput serialization should not fail");
@@ -168,10 +172,20 @@ impl UtxoStore {
         }
     }
 
-    /// True when `path` does not exist or is an empty directory.
+    /// True when `path` does not exist, is empty, or holds nothing but the
+    /// marker's temporary file: [`Self::prepare_dir`] writes that file first,
+    /// so a directory holding only it was left by a crash before the rename,
+    /// and nothing was ever written to the tree.
     fn is_new_store_dir(path: &Path) -> Result<bool, UtxoStoreError> {
         match std::fs::read_dir(path) {
-            Ok(mut entries) => Ok(entries.next().is_none()),
+            Ok(entries) => {
+                for entry in entries {
+                    if entry?.file_name() != SCHEMA_TMP_FILE {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
             Err(e) => Err(UtxoStoreError::Io(e)),
         }
@@ -186,9 +200,10 @@ impl UtxoStore {
         std::fs::create_dir_all(path)?;
         // Written before the tree, so no value can exist without a marker, and
         // made durable first: file contents, then the rename, then the
-        // directory entry. A crash leaves either no marker on an empty store
-        // (a new store next time) or a complete one.
-        let tmp = path.join(format!("{SCHEMA_FILE}.tmp"));
+        // directory entry. A crash leaves the store directory empty, holding
+        // only the temporary file (both a new store next time, see
+        // `is_new_store_dir`), or holding a complete marker.
+        let tmp = path.join(SCHEMA_TMP_FILE);
         {
             use std::io::Write;
             let mut file = std::fs::File::create(&tmp)?;
@@ -198,7 +213,13 @@ impl UtxoStore {
         std::fs::rename(&tmp, path.join(SCHEMA_FILE))?;
         // A directory cannot be opened as a file on Windows.
         #[cfg(unix)]
-        std::fs::File::open(path)?.sync_all()?;
+        {
+            std::fs::File::open(path)?.sync_all()?;
+            // The store directory's own entry, when `create_dir_all` made it.
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::File::open(parent)?.sync_all()?;
+            }
+        }
         Ok(())
     }
 
@@ -1675,6 +1696,33 @@ mod tests {
     /// A store written before the marker existed has its LSM files and no
     /// marker. Every open path must refuse it rather than decode its values as
     /// the new layout.
+    #[test]
+    fn test_dir_left_by_a_crash_before_the_marker_rename_is_a_new_store() {
+        // `prepare_dir` writes the marker's temporary file and renames it.
+        // A crash between the two leaves a directory holding only that file,
+        // and nothing in the tree. It must open as a new store, not be
+        // refused as an older layout.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("utxo-store");
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join(SCHEMA_TMP_FILE), "2").unwrap();
+        let store = UtxoStore::open(&path).expect("a crash before the rename leaves a new store");
+        drop(store);
+        let marker = std::fs::read_to_string(path.join(SCHEMA_FILE)).unwrap();
+        assert_eq!(marker.trim(), UTXO_STORE_SCHEMA_VERSION.to_string());
+        assert!(!path.join(SCHEMA_TMP_FILE).exists());
+
+        // A directory holding anything else is still not new.
+        let other = dir.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join(SCHEMA_TMP_FILE), "2").unwrap();
+        std::fs::write(other.join("MANIFEST"), "x").unwrap();
+        assert!(matches!(
+            UtxoStore::open(&other),
+            Err(UtxoStoreError::SchemaMismatch { .. })
+        ));
+    }
+
     #[test]
     fn test_store_without_marker_is_rejected_by_every_open() {
         let dir = TempDir::new().unwrap();

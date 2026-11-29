@@ -555,31 +555,56 @@ pub(crate) fn encode_utxo_output(enc: &mut minicbor::Encoder<&mut Vec<u8>>, utxo
     }
 }
 
-/// An output's value: `coin`, or `[coin, {policy_id -> {asset_name -> quantity}}]`.
+/// An output's value, written by the serialization crate's `encode_value`: `coin`, or
+/// `[coin, {policy_id -> {asset_name -> quantity}}]`.  Haskell's `EncCBOR MaryValue` writes
+/// the multi-asset as `Map PolicyID (Map AssetName Integer)` through `encodeMap` (cardano-ledger
+/// f649f975 `eras/mary/impl/src/Cardano/Ledger/Mary/Value.hs:155-156`, `:342-350`), so both
+/// levels are in ascending key order and switch to the indefinite form above 23 entries
+/// (`libs/cardano-ledger-binary/src/Cardano/Ledger/Binary/Encoding/Encoder.hs:397-407`,
+/// `:430-444`).
 fn encode_utxo_value(enc: &mut minicbor::Encoder<&mut Vec<u8>>, utxo: &UtxoSnapshot) {
-    if utxo.multi_asset.is_empty() {
-        // Coin-only: encode as plain integer
-        enc.u64(utxo.lovelace).ok();
-    } else {
-        // Multi-asset: [coin, {policy_id -> {asset_name -> quantity}}]
-        enc.array(2).ok();
-        enc.u64(utxo.lovelace).ok();
-        enc.map(utxo.multi_asset.len() as u64).ok();
-        for (policy_id, assets) in &utxo.multi_asset {
-            enc.bytes(policy_id).ok();
-            enc.map(assets.len() as u64).ok();
-            for (asset_name, quantity) in assets {
-                enc.bytes(asset_name).ok();
-                enc.u64(*quantity).ok();
-            }
+    let mut multi_asset = dugite_primitives::value::MultiAsset::new();
+    for (policy_id, assets) in &utxo.multi_asset {
+        // A snapshot is built from a `TransactionOutput`, whose policy ids are `Hash28`.
+        let policy = dugite_primitives::hash::Hash28::try_from(policy_id.as_slice())
+            .expect("a UTxO snapshot's policy id is 28 bytes");
+        let entry = multi_asset.entry(policy).or_default();
+        for (asset_name, quantity) in assets {
+            entry.insert(
+                dugite_primitives::value::AssetName(asset_name.clone()),
+                *quantity,
+            );
         }
     }
+    let value = dugite_primitives::value::Value {
+        coin: dugite_primitives::value::Lovelace(utxo.lovelace),
+        multi_asset,
+    };
+    enc.writer_mut()
+        .extend_from_slice(&dugite_serialization::encode_value(&value));
 }
 
+/// Haskell's `encodeMap` threshold: a map of more than this many entries is written in the
+/// indefinite form (`Encoder.hs:440-444`, `lengthThreshold = 23`).
+const ENCODE_MAP_DEFINITE_MAX: usize = 23;
+
+/// A UTxO query result, `UTxO era` = `Map TxIn (TxOut era)` encoded with `encodeMap`
+/// (`libs/cardano-ledger-core/src/Cardano/Ledger/State/UTxO.hs:92`, `:112`; `EncCBOR (Map k v)`,
+/// `libs/cardano-ledger-binary/src/Cardano/Ledger/Binary/Encoding/EncCBOR.hs:315-316`):
+/// entries in ascending `TxIn` order (`TxId`, then `TxIx`; `TxIn.hs:77-78`), and the
+/// indefinite form above 23 entries.
 fn encode_utxo_by_address(enc: &mut minicbor::Encoder<&mut Vec<u8>>, utxos: &[UtxoSnapshot]) {
-    // Cardano wire format: Map<[tx_hash, index], TransactionOutput>
-    enc.map(utxos.len() as u64).ok();
-    for utxo in utxos {
+    let mut sorted: Vec<&UtxoSnapshot> = utxos.iter().collect();
+    sorted.sort_by(|a, b| {
+        (a.tx_hash.as_slice(), a.output_index).cmp(&(b.tx_hash.as_slice(), b.output_index))
+    });
+    let indefinite = sorted.len() > ENCODE_MAP_DEFINITE_MAX;
+    if indefinite {
+        enc.begin_map().ok();
+    } else {
+        enc.map(sorted.len() as u64).ok();
+    }
+    for utxo in sorted {
         // Key: [tx_hash, index]
         enc.array(2).ok();
         enc.bytes(&utxo.tx_hash).ok();
@@ -588,6 +613,9 @@ fn encode_utxo_by_address(enc: &mut minicbor::Encoder<&mut Vec<u8>>, utxos: &[Ut
         // Value: re-encoded, as Haskell re-encodes the stored output; the wire
         // bytes the output arrived in are not what cardano-node answers with.
         encode_utxo_output(enc, utxo);
+    }
+    if indefinite {
+        enc.end().ok();
     }
 }
 

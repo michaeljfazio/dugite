@@ -1357,129 +1357,53 @@ fn decode_pool_params_json(decoder: &mut minicbor::Decoder) -> serde_json::Value
     })
 }
 
-/// Decode a `script_ref` wire value (`tag(24) bstr(array(2)[variant, payload])`,
-/// see `dugite-node`'s `encode_script_ref`) at the decoder's current position
-/// and return its byte size per `dugite-ledger`'s `script_ref_byte_size`
-/// (`validation/scripts.rs`, CIP-0112): for a native script (`variant == 0`)
-/// the ENCODED byte span of `payload` (the CBOR value itself: the node writes a
-/// native script's original bytes there, and upstream measures exactly those,
-/// `originalBytesSize`); for a Plutus script
-/// (`variant` 1-4) the length of the raw program bytes inside the `payload`
-/// bstr, NOT the bstr's own CBOR header. Used by `query ref-script-size`.
-fn script_ref_wire_byte_size(decoder: &mut minicbor::Decoder) -> Result<u64> {
-    let _ = decoder.tag(); // tag(24)
-    let inner = decoder
-        .bytes()
-        .map_err(|e| anyhow::anyhow!("bad script_ref bstr: {e}"))?;
-    let mut inner_dec = minicbor::Decoder::new(inner);
-    let _ = inner_dec.array(); // array(2)[variant, payload]
-    let variant = inner_dec.u32().unwrap_or(0);
-    if variant == 0 {
-        let start = inner_dec.position();
-        inner_dec.skip().ok();
-        let end = inner_dec.position();
-        Ok((end - start) as u64)
-    } else {
-        let script_bytes = inner_dec.bytes().unwrap_or(&[]);
-        Ok(script_bytes.len() as u64)
-    }
+/// The total reference-script size of the outputs in a UTxO reply, as the ledger counts it
+/// (`originalBytesSize` for a native script, the program bytes for a Plutus script).  Used by
+/// `query ref-script-size`.
+fn ref_scripts_size(raw: &[u8]) -> Result<u64> {
+    Ok(super::utxo_reply::decode_utxo_reply(raw)?
+        .iter()
+        .filter_map(|entry| entry.output.script_ref.as_ref())
+        .map(super::utxo_reply::script_ref_size)
+        .sum())
 }
 
 fn print_utxo_result(raw: &[u8]) -> Result<()> {
-    // Parse MsgResult [4, [utxo_map]]
-    // Haskell LocalStateQuery codec: MsgResult = array(2)[4, payload]
-    // HFC EitherMismatch success = array(1)[result]  (discriminant is array LENGTH not a tag)
-    let mut decoder = minicbor::Decoder::new(raw);
-    let _ = decoder.array();
-    let tag = decoder.u32().unwrap_or(999);
-    if tag != 4 {
-        anyhow::bail!("Expected MsgResult tag 4, got {tag}");
-    }
+    print!("{}", format_utxo_result(raw)?);
+    Ok(())
+}
 
-    // Strip HFC EitherMismatch success wrapper.
-    // Haskell encodes success as array(1)[result], mismatch as array(2)[era1, era2].
-    // Discriminant is array LENGTH, not a leading integer tag.
-    let pos = decoder.position();
-    if let Ok(Some(1)) = decoder.array() {
-        // Success: array(1) wrapper consumed, result follows directly
-    } else {
-        // Not wrapped (top-level or QueryAnytime result) — reset
-        decoder.set_position(pos);
-    }
+/// Render a UTxO reply as `query utxo` prints it.  The reply is decoded by the shared
+/// [`super::utxo_reply::decode_utxo_reply`], which reads every output form a node sends.
+fn format_utxo_result(raw: &[u8]) -> Result<String> {
+    use dugite_primitives::transaction::OutputDatum;
+    use std::fmt::Write as _;
 
+    let entries = super::utxo_reply::decode_utxo_reply(raw)?;
+    let mut out = String::new();
     // cardano-cli header: TxHash is 64 chars wide, TxIx 4 chars, Amount fills the rest
-    println!(
+    writeln!(
+        out,
         "{:<64} {:<4}         Amount",
         "                           TxHash", "TxIx"
-    );
-    println!("{}", "-".repeat(86));
-
-    // UTxO result: CBOR Map<[tx_hash, index], TransactionOutput>
-    //
-    // Use decode_map_entries to handle both definite- and indefinite-length
-    // outer maps.  The Dugite N2C server currently emits definite-length maps,
-    // but a Haskell node may emit indefinite-length maps; both must work so
-    // `dugite-cli` is usable against either node.
-    decode_map_entries(&mut decoder, |dec| {
-        // Key: [tx_hash_bytes, output_index]
-        let _ = dec.array(); // consume array(2)
-        let tx_hash = hex::encode(dec.bytes().unwrap_or(&[]));
-        let output_index = dec.u32().unwrap_or(0);
-
-        // Value: PostAlonzo TransactionOutput as CBOR map
-        // {0: address_bytes, 1: value, 2?: datum_option, 3?: script_ref}
-        // Value field 1: plain integer for ADA-only, [coin, multiasset_map] for multi-asset.
-        let mut lovelace = 0u64;
-        let mut has_datum = false;
-
-        decode_map_entries(dec, |inner| {
-            let key = inner.u32().unwrap_or(999);
-            match key {
-                0 => {
-                    // address bytes — skip
-                    inner.skip().ok();
-                }
-                1 => {
-                    // value: either integer (ADA-only) or [coin, multiasset_map]
-                    let val_pos = inner.position();
-                    if let Ok(coin) = inner.u64() {
-                        lovelace = coin;
-                    } else {
-                        inner.set_position(val_pos);
-                        if let Ok(Some(_)) = inner.array() {
-                            lovelace = inner.u64().unwrap_or(0);
-                            inner.skip().ok(); // skip multiasset map
-                        }
-                    }
-                }
-                2 => {
-                    // datum_option present
-                    has_datum = true;
-                    inner.skip().ok();
-                }
-                3 => {
-                    // script_ref
-                    inner.skip().ok();
-                }
-                _ => {
-                    inner.skip().ok();
-                }
-            }
-            Ok(())
-        })?;
-
+    )?;
+    writeln!(out, "{}", "-".repeat(86))?;
+    for entry in entries {
+        let tx_hash = hex::encode(entry.input.transaction_id.as_ref());
+        let output_index = entry.input.index;
+        let lovelace = entry.output.value.coin.0;
         // cardano-cli amount format: "<lovelace> lovelace + TxOutDatumNone"
-        // (or "+ TxOutDatumInline ..." for inline datums)
-        let datum_suffix = if has_datum {
-            "+ TxOutDatumInline"
-        } else {
-            "+ TxOutDatumNone"
+        let datum_suffix = match entry.output.datum {
+            OutputDatum::None => "+ TxOutDatumNone",
+            OutputDatum::DatumHash(_) => "+ TxOutDatumHash",
+            OutputDatum::InlineDatum { .. } => "+ TxOutDatumInline",
         };
-        println!("{tx_hash:<64} {output_index:<4} {lovelace} lovelace {datum_suffix}");
-        Ok(())
-    })?;
-
-    Ok(())
+        writeln!(
+            out,
+            "{tx_hash:<64} {output_index:<4} {lovelace} lovelace {datum_suffix}"
+        )?;
+    }
+    Ok(out)
 }
 
 impl QueryCmd {
@@ -4075,23 +3999,7 @@ impl QueryCmd {
                     .map_err(|e| anyhow::anyhow!("Failed to query UTxO: {e}"))?;
                 release_and_done(&mut client).await;
 
-                let mut decoder = enter_msg_result(&raw)?;
-                let mut total_size: u64 = 0;
-                decode_map_entries(&mut decoder, |dec| {
-                    let _ = dec.array(); // TxIn [hash, index]
-                    dec.bytes().ok();
-                    dec.u32().ok();
-
-                    decode_map_entries(dec, |inner| {
-                        let key = inner.u32().unwrap_or(999);
-                        if key == 3 {
-                            total_size += script_ref_wire_byte_size(inner)?;
-                        } else {
-                            inner.skip().ok();
-                        }
-                        Ok(())
-                    })
-                })?;
+                let total_size = ref_scripts_size(&raw)?;
 
                 if output_text {
                     let rendered = total_size.to_string();
@@ -5172,45 +5080,84 @@ mod tests {
         );
     }
 
+    /// A reply the node's N2C encoder produced, committed under
+    /// `tests/fixtures/n2c_utxo_replies/` and pinned to the encoder by `dugite-node`'s
+    /// `n2c_utxo_reply_fixtures_are_the_node_encoders_output`.
+    fn reply_fixture(name: &str) -> Vec<u8> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/n2c_utxo_replies")
+            .join(format!("{name}.hex"));
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        hex::decode(text.trim()).expect("fixture is hex")
+    }
+
+    /// `query utxo` reads every output form the node sends: the real preprod Babbage map
+    /// with a native reference script (8ec13824#0), the Shelley `[address, coin]` and the
+    /// Alonzo `[address, value, datum_hash]` whose 24-entry multi-asset maps are indefinite.
     #[test]
-    fn test_print_utxo_result_parses_post_alonzo_entries() {
-        // MsgResult [4, [ {[txhash, ix]: {0: addr, 1: coin}} ]] with one
-        // ADA-only output and one multi-asset output — both value shapes the
-        // parser must handle.
-        let mut buf = Vec::new();
-        let mut enc = minicbor::Encoder::new(&mut buf);
-        enc.array(2).unwrap();
-        enc.u32(4).unwrap();
-        enc.array(1).unwrap(); // HFC success wrapper
-        enc.map(2).unwrap();
+    fn test_format_utxo_result_reads_every_output_form() {
+        let text = format_utxo_result(&reply_fixture("output_forms")).unwrap();
+        let rows: Vec<&str> = text.lines().skip(2).collect();
+        assert_eq!(
+            rows,
+            vec![
+                format!(
+                    "{:<64} {:<4} {} lovelace + TxOutDatumNone",
+                    "8ec1382498ff6e73cbbc9da5386b40aa9158a5f3cf30550723b73041235ea451",
+                    0,
+                    OUTPUT_C_LOVELACE
+                ),
+                format!(
+                    "{:<64} {:<4} 2000000 lovelace + TxOutDatumNone",
+                    "a1".repeat(32),
+                    0
+                ),
+                format!(
+                    "{:<64} {:<4} 3000000 lovelace + TxOutDatumHash",
+                    "a2".repeat(32),
+                    1
+                ),
+            ]
+        );
+    }
 
-        // Entry 1: ADA-only.
-        enc.array(2).unwrap();
-        enc.bytes(&[0xAA; 32]).unwrap();
-        enc.u32(0).unwrap();
-        enc.map(2).unwrap();
-        enc.u32(0).unwrap();
-        enc.bytes(&[0x01; 29]).unwrap(); // address
-        enc.u32(1).unwrap();
-        enc.u64(5_000_000).unwrap(); // plain coin
+    /// The lovelace of the real preprod output 8ec13824#0 (block 5182921).
+    const OUTPUT_C_LOVELACE: u64 = 40_000_000;
 
-        // Entry 2: multi-asset value [coin, {policy: {name: qty}}].
-        enc.array(2).unwrap();
-        enc.bytes(&[0xBB; 32]).unwrap();
-        enc.u32(1).unwrap();
-        enc.map(2).unwrap();
-        enc.u32(0).unwrap();
-        enc.bytes(&[0x02; 29]).unwrap();
-        enc.u32(1).unwrap();
-        enc.array(2).unwrap();
-        enc.u64(2_000_000).unwrap();
-        enc.map(1).unwrap();
-        enc.bytes(&[0x03; 28]).unwrap(); // policy id
-        enc.map(1).unwrap();
-        enc.bytes(b"token").unwrap();
-        enc.u64(9).unwrap();
+    /// More than 23 UTxOs: the node writes the UTxO map in the indefinite form.
+    #[test]
+    fn test_format_utxo_result_reads_an_indefinite_utxo_map() {
+        let text = format_utxo_result(&reply_fixture("many_utxos")).unwrap();
+        let rows: Vec<&str> = text.lines().skip(2).collect();
+        assert_eq!(rows.len(), 26);
+        for (i, row) in (1..=26u64).zip(&rows) {
+            assert_eq!(
+                *row,
+                format!(
+                    "{:<64} {:<4} {} lovelace + TxOutDatumNone",
+                    hex::encode([i as u8; 32]),
+                    i,
+                    i * 1_000_000
+                )
+            );
+        }
+    }
 
-        // The full nested structure must decode without error.
-        print_utxo_result(&buf).unwrap();
+    #[test]
+    fn test_format_utxo_result_empty_reply_prints_only_the_header() {
+        let text = format_utxo_result(&reply_fixture("empty")).unwrap();
+        assert_eq!(text.lines().count(), 2);
+    }
+
+    /// `query ref-script-size` counts the native script's original bytes (5126 for the
+    /// real script a5dd2449…), and nothing for the outputs without one.
+    #[test]
+    fn test_ref_scripts_size_reads_every_output_form() {
+        assert_eq!(
+            ref_scripts_size(&reply_fixture("output_forms")).unwrap(),
+            5126
+        );
+        assert_eq!(ref_scripts_size(&reply_fixture("many_utxos")).unwrap(), 0);
     }
 }

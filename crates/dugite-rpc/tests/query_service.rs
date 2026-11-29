@@ -763,3 +763,116 @@ async fn search_utxos_asset_policy_returns_empty_when_no_matching_utxo() {
     assert!(resp.items.is_empty());
     server.stop().await;
 }
+
+// ─── native_bytes ────────────────────────────────────────────────────────
+//
+// `native_bytes` is the output as cardano-node re-encodes a stored output
+// (cardano-ledger f649f975 `EncCBOR (BabbageTxOut era)`,
+// `eras/babbage/impl/src/Cardano/Ledger/Babbage/TxOut.hs:501-506`), never the
+// bytes the output arrived in: those are not kept across a restart, so echoing
+// them made the answer depend on whether the node had restarted.
+
+/// A base address whose stake credential is `[0xBB; 28]`.
+fn base_address_bytes() -> Vec<u8> {
+    let mut a = vec![0x00u8];
+    a.extend_from_slice(&[0xAA; 28]);
+    a.extend_from_slice(&[0xBB; 28]);
+    a
+}
+
+/// An ADA-only output as it arrived on the wire, written as a Babbage map
+/// `{0: address, 1: 2_500_000}`, decoded the way the node decodes it.
+fn output_written_as_a_map() -> TransactionOutput {
+    let mut wire = vec![0xa2, 0x00, 0x58, 0x39];
+    wire.extend(base_address_bytes());
+    wire.extend([0x01, 0x1a, 0x00, 0x26, 0x25, 0xa0]);
+    let out = dugite_serialization::decode_transaction_output(6, &wire).unwrap();
+    assert_eq!(out.raw_cbor.as_deref(), Some(wire.as_slice()));
+    out
+}
+
+/// Haskell's re-encode of that output: `[address, coin]`.
+fn haskell_reencode() -> Vec<u8> {
+    let mut b = vec![0x82, 0x58, 0x39];
+    b.extend(base_address_bytes());
+    b.extend([0x1a, 0x00, 0x26, 0x25, 0xa0]);
+    b
+}
+
+#[tokio::test]
+async fn read_utxos_native_bytes_are_the_reencoded_output_not_its_wire_bytes() {
+    use dugite_rpc::proto::v1beta::query::query_service_client::QueryServiceClient;
+    use dugite_rpc::proto::v1beta::query::{ReadUtxosRequest, TxoRef};
+
+    let mut mock = make_mock();
+    let tx_hash = Hash32::from_bytes([9u8; 32]);
+    let output = output_written_as_a_map();
+    let wire = output.raw_cbor.clone().unwrap();
+    mock.utxos.insert((tx_hash, 0), output);
+    let server = TestServer::start(mock).await;
+    let mut client = QueryServiceClient::new(server.channel().await);
+    let resp = client
+        .read_utxos(ReadUtxosRequest {
+            keys: vec![TxoRef {
+                hash: tx_hash.as_ref().to_vec(),
+                index: 0,
+            }],
+            field_mask: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(resp.items.len(), 1);
+    assert_eq!(resp.items[0].native_bytes, haskell_reencode());
+    assert_ne!(resp.items[0].native_bytes, wire);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn search_utxos_native_bytes_are_the_reencoded_output_not_its_wire_bytes() {
+    use dugite_rpc::proto::v1beta::cardano::{AddressPattern, TxOutputPattern};
+    use dugite_rpc::proto::v1beta::query::query_service_client::QueryServiceClient;
+    use dugite_rpc::proto::v1beta::query::{
+        any_utxo_pattern, AnyUtxoPattern, SearchUtxosRequest, UtxoPredicate,
+    };
+
+    let mut mock = make_mock();
+    let output = output_written_as_a_map();
+    let wire = output.raw_cbor.clone().unwrap();
+    mock.utxos
+        .insert((Hash32::from_bytes([9u8; 32]), 0), output);
+    let server = TestServer::start(mock).await;
+    let mut client = QueryServiceClient::new(server.channel().await);
+    let resp = client
+        .search_utxos(SearchUtxosRequest {
+            predicate: Some(UtxoPredicate {
+                r#match: Some(AnyUtxoPattern {
+                    utxo_pattern: Some(any_utxo_pattern::UtxoPattern::Cardano(TxOutputPattern {
+                        address: Some(AddressPattern {
+                            exact_address: None,
+                            payment_part: None,
+                            delegation_part: Some(vec![0xBB; 28]),
+                        }),
+                        asset: None,
+                    })),
+                }),
+                not: vec![],
+                all_of: vec![],
+                any_of: vec![],
+            }),
+            field_mask: None,
+            max_items: None,
+            start_token: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        resp.items.len(),
+        1,
+        "the base address matches its stake credential"
+    );
+    assert_eq!(resp.items[0].native_bytes, haskell_reencode());
+    assert_ne!(resp.items[0].native_bytes, wire);
+    server.stop().await;
+}
