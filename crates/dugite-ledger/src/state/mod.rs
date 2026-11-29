@@ -29,6 +29,7 @@ pub mod test_fixtures;
 // path (apply_bench / node). Gated identically to its definition.
 #[cfg(feature = "parallel-verification")]
 pub use apply::apply_phase2_outcomes;
+pub use apply::{phase1_count_and_continue_enabled, PHASE1_DIVERGENCES_COUNTED};
 
 // Re-export governance free functions and types for use by tests
 #[cfg(test)]

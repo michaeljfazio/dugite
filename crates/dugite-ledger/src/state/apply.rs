@@ -31,7 +31,7 @@ use dugite_primitives::era::Era;
 use dugite_primitives::time::EpochNo;
 use dugite_primitives::value::Lovelace;
 use std::sync::Arc;
-use tracing::{debug, trace, warn};
+use tracing::{debug, error, trace, warn};
 
 /// Maximum total reference script size allowed in a single transaction.
 ///
@@ -57,6 +57,44 @@ fn phase2_collect_fatal_enabled() -> bool {
             .unwrap_or(true)
     })
 }
+
+/// Operator survey switch, default OFF: `DUGITE_PHASE1_COUNT_AND_CONTINUE=1`
+/// applies a block whose transactions fail Phase-1 validation instead of
+/// refusing it, and logs and counts every such transaction
+/// ([`PHASE1_DIVERGENCES_COUNTED`], exported as
+/// `dugite_phase1_divergences_counted_total`). One sync then lists every block
+/// the default would halt on, instead of stopping at the first.
+///
+/// This is NOT cardano-node behaviour: a block cardano-node refuses is
+/// accepted, and the ledger may diverge from that point. It is for surveying a
+/// chain for false rejections, never for a node that forges or serves others.
+/// It is narrower than `DUGITE_TRUSTED_CATCHUP=1`, which skips validation of
+/// fetched blocks entirely: every block is still validated, Phase-2 handling
+/// (including the block-fatal collection error) is unchanged, and decode,
+/// header and body checks still refuse. Read once per process.
+pub fn phase1_count_and_continue_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let on = std::env::var("DUGITE_PHASE1_COUNT_AND_CONTINUE")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        if on {
+            warn!(
+                "DUGITE_PHASE1_COUNT_AND_CONTINUE is set: a fetched block whose \
+                 transactions fail Phase-1 validation is APPLIED, and each failure is \
+                 logged and counted. cardano-node refuses such a block; this ledger may \
+                 diverge from the chain. Use it only to survey a chain."
+            );
+        }
+        on
+    })
+}
+
+/// Transactions of confirmed blocks that failed Phase-1 validation and were
+/// applied anyway under [`phase1_count_and_continue_enabled`]. Always 0 by
+/// default.
+pub static PHASE1_DIVERGENCES_COUNTED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 /// `true` for the validator errors that describe the Phase-2 (Plutus)
 /// outcome rather than a Phase-1 predicate: the `is_valid` tag disagreeing
@@ -103,13 +141,43 @@ fn reject_or_tolerate_confirmed_tx_errors(
     tx: &dugite_primitives::transaction::Transaction,
     errors: Vec<ValidationError>,
 ) -> Result<(), LedgerError> {
+    reject_or_tolerate_confirmed_tx_errors_with(
+        block,
+        tx,
+        errors,
+        phase1_count_and_continue_enabled(),
+    )
+}
+
+/// [`reject_or_tolerate_confirmed_tx_errors`] with the survey switch passed
+/// in, so both settings are testable in one process.
+fn reject_or_tolerate_confirmed_tx_errors_with(
+    block: &Block,
+    tx: &dugite_primitives::transaction::Transaction,
+    mut errors: Vec<ValidationError>,
+    count_and_continue: bool,
+) -> Result<(), LedgerError> {
     if errors.iter().any(|e| !is_phase2_outcome_error(e)) {
         let err_str: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
-        return Err(LedgerError::BlockTxValidationFailed {
-            slot: block.slot().0,
-            tx_hash: tx.hash.to_hex(),
-            errors: err_str.join("; "),
-        });
+        if count_and_continue {
+            PHASE1_DIVERGENCES_COUNTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            error!(
+                tx_hash = %tx.hash.to_hex(),
+                slot = block.slot().0,
+                block = block.block_number().0,
+                era = ?block.era,
+                errors = %err_str.join("; "),
+                "Phase-1 validation divergence on confirmed block (count-and-continue)"
+            );
+            // The Phase-2 outcomes of the same tx are still decided below.
+            errors.retain(is_phase2_outcome_error);
+        } else {
+            return Err(LedgerError::BlockTxValidationFailed {
+                slot: block.slot().0,
+                tx_hash: tx.hash.to_hex(),
+                errors: err_str.join("; "),
+            });
+        }
     }
     for e in &errors {
         match e {
@@ -4821,6 +4889,62 @@ mod tests {
             ),
             Err(LedgerError::Phase2CollectErrors { .. })
         ));
+    }
+
+    /// The Phase-1 survey switch: off by default, where a Phase-1 failure
+    /// refuses the block and nothing is counted. On, the failure is counted
+    /// and the tx's Phase-2 outcomes are still decided, so a Babbage+
+    /// collection error stays block-fatal.
+    #[test]
+    fn test_phase1_count_and_continue_is_off_by_default_and_counts_when_on() {
+        use std::sync::atomic::Ordering;
+        if std::env::var_os("DUGITE_PHASE1_COUNT_AND_CONTINUE").is_none() {
+            assert!(
+                !phase1_count_and_continue_enabled(),
+                "the default is block-fatal"
+            );
+        }
+        let block = make_test_block(Era::Conway, 1_000, 1, 9, 0, vec![]);
+        let tx = make_simple_tx(0x68, vec![], vec![], 0);
+        let phase1 = || ValidationError::InputNotFound("x#0".to_string());
+        let collect = || ValidationError::Phase2CollectError("c".to_string());
+        let counted = || PHASE1_DIVERGENCES_COUNTED.load(Ordering::Relaxed);
+
+        // Off: refused, not counted.
+        let before = counted();
+        assert!(matches!(
+            reject_or_tolerate_confirmed_tx_errors_with(&block, &tx, vec![phase1()], false),
+            Err(LedgerError::BlockTxValidationFailed { .. })
+        ));
+        assert_eq!(counted(), before, "nothing is counted by default");
+
+        // On: applied and counted.
+        assert!(
+            reject_or_tolerate_confirmed_tx_errors_with(&block, &tx, vec![phase1()], true).is_ok()
+        );
+        assert_eq!(counted(), before + 1);
+
+        // On, with a collection error beside it: still block-fatal, still counted.
+        assert!(matches!(
+            reject_or_tolerate_confirmed_tx_errors_with(
+                &block,
+                &tx,
+                vec![phase1(), collect()],
+                true
+            ),
+            Err(LedgerError::Phase2CollectErrors { .. })
+        ));
+        assert_eq!(counted(), before + 2);
+
+        // A tx with only Phase-2 outcomes is not a Phase-1 divergence.
+        assert!(reject_or_tolerate_confirmed_tx_errors_with(
+            &block,
+            &tx,
+            vec![ValidationError::ScriptFailed("budget".to_string())],
+            true
+        )
+        .is_ok());
+        assert_eq!(counted(), before + 2);
     }
 
     #[test]

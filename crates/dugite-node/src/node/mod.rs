@@ -1752,6 +1752,9 @@ impl Node {
         // it (see `utxo_store_is_usable`). `wipe_utxo_store_before_replay` is
         // honoured in the LSM block further down.
         let mut wipe_utxo_store_before_replay = false;
+        // Read (and, when set, announce) the Phase-1 survey switch at start-up
+        // rather than at the first refused block.
+        let _ = dugite_ledger::state::phase1_count_and_continue_enabled();
         let lsm = matches!(
             args.storage_config.utxo.backend,
             dugite_storage::UtxoBackend::Lsm
