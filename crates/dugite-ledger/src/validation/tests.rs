@@ -19308,6 +19308,136 @@ mod tests {
             check_both_ways(&tx, &utxo, h);
         }
 
+        /// The vote and proposal purposes are checked by two rules: the
+        /// missing-script legs of Rule 9b (#1288) and Rule 13's native
+        /// evaluation. Haskell's two are disjoint by construction:
+        /// `babbageMissingScripts` reports needed \ provided
+        /// (`Babbage/Rules/Utxow.hs:200-208`), and `validateFailedBabbageScripts`
+        /// evaluates provided ∩ needed (`Utxow.hs:211-229`). So an unprovided
+        /// script is `MissingScriptWitnessesUTXOW` only, and a provided failing
+        /// one is `ScriptWitnessNotValidatingUTXOW` only. Both rules must use the
+        /// SAME provided set, including the Dijkstra sub-tx rules: a sub-tx
+        /// native reference script counts, and a sub-tx witness script does not
+        /// (#1289).
+        #[test]
+        fn vote_and_proposal_scripts_are_missing_xor_failing() {
+            #[derive(Clone, Copy, Debug)]
+            enum Purpose {
+                DRepVote,
+                CcVote,
+                Guardrail,
+            }
+            #[derive(Clone, Copy, Debug, PartialEq)]
+            enum Source {
+                NotProvided,
+                Witness,
+                Reference,
+                SubTxReference,
+                SubTxWitness,
+            }
+            let script = pubkey_script();
+            let h = hash_of(&script);
+            let hex = h.to_hex();
+            for purpose in [Purpose::DRepVote, Purpose::CcVote, Purpose::Guardrail] {
+                for source in [
+                    Source::NotProvided,
+                    Source::Witness,
+                    Source::Reference,
+                    Source::SubTxReference,
+                    Source::SubTxWitness,
+                ] {
+                    let utxo = utxo_with_ref(&script);
+                    let mut tx = make_simple_tx(txin(FUND_ID), 9_800_000, 200_000);
+                    if matches!(source, Source::SubTxReference | Source::SubTxWitness) {
+                        tx.era = dugite_primitives::era::Era::Dijkstra;
+                    }
+                    match source {
+                        Source::NotProvided => {}
+                        Source::Witness => tx.witness_set.native_scripts.push(script.clone()),
+                        Source::Reference => tx.body.reference_inputs.push(txin(REF_ID)),
+                        Source::SubTxReference => tx.body.sub_transactions.push(SubTransaction {
+                            tx_id: Hash32::from_bytes([0x6A; 32]),
+                            reference_inputs: vec![txin(REF_ID)],
+                            ..Default::default()
+                        }),
+                        Source::SubTxWitness => tx.body.sub_transactions.push(SubTransaction {
+                            tx_id: Hash32::from_bytes([0x6B; 32]),
+                            witness_set: TransactionWitnessSet {
+                                native_scripts: vec![script.clone()],
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        }),
+                    }
+                    let action = GovActionId {
+                        transaction_id: Hash32::from_bytes([0xB2; 32]),
+                        action_index: 0,
+                    };
+                    let ballot = VotingProcedure {
+                        vote: Vote::Yes,
+                        anchor: None,
+                    };
+                    match purpose {
+                        Purpose::DRepVote | Purpose::CcVote => {
+                            let voter = if matches!(purpose, Purpose::DRepVote) {
+                                Voter::DRep(Credential::Script(h))
+                            } else {
+                                Voter::ConstitutionalCommittee(Credential::Script(h))
+                            };
+                            tx.body
+                                .voting_procedures
+                                .insert(voter, BTreeMap::from([(action, ballot)]));
+                        }
+                        Purpose::Guardrail => {
+                            tx.body.proposal_procedures.push(ProposalProcedure {
+                                deposit: ProtocolParameters::mainnet_defaults().gov_action_deposit,
+                                return_addr: make_reward_account_vkey(Hash28::from_bytes(
+                                    [0x11; 28],
+                                )),
+                                gov_action: GovAction::ParameterChange {
+                                    prev_action_id: None,
+                                    protocol_param_update: Box::new(ProtocolParamUpdate::default()),
+                                    policy_hash: Some(h),
+                                },
+                                anchor: Anchor {
+                                    url: "https://example.com".to_string(),
+                                    data_hash: Hash32::from_bytes([0xD0; 32]),
+                                },
+                            });
+                        }
+                    }
+                    let counts = !matches!(source, Source::NotProvided | Source::SubTxWitness);
+                    for signed in [false, true] {
+                        let mut tx = tx.clone();
+                        if signed {
+                            sign_with_native_key(&mut tx);
+                        }
+                        let errors = validate(&tx, &utxo);
+                        let missing = errors
+                            .iter()
+                            .filter(|e| {
+                                matches!(e, ValidationError::MissingScriptWitness(x) if *x == hex)
+                            })
+                            .count();
+                        let failed = native_failures(&errors);
+                        let ctx = format!("{purpose:?} {source:?} signed={signed}: {errors:?}");
+                        if counts {
+                            assert_eq!(missing, 0, "provided must not be missing: {ctx}");
+                            let want: Vec<Vec<String>> = if signed {
+                                vec![]
+                            } else {
+                                vec![vec![hex.clone()]]
+                            };
+                            assert_eq!(failed, want, "{ctx}");
+                        } else {
+                            assert_eq!(missing, 1, "unprovided must be missing once: {ctx}");
+                            assert!(failed.is_empty(), "unprovided must not be evaluated: {ctx}");
+                        }
+                    }
+                }
+            }
+        }
+
         /// Dijkstra: a `RequireGuard` reference script is evaluated against
         /// the tx's DECLARED guards (`validateDijkstraNativeScript`,
         /// `eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/Tx.hs:327-337`).
