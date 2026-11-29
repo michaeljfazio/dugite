@@ -330,7 +330,6 @@ fn block_of(tx: Transaction) -> Block {
             nonce_vrf_output: vec![],
             nonce_vrf_proof: vec![],
             prev_nonce: None,
-            raw_header_body: None,
             block_number: BlockNo(1),
             slot: SlotNo(1),
             epoch_nonce: Hash32::ZERO,
