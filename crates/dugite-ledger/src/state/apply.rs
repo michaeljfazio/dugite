@@ -3184,6 +3184,62 @@ mod tests {
         }
     }
 
+    /// A TxIn that is both a spending and a reference input is counted ONCE in
+    /// the block total (`txNonDistinctRefScriptsSize` unions the two sets by
+    /// TxIn). Six transactions each hold a 150 KiB script on one such TxIn:
+    /// 900 KiB deduplicated (within 1 MiB), 1800 KiB if the overlap is counted
+    /// twice. Driven through `apply_block` under `ValidateAll`; the block may
+    /// still fail for unrelated reasons, but never with the block-level
+    /// ref-script error.
+    #[test]
+    fn test_ref_script_size_per_block_overlapping_txin_counted_once() {
+        for pv in [10u64, 11] {
+            let mut params = ProtocolParameters::mainnet_defaults();
+            params.protocol_version_major = pv;
+            let mut state = LedgerState::new(params);
+
+            let script_bytes = vec![0u8; 150 * 1024];
+            let mut txs = Vec::new();
+            for i in 0u8..6 {
+                let inp = TransactionInput {
+                    transaction_id: Hash32::from_bytes([0x19u8 + i; 32]),
+                    index: 0,
+                };
+                let out = TransactionOutput {
+                    address: Address::Enterprise(EnterpriseAddress {
+                        network: NetworkId::Mainnet,
+                        payment: Credential::VerificationKey(Hash28::from_bytes([0x19u8 + i; 28])),
+                    }),
+                    value: Value {
+                        coin: Lovelace(2_000_000),
+                        multi_asset: Default::default(),
+                    },
+                    datum: OutputDatum::None,
+                    script_ref: Some(ScriptRef::PlutusV2(script_bytes.clone())),
+                    is_legacy: false,
+                    raw_cbor: None,
+                };
+                seed_utxo(&mut state, inp.clone(), out);
+
+                let mut tx =
+                    make_simple_tx(0xA0 + i, vec![inp.clone()], vec![make_output(1_000_000)], 0);
+                tx.body.reference_inputs = vec![inp];
+                txs.push(tx);
+            }
+
+            let block = make_test_block(Era::Conway, 1_000, 1, pv, 0, txs);
+            if let Err(LedgerError::BlockTxValidationFailed { errors, .. }) =
+                state.apply_block(&block, BlockValidationMode::ValidateAll)
+            {
+                assert!(
+                    !errors.contains("BodyRefScriptsSizeTooBig"),
+                    "pv{pv}: six overlapped 150 KiB scripts are 900 KiB once-counted \
+                     and must not trip the 1 MiB block limit, got: {errors}"
+                );
+            }
+        }
+    }
+
     // ── Test 10: Block ExUnits memory budget exceeded ─────────────────────────
 
     #[test]
