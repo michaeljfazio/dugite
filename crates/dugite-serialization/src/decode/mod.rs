@@ -81,7 +81,7 @@ pub use era_shelley::pre_conway_ppu_from_cbor;
 /// Decode a native (timelock) script from its bare CBOR array encoding.
 /// Re-exported so the Mithril / Haskell-import UTxO loader can reconstruct a
 /// typed `ScriptRef::NativeScript` from a MemPack reference-script blob.
-pub use era_conway::decode_native_script_cbor;
+pub use era_conway::{decode_native_script_cbor, decode_native_script_cbor_for_era};
 
 /// Extract the original wire bytes of native scripts (witness-set key 1, and a
 /// reference script in an output) so the ledger can hash them over their ORIGINAL
@@ -366,7 +366,8 @@ pub fn decode_transaction_output(
         3 => era_alonzo::decode_alonzo_tx_output_standalone(cbor, Era::Mary),
         4 => era_alonzo::decode_alonzo_tx_output_standalone(cbor, Era::Alonzo),
         5 => era_babbage::decode_babbage_tx_output_standalone(cbor),
-        6 | 7 => era_conway::decode_conway_tx_output_standalone(cbor),
+        6 => era_conway::decode_conway_tx_output_standalone(cbor, Era::Conway),
+        7 => era_conway::decode_conway_tx_output_standalone(cbor, Era::Dijkstra),
         n => Err(SerializationError::CborDecode(format!(
             "decode_transaction_output: unsupported era id: {n}"
         ))),
