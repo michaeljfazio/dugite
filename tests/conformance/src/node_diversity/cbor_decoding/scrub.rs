@@ -38,7 +38,6 @@ pub const PRESERVED_BYTES_FIELDS: &[(&str, &str)] = &[
     ("TransactionWitnessSet", "raw_plutus_data_cbor"),
     ("TransactionWitnessSet", "original_script_data_hash"),
     ("AuxiliaryData", "raw_cbor"),
-    ("BlockHeader", "raw_header_body"),
     ("Block", "raw_cbor"),
 ];
 
@@ -377,20 +376,14 @@ impl Scrub for Transaction {
     }
 }
 
+/// A header keeps none of its input bytes: the header hash is computed at decode and the KES
+/// message is the re-encoding of the decoded body.
 impl Scrub for BlockHeader {
     fn scrub(&mut self) -> Vec<&'static str> {
-        if self.raw_header_body.take().is_some() {
-            vec!["BlockHeader.raw_header_body"]
-        } else {
-            Vec::new()
-        }
+        Vec::new()
     }
     fn populated(&self) -> Vec<&'static str> {
-        if self.raw_header_body.is_some() {
-            vec!["BlockHeader.raw_header_body"]
-        } else {
-            Vec::new()
-        }
+        Vec::new()
     }
 }
 
