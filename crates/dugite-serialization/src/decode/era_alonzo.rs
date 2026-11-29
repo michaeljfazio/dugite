@@ -72,14 +72,13 @@ use crate::decode::tree::{into_pairs, read_tree, Frame, Open};
 use crate::error::SerializationError;
 use dugite_primitives::address::Address;
 use dugite_primitives::block::{Block, BlockHeader, OperationalCert, ProtocolVersion, VrfOutput};
-use dugite_primitives::credentials::Credential;
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::{blake2b_256, Hash28, Hash32};
 use dugite_primitives::time::{BlockNo, SlotNo};
 use dugite_primitives::transaction::{
-    AuxiliaryData, BootstrapWitness, Certificate, ExUnits, MIRSource, MIRTarget, NativeScript,
-    OutputDatum, PlutusData, PoolParams, Redeemer, RedeemerTag, Transaction, TransactionBody,
-    TransactionInput, TransactionMetadatum, TransactionOutput, TransactionWitnessSet, VKeyWitness,
+    AuxiliaryData, BootstrapWitness, Certificate, NativeScript, OutputDatum, PlutusData, Redeemer,
+    RedeemerTag, Transaction, TransactionBody, TransactionInput, TransactionMetadatum,
+    TransactionOutput, TransactionWitnessSet, VKeyWitness,
 };
 use dugite_primitives::value::{AssetName, Lovelace, Value};
 use minicbor::data::Type;
@@ -142,15 +141,25 @@ pub(crate) fn decode_alonzo_family_block(
     has_invalid_txs: bool,
     mode: DecodeMode,
 ) -> Result<Block, SerializationError> {
-    let mut r = Reader::new(inner_cbor);
+    decode_alonzo_family_block_spans(inner_cbor, era, has_invalid_txs, mode, None)
+}
 
+/// [`decode_alonzo_family_block`], additionally recording the `(start, end)` offsets (into
+/// `inner_cbor`) of each body component into `spans`: the typed measure of the segments the
+/// block-body hash covers.
+pub(crate) fn decode_alonzo_family_block_spans(
+    inner_cbor: &[u8],
+    era: Era,
+    has_invalid_txs: bool,
+    mode: DecodeMode,
+    mut spans: Option<&mut Vec<(usize, usize)>>,
+) -> Result<Block, SerializationError> {
+    let mut r = Reader::for_era(inner_cbor, era);
+
+    // Haskell `decodeRecordNamed "Block" (const blockSize)`: definite, or indefinite with the
+    // break after the last component.
     let expected_len = if has_invalid_txs { 5 } else { 4 };
-    let block_arr = r.read_array_header()?;
-    if !matches!(block_arr, Some(n) if n == expected_len) {
-        return Err(SerializationError::CborDecode(format!(
-            "{era:?} block: expected array({expected_len}), got {block_arr:?}"
-        )));
-    }
+    let block_indef = r.read_record_header("alonzo-family block", expected_len)?;
 
     // -------------------------------------------------------------------------
     // 1. Header
@@ -172,6 +181,7 @@ pub(crate) fn decode_alonzo_family_block(
     // skipped every body, and then misread the first tx body (a map) as the
     // witness array — "expected array, got map at position 1007". Read until the
     // break byte for the indefinite case (matches the Shelley decoder fix).
+    let bodies_start = r.position();
     let tx_count_hdr = r.read_array_header()?;
     let alloc_cap = r.safe_alloc_capacity(tx_count_hdr.unwrap_or(0));
     let mut raw_bodies: Vec<Vec<u8>> = Vec::with_capacity(alloc_cap);
@@ -192,10 +202,14 @@ pub(crate) fn decode_alonzo_family_block(
         parsed_bodies.push(body.value);
         bi += 1;
     }
+    if let Some(spans) = spans.as_mut() {
+        spans.push((bodies_start, r.position()));
+    }
 
     // -------------------------------------------------------------------------
     // 3. tx_witness_sets — DEFINITE OR INDEFINITE.
     // -------------------------------------------------------------------------
+    let witnesses_start = r.position();
     let witness_count_hdr = r.read_array_header()?;
     let ws_alloc_cap = r.safe_alloc_capacity(witness_count_hdr.unwrap_or(0));
     let mut raw_witnesses: Vec<Vec<u8>> = Vec::with_capacity(ws_alloc_cap);
@@ -217,23 +231,31 @@ pub(crate) fn decode_alonzo_family_block(
             parsed_witnesses.push(Some(ws.value));
         } else {
             let ws_start = r.position();
-            r.skip()?;
+            skip_witness_set_with(&mut r, |r| r.read_array(read_redeemer).map(drop))?;
             raw_witnesses.push(r.slice_from(ws_start).to_vec());
             parsed_witnesses.push(None);
         }
         wi += 1;
     }
+    if let Some(spans) = spans.as_mut() {
+        spans.push((witnesses_start, r.position()));
+    }
 
     // -------------------------------------------------------------------------
     // 4. auxiliary_data_set
     // -------------------------------------------------------------------------
+    let aux_start = r.position();
     let aux_map = decode_alonzo_aux_data_map(&mut r, era)?;
+    if let Some(spans) = spans.as_mut() {
+        spans.push((aux_start, r.position()));
+    }
 
     // -------------------------------------------------------------------------
     // 5. invalid_transactions (Alonzo+ only)
     // -------------------------------------------------------------------------
     let mut invalid_tx_set: std::collections::HashSet<usize> = std::collections::HashSet::new();
     if has_invalid_txs {
+        let invalid_start = r.position();
         // DEFINITE OR INDEFINITE array of tx indices.
         let inv_count_hdr = r.read_array_header()?;
         let mut ii = 0u64;
@@ -250,7 +272,11 @@ pub(crate) fn decode_alonzo_family_block(
             invalid_tx_set.insert(idx);
             ii += 1;
         }
+        if let Some(spans) = spans.as_mut() {
+            spans.push((invalid_start, r.position()));
+        }
     }
+    r.close_record(block_indef)?;
 
     // -------------------------------------------------------------------------
     // Build transactions
@@ -348,22 +374,16 @@ fn empty_witness_set() -> TransactionWitnessSet {
 // ============================================================================
 
 fn decode_alonzo_header_inner(r: &mut Reader<'_>) -> Result<BlockHeader, SerializationError> {
-    // header = [header_body, kes_signature]
-    let hdr_arr = r.read_array_header()?;
-    if !matches!(hdr_arr, Some(2)) {
-        return Err(SerializationError::CborDecode(format!(
-            "alonzo header: expected array(2), got {hdr_arr:?}"
-        )));
-    }
+    // header = [header_body, kes_signature]: `decodeRecordNamed "BHeaderRaw" (const 2)`
+    // (`TPraos/BlockHeader.hs:240`), definite or indefinite.
+    let hdr_indef = r.read_record_header("alonzo header", 2)?;
 
     // header_body = array(15) — capture raw bytes (the KES-signed message).
+    // `decodeRecordNamed "BHBody" bhBodySize` (`TPraos/BlockHeader.hs:194`): the fifteen
+    // fields are read inline (operational cert and protocol version are flattened groups), so
+    // the indefinite form is `9f <15 fields> ff`.
     let body_start = r.position();
-    let body_arr = r.read_array_header()?;
-    if !matches!(body_arr, Some(15)) {
-        return Err(SerializationError::CborDecode(format!(
-            "alonzo header_body: expected array(15), got {body_arr:?}"
-        )));
-    }
+    let body_indef = r.read_record_header("alonzo header_body", 15)?;
 
     let block_number = r.read_uint()?;
     let slot = r.read_uint()?;
@@ -382,10 +402,20 @@ fn decode_alonzo_header_inner(r: &mut Reader<'_>) -> Result<BlockHeader, Seriali
     let op_sigma = r.read_bytes_owned()?;
     let protocol_major = r.read_uint()?;
     let protocol_minor = r.read_uint()?;
+    r.close_record(body_indef)?;
 
-    let raw_header_body = r.slice_from(body_start).to_vec();
+    // The KES signature covers `serialize' (pvMajor ..) bhBody` (`TPraos/BlockHeader.hs:171`):
+    // Haskell re-encodes the decoded body, so the wire bytes are the signed message only for
+    // the canonical (definite) form. An indefinite body carries none and verification
+    // re-encodes.
+    let raw_header_body = if body_indef {
+        None
+    } else {
+        Some(r.slice_from(body_start).to_vec())
+    };
 
     let kes_signature = r.read_bytes_owned()?;
+    r.close_record(hdr_indef)?;
 
     Ok(BlockHeader {
         header_hash: Hash32::ZERO,
@@ -415,7 +445,7 @@ fn decode_alonzo_header_inner(r: &mut Reader<'_>) -> Result<BlockHeader, Seriali
         nonce_vrf_output: nonce_output,
         nonce_vrf_proof: nonce_proof,
         prev_nonce: None,
-        raw_header_body: Some(raw_header_body),
+        raw_header_body,
     })
 }
 
@@ -591,18 +621,8 @@ pub(crate) fn decode_alonzo_tx_body(
 }
 
 fn read_tx_input(r: &mut Reader<'_>) -> Result<TransactionInput, SerializationError> {
-    let arr_len = r.read_array_header()?;
-    if !matches!(arr_len, Some(2)) {
-        return Err(SerializationError::CborDecode(format!(
-            "tx_in: expected array(2), got {arr_len:?}"
-        )));
-    }
-    let tx_hash = read_hash32(r)?;
-    let index = r.read_uint()? as u32;
-    Ok(TransactionInput {
-        transaction_id: tx_hash,
-        index,
-    })
+    // Haskell `TxIn`: `decodeRecordNamed "TxIn" (const 2)`, identical in every era.
+    crate::decode::era_conway::read_tx_input(r)
 }
 
 /// Read an Alonzo-era transaction output: `[address, value]` or `[address, value, datum_hash]`.
@@ -678,10 +698,11 @@ pub(crate) fn read_value(r: &mut Reader<'_>) -> Result<Value, SerializationError
         }
         Type::Array | Type::ArrayIndef => {
             // Haskell `decodeMaryValue` pair is `RecD MaryValue` below decoder version 12:
-            // an indefinite array fails (see `read_definite_record_header`).
-            r.read_definite_record_header("value array", 2)?;
+            // the indefinite form is `9f ff <coin> <multiasset>` (see `Reader::read_recd_header`).
+            let indef = r.read_recd_header("value array", 2)?;
             let coin = Lovelace(r.read_uint()?);
             let multi_asset = read_multiasset_map_u64(r)?;
+            r.close_record(indef)?;
             if multi_asset.is_empty() {
                 Ok(Value::lovelace(coin.0))
             } else {
@@ -822,126 +843,20 @@ pub(crate) fn read_alonzo_cert_inner(
 }
 
 fn read_alonzo_certificate(r: &mut Reader<'_>) -> Result<Certificate, SerializationError> {
-    let arr_len = r.read_array_header()?;
-    if arr_len.is_none() {
-        return Err(SerializationError::CborDecode(
-            "certificate: expected definite-length array".into(),
-        ));
-    }
-    let cert_type = r.read_uint()?;
-    match cert_type {
-        0 => Ok(Certificate::StakeRegistration(read_stake_credential(r)?)),
-        1 => Ok(Certificate::StakeDeregistration(read_stake_credential(r)?)),
-        2 => {
-            let cred = read_stake_credential(r)?;
-            let pool_hash = read_hash28_cert(r)?;
-            Ok(Certificate::StakeDelegation {
-                credential: cred,
-                pool_hash,
-            })
-        }
-        3 => Ok(Certificate::PoolRegistration(read_pool_params(r)?)),
-        4 => {
-            let pool_hash = read_hash28_cert(r)?;
-            let epoch = r.read_uint()?;
-            Ok(Certificate::PoolRetirement { pool_hash, epoch })
-        }
-        5 => {
-            // GenesisKeyDelegation — Shelley CDDL:
-            //   (5, genesishash, genesis_delegate_hash, vrf_keyhash)
-            // genesishash / genesis_delegate_hash are 28-byte KEY hashes
-            // ($hash28); only vrf_keyhash is 32 bytes. Stored zero-padded in
-            // the Hash32 enum fields (the ledger consumer truncates back to
-            // 28 — see certificates.rs GenesisKeyDelegation). Reading them
-            // as Hash32 broke at the first real cert on mainnet (slot
-            // 66137371, the pre-Vasil genesis-delegate rotations).
-            let genesis_hash = read_hash28_cert(r)?.to_hash32_padded();
-            let delegate_hash = read_hash28_cert(r)?.to_hash32_padded();
-            let vrf_keyhash = read_hash32(r)?;
-            Ok(Certificate::GenesisKeyDelegation {
-                genesis_hash,
-                genesis_delegate_hash: delegate_hash,
-                vrf_keyhash,
-            })
-        }
-        6 => read_mir_cert(r),
-        other => Err(SerializationError::CborDecode(format!(
-            "certificate: unknown type {other}"
-        ))),
-    }
+    // Allegra through Babbage certificates are the Shelley `ShelleyTxCert` (same
+    // `decodeRecordSum`, tags 0-6): one decoder serves every era.
+    crate::decode::era_shelley::read_shelley_certificate(r)
 }
 
-fn read_stake_credential(r: &mut Reader<'_>) -> Result<Credential, SerializationError> {
-    let arr_len = r.read_array_header()?;
-    if !matches!(arr_len, Some(2)) {
-        return Err(SerializationError::CborDecode(format!(
-            "stake_credential: expected array(2), got {arr_len:?}"
-        )));
-    }
-    let disc = r.read_uint()?;
-    let hash = read_hash28_cert(r)?;
-    match disc {
-        0 => Ok(Credential::VerificationKey(hash)),
-        1 => Ok(Credential::Script(hash)),
-        other => Err(SerializationError::CborDecode(format!(
-            "stake_credential: unknown discriminator {other}"
-        ))),
-    }
-}
-
+/// A 28-byte hash as read by the certificate decoders (test-only here: the production
+/// certificate path is `era_shelley::read_shelley_certificate`).
+#[cfg(test)]
 fn read_hash28_cert(r: &mut Reader<'_>) -> Result<Hash28, SerializationError> {
     let bytes = r.read_bytes()?;
     Hash28::try_from(bytes).map_err(|_| SerializationError::InvalidLength {
         expected: 28,
         got: bytes.len(),
     })
-}
-
-/// Alonzo-family (Allegra / Mary / Alonzo / Babbage) `pool_params`.
-///
-/// Delegates to the shared implementation. This copy previously SKIPPED the
-/// relays and hardcoded `relays: Vec::new()`, so #670's fix never reached the
-/// four eras it serves.
-fn read_pool_params(r: &mut Reader<'_>) -> Result<PoolParams, SerializationError> {
-    super::era_shelley::read_pool_params_inner(r, false)
-}
-
-fn read_mir_cert(r: &mut Reader<'_>) -> Result<Certificate, SerializationError> {
-    let arr_len = r.read_array_header()?;
-    if !matches!(arr_len, Some(2)) {
-        return Err(SerializationError::CborDecode(format!(
-            "mir: expected array(2), got {arr_len:?}"
-        )));
-    }
-    let source_disc = r.read_uint()?;
-    let source = match source_disc {
-        0 => MIRSource::Reserves,
-        1 => MIRSource::Treasury,
-        other => {
-            return Err(SerializationError::CborDecode(format!(
-                "mir: unknown source {other}"
-            )));
-        }
-    };
-    let ty = r.peek_major()?;
-    let target = match ty {
-        Type::Map | Type::MapIndef => {
-            // Definite OR indefinite `{ stake_credential => delta_coin }` map
-            // (see era_shelley::read_mir_cert). read_map handles both.
-            let creds = r.read_map(read_stake_credential, |r| r.read_int().map(|d| d as i64))?;
-            MIRTarget::StakeCredentials(creds)
-        }
-        Type::U8 | Type::U16 | Type::U32 | Type::U64 => {
-            let coin = r.read_uint()?;
-            MIRTarget::OtherAccountingPot(coin)
-        }
-        other => {
-            return Err(SerializationError::CborDecode(format!(
-                "mir target: expected map or uint, got {other}"
-            )));
-        }
-    };
-    Ok(Certificate::MoveInstantaneousRewards { source, target })
 }
 
 // ============================================================================
@@ -997,14 +912,11 @@ pub(crate) fn decode_alonzo_witness_set(
         match key {
             0 => {
                 vkey_witnesses = r.read_array(|r| {
-                    let arr_len = r.read_array_header()?;
-                    if !matches!(arr_len, Some(2)) {
-                        return Err(SerializationError::CborDecode(
-                            "vkeywitness: expected array(2)".into(),
-                        ));
-                    }
+                    // Haskell `WitVKey`: `decodeRecordNamed "WitVKey" (const 2)`.
+                    let indef = r.read_record_header("vkeywitness", 2)?;
                     let vkey = r.read_bytes_owned()?;
                     let signature = r.read_bytes_owned()?;
+                    r.close_record(indef)?;
                     Ok(VKeyWitness { vkey, signature })
                 })?;
             }
@@ -1013,16 +925,13 @@ pub(crate) fn decode_alonzo_witness_set(
             }
             2 => {
                 bootstrap_witnesses = r.read_array(|r| {
-                    let arr_len = r.read_array_header()?;
-                    if !matches!(arr_len, Some(4)) {
-                        return Err(SerializationError::CborDecode(
-                            "bootstrap_witness: expected array(4)".into(),
-                        ));
-                    }
+                    // Haskell `BootstrapWitness`: `decodeRecordNamed ... (const 4)`.
+                    let indef = r.read_record_header("bootstrap_witness", 4)?;
                     let vkey = r.read_bytes_owned()?;
                     let sig = r.read_bytes_owned()?;
                     let chain_code = r.read_bytes_owned()?;
                     let attrs = r.read_bytes_owned()?;
+                    r.close_record(indef)?;
                     Ok(BootstrapWitness {
                         vkey,
                         signature: sig,
@@ -1116,14 +1025,35 @@ fn read_native_script_dialect(
     crate::decode::native_script::read_native_script(r, dialect)
 }
 
+/// Advance past one witness set exactly as the typed witness-set decoders consume it, building
+/// nothing (the `minimal` block mode).
+///
+/// A structural walk is not enough: the only `RecD` a witness set holds is the `ExUnits` of a
+/// redeemer, and below decoder version 12 its indefinite form `9f ff <mem> <steps>` is an
+/// empty array followed by two sibling fields, which a structural walk measures wrongly. So the
+/// redeemers entry (key 5) is read by the real redeemer decoder, `redeemers`, and every other
+/// entry (none of which holds a `RecD`) is skipped structurally.
+pub(crate) fn skip_witness_set_with<F>(
+    r: &mut Reader<'_>,
+    mut redeemers: F,
+) -> Result<(), SerializationError>
+where
+    F: FnMut(&mut Reader<'_>) -> Result<(), SerializationError>,
+{
+    r.for_each_map_entry(|r| {
+        let key = r.read_uint()?;
+        if key == 5 {
+            redeemers(r)
+        } else {
+            r.skip()
+        }
+    })
+}
+
 /// Read a single Plutus redeemer: `[tag, index, plutus_data, ex_units]`.
 pub(crate) fn read_redeemer(r: &mut Reader<'_>) -> Result<Redeemer, SerializationError> {
-    let arr_len = r.read_array_header()?;
-    if !matches!(arr_len, Some(4)) {
-        return Err(SerializationError::CborDecode(format!(
-            "redeemer: expected array(4), got {arr_len:?}"
-        )));
-    }
+    // Haskell `decodeRecordNamed "Redeemer" (const 4)`.
+    let indef = r.read_record_header("redeemer", 4)?;
     let tag_u = r.read_uint()?;
     let tag = match tag_u {
         0 => RedeemerTag::Spend,
@@ -1140,25 +1070,14 @@ pub(crate) fn read_redeemer(r: &mut Reader<'_>) -> Result<Redeemer, Serializatio
     };
     let index = r.read_uint()? as u32;
     let data = read_plutus_data(r)?;
-    let ex_units = read_ex_units(r)?;
+    let ex_units = crate::decode::era_conway::read_ex_units(r)?;
+    r.close_record(indef)?;
     Ok(Redeemer {
         tag,
         index,
         data,
         ex_units,
     })
-}
-
-fn read_ex_units(r: &mut Reader<'_>) -> Result<ExUnits, SerializationError> {
-    let arr_len = r.read_array_header()?;
-    if !matches!(arr_len, Some(2)) {
-        return Err(SerializationError::CborDecode(format!(
-            "ex_units: expected array(2), got {arr_len:?}"
-        )));
-    }
-    let mem = r.read_uint()?;
-    let steps = r.read_uint()?;
-    Ok(ExUnits { mem, steps })
 }
 
 /// Read a Plutus data value (recursive).
@@ -1468,15 +1387,7 @@ fn max_aux_data_key(era: Era) -> u64 {
 /// the `RecD` / `decodeRecordNamed` split and indefinite Plutus bytes at 12, duplicate
 /// metadata labels at 9, and `guardPlutus` (see [`max_aux_data_key`]).
 fn aux_decoder_version(era: Era) -> u8 {
-    match era {
-        Era::Byron | Era::Shelley => 2,
-        Era::Allegra => 3,
-        Era::Mary => 4,
-        Era::Alonzo => 5,
-        Era::Babbage => 7,
-        Era::Conway => 9,
-        Era::Dijkstra => 12,
-    }
+    crate::decode::reader::decoder_version_for_era(era)
 }
 
 /// `Map Word64 Metadatum` (`decCBOR`): a definite or indefinite map. From decoder version 9 a
@@ -1578,10 +1489,10 @@ fn close_aux_array(r: &mut Reader<'_>, len: Option<u64>) -> Result<(), Serializa
 /// `raw_cbor` is the span the decoder consumed, which is the span the aux-data hash covers.
 /// For every ordinary value that is exactly one CBOR item; the one exception is the
 /// `9f ff <map> <list>` oddity above, where Haskell consumes the bytes of all four items.
-/// That holds for this decoder only: a whole BLOCK carrying `9f ff a0 80` aux data is still
-/// refused by `decode_block`, because the envelope walker treats `9f ff` as a complete item
-/// and truncates the block (the #1221 class, which also covers walking aux data in the
-/// envelope). This change does not alter that.
+/// A whole BLOCK carrying `9f ff a0 80` aux data decodes too: `decode_block_envelope` no longer
+/// measures the inner block structurally (which took `9f ff` for a complete item and truncated
+/// the block), and the body-hash component spans fall back to the typed decoders when a
+/// structural walk meets an empty indefinite array.
 ///
 /// **Unknown/out-of-era tag-259 keys are HARD-REJECTED** (issue #1014), see
 /// [`max_aux_data_key`] for the full oracle citation.
@@ -1692,23 +1603,24 @@ pub(crate) fn decode_alonzo_family_tx_standalone(
     cbor: &[u8],
     era: Era,
 ) -> Result<Transaction, SerializationError> {
-    let mut r = Reader::new(cbor);
+    let mut r = Reader::for_era(cbor, era);
 
-    // tx = [body, witness_set, is_valid, aux_data]
-    let arr_len = r.read_array_header()?;
-    match arr_len {
-        Some(4) => {}
-        Some(n) => {
+    // Allegra and Mary decode a `ShelleyTx` (`RecD`: `array(3)` or `9f ff <body> <wits> <aux>`);
+    // Alonzo decodes an `AlonzoTx` (`decodeRecordNamed "AlonzoTx" fst`: definite 3 or 4,
+    // or indefinite with the break after the last field, the `isValid` flag optional).
+    let pre_alonzo = matches!(era, Era::Allegra | Era::Mary);
+    let (alonzo_tx_len, has_flag_slot) = if pre_alonzo {
+        let slot = crate::decode::era_shelley::open_pre_alonzo_tx_envelope(&mut r, "tx")?;
+        (None, slot)
+    } else {
+        let len = r.read_array_header()?;
+        if !matches!(len, Some(3) | Some(4) | None) {
             return Err(SerializationError::CborDecode(format!(
-                "{era:?} tx: expected array(4), got array({n})"
+                "{era:?} tx: expected array(3) or array(4), got {len:?}"
             )));
         }
-        None => {
-            return Err(SerializationError::CborDecode(format!(
-                "{era:?} tx: expected definite-length array"
-            )));
-        }
-    }
+        (Some(len), false)
+    };
 
     // 1. Body — capture raw bytes for hash computation
     let body_raw = KeepRaw::parse_with(&mut r, |r| decode_alonzo_tx_body(r, era))?;
@@ -1721,8 +1633,10 @@ pub(crate) fn decode_alonzo_family_tx_standalone(
     let raw_witness_cbor = ws_raw.raw.to_vec();
     let witness_set = ws_raw.value;
 
-    // 3. is_valid bool
-    let is_valid = {
+    // 3. is_valid bool. Alonzo peeks the token type (a bool is the flag, anything else means
+    // it was omitted); the legacy pre-Alonzo 4-element shape always has the slot.
+    let mut flag_supplied = false;
+    let is_valid = if has_flag_slot {
         let ty = r.peek_major()?;
         if ty == Type::Bool {
             r.read_bool()?
@@ -1730,6 +1644,11 @@ pub(crate) fn decode_alonzo_family_tx_standalone(
             r.skip()?;
             true
         }
+    } else if !pre_alonzo && r.peek_major()? == Type::Bool {
+        flag_supplied = true;
+        r.read_bool()?
+    } else {
+        true
     };
 
     // 4. Auxiliary data (null or a value)
@@ -1742,6 +1661,9 @@ pub(crate) fn decode_alonzo_family_tx_standalone(
             Some(decode_alonzo_auxiliary_data(&mut r, era)?)
         }
     };
+    if let Some(len) = alonzo_tx_len {
+        r.close_sum_record(len, if flag_supplied { 4 } else { 3 })?;
+    }
 
     Ok(Transaction {
         hash: tx_hash,
@@ -1784,6 +1706,7 @@ pub(crate) fn decode_alonzo_tx_output_standalone(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decode::era_conway::read_ex_units;
     use dugite_primitives::era::Era;
 
     fn hex(s: &str) -> Vec<u8> {
@@ -2984,8 +2907,14 @@ mod tests {
 
     #[test]
     fn alonzo_standalone_tx_rejects_wrong_arity() {
-        let cbor = [0x83, 0xa0, 0xa0, 0xf6];
-        assert!(decode_alonzo_family_tx_standalone(&cbor, Era::Alonzo).is_err());
+        // Haskell `AlonzoTx` is a 3- or 4-element record (the `isValid` flag is optional);
+        // any other count fails `matchSize`.
+        for cbor in [
+            &[0x82, 0xa0, 0xa0][..],
+            &[0x85, 0xa0, 0xa0, 0xf5, 0xf6, 0xf6][..],
+        ] {
+            assert!(decode_alonzo_family_tx_standalone(cbor, Era::Alonzo).is_err());
+        }
     }
 
     #[test]

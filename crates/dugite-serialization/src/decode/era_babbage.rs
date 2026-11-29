@@ -59,14 +59,13 @@ use crate::decode::raw::KeepRaw;
 use crate::decode::reader::Reader;
 use crate::error::SerializationError;
 use dugite_primitives::address::Address;
-use dugite_primitives::block::{Block, BlockHeader, OperationalCert, ProtocolVersion, VrfOutput};
+use dugite_primitives::block::{Block, BlockHeader};
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::{blake2b_256, Hash32};
-use dugite_primitives::time::{BlockNo, SlotNo};
+use dugite_primitives::time::SlotNo;
 use dugite_primitives::transaction::{
-    BootstrapWitness, ExUnits, OutputDatum, PlutusData, Redeemer, RedeemerTag, ScriptRef,
-    Transaction, TransactionBody, TransactionInput, TransactionOutput, TransactionWitnessSet,
-    VKeyWitness,
+    BootstrapWitness, OutputDatum, PlutusData, Redeemer, RedeemerTag, ScriptRef, Transaction,
+    TransactionBody, TransactionInput, TransactionOutput, TransactionWitnessSet, VKeyWitness,
 };
 use dugite_primitives::value::Lovelace;
 use minicbor::data::Type;
@@ -102,15 +101,22 @@ fn decode_babbage_block_mode(
     inner_cbor: &[u8],
     mode: DecodeMode,
 ) -> Result<Block, SerializationError> {
-    let mut r = Reader::new(inner_cbor);
+    decode_babbage_block_spans(inner_cbor, mode, None)
+}
 
-    // block = array(5)
-    let block_arr = r.read_array_header()?;
-    if !matches!(block_arr, Some(5)) {
-        return Err(SerializationError::CborDecode(format!(
-            "babbage block: expected array(5), got {block_arr:?}"
-        )));
-    }
+/// [`decode_babbage_block_mode`], additionally recording the `(start, end)` offsets (into
+/// `inner_cbor`) of each body component into `spans`: the typed measure of the segments the
+/// block-body hash covers.
+pub(crate) fn decode_babbage_block_spans(
+    inner_cbor: &[u8],
+    mode: DecodeMode,
+    mut spans: Option<&mut Vec<(usize, usize)>>,
+) -> Result<Block, SerializationError> {
+    let mut r = Reader::for_era(inner_cbor, Era::Babbage);
+
+    // block = array(5). Haskell `decodeRecordNamed "Block" (const 5)`: definite, or
+    // indefinite with the break after the fifth component.
+    let block_indef = r.read_record_header("babbage block", 5)?;
 
     // -------------------------------------------------------------------------
     // 1. Header
@@ -129,18 +135,23 @@ fn decode_babbage_block_mode(
     // -------------------------------------------------------------------------
     let mut raw_bodies: Vec<Vec<u8>> = Vec::new();
     let mut parsed_bodies: Vec<TransactionBody> = Vec::new();
+    let bodies_start = r.position();
     r.for_each_array_item(|r| {
         let body = KeepRaw::parse_with(r, decode_babbage_tx_body)?;
         raw_bodies.push(body.raw.to_vec());
         parsed_bodies.push(body.value);
         Ok(())
     })?;
+    if let Some(spans) = spans.as_mut() {
+        spans.push((bodies_start, r.position()));
+    }
 
     // -------------------------------------------------------------------------
     // 3. tx_witness_sets (definite OR indefinite)
     // -------------------------------------------------------------------------
     let mut raw_witnesses: Vec<Vec<u8>> = Vec::new();
     let mut parsed_witnesses: Vec<Option<TransactionWitnessSet>> = Vec::new();
+    let witnesses_start = r.position();
     r.for_each_array_item(|r| {
         if mode == DecodeMode::Full {
             let ws = KeepRaw::parse_with(r, decode_babbage_witness_set)?;
@@ -148,27 +159,41 @@ fn decode_babbage_block_mode(
             parsed_witnesses.push(Some(ws.value));
         } else {
             let ws_start = r.position();
-            r.skip()?;
+            crate::decode::era_alonzo::skip_witness_set_with(r, |r| {
+                r.read_array(read_babbage_redeemer).map(drop)
+            })?;
             raw_witnesses.push(r.slice_from(ws_start).to_vec());
             parsed_witnesses.push(None);
         }
         Ok(())
     })?;
+    if let Some(spans) = spans.as_mut() {
+        spans.push((witnesses_start, r.position()));
+    }
 
     // -------------------------------------------------------------------------
     // 4. auxiliary_data_set
     // -------------------------------------------------------------------------
+    let aux_start = r.position();
     let aux_map = decode_alonzo_aux_data_map(&mut r, Era::Babbage)?;
+    if let Some(spans) = spans.as_mut() {
+        spans.push((aux_start, r.position()));
+    }
 
     // -------------------------------------------------------------------------
     // 5. invalid_transactions (definite OR indefinite)
     // -------------------------------------------------------------------------
     let mut invalid_tx_set: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let invalid_start = r.position();
     r.for_each_array_item(|r| {
         let idx = r.read_uint()? as usize;
         invalid_tx_set.insert(idx);
         Ok(())
     })?;
+    if let Some(spans) = spans.as_mut() {
+        spans.push((invalid_start, r.position()));
+    }
+    r.close_record(block_indef)?;
 
     // -------------------------------------------------------------------------
     // Build transactions
@@ -244,142 +269,10 @@ fn empty_witness_set() -> TransactionWitnessSet {
 // ============================================================================
 
 fn decode_babbage_header_inner(r: &mut Reader<'_>) -> Result<BlockHeader, SerializationError> {
-    // header = [header_body, kes_signature]
-    let hdr_arr = r.read_array_header()?;
-    if !matches!(hdr_arr, Some(2)) {
-        return Err(SerializationError::CborDecode(format!(
-            "babbage header: expected array(2), got {hdr_arr:?}"
-        )));
-    }
-
-    // header_body = array(10) — note: 10 elements in Babbage (not 15 like Shelley/Alonzo).
-    // Capture raw bytes (the KES-signed message).
-    let body_start = r.position();
-    let body_arr = r.read_array_header()?;
-    if !matches!(body_arr, Some(10)) {
-        return Err(SerializationError::CborDecode(format!(
-            "babbage header_body: expected array(10), got {body_arr:?}"
-        )));
-    }
-
-    // 0: block_number
-    let block_number = r.read_uint()?;
-    // 1: slot
-    let slot = r.read_uint()?;
-    // 2: prev_hash
-    let prev_hash = read_optional_hash32(r)?;
-    // 3: issuer_vkey (32 bytes)
-    let issuer_vkey = r.read_bytes_owned()?;
-    // 4: vrf_vkey (32 bytes)
-    let vrf_vkey = r.read_bytes_owned()?;
-    // 5: vrf_result = [output_bytes(64), proof_bytes(80)]
-    //    Babbage has a SINGLE vrf_result (no separate nonce/leader split).
-    let (vrf_output, vrf_proof) = read_vrf_result(r)?;
-    // 6: block_body_size
-    let body_size = r.read_uint()?;
-    // 7: block_body_hash
-    let body_hash = read_hash32(r)?;
-    // 8: operational_cert = [hot_vkey(32), seq_num, kes_period, sigma(64)]
-    let (op_hot_vkey, op_seq_number, op_kes_period, op_sigma) = read_operational_cert(r)?;
-    // 9: protocol_version = [major, minor]
-    let (protocol_major, protocol_minor) = read_protocol_version(r)?;
-
-    let raw_header_body = r.slice_from(body_start).to_vec();
-
-    // KES signature (second element of outer array)
-    let kes_signature = r.read_bytes_owned()?;
-
-    Ok(BlockHeader {
-        header_hash: Hash32::ZERO,
-        prev_hash,
-        issuer_vkey,
-        vrf_vkey,
-        vrf_result: VrfOutput {
-            output: vrf_output.clone(),
-            proof: vrf_proof,
-        },
-        block_number: BlockNo(block_number),
-        slot: SlotNo(slot),
-        epoch_nonce: Hash32::ZERO,
-        body_size,
-        body_hash,
-        operational_cert: OperationalCert {
-            hot_vkey: op_hot_vkey,
-            sequence_number: op_seq_number,
-            kes_period: op_kes_period,
-            sigma: op_sigma,
-        },
-        protocol_version: ProtocolVersion {
-            major: protocol_major,
-            minor: protocol_minor,
-        },
-        kes_signature,
-        // Babbage/Conway Praos: nonce_vrf_output = blake2b_256("N" || vrf_result.output).
-        // The "N" prefix tag and blake2b-256 hash match the legacy decoder's HeaderBody::nonce_vrf_output()
-        // and Haskell's vrfNonceValue in the Praos era.
-        nonce_vrf_output: {
-            let mut tagged = b"N".to_vec();
-            tagged.extend_from_slice(&vrf_output);
-            blake2b_256(&tagged).as_bytes().to_vec()
-        },
-        // Babbage has no separate nonce VRF proof (single VRF certificate).
-        nonce_vrf_proof: Vec::new(),
-        prev_nonce: None,
-        raw_header_body: Some(raw_header_body),
-    })
-}
-
-fn read_optional_hash32(r: &mut Reader<'_>) -> Result<Hash32, SerializationError> {
-    let ty = r.peek_major()?;
-    if ty == Type::Null {
-        r.read_null()?;
-        Ok(Hash32::ZERO)
-    } else {
-        read_hash32(r)
-    }
-}
-
-/// Read the Babbage `vrf_result = [output_bytes, proof_bytes]`.
-fn read_vrf_result(r: &mut Reader<'_>) -> Result<(Vec<u8>, Vec<u8>), SerializationError> {
-    let arr_len = r.read_array_header()?;
-    if !matches!(arr_len, Some(2)) {
-        return Err(SerializationError::CborDecode(format!(
-            "babbage vrf_result: expected array(2), got {arr_len:?}"
-        )));
-    }
-    let output = r.read_bytes_owned()?;
-    let proof = r.read_bytes_owned()?;
-    Ok((output, proof))
-}
-
-/// Read the Babbage `operational_cert = [hot_vkey(32), seq_num, kes_period, sigma(64)]`.
-fn read_operational_cert(
-    r: &mut Reader<'_>,
-) -> Result<(Vec<u8>, u64, u64, Vec<u8>), SerializationError> {
-    let arr_len = r.read_array_header()?;
-    if !matches!(arr_len, Some(4)) {
-        return Err(SerializationError::CborDecode(format!(
-            "babbage operational_cert: expected array(4), got {arr_len:?}"
-        )));
-    }
-    let hot_vkey = r.read_bytes_owned()?;
-    let seq_number = r.read_uint()?;
-    let kes_period = r.read_uint()?;
-    let sigma = r.read_bytes_owned()?;
-    Ok((hot_vkey, seq_number, kes_period, sigma))
-}
-
-/// Read `protocol_version = [major, minor]`.
-fn read_protocol_version(r: &mut Reader<'_>) -> Result<(u64, u64), SerializationError> {
-    let arr_len = r.read_array_header()?;
-    if !matches!(arr_len, Some(2)) {
-        return Err(SerializationError::CborDecode(format!(
-            "babbage protocol_version: expected array(2), got {arr_len:?}"
-        )));
-    }
-    let major = r.read_uint()?;
-    let minor = r.read_uint()?;
-    Ok((major, minor))
+    // Babbage and Conway share the Praos header (`Cardano.Protocol.Praos.BlockHeader`:
+    // `RecD HeaderRaw`, `RecD HeaderBody`, ten fields, `CBORGroup` operational cert and
+    // protocol version), so one decoder covers both.
+    crate::decode::era_conway::decode_conway_header_inner(r, Era::Babbage)
 }
 
 // ============================================================================
@@ -558,18 +451,8 @@ fn decode_babbage_tx_body(r: &mut Reader<'_>) -> Result<TransactionBody, Seriali
 }
 
 fn read_tx_input(r: &mut Reader<'_>) -> Result<TransactionInput, SerializationError> {
-    let arr_len = r.read_array_header()?;
-    if !matches!(arr_len, Some(2)) {
-        return Err(SerializationError::CborDecode(format!(
-            "tx_in: expected array(2), got {arr_len:?}"
-        )));
-    }
-    let tx_hash = read_hash32(r)?;
-    let index = r.read_uint()? as u32;
-    Ok(TransactionInput {
-        transaction_id: tx_hash,
-        index,
-    })
+    // Haskell `TxIn`: `decodeRecordNamed "TxIn" (const 2)`, identical in every era.
+    crate::decode::era_conway::read_tx_input(r)
 }
 
 /// Read a Babbage mint map `{ policy_id => { asset_name => signed_int } }`.
@@ -918,14 +801,11 @@ fn decode_babbage_witness_set(
         match key {
             0 => {
                 vkey_witnesses = r.read_array(|r| {
-                    let arr_len = r.read_array_header()?;
-                    if !matches!(arr_len, Some(2)) {
-                        return Err(SerializationError::CborDecode(
-                            "vkeywitness: expected array(2)".into(),
-                        ));
-                    }
+                    // Haskell `WitVKey`: `decodeRecordNamed "WitVKey" (const 2)`.
+                    let indef = r.read_record_header("vkeywitness", 2)?;
                     let vkey = r.read_bytes_owned()?;
                     let signature = r.read_bytes_owned()?;
+                    r.close_record(indef)?;
                     Ok(VKeyWitness { vkey, signature })
                 })?;
             }
@@ -936,16 +816,13 @@ fn decode_babbage_witness_set(
             }
             2 => {
                 bootstrap_witnesses = r.read_array(|r| {
-                    let arr_len = r.read_array_header()?;
-                    if !matches!(arr_len, Some(4)) {
-                        return Err(SerializationError::CborDecode(
-                            "bootstrap_witness: expected array(4)".into(),
-                        ));
-                    }
+                    // Haskell `BootstrapWitness`: `decodeRecordNamed ... (const 4)`.
+                    let indef = r.read_record_header("bootstrap_witness", 4)?;
                     let vkey = r.read_bytes_owned()?;
                     let sig = r.read_bytes_owned()?;
                     let chain_code = r.read_bytes_owned()?;
                     let attrs = r.read_bytes_owned()?;
+                    r.close_record(indef)?;
                     Ok(BootstrapWitness {
                         vkey,
                         signature: sig,
@@ -1006,12 +883,8 @@ fn decode_babbage_witness_set(
 
 fn read_babbage_redeemer(r: &mut Reader<'_>) -> Result<Redeemer, SerializationError> {
     // Babbage redeemers are same as Alonzo: [tag, index, data, ex_units]
-    let arr_len = r.read_array_header()?;
-    if !matches!(arr_len, Some(4)) {
-        return Err(SerializationError::CborDecode(format!(
-            "babbage redeemer: expected array(4), got {arr_len:?}"
-        )));
-    }
+    // Haskell `decodeRecordNamed "Redeemer" (const 4)`.
+    let indef = r.read_record_header("babbage redeemer", 4)?;
     let tag_u = r.read_uint()?;
     let tag = match tag_u {
         0 => RedeemerTag::Spend,
@@ -1028,19 +901,14 @@ fn read_babbage_redeemer(r: &mut Reader<'_>) -> Result<Redeemer, SerializationEr
     };
     let index = r.read_uint()? as u32;
     let data = read_plutus_data(r)?;
-    let arr_len2 = r.read_array_header()?;
-    if !matches!(arr_len2, Some(2)) {
-        return Err(SerializationError::CborDecode(format!(
-            "babbage ex_units: expected array(2), got {arr_len2:?}"
-        )));
-    }
-    let mem = r.read_uint()?;
-    let steps = r.read_uint()?;
+    // `ExUnits` is `RecD` (the immediate-break form below decoder version 12).
+    let ex_units = crate::decode::era_conway::read_ex_units(r)?;
+    r.close_record(indef)?;
     Ok(Redeemer {
         tag,
         index,
         data,
-        ex_units: ExUnits { mem, steps },
+        ex_units,
     })
 }
 
@@ -1093,22 +961,18 @@ pub(crate) fn reconstruct_alonzo_plus_tx_raw_cbor(
 pub(crate) fn decode_babbage_tx_standalone(cbor: &[u8]) -> Result<Transaction, SerializationError> {
     use crate::decode::era_alonzo::decode_alonzo_auxiliary_data;
 
-    let mut r = Reader::new(cbor);
+    let mut r = Reader::for_era(cbor, Era::Babbage);
 
     // tx = [body, witness_set, is_valid, aux_data]
-    let arr_len = r.read_array_header()?;
-    match arr_len {
-        Some(4) => {}
-        Some(n) => {
-            return Err(SerializationError::CborDecode(format!(
-                "babbage tx: expected array(4), got array({n})"
-            )));
-        }
-        None => {
-            return Err(SerializationError::CborDecode(
-                "babbage tx: expected definite-length array".into(),
-            ));
-        }
+    //
+    // Haskell `AlonzoTx` (`Alonzo/Tx.hs:541`): `decodeRecordNamed "AlonzoTx" fst`, the
+    // `isValid` flag optional (a bool after the witnesses is the flag, anything else means it
+    // was omitted), so the record is 3 or 4 elements, definite or indefinite.
+    let tx_len = r.read_array_header()?;
+    if !matches!(tx_len, Some(3) | Some(4) | None) {
+        return Err(SerializationError::CborDecode(format!(
+            "babbage tx: expected array(3) or array(4), got {tx_len:?}"
+        )));
     }
 
     // 1. Body — capture raw bytes for hash computation
@@ -1122,15 +986,11 @@ pub(crate) fn decode_babbage_tx_standalone(cbor: &[u8]) -> Result<Transaction, S
     let raw_witness_cbor = ws_raw.raw.to_vec();
     let witness_set = ws_raw.value;
 
-    // 3. is_valid bool
-    let is_valid = {
-        let ty = r.peek_major()?;
-        if ty == Type::Bool {
-            r.read_bool()?
-        } else {
-            r.skip()?;
-            true
-        }
+    // 3. is_valid bool (optional on the wire, see above)
+    let (flag_supplied, is_valid) = if r.peek_major()? == Type::Bool {
+        (true, r.read_bool()?)
+    } else {
+        (false, true)
     };
 
     // 4. Auxiliary data (null or a value)
@@ -1143,6 +1003,7 @@ pub(crate) fn decode_babbage_tx_standalone(cbor: &[u8]) -> Result<Transaction, S
             Some(decode_alonzo_auxiliary_data(&mut r, Era::Babbage)?)
         }
     };
+    r.close_sum_record(tx_len, if flag_supplied { 4 } else { 3 })?;
 
     Ok(Transaction {
         hash: tx_hash,
@@ -1948,8 +1809,14 @@ mod tests {
 
     #[test]
     fn babbage_standalone_tx_rejects_wrong_arity() {
-        let cbor = [0x83, 0xa0, 0xa0, 0xf6];
-        assert!(decode_babbage_tx_standalone(&cbor).is_err());
+        // Haskell `AlonzoTx` is a 3- or 4-element record (the `isValid` flag is optional);
+        // any other count fails `matchSize`.
+        for cbor in [
+            &[0x82, 0xa0, 0xa0][..],
+            &[0x85, 0xa0, 0xa0, 0xf5, 0xf6, 0xf6][..],
+        ] {
+            assert!(decode_babbage_tx_standalone(cbor).is_err());
+        }
     }
 
     #[test]

@@ -380,6 +380,19 @@ enum SkipFrame {
 /// A recursive version with a cap of 1024 (audit #544) rejected that block and
 /// halted every node; the cap is gone, the stack-overflow protection is kept.
 pub fn skip_cbor_value(data: &[u8]) -> Result<usize, SerializationError> {
+    skip_cbor_value_flagged(data).map(|(consumed, _)| consumed)
+}
+
+/// [`skip_cbor_value`], also reporting whether the walk met an EMPTY INDEFINITE ARRAY
+/// (`9f ff`) at an item position.
+///
+/// `9f ff` is the one place a structural walk and the typed decoder can disagree about where a
+/// value ends. Below decoder version 12 Haskell's `RecD` records read their break right after
+/// the head and their fields afterwards (`9f ff <f1> <f2>`), so the structural walk sees a
+/// complete empty array followed by stray siblings. A walk that never meets an empty
+/// indefinite array is exact; one that does must be re-measured by the typed decoder.
+pub fn skip_cbor_value_flagged(data: &[u8]) -> Result<(usize, bool), SerializationError> {
+    let mut saw_empty_indefinite_array = false;
     let mut off = 0usize;
     let mut started = false;
     let mut stack: Vec<SkipFrame> = Vec::new();
@@ -400,7 +413,7 @@ pub fn skip_cbor_value(data: &[u8]) -> Result<usize, SerializationError> {
             }
         }
         if started && stack.is_empty() {
-            return Ok(off);
+            return Ok((off, saw_empty_indefinite_array));
         }
         started = true;
 
@@ -471,6 +484,9 @@ pub fn skip_cbor_value(data: &[u8]) -> Result<usize, SerializationError> {
             4 | 5 => {
                 let is_map = major == 5;
                 if info == 31 {
+                    if !is_map && rest.get(1) == Some(&0xff) {
+                        saw_empty_indefinite_array = true;
+                    }
                     off += 1;
                     stack.push(SkipFrame::Indef {
                         is_map,
@@ -792,6 +808,28 @@ mod cap_tests {
         // array(indef): 0x9f + 0x01 + 0xff
         let bytes = [0x9f, 0x01, 0xff];
         assert_eq!(skip_cbor_value(&bytes).unwrap(), 3);
+    }
+
+    /// The flag is set exactly when the walk meets an empty INDEFINITE ARRAY at an item
+    /// position, the one shape a `RecD` record in its `9f ff <fields>` form takes: not for a
+    /// non-empty indefinite array, an empty definite one, an empty indefinite map or
+    /// byte string, nor for the bytes `9f ff` inside a byte string.
+    #[test]
+    fn skip_cbor_value_flagged_reports_only_empty_indefinite_arrays() {
+        let flagged = |b: &[u8]| skip_cbor_value_flagged(b).unwrap();
+        assert_eq!(flagged(&[0x9f, 0xff]), (2, true));
+        // nested, as a map value and as an array element
+        assert_eq!(flagged(&[0x82, 0x01, 0x9f, 0xff]), (4, true));
+        assert_eq!(flagged(&[0xa1, 0x00, 0x9f, 0xff]), (4, true));
+        // `9f ff <map> <list>`: the walk takes the first two bytes for a complete value
+        assert_eq!(flagged(&[0x9f, 0xff, 0xa0, 0x80]), (2, true));
+        assert_eq!(flagged(&[0x9f, 0x01, 0xff]), (3, false));
+        assert_eq!(flagged(&[0x80]), (1, false));
+        assert_eq!(flagged(&[0xbf, 0xff]), (2, false));
+        assert_eq!(flagged(&[0x5f, 0xff]), (2, false));
+        assert_eq!(flagged(&[0x42, 0x9f, 0xff]), (3, false));
+        // the plain walker is the same walk
+        assert_eq!(skip_cbor_value(&[0x9f, 0xff, 0xa0, 0x80]).unwrap(), 2);
     }
 
     #[test]

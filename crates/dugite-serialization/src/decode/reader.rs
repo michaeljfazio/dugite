@@ -76,7 +76,37 @@ pub struct Reader<'b> {
     inner: Decoder<'b>,
     /// The original input buffer; kept to allow zero-copy byte slicing.
     origin: &'b [u8],
+    /// The Haskell decoder version this run decodes at (`getDecoderVersion`).
+    ///
+    /// Only [`Reader::read_recd_header`] reads it: from version
+    /// [`RECD_FIELD_READING_VERSION`] the `RecD` record types switch to a field-reading
+    /// `decodeRecordNamed`. Every era before Dijkstra decodes below it, so the default
+    /// ([`PRE_DIJKSTRA_DECODER_VERSION`]) is the right one unless a Dijkstra entry point
+    /// says otherwise through [`Reader::with_decoder_version`].
+    decoder_version: u8,
 }
+
+/// The decoder version from which `ifDecoderVersionAtLeast (natVersion @12)` selects the
+/// field-reading `decodeRecordNamed` over `RecD` (Dijkstra, `eraProtVerLow = 12`).
+pub const RECD_FIELD_READING_VERSION: u8 = 12;
+
+/// The Haskell decoder version an era's blocks and transactions decode at (`eraProtVerLow`).
+pub fn decoder_version_for_era(era: dugite_primitives::era::Era) -> u8 {
+    use dugite_primitives::era::Era;
+    match era {
+        Era::Byron | Era::Shelley => 2,
+        Era::Allegra => 3,
+        Era::Mary => 4,
+        Era::Alonzo => 5,
+        Era::Babbage => 7,
+        Era::Conway => 9,
+        Era::Dijkstra => 12,
+    }
+}
+
+/// The decoder version [`Reader::new`] starts at: Conway's `eraProtVerLow`, the last
+/// version below [`RECD_FIELD_READING_VERSION`] any dugite era decodes at.
+pub const PRE_DIJKSTRA_DECODER_VERSION: u8 = 9;
 
 impl<'b> Reader<'b> {
     /// Create a new `Reader` backed by the given byte slice.
@@ -87,7 +117,26 @@ impl<'b> Reader<'b> {
         Self {
             inner: Decoder::new(buf),
             origin: buf,
+            decoder_version: PRE_DIJKSTRA_DECODER_VERSION,
         }
+    }
+
+    /// A reader that decodes at `era`'s Haskell decoder version (`eraProtVerLow`).
+    pub fn for_era(buf: &'b [u8], era: dugite_primitives::era::Era) -> Self {
+        Self::new(buf).with_decoder_version(decoder_version_for_era(era))
+    }
+
+    /// Decode at the given Haskell decoder version (see the `decoder_version` field).
+    #[must_use]
+    pub fn with_decoder_version(mut self, version: u8) -> Self {
+        self.decoder_version = version;
+        self
+    }
+
+    /// The Haskell decoder version this reader decodes at.
+    #[inline]
+    pub fn decoder_version(&self) -> u8 {
+        self.decoder_version
     }
 
     /// Return the current byte offset from the start of the input.
@@ -208,7 +257,7 @@ impl<'b> Reader<'b> {
     ///
     /// `Summands`/`decodeRecordSum`, `CBORGroup` and the hand-written `decodeRecordNamed` records
     /// go through it, so every fixed-shape record built from them accepts both array forms
-    /// (`RecD` does NOT: see [`read_definite_record_header`](Self::read_definite_record_header)). An
+    /// (`RecD` does NOT: see [`read_recd_header`](Self::read_recd_header)). An
     /// indefinite array with FEWER than `n` elements fails inside the field
     /// decoders (the break byte is not a valid field); one with MORE fails in
     /// `close_record`. Records Haskell decodes with an explicit
@@ -224,8 +273,10 @@ impl<'b> Reader<'b> {
         }
     }
 
-    /// Open a fixed-arity record that Haskell decodes with `RecD` (before decoder version
-    /// 12): a DEFINITE array of exactly `n` elements; an indefinite array is a decode failure.
+    /// Open a fixed-arity record that Haskell decodes with `RecD`. Returns `true` when the
+    /// array is indefinite AND its break is still owed after the fields, so the caller
+    /// closes it with [`close_record`](Self::close_record) exactly as for
+    /// [`read_record_header`](Self::read_record_header).
     ///
     /// `Coders.hs`:
     ///
@@ -233,36 +284,98 @@ impl<'b> Reader<'b> {
     /// decodeCount (RecD cn) n = decodeRecordNamed "RecD" (const n) (pure (n, cn))
     /// ```
     ///
-    /// The inner decoder of that `decodeRecordNamed` is `pure`, so `decodeListLikeT` reads the
-    /// break (`decodeBreakOr`) immediately after the head, BEFORE any field is read; the
-    /// fields are decoded afterwards by `ApplyD`. `9f <fields> ff` therefore fails with
-    /// "Excess terms in array" in Conway. From decoder version 12 the same types switch to a
-    /// field-reading `decodeRecordNamed` (e.g. `ExUnits.hs`
-    /// `ifDecoderVersionAtLeast (natVersion @12) decodeExUnits $ decode $ RecD ...`) and accept
-    /// the indefinite form; dugite keeps the definite-only rule until Dijkstra is live.
+    /// and `Decoder.hs` (`decodeListLikeT`):
     ///
-    /// Verified against `Coders.hs:482` and `Decoder.hs:700-708`: the break is read right after
-    /// the head and the fields afterwards, so Haskell below v12 ACCEPTS `9f ff <fields>` for
-    /// these types. dugite rejects it (a structural walk sees `[]` followed by stray items);
-    /// tracked in #1221, which needs a span-based walker and is out of scope for this reader.
+    /// ```haskell
+    /// lenOrIndef <- lift decodeListLenOrIndef
+    /// result <- decoder                         -- `pure (n, cn)`: reads NOTHING
+    /// case lenOrIndef of
+    ///   Just n  -> actOnLength result n         -- matchSize: exact arity
+    ///   Nothing -> lift $ do
+    ///     isBreak <- decodeBreakOr              -- the break, right after the head
+    ///     unless isBreak $ cborError $ DecoderErrorCustom name "Excess terms in array"
+    /// ```
     ///
-    /// Types affected: the Mary value pair, `ExUnits`, `Prices`, `GovActionId`,
-    /// `VotingProcedure`, `ProposalProcedure`, `Constitution`, `Anchor`, and the Praos header
-    /// and header body.
-    pub fn read_definite_record_header(
+    /// The fields are decoded afterwards by `ApplyD`, outside the array. Below decoder version
+    /// 12 an indefinite `RecD` record is therefore the head `9f`, an IMMEDIATE break, and then
+    /// the fields as plain siblings: `9f ff <f1> <f2>` decodes and `9f <f1> <f2> ff` does not.
+    /// That is the one case where a structural walk (`[]` followed by stray items) and the
+    /// typed decode disagree about where the record ends, which is why every span that
+    /// crosses one of these records is measured by the typed decoder.
+    ///
+    /// From [`RECD_FIELD_READING_VERSION`] the same types decode through
+    /// `ifDecoderVersionAtLeast (natVersion @12) <field-reading decodeRecordNamed> (RecD ..)`
+    /// (e.g. `ExUnits.hs`), so the record behaves like
+    /// [`read_record_header`](Self::read_record_header): `9f <fields> ff` decodes and
+    /// `9f ff <fields>` does not.
+    ///
+    /// Types: the Mary value pair, `ExUnits`, `Prices`, `GovActionId`, `VotingProcedure`,
+    /// `ProposalProcedure`, `Constitution`, `Anchor` (all version-gated at 12), and the
+    /// pre-Conway `Update` and `ShelleyTx` plus the Praos `HeaderBody` and `HeaderRaw`
+    /// (`RecD` at every version).
+    pub fn read_recd_header(&mut self, name: &str, n: u64) -> Result<bool, SerializationError> {
+        self.read_recd_header_at(name, n, self.decoder_version)
+    }
+
+    /// [`read_recd_header`](Self::read_recd_header) for a `RecD` Haskell does NOT version-gate:
+    /// the immediate-break form applies at every decoder version.
+    pub fn read_ungated_recd_header(
         &mut self,
         name: &str,
         n: u64,
-    ) -> Result<(), SerializationError> {
+    ) -> Result<bool, SerializationError> {
+        self.read_recd_header_at(name, n, 0)
+    }
+
+    fn read_recd_header_at(
+        &mut self,
+        name: &str,
+        n: u64,
+        version: u8,
+    ) -> Result<bool, SerializationError> {
         match self.read_array_header()? {
-            Some(len) if len == n => Ok(()),
-            None => Err(SerializationError::CborDecode(format!(
-                "{name}: indefinite-length array not accepted (RecD record, decoder version < 12)"
-            ))),
+            Some(len) if len == n => Ok(false),
             Some(len) => Err(SerializationError::CborDecode(format!(
                 "{name}: expected array({n}), got array({len})"
             ))),
+            None if version >= RECD_FIELD_READING_VERSION => Ok(true),
+            None => {
+                self.expect_recd_break(name)?;
+                Ok(false)
+            }
         }
+    }
+
+    /// The break of a `RecD` record that is indefinite below decoder version 12: it must sit
+    /// IMMEDIATELY after the `9f` head (`decodeListLikeT`: `decodeBreakOr` before any field,
+    /// else "Excess terms in array"). The fields follow as siblings of the record.
+    pub fn expect_recd_break(&mut self, name: &str) -> Result<(), SerializationError> {
+        match self.peek_byte() {
+            Some(0xff) => {
+                self.inner.set_position(self.inner.position() + 1);
+                Ok(())
+            }
+            _ => Err(SerializationError::CborDecode(format!(
+                "{name}: an indefinite RecD record must be 9f ff <fields> below decoder \
+                 version {RECD_FIELD_READING_VERSION} (decodeBreakOr right after the head: \
+                 \"Excess terms in array\")"
+            ))),
+        }
+    }
+
+    /// Consume and return everything from the current position to the end of the input.
+    pub fn take_rest(&mut self) -> &'b [u8] {
+        let rest = self.origin.get(self.inner.position()..).unwrap_or(&[]);
+        self.inner.set_position(self.origin.len());
+        rest
+    }
+
+    /// The next `n` bytes of the input without consuming them (fewer at the end of input).
+    #[inline]
+    pub fn peek_slice(&self, n: usize) -> &'b [u8] {
+        let pos = self.inner.position();
+        let end = pos.saturating_add(n).min(self.origin.len());
+        self.origin.get(pos..end).unwrap_or(&[])
     }
 
     /// Close a record opened with [`read_record_header`](Self::read_record_header):
@@ -1204,6 +1317,120 @@ impl<'b> Reader<'b> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // -----------------------------------------------------------------------
+    // `RecD` record headers (`Coders.hs:482`, `Decoder.hs:700-708`)
+    // -----------------------------------------------------------------------
+
+    /// Open a 2-field `RecD` record at `version`, read the two uint fields, close it, and
+    /// require the whole input consumed.
+    fn recd_pair(bytes: &[u8], version: u8, ungated: bool) -> Result<(u64, u64), String> {
+        let mut r = Reader::new(bytes).with_decoder_version(version);
+        let indef = if ungated {
+            r.read_ungated_recd_header("pair", 2)
+        } else {
+            r.read_recd_header("pair", 2)
+        }
+        .map_err(|e| e.to_string())?;
+        let a = r.read_uint().map_err(|e| e.to_string())?;
+        let b = r.read_uint().map_err(|e| e.to_string())?;
+        r.close_record(indef).map_err(|e| e.to_string())?;
+        r.expect_end("pair").map_err(|e| e.to_string())?;
+        Ok((a, b))
+    }
+
+    #[test]
+    fn recd_header_below_version_12_reads_its_break_before_the_fields() {
+        for v in [2u8, 5, 7, 9, 11] {
+            assert_eq!(
+                recd_pair(&[0x82, 0x01, 0x02], v, false),
+                Ok((1, 2)),
+                "definite v{v}"
+            );
+            assert_eq!(
+                recd_pair(&[0x9f, 0xff, 0x01, 0x02], v, false),
+                Ok((1, 2)),
+                "break first v{v}"
+            );
+            assert!(
+                recd_pair(&[0x9f, 0x01, 0x02, 0xff], v, false).is_err(),
+                "fields first v{v}"
+            );
+            assert!(
+                recd_pair(&[0x83, 0x01, 0x02, 0x03], v, false).is_err(),
+                "wrong size v{v}"
+            );
+            assert!(
+                recd_pair(&[0x9f, 0xff, 0xff, 0x01, 0x02], v, false).is_err(),
+                "two breaks v{v}"
+            );
+        }
+    }
+
+    #[test]
+    fn recd_header_from_version_12_reads_its_fields_before_the_break() {
+        for v in [12u8, 13] {
+            assert_eq!(
+                recd_pair(&[0x82, 0x01, 0x02], v, false),
+                Ok((1, 2)),
+                "definite v{v}"
+            );
+            assert_eq!(
+                recd_pair(&[0x9f, 0x01, 0x02, 0xff], v, false),
+                Ok((1, 2)),
+                "fields first v{v}"
+            );
+            assert!(
+                recd_pair(&[0x9f, 0xff, 0x01, 0x02], v, false).is_err(),
+                "break first v{v}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_ungated_recd_header_never_changes_form() {
+        for v in [2u8, 9, 12, 20] {
+            assert_eq!(
+                recd_pair(&[0x9f, 0xff, 0x01, 0x02], v, true),
+                Ok((1, 2)),
+                "v{v}"
+            );
+            assert!(
+                recd_pair(&[0x9f, 0x01, 0x02, 0xff], v, true).is_err(),
+                "v{v}"
+            );
+        }
+    }
+
+    #[test]
+    fn reader_decoder_version_follows_the_era() {
+        use dugite_primitives::era::Era;
+        assert_eq!(
+            Reader::new(&[]).decoder_version(),
+            PRE_DIJKSTRA_DECODER_VERSION
+        );
+        for (era, v) in [
+            (Era::Shelley, 2u8),
+            (Era::Allegra, 3),
+            (Era::Mary, 4),
+            (Era::Alonzo, 5),
+            (Era::Babbage, 7),
+            (Era::Conway, 9),
+            (Era::Dijkstra, 12),
+        ] {
+            assert_eq!(Reader::for_era(&[], era).decoder_version(), v, "{era:?}");
+        }
+        const { assert!(PRE_DIJKSTRA_DECODER_VERSION < RECD_FIELD_READING_VERSION) };
+    }
+
+    #[test]
+    fn take_rest_consumes_everything_after_the_cursor() {
+        let mut r = Reader::new(&[0x01, 0x82, 0x01, 0x02]);
+        assert_eq!(r.read_uint().unwrap(), 1);
+        assert_eq!(r.take_rest(), &[0x82, 0x01, 0x02][..]);
+        assert!(r.expect_end("rest").is_ok());
+        assert!(r.take_rest().is_empty());
+    }
 
     // -----------------------------------------------------------------------
     // Helpers for building test CBOR

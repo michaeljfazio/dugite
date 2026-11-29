@@ -171,6 +171,18 @@ impl std::fmt::Display for EraTag {
 /// The returned slice is borrowed from `cbor` — no allocation. Era-specific
 /// decoders receive this slice as their input.
 ///
+/// # The inner block is NOT measured structurally (Shelley and later)
+///
+/// For a Shelley-or-later era the inner block is the LAST item of the definite `array(2)`
+/// envelope, so it runs from its first byte to the end of the buffer and the returned slice
+/// is exactly that. Measuring it with a structural walk is wrong: below decoder version 12
+/// Haskell's `RecD` records read their break right after the head and their fields
+/// afterwards, so `9f ff a0 80` as a block's auxiliary data is an indefinite array that is
+/// already closed followed by two sibling fields. A structural walk takes the `9f ff` for a
+/// complete empty array, ends the aux-data entry there, and truncates the block. The typed
+/// era decoder is what knows where the block ends; like Haskell's `decodeAnnNS` it is handed
+/// the whole remainder. Byron has no `RecD` and keeps the structural walk.
+///
 /// # Errors
 ///
 /// Returns an error if:
@@ -201,6 +213,9 @@ pub fn decode_block_envelope<'b>(
     let era_tag = EraTag::from_u64(era_raw);
 
     // Capture the inner block CBOR.
+    if era_tag.is_shelley_family() {
+        return Ok((era_tag, r.take_rest()));
+    }
     let inner_start = r.position();
     r.skip()?; // advances past the entire inner value
     let inner_cbor = r.slice_from(inner_start);

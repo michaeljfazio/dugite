@@ -13,7 +13,8 @@
 //!
 //! A future corpus bump must be checked against these deltas and must not push the decoders
 //! the wrong way (these tests only drive `block`, `transaction`, `babbage_transaction_output`,
-//! `data` and `network_id`; the header is covered by `recd_definite_only.rs`).  This
+//! `data` and `network_id`; the header is covered by `recd_indefinite_forms.rs` and
+//! `recd_model_differential.rs`).  This
 //! test drives the samples through the REAL dugite entry points the node uses
 //! (`decode_block`, `decode_block_minimal`, `decode_transaction`, `decode_transaction_output`)
 //! and requires the same verdict.
@@ -171,8 +172,12 @@ const BLOCK_OVER_ACCEPTED: &[&str] = &[
 ];
 
 /// Additional samples only `decode_block_minimal` accepts: it skips the witness sets.
+///
+/// The redeemers entry of a witness set is NOT skipped any more: it is the one place a witness
+/// set holds a `RecD` record (`ExUnits`), whose `9f ff` form a structural skip measures wrongly,
+/// so minimal mode reads it with the typed redeemer decoder. That is why
+/// `invalid-zap-0/00035-80e995ebe3d97a54` (a redeemer defect) left this list.
 const BLOCK_MINIMAL_ONLY: &[&str] = &[
-    "invalid-zap-0/00035-80e995ebe3d97a54.input.cbor",
     "invalid-zap-1/00438-0cff8e86c00c0724.input.cbor",
     "invalid-zap-1/00479-63e09d3ea2c6f651.input.cbor",
 ];
