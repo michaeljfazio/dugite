@@ -1098,11 +1098,10 @@ fn collect_plutus_script_hashes(tx: &Transaction, utxo_set: &dyn UtxoLookup) -> 
                         // Evaluator integration landed in issue #1000 (dugite-uplc's
                         // `ScriptLanguage::PlutusV4`); this witness-completeness check
                         // needed no change since it already treated V4 like V1/V2/V3.
-                        // Plutus refs only (native excluded above) — no native_original.
-                        hashes.insert(compute_script_ref_hash(script_ref, None));
+                        hashes.insert(compute_script_ref_hash(script_ref));
                     }
                     // Native scripts do not require redeemers.
-                    ScriptRef::NativeScript(_) => {}
+                    ScriptRef::NativeScript { .. } => {}
                 }
             }
         }
@@ -1139,10 +1138,9 @@ pub(crate) fn plutus_script_version_map(
                     ScriptRef::PlutusV3(_) => 3,
                     // Dijkstra V4 language tag (issue #475 Phase 5).
                     ScriptRef::PlutusV4(_) => 4,
-                    ScriptRef::NativeScript(_) => continue,
+                    ScriptRef::NativeScript { .. } => continue,
                 };
-                // Plutus refs only (native `continue`d above) — no native_original.
-                map.insert(compute_script_ref_hash(script_ref, None), tag);
+                map.insert(compute_script_ref_hash(script_ref), tag);
             }
         }
     }

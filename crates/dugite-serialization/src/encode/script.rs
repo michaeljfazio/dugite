@@ -9,12 +9,18 @@ use dugite_primitives::transaction::*;
 ///
 /// Variant tags:
 ///   0 = NativeScript, 1 = PlutusV1, 2 = PlutusV2, 3 = PlutusV3, 4 = PlutusV4 (Dijkstra)
+///
+/// A native script is written as its original bytes when it has them: Haskell's
+/// `EncCBOR (MemoBytes t)` emits the memo bytes verbatim, never a re-encode.
 pub fn encode_script_ref(script_ref: &ScriptRef) -> Vec<u8> {
     let mut buf = encode_array_header(2);
     match script_ref {
-        ScriptRef::NativeScript(ns) => {
+        ScriptRef::NativeScript { script, raw_cbor } => {
             buf.extend(encode_uint(0));
-            buf.extend(encode_native_script(ns));
+            match raw_cbor {
+                Some(bytes) => buf.extend_from_slice(bytes),
+                None => buf.extend(encode_native_script(script)),
+            }
         }
         ScriptRef::PlutusV1(script) => {
             buf.extend(encode_uint(1));
@@ -702,13 +708,28 @@ mod tests {
 
     #[test]
     fn script_ref_native_tag_is_0() {
-        let sr = ScriptRef::NativeScript(NativeScript::InvalidBefore(
+        let sr = ScriptRef::native(NativeScript::InvalidBefore(
             dugite_primitives::time::SlotNo(1),
         ));
         let cbor = encode_script_ref(&sr);
         // Outer array(2), then uint(0), then encoded native script.
         assert_eq!(cbor[0], 0x82);
         assert_eq!(cbor[1], 0x00);
+    }
+
+    /// A native script with original bytes is written back verbatim, as
+    /// Haskell's `EncCBOR (MemoBytes t)` does, even when they are not canonical.
+    #[test]
+    fn script_ref_native_writes_its_original_bytes() {
+        // `RequireTimeStart 1` with the slot as an 8-byte integer.
+        let original = vec![0x82, 0x04, 0x1b, 0, 0, 0, 0, 0, 0, 0, 0x01];
+        let sr = ScriptRef::NativeScript {
+            script: NativeScript::InvalidBefore(dugite_primitives::time::SlotNo(1)),
+            raw_cbor: Some(original.clone()),
+        };
+        let mut expected = vec![0x82, 0x00];
+        expected.extend_from_slice(&original);
+        assert_eq!(encode_script_ref(&sr), expected);
     }
 
     #[test]

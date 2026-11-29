@@ -78,7 +78,28 @@ pub enum OutputDatum {
 /// Reference to a script embedded in a UTxO
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScriptRef {
-    NativeScript(NativeScript),
+    /// A native (timelock) reference script.
+    ///
+    /// Haskell keeps a native script as `MemoBytes`: the decoded tree plus the
+    /// exact bytes it was decoded from (`newtype Timelock era = MkTimelock
+    /// (MemoBytes (TimelockRaw era))`, cardano-ledger f649f975
+    /// `eras/allegra/impl/src/Cardano/Ledger/Allegra/Scripts.hs:253`). Its hash
+    /// is taken over those bytes (`hashScript`, `Core.hs:603-608`), the
+    /// reference-script fee and size limits count them (`originalBytesSize`,
+    /// `Conway/UTxO.hs:166-170`), and re-encoding the output writes them back
+    /// verbatim. A re-encode of `script` differs whenever the wire form was not
+    /// canonical, for instance indefinite-length arrays or long-form integers.
+    NativeScript {
+        script: NativeScript,
+        /// The script's original CBOR (the memo bytes), as decoded from the
+        /// output or imported from a Haskell ledger snapshot.
+        ///
+        /// Serialized, so the LSM UTxO store and ledger snapshots keep it,
+        /// as with [`OutputDatum::InlineDatum`]'s `raw_cbor`. `None` only for
+        /// a script built locally; [`Self::native`] makes one, and every
+        /// consumer then falls back to the canonical encoding of `script`.
+        raw_cbor: Option<Vec<u8>>,
+    },
     PlutusV1(Vec<u8>),
     PlutusV2(Vec<u8>),
     PlutusV3(Vec<u8>),
@@ -89,6 +110,16 @@ pub enum ScriptRef {
     /// to V3 per upstream (`IntersectMBO/cardano-ledger:eras/dijkstra/impl`).
     /// See issue #475 Phase 5.
     PlutusV4(Vec<u8>),
+}
+
+impl ScriptRef {
+    /// A native reference script built locally, with no original bytes.
+    pub fn native(script: NativeScript) -> Self {
+        ScriptRef::NativeScript {
+            script,
+            raw_cbor: None,
+        }
+    }
 }
 
 /// Native script (multi-sig and time-lock)
