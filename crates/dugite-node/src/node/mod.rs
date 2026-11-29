@@ -7824,6 +7824,55 @@ impl Node {
                 return;
             }
         }
+        // Issue #545 E5 (#550): verify that the block body delivered by
+        // BlockFetch matches the body hash committed in the header, BEFORE the
+        // block is stored. A malicious or buggy relay can substitute the body
+        // bytes while leaving the header (and its KES/VRF signatures) intact;
+        // the copy then shares the honest block's hash. The per-component
+        // `bbHash` algorithm is from `Cardano.Ledger.Alonzo.BlockBody`:
+        //   bbHash = blake2b_256( blake2b_256(c_0) || ... || blake2b_256(c_{N-1}) )
+        // where c_i is each body component (tx_bodies, witness_sets,
+        // aux_data, [invalid_txs]) as CBOR-encoded on the wire.
+        //
+        // Haskell checks it in the BlockFetch client, before the volatile
+        // store ever sees the block (ouroboros-network `5f356486ab`,
+        // `Ouroboros/Network/BlockFetch/Client.hs`):
+        //   matchedBlock <- case blockMatchesHeader header block of
+        //     Nothing      -> throwIO BlockFetchProtocolFailureInvalidBody
+        //   -- write it to the volatile block store
+        // Checking after storage left a copy that was stored as a side fork
+        // (`StoredAsFork` returns before any later check) under the honest
+        // hash, so the honest copy was answered `AlreadyKnown`.
+        //
+        // `body_bound_to_header` records whether the check ran and passed. Only
+        // then is a ledger failure a property of the block the header hash
+        // names, and only then may that hash go into the invalid-block cache
+        // (see `reject_invalid_peer_block`). Byron bodies are not checked.
+        let mut body_bound_to_header = false;
+        if block.era.is_shelley_based() {
+            if let Some(raw_cbor) = block.raw_cbor.as_deref() {
+                if let Err(e) =
+                    dugite_consensus::praos::validate_block_body_hash(&block.header, raw_cbor)
+                {
+                    warn!(
+                        peer = %fetched.peer,
+                        slot = block_slot.0,
+                        block = block_number.0,
+                        hash = %block_hash.to_hex(),
+                        error = %e,
+                        "Block body does not match its header — rejecting the block \
+                         before storage (substitution / corruption), block hash NOT \
+                         marked invalid"
+                    );
+                    // A protocol violation by the peer; the header may be
+                    // honest, so its hash stays adoptable.
+                    self.report_peer_fault(fetched.peer);
+                    return;
+                }
+                body_bound_to_header = true;
+            }
+        }
+
         // Store in ChainDB via ChainSelQueue.
         // `fork_replayed` is set to true when the TriggeredFork path has already
         // applied all fork blocks to the ledger; in that case the single-block
@@ -7955,70 +8004,6 @@ impl Node {
                 "Failed to store fetched block — skipping ledger apply"
             );
             return;
-        }
-
-        // Issue #545 E5 (#550): verify that the block body delivered by
-        // BlockFetch matches the body hash committed in the header. A
-        // malicious or buggy relay can substitute the body bytes while
-        // leaving the header (and its KES/VRF signatures) intact. This
-        // check mirrors Haskell's `verifyBlockIntegrity` / `matchesHeaderHash`
-        // called at the decode-and-apply boundary, using the per-component
-        // `bbHash` algorithm from `Cardano.Ledger.Alonzo.BlockBody`:
-        //   bbHash = blake2b_256( blake2b_256(c_0) || ... || blake2b_256(c_{N-1}) )
-        // where c_i is each body component (tx_bodies, witness_sets,
-        // aux_data, [invalid_txs]) as CBOR-encoded on the wire.
-        //
-        // We check AFTER storage because the block is keyed by header hash
-        // in ChainDB; a body-hash mismatch is a data integrity error from
-        // this peer, not a chain-selection issue.
-        //
-        // `body_bound_to_header` records whether the check ran and passed. Only
-        // then is a ledger failure a property of the block the header hash
-        // names, and only then may that hash go into the invalid-block cache
-        // (see `reject_invalid_peer_block`). Byron bodies are not checked.
-        let mut body_bound_to_header = false;
-        if block.era.is_shelley_based() {
-            if let Some(raw_cbor) = block.raw_cbor.as_deref() {
-                if let Err(e) =
-                    dugite_consensus::praos::validate_block_body_hash(&block.header, raw_cbor)
-                {
-                    warn!(
-                        slot = block_slot.0,
-                        block = block_number.0,
-                        hash = %block_hash.to_hex(),
-                        error = %e,
-                        "Block body hash verification failed — rejecting block (substitution / corruption)"
-                    );
-                    // Haskell's BlockFetch client treats a body that does not
-                    // match its header as a protocol violation by the peer
-                    // (`blockMatchesHeader`). The hash is not marked invalid:
-                    // the header may be honest.
-                    if let Some(ref tx) = self.peer_failure_tx {
-                        let _ = tx.try_send((fetched.peer, PeerFailureKind::ProtocolFault));
-                    }
-                    // The bytes were stored before this check. Remove them
-                    // durably, or the honest copy is met with `AlreadyKnown`
-                    // and the honest block's child forks through this one. A
-                    // block that extends the ledger tip may have become the
-                    // selected tip: roll the chain back to its parent too.
-                    let ledger_tip = self.ledger_state.read().await.tip.point.clone();
-                    if ledger_tip.hash() == Some(block.prev_hash()) {
-                        self.discard_unbound_copy(
-                            block_hash,
-                            &ledger_tip,
-                            WrongEraCulprit::Reported,
-                        )
-                        .await;
-                    } else {
-                        self.chain_db
-                            .write()
-                            .await
-                            .remove_volatile_blocks_durable(&[block_hash]);
-                    }
-                    return;
-                }
-                body_bound_to_header = true;
-            }
         }
 
         // When TriggeredFork already replayed all fork blocks (including the
@@ -11619,6 +11604,8 @@ impl Node {
 
 // ─── Tests ───────────────────────────────────────────────────────────────────
 
+#[cfg(test)]
+mod body_binding_tests;
 #[cfg(test)]
 mod era_tag_tests;
 #[cfg(test)]

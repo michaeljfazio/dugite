@@ -386,7 +386,7 @@ impl Harness {
 }
 
 /// Re-wrap forged Conway bytes `[7, body]` under another era tag.
-fn retag(cbor: &[u8], new_tag: u8) -> Vec<u8> {
+pub(super) fn retag(cbor: &[u8], new_tag: u8) -> Vec<u8> {
     assert_eq!(&cbor[..2], &[0x82, 0x07], "forged Conway block: [7, body]");
     let mut out = cbor.to_vec();
     out[1] = new_tag;

@@ -28,7 +28,7 @@ use super::era_tag_tests::{build_node, Harness};
 
 const PV: u64 = 10;
 
-fn lsm_storage() -> dugite_storage::StorageConfig {
+pub(super) fn lsm_storage() -> dugite_storage::StorageConfig {
     let mut storage = dugite_storage::StorageConfig::default();
     storage.utxo.backend = dugite_storage::UtxoBackend::Lsm;
     storage.utxo.memtable_size_mb = 16;
@@ -36,11 +36,11 @@ fn lsm_storage() -> dugite_storage::StorageConfig {
     storage
 }
 
-fn spender() -> PaymentSigningKey {
+pub(super) fn spender() -> PaymentSigningKey {
     PaymentSigningKey::from_bytes(&[0x44; 32]).expect("key")
 }
 
-fn output_to(sk: &PaymentSigningKey, coin: u64) -> TransactionOutput {
+pub(super) fn output_to(sk: &PaymentSigningKey, coin: u64) -> TransactionOutput {
     TransactionOutput {
         address: Address::Enterprise(EnterpriseAddress {
             network: NetworkId::Testnet,
@@ -58,8 +58,21 @@ fn output_to(sk: &PaymentSigningKey, coin: u64) -> TransactionOutput {
 }
 
 /// A signed Conway spend of `input`, with its real body hash.
-fn signed_spend(sk: &PaymentSigningKey, input: TransactionInput, coin: u64) -> Transaction {
-    let fee = 400_000;
+pub(super) fn signed_spend(
+    sk: &PaymentSigningKey,
+    input: TransactionInput,
+    coin: u64,
+) -> Transaction {
+    signed_spend_with_fee(sk, input, coin, 400_000)
+}
+
+/// As [`signed_spend`], paying `fee`.
+pub(super) fn signed_spend_with_fee(
+    sk: &PaymentSigningKey,
+    input: TransactionInput,
+    coin: u64,
+    fee: u64,
+) -> Transaction {
     let mut tx = Transaction::empty_with_hash(Hash32::ZERO);
     tx.era = Era::Conway;
     tx.body.inputs = vec![input];
@@ -76,7 +89,12 @@ fn signed_spend(sk: &PaymentSigningKey, input: TransactionInput, coin: u64) -> T
 }
 
 /// Extend the chain by one honest, empty block and return `(slot, hash)`.
-async fn extend(h: &mut Harness, from_slot: u64, block_no: u64, prev: Hash32) -> (u64, Hash32) {
+pub(super) async fn extend(
+    h: &mut Harness,
+    from_slot: u64,
+    block_no: u64,
+    prev: Hash32,
+) -> (u64, Hash32) {
     let (slot, cbor) = h
         .honest_leader_block(Era::Conway, PV, from_slot, from_slot + 200, block_no, prev)
         .await;
@@ -258,7 +276,7 @@ async fn crash_after_a_spend_replays_the_volatile_block() {
 }
 
 /// Copy a database tree as a crash leaves it, without the process locks.
-fn copy_crash_image(src: &std::path::Path, dst: &std::path::Path) {
+pub(super) fn copy_crash_image(src: &std::path::Path, dst: &std::path::Path) {
     for entry in std::fs::read_dir(src).expect("read dir") {
         let entry = entry.expect("entry");
         let to = dst.join(entry.file_name());

@@ -1,0 +1,460 @@
+//! A block hash may be blacklisted only for a body proven to be the one its
+//! header commits to.
+//!
+//! The header hash covers the body only through the header's body hash, so a
+//! peer can pair an honest header with any body. A copy whose body does not
+//! bind, or whose era tag is wrong (the tag is not hashed either), says
+//! nothing about the block the hash names: it must be removed durably and the
+//! hash left adoptable, on the live path, on fork replay and on the startup
+//! replay. A bound body that fails the ledger is the block itself: its hash
+//! is cached as invalid. These tests drive the real node as `era_tag_tests`
+//! and `startup_replay_tests` do.
+
+use dugite_primitives::block::{Block, Point};
+use dugite_primitives::era::Era;
+use dugite_primitives::hash::Hash32;
+use dugite_primitives::time::{BlockNo, SlotNo};
+use dugite_primitives::transaction::{Transaction, TransactionInput};
+use tokio::sync::{mpsc, watch};
+
+use super::connection_lifecycle::{FetchedBlock, PeerFailureKind};
+use super::era_tag_tests::{build_node, pool_credentials, retag, Harness};
+use super::startup_replay_tests::{
+    copy_crash_image, extend, lsm_storage, output_to, signed_spend, signed_spend_with_fee, spender,
+};
+
+const PV: u64 = 10;
+
+/// A spend of an input that does not exist: the ledger rejects any block
+/// that carries it.
+fn missing_input_spend() -> Transaction {
+    let input = TransactionInput {
+        transaction_id: Hash32::from_bytes([0x99; 32]),
+        index: 0,
+    };
+    signed_spend(&spender(), input, 10_000_000)
+}
+
+/// The real forge at `slot` (already known to be a leader slot), with `txs`.
+async fn forge_with(
+    h: &mut Harness,
+    slot: u64,
+    block_no: u64,
+    prev: Hash32,
+    txs: Vec<Transaction>,
+) -> Vec<u8> {
+    let nonce = h.node.ledger_state.read().await.epoch_nonce_for_slot(slot);
+    let cfg = crate::forge::BlockProducerConfig {
+        protocol_version: dugite_primitives::block::ProtocolVersion {
+            major: PV,
+            minor: 0,
+        },
+        era: Era::Conway,
+        slots_per_kes_period: 129_600,
+        max_kes_evolutions: 62,
+        ..crate::forge::BlockProducerConfig::default()
+    };
+    crate::forge::forge_block(
+        &h.creds,
+        &cfg,
+        SlotNo(slot),
+        BlockNo(block_no),
+        prev,
+        &nonce,
+        txs,
+    )
+    .expect("forge")
+    .1
+}
+
+/// `honest`'s header with `other`'s body: valid framing, same header hash,
+/// a body the header does not commit to.
+fn substitute_body(honest: &[u8], other: &[u8]) -> Vec<u8> {
+    let start = |cbor: &[u8]| {
+        let comps = dugite_serialization::extract_block_body_components(cbor).expect("components");
+        comps[0].as_ptr() as usize - cbor.as_ptr() as usize
+    };
+    let mut out = honest[..start(honest)].to_vec();
+    out.extend_from_slice(&other[start(other)..]);
+    out
+}
+
+/// An honest empty block at the next leader slot after `parent`, and a copy
+/// of it with a substituted body.
+async fn honest_and_substituted(
+    h: &mut Harness,
+    parent: (u64, Hash32),
+    block_no: u64,
+) -> (u64, Vec<u8>, Vec<u8>) {
+    let (slot, honest) = h
+        .honest_leader_block(
+            Era::Conway,
+            PV,
+            parent.0 + 1,
+            parent.0 + 200,
+            block_no,
+            parent.1,
+        )
+        .await;
+    let other = forge_with(h, slot, block_no, parent.1, vec![missing_input_spend()]).await;
+    let bad = substitute_body(&honest, &other);
+    let (hb, bb) = (h.decode(&honest).unwrap(), h.decode(&bad).unwrap());
+    assert_eq!(hb.hash(), bb.hash(), "same header, same hash");
+    assert!(
+        super::body_bound_to_header(&hb),
+        "control: honest body binds"
+    );
+    assert!(
+        !super::body_bound_to_header(&bb),
+        "the substituted body does not"
+    );
+    (slot, honest, bad)
+}
+
+/// Push a decoded block (possibly without raw bytes) through the real channel.
+async fn deliver_block(h: &mut Harness, block: Block) {
+    let fetched = FetchedBlock {
+        peer: "127.0.0.1:3001".parse().unwrap(),
+        tip_slot: block.slot().0,
+        tip_hash: *block.hash().as_bytes(),
+        tip_block_number: block.block_number().0,
+        block,
+    };
+    h.tx.send(fetched).await.expect("channel open");
+    let received = h
+        .node
+        .fetched_blocks_rx
+        .as_mut()
+        .expect("rx")
+        .recv()
+        .await
+        .expect("block");
+    h.node.apply_fetched_block(received).await;
+}
+
+fn point(p: (u64, Hash32)) -> Point {
+    Point::Specific(SlotNo(p.0), p.1)
+}
+
+fn assert_peer_reported_once(h: &mut Harness) {
+    let (_, kind) = h.peer_rx.try_recv().expect("the serving peer is reported");
+    assert_eq!(kind, PeerFailureKind::ProtocolFault);
+    assert!(h.peer_rx.try_recv().is_err(), "reported exactly once");
+}
+
+/// Live: a substituted body extending the tip is refused before storage
+/// (nothing reaches the VolatileDB or its WAL), its hash is not cached, and
+/// the honest copy then applies.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_substituted_body_is_removed_durably_and_the_honest_copy_applies() {
+    let mut h = Harness::new_with(PV, 40, dugite_storage::StorageConfig::default()).await;
+    let parent = h.bootstrap(Era::Conway, PV).await;
+    let (slot, honest, bad) = honest_and_substituted(&mut h, parent, 2).await;
+
+    let b = h.deliver(&bad).await;
+    assert_eq!(h.ledger_tip_point().await, point(parent));
+    assert_eq!(h.chain_db_tip_point().await, point(parent));
+    assert!(!h.is_marked_invalid(b.hash()).await, "hash not blacklisted");
+    assert!(
+        !h.node.chain_db.read().await.has_block(b.hash()),
+        "the substituted bytes are gone"
+    );
+    let reopened =
+        dugite_storage::VolatileDB::open(&h.dir.path().join("db").join("volatile")).unwrap();
+    assert!(
+        !reopened.has_block(b.hash()),
+        "and do not come back from the WAL"
+    );
+    drop(reopened);
+    assert_peer_reported_once(&mut h);
+
+    let ok = h.deliver(&honest).await;
+    assert_eq!(h.ledger_tip_point().await, point((slot, *ok.hash())));
+    assert_eq!(h.chain_db_tip_point().await, h.ledger_tip_point().await);
+}
+
+/// The call site that decides blacklisting: a BOUND body that fails the
+/// ledger is cached as invalid; the same block with no raw bytes (its body
+/// unchecked) is dropped without caching. Pins `body_bound_to_header` as the
+/// argument `apply_fetched_block` passes to `reject_invalid_peer_block`.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_bound_body_that_fails_the_ledger_is_cached_invalid() {
+    let mut h = Harness::new_with(PV, 40, dugite_storage::StorageConfig::default()).await;
+    let parent = h.bootstrap(Era::Conway, PV).await;
+    let (slot, _) = h
+        .honest_leader_block(Era::Conway, PV, parent.0 + 1, parent.0 + 200, 2, parent.1)
+        .await;
+    let cbor = forge_with(&mut h, slot, 2, parent.1, vec![missing_input_spend()]).await;
+    let block = h.decode(&cbor).unwrap();
+    assert!(super::body_bound_to_header(&block));
+
+    // Unchecked body: the ledger failure does not blacklist the hash.
+    let mut raw_less = block.clone();
+    raw_less.raw_cbor = None;
+    deliver_block(&mut h, raw_less).await;
+    assert_eq!(h.ledger_tip_point().await, point(parent));
+    assert!(
+        !h.is_marked_invalid(block.hash()).await,
+        "an unchecked body must not blacklist the hash"
+    );
+    assert!(
+        !h.node.chain_db.read().await.has_block(block.hash()),
+        "its bytes are removed, so the checked copy is not met with AlreadyKnown"
+    );
+    assert_peer_reported_once(&mut h);
+
+    // The same block, bound: the hash names an invalid block.
+    h.deliver(&cbor).await;
+    assert_eq!(h.ledger_tip_point().await, point(parent));
+    assert_eq!(h.chain_db_tip_point().await, point(parent));
+    assert!(
+        h.is_marked_invalid(block.hash()).await,
+        "a bound body that fails the ledger is cached as invalid"
+    );
+    assert_peer_reported_once(&mut h);
+}
+
+/// Fork replay: a substituted copy already stored on a competing branch is
+/// removed when the branch is replayed, not blacklisted, and the honest copy
+/// is adopted later.
+#[tokio::test(flavor = "multi_thread")]
+async fn substituted_copy_on_a_fork_is_removed_and_the_honest_copy_adopted() {
+    let mut h = Harness::new_with(PV, 40, dugite_storage::StorageConfig::default()).await;
+    let a = h.bootstrap(Era::Conway, PV).await;
+    let x = extend(&mut h, a.0 + 1, 2, a.1).await;
+
+    // A competing branch A -> B -> E, with B's copy substituted.
+    let (b_slot, b_honest, b_bad) = honest_and_substituted(&mut h, (x.0, a.1), 2).await;
+    let b = h.decode(&b_honest).unwrap();
+    let (_, e_cbor) = h
+        .honest_leader_block(Era::Conway, PV, b_slot + 1, b_slot + 200, 3, *b.hash())
+        .await;
+    // The copy is already stored, as one stored before the live path checked
+    // bodies before storage: only fork replay can catch it now.
+    let bad_block = h.decode(&b_bad).unwrap();
+    h.node
+        .chain_db
+        .write()
+        .await
+        .add_block(
+            *bad_block.hash(),
+            bad_block.slot(),
+            bad_block.block_number(),
+            *bad_block.prev_hash(),
+            b_bad,
+        )
+        .expect("store the copy");
+    h.deliver(&e_cbor).await;
+
+    assert!(!h.is_marked_invalid(b.hash()).await, "hash not blacklisted");
+    assert!(
+        !h.node.chain_db.read().await.has_block(b.hash()),
+        "the substituted copy is removed"
+    );
+    assert_eq!(h.chain_db_tip_point().await, h.ledger_tip_point().await);
+
+    // The honest B arrives; with E already stored, the branch A -> B -> E is
+    // now the longer chain and is adopted through B.
+    h.deliver(&b_honest).await;
+    assert!(h.node.chain_db.read().await.has_block(b.hash()));
+    assert!(!h.is_marked_invalid(b.hash()).await);
+    assert_eq!(h.chain_db_tip_point().await, h.ledger_tip_point().await);
+}
+
+/// A substituted copy that neither extends the ledger tip nor wins chain
+/// selection (it branches below the tip) is refused before storage too, so
+/// the honest copy is stored rather than met with `AlreadyKnown`. Checking
+/// after storage missed it: a side-fork block returns before that point.
+#[tokio::test(flavor = "multi_thread")]
+async fn substituted_copy_below_the_tip_is_removed() {
+    let mut h = Harness::new_with(PV, 40, dugite_storage::StorageConfig::default()).await;
+    let a = h.bootstrap(Era::Conway, PV).await;
+    let x = extend(&mut h, a.0 + 1, 2, a.1).await;
+    let y = extend(&mut h, x.0 + 1, 3, x.1).await;
+
+    let (_, b_honest, b_bad) = honest_and_substituted(&mut h, (y.0, a.1), 2).await;
+    let b = h.deliver(&b_bad).await;
+    assert_eq!(
+        h.ledger_tip_point().await,
+        point(y),
+        "the chain does not move"
+    );
+    assert!(!h.is_marked_invalid(b.hash()).await, "hash not blacklisted");
+    assert!(
+        !h.node.chain_db.read().await.has_block(b.hash()),
+        "the substituted copy is not stored"
+    );
+    assert_peer_reported_once(&mut h);
+
+    h.deliver(&b_honest).await;
+    assert!(
+        h.node.chain_db.read().await.has_block(b.hash()),
+        "the honest copy is stored"
+    );
+    assert_eq!(h.ledger_tip_point().await, point(y));
+}
+
+/// A node restarted at its ledger snapshot, with `bad` stored as the next
+/// block in its VolatileDB. Returns the harness on the restarted node, the
+/// snapshot tip, and the honest block the bad copy stands for.
+async fn restarted_with_stored_copy(
+    honest_spends: bool,
+    make_bad: impl FnOnce(&[u8], &[u8]) -> Vec<u8>,
+) -> (Harness, (u64, Hash32), Vec<u8>, Block) {
+    std::env::set_var("DUGITE_VOLATILE_RETAIN", "2");
+    let mut h = Harness::new_with(PV, 2, lsm_storage()).await;
+    let mut tip = h.bootstrap(Era::Conway, PV).await;
+    let mut block_no = 1;
+    while h
+        .node
+        .chain_db
+        .read()
+        .await
+        .get_immutable_tip_point()
+        .is_none()
+    {
+        block_no += 1;
+        assert!(block_no < 20, "ImmutableDB never received a block");
+        tip = extend(&mut h, tip.0 + 1, block_no, tip.1).await;
+        h.node.run_background_maintenance().await;
+    }
+    // An input a substituted body can spend VALIDLY, so the ledger alone
+    // would accept the copy: only the binding check stops it.
+    let input = TransactionInput {
+        transaction_id: Hash32::from_bytes([0x46; 32]),
+        index: 0,
+    };
+    h.node
+        .ledger_state
+        .write()
+        .await
+        .utxo
+        .utxo_set
+        .insert(input.clone(), output_to(&spender(), 10_000_000));
+    h.node.save_ledger_snapshot().await;
+
+    // Two valid spends of it that differ only in the fee (same CBOR width),
+    // so the two bodies have the same size: the ledger's body-size check
+    // cannot tell the substituted one apart either.
+    let (slot, _) = h
+        .honest_leader_block(Era::Conway, PV, tip.0 + 1, tip.0 + 200, block_no + 1, tip.1)
+        .await;
+    let spend = |fee| signed_spend_with_fee(&spender(), input.clone(), 10_000_000, fee);
+    let honest_txs = if honest_spends {
+        vec![spend(400_000)]
+    } else {
+        vec![]
+    };
+    let honest = forge_with(&mut h, slot, block_no + 1, tip.1, honest_txs).await;
+    let other = forge_with(&mut h, slot, block_no + 1, tip.1, vec![spend(500_000)]).await;
+    for cbor in [&honest, &other] {
+        let b = h.decode(cbor).unwrap();
+        assert!(super::body_bound_to_header(&b), "control: a bound block");
+        h.node
+            .validate_peer_header_full(&b)
+            .await
+            .expect("control: a valid header");
+    }
+    if honest_spends {
+        assert_eq!(honest.len(), other.len(), "same body size");
+    }
+    let bad = make_bad(&honest, &other);
+    {
+        let mut db = h.node.chain_db.write().await;
+        db.persist().expect("persist ImmutableDB");
+        db.sync_volatile_wal().expect("sync VolatileDB WAL");
+    }
+    let crash = tempfile::tempdir().expect("tempdir");
+    copy_crash_image(h.dir.path(), crash.path());
+    drop(h);
+
+    let node = build_node(crash.path(), lsm_storage());
+    assert_eq!(node.ledger_state.read().await.tip.point, point(tip));
+    let (tx, rx) = mpsc::channel(16);
+    let (peer_tx, peer_rx) = mpsc::channel(16);
+    let mut h = Harness {
+        node,
+        creds: pool_credentials().0,
+        tx,
+        peer_rx,
+        dir: crash,
+    };
+    h.node.fetched_blocks_rx = Some(rx);
+    h.node.peer_failure_tx = Some(peer_tx);
+
+    // The copy as the stored successor of the snapshot tip.
+    let bad_block = h.decode(&bad).expect("decodes");
+    h.node
+        .chain_db
+        .write()
+        .await
+        .add_block(
+            *bad_block.hash(),
+            bad_block.slot(),
+            bad_block.block_number(),
+            *bad_block.prev_hash(),
+            bad,
+        )
+        .expect("store the copy");
+    assert_eq!(
+        h.chain_db_tip_point().await,
+        point((slot, *bad_block.hash()))
+    );
+    (h, tip, honest, bad_block)
+}
+
+/// What the startup replay must leave after meeting a copy that is not the
+/// block its hash names, and that the honest copy then applies.
+async fn assert_copy_discarded_at_startup(
+    mut h: Harness,
+    tip: (u64, Hash32),
+    honest: Vec<u8>,
+    bad: Block,
+) {
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    h.node.replay_ledger_from_storage(shutdown_rx).await;
+
+    assert_eq!(h.ledger_tip_point().await, point(tip), "ledger stays");
+    assert_eq!(h.chain_db_tip_point().await, point(tip), "chain cut back");
+    assert!(
+        !h.is_marked_invalid(bad.hash()).await,
+        "hash not blacklisted"
+    );
+    assert!(
+        !h.node.chain_db.read().await.has_block(bad.hash()),
+        "the copy is removed"
+    );
+    assert!(
+        h.peer_rx.try_recv().is_err(),
+        "nobody to report: the copy came from disk"
+    );
+
+    let ok = h.deliver(&honest).await;
+    assert_eq!(h.ledger_tip_point().await, point((ok.slot().0, *ok.hash())));
+    assert_eq!(h.chain_db_tip_point().await, h.ledger_tip_point().await);
+}
+
+/// Startup replay, a stored copy whose body does not bind to its header. The
+/// substituted body is a valid spend of the same size, so the ledger would
+/// apply it: the binding check is what refuses it.
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_replay_discards_a_substituted_copy() {
+    let (h, tip, honest, bad) = restarted_with_stored_copy(true, substitute_body).await;
+    assert!(!super::body_bound_to_header(&bad));
+    assert_copy_discarded_at_startup(h, tip, honest, bad).await;
+}
+
+/// Startup replay, a stored copy with the wrong era tag (its body binds:
+/// the tag is not hashed). The block is empty: a Conway transaction does not
+/// decode as Babbage.
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_replay_discards_a_retagged_copy() {
+    let (h, tip, honest, bad) =
+        restarted_with_stored_copy(false, |honest, _| retag(honest, 6)).await;
+    assert_eq!(bad.era, Era::Babbage);
+    assert!(
+        super::body_bound_to_header(&bad),
+        "the tag is not in the body hash"
+    );
+    assert_copy_discarded_at_startup(h, tip, honest, bad).await;
+}
