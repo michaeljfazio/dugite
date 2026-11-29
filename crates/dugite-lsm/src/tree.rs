@@ -535,6 +535,7 @@ impl LsmTree {
                 page_size: self.config.page_size,
                 bloom_bits_per_key: self.config.bloom_filter_bits_per_key,
                 cache: &mut cache,
+                size_ratio: self.config.size_ratio,
             };
             compact_level(&mut params, level_idx)?;
             drop(cache);
@@ -2250,5 +2251,142 @@ mod mainnet_scale_tests {
                 "[test_mainnet_scale_wal_crash_recovery] all {TOTAL} entries recovered — PASS"
             );
         }
+    }
+}
+
+/// Compaction against a large base: the shape a synced UTxO store has, with
+/// small flushes (one per store snapshot) on top of a base from the sync.
+#[cfg(test)]
+mod levelling_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn key(n: u64) -> Key {
+        Key::new(n.to_be_bytes().to_vec())
+    }
+
+    fn value(n: u64, generation: u64) -> Value {
+        Value::new([n.to_le_bytes(), generation.to_le_bytes()].concat())
+    }
+
+    fn config() -> LsmConfig {
+        LsmConfig {
+            memtable_size: 64 * 1024 * 1024,
+            block_cache_size: 4 * 1024 * 1024,
+            bloom_filter_bits_per_key: 10,
+            size_ratio: 4,
+            wal_enabled: false,
+            // `open_snapshot` reads with the default page size.
+            ..LsmConfig::default()
+        }
+    }
+
+    fn assert_matches(tree: &LsmTree, model: &BTreeMap<u64, u64>, deleted: &[u64], what: &str) {
+        for (n, generation) in model {
+            assert_eq!(
+                tree.get(&key(*n)).unwrap(),
+                Some(value(*n, *generation)),
+                "{what}: key {n}"
+            );
+        }
+        for n in deleted {
+            assert_eq!(tree.get(&key(*n)).unwrap(), None, "{what}: deleted key {n}");
+        }
+        let scanned: Vec<(Key, Value)> = tree
+            .range(&Key::new(vec![]), &Key::new(vec![0xff; 16]))
+            .collect();
+        let expected: Vec<(Key, Value)> = model
+            .iter()
+            .map(|(n, g)| (key(*n), value(*n, *g)))
+            .collect();
+        assert_eq!(scanned, expected, "{what}: full scan");
+    }
+
+    /// The last level's run (the base) is rewritten only once the data
+    /// merging into it is at least 1/T of it. Until then it moves down a
+    /// level and the merges stay above it, so the tree grows levels instead
+    /// of rewriting the base every T flushes. Reads, deletes, the manifest
+    /// and snapshots stay correct throughout.
+    #[test]
+    fn small_flushes_over_a_large_base_rewrite_it_rarely() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tree = LsmTree::open(dir.path(), config()).unwrap();
+        let mut model: BTreeMap<u64, u64> = BTreeMap::new();
+        let base_size = 20_000u64;
+        for n in 0..base_size {
+            tree.insert(&key(n), &value(n, 0)).unwrap();
+            model.insert(n, 0);
+        }
+        tree.flush().unwrap();
+        let base_run = |tree: &LsmTree| -> u64 {
+            *tree
+                .levels
+                .iter()
+                .rev()
+                .find(|l| !l.is_empty())
+                .unwrap()
+                .run_ids
+                .last()
+                .unwrap()
+        };
+        let first_base = base_run(&tree);
+
+        let mut deleted = Vec::new();
+        let mut next = base_size;
+        let mut base_ids = vec![first_base];
+        let mut max_levels = tree.levels.len();
+        let mut snapshot_model = None;
+        let flushes = 120u64;
+        for f in 1..=flushes {
+            // A block's worth of churn: spend base entries, overwrite some,
+            // create new ones.
+            for i in 0..40 {
+                let spent = (f * 97 + i * 13) % base_size;
+                if model.remove(&spent).is_some() {
+                    tree.delete(&key(spent)).unwrap();
+                    deleted.push(spent);
+                }
+                let rewritten = (f * 31 + i * 7 + 5) % base_size;
+                if model.contains_key(&rewritten) {
+                    tree.insert(&key(rewritten), &value(rewritten, f)).unwrap();
+                    model.insert(rewritten, f);
+                }
+                tree.insert(&key(next), &value(next, f)).unwrap();
+                model.insert(next, f);
+                next += 1;
+            }
+            tree.flush().unwrap();
+            max_levels = max_levels.max(tree.levels.len());
+            let id = base_run(&tree);
+            if base_ids.last() != Some(&id) {
+                base_ids.push(id);
+            }
+            if f == flushes / 2 {
+                tree.save_snapshot("mid", "mid").unwrap();
+                snapshot_model = Some((model.clone(), deleted.clone()));
+            }
+        }
+        deleted.retain(|n| !model.contains_key(n));
+
+        assert!(max_levels > 2, "the tree grows past two levels");
+        // 120 flushes of about 120 entries over a 20 000-entry base: a
+        // handful of base rewrites (4 at the time of writing), against one
+        // per T (=4) flushes, 30, before.
+        assert!(
+            base_ids.len() <= 7,
+            "the base was rewritten {} times in {flushes} flushes",
+            base_ids.len() - 1
+        );
+        assert_matches(&tree, &model, &deleted, "live");
+
+        drop(tree);
+        let reopened = LsmTree::open(dir.path(), config()).unwrap();
+        assert_matches(&reopened, &model, &deleted, "reopened");
+        drop(reopened);
+
+        let (snap_model, mut snap_deleted) = snapshot_model.unwrap();
+        snap_deleted.retain(|n| !snap_model.contains_key(n));
+        let snap = LsmTree::open_snapshot(dir.path(), "mid").unwrap();
+        assert_matches(&snap, &snap_model, &snap_deleted, "snapshot");
     }
 }
