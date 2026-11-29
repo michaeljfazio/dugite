@@ -318,17 +318,18 @@ fn convert_utxo(
                         format!("script ref for {}#{}: {er}", e.txid.to_hex(), e.txix)
                     })?;
                     Some(match kind {
-                        ScriptRefKind::Native(cbor) => ScriptRef::NativeScript(
-                            dugite_serialization::decode_native_script_cbor(&cbor).map_err(
-                                |er| {
+                        ScriptRefKind::Native(cbor) => ScriptRef::NativeScript {
+                            script: dugite_serialization::decode_native_script_cbor(&cbor)
+                                .map_err(|er| {
                                     format!(
                                         "native script for {}#{}: {er}",
                                         e.txid.to_hex(),
                                         e.txix
                                     )
-                                },
-                            )?,
-                        ),
+                                })?,
+                            // The MemPack body is the script's memo bytes.
+                            raw_cbor: Some(cbor),
+                        },
                         ScriptRefKind::Plutus { lang_tag, body } => match lang_tag {
                             0 => ScriptRef::PlutusV1(body),
                             1 => ScriptRef::PlutusV2(body),

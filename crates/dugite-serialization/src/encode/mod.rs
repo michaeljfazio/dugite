@@ -41,8 +41,8 @@ pub use script::{
 };
 pub use transaction::{
     compute_transaction_hash, compute_transaction_hash_from_tx, encode_auxiliary_data,
-    encode_datums, encode_dijkstra_transaction, encode_redeemers, encode_transaction,
-    encode_transaction_body, encode_transaction_output, encode_witness_set,
+    encode_datums, encode_dijkstra_transaction, encode_ledger_transaction_output, encode_redeemers,
+    encode_transaction, encode_transaction_body, encode_transaction_output, encode_witness_set,
 };
 pub use value::encode_value;
 
@@ -100,6 +100,32 @@ mod tests {
         };
         let encoded = encode_transaction_output(&output);
         assert_eq!(encoded[0], 0xa2); // map of 2 (address + value)
+    }
+
+    /// The ledger form follows the output's contents, as Haskell's
+    /// `EncCBOR (BabbageTxOut era)` does, not the form it was written in.
+    #[test]
+    fn test_encode_ledger_transaction_output_envelope() {
+        let mut output = TransactionOutput {
+            address: Address::Enterprise(EnterpriseAddress {
+                network: dugite_primitives::network::NetworkId::Mainnet,
+                payment: Credential::VerificationKey(Hash28::from_bytes([0u8; 28])),
+            }),
+            value: Value::lovelace(1_000_000),
+            datum: OutputDatum::None,
+            script_ref: None,
+            is_legacy: false,
+            raw_cbor: None,
+        };
+        // Written as a map, held as `TxOutCompact`: [address, value].
+        assert_eq!(encode_ledger_transaction_output(&output)[0], 0x82);
+        output.datum =
+            OutputDatum::DatumHash(dugite_primitives::hash::Hash32::from_bytes([7u8; 32]));
+        // `TxOutCompactDH`: [address, value, datum_hash].
+        assert_eq!(encode_ledger_transaction_output(&output)[0], 0x83);
+        output.script_ref = Some(ScriptRef::PlutusV2(vec![0x01]));
+        // `TxOutCompactRefScript`: the map.
+        assert_eq!(encode_ledger_transaction_output(&output)[0], 0xa4);
     }
 
     #[test]

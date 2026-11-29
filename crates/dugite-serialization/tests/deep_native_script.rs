@@ -147,7 +147,7 @@ fn exercise(era_id: u16, script: &[u8], expected_depth: usize, canonical: bool) 
         !format!("{ns:?}").is_empty(),
         "era {era_id}: Debug must not overflow"
     );
-    let r = ScriptRef::NativeScript(copy);
+    let r = ScriptRef::native(copy);
     assert!(r == r.clone());
     drop(r);
     drop(tx);
@@ -207,7 +207,7 @@ fn deep_script_round_trips_through_the_transaction_and_script_ref_encoders() {
         assert_eq!(encode_transaction(&decoded), bytes);
         assert!(decoded.witness_set.native_scripts == tx.witness_set.native_scripts);
 
-        let sr = ScriptRef::NativeScript(script);
+        let sr = ScriptRef::native(script);
         let enc = encode_script_ref(&sr);
         // `[0, native_script]`: the script bytes follow a two-byte prefix.
         assert_eq!(&enc[2..], deep_script_bytes(fit).as_slice());

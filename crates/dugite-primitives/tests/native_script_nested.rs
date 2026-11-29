@@ -49,7 +49,7 @@ fn clone_compare_and_debug_a_deep_script() {
         assert!(a != c);
         // `Debug` renders every level; it must not overflow.
         assert!(format!("{a:?}").len() > 100_000);
-        let r = ScriptRef::NativeScript(a);
+        let r = ScriptRef::native(a);
         assert!(r.clone() == r);
     });
 }
@@ -59,7 +59,7 @@ fn clone_compare_and_debug_a_deep_script() {
 fn deep_script_round_trips_through_bincode() {
     on_small_stack(|| {
         for depth in [5_450usize, 50_000] {
-            let sr = ScriptRef::NativeScript(nested(depth));
+            let sr = ScriptRef::native(nested(depth));
             let bytes = bincode::serialize(&sr).expect("serialize");
             let back: ScriptRef = bincode::deserialize(&bytes).expect("deserialize");
             assert!(back == sr);
