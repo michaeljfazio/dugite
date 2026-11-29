@@ -3744,6 +3744,95 @@ mod tests {
                 &|_| {},
             )
             .expect("the sub-tx's OWN guard satisfies its RequireGuard");
+
+            // ---- a top-level PLUTUS input, its script only in a sub-tx ---
+            // Run through both halves of the ValidateAll path: Phase-1
+            // `validate_transaction` on the parent, and the Dijkstra apply path.
+            // The sub-tx is valid on its own: it spends an input locked by an
+            // always-true native script, so it is not rejected as
+            // SubInputSetEmptyUTxO. Haskell counts the sub-tx's PlutusV3
+            // script as provided, then requires a redeemer for it and runs it
+            // (`Dijkstra/Rules/Utxow.hs:275`). Dugite's Plutus pipeline reads
+            // top-level scripts only, so the script is not counted (#1286) and
+            // the input is reported as MissingScriptWitness. Counting it would
+            // accept the input with no redeemer and no execution.
+            let always = dugite_primitives::transaction::NativeScript::ScriptAll(vec![]);
+            let always_hash = crate::validation::compute_script_ref_hash(
+                &dugite_primitives::transaction::ScriptRef::NativeScript(always.clone()),
+                None,
+            );
+            let mut always_addr = vec![0x71];
+            always_addr.extend_from_slice(always_hash.as_bytes());
+            let plutus: Vec<u8> = vec![0x01, 0x00, 0x00, 0x33, 0x22, 0x22, 0x20, 0x05];
+            let plutus_hash = crate::validation::compute_script_ref_hash(
+                &dugite_primitives::transaction::ScriptRef::PlutusV3(plutus.clone()),
+                None,
+            );
+            let mut plutus_addr = vec![0x71];
+            plutus_addr.extend_from_slice(plutus_hash.as_bytes());
+            let sub_in = make_input(0x20, 0);
+            let sub_out = make_output(
+                Address::from_bytes(&always_addr).expect("script addr"),
+                10_000_000,
+            );
+            let top_in = make_input(0x21, 0);
+            let top_out = make_output(
+                Address::from_bytes(&plutus_addr).expect("script addr"),
+                10_000_000,
+            );
+            let sub = SubTransaction {
+                tx_id: Hash32::from_bytes([0x20; 32]),
+                inputs: vec![sub_in.clone()],
+                outputs: vec![make_output(addr.clone(), 10_000_000)],
+                witness_set: TransactionWitnessSet {
+                    native_scripts: vec![always],
+                    plutus_v3_scripts: vec![plutus],
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let parent_seen: std::cell::RefCell<Option<Transaction>> =
+                std::cell::RefCell::new(None);
+            let (apply_result, _) = run_one_sub_with(
+                sub,
+                vec![
+                    (sub_in.clone(), sub_out.clone()),
+                    (top_in.clone(), top_out.clone()),
+                ],
+                &|p| {
+                    p.body.inputs = vec![top_in.clone()];
+                    p.body.outputs = vec![make_output(addr.clone(), 9_800_000)];
+                    p.body.fee = Lovelace(200_000);
+                    *parent_seen.borrow_mut() = Some(p.clone());
+                },
+            );
+            if let Err(e) = &apply_result {
+                assert!(
+                    !format!("{e:?}").contains("SubInputSetEmptyUTxO"),
+                    "the sub-tx must be valid on its own: {e:?}"
+                );
+            }
+            let parent = parent_seen.into_inner().expect("parent captured");
+            let mut phase1_utxo = UtxoSet::new();
+            phase1_utxo.insert(sub_in, sub_out);
+            phase1_utxo.insert(top_in, top_out);
+            let errors = crate::validation::validate_transaction(
+                &parent,
+                &phase1_utxo,
+                &ProtocolParameters::mainnet_defaults(),
+                2_000_000,
+                300,
+                None,
+            )
+            .expect_err("a Plutus input whose script only a sub-tx supplies must not be accepted");
+            assert!(
+                errors.iter().any(|e| matches!(
+                    e,
+                    crate::validation::ValidationError::MissingScriptWitness(h)
+                        if *h == plutus_hash.to_hex()
+                )),
+                "expected MissingScriptWitness for the Plutus hash: {errors:?}"
+            );
         }
 
         /// #1011 — SUBDELEG / SUBPOOL / SUBGOVCERT / SUBENTITIES: each
@@ -5657,6 +5746,48 @@ mod tests {
                     .expect("Script-guard supplied by a reference input must apply");
                 let err = run(vec![script_cred.clone()])
                     .expect_err("an unsatisfied reference guard script must reject");
+                assert!(
+                    format!("{err}").contains("MissingGuardWitness"),
+                    "expected MissingGuardWitness, got: {err}"
+                );
+            }
+
+            // ── Case 6: a PLUTUS guard script supplied only by a sub-tx ──
+            //
+            // Haskell counts a sub-tx's Plutus scripts as provided and then
+            // requires a `Guarding` redeemer for the script and runs it
+            // (`hasExactSetOfRedeemers`, `Dijkstra/Rules/Utxow.hs:275`). Dugite's
+            // Plutus pipeline reads top-level scripts only, so sub-tx Plutus
+            // scripts are not counted (#1286). If the guard check found the
+            // script, it would accept it on presence alone, with no execution.
+            // Rejecting is the safe divergence; accepting is not.
+            {
+                use dugite_primitives::transaction::SubTransaction;
+                let plutus: Vec<u8> = vec![0x01, 0x00, 0x00, 0x33, 0x22, 0x22, 0x20, 0x05];
+                let plutus_hash =
+                    compute_script_ref_hash(&ScriptRef::PlutusV3(plutus.clone()), None);
+                let plutus_cred = Credential::Script(plutus_hash);
+                let (mut utxo, mut certs, mut gov, mut epochs) = build_state();
+                let mut tx = make_tx(vec![plutus_cred], vec![], vec![]);
+                tx.body.sub_transactions.push(SubTransaction {
+                    tx_id: Hash32::from_bytes([0x6C; 32]),
+                    witness_set: TransactionWitnessSet {
+                        plutus_v3_scripts: vec![plutus],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+                let err = rules
+                    .apply_valid_tx(
+                        &tx,
+                        BlockValidationMode::ApplyOnly,
+                        &make_ctx(),
+                        &mut utxo,
+                        &mut certs,
+                        &mut gov,
+                        &mut epochs,
+                    )
+                    .expect_err("a Plutus guard supplied only by a sub-tx must not be satisfied");
                 assert!(
                     format!("{err}").contains("MissingGuardWitness"),
                     "expected MissingGuardWitness, got: {err}"

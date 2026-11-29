@@ -377,24 +377,7 @@ pub(crate) fn collect_available_script_hashes(
     // meaning a script_ref attached to a *spending* input UTxO is also available as a
     // witness for minting policies and script-locked inputs (Rule 9b). This matches the
     // Cardano ledger's `Cardano.Ledger.Alonzo.Tx.ScriptsProvided` definition.
-    //
-    // A Dijkstra top-level tx also counts every sub-transaction's witness scripts
-    // and the reference scripts on every sub-transaction's inputs: the missing-scripts
-    // check is aggregated across levels (`witnessScripts` and `allRefScriptInputs`,
-    // `eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/Rules/Utxow.hs:251-266`,
-    // cardano-ledger f649f975). `sub_transactions` is empty before Dijkstra.
-    let sub_inputs = tx
-        .body
-        .sub_transactions
-        .iter()
-        .flat_map(|sub| sub.inputs.iter().chain(sub.reference_inputs.iter()));
-    for inp in tx
-        .body
-        .inputs
-        .iter()
-        .chain(tx.body.reference_inputs.iter())
-        .chain(sub_inputs)
-    {
+    for inp in tx.body.inputs.iter().chain(tx.body.reference_inputs.iter()) {
         if let Some(utxo) = utxo_set.lookup(inp) {
             if let Some(script_ref) = &utxo.script_ref {
                 // For a reference NATIVE script, hash over its original inner bytes
@@ -410,23 +393,18 @@ pub(crate) fn collect_available_script_hashes(
             }
         }
     }
-    for sub in &tx.body.sub_transactions {
-        // A sub-tx keeps no raw witness CBOR, so its native scripts hash over a
-        // re-encode.
-        let ws = &sub.witness_set;
-        for ns in &ws.native_scripts {
-            hashes.insert(native_script_hash(ns, None));
-        }
-        for (tag, scripts) in [
-            (1u8, &ws.plutus_v1_scripts),
-            (2, &ws.plutus_v2_scripts),
-            (3, &ws.plutus_v3_scripts),
-        ] {
-            for s in scripts {
-                hashes.insert(dugite_primitives::hash::blake2b_224_tagged(tag, s));
-            }
-        }
-    }
+    // A Dijkstra top-level tx also counts the scripts its sub-transactions
+    // provide, because the missing-scripts check is aggregated across levels
+    // (`witnessScripts` and `allRefScriptInputs`,
+    // `eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/Rules/Utxow.hs:251-266`,
+    // cardano-ledger f649f975). Only NATIVE scripts are counted. Haskell then
+    // requires a redeemer for, and runs, every needed Plutus script
+    // (`hasExactSetOfRedeemers`, `Rules/Utxow.hs:275`). Dugite's Plutus pipeline
+    // reads top-level scripts only, so a sub-tx Plutus script counted here would
+    // let a Plutus-locked input through with no redeemer and no execution.
+    // Leaving them out is a false rejection instead (#1286). The helper is empty
+    // before Dijkstra.
+    hashes.extend(super::phase1::sub_tx_native_scripts_provided(tx, utxo_set).into_keys());
 
     hashes
 }

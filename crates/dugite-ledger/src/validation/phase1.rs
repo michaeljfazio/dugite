@@ -451,13 +451,49 @@ pub(crate) fn native_scripts_provided(
         let hash = super::scripts::native_script_hash(ns, original);
         provided.entry(hash).or_insert_with(|| ns.clone());
     }
-    if babbage_onwards {
-        for sub in &tx.body.sub_transactions {
-            add_refs(&mut provided, &sub.inputs, &sub.reference_inputs);
-            for ns in &sub.witness_set.native_scripts {
-                let hash = super::scripts::native_script_hash(ns, None);
-                provided.entry(hash).or_insert_with(|| ns.clone());
+    for (hash, ns) in sub_tx_native_scripts_provided(tx, utxo_set) {
+        provided.entry(hash).or_insert(ns);
+    }
+    provided
+}
+
+/// The native scripts a Dijkstra transaction's sub-transactions provide to the
+/// top level. These are each sub-transaction's witness native scripts plus the
+/// native reference scripts on its spending and reference inputs
+/// (`getDijkstraScriptsProvided`,
+/// `eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/UTxO.hs:153-172`). Empty
+/// before Dijkstra, even when a hand-built transaction carries sub-transactions.
+///
+/// Haskell provides the sub-transactions' Plutus scripts too. They are left out
+/// here on purpose. The top-level Plutus pipeline (script versions, redeemer
+/// purposes, the has-Plutus gate) reads only top-level scripts. If a script were
+/// marked available without a redeemer or evaluation, a Plutus-locked input
+/// would be accepted without running its script. Leaving them out is a false
+/// rejection, never a false accept.
+///
+/// A sub-transaction keeps no raw witness CBOR, so its witness native scripts
+/// hash over a re-encode. Only a non-canonically encoded script differs.
+pub(crate) fn sub_tx_native_scripts_provided(
+    tx: &Transaction,
+    utxo_set: &dyn UtxoLookup,
+) -> BTreeMap<Hash28, NativeScript> {
+    let mut provided: BTreeMap<Hash28, NativeScript> = BTreeMap::new();
+    if tx.era < Era::Dijkstra {
+        return provided;
+    }
+    for sub in &tx.body.sub_transactions {
+        for input in sub.reference_inputs.iter().chain(sub.inputs.iter()) {
+            if let Some(utxo) = utxo_set.lookup(input) {
+                if let Some(ScriptRef::NativeScript(ns)) = &utxo.script_ref {
+                    let original = super::scripts::reference_native_original_bytes(&utxo, tx.era);
+                    let hash = super::scripts::native_script_hash(ns, original.as_deref());
+                    provided.entry(hash).or_insert_with(|| ns.clone());
+                }
             }
+        }
+        for ns in &sub.witness_set.native_scripts {
+            let hash = super::scripts::native_script_hash(ns, None);
+            provided.entry(hash).or_insert_with(|| ns.clone());
         }
     }
     provided

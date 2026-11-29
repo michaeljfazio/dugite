@@ -19487,6 +19487,123 @@ mod tests {
             assert!(errors.is_empty(), "{errors:?}");
         }
 
+        /// The two other sub-tx sources of a native script: a reference script
+        /// on a sub-tx's REFERENCE input, and on a sub-tx's SPENDING input
+        /// (`getDijkstraScriptsProvided`, `Dijkstra/UTxO.hs:153-172`). Either
+        /// one provides a top-level needed script.
+        #[test]
+        fn dijkstra_top_level_script_by_sub_transaction_reference() {
+            for via_spend in [false, true] {
+                let script = pubkey_script();
+                let h = hash_of(&script);
+                let mut utxo = utxo_with_ref(&script);
+                let locked = txin([0x05; 32]);
+                utxo.insert(locked.clone(), script_locked_out(h, 10_000_000));
+                let mut tx = make_simple_tx(locked, 9_800_000, 200_000);
+                tx.era = dugite_primitives::era::Era::Dijkstra;
+                let mut sub = SubTransaction {
+                    tx_id: Hash32::from_bytes([0x5C; 32]),
+                    ..Default::default()
+                };
+                if via_spend {
+                    sub.inputs.push(txin(REF_ID));
+                } else {
+                    sub.reference_inputs.push(txin(REF_ID));
+                }
+                tx.body.sub_transactions.push(sub);
+                let errors = validate(&tx, &utxo);
+                assert_eq!(
+                    native_failures(&errors),
+                    vec![vec![h.to_hex()]],
+                    "via_spend={via_spend}: {errors:?}"
+                );
+                assert!(
+                    !errors
+                        .iter()
+                        .any(|e| matches!(e, ValidationError::MissingScriptWitness(_))),
+                    "via_spend={via_spend}: the sub-tx's reference script must count: {errors:?}"
+                );
+                sign_with_native_key(&mut tx);
+                let errors = validate(&tx, &utxo);
+                assert!(errors.is_empty(), "via_spend={via_spend}: {errors:?}");
+            }
+        }
+
+        /// A sub-tx's PLUTUS scripts are NOT counted as provided at the top
+        /// level. Haskell counts them, then requires a redeemer for each needed
+        /// one and runs it (`hasExactSetOfRedeemers`,
+        /// `Dijkstra/Rules/Utxow.hs:275`; `Alonzo/Rules/Utxow.hs:247-252`).
+        /// Dugite's Plutus pipeline (script versions, redeemer purposes, the
+        /// has-Plutus gate) reads top-level scripts only. Counting the
+        /// sub-tx's script would accept a Plutus-locked input with no redeemer
+        /// and no execution. Until #1286 this is a false rejection,
+        /// MissingScriptWitness, never a false accept. Both the witness-set
+        /// source and the reference-input source are covered.
+        #[test]
+        fn dijkstra_sub_transaction_plutus_script_is_not_top_level_provided() {
+            let plutus: Vec<u8> = vec![0x01, 0x00, 0x00, 0x33, 0x22, 0x22, 0x20, 0x05];
+            let hp = compute_script_ref_hash(&ScriptRef::PlutusV3(plutus.clone()), None);
+            for via_reference in [false, true] {
+                let mut utxo = UtxoSet::new();
+                utxo.insert(
+                    txin(REF_ID),
+                    byron_out(2_000_000, Some(ScriptRef::PlutusV3(plutus.clone()))),
+                );
+                let locked = txin([0x05; 32]);
+                utxo.insert(locked.clone(), script_locked_out(hp, 10_000_000));
+                let mut tx = make_simple_tx(locked, 9_800_000, 200_000);
+                tx.era = dugite_primitives::era::Era::Dijkstra;
+                let mut sub = SubTransaction {
+                    tx_id: Hash32::from_bytes([0x5D; 32]),
+                    ..Default::default()
+                };
+                if via_reference {
+                    sub.reference_inputs.push(txin(REF_ID));
+                } else {
+                    sub.witness_set.plutus_v3_scripts.push(plutus.clone());
+                }
+                tx.body.sub_transactions.push(sub);
+                let errors = validate(&tx, &utxo);
+                assert!(
+                    errors.iter().any(|e| matches!(
+                        e,
+                        ValidationError::MissingScriptWitness(h) if *h == hp.to_hex()
+                    )),
+                    "via_reference={via_reference}: must not be accepted: {errors:?}"
+                );
+            }
+        }
+
+        /// Sub-tx scripts count at the top level only from Dijkstra on. A
+        /// hand-built Conway tx carrying a sub-tx gets the top-level set alone.
+        #[test]
+        fn sub_transaction_scripts_do_not_count_before_dijkstra() {
+            let script = pubkey_script();
+            let h = hash_of(&script);
+            let mut utxo = UtxoSet::new();
+            let locked = txin([0x05; 32]);
+            utxo.insert(locked.clone(), script_locked_out(h, 10_000_000));
+            let mut tx = make_simple_tx(locked, 9_800_000, 200_000);
+            tx.era = dugite_primitives::era::Era::Conway;
+            tx.body.sub_transactions.push(SubTransaction {
+                tx_id: Hash32::from_bytes([0x5E; 32]),
+                witness_set: TransactionWitnessSet {
+                    native_scripts: vec![script],
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            sign_with_native_key(&mut tx);
+            let errors = validate(&tx, &utxo);
+            assert!(
+                errors.iter().any(
+                    |e| matches!(e, ValidationError::MissingScriptWitness(x) if *x == h.to_hex())
+                ),
+                "{errors:?}"
+            );
+            assert!(native_failures(&errors).is_empty(), "{errors:?}");
+        }
+
         /// A reference script that is provided but NOT needed is never
         /// evaluated, and it is not extraneous: Haskell's extraneous set is
         /// drawn from the WITNESS scripts only (`sReceived`).
