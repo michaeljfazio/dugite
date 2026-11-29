@@ -345,6 +345,7 @@ pub fn forge_block(
         kes_signature: vec![], // Set after signing below
         nonce_vrf_output,
         nonce_vrf_proof: vec![], // Praos blocks have single VRF, no separate nonce proof
+        header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
         prev_nonce: None,
     };
 

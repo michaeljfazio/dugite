@@ -8962,6 +8962,7 @@ mod additional_sync_tests {
                 kes_signature: vec![],
                 nonce_vrf_output: vec![],
                 nonce_vrf_proof: vec![],
+                header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
                 prev_nonce: None,
             },
             transactions: vec![],
