@@ -9945,8 +9945,12 @@ impl Node {
         database_path: &std::path::Path,
         store_dir: &std::path::Path,
     ) -> bool {
-        let Err(e) = dugite_ledger::utxo_store::UtxoStore::check_schema(store_dir) else {
-            return true;
+        // Only a marker that names another layout condemns the store. A store
+        // that cannot be read at all is left to the open below, which refuses
+        // to start without the UTxO set instead of quarantining the snapshots.
+        let e = match dugite_ledger::utxo_store::UtxoStore::check_schema(store_dir) {
+            Err(e @ dugite_ledger::utxo_store::UtxoStoreError::SchemaMismatch { .. }) => e,
+            _ => return true,
         };
         let (mut kept, mut quarantined) = (0usize, 0usize);
         for file in start_point::ledger_snapshot_files(database_path) {
