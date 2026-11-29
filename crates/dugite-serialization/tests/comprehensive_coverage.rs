@@ -154,6 +154,7 @@ fn test_header() -> BlockHeader {
         },
         nonce_vrf_output: vec![],
         nonce_vrf_proof: vec![],
+        header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
         prev_nonce: None,
         block_number: BlockNo(1),
         slot: SlotNo(1000),

@@ -134,6 +134,7 @@ fn make_block_header() -> BlockHeader {
         },
         nonce_vrf_output: vec![],
         nonce_vrf_proof: vec![],
+        header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
         prev_nonce: None,
         block_number: BlockNo(10_000_000),
         slot: SlotNo(130_000_000),

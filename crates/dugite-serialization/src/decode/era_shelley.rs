@@ -81,8 +81,9 @@
 
 use crate::decode::era_conway::{read_cost_models, read_ex_unit_prices, read_ex_units};
 use crate::decode::header_fields::{
-    read_header_bytes, read_header_hash32, read_prev_hash, read_protocol_major, read_vrf_cert,
-    read_word32,
+    read_fixed_bytes, read_header_hash32, read_prev_hash, read_protocol_major, read_vrf_cert,
+    read_word32, ISSUER_VKEY_SIZE, KES_SIGNATURE_SIZE, KES_VKEY_SIZE, OCERT_SIGMA_SIZE,
+    VRF_VKEY_SIZE,
 };
 use crate::decode::helpers::{read_hash28, read_hash32, read_lovelace};
 use crate::decode::raw::KeepRaw;
@@ -352,34 +353,34 @@ pub(crate) fn decode_shelley_header_inner(
     let slot = r.read_uint()?;
     // 2: prev_hash (32-byte bytestring or null)
     let prev_hash = read_prev_hash(r)?;
-    // 3: issuer_vkey (32 bytes)
-    let issuer_vkey = read_header_bytes(r)?;
-    // 4: vrf_vkey (32 bytes)
-    let vrf_vkey = read_header_bytes(r)?;
-    // 5: nonce_vrf_cert = [output_bytes(64), proof_bytes(80)]
+    // 3: issuer_vkey (`VKey BlockIssuer`, decodeFixedSized)
+    let issuer_vkey = read_fixed_bytes(r, ISSUER_VKEY_SIZE, "issuer vkey")?;
+    // 4: vrf_vkey (`VerKeyVRF`, decodeFixedSized)
+    let vrf_vkey = read_fixed_bytes(r, VRF_VKEY_SIZE, "vrf vkey")?;
+    // 5: nonce_vrf_cert = [output (any length), proof (80, decodeFixedSized)]
     let (nonce_output, nonce_proof) = read_vrf_cert(r)?;
-    // 6: leader_vrf_cert = [output_bytes(64), proof_bytes(80)]
+    // 6: leader_vrf_cert = [output (any length), proof (80, decodeFixedSized)]
     let (leader_output, leader_proof) = read_vrf_cert(r)?;
     // 7: block_body_size (`Word32`)
     let body_size = read_word32(r, "body size")?;
     // 8: block_body_hash (32 bytes)
     let body_hash = read_header_hash32(r)?;
-    // 9: op_cert_hot_vkey (32 bytes)
-    let op_hot_vkey = read_header_bytes(r)?;
+    // 9: op_cert_hot_vkey (`VerKeyKES`, decodeFixedSized)
+    let op_hot_vkey = read_fixed_bytes(r, KES_VKEY_SIZE, "opcert hot vkey")?;
     // 10: op_cert_sequence_number (`Word64`)
     let op_seq_number = r.read_uint()?;
     // 11: op_cert_kes_period (`KESPeriod`, decodeWord)
     let op_kes_period = r.read_uint()?;
-    // 12: op_cert_sigma (64 bytes)
-    let op_sigma = read_header_bytes(r)?;
+    // 12: op_cert_sigma (`SignedDSIGN`, decodeFixedSized)
+    let op_sigma = read_fixed_bytes(r, OCERT_SIGMA_SIZE, "opcert sigma")?;
     // 13: protocol_major (`Version`)
     let protocol_major = read_protocol_major(r)?;
     // 14: protocol_minor (`Word32`)
     let protocol_minor = read_word32(r, "protocol minor")?;
     r.close_record(body_indef)?;
 
-    // KES signature (second element of outer array)
-    let kes_signature = read_header_bytes(r)?;
+    // KES signature (`SignedKES`, decodeFixedSized; second element of the outer array)
+    let kes_signature = read_fixed_bytes(r, KES_SIGNATURE_SIZE, "kes signature")?;
     r.close_record(hdr_indef)?;
 
     // header_hash will be filled in by the caller after computing blake2b_256(raw)
@@ -410,6 +411,9 @@ pub(crate) fn decode_shelley_header_inner(
         kes_signature,
         nonce_vrf_output: nonce_output,
         nonce_vrf_proof: nonce_proof,
+        // The decoder family, not any field's contents, picks the KES message and the
+        // consensus protocol (`BlockHeader::header_protocol`).
+        header_protocol: dugite_primitives::block::HeaderProtocol::TPraos,
         prev_nonce: None,
     })
 }

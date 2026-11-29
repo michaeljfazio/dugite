@@ -82,8 +82,55 @@ pub(crate) fn read_prev_hash(r: &mut Reader<'_>) -> Result<Hash32, Serialization
     }
 }
 
+/// A fixed-size crypto field, read as Haskell's `decodeFixedSized`
+/// (`decodeFixedSized = FSC.rawDecodeFixedSized =<< decodeBytes`, `Decoder.hs:375-376`):
+/// `decodeBytes` (any definite length head; indefinite from version 12), then a length that
+/// must equal the type's fixed size, or decoding fails.
+///
+/// Every header field below uses it, at `StandardCrypto` sizes:
+///
+/// | Field | Haskell type | Decoder | Size |
+/// |---|---|---|---|
+/// | issuer vkey | `VKey BlockIssuer` = `VerKeyDSIGN Ed25519DSIGN` (`Keys/Internal.hs:107-108`) | `decodeFixedSized` (`DecCBOR.hs:472-473`) | 32 |
+/// | VRF vkey | `VerKeyVRF PraosVRF` (`TPraos/BlockHeader.hs:149,199`, `Praos/BlockHeader.hs:94,210`) | `decodeFixedSized` | 32 |
+/// | VRF proof | `CertVRF PraosVRF` inside `CertifiedVRF` (`DecCBOR.hs:568-573`) | `decodeFixedSized` (`DecCBOR.hs:560-561`) | 80 |
+/// | KES hot vkey | `VerKeyKES (Sum6KES ..)` (`OCert.hs:85,125`) | `decodeFixedSized` (`DecCBOR.hs:504-505`) | 32 |
+/// | opcert sigma | `SignedDSIGN Ed25519DSIGN (OCertSignable c)` (`OCert.hs:91,128`) | `decodeFixedSized` (`DecCBOR.hs:484-485`) | 64 |
+/// | KES signature | `SignedKES (Sum6KES ..)` (`TPraos/BlockHeader.hs:225,241`, `Praos/BlockHeader.hs:125,229`) | `decodeFixedSized` | 448 |
+///
+/// The VRF OUTPUT is not one of them: `OutputVRF <$> decCBOR` (`DecCBOR.hs:564-565`) reads a
+/// plain `ByteString` of any length, so dugite does not check it at decode either.
+pub(crate) fn read_fixed_bytes(
+    r: &mut Reader<'_>,
+    size: usize,
+    what: &str,
+) -> Result<Vec<u8>, SerializationError> {
+    let bytes = read_header_bytes(r)?;
+    if bytes.len() != size {
+        return Err(SerializationError::CborDecode(format!(
+            "header {what}: {} bytes, decodeFixedSized needs exactly {size}",
+            bytes.len()
+        )));
+    }
+    Ok(bytes)
+}
+
+/// Ed25519 verification key (issuer vkey).
+pub(crate) const ISSUER_VKEY_SIZE: usize = 32;
+/// `PraosVRF` verification key.
+pub(crate) const VRF_VKEY_SIZE: usize = 32;
+/// `PraosVRF` proof (`CertVRF`).
+pub(crate) const VRF_PROOF_SIZE: usize = 80;
+/// `Sum6KES` verification key (a Blake2b-256 hash).
+pub(crate) const KES_VKEY_SIZE: usize = 32;
+/// Ed25519 signature (operational-certificate sigma).
+pub(crate) const OCERT_SIGMA_SIZE: usize = 64;
+/// `Sum6KES` signature.
+pub(crate) const KES_SIGNATURE_SIZE: usize = 448;
+
 /// `CertifiedVRF` (`DecCBOR.hs:568-573`): `enforceSize "CertifiedVRF" 2`, a DEFINITE
-/// array of exactly two elements, then the output and the proof as byte strings.
+/// array of exactly two elements, then the output (`decCBOR`, any length) and the proof
+/// (`decodeFixedSized`, exactly [`VRF_PROOF_SIZE`] bytes).
 pub(crate) fn read_vrf_cert(r: &mut Reader<'_>) -> Result<(Vec<u8>, Vec<u8>), SerializationError> {
     let arr_len = r.read_array_header()?;
     if !matches!(arr_len, Some(2)) {
@@ -92,7 +139,7 @@ pub(crate) fn read_vrf_cert(r: &mut Reader<'_>) -> Result<(Vec<u8>, Vec<u8>), Se
         )));
     }
     let output = read_header_bytes(r)?;
-    let proof = read_header_bytes(r)?;
+    let proof = read_fixed_bytes(r, VRF_PROOF_SIZE, "vrf proof")?;
     Ok((output, proof))
 }
 

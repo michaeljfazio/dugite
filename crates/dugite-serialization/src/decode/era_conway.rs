@@ -53,8 +53,9 @@
 use crate::decode::era_alonzo::{pd_finish, PdKind};
 use crate::decode::era_shelley::DecodeMode;
 use crate::decode::header_fields::{
-    read_header_bytes, read_header_hash32, read_prev_hash, read_protocol_major, read_vrf_cert,
-    read_word32,
+    read_fixed_bytes, read_header_hash32, read_prev_hash, read_protocol_major, read_vrf_cert,
+    read_word32, ISSUER_VKEY_SIZE, KES_SIGNATURE_SIZE, KES_VKEY_SIZE, OCERT_SIGMA_SIZE,
+    VRF_VKEY_SIZE,
 };
 use crate::decode::helpers::{read_hash28, read_hash32, read_lovelace};
 use crate::decode::raw::KeepRaw;
@@ -378,11 +379,11 @@ pub(crate) fn decode_conway_header_inner(
     let slot = r.read_uint()?;
     // 2: prev_hash (32-byte bytes or null)
     let prev_hash = read_prev_hash(r)?;
-    // 3: issuer_vkey (32 bytes)
-    let issuer_vkey = read_header_bytes(r)?;
-    // 4: vrf_vkey (32 bytes)
-    let vrf_vkey = read_header_bytes(r)?;
-    // 5: vrf_result = [output_bytes, proof_bytes] (single combined Praos cert)
+    // 3: issuer_vkey (`VKey BlockIssuer`, decodeFixedSized)
+    let issuer_vkey = read_fixed_bytes(r, ISSUER_VKEY_SIZE, "issuer vkey")?;
+    // 4: vrf_vkey (`VerKeyVRF`, decodeFixedSized)
+    let vrf_vkey = read_fixed_bytes(r, VRF_VKEY_SIZE, "vrf vkey")?;
+    // 5: vrf_result = [output (any length), proof (80, decodeFixedSized)] (single Praos cert)
     let (vrf_output, vrf_proof) = read_vrf_cert(r)?;
     // 6: block_body_size (`Word32`)
     let body_size = read_word32(r, "body size")?;
@@ -402,8 +403,8 @@ pub(crate) fn decode_conway_header_inner(
     // (HeaderBody c)`, `Praos/BlockHeader.hs:117`): Haskell re-encodes the decoded body, so
     // verification re-encodes these decoded fields and never reads the wire bytes.
 
-    // KES signature (second element of outer array)
-    let kes_signature = read_header_bytes(r)?;
+    // KES signature (`SignedKES`, decodeFixedSized; second element of the outer array)
+    let kes_signature = read_fixed_bytes(r, KES_SIGNATURE_SIZE, "kes signature")?;
 
     Ok(BlockHeader {
         header_hash: Hash32::ZERO, // filled in by caller after blake2b_256(raw)
@@ -431,6 +432,9 @@ pub(crate) fn decode_conway_header_inner(
             blake2b_256(&nonce_input).to_vec()
         },
         nonce_vrf_proof: Vec::new(), // Praos has no separate nonce proof
+        // The decoder family, not any field's contents, picks the KES message and the
+        // consensus protocol (`BlockHeader::header_protocol`).
+        header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
         prev_nonce,
     })
 }
@@ -441,11 +445,13 @@ pub(crate) fn read_operational_cert(
     // operational_cert = [hot_vkey(32), seq_num, kes_period, sigma(64)]
     // `CBORGroup` (`decodeRecordNamed`): definite or `9f <4 fields> ff`.
     let indef = r.read_record_header("operational_cert", 4)?;
-    let hot_vkey = read_header_bytes(r)?;
+    // `decodeOCertFields` (`OCert.hs:122-128`): `VerKeyKES` and `SignedDSIGN` are both
+    // `decodeFixedSized`.
+    let hot_vkey = read_fixed_bytes(r, KES_VKEY_SIZE, "opcert hot vkey")?;
     // `Word64` counter, `KESPeriod` (decodeWord)
     let sequence_number = r.read_uint()?;
     let kes_period = r.read_uint()?;
-    let sigma = read_header_bytes(r)?;
+    let sigma = read_fixed_bytes(r, OCERT_SIGMA_SIZE, "opcert sigma")?;
     r.close_record(indef)?;
     Ok(OperationalCert {
         hot_vkey,
