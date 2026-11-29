@@ -767,6 +767,7 @@ impl ChainDB {
                     kes_signature: Vec::new(),
                     nonce_vrf_output: Vec::new(),
                     nonce_vrf_proof: Vec::new(),
+                    header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
                     prev_nonce: None,
                 }
             })
