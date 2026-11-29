@@ -234,7 +234,7 @@ fn dijkstra_tx_with_tag6_decodes() {
                 .body
                 .outputs
                 .iter()
-                .filter(|o| matches!(o.script_ref, Some(ScriptRef::NativeScript(_))))
+                .filter(|o| matches!(o.script_ref, Some(ScriptRef::NativeScript { .. })))
                 .count(),
             Site::AuxData => tx
                 .auxiliary_data

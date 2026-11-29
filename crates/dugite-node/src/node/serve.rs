@@ -747,7 +747,6 @@ pub(crate) fn utxo_to_snapshot(
         datum_hash,
         inline_datum,
         script_ref: output.script_ref.clone(),
-        raw_cbor: output.raw_cbor.clone(),
     }
 }
 
@@ -1079,11 +1078,10 @@ mod tests {
         assert_eq!(snap.lovelace, 7_654_321);
         assert!(snap.multi_asset.is_empty());
         assert!(snap.datum_hash.is_none());
-        assert!(snap.raw_cbor.is_none());
     }
 
     #[test]
-    fn utxo_to_snapshot_propagates_datum_hash_and_raw_cbor() {
+    fn utxo_to_snapshot_propagates_datum_hash() {
         use dugite_primitives::address::Address;
         use dugite_primitives::hash::DatumHash;
         use dugite_primitives::transaction::{OutputDatum, TransactionInput, TransactionOutput};
@@ -1108,7 +1106,6 @@ mod tests {
 
         let snap = utxo_to_snapshot(&input, &output);
         assert_eq!(snap.datum_hash.as_deref(), Some(&[0xCDu8; 32][..]));
-        assert_eq!(snap.raw_cbor.as_deref(), Some(raw.as_slice()));
     }
 
     #[test]
@@ -1120,7 +1117,7 @@ mod tests {
         use dugite_primitives::value::Value;
 
         // Only `OutputDatum::DatumHash` populates `snap.datum_hash`; inline
-        // datums travel via `raw_cbor` instead.  Locking that in prevents
+        // datums travel via `inline_datum` instead.  Locking that in prevents
         // accidental hash leakage from inline-datum outputs.
         let addr = Address::from_bytes(&enterprise_addr_bytes()).unwrap();
         let output = TransactionOutput {
@@ -1180,8 +1177,6 @@ mod tests {
             }
             other => panic!("Expected Some(PlutusV2), got {other:?}"),
         }
-        // raw_cbor must still be None (we didn't set it)
-        assert!(snap.raw_cbor.is_none());
     }
 
     // ─── Connection metric bridges ───────────────────────────────────────────

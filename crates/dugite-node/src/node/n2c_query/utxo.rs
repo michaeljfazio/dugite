@@ -259,7 +259,6 @@ mod tests {
             datum_hash: None,
             inline_datum: None,
             script_ref: None,
-            raw_cbor: None,
         }
     }
 

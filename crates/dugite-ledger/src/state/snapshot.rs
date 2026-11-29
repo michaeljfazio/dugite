@@ -575,7 +575,22 @@ impl LedgerState {
     //     end to end on the LIVE type (no `*Wire` mirror needed, unlike the
     //     fields #1088 above had to retrofit), so #1088's determinism
     //     property holds for it from the start.
-    pub(crate) const SNAPSHOT_VERSION: u8 = 39;
+    //
+    // 40: #1275 — `ScriptRef::NativeScript` became a struct variant carrying
+    //     the script's original bytes (`raw_cbor`, its `MemoBytes`), so every
+    //     native reference script in `utxo_set` gains a positional
+    //     `Option<bytes>` after the script tree. A v39 snapshot's native
+    //     scripts lack it and would mis-deserialize. Not backfillable: the
+    //     bytes are gone from a v39 snapshot, and they are what the script is
+    //     hashed and sized over (`hashScript`, `originalBytesSize`), so a v39
+    //     UTxO set loaded with re-encoded scripts would falsely reject valid
+    //     spends and mis-charge the reference-script fee — the defect this
+    //     version fixes. Real bump, not an extension of 39: 39 is in no tagged
+    //     release, but local and validation databases DO carry it, and the
+    //     version byte is the only thing that can reject them. The LSM UTxO
+    //     store's value layout changed with it; see `UTXO_STORE_SCHEMA_VERSION`
+    //     in `utxo_store.rs`.
+    pub(crate) const SNAPSHOT_VERSION: u8 = 40;
 
     /// The current on-disk snapshot layout version.
     ///
@@ -749,6 +764,25 @@ impl LedgerState {
             );
         }
         Ok(total_bytes)
+    }
+
+    /// Quarantine the snapshot at `path` as `<name>.vNN-unreadable` without
+    /// loading it, `NN` being its version byte (0 when it has no `DUGT`
+    /// header). Returns the new path, or `None` if the rename failed.
+    ///
+    /// For a snapshot that must never be loaded again even though its own
+    /// format is fine: one whose UTxO store was rejected and is about to be
+    /// wiped. Left in place, it would later be paired with a store it does not
+    /// describe, for instance by an older binary after a downgrade.
+    pub fn quarantine_snapshot(path: &Path) -> Option<PathBuf> {
+        let mut header = [0u8; 5];
+        let version = match std::fs::File::open(path)
+            .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut header))
+        {
+            Ok(()) if &header[..4] == b"DUGT" => header[4],
+            _ => 0,
+        };
+        quarantine_unreadable_snapshot(path, version)
     }
 
     /// Load ledger state snapshot from disk.
