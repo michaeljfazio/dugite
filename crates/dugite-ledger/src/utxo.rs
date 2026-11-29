@@ -128,6 +128,11 @@ pub struct UtxoSet {
     /// no trace. Never persisted.
     #[serde(skip)]
     journal: Option<Vec<(TransactionInput, Option<TransactionOutput>)>>,
+    /// Whether the attached store is known to hold the UTxO set at the
+    /// ledger tip. See [`Self::store_is_paired`]. Never persisted: it is
+    /// established at every open.
+    #[serde(skip)]
+    store_paired: bool,
 }
 
 impl UtxoSet {
@@ -138,6 +143,7 @@ impl UtxoSet {
             indexing_enabled: true,
             store: None,
             journal: None,
+            store_paired: false,
         }
     }
 
@@ -179,7 +185,12 @@ impl UtxoSet {
     /// Attach an LSM-backed UtxoStore. All subsequent operations will delegate to it.
     /// Any existing in-memory UTxOs are NOT migrated — this is intended for use when
     /// the store already contains the full UTxO set (e.g., after loading from snapshot).
+    ///
+    /// The store is marked paired only when both it and this set are empty
+    /// (they then hold the same, empty, set). Otherwise its contents are
+    /// whatever was last written to it. See [`Self::store_is_paired`].
     pub fn attach_store(&mut self, store: UtxoStore) {
+        self.store_paired = store.is_empty() && self.utxos.is_empty();
         self.store = Some(store);
         // Clear in-memory data to free RAM
         self.utxos.clear();
@@ -188,7 +199,28 @@ impl UtxoSet {
 
     /// Detach and return the LSM-backed store, reverting to in-memory mode.
     pub fn detach_store(&mut self) -> Option<UtxoStore> {
+        self.store_paired = false;
         self.store.take()
+    }
+
+    /// Whether this set provably holds the UTxO set at the ledger tip.
+    ///
+    /// The in-memory set always does: it is saved and loaded with the ledger
+    /// state. An attached on-disk store does only once something has shown
+    /// it: a restore from a snapshot labelled with the ledger tip, or a
+    /// replay that brought an ahead store and the ledger to the same tip.
+    /// Until then the store may be ahead of the ledger (a crash after
+    /// blocks were applied past the last ledger snapshot), and a validating
+    /// apply against it rejects honest blocks whose inputs it has already
+    /// spent.
+    pub fn store_is_paired(&self) -> bool {
+        self.store.is_none() || self.store_paired
+    }
+
+    /// Record whether the attached store holds the UTxO set at the ledger
+    /// tip. See [`Self::store_is_paired`].
+    pub fn set_store_paired(&mut self, paired: bool) {
+        self.store_paired = paired;
     }
 
     /// Get a reference to the attached UtxoStore (if any).
@@ -590,6 +622,7 @@ impl Clone for UtxoSet {
             // and production code shares via Arc<RwLock<LedgerState>>.
             store: None,
             journal: None,
+            store_paired: false,
         }
     }
 }

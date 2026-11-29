@@ -3975,6 +3975,138 @@ mod tests {
         );
     }
 
+    fn tip_at(slot: u64, byte: u8) -> Point {
+        Point::Specific(SlotNo(slot), Hash32::from_bytes([byte; 32]))
+    }
+
+    /// A state with an empty on-disk store attached: paired, since both are
+    /// empty.
+    fn lsm_state() -> LedgerState {
+        let mut state = conway_state();
+        state
+            .utxo
+            .utxo_set
+            .attach_store(crate::utxo_store::UtxoStore::new_temp().unwrap());
+        assert!(state.utxo.utxo_set.store_is_paired());
+        state
+    }
+
+    /// Re-attach the store as a restart does: its contents are then unknown.
+    fn reattach(state: &mut LedgerState) {
+        let store = state.utxo.utxo_set.detach_store().unwrap();
+        state.utxo.utxo_set.attach_store(store);
+    }
+
+    /// A store not known to be at the ledger tip is flushed, but no snapshot
+    /// is labelled with the ledger tip: the next start would trust it.
+    #[test]
+    fn test_unpaired_store_is_never_labelled_with_the_ledger_tip() {
+        let mut state = lsm_state();
+        seed_utxo(&mut state, txin(0xa1), make_output(1_000_000));
+        state.save_utxo_snapshot().unwrap();
+        reattach(&mut state);
+        assert!(!state.utxo.utxo_set.store_is_paired());
+        state.tip.point = tip_at(5, 0xa2);
+        state.save_utxo_snapshot().unwrap();
+        let store = state.utxo.utxo_set.store().unwrap();
+        assert_eq!(
+            store.snapshot_label(crate::state::UTXO_SNAPSHOT).unwrap(),
+            "utxo tip=origin",
+            "the unpaired save must not relabel the snapshot"
+        );
+        assert!(store
+            .snapshot_label(crate::state::UTXO_SNAPSHOT_PREV)
+            .is_err());
+    }
+
+    /// Each save keeps the one before it, so a ledger snapshot older than the
+    /// newest still has its UTxO set; a save at the same tip replaces only the
+    /// newest.
+    #[test]
+    fn test_store_snapshot_rotation_keeps_the_previous_pair() {
+        let mut state = lsm_state();
+        let x = txin(0xa3);
+        state.save_utxo_snapshot().unwrap();
+        state.tip.point = tip_at(1, 0xa4);
+        seed_utxo(&mut state, x.clone(), make_output(1_000_000));
+        state.save_utxo_snapshot().unwrap();
+        state.save_utxo_snapshot().unwrap();
+        {
+            let store = state.utxo.utxo_set.store().unwrap();
+            assert_eq!(
+                store.snapshot_label(crate::state::UTXO_SNAPSHOT).unwrap(),
+                crate::state::utxo_snapshot_label(&tip_at(1, 0xa4))
+            );
+            assert_eq!(
+                store
+                    .snapshot_label(crate::state::UTXO_SNAPSHOT_PREV)
+                    .unwrap(),
+                "utxo tip=origin"
+            );
+        }
+        // A restart whose ledger snapshot is the older one.
+        reattach(&mut state);
+        state.tip.point = Point::Origin;
+        assert_eq!(
+            state.restore_utxo_store_to_ledger_snapshot().unwrap(),
+            crate::state::UtxoStoreRestore::Restored
+        );
+        assert!(state.utxo.utxo_set.store_is_paired());
+        assert!(
+            !state.utxo.utxo_set.contains(&x),
+            "the set at the older tip"
+        );
+    }
+
+    /// Restoring empties the store's address index; the restore rebuilds it.
+    #[test]
+    fn test_restore_rebuilds_the_address_index() {
+        let mut state = lsm_state();
+        let output = make_output(1_000_000);
+        let address = output.address.clone();
+        seed_utxo(&mut state, txin(0xa5), output);
+        state.save_utxo_snapshot().unwrap();
+        reattach(&mut state);
+        state.utxo.utxo_set.rebuild_address_index();
+        assert_eq!(state.utxo.utxo_set.utxos_at_address(&address).len(), 1);
+        assert_eq!(
+            state.restore_utxo_store_to_ledger_snapshot().unwrap(),
+            crate::state::UtxoStoreRestore::Restored
+        );
+        assert_eq!(
+            state.utxo.utxo_set.utxos_at_address(&address).len(),
+            1,
+            "the UTxO must be found by address after the restore"
+        );
+    }
+
+    /// A ledger snapshot is adopted with the store snapshot saved at its tip,
+    /// and not at all without one.
+    #[test]
+    fn test_adopt_snapshot_needs_the_store_snapshot_saved_with_it() {
+        let mut state = lsm_state();
+        let (x, y) = (txin(0xa6), txin(0xa7));
+        seed_utxo(&mut state, x.clone(), make_output(1_000_000));
+        state.save_utxo_snapshot().unwrap();
+        let at_origin = state.clone_without_utxos();
+        state.tip.point = tip_at(1, 0xa8);
+        seed_utxo(&mut state, y.clone(), make_output(1_000_000));
+        state.save_utxo_snapshot().unwrap();
+
+        let mut unpaired = state.clone_without_utxos();
+        unpaired.tip.point = tip_at(9, 0xa9);
+        assert!(!state.adopt_snapshot_with_utxo_store(unpaired).unwrap());
+        assert_eq!(state.tip.point, tip_at(1, 0xa8), "nothing changed");
+        assert!(state.utxo.utxo_set.contains(&y));
+
+        assert!(state.adopt_snapshot_with_utxo_store(at_origin).unwrap());
+        assert_eq!(state.tip.point, Point::Origin);
+        assert!(state.utxo.utxo_set.has_store());
+        assert!(state.utxo.utxo_set.store_is_paired());
+        assert!(state.utxo.utxo_set.contains(&x));
+        assert!(!state.utxo.utxo_set.contains(&y));
+    }
+
     /// The failing transaction is the block's SECOND: the first is valid and
     /// has already been applied when the second is rejected. The block is
     /// still invalid as a whole, and `apply_block` leaves the UTxO set exactly

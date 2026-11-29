@@ -798,6 +798,18 @@ impl UtxoStore {
         Ok(())
     }
 
+    /// Write the memtable to disk without taking a snapshot.
+    pub fn flush(&mut self) -> Result<(), UtxoStoreError> {
+        self.tree.flush()?;
+        Ok(())
+    }
+
+    /// Rename a persistent snapshot, replacing any snapshot named `to`.
+    pub fn rename_snapshot(&self, from: &str, to: &str) -> Result<(), UtxoStoreError> {
+        self.tree.rename_snapshot(from, to)?;
+        Ok(())
+    }
+
     /// Restore this already-open store in-place from a named LSM snapshot.
     ///
     /// Unlike `open_from_snapshot`, this does not acquire a new lock — the
