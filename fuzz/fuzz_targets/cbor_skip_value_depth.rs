@@ -27,7 +27,11 @@ use libfuzzer_sys::fuzz_target;
 fuzz_target!(|data: &[u8]| {
     // Must not panic; a successful skip stays inside the input.
     if let Ok(consumed) = skip_cbor_value(data) {
-        assert!(consumed <= data.len(), "skip claimed {consumed} of {} bytes", data.len());
+        assert!(
+            consumed <= data.len(),
+            "skip claimed {consumed} of {} bytes",
+            data.len()
+        );
     }
 
     // A hand-crafted deeply-nested indefinite array is skipped in full: there is no
