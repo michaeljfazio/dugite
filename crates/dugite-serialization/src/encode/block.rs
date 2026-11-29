@@ -1,5 +1,7 @@
 use crate::cbor::*;
-use dugite_primitives::block::{Block, BlockHeader, OperationalCert, ProtocolVersion, VrfOutput};
+use dugite_primitives::block::{
+    Block, BlockHeader, HeaderProtocol, OperationalCert, ProtocolVersion, VrfOutput,
+};
 use dugite_primitives::hash::{blake2b_256, Hash32};
 use dugite_primitives::transaction::Transaction;
 
@@ -92,16 +94,27 @@ pub fn encode_tpraos_header_body(header: &BlockHeader) -> Vec<u8> {
     buf
 }
 
-/// The bytes the KES signature covers when a header carries no wire bytes: Haskell's
-/// `serialize' (pvMajor ..) headerBody`, the canonical encoding of the era's header body.
-/// A TPraos header carries a nonce VRF proof (two certificates, 15 fields); a Praos header has
-/// a single certificate and an empty `nonce_vrf_proof` (10 fields). The decoders set it that
-/// way, so the header's own shape picks the encoder, not its protocol version.
+/// The bytes the KES signature covers: Haskell's `serialize' (pvMajor ..) headerBody`
+/// (`Praos/BlockHeader.hs:117`, `TPraos/BlockHeader.hs:170-171`), the canonical encoding of the
+/// DECODED header body, whatever wire form it arrived in. This is the only KES message: the
+/// wire bytes are never verified over.
+///
+/// The encoder is picked by the decoder family recorded at decode
+/// (`BlockHeader::header_protocol`): the TPraos `BHBody` (15 fields) for a Shelley-to-Alonzo
+/// header, the Praos `HeaderBody` (10 fields) otherwise. Haskell picks the header type from the
+/// era, so the family is never inferred from a field's contents or the protocol version: an
+/// earlier dispatch on `nonce_vrf_proof.is_empty()` let a 15-field TPraos header with an empty
+/// nonce proof verify over the 10-field Praos message, leaving the nonce VRF output unsigned.
+/// A Byron header has no KES signature; it gets the Praos encoding, which nothing verifies.
+///
+/// This is sound only because every element the wire body can carry is a decoded field that
+/// these encoders re-emit: the decoders accept exactly fifteen (TPraos) or ten (Praos, every
+/// era including Dijkstra) elements, and refuse any other count, so nothing on the wire is
+/// left outside the signed message.
 pub fn encode_header_body_for_kes(header: &BlockHeader) -> Vec<u8> {
-    if !header.nonce_vrf_proof.is_empty() {
-        encode_tpraos_header_body(header)
-    } else {
-        encode_block_header_body(header)
+    match header.header_protocol {
+        HeaderProtocol::TPraos => encode_tpraos_header_body(header),
+        HeaderProtocol::Praos | HeaderProtocol::Byron => encode_block_header_body(header),
     }
 }
 
@@ -335,8 +348,8 @@ mod tests {
             kes_signature: vec![0x07; 448],
             nonce_vrf_output: vec![],
             nonce_vrf_proof: vec![],
+            header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
             prev_nonce: None,
-            raw_header_body: None,
         }
     }
 

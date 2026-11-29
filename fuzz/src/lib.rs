@@ -1075,7 +1075,7 @@ impl Gen<'_> {
         let script_ref = (!is_legacy && self.chance(100)).then(|| {
             let variants = if allow_plutus_v4 { 5 } else { 4 };
             match self.choice(variants) {
-                0 => ScriptRef::NativeScript(self.native_script(2)),
+                0 => ScriptRef::native(self.native_script(2)),
                 1 => ScriptRef::PlutusV1(self.bytes(64)),
                 2 => ScriptRef::PlutusV2(self.bytes(64)),
                 3 => ScriptRef::PlutusV3(self.bytes(64)),
@@ -1545,8 +1545,9 @@ impl Gen<'_> {
 /// changes them all, correctly.
 ///
 /// Most are `#[serde(skip)]`, which is a good first filter but NOT the
-/// definition — `OutputDatum::InlineDatum::raw_cbor` is deliberately kept in
-/// bincode so LSM round-trips preserve it, and is still a wire-bytes cache.
+/// definition — `OutputDatum::InlineDatum::raw_cbor` and
+/// `ScriptRef::NativeScript::raw_cbor` are deliberately kept in bincode so LSM
+/// round-trips preserve them, and are still wire-bytes caches.
 /// The test is what the field holds, not how it is serialised.
 ///
 /// `hash` belongs to the same family — blake2b-256 over the body bytes AS
@@ -1790,6 +1791,9 @@ pub fn dedup_preserving_order_by_key<T, K: PartialEq>(
 fn clear_output_caches(output: &mut TransactionOutput) {
     output.raw_cbor = None;
     if let OutputDatum::InlineDatum { raw_cbor, .. } = &mut output.datum {
+        *raw_cbor = None;
+    }
+    if let Some(ScriptRef::NativeScript { raw_cbor, .. }) = &mut output.script_ref {
         *raw_cbor = None;
     }
 }

@@ -13,6 +13,7 @@
 //!   raw.rs            — KeepRaw<'b, T>::parse_with helper
 //!   primitives.rs     — Nullable, MaybeIndef, KeyValuePairs wrappers
 //!   helpers.rs        — hash decode, lovelace, NetworkId
+//!   header_fields.rs  — Shelley-family header body field readers
 //!   cbor_helpers.rs   — stateless block-body byte walkers
 //!   block.rs          — envelope walker + per-era dispatch
 //!   era_byron.rs      — Byron main + EBB (era tags 0, 1)
@@ -32,6 +33,7 @@
 #[allow(dead_code)]
 pub(crate) mod block;
 pub(crate) mod cbor_helpers;
+pub(crate) mod header_fields;
 #[allow(dead_code)]
 pub(crate) mod helpers;
 pub(crate) mod native_script;

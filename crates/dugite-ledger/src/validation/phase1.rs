@@ -412,7 +412,9 @@ pub(crate) fn script_hashes_needed(tx: &Transaction, utxo_set: &dyn UtxoLookup) 
 /// (#1286, #1289).
 ///
 /// Hashes are taken over each script's ORIGINAL bytes where they were
-/// decoded: the witness set's raw CBOR, and each reference output's raw CBOR.
+/// decoded: the witness set's raw CBOR, and for a reference script the memo
+/// bytes it carries (`ScriptRef::NativeScript::raw_cbor`, persisted with the
+/// UTxO, #1275).
 pub(crate) fn native_scripts_provided(
     tx: &Transaction,
     utxo_set: &dyn UtxoLookup,
@@ -428,10 +430,16 @@ pub(crate) fn native_scripts_provided(
          reference_inputs: &[dugite_primitives::transaction::TransactionInput]| {
             for input in reference_inputs.iter().chain(inputs.iter()) {
                 if let Some(utxo) = utxo_set.lookup(input) {
-                    if let Some(ScriptRef::NativeScript(ns)) = &utxo.script_ref {
-                        let original =
-                            super::scripts::reference_native_original_bytes(&utxo, tx.era);
-                        let hash = super::scripts::native_script_hash(ns, original.as_deref());
+                    if let Some(
+                        script_ref @ ScriptRef::NativeScript {
+                            script: ns,
+                            raw_cbor: _,
+                        },
+                    ) = &utxo.script_ref
+                    {
+                        // Hash over the script's own original bytes (#1275), the
+                        // same function Rule 9b and the fee/size path use.
+                        let hash = super::scripts::compute_script_ref_hash(script_ref);
                         provided.entry(hash).or_insert_with(|| ns.clone());
                     }
                 }
@@ -459,7 +467,7 @@ pub(crate) fn native_scripts_provided(
 /// The native scripts a Dijkstra transaction's sub-transactions provide to the
 /// top level. These are ONLY the native reference scripts on each
 /// sub-transaction's spending and reference inputs. Each one is hashed over its
-/// original bytes, recovered from the output's raw CBOR. Empty before Dijkstra,
+/// original bytes, the memo bytes the script itself carries (#1275). Empty before Dijkstra,
 /// even when a hand-built transaction carries sub-transactions.
 ///
 /// Haskell's `getDijkstraScriptsProvided`
@@ -490,9 +498,14 @@ pub(crate) fn sub_tx_native_scripts_provided(
     for sub in &tx.body.sub_transactions {
         for input in sub.reference_inputs.iter().chain(sub.inputs.iter()) {
             if let Some(utxo) = utxo_set.lookup(input) {
-                if let Some(ScriptRef::NativeScript(ns)) = &utxo.script_ref {
-                    let original = super::scripts::reference_native_original_bytes(&utxo, tx.era);
-                    let hash = super::scripts::native_script_hash(ns, original.as_deref());
+                if let Some(
+                    script_ref @ ScriptRef::NativeScript {
+                        script: ns,
+                        raw_cbor: _,
+                    },
+                ) = &utxo.script_ref
+                {
+                    let hash = super::scripts::compute_script_ref_hash(script_ref);
                     provided.entry(hash).or_insert_with(|| ns.clone());
                 }
             }

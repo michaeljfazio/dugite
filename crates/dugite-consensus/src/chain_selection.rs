@@ -1082,8 +1082,8 @@ mod tests {
             kes_signature: vec![],
             nonce_vrf_output: vec![],
             nonce_vrf_proof: vec![],
+            header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
             prev_nonce: None,
-            raw_header_body: None,
         }
     }
 
@@ -2609,8 +2609,8 @@ mod tests {
             },
             nonce_vrf_output: vec![],
             nonce_vrf_proof: vec![],
+            header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
             prev_nonce: None,
-            raw_header_body: None,
             block_number: BlockNo(1),
             slot: SlotNo(slot),
             epoch_nonce: Hash32::ZERO,
@@ -2674,8 +2674,8 @@ mod tests {
             },
             nonce_vrf_output: vec![],
             nonce_vrf_proof: vec![],
+            header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
             prev_nonce: None,
-            raw_header_body: None,
             block_number: BlockNo(1),
             slot: SlotNo(slot),
             epoch_nonce: Hash32::ZERO,

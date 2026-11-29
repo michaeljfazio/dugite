@@ -57,6 +57,19 @@ use dugite_mempool::{Mempool, MempoolConfig};
 use dugite_network::{Governor, GovernorConfig, PeerTargets, RollbackAnnouncement};
 
 use crate::node::n2c_query::QueryHandler;
+
+/// How a ledger snapshot and the LSM UTxO store beside it can be used at start-up
+/// (see `Node::snapshot_and_utxo_store_are_usable`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StorePairing {
+    /// Load the snapshot on top of the store.
+    Usable,
+    /// The store cannot be used, but the snapshot carries its own UTxOs: wipe
+    /// the store and load the snapshot.
+    WipeStoreKeepSnapshot,
+    /// Neither can be used: wipe the store and replay from genesis.
+    Unusable,
+}
 use crate::node::networking::{DiffusionMode, NodePeerManager, PeerManagerConfig};
 use dugite_primitives::block::Point;
 use dugite_primitives::protocol_params::ProtocolParameters;
@@ -477,13 +490,19 @@ fn decode_imported_script_ref(
     use dugite_serialization::mempack::txout::ScriptRefKind;
     match kind {
         ScriptRefKind::Native(cbor) => {
-            let ns = dugite_serialization::decode_native_script_cbor(&cbor).map_err(|e| {
+            let script = dugite_serialization::decode_native_script_cbor(&cbor).map_err(|e| {
                 anyhow::anyhow!(e).context(
                     "import: malformed native reference-script (tag-5) CBOR; refusing to import \
                      a silently-dropped script_ref",
                 )
             })?;
-            Ok(ScriptRef::NativeScript(ns))
+            // `cbor` is the script's MemoBytes (`Timelock`'s MemPack instance packs
+            // them, cardano-ledger f649f975 `Allegra/Scripts.hs:257-260`). Keep them:
+            // the script hashes and is sized over them, never over a re-encode (#1275).
+            Ok(ScriptRef::NativeScript {
+                script,
+                raw_cbor: Some(cbor),
+            })
         }
         ScriptRefKind::Plutus { lang_tag, body } => match lang_tag {
             0 => Ok(ScriptRef::PlutusV1(body)),
@@ -1622,6 +1641,10 @@ impl Node {
         // the setup (see `utxo_store_is_usable`). `wipe_utxo_store_before_replay`
         // is honoured in the LSM block further down.
         let mut wipe_utxo_store_before_replay = false;
+        // Set when the snapshot is kept only because it carries its own UTxOs
+        // (`StorePairing::WipeStoreKeepSnapshot`): it must then load with a
+        // non-empty inline UTxO set, or it is quarantined and replayed.
+        let mut snapshot_must_carry_utxos = false;
 
         let snapshot_usable = if snapshot_path.exists()
             && !Self::snapshot_is_a_valid_anchor(
@@ -1670,15 +1693,25 @@ impl Node {
             )
         {
             let probe_slot = Self::peek_snapshot_slot(&snapshot_path).unwrap_or(0);
-            let ok = Self::utxo_store_is_usable(
+            match Self::snapshot_and_utxo_store_are_usable(
+                &snapshot_path,
                 &args.database_path.join("utxo-store"),
                 &args.storage_config.utxo,
                 probe_slot,
-            );
-            if !ok {
-                wipe_utxo_store_before_replay = true;
+            ) {
+                StorePairing::Usable => true,
+                // The snapshot carries its own UTxOs: the store is wiped below
+                // and refilled from them by the `attach_utxo_store` drain.
+                StorePairing::WipeStoreKeepSnapshot => {
+                    wipe_utxo_store_before_replay = true;
+                    snapshot_must_carry_utxos = true;
+                    true
+                }
+                StorePairing::Unusable => {
+                    wipe_utxo_store_before_replay = true;
+                    false
+                }
             }
-            ok
         } else {
             true
         };
@@ -1688,7 +1721,10 @@ impl Node {
                 &snapshot_path,
                 &args.database_path,
                 epoch::snapshot_backend_of(args.storage_config.utxo.backend),
-            ) {
+            )
+            .and_then(|state| {
+                Self::kept_snapshot_carries_utxos(&snapshot_path, state, snapshot_must_carry_utxos)
+            }) {
                 Ok(mut state) => {
                     // Re-apply genesis config in case it changed
                     let ste = epoch::shelley_transition_epoch_for_magic(network_magic);
@@ -9705,6 +9741,114 @@ impl Node {
         }
     }
 
+    /// Whether the ledger snapshot at `snapshot_path` can be loaded on top of
+    /// the LSM UTxO store at `utxo_path`: the store must be in this binary's
+    /// value layout, then pass [`Self::utxo_store_is_usable`].
+    ///
+    /// A store in an older value layout is unusable at ANY slot: every value
+    /// would decode as the wrong layout. It is checked before the slot
+    /// shortcuts of `utxo_store_is_usable`, which would otherwise wave such a
+    /// store through, and the caller wipes it.
+    ///
+    /// What happens to the snapshot depends on whether it uses that store:
+    ///
+    /// * An LSM snapshot holds no UTxOs; it describes the store being wiped.
+    ///   It is quarantined. Left in place it would be loaded again on top of
+    ///   whatever store exists next: by an older binary after a downgrade,
+    ///   which checks no marker, it would be paired with the rebuilt store and
+    ///   read its values in the old layout.
+    /// * An in-memory snapshot (`mithril-import` writes one) carries its UTxOs
+    ///   inline and never reads the store. It is kept, and the wiped store is
+    ///   refilled from it.
+    fn snapshot_and_utxo_store_are_usable(
+        snapshot_path: &std::path::Path,
+        utxo_path: &std::path::Path,
+        utxo_cfg: &dugite_storage::UtxoConfig,
+        snapshot_slot: u64,
+    ) -> StorePairing {
+        if let Err(e) = dugite_ledger::utxo_store::UtxoStore::check_schema(utxo_path) {
+            if Self::snapshot_carries_inline_utxos(snapshot_path) {
+                warn!(
+                    path = %utxo_path.display(),
+                    snapshot_slot,
+                    "UTxO store cannot be used with this node: {e} — the ledger snapshot \
+                     carries its own UTxOs, so it is kept and the store is wiped and \
+                     rebuilt from it."
+                );
+                return StorePairing::WipeStoreKeepSnapshot;
+            }
+            warn!(
+                path = %utxo_path.display(),
+                snapshot_slot,
+                "UTxO store cannot be used with this node: {e} — quarantining the \
+                 ledger snapshot, wiping the store and replaying from genesis."
+            );
+            LedgerState::quarantine_snapshot(snapshot_path);
+            return StorePairing::Unusable;
+        }
+        if Self::utxo_store_is_usable(utxo_path, utxo_cfg, snapshot_slot) {
+            StorePairing::Usable
+        } else {
+            StorePairing::Unusable
+        }
+    }
+
+    /// Whether the snapshot at `snapshot_path` carries its UTxOs inline, so
+    /// it can be kept while the store beside it is wiped.
+    ///
+    /// The sidecar's backend tag alone is not enough: `save_snapshot` renames
+    /// the `.bin` into place before it writes the sidecar, and a failed sidecar
+    /// write is not fatal, so an LSM `.bin` can sit beside an older in-memory
+    /// sidecar. The sidecar must therefore also describe THIS file: its
+    /// `state_checksum` must equal the header's payload checksum (bytes 5..37
+    /// of `DUGT` + version + checksum + payload). Anything else is treated as
+    /// an LSM snapshot, which is quarantined with the store.
+    fn snapshot_carries_inline_utxos(snapshot_path: &std::path::Path) -> bool {
+        let Some(meta) = dugite_ledger::SnapshotMeta::load(snapshot_path) else {
+            return false;
+        };
+        if meta.backend != dugite_ledger::SnapshotBackend::DugiteMem.as_tag() {
+            return false;
+        }
+        let mut header = [0u8; 37];
+        let read = std::fs::File::open(snapshot_path)
+            .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut header));
+        if read.is_err() || &header[..4] != b"DUGT" {
+            return false;
+        }
+        let file_checksum: String = header[5..37].iter().map(|b| format!("{b:02x}")).collect();
+        if meta.state_checksum != file_checksum {
+            warn!(
+                snapshot = %snapshot_path.display(),
+                "Ledger snapshot sidecar does not describe the snapshot beside it \
+                 (checksum differs) — not trusting its in-memory backend tag."
+            );
+            return false;
+        }
+        true
+    }
+
+    /// A snapshot kept only because it carries its own UTxOs must load with a
+    /// non-empty inline UTxO set. Without one, the wiped store would leave the
+    /// node at the snapshot's tip with no UTxOs at all: quarantine it, and the
+    /// caller starts from a fresh ledger and replays.
+    fn kept_snapshot_carries_utxos(
+        snapshot_path: &std::path::Path,
+        state: LedgerState,
+        must_carry_utxos: bool,
+    ) -> std::result::Result<LedgerState, String> {
+        if must_carry_utxos && state.utxo.utxo_set.is_empty() {
+            warn!(
+                snapshot = %snapshot_path.display(),
+                "Ledger snapshot was kept for its inline UTxOs but has none — \
+                 quarantining it and replaying from genesis."
+            );
+            LedgerState::quarantine_snapshot(snapshot_path);
+            return Err("snapshot kept for its inline UTxOs has none".to_string());
+        }
+        Ok(state)
+    }
+
     #[allow(clippy::too_many_arguments)] // genesis assembly legitimately needs every era's inputs
     pub(crate) fn init_fresh_ledger(
         protocol_params: &ProtocolParameters,
@@ -11333,6 +11477,178 @@ mod tests {
     use dugite_primitives::hash::Hash32;
     use dugite_primitives::time::{BlockNo, SlotNo};
 
+    /// #1275 — a UTxO store written before native reference scripts kept
+    /// their original bytes (no schema marker) is unusable at every snapshot
+    /// slot, including the low slots the size heuristic waves through, and the
+    /// ledger snapshot that came with it is quarantined so nothing loads it
+    /// again. A current store stays usable and its snapshot stays in place.
+    #[test]
+    fn utxo_store_in_an_older_value_layout_is_not_usable() {
+        use super::Node;
+        let cfg = dugite_storage::UtxoConfig::default();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("utxo-store");
+        let snapshot = dir.path().join("ledger-snapshot.bin");
+        // A v39 snapshot as the previous binary wrote it: framing and version byte.
+        let mut v39 = b"DUGT".to_vec();
+        v39.push(39);
+        v39.extend_from_slice(&[0u8; 40]);
+        std::fs::write(&snapshot, &v39).unwrap();
+        let quarantined = dir.path().join("ledger-snapshot.bin.v39-unreadable");
+        drop(
+            dugite_ledger::utxo_store::UtxoStore::open_with_config(
+                &path,
+                cfg.memtable_size_mb,
+                cfg.block_cache_size_mb,
+                cfg.bloom_filter_bits_per_key,
+            )
+            .unwrap(),
+        );
+        // An empty current store passes at the slots that require no minimum size.
+        for slot in [0, 5_000_000] {
+            assert_eq!(
+                Node::snapshot_and_utxo_store_are_usable(&snapshot, &path, &cfg, slot),
+                super::StorePairing::Usable,
+                "a current store is usable at slot {slot}"
+            );
+            assert!(snapshot.exists(), "a usable pair keeps its snapshot");
+        }
+
+        // The store as a pre-#1275 binary left it: same files, no marker.
+        std::fs::remove_file(path.join(dugite_ledger::utxo_store::SCHEMA_FILE)).unwrap();
+        for slot in [0, 5_000_000, 120_000_000] {
+            std::fs::write(&snapshot, &v39).unwrap();
+            assert_eq!(
+                Node::snapshot_and_utxo_store_are_usable(&snapshot, &path, &cfg, slot),
+                super::StorePairing::Unusable,
+                "an old-layout store must be rejected at slot {slot}"
+            );
+            assert!(
+                !snapshot.exists(),
+                "the snapshot of a rejected store must not stay loadable (slot {slot})"
+            );
+            assert_eq!(std::fs::read(&quarantined).unwrap(), v39);
+            std::fs::remove_file(&quarantined).unwrap();
+        }
+
+        // An in-memory snapshot carries its UTxOs inline and never reads the
+        // store: the stale store is wiped, and the snapshot is kept. Its
+        // sidecar must describe this very file: the sidecar checksum is the
+        // header's payload checksum (bytes 5..37).
+        let mut mem40 = b"DUGT".to_vec();
+        mem40.push(40);
+        mem40.extend_from_slice(&[0x5a; 32]);
+        mem40.extend_from_slice(&[0u8; 8]);
+        std::fs::write(&snapshot, &mem40).unwrap();
+        let quarantined40 = dir.path().join("ledger-snapshot.bin.v40-unreadable");
+        let meta = dugite_ledger::SnapshotMeta {
+            backend: dugite_ledger::SnapshotBackend::DugiteMem
+                .as_tag()
+                .to_string(),
+            snapshot_version: 40,
+            slot: 5_000_000,
+            epoch: 0,
+            utxo_count: 1,
+            state_checksum: "5a".repeat(32),
+        };
+        meta.write_atomic(&snapshot).unwrap();
+        assert_eq!(
+            Node::snapshot_and_utxo_store_are_usable(&snapshot, &path, &cfg, 5_000_000),
+            super::StorePairing::WipeStoreKeepSnapshot,
+        );
+        assert_eq!(
+            std::fs::read(&snapshot).unwrap(),
+            mem40,
+            "the snapshot stays in place"
+        );
+        assert!(!quarantined40.exists());
+
+        // A stale in-memory sidecar beside a different `.bin` (the `.bin` is
+        // renamed into place before its sidecar is written, and a failed
+        // sidecar write is not fatal): the tag is not trusted, and the
+        // snapshot is quarantined with the store.
+        let stale = dugite_ledger::SnapshotMeta {
+            state_checksum: "a5".repeat(32),
+            ..meta.clone()
+        };
+        stale.write_atomic(&snapshot).unwrap();
+        assert_eq!(
+            Node::snapshot_and_utxo_store_are_usable(&snapshot, &path, &cfg, 5_000_000),
+            super::StorePairing::Unusable,
+        );
+        assert!(!snapshot.exists());
+        assert_eq!(std::fs::read(&quarantined40).unwrap(), mem40);
+        std::fs::remove_file(&quarantined40).unwrap();
+
+        // An LSM snapshot uses the store, so it is quarantined with it.
+        std::fs::write(&snapshot, &mem40).unwrap();
+        let lsm = dugite_ledger::SnapshotMeta {
+            backend: dugite_ledger::SnapshotBackend::DugiteLsm
+                .as_tag()
+                .to_string(),
+            ..meta
+        };
+        lsm.write_atomic(&snapshot).unwrap();
+        assert_eq!(
+            Node::snapshot_and_utxo_store_are_usable(&snapshot, &path, &cfg, 5_000_000),
+            super::StorePairing::Unusable,
+        );
+        assert!(!snapshot.exists());
+    }
+
+    /// A snapshot kept only for its inline UTxOs (`StorePairing::WipeStoreKeepSnapshot`)
+    /// must load with some: otherwise the wiped store would leave the node at the
+    /// snapshot's tip with an empty UTxO set. It is quarantined instead, and the
+    /// caller replays from a fresh ledger. A snapshot loaded on top of a usable
+    /// store is not held to this, since its UTxOs live in the store.
+    #[test]
+    fn a_snapshot_kept_for_its_inline_utxos_must_have_some() {
+        use super::{LedgerState, Node};
+        use dugite_primitives::protocol_params::ProtocolParameters;
+        use dugite_primitives::transaction::{OutputDatum, TransactionInput, TransactionOutput};
+
+        let dir = tempfile::tempdir().unwrap();
+        let snapshot = dir.path().join("ledger-snapshot.bin");
+        let mut bytes = b"DUGT".to_vec();
+        bytes.push(40);
+        bytes.extend_from_slice(&[0x5a; 40]);
+        let quarantined = dir.path().join("ledger-snapshot.bin.v40-unreadable");
+
+        // Empty, and kept for its inline UTxOs: quarantined, and an error.
+        std::fs::write(&snapshot, &bytes).unwrap();
+        let empty = LedgerState::new(ProtocolParameters::mainnet_defaults());
+        assert!(Node::kept_snapshot_carries_utxos(&snapshot, empty.clone(), true).is_err());
+        assert!(!snapshot.exists());
+        assert_eq!(std::fs::read(&quarantined).unwrap(), bytes);
+        std::fs::remove_file(&quarantined).unwrap();
+
+        // Empty, but loaded on top of a usable store: kept.
+        std::fs::write(&snapshot, &bytes).unwrap();
+        assert!(Node::kept_snapshot_carries_utxos(&snapshot, empty, false).is_ok());
+        assert!(snapshot.exists());
+
+        // Kept for its inline UTxOs, and it has one: kept.
+        let mut full = LedgerState::new(ProtocolParameters::mainnet_defaults());
+        let mut address = vec![0x60u8];
+        address.extend_from_slice(&[0x11; 28]);
+        full.utxo.utxo_set.insert(
+            TransactionInput {
+                transaction_id: Hash32::from_bytes([1; 32]),
+                index: 0,
+            },
+            TransactionOutput {
+                address: dugite_primitives::address::Address::from_bytes(&address).unwrap(),
+                value: dugite_primitives::value::Value::lovelace(1_000_000),
+                datum: OutputDatum::None,
+                script_ref: None,
+                is_legacy: false,
+                raw_cbor: None,
+            },
+        );
+        assert!(Node::kept_snapshot_carries_utxos(&snapshot, full, true).is_ok());
+        assert!(snapshot.exists());
+    }
+
     /// #1057 — a tip-snapshot is not a valid LedgerSeq anchor when nothing has been
     /// flushed to the ImmutableDB.
     ///
@@ -11472,7 +11788,7 @@ mod tests {
         cbor.extend_from_slice(&[0x42u8; 28]);
         let sr = super::decode_imported_script_ref(ScriptRefKind::Native(cbor))
             .expect("native script must decode");
-        assert!(matches!(sr, ScriptRef::NativeScript(_)));
+        assert!(matches!(sr, ScriptRef::NativeScript { .. }));
     }
 
     #[test]
@@ -11668,8 +11984,8 @@ mod tests {
                 },
                 nonce_vrf_output: vec![],
                 nonce_vrf_proof: vec![],
+                header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
                 prev_nonce: None,
-                raw_header_body: None,
                 block_number: BlockNo(block_no),
                 slot: SlotNo(slot),
                 epoch_nonce: Hash32::ZERO,
@@ -13061,5 +13377,551 @@ mod tests {
             1,
             true
         ));
+    }
+
+    /// A Mithril-imported native reference script must keep its memo bytes.
+    ///
+    /// Haskell's `Timelock` MemPack instance packs and unpacks the MemoBytes
+    /// (cardano-ledger f649f975 `eras/allegra/impl/src/Cardano/Ledger/Allegra/Scripts.hs:257-260`),
+    /// so a UTxO restored from a ledger snapshot still hashes its script over
+    /// the original bytes. The importer used to decode those bytes and keep
+    /// only the parsed script, so a script written with indefinite-length
+    /// arrays got a re-encode hash after a Mithril fast-start. The real preprod
+    /// spend of block 5182921 was then rejected, and TxInfo `referenceScript`
+    /// was wrong.
+    ///
+    /// The fixture is the producing and spending tx of
+    /// `crates/dugite-ledger/tests/fixtures/utxo_raw_cbor_1275/README.md`. The
+    /// MemPack blob is built from the script's real memo bytes in the layout
+    /// `parse_script_ref_kind` reads (tag 0, VarLen length, bytes).
+    #[test]
+    fn mithril_imported_native_reference_script_keeps_its_original_bytes() {
+        use dugite_ledger::utxo::UtxoSet;
+        use dugite_ledger::utxo_store::UtxoStore;
+        use dugite_ledger::validation::{validate_transaction_with_context, ValidationContext};
+        use dugite_primitives::transaction::{Transaction, TransactionInput, TransactionOutput};
+
+        const FIXTURES: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../dugite-ledger/tests/fixtures/utxo_raw_cbor_1275"
+        );
+        const SCRIPT_HASH: &str = "a5dd24497be41c19539be81f8440ac19dced198f6a6fdb6e17907bea";
+        let read = |name: &str| -> Transaction {
+            let text = std::fs::read_to_string(format!("{FIXTURES}/{name}")).unwrap();
+            let bytes = hex::decode(text.trim()).unwrap();
+            let mut tx = dugite_serialization::decode_transaction(6, &bytes).unwrap();
+            tx.raw_cbor = Some(bytes);
+            tx
+        };
+        let producing = read("tx_8ec13824.hex");
+        let spending = read("tx_ebccf64c.hex");
+        assert_eq!(
+            producing.hash.to_hex(),
+            "8ec1382498ff6e73cbbc9da5386b40aa9158a5f3cf30550723b73041235ea451"
+        );
+
+        let memo = dugite_serialization::reference_native_script_original_bytes(
+            producing.body.outputs[0].raw_cbor.as_deref().unwrap(),
+            dugite_primitives::era::Era::Conway,
+        )
+        .unwrap();
+        // MemPack VarLen: big-endian 7-bit groups, continuation bit 0x80.
+        assert!(
+            (0x80..0x4000).contains(&memo.len()),
+            "a two-byte VarLen length"
+        );
+        let mut blob = vec![
+            0u8,
+            0x80 | (memo.len() >> 7) as u8,
+            (memo.len() & 0x7f) as u8,
+        ];
+        blob.extend_from_slice(&memo);
+        let kind = dugite_serialization::mempack::txout::parse_script_ref_kind(&blob).unwrap();
+        let script_ref = super::decode_imported_script_ref(kind).unwrap();
+
+        // What the importer builds: decoded fields, no output wire bytes.
+        let imported = |out: &TransactionOutput, script_ref| TransactionOutput {
+            address: out.address.clone(),
+            value: out.value.clone(),
+            datum: out.datum.clone(),
+            script_ref,
+            is_legacy: false,
+            raw_cbor: None,
+        };
+        let outputs = &producing.body.outputs;
+        let utxos = [
+            (
+                TransactionInput {
+                    transaction_id: producing.hash,
+                    index: 0,
+                },
+                imported(&outputs[0], Some(script_ref)),
+            ),
+            (
+                TransactionInput {
+                    transaction_id: producing.hash,
+                    index: 1,
+                },
+                imported(&outputs[1], outputs[1].script_ref.clone()),
+            ),
+        ];
+
+        // TxInfo `referenceScript`, through the evaluator's own decode.
+        let cbor = dugite_serialization::encode_transaction_output(&utxos[0].1);
+        let decoded = dugite_serialization::decode_transaction_output(6, &cbor).unwrap();
+        let txout = dugite_uplc::tx_info_populate::output_to_plutus(&decoded).unwrap();
+        assert_eq!(
+            hex::encode(txout.reference_script.unwrap()),
+            SCRIPT_HASH,
+            "TxInfo referenceScript of an imported UTxO"
+        );
+
+        let mut params = dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults();
+        params.protocol_version_major = 10;
+        let validate = |utxo: &UtxoSet| {
+            validate_transaction_with_context(
+                &spending,
+                utxo,
+                &params,
+                133_860_142,
+                spending.raw_cbor.as_ref().unwrap().len() as u64,
+                None,
+                ValidationContext::default(),
+            )
+        };
+
+        let mut in_memory = UtxoSet::new();
+        for (input, output) in &utxos {
+            in_memory.insert(input.clone(), output.clone());
+        }
+        if let Err(e) = validate(&in_memory) {
+            panic!(
+                "cardano-node accepted ebccf64c; after a Mithril import dugite rejected it: {e:?}"
+            );
+        }
+
+        // And after the imported UTxOs are written to the LSM store and reopened.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("utxo-store");
+        {
+            let mut store = UtxoStore::open(&path).unwrap();
+            for (input, output) in &utxos {
+                store.insert(input.clone(), output.clone());
+            }
+        }
+        let mut store = UtxoStore::open(&path).unwrap();
+        store.count_entries();
+        let mut on_disk = UtxoSet::new();
+        on_disk.attach_store(store);
+        if let Err(e) = validate(&on_disk) {
+            panic!("after a Mithril import and an LSM reopen dugite rejected ebccf64c: {e:?}");
+        }
+    }
+
+    /// Serve one N2C connection with the node's real handshake, LocalStateQuery server and
+    /// `QueryHandler`, as `handle_n2c_connection` does for those two protocols.
+    async fn serve_one_lsq_connection(
+        listener: tokio::net::UnixListener,
+        handler: super::QueryHandler,
+        network_magic: u64,
+    ) {
+        use dugite_network::protocol;
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut mux = dugite_network::Mux::new(dugite_network::UnixBearer::new(stream), false);
+        let mut hs = mux.subscribe(
+            protocol::PROTOCOL_HANDSHAKE,
+            dugite_network::Direction::ResponderDir,
+            65536,
+        );
+        let mut sq = mux.subscribe(
+            protocol::PROTOCOL_N2C_STATEQUERY,
+            dugite_network::Direction::ResponderDir,
+            1_048_576,
+        );
+        let mux_task = tokio::spawn(async move { mux.run().await });
+        let version = dugite_network::handshake::run_n2c_handshake_server(
+            &mut hs,
+            &dugite_network::N2CVersionData::new(network_magic),
+        )
+        .await
+        .unwrap()
+        .version;
+        let _ = protocol::local_state_query::server::LocalStateQueryServer::run(
+            &mut sq, &handler, version,
+        )
+        .await;
+        mux_task.abort();
+    }
+
+    /// The UTxO replies `dugite-cli`'s tests decode are this node's own N2C output.
+    ///
+    /// Each reply is produced end to end: real `TransactionOutput`s, decoded from wire bytes,
+    /// sit in a `LedgerState`; the node's `LedgerUtxoProvider`, `QueryHandler`, handshake and
+    /// LocalStateQuery server answer a `GetUTxOByTxIn` over a Unix socket; and the reply is
+    /// what `dugite_network::N2CClient`, the client the CLI uses, receives. Each reply must
+    /// equal its committed fixture under `crates/dugite-cli/tests/fixtures/n2c_utxo_replies/`
+    /// (`DUGITE_REGENERATE_N2C_UTXO_REPLIES=1` rewrites them).
+    ///
+    /// The reply is also checked against Haskell directly (cardano-ledger f649f975):
+    /// * each output is re-encoded from its decoded fields, never echoed from its wire bytes
+    ///   (`EncCBOR (BabbageTxOut era)`, `eras/babbage/impl/src/Cardano/Ledger/Babbage/TxOut.hs:501-506`):
+    ///   an ADA-only output written as a map comes back as `[address, coin]`;
+    /// * a datum-hash output comes back as `[address, value, datum_hash]`;
+    /// * a multi-asset map of 24 entries is written in the indefinite form, as `encodeMap`
+    ///   does above 23 (`libs/cardano-ledger-binary/src/Cardano/Ledger/Binary/Encoding/Encoder.hs:397-407`, `:430-444`);
+    /// * the UTxO map is in ascending `TxIn` order, and indefinite above 23 entries.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn n2c_utxo_reply_fixtures_are_the_node_encoders_output() {
+        use super::{serve, LedgerState, QueryHandler};
+        use dugite_primitives::protocol_params::ProtocolParameters;
+        use dugite_primitives::transaction::{TransactionInput, TransactionOutput};
+
+        const MAGIC: u64 = 1;
+        const FIXTURE_DIR: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../dugite-cli/tests/fixtures/n2c_utxo_replies"
+        );
+        const PRODUCING_TX: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../dugite-ledger/tests/fixtures/utxo_raw_cbor_1275/tx_8ec13824.hex"
+        );
+
+        let decode_output = |wire: &[u8]| -> TransactionOutput {
+            let out = dugite_serialization::decode_transaction_output(6, wire).unwrap();
+            assert_eq!(
+                out.raw_cbor.as_deref(),
+                Some(wire),
+                "the decoder keeps the wire bytes"
+            );
+            out
+        };
+        let enterprise = |seed: u8| {
+            let mut a = vec![0x60u8];
+            a.extend_from_slice(&[seed; 28]);
+            a
+        };
+
+        // A: ADA-only, written as a Babbage map `{0: address, 1: coin}`.
+        let addr_a = enterprise(0x11);
+        let mut wire_a = Vec::new();
+        {
+            let mut e = minicbor::Encoder::new(&mut wire_a);
+            e.map(2).unwrap().u8(0).unwrap().bytes(&addr_a).unwrap();
+            e.u8(1).unwrap().u64(2_000_000).unwrap();
+        }
+        // B: 24 policies, the first with 24 assets, and a datum hash, written as the Alonzo
+        // array with definite-length maps.
+        let addr_b = enterprise(0x12);
+        let mut wire_b = Vec::new();
+        {
+            let mut e = minicbor::Encoder::new(&mut wire_b);
+            e.array(3).unwrap().bytes(&addr_b).unwrap();
+            e.array(2).unwrap().u64(3_000_000).unwrap().map(24).unwrap();
+            for p in 0..24u8 {
+                e.bytes(&[0x10 + p; 28]).unwrap();
+                let assets = if p == 0 { 24u8 } else { 1 };
+                e.map(assets as u64).unwrap();
+                for a in 0..assets {
+                    e.bytes(format!("asset{a:02}").as_bytes()).unwrap();
+                    e.u64(if p == 0 { 100 + a as u64 } else { 1 }).unwrap();
+                }
+            }
+            e.bytes(&[0xdd; 32]).unwrap();
+        }
+        // C: the real preprod output 8ec13824#0, a map with a native reference script.
+        let producing = {
+            let text = std::fs::read_to_string(PRODUCING_TX).unwrap();
+            let bytes = hex::decode(text.trim()).unwrap();
+            dugite_serialization::decode_transaction(6, &bytes).unwrap()
+        };
+        let wire_c = producing.body.outputs[0].raw_cbor.clone().unwrap();
+
+        let out_a = decode_output(&wire_a);
+        let out_b = decode_output(&wire_b);
+        let out_c = decode_output(&wire_c);
+        let in_a = TransactionInput {
+            transaction_id: Hash32::from_bytes([0xa1; 32]),
+            index: 0,
+        };
+        let in_b = TransactionInput {
+            transaction_id: Hash32::from_bytes([0xa2; 32]),
+            index: 1,
+        };
+        let in_c = TransactionInput {
+            transaction_id: producing.hash,
+            index: 0,
+        };
+        // Two outputs of ONE transaction holding the same asset, so a sum must
+        // aggregate them and the UTxO map must order them by `TxIx`.
+        let shared_txid = Hash32::from_bytes([0x50; 32]);
+        let shared: Vec<(TransactionInput, TransactionOutput)> = [
+            (7u32, 1_000_000u64, vec![(b"asset00".to_vec(), 250u64)]),
+            (
+                2,
+                2_000_000,
+                vec![(b"asset00".to_vec(), 100), (b"asset01".to_vec(), 5)],
+            ),
+        ]
+        .into_iter()
+        .map(|(index, coin, assets)| {
+            let mut wire = Vec::new();
+            let mut e = minicbor::Encoder::new(&mut wire);
+            e.array(2).unwrap().bytes(&enterprise(0x51)).unwrap();
+            e.array(2).unwrap().u64(coin).unwrap().map(1).unwrap();
+            e.bytes(&[0x10; 28])
+                .unwrap()
+                .map(assets.len() as u64)
+                .unwrap();
+            for (name, qty) in &assets {
+                e.bytes(name).unwrap().u64(*qty).unwrap();
+            }
+            (
+                TransactionInput {
+                    transaction_id: shared_txid,
+                    index,
+                },
+                decode_output(&wire),
+            )
+        })
+        .collect();
+        let many: Vec<(TransactionInput, TransactionOutput)> = (1..=26u8)
+            .map(|i| {
+                let mut wire = Vec::new();
+                let mut e = minicbor::Encoder::new(&mut wire);
+                e.array(2).unwrap().bytes(&enterprise(0x30)).unwrap();
+                e.u64(i as u64 * 1_000_000).unwrap();
+                (
+                    TransactionInput {
+                        transaction_id: Hash32::from_bytes([i; 32]),
+                        index: i as u32,
+                    },
+                    decode_output(&wire),
+                )
+            })
+            .collect();
+
+        let mut ledger = LedgerState::new(ProtocolParameters::mainnet_defaults());
+        for (input, output) in [
+            (in_a.clone(), out_a.clone()),
+            (in_b.clone(), out_b.clone()),
+            (in_c.clone(), out_c.clone()),
+        ]
+        .into_iter()
+        .chain(many.iter().cloned())
+        .chain(shared.iter().cloned())
+        {
+            ledger.utxo.utxo_set.insert(input, output);
+        }
+        let seq = dugite_ledger::ledger_seq::LedgerSeq::new(
+            LedgerState::new(ProtocolParameters::mainnet_defaults()),
+            2160,
+            100,
+        );
+        let provider = Arc::new(serve::LedgerUtxoProvider {
+            ledger: Arc::new(RwLock::new(ledger)),
+            ledger_seq: Arc::new(RwLock::new(seq)),
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let query = |name: &'static str, inputs: Vec<(Vec<u8>, u32)>| {
+            let provider = provider.clone();
+            let socket = dir.path().join(format!("{name}.socket"));
+            async move {
+                let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+                let mut handler = QueryHandler::new(11);
+                handler.set_utxo_provider(provider);
+                let server = tokio::spawn(serve_one_lsq_connection(listener, handler, MAGIC));
+                let mut client = dugite_network::N2CClient::connect(&socket, MAGIC)
+                    .await
+                    .unwrap();
+                client.acquire().await.unwrap();
+                let reply = client.query_utxo_by_txin(&inputs).await.unwrap();
+                client.release().await.ok();
+                client.done().await.ok();
+                drop(client);
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+                reply
+            }
+        };
+        let key = |i: &TransactionInput| (i.transaction_id.as_ref().to_vec(), i.index);
+
+        let forms = query("output_forms", vec![key(&in_a), key(&in_b), key(&in_c)]).await;
+        let many_reply = query("many_utxos", many.iter().map(|(i, _)| key(i)).collect()).await;
+        let empty = query("empty", vec![(vec![0xee; 32], 0)]).await;
+        // `encodeMap`'s threshold from both sides: 23 entries definite, 24 not.
+        let utxos_23 = query("utxos_23", many[..23].iter().map(|(i, _)| key(i)).collect()).await;
+        let utxos_24 = query("utxos_24", many[..24].iter().map(|(i, _)| key(i)).collect()).await;
+        // Requested #7 first: the map must still put #2 first.
+        let same_txid = query("same_txid", shared.iter().map(|(i, _)| key(i)).collect()).await;
+
+        /// A UTxO map entry's (key, value) item bytes.
+        type Entry = (Vec<u8>, Vec<u8>);
+        // Split a reply into its UTxO map's header byte and its entries.
+        fn entries(reply: &[u8]) -> (u8, Vec<Entry>) {
+            let mut d = minicbor::Decoder::new(reply);
+            assert_eq!(d.array().unwrap(), Some(2));
+            assert_eq!(d.u32().unwrap(), 4, "MsgResult");
+            assert_eq!(d.array().unwrap(), Some(1), "HFC success wrapper");
+            let header = reply[d.position()];
+            let len = d.map().unwrap();
+            let mut out = Vec::new();
+            loop {
+                if len.is_some_and(|n| out.len() as u64 == n) {
+                    break;
+                }
+                if len.is_none() && d.datatype().unwrap() == minicbor::data::Type::Break {
+                    d.skip().unwrap();
+                    break;
+                }
+                let s = d.position();
+                d.skip().unwrap();
+                let m = d.position();
+                d.skip().unwrap();
+                out.push((reply[s..m].to_vec(), reply[m..d.position()].to_vec()));
+            }
+            assert_eq!(d.position(), reply.len(), "nothing after the UTxO map");
+            (header, out)
+        }
+
+        let (header, items) = entries(&forms);
+        assert_eq!(header, 0xa3, "three entries: a definite map");
+        let txin_key = |i: &TransactionInput| {
+            let mut k = Vec::new();
+            let mut e = minicbor::Encoder::new(&mut k);
+            e.array(2)
+                .unwrap()
+                .bytes(i.transaction_id.as_ref())
+                .unwrap();
+            e.u32(i.index).unwrap();
+            k
+        };
+        // Ascending TxIn order: 8ec13824… < a1… < a2….
+        let keys: Vec<_> = items.iter().map(|(k, _)| k.clone()).collect();
+        assert_eq!(
+            keys,
+            vec![txin_key(&in_c), txin_key(&in_a), txin_key(&in_b)]
+        );
+
+        // A: `[address, coin]`, not the map it was written as.
+        let mut expect_a = Vec::new();
+        {
+            let mut e = minicbor::Encoder::new(&mut expect_a);
+            e.array(2)
+                .unwrap()
+                .bytes(&addr_a)
+                .unwrap()
+                .u64(2_000_000)
+                .unwrap();
+        }
+        assert_eq!(
+            items[1].1, expect_a,
+            "ADA-only output: Haskell's [address, coin]"
+        );
+        assert_ne!(items[1].1, wire_a);
+
+        // B: `[address, [coin, multiasset], datum_hash]`, its 24-entry maps indefinite.
+        let b = &items[2].1;
+        assert_eq!(
+            b[0], 0x83,
+            "datum-hash output: Haskell's [address, value, datum_hash]"
+        );
+        let mut d = minicbor::Decoder::new(b);
+        d.array().unwrap();
+        d.bytes().unwrap();
+        assert_eq!(d.array().unwrap(), Some(2));
+        d.u64().unwrap();
+        assert_eq!(b[d.position()], 0xbf, "24 policies: an indefinite map");
+        assert_eq!(d.map().unwrap(), None);
+        d.bytes().unwrap();
+        assert_eq!(b[d.position()], 0xbf, "24 assets: an indefinite map");
+        d.map().unwrap();
+        d.bytes().unwrap();
+        assert_eq!(
+            d.u64().unwrap(),
+            100,
+            "asset00 first: ascending AssetName order"
+        );
+        assert_ne!(*b, wire_b);
+
+        // C: the map, with the script's original bytes.
+        let c = &items[0].1;
+        assert_eq!(c[0] & 0xe0, 0xa0, "a reference-script output is the map");
+        let back = dugite_serialization::decode_transaction_output(6, c).unwrap();
+        assert_eq!(
+            back.script_ref, out_c.script_ref,
+            "the native script's bytes survive"
+        );
+
+        // Every output is the shared re-encode of the stored output.
+        for ((_, bytes), out) in items.iter().zip([&out_c, &out_a, &out_b]) {
+            assert_eq!(
+                *bytes,
+                dugite_serialization::encode_ledger_transaction_output(out)
+            );
+        }
+
+        let (header, items) = entries(&many_reply);
+        assert_eq!(header, 0xbf, "26 entries: an indefinite map");
+        assert_eq!(items.len(), 26);
+        let keys: Vec<_> = items.iter().map(|(k, _)| k.clone()).collect();
+        let mut sorted = keys.clone();
+        sorted.sort_by(|a, b| {
+            let da = dugite_serialization::decode_transaction_input(a).unwrap();
+            let db = dugite_serialization::decode_transaction_input(b).unwrap();
+            (da.transaction_id.as_ref(), da.index).cmp(&(db.transaction_id.as_ref(), db.index))
+        });
+        assert_eq!(keys, sorted, "ascending TxIn order");
+
+        let (header, items) = entries(&empty);
+        assert_eq!(header, 0xa0);
+        assert!(items.is_empty());
+
+        let (header, items) = entries(&utxos_23);
+        assert_eq!(
+            (header, items.len()),
+            (0xb7, 23),
+            "23 entries: a definite map"
+        );
+        let (header, items) = entries(&utxos_24);
+        assert_eq!(
+            (header, items.len()),
+            (0xbf, 24),
+            "24 entries: an indefinite map"
+        );
+
+        let (header, items) = entries(&same_txid);
+        assert_eq!(header, 0xa2);
+        let order: Vec<u32> = items
+            .iter()
+            .map(|(k, _)| {
+                dugite_serialization::decode_transaction_input(k)
+                    .unwrap()
+                    .index
+            })
+            .collect();
+        assert_eq!(order, vec![2, 7], "one TxId: ascending TxIx");
+
+        let regenerate = std::env::var_os("DUGITE_REGENERATE_N2C_UTXO_REPLIES").is_some();
+        for (name, reply) in [
+            ("output_forms", &forms),
+            ("many_utxos", &many_reply),
+            ("empty", &empty),
+            ("utxos_23", &utxos_23),
+            ("utxos_24", &utxos_24),
+            ("same_txid", &same_txid),
+        ] {
+            let path = std::path::Path::new(FIXTURE_DIR).join(format!("{name}.hex"));
+            if regenerate {
+                std::fs::create_dir_all(FIXTURE_DIR).unwrap();
+                std::fs::write(&path, format!("{}\n", hex::encode(reply))).unwrap();
+            }
+            let committed = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+            assert_eq!(
+                committed.trim(),
+                hex::encode(reply),
+                "{name}: the committed fixture is not the node's reply"
+            );
+        }
     }
 }

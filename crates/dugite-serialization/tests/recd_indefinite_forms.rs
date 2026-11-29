@@ -575,13 +575,12 @@ fn praos_header_and_body_take_the_break_first_form_at_every_version() {
     }
 
     // The KES signature covers the CANONICAL re-encoding of the body (`serialize'`), never
-    // the wire bytes, so a body that is not the canonical encoding carries none.
+    // the wire bytes, so both forms decode to the same header and the same KES message.
     let canonical = decode_wrapped_block_header(&wrap_header(era, &h_def)).unwrap();
-    assert!(canonical.raw_header_body.is_some());
     let odd = decode_wrapped_block_header(&wrap_header(era, &h_bf_body)).unwrap();
-    assert!(
-        odd.raw_header_body.is_none(),
-        "no wire bytes for a `9f ff` body"
+    assert_eq!(
+        dugite_serialization::encode_header_body_for_kes(&canonical),
+        dugite_serialization::encode_header_body_for_kes(&odd),
     );
     // the same header, so the same fields
     assert_eq!(canonical.slot, odd.slot);
@@ -632,9 +631,10 @@ fn tpraos_header_accepts_the_field_reading_form_only() {
         ok(&header).unwrap();
         let d = ok(&h_after_body).unwrap_or_else(|e| panic!("{name}: `9f .. ff` body: {e}"));
         ok(&h_after_both).unwrap_or_else(|e| panic!("{name}: `9f .. ff` header: {e}"));
-        assert!(
-            d.raw_header_body.is_none(),
-            "{name}: no wire bytes for an indefinite body"
+        assert_eq!(
+            dugite_serialization::encode_header_body_for_kes(&d),
+            body,
+            "{name}: an indefinite body re-encodes to the canonical one"
         );
         assert!(ok(&h_bf_body).is_err(), "{name}: `9f ff` body");
         assert!(ok(&h_bf_header).is_err(), "{name}: `9f ff` header");
@@ -800,8 +800,8 @@ fn indefinite_block_arrays_decode_in_every_era() {
 }
 
 /// `prevNonce` is not in the pinned Praos `HeaderBody` (ten fields, `Praos/BlockHeader.hs:85-106,
-/// 206-216`): the break-first form must not take an 11th element, whatever it is. The existing
-/// definite `array(11)` Dijkstra form is left as it was.
+/// 203-216`), which Dijkstra also uses: neither the break-first form nor a definite `array(11)`
+/// takes an 11th element, in any era.
 #[test]
 fn break_first_header_body_does_not_take_a_prev_nonce() {
     let (_, header) = fixture_header("conway");
@@ -820,9 +820,11 @@ fn break_first_header_body_does_not_take_a_prev_nonce() {
             }
         }
     }
-    // unchanged: the definite eleven-element body under the Dijkstra tag
-    let definite_eleven = cat(&[&[0x8b], fields, &[0xf6]]);
-    let h = cat(&[&[0x82], &definite_eleven, &sig]);
-    assert!(decode_wrapped_block_header(&wrap_header(8, &h)).is_ok());
-    assert!(decode_wrapped_block_header(&wrap_header(7, &h)).is_err());
+    // the definite eleven-element body, under either tag
+    for nonce in [vec![0xf6], bstr(&[0x77; 32])] {
+        let definite_eleven = cat(&[&[0x8b], fields, &nonce]);
+        let h = cat(&[&[0x82], &definite_eleven, &sig]);
+        assert!(decode_wrapped_block_header(&wrap_header(8, &h)).is_err());
+        assert!(decode_wrapped_block_header(&wrap_header(7, &h)).is_err());
+    }
 }

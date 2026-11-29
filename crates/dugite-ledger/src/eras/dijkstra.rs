@@ -3582,8 +3582,7 @@ mod tests {
                 script_key.verification_key().hash().to_hash32_padded(),
             );
             let native_hash = crate::validation::compute_script_ref_hash(
-                &dugite_primitives::transaction::ScriptRef::NativeScript(native.clone()),
-                None,
+                &dugite_primitives::transaction::ScriptRef::native(native.clone()),
             );
             let mut script_addr_bytes = vec![0x71];
             script_addr_bytes.extend_from_slice(native_hash.as_bytes());
@@ -3592,9 +3591,7 @@ mod tests {
             let locked_out = make_output(script_addr, 10_000_000);
             let ref_in = make_input(0x08, 0);
             let mut ref_out = make_output(addr.clone(), 2_000_000);
-            ref_out.script_ref = Some(dugite_primitives::transaction::ScriptRef::NativeScript(
-                native,
-            ));
+            ref_out.script_ref = Some(dugite_primitives::transaction::ScriptRef::native(native));
             let sub_tx_id = Hash32::from_bytes([0x07; 32]);
             let make_script_sub = |witness_set: TransactionWitnessSet| SubTransaction {
                 tx_id: sub_tx_id,
@@ -3655,8 +3652,7 @@ mod tests {
                  edit_sub: &dyn Fn(&mut SubTransaction),
                  edit_parent: &dyn Fn(&mut Transaction)| {
                     let hash = crate::validation::compute_script_ref_hash(
-                        &dugite_primitives::transaction::ScriptRef::NativeScript(script.clone()),
-                        None,
+                        &dugite_primitives::transaction::ScriptRef::native(script.clone()),
                     );
                     let mut a = vec![0x71];
                     a.extend_from_slice(hash.as_bytes());
@@ -3760,15 +3756,13 @@ mod tests {
             // accept the input with no redeemer and no execution.
             let always = dugite_primitives::transaction::NativeScript::ScriptAll(vec![]);
             let always_hash = crate::validation::compute_script_ref_hash(
-                &dugite_primitives::transaction::ScriptRef::NativeScript(always.clone()),
-                None,
+                &dugite_primitives::transaction::ScriptRef::native(always.clone()),
             );
             let mut always_addr = vec![0x71];
             always_addr.extend_from_slice(always_hash.as_bytes());
             let plutus: Vec<u8> = vec![0x01, 0x00, 0x00, 0x33, 0x22, 0x22, 0x20, 0x05];
             let plutus_hash = crate::validation::compute_script_ref_hash(
                 &dugite_primitives::transaction::ScriptRef::PlutusV3(plutus.clone()),
-                None,
             );
             let mut plutus_addr = vec![0x71];
             plutus_addr.extend_from_slice(plutus_hash.as_bytes());
@@ -5431,10 +5425,8 @@ mod tests {
             let guard_native_script = NativeScript::ScriptAll(vec![NativeScript::RequireGuard(
                 Credential::VerificationKey(inner_vk_kh),
             )]);
-            let script_hash: Hash28 = compute_script_ref_hash(
-                &ScriptRef::NativeScript(guard_native_script.clone()),
-                None,
-            );
+            let script_hash: Hash28 =
+                compute_script_ref_hash(&ScriptRef::native(guard_native_script.clone()));
             let script_cred = Credential::Script(script_hash);
 
             // Tx skeleton: one input, one output, both at a key-locked
@@ -5725,7 +5717,7 @@ mod tests {
                     index: 0,
                 };
                 let mut ref_out = make_output(2_000_000);
-                ref_out.script_ref = Some(ScriptRef::NativeScript(guard_native_script.clone()));
+                ref_out.script_ref = Some(ScriptRef::native(guard_native_script.clone()));
                 let inner_vk_cred = Credential::VerificationKey(inner_vk_kh);
                 let run = |guards: Vec<Credential>| {
                     let (mut utxo, mut certs, mut gov, mut epochs) = build_state();
@@ -5764,8 +5756,7 @@ mod tests {
             {
                 use dugite_primitives::transaction::SubTransaction;
                 let plutus: Vec<u8> = vec![0x01, 0x00, 0x00, 0x33, 0x22, 0x22, 0x20, 0x05];
-                let plutus_hash =
-                    compute_script_ref_hash(&ScriptRef::PlutusV3(plutus.clone()), None);
+                let plutus_hash = compute_script_ref_hash(&ScriptRef::PlutusV3(plutus.clone()));
                 let plutus_cred = Credential::Script(plutus_hash);
                 let (mut utxo, mut certs, mut gov, mut epochs) = build_state();
                 let mut tx = make_tx(vec![plutus_cred], vec![], vec![]);
@@ -6269,9 +6260,9 @@ mod tests {
                 kes_signature: vec![0u8; 448],
                 nonce_vrf_output: vec![0u8; 32],
                 nonce_vrf_proof: vec![],
+                header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
                 // Pre-Dijkstra: no prevNonce
                 prev_nonce: None,
-                raw_header_body: None,
             };
 
             // Conway/pre-Dijkstra headers: prev_nonce is None.

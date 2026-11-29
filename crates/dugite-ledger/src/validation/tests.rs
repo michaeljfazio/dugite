@@ -1452,8 +1452,7 @@ mod tests {
         );
         let pubkey_hash = Hash32::from_bytes([42u8; 32]);
         let native_script = NativeScript::ScriptPubkey(pubkey_hash);
-        let script_hash =
-            compute_script_ref_hash(&ScriptRef::NativeScript(native_script.clone()), None);
+        let script_hash = compute_script_ref_hash(&ScriptRef::native(native_script.clone()));
         let ref_input = TransactionInput {
             transaction_id: Hash32::from_bytes([3u8; 32]),
             index: 0,
@@ -1466,7 +1465,7 @@ mod tests {
                 }),
                 value: Value::lovelace(2_000_000),
                 datum: OutputDatum::None,
-                script_ref: Some(ScriptRef::NativeScript(native_script)),
+                script_ref: Some(ScriptRef::native(native_script)),
                 is_legacy: false,
                 raw_cbor: None,
             },
@@ -1514,8 +1513,7 @@ mod tests {
         // Scenario: the spending input's UTxO itself carries a script_ref whose hash
         // matches the minting policy.  No reference_inputs are needed.
         let native_script = NativeScript::ScriptAll(vec![]);
-        let script_hash =
-            compute_script_ref_hash(&ScriptRef::NativeScript(native_script.clone()), None);
+        let script_hash = compute_script_ref_hash(&ScriptRef::native(native_script.clone()));
 
         let mut utxo_set = UtxoSet::new();
         // Spending input carries the script_ref
@@ -1532,7 +1530,7 @@ mod tests {
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
                 // script_ref on the spending input — the fix makes this count
-                script_ref: Some(ScriptRef::NativeScript(native_script.clone())),
+                script_ref: Some(ScriptRef::native(native_script.clone())),
                 is_legacy: false,
                 raw_cbor: None,
             },
@@ -1585,7 +1583,7 @@ mod tests {
                 }),
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
-                script_ref: Some(ScriptRef::NativeScript(native_script)),
+                script_ref: Some(ScriptRef::native(native_script)),
                 is_legacy: false,
                 raw_cbor: None,
             },
@@ -1628,8 +1626,7 @@ mod tests {
         use dugite_primitives::credentials::Credential;
 
         let native_script = NativeScript::ScriptAll(vec![]);
-        let script_hash =
-            compute_script_ref_hash(&ScriptRef::NativeScript(native_script.clone()), None);
+        let script_hash = compute_script_ref_hash(&ScriptRef::native(native_script.clone()));
 
         let mut utxo_set = UtxoSet::new();
 
@@ -1646,7 +1643,7 @@ mod tests {
                 }),
                 value: Value::lovelace(1_000_000),
                 datum: OutputDatum::None,
-                script_ref: Some(ScriptRef::NativeScript(native_script)),
+                script_ref: Some(ScriptRef::native(native_script)),
                 is_legacy: false,
                 raw_cbor: None,
             },
@@ -1696,7 +1693,7 @@ mod tests {
     #[test]
     fn test_compute_script_ref_hash_plutus_v2() {
         let script_bytes = vec![0x01, 0x02, 0x03, 0x04];
-        let hash = compute_script_ref_hash(&ScriptRef::PlutusV2(script_bytes.clone()), None);
+        let hash = compute_script_ref_hash(&ScriptRef::PlutusV2(script_bytes.clone()));
         let mut tagged = vec![0x02];
         tagged.extend_from_slice(&script_bytes);
         let expected = dugite_primitives::hash::blake2b_224(&tagged);
@@ -4006,8 +4003,7 @@ mod tests {
         let signer = dugite_crypto::keys::PaymentSigningKey::from_bytes(&[0x7Fu8; 32]).unwrap();
         let native_script =
             NativeScript::ScriptPubkey(signer.verification_key().hash().to_hash32_padded());
-        let script_hash =
-            compute_script_ref_hash(&ScriptRef::NativeScript(native_script.clone()), None);
+        let script_hash = compute_script_ref_hash(&ScriptRef::native(native_script.clone()));
 
         // Spending input — the UTxO that the minting transaction actually spends.
         let spending_input = TransactionInput {
@@ -4042,7 +4038,7 @@ mod tests {
                 }),
                 value: Value::lovelace(2_000_000),
                 datum: OutputDatum::None,
-                script_ref: Some(ScriptRef::NativeScript(native_script.clone())),
+                script_ref: Some(ScriptRef::native(native_script.clone())),
                 is_legacy: false,
                 raw_cbor: None,
             },
@@ -18824,8 +18820,8 @@ mod tests {
                 },
                 nonce_vrf_output: vec![],
                 nonce_vrf_proof: vec![],
+                header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
                 prev_nonce: None,
-                raw_header_body: None,
                 block_number: BlockNo(1),
                 slot: SlotNo(1_000),
                 epoch_nonce: Hash32::ZERO,
@@ -19033,7 +19029,7 @@ mod tests {
         }
 
         fn hash_of(script: &NativeScript) -> Hash28 {
-            compute_script_ref_hash(&ScriptRef::NativeScript(script.clone()), None)
+            compute_script_ref_hash(&ScriptRef::native(script.clone()))
         }
 
         fn txin(id: [u8; 32]) -> TransactionInput {
@@ -19077,7 +19073,7 @@ mod tests {
             utxo.insert(txin(FUND_ID), byron_out(10_000_000, None));
             utxo.insert(
                 txin(REF_ID),
-                byron_out(2_000_000, Some(ScriptRef::NativeScript(script.clone()))),
+                byron_out(2_000_000, Some(ScriptRef::native(script.clone()))),
             );
             utxo
         }
@@ -19341,7 +19337,7 @@ mod tests {
             // The funding input itself carries the minting policy.
             utxo.insert(
                 txin(FUND_ID),
-                byron_out(10_000_000, Some(ScriptRef::NativeScript(script.clone()))),
+                byron_out(10_000_000, Some(ScriptRef::native(script.clone()))),
             );
             let asset = AssetName(b"Token".to_vec());
             let mut tx = make_simple_tx(txin(FUND_ID), 9_800_000, 200_000);
@@ -19579,7 +19575,7 @@ mod tests {
         #[test]
         fn dijkstra_sub_transaction_plutus_script_is_not_top_level_provided() {
             let plutus: Vec<u8> = vec![0x01, 0x00, 0x00, 0x33, 0x22, 0x22, 0x20, 0x05];
-            let hp = compute_script_ref_hash(&ScriptRef::PlutusV3(plutus.clone()), None);
+            let hp = compute_script_ref_hash(&ScriptRef::PlutusV3(plutus.clone()));
             for via_reference in [false, true] {
                 let mut utxo = UtxoSet::new();
                 utxo.insert(
@@ -19664,7 +19660,7 @@ mod tests {
             let mut utxo = utxo_with_ref(&spend_script);
             utxo.insert(
                 txin(REF_ID_2),
-                byron_out(2_000_000, Some(ScriptRef::NativeScript(mint_script))),
+                byron_out(2_000_000, Some(ScriptRef::native(mint_script))),
             );
             let locked = txin([0x05; 32]);
             utxo.insert(locked.clone(), script_locked_out(hs, 10_000_000));
@@ -19766,25 +19762,17 @@ mod tests {
             let h_original = dugite_primitives::hash::blake2b_224(&tagged);
             assert_ne!(h_original, hash_of(&script), "the encodings must differ");
 
-            // A Babbage output (map form) carrying `script_ref` = #6.24(bytes
-            // .cbor [0, original]) so the decoder sees the original bytes.
-            let mut script_ref_inner = vec![0x82, 0x00];
-            script_ref_inner.extend_from_slice(&original);
-            let ref_out_raw = {
-                let mut v = Vec::new();
-                let mut e = minicbor::Encoder::new(&mut v);
-                e.map(3).unwrap();
-                e.u8(0).unwrap();
-                e.bytes(&[0x61u8; 29]).unwrap();
-                e.u8(1).unwrap();
-                e.u64(2_000_000).unwrap();
-                e.u8(3).unwrap();
-                e.tag(minicbor::data::Tag::new(24)).unwrap();
-                e.bytes(&script_ref_inner).unwrap();
-                v
-            };
-            let mut ref_out = byron_out(2_000_000, Some(ScriptRef::NativeScript(script)));
-            ref_out.raw_cbor = Some(ref_out_raw);
+            // The memo bytes travel on the script (`ScriptRef::NativeScript::
+            // raw_cbor`, #1275), the source the UTxO store and snapshots keep.
+            // The output carries no raw CBOR of its own, as after a restart.
+            let ref_out = byron_out(
+                2_000_000,
+                Some(ScriptRef::NativeScript {
+                    script,
+                    raw_cbor: Some(original),
+                }),
+            );
+            assert!(ref_out.raw_cbor.is_none());
 
             let mut utxo = UtxoSet::new();
             utxo.insert(txin(FUND_ID), byron_out(10_000_000, None));

@@ -260,8 +260,8 @@ fn block_of(tx: Transaction, era: Era, pv: u64) -> Block {
             },
             nonce_vrf_output: vec![],
             nonce_vrf_proof: vec![],
+            header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
             prev_nonce: None,
-            raw_header_body: None,
             block_number: BlockNo(1),
             slot: SlotNo(1),
             epoch_nonce: Hash32::ZERO,
@@ -480,7 +480,7 @@ fn deep_native_reference_script_is_admitted_applied_and_stored() {
                 index: 0,
             })
             .expect("the output was created");
-        let Some(ScriptRef::NativeScript(ns)) = &stored.script_ref else {
+        let Some(ScriptRef::NativeScript { script: ns, .. }) = &stored.script_ref else {
             panic!("the reference script must be a native script");
         };
         let expected = decode_native_script_cbor(&script).expect("decode");

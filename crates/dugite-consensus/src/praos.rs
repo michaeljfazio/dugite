@@ -448,8 +448,8 @@ impl OuroborosPraos {
         check_field!("opcert.hot_vkey", header.operational_cert.hot_vkey, 32);
         check_field!("kes_signature", header.kes_signature, 448);
 
-        // ── TPraos nonce VRF fields (proto < 7 only) ───────────────────────
-        // In Praos (proto >= 7) these are always empty — skip the check.
+        // ── TPraos nonce VRF fields (TPraos headers only) ──────────────────
+        // A Praos header has no nonce VRF certificate — skip the check.
         // Issue #545 E2: add to pre-flight to close the non-strict silent-skip gap
         // that existed for Shelley/Allegra/Mary/Alonzo blocks with a malformed
         // nonce VRF proof.  Matches Haskell's `decodeVerKeyVRF` `failSizeCheck`.
@@ -1554,6 +1554,16 @@ impl OuroborosPraos {
     /// The KES signature signs the header body bytes using the hot key (from the opcert)
     /// at the KES period = block_kes_period - opcert_kes_period.
     pub fn verify_kes_signature(&self, header: &BlockHeader) -> Result<(), ConsensusError> {
+        Self::verify_kes_signature_with(self.strict_verification, self.slots_per_kes_period, header)
+    }
+
+    /// The one KES verifier behind [`Self::verify_kes_signature`] and the static
+    /// `verify_header_crypto` path, so the two can never pick different KES messages.
+    fn verify_kes_signature_with(
+        strict: bool,
+        slots_per_kes_period: u64,
+        header: &BlockHeader,
+    ) -> Result<(), ConsensusError> {
         // Skip verification if no KES signature is available (Byron blocks)
         if header.kes_signature.is_empty() {
             debug!(
@@ -1565,7 +1575,7 @@ impl OuroborosPraos {
 
         let opcert = &header.operational_cert;
         if opcert.hot_vkey.len() != 32 || header.kes_signature.len() != 448 {
-            if self.strict_verification {
+            if strict {
                 return Err(ConsensusError::InvalidKesSignature);
             }
             debug!(
@@ -1582,22 +1592,18 @@ impl OuroborosPraos {
         let block_kes_period = header
             .slot
             .0
-            .checked_div(self.slots_per_kes_period)
+            .checked_div(slots_per_kes_period)
             .ok_or(ConsensusError::InvalidKesSignature)?;
         let kes_period_offset = block_kes_period.saturating_sub(opcert.kes_period);
 
-        // The KES signature signs the header body. Haskell verifies against
-        // `serialize'(pvMajor, body)`, which for a canonically-encoded block is
-        // byte-identical to the on-wire header-body bytes. Prefer the verbatim
-        // wire bytes captured at decode (`raw_header_body`) — this is correct for
-        // BOTH TPraos (Shelley–Alonzo, flat array(15), two VRF certs) and Praos
-        // (Babbage+, array(10), one VRF cert) without needing an era-specific
-        // byte-exact re-encoder. Fall back to re-encoding only for headers we
-        // forge ourselves (no wire bytes), where the Praos encoder is correct.
-        let header_body_cbor = match &header.raw_header_body {
-            Some(bytes) => bytes.clone(),
-            None => dugite_serialization::encode_header_body_for_kes(header),
-        };
+        // The KES signature signs `serialize' (pvMajor ..) body`, a re-encoding of the
+        // DECODED header body (`Praos/BlockHeader.hs:117`, `TPraos/BlockHeader.hs:170-171`),
+        // never its wire bytes. The wire encoding is not covered by the signature: anyone can
+        // re-encode an honest header non-canonically (a non-minimal integer head, an
+        // indefinite record) and Haskell still accepts it, so verifying over the wire bytes
+        // would reject a header Haskell accepts. The header hash, by contrast, stays over the
+        // wire bytes (it is computed at decode).
+        let header_body_cbor = dugite_serialization::encode_header_body_for_kes(header);
 
         // Parse the KES signature and verify against the hot verification key
         let mut hot_vkey = [0u8; 32];
@@ -1625,7 +1631,7 @@ impl OuroborosPraos {
                 Ok(())
             }
             Err(e) => {
-                if self.strict_verification {
+                if strict {
                     return Err(ConsensusError::InvalidKesSignature);
                 }
                 debug!(
@@ -1844,52 +1850,11 @@ impl OuroborosPraos {
         params: &CryptoVerificationParams,
         header: &BlockHeader,
     ) -> Result<(), ConsensusError> {
-        if header.kes_signature.is_empty() {
-            return Ok(());
-        }
-
-        let opcert = &header.operational_cert;
-        if opcert.hot_vkey.len() != 32 || header.kes_signature.len() != 448 {
-            if params.strict_verification {
-                return Err(ConsensusError::InvalidKesSignature);
-            }
-            return Ok(());
-        }
-
-        // Defense-in-depth (issue #545 E8): use checked_div.
-        let block_kes_period = header
-            .slot
-            .0
-            .checked_div(params.slots_per_kes_period)
-            .ok_or(ConsensusError::InvalidKesSignature)?;
-        let kes_period_offset = block_kes_period.saturating_sub(opcert.kes_period);
-
-        let header_body_cbor = dugite_serialization::encode_header_body_for_kes(header);
-
-        let mut hot_vkey = [0u8; 32];
-        hot_vkey.copy_from_slice(&opcert.hot_vkey);
-
-        let kes_period_offset_u32 = u32::try_from(kes_period_offset).map_err(|_| {
-            ConsensusError::InvalidBlock(format!(
-                "KES period offset {} exceeds u32 range",
-                kes_period_offset
-            ))
-        })?;
-
-        match dugite_crypto::kes::kes_verify_bytes(
-            &hot_vkey,
-            kes_period_offset_u32,
-            &header.kes_signature,
-            &header_body_cbor,
-        ) {
-            Ok(()) => Ok(()),
-            Err(_) => {
-                if params.strict_verification {
-                    return Err(ConsensusError::InvalidKesSignature);
-                }
-                Ok(())
-            }
-        }
+        Self::verify_kes_signature_with(
+            params.strict_verification,
+            params.slots_per_kes_period,
+            header,
+        )
     }
 }
 
@@ -2057,8 +2022,8 @@ mod tests {
             },
             nonce_vrf_output: vec![],
             nonce_vrf_proof: vec![],
+            header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
             prev_nonce: None,
-            raw_header_body: None,
             block_number: BlockNo(1),
             slot: SlotNo(slot),
             epoch_nonce: Hash32::ZERO,
@@ -2857,6 +2822,7 @@ mod tests {
         // TPraos era (PV < 7) — the no-upper-bound path. A Praos PV (>= 7)
         // would correctly reject the 5->7 jump (see test_opcert_counter_tracking).
         header1.protocol_version.major = 6;
+        header1.header_protocol = dugite_primitives::block::HeaderProtocol::TPraos;
         header1.operational_cert.sequence_number = 5;
         let info1 = make_issuer_info(&header1);
         assert!(praos
@@ -2874,6 +2840,7 @@ mod tests {
         // Jump from 5 to 7: allowed (no upper bound in TPraos OCERT).
         let mut header2 = make_valid_header(200);
         header2.protocol_version.major = 6;
+        header2.header_protocol = dugite_primitives::block::HeaderProtocol::TPraos;
         header2.operational_cert.sequence_number = 7;
         let info2 = make_issuer_info(&header2);
         let result = praos.validate_header_full(
@@ -3014,6 +2981,7 @@ mod tests {
         // has no upper bound, so a large first-seen counter is accepted. Under a
         // Praos PV (>= 7) the same counter would be rejected as over-incremented.
         header.protocol_version.major = 2;
+        header.header_protocol = dugite_primitives::block::HeaderProtocol::TPraos;
         header.operational_cert.sequence_number = 50;
         let info = make_issuer_info(&header);
 
@@ -4561,8 +4529,8 @@ mod tests {
             kes_signature: vec![0u8; 448],
             nonce_vrf_output: vec![],
             nonce_vrf_proof: vec![],
+            header_protocol: dugite_primitives::block::HeaderProtocol::TPraos,
             prev_nonce: None,
-            raw_header_body: None,
         }
     }
 
@@ -4616,6 +4584,7 @@ mod tests {
         use dugite_primitives::block::ProtocolVersion;
         let mut header = make_tpraos_header();
         header.protocol_version = ProtocolVersion { major: 9, minor: 0 };
+        header.header_protocol = dugite_primitives::block::HeaderProtocol::Praos;
         // A real Praos/Conway header has a SINGLE VRF cert and no separate nonce
         // VRF — `nonce_vrf_proof` is empty. With it empty the header is Praos by
         // structure (`is_tpraos == false`) and the separate-nonce-VRF check is
@@ -4643,6 +4612,7 @@ mod tests {
         let mut h = make_tpraos_header();
         h.protocol_version = ProtocolVersion { major: 9, minor: 0 };
         h.nonce_vrf_proof = vec![];
+        h.header_protocol = dugite_primitives::block::HeaderProtocol::Praos;
         h.nonce_vrf_output = vec![];
         h.operational_cert.sequence_number = counter;
         assert!(!h.is_tpraos());
@@ -5458,6 +5428,7 @@ mod tests {
         let mut header = make_valid_header(100);
         // Switch to TPraos era (proto < 7)
         header.protocol_version.major = 2;
+        header.header_protocol = dugite_primitives::block::HeaderProtocol::TPraos;
         // 79 bytes — one short of the expected 80
         header.nonce_vrf_proof = vec![0u8; 79];
         header.nonce_vrf_output = vec![0u8; 64];
@@ -5473,6 +5444,7 @@ mod tests {
     fn issue_545_e2_tpraos_short_nonce_vrf_proof_non_strict_ok() {
         let mut header = make_valid_header(100);
         header.protocol_version.major = 2;
+        header.header_protocol = dugite_primitives::block::HeaderProtocol::TPraos;
         header.nonce_vrf_proof = vec![0u8; 79];
         header.nonce_vrf_output = vec![0u8; 64];
         let result = OuroborosPraos::check_header_field_sizes(&header, false);
@@ -5500,15 +5472,18 @@ mod tests {
             "Praos era (empty nonce_vrf_proof): not checked: {result:?}"
         );
 
-        // Conversely, a header that DOES carry a nonce VRF proof is treated as
-        // TPraos (by structure) and IS size-checked — a malformed length is
-        // rejected regardless of the protocol_version claimed in the header.
+        // The family recorded at decode, not a field's contents, classifies the
+        // header: a nonce VRF proof on a Praos-family header does not make it
+        // TPraos (the Praos decoder never produces one), and a TPraos-family
+        // header IS size-checked whatever protocol version it claims.
         header.nonce_vrf_proof = vec![0u8; 42];
+        assert!(!header.is_tpraos());
+        header.header_protocol = dugite_primitives::block::HeaderProtocol::TPraos;
         assert!(header.is_tpraos());
         let result = OuroborosPraos::check_header_field_sizes(&header, true);
         assert!(
             result.is_err(),
-            "header with a present (malformed) nonce_vrf_proof must be rejected: {result:?}"
+            "a TPraos header with a malformed nonce_vrf_proof must be rejected: {result:?}"
         );
     }
 
@@ -5518,6 +5493,7 @@ mod tests {
         for proof_len in [1usize, 32, 64, 79, 81, 160] {
             let mut header = make_valid_header(100);
             header.protocol_version.major = 2; // TPraos era
+            header.header_protocol = dugite_primitives::block::HeaderProtocol::TPraos;
             header.nonce_vrf_proof = vec![0u8; proof_len];
             header.nonce_vrf_output = vec![0u8; 64];
             let result = OuroborosPraos::check_header_field_sizes(&header, true);
@@ -5544,8 +5520,9 @@ mod tests {
         };
         let mut header = make_valid_header(100);
         header.protocol_version.major = 2; // TPraos
-                                           // This calls the static path with a synthetic (invalid) key, which should
-                                           // return Ok(()) in non-strict mode regardless of VRF outcome.
+        header.header_protocol = dugite_primitives::block::HeaderProtocol::TPraos;
+        // This calls the static path with a synthetic (invalid) key, which should
+        // return Ok(()) in non-strict mode regardless of VRF outcome.
         let result = OuroborosPraos::verify_header_crypto(&params, &header);
         // In non-strict mode, VRF/KES failures are not fatal.
         // The important thing is: no panic, and the function returned without error.
