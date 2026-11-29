@@ -31,11 +31,11 @@ fn lsm() -> dugite_storage::StorageConfig {
     storage
 }
 
-fn key() -> PaymentSigningKey {
+pub(super) fn key() -> PaymentSigningKey {
     PaymentSigningKey::from_bytes(&[0x44; 32]).expect("key")
 }
 
-fn out(sk: &PaymentSigningKey, coin: u64) -> TransactionOutput {
+pub(super) fn out(sk: &PaymentSigningKey, coin: u64) -> TransactionOutput {
     TransactionOutput {
         address: Address::Enterprise(EnterpriseAddress {
             network: NetworkId::Testnet,
@@ -391,6 +391,21 @@ async fn unlabelled_store_snapshot_replays_without_validation() {
         o.paired,
         "once the replay reaches the ChainDB tip the store is at the ledger tip again"
     );
+}
+
+/// A store written before labels keeps the released start rule: the newest
+/// snapshot on the selected chain, of any depth. Here it is one block deep,
+/// short of k, which under the paired rule would start from genesis (and a
+/// genesis replay cannot rebuild this harness's injected UTxO).
+#[tokio::test(flavor = "multi_thread")]
+async fn unlabelled_store_starts_from_a_shallow_snapshot() {
+    let c = crash_n_ahead(lsm(), 1, Variant::LegacyLabel).await;
+    {
+        let node = build_node(c.image.path(), c.storage.clone());
+        let start = node.ledger_state.read().await.tip.point.clone();
+        assert_ne!(start, Point::Origin, "the shallow snapshot, not genesis");
+        drop(node);
+    }
 }
 
 async fn store_paired(node: &crate::node::Node) -> bool {

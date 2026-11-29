@@ -4151,6 +4151,32 @@ mod tests {
         assert!(dugite_lsm::list_snapshots(&dir).contains(&"ledger".to_string()));
     }
 
+    /// Both legacy snapshots at one slot (two saves without a block between
+    /// them, or a fork at the same slot): the newer one, `ledger`, wins.
+    #[test]
+    fn test_legacy_store_snapshots_at_one_slot_keep_the_newer() {
+        let mut state = lsm_state();
+        let store = state.utxo.utxo_set.store_mut().unwrap();
+        store
+            .save_snapshot_labeled(
+                crate::state::LEGACY_UTXO_SNAPSHOT_PREV,
+                &crate::state::utxo_snapshot_label(&tip_at(7, 0xe1)),
+            )
+            .unwrap();
+        store
+            .save_snapshot_labeled(
+                crate::state::LEGACY_UTXO_SNAPSHOT,
+                &crate::state::utxo_snapshot_label(&tip_at(7, 0xe2)),
+            )
+            .unwrap();
+        let dir = store.path().to_path_buf();
+        crate::state::migrate_legacy_utxo_store_snapshots(&dir).unwrap();
+        assert_eq!(
+            crate::state::utxo_store_pair_tips(&dir),
+            vec![(7, Hash32::from_bytes([0xe2; 32]))]
+        );
+    }
+
     /// Restoring empties the store's address index; the restore rebuilds it.
     #[test]
     fn test_restore_rebuilds_the_address_index() {

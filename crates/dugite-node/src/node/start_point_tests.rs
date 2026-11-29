@@ -482,3 +482,145 @@ async fn with_no_complete_pair_the_node_starts_from_genesis() {
     assert_eq!(tip, Point::Origin);
     assert!(!store_holds, "the UTxO store is wiped");
 }
+
+/// A store snapshot named for a ledger file's slot but labelled with another
+/// tip (a fork at the same slot): not that file's pair, so not a start point.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_snapshot_labelled_with_another_tip_is_not_a_pair() {
+    let storage = lsm_storage();
+    let (c, a, b) = two_deep_snapshots(&storage).await;
+    let crash = c.crash().await;
+    {
+        let mut store =
+            dugite_ledger::utxo_store::UtxoStore::open(db(crash.path()).join("utxo-store"))
+                .expect("open store");
+        let name = dugite_ledger::state::utxo_store_snapshot_name(b.0);
+        let other = Point::Specific(SlotNo(b.0), Hash32::from_bytes([0x5e; 32]));
+        store
+            .save_snapshot_labeled(&name, &dugite_ledger::state::utxo_snapshot_label(&other))
+            .expect("relabel");
+    }
+    let (tip, _) = start(crash.path(), &storage).await;
+    assert_eq!(tip, point(a), "the older pair, not the mislabelled one");
+}
+
+/// A `ledger-snapshot.bin` linked to no epoch file (written by an import,
+/// `snapshot-convert` or an earlier build) is named by its tip and becomes a
+/// candidate: here it is the newest start point.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_standalone_latest_snapshot_is_a_start_point() {
+    let storage = lsm_storage();
+    let (c, _a, b) = two_deep_snapshots(&storage).await;
+    let crash = c.crash().await;
+    let files = ledger_files_at(crash.path(), b.0);
+    assert!(!files.is_empty(), "control");
+    for f in files {
+        std::fs::remove_file(f).unwrap();
+    }
+    assert!(
+        db(crash.path())
+            .join(super::start_point::LATEST_SNAPSHOT)
+            .exists(),
+        "control: the latest file still holds b"
+    );
+    let (tip, _) = start(crash.path(), &storage).await;
+    assert_eq!(tip, point(b), "the standalone latest snapshot");
+    assert!(
+        !ledger_files_at(crash.path(), b.0).is_empty(),
+        "it is named by its tip"
+    );
+}
+
+/// An in-memory snapshot started under the LSM backend carries its whole
+/// UTxO set: the store on disk is rebuilt from it, not merged into, so an
+/// entry only the store held is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_in_memory_snapshot_under_lsm_replaces_the_store() {
+    let storage = in_memory();
+    std::env::set_var("DUGITE_VOLATILE_RETAIN", "1000");
+    let mut c = Chain::new(&storage, 2).await;
+    let sk = super::utxo_pairing_tests::key();
+    let kept = dugite_primitives::transaction::TransactionInput {
+        transaction_id: Hash32::from_bytes([0x61; 32]),
+        index: 0,
+    };
+    c.h.node
+        .ledger_state
+        .write()
+        .await
+        .utxo
+        .utxo_set
+        .insert(kept.clone(), super::utxo_pairing_tests::out(&sk, 5_000_000));
+    c.grow(1, false).await;
+    let a = c.snapshot().await;
+    c.grow(2, false).await;
+    let crash = c.crash().await;
+    let junk = dugite_primitives::transaction::TransactionInput {
+        transaction_id: Hash32::from_bytes([0x62; 32]),
+        index: 0,
+    };
+    {
+        let mut store =
+            dugite_ledger::utxo_store::UtxoStore::open(db(crash.path()).join("utxo-store"))
+                .expect("open store");
+        store.insert(junk.clone(), super::utxo_pairing_tests::out(&sk, 7_000_000));
+        store.flush().expect("flush");
+    }
+    let node = build_node(crash.path(), lsm_storage());
+    let ls = node.ledger_state.read().await;
+    assert_eq!(ls.tip.point, point(a), "control: the in-memory snapshot");
+    assert!(ls.utxo.utxo_set.store().is_some(), "control: on the store");
+    assert!(ls.utxo.utxo_set.contains(&kept), "the snapshot's UTxO set");
+    assert!(
+        !ls.utxo.utxo_set.contains(&junk),
+        "the store's own entry is gone"
+    );
+}
+
+/// The replay paths' save (`save_snapshot_files`) writes the store snapshot
+/// that pairs the ledger file, labelled with its tip.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_replay_save_writes_the_paired_store_snapshot() {
+    let storage = lsm_storage();
+    let mut c = Chain::new(&storage, 2).await;
+    c.grow(1, false).await;
+    let database_path = c.h.node.database_path.clone();
+    {
+        let mut ls = c.h.node.ledger_state.write().await;
+        super::epoch::save_snapshot_files(&mut ls, &database_path).expect("save");
+    }
+    let label = dugite_ledger::state::utxo_store_snapshot_label(
+        &database_path.join("utxo-store"),
+        &dugite_ledger::state::utxo_store_snapshot_name(c.tip.0),
+    );
+    assert_eq!(
+        label,
+        Some(dugite_ledger::state::utxo_snapshot_label(&point(c.tip)))
+    );
+}
+
+/// A store written before labels, with an empty ImmutableDB (#1057): even
+/// the released any-depth rule is held to k deep there, so a shallow
+/// snapshot does not start the node.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unlabelled_store_with_an_empty_immutable_db_needs_k_deep() {
+    let storage = lsm_storage();
+    std::env::set_var("DUGITE_VOLATILE_RETAIN", "1000");
+    let mut c = Chain::new(&storage, 2).await;
+    c.grow(1, false).await;
+    let s = c.snapshot().await;
+    let crash = c.crash().await;
+    {
+        let mut store =
+            dugite_ledger::utxo_store::UtxoStore::open(db(crash.path()).join("utxo-store"))
+                .expect("open store");
+        store
+            .delete_snapshot(&dugite_ledger::state::utxo_store_snapshot_name(s.0))
+            .expect("delete");
+        store.save_snapshot("ledger").expect("legacy save");
+        assert!(!store.has_labelled_snapshot(), "control: a pre-label store");
+    }
+    assert!(!ledger_files_at(crash.path(), s.0).is_empty(), "control");
+    let (tip, _) = start(crash.path(), &storage).await;
+    assert_eq!(tip, Point::Origin, "the shallow snapshot is not used");
+}

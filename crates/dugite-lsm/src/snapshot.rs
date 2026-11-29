@@ -351,6 +351,23 @@ mod tests {
         assert!(snap_data.exists());
     }
 
+    /// A crash during a save leaves `<name>.staging` (complete or not) or a
+    /// directory without `metadata.bin`. Neither is listed, so nothing reads
+    /// a snapshot that was never finished.
+    #[test]
+    fn test_list_snapshots_skips_staging_and_incomplete_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let snaps_dir = dir.path().join("snapshots");
+        for name in ["done", "partial", "done2.staging"] {
+            fs::create_dir_all(snaps_dir.join(name)).unwrap();
+        }
+        // A staging directory that got as far as its metadata.
+        fs::write(snaps_dir.join("done2.staging").join("metadata.bin"), b"m").unwrap();
+        fs::write(snaps_dir.join("done").join("metadata.bin"), b"m").unwrap();
+        // "partial" has no metadata.bin.
+        assert_eq!(list_snapshots(&snaps_dir), vec!["done".to_string()]);
+    }
+
     #[test]
     fn test_delete_snapshot() {
         let dir = tempfile::tempdir().unwrap();

@@ -506,6 +506,10 @@ async fn c3_same_epoch_snapshot_order() {
         tip.0
     );
     assert_eq!(s, format!("Adopted slot={}", slots[2]));
+    // A target between two snapshots: the newer one is past it, so the
+    // older one is adopted.
+    let s = adopted(h.node.adopt_paired_snapshot(slots[1]).await);
+    assert_eq!(s, format!("Adopted slot={}", slots[1]));
 }
 
 /// The newest snapshot on the selected chain at or before `target`, as the
