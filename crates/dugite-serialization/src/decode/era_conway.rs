@@ -114,12 +114,8 @@ pub fn decode_dijkstra_block_minimal(inner_cbor: &[u8]) -> Result<Block, Seriali
 /// returned `BlockHeader.header_hash` is `blake2b_256(inner_cbor)` —
 /// matching the canonical Cardano block hash.
 ///
-/// Covers both Conway and Dijkstra eras; the only difference at the
-/// header layer is Dijkstra's optional 11th header_body element
-/// (`prevNonce`), which `decode_conway_header_inner` already handles.
-///
-/// `era` is `Era::Conway` or `Era::Dijkstra`: only Dijkstra accepts the optional 11th
-/// `prevNonce` header-body element.
+/// Covers both Conway and Dijkstra eras, which share the Praos header; `era` selects the
+/// decoder version (Dijkstra decodes at 12).
 pub fn decode_conway_block_header(
     inner_cbor: &[u8],
     era: Era,
@@ -346,7 +342,7 @@ fn empty_witness_set() -> TransactionWitnessSet {
 
 pub(crate) fn decode_conway_header_inner(
     r: &mut Reader<'_>,
-    era: Era,
+    _era: Era,
 ) -> Result<BlockHeader, SerializationError> {
     // header = [header_body, kes_signature]
     // Praos `HeaderRaw` is `RecD HeaderRaw` (cardano-protocol `Praos/BlockHeader.hs:229`) and
@@ -354,20 +350,21 @@ pub(crate) fn decode_conway_header_inner(
     // decoder version, and `9f <body> <sig> ff` is refused.
     r.read_ungated_recd_header("conway header", 2)?;
 
-    // Conway header_body = array(10).
-    // Dijkstra may add an optional 11th element: prevNonce (bytes(32) or null).
-    // We accept array(10) or array(11) to handle both.
-    // Haskell's Praos `HeaderBody` is `RecD HeaderBody` (`Praos/BlockHeader.hs:206`), also
-    // ungated: a definite array(10), or `9f ff` with the ten fields as siblings. Only
-    // Dijkstra carries the optional 11th `prevNonce` element.
+    // Haskell's Praos `HeaderBody` is `RecD HeaderBody` (`Praos/BlockHeader.hs:203-216`), also
+    // ungated: a definite array(10) (`decodeCount (RecD cn) n = decodeRecordNamed "RecD"
+    // (const n)`, `matchSize` to exactly ten), or `9f ff` with the ten fields as siblings.
+    //
+    // Dijkstra uses the same header: `ShelleyBlock (Praos c) DijkstraEra`
+    // (ouroboros-consensus 82ecba32 `Cardano/Block.hs:256`) with `ShelleyProtocolHeader
+    // (Praos c) = Header c` from `Cardano.Protocol.Praos.BlockHeader` (`Shelley/Protocol/
+    // Praos.hs:12,46`). No pinned era defines an eleven-element body, so a `prevNonce` 11th
+    // element is refused in every era. Accepting it would also be unsafe: the KES signature
+    // covers the ten-field re-encoding, so an 11th element would be unauthenticated and anyone
+    // could add, change or remove it on an honest header.
     let body_arr = r.read_array_header()?;
-    let (body_len, break_first) = match body_arr {
-        Some(10) => (10, false),
-        Some(11) if era == Era::Dijkstra => (11, false),
-        None => {
-            r.expect_recd_break("header_body")?;
-            (10, true)
-        }
+    match body_arr {
+        Some(10) => {}
+        None => r.expect_recd_break("header_body")?,
         _ => {
             return Err(SerializationError::CborDecode(format!(
                 "header_body: expected array(10), got {body_arr:?}"
@@ -396,24 +393,10 @@ pub(crate) fn decode_conway_header_inner(
     // 9: protocol_version = [major, minor]
     let protocol_version = read_protocol_version(r)?;
 
-    // 10 (optional, Dijkstra only): prevNonce — bytes(32) or null.
-    //
-    // `prevNonceBlockHeaderL` in `Cardano.Ledger.Dijkstra.Era` is used by the
-    // BBODY rule to validate Peras certificates. The nonce is either a
-    // 32-byte Blake2b-256 hash or CBOR null when no previous epoch nonce is
-    // available (e.g. first block of the epoch or bootstrap).
-    //
-    // We read the 11th element when present; both absent and CBOR-null map to
-    // `None` in our `prev_nonce: Option<Hash32>` field.
-    //
-    // The `9f ff` form is the pinned Praos `HeaderBody` (ten fields, no `prevNonce`): it never
-    // takes the non-pinned 11th element, whatever follows the ten fields.
-    let has_prev_nonce = !break_first && body_len == 11;
-    let prev_nonce: Option<Hash32> = if has_prev_nonce {
-        read_optional_hash32_nullable(r)?
-    } else {
-        None
-    };
+    // The header body carries no `prevNonce`: `prevNonceBlockHeaderL`
+    // (`Cardano.Ledger.Dijkstra.Era`, `Era.hs:74-75`) is a lens a header type may provide, not a
+    // field of the pinned Praos `HeaderBody`.
+    let prev_nonce: Option<Hash32> = None;
 
     // The KES signature covers `serialize' (pvMajor ..) headerBody` (`SignableRepresentation
     // (HeaderBody c)`, `Praos/BlockHeader.hs:117`): Haskell re-encodes the decoded body, so
@@ -450,22 +433,6 @@ pub(crate) fn decode_conway_header_inner(
         nonce_vrf_proof: Vec::new(), // Praos has no separate nonce proof
         prev_nonce,
     })
-}
-
-/// Read an optional 32-byte hash that may be `null` on the wire.
-///
-/// Returns `None` when the CBOR value is `null`, `Some(hash)` when it is a
-/// 32-byte byte string.  Used for Dijkstra `prevNonce` (field 10 of the
-/// `header_body` array).
-fn read_optional_hash32_nullable(r: &mut Reader<'_>) -> Result<Option<Hash32>, SerializationError> {
-    use minicbor::data::Type;
-    let ty = r.peek_major()?;
-    if ty == Type::Null {
-        r.read_null()?;
-        Ok(None)
-    } else {
-        Ok(Some(read_header_hash32(r)?))
-    }
 }
 
 pub(crate) fn read_operational_cert(

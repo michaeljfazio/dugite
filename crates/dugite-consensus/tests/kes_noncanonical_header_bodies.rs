@@ -336,7 +336,7 @@ impl Fixture {
         }
     }
 
-    /// Paths of every byte string (the prev hash is null for no fixture).
+    /// Paths of every byte string (a `null` prev hash has none).
     fn bytes_paths(&self) -> Vec<Vec<usize>> {
         let mut out = Vec::new();
         walk_bytes(&self.header, &mut Vec::new(), &mut out);
@@ -537,6 +537,28 @@ fn every_noncanonical_form_at_once_verifies() {
     }
 }
 
+/// Every non-canonical form at once, with the header and header-body records kept DEFINITE
+/// (at a non-minimal head): the body's wire bytes are never its canonical encoding, so a
+/// check over the wire bytes fails every case.
+#[test]
+fn every_noncanonical_form_inside_a_definite_body_verifies() {
+    for fx in all() {
+        let plan: Plan = fx
+            .everything()
+            .into_iter()
+            .map(|(p, f)| {
+                if p.len() <= 1 {
+                    (p, Form::Wide(9))
+                } else {
+                    (p, f)
+                }
+            })
+            .collect();
+        let h = fx.rewrite(&fx.header, &plan);
+        check(&fx, &h).unwrap_or_else(|e| panic!("{}: {e}", fx.name));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // tampering is still caught
 // ---------------------------------------------------------------------------
@@ -706,5 +728,75 @@ fn indefinite_byte_strings_decode_from_version_12() {
         // and the same bytes as Conway (HFC index 6) do not decode
         wrapped[1] = 0x06;
         assert!(decode_wire_wrapped_block_header(&wrapped).is_err());
+    }
+}
+
+fn wrap(hfc: u8, header: &[u8]) -> Vec<u8> {
+    let mut w = vec![0x82, hfc, 0xd8, 0x18, 0x5a];
+    w.extend((header.len() as u32).to_be_bytes());
+    w.extend_from_slice(header);
+    w
+}
+
+/// The pinned Praos `HeaderBody` has exactly ten fields in every era, Dijkstra included
+/// (`ShelleyBlock (Praos c) DijkstraEra`, ouroboros-consensus 82ecba32 `Cardano/Block.hs:256`;
+/// `RecD HeaderBody`, `Praos/BlockHeader.hs:203-216`). An 11th element (a `prevNonce`, null
+/// or a hash) appended to an honest header would sit outside the ten-field KES message, so it
+/// must be refused at decode, under the Conway and the Dijkstra tag alike.
+#[test]
+fn an_eleventh_header_body_element_is_refused() {
+    for fx in all().into_iter().filter(|f| !f.tpraos) {
+        for extra in [Item::Null, Item::Bytes(vec![0x42; 32])] {
+            let mut t = fx.header.clone();
+            let Item::Array(fields) = get_mut(&mut t, &[0]) else {
+                unreachable!()
+            };
+            fields.push(extra.clone());
+            for plan in [Vec::new(), vec![(vec![0], Form::Wide(2))]] {
+                let h = fx.rewrite(&t, &plan);
+                decode_err(&fx, &h, &format!("an 11th element {extra:?}"));
+                for hfc in [6u8, 7] {
+                    assert!(
+                        decode_wire_wrapped_block_header(&wrap(hfc, &h)).is_err(),
+                        "{}: hfc {hfc}: an 11th element {extra:?}",
+                        fx.name
+                    );
+                }
+            }
+            // and the honest ten-field header still decodes under both tags
+            for hfc in [6u8, 7] {
+                let d = decode_wire_wrapped_block_header(&wrap(hfc, fx.header_bytes())).unwrap();
+                consensus().verify_kes_signature(&d).unwrap();
+            }
+        }
+    }
+}
+
+/// The decode → re-encode round trip is injective over every accepted shape: `PrevHash`
+/// distinguishes `null` (genesis) from a block hash, so a 32-zero-byte block hash, which
+/// dugite's `Hash32::ZERO` sentinel would collapse into `null`, is refused; and a genesis
+/// `null` substituted for a real predecessor decodes but fails KES.
+#[test]
+fn prev_hash_null_and_zero_bytes_are_not_confused() {
+    for fx in all() {
+        let mut zero = fx.header.clone();
+        *get_mut(&mut zero, &[0, 2]) = Item::Bytes(vec![0; 32]);
+        decode_err(
+            &fx,
+            &fx.rewrite(&zero, &Vec::new()),
+            "an all-zero prev hash",
+        );
+
+        if *get(&fx.header, &[0, 2]) == Item::Null {
+            continue; // the fixture already follows genesis
+        }
+        let mut null = fx.header.clone();
+        *get_mut(&mut null, &[0, 2]) = Item::Null;
+        let r = check(&fx, &fx.rewrite(&null, &Vec::new()));
+        assert!(
+            matches!(&r, Err(e) if e.starts_with("kes")),
+            "{}: null prev hash: {r:?}",
+            fx.name
+        );
     }
 }

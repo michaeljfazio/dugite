@@ -59,12 +59,26 @@ pub(crate) fn read_header_hash32(r: &mut Reader<'_>) -> Result<Hash32, Serializa
 
 /// `PrevHash` (`TPraos/BlockHeader.hs:132-138`): `null` is the genesis hash (dugite's
 /// `Hash32::ZERO` sentinel), anything else a block hash.
+///
+/// A block hash of 32 zero bytes is refused. It would decode to the same sentinel as `null`
+/// and re-encode as `null`, so the KES message would no longer be the one Haskell checks
+/// (`BlockHash 0x00..00` re-encodes as bytes). Haskell decodes it, but such a header links to
+/// no block (no header hashes to zero, and the genesis predecessor is `GenesisHash`), so it is
+/// rejected there as well.
 pub(crate) fn read_prev_hash(r: &mut Reader<'_>) -> Result<Hash32, SerializationError> {
     if r.peek_major()? == Type::Null {
         r.read_null()?;
         Ok(Hash32::ZERO)
     } else {
-        read_header_hash32(r)
+        let h = read_header_hash32(r)?;
+        if h == Hash32::ZERO {
+            return Err(SerializationError::CborDecode(
+                "header prev_hash: an all-zero block hash is indistinguishable from the \
+                 genesis (null) predecessor"
+                    .into(),
+            ));
+        }
+        Ok(h)
     }
 }
 
