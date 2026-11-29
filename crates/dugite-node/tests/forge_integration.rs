@@ -311,8 +311,8 @@ fn test_kes_signature_verifies() {
         kes_sig.len()
     );
 
-    // Re-encode the header body (this is what was signed).
-    let header_body = dugite_serialization::encode_block_header_body(&block.header);
+    // Re-encode the header body exactly as the verifier does (this is what was signed).
+    let header_body = dugite_serialization::encode_header_body_for_kes(&block.header);
 
     // Extract the KES public key — must be exactly 32 bytes.
     assert_eq!(creds.kes_vkey.len(), 32, "KES public key must be 32 bytes");
@@ -386,7 +386,6 @@ fn test_opcert_counter_tracking() {
         nonce_vrf_output: vec![],
         nonce_vrf_proof: vec![],
         prev_nonce: None,
-        raw_header_body: None,
         block_number: BlockNo(1),
         // slot must be ≤ current_slot to avoid FutureBlock error.
         slot: SlotNo(1_000),
