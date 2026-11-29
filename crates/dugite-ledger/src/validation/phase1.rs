@@ -2045,6 +2045,37 @@ pub(super) fn run_phase1_rules(
                 }
             }
         }
+
+        // The SCRIPT half of the Voting and Proposing purposes (#1288).
+        // Haskell's `babbageMissingScripts` (`Babbage/Rules/Utxow.hs:200-208`,
+        // reused by Conway) is `missing = (neededScriptHashes \ refScripts) \
+        // witnessScripts` over EVERY needed script, and Conway's
+        // `getConwayScriptsNeeded` (`Conway/UTxO.hs:62-98`, cardano-ledger
+        // f649f9751074d2ab3de033fc3912f29c9862c1f5) adds `votingScriptsNeeded`
+        // (a script-credential DRep or committee HOT voter; stake-pool voters
+        // are never scripts) and `proposingScriptsNeeded` (the guardrail hash of
+        // a `ParameterChange` / `TreasuryWithdrawals`). Inputs, withdrawals and
+        // certificates were covered above; these two were not, so an unprovided
+        // guardrail or script voter was accepted. All of them surface as the one
+        // `MissingScriptWitnessesUTXOW` predicate on the wire.
+        for voter in body.voting_procedures.keys() {
+            if let dugite_primitives::transaction::Voter::ConstitutionalCommittee(
+                Credential::Script(h),
+            )
+            | dugite_primitives::transaction::Voter::DRep(Credential::Script(h)) = voter
+            {
+                if !available_script_hashes.contains(h) {
+                    errors.push(ValidationError::MissingScriptWitness(h.to_hex()));
+                }
+            }
+        }
+        for proposal in &body.proposal_procedures {
+            if let Some(h) = super::collateral::govaction_policy_hash(&proposal.gov_action) {
+                if !available_script_hashes.contains(h) {
+                    errors.push(ValidationError::MissingScriptWitness(h.to_hex()));
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------------
