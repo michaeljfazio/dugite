@@ -345,12 +345,13 @@ pub fn forge_block(
         kes_signature: vec![], // Set after signing below
         nonce_vrf_output,
         nonce_vrf_proof: vec![], // Praos blocks have single VRF, no separate nonce proof
+        header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
         prev_nonce: None,
-        raw_header_body: None,
     };
 
-    // Encode the header body for KES signing
-    let header_body_cbor = dugite_serialization::encode_block_header_body(&header);
+    // Encode the header body for KES signing: the same function the verifier re-encodes with
+    // (`serialize' (pvMajor ..) headerBody`), so signer and verifier cannot drift apart.
+    let header_body_cbor = dugite_serialization::encode_header_body_for_kes(&header);
 
     // KES signing: evolve key to the correct period and sign the header body
     let current_slot_kes_period = slot.0 / config.slots_per_kes_period;

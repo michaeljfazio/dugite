@@ -80,6 +80,11 @@
 //! skipped entirely (empty `TransactionWitnessSet`). Auxiliary data is always parsed.
 
 use crate::decode::era_conway::{read_cost_models, read_ex_unit_prices, read_ex_units};
+use crate::decode::header_fields::{
+    read_fixed_bytes, read_header_hash32, read_prev_hash, read_protocol_major, read_vrf_cert,
+    read_word32, ISSUER_VKEY_SIZE, KES_SIGNATURE_SIZE, KES_VKEY_SIZE, OCERT_SIGMA_SIZE,
+    VRF_VKEY_SIZE,
+};
 use crate::decode::helpers::{read_hash28, read_hash32, read_lovelace};
 use crate::decode::raw::KeepRaw;
 use crate::decode::reader::Reader;
@@ -336,59 +341,46 @@ pub(crate) fn decode_shelley_header_inner(
     // (`TPraos/BlockHeader.hs:240`), definite or indefinite.
     let hdr_indef = r.read_record_header("shelley header", 2)?;
 
-    // header_body = array(15) — capture its raw bytes; this is exactly the
-    // message the KES signature signs (Haskell `serialize'(pvMajor, BHBody)`,
-    // byte-identical to the on-wire body for canonically-encoded blocks).
     // `decodeRecordNamed "BHBody" bhBodySize` (`TPraos/BlockHeader.hs:194`): fifteen inline
-    // fields, so the indefinite form is `9f <15 fields> ff`.
-    let body_start = r.position();
+    // fields, so the indefinite form is `9f <15 fields> ff`. The field readers accept exactly
+    // what the Haskell field decoders accept (see `header_fields`): the KES signature is
+    // verified over the re-encoding of these decoded fields, never over the wire bytes.
     let body_indef = r.read_record_header("shelley header_body", 15)?;
 
-    // 0: block_number
+    // 0: block_number (`BlockNo`, decodeWord64)
     let block_number = r.read_uint()?;
-    // 1: slot
+    // 1: slot (`SlotNo`, decodeWord64)
     let slot = r.read_uint()?;
     // 2: prev_hash (32-byte bytestring or null)
-    let prev_hash = read_optional_hash32(r)?;
-    // 3: issuer_vkey (32 bytes)
-    let issuer_vkey = r.read_bytes_owned()?;
-    // 4: vrf_vkey (32 bytes)
-    let vrf_vkey = r.read_bytes_owned()?;
-    // 5: nonce_vrf_cert = [output_bytes(64), proof_bytes(80)]
+    let prev_hash = read_prev_hash(r)?;
+    // 3: issuer_vkey (`VKey BlockIssuer`, decodeFixedSized)
+    let issuer_vkey = read_fixed_bytes(r, ISSUER_VKEY_SIZE, "issuer vkey")?;
+    // 4: vrf_vkey (`VerKeyVRF`, decodeFixedSized)
+    let vrf_vkey = read_fixed_bytes(r, VRF_VKEY_SIZE, "vrf vkey")?;
+    // 5: nonce_vrf_cert = [output (any length), proof (80, decodeFixedSized)]
     let (nonce_output, nonce_proof) = read_vrf_cert(r)?;
-    // 6: leader_vrf_cert = [output_bytes(64), proof_bytes(80)]
+    // 6: leader_vrf_cert = [output (any length), proof (80, decodeFixedSized)]
     let (leader_output, leader_proof) = read_vrf_cert(r)?;
-    // 7: block_body_size
-    let body_size = r.read_uint()?;
+    // 7: block_body_size (`Word32`)
+    let body_size = read_word32(r, "body size")?;
     // 8: block_body_hash (32 bytes)
-    let body_hash = read_hash32(r)?;
-    // 9: op_cert_hot_vkey (32 bytes)
-    let op_hot_vkey = r.read_bytes_owned()?;
-    // 10: op_cert_sequence_number
+    let body_hash = read_header_hash32(r)?;
+    // 9: op_cert_hot_vkey (`VerKeyKES`, decodeFixedSized)
+    let op_hot_vkey = read_fixed_bytes(r, KES_VKEY_SIZE, "opcert hot vkey")?;
+    // 10: op_cert_sequence_number (`Word64`)
     let op_seq_number = r.read_uint()?;
-    // 11: op_cert_kes_period
+    // 11: op_cert_kes_period (`KESPeriod`, decodeWord)
     let op_kes_period = r.read_uint()?;
-    // 12: op_cert_sigma (64 bytes)
-    let op_sigma = r.read_bytes_owned()?;
-    // 13: protocol_major
-    let protocol_major = r.read_uint()?;
-    // 14: protocol_minor
-    let protocol_minor = r.read_uint()?;
+    // 12: op_cert_sigma (`SignedDSIGN`, decodeFixedSized)
+    let op_sigma = read_fixed_bytes(r, OCERT_SIGMA_SIZE, "opcert sigma")?;
+    // 13: protocol_major (`Version`)
+    let protocol_major = read_protocol_major(r)?;
+    // 14: protocol_minor (`Word32`)
+    let protocol_minor = read_word32(r, "protocol minor")?;
     r.close_record(body_indef)?;
 
-    // The header body spans from `body_start` to here (before the KES signature). The KES
-    // signature covers `serialize' (pvMajor ..) bhBody` (`TPraos/BlockHeader.hs:171`):
-    // Haskell re-encodes the decoded body, so the wire bytes are the signed message only for
-    // the canonical (definite) form. An indefinite body carries none and verification
-    // re-encodes.
-    let raw_header_body = if body_indef {
-        None
-    } else {
-        Some(r.slice_from(body_start).to_vec())
-    };
-
-    // KES signature (second element of outer array)
-    let kes_signature = r.read_bytes_owned()?;
+    // KES signature (`SignedKES`, decodeFixedSized; second element of the outer array)
+    let kes_signature = read_fixed_bytes(r, KES_SIGNATURE_SIZE, "kes signature")?;
     r.close_record(hdr_indef)?;
 
     // header_hash will be filled in by the caller after computing blake2b_256(raw)
@@ -419,33 +411,11 @@ pub(crate) fn decode_shelley_header_inner(
         kes_signature,
         nonce_vrf_output: nonce_output,
         nonce_vrf_proof: nonce_proof,
+        // The decoder family, not any field's contents, picks the KES message and the
+        // consensus protocol (`BlockHeader::header_protocol`).
+        header_protocol: dugite_primitives::block::HeaderProtocol::TPraos,
         prev_nonce: None,
-        raw_header_body,
     })
-}
-
-/// Read an optional 32-byte hash (null or bytes).
-fn read_optional_hash32(r: &mut Reader<'_>) -> Result<Hash32, SerializationError> {
-    let ty = r.peek_major()?;
-    if ty == Type::Null {
-        r.read_null()?;
-        Ok(Hash32::ZERO)
-    } else {
-        read_hash32(r)
-    }
-}
-
-/// Read a VRF certificate: `[output_bytes, proof_bytes]`.
-fn read_vrf_cert(r: &mut Reader<'_>) -> Result<(Vec<u8>, Vec<u8>), SerializationError> {
-    let arr_len = r.read_array_header()?;
-    if !matches!(arr_len, Some(2)) {
-        return Err(SerializationError::CborDecode(format!(
-            "vrf_cert: expected array(2), got {arr_len:?}"
-        )));
-    }
-    let output = r.read_bytes_owned()?;
-    let proof = r.read_bytes_owned()?;
-    Ok((output, proof))
 }
 
 // ============================================================================

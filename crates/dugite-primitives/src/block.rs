@@ -82,6 +82,26 @@ impl Ord for Point {
     }
 }
 
+/// The header decoder family a [`BlockHeader`] was decoded with, fixed by the block's era (its
+/// HFC era index), never by the header's contents.
+///
+/// Haskell decodes a Shelley-to-Alonzo header as the TPraos `BHeader` (15-field `BHBody`) and a
+/// Babbage-onward header as the Praos `Header` (10-field `HeaderBody`); the era picks the type,
+/// so a header's field values cannot move it from one family to the other. dugite records the
+/// family here at decode for the same reason: the KES message
+/// (`dugite_serialization::encode_header_body_for_kes`) and the consensus protocol
+/// ([`BlockHeader::is_tpraos`]) follow it, so no wire-controlled field picks either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum HeaderProtocol {
+    /// A Byron (OBFT) header: no VRF and no KES signature.
+    Byron,
+    /// A TPraos header (Shelley, Allegra, Mary, Alonzo): leader and nonce VRF certificates.
+    TPraos,
+    /// A Praos header (Babbage onward): a single VRF certificate.
+    #[default]
+    Praos,
+}
+
 /// Block header (Shelley+ era)
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockHeader {
@@ -144,50 +164,38 @@ pub struct BlockHeader {
     #[serde(default)]
     pub prev_nonce: Option<Hash32>,
 
-    /// Raw CBOR bytes of the header body (the first element of the wire
-    /// `[header_body, kes_signature]` array), captured verbatim during decode.
-    ///
-    /// This is the EXACT message the KES signature signs: Haskell verifies KES
-    /// over `serialize'(pvMajor, body)`, and for a canonically-encoded mainnet
-    /// block the on-wire header-body bytes ARE that serialization (a relay
-    /// cannot alter them without breaking the header hash). Using the wire bytes
-    /// avoids a byte-exact re-encoder for every era — critical because the
-    /// TPraos (Shelley–Alonzo) body is a flat `array(15)` with two VRF certs and
-    /// an inlined opcert/protver, whereas the Praos (Babbage+) body is an
-    /// `array(10)` with one VRF cert and a nested opcert.
-    ///
-    /// `None` for Byron (no Praos KES) and for headers dugite forges itself
-    /// (the forge path encodes + signs its own body); in those cases
-    /// `verify_kes_signature` falls back to `encode_block_header_body`.
+    /// The decoder family this header was decoded with; see [`HeaderProtocol`].
     #[serde(default)]
-    pub raw_header_body: Option<Vec<u8>>,
+    pub header_protocol: HeaderProtocol,
 }
 
 impl BlockHeader {
     /// Whether this header uses the **TPraos** consensus protocol (Shelley
     /// through Alonzo) as opposed to **Praos** (Babbage onward).
     ///
-    /// The consensus protocol is a function of the block's ERA / header
-    /// STRUCTURE, **not** its `protocol_version`. A TPraos header carries two
-    /// VRF certificates (a leader VRF and a separate nonce VRF); a Praos header
-    /// carries a single VRF certificate and derives the nonce by hashing its
-    /// output, leaving `nonce_vrf_proof` empty. So the presence of a separate
-    /// nonce-VRF proof is the authoritative discriminator.
+    /// The consensus protocol is a function of the block's ERA, recorded at
+    /// decode in [`BlockHeader::header_protocol`], **not** of its
+    /// `protocol_version` or of any field's contents. Haskell picks the header
+    /// type (TPraos `BHeader` or Praos `Header`) from the era, so dugite does
+    /// too.
     ///
     /// This matters at the Vasil hard-fork transition: on a from-genesis sync
     /// the `protocol_version` bumps to 7 *mid-epoch* while blocks are still
-    /// structurally TPraos/Alonzo (15-field header, separate nonce VRF). Gating
+    /// Alonzo-era TPraos headers (15-field body, separate nonce VRF). Gating
     /// VRF-seed construction / leader checks on `protocol_version >= 7` would
     /// mis-verify those transition blocks (a Praos seed applied to a TPraos
-    /// header) and wedge the node. Gate on this instead.
+    /// header) and wedge the node.
     ///
-    /// A header is TPraos iff its protocol version is pre-Babbage (`< 7`) OR it
-    /// carries a separate nonce-VRF certificate. The second clause is what
-    /// catches the Vasil transition block (PV7 but still a TPraos structure);
-    /// the first keeps the classification correct for any pre-Babbage block
-    /// regardless of how the nonce field is populated.
+    /// It also must not follow a field length: a wire-controlled empty nonce
+    /// VRF proof once made a 15-field TPraos header classify as Praos. The
+    /// decoders now refuse a nonce proof that is not 80 bytes, and this no
+    /// longer reads it.
+    ///
+    /// Byron headers answer `true`, unchanged from before the family was
+    /// recorded (the Byron decoders set protocol major 1, which the old
+    /// `major < 7` clause classified as TPraos).
     pub fn is_tpraos(&self) -> bool {
-        self.protocol_version.major < 7 || !self.nonce_vrf_proof.is_empty()
+        self.header_protocol != HeaderProtocol::Praos
     }
 }
 
@@ -610,8 +618,8 @@ mod tests {
             kes_signature: vec![],
             nonce_vrf_output: vec![],
             nonce_vrf_proof: vec![],
+            header_protocol: HeaderProtocol::Praos,
             prev_nonce: None,
-            raw_header_body: None,
         }
     }
 

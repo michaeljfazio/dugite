@@ -110,7 +110,11 @@ fuzz_target!(|data: &[u8]| {
         },
         kes_signature: vec![0u8; kes_sig_len],
         prev_nonce: None,
-        raw_header_body: None,
+        header_protocol: if proto_major < 7 {
+            dugite_primitives::block::HeaderProtocol::TPraos
+        } else {
+            dugite_primitives::block::HeaderProtocol::Praos
+        },
     };
 
     // The structural pre-flight must never panic.
