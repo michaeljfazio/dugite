@@ -358,7 +358,7 @@ async fn c1_dead_fork_snapshot_lsm_with_older() {
 /// C2: a clean stop at T2 (snapshot at the tip), restart, then a fork off T1.
 async fn c2(storage: dugite_storage::StorageConfig, second_restart: bool) {
     let Chain {
-        mut h,
+        h,
         block_no,
         b1,
         t2,
@@ -428,7 +428,7 @@ async fn c2_clean_restart_only_snapshot_halts_in_memory_then_starts_from_genesis
 /// dropped rather than applied, and the restart starts from genesis.
 async fn c2_single_snapshot_halts(storage: dugite_storage::StorageConfig, second_restart: bool) {
     let Chain {
-        mut h,
+        h,
         block_no,
         b1,
         t2,

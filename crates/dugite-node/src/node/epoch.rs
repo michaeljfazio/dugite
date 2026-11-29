@@ -1164,7 +1164,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         {
-            let mut store = dugite_ledger::UtxoStore::open(&dir.join("utxo-store")).unwrap();
+            let mut store = dugite_ledger::UtxoStore::open(dir.join("utxo-store")).unwrap();
             let tip = |slot| {
                 dugite_primitives::block::Point::Specific(
                     dugite_primitives::time::SlotNo(slot),
