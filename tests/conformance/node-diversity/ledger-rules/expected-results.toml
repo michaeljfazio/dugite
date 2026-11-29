@@ -249,13 +249,6 @@ class = "ledger-rules: ExUnitsExceeded degrades to the generic ConwayMempoolFail
 issue = 1143
 
 [[entry]]
-id = "00295"
-expected = "MissingVerificationKeyWitnessesUTXOW"
-observed = "pass"
-class = "ledger-rules: a Byron redemption-address collateral input needs no vkey witness"
-issue = 1157
-
-[[entry]]
 id = "00302"
 expected = "ValueNotConservedUTxO"
 observed = "unmapped:ConwayMempoolFailure (generic fallback, text: \"transaction validation failed\"; ledger: MultiAssetNotConserved)"
