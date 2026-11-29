@@ -1456,8 +1456,8 @@ mod tests {
             kes_signature: vec![],
             nonce_vrf_output,
             nonce_vrf_proof: vec![],
+            header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
             prev_nonce: None,
-            raw_header_body: None,
         }
     }
 

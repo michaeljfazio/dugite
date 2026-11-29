@@ -82,6 +82,7 @@ fuzz_target!(|data: &[u8]| {
         },
         nonce_vrf_output: vec![],
         nonce_vrf_proof: vec![],
+        header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
         block_number: BlockNo(1),
         slot: SlotNo(100),
         epoch_nonce: Hash32::ZERO,
@@ -96,7 +97,6 @@ fuzz_target!(|data: &[u8]| {
         protocol_version: ProtocolVersion { major: 9, minor: 0 },
         kes_signature: vec![0u8; 448],
         prev_nonce: None,
-        raw_header_body: None,
     };
 
     let result = validate_block_body_hash(&header, body_bytes);

@@ -861,8 +861,8 @@ pub fn decode_byron_main_block(
         kes_signature: Vec::new(),
         nonce_vrf_output: Vec::new(),
         nonce_vrf_proof: Vec::new(),
+        header_protocol: dugite_primitives::block::HeaderProtocol::Byron,
         prev_nonce: None,
-        raw_header_body: None, // Byron (BFT) — no Praos KES
     };
 
     let byron_aux = ByronBlockAux {
@@ -1008,8 +1008,8 @@ pub fn decode_byron_ebb_block(
         kes_signature: Vec::new(),
         nonce_vrf_output: Vec::new(),
         nonce_vrf_proof: Vec::new(),
+        header_protocol: dugite_primitives::block::HeaderProtocol::Byron,
         prev_nonce: None,
-        raw_header_body: None, // Byron (BFT) — no Praos KES
     };
 
     Ok(Block {

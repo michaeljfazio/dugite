@@ -163,8 +163,14 @@ fn run(rule: &str, known_over_acceptance: &[&str], decode: &dyn Fn(&[u8]) -> Res
 }
 
 /// Block samples Haskell rejects that `decode_block` still accepts (block-segment consistency).
+///
+/// `invalid-zap-1/00061-de40d7fcb83a7099` left this list, and `00438-0cff8e86c00c0724` and
+/// `00479-63e09d3ea2c6f651` left `BLOCK_MINIMAL_ONLY`, when the header fields started to go
+/// through cardano-ledger's `decodeBytes`. Each of those headers carries an indefinite byte
+/// string, and `decodeBytes` refuses one below decoder version 12 (`Decoder.hs:355-372` at
+/// cardano-ledger-binary 1.9.0.0). A Conway header decodes at version 9, so Haskell refuses
+/// those bytes there and dugite now does as well.
 const BLOCK_OVER_ACCEPTED: &[&str] = &[
-    "invalid-zap-1/00061-de40d7fcb83a7099.input.cbor",
     "manual-invalid/auxiliary-data-key-past-transaction-index.input.cbor",
     "manual-invalid/auxiliary-data-key-twice.input.cbor",
     "manual-invalid/invalid-transactions-repeated.input.cbor",
@@ -177,10 +183,7 @@ const BLOCK_OVER_ACCEPTED: &[&str] = &[
 /// set holds a `RecD` record (`ExUnits`), whose `9f ff` form a structural skip measures wrongly,
 /// so minimal mode reads it with the typed redeemer decoder. That is why
 /// `invalid-zap-0/00035-80e995ebe3d97a54` (a redeemer defect) left this list.
-const BLOCK_MINIMAL_ONLY: &[&str] = &[
-    "invalid-zap-1/00438-0cff8e86c00c0724.input.cbor",
-    "invalid-zap-1/00479-63e09d3ea2c6f651.input.cbor",
-];
+const BLOCK_MINIMAL_ONLY: &[&str] = &[];
 
 fn minimal_over_accepted() -> Vec<&'static str> {
     BLOCK_OVER_ACCEPTED
