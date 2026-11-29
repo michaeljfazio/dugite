@@ -152,6 +152,88 @@ pub(crate) fn dedup_redeemers_last_wins(
     out
 }
 
+/// The decoder version from which a witness `Set` rejects a duplicate element
+/// (`eraProtVerLow @DijkstraEra`).
+const NO_DUPLICATE_WITNESSES_VERSION: u8 = 12;
+
+/// Reduce the vkey and bootstrap witnesses of one witness set to the `Set`
+/// Haskell holds, exactly as the era's decoder does.
+///
+/// cardano-ledger f649f9751074d2ab3de033fc3912f29c9862c1f5, `eras/alonzo/impl/
+/// src/Cardano/Ledger/Alonzo/TxWits.hs` (`addrWitsSetDecoder`, L613-632) and
+/// `eras/shelley/impl/src/Cardano/Ledger/Shelley/TxWits.hs` L237/L249:
+///
+/// * decoder version below 12 (Shelley through Conway; the version is the
+///   era's `eraProtVerLow`, never the live protocol version): `Set.fromList`.
+///   `Data.Set.insert` REPLACES an equal element, so of several equal
+///   witnesses the LAST one survives.
+/// * decoder version 12 (Dijkstra): `decodeNonEmptySetLikeEnforceNoDuplicates`,
+///   so an element equal to an earlier one is a decode failure.
+///
+/// What is "equal" is the element's `Ord`:
+///
+/// * `WitVKey` (`Keys/WitVKey.hs` L58-68) compares the key hash, then the hash
+///   of the signature: equal only for the same key AND the same signature, in
+///   which case the two are byte-identical. The same key with two different
+///   signatures is TWO elements, and both are verified.
+/// * `BootstrapWitness` (`Keys/Bootstrap.hs` L108-109) compares
+///   `bootstrapWitKeyHash` alone, so two bootstrap witnesses of one key are
+///   equal whatever their signatures, and which one survives decides whether
+///   the transaction validates.
+///
+/// The survivor takes the position the first of its group held, as
+/// [`dedup_redeemers_last_wins`] does. A bootstrap witness whose key or
+/// signature has the wrong size is not a Haskell set element at all (it fails
+/// the decode there; dugite's validation rejects it), so it is never merged
+/// into another entry.
+pub(crate) fn collapse_address_witnesses(
+    era: dugite_primitives::era::Era,
+    vkey_witnesses: &mut Vec<dugite_primitives::transaction::VKeyWitness>,
+    bootstrap_witnesses: &mut Vec<dugite_primitives::transaction::BootstrapWitness>,
+) -> Result<(), SerializationError> {
+    use std::collections::{HashMap, HashSet};
+    let rejects_duplicates =
+        crate::decode::reader::decoder_version_for_era(era) >= NO_DUPLICATE_WITNESSES_VERSION;
+
+    let mut seen: HashSet<(Vec<u8>, Vec<u8>)> = HashSet::with_capacity(vkey_witnesses.len());
+    let mut kept = Vec::with_capacity(vkey_witnesses.len());
+    for w in std::mem::take(vkey_witnesses) {
+        if seen.insert((w.vkey.clone(), w.signature.clone())) {
+            kept.push(w);
+        } else if rejects_duplicates {
+            return Err(SerializationError::CborDecode(
+                "witness set: duplicate vkey witness".to_string(),
+            ));
+        }
+    }
+    *vkey_witnesses = kept;
+
+    let mut position: HashMap<Hash28, usize> = HashMap::with_capacity(bootstrap_witnesses.len());
+    let mut kept: Vec<dugite_primitives::transaction::BootstrapWitness> =
+        Vec::with_capacity(bootstrap_witnesses.len());
+    for bw in std::mem::take(bootstrap_witnesses) {
+        if bw.vkey.len() != 32 || bw.signature.len() != 64 {
+            kept.push(bw);
+            continue;
+        }
+        let key = bw.key_hash();
+        match position.get(&key) {
+            Some(_) if rejects_duplicates => {
+                return Err(SerializationError::CborDecode(
+                    "witness set: duplicate bootstrap witness".to_string(),
+                ));
+            }
+            Some(&i) => kept[i] = bw,
+            None => {
+                position.insert(key, kept.len());
+                kept.push(bw);
+            }
+        }
+    }
+    *bootstrap_witnesses = kept;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Transaction metadata (auxiliary data)
 // ---------------------------------------------------------------------------
