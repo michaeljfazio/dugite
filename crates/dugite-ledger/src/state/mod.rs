@@ -15,8 +15,10 @@ mod rewards;
 mod rupd_work_measurement;
 mod snapshot;
 pub use snapshot::{
-    parse_utxo_snapshot_label, utxo_snapshot_label, utxo_store_pair_tips, UtxoStoreRestore,
-    UTXO_SNAPSHOT, UTXO_SNAPSHOT_PREV,
+    migrate_legacy_utxo_store_snapshots, parse_utxo_snapshot_label, parse_utxo_store_snapshot_name,
+    utxo_snapshot_label, utxo_store_has_labelled_snapshot, utxo_store_pair_tips,
+    utxo_store_snapshot_label, utxo_store_snapshot_name, utxo_store_snapshot_tip, UtxoStoreRestore,
+    LEGACY_UTXO_SNAPSHOT, LEGACY_UTXO_SNAPSHOT_PREV, UTXO_SNAPSHOT_STAGING_SUFFIX,
 };
 pub mod snapshot_format;
 pub mod substates;

@@ -409,6 +409,11 @@ impl LsmTree {
         Ok(())
     }
 
+    /// The names of this tree's complete snapshots, sorted.
+    pub fn list_snapshots(&self) -> Vec<String> {
+        snapshot::list_snapshots(&snapshot::snapshot_dir(&self.db_path))
+    }
+
     /// The label a named snapshot was saved with.
     pub fn snapshot_label(&self, name: &str) -> Result<String> {
         let snapshots_dir = snapshot::snapshot_dir(&self.db_path);

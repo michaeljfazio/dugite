@@ -42,6 +42,7 @@ pub(crate) mod merge;
 pub(crate) mod run;
 pub(crate) mod session_lock;
 pub(crate) mod snapshot;
+pub use snapshot::STAGING_SUFFIX as SNAPSHOT_STAGING_SUFFIX;
 pub(crate) mod sstable;
 pub(crate) mod tree;
 pub(crate) mod value;
@@ -58,4 +59,25 @@ pub use value::Value;
 /// snapshot's metadata without opening the tree.
 pub fn read_snapshot_label(db_path: &std::path::Path, name: &str) -> Result<String, Error> {
     snapshot::load_snapshot_metadata(&snapshot::snapshot_dir(db_path), name).map(|m| m.label)
+}
+
+/// The names of the complete snapshots of the tree at `db_path`, sorted,
+/// read without opening the tree.
+pub fn list_snapshots(db_path: &std::path::Path) -> Vec<String> {
+    snapshot::list_snapshots(&snapshot::snapshot_dir(db_path))
+}
+
+/// Delete the named snapshot of the tree at `db_path` without opening it.
+///
+/// The tree keeps no record of its snapshots, so this is safe while another
+/// handle has the tree open, provided nothing saves or restores a snapshot
+/// of the same name at the same time.
+pub fn delete_snapshot(db_path: &std::path::Path, name: &str) -> Result<(), Error> {
+    snapshot::delete_snapshot(&snapshot::snapshot_dir(db_path), name)
+}
+
+/// Rename snapshot `from` of the tree at `db_path` to `to`, replacing any
+/// snapshot named `to`, without opening the tree. See [`delete_snapshot`].
+pub fn rename_snapshot(db_path: &std::path::Path, from: &str, to: &str) -> Result<(), Error> {
+    snapshot::rename_snapshot(&snapshot::snapshot_dir(db_path), from, to)
 }

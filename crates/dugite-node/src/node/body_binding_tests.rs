@@ -294,9 +294,10 @@ async fn substituted_copy_below_the_tip_is_removed() {
     assert_eq!(h.ledger_tip_point().await, point(y));
 }
 
-/// A node restarted at its ledger snapshot, with `bad` stored as the next
-/// block in its VolatileDB. Returns the harness on the restarted node, the
-/// snapshot tip, and the honest block the bad copy stands for.
+/// A node restarted from its ledger snapshot (k blocks deep), with `bad`
+/// stored as the next block after the chain tip in its VolatileDB. Returns
+/// the harness on the restarted node, that tip, and the honest block the bad
+/// copy stands for.
 async fn restarted_with_stored_copy(
     honest_spends: bool,
     make_bad: impl FnOnce(&[u8], &[u8]) -> Vec<u8>,
@@ -332,6 +333,13 @@ async fn restarted_with_stored_copy(
         .utxo_set
         .insert(input.clone(), output_to(&spender(), 10_000_000));
     h.node.save_ledger_snapshot().await;
+    let snapshot_tip = tip;
+    // k (2) blocks on it, so the restart starts from that snapshot: a start
+    // point must be k blocks deep. The replay validates them again.
+    for _ in 0..2 {
+        block_no += 1;
+        tip = extend(&mut h, tip.0 + 1, block_no, tip.1).await;
+    }
 
     // Two valid spends of it that differ only in the fee (same CBOR width),
     // so the two bodies have the same size: the ledger's body-size check
@@ -369,7 +377,11 @@ async fn restarted_with_stored_copy(
     drop(h);
 
     let node = build_node(crash.path(), lsm_storage());
-    assert_eq!(node.ledger_state.read().await.tip.point, point(tip));
+    assert_eq!(
+        node.ledger_state.read().await.tip.point,
+        point(snapshot_tip),
+        "the restart starts from the k-deep snapshot"
+    );
     let (tx, rx) = mpsc::channel(16);
     let (peer_tx, peer_rx) = mpsc::channel(16);
     let mut h = Harness {

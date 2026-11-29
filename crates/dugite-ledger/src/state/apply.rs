@@ -3957,14 +3957,25 @@ mod tests {
             .utxo_set
             .attach_store(crate::utxo_store::UtxoStore::new_temp().unwrap());
         seed_utxo(&mut state, txin(0x93), make_output(1_000_000));
+        let saved_at = Point::Specific(SlotNo(5), Hash32::from_bytes([0x92; 32]));
+        state.tip.point = saved_at.clone();
         state.save_utxo_snapshot().unwrap();
+        // Another block at the same slot (a fork): the snapshot named for
+        // the slot is not this tip's.
         state.tip.point = Point::Specific(SlotNo(5), Hash32::from_bytes([0x94; 32]));
         seed_utxo(&mut state, txin(0x95), make_output(1_000_000));
         assert_eq!(
             state.restore_utxo_store_to_ledger_snapshot().unwrap(),
             crate::state::UtxoStoreRestore::Unpaired {
-                label: Some("utxo tip=origin".to_string())
+                label: Some(crate::state::utxo_snapshot_label(&saved_at))
             }
+        );
+        assert!(state.utxo.utxo_set.contains(&txin(0x95)), "store untouched");
+        // No snapshot at the tip's slot at all.
+        state.tip.point = Point::Specific(SlotNo(6), Hash32::from_bytes([0x94; 32]));
+        assert_eq!(
+            state.restore_utxo_store_to_ledger_snapshot().unwrap(),
+            crate::state::UtxoStoreRestore::Unpaired { label: None }
         );
         assert!(state.utxo.utxo_set.contains(&txin(0x95)), "store untouched");
         assert_eq!(
@@ -4010,20 +4021,24 @@ mod tests {
         state.save_utxo_snapshot().unwrap();
         let store = state.utxo.utxo_set.store().unwrap();
         assert_eq!(
-            store.snapshot_label(crate::state::UTXO_SNAPSHOT).unwrap(),
+            store
+                .snapshot_label(&crate::state::utxo_store_snapshot_name(0))
+                .unwrap(),
             "utxo tip=origin",
-            "the unpaired save must not relabel the snapshot"
         );
-        assert!(store
-            .snapshot_label(crate::state::UTXO_SNAPSHOT_PREV)
-            .is_err());
+        assert!(
+            store
+                .snapshot_label(&crate::state::utxo_store_snapshot_name(5))
+                .is_err(),
+            "the unpaired save must not label a snapshot with the ledger tip"
+        );
     }
 
-    /// Each save keeps the one before it, so a ledger snapshot older than the
-    /// newest still has its UTxO set; a save at the same tip replaces only the
-    /// newest.
+    /// Each save keeps its own snapshot, named by slot, so a ledger snapshot
+    /// older than the newest still has its UTxO set; a save at the same tip
+    /// replaces only its own.
     #[test]
-    fn test_store_snapshot_rotation_keeps_the_previous_pair() {
+    fn test_store_snapshots_are_kept_per_ledger_tip() {
         let mut state = lsm_state();
         let x = txin(0xa3);
         state.save_utxo_snapshot().unwrap();
@@ -4031,20 +4046,23 @@ mod tests {
         seed_utxo(&mut state, x.clone(), make_output(1_000_000));
         state.save_utxo_snapshot().unwrap();
         state.save_utxo_snapshot().unwrap();
+        state.tip.point = tip_at(2, 0xa0);
+        state.save_utxo_snapshot().unwrap();
         {
             let store = state.utxo.utxo_set.store().unwrap();
             assert_eq!(
-                store.snapshot_label(crate::state::UTXO_SNAPSHOT).unwrap(),
-                crate::state::utxo_snapshot_label(&tip_at(1, 0xa4))
+                store.list_snapshots(),
+                vec!["slot-0", "slot-1", "slot-2"],
+                "one snapshot per ledger tip"
             );
             assert_eq!(
                 store
-                    .snapshot_label(crate::state::UTXO_SNAPSHOT_PREV)
+                    .snapshot_label(&crate::state::utxo_store_snapshot_name(1))
                     .unwrap(),
-                "utxo tip=origin"
+                crate::state::utxo_snapshot_label(&tip_at(1, 0xa4))
             );
         }
-        // A restart whose ledger snapshot is the older one.
+        // A restart whose ledger snapshot is the oldest one.
         reattach(&mut state);
         state.tip.point = Point::Origin;
         assert_eq!(
@@ -4056,6 +4074,81 @@ mod tests {
             !state.utxo.utxo_set.contains(&x),
             "the set at the older tip"
         );
+    }
+
+    /// A save at a slot that already has a snapshot, for another tip (a fork
+    /// at that slot), replaces it whole: the snapshot then pairs only with
+    /// the new tip.
+    #[test]
+    fn test_a_save_at_the_same_slot_replaces_the_snapshot() {
+        let mut state = lsm_state();
+        state.tip.point = tip_at(3, 0xc1);
+        state.save_utxo_snapshot().unwrap();
+        let at_c1 = state.clone_without_utxos();
+        state.tip.point = tip_at(3, 0xc2);
+        seed_utxo(&mut state, txin(0xc3), make_output(1_000_000));
+        state.save_utxo_snapshot().unwrap();
+        let store_dir = state.utxo.utxo_set.store().unwrap().path().to_path_buf();
+        assert_eq!(
+            crate::state::utxo_store_snapshot_tip(&store_dir, 3),
+            Some((3, Hash32::from_bytes([0xc2; 32])))
+        );
+        assert!(
+            !state.adopt_snapshot_with_utxo_store(at_c1).unwrap(),
+            "the other tip at that slot has no store snapshot any more"
+        );
+        assert!(
+            !store_dir
+                .join("snapshots")
+                .join(format!("slot-3{}", dugite_lsm::SNAPSHOT_STAGING_SUFFIX))
+                .exists(),
+            "no staging directory is left behind"
+        );
+    }
+
+    /// Store snapshots saved under the fixed names of an earlier build are
+    /// renamed to their tip's slot when labelled, and left alone otherwise.
+    #[test]
+    fn test_legacy_store_snapshots_are_renamed_by_their_label() {
+        let mut state = lsm_state();
+        let store = state.utxo.utxo_set.store_mut().unwrap();
+        store
+            .save_snapshot_labeled(
+                crate::state::LEGACY_UTXO_SNAPSHOT_PREV,
+                &crate::state::utxo_snapshot_label(&tip_at(4, 0xd1)),
+            )
+            .unwrap();
+        store
+            .save_snapshot_labeled(
+                crate::state::LEGACY_UTXO_SNAPSHOT,
+                &crate::state::utxo_snapshot_label(&tip_at(9, 0xd2)),
+            )
+            .unwrap();
+        let dir = store.path().to_path_buf();
+        assert!(!crate::state::utxo_store_has_labelled_snapshot(&dir));
+        assert_eq!(
+            crate::state::migrate_legacy_utxo_store_snapshots(&dir).unwrap(),
+            2
+        );
+        assert_eq!(
+            crate::state::utxo_store_pair_tips(&dir),
+            vec![
+                (9, Hash32::from_bytes([0xd2; 32])),
+                (4, Hash32::from_bytes([0xd1; 32]))
+            ]
+        );
+        assert_eq!(dugite_lsm::list_snapshots(&dir), vec!["slot-4", "slot-9"]);
+
+        // Unlabelled (written before labels): kept as it is.
+        let store = state.utxo.utxo_set.store_mut().unwrap();
+        store
+            .save_snapshot(crate::state::LEGACY_UTXO_SNAPSHOT)
+            .unwrap();
+        assert_eq!(
+            crate::state::migrate_legacy_utxo_store_snapshots(&dir).unwrap(),
+            0
+        );
+        assert!(dugite_lsm::list_snapshots(&dir).contains(&"ledger".to_string()));
     }
 
     /// Restoring empties the store's address index; the restore rebuilds it.

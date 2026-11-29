@@ -29,6 +29,7 @@ pub(crate) mod peer_connection;
 pub(crate) mod query;
 pub(crate) mod serve;
 pub(crate) mod snapshot_worker;
+pub(crate) mod start_point;
 pub(crate) mod sync;
 pub mod tip_broadcast;
 
@@ -639,9 +640,29 @@ fn restore_utxo_store_at_open(ledger: &mut LedgerState) -> Result<()> {
             return Err(anyhow::anyhow!(
                 "the UTxO store's snapshots ({}) do not pair with any ledger snapshot \
                  (loaded tip {}). Delete the database and re-import via \
-                 `dugite-node mithril-import`, or delete `utxo-store` and every \
-                 `ledger-snapshot*` file to replay from genesis.",
+                 `dugite-node mithril-import`, or delete every `ledger-snapshot*` file \
+                 and then `utxo-store` to replay from genesis.",
                 label.as_deref().unwrap_or("none"),
+                dugite_ledger::state::utxo_snapshot_label(&ledger.tip.point)
+            ));
+        }
+        Ok(dugite_ledger::state::UtxoStoreRestore::Unpaired { .. })
+            if ledger
+                .utxo
+                .utxo_set
+                .store()
+                .is_some_and(|store| !store.holds_entries()) =>
+        {
+            // An LSM-mode ledger snapshot holds no UTxOs: they are in the
+            // store. An empty store under one is a store that was deleted or
+            // never written, not one written before labels: replaying the
+            // VolatileDB over it would leave every older output missing, and
+            // the first honest spend of one would be judged invalid.
+            return Err(anyhow::anyhow!(
+                "the UTxO store is empty, but the ledger snapshot (tip {}) keeps its \
+                 UTxOs in the store. Delete every `ledger-snapshot*` file and then \
+                 `utxo-store` to replay from genesis, or delete the database and re-import \
+                 via `dugite-node mithril-import`.",
                 dugite_ledger::state::utxo_snapshot_label(&ledger.tip.point)
             ));
         }
@@ -1317,44 +1338,6 @@ impl Node {
     /// loading an empty or structurally-incompatible UTxO set. A missing
     /// sidecar (pre-meta snapshots, e.g. an existing `db-mainnet`) is handled
     /// by backend inference and loads normally.
-    /// Whether an on-disk ledger snapshot can serve as the startup LedgerSeq anchor.
-    ///
-    /// dugite writes `ledger-snapshot.bin` from the LIVE ledger tip, whereas
-    /// cardano-node snapshots the LedgerDB *anchor* and re-pushes the volatile chain
-    /// on init. The two coincide whenever the snapshot sits at or below the immutable
-    /// tip, and diverge exactly when it describes a still-volatile block.
-    ///
-    /// With an EMPTY ImmutableDB every block is volatile, so any non-genesis snapshot
-    /// is a tip snapshot. Anchoring there strands the node: `find_rollback_n` can
-    /// reach nothing below the anchor, so a chain that diverges at genesis is
-    /// unreachable however long the peer's chain is. Genesis is the only anchor that
-    /// is correct in that regime, and it is what upstream would have (#1057).
-    ///
-    /// Kept as a free-standing predicate so both bounds are unit-testable without a
-    /// ChainDB, a snapshot file, or a running node.
-    fn snapshot_is_a_valid_anchor(immutable_db_is_empty: bool, snapshot_slot: Option<u64>) -> bool {
-        if !immutable_db_is_empty {
-            // Anything flushed: dugite's existing behaviour is untouched.
-            return true;
-        }
-        match snapshot_slot {
-            // FAIL CLOSED on an unreadable slot. This took `u64` with
-            // `peek_snapshot_slot(..).unwrap_or(0)` at the call site, so a snapshot whose
-            // slot could not be read was treated as slot 0 — i.e. as a valid GENESIS
-            // anchor — which is the one answer that skips the replay this guard exists to
-            // force. Rejecting costs a replay bounded by k; accepting risks coming up
-            // unable to roll back at all.
-            None => false,
-            // NOT `slot == 0`. A snapshot taken AFTER applying a real block in slot 0 also
-            // reports slot 0, and accepting it as "the genesis anchor" is the very wedge
-            // this guard prevents, in miniature: the anchor would sit one block above
-            // Origin with an empty window. Only a snapshot that has applied NOTHING is the
-            // genesis anchor, and on this path a fresh ledger has no snapshot file at all —
-            // so with an empty ImmutableDB there is no slot value that qualifies.
-            Some(_) => false,
-        }
-    }
-
     fn load_snapshot_with_backend_guard(
         snapshot_path: &std::path::Path,
         database_path: &std::path::Path,
@@ -1466,9 +1449,8 @@ impl Node {
         // decision further down needs it and cannot `blocking_read()` a tokio lock
         // from inside the runtime.
         //
-        // "Nothing has been flushed to the ImmutableDB" is the regime in which the
-        // WHOLE chain is still within k of genesis, so genesis is the only correct
-        // LedgerSeq anchor. See `snapshot_is_a_valid_anchor`.
+        // With nothing flushed to the ImmutableDB, only a k-deep snapshot is a
+        // start point (#1057); see the start-point choice below.
         let immutable_db_is_empty = opened_chain_db.get_immutable_tip_point().is_none();
 
         let chain_db = Arc::new(RwLock::new(opened_chain_db));
@@ -1693,7 +1675,7 @@ impl Node {
         // decode them into a native LedgerState and save it as the regular
         // `ledger-snapshot.bin`. This replaces the chain-from-genesis replay
         // (~10 hours for preview) with a ~15-minute gap replay.
-        let mut snapshot_path = args.database_path.join("ledger-snapshot.bin");
+        let snapshot_path = args.database_path.join(start_point::LATEST_SNAPSHOT);
         let haskell_ledger_dir = args.database_path.join("haskell-ledger");
         if haskell_ledger_dir.exists() {
             info!("Found Haskell ledger state from Mithril ancillary import");
@@ -1744,422 +1726,209 @@ impl Node {
             }
         }
 
-        // Try to load existing ledger snapshot (with the backend-mismatch
-        // guard — a snapshot tagged for a different UTxO backend is rejected
-        // here and the node rebuilds from chain).
-        // #989: a ledger snapshot is only usable if its UTxO store still exists
-        // and is complete. Checked HERE, before the snapshot is loaded and before
-        // the genesis setup below runs, because a rebuild after that point skips
-        // the setup (see `utxo_store_is_usable`). `wipe_utxo_store_before_replay`
-        // is honoured in the LSM block further down.
+        // ── The ledger snapshot to start from ──────────────────────────────
+        //
+        // A snapshot is a start point only when the ChainDB says its tip is
+        // final enough: on the selected chain and k blocks below its tip, or
+        // on the immutable chain (see `start_point`). The startup replay then
+        // re-applies the volatile suffix after it with validation, so the
+        // in-memory window covers every rollback up to k, as cardano-node's
+        // LedgerDB does when it comes up anchored at the immutable tip. With
+        // no start point, the ledger starts from genesis and the UTxO store
+        // is wiped to be rebuilt with it.
+        //
+        // #1057 is the case of an empty ImmutableDB: then only a k-deep
+        // snapshot qualifies, and a chain under k blocks replays from genesis.
+        //
+        // #989: the UTxO store's completeness is decided HERE, before the
+        // genesis setup below runs, because a rebuild after that point skips
+        // it (see `utxo_store_is_usable`). `wipe_utxo_store_before_replay` is
+        // honoured in the LSM block further down.
         let mut wipe_utxo_store_before_replay = false;
-
-        // An LSM-mode ledger snapshot holds no UTxOs, so it is usable only with
-        // the UTxO store snapshot saved at its tip. When the newest one has no
-        // such pair (the node stopped between the store snapshot and the ledger
-        // snapshot, or a halt left the ledger on a tip the chain had left),
-        // start from the newest ledger snapshot that has one. Haskell's
-        // LedgerDB likewise initialises from a snapshot together with the
-        // tables saved with it.
-        if matches!(
+        let lsm = matches!(
             args.storage_config.utxo.backend,
             dugite_storage::UtxoBackend::Lsm
-        ) && snapshot_path.exists()
-        {
-            if let Some(paired) = Self::paired_ledger_snapshot(&args.database_path, &snapshot_path)
-            {
-                info!(
-                    snapshot = %paired.display(),
-                    "The newest ledger snapshot has no UTxO store snapshot saved with it; \
-                     starting from the newest one that has"
-                );
-                snapshot_path = paired;
+        );
+        let store_dir = args.database_path.join("utxo-store");
+        start_point::adopt_standalone_latest(&args.database_path);
+        if lsm && store_dir.exists() {
+            match dugite_ledger::state::migrate_legacy_utxo_store_snapshots(&store_dir) {
+                Ok(0) => {}
+                Ok(renamed) => info!(
+                    renamed,
+                    "Named the UTxO store's snapshots by their tip slot"
+                ),
+                Err(e) => {
+                    return Err(anyhow::anyhow!(
+                        "Renaming the UTxO store's snapshots at {} by their tip slot failed: {e}. \
+                         Check the disk and permissions and restart.",
+                        store_dir.display()
+                    ))
+                }
             }
         }
-
-        let snapshot_usable = if snapshot_path.exists()
-            && !Self::snapshot_is_a_valid_anchor(
-                immutable_db_is_empty,
-                Self::peek_snapshot_slot(&snapshot_path),
-            ) {
-            // #1057 — THE RESTART HALF, and it is a snapshot-policy bug.
-            //
-            // cardano-node snapshots the LedgerDB's ANCHOR, not its tip
-            // (`LedgerDB/V2.hs`):
-            //
-            //     let pruneStrat = LedgerDbPruneBeforeSlot (slot + 1)
-            //     (slot,) <$> (duplicateStateRef $ anchorHandle $ snd $ prune pruneStrat lseq)
-            //
-            // and on init it `pruneToImmTipOnly`s, so the LedgerDB comes up anchored
-            // at the immutable tip with the volatile chain re-pushed as individually
-            // rollback-able states. With nothing flushed, that anchor IS genesis —
-            // which is exactly why upstream can still adopt a genesis-rooted chain
-            // after a restart, and why `Paths.hs::isReachable`'s `anchorIsGenesis`
-            // case is reachable there at all.
-            //
-            // dugite snapshots the LIVE TIP. Loading such a snapshot re-anchors the
-            // LedgerSeq at the tip with zero deltas, so the node comes up unable to
-            // roll back ANYWHERE — the wedge survives the restart, which is the
-            // observation that produced the marker mechanism.
-            //
-            // Rejecting it is cheap and always correct in this regime: with nothing
-            // immutable the chain is under k blocks, so replay from genesis costs
-            // under k applies. The blocks themselves are NOT discarded — they stay in
-            // the VolatileDB and are re-pushed as deltas, so chain selection decides
-            // on the merits instead of an operator deleting a chain by hand.
-            wipe_utxo_store_before_replay = true;
-            info!(
-                snapshot_slot = Self::peek_snapshot_slot(&snapshot_path).unwrap_or(0),
-                "Ledger snapshot describes a volatile tip while the ImmutableDB is empty, \
-                 so it is not a valid LedgerSeq anchor — replaying from genesis instead. \
-                 cardano-node snapshots the anchor, not the tip; keeping the anchor at \
-                 genesis is what lets a node under k blocks deep still adopt a \
-                 genesis-rooted chain."
-            );
-            false
-        } else if snapshot_path.exists()
-            && matches!(
-                args.storage_config.utxo.backend,
-                dugite_storage::UtxoBackend::Lsm
-            )
-        {
-            let probe_slot = Self::peek_snapshot_slot(&snapshot_path).unwrap_or(0);
-            let ok = Self::utxo_store_is_usable(
-                &args.database_path.join("utxo-store"),
-                &args.storage_config.utxo,
-                probe_slot,
-            );
-            if !ok {
-                wipe_utxo_store_before_replay = true;
-            }
-            ok
-        } else {
-            true
-        };
-
-        let mut ledger = if snapshot_path.exists() && snapshot_usable {
-            match Self::load_snapshot_with_backend_guard(
-                &snapshot_path,
+        let pairing = start_point::StorePairing::for_backend(lsm, &store_dir);
+        // An LSM store with no labelled snapshot was written before labels
+        // existed: no ledger snapshot can be proven to pair with it, so the
+        // newest one on the selected chain is used with the store as it is,
+        // and the replay re-applies the VolatileDB without validation (see
+        // `restore_utxo_store_at_open`). Once it reaches the ChainDB tip the
+        // next snapshot is labelled, and from then on starts are paired.
+        let unlabelled_store = lsm && pairing == start_point::StorePairing::NotNeeded;
+        let start_k = shelley_genesis
+            .as_ref()
+            .map(|g| g.security_param)
+            .unwrap_or(security_param_k as u64);
+        let ordered: Vec<start_point::Candidate> = {
+            let db = chain_db
+                .try_read()
+                .map_err(|_| anyhow::anyhow!("the ChainDB is locked during startup"))?;
+            let mut load_hash = |path: &std::path::Path| -> Option<dugite_primitives::Hash32> {
+                let state = LedgerState::load_snapshot(path).ok()?;
+                let hash = *state.tip.point.hash()?;
+                // Record it, so the next start and the pruner need no load.
+                if let Some(mut meta) = dugite_ledger::SnapshotMeta::load(path) {
+                    meta.tip_hash = Some(hash.to_hex());
+                    if let Err(e) = meta.write_atomic(path) {
+                        warn!(snapshot = %path.display(), "Failed to record the snapshot's tip: {e}");
+                    }
+                }
+                Some(hash)
+            };
+            let all = start_point::candidates(
                 &args.database_path,
-                epoch::snapshot_backend_of(args.storage_config.utxo.backend),
-            ) {
-                Ok(mut state) => {
-                    // Re-apply genesis config in case it changed
-                    let ste = epoch::shelley_transition_epoch_for_magic(network_magic);
-                    if let Some(ref genesis) = shelley_genesis {
-                        state.set_epoch_length(genesis.epoch_length, genesis.security_param);
-                        state.set_slot_config(genesis.slot_config(
-                            ste,
-                            byron_epoch_length,
-                            byron_slot_duration_ms,
-                        ));
-                        state.set_update_quorum(genesis.update_quorum);
-                        let gen_deleg_entries = genesis.gen_delegs_entries();
-                        if !gen_deleg_entries.is_empty() {
-                            tracing::debug!(
-                                count = gen_deleg_entries.len(),
-                                "Loaded genesis delegates for overlay schedule validation"
-                            );
-                            state.set_genesis_delegates(&gen_deleg_entries);
-                        }
-                    }
-                    state.set_shelley_transition(ste, byron_epoch_length, network_magic);
-                    if let Some(hash) = shelley_genesis_hash {
-                        state.genesis_hash = hash;
-                    }
-
-                    // Recalculate the epoch from the tip slot using the now-correct
-                    // genesis parameters.  Snapshots saved with wrong epoch_length
-                    // (e.g. mainnet default 432000 instead of preview 86400) have
-                    // incorrect epoch numbers baked in.  Without this correction,
-                    // apply_block would try to process hundreds of spurious epoch
-                    // transitions (445 → 1239) and the stake snapshots would be at
-                    // wrong epochs, causing pool_stake=0 for block producers.
-                    if state.tip.point != Point::Origin {
-                        let tip_slot = state.tip.point.slot().map(|s| s.0).unwrap_or(0);
-                        let correct_epoch = state.epoch_of_slot(tip_slot);
-                        if correct_epoch != state.epoch.0 {
-                            warn!(
-                                snapshot_epoch = state.epoch.0,
-                                correct_epoch,
-                                tip_slot,
-                                "Snapshot epoch differs from computed epoch — correcting"
-                            );
-                            state.epoch = dugite_primitives::time::EpochNo(correct_epoch);
-                        }
-                    }
-
-                    // NOTE: Stale-defaults heuristic removed (issue #347).
-                    // Mithril ancillary import now provides correct protocol parameters.
-
-                    // NOTE: Protocol-version-behind-era heuristic removed (issue #347).
-                    // Mithril ancillary import now provides correct protocol version.
-
-                    {
-                        // ── Snapshot canonicality check ───────────────────────
-                        //
-                        // A snapshot whose tip is *within the ImmutableDB slot range*
-                        // must match the canonical block at that slot.  If it does not,
-                        // the snapshot was saved on a fork chain and must be discarded.
-                        //
-                        // This situation arises when the BP forges a block that is NOT
-                        // adopted by the network.  The forged block enters the VolatileDB
-                        // and the ledger is advanced to it; when a snapshot fires the
-                        // fork tip is persisted.  On the next restart the VolatileDB WAL
-                        // is empty (the fork block was never written to ImmutableDB) so
-                        // `has_block` returns false.  Meanwhile the ImmutableDB canonical
-                        // chain has a different (or absent) block at the fork slot.
-                        //
-                        // Haskell's `LedgerDB.Init.initLedgerDB` handles this by
-                        // rolling back the ledger to the youngest snapshot whose tip IS
-                        // on the current chain fragment.  We replicate that behaviour:
-                        //
-                        //   1. Check if the primary snapshot tip is canonical.
-                        //   2. If not, walk older epoch snapshots (newest-first) and
-                        //      pick the first canonical one.
-                        //   3. If none qualify, fall back to genesis + full replay.
-                        //
-                        // The canonicality check is delegated to `epoch::is_snapshot_canonical`
-                        // which correctly handles:
-                        //   - hash present in ChainDB → canonical
-                        //   - hash absent, slot in immutable range, slot occupied by a
-                        //     different block → fork
-                        //   - hash absent, slot in immutable range, slot empty (no block
-                        //     at that exact slot) → fork (BP filled a slot the canonical
-                        //     chain left empty)
-                        //   - slot in volatile range → provisionally accepted
-                        //
-                        // `snapshot_valid = Some(state)` on success, `None` on fork.
-
-                        // Fast path: if ChainDB has the block the check is free.
-                        let snapshot_state: Option<LedgerState> = {
-                            let db_guard = chain_db.try_read();
-                            let db: Option<&dugite_storage::ChainDB> = match db_guard.as_ref() {
-                                Ok(db) => Some(&**db),
-                                Err(_) => {
-                                    warn!("Could not acquire ChainDB lock for snapshot validation, assuming valid");
-                                    None
-                                }
-                            };
-
-                            let snap_slot = state.tip.point.slot().map(|s| s.0).unwrap_or(0);
-                            let db_tip_slot = db
-                                .map(|db| db.get_tip().point.slot().map(|s| s.0).unwrap_or(0))
-                                .unwrap_or(0);
-
-                            // Special-case: snapshot is AHEAD of ChainDB (Mithril import).
-                            // The missing blocks will be fetched from peers; accept as-is.
-                            let ahead_of_chaindb = snap_slot > db_tip_slot && db_tip_slot > 0;
-                            if ahead_of_chaindb {
-                                let db_tip_display =
-                                    db.map(|db| db.get_tip().to_string()).unwrap_or_default();
-                                warn!(
-                                    "Ledger snapshot is ahead of ChainDB \
-                                     (snapshot={}, chaindb={}); this is expected \
-                                     after a Mithril import — accepting snapshot, \
-                                     missing blocks will be fetched from peers",
-                                    state.tip, db_tip_display,
-                                );
-                                Some(state)
-                            } else if epoch::is_snapshot_canonical(snap_slot, &state.tip.point, db)
-                            {
-                                // Primary snapshot is on the canonical chain — use it.
-                                Some(state)
-                            } else {
-                                // Primary snapshot is on a fork.
-                                //
-                                // Walk all epoch snapshots (newest → oldest) and find
-                                // the most recent one that IS on the canonical chain.
-                                // This matches Haskell's `LedgerDB.Init.initLedgerDB`
-                                // which rolls back to the youngest on-chain snapshot.
-                                warn!(
-                                    snapshot_slot = snap_slot,
-                                    fork_hash = %state.tip.point.hash().map(|h| h.to_hex()).unwrap_or_default(),
-                                    "Ledger snapshot tip is on a dead fork — rolling back to \
-                                     the most recent canonical snapshot (Haskell: initLedgerDB)"
-                                );
-                                let db_path = &args.database_path;
-                                let mut recovered: Option<LedgerState> = None;
-                                let candidates = crate::startup::enumerate_snapshots(db_path);
-                                // An LSM-mode ledger snapshot holds no UTxOs:
-                                // only one the UTxO store has a snapshot at can
-                                // be restored with its UTxO set. With none, the
-                                // genesis replay below wipes and rebuilds the
-                                // store. A store with no labelled snapshot
-                                // (written before labels) keeps the old rule.
-                                let pair_slots: Option<Vec<u64>> = matches!(
-                                    args.storage_config.utxo.backend,
-                                    dugite_storage::UtxoBackend::Lsm
-                                )
-                                .then(|| {
-                                    dugite_ledger::state::utxo_store_pair_tips(
-                                        &db_path.join("utxo-store"),
-                                    )
-                                    .into_iter()
-                                    .map(|(slot, _)| slot)
-                                    .collect::<Vec<u64>>()
-                                })
-                                .filter(|p| !p.is_empty());
-                                for candidate in &candidates {
-                                    // Skip the primary snapshot (already known fork).
-                                    if candidate.ledger_slot == snap_slot {
-                                        continue;
-                                    }
-                                    if pair_slots
-                                        .as_ref()
-                                        .is_some_and(|p| !p.contains(&candidate.ledger_slot))
-                                    {
-                                        continue;
-                                    }
-                                    match LedgerState::load_snapshot(&candidate.path) {
-                                        Ok(mut alt) => {
-                                            let alt_slot =
-                                                alt.tip.point.slot().map(|s| s.0).unwrap_or(0);
-                                            if epoch::is_snapshot_canonical(
-                                                alt_slot,
-                                                &alt.tip.point,
-                                                db,
-                                            ) {
-                                                // Apply the same genesis-config fixups that were
-                                                // applied to the primary snapshot above, so the
-                                                // recovered state has correct epoch_length, slot
-                                                // config, shelley transition, and genesis_hash.
-                                                let ste = epoch::shelley_transition_epoch_for_magic(
-                                                    network_magic,
-                                                );
-                                                if let Some(ref genesis) = shelley_genesis {
-                                                    alt.set_epoch_length(
-                                                        genesis.epoch_length,
-                                                        genesis.security_param,
-                                                    );
-                                                    alt.set_slot_config(genesis.slot_config(
-                                                        ste,
-                                                        byron_epoch_length,
-                                                        byron_slot_duration_ms,
-                                                    ));
-                                                    alt.set_update_quorum(genesis.update_quorum);
-                                                    let gen_deleg_entries =
-                                                        genesis.gen_delegs_entries();
-                                                    if !gen_deleg_entries.is_empty() {
-                                                        alt.set_genesis_delegates(
-                                                            &gen_deleg_entries,
-                                                        );
-                                                    }
-                                                }
-                                                alt.set_shelley_transition(
-                                                    ste,
-                                                    byron_epoch_length,
-                                                    network_magic,
-                                                );
-                                                if let Some(hash) = shelley_genesis_hash {
-                                                    alt.genesis_hash = hash;
-                                                }
-                                                if alt.tip.point != Point::Origin {
-                                                    let tip_slot = alt
-                                                        .tip
-                                                        .point
-                                                        .slot()
-                                                        .map(|s| s.0)
-                                                        .unwrap_or(0);
-                                                    let correct_epoch = alt.epoch_of_slot(tip_slot);
-                                                    if correct_epoch != alt.epoch.0 {
-                                                        alt.epoch =
-                                                            dugite_primitives::time::EpochNo(
-                                                                correct_epoch,
-                                                            );
-                                                    }
-                                                }
-                                                info!(
-                                                    recovered_slot = alt_slot,
-                                                    recovered_tip = %alt.tip,
-                                                    "Ledger fork-rollback: recovered from \
-                                                     canonical snapshot at slot {}",
-                                                    alt_slot,
-                                                );
-                                                recovered = Some(alt);
-                                                break;
-                                            } else {
-                                                warn!(
-                                                    candidate_slot = candidate.ledger_slot,
-                                                    "Fork-rollback candidate is also on a fork — skipping"
-                                                );
-                                            }
-                                        }
-                                        Err(e) => {
-                                            warn!(
-                                                path = %candidate.path.display(),
-                                                "Fork-rollback: failed to load candidate snapshot: {e}"
-                                            );
-                                        }
-                                    }
-                                }
-                                if recovered.is_none() {
-                                    error!(
-                                        "Fork-rollback: no canonical snapshot found in {}. \
-                                         All snapshots are on forks. \
-                                         The node will replay from genesis — this will be slow. \
-                                         To avoid this in future runs, delete the database and \
-                                         re-import via `dugite-node mithril-import`.",
-                                        db_path.display()
-                                    );
-                                }
-                                recovered
-                            }
-                        };
-
-                        if let Some(recovered) = snapshot_state {
-                            info!(
-                                epoch = recovered.epoch.0,
-                                utxos = recovered.utxo.utxo_set.len(),
-                                tip = %recovered.tip,
-                                "Ledger restored from snapshot",
-                            );
-                            recovered
-                        } else {
-                            warn!("No canonical snapshot found — replaying from genesis");
-                            Self::init_fresh_ledger(
-                                &protocol_params,
-                                &genesis_prev_protocol_params,
-                                shelley_genesis.as_ref(),
-                                shelley_genesis_hash,
-                                &byron_genesis_utxos,
-                                byron_genesis_loaded.as_ref(),
-                                network_magic,
-                                byron_epoch_length,
-                                byron_slot_duration_ms,
-                            )
-                        }
-                    } // end canonicality check
-                }
-                Err(e) => {
-                    warn!("Failed to load ledger snapshot, starting fresh: {e}");
-                    Self::init_fresh_ledger(
-                        &protocol_params,
-                        &genesis_prev_protocol_params,
-                        shelley_genesis.as_ref(),
-                        shelley_genesis_hash,
-                        &byron_genesis_utxos,
-                        byron_genesis_loaded.as_ref(),
-                        network_magic,
-                        byron_epoch_length,
-                        byron_slot_duration_ms,
-                    )
+                &db,
+                start_k,
+                &pairing,
+                &mut load_hash,
+            );
+            if immutable_db_is_empty {
+                all.into_iter()
+                    .filter(|c| c.depth == start_point::Depth::KDeep)
+                    .collect()
+            } else if unlabelled_store {
+                all
+            } else {
+                start_point::start_points(&all)
+            }
+        };
+        let any_snapshot_file = !start_point::ledger_snapshot_files(&args.database_path).is_empty();
+        let configured_backend = epoch::snapshot_backend_of(args.storage_config.utxo.backend);
+        let fixup = |state: &mut LedgerState| {
+            // Re-apply genesis config in case it changed
+            let ste = epoch::shelley_transition_epoch_for_magic(network_magic);
+            if let Some(ref genesis) = shelley_genesis {
+                state.set_epoch_length(genesis.epoch_length, genesis.security_param);
+                state.set_slot_config(genesis.slot_config(
+                    ste,
+                    byron_epoch_length,
+                    byron_slot_duration_ms,
+                ));
+                state.set_update_quorum(genesis.update_quorum);
+                let gen_deleg_entries = genesis.gen_delegs_entries();
+                if !gen_deleg_entries.is_empty() {
+                    tracing::debug!(
+                        count = gen_deleg_entries.len(),
+                        "Loaded genesis delegates for overlay schedule validation"
+                    );
+                    state.set_genesis_delegates(&gen_deleg_entries);
                 }
             }
-        } else {
-            // No native snapshot — start fresh and replay from ChainDB.
-            // (Haskell ledger state import is not supported for UTxO-HD format.)
-            Self::init_fresh_ledger(
-                &protocol_params,
-                &genesis_prev_protocol_params,
-                shelley_genesis.as_ref(),
-                shelley_genesis_hash,
-                &byron_genesis_utxos,
-                byron_genesis_loaded.as_ref(),
-                network_magic,
-                byron_epoch_length,
-                byron_slot_duration_ms,
-            )
+            state.set_shelley_transition(ste, byron_epoch_length, network_magic);
+            if let Some(hash) = shelley_genesis_hash {
+                state.genesis_hash = hash;
+            }
+            // Recalculate the epoch from the tip slot using the now-correct
+            // genesis parameters. Snapshots saved with a wrong epoch_length
+            // (e.g. mainnet default 432000 instead of preview 86400) have
+            // incorrect epoch numbers baked in; without this, apply_block
+            // would process hundreds of spurious epoch transitions and the
+            // stake snapshots would be at wrong epochs.
+            if state.tip.point != Point::Origin {
+                let tip_slot = state.tip.point.slot().map(|s| s.0).unwrap_or(0);
+                let correct_epoch = state.epoch_of_slot(tip_slot);
+                if correct_epoch != state.epoch.0 {
+                    warn!(
+                        snapshot_epoch = state.epoch.0,
+                        correct_epoch,
+                        tip_slot,
+                        "Snapshot epoch differs from computed epoch — correcting"
+                    );
+                    state.epoch = dugite_primitives::time::EpochNo(correct_epoch);
+                }
+            }
+        };
+        let mut started: Option<LedgerState> = None;
+        for candidate in &ordered {
+            if unlabelled_store
+                && !dugite_ledger::SnapshotMeta::load(&candidate.path).is_some_and(|m| {
+                    m.backend == dugite_ledger::SnapshotBackend::DugiteMem.as_tag()
+                })
+                && !Self::utxo_store_is_usable(
+                    &store_dir,
+                    &args.storage_config.utxo,
+                    candidate.slot,
+                )
+            {
+                break;
+            }
+            match Self::load_snapshot_with_backend_guard(
+                &candidate.path,
+                &args.database_path,
+                configured_backend,
+            ) {
+                Ok(mut state) if candidate.matches(&state.tip.point) => {
+                    fixup(&mut state);
+                    if lsm && !state.utxo.utxo_set.is_empty() {
+                        // An in-memory snapshot carries its whole UTxO set:
+                        // the store is rebuilt from it, not merged into.
+                        wipe_utxo_store_before_replay = true;
+                    }
+                    info!(
+                        epoch = state.epoch.0,
+                        utxos = state.utxo.utxo_set.len(),
+                        tip = %state.tip,
+                        depth = ?candidate.depth,
+                        snapshot = %candidate.path.display(),
+                        "Ledger restored from snapshot",
+                    );
+                    started = Some(state);
+                    break;
+                }
+                Ok(state) => warn!(
+                    snapshot = %candidate.path.display(),
+                    snapshot_tip = %state.tip,
+                    "Ledger snapshot's tip is not the selected chain's block at its slot; \
+                     trying an older one"
+                ),
+                Err(e) => warn!(
+                    snapshot = %candidate.path.display(),
+                    "Failed to load ledger snapshot: {e}; trying an older one"
+                ),
+            }
+        }
+        let mut ledger = match started {
+            Some(state) => state,
+            None => {
+                if any_snapshot_file {
+                    warn!(
+                        "No ledger snapshot is on the selected chain and final enough to start \
+                         from (k blocks deep, or on the immutable chain) — replaying from genesis"
+                    );
+                }
+                wipe_utxo_store_before_replay = true;
+                Self::init_fresh_ledger(
+                    &protocol_params,
+                    &genesis_prev_protocol_params,
+                    shelley_genesis.as_ref(),
+                    shelley_genesis_hash,
+                    &byron_genesis_utxos,
+                    byron_genesis_loaded.as_ref(),
+                    network_magic,
+                    byron_epoch_length,
+                    byron_slot_duration_ms,
+                )
+            }
         };
         // Apply Conway genesis committee threshold and members if not already set
         if let Some((num, den)) = conway_committee_threshold {
@@ -7354,6 +7123,11 @@ impl Node {
         rollback: Vec<dugite_primitives::hash::Hash32>,
         apply: Vec<dugite_primitives::hash::Hash32>,
     ) -> ForkSwitchOutcome {
+        // A halted ledger takes no further switch, from either caller (an
+        // arriving block, or the run-loop LoE arm), while the node shuts down.
+        if self.ledger_halted().is_some() {
+            return ForkSwitchOutcome::Aborted;
+        }
         // ── Phase-2 deferral safety: flush BEFORE the ledger rolls back ──────
         //
         // A fork switch rolls the ledger backward through the volatile window,
@@ -10042,56 +9816,6 @@ impl Node {
     // ─── init_fresh_ledger() ─────────────────────────────────────────────────
 
     /// Create a fresh ledger state with genesis configuration applied.
-    /// Read a snapshot's tip slot from its `.meta.json` sidecar, without
-    /// loading the (100 MB+) payload.
-    ///
-    /// Used only to size the UTxO-store completeness check (#989), so a missing
-    /// or unreadable sidecar returning `None` is fine — the caller treats that
-    /// as "no slot known" and skips the check rather than rejecting a snapshot
-    /// it cannot measure.
-    fn peek_snapshot_slot(bin_path: &std::path::Path) -> Option<u64> {
-        dugite_ledger::state::SnapshotMeta::load(bin_path).map(|m| m.slot)
-    }
-
-    /// The ledger snapshot to start from instead of `latest`, when `latest`
-    /// has no UTxO store snapshot saved at its tip and an older one does.
-    ///
-    /// Matched by the tip slot the store snapshot's label names and the
-    /// ledger snapshot's file name carries; the restore then checks the full
-    /// tip. `None` keeps `latest`.
-    fn paired_ledger_snapshot(
-        database_path: &std::path::Path,
-        latest: &std::path::Path,
-    ) -> Option<std::path::PathBuf> {
-        let mut pair_slots: Vec<u64> =
-            dugite_ledger::state::utxo_store_pair_tips(&database_path.join("utxo-store"))
-                .into_iter()
-                .map(|(slot, _)| slot)
-                .collect();
-        if pair_slots.is_empty()
-            || Self::peek_snapshot_slot(latest).is_some_and(|s| pair_slots.contains(&s))
-        {
-            return None;
-        }
-        pair_slots.sort_unstable_by(|a, b| b.cmp(a));
-        let files: Vec<std::path::PathBuf> = std::fs::read_dir(database_path)
-            .ok()?
-            .flatten()
-            .map(|e| e.path())
-            .collect();
-        pair_slots.into_iter().find_map(|slot| {
-            let suffix = format!("-slot{slot}.bin");
-            files
-                .iter()
-                .find(|p| {
-                    p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                        n.starts_with("ledger-snapshot-epoch") && n.ends_with(&suffix)
-                    })
-                })
-                .cloned()
-        })
-    }
-
     /// Is the on-disk UTxO store complete enough to trust a ledger snapshot
     /// taken at `snapshot_slot`? (#989)
     ///
@@ -10697,6 +10421,11 @@ impl Node {
             Some(c) => c,
             None => return, // relay-only mode
         };
+        // A halted ledger is on a tip the chain has left: forging on it
+        // would extend a dead fork.
+        if self.ledger_halted().is_some() {
+            return;
+        }
 
         let current_slot = wall_clock_slot.0;
 
@@ -11803,6 +11532,8 @@ mod era_tag_tests;
 #[cfg(test)]
 mod rollback_window_tests;
 #[cfg(test)]
+mod start_point_tests;
+#[cfg(test)]
 mod startup_replay_tests;
 #[cfg(test)]
 mod utxo_pairing_tests;
@@ -11819,60 +11550,6 @@ mod tests {
     use dugite_primitives::era::Era;
     use dugite_primitives::hash::Hash32;
     use dugite_primitives::time::{BlockNo, SlotNo};
-
-    /// #1057 — a tip-snapshot is not a valid LedgerSeq anchor when nothing has been
-    /// flushed to the ImmutableDB.
-    ///
-    /// The case that matters is the THIRD one. Accepting a volatile-tip snapshot
-    /// anchors the LedgerSeq at that tip with an empty volatile window, so
-    /// `find_rollback_n` can reach nothing below it and a chain diverging at genesis
-    /// stays unreachable no matter how much longer it is — the node comes up wedged
-    /// and stays wedged. cardano-node cannot land in that state because it snapshots
-    /// the LedgerDB *anchor*, so with nothing immutable its snapshot IS genesis.
-    #[test]
-    fn tip_snapshot_is_not_a_valid_anchor_when_immutable_db_is_empty() {
-        use super::Node;
-
-        // Anything flushed ⇒ dugite's existing behaviour is untouched, at any slot,
-        // including an unreadable one.
-        assert!(
-            Node::snapshot_is_a_valid_anchor(false, Some(0)),
-            "a non-empty ImmutableDB must keep accepting snapshots"
-        );
-        assert!(
-            Node::snapshot_is_a_valid_anchor(false, Some(119_084_816)),
-            "a non-empty ImmutableDB must keep accepting a deep snapshot"
-        );
-        assert!(
-            Node::snapshot_is_a_valid_anchor(false, None),
-            "a non-empty ImmutableDB is unaffected by an unreadable slot"
-        );
-
-        // Nothing flushed: NO snapshot slot qualifies as the genesis anchor.
-        //
-        // Slot 0 is deliberately rejected too. A snapshot taken AFTER applying a real
-        // block in slot 0 also reports slot 0, so accepting it would reinstate the wedge
-        // in miniature — an anchor one block above Origin with an empty window. A
-        // genuinely fresh ledger has no snapshot file at all and never reaches here.
-        assert!(
-            !Node::snapshot_is_a_valid_anchor(true, Some(0)),
-            "slot 0 may be the state AFTER a real slot-0 block, so it is not provably \
-             the genesis anchor"
-        );
-        assert!(
-            !Node::snapshot_is_a_valid_anchor(true, Some(1)),
-            "with an empty ImmutableDB even a slot-1 snapshot is a volatile tip"
-        );
-        assert!(
-            !Node::snapshot_is_a_valid_anchor(true, Some(80)),
-            "the devnet reproduction: 6 blocks, nothing flushed, snapshot at slot 80"
-        );
-        // FAIL CLOSED: an unreadable slot must not be read as "genesis anchor".
-        assert!(
-            !Node::snapshot_is_a_valid_anchor(true, None),
-            "an unreadable snapshot slot must force the replay, not skip it"
-        );
-    }
 
     /// #768 apply-stall predicate matrix.
     #[test]

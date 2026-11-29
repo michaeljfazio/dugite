@@ -799,6 +799,11 @@ impl UtxoStore {
         Ok(())
     }
 
+    /// The names of this store's complete snapshots, sorted.
+    pub fn list_snapshots(&self) -> Vec<String> {
+        self.tree.list_snapshots()
+    }
+
     /// The label a named snapshot was saved with.
     pub fn snapshot_label(&self, name: &str) -> Result<String, UtxoStoreError> {
         Ok(self.tree.snapshot_label(name)?)

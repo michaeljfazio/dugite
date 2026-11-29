@@ -154,13 +154,13 @@ async fn sorted_utxo(node: &super::Node) -> Vec<(TransactionInput, TransactionOu
 enum Variant {
     /// ledger snapshot + LSM snapshot taken together, then N blocks, crash.
     Paired,
-    /// LSM "ledger" snapshot re-saved with the pre-PR label "utxo".
+    /// The store snapshot re-saved under the pre-PR name "ledger" and label "utxo".
     LegacyLabel,
     /// LSM snapshot re-saved after block 1 (LSM snapshot newer than ledger snapshot).
     LsmNewer,
     /// Ledger snapshot re-written after block 1 without the LSM snapshot.
     LedgerNewer,
-    /// No LSM "ledger" snapshot at all.
+    /// No store snapshot at all.
     NoLsmSnapshot,
 }
 
@@ -302,13 +302,23 @@ async fn after_block(h: &mut Harness, i: usize, variant: Variant) {
     let mut ls = h.node.ledger_state.write().await;
     match (variant, i) {
         (Variant::LegacyLabel, 0) => {
+            let name =
+                dugite_ledger::state::utxo_store_snapshot_name(ls.tip.point.slot().unwrap().0);
             let store = ls.utxo.utxo_set.store_mut().expect("lsm store");
-            store.delete_snapshot("ledger").expect("delete");
+            store.delete_snapshot(&name).expect("delete");
             store.save_snapshot("ledger").expect("legacy save");
+            assert_eq!(store.list_snapshots(), vec!["ledger".to_string()]);
+            assert!(!store.has_labelled_snapshot(), "control: a pre-label store");
         }
         (Variant::NoLsmSnapshot, 0) => {
+            let name =
+                dugite_ledger::state::utxo_store_snapshot_name(ls.tip.point.slot().unwrap().0);
             let store = ls.utxo.utxo_set.store_mut().expect("lsm store");
-            store.delete_snapshot("ledger").expect("delete");
+            store.delete_snapshot(&name).expect("delete");
+            assert!(
+                store.list_snapshots().is_empty(),
+                "control: no store snapshot"
+            );
         }
         (Variant::LsmNewer, 1) => {
             ls.save_utxo_snapshot().expect("utxo snapshot");
@@ -500,13 +510,13 @@ async fn an_interrupted_unpaired_replay_leaves_the_next_start_unpaired() {
     assert_recovered(&c2, &o);
 }
 
-/// A restart that needs no replay (the ledger snapshot at the ChainDB tip, as
-/// after any clean stop). Restoring the store empties its address index, and
-/// the replay that would rebuild it returns at once: address queries over N2C
-/// would answer from an empty index.
+/// Restoring the store at open empties its address index. The index must be
+/// rebuilt there, before any replay: address queries over N2C would
+/// otherwise answer from an empty index. The snapshot is k (2) blocks deep,
+/// so the restart starts from it.
 #[tokio::test(flavor = "multi_thread")]
 async fn address_index_is_rebuilt_when_the_store_is_restored() {
-    let c = crash_n_ahead(lsm(), 0, Variant::Paired).await;
+    let c = crash_n_ahead(lsm(), 2, Variant::Paired).await;
     let mut node = build_node(c.image.path(), c.storage.clone());
     let addr = out(&key(), 1).address;
     let (size0, at0, n0) = {
@@ -722,11 +732,12 @@ async fn fork_switch_below_the_startup_tip_after_a_crash_in_memory() {
 }
 
 /// A store whose snapshots are labelled, none of them at the tip of any
-/// ledger snapshot on disk: its contents cannot be placed on the chain, so
-/// the node refuses to start (with remediation) rather than replay over a
-/// UTxO set of unknown position.
+/// ledger snapshot on disk (the newer ledger file was written without its
+/// store snapshot): no ledger file is a start point, so the node starts from
+/// genesis and wipes the store rather than replay over a UTxO set of unknown
+/// position.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_labelled_store_that_pairs_with_no_ledger_snapshot_is_refused() {
+async fn a_labelled_store_that_pairs_with_no_ledger_snapshot_starts_from_genesis() {
     let c = crash_n_ahead(lsm(), 3, Variant::LedgerNewer).await;
     let db = c.image.path().join("db");
     let pairs = dugite_ledger::state::utxo_store_pair_tips(&db.join("utxo-store"));
@@ -734,6 +745,7 @@ async fn a_labelled_store_that_pairs_with_no_ledger_snapshot_is_refused() {
         !pairs.is_empty(),
         "control: the store has labelled snapshots"
     );
+    let mut removed = 0;
     for e in std::fs::read_dir(&db).unwrap().flatten() {
         let name = e.file_name().to_string_lossy().to_string();
         if pairs
@@ -741,12 +753,23 @@ async fn a_labelled_store_that_pairs_with_no_ledger_snapshot_is_refused() {
             .any(|(slot, _)| name.ends_with(&format!("-slot{slot}.bin")))
         {
             std::fs::remove_file(e.path()).unwrap();
+            removed += 1;
         }
     }
-    let err = super::era_tag_tests::try_build_node(c.image.path(), c.storage.clone())
-        .err()
-        .expect("Node::new must refuse the store");
-    assert!(err.to_string().contains("do not pair"), "{err}");
+    assert!(removed > 0, "control: the paired ledger files are gone");
+    assert!(
+        db.join(super::start_point::LATEST_SNAPSHOT).exists(),
+        "control: the unpaired ledger file is still there"
+    );
+    let node = build_node(c.image.path(), c.storage.clone());
+    let ls = node.ledger_state.read().await;
+    assert_eq!(
+        ls.tip.point,
+        Point::Origin,
+        "the ledger starts from genesis"
+    );
+    let store = ls.utxo.utxo_set.store().expect("lsm store");
+    assert!(!store.holds_entries(), "the UTxO store is wiped");
 }
 
 /// The UTxO store cannot be opened while the ledger snapshot holds no UTxOs

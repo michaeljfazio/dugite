@@ -395,26 +395,31 @@ pub async fn import_snapshot(
         );
     }
 
-    // Step 8: Clear stale UTxO store and dugite ledger snapshots.
+    // Step 8: Clear stale dugite ledger snapshots, then the UTxO store.
     //
     // The on-disk LSM UTxO store and any `ledger-snapshot*.bin` reference the
     // previous immutable tip; left in place they would leave phantom UTxOs and
     // cause invalid transaction propagation. The newly-placed haskell-ledger/
     // directory is intentionally kept — Node::new reads from it on startup.
-    let utxo_store_path = database_path.join("utxo-store");
-    if utxo_store_path.exists() {
-        info!("Removing stale UTxO store (will be rebuilt during replay)");
-        if let Err(e) = fs::remove_dir_all(&utxo_store_path) {
-            warn!(error = %e, "Failed to remove UTxO store directory");
-        }
-    }
+    //
+    // Ledger snapshots go FIRST and every removal must succeed: an LSM-mode
+    // ledger snapshot keeps its UTxOs in the store, so one left behind over a
+    // removed store would describe a UTxO set that no longer exists.
     for entry in fs::read_dir(database_path).into_iter().flatten().flatten() {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        if name_str.starts_with("ledger-snapshot") && name_str.ends_with(".bin") {
+        if name_str.starts_with("ledger-snapshot") {
             info!(file = %name_str, "Removing stale ledger snapshot");
-            let _ = fs::remove_file(entry.path());
+            fs::remove_file(entry.path()).with_context(|| {
+                format!("removing stale ledger snapshot {}", entry.path().display())
+            })?;
         }
+    }
+    let utxo_store_path = database_path.join("utxo-store");
+    if utxo_store_path.exists() {
+        info!("Removing stale UTxO store (will be rebuilt during replay)");
+        fs::remove_dir_all(&utxo_store_path)
+            .with_context(|| format!("removing stale UTxO store {}", utxo_store_path.display()))?;
     }
 
     // Step 9: Clean up the temporary download directory.

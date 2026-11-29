@@ -117,8 +117,7 @@ async fn crash_after_a_spend_replays_the_volatile_block() {
     let mut h = Harness::new_with(PV, 2, lsm_storage()).await;
     let mut tip = h.bootstrap(Era::Conway, PV).await;
     let mut block_no = 1;
-    // k = 2: enough blocks for the ImmutableDB to hold some, so the ledger
-    // snapshot is a valid anchor on restart.
+    // k = 2: enough blocks for the ImmutableDB to hold some.
     while h
         .node
         .chain_db
@@ -147,6 +146,12 @@ async fn crash_after_a_spend_replays_the_volatile_block() {
     }
     h.node.save_ledger_snapshot().await;
     let snapshot_tip = tip;
+    // k (2) blocks on it, so the restart starts from that snapshot: a start
+    // point must be k blocks deep.
+    for _ in 0..2 {
+        block_no += 1;
+        tip = extend(&mut h, tip.0 + 1, block_no, tip.1).await;
+    }
 
     // The honest spend, applied live with full validation.
     let tx = signed_spend(&sk, input.clone(), 10_000_000);

@@ -270,7 +270,9 @@ struct RunArgs {
     #[arg(long, default_value = "536870912")]
     mempool_max_bytes: usize,
 
-    /// Maximum number of ledger snapshots to retain on disk
+    /// Newest ledger snapshots always kept. Also kept: the snapshot a restart
+    /// would start from (k blocks deep on the selected chain, or on the
+    /// immutable chain) and every snapshot newer than it
     #[arg(long, default_value = "2")]
     snapshot_max_retained: usize,
 

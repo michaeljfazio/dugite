@@ -79,7 +79,18 @@ impl SnapshotMetadata {
     }
 }
 
+/// The suffix of the directory a snapshot is built in before it is renamed
+/// into place. [`list_snapshots`] never returns such a directory.
+pub const STAGING_SUFFIX: &str = ".staging";
+
 /// Save a snapshot by hard-linking run files and writing metadata.
+///
+/// The snapshot is built in `<name>.staging` and then renamed to `<name>`
+/// (replacing any snapshot of that name), so `<name>` is always either the
+/// previous snapshot, missing, or the complete new one: a process crash
+/// part-way never leaves a `<name>` whose metadata names files it lacks.
+/// The rename is ordered by a directory sync; the snapshot's files are not
+/// fsynced, so a power loss is not covered.
 pub fn save_snapshot(
     active_dir: &Path,
     snapshots_dir: &Path,
@@ -87,7 +98,11 @@ pub fn save_snapshot(
     label: &str,
     metadata: &SnapshotMetadata,
 ) -> Result<()> {
-    let snap_dir = snapshots_dir.join(name);
+    let staging = format!("{name}{STAGING_SUFFIX}");
+    let snap_dir = snapshots_dir.join(&staging);
+    if snap_dir.exists() {
+        fs::remove_dir_all(&snap_dir)?;
+    }
     fs::create_dir_all(&snap_dir)?;
 
     // Hard-link all run files
@@ -95,15 +110,31 @@ pub fn save_snapshot(
         hard_link_run(active_dir, &snap_dir, run_id)?;
     }
 
-    // Write metadata
+    // Write the label as a convenience file
+    fs::write(snap_dir.join("label.txt"), label)?;
+
+    // Write metadata last: a staging directory without it is never renamed.
     let meta_path = snap_dir.join("metadata.bin");
     let meta_bytes = metadata.to_bytes()?;
     fs::write(meta_path, meta_bytes)?;
 
-    // Write the label as a convenience file
-    fs::write(snap_dir.join("label.txt"), label)?;
+    rename_snapshot(snapshots_dir, &staging, name)
+}
 
-    Ok(())
+/// The names of the complete snapshots in `snapshots_dir`, sorted. A
+/// directory still being built (see [`save_snapshot`]) is not one.
+pub fn list_snapshots(snapshots_dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(snapshots_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| e.file_name().to_str().map(str::to_string))
+        .filter(|n| !n.ends_with(STAGING_SUFFIX))
+        .filter(|n| snapshots_dir.join(n).join("metadata.bin").exists())
+        .collect();
+    names.sort();
+    names
 }
 
 /// Load snapshot metadata.
