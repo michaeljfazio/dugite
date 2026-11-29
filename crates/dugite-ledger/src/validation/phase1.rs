@@ -3081,6 +3081,51 @@ mod tests {
         );
     }
 
+    /// Per-tx limit boundary with an overlapping TxIn (legal from PV11): the
+    /// spent input's own script is also listed as a reference input. The union
+    /// by TxIn counts it once, so exactly 204,800 bytes is at the cap and
+    /// 204,801 is one over, with `actual` reporting the once-counted size.
+    #[test]
+    fn test_ref_script_size_per_tx_cap_with_overlapping_txin() {
+        for (len, over) in [(204_800usize, false), (204_801, true)] {
+            let (mut utxo_set, mut tx, input) = make_valid_tx();
+            let mut utxo_output = utxo_set.lookup(&input).unwrap().clone();
+            utxo_output.script_ref =
+                Some(dugite_primitives::transaction::ScriptRef::PlutusV3(vec![
+                    0u8;
+                    len
+                ]));
+            utxo_set.insert(input.clone(), utxo_output);
+            tx.body.reference_inputs = vec![input.clone()];
+            tx.body.fee = Lovelace(0);
+            tx.body.outputs[0].value = Value::lovelace(10_000_000);
+
+            let mut params = ProtocolParameters::mainnet_defaults();
+            params.protocol_version_major = 11;
+            let errors = validate_transaction(&tx, &utxo_set, &params, 100, 300, None)
+                .err()
+                .unwrap_or_default();
+            let hit = errors.iter().find_map(|e| match e {
+                ValidationError::RefScriptsSizeTooBig { maximum, actual } => {
+                    Some((*maximum, *actual))
+                }
+                _ => None,
+            });
+            if over {
+                assert_eq!(
+                    hit,
+                    Some((204_800, 204_801)),
+                    "overlapped 204,801-byte script is counted once and is one over, got {errors:?}"
+                );
+            } else {
+                assert_eq!(
+                    hit, None,
+                    "overlapped 204,800-byte script is exactly at the cap, got {errors:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn test_ref_script_size_skipped_pre_conway() {
         // The cap is a Conway-era constant (`ppMaxRefScriptSizePerTxG`) — it

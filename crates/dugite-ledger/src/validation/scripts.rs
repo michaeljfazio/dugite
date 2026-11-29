@@ -2534,6 +2534,40 @@ mod tests {
         );
     }
 
+    /// Fee exactness for the overlap: the tiered fee of a TxIn listed as both a
+    /// spending and a reference input equals the fee of that TxIn listed once.
+    /// 30,000 bytes at base 15: tier 1 = 25,600 * 15 = 384,000; the remaining
+    /// 4,400 bytes at 15 * 6/5 = 18 is 79,200; total 463,200. Counting the
+    /// overlap twice (60,000 bytes) would price 3 tiers' worth and overcharge.
+    #[test]
+    fn test_ref_script_fee_overlapping_txin_priced_once() {
+        let shared_input = tx_input(0x9B);
+        let mut output = simple_output();
+        output.script_ref = Some(ScriptRef::PlutusV2(vec![0x01u8; 30_000]));
+        let mut utxo_set = UtxoSet::new();
+        utxo_set.insert(shared_input.clone(), output);
+        let base = dugite_primitives::transaction::Rational {
+            numerator: 15,
+            denominator: 1,
+        };
+
+        let once = ref_script_fee(std::slice::from_ref(&shared_input), &[], &utxo_set, &base);
+        let overlapped = ref_script_fee(
+            std::slice::from_ref(&shared_input),
+            std::slice::from_ref(&shared_input),
+            &utxo_set,
+            &base,
+        );
+        assert_eq!(
+            once, 463_200,
+            "exact tiered fee for 30,000 bytes at base 15"
+        );
+        assert_eq!(
+            overlapped, once,
+            "the overlapping TxIn must be priced once, not twice"
+        );
+    }
+
     /// Boundary test: exactly one full 25,600-byte tier at PV=10.
     /// Haskell tierRefScriptFee: n < sizeIncrement → Coin $ floor (acc + toRational n * curTierPrice)
     /// For n=25,600 at base=15: fee = floor(0 + 25600 * 15) = 384,000.
