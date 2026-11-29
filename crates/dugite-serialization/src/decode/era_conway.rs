@@ -52,6 +52,10 @@
 
 use crate::decode::era_alonzo::{pd_finish, PdKind};
 use crate::decode::era_shelley::DecodeMode;
+use crate::decode::header_fields::{
+    read_header_bytes, read_header_hash32, read_prev_hash, read_protocol_major, read_vrf_cert,
+    read_word32,
+};
 use crate::decode::helpers::{read_hash28, read_hash32, read_lovelace};
 use crate::decode::raw::KeepRaw;
 use crate::decode::reader::Reader;
@@ -353,8 +357,6 @@ pub(crate) fn decode_conway_header_inner(
     // Conway header_body = array(10).
     // Dijkstra may add an optional 11th element: prevNonce (bytes(32) or null).
     // We accept array(10) or array(11) to handle both.
-    // Capture raw bytes (the KES-signed message) — includes the 11th element.
-    let body_start = r.position();
     // Haskell's Praos `HeaderBody` is `RecD HeaderBody` (`Praos/BlockHeader.hs:206`), also
     // ungated: a definite array(10), or `9f ff` with the ten fields as siblings. Only
     // Dijkstra carries the optional 11th `prevNonce` element.
@@ -378,17 +380,17 @@ pub(crate) fn decode_conway_header_inner(
     // 1: slot
     let slot = r.read_uint()?;
     // 2: prev_hash (32-byte bytes or null)
-    let prev_hash = read_optional_hash32(r)?;
+    let prev_hash = read_prev_hash(r)?;
     // 3: issuer_vkey (32 bytes)
-    let issuer_vkey = r.read_bytes_owned()?;
+    let issuer_vkey = read_header_bytes(r)?;
     // 4: vrf_vkey (32 bytes)
-    let vrf_vkey = r.read_bytes_owned()?;
+    let vrf_vkey = read_header_bytes(r)?;
     // 5: vrf_result = [output_bytes, proof_bytes] (single combined Praos cert)
     let (vrf_output, vrf_proof) = read_vrf_cert(r)?;
-    // 6: block_body_size
-    let body_size = r.read_uint()?;
+    // 6: block_body_size (`Word32`)
+    let body_size = read_word32(r, "body size")?;
     // 7: block_body_hash (32 bytes)
-    let body_hash = read_hash32(r)?;
+    let body_hash = read_header_hash32(r)?;
     // 8: operational_cert = [hot_vkey, seq_num, kes_period, sigma]
     let op_cert = read_operational_cert(r)?;
     // 9: protocol_version = [major, minor]
@@ -415,16 +417,10 @@ pub(crate) fn decode_conway_header_inner(
 
     // The KES signature covers `serialize' (pvMajor ..) headerBody` (`SignableRepresentation
     // (HeaderBody c)`, `Praos/BlockHeader.hs:117`): Haskell re-encodes the decoded body, so
-    // the wire bytes are the signed message only when they are the canonical encoding. The
-    // `9f ff` form is not, so it carries no wire bytes and verification re-encodes.
-    let raw_header_body = if break_first {
-        None
-    } else {
-        Some(r.slice_from(body_start).to_vec())
-    };
+    // verification re-encodes these decoded fields and never reads the wire bytes.
 
     // KES signature (second element of outer array)
-    let kes_signature = r.read_bytes_owned()?;
+    let kes_signature = read_header_bytes(r)?;
 
     Ok(BlockHeader {
         header_hash: Hash32::ZERO, // filled in by caller after blake2b_256(raw)
@@ -453,7 +449,6 @@ pub(crate) fn decode_conway_header_inner(
         },
         nonce_vrf_proof: Vec::new(), // Praos has no separate nonce proof
         prev_nonce,
-        raw_header_body,
     })
 }
 
@@ -469,41 +464,21 @@ fn read_optional_hash32_nullable(r: &mut Reader<'_>) -> Result<Option<Hash32>, S
         r.read_null()?;
         Ok(None)
     } else {
-        Ok(Some(read_hash32(r)?))
+        Ok(Some(read_header_hash32(r)?))
     }
-}
-
-fn read_optional_hash32(r: &mut Reader<'_>) -> Result<Hash32, SerializationError> {
-    let ty = r.peek_major()?;
-    if ty == Type::Null {
-        r.read_null()?;
-        Ok(Hash32::ZERO)
-    } else {
-        read_hash32(r)
-    }
-}
-
-fn read_vrf_cert(r: &mut Reader<'_>) -> Result<(Vec<u8>, Vec<u8>), SerializationError> {
-    let arr_len = r.read_array_header()?;
-    if !matches!(arr_len, Some(2)) {
-        return Err(SerializationError::CborDecode(format!(
-            "vrf_cert: expected array(2), got {arr_len:?}"
-        )));
-    }
-    let output = r.read_bytes_owned()?;
-    let proof = r.read_bytes_owned()?;
-    Ok((output, proof))
 }
 
 pub(crate) fn read_operational_cert(
     r: &mut Reader<'_>,
 ) -> Result<OperationalCert, SerializationError> {
     // operational_cert = [hot_vkey(32), seq_num, kes_period, sigma(64)]
+    // `CBORGroup` (`decodeRecordNamed`): definite or `9f <4 fields> ff`.
     let indef = r.read_record_header("operational_cert", 4)?;
-    let hot_vkey = r.read_bytes_owned()?;
+    let hot_vkey = read_header_bytes(r)?;
+    // `Word64` counter, `KESPeriod` (decodeWord)
     let sequence_number = r.read_uint()?;
     let kes_period = r.read_uint()?;
-    let sigma = r.read_bytes_owned()?;
+    let sigma = read_header_bytes(r)?;
     r.close_record(indef)?;
     Ok(OperationalCert {
         hot_vkey,
@@ -516,9 +491,10 @@ pub(crate) fn read_operational_cert(
 pub(crate) fn read_protocol_version(
     r: &mut Reader<'_>,
 ) -> Result<ProtocolVersion, SerializationError> {
+    // `CBORGroup ProtVer` (`BaseTypes.hs:211-244`): `Version` then `Word32`.
     let indef = r.read_record_header("protocol_version", 2)?;
-    let major = r.read_uint()?;
-    let minor = r.read_uint()?;
+    let major = read_protocol_major(r)?;
+    let minor = read_word32(r, "protocol minor")?;
     r.close_record(indef)?;
     Ok(ProtocolVersion { major, minor })
 }

@@ -92,11 +92,18 @@ pub fn encode_tpraos_header_body(header: &BlockHeader) -> Vec<u8> {
     buf
 }
 
-/// The bytes the KES signature covers when a header carries no wire bytes: Haskell's
-/// `serialize' (pvMajor ..) headerBody`, the canonical encoding of the era's header body.
+/// The bytes the KES signature covers: Haskell's `serialize' (pvMajor ..) headerBody`
+/// (`Praos/BlockHeader.hs:117`, `TPraos/BlockHeader.hs:170-171`), the canonical encoding of the
+/// DECODED header body, whatever wire form it arrived in. This is the only KES message: the
+/// wire bytes are never signed-over input.
+///
 /// A TPraos header carries a nonce VRF proof (two certificates, 15 fields); a Praos header has
 /// a single certificate and an empty `nonce_vrf_proof` (10 fields). The decoders set it that
 /// way, so the header's own shape picks the encoder, not its protocol version.
+///
+/// The Praos encoder emits Haskell's ten-field `HeaderBody`. dugite's Dijkstra decoder also
+/// takes an eleven-element body (`prevNonce`) that Haskell's `RecD HeaderBody` refuses; such a
+/// header re-encodes to ten fields and so fails KES, the same verdict (reject) as Haskell's.
 pub fn encode_header_body_for_kes(header: &BlockHeader) -> Vec<u8> {
     if !header.nonce_vrf_proof.is_empty() {
         encode_tpraos_header_body(header)
@@ -336,7 +343,6 @@ mod tests {
             nonce_vrf_output: vec![],
             nonce_vrf_proof: vec![],
             prev_nonce: None,
-            raw_header_body: None,
         }
     }
 

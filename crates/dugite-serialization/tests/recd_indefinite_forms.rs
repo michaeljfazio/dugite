@@ -575,13 +575,12 @@ fn praos_header_and_body_take_the_break_first_form_at_every_version() {
     }
 
     // The KES signature covers the CANONICAL re-encoding of the body (`serialize'`), never
-    // the wire bytes, so a body that is not the canonical encoding carries none.
+    // the wire bytes, so both forms decode to the same header and the same KES message.
     let canonical = decode_wrapped_block_header(&wrap_header(era, &h_def)).unwrap();
-    assert!(canonical.raw_header_body.is_some());
     let odd = decode_wrapped_block_header(&wrap_header(era, &h_bf_body)).unwrap();
-    assert!(
-        odd.raw_header_body.is_none(),
-        "no wire bytes for a `9f ff` body"
+    assert_eq!(
+        dugite_serialization::encode_header_body_for_kes(&canonical),
+        dugite_serialization::encode_header_body_for_kes(&odd),
     );
     // the same header, so the same fields
     assert_eq!(canonical.slot, odd.slot);
@@ -632,9 +631,10 @@ fn tpraos_header_accepts_the_field_reading_form_only() {
         ok(&header).unwrap();
         let d = ok(&h_after_body).unwrap_or_else(|e| panic!("{name}: `9f .. ff` body: {e}"));
         ok(&h_after_both).unwrap_or_else(|e| panic!("{name}: `9f .. ff` header: {e}"));
-        assert!(
-            d.raw_header_body.is_none(),
-            "{name}: no wire bytes for an indefinite body"
+        assert_eq!(
+            dugite_serialization::encode_header_body_for_kes(&d),
+            body,
+            "{name}: an indefinite body re-encodes to the canonical one"
         );
         assert!(ok(&h_bf_body).is_err(), "{name}: `9f ff` body");
         assert!(ok(&h_bf_header).is_err(), "{name}: `9f ff` header");
