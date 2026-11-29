@@ -888,6 +888,12 @@ pub(crate) fn decode_alonzo_witness_set(
         }
     }
 
+    crate::decode::helpers::collapse_address_witnesses(
+        era,
+        &mut vkey_witnesses,
+        &mut bootstrap_witnesses,
+    )?;
+
     Ok(TransactionWitnessSet {
         vkey_witnesses,
         native_scripts,

@@ -5,7 +5,19 @@
 //! (e.g., mainnet with ~20M entries). Matches Haskell cardano-node's UTxO-HD design.
 //!
 //! Key encoding: TransactionInput → 36 bytes (32-byte tx_hash + 4-byte index BE)
-//! Value encoding: TransactionOutput → bincode serialization
+//! Value encoding: TransactionOutput → bincode serialization, including a
+//! native reference script's original bytes (`ScriptRef::NativeScript`'s
+//! `raw_cbor`).
+//!
+//! # Schema version
+//!
+//! The value layout is versioned by [`UTXO_STORE_SCHEMA_VERSION`], recorded in
+//! a [`SCHEMA_FILE`] marker in the store's root directory. A store created
+//! before the marker existed (schema 1: a native reference script was stored
+//! without its original bytes) has none.
+//! [`UtxoStore::check_schema`] rejects a store whose marker is absent or
+//! different, so old values are never read as the new layout: the node wipes
+//! such a store and replays (see `utxo_store_is_usable` in dugite-node).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -77,6 +89,21 @@ fn decode_key(key: &Key) -> Option<TransactionInput> {
     })
 }
 
+/// Layout version of the values in this store.
+///
+/// * 1 (implicit, no marker file): bincode of `TransactionOutput` with
+///   `ScriptRef::NativeScript` holding the script tree only.
+/// * 2: `ScriptRef::NativeScript` also holds the script's original bytes
+///   (#1275), which its hash and its reference-script fee are taken over.
+pub const UTXO_STORE_SCHEMA_VERSION: u32 = 2;
+
+/// Marker file in the store root holding [`UTXO_STORE_SCHEMA_VERSION`].
+pub const SCHEMA_FILE: &str = "UTXO_SCHEMA_VERSION";
+
+/// The temporary file [`SCHEMA_FILE`] is written to before it is renamed into
+/// place.
+const SCHEMA_TMP_FILE: &str = "UTXO_SCHEMA_VERSION.tmp";
+
 #[inline]
 fn encode_value(output: &TransactionOutput) -> Value {
     let data = bincode::serialize(output).expect("TransactionOutput serialization should not fail");
@@ -116,10 +143,93 @@ impl UtxoStore {
         }
     }
 
+    /// Check that the store at `path` holds values in the current layout.
+    ///
+    /// * No directory, or an empty one: `Ok(())` (a new store is created in
+    ///   the current layout).
+    /// * A marker naming [`UTXO_STORE_SCHEMA_VERSION`]: `Ok(())`.
+    /// * Anything else, including an existing store with no marker (every
+    ///   store written before the marker existed): `Err(SchemaMismatch)`.
+    ///   Reading such a store would decode every value as the wrong layout.
+    pub fn check_schema(path: impl AsRef<Path>) -> Result<(), UtxoStoreError> {
+        let path = path.as_ref();
+        if Self::is_new_store_dir(path)? {
+            return Ok(());
+        }
+        let found = match std::fs::read_to_string(path.join(SCHEMA_FILE)) {
+            Ok(text) => Some(text.trim().to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(UtxoStoreError::Io(e)),
+        };
+        if found.as_deref() == Some(UTXO_STORE_SCHEMA_VERSION.to_string().as_str()) {
+            Ok(())
+        } else {
+            Err(UtxoStoreError::SchemaMismatch {
+                path: path.to_path_buf(),
+                found: found.unwrap_or_else(|| "none (schema 1)".to_string()),
+                expected: UTXO_STORE_SCHEMA_VERSION,
+            })
+        }
+    }
+
+    /// True when `path` does not exist, is empty, or holds nothing but the
+    /// marker's temporary file: [`Self::prepare_dir`] writes that file first,
+    /// so a directory holding only it was left by a crash before the rename,
+    /// and nothing was ever written to the tree.
+    fn is_new_store_dir(path: &Path) -> Result<bool, UtxoStoreError> {
+        match std::fs::read_dir(path) {
+            Ok(entries) => {
+                for entry in entries {
+                    if entry?.file_name() != SCHEMA_TMP_FILE {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(e) => Err(UtxoStoreError::Io(e)),
+        }
+    }
+
+    /// Verify the schema of the store at `path` (see [`Self::check_schema`]),
+    /// or create the directory with a current marker when it is new.
+    fn prepare_dir(path: &Path) -> Result<(), UtxoStoreError> {
+        if !Self::is_new_store_dir(path)? {
+            return Self::check_schema(path);
+        }
+        std::fs::create_dir_all(path)?;
+        // Written before the tree, so no value can exist without a marker, and
+        // made durable first: file contents, then the rename, then the
+        // directory entry. A crash leaves the store directory empty, holding
+        // only the temporary file (both a new store next time, see
+        // `is_new_store_dir`), or holding a complete marker.
+        let tmp = path.join(SCHEMA_TMP_FILE);
+        {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(format!("{UTXO_STORE_SCHEMA_VERSION}\n").as_bytes())?;
+            file.sync_all()?;
+        }
+        std::fs::rename(&tmp, path.join(SCHEMA_FILE))?;
+        // A directory cannot be opened as a file on Windows.
+        #[cfg(unix)]
+        {
+            std::fs::File::open(path)?.sync_all()?;
+            // The store directory's own entry, when `create_dir_all` made it.
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::File::open(parent)?.sync_all()?;
+            }
+        }
+        Ok(())
+    }
+
     /// Open or create a UTxO store at the given path.
+    ///
+    /// Fails with [`UtxoStoreError::SchemaMismatch`] for a store written in an
+    /// older value layout.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, UtxoStoreError> {
         let path = path.as_ref().to_path_buf();
-        std::fs::create_dir_all(&path)?;
+        Self::prepare_dir(&path)?;
         let tree = LsmTree::open(&path, utxo_lsm_config())?;
         Ok(Self::from_tree(tree, path))
     }
@@ -135,7 +245,7 @@ impl UtxoStore {
         bloom_filter_bits_per_key: u32,
     ) -> Result<Self, UtxoStoreError> {
         let path = path.as_ref().to_path_buf();
-        std::fs::create_dir_all(&path)?;
+        Self::prepare_dir(&path)?;
         let config = LsmConfig {
             memtable_size: memtable_size_mb as usize * 1024 * 1024,
             block_cache_size: block_cache_size_mb as usize * 1024 * 1024,
@@ -147,11 +257,15 @@ impl UtxoStore {
     }
 
     /// Open a UTxO store from a persistent snapshot.
+    ///
+    /// The snapshot lives inside the store directory, so the store's marker
+    /// describes it: a store without a current marker is rejected.
     pub fn open_from_snapshot(
         path: impl AsRef<Path>,
         snapshot_name: &str,
     ) -> Result<Self, UtxoStoreError> {
         let path = path.as_ref().to_path_buf();
+        Self::check_schema(&path)?;
         let tree = LsmTree::open_snapshot(&path, snapshot_name)?;
         // count and address_index will be populated by the caller via
         // count_entries() / rebuild_address_index().
@@ -169,6 +283,7 @@ impl UtxoStore {
     pub fn new_temp() -> Result<Self, UtxoStoreError> {
         let dir = tempfile::tempdir().map_err(UtxoStoreError::Io)?;
         let path = dir.path().to_path_buf();
+        Self::prepare_dir(&path)?;
         let tree = LsmTree::open(&path, LsmConfig::default())?;
         Ok(UtxoStore {
             tree,
@@ -865,6 +980,16 @@ pub enum UtxoStoreError {
     Io(#[from] std::io::Error),
     #[error("LSM error: {0}")]
     Lsm(#[from] dugite_lsm::Error),
+    /// The store's values are in a different layout than this binary writes.
+    #[error(
+        "UTxO store at {path} has schema {found}, this node needs schema {expected}; \
+         the store must be rebuilt"
+    )]
+    SchemaMismatch {
+        path: PathBuf,
+        found: String,
+        expected: u32,
+    },
 }
 
 #[cfg(test)]
@@ -1555,6 +1680,130 @@ mod tests {
         let missing = make_input(0xEE, 0);
         assert_eq!(store.lookup(&missing), None);
         assert!(!store.contains(&missing));
+    }
+
+    // ===================================================================
+    //  #1275: the value layout is versioned by a schema marker
+    // ===================================================================
+
+    /// An output whose native reference script carries non-canonical
+    /// original bytes: `RequireTimeStart 1` as an indefinite-length array.
+    fn output_with_script_bytes() -> TransactionOutput {
+        let mut out = make_output(3_000_000);
+        out.script_ref = Some(dugite_primitives::transaction::ScriptRef::NativeScript {
+            script: dugite_primitives::transaction::NativeScript::InvalidBefore(
+                dugite_primitives::time::SlotNo(1),
+            ),
+            raw_cbor: Some(vec![0x9f, 0x04, 0x01, 0xff]),
+        });
+        out
+    }
+
+    #[test]
+    fn test_script_bytes_survive_reopen_and_store_snapshot() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("utxo");
+        let input = make_input(0x42, 0);
+        let out = output_with_script_bytes();
+        {
+            let mut store = UtxoStore::open(&path).unwrap();
+            store.insert(input.clone(), out.clone());
+            store.save_snapshot("s").unwrap();
+        }
+        let store = UtxoStore::open(&path).unwrap();
+        assert_eq!(store.lookup(&input), Some(out.clone()));
+        drop(store);
+        let snap = UtxoStore::open_from_snapshot(&path, "s").unwrap();
+        assert_eq!(snap.lookup(&input), Some(out));
+    }
+
+    #[test]
+    fn test_new_store_records_current_schema() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("utxo");
+        UtxoStore::check_schema(&path).expect("a missing directory is a new store");
+        drop(UtxoStore::open(&path).unwrap());
+        let marker = std::fs::read_to_string(path.join(SCHEMA_FILE)).unwrap();
+        assert_eq!(marker.trim(), UTXO_STORE_SCHEMA_VERSION.to_string());
+        UtxoStore::check_schema(&path).unwrap();
+        // An existing empty directory is also a new store.
+        let empty = dir.path().join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        drop(UtxoStore::open(&empty).unwrap());
+        UtxoStore::check_schema(&empty).unwrap();
+    }
+
+    /// A store written before the marker existed has its LSM files and no
+    /// marker. Every open path must refuse it rather than decode its values as
+    /// the new layout.
+    #[test]
+    fn test_dir_left_by_a_crash_before_the_marker_rename_is_a_new_store() {
+        // `prepare_dir` writes the marker's temporary file and renames it.
+        // A crash between the two leaves a directory holding only that file,
+        // and nothing in the tree. It must open as a new store, not be
+        // refused as an older layout.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("utxo-store");
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join(SCHEMA_TMP_FILE), "2").unwrap();
+        let store = UtxoStore::open(&path).expect("a crash before the rename leaves a new store");
+        drop(store);
+        let marker = std::fs::read_to_string(path.join(SCHEMA_FILE)).unwrap();
+        assert_eq!(marker.trim(), UTXO_STORE_SCHEMA_VERSION.to_string());
+        assert!(!path.join(SCHEMA_TMP_FILE).exists());
+
+        // A directory holding anything else is still not new.
+        let other = dir.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join(SCHEMA_TMP_FILE), "2").unwrap();
+        std::fs::write(other.join("MANIFEST"), "x").unwrap();
+        assert!(matches!(
+            UtxoStore::open(&other),
+            Err(UtxoStoreError::SchemaMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn test_store_without_marker_is_rejected_by_every_open() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("utxo");
+        {
+            let mut store = UtxoStore::open(&path).unwrap();
+            store.insert(make_input(0x01, 0), make_output(1));
+            store.save_snapshot("ledger").unwrap();
+        }
+        std::fs::remove_file(path.join(SCHEMA_FILE)).unwrap();
+
+        let is_mismatch = |r: Result<UtxoStore, UtxoStoreError>| {
+            matches!(r, Err(UtxoStoreError::SchemaMismatch { .. }))
+        };
+        assert!(matches!(
+            UtxoStore::check_schema(&path),
+            Err(UtxoStoreError::SchemaMismatch { .. })
+        ));
+        assert!(is_mismatch(UtxoStore::open(&path)));
+        assert!(is_mismatch(UtxoStore::open_with_config(&path, 1, 1, 10)));
+        assert!(is_mismatch(UtxoStore::open_from_snapshot(&path, "ledger")));
+        assert!(
+            !path.join(SCHEMA_FILE).exists(),
+            "a rejected open must not stamp the old store as current"
+        );
+    }
+
+    #[test]
+    fn test_store_with_other_schema_is_rejected() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("utxo");
+        drop(UtxoStore::open(&path).unwrap());
+        std::fs::write(path.join(SCHEMA_FILE), "1\n").unwrap();
+        let err = UtxoStore::open(&path).unwrap_err();
+        let UtxoStoreError::SchemaMismatch {
+            found, expected, ..
+        } = err
+        else {
+            panic!("expected SchemaMismatch, got {err:?}");
+        };
+        assert_eq!((found.as_str(), expected), ("1", UTXO_STORE_SCHEMA_VERSION));
     }
 
     // ===================================================================

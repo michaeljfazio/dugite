@@ -1145,6 +1145,12 @@ fn decode_shelley_witness_set(
         Ok(())
     })?;
 
+    crate::decode::helpers::collapse_address_witnesses(
+        Era::Shelley,
+        &mut vkey_witnesses,
+        &mut bootstrap_witnesses,
+    )?;
+
     Ok(TransactionWitnessSet {
         vkey_witnesses,
         native_scripts,

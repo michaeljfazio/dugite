@@ -747,7 +747,6 @@ pub(crate) fn utxo_to_snapshot(
         datum_hash,
         inline_datum,
         script_ref: output.script_ref.clone(),
-        raw_cbor: output.raw_cbor.clone(),
     }
 }
 
@@ -1079,11 +1078,10 @@ mod tests {
         assert_eq!(snap.lovelace, 7_654_321);
         assert!(snap.multi_asset.is_empty());
         assert!(snap.datum_hash.is_none());
-        assert!(snap.raw_cbor.is_none());
     }
 
     #[test]
-    fn utxo_to_snapshot_propagates_datum_hash_and_raw_cbor() {
+    fn utxo_to_snapshot_propagates_datum_hash() {
         use dugite_primitives::address::Address;
         use dugite_primitives::hash::DatumHash;
         use dugite_primitives::transaction::{OutputDatum, TransactionInput, TransactionOutput};
@@ -1108,7 +1106,6 @@ mod tests {
 
         let snap = utxo_to_snapshot(&input, &output);
         assert_eq!(snap.datum_hash.as_deref(), Some(&[0xCDu8; 32][..]));
-        assert_eq!(snap.raw_cbor.as_deref(), Some(raw.as_slice()));
     }
 
     #[test]
@@ -1120,7 +1117,7 @@ mod tests {
         use dugite_primitives::value::Value;
 
         // Only `OutputDatum::DatumHash` populates `snap.datum_hash`; inline
-        // datums travel via `raw_cbor` instead.  Locking that in prevents
+        // datums travel via `inline_datum` instead.  Locking that in prevents
         // accidental hash leakage from inline-datum outputs.
         let addr = Address::from_bytes(&enterprise_addr_bytes()).unwrap();
         let output = TransactionOutput {
@@ -1180,8 +1177,6 @@ mod tests {
             }
             other => panic!("Expected Some(PlutusV2), got {other:?}"),
         }
-        // raw_cbor must still be None (we didn't set it)
-        assert!(snap.raw_cbor.is_none());
     }
 
     // ─── Connection metric bridges ───────────────────────────────────────────
@@ -1724,6 +1719,102 @@ mod tests {
         assert!(
             result.is_err(),
             "expected a real Phase-1 rejection (input not found) — got {result:?}"
+        );
+    }
+    // ── #1288: a Plutus script supplied only by reference needs a redeemer ──
+    //
+    // `LedgerTxValidator::validate_tx` is the one call behind N2C
+    // LocalTxSubmission and N2N TxSubmission2 admission: an `Err` here means
+    // the tx never reaches `mempool.add_tx`, hence never the forge path.
+    // cardano-ledger f649f9751074d2ab3de033fc3912f29c9862c1f5,
+    // `Babbage/UTxO.hs:143-147` (scriptsProvided includes reference scripts) and
+    // `Alonzo/Rules/Utxow.hs:239-262` (`hasExactSetOfRedeemers`, run
+    // unconditionally by `babbageUtxowTransition`).
+
+    /// The attack: spend a UTxO locked by a PlutusV3 script that exists only as
+    /// the reference script of a bystander reference input, with no witness,
+    /// no redeemer and no collateral. Before the fix `validate_tx` returned `Ok`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn validate_tx_refuses_a_reference_script_spend_without_a_redeemer() {
+        use dugite_primitives::address::{Address, EnterpriseAddress};
+        use dugite_primitives::credentials::Credential;
+        use dugite_primitives::network::NetworkId;
+        use dugite_primitives::transaction::{OutputDatum, ScriptRef, TransactionOutput};
+
+        let script = vec![0x58u8, 0x04, 0x01, 0x02, 0x03, 0x04];
+        let script_hash = dugite_primitives::hash::blake2b_224_tagged(3, &script);
+        let locked = txin(0x31);
+        let bystander = txin(0x32);
+
+        let mut params = ProtocolParameters::mainnet_defaults();
+        params.protocol_version_major = 10;
+        let mut ledger_state = LedgerState::new(params.clone());
+        ledger_state.epochs.protocol_params = params;
+        ledger_state.utxo.utxo_set.insert(
+            locked.clone(),
+            TransactionOutput {
+                address: Address::Enterprise(EnterpriseAddress {
+                    network: NetworkId::Testnet,
+                    payment: Credential::Script(script_hash),
+                }),
+                value: dugite_primitives::value::Value::lovelace(50_000_000),
+                datum: OutputDatum::InlineDatum {
+                    data: dugite_primitives::transaction::PlutusData::Integer(0.into()),
+                    raw_cbor: None,
+                },
+                script_ref: None,
+                is_legacy: false,
+                raw_cbor: None,
+            },
+        );
+        ledger_state.utxo.utxo_set.insert(
+            bystander.clone(),
+            TransactionOutput {
+                script_ref: Some(ScriptRef::PlutusV3(script)),
+                ..txout(2_000_000)
+            },
+        );
+
+        let mut tx = {
+            let bytes = minimal_decodable_conway_tx_bytes();
+            dugite_serialization::decode_transaction(6, &bytes).expect("decode")
+        };
+        tx.body.inputs = vec![locked.clone()];
+        tx.body.reference_inputs = vec![bystander];
+        tx.body.outputs = vec![TransactionOutput {
+            address: Address::from_bytes(&[0x60u8; 29]).expect("testnet enterprise address"),
+            ..txout(49_800_000)
+        }];
+        tx.body.fee = Lovelace(200_000);
+        let tx_bytes = dugite_serialization::encode_transaction(&tx);
+
+        let ledger = Arc::new(RwLock::new(ledger_state));
+        let validator = LedgerTxValidator {
+            ledger: ledger.clone(),
+            slot_config: dugite_ledger::plutus::SlotConfig {
+                zero_time: 0,
+                zero_slot: 0,
+                slot_length: 1000,
+                safe_zone_horizon_slot: None,
+            },
+            metrics: Arc::new(crate::metrics::NodeMetrics::new()),
+            mempool: None,
+            network: NetworkId::Testnet,
+            era_history: Arc::new(RwLock::new(conway_era_history_for_test())),
+        };
+
+        let result = validator.validate_tx(6 /* Conway wire era index */, &tx_bytes);
+        assert!(
+            matches!(
+                result,
+                Err(TxValidationError::MissingSpendRedeemer { index: 0 })
+            ),
+            "a reference-script-locked spend with no redeemer must be refused for the missing \
+             Spend redeemer, got {result:?}"
+        );
+        assert!(
+            ledger.read().await.utxo.utxo_set.contains(&locked),
+            "the script-locked UTxO is untouched by a refused submission"
         );
     }
 }

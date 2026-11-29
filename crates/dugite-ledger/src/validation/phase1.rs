@@ -26,18 +26,21 @@
 //! - Rule 13 — native script evaluation
 //! - Rule 14 — Ed25519 vkey/bootstrap witness signature verification
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use dugite_primitives::credentials::Credential;
+use dugite_primitives::era::Era;
 use dugite_primitives::hash::{Hash28, Hash32};
 use dugite_primitives::protocol_params::ProtocolParameters;
-use dugite_primitives::transaction::{Certificate, OutputDatum, Transaction};
+use dugite_primitives::transaction::{
+    Certificate, NativeScript, OutputDatum, ScriptRef, Transaction,
+};
 
 use crate::utxo::UtxoLookup;
 
 use super::scripts::{
     collect_available_script_hashes, compute_min_fee, estimate_value_cbor_size,
-    evaluate_native_script,
+    evaluate_native_script_with_guards,
 };
 use super::size_check::expect_size;
 use super::ValidationError;
@@ -304,6 +307,294 @@ fn cert_required_script_witness(cert: &Certificate) -> Option<Hash28> {
 }
 
 // ---------------------------------------------------------------------------
+// Native-script evaluation (Haskell `ScriptWitnessNotValidatingUTXOW`)
+// ---------------------------------------------------------------------------
+
+/// The hashes of every script the transaction NEEDS: Haskell
+/// `getScriptsHashesNeeded (getScriptsNeeded utxo txBody)`.
+///
+/// Mirrors `getConwayScriptsNeeded` (`eras/conway/impl/src/Cardano/Ledger/
+/// Conway/UTxO.hs:62-105`, cardano-ledger f649f975): spending, withdrawing,
+/// certifying, minting, voting and proposing purposes. Dijkstra adds the
+/// guarding purpose (`getDijkstraScriptsNeeded`, `eras/dijkstra/impl/src/
+/// Cardano/Ledger/Dijkstra/UTxO.hs:174-184`): every script-credential guard.
+/// Earlier eras are subsets of this: their transactions cannot carry votes,
+/// proposals or guards, so those purposes contribute nothing there.
+///
+/// - Spending: the payment credential of each SPENDING input's output
+///   (`getSpendingScriptsNeeded`). Reference inputs are never authorised, so
+///   they need nothing; an input missing from the UTxO contributes nothing
+///   (it is reported elsewhere as `BadInputsUTxO`).
+/// - Certifying: `getScriptWitnessTxCert`, the same per-certificate rule as
+///   [`cert_required_script_witness`].
+pub(crate) fn script_hashes_needed(tx: &Transaction, utxo_set: &dyn UtxoLookup) -> HashSet<Hash28> {
+    let body = &tx.body;
+    let mut needed: HashSet<Hash28> = HashSet::new();
+    let script_of = |c: &Credential| match c {
+        Credential::Script(h) => Some(*h),
+        Credential::VerificationKey(_) => None,
+    };
+
+    for input in &body.inputs {
+        if let Some(utxo) = utxo_set.lookup(input) {
+            if let Some(h) = utxo.address.payment_credential().and_then(script_of) {
+                needed.insert(h);
+            }
+        }
+    }
+    for reward_account in body.withdrawals.keys() {
+        if let Some(h) = extract_reward_credential(reward_account)
+            .as_ref()
+            .and_then(script_of)
+        {
+            needed.insert(h);
+        }
+    }
+    for cert in &body.certificates {
+        if let Some(h) = cert_required_script_witness(cert) {
+            needed.insert(h);
+        }
+    }
+    needed.extend(body.mint.keys().copied());
+    for voter in body.voting_procedures.keys() {
+        match voter {
+            dugite_primitives::transaction::Voter::ConstitutionalCommittee(c)
+            | dugite_primitives::transaction::Voter::DRep(c) => {
+                if let Some(h) = script_of(c) {
+                    needed.insert(h);
+                }
+            }
+            dugite_primitives::transaction::Voter::StakePool(_) => {}
+        }
+    }
+    for proposal in &body.proposal_procedures {
+        use dugite_primitives::transaction::GovAction;
+        match &proposal.gov_action {
+            GovAction::ParameterChange {
+                policy_hash: Some(h),
+                ..
+            }
+            | GovAction::TreasuryWithdrawals {
+                policy_hash: Some(h),
+                ..
+            } => {
+                needed.insert(*h);
+            }
+            _ => {}
+        }
+    }
+    for guard in &body.guards {
+        if let Some(h) = script_of(guard) {
+            needed.insert(h);
+        }
+    }
+    needed
+}
+
+/// Every NATIVE script the transaction provides, keyed by its hash: the
+/// native part of Haskell's `ScriptsProvided`.
+///
+/// Before Babbage that is the witness set alone (`getScriptsProvided _ tx =
+/// ScriptsProvided (tx ^. witsTxL . scriptTxWitsL)`, `eras/shelley/impl/src/
+/// Cardano/Ledger/Shelley/UTxO.hs:171`, and `eras/alonzo/impl/src/Cardano/
+/// Ledger/Alonzo/UTxO.hs:119`). From Babbage on it is `getBabbageScriptsProvided`
+/// (`eras/babbage/impl/src/Cardano/Ledger/Babbage/UTxO.hs:136-146`):
+///
+/// ```haskell
+/// ins = (txBody ^. referenceInputsTxBodyL) `Set.union` (txBody ^. inputsTxBodyL)
+/// ans = getReferenceScripts utxo ins `Map.union` (tx ^. witsTxL . scriptTxWitsL)
+/// ```
+///
+/// so the reference scripts on spending AND reference inputs are provided
+/// exactly like witness scripts. A Dijkstra top-level transaction also takes
+/// the native reference scripts on its sub-transactions' inputs. See
+/// [`sub_tx_native_scripts_provided`] for what is deliberately left out
+/// (#1286, #1289).
+///
+/// Hashes are taken over each script's ORIGINAL bytes where they were
+/// decoded: the witness set's raw CBOR, and for a reference script the memo
+/// bytes it carries (`ScriptRef::NativeScript::raw_cbor`, persisted with the
+/// UTxO, #1275).
+pub(crate) fn native_scripts_provided(
+    tx: &Transaction,
+    utxo_set: &dyn UtxoLookup,
+) -> BTreeMap<Hash28, NativeScript> {
+    let mut provided: BTreeMap<Hash28, NativeScript> = BTreeMap::new();
+    let babbage_onwards = tx.era >= Era::Babbage;
+
+    // Reference scripts of the given inputs. Haskell's left-biased union puts
+    // them first; a hash names one script, so the order cannot change a result.
+    let add_refs =
+        |provided: &mut BTreeMap<Hash28, NativeScript>,
+         inputs: &[dugite_primitives::transaction::TransactionInput],
+         reference_inputs: &[dugite_primitives::transaction::TransactionInput]| {
+            for input in reference_inputs.iter().chain(inputs.iter()) {
+                if let Some(utxo) = utxo_set.lookup(input) {
+                    if let Some(
+                        script_ref @ ScriptRef::NativeScript {
+                            script: ns,
+                            raw_cbor: _,
+                        },
+                    ) = &utxo.script_ref
+                    {
+                        // Hash over the script's own original bytes (#1275), the
+                        // same function Rule 9b and the fee/size path use.
+                        let hash = super::scripts::compute_script_ref_hash(script_ref);
+                        provided.entry(hash).or_insert_with(|| ns.clone());
+                    }
+                }
+            }
+        };
+
+    if babbage_onwards {
+        add_refs(&mut provided, &tx.body.inputs, &tx.body.reference_inputs);
+    }
+    let witness_raws = super::scripts::witness_native_original_bytes(tx);
+    for (i, ns) in tx.witness_set.native_scripts.iter().enumerate() {
+        let original = witness_raws
+            .as_ref()
+            .and_then(|v| v.get(i))
+            .map(Vec::as_slice);
+        let hash = super::scripts::native_script_hash(ns, original);
+        provided.entry(hash).or_insert_with(|| ns.clone());
+    }
+    for (hash, ns) in sub_tx_native_scripts_provided(tx, utxo_set) {
+        provided.entry(hash).or_insert(ns);
+    }
+    provided
+}
+
+/// The native scripts a Dijkstra transaction's sub-transactions provide to the
+/// top level. These are ONLY the native reference scripts on each
+/// sub-transaction's spending and reference inputs. Each one is hashed over its
+/// original bytes, the memo bytes the script itself carries (#1275). Empty before Dijkstra,
+/// even when a hand-built transaction carries sub-transactions.
+///
+/// Haskell's `getDijkstraScriptsProvided`
+/// (`eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/UTxO.hs:153-172`) provides
+/// more than this. The rest is left out on purpose, failing closed:
+///
+/// - Sub-transaction WITNESS scripts (#1289). A sub-transaction keeps no raw
+///   witness CBOR, so dugite could hash its witness native scripts only over a
+///   re-encode, whereas Haskell hashes `originalBytes`. Both decoders accept a
+///   non-canonical (e.g. indefinite-length) native script, and its re-encode
+///   differs from the original. So a spender could supply a non-canonical S'
+///   for an input locked by hash(canonical S). Haskell finds hash(S') and
+///   rejects with MissingScriptWitnesses; a re-encode finds hash(S) and would
+///   accept. Leaving these scripts out turns a canonical sub-tx witness script
+///   into a false rejection until #1289 keeps the original bytes.
+/// - Sub-transaction PLUTUS scripts (#1286). The top-level Plutus pipeline
+///   (script versions, redeemer purposes, the has-Plutus gate) reads only
+///   top-level scripts. Counting them would accept a Plutus-locked input with
+///   no redeemer and no execution.
+pub(crate) fn sub_tx_native_scripts_provided(
+    tx: &Transaction,
+    utxo_set: &dyn UtxoLookup,
+) -> BTreeMap<Hash28, NativeScript> {
+    let mut provided: BTreeMap<Hash28, NativeScript> = BTreeMap::new();
+    if tx.era < Era::Dijkstra {
+        return provided;
+    }
+    for sub in &tx.body.sub_transactions {
+        for input in sub.reference_inputs.iter().chain(sub.inputs.iter()) {
+            if let Some(utxo) = utxo_set.lookup(input) {
+                if let Some(
+                    script_ref @ ScriptRef::NativeScript {
+                        script: ns,
+                        raw_cbor: _,
+                    },
+                ) = &utxo.script_ref
+                {
+                    let hash = super::scripts::compute_script_ref_hash(script_ref);
+                    provided.entry(hash).or_insert_with(|| ns.clone());
+                }
+            }
+        }
+    }
+    provided
+}
+
+/// The hashes, in ascending order, of the native scripts that fail: the set
+/// Haskell reports in `ScriptWitnessNotValidatingUTXOW`.
+///
+/// From Babbage on, `validateFailedBabbageScripts` (`eras/babbage/impl/src/
+/// Cardano/Ledger/Babbage/Rules/Utxow.hs:211-229`, cardano-ledger f649f975)
+/// evaluates every PROVIDED native script whose hash is NEEDED:
+///
+/// ```haskell
+/// Map.filterWithKey
+///   ( \scriptHash script -> case getNativeScript script of
+///       Nothing -> False
+///       Just nativeScript ->
+///         scriptHash `Set.member` neededHashes
+///           && not (validateNativeScript tx nativeScript) )
+///   scriptsProvided
+/// ```
+///
+/// `babbageUtxowTransition` runs it first among the UTXOW checks
+/// (`Utxow.hs:349`), and Conway uses that same transition
+/// (`eras/conway/impl/src/Cardano/Ledger/Conway/Rules/Utxow.hs:198`). Dijkstra
+/// runs it per level with each level's own needed set (`Rules/Utxow.hs:249`,
+/// `Rules/SubUtxow.hs:234`).
+///
+/// Before Babbage, `validateFailedNativeScripts` (`eras/shelley/impl/src/
+/// Cardano/Ledger/Shelley/Rules/Utxow.hs:366-373`, also called from Alonzo at
+/// `eras/alonzo/impl/src/Cardano/Ledger/Alonzo/Rules/Utxow.hs:326`) has NO
+/// needed filter: every witness native script is evaluated. An unneeded one is
+/// also `ExtraneousScriptWitnessesUTXOW` there, so the filter changes only
+/// which errors are reported, never the verdict.
+///
+/// `validateNativeScript` evaluates against the key hashes of the vkey
+/// witnesses only, never the bootstrap witnesses (`vhks = Set.map witVKeyHash
+/// (tx ^. witsTxL . addrTxWitsL)`), and against the transaction's own validity
+/// interval (`validateTimelock`, `eras/allegra/impl/src/Cardano/Ledger/Allegra/
+/// Tx.hs:104-109`). Dijkstra adds the declared guards for `RequireGuard`
+/// (`validateDijkstraNativeScript`, `eras/dijkstra/impl/src/Cardano/Ledger/
+/// Dijkstra/Tx.hs:327-337`); before Dijkstra `body.guards` is empty.
+pub(crate) fn failed_native_script_hashes(
+    tx: &Transaction,
+    utxo_set: &dyn UtxoLookup,
+) -> Vec<Hash28> {
+    let provided = native_scripts_provided(tx, utxo_set);
+    if provided.is_empty() {
+        return Vec::new();
+    }
+    let needed = if tx.era >= Era::Babbage {
+        Some(script_hashes_needed(tx, utxo_set))
+    } else {
+        None
+    };
+    let signers: HashSet<Hash32> = tx
+        .witness_set
+        .vkey_witnesses
+        .iter()
+        .map(|w| dugite_primitives::hash::blake2b_224(&w.vkey).to_hash32_padded())
+        .collect();
+    let guards: HashSet<Credential> = tx.body.guards.iter().cloned().collect();
+    // Issue #787: timelocks evaluate against the TX'S OWN validity interval
+    // (`invalid_before` = `validity_interval_start`, `invalid_hereafter` = `ttl`).
+    let invalid_before = tx.body.validity_interval_start;
+    let invalid_hereafter = tx.body.ttl;
+
+    // `provided` is a BTreeMap, so the failures come out in ascending hash
+    // order: the order of Haskell's `Set ScriptHash`.
+    provided
+        .iter()
+        .filter(|(hash, _)| needed.as_ref().is_none_or(|n| n.contains(hash)))
+        .filter(|(_, script)| {
+            !evaluate_native_script_with_guards(
+                script,
+                &signers,
+                invalid_before,
+                invalid_hereafter,
+                &guards,
+            )
+        })
+        .map(|(hash, _)| *hash)
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
 // Helper: check if the transaction involves any multi-asset tokens
 // ---------------------------------------------------------------------------
 
@@ -529,15 +820,20 @@ fn verify_single_witness<W: HasWitnessFields>(
 //     CBOR of `Address' (ATVerKey, VerKeyASD xpub, attrs)`).
 // ---------------------------------------------------------------------------
 
+/// First protocol version whose decoder requires a 32-byte bootstrap chain code.
+const BOOTSTRAP_CHAIN_CODE_SIZE_PV: u64 = 12;
+
 /// Verify one Byron bootstrap witness (structural + signature check).
 ///
-/// Step 1: Pre-flight: vkey must be 32 bytes, sig 64 bytes, chain_code 32 bytes.
+/// Step 1: Pre-flight: vkey must be 32 bytes, sig 64 bytes, and (from PV 12
+/// only) chain_code 32 bytes.
 /// Step 2: Ed25519 verify over `tx_hash_bytes` using the 32-byte `vkey` directly.
 ///
 /// Byron-input coverage is handled by `check_byron_input_witnesses`.
 fn verify_single_bootstrap_witness(
     bw: &dugite_primitives::transaction::BootstrapWitness,
     tx_hash_bytes: &[u8],
+    pv_major: u64,
 ) -> Option<ValidationError> {
     let vkey = &bw.vkey;
     let sig = &bw.signature;
@@ -552,7 +848,11 @@ fn verify_single_bootstrap_witness(
             sig.len(),
         )));
     }
-    if chain_code.len() != 32 {
+    // `instance DecCBOR ChainCode` (Keys/Bootstrap.hs, cardano-ledger
+    // f649f975) enforces 32 bytes only under `whenDecoderVersionAtLeast
+    // (natVersion @12)`; below that any length decodes, and the witness is
+    // judged by its signature and its address-root hash alone.
+    if pv_major >= BOOTSTRAP_CHAIN_CODE_SIZE_PV && chain_code.len() != 32 {
         return Some(ValidationError::InvalidWitnessSignature(format!(
             "bootstrap: malformed chain_code: {} bytes (expected 32)",
             chain_code.len(),
@@ -590,24 +890,13 @@ fn verify_single_bootstrap_witness(
 pub(crate) fn compute_bootstrap_root(vkey64: &[u8], attrs_cbor: &[u8]) -> Option<[u8; 28]> {
     use sha3::Digest as _;
 
-    // CBOR encode: array(3) [ uint(0), array(2)[uint(0), bytes(vkey64)], attrs_raw ]
+    // Haskell hard-codes the prefix `"\131\00\130\00\88\64"`
+    // (`bootstrapWitKeyHash`, Keys/Bootstrap.hs): array(3), uint(0), array(2),
+    // uint(0), bytes(64). The `0x58 0x40` length is a CONSTANT, not the length
+    // of what follows, so a chain code that is not 32 bytes (decodable before
+    // PV 12) is hashed under the same prefix.
     let mut buf = Vec::with_capacity(8 + vkey64.len() + attrs_cbor.len());
-    buf.push(0x83); // array(3)
-    buf.push(0x00); // uint(0) — AddrType::PubKey
-    buf.push(0x82); // array(2) — SpendingData::PubKey
-    buf.push(0x00); // uint(0)
-                    // bytes(vkey64) length encoding
-    let vkey_len = vkey64.len();
-    if vkey_len <= 23 {
-        buf.push(0x40 | vkey_len as u8);
-    } else if vkey_len <= 0xFF {
-        buf.push(0x58);
-        buf.push(vkey_len as u8);
-    } else {
-        buf.push(0x59);
-        buf.push((vkey_len >> 8) as u8);
-        buf.push(vkey_len as u8);
-    }
+    buf.extend_from_slice(&[0x83, 0x00, 0x82, 0x00, 0x58, 0x40]);
     buf.extend_from_slice(vkey64);
     buf.extend_from_slice(attrs_cbor); // attrs verbatim
 
@@ -654,7 +943,10 @@ fn bootstrap_witness_key_hashes(tx: &Transaction) -> HashSet<Hash28> {
     tx.witness_set
         .bootstrap_witnesses
         .iter()
-        .filter(|bw| bw.vkey.len() == 32 && bw.signature.len() == 64 && bw.chain_code.len() == 32)
+        // The chain-code length is NOT a filter here: below PV 12 any length
+        // decodes and hashes (see `verify_single_bootstrap_witness`), and from
+        // PV 12 a bad length is already a rejection on its own.
+        .filter(|bw| bw.vkey.len() == 32 && bw.signature.len() == 64)
         .filter_map(|bw| {
             // The Byron address root is derived from the 64-byte XPub =
             // public_key (32) || chain_code (32).
@@ -766,12 +1058,13 @@ fn verify_bootstrap_witnesses(
     tx: &Transaction,
     utxo_set: &dyn UtxoLookup,
     tx_hash_bytes: &[u8],
+    pv_major: u64,
 ) -> Vec<ValidationError> {
     let mut errors: Vec<ValidationError> = tx
         .witness_set
         .bootstrap_witnesses
         .iter()
-        .filter_map(|bw| verify_single_bootstrap_witness(bw, tx_hash_bytes))
+        .filter_map(|bw| verify_single_bootstrap_witness(bw, tx_hash_bytes, pv_major))
         .collect();
     errors.extend(check_byron_input_witnesses(tx, utxo_set));
     errors
@@ -1399,51 +1692,11 @@ pub(super) fn run_phase1_rules(
     // Rule 3c: Every minting policy must have a matching script
     // ------------------------------------------------------------------
     if !body.mint.is_empty() {
-        let mut available_script_hashes: HashSet<Hash28> = HashSet::new();
-
-        // Native scripts hash over their ORIGINAL wire bytes (#862).
-        let witness_native_raws = super::scripts::witness_native_original_bytes(tx);
-        for (i, script) in tx.witness_set.native_scripts.iter().enumerate() {
-            let original = witness_native_raws
-                .as_ref()
-                .and_then(|v| v.get(i))
-                .map(Vec::as_slice);
-            available_script_hashes.insert(super::scripts::native_script_hash(script, original));
-        }
-        for s in &tx.witness_set.plutus_v1_scripts {
-            let mut tagged = Vec::with_capacity(1 + s.len());
-            tagged.push(0x01);
-            tagged.extend_from_slice(s);
-            available_script_hashes.insert(dugite_primitives::hash::blake2b_224(&tagged));
-        }
-        for s in &tx.witness_set.plutus_v2_scripts {
-            let mut tagged = Vec::with_capacity(1 + s.len());
-            tagged.push(0x02);
-            tagged.extend_from_slice(s);
-            available_script_hashes.insert(dugite_primitives::hash::blake2b_224(&tagged));
-        }
-        for s in &tx.witness_set.plutus_v3_scripts {
-            let mut tagged = Vec::with_capacity(1 + s.len());
-            tagged.push(0x03);
-            tagged.extend_from_slice(s);
-            available_script_hashes.insert(dugite_primitives::hash::blake2b_224(&tagged));
-        }
-        // Per Haskell's `scriptsProvided`, script_refs are collected from BOTH
-        // spending inputs AND reference inputs.  A minting policy satisfied via
-        // a script_ref that lives in a spending-input UTxO is therefore valid.
-        for inp in body.inputs.iter().chain(body.reference_inputs.iter()) {
-            if let Some(utxo) = utxo_set.lookup(inp) {
-                if let Some(script_ref) = &utxo.script_ref {
-                    let native_original =
-                        super::scripts::reference_native_original_bytes(&utxo, tx.era);
-                    let hash = super::scripts::compute_script_ref_hash(
-                        script_ref,
-                        native_original.as_deref(),
-                    );
-                    available_script_hashes.insert(hash);
-                }
-            }
-        }
+        // The same available set Rule 9b uses (witness scripts plus the reference
+        // scripts of spending and reference inputs, and in Dijkstra the native
+        // reference scripts on sub-transaction inputs): one definition, so the
+        // two rules cannot drift.
+        let available_script_hashes = collect_available_script_hashes(tx, utxo_set);
 
         for policy in body.mint.keys() {
             if !available_script_hashes.contains(policy) {
@@ -2048,6 +2301,37 @@ pub(super) fn run_phase1_rules(
                 }
             }
         }
+
+        // The SCRIPT half of the Voting and Proposing purposes (#1288).
+        // Haskell's `babbageMissingScripts` (`Babbage/Rules/Utxow.hs:200-208`,
+        // reused by Conway) is `missing = (neededScriptHashes \ refScripts) \
+        // witnessScripts` over EVERY needed script, and Conway's
+        // `getConwayScriptsNeeded` (`Conway/UTxO.hs:62-98`, cardano-ledger
+        // f649f9751074d2ab3de033fc3912f29c9862c1f5) adds `votingScriptsNeeded`
+        // (a script-credential DRep or committee HOT voter; stake-pool voters
+        // are never scripts) and `proposingScriptsNeeded` (the guardrail hash of
+        // a `ParameterChange` / `TreasuryWithdrawals`). Inputs, withdrawals and
+        // certificates were covered above; these two were not, so an unprovided
+        // guardrail or script voter was accepted. All of them surface as the one
+        // `MissingScriptWitnessesUTXOW` predicate on the wire.
+        for voter in body.voting_procedures.keys() {
+            if let dugite_primitives::transaction::Voter::ConstitutionalCommittee(
+                Credential::Script(h),
+            )
+            | dugite_primitives::transaction::Voter::DRep(Credential::Script(h)) = voter
+            {
+                if !available_script_hashes.contains(h) {
+                    errors.push(ValidationError::MissingScriptWitness(h.to_hex()));
+                }
+            }
+        }
+        for proposal in &body.proposal_procedures {
+            if let Some(h) = super::collateral::govaction_policy_hash(&proposal.gov_action) {
+                if !available_script_hashes.contains(h) {
+                    errors.push(ValidationError::MissingScriptWitness(h.to_hex()));
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------------
@@ -2093,112 +2377,18 @@ pub(super) fn run_phase1_rules(
     // ------------------------------------------------------------------
     // Rule 13: Native script evaluation
     // ------------------------------------------------------------------
-    // Per Cardano spec (Haskell `validateFailedScripts`), only evaluate
-    // native scripts whose hashes appear in `scriptsNeeded(tx)`. Extra
-    // scripts in the witness set are allowed but should not be evaluated.
-    if !tx.witness_set.native_scripts.is_empty() {
-        // Collect the set of script hashes that are actually needed by
-        // the transaction: script-locked spending inputs, minting policy
-        // IDs, script-locked withdrawals, and script-locked certificates.
-        let mut scripts_needed: HashSet<Hash28> = HashSet::new();
-
-        // 1. Script-locked spending inputs (address type bit 4 set)
-        for input in &body.inputs {
-            if let Some(utxo) = utxo_set.lookup(input) {
-                let ab = utxo.address.to_bytes();
-                if !ab.is_empty() {
-                    let t = (ab[0] >> 4) & 0x0F;
-                    // Script address types: 1,3,5,7 (bit 4 of header = 1)
-                    if matches!(t, 1 | 3 | 5 | 7) && ab.len() >= 29 {
-                        if let Ok(h) = Hash28::try_from(&ab[1..29]) {
-                            scripts_needed.insert(h);
-                        }
-                    }
-                }
-            }
-        }
-
-        // 2. Minting policy IDs
-        for policy_id in body.mint.keys() {
-            scripts_needed.insert(*policy_id);
-        }
-
-        // 3. Script-locked withdrawals (reward address with script bit set)
-        for reward_addr in body.withdrawals.keys() {
-            if reward_addr.len() >= 29 {
-                let header = reward_addr[0];
-                // Reward address type: 0xF0/0xF1 — bit 4 = script
-                if (header & 0x10) != 0 {
-                    if let Ok(h) = Hash28::try_from(&reward_addr[1..29]) {
-                        scripts_needed.insert(h);
-                    }
-                }
-            }
-        }
-
-        // 4. Certificates with script credentials
-        for cert in &body.certificates {
-            let cred: Option<&Credential> = match cert {
-                Certificate::StakeDeregistration(c) => Some(c),
-                Certificate::StakeDelegation { credential: c, .. } => Some(c),
-                Certificate::ConwayStakeRegistration { credential: c, .. } => Some(c),
-                Certificate::ConwayStakeDeregistration { credential: c, .. } => Some(c),
-                Certificate::VoteDelegation { credential: c, .. } => Some(c),
-                Certificate::StakeVoteDelegation { credential: c, .. } => Some(c),
-                Certificate::RegStakeDeleg { credential: c, .. } => Some(c),
-                Certificate::RegStakeVoteDeleg { credential: c, .. } => Some(c),
-                Certificate::VoteRegDeleg { credential: c, .. } => Some(c),
-                Certificate::CommitteeHotAuth {
-                    cold_credential: c, ..
-                } => Some(c),
-                Certificate::CommitteeColdResign {
-                    cold_credential: c, ..
-                } => Some(c),
-                Certificate::RegDRep { credential: c, .. } => Some(c),
-                Certificate::UnregDRep { credential: c, .. } => Some(c),
-                Certificate::UpdateDRep { credential: c, .. } => Some(c),
-                _ => None,
-            };
-            if let Some(Credential::Script(h)) = cred {
-                scripts_needed.insert(*h);
-            }
-        }
-
-        // Now evaluate only needed native scripts
-        let signers: HashSet<dugite_primitives::hash::Hash32> = tx
-            .witness_set
-            .vkey_witnesses
-            .iter()
-            .map(|w| {
-                // Hash the vkey to get the 28-byte key hash, then pad to Hash32
-                dugite_primitives::hash::blake2b_224(&w.vkey).to_hash32_padded()
-            })
-            .collect();
-        // Issue #787: timelocks (`InvalidBefore`/`InvalidHereafter`) must be
-        // evaluated against the TX'S OWN ValidityInterval, never the
-        // application/current slot — `body.validity_interval_start` is
-        // Haskell's `invalid_before` and `body.ttl` is `invalid_hereafter`.
-        let invalid_before = body.validity_interval_start;
-        let invalid_hereafter = body.ttl;
-
-        // Native scripts hash over their ORIGINAL wire bytes (#862) so the hash
-        // matches the on-chain `scripts_needed` entry for a non-canonical script.
-        let witness_native_raws = super::scripts::witness_native_original_bytes(tx);
-        for (i, script) in tx.witness_set.native_scripts.iter().enumerate() {
-            let original = witness_native_raws
-                .as_ref()
-                .and_then(|v| v.get(i))
-                .map(Vec::as_slice);
-            let script_hash = super::scripts::native_script_hash(script, original);
-
-            // Only evaluate scripts that are actually needed
-            if scripts_needed.contains(&script_hash)
-                && !evaluate_native_script(script, &signers, invalid_before, invalid_hereafter)
-            {
-                errors.push(ValidationError::NativeScriptFailed);
-                break;
-            }
-        }
+    // Haskell `ScriptWitnessNotValidatingUTXOW`. Every native script that is
+    // PROVIDED and (from Babbage on) NEEDED is evaluated, and the hashes of
+    // all that fail are reported together in one error. "Provided" includes
+    // the reference scripts on spending and reference inputs, so a native
+    // script supplied only by a reference input is evaluated exactly like a
+    // witness-set one. See `failed_native_script_hashes` for the Haskell
+    // source this mirrors.
+    let failed_native = failed_native_script_hashes(tx, utxo_set);
+    if !failed_native.is_empty() {
+        errors.push(ValidationError::NativeScriptFailed {
+            hashes: failed_native.iter().map(|h| h.to_hex()).collect(),
+        });
     }
 
     // ------------------------------------------------------------------
@@ -2223,7 +2413,12 @@ pub(super) fn run_phase1_rules(
             tx_hash_bytes,
             "",
         ));
-        errors.extend(verify_bootstrap_witnesses(tx, utxo_set, tx_hash_bytes));
+        errors.extend(verify_bootstrap_witnesses(
+            tx,
+            utxo_set,
+            tx_hash_bytes,
+            params.protocol_version_major,
+        ));
     }
 }
 
@@ -3079,6 +3274,51 @@ mod tests {
                 .any(|e| matches!(e, ValidationError::RefScriptsSizeTooBig { .. })),
             "exactly-at-cap ref script size must NOT trigger RefScriptsSizeTooBig, got {errors:?}"
         );
+    }
+
+    /// Per-tx limit boundary with an overlapping TxIn (legal from PV11): the
+    /// spent input's own script is also listed as a reference input. The union
+    /// by TxIn counts it once, so exactly 204,800 bytes is at the cap and
+    /// 204,801 is one over, with `actual` reporting the once-counted size.
+    #[test]
+    fn test_ref_script_size_per_tx_cap_with_overlapping_txin() {
+        for (len, over) in [(204_800usize, false), (204_801, true)] {
+            let (mut utxo_set, mut tx, input) = make_valid_tx();
+            let mut utxo_output = utxo_set.lookup(&input).unwrap().clone();
+            utxo_output.script_ref =
+                Some(dugite_primitives::transaction::ScriptRef::PlutusV3(vec![
+                    0u8;
+                    len
+                ]));
+            utxo_set.insert(input.clone(), utxo_output);
+            tx.body.reference_inputs = vec![input.clone()];
+            tx.body.fee = Lovelace(0);
+            tx.body.outputs[0].value = Value::lovelace(10_000_000);
+
+            let mut params = ProtocolParameters::mainnet_defaults();
+            params.protocol_version_major = 11;
+            let errors = validate_transaction(&tx, &utxo_set, &params, 100, 300, None)
+                .err()
+                .unwrap_or_default();
+            let hit = errors.iter().find_map(|e| match e {
+                ValidationError::RefScriptsSizeTooBig { maximum, actual } => {
+                    Some((*maximum, *actual))
+                }
+                _ => None,
+            });
+            if over {
+                assert_eq!(
+                    hit,
+                    Some((204_800, 204_801)),
+                    "overlapped 204,801-byte script is counted once and is one over, got {errors:?}"
+                );
+            } else {
+                assert_eq!(
+                    hit, None,
+                    "overlapped 204,800-byte script is exactly at the cap, got {errors:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -5691,7 +5931,7 @@ mod tests {
             attributes: vec![0xa0],
         };
         assert!(
-            super::verify_single_bootstrap_witness(&good, &tx_hash).is_none(),
+            super::verify_single_bootstrap_witness(&good, &tx_hash, 10).is_none(),
             "valid 32-byte-vkey bootstrap signature must verify"
         );
 
@@ -5706,7 +5946,7 @@ mod tests {
             attributes: vec![0xa0],
         };
         assert!(
-            super::verify_single_bootstrap_witness(&bad, &tx_hash).is_some(),
+            super::verify_single_bootstrap_witness(&bad, &tx_hash, 10).is_some(),
             "tampered bootstrap signature must be rejected"
         );
     }
@@ -5774,7 +6014,9 @@ mod tests {
         }
     }
 
-    /// Chain-code length check: 32-byte vkey + 64-byte sig but 31-byte chain_code → rejected.
+    /// Chain-code length check from PV 12: 32-byte vkey + 64-byte sig but a
+    /// 31-byte chain_code is rejected FOR the chain code (the signature step is
+    /// never reached).
     #[test]
     fn test_bootstrap_witness_short_chain_code_rejected() {
         let (utxo_set, mut tx, _) = make_valid_tx();
@@ -5784,15 +6026,141 @@ mod tests {
             chain_code: vec![0u8; 31], // wrong size
             attributes: vec![],
         });
-        let params = ProtocolParameters::mainnet_defaults();
+        let mut params = ProtocolParameters::mainnet_defaults();
+        params.protocol_version_major = 12;
         let errors = validate_transaction(&tx, &utxo_set, &params, 100, 300, None)
             .err()
             .unwrap_or_default();
         assert!(
-            errors
-                .iter()
-                .any(|e| matches!(e, ValidationError::InvalidWitnessSignature(_))),
-            "expected InvalidWitnessSignature for 31-byte chain_code, got {errors:?}"
+            errors.iter().any(|e| matches!(
+                e,
+                ValidationError::InvalidWitnessSignature(m) if m.contains("malformed chain_code")
+            )),
+            "expected the chain_code rejection for a 31-byte chain_code at PV12, got {errors:?}"
+        );
+    }
+
+    /// `instance DecCBOR ChainCode` (cardano-ledger f649f975,
+    /// `Keys/Bootstrap.hs`) checks the length only under
+    /// `whenDecoderVersionAtLeast (natVersion @12)`. Below PV 12 a chain code
+    /// of any length decodes, so a witness with a valid signature is accepted.
+    #[test]
+    fn test_bootstrap_witness_chain_code_length_is_enforced_only_from_pv12() {
+        let sk = dugite_crypto::keys::PaymentSigningKey::generate();
+        let tx_hash = [0x22u8; 32];
+        for len in [0usize, 1, 31, 33, 64] {
+            let bw = BootstrapWitness {
+                vkey: sk.verification_key().to_bytes().to_vec(),
+                signature: sk.sign(&tx_hash),
+                chain_code: vec![0x07u8; len],
+                attributes: vec![0xa0],
+            };
+            for pv in [5, 6, 7, 8, 9, 10, 11] {
+                assert!(
+                    super::verify_single_bootstrap_witness(&bw, &tx_hash, pv).is_none(),
+                    "chain_code len {len} at PV{pv}: Haskell decodes it, so no error"
+                );
+            }
+            assert!(
+                matches!(
+                    super::verify_single_bootstrap_witness(&bw, &tx_hash, 12),
+                    Some(ValidationError::InvalidWitnessSignature(m)) if m.contains("malformed chain_code")
+                ),
+                "chain_code len {len} at PV12 must be rejected"
+            );
+        }
+        // A 32-byte chain code is fine at every version.
+        let ok = BootstrapWitness {
+            vkey: sk.verification_key().to_bytes().to_vec(),
+            signature: sk.sign(&tx_hash),
+            chain_code: vec![0x07u8; 32],
+            attributes: vec![0xa0],
+        };
+        for pv in [8, 11, 12, 13] {
+            assert!(super::verify_single_bootstrap_witness(&ok, &tx_hash, pv).is_none());
+        }
+    }
+
+    /// Through `validate_transaction` for a BYRON input whose address root is
+    /// rebuilt from a 31-byte chain code: the witness covers the input and its
+    /// signature verifies, so it is accepted before PV12 and rejected at PV12.
+    #[test]
+    fn test_byron_input_with_non_32_byte_chain_code_witness_is_accepted_before_pv12() {
+        use sha3::Digest as _;
+        let sk = dugite_crypto::keys::PaymentSigningKey::generate();
+        let vkey = sk.verification_key().to_bytes().to_vec();
+        let chain_code = vec![0x22u8; 31];
+        let attrs = vec![0xa0u8];
+        let mut preimage = vec![0x83, 0x00, 0x82, 0x00, 0x58, 0x40];
+        preimage.extend(&vkey);
+        preimage.extend(&chain_code);
+        preimage.extend(&attrs);
+        let root = dugite_primitives::hash::blake2b_224(&sha3::Sha3_256::digest(&preimage)[..]);
+
+        let (utxo_set, mut tx, _) = make_byron_utxo_tx_with_root(root.as_bytes());
+        tx.witness_set.bootstrap_witnesses = vec![BootstrapWitness {
+            vkey,
+            signature: sk.sign(tx.hash.as_bytes()),
+            chain_code,
+            attributes: attrs,
+        }];
+        let witness_errors = |pv: u64| -> Vec<ValidationError> {
+            let mut params = ProtocolParameters::mainnet_defaults();
+            params.protocol_version_major = pv;
+            validate_transaction(&tx, &utxo_set, &params, 100, 300, None)
+                .err()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|e| {
+                    matches!(
+                        e,
+                        ValidationError::InvalidWitnessSignature(_)
+                            | ValidationError::MissingInputWitness(_)
+                    )
+                })
+                .collect()
+        };
+        for pv in [8, 9, 10, 11] {
+            let errors = witness_errors(pv);
+            assert!(errors.is_empty(), "PV{pv}: got {errors:?}");
+        }
+        let errors = witness_errors(12);
+        assert!(
+            errors.iter().any(|e| matches!(
+                e,
+                ValidationError::InvalidWitnessSignature(m) if m.contains("malformed chain_code")
+            )),
+            "PV12: got {errors:?}"
+        );
+    }
+
+    /// The witness key hash for an odd-length chain code uses Haskell's
+    /// CONSTANT prefix `83 00 82 00 58 40`, followed by the raw bytes, so it is
+    /// a function of `prefix || vkey || chain_code || attributes` and not of a
+    /// length computed from them.
+    #[test]
+    fn test_bootstrap_witness_key_hash_uses_the_constant_prefix_for_odd_chain_code() {
+        use sha3::Digest as _;
+        let (_, mut tx, _) = make_valid_tx();
+        let vkey = vec![0x11u8; 32];
+        let chain_code = vec![0x22u8; 31];
+        let attrs = vec![0xa0u8];
+        tx.witness_set.bootstrap_witnesses = vec![BootstrapWitness {
+            vkey: vkey.clone(),
+            signature: vec![0u8; 64],
+            chain_code: chain_code.clone(),
+            attributes: attrs.clone(),
+        }];
+        let mut preimage = vec![0x83, 0x00, 0x82, 0x00, 0x58, 0x40];
+        preimage.extend(&vkey);
+        preimage.extend(&chain_code);
+        preimage.extend(&attrs);
+        let expected = dugite_primitives::hash::blake2b_224(&sha3::Sha3_256::digest(&preimage)[..]);
+        let got = super::bootstrap_witness_key_hashes(&tx);
+        assert_eq!(got.len(), 1);
+        assert!(
+            got.contains(&expected),
+            "got {got:?}, expected {expected:?}"
         );
     }
 

@@ -363,7 +363,11 @@ pub enum TxValidationError {
     DuplicateInput {
         input: String,
     },
-    NativeScriptFailed,
+    /// `ScriptWitnessNotValidatingUTXOW` (UTXOW tag 4) — `Set ScriptHash`.
+    NativeScriptFailed {
+        /// Hex-encoded 28-byte script hashes, ascending.
+        script_hashes: Vec<String>,
+    },
     InvalidWitnessSignature {
         vkey: String,
     },
@@ -1264,14 +1268,6 @@ pub struct UtxoSnapshot {
     /// the N2C query encoder can reconstruct the correct CBOR even after a store
     /// round-trip.
     pub script_ref: Option<dugite_primitives::transaction::ScriptRef>,
-    /// Optional raw CBOR of the entire output (for Plutus script evaluation).
-    ///
-    /// When `Some`, the bytes are written verbatim to the N2C response in place
-    /// of a re-encoded output, preserving the original wire format.  After an
-    /// LSM round-trip this field is `None` (it is not persisted); the encoder
-    /// falls back to re-encoding from the structured fields above, including
-    /// `script_ref`.
-    pub raw_cbor: Option<Vec<u8>>,
 }
 
 /// Metrics bridge for connection events.

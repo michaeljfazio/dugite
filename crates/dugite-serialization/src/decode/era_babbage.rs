@@ -739,12 +739,15 @@ fn read_script_ref(r: &mut Reader<'_>) -> Result<ScriptRef, SerializationError> 
     let script_type = inner_r.read_uint()?;
     let out = match script_type {
         // NativeScript — the value is the native script CBOR itself, read in place.
+        // Its exact bytes are kept: they are the script's `MemoBytes`.
         0 => {
-            let ns = crate::decode::era_alonzo::read_native_script_from_cbor(
-                &mut inner_r,
-                Era::Babbage,
-            )?;
-            ScriptRef::NativeScript(ns)
+            let kept = KeepRaw::parse_with(&mut inner_r, |r| {
+                crate::decode::era_alonzo::read_native_script_from_cbor(r, Era::Babbage)
+            })?;
+            ScriptRef::NativeScript {
+                raw_cbor: Some(kept.raw.to_vec()),
+                script: kept.value,
+            }
         }
         1 => ScriptRef::PlutusV1(inner_r.read_bytes_owned()?),
         2 => ScriptRef::PlutusV2(inner_r.read_bytes_owned()?),
@@ -869,6 +872,12 @@ fn decode_babbage_witness_set(
             }
         }
     }
+
+    crate::decode::helpers::collapse_address_witnesses(
+        dugite_primitives::era::Era::Babbage,
+        &mut vkey_witnesses,
+        &mut bootstrap_witnesses,
+    )?;
 
     Ok(TransactionWitnessSet {
         vkey_witnesses,
@@ -1669,9 +1678,10 @@ mod tests {
         let mut r = Reader::new(&out);
         let sr = read_script_ref(&mut r).unwrap();
         match sr {
-            ScriptRef::NativeScript(
-                dugite_primitives::transaction::NativeScript::InvalidHereafter(SlotNo(99)),
-            ) => {}
+            ScriptRef::NativeScript {
+                script: dugite_primitives::transaction::NativeScript::InvalidHereafter(SlotNo(99)),
+                raw_cbor: Some(raw),
+            } => assert_eq!(raw, ns, "the script keeps its original bytes"),
             other => panic!("unexpected: {other:?}"),
         }
     }

@@ -237,22 +237,13 @@ pub fn evaluate_native_script_with_guards(
 /// hash is byte-identical across the whole tx (only non-canonically-encoded scripts
 /// actually differ from a re-encode). See issue #862.
 pub(crate) fn witness_native_original_bytes(tx: &Transaction) -> Option<Vec<Vec<u8>>> {
+    // Nothing to recover: skip walking the raw witness set.
+    if tx.witness_set.native_scripts.is_empty() {
+        return None;
+    }
     tx.raw_witness_cbor
         .as_deref()
         .and_then(|raw| dugite_serialization::witness_native_script_original_bytes(raw, tx.era))
-}
-
-/// Original inner bytes of a reference NATIVE script carried in `utxo`, recovered
-/// from the output's raw CBOR. `None` for Plutus refs / legacy outputs / absent raw.
-pub(crate) fn reference_native_original_bytes(
-    utxo: &dugite_primitives::transaction::TransactionOutput,
-    era: dugite_primitives::era::Era,
-) -> Option<Vec<u8>> {
-    // `era` is the SPENDING transaction's era: the output may have been created in an
-    // earlier era, and every earlier era's native-script grammar is a subset of this one's.
-    utxo.raw_cbor
-        .as_deref()
-        .and_then(|raw| dugite_serialization::reference_native_script_original_bytes(raw, era))
 }
 
 pub(crate) fn native_script_hash(ns: &NativeScript, original: Option<&[u8]>) -> Hash28 {
@@ -278,12 +269,13 @@ pub(crate) fn native_script_hash(ns: &NativeScript, original: Option<&[u8]>) -> 
 /// - `0x02` — Plutus V2
 /// - `0x03` — Plutus V3
 /// - `0x04` — Plutus V4 (Dijkstra, issue #475 Phase 5)
-pub(crate) fn compute_script_ref_hash(
-    script_ref: &ScriptRef,
-    native_original: Option<&[u8]>,
-) -> Hash28 {
+///
+/// A native script is hashed over its original bytes when it carries them (#1275).
+pub(crate) fn compute_script_ref_hash(script_ref: &ScriptRef) -> Hash28 {
     match script_ref {
-        ScriptRef::NativeScript(ns) => native_script_hash(ns, native_original),
+        ScriptRef::NativeScript { script, raw_cbor } => {
+            native_script_hash(script, raw_cbor.as_deref())
+        }
         ScriptRef::PlutusV1(bytes) => {
             let mut tagged = Vec::with_capacity(1 + bytes.len());
             tagged.push(0x01);
@@ -321,7 +313,7 @@ pub(crate) fn compute_script_ref_hash(
 ///
 /// Used for witness completeness checks (Rule 9b) and minting policy checks
 /// (Rule 3c).
-pub(super) fn collect_available_script_hashes(
+pub(crate) fn collect_available_script_hashes(
     tx: &Transaction,
     utxo_set: &dyn UtxoLookup,
 ) -> HashSet<Hash28> {
@@ -376,19 +368,27 @@ pub(super) fn collect_available_script_hashes(
     for inp in tx.body.inputs.iter().chain(tx.body.reference_inputs.iter()) {
         if let Some(utxo) = utxo_set.lookup(inp) {
             if let Some(script_ref) = &utxo.script_ref {
-                // For a reference NATIVE script, hash over its original inner bytes
-                // recovered from the output's raw CBOR (#862); Plutus refs already
-                // carry their raw bytes so `native_original` is ignored for them.
-                let native_original = utxo.raw_cbor.as_deref().and_then(|raw| {
-                    dugite_serialization::reference_native_script_original_bytes(raw, tx.era)
-                });
-                hashes.insert(compute_script_ref_hash(
-                    script_ref,
-                    native_original.as_deref(),
-                ));
+                // A reference NATIVE script hashes over the original bytes it
+                // carries (#862, #1275).
+                hashes.insert(compute_script_ref_hash(script_ref));
             }
         }
     }
+    // A Dijkstra top-level tx also counts scripts its sub-transactions provide,
+    // because the missing-scripts check is aggregated across levels
+    // (`witnessScripts` and `allRefScriptInputs`,
+    // `eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/Rules/Utxow.hs:251-266`,
+    // cardano-ledger f649f975). Only the native REFERENCE scripts on
+    // sub-transaction inputs are counted, and each is hashed over its original
+    // bytes. Two kinds of script are left out, so both fail closed:
+    // - Sub-tx Plutus scripts (#1286). Haskell requires a redeemer for, and runs,
+    //   every needed Plutus script (`hasExactSetOfRedeemers`, `Rules/Utxow.hs:275`),
+    //   but Dugite's Plutus pipeline reads top-level scripts only. Counting one
+    //   would let a Plutus-locked input through with no redeemer and no execution.
+    // - Sub-tx witness scripts (#1289). They could be hashed only over a re-encode,
+    //   so a non-canonical script would be accepted where Haskell rejects it.
+    // The helper is empty before Dijkstra.
+    hashes.extend(super::phase1::sub_tx_native_scripts_provided(tx, utxo_set).into_keys());
 
     hashes
 }
@@ -441,10 +441,17 @@ pub(crate) fn calculate_ref_script_size(
     total_size
 }
 
-/// Return the byte size of a single reference script.
+/// Return the byte size of a single reference script: Haskell's
+/// `originalBytesSize` (cardano-ledger f649f975
+/// `eras/conway/impl/src/Cardano/Ledger/Conway/UTxO.hs:166-170`). For a native
+/// script that is the length of its memo bytes, which is not the length of a
+/// re-encode when the wire form was not canonical (#1275).
 pub(crate) fn script_ref_byte_size(script_ref: &ScriptRef) -> u64 {
     match script_ref {
-        ScriptRef::NativeScript(ns) => dugite_serialization::encode_native_script(ns).len() as u64,
+        ScriptRef::NativeScript { script, raw_cbor } => match raw_cbor {
+            Some(bytes) => bytes.len() as u64,
+            None => dugite_serialization::encode_native_script(script).len() as u64,
+        },
         // V4 byte sizing mirrors V1/V2/V3 — raw program byte length.
         ScriptRef::PlutusV1(bytes)
         | ScriptRef::PlutusV2(bytes)
@@ -1140,11 +1147,7 @@ pub(super) fn check_extraneous_script_witnesses(
     for input in body.inputs.iter().chain(body.reference_inputs.iter()) {
         if let Some(utxo) = utxo_set.lookup(input) {
             if let Some(script_ref) = &utxo.script_ref {
-                let native_original = reference_native_original_bytes(&utxo, tx.era);
-                ref_script_hashes.insert(compute_script_ref_hash(
-                    script_ref,
-                    native_original.as_deref(),
-                ));
+                ref_script_hashes.insert(compute_script_ref_hash(script_ref));
             }
         }
     }
@@ -1279,25 +1282,25 @@ pub(super) fn check_malformed_reference_scripts(
             continue;
         };
         match script_ref {
-            ScriptRef::NativeScript(_) => {
+            ScriptRef::NativeScript { .. } => {
                 // Decoded successfully into our enum → trivially OK.
             }
             ScriptRef::PlutusV1(bytes) => {
                 if pv < 5 || !plutus_ref_script_decodes(bytes) {
                     // Plutus arm only — native_original is unused for Plutus refs.
-                    malformed.push(compute_script_ref_hash(script_ref, None).to_hex());
+                    malformed.push(compute_script_ref_hash(script_ref).to_hex());
                 }
             }
             ScriptRef::PlutusV2(bytes) => {
                 if pv < 7 || !plutus_ref_script_decodes(bytes) {
                     // Plutus arm only — native_original is unused for Plutus refs.
-                    malformed.push(compute_script_ref_hash(script_ref, None).to_hex());
+                    malformed.push(compute_script_ref_hash(script_ref).to_hex());
                 }
             }
             ScriptRef::PlutusV3(bytes) => {
                 if pv < 9 || !plutus_ref_script_decodes(bytes) {
                     // Plutus arm only — native_original is unused for Plutus refs.
-                    malformed.push(compute_script_ref_hash(script_ref, None).to_hex());
+                    malformed.push(compute_script_ref_hash(script_ref).to_hex());
                 }
             }
             ScriptRef::PlutusV4(bytes) => {
@@ -1305,7 +1308,7 @@ pub(super) fn check_malformed_reference_scripts(
                 // PV >= 11 (post-Conway) AND decodes.
                 if pv < 11 || !plutus_ref_script_decodes(bytes) {
                     // Plutus arm only — native_original is unused for Plutus refs.
-                    malformed.push(compute_script_ref_hash(script_ref, None).to_hex());
+                    malformed.push(compute_script_ref_hash(script_ref).to_hex());
                 }
             }
         }
@@ -1888,9 +1891,9 @@ mod tests {
         // Use a simple ScriptPubkey native script.
         let kh = key_hash(0x42);
         let ns = NativeScript::ScriptPubkey(kh);
-        let script_ref_native = ScriptRef::NativeScript(ns.clone());
+        let script_ref_native = ScriptRef::native(ns.clone());
 
-        let computed = compute_script_ref_hash(&script_ref_native, None);
+        let computed = compute_script_ref_hash(&script_ref_native);
 
         // Manually reproduce: blake2b_224(0x00 || script_cbor)
         let script_cbor = dugite_serialization::encode_native_script(&ns);
@@ -1907,7 +1910,7 @@ mod tests {
         // --- Plutus V2: tag 0x02 ---
         let plutus_v2_bytes = vec![0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03];
         let script_ref_v2 = ScriptRef::PlutusV2(plutus_v2_bytes.clone());
-        let computed_v2 = compute_script_ref_hash(&script_ref_v2, None);
+        let computed_v2 = compute_script_ref_hash(&script_ref_v2);
 
         let mut tagged_v2 = Vec::with_capacity(1 + plutus_v2_bytes.len());
         tagged_v2.push(0x02u8);
@@ -2307,7 +2310,7 @@ mod tests {
             },
         );
         let mut ref_output = simple_output();
-        ref_output.script_ref = Some(ScriptRef::NativeScript(ns.clone()));
+        ref_output.script_ref = Some(ScriptRef::native(ns.clone()));
         utxo_set.insert(ref_input.clone(), ref_output);
 
         let mut tx = Transaction::empty_with_hash(TransactionHash::from_bytes([0xEE; 32]));
@@ -2531,6 +2534,40 @@ mod tests {
             script_bytes.len() as u64,
             "a script_ref on a TxIn present in both inputs and reference_inputs \
              must be counted exactly once, got {size}"
+        );
+    }
+
+    /// Fee exactness for the overlap: the tiered fee of a TxIn listed as both a
+    /// spending and a reference input equals the fee of that TxIn listed once.
+    /// 30,000 bytes at base 15: tier 1 = 25,600 * 15 = 384,000; the remaining
+    /// 4,400 bytes at 15 * 6/5 = 18 is 79,200; total 463,200. Counting the
+    /// overlap twice (60,000 bytes) would price 3 tiers' worth and overcharge.
+    #[test]
+    fn test_ref_script_fee_overlapping_txin_priced_once() {
+        let shared_input = tx_input(0x9B);
+        let mut output = simple_output();
+        output.script_ref = Some(ScriptRef::PlutusV2(vec![0x01u8; 30_000]));
+        let mut utxo_set = UtxoSet::new();
+        utxo_set.insert(shared_input.clone(), output);
+        let base = dugite_primitives::transaction::Rational {
+            numerator: 15,
+            denominator: 1,
+        };
+
+        let once = ref_script_fee(std::slice::from_ref(&shared_input), &[], &utxo_set, &base);
+        let overlapped = ref_script_fee(
+            std::slice::from_ref(&shared_input),
+            std::slice::from_ref(&shared_input),
+            &utxo_set,
+            &base,
+        );
+        assert_eq!(
+            once, 463_200,
+            "exact tiered fee for 30,000 bytes at base 15"
+        );
+        assert_eq!(
+            overlapped, once,
+            "the overlapping TxIn must be priced once, not twice"
         );
     }
 

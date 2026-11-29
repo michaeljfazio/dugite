@@ -12575,7 +12575,7 @@ fn test_within_block_reference_input_visible() {
         }),
         value: Value::lovelace(19_500_000),
         datum: OutputDatum::None,
-        script_ref: Some(ScriptRef::NativeScript(script.clone())),
+        script_ref: Some(ScriptRef::native(script.clone())),
         is_legacy: false,
         raw_cbor: None,
     });
@@ -12719,7 +12719,7 @@ fn test_within_block_ref_script_minting_policy_visible() {
         }),
         value: Value::lovelace(19_500_000),
         datum: OutputDatum::None,
-        script_ref: Some(ScriptRef::NativeScript(script.clone())),
+        script_ref: Some(ScriptRef::native(script.clone())),
         is_legacy: false,
         raw_cbor: None,
     });

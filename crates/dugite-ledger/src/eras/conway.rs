@@ -135,11 +135,20 @@ impl EraRules for ConwayRules {
         >|
          -> u64 {
             // `txNonDistinctRefScriptsSize`: spending AND reference inputs, and
-            // NON-distinct — the same script resolved twice counts twice.
+            // NON-distinct BY SCRIPT — the same script held by two DIFFERENT
+            // TxIns counts twice. The two input sets are UNIONED BY TxIn
+            // first (`referenceInputs `Set.union` inputs`, with no protocol
+            // version gate in the upstream function), so one TxIn that is
+            // both a spending and a reference input counts once. `.chain()`
+            // alone is concatenation and double-counts it.
+            let mut seen: std::collections::HashSet<
+                &dugite_primitives::transaction::TransactionInput,
+            > = std::collections::HashSet::new();
             tx.body
                 .inputs
                 .iter()
                 .chain(tx.body.reference_inputs.iter())
+                .filter(|inp| seen.insert(*inp))
                 .filter_map(|inp| {
                     lookup(inp).and_then(|out| {
                         out.script_ref
@@ -3329,6 +3338,166 @@ mod tests {
             "at pv>=11 the accumulating fold has already folded tx0's outputs \
              in, so the 2 MiB script counts and the block must be rejected"
         );
+    }
+
+    /// A bare Conway block carrying `txs`, for `validate_block_body` tests.
+    fn bare_conway_block(txs: Vec<Transaction>) -> Block {
+        Block {
+            era: Era::Conway,
+            header: dugite_primitives::block::BlockHeader {
+                header_hash: Hash32::ZERO,
+                prev_hash: Hash32::ZERO,
+                issuer_vkey: vec![],
+                vrf_vkey: vec![],
+                vrf_result: dugite_primitives::block::VrfOutput {
+                    output: vec![],
+                    proof: vec![],
+                },
+                block_number: dugite_primitives::time::BlockNo(0),
+                slot: dugite_primitives::time::SlotNo(0),
+                epoch_nonce: Hash32::ZERO,
+                body_size: 0,
+                body_hash: Hash32::ZERO,
+                operational_cert: dugite_primitives::block::OperationalCert {
+                    hot_vkey: vec![],
+                    sequence_number: 0,
+                    kes_period: 0,
+                    sigma: vec![],
+                },
+                protocol_version: dugite_primitives::block::ProtocolVersion { major: 9, minor: 0 },
+                kes_signature: vec![],
+                nonce_vrf_output: vec![],
+                nonce_vrf_proof: vec![],
+                header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
+                prev_nonce: None,
+            },
+            transactions: txs,
+            raw_cbor: None,
+            byron: None,
+        }
+    }
+
+    /// A UTxO entry at `(id_byte, 0)` carrying a Plutus V2 reference script of
+    /// `script_len` bytes.
+    fn script_utxo_entry(id_byte: u8, script_len: usize) -> (TransactionInput, TransactionOutput) {
+        (
+            TransactionInput {
+                transaction_id: Hash32::from_bytes([id_byte; 32]),
+                index: 0,
+            },
+            TransactionOutput {
+                address: make_enterprise_address(Hash28::from_bytes([id_byte; 28])),
+                value: dugite_primitives::value::Value::lovelace(1_000_000),
+                datum: dugite_primitives::transaction::OutputDatum::None,
+                script_ref: Some(dugite_primitives::transaction::ScriptRef::PlutusV2(vec![
+                    0xAB;
+                    script_len
+                ])),
+                is_legacy: false,
+                raw_cbor: None,
+            },
+        )
+    }
+
+    /// Verdict of `validate_block_body` for a one-tx block at `pv_major`.
+    fn block_body_verdict(
+        pv_major: u64,
+        utxo_entries: Vec<(TransactionInput, TransactionOutput)>,
+        inputs: Vec<TransactionInput>,
+        reference_inputs: Vec<TransactionInput>,
+    ) -> Result<(), LedgerError> {
+        let mut tx = make_tx(0x77, inputs, vec![], 0);
+        tx.body.reference_inputs = reference_inputs;
+        let block = bare_conway_block(vec![tx]);
+        let utxo = make_utxo_sub(utxo_entries);
+        let mut params = ProtocolParameters::mainnet_defaults();
+        params.protocol_version_major = pv_major;
+        ConwayRules::new().validate_block_body(&block, &make_conway_ctx(&params), &utxo)
+    }
+
+    /// `txNonDistinctRefScriptsSize` takes `referenceInputs `Set.union` inputs`
+    /// (`Conway/UTxO.hs`) with no protocol-version gate, so a TxIn that is
+    /// BOTH a spending and a reference input counts once. A 700 KiB script
+    /// held by one such TxIn is 700 KiB (< 1 MiB), not 1.4 MiB.
+    ///
+    /// Asserted at PV10 too: Haskell's union is not gated, and both arms of
+    /// `totalRefScriptSizeInBlock` call it.
+    #[test]
+    fn block_ref_script_size_counts_overlapping_txin_once() {
+        for pv in [10u64, 11] {
+            let entry = script_utxo_entry(0x31, 700 * 1024);
+            let x = entry.0.clone();
+            let verdict = block_body_verdict(pv, vec![entry], vec![x.clone()], vec![x]);
+            assert!(
+                verdict.is_ok(),
+                "pv{pv}: one TxIn in both inputs and reference inputs is counted \
+                 ONCE (700 KiB <= 1 MiB), got {verdict:?}"
+            );
+        }
+    }
+
+    /// Two DIFFERENT TxIns holding the same script still count twice: the
+    /// union is by TxIn, the count is non-distinct by script. Unchanged by the
+    /// fix; guards against over-deduplicating to a union by script hash.
+    #[test]
+    fn block_ref_script_size_counts_distinct_txins_with_same_script_twice() {
+        for pv in [10u64, 11] {
+            let a = script_utxo_entry(0x32, 600 * 1024);
+            let b = script_utxo_entry(0x33, 600 * 1024);
+            let (ia, ib) = (a.0.clone(), b.0.clone());
+            let verdict = block_body_verdict(pv, vec![a, b], vec![ia], vec![ib]);
+            assert!(
+                matches!(&verdict, Err(LedgerError::BlockTxValidationFailed { errors, .. })
+                    if errors.contains("BodyRefScriptsSizeTooBig")),
+                "pv{pv}: two distinct TxIns of 600 KiB are 1.2 MiB > 1 MiB, got {verdict:?}"
+            );
+        }
+    }
+
+    /// No overlap: a spending input and a disjoint reference input are summed.
+    /// 512 KiB + 512 KiB is exactly the 1 MiB limit (accepted); one more byte
+    /// is rejected. Unchanged by the fix.
+    #[test]
+    fn block_ref_script_size_no_overlap_sums_both_sets_at_the_limit() {
+        for pv in [10u64, 11] {
+            let a = script_utxo_entry(0x34, 512 * 1024);
+            let b = script_utxo_entry(0x35, 512 * 1024);
+            let (ia, ib) = (a.0.clone(), b.0.clone());
+            assert!(
+                block_body_verdict(pv, vec![a, b], vec![ia], vec![ib]).is_ok(),
+                "pv{pv}: exactly 1 MiB is within the limit"
+            );
+
+            let a = script_utxo_entry(0x34, 512 * 1024);
+            let b = script_utxo_entry(0x35, 512 * 1024 + 1);
+            let (ia, ib) = (a.0.clone(), b.0.clone());
+            assert!(
+                block_body_verdict(pv, vec![a, b], vec![ia], vec![ib]).is_err(),
+                "pv{pv}: 1 MiB + 1 byte exceeds the limit"
+            );
+        }
+    }
+
+    /// Per-block limit boundary with an overlapping TxIn: the deduplicated
+    /// size is compared with `<=`, so exactly 1 MiB passes and 1 MiB + 1 fails.
+    /// Counting the overlap twice would reject the first case.
+    #[test]
+    fn block_ref_script_size_boundary_with_overlapping_txin() {
+        for pv in [10u64, 11] {
+            let e = script_utxo_entry(0x36, 1024 * 1024);
+            let x = e.0.clone();
+            assert!(
+                block_body_verdict(pv, vec![e], vec![x.clone()], vec![x]).is_ok(),
+                "pv{pv}: an overlapped 1 MiB script is exactly the limit"
+            );
+
+            let e = script_utxo_entry(0x36, 1024 * 1024 + 1);
+            let x = e.0.clone();
+            assert!(
+                block_body_verdict(pv, vec![e], vec![x.clone()], vec![x]).is_err(),
+                "pv{pv}: an overlapped 1 MiB + 1 script exceeds the limit"
+            );
+        }
     }
 
     fn pool_params_with_vrf(

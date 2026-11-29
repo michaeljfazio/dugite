@@ -243,9 +243,10 @@ fn dijkstra_accepts_tag6_at_every_site() {
                 .outputs
                 .iter()
                 .filter_map(|o| match &o.script_ref {
-                    Some(dugite_primitives::transaction::ScriptRef::NativeScript(s)) => {
-                        Some(s.clone())
-                    }
+                    Some(dugite_primitives::transaction::ScriptRef::NativeScript {
+                        script: s,
+                        ..
+                    }) => Some(s.clone()),
                     _ => None,
                 })
                 .collect(),
@@ -377,7 +378,7 @@ fn dijkstra_sub_transaction_accepts_tag6_at_every_site() {
                 .filter(|o| {
                     matches!(
                         o.script_ref,
-                        Some(dugite_primitives::transaction::ScriptRef::NativeScript(_))
+                        Some(dugite_primitives::transaction::ScriptRef::NativeScript { .. })
                     )
                 })
                 .count(),

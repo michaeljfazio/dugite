@@ -78,7 +78,28 @@ pub enum OutputDatum {
 /// Reference to a script embedded in a UTxO
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ScriptRef {
-    NativeScript(NativeScript),
+    /// A native (timelock) reference script.
+    ///
+    /// Haskell keeps a native script as `MemoBytes`: the decoded tree plus the
+    /// exact bytes it was decoded from (`newtype Timelock era = MkTimelock
+    /// (MemoBytes (TimelockRaw era))`, cardano-ledger f649f975
+    /// `eras/allegra/impl/src/Cardano/Ledger/Allegra/Scripts.hs:253`). Its hash
+    /// is taken over those bytes (`hashScript`, `Core.hs:603-608`), the
+    /// reference-script fee and size limits count them (`originalBytesSize`,
+    /// `Conway/UTxO.hs:166-170`), and re-encoding the output writes them back
+    /// verbatim. A re-encode of `script` differs whenever the wire form was not
+    /// canonical, for instance indefinite-length arrays or long-form integers.
+    NativeScript {
+        script: NativeScript,
+        /// The script's original CBOR (the memo bytes), as decoded from the
+        /// output or imported from a Haskell ledger snapshot.
+        ///
+        /// Serialized, so the LSM UTxO store and ledger snapshots keep it,
+        /// as with [`OutputDatum::InlineDatum`]'s `raw_cbor`. `None` only for
+        /// a script built locally; [`Self::native`] makes one, and every
+        /// consumer then falls back to the canonical encoding of `script`.
+        raw_cbor: Option<Vec<u8>>,
+    },
     PlutusV1(Vec<u8>),
     PlutusV2(Vec<u8>),
     PlutusV3(Vec<u8>),
@@ -89,6 +110,16 @@ pub enum ScriptRef {
     /// to V3 per upstream (`IntersectMBO/cardano-ledger:eras/dijkstra/impl`).
     /// See issue #475 Phase 5.
     PlutusV4(Vec<u8>),
+}
+
+impl ScriptRef {
+    /// A native reference script built locally, with no original bytes.
+    pub fn native(script: NativeScript) -> Self {
+        ScriptRef::NativeScript {
+            script,
+            raw_cbor: None,
+        }
+    }
 }
 
 /// Native script (multi-sig and time-lock)
@@ -1299,6 +1330,30 @@ pub struct BootstrapWitness {
     pub attributes: Vec<u8>,
 }
 
+impl BootstrapWitness {
+    /// `bootstrapWitKeyHash`: the Byron address root this witness rebuilds, and
+    /// the key `Ord BootstrapWitness` compares on.
+    ///
+    /// cardano-ledger f649f9751074d2ab3de033fc3912f29c9862c1f5,
+    /// `libs/cardano-ledger-core/src/Cardano/Ledger/Keys/Bootstrap.hs`
+    /// L108-109 (`compare = comparing bootstrapWitKeyHash`) and L112-140:
+    /// `blake2b_224(sha3_256(prefix || key || chain code || attributes))` with
+    /// the fixed `prefix = "\131\00\130\00\88\64"`. The chain code and the
+    /// attributes are appended as they are, with no length check, exactly as
+    /// there.
+    pub fn key_hash(&self) -> Hash28 {
+        use sha3::{Digest, Sha3_256};
+        let mut bytes =
+            Vec::with_capacity(6 + self.vkey.len() + self.chain_code.len() + self.attributes.len());
+        bytes.extend_from_slice(&[0x83, 0x00, 0x82, 0x00, 0x58, 0x40]);
+        bytes.extend_from_slice(&self.vkey);
+        bytes.extend_from_slice(&self.chain_code);
+        bytes.extend_from_slice(&self.attributes);
+        let digest: [u8; 32] = Sha3_256::digest(&bytes).into();
+        crate::hash::blake2b_224(&digest)
+    }
+}
+
 /// Auxiliary data (metadata + scripts)
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuxiliaryData {
@@ -1342,6 +1397,40 @@ mod tests {
 
     fn test_tx_hash() -> TransactionHash {
         Hash::from_bytes([0xab; 32])
+    }
+
+    // ========== BootstrapWitness::key_hash ==========
+
+    fn bootstrap_witness(chain_code: &[u8], attributes: &[u8]) -> BootstrapWitness {
+        BootstrapWitness {
+            vkey: vec![0x44; 32],
+            signature: vec![0x55; 64],
+            chain_code: chain_code.to_vec(),
+            attributes: attributes.to_vec(),
+        }
+    }
+
+    /// Vectors from Python `hashlib`: `blake2b(sha3_256(0x83 00 82 00 58 40 ||
+    /// vkey || chain code || attributes), digest_size=28)`.
+    #[test]
+    fn bootstrap_witness_key_hash_vector() {
+        let bw = bootstrap_witness(&[0x66; 32], &[0xa0]);
+        assert_eq!(
+            bw.key_hash().to_hex(),
+            "645598d30f838443b9be0522fa27d92c2a8c97b58419c1b1aacfe9fc"
+        );
+    }
+
+    /// The key hash is over the plain concatenation (`Keys/Bootstrap.hs`
+    /// `bootstrapWitKeyHash`): it does not see where the chain code ends, and
+    /// it does not see the signature.
+    #[test]
+    fn bootstrap_witness_key_hash_is_the_plain_concatenation_and_ignores_the_signature() {
+        let mut a = bootstrap_witness(&[0x66; 33], &[]);
+        let b = bootstrap_witness(&[0x66; 32], &[0x66]);
+        assert_eq!(a.key_hash(), b.key_hash());
+        a.signature = vec![0x99; 64];
+        assert_eq!(a.key_hash(), b.key_hash());
     }
 
     // ========== TransactionInput::Display ==========

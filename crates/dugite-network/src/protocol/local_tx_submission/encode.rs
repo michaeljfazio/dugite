@@ -1014,6 +1014,11 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
             // No payload upstream: `Sum InvalidMetadata 8` with nothing after.
             encode_utxow_failure(enc, 8, |_| {});
         }
+        TxValidationError::NativeScriptFailed { script_hashes } => {
+            // `ScriptWitnessNotValidatingUTXOW` — `Sum ... 4 !> To xs`
+            // (`eras/conway/impl/src/Cardano/Ledger/Conway/Rules/Utxow.hs:231`).
+            encode_script_hash_set_utxow(enc, err, 4, script_hashes);
+        }
         TxValidationError::ExtraneousScriptWitnessesUTXOW { script_hashes } => {
             encode_script_hash_set_utxow(enc, err, 9, script_hashes);
         }
@@ -2409,10 +2414,17 @@ mod tests {
     fn golden_script_hash_set_utxow_arms() {
         for (err, tag, what) in [
             (
+                TxValidationError::NativeScriptFailed {
+                    script_hashes: vec![hex::encode([0x66; 28])],
+                },
+                4u8,
+                "ScriptWitnessNotValidatingUTXOW",
+            ),
+            (
                 TxValidationError::ExtraneousScriptWitnessesUTXOW {
                     script_hashes: vec![hex::encode([0x66; 28])],
                 },
-                9u8,
+                9,
                 "ExtraneousScriptWitnessesUTXOW",
             ),
             (
