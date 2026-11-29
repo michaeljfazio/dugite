@@ -5895,6 +5895,7 @@ mod tests {
                 kes_signature: vec![0u8; 448],
                 nonce_vrf_output: vec![0u8; 32],
                 nonce_vrf_proof: vec![],
+                header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
                 // Pre-Dijkstra: no prevNonce
                 prev_nonce: None,
             };
