@@ -19379,6 +19379,114 @@ mod tests {
             );
         }
 
+        /// A BOOTSTRAP witness never satisfies `ScriptPubkey`. `validateTimelock`
+        /// (`eras/allegra/impl/src/Cardano/Ledger/Allegra/Tx.hs:104-109`) signs
+        /// with `Set.map witVKeyHash (tx ^. witsTxL . addrTxWitsL)`, the vkey
+        /// witnesses only. The vkey-hash REQUIREMENT set (`keyHashWitnessesTxWits`)
+        /// does include bootstrap witnesses (#1268); this pins that the two sets
+        /// stay distinct, for both hashes a bootstrap witness could be confused
+        /// with: `blake2b_224` of its public key, and its Byron address root.
+        #[test]
+        fn bootstrap_witness_is_not_a_native_script_signer() {
+            let sk = native_key();
+            let vk = sk.verification_key().to_bytes().to_vec();
+            let chain_code = vec![0u8; 32];
+            let attributes = vec![0xa0]; // empty attribute map
+            let mut xpub = vk.clone();
+            xpub.extend_from_slice(&chain_code);
+            let root = Hash28::from_bytes(
+                super::super::super::phase1::compute_bootstrap_root(&xpub, &attributes)
+                    .expect("bootstrap root"),
+            );
+            let bootstrap_for = |tx: &Transaction| BootstrapWitness {
+                vkey: vk.clone(),
+                signature: sk.sign(tx.hash.as_bytes()),
+                chain_code: chain_code.clone(),
+                attributes: attributes.clone(),
+            };
+
+            // (a) `ScriptPubkey(blake2b_224(vk))` by REFERENCE, only a bootstrap
+            //     witness for vk: the script fails.
+            let script = pubkey_script();
+            let h = hash_of(&script);
+            let mut utxo = utxo_with_ref(&script);
+            let locked = txin([0x05; 32]);
+            utxo.insert(locked.clone(), script_locked_out(h, 10_000_000));
+            let mut tx = make_simple_tx(locked.clone(), 9_800_000, 200_000);
+            tx.body.reference_inputs.push(txin(REF_ID));
+            let bw = bootstrap_for(&tx);
+            tx.witness_set.bootstrap_witnesses.push(bw);
+            let errors = validate(&tx, &utxo);
+            assert_eq!(
+                native_failures(&errors),
+                vec![vec![h.to_hex()]],
+                "a bootstrap witness must not sign a native script: {errors:?}"
+            );
+            // Control: the same key as a VKEY witness satisfies it.
+            sign_with_native_key(&mut tx);
+            assert!(native_failures(&validate(&tx, &utxo)).is_empty());
+
+            // (b) `ScriptPubkey(bootstrap root)` in the WITNESS SET, only that
+            //     bootstrap witness: the script fails too.
+            let root_script = NativeScript::ScriptPubkey(root.to_hash32_padded());
+            let hr = hash_of(&root_script);
+            let mut utxo = utxo_with_ref(&pubkey_script());
+            utxo.insert(locked.clone(), script_locked_out(hr, 10_000_000));
+            let mut tx = make_simple_tx(locked, 9_800_000, 200_000);
+            tx.witness_set.native_scripts.push(root_script);
+            let bw = bootstrap_for(&tx);
+            tx.witness_set.bootstrap_witnesses.push(bw);
+            let errors = validate(&tx, &utxo);
+            assert_eq!(
+                native_failures(&errors),
+                vec![vec![hr.to_hex()]],
+                "a bootstrap address root must not sign a native script: {errors:?}"
+            );
+        }
+
+        /// Dijkstra: a script the TOP-LEVEL tx needs may be provided only by a
+        /// sub-transaction's witness set. `getDijkstraScriptsProvided`
+        /// (`eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/UTxO.hs:153-172`)
+        /// unions every level's scripts into the top-level provided set, and the
+        /// missing-scripts check is aggregated the same way (`Rules/Utxow.hs:251-
+        /// 266`). The script is evaluated against the TOP-LEVEL witnesses.
+        #[test]
+        fn dijkstra_top_level_script_provided_by_a_sub_transaction() {
+            let script = pubkey_script();
+            let h = hash_of(&script);
+            let mut utxo = UtxoSet::new();
+            let locked = txin([0x05; 32]);
+            utxo.insert(locked.clone(), script_locked_out(h, 10_000_000));
+            let mut tx = make_simple_tx(locked, 9_800_000, 200_000);
+            tx.era = dugite_primitives::era::Era::Dijkstra;
+            tx.body.sub_transactions.push(SubTransaction {
+                tx_id: Hash32::from_bytes([0x5B; 32]),
+                witness_set: TransactionWitnessSet {
+                    native_scripts: vec![script],
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            // Unsigned at the top level: provided by the sub-tx, so evaluated
+            // (not missing), and it fails.
+            let errors = validate(&tx, &utxo);
+            assert_eq!(
+                native_failures(&errors),
+                vec![vec![h.to_hex()]],
+                "{errors:?}"
+            );
+            assert!(
+                !errors
+                    .iter()
+                    .any(|e| matches!(e, ValidationError::MissingScriptWitness(_))),
+                "the sub-tx's script must count as provided: {errors:?}"
+            );
+            // Signed by K at the top level: accepted.
+            sign_with_native_key(&mut tx);
+            let errors = validate(&tx, &utxo);
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+
         /// A reference script that is provided but NOT needed is never
         /// evaluated, and it is not extraneous: Haskell's extraneous set is
         /// drawn from the WITNESS scripts only (`sReceived`).

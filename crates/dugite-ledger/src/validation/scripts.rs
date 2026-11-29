@@ -237,6 +237,10 @@ pub fn evaluate_native_script_with_guards(
 /// hash is byte-identical across the whole tx (only non-canonically-encoded scripts
 /// actually differ from a re-encode). See issue #862.
 pub(crate) fn witness_native_original_bytes(tx: &Transaction) -> Option<Vec<Vec<u8>>> {
+    // Nothing to recover: skip walking the raw witness set.
+    if tx.witness_set.native_scripts.is_empty() {
+        return None;
+    }
     tx.raw_witness_cbor
         .as_deref()
         .and_then(|raw| dugite_serialization::witness_native_script_original_bytes(raw, tx.era))
@@ -373,7 +377,24 @@ pub(crate) fn collect_available_script_hashes(
     // meaning a script_ref attached to a *spending* input UTxO is also available as a
     // witness for minting policies and script-locked inputs (Rule 9b). This matches the
     // Cardano ledger's `Cardano.Ledger.Alonzo.Tx.ScriptsProvided` definition.
-    for inp in tx.body.inputs.iter().chain(tx.body.reference_inputs.iter()) {
+    //
+    // A Dijkstra top-level tx also counts every sub-transaction's witness scripts
+    // and the reference scripts on every sub-transaction's inputs: the missing-scripts
+    // check is aggregated across levels (`witnessScripts` and `allRefScriptInputs`,
+    // `eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/Rules/Utxow.hs:251-266`,
+    // cardano-ledger f649f975). `sub_transactions` is empty before Dijkstra.
+    let sub_inputs = tx
+        .body
+        .sub_transactions
+        .iter()
+        .flat_map(|sub| sub.inputs.iter().chain(sub.reference_inputs.iter()));
+    for inp in tx
+        .body
+        .inputs
+        .iter()
+        .chain(tx.body.reference_inputs.iter())
+        .chain(sub_inputs)
+    {
         if let Some(utxo) = utxo_set.lookup(inp) {
             if let Some(script_ref) = &utxo.script_ref {
                 // For a reference NATIVE script, hash over its original inner bytes
@@ -386,6 +407,23 @@ pub(crate) fn collect_available_script_hashes(
                     script_ref,
                     native_original.as_deref(),
                 ));
+            }
+        }
+    }
+    for sub in &tx.body.sub_transactions {
+        // A sub-tx keeps no raw witness CBOR, so its native scripts hash over a
+        // re-encode.
+        let ws = &sub.witness_set;
+        for ns in &ws.native_scripts {
+            hashes.insert(native_script_hash(ns, None));
+        }
+        for (tag, scripts) in [
+            (1u8, &ws.plutus_v1_scripts),
+            (2, &ws.plutus_v2_scripts),
+            (3, &ws.plutus_v3_scripts),
+        ] {
+            for s in scripts {
+                hashes.insert(dugite_primitives::hash::blake2b_224_tagged(tag, s));
             }
         }
     }

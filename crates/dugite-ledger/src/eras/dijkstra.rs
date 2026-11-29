@@ -3222,8 +3222,12 @@ mod tests {
             // Shared harness: build a parent carrying exactly ONE sub-tx,
             // apply it, and return the `Err` (or panic if it unexpectedly
             // succeeds).
-            let run_one_sub =
-                |sub: SubTransaction, seed: Vec<(TransactionInput, TransactionOutput)>| {
+            // `edit_parent` adjusts the PARENT tx before it is applied (the
+            // sub-tx's own fields stay as given).
+            let run_one_sub_with =
+                |sub: SubTransaction,
+                 seed: Vec<(TransactionInput, TransactionOutput)>,
+                 edit_parent: &dyn Fn(&mut Transaction)| {
                     let mut utxo_set = UtxoSet::new();
                     for (i, o) in &seed {
                         utxo_set.insert(i.clone(), o.clone());
@@ -3302,7 +3306,7 @@ mod tests {
                         conway_genesis: None,
                         max_lovelace_supply: crate::state::MAX_LOVELACE_SUPPLY,
                     };
-                    let parent_tx = Transaction {
+                    let mut parent_tx = Transaction {
                         era: Era::Dijkstra,
                         hash: Hash32::from_bytes([0xDE; 32]),
                         body: TransactionBody {
@@ -3351,6 +3355,7 @@ mod tests {
                         raw_body_cbor: None,
                         raw_witness_cbor: None,
                     };
+                    edit_parent(&mut parent_tx);
                     let rules = DijkstraRules::new();
                     let result = rules.apply_valid_tx(
                         &parent_tx,
@@ -3362,6 +3367,10 @@ mod tests {
                         &mut epochs,
                     );
                     (result, utxo)
+                };
+            let run_one_sub =
+                |sub: SubTransaction, seed: Vec<(TransactionInput, TransactionOutput)>| {
+                    run_one_sub_with(sub, seed, &|_| {})
                 };
 
             // ---- SubInputSetEmptyUTxO ---------------------------------
@@ -3629,6 +3638,112 @@ mod tests {
             };
             let (result, _) = run_one_sub(make_script_sub(signed), seed);
             result.expect("the SAME sub-tx signed by K must be accepted");
+
+            // ---- the sub-tx's OWN interval and guards decide ----------
+            // `dijkstraSubUtxowTransition` evaluates with the sub-tx as `tx`
+            // (`Rules/SubUtxow.hs:234-243`), so `validateDijkstraNativeScript`
+            // reads the SUB-tx's `vldtTxBodyL` and `guardsTxBodyL`, never the
+            // parent's. Each case below is satisfied by exactly one of the two
+            // levels; it must follow the sub-tx.
+            let guard_vkey = [0x5A_u8; 32];
+            let guard = dugite_primitives::credentials::Credential::VerificationKey(
+                dugite_primitives::hash::blake2b_224(&guard_vkey),
+            );
+            let run_level_case =
+                |script: dugite_primitives::transaction::NativeScript,
+                 id: u8,
+                 edit_sub: &dyn Fn(&mut SubTransaction),
+                 edit_parent: &dyn Fn(&mut Transaction)| {
+                    let hash = crate::validation::compute_script_ref_hash(
+                        &dugite_primitives::transaction::ScriptRef::NativeScript(script.clone()),
+                        None,
+                    );
+                    let mut a = vec![0x71];
+                    a.extend_from_slice(hash.as_bytes());
+                    let input = make_input(id, 0);
+                    let output =
+                        make_output(Address::from_bytes(&a).expect("script addr"), 10_000_000);
+                    let mut sub = SubTransaction {
+                        tx_id: Hash32::from_bytes([id; 32]),
+                        inputs: vec![input.clone()],
+                        outputs: vec![make_output(addr.clone(), 5_000_000)],
+                        ttl: None,
+                        validity_interval_start: None,
+                        reference_inputs: vec![],
+                        auxiliary_data_hash: None,
+                        raw_body_cbor: None,
+                        witness_set: TransactionWitnessSet {
+                            native_scripts: vec![script],
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    };
+                    edit_sub(&mut sub);
+                    run_one_sub_with(sub, vec![(input, output)], edit_parent).0
+                };
+            let not_validating = |r: Result<UtxoDiff, LedgerError>, what: &str| {
+                let err = r.expect_err(what);
+                assert!(
+                    format!("{err:?}").contains("SubScriptWitnessNotValidatingUTXOW"),
+                    "{what}: {err:?}"
+                );
+            };
+            use dugite_primitives::transaction::NativeScript as NS;
+
+            // Validity START: `RequireTimeStart 1000`.
+            not_validating(
+                run_level_case(NS::InvalidBefore(SlotNo(1_000)), 0x10, &|_| {}, &|p| {
+                    p.body.validity_interval_start = Some(SlotNo(1_500))
+                }),
+                "a PARENT validity start must not satisfy a sub-tx timelock",
+            );
+            run_level_case(
+                NS::InvalidBefore(SlotNo(1_000)),
+                0x11,
+                &|s| s.validity_interval_start = Some(SlotNo(1_500)),
+                &|_| {},
+            )
+            .expect("the sub-tx's OWN validity start satisfies its timelock");
+
+            // TTL: `RequireTimeExpire 3_000_000` (current slot 2_000_000).
+            not_validating(
+                run_level_case(
+                    NS::InvalidHereafter(SlotNo(3_000_000)),
+                    0x12,
+                    &|_| {},
+                    &|p| p.body.ttl = Some(SlotNo(2_500_000)),
+                ),
+                "a PARENT ttl must not satisfy a sub-tx timelock",
+            );
+            run_level_case(
+                NS::InvalidHereafter(SlotNo(3_000_000)),
+                0x13,
+                &|s| s.ttl = Some(SlotNo(2_500_000)),
+                &|_| {},
+            )
+            .expect("the sub-tx's OWN ttl satisfies its timelock");
+
+            // GUARDS: `RequireGuard g`. The parent's declared guard (witnessed
+            // by the parent, so the parent's own guard check passes) must not
+            // satisfy it; the sub-tx's own declaration does.
+            not_validating(
+                run_level_case(NS::RequireGuard(guard.clone()), 0x14, &|_| {}, &|p| {
+                    p.body.guards = vec![guard.clone()];
+                    p.witness_set.vkey_witnesses =
+                        vec![dugite_primitives::transaction::VKeyWitness {
+                            vkey: guard_vkey.to_vec(),
+                            signature: vec![0u8; 64],
+                        }];
+                }),
+                "a PARENT guard must not satisfy a sub-tx RequireGuard",
+            );
+            run_level_case(
+                NS::RequireGuard(guard.clone()),
+                0x15,
+                &|s| s.guards = vec![guard.clone()],
+                &|_| {},
+            )
+            .expect("the sub-tx's OWN guard satisfies its RequireGuard");
         }
 
         /// #1011 — SUBDELEG / SUBPOOL / SUBGOVCERT / SUBENTITIES: each
