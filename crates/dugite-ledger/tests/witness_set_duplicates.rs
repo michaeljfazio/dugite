@@ -588,6 +588,57 @@ fn bootstrap_exact_duplicate_is_one_witness_in_every_era() {
     assert!(problems.is_empty(), "{problems:#?}");
 }
 
+/// `bootstrapWitKeyHash` hashes the plain concatenation `key || chain code ||
+/// attributes` under a constant prefix, and below decoder version 12 a chain
+/// code of any length decodes. A 33-byte chain code with empty attributes and a
+/// 32-byte one with the last byte moved into the attributes therefore have the
+/// SAME key hash: they are one element, the last wins, and the ledger's own
+/// address-root derivation (`compute_bootstrap_root`, which covers the Byron
+/// input here) agrees with the decoder's key hash.
+#[test]
+fn bootstrap_witnesses_with_a_33_and_a_32_byte_chain_code_and_one_key_hash_collapse() {
+    let signer = Signer::new(0x11);
+    let mut long_cc = signer.chain_code.clone();
+    long_cc.extend_from_slice(&signer.attributes);
+    let wit = |chain_code: &[u8], attributes: &[u8], signature: &[u8]| {
+        let mut buf = Vec::new();
+        let mut e = Encoder::new(&mut buf);
+        e.array(4).unwrap();
+        e.bytes(&signer.vkey).unwrap();
+        e.bytes(signature).unwrap();
+        e.bytes(chain_code).unwrap();
+        e.bytes(attributes).unwrap();
+        buf
+    };
+    for (j, bad_first) in [true, false].into_iter().enumerate() {
+        let (cbor, hash) = build_tx(Era::Conway, 150 + j as u64, |hash| {
+            let (good, bad) = sigs(&signer, hash);
+            let short = wit(&signer.chain_code, &signer.attributes, &bad);
+            let long = wit(&long_cc, &[], &good);
+            Wits {
+                bootstraps: if bad_first {
+                    vec![short, long]
+                } else {
+                    vec![long, short]
+                },
+                ..Wits::default()
+            }
+        });
+        let tx = decode(Era::Conway, &cbor, &hash);
+        let kept = &tx.witness_set.bootstrap_witnesses;
+        assert_eq!(kept.len(), 1, "bad_first={bad_first}: one key hash");
+        // The 33-byte-chain-code witness carries the good signature in both
+        // orders; the LAST of the pair survives, so only `bad_first` accepts.
+        let (ledger, utxo) = ledger_with(9, &signer, &Lock::ByronRoot);
+        let errors = mempool_errors(&ledger, &utxo, &tx);
+        assert_eq!(
+            errors.is_empty(),
+            bad_first,
+            "bad_first={bad_first}: the last of the pair decides; got {errors:?}"
+        );
+    }
+}
+
 /// Bootstrap witnesses of DIFFERENT keys are different elements and are all kept.
 #[test]
 fn bootstrap_witnesses_of_different_keys_are_all_kept() {
@@ -721,7 +772,7 @@ fn duplicate_failing_native_script_witnesses_fail_like_one_script() {
     let three = failures(3, 121);
     assert!(
         one.iter()
-            .any(|e| matches!(e, ValidationError::NativeScriptFailed)),
+            .any(|e| matches!(e, ValidationError::NativeScriptFailed { .. })),
         "the control must fail on the script: {one:?}"
     );
     assert_eq!(
