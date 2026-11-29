@@ -34,6 +34,7 @@ pub(crate) mod block;
 pub(crate) mod cbor_helpers;
 #[allow(dead_code)]
 pub(crate) mod helpers;
+pub(crate) mod native_script;
 #[allow(dead_code)]
 pub(crate) mod primitives;
 #[allow(dead_code)]

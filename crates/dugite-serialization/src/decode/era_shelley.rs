@@ -1192,51 +1192,14 @@ fn decode_shelley_witness_set(
 ///               / [5, slot]           ; InvalidHereafter
 /// ```
 fn read_native_script(r: &mut Reader<'_>) -> Result<NativeScript, SerializationError> {
-    // OUTER ARRAY: accept BOTH definite- AND indefinite-length encodings, matching
-    // cardano-ledger's Timelock decoder (`decodeRecordSum` -> `decodeListLenOrIndef`).
-    // The previous `is_none() => Err` HARD-REJECTED indefinite-length native scripts
-    // that Haskell accepts — over-rejecting valid blocks. Mirrors the already-fixed
-    // Conway copy (`era_conway::read_native_script`). See issue #862.
-    let arr_len = r.read_array_header()?;
-    let disc = r.read_uint()?;
-    let script = match disc {
-        0 => {
-            // ScriptPubkey: hash28 → padded to Hash32
-            let h28 = read_hash28_cert(r)?;
-            NativeScript::ScriptPubkey(h28.to_hash32_padded())
-        }
-        1 => {
-            let scripts = r.read_array(read_native_script)?;
-            NativeScript::ScriptAll(scripts)
-        }
-        2 => {
-            let scripts = r.read_array(read_native_script)?;
-            NativeScript::ScriptAny(scripts)
-        }
-        3 => {
-            let n = r.read_native_script_threshold()?;
-            let scripts = r.read_array(read_native_script)?;
-            NativeScript::ScriptNOfK(n, scripts)
-        }
-        4 => {
-            let slot = r.read_uint()?;
-            NativeScript::InvalidBefore(SlotNo(slot))
-        }
-        5 => {
-            let slot = r.read_uint()?;
-            NativeScript::InvalidHereafter(SlotNo(slot))
-        }
-        other => {
-            return Err(SerializationError::CborDecode(format!(
-                "native_script: unknown type {other}"
-            )))
-        }
-    };
-    // Consume the trailing CBOR break byte for an indefinite-length outer array.
-    if arr_len.is_none() {
-        r.expect_break()?;
-    }
-    Ok(script)
+    // Iterative and unbounded in depth, like Haskell's `MultiSig` decoder
+    // (`Shelley/Scripts.hs:264-277`, cardano-ledger f649f9751074d2ab3de033fc3912f29c9862c1f5);
+    // see `decode::native_script`. Accepts definite and indefinite outer arrays
+    // (`decodeRecordSum` -> `decodeListLenOrIndef`, issue #862).
+    crate::decode::native_script::read_native_script(
+        r,
+        crate::decode::native_script::Dialect::Legacy,
+    )
 }
 
 // ============================================================================

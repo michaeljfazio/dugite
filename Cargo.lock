@@ -1799,6 +1799,7 @@ name = "dugite-primitives"
 version = "2.8.0"
 dependencies = [
  "bech32",
+ "bincode 1.3.3",
  "blake2 0.10.6",
  "blake2b_simd",
  "bytes",

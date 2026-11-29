@@ -1,5 +1,7 @@
-//! Stack-safe `Drop`, `Clone`, `PartialEq`, `Debug` and serde for the two
-//! recursive on-chain value types: [`PlutusData`] and [`TransactionMetadatum`].
+//! Stack-safe `Drop`, `Clone`, `PartialEq`, `Debug` and serde for the three
+//! recursive on-chain value types: [`PlutusData`], [`TransactionMetadatum`] and
+//! [`NativeScript`] (Haskell's `Timelock`, also decoded and evaluated with plain
+//! recursion and no depth limit).
 //!
 //! Haskell decodes both with plain recursion and no depth limit (`decodeMetadatum`,
 //! `Cardano.Ledger.Metadata` `Metadata.hs:153`; plutus-core `PlutusCore.Data`
@@ -19,7 +21,7 @@
 //!   from the derived one, which matters because both types are bincode-stored in the
 //!   UTxO set.
 
-use crate::transaction::{PlutusData, TransactionMetadatum};
+use crate::transaction::{NativeScript, PlutusData, TransactionMetadatum};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::fmt;
 
@@ -186,6 +188,80 @@ impl fmt::Debug for TransactionMetadatum {
             TransactionMetadatum::Int(n) => f.debug_tuple("Int").field(n).finish(),
             TransactionMetadatum::Bytes(b) => f.debug_tuple("Bytes").field(b).finish(),
             TransactionMetadatum::Text(t) => f.debug_tuple("Text").field(t).finish(),
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NativeScript
+// ---------------------------------------------------------------------------
+
+impl Drop for NativeScript {
+    fn drop(&mut self) {
+        fn take_children(node: &mut NativeScript, out: &mut Vec<NativeScript>) {
+            match node {
+                NativeScript::ScriptAll(items)
+                | NativeScript::ScriptAny(items)
+                | NativeScript::ScriptNOfK(_, items) => out.extend(std::mem::take(items)),
+                NativeScript::ScriptPubkey(_)
+                | NativeScript::InvalidBefore(_)
+                | NativeScript::InvalidHereafter(_)
+                | NativeScript::RequireGuard(_) => {}
+            }
+        }
+        let mut work = Vec::new();
+        take_children(self, &mut work);
+        while let Some(mut node) = work.pop() {
+            take_children(&mut node, &mut work);
+        }
+    }
+}
+
+impl Clone for NativeScript {
+    fn clone(&self) -> Self {
+        grow(|| match self {
+            NativeScript::ScriptPubkey(h) => NativeScript::ScriptPubkey(*h),
+            NativeScript::ScriptAll(items) => NativeScript::ScriptAll(items.clone()),
+            NativeScript::ScriptAny(items) => NativeScript::ScriptAny(items.clone()),
+            NativeScript::ScriptNOfK(n, items) => NativeScript::ScriptNOfK(*n, items.clone()),
+            NativeScript::InvalidBefore(s) => NativeScript::InvalidBefore(*s),
+            NativeScript::InvalidHereafter(s) => NativeScript::InvalidHereafter(*s),
+            NativeScript::RequireGuard(c) => NativeScript::RequireGuard(c.clone()),
+        })
+    }
+}
+
+impl PartialEq for NativeScript {
+    fn eq(&self, other: &Self) -> bool {
+        grow(|| match (self, other) {
+            (NativeScript::ScriptPubkey(a), NativeScript::ScriptPubkey(b)) => a == b,
+            (NativeScript::ScriptAll(a), NativeScript::ScriptAll(b)) => a == b,
+            (NativeScript::ScriptAny(a), NativeScript::ScriptAny(b)) => a == b,
+            (NativeScript::ScriptNOfK(n, a), NativeScript::ScriptNOfK(m, b)) => n == m && a == b,
+            (NativeScript::InvalidBefore(a), NativeScript::InvalidBefore(b)) => a == b,
+            (NativeScript::InvalidHereafter(a), NativeScript::InvalidHereafter(b)) => a == b,
+            (NativeScript::RequireGuard(a), NativeScript::RequireGuard(b)) => a == b,
+            _ => false,
+        })
+    }
+}
+
+impl Eq for NativeScript {}
+
+impl fmt::Debug for NativeScript {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        grow(|| match self {
+            NativeScript::ScriptPubkey(h) => f.debug_tuple("ScriptPubkey").field(h).finish(),
+            NativeScript::ScriptAll(items) => f.debug_tuple("ScriptAll").field(items).finish(),
+            NativeScript::ScriptAny(items) => f.debug_tuple("ScriptAny").field(items).finish(),
+            NativeScript::ScriptNOfK(n, items) => {
+                f.debug_tuple("ScriptNOfK").field(n).field(items).finish()
+            }
+            NativeScript::InvalidBefore(s) => f.debug_tuple("InvalidBefore").field(s).finish(),
+            NativeScript::InvalidHereafter(s) => {
+                f.debug_tuple("InvalidHereafter").field(s).finish()
+            }
+            NativeScript::RequireGuard(c) => f.debug_tuple("RequireGuard").field(c).finish(),
         })
     }
 }
