@@ -14,6 +14,7 @@
 //! 7 Praos) is rewritten field by field.
 
 use dugite_consensus::praos::OuroborosPraos;
+use dugite_primitives::block::HeaderProtocol;
 use dugite_primitives::hash::blake2b_256;
 use dugite_serialization::{decode_block, decode_wire_wrapped_block_header};
 
@@ -798,5 +799,233 @@ fn prev_hash_null_and_zero_bytes_are_not_confused() {
             "{}: null prev hash: {r:?}",
             fx.name
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// fixed-size fields (`decodeFixedSized`) and the decoder family
+// ---------------------------------------------------------------------------
+
+impl Fixture {
+    /// `(path, size)` of every `decodeFixedSized` field: issuer vkey (`VerKeyDSIGN`), VRF
+    /// vkey (`VerKeyVRF`), each VRF proof (`CertVRF`), the KES hot vkey (`VerKeyKES`), the
+    /// opcert sigma (`SignedDSIGN`) and the KES signature (`SignedKES`).
+    fn fixed_size_fields(&self) -> Vec<(Vec<usize>, usize)> {
+        if self.tpraos {
+            vec![
+                (vec![0, 3], 32),
+                (vec![0, 4], 32),
+                (vec![0, 5, 1], 80),
+                (vec![0, 6, 1], 80),
+                (vec![0, 9], 32),
+                (vec![0, 12], 64),
+                (vec![1], 448),
+            ]
+        } else {
+            vec![
+                (vec![0, 3], 32),
+                (vec![0, 4], 32),
+                (vec![0, 5, 1], 80),
+                (vec![0, 8, 0], 32),
+                (vec![0, 8, 3], 64),
+                (vec![1], 448),
+            ]
+        }
+    }
+
+    /// Paths of the VRF outputs: `OutputVRF <$> decCBOR`, a plain `ByteString`.
+    fn vrf_output_paths(&self) -> Vec<Vec<usize>> {
+        if self.tpraos {
+            vec![vec![0, 5, 0], vec![0, 6, 0]]
+        } else {
+            vec![vec![0, 5, 0]]
+        }
+    }
+
+    fn with_len(&self, path: &[usize], len: usize) -> Vec<u8> {
+        let mut t = self.header.clone();
+        let Item::Bytes(b) = get_mut(&mut t, path) else {
+            panic!("{}: {path:?} is not bytes", self.name)
+        };
+        b.resize(len, 0x5a);
+        self.rewrite(&t, &Vec::new())
+    }
+}
+
+/// Every `decodeFixedSized` field (`Decoder.hs:375-376`: `decodeBytes`, then an exact length)
+/// one byte short, one byte long, or empty is refused at decode, on the block path and the
+/// ChainSync path.
+#[test]
+fn every_fixed_size_field_of_the_wrong_length_is_refused() {
+    let mut n = 0;
+    for fx in all() {
+        let fields = fx.fixed_size_fields();
+        assert_eq!(fields.len(), if fx.tpraos { 7 } else { 6 });
+        for (path, size) in fields {
+            let Item::Bytes(b) = get(&fx.header, &path) else {
+                panic!("{}: {path:?}", fx.name)
+            };
+            assert_eq!(b.len(), size, "{}: {path:?} is {size} bytes", fx.name);
+            for len in [size - 1, size + 1, 0] {
+                decode_err(
+                    &fx,
+                    &fx.with_len(&path, len),
+                    &format!("{len} bytes at {path:?} (needs {size})"),
+                );
+                n += 1;
+            }
+        }
+    }
+    assert_eq!(n, 3 * (4 * 7 + 7 * 6));
+}
+
+/// The VRF output is NOT fixed-size in Haskell (`OutputVRF <$> decCBOR`, `DecCBOR.hs:564-565`):
+/// an output one byte short or long still decodes, and fails KES because it is signed.
+#[test]
+fn a_vrf_output_of_any_length_decodes() {
+    for fx in all() {
+        for path in fx.vrf_output_paths() {
+            let Item::Bytes(b) = get(&fx.header, &path) else {
+                unreachable!()
+            };
+            for len in [b.len() - 1, b.len() + 1] {
+                let r = check(&fx, &fx.with_len(&path, len));
+                assert!(
+                    matches!(&r, Err(e) if e.starts_with("kes")),
+                    "{}: {len}-byte VRF output at {path:?}: {r:?}",
+                    fx.name
+                );
+            }
+        }
+    }
+}
+
+/// An empty nonce VRF proof in a TPraos header is refused at decode: the proof is a
+/// `CertVRF`, `decodeFixedSized` at 80 bytes (`DecCBOR.hs:560-561, 568-573`).
+#[test]
+fn an_empty_nonce_vrf_proof_is_refused_in_tpraos_eras() {
+    let mut n = 0;
+    for fx in all().into_iter().filter(|f| f.tpraos) {
+        decode_err(&fx, &fx.with_len(&[0, 5, 1], 0), "an empty nonce VRF proof");
+        n += 1;
+    }
+    assert_eq!(n, 4);
+}
+
+/// The 15-field TPraos body of a Praos header `[b0..b9]`, with `nonce_cert` as the nonce VRF
+/// certificate and the Praos VRF certificate as the leader certificate.
+fn as_tpraos(fx: &Fixture, nonce_cert: Item) -> Vec<u8> {
+    let Item::Array(b) = get(&fx.header, &[0]) else {
+        unreachable!()
+    };
+    let (Item::Array(oc), Item::Array(pv)) = (&b[8], &b[9]) else {
+        unreachable!()
+    };
+    let body = vec![
+        b[0].clone(),
+        b[1].clone(),
+        b[2].clone(),
+        b[3].clone(),
+        b[4].clone(),
+        nonce_cert,
+        b[5].clone(),
+        b[6].clone(),
+        b[7].clone(),
+        oc[0].clone(),
+        oc[1].clone(),
+        oc[2].clone(),
+        oc[3].clone(),
+        pv[0].clone(),
+        pv[1].clone(),
+    ];
+    let header = Item::Array(vec![Item::Array(body), get(&fx.header, &[1]).clone()]);
+    fx.rewrite(&header, &Vec::new())
+}
+
+/// The proof of concept against an emptiness dispatch: an honest Praos header (the babbage
+/// and conway test vectors) re-wrapped as a 15-field TPraos header with the nonce
+/// certificate `[64 junk bytes, bytes(0)]`, sent under ChainSync era index 1 (Shelley) or 4
+/// (Alonzo). Haskell refuses it at decode (`decodeFixedSized` on the empty proof). If dugite
+/// decoded it and chose the KES message from the empty proof, the Praos signature would
+/// verify over the ten-field message and the nonce VRF output would be unsigned.
+///
+/// With an 80-byte proof the header does decode, as in Haskell, and it is a TPraos header
+/// (the era index decides): its KES message is the 15-field body, so the Praos signature
+/// fails.
+#[test]
+fn a_praos_header_rewrapped_as_tpraos_is_refused() {
+    let fixtures: Vec<Fixture> = all()
+        .into_iter()
+        .filter(|f| f.name == "babbage" || f.name == "conway")
+        .collect();
+    assert_eq!(fixtures.len(), 2);
+    for fx in fixtures {
+        let empty = as_tpraos(
+            &fx,
+            Item::Array(vec![Item::Bytes(vec![0x11; 64]), Item::Bytes(vec![])]),
+        );
+        let sized = as_tpraos(
+            &fx,
+            Item::Array(vec![
+                Item::Bytes(vec![0x11; 64]),
+                Item::Bytes(vec![0x22; 80]),
+            ]),
+        );
+        for hfc in [1u8, 4] {
+            let r = decode_wire_wrapped_block_header(&wrap(hfc, &empty));
+            assert!(
+                r.is_err(),
+                "{}: hfc {hfc}: TPraos header with an empty nonce proof decoded: {r:?}",
+                fx.name
+            );
+            let d = decode_wire_wrapped_block_header(&wrap(hfc, &sized))
+                .unwrap_or_else(|e| panic!("{}: hfc {hfc}: {e}", fx.name));
+            assert_eq!(d.header_protocol, HeaderProtocol::TPraos);
+            assert!(d.is_tpraos(), "{}: hfc {hfc}", fx.name);
+            assert_eq!(d.header_hash, blake2b_256(&sized));
+            assert!(
+                consensus().verify_kes_signature(&d).is_err(),
+                "{}: hfc {hfc}: a Praos signature verified as a TPraos header",
+                fx.name
+            );
+        }
+        // the honest header still verifies under its own era index
+        let d = decode_wire_wrapped_block_header(&wrap(fx.era - 1, fx.header_bytes())).unwrap();
+        consensus().verify_kes_signature(&d).unwrap();
+    }
+}
+
+/// The KES message and the consensus protocol follow the decoder family recorded at decode,
+/// never a field's contents or the protocol version: a TPraos header with its nonce proof
+/// cleared still signs over the 15-field body, a Praos header with a nonce proof stuffed in
+/// still signs over its own 10-field wire body, and a Praos header claiming protocol major 6
+/// is still Praos.
+#[test]
+fn the_kes_message_follows_the_decoder_family() {
+    for fx in all() {
+        let mut h = decode_block(&fx.block).unwrap().header;
+        if fx.tpraos {
+            assert_eq!(h.header_protocol, HeaderProtocol::TPraos, "{}", fx.name);
+            h.nonce_vrf_proof.clear();
+            assert!(h.is_tpraos(), "{}", fx.name);
+            let m = dugite_serialization::encode_header_body_for_kes(&h);
+            assert_eq!(m[0], 0x8f, "{}: a 15-field message", fx.name);
+        } else {
+            assert_eq!(h.header_protocol, HeaderProtocol::Praos, "{}", fx.name);
+            h.nonce_vrf_proof = vec![0x33; 80];
+            h.protocol_version.major = 6;
+            assert!(!h.is_tpraos(), "{}", fx.name);
+            // the wire body with protocol major 6: the nonce proof is not in the message
+            let mut t = fx.header.clone();
+            *get_mut(&mut t, &[0, 9, 0]) = Item::Uint(6);
+            let mut want = Vec::new();
+            emit(get(&t, &[0]), &mut vec![0], &Vec::new(), &mut want);
+            assert_eq!(
+                dugite_serialization::encode_header_body_for_kes(&h),
+                want,
+                "{}: the 10-field message",
+                fx.name
+            );
+        }
     }
 }
