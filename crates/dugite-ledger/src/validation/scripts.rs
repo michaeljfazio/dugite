@@ -393,17 +393,20 @@ pub(crate) fn collect_available_script_hashes(
             }
         }
     }
-    // A Dijkstra top-level tx also counts the scripts its sub-transactions
-    // provide, because the missing-scripts check is aggregated across levels
+    // A Dijkstra top-level tx also counts scripts its sub-transactions provide,
+    // because the missing-scripts check is aggregated across levels
     // (`witnessScripts` and `allRefScriptInputs`,
     // `eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/Rules/Utxow.hs:251-266`,
-    // cardano-ledger f649f975). Only NATIVE scripts are counted. Haskell then
-    // requires a redeemer for, and runs, every needed Plutus script
-    // (`hasExactSetOfRedeemers`, `Rules/Utxow.hs:275`). Dugite's Plutus pipeline
-    // reads top-level scripts only, so a sub-tx Plutus script counted here would
-    // let a Plutus-locked input through with no redeemer and no execution.
-    // Leaving them out is a false rejection instead (#1286). The helper is empty
-    // before Dijkstra.
+    // cardano-ledger f649f975). Only the native REFERENCE scripts on
+    // sub-transaction inputs are counted, and each is hashed over its original
+    // bytes. Two kinds of script are left out, so both fail closed:
+    // - Sub-tx Plutus scripts (#1286). Haskell requires a redeemer for, and runs,
+    //   every needed Plutus script (`hasExactSetOfRedeemers`, `Rules/Utxow.hs:275`),
+    //   but Dugite's Plutus pipeline reads top-level scripts only. Counting one
+    //   would let a Plutus-locked input through with no redeemer and no execution.
+    // - Sub-tx witness scripts (#1289). They could be hashed only over a re-encode,
+    //   so a non-canonical script would be accepted where Haskell rejects it.
+    // The helper is empty before Dijkstra.
     hashes.extend(super::phase1::sub_tx_native_scripts_provided(tx, utxo_set).into_keys());
 
     hashes

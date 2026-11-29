@@ -19444,12 +19444,18 @@ mod tests {
             );
         }
 
-        /// Dijkstra: a script the TOP-LEVEL tx needs may be provided only by a
-        /// sub-transaction's witness set. `getDijkstraScriptsProvided`
+        /// Dijkstra: a script the TOP-LEVEL tx needs, supplied only by a
+        /// sub-transaction's WITNESS set. Haskell's `getDijkstraScriptsProvided`
         /// (`eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/UTxO.hs:153-172`)
-        /// unions every level's scripts into the top-level provided set, and the
-        /// missing-scripts check is aggregated the same way (`Rules/Utxow.hs:251-
-        /// 266`). The script is evaluated against the TOP-LEVEL witnesses.
+        /// counts it, so Haskell evaluates it against the top-level witnesses and
+        /// accepts once K signs.
+        ///
+        /// dugite DELIBERATELY rejects it with MissingScriptWitness. This is a
+        /// known false rejection, tracked by #1289. A sub-tx keeps no raw witness
+        /// CBOR, so dugite could hash the script only over a re-encode, whereas
+        /// Haskell hashes `originalBytes`. Counting a re-encoded hash would accept
+        /// a non-canonical script that Haskell rejects. When #1289 keeps the
+        /// original bytes, this test flips back to acceptance.
         #[test]
         fn dijkstra_top_level_script_provided_by_a_sub_transaction() {
             let script = pubkey_script();
@@ -19467,24 +19473,55 @@ mod tests {
                 },
                 ..Default::default()
             });
-            // Unsigned at the top level: provided by the sub-tx, so evaluated
-            // (not missing), and it fails.
+            for signed in [false, true] {
+                let mut tx = tx.clone();
+                if signed {
+                    sign_with_native_key(&mut tx);
+                }
+                let errors = validate(&tx, &utxo);
+                assert!(
+                    errors.iter().any(|e| matches!(
+                        e,
+                        ValidationError::MissingScriptWitness(x) if *x == h.to_hex()
+                    )),
+                    "signed={signed}: a sub-tx witness script must not count (#1289): {errors:?}"
+                );
+                assert!(native_failures(&errors).is_empty(), "{errors:?}");
+            }
+        }
+
+        /// The fail-closed rule of #1289, pinned. A sub-tx witness native
+        /// script whose re-encoded hash equals the needed hash is NOT accepted
+        /// at the top level. The script is always true (`ScriptAll []`), so the
+        /// only thing that could accept the tx is counting the re-encoded
+        /// hash. The test asserts that MissingScriptWitness is the ONLY error:
+        /// remove that one rule and the tx is fully accepted.
+        #[test]
+        fn sub_transaction_witness_native_script_does_not_count_at_top_level() {
+            let script = NativeScript::ScriptAll(vec![]);
+            let h = hash_of(&script);
+            let mut utxo = UtxoSet::new();
+            let locked = txin([0x05; 32]);
+            utxo.insert(locked.clone(), script_locked_out(h, 10_000_000));
+            let mut tx = make_simple_tx(locked, 9_800_000, 200_000);
+            tx.era = dugite_primitives::era::Era::Dijkstra;
+            tx.body.sub_transactions.push(SubTransaction {
+                tx_id: Hash32::from_bytes([0x5F; 32]),
+                witness_set: TransactionWitnessSet {
+                    native_scripts: vec![script],
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
             let errors = validate(&tx, &utxo);
-            assert_eq!(
-                native_failures(&errors),
-                vec![vec![h.to_hex()]],
-                "{errors:?}"
-            );
             assert!(
-                !errors
-                    .iter()
-                    .any(|e| matches!(e, ValidationError::MissingScriptWitness(_))),
-                "the sub-tx's script must count as provided: {errors:?}"
+                errors.len() == 1
+                    && matches!(
+                        &errors[0],
+                        ValidationError::MissingScriptWitness(x) if *x == h.to_hex()
+                    ),
+                "MissingScriptWitness must be the only error: {errors:?}"
             );
-            // Signed by K at the top level: accepted.
-            sign_with_native_key(&mut tx);
-            let errors = validate(&tx, &utxo);
-            assert!(errors.is_empty(), "{errors:?}");
         }
 
         /// The two other sub-tx sources of a native script: a reference script
@@ -19580,17 +19617,16 @@ mod tests {
         fn sub_transaction_scripts_do_not_count_before_dijkstra() {
             let script = pubkey_script();
             let h = hash_of(&script);
-            let mut utxo = UtxoSet::new();
+            // The script reaches the sub-tx by a reference input: the source
+            // that does count from Dijkstra on.
+            let mut utxo = utxo_with_ref(&script);
             let locked = txin([0x05; 32]);
             utxo.insert(locked.clone(), script_locked_out(h, 10_000_000));
             let mut tx = make_simple_tx(locked, 9_800_000, 200_000);
             tx.era = dugite_primitives::era::Era::Conway;
             tx.body.sub_transactions.push(SubTransaction {
                 tx_id: Hash32::from_bytes([0x5E; 32]),
-                witness_set: TransactionWitnessSet {
-                    native_scripts: vec![script],
-                    ..Default::default()
-                },
+                reference_inputs: vec![txin(REF_ID)],
                 ..Default::default()
             });
             sign_with_native_key(&mut tx);

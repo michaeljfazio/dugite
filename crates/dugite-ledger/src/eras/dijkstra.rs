@@ -3746,11 +3746,13 @@ mod tests {
             .expect("the sub-tx's OWN guard satisfies its RequireGuard");
 
             // ---- a top-level PLUTUS input, its script only in a sub-tx ---
-            // Run through both halves of the ValidateAll path: Phase-1
-            // `validate_transaction` on the parent, and the Dijkstra apply path.
-            // The sub-tx is valid on its own: it spends an input locked by an
+            // Run through both halves of the ValidateAll path: the Dijkstra
+            // apply path, then Phase-1 `validate_transaction` on the parent. The
+            // sub-tx is valid on its own: it spends an input locked by an
             // always-true native script, so it is not rejected as
-            // SubInputSetEmptyUTxO. Haskell counts the sub-tx's PlutusV3
+            // SubInputSetEmptyUTxO. The apply path has no top-level
+            // missing-script check, so it returns Ok. Phase-1 does the
+            // rejecting. Haskell counts the sub-tx's PlutusV3
             // script as provided, then requires a redeemer for it and runs it
             // (`Dijkstra/Rules/Utxow.hs:275`). Dugite's Plutus pipeline reads
             // top-level scripts only, so the script is not counted (#1286) and
@@ -3806,12 +3808,10 @@ mod tests {
                     *parent_seen.borrow_mut() = Some(p.clone());
                 },
             );
-            if let Err(e) = &apply_result {
-                assert!(
-                    !format!("{e:?}").contains("SubInputSetEmptyUTxO"),
-                    "the sub-tx must be valid on its own: {e:?}"
-                );
-            }
+            apply_result.expect(
+                "the apply path accepts (the sub-tx is valid on its own and apply has \
+                 no top-level missing-script check); Phase-1 must reject",
+            );
             let parent = parent_seen.into_inner().expect("parent captured");
             let mut phase1_utxo = UtxoSet::new();
             phase1_utxo.insert(sub_in, sub_out);

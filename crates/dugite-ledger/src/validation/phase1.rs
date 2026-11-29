@@ -406,14 +406,13 @@ pub(crate) fn script_hashes_needed(tx: &Transaction, utxo_set: &dyn UtxoLookup) 
 /// ```
 ///
 /// so the reference scripts on spending AND reference inputs are provided
-/// exactly like witness scripts. A Dijkstra top-level transaction also
-/// provides every sub-transaction's scripts (`getDijkstraScriptsProvided`,
-/// `eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/UTxO.hs:153-172`).
+/// exactly like witness scripts. A Dijkstra top-level transaction also takes
+/// the native reference scripts on its sub-transactions' inputs. See
+/// [`sub_tx_native_scripts_provided`] for what is deliberately left out
+/// (#1286, #1289).
 ///
 /// Hashes are taken over each script's ORIGINAL bytes where they were
 /// decoded: the witness set's raw CBOR, and each reference output's raw CBOR.
-/// A sub-transaction keeps no raw witness CBOR, so its witness scripts fall
-/// back to a re-encode.
 pub(crate) fn native_scripts_provided(
     tx: &Transaction,
     utxo_set: &dyn UtxoLookup,
@@ -458,21 +457,28 @@ pub(crate) fn native_scripts_provided(
 }
 
 /// The native scripts a Dijkstra transaction's sub-transactions provide to the
-/// top level. These are each sub-transaction's witness native scripts plus the
-/// native reference scripts on its spending and reference inputs
-/// (`getDijkstraScriptsProvided`,
-/// `eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/UTxO.hs:153-172`). Empty
-/// before Dijkstra, even when a hand-built transaction carries sub-transactions.
+/// top level. These are ONLY the native reference scripts on each
+/// sub-transaction's spending and reference inputs. Each one is hashed over its
+/// original bytes, recovered from the output's raw CBOR. Empty before Dijkstra,
+/// even when a hand-built transaction carries sub-transactions.
 ///
-/// Haskell provides the sub-transactions' Plutus scripts too. They are left out
-/// here on purpose. The top-level Plutus pipeline (script versions, redeemer
-/// purposes, the has-Plutus gate) reads only top-level scripts. If a script were
-/// marked available without a redeemer or evaluation, a Plutus-locked input
-/// would be accepted without running its script. Leaving them out is a false
-/// rejection, never a false accept.
+/// Haskell's `getDijkstraScriptsProvided`
+/// (`eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/UTxO.hs:153-172`) provides
+/// more than this. The rest is left out on purpose, failing closed:
 ///
-/// A sub-transaction keeps no raw witness CBOR, so its witness native scripts
-/// hash over a re-encode. Only a non-canonically encoded script differs.
+/// - Sub-transaction WITNESS scripts (#1289). A sub-transaction keeps no raw
+///   witness CBOR, so dugite could hash its witness native scripts only over a
+///   re-encode, whereas Haskell hashes `originalBytes`. Both decoders accept a
+///   non-canonical (e.g. indefinite-length) native script, and its re-encode
+///   differs from the original. So a spender could supply a non-canonical S'
+///   for an input locked by hash(canonical S). Haskell finds hash(S') and
+///   rejects with MissingScriptWitnesses; a re-encode finds hash(S) and would
+///   accept. Leaving these scripts out turns a canonical sub-tx witness script
+///   into a false rejection until #1289 keeps the original bytes.
+/// - Sub-transaction PLUTUS scripts (#1286). The top-level Plutus pipeline
+///   (script versions, redeemer purposes, the has-Plutus gate) reads only
+///   top-level scripts. Counting them would accept a Plutus-locked input with
+///   no redeemer and no execution.
 pub(crate) fn sub_tx_native_scripts_provided(
     tx: &Transaction,
     utxo_set: &dyn UtxoLookup,
@@ -490,10 +496,6 @@ pub(crate) fn sub_tx_native_scripts_provided(
                     provided.entry(hash).or_insert_with(|| ns.clone());
                 }
             }
-        }
-        for ns in &sub.witness_set.native_scripts {
-            let hash = super::scripts::native_script_hash(ns, None);
-            provided.entry(hash).or_insert_with(|| ns.clone());
         }
     }
     provided
@@ -1676,8 +1678,9 @@ pub(super) fn run_phase1_rules(
     // ------------------------------------------------------------------
     if !body.mint.is_empty() {
         // The same available set Rule 9b uses (witness scripts plus the reference
-        // scripts of spending and reference inputs, and in Dijkstra every
-        // sub-transaction's): one definition, so the two rules cannot drift.
+        // scripts of spending and reference inputs, and in Dijkstra the native
+        // reference scripts on sub-transaction inputs): one definition, so the
+        // two rules cannot drift.
         let available_script_hashes = collect_available_script_hashes(tx, utxo_set);
 
         for policy in body.mint.keys() {
