@@ -1621,7 +1621,7 @@ impl Node {
                     }
                 }
 
-                let ledger_mode = if strict || self.validate_all_blocks {
+                let ledger_mode = if strict {
                     BlockValidationMode::ValidateAll
                 } else {
                     BlockValidationMode::ApplyOnly
@@ -3052,7 +3052,7 @@ impl Node {
         // ones it stored and never applied (a crash between the two). Haskell
         // re-runs chain selection over the VolatileDB at startup with full
         // validation (`ChainSel.initialChainSelection` → `chainSelection'` →
-        // `validateCandidate`, ouroboros-consensus `136122cc66`), recording
+        // `validateCandidate`, ouroboros-consensus 4.2.1.0 `82ecba32`), recording
         // invalid blocks and keeping the chain at the last valid one. Replay
         // does the same: once it reaches the VolatileDB it applies every block
         // with `ValidateAll`, pushing a delta per block so a rejected block can

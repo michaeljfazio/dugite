@@ -90,7 +90,7 @@ fn is_phase2_outcome_error(e: &ValidationError) -> bool {
 /// block is validated against is the full state reached by applying every
 /// predecessor, so an unresolved input means the block (or the local state)
 /// is wrong. Sources: cardano-ledger `f649f975`, ouroboros-consensus
-/// `136122cc66`.
+/// 4.2.1.0 `82ecba32`.
 ///
 /// Phase-2 outcomes keep their existing apply-time semantics: a Babbage+
 /// collection error is block-fatal (Haskell `UtxosFailure (CollectErrors …)`,
@@ -3803,9 +3803,9 @@ mod tests {
     /// Everything a block can change, in a form two separately-built states
     /// can be compared in: the snapshot wire view (every map ordered, #1088)
     /// and the sorted UTxO set.
-    fn ledger_fingerprint(
-        s: &LedgerState,
-    ) -> (Vec<u8>, Vec<(TransactionInput, TransactionOutput)>) {
+    type Fingerprint = (Vec<u8>, Vec<(TransactionInput, TransactionOutput)>);
+
+    fn ledger_fingerprint(s: &LedgerState) -> Fingerprint {
         // The snapshot embeds the UTxO HashMap, whose iteration order shifts
         // after the undo journal removes and re-inserts entries. Serialise the
         // state without it and compare the UTxO set sorted instead.
@@ -4126,10 +4126,7 @@ mod tests {
         state: &mut LedgerState,
         first: &Block,
         bad: &mut Block,
-    ) -> (
-        crate::ledger_seq::LedgerSeq,
-        (Vec<u8>, Vec<(TransactionInput, TransactionOutput)>),
-    ) {
+    ) -> (crate::ledger_seq::LedgerSeq, Fingerprint) {
         let mut seq = crate::ledger_seq::LedgerSeq::with_defaults(state.clone_without_utxos(), 100);
         let d1 = state
             .apply_block_with_delta(first, BlockValidationMode::ApplyOnly)

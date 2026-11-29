@@ -134,7 +134,6 @@ pub(super) fn build_node(dir: &std::path::Path, storage: dugite_storage::Storage
         snapshot_bulk_min_secs: 360,
         storage_config: storage,
         consensus_mode: "praos".into(),
-        validate_all_blocks: false,
         skip_eagerly_validated_header_crypto: false,
         log_handle: None,
     })

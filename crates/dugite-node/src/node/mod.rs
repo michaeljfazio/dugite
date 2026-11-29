@@ -736,8 +736,6 @@ pub struct NodeArgs {
     pub storage_config: dugite_storage::StorageConfig,
     /// Consensus mode: "praos" (default) or "genesis" (enables genesis bootstrap)
     pub consensus_mode: String,
-    /// Force ValidateAll mode on every block (paranoid/auditing mode)
-    pub validate_all_blocks: bool,
     /// Issue #655 P2.b — skip apply-time `validate_header_full` for
     /// headers that already passed eager per-peer validation against
     /// the same ledger view's epoch. Default OFF until Phase 1 has
@@ -1030,8 +1028,6 @@ pub struct Node {
     pub(crate) snapshot_policy: epoch::SnapshotPolicy,
     /// Consensus mode: "praos" (default) or "genesis"
     pub(crate) consensus_mode: String,
-    /// Force full Phase-2 Plutus validation on all blocks
-    pub(crate) validate_all_blocks: bool,
     /// Issue #655 P2.b — see `NodeConfig::skip_eagerly_validated_header_crypto`.
     pub(crate) skip_eagerly_validated_header_crypto: bool,
     /// Watch receiver for current disk space level, updated by disk monitor
@@ -3139,7 +3135,6 @@ impl Node {
             historicity_cutoff_secs,
             csj,
             gsm_min_active_blp: genesis_params.min_big_ledger_peers,
-            validate_all_blocks: args.validate_all_blocks,
             skip_eagerly_validated_header_crypto: args.skip_eagerly_validated_header_crypto,
             disk_space_rx: watch::channel(crate::disk_monitor::DiskSpaceLevel::Ok).1,
             gsm_event_tx,
@@ -6770,8 +6765,8 @@ impl Node {
     /// applied — its Praos header, or its body in the ledger.
     ///
     /// Haskell `ChainSel.validateCandidate` (ouroboros-consensus
-    /// `136122cc66`), on `ValidateLedgerError`, does three things: records the
-    /// block in the invalid-block set (`addInvalidBlock varInvalid e pt`),
+    /// 4.2.1.0 `82ecba32`), on `ValidateLedgerError`, does three things: records the
+    /// block in the invalid-block set (`addInvalidBlock e pt`),
     /// keeps the chain at the last valid block (`Diff.truncate
     /// (castPoint lastValid) chainDiff`), and punishes the peer that sent it
     /// (`InvalidBlockPunishment.enact punishment … BlockItself`, which throws
