@@ -43,6 +43,13 @@ fn plain_script() -> Vec<u8> {
     v
 }
 
+/// `any[[2, []], [0, h]]`: the plain script restricted to the tags Shelley defines.
+fn shelley_plain_script() -> Vec<u8> {
+    let mut v = vec![0x82, 0x02, 0x82, 0x82, 0x02, 0x80, 0x82, 0x00, 0x58, 0x1c];
+    v.extend_from_slice(&[0x33; 28]);
+    v
+}
+
 /// Where the script sits in the transaction.
 #[derive(Clone, Copy, Debug)]
 enum Site {
@@ -204,7 +211,13 @@ fn the_fixture_decodes_without_tag6() {
             if matches!(site, Site::AuxPostAlonzo) && era < ALONZO {
                 continue;
             }
-            let r = decode_transaction(era, &tx_bytes(era, &plain_script(), site));
+            // Shelley's `MultiSig` has no tags 4 and 5, so its control uses tag 2.
+            let script = if era == SHELLEY {
+                shelley_plain_script()
+            } else {
+                plain_script()
+            };
+            let r = decode_transaction(era, &tx_bytes(era, &script, site));
             assert!(r.is_ok(), "era {era} {site:?}: {}", describe(r));
         }
     }

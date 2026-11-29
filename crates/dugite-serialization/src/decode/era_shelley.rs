@@ -1198,7 +1198,7 @@ fn read_native_script(r: &mut Reader<'_>) -> Result<NativeScript, SerializationE
     // (`decodeRecordSum` -> `decodeListLenOrIndef`, issue #862).
     crate::decode::native_script::read_native_script(
         r,
-        crate::decode::native_script::Dialect::Legacy,
+        crate::decode::native_script::Dialect::Shelley,
     )
 }
 
@@ -2676,8 +2676,9 @@ mod tests {
 
     #[test]
     fn shelley_witness_set_all_native_script_variants() {
-        // Build native_scripts containing one of each variant (0..=5).
-        let mut scripts_arr = vec![0x86]; // array(6)
+        // Shelley `MultiSig` defines tags 0-3 only (`Shelley/Scripts.hs:264-277`,
+        // `k -> invalidKey k`); 4 and 5 are Allegra `Timelock` constructors.
+        let mut scripts_arr = vec![0x84]; // array(4)
                                           // [0, hash28]
         scripts_arr.push(0x82);
         scripts_arr.extend(cbor_uint(0));
@@ -2695,27 +2696,33 @@ mod tests {
         scripts_arr.extend(cbor_uint(3));
         scripts_arr.extend(cbor_uint(2));
         scripts_arr.push(0x80);
-        // [4, slot]
-        scripts_arr.push(0x82);
-        scripts_arr.extend(cbor_uint(4));
-        scripts_arr.extend(cbor_uint(100));
-        // [5, slot]
-        scripts_arr.push(0x82);
-        scripts_arr.extend(cbor_uint(5));
-        scripts_arr.extend(cbor_uint(200));
 
         let mut ws = vec![0xa1];
         ws.extend(cbor_uint(1));
         ws.extend(&scripts_arr);
         let block = decode_shelley_block(&shelley_block_with_witness_set(&ws)).unwrap();
         let ns = &block.transactions[0].witness_set.native_scripts;
-        assert_eq!(ns.len(), 6);
+        assert_eq!(ns.len(), 4);
         assert!(matches!(ns[0], NativeScript::ScriptPubkey(_)));
         assert!(matches!(ns[1], NativeScript::ScriptAll(_)));
         assert!(matches!(ns[2], NativeScript::ScriptAny(_)));
         assert!(matches!(ns[3], NativeScript::ScriptNOfK(2, _)));
-        assert!(matches!(ns[4], NativeScript::InvalidBefore(SlotNo(100))));
-        assert!(matches!(ns[5], NativeScript::InvalidHereafter(SlotNo(200))));
+    }
+
+    #[test]
+    fn shelley_witness_set_rejects_timelock_tags() {
+        for tag in [4u64, 5] {
+            let mut ws = vec![0xa1];
+            ws.extend(cbor_uint(1));
+            ws.push(0x81);
+            ws.push(0x82);
+            ws.extend(cbor_uint(tag));
+            ws.extend(cbor_uint(100));
+            assert!(
+                decode_shelley_block(&shelley_block_with_witness_set(&ws)).is_err(),
+                "Shelley MultiSig has no tag {tag}"
+            );
+        }
     }
 
     #[test]

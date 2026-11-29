@@ -853,7 +853,10 @@ fn read_script_ref(r: &mut Reader<'_>) -> Result<ScriptRef, SerializationError> 
     let out = match script_type {
         // NativeScript — the value is the native script CBOR itself, read in place.
         0 => {
-            let ns = crate::decode::era_alonzo::read_native_script_from_cbor(&mut inner_r)?;
+            let ns = crate::decode::era_alonzo::read_native_script_from_cbor(
+                &mut inner_r,
+                Era::Babbage,
+            )?;
             ScriptRef::NativeScript(ns)
         }
         1 => ScriptRef::PlutusV1(inner_r.read_bytes_owned()?),
@@ -927,8 +930,9 @@ fn decode_babbage_witness_set(
                 })?;
             }
             1 => {
-                native_scripts =
-                    r.read_array(|r| crate::decode::era_alonzo::read_native_script_from_cbor(r))?;
+                native_scripts = r.read_array(|r| {
+                    crate::decode::era_alonzo::read_native_script_from_cbor(r, Era::Babbage)
+                })?;
             }
             2 => {
                 bootstrap_witnesses = r.read_array(|r| {

@@ -963,7 +963,7 @@ fn read_mir_cert(r: &mut Reader<'_>) -> Result<Certificate, SerializationError> 
 /// ```
 pub(crate) fn decode_alonzo_witness_set(
     r: &mut Reader<'_>,
-    _era: Era,
+    era: Era,
 ) -> Result<TransactionWitnessSet, SerializationError> {
     let mut vkey_witnesses: Vec<VKeyWitness> = Vec::new();
     let mut native_scripts = Vec::new();
@@ -1010,7 +1010,7 @@ pub(crate) fn decode_alonzo_witness_set(
                 })?;
             }
             1 => {
-                native_scripts = r.read_array(|r| read_native_script(r))?;
+                native_scripts = r.read_array(|r| read_native_script(r, era))?;
             }
             2 => {
                 bootstrap_witnesses = r.read_array(|r| {
@@ -1087,28 +1087,23 @@ pub(crate) fn decode_alonzo_witness_set(
 /// use by the Babbage decoder which shares the same native script encoding.
 pub(crate) fn read_native_script_from_cbor(
     r: &mut Reader<'_>,
+    era: Era,
 ) -> Result<NativeScript, SerializationError> {
-    read_native_script(r)
+    read_native_script(r, era)
 }
 
-fn read_native_script(r: &mut Reader<'_>) -> Result<NativeScript, SerializationError> {
-    read_native_script_dialect(r, crate::decode::native_script::Dialect::Legacy)
+fn read_native_script(r: &mut Reader<'_>, era: Era) -> Result<NativeScript, SerializationError> {
+    read_native_script_dialect(r, crate::decode::native_script::Dialect::for_era(era))
 }
 
-/// Auxiliary-data native scripts: `Legacy` below Dijkstra (tag 6 is a decode error, as
-/// `TimelockRaw`'s `decRaw n = Invalid n` has it), `Dijkstra` for a Dijkstra block, whose
-/// `DijkstraNativeScriptRaw` accepts tag 6.
+/// Auxiliary-data native scripts decode through the same per-era `Timelock` decoder as
+/// witness-set scripts: `Alonzo/TxAuxData.hs:245-257` (`decodeStrictSeq decCBOR`) and
+/// `Allegra/TxAuxData.hs:189-210` both reach `DecCBOR (Annotator (NativeScript era))`.
 fn read_aux_native_script(
     r: &mut Reader<'_>,
     era: Era,
 ) -> Result<NativeScript, SerializationError> {
-    use crate::decode::native_script::Dialect;
-    let dialect = if era == Era::Dijkstra {
-        Dialect::Dijkstra
-    } else {
-        Dialect::Legacy
-    };
-    read_native_script_dialect(r, dialect)
+    read_native_script(r, era)
 }
 
 fn read_native_script_dialect(
@@ -2987,7 +2982,7 @@ mod tests {
         data.extend(cbor_uint(0));
         data.extend(cbor_bytes(&[0x77; 28]));
         let mut r = Reader::new(&data);
-        let ns = read_native_script_from_cbor(&mut r).unwrap();
+        let ns = read_native_script_from_cbor(&mut r, Era::Alonzo).unwrap();
         assert!(matches!(ns, NativeScript::ScriptPubkey(_)));
     }
 
