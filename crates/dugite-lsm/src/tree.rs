@@ -336,8 +336,8 @@ impl LsmTree {
     ///
     /// Steps:
     ///   1. Discard the memtable.
-    ///   2. Link the snapshot's run files into active/, replacing any file
-    ///      that has the same run id.
+    ///   2. Link the snapshot's run files into active/, replacing (by rename)
+    ///      any same-id file that is not already the snapshot's.
     ///   3. Delete the WAL segments: their ops belong to the discarded state.
     ///   4. Save a manifest that names the snapshot's runs.
     ///   5. Delete the run files that only the old state used.
@@ -347,11 +347,16 @@ impl LsmTree {
     /// the id of a run file that still exists somewhere.
     pub fn restore_from_snapshot(&mut self, name: &str) -> Result<()> {
         let snapshots_dir = snapshot::snapshot_dir(&self.db_path);
-        let metadata = snapshot::load_snapshot_metadata(&snapshots_dir, name)?;
 
         // Discard the memtable — snapshot state is authoritative.
         self.memtable = MemTable::new();
 
+        // Same-id files are replaced: an id can have been reused after an
+        // older restore moved `next_run_id` back, so an existing file is not
+        // necessarily the snapshot's. Each replacement is a rename, so a path
+        // the old manifest names is never missing.
+        let metadata =
+            snapshot::link_snapshot_runs_replacing(&snapshots_dir, &self.active_dir, name)?;
         let snapshot_ids: std::collections::HashSet<u64> =
             metadata.runs.iter().map(|&(_, id)| id).collect();
         let old_ids: Vec<u64> = self
@@ -360,19 +365,6 @@ impl LsmTree {
             .copied()
             .filter(|id| !snapshot_ids.contains(id))
             .collect();
-
-        // Replace same-id files: an id can have been reused after an older
-        // restore moved `next_run_id` back, so an existing file is not
-        // necessarily the snapshot's.
-        for &(_, run_id) in &metadata.runs {
-            for suffix in &[".data", ".bloom", ".index"] {
-                let path = self.active_dir.join(format!("{run_id:020}{suffix}"));
-                if path.exists() {
-                    fs::remove_file(&path)?;
-                }
-            }
-        }
-        snapshot::open_snapshot(&snapshots_dir, &self.active_dir, name)?;
 
         // Reconstruct levels and runs from the restored metadata.
         let mut levels: Vec<Level> = Vec::new();

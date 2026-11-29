@@ -153,6 +153,70 @@ pub fn open_snapshot(
     Ok(metadata)
 }
 
+/// Make `dst_dir` hold exactly the snapshot's files for each of its runs,
+/// for an in-place restore.
+///
+/// A file is replaced only when it is not already the snapshot's (same
+/// inode on unix), and then through a temporary name and a rename, so the
+/// path always names a complete file: a manifest that still names it stays
+/// openable if the process dies here. A missing snapshot file is an error.
+pub fn link_snapshot_runs_replacing(
+    snapshots_dir: &Path,
+    dst_dir: &Path,
+    name: &str,
+) -> Result<SnapshotMetadata> {
+    let snap_dir = snapshots_dir.join(name);
+    let metadata = load_snapshot_metadata(snapshots_dir, name)?;
+    fs::create_dir_all(dst_dir)?;
+    for &(_, run_id) in &metadata.runs {
+        for (src, dst) in [
+            (
+                run_data_path(&snap_dir, run_id),
+                run_data_path(dst_dir, run_id),
+            ),
+            (
+                run_bloom_path(&snap_dir, run_id),
+                run_bloom_path(dst_dir, run_id),
+            ),
+            (
+                run_index_path(&snap_dir, run_id),
+                run_index_path(dst_dir, run_id),
+            ),
+        ] {
+            if !src.exists() {
+                return Err(Error::Manifest(format!(
+                    "snapshot {name} is missing {}",
+                    src.display()
+                )));
+            }
+            if same_file(&src, &dst) {
+                continue;
+            }
+            let tmp = dst.with_extension("restore-tmp");
+            let _ = fs::remove_file(&tmp);
+            if fs::hard_link(&src, &tmp).is_err() {
+                fs::copy(&src, &tmp)?;
+            }
+            fs::rename(&tmp, &dst)?;
+        }
+    }
+    Ok(metadata)
+}
+
+#[cfg(unix)]
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn same_file(_a: &Path, _b: &Path) -> bool {
+    false
+}
+
 /// Hard-link the three files of a run from src_dir to dst_dir.
 fn hard_link_run(src_dir: &Path, dst_dir: &Path, run_id: u64) -> Result<()> {
     let files = [
