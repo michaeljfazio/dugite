@@ -458,3 +458,46 @@ async fn startup_replay_discards_a_retagged_copy() {
     );
     assert_copy_discarded_at_startup(h, tip, honest, bad).await;
 }
+
+/// The reviewer's probe: B is rejected (cached invalid), B's child C is
+/// stored, then B's honest sibling B' arrives. B' extends the selected chain;
+/// chain selection used to answer `StoredAsFork` because the longer
+/// candidate C runs through B, and the ledger apply of B' was skipped while
+/// the ChainDB tip was B'.
+#[tokio::test(flavor = "multi_thread")]
+async fn sibling_of_a_rejected_block_applies_beside_the_rejected_blocks_child() {
+    let mut h = Harness::new_with(PV, 40, dugite_storage::StorageConfig::default()).await;
+    let a = h.bootstrap(Era::Conway, PV).await;
+
+    // B: a bound block that fails the ledger.
+    let (b_slot, _) = h
+        .honest_leader_block(Era::Conway, PV, a.0 + 1, a.0 + 200, 2, a.1)
+        .await;
+    let b_cbor = forge_with(&mut h, b_slot, 2, a.1, vec![missing_input_spend()]).await;
+    let b = h.deliver(&b_cbor).await;
+    assert!(h.is_marked_invalid(b.hash()).await, "B is rejected");
+    assert_eq!(h.ledger_tip_point().await, point(a));
+
+    // C, B's child: stored, never adopted.
+    let (c_slot, c_cbor) = h
+        .honest_leader_block(Era::Conway, PV, b_slot + 1, b_slot + 200, 3, *b.hash())
+        .await;
+    h.deliver(&c_cbor).await;
+    assert_eq!(h.ledger_tip_point().await, point(a));
+
+    // B', B's honest sibling.
+    let (bp_slot, bp_cbor) = h
+        .honest_leader_block(Era::Conway, PV, c_slot + 1, c_slot + 200, 2, a.1)
+        .await;
+    let bp = h.deliver(&bp_cbor).await;
+    assert_eq!(
+        h.chain_db_tip_point().await,
+        point((bp_slot, *bp.hash())),
+        "B' is the ChainDB tip"
+    );
+    assert_eq!(
+        h.ledger_tip_point().await,
+        point((bp_slot, *bp.hash())),
+        "and the ledger applied it"
+    );
+}
