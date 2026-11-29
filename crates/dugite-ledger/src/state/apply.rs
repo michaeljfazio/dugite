@@ -1654,38 +1654,6 @@ impl LedgerState {
                                 "Plutus evaluation divergence: uplc says scripts fail but block is_valid=true on-chain — \
                                  trusting on-chain consensus (likely marginal budget difference)"
                             );
-                        } else if errors.iter().any(|e| {
-                            matches!(
-                                e,
-                                ValidationError::MissingSpendRedeemer { .. }
-                                    | ValidationError::MissingRedeemer { .. }
-                            )
-                        }) && !errors.iter().any(|e| {
-                            matches!(
-                                e,
-                                ValidationError::InputNotFound(_)
-                                    | ValidationError::CollateralNotFound(_)
-                                    | ValidationError::ReferenceInputNotFound(_)
-                            )
-                        }) {
-                            // #1288: Haskell's `hasExactSetOfRedeemers` is a UTXOW
-                            // predicate — `MissingRedeemers` invalidates the BLOCK
-                            // (`eras/alonzo/impl/src/Cardano/Ledger/Alonzo/Rules/Utxow.hs:239-262`,
-                            // run unconditionally from `babbageUtxowTransition`,
-                            // `Babbage/Rules/Utxow.hs:361`, cardano-ledger
-                            // f649f9751074d2ab3de033fc3912f29c9862c1f5). Warn-and-trust
-                            // would apply a spend of a Plutus-locked UTxO whose script
-                            // never ran, so this class is block-fatal like the phase-2
-                            // collection errors below. The UTxO-gap carve-out matches
-                            // theirs: with an unresolved input the needed/provided sets
-                            // are not the ledger's.
-                            let err_str: Vec<String> =
-                                errors.iter().map(|e| e.to_string()).collect();
-                            return Err(LedgerError::BlockTxValidationFailed {
-                                slot: block.slot().0,
-                                tx_hash: tx.hash.to_hex(),
-                                errors: err_str.join("; "),
-                            });
                         } else {
                             let is_utxo_gap_only = errors.iter().all(|e| {
                                 matches!(

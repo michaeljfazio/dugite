@@ -1025,7 +1025,7 @@ fn govaction_has_policy_hash(action: &GovAction) -> bool {
 /// Returned rather than merely tested (`govaction_has_policy_hash`) because
 /// `MissingRedeemer` must pair the purpose with the SCRIPT HASH Haskell's
 /// `MissingRedeemers` payload carries (#1025).
-fn govaction_policy_hash(action: &GovAction) -> Option<&Hash28> {
+pub(super) fn govaction_policy_hash(action: &GovAction) -> Option<&Hash28> {
     match action {
         GovAction::ParameterChange { policy_hash, .. } => policy_hash.as_ref(),
         GovAction::TreasuryWithdrawals { policy_hash, .. } => policy_hash.as_ref(),
