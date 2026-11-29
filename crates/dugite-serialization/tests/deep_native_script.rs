@@ -33,8 +33,16 @@ fn on_small_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
         .expect("test body panicked")
 }
 
+/// The innermost leaf: `[0, h'33..33']` (a key hash). Tags 0-3 are the only ones Shelley's
+/// `MultiSig` defines, so this leaf is legal in every era's decoder.
+fn leaf_bytes() -> Vec<u8> {
+    let mut v = vec![0x82, 0x00, 0x58, 0x1c];
+    v.extend_from_slice(&[0x33; 28]);
+    v
+}
+
 /// Wire bytes of a `depth`-deep script: `all` / `any` / `n of k` wrappers, definite
-/// lengths, around the leaf `[5, 2000]` (`InvalidHereafter`).
+/// lengths, around a key-hash leaf.
 fn deep_script_bytes(depth: usize) -> Vec<u8> {
     let mut v = Vec::with_capacity(depth * 4 + 5);
     for i in 0..depth {
@@ -44,7 +52,7 @@ fn deep_script_bytes(depth: usize) -> Vec<u8> {
             _ => v.extend_from_slice(&[0x83, 0x03, 0x01, 0x81]),
         }
     }
-    v.extend_from_slice(&[0x82, 0x05, 0x19, 0x07, 0xd0]);
+    v.extend_from_slice(&leaf_bytes());
     v
 }
 
@@ -58,7 +66,7 @@ fn deep_indefinite_script_bytes(depth: usize) -> Vec<u8> {
             v.extend_from_slice(&[0x9f, 0x03, 0x01, 0x9f]);
         }
     }
-    v.extend_from_slice(&[0x82, 0x05, 0x19, 0x07, 0xd0]);
+    v.extend_from_slice(&leaf_bytes());
     for _ in 0..depth {
         v.extend_from_slice(&[0xff, 0xff]);
     }
@@ -164,7 +172,7 @@ fn max_tx_size_deep_script_decodes_in_every_era_decoder() {
                 for _ in 0..5_400 {
                     v.extend_from_slice(&[0x82, 0x01, 0x81]);
                 }
-                v.extend_from_slice(&[0x82, 0x05, 0x19, 0x07, 0xd0]);
+                v.extend_from_slice(&leaf_bytes());
                 v
             };
             assert!(tx_bytes(era_id, &all_only).len() <= MAX_TX_SIZE);
@@ -223,7 +231,7 @@ fn malformed_deep_scripts_are_rejected() {
         // Unknown tag at depth.
         let mut v = deep_script_bytes(1_000);
         let n = v.len();
-        v[n - 4] = 0x09; // leaf tag 5 -> 9
+        v[n - leaf_bytes().len() + 1] = 0x09; // leaf tag 0 -> 9
         assert!(decode_native_script_cbor(&v).is_err());
         // Indefinite outer array missing its break.
         assert!(decode_native_script_cbor(&[0x9f, 0x01, 0x80]).is_err());

@@ -2843,8 +2843,11 @@ mod tests {
         );
         let cbor = encode_native_script(&NativeScript::RequireGuard(cred));
         let mut reader = crate::decode::reader::Reader::new(&cbor);
-        let err = crate::decode::era_alonzo::read_native_script_from_cbor(&mut reader)
-            .expect_err("Alonzo native script decoder must reject tag 6");
+        let err = crate::decode::era_alonzo::read_native_script_from_cbor(
+            &mut reader,
+            dugite_primitives::era::Era::Babbage,
+        )
+        .expect_err("Alonzo native script decoder must reject tag 6");
         let msg = format!("{err:?}");
         assert!(
             msg.contains("unknown type 6"),
