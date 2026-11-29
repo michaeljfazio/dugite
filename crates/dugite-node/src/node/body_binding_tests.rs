@@ -440,6 +440,71 @@ async fn startup_replay_discards_a_substituted_copy() {
     assert_copy_discarded_at_startup(h, tip, honest, bad).await;
 }
 
+/// Startup replay, stored bytes under a block's hash that do not decode:
+/// they are not that block, so they are removed durably and the chain cut
+/// back to their parent, with the hash not cached invalid. Skipping them
+/// would hand the block's child a parent the ledger never applied.
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_replay_discards_an_undecodable_stored_block() {
+    let (h, tip, honest, stored) =
+        restarted_with_stored_copy(true, |honest, _| honest.to_vec()).await;
+    {
+        let mut db = h.node.chain_db.write().await;
+        db.remove_volatile_blocks_durable(&[*stored.hash()]);
+        db.add_block(
+            *stored.hash(),
+            stored.slot(),
+            stored.block_number(),
+            *stored.prev_hash(),
+            vec![0x82, 0x07, 0xff],
+        )
+        .expect("store the undecodable bytes");
+    }
+    assert!(
+        h.decode(&[0x82, 0x07, 0xff]).is_err(),
+        "control: undecodable"
+    );
+    assert_copy_discarded_at_startup(h, tip, honest, stored).await;
+}
+
+/// `reject_stored_block` on a Shelley-era copy whose body does not bind to
+/// its header: whatever the ledger said about those bytes says nothing about
+/// the block the hash names, so the copy is discarded and the hash is NOT
+/// cached invalid.
+#[tokio::test(flavor = "multi_thread")]
+async fn rejecting_an_unbound_stored_copy_does_not_blacklist_its_hash() {
+    let (h, tip, honest, bad) = restarted_with_stored_copy(true, substitute_body).await;
+    assert!(bad.era.is_shelley_based() && !super::body_bound_to_header(&bad));
+    let cbor = h
+        .node
+        .chain_db
+        .read()
+        .await
+        .get_block(bad.hash())
+        .expect("read")
+        .expect("stored");
+    h.node
+        .reject_stored_block(
+            &bad,
+            &cbor,
+            &dugite_ledger::state::LedgerError::InvalidTransaction("test".into()),
+            &point(tip),
+            "test: ledger apply failed",
+        )
+        .await;
+    assert!(
+        !h.is_marked_invalid(bad.hash()).await,
+        "hash not blacklisted"
+    );
+    assert!(
+        !h.node.chain_db.read().await.has_block(bad.hash()),
+        "the copy is removed"
+    );
+    let mut h = h;
+    let ok = h.deliver(&honest).await;
+    assert_eq!(h.ledger_tip_point().await, point((ok.slot().0, *ok.hash())));
+}
+
 /// Startup replay, a stored block that binds to its header and fails the
 /// ledger: unlike an unbound copy, it is the block its hash names, so the
 /// hash is cached invalid and the chain is kept at its parent.

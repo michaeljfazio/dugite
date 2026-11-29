@@ -256,15 +256,32 @@ pub(crate) fn prune_old_snapshots_in_dir(
             .max_by_key(|(_, slot, _)| *slot)
             .map(|(_, _, p)| p.clone())
     });
+    // An LSM-mode ledger snapshot is usable only with the UTxO store
+    // snapshot saved at its tip. Spare the ledger snapshots the store's
+    // labelled snapshots pair with, or a rollback below the newest pair has
+    // nothing to restore to.
+    let paired_slots: Vec<u64> =
+        dugite_ledger::state::utxo_store_pair_tips(&database_path.join("utxo-store"))
+            .into_iter()
+            .map(|(slot, _)| slot)
+            .collect();
 
     if snapshots.len() > keep {
-        snapshots.sort_by_key(|(epoch, _, _)| *epoch);
+        // Oldest first, by tip slot: several snapshots share an epoch.
+        snapshots.sort_by_key(|(epoch, slot, _)| (*slot, *epoch));
         let to_remove = snapshots.len() - keep;
-        for (epoch, _slot, path) in snapshots.into_iter().take(to_remove) {
+        for (epoch, slot, path) in snapshots.into_iter().take(to_remove) {
             if protected.as_ref() == Some(&path) {
                 debug!(
                     epoch,
                     "Sparing restart-recovery snapshot (<= immutable tip) from prune"
+                );
+                continue;
+            }
+            if slot > 0 && paired_slots.contains(&slot) {
+                debug!(
+                    epoch,
+                    slot, "Sparing ledger snapshot paired with a UTxO store snapshot from prune"
                 );
                 continue;
             }
@@ -346,6 +363,10 @@ impl Node {
     /// cardano-lsm has no WAL — without this flush, all UTxO data is lost
     /// on restart.
     pub async fn save_ledger_snapshot(&self) {
+        // A halted ledger is on a tip the chain has left; see `halt_ledger`.
+        if self.ledger_halted().is_some() {
+            return;
+        }
         // Phase A — under the `LedgerState` write lock (issue #649). Keep
         // this short: LSM flush + opcert/diff bookkeeping + cheap clone of
         // the bincode wire view (Arc::clone for the big shared maps).
@@ -484,6 +505,9 @@ impl Node {
         let Some(tx) = self.snapshot_tx.as_ref() else {
             return SnapshotEnqueue::Closed;
         };
+        if self.ledger_halted().is_some() {
+            return SnapshotEnqueue::Closed;
+        }
         // Pre-flight check: avoid the multi-hundred-ms HashMap clones
         // in Phase A when the worker is busy. Without this guard a
         // wedged disk would force every apply path to clone + discard.
@@ -566,120 +590,105 @@ impl Node {
         }
     }
 
-    /// Find the best epoch snapshot for a rollback to the given slot.
-    ///
-    /// Returns the path to the most recent snapshot whose ledger tip is at or
-    /// before `rollback_slot` **and** whose tip is on the canonical ImmutableDB
-    /// chain.  Falls back to `ledger-snapshot.bin` if no epoch snapshot
-    /// qualifies.
-    ///
-    /// `chain_db` is optional; when `Some`, each candidate snapshot's tip hash
-    /// is verified against the ImmutableDB canonical chain.  Fork snapshots are
-    /// skipped with a warning so they cannot be used as rollback base states.
-    /// When `None` (e.g. ChainDB not yet initialised), the canonicality check
-    /// is skipped and any snapshot at or before the rollback slot is accepted.
+    /// The newest canonical ledger snapshot at or before `rollback_slot`,
+    /// in the order [`Self::rollback_snapshot_files`] gives. Production code
+    /// goes through `adopt_paired_snapshot`, which also needs the UTxO store
+    /// snapshot to pair.
+    #[cfg(test)]
     pub fn find_best_snapshot_for_rollback(
         &self,
         rollback_slot: u64,
         chain_db: Option<&dugite_storage::ChainDB>,
     ) -> Option<std::path::PathBuf> {
-        // Collect all epoch-numbered snapshots (sorted newest first)
-        let mut epoch_snapshots: Vec<(u64, PathBuf)> = Vec::new();
+        self.rollback_snapshot_files(rollback_slot)
+            .into_iter()
+            .find_map(|(_, path)| {
+                self.canonical_rollback_snapshot(&path, rollback_slot, chain_db)
+                    .map(|_| path)
+            })
+    }
+
+    /// The ledger snapshot files that may hold a state at or before
+    /// `rollback_slot`, newest first, with the tip slot their name gives.
+    ///
+    /// Ordered by the tip slot in the file name (`-slot<S>`), not by epoch:
+    /// a database holds several snapshots per epoch, and epoch numbers say
+    /// nothing about slots once Byron's shorter epochs are behind. A legacy
+    /// name without a slot comes after every named one, by epoch.
+    /// `ledger-snapshot.bin`, a hard link to the newest epoch file, comes
+    /// last. Nothing is loaded: see [`Self::canonical_rollback_snapshot`].
+    pub(crate) fn rollback_snapshot_files(
+        &self,
+        rollback_slot: u64,
+    ) -> Vec<(Option<u64>, std::path::PathBuf)> {
+        let mut named: Vec<(Option<u64>, u64, PathBuf)> = Vec::new();
         if let Ok(entries) = std::fs::read_dir(&self.database_path) {
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let name_str = name.to_string_lossy();
-                if let Some(rest) = name_str.strip_prefix("ledger-snapshot-epoch") {
-                    if let Some(epoch_str) = rest.strip_suffix(".bin") {
-                        let epoch_part = epoch_str.split("-slot").next().unwrap_or(epoch_str);
-                        if let Ok(epoch) = epoch_part.parse::<u64>() {
-                            epoch_snapshots.push((epoch, entry.path()));
-                        }
-                    }
+                let Some(rest) = name_str
+                    .strip_prefix("ledger-snapshot-epoch")
+                    .and_then(|r| r.strip_suffix(".bin"))
+                else {
+                    continue;
+                };
+                let mut parts = rest.splitn(2, "-slot");
+                let Some(epoch) = parts.next().and_then(|e| e.parse::<u64>().ok()) else {
+                    continue;
+                };
+                let slot = parts.next().and_then(|s| s.parse::<u64>().ok());
+                if slot.is_some_and(|s| s > rollback_slot) {
+                    continue;
                 }
+                named.push((slot, epoch, entry.path()));
             }
         }
-        // Sort by epoch descending (newest first)
-        epoch_snapshots.sort_by_key(|r| std::cmp::Reverse(r.0));
-
-        // Try each epoch snapshot to find one at or before the rollback slot.
-        // We need to actually load the snapshot to check its slot (epoch number alone
-        // isn't enough since the snapshot slot could be anywhere in the epoch).
-        // To avoid loading huge snapshots just to check, use a heuristic:
-        // epoch * epoch_length gives approximate slot. If epoch is clearly too new, skip.
-        let epoch_length = {
-            // Use a rough estimate; we don't need exact precision here
-            if let Some(ref genesis) = self.shelley_genesis {
-                genesis.epoch_length
-            } else {
-                86400
-            }
-        };
-
-        for (epoch, path) in &epoch_snapshots {
-            // Heuristic: if epoch * epoch_length > rollback_slot + epoch_length, skip
-            // (snapshot is definitely beyond the rollback point)
-            let approx_slot = epoch * epoch_length;
-            if approx_slot > rollback_slot + epoch_length {
-                continue;
-            }
-
-            // This snapshot might work — try loading to check exact slot
-            match dugite_ledger::LedgerState::load_snapshot(path) {
-                Ok(state) => {
-                    let snap_slot = state.tip.point.slot().map(|s| s.0).unwrap_or(0);
-                    if snap_slot <= rollback_slot {
-                        // Additionally verify that the snapshot tip is on the canonical
-                        // ImmutableDB chain.  A fork snapshot (tip hash not in
-                        // ImmutableDB) would produce permanently corrupt state if used
-                        // as a rollback base — genesis-replayed UTxOs would coexist with
-                        // the fork UTxOs already in the store.
-                        let is_canonical =
-                            is_snapshot_canonical(snap_slot, &state.tip.point, chain_db);
-                        if is_canonical {
-                            debug!(
-                                epoch,
-                                snap_slot,
-                                rollback_slot,
-                                "Found suitable canonical epoch snapshot for rollback"
-                            );
-                            return Some(path.clone());
-                        } else {
-                            warn!(
-                                epoch,
-                                snap_slot,
-                                "Epoch snapshot tip is on a fork — skipping for rollback"
-                            );
-                        }
-                    }
-                }
-                Err(e) => {
-                    warn!(epoch, "Failed to load epoch snapshot: {e}");
-                }
-            }
-        }
-
-        // Fall back to latest snapshot
+        named.sort_by_key(|(slot, epoch, _)| std::cmp::Reverse((slot.is_some(), *slot, *epoch)));
+        let mut out: Vec<(Option<u64>, PathBuf)> = named
+            .into_iter()
+            .map(|(slot, _, path)| (slot, path))
+            .collect();
         let latest = self.database_path.join("ledger-snapshot.bin");
         if latest.exists() {
-            // Check if it's usable (at or before rollback point) and canonical.
-            if let Ok(state) = dugite_ledger::LedgerState::load_snapshot(&latest) {
+            out.push((None, latest));
+        }
+        out
+    }
+
+    /// Load `path` and return its tip slot if that tip is at or before
+    /// `rollback_slot` and on the selected chain.
+    ///
+    /// A fork snapshot (tip not on the selected chain) would produce
+    /// permanently corrupt state as a rollback base.
+    #[cfg(test)]
+    pub(crate) fn canonical_rollback_snapshot(
+        &self,
+        path: &std::path::Path,
+        rollback_slot: u64,
+        chain_db: Option<&dugite_storage::ChainDB>,
+    ) -> Option<u64> {
+        match dugite_ledger::LedgerState::load_snapshot(path) {
+            Ok(state) => {
                 let snap_slot = state.tip.point.slot().map(|s| s.0).unwrap_or(0);
-                if snap_slot <= rollback_slot {
-                    let is_canonical = is_snapshot_canonical(snap_slot, &state.tip.point, chain_db);
-                    if is_canonical {
-                        return Some(latest);
-                    } else {
-                        warn!(
-                            snap_slot,
-                            "Latest ledger-snapshot.bin tip is on a fork — skipping for rollback"
-                        );
-                    }
+                if snap_slot > rollback_slot {
+                    return None;
+                }
+                if is_snapshot_canonical(snap_slot, &state.tip.point, chain_db) {
+                    Some(snap_slot)
+                } else {
+                    warn!(
+                        snap_slot,
+                        snapshot = %path.display(),
+                        "Ledger snapshot tip is on a fork — skipping for rollback"
+                    );
+                    None
                 }
             }
+            Err(e) => {
+                warn!(snapshot = %path.display(), "Failed to load ledger snapshot: {e}");
+                None
+            }
         }
-
-        None
     }
 }
 
@@ -1120,6 +1129,79 @@ mod tests {
         prune_old_snapshots_in_dir(dir, 5, None);
         assert!(dir.join("ledger-snapshot-epoch1-slot100.bin").exists());
         assert!(dir.join("ledger-snapshot-epoch2-slot200.bin").exists());
+    }
+
+    /// Several snapshots in ONE epoch: the newest by tip slot are kept. The
+    /// slots are chosen so the file names' lexical order (slot10 < slot100 <
+    /// slot1000 < slot9) is not the slot order.
+    #[test]
+    fn test_prune_keeps_the_newest_by_slot_within_an_epoch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        for slot in [1000u64, 9, 100, 10] {
+            std::fs::write(
+                dir.join(format!("ledger-snapshot-epoch7-slot{slot}.bin")),
+                b"x",
+            )
+            .unwrap();
+        }
+        prune_old_snapshots_in_dir(dir, 2, None);
+        for (slot, kept) in [(9u64, false), (10, false), (100, true), (1000, true)] {
+            assert_eq!(
+                dir.join(format!("ledger-snapshot-epoch7-slot{slot}.bin"))
+                    .exists(),
+                kept,
+                "slot {slot}"
+            );
+        }
+    }
+
+    /// A ledger snapshot the UTxO store has a snapshot at ("ledger" or
+    /// "ledger-prev") is never pruned: with the LSM backend it is the only
+    /// kind a rollback or restart can rebuild the ledger from.
+    #[test]
+    fn test_prune_spares_the_ledger_snapshots_paired_with_the_utxo_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        {
+            let mut store = dugite_ledger::UtxoStore::open(&dir.join("utxo-store")).unwrap();
+            let tip = |slot| {
+                dugite_primitives::block::Point::Specific(
+                    dugite_primitives::time::SlotNo(slot),
+                    dugite_primitives::hash::Hash32::from_bytes([slot as u8; 32]),
+                )
+            };
+            for (name, slot) in [("ledger-prev", 10u64), ("ledger", 20)] {
+                store
+                    .save_snapshot_labeled(
+                        name,
+                        &dugite_ledger::state::utxo_snapshot_label(&tip(slot)),
+                    )
+                    .unwrap();
+            }
+        }
+        for slot in [10u64, 20, 30, 40, 50] {
+            std::fs::write(
+                dir.join(format!("ledger-snapshot-epoch1-slot{slot}.bin")),
+                b"x",
+            )
+            .unwrap();
+        }
+        prune_old_snapshots_in_dir(dir, 2, None);
+        for (slot, kept) in [
+            (10u64, true),
+            (20, true),
+            (30, false),
+            (40, true),
+            (50, true),
+        ] {
+            assert_eq!(
+                dir.join(format!("ledger-snapshot-epoch1-slot{slot}.bin"))
+                    .exists(),
+                kept,
+                "slot {slot}"
+            );
+        }
     }
 
     /// Non-existent directory must not panic.

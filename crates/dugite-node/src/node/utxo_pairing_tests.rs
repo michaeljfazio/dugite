@@ -253,6 +253,7 @@ struct Outcome {
     pub invalid: usize,
     pub peer_reports: usize,
     pub utxo_matches: bool,
+    pub paired: bool,
 }
 
 async fn restart_and_replay(c: &Crash) -> Outcome {
@@ -275,12 +276,20 @@ async fn restart_and_replay(c: &Crash) -> Outcome {
         peer_reports += 1;
     }
     let utxo_matches = sorted_utxo(&node).await == c.live_utxo;
+    let paired = node
+        .ledger_state
+        .read()
+        .await
+        .utxo
+        .utxo_set
+        .store_is_paired();
     let o = Outcome {
         tip,
         chain_tip,
         invalid,
         peer_reports,
         utxo_matches,
+        paired,
     };
     eprintln!(
         "outcome ledger_tip={:?} chain_tip={:?} expected={:?} invalid_cached={} peer_reports={} utxo_matches={}",
@@ -368,6 +377,49 @@ async fn unlabelled_store_snapshot_replays_without_validation() {
     let c = crash_n_ahead(lsm(), 3, Variant::LegacyLabel).await;
     let o = restart_and_replay(&c).await;
     assert_recovered(&c, &o);
+    assert!(
+        o.paired,
+        "once the replay reaches the ChainDB tip the store is at the ledger tip again"
+    );
+}
+
+async fn store_paired(node: &crate::node::Node) -> bool {
+    node.ledger_state
+        .read()
+        .await
+        .utxo
+        .utxo_set
+        .store_is_paired()
+}
+
+/// The store is taken as holding the UTxO set at the ledger tip only once
+/// the ledger has reached the ChainDB tip: below it, an unpaired store may
+/// still be ahead of the ledger.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_store_is_paired_only_at_the_chain_tip() {
+    let c = crash_n_ahead(lsm(), 3, Variant::Paired).await;
+    let node = build_node(c.image.path(), c.storage.clone());
+    node.ledger_state
+        .write()
+        .await
+        .utxo
+        .utxo_set
+        .set_store_paired(false);
+    let ledger_tip = node.ledger_state.read().await.tip.point.clone();
+    assert_ne!(
+        ledger_tip, c.final_tip,
+        "control: the ledger is behind the chain"
+    );
+    node.pair_utxo_store_at_chain_tip(&c.final_tip).await;
+    assert!(
+        !store_paired(&node).await,
+        "a ledger below the chain tip leaves the store unpaired"
+    );
+    node.pair_utxo_store_at_chain_tip(&ledger_tip).await;
+    assert!(
+        store_paired(&node).await,
+        "a ledger at the chain tip pairs it"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -667,4 +719,50 @@ async fn fork_switch_below_the_startup_tip_after_a_crash_lsm() {
 #[tokio::test(flavor = "multi_thread")]
 async fn fork_switch_below_the_startup_tip_after_a_crash_in_memory() {
     scenario(in_memory(), true).await;
+}
+
+/// A store whose snapshots are labelled, none of them at the tip of any
+/// ledger snapshot on disk: its contents cannot be placed on the chain, so
+/// the node refuses to start (with remediation) rather than replay over a
+/// UTxO set of unknown position.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_labelled_store_that_pairs_with_no_ledger_snapshot_is_refused() {
+    let c = crash_n_ahead(lsm(), 3, Variant::LedgerNewer).await;
+    let db = c.image.path().join("db");
+    let pairs = dugite_ledger::state::utxo_store_pair_tips(&db.join("utxo-store"));
+    assert!(
+        !pairs.is_empty(),
+        "control: the store has labelled snapshots"
+    );
+    for e in std::fs::read_dir(&db).unwrap().flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if pairs
+            .iter()
+            .any(|(slot, _)| name.ends_with(&format!("-slot{slot}.bin")))
+        {
+            std::fs::remove_file(e.path()).unwrap();
+        }
+    }
+    let err = super::era_tag_tests::try_build_node(c.image.path(), c.storage.clone())
+        .err()
+        .expect("Node::new must refuse the store");
+    assert!(err.to_string().contains("do not pair"), "{err}");
+}
+
+/// The UTxO store cannot be opened while the ledger snapshot holds no UTxOs
+/// (an LSM-mode snapshot keeps them in the store): the UTxO set is unknown,
+/// so the node refuses to start rather than run on an empty one.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unopenable_store_under_an_lsm_ledger_snapshot_is_refused() {
+    let c = crash_n_ahead(lsm(), 3, Variant::Paired).await;
+    let store = c.image.path().join("db").join("utxo-store");
+    std::fs::remove_dir_all(&store).unwrap();
+    std::fs::write(&store, b"not a directory").unwrap();
+    let err = super::era_tag_tests::try_build_node(c.image.path(), c.storage.clone())
+        .err()
+        .expect("Node::new must refuse to run without the UTxO set");
+    assert!(
+        err.to_string().contains("Failed to open the UTxO store"),
+        "{err}"
+    );
 }

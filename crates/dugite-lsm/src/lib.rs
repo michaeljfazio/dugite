@@ -53,3 +53,9 @@ pub use error::Error;
 pub use key::Key;
 pub use tree::{LsmTree, RangeIter};
 pub use value::Value;
+
+/// The label of the named snapshot of the tree at `db_path`, read from the
+/// snapshot's metadata without opening the tree.
+pub fn read_snapshot_label(db_path: &std::path::Path, name: &str) -> Result<String, Error> {
+    snapshot::load_snapshot_metadata(&snapshot::snapshot_dir(db_path), name).map(|m| m.label)
+}

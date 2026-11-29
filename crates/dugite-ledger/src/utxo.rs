@@ -190,7 +190,7 @@ impl UtxoSet {
     /// (they then hold the same, empty, set). Otherwise its contents are
     /// whatever was last written to it. See [`Self::store_is_paired`].
     pub fn attach_store(&mut self, store: UtxoStore) {
-        self.store_paired = store.is_empty() && self.utxos.is_empty();
+        self.store_paired = !store.holds_entries() && self.utxos.is_empty();
         self.store = Some(store);
         // Clear in-memory data to free RAM
         self.utxos.clear();

@@ -113,7 +113,8 @@ pub(crate) enum PairedSnapshot {
     /// No canonical ledger snapshot at or before the target has a UTxO store
     /// snapshot saved with it. Nothing was changed.
     NoPair,
-    /// A snapshot could not be loaded or restored. Nothing was changed.
+    /// Restoring the UTxO store or adopting the snapshot failed part-way.
+    /// The store's contents are unknown: the caller must not go on.
     Failed(String),
 }
 
@@ -331,36 +332,60 @@ impl Node {
     /// With the in-memory backend every snapshot carries its own UTxO set.
     /// The ledger is not changed unless `Adopted` is returned.
     pub(crate) async fn adopt_paired_snapshot(&self, target_slot: u64) -> PairedSnapshot {
-        let mut bound = target_slot;
-        // Each candidate is a full snapshot load; a few is all that exists.
-        for _ in 0..8 {
-            let path = {
-                let db = self.chain_db.read().await;
-                self.find_best_snapshot_for_rollback(bound, Some(&*db))
-            };
-            let Some(path) = path else {
-                return PairedSnapshot::NoPair;
-            };
+        // The tips the store has a snapshot at. A ledger file at any other
+        // slot cannot pair, so it is not even loaded (each load is a full
+        // snapshot read).
+        let pair_slots: Option<Vec<u64>> = self
+            .ledger_state
+            .read()
+            .await
+            .utxo
+            .utxo_set
+            .store()
+            .map(|store| {
+                store
+                    .pair_tips()
+                    .into_iter()
+                    .map(|(slot, _)| slot)
+                    .collect()
+            });
+        for (named_slot, path) in self.rollback_snapshot_files(target_slot) {
+            if let (Some(pairs), Some(slot)) = (&pair_slots, named_slot) {
+                if !pairs.contains(&slot) {
+                    continue;
+                }
+            }
             let snapshot = match dugite_ledger::LedgerState::load_snapshot(&path) {
                 Ok(snapshot) => snapshot,
-                Err(e) => return PairedSnapshot::Failed(format!("{}: {e}", path.display())),
+                Err(e) => {
+                    warn!(snapshot = %path.display(), "Failed to load ledger snapshot: {e}");
+                    continue;
+                }
             };
             let slot = snapshot.tip.point.slot().map(|s| s.0).unwrap_or(0);
+            if slot > target_slot {
+                continue;
+            }
+            let canonical = {
+                let db = self.chain_db.read().await;
+                super::epoch::is_snapshot_canonical(slot, &snapshot.tip.point, Some(&*db))
+            };
+            if !canonical {
+                warn!(
+                    slot,
+                    snapshot = %path.display(),
+                    "Ledger snapshot tip is on a fork — skipping for rollback"
+                );
+                continue;
+            }
             let mut ls = self.ledger_state.write().await;
             match tokio::task::block_in_place(|| ls.adopt_snapshot_with_utxo_store(snapshot)) {
                 Ok(true) => return PairedSnapshot::Adopted { slot, path },
-                Ok(false) => {
-                    debug!(
-                        snapshot = %path.display(),
-                        "Ledger snapshot has no UTxO store snapshot saved with it; trying an older one"
-                    );
-                }
+                Ok(false) => debug!(
+                    snapshot = %path.display(),
+                    "Ledger snapshot has no UTxO store snapshot saved with it; trying an older one"
+                ),
                 Err(e) => return PairedSnapshot::Failed(e.to_string()),
-            }
-            drop(ls);
-            match slot.checked_sub(1) {
-                Some(older) => bound = older,
-                None => return PairedSnapshot::NoPair,
             }
         }
         PairedSnapshot::NoPair
@@ -641,23 +666,42 @@ impl Node {
                 PairedSnapshot::Adopted { path, .. } => Some(path.clone()),
                 _ => None,
             };
+            // The rollback is below the in-memory window (which reaches back
+            // to the immutable tip once it has filled) and below every
+            // ledger snapshot that has the UTxO set at its tip. Nothing in
+            // this process can put the ledger on the selected chain; staying
+            // up would leave it on a tip the ChainDB has left, for good.
             if let PairedSnapshot::NoPair = adopted {
                 if self.ledger_state.read().await.utxo.utxo_set.has_store() {
-                    error!(
-                        rollback_slot,
-                        "Rollback: no ledger snapshot at or before the target has a UTxO \
-                         store snapshot saved with it, so the UTxO set there cannot be \
-                         rebuilt. Aborting rollback; ledger state preserved."
+                    self.halt_ledger(
+                        &format!(
+                            "Rollback to slot {rollback_slot} is below the in-memory rollback \
+                             window, and no ledger snapshot at or before it has a UTxO store \
+                             snapshot saved with it."
+                        ),
+                        "Restart the node: it resumes from the newest ledger snapshot on the \
+                         selected chain that pairs with a UTxO store snapshot, or replays from \
+                         genesis if there is none (slow; re-importing via \
+                         `dugite-node mithril-import` is faster).",
                     );
                     return false;
                 }
             }
             if let PairedSnapshot::Failed(e) = &adopted {
-                error!(
-                    rollback_slot,
-                    "Failed to load ledger snapshot for rollback: {e}. Aborting rollback; \
-                     ledger state preserved. Operator should inspect the snapshot file or \
-                     restart from a known-good Mithril import."
+                // The store may be part-way through a restore: never label it.
+                self.ledger_state
+                    .write()
+                    .await
+                    .utxo
+                    .utxo_set
+                    .set_store_paired(false);
+                self.halt_ledger(
+                    &format!(
+                        "Restoring the ledger for a rollback to slot {rollback_slot} failed: {e}."
+                    ),
+                    "The UTxO store's contents are unknown. The next start restores it from \
+                     its newest snapshot pair; if that fails too, delete the database and \
+                     re-import via `dugite-node mithril-import`.",
                 );
                 return false;
             }
@@ -795,13 +839,15 @@ impl Node {
                     .slot()
                     .map(|s| s.0)
                     .unwrap_or(0);
-                error!(
-                    rollback_slot,
-                    ledger_slot,
-                    "Rollback target outside LedgerSeq volatile window AND no \
-                     canonical snapshot available.  Aborting rollback; ledger \
-                     state preserved.  Operator should restart from a Mithril \
-                     import."
+                self.halt_ledger(
+                    &format!(
+                        "Rollback to slot {rollback_slot} (ledger at slot {ledger_slot}) is \
+                         below the in-memory rollback window, and no canonical ledger \
+                         snapshot is at or before it."
+                    ),
+                    "Restart the node: it resumes from the newest ledger snapshot on the \
+                     selected chain, or replays from genesis if there is none (slow; \
+                     re-importing via `dugite-node mithril-import` is faster).",
                 );
                 return false;
             }
@@ -2884,31 +2930,45 @@ impl Node {
                 PairedSnapshot::NoPair
                     if !self.ledger_state.read().await.utxo.utxo_set.has_store() =>
                 {
-                    error!(
-                        "LSM replay: ledger is on a dead fork but no canonical snapshot found. \
-                         Replay will likely fail with hash-mismatch errors. \
-                         Consider deleting the database and re-importing via mithril-import."
+                    self.halt_ledger(
+                        &format!(
+                            "The ledger snapshot at slot {ledger_tip_slot} is on a dead fork, \
+                             and no canonical ledger snapshot is before it."
+                        ),
+                        "Delete the `ledger-snapshot*` files to replay from genesis, or \
+                         delete the database and re-import via `dugite-node mithril-import`.",
                     );
+                    return false;
                 }
                 PairedSnapshot::NoPair => {
                     // The store holds the dead fork's UTxO set and no snapshot
                     // pairs with a canonical ledger state: replaying over it
                     // would keep the fork's outputs and lack the ones it spent.
-                    error!(
-                        fork_slot = ledger_tip_slot,
-                        "LSM replay: the ledger is on a dead fork and no canonical ledger \
-                         snapshot has a UTxO store snapshot saved with it. The UTxO set \
-                         cannot be rebuilt; exiting. Delete the database and re-import via \
-                         mithril-import."
+                    self.halt_ledger(
+                        &format!(
+                            "The ledger snapshot at slot {ledger_tip_slot} is on a dead fork, \
+                             and no canonical ledger snapshot before it has a UTxO store \
+                             snapshot saved with it, so the UTxO set cannot be rebuilt."
+                        ),
+                        "Delete the database and re-import via `dugite-node mithril-import`.",
                     );
-                    std::process::exit(1);
+                    return false;
                 }
                 PairedSnapshot::Failed(e) => {
-                    error!(
-                        "LSM replay: fork-rollback failed to load snapshot: {e}. \
-                         Replay will likely fail. \
-                         Consider deleting the database and re-importing via mithril-import."
+                    self.ledger_state
+                        .write()
+                        .await
+                        .utxo
+                        .utxo_set
+                        .set_store_paired(false);
+                    self.halt_ledger(
+                        &format!(
+                            "The ledger snapshot at slot {ledger_tip_slot} is on a dead fork, \
+                             and restoring an older pair failed: {e}."
+                        ),
+                        "Delete the database and re-import via `dugite-node mithril-import`.",
                     );
+                    return false;
                 }
             }
         }
@@ -3014,6 +3074,9 @@ impl Node {
         // with `ValidateAll`, pushing a delta per block so a rejected block can
         // be undone, and stops at the first rejected one.
         let mut validating_volatile = false;
+        // Set once the validated volatile blocks are being pushed onto a
+        // re-anchored LedgerSeq, which the caller then keeps.
+        let mut keep_volatile_window = false;
         let mut current_slot = start_slot;
         // Point cursor: steps through same-slot Byron EBB/main pairs that a
         // slot-only walk skips.  Origin/unknown hashes fall back to the
@@ -3072,8 +3135,26 @@ impl Node {
                         // block so far was pushed); otherwise the seq is still
                         // anchored where `Node::new` left it.
                         if !delta_replay {
+                            // The window is kept after the replay, as Haskell's
+                            // LedgerDB comes up anchored at the immutable tip with
+                            // the volatile chain re-pushed: a rollback anywhere in
+                            // it (a fork switch below the startup tip) is then
+                            // served in memory. Its anchor must therefore be the
+                            // finished state at this point, so the stake rebuild
+                            // the replay otherwise does at its end happens here;
+                            // the volatile blocks then track stake as live
+                            // applies do.
+                            {
+                                let mut ls = self.ledger_state.write().await;
+                                tokio::task::block_in_place(|| {
+                                    ls.epochs.needs_stake_rebuild = true;
+                                    ls.rebuild_stake_distribution();
+                                    ls.recompute_snapshot_pool_stakes();
+                                });
+                            }
                             self.reanchor_ledger_seq("startup replay reached the VolatileDB")
                                 .await;
+                            keep_volatile_window = true;
                         }
                         info!(
                             slot = next_slot.0,
@@ -3326,11 +3407,15 @@ impl Node {
             // Rebuild stake distribution from the full UTxO set to correct any
             // residual state from the pre-replay snapshot. After this single
             // rebuild, incremental tracking is accurate and needs_stake_rebuild
-            // self-disables at the next epoch boundary.
-            ls.epochs.needs_stake_rebuild = true;
-            ls.rebuild_stake_distribution();
-            // Recompute pool_stake for all mark/set/go snapshots.
-            ls.recompute_snapshot_pool_stakes();
+            // self-disables at the next epoch boundary. With the volatile
+            // window kept, it was done at the window's anchor instead: doing
+            // it again here would change the tip state without a delta.
+            if !keep_volatile_window {
+                ls.epochs.needs_stake_rebuild = true;
+                ls.rebuild_stake_distribution();
+                // Recompute pool_stake for all mark/set/go snapshots.
+                ls.recompute_snapshot_pool_stakes();
+            }
             debug!("Rebuilt address index, stake distribution, and snapshot pool stakes after LSM replay");
         }
 
@@ -3357,7 +3442,7 @@ impl Node {
             self.publish_ledger_view(&ls);
         }
 
-        pushed_deltas
+        pushed_deltas || keep_volatile_window
     }
 }
 

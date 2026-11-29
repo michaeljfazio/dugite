@@ -103,6 +103,14 @@ pub(super) struct Harness {
 
 /// `Node::new` on the database in `dir`, as the harness builds it.
 pub(super) fn build_node(dir: &std::path::Path, storage: dugite_storage::StorageConfig) -> Node {
+    try_build_node(dir, storage).expect("Node::new on a temp database")
+}
+
+/// As [`build_node`], returning `Node::new`'s error.
+pub(super) fn try_build_node(
+    dir: &std::path::Path,
+    storage: dugite_storage::StorageConfig,
+) -> anyhow::Result<Node> {
     let config = NodeConfig {
         shelley_genesis_file: Some("shelley-genesis.json".into()),
         network_magic: Some(42),
@@ -137,7 +145,6 @@ pub(super) fn build_node(dir: &std::path::Path, storage: dugite_storage::Storage
         skip_eagerly_validated_header_crypto: false,
         log_handle: None,
     })
-    .expect("Node::new on a temp database")
 }
 
 impl Harness {

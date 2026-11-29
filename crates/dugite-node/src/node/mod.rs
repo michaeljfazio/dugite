@@ -609,11 +609,13 @@ pub(crate) fn stored_body_bound_to_header(
 /// before snapshots carried their tip, or one whose ledger snapshot was never
 /// written), the store is left alone and marked unpaired; the startup
 /// replay then re-applies the VolatileDB with `ApplyOnly`, which converges an
-/// ahead store, as it did before startup validation existed. A failed restore
-/// exits: the store's contents are then unknown.
-fn restore_utxo_store_at_open(ledger: &mut LedgerState) {
+/// ahead store, as it did before startup validation existed. That is only
+/// done for a store with no labelled snapshot at all (written before labels
+/// existed); a labelled store that pairs with no ledger snapshot, or a failed
+/// restore, is an error: the store's contents cannot be placed on the chain.
+fn restore_utxo_store_at_open(ledger: &mut LedgerState) -> Result<()> {
     if ledger.tip.point == Point::Origin {
-        return;
+        return Ok(());
     }
     match ledger.restore_utxo_store_to_ledger_snapshot() {
         Ok(dugite_ledger::state::UtxoStoreRestore::Restored) => {
@@ -623,6 +625,26 @@ fn restore_utxo_store_at_open(ledger: &mut LedgerState) {
             );
         }
         Ok(dugite_ledger::state::UtxoStoreRestore::NoStore) => {}
+        Ok(dugite_ledger::state::UtxoStoreRestore::Unpaired { label })
+            if ledger
+                .utxo
+                .utxo_set
+                .store()
+                .is_some_and(|store| store.has_labelled_snapshot()) =>
+        {
+            // The store has snapshots saved with ledger snapshots, and none of
+            // them is at this ledger's tip or at any other ledger snapshot's.
+            // Its contents cannot be placed on the chain: replaying over them
+            // could rest on a fork's UTxO set.
+            return Err(anyhow::anyhow!(
+                "the UTxO store's snapshots ({}) do not pair with any ledger snapshot \
+                 (loaded tip {}). Delete the database and re-import via \
+                 `dugite-node mithril-import`, or delete `utxo-store` and every \
+                 `ledger-snapshot*` file to replay from genesis.",
+                label.as_deref().unwrap_or("none"),
+                dugite_ledger::state::utxo_snapshot_label(&ledger.tip.point)
+            ));
+        }
         Ok(dugite_ledger::state::UtxoStoreRestore::Unpaired { label }) => {
             warn!(
                 utxo_snapshot = label.as_deref().unwrap_or("none"),
@@ -632,10 +654,14 @@ fn restore_utxo_store_at_open(ledger: &mut LedgerState) {
             );
         }
         Err(e) => {
-            error!("UTxO store restore failed: {e}; exiting, the store's state is unknown");
-            std::process::exit(1);
+            return Err(anyhow::anyhow!(
+                "UTxO store restore failed: {e}. The store's state is unknown; restart to \
+                 retry the restore, or delete the database and re-import via \
+                 `dugite-node mithril-import`."
+            ));
         }
     }
+    Ok(())
 }
 
 /// Flatten a `LedgerState` into the primitive [`GovernanceSnapshot`] consumed
@@ -967,6 +993,10 @@ pub struct Node {
     /// peer that served a provably bad block (the run loop demotes it).
     /// `None` until `run()` creates the channel.
     peer_failure_tx: Option<mpsc::Sender<(SocketAddr, PeerFailureKind)>>,
+    /// Set, with the reason, when the ledger can no longer follow the selected
+    /// chain in this process (see [`Node::halt_ledger`]). The run loop shuts
+    /// down on it and `run` returns the reason as an error.
+    ledger_halt: watch::Sender<Option<String>>,
     /// Which peer served each block this node stored recently (bounded), so a
     /// block rejected LATER (fork replay) can still be traced to its server.
     stored_block_peers: parking_lot::Mutex<StoredBlockPeers>,
@@ -1663,7 +1693,7 @@ impl Node {
         // decode them into a native LedgerState and save it as the regular
         // `ledger-snapshot.bin`. This replaces the chain-from-genesis replay
         // (~10 hours for preview) with a ~15-minute gap replay.
-        let snapshot_path = args.database_path.join("ledger-snapshot.bin");
+        let mut snapshot_path = args.database_path.join("ledger-snapshot.bin");
         let haskell_ledger_dir = args.database_path.join("haskell-ledger");
         if haskell_ledger_dir.exists() {
             info!("Found Haskell ledger state from Mithril ancillary import");
@@ -1723,6 +1753,29 @@ impl Node {
         // the setup (see `utxo_store_is_usable`). `wipe_utxo_store_before_replay`
         // is honoured in the LSM block further down.
         let mut wipe_utxo_store_before_replay = false;
+
+        // An LSM-mode ledger snapshot holds no UTxOs, so it is usable only with
+        // the UTxO store snapshot saved at its tip. When the newest one has no
+        // such pair (the node stopped between the store snapshot and the ledger
+        // snapshot, or a halt left the ledger on a tip the chain had left),
+        // start from the newest ledger snapshot that has one. Haskell's
+        // LedgerDB likewise initialises from a snapshot together with the
+        // tables saved with it.
+        if matches!(
+            args.storage_config.utxo.backend,
+            dugite_storage::UtxoBackend::Lsm
+        ) && snapshot_path.exists()
+        {
+            if let Some(paired) = Self::paired_ledger_snapshot(&args.database_path, &snapshot_path)
+            {
+                info!(
+                    snapshot = %paired.display(),
+                    "The newest ledger snapshot has no UTxO store snapshot saved with it; \
+                     starting from the newest one that has"
+                );
+                snapshot_path = paired;
+            }
+        }
 
         let snapshot_usable = if snapshot_path.exists()
             && !Self::snapshot_is_a_valid_anchor(
@@ -1928,9 +1981,34 @@ impl Node {
                                 let db_path = &args.database_path;
                                 let mut recovered: Option<LedgerState> = None;
                                 let candidates = crate::startup::enumerate_snapshots(db_path);
+                                // An LSM-mode ledger snapshot holds no UTxOs:
+                                // only one the UTxO store has a snapshot at can
+                                // be restored with its UTxO set. With none, the
+                                // genesis replay below wipes and rebuilds the
+                                // store. A store with no labelled snapshot
+                                // (written before labels) keeps the old rule.
+                                let pair_slots: Option<Vec<u64>> = matches!(
+                                    args.storage_config.utxo.backend,
+                                    dugite_storage::UtxoBackend::Lsm
+                                )
+                                .then(|| {
+                                    dugite_ledger::state::utxo_store_pair_tips(
+                                        &db_path.join("utxo-store"),
+                                    )
+                                    .into_iter()
+                                    .map(|(slot, _)| slot)
+                                    .collect::<Vec<u64>>()
+                                })
+                                .filter(|p| !p.is_empty());
                                 for candidate in &candidates {
                                     // Skip the primary snapshot (already known fork).
                                     if candidate.ledger_slot == snap_slot {
+                                        continue;
+                                    }
+                                    if pair_slots
+                                        .as_ref()
+                                        .is_some_and(|p| !p.contains(&candidate.ledger_slot))
+                                    {
                                         continue;
                                     }
                                     match LedgerState::load_snapshot(&candidate.path) {
@@ -2348,19 +2426,21 @@ impl Node {
                     ledger.attach_utxo_store(store);
                     // Before anything is derived from the store (the stake
                     // rebuild below, the replay).
-                    restore_utxo_store_at_open(&mut ledger);
+                    restore_utxo_store_at_open(&mut ledger)?;
                 }
                 Err(e) => {
                     // An LSM-mode ledger snapshot carries no UTxOs: they are
                     // in the store. Running on with an empty in-memory set
                     // would reject every honest spend as a missing input.
                     if ledger.tip.point != Point::Origin && ledger.utxo.utxo_set.is_empty() {
-                        error!(
-                            "Failed to open UTxO store at {}: {e}. The ledger snapshot \
-                             holds no UTxOs, so the UTxO set is unknown; exiting.",
+                        return Err(anyhow::anyhow!(
+                            "Failed to open the UTxO store at {}: {e}. The ledger snapshot \
+                             holds no UTxOs (they are in the store), so the UTxO set is \
+                             unknown. If another dugite-node holds the store, stop it. \
+                             Otherwise check the disk and permissions and restart, or delete \
+                             the database and re-import via `dugite-node mithril-import`.",
                             utxo_path.display()
-                        );
-                        std::process::exit(1);
+                        ));
                     }
                     warn!(
                         "Failed to open UTxO store at {}: {e}, continuing with in-memory UTxOs",
@@ -3094,6 +3174,7 @@ impl Node {
             shutdown_rx_for_flush: None,
             peer_failure_rx: None,
             peer_failure_tx: None,
+            ledger_halt: watch::channel(None).0,
             stored_block_peers: parking_lot::Mutex::new(StoredBlockPeers::new(8192)),
             #[cfg(test)]
             skip_era_checks_for_test: false,
@@ -3374,6 +3455,16 @@ impl Node {
         // Setup shutdown signal (SIGINT + SIGTERM) early so the node can be
         // gracefully stopped during replay (which can take 30+ minutes).
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        // A ledger halt (`halt_ledger`) shuts the node down like a signal.
+        {
+            let mut halt_rx = self.ledger_halt.subscribe();
+            let halt_shutdown_tx = shutdown_tx.clone();
+            tokio::spawn(async move {
+                if halt_rx.wait_for(|halt| halt.is_some()).await.is_ok() {
+                    let _ = halt_shutdown_tx.send(true);
+                }
+            });
+        }
         // Let the pooled Phase-2 deferral flush observe shutdown between chunks
         // (cancel-aware flush; see `flush_pending_phase2`).
         self.shutdown_rx_for_flush = Some(shutdown_rx.clone());
@@ -3546,6 +3637,11 @@ impl Node {
             self.reanchor_ledger_seq("startup replay complete").await;
         }
 
+        if let Some(reason) = self.ledger_halted() {
+            return Err(anyhow::anyhow!(
+                "ledger halted during startup replay: {reason}"
+            ));
+        }
         if *shutdown_rx.borrow() {
             info!("Shutdown requested during replay, exiting");
             return Ok(());
@@ -6693,6 +6789,13 @@ impl Node {
         // to an older periodic snapshot + chunk replay). The write itself is
         // atomic (temp + rename), so a timeout here loses only restart speed,
         // never integrity — but 120 s makes that practically unreachable.
+        // After a ledger halt the ledger is on a tip the chain has left. Saving
+        // it would rotate the UTxO store's snapshots onto that tip and could
+        // drop the older pair the next start recovers from.
+        if let Some(reason) = self.ledger_halted() {
+            warn!("Skipping the shutdown snapshot: the ledger was halted");
+            return Err(anyhow::anyhow!("ledger halted: {reason}"));
+        }
         let save_result = tokio::time::timeout(
             std::time::Duration::from_secs(120),
             self.save_ledger_snapshot(),
@@ -6863,6 +6966,26 @@ impl Node {
         culprit: WrongEraCulprit<'_>,
     ) {
         self.discard_stored_copy(bad_hash, parent, culprit).await;
+    }
+
+    /// Stop the node because its ledger cannot follow the selected chain.
+    ///
+    /// Used where carrying on would leave the ledger on a chain the ChainDB
+    /// has left, with nothing later able to move it: the node would serve a
+    /// stale tip and every block it receives would fail to connect. Shutting
+    /// down instead lets the next start recover from the newest ledger
+    /// snapshot that pairs with a UTxO store snapshot, the way Haskell's
+    /// LedgerDB initialises from a snapshot. `remedy` says what the operator
+    /// can do if that start cannot recover either.
+    pub(crate) fn halt_ledger(&self, reason: &str, remedy: &str) {
+        error!("LEDGER HALT: {reason} Shutting down. {remedy}");
+        self.ledger_halt
+            .send_replace(Some(format!("{reason} {remedy}")));
+    }
+
+    /// The reason the ledger was halted, if it was.
+    pub(crate) fn ledger_halted(&self) -> Option<String> {
+        self.ledger_halt.borrow().clone()
     }
 
     /// Reject a block whose body is not proven bound to its header, WITHOUT
@@ -7686,6 +7809,18 @@ impl Node {
             prev = %block.prev_hash().to_hex(),
             "Applying fetched block",
         );
+
+        // A halted ledger is not at a state any block can be checked
+        // against: apply, store and judge nothing more while the node shuts
+        // down, so no block is cached invalid or blamed on its peer.
+        if self.ledger_halted().is_some() {
+            debug!(
+                slot = block_slot.0,
+                hash = %block_hash.to_hex(),
+                "Ledger halted; fetched block dropped"
+            );
+            return;
+        }
 
         // Disk-space back-pressure guard (issue #610).
         //
@@ -9918,6 +10053,45 @@ impl Node {
         dugite_ledger::state::SnapshotMeta::load(bin_path).map(|m| m.slot)
     }
 
+    /// The ledger snapshot to start from instead of `latest`, when `latest`
+    /// has no UTxO store snapshot saved at its tip and an older one does.
+    ///
+    /// Matched by the tip slot the store snapshot's label names and the
+    /// ledger snapshot's file name carries; the restore then checks the full
+    /// tip. `None` keeps `latest`.
+    fn paired_ledger_snapshot(
+        database_path: &std::path::Path,
+        latest: &std::path::Path,
+    ) -> Option<std::path::PathBuf> {
+        let mut pair_slots: Vec<u64> =
+            dugite_ledger::state::utxo_store_pair_tips(&database_path.join("utxo-store"))
+                .into_iter()
+                .map(|(slot, _)| slot)
+                .collect();
+        if pair_slots.is_empty()
+            || Self::peek_snapshot_slot(latest).is_some_and(|s| pair_slots.contains(&s))
+        {
+            return None;
+        }
+        pair_slots.sort_unstable_by(|a, b| b.cmp(a));
+        let files: Vec<std::path::PathBuf> = std::fs::read_dir(database_path)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        pair_slots.into_iter().find_map(|slot| {
+            let suffix = format!("-slot{slot}.bin");
+            files
+                .iter()
+                .find(|p| {
+                    p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                        n.starts_with("ledger-snapshot-epoch") && n.ends_with(&suffix)
+                    })
+                })
+                .cloned()
+        })
+    }
+
     /// Is the on-disk UTxO store complete enough to trust a ledger snapshot
     /// taken at `snapshot_slot`? (#989)
     ///
@@ -11626,6 +11800,8 @@ impl Node {
 mod body_binding_tests;
 #[cfg(test)]
 mod era_tag_tests;
+#[cfg(test)]
+mod rollback_window_tests;
 #[cfg(test)]
 mod startup_replay_tests;
 #[cfg(test)]

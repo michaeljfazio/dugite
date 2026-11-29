@@ -186,8 +186,20 @@ impl UtxoStore {
     }
 
     /// Whether the store is empty.
+    ///
+    /// Reads the maintained count, which is 0 on a freshly opened store until
+    /// [`Self::count_entries`] runs. Use [`Self::holds_entries`] to ask the
+    /// tree itself.
     pub fn is_empty(&self) -> bool {
         self.count == 0
+    }
+
+    /// Whether the tree holds at least one entry, whatever the maintained
+    /// count says.
+    pub fn holds_entries(&self) -> bool {
+        let from = Key::from(&[0x00u8; KEY_SIZE][..]);
+        let to = Key::from(&[0xFFu8; KEY_SIZE][..]);
+        self.tree.range(&from, &to).next().is_some()
     }
 
     /// Number of addresses in the secondary index.

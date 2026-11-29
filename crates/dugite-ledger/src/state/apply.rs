@@ -4107,6 +4107,87 @@ mod tests {
         assert!(!state.utxo.utxo_set.contains(&y));
     }
 
+    /// Adopting a paired snapshot rebuilds the address index from the
+    /// restored store: N2C address queries answer from it.
+    #[test]
+    fn test_adopt_rebuilds_the_address_index() {
+        let mut state = lsm_state();
+        let output = make_output(1_000_000);
+        let address = output.address.clone();
+        seed_utxo(&mut state, txin(0xb1), output);
+        state.save_utxo_snapshot().unwrap();
+        let at_origin = state.clone_without_utxos();
+        state.tip.point = tip_at(1, 0xb2);
+        state.utxo.utxo_set.remove(&txin(0xb1));
+        state.save_utxo_snapshot().unwrap();
+        assert!(state.utxo.utxo_set.utxos_at_address(&address).is_empty());
+
+        assert!(state.adopt_snapshot_with_utxo_store(at_origin).unwrap());
+        assert_eq!(
+            state.utxo.utxo_set.utxos_at_address(&address).len(),
+            1,
+            "the UTxO must be found by address after the adopt"
+        );
+    }
+
+    /// Attaching a store that already holds entries cannot tell where they
+    /// came from: the store is unpaired, though its maintained count is 0
+    /// until it is counted.
+    #[test]
+    fn test_attaching_a_store_with_entries_leaves_it_unpaired() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut store = crate::utxo_store::UtxoStore::open(dir.path()).unwrap();
+            store.insert(txin(0xb3), make_output(1_000_000));
+            store.flush().unwrap();
+        }
+        let store = crate::utxo_store::UtxoStore::open(dir.path()).unwrap();
+        assert!(store.is_empty(), "the maintained count starts at 0");
+        assert!(store.holds_entries());
+        let mut state = conway_state();
+        state.tip.point = tip_at(3, 0xb4);
+        state.attach_utxo_store(store);
+        assert!(!state.utxo.utxo_set.store_is_paired());
+
+        // The same at the UtxoSet layer, with a store never counted.
+        drop(state);
+        let store = crate::utxo_store::UtxoStore::open(dir.path()).unwrap();
+        assert!(store.is_empty() && store.holds_entries());
+        let mut set = crate::utxo::UtxoSet::new();
+        set.attach_store(store);
+        assert!(!set.store_is_paired(), "UtxoSet::attach_store");
+
+        let empty_dir = tempfile::tempdir().unwrap();
+        let store = crate::utxo_store::UtxoStore::open(empty_dir.path()).unwrap();
+        assert!(!store.holds_entries());
+        let mut state = conway_state();
+        state.attach_utxo_store(store);
+        assert!(state.utxo.utxo_set.store_is_paired(), "an empty store is");
+    }
+
+    /// The store snapshot labels name the tips a ledger snapshot can pair at.
+    #[test]
+    fn test_store_pair_tips_read_from_the_labels() {
+        assert_eq!(
+            crate::state::parse_utxo_snapshot_label("utxo tip=origin"),
+            Some(None)
+        );
+        assert_eq!(crate::state::parse_utxo_snapshot_label("ledger"), None);
+        let mut state = lsm_state();
+        state.tip.point = tip_at(4, 0xb5);
+        state.save_utxo_snapshot().unwrap();
+        state.tip.point = tip_at(7, 0xb6);
+        state.save_utxo_snapshot().unwrap();
+        let store = state.utxo.utxo_set.store().unwrap();
+        let want = vec![
+            (7, Hash32::from_bytes([0xb6; 32])),
+            (4, Hash32::from_bytes([0xb5; 32])),
+        ];
+        assert_eq!(store.pair_tips(), want);
+        assert!(store.has_labelled_snapshot());
+        assert_eq!(crate::state::utxo_store_pair_tips(store.path()), want);
+    }
+
     /// The failing transaction is the block's SECOND: the first is valid and
     /// has already been applied when the second is rejected. The block is
     /// still invalid as a whole, and `apply_block` leaves the UTxO set exactly

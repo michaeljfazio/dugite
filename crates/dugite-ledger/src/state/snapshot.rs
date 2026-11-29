@@ -989,7 +989,7 @@ impl LedgerState {
         // An empty store now holds exactly the migrated set, which is the
         // set at the ledger tip. A store that already had entries holds
         // whatever was last written to it.
-        let paired = store.is_empty();
+        let paired = !store.holds_entries();
         if !self.utxo.utxo_set.is_empty() && !self.utxo.utxo_set.has_store() {
             let count = self.utxo.utxo_set.len();
             tracing::info!("Migrating {} in-memory UTxOs to on-disk store", count);
@@ -1594,6 +1594,59 @@ pub fn utxo_snapshot_label(tip: &dugite_primitives::block::Point) -> String {
 pub const UTXO_SNAPSHOT: &str = "ledger";
 /// The one saved before it. See [`LedgerState::save_utxo_snapshot`].
 pub const UTXO_SNAPSHOT_PREV: &str = "ledger-prev";
+
+/// The tip a UTxO store snapshot label names: `Some(None)` for Origin,
+/// `Some(Some((slot, hash)))` otherwise, `None` if `label` is not one
+/// [`utxo_snapshot_label`] writes.
+pub fn parse_utxo_snapshot_label(
+    label: &str,
+) -> Option<Option<(u64, dugite_primitives::hash::Hash32)>> {
+    let rest = label.strip_prefix("utxo tip=")?;
+    if rest == "origin" {
+        return Some(None);
+    }
+    let (slot, hash) = rest.split_once(':')?;
+    let slot = slot.parse::<u64>().ok()?;
+    let hash = dugite_primitives::hash::Hash32::from_hex(hash).ok()?;
+    Some(Some((slot, hash)))
+}
+
+/// The tips of the UTxO store snapshots that carry one, newest pair first
+/// ([`UTXO_SNAPSHOT`], then [`UTXO_SNAPSHOT_PREV`]).
+///
+/// Each is a tip at which a ledger snapshot can be adopted together with the
+/// store. Read from the snapshot metadata on disk, so it works before the
+/// store is opened. `store_dir` is the store's directory (`utxo-store`).
+pub fn utxo_store_pair_tips(
+    store_dir: &std::path::Path,
+) -> Vec<(u64, dugite_primitives::hash::Hash32)> {
+    [UTXO_SNAPSHOT, UTXO_SNAPSHOT_PREV]
+        .into_iter()
+        .filter_map(|name| dugite_lsm::read_snapshot_label(store_dir, name).ok())
+        .filter_map(|label| parse_utxo_snapshot_label(&label).flatten())
+        .collect()
+}
+
+impl crate::utxo_store::UtxoStore {
+    /// The tips of this store's labelled snapshots, newest pair first. See
+    /// [`utxo_store_pair_tips`].
+    pub fn pair_tips(&self) -> Vec<(u64, dugite_primitives::hash::Hash32)> {
+        [UTXO_SNAPSHOT, UTXO_SNAPSHOT_PREV]
+            .into_iter()
+            .filter_map(|name| self.snapshot_label(name).ok())
+            .filter_map(|label| parse_utxo_snapshot_label(&label).flatten())
+            .collect()
+    }
+
+    /// Whether any snapshot of this store carries a tip label. A store
+    /// without one was written before labels existed.
+    pub fn has_labelled_snapshot(&self) -> bool {
+        [UTXO_SNAPSHOT, UTXO_SNAPSHOT_PREV].into_iter().any(|name| {
+            self.snapshot_label(name)
+                .is_ok_and(|l| parse_utxo_snapshot_label(&l).is_some())
+        })
+    }
+}
 
 /// The store snapshot whose label is `label`, if either has it.
 fn paired_utxo_snapshot(store: &crate::utxo_store::UtxoStore, label: &str) -> Option<&'static str> {

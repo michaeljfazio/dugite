@@ -333,12 +333,13 @@ impl LsmTree {
     /// open: calling `open_snapshot` on the same path would fail with a lock
     /// conflict because the process already owns the lock file.
     ///
-    /// The result is durable: the manifest names the snapshot's runs and the
-    /// WAL is empty, so the next open comes up at the snapshot too. The steps
-    /// are ordered so that every manifest on disk names run files that exist.
-    /// A crash part-way leaves the tree at its old runs or at the snapshot's,
-    /// possibly without the discarded memtable's ops, and a repeated restore
-    /// completes it.
+    /// The result survives a process crash: the manifest names the
+    /// snapshot's runs and the WAL is empty, so the next open comes up at the
+    /// snapshot too. The steps are ordered so that every manifest on disk
+    /// names run files that exist. A crash part-way leaves the tree at its
+    /// old runs or at the snapshot's, possibly without the discarded
+    /// memtable's ops, and a repeated restore completes it. Nothing here is
+    /// fsynced, so a power loss can still lose or reorder these writes.
     ///
     /// Steps:
     ///   1. Discard the memtable.

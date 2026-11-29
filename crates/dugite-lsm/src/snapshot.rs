@@ -130,9 +130,11 @@ pub fn delete_snapshot(snapshots_dir: &Path, name: &str) -> Result<()> {
 /// Rename snapshot `from` to `to`, replacing any snapshot already named `to`.
 ///
 /// A snapshot is a directory of hard links plus its metadata, so a rename of
-/// the directory moves it whole. A crash between the delete and the rename
-/// leaves `to` missing and `from` intact; neither is ever half-written by
-/// this call.
+/// the directory moves it whole. A process crash between the delete and the
+/// rename leaves `to` missing and `from` intact; neither is ever half-written
+/// by this call. The directory is synced after the rename, but the snapshot's
+/// own files are not: this orders the rename, it does not make the snapshot
+/// survive a power loss.
 pub fn rename_snapshot(snapshots_dir: &Path, from: &str, to: &str) -> Result<()> {
     let src = snapshots_dir.join(from);
     if !src.exists() {
