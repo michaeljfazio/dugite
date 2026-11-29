@@ -208,6 +208,77 @@ fn locate_block_components_structural(
     Some((body_start, spans))
 }
 
+/// The `(start, end)` offsets of the header within a raw `[era, [header, ..]]` block: the exact
+/// original header bytes, as ChainSync serves them and the immutable index records them.
+///
+/// A structural walk is exact unless the header contains an empty indefinite array, which a
+/// break-first `RecD` (the Praos header and header body: `9f ff <fields>`) always is; then the
+/// typed era decoder says where the header ends. Returns `None` for input that is not a block.
+pub fn block_header_span(raw_cbor: &[u8]) -> Option<(usize, usize)> {
+    use crate::haskell_snapshot::cbor_utils::skip_cbor_value_flagged;
+    let (major, len, mut off) = read_head(raw_cbor)?;
+    if major != 4 || len != Some(2) {
+        return None;
+    }
+    let (era_major, _, _) = read_head(raw_cbor.get(off..)?)?;
+    if era_major != 0 {
+        return None;
+    }
+    let (n, _) = skip_cbor_value_flagged(raw_cbor.get(off..)?);
+    off += n.ok()?;
+    let (inner_major, _, hdr_bytes) = read_head(raw_cbor.get(off..)?)?;
+    if inner_major != 4 {
+        return None;
+    }
+    off += hdr_bytes;
+    let (walked, ambiguous) = skip_cbor_value_flagged(raw_cbor.get(off..)?);
+    if !ambiguous {
+        return walked.ok().map(|n| (off, off + n));
+    }
+    typed_block_header_span(raw_cbor)
+}
+
+/// The typed measure of a Shelley-or-later block's header.
+fn typed_block_header_span(raw_cbor: &[u8]) -> Option<(usize, usize)> {
+    use crate::decode::block::{decode_block_envelope, EraTag};
+    use crate::decode::raw::KeepRaw;
+    use crate::decode::reader::Reader;
+    use crate::decode::{era_alonzo, era_babbage, era_conway, era_shelley};
+    use dugite_primitives::era::Era;
+
+    let mut r = Reader::new(raw_cbor);
+    let (era_tag, inner) = decode_block_envelope(&mut r).ok()?;
+    let inner_off = raw_cbor.len().checked_sub(inner.len())?;
+    let era = match era_tag {
+        EraTag::Shelley => Era::Shelley,
+        EraTag::Allegra => Era::Allegra,
+        EraTag::Mary => Era::Mary,
+        EraTag::Alonzo => Era::Alonzo,
+        EraTag::Babbage => Era::Babbage,
+        EraTag::Conway => Era::Conway,
+        EraTag::Dijkstra => Era::Dijkstra,
+        EraTag::ByronMain | EraTag::ByronEbb | EraTag::Unknown(_) => return None,
+    };
+    let mut r = Reader::for_era(inner, era);
+    r.read_array_header().ok()?;
+    let start = r.position();
+    match era {
+        Era::Shelley => {
+            KeepRaw::parse_with(&mut r, era_shelley::decode_shelley_header_inner).ok()?;
+        }
+        Era::Allegra | Era::Mary | Era::Alonzo => {
+            KeepRaw::parse_with(&mut r, era_alonzo::decode_alonzo_header_inner).ok()?;
+        }
+        Era::Babbage => {
+            KeepRaw::parse_with(&mut r, era_babbage::decode_babbage_header_inner).ok()?;
+        }
+        _ => {
+            KeepRaw::parse_with(&mut r, |r| era_conway::decode_conway_header_inner(r, era)).ok()?;
+        }
+    }
+    Some((inner_off + start, inner_off + r.position()))
+}
+
 /// Compute the actual block body size from raw block CBOR bytes.
 ///
 /// Cardano Shelley+ blocks are serialized as `(era_tag, [header, tx_bodies,

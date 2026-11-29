@@ -329,7 +329,9 @@ fn empty_witness_set() -> TransactionWitnessSet {
 // Header decoder
 // ============================================================================
 
-fn decode_shelley_header_inner(r: &mut Reader<'_>) -> Result<BlockHeader, SerializationError> {
+pub(crate) fn decode_shelley_header_inner(
+    r: &mut Reader<'_>,
+) -> Result<BlockHeader, SerializationError> {
     // header = [header_body, kes_signature]: `decodeRecordNamed "BHeaderRaw" (const 2)`
     // (`TPraos/BlockHeader.hs:240`), definite or indefinite.
     let hdr_indef = r.read_record_header("shelley header", 2)?;
