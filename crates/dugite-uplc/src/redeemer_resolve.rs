@@ -661,7 +661,7 @@ fn find_script_bytes(
                     // function's doc comment). Evaluated via the same
                     // pipeline as V3 (see `ScriptLanguage`'s doc comment).
                     PrimScriptRef::PlutusV4(b) => return Ok((b.clone(), ScriptLanguage::PlutusV4)),
-                    PrimScriptRef::NativeScript(_) => {
+                    PrimScriptRef::NativeScript { .. } => {
                         return Err(PhaseTwoError::Internal(format!(
                             "find_script_bytes: script {h} resolves to a native script — \
                              phase-2 only evaluates Plutus",

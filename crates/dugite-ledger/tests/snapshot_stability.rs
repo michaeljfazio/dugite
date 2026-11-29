@@ -173,7 +173,14 @@ fn snapshot_format_hash_stability() {
     // specifically anticipating this addition alongside #1071's (see
     // `state/snapshot.rs`'s SNAPSHOT_VERSION comment and its own commit
     // message), so this too is a hash-only update.
-    const EXPECTED_HASH: &str = "514cc7e550c9b6aad41cd93839f0842b5a2461571454008c546182fc13817acc";
+    //
+    // #1275 — SNAPSHOT_VERSION 39 -> 40. `ScriptRef::NativeScript` now carries
+    // the script's original bytes, a positional addition to every native
+    // reference script in `utxo_set`. The fixture also gained its first UTxO
+    // (one entry, with such a script): with `utxo_set` empty,
+    // `TransactionOutput`'s layout was outside this hash, so the field could
+    // be dropped or added without the hash moving.
+    const EXPECTED_HASH: &str = "61db156aa4c3600ba1912f90998c60254c723cd9b65d67ac87f3a87257b218bb";
 
     if EXPECTED_HASH == "COMPUTE_ON_FIRST_RUN" {
         panic!(
@@ -224,7 +231,7 @@ fn snapshot_format_hash_stability() {
 /// code, so pinning a version number to it would have been pinning noise.
 #[test]
 fn snapshot_hash_is_pinned_to_the_current_snapshot_version() {
-    const EXPECTED_SNAPSHOT_VERSION: u8 = 39;
+    const EXPECTED_SNAPSHOT_VERSION: u8 = 40;
 
     assert_eq!(
         dugite_ledger::LedgerState::snapshot_version(),

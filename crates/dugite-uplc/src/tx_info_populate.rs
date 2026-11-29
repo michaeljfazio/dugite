@@ -378,23 +378,26 @@ pub fn output_datum_to_plutus(d: &PrimOutputDatum) -> PlOutputDatum {
 ///
 /// | variant         | tag  | preimage                       |
 /// |-----------------|------|--------------------------------|
-/// | `NativeScript`  | 0x00 | canonical CBOR of the script    |
+/// | `NativeScript`  | 0x00 | original CBOR of the script     |
 /// | `PlutusV1(bs)`  | 0x01 | `bs` verbatim                   |
 /// | `PlutusV2(bs)`  | 0x02 | `bs` verbatim                   |
 /// | `PlutusV3(bs)`  | 0x03 | `bs` verbatim                   |
 ///
-/// The native-script CBOR is produced by
-/// [`dugite_serialization::encode::encode_native_script`], which emits
-/// the canonical post-Mary encoding. Hash byte-for-byte equality with
-/// cardano-node is verified by the existing
-/// `dugite-cli::transaction::Policyid` path which uses the same
-/// helpers.
+/// A native script is hashed over the bytes it was decoded from, as Haskell's
+/// `hashScript` hashes `originalBytes` of the `Timelock` `MemoBytes`
+/// (cardano-ledger f649f975 `libs/cardano-ledger-core/src/Cardano/Ledger/Core.hs:603-608`).
+/// Only a script built locally, with no original bytes, falls back to
+/// [`dugite_serialization::encode::encode_native_script`]; a re-encode of a
+/// script written with indefinite-length arrays hashes differently (#1275).
 pub fn script_ref_hash(s: &PrimScriptRef) -> ScriptHash {
     match s {
-        PrimScriptRef::NativeScript(ns) => {
-            let cbor = dugite_serialization::encode::encode_native_script(ns);
-            blake2b_224_tagged(SCRIPT_TAG_NATIVE, &cbor).0
-        }
+        PrimScriptRef::NativeScript { script, raw_cbor } => match raw_cbor {
+            Some(bytes) => blake2b_224_tagged(SCRIPT_TAG_NATIVE, bytes).0,
+            None => {
+                let cbor = dugite_serialization::encode::encode_native_script(script);
+                blake2b_224_tagged(SCRIPT_TAG_NATIVE, &cbor).0
+            }
+        },
         PrimScriptRef::PlutusV1(bytes) => blake2b_224_tagged(SCRIPT_TAG_PLUTUS_V1, bytes).0,
         PrimScriptRef::PlutusV2(bytes) => blake2b_224_tagged(SCRIPT_TAG_PLUTUS_V2, bytes).0,
         PrimScriptRef::PlutusV3(bytes) => blake2b_224_tagged(SCRIPT_TAG_PLUTUS_V3, bytes).0,
@@ -1842,7 +1845,7 @@ mod tests {
         let script = dugite_primitives::transaction::NativeScript::InvalidBefore(
             dugite_primitives::time::SlotNo(123),
         );
-        let helper = script_ref_hash(&PrimScriptRef::NativeScript(script.clone()));
+        let helper = script_ref_hash(&PrimScriptRef::native(script.clone()));
         let manual = {
             let cbor = dugite_serialization::encode::encode_native_script(&script);
             let mut buf = vec![0x00];
@@ -1850,6 +1853,27 @@ mod tests {
             dugite_primitives::hash::blake2b_224(&buf).0
         };
         assert_eq!(helper, manual);
+    }
+
+    /// A native script with original bytes hashes over them, not a re-encode.
+    #[test]
+    fn script_ref_hash_native_uses_its_original_bytes() {
+        // `RequireTimeStart 123` as an indefinite-length array.
+        let original = vec![0x9f, 0x04, 0x18, 0x7b, 0xff];
+        let script = dugite_primitives::transaction::NativeScript::InvalidBefore(
+            dugite_primitives::time::SlotNo(123),
+        );
+        let with_bytes = script_ref_hash(&PrimScriptRef::NativeScript {
+            script: script.clone(),
+            raw_cbor: Some(original.clone()),
+        });
+        let mut preimage = vec![0x00];
+        preimage.extend_from_slice(&original);
+        assert_eq!(
+            with_bytes,
+            dugite_primitives::hash::blake2b_224(&preimage).0
+        );
+        assert_ne!(with_bytes, script_ref_hash(&PrimScriptRef::native(script)));
     }
 
     #[test]

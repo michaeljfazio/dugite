@@ -475,19 +475,16 @@ fn allowed_output_datum_hashes(tx: &dugite_primitives::transaction::Transaction)
         .collect()
 }
 
-/// Hex-encoded raw CBOR of a `TransactionOutput`, preferring the ORIGINAL
-/// wire bytes (`raw_cbor`, populated by every era's decoder) over a fresh
-/// re-encode — the same "never re-encode when the original bytes survived"
-/// rule the datum-hash path above follows, and for the same reason: a
-/// legacy-vs-post-Alonzo or indefinite-length-datum mismatch in a re-encode
-/// has bitten this codebase before (`crypto-output-cbor-reencode`).
+/// Hex-encoded CBOR of a `TransactionOutput` as a predicate failure carries
+/// it: Haskell's `EncCBOR (BabbageTxOut era)` re-encodes the decoded output
+/// and is not `MemoBytes`, so the envelope follows the output's contents, not
+/// the form it was written in. An inline datum and a native reference script
+/// keep their original bytes, as Haskell's `BinaryData` and `MemoBytes` do.
+/// See [`dugite_serialization::encode_ledger_transaction_output`].
 fn raw_output_hex(output: &dugite_primitives::transaction::TransactionOutput) -> String {
-    match &output.raw_cbor {
-        Some(raw) => hex::encode(raw),
-        None => hex::encode(dugite_serialization::encode::encode_transaction_output(
-            output,
-        )),
-    }
+    hex::encode(dugite_serialization::encode_ledger_transaction_output(
+        output,
+    ))
 }
 
 /// Parse dugite's `"<txhash>#<index>"` `TransactionInput::Display` format
@@ -1807,7 +1804,12 @@ mod tests {
         assert_eq!(mapped.len(), 1);
         match &mapped[0] {
             TxValidationError::OutputBootAddrAttrsTooBigUTXO { outputs_raw_cbor } => {
-                assert_eq!(outputs_raw_cbor, &vec![hex::encode([0x82, 0x01, 0x02])]);
+                // The output re-encoded as Haskell's `EncCBOR (BabbageTxOut era)` does
+                // (`[address, value]`), not its wire bytes `raw_cbor`.
+                assert_eq!(
+                    outputs_raw_cbor,
+                    &vec!["82581d61111111111111111111111111111111111111111111111111111111111a000f4240".to_string()]
+                );
             }
             other => panic!("expected OutputBootAddrAttrsTooBigUTXO, got {other:?}"),
         }
@@ -1881,8 +1883,17 @@ mod tests {
                 assert_eq!(
                     outputs,
                     &vec![
-                        (hex::encode([0x82, 0x01, 0x02]), 1_000_000),
-                        (hex::encode([0x82, 0x05, 0x06]), 2_000_000),
+                        // Re-encoded `[address, value]`, not the wire bytes `raw_cbor`.
+                        (
+                            "82581d611111111111111111111111111111111111111111111111111111111101"
+                                .to_string(),
+                            1_000_000
+                        ),
+                        (
+                            "82581d611111111111111111111111111111111111111111111111111111111102"
+                                .to_string(),
+                            2_000_000
+                        ),
                     ]
                 );
             }
@@ -1931,7 +1942,16 @@ mod tests {
         assert_eq!(mapped.len(), 1);
         match &mapped[0] {
             TxValidationError::BabbageOutputTooSmallUTxO { outputs } => {
-                assert_eq!(outputs, &vec![(hex::encode([0x82, 0x0a, 0x0b]), 1_500_000)]);
+                // The output re-encoded as Haskell's `EncCBOR (BabbageTxOut era)` does
+                // (`[address, value]`), not its wire bytes `raw_cbor`.
+                assert_eq!(
+                    outputs,
+                    &vec![(
+                        "82581d612222222222222222222222222222222222222222222222222222222201"
+                            .to_string(),
+                        1_500_000
+                    )]
+                );
             }
             other => panic!("expected BabbageOutputTooSmallUTxO, got {other:?}"),
         }
@@ -2071,7 +2091,12 @@ mod tests {
             TxValidationError::ScriptsNotPaidUTxOUTXO { inputs_outputs } => {
                 assert_eq!(inputs_outputs.len(), 1);
                 assert_eq!(inputs_outputs[0].0, resolvable_input);
-                assert_eq!(inputs_outputs[0].1, hex::encode([0x82, 0x03, 0x04]));
+                // The output re-encoded as Haskell's `EncCBOR (BabbageTxOut era)` does
+                // (`[address, value]`), not its wire bytes `raw_cbor`.
+                assert_eq!(
+                    inputs_outputs[0].1,
+                    "82581d71222222222222222222222222222222222222222222222222222222221a004c4b40"
+                );
             }
             other => panic!("expected ScriptsNotPaidUTxOUTXO, got {other:?}"),
         }

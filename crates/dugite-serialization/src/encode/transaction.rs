@@ -155,6 +155,28 @@ pub fn encode_transaction_output(output: &TransactionOutput) -> Vec<u8> {
     encode_post_alonzo_transaction_output(output)
 }
 
+/// Encode an output the way Haskell's `EncCBOR (BabbageTxOut era)` re-encodes
+/// a stored output (cardano-ledger f649f975
+/// `eras/babbage/impl/src/Cardano/Ledger/Babbage/TxOut.hs:501-506`): an array
+/// `[address, value]` or `[address, value, datum_hash]` when the output has
+/// no inline datum and no reference script, the map otherwise.
+///
+/// Use this where cardano-node answers with an output it holds, for instance a
+/// predicate failure that carries the UTxO. Unlike [`encode_transaction_output`]
+/// the envelope does not follow `is_legacy`, the form the output was written in:
+/// Haskell keeps the decoded output, not its wire bytes. An inline datum and a
+/// native reference script still come out as their original bytes, as
+/// Haskell's `BinaryData` and `MemoBytes` do.
+pub fn encode_ledger_transaction_output(output: &TransactionOutput) -> Vec<u8> {
+    let compact =
+        output.script_ref.is_none() && !matches!(output.datum, OutputDatum::InlineDatum { .. });
+    if compact {
+        encode_legacy_transaction_output(output)
+    } else {
+        encode_post_alonzo_transaction_output(output)
+    }
+}
+
 /// Encode a legacy (Shelley-era array format) transaction output.
 ///
 /// Wire format: `[address_bytes, value]` or `[address_bytes, value, datum_hash]`

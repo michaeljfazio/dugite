@@ -209,7 +209,10 @@ async fn search_utxos_response_beta(
         .map(|snap| {
             let tx_output = tx_output_to_proto(&snap.output);
             v1beta::query::AnyUtxoData {
-                native_bytes: snap.output.raw_cbor.clone().unwrap_or_default(),
+                // The output as the ledger holds it, re-encoded the way
+                // cardano-node re-encodes a stored output; the same bytes
+                // whether or not the node restarted since it was created.
+                native_bytes: dugite_serialization::encode_ledger_transaction_output(&snap.output),
                 txo_ref: Some(v1beta::query::TxoRef {
                     hash: snap.ref_.transaction_id.as_ref().to_vec(),
                     index: snap.ref_.index,
@@ -294,7 +297,10 @@ async fn read_utxos_response_beta(
         .map(|snap| {
             let tx_output = tx_output_to_proto(&snap.output);
             v1beta::query::AnyUtxoData {
-                native_bytes: snap.output.raw_cbor.clone().unwrap_or_default(),
+                // The output as the ledger holds it, re-encoded the way
+                // cardano-node re-encodes a stored output; the same bytes
+                // whether or not the node restarted since it was created.
+                native_bytes: dugite_serialization::encode_ledger_transaction_output(&snap.output),
                 txo_ref: Some(v1beta::query::TxoRef {
                     hash: snap.ref_.transaction_id.as_ref().to_vec(),
                     index: snap.ref_.index,
