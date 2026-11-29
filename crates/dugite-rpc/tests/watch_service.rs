@@ -367,7 +367,9 @@ fn conway_block(slot: u64, block_no: u64, hash_byte: u8, txs: Vec<Transaction>) 
         raw_cbor: None,
         byron: None,
     };
-    let cbor = dugite_serialization::encode::encode_block(&block, &[]);
+    // A well-sized (448-byte, all-zero) KES signature: the header decoder refuses any other
+    // length, as Haskell's `decodeFixedSized` does. Nothing here verifies it.
+    let cbor = dugite_serialization::encode::encode_block(&block, &[0u8; 448]);
     let decoded =
         dugite_serialization::decode::decode_block(&cbor).expect("fixture block must decode");
     assert_eq!(decoded.transactions.len(), expected_tx_count);
