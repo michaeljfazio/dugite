@@ -1092,14 +1092,34 @@ pub(crate) fn read_native_script_from_cbor(
 }
 
 fn read_native_script(r: &mut Reader<'_>) -> Result<NativeScript, SerializationError> {
+    read_native_script_dialect(r, crate::decode::native_script::Dialect::Legacy)
+}
+
+/// Auxiliary-data native scripts: `Legacy` below Dijkstra (tag 6 is a decode error, as
+/// `TimelockRaw`'s `decRaw n = Invalid n` has it), `Dijkstra` for a Dijkstra block, whose
+/// `DijkstraNativeScriptRaw` accepts tag 6.
+fn read_aux_native_script(
+    r: &mut Reader<'_>,
+    era: Era,
+) -> Result<NativeScript, SerializationError> {
+    use crate::decode::native_script::Dialect;
+    let dialect = if era == Era::Dijkstra {
+        Dialect::Dijkstra
+    } else {
+        Dialect::Legacy
+    };
+    read_native_script_dialect(r, dialect)
+}
+
+fn read_native_script_dialect(
+    r: &mut Reader<'_>,
+    dialect: crate::decode::native_script::Dialect,
+) -> Result<NativeScript, SerializationError> {
     // Iterative and unbounded in depth, like Haskell's `Timelock` decoder
     // (`Allegra/Scripts.hs:235-245`, cardano-ledger f649f9751074d2ab3de033fc3912f29c9862c1f5);
     // see `decode::native_script`. Accepts definite and indefinite outer arrays
     // (`decodeRecordSum` -> `decodeListLenOrIndef`, issue #862).
-    crate::decode::native_script::read_native_script(
-        r,
-        crate::decode::native_script::Dialect::Legacy,
-    )
+    crate::decode::native_script::read_native_script(r, dialect)
 }
 
 /// Read a single Plutus redeemer: `[tag, index, plutus_data, ex_units]`.
@@ -1518,7 +1538,7 @@ pub(crate) fn decode_alonzo_auxiliary_data(
             if matches!(arr_len, Some(2)) {
                 metadata = decode_metadata_map(&mut aux_r)?;
                 aux_r.for_each_array_item(|r| {
-                    native_scripts.push(read_native_script(r)?);
+                    native_scripts.push(read_aux_native_script(r, era)?);
                     Ok(())
                 })?;
             }
@@ -1538,7 +1558,7 @@ pub(crate) fn decode_alonzo_auxiliary_data(
                     }
                     1 => {
                         r.for_each_array_item(|r| {
-                            native_scripts.push(read_native_script(r)?);
+                            native_scripts.push(read_aux_native_script(r, era)?);
                             Ok(())
                         })?;
                     }

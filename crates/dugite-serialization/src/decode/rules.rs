@@ -153,7 +153,7 @@ pub fn transaction_input(bytes: &[u8]) -> Res<TransactionInput> {
 /// The Babbage-and-later output decoder (array or map form), which the ledger reads every
 /// output with.
 pub fn transaction_output(bytes: &[u8]) -> Res<TransactionOutput> {
-    whole(bytes, conway::read_babbage_tx_output)
+    whole(bytes, |r| conway::read_babbage_tx_output(r, Era::Conway))
 }
 
 /// The array (pre-Babbage) form of an output.
@@ -183,7 +183,7 @@ pub fn datum_option(bytes: &[u8]) -> Res<OutputDatum> {
 
 /// `script_ref = #6.24(bytes .cbor script)`.
 pub fn script_ref(bytes: &[u8]) -> Res<ScriptRef> {
-    whole(bytes, conway::read_script_ref)
+    whole(bytes, |r| conway::read_script_ref(r, Era::Conway))
 }
 
 /// A `script` (`[script_type, script]`).  The production decoder reads it inside the

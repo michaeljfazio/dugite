@@ -239,17 +239,20 @@ pub fn evaluate_native_script_with_guards(
 pub(crate) fn witness_native_original_bytes(tx: &Transaction) -> Option<Vec<Vec<u8>>> {
     tx.raw_witness_cbor
         .as_deref()
-        .and_then(dugite_serialization::witness_native_script_original_bytes)
+        .and_then(|raw| dugite_serialization::witness_native_script_original_bytes(raw, tx.era))
 }
 
 /// Original inner bytes of a reference NATIVE script carried in `utxo`, recovered
 /// from the output's raw CBOR. `None` for Plutus refs / legacy outputs / absent raw.
 pub(crate) fn reference_native_original_bytes(
     utxo: &dugite_primitives::transaction::TransactionOutput,
+    era: dugite_primitives::era::Era,
 ) -> Option<Vec<u8>> {
+    // `era` is the SPENDING transaction's era: the output may have been created in an
+    // earlier era, and every earlier era's native-script grammar is a subset of this one's.
     utxo.raw_cbor
         .as_deref()
-        .and_then(dugite_serialization::reference_native_script_original_bytes)
+        .and_then(|raw| dugite_serialization::reference_native_script_original_bytes(raw, era))
 }
 
 pub(crate) fn native_script_hash(ns: &NativeScript, original: Option<&[u8]>) -> Hash28 {
@@ -331,7 +334,7 @@ pub(super) fn collect_available_script_hashes(
     let witness_native_raws = tx
         .raw_witness_cbor
         .as_deref()
-        .and_then(dugite_serialization::witness_native_script_original_bytes);
+        .and_then(|raw| dugite_serialization::witness_native_script_original_bytes(raw, tx.era));
     for (i, script) in tx.witness_set.native_scripts.iter().enumerate() {
         let original = witness_native_raws
             .as_ref()
@@ -376,10 +379,9 @@ pub(super) fn collect_available_script_hashes(
                 // For a reference NATIVE script, hash over its original inner bytes
                 // recovered from the output's raw CBOR (#862); Plutus refs already
                 // carry their raw bytes so `native_original` is ignored for them.
-                let native_original = utxo
-                    .raw_cbor
-                    .as_deref()
-                    .and_then(dugite_serialization::reference_native_script_original_bytes);
+                let native_original = utxo.raw_cbor.as_deref().and_then(|raw| {
+                    dugite_serialization::reference_native_script_original_bytes(raw, tx.era)
+                });
                 hashes.insert(compute_script_ref_hash(
                     script_ref,
                     native_original.as_deref(),
@@ -1138,7 +1140,7 @@ pub(super) fn check_extraneous_script_witnesses(
     for input in body.inputs.iter().chain(body.reference_inputs.iter()) {
         if let Some(utxo) = utxo_set.lookup(input) {
             if let Some(script_ref) = &utxo.script_ref {
-                let native_original = reference_native_original_bytes(&utxo);
+                let native_original = reference_native_original_bytes(&utxo, tx.era);
                 ref_script_hashes.insert(compute_script_ref_hash(
                     script_ref,
                     native_original.as_deref(),

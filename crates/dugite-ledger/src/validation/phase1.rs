@@ -1379,7 +1379,8 @@ pub(super) fn run_phase1_rules(
         for inp in body.inputs.iter().chain(body.reference_inputs.iter()) {
             if let Some(utxo) = utxo_set.lookup(inp) {
                 if let Some(script_ref) = &utxo.script_ref {
-                    let native_original = super::scripts::reference_native_original_bytes(&utxo);
+                    let native_original =
+                        super::scripts::reference_native_original_bytes(&utxo, tx.era);
                     let hash = super::scripts::compute_script_ref_hash(
                         script_ref,
                         native_original.as_deref(),

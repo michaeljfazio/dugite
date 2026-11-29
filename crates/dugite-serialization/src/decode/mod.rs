@@ -81,7 +81,7 @@ pub use era_shelley::pre_conway_ppu_from_cbor;
 /// Decode a native (timelock) script from its bare CBOR array encoding.
 /// Re-exported so the Mithril / Haskell-import UTxO loader can reconstruct a
 /// typed `ScriptRef::NativeScript` from a MemPack reference-script blob.
-pub use era_conway::decode_native_script_cbor;
+pub use era_conway::{decode_native_script_cbor, decode_native_script_cbor_for_era};
 
 /// Extract the original wire bytes of native scripts (witness-set key 1, and a
 /// reference script in an output) so the ledger can hash them over their ORIGINAL
@@ -341,6 +341,32 @@ pub fn decode_transaction(era_id: u16, tx_cbor: &[u8]) -> Result<Transaction, Se
     }
 }
 
+/// Decode a transaction of a KNOWN era from raw CBOR that may be either wire shape.
+///
+/// A block-decoded transaction's `raw_cbor` is the Conway-shaped `array(4)`
+/// (`[body, witness_set, is_valid, aux]`) in every Conway-family era, Dijkstra included,
+/// while a standalone Dijkstra mempool tx is `array(3)` (CIP-0167). Phase-2 re-decodes the
+/// block-shaped bytes, so it needs the tx's real era: decoding Dijkstra bytes as Conway
+/// would refuse a native script that only Dijkstra's decoder accepts (tag 6).
+///
+/// `Era::Conway` and `Era::Dijkstra` accept `array(3)` and `array(4)`; every earlier era
+/// goes through [`decode_transaction`].
+pub fn decode_transaction_for_era(
+    era: dugite_primitives::era::Era,
+    tx_cbor: &[u8],
+) -> Result<Transaction, SerializationError> {
+    use dugite_primitives::era::Era;
+    match era {
+        Era::Conway | Era::Dijkstra => era_conway::decode_conway_tx_standalone(tx_cbor, era),
+        Era::Byron => decode_transaction(0, tx_cbor),
+        Era::Shelley => decode_transaction(1, tx_cbor),
+        Era::Allegra => decode_transaction(2, tx_cbor),
+        Era::Mary => decode_transaction(3, tx_cbor),
+        Era::Alonzo => decode_transaction(4, tx_cbor),
+        Era::Babbage => decode_transaction(5, tx_cbor),
+    }
+}
+
 /// Decode a single `transaction_output` CBOR value for a specific era.
 ///
 /// `era_id` follows the same Cardano HFC convention as [`decode_transaction`].
@@ -366,7 +392,8 @@ pub fn decode_transaction_output(
         3 => era_alonzo::decode_alonzo_tx_output_standalone(cbor, Era::Mary),
         4 => era_alonzo::decode_alonzo_tx_output_standalone(cbor, Era::Alonzo),
         5 => era_babbage::decode_babbage_tx_output_standalone(cbor),
-        6 | 7 => era_conway::decode_conway_tx_output_standalone(cbor),
+        6 => era_conway::decode_conway_tx_output_standalone(cbor, Era::Conway),
+        7 => era_conway::decode_conway_tx_output_standalone(cbor, Era::Dijkstra),
         n => Err(SerializationError::CborDecode(format!(
             "decode_transaction_output: unsupported era id: {n}"
         ))),

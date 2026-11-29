@@ -567,7 +567,7 @@ pub(crate) fn decode_conway_tx_body(
             }
             1 => {
                 // outputs: [* transaction_output]
-                outputs = r.read_array(|r| read_babbage_tx_output_with_raw(r))?;
+                outputs = r.read_array(|r| read_babbage_tx_output_with_raw(r, era))?;
             }
             2 => {
                 fee = read_lovelace(r)?;
@@ -647,7 +647,7 @@ pub(crate) fn decode_conway_tx_body(
             }
             16 => {
                 // collateral_return: transaction_output
-                collateral_return = Some(read_babbage_tx_output_with_raw(r)?);
+                collateral_return = Some(read_babbage_tx_output_with_raw(r, era)?);
             }
             17 => {
                 // total_collateral
@@ -893,7 +893,8 @@ pub(crate) fn decode_sub_tx_body(
             }
             1 => {
                 // outputs
-                sub.outputs = r.read_array(|r| read_babbage_tx_output_with_raw(r))?;
+                sub.outputs =
+                    r.read_array(|r| read_babbage_tx_output_with_raw(r, Era::Dijkstra))?;
             }
             3 => {
                 sub.ttl = Some(SlotNo(r.read_uint()?));
@@ -1110,8 +1111,9 @@ pub(crate) fn read_tx_input(r: &mut Reader<'_>) -> Result<TransactionInput, Seri
 /// inline datums, indefinite-length arrays, and collateral returns.
 fn read_babbage_tx_output_with_raw(
     r: &mut Reader<'_>,
+    era: Era,
 ) -> Result<TransactionOutput, SerializationError> {
-    let raw = KeepRaw::parse_with(r, read_babbage_tx_output)?;
+    let raw = KeepRaw::parse_with(r, |r| read_babbage_tx_output(r, era))?;
     let mut output = raw.value;
     output.raw_cbor = Some(raw.raw.to_vec());
     Ok(output)
@@ -1125,6 +1127,7 @@ fn read_babbage_tx_output_with_raw(
 /// 2. **Post-Alonzo map**: `{ 0: address, 1: value, ? 2: datum_option, ? 3: script_ref }`
 pub(crate) fn read_babbage_tx_output(
     r: &mut Reader<'_>,
+    era: Era,
 ) -> Result<TransactionOutput, SerializationError> {
     // Haskell `decodeBabbageTxOut` (cardano-ledger `Babbage/TxOut.hs`):
     //
@@ -1146,7 +1149,7 @@ pub(crate) fn read_babbage_tx_output(
         }
         Type::Map | Type::MapIndef if r.peek_byte() != Some(0xbb) => {
             // Post-Alonzo map form
-            read_map_tx_output(r)
+            read_map_tx_output(r, era)
         }
         other => Err(SerializationError::CborDecode(format!(
             "tx_output: expected array or map, got {other}"
@@ -1198,6 +1201,7 @@ pub(crate) fn read_legacy_tx_output(
 /// needed since the key set is identical across Babbage/Conway/Dijkstra).
 pub(crate) fn read_map_tx_output(
     r: &mut Reader<'_>,
+    era: Era,
 ) -> Result<TransactionOutput, SerializationError> {
     let mut address_bytes: Option<Vec<u8>> = None;
     let mut value: Option<Value> = None;
@@ -1216,7 +1220,7 @@ pub(crate) fn read_map_tx_output(
                 datum = read_datum_option(r)?;
             }
             3 => {
-                script_ref = Some(read_script_ref(r)?);
+                script_ref = Some(read_script_ref(r, era)?);
             }
             _ => {
                 return Err(SerializationError::CborDecode(format!(
@@ -1433,6 +1437,7 @@ pub(crate) fn read_datum_option(r: &mut Reader<'_>) -> Result<OutputDatum, Seria
 /// This mirrors the Babbage `read_script_ref` shape (see `era_babbage.rs`).
 pub(crate) fn read_script_ref(
     r: &mut Reader<'_>,
+    era: Era,
 ) -> Result<dugite_primitives::transaction::ScriptRef, SerializationError> {
     use dugite_primitives::transaction::ScriptRef;
     // script_ref = #6.24(bytes .cbor script)
@@ -1445,7 +1450,7 @@ pub(crate) fn read_script_ref(
     let out = match script_type {
         0 => {
             // Native script — value is an array, read in place.
-            let ns = read_native_script(&mut sr)?;
+            let ns = read_native_script(&mut sr, era)?;
             ScriptRef::NativeScript(ns)
         }
         1 => ScriptRef::PlutusV1(sr.read_bytes_owned()?),
@@ -1470,9 +1475,12 @@ pub(crate) fn read_script_ref(
 /// set/array, in order. Reuses [`read_set`](Reader::read_set) (which transparently
 /// handles the pre-Conway plain array and the Conway tag-258 set form) with a
 /// [`KeepRaw`] element wrapper so each element's exact original bytes are captured.
-fn read_native_script_spans(r: &mut Reader<'_>) -> Result<Vec<Vec<u8>>, SerializationError> {
+fn read_native_script_spans(
+    r: &mut Reader<'_>,
+    era: Era,
+) -> Result<Vec<Vec<u8>>, SerializationError> {
     r.read_set(|r| {
-        let kr = KeepRaw::parse_with(r, read_native_script)?;
+        let kr = KeepRaw::parse_with(r, |r| read_native_script(r, era))?;
         Ok(kr.raw.to_vec())
     })
 }
@@ -1490,14 +1498,17 @@ fn read_native_script_spans(r: &mut Reader<'_>) -> Result<Vec<Vec<u8>>, Serializ
 ///
 /// Returns `None` if the witness set CBOR is unavailable/malformed or carries no
 /// `native_scripts` key.
-pub fn witness_native_script_original_bytes(witness_set_cbor: &[u8]) -> Option<Vec<Vec<u8>>> {
+pub fn witness_native_script_original_bytes(
+    witness_set_cbor: &[u8],
+    era: Era,
+) -> Option<Vec<Vec<u8>>> {
     let mut r = Reader::new(witness_set_cbor);
     let len = r.read_map_header().ok()?;
     let mut spans: Option<Vec<Vec<u8>>> = None;
     let mut read_one_entry = |r: &mut Reader<'_>| -> Result<(), SerializationError> {
         let key = r.read_uint()?;
         if key == 1 {
-            spans = Some(read_native_script_spans(r)?);
+            spans = Some(read_native_script_spans(r, era)?);
         } else {
             r.skip()?;
         }
@@ -1528,7 +1539,7 @@ pub fn witness_native_script_original_bytes(witness_set_cbor: &[u8]) -> Option<V
 /// `0` type tag), same as the witness-set path. Returns `None` for legacy-array
 /// outputs, non-native reference scripts, missing script_ref, or malformed CBOR — in
 /// which case the ledger falls back to a re-encode. See issue #862.
-pub fn reference_native_script_original_bytes(output_cbor: &[u8]) -> Option<Vec<u8>> {
+pub fn reference_native_script_original_bytes(output_cbor: &[u8], era: Era) -> Option<Vec<u8>> {
     let mut r = Reader::new(output_cbor);
     // Only post-Alonzo map-form outputs carry a script_ref; a legacy array output
     // fails read_map_header and yields None.
@@ -1543,7 +1554,7 @@ pub fn reference_native_script_original_bytes(output_cbor: &[u8]) -> Option<Vec<
             // Indefinite `[type, script]` arrays are valid (`decodeRecordSum`), and the
             // native script's hash is over its ORIGINAL bytes, so accept both forms.
             if sr.read_record_header("script_ref", 2).is_ok() && sr.read_uint()? == 0 {
-                let kr = KeepRaw::parse_with(&mut sr, read_native_script)?;
+                let kr = KeepRaw::parse_with(&mut sr, |r| read_native_script(r, era))?;
                 found = Some(kr.raw.to_vec());
             }
         } else {
@@ -2556,7 +2567,7 @@ pub(crate) fn decode_conway_witness_set(
                 // enforcement at `natVersion @12` (`noDuplicateNativeScriptsDecoder`);
                 // at PV9-11 it uses `decodeNonEmptyList` + `Map.fromList`, which
                 // silently dedups and ACCEPTS a duplicate. Use lenient `read_set`.
-                native_scripts = r.read_set(|r| read_native_script(r))?;
+                native_scripts = r.read_set(|r| read_native_script(r, era))?;
             }
             2 => {
                 // bootstrap_witnesses: nonempty_set<bootstrap_witness> — tag(258) in Conway.
@@ -2777,9 +2788,22 @@ pub(crate) fn read_redeemer_tag(r: &mut Reader<'_>) -> Result<RedeemerTag, Seria
 /// Haskell-import UTxO loader can reconstruct a typed `ScriptRef::NativeScript`
 /// from a MemPack reference-script blob and hash it via the ledger's
 /// `compute_script_ref_hash`.
+///
+/// Decodes as Conway: an imported ledger state is a Conway-era state, and Conway's
+/// `Timelock` has no tag 6 (use [`decode_native_script_cbor_for_era`] to decode a
+/// Dijkstra script).
 pub fn decode_native_script_cbor(cbor: &[u8]) -> Result<NativeScript, SerializationError> {
+    decode_native_script_cbor_for_era(cbor, Era::Conway)
+}
+
+/// [`decode_native_script_cbor`] under the native-script grammar of `era`. Tag 6
+/// (`RequireGuard`) decodes only for `Era::Dijkstra`.
+pub fn decode_native_script_cbor_for_era(
+    cbor: &[u8],
+    era: Era,
+) -> Result<NativeScript, SerializationError> {
     let mut r = Reader::new(cbor);
-    read_native_script(&mut r)
+    read_native_script(&mut r, era)
 }
 
 /// Decode an inline-datum `PlutusData` from its bare CBOR encoding.
@@ -2801,7 +2825,10 @@ pub fn decode_plutus_data_cbor(cbor: &[u8]) -> Result<PlutusData, SerializationE
     read_plutus_data(&mut r)
 }
 
-pub(crate) fn read_native_script(r: &mut Reader<'_>) -> Result<NativeScript, SerializationError> {
+pub(crate) fn read_native_script(
+    r: &mut Reader<'_>,
+    era: Era,
+) -> Result<NativeScript, SerializationError> {
     // OUTER ARRAY: accept BOTH definite- AND indefinite-length encodings.
     //
     // cardano-ledger's Timelock decoder reads this outer "sum" array via
@@ -2846,10 +2873,10 @@ pub(crate) fn read_native_script(r: &mut Reader<'_>) -> Result<NativeScript, Ser
     // stack of `decode::tree::read_tree`, see `decode::native_script`. A definite outer
     // array must declare exactly the constructor's element count (`matchSize`); an
     // indefinite one is closed by a break (`decodeBreakOr`); tag 6 is Dijkstra's
-    // `RequireGuard`.
+    // `RequireGuard` and a decode error in every earlier era (`decRaw n = Invalid n`).
     crate::decode::native_script::read_native_script(
         r,
-        crate::decode::native_script::Dialect::Conway,
+        crate::decode::native_script::Dialect::for_era(era),
     )
 }
 
@@ -3175,9 +3202,10 @@ pub(crate) fn decode_dijkstra_tx_standalone(
 /// resolved-UTxO CBOR pairs the ledger passes in.
 pub(crate) fn decode_conway_tx_output_standalone(
     cbor: &[u8],
+    era: Era,
 ) -> Result<TransactionOutput, SerializationError> {
     let mut r = Reader::new(cbor);
-    let raw = KeepRaw::parse_with(&mut r, read_babbage_tx_output)?;
+    let raw = KeepRaw::parse_with(&mut r, |r| read_babbage_tx_output(r, era))?;
     let mut output = raw.value;
     output.raw_cbor = Some(raw.raw.to_vec());
     Ok(output)
@@ -3205,7 +3233,8 @@ mod tests {
         let mut ws = vec![0xa1, 0x01, 0x81];
         ws.extend_from_slice(&ns);
 
-        let spans = witness_native_script_original_bytes(&ws).expect("extract native spans");
+        let spans =
+            witness_native_script_original_bytes(&ws, Era::Conway).expect("extract native spans");
         assert_eq!(spans.len(), 1);
         assert_eq!(
             spans[0], ns,
@@ -3213,7 +3242,7 @@ mod tests {
         );
 
         // The decoded script re-encodes to a DIFFERENT (canonical, definite) form.
-        let decoded = read_native_script(&mut Reader::new(&ns)).unwrap();
+        let decoded = read_native_script(&mut Reader::new(&ns), Era::Conway).unwrap();
         let reencoded = crate::encode::encode_native_script(&decoded);
         assert_ne!(
             reencoded, ns,
@@ -3245,8 +3274,8 @@ mod tests {
         out.push(0x03);
         out.extend_from_slice(&sref);
 
-        let recovered =
-            reference_native_script_original_bytes(&out).expect("recover inner native bytes");
+        let recovered = reference_native_script_original_bytes(&out, Era::Conway)
+            .expect("recover inner native bytes");
         assert_eq!(
             recovered, ns,
             "must recover the exact inner native-script bytes"
@@ -3768,7 +3797,7 @@ mod tests {
         data.extend(cbor_uint(7));
 
         let mut r = Reader::new(&data);
-        let result = read_map_tx_output(&mut r);
+        let result = read_map_tx_output(&mut r, Era::Conway);
         assert!(
             matches!(result, Err(SerializationError::CborDecode(_))),
             "duplicate map-TxOut field key must be rejected, got {result:?}"
@@ -3790,7 +3819,7 @@ mod tests {
         data.extend(cbor_uint(5));
 
         let mut r = Reader::new(&data);
-        let out = read_map_tx_output(&mut r).expect("unique map-TxOut keys decode");
+        let out = read_map_tx_output(&mut r, Era::Conway).expect("unique map-TxOut keys decode");
         assert_eq!(out.value.coin.0, 5);
     }
 
@@ -3812,7 +3841,7 @@ mod tests {
         data.extend(cbor_uint(0));
 
         let mut r = Reader::new(&data);
-        let result = read_map_tx_output(&mut r);
+        let result = read_map_tx_output(&mut r, Era::Conway);
         assert!(
             matches!(result, Err(SerializationError::CborDecode(_))),
             "unknown map-TxOut key 4 must be rejected, got {result:?}"
@@ -6022,7 +6051,7 @@ mod tests {
         let outer = embed_cbor_tag24(&inner);
 
         let mut r = Reader::new(&outer);
-        let parsed = read_script_ref(&mut r)
+        let parsed = read_script_ref(&mut r, Era::Conway)
             .expect("native script_ref must decode (regression: preprod 4734057)");
         match parsed {
             ScriptRef::NativeScript(_) => {}
@@ -6039,7 +6068,8 @@ mod tests {
         let outer = embed_cbor_tag24(&inner);
 
         let mut r = Reader::new(&outer);
-        let parsed = read_script_ref(&mut r).expect("plutus v1 script_ref must decode");
+        let parsed =
+            read_script_ref(&mut r, Era::Conway).expect("plutus v1 script_ref must decode");
         match parsed {
             ScriptRef::PlutusV1(bytes) => assert_eq!(bytes, script),
             other => panic!("expected PlutusV1, got {other:?}"),
@@ -6055,7 +6085,8 @@ mod tests {
         let outer = embed_cbor_tag24(&inner);
 
         let mut r = Reader::new(&outer);
-        let parsed = read_script_ref(&mut r).expect("plutus v2 script_ref must decode");
+        let parsed =
+            read_script_ref(&mut r, Era::Conway).expect("plutus v2 script_ref must decode");
         match parsed {
             ScriptRef::PlutusV2(bytes) => assert_eq!(bytes, script),
             other => panic!("expected PlutusV2, got {other:?}"),
@@ -6071,7 +6102,8 @@ mod tests {
         let outer = embed_cbor_tag24(&inner);
 
         let mut r = Reader::new(&outer);
-        let parsed = read_script_ref(&mut r).expect("plutus v3 script_ref must decode");
+        let parsed =
+            read_script_ref(&mut r, Era::Conway).expect("plutus v3 script_ref must decode");
         match parsed {
             ScriptRef::PlutusV3(bytes) => assert_eq!(bytes, script),
             other => panic!("expected PlutusV3, got {other:?}"),
@@ -6087,7 +6119,7 @@ mod tests {
         let outer = embed_cbor_tag24(&inner);
 
         let mut r = Reader::new(&outer);
-        let err = read_script_ref(&mut r).expect_err("unknown type must error");
+        let err = read_script_ref(&mut r, Era::Conway).expect_err("unknown type must error");
         let msg = format!("{err}");
         assert!(
             msg.contains("unknown script type"),
@@ -6210,7 +6242,7 @@ mod tests {
         let outer = embed_cbor_tag24(&inner);
 
         let mut r = Reader::new(&outer);
-        let parsed = read_script_ref(&mut r)
+        let parsed = read_script_ref(&mut r, Era::Conway)
             .expect("indefinite native script_ref must decode (F2 import path)");
         match parsed {
             ScriptRef::NativeScript(NativeScript::InvalidHereafter(SlotNo(s))) => {
@@ -6605,6 +6637,82 @@ mod tests {
             "raw_cbor.len()={} expected={}",
             raw.len(),
             expected_len
+        );
+    }
+
+    // -- Native-script tag 6 (`RequireGuard`) is Dijkstra-only ---------------------
+    //
+    // cardano-ledger f649f9751074d2ab3de033fc3912f29c9862c1f5: Conway's `Timelock` ends
+    // `decRaw n = Invalid n` (`Allegra/Scripts.hs:245`); only `DijkstraNativeScriptRaw`
+    // decodes `6` (`Dijkstra/Scripts.hs:291`).
+
+    /// `any[[6, [0, h]], [5, 2000]]`
+    fn tag6_script() -> Vec<u8> {
+        let mut v = vec![0x82, 0x02, 0x82, 0x82, 0x06, 0x82, 0x00, 0x58, 0x1c];
+        v.extend_from_slice(&[0x33; 28]);
+        v.extend_from_slice(&[0x82, 0x05, 0x19, 0x07, 0xd0]);
+        v
+    }
+
+    #[test]
+    fn native_script_tag6_decodes_only_under_dijkstra() {
+        let s = tag6_script();
+        for era in [
+            Era::Shelley,
+            Era::Allegra,
+            Era::Mary,
+            Era::Alonzo,
+            Era::Babbage,
+            Era::Conway,
+        ] {
+            let err = decode_native_script_cbor_for_era(&s, era)
+                .expect_err("tag 6 must not decode before Dijkstra");
+            assert!(
+                err.to_string().contains("not a valid key: 6"),
+                "{era:?}: {err}"
+            );
+        }
+        assert!(
+            decode_native_script_cbor(&s).is_err(),
+            "the default is Conway"
+        );
+        let ns = decode_native_script_cbor_for_era(&s, Era::Dijkstra).expect("Dijkstra accepts");
+        match &ns {
+            NativeScript::ScriptAny(c) => {
+                assert!(matches!(c[0], NativeScript::RequireGuard(_)));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // The length rules are the Conway ones in Dijkstra too: a `[6, cred]` with a
+        // trailing element is a `matchSize` failure.
+        let mut long = vec![0x83, 0x06, 0x82, 0x00, 0x58, 0x1c];
+        long.extend_from_slice(&[0x33; 28]);
+        long.push(0x00);
+        assert!(decode_native_script_cbor_for_era(&long, Era::Dijkstra).is_err());
+    }
+
+    /// The original-bytes extractors read under the era's grammar: a Conway witness set or
+    /// output carrying tag 6 yields no spans (such a script can never have decoded), a
+    /// Dijkstra one yields the original bytes.
+    #[test]
+    fn original_bytes_extractors_follow_the_era() {
+        let s = tag6_script();
+        let mut ws = vec![0xa1, 0x01, 0x81];
+        ws.extend_from_slice(&s);
+        assert!(witness_native_script_original_bytes(&ws, Era::Conway).is_none());
+        assert_eq!(
+            witness_native_script_original_bytes(&ws, Era::Dijkstra),
+            Some(vec![s.clone()])
+        );
+
+        let mut inner = vec![0x82, 0x00];
+        inner.extend_from_slice(&s);
+        let mut out = vec![0xa1, 0x03, 0xd8, 0x18, 0x58, inner.len() as u8];
+        out.extend_from_slice(&inner);
+        assert!(reference_native_script_original_bytes(&out, Era::Conway).is_none());
+        assert_eq!(
+            reference_native_script_original_bytes(&out, Era::Dijkstra),
+            Some(s)
         );
     }
 }
