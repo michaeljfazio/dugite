@@ -4356,6 +4356,22 @@ mod tests {
         assert!(tokens.is_empty());
     }
 
+    /// Two outputs holding the same asset: auto-balance's change must carry the sum of
+    /// both quantities, not the last one seen.
+    #[test]
+    fn test_sum_utxo_value_tokens_aggregated_across_utxos() {
+        let (total, tokens) = sum_utxo_value(&reply_fixture("same_txid")).unwrap();
+        assert_eq!(total, 1_000_000 + 2_000_000);
+        let policy = [0x10u8; 28].to_vec();
+        assert_eq!(tokens.len(), 2);
+        assert_eq!(
+            tokens.get(&(policy.clone(), b"asset00".to_vec())).copied(),
+            Some(250 + 100),
+            "the same asset in two outputs is summed"
+        );
+        assert_eq!(tokens.get(&(policy, b"asset01".to_vec())).copied(), Some(5));
+    }
+
     #[test]
     fn test_sum_utxo_value_empty_reply() {
         let (total, tokens) = sum_utxo_value(&reply_fixture("empty")).unwrap();

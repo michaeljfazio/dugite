@@ -5144,6 +5144,23 @@ mod tests {
         }
     }
 
+    /// Either side of `encodeMap`'s 23-entry threshold, and two outputs of one
+    /// transaction in `TxIx` order.
+    #[test]
+    fn test_format_utxo_result_reads_both_sides_of_the_map_threshold() {
+        for (name, n) in [("utxos_23", 23usize), ("utxos_24", 24)] {
+            let text = format_utxo_result(&reply_fixture(name)).unwrap();
+            assert_eq!(text.lines().skip(2).count(), n, "{name}");
+        }
+        let text = format_utxo_result(&reply_fixture("same_txid")).unwrap();
+        let ixs: Vec<&str> = text
+            .lines()
+            .skip(2)
+            .map(|l| l.split_whitespace().nth(1).unwrap())
+            .collect();
+        assert_eq!(ixs, vec!["2", "7"]);
+    }
+
     #[test]
     fn test_format_utxo_result_empty_reply_prints_only_the_header() {
         let text = format_utxo_result(&reply_fixture("empty")).unwrap();
