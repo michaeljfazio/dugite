@@ -319,6 +319,12 @@ impl LsmTree {
         snapshot::delete_snapshot(&snapshots_dir, name)
     }
 
+    /// Rename snapshot `from` to `to`, replacing any snapshot named `to`.
+    pub fn rename_snapshot(&self, from: &str, to: &str) -> Result<()> {
+        let snapshots_dir = snapshot::snapshot_dir(&self.db_path);
+        snapshot::rename_snapshot(&snapshots_dir, from, to)
+    }
+
     /// Restore this already-open tree to the state recorded in a named snapshot.
     ///
     /// Unlike `open_snapshot`, this operates on the existing open instance and
@@ -756,6 +762,150 @@ mod tests {
         tree.restore_from_snapshot("ledger").unwrap();
         assert_eq!(tree.get(&a).unwrap().unwrap().as_ref(), &[10]);
         assert!(tree.get(&b).unwrap().is_none());
+    }
+
+    /// Copy a directory tree, to take a crash image of the store.
+    fn copy_dir(src: &std::path::Path, dst: &std::path::Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for e in std::fs::read_dir(src).unwrap() {
+            let e = e.unwrap();
+            let to = dst.join(e.file_name());
+            if e.file_type().unwrap().is_dir() {
+                copy_dir(&e.path(), &to);
+            } else {
+                std::fs::copy(e.path(), &to).unwrap();
+            }
+        }
+    }
+
+    /// A restore that dies after any of its steps must still complete on the
+    /// next open and restore, and leave a tree that takes new writes.
+    #[test]
+    fn test_restore_survives_a_crash_at_each_step() {
+        let config = || LsmConfig {
+            memtable_size: 1024 * 1024,
+            wal_enabled: true,
+            ..LsmConfig::default()
+        };
+        let (a, b, c) = (Key::from([1u8]), Key::from([2u8]), Key::from([3u8]));
+        let base = tempfile::tempdir().unwrap();
+        let db = base.path().join("db");
+        {
+            let mut tree = LsmTree::open(&db, config()).unwrap();
+            tree.insert(&a, &Value::from([10u8])).unwrap();
+            tree.save_snapshot("ledger", "utxo tip=7").unwrap();
+            tree.insert(&c, &Value::from([30u8])).unwrap();
+            tree.flush().unwrap();
+            tree.insert(&b, &Value::from([20u8])).unwrap();
+            tree.delete(&a).unwrap();
+        }
+        let state = |t: &LsmTree| {
+            (
+                t.get(&a).unwrap().map(|v| v.as_ref().to_vec()),
+                t.get(&b).unwrap().map(|v| v.as_ref().to_vec()),
+                t.get(&c).unwrap().map(|v| v.as_ref().to_vec()),
+            )
+        };
+        let snap = (Some(vec![10u8]), None, None);
+        let finish = |dir: &std::path::Path, label: &str| {
+            let mut t = LsmTree::open(dir, config()).unwrap();
+            t.restore_from_snapshot("ledger").unwrap();
+            assert_eq!(state(&t), snap, "{label}: restore completes");
+            drop(t);
+            let mut t = LsmTree::open(dir, config()).unwrap();
+            assert_eq!(state(&t), snap, "{label}: durable");
+            // New writes after the completed restore must not collide.
+            t.insert(&b, &Value::from([21u8])).unwrap();
+            t.flush().unwrap();
+            drop(t);
+            let t = LsmTree::open(dir, config()).unwrap();
+            assert_eq!(
+                state(&t),
+                (Some(vec![10u8]), Some(vec![21u8]), None),
+                "{label}: writable"
+            );
+        };
+
+        // Crash 1: snapshot runs linked into active/, WAL and manifest untouched.
+        let d1 = base.path().join("d1");
+        copy_dir(&db, &d1);
+        snapshot::link_snapshot_runs_replacing(
+            &snapshot::snapshot_dir(&d1),
+            &d1.join("active"),
+            "ledger",
+        )
+        .unwrap();
+        finish(&d1, "crash after link");
+
+        // Crash 2: WAL cleared, manifest still the old one.
+        let d2 = base.path().join("d2");
+        copy_dir(&db, &d2);
+        snapshot::link_snapshot_runs_replacing(
+            &snapshot::snapshot_dir(&d2),
+            &d2.join("active"),
+            "ledger",
+        )
+        .unwrap();
+        for e in std::fs::read_dir(d2.join("wal")).unwrap() {
+            std::fs::remove_file(e.unwrap().path()).unwrap();
+        }
+        finish(&d2, "crash after wal clear");
+
+        // Crash 3: manifest saved, old-only run files not yet deleted.
+        let d3 = base.path().join("d3");
+        copy_dir(&db, &d3);
+        let keep = base.path().join("old-active");
+        copy_dir(&d3.join("active"), &keep);
+        {
+            let mut t = LsmTree::open(&d3, config()).unwrap();
+            t.restore_from_snapshot("ledger").unwrap();
+        }
+        for e in std::fs::read_dir(&keep).unwrap() {
+            let e = e.unwrap();
+            let to = d3.join("active").join(e.file_name());
+            if !to.exists() {
+                std::fs::copy(e.path(), &to).unwrap();
+            }
+        }
+        finish(&d3, "crash before old-run deletion");
+    }
+
+    /// A renamed snapshot keeps its label and runs, and still restores after
+    /// the tree has moved on.
+    #[test]
+    fn test_rename_snapshot_keeps_it_restorable() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = || LsmConfig {
+            memtable_size: 1024 * 1024,
+            wal_enabled: true,
+            ..LsmConfig::default()
+        };
+        let (a, b) = (Key::from([1u8]), Key::from([2u8]));
+        let mut tree = LsmTree::open(dir.path(), config()).unwrap();
+        tree.insert(&a, &Value::from([10u8])).unwrap();
+        tree.save_snapshot("ledger", "utxo tip=1").unwrap();
+        tree.rename_snapshot("ledger", "ledger-prev").unwrap();
+        assert!(
+            tree.snapshot_label("ledger").is_err(),
+            "the old name is gone"
+        );
+        tree.insert(&b, &Value::from([20u8])).unwrap();
+        tree.delete(&a).unwrap();
+        tree.save_snapshot("ledger", "utxo tip=2").unwrap();
+        // Renaming onto an existing name replaces it.
+        tree.save_snapshot("other", "utxo tip=9").unwrap();
+        tree.rename_snapshot("other", "ledger").unwrap();
+        assert!(tree.snapshot_label("other").is_err());
+        assert_eq!(tree.snapshot_label("ledger").unwrap(), "utxo tip=9");
+        assert_eq!(tree.snapshot_label("ledger-prev").unwrap(), "utxo tip=1");
+        tree.flush().unwrap();
+        tree.restore_from_snapshot("ledger-prev").unwrap();
+        assert_eq!(tree.get(&a).unwrap().unwrap().as_ref(), &[10]);
+        assert!(tree.get(&b).unwrap().is_none());
+        tree.restore_from_snapshot("ledger").unwrap();
+        assert!(tree.get(&a).unwrap().is_none());
+        assert_eq!(tree.get(&b).unwrap().unwrap().as_ref(), &[20]);
+        assert!(tree.rename_snapshot("missing", "x").is_err());
     }
 
     /// A flush with the WAL disabled must still drop the segments written

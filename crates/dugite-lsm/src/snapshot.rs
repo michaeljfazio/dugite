@@ -127,6 +127,25 @@ pub fn delete_snapshot(snapshots_dir: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Rename snapshot `from` to `to`, replacing any snapshot already named `to`.
+///
+/// A snapshot is a directory of hard links plus its metadata, so a rename of
+/// the directory moves it whole. A crash between the delete and the rename
+/// leaves `to` missing and `from` intact; neither is ever half-written by
+/// this call.
+pub fn rename_snapshot(snapshots_dir: &Path, from: &str, to: &str) -> Result<()> {
+    let src = snapshots_dir.join(from);
+    if !src.exists() {
+        return Err(Error::SnapshotNotFound(from.to_string()));
+    }
+    delete_snapshot(snapshots_dir, to)?;
+    fs::rename(&src, snapshots_dir.join(to))?;
+    if let Ok(dir) = fs::File::open(snapshots_dir) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
 /// Open a snapshot by copying its run files to the active directory.
 ///
 /// Returns the snapshot metadata for level reconstruction.
