@@ -5843,6 +5843,59 @@ mod tests {
         }
     }
 
+    /// Through `validate_transaction` for a BYRON input whose address root is
+    /// rebuilt from a 31-byte chain code: the witness covers the input and its
+    /// signature verifies, so it is accepted before PV12 and rejected at PV12.
+    #[test]
+    fn test_byron_input_with_non_32_byte_chain_code_witness_is_accepted_before_pv12() {
+        use sha3::Digest as _;
+        let sk = dugite_crypto::keys::PaymentSigningKey::generate();
+        let vkey = sk.verification_key().to_bytes().to_vec();
+        let chain_code = vec![0x22u8; 31];
+        let attrs = vec![0xa0u8];
+        let mut preimage = vec![0x83, 0x00, 0x82, 0x00, 0x58, 0x40];
+        preimage.extend(&vkey);
+        preimage.extend(&chain_code);
+        preimage.extend(&attrs);
+        let root = dugite_primitives::hash::blake2b_224(&sha3::Sha3_256::digest(&preimage)[..]);
+
+        let (utxo_set, mut tx, _) = make_byron_utxo_tx_with_root(root.as_bytes());
+        tx.witness_set.bootstrap_witnesses = vec![BootstrapWitness {
+            vkey,
+            signature: sk.sign(tx.hash.as_bytes()),
+            chain_code,
+            attributes: attrs,
+        }];
+        let witness_errors = |pv: u64| -> Vec<ValidationError> {
+            let mut params = ProtocolParameters::mainnet_defaults();
+            params.protocol_version_major = pv;
+            validate_transaction(&tx, &utxo_set, &params, 100, 300, None)
+                .err()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|e| {
+                    matches!(
+                        e,
+                        ValidationError::InvalidWitnessSignature(_)
+                            | ValidationError::MissingInputWitness(_)
+                    )
+                })
+                .collect()
+        };
+        for pv in [8, 9, 10, 11] {
+            let errors = witness_errors(pv);
+            assert!(errors.is_empty(), "PV{pv}: got {errors:?}");
+        }
+        let errors = witness_errors(12);
+        assert!(
+            errors.iter().any(|e| matches!(
+                e,
+                ValidationError::InvalidWitnessSignature(m) if m.contains("malformed chain_code")
+            )),
+            "PV12: got {errors:?}"
+        );
+    }
+
     /// The witness key hash for an odd-length chain code uses Haskell's
     /// CONSTANT prefix `83 00 82 00 58 40`, followed by the raw bytes, so it is
     /// a function of `prefix || vkey || chain_code || attributes` and not of a

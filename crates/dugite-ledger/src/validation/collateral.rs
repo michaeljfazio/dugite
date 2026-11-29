@@ -699,10 +699,11 @@ pub(crate) fn check_script_redeemers(
         // `hasExactSetOfRedeemers`, `neededPlutusSet` filter.
         if let Some(Credential::Script(sh)) = script_cred {
             let version = script_versions.get(sh).copied().unwrap_or(0);
-            // A repeat (PV < 9) is the SAME needed purpose as its first
-            // occurrence, so it is reported once, at the first index.
+            // A repeat (PV < 9) is reported at the first occurrence's index,
+            // once PER OCCURRENCE: `extSymmetricDifference` (`Utxow.hs`) filters
+            // the needed LIST, not a set, so `MissingRedeemers` carries both.
             let ix = cert_ixs[idx];
-            if version > 0 && ix == idx as u32 && !cert_indices.contains(&ix) {
+            if version > 0 && !cert_indices.contains(&ix) {
                 errors.push(ValidationError::MissingRedeemer {
                     tag: "Cert".to_string(),
                     index: ix,
@@ -3476,18 +3477,18 @@ mod tests {
 
                 let (missing, extra) =
                     cert_verdict(vec![delegate(sh, 1), delegate(sh, 1)], &[1], pv);
-                assert_eq!(missing, vec![0], "pv {pv}");
+                assert_eq!(missing, vec![0, 0], "pv {pv}");
                 assert_eq!(extra, vec![1], "pv {pv}");
             }
         }
 
-        /// A missing redeemer is reported once, at the first index, not once per
-        /// occurrence.
+        /// A missing redeemer for a repeat is reported at the first index, once
+        /// per occurrence, as `MissingRedeemers` carries both list entries.
         #[test]
-        fn duplicate_cert_without_redeemer_is_missing_once_before_pv9() {
+        fn duplicate_cert_without_redeemer_is_missing_per_occurrence_at_the_first_index() {
             let (_, sh) = plutus_cert_script();
             let (missing, extra) = cert_verdict(vec![delegate(sh, 1), delegate(sh, 1)], &[], 8);
-            assert_eq!(missing, vec![0]);
+            assert_eq!(missing, vec![0, 0]);
             assert!(extra.is_empty());
         }
 
