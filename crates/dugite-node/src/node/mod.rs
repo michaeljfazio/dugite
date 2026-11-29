@@ -582,6 +582,53 @@ pub(crate) fn body_bound_to_header(block: &dugite_primitives::block::Block) -> b
         })
 }
 
+/// Put a just-attached on-disk UTxO store back at the loaded ledger
+/// snapshot's tip, and say whether it provably sits there.
+///
+/// After a crash the store is ahead of the ledger snapshot: its WAL replays
+/// on open and memtable flushes land between snapshots, so it already holds
+/// every block applied up to the crash. `ApplyOnly` tolerates that; a
+/// validating replay rejects the first honest block that spends an input, and
+/// the stake distribution rebuilt from the store is wrong. Haskell's LedgerDB
+/// never reads live tables at startup either: it restores them from the
+/// snapshot that pairs with the ledger state.
+///
+/// A ledger at Origin needs nothing: the store was wiped above and is seeded
+/// from genesis. When the pair cannot be proven (a "ledger" LSM snapshot from
+/// before snapshots carried their tip, or one whose ledger snapshot was never
+/// written), the store is left alone and `false` is returned; the startup
+/// replay then re-applies the VolatileDB with `ApplyOnly`, which converges an
+/// ahead store, as it did before startup validation existed. A failed restore
+/// exits: the store's contents are then unknown.
+fn restore_utxo_store_at_open(ledger: &mut LedgerState) -> bool {
+    if ledger.tip.point == Point::Origin {
+        return true;
+    }
+    match ledger.restore_utxo_store_to_ledger_snapshot() {
+        Ok(dugite_ledger::state::UtxoStoreRestore::Restored) => {
+            info!(
+                utxos = ledger.utxo.utxo_set.len(),
+                "UTxO store restored to the ledger snapshot's tip"
+            );
+            true
+        }
+        Ok(dugite_ledger::state::UtxoStoreRestore::NoStore) => true,
+        Ok(dugite_ledger::state::UtxoStoreRestore::Unpaired { label }) => {
+            warn!(
+                utxo_snapshot = label.as_deref().unwrap_or("none"),
+                ledger_tip = %dugite_ledger::state::utxo_snapshot_label(&ledger.tip.point),
+                "UTxO store snapshot does not pair with the ledger snapshot; the startup \
+                 replay will re-apply VolatileDB blocks without validation"
+            );
+            false
+        }
+        Err(e) => {
+            error!("UTxO store restore failed: {e}; exiting, the store's state is unknown");
+            std::process::exit(1);
+        }
+    }
+}
+
 /// Flatten a `LedgerState` into the primitive [`GovernanceSnapshot`] consumed
 /// by [`crate::metrics::NodeMetrics::set_governance_snapshot`].
 ///
@@ -714,6 +761,8 @@ pub(crate) enum WrongEraCulprit<'a> {
     Peer(SocketAddr),
     /// It was stored earlier: look the server of these exact bytes up.
     StoredBytes(&'a [u8]),
+    /// The caller reports the peer itself.
+    Reported,
 }
 
 /// Which peer served the exact bytes stored under a block hash, so a block that
@@ -1068,6 +1117,10 @@ pub struct Node {
     ///
     /// Matches Haskell's `copyToImmutableDB` in Background.hs.
     pub(crate) copy_to_immutable: CopyToImmutable,
+    /// Whether the UTxO set was proven to sit at the ledger tip when the node
+    /// opened (see `restore_utxo_store_at_open`). The startup replay validates
+    /// VolatileDB blocks only when it is.
+    pub(crate) utxo_store_paired: bool,
 
     /// Deferred GC for VolatileDB entries after copy-to-immutable.
     ///
@@ -2186,6 +2239,10 @@ impl Node {
             }
         }
 
+        // Whether the UTxO set provably sits at the ledger tip, so the startup
+        // replay may validate VolatileDB blocks against it. Only an LSM store
+        // can be elsewhere; see `restore_utxo_store_at_open`.
+        let mut utxo_store_paired = true;
         // Wire up on-disk UTxO store if LSM backend is configured
         if matches!(
             args.storage_config.utxo.backend,
@@ -2292,6 +2349,9 @@ impl Node {
                     // See `utxo_store_is_usable` and its use at the ledger-choice
                     // site above.
                     ledger.attach_utxo_store(store);
+                    // Before anything is derived from the store (the stake
+                    // rebuild below, the replay).
+                    utxo_store_paired = restore_utxo_store_at_open(&mut ledger);
                 }
                 Err(e) => {
                     warn!(
@@ -3095,6 +3155,7 @@ impl Node {
             // For fresh nodes without genesis config, consensus defaults to
             // 2160 (mainnet/preview/preprod all use k=2160).
             copy_to_immutable: CopyToImmutable::new(consensus_security_param as usize),
+            utxo_store_paired,
             gc_scheduler: GcScheduler::new(),
             // Slot-based snapshot interval = k * 2 (#701, Haskell defInterval).
             // For mainnet/preprod k=2160 → 4320 slots ≈ 72 min.
@@ -6745,12 +6806,14 @@ impl Node {
         if hash_is_invalid {
             self.abandon_failed_fork(bad_hash, reason, parent).await;
         } else {
-            self.truncate_selected_chain(parent).await;
+            self.discard_unbound_copy(bad_hash, parent, WrongEraCulprit::Reported)
+                .await;
             warn!(
                 bad = %bad_hash.to_hex(),
                 reason,
                 "Dropped a block whose body is not proven to match its header: \
-                 rolled back to its parent, block hash NOT marked invalid"
+                 rolled back to its parent and removed its bytes, block hash NOT \
+                 marked invalid"
             );
         }
         if let Some(ref tx) = self.peer_failure_tx {
@@ -6793,13 +6856,45 @@ impl Node {
         parent: &dugite_primitives::block::Point,
         culprit: WrongEraCulprit<'_>,
     ) {
+        self.discard_stored_copy(bad_hash, parent, culprit).await;
+    }
+
+    /// Reject a block whose body is not proven bound to its header, WITHOUT
+    /// blacklisting its hash.
+    ///
+    /// The header hash commits to the body only through the header's body
+    /// hash, so a failure of an unchecked body (a Byron block, whose body
+    /// proof dugite does not check, or one stored before its body hash was
+    /// checked) says nothing about the block the hash names. Same handling as
+    /// a wrong era tag: the stored bytes are removed DURABLY, so the honest
+    /// copy is fetched afresh rather than met with `AlreadyKnown`. Leaving
+    /// them made the honest block's child a fork through the bad copy, and
+    /// fork replay then blacklisted the hash.
+    async fn discard_unbound_copy(
+        &self,
+        bad_hash: dugite_primitives::hash::Hash32,
+        parent: &dugite_primitives::block::Point,
+        culprit: WrongEraCulprit<'_>,
+    ) {
+        self.discard_stored_copy(bad_hash, parent, culprit).await;
+    }
+
+    /// Roll the selected chain and ledger back to `parent`, remove the bytes
+    /// stored under `bad_hash` durably, and report whoever served them. The
+    /// invalid cache is not touched.
+    async fn discard_stored_copy(
+        &self,
+        bad_hash: dugite_primitives::hash::Hash32,
+        parent: &dugite_primitives::block::Point,
+        culprit: WrongEraCulprit<'_>,
+    ) {
         {
             let mut db = self.chain_db.write().await;
             if let Err(e) = db.rollback_to_point(parent) {
-                error!(error = %e, "discard_wrong_era_block: volatile rollback to parent failed");
+                error!(error = %e, "Discarding a stored block copy: volatile rollback to parent failed");
             }
-            // DURABLE removal: the WAL is rewritten, so the re-tagged bytes do
-            // not come back under the honest hash after a restart.
+            // DURABLE removal: the WAL is rewritten, so the bad bytes do not
+            // come back under the honest hash after a restart.
             db.remove_volatile_blocks_durable(&[bad_hash]);
         }
         let _ = self.handle_ledger_rollback(parent).await;
@@ -6810,6 +6905,7 @@ impl Node {
             WrongEraCulprit::StoredBytes(bytes) => {
                 self.stored_block_peers.lock().take(&bad_hash, bytes)
             }
+            WrongEraCulprit::Reported => None,
         };
         if let Some(peer) = peer {
             self.report_peer_fault(peer);
@@ -7243,17 +7339,22 @@ impl Node {
                                     &fork_block.header,
                                     &cbor,
                                 ) {
+                                    // The stored body is not the one the header
+                                    // commits to: drop the copy, keep the hash
+                                    // adoptable (Haskell never lets such a body
+                                    // reach chain selection).
                                     warn!(
                                         slot = fork_slot.0,
                                         block = fork_block_no.0,
                                         error = %e,
                                         "Fork replay: body hash verification failed — \
-                                         abandoning fork (block marked invalid)"
+                                         abandoning fork, discarding the stored copy \
+                                         (hash NOT blacklisted)"
                                     );
-                                    self.abandon_failed_fork(
+                                    self.discard_unbound_copy(
                                         fork_block.header.header_hash,
-                                        "fork replay: body hash mismatch",
                                         &rollback_point,
+                                        WrongEraCulprit::StoredBytes(&cbor),
                                     )
                                     .await;
                                     break;
@@ -7423,12 +7524,25 @@ impl Node {
                                             .await;
                                             return ForkSwitchOutcome::Aborted;
                                         }
-                                        self.abandon_failed_fork(
-                                            fork_block.header.header_hash,
-                                            "fork replay: ledger apply failed",
-                                            &rollback_point,
-                                        )
-                                        .await;
+                                        // A Shelley body passed the body-hash
+                                        // check above, against these bytes; a
+                                        // Byron body is never checked, so its
+                                        // failure does not condemn the hash.
+                                        if fork_block.era.is_shelley_based() {
+                                            self.abandon_failed_fork(
+                                                fork_block.header.header_hash,
+                                                "fork replay: ledger apply failed",
+                                                &rollback_point,
+                                            )
+                                            .await;
+                                        } else {
+                                            self.discard_unbound_copy(
+                                                fork_block.header.header_hash,
+                                                &rollback_point,
+                                                WrongEraCulprit::StoredBytes(&cbor),
+                                            )
+                                            .await;
+                                        }
                                         return ForkSwitchOutcome::Aborted;
                                     }
                                 }
@@ -7881,6 +7995,25 @@ impl Node {
                     // the header may be honest.
                     if let Some(ref tx) = self.peer_failure_tx {
                         let _ = tx.try_send((fetched.peer, PeerFailureKind::ProtocolFault));
+                    }
+                    // The bytes were stored before this check. Remove them
+                    // durably, or the honest copy is met with `AlreadyKnown`
+                    // and the honest block's child forks through this one. A
+                    // block that extends the ledger tip may have become the
+                    // selected tip: roll the chain back to its parent too.
+                    let ledger_tip = self.ledger_state.read().await.tip.point.clone();
+                    if ledger_tip.hash() == Some(block.prev_hash()) {
+                        self.discard_unbound_copy(
+                            block_hash,
+                            &ledger_tip,
+                            WrongEraCulprit::Reported,
+                        )
+                        .await;
+                    } else {
+                        self.chain_db
+                            .write()
+                            .await
+                            .remove_volatile_blocks_durable(&[block_hash]);
                     }
                     return;
                 }

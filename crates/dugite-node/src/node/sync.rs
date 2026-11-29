@@ -2390,55 +2390,6 @@ impl Node {
     // The free function validate_genesis_blocks() is retained for tests.
     // process_forward_blocks() is retained as the block application entry point.
 
-    /// Put the on-disk UTxO store back at the loaded ledger snapshot's tip
-    /// before any replay, and say whether VolatileDB blocks may be
-    /// re-validated against it.
-    ///
-    /// After a crash the store is ahead of the ledger snapshot: its WAL
-    /// replays on open and memtable flushes land between snapshots, so it
-    /// already holds every block applied up to the crash. `ApplyOnly`
-    /// tolerates that; a validating replay rejects the first honest block
-    /// that spends an input. Haskell's LedgerDB never reads live tables at
-    /// startup either: it restores them from the snapshot that pairs with the
-    /// ledger state. The restore has to come before the chunk replay, which
-    /// saves a new "ledger" snapshot labelled with its own tip.
-    ///
-    /// A ledger at Origin needs nothing: `Node::new` wiped the store and
-    /// seeded it from genesis. When the pair cannot be proven, the caller
-    /// replays the VolatileDB with `ApplyOnly`, as before startup validation
-    /// existed, because validating against a store of unknown position would
-    /// reject honest blocks and mark them invalid. A failed restore exits: the
-    /// store's contents are then unknown, and any replay could diverge.
-    async fn restore_utxo_store_for_replay(&self) -> bool {
-        let mut ls = self.ledger_state.write().await;
-        if ls.tip.point == dugite_primitives::block::Point::Origin {
-            return true;
-        }
-        match tokio::task::block_in_place(|| ls.restore_utxo_store_to_ledger_snapshot()) {
-            Ok(dugite_ledger::state::UtxoStoreRestore::Restored) => {
-                info!(
-                    utxos = ls.utxo.utxo_set.len(),
-                    "UTxO store restored to the ledger snapshot's tip before replay"
-                );
-                true
-            }
-            Ok(dugite_ledger::state::UtxoStoreRestore::NoStore) => true,
-            Ok(dugite_ledger::state::UtxoStoreRestore::Unpaired { label }) => {
-                warn!(
-                    utxo_snapshot = label.as_deref().unwrap_or("none"),
-                    ledger_tip = %dugite_ledger::state::utxo_snapshot_label(&ls.tip.point),
-                    "UTxO store snapshot does not pair with the ledger snapshot; \
-                     replaying VolatileDB blocks without validation"
-                );
-                false
-            }
-            Err(e) => {
-                error!("UTxO store restore failed: {e}; exiting, the store's state is unknown");
-                std::process::exit(1);
-            }
-        }
-    }
-
     /// Replay blocks from local storage to catch the ledger up to the chain tip.
     ///
     /// After a Mithril snapshot import, ChainDB contains millions of blocks
@@ -2458,7 +2409,9 @@ impl Node {
     /// would throw away the rollback capability the delta replay exists to build
     /// (#1057).
     pub async fn replay_ledger_from_storage(&mut self, shutdown_rx: watch::Receiver<bool>) -> bool {
-        let can_validate_volatile = self.restore_utxo_store_for_replay().await;
+        // `Node::new` restored the UTxO store to the ledger tip, or found
+        // it could not prove the pair.
+        let can_validate_volatile = self.utxo_store_paired;
         // Migrate legacy immutable-replay/ to immutable/ (backwards compat)
         let legacy_dir = self.database_path.join("immutable-replay");
         let immutable_dir = self.database_path.join("immutable");
@@ -3189,6 +3142,31 @@ impl Node {
                     };
                     match decoded {
                         Ok(block) => {
+                            // A VolatileDB block is stored before its body hash
+                            // is checked. A Shelley-based body that is not the
+                            // one its header commits to must not be applied
+                            // under the honest hash; drop the copy (the hash
+                            // stays adoptable) and keep the chain at its parent.
+                            // A Byron body proof is not checked by dugite.
+                            if validate
+                                && block.era.is_shelley_based()
+                                && !crate::node::body_bound_to_header(&block)
+                            {
+                                let parent_point = self.ledger_state.read().await.tip.point.clone();
+                                error!(
+                                    slot = next_slot.0,
+                                    hash = %next_hash.to_hex(),
+                                    "Replay: VolatileDB block body does not match its header \
+                                     — discarding the stored copy, chain kept at its parent"
+                                );
+                                self.discard_unbound_copy(
+                                    next_hash,
+                                    &parent_point,
+                                    crate::node::WrongEraCulprit::StoredBytes(&cbor),
+                                )
+                                .await;
+                                break;
+                            }
                             let mut ls = self.ledger_state.write().await;
                             let block_no = ls.tip.block_number.0 + 1;
                             let mut delta_opt = None;
@@ -3233,7 +3211,22 @@ impl Node {
                                             "Replay: VolatileDB block failed ledger validation: \
                                              {e} — chain kept at its parent"
                                         );
-                                        if body_bound {
+                                        let culprit =
+                                            crate::node::WrongEraCulprit::StoredBytes(&cbor);
+                                        if matches!(
+                                            e,
+                                            dugite_ledger::state::LedgerError::WrongBlockEra { .. }
+                                        ) {
+                                            // The era tag is not in the body hash, so
+                                            // a re-tagged copy passes the binding
+                                            // check: never blacklist its hash.
+                                            self.discard_wrong_era_block(
+                                                next_hash,
+                                                &parent_point,
+                                                culprit,
+                                            )
+                                            .await;
+                                        } else if body_bound {
                                             self.abandon_failed_fork(
                                                 next_hash,
                                                 "startup replay: ledger apply failed",
@@ -3241,7 +3234,12 @@ impl Node {
                                             )
                                             .await;
                                         } else {
-                                            self.truncate_selected_chain(&parent_point).await;
+                                            self.discard_unbound_copy(
+                                                next_hash,
+                                                &parent_point,
+                                                culprit,
+                                            )
+                                            .await;
                                         }
                                         break;
                                     }

@@ -4,7 +4,8 @@
 //! on-disk UTxO store is ahead of the ledger snapshot just loaded: its WAL
 //! replays on open, so it already holds the blocks applied after the snapshot.
 //! An honest block that spends an input would then fail validation, be cached
-//! as invalid and truncate the chain. These tests drive the real node: blocks
+//! as invalid and truncate the chain, and the stake distribution rebuilt from
+//! the store would be wrong. These tests drive the real node: blocks
 //! from the real forge, `apply_fetched_block`, a drop without a snapshot as
 //! the crash, `Node::new` on the same database, and
 //! `replay_ledger_from_storage`.
@@ -213,10 +214,13 @@ async fn crash_after_a_spend_replays_the_volatile_block() {
             Point::Specific(SlotNo(snapshot_tip.0), snapshot_tip.1),
             "the ledger comes back at the snapshot"
         );
+        // The WAL brought the store back ahead (the spend applied); opening
+        // the node restored it to the ledger snapshot.
         assert!(
-            !ls.utxo.utxo_set.contains(&input),
-            "the store is ahead of the snapshot (its WAL replayed the spend)"
+            ls.utxo.utxo_set.contains(&input),
+            "Node::new must restore the store to the ledger snapshot's tip"
         );
+        assert!(node.utxo_store_paired);
     }
     let (peer_tx, mut peer_rx) = mpsc::channel(16);
     node.peer_failure_tx = Some(peer_tx);
