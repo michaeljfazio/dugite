@@ -534,7 +534,7 @@ fn verify_single_witness<W: HasWitnessFields>(
 /// Step 1: Pre-flight: vkey must be 32 bytes, sig 64 bytes, chain_code 32 bytes.
 /// Step 2: Ed25519 verify over `tx_hash_bytes` using the 32-byte `vkey` directly.
 ///
-/// Address binding (step 3) is handled by `check_bootstrap_address_binding`.
+/// Byron-input coverage is handled by `check_byron_input_witnesses`.
 fn verify_single_bootstrap_witness(
     bw: &dugite_primitives::transaction::BootstrapWitness,
     tx_hash_bytes: &[u8],
@@ -644,31 +644,14 @@ fn extract_byron_address_root(payload: &[u8]) -> Option<[u8; 28]> {
     }
 }
 
-/// Check address binding in the HASKELL direction: every BYRON INPUT must be
-/// covered by a bootstrap witness whose `bootstrapWitKeyHash` equals the
-/// input's Byron address root.
+/// `bootstrapWitKeyHash` for every structurally valid bootstrap witness.
 ///
-/// Extra bootstrap witnesses that do NOT bind to any Byron input are LEGAL:
-/// Alonzo/Babbage UTXOW (`alonzoStyleWitness`) has no "every bootstrap
-/// witness must match an input" predicate — bootstrap witnesses contribute
-/// their key hashes to the `provided` set of `validateNeededWitnesses`
-/// (`needed ⊆ provided`), and `validateVerifiedWits` checks only the Ed25519
-/// signature. Legacy Daedalus-compatible wallets routinely attach BOTH a
-/// vkey witness and a bootstrap witness for the same key when spending from
-/// SHELLEY addresses; the previous wrong-direction check falsely rejected
-/// two confirmed mainnet txs during the v2.0.4 soak (432b916e…/e1f29011…,
-/// blocks 9,074,761/9,075,213 — all-Shelley inputs + a redundant bootstrap
-/// witness).
-fn check_bootstrap_address_binding(
-    tx: &Transaction,
-    utxo_set: &dyn UtxoLookup,
-) -> Vec<ValidationError> {
-    use dugite_primitives::address::Address;
-    let mut errors = Vec::new();
-
-    // bootstrapWitKeyHash for every structurally valid bootstrap witness.
-    let bootstrap_key_hashes: HashSet<[u8; 28]> = tx
-        .witness_set
+/// cardano-ledger f649f9751074d2ab3de033fc3912f29c9862c1f5,
+/// `libs/cardano-ledger-core/src/Cardano/Ledger/Keys/Bootstrap.hs`: the hash is
+/// `blake2b_224(sha3_256(prefix || vkey || chain_code || attributes))`, NOT
+/// `blake2b_224(vkey)`. It is the Byron address root the witness rebuilds.
+fn bootstrap_witness_key_hashes(tx: &Transaction) -> HashSet<Hash28> {
+    tx.witness_set
         .bootstrap_witnesses
         .iter()
         .filter(|bw| bw.vkey.len() == 32 && bw.signature.len() == 64 && bw.chain_code.len() == 32)
@@ -681,17 +664,88 @@ fn check_bootstrap_address_binding(
                 .chain(bw.chain_code.iter())
                 .copied()
                 .collect();
-            compute_bootstrap_root(&xpub, &bw.attributes)
+            compute_bootstrap_root(&xpub, &bw.attributes).map(Hash28::from_bytes)
         })
-        .collect();
+        .collect()
+}
 
-    // Every Byron input must be covered (Haskell `witsVKeyNeeded` includes
-    // Byron address roots in `needed`; uncovered → missing-witness class).
-    for input in &tx.body.inputs {
+/// The PROVIDED witness key-hash set of `validateNeededWitnesses`:
+/// `keyHashWitnessesTxWits`
+/// (`libs/cardano-ledger-core/src/Cardano/Ledger/Core.hs` L538-544, same pin):
+///
+/// ```haskell
+/// Set.map witVKeyHash (txWits ^. addrTxWitsL)
+///   `Set.union` Set.map bootstrapWitKeyHash (txWits ^. bootAddrTxWitsL)
+/// ```
+///
+/// i.e. `blake2b_224(vkey)` for every vkey witness UNION `bootstrapWitKeyHash`
+/// for every bootstrap witness. Only exactly-32-byte vkeys are hashed (D9 /
+/// audit #544: Haskell rejects other lengths at CBOR decode, so a fabricated
+/// short key must never satisfy a requirement).
+fn provided_witness_key_hashes(tx: &Transaction) -> HashSet<Hash28> {
+    let mut provided: HashSet<Hash28> = tx
+        .witness_set
+        .vkey_witnesses
+        .iter()
+        .filter(|w| w.vkey.len() == 32) // only well-formed Ed25519 keys
+        .map(|w| dugite_primitives::hash::blake2b_224(&w.vkey))
+        .collect();
+    provided.extend(bootstrap_witness_key_hashes(tx));
+    provided
+}
+
+/// Every BYRON input (and Byron collateral input) must be covered by a
+/// provided witness key hash equal to the input's Byron address root.
+///
+/// Haskell, same pin, `eras/shelley/impl/src/Cardano/Ledger/Shelley/UTxO.hs`
+/// L216-227 (`inputAuthors` of `getShelleyWitsVKeyNeededNoGov`, folded over
+/// `spendableInputsTxBodyF` which from Alonzo includes the collateral):
+///
+/// ```haskell
+/// AddrBootstrap bootAddr ->
+///   Set.insert (asWitness (bootstrapKeyHash bootAddr)) ans
+/// ```
+///
+/// where `bootstrapKeyHash` is the raw Byron `addrRoot` bytes
+/// (`Cardano/Ledger/Address.hs` L400-408). `validateNeededWitnesses`
+/// (`Shelley/Rules/Utxow.hs` L412-423) fails only on
+/// `Set.difference needed witsKeyHashes`, and `witsKeyHashes` is
+/// `keyHashWitnessesTxWits` (see [`provided_witness_key_hashes`]). There is no
+/// separate Byron predicate: the need is satisfied by EITHER witness kind,
+/// by exactly one equality, `hash == addrRoot`:
+///
+/// * a vkey witness whose `blake2b_224(vkey)` equals the root (this is what
+///   preprod's synthetic Byron addresses use; #1259), or
+/// * a bootstrap witness whose `bootstrapWitKeyHash` (the root rebuilt from
+///   vkey, chain code and attributes) equals the root.
+///
+/// Extra bootstrap witnesses that do NOT bind to any Byron input are LEGAL:
+/// Alonzo/Babbage UTXOW (`alonzoStyleWitness`) has no "every bootstrap
+/// witness must match an input" predicate — witnesses only contribute their
+/// key hashes to the `provided` set (`needed ⊆ provided`), and
+/// `validateVerifiedWits` checks only the Ed25519 signature. Legacy
+/// Daedalus-compatible wallets routinely attach BOTH a vkey witness and a
+/// bootstrap witness for the same key when spending from SHELLEY addresses;
+/// the previous wrong-direction check falsely rejected two confirmed mainnet
+/// txs during the v2.0.4 soak (432b916e…/e1f29011…, blocks 9,074,761/
+/// 9,075,213 — all-Shelley inputs + a redundant bootstrap witness).
+fn check_byron_input_witnesses(
+    tx: &Transaction,
+    utxo_set: &dyn UtxoLookup,
+) -> Vec<ValidationError> {
+    use dugite_primitives::address::Address;
+    let mut errors = Vec::new();
+    let provided = provided_witness_key_hashes(tx);
+    let mut reported: HashSet<[u8; 28]> = HashSet::new();
+
+    for input in tx.body.inputs.iter().chain(tx.body.collateral.iter()) {
         if let Some(output) = utxo_set.lookup(input) {
             if let Address::Byron(ref byron) = output.address {
                 if let Some(root_bytes) = extract_byron_address_root(&byron.payload) {
-                    if !bootstrap_key_hashes.contains(&root_bytes) {
+                    // `needed` is a SET in Haskell: one failure per root.
+                    if !provided.contains(&Hash28::from_bytes(root_bytes))
+                        && reported.insert(root_bytes)
+                    {
                         errors.push(ValidationError::MissingInputWitness(
                             root_bytes
                                 .iter()
@@ -706,7 +760,8 @@ fn check_bootstrap_address_binding(
     errors
 }
 
-/// Verify all bootstrap witnesses in a transaction (signature + address binding).
+/// Verify all bootstrap witnesses in a transaction (signature) and the
+/// Byron-input witness coverage.
 fn verify_bootstrap_witnesses(
     tx: &Transaction,
     utxo_set: &dyn UtxoLookup,
@@ -718,7 +773,7 @@ fn verify_bootstrap_witnesses(
         .iter()
         .filter_map(|bw| verify_single_bootstrap_witness(bw, tx_hash_bytes))
         .collect();
-    errors.extend(check_bootstrap_address_binding(tx, utxo_set));
+    errors.extend(check_byron_input_witnesses(tx, utxo_set));
     errors
 }
 
@@ -1832,22 +1887,11 @@ pub(super) fn run_phase1_rules(
     // it uncomputable; an unrelated earlier failure does not.
     // ------------------------------------------------------------------
     if inputs_resolved(errors) {
-        // Build the set of VKey witness key hashes (blake2b-224 of each vkey).
-        //
-        // D9 / audit #544: Only hash vkeys that are exactly 32 bytes.
-        // A malformed 1-byte vkey must NOT be hashed and used to satisfy a
-        // required-signer check — that would let fabricated witnesses bypass
-        // all cryptographic verification.  Haskell rejects non-32-byte vkeys
-        // at CBOR decode time (`decodeVerKeyDSIGN` / `failSizeCheck`), so
-        // they never reach the witness-completeness check.  Pallas accepts any
-        // byte length; we enforce the invariant here.
-        let vkey_witness_hashes: HashSet<Hash28> = tx
-            .witness_set
-            .vkey_witnesses
-            .iter()
-            .filter(|w| w.vkey.len() == 32) // only well-formed Ed25519 keys
-            .map(|w| dugite_primitives::hash::blake2b_224(&w.vkey))
-            .collect();
+        // The PROVIDED witness key-hash set: `keyHashWitnessesTxWits`, the
+        // union of the vkey witnesses' and the bootstrap witnesses' key hashes
+        // (see `provided_witness_key_hashes`). Every requirement below is
+        // checked against this one set, as `validateNeededWitnesses` does.
+        let vkey_witness_hashes: HashSet<Hash28> = provided_witness_key_hashes(tx);
 
         let available_script_hashes = collect_available_script_hashes(tx, utxo_set);
 
@@ -1869,10 +1913,10 @@ pub(super) fn run_phase1_rules(
                     }
                     None => {
                         // Byron address — input coverage is enforced by
-                        // check_bootstrap_address_binding (every Byron input
-                        // must be covered by a bootstrap witness whose key
-                        // hash matches the address root).
-                        // No additional completeness check needed here.
+                        // check_byron_input_witnesses (every Byron input and
+                        // Byron collateral input must be covered by a vkey OR
+                        // bootstrap witness whose key hash equals the address
+                        // root). No additional completeness check needed here.
                     }
                 }
             }
@@ -1904,7 +1948,8 @@ pub(super) fn run_phase1_rules(
                 }
                 // Script-locked collateral is rejected by check_collateral
                 // (ScriptLockedCollateral); Byron/bootstrap collateral
-                // (no payment credential) is handled by Rule 14.
+                // (no payment credential) is handled by Rule 14
+                // (`check_byron_input_witnesses`).
             }
         }
 
@@ -2022,34 +2067,21 @@ pub(super) fn run_phase1_rules(
     // ------------------------------------------------------------------
     // Rule 10: Required signers must have corresponding vkey witnesses
     // ------------------------------------------------------------------
-    if !body.required_signers.is_empty() && !tx.witness_set.vkey_witnesses.is_empty() {
-        // D9 / audit #544: Same filter as Rule 9b — only hash well-formed 32-byte
-        // vkeys.  A malformed vkey must never satisfy a required-signer check.
-        let witness_keyhashes: HashSet<_> = tx
-            .witness_set
-            .vkey_witnesses
-            .iter()
-            .filter(|w| w.vkey.len() == 32) // only well-formed Ed25519 keys
-            .map(|w| dugite_primitives::hash::blake2b_224(&w.vkey))
-            .collect();
+    if !body.required_signers.is_empty() {
+        // Haskell's `reqSignerHashes` are members of `needed`, checked against
+        // the same provided set (`keyHashWitnessesTxWits`) as every other
+        // requirement. D9 / audit #544: only well-formed 32-byte vkeys are
+        // hashed, so a malformed vkey never satisfies a required signer.
+        let provided = provided_witness_key_hashes(tx);
         for required_signer in &body.required_signers {
             // Compare first 28 bytes (Hash32 may be zero-padded Hash28)
             let signer_28 = &required_signer.as_bytes()[..28];
-            let has_witness = witness_keyhashes
-                .iter()
-                .any(|kh| kh.as_bytes() == signer_28);
+            let has_witness = provided.iter().any(|kh| kh.as_bytes() == signer_28);
             if !has_witness {
                 errors.push(ValidationError::MissingRequiredSigner(
                     required_signer.to_hex(),
                 ));
             }
-        }
-    } else if !body.required_signers.is_empty() {
-        // Required signers but no vkey witnesses at all
-        for required_signer in &body.required_signers {
-            errors.push(ValidationError::MissingRequiredSigner(
-                required_signer.to_hex(),
-            ));
         }
     }
 
@@ -5825,6 +5857,384 @@ mod tests {
             msg.contains("32") && msg.contains("63"),
             "error message must include observed sizes (32, 63): {msg}"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Tests — a Byron input is covered by EITHER witness kind (#1259)
+    //
+    // cardano-ledger f649f9751074d2ab3de033fc3912f29c9862c1f5:
+    // `inputAuthors` needs `bootstrapKeyHash bootAddr` (the raw Byron root) and
+    // `keyHashWitnessesTxWits` provides `witVKeyHash` UNION `bootstrapWitKeyHash`.
+    // So `blake2b_224(vkey) == root` covers the input; so does a bootstrap
+    // witness that rebuilds the root; nothing else does.
+    // -----------------------------------------------------------------------
+
+    fn root_of_vkey(vk: &[u8]) -> [u8; 28] {
+        *dugite_primitives::hash::blake2b_224(vk).as_bytes()
+    }
+
+    fn vkey_witness_for(
+        sk: &dugite_crypto::keys::PaymentSigningKey,
+        tx_hash: &Hash32,
+    ) -> VKeyWitness {
+        VKeyWitness {
+            vkey: sk.verification_key().to_bytes().to_vec(),
+            signature: sk.sign(tx_hash.as_bytes()),
+        }
+    }
+
+    fn byron_errors(utxo_set: &UtxoSet, tx: &Transaction) -> Vec<ValidationError> {
+        validate_transaction(
+            tx,
+            utxo_set,
+            &ProtocolParameters::mainnet_defaults(),
+            100,
+            300,
+            None,
+        )
+        .err()
+        .unwrap_or_default()
+    }
+
+    fn missing_input_witness(errors: &[ValidationError]) -> Vec<String> {
+        errors
+            .iter()
+            .filter_map(|e| match e {
+                ValidationError::MissingInputWitness(h) => Some(h.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn hex28(b: [u8; 28]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    #[test]
+    fn byron_input_covered_by_vkey_witness_whose_hash_is_the_root_is_accepted() {
+        let sk = dugite_crypto::keys::PaymentSigningKey::generate();
+        let root = root_of_vkey(&sk.verification_key().to_bytes());
+        let (utxo_set, mut tx, _) = make_byron_utxo_tx_with_root(&root);
+        tx.witness_set.vkey_witnesses = vec![vkey_witness_for(&sk, &tx.hash)];
+        let errors = byron_errors(&utxo_set, &tx);
+        assert!(errors.is_empty(), "got {errors:?}");
+    }
+
+    #[test]
+    fn byron_input_with_vkey_witness_for_a_different_key_is_rejected() {
+        let owner = dugite_crypto::keys::PaymentSigningKey::generate();
+        let other = dugite_crypto::keys::PaymentSigningKey::generate();
+        let root = root_of_vkey(&owner.verification_key().to_bytes());
+        let (utxo_set, mut tx, _) = make_byron_utxo_tx_with_root(&root);
+        tx.witness_set.vkey_witnesses = vec![vkey_witness_for(&other, &tx.hash)];
+        let errors = byron_errors(&utxo_set, &tx);
+        assert_eq!(
+            missing_input_witness(&errors),
+            vec![hex28(root)],
+            "got {errors:?}"
+        );
+    }
+
+    /// The vkey witness covers the root by `blake2b_224(vkey)` ONLY. The root a
+    /// bootstrap witness would rebuild from the same key (sha3-256 over the
+    /// address preimage) is a DIFFERENT hash and must not be accepted when it
+    /// arrives as a plain vkey witness.
+    #[test]
+    fn byron_input_with_root_of_bootstrap_derivation_is_not_covered_by_a_vkey_witness() {
+        let sk = dugite_crypto::keys::PaymentSigningKey::generate();
+        let vk = sk.verification_key().to_bytes();
+        let mut xpub = vk.to_vec();
+        xpub.extend_from_slice(&[0x07u8; 32]);
+        let bootstrap_root = super::compute_bootstrap_root(&xpub, &[0xa0]).unwrap();
+        assert_ne!(bootstrap_root, root_of_vkey(&vk), "test setup");
+        let (utxo_set, mut tx, _) = make_byron_utxo_tx_with_root(&bootstrap_root);
+        tx.witness_set.vkey_witnesses = vec![vkey_witness_for(&sk, &tx.hash)];
+        let errors = byron_errors(&utxo_set, &tx);
+        assert_eq!(
+            missing_input_witness(&errors),
+            vec![hex28(bootstrap_root)],
+            "got {errors:?}"
+        );
+    }
+
+    #[test]
+    fn byron_input_covered_by_matching_bootstrap_witness_is_still_accepted() {
+        let sk = dugite_crypto::keys::PaymentSigningKey::generate();
+        let vk = sk.verification_key().to_bytes();
+        let mut xpub = vk.to_vec();
+        xpub.extend_from_slice(&[0x07u8; 32]);
+        let root = super::compute_bootstrap_root(&xpub, &[0xa0]).unwrap();
+        let (utxo_set, mut tx, _) = make_byron_utxo_tx_with_root(&root);
+        tx.witness_set.bootstrap_witnesses.push(BootstrapWitness {
+            vkey: vk.to_vec(),
+            signature: sk.sign(tx.hash.as_bytes()),
+            chain_code: vec![0x07u8; 32],
+            attributes: vec![0xa0],
+        });
+        let errors = byron_errors(&utxo_set, &tx);
+        assert!(errors.is_empty(), "got {errors:?}");
+    }
+
+    #[test]
+    fn byron_input_with_no_witness_at_all_is_rejected() {
+        let root = [0x5Au8; 28];
+        let (utxo_set, tx, _) = make_byron_utxo_tx_with_root(&root);
+        let errors = byron_errors(&utxo_set, &tx);
+        assert_eq!(
+            missing_input_witness(&errors),
+            vec![hex28(root)],
+            "got {errors:?}"
+        );
+    }
+
+    /// Coverage is a SET: a matching hash with a bad signature is not a missing
+    /// witness, it is `InvalidWitnessSignature` (`validateVerifiedWits` is a
+    /// separate predicate).
+    #[test]
+    fn byron_input_vkey_witness_with_invalid_signature_fails_the_signature_check() {
+        let sk = dugite_crypto::keys::PaymentSigningKey::generate();
+        let root = root_of_vkey(&sk.verification_key().to_bytes());
+        let (utxo_set, mut tx, _) = make_byron_utxo_tx_with_root(&root);
+        let mut w = vkey_witness_for(&sk, &tx.hash);
+        w.signature[0] ^= 0x01;
+        tx.witness_set.vkey_witnesses = vec![w];
+        let errors = byron_errors(&utxo_set, &tx);
+        assert!(
+            errors
+                .iter()
+                .any(|e| matches!(e, ValidationError::InvalidWitnessSignature(_))),
+            "got {errors:?}"
+        );
+        assert!(missing_input_witness(&errors).is_empty(), "got {errors:?}");
+    }
+
+    /// A malformed (non-32-byte) vkey must never cover a root, even if its hash
+    /// equals the root.
+    #[test]
+    fn byron_input_is_not_covered_by_a_malformed_vkey_witness() {
+        let short = vec![0x11u8; 31];
+        let root = root_of_vkey(&short);
+        let (utxo_set, mut tx, _) = make_byron_utxo_tx_with_root(&root);
+        tx.witness_set.vkey_witnesses = vec![VKeyWitness {
+            vkey: short,
+            signature: vec![0u8; 64],
+        }];
+        let errors = byron_errors(&utxo_set, &tx);
+        assert_eq!(missing_input_witness(&errors).len(), 1, "got {errors:?}");
+    }
+
+    #[test]
+    fn byron_collateral_needs_the_same_witness_as_a_byron_input() {
+        let sk = dugite_crypto::keys::PaymentSigningKey::generate();
+        let covered_root = root_of_vkey(&sk.verification_key().to_bytes());
+        let uncovered_root = [0x6Bu8; 28];
+        let (mut utxo_set, mut tx, _) = make_byron_utxo_tx_with_root(&covered_root);
+        let collateral = TransactionInput {
+            transaction_id: Hash32::from_bytes([0xC1u8; 32]),
+            index: 0,
+        };
+        utxo_set.insert(
+            collateral.clone(),
+            TransactionOutput {
+                address: Address::Byron(dugite_primitives::address::ByronAddress {
+                    payload: synth_byron_addr_with_root(&uncovered_root),
+                }),
+                value: Value::lovelace(5_000_000),
+                datum: OutputDatum::None,
+                script_ref: None,
+                is_legacy: false,
+                raw_cbor: None,
+            },
+        );
+        tx.body.collateral = vec![collateral];
+        tx.witness_set.vkey_witnesses = vec![vkey_witness_for(&sk, &tx.hash)];
+        let errors = byron_errors(&utxo_set, &tx);
+        assert_eq!(
+            missing_input_witness(&errors),
+            vec![hex28(uncovered_root)],
+            "got {errors:?}"
+        );
+    }
+
+    #[test]
+    fn two_inputs_with_one_uncovered_root_report_it_once() {
+        let root = [0x7Cu8; 28];
+        let (mut utxo_set, mut tx, _) = make_byron_utxo_tx_with_root(&root);
+        let second = TransactionInput {
+            transaction_id: Hash32::from_bytes([0xC2u8; 32]),
+            index: 1,
+        };
+        utxo_set.insert(
+            second.clone(),
+            TransactionOutput {
+                address: Address::Byron(dugite_primitives::address::ByronAddress {
+                    payload: synth_byron_addr_with_root(&root),
+                }),
+                value: Value::lovelace(5_000_000),
+                datum: OutputDatum::None,
+                script_ref: None,
+                is_legacy: false,
+                raw_cbor: None,
+            },
+        );
+        tx.body.inputs.push(second);
+        let errors = byron_errors(&utxo_set, &tx);
+        assert_eq!(missing_input_witness(&errors).len(), 1, "got {errors:?}");
+    }
+
+    // -----------------------------------------------------------------------
+    // Tests — a BOOTSTRAP witness satisfies a Shelley key-hash requirement
+    //
+    // `witsKeyHashes = keyHashWitnessesTxWits` (Shelley/Rules/Utxow.hs L295;
+    // Alonzo Utxow L321/L351; Babbage L338/L369) is the union of
+    // `witVKeyHash` and `bootstrapWitKeyHash`, and `validateNeededWitnesses`
+    // checks EVERY needed key hash against it, not only Byron roots. Each test
+    // uses a credential whose 28 bytes equal the bootstrap witness's rebuilt
+    // root, with a no-witness control that must fail first.
+    // -----------------------------------------------------------------------
+
+    fn bootstrap_witness_and_root(
+        sk: &dugite_crypto::keys::PaymentSigningKey,
+        tx_hash: &Hash32,
+    ) -> (BootstrapWitness, [u8; 28]) {
+        let vk = sk.verification_key().to_bytes();
+        let mut xpub = vk.to_vec();
+        xpub.extend_from_slice(&[0x07u8; 32]);
+        let root = super::compute_bootstrap_root(&xpub, &[0xa0]).unwrap();
+        (
+            BootstrapWitness {
+                vkey: vk.to_vec(),
+                signature: sk.sign(tx_hash.as_bytes()),
+                chain_code: vec![0x07u8; 32],
+                attributes: vec![0xa0],
+            },
+            root,
+        )
+    }
+
+    fn certificate_witness_errors(errors: &[ValidationError]) -> usize {
+        errors
+            .iter()
+            .filter(|e| matches!(e, ValidationError::MissingCertificateWitness(_)))
+            .count()
+    }
+
+    #[test]
+    fn bootstrap_witness_covers_a_shelley_key_hash_input() {
+        let sk = dugite_crypto::keys::PaymentSigningKey::generate();
+        let (_, mut tx, input) = make_byron_utxo_tx_with_root(&[0u8; 28]);
+        let (bw, root) = bootstrap_witness_and_root(&sk, &tx.hash);
+        let mut utxo_set = UtxoSet::new();
+        utxo_set.insert(
+            input,
+            TransactionOutput {
+                address: Address::Enterprise(EnterpriseAddress {
+                    network: NetworkId::Mainnet,
+                    payment: Credential::VerificationKey(Hash28::from_bytes(root)),
+                }),
+                value: Value::lovelace(10_000_000),
+                datum: OutputDatum::None,
+                script_ref: None,
+                is_legacy: false,
+                raw_cbor: None,
+            },
+        );
+        let control = byron_errors(&utxo_set, &tx);
+        assert_eq!(
+            missing_input_witness(&control),
+            vec![hex28(root)],
+            "control {control:?}"
+        );
+        tx.witness_set.bootstrap_witnesses.push(bw);
+        let errors = byron_errors(&utxo_set, &tx);
+        assert!(errors.is_empty(), "got {errors:?}");
+    }
+
+    #[test]
+    fn bootstrap_witness_covers_a_required_signer() {
+        let sk = dugite_crypto::keys::PaymentSigningKey::generate();
+        let (_, tx0, _) = make_byron_utxo_tx_with_root(&[0u8; 28]);
+        let (bw, root) = bootstrap_witness_and_root(&sk, &tx0.hash);
+        let (utxo_set, mut tx, _) = make_byron_utxo_tx_with_root(&root);
+        tx.body.required_signers = vec![Hash28::from_bytes(root).to_hash32_padded()];
+        // Control: the Byron input is covered, only the required signer is not.
+        let control = byron_errors(&utxo_set, &tx);
+        assert!(
+            control
+                .iter()
+                .any(|e| matches!(e, ValidationError::MissingRequiredSigner(_))),
+            "control {control:?}"
+        );
+        tx.witness_set.bootstrap_witnesses.push(bw);
+        let errors = byron_errors(&utxo_set, &tx);
+        assert!(errors.is_empty(), "got {errors:?}");
+    }
+
+    #[test]
+    fn bootstrap_witness_covers_a_certificate_credential() {
+        let sk = dugite_crypto::keys::PaymentSigningKey::generate();
+        let (_, tx0, _) = make_byron_utxo_tx_with_root(&[0u8; 28]);
+        let (bw, root) = bootstrap_witness_and_root(&sk, &tx0.hash);
+        let (utxo_set, mut tx, _) = make_byron_utxo_tx_with_root(&root);
+        tx.body.certificates = vec![Certificate::StakeDeregistration(
+            Credential::VerificationKey(Hash28::from_bytes(root)),
+        )];
+        let control = byron_errors(&utxo_set, &tx);
+        assert_eq!(
+            certificate_witness_errors(&control),
+            1,
+            "control {control:?}"
+        );
+        tx.witness_set.bootstrap_witnesses.push(bw);
+        let errors = byron_errors(&utxo_set, &tx);
+        assert_eq!(certificate_witness_errors(&errors), 0, "got {errors:?}");
+    }
+
+    #[test]
+    fn bootstrap_witness_covers_a_withdrawal_credential() {
+        let sk = dugite_crypto::keys::PaymentSigningKey::generate();
+        let (_, tx0, _) = make_byron_utxo_tx_with_root(&[0u8; 28]);
+        let (bw, root) = bootstrap_witness_and_root(&sk, &tx0.hash);
+        let (utxo_set, mut tx, _) = make_byron_utxo_tx_with_root(&root);
+        let mut account = vec![0xe1u8]; // reward address, key hash, mainnet
+        account.extend_from_slice(&root);
+        tx.body.withdrawals.insert(account, Lovelace(0));
+        let withdrawal_errors = |errors: &[ValidationError]| {
+            errors
+                .iter()
+                .filter(|e| matches!(e, ValidationError::MissingWithdrawalWitness(_)))
+                .count()
+        };
+        let control = byron_errors(&utxo_set, &tx);
+        assert_eq!(withdrawal_errors(&control), 1, "control {control:?}");
+        tx.witness_set.bootstrap_witnesses.push(bw);
+        let errors = byron_errors(&utxo_set, &tx);
+        assert_eq!(withdrawal_errors(&errors), 0, "got {errors:?}");
+    }
+
+    #[test]
+    fn bootstrap_witness_covers_a_voter_credential() {
+        let sk = dugite_crypto::keys::PaymentSigningKey::generate();
+        let (_, tx0, _) = make_byron_utxo_tx_with_root(&[0u8; 28]);
+        let (bw, root) = bootstrap_witness_and_root(&sk, &tx0.hash);
+        let (utxo_set, mut tx, _) = make_byron_utxo_tx_with_root(&root);
+        // A voter with no votes cast: only the voter's witness requirement is
+        // under test (the check reports it as MissingCertificateWitness).
+        tx.body.voting_procedures.insert(
+            dugite_primitives::transaction::Voter::DRep(Credential::VerificationKey(
+                Hash28::from_bytes(root),
+            )),
+            BTreeMap::new(),
+        );
+        let control = byron_errors(&utxo_set, &tx);
+        assert_eq!(
+            certificate_witness_errors(&control),
+            1,
+            "control {control:?}"
+        );
+        tx.witness_set.bootstrap_witnesses.push(bw);
+        let errors = byron_errors(&utxo_set, &tx);
+        assert_eq!(certificate_witness_errors(&errors), 0, "got {errors:?}");
     }
 
     // -----------------------------------------------------------------------
