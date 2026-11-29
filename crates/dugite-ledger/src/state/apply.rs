@@ -2500,6 +2500,7 @@ impl LedgerState {
                 prev_protocol_params: self.epochs.prev_protocol_params.clone(),
                 prev_d: self.epochs.prev_d.clone(),
                 prev_protocol_version_major: self.epochs.prev_protocol_version_major,
+                non_myopic: self.epochs.non_myopic.clone(),
                 pending_pp_updates_cleared: self.epochs.pending_pp_updates.is_empty()
                     && self.epochs.future_pp_updates.is_empty(),
                 epoch_nonce: self.consensus.epoch_nonce,

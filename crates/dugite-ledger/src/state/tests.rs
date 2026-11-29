@@ -19014,3 +19014,203 @@ fn test_apply_block_pool_reregistration_with_operator_witness_is_not_flagged() {
          log was:\n{logs}"
     );
 }
+
+// ── #1284: a reconstruction across an epoch boundary ──────────────────────
+
+/// A rollback whose target is after an epoch boundary, with the LedgerSeq
+/// anchored before it, restores the stake-pool ranking accumulator
+/// (`esNonMyopic`) that the boundary installed, not the anchor's (#1284).
+#[test]
+fn rollback_via_seq_restores_non_myopic_installed_at_a_boundary() {
+    let params = ProtocolParameters::mainnet_defaults();
+    let mut state = LedgerState::new(params);
+    state.epoch_length = 100;
+    state.shelley_transition_epoch = 0;
+    state.byron_epoch_length = 0;
+    state.epochs.reserves = Lovelace(10_000_000_000_000_000);
+    // The reward pulser starts at the first block after this many slots of
+    // an epoch; the boundary after it applies the reward update.
+    state.randomness_stabilisation_window = 40;
+    let mut seq = crate::ledger_seq::LedgerSeq::with_defaults(state.clone_without_utxos(), 1000);
+
+    let mut prev = Hash32::ZERO;
+    let mut live: Vec<(Point, crate::state::non_myopic::NonMyopic)> = Vec::new();
+    for (i, slot) in [50u64, 90, 150, 190, 250, 290, 350, 390, 450]
+        .iter()
+        .enumerate()
+    {
+        let b = make_test_block(*slot, i as u64 + 1, prev, vec![]);
+        let d = state
+            .apply_block_with_delta(&b, BlockValidationMode::ApplyOnly)
+            .unwrap();
+        seq.push(d);
+        prev = *b.hash();
+        live.push((
+            Point::Specific(SlotNo(*slot), prev),
+            state.epochs.non_myopic.clone(),
+        ));
+    }
+    let anchor_nm = crate::state::non_myopic::NonMyopic::default();
+    let changed = live
+        .iter()
+        .position(|(_, nm)| *nm != anchor_nm)
+        .expect("control: a boundary installed a new non_myopic");
+    assert!(changed + 1 < live.len(), "control: a block after it");
+    let (target, want) = live[changed].clone();
+    let n = state
+        .rollback_via_seq(&mut seq, &target)
+        .expect("the target is in the window");
+    assert!(n >= 1);
+    assert_eq!(state.tip.point, target);
+    assert_eq!(
+        state.epochs.non_myopic, want,
+        "the rollback must restore the non_myopic of the target, not the anchor's"
+    );
+}
+
+/// A rollback whose target is after an epoch boundary, with the LedgerSeq
+/// anchored mid-pulse in the epoch before, must not hand the target the
+/// anchor's in-flight reward fold: the boundary consumed it, and resuming it
+/// at the next boundary would fold against a rotated GO snapshot (#1284).
+#[test]
+fn rollback_via_seq_does_not_resurrect_a_consumed_reward_fold() {
+    let params = ProtocolParameters::mainnet_defaults();
+    let mut state = LedgerState::new(params);
+    state.epoch_length = 100;
+    state.shelley_transition_epoch = 0;
+    state.byron_epoch_length = 0;
+    state.epochs.reserves = Lovelace(10_000_000_000_000_000);
+    state.randomness_stabilisation_window = 40;
+
+    let mut prev = Hash32::ZERO;
+    let mut block_no = 0;
+    let mut apply = |state: &mut LedgerState, slot: u64| {
+        block_no += 1;
+        let b = make_test_block(slot, block_no, prev, vec![]);
+        let d = state
+            .apply_block_with_delta(&b, BlockValidationMode::ApplyOnly)
+            .unwrap();
+        prev = *b.hash();
+        (Point::Specific(SlotNo(slot), prev), d)
+    };
+    // Into epoch 0's pulse, then anchor there.
+    for slot in [50u64, 60, 70] {
+        apply(&mut state, slot);
+    }
+    let anchored_fold = state.epochs.rupd_fold.fold.is_some();
+    let mut seq = crate::ledger_seq::LedgerSeq::with_defaults(state.clone_without_utxos(), 1000);
+    let mut live = Vec::new();
+    for slot in [90u64, 120, 130] {
+        let (p, d) = apply(&mut state, slot);
+        seq.push(d);
+        live.push((p, state.epochs.rupd_fold.fold.is_some()));
+    }
+    assert!(anchored_fold, "control: the anchor is mid-pulse");
+    let (target, want) = live[1].clone();
+    assert!(!want, "control: the boundary consumed the fold");
+    state
+        .rollback_via_seq(&mut seq, &target)
+        .expect("the target is in the window");
+    assert_eq!(state.tip.point, target);
+    assert_eq!(
+        state.epochs.rupd_fold.fold.is_some(),
+        want,
+        "the rollback must not restore the anchor's consumed reward fold"
+    );
+}
+
+/// A failed apply restores the seq tip, which a boundary inside the window
+/// separates from its anchor: the boundary's `non_myopic` must survive
+/// (#1284).
+#[test]
+fn restore_after_failed_apply_keeps_non_myopic_after_a_boundary() {
+    let params = ProtocolParameters::mainnet_defaults();
+    let mut state = LedgerState::new(params);
+    state.epoch_length = 100;
+    state.shelley_transition_epoch = 0;
+    state.byron_epoch_length = 0;
+    state.epochs.reserves = Lovelace(10_000_000_000_000_000);
+    state.randomness_stabilisation_window = 40;
+    let mut seq = crate::ledger_seq::LedgerSeq::with_defaults(state.clone_without_utxos(), 1000);
+    let mut prev = Hash32::ZERO;
+    for (i, slot) in [50u64, 90, 150, 160].iter().enumerate() {
+        let b = make_test_block(*slot, i as u64 + 1, prev, vec![]);
+        let d = state
+            .apply_block_with_delta(&b, BlockValidationMode::ApplyOnly)
+            .unwrap();
+        seq.push(d);
+        prev = *b.hash();
+    }
+    let live = state.epochs.non_myopic.clone();
+    assert_ne!(
+        live,
+        crate::state::non_myopic::NonMyopic::default(),
+        "control"
+    );
+    assert!(state.restore_after_failed_apply(&seq));
+    assert_eq!(
+        state.epochs.non_myopic, live,
+        "a failed apply must leave non_myopic as it was"
+    );
+}
+
+/// A rollback into the middle of a reward pulse, then the same blocks again
+/// through the boundary, gives the reward update the live chain computed:
+/// dropping the in-flight fold (as a restart does) changes no value.
+#[test]
+fn a_rollback_mid_pulse_then_replay_reaches_the_same_boundary() {
+    let params = ProtocolParameters::mainnet_defaults();
+    let mut state = LedgerState::new(params);
+    state.epoch_length = 100;
+    state.shelley_transition_epoch = 0;
+    state.byron_epoch_length = 0;
+    state.epochs.reserves = Lovelace(10_000_000_000_000_000);
+    state.randomness_stabilisation_window = 40;
+    let slots = [50u64, 60, 70, 80, 90, 150, 160];
+    let mut blocks = Vec::new();
+    let mut prev = Hash32::ZERO;
+    for (i, slot) in slots.iter().enumerate() {
+        let b = make_test_block(*slot, i as u64 + 1, prev, vec![]);
+        prev = *b.hash();
+        blocks.push(b);
+    }
+    // The first block anchors the window, before the pulse.
+    state
+        .apply_block_with_delta(&blocks[0], BlockValidationMode::ApplyOnly)
+        .unwrap();
+    let mut seq = crate::ledger_seq::LedgerSeq::with_defaults(state.clone_without_utxos(), 1000);
+    for b in &blocks[1..] {
+        let d = state
+            .apply_block_with_delta(b, BlockValidationMode::ApplyOnly)
+            .unwrap();
+        seq.push(d);
+    }
+    let live = (
+        state.epoch,
+        state.epochs.treasury,
+        state.epochs.reserves,
+        state.epochs.non_myopic.clone(),
+        state.epochs.rupd_snapshot.is_some(),
+    );
+    assert!(live.0 .0 >= 1, "control: the chain crossed a boundary");
+    // Back to slot 70, mid-pulse in epoch 0, and forward again.
+    let target = Point::Specific(SlotNo(70), *blocks[2].hash());
+    state
+        .rollback_via_seq(&mut seq, &target)
+        .expect("the target is in the window");
+    assert!(state.epochs.rupd_monetary.is_some(), "control: mid-pulse");
+    for b in &blocks[3..] {
+        let d = state
+            .apply_block_with_delta(b, BlockValidationMode::ApplyOnly)
+            .unwrap();
+        seq.push(d);
+    }
+    let replayed = (
+        state.epoch,
+        state.epochs.treasury,
+        state.epochs.reserves,
+        state.epochs.non_myopic.clone(),
+        state.epochs.rupd_snapshot.is_some(),
+    );
+    assert_eq!(replayed, live);
+}
