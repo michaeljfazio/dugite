@@ -11,7 +11,10 @@
 //! Each case is driven through `decode_block` and `evaluate_plutus_scripts` at PV12, with a
 //! Plutus V2 always-succeeds validator so a real redeemer is evaluated.
 
-use dugite_ledger::plutus::{evaluate_plutus_scripts, SlotConfig};
+use dugite_ledger::plutus::{
+    capture_phase2_work_item, evaluate_plutus_scripts, evaluate_plutus_scripts_with_reports,
+    run_phase2_parallel, run_phase2_parallel_pooled, SlotConfig,
+};
 use dugite_ledger::utxo::UtxoSet;
 use dugite_primitives::hash::{blake2b_224, Hash32};
 use dugite_primitives::transaction::TransactionInput;
@@ -123,7 +126,25 @@ fn build(native: &[u8], at: Where) -> (Vec<u8>, Vec<u8>) {
     (blk, out)
 }
 
-fn run(native: &[u8], at: Where) -> Result<(), String> {
+/// The phase-2 entry points block apply and the RPC use. `parallel-verification` is a
+/// default feature, so block apply goes through `capture_phase2_work_item` and the rayon
+/// runners; `evaluate_plutus_scripts_with_reports` serves evaluate-tx style callers.
+#[derive(Clone, Copy, Debug)]
+enum Runner {
+    Sequential,
+    Reports,
+    CaptureAndParallel,
+    CaptureAndPooled,
+}
+
+const RUNNERS: [Runner; 4] = [
+    Runner::Sequential,
+    Runner::Reports,
+    Runner::CaptureAndParallel,
+    Runner::CaptureAndPooled,
+];
+
+fn run(native: &[u8], at: Where, runner: Runner) -> Result<(), String> {
     let (blk, out_cbor) = build(native, at);
     let block = decode_block(&blk).map_err(|e| format!("decode_block: {e}"))?;
     let tx = &block.transactions[0];
@@ -137,31 +158,54 @@ fn run(native: &[u8], at: Where) -> Result<(), String> {
     };
     assert_eq!(tx.body.inputs, vec![input.clone()]);
     utxo.insert(input, output);
-    evaluate_plutus_scripts(
-        tx,
-        &utxo,
-        None,
-        (14_000_000, 2_000_000),
-        &SlotConfig::preview(),
-        12,
-    )
-    .map_err(|e| e.to_string())
+    let budget = (14_000_000, 2_000_000);
+    let slot_config = SlotConfig::preview();
+    match runner {
+        Runner::Sequential => evaluate_plutus_scripts(tx, &utxo, None, budget, &slot_config, 12)
+            .map_err(|e| e.to_string()),
+        Runner::Reports => {
+            let reports =
+                evaluate_plutus_scripts_with_reports(tx, &utxo, None, budget, &slot_config, 12)
+                    .map_err(|e| e.to_string())?;
+            assert_eq!(reports.len(), 1, "one redeemer evaluated");
+            Ok(())
+        }
+        Runner::CaptureAndParallel | Runner::CaptureAndPooled => {
+            let item = capture_phase2_work_item(0, tx, &utxo, None, budget, slot_config, 12);
+            assert!(item.utxo_complete, "every input resolved");
+            let outcome = match runner {
+                Runner::CaptureAndParallel => run_phase2_parallel(vec![item]).remove(0),
+                _ => run_phase2_parallel_pooled(vec![vec![item]])
+                    .remove(0)
+                    .remove(0),
+            };
+            outcome.result.map_err(|e| e.to_string())
+        }
+    }
 }
 
 /// Control: a legal native script, so the harness itself evaluates the redeemer.
 #[test]
 fn control_dijkstra_block_without_tag6_evaluates() {
-    for at in [Where::Witness, Where::ReferenceScript] {
-        run(&plain_script(), at).unwrap_or_else(|e| panic!("control failed: {e}"));
+    for runner in RUNNERS {
+        for at in [Where::Witness, Where::ReferenceScript] {
+            run(&plain_script(), at, runner)
+                .unwrap_or_else(|e| panic!("control {runner:?} failed: {e}"));
+        }
     }
 }
 
 #[test]
 fn dijkstra_block_with_tag6_witness_script_evaluates() {
-    run(&tag6_script(), Where::Witness).unwrap_or_else(|e| panic!("{e}"));
+    for runner in RUNNERS {
+        run(&tag6_script(), Where::Witness, runner).unwrap_or_else(|e| panic!("{runner:?}: {e}"));
+    }
 }
 
 #[test]
 fn dijkstra_block_with_tag6_reference_script_on_the_spent_output_evaluates() {
-    run(&tag6_script(), Where::ReferenceScript).unwrap_or_else(|e| panic!("{e}"));
+    for runner in RUNNERS {
+        run(&tag6_script(), Where::ReferenceScript, runner)
+            .unwrap_or_else(|e| panic!("{runner:?}: {e}"));
+    }
 }
