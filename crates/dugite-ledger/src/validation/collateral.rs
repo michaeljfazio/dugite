@@ -764,7 +764,15 @@ pub(crate) fn check_script_redeemers(
         // The policy hash IS the script hash for a proposing purpose — it is
         // the constitution guardrail script the action must satisfy.
         if let Some(policy) = govaction_policy_hash(&proposal.gov_action) {
-            if !propose_indices.contains(&(idx as u32)) {
+            // `hasExactSetOfRedeemers` keeps a needed purpose only when its
+            // script is PROVIDED and is not native
+            // (`Just script <- [Map.lookup sh scriptsProvided]`,
+            // `not (isNativeScript script)`); a guardrail script that is
+            // absent (a missing-witness failure, reported elsewhere) or native
+            // needs no redeemer. Required now that this check also runs for
+            // transactions that carry no Plutus witness at all (#1288).
+            let provided_plutus = script_versions.get(policy).copied().unwrap_or(0) > 0;
+            if provided_plutus && !propose_indices.contains(&(idx as u32)) {
                 errors.push(ValidationError::MissingRedeemer {
                     tag: "Propose".to_string(),
                     index: idx as u32,

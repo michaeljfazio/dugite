@@ -7526,7 +7526,11 @@ mod tests {
         use dugite_primitives::hash::ScriptHash;
         use dugite_primitives::transaction::{GovAction, ProposalProcedure, ProtocolParamUpdate};
 
-        let policy_script_hash: ScriptHash = Hash28::from_bytes([0xF0; 28]);
+        // The guardrail script must actually be PROVIDED (it is the witness-set
+        // script below): `hasExactSetOfRedeemers` only demands a redeemer for a
+        // needed purpose whose script is provided and not native (#1288).
+        let policy_script_hash: ScriptHash =
+            dugite_primitives::hash::blake2b_224_tagged(3, &[0xF1]);
 
         let mut utxo_set = UtxoSet::new();
         let input = TransactionInput {
@@ -7645,7 +7649,11 @@ mod tests {
         use dugite_primitives::hash::ScriptHash;
         use dugite_primitives::transaction::{GovAction, ProposalProcedure};
 
-        let policy_script_hash: ScriptHash = Hash28::from_bytes([0xF2; 28]);
+        // The guardrail script must actually be PROVIDED (it is the witness-set
+        // script below): `hasExactSetOfRedeemers` only demands a redeemer for a
+        // needed purpose whose script is provided and not native (#1288).
+        let policy_script_hash: ScriptHash =
+            dugite_primitives::hash::blake2b_224_tagged(3, &[0xF3]);
 
         let mut utxo_set = UtxoSet::new();
         let input = TransactionInput {

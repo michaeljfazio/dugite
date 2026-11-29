@@ -1004,7 +1004,9 @@ pub fn evaluate_plutus_scripts_with_reports(
         .collect())
 }
 
-/// Check if a transaction contains any Plutus scripts (in witnesses or reference inputs)
+/// Check if a transaction carries Plutus scripts in its witness set, or any
+/// redeemers. Does NOT resolve reference scripts (that needs the UTxO set), so
+/// it is only a cheap hint for reporting; validation does not use it.
 pub fn has_plutus_scripts(tx: &Transaction) -> bool {
     !tx.witness_set.plutus_v1_scripts.is_empty()
         || !tx.witness_set.plutus_v2_scripts.is_empty()
