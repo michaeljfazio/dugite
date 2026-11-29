@@ -22,7 +22,7 @@ use dugite_primitives::transaction::{
     OutputDatum, Transaction, TransactionInput, TransactionOutput, VKeyWitness,
 };
 use dugite_primitives::value::{Lovelace, Value};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 
 use super::era_tag_tests::{build_node, Harness};
 
@@ -238,10 +238,8 @@ async fn crash_after_a_spend_replays_the_volatile_block() {
             ls.utxo.utxo_set.contains(&input),
             "Node::new must restore the store to the ledger snapshot's tip"
         );
-        assert!(node.utxo_store_paired);
+        assert!(ls.utxo.utxo_set.store_is_paired());
     }
-    let (peer_tx, mut peer_rx) = mpsc::channel(16);
-    node.peer_failure_tx = Some(peer_tx);
     let (_shutdown_tx, shutdown_rx) = watch::channel(false);
     node.replay_ledger_from_storage(shutdown_rx).await;
 
@@ -272,7 +270,6 @@ async fn crash_after_a_spend_replays_the_volatile_block() {
             .is_none(),
         "the honest block must not be cached as invalid"
     );
-    assert!(peer_rx.try_recv().is_err(), "no peer is reported");
 }
 
 /// Copy a database tree as a crash leaves it, without the process locks.

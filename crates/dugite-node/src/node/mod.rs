@@ -576,14 +576,25 @@ pub(crate) fn undo_failed_block_apply(
 /// body (dugite does not check the Byron body proof) or a block without its
 /// raw bytes is never proven bound.
 pub(crate) fn body_bound_to_header(block: &dugite_primitives::block::Block) -> bool {
+    block
+        .raw_cbor
+        .as_deref()
+        .is_some_and(|raw| stored_body_bound_to_header(block, raw))
+}
+
+/// As [`body_bound_to_header`], for `block` decoded from the stored bytes
+/// `cbor`. Byron bodies have no body hash, so they are never bound.
+pub(crate) fn stored_body_bound_to_header(
+    block: &dugite_primitives::block::Block,
+    cbor: &[u8],
+) -> bool {
     block.era.is_shelley_based()
-        && block.raw_cbor.as_deref().is_some_and(|raw| {
-            dugite_consensus::praos::validate_block_body_hash(&block.header, raw).is_ok()
-        })
+        && dugite_consensus::praos::validate_block_body_hash(&block.header, cbor).is_ok()
 }
 
 /// Put a just-attached on-disk UTxO store back at the loaded ledger
-/// snapshot's tip, and say whether it provably sits there.
+/// snapshot's tip, and record whether it provably sits there
+/// (`UtxoSet::store_is_paired`).
 ///
 /// After a crash the store is ahead of the ledger snapshot: its WAL replays
 /// on open and memtable flushes land between snapshots, so it already holds
@@ -596,13 +607,13 @@ pub(crate) fn body_bound_to_header(block: &dugite_primitives::block::Block) -> b
 /// A ledger at Origin needs nothing: the store was wiped above and is seeded
 /// from genesis. When the pair cannot be proven (a "ledger" LSM snapshot from
 /// before snapshots carried their tip, or one whose ledger snapshot was never
-/// written), the store is left alone and `false` is returned; the startup
+/// written), the store is left alone and marked unpaired; the startup
 /// replay then re-applies the VolatileDB with `ApplyOnly`, which converges an
 /// ahead store, as it did before startup validation existed. A failed restore
 /// exits: the store's contents are then unknown.
-fn restore_utxo_store_at_open(ledger: &mut LedgerState) -> bool {
+fn restore_utxo_store_at_open(ledger: &mut LedgerState) {
     if ledger.tip.point == Point::Origin {
-        return true;
+        return;
     }
     match ledger.restore_utxo_store_to_ledger_snapshot() {
         Ok(dugite_ledger::state::UtxoStoreRestore::Restored) => {
@@ -610,9 +621,8 @@ fn restore_utxo_store_at_open(ledger: &mut LedgerState) -> bool {
                 utxos = ledger.utxo.utxo_set.len(),
                 "UTxO store restored to the ledger snapshot's tip"
             );
-            true
         }
-        Ok(dugite_ledger::state::UtxoStoreRestore::NoStore) => true,
+        Ok(dugite_ledger::state::UtxoStoreRestore::NoStore) => {}
         Ok(dugite_ledger::state::UtxoStoreRestore::Unpaired { label }) => {
             warn!(
                 utxo_snapshot = label.as_deref().unwrap_or("none"),
@@ -620,7 +630,6 @@ fn restore_utxo_store_at_open(ledger: &mut LedgerState) -> bool {
                 "UTxO store snapshot does not pair with the ledger snapshot; the startup \
                  replay will re-apply VolatileDB blocks without validation"
             );
-            false
         }
         Err(e) => {
             error!("UTxO store restore failed: {e}; exiting, the store's state is unknown");
@@ -1113,10 +1122,6 @@ pub struct Node {
     ///
     /// Matches Haskell's `copyToImmutableDB` in Background.hs.
     pub(crate) copy_to_immutable: CopyToImmutable,
-    /// Whether the UTxO set was proven to sit at the ledger tip when the node
-    /// opened (see `restore_utxo_store_at_open`). The startup replay validates
-    /// VolatileDB blocks only when it is.
-    pub(crate) utxo_store_paired: bool,
 
     /// Deferred GC for VolatileDB entries after copy-to-immutable.
     ///
@@ -2235,10 +2240,6 @@ impl Node {
             }
         }
 
-        // Whether the UTxO set provably sits at the ledger tip, so the startup
-        // replay may validate VolatileDB blocks against it. Only an LSM store
-        // can be elsewhere; see `restore_utxo_store_at_open`.
-        let mut utxo_store_paired = true;
         // Wire up on-disk UTxO store if LSM backend is configured
         if matches!(
             args.storage_config.utxo.backend,
@@ -2347,9 +2348,20 @@ impl Node {
                     ledger.attach_utxo_store(store);
                     // Before anything is derived from the store (the stake
                     // rebuild below, the replay).
-                    utxo_store_paired = restore_utxo_store_at_open(&mut ledger);
+                    restore_utxo_store_at_open(&mut ledger);
                 }
                 Err(e) => {
+                    // An LSM-mode ledger snapshot carries no UTxOs: they are
+                    // in the store. Running on with an empty in-memory set
+                    // would reject every honest spend as a missing input.
+                    if ledger.tip.point != Point::Origin && ledger.utxo.utxo_set.is_empty() {
+                        error!(
+                            "Failed to open UTxO store at {}: {e}. The ledger snapshot \
+                             holds no UTxOs, so the UTxO set is unknown; exiting.",
+                            utxo_path.display()
+                        );
+                        std::process::exit(1);
+                    }
                     warn!(
                         "Failed to open UTxO store at {}: {e}, continuing with in-memory UTxOs",
                         utxo_path.display()
@@ -3150,7 +3162,6 @@ impl Node {
             // For fresh nodes without genesis config, consensus defaults to
             // 2160 (mainnet/preview/preprod all use k=2160).
             copy_to_immutable: CopyToImmutable::new(consensus_security_param as usize),
-            utxo_store_paired,
             gc_scheduler: GcScheduler::new(),
             // Slot-based snapshot interval = k * 2 (#701, Haskell defInterval).
             // For mainnet/preprod k=2160 → 4320 slots ≈ 72 min.
@@ -6865,6 +6876,44 @@ impl Node {
     /// copy is fetched afresh rather than met with `AlreadyKnown`. Leaving
     /// them made the honest block's child a fork through the bad copy, and
     /// fork replay then blacklisted the hash.
+    /// Deal with a block read back from the ChainDB that the ledger rejected,
+    /// in the startup replay or a fork replay. `cbor` is the stored bytes.
+    ///
+    /// A wrong era tag is outside the body hash, so a re-tagged copy of an
+    /// honest block passes the binding check: the copy is discarded and its
+    /// hash never cached. Otherwise the hash is cached invalid only when the
+    /// stored body is bound to the header: only then is the failure a
+    /// property of the block the hash names. An unbound body (a substituted
+    /// copy, or a Byron body, which has no body hash to check) is discarded,
+    /// so the honest block stays adoptable. Haskell records invalid blocks
+    /// only for bodies it fetched against a validated header
+    /// (`ChainSel.validateCandidate`, ouroboros-consensus 4.2.1.0 `82ecba32`).
+    pub(crate) async fn reject_stored_block(
+        &self,
+        block: &dugite_primitives::block::Block,
+        cbor: &[u8],
+        error: &dugite_ledger::state::LedgerError,
+        parent: &dugite_primitives::block::Point,
+        reason: &str,
+    ) {
+        let hash = block.header.header_hash;
+        if matches!(
+            error,
+            dugite_ledger::state::LedgerError::WrongBlockEra { .. }
+        ) {
+            self.metrics
+                .header_validation_failures_total
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.discard_wrong_era_block(hash, parent, WrongEraCulprit::StoredBytes(cbor))
+                .await;
+        } else if stored_body_bound_to_header(block, cbor) {
+            self.abandon_failed_fork(hash, reason, parent).await;
+        } else {
+            self.discard_unbound_copy(hash, parent, WrongEraCulprit::StoredBytes(cbor))
+                .await;
+        }
+    }
+
     async fn discard_unbound_copy(
         &self,
         bad_hash: dugite_primitives::hash::Hash32,
@@ -7504,40 +7553,14 @@ impl Node {
                                         // Release the ledger lock before abandon_failed_fork
                                         // (it re-acquires ledger + chain_db).
                                         drop(ls);
-                                        if matches!(
-                                            e,
-                                            dugite_ledger::state::LedgerError::WrongBlockEra { .. }
-                                        ) {
-                                            self.metrics
-                                                .header_validation_failures_total
-                                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                            self.discard_wrong_era_block(
-                                                fork_block.header.header_hash,
-                                                &rollback_point,
-                                                WrongEraCulprit::StoredBytes(&cbor),
-                                            )
-                                            .await;
-                                            return ForkSwitchOutcome::Aborted;
-                                        }
-                                        // A Shelley body passed the body-hash
-                                        // check above, against these bytes; a
-                                        // Byron body is never checked, so its
-                                        // failure does not condemn the hash.
-                                        if fork_block.era.is_shelley_based() {
-                                            self.abandon_failed_fork(
-                                                fork_block.header.header_hash,
-                                                "fork replay: ledger apply failed",
-                                                &rollback_point,
-                                            )
-                                            .await;
-                                        } else {
-                                            self.discard_unbound_copy(
-                                                fork_block.header.header_hash,
-                                                &rollback_point,
-                                                WrongEraCulprit::StoredBytes(&cbor),
-                                            )
-                                            .await;
-                                        }
+                                        self.reject_stored_block(
+                                            &fork_block,
+                                            &cbor,
+                                            &e,
+                                            &rollback_point,
+                                            "fork replay: ledger apply failed",
+                                        )
+                                        .await;
                                         return ForkSwitchOutcome::Aborted;
                                     }
                                 }
@@ -11605,6 +11628,8 @@ mod body_binding_tests;
 mod era_tag_tests;
 #[cfg(test)]
 mod startup_replay_tests;
+#[cfg(test)]
+mod utxo_pairing_tests;
 
 #[cfg(test)]
 mod tests {
@@ -12203,12 +12228,22 @@ mod tests {
             "an unchecked body is not bound"
         );
 
+        // The stored-bytes form, which the startup and fork replays use.
+        assert!(super::stored_body_bound_to_header(&block, &cbor));
+        assert!(!super::stored_body_bound_to_header(
+            &substituted,
+            substituted.raw_cbor.as_deref().unwrap()
+        ));
+
         let mut byron = block;
         byron.era = dugite_primitives::era::Era::Byron;
         assert!(
             !super::body_bound_to_header(&byron),
             "a Byron body is never bound"
         );
+        // A fork replay must not condemn a Byron hash even when the stored
+        // bytes would pass a Shelley body-hash check.
+        assert!(!super::stored_body_bound_to_header(&byron, &cbor));
     }
 
     /// Regression test: BlockProvider methods must not panic when called

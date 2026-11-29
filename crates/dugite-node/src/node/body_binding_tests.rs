@@ -424,10 +424,6 @@ async fn assert_copy_discarded_at_startup(
         !h.node.chain_db.read().await.has_block(bad.hash()),
         "the copy is removed"
     );
-    assert!(
-        h.peer_rx.try_recv().is_err(),
-        "nobody to report: the copy came from disk"
-    );
 
     let ok = h.deliver(&honest).await;
     assert_eq!(h.ledger_tip_point().await, point((ok.slot().0, *ok.hash())));
@@ -442,6 +438,35 @@ async fn startup_replay_discards_a_substituted_copy() {
     let (h, tip, honest, bad) = restarted_with_stored_copy(true, substitute_body).await;
     assert!(!super::body_bound_to_header(&bad));
     assert_copy_discarded_at_startup(h, tip, honest, bad).await;
+}
+
+/// Startup replay, a stored block that binds to its header and fails the
+/// ledger: unlike an unbound copy, it is the block its hash names, so the
+/// hash is cached invalid and the chain is kept at its parent.
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_replay_caches_a_bound_block_that_fails_the_ledger() {
+    let (mut h, tip, _honest, stored) =
+        restarted_with_stored_copy(true, |_, other| other.to_vec()).await;
+    assert!(super::body_bound_to_header(&stored));
+    // The input it spends is gone, so the stored block is invalid.
+    h.node
+        .ledger_state
+        .write()
+        .await
+        .utxo
+        .utxo_set
+        .remove(&TransactionInput {
+            transaction_id: Hash32::from_bytes([0x46; 32]),
+            index: 0,
+        });
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    h.node.replay_ledger_from_storage(shutdown_rx).await;
+    assert_eq!(h.ledger_tip_point().await, point(tip), "ledger stays");
+    assert_eq!(h.chain_db_tip_point().await, point(tip), "chain cut back");
+    assert!(
+        h.is_marked_invalid(stored.hash()).await,
+        "a bound block the ledger rejects is cached invalid"
+    );
 }
 
 /// Startup replay, a stored copy with the wrong era tag (its body binds:

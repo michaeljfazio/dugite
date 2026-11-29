@@ -106,6 +106,17 @@ pub fn validate_genesis_blocks(
     Ok(())
 }
 
+/// Outcome of [`Node::adopt_paired_snapshot`].
+pub(crate) enum PairedSnapshot {
+    /// The ledger and the UTxO store are now at this snapshot's tip.
+    Adopted { slot: u64, path: std::path::PathBuf },
+    /// No canonical ledger snapshot at or before the target has a UTxO store
+    /// snapshot saved with it. Nothing was changed.
+    NoPair,
+    /// A snapshot could not be loaded or restored. Nothing was changed.
+    Failed(String),
+}
+
 // ─── Node impl: sync loop ─────────────────────────────────────────────────────
 
 impl Node {
@@ -282,6 +293,77 @@ impl Node {
     /// See the 2026-04-21 fix for the original cascade bug this guards against.
     pub async fn handle_ledger_rollback(&self, rollback_point: &Point) -> bool {
         self.handle_rollback_inner(rollback_point).await
+    }
+
+    /// Mark an unpaired UTxO store paired once it and the ledger have both
+    /// reached the ChainDB tip.
+    ///
+    /// An unpaired store at startup is ahead of the ledger snapshot, at a
+    /// point on the stored chain: every block it applied was stored first.
+    /// Re-applying the chain from the ledger snapshot with `ApplyOnly`
+    /// re-inserts outputs it already holds and spends them again in the same
+    /// blocks, so once the replay passes the store's own position (the
+    /// ChainDB tip is at or after it) the two agree. Until then nothing may
+    /// label a store snapshot with the ledger tip.
+    ///
+    /// Not covered: a power loss that keeps store writes but loses the
+    /// ChainDB's, which leaves the store ahead of every stored block.
+    pub(crate) async fn pair_utxo_store_at_chain_tip(&self, chain_tip: &Point) {
+        let mut ls = self.ledger_state.write().await;
+        if ls.utxo.utxo_set.store_is_paired() || ls.tip.point != *chain_tip {
+            return;
+        }
+        ls.utxo.utxo_set.set_store_paired(true);
+        info!(
+            tip = %dugite_ledger::state::utxo_snapshot_label(chain_tip),
+            "UTxO store and ledger have both reached the ChainDB tip; the store \
+             holds the UTxO set at the ledger tip again"
+        );
+    }
+
+    /// Put the ledger, and the UTxO store with it, at the newest canonical
+    /// ledger snapshot at or before `target_slot` that has a UTxO store
+    /// snapshot saved at the same tip.
+    ///
+    /// An LSM-mode ledger snapshot holds no UTxOs, so it is usable only with
+    /// the store snapshot that pairs with it; any other store state would
+    /// leave UTxOs of blocks the ledger no longer has, or lose ones it needs.
+    /// With the in-memory backend every snapshot carries its own UTxO set.
+    /// The ledger is not changed unless `Adopted` is returned.
+    pub(crate) async fn adopt_paired_snapshot(&self, target_slot: u64) -> PairedSnapshot {
+        let mut bound = target_slot;
+        // Each candidate is a full snapshot load; a few is all that exists.
+        for _ in 0..8 {
+            let path = {
+                let db = self.chain_db.read().await;
+                self.find_best_snapshot_for_rollback(bound, Some(&*db))
+            };
+            let Some(path) = path else {
+                return PairedSnapshot::NoPair;
+            };
+            let snapshot = match dugite_ledger::LedgerState::load_snapshot(&path) {
+                Ok(snapshot) => snapshot,
+                Err(e) => return PairedSnapshot::Failed(format!("{}: {e}", path.display())),
+            };
+            let slot = snapshot.tip.point.slot().map(|s| s.0).unwrap_or(0);
+            let mut ls = self.ledger_state.write().await;
+            match tokio::task::block_in_place(|| ls.adopt_snapshot_with_utxo_store(snapshot)) {
+                Ok(true) => return PairedSnapshot::Adopted { slot, path },
+                Ok(false) => {
+                    debug!(
+                        snapshot = %path.display(),
+                        "Ledger snapshot has no UTxO store snapshot saved with it; trying an older one"
+                    );
+                }
+                Err(e) => return PairedSnapshot::Failed(e.to_string()),
+            }
+            drop(ls);
+            match slot.checked_sub(1) {
+                Some(older) => bound = older,
+                None => return PairedSnapshot::NoPair,
+            }
+        }
+        PairedSnapshot::NoPair
     }
 
     /// Re-anchor the `LedgerSeq` on the live ledger state, discarding the
@@ -554,110 +636,42 @@ impl Node {
             // Pass the ChainDB to verify that candidate snapshots are on the
             // canonical chain — fork snapshots must not be used as rollback
             // base states (they would corrupt UTxO state permanently).
-            let best_snapshot = {
-                let db = self.chain_db.read().await;
-                self.find_best_snapshot_for_rollback(rollback_slot, Some(&*db))
+            let adopted = self.adopt_paired_snapshot(rollback_slot).await;
+            let best_snapshot = match &adopted {
+                PairedSnapshot::Adopted { path, .. } => Some(path.clone()),
+                _ => None,
             };
+            if let PairedSnapshot::NoPair = adopted {
+                if self.ledger_state.read().await.utxo.utxo_set.has_store() {
+                    error!(
+                        rollback_slot,
+                        "Rollback: no ledger snapshot at or before the target has a UTxO \
+                         store snapshot saved with it, so the UTxO set there cannot be \
+                         rebuilt. Aborting rollback; ledger state preserved."
+                    );
+                    return false;
+                }
+            }
+            if let PairedSnapshot::Failed(e) = &adopted {
+                error!(
+                    rollback_slot,
+                    "Failed to load ledger snapshot for rollback: {e}. Aborting rollback; \
+                     ledger state preserved. Operator should inspect the snapshot file or \
+                     restart from a known-good Mithril import."
+                );
+                return false;
+            }
 
             if let Some(snapshot_path) = best_snapshot {
-                match dugite_ledger::LedgerState::load_snapshot(&snapshot_path) {
-                    Ok(snapshot_state) => {
-                        let snapshot_slot =
-                            snapshot_state.tip.point.slot().map(|s| s.0).unwrap_or(0);
-
-                        // ─────────────────────────────────────────────────────
-                        // CRITICAL: UTxO store must be rebuilt from the snapshot,
-                        // NOT reused from the pre-rollback state.
-                        //
-                        // The previous approach (detach + re-attach the live store)
-                        // was fundamentally broken:
-                        //
-                        //   1. The live store contains UTxOs from blocks BEYOND the
-                        //      rollback point (the blocks we just rolled back).
-                        //   2. Re-attaching it and then replaying snapshot→rollback
-                        //      re-inserts outputs but never removes the stale outputs
-                        //      from the rolled-back blocks.
-                        //   3. The UTxO store permanently diverges from the canonical
-                        //      chain: stale UTxOs (from rolled-back blocks) remain
-                        //      forever because they are not tracked in any diff.
-                        //   4. On subsequent blocks, inputs spending those stale UTxOs
-                        //      succeed in our store when they should fail (double-spend
-                        //      from our node's perspective) — or conversely, legitimate
-                        //      inputs from blocks we haven't applied yet appear missing
-                        //      because the live store's diff context is wrong.
-                        //
-                        // The CORRECT approach:
-                        //   - If we have an LSM UTxO snapshot ("ledger") saved at or
-                        //     near the ledger snapshot point, restore the UTxO store
-                        //     from that snapshot.  It reflects the exact UTxO set at
-                        //     the snapshot slot — no stale entries.
-                        //   - Then replay ApplyOnly from snapshot_slot → rollback_slot
-                        //     to add the blocks we need to re-apply.
-                        //
-                        // The "ledger" UTxO snapshot is written by save_utxo_snapshot()
-                        // at the same time as each ledger snapshot, so they are always
-                        // in sync.
-                        //
-                        // If no UTxO snapshot exists (e.g., in-memory mode or
-                        // very first run), the bincode snapshot's in-memory
-                        // UTxO set is used as a degraded fallback (see the
-                        // else branch below).
-                        // ─────────────────────────────────────────────────────
-                        let utxo_store_path = self.database_path.join("utxo-store");
-
+                {
+                    {
                         let mut ls = self.ledger_state.write().await;
-
-                        // Restore the UTxO store using the live, already-open handle.
-                        // Calling open_from_snapshot on the same path would fail with a
-                        // lock conflict because this process already owns the session lock.
-                        // restore_from_snapshot operates in-place without re-acquiring the
-                        // lock, replacing the active runs with the named snapshot's files.
-                        let has_store = utxo_store_path.exists() && ls.utxo.utxo_set.has_store();
-                        if has_store {
-                            match ls
-                                .utxo
-                                .utxo_set
-                                .store_mut()
-                                .unwrap()
-                                .restore_from_snapshot("ledger")
-                            {
-                                Ok(()) => {
-                                    ls.utxo.utxo_set.store_mut().unwrap().count_entries();
-                                    ls.utxo
-                                        .utxo_set
-                                        .store_mut()
-                                        .unwrap()
-                                        .set_indexing_enabled(true);
-                                    ls.utxo
-                                        .utxo_set
-                                        .store_mut()
-                                        .unwrap()
-                                        .rebuild_address_index();
-                                    let utxos = ls.utxo.utxo_set.store().unwrap().len();
-                                    // Replace all non-UTxO ledger state from the snapshot,
-                                    // then re-attach the already-restored store.
-                                    let store = ls.utxo.utxo_set.detach_store().unwrap();
-                                    ls.adopt_snapshot_state(snapshot_state);
-                                    ls.attach_utxo_store(store);
-                                    info!(
-                                        snapshot_slot,
-                                        utxos,
-                                        "UTxO store restored in-place from LSM snapshot for rollback"
-                                    );
-                                }
-                                Err(e) => {
-                                    warn!(
-                                        "restore_from_snapshot failed, falling back to in-memory: {e}"
-                                    );
-                                    let _ = ls.utxo.utxo_set.detach_store();
-                                    ls.adopt_snapshot_state(snapshot_state);
-                                }
-                            }
-                        } else {
-                            // No live LSM store — use bincode snapshot's in-memory UTxO set.
-                            let _ = ls.utxo.utxo_set.detach_store();
-                            ls.adopt_snapshot_state(snapshot_state);
-                        }
+                        let snapshot_slot = ls.tip.point.slot().map(|s| s.0).unwrap_or(0);
+                        info!(
+                            snapshot_slot,
+                            utxos = ls.utxo.utxo_set.len(),
+                            "Ledger and UTxO store restored to a paired snapshot for rollback"
+                        );
 
                         let replay_from = snapshot_slot;
 
@@ -757,25 +771,6 @@ impl Node {
                             snapshot = %snapshot_path.display(),
                             "Ledger state restored from snapshot and replayed to rollback point"
                         );
-                    }
-                    Err(e) => {
-                        // Snapshot file present but unreadable (corruption,
-                        // truncation, version skew).  Pre-Subsystem-4 we
-                        // fell through to a genesis replay; that path was a
-                        // multi-hour silent recovery that masked real disk
-                        // integrity issues.  Now we surface the failure
-                        // immediately — the operator should investigate the
-                        // snapshot file (corrupted file is recoverable; a
-                        // failing disk is not).
-                        error!(
-                            rollback_slot,
-                            snapshot = %snapshot_path.display(),
-                            "Failed to load ledger snapshot for rollback: {e}. \
-                             Aborting rollback; ledger state preserved.  \
-                             Operator should inspect the snapshot file or \
-                             restart from a known-good Mithril import."
-                        );
-                        return false;
                     }
                 }
             } else {
@@ -2409,9 +2404,6 @@ impl Node {
     /// would throw away the rollback capability the delta replay exists to build
     /// (#1057).
     pub async fn replay_ledger_from_storage(&mut self, shutdown_rx: watch::Receiver<bool>) -> bool {
-        // `Node::new` restored the UTxO store to the ledger tip, or found
-        // it could not prove the pair.
-        let can_validate_volatile = self.utxo_store_paired;
         // Migrate legacy immutable-replay/ to immutable/ (backwards compat)
         let legacy_dir = self.database_path.join("immutable-replay");
         let immutable_dir = self.database_path.join("immutable");
@@ -2482,6 +2474,9 @@ impl Node {
                      the database is stranded; re-import via `dugite-node mithril-import` (#768)."
                 );
             }
+            if ledger_slot == db_tip_slot {
+                self.pair_utxo_store_at_chain_tip(&db_tip.point).await;
+            }
             return false; // Ledger is already caught up (or ahead — see warning above)
         }
 
@@ -2516,8 +2511,7 @@ impl Node {
             ledger_slot,
             db_tip_slot, blocks_behind, "Replaying ledger from ChainDB (LSM mode)",
         );
-        self.replay_from_lsm(db_tip, shutdown_rx, can_validate_volatile)
-            .await
+        self.replay_from_lsm(db_tip, shutdown_rx).await
     }
 
     /// Fast replay: read blocks sequentially from chunk files.
@@ -2776,7 +2770,6 @@ impl Node {
         &mut self,
         db_tip: dugite_primitives::block::Tip,
         shutdown_rx: watch::Receiver<bool>,
-        can_validate_volatile: bool,
     ) -> bool {
         let start = std::time::Instant::now();
         let mut replayed = 0u64;
@@ -2857,8 +2850,6 @@ impl Node {
             }
         };
 
-        // An older ledger snapshot no longer pairs with the restored store.
-        let can_validate_volatile = can_validate_volatile && !ledger_on_fork;
         if ledger_on_fork {
             // Roll back to the last canonical snapshot.  Use the existing
             // `find_best_snapshot_for_rollback` path (same as handle_ledger_rollback)
@@ -2881,97 +2872,62 @@ impl Node {
             // range (definitely canonical) or it too will fail the canonicality
             // check and be skipped.
             let rollback_target = ledger_tip_slot.saturating_sub(1);
-            let best_snapshot = {
-                let db = self.chain_db.read().await;
-                self.find_best_snapshot_for_rollback(rollback_target, Some(&*db))
-            };
-
-            match best_snapshot {
-                Some(snapshot_path_local) => {
-                    match dugite_ledger::LedgerState::load_snapshot(&snapshot_path_local) {
-                        Ok(snapshot_state) => {
-                            let snapshot_slot =
-                                snapshot_state.tip.point.slot().map(|s| s.0).unwrap_or(0);
-
-                            // Restore UTxO store from the matching LSM snapshot.
-                            let utxo_store_path = self.database_path.join("utxo-store");
-                            let mut ls = self.ledger_state.write().await;
-                            let has_store =
-                                utxo_store_path.exists() && ls.utxo.utxo_set.has_store();
-                            if has_store {
-                                match ls
-                                    .utxo
-                                    .utxo_set
-                                    .store_mut()
-                                    .unwrap()
-                                    .restore_from_snapshot("ledger")
-                                {
-                                    Ok(()) => {
-                                        ls.utxo.utxo_set.store_mut().unwrap().count_entries();
-                                        ls.utxo
-                                            .utxo_set
-                                            .store_mut()
-                                            .unwrap()
-                                            .set_indexing_enabled(true);
-                                        ls.utxo
-                                            .utxo_set
-                                            .store_mut()
-                                            .unwrap()
-                                            .rebuild_address_index();
-                                        let utxos = ls.utxo.utxo_set.store().unwrap().len();
-                                        let store = ls.utxo.utxo_set.detach_store().unwrap();
-                                        ls.adopt_snapshot_state(snapshot_state);
-                                        ls.attach_utxo_store(store);
-                                        info!(
-                                            fork_slot = ledger_tip_slot,
-                                            recovered_slot = snapshot_slot,
-                                            utxos,
-                                            "LSM replay: fork-rollback complete, \
-                                             UTxO store restored from LSM snapshot"
-                                        );
-                                    }
-                                    Err(e) => {
-                                        warn!(
-                                            "LSM replay: UTxO restore_from_snapshot failed \
-                                             during fork-rollback: {e} — using in-memory state"
-                                        );
-                                        let _ = ls.utxo.utxo_set.detach_store();
-                                        ls.adopt_snapshot_state(snapshot_state);
-                                        info!(
-                                            fork_slot = ledger_tip_slot,
-                                            recovered_slot = snapshot_slot,
-                                            "LSM replay: fork-rollback complete (in-memory)"
-                                        );
-                                    }
-                                }
-                            } else {
-                                let _ = ls.utxo.utxo_set.detach_store();
-                                ls.adopt_snapshot_state(snapshot_state);
-                                info!(
-                                    fork_slot = ledger_tip_slot,
-                                    recovered_slot = snapshot_slot,
-                                    "LSM replay: fork-rollback complete (no LSM store)"
-                                );
-                            }
-                        }
-                        Err(e) => {
-                            error!(
-                                "LSM replay: fork-rollback failed to load snapshot: {e}. \
-                                 Replay will likely fail. \
-                                 Consider deleting the database and re-importing via mithril-import."
-                            );
-                        }
-                    }
+            match self.adopt_paired_snapshot(rollback_target).await {
+                PairedSnapshot::Adopted { slot, .. } => {
+                    info!(
+                        fork_slot = ledger_tip_slot,
+                        recovered_slot = slot,
+                        "LSM replay: fork-rollback complete, ledger and UTxO store restored \
+                         to a paired snapshot"
+                    );
                 }
-                None => {
+                PairedSnapshot::NoPair
+                    if !self.ledger_state.read().await.utxo.utxo_set.has_store() =>
+                {
                     error!(
                         "LSM replay: ledger is on a dead fork but no canonical snapshot found. \
                          Replay will likely fail with hash-mismatch errors. \
                          Consider deleting the database and re-importing via mithril-import."
                     );
                 }
+                PairedSnapshot::NoPair => {
+                    // The store holds the dead fork's UTxO set and no snapshot
+                    // pairs with a canonical ledger state: replaying over it
+                    // would keep the fork's outputs and lack the ones it spent.
+                    error!(
+                        fork_slot = ledger_tip_slot,
+                        "LSM replay: the ledger is on a dead fork and no canonical ledger \
+                         snapshot has a UTxO store snapshot saved with it. The UTxO set \
+                         cannot be rebuilt; exiting. Delete the database and re-import via \
+                         mithril-import."
+                    );
+                    std::process::exit(1);
+                }
+                PairedSnapshot::Failed(e) => {
+                    error!(
+                        "LSM replay: fork-rollback failed to load snapshot: {e}. \
+                         Replay will likely fail. \
+                         Consider deleting the database and re-importing via mithril-import."
+                    );
+                }
             }
         }
+
+        // Validate the VolatileDB only against a store known to hold the UTxO
+        // set at the ledger tip: restored from its paired snapshot when the
+        // node opened, or by the fork rollback above. Otherwise the store may
+        // be ahead of the ledger (a crash past the last ledger snapshot, or a
+        // store snapshot from before they carried their tip), and validating
+        // would reject honest blocks whose inputs it has already spent. Those
+        // blocks are re-applied with `ApplyOnly`, which converges an ahead
+        // store, as before startup validation existed.
+        let can_validate_volatile = self
+            .ledger_state
+            .read()
+            .await
+            .utxo
+            .utxo_set
+            .store_is_paired();
 
         // Determine the slot range to replay: from the current ledger tip to
         // the ChainDB tip.  Use slots rather than block numbers — block numbers
@@ -3196,51 +3152,20 @@ impl Node {
                                         }
                                         let parent_point = ls.tip.point.clone();
                                         drop(ls);
-                                        // The VolatileDB stores a fetched block before
-                                        // its body hash is checked, so a stored body is
-                                        // not necessarily the one its header commits to.
-                                        // Only a body proven bound to the header makes
-                                        // the failure a property of the hash; otherwise
-                                        // marking the hash invalid would blacklist an
-                                        // honest block a peer served corrupted.
-                                        let body_bound = crate::node::body_bound_to_header(&block);
                                         error!(
                                             slot = next_slot.0,
                                             hash = %next_hash.to_hex(),
-                                            body_bound,
                                             "Replay: VolatileDB block failed ledger validation: \
                                              {e} — chain kept at its parent"
                                         );
-                                        let culprit =
-                                            crate::node::WrongEraCulprit::StoredBytes(&cbor);
-                                        if matches!(
-                                            e,
-                                            dugite_ledger::state::LedgerError::WrongBlockEra { .. }
-                                        ) {
-                                            // The era tag is not in the body hash, so
-                                            // a re-tagged copy passes the binding
-                                            // check: never blacklist its hash.
-                                            self.discard_wrong_era_block(
-                                                next_hash,
-                                                &parent_point,
-                                                culprit,
-                                            )
-                                            .await;
-                                        } else if body_bound {
-                                            self.abandon_failed_fork(
-                                                next_hash,
-                                                "startup replay: ledger apply failed",
-                                                &parent_point,
-                                            )
-                                            .await;
-                                        } else {
-                                            self.discard_unbound_copy(
-                                                next_hash,
-                                                &parent_point,
-                                                culprit,
-                                            )
-                                            .await;
-                                        }
+                                        self.reject_stored_block(
+                                            &block,
+                                            &cbor,
+                                            &e,
+                                            &parent_point,
+                                            "startup replay: ledger apply failed",
+                                        )
+                                        .await;
                                         break;
                                     }
                                 }
@@ -3315,6 +3240,29 @@ impl Node {
                                 }
                             }
                         }
+                        Err(e) if validating_volatile => {
+                            // Skipping it would hand its child a parent the
+                            // ledger never applied: the child then fails to
+                            // connect, and its honest hash would be cached
+                            // invalid. The bytes are not the block (a decoded
+                            // block was stored), so remove them and stop here,
+                            // as for any stored copy that is not the block
+                            // its hash names.
+                            let parent_point = self.ledger_state.read().await.tip.point.clone();
+                            warn!(
+                                slot = next_slot.0,
+                                hash = %next_hash.to_hex(),
+                                "Replay: stored VolatileDB block does not decode: {e} — \
+                                 discarding the copy, chain kept at its parent"
+                            );
+                            self.discard_unbound_copy(
+                                next_hash,
+                                &parent_point,
+                                crate::node::WrongEraCulprit::StoredBytes(&cbor),
+                            )
+                            .await;
+                            break;
+                        }
                         Err(e) => {
                             warn!(
                                 slot = next_slot.0,
@@ -3363,6 +3311,10 @@ impl Node {
             self.metrics.set_slot(slot);
             self.metrics.set_block_number(ls.tip.block_number.0);
             self.metrics.set_epoch(ls.epoch.0);
+        }
+
+        if !*shutdown_rx.borrow() {
+            self.pair_utxo_store_at_chain_tip(&db_tip.point).await;
         }
 
         // Re-enable WAL and address indexing after replay
