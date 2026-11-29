@@ -53,6 +53,8 @@ pub mod rules;
 // M4a: Byron (era tags 0/1), Shelley (2).
 // M4b: Allegra (3), Mary (4), Alonzo (5), Babbage (6).
 // M4c: Conway (7), Dijkstra (8).
+#[cfg(test)]
+mod aux_data_model;
 pub(crate) mod era_allegra;
 pub(crate) mod era_alonzo;
 pub(crate) mod era_babbage;

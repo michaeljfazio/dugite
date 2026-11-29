@@ -163,11 +163,7 @@ fn run(rule: &str, known_over_acceptance: &[&str], decode: &dyn Fn(&[u8]) -> Res
 
 /// Block samples Haskell rejects that `decode_block` still accepts (block-segment consistency).
 const BLOCK_OVER_ACCEPTED: &[&str] = &[
-    "invalid-zap-0/00462-d77730577a5b3986.input.cbor",
-    "invalid-zap-0/00547-070cfd6e9914672a.input.cbor",
     "invalid-zap-1/00061-de40d7fcb83a7099.input.cbor",
-    "invalid-zap-3/00515-7b5fc28dda362af9.input.cbor",
-    "invalid-zap-3/00581-db003ce8b95596e3.input.cbor",
     "manual-invalid/auxiliary-data-key-past-transaction-index.input.cbor",
     "manual-invalid/auxiliary-data-key-twice.input.cbor",
     "manual-invalid/invalid-transactions-repeated.input.cbor",
@@ -179,7 +175,6 @@ const BLOCK_MINIMAL_ONLY: &[&str] = &[
     "invalid-zap-0/00035-80e995ebe3d97a54.input.cbor",
     "invalid-zap-1/00438-0cff8e86c00c0724.input.cbor",
     "invalid-zap-1/00479-63e09d3ea2c6f651.input.cbor",
-    "invalid-zap-2/00110-fd03bb2f9d4ea0fe.input.cbor",
 ];
 
 fn minimal_over_accepted() -> Vec<&'static str> {
@@ -262,15 +257,11 @@ fn dataset_valid_blocks_pass_body_extraction() {
 
 #[test]
 fn dataset_transaction_decode_transaction() {
-    run(
-        "transaction",
-        &["manual-invalid/auto-array-3-a-value-matching-none-of-60.input.cbor"],
-        &|b| {
-            decode_transaction(6, b)
-                .map(|_| ())
-                .map_err(|e| e.to_string())
-        },
-    );
+    run("transaction", &[], &|b| {
+        decode_transaction(6, b)
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    });
 }
 
 fn addr_bytes_item() -> Vec<u8> {

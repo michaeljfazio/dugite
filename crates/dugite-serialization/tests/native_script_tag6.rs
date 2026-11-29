@@ -193,6 +193,10 @@ fn every_pre_dijkstra_era_rejects_tag6() {
             if matches!(site, Site::AuxPostAlonzo) && era < ALONZO {
                 continue;
             }
+            // Shelley's auxiliary data is a bare metadata map (#1169).
+            if matches!(site, Site::AuxShelleyMa) && era == SHELLEY {
+                continue;
+            }
             let r = decode_transaction(era, &tx_bytes(era, &tag6_script(), site));
             assert!(r.is_err(), "era {era} {site:?}: {}", describe(r));
         }
@@ -209,6 +213,9 @@ fn the_fixture_decodes_without_tag6() {
                 continue;
             }
             if matches!(site, Site::AuxPostAlonzo) && era < ALONZO {
+                continue;
+            }
+            if matches!(site, Site::AuxShelleyMa) && era == SHELLEY {
                 continue;
             }
             // Shelley's `MultiSig` has no tags 4 and 5, so its control uses tag 2.
