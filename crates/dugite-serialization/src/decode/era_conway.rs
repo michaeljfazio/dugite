@@ -59,7 +59,7 @@ use crate::decode::header_fields::{
 };
 use crate::decode::helpers::{read_hash28, read_hash32, read_lovelace};
 use crate::decode::raw::KeepRaw;
-use crate::decode::reader::Reader;
+use crate::decode::reader::{decoder_version_for_era, Reader};
 use crate::decode::tree::{read_tree, Frame, Open};
 use crate::error::SerializationError;
 use dugite_primitives::address::Address;
@@ -2563,8 +2563,10 @@ pub(crate) fn decode_conway_witness_set(
                 // `ifDecoderVersionAtLeast (natVersion @12)
                 //    nonEmptyNoDuplicatesDecoder nonEmptyDecoder`. At PV9-11
                 // Haskell silently dedups (`nonEmptyDecoder` = `Set.fromList`)
-                // and ACCEPTS a duplicate. Use lenient `read_set` so a dup-vkey
-                // tx that Haskell accepts at live-mainnet PV11 does not hard-fail.
+                // and ACCEPTS a duplicate. Read leniently so a dup-vkey tx that
+                // Haskell accepts at live-mainnet PV11 does not hard-fail; the
+                // set is reduced to Haskell's by `collapse_address_witnesses`
+                // below, which also rejects a duplicate at Dijkstra.
                 vkey_witnesses = r.read_set(|r| {
                     // Haskell `WitVKey`: `decodeRecordNamed "WitVKey" (const 2)`.
                     let indef = r.read_record_header("vkeywitness", 2)?;
@@ -2581,7 +2583,19 @@ pub(crate) fn decode_conway_witness_set(
                 // enforcement at `natVersion @12` (`noDuplicateNativeScriptsDecoder`);
                 // at PV9-11 it uses `decodeNonEmptyList` + `Map.fromList`, which
                 // silently dedups and ACCEPTS a duplicate. Use lenient `read_set`.
-                native_scripts = r.read_set(|r| read_native_script(r, era))?;
+                //
+                // Equal scripts are byte-identical (the hash is over the original
+                // bytes), so the dedup has no verdict to change below Dijkstra and
+                // the wire-order `Vec` stays aligned with
+                // `witness_native_script_original_bytes`. At decoder version 12 a
+                // duplicate script is a decode failure
+                // (`noDuplicateNativeScriptsDecoder`); `read_set_strict` compares
+                // the original bytes, which is the same equality.
+                native_scripts = if decoder_version_for_era(era) >= 12 {
+                    r.read_set_strict(|r| read_native_script(r, era))?
+                } else {
+                    r.read_set(|r| read_native_script(r, era))?
+                };
             }
             2 => {
                 // bootstrap_witnesses: nonempty_set<bootstrap_witness> — tag(258) in Conway.
@@ -2589,7 +2603,10 @@ pub(crate) fn decode_conway_witness_set(
                 // Bootstrap witnesses share `addrWitsSetDecoder` with vkey
                 // witnesses (Alonzo/TxWits.hs), so the no-duplicate rule is also
                 // gated at `natVersion @12`. At PV9-11 Haskell silently dedups
-                // and ACCEPTS a duplicate. Use lenient `read_set`.
+                // and ACCEPTS a duplicate. Use lenient `read_set`; the set is
+                // reduced to Haskell's by `collapse_address_witnesses` below
+                // (same key hash = same element, LAST wins; a duplicate is a
+                // decode failure at Dijkstra).
                 bootstrap_witnesses = r.read_set(|r| {
                     // Haskell `BootstrapWitness`: `decodeRecordNamed ... (const 4)`.
                     let indef = r.read_record_header("bootstrap_witness", 4)?;
@@ -2619,8 +2636,17 @@ pub(crate) fn decode_conway_witness_set(
                 // at PV9-11 it uses `decodeNonEmptyList` + `Map.fromElems hashData`,
                 // which silently dedups by hash and ACCEPTS a duplicate datum.
                 // Use lenient `read_set` (still strips the optional tag-258 prefix).
+                // Equal datums are byte-identical (the hash is over the original
+                // bytes) and every consumer already works on the hash-keyed set,
+                // so below Dijkstra the `Vec` stays in wire order, aligned with
+                // `plutus_data_element_spans`. At decoder version 12 a duplicate
+                // is a decode failure; `read_set_strict` compares original bytes.
                 let pd_start = r.position();
-                plutus_data = r.read_set(|r| read_plutus_data(r))?;
+                plutus_data = if decoder_version_for_era(era) >= 12 {
+                    r.read_set_strict(|r| read_plutus_data(r))?
+                } else {
+                    r.read_set(|r| read_plutus_data(r))?
+                };
                 raw_plutus_data_cbor = Some(r.slice_from(pd_start).to_vec());
             }
             5 => {
@@ -2650,6 +2676,12 @@ pub(crate) fn decode_conway_witness_set(
         }
         Ok(())
     })?;
+
+    crate::decode::helpers::collapse_address_witnesses(
+        era,
+        &mut vkey_witnesses,
+        &mut bootstrap_witnesses,
+    )?;
 
     Ok(TransactionWitnessSet {
         vkey_witnesses,
@@ -3980,9 +4012,8 @@ mod tests {
         // (Alonzo/TxWits.hs) gates no-duplicate enforcement at `natVersion @12`.
         // At PV9-11 Haskell silently dedups (`nonEmptyDecoder` = `Set.fromList`)
         // and ACCEPTS the tx. Live mainnet is PV11, so this MUST decode Ok — a
-        // hard-fail here would split the chain. dugite retains both physical
-        // elements (len == 2) rather than deduping; the decode succeeds either
-        // way, which is the consensus-relevant property.
+        // hard-fail here would split the chain. The two equal elements are ONE
+        // element of Haskell's Set, and the decoded witness set holds one.
         let vkw = cbor_arr(&[&cbor_bytes(&[0x44; 32]), &cbor_bytes(&[0x55; 64])]);
         let mut set = tag_258();
         set.extend(vec![0x82]); // array(2)
@@ -3998,8 +4029,8 @@ mod tests {
             .expect("duplicate vkey witness must decode Ok at PV9-11 (Haskell accepts)");
         assert_eq!(
             ws.vkey_witnesses.len(),
-            2,
-            "lenient read_set retains both physical vkey witnesses"
+            1,
+            "equal vkey witnesses are one Set element"
         );
     }
 
@@ -4059,8 +4090,8 @@ mod tests {
             .expect("duplicate bootstrap witness must decode Ok at PV9-11 (Haskell accepts)");
         assert_eq!(
             ws.bootstrap_witnesses.len(),
-            2,
-            "lenient read_set retains both physical bootstrap witnesses"
+            1,
+            "equal bootstrap witnesses are one Set element"
         );
     }
 
@@ -4090,6 +4121,125 @@ mod tests {
             2,
             "lenient read_set retains both physical plutus data"
         );
+    }
+
+    /// One-field witness set `{ key: tag(258) [entries...] }`.
+    fn witness_set_with(key: u64, entries: &[&[u8]]) -> Vec<u8> {
+        let mut set = tag_258();
+        set.push(0x80 | entries.len() as u8);
+        for e in entries {
+            set.extend(*e);
+        }
+        let mut data = vec![0xa1];
+        data.extend(cbor_uint(key));
+        data.extend(&set);
+        data
+    }
+
+    fn bootstrap_with_signature(sig_byte: u8) -> Vec<u8> {
+        cbor_arr(&[
+            &cbor_bytes(&[0x44; 32]),
+            &cbor_bytes(&[sig_byte; 64]),
+            &cbor_bytes(&[0x66; 32]),
+            &cbor_bytes(&[0x77; 8]),
+        ])
+    }
+
+    /// `Ord BootstrapWitness` is `comparing bootstrapWitKeyHash`, so two
+    /// bootstrap witnesses of one key are ONE element whatever their
+    /// signatures, and `Set.fromList` keeps the LAST (`Data.Set.insert`
+    /// replaces an equal element). Which one survives decides the verdict.
+    #[test]
+    fn witness_set_bootstrap_same_key_different_signature_last_wins() {
+        for era in [Era::Shelley, Era::Alonzo, Era::Babbage, Era::Conway] {
+            let data = witness_set_with(
+                2,
+                &[
+                    &bootstrap_with_signature(0xAA),
+                    &bootstrap_with_signature(0xBB),
+                ],
+            );
+            let ws = decode_conway_witness_set(&mut Reader::new(&data), era).unwrap();
+            assert_eq!(ws.bootstrap_witnesses.len(), 1, "{era:?}");
+            assert_eq!(
+                ws.bootstrap_witnesses[0].signature,
+                vec![0xBB; 64],
+                "{era:?}"
+            );
+        }
+    }
+
+    /// `Ord WitVKey` is `comparing wvkKeyHash <> comparing (hash . signature)`:
+    /// the same key with two signatures is TWO elements.
+    #[test]
+    fn witness_set_vkey_same_key_different_signature_is_two_elements() {
+        let a = cbor_arr(&[&cbor_bytes(&[0x44; 32]), &cbor_bytes(&[0x55; 64])]);
+        let b = cbor_arr(&[&cbor_bytes(&[0x44; 32]), &cbor_bytes(&[0x56; 64])]);
+        let data = witness_set_with(0, &[&a, &b]);
+        let ws = decode_conway_witness_set(&mut Reader::new(&data), Era::Conway).unwrap();
+        assert_eq!(ws.vkey_witnesses.len(), 2);
+    }
+
+    /// A bootstrap witness whose key is not 32 bytes is not a Haskell set
+    /// element (it fails the decode there), so it is never merged into another
+    /// entry: validation still rejects it.
+    #[test]
+    fn witness_set_malformed_bootstrap_witness_is_never_merged() {
+        let good = bootstrap_with_signature(0xAA);
+        let short_sig = cbor_arr(&[
+            &cbor_bytes(&[0x44; 32]),
+            &cbor_bytes(&[0xBB; 63]),
+            &cbor_bytes(&[0x66; 32]),
+            &cbor_bytes(&[0x77; 8]),
+        ]);
+        let data = witness_set_with(2, &[&good, &short_sig]);
+        let ws = decode_conway_witness_set(&mut Reader::new(&data), Era::Conway).unwrap();
+        assert_eq!(ws.bootstrap_witnesses.len(), 2);
+    }
+
+    /// From decoder version 12 (`eraProtVerLow @DijkstraEra`) every witness set
+    /// is `decodeNonEmptySetLikeEnforceNoDuplicates`: an element equal to an
+    /// earlier one fails the decode.
+    #[test]
+    fn dijkstra_witness_set_rejects_a_duplicate_element() {
+        let vkw = cbor_arr(&[&cbor_bytes(&[0x44; 32]), &cbor_bytes(&[0x55; 64])]);
+        let ns = cbor_arr(&[&cbor_uint(0), &cbor_bytes(&[0x88; 28])]);
+        let pd = cbor_uint(42);
+        let cases: [(&str, Vec<u8>); 5] = [
+            ("vkey", witness_set_with(0, &[&vkw, &vkw])),
+            ("native script", witness_set_with(1, &[&ns, &ns])),
+            (
+                "bootstrap, same key",
+                witness_set_with(
+                    2,
+                    &[
+                        &bootstrap_with_signature(0xAA),
+                        &bootstrap_with_signature(0xBB),
+                    ],
+                ),
+            ),
+            (
+                "bootstrap, identical",
+                witness_set_with(
+                    2,
+                    &[
+                        &bootstrap_with_signature(0xAA),
+                        &bootstrap_with_signature(0xAA),
+                    ],
+                ),
+            ),
+            ("plutus data", witness_set_with(4, &[&pd, &pd])),
+        ];
+        for (what, data) in cases {
+            let at_dijkstra = decode_conway_witness_set(&mut Reader::new(&data), Era::Dijkstra);
+            assert!(
+                matches!(at_dijkstra, Err(SerializationError::CborDecode(_))),
+                "Dijkstra must reject a duplicate {what}, got {at_dijkstra:?}"
+            );
+            // The boundary from below: the same bytes decode at Conway.
+            decode_conway_witness_set(&mut Reader::new(&data), Era::Conway)
+                .unwrap_or_else(|e| panic!("Conway must accept a duplicate {what}: {e}"));
+        }
     }
 
     #[test]
