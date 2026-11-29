@@ -16,8 +16,8 @@
 
 use dugite_primitives::block::{Block, BlockHeader};
 use dugite_primitives::transaction::{
-    AuxiliaryData, OutputDatum, SubTransaction, Transaction, TransactionBody, TransactionOutput,
-    TransactionWitnessSet,
+    AuxiliaryData, OutputDatum, ScriptRef, SubTransaction, Transaction, TransactionBody,
+    TransactionOutput, TransactionWitnessSet,
 };
 
 use super::HarnessDefect;
@@ -30,6 +30,7 @@ use super::HarnessDefect;
 pub const PRESERVED_BYTES_FIELDS: &[(&str, &str)] = &[
     ("TransactionOutput", "raw_cbor"),
     ("OutputDatum::InlineDatum", "raw_cbor"),
+    ("ScriptRef::NativeScript", "raw_cbor"),
     ("Transaction", "raw_cbor"),
     ("Transaction", "raw_body_cbor"),
     ("Transaction", "raw_witness_cbor"),
@@ -169,7 +170,6 @@ no_preserved_bytes!(
     dugite_primitives::transaction::TransactionMetadatum,
     dugite_primitives::transaction::Relay,
     dugite_primitives::transaction::PoolMetadata,
-    dugite_primitives::transaction::ScriptRef,
     dugite_primitives::transaction::AccountBalanceInterval,
     dugite_primitives::credentials::Credential,
     dugite_primitives::block::ProtocolVersion,
@@ -214,9 +214,32 @@ impl Scrub for OutputDatum {
     }
 }
 
+impl Scrub for ScriptRef {
+    fn scrub(&mut self) -> Vec<&'static str> {
+        let mut found = Vec::new();
+        if let ScriptRef::NativeScript { raw_cbor, .. } = self {
+            if raw_cbor.take().is_some() {
+                found.push("NativeScript.raw_cbor");
+            }
+        }
+        found
+    }
+    fn populated(&self) -> Vec<&'static str> {
+        match self {
+            ScriptRef::NativeScript {
+                raw_cbor: Some(_), ..
+            } => vec!["NativeScript.raw_cbor"],
+            _ => Vec::new(),
+        }
+    }
+}
+
 impl Scrub for TransactionOutput {
     fn scrub(&mut self) -> Vec<&'static str> {
         let mut found = self.datum.scrub();
+        if let Some(script_ref) = self.script_ref.as_mut() {
+            found.extend(script_ref.scrub());
+        }
         if self.raw_cbor.take().is_some() {
             found.push("TransactionOutput.raw_cbor");
         }
@@ -224,6 +247,9 @@ impl Scrub for TransactionOutput {
     }
     fn populated(&self) -> Vec<&'static str> {
         let mut found = self.datum.populated();
+        if let Some(script_ref) = &self.script_ref {
+            found.extend(script_ref.populated());
+        }
         if self.raw_cbor.is_some() {
             found.push("TransactionOutput.raw_cbor");
         }

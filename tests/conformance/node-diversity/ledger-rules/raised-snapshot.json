@@ -1019,8 +1019,7 @@
     "ConwayCertsFailure/WithdrawalsNotInRewardsCERTS [2, 0] -> WithdrawalsNotInRewardsCERTS"
   ],
   "00328": [
-    "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
-    "ledger failures: NativeScriptFailed"
+    "ConwayUtxowFailure/ScriptWitnessNotValidatingUTXOW [1, 4] -> ScriptWitnessNotValidatingUTXOW"
   ],
   "00329": [
     "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",

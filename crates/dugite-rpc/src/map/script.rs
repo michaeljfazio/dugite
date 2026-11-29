@@ -9,7 +9,7 @@ use dugite_primitives::transaction::{NativeScript, ScriptRef};
 pub fn script_ref_to_proto(s: &ScriptRef) -> pb::Script {
     use pb::script::Script as Inner;
     let inner = match s {
-        ScriptRef::NativeScript(ns) => Inner::Native(native_script_to_proto(ns)),
+        ScriptRef::NativeScript { script, .. } => Inner::Native(native_script_to_proto(script)),
         ScriptRef::PlutusV1(bytes) => Inner::PlutusV1(bytes.clone()),
         ScriptRef::PlutusV2(bytes) => Inner::PlutusV2(bytes.clone()),
         ScriptRef::PlutusV3(bytes) => Inner::PlutusV3(bytes.clone()),

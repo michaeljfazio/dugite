@@ -1959,123 +1959,31 @@ pub(crate) fn calculate_change(
 /// return the total lovelace **and** all native tokens contained in the matched
 /// outputs.
 ///
-/// The wire format is:
-/// ```text
-/// [4, [Map<[tx_hash, index], {0: addr, 1: value, ...}>]]
-/// ```
-/// where `value` is either a plain uint (ADA-only) or `[uint, multiasset_map]`.
-///
-/// The multi-asset map has the wire encoding:
-/// ```text
-/// {bstr(policy_id): {bstr(asset_name): uint(quantity)}}
-/// ```
+/// The reply is decoded by the shared [`super::utxo_reply::decode_utxo_reply`], which reads
+/// every output form a node sends (the Shelley and Alonzo arrays and the Babbage map) and
+/// both map forms Haskell's `encodeMap` writes.
 ///
 /// Returns `(total_lovelace, token_map)` where `token_map` is keyed by
 /// `(policy_id_bytes, asset_name_bytes)`.
 fn sum_utxo_value(raw: &[u8]) -> Result<(u64, MultiAssetMap)> {
-    let mut decoder = minicbor::Decoder::new(raw);
-
-    // Outer: MsgResult = [4, result]
-    // Haskell LocalStateQuery codec: MsgResult tag = 4
-    let _ = decoder.array();
-    let tag = decoder
-        .u32()
-        .map_err(|e| anyhow::anyhow!("Expected MsgResult tag: {e}"))?;
-    if tag != 4 {
-        bail!("Expected MsgResult tag 4, got {tag}");
-    }
-
-    // Strip HFC EitherMismatch success wrapper: array(1)[result]
-    // Haskell uses array LENGTH as discriminant (1=success, 2=mismatch), not a tag integer.
-    let pos = decoder.position();
-    if let Ok(Some(1)) = decoder.array() {
-        // Success: array(1) consumed, UTxO map follows directly
-    } else {
-        decoder.set_position(pos);
-    }
-
-    // UTxO result: Map<[tx_hash, index], TransactionOutput>
-    let map_len = decoder.map().unwrap_or(Some(0)).unwrap_or(0);
-    if map_len == 0 {
-        return Ok((0, HashMap::new()));
-    }
-
     let mut total_lovelace: u64 = 0;
     let mut tokens: MultiAssetMap = HashMap::new();
-
-    for _ in 0..map_len {
-        // Key: [tx_hash_bytes, output_index]
-        let _ = decoder.array();
-        let _ = decoder.bytes(); // tx hash
-        let _ = decoder.u32(); // output index
-
-        // Value: PostAlonzo TransactionOutput — map {0: addr, 1: value, ...}
-        let output_map_len = decoder.map().unwrap_or(Some(0)).unwrap_or(0);
-        for _ in 0..output_map_len {
-            let key = decoder.u32().unwrap_or(999);
-            match key {
-                0 => {
-                    // address — skip
-                    decoder
-                        .skip()
-                        .map_err(|e| anyhow::anyhow!("Cannot skip address: {e}"))?;
-                }
-                1 => {
-                    // value: uint (ADA-only) or [uint, multiasset_map]
-                    let val_pos = decoder.position();
-                    if let Ok(coin) = decoder.u64() {
-                        // ADA-only value — no native tokens
-                        total_lovelace = total_lovelace.checked_add(coin).ok_or_else(|| {
-                            anyhow::anyhow!("Lovelace overflow summing UTxO values")
-                        })?;
-                    } else {
-                        // Multi-asset value: [coin, {policy: {asset: qty}}]
-                        decoder.set_position(val_pos);
-                        let _ = decoder.array();
-                        let coin = decoder
-                            .u64()
-                            .map_err(|e| anyhow::anyhow!("Cannot read multi-asset coin: {e}"))?;
-                        total_lovelace = total_lovelace.checked_add(coin).ok_or_else(|| {
-                            anyhow::anyhow!("Lovelace overflow summing UTxO values")
-                        })?;
-
-                        // Decode multiasset map: {policy_id_bytes: {asset_name_bytes: qty}}
-                        let policy_count = decoder.map().unwrap_or(Some(0)).unwrap_or(0);
-                        for _ in 0..policy_count {
-                            let policy_id = decoder
-                                .bytes()
-                                .map_err(|e| anyhow::anyhow!("Cannot read policy ID bytes: {e}"))?
-                                .to_vec();
-                            let asset_count = decoder.map().unwrap_or(Some(0)).unwrap_or(0);
-                            for _ in 0..asset_count {
-                                let asset_name = decoder
-                                    .bytes()
-                                    .map_err(|e| {
-                                        anyhow::anyhow!("Cannot read asset name bytes: {e}")
-                                    })?
-                                    .to_vec();
-                                let qty = decoder.u64().map_err(|e| {
-                                    anyhow::anyhow!("Cannot read token quantity: {e}")
-                                })?;
-                                let entry =
-                                    tokens.entry((policy_id.clone(), asset_name)).or_insert(0);
-                                *entry = entry
-                                    .checked_add(qty)
-                                    .ok_or_else(|| anyhow::anyhow!("Token quantity overflow"))?;
-                            }
-                        }
-                    }
-                }
-                _ => {
-                    // datum, script_ref, etc. — skip
-                    decoder
-                        .skip()
-                        .map_err(|e| anyhow::anyhow!("Cannot skip output field {key}: {e}"))?;
-                }
+    for entry in super::utxo_reply::decode_utxo_reply(raw)? {
+        let value = &entry.output.value;
+        total_lovelace = total_lovelace
+            .checked_add(value.coin.0)
+            .ok_or_else(|| anyhow::anyhow!("Lovelace overflow summing UTxO values"))?;
+        for (policy_id, assets) in &value.multi_asset {
+            for (asset_name, qty) in assets {
+                let slot = tokens
+                    .entry((policy_id.as_ref().to_vec(), asset_name.0.clone()))
+                    .or_insert(0);
+                *slot = slot
+                    .checked_add(*qty)
+                    .ok_or_else(|| anyhow::anyhow!("Token quantity overflow"))?;
             }
         }
     }
-
     Ok((total_lovelace, tokens))
 }
 
@@ -4409,164 +4317,66 @@ mod tests {
     }
 
     // ── Auto-balance: sum_utxo_value tests ───────────────────────────────────
+    //
+    // The replies are the node's own N2C encoder output, committed under
+    // `tests/fixtures/n2c_utxo_replies/` and pinned to the encoder by `dugite-node`'s
+    // `n2c_utxo_reply_fixtures_are_the_node_encoders_output`.
 
-    /// Build a synthetic UTxO MsgResult payload for testing (ADA-only outputs).
-    ///
-    /// Format: [4, [Map<[tx_hash, index], {1: lovelace}>]]
-    /// Haskell wire: array(2)[4, array(1)[utxo_map]]
-    fn build_utxo_msg_result(entries: &[([u8; 32], u32, u64)]) -> Vec<u8> {
-        let mut buf = Vec::new();
-        let mut enc = minicbor::Encoder::new(&mut buf);
-
-        // MsgResult: array(2)[4, payload]
-        enc.array(2).unwrap();
-        enc.u32(4).unwrap(); // tag 4 = MsgResult
-
-        // HFC EitherMismatch success: array(1)[result]
-        enc.array(1).unwrap();
-
-        // UTxO map
-        enc.map(entries.len() as u64).unwrap();
-        for (hash, index, lovelace) in entries {
-            // Key: [tx_hash, index]
-            enc.array(2).unwrap();
-            enc.bytes(hash).unwrap();
-            enc.u32(*index).unwrap();
-
-            // Value: {1: lovelace}  (simplified output — only the value field)
-            enc.map(1).unwrap();
-            enc.u32(1).unwrap();
-            enc.u64(*lovelace).unwrap();
-        }
-
-        buf
-    }
-
-    /// Build a synthetic UTxO MsgResult payload for testing (multi-asset outputs).
-    ///
-    /// Each entry: (tx_hash, output_index, lovelace, tokens)
-    /// where tokens is a slice of (policy_bytes, asset_name_bytes, quantity).
-    #[allow(clippy::type_complexity)]
-    fn build_utxo_msg_result_with_tokens(
-        entries: &[(&[u8; 32], u32, u64, &[(&[u8], &[u8], u64)])],
-    ) -> Vec<u8> {
-        let mut buf = Vec::new();
-        let mut enc = minicbor::Encoder::new(&mut buf);
-
-        // MsgResult: array(2)[4, payload]
-        enc.array(2).unwrap();
-        enc.u32(4).unwrap(); // tag 4 = MsgResult
-                             // HFC EitherMismatch success: array(1)[result]
-        enc.array(1).unwrap();
-
-        enc.map(entries.len() as u64).unwrap();
-        for (hash, index, lovelace, tokens) in entries {
-            // Key
-            enc.array(2).unwrap();
-            enc.bytes(*hash).unwrap();
-            enc.u32(*index).unwrap();
-
-            // Value: {1: [lovelace, {policy: {asset: qty}}]}
-            enc.map(1).unwrap();
-            enc.u32(1).unwrap();
-
-            if tokens.is_empty() {
-                enc.u64(*lovelace).unwrap();
-            } else {
-                // Group by policy for correct wire encoding
-                use std::collections::BTreeMap;
-                let mut policy_map: BTreeMap<&[u8], Vec<(&[u8], u64)>> = BTreeMap::new();
-                for &(policy, asset, qty) in *tokens {
-                    policy_map.entry(policy).or_default().push((asset, qty));
-                }
-
-                enc.array(2).unwrap();
-                enc.u64(*lovelace).unwrap();
-                enc.map(policy_map.len() as u64).unwrap();
-                for (policy, assets) in &policy_map {
-                    enc.bytes(policy).unwrap();
-                    enc.map(assets.len() as u64).unwrap();
-                    for (asset_name, qty) in assets {
-                        enc.bytes(asset_name).unwrap();
-                        enc.u64(*qty).unwrap();
-                    }
-                }
-            }
-        }
-
-        buf
+    fn reply_fixture(name: &str) -> Vec<u8> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/n2c_utxo_replies")
+            .join(format!("{name}.hex"));
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+        hex::decode(text.trim()).expect("fixture is hex")
     }
 
     #[test]
-    fn test_sum_utxo_value_single_entry() {
-        let raw = build_utxo_msg_result(&[([0xab; 32], 0, 5_000_000)]);
-        let (total, tokens) = sum_utxo_value(&raw).unwrap();
-        assert_eq!(total, 5_000_000);
-        assert!(tokens.is_empty(), "ADA-only UTxO should have no tokens");
+    fn test_sum_utxo_value_every_output_form() {
+        // Shelley [addr, coin], Alonzo [addr, value, datum_hash] with 24 policies, and the
+        // real preprod Babbage map 8ec13824#0 (40 ADA and a native reference script).
+        let (total, tokens) = sum_utxo_value(&reply_fixture("output_forms")).unwrap();
+        assert_eq!(total, 2_000_000 + 3_000_000 + 40_000_000);
+        // 24 assets under the first policy, one under each of the other 23.
+        assert_eq!(tokens.len(), 24 + 23);
+        let first = ([0x10u8; 28].to_vec(), b"asset00".to_vec());
+        assert_eq!(tokens.get(&first).copied(), Some(100));
+        let last = ([0x10u8; 28].to_vec(), b"asset23".to_vec());
+        assert_eq!(tokens.get(&last).copied(), Some(123));
+        let other = ([0x27u8; 28].to_vec(), b"asset00".to_vec());
+        assert_eq!(tokens.get(&other).copied(), Some(1));
     }
 
     #[test]
-    fn test_sum_utxo_value_multiple_entries() {
-        let raw = build_utxo_msg_result(&[
-            ([0x01; 32], 0, 10_000_000),
-            ([0x02; 32], 1, 20_000_000),
-            ([0x03; 32], 0, 5_000_000),
-        ]);
+    fn test_sum_utxo_value_indefinite_outer_map() {
+        // 26 UTxOs: the outer map is in the indefinite form.
+        let raw = reply_fixture("many_utxos");
         let (total, tokens) = sum_utxo_value(&raw).unwrap();
-        assert_eq!(total, 35_000_000);
+        assert_eq!(total, (1..=26u64).map(|i| i * 1_000_000).sum::<u64>());
         assert!(tokens.is_empty());
     }
 
-    #[test]
-    fn test_sum_utxo_value_empty_map() {
-        let raw = build_utxo_msg_result(&[]);
-        let (total, tokens) = sum_utxo_value(&raw).unwrap();
-        assert_eq!(total, 0);
-        assert!(tokens.is_empty());
-    }
-
-    #[test]
-    fn test_sum_utxo_value_with_native_tokens() {
-        // A single UTxO output carrying 5 ADA and 500 HOSKY tokens.
-        let policy: [u8; 28] = [0xaa; 28];
-        let asset_name: [u8; 5] = [0x48, 0x4f, 0x53, 0x4b, 0x59]; // "HOSKY"
-
-        let raw = build_utxo_msg_result_with_tokens(&[(
-            &[0xab; 32],
-            0,
-            5_000_000,
-            &[(&policy, &asset_name, 500)],
-        )]);
-
-        let (total, token_map) = sum_utxo_value(&raw).unwrap();
-        assert_eq!(total, 5_000_000, "lovelace must be summed correctly");
-        assert_eq!(token_map.len(), 1, "should decode exactly one token type");
-
-        let qty = token_map
-            .get(&(policy.to_vec(), asset_name.to_vec()))
-            .copied()
-            .unwrap_or(0);
-        assert_eq!(qty, 500, "token quantity must match");
-    }
-
+    /// Two outputs holding the same asset: auto-balance's change must carry the sum of
+    /// both quantities, not the last one seen.
     #[test]
     fn test_sum_utxo_value_tokens_aggregated_across_utxos() {
-        // Two UTxOs both carrying the same policy/asset — quantities must be summed.
-        let policy: [u8; 28] = [0xbb; 28];
-        let asset_name: [u8; 4] = [0x54, 0x45, 0x53, 0x54]; // "TEST"
+        let (total, tokens) = sum_utxo_value(&reply_fixture("same_txid")).unwrap();
+        assert_eq!(total, 1_000_000 + 2_000_000);
+        let policy = [0x10u8; 28].to_vec();
+        assert_eq!(tokens.len(), 2);
+        assert_eq!(
+            tokens.get(&(policy.clone(), b"asset00".to_vec())).copied(),
+            Some(250 + 100),
+            "the same asset in two outputs is summed"
+        );
+        assert_eq!(tokens.get(&(policy, b"asset01".to_vec())).copied(), Some(5));
+    }
 
-        let raw = build_utxo_msg_result_with_tokens(&[
-            (&[0x01; 32], 0, 3_000_000, &[(&policy, &asset_name, 200)]),
-            (&[0x02; 32], 0, 2_000_000, &[(&policy, &asset_name, 300)]),
-        ]);
-
-        let (total_lovelace, token_map) = sum_utxo_value(&raw).unwrap();
-        assert_eq!(total_lovelace, 5_000_000);
-        let qty = token_map
-            .get(&(policy.to_vec(), asset_name.to_vec()))
-            .copied()
-            .unwrap_or(0);
-        assert_eq!(qty, 500, "token quantities across UTxOs must be summed");
+    #[test]
+    fn test_sum_utxo_value_empty_reply() {
+        let (total, tokens) = sum_utxo_value(&reply_fixture("empty")).unwrap();
+        assert_eq!(total, 0);
+        assert!(tokens.is_empty());
     }
 
     // ── Plutus data JSON parsing tests ───────────────────────────────────────

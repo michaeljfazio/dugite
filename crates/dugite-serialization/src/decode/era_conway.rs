@@ -1444,9 +1444,13 @@ pub(crate) fn read_script_ref(
     let script_type = sr.read_uint()?;
     let out = match script_type {
         0 => {
-            // Native script — value is an array, read in place.
-            let ns = read_native_script(&mut sr, era)?;
-            ScriptRef::NativeScript(ns)
+            // Native script — value is an array, read in place. Its exact bytes
+            // are kept: they are the script's `MemoBytes`.
+            let kept = KeepRaw::parse_with(&mut sr, |r| read_native_script(r, era))?;
+            ScriptRef::NativeScript {
+                raw_cbor: Some(kept.raw.to_vec()),
+                script: kept.value,
+            }
         }
         1 => ScriptRef::PlutusV1(sr.read_bytes_owned()?),
         2 => ScriptRef::PlutusV2(sr.read_bytes_owned()?),
@@ -6221,7 +6225,7 @@ mod tests {
         let parsed = read_script_ref(&mut r, Era::Conway)
             .expect("native script_ref must decode (regression: preprod 4734057)");
         match parsed {
-            ScriptRef::NativeScript(_) => {}
+            ScriptRef::NativeScript { .. } => {}
             other => panic!("expected NativeScript, got {other:?}"),
         }
     }
@@ -6412,7 +6416,10 @@ mod tests {
         let parsed = read_script_ref(&mut r, Era::Conway)
             .expect("indefinite native script_ref must decode (F2 import path)");
         match parsed {
-            ScriptRef::NativeScript(NativeScript::InvalidHereafter(SlotNo(s))) => {
+            ScriptRef::NativeScript {
+                script: NativeScript::InvalidHereafter(SlotNo(s)),
+                ..
+            } => {
                 assert_eq!(s, 1234)
             }
             other => panic!("expected NativeScript(InvalidHereafter), got {other:?}"),
