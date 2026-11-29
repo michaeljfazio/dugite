@@ -858,16 +858,57 @@ impl LedgerState {
     ///
     /// Call this after `save_snapshot()` when using on-disk UTxO storage.
     /// Requires mutable access because `LsmTree::save_snapshot` is `&mut self`.
+    ///
+    /// The snapshot is labelled with the ledger tip it belongs to, so
+    /// [`Self::restore_utxo_store_to_ledger_snapshot`] can tell whether it
+    /// pairs with the ledger snapshot loaded at startup.
     pub fn save_utxo_snapshot(&mut self) -> Result<(), LedgerError> {
+        let label = utxo_snapshot_label(&self.tip.point);
         if let Some(store) = self.utxo.utxo_set.store_mut() {
             // Delete any existing snapshot first to avoid "already exists" error
             let _ = store.delete_snapshot("ledger");
-            store.save_snapshot("ledger").map_err(|e| {
+            store.save_snapshot_labeled("ledger", &label).map_err(|e| {
                 LedgerError::EpochTransition(format!("Failed to save UTxO store snapshot: {e}"))
             })?;
             debug!("UTxO store snapshot saved ({} entries)", store.len());
         }
         Ok(())
+    }
+
+    /// Put the attached UTxO store back to its "ledger" snapshot, when that
+    /// snapshot was saved at this ledger's tip.
+    ///
+    /// The live store is never at the loaded ledger snapshot after a crash
+    /// (SIGKILL, OOM, power loss, a fatal-exit path). Its WAL is replayed on
+    /// open, and memtable flushes land between snapshots, so it holds every
+    /// block applied up to the crash. `ApplyOnly` tolerates that. A
+    /// validating replay does not: the inputs a replayed block spends are
+    /// already gone, so an honest block fails `BadInputsUTxO`. Haskell's
+    /// LedgerDB never reads live tables at startup; it restores them from the
+    /// snapshot that pairs with the ledger state.
+    ///
+    /// Returns what happened; a mismatched or unlabelled snapshot is left
+    /// alone, and the caller must not validate against the store.
+    pub fn restore_utxo_store_to_ledger_snapshot(
+        &mut self,
+    ) -> Result<UtxoStoreRestore, LedgerError> {
+        let want = utxo_snapshot_label(&self.tip.point);
+        let Some(store) = self.utxo.utxo_set.store_mut() else {
+            return Ok(UtxoStoreRestore::NoStore);
+        };
+        let label = match store.snapshot_label("ledger") {
+            Ok(label) => label,
+            Err(_) => return Ok(UtxoStoreRestore::Unpaired { label: None }),
+        };
+        if label != want {
+            return Ok(UtxoStoreRestore::Unpaired { label: Some(label) });
+        }
+        store.restore_from_snapshot("ledger").map_err(|e| {
+            LedgerError::EpochTransition(format!("Failed to restore UTxO store snapshot: {e}"))
+        })?;
+        // The address index is the caller's to rebuild: replay disables it.
+        store.count_entries();
+        Ok(UtxoStoreRestore::Restored)
     }
 
     /// Attach an on-disk UTxO store to this ledger state.
@@ -1467,4 +1508,26 @@ mod tests {
             "quarantined filename must not end with .bin"
         );
     }
+}
+
+/// The label of a "ledger" UTxO snapshot saved at `tip`.
+pub fn utxo_snapshot_label(tip: &dugite_primitives::block::Point) -> String {
+    match tip {
+        dugite_primitives::block::Point::Origin => "utxo tip=origin".to_string(),
+        dugite_primitives::block::Point::Specific(slot, hash) => {
+            format!("utxo tip={}:{}", slot.0, hash.to_hex())
+        }
+    }
+}
+
+/// Outcome of [`LedgerState::restore_utxo_store_to_ledger_snapshot`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UtxoStoreRestore {
+    /// The store now holds the UTxO set at the ledger tip.
+    Restored,
+    /// No on-disk store is attached; the UTxO set came with the snapshot.
+    NoStore,
+    /// The store's "ledger" snapshot is missing, unlabelled, or from another
+    /// tip. The store was not touched.
+    Unpaired { label: Option<String> },
 }

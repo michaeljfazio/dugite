@@ -36,14 +36,14 @@ const SLOTS_PER_KES_PERIOD: u64 = 129_600;
 
 /// A devnet-shaped Shelley genesis. `systemStart` is far in the past so every
 /// slot the tests use is behind the wall clock (no FutureBlock).
-fn shelley_genesis_json(pv_major: u64) -> String {
+fn shelley_genesis_json(pv_major: u64, security_param: u64) -> String {
     format!(
         r#"{{
   "systemStart": "2020-01-01T00:00:00Z",
   "networkMagic": 42,
   "networkId": "Testnet",
   "activeSlotsCoeff": 0.5,
-  "securityParam": 40,
+  "securityParam": {security_param},
   "epochLength": {EPOCH_LENGTH},
   "slotLength": 1,
   "maxLovelaceSupply": 60000000000000000,
@@ -63,7 +63,7 @@ fn shelley_genesis_json(pv_major: u64) -> String {
 
 /// Real keys for one pool: Ed25519 cold key, VRF, Sum6Kes, and an opcert signed
 /// by the cold key.
-fn pool_credentials() -> (BlockProducerCredentials, Hash32) {
+pub(super) fn pool_credentials() -> (BlockProducerCredentials, Hash32) {
     let cold_sk = PaymentSigningKey::from_bytes(&[0x11; 32]).expect("cold key");
     let cold_vkey = cold_sk.verification_key().to_bytes().to_vec();
     let pool_id = blake2b_224(&cold_vkey);
@@ -93,18 +93,67 @@ fn pool_credentials() -> (BlockProducerCredentials, Hash32) {
     )
 }
 
-struct Harness {
-    node: Node,
-    creds: BlockProducerCredentials,
-    tx: mpsc::Sender<FetchedBlock>,
-    peer_rx: mpsc::Receiver<(std::net::SocketAddr, PeerFailureKind)>,
-    _dir: tempfile::TempDir,
+pub(super) struct Harness {
+    pub(super) node: Node,
+    pub(super) creds: BlockProducerCredentials,
+    pub(super) tx: mpsc::Sender<FetchedBlock>,
+    pub(super) peer_rx: mpsc::Receiver<(std::net::SocketAddr, PeerFailureKind)>,
+    pub(super) dir: tempfile::TempDir,
+}
+
+/// `Node::new` on the database in `dir`, as the harness builds it.
+pub(super) fn build_node(dir: &std::path::Path, storage: dugite_storage::StorageConfig) -> Node {
+    let config = NodeConfig {
+        shelley_genesis_file: Some("shelley-genesis.json".into()),
+        network_magic: Some(42),
+        ..NodeConfig::default()
+    };
+    Node::new(NodeArgs {
+        config,
+        topology: Topology::default(),
+        topology_path: dir.join("topology.json"),
+        config_path: dir.join("config.json"),
+        database_path: dir.join("db"),
+        socket_path: dir.join("node.sock"),
+        host_addr: "127.0.0.1".into(),
+        port: 0,
+        config_dir: dir.to_path_buf(),
+        shelley_kes_key: None,
+        shelley_vrf_key: None,
+        shelley_operational_certificate: None,
+        _shelley_cold_key: None,
+        rpc_config: None,
+        metrics_port: 0,
+        require_metrics: false,
+        compat_metrics: false,
+        liveness_threshold_secs: 0,
+        mempool_max_tx: 100,
+        mempool_max_bytes: 1 << 20,
+        snapshot_max_retained: 2,
+        snapshot_bulk_min_blocks: 50_000,
+        snapshot_bulk_min_secs: 360,
+        storage_config: storage,
+        consensus_mode: "praos".into(),
+        validate_all_blocks: false,
+        skip_eagerly_validated_header_crypto: false,
+        log_handle: None,
+    })
+    .expect("Node::new on a temp database")
 }
 
 impl Harness {
     /// A node whose ledger is at protocol version `pv_major`, with the test
     /// pool holding 100% of the `set` snapshot.
     async fn new(pv_major: u64) -> Self {
+        Self::new_with(pv_major, 40, dugite_storage::StorageConfig::default()).await
+    }
+
+    /// As [`Self::new`], with security parameter `k` and a storage config.
+    pub(super) async fn new_with(
+        pv_major: u64,
+        security_param: u64,
+        storage: dugite_storage::StorageConfig,
+    ) -> Self {
         let _ = tracing_subscriber::fmt()
             .with_test_writer()
             .with_env_filter(
@@ -115,46 +164,10 @@ impl Harness {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(
             dir.path().join("shelley-genesis.json"),
-            shelley_genesis_json(pv_major),
+            shelley_genesis_json(pv_major, security_param),
         )
         .expect("write genesis");
-
-        let config = NodeConfig {
-            shelley_genesis_file: Some("shelley-genesis.json".into()),
-            network_magic: Some(42),
-            ..NodeConfig::default()
-        };
-        let node = Node::new(NodeArgs {
-            config,
-            topology: Topology::default(),
-            topology_path: dir.path().join("topology.json"),
-            config_path: dir.path().join("config.json"),
-            database_path: dir.path().join("db"),
-            socket_path: dir.path().join("node.sock"),
-            host_addr: "127.0.0.1".into(),
-            port: 0,
-            config_dir: dir.path().to_path_buf(),
-            shelley_kes_key: None,
-            shelley_vrf_key: None,
-            shelley_operational_certificate: None,
-            _shelley_cold_key: None,
-            rpc_config: None,
-            metrics_port: 0,
-            require_metrics: false,
-            compat_metrics: false,
-            liveness_threshold_secs: 0,
-            mempool_max_tx: 100,
-            mempool_max_bytes: 1 << 20,
-            snapshot_max_retained: 2,
-            snapshot_bulk_min_blocks: 50_000,
-            snapshot_bulk_min_secs: 360,
-            storage_config: dugite_storage::StorageConfig::default(),
-            consensus_mode: "praos".into(),
-            validate_all_blocks: false,
-            skip_eagerly_validated_header_crypto: false,
-            log_handle: None,
-        })
-        .expect("Node::new on a temp database");
+        let node = build_node(dir.path(), storage);
 
         let (creds, vrf_keyhash) = pool_credentials();
 
@@ -191,7 +204,7 @@ impl Harness {
             creds,
             tx,
             peer_rx,
-            _dir: dir,
+            dir,
         }
     }
 
@@ -220,15 +233,15 @@ impl Harness {
         );
     }
 
-    async fn ledger_era(&self) -> Era {
+    pub(super) async fn ledger_era(&self) -> Era {
         self.node.ledger_state.read().await.era
     }
 
-    async fn ledger_tip_point(&self) -> Point {
+    pub(super) async fn ledger_tip_point(&self) -> Point {
         self.node.ledger_state.read().await.tip.point.clone()
     }
 
-    async fn chain_db_tip_point(&self) -> Point {
+    pub(super) async fn chain_db_tip_point(&self) -> Point {
         self.node.chain_db.read().await.get_tip().point
     }
 
@@ -243,7 +256,7 @@ impl Harness {
         self.node.chain_db.read().await.has_block(hash)
     }
 
-    async fn is_marked_invalid(&self, hash: &Hash32) -> bool {
+    pub(super) async fn is_marked_invalid(&self, hash: &Hash32) -> bool {
         let handle = self.node.chain_sel_handle.as_ref().expect("chain sel");
         let mut cache = handle.invalid_cache.write().await;
         cache.get(hash).is_some()
@@ -251,7 +264,7 @@ impl Harness {
 
     /// Forge a block with the REAL forge at `slot`, as `era`, and return its
     /// wire bytes. Returns `None` if the pool is not the slot leader.
-    async fn forge_at(
+    pub(super) async fn forge_at(
         &mut self,
         era: Era,
         pv_major: u64,
@@ -288,7 +301,10 @@ impl Harness {
         cbor
     }
 
-    fn decode(&self, cbor: &[u8]) -> Result<Block, dugite_serialization::SerializationError> {
+    pub(super) fn decode(
+        &self,
+        cbor: &[u8],
+    ) -> Result<Block, dugite_serialization::SerializationError> {
         dugite_serialization::decode_block_with_byron_epoch_length(
             cbor,
             self.node.byron_epoch_length,
@@ -298,7 +314,7 @@ impl Harness {
     /// First slot at or after `from` where the pool is elected AND the honest
     /// block passes the node's full header validation. Returns the honest
     /// bytes (era `era`).
-    async fn honest_leader_block(
+    pub(super) async fn honest_leader_block(
         &mut self,
         era: Era,
         pv_major: u64,
@@ -324,13 +340,13 @@ impl Harness {
 
     /// Push `cbor` through the real channel and apply it exactly as the run
     /// loop does.
-    async fn deliver(&mut self, cbor: &[u8]) -> Block {
+    pub(super) async fn deliver(&mut self, cbor: &[u8]) -> Block {
         self.deliver_from("127.0.0.1:3001".parse().unwrap(), cbor)
             .await
     }
 
     /// As [`Self::deliver`], served by `peer`.
-    async fn deliver_from(&mut self, peer: std::net::SocketAddr, cbor: &[u8]) -> Block {
+    pub(super) async fn deliver_from(&mut self, peer: std::net::SocketAddr, cbor: &[u8]) -> Block {
         let block = self.decode(cbor).expect("block decodes");
         let fetched = FetchedBlock {
             peer,
@@ -354,7 +370,7 @@ impl Harness {
 
     /// Apply the first (genesis) block, which fixes the ledger era, and return
     /// `(slot, hash)` of the new tip.
-    async fn bootstrap(&mut self, era: Era, pv_major: u64) -> (u64, Hash32) {
+    pub(super) async fn bootstrap(&mut self, era: Era, pv_major: u64) -> (u64, Hash32) {
         let (slot, cbor) = self
             .honest_leader_block(era, pv_major, 1, 200, 1, Hash32::ZERO)
             .await;
@@ -791,7 +807,7 @@ async fn ledger_site_rejection_is_discarded_durably_and_not_blacklisted() {
 
     // Durable: a fresh open of the volatile directory (WAL replay) must not
     // contain the re-tagged bytes.
-    let volatile = h._dir.path().join("db").join("volatile");
+    let volatile = h.dir.path().join("db").join("volatile");
     let reopened = dugite_storage::VolatileDB::open(&volatile).expect("reopen volatile");
     assert!(
         !reopened.has_block(bad.hash()),

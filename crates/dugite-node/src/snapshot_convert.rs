@@ -143,8 +143,12 @@ pub fn convert_snapshot(
             };
             // Flush the memtable to a consistent on-disk `ledger` snapshot so the
             // target node finds the UTxO on startup (cardano-lsm has no WAL).
+            // Labelled with the ledger tip, so startup can tell the pair.
             store
-                .save_snapshot("ledger")
+                .save_snapshot_labeled(
+                    "ledger",
+                    &dugite_ledger::state::utxo_snapshot_label(&state.tip.point),
+                )
                 .map_err(|e| anyhow!("save target LSM `ledger` snapshot: {e}"))?;
             // Replace the in-memory `utxo_set` with an empty, store-attached one so
             // the bincode carries an empty UTxO and `save_snapshot` tags it

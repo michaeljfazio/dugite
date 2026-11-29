@@ -11488,6 +11488,8 @@ impl Node {
 
 #[cfg(test)]
 mod era_tag_tests;
+#[cfg(test)]
+mod startup_replay_tests;
 
 #[cfg(test)]
 mod tests {

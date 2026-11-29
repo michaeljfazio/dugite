@@ -776,9 +776,20 @@ impl UtxoStore {
 
     /// Save a persistent snapshot of the UTxO store.
     pub fn save_snapshot(&mut self, name: &str) -> Result<(), UtxoStoreError> {
-        self.tree.save_snapshot(name, "utxo")?;
-        debug!("UTxO store snapshot saved: {name}");
+        self.save_snapshot_labeled(name, "utxo")
+    }
+
+    /// Save a persistent snapshot of the UTxO store under `label`, which
+    /// [`Self::snapshot_label`] reads back.
+    pub fn save_snapshot_labeled(&mut self, name: &str, label: &str) -> Result<(), UtxoStoreError> {
+        self.tree.save_snapshot(name, label)?;
+        debug!("UTxO store snapshot saved: {name} ({label})");
         Ok(())
+    }
+
+    /// The label a named snapshot was saved with.
+    pub fn snapshot_label(&self, name: &str) -> Result<String, UtxoStoreError> {
+        Ok(self.tree.snapshot_label(name)?)
     }
 
     /// Delete a persistent snapshot.

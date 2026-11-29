@@ -327,20 +327,75 @@ impl LsmTree {
     /// open: calling `open_snapshot` on the same path would fail with a lock
     /// conflict because the process already owns the lock file.
     ///
+    /// The result is durable: the manifest names the snapshot's runs and the
+    /// WAL is empty, so the next open comes up at the snapshot too. The steps
+    /// are ordered so that every manifest on disk names run files that exist.
+    /// A crash part-way leaves the tree at its old runs or at the snapshot's,
+    /// possibly without the discarded memtable's ops, and a repeated restore
+    /// completes it.
+    ///
     /// Steps:
-    ///   1. Flush and discard the current memtable.
-    ///   2. Clear the active directory, removing all current run files.
-    ///   3. Hard-link (or copy) the snapshot's run files into active/.
-    ///   4. Rebuild `runs`, `levels`, and `next_run_id` from snapshot metadata.
-    ///   5. Clear the block cache.
+    ///   1. Discard the memtable.
+    ///   2. Link the snapshot's run files into active/, replacing any file
+    ///      that has the same run id.
+    ///   3. Delete the WAL segments: their ops belong to the discarded state.
+    ///   4. Save a manifest that names the snapshot's runs.
+    ///   5. Delete the run files that only the old state used.
+    ///   6. Clear the block cache.
+    ///
+    /// `next_run_id` never moves back, so a run written later cannot reuse
+    /// the id of a run file that still exists somewhere.
     pub fn restore_from_snapshot(&mut self, name: &str) -> Result<()> {
         let snapshots_dir = snapshot::snapshot_dir(&self.db_path);
+        let metadata = snapshot::load_snapshot_metadata(&snapshots_dir, name)?;
 
         // Discard the memtable — snapshot state is authoritative.
         self.memtable = MemTable::new();
 
-        // Clear existing run files from the active directory.
-        for run_id in self.runs.keys().copied().collect::<Vec<_>>() {
+        let snapshot_ids: std::collections::HashSet<u64> =
+            metadata.runs.iter().map(|&(_, id)| id).collect();
+        let old_ids: Vec<u64> = self
+            .runs
+            .keys()
+            .copied()
+            .filter(|id| !snapshot_ids.contains(id))
+            .collect();
+
+        // Replace same-id files: an id can have been reused after an older
+        // restore moved `next_run_id` back, so an existing file is not
+        // necessarily the snapshot's.
+        for &(_, run_id) in &metadata.runs {
+            for suffix in &[".data", ".bloom", ".index"] {
+                let path = self.active_dir.join(format!("{run_id:020}{suffix}"));
+                if path.exists() {
+                    fs::remove_file(&path)?;
+                }
+            }
+        }
+        snapshot::open_snapshot(&snapshots_dir, &self.active_dir, name)?;
+
+        // Reconstruct levels and runs from the restored metadata.
+        let mut levels: Vec<Level> = Vec::new();
+        let mut runs = HashMap::new();
+        for &(level_num, run_id) in &metadata.runs {
+            while levels.len() <= level_num {
+                levels.push(Level::new(levels.len()));
+            }
+            levels[level_num].add_run(run_id);
+            let run = Run::open(&self.active_dir, run_id, self.config.page_size)?;
+            runs.insert(run_id, run);
+        }
+        if levels.is_empty() {
+            levels.push(Level::new(0));
+        }
+        self.levels = levels;
+        self.runs = runs;
+        self.next_run_id = self.next_run_id.max(metadata.next_run_id);
+
+        self.wal.clear()?;
+        self.save_manifest()?;
+
+        for run_id in old_ids {
             for suffix in &[".data", ".bloom", ".index"] {
                 let path = self.active_dir.join(format!("{run_id:020}{suffix}"));
                 if path.exists() {
@@ -348,30 +403,17 @@ impl LsmTree {
                 }
             }
         }
-        self.runs.clear();
-        self.levels.clear();
-
-        // Restore snapshot files into the active directory and load metadata.
-        let metadata = snapshot::open_snapshot(&snapshots_dir, &self.active_dir, name)?;
-
-        // Reconstruct levels and runs from the restored metadata.
-        for &(level_num, run_id) in &metadata.runs {
-            while self.levels.len() <= level_num {
-                self.levels.push(Level::new(self.levels.len()));
-            }
-            self.levels[level_num].add_run(run_id);
-            let run = Run::open(&self.active_dir, run_id, self.config.page_size)?;
-            self.runs.insert(run_id, run);
-        }
-        if self.levels.is_empty() {
-            self.levels.push(Level::new(0));
-        }
-        self.next_run_id = metadata.next_run_id;
 
         // Invalidate the block cache — entries from the old state are stale.
         *self.cache.lock() = BlockCache::new(self.config.cache_capacity());
 
         Ok(())
+    }
+
+    /// The label a named snapshot was saved with.
+    pub fn snapshot_label(&self, name: &str) -> Result<String> {
+        let snapshots_dir = snapshot::snapshot_dir(&self.db_path);
+        Ok(snapshot::load_snapshot_metadata(&snapshots_dir, name)?.label)
     }
 
     /// Apply a batch of inserts and deletes atomically.
@@ -673,6 +715,81 @@ mod tests {
             let result = tree.get(&key).unwrap();
             assert!(result.is_some(), "key {i} not found");
         }
+    }
+
+    /// A restore must survive the next open: before the fix the WAL kept the
+    /// discarded ops and the manifest still named the deleted runs, so a
+    /// reopen came up ahead of the snapshot (or failed).
+    #[test]
+    fn test_restore_from_snapshot_is_durable_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().to_path_buf();
+        let config = || LsmConfig {
+            memtable_size: 1024 * 1024,
+            wal_enabled: true,
+            ..LsmConfig::default()
+        };
+        let (a, b, c) = (Key::from([1u8]), Key::from([2u8]), Key::from([3u8]));
+        {
+            let mut tree = LsmTree::open(&db_path, config()).unwrap();
+            tree.insert(&a, &Value::from([10u8])).unwrap();
+            tree.save_snapshot("ledger", "utxo tip=7").unwrap();
+            // After the snapshot: one change flushed to a run, two only in
+            // the WAL.
+            tree.insert(&c, &Value::from([30u8])).unwrap();
+            tree.flush().unwrap();
+            tree.insert(&b, &Value::from([20u8])).unwrap();
+            tree.delete(&a).unwrap();
+
+            tree.restore_from_snapshot("ledger").unwrap();
+            assert_eq!(tree.get(&a).unwrap().unwrap().as_ref(), &[10]);
+            assert!(tree.get(&b).unwrap().is_none());
+            assert!(tree.get(&c).unwrap().is_none());
+            assert_eq!(tree.snapshot_label("ledger").unwrap(), "utxo tip=7");
+            // Dropped without a flush: a crash right after the restore.
+        }
+        let mut tree = LsmTree::open(&db_path, config()).unwrap();
+        assert_eq!(tree.get(&a).unwrap().unwrap().as_ref(), &[10]);
+        assert!(
+            tree.get(&b).unwrap().is_none(),
+            "WAL op survived the restore"
+        );
+        assert!(
+            tree.get(&c).unwrap().is_none(),
+            "old run survived the restore"
+        );
+        // A run written after the restore must not clobber a snapshot file.
+        tree.insert(&b, &Value::from([21u8])).unwrap();
+        tree.flush().unwrap();
+        tree.restore_from_snapshot("ledger").unwrap();
+        assert_eq!(tree.get(&a).unwrap().unwrap().as_ref(), &[10]);
+        assert!(tree.get(&b).unwrap().is_none());
+    }
+
+    /// A flush with the WAL disabled must still drop the segments written
+    /// while it was enabled, or the next open replays them over newer runs.
+    #[test]
+    fn test_flush_with_wal_disabled_drops_older_segments() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().to_path_buf();
+        let config = || LsmConfig {
+            memtable_size: 1024 * 1024,
+            wal_enabled: true,
+            ..LsmConfig::default()
+        };
+        let a = Key::from([1u8]);
+        {
+            let mut tree = LsmTree::open(&db_path, config()).unwrap();
+            tree.insert(&a, &Value::from([10u8])).unwrap();
+            tree.set_wal_enabled(false);
+            tree.delete(&a).unwrap();
+            tree.flush().unwrap();
+        }
+        let tree = LsmTree::open(&db_path, config()).unwrap();
+        assert!(
+            tree.get(&a).unwrap().is_none(),
+            "a stale WAL insert was replayed over the flushed delete"
+        );
     }
 
     #[test]

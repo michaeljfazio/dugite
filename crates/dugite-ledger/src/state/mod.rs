@@ -14,6 +14,7 @@ mod rewards;
 #[cfg(test)]
 mod rupd_work_measurement;
 mod snapshot;
+pub use snapshot::{utxo_snapshot_label, UtxoStoreRestore};
 pub mod snapshot_format;
 pub mod substates;
 /// Shared, fully-populated fixtures for the snapshot-layout guards (#967).

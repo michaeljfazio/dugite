@@ -3874,6 +3874,107 @@ mod tests {
         }
     }
 
+    /// After a crash the on-disk UTxO store is ahead of the ledger snapshot
+    /// loaded at startup: its WAL is replayed on open, so it already holds
+    /// the blocks applied after the snapshot. Re-validating such a block
+    /// against it fails on the inputs that block itself spent. Restoring the
+    /// store to the "ledger" snapshot that pairs with the loaded ledger
+    /// state makes the honest block apply again.
+    #[test]
+    fn test_crash_ahead_utxo_store_is_restored_before_validating_replay() {
+        let sk = spender_key();
+        let mut state = conway_state();
+        state
+            .utxo
+            .utxo_set
+            .attach_store(crate::utxo_store::UtxoStore::new_temp().unwrap());
+        let input = txin(0x91);
+        seed_utxo(&mut state, input.clone(), output_to_key(&sk, 10_000_000));
+
+        // The ledger snapshot and its "ledger" UTxO snapshot, taken together.
+        state.save_utxo_snapshot().unwrap();
+        let snapshot_state = state.clone_without_utxos();
+
+        let mut tx = make_simple_tx(
+            0x92,
+            vec![input.clone()],
+            vec![make_output(9_800_000)],
+            200_000,
+        );
+        sign_tx(&mut tx, &sk);
+        let block = make_test_block(Era::Conway, 1_000, 1, 9, 0, vec![tx]);
+        state
+            .apply_block(&block, BlockValidationMode::ValidateAll)
+            .expect("the honest block applies live");
+
+        // Crash: the store keeps the block, the ledger comes back at the
+        // snapshot.
+        let store = state.utxo.utxo_set.detach_store().unwrap();
+        let mut restarted = snapshot_state.clone_without_utxos();
+        restarted.utxo.utxo_set.attach_store(store);
+        let mut unrestored = restarted.clone_without_utxos();
+        assert!(
+            !restarted.utxo.utxo_set.contains(&input),
+            "the store is ahead"
+        );
+
+        // What a validating replay sees without the restore. (Probed on a
+        // copy that shares the store; `ValidateAll` leaves the store as it was
+        // on a rejection.)
+        {
+            let store = restarted.utxo.utxo_set.detach_store().unwrap();
+            unrestored.utxo.utxo_set.attach_store(store);
+            match unrestored.apply_block(&block, BlockValidationMode::ValidateAll) {
+                Err(e) => assert!(
+                    e.to_string().contains("not found") || e.to_string().contains("InputNotFound"),
+                    "expected a missing-input rejection, got: {e}"
+                ),
+                Ok(()) => panic!("an ahead store must reject the honest block"),
+            }
+            let store = unrestored.utxo.utxo_set.detach_store().unwrap();
+            restarted.utxo.utxo_set.attach_store(store);
+        }
+
+        assert_eq!(
+            restarted.restore_utxo_store_to_ledger_snapshot().unwrap(),
+            crate::state::UtxoStoreRestore::Restored
+        );
+        assert!(restarted.utxo.utxo_set.contains(&input), "input is back");
+        restarted
+            .apply_block(&block, BlockValidationMode::ValidateAll)
+            .expect("after the restore the honest block re-applies under ValidateAll");
+        assert!(!restarted.utxo.utxo_set.contains(&input));
+    }
+
+    /// A "ledger" UTxO snapshot from another tip is not restored over the
+    /// store: the replay would then validate against a UTxO set that does not
+    /// belong to the ledger state.
+    #[test]
+    fn test_utxo_store_restore_refuses_a_snapshot_from_another_tip() {
+        let mut state = conway_state();
+        state
+            .utxo
+            .utxo_set
+            .attach_store(crate::utxo_store::UtxoStore::new_temp().unwrap());
+        seed_utxo(&mut state, txin(0x93), make_output(1_000_000));
+        state.save_utxo_snapshot().unwrap();
+        state.tip.point = Point::Specific(SlotNo(5), Hash32::from_bytes([0x94; 32]));
+        seed_utxo(&mut state, txin(0x95), make_output(1_000_000));
+        assert_eq!(
+            state.restore_utxo_store_to_ledger_snapshot().unwrap(),
+            crate::state::UtxoStoreRestore::Unpaired {
+                label: Some("utxo tip=origin".to_string())
+            }
+        );
+        assert!(state.utxo.utxo_set.contains(&txin(0x95)), "store untouched");
+        assert_eq!(
+            conway_state()
+                .restore_utxo_store_to_ledger_snapshot()
+                .unwrap(),
+            crate::state::UtxoStoreRestore::NoStore
+        );
+    }
+
     /// The failing transaction is the block's SECOND: the first is valid and
     /// has already been applied when the second is rejected. The block is
     /// still invalid as a whole, and `apply_block` leaves the UTxO set exactly
