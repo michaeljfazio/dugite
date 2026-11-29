@@ -92,7 +92,7 @@ fn is_witness_error(e: &ValidationError) -> bool {
             | ValidationError::MissingWithdrawalScriptWitness(_)
             | ValidationError::MissingWitness(_)
             | ValidationError::InvalidWitnessSignature(_)
-            | ValidationError::NativeScriptFailed
+            | ValidationError::NativeScriptFailed { .. }
     )
 }
 

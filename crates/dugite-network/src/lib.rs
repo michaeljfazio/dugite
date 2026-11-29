@@ -363,7 +363,11 @@ pub enum TxValidationError {
     DuplicateInput {
         input: String,
     },
-    NativeScriptFailed,
+    /// `ScriptWitnessNotValidatingUTXOW` (UTXOW tag 4) — `Set ScriptHash`.
+    NativeScriptFailed {
+        /// Hex-encoded 28-byte script hashes, ascending.
+        script_hashes: Vec<String>,
+    },
     InvalidWitnessSignature {
         vkey: String,
     },

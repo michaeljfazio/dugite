@@ -418,7 +418,7 @@ fn deep_native_script_that_fails_is_rejected() {
         assert!(
             errors
                 .iter()
-                .any(|e| matches!(e, ValidationError::NativeScriptFailed)),
+                .any(|e| matches!(e, ValidationError::NativeScriptFailed { .. })),
             "expected NativeScriptFailed, got {errors:?}"
         );
     });

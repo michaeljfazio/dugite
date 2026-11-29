@@ -30,7 +30,13 @@ mod tests;
 pub use scripts::evaluate_native_script;
 // Dijkstra-aware native script evaluator + script-hash helper used by the
 // Phase 3.5 guard-witness check in `eras::dijkstra`. Issue #475.
-pub(crate) use scripts::{compute_script_ref_hash, evaluate_native_script_with_guards};
+#[cfg(test)]
+pub(crate) use scripts::compute_script_ref_hash;
+pub(crate) use scripts::evaluate_native_script_with_guards;
+// Native-script evaluation over the provided-and-needed set, shared with the
+// Dijkstra sub-transaction rule (SUBUTXOW) in `eras::dijkstra`.
+pub(crate) use phase1::{failed_native_script_hashes, native_scripts_provided};
+pub(crate) use scripts::collect_available_script_hashes;
 // Re-exported for use by the block-application layer (block-level ref script
 // size check in state/apply.rs — Haskell's `conwayBbodyTransition`).
 pub(crate) use scripts::script_ref_byte_size;
@@ -1063,8 +1069,11 @@ pub enum ValidationError {
     MissingScriptDataHash,
     #[error("Duplicate input in transaction: {0}")]
     DuplicateInput(String),
-    #[error("Native script validation failed")]
-    NativeScriptFailed,
+    /// Haskell `ScriptWitnessNotValidatingUTXOW (Set ScriptHash)`: the hashes,
+    /// ascending, of every provided-and-needed native script that does not
+    /// validate (Phase-1 Rule 13).
+    #[error("Native script validation failed: {hashes:?}")]
+    NativeScriptFailed { hashes: Vec<String> },
     #[error("Witness signature verification failed for vkey: {0}")]
     InvalidWitnessSignature(String),
     #[error("Output address network mismatch: expected {expected:?}, got {actual:?}")]
