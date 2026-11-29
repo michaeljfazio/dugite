@@ -12,6 +12,7 @@ mod nested;
 pub use nested::grow;
 pub mod network;
 pub mod protocol_params;
+pub mod redeemer_order;
 pub mod stake;
 pub mod time;
 pub mod transaction;
