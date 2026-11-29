@@ -20,7 +20,7 @@
 //! Two leaf behaviours are deliberately NOT the upstream ones, because this change leaves them
 //! as they were: Haskell accepts an indefinite byte string for a key hash and for a metadatum
 //! chunk from decoder version 12 (`decodeByteArray`, `decodeBytes`), and dugite reads both
-//! definite-only (tracked with the other Dijkstra work, #936). The model pins the definite-only
+//! definite-only (tracked in #1260). The model pins the definite-only
 //! reading at every version, so a disagreement it reports is about the aux-data grammar.
 //!
 //! The 64-byte metadatum leaf bound (`Metadata.hs`, enforced above decoder version 2) is
@@ -1057,17 +1057,26 @@ mod model {
     }
 
     /// Real on-chain auxiliary data, one `<Era> <hex>` per line in the file named by
-    /// `AUX_SAMPLES` (collected from the Koios REST API, `block_tx_cbor`, and checked against the
+    /// `AUX_SAMPLES`, by default the committed `tests/fixtures/mainnet_aux_data_samples.txt`
+    /// (collected from the Koios REST API, `block_tx_cbor`, and checked against the
     /// `auxiliary_data_hash` of each transaction body). Every sample is a value some node accepted
     /// into a block, so the decoder must accept it, consume it whole, and keep its bytes.
+    /// `#` lines are provenance comments.
     #[test]
     fn real_chain_samples_decode() {
-        let Ok(path) = std::env::var("AUX_SAMPLES") else {
-            return;
-        };
-        let text = std::fs::read_to_string(path).expect("AUX_SAMPLES readable");
+        let path = std::env::var("AUX_SAMPLES").unwrap_or_else(|_| {
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/mainnet_aux_data_samples.txt"
+            )
+            .to_string()
+        });
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
         let (mut n, mut by_era) = (0u64, std::collections::BTreeMap::<String, u64>::new());
-        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        for line in text
+            .lines()
+            .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+        {
             let (era_name, hex_str) = line.split_once(' ').expect("era and hex");
             let era = match era_name {
                 "Shelley" => Era::Shelley,
@@ -1093,5 +1102,10 @@ mod model {
             *by_era.entry(era_name.to_string()).or_default() += 1;
         }
         eprintln!("REAL SAMPLES decoded: {n} {by_era:?}");
+        // The default file must be exercised, not silently empty.
+        if std::env::var_os("AUX_SAMPLES").is_none() {
+            assert!(n >= 30, "committed samples: only {n} decoded");
+            assert_eq!(by_era.len(), 6, "every era is sampled: {by_era:?}");
+        }
     }
 }

@@ -188,7 +188,7 @@ pub(crate) fn dedup_redeemers_last_wins(
 ///   and becomes *lenient* about a nested indefinite chunk at decoder version
 ///   12 or above. Every live era through Conway is PV9-11, so the strict
 ///   behaviour here is correct today; revisit alongside the other
-///   PV12/Dijkstra work (#936) before that era goes live.
+///   PV12/Dijkstra work (#1260) before that era goes live.
 ///
 /// This is decode-acceptance only. The **encoder** stays always-definite
 /// (`encodeMetadatum` uses `encodeListLen`/`encodeMapLen`, never the indefinite

@@ -1578,6 +1578,10 @@ fn close_aux_array(r: &mut Reader<'_>, len: Option<u64>) -> Result<(), Serializa
 /// `raw_cbor` is the span the decoder consumed, which is the span the aux-data hash covers.
 /// For every ordinary value that is exactly one CBOR item; the one exception is the
 /// `9f ff <map> <list>` oddity above, where Haskell consumes the bytes of all four items.
+/// That holds for this decoder only: a whole BLOCK carrying `9f ff a0 80` aux data is still
+/// refused by `decode_block`, because the envelope walker treats `9f ff` as a complete item
+/// and truncates the block (the #1221 class, which also covers walking aux data in the
+/// envelope). This change does not alter that.
 ///
 /// **Unknown/out-of-era tag-259 keys are HARD-REJECTED** (issue #1014), see
 /// [`max_aux_data_key`] for the full oracle citation.
