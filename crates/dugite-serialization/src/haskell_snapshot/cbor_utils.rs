@@ -380,7 +380,7 @@ enum SkipFrame {
 /// A recursive version with a cap of 1024 (audit #544) rejected that block and
 /// halted every node; the cap is gone, the stack-overflow protection is kept.
 pub fn skip_cbor_value(data: &[u8]) -> Result<usize, SerializationError> {
-    skip_cbor_value_flagged(data).map(|(consumed, _)| consumed)
+    skip_cbor_value_impl(data, &mut false)
 }
 
 /// [`skip_cbor_value`], also reporting whether the walk met an EMPTY INDEFINITE ARRAY
@@ -391,8 +391,19 @@ pub fn skip_cbor_value(data: &[u8]) -> Result<usize, SerializationError> {
 /// the head and their fields afterwards (`9f ff <f1> <f2>`), so the structural walk sees a
 /// complete empty array followed by stray siblings. A walk that never meets an empty
 /// indefinite array is exact; one that does must be re-measured by the typed decoder.
-pub fn skip_cbor_value_flagged(data: &[u8]) -> Result<(usize, bool), SerializationError> {
-    let mut saw_empty_indefinite_array = false;
+///
+/// The flag is returned even when the walk fails: a walk that errors in the same call that met
+/// `9f ff` has still met it.
+pub fn skip_cbor_value_flagged(data: &[u8]) -> (Result<usize, SerializationError>, bool) {
+    let mut saw = false;
+    let result = skip_cbor_value_impl(data, &mut saw);
+    (result, saw)
+}
+
+fn skip_cbor_value_impl(
+    data: &[u8],
+    saw_empty_indefinite_array: &mut bool,
+) -> Result<usize, SerializationError> {
     let mut off = 0usize;
     let mut started = false;
     let mut stack: Vec<SkipFrame> = Vec::new();
@@ -413,7 +424,7 @@ pub fn skip_cbor_value_flagged(data: &[u8]) -> Result<(usize, bool), Serializati
             }
         }
         if started && stack.is_empty() {
-            return Ok((off, saw_empty_indefinite_array));
+            return Ok(off);
         }
         started = true;
 
@@ -485,7 +496,7 @@ pub fn skip_cbor_value_flagged(data: &[u8]) -> Result<(usize, bool), Serializati
                 let is_map = major == 5;
                 if info == 31 {
                     if !is_map && rest.get(1) == Some(&0xff) {
-                        saw_empty_indefinite_array = true;
+                        *saw_empty_indefinite_array = true;
                     }
                     off += 1;
                     stack.push(SkipFrame::Indef {
@@ -816,7 +827,13 @@ mod cap_tests {
     /// byte string, nor for the bytes `9f ff` inside a byte string.
     #[test]
     fn skip_cbor_value_flagged_reports_only_empty_indefinite_arrays() {
-        let flagged = |b: &[u8]| skip_cbor_value_flagged(b).unwrap();
+        let flagged = |b: &[u8]| {
+            let (r, f) = skip_cbor_value_flagged(b);
+            (r.unwrap(), f)
+        };
+        // the flag survives a walk that then fails
+        assert!(skip_cbor_value_flagged(&[0x82, 0x9f, 0xff]).1);
+        assert!(skip_cbor_value_flagged(&[0x82, 0x9f, 0xff]).0.is_err());
         assert_eq!(flagged(&[0x9f, 0xff]), (2, true));
         // nested, as a map value and as an array element
         assert_eq!(flagged(&[0x82, 0x01, 0x9f, 0xff]), (4, true));

@@ -798,3 +798,31 @@ fn indefinite_block_arrays_decode_in_every_era() {
         decode_block_minimal(&indef).unwrap_or_else(|e| panic!("{name}: minimal: {e}"));
     }
 }
+
+/// `prevNonce` is not in the pinned Praos `HeaderBody` (ten fields, `Praos/BlockHeader.hs:85-106,
+/// 206-216`): the break-first form must not take an 11th element, whatever it is. The existing
+/// definite `array(11)` Dijkstra form is left as it was.
+#[test]
+fn break_first_header_body_does_not_take_a_prev_nonce() {
+    let (_, header) = fixture_header("conway");
+    let (body, sig) = split_header(&header);
+    let fields = &body[1..];
+    for nonce in [vec![0xf6], bstr(&[0x77; 32])] {
+        let eleven_break_first = cat(&[&[0x9f, 0xff], fields, &nonce]);
+        let h = cat(&[&[0x82], &eleven_break_first, &sig]);
+        let h_both = cat(&[&[0x9f, 0xff], &eleven_break_first, &sig]);
+        for storage_tag in [7u8, 8] {
+            for h in [&h, &h_both] {
+                assert!(
+                    decode_wrapped_block_header(&wrap_header(storage_tag, h)).is_err(),
+                    "tag {storage_tag}: an 11th element after `9f ff <10 fields>`"
+                );
+            }
+        }
+    }
+    // unchanged: the definite eleven-element body under the Dijkstra tag
+    let definite_eleven = cat(&[&[0x8b], fields, &[0xf6]]);
+    let h = cat(&[&[0x82], &definite_eleven, &sig]);
+    assert!(decode_wrapped_block_header(&wrap_header(8, &h)).is_ok());
+    assert!(decode_wrapped_block_header(&wrap_header(7, &h)).is_err());
+}

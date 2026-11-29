@@ -370,14 +370,6 @@ impl<'b> Reader<'b> {
         rest
     }
 
-    /// The next `n` bytes of the input without consuming them (fewer at the end of input).
-    #[inline]
-    pub fn peek_slice(&self, n: usize) -> &'b [u8] {
-        let pos = self.inner.position();
-        let end = pos.saturating_add(n).min(self.origin.len());
-        self.origin.get(pos..end).unwrap_or(&[])
-    }
-
     /// Close a record opened with [`read_record_header`](Self::read_record_header):
     /// a no-op for a definite array, and the mandatory break for an indefinite one.
     pub fn close_record(&mut self, indefinite: bool) -> Result<(), SerializationError> {

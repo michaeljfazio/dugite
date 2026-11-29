@@ -121,6 +121,8 @@ pub fn decode_alonzo_block_minimal(inner_cbor: &[u8]) -> Result<Block, Serializa
 pub fn decode_alonzo_block_header(inner_cbor: &[u8]) -> Result<BlockHeader, SerializationError> {
     let mut r = Reader::new(inner_cbor);
     let raw = KeepRaw::parse_with(&mut r, decode_alonzo_header_inner)?;
+    // `decodeFullAnnotator`: a byte after the header is a decode failure (leftover).
+    r.expect_end("block header")?;
     let header_hash = blake2b_256(raw.raw);
     let mut h = raw.value;
     h.header_hash = header_hash;

@@ -1553,7 +1553,7 @@ impl OuroborosPraos {
     ///
     /// The KES signature signs the header body bytes using the hot key (from the opcert)
     /// at the KES period = block_kes_period - opcert_kes_period.
-    fn verify_kes_signature(&self, header: &BlockHeader) -> Result<(), ConsensusError> {
+    pub fn verify_kes_signature(&self, header: &BlockHeader) -> Result<(), ConsensusError> {
         // Skip verification if no KES signature is available (Byron blocks)
         if header.kes_signature.is_empty() {
             debug!(
@@ -1596,7 +1596,7 @@ impl OuroborosPraos {
         // forge ourselves (no wire bytes), where the Praos encoder is correct.
         let header_body_cbor = match &header.raw_header_body {
             Some(bytes) => bytes.clone(),
-            None => dugite_serialization::encode_block_header_body(header),
+            None => dugite_serialization::encode_header_body_for_kes(header),
         };
 
         // Parse the KES signature and verify against the hot verification key
@@ -1864,7 +1864,7 @@ impl OuroborosPraos {
             .ok_or(ConsensusError::InvalidKesSignature)?;
         let kes_period_offset = block_kes_period.saturating_sub(opcert.kes_period);
 
-        let header_body_cbor = dugite_serialization::encode_block_header_body(header);
+        let header_body_cbor = dugite_serialization::encode_header_body_for_kes(header);
 
         let mut hot_vkey = [0u8; 32];
         hot_vkey.copy_from_slice(&opcert.hot_vkey);

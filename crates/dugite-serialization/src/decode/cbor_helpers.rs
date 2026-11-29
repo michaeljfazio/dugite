@@ -64,10 +64,9 @@ fn locate_block_components(raw_cbor: &[u8]) -> Option<(usize, Vec<(usize, usize)
     let structural = locate_block_components_structural(raw_cbor, &mut ambiguous);
     if ambiguous {
         // The structural answer cannot be trusted, in either direction (it may have
-        // truncated a component, or failed on the stray sibling fields): ask the typed
-        // decoder, and fall back to the structural one only for a shape it does not model
-        // (synthetic or unknown-era input).
-        return typed_block_components(raw_cbor).or(structural);
+        // truncated a component, or failed on the stray sibling fields): only the typed
+        // decoder's answer stands. There is no fallback to spans known to be wrong.
+        return typed_block_components(raw_cbor);
     }
     structural
 }
@@ -148,9 +147,10 @@ fn locate_block_components_structural(
 ) -> Option<(usize, Vec<(usize, usize)>)> {
     use crate::haskell_snapshot::cbor_utils::skip_cbor_value_flagged;
     let mut skip_cbor_value = |buf: &[u8]| -> Result<usize, crate::error::SerializationError> {
-        let (n, empty_indefinite) = skip_cbor_value_flagged(buf)?;
+        let (n, empty_indefinite) = skip_cbor_value_flagged(buf);
+        // set before the fallible step: a failing walk has still met the `9f ff`
         *ambiguous |= empty_indefinite;
-        Ok(n)
+        n
     };
 
     // Outer array: [era_tag, inner_block] -- the HFC envelope is a DEFINITE array(2).
@@ -374,6 +374,19 @@ mod tests {
     fn compute_body_size_truncated_inner_is_none() {
         // [array(2), uint(2)=Shelley, array(info=24)] without follow-on length.
         assert_eq!(compute_block_body_size_from_cbor(&[0x82, 0x02, 0x98]), None);
+    }
+
+    /// A structural walk that met `9f ff` is not trusted: when the typed decoder cannot measure
+    /// the block either, there is no answer, not the (possibly truncated) structural one.
+    #[test]
+    fn components_fail_instead_of_falling_back_to_ambiguous_spans() {
+        // [Shelley, [header=7, bodies=9f ff, witnesses=[], aux={}]]: structurally complete
+        let cbor = [0x82, 0x02, 0x84, 0x07, 0x9f, 0xff, 0x80, 0xa0];
+        assert!(extract_block_body_components(&cbor).is_none());
+        assert!(compute_block_body_size_from_cbor(&cbor).is_none());
+        // the same shape without the empty indefinite array still measures
+        let plain = [0x82, 0x02, 0x84, 0x07, 0x80, 0x80, 0xa0];
+        assert_eq!(extract_block_body_components(&plain).unwrap().len(), 3);
     }
 
     // ── extract_block_body_cbor ───────────────────────────────────────────────

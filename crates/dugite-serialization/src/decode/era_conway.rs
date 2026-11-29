@@ -122,6 +122,8 @@ pub fn decode_conway_block_header(
 ) -> Result<BlockHeader, SerializationError> {
     let mut r = Reader::for_era(inner_cbor, era);
     let raw = KeepRaw::parse_with(&mut r, |r| decode_conway_header_inner(r, era))?;
+    // `decodeFullAnnotator`: a byte after the header is a decode failure (leftover).
+    r.expect_end("block header")?;
     let header_hash = blake2b_256(raw.raw);
     let mut h = raw.value;
     h.header_hash = header_hash;
@@ -402,14 +404,9 @@ pub(crate) fn decode_conway_header_inner(
     // We read the 11th element when present; both absent and CBOR-null map to
     // `None` in our `prev_nonce: Option<Hash32>` field.
     //
-    // In the `9f ff` form the arity is not on the wire, so the 11th element is told apart from
-    // the KES signature that follows the body by its shape: a null or a 32-byte string is the
-    // nonce, the 448-byte signature is not.
-    let has_prev_nonce = if break_first {
-        era == Era::Dijkstra && (r.peek_slice(1) == [0xf6] || r.peek_slice(2) == [0x58, 0x20])
-    } else {
-        body_len == 11
-    };
+    // The `9f ff` form is the pinned Praos `HeaderBody` (ten fields, no `prevNonce`): it never
+    // takes the non-pinned 11th element, whatever follows the ten fields.
+    let has_prev_nonce = !break_first && body_len == 11;
     let prev_nonce: Option<Hash32> = if has_prev_nonce {
         read_optional_hash32_nullable(r)?
     } else {
