@@ -3806,7 +3806,11 @@ mod tests {
     fn ledger_fingerprint(
         s: &LedgerState,
     ) -> (Vec<u8>, Vec<(TransactionInput, TransactionOutput)>) {
-        let snap = crate::state::snapshot_format::LedgerStateSnapshot::from(s);
+        // The snapshot embeds the UTxO HashMap, whose iteration order shifts
+        // after the undo journal removes and re-inserts entries. Serialise the
+        // state without it and compare the UTxO set sorted instead.
+        let snap =
+            crate::state::snapshot_format::LedgerStateSnapshot::from(&s.clone_without_utxos());
         let mut utxo = s.utxo.utxo_set.iter();
         utxo.sort_by(|a, b| a.0.cmp(&b.0));
         (
