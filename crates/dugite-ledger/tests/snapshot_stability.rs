@@ -173,7 +173,13 @@ fn snapshot_format_hash_stability() {
     // specifically anticipating this addition alongside #1071's (see
     // `state/snapshot.rs`'s SNAPSHOT_VERSION comment and its own commit
     // message), so this too is a hash-only update.
-    const EXPECTED_HASH: &str = "514cc7e550c9b6aad41cd93839f0842b5a2461571454008c546182fc13817acc";
+    //
+    // #1275 — SNAPSHOT_VERSION 39 -> 40. `TransactionOutput.raw_cbor` is now
+    // serialized, a positional addition to every output in `utxo_set`. The
+    // fixture also gained its first UTxO (one entry, carrying `raw_cbor`):
+    // with `utxo_set` empty, `TransactionOutput`'s layout was outside this
+    // hash, so the field could be dropped or added without the hash moving.
+    const EXPECTED_HASH: &str = "4fe2baa82c3c7cea3a205c52678dc477a1d6d103fc6f2d3d781cb24aafeeadb4";
 
     if EXPECTED_HASH == "COMPUTE_ON_FIRST_RUN" {
         panic!(
@@ -224,7 +230,7 @@ fn snapshot_format_hash_stability() {
 /// code, so pinning a version number to it would have been pinning noise.
 #[test]
 fn snapshot_hash_is_pinned_to_the_current_snapshot_version() {
-    const EXPECTED_SNAPSHOT_VERSION: u8 = 39;
+    const EXPECTED_SNAPSHOT_VERSION: u8 = 40;
 
     assert_eq!(
         dugite_ledger::LedgerState::snapshot_version(),

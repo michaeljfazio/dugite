@@ -1243,9 +1243,10 @@ pub struct UtxoSnapshot {
     /// `data = #6.24(bytes .cbor data)` — the integer discriminator selects
     /// between hashed and inline.
     ///
-    /// `TransactionOutput.raw_cbor` is `#[serde(skip)]` so re-encoding from
-    /// the in-memory `PlutusData` after an LSM round-trip can mutate the
-    /// bytes (canonical-vs-non-canonical, map ordering). We carry the
+    /// `TransactionOutput.raw_cbor` is absent for an output that never had
+    /// wire bytes (e.g. a Mithril import), and re-encoding from the in-memory
+    /// `PlutusData` can mutate the bytes (canonical-vs-non-canonical, map
+    /// ordering). We carry the
     /// preserved CBOR here directly so the N2C query path emits the exact
     /// bytes cardano-cli's auto-balance evaluator needs to reconstruct the
     /// `ScriptContext.txInfoOutputs` datum field bit-for-bit. Without this
@@ -1259,18 +1260,17 @@ pub struct UtxoSnapshot {
     /// Emitted as CBOR map key 3 in PostAlonzo output encoding:
     ///   `3: tag(24) bstr(encode_script_ref(script_ref))`
     ///
-    /// `TransactionOutput.raw_cbor` is `#[serde(skip)]` so it does NOT survive
-    /// LSM round-trips; we carry the structured `ScriptRef` here instead so that
-    /// the N2C query encoder can reconstruct the correct CBOR even after a store
-    /// round-trip.
+    /// `TransactionOutput.raw_cbor` is absent for an output that never had
+    /// wire bytes (e.g. a Mithril import); we carry the structured `ScriptRef`
+    /// here too so that the N2C query encoder can reconstruct the CBOR then.
     pub script_ref: Option<dugite_primitives::transaction::ScriptRef>,
     /// Optional raw CBOR of the entire output (for Plutus script evaluation).
     ///
     /// When `Some`, the bytes are written verbatim to the N2C response in place
-    /// of a re-encoded output, preserving the original wire format.  After an
-    /// LSM round-trip this field is `None` (it is not persisted); the encoder
-    /// falls back to re-encoding from the structured fields above, including
-    /// `script_ref`.
+    /// of a re-encoded output, preserving the original wire format. It is
+    /// persisted by the LSM store and the ledger snapshot (#1275). When `None`
+    /// (no wire bytes, e.g. a Mithril import) the encoder falls back to
+    /// re-encoding from the structured fields above, including `script_ref`.
     pub raw_cbor: Option<Vec<u8>>,
 }
 

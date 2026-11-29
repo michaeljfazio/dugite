@@ -837,9 +837,10 @@ pub fn evaluate_plutus_scripts(
             let output_cbor = match &output.raw_cbor {
                 Some(cbor) => cbor.clone(),
                 None => {
-                    // raw_cbor is None when the UTxO was round-tripped through
-                    // the LSM store (serde(skip) on raw_cbor). Re-encode the
-                    // output from its parsed fields.
+                    // raw_cbor is None only for an output that never had wire
+                    // bytes (genesis, Mithril import, locally built); the LSM
+                    // store and ledger snapshot keep them (#1275). Re-encode
+                    // the output from its parsed fields.
                     dugite_serialization::encode_transaction_output(&output)
                 }
             };

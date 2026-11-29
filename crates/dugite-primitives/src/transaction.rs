@@ -39,9 +39,92 @@ pub struct TransactionOutput {
     /// round-trips.
     #[serde(default)]
     pub is_legacy: bool,
-    /// Raw CBOR encoding of this output (for Plutus script evaluation)
-    #[serde(skip)]
+    /// The output's ORIGINAL wire CBOR, as decoded from the transaction.
+    ///
+    /// Serialized (not `#[serde(skip)]`): every store of a `TransactionOutput`
+    /// (the LSM UTxO store, the ledger snapshot) must keep these bytes. They
+    /// are the only source of a reference NATIVE script's original bytes,
+    /// which its hash is taken over (cardano-ledger `hashScript` hashes
+    /// `originalBytes` of the `Timelock` `MemoBytes`). A re-encode differs for
+    /// a script written with indefinite-length arrays, so a store that dropped
+    /// these bytes made Phase 1 reject a valid spend with
+    /// `MissingScriptWitness` (#1275). Plutus `TxInfo` output encoding and the
+    /// N2C/gRPC UTxO responses read them too.
+    ///
+    /// `None` only for outputs built locally or imported without wire bytes
+    /// (genesis, Mithril/MemPack import).
+    ///
+    /// Adding this field to the serialized layout bumped `SNAPSHOT_VERSION`
+    /// to 40 and the LSM UTxO store schema to 2.
+    #[serde(default, with = "raw_bytes_serde")]
     pub raw_cbor: Option<Vec<u8>>,
+}
+
+/// Serde for [`TransactionOutput::raw_cbor`].
+///
+/// Binary formats (bincode: the LSM store and the ledger snapshot) get the
+/// bytes as one length-prefixed byte string. Human-readable formats (JSON,
+/// e.g. `dugite-cli debug`) get a hex string instead of an array of numbers.
+mod raw_bytes_serde {
+    use serde::de::{Error, Visitor};
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(v: &Option<Vec<u8>>, s: S) -> Result<S::Ok, S::Error> {
+        match v {
+            None => s.serialize_none(),
+            Some(bytes) if s.is_human_readable() => s.serialize_some(&hex::encode(bytes)),
+            Some(bytes) => s.serialize_some(&Bytes(bytes)),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<u8>>, D::Error> {
+        if d.is_human_readable() {
+            Option::<String>::deserialize(d)?
+                .map(|h| hex::decode(h).map_err(D::Error::custom))
+                .transpose()
+        } else {
+            Ok(Option::<ByteBuf>::deserialize(d)?.map(|b| b.0))
+        }
+    }
+
+    struct Bytes<'a>(&'a [u8]);
+
+    impl serde::Serialize for Bytes<'_> {
+        fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+            s.serialize_bytes(self.0)
+        }
+    }
+
+    struct ByteBuf(Vec<u8>);
+
+    impl<'de> Deserialize<'de> for ByteBuf {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct V;
+            impl<'de> Visitor<'de> for V {
+                type Value = ByteBuf;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("a byte string")
+                }
+                fn visit_bytes<E: Error>(self, v: &[u8]) -> Result<ByteBuf, E> {
+                    Ok(ByteBuf(v.to_vec()))
+                }
+                fn visit_byte_buf<E: Error>(self, v: Vec<u8>) -> Result<ByteBuf, E> {
+                    Ok(ByteBuf(v))
+                }
+                fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                    self,
+                    mut seq: A,
+                ) -> Result<ByteBuf, A::Error> {
+                    let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(1 << 16));
+                    while let Some(b) = seq.next_element::<u8>()? {
+                        out.push(b);
+                    }
+                    Ok(ByteBuf(out))
+                }
+            }
+            d.deserialize_byte_buf(V)
+        }
+    }
 }
 
 /// How datum is attached to a UTxO
@@ -1376,6 +1459,77 @@ mod tests {
         let json = serde_json::to_string(&input).unwrap();
         let input2: TransactionInput = serde_json::from_str(&json).unwrap();
         assert_eq!(input, input2);
+    }
+
+    // ========== TransactionOutput.raw_cbor persistence (#1275) ==========
+
+    fn output_with_raw(raw: Option<Vec<u8>>) -> TransactionOutput {
+        TransactionOutput {
+            address: crate::address::Address::Byron(crate::address::ByronAddress {
+                payload: vec![7u8; 32],
+            }),
+            value: crate::value::Value::lovelace(1_500_000),
+            datum: OutputDatum::None,
+            script_ref: None,
+            is_legacy: false,
+            raw_cbor: raw,
+        }
+    }
+
+    /// bincode (the LSM store and the ledger snapshot) must keep the original
+    /// output bytes; a store that dropped them made reference native scripts
+    /// hash over a re-encode.
+    #[test]
+    fn test_output_raw_cbor_survives_bincode() {
+        for raw in [None, Some(vec![]), Some(vec![0xa2, 0x00, 0x9f, 0xff, 0x01])] {
+            let out = output_with_raw(raw);
+            let bytes = bincode::serialize(&out).unwrap();
+            let back: TransactionOutput = bincode::deserialize(&bytes).unwrap();
+            assert_eq!(back.raw_cbor, out.raw_cbor);
+            assert_eq!(back, out);
+        }
+    }
+
+    /// The bytes are written as one length-prefixed byte string, which is
+    /// bincode's encoding of a `Vec<u8>` too: `Some` tag, u64 length, bytes.
+    #[test]
+    fn test_output_raw_cbor_bincode_layout() {
+        let raw = vec![0xde, 0xad];
+        let with = bincode::serialize(&output_with_raw(Some(raw.clone()))).unwrap();
+        let without = bincode::serialize(&output_with_raw(None)).unwrap();
+        let mut tail = vec![1u8];
+        tail.extend_from_slice(&(raw.len() as u64).to_le_bytes());
+        tail.extend_from_slice(&raw);
+        assert!(with.ends_with(&tail), "Some(raw) is tag + u64 len + bytes");
+        assert_eq!(*without.last().unwrap(), 0u8, "None is a single 0 tag");
+        assert_eq!(with.len(), without.len() + 8 + raw.len());
+    }
+
+    /// A value written before `raw_cbor` was serialized lacks the field and
+    /// must NOT decode as the new layout.
+    #[test]
+    fn test_output_pre_raw_cbor_layout_does_not_decode() {
+        let mut old = bincode::serialize(&output_with_raw(None)).unwrap();
+        old.pop(); // drop the `None` tag: exactly the pre-#1275 value
+        assert!(bincode::deserialize::<TransactionOutput>(&old).is_err());
+    }
+
+    /// Human-readable formats get hex, and read it back.
+    #[test]
+    fn test_output_raw_cbor_json_is_hex() {
+        let out = output_with_raw(Some(vec![0x82, 0x00, 0xff]));
+        let json = serde_json::to_value(&out).unwrap();
+        assert_eq!(json["raw_cbor"], serde_json::json!("8200ff"));
+        let back: TransactionOutput = serde_json::from_value(json).unwrap();
+        assert_eq!(back, out);
+        let mut none = serde_json::to_value(output_with_raw(None)).unwrap();
+        assert_eq!(none["raw_cbor"], serde_json::Value::Null);
+        none.as_object_mut().unwrap().remove("raw_cbor");
+        let back: TransactionOutput = serde_json::from_value(none).unwrap();
+        assert_eq!(
+            back.raw_cbor, None,
+            "a JSON output without the field reads as None"
+        );
     }
 
     #[test]

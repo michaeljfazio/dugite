@@ -9653,6 +9653,19 @@ impl Node {
         utxo_cfg: &dugite_storage::UtxoConfig,
         snapshot_slot: u64,
     ) -> bool {
+        // A store in an older value layout is unusable at ANY slot: every value
+        // would decode as the wrong layout. Checked before the slot shortcuts
+        // below, which would otherwise wave such a store through. Rejecting it
+        // makes the caller wipe the store and replay chunks.
+        if let Err(e) = dugite_ledger::utxo_store::UtxoStore::check_schema(utxo_path) {
+            warn!(
+                path = %utxo_path.display(),
+                snapshot_slot,
+                "UTxO store cannot be used with this node: {e} — ignoring the ledger \
+                 snapshot, wiping the store and replaying from genesis."
+            );
+            return false;
+        }
         // A synced preview testnet has ~3M UTxOs, mainnet ~15M. Below slot 10M
         // a small store is legitimate, so nothing is required of it.
         let min_expected = if snapshot_slot > 10_000_000 {
@@ -11332,6 +11345,42 @@ mod tests {
     use dugite_primitives::era::Era;
     use dugite_primitives::hash::Hash32;
     use dugite_primitives::time::{BlockNo, SlotNo};
+
+    /// #1275 — a UTxO store written before `raw_cbor` was persisted (no schema
+    /// marker) is unusable at every snapshot slot, including the low slots the
+    /// size heuristic waves through. A current store stays usable.
+    #[test]
+    fn utxo_store_in_an_older_value_layout_is_not_usable() {
+        use super::Node;
+        let cfg = dugite_storage::UtxoConfig::default();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("utxo-store");
+        drop(
+            dugite_ledger::utxo_store::UtxoStore::open_with_config(
+                &path,
+                cfg.memtable_size_mb,
+                cfg.block_cache_size_mb,
+                cfg.bloom_filter_bits_per_key,
+            )
+            .unwrap(),
+        );
+        // An empty current store passes at the slots that require no minimum size.
+        for slot in [0, 5_000_000] {
+            assert!(
+                Node::utxo_store_is_usable(&path, &cfg, slot),
+                "a current store is usable at slot {slot}"
+            );
+        }
+
+        // The store as a pre-#1275 binary left it: same files, no marker.
+        std::fs::remove_file(path.join(dugite_ledger::utxo_store::SCHEMA_FILE)).unwrap();
+        for slot in [0, 5_000_000, 120_000_000] {
+            assert!(
+                !Node::utxo_store_is_usable(&path, &cfg, slot),
+                "an old-layout store must be rejected at slot {slot}"
+            );
+        }
+    }
 
     /// #1057 — a tip-snapshot is not a valid LedgerSeq anchor when nothing has been
     /// flushed to the ImmutableDB.

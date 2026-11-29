@@ -121,6 +121,30 @@ pub fn populated_ledger_state() -> LedgerState {
     // ── UTxO sub-state ──────────────────────────────────────────────────
     state.utxo.epoch_fees = Lovelace(1_234_567);
     state.utxo.pending_donations = Lovelace(7_777);
+    // One UTxO, carrying `raw_cbor` (#1275), so the layout hash covers
+    // `TransactionOutput` and its original-bytes field. An empty `utxo_set`
+    // left that layout outside the hash, which is how `raw_cbor` could be
+    // dropped from snapshots without this test noticing. Exactly ONE entry:
+    // `UtxoSet` is a std `HashMap` serialized in its iteration order, so a
+    // second entry would make the pinned hash vary between runs.
+    state.utxo.utxo_set.insert(
+        dugite_primitives::transaction::TransactionInput {
+            transaction_id: h32(0x75),
+            index: 1,
+        },
+        dugite_primitives::transaction::TransactionOutput {
+            address: dugite_primitives::address::Address::Byron(
+                dugite_primitives::address::ByronAddress {
+                    payload: vec![0x12; 32],
+                },
+            ),
+            value: dugite_primitives::value::Value::lovelace(2_000_000),
+            datum: dugite_primitives::transaction::OutputDatum::None,
+            script_ref: None,
+            is_legacy: true,
+            raw_cbor: Some(vec![0x82, 0x9f, 0xff, 0x1a, 0x00, 0x1e, 0x84, 0x80]),
+        },
+    );
 
     // ── cert sub-state ──────────────────────────────────────────────────
     //

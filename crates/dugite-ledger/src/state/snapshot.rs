@@ -575,7 +575,20 @@ impl LedgerState {
     //     end to end on the LIVE type (no `*Wire` mirror needed, unlike the
     //     fields #1088 above had to retrofit), so #1088's determinism
     //     property holds for it from the start.
-    pub(crate) const SNAPSHOT_VERSION: u8 = 39;
+    //
+    // 40: #1275 — `TransactionOutput.raw_cbor` (the output's original wire
+    //     CBOR) is serialized instead of `#[serde(skip)]`, so every output in
+    //     `utxo_set` gains a positional `Option<bytes>`. A v39 snapshot's
+    //     outputs lack it and would mis-deserialize. Not backfillable: the
+    //     bytes are gone from a v39 snapshot, and they are what a reference
+    //     native script is hashed over (`hashScript` over the `Timelock`
+    //     `MemoBytes`), so a v39 UTxO set loaded with re-encoded bytes would
+    //     falsely reject valid spends — the defect this version fixes. Real
+    //     bump, not an extension of 39: 39 is in no tagged release, but local
+    //     and validation databases DO carry it, and the version byte is the
+    //     only thing that can reject them. The LSM UTxO store's value layout
+    //     changed with it; see `UTXO_STORE_SCHEMA_VERSION` in `utxo_store.rs`.
+    pub(crate) const SNAPSHOT_VERSION: u8 = 40;
 
     /// The current on-disk snapshot layout version.
     ///

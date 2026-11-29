@@ -48,6 +48,8 @@ pub const PRESERVED_BYTES_FIELDS: &[(&str, &str)] = &[
 pub const NOT_PRESERVED_BYTES: &[(&str, &str, &str)] = &[
     ("Addr28Decoded", "address", "an address or reward account: the item's own value"),
     ("AssetName", "0", "the asset name: the item's own value"),
+    ("ByteBuf", "0", "a serde helper inside `raw_bytes_serde`: transient while (de)serializing `TransactionOutput.raw_cbor`, never part of a decoded item"),
+    ("Bytes", "0", "a serde helper inside `raw_bytes_serde`: a borrowed view of `TransactionOutput.raw_cbor` while serializing, never part of a decoded item"),
     ("AuxiliaryData", "plutus_v1_scripts", "a Plutus script: a byte string that is the item's value; the CBOR wrapper around it is not kept"),
     ("AuxiliaryData", "plutus_v2_scripts", "a Plutus script: a byte string that is the item's value; the CBOR wrapper around it is not kept"),
     ("AuxiliaryData", "plutus_v3_scripts", "a Plutus script: a byte string that is the item's value; the CBOR wrapper around it is not kept"),
