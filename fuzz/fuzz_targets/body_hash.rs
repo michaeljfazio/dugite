@@ -82,6 +82,7 @@ fuzz_target!(|data: &[u8]| {
         },
         nonce_vrf_output: vec![],
         nonce_vrf_proof: vec![],
+        header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
         block_number: BlockNo(1),
         slot: SlotNo(100),
         epoch_nonce: Hash32::ZERO,

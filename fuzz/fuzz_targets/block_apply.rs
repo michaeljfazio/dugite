@@ -192,6 +192,7 @@ fuzz_target!(|data: &[u8]| {
             kes_signature: vec![0u8; 448],
             nonce_vrf_output: vec![],
             nonce_vrf_proof: vec![],
+            header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
             prev_nonce: None,
         },
         transactions,
