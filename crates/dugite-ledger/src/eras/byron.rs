@@ -848,15 +848,42 @@ pub struct ByronUpdateState {
 /// is empty exactly at genesis. EBBs never enter it (`PBftValidateBoundary ->
 /// return state`). `imbl::Vector` so the per-block `LedgerDelta` snapshot of
 /// this substate shares structure instead of copying `k` entries.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ByronPbftState {
+    /// The window size = the security parameter `k` of the BYRON genesis
+    /// (`Byron/Node.hs` `byronPBftParams`: `pbftSecurityParam = genesisSecurityParam`),
+    /// not the Shelley genesis one.
+    pub k: u64,
     /// `(slot, genesis key)` of each signer in the window, oldest first.
     pub signers: imbl::Vector<(u64, Hash28)>,
     /// Signature counts per genesis key within the window (`counts`).
     pub counts: BTreeMap<Hash28, u64>,
 }
 
+impl Default for ByronPbftState {
+    /// Mainnet/preprod `k`; replaced by the Byron genesis value on seeding.
+    fn default() -> Self {
+        Self::new(2160)
+    }
+}
+
 impl ByronPbftState {
+    /// An empty window (genesis) of size `k`.
+    pub fn new(k: u64) -> Self {
+        ByronPbftState {
+            k,
+            signers: imbl::Vector::new(),
+            counts: BTreeMap::new(),
+        }
+    }
+
+    /// Drop the window at the Byron to Shelley transition
+    /// (`translateChainDepStateByronToShelley` carries no PBFT state), keeping
+    /// `k`.
+    pub fn clear(&mut self) {
+        *self = Self::new(self.k);
+    }
+
     /// `lastSignedSlot`: the slot of the newest signer, `None` at genesis
     /// (`Origin`). Unaffected by EBBs, which never enter the window.
     pub fn last_signed_slot(&self) -> Option<u64> {
@@ -934,11 +961,11 @@ pub fn pbft_signature_threshold(k: u64) -> u64 {
 /// window as it was.
 pub fn pbft_update(
     state: &mut ByronPbftState,
-    k: u64,
     slot: u64,
     genesis_key: Hash28,
     validate: bool,
 ) -> Result<(), LedgerError> {
+    let k = state.k;
     if validate {
         if let Some(last) = state.last_signed_slot() {
             if slot < last {
@@ -1330,7 +1357,7 @@ pub fn verify_block_signature(
 /// (`proofSsc = SscProof` is a constant), and neither is it here.
 ///
 /// A header whose proof does not decode (`claimed_body_proof == None`) is
-/// reported as a UTxO-proof mismatch; upstream would fail to decode the header
+/// reported as `MalformedHeaderBodyProof`; upstream would fail to decode the header
 /// at all, which is block-fatal too.
 ///
 /// `ValidateAll` only: upstream's `whenBlockValidation` skips this under
@@ -1341,7 +1368,7 @@ pub fn verify_body_proof(aux: &ByronBlockAux, slot: u64) -> Result<(), LedgerErr
     let claimed = aux
         .claimed_body_proof
         .as_ref()
-        .ok_or_else(|| mismatch("header body proof is malformed (UTxOProofValidationError)"))?;
+        .ok_or_else(|| mismatch("MalformedHeaderBodyProof (the header's proof does not decode; upstream cannot decode such a header)"))?;
     let recovered = &aux.recovered_body_proof;
     if claimed.dlg_hash != recovered.dlg_hash {
         return Err(mismatch("DelegationProofValidationError"));
@@ -1536,6 +1563,8 @@ pub struct GenesisHeavyDelegationCert {
 /// shortcut that just inserted pairs would skip the `notMemberR` rule and
 /// drift on any genesis where a delegate collides.
 ///
+/// `security_param` is the Byron genesis `k`: the PBFT window size.
+///
 /// `network_magic` is threaded through to the signature check
 /// (`DI.initialState` routes genesis certificates through the SAME
 /// `updateDelegation` path real on-chain certificates use — design doc
@@ -1546,6 +1575,7 @@ pub fn seed_byron_genesis(
     heavy_delegation: &[GenesisHeavyDelegationCert],
     adopted_protocol_parameters: ByronProtocolParameters,
     network_magic: u64,
+    security_param: u64,
 ) -> ByronSubState {
     let mut delegation = ByronDelegationState::default();
     for key in &allowed_delegators {
@@ -1612,7 +1642,7 @@ pub fn seed_byron_genesis(
         delegation,
         update,
         allowed_delegators,
-        pbft: ByronPbftState::default(),
+        pbft: ByronPbftState::new(security_param),
     }
 }
 
@@ -2026,21 +2056,29 @@ pub fn upiec_epoch_transition(
 ///
 /// # Failure posture
 ///
-/// A per-certificate rule violation is logged and that ONE certificate is
-/// SKIPPED — the rest of the block (UTxO, everything else) still applies.
-/// This is narrower than #914's "hard error" precedent, and deliberately so:
-/// unlike #914's governance case, a Byron delegation-state modelling gap
-/// cannot corrupt anything CONSENSUS-CRITICAL, because nothing in dugite's
-/// validation or block-production path reads `ByronSubState` yet (the design
-/// doc §3.6 names wiring it into validation as explicitly future work).
-/// Treating a violation as block-fatal was tried first and measured wrong on
-/// real mainnet data: it aborts `apply_block` entirely, which discards the
-/// block's UTxO changes too and desyncs every block after it — a far worse
-/// outcome than one mis-modelled delegation-state entry. The five #1084 dump
-/// fields degrade gracefully (a skipped certificate simply does not move
-/// `byronDelegation.count`), which is preferable to corrupting the whole
-/// replay over a Byron sub-rule this implementation may not have modelled
-/// byte-for-byte in some historical corner case.
+/// Upstream (`cardano-ledger-byron-1.3.0.0`, `Block/Validation.hs` L379-L381):
+///
+/// ```haskell
+/// delegationState' <-
+///   DI.updateDelegation delegationEnv delegationState certificates
+///     `wrapError` ChainValidationDelegationSchedulingError
+/// ```
+///
+/// `wrapError`, NOT `wrapErrorWithValidationMode`: a scheduling-rule violation
+/// of any certificate fails the whole block, whatever the validation mode.
+///
+/// - `ValidateAll`: a violation is a hard [`LedgerError::ByronRuleViolation`],
+///   as upstream.
+/// - `ApplyOnly` (replay of blocks a Haskell node already validated): the
+///   violation is logged and that ONE certificate skipped. Such a block cannot
+///   violate the rules, so a violation here is a dugite modelling gap; it must
+///   not abort the replay (which would discard the block's UTxO changes and
+///   desync every later block). #1084 measured exactly that on mainnet.
+///
+/// The delegation map this folds is read by the block-signature check and the
+/// PBFT window (both through the pre-payload snapshot taken before this
+/// runs): a wrongly SKIPPED certificate in replay would mis-attribute later
+/// signers, which is why `ValidateAll` no longer tolerates it.
 ///
 /// # Signature-failure posture (issue #1092, design doc §8 item 4)
 ///
@@ -2048,8 +2086,7 @@ pub fn upiec_epoch_transition(
 /// modes), an [`ByronDelegationError::InvalidSignature`] is escalated to a
 /// hard [`LedgerError`] in `ValidateAll` mode — matching upstream, where
 /// `Certificate.hs::isValid` is unconditional (§3.1). In `ApplyOnly` it
-/// keeps the same log-and-skip posture as every other rule here, per
-/// #1084's precedent.
+/// keeps the log-and-skip posture described above.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_delegation_payload(
     delegation: &mut ByronDelegationState,
@@ -2087,6 +2124,12 @@ pub fn apply_delegation_payload(
                     kind: "delegation certificate".to_string(),
                 });
             }
+            Err(e) if mode == ByronApplyMode::ValidateAll => {
+                return Err(LedgerError::ByronRuleViolation {
+                    slot: current_slot,
+                    rule: format!("delegation certificate (issuer {}): {e}", issuer.to_hex()),
+                });
+            }
             Err(e) => {
                 tracing::warn!(
                     slot = current_slot,
@@ -2112,26 +2155,19 @@ pub fn apply_delegation_payload(
 /// binding, not the post-certificate one (design doc §2.4's ordering
 /// subtlety, #1074's lesson in miniature).
 ///
-/// Same failure posture as [`apply_delegation_payload`]: a rule violation on
-/// a single proposal or vote is logged and skipped rather than failing the
-/// whole block. Measured necessary, not merely convenient — treating a
-/// single item as block-fatal desyncs every subsequent block. Issue #1093
-/// found a real mainnet block (slot 73486) tripping exactly this path, with
-/// two suspected causes, both since fixed here: `resolve_genesis_authority`
-/// carried an OR-clause with no upstream counterpart (see its doc), and
-/// `register_vote`'s registered-proposal membership check read the wrong
-/// map (`registered_protocol_update_proposals`, protocol-only, instead of
-/// `proposal_registration_slot`, every successful registration — see
-/// `register_vote`'s doc). This skip-and-log posture is kept regardless,
-/// since a Byron sub-rule this implementation may still not have modelled
-/// byte-for-byte in some historical corner is a lesser failure than
-/// desyncing the whole replay over `ByronSubState`, which nothing in
-/// validation or block production reads yet (design doc §3.6).
+/// Failure posture (`cardano-ledger-byron-1.3.0.0`, `Block/Validation.hs`
+/// L389-L391): `UPI.registerUpdate ... `wrapError` ChainValidationUpdateError`
+/// is unconditional, so in `ValidateAll` any proposal/vote rule violation is a
+/// hard [`LedgerError::ByronRuleViolation`]. In `ApplyOnly` (replay of blocks a
+/// Haskell node validated) it is logged and that ONE item skipped, so a dugite
+/// modelling gap cannot abort a replay. Issue #1093 found a real mainnet block
+/// (slot 73486) tripping this path; its two causes are fixed
+/// (`resolve_genesis_authority`'s OR-clause, `register_vote`'s membership map),
+/// and `ValidateAll` now surfaces any remaining one instead of hiding it.
 ///
 /// # Signature-failure posture (issue #1092, design doc §8 item 4)
 ///
-/// Same split as [`apply_delegation_payload`]: state-rule violations always
-/// log-and-skip; a proposal/vote [`ByronUpdateError::InvalidSignature`] is
+/// Same split as [`apply_delegation_payload`]: a proposal/vote [`ByronUpdateError::InvalidSignature`] is
 /// escalated to a hard [`LedgerError`] in `ValidateAll` mode (upstream's
 /// `Registration.hs`/`Voting.hs` signature checks are unconditional, §4.1),
 /// and log-and-skip in `ApplyOnly`.
@@ -2164,6 +2200,12 @@ pub fn apply_update_payload(
                     kind: "update proposal".to_string(),
                 });
             }
+            Err(e) if mode == ByronApplyMode::ValidateAll => {
+                return Err(LedgerError::ByronRuleViolation {
+                    slot: current_slot,
+                    rule: format!("update proposal {}: {e}", proposal.up_id.to_hex()),
+                });
+            }
             Err(e) => {
                 tracing::warn!(
                     slot = current_slot,
@@ -2188,6 +2230,12 @@ pub fn apply_update_payload(
                 return Err(LedgerError::ByronSignatureInvalid {
                     slot: current_slot,
                     kind: "update vote".to_string(),
+                });
+            }
+            Err(e) if mode == ByronApplyMode::ValidateAll => {
+                return Err(LedgerError::ByronRuleViolation {
+                    slot: current_slot,
+                    rule: format!("update vote on {}: {e}", vote.proposal_id.to_hex()),
                 });
             }
             Err(e) => {
@@ -3498,7 +3546,7 @@ mod byron_update_state_tests {
             signed_genesis_cert(&g[0], g_hash[0], &d[0], d_hash[0], 0),
             signed_genesis_cert(&g[1], g_hash[1], &d[1], d_hash[1], 0),
         ];
-        let sub = seed_byron_genesis(allowed, &heavy, mainnet_genesis_params(), TEST_MAGIC);
+        let sub = seed_byron_genesis(allowed, &heavy, mainnet_genesis_params(), TEST_MAGIC, 2160);
 
         assert_eq!(
             sub.delegation.delegation_map.get(&g_hash[0]),
@@ -3673,8 +3721,13 @@ mod byron_update_state_tests {
         let g: Vec<TestKeypair> = (0..7u8).map(TestKeypair::new).collect();
         let g_hash: Vec<Hash28> = g.iter().map(|k| byron_key_hash(&k.xpub)).collect();
         let allowed: BTreeSet<Hash28> = g_hash.iter().copied().collect();
-        let mut sub =
-            seed_byron_genesis(allowed.clone(), &[], mainnet_genesis_params(), TEST_MAGIC);
+        let mut sub = seed_byron_genesis(
+            allowed.clone(),
+            &[],
+            mainnet_genesis_params(),
+            TEST_MAGIC,
+            2160,
+        );
         // Every genesis key starts at protocol version 0.0.0 per seeding;
         // bump to 1.0.0 so the proposal's 1.1.0 satisfies `pvCanFollow`.
         sub.update.adopted_protocol_version = (1, 0, 0);
@@ -4526,18 +4579,18 @@ mod pbft_window_tests {
     /// (replay) never rejects.
     #[test]
     fn pbft_update_is_atomic_and_replay_never_rejects() {
-        let mut w = ByronPbftState::default();
+        let mut w = ByronPbftState::new(4);
         w.append(4, 10, gk(1));
         let before = w.clone();
         assert!(matches!(
-            pbft_update(&mut w, 4, 9, gk(1), true),
+            pbft_update(&mut w, 9, gk(1), true),
             Err(LedgerError::ByronPbftInvalidSlot { .. })
         ));
         assert_eq!(w, before);
         // k = 4: threshold floor(0.88) = 0, so a second signature by gk(1)
         // is already over it
         assert!(matches!(
-            pbft_update(&mut w, 4, 11, gk(1), true),
+            pbft_update(&mut w, 11, gk(1), true),
             Err(LedgerError::ByronPbftExceededSignThreshold {
                 signed: 2,
                 threshold: 0,
@@ -4545,7 +4598,7 @@ mod pbft_window_tests {
             })
         ));
         assert_eq!(w, before);
-        pbft_update(&mut w, 4, 9, gk(1), false).expect("replay");
+        pbft_update(&mut w, 9, gk(1), false).expect("replay");
         assert_eq!(w.signers.len(), 2);
     }
 }

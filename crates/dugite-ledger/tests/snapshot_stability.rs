@@ -182,10 +182,11 @@ fn snapshot_format_hash_stability() {
     // be dropped or added without the hash moving.
     //
     // #1099 — SNAPSHOT_VERSION 40 -> 41. `ByronSubState` gains `pbft`, the
-    // Byron PBFT signer window (`PBftState`: `inWindow` + `counts`). The
+    // Byron PBFT signer window (`PBftState`: `inWindow` + `counts`, plus the window size `k` from the Byron
+    // genesis, which is the same version-41 layout, never released). The
     // fixture's Byron substate carries a two-signer window so the field is
     // inside this hash.
-    const EXPECTED_HASH: &str = "a5785b0518fea318a4499088321eac73ba72c6dc428fa277b50a9fe8347a71cf";
+    const EXPECTED_HASH: &str = "79b42d67159aa0cdd08016a9848deff6a2266a54825cc791d0d3172423150146";
 
     if EXPECTED_HASH == "COMPUTE_ON_FIRST_RUN" {
         panic!(

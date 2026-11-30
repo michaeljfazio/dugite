@@ -212,3 +212,61 @@ fn rollback_restores_the_window() {
         assert_eq!(&seq.state_at_index(i).byron.pbft, want, "after block {i}");
     }
 }
+
+/// Upstream's `updateBody` wraps `UPI.registerUpdate` and `DI.updateDelegation`
+/// in `wrapError`, unconditionally: a rule violation fails the block. Preprod
+/// block 2 carries a proposal and 7 votes; with its proposer no longer a
+/// registered delegate the registration rule fails. `ValidateAll` rejects the
+/// block; replay (blocks a Haskell node already validated) skips the item.
+#[test]
+fn update_rule_violation_is_block_fatal_when_validating_only() {
+    let blocks = blocks();
+    let base = applied(&blocks, 2, BlockValidationMode::ValidateAll);
+    let aux = blocks[2].byron.as_ref().unwrap();
+    let proposer = byron_key_hash(&aux.upd_proposal.as_ref().unwrap().proposer_vk);
+    let signer = byron_key_hash(&aux.delegate_pubkey);
+    assert_ne!(
+        proposer, signer,
+        "the block signature check must still pass"
+    );
+    let mut l = base.clone();
+    assert!(l
+        .byron
+        .delegation
+        .delegation_map_rev
+        .remove(&proposer)
+        .is_some());
+
+    match l
+        .clone()
+        .apply_block(&blocks[2], BlockValidationMode::ValidateAll)
+    {
+        Err(LedgerError::ByronRuleViolation { slot, rule }) => {
+            assert_eq!(slot, blocks[2].slot().0);
+            assert!(rule.starts_with("update proposal"), "{rule}");
+        }
+        other => panic!("expected ByronRuleViolation, got {other:?}"),
+    }
+    l.apply_block(&blocks[2], BlockValidationMode::ApplyOnly)
+        .expect("replay logs and skips");
+}
+
+/// The window size is the BYRON genesis `k`, whatever the Shelley side says.
+#[test]
+fn window_size_is_the_byron_genesis_k() {
+    let mut l = ledger();
+    assert_eq!(
+        l.byron.pbft.k, 2160,
+        "preprod byron-genesis protocolConsts.k"
+    );
+    l.security_param = 7; // a different Shelley-side value must not matter
+    let blocks = blocks();
+    for b in &blocks[..8] {
+        l.apply_block(b, BlockValidationMode::ValidateAll).unwrap();
+    }
+    assert_eq!(
+        l.byron.pbft.signers.len(),
+        7,
+        "not trimmed to the Shelley k"
+    );
+}

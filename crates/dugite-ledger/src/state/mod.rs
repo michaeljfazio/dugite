@@ -3655,6 +3655,12 @@ pub enum LedgerError {
     /// substituted, so the block is invalid on every Haskell node.
     #[error("Byron block body proof mismatch at slot {slot}: {part} (ChainValidationProofValidationError)")]
     ByronBodyProofMismatch { slot: u64, part: &'static str },
+    /// A Byron delegation certificate, update proposal or vote violates the
+    /// scheduling / registration / voting rules (`ValidateAll` only).
+    /// Upstream's `ChainValidationDelegationSchedulingError` and
+    /// `ChainValidationUpdateError` (`wrapError`, unconditional): block-fatal.
+    #[error("Byron rule violation at slot {slot}: {rule}")]
+    ByronRuleViolation { slot: u64, rule: String },
     /// A Byron block's slot is older than the last signed slot of the PBFT
     /// window (`ValidateAll` only): upstream's `PBftInvalidSlot`.
     #[error("Byron PBFT invalid slot: block slot {slot} < last signed slot {last_signed_slot} (PBftInvalidSlot)")]

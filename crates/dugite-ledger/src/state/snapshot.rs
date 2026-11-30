@@ -598,7 +598,7 @@ impl LedgerState {
     //
     // 41: Byron's PBFT signer window. `ByronSubState` (`LedgerStateSnapshot.byron`)
     //     gains a trailing `pbft: ByronPbftState` — the last `k` block signers
-    //     `(slot, genesis key)` plus their per-key counts, Haskell's
+    //     `(slot, genesis key)` plus their per-key counts and the window size `k`, Haskell's
     //     `PBftState` (`inWindow`, `counts`), which `PBFT.updateChainDepState`
     //     needs for the `floor(0.22 k)` signature threshold and the slot
     //     monotonicity check. A positional addition inside an existing field, so

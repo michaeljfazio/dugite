@@ -1188,7 +1188,6 @@ impl LedgerState {
                 match delegation_map_rev_pre_payload.get(&delegate_hash).copied() {
                     Some(genesis_key) => crate::eras::byron::pbft_update(
                         &mut self.byron.pbft,
-                        self.security_param,
                         block.slot().0,
                         genesis_key,
                         byron_mode == ByronApplyMode::ValidateAll,
@@ -1270,6 +1269,14 @@ impl LedgerState {
             );
             // Byron has no Phase-2; nothing to defer.
             return Ok(Vec::new());
+        }
+
+        // Byron -> Shelley: the PBFT window does not survive the transition
+        // (`translateChainDepStateByronToShelley` carries no PBFT state). The
+        // clear lands in this block's `byron_snapshot` delta (the substate is
+        // content-diffed), so a rollback to before the boundary restores it.
+        if !self.byron.pbft.signers.is_empty() {
+            self.byron.pbft.clear();
         }
 
         // ══════════════════════════════════════════════════════════════════

@@ -10242,6 +10242,7 @@ impl Node {
                         &heavy_delegation,
                         params,
                         network_magic,
+                        bg.security_param(),
                     );
                 }
                 None => {
