@@ -861,6 +861,15 @@ fn refund_is_compared_with_the_paid_deposit_not_the_current_parameter() {
         errors.is_empty(),
         "refunding the PAID deposit must be accepted; got {errors:?}"
     );
+    // And through apply_block(ValidateAll): the false-reject direction, since a
+    // check against the CURRENT parameter would refuse an honest block.
+    let mut accepting = ledger.clone();
+    let (result, warns) = apply_single_tx_block(&mut accepting, ok, 2, prev);
+    assert!(
+        result.is_ok(),
+        "apply_block must accept the paid refund: {result:?} {warns:?}"
+    );
+    assert!(!is_registered(&accepting, &x));
 
     // The new parameter value is refunded: rejected, expected = the paid one.
     let bad = unreg_of_registered_drep(&x, 0x34, out, amount, DREP_DEPOSIT * 3);
