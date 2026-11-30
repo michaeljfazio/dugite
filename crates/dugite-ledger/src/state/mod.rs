@@ -1203,13 +1203,21 @@ impl EpochSnapshots {
     /// `SupportsProtocol.hs` L86-123 (release-ouroboros-consensus-5.4.0.1) wires
     /// `plvPoolDistr = nesPd` and forecasts through `futureForecast`.
     ///
+    /// Before the first SNAP rotation `set` is `None` on a chain that boots in
+    /// Conway: genesis keeps the genesis distribution in `mark` and clears
+    /// `set`. Haskell's `nesPd` there IS that genesis distribution, built by
+    /// `resetStakeDistribution` (`Transition.hs` L600-608) from the same fake
+    /// snapshot that `seedInitialStakeSnapshots` (consensus `Cardano/Node.hs`
+    /// L403-411) installs as `mark`, so a header in the ledger's own epoch reads
+    /// `mark` when `set` is absent. `None` only when neither exists.
+    ///
     /// Further than one epoch ahead is not forecastable; `set` is returned as
     /// the fallback, which the forecast-horizon gate normally catches first.
     pub fn issuer_snapshot(&self, ledger_epoch: u64, block_epoch: u64) -> Option<&StakeSnapshot> {
         if block_epoch == ledger_epoch.saturating_add(1) {
             self.mark.as_ref()
         } else {
-            self.set.as_ref()
+            self.set.as_ref().or(self.mark.as_ref())
         }
     }
 }
@@ -2684,10 +2692,12 @@ impl LedgerState {
     /// reports as `VRFKeyUnknown` (`Protocol/Praos.hs` L584-587): the caller
     /// must reject, not fall back to live registration.
     ///
-    /// When no snapshot exists at all (genesis, before the first SNAP
-    /// rotation) the distribution is the live-delegation fallback that
+    /// When neither `set` nor `mark` exists (a genesis ledger with no
+    /// pre-fill) the distribution is the live-delegation fallback that
     /// [`Self::pool_distribution_for_slot`] uses for forging, standing in for
     /// Haskell's genesis `nesPd`; its VRF key comes from live registration.
+    /// A Conway-from-genesis devnet never reaches it: its genesis distribution
+    /// is the `mark` pre-fill, which [`EpochSnapshots::issuer_snapshot`] reads.
     /// On mainnet, preprod and preview that `nesPd` is empty and `d = 1`, so
     /// every slot is an overlay slot and the distribution is never consulted.
     pub fn issuer_view_for_slot(&self, slot: u64, pool_id: &Hash28) -> Option<IssuerView> {

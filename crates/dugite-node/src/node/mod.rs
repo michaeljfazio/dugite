@@ -3694,8 +3694,10 @@ impl Node {
                 // deliberately (see `finalize_genesis_state`'s
                 // `conway_from_genesis` branch) for Haskell-faithful RUPD
                 // timing, so this branch is the NORMAL boot state there, and
-                // `LedgerState::pool_distribution_for_slot` falls back to
-                // computing the distribution from live delegations + stake and
+                // `EpochSnapshots::issuer_snapshot` reads the `mark` pre-fill
+                // (the genesis distribution), and only when no `mark` exists
+                // does `LedgerState::pool_distribution_for_slot` compute the
+                // distribution from live delegations + stake and
                 // reward balances (mirroring Haskell's genesis `nesPd`, which
                 // is a separate field from `esSnapshots` and drives epoch-0
                 // leader election even though ssStakeGo/Set/Mark are `mempty`).
@@ -3707,7 +3709,7 @@ impl Node {
                 info!(
                     pool_id = %creds.pool_id,
                     "Block producer: no 'set' snapshot yet — leader election uses the \
-                     live-delegation fallback (normal on a Conway-from-genesis chain) \
+                     genesis distribution in `mark` (normal on a Conway-from-genesis chain) \
                      until the first SNAP rotation populates it"
                 );
             }
@@ -6997,19 +6999,18 @@ impl Node {
     /// replaying our OWN already-validated ImmutableDB on restart).
     ///
     /// With `ValidationMode::Full` this verifies the VRF proof, the VRF leader
-    /// threshold (when a stake snapshot exists), the KES signature, and the
-    /// operational certificate. Byron (BFT) blocks have no Praos header crypto
-    /// and return `Ok` immediately — their delegation check runs on the ledger
-    /// path.
+    /// threshold, the KES signature, and the operational certificate. Byron
+    /// (BFT) blocks have no Praos header crypto and return `Ok` immediately —
+    /// their delegation check runs on the ledger path.
     ///
-    /// Returns `Err(reason)` if the header is cryptographically invalid; the
-    /// caller drops the block so it never enters VolatileDB. During the
-    /// early-sync window (no `set` stake snapshot for the first ~3 Shelley
-    /// epochs) ONLY the leader-threshold check is skipped — VRF/KES/opcert
-    /// crypto still runs — mirroring Haskell's `MissingStake` handling.
+    /// The issuer's stake and VRF key hash come from ONE pool distribution,
+    /// chosen by `LedgerState::issuer_view_for_slot` (the pre-rotation `mark`
+    /// for a block in the epoch after the ledger's, else `set`). A pool absent
+    /// from it is refused as unregistered (Haskell `VRFKeyUnknown`); there is no
+    /// early-sync exemption and no fallback to live registration.
     ///
-    /// This is the exact per-block logic from `process_forward_blocks`, ported
-    /// to the live `apply_fetched_block` path (the former is no longer wired).
+    /// Returns `Err(reason)` if the header is invalid; the caller drops the
+    /// block so it never enters VolatileDB.
     async fn validate_peer_header_full(
         &mut self,
         block: &dugite_primitives::block::Block,
