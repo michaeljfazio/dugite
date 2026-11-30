@@ -154,7 +154,7 @@
     "ledger failures: ReferenceInputNotFound"
   ],
   "00052": [
-    "pass"
+    "ConwayUtxowFailure/UtxoFailure/BadInputsUTxO [1, 0, 1] -> BadInputsUTxO"
   ],
   "00053": [
     "ConwayUtxowFailure/ConflictingMetadataHash [1, 7] -> ConflictingMetadataHash"

@@ -899,6 +899,58 @@ mod tests {
             .any(|e| matches!(e, ValidationError::CollateralNotFound(_))));
     }
 
+    /// Haskell's bad-inputs check covers `spendInputs ∪ collInputs ∪ refInputs`
+    /// with no condition on scripts, redeemers or `isValid`. A transaction with
+    /// NO Plutus content that names an absent collateral input must be rejected.
+    #[test]
+    fn test_non_plutus_missing_collateral_is_rejected() {
+        let (utxo_set, input) = make_simple_utxo_set();
+        let params = ProtocolParameters::mainnet_defaults();
+        let missing_col = TransactionInput {
+            transaction_id: Hash32::from_bytes([0x44u8; 32]),
+            index: 0,
+        };
+        let mut tx = make_simple_tx(input, 9_800_000, 200_000);
+        assert!(!crate::validation::scripts::has_plutus_scripts(&tx));
+        tx.body.collateral = vec![missing_col];
+        let errors = validate_transaction(&tx, &utxo_set, &params, 100, 300, None)
+            .expect_err("a missing collateral input must be rejected");
+        let reported = errors
+            .iter()
+            .filter(|e| matches!(e, ValidationError::CollateralNotFound(_)))
+            .count();
+        assert_eq!(reported, 1, "reported exactly once, got {errors:?}");
+        assert!(
+            !errors
+                .iter()
+                .any(|e| matches!(e, ValidationError::InputNotFound(_))),
+            "must not be a missing SPEND input (that gates value conservation)"
+        );
+    }
+
+    /// The same shape with the collateral input present is not flagged for it.
+    #[test]
+    fn test_non_plutus_present_collateral_is_not_flagged() {
+        let (mut utxo_set, input) = make_simple_utxo_set();
+        let params = ProtocolParameters::mainnet_defaults();
+        let col = TransactionInput {
+            transaction_id: Hash32::from_bytes([0x44u8; 32]),
+            index: 0,
+        };
+        let out = utxo_set.lookup(&input).unwrap();
+        utxo_set.insert(col.clone(), out);
+        let mut tx = make_simple_tx(input, 9_800_000, 200_000);
+        tx.body.collateral = vec![col];
+        if let Err(errors) = validate_transaction(&tx, &utxo_set, &params, 100, 300, None) {
+            assert!(
+                !errors
+                    .iter()
+                    .any(|e| matches!(e, ValidationError::CollateralNotFound(_))),
+                "present collateral must not be flagged: {errors:?}"
+            );
+        }
+    }
+
     #[test]
     fn test_plutus_collateral_has_tokens() {
         let policy = dugite_primitives::hash::Hash28::from_bytes([10u8; 28]);

@@ -114,7 +114,12 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
         // ── UTxO-level failures: Ledger(1) → Utxow(0) → Utxo(tag) ──
 
         // Tag 1: BadInputsUTxO — set of missing/bad inputs
+        //
+        // A missing COLLATERAL input is the same predicate: Haskell's bad-inputs
+        // check covers `spendInputs ∪ collInputs ∪ refInputs` in one failure set
+        // (Babbage/Conway `Rules/Utxo.hs` `validateBadInputsUTxO utxo allInputs`).
         TxValidationError::InputNotFound { input }
+        | TxValidationError::CollateralNotFound { input }
         | TxValidationError::DuplicateInput { input } => {
             if let Some((tx_hash, tx_ix)) = parse_tx_input(input) {
                 encode_utxo_failure(enc, 1, |enc| {
@@ -263,8 +268,8 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
         }
 
         // Tag 19: NoCollateralInputs — no fields
-        // Note: We can't distinguish "no collateral" from "collateral not found" in
-        // the current TxValidationError enum. CollateralNotFound falls through to mempool.
+        // (A collateral input absent from the UTxO is NOT this predicate: it is
+        // `BadInputsUTxO`, tag 1, encoded above.)
 
         // Conway phase-2 V3 TxInfo translation failure:
         //   Ledger(1) → Utxow(0) → Utxo(0) → Utxos(1) → CollectErrors
@@ -3282,6 +3287,30 @@ mod tests {
         assert_eq!(tx_hash, vec![0xab; 32]);
         let tx_ix = dec.u32().unwrap();
         assert_eq!(tx_ix, 7);
+    }
+
+    /// A collateral input absent from the UTxO is Haskell's `BadInputsUTxO`
+    /// (UTXO tag 1) with the same `Set TxIn` payload as a missing spending input.
+    #[test]
+    fn test_encode_missing_collateral_is_bad_inputs() {
+        let input = format!("{}#3", "cd".repeat(32));
+        let as_collateral = encode_apply_tx_err(
+            &TxValidationError::CollateralNotFound {
+                input: input.clone(),
+            },
+            6,
+        );
+        let as_spend = encode_apply_tx_err(&TxValidationError::InputNotFound { input }, 6);
+        assert_eq!(as_collateral, as_spend, "same BadInputsUTxO bytes");
+        let mut dec = Decoder::new(&as_collateral);
+        dec.array().unwrap();
+        dec.array().unwrap();
+        dec.u16().unwrap();
+        dec.array().unwrap();
+        assert_eq!(decode_ledger_tag(&mut dec), 1);
+        assert_eq!(decode_utxow_tag(&mut dec), 0);
+        dec.array().unwrap();
+        assert_eq!(dec.u8().unwrap(), 1, "BadInputsUTxO");
     }
 
     #[test]

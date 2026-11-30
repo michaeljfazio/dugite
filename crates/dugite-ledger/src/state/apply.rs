@@ -4825,6 +4825,47 @@ mod tests {
         );
     }
 
+    /// Block apply: a valid transaction with NO Plutus content that names a
+    /// collateral input absent from the UTxO is `BadInputsUTxO` in Haskell
+    /// (`spendInputs ∪ collInputs ∪ refInputs ⊆ dom utxo`, unconditional), so the
+    /// block is rejected. With the collateral input present it applies.
+    #[test]
+    fn test_validate_all_rejects_non_plutus_tx_with_missing_collateral() {
+        let sk = spender_key();
+        let build = |seed_collateral: bool| {
+            let mut state = conway_state();
+            seed_utxo(&mut state, txin(0x71), output_to_key(&sk, 10_000_000));
+            let col = txin(0x72);
+            if seed_collateral {
+                seed_utxo(&mut state, col.clone(), output_to_key(&sk, 5_000_000));
+            }
+            let mut tx = make_simple_tx(
+                0x73,
+                vec![txin(0x71)],
+                vec![make_output(9_800_000)],
+                200_000,
+            );
+            tx.body.collateral = vec![col];
+            sign_tx(&mut tx, &sk);
+            let block = make_test_block(Era::Conway, 1_000, 1, 9, 0, vec![tx]);
+            (state, block)
+        };
+
+        let (mut state, block) = build(false);
+        let err = state
+            .apply_block(&block, BlockValidationMode::ValidateAll)
+            .expect_err("a missing collateral input must reject the block");
+        assert!(
+            err.to_string().contains("Collateral"),
+            "the rejection names the collateral input: {err}"
+        );
+
+        let (mut state, block) = build(true);
+        state
+            .apply_block(&block, BlockValidationMode::ValidateAll)
+            .expect("the same tx with the collateral input present applies");
+    }
+
     /// GOVCERT's `isPotentialFutureMember` reads the proposals threaded
     /// through LEDGERS, so a hot-key authorisation for a member named by an
     /// UpdateCommittee proposed EARLIER IN THE SAME BLOCK is valid.

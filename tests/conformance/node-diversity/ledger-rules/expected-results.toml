@@ -25,13 +25,6 @@ class = "ledger-rules: rules hidden behind the indefinite-map decode refusal tha
 issue = 1160
 
 [[entry]]
-id = "00052"
-expected = "BadInputsUTxO"
-observed = "pass"
-class = "ledger: collateral inputs missing from the UTxO are not reported as BadInputsUTxO unless the tx has Plutus scripts"
-issue = 1222
-
-[[entry]]
 id = "00055"
 expected = "ConwayTxRefScriptsSizeTooBig"
 observed = "unmapped:ConwayMempoolFailure (generic fallback, text: \"transaction validation failed\"; ledger: RefScriptsSizeTooBig)"
