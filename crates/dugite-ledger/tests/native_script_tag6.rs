@@ -14,7 +14,7 @@ use dugite_ledger::plutus::SlotConfig;
 use dugite_ledger::state::LedgerState;
 use dugite_ledger::utxo::UtxoSet;
 use dugite_ledger::validation::validate_transaction_with_context;
-use dugite_primitives::address::{Address, ByronAddress, EnterpriseAddress};
+use dugite_primitives::address::{Address, EnterpriseAddress};
 use dugite_primitives::credentials::Credential;
 use dugite_primitives::hash::{blake2b_224, Hash32};
 use dugite_primitives::network::NetworkId;
@@ -148,7 +148,11 @@ fn tx_cbor(era_id: u16, script: &[u8], site: Site) -> Vec<u8> {
 /// The admission pipeline of `serve.rs`: decode, then validate against the ledger.
 /// `Err(decode_error)` when the bytes do not decode; `Ok(validation_errors)` otherwise.
 fn admit(era_id: u16, cbor: &[u8], script: &[u8], site: Site) -> Result<Vec<String>, String> {
-    let tx = decode_transaction(era_id, cbor).map_err(|e| e.to_string())?;
+    let mut tx = decode_transaction(era_id, cbor).map_err(|e| e.to_string())?;
+    // The spent input is at the fixture Byron address: it needs its witness.
+    tx.witness_set
+        .vkey_witnesses
+        .push(dugite_ledger::byron_fixture::witness(&tx.hash));
 
     let mut params = ProtocolParameters::mainnet_defaults();
     params.protocol_version_major = 10;
@@ -164,9 +168,7 @@ fn admit(era_id: u16, cbor: &[u8], script: &[u8], site: Site) -> Result<Vec<Stri
         Site::Witness => script_locked_output(script),
         _ => TransactionOutput {
             // Payload with no extractable root: no witness is required.
-            address: Address::Byron(ByronAddress {
-                payload: vec![0x82, 0x00, 0x01],
-            }),
+            address: dugite_ledger::byron_fixture::address(),
             ..script_locked_output(script)
         },
     };

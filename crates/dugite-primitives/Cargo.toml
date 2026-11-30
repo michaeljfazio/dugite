@@ -29,6 +29,7 @@ stacker = "0.1"
 proptest = { workspace = true }
 criterion = { workspace = true }
 bincode = { workspace = true }
+bs58 = { workspace = true }
 
 [[bench]]
 name = "primitives_bench"

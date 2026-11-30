@@ -13983,7 +13983,9 @@ fn make_simple_tx(
             guards: Vec::new(),
         },
         witness_set: TransactionWitnessSet {
-            vkey_witnesses: vec![],
+            vkey_witnesses: vec![crate::byron_fixture::witness(&Hash32::from_bytes(
+                [tx_hash_byte; 32],
+            ))],
             native_scripts: vec![],
             bootstrap_witnesses: vec![],
             plutus_v1_scripts: vec![],
@@ -14008,9 +14010,7 @@ fn make_simple_tx(
 /// about UTxO existence.
 fn make_lovelace_output(lovelace: u64) -> TransactionOutput {
     TransactionOutput {
-        address: Address::Byron(ByronAddress {
-            payload: vec![0u8; 32],
-        }),
+        address: crate::byron_fixture::address(),
         value: Value::lovelace(lovelace),
         datum: OutputDatum::None,
         script_ref: None,
@@ -18969,6 +18969,10 @@ fn apply_pool_reregistration(
             }
         })
         .collect();
+    // The spent input is a Byron address: its witness is also required.
+    tx.witness_set
+        .vkey_witnesses
+        .push(crate::byron_fixture::witness(&tx.hash));
     let block = make_test_block(1_000, 1, Hash32::ZERO, vec![tx]);
 
     let capture = LogCapture::default();

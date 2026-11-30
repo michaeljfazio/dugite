@@ -1,5 +1,7 @@
 //! Cardano ledger: UTxO management, transaction validation, rewards, governance.
 
+#[doc(hidden)]
+pub mod byron_fixture;
 pub mod eras;
 pub mod ledger_seq;
 pub mod plutus;

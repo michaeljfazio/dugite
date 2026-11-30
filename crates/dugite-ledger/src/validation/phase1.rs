@@ -687,7 +687,7 @@ fn metadatum_has_oversize_leaf(
 
 /// Return the zero-based indices of every output whose address is a
 /// Byron/bootstrap address with serialized attributes exceeding the
-/// 64-byte cap.
+/// 64-byte cap, or whose Byron payload cannot be decoded at all.
 ///
 /// Reference: Haskell `validateOutputBootAddrAttrsTooBig` in
 /// `eras/shelley/impl/src/Cardano/Ledger/Shelley/Rules/Utxo.hs`:
@@ -696,21 +696,23 @@ fn metadatum_has_oversize_leaf(
 /// ∀ ( _ ↦ (a,_)) ∈ txoutstxb, a ∈ Addrbootstrap → bootstrapAttrsSize a ≤ 64
 /// ```
 ///
-/// Applies to all eras Shelley+. Non-Byron outputs and Byron outputs whose
-/// attribute size cannot be measured (malformed payload) are silently
-/// passed — failing-open keeps this predicate conservative against legacy
-/// fixtures and aligns with the Haskell rule which only fires when the
-/// size is decodable and strictly above the cap.
+/// Applies to all eras Shelley+. Non-Byron outputs are not subject to it.
+///
+/// A Byron output whose payload does not decode is FLAGGED, not passed. In
+/// Haskell such an output cannot exist (an `Addr` is only ever built by
+/// `decodeBootstrapAddress`, which rejects it, so the block never reaches
+/// this rule). Every address dugite decodes from the wire is already strict
+/// (`Address::from_bytes`), so reaching `None` here means a hand-built or
+/// injected value: refuse it rather than measuring it as "small enough".
 pub(super) fn output_boot_addr_attrs_too_big_indices(
     outputs: &[dugite_primitives::transaction::TransactionOutput],
 ) -> Vec<usize> {
     let mut bad = Vec::new();
     for (idx, output) in outputs.iter().enumerate() {
         if let dugite_primitives::address::Address::Byron(byron) = &output.address {
-            if let Some(size) = byron.attributes_byte_size() {
-                if size > 64 {
-                    bad.push(idx);
-                }
+            match byron.attributes_byte_size() {
+                Some(size) if size <= 64 => {}
+                _ => bad.push(idx),
             }
         }
     }
@@ -905,32 +907,17 @@ pub(crate) fn compute_bootstrap_root(vkey64: &[u8], attrs_cbor: &[u8]) -> Option
     Some(*root.as_bytes())
 }
 
-/// Extract the 28-byte root from a Byron address payload.
+/// Extract the 28-byte root from a Byron address, by the strict ledger decode
+/// (`ByronAddress::decode`): the CRC-protected `[tag24(bytes), crc]` envelope
+/// and the `[root(28), attributes, addrType]` body.
 ///
-/// Byron address wire: `array(2) [ tag(24, bytes(inner_cbor)), crc32 ]`
-/// `inner_cbor`:       `array(3) [ root: bytes(28), attributes: map, addrtype: uint ]`
-fn extract_byron_address_root(payload: &[u8]) -> Option<[u8; 28]> {
-    let mut d = minicbor::Decoder::new(payload);
-    let inner_bytes: &[u8] = if payload.first() == Some(&0x82) {
-        d.array().ok()?;
-        let tag = d.tag().ok()?;
-        if tag.as_u64() != 24 {
-            return None;
-        }
-        d.bytes().ok()?
-    } else {
-        payload
-    };
-    let mut d2 = minicbor::Decoder::new(inner_bytes);
-    d2.array().ok()?;
-    let root_bytes = d2.bytes().ok()?;
-    if root_bytes.len() == 28 {
-        let mut arr = [0u8; 28];
-        arr.copy_from_slice(root_bytes);
-        Some(arr)
-    } else {
-        None
-    }
+/// `None` means the payload is not a Byron address at all. There is no
+/// bare-inner-payload fallback: Haskell only ever builds a bootstrap address
+/// through `decodeBootstrapAddress`, so an unwrapped body is not an address.
+fn extract_byron_address_root(
+    byron: &dugite_primitives::address::ByronAddress,
+) -> Option<[u8; 28]> {
+    byron.decode().map(|p| p.root)
 }
 
 /// `bootstrapWitKeyHash` for every structurally valid bootstrap witness.
@@ -1029,21 +1016,45 @@ fn check_byron_input_witnesses(
     let mut errors = Vec::new();
     let provided = provided_witness_key_hashes(tx);
     let mut reported: HashSet<[u8; 28]> = HashSet::new();
+    let mut unreadable: HashSet<Vec<u8>> = HashSet::new();
 
     for input in tx.body.inputs.iter().chain(tx.body.collateral.iter()) {
         if let Some(output) = utxo_set.lookup(input) {
             if let Address::Byron(ref byron) = output.address {
-                if let Some(root_bytes) = extract_byron_address_root(&byron.payload) {
-                    // `needed` is a SET in Haskell: one failure per root.
-                    if !provided.contains(&Hash28::from_bytes(root_bytes))
-                        && reported.insert(root_bytes)
-                    {
-                        errors.push(ValidationError::MissingInputWitness(
-                            root_bytes
+                match extract_byron_address_root(byron) {
+                    Some(root_bytes) => {
+                        // `needed` is a SET in Haskell: one failure per root.
+                        if !provided.contains(&Hash28::from_bytes(root_bytes))
+                            && reported.insert(root_bytes)
+                        {
+                            errors.push(ValidationError::MissingInputWitness(
+                                root_bytes
+                                    .iter()
+                                    .map(|b| format!("{b:02x}"))
+                                    .collect::<String>(),
+                            ));
+                        }
+                    }
+                    // FAIL CLOSED. Haskell demands the witness for
+                    // `bootstrapKeyHash bootAddr` of EVERY bootstrap input and
+                    // no unreadable bootstrap address exists there. Skipping
+                    // the input would make it spendable with an empty witness
+                    // set, so the unreadable entry demands a witness that no
+                    // transaction can supply: its "root" is unknown, and the
+                    // marker is not a 28-byte key hash.
+                    None => {
+                        let marker = format!(
+                            "unparseable-byron-address:{}",
+                            byron
+                                .payload
                                 .iter()
+                                .take(64)
                                 .map(|b| format!("{b:02x}"))
-                                .collect::<String>(),
-                        ));
+                                .collect::<String>()
+                        );
+                        if unreadable.insert(byron.payload.clone()) {
+                            errors.push(ValidationError::MissingInputWitness(marker));
+                        }
                     }
                 }
             }
@@ -2521,20 +2532,18 @@ mod tests {
 
     /// Build a UTxO set with one entry worth 10M lovelace, plus the corresponding
     /// [`TransactionInput`] that spends it.  The UTxO output uses a Byron address
-    /// so that Phase-1 witness-completeness checks (Rule 9b) are satisfied
-    /// without requiring a vkey witness.
+    /// (a valid fixture address, see `crate::byron_fixture`) and the
+    /// transaction carries the vkey witness that covers it (Rule 9b).
     fn make_valid_tx() -> (UtxoSet, Transaction, TransactionInput) {
         let mut utxo_set = UtxoSet::new();
 
-        // Use a Byron payload so Rule 9b requires no witness for this input.
+        // A valid Byron address: Rule 9b demands the witness for its root.
         let input = TransactionInput {
             transaction_id: Hash32::from_bytes([0xAAu8; 32]),
             index: 0,
         };
         let utxo_output = TransactionOutput {
-            address: Address::Byron(dugite_primitives::address::ByronAddress {
-                payload: vec![0x82, 0x00, 0x01],
-            }),
+            address: crate::byron_fixture::address(),
             value: Value::lovelace(10_000_000),
             datum: OutputDatum::None,
             script_ref: None,
@@ -2549,8 +2558,11 @@ mod tests {
             body: TransactionBody {
                 inputs: vec![input.clone()],
                 outputs: vec![TransactionOutput {
-                    address: Address::Byron(dugite_primitives::address::ByronAddress {
-                        payload: vec![0x82, 0x00, 0x01],
+                    address: Address::Enterprise(dugite_primitives::address::EnterpriseAddress {
+                        network: dugite_primitives::network::NetworkId::Mainnet,
+                        payment: dugite_primitives::credentials::Credential::VerificationKey(
+                            Hash28::from_bytes([0x22; 28]),
+                        ),
                     }),
                     value: Value::lovelace(9_800_000),
                     datum: OutputDatum::None,
@@ -2583,7 +2595,7 @@ mod tests {
                 guards: Vec::new(),
             },
             witness_set: TransactionWitnessSet {
-                vkey_witnesses: vec![],
+                vkey_witnesses: vec![crate::byron_fixture::witness(&Hash32::ZERO)],
                 native_scripts: vec![],
                 bootstrap_witnesses: vec![],
                 plutus_v1_scripts: vec![],
@@ -3175,9 +3187,7 @@ mod tests {
             index: 0,
         };
         let ref_output = TransactionOutput {
-            address: Address::Byron(dugite_primitives::address::ByronAddress {
-                payload: vec![0x82, 0x00, 0x01],
-            }),
+            address: crate::byron_fixture::address(),
             value: Value::lovelace(5_000_000),
             datum: OutputDatum::None,
             script_ref: None,
@@ -3370,9 +3380,7 @@ mod tests {
             utxo_set.insert(
                 col_input.clone(),
                 TransactionOutput {
-                    address: Address::Byron(dugite_primitives::address::ByronAddress {
-                        payload: vec![0x82, 0x00, 0x01],
-                    }),
+                    address: crate::byron_fixture::address(),
                     value: Value::lovelace(5_000_000),
                     datum: OutputDatum::None,
                     script_ref: None,
@@ -3406,9 +3414,7 @@ mod tests {
         utxo_set.insert(
             col_input.clone(),
             TransactionOutput {
-                address: Address::Byron(dugite_primitives::address::ByronAddress {
-                    payload: vec![0x82, 0x00, 0x01],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(5_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -3802,27 +3808,22 @@ mod tests {
     // into a single `OutputBootAddrAttrsTooBig` error.
     // -----------------------------------------------------------------------
 
-    /// Encode a Byron address with a single attribute carrying `attr_payload_len`
-    /// arbitrary bytes — same shape used by the
+    /// Encode a VALID Byron address (correct CRC) with a single opaque
+    /// attribute (key 3, which the ledger does not interpret) carrying
+    /// `attr_payload_len` arbitrary bytes — same shape used by the
     /// `dugite_primitives::address::tests::synth_byron_addr` helper.
     fn synth_byron_address_bytes(attr_payload_len: usize) -> Vec<u8> {
-        let mut inner = Vec::new();
-        let mut e = minicbor::Encoder::new(&mut inner);
-        e.array(3).unwrap();
-        e.bytes(&[0u8; 28]).unwrap();
+        let mut attributes = Vec::new();
+        let mut e = minicbor::Encoder::new(&mut attributes);
         e.map(1).unwrap();
-        e.u8(1).unwrap();
-        let attr_payload = vec![0xAAu8; attr_payload_len];
-        e.bytes(&attr_payload).unwrap();
-        e.u8(0).unwrap();
-
-        let mut outer = Vec::new();
-        let mut oe = minicbor::Encoder::new(&mut outer);
-        oe.array(2).unwrap();
-        oe.tag(minicbor::data::Tag::new(24)).unwrap();
-        oe.bytes(&inner).unwrap();
-        oe.u32(0).unwrap();
-        outer
+        e.u8(3).unwrap();
+        e.bytes(&vec![0xAAu8; attr_payload_len]).unwrap();
+        dugite_primitives::address::byron::ByronAddressPayload {
+            addr_type: dugite_primitives::address::byron::ByronAddrType::PubKey,
+            root: [0u8; 28],
+            attributes,
+        }
+        .to_wire_bytes()
     }
 
     fn byron_output_with_attr_payload(attr_payload_len: usize) -> TransactionOutput {
@@ -4085,9 +4086,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(dugite_primitives::address::ByronAddress {
-                    payload: vec![0x82, 0x00, 0x01],
-                }),
+                address: crate::byron_fixture::address(),
                 value: input_value,
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -4111,9 +4110,7 @@ mod tests {
         // against exactly ONE occurrence.
         tx.body.inputs = vec![input.clone(), input];
         tx.body.outputs = vec![TransactionOutput {
-            address: Address::Byron(dugite_primitives::address::ByronAddress {
-                payload: vec![0x82, 0x00, 0x01],
-            }),
+            address: crate::byron_fixture::address(),
             value: output_value,
             datum: OutputDatum::None,
             script_ref: None,
@@ -5039,7 +5036,9 @@ mod tests {
     fn test_output_at_min_utxo_passes() {
         let (utxo_set, mut tx, _) = make_valid_tx();
         let params = ProtocolParameters::mainnet_defaults();
-        let min_utxo = params.babbage_min_utxo_ada_only().0;
+        // The fixture output is `{0: <29-byte enterprise addr>, 1: <u32 coin>}`:
+        // map(1) + key(1) + bytes header(2) + 29 + key(1) + coin(5) = 39 bytes.
+        let min_utxo = params.min_utxo_for_output_size(39).0;
         // We need total output + fee == 10_000_000
         if min_utxo + 200_000 <= 10_000_000 {
             tx.body.outputs[0].value = Value::lovelace(min_utxo);
@@ -5158,9 +5157,7 @@ mod tests {
         // Give the spent UTxO the same multi-asset bundle the output carries,
         // so Rule 3b (multi-asset conservation) is satisfied without minting.
         let mut funded = TransactionOutput {
-            address: Address::Byron(dugite_primitives::address::ByronAddress {
-                payload: vec![0x82, 0x00, 0x01],
-            }),
+            address: crate::byron_fixture::address(),
             value: Value::lovelace(10_000_000),
             datum: OutputDatum::None,
             script_ref: None,
@@ -5268,7 +5265,9 @@ mod tests {
         let (utxo_set, mut tx, _) = make_valid_tx();
         let mut params = ProtocolParameters::mainnet_defaults();
         params.protocol_version_major = 7;
-        let min_utxo = params.babbage_min_utxo_ada_only().0;
+        // Fixture output `{0: <29-byte enterprise addr>, 1: <u32 coin>}` is
+        // map(1) + key(1) + bytes header(2) + 29 + key(1) + coin(5) = 39 bytes.
+        let min_utxo = params.min_utxo_for_output_size(39).0;
         if min_utxo + 200_000 <= 10_000_000 {
             tx.body.outputs[0].value = Value::lovelace(min_utxo);
             tx.body.fee = Lovelace(10_000_000 - min_utxo);
@@ -5314,35 +5313,39 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Test 55 — Byron output attributes boundary: exactly 64 bytes passes
+    // Test 55 — an unreadable Byron output payload FAILS CLOSED
+    //
+    // Haskell cannot hold such an output at all (`decodeBootstrapAddress`
+    // rejects it), so the rule must not read "cannot measure" as "within the
+    // cap". Previously this test pinned the opposite (silent pass).
     // -----------------------------------------------------------------------
     #[test]
-    fn test_boot_addr_attrs_exactly_64_bytes_passes() {
+    fn test_boot_addr_attrs_unreadable_byron_payload_is_flagged() {
         use super::output_boot_addr_attrs_too_big_indices;
         use dugite_primitives::address::{Address, ByronAddress};
 
-        // A Byron payload where attributes_byte_size returns Some(64):
-        // The ByronAddress CBOR payload contains the attributes map.
-        // We test the helper directly since constructing valid Byron CBOR is complex.
-        // attributes_byte_size > 64 triggers the error.
-        // Instead test the indices function returns empty for size <= 64.
-        // Create a mock output with a Byron address whose attributes byte size is None
-        // (malformed) — should be silently passed.
-        let output = dugite_primitives::transaction::TransactionOutput {
-            address: Address::Byron(ByronAddress {
-                payload: vec![0x82, 0x00, 0x01], // minimal 3-byte payload
-            }),
+        let mk = |payload: Vec<u8>| dugite_primitives::transaction::TransactionOutput {
+            address: Address::Byron(ByronAddress { payload }),
             value: Value::lovelace(1_000_000),
             datum: dugite_primitives::transaction::OutputDatum::None,
             script_ref: None,
             is_legacy: false,
             raw_cbor: None,
         };
-        let bad = output_boot_addr_attrs_too_big_indices(&[output]);
-        // Malformed payload returns None from attributes_byte_size → silently pass
-        assert!(
-            bad.is_empty(),
-            "Malformed Byron payload must be silently accepted (attributes_byte_size=None)"
+        let readable = dugite_primitives::transaction::TransactionOutput {
+            address: crate::byron_fixture::address(),
+            ..mk(vec![])
+        };
+        let outputs = vec![
+            readable,
+            mk(vec![0x82, 0x00, 0x01]),
+            mk(vec![0u8; 32]),
+            mk(vec![]),
+        ];
+        assert_eq!(
+            output_boot_addr_attrs_too_big_indices(&outputs),
+            vec![1, 2, 3],
+            "only the readable Byron output may pass"
         );
     }
 
@@ -5671,9 +5674,7 @@ mod tests {
         utxo_set.insert(
             extra_input.clone(),
             TransactionOutput {
-                address: Address::Byron(dugite_primitives::address::ByronAddress {
-                    payload: vec![0x82, 0x00, 0x01],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(600_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -5803,28 +5804,10 @@ mod tests {
     // Address binding: computed root must match the root in the Byron UTxO address.
     // -----------------------------------------------------------------------
 
-    /// Build a synthetic Byron address payload whose root field contains the given 28 bytes.
-    ///
-    /// Structure: array(2) [ tag(24, bytes(inner)), crc(0) ]
-    /// inner:     array(3) [ bytes(root_28), map({}), uint(0) ]
+    /// Build the wire bytes of a VALID Byron address (correct CRC, canonical
+    /// encoding) whose root field is the given 28 bytes.
     fn synth_byron_addr_with_root(root28: &[u8; 28]) -> Vec<u8> {
-        let inner = {
-            let mut buf = Vec::new();
-            let mut e = minicbor::Encoder::new(&mut buf);
-            e.array(3).unwrap();
-            e.bytes(root28).unwrap();
-            e.map(0).unwrap(); // empty attrs map
-            e.u8(0).unwrap(); // addrtype=PubKey
-            buf
-        };
-
-        let mut outer = Vec::new();
-        let mut oe = minicbor::Encoder::new(&mut outer);
-        oe.array(2).unwrap();
-        oe.tag(minicbor::data::Tag::new(24)).unwrap();
-        oe.bytes(&inner).unwrap();
-        oe.u32(0).unwrap(); // dummy CRC
-        outer
+        crate::byron_fixture::address_with_root(*root28).payload
     }
 
     /// Build a UTxO whose input address is a Byron address with the given root,
@@ -5852,6 +5835,9 @@ mod tests {
         tx.hash = Hash32::from_bytes([0xDDu8; 32]);
         tx.body.inputs = vec![input.clone()];
         tx.witness_set.bootstrap_witnesses = vec![];
+        // `make_valid_tx` carries the fixture witness; these tests supply
+        // (or deliberately withhold) their own.
+        tx.witness_set.vkey_witnesses = vec![];
         (utxo_set, tx, input)
     }
 

@@ -17,7 +17,7 @@ use dugite_ledger::plutus::SlotConfig;
 use dugite_ledger::state::{BlockValidationMode, LedgerState};
 use dugite_ledger::utxo::UtxoSet;
 use dugite_ledger::validation::validate_transaction_with_context;
-use dugite_primitives::address::{Address, ByronAddress, EnterpriseAddress};
+use dugite_primitives::address::{Address, EnterpriseAddress};
 use dugite_primitives::block::{Block, BlockHeader, OperationalCert, ProtocolVersion, VrfOutput};
 use dugite_primitives::credentials::Credential;
 use dugite_primitives::era::Era;
@@ -124,9 +124,7 @@ fn script_hash(script: &[u8]) -> Hash28 {
 fn byron_out(lovelace: u64) -> TransactionOutput {
     TransactionOutput {
         // Payload with no extractable root: no bootstrap witness is required.
-        address: Address::Byron(ByronAddress {
-            payload: vec![0x82, 0x00, 0x01],
-        }),
+        address: dugite_ledger::byron_fixture::address(),
         value: Value::lovelace(lovelace),
         datum: OutputDatum::None,
         script_ref: None,
@@ -385,7 +383,12 @@ fn admit_and_apply(
     label: &str,
 ) {
     let _ = captured();
-    let tx = decode_transaction(era_id, &cbor).unwrap_or_else(|e| panic!("{label}: decode: {e}"));
+    let mut tx =
+        decode_transaction(era_id, &cbor).unwrap_or_else(|e| panic!("{label}: decode: {e}"));
+    // The spent input is at the fixture Byron address: it needs its witness.
+    tx.witness_set
+        .vkey_witnesses
+        .push(dugite_ledger::byron_fixture::witness(&tx.hash));
     let hash = tx.hash;
     let (mut ledger, utxo) = ledger_at(pv, utxos);
 

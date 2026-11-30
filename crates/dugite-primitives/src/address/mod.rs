@@ -14,8 +14,8 @@ pub enum AddressError {
     TooShort,
     #[error("Invalid bech32 encoding: {0}")]
     Bech32Error(String),
-    #[error("Invalid Byron address")]
-    InvalidByronAddress,
+    #[error("Invalid Byron address: {0}")]
+    InvalidByronAddress(String),
 }
 
 /// Cardano address (all types)
@@ -65,47 +65,33 @@ pub struct ByronAddress {
 }
 
 impl ByronAddress {
+    /// Decode and validate a Byron address from its wire bytes, exactly as
+    /// cardano-ledger does (see [`byron::ByronAddressPayload::from_wire_bytes`]
+    /// for the rule-by-rule source references). The bytes are kept verbatim.
+    pub fn from_wire_bytes(bytes: &[u8]) -> Result<Self, AddressError> {
+        byron::ByronAddressPayload::from_wire_bytes(bytes)
+            .map_err(|e| AddressError::InvalidByronAddress(e.to_string()))?;
+        Ok(ByronAddress {
+            payload: bytes.to_vec(),
+        })
+    }
+
+    /// Strictly decode the stored payload. `None` if it is not a well-formed
+    /// Byron address (an address built through [`Address::from_bytes`] always
+    /// decodes; only a hand-built or injected `payload` can fail here).
+    pub fn decode(&self) -> Option<byron::ByronAddressPayload> {
+        byron::ByronAddressPayload::from_wire_bytes(&self.payload).ok()
+    }
+
     /// Return the serialized byte size of the address-attributes map embedded
     /// in this Byron/bootstrap address, or `None` if the payload cannot be
     /// decoded as a well-formed Byron CBOR address.
     ///
-    /// Mirrors the Haskell function `bootstrapAttrsSize` used by the Shelley
-    /// `OutputBootAddrAttrsTooBig` predicate. The Byron address is encoded as
-    /// a 2-element CBOR array: `[ tag(24, bytes(payload_cbor)), crc32 ]`.
-    /// Inside the inner `payload_cbor` is a 3-element array
-    /// `[ root, attrs, addr_type ]`. This method measures the serialized
-    /// length of the `attrs` element by walking the inner CBOR with minicbor
-    /// and recording byte offsets — no reallocation/round-trip is required.
+    /// Used by the Shelley `OutputBootAddrAttrsTooBig` predicate (Haskell
+    /// `bootstrapAddressAttrsSize`). Callers must treat `None` as a failure,
+    /// not as "small enough".
     pub fn attributes_byte_size(&self) -> Option<usize> {
-        // The on-the-wire format always begins with CBOR array(2) (`0x82`).
-        // The N2C/N2N decoders sometimes hand us a payload that has been
-        // pre-stripped down to the inner bytes (legacy fixtures); accept
-        // either shape by sniffing the first byte.
-        let inner_bytes: &[u8] = if self.payload.first() == Some(&0x82) {
-            // Outer array(2): [ tag24(payload_cbor), crc32 ]
-            let mut d = minicbor::Decoder::new(&self.payload);
-            d.array().ok()?;
-            // tag(24) + bytes(payload_cbor)
-            let tag = d.tag().ok()?;
-            // Tag::Cbor (24) — minicbor exposes the raw u64.
-            if tag.as_u64() != 24 {
-                return None;
-            }
-            d.bytes().ok()?
-        } else {
-            &self.payload
-        };
-
-        // Inner payload: [ root (bytes), attrs (map), addr_type (int) ]
-        let mut d = minicbor::Decoder::new(inner_bytes);
-        d.array().ok()?;
-        // Skip `root` (a 28-byte ByteString).
-        d.bytes().ok()?;
-        // Record attrs span by reading start/end positions on the decoder.
-        let attrs_start = d.position();
-        d.skip().ok()?;
-        let attrs_end = d.position();
-        Some(attrs_end - attrs_start)
+        self.decode().map(|p| p.attributes.len())
     }
 
     /// Whether this is a Byron Redeem (AVVM) address — `addr_type == 2` in the
@@ -118,34 +104,8 @@ impl ByronAddress {
     /// fee of 0 is valid for them. Returns `false` if the payload cannot be
     /// decoded (caller treats that as "not redeem", i.e. fee is enforced).
     pub fn is_redeem(&self) -> bool {
-        let inner_bytes: &[u8] = if self.payload.first() == Some(&0x82) {
-            let mut d = minicbor::Decoder::new(&self.payload);
-            if d.array().is_err() {
-                return false;
-            }
-            match d.tag() {
-                Ok(t) if t.as_u64() == 24 => {}
-                _ => return false,
-            }
-            match d.bytes() {
-                Ok(b) => b,
-                Err(_) => return false,
-            }
-        } else {
-            &self.payload
-        };
-        let mut d = minicbor::Decoder::new(inner_bytes);
-        if d.array().is_err() {
-            return false;
-        }
-        if d.bytes().is_err() {
-            return false; // root
-        }
-        if d.skip().is_err() {
-            return false; // attrs
-        }
-        // addr_type: 0 = PubKey, 1 = Script, 2 = Redeem.
-        matches!(d.u32(), Ok(2))
+        self.decode()
+            .is_some_and(|p| p.addr_type == byron::ByronAddrType::Redeem)
     }
 }
 
@@ -158,16 +118,15 @@ impl Address {
 
         let header = bytes[0];
 
-        // Byron addresses start with CBOR encoding (0x82, 0x83, etc.)
-        // or have the Shelley-era type nibble 0b1000.
-        // Detect Byron by checking if the first byte is a CBOR array/tag marker
-        // that doesn't match Shelley header patterns.
-        // CBOR major type 4 (array) starts at 0x80, major type 6 (tag) starts at 0xC0.
-        // Byron addresses are typically CBOR arrays starting with 0x82 or 0x83.
-        if header == 0x82 || header == 0x83 {
-            return Ok(Address::Byron(ByronAddress {
-                payload: bytes.to_vec(),
-            }));
+        // cardano-ledger rev 95b369053fd3, `Cardano/Ledger/Address.hs`:
+        // `isByronAddress = (== headerByron)` with `headerByron = 0b10000010`
+        // (L549-556), and `decodeAddrStateLenientT` (L655-663) sends exactly
+        // that header to `decodeBootstrapAddress`, which decodes the WHOLE
+        // buffer as a CRC-protected Byron address (L700-703). Every other
+        // header with bit 7 set fails `headerNonShelleyBits` (L555, L663), so
+        // `0x83`, `0x80` and the `0b1000` nibble are NOT Byron addresses.
+        if header == 0x82 {
+            return Ok(Address::Byron(ByronAddress::from_wire_bytes(bytes)?));
         }
 
         let addr_type = (header >> 4) & 0x0F;
@@ -212,10 +171,6 @@ impl Address {
                     payment,
                 }))
             }
-            // Byron address (type 8)
-            0b1000 => Ok(Address::Byron(ByronAddress {
-                payload: bytes.to_vec(),
-            })),
             // Reward addresses (types 14-15)
             0b1110 | 0b1111 => {
                 if bytes.len() < 29 {
@@ -465,8 +420,8 @@ mod tests {
 
     #[test]
     fn test_byron_address() {
-        // Byron addresses start with 0x82 or 0x83
-        let byron_bytes = vec![0x82, 0x01, 0x02, 0x03];
+        // A real mainnet Byron address (Ae2... base58, no attributes).
+        let byron_bytes = hex::decode(MAINNET_AE2_HEX).unwrap();
         let addr = Address::from_bytes(&byron_bytes).unwrap();
         match addr {
             Address::Byron(b) => assert_eq!(b.payload, byron_bytes),
@@ -660,31 +615,278 @@ mod tests {
 
     #[test]
     fn test_byron_address_identification() {
-        // Byron addresses start with 0x82 or 0x83
-        let byron_82 = Address::from_bytes(&[0x82, 0xd8, 0x18, 0x58]).unwrap();
-        assert!(matches!(byron_82, Address::Byron(_)));
-        assert_eq!(byron_82.network_id(), None);
-        assert_eq!(byron_82.payment_credential(), None);
-
-        let byron_83 = Address::from_bytes(&[0x83, 0x00, 0x01, 0x02]).unwrap();
-        assert!(matches!(byron_83, Address::Byron(_)));
+        let byron = Address::from_bytes(&hex::decode(MAINNET_AE2_HEX).unwrap()).unwrap();
+        assert!(matches!(byron, Address::Byron(_)));
+        assert_eq!(byron.network_id(), None);
+        assert_eq!(byron.payment_credential(), None);
     }
 
     #[test]
     fn test_byron_address_roundtrip() {
-        let raw = vec![0x82, 0xd8, 0x18, 0x58, 0x20, 0xAA, 0xBB];
+        let raw = hex::decode(MAINNET_AE2_HEX).unwrap();
         let addr = Address::from_bytes(&raw).unwrap();
-        let bytes = addr.to_bytes();
-        assert_eq!(bytes, raw);
+        assert_eq!(addr.to_bytes(), raw);
+    }
+
+    // ---------------------------------------------------------------------
+    // Strict Byron decode. cardano-ledger rev 95b369053fd3 decodes a Byron
+    // address through `decodeBootstrapAddress` (`Address.hs` L700-703) and
+    // `decodeCrcProtected` (`Cardano/Chain/Common/CBOR.hs` L125-140).
+    // ---------------------------------------------------------------------
+
+    /// Real mainnet address `Ae2tdPwUPEZFRbyhz3cpfC2CumGzNkFBN2L42rcUc2yjQpEkxDbkPodpMAi`.
+    const MAINNET_AE2_HEX: &str =
+        "82d818582183581cba970ad36654d8dd8f74274b733452ddeab9a62a397746be3c42ccdda0001a9026da5b";
+    /// Real mainnet Daedalus-era address carrying an HD derivation-path
+    /// attribute (`a1 01 581e 581c ..`), lifted from a mainnet Mary block
+    /// (`dugite-serialization/tests/test_vectors/mary.hex`).
+    const MAINNET_HD_HEX: &str = "82d818584283581c4bb5beb1813d875ef62a2d8fc47674812a361f1834994e9cd5cbf0eda101581e581c9b1771bd305e4a22633e79a9257cf2458a580a65a4647d834268213d001ae8f33c16";
+    /// Preprod `nonAvvmBalances` entry from `config/preprod/byron-genesis.json`
+    /// (network-magic attribute `{2: h'01'}`).
+    const PREPROD_HEX: &str = "82d818582483581c056d8907b4530dabec0ab77456a2b5c7e695150d7534380a8093091ea1024101001ae0af87de";
+    /// Preview `nonAvvmBalances` entry from `config/preview/byron-genesis.json`
+    /// (network-magic attribute `{2: h'02'}`).
+    const PREVIEW_HEX: &str = "82d818582483581c171850d32f1635626a08a10b975cc5fd91956e543a0010750f9f3c09a1024102001a1d725a43";
+
+    #[test]
+    fn test_real_byron_addresses_decode() {
+        for (name, h) in [
+            ("mainnet", MAINNET_AE2_HEX),
+            ("mainnet hd payload", MAINNET_HD_HEX),
+            ("preprod", PREPROD_HEX),
+            ("preview", PREVIEW_HEX),
+        ] {
+            let raw = hex::decode(h).unwrap();
+            let addr = Address::from_bytes(&raw)
+                .unwrap_or_else(|e| panic!("real {name} Byron address must decode: {e}"));
+            assert_eq!(addr.to_bytes(), raw, "{name}: bytes kept verbatim");
+        }
+    }
+
+    /// Decode every `nonAvvmBalances` entry of the shipped preprod and preview
+    /// Byron genesis files, so a stricter decoder cannot silently stop reading
+    /// genesis UTxO.
+    #[test]
+    fn test_shipped_byron_genesis_addresses_decode() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config");
+        let mut checked = 0;
+        for net in ["preprod", "preview"] {
+            let text = std::fs::read_to_string(root.join(net).join("byron-genesis.json")).unwrap();
+            let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+            for key in json["nonAvvmBalances"].as_object().unwrap().keys() {
+                let raw = bs58::decode(key).into_vec().unwrap();
+                Address::from_bytes(&raw)
+                    .unwrap_or_else(|e| panic!("{net} genesis address {key} must decode: {e}"));
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 16, "8 preprod + 8 preview entries");
+    }
+
+    fn assert_rejected(bytes: &[u8], why: &str) {
+        assert!(
+            Address::from_bytes(bytes).is_err(),
+            "{why}: must not decode as an address ({})",
+            hex::encode(bytes)
+        );
     }
 
     #[test]
-    fn test_address_type_8_byron() {
-        // Type nibble 0b1000 (0x80 | network) should be Byron
-        let mut bytes = vec![0x80]; // type 8, network 0
-        bytes.extend_from_slice(&[0u8; 56]); // enough padding
-        let addr = Address::from_bytes(&bytes).unwrap();
-        assert!(matches!(addr, Address::Byron(_)));
+    fn test_byron_decode_rejects_unstructured_bytes() {
+        // The bytes from the issue's reproduction: header 0x82 and nothing else.
+        assert_rejected(&[0x82, 0x00, 0x01], "82 00 01");
+        assert_rejected(&[0x82, 0x01, 0x02, 0x03], "82 01 02 03");
+        assert_rejected(&[0x82, 0xd8, 0x18, 0x58], "truncated tag-24");
+        assert_rejected(&[0x82], "bare header");
+    }
+
+    #[test]
+    fn test_byron_decode_rejects_header_0x83_and_nibble_8() {
+        // `0x83` and the `0b1000` nibble fail `headerNonShelleyBits`.
+        assert_rejected(&[0x83, 0x00, 0x01, 0x02], "0x83");
+        let mut with_83 = hex::decode(MAINNET_AE2_HEX).unwrap();
+        with_83[0] = 0x83;
+        assert_rejected(&with_83, "valid body under a 0x83 header");
+        for header in [0x80u8, 0x81, 0x84, 0x8f] {
+            let mut bytes = vec![header];
+            bytes.extend_from_slice(&[0u8; 56]);
+            assert_rejected(&bytes, "type-8 nibble");
+        }
+    }
+
+    #[test]
+    fn test_byron_decode_rejects_flipped_crc() {
+        for h in [MAINNET_AE2_HEX, MAINNET_HD_HEX, PREPROD_HEX, PREVIEW_HEX] {
+            let good = hex::decode(h).unwrap();
+            // Flip a bit in the last CRC byte, then one inside the root.
+            for idx in [good.len() - 1, 8] {
+                let mut bad = good.clone();
+                bad[idx] ^= 0x01;
+                assert_rejected(&bad, "flipped bit");
+            }
+        }
+    }
+
+    #[test]
+    fn test_byron_decode_rejects_trailing_bytes() {
+        for h in [MAINNET_AE2_HEX, PREPROD_HEX] {
+            let mut bytes = hex::decode(h).unwrap();
+            bytes.push(0x00);
+            assert_rejected(&bytes, "one trailing byte");
+        }
+    }
+
+    /// Wrap `inner` in the outer `[tag24(bytes), crc]` envelope with a CORRECT
+    /// checksum, so only the inner structure is under test.
+    fn wire(inner: &[u8]) -> Vec<u8> {
+        let mut outer = Vec::new();
+        let mut oe = minicbor::Encoder::new(&mut outer);
+        oe.array(2).unwrap();
+        oe.tag(minicbor::data::Tag::new(24)).unwrap();
+        oe.bytes(inner).unwrap();
+        oe.u32(crc32fast::hash(inner)).unwrap();
+        outer
+    }
+
+    #[test]
+    fn test_byron_decode_rejects_malformed_inner_with_valid_crc() {
+        let root = [0xABu8; 28];
+        let mk = |root: &[u8], attrs: &[u8], tail: &[u8]| {
+            let mut inner = vec![0x83];
+            let mut e = minicbor::Encoder::new(&mut inner);
+            e.bytes(root).unwrap();
+            inner.extend_from_slice(attrs);
+            inner.extend_from_slice(tail);
+            wire(&inner)
+        };
+        // Control: a well-formed address with a correct CRC decodes.
+        assert!(Address::from_bytes(&mk(&root, &[0xa0], &[0x00])).is_ok());
+        // Root of the wrong length.
+        assert_rejected(&mk(&[0xAB; 27], &[0xa0], &[0x00]), "27-byte root");
+        assert_rejected(&mk(&[0xAB; 29], &[0xa0], &[0x00]), "29-byte root");
+        // Address type 1 (script) and anything else but 0 and 2.
+        assert_rejected(&mk(&root, &[0xa0], &[0x01]), "addr type 1");
+        assert_rejected(&mk(&root, &[0xa0], &[0x03]), "addr type 3");
+        assert_rejected(
+            &mk(&root, &[0xa0], &[0x18, 0x00]),
+            "non-canonical addr type",
+        );
+        // Bytes after the address type inside the body.
+        assert_rejected(&mk(&root, &[0xa0], &[0x00, 0x00]), "trailing byte in body");
+        // Indefinite-length attribute map (decodeMapLen at byronProtVer).
+        assert_rejected(&mk(&root, &[0xbf, 0xff], &[0x00]), "indefinite map");
+        // Duplicate / unordered attribute keys.
+        assert_rejected(
+            &mk(&root, &[0xa2, 0x02, 0x41, 0x01, 0x02, 0x41, 0x01], &[0x00]),
+            "duplicate key",
+        );
+        assert_rejected(
+            &mk(&root, &[0xa2, 0x02, 0x41, 0x01, 0x01, 0x41, 0x01], &[0x00]),
+            "descending keys",
+        );
+        // Network magic (key 2) that is not a canonical Word32.
+        assert_rejected(
+            &mk(&root, &[0xa1, 0x02, 0x42, 0x18, 0x01], &[0x00]),
+            "wide magic",
+        );
+        assert_rejected(
+            &mk(&root, &[0xa1, 0x02, 0x41, 0x40], &[0x00]),
+            "magic not a uint",
+        );
+        // HD payload (key 1) that is not one canonical byte string.
+        assert_rejected(
+            &mk(&root, &[0xa1, 0x01, 0x41, 0x01], &[0x00]),
+            "hd not bytes item",
+        );
+        // The inner array's head may be WIDER than minimal: the NDC corpus's
+        // valid `byron-payload-array-with-a-wide-head` is `98 03 ..`. An
+        // indefinite array, a 2- and a 4-element array are refused.
+        let body = |head: &[u8], tail: &[u8]| {
+            let mut v = head.to_vec();
+            v.extend_from_slice(&[0x58, 0x1c]);
+            v.extend_from_slice(&root);
+            v.extend_from_slice(tail);
+            wire(&v)
+        };
+        assert!(
+            Address::from_bytes(&body(&[0x98, 0x03], &[0xa0, 0x00])).is_ok(),
+            "wide head is valid"
+        );
+        assert_rejected(&body(&[0x9f], &[0xa0, 0x00, 0xff]), "indefinite array");
+        assert_rejected(&body(&[0x82], &[0xa0]), "array(2) body");
+        assert_rejected(&body(&[0x84], &[0xa0, 0x00, 0x00]), "array(4) body");
+        // Outer array that is not exactly array(2).
+        let mut three = hex::decode(MAINNET_AE2_HEX).unwrap();
+        three[0] = 0x83;
+        three.push(0x00);
+        assert_rejected(&three, "array(3) envelope");
+    }
+
+    /// Wide (non-shortest) integer/length encodings, case by case, against the
+    /// cardano-ledger rev 95b369053fd3 decoder each one reaches:
+    ///
+    /// * address type: `AddrSpendingData.hs` L110 `decodeWord8Canonical` (cborg
+    ///   canonical: shortest form only) -> `18 00` and `18 02` are REFUSED.
+    /// * network magic (key 2): `AddrAttributes.hs` L142
+    ///   `decodeFullDecoder .. decodeWord32Canonical` -> wide form REFUSED.
+    /// * HD payload (key 1): `AddrAttributes.hs` L138 `decodeFull` of L179
+    ///   `decodeBytesCanonical` -> a wide byte-string length head REFUSED.
+    /// * inner array head: `decodeCrcProtected` decodes the `(root, attrs,
+    ///   type)` tuple with the plain list-length decoder (CBOR.hs L140) and
+    ///   the NDC corpus's valid `byron-payload-array-with-a-wide-head` -> wide
+    ///   head ACCEPTED.
+    /// * outer array head: `enforceSize` (CBOR.hs L127, plain `decodeListLen`)
+    ///   -> wide head ACCEPTED by the wrapper decoder (`from_wire_bytes`);
+    ///   `Address::from_bytes` still requires header byte `0x82` (Address.hs
+    ///   L655-663).
+    #[test]
+    fn test_byron_wide_encodings_match_the_haskell_decoder() {
+        let root = [0xABu8; 28];
+        let mk = |attrs: &[u8], tail: &[u8]| {
+            let mut inner = vec![0x83, 0x58, 0x1c];
+            inner.extend_from_slice(&root);
+            inner.extend_from_slice(attrs);
+            inner.extend_from_slice(tail);
+            wire(&inner)
+        };
+        // Shortest forms: all accepted (controls).
+        assert!(Address::from_bytes(&mk(&[0xa0], &[0x02])).is_ok());
+        assert!(Address::from_bytes(&mk(&[0xa1, 0x02, 0x41, 0x01], &[0x00])).is_ok());
+        assert!(Address::from_bytes(&mk(&[0xa1, 0x01, 0x42, 0x41, 0xaa], &[0x00])).is_ok());
+        // Wide address type: refused (decodeWord8Canonical).
+        assert_rejected(&mk(&[0xa0], &[0x18, 0x02]), "wide addr type 2");
+        // Wide magic: refused (decodeWord32Canonical).
+        assert_rejected(
+            &mk(&[0xa1, 0x02, 0x43, 0x19, 0x00, 0x01], &[0x00]),
+            "wide magic",
+        );
+        // Wide HD payload length head: refused (decodeBytesCanonical).
+        assert_rejected(
+            &mk(&[0xa1, 0x01, 0x43, 0x58, 0x01, 0xaa], &[0x00]),
+            "wide hd head",
+        );
+        // Wide outer array head: the wrapper decoder accepts it.
+        let ae2 = hex::decode(MAINNET_AE2_HEX).unwrap();
+        let mut wide_outer = vec![0x98, 0x02];
+        wide_outer.extend_from_slice(&ae2[1..]);
+        assert!(byron::ByronAddressPayload::from_wire_bytes(&wide_outer).is_ok());
+        assert_rejected(&wide_outer, "from_bytes needs header 0x82");
+    }
+
+    #[test]
+    fn test_byron_unknown_attribute_keys_are_kept() {
+        // Unknown keys carry opaque byte strings and are NOT an error
+        // (`Attributes.hs` keeps them in `attrRemain`).
+        let mut inner = vec![0x83];
+        let mut e = minicbor::Encoder::new(&mut inner);
+        e.bytes(&[0xCD; 28]).unwrap();
+        inner.extend_from_slice(&[0xa1, 0x07, 0x43, 0x01, 0x02, 0x03, 0x00]);
+        let raw = wire(&inner);
+        let addr = Address::from_bytes(&raw).unwrap();
+        let Address::Byron(b) = addr else {
+            panic!("expected Byron")
+        };
+        assert_eq!(b.attributes_byte_size(), Some(6));
     }
 
     #[test]
@@ -758,7 +960,7 @@ mod tests {
     // ---------------------------------------------------------------------
 
     /// Encode a synthetic Byron address whose `attrs` map carries a single
-    /// attribute (key `0x01`, "DerivationPath") with a payload of
+    /// opaque attribute (key `0x03`) with a payload of
     /// `attr_payload_len` arbitrary bytes. Returns the full
     /// outer-CBOR-encoded address bytes.
     fn synth_byron_addr(attr_payload_len: usize) -> Vec<u8> {
@@ -768,26 +970,20 @@ mod tests {
         e.array(3).unwrap();
         e.bytes(&[0u8; 28]).unwrap();
         e.map(1).unwrap();
-        e.u8(1).unwrap();
+        // Key 3 is not one the ledger interprets, so its value is opaque and
+        // any byte string is a well-formed attribute.
+        e.u8(3).unwrap();
         let attr_payload = vec![0xAAu8; attr_payload_len];
         e.bytes(&attr_payload).unwrap();
         e.u8(0).unwrap(); // AddrType::PubKey
-
-        // Outer: [ tag(24, bytes(inner_cbor)), crc32_u32 ]
-        let mut outer = Vec::new();
-        let mut oe = minicbor::Encoder::new(&mut outer);
-        oe.array(2).unwrap();
-        oe.tag(minicbor::data::Tag::new(24)).unwrap();
-        oe.bytes(&inner).unwrap();
-        oe.u32(0xDEAD_BEEF).unwrap(); // crc32 placeholder, value irrelevant
-        outer
+        wire(&inner)
     }
 
     #[test]
     fn test_byron_attributes_byte_size_basic() {
-        // A 10-byte attribute payload encodes as: map(1) | u8(1) | bytes(10)
+        // A 10-byte attribute payload encodes as: map(1) | u8(3) | bytes(10)
         // CBOR: 0xA1 (map with 1 pair)
-        //       0x01 (u8 key)
+        //       0x03 (u8 key)
         //       0x4A (bytes header for length 10)
         //       <10 bytes>
         // Total = 1 + 1 + 1 + 10 = 13.
@@ -820,19 +1016,15 @@ mod tests {
         e.map(0).unwrap();
         e.u8(0).unwrap();
 
-        let mut outer = Vec::new();
-        let mut oe = minicbor::Encoder::new(&mut outer);
-        oe.array(2).unwrap();
-        oe.tag(minicbor::data::Tag::new(24)).unwrap();
-        oe.bytes(&inner).unwrap();
-        oe.u32(0).unwrap();
-
-        let addr = ByronAddress { payload: outer };
+        let addr = ByronAddress {
+            payload: wire(&inner),
+        };
         assert_eq!(addr.attributes_byte_size(), Some(1));
     }
 
-    /// Build a Byron address payload `[ root(28B), attrs(empty), addr_type ]`,
-    /// optionally wrapped in the outer `[ array, tag(24), bstr ]` envelope.
+    /// Build a Byron address `[ root(28B), attrs(empty), addr_type ]`, either
+    /// wrapped in the outer CRC-protected envelope (`wrapped`) or as the bare
+    /// inner body.
     fn byron_payload(addr_type: u32, wrapped: bool) -> Vec<u8> {
         let mut inner = Vec::new();
         let mut e = minicbor::Encoder::new(&mut inner);
@@ -840,25 +1032,15 @@ mod tests {
         e.bytes(&[0xABu8; 28]).unwrap();
         e.map(0).unwrap();
         e.u32(addr_type).unwrap();
-        if !wrapped {
-            return inner;
+        if wrapped {
+            wire(&inner)
+        } else {
+            inner
         }
-        let mut outer = Vec::new();
-        let mut oe = minicbor::Encoder::new(&mut outer);
-        oe.array(2).unwrap();
-        oe.tag(minicbor::data::Tag::new(24)).unwrap();
-        oe.bytes(&inner).unwrap();
-        oe.u32(0).unwrap();
-        outer
     }
 
     #[test]
     fn test_is_redeem_addr_type_2() {
-        // addr_type == 2 (Redeem/AVVM) -> true, in both inner-direct and wrapped forms.
-        assert!(ByronAddress {
-            payload: byron_payload(2, false)
-        }
-        .is_redeem());
         assert!(ByronAddress {
             payload: byron_payload(2, true)
         }
@@ -866,27 +1048,31 @@ mod tests {
     }
 
     #[test]
-    fn test_is_redeem_false_for_pubkey_and_script() {
-        // addr_type 0 (PubKey) and 1 (Script) are NOT redeem.
+    fn test_is_redeem_false_for_pubkey_and_invalid_types() {
+        // addr_type 0 (PubKey) is a valid non-redeem address; type 1 is not a
+        // valid Byron address at all, so it is not redeem either.
         for t in [0u32, 1] {
-            assert!(!ByronAddress {
-                payload: byron_payload(t, false)
-            }
-            .is_redeem());
             assert!(!ByronAddress {
                 payload: byron_payload(t, true)
             }
             .is_redeem());
         }
+        assert!(ByronAddress::from_wire_bytes(&byron_payload(0, true)).is_ok());
+        assert!(ByronAddress::from_wire_bytes(&byron_payload(1, true)).is_err());
     }
 
     #[test]
     fn test_is_redeem_false_for_undecodable_payload() {
-        // Garbage / undecodable payload is treated as "not redeem" (fee enforced).
+        // Garbage, or a bare inner body with no envelope, is not a Byron
+        // address and so is not redeem (fee enforced).
         assert!(!ByronAddress {
             payload: vec![0u8; 32]
         }
         .is_redeem());
         assert!(!ByronAddress { payload: vec![] }.is_redeem());
+        assert!(!ByronAddress {
+            payload: byron_payload(2, false)
+        }
+        .is_redeem());
     }
 }
