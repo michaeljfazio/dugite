@@ -1101,9 +1101,8 @@ async fn a_tip_published_before_any_peer_subscribes_reaches_the_forecast_gate() 
 // leader-value check is fatal: the only thing that can refuse or accept them is
 // the issuer view under test.
 
-/// Stake that makes the harness pool hold ~all stake, and ~none.
+/// Stake that makes the harness pool hold ~all stake.
 const BIG_STAKE: u64 = 1_000_000_000_000;
-const TINY_STAKE: u64 = 1;
 /// The other pool in every snapshot holds this much.
 const OTHER_STAKE: u64 = 1_000_000;
 
