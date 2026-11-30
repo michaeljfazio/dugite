@@ -977,6 +977,12 @@ pub struct Node {
     /// are per-peer chainsync tasks parking on forecast-horizon exhaustion.
     /// Payload is `tip.point.slot()` flattened to `u64` (origin → 0).
     pub(crate) ledger_tip_slot_tx: tokio::sync::watch::Sender<u64>,
+    /// Tests only: this node's volatile retention window, in place of
+    /// `DUGITE_VOLATILE_RETAIN`. The variable is process-wide, and `cargo test`
+    /// runs a crate's tests as threads of one process, so a test that sets it
+    /// races every other test that does.
+    #[cfg(test)]
+    pub(crate) volatile_retain_override: Option<u64>,
     /// Eagerly-validated header hashes (issue #655 P2.b): block hash →
     /// epoch at which eager validation succeeded. Populated by the
     /// chainsync receive task on a successful pass through
@@ -3004,6 +3010,8 @@ impl Node {
             ledger_state,
             ledger_view,
             ledger_tip_slot_tx,
+            #[cfg(test)]
+            volatile_retain_override: None,
             eagerly_validated_headers,
             ledger_seq,
             consensus,
@@ -8820,9 +8828,16 @@ impl Node {
         // blocks) avoids this entirely.  The O(window) per-block
         // `get_all_fork_tips` scan at 10 k is ~0.6 ms — a >1000 blk/s ceiling,
         // far above the sustained Byron apply rate.
-        let retain_blocks: u64 = std::env::var("DUGITE_VOLATILE_RETAIN")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
+        #[cfg(test)]
+        let retain_override = self.volatile_retain_override;
+        #[cfg(not(test))]
+        let retain_override: Option<u64> = None;
+        let retain_blocks: u64 = retain_override
+            .or_else(|| {
+                std::env::var("DUGITE_VOLATILE_RETAIN")
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+            })
             .unwrap_or(10_000)
             .max(self.consensus.security_param);
 

@@ -37,8 +37,12 @@ struct Chain {
 }
 
 impl Chain {
-    async fn new(storage: &dugite_storage::StorageConfig, k: u64) -> Self {
+    /// A chain whose node keeps `retain` blocks volatile (at least k), set on
+    /// the node itself: `DUGITE_VOLATILE_RETAIN` is shared by every test
+    /// thread of the process.
+    async fn new(storage: &dugite_storage::StorageConfig, k: u64, retain: u64) -> Self {
         let mut h = Harness::new_with(PV, k, storage.clone()).await;
+        h.node.volatile_retain_override = Some(retain);
         let tip = h.bootstrap(Era::Conway, PV).await;
         Chain {
             h,
@@ -137,8 +141,7 @@ fn store_snapshot_dir(dir: &std::path::Path, slot: u64) -> std::path::PathBuf {
 async fn two_deep_snapshots(
     storage: &dugite_storage::StorageConfig,
 ) -> (Chain, (u64, Hash32), (u64, Hash32)) {
-    std::env::set_var("DUGITE_VOLATILE_RETAIN", "1000");
-    let mut c = Chain::new(storage, 2).await;
+    let mut c = Chain::new(storage, 2, 1000).await;
     c.grow(1, false).await;
     let a = c.snapshot().await;
     c.grow(1, false).await;
@@ -186,8 +189,7 @@ async fn the_newest_k_deep_snapshot_is_the_start_point_in_memory() {
 /// k), so this is the only way a snapshot is on the ImmutableDB without
 /// being k deep.
 async fn an_immutable_snapshot_is_the_fallback(storage: dugite_storage::StorageConfig) {
-    std::env::set_var("DUGITE_VOLATILE_RETAIN", "2");
-    let mut c = Chain::new(&storage, 2).await;
+    let mut c = Chain::new(&storage, 2, 2).await;
     c.grow(1, true).await;
     let a = c.snapshot().await;
     while c
@@ -226,8 +228,7 @@ async fn an_immutable_snapshot_is_the_fallback_start_point_in_memory() {
 /// Only snapshots that are neither k deep nor on the ImmutableDB: the node
 /// starts from genesis, and wipes the store.
 async fn no_start_point_starts_from_genesis(storage: dugite_storage::StorageConfig) {
-    std::env::set_var("DUGITE_VOLATILE_RETAIN", "1000");
-    let mut c = Chain::new(&storage, 2).await;
+    let mut c = Chain::new(&storage, 2, 1000).await;
     c.grow(1, false).await;
     let s1 = c.snapshot().await;
     c.grow(1, false).await;
@@ -332,8 +333,7 @@ async fn a_reorg_within_k_after_a_k_deep_start_is_served_in_memory() {
 /// matters, since its tip is not on the selected chain. The older canonical
 /// snapshot is the start point.
 async fn a_dead_fork_snapshot_is_never_the_start_point(storage: dugite_storage::StorageConfig) {
-    std::env::set_var("DUGITE_VOLATILE_RETAIN", "1000");
-    let mut c = Chain::new(&storage, 2).await;
+    let mut c = Chain::new(&storage, 2, 1000).await;
     c.grow(1, false).await;
     let a = c.snapshot().await;
     c.grow(2, false).await;
@@ -537,8 +537,7 @@ async fn a_standalone_latest_snapshot_is_a_start_point() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_in_memory_snapshot_under_lsm_replaces_the_store() {
     let storage = in_memory();
-    std::env::set_var("DUGITE_VOLATILE_RETAIN", "1000");
-    let mut c = Chain::new(&storage, 2).await;
+    let mut c = Chain::new(&storage, 2, 1000).await;
     let sk = super::utxo_pairing_tests::key();
     let kept = dugite_primitives::transaction::TransactionInput {
         transaction_id: Hash32::from_bytes([0x61; 32]),
@@ -582,7 +581,7 @@ async fn an_in_memory_snapshot_under_lsm_replaces_the_store() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_replay_save_writes_the_paired_store_snapshot() {
     let storage = lsm_storage();
-    let mut c = Chain::new(&storage, 2).await;
+    let mut c = Chain::new(&storage, 2, 1000).await;
     c.grow(1, false).await;
     let database_path = c.h.node.database_path.clone();
     {
@@ -605,8 +604,7 @@ async fn the_replay_save_writes_the_paired_store_snapshot() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unlabelled_store_with_an_empty_immutable_db_needs_k_deep() {
     let storage = lsm_storage();
-    std::env::set_var("DUGITE_VOLATILE_RETAIN", "1000");
-    let mut c = Chain::new(&storage, 2).await;
+    let mut c = Chain::new(&storage, 2, 1000).await;
     c.grow(1, false).await;
     let s = c.snapshot().await;
     let crash = c.crash().await;
