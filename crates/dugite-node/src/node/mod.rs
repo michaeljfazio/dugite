@@ -1072,6 +1072,10 @@ pub struct Node {
     /// so a test can reach the ledger's own check.
     #[cfg(test)]
     skip_era_checks_for_test: bool,
+    /// Test only: `run` returns right after the startup replay and the ChainDB
+    /// settle, so the real startup sequence can be driven without the network.
+    #[cfg(test)]
+    pub(crate) stop_run_after_replay_for_test: bool,
     /// Receiver for KeepAlive RTT measurements from connected peers.
     /// The main run loop uses these to update PeerManager EWMA and RTT gauges.
     keepalive_rtt_rx: Option<mpsc::Receiver<(SocketAddr, f64)>>,
@@ -3039,6 +3043,8 @@ impl Node {
             stored_block_peers: parking_lot::Mutex::new(StoredBlockPeers::new(8192)),
             #[cfg(test)]
             skip_era_checks_for_test: false,
+            #[cfg(test)]
+            stop_run_after_replay_for_test: false,
             keepalive_rtt_rx: None,
             query_handler,
             peer_manager: Arc::new(RwLock::new({
@@ -3237,60 +3243,130 @@ impl Node {
         cs.set_ledger_can_reach_origin(can);
     }
 
-    /// After the startup replay, make the selected chain end at the ledger tip,
-    /// then publish the ledger tip on the forecast watch.
+    /// After the startup replay, make the ChainDB agree with the ledger, so the
+    /// ChainSync forecast horizon can be anchored on the ledger alone.
     ///
-    /// The forecast horizon of ChainSync intake is `ledger tip + 3k/f`
-    /// (`forecast_park_or_disconnect`). It used to be re-seeded from the ChainDB
-    /// tip here (#742, #762) so a ledger left behind by a partial replay did not
-    /// park every peer. That let the horizon walk forward over a ledger that
-    /// never moved: each restart over a ChainDB ahead of the ledger moved the
-    /// anchor to where the previous run had fetched to.
+    /// The horizon of ChainSync intake is `ledger tip + 3k/f`
+    /// (`forecast_park_or_disconnect`), and peers intersect at the ChainDB tip. It
+    /// used to be re-seeded from the ChainDB tip here (#742, #762) so a ledger
+    /// left behind by a partial replay did not park every peer; that let the
+    /// horizon walk forward over a ledger that never moved, once per restart.
+    /// Instead the two are made to agree:
     ///
-    /// The replay validates the VolatileDB in full (`replay_from_lsm`), so a
-    /// selected chain beyond the ledger tip is what the replay stopped short of,
-    /// or rejected. Haskell adopts a VolatileDB block only after its initial chain
-    /// selection validated it (`ChainSel.initialChainSelection`, ouroboros-
-    /// consensus 5.4.0.1: `ApplyVal` plus header validation). Advancing the ledger
-    /// over those blocks here would adopt them on weaker checks (the gap-bridge
-    /// runs no header validation: no VRF, KES, opcert or leader check), and the
-    /// opcert counters reseed below would miss them. So they are NOT adopted: the
-    /// selection is truncated to the ledger tip and the stored copies are removed
-    /// durably, and the normal validated path fetches and applies them again.
-    /// Blocks at or below the ImmutableDB tip are never touched.
-    pub(crate) async fn truncate_chain_db_to_ledger_tip(&self) {
+    /// 1. A ledger BELOW the ImmutableDB tip is caught up over the ImmutableDB
+    ///    blocks. They are final (flushed only once applied and k deep, see
+    ///    `flush_lag_retain`), so re-applying them without validation is
+    ///    Haskell's reapply of its own chain, as the startup replay does. If the
+    ///    ledger still cannot reach the immutable tip the node halts explicitly:
+    ///    a gap of 3k/f or more would otherwise park every header for good.
+    /// 2. A selected chain AHEAD of the ledger is what the replay stopped short of
+    ///    or rejected. Haskell adopts a VolatileDB block only after its initial
+    ///    chain selection validated it (`ChainSel.initialChainSelection`,
+    ///    ouroboros-consensus 5.4.0.1); the gap-bridge runs no header validation
+    ///    and the opcert counters reseed would miss the blocks. So they are NOT
+    ///    adopted: the selection is truncated to the ledger tip (when that tip is
+    ///    on the selected chain), the `chain_fragment` is rolled back with it, and
+    ///    the stored copies are removed durably, to be fetched and validated again
+    ///    by the normal path.
+    pub(crate) async fn settle_chain_db_with_ledger(&self) {
         let ledger_point = self.ledger_state.read().await.tip.point.clone();
         let ledger_slot = ledger_point.slot().map(|s| s.0).unwrap_or(0);
-        let (chain_slot, imm_slot) = {
-            let db = self.chain_db.read().await;
-            (
-                db.get_tip().point.slot().map(|s| s.0).unwrap_or(0),
-                db.get_immutable_tip_point()
-                    .and_then(|p| p.slot())
-                    .map(|s| s.0)
-                    .unwrap_or(0),
-            )
-        };
-        if chain_slot > ledger_slot && ledger_slot >= imm_slot {
-            let mut db = self.chain_db.write().await;
-            match db.rollback_to_point(&ledger_point) {
-                Ok(removed) => {
-                    warn!(
-                        ledger_slot,
-                        chain_slot,
-                        blocks = removed.len(),
-                        "The ChainDB selected chain is ahead of the ledger after replay: \
-                         truncating it to the ledger tip and dropping the stored copies, \
-                         which are fetched and validated again"
-                    );
-                    db.remove_volatile_blocks_durable(&removed);
-                }
-                Err(e) => error!(
-                    error = %e,
-                    "Could not truncate the ChainDB selected chain to the ledger tip"
-                ),
+        let imm_point = self.chain_db.read().await.get_immutable_tip_point();
+        let imm_slot = imm_point
+            .as_ref()
+            .and_then(|p| p.slot())
+            .map(|s| s.0)
+            .unwrap_or(0);
+
+        if let Some(imm_point) = imm_point.as_ref().filter(|_| ledger_slot < imm_slot) {
+            warn!(
+                ledger_slot,
+                immutable_tip_slot = imm_slot,
+                gap_slots = imm_slot - ledger_slot,
+                "Ledger tip is BELOW the ImmutableDB tip after replay — catching the \
+                 ledger up over the final blocks"
+            );
+            self.handle_ledger_rollback(imm_point).await;
+            let reached = self
+                .ledger_state
+                .read()
+                .await
+                .tip
+                .point
+                .slot()
+                .map(|s| s.0)
+                .unwrap_or(0);
+            if reached < imm_slot {
+                self.halt_ledger(
+                    &format!(
+                        "The ledger tip (slot {reached}) is below the ImmutableDB tip (slot \
+                         {imm_slot}) and could not be caught up over the stored blocks \
+                         (crash-damaged index per #926, or an apply failure). Peers would \
+                         be parked beyond the forecast horizon."
+                    ),
+                    "Re-import via `dugite-node mithril-import` (#927).",
+                );
+                return;
             }
         }
+
+        let ledger_point = self.ledger_state.read().await.tip.point.clone();
+        let ledger_slot = ledger_point.slot().map(|s| s.0).unwrap_or(0);
+        let chain_slot = self
+            .chain_db
+            .read()
+            .await
+            .get_tip()
+            .point
+            .slot()
+            .map(|s| s.0)
+            .unwrap_or(0);
+        if chain_slot > ledger_slot {
+            let mut db = self.chain_db.write().await;
+            // `rollback_to_point` falls back by slot: only cut when the ledger's
+            // own block is on the selected chain, else it would cut to some other
+            // block.
+            let on_selected_chain = match ledger_point.hash() {
+                None => true, // Origin
+                Some(h) => {
+                    db.get_volatile_block_meta(h).is_some()
+                        || db.get_immutable_tip_point().and_then(|p| p.hash().copied()) == Some(*h)
+                }
+            };
+            if !on_selected_chain {
+                warn!(
+                    ledger_slot,
+                    chain_slot,
+                    "The ledger tip is not on the ChainDB selected chain: leaving the \
+                     selection untouched"
+                );
+            } else {
+                match db.rollback_to_point(&ledger_point) {
+                    Ok(removed) => {
+                        warn!(
+                            ledger_slot,
+                            chain_slot,
+                            blocks = removed.len(),
+                            "The ChainDB selected chain is ahead of the ledger after replay: \
+                             truncating it to the ledger tip and dropping the stored copies, \
+                             which are fetched and validated again"
+                        );
+                        db.remove_volatile_blocks_durable(&removed);
+                    }
+                    Err(e) => error!(
+                        error = %e,
+                        "Could not truncate the ChainDB selected chain to the ledger tip"
+                    ),
+                }
+            }
+        }
+        // The header fragment mirrors the selected chain, and the replay itself
+        // drops stored blocks (an undecodable or rejected copy) without touching
+        // it: a header left behind would be doubled when its block is fetched
+        // again, would count toward the k that gates the copy to the ImmutableDB,
+        // and would be read by the forge slot-battle path. A point the fragment
+        // does not hold leaves it unchanged.
+        self.chain_fragment.write().await.rollback_to(&ledger_point);
         self.publish_view_now().await;
     }
 
@@ -3349,7 +3425,8 @@ impl Node {
                 // the candidate's intersection with the selected chain). `Node::new`
                 // created the watch at the ledger tip and the post-replay publish
                 // below moves it with the ledger (#742's deadlock is closed by
-                // catching the ledger up to the ChainDB, #1251).
+                // `settle_chain_db_with_ledger`, which makes the ChainDB agree with
+                // the ledger, #1251).
                 self.update_sync_progress(slot.0, &ls.slot_config).await;
                 // Era-aware tip-age computation (see Node::slot_to_wallclock_ms).
                 let slot_time_ms = self.slot_to_wallclock_ms(slot.0, &ls.slot_config).await;
@@ -3569,43 +3646,19 @@ impl Node {
             return Ok(());
         }
 
-        // Issue #927 invariant: after replay the applied ledger tip must have
-        // reached the ImmutableDB tip. A persistent ledger<immutable state
-        // (crash-recovery index hole per #926, replay apply-failure) used to
-        // be invisible apart from per-peer ChainSync churn while the node made
-        // zero progress; the known-points ordering and #699-guard exemption
-        // now keep sync alive in this state, and this warning makes the seam
-        // itself visible to the operator.
-        {
-            let ledger_slot = {
-                let ls = self.ledger_state.read().await;
-                ls.tip.point.slot().map(|s| s.0).unwrap_or(0)
-            };
-            let imm = self.chain_db.read().await.get_immutable_tip_point();
-            let imm_slot = imm
-                .as_ref()
-                .and_then(|p| p.slot())
-                .map(|s| s.0)
-                .unwrap_or(0);
-            if ledger_slot < imm_slot {
-                warn!(
-                    ledger_slot,
-                    immutable_tip_slot = imm_slot,
-                    gap_slots = imm_slot - ledger_slot,
-                    "Ledger tip is BELOW the ImmutableDB tip after replay — the \
-                     immutable chain contains blocks the ledger could not apply \
-                     (crash-damaged index per #926, or a replay apply failure). \
-                     Sync will advance the ledger from ChainDB via the gap-bridge \
-                     where possible; if this gap persists, inspect the seam and \
-                     consider re-import via `dugite-node mithril-import` (#927)."
-                );
-            }
+        // The horizon must never run ahead of the ledger: make the ChainDB agree
+        // with it (see `settle_chain_db_with_ledger`). Before the opcert reseed
+        // below, so the counters describe the chain that is kept.
+        self.settle_chain_db_with_ledger().await;
+        if let Some(reason) = self.ledger_halted() {
+            return Err(anyhow::anyhow!(
+                "ledger halted after startup replay: {reason}"
+            ));
         }
-
-        // The horizon must never run ahead of the ledger: blocks the replay did not
-        // apply are dropped from the selection, not used as the anchor. Before the
-        // opcert reseed below, so the counters describe the chain that is kept.
-        self.truncate_chain_db_to_ledger_tip().await;
+        #[cfg(test)]
+        if self.stop_run_after_replay_for_test {
+            return Ok(());
+        }
 
         // Reseed the consensus validator's opcert counters from the post-replay
         // ledger state.
