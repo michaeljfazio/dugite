@@ -10740,6 +10740,65 @@ impl Node {
                     break;
                 }
             }
+            // Full Praos header crypto on the fork block, exactly as the peer
+            // fork replay does it (cardano-node `updateChainDepState` parity),
+            // before the ledger lock is taken: the forge replay applies blocks
+            // fetched from peers too, so an invalid VRF/KES/opcert/block
+            // number must not reach the ledger.
+            if let Err(reason) = self.validate_peer_header_full(&fork_block).await {
+                self.metrics
+                    .header_validation_failures_total
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if matches!(reason, dugite_consensus::ConsensusError::WrongEra(_)) {
+                    // Wrong era tag: the stored copy shares its hash with the
+                    // honest block, so drop it and do NOT blacklist the hash.
+                    warn!(
+                        slot = fork_slot.0,
+                        block = fork_block_no.0,
+                        "Forge fork replay: {reason} — abandoning fork, discarding the \
+                         stored copy (hash NOT blacklisted)"
+                    );
+                    self.discard_wrong_era_block(
+                        fork_block.header.header_hash,
+                        &rollback_point,
+                        WrongEraCulprit::StoredBytes(&cbor),
+                    )
+                    .await;
+                } else if matches!(reason, dugite_consensus::ConsensusError::FutureBlock { .. }) {
+                    // Transient: drop the fork for now, cache nothing.
+                    warn!(
+                        slot = fork_slot.0,
+                        block = fork_block_no.0,
+                        "Forge fork replay: future-slot block beyond clock skew — \
+                         dropping fork WITHOUT blacklisting (transient)"
+                    );
+                    {
+                        let mut db = self.chain_db.write().await;
+                        if let Err(e) = db.rollback_to_point(&rollback_point) {
+                            error!(
+                                error = %e,
+                                "future-block forge fork rollback: volatile rollback failed"
+                            );
+                        }
+                    }
+                    let _ = self.handle_ledger_rollback(&rollback_point).await;
+                } else {
+                    warn!(
+                        slot = fork_slot.0,
+                        block = fork_block_no.0,
+                        "Forge fork replay: Praos header validation FAILED: {reason} \
+                         — abandoning fork (block marked invalid)"
+                    );
+                    self.abandon_failed_fork(
+                        fork_block.header.header_hash,
+                        "forge fork replay: header validation failed",
+                        &rollback_point,
+                    )
+                    .await;
+                }
+                replay_failed = true;
+                break;
+            }
             // Fix B (forge path): collect delta so LedgerSeq
             // tracks forged-path fork replay blocks too.
             let forge_fork_delta = {

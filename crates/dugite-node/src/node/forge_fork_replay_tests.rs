@@ -160,3 +160,39 @@ async fn forge_replay_undoes_a_failed_apply_and_caches_a_bound_block() {
         "and the input it spent is back"
     );
 }
+
+/// A stored fork block whose header does not pass full Praos validation (the
+/// pool was not elected in its slot, so its VRF leader proof fails) is
+/// refused BEFORE the ledger sees it, as the peer fork replay refuses it. The
+/// body binds and the ledger alone would apply it, so only the header check
+/// stops it; its hash is the header's, so it is cached as invalid.
+#[tokio::test(flavor = "multi_thread")]
+async fn forge_replay_refuses_a_fork_block_with_an_invalid_header() {
+    let mut h = Harness::new_with(PV, 40, dugite_storage::StorageConfig::default()).await;
+    let a = h.bootstrap(Era::Conway, PV).await;
+    // The first slot after A where the pool is NOT the leader.
+    let mut found = None;
+    for slot in a.0 + 1..a.0 + 400 {
+        let cbor = h.forge_at(Era::Conway, PV, slot, 2, a.1).await;
+        let block = h.decode(&cbor).unwrap();
+        if h.node.validate_peer_header_full(&block).await.is_err() {
+            found = Some(cbor);
+            break;
+        }
+    }
+    let cbor = found.expect("a slot where the pool is not elected");
+    let hash = store_fork_block(&mut h, &cbor, a).await;
+
+    let replayed = h
+        .node
+        .replay_forge_fork_prefix(&[hash], point(a), BlockValidationMode::ValidateAll)
+        .await;
+
+    assert!(!replayed, "the replay stops at an invalid header");
+    assert_eq!(h.ledger_tip_point().await, point(a), "nothing was applied");
+    assert!(
+        h.is_marked_invalid(&hash).await,
+        "a permanent header failure marks the block invalid, as in the peer replay"
+    );
+    assert_eq!(h.chain_db_tip_point().await, point(a));
+}
