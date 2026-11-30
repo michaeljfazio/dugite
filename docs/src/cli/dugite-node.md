@@ -39,7 +39,7 @@ dugite-node run [OPTIONS]
 | `--compat-metrics` | `false` | Also emit `cardano_node_metrics_*` compatibility aliases alongside the native `dugite_*` metrics, for reuse of existing cardano-node Grafana dashboards |
 | `--liveness-threshold-secs` | `600` | Liveness threshold (seconds) for the `/live` HTTP endpoint; `0` disables it (always 200) |
 | `--consensus-mode` | | Consensus mode override: `praos` or `genesis` (Ouroboros Genesis with GSM). When omitted, read from the config file's `ConsensusMode` field (default `PraosMode`) |
-| `--validate-all-blocks` | `false` | Force full Phase-2 Plutus validation on all blocks, even during initial sync (normally only blocks at tip are fully validated) |
+| `--validate-all-blocks` | `false` | No effect; accepted so existing command lines keep working, and will be removed. Every fetched block, and every VolatileDB block the startup replay re-applies, is validated in full |
 | `--skip-eagerly-validated-header-crypto` | `false` | Skip apply-time header re-validation for headers that already passed eager per-peer validation. Off by default; see the flag's doc comment before enabling in production |
 | `--dijkstra-genesis` | | Path to the Dijkstra-era genesis JSON file, overriding the config file's `DijkstraGenesisFile` (parsed but not yet applied to runtime protocol parameters) |
 | `--shelley-kes-key` | | Path to the KES signing key (enables block production) |
@@ -56,7 +56,7 @@ dugite-node run [OPTIONS]
 | `--stdout-overflow` | `drop` | Channel-full policy for the non-blocking stdout writer: `drop` (keep going, count dropped lines) or `block` (lossless, but re-introduces blocking on the hot path) |
 | `--mempool-max-tx` | `16384` | Maximum number of transactions in the mempool |
 | `--mempool-max-bytes` | `536870912` | Maximum mempool size in bytes (default 512 MB) |
-| `--snapshot-max-retained` | `2` | Maximum number of ledger snapshots to retain on disk |
+| `--snapshot-max-retained` | `2` | Newest ledger snapshots always kept. Also kept: the snapshot a restart would start from (the newest one k blocks deep on the selected chain, or on the immutable chain) and every snapshot newer than it |
 | `--snapshot-bulk-min-blocks` | `50000` | Minimum blocks between bulk-sync snapshots |
 | `--snapshot-bulk-min-secs` | `360` | Minimum seconds between bulk-sync snapshots |
 | `--storage-profile` | `high-memory` | Storage profile: `ultra-memory` (32GB), `high-memory` (16GB), `low-memory` (8GB), or `minimal` (4GB) |

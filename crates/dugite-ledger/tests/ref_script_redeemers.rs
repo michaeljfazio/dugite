@@ -865,8 +865,6 @@ fn attack_is_refused_by_mempool_admission() {
 /// The same transaction in a block under `apply_block(ValidateAll)`: the block is
 /// refused, the script-locked UTxO remains and the attacker output does not exist.
 #[test]
-#[ignore = "block-level fatality of phase-1 failures is owned by #1131 / PR #1187; \
-            apply_block is warn-and-trust for every phase-1 class until it lands"]
 fn attack_block_is_refused_by_apply_block_and_the_utxo_survives() {
     for (row, provision) in ATTACKS {
         let b = build(row, Purpose::Spend, provision, false, true);
@@ -914,5 +912,53 @@ fn correct_reference_script_spend_applies_under_validate_all() {
             !ledger.utxo.utxo_set.contains(&b.spent),
             "{row:?} {provision:?}"
         );
+    }
+}
+
+/// The Voting and Proposing legs of `babbageMissingScripts` are block-fatal as
+/// well: a block carrying a transaction whose guardrail or script voter nothing
+/// provides is refused by `apply_block(ValidateAll)`, naming the missing script
+/// witness (Haskell's `MissingScriptWitnessesUTXOW` fails `LEDGER`, so `BBODY`
+/// fails the block), and the transaction's input is not consumed.
+#[test]
+fn unprovided_vote_and_propose_scripts_are_refused_by_apply_block() {
+    for row in [CONWAY9_V3, CONWAY10_V3] {
+        for purpose in [Purpose::Propose, Purpose::Vote] {
+            let mut b = build(row, purpose, Provision::RefInput, false, false);
+            unprovide(&mut b, 3);
+            let h = needed_hash(&b, purpose);
+            // The validator's whole verdict is the one missing witness.
+            assert_eq!(
+                format!("{:?}", run(&b).expect_err("unprovided")),
+                format!("{:?}", vec![missing_witness(h)]),
+                "{row:?} {purpose:?}"
+            );
+            let mut ledger = ledger_for(&b, row);
+            let err = ledger
+                .apply_block(
+                    &block_of(b.tx.clone(), row.era, row.pv),
+                    BlockValidationMode::ValidateAll,
+                )
+                .expect_err(&format!(
+                    "{row:?} {purpose:?}: apply_block(ValidateAll) must refuse the block"
+                ));
+            let err = format!("{err:?}");
+            assert!(
+                err.contains("Missing script witness") && err.contains(&h.to_hex()),
+                "{row:?} {purpose:?}: the refusal names the missing witness: {err}"
+            );
+            assert!(
+                ledger.utxo.utxo_set.contains(&b.spent),
+                "{row:?} {purpose:?}: the refused block consumes nothing"
+            );
+            let produced = TransactionInput {
+                transaction_id: b.tx.hash,
+                index: 0,
+            };
+            assert!(
+                !ledger.utxo.utxo_set.contains(&produced),
+                "{row:?} {purpose:?}: the refused transaction produces nothing"
+            );
+        }
     }
 }

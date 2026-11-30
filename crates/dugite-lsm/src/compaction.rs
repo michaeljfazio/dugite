@@ -5,7 +5,11 @@
 //!
 //! When level i reaches T runs, all runs at level i are merged into a single
 //! run and pushed to level i+1. If level i+1 is the last level, the merge
-//! includes the existing run at that level (full merge / levelling).
+//! includes the existing run at that level (full merge / levelling), but
+//! only once the incoming runs hold at least 1/T of its entries. A smaller
+//! merge moves the last run one level down and lands as a tiered run above
+//! it, so the tree grows a level instead of rewriting its base every T
+//! flushes. Level sizes then grow by about T per level.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -42,6 +46,9 @@ pub struct CompactParams<'a> {
     pub page_size: usize,
     pub bloom_bits_per_key: usize,
     pub cache: &'a mut BlockCache,
+    /// T: the runs a tiered level holds before it is merged down, and the
+    /// size ratio between adjacent levels.
+    pub size_ratio: usize,
 }
 
 /// Perform a compaction at the given level.
@@ -61,7 +68,9 @@ pub fn compact_level(params: &mut CompactParams<'_>, level_idx: usize) -> Result
         page_size,
         bloom_bits_per_key,
         cache,
+        size_ratio,
     } = params;
+    let params_size_ratio = (*size_ratio).max(1);
 
     // Ensure the target level exists
     let target_level = level_idx + 1;
@@ -76,7 +85,30 @@ pub fn compact_level(params: &mut CompactParams<'_>, level_idx: usize) -> Result
     let is_last_level = target_level == levels.len() - 1
         || (target_level + 1 < levels.len()
             && levels[target_level + 1..].iter().all(|l| l.is_empty()));
-    let include_target = is_last_level && !levels[target_level].is_empty();
+    let mut include_target = is_last_level && !levels[target_level].is_empty();
+    if include_target {
+        // Levelling into the last level rewrites its whole run. Do that only
+        // once the incoming data is at least 1/T of it; until then the base
+        // moves one level down and the merge lands as a tiered run above it.
+        // Without this the tree never grows past two levels, and the base is
+        // rewritten every T flushes: each store snapshot (a flush) then pins
+        // a base generation of its own.
+        let entries = |ids: &[u64]| -> usize {
+            ids.iter()
+                .filter_map(|id| runs.get(id))
+                .map(|r| r.entry_count)
+                .sum()
+        };
+        let incoming = entries(&levels[level_idx].run_ids);
+        let base = entries(&levels[target_level].run_ids);
+        if base > incoming.saturating_mul(params_size_ratio) {
+            levels.insert(target_level, Level::new(target_level));
+            for (i, level) in levels.iter_mut().enumerate() {
+                level.number = i;
+            }
+            include_target = false;
+        }
+    }
     let target_run_ids: Vec<u64> = if include_target {
         levels[target_level].run_ids.clone()
     } else {
@@ -205,6 +237,7 @@ mod tests {
             page_size: 4096,
             bloom_bits_per_key: 10,
             cache: &mut cache,
+            size_ratio: 4,
         };
 
         let (consumed, new_id) = compact_level(&mut params, 0).unwrap();

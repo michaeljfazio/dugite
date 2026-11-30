@@ -38,7 +38,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
-use super::epoch::{link_latest_snapshot, prune_old_snapshots_in_dir};
+use super::epoch::link_latest_snapshot;
 use crate::metrics::NodeMetrics;
 
 /// Default bounded channel capacity. Capacity 1 means at most one
@@ -63,10 +63,11 @@ pub struct SnapshotRequest {
     /// `.meta.json` sidecar so a backend-mismatched snapshot is rejected
     /// on load (mirrors Haskell's `SnapshotMetadata` backend tag).
     pub backend: dugite_ledger::SnapshotBackend,
-    /// ImmutableDB tip slot at enqueue time (#762). The prune floor guard
-    /// spares the newest snapshot at-or-below this slot so a restart always
-    /// retains a replayable recovery anchor. `0` disables the floor guard.
-    pub immutable_tip_slot: u64,
+    /// The slot of the start point a restart would use, decided from the
+    /// ChainDB at enqueue time: it and every newer snapshot are kept, older
+    /// ones pruned. `None` prunes nothing (see
+    /// `start_point::prune_snapshots`).
+    pub prune_floor: Option<u64>,
 }
 
 /// Construct the channel + spawn the worker task.
@@ -145,11 +146,8 @@ fn process_request(
     database_path: &std::path::Path,
     max_snapshots: usize,
 ) -> Result<(), String> {
-    let epoch_path = database_path.join(format!(
-        "ledger-snapshot-epoch{}-slot{}.bin",
-        req.epoch, req.slot
-    ));
-    let latest_path = database_path.join("ledger-snapshot.bin");
+    let epoch_path = super::start_point::ledger_snapshot_path(database_path, req.epoch, req.slot);
+    let latest_path = database_path.join(super::start_point::LATEST_SNAPSHOT);
 
     let total_bytes = dugite_ledger::LedgerState::write_snapshot_view_to_path(
         &req.view,
@@ -159,16 +157,13 @@ fn process_request(
     .map_err(|e| format!("write snapshot: {e}"))?;
 
     if let Err(e) = link_latest_snapshot(&epoch_path, &latest_path) {
-        // Non-fatal: the epoch-tagged snapshot is on disk and startup
-        // can fall back to it via `find_best_snapshot_for_rollback`.
+        // Non-fatal: startup reads the epoch-tagged files, not this link.
         warn!(error = %e, "failed to refresh latest.bin hardlink");
     }
 
-    // Prune retains `max_snapshots + 1` so the freshly-written one
-    // doesn't get nuked by its own prune pass. #762: also spare the newest
-    // snapshot at-or-below the ImmutableDB tip (restart-recovery anchor).
-    let floor = (req.immutable_tip_slot > 0).then_some(req.immutable_tip_slot);
-    prune_old_snapshots_in_dir(database_path, max_snapshots.saturating_add(1), floor);
+    // The freshly written snapshot is never below the floor: it is newer
+    // than the start point the floor names.
+    super::start_point::prune_snapshots(database_path, req.prune_floor, max_snapshots);
 
     info!(
         epoch = req.epoch,
@@ -242,7 +237,7 @@ mod tests {
             slot: 1234,
             utxo_count: 0,
             backend: dugite_ledger::SnapshotBackend::DugiteMem,
-            immutable_tip_slot: 0,
+            prune_floor: None,
         })
         .await
         .unwrap();
@@ -292,7 +287,7 @@ mod tests {
             slot: 0,
             utxo_count: 0,
             backend: dugite_ledger::SnapshotBackend::DugiteMem,
-            immutable_tip_slot: 0,
+            prune_floor: None,
         })
         .unwrap();
         assert!(
@@ -329,8 +324,10 @@ mod tests {
         );
     }
 
-    /// After processing N snapshots with `max_snapshots = 2`, only the
-    /// two newest epoch-tagged files survive on disk (plus `latest.bin`).
+    /// After processing N snapshots with `max_snapshots = 2` and the start
+    /// point at slot 2000, the pass after each write removes only what is
+    /// below the start point: the start point and everything newer survive,
+    /// even past `max_snapshots`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn prune_runs_after_each_write() {
         let dir = tempdir().unwrap();
@@ -345,7 +342,7 @@ mod tests {
                 slot: epoch * 1000,
                 utxo_count: 0,
                 backend: dugite_ledger::SnapshotBackend::DugiteMem,
-                immutable_tip_slot: 0,
+                prune_floor: Some(2000),
             })
             .await
             .unwrap();
@@ -370,12 +367,10 @@ mod tests {
             .collect();
         epoch_files.sort_unstable();
 
-        // `max_snapshots + 1 = 3` are retained so the final write is
-        // not pruned by its own pass.
         assert_eq!(
             epoch_files,
             vec![2, 3, 4],
-            "only the three most recent epoch-tagged snapshots should remain"
+            "the start point (epoch 2) and every newer snapshot remain"
         );
     }
 

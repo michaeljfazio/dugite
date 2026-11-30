@@ -394,8 +394,6 @@ pub async fn add_block_runner(
 ///
 /// Returns:
 /// - `Some(AddBlockResult::TriggeredFork{..})` — a candidate was adopted;
-/// - `Some(AddBlockResult::StoredAsFork)` — the preferred candidate was
-///   refused (contains a known-invalid block);
 /// - `None` — no preferred candidate (or the fork is currently unreachable);
 ///   the caller falls through to its non-switch path.
 async fn run_selection_pass(
@@ -437,6 +435,45 @@ async fn run_selection_pass(
             crate::loe_trim::LoeVerdict::Deferred => None,
         })
         .collect();
+
+    // Haskell `truncateRejectedBlocks` (ouroboros-consensus `82ecba32`,
+    // `Storage/ChainDB/Impl/ChainSel.hs`):
+    //   newCandidates = map (Diff.takeWhileOldest (not . isRejected) . fst) cands
+    //   ... [ (chain, reason) | chain <- newCandidates
+    //       , ShouldSwitch reason <- [preferAnchoredCandidate ... chain] ]
+    // A candidate is cut back to the prefix before its oldest known-invalid
+    // block, and that prefix competes like any other candidate (it is kept
+    // only if still preferred over the current chain). Never adopting a
+    // chain through an invalid block stops the loop of re-adopting and
+    // re-failing a fork a peer keeps extending. Selection goes on over the
+    // other candidates: returning early when the BEST candidate was
+    // poisoned answered `StoredAsFork` for a block that had just extended
+    // the selected chain (a sibling's descendant was the longer, poisoned
+    // tip), so the caller skipped its ledger apply and the ledger fell
+    // behind the ChainDB tip. Gated on a non-empty invalid cache, so this
+    // is a no-op during normal sync.
+    let fork_tips: Vec<(Hash32, BlockNo, SlotNo)> = match invalid_snapshot.as_ref() {
+        None => fork_tips,
+        Some(inv) => fork_tips
+            .into_iter()
+            .filter_map(|(h, bn, slot)| {
+                let prefix = db.valid_prefix_tip(&h, inv);
+                if prefix == Some(h) {
+                    return Some((h, bn, slot));
+                }
+                debug!(
+                    fork_hash = %h.to_hex(),
+                    fork_block_no = bn.0,
+                    truncated_to = ?prefix.map(|p| p.to_hex()),
+                    "chain_sel: candidate fork contains a known-invalid block — \
+                     truncated before it"
+                );
+                let p = prefix?;
+                db.get_volatile_block_meta(&p)
+                    .map(|(p_slot, p_bn)| (p, p_bn, p_slot))
+            })
+            .collect(),
+    };
 
     // Helper: pick the best fork using the Praos comparator.  Returns the
     // (hash, block_no, slot) of the preferred candidate, or None.
@@ -528,25 +565,6 @@ async fn run_selection_pass(
     };
 
     if let Some((fork_hash, fork_bn, fork_slot)) = best_fork {
-        // Haskell `truncateRejectedBlocks`: never adopt a candidate whose
-        // chain contains a known-invalid block (e.g. one that failed ledger
-        // application during a prior fork replay). Without this, a peer
-        // extending such a fork would make us re-adopt it, re-fail the
-        // replay, and roll back — an endless loop. Gated on a non-empty
-        // invalid cache, so this is a no-op during normal sync.
-        if invalid_snapshot
-            .as_ref()
-            .is_some_and(|inv| db.candidate_contains_invalid(&fork_hash, inv))
-        {
-            warn!(
-                fork_hash = %fork_hash.to_hex(),
-                fork_block_no = fork_bn.0,
-                "chain_sel: candidate fork contains a known-invalid block — \
-                 refusing to adopt (StoreButDontChange)"
-            );
-            return Some(AddBlockResult::StoredAsFork);
-        }
-
         info!(
             fork_hash = %fork_hash.to_hex(),
             fork_block_no = fork_bn.0,
@@ -1406,6 +1424,183 @@ mod tests {
         let tip = db.get_tip_info().expect("should have a tip");
         assert_eq!(tip.1, a3, "tip must remain a3 (poisoned fork rejected)");
         assert_eq!(tip.2 .0, 3, "tip block_no must remain 3");
+    }
+
+    /// A block that extends the selected chain is reported `AddedAsTip` even
+    /// when a LONGER fork tip exists whose chain contains a known-invalid
+    /// block. Reporting `StoredAsFork` made the node skip the ledger apply of
+    /// a block that was already the ChainDB tip.
+    #[tokio::test]
+    async fn test_extension_is_added_as_tip_beside_a_poisoned_longer_fork() {
+        let dir = tempfile::tempdir().unwrap();
+        let chain_db = make_chain_db(dir.path());
+        let (handle, runner) = ChainSelHandle::new(Arc::clone(&chain_db));
+        let _runner = tokio::spawn(runner);
+
+        let common = Hash32::from_bytes([0xC0; 32]);
+        let a2 = Hash32::from_bytes([0xA2; 32]);
+        let a3 = Hash32::from_bytes([0xA3; 32]);
+        let b2 = Hash32::from_bytes([0xB2; 32]);
+        let b3 = Hash32::from_bytes([0xB3; 32]);
+        let b4 = Hash32::from_bytes([0xB4; 32]);
+        for (h, slot, bn, prev) in [(common, 100u64, 1u64, Hash32::ZERO), (a2, 200, 2, common)] {
+            handle
+                .submit_block(h, SlotNo(slot), BlockNo(bn), prev, fake_cbor(&h))
+                .await
+                .unwrap();
+        }
+        // b2 is rejected; its descendants are stored on top of it.
+        handle
+            .invalid_cache
+            .write()
+            .await
+            .insert(b2, "test: forced invalid".to_string());
+        {
+            let mut db = chain_db.write().await;
+            for (h, slot, bn, prev) in [
+                (b2, 210u64, 2u64, common),
+                (b3, 310, 3, b2),
+                (b4, 410, 4, b3),
+            ] {
+                db.add_block(h, SlotNo(slot), BlockNo(bn), prev, fake_cbor(&h))
+                    .unwrap();
+            }
+        }
+
+        let r = handle
+            .submit_block(a3, SlotNo(300), BlockNo(3), a2, fake_cbor(&a3))
+            .await
+            .unwrap();
+        assert!(
+            matches!(r, AddBlockResult::AddedAsTip { tip_hash, .. } if tip_hash == a3),
+            "a3 extended the selected chain, got: {r:?}"
+        );
+        assert_eq!(chain_db.read().await.get_tip_info().unwrap().1, a3);
+    }
+
+    /// A poisoned best candidate does not hide a valid, preferred one: the
+    /// poisoned candidate is dropped and selection goes on over the rest.
+    #[tokio::test]
+    async fn test_valid_fork_is_adopted_behind_a_poisoned_longer_fork() {
+        let dir = tempfile::tempdir().unwrap();
+        let chain_db = make_chain_db(dir.path());
+        let (handle, runner) = ChainSelHandle::new(Arc::clone(&chain_db));
+        let _runner = tokio::spawn(runner);
+
+        let h = |b: u8| Hash32::from_bytes([b; 32]);
+        let (common, a2) = (h(0xC0), h(0xA2));
+        for (x, slot, bn, prev) in [(common, 100u64, 1u64, Hash32::ZERO), (a2, 200, 2, common)] {
+            handle
+                .submit_block(x, SlotNo(slot), BlockNo(bn), prev, fake_cbor(&x))
+                .await
+                .unwrap();
+        }
+        handle
+            .invalid_cache
+            .write()
+            .await
+            .insert(h(0xB2), "test: forced invalid".to_string());
+        {
+            let mut db = chain_db.write().await;
+            // Poisoned b-fork to block 5; valid c-fork to block 3.
+            let mut prev = common;
+            for (i, b) in [0xB2u8, 0xB3, 0xB4, 0xB5].into_iter().enumerate() {
+                db.add_block(
+                    h(b),
+                    SlotNo(210 + 100 * i as u64),
+                    BlockNo(2 + i as u64),
+                    prev,
+                    fake_cbor(&h(b)),
+                )
+                .unwrap();
+                prev = h(b);
+            }
+            db.add_block(
+                h(0xC2),
+                SlotNo(220),
+                BlockNo(2),
+                common,
+                fake_cbor(&h(0xC2)),
+            )
+            .unwrap();
+        }
+        let r = handle
+            .submit_block(
+                h(0xC3),
+                SlotNo(320),
+                BlockNo(3),
+                h(0xC2),
+                fake_cbor(&h(0xC3)),
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(r, AddBlockResult::TriggeredFork { .. }),
+            "the valid, longer c-fork is adopted, got: {r:?}"
+        );
+        assert_eq!(chain_db.read().await.get_tip_info().unwrap().1, h(0xC3));
+    }
+
+    /// Haskell `truncateRejectedBlocks` keeps the valid PREFIX of a poisoned
+    /// candidate when that prefix is still preferred: the fork is cut back to
+    /// the parent of its oldest invalid block and adopted up to there.
+    #[tokio::test]
+    async fn test_poisoned_fork_is_adopted_up_to_its_valid_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let chain_db = make_chain_db(dir.path());
+        let (handle, runner) = ChainSelHandle::new(Arc::clone(&chain_db));
+        let _runner = tokio::spawn(runner);
+
+        let h = |b: u8| Hash32::from_bytes([b; 32]);
+        let (common, a2) = (h(0xC0), h(0xA2));
+        for (x, slot, bn, prev) in [(common, 100u64, 1u64, Hash32::ZERO), (a2, 200, 2, common)] {
+            handle
+                .submit_block(x, SlotNo(slot), BlockNo(bn), prev, fake_cbor(&x))
+                .await
+                .unwrap();
+        }
+        // common -> b2 -> b3 -> b4 (invalid) -> b5
+        handle
+            .invalid_cache
+            .write()
+            .await
+            .insert(h(0xB4), "test: forced invalid".to_string());
+        {
+            let mut db = chain_db.write().await;
+            let mut prev = common;
+            for (i, b) in [0xB2u8, 0xB3, 0xB4].into_iter().enumerate() {
+                db.add_block(
+                    h(b),
+                    SlotNo(210 + 100 * i as u64),
+                    BlockNo(2 + i as u64),
+                    prev,
+                    fake_cbor(&h(b)),
+                )
+                .unwrap();
+                prev = h(b);
+            }
+        }
+        let r = handle
+            .submit_block(
+                h(0xB5),
+                SlotNo(510),
+                BlockNo(5),
+                h(0xB4),
+                fake_cbor(&h(0xB5)),
+            )
+            .await
+            .unwrap();
+        match r {
+            AddBlockResult::TriggeredFork { apply, .. } => {
+                assert_eq!(
+                    apply,
+                    vec![h(0xB2), h(0xB3)],
+                    "adopted up to b3, not through b4"
+                );
+            }
+            other => panic!("the valid prefix b2 -> b3 is longer than a2, got: {other:?}"),
+        }
+        assert_eq!(chain_db.read().await.get_tip_info().unwrap().1, h(0xB3));
     }
 
     /// Verify that equal-length chains do NOT trigger a fork switch.

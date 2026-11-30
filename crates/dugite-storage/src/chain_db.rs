@@ -1188,6 +1188,15 @@ impl ChainDB {
         self.volatile.candidate_contains_invalid(tip_hash, invalid)
     }
 
+    /// See [`VolatileDB::valid_prefix_tip`].
+    pub fn valid_prefix_tip(
+        &self,
+        tip_hash: &BlockHeaderHash,
+        invalid: &std::collections::HashSet<BlockHeaderHash>,
+    ) -> Option<BlockHeaderHash> {
+        self.volatile.valid_prefix_tip(tip_hash, invalid)
+    }
+
     /// GC orphaned fork blocks from volatile. Returns count removed.
     pub fn gc_volatile(&mut self) -> usize {
         self.volatile.gc_orphaned_blocks()

@@ -1707,6 +1707,14 @@ impl NodeMetrics {
                 &self.block_apply_failures,
             ),
             (
+                "dugite_phase1_divergences_counted_total",
+                "Phase-1 failures of fetched-block transactions counted, rather than \
+                 refusing the block, because DUGITE_PHASE1_COUNT_AND_CONTINUE=1 is set. A \
+                 counted block may still be refused for another reason. Always 0 by \
+                 default, where such a block is refused.",
+                &dugite_ledger::state::PHASE1_DIVERGENCES_COUNTED,
+            ),
+            (
                 "dugite_fetched_blocks_not_connecting_total",
                 "Fetched blocks stored but skipped at apply because they did not \
                  connect to the ledger tip (#768). A sustained rise while the applied \

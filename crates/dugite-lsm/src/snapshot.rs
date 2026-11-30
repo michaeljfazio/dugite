@@ -79,7 +79,18 @@ impl SnapshotMetadata {
     }
 }
 
+/// The suffix of the directory a snapshot is built in before it is renamed
+/// into place. [`list_snapshots`] never returns such a directory.
+pub const STAGING_SUFFIX: &str = ".staging";
+
 /// Save a snapshot by hard-linking run files and writing metadata.
+///
+/// The snapshot is built in `<name>.staging` and then renamed to `<name>`
+/// (replacing any snapshot of that name), so `<name>` is always either the
+/// previous snapshot, missing, or the complete new one: a process crash
+/// part-way never leaves a `<name>` whose metadata names files it lacks.
+/// The rename is ordered by a directory sync; the snapshot's files are not
+/// fsynced, so a power loss is not covered.
 pub fn save_snapshot(
     active_dir: &Path,
     snapshots_dir: &Path,
@@ -87,7 +98,11 @@ pub fn save_snapshot(
     label: &str,
     metadata: &SnapshotMetadata,
 ) -> Result<()> {
-    let snap_dir = snapshots_dir.join(name);
+    let staging = format!("{name}{STAGING_SUFFIX}");
+    let snap_dir = snapshots_dir.join(&staging);
+    if snap_dir.exists() {
+        fs::remove_dir_all(&snap_dir)?;
+    }
     fs::create_dir_all(&snap_dir)?;
 
     // Hard-link all run files
@@ -95,15 +110,31 @@ pub fn save_snapshot(
         hard_link_run(active_dir, &snap_dir, run_id)?;
     }
 
-    // Write metadata
+    // Write the label as a convenience file
+    fs::write(snap_dir.join("label.txt"), label)?;
+
+    // Write metadata last: a staging directory without it is never renamed.
     let meta_path = snap_dir.join("metadata.bin");
     let meta_bytes = metadata.to_bytes()?;
     fs::write(meta_path, meta_bytes)?;
 
-    // Write the label as a convenience file
-    fs::write(snap_dir.join("label.txt"), label)?;
+    rename_snapshot(snapshots_dir, &staging, name)
+}
 
-    Ok(())
+/// The names of the complete snapshots in `snapshots_dir`, sorted. A
+/// directory still being built (see [`save_snapshot`]) is not one.
+pub fn list_snapshots(snapshots_dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(snapshots_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| e.file_name().to_str().map(str::to_string))
+        .filter(|n| !n.ends_with(STAGING_SUFFIX))
+        .filter(|n| snapshots_dir.join(n).join("metadata.bin").exists())
+        .collect();
+    names.sort();
+    names
 }
 
 /// Load snapshot metadata.
@@ -123,6 +154,27 @@ pub fn delete_snapshot(snapshots_dir: &Path, name: &str) -> Result<()> {
     let snap_dir = snapshots_dir.join(name);
     if snap_dir.exists() {
         fs::remove_dir_all(&snap_dir)?;
+    }
+    Ok(())
+}
+
+/// Rename snapshot `from` to `to`, replacing any snapshot already named `to`.
+///
+/// A snapshot is a directory of hard links plus its metadata, so a rename of
+/// the directory moves it whole. A process crash between the delete and the
+/// rename leaves `to` missing and `from` intact; neither is ever half-written
+/// by this call. The directory is synced after the rename, but the snapshot's
+/// own files are not: this orders the rename, it does not make the snapshot
+/// survive a power loss.
+pub fn rename_snapshot(snapshots_dir: &Path, from: &str, to: &str) -> Result<()> {
+    let src = snapshots_dir.join(from);
+    if !src.exists() {
+        return Err(Error::SnapshotNotFound(from.to_string()));
+    }
+    delete_snapshot(snapshots_dir, to)?;
+    fs::rename(&src, snapshots_dir.join(to))?;
+    if let Ok(dir) = fs::File::open(snapshots_dir) {
+        let _ = dir.sync_all();
     }
     Ok(())
 }
@@ -151,6 +203,70 @@ pub fn open_snapshot(
     }
 
     Ok(metadata)
+}
+
+/// Make `dst_dir` hold exactly the snapshot's files for each of its runs,
+/// for an in-place restore.
+///
+/// A file is replaced only when it is not already the snapshot's (same
+/// inode on unix), and then through a temporary name and a rename, so the
+/// path always names a complete file: a manifest that still names it stays
+/// openable if the process dies here. A missing snapshot file is an error.
+pub fn link_snapshot_runs_replacing(
+    snapshots_dir: &Path,
+    dst_dir: &Path,
+    name: &str,
+) -> Result<SnapshotMetadata> {
+    let snap_dir = snapshots_dir.join(name);
+    let metadata = load_snapshot_metadata(snapshots_dir, name)?;
+    fs::create_dir_all(dst_dir)?;
+    for &(_, run_id) in &metadata.runs {
+        for (src, dst) in [
+            (
+                run_data_path(&snap_dir, run_id),
+                run_data_path(dst_dir, run_id),
+            ),
+            (
+                run_bloom_path(&snap_dir, run_id),
+                run_bloom_path(dst_dir, run_id),
+            ),
+            (
+                run_index_path(&snap_dir, run_id),
+                run_index_path(dst_dir, run_id),
+            ),
+        ] {
+            if !src.exists() {
+                return Err(Error::Manifest(format!(
+                    "snapshot {name} is missing {}",
+                    src.display()
+                )));
+            }
+            if same_file(&src, &dst) {
+                continue;
+            }
+            let tmp = dst.with_extension("restore-tmp");
+            let _ = fs::remove_file(&tmp);
+            if fs::hard_link(&src, &tmp).is_err() {
+                fs::copy(&src, &tmp)?;
+            }
+            fs::rename(&tmp, &dst)?;
+        }
+    }
+    Ok(metadata)
+}
+
+#[cfg(unix)]
+fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn same_file(_a: &Path, _b: &Path) -> bool {
+    false
 }
 
 /// Hard-link the three files of a run from src_dir to dst_dir.
@@ -233,6 +349,23 @@ mod tests {
         // Verify hard-linked files exist
         let snap_data = snaps_dir.join("snap1").join("run-000001.data");
         assert!(snap_data.exists());
+    }
+
+    /// A crash during a save leaves `<name>.staging` (complete or not) or a
+    /// directory without `metadata.bin`. Neither is listed, so nothing reads
+    /// a snapshot that was never finished.
+    #[test]
+    fn test_list_snapshots_skips_staging_and_incomplete_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let snaps_dir = dir.path().join("snapshots");
+        for name in ["done", "partial", "done2.staging"] {
+            fs::create_dir_all(snaps_dir.join(name)).unwrap();
+        }
+        // A staging directory that got as far as its metadata.
+        fs::write(snaps_dir.join("done2.staging").join("metadata.bin"), b"m").unwrap();
+        fs::write(snaps_dir.join("done").join("metadata.bin"), b"m").unwrap();
+        // "partial" has no metadata.bin.
+        assert_eq!(list_snapshots(&snaps_dir), vec!["done".to_string()]);
     }
 
     #[test]

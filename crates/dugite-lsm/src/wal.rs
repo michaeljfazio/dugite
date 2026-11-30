@@ -257,13 +257,17 @@ impl WalWriter {
         Ok(())
     }
 
-    /// Delete all WAL segments (called after successful memtable flush).
+    /// Delete all WAL segments (called after successful memtable flush, and
+    /// when the tree is restored from a snapshot).
+    ///
+    /// The segments are deleted even while the WAL is disabled. Every op in
+    /// them is already in the memtable (replayed at open or applied since),
+    /// so once the memtable is on disk, or discarded for a snapshot, they are
+    /// obsolete. Leaving them would replay them on top of newer runs at the
+    /// next open.
     pub fn clear(&mut self) -> Result<()> {
-        if !self.enabled {
-            return Ok(());
-        }
         // Close current writer
-        self.writer = None;
+        let had_writer = self.writer.take().is_some();
 
         // Delete all segment files
         if let Ok(entries) = fs::read_dir(&self.wal_dir) {
@@ -276,10 +280,13 @@ impl WalWriter {
             }
         }
 
-        // Start a fresh segment
-        self.segment_num += 1;
-        self.segment_bytes = 0;
-        self.writer = Some(open_segment(&self.wal_dir, self.segment_num)?);
+        // Start a fresh segment, unless the WAL never had a writer.
+        if self.enabled || had_writer {
+            fs::create_dir_all(&self.wal_dir)?;
+            self.segment_num += 1;
+            self.segment_bytes = 0;
+            self.writer = Some(open_segment(&self.wal_dir, self.segment_num)?);
+        }
         Ok(())
     }
 

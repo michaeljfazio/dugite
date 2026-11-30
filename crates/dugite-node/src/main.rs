@@ -270,7 +270,9 @@ struct RunArgs {
     #[arg(long, default_value = "536870912")]
     mempool_max_bytes: usize,
 
-    /// Maximum number of ledger snapshots to retain on disk
+    /// Newest ledger snapshots always kept. Also kept: the snapshot a restart
+    /// would start from (k blocks deep on the selected chain, or on the
+    /// immutable chain) and every snapshot newer than it
     #[arg(long, default_value = "2")]
     snapshot_max_retained: usize,
 
@@ -314,9 +316,10 @@ struct RunArgs {
     #[arg(long, value_parser = ["praos", "genesis"])]
     consensus_mode: Option<String>,
 
-    /// Force full Phase-2 Plutus validation on all blocks, even during initial sync.
-    /// Normally only blocks at tip are fully validated; this enables paranoid/auditing mode.
-    #[arg(long)]
+    /// Accepted so existing command lines keep working; it has no effect.
+    /// Every fetched block is validated in full (`ValidateAll`), and so is
+    /// every VolatileDB block the startup replay re-applies.
+    #[arg(long, hide = true)]
     validate_all_blocks: bool,
 
     /// Issue #655 P2.b — skip apply-time `validate_header_full` for
@@ -2738,6 +2741,13 @@ async fn run_node(args: RunArgs, log_handle: Option<logging::LogHandle>) -> Resu
         "ConsensusMode resolved",
     );
 
+    if args.validate_all_blocks {
+        tracing::warn!(
+            "--validate-all-blocks has no effect and will be removed: every fetched \
+             block is already validated in full"
+        );
+    }
+
     // Initialize the node
     let mut node = node::Node::new(node::NodeArgs {
         config: node_config,
@@ -2765,7 +2775,6 @@ async fn run_node(args: RunArgs, log_handle: Option<logging::LogHandle>) -> Resu
         snapshot_bulk_min_secs: args.snapshot_bulk_min_secs,
         storage_config,
         consensus_mode,
-        validate_all_blocks: args.validate_all_blocks,
         skip_eagerly_validated_header_crypto: args.skip_eagerly_validated_header_crypto,
         log_handle,
     })?;

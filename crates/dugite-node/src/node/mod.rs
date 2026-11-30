@@ -29,6 +29,7 @@ pub(crate) mod peer_connection;
 pub(crate) mod query;
 pub(crate) mod serve;
 pub(crate) mod snapshot_worker;
+pub(crate) mod start_point;
 pub(crate) mod sync;
 pub mod tip_broadcast;
 
@@ -58,18 +59,6 @@ use dugite_network::{Governor, GovernorConfig, PeerTargets, RollbackAnnouncement
 
 use crate::node::n2c_query::QueryHandler;
 
-/// How a ledger snapshot and the LSM UTxO store beside it can be used at start-up
-/// (see `Node::snapshot_and_utxo_store_are_usable`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StorePairing {
-    /// Load the snapshot on top of the store.
-    Usable,
-    /// The store cannot be used, but the snapshot carries its own UTxOs: wipe
-    /// the store and load the snapshot.
-    WipeStoreKeepSnapshot,
-    /// Neither can be used: wipe the store and replay from genesis.
-    Unusable,
-}
 use crate::node::networking::{DiffusionMode, NodePeerManager, PeerManagerConfig};
 use dugite_primitives::block::Point;
 use dugite_primitives::protocol_params::ProtocolParameters;
@@ -125,6 +114,40 @@ const APPLY_STALL_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 /// NEVER ahead of the ChainDB tip; this state only arises from an
 /// ahead-of-storage snapshot.
 const APPLY_STALL_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// The start-up rule for the Phase-1 survey switch
+/// (`DUGITE_PHASE1_COUNT_AND_CONTINUE`, see
+/// `dugite_ledger::state::phase1_count_and_continue_enabled`).
+///
+/// * With block-producer credentials, the switch is refused: a surveying node
+///   accepts blocks cardano-node rejects, and must not forge on top of them.
+/// * A database the switch has marked (`PHASE1_SURVEY_TAINT_FILE`) is refused
+///   without the switch: its ledger, snapshots included, may hold the effects
+///   of rejected blocks. It must be discarded and resynced.
+fn phase1_survey_start_check(
+    survey: bool,
+    block_producer: bool,
+    tainted: bool,
+) -> std::result::Result<(), String> {
+    if survey && block_producer {
+        return Err(
+            "DUGITE_PHASE1_COUNT_AND_CONTINUE=1 cannot be used with block-producer \
+                    credentials: a node surveying for Phase-1 failures applies blocks \
+                    cardano-node refuses. Unset it, or start without the KES/VRF/opcert \
+                    flags"
+                .to_string(),
+        );
+    }
+    if tainted && !survey {
+        return Err(
+            "this database was synced with DUGITE_PHASE1_COUNT_AND_CONTINUE=1 and \
+                    applied blocks that fail Phase-1 validation, so its ledger may diverge \
+                    from the chain. Delete the database directory and resync"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
 
 /// #768 apply-stall predicate (pure, unit-tested). The node is stranded iff:
 /// (1) the ledger tip is STRICTLY ahead of the ChainDB tip — only possible from
@@ -554,6 +577,155 @@ fn import_inline_datum(inline_cbor: &[u8]) -> dugite_primitives::transaction::Ou
     }
 }
 
+/// Undo a block apply that returned `Err`, before the ledger lock is released.
+///
+/// The ledger's undo journal has already reverted the UTxO set; this restores
+/// every other sub-state from the LedgerSeq, whose tip is the pre-block state
+/// (`LedgerState::restore_after_failed_apply`). Holding the ledger write lock
+/// across the failed apply and this call means no reader, snapshot or other
+/// apply ever sees the partially-applied state.
+///
+/// If the seq cannot reconstruct the pre-block state the in-memory ledger is
+/// no longer a state of any chain. The process exits WITHOUT the graceful
+/// shutdown, whose final snapshot would persist that state; the next start
+/// recovers from the last good snapshot. Continuing would diverge.
+pub(crate) fn undo_failed_block_apply(
+    ls: &mut LedgerState,
+    seq: &dugite_ledger::ledger_seq::LedgerSeq,
+    slot: dugite_primitives::time::SlotNo,
+    hash: &dugite_primitives::hash::Hash32,
+) {
+    if !ls.restore_after_failed_apply(seq) {
+        error!(
+            slot = slot.0,
+            hash = %hash.to_hex(),
+            ledger_tip = ?ls.tip.point,
+            seq_tip = ?seq.tip_point(),
+            seq_incoherent = seq.is_incoherent(),
+            "A rejected block left a partially-applied ledger that the LedgerSeq \
+             cannot restore. Exiting without saving a snapshot; the next start \
+             recovers from the last saved one."
+        );
+        std::process::exit(1);
+    }
+}
+
+/// Whether a block's body is proven to be the body its header commits to:
+/// a Shelley-based block whose raw bytes pass the header's body-hash check.
+///
+/// Only then is a ledger failure a property of the block the header hash
+/// names, and only then may the hash enter the invalid-block cache. A Byron
+/// body (dugite does not check the Byron body proof) or a block without its
+/// raw bytes is never proven bound.
+pub(crate) fn body_bound_to_header(block: &dugite_primitives::block::Block) -> bool {
+    block
+        .raw_cbor
+        .as_deref()
+        .is_some_and(|raw| stored_body_bound_to_header(block, raw))
+}
+
+/// As [`body_bound_to_header`], for `block` decoded from the stored bytes
+/// `cbor`. Byron bodies have no body hash, so they are never bound.
+pub(crate) fn stored_body_bound_to_header(
+    block: &dugite_primitives::block::Block,
+    cbor: &[u8],
+) -> bool {
+    block.era.is_shelley_based()
+        && dugite_consensus::praos::validate_block_body_hash(&block.header, cbor).is_ok()
+}
+
+/// Put a just-attached on-disk UTxO store back at the loaded ledger
+/// snapshot's tip, and record whether it provably sits there
+/// (`UtxoSet::store_is_paired`).
+///
+/// After a crash the store is ahead of the ledger snapshot: its WAL replays
+/// on open and memtable flushes land between snapshots, so it already holds
+/// every block applied up to the crash. `ApplyOnly` tolerates that; a
+/// validating replay rejects the first honest block that spends an input, and
+/// the stake distribution rebuilt from the store is wrong. Haskell's LedgerDB
+/// never reads live tables at startup either: it restores them from the
+/// snapshot that pairs with the ledger state.
+///
+/// A ledger at Origin needs nothing: the store was wiped above and is seeded
+/// from genesis. When the pair cannot be proven (a "ledger" LSM snapshot from
+/// before snapshots carried their tip, or one whose ledger snapshot was never
+/// written), the store is left alone and marked unpaired; the startup
+/// replay then re-applies the VolatileDB with `ApplyOnly`, which converges an
+/// ahead store, as it did before startup validation existed. That is only
+/// done for a store with no labelled snapshot at all (written before labels
+/// existed); a labelled store that pairs with no ledger snapshot, or a failed
+/// restore, is an error: the store's contents cannot be placed on the chain.
+fn restore_utxo_store_at_open(ledger: &mut LedgerState) -> Result<()> {
+    if ledger.tip.point == Point::Origin {
+        return Ok(());
+    }
+    match ledger.restore_utxo_store_to_ledger_snapshot() {
+        Ok(dugite_ledger::state::UtxoStoreRestore::Restored) => {
+            info!(
+                utxos = ledger.utxo.utxo_set.len(),
+                "UTxO store restored to the ledger snapshot's tip"
+            );
+        }
+        Ok(dugite_ledger::state::UtxoStoreRestore::NoStore) => {}
+        Ok(dugite_ledger::state::UtxoStoreRestore::Unpaired { label })
+            if ledger
+                .utxo
+                .utxo_set
+                .store()
+                .is_some_and(|store| store.has_labelled_snapshot()) =>
+        {
+            // The store has snapshots saved with ledger snapshots, and none of
+            // them is at this ledger's tip or at any other ledger snapshot's.
+            // Its contents cannot be placed on the chain: replaying over them
+            // could rest on a fork's UTxO set.
+            return Err(anyhow::anyhow!(
+                "the UTxO store's snapshots ({}) do not pair with any ledger snapshot \
+                 (loaded tip {}). Delete the database and re-import via \
+                 `dugite-node mithril-import`, or delete every `ledger-snapshot*` file \
+                 and then `utxo-store` to replay from genesis.",
+                label.as_deref().unwrap_or("none"),
+                dugite_ledger::state::utxo_snapshot_label(&ledger.tip.point)
+            ));
+        }
+        Ok(dugite_ledger::state::UtxoStoreRestore::Unpaired { .. })
+            if ledger
+                .utxo
+                .utxo_set
+                .store()
+                .is_some_and(|store| !store.holds_entries()) =>
+        {
+            // An LSM-mode ledger snapshot holds no UTxOs: they are in the
+            // store. An empty store under one is a store that was deleted or
+            // never written, not one written before labels: replaying the
+            // VolatileDB over it would leave every older output missing, and
+            // the first honest spend of one would be judged invalid.
+            return Err(anyhow::anyhow!(
+                "the UTxO store is empty, but the ledger snapshot (tip {}) keeps its \
+                 UTxOs in the store. Delete every `ledger-snapshot*` file and then \
+                 `utxo-store` to replay from genesis, or delete the database and re-import \
+                 via `dugite-node mithril-import`.",
+                dugite_ledger::state::utxo_snapshot_label(&ledger.tip.point)
+            ));
+        }
+        Ok(dugite_ledger::state::UtxoStoreRestore::Unpaired { label }) => {
+            warn!(
+                utxo_snapshot = label.as_deref().unwrap_or("none"),
+                ledger_tip = %dugite_ledger::state::utxo_snapshot_label(&ledger.tip.point),
+                "UTxO store snapshot does not pair with the ledger snapshot; the startup \
+                 replay will re-apply VolatileDB blocks without validation"
+            );
+        }
+        Err(e) => {
+            return Err(anyhow::anyhow!(
+                "UTxO store restore failed: {e}. The store's state is unknown; restart to \
+                 retry the restore, or delete the database and re-import via \
+                 `dugite-node mithril-import`."
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Flatten a `LedgerState` into the primitive [`GovernanceSnapshot`] consumed
 /// by [`crate::metrics::NodeMetrics::set_governance_snapshot`].
 ///
@@ -661,8 +833,6 @@ pub struct NodeArgs {
     pub storage_config: dugite_storage::StorageConfig,
     /// Consensus mode: "praos" (default) or "genesis" (enables genesis bootstrap)
     pub consensus_mode: String,
-    /// Force ValidateAll mode on every block (paranoid/auditing mode)
-    pub validate_all_blocks: bool,
     /// Issue #655 P2.b — skip apply-time `validate_header_full` for
     /// headers that already passed eager per-peer validation against
     /// the same ledger view's epoch. Default OFF until Phase 1 has
@@ -686,6 +856,8 @@ pub(crate) enum WrongEraCulprit<'a> {
     Peer(SocketAddr),
     /// It was stored earlier: look the server of these exact bytes up.
     StoredBytes(&'a [u8]),
+    /// The caller reports the peer itself.
+    Reported,
 }
 
 /// Which peer served the exact bytes stored under a block hash, so a block that
@@ -805,6 +977,12 @@ pub struct Node {
     /// are per-peer chainsync tasks parking on forecast-horizon exhaustion.
     /// Payload is `tip.point.slot()` flattened to `u64` (origin → 0).
     pub(crate) ledger_tip_slot_tx: tokio::sync::watch::Sender<u64>,
+    /// Tests only: this node's volatile retention window, in place of
+    /// `DUGITE_VOLATILE_RETAIN`. The variable is process-wide, and `cargo test`
+    /// runs a crate's tests as threads of one process, so a test that sets it
+    /// races every other test that does.
+    #[cfg(test)]
+    pub(crate) volatile_retain_override: Option<u64>,
     /// Eagerly-validated header hashes (issue #655 P2.b): block hash →
     /// epoch at which eager validation succeeded. Populated by the
     /// chainsync receive task on a successful pass through
@@ -883,6 +1061,10 @@ pub struct Node {
     /// peer that served a provably bad block (the run loop demotes it).
     /// `None` until `run()` creates the channel.
     peer_failure_tx: Option<mpsc::Sender<(SocketAddr, PeerFailureKind)>>,
+    /// Set, with the reason, when the ledger can no longer follow the selected
+    /// chain in this process (see [`Node::halt_ledger`]). The run loop shuts
+    /// down on it and `run` returns the reason as an error.
+    ledger_halt: watch::Sender<Option<String>>,
     /// Which peer served each block this node stored recently (bounded), so a
     /// block rejected LATER (fork replay) can still be traced to its server.
     stored_block_peers: parking_lot::Mutex<StoredBlockPeers>,
@@ -953,8 +1135,6 @@ pub struct Node {
     pub(crate) snapshot_policy: epoch::SnapshotPolicy,
     /// Consensus mode: "praos" (default) or "genesis"
     pub(crate) consensus_mode: String,
-    /// Force full Phase-2 Plutus validation on all blocks
-    pub(crate) validate_all_blocks: bool,
     /// Issue #655 P2.b — see `NodeConfig::skip_eagerly_validated_header_crypto`.
     pub(crate) skip_eagerly_validated_header_crypto: bool,
     /// Watch receiver for current disk space level, updated by disk monitor
@@ -1205,44 +1385,6 @@ impl Node {
     /// loading an empty or structurally-incompatible UTxO set. A missing
     /// sidecar (pre-meta snapshots, e.g. an existing `db-mainnet`) is handled
     /// by backend inference and loads normally.
-    /// Whether an on-disk ledger snapshot can serve as the startup LedgerSeq anchor.
-    ///
-    /// dugite writes `ledger-snapshot.bin` from the LIVE ledger tip, whereas
-    /// cardano-node snapshots the LedgerDB *anchor* and re-pushes the volatile chain
-    /// on init. The two coincide whenever the snapshot sits at or below the immutable
-    /// tip, and diverge exactly when it describes a still-volatile block.
-    ///
-    /// With an EMPTY ImmutableDB every block is volatile, so any non-genesis snapshot
-    /// is a tip snapshot. Anchoring there strands the node: `find_rollback_n` can
-    /// reach nothing below the anchor, so a chain that diverges at genesis is
-    /// unreachable however long the peer's chain is. Genesis is the only anchor that
-    /// is correct in that regime, and it is what upstream would have (#1057).
-    ///
-    /// Kept as a free-standing predicate so both bounds are unit-testable without a
-    /// ChainDB, a snapshot file, or a running node.
-    fn snapshot_is_a_valid_anchor(immutable_db_is_empty: bool, snapshot_slot: Option<u64>) -> bool {
-        if !immutable_db_is_empty {
-            // Anything flushed: dugite's existing behaviour is untouched.
-            return true;
-        }
-        match snapshot_slot {
-            // FAIL CLOSED on an unreadable slot. This took `u64` with
-            // `peek_snapshot_slot(..).unwrap_or(0)` at the call site, so a snapshot whose
-            // slot could not be read was treated as slot 0 — i.e. as a valid GENESIS
-            // anchor — which is the one answer that skips the replay this guard exists to
-            // force. Rejecting costs a replay bounded by k; accepting risks coming up
-            // unable to roll back at all.
-            None => false,
-            // NOT `slot == 0`. A snapshot taken AFTER applying a real block in slot 0 also
-            // reports slot 0, and accepting it as "the genesis anchor" is the very wedge
-            // this guard prevents, in miniature: the anchor would sit one block above
-            // Origin with an empty window. Only a snapshot that has applied NOTHING is the
-            // genesis anchor, and on this path a fresh ledger has no snapshot file at all —
-            // so with an empty ImmutableDB there is no slot value that qualifies.
-            Some(_) => false,
-        }
-    }
-
     fn load_snapshot_with_backend_guard(
         snapshot_path: &std::path::Path,
         database_path: &std::path::Path,
@@ -1354,9 +1496,8 @@ impl Node {
         // decision further down needs it and cannot `blocking_read()` a tokio lock
         // from inside the runtime.
         //
-        // "Nothing has been flushed to the ImmutableDB" is the regime in which the
-        // WHOLE chain is still within k of genesis, so genesis is the only correct
-        // LedgerSeq anchor. See `snapshot_is_a_valid_anchor`.
+        // With nothing flushed to the ImmutableDB, only a k-deep snapshot is a
+        // start point (#1057); see the start-point choice below.
         let immutable_db_is_empty = opened_chain_db.get_immutable_tip_point().is_none();
 
         let chain_db = Arc::new(RwLock::new(opened_chain_db));
@@ -1581,7 +1722,7 @@ impl Node {
         // decode them into a native LedgerState and save it as the regular
         // `ledger-snapshot.bin`. This replaces the chain-from-genesis replay
         // (~10 hours for preview) with a ~15-minute gap replay.
-        let snapshot_path = args.database_path.join("ledger-snapshot.bin");
+        let snapshot_path = args.database_path.join(start_point::LATEST_SNAPSHOT);
         let haskell_ledger_dir = args.database_path.join("haskell-ledger");
         if haskell_ledger_dir.exists() {
             info!("Found Haskell ledger state from Mithril ancillary import");
@@ -1632,391 +1773,252 @@ impl Node {
             }
         }
 
-        // Try to load existing ledger snapshot (with the backend-mismatch
-        // guard — a snapshot tagged for a different UTxO backend is rejected
-        // here and the node rebuilds from chain).
-        // #989: a ledger snapshot is only usable if its UTxO store still exists
-        // and is complete. Checked HERE, before the snapshot is loaded and before
-        // the genesis setup below runs, because a rebuild after that point skips
-        // the setup (see `utxo_store_is_usable`). `wipe_utxo_store_before_replay`
-        // is honoured in the LSM block further down.
+        // ── The ledger snapshot to start from ──────────────────────────────
+        //
+        // A snapshot is a start point only when the ChainDB says its tip is
+        // final enough: on the selected chain and k blocks below its tip, or
+        // on the immutable chain (see `start_point`). The startup replay then
+        // re-applies the volatile suffix after it with validation, so the
+        // in-memory window covers every rollback up to k, as cardano-node's
+        // LedgerDB does when it comes up anchored at the immutable tip. With
+        // no start point, the ledger starts from genesis and the UTxO store
+        // is wiped to be rebuilt with it.
+        //
+        // #1057 is the case of an empty ImmutableDB: then only a k-deep
+        // snapshot qualifies, and a chain under k blocks replays from genesis.
+        //
+        // #989: the UTxO store's completeness is decided HERE, before the
+        // genesis setup below runs, because a rebuild after that point skips
+        // it (see `utxo_store_is_usable`). `wipe_utxo_store_before_replay` is
+        // honoured in the LSM block further down.
         let mut wipe_utxo_store_before_replay = false;
-        // Set when the snapshot is kept only because it carries its own UTxOs
-        // (`StorePairing::WipeStoreKeepSnapshot`): it must then load with a
-        // non-empty inline UTxO set, or it is quarantined and replayed.
-        let mut snapshot_must_carry_utxos = false;
-
-        let snapshot_usable = if snapshot_path.exists()
-            && !Self::snapshot_is_a_valid_anchor(
-                immutable_db_is_empty,
-                Self::peek_snapshot_slot(&snapshot_path),
-            ) {
-            // #1057 — THE RESTART HALF, and it is a snapshot-policy bug.
-            //
-            // cardano-node snapshots the LedgerDB's ANCHOR, not its tip
-            // (`LedgerDB/V2.hs`):
-            //
-            //     let pruneStrat = LedgerDbPruneBeforeSlot (slot + 1)
-            //     (slot,) <$> (duplicateStateRef $ anchorHandle $ snd $ prune pruneStrat lseq)
-            //
-            // and on init it `pruneToImmTipOnly`s, so the LedgerDB comes up anchored
-            // at the immutable tip with the volatile chain re-pushed as individually
-            // rollback-able states. With nothing flushed, that anchor IS genesis —
-            // which is exactly why upstream can still adopt a genesis-rooted chain
-            // after a restart, and why `Paths.hs::isReachable`'s `anchorIsGenesis`
-            // case is reachable there at all.
-            //
-            // dugite snapshots the LIVE TIP. Loading such a snapshot re-anchors the
-            // LedgerSeq at the tip with zero deltas, so the node comes up unable to
-            // roll back ANYWHERE — the wedge survives the restart, which is the
-            // observation that produced the marker mechanism.
-            //
-            // Rejecting it is cheap and always correct in this regime: with nothing
-            // immutable the chain is under k blocks, so replay from genesis costs
-            // under k applies. The blocks themselves are NOT discarded — they stay in
-            // the VolatileDB and are re-pushed as deltas, so chain selection decides
-            // on the merits instead of an operator deleting a chain by hand.
-            wipe_utxo_store_before_replay = true;
-            info!(
-                snapshot_slot = Self::peek_snapshot_slot(&snapshot_path).unwrap_or(0),
-                "Ledger snapshot describes a volatile tip while the ImmutableDB is empty, \
-                 so it is not a valid LedgerSeq anchor — replaying from genesis instead. \
-                 cardano-node snapshots the anchor, not the tip; keeping the anchor at \
-                 genesis is what lets a node under k blocks deep still adopt a \
-                 genesis-rooted chain."
-            );
-            false
-        } else if snapshot_path.exists()
-            && matches!(
-                args.storage_config.utxo.backend,
-                dugite_storage::UtxoBackend::Lsm
-            )
+        // Read (and, when set, announce) the Phase-1 survey switch at start-up
+        // rather than at the first refused block, and apply its start-up rule.
         {
-            let probe_slot = Self::peek_snapshot_slot(&snapshot_path).unwrap_or(0);
-            match Self::snapshot_and_utxo_store_are_usable(
-                &snapshot_path,
-                &args.database_path.join("utxo-store"),
-                &args.storage_config.utxo,
-                probe_slot,
-            ) {
-                StorePairing::Usable => true,
-                // The snapshot carries its own UTxOs: the store is wiped below
-                // and refilled from them by the `attach_utxo_store` drain.
-                StorePairing::WipeStoreKeepSnapshot => {
-                    wipe_utxo_store_before_replay = true;
-                    snapshot_must_carry_utxos = true;
-                    true
+            let survey = dugite_ledger::state::phase1_count_and_continue_enabled();
+            let taint = args
+                .database_path
+                .join(dugite_ledger::state::PHASE1_SURVEY_TAINT_FILE);
+            let producer = args.shelley_kes_key.is_some()
+                || args.shelley_vrf_key.is_some()
+                || args.shelley_operational_certificate.is_some();
+            phase1_survey_start_check(survey, producer, taint.exists())
+                .map_err(|e| anyhow::anyhow!("{e} ({})", taint.display()))?;
+            if survey {
+                if taint.exists() {
+                    warn!(
+                        path = %taint.display(),
+                        "This database was already surveyed with Phase-1 failures counted; \
+                         its ledger may diverge from the chain"
+                    );
                 }
-                StorePairing::Unusable => {
-                    wipe_utxo_store_before_replay = true;
-                    false
-                }
+                dugite_ledger::state::set_phase1_survey_database(&args.database_path);
             }
-        } else {
-            true
-        };
-
-        let mut ledger = if snapshot_path.exists() && snapshot_usable {
-            match Self::load_snapshot_with_backend_guard(
-                &snapshot_path,
-                &args.database_path,
-                epoch::snapshot_backend_of(args.storage_config.utxo.backend),
-            )
-            .and_then(|state| {
-                Self::kept_snapshot_carries_utxos(&snapshot_path, state, snapshot_must_carry_utxos)
-            }) {
-                Ok(mut state) => {
-                    // Re-apply genesis config in case it changed
-                    let ste = epoch::shelley_transition_epoch_for_magic(network_magic);
-                    if let Some(ref genesis) = shelley_genesis {
-                        state.set_epoch_length(genesis.epoch_length, genesis.security_param);
-                        state.set_slot_config(genesis.slot_config(
-                            ste,
-                            byron_epoch_length,
-                            byron_slot_duration_ms,
-                        ));
-                        state.set_update_quorum(genesis.update_quorum);
-                        let gen_deleg_entries = genesis.gen_delegs_entries();
-                        if !gen_deleg_entries.is_empty() {
-                            tracing::debug!(
-                                count = gen_deleg_entries.len(),
-                                "Loaded genesis delegates for overlay schedule validation"
-                            );
-                            state.set_genesis_delegates(&gen_deleg_entries);
-                        }
-                    }
-                    state.set_shelley_transition(ste, byron_epoch_length, network_magic);
-                    if let Some(hash) = shelley_genesis_hash {
-                        state.genesis_hash = hash;
-                    }
-
-                    // Recalculate the epoch from the tip slot using the now-correct
-                    // genesis parameters.  Snapshots saved with wrong epoch_length
-                    // (e.g. mainnet default 432000 instead of preview 86400) have
-                    // incorrect epoch numbers baked in.  Without this correction,
-                    // apply_block would try to process hundreds of spurious epoch
-                    // transitions (445 → 1239) and the stake snapshots would be at
-                    // wrong epochs, causing pool_stake=0 for block producers.
-                    if state.tip.point != Point::Origin {
-                        let tip_slot = state.tip.point.slot().map(|s| s.0).unwrap_or(0);
-                        let correct_epoch = state.epoch_of_slot(tip_slot);
-                        if correct_epoch != state.epoch.0 {
-                            warn!(
-                                snapshot_epoch = state.epoch.0,
-                                correct_epoch,
-                                tip_slot,
-                                "Snapshot epoch differs from computed epoch — correcting"
-                            );
-                            state.epoch = dugite_primitives::time::EpochNo(correct_epoch);
-                        }
-                    }
-
-                    // NOTE: Stale-defaults heuristic removed (issue #347).
-                    // Mithril ancillary import now provides correct protocol parameters.
-
-                    // NOTE: Protocol-version-behind-era heuristic removed (issue #347).
-                    // Mithril ancillary import now provides correct protocol version.
-
-                    {
-                        // ── Snapshot canonicality check ───────────────────────
-                        //
-                        // A snapshot whose tip is *within the ImmutableDB slot range*
-                        // must match the canonical block at that slot.  If it does not,
-                        // the snapshot was saved on a fork chain and must be discarded.
-                        //
-                        // This situation arises when the BP forges a block that is NOT
-                        // adopted by the network.  The forged block enters the VolatileDB
-                        // and the ledger is advanced to it; when a snapshot fires the
-                        // fork tip is persisted.  On the next restart the VolatileDB WAL
-                        // is empty (the fork block was never written to ImmutableDB) so
-                        // `has_block` returns false.  Meanwhile the ImmutableDB canonical
-                        // chain has a different (or absent) block at the fork slot.
-                        //
-                        // Haskell's `LedgerDB.Init.initLedgerDB` handles this by
-                        // rolling back the ledger to the youngest snapshot whose tip IS
-                        // on the current chain fragment.  We replicate that behaviour:
-                        //
-                        //   1. Check if the primary snapshot tip is canonical.
-                        //   2. If not, walk older epoch snapshots (newest-first) and
-                        //      pick the first canonical one.
-                        //   3. If none qualify, fall back to genesis + full replay.
-                        //
-                        // The canonicality check is delegated to `epoch::is_snapshot_canonical`
-                        // which correctly handles:
-                        //   - hash present in ChainDB → canonical
-                        //   - hash absent, slot in immutable range, slot occupied by a
-                        //     different block → fork
-                        //   - hash absent, slot in immutable range, slot empty (no block
-                        //     at that exact slot) → fork (BP filled a slot the canonical
-                        //     chain left empty)
-                        //   - slot in volatile range → provisionally accepted
-                        //
-                        // `snapshot_valid = Some(state)` on success, `None` on fork.
-
-                        // Fast path: if ChainDB has the block the check is free.
-                        let snapshot_state: Option<LedgerState> = {
-                            let db_guard = chain_db.try_read();
-                            let db: Option<&dugite_storage::ChainDB> = match db_guard.as_ref() {
-                                Ok(db) => Some(&**db),
-                                Err(_) => {
-                                    warn!("Could not acquire ChainDB lock for snapshot validation, assuming valid");
-                                    None
-                                }
-                            };
-
-                            let snap_slot = state.tip.point.slot().map(|s| s.0).unwrap_or(0);
-                            let db_tip_slot = db
-                                .map(|db| db.get_tip().point.slot().map(|s| s.0).unwrap_or(0))
-                                .unwrap_or(0);
-
-                            // Special-case: snapshot is AHEAD of ChainDB (Mithril import).
-                            // The missing blocks will be fetched from peers; accept as-is.
-                            let ahead_of_chaindb = snap_slot > db_tip_slot && db_tip_slot > 0;
-                            if ahead_of_chaindb {
-                                let db_tip_display =
-                                    db.map(|db| db.get_tip().to_string()).unwrap_or_default();
-                                warn!(
-                                    "Ledger snapshot is ahead of ChainDB \
-                                     (snapshot={}, chaindb={}); this is expected \
-                                     after a Mithril import — accepting snapshot, \
-                                     missing blocks will be fetched from peers",
-                                    state.tip, db_tip_display,
-                                );
-                                Some(state)
-                            } else if epoch::is_snapshot_canonical(snap_slot, &state.tip.point, db)
-                            {
-                                // Primary snapshot is on the canonical chain — use it.
-                                Some(state)
-                            } else {
-                                // Primary snapshot is on a fork.
-                                //
-                                // Walk all epoch snapshots (newest → oldest) and find
-                                // the most recent one that IS on the canonical chain.
-                                // This matches Haskell's `LedgerDB.Init.initLedgerDB`
-                                // which rolls back to the youngest on-chain snapshot.
-                                warn!(
-                                    snapshot_slot = snap_slot,
-                                    fork_hash = %state.tip.point.hash().map(|h| h.to_hex()).unwrap_or_default(),
-                                    "Ledger snapshot tip is on a dead fork — rolling back to \
-                                     the most recent canonical snapshot (Haskell: initLedgerDB)"
-                                );
-                                let db_path = &args.database_path;
-                                let mut recovered: Option<LedgerState> = None;
-                                let candidates = crate::startup::enumerate_snapshots(db_path);
-                                for candidate in &candidates {
-                                    // Skip the primary snapshot (already known fork).
-                                    if candidate.ledger_slot == snap_slot {
-                                        continue;
-                                    }
-                                    match LedgerState::load_snapshot(&candidate.path) {
-                                        Ok(mut alt) => {
-                                            let alt_slot =
-                                                alt.tip.point.slot().map(|s| s.0).unwrap_or(0);
-                                            if epoch::is_snapshot_canonical(
-                                                alt_slot,
-                                                &alt.tip.point,
-                                                db,
-                                            ) {
-                                                // Apply the same genesis-config fixups that were
-                                                // applied to the primary snapshot above, so the
-                                                // recovered state has correct epoch_length, slot
-                                                // config, shelley transition, and genesis_hash.
-                                                let ste = epoch::shelley_transition_epoch_for_magic(
-                                                    network_magic,
-                                                );
-                                                if let Some(ref genesis) = shelley_genesis {
-                                                    alt.set_epoch_length(
-                                                        genesis.epoch_length,
-                                                        genesis.security_param,
-                                                    );
-                                                    alt.set_slot_config(genesis.slot_config(
-                                                        ste,
-                                                        byron_epoch_length,
-                                                        byron_slot_duration_ms,
-                                                    ));
-                                                    alt.set_update_quorum(genesis.update_quorum);
-                                                    let gen_deleg_entries =
-                                                        genesis.gen_delegs_entries();
-                                                    if !gen_deleg_entries.is_empty() {
-                                                        alt.set_genesis_delegates(
-                                                            &gen_deleg_entries,
-                                                        );
-                                                    }
-                                                }
-                                                alt.set_shelley_transition(
-                                                    ste,
-                                                    byron_epoch_length,
-                                                    network_magic,
-                                                );
-                                                if let Some(hash) = shelley_genesis_hash {
-                                                    alt.genesis_hash = hash;
-                                                }
-                                                if alt.tip.point != Point::Origin {
-                                                    let tip_slot = alt
-                                                        .tip
-                                                        .point
-                                                        .slot()
-                                                        .map(|s| s.0)
-                                                        .unwrap_or(0);
-                                                    let correct_epoch = alt.epoch_of_slot(tip_slot);
-                                                    if correct_epoch != alt.epoch.0 {
-                                                        alt.epoch =
-                                                            dugite_primitives::time::EpochNo(
-                                                                correct_epoch,
-                                                            );
-                                                    }
-                                                }
-                                                info!(
-                                                    recovered_slot = alt_slot,
-                                                    recovered_tip = %alt.tip,
-                                                    "Ledger fork-rollback: recovered from \
-                                                     canonical snapshot at slot {}",
-                                                    alt_slot,
-                                                );
-                                                recovered = Some(alt);
-                                                break;
-                                            } else {
-                                                warn!(
-                                                    candidate_slot = candidate.ledger_slot,
-                                                    "Fork-rollback candidate is also on a fork — skipping"
-                                                );
-                                            }
-                                        }
-                                        Err(e) => {
-                                            warn!(
-                                                path = %candidate.path.display(),
-                                                "Fork-rollback: failed to load candidate snapshot: {e}"
-                                            );
-                                        }
-                                    }
-                                }
-                                if recovered.is_none() {
-                                    error!(
-                                        "Fork-rollback: no canonical snapshot found in {}. \
-                                         All snapshots are on forks. \
-                                         The node will replay from genesis — this will be slow. \
-                                         To avoid this in future runs, delete the database and \
-                                         re-import via `dugite-node mithril-import`.",
-                                        db_path.display()
-                                    );
-                                }
-                                recovered
-                            }
-                        };
-
-                        if let Some(recovered) = snapshot_state {
-                            info!(
-                                epoch = recovered.epoch.0,
-                                utxos = recovered.utxo.utxo_set.len(),
-                                tip = %recovered.tip,
-                                "Ledger restored from snapshot",
-                            );
-                            recovered
-                        } else {
-                            warn!("No canonical snapshot found — replaying from genesis");
-                            Self::init_fresh_ledger(
-                                &protocol_params,
-                                &genesis_prev_protocol_params,
-                                shelley_genesis.as_ref(),
-                                shelley_genesis_hash,
-                                &byron_genesis_utxos,
-                                byron_genesis_loaded.as_ref(),
-                                network_magic,
-                                byron_epoch_length,
-                                byron_slot_duration_ms,
-                            )
-                        }
-                    } // end canonicality check
-                }
+        }
+        let lsm = matches!(
+            args.storage_config.utxo.backend,
+            dugite_storage::UtxoBackend::Lsm
+        );
+        let store_dir = args.database_path.join("utxo-store");
+        start_point::adopt_standalone_latest(&args.database_path);
+        if lsm && store_dir.exists() {
+            match dugite_ledger::state::migrate_legacy_utxo_store_snapshots(&store_dir) {
+                Ok(0) => {}
+                Ok(renamed) => info!(
+                    renamed,
+                    "Named the UTxO store's snapshots by their tip slot"
+                ),
                 Err(e) => {
-                    warn!("Failed to load ledger snapshot, starting fresh: {e}");
-                    Self::init_fresh_ledger(
-                        &protocol_params,
-                        &genesis_prev_protocol_params,
-                        shelley_genesis.as_ref(),
-                        shelley_genesis_hash,
-                        &byron_genesis_utxos,
-                        byron_genesis_loaded.as_ref(),
-                        network_magic,
-                        byron_epoch_length,
-                        byron_slot_duration_ms,
-                    )
+                    return Err(anyhow::anyhow!(
+                        "Renaming the UTxO store's snapshots at {} by their tip slot failed: {e}. \
+                         Check the disk and permissions and restart.",
+                        store_dir.display()
+                    ))
                 }
             }
+        }
+        // A store in an older value layout is wiped, and the snapshots that
+        // read it are quarantined; only one carrying its own UTxOs remains.
+        let store_schema_current =
+            !lsm || Self::utxo_store_schema_is_current(&args.database_path, &store_dir);
+        if !store_schema_current {
+            wipe_utxo_store_before_replay = true;
+        }
+        let pairing = if store_schema_current {
+            start_point::StorePairing::for_backend(lsm, &store_dir)
         } else {
-            // No native snapshot — start fresh and replay from ChainDB.
-            // (Haskell ledger state import is not supported for UTxO-HD format.)
-            Self::init_fresh_ledger(
-                &protocol_params,
-                &genesis_prev_protocol_params,
-                shelley_genesis.as_ref(),
-                shelley_genesis_hash,
-                &byron_genesis_utxos,
-                byron_genesis_loaded.as_ref(),
-                network_magic,
-                byron_epoch_length,
-                byron_slot_duration_ms,
-            )
+            start_point::StorePairing::NotNeeded
+        };
+        // An LSM store with no labelled snapshot was written before labels
+        // existed: no ledger snapshot can be proven to pair with it, so the
+        // newest one on the selected chain is used with the store as it is,
+        // and the replay re-applies the VolatileDB without validation (see
+        // `restore_utxo_store_at_open`). Once it reaches the ChainDB tip the
+        // next snapshot is labelled, and from then on starts are paired.
+        let unlabelled_store =
+            lsm && store_schema_current && pairing == start_point::StorePairing::NotNeeded;
+        let start_k = shelley_genesis
+            .as_ref()
+            .map(|g| g.security_param)
+            .unwrap_or(security_param_k as u64);
+        let ordered: Vec<start_point::Candidate> = {
+            let db = chain_db
+                .try_read()
+                .map_err(|_| anyhow::anyhow!("the ChainDB is locked during startup"))?;
+            let mut load_hash = |path: &std::path::Path| -> Option<dugite_primitives::Hash32> {
+                let state = LedgerState::load_snapshot(path).ok()?;
+                let hash = *state.tip.point.hash()?;
+                // Record it, so the next start and the pruner need no load.
+                if let Some(mut meta) = dugite_ledger::SnapshotMeta::load(path) {
+                    meta.tip_hash = Some(hash.to_hex());
+                    if let Err(e) = meta.write_atomic(path) {
+                        warn!(snapshot = %path.display(), "Failed to record the snapshot's tip: {e}");
+                    }
+                }
+                Some(hash)
+            };
+            let all = start_point::candidates(
+                &args.database_path,
+                &db,
+                start_k,
+                &pairing,
+                &mut load_hash,
+            );
+            if immutable_db_is_empty {
+                all.into_iter()
+                    .filter(|c| c.depth == start_point::Depth::KDeep)
+                    .collect()
+            } else if unlabelled_store {
+                all
+            } else {
+                start_point::start_points(&all)
+            }
+        };
+        let any_snapshot_file = !start_point::ledger_snapshot_files(&args.database_path).is_empty();
+        let configured_backend = epoch::snapshot_backend_of(args.storage_config.utxo.backend);
+        let fixup = |state: &mut LedgerState| {
+            // Re-apply genesis config in case it changed
+            let ste = epoch::shelley_transition_epoch_for_magic(network_magic);
+            if let Some(ref genesis) = shelley_genesis {
+                state.set_epoch_length(genesis.epoch_length, genesis.security_param);
+                state.set_slot_config(genesis.slot_config(
+                    ste,
+                    byron_epoch_length,
+                    byron_slot_duration_ms,
+                ));
+                state.set_update_quorum(genesis.update_quorum);
+                let gen_deleg_entries = genesis.gen_delegs_entries();
+                if !gen_deleg_entries.is_empty() {
+                    tracing::debug!(
+                        count = gen_deleg_entries.len(),
+                        "Loaded genesis delegates for overlay schedule validation"
+                    );
+                    state.set_genesis_delegates(&gen_deleg_entries);
+                }
+            }
+            state.set_shelley_transition(ste, byron_epoch_length, network_magic);
+            if let Some(hash) = shelley_genesis_hash {
+                state.genesis_hash = hash;
+            }
+            // Recalculate the epoch from the tip slot using the now-correct
+            // genesis parameters. Snapshots saved with a wrong epoch_length
+            // (e.g. mainnet default 432000 instead of preview 86400) have
+            // incorrect epoch numbers baked in; without this, apply_block
+            // would process hundreds of spurious epoch transitions and the
+            // stake snapshots would be at wrong epochs.
+            if state.tip.point != Point::Origin {
+                let tip_slot = state.tip.point.slot().map(|s| s.0).unwrap_or(0);
+                let correct_epoch = state.epoch_of_slot(tip_slot);
+                if correct_epoch != state.epoch.0 {
+                    warn!(
+                        snapshot_epoch = state.epoch.0,
+                        correct_epoch,
+                        tip_slot,
+                        "Snapshot epoch differs from computed epoch — correcting"
+                    );
+                    state.epoch = dugite_primitives::time::EpochNo(correct_epoch);
+                }
+            }
+        };
+        let mut started: Option<LedgerState> = None;
+        for candidate in &ordered {
+            if unlabelled_store
+                && !dugite_ledger::SnapshotMeta::load(&candidate.path).is_some_and(|m| {
+                    m.backend == dugite_ledger::SnapshotBackend::DugiteMem.as_tag()
+                })
+                && !Self::utxo_store_is_usable(
+                    &store_dir,
+                    &args.storage_config.utxo,
+                    candidate.slot,
+                )
+            {
+                break;
+            }
+            match Self::load_snapshot_with_backend_guard(
+                &candidate.path,
+                &args.database_path,
+                configured_backend,
+            ) {
+                Ok(state) if candidate.matches(&state.tip.point) => {
+                    // With the store wiped, the snapshot must bring its UTxOs.
+                    let Ok(mut state) = Self::kept_snapshot_carries_utxos(
+                        &candidate.path,
+                        state,
+                        !store_schema_current,
+                    ) else {
+                        continue;
+                    };
+                    fixup(&mut state);
+                    if lsm && !state.utxo.utxo_set.is_empty() {
+                        // An in-memory snapshot carries its whole UTxO set:
+                        // the store is rebuilt from it, not merged into.
+                        wipe_utxo_store_before_replay = true;
+                    }
+                    info!(
+                        epoch = state.epoch.0,
+                        utxos = state.utxo.utxo_set.len(),
+                        tip = %state.tip,
+                        depth = ?candidate.depth,
+                        snapshot = %candidate.path.display(),
+                        "Ledger restored from snapshot",
+                    );
+                    started = Some(state);
+                    break;
+                }
+                Ok(state) => warn!(
+                    snapshot = %candidate.path.display(),
+                    snapshot_tip = %state.tip,
+                    "Ledger snapshot's tip is not the selected chain's block at its slot; \
+                     trying an older one"
+                ),
+                Err(e) => warn!(
+                    snapshot = %candidate.path.display(),
+                    "Failed to load ledger snapshot: {e}; trying an older one"
+                ),
+            }
+        }
+        let mut ledger = match started {
+            Some(state) => state,
+            None => {
+                if any_snapshot_file {
+                    warn!(
+                        "No ledger snapshot is on the selected chain and final enough to start \
+                         from (k blocks deep, or on the immutable chain) — replaying from genesis"
+                    );
+                }
+                wipe_utxo_store_before_replay = true;
+                Self::init_fresh_ledger(
+                    &protocol_params,
+                    &genesis_prev_protocol_params,
+                    shelley_genesis.as_ref(),
+                    shelley_genesis_hash,
+                    &byron_genesis_utxos,
+                    byron_genesis_loaded.as_ref(),
+                    network_magic,
+                    byron_epoch_length,
+                    byron_slot_duration_ms,
+                )
+            }
         };
         // Apply Conway genesis committee threshold and members if not already set
         if let Some((num, den)) = conway_committee_threshold {
@@ -2281,8 +2283,24 @@ impl Node {
                     // See `utxo_store_is_usable` and its use at the ledger-choice
                     // site above.
                     ledger.attach_utxo_store(store);
+                    // Before anything is derived from the store (the stake
+                    // rebuild below, the replay).
+                    restore_utxo_store_at_open(&mut ledger)?;
                 }
                 Err(e) => {
+                    // An LSM-mode ledger snapshot carries no UTxOs: they are
+                    // in the store. Running on with an empty in-memory set
+                    // would reject every honest spend as a missing input.
+                    if ledger.tip.point != Point::Origin && ledger.utxo.utxo_set.is_empty() {
+                        return Err(anyhow::anyhow!(
+                            "Failed to open the UTxO store at {}: {e}. The ledger snapshot \
+                             holds no UTxOs (they are in the store), so the UTxO set is \
+                             unknown. If another dugite-node holds the store, stop it. \
+                             Otherwise check the disk and permissions and restart, or delete \
+                             the database and re-import via `dugite-node mithril-import`.",
+                            utxo_path.display()
+                        ));
+                    }
                     warn!(
                         "Failed to open UTxO store at {}: {e}, continuing with in-memory UTxOs",
                         utxo_path.display()
@@ -2992,6 +3010,8 @@ impl Node {
             ledger_state,
             ledger_view,
             ledger_tip_slot_tx,
+            #[cfg(test)]
+            volatile_retain_override: None,
             eagerly_validated_headers,
             ledger_seq,
             consensus,
@@ -3015,6 +3035,7 @@ impl Node {
             shutdown_rx_for_flush: None,
             peer_failure_rx: None,
             peer_failure_tx: None,
+            ledger_halt: watch::channel(None).0,
             stored_block_peers: parking_lot::Mutex::new(StoredBlockPeers::new(8192)),
             #[cfg(test)]
             skip_era_checks_for_test: false,
@@ -3068,7 +3089,6 @@ impl Node {
             historicity_cutoff_secs,
             csj,
             gsm_min_active_blp: genesis_params.min_big_ledger_peers,
-            validate_all_blocks: args.validate_all_blocks,
             skip_eagerly_validated_header_crypto: args.skip_eagerly_validated_header_crypto,
             disk_space_rx: watch::channel(crate::disk_monitor::DiskSpaceLevel::Ok).1,
             gsm_event_tx,
@@ -3134,17 +3154,16 @@ impl Node {
     /// The actual store is a single atomic pointer swap.
     ///
     /// Also publishes the new tip slot on `ledger_tip_slot_tx` (issue
-    /// #654) so per-peer chainsync tasks parked on forecast-horizon
-    /// exhaustion wake. `watch::send` is no-op + lock-free when the
-    /// value is unchanged, so back-to-back publishes at the same slot
-    /// have negligible cost.
+    /// #654, through [`Self::set_ledger_tip_watch`]) so per-peer chainsync
+    /// tasks parked on forecast-horizon exhaustion wake. Every publish stores
+    /// the slot and notifies the receivers, even when it is unchanged: the
+    /// watch does not compare values. A woken task only re-checks its header,
+    /// so a repeat costs one comparison.
     pub(crate) fn publish_ledger_view(&self, ls: &LedgerState) {
         let new_tip_slot = ls.tip.point.slot().map(|s| s.0).unwrap_or(0);
         self.ledger_view
             .store(Arc::new(ledger_view::LedgerView::from_state(ls)));
-        // `send` returns Err only when there are zero receivers — that's
-        // fine, we don't care if no one is listening yet.
-        let _ = self.ledger_tip_slot_tx.send(new_tip_slot);
+        self.set_ledger_tip_watch(new_tip_slot);
         // #1057: chain selection lives in `dugite-storage`, which sits below the
         // ledger and cannot read it, but `switch_chain`'s genesis-anchor arm must
         // only fire when the ledger can EXECUTE the resulting plan. Published from
@@ -3157,6 +3176,20 @@ impl Node {
         // the value actually changes is both cheaper and harder to get wrong than
         // recomputing it on every tip change (and this fn is sync, so it could not
         // take the seq lock anyway). See `publish_ledger_can_reach_origin`.
+    }
+
+    /// Publish `slot` on `ledger_tip_slot_tx`, the tip the per-peer
+    /// forecast-horizon gate measures headers against.
+    ///
+    /// The value is stored whether or not a receiver exists. `watch::Sender::send`
+    /// stores nothing when there are no receivers, and at start-up there are none
+    /// until the first chainsync task subscribes. With `send`, every start-up seed
+    /// was dropped, and the gate measured every header against the restored
+    /// snapshot's tip. A start from a snapshot more than a stability window behind
+    /// the ChainDB tip then parked every peer on "beyond forecast horizon", and
+    /// nothing could be fetched to move it: a permanent halt.
+    pub(crate) fn set_ledger_tip_watch(&self, slot: u64) {
+        self.ledger_tip_slot_tx.send_replace(slot);
     }
 
     /// #1057: publish whether a rollback to Origin is currently EXECUTABLE.
@@ -3268,7 +3301,7 @@ impl Node {
                 // admission gate — apply-time validation stays authoritative and
                 // the genesis LoE still caps adoption, so an optimistic seed
                 // during the brief local replay is safe.
-                let _ = self.ledger_tip_slot_tx.send(slot.0);
+                self.set_ledger_tip_watch(slot.0);
                 self.update_sync_progress(slot.0, &ls.slot_config).await;
                 // Era-aware tip-age computation (see Node::slot_to_wallclock_ms).
                 let slot_time_ms = self.slot_to_wallclock_ms(slot.0, &ls.slot_config).await;
@@ -3296,6 +3329,16 @@ impl Node {
         // Setup shutdown signal (SIGINT + SIGTERM) early so the node can be
         // gracefully stopped during replay (which can take 30+ minutes).
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        // A ledger halt (`halt_ledger`) shuts the node down like a signal.
+        {
+            let mut halt_rx = self.ledger_halt.subscribe();
+            let halt_shutdown_tx = shutdown_tx.clone();
+            tokio::spawn(async move {
+                if halt_rx.wait_for(|halt| halt.is_some()).await.is_ok() {
+                    let _ = halt_shutdown_tx.send(true);
+                }
+            });
+        }
         // Let the pooled Phase-2 deferral flush observe shutdown between chunks
         // (cancel-aware flush; see `flush_pending_phase2`).
         self.shutdown_rx_for_flush = Some(shutdown_rx.clone());
@@ -3468,6 +3511,11 @@ impl Node {
             self.reanchor_ledger_seq("startup replay complete").await;
         }
 
+        if let Some(reason) = self.ledger_halted() {
+            return Err(anyhow::anyhow!(
+                "ledger halted during startup replay: {reason}"
+            ));
+        }
         if *shutdown_rx.borrow() {
             info!("Shutdown requested during replay, exiting");
             return Ok(());
@@ -3593,7 +3641,7 @@ impl Node {
                 .map(|s| s.0)
                 .unwrap_or(0);
             if chaindb_tip_slot > *self.ledger_tip_slot_tx.borrow() {
-                let _ = self.ledger_tip_slot_tx.send(chaindb_tip_slot);
+                self.set_ledger_tip_watch(chaindb_tip_slot);
                 info!(
                     chaindb_tip_slot,
                     "Re-seeded ledger-tip watch to ChainDB tip after replay \
@@ -6615,6 +6663,13 @@ impl Node {
         // to an older periodic snapshot + chunk replay). The write itself is
         // atomic (temp + rename), so a timeout here loses only restart speed,
         // never integrity — but 120 s makes that practically unreachable.
+        // After a ledger halt the ledger is on a tip the chain has left. Saving
+        // it would rotate the UTxO store's snapshots onto that tip and could
+        // drop the older pair the next start recovers from.
+        if let Some(reason) = self.ledger_halted() {
+            warn!("Skipping the shutdown snapshot: the ledger was halted");
+            return Err(anyhow::anyhow!("ledger halted: {reason}"));
+        }
         let save_result = tokio::time::timeout(
             std::time::Duration::from_secs(120),
             self.save_ledger_snapshot(),
@@ -6694,6 +6749,70 @@ impl Node {
 
     // ─── apply_fetched_block() ──────────────────────────────────────────────
 
+    /// Reject a block a peer served that failed validation when it was
+    /// applied — its Praos header, or its body in the ledger.
+    ///
+    /// Haskell `ChainSel.validateCandidate` (ouroboros-consensus
+    /// 4.2.1.0 `82ecba32`), on `ValidateLedgerError`, does three things: records the
+    /// block in the invalid-block set (`addInvalidBlock e pt`),
+    /// keeps the chain at the last valid block (`Diff.truncate
+    /// (castPoint lastValid) chainDiff`), and punishes the peer that sent it
+    /// (`InvalidBlockPunishment.enact punishment … BlockItself`, which throws
+    /// `PeerSentAnInvalidBlockException` to that peer's client thread and so
+    /// tears its connection down). The first two are
+    /// [`Self::abandon_failed_fork`] with the parent as the intersection; the
+    /// third is a `ProtocolFault` report for `peer`.
+    ///
+    /// The ledger must already be at `parent` — for a ledger failure, the
+    /// caller has run [`undo_failed_block_apply`] first.
+    ///
+    /// `hash_is_invalid` says whether the failure is a property of the block
+    /// its header hash names. The header hash commits to the header and,
+    /// through the header's body hash, to the body — but only a body that has
+    /// been checked against that body hash is that block's body. Haskell's
+    /// BlockFetch client checks `blockMatchesHeader` on receipt, so a
+    /// substituted body never reaches chain selection and never enters the
+    /// invalid-block set. When the body is not proven bound to the header
+    /// (a Byron block, whose body proof dugite does not check, or a body that
+    /// failed the check), caching the hash would let a peer that serves a
+    /// corrupted body for an honest header blacklist the honest block. Then
+    /// the chain is truncated and the peer punished, but the hash stays
+    /// adoptable from another peer.
+    async fn reject_invalid_peer_block(
+        &self,
+        peer: SocketAddr,
+        bad_hash: dugite_primitives::hash::Hash32,
+        reason: &str,
+        parent: &dugite_primitives::block::Point,
+        hash_is_invalid: bool,
+    ) {
+        if hash_is_invalid {
+            self.abandon_failed_fork(bad_hash, reason, parent).await;
+        } else {
+            self.discard_unbound_copy(bad_hash, parent, WrongEraCulprit::Reported)
+                .await;
+            warn!(
+                bad = %bad_hash.to_hex(),
+                reason,
+                "Dropped a block whose body is not proven to match its header: \
+                 rolled back to its parent and removed its bytes, block hash NOT \
+                 marked invalid"
+            );
+        }
+        if let Some(ref tx) = self.peer_failure_tx {
+            // `try_send`: this runs on the run loop, which is also the
+            // channel's only reader, so waiting for room could never end.
+            if let Err(e) = tx.try_send((peer, PeerFailureKind::ProtocolFault)) {
+                warn!(
+                    %peer,
+                    bad = %bad_hash.to_hex(),
+                    error = %e,
+                    "Could not report the peer that served an invalid block"
+                );
+            }
+        }
+    }
+
     /// Report a peer that served a provably bad block (the run loop demotes it
     /// with reputation + teardown, as for any `ProtocolFault`). A no-op until
     /// `run()` has created the channel.
@@ -6720,13 +6839,103 @@ impl Node {
         parent: &dugite_primitives::block::Point,
         culprit: WrongEraCulprit<'_>,
     ) {
+        self.discard_stored_copy(bad_hash, parent, culprit).await;
+    }
+
+    /// Stop the node because its ledger cannot follow the selected chain.
+    ///
+    /// Used where carrying on would leave the ledger on a chain the ChainDB
+    /// has left, with nothing later able to move it: the node would serve a
+    /// stale tip and every block it receives would fail to connect. Shutting
+    /// down instead lets the next start recover from the newest ledger
+    /// snapshot that pairs with a UTxO store snapshot, the way Haskell's
+    /// LedgerDB initialises from a snapshot. `remedy` says what the operator
+    /// can do if that start cannot recover either.
+    pub(crate) fn halt_ledger(&self, reason: &str, remedy: &str) {
+        error!("LEDGER HALT: {reason} Shutting down. {remedy}");
+        self.ledger_halt
+            .send_replace(Some(format!("{reason} {remedy}")));
+    }
+
+    /// The reason the ledger was halted, if it was.
+    pub(crate) fn ledger_halted(&self) -> Option<String> {
+        self.ledger_halt.borrow().clone()
+    }
+
+    /// Reject a block whose body is not proven bound to its header, WITHOUT
+    /// blacklisting its hash.
+    ///
+    /// The header hash commits to the body only through the header's body
+    /// hash, so a failure of an unchecked body (a Byron block, whose body
+    /// proof dugite does not check, or one stored before its body hash was
+    /// checked) says nothing about the block the hash names. Same handling as
+    /// a wrong era tag: the stored bytes are removed DURABLY, so the honest
+    /// copy is fetched afresh rather than met with `AlreadyKnown`. Leaving
+    /// them made the honest block's child a fork through the bad copy, and
+    /// fork replay then blacklisted the hash.
+    /// Deal with a block read back from the ChainDB that the ledger rejected,
+    /// in the startup replay or a fork replay. `cbor` is the stored bytes.
+    ///
+    /// A wrong era tag is outside the body hash, so a re-tagged copy of an
+    /// honest block passes the binding check: the copy is discarded and its
+    /// hash never cached. Otherwise the hash is cached invalid only when the
+    /// stored body is bound to the header: only then is the failure a
+    /// property of the block the hash names. An unbound body (a substituted
+    /// copy, or a Byron body, which has no body hash to check) is discarded,
+    /// so the honest block stays adoptable. Haskell records invalid blocks
+    /// only for bodies it fetched against a validated header
+    /// (`ChainSel.validateCandidate`, ouroboros-consensus 4.2.1.0 `82ecba32`).
+    pub(crate) async fn reject_stored_block(
+        &self,
+        block: &dugite_primitives::block::Block,
+        cbor: &[u8],
+        error: &dugite_ledger::state::LedgerError,
+        parent: &dugite_primitives::block::Point,
+        reason: &str,
+    ) {
+        let hash = block.header.header_hash;
+        if matches!(
+            error,
+            dugite_ledger::state::LedgerError::WrongBlockEra { .. }
+        ) {
+            self.metrics
+                .header_validation_failures_total
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.discard_wrong_era_block(hash, parent, WrongEraCulprit::StoredBytes(cbor))
+                .await;
+        } else if stored_body_bound_to_header(block, cbor) {
+            self.abandon_failed_fork(hash, reason, parent).await;
+        } else {
+            self.discard_unbound_copy(hash, parent, WrongEraCulprit::StoredBytes(cbor))
+                .await;
+        }
+    }
+
+    async fn discard_unbound_copy(
+        &self,
+        bad_hash: dugite_primitives::hash::Hash32,
+        parent: &dugite_primitives::block::Point,
+        culprit: WrongEraCulprit<'_>,
+    ) {
+        self.discard_stored_copy(bad_hash, parent, culprit).await;
+    }
+
+    /// Roll the selected chain and ledger back to `parent`, remove the bytes
+    /// stored under `bad_hash` durably, and report whoever served them. The
+    /// invalid cache is not touched.
+    async fn discard_stored_copy(
+        &self,
+        bad_hash: dugite_primitives::hash::Hash32,
+        parent: &dugite_primitives::block::Point,
+        culprit: WrongEraCulprit<'_>,
+    ) {
         {
             let mut db = self.chain_db.write().await;
             if let Err(e) = db.rollback_to_point(parent) {
-                error!(error = %e, "discard_wrong_era_block: volatile rollback to parent failed");
+                error!(error = %e, "Discarding a stored block copy: volatile rollback to parent failed");
             }
-            // DURABLE removal: the WAL is rewritten, so the re-tagged bytes do
-            // not come back under the honest hash after a restart.
+            // DURABLE removal: the WAL is rewritten, so the bad bytes do not
+            // come back under the honest hash after a restart.
             db.remove_volatile_blocks_durable(&[bad_hash]);
         }
         let _ = self.handle_ledger_rollback(parent).await;
@@ -6737,6 +6946,7 @@ impl Node {
             WrongEraCulprit::StoredBytes(bytes) => {
                 self.stored_block_peers.lock().take(&bad_hash, bytes)
             }
+            WrongEraCulprit::Reported => None,
         };
         if let Some(peer) = peer {
             self.report_peer_fault(peer);
@@ -6767,21 +6977,28 @@ impl Node {
                 .await
                 .insert(bad_hash, reason.to_string());
         }
-        {
-            let mut db = self.chain_db.write().await;
-            if let Err(e) = db.rollback_to_point(intersection) {
-                error!(error = %e, "abandon_failed_fork: volatile rollback to intersection failed");
-            }
-        }
-        // Roll the ledger back to the intersection to stay consistent with the
-        // (now rolled-back) VolatileDB selected chain.
-        let _ = self.handle_ledger_rollback(intersection).await;
+        self.truncate_selected_chain(intersection).await;
         warn!(
             bad = %bad_hash.to_hex(),
             reason,
             "Abandoned failed fork: marked block invalid and rolled back to the \
              intersection (VolatileDB preserved — no resync)"
         );
+    }
+
+    /// Roll the VolatileDB selected chain and the ledger back to
+    /// `intersection`, a valid common ancestor, without recording anything as
+    /// invalid.
+    async fn truncate_selected_chain(&self, intersection: &dugite_primitives::block::Point) {
+        {
+            let mut db = self.chain_db.write().await;
+            if let Err(e) = db.rollback_to_point(intersection) {
+                error!(error = %e, "Rollback of the selected chain to the intersection failed");
+            }
+        }
+        // Roll the ledger back to the intersection to stay consistent with the
+        // (now rolled-back) VolatileDB selected chain.
+        let _ = self.handle_ledger_rollback(intersection).await;
     }
 
     /// Apply a block fetched by a per-peer BlockFetch worker to the ledger.
@@ -7011,6 +7228,11 @@ impl Node {
         rollback: Vec<dugite_primitives::hash::Hash32>,
         apply: Vec<dugite_primitives::hash::Hash32>,
     ) -> ForkSwitchOutcome {
+        // A halted ledger takes no further switch, from either caller (an
+        // arriving block, or the run-loop LoE arm), while the node shuts down.
+        if self.ledger_halted().is_some() {
+            return ForkSwitchOutcome::Aborted;
+        }
         // ── Phase-2 deferral safety: flush BEFORE the ledger rolls back ──────
         //
         // A fork switch rolls the ledger backward through the volatile window,
@@ -7163,17 +7385,22 @@ impl Node {
                                     &fork_block.header,
                                     &cbor,
                                 ) {
+                                    // The stored body is not the one the header
+                                    // commits to: drop the copy, keep the hash
+                                    // adoptable (Haskell never lets such a body
+                                    // reach chain selection).
                                     warn!(
                                         slot = fork_slot.0,
                                         block = fork_block_no.0,
                                         error = %e,
                                         "Fork replay: body hash verification failed — \
-                                         abandoning fork (block marked invalid)"
+                                         abandoning fork, discarding the stored copy \
+                                         (hash NOT blacklisted)"
                                     );
-                                    self.abandon_failed_fork(
+                                    self.discard_unbound_copy(
                                         fork_block.header.header_hash,
-                                        "fork replay: body hash mismatch",
                                         &rollback_point,
+                                        WrongEraCulprit::StoredBytes(&cbor),
                                     )
                                     .await;
                                     break;
@@ -7311,28 +7538,29 @@ impl Node {
                                             "Fork replay: ledger apply failed: {e} — \
                                                          abandoning fork (block marked invalid)"
                                         );
+                                        // Undo the partial apply first: the rollback
+                                        // below is a no-op when this is the first
+                                        // fork block (the ledger is already at the
+                                        // intersection), and otherwise rewinds only
+                                        // the blocks that were pushed to the seq.
+                                        {
+                                            let seq = self.ledger_seq.read().await;
+                                            undo_failed_block_apply(
+                                                &mut ls,
+                                                &seq,
+                                                fork_slot,
+                                                &fork_block.header.header_hash,
+                                            );
+                                        }
                                         // Release the ledger lock before abandon_failed_fork
                                         // (it re-acquires ledger + chain_db).
                                         drop(ls);
-                                        if matches!(
-                                            e,
-                                            dugite_ledger::state::LedgerError::WrongBlockEra { .. }
-                                        ) {
-                                            self.metrics
-                                                .header_validation_failures_total
-                                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                            self.discard_wrong_era_block(
-                                                fork_block.header.header_hash,
-                                                &rollback_point,
-                                                WrongEraCulprit::StoredBytes(&cbor),
-                                            )
-                                            .await;
-                                            return ForkSwitchOutcome::Aborted;
-                                        }
-                                        self.abandon_failed_fork(
-                                            fork_block.header.header_hash,
-                                            "fork replay: ledger apply failed",
+                                        self.reject_stored_block(
+                                            &fork_block,
+                                            &cbor,
+                                            &e,
                                             &rollback_point,
+                                            "fork replay: ledger apply failed",
                                         )
                                         .await;
                                         return ForkSwitchOutcome::Aborted;
@@ -7460,6 +7688,18 @@ impl Node {
             prev = %block.prev_hash().to_hex(),
             "Applying fetched block",
         );
+
+        // A halted ledger is not at a state any block can be checked
+        // against: apply, store and judge nothing more while the node shuts
+        // down, so no block is cached invalid or blamed on its peer.
+        if self.ledger_halted().is_some() {
+            debug!(
+                slot = block_slot.0,
+                hash = %block_hash.to_hex(),
+                "Ledger halted; fetched block dropped"
+            );
+            return;
+        }
 
         // Disk-space back-pressure guard (issue #610).
         //
@@ -7616,6 +7856,55 @@ impl Node {
                 return;
             }
         }
+        // Issue #545 E5 (#550): verify that the block body delivered by
+        // BlockFetch matches the body hash committed in the header, BEFORE the
+        // block is stored. A malicious or buggy relay can substitute the body
+        // bytes while leaving the header (and its KES/VRF signatures) intact;
+        // the copy then shares the honest block's hash. The per-component
+        // `bbHash` algorithm is from `Cardano.Ledger.Alonzo.BlockBody`:
+        //   bbHash = blake2b_256( blake2b_256(c_0) || ... || blake2b_256(c_{N-1}) )
+        // where c_i is each body component (tx_bodies, witness_sets,
+        // aux_data, [invalid_txs]) as CBOR-encoded on the wire.
+        //
+        // Haskell checks it in the BlockFetch client, before the volatile
+        // store ever sees the block (ouroboros-network `5f356486ab`,
+        // `Ouroboros/Network/BlockFetch/Client.hs`):
+        //   matchedBlock <- case blockMatchesHeader header block of
+        //     Nothing      -> throwIO BlockFetchProtocolFailureInvalidBody
+        //   -- write it to the volatile block store
+        // Checking after storage left a copy that was stored as a side fork
+        // (`StoredAsFork` returns before any later check) under the honest
+        // hash, so the honest copy was answered `AlreadyKnown`.
+        //
+        // `body_bound_to_header` records whether the check ran and passed. Only
+        // then is a ledger failure a property of the block the header hash
+        // names, and only then may that hash go into the invalid-block cache
+        // (see `reject_invalid_peer_block`). Byron bodies are not checked.
+        let mut body_bound_to_header = false;
+        if block.era.is_shelley_based() {
+            if let Some(raw_cbor) = block.raw_cbor.as_deref() {
+                if let Err(e) =
+                    dugite_consensus::praos::validate_block_body_hash(&block.header, raw_cbor)
+                {
+                    warn!(
+                        peer = %fetched.peer,
+                        slot = block_slot.0,
+                        block = block_number.0,
+                        hash = %block_hash.to_hex(),
+                        error = %e,
+                        "Block body does not match its header — rejecting the block \
+                         before storage (substitution / corruption), block hash NOT \
+                         marked invalid"
+                    );
+                    // A protocol violation by the peer; the header may be
+                    // honest, so its hash stays adoptable.
+                    self.report_peer_fault(fetched.peer);
+                    return;
+                }
+                body_bound_to_header = true;
+            }
+        }
+
         // Store in ChainDB via ChainSelQueue.
         // `fork_replayed` is set to true when the TriggeredFork path has already
         // applied all fork blocks to the ledger; in that case the single-block
@@ -7747,37 +8036,6 @@ impl Node {
                 "Failed to store fetched block — skipping ledger apply"
             );
             return;
-        }
-
-        // Issue #545 E5 (#550): verify that the block body delivered by
-        // BlockFetch matches the body hash committed in the header. A
-        // malicious or buggy relay can substitute the body bytes while
-        // leaving the header (and its KES/VRF signatures) intact. This
-        // check mirrors Haskell's `verifyBlockIntegrity` / `matchesHeaderHash`
-        // called at the decode-and-apply boundary, using the per-component
-        // `bbHash` algorithm from `Cardano.Ledger.Alonzo.BlockBody`:
-        //   bbHash = blake2b_256( blake2b_256(c_0) || ... || blake2b_256(c_{N-1}) )
-        // where c_i is each body component (tx_bodies, witness_sets,
-        // aux_data, [invalid_txs]) as CBOR-encoded on the wire.
-        //
-        // We check AFTER storage because the block is keyed by header hash
-        // in ChainDB; a body-hash mismatch is a data integrity error from
-        // this peer, not a chain-selection issue.
-        if block.era.is_shelley_based() {
-            if let Some(raw_cbor) = block.raw_cbor.as_deref() {
-                if let Err(e) =
-                    dugite_consensus::praos::validate_block_body_hash(&block.header, raw_cbor)
-                {
-                    warn!(
-                        slot = block_slot.0,
-                        block = block_number.0,
-                        hash = %block_hash.to_hex(),
-                        error = %e,
-                        "Block body hash verification failed — rejecting block (substitution / corruption)"
-                    );
-                    return;
-                }
-            }
         }
 
         // When TriggeredFork already replayed all fork blocks (including the
@@ -7942,10 +8200,13 @@ impl Node {
                 let ls = self.ledger_state.read().await;
                 ls.tip.point.clone()
             };
-            self.abandon_failed_fork(
+            // The header itself is invalid, whatever body came with it.
+            self.reject_invalid_peer_block(
+                fetched.peer,
                 block_hash,
                 "apply-time Praos header validation failed",
                 &parent_point,
+                true,
             )
             .await;
             return;
@@ -8178,7 +8439,7 @@ impl Node {
                         self.metrics
                             .treasury_lovelace
                             .store(ls.epochs.treasury.0, std::sync::atomic::Ordering::Relaxed);
-                        let _ = self.ledger_tip_slot_tx.send(local_tip);
+                        self.set_ledger_tip_watch(local_tip);
                     }
                     // Consume pending era transition and propagate to the HFC state machine.
                     if let Some((prev_era, new_era, epoch)) = ls.pending_era_transition.take() {
@@ -8212,24 +8473,32 @@ impl Node {
                     return;
                 }
                 Err(e) => {
-                    // Issue #669 — surface this as a hard operator-actionable
-                    // signal.  The earlier `warn! + return` was indistinguishable
-                    // from a silent network gap: the chain stops advancing but
-                    // there's no metric increment and no error-level entry, so
-                    // monitoring sees only the absence of further "Chain extended"
-                    // lines.  An apply failure on a fetched block is always one
-                    // of:
-                    //   (a) a dugite bug (the network accepts the block; we
-                    //       mis-validate).  Loud ERROR + metric so the operator
-                    //       files an issue instead of mistaking it for upstream
-                    //       silence.  See #668 for the canonical case.
-                    //   (b) a peer feeding bad data.  Same loud signal; the peer
-                    //       is implicitly throttled by the existing fetch-rate
-                    //       controls and follow-up work (#669) will add explicit
-                    //       per-peer disqualification on apply failure.
+                    // The block reached here as `AddedAsTip`: ChainDB's selected
+                    // chain already ends in it, one block ahead of the ledger.
+                    // Haskell handles a ledger failure here exactly like the
+                    // header failure above — the block goes into the invalid-
+                    // block set, the chain stays at its parent, the peer that
+                    // sent it is punished (`ChainSel.validateCandidate`,
+                    // `ValidateLedgerError`). Merely returning left the invalid
+                    // block as the ChainDB tip: re-fetched and re-rejected
+                    // forever, never cached as invalid, and adopted without
+                    // validation by the next restart's replay.
+                    //
+                    // First undo the partial apply, under the lock the apply
+                    // held, so nothing ever sees it.
+                    {
+                        let seq = self.ledger_seq.read().await;
+                        undo_failed_block_apply(&mut ls, &seq, block_slot, &block_hash);
+                    }
+                    let parent_point = ls.tip.point.clone();
+                    drop(ls);
                     self.metrics
                         .block_apply_failures
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    // ERROR, not WARN: on a network cardano-node accepts this
+                    // block, so this is either a peer serving an invalid block
+                    // or a dugite validation bug — the operator must be able to
+                    // tell from the error which one.
                     error!(
                         peer = %fetched.peer,
                         slot = block_slot.0,
@@ -8237,13 +8506,17 @@ impl Node {
                         hash = %block_hash.to_hex(),
                         prev = %block.prev_hash().to_hex(),
                         txs = block.transactions.len(),
-                        "Fetched block failed ledger apply: {e} \
-                         — chain advance halted at this block. \
-                         Investigate the validation error above; the same \
-                         block will be re-fetched from this and other peers \
-                         and will keep failing until the underlying issue is \
-                         resolved."
+                        "Fetched block failed ledger apply: {e} — block marked \
+                         invalid, chain kept at its parent, peer reported"
                     );
+                    self.reject_invalid_peer_block(
+                        fetched.peer,
+                        block_hash,
+                        "ledger apply failed",
+                        &parent_point,
+                        body_bound_to_header,
+                    )
+                    .await;
                     return;
                 }
             }
@@ -8555,9 +8828,16 @@ impl Node {
         // blocks) avoids this entirely.  The O(window) per-block
         // `get_all_fork_tips` scan at 10 k is ~0.6 ms — a >1000 blk/s ceiling,
         // far above the sustained Byron apply rate.
-        let retain_blocks: u64 = std::env::var("DUGITE_VOLATILE_RETAIN")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
+        #[cfg(test)]
+        let retain_override = self.volatile_retain_override;
+        #[cfg(not(test))]
+        let retain_override: Option<u64> = None;
+        let retain_blocks: u64 = retain_override
+            .or_else(|| {
+                std::env::var("DUGITE_VOLATILE_RETAIN")
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+            })
             .unwrap_or(10_000)
             .max(self.consensus.security_param);
 
@@ -9648,17 +9928,6 @@ impl Node {
     // ─── init_fresh_ledger() ─────────────────────────────────────────────────
 
     /// Create a fresh ledger state with genesis configuration applied.
-    /// Read a snapshot's tip slot from its `.meta.json` sidecar, without
-    /// loading the (100 MB+) payload.
-    ///
-    /// Used only to size the UTxO-store completeness check (#989), so a missing
-    /// or unreadable sidecar returning `None` is fine — the caller treats that
-    /// as "no slot known" and skips the check rather than rejecting a snapshot
-    /// it cannot measure.
-    fn peek_snapshot_slot(bin_path: &std::path::Path) -> Option<u64> {
-        dugite_ledger::state::SnapshotMeta::load(bin_path).map(|m| m.slot)
-    }
-
     /// Is the on-disk UTxO store complete enough to trust a ledger snapshot
     /// taken at `snapshot_slot`? (#989)
     ///
@@ -9741,56 +10010,51 @@ impl Node {
         }
     }
 
-    /// Whether the ledger snapshot at `snapshot_path` can be loaded on top of
-    /// the LSM UTxO store at `utxo_path`: the store must be in this binary's
-    /// value layout, then pass [`Self::utxo_store_is_usable`].
+    /// Whether the LSM UTxO store at `store_dir` is in this binary's value
+    /// layout. A store in an older layout is unusable at ANY snapshot slot:
+    /// every value would decode as the wrong layout. The caller wipes it.
     ///
-    /// A store in an older value layout is unusable at ANY slot: every value
-    /// would decode as the wrong layout. It is checked before the slot
-    /// shortcuts of `utxo_store_is_usable`, which would otherwise wave such a
-    /// store through, and the caller wipes it.
-    ///
-    /// What happens to the snapshot depends on whether it uses that store:
+    /// When it is not, every ledger snapshot in `database_path` that reads the
+    /// store is quarantined here, before any is chosen to start from:
     ///
     /// * An LSM snapshot holds no UTxOs; it describes the store being wiped.
-    ///   It is quarantined. Left in place it would be loaded again on top of
-    ///   whatever store exists next: by an older binary after a downgrade,
-    ///   which checks no marker, it would be paired with the rebuilt store and
-    ///   read its values in the old layout.
+    ///   Left in place it would be loaded again on top of whatever store
+    ///   exists next: by an older binary after a downgrade, which checks no
+    ///   marker, it would be paired with the rebuilt store and read its values
+    ///   in the old layout.
     /// * An in-memory snapshot (`mithril-import` writes one) carries its UTxOs
     ///   inline and never reads the store. It is kept, and the wiped store is
-    ///   refilled from it.
-    fn snapshot_and_utxo_store_are_usable(
-        snapshot_path: &std::path::Path,
-        utxo_path: &std::path::Path,
-        utxo_cfg: &dugite_storage::UtxoConfig,
-        snapshot_slot: u64,
-    ) -> StorePairing {
-        if let Err(e) = dugite_ledger::utxo_store::UtxoStore::check_schema(utxo_path) {
-            if Self::snapshot_carries_inline_utxos(snapshot_path) {
-                warn!(
-                    path = %utxo_path.display(),
-                    snapshot_slot,
-                    "UTxO store cannot be used with this node: {e} — the ledger snapshot \
-                     carries its own UTxOs, so it is kept and the store is wiped and \
-                     rebuilt from it."
-                );
-                return StorePairing::WipeStoreKeepSnapshot;
+    ///   refilled from it; [`Self::kept_snapshot_carries_utxos`] then holds it
+    ///   to having some.
+    fn utxo_store_schema_is_current(
+        database_path: &std::path::Path,
+        store_dir: &std::path::Path,
+    ) -> bool {
+        // Only a marker that names another layout condemns the store. A store
+        // that cannot be read at all is left to the open below, which refuses
+        // to start without the UTxO set instead of quarantining the snapshots.
+        let e = match dugite_ledger::utxo_store::UtxoStore::check_schema(store_dir) {
+            Err(e @ dugite_ledger::utxo_store::UtxoStoreError::SchemaMismatch { .. }) => e,
+            _ => return true,
+        };
+        let (mut kept, mut quarantined) = (0usize, 0usize);
+        for file in start_point::ledger_snapshot_files(database_path) {
+            if Self::snapshot_carries_inline_utxos(&file.path) {
+                kept += 1;
+            } else {
+                LedgerState::quarantine_snapshot(&file.path);
+                quarantined += 1;
             }
-            warn!(
-                path = %utxo_path.display(),
-                snapshot_slot,
-                "UTxO store cannot be used with this node: {e} — quarantining the \
-                 ledger snapshot, wiping the store and replaying from genesis."
-            );
-            LedgerState::quarantine_snapshot(snapshot_path);
-            return StorePairing::Unusable;
         }
-        if Self::utxo_store_is_usable(utxo_path, utxo_cfg, snapshot_slot) {
-            StorePairing::Usable
-        } else {
-            StorePairing::Unusable
-        }
+        warn!(
+            path = %store_dir.display(),
+            quarantined,
+            kept,
+            "UTxO store cannot be used with this node: {e} — wiping it. The ledger \
+             snapshots that read it are quarantined; one that carries its own UTxOs \
+             is kept and the store is rebuilt from it."
+        );
+        false
     }
 
     /// Whether the snapshot at `snapshot_path` carries its UTxOs inline, so
@@ -9831,7 +10095,7 @@ impl Node {
     /// A snapshot kept only because it carries its own UTxOs must load with a
     /// non-empty inline UTxO set. Without one, the wiped store would leave the
     /// node at the snapshot's tip with no UTxOs at all: quarantine it, and the
-    /// caller starts from a fresh ledger and replays.
+    /// caller tries an older snapshot, then replays from genesis.
     fn kept_snapshot_carries_utxos(
         snapshot_path: &std::path::Path,
         state: LedgerState,
@@ -10372,6 +10636,11 @@ impl Node {
             Some(c) => c,
             None => return, // relay-only mode
         };
+        // A halted ledger is on a tip the chain has left: forging on it
+        // would extend a dead fork.
+        if self.ledger_halted().is_some() {
+            return;
+        }
 
         let current_slot = wall_clock_slot.0;
 
@@ -11295,6 +11564,16 @@ impl Node {
                             delta
                         }
                         Err(e) => {
+                            // Undo the partial apply before anything else sees it.
+                            {
+                                let seq = self.ledger_seq.read().await;
+                                undo_failed_block_apply(
+                                    &mut ls,
+                                    &seq,
+                                    next_slot,
+                                    &block.header.header_hash,
+                                );
+                            }
                             // Haskell: TraceForgedInvalidBlock (Error) — own block failed validation.
                             error!(
                                 target: "forge",
@@ -11462,7 +11741,17 @@ impl Node {
 // ─── Tests ───────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
+mod body_binding_tests;
+#[cfg(test)]
 mod era_tag_tests;
+#[cfg(test)]
+mod rollback_window_tests;
+#[cfg(test)]
+mod start_point_tests;
+#[cfg(test)]
+mod startup_replay_tests;
+#[cfg(test)]
+mod utxo_pairing_tests;
 
 #[cfg(test)]
 mod tests {
@@ -11478,23 +11767,34 @@ mod tests {
     use dugite_primitives::time::{BlockNo, SlotNo};
 
     /// #1275 — a UTxO store written before native reference scripts kept
-    /// their original bytes (no schema marker) is unusable at every snapshot
-    /// slot, including the low slots the size heuristic waves through, and the
-    /// ledger snapshot that came with it is quarantined so nothing loads it
-    /// again. A current store stays usable and its snapshot stays in place.
+    /// their original bytes (no schema marker) is unusable whatever the
+    /// snapshot slot, and every ledger snapshot that reads it is quarantined
+    /// so nothing loads it again. A snapshot that carries its own UTxOs, with
+    /// a sidecar that describes it, is kept. A current store, and a database
+    /// with no store yet, are usable and keep their snapshots.
     #[test]
     fn utxo_store_in_an_older_value_layout_is_not_usable() {
         use super::Node;
         let cfg = dugite_storage::UtxoConfig::default();
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("utxo-store");
-        let snapshot = dir.path().join("ledger-snapshot.bin");
+        let db = dir.path();
+        let path = db.join("utxo-store");
+        let snapshot = db.join("ledger-snapshot-epoch57-slot5000000.bin");
+        let older = db.join("ledger-snapshot-epoch1-slot80.bin");
+        let quarantine = |p: &std::path::Path, v: u8| {
+            let mut s = p.as_os_str().to_owned();
+            s.push(format!(".v{v}-unreadable"));
+            std::path::PathBuf::from(s)
+        };
         // A v39 snapshot as the previous binary wrote it: framing and version byte.
         let mut v39 = b"DUGT".to_vec();
         v39.push(39);
         v39.extend_from_slice(&[0u8; 40]);
         std::fs::write(&snapshot, &v39).unwrap();
-        let quarantined = dir.path().join("ledger-snapshot.bin.v39-unreadable");
+        std::fs::write(&older, &v39).unwrap();
+
+        // No store yet: nothing to wipe.
+        assert!(Node::utxo_store_schema_is_current(db, &path));
         drop(
             dugite_ledger::utxo_store::UtxoStore::open_with_config(
                 &path,
@@ -11504,64 +11804,53 @@ mod tests {
             )
             .unwrap(),
         );
-        // An empty current store passes at the slots that require no minimum size.
-        for slot in [0, 5_000_000] {
-            assert_eq!(
-                Node::snapshot_and_utxo_store_are_usable(&snapshot, &path, &cfg, slot),
-                super::StorePairing::Usable,
-                "a current store is usable at slot {slot}"
-            );
-            assert!(snapshot.exists(), "a usable pair keeps its snapshot");
-        }
+        assert!(Node::utxo_store_schema_is_current(db, &path));
+        assert!(
+            snapshot.exists() && older.exists(),
+            "a usable store keeps its snapshots"
+        );
 
         // The store as a pre-#1275 binary left it: same files, no marker.
+        // Every snapshot that reads it goes, the low-slot one included.
         std::fs::remove_file(path.join(dugite_ledger::utxo_store::SCHEMA_FILE)).unwrap();
-        for slot in [0, 5_000_000, 120_000_000] {
-            std::fs::write(&snapshot, &v39).unwrap();
-            assert_eq!(
-                Node::snapshot_and_utxo_store_are_usable(&snapshot, &path, &cfg, slot),
-                super::StorePairing::Unusable,
-                "an old-layout store must be rejected at slot {slot}"
-            );
-            assert!(
-                !snapshot.exists(),
-                "the snapshot of a rejected store must not stay loadable (slot {slot})"
-            );
-            assert_eq!(std::fs::read(&quarantined).unwrap(), v39);
-            std::fs::remove_file(&quarantined).unwrap();
+        assert!(!Node::utxo_store_schema_is_current(db, &path));
+        for p in [&snapshot, &older] {
+            assert!(!p.exists(), "{} must not stay loadable", p.display());
+            assert_eq!(std::fs::read(quarantine(p, 39)).unwrap(), v39);
+            std::fs::remove_file(quarantine(p, 39)).unwrap();
         }
+        assert!(
+            start_point_files_are_empty(db),
+            "no snapshot is left to start from"
+        );
 
         // An in-memory snapshot carries its UTxOs inline and never reads the
-        // store: the stale store is wiped, and the snapshot is kept. Its
-        // sidecar must describe this very file: the sidecar checksum is the
-        // header's payload checksum (bytes 5..37).
+        // store: it is kept. Its sidecar must describe this very file: the
+        // sidecar checksum is the header's payload checksum (bytes 5..37).
         let mut mem40 = b"DUGT".to_vec();
         mem40.push(40);
         mem40.extend_from_slice(&[0x5a; 32]);
         mem40.extend_from_slice(&[0u8; 8]);
         std::fs::write(&snapshot, &mem40).unwrap();
-        let quarantined40 = dir.path().join("ledger-snapshot.bin.v40-unreadable");
         let meta = dugite_ledger::SnapshotMeta {
             backend: dugite_ledger::SnapshotBackend::DugiteMem
                 .as_tag()
                 .to_string(),
             snapshot_version: 40,
             slot: 5_000_000,
-            epoch: 0,
+            epoch: 57,
             utxo_count: 1,
             state_checksum: "5a".repeat(32),
+            tip_hash: None,
         };
         meta.write_atomic(&snapshot).unwrap();
-        assert_eq!(
-            Node::snapshot_and_utxo_store_are_usable(&snapshot, &path, &cfg, 5_000_000),
-            super::StorePairing::WipeStoreKeepSnapshot,
-        );
+        assert!(!Node::utxo_store_schema_is_current(db, &path));
         assert_eq!(
             std::fs::read(&snapshot).unwrap(),
             mem40,
             "the snapshot stays in place"
         );
-        assert!(!quarantined40.exists());
+        assert!(!quarantine(&snapshot, 40).exists());
 
         // A stale in-memory sidecar beside a different `.bin` (the `.bin` is
         // renamed into place before its sidecar is written, and a failed
@@ -11572,13 +11861,10 @@ mod tests {
             ..meta.clone()
         };
         stale.write_atomic(&snapshot).unwrap();
-        assert_eq!(
-            Node::snapshot_and_utxo_store_are_usable(&snapshot, &path, &cfg, 5_000_000),
-            super::StorePairing::Unusable,
-        );
+        assert!(!Node::utxo_store_schema_is_current(db, &path));
         assert!(!snapshot.exists());
-        assert_eq!(std::fs::read(&quarantined40).unwrap(), mem40);
-        std::fs::remove_file(&quarantined40).unwrap();
+        assert_eq!(std::fs::read(quarantine(&snapshot, 40)).unwrap(), mem40);
+        std::fs::remove_file(quarantine(&snapshot, 40)).unwrap();
 
         // An LSM snapshot uses the store, so it is quarantined with it.
         std::fs::write(&snapshot, &mem40).unwrap();
@@ -11589,14 +11875,15 @@ mod tests {
             ..meta
         };
         lsm.write_atomic(&snapshot).unwrap();
-        assert_eq!(
-            Node::snapshot_and_utxo_store_are_usable(&snapshot, &path, &cfg, 5_000_000),
-            super::StorePairing::Unusable,
-        );
+        assert!(!Node::utxo_store_schema_is_current(db, &path));
         assert!(!snapshot.exists());
     }
 
-    /// A snapshot kept only for its inline UTxOs (`StorePairing::WipeStoreKeepSnapshot`)
+    fn start_point_files_are_empty(db: &std::path::Path) -> bool {
+        super::start_point::ledger_snapshot_files(db).is_empty()
+    }
+
+    /// A snapshot kept only for its inline UTxOs, beside a wiped store,
     /// must load with some: otherwise the wiped store would leave the node at the
     /// snapshot's tip with an empty UTxO set. It is quarantined instead, and the
     /// caller replays from a fresh ledger. A snapshot loaded on top of a usable
@@ -11649,58 +11936,28 @@ mod tests {
         assert!(snapshot.exists());
     }
 
-    /// #1057 — a tip-snapshot is not a valid LedgerSeq anchor when nothing has been
-    /// flushed to the ImmutableDB.
-    ///
-    /// The case that matters is the THIRD one. Accepting a volatile-tip snapshot
-    /// anchors the LedgerSeq at that tip with an empty volatile window, so
-    /// `find_rollback_n` can reach nothing below it and a chain diverging at genesis
-    /// stays unreachable no matter how much longer it is — the node comes up wedged
-    /// and stays wedged. cardano-node cannot land in that state because it snapshots
-    /// the LedgerDB *anchor*, so with nothing immutable its snapshot IS genesis.
+    /// The Phase-1 survey switch is refused beside block-producer credentials,
+    /// and a database it marked is refused without it.
     #[test]
-    fn tip_snapshot_is_not_a_valid_anchor_when_immutable_db_is_empty() {
-        use super::Node;
-
-        // Anything flushed ⇒ dugite's existing behaviour is untouched, at any slot,
-        // including an unreadable one.
-        assert!(
-            Node::snapshot_is_a_valid_anchor(false, Some(0)),
-            "a non-empty ImmutableDB must keep accepting snapshots"
-        );
-        assert!(
-            Node::snapshot_is_a_valid_anchor(false, Some(119_084_816)),
-            "a non-empty ImmutableDB must keep accepting a deep snapshot"
-        );
-        assert!(
-            Node::snapshot_is_a_valid_anchor(false, None),
-            "a non-empty ImmutableDB is unaffected by an unreadable slot"
-        );
-
-        // Nothing flushed: NO snapshot slot qualifies as the genesis anchor.
-        //
-        // Slot 0 is deliberately rejected too. A snapshot taken AFTER applying a real
-        // block in slot 0 also reports slot 0, so accepting it would reinstate the wedge
-        // in miniature — an anchor one block above Origin with an empty window. A
-        // genuinely fresh ledger has no snapshot file at all and never reaches here.
-        assert!(
-            !Node::snapshot_is_a_valid_anchor(true, Some(0)),
-            "slot 0 may be the state AFTER a real slot-0 block, so it is not provably \
-             the genesis anchor"
-        );
-        assert!(
-            !Node::snapshot_is_a_valid_anchor(true, Some(1)),
-            "with an empty ImmutableDB even a slot-1 snapshot is a volatile tip"
-        );
-        assert!(
-            !Node::snapshot_is_a_valid_anchor(true, Some(80)),
-            "the devnet reproduction: 6 blocks, nothing flushed, snapshot at slot 80"
-        );
-        // FAIL CLOSED: an unreadable slot must not be read as "genesis anchor".
-        assert!(
-            !Node::snapshot_is_a_valid_anchor(true, None),
-            "an unreadable snapshot slot must force the replay, not skip it"
-        );
+    fn phase1_survey_start_rule() {
+        use super::phase1_survey_start_check as check;
+        // (survey, producer, tainted) -> allowed
+        for (survey, producer, tainted, ok) in [
+            (false, false, false, true),
+            (false, true, false, true),
+            (true, false, false, true),
+            (true, false, true, true),
+            (true, true, false, false),
+            (true, true, true, false),
+            (false, false, true, false),
+            (false, true, true, false),
+        ] {
+            assert_eq!(
+                check(survey, producer, tainted).is_ok(),
+                ok,
+                "survey={survey} producer={producer} tainted={tainted}"
+            );
+        }
     }
 
     /// #768 apply-stall predicate matrix.
@@ -12190,6 +12447,65 @@ mod tests {
         assert!(config.shelley_genesis_hash.is_none());
         assert!(config.alonzo_genesis_hash.is_none());
         assert!(config.conway_genesis_hash.is_none());
+    }
+
+    /// A block's hash may be cached as invalid only when its body is proven to
+    /// be the one its header commits to; otherwise a peer serving a corrupted
+    /// body for an honest header could blacklist the honest block.
+    #[test]
+    fn test_body_bound_to_header_only_for_a_checked_matching_body() {
+        let path = format!(
+            "{}/../dugite-serialization/tests/test_vectors/conway.hex",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let cbor =
+            hex::decode(std::fs::read_to_string(&path).expect("fixture").trim()).expect("hex");
+        let block = dugite_serialization::decode_block(&cbor).expect("decode");
+        assert!(block.raw_cbor.is_some(), "the decoder keeps the raw bytes");
+        assert!(
+            super::body_bound_to_header(&block),
+            "the honest body is bound"
+        );
+
+        // Swap the aux-data and invalid-txs components: the framing stays
+        // valid, the body hash does not.
+        let comps = dugite_serialization::extract_block_body_components(&cbor).expect("components");
+        let aux_off = comps[2].as_ptr() as usize - cbor.as_ptr() as usize;
+        let inv_off = comps[3].as_ptr() as usize - cbor.as_ptr() as usize;
+        let mut tampered = cbor[..aux_off].to_vec();
+        tampered.extend_from_slice(comps[3]);
+        tampered.extend_from_slice(comps[2]);
+        tampered.extend_from_slice(&cbor[inv_off + comps[3].len()..]);
+        let mut substituted = block.clone();
+        substituted.raw_cbor = Some(tampered);
+        assert!(
+            !super::body_bound_to_header(&substituted),
+            "a substituted body is not bound"
+        );
+
+        let mut no_raw = block.clone();
+        no_raw.raw_cbor = None;
+        assert!(
+            !super::body_bound_to_header(&no_raw),
+            "an unchecked body is not bound"
+        );
+
+        // The stored-bytes form, which the startup and fork replays use.
+        assert!(super::stored_body_bound_to_header(&block, &cbor));
+        assert!(!super::stored_body_bound_to_header(
+            &substituted,
+            substituted.raw_cbor.as_deref().unwrap()
+        ));
+
+        let mut byron = block;
+        byron.era = dugite_primitives::era::Era::Byron;
+        assert!(
+            !super::body_bound_to_header(&byron),
+            "a Byron body is never bound"
+        );
+        // A fork replay must not condemn a Byron hash even when the stored
+        // bytes would pass a Shelley body-hash check.
+        assert!(!super::stored_body_bound_to_header(&byron, &cbor));
     }
 
     /// Regression test: BlockProvider methods must not panic when called

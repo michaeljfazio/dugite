@@ -2,7 +2,6 @@
 //! and the Shelley transition epoch lookup used to correctly compute slot numbers
 //! on networks that started with a Byron era.
 
-use dugite_primitives::block::Point;
 use std::path::PathBuf;
 use tracing::{debug, error, warn};
 
@@ -206,85 +205,6 @@ pub(crate) fn snapshot_backend_for_ledger(
     }
 }
 
-/// Remove old epoch snapshots in `database_path`, keeping only the `keep`
-/// most recent. Free function so it is reachable from a `spawn_blocking`
-/// task without `&Node` (issue #649 — Phase B of the offloaded snapshot
-/// write).
-pub(crate) fn prune_old_snapshots_in_dir(
-    database_path: &std::path::Path,
-    keep: usize,
-    // #762: the newest snapshot whose tip slot is `<=` this floor (the
-    // ImmutableDB tip / flush point) is PROTECTED from pruning, so a restart
-    // always retains at least one snapshot that can be replayed forward from
-    // ChainDB even when the VolatileDB is lost (e.g. a crash before the WAL
-    // fsync, or a flush that lagged far behind the live tip). Without this
-    // guard, a slow ValidateAll sync — where every snapshot is taken at the
-    // live (volatile) tip far above the immutable tip — leaves ALL snapshots
-    // stranded above the immutable tip; on restart they cannot be replayed and
-    // the node wedges. `None` disables the floor guard (used in unit tests).
-    immutable_tip_slot: Option<u64>,
-) {
-    // (epoch, slot, path); slot is 0 for the legacy "epochN.bin" name format.
-    let mut snapshots: Vec<(u64, u64, PathBuf)> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(database_path) {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            if let Some(rest) = name_str.strip_prefix("ledger-snapshot-epoch") {
-                if let Some(epoch_str) = rest.strip_suffix(".bin") {
-                    // Handle both "5" (legacy) and "5-slot12345" (new) formats.
-                    let mut parts = epoch_str.splitn(2, "-slot");
-                    let epoch_part = parts.next().unwrap_or(epoch_str);
-                    let slot = parts
-                        .next()
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .unwrap_or(0);
-                    if let Ok(epoch) = epoch_part.parse::<u64>() {
-                        snapshots.push((epoch, slot, entry.path()));
-                    }
-                }
-            }
-        }
-    }
-
-    // #762: identify the newest snapshot at-or-below the immutable tip — the
-    // restart-recovery anchor — and spare it from pruning regardless of age.
-    let protected: Option<PathBuf> = immutable_tip_slot.and_then(|floor| {
-        snapshots
-            .iter()
-            .filter(|(_, slot, _)| *slot > 0 && *slot <= floor)
-            .max_by_key(|(_, slot, _)| *slot)
-            .map(|(_, _, p)| p.clone())
-    });
-
-    if snapshots.len() > keep {
-        snapshots.sort_by_key(|(epoch, _, _)| *epoch);
-        let to_remove = snapshots.len() - keep;
-        for (epoch, _slot, path) in snapshots.into_iter().take(to_remove) {
-            if protected.as_ref() == Some(&path) {
-                debug!(
-                    epoch,
-                    "Sparing restart-recovery snapshot (<= immutable tip) from prune"
-                );
-                continue;
-            }
-            if let Err(e) = std::fs::remove_file(&path) {
-                warn!(epoch, "Failed to remove old snapshot: {e}");
-            } else {
-                debug!(epoch, "Pruned old ledger snapshot");
-            }
-            // Remove the backend meta sidecar alongside the `.bin` (a missing
-            // sidecar — e.g. a pre-meta snapshot — is benign: NotFound ignored).
-            let meta_path = dugite_ledger::SnapshotMeta::sidecar_path(&path);
-            match std::fs::remove_file(&meta_path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => warn!(epoch, "Failed to remove old snapshot meta sidecar: {e}"),
-            }
-        }
-    }
-}
-
 /// Update `latest_path` to reference the same inode as `epoch_path` via a
 /// hardlink (issue #648).
 ///
@@ -336,6 +256,33 @@ pub(crate) fn link_latest_snapshot(
     Ok(())
 }
 
+/// Write a ledger snapshot now, under the name the start-point choice reads,
+/// with the UTxO store snapshot that pairs with it saved FIRST (see
+/// [`dugite_ledger::LedgerState::save_utxo_snapshot`]), and point
+/// `ledger-snapshot.bin` at it. Synchronous: for the replay paths, which
+/// hold the ledger and have no snapshot worker. Nothing is pruned.
+pub(crate) fn save_snapshot_files(
+    ls: &mut dugite_ledger::LedgerState,
+    database_path: &std::path::Path,
+) -> Result<PathBuf, String> {
+    if let Err(e) = ls.save_utxo_snapshot() {
+        // The ledger file is still written: without its store snapshot it
+        // is not a start point, and the store is at least flushed.
+        error!("Failed to save the UTxO store snapshot: {e}");
+    }
+    let slot = ls.tip.point.slot().map(|s| s.0).unwrap_or(0);
+    let path = super::start_point::ledger_snapshot_path(database_path, ls.epoch.0, slot);
+    ls.save_snapshot(&path)
+        .map_err(|e| format!("write ledger snapshot {}: {e}", path.display()))?;
+    if let Err(e) = link_latest_snapshot(
+        &path,
+        &database_path.join(super::start_point::LATEST_SNAPSHOT),
+    ) {
+        error!("Failed to hardlink latest ledger snapshot: {e}");
+    }
+    Ok(path)
+}
+
 // ─── Node impl: snapshot persistence ─────────────────────────────────────────
 
 impl Node {
@@ -346,6 +293,10 @@ impl Node {
     /// cardano-lsm has no WAL — without this flush, all UTxO data is lost
     /// on restart.
     pub async fn save_ledger_snapshot(&self) {
+        // A halted ledger is on a tip the chain has left; see `halt_ledger`.
+        if self.ledger_halted().is_some() {
+            return;
+        }
         // Phase A — under the `LedgerState` write lock (issue #649). Keep
         // this short: LSM flush + opcert/diff bookkeeping + cheap clone of
         // the bincode wire view (Arc::clone for the big shared maps).
@@ -407,19 +358,12 @@ impl Node {
         };
 
         let database_path = self.database_path.clone();
-        let max_snapshots = self.snapshot_policy.max_snapshots + 1;
-        // #762: the ImmutableDB tip is the flush point. The prune floor guard
-        // keeps the newest snapshot at-or-below it so a restart always has a
-        // replayable recovery anchor (see prune_old_snapshots_in_dir).
-        let immutable_tip_slot = self
-            .chain_db
-            .read()
-            .await
-            .get_immutable_tip_point()
-            .and_then(|p| p.slot())
-            .map(|s| s.0);
-        let epoch_path = database_path.join(format!("ledger-snapshot-epoch{epoch}-slot{slot}.bin"));
-        let latest_path = database_path.join("ledger-snapshot.bin");
+        let max_snapshots = self.snapshot_policy.max_snapshots;
+        // The start point a restart would use: it and every newer snapshot
+        // are kept (see `start_point::prune_snapshots`).
+        let prune_floor = self.snapshot_prune_floor().await;
+        let epoch_path = super::start_point::ledger_snapshot_path(&database_path, epoch, slot);
+        let latest_path = database_path.join(super::start_point::LATEST_SNAPSHOT);
 
         // Phase B — off the tokio worker pool. Bincode walk + hashing +
         // buffered disk write + atomic rename + latest.bin hardlink +
@@ -440,7 +384,7 @@ impl Node {
                 // `latest.bin` is missing.
                 error!("Failed to hardlink latest ledger snapshot: {e}");
             }
-            prune_old_snapshots_in_dir(&database_path, max_snapshots, immutable_tip_slot);
+            super::start_point::prune_snapshots(&database_path, prune_floor, max_snapshots);
             Ok(bytes)
         })
         .await;
@@ -484,6 +428,9 @@ impl Node {
         let Some(tx) = self.snapshot_tx.as_ref() else {
             return SnapshotEnqueue::Closed;
         };
+        if self.ledger_halted().is_some() {
+            return SnapshotEnqueue::Closed;
+        }
         // Pre-flight check: avoid the multi-hundred-ms HashMap clones
         // in Phase A when the worker is busy. Without this guard a
         // wedged disk would force every apply path to clone + discard.
@@ -493,20 +440,11 @@ impl Node {
             return SnapshotEnqueue::Skipped;
         }
 
-        // #762: capture the ImmutableDB tip (flush point) BEFORE the ledger
-        // write lock to avoid a lock-order inversion (chain_db is always
-        // acquired before ledger_state on the apply path). Threaded into the
-        // snapshot worker's prune floor guard so the newest snapshot at-or-
-        // below the immutable tip is never pruned — guaranteeing a restart-
-        // recoverable anchor even when the live (volatile) tip races far ahead.
-        let immutable_tip_slot = self
-            .chain_db
-            .read()
-            .await
-            .get_immutable_tip_point()
-            .and_then(|p| p.slot())
-            .map(|s| s.0)
-            .unwrap_or(0);
+        // The start point a restart would use, decided from the ChainDB
+        // BEFORE the ledger write lock (chain_db is always acquired before
+        // ledger_state on the apply path). The worker keeps it and every
+        // newer snapshot (see `start_point::prune_snapshots`).
+        let prune_floor = self.snapshot_prune_floor().await;
 
         // Phase A — under the ledger write lock. LSM flush (sub-second
         // on preview, ~1–2 s on mainnet under churn) + Arc::clone
@@ -541,7 +479,7 @@ impl Node {
                 slot: ls.tip.point.slot().map(|s| s.0).unwrap_or(0),
                 utxo_count: ls.utxo.utxo_set.len(),
                 backend: snapshot_backend_for_ledger(&ls),
-                immutable_tip_slot,
+                prune_floor,
             }
             // ── LOCK RELEASED HERE ──
         };
@@ -566,234 +504,16 @@ impl Node {
         }
     }
 
-    /// Find the best epoch snapshot for a rollback to the given slot.
-    ///
-    /// Returns the path to the most recent snapshot whose ledger tip is at or
-    /// before `rollback_slot` **and** whose tip is on the canonical ImmutableDB
-    /// chain.  Falls back to `ledger-snapshot.bin` if no epoch snapshot
-    /// qualifies.
-    ///
-    /// `chain_db` is optional; when `Some`, each candidate snapshot's tip hash
-    /// is verified against the ImmutableDB canonical chain.  Fork snapshots are
-    /// skipped with a warning so they cannot be used as rollback base states.
-    /// When `None` (e.g. ChainDB not yet initialised), the canonicality check
-    /// is skipped and any snapshot at or before the rollback slot is accepted.
-    pub fn find_best_snapshot_for_rollback(
-        &self,
-        rollback_slot: u64,
-        chain_db: Option<&dugite_storage::ChainDB>,
-    ) -> Option<std::path::PathBuf> {
-        // Collect all epoch-numbered snapshots (sorted newest first)
-        let mut epoch_snapshots: Vec<(u64, PathBuf)> = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(&self.database_path) {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let name_str = name.to_string_lossy();
-                if let Some(rest) = name_str.strip_prefix("ledger-snapshot-epoch") {
-                    if let Some(epoch_str) = rest.strip_suffix(".bin") {
-                        let epoch_part = epoch_str.split("-slot").next().unwrap_or(epoch_str);
-                        if let Ok(epoch) = epoch_part.parse::<u64>() {
-                            epoch_snapshots.push((epoch, entry.path()));
-                        }
-                    }
-                }
-            }
-        }
-        // Sort by epoch descending (newest first)
-        epoch_snapshots.sort_by_key(|r| std::cmp::Reverse(r.0));
-
-        // Try each epoch snapshot to find one at or before the rollback slot.
-        // We need to actually load the snapshot to check its slot (epoch number alone
-        // isn't enough since the snapshot slot could be anywhere in the epoch).
-        // To avoid loading huge snapshots just to check, use a heuristic:
-        // epoch * epoch_length gives approximate slot. If epoch is clearly too new, skip.
-        let epoch_length = {
-            // Use a rough estimate; we don't need exact precision here
-            if let Some(ref genesis) = self.shelley_genesis {
-                genesis.epoch_length
-            } else {
-                86400
-            }
-        };
-
-        for (epoch, path) in &epoch_snapshots {
-            // Heuristic: if epoch * epoch_length > rollback_slot + epoch_length, skip
-            // (snapshot is definitely beyond the rollback point)
-            let approx_slot = epoch * epoch_length;
-            if approx_slot > rollback_slot + epoch_length {
-                continue;
-            }
-
-            // This snapshot might work — try loading to check exact slot
-            match dugite_ledger::LedgerState::load_snapshot(path) {
-                Ok(state) => {
-                    let snap_slot = state.tip.point.slot().map(|s| s.0).unwrap_or(0);
-                    if snap_slot <= rollback_slot {
-                        // Additionally verify that the snapshot tip is on the canonical
-                        // ImmutableDB chain.  A fork snapshot (tip hash not in
-                        // ImmutableDB) would produce permanently corrupt state if used
-                        // as a rollback base — genesis-replayed UTxOs would coexist with
-                        // the fork UTxOs already in the store.
-                        let is_canonical =
-                            is_snapshot_canonical(snap_slot, &state.tip.point, chain_db);
-                        if is_canonical {
-                            debug!(
-                                epoch,
-                                snap_slot,
-                                rollback_slot,
-                                "Found suitable canonical epoch snapshot for rollback"
-                            );
-                            return Some(path.clone());
-                        } else {
-                            warn!(
-                                epoch,
-                                snap_slot,
-                                "Epoch snapshot tip is on a fork — skipping for rollback"
-                            );
-                        }
-                    }
-                }
-                Err(e) => {
-                    warn!(epoch, "Failed to load epoch snapshot: {e}");
-                }
-            }
-        }
-
-        // Fall back to latest snapshot
-        let latest = self.database_path.join("ledger-snapshot.bin");
-        if latest.exists() {
-            // Check if it's usable (at or before rollback point) and canonical.
-            if let Ok(state) = dugite_ledger::LedgerState::load_snapshot(&latest) {
-                let snap_slot = state.tip.point.slot().map(|s| s.0).unwrap_or(0);
-                if snap_slot <= rollback_slot {
-                    let is_canonical = is_snapshot_canonical(snap_slot, &state.tip.point, chain_db);
-                    if is_canonical {
-                        return Some(latest);
-                    } else {
-                        warn!(
-                            snap_slot,
-                            "Latest ledger-snapshot.bin tip is on a fork — skipping for rollback"
-                        );
-                    }
-                }
-            }
-        }
-
-        None
-    }
-}
-
-// ─── Snapshot canonicality helper ────────────────────────────────────────────
-
-/// Verify that a ledger snapshot tip is on the canonical ChainDB chain.
-///
-/// Returns `true` when:
-///   - `snap_slot` is 0 (origin — always canonical)
-///   - `chain_db` is `None` (no DB to check against — assume canonical)
-///   - The snapshot slot is strictly beyond the overall ChainDB tip (ImmutableDB +
-///     VolatileDB selected chain) — genuinely ahead, e.g. after a Mithril import
-///     where the ledger was fast-forwarded ahead of synced blocks
-///   - The canonical chain (ImmutableDB or VolatileDB selected chain) has the
-///     same block hash at `snap_slot`
-///
-/// Returns `false` when the canonical chain has a *different* block at
-/// `snap_slot` (or no block at that exact slot, meaning it was an empty slot
-/// in the canonical chain and the snapshot block is a fork block).
-///
-/// **Volatile-range fix**: the previous implementation used only the
-/// ImmutableDB tip as the upper bound, provisionally accepting any snapshot
-/// whose slot was above the ImmutableDB tip — including forged-but-not-adopted
-/// blocks that sit in the gap between the ImmutableDB tip and the VolatileDB
-/// canonical tip.  This caused BP forks at epoch boundary (or mid-epoch) to
-/// survive node restart: the forged block's slot was above the ImmutableDB
-/// tip, so the check returned `true` without verifying it against the
-/// VolatileDB selected chain.
-///
-/// Fix: use the overall ChainDB tip (max of ImmutableDB + VolatileDB) as the
-/// provisional-accept boundary.  For slots within the volatile region but
-/// known to ChainDB, `get_block_at_or_after_slot` queries the VolatileDB
-/// *selected chain* (canonical path only, not orphaned forks) and correctly
-/// detects hash mismatches caused by forged-but-rejected blocks.
-///
-/// Called by `find_best_snapshot_for_rollback` and the startup snapshot loader
-/// to prevent fork snapshots from being used as ledger base states.
-pub(crate) fn is_snapshot_canonical(
-    snap_slot: u64,
-    tip_point: &Point,
-    chain_db: Option<&dugite_storage::ChainDB>,
-) -> bool {
-    if snap_slot == 0 {
-        return true; // Origin is always canonical
-    }
-    let snap_hash = match tip_point.hash() {
-        Some(h) => *h,
-        None => return true, // No hash to verify — assume canonical
-    };
-    let db = match chain_db {
-        Some(db) => db,
-        None => return true, // No ChainDB available — skip check
-    };
-
-    // Use the overall ChainDB tip (max of ImmutableDB tip and VolatileDB
-    // selected chain tip) as the accept-provisionally boundary.
-    //
-    // The previous code used only `imm_tip_slot` here, which meant that any
-    // snapshot whose slot was above the ImmutableDB tip (but within the
-    // VolatileDB range) was unconditionally accepted.  That allowed a
-    // forged-but-not-adopted block to survive as a "canonical" snapshot tip
-    // across node restarts, because the forged slot was above the ImmutableDB
-    // tip but the VolatileDB selected chain already had the canonical block.
-    let db_tip_slot = db.get_tip().point.slot().map(|s| s.0).unwrap_or(0);
-
-    if snap_slot > db_tip_slot {
-        // Snapshot is genuinely ahead of all known ChainDB data.
-        // This is the expected state after a Mithril import — the ledger was
-        // fast-forwarded to a slot for which we have not yet synced blocks.
-        // Accept provisionally; the missing blocks will be fetched from peers.
-        return true;
-    }
-
-    // Snapshot slot is within the range covered by ChainDB (ImmutableDB or
-    // VolatileDB selected chain).  `get_block_at_or_after_slot` queries both
-    // stores, returning only blocks on the VolatileDB *selected* chain —
-    // orphaned/fork blocks are excluded even if they're still in the WAL.
-    match db.get_block_at_or_after_slot(dugite_primitives::time::SlotNo(snap_slot)) {
-        Ok(Some((found_slot, found_hash, _))) if found_slot.0 == snap_slot => {
-            // Canonical chain has a block at exactly snap_slot — compare hashes.
-            if found_hash == snap_hash {
-                true
-            } else {
-                debug!(
-                    snap_slot,
-                    snap_hash = %snap_hash.to_hex(),
-                    canonical_hash = %found_hash.to_hex(),
-                    "is_snapshot_canonical: hash mismatch — snapshot is on a fork"
-                );
-                false
-            }
-        }
-        Ok(Some((found_slot, _, _))) => {
-            // The canonical chain has no block at the exact snapshot slot
-            // (empty slot), but has a block at found_slot > snap_slot.
-            // A canonical empty slot cannot contain a block — any block at
-            // snap_slot must be a fork block.  Treat as non-canonical.
-            debug!(
-                snap_slot,
-                found_slot = found_slot.0,
-                "is_snapshot_canonical: no canonical block at snap_slot (empty slot) — fork"
-            );
-            false
-        }
-        Ok(None) => {
-            // No canonical blocks at or after snap_slot, but snap_slot <=
-            // db_tip_slot.  This shouldn't normally happen (implies a gap in
-            // ChainDB); assume canonical to avoid spurious genesis replay.
-            true
-        }
-        Err(_) => {
-            // DB error — cannot verify; assume canonical to avoid spurious resets.
-            true
-        }
+    /// The slot of the ledger snapshot a restart would start from; it and
+    /// every newer snapshot must be kept. See [`super::start_point`].
+    pub(crate) async fn snapshot_prune_floor(&self) -> Option<u64> {
+        let db = self.chain_db.read().await;
+        super::start_point::current_prune_floor(
+            &self.database_path,
+            &db,
+            self.consensus.security_param,
+            self.database_path.join("utxo-store").exists(),
+        )
     }
 }
 
@@ -1052,145 +772,170 @@ mod tests {
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
     }
 
-    // ── Issue #649: prune_old_snapshots_in_dir tests ─────────────────────
+    // ── Pruning: the start point and everything newer are kept ───────────
 
-    /// Free-function prune (callable from `spawn_blocking`) must remove
-    /// the oldest epoch snapshots while keeping the most recent `keep`.
-    /// The legacy `epoch{N}.bin` and current `epoch{N}-slot{S}.bin` name
-    /// formats must both be recognised.
-    #[test]
-    fn test_prune_old_snapshots_in_dir_keeps_n_most_recent() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path();
+    use super::super::start_point::prune_snapshots;
 
-        // Create 5 snapshots in mixed name formats.
-        for (epoch, slot) in [(1u64, 100u64), (2, 200), (3, 300), (4, 400), (5, 500)] {
-            let p = dir.join(format!("ledger-snapshot-epoch{epoch}-slot{slot}.bin"));
-            std::fs::write(&p, b"x").unwrap();
-        }
-        // Legacy format (no slot)
-        let legacy = dir.join("ledger-snapshot-epoch0.bin");
-        std::fs::write(&legacy, b"legacy").unwrap();
-        // Unrelated file (must survive).
-        let latest = dir.join("ledger-snapshot.bin");
-        std::fs::write(&latest, b"latest").unwrap();
-        let other = dir.join("ledger-snapshot.tmp");
-        std::fs::write(&other, b"junk").unwrap();
-
-        // Keep 3 most recent — epochs 3, 4, 5 survive; 0, 1, 2 are deleted.
-        prune_old_snapshots_in_dir(dir, 3, None);
-
-        assert!(!legacy.exists(), "legacy epoch 0 must be pruned");
-        assert!(
-            !dir.join("ledger-snapshot-epoch1-slot100.bin").exists(),
-            "epoch 1 must be pruned"
-        );
-        assert!(
-            !dir.join("ledger-snapshot-epoch2-slot200.bin").exists(),
-            "epoch 2 must be pruned"
-        );
-        assert!(
-            dir.join("ledger-snapshot-epoch3-slot300.bin").exists(),
-            "epoch 3 must survive"
-        );
-        assert!(
-            dir.join("ledger-snapshot-epoch4-slot400.bin").exists(),
-            "epoch 4 must survive"
-        );
-        assert!(
-            dir.join("ledger-snapshot-epoch5-slot500.bin").exists(),
-            "epoch 5 must survive"
-        );
-        assert!(latest.exists(), "ledger-snapshot.bin must not be touched");
-        assert!(other.exists(), "unrelated files must not be touched");
+    fn ledger_file(dir: &std::path::Path, epoch: u64, slot: u64) -> std::path::PathBuf {
+        dir.join(format!("ledger-snapshot-epoch{epoch}-slot{slot}.bin"))
     }
 
-    /// When fewer snapshots exist than the keep threshold, no files are removed.
-    #[test]
-    fn test_prune_old_snapshots_in_dir_keeps_all_when_below_threshold() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path();
-        for (epoch, slot) in [(1u64, 100u64), (2, 200)] {
-            std::fs::write(
-                dir.join(format!("ledger-snapshot-epoch{epoch}-slot{slot}.bin")),
-                b"x",
-            )
+    fn write_ledger_files(dir: &std::path::Path, files: &[(u64, u64)]) {
+        for &(epoch, slot) in files {
+            let path = ledger_file(dir, epoch, slot);
+            std::fs::write(&path, b"x").unwrap();
+            std::fs::write(dugite_ledger::SnapshotMeta::sidecar_path(&path), b"{}").unwrap();
+        }
+    }
+
+    fn store_snapshot(dir: &std::path::Path, name: &str, slot: u64) {
+        let mut store = dugite_ledger::UtxoStore::open(dir.join("utxo-store")).unwrap();
+        let tip = dugite_primitives::block::Point::Specific(
+            dugite_primitives::time::SlotNo(slot),
+            dugite_primitives::hash::Hash32::from_bytes([slot as u8; 32]),
+        );
+        store
+            .save_snapshot_labeled(name, &dugite_ledger::state::utxo_snapshot_label(&tip))
             .unwrap();
-        }
-        prune_old_snapshots_in_dir(dir, 5, None);
-        assert!(dir.join("ledger-snapshot-epoch1-slot100.bin").exists());
-        assert!(dir.join("ledger-snapshot-epoch2-slot200.bin").exists());
     }
 
-    /// Non-existent directory must not panic.
-    #[test]
-    fn test_prune_old_snapshots_in_dir_missing_dir_is_noop() {
-        let tmp = tempfile::tempdir().unwrap();
-        let missing = tmp.path().join("nope");
-        prune_old_snapshots_in_dir(&missing, 3, None); // must not panic
+    fn store_snapshots(dir: &std::path::Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(dir.join("utxo-store").join("snapshots"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        v.sort();
+        v
     }
 
-    /// #762: the prune floor guard must SPARE the newest snapshot at-or-below
-    /// the immutable tip so a restart always retains a replayable recovery
-    /// anchor — even when every "recent" snapshot is stranded above the
-    /// immutable tip (the slow-ValidateAll / lagging-flush scenario).
+    /// Everything below the floor goes, by tip slot (the names' lexical
+    /// order slot10 < slot100 < slot1000 < slot9 is not the slot order);
+    /// the floor and everything newer stay, whatever their number.
     #[test]
-    fn test_prune_floor_spares_recovery_anchor_below_immutable_tip() {
+    fn test_prune_removes_only_what_is_below_the_floor() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        // ep1/slot100 and ep2/slot200 are at-or-below the immutable tip (250);
-        // ep3..ep5 are stranded above it (volatile region). With keep=2 the
-        // default prune would delete ep1,ep2,ep3 — leaving NO snapshot <= the
-        // immutable tip → unrecoverable on a volatile-loss restart.
-        for (epoch, slot) in [(1u64, 100u64), (2, 200), (3, 300), (4, 400), (5, 500)] {
-            std::fs::write(
-                dir.join(format!("ledger-snapshot-epoch{epoch}-slot{slot}.bin")),
-                b"x",
-            )
-            .unwrap();
+        write_ledger_files(dir, &[(7, 9), (7, 10), (7, 100), (7, 1000), (8, 2000)]);
+        std::fs::write(dir.join("ledger-snapshot-epoch0.bin"), b"legacy").unwrap();
+        std::fs::write(dir.join("ledger-snapshot.bin"), b"latest").unwrap();
+        std::fs::write(dir.join("ledger-snapshot.tmp"), b"junk").unwrap();
+        prune_snapshots(dir, Some(100), 0);
+        for (slot, kept) in [(9u64, false), (10, false), (100, true), (1000, true)] {
+            let path = ledger_file(dir, 7, slot);
+            assert_eq!(path.exists(), kept, "slot {slot}");
+            assert_eq!(
+                dugite_ledger::SnapshotMeta::sidecar_path(&path).exists(),
+                kept,
+                "slot {slot} sidecar"
+            );
         }
-
-        // Keep 2 newest, floor = immutable tip 250.
-        prune_old_snapshots_in_dir(dir, 2, Some(250));
-
-        // The newest snapshot at-or-below 250 is ep2/slot200 — it MUST survive
-        // even though it is older than the keep window.
+        assert!(ledger_file(dir, 8, 2000).exists());
         assert!(
-            dir.join("ledger-snapshot-epoch2-slot200.bin").exists(),
-            "ep2 (newest <= immutable tip) is the recovery anchor and must be spared"
+            !dir.join("ledger-snapshot-epoch0.bin").exists(),
+            "a legacy name"
         );
-        // The keep window keeps the 2 newest by epoch (ep4, ep5).
-        assert!(dir.join("ledger-snapshot-epoch5-slot500.bin").exists());
-        assert!(dir.join("ledger-snapshot-epoch4-slot400.bin").exists());
-        // ep3 (above the floor, outside keep window) is pruned.
         assert!(
-            !dir.join("ledger-snapshot-epoch3-slot300.bin").exists(),
-            "ep3 is above the immutable tip and outside the keep window → pruned"
+            dir.join("ledger-snapshot.bin").exists(),
+            "the latest link stays"
         );
-        // ep1 (below floor but older than the spared anchor) is pruned.
         assert!(
-            !dir.join("ledger-snapshot-epoch1-slot100.bin").exists(),
-            "ep1 is superseded by the newer anchor ep2 → pruned"
+            dir.join("ledger-snapshot.tmp").exists(),
+            "unrelated files stay"
         );
     }
 
-    /// #762: when the floor is `None` (guard disabled), behaviour is unchanged
-    /// — only the `keep` newest survive.
+    /// The start point is never removed, however old: the retention count
+    /// only adds to what is kept.
     #[test]
-    fn test_prune_floor_none_keeps_only_newest() {
+    fn test_prune_never_removes_the_start_point() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        for (epoch, slot) in [(1u64, 100u64), (2, 200), (3, 300)] {
-            std::fs::write(
-                dir.join(format!("ledger-snapshot-epoch{epoch}-slot{slot}.bin")),
-                b"x",
-            )
-            .unwrap();
+        write_ledger_files(dir, &[(1, 100), (2, 200), (3, 300), (4, 400), (5, 500)]);
+        prune_snapshots(dir, Some(100), 1);
+        for slot in [100u64, 200, 300, 400, 500] {
+            assert!(ledger_file(dir, slot / 100, slot).exists(), "slot {slot}");
         }
-        prune_old_snapshots_in_dir(dir, 1, None);
-        assert!(!dir.join("ledger-snapshot-epoch1-slot100.bin").exists());
-        assert!(!dir.join("ledger-snapshot-epoch2-slot200.bin").exists());
-        assert!(dir.join("ledger-snapshot-epoch3-slot300.bin").exists());
+        // The retention count keeps the newest beyond what the floor keeps.
+        prune_snapshots(dir, Some(500), 2);
+        for (slot, kept) in [
+            (100u64, false),
+            (200, false),
+            (300, false),
+            (400, true),
+            (500, true),
+        ] {
+            assert_eq!(
+                ledger_file(dir, slot / 100, slot).exists(),
+                kept,
+                "slot {slot}"
+            );
+        }
+    }
+
+    /// Without a start point nothing is removed: every snapshot may yet
+    /// become one.
+    #[test]
+    fn test_prune_without_a_floor_removes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        write_ledger_files(dir, &[(1, 100), (2, 200), (3, 300)]);
+        store_snapshot(dir, "slot-100", 100);
+        prune_snapshots(dir, None, 0);
+        for slot in [100u64, 200, 300] {
+            assert!(ledger_file(dir, slot / 100, slot).exists());
+        }
+        assert_eq!(store_snapshots(dir), vec!["slot-100"]);
+        prune_snapshots(&dir.join("nope"), Some(5), 0); // a missing dir is a no-op
+    }
+
+    /// The UTxO store snapshots go with their ledger files; the fixed-name
+    /// ones of an earlier build and abandoned staging directories below the
+    /// floor go too.
+    #[test]
+    fn test_prune_removes_the_store_snapshots_below_the_floor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        write_ledger_files(dir, &[(1, 10), (1, 20), (1, 30), (1, 40)]);
+        for slot in [10u64, 20, 30, 40, 50] {
+            store_snapshot(dir, &format!("slot-{slot}"), slot);
+        }
+        store_snapshot(dir, "ledger", 5);
+        store_snapshot(dir, "ledger-prev", 4);
+        let snaps = dir.join("utxo-store").join("snapshots");
+        std::fs::create_dir_all(snaps.join("slot-15.staging")).unwrap();
+        std::fs::create_dir_all(snaps.join("slot-45.staging")).unwrap();
+        prune_snapshots(dir, Some(30), 1);
+        assert_eq!(
+            store_snapshots(dir),
+            vec!["slot-30", "slot-40", "slot-45.staging", "slot-50"],
+        );
+        assert!(!ledger_file(dir, 1, 20).exists());
+        assert!(ledger_file(dir, 1, 30).exists());
+    }
+
+    /// A prune that stopped after removing a ledger file and before its
+    /// store snapshot leaves that store snapshot behind: the next pass
+    /// removes it, and a store snapshot at or above the floor whose ledger
+    /// file was never written (a save that stopped there) is kept until the
+    /// floor passes it.
+    #[test]
+    fn test_prune_finishes_an_interrupted_prune() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        write_ledger_files(dir, &[(1, 30), (1, 40)]);
+        for slot in [20u64, 30, 40, 50] {
+            store_snapshot(dir, &format!("slot-{slot}"), slot);
+        }
+        prune_snapshots(dir, Some(30), 1);
+        assert_eq!(store_snapshots(dir), vec!["slot-30", "slot-40", "slot-50"]);
+        assert!(ledger_file(dir, 1, 30).exists());
+        assert!(ledger_file(dir, 1, 40).exists());
+        prune_snapshots(dir, Some(60), 1);
+        assert_eq!(store_snapshots(dir), vec!["slot-40"], "kept as the newest");
+        assert!(!ledger_file(dir, 1, 30).exists());
+        assert!(ledger_file(dir, 1, 40).exists());
     }
 
     #[test]
@@ -1248,187 +993,5 @@ mod tests {
         let policy = SnapshotPolicy::new(2160);
         // Just created — normal interval (4320s) hasn't elapsed
         assert!(!policy.should_snapshot_normal());
-    }
-
-    // ── is_snapshot_canonical regression tests ────────────────────────────────
-
-    /// Origin snapshot is always canonical regardless of ChainDB state.
-    #[test]
-    fn test_is_snapshot_canonical_origin_always_true() {
-        assert!(is_snapshot_canonical(0, &Point::Origin, None));
-    }
-
-    /// When no ChainDB is provided, the check is skipped and returns true.
-    #[test]
-    fn test_is_snapshot_canonical_no_chaindb_returns_true() {
-        use dugite_primitives::time::SlotNo;
-        let point = Point::Specific(
-            SlotNo(100),
-            dugite_primitives::hash::Hash32::from_bytes([1u8; 32]),
-        );
-        assert!(is_snapshot_canonical(100, &point, None));
-    }
-
-    /// Regression: when the ImmutableDB has NO block at the snapshot's exact
-    /// slot (the slot is empty in the canonical chain), but the snapshot DOES
-    /// have a block there (because the BP forged a block in that slot),
-    /// `is_snapshot_canonical` must return `false`.
-    ///
-    /// Previously the fallback arm returned `false` from the wrong branch —
-    /// i.e., a forged BP block at an empty canonical slot was accepted as
-    /// canonical, causing the ledger to be stuck on a dead fork at startup.
-    ///
-    /// Root cause: the fork detection in mod.rs used a custom re-implementation
-    /// of canonicality checking that had `_ => false` (accept) for the
-    /// "no block at exact slot" case, whereas `is_snapshot_canonical` in
-    /// epoch.rs correctly returns `false` (fork).
-    ///
-    /// This test exercises the `is_snapshot_canonical` code path directly to
-    /// ensure it treats an empty canonical slot as a fork indicator.
-    #[test]
-    fn test_is_snapshot_canonical_empty_canonical_slot_is_fork() {
-        use dugite_primitives::hash::Hash32;
-        use dugite_primitives::time::SlotNo;
-        use dugite_storage::ChainDB;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let db_path = tmp.path();
-        let chain_db = ChainDB::open(db_path).unwrap();
-
-        // Simulate: ImmutableDB has a block at slot 200 (the canonical chain
-        // skipped slot 100 — slot 100 is empty).  The snapshot claims to be
-        // at slot 100 with some hash.  The ImmutableDB tip is at slot 200.
-        //
-        // Since we can't easily inject ImmutableDB blocks in a unit test,
-        // we verify the base case: an empty ImmutableDB with imm_tip=0
-        // means snap_slot(100) > imm_tip(0), so the function accepts it
-        // (volatile-range heuristic).  This is correct — when there are no
-        // immutable blocks we can't detect the fork.
-        let fork_hash = Hash32::from_bytes([0xABu8; 32]);
-        let point = Point::Specific(SlotNo(100), fork_hash);
-
-        // Empty ChainDB: imm_tip = 0, so snap_slot(100) > imm_tip(0).
-        // The function must provisionally accept (cannot verify).
-        assert!(
-            is_snapshot_canonical(100, &point, Some(&chain_db)),
-            "with empty ImmutableDB, snapshot in volatile range must be accepted"
-        );
-    }
-
-    /// When the snapshot tip hash matches the canonical block at that slot,
-    /// `is_snapshot_canonical` must return `true`.
-    #[test]
-    fn test_is_snapshot_canonical_hash_match_returns_true() {
-        use dugite_primitives::hash::Hash32;
-        use dugite_primitives::time::SlotNo;
-        use dugite_storage::ChainDB;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let chain_db = ChainDB::open(tmp.path()).unwrap();
-
-        // Snapshot at slot 0 with zero hash — origin is always canonical.
-        let point = Point::Specific(SlotNo(0), Hash32::ZERO);
-        // snap_slot == 0 → the function returns true early.
-        assert!(is_snapshot_canonical(0, &point, Some(&chain_db)));
-    }
-
-    /// Snapshot at slot 0 (origin) — always canonical.
-    #[test]
-    fn test_is_snapshot_canonical_slot_zero_always_canonical() {
-        use dugite_primitives::hash::Hash32;
-        use dugite_primitives::time::SlotNo;
-        use dugite_storage::ChainDB;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let chain_db = ChainDB::open(tmp.path()).unwrap();
-
-        let point = Point::Specific(SlotNo(0), Hash32::from_bytes([0u8; 32]));
-        assert!(is_snapshot_canonical(0, &point, Some(&chain_db)));
-    }
-
-    /// Regression: BP forges a block at slot S (not adopted by network).
-    ///
-    /// On restart the VolatileDB WAL has the canonical chain continuing ABOVE
-    /// slot S (from a different block at slot S).  The snapshot tip is at slot
-    /// S with the FORK hash.  The forged block's slot is above the ImmutableDB
-    /// tip (imm_tip < S < volatile_tip).
-    ///
-    /// Old bug: `is_snapshot_canonical` returned `true` early because
-    /// `snap_slot > imm_tip_slot` — it never checked the VolatileDB selected
-    /// chain, so the fork snapshot was accepted as canonical.
-    ///
-    /// Fix: use the overall ChainDB tip (max of ImmutableDB + VolatileDB) as
-    /// the provisional-accept boundary.  For slots within the volatile range,
-    /// `get_block_at_or_after_slot` queries only the VolatileDB *selected*
-    /// chain — the fork block (not on selected chain) is correctly rejected.
-    #[test]
-    fn test_is_snapshot_canonical_volatile_fork_detected() {
-        use dugite_primitives::hash::Hash32;
-        use dugite_primitives::time::{BlockNo, SlotNo};
-        use dugite_storage::ChainDB;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let mut chain_db = ChainDB::open(tmp.path()).unwrap();
-
-        // Build a canonical chain in VolatileDB:
-        //   genesis anchor (slot 0, block 0)  ← ImmutableDB tip (empty)
-        //   canonical_100 (slot 100, block 1)
-        //   canonical_200 (slot 200, block 2)   ← volatile tip
-        //
-        // The snapshot claims to be at slot 100 with a DIFFERENT hash
-        // (fork_hash), simulating a block the BP forged that was not adopted.
-        let genesis_hash = Hash32::from_bytes([0u8; 32]);
-        let canonical_100 = Hash32::from_bytes([0x11u8; 32]);
-        let canonical_200 = Hash32::from_bytes([0x22u8; 32]);
-        let fork_hash = Hash32::from_bytes([0xFFu8; 32]); // forged, not in ChainDB
-
-        // Add canonical blocks to VolatileDB.
-        chain_db
-            .add_block(
-                canonical_100,
-                SlotNo(100),
-                BlockNo(1),
-                genesis_hash,
-                b"cbor1".to_vec(),
-            )
-            .unwrap();
-        chain_db
-            .add_block(
-                canonical_200,
-                SlotNo(200),
-                BlockNo(2),
-                canonical_100,
-                b"cbor2".to_vec(),
-            )
-            .unwrap();
-
-        // Sanity: ChainDB tip should now be at slot 200 (volatile).
-        let tip_slot = chain_db.get_tip().point.slot().map(|s| s.0).unwrap_or(0);
-        assert_eq!(tip_slot, 200, "ChainDB tip should be slot 200");
-
-        // ImmutableDB is empty → imm_tip_slot = 0.
-        // snap_slot(100) > imm_tip_slot(0) — OLD code would return true here.
-        // NEW code: snap_slot(100) <= db_tip_slot(200), so we check VolatileDB.
-        let fork_point = Point::Specific(SlotNo(100), fork_hash);
-        assert!(
-            !is_snapshot_canonical(100, &fork_point, Some(&chain_db)),
-            "fork block (not on selected VolatileDB chain) must be rejected"
-        );
-
-        // The canonical block at slot 100 should still be accepted.
-        let canonical_point = Point::Specific(SlotNo(100), canonical_100);
-        assert!(
-            is_snapshot_canonical(100, &canonical_point, Some(&chain_db)),
-            "canonical block at slot 100 must be accepted"
-        );
-
-        // A snapshot ahead of the volatile tip (slot 300) must be accepted
-        // provisionally (no data to verify against).
-        let future_hash = Hash32::from_bytes([0x33u8; 32]);
-        let future_point = Point::Specific(SlotNo(300), future_hash);
-        assert!(
-            is_snapshot_canonical(300, &future_point, Some(&chain_db)),
-            "snapshot ahead of all ChainDB data must be accepted provisionally"
-        );
     }
 }
