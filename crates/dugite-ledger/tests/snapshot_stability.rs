@@ -180,7 +180,12 @@ fn snapshot_format_hash_stability() {
     // (one entry, with such a script): with `utxo_set` empty,
     // `TransactionOutput`'s layout was outside this hash, so the field could
     // be dropped or added without the hash moving.
-    const EXPECTED_HASH: &str = "61db156aa4c3600ba1912f90998c60254c723cd9b65d67ac87f3a87257b218bb";
+    //
+    // #1099 — SNAPSHOT_VERSION 40 -> 41. `ByronSubState` gains `pbft`, the
+    // Byron PBFT signer window (`PBftState`: `inWindow` + `counts`). The
+    // fixture's Byron substate carries a two-signer window so the field is
+    // inside this hash.
+    const EXPECTED_HASH: &str = "a5785b0518fea318a4499088321eac73ba72c6dc428fa277b50a9fe8347a71cf";
 
     if EXPECTED_HASH == "COMPUTE_ON_FIRST_RUN" {
         panic!(
@@ -231,7 +236,7 @@ fn snapshot_format_hash_stability() {
 /// code, so pinning a version number to it would have been pinning noise.
 #[test]
 fn snapshot_hash_is_pinned_to_the_current_snapshot_version() {
-    const EXPECTED_SNAPSHOT_VERSION: u8 = 40;
+    const EXPECTED_SNAPSHOT_VERSION: u8 = 41;
 
     assert_eq!(
         dugite_ledger::LedgerState::snapshot_version(),

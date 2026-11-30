@@ -11808,6 +11808,8 @@ mod body_binding_tests;
 #[cfg(test)]
 mod byron_body_proof_tests;
 #[cfg(test)]
+mod byron_pbft_tests;
+#[cfg(test)]
 mod era_tag_tests;
 #[cfg(test)]
 mod rollback_window_tests;

@@ -839,8 +839,133 @@ pub struct ByronUpdateState {
     pub proposal_registration_slot: BTreeMap<Hash32, u64>,
 }
 
-/// The two Byron `ChainValidationState` fields beyond the UTxO set, plus the
-/// genesis-derived constant the rules need at apply time.
+/// Byron's PBFT `ChainDepState`: the last `k` block signers, by GENESIS key
+/// (`Ouroboros.Consensus.Protocol.PBFT.State.PBftState`: `inWindow` plus the
+/// cached `counts`).
+///
+/// `signers` is in ascending slot order, at most `k` long (`k` = the security
+/// parameter: `pbftWindowSize`). The window only ever grows from genesis; it
+/// is empty exactly at genesis. EBBs never enter it (`PBftValidateBoundary ->
+/// return state`). `imbl::Vector` so the per-block `LedgerDelta` snapshot of
+/// this substate shares structure instead of copying `k` entries.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ByronPbftState {
+    /// `(slot, genesis key)` of each signer in the window, oldest first.
+    pub signers: imbl::Vector<(u64, Hash28)>,
+    /// Signature counts per genesis key within the window (`counts`).
+    pub counts: BTreeMap<Hash28, u64>,
+}
+
+impl ByronPbftState {
+    /// `lastSignedSlot`: the slot of the newest signer, `None` at genesis
+    /// (`Origin`). Unaffected by EBBs, which never enter the window.
+    pub fn last_signed_slot(&self) -> Option<u64> {
+        self.signers.back().map(|(slot, _)| *slot)
+    }
+
+    /// `countSignedBy`.
+    pub fn count_signed_by(&self, genesis_key: &Hash28) -> u64 {
+        self.counts.get(genesis_key).copied().unwrap_or(0)
+    }
+
+    /// What `countSignedBy genesis_key` would be after appending a signature
+    /// by `genesis_key` with window size `window` (`append`: push right, then
+    /// drop the oldest if the window was already full).
+    fn count_after_append(&self, window: u64, genesis_key: &Hash28) -> u64 {
+        let appended = self.count_signed_by(genesis_key) + 1;
+        let drops_own = self.signers.len() as u64 == window
+            && self
+                .signers
+                .front()
+                .is_some_and(|(_, gk)| gk == genesis_key);
+        if drops_own {
+            appended - 1
+        } else {
+            appended
+        }
+    }
+
+    /// `PBftState.append`: add a signature, dropping the oldest one once the
+    /// window holds `window` of them, and keep `counts` in step.
+    pub fn append(&mut self, window: u64, slot: u64, genesis_key: Hash28) {
+        let was_full = self.signers.len() as u64 == window;
+        self.signers.push_back((slot, genesis_key));
+        *self.counts.entry(genesis_key).or_insert(0) += 1;
+        if was_full {
+            if let Some((_, old)) = self.signers.pop_front() {
+                match self.counts.get_mut(&old) {
+                    Some(n) if *n > 1 => *n -= 1,
+                    _ => {
+                        self.counts.remove(&old);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `pbftWindowParams`'s threshold: `floor(pbftSignatureThreshold * windowSize)`
+/// with `pbftSignatureThreshold = 0.22` (`defaultPBftSignatureThreshold`, which
+/// cardano-node's mainnet and preprod configs do not override) and
+/// `windowSize = k`. Evaluated as a `Double` product exactly like upstream
+/// (`getPBftSignatureThreshold * fromIntegral winSize`, then `floor`), so the
+/// two agree for every `k`, not just those where the product is exact:
+/// `k = 2160` gives `floor(475.2) = 475`.
+pub fn pbft_signature_threshold(k: u64) -> u64 {
+    (0.22_f64 * k as f64).floor() as u64
+}
+
+/// `PBFT.updateChainDepState` for a regular block, after its signature has
+/// verified and its signer has resolved to a genesis key (steps 2, 4 and 5 of
+/// the upstream function): slot monotonicity, then the signature window.
+///
+/// ```text
+/// unless (NotOrigin slot >= S.lastSignedSlot state) $ throwError PBftInvalidSlot
+/// ...
+/// let state' = append cfg params (slot, gk) state
+/// case pbftWindowExceedsThreshold params state' gk of
+///   Left n -> throwError $ PBftExceededSignThreshold gk n   -- numSigned > threshold
+/// ```
+///
+/// `validate == false` is `reupdateChainDepState` (replay): the window is
+/// still extended, the two checks are not run.
+///
+/// Both checks run BEFORE the state is touched, so a rejected block leaves the
+/// window as it was.
+pub fn pbft_update(
+    state: &mut ByronPbftState,
+    k: u64,
+    slot: u64,
+    genesis_key: Hash28,
+    validate: bool,
+) -> Result<(), LedgerError> {
+    if validate {
+        if let Some(last) = state.last_signed_slot() {
+            if slot < last {
+                return Err(LedgerError::ByronPbftInvalidSlot {
+                    slot,
+                    last_signed_slot: last,
+                });
+            }
+        }
+        let signed = state.count_after_append(k, &genesis_key);
+        let threshold = pbft_signature_threshold(k);
+        if signed > threshold {
+            return Err(LedgerError::ByronPbftExceededSignThreshold {
+                slot,
+                genesis_key: genesis_key.to_hex(),
+                signed,
+                threshold,
+            });
+        }
+    }
+    state.append(k, slot, genesis_key);
+    Ok(())
+}
+
+/// The two Byron `ChainValidationState` fields beyond the UTxO set, the PBFT
+/// signer window, plus the genesis-derived constant the rules need at apply
+/// time.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ByronSubState {
     pub delegation: ByronDelegationState,
@@ -848,6 +973,8 @@ pub struct ByronSubState {
     /// `bootStakeholders`' key set — the genesis-key authority both the
     /// delegation and update-proposal state machines gate on.
     pub allowed_delegators: BTreeSet<Hash28>,
+    /// The PBFT signer window (`ChainDepState` of the Byron protocol).
+    pub pbft: ByronPbftState,
 }
 
 impl Default for ByronSubState {
@@ -886,6 +1013,7 @@ impl Default for ByronSubState {
                 proposal_registration_slot: BTreeMap::new(),
             },
             allowed_delegators: BTreeSet::new(),
+            pbft: ByronPbftState::default(),
         }
     }
 }
@@ -1484,6 +1612,7 @@ pub fn seed_byron_genesis(
         delegation,
         update,
         allowed_delegators,
+        pbft: ByronPbftState::default(),
     }
 }
 
@@ -4340,5 +4469,83 @@ mod byron_update_state_tests {
         let err =
             verify_block_signature(&aux, MAINNET_MAGIC, &delegation_map_rev, 1000).unwrap_err();
         assert!(matches!(err, LedgerError::ByronSignatureInvalid { .. }));
+    }
+}
+
+#[cfg(test)]
+mod pbft_window_tests {
+    use super::*;
+
+    fn gk(b: u8) -> Hash28 {
+        Hash28::from_bytes([b; 28])
+    }
+
+    /// `PBftState.append`: push right, drop the oldest once the window is
+    /// full, counts in step, a count that reaches zero is removed.
+    #[test]
+    fn append_slides_the_window_and_keeps_counts_in_step() {
+        let mut w = ByronPbftState::default();
+        assert_eq!(w.last_signed_slot(), None);
+        for (slot, who) in [(1, 1), (2, 2), (3, 1)] {
+            w.append(3, slot, gk(who));
+        }
+        assert_eq!(w.count_signed_by(&gk(1)), 2);
+        assert_eq!(w.count_signed_by(&gk(2)), 1);
+        // full: the next append drops (1, gk1)
+        w.append(3, 4, gk(3));
+        assert_eq!(w.signers.len(), 3);
+        assert_eq!(w.count_signed_by(&gk(1)), 1);
+        // dropping gk2's only signature removes its entry
+        w.append(3, 5, gk(3));
+        assert_eq!(w.count_signed_by(&gk(2)), 0);
+        assert!(!w.counts.contains_key(&gk(2)));
+        assert_eq!(w.counts.values().sum::<u64>(), 3);
+        assert_eq!(w.last_signed_slot(), Some(5));
+    }
+
+    /// The pre-check agrees with what `append` then yields, including when the
+    /// signature about to be dropped is the signer's own.
+    #[test]
+    fn count_after_append_matches_append() {
+        for window in 1..5u64 {
+            let mut w = ByronPbftState::default();
+            for i in 0..12u64 {
+                let who = gk((i % 3) as u8 + 1);
+                let predicted = w.count_after_append(window, &who);
+                w.append(window, i, who);
+                assert_eq!(
+                    predicted,
+                    w.count_signed_by(&who),
+                    "window {window} step {i}"
+                );
+            }
+        }
+    }
+
+    /// `pbft_update` rejects before touching the state, and `validate = false`
+    /// (replay) never rejects.
+    #[test]
+    fn pbft_update_is_atomic_and_replay_never_rejects() {
+        let mut w = ByronPbftState::default();
+        w.append(4, 10, gk(1));
+        let before = w.clone();
+        assert!(matches!(
+            pbft_update(&mut w, 4, 9, gk(1), true),
+            Err(LedgerError::ByronPbftInvalidSlot { .. })
+        ));
+        assert_eq!(w, before);
+        // k = 4: threshold floor(0.88) = 0, so a second signature by gk(1)
+        // is already over it
+        assert!(matches!(
+            pbft_update(&mut w, 4, 11, gk(1), true),
+            Err(LedgerError::ByronPbftExceededSignThreshold {
+                signed: 2,
+                threshold: 0,
+                ..
+            })
+        ));
+        assert_eq!(w, before);
+        pbft_update(&mut w, 4, 9, gk(1), false).expect("replay");
+        assert_eq!(w.signers.len(), 2);
     }
 }
