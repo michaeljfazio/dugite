@@ -546,16 +546,25 @@ async fn run_selection_pass(
         out
     };
 
-    // Whether `cand` is preferred over `best` in the Praos chain order:
-    // longer chain first, then, between chains of equal length, the tiebreaker
-    // of `comparePraos` on the two tips. Haskell sorts the candidates with
-    // `compareChainDiffs` (`ChainSel.hs`, `sortCandidates`) and takes the first
-    // valid one; this picks the maximum of the same order. When a header is not
-    // cached the length decides and the earlier candidate stands.
+    // Whether `cand` is preferred over `best`: longer chain first, then, between
+    // chains of equal length, `comparePraos` on the two tips. When a header is
+    // not cached the length decides and `best` stands.
+    //
+    // `restricted` picks the VRF flavour. Haskell uses two comparisons
+    // (ouroboros-consensus 5.4.0.1):
+    //  - ELIGIBILITY against the current chain is `preferAnchoredCandidate`
+    //    (`ChainSel.hs` l. 1134, 1184, 1246), which uses the config's
+    //    `RestrictedVRFTiebreaker` (the 5-slot window in Conway);
+    //  - the ORDER among eligible candidates is `sortCandidates`
+    //    (`ChainSel.hs` l. 1146-1148) via `compareAnchoredFragments`, which is
+    //    the total `Ord` (`Util/AnchoredFragment.hs` l. 138-142):
+    //    `comparePraos UnrestrictedVRFTiebreaker`. The restricted relation is
+    //    not transitive, so it cannot order a set.
     fn beats(
         best: &(Hash32, BlockNo, SlotNo),
         cand: &(Hash32, BlockNo, SlotNo),
         db: &ChainDB,
+        restricted: bool,
     ) -> bool {
         if cand.1 .0 != best.1 .0 {
             return cand.1 .0 > best.1 .0;
@@ -567,6 +576,11 @@ async fn run_selection_pass(
             return false;
         };
         let era = best_h.protocol_version.era();
+        let window = if restricted {
+            slot_window_for(era)
+        } else {
+            u64::MAX
+        };
         let mut sel = ChainSelection::new();
         sel.set_tip(Tip {
             point: Point::Specific(best_h.slot, best_h.header_hash),
@@ -577,15 +591,17 @@ async fn run_selection_pass(
             block_number: cand_h.block_number,
         };
         matches!(
-            sel.prefer_chain_with_headers(&cand_tip, best_h, cand_h, era, slot_window_for(era)),
+            sel.prefer_chain_with_headers(&cand_tip, best_h, cand_h, era, window),
             ChainPreference::PreferCandidate
         )
     }
 
-    // The best of `cands` in the Praos order. `incumbent` (the tip of the
-    // chain selected before a failed switch) is the current chain in
-    // Haskell's terms: it starts as the best and is displaced only by a
-    // candidate that is strictly preferred over it, never by an equal one.
+    // The best of `cands`. With an `incumbent` (the tip of the chain selected
+    // before a failed switch, the current chain in Haskell's terms) among them,
+    // only the candidates strictly preferred over it under the RESTRICTED
+    // tiebreak are eligible; if none is, the incumbent stays. The eligible
+    // ones (or all of `cands` when there is no incumbent) are ranked by the
+    // total order: the maximum of length, then the unrestricted tiebreak.
     fn pick_best(
         cands: &[(Hash32, BlockNo, SlotNo)],
         incumbent: Option<Hash32>,
@@ -594,11 +610,22 @@ async fn run_selection_pass(
         if cands.is_empty() {
             return None;
         }
-        let mut best = incumbent
-            .and_then(|inc| cands.iter().position(|c| c.0 == inc))
-            .unwrap_or(0);
-        for i in 0..cands.len() {
-            if i != best && beats(&cands[best], &cands[i], db) {
+        let inc = incumbent.and_then(|inc| cands.iter().position(|c| c.0 == inc));
+        let eligible: Vec<usize> = match inc {
+            Some(inc) => {
+                let e: Vec<usize> = (0..cands.len())
+                    .filter(|&i| i != inc && beats(&cands[inc], &cands[i], db, true))
+                    .collect();
+                if e.is_empty() {
+                    return Some(inc);
+                }
+                e
+            }
+            None => (0..cands.len()).collect(),
+        };
+        let mut best = eligible[0];
+        for &i in &eligible[1..] {
+            if beats(&cands[best], &cands[i], db, false) {
                 best = i;
             }
         }
@@ -1733,6 +1760,125 @@ mod tests {
                     "an equal candidate does not displace the incumbent"
                 );
             }
+        }
+    }
+
+    /// Equal-length forks off A, each `(hash byte, slot, vrf byte)`, all fork
+    /// tips as after a failed switch. Returns the tip the selection pass chose
+    /// with `incumbent` (a hash byte) naming the chain selected before.
+    async fn select_among_forks(forks: &[(u8, u64, u8)], incumbent: Option<u8>) -> Hash32 {
+        let dir = tempfile::tempdir().unwrap();
+        let chain_db = make_chain_db(dir.path());
+        let (handle, runner) = ChainSelHandle::new(Arc::clone(&chain_db));
+        let _runner = tokio::spawn(runner);
+
+        let a = [0xC0u8; 32];
+        handle
+            .submit_block_with_header(
+                Hash32::from_bytes(a),
+                SlotNo(100),
+                BlockNo(1),
+                Hash32::ZERO,
+                fake_cbor(&Hash32::from_bytes(a)),
+                praos_header(a, [0u8; 32], 100, 1, vec![0xAA; 32], 0, vec![0xFF; 32], 9),
+            )
+            .await
+            .unwrap();
+        {
+            let mut db = chain_db.write().await;
+            for (i, (hb, slot, vrf)) in forks.iter().enumerate() {
+                let h = [*hb; 32];
+                db.add_block_with_header(
+                    Hash32::from_bytes(h),
+                    SlotNo(*slot),
+                    BlockNo(2),
+                    Hash32::from_bytes(a),
+                    fake_cbor(&Hash32::from_bytes(h)),
+                    praos_header(
+                        h,
+                        a,
+                        *slot,
+                        2,
+                        vec![0xB0 + i as u8; 32],
+                        1,
+                        vec![*vrf; 32],
+                        9,
+                    ),
+                )
+                .unwrap();
+            }
+            db.rollback_to_point(&Point::Specific(SlotNo(100), Hash32::from_bytes(a)))
+                .unwrap();
+        }
+        let r = handle
+            .reselect_after_failed_fork(incumbent.map(|b| Hash32::from_bytes([b; 32])))
+            .await
+            .unwrap();
+        match r {
+            AddBlockResult::TriggeredFork { apply, .. } => {
+                assert_eq!(apply.len(), 1);
+                apply[0]
+            }
+            other => panic!("expected a switch, got {other:?}"),
+        }
+    }
+
+    /// Order among eligible candidates is the TOTAL order (Haskell
+    /// `sortCandidates` -> `compareAnchoredFragments` -> `Ord`, i.e.
+    /// `comparePraos UnrestrictedVRFTiebreaker`), not the 5-slot-window
+    /// relation used for eligibility against the current chain. With no
+    /// incumbent, two equal-length candidates 20 slots apart: the lower VRF
+    /// wins, in both hash orders.
+    #[tokio::test]
+    async fn test_candidates_20_slots_apart_are_ordered_by_vrf_not_by_hash() {
+        for (hash_early, hash_late) in [(0x11u8, 0x22u8), (0x22, 0x11)] {
+            // The later fork has the lower VRF.
+            let chosen =
+                select_among_forks(&[(hash_early, 110, 0xFF), (hash_late, 130, 0x00)], None).await;
+            assert_eq!(chosen, Hash32::from_bytes([hash_late; 32]), "late wins");
+            // And the other way round: the earlier fork has the lower VRF.
+            let chosen =
+                select_among_forks(&[(hash_early, 110, 0x00), (hash_late, 130, 0xFF)], None).await;
+            assert_eq!(chosen, Hash32::from_bytes([hash_early; 32]), "early wins");
+        }
+    }
+
+    /// Slots 0/3/6 with VRFs 3/2/1: the restricted window makes the pairwise
+    /// relation non-transitive (3 beats 0, 6 beats 3, 0 and 6 are equal), so a
+    /// scan with it depends on the order the candidates are visited. The total
+    /// order picks the lowest VRF (slot 6) whatever the hashes are, in all six
+    /// hash assignments.
+    #[tokio::test]
+    async fn test_three_way_tie_does_not_depend_on_hash_order() {
+        let perms = [
+            [0x11u8, 0x22, 0x33],
+            [0x11, 0x33, 0x22],
+            [0x22, 0x11, 0x33],
+            [0x22, 0x33, 0x11],
+            [0x33, 0x11, 0x22],
+            [0x33, 0x22, 0x11],
+        ];
+        for p in perms {
+            let chosen =
+                select_among_forks(&[(p[0], 110, 3), (p[1], 113, 2), (p[2], 116, 1)], None).await;
+            assert_eq!(chosen, Hash32::from_bytes([p[2]; 32]), "perm {p:x?}");
+        }
+    }
+
+    /// With an incumbent, only candidates strictly preferred over it under the
+    /// RESTRICTED window are eligible (Haskell `preferAnchoredCandidate`). The
+    /// incumbent is slot 0 (VRF 3): slot 3 (VRF 2) is eligible, slot 6 (VRF 1)
+    /// is 6 slots away so equal, not eligible; the answer is slot 3 although
+    /// slot 6 is better in the total order.
+    #[tokio::test]
+    async fn test_incumbent_gates_eligibility_by_the_restricted_window() {
+        for p in [[0x11u8, 0x22, 0x33], [0x33, 0x22, 0x11]] {
+            let chosen = select_among_forks(
+                &[(p[0], 110, 3), (p[1], 113, 2), (p[2], 116, 1)],
+                Some(p[0]),
+            )
+            .await;
+            assert_eq!(chosen, Hash32::from_bytes([p[1]; 32]), "perm {p:x?}");
         }
     }
 
