@@ -115,6 +115,40 @@ const APPLY_STALL_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 /// ahead-of-storage snapshot.
 const APPLY_STALL_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// The start-up rule for the Phase-1 survey switch
+/// (`DUGITE_PHASE1_COUNT_AND_CONTINUE`, see
+/// `dugite_ledger::state::phase1_count_and_continue_enabled`).
+///
+/// * With block-producer credentials, the switch is refused: a surveying node
+///   accepts blocks cardano-node rejects, and must not forge on top of them.
+/// * A database the switch has marked (`PHASE1_SURVEY_TAINT_FILE`) is refused
+///   without the switch: its ledger, snapshots included, may hold the effects
+///   of rejected blocks. It must be discarded and resynced.
+fn phase1_survey_start_check(
+    survey: bool,
+    block_producer: bool,
+    tainted: bool,
+) -> std::result::Result<(), String> {
+    if survey && block_producer {
+        return Err(
+            "DUGITE_PHASE1_COUNT_AND_CONTINUE=1 cannot be used with block-producer \
+                    credentials: a node surveying for Phase-1 failures applies blocks \
+                    cardano-node refuses. Unset it, or start without the KES/VRF/opcert \
+                    flags"
+                .to_string(),
+        );
+    }
+    if tainted && !survey {
+        return Err(
+            "this database was synced with DUGITE_PHASE1_COUNT_AND_CONTINUE=1 and \
+                    applied blocks that fail Phase-1 validation, so its ledger may diverge \
+                    from the chain. Delete the database directory and resync"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// #768 apply-stall predicate (pure, unit-tested). The node is stranded iff:
 /// (1) the ledger tip is STRICTLY ahead of the ChainDB tip — only possible from
 ///     an ahead-of-storage snapshot, since in normal operation the ChainDB
@@ -943,6 +977,12 @@ pub struct Node {
     /// are per-peer chainsync tasks parking on forecast-horizon exhaustion.
     /// Payload is `tip.point.slot()` flattened to `u64` (origin → 0).
     pub(crate) ledger_tip_slot_tx: tokio::sync::watch::Sender<u64>,
+    /// Tests only: this node's volatile retention window, in place of
+    /// `DUGITE_VOLATILE_RETAIN`. The variable is process-wide, and `cargo test`
+    /// runs a crate's tests as threads of one process, so a test that sets it
+    /// races every other test that does.
+    #[cfg(test)]
+    pub(crate) volatile_retain_override: Option<u64>,
     /// Eagerly-validated header hashes (issue #655 P2.b): block hash →
     /// epoch at which eager validation succeeded. Populated by the
     /// chainsync receive task on a successful pass through
@@ -1753,8 +1793,28 @@ impl Node {
         // honoured in the LSM block further down.
         let mut wipe_utxo_store_before_replay = false;
         // Read (and, when set, announce) the Phase-1 survey switch at start-up
-        // rather than at the first refused block.
-        let _ = dugite_ledger::state::phase1_count_and_continue_enabled();
+        // rather than at the first refused block, and apply its start-up rule.
+        {
+            let survey = dugite_ledger::state::phase1_count_and_continue_enabled();
+            let taint = args
+                .database_path
+                .join(dugite_ledger::state::PHASE1_SURVEY_TAINT_FILE);
+            let producer = args.shelley_kes_key.is_some()
+                || args.shelley_vrf_key.is_some()
+                || args.shelley_operational_certificate.is_some();
+            phase1_survey_start_check(survey, producer, taint.exists())
+                .map_err(|e| anyhow::anyhow!("{e} ({})", taint.display()))?;
+            if survey {
+                if taint.exists() {
+                    warn!(
+                        path = %taint.display(),
+                        "This database was already surveyed with Phase-1 failures counted; \
+                         its ledger may diverge from the chain"
+                    );
+                }
+                dugite_ledger::state::set_phase1_survey_database(&args.database_path);
+            }
+        }
         let lsm = matches!(
             args.storage_config.utxo.backend,
             dugite_storage::UtxoBackend::Lsm
@@ -2950,6 +3010,8 @@ impl Node {
             ledger_state,
             ledger_view,
             ledger_tip_slot_tx,
+            #[cfg(test)]
+            volatile_retain_override: None,
             eagerly_validated_headers,
             ledger_seq,
             consensus,
@@ -3092,24 +3154,11 @@ impl Node {
     /// The actual store is a single atomic pointer swap.
     ///
     /// Also publishes the new tip slot on `ledger_tip_slot_tx` (issue
-    /// #654) so per-peer chainsync tasks parked on forecast-horizon
-    /// exhaustion wake. `watch::send` is no-op + lock-free when the
-    /// value is unchanged, so back-to-back publishes at the same slot
-    /// have negligible cost.
-    /// Publish `slot` on `ledger_tip_slot_tx`, the tip the per-peer
-    /// forecast-horizon gate measures headers against.
-    ///
-    /// The value is stored whether or not a receiver exists. `watch::Sender::send`
-    /// stores nothing when there are no receivers, and at start-up there are none
-    /// until the first chainsync task subscribes. With `send`, every start-up seed
-    /// was dropped, and the gate measured every header against the restored
-    /// snapshot's tip. A start from a snapshot more than a stability window behind
-    /// the ChainDB tip then parked every peer on "beyond forecast horizon", and
-    /// nothing could be fetched to move it: a permanent halt.
-    pub(crate) fn set_ledger_tip_watch(&self, slot: u64) {
-        self.ledger_tip_slot_tx.send_replace(slot);
-    }
-
+    /// #654, through [`Self::set_ledger_tip_watch`]) so per-peer chainsync
+    /// tasks parked on forecast-horizon exhaustion wake. Every publish stores
+    /// the slot and notifies the receivers, even when it is unchanged: the
+    /// watch does not compare values. A woken task only re-checks its header,
+    /// so a repeat costs one comparison.
     pub(crate) fn publish_ledger_view(&self, ls: &LedgerState) {
         let new_tip_slot = ls.tip.point.slot().map(|s| s.0).unwrap_or(0);
         self.ledger_view
@@ -3127,6 +3176,20 @@ impl Node {
         // the value actually changes is both cheaper and harder to get wrong than
         // recomputing it on every tip change (and this fn is sync, so it could not
         // take the seq lock anyway). See `publish_ledger_can_reach_origin`.
+    }
+
+    /// Publish `slot` on `ledger_tip_slot_tx`, the tip the per-peer
+    /// forecast-horizon gate measures headers against.
+    ///
+    /// The value is stored whether or not a receiver exists. `watch::Sender::send`
+    /// stores nothing when there are no receivers, and at start-up there are none
+    /// until the first chainsync task subscribes. With `send`, every start-up seed
+    /// was dropped, and the gate measured every header against the restored
+    /// snapshot's tip. A start from a snapshot more than a stability window behind
+    /// the ChainDB tip then parked every peer on "beyond forecast horizon", and
+    /// nothing could be fetched to move it: a permanent halt.
+    pub(crate) fn set_ledger_tip_watch(&self, slot: u64) {
+        self.ledger_tip_slot_tx.send_replace(slot);
     }
 
     /// #1057: publish whether a rollback to Origin is currently EXECUTABLE.
@@ -8765,9 +8828,16 @@ impl Node {
         // blocks) avoids this entirely.  The O(window) per-block
         // `get_all_fork_tips` scan at 10 k is ~0.6 ms — a >1000 blk/s ceiling,
         // far above the sustained Byron apply rate.
-        let retain_blocks: u64 = std::env::var("DUGITE_VOLATILE_RETAIN")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
+        #[cfg(test)]
+        let retain_override = self.volatile_retain_override;
+        #[cfg(not(test))]
+        let retain_override: Option<u64> = None;
+        let retain_blocks: u64 = retain_override
+            .or_else(|| {
+                std::env::var("DUGITE_VOLATILE_RETAIN")
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+            })
             .unwrap_or(10_000)
             .max(self.consensus.security_param);
 
@@ -11864,6 +11934,30 @@ mod tests {
         );
         assert!(Node::kept_snapshot_carries_utxos(&snapshot, full, true).is_ok());
         assert!(snapshot.exists());
+    }
+
+    /// The Phase-1 survey switch is refused beside block-producer credentials,
+    /// and a database it marked is refused without it.
+    #[test]
+    fn phase1_survey_start_rule() {
+        use super::phase1_survey_start_check as check;
+        // (survey, producer, tainted) -> allowed
+        for (survey, producer, tainted, ok) in [
+            (false, false, false, true),
+            (false, true, false, true),
+            (true, false, false, true),
+            (true, false, true, true),
+            (true, true, false, false),
+            (true, true, true, false),
+            (false, false, true, false),
+            (false, true, true, false),
+        ] {
+            assert_eq!(
+                check(survey, producer, tainted).is_ok(),
+                ok,
+                "survey={survey} producer={producer} tainted={tainted}"
+            );
+        }
     }
 
     /// #768 apply-stall predicate matrix.

@@ -65,9 +65,22 @@ fn phase2_collect_fatal_enabled() -> bool {
 /// `dugite_phase1_divergences_counted_total`). One sync then lists every block
 /// the default would halt on, instead of stopping at the first.
 ///
+/// "Phase-1" here is every validator error that is not a Phase-2 outcome. That
+/// includes the missing-redeemer and missing-script-witness failures of #1288
+/// (`MissingSpendRedeemer` and the other `Missing*Redeemer`s,
+/// `MissingScriptWitness`). This is correct: Haskell raises them in `UTXOW`
+/// (`hasExactSetOfRedeemers`, `babbageMissingScripts`), which is Phase-1, so they
+/// are counted and continued like any other Phase-1 failure.
+///
 /// This is NOT cardano-node behaviour: a block cardano-node refuses is
 /// accepted, and the ledger may diverge from that point. It is for surveying a
 /// chain for false rejections, never for a node that forges or serves others.
+/// The node refuses to start with it and block-producer credentials, and the
+/// first counted failure writes [`PHASE1_SURVEY_TAINT_FILE`] into the database,
+/// after which a start without the switch is refused: **a database surveyed with
+/// any hits must be discarded**, because its ledger state, snapshots included,
+/// may hold the effects of blocks the chain rejects.
+///
 /// It is narrower than `DUGITE_TRUSTED_CATCHUP=1`, which skips validation of
 /// fetched blocks entirely: every block is still validated, Phase-2 handling
 /// (including the block-fatal collection error) is unchanged, and decode,
@@ -75,26 +88,75 @@ fn phase2_collect_fatal_enabled() -> bool {
 pub fn phase1_count_and_continue_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        let on = std::env::var("DUGITE_PHASE1_COUNT_AND_CONTINUE")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
+        let on = parse_count_and_continue_switch(
+            std::env::var("DUGITE_PHASE1_COUNT_AND_CONTINUE")
+                .ok()
+                .as_deref(),
+        );
         if on {
             warn!(
                 "DUGITE_PHASE1_COUNT_AND_CONTINUE is set: a fetched block whose \
                  transactions fail Phase-1 validation is APPLIED, and each failure is \
                  logged and counted. cardano-node refuses such a block; this ledger may \
-                 diverge from the chain. Use it only to survey a chain."
+                 diverge from the chain. Use it only to survey a chain, and discard the \
+                 database if anything was counted."
             );
         }
         on
     })
 }
 
-/// Transactions of confirmed blocks that failed Phase-1 validation and were
-/// applied anyway under [`phase1_count_and_continue_enabled`]. Always 0 by
-/// default.
+/// The value of `DUGITE_PHASE1_COUNT_AND_CONTINUE`, read strictly: only `1`
+/// or `true` (any case) turn it on. Anything else, a padded value included,
+/// leaves the default, block-fatal behaviour.
+pub fn parse_count_and_continue_switch(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+/// Phase-1 failures of confirmed-block transactions counted under
+/// [`phase1_count_and_continue_enabled`]. A counted transaction's block is
+/// normally applied, but it can still be refused for another reason (a
+/// Babbage+ Phase-2 collection error, or a later check), so this counts
+/// failures, not applied blocks. Always 0 by default.
 pub static PHASE1_DIVERGENCES_COUNTED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
+
+/// The file the first counted Phase-1 failure writes into the database
+/// directory: the database has been surveyed with hits, and its ledger may
+/// have diverged. The node refuses to start on it without the switch.
+pub const PHASE1_SURVEY_TAINT_FILE: &str = "phase1-survey-tainted";
+
+/// Where [`PHASE1_SURVEY_TAINT_FILE`] is written: set by the node at start-up.
+static PHASE1_SURVEY_TAINT_PATH: std::sync::OnceLock<std::path::PathBuf> =
+    std::sync::OnceLock::new();
+
+/// Tell the ledger which database directory to mark when a Phase-1 failure
+/// is counted. Only the first call has an effect.
+pub fn set_phase1_survey_database(database_path: &std::path::Path) {
+    let _ = PHASE1_SURVEY_TAINT_PATH.set(database_path.join(PHASE1_SURVEY_TAINT_FILE));
+}
+
+/// Write the taint marker, once per process, naming the first counted failure.
+fn mark_phase1_survey_taint(tx_hash: &str, slot: u64) {
+    static WRITTEN: std::sync::Once = std::sync::Once::new();
+    WRITTEN.call_once(|| {
+        let Some(path) = PHASE1_SURVEY_TAINT_PATH.get() else {
+            return;
+        };
+        let body = format!(
+            "A block whose transaction {tx_hash} (slot {slot}) fails Phase-1 validation was \
+             applied under DUGITE_PHASE1_COUNT_AND_CONTINUE=1. This database's ledger may \
+             diverge from the chain: discard it and resync.\n"
+        );
+        if let Err(e) = std::fs::write(path, body) {
+            error!(
+                path = %path.display(),
+                "Failed to write the Phase-1 survey taint marker: {e}. Discard this \
+                 database by hand: its ledger may diverge from the chain."
+            );
+        }
+    });
+}
 
 /// `true` for the validator errors that describe the Phase-2 (Plutus)
 /// outcome rather than a Phase-1 predicate: the `is_valid` tag disagreeing
@@ -161,6 +223,7 @@ fn reject_or_tolerate_confirmed_tx_errors_with(
         let err_str: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
         if count_and_continue {
             PHASE1_DIVERGENCES_COUNTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            mark_phase1_survey_taint(&tx.hash.to_hex(), block.slot().0);
             error!(
                 tx_hash = %tx.hash.to_hex(),
                 slot = block.slot().0,
@@ -4877,6 +4940,24 @@ mod tests {
             ),
             Err(LedgerError::Phase2CollectErrors { .. })
         ));
+    }
+
+    /// The switch is read strictly: only `1` and `true` (any case) turn it on.
+    #[test]
+    fn test_count_and_continue_switch_parses_strictly() {
+        for (value, on) in [
+            (None, false),
+            (Some("0"), false),
+            (Some("false"), false),
+            (Some("yes-please"), false),
+            (Some(""), false),
+            (Some(" 1"), false),
+            (Some("1"), true),
+            (Some("true"), true),
+            (Some("TRUE"), true),
+        ] {
+            assert_eq!(parse_count_and_continue_switch(value), on, "{value:?}");
+        }
     }
 
     /// The Phase-1 survey switch: off by default, where a Phase-1 failure

@@ -1033,12 +1033,18 @@ async fn a_tip_published_before_any_peer_subscribes_reaches_the_forecast_gate() 
         shelley_genesis_json(10, 40),
     )
     .expect("write genesis");
-    let node = build_node(dir.path(), dugite_storage::StorageConfig::default());
+    let mut node = build_node(dir.path(), dugite_storage::StorageConfig::default());
     assert_eq!(
         node.ledger_tip_slot_tx.receiver_count(),
         0,
         "a freshly built node holds no receiver on the tip watch"
     );
+    // `Node::new` creates the watch holding the restored snapshot's tip and drops
+    // its receiver. Reproduce that with the wedged restart's snapshot tip, far
+    // more than a stability window behind the ChainDB tip below.
+    let snapshot_tip_slot = 56_497_980;
+    node.ledger_tip_slot_tx = tokio::sync::watch::channel(snapshot_tip_slot).0;
+    assert_eq!(node.ledger_tip_slot_tx.receiver_count(), 0);
 
     // The post-replay publish, as `run` makes it before any peer is connected.
     let tip_slot = 62_840_306;
@@ -1052,7 +1058,6 @@ async fn a_tip_published_before_any_peer_subscribes_reaches_the_forecast_gate() 
     // The first chainsync task subscribes afterwards and runs the gate on the
     // next header, 22 slots on.
     let mut rx = node.ledger_tip_slot_tx.subscribe();
-    assert_eq!(*rx.borrow(), tip_slot, "the published tip is kept");
     let cancel = tokio_util::sync::CancellationToken::new();
     let peer: std::net::SocketAddr = "127.0.0.1:3001".parse().unwrap();
     let gate = tokio::time::timeout(
@@ -1072,6 +1077,7 @@ async fn a_tip_published_before_any_peer_subscribes_reaches_the_forecast_gate() 
         matches!(gate, Ok(Ok(()))),
         "a header just past the published tip passes the gate at once: {gate:?}"
     );
+    assert_eq!(*rx.borrow(), tip_slot, "the published tip is kept");
 
     // The other start-up seeds take the same path.
     node.set_ledger_tip_watch(tip_slot + 1_000);
