@@ -69,7 +69,7 @@ pub(super) async fn forge_with(
 
 /// `honest`'s header with `other`'s body: valid framing, same header hash,
 /// a body the header does not commit to.
-fn substitute_body(honest: &[u8], other: &[u8]) -> Vec<u8> {
+pub(super) fn substitute_body(honest: &[u8], other: &[u8]) -> Vec<u8> {
     let start = |cbor: &[u8]| {
         let comps = dugite_serialization::extract_block_body_components(cbor).expect("components");
         comps[0].as_ptr() as usize - cbor.as_ptr() as usize

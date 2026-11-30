@@ -10658,6 +10658,198 @@ impl Node {
         }
     }
 
+    /// Replay the blocks of a fork that precede the node's own forged block
+    /// onto the ledger, after the forge's chain selection switched to it.
+    /// Returns false when the replay stopped early (the selected chain and the
+    /// ledger are then back at `rollback_point`, the fork's intersection).
+    ///
+    /// Same rules as the peer fork replay in `apply_fork_switch_plan_once`: the
+    /// stored copy must bind to its header, a failed apply is undone before the
+    /// ledger lock is released, and a rejected block goes through
+    /// [`Self::reject_stored_block`] so only a body proven bound to its header
+    /// is cached as invalid.
+    async fn replay_forge_fork_prefix(
+        &mut self,
+        intermediate: &[dugite_primitives::hash::Hash32],
+        rollback_point: Point,
+        validation_mode: BlockValidationMode,
+    ) -> bool {
+        let mut replay_failed = false;
+        for fork_hash in intermediate {
+            let cbor_opt = {
+                let db = self.chain_db.read().await;
+                db.get_block(fork_hash).unwrap_or(None)
+            };
+            let Some(cbor) = cbor_opt else {
+                warn!(
+                    hash = %fork_hash.to_hex(),
+                    "Forge fork replay: block hash in apply list not found in ChainDB"
+                );
+                replay_failed = true;
+                break;
+            };
+            // #738: ValidateAll reads the witness set —
+            // minimal decode is only safe for ApplyOnly.
+            let decode_result = if matches!(validation_mode, BlockValidationMode::ApplyOnly) {
+                dugite_serialization::decode_block_minimal_with_byron_epoch_length(
+                    &cbor,
+                    self.byron_epoch_length,
+                )
+            } else {
+                dugite_serialization::decode_block_with_byron_epoch_length(
+                    &cbor,
+                    self.byron_epoch_length,
+                )
+            };
+            let fork_block = match decode_result {
+                Ok(b) => b,
+                Err(e) => {
+                    warn!(
+                        hash = %fork_hash.to_hex(),
+                        "Forge fork replay: failed to decode block: {e}"
+                    );
+                    replay_failed = true;
+                    break;
+                }
+            };
+            let fork_slot = fork_block.slot();
+            let fork_block_no = fork_block.block_number();
+            // The stored copy must be the body its header commits to
+            // (BlockFetch's `blockMatchesHeader`, which the live path
+            // applies before storing): a mismatch says nothing about the
+            // block its hash names, so drop the copy, cache nothing.
+            if fork_block.era.is_shelley_based() {
+                if let Err(e) =
+                    dugite_consensus::praos::validate_block_body_hash(&fork_block.header, &cbor)
+                {
+                    warn!(
+                        slot = fork_slot.0,
+                        block = fork_block_no.0,
+                        error = %e,
+                        "Forge fork replay: body hash verification failed — \
+                         abandoning fork, discarding the stored copy \
+                         (hash NOT blacklisted)"
+                    );
+                    self.discard_unbound_copy(
+                        fork_block.header.header_hash,
+                        &rollback_point,
+                        WrongEraCulprit::StoredBytes(&cbor),
+                    )
+                    .await;
+                    replay_failed = true;
+                    break;
+                }
+            }
+            // Fix B (forge path): collect delta so LedgerSeq
+            // tracks forged-path fork replay blocks too.
+            let forge_fork_delta = {
+                let mut ls = self.ledger_state.write().await;
+                self.ensure_failed_apply_is_undoable(&ls).await;
+                // #733: per-block apply horizon snapshot
+                // at the pre-block ledger tip (one-shot).
+                ls.phase2_apply_horizon =
+                    if matches!(validation_mode, BlockValidationMode::ValidateAll)
+                        && fork_block.era >= dugite_primitives::era::Era::Babbage
+                    {
+                        let pre_tip = ls.tip.point.slot().map(|s| s.0).unwrap_or(0);
+                        self.era_history
+                            .read()
+                            .await
+                            .phase2_apply_horizon_slot(dugite_primitives::time::SlotNo(pre_tip))
+                    } else {
+                        None
+                    };
+                // Issue #653 — relief-worker scheduling.
+                let apply_result = tokio::task::block_in_place(|| {
+                    ls.apply_block_with_delta(&fork_block, validation_mode)
+                });
+                match apply_result {
+                    Ok(delta) => {
+                        // Publish view post-apply (#651 P2 / #652 P0).
+                        self.publish_ledger_view(&ls);
+                        if let Some((prev_era, new_era, epoch)) = ls.pending_era_transition.take() {
+                            drop(ls);
+                            let mut eh = self.era_history.write().await;
+                            if eh.current_era() < new_era {
+                                eh.record_era_transition(new_era, epoch.0);
+                                info!(
+                                    prev = %prev_era,
+                                    new = %new_era,
+                                    epoch = epoch.0,
+                                    "Era transition recorded in HFC era history (forge fork replay)",
+                                );
+                            }
+                        }
+                        delta
+                    }
+                    Err(e) => {
+                        warn!(
+                            slot = fork_slot.0,
+                            block = fork_block_no.0,
+                            "Forge fork replay: ledger apply failed: {e} — \
+                         abandoning fork"
+                        );
+                        // Undo the partial apply under the lock the apply
+                        // held, before anything else can see it.
+                        {
+                            let seq = self.ledger_seq.read().await;
+                            undo_failed_block_apply(
+                                &mut ls,
+                                &seq,
+                                fork_slot,
+                                &fork_block.header.header_hash,
+                            );
+                        }
+                        drop(ls);
+                        // A wrong era tag or an unbound body is no
+                        // property of the block its hash names: only a
+                        // bound body that fails the ledger is cached.
+                        self.reject_stored_block(
+                            &fork_block,
+                            &cbor,
+                            &e,
+                            &rollback_point,
+                            "forge fork replay: ledger apply failed",
+                        )
+                        .await;
+                        replay_failed = true;
+                        break;
+                    }
+                }
+            };
+            {
+                let mut seq = self.ledger_seq.write().await;
+                seq.push(forge_fork_delta);
+            }
+            {
+                let mut fragment = self.chain_fragment.write().await;
+                fragment.push(fork_block.header.clone());
+            }
+            self.consensus.update_tip(fork_block.tip());
+            self.metrics
+                .blocks_applied
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Some(ref tx) = self.block_announcement_tx {
+                let mut hash_bytes = [0u8; 32];
+                hash_bytes.copy_from_slice(fork_block.header.header_hash.as_ref());
+                let _ = tx.send(dugite_network::BlockAnnouncement {
+                    slot: fork_slot.0,
+                    hash: hash_bytes,
+                    block_number: fork_block_no.0,
+                });
+                if let Some(ref tb) = self.tip_broadcaster {
+                    tb.announce_apply(tip_broadcast::TipApply {
+                        slot: fork_slot.0,
+                        hash: hash_bytes,
+                        block_number: fork_block_no.0,
+                        era: fork_block.era,
+                    });
+                }
+            }
+        }
+        !replay_failed
+    }
+
     /// Try to forge a block at the given wall-clock slot.
     ///
     /// The slot is passed from the caller (sync loop forge ticker) to avoid
@@ -11395,161 +11587,12 @@ impl Node {
                                     BlockValidationMode::ValidateAll
                                 };
                                 let intermediate = &apply[..apply.len() - 1];
-                                let mut replay_failed = false;
-                                for fork_hash in intermediate {
-                                    let cbor_opt = {
-                                        let db = self.chain_db.read().await;
-                                        db.get_block(fork_hash).unwrap_or(None)
-                                    };
-                                    let Some(cbor) = cbor_opt else {
-                                        warn!(
-                                            hash = %fork_hash.to_hex(),
-                                            "Forge fork replay: block hash in apply list not found in ChainDB"
-                                        );
-                                        replay_failed = true;
-                                        break;
-                                    };
-                                    // #738: ValidateAll reads the witness set —
-                                    // minimal decode is only safe for ApplyOnly.
-                                    let decode_result = if matches!(
-                                        validation_mode,
-                                        BlockValidationMode::ApplyOnly
-                                    ) {
-                                        dugite_serialization::decode_block_minimal_with_byron_epoch_length(
-                                            &cbor,
-                                            self.byron_epoch_length,
-                                        )
-                                    } else {
-                                        dugite_serialization::decode_block_with_byron_epoch_length(
-                                            &cbor,
-                                            self.byron_epoch_length,
-                                        )
-                                    };
-                                    let fork_block = match decode_result {
-                                        Ok(b) => b,
-                                        Err(e) => {
-                                            warn!(
-                                                hash = %fork_hash.to_hex(),
-                                                "Forge fork replay: failed to decode block: {e}"
-                                            );
-                                            replay_failed = true;
-                                            break;
-                                        }
-                                    };
-                                    let fork_slot = fork_block.slot();
-                                    let fork_block_no = fork_block.block_number();
-                                    // Fix B (forge path): collect delta so LedgerSeq
-                                    // tracks forged-path fork replay blocks too.
-                                    let forge_fork_delta = {
-                                        let mut ls = self.ledger_state.write().await;
-                                        // #733: per-block apply horizon snapshot
-                                        // at the pre-block ledger tip (one-shot).
-                                        ls.phase2_apply_horizon = if matches!(
-                                            validation_mode,
-                                            BlockValidationMode::ValidateAll
-                                        ) && fork_block.era
-                                            >= dugite_primitives::era::Era::Babbage
-                                        {
-                                            let pre_tip =
-                                                ls.tip.point.slot().map(|s| s.0).unwrap_or(0);
-                                            self.era_history.read().await.phase2_apply_horizon_slot(
-                                                dugite_primitives::time::SlotNo(pre_tip),
-                                            )
-                                        } else {
-                                            None
-                                        };
-                                        // Issue #653 — relief-worker scheduling.
-                                        let apply_result = tokio::task::block_in_place(|| {
-                                            ls.apply_block_with_delta(&fork_block, validation_mode)
-                                        });
-                                        match apply_result {
-                                            Ok(delta) => {
-                                                // Publish view post-apply (#651 P2 / #652 P0).
-                                                self.publish_ledger_view(&ls);
-                                                if let Some((prev_era, new_era, epoch)) =
-                                                    ls.pending_era_transition.take()
-                                                {
-                                                    drop(ls);
-                                                    let mut eh = self.era_history.write().await;
-                                                    if eh.current_era() < new_era {
-                                                        eh.record_era_transition(new_era, epoch.0);
-                                                        info!(
-                                                            prev = %prev_era,
-                                                            new = %new_era,
-                                                            epoch = epoch.0,
-                                                            "Era transition recorded in HFC era history (forge fork replay)",
-                                                        );
-                                                    }
-                                                }
-                                                delta
-                                            }
-                                            Err(e) => {
-                                                warn!(
-                                                slot = fork_slot.0,
-                                                block = fork_block_no.0,
-                                                "Forge fork replay: ledger apply failed: {e} — \
-                                                 abandoning fork"
-                                            );
-                                                drop(ls);
-                                                if matches!(
-                                                    e,
-                                                    dugite_ledger::state::LedgerError::WrongBlockEra { .. }
-                                                ) {
-                                                    // The stored copy shares its hash with the
-                                                    // honest block: discard it, do not blacklist.
-                                                    self.discard_wrong_era_block(
-                                                        fork_block.header.header_hash,
-                                                        &rollback_point,
-                                                        WrongEraCulprit::StoredBytes(&cbor),
-                                                    )
-                                                    .await;
-                                                    replay_failed = true;
-                                                    break;
-                                                }
-                                                self.abandon_failed_fork(
-                                                    fork_block.header.header_hash,
-                                                    "forge fork replay: ledger apply failed",
-                                                    &rollback_point,
-                                                )
-                                                .await;
-                                                replay_failed = true;
-                                                break;
-                                            }
-                                        }
-                                    };
-                                    {
-                                        let mut seq = self.ledger_seq.write().await;
-                                        seq.push(forge_fork_delta);
-                                    }
-                                    {
-                                        let mut fragment = self.chain_fragment.write().await;
-                                        fragment.push(fork_block.header.clone());
-                                    }
-                                    self.consensus.update_tip(fork_block.tip());
-                                    self.metrics
-                                        .blocks_applied
-                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    if let Some(ref tx) = self.block_announcement_tx {
-                                        let mut hash_bytes = [0u8; 32];
-                                        hash_bytes.copy_from_slice(
-                                            fork_block.header.header_hash.as_ref(),
-                                        );
-                                        let _ = tx.send(dugite_network::BlockAnnouncement {
-                                            slot: fork_slot.0,
-                                            hash: hash_bytes,
-                                            block_number: fork_block_no.0,
-                                        });
-                                        if let Some(ref tb) = self.tip_broadcaster {
-                                            tb.announce_apply(tip_broadcast::TipApply {
-                                                slot: fork_slot.0,
-                                                hash: hash_bytes,
-                                                block_number: fork_block_no.0,
-                                                era: fork_block.era,
-                                            });
-                                        }
-                                    }
-                                }
-                                !replay_failed
+                                self.replay_forge_fork_prefix(
+                                    intermediate,
+                                    rollback_point.clone(),
+                                    validation_mode,
+                                )
+                                .await
                             } // else: rollback succeeded, replay ran
                         }
                     }
@@ -11800,6 +11843,8 @@ impl Node {
 mod body_binding_tests;
 #[cfg(test)]
 mod era_tag_tests;
+#[cfg(test)]
+mod forge_fork_replay_tests;
 #[cfg(test)]
 mod ledger_seq_undo_tests;
 #[cfg(test)]
