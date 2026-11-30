@@ -1708,9 +1708,10 @@ impl NodeMetrics {
             ),
             (
                 "dugite_phase1_divergences_counted_total",
-                "Transactions of fetched blocks that failed Phase-1 validation and were \
-                 applied anyway because DUGITE_PHASE1_COUNT_AND_CONTINUE=1 is set. Always \
-                 0 by default, where such a block is refused.",
+                "Phase-1 failures of fetched-block transactions counted, rather than \
+                 refusing the block, because DUGITE_PHASE1_COUNT_AND_CONTINUE=1 is set. A \
+                 counted block may still be refused for another reason. Always 0 by \
+                 default, where such a block is refused.",
                 &dugite_ledger::state::PHASE1_DIVERGENCES_COUNTED,
             ),
             (
