@@ -27,7 +27,7 @@ issue = 1160
 [[entry]]
 id = "00052"
 expected = "BadInputsUTxO"
-observed = "pass"
+observed = "ValidationTagMismatch(PassedUnexpectedly)"
 class = "ledger: collateral inputs missing from the UTxO are not reported as BadInputsUTxO unless the tx has Plutus scripts"
 issue = 1222
 
@@ -149,13 +149,6 @@ expected = "InvalidPrevGovActionId"
 observed = "pass"
 class = "ledger: InvalidPrevGovActionId accepts a parent of a different governance purpose (in-flight or earlier in the same tx)"
 issue = 1223
-
-[[entry]]
-id = "00200"
-expected = "ValidationTagMismatch(PassedUnexpectedly)"
-observed = "pass"
-class = "ledger-rules: a transaction with is_valid=false is validated as if it were valid"
-issue = 1150
 
 [[entry]]
 id = "00202"

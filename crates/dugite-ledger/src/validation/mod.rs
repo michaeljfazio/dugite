@@ -1110,6 +1110,12 @@ pub enum ValidationError {
     /// Cardano mempool (`applyTx`) enforces this at admission time; we mirror
     /// that check in `validate_transaction_with_context` so BPs never admit
     /// tag-mismatched txs.
+    #[error(
+        "ValidationTagMismatch (IsValid False) PassedUnexpectedly: the transaction declares \
+         is_valid=false but has no redeemers, so there is no script that could fail"
+    )]
+    InvalidTxHasNothingToEvaluate,
+
     #[error("is_valid tag mismatch: declared={declared}, evaluated={evaluated}")]
     IsValidTagMismatch { declared: bool, evaluated: bool },
     /// Phase-2 **collection/context** error — the script context could not be
@@ -2702,6 +2708,7 @@ impl ValidationError {
             | Self::MissingWitness(..)
             | Self::TtlExpired { .. }
             | Self::NotYetValid { .. }
+            | Self::InvalidTxHasNothingToEvaluate
             | Self::ScriptFailed(..)
             | Self::InsufficientCollateral { .. }
             | Self::TooManyCollateralInputs { .. }
@@ -5183,6 +5190,25 @@ pub fn validate_transaction_with_pools(
                 &mut errors,
             );
         }
+    }
+
+    // UTXOS for an `is_valid = false` transaction fails it with
+    // `ValidationTagMismatch (IsValid False) PassedUnexpectedly` whenever every
+    // script it runs passes, and a transaction with nothing to run passes
+    // vacuously: `evalPlutusScripts [] = mempty = Passes []`
+    // (`Alonzo/Plutus/Evaluate.hs` L191-192, `Cardano/Ledger/Plutus/Evaluate.hs`
+    // L180-181). Alonzo `scriptsNotValidateTransition`
+    // (`Alonzo/Rules/Utxos.hs` L231-241: `Passes _ps -> failBecause
+    // (ValidationTagMismatch .. PassedUnexpectedly)`, driven by `mapM_ (action
+    // . evalPlutusScripts) scriptsWithContext` L180-182) and Babbage/Conway
+    // `babbageEvalScriptsTxInvalid` (`Babbage/Rules/Utxos.hs` L201-215, reused
+    // by `Conway/Rules/Utxos.hs` L224) behave alike. `feesOK` skips the
+    // collateral checks when there are no redeemers (`Babbage/Rules/Utxo.hs`
+    // L194-196), so without this a transaction with no redeemers is also a free
+    // `collateral_return` of any size. A transaction with no redeemers needs no
+    // evaluator to decide this.
+    if !tx.is_valid && tx.witness_set.redeemers.is_empty() {
+        errors.push(ValidationError::InvalidTxHasNothingToEvaluate);
     }
 
     debug_assert!(

@@ -1792,8 +1792,14 @@ impl LedgerState {
                         if !tx.is_valid {
                             // Phase-2 handling of an invalid transaction is
                             // the branch below; only its Phase-1 verdict
-                            // belongs here.
-                            errors.retain(|e| !is_phase2_outcome_error(e));
+                            // belongs here. A collection error is the
+                            // exception: Haskell raises `CollectErrors`
+                            // whatever the tag, so it stays and is handled
+                            // exactly as for a valid transaction.
+                            errors.retain(|e| {
+                                !is_phase2_outcome_error(e)
+                                    || matches!(e, ValidationError::Phase2CollectError(_))
+                            });
                         }
                         reject_or_tolerate_confirmed_tx_errors(block, tx, errors)?;
                     }
@@ -4741,59 +4747,6 @@ mod tests {
         assert!(
             ledger_fingerprint(&state) == before,
             "a refused restore changes nothing"
-        );
-    }
-
-    /// Haskell's Alonzo+ LEDGER runs DELEGS/CERTS and GOV only for an
-    /// `IsValid True` transaction, so a certificate an `is_valid = false`
-    /// transaction carries is never checked. A wrong-deposit registration in
-    /// such a tx must not reject the block.
-    #[test]
-    fn test_validate_all_applies_is_valid_false_tx_with_bad_deposit_cert() {
-        let sk = spender_key();
-        let mut state = conway_state();
-        let key_deposit = state.epochs.protocol_params.key_deposit.0;
-        let collateral = TransactionInput {
-            transaction_id: Hash32::from_bytes([0x65u8; 32]),
-            index: 0,
-        };
-        seed_utxo(
-            &mut state,
-            collateral.clone(),
-            output_to_key(&sk, 5_000_000),
-        );
-        // UTXO's value conservation runs for both tags and counts the
-        // certificate's declared deposit, so the transaction must balance as if
-        // it applied; only the CERTS predicate on the deposit is skipped.
-        let mut tx = make_simple_tx(
-            0x66,
-            vec![collateral.clone()],
-            vec![make_output(5_000_000 - 200_000 - (key_deposit + 1))],
-            200_000,
-        );
-        tx.body.collateral = vec![collateral.clone()];
-        let stake_cred = Credential::VerificationKey(sk.verification_key().hash());
-        tx.body.certificates = vec![Certificate::ConwayStakeRegistration {
-            credential: stake_cred.clone(),
-            deposit: Lovelace(key_deposit + 1),
-        }];
-        tx.is_valid = false;
-        sign_tx(&mut tx, &sk);
-        let block = make_test_block(Era::Conway, 1_000, 1, 9, 0, vec![tx]);
-
-        state
-            .apply_block(&block, BlockValidationMode::ValidateAll)
-            .expect("an is_valid=false tx's certificates are not validated");
-        assert!(
-            !state.utxo.utxo_set.contains(&collateral),
-            "collateral is consumed"
-        );
-        assert!(
-            !state
-                .certs
-                .stake_key_deposits
-                .contains_key(&credential_to_hash(&stake_cred)),
-            "an is_valid=false tx's certificates are not applied"
         );
     }
 

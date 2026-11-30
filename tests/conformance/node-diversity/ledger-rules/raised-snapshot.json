@@ -154,7 +154,7 @@
     "ledger failures: ReferenceInputNotFound"
   ],
   "00052": [
-    "pass"
+    "ConwayUtxowFailure/UtxoFailure/UtxosFailure/ValidationTagMismatch [1, 0, 0, 0] -> ValidationTagMismatch (PassedUnexpectedly)"
   ],
   "00053": [
     "ConwayUtxowFailure/ConflictingMetadataHash [1, 7] -> ConflictingMetadataHash"
@@ -218,7 +218,8 @@
     "ConwayUtxowFailure/UtxoFailure/FeeTooSmallUTxO [1, 0, 5] -> FeeTooSmallUTxO"
   ],
   "00072": [
-    "ConwayCertsFailure/CertFailure/DelegFailure/IncorrectDepositDELEG [2, 1, 1, 1] -> IncorrectDepositDELEG"
+    "ConwayCertsFailure/CertFailure/DelegFailure/IncorrectDepositDELEG [2, 1, 1, 1] -> IncorrectDepositDELEG",
+    "ConwayUtxowFailure/UtxoFailure/ValueNotConservedUTxO [1, 0, 6] -> ValueNotConservedUTxO"
   ],
   "00073": [
     "ConwayUtxowFailure/UtxoFailure/IncorrectTotalCollateralField [1, 0, 20] -> IncorrectTotalCollateralField"
@@ -628,7 +629,7 @@
     "ConwayUtxowFailure/UtxoFailure/UtxosFailure/ValidationTagMismatch [1, 0, 0, 0] -> ValidationTagMismatch (PassedUnexpectedly)"
   ],
   "00200": [
-    "pass"
+    "ConwayUtxowFailure/UtxoFailure/UtxosFailure/ValidationTagMismatch [1, 0, 0, 0] -> ValidationTagMismatch (PassedUnexpectedly)"
   ],
   "00201": [
     "ConwayCertsFailure/CertFailure/GovCertFailure/ConwayCommitteeIsUnknown [2, 1, 3, 5] -> CommitteeIsUnknown"
@@ -831,7 +832,8 @@
     "ConwayCertsFailure/CertFailure/DelegFailure/StakeKeyRegisteredDELEG [2, 1, 1, 2] -> StakeKeyRegistered"
   ],
   "00273": [
-    "ConwayCertsFailure/CertFailure/DelegFailure/IncorrectDepositDELEG [2, 1, 1, 1] -> IncorrectDepositDELEG"
+    "ConwayCertsFailure/CertFailure/DelegFailure/IncorrectDepositDELEG [2, 1, 1, 1] -> IncorrectDepositDELEG",
+    "ConwayUtxowFailure/UtxoFailure/ValueNotConservedUTxO [1, 0, 6] -> ValueNotConservedUTxO"
   ],
   "00274": [
     "pass"
@@ -885,11 +887,9 @@
     "ConwayCertsFailure/CertFailure/GovCertFailure/ConwayDRepNotRegistered [2, 1, 3, 1] -> DRepNotRegistered"
   ],
   "00290": [
-    "ConwayUtxowFailure/UtxoFailure/ValueNotConservedUTxO [1, 0, 6] -> ValueNotConservedUTxO",
     "ConwayCertsFailure/CertFailure/DelegFailure/StakeKeyNotRegisteredDELEG [2, 1, 1, 3] -> StakeKeyNotRegistered"
   ],
   "00291": [
-    "ConwayUtxowFailure/UtxoFailure/ValueNotConservedUTxO [1, 0, 6] -> ValueNotConservedUTxO",
     "ConwayCertsFailure/CertFailure/DelegFailure/StakeKeyNotRegisteredDELEG [2, 1, 1, 3] -> StakeKeyNotRegistered"
   ],
   "00292": [
@@ -1039,8 +1039,7 @@
     "ConwayGovFailure/ExpirationEpochTooSmall [3, 7] -> ExpirationEpochTooSmall"
   ],
   "00342": [
-    "ConwayCertsFailure/CertFailure/DelegFailure/IncorrectDepositDELEG [2, 1, 1, 1] -> IncorrectDepositDELEG",
-    "ConwayUtxowFailure/UtxoFailure/ValueNotConservedUTxO [1, 0, 6] -> ValueNotConservedUTxO"
+    "ConwayCertsFailure/CertFailure/DelegFailure/IncorrectDepositDELEG [2, 1, 1, 1] -> IncorrectDepositDELEG"
   ],
   "00343": [
     "pass"
@@ -1055,7 +1054,6 @@
     "ConwayGovFailure/ProposalProcedureNetworkIdMismatch [3, 2] -> ProposalProcedureNetworkIdMismatch"
   ],
   "00347": [
-    "ConwayUtxowFailure/UtxoFailure/ValueNotConservedUTxO [1, 0, 6] -> ValueNotConservedUTxO",
     "ConwayCertsFailure/CertFailure/GovCertFailure/ConwayDRepIncorrectDeposit [2, 1, 3, 2] -> IncorrectDepositDRep"
   ],
   "00348": [

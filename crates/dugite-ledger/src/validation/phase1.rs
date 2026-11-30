@@ -1372,10 +1372,34 @@ pub(super) fn run_phase1_rules(
     // implicitly refunds `key_deposit` without carrying an explicit amount.
     // ------------------------------------------------------------------
     if params.protocol_version_major >= 9 && cert_gov_rules_run {
+        // A credential registered EARLIER IN THIS TRANSACTION was stored with
+        // `ppKeyDeposit` (`registerConwayAccount stakeCred ppKeyDepositCompact`,
+        // `Conway/Rules/Deleg.hs` L238-239), so that is the refund its
+        // deregistration must declare. Value conservation refunds that amount.
+        let mut registered_in_tx: std::collections::HashSet<Hash32> =
+            std::collections::HashSet::new();
         for cert in &body.certificates {
+            match cert {
+                Certificate::StakeRegistration(c)
+                | Certificate::ConwayStakeRegistration { credential: c, .. }
+                | Certificate::RegStakeDeleg { credential: c, .. }
+                | Certificate::RegStakeVoteDeleg { credential: c, .. }
+                | Certificate::VoteRegDeleg { credential: c, .. } => {
+                    registered_in_tx.insert(c.to_typed_hash32());
+                }
+                Certificate::StakeDeregistration(c) => {
+                    registered_in_tx.remove(&c.to_typed_hash32());
+                }
+                _ => {}
+            }
             if let Certificate::ConwayStakeDeregistration { credential, refund } = cert {
                 let key = credential.to_typed_hash32();
-                if let Some(expected) = stake_key_deposits.and_then(|m| m.get(&key).copied()) {
+                let stored = if registered_in_tx.remove(&key) {
+                    Some(params.key_deposit.0)
+                } else {
+                    stake_key_deposits.and_then(|m| m.get(&key).copied())
+                };
+                if let Some(expected) = stored {
                     if refund.0 != expected {
                         errors.push(ValidationError::StakeDeregistrationRefundMismatch {
                             declared: refund.0,
@@ -1411,14 +1435,12 @@ pub(super) fn run_phase1_rules(
 
     // ------------------------------------------------------------------
     // Rule 1h1a: Pool margin must be a valid rational in [0, 1]
-    //            (Haskell `PoolMarginsInvalidPOOL`)
     //
-    // Haskell's POOL rule rejects registrations with:
-    //   * denominator == 0 (division by zero; panics in reward calculation)
-    //   * numerator > denominator (margin > 100%)
-    //
-    // Reference: Haskell `PoolMarginsInvalidPOOL` in
-    // `cardano-ledger-shelley:Cardano.Ledger.Shelley.Rules.Pool`.
+    // Not a POOL predicate: `Shelley/Rules/Pool.hs` (cardano-ledger
+    // f649f975) has no margin failure. The margin is a `UnitInterval`, and its
+    // decoder rejects a denominator of 0 or a ratio above 1, so a transaction
+    // carrying one never decodes. It is therefore a property of the decoded
+    // transaction, checked for either `is_valid` tag.
     // ------------------------------------------------------------------
     for cert in &body.certificates {
         if let Certificate::PoolRegistration(pool_params) = cert {
