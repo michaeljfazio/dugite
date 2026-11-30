@@ -239,11 +239,35 @@ pub fn validate_program_availability(
     language: ScriptLanguage,
     major_pv: u32,
 ) -> FlatResult<()> {
-    let version_1_1_0_or_later = version >= &plc_version_1_1_0();
-    validate_term_depth(term, language, major_pv, version_1_1_0_or_later, 0)?;
+    validate_program_decoder_rules(term, version, language, major_pv)?;
     // Last, as in Haskell: the decoder's checks above run at deserialisation,
     // the program-version check only afterwards, in `mkTermToEvaluate`.
     validate_plc_version_available(version, language, major_pv)
+}
+
+/// Only the rules plutus applies while DESERIALISING a script
+/// (`scriptCBORDecoder`, `PlutusLedgerApi/Common/SerialisedScript.hs`): the
+/// constant-type size bound (`checkConstant`), builtin availability
+/// (`checkBuiltin`), the `constr` field-count bound (`checkConstr`) and the
+/// `constr`/`case` needs-1.1.0 rule. It does NOT check that the declared
+/// program version is in `plcVersionsAvailableIn` — that is
+/// [`validate_plc_version_available`], run by `mkTermToEvaluate` in phase 2.
+///
+/// This is what the ledger's phase-1 `validScript` (`isValidPlutus` →
+/// `deserialiseScript`) runs, so a script with a disallowed program version
+/// is still well-formed there.
+pub fn validate_program_decoder_rules(
+    term: &Term,
+    version: &(
+        num_bigint::BigUint,
+        num_bigint::BigUint,
+        num_bigint::BigUint,
+    ),
+    language: ScriptLanguage,
+    major_pv: u32,
+) -> FlatResult<()> {
+    let version_1_1_0_or_later = version >= &plc_version_1_1_0();
+    validate_term_depth(term, language, major_pv, version_1_1_0_or_later, 0)
 }
 
 /// A protocol major version and the Plutus Core program versions

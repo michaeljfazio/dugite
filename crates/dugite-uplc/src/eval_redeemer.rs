@@ -802,6 +802,71 @@ fn decode_script_bytes_uncached(bytes: &[u8]) -> Result<Program, PhaseTwoError> 
     Program::from_cbor(bytes).map_err(PhaseTwoError::ScriptEvaluationFailed)
 }
 
+/// Phase-1 well-formedness of a Plutus script: is `bytes` accepted by
+/// `deserialiseScript ll pv`? Called by the ledger's `MalformedScriptWitnesses`
+/// and `MalformedReferenceScripts` checks (Haskell `validScript` →
+/// `isValidPlutus` → `decodePlutusRunnable pv` → `deserialiseScript`).
+///
+/// `IntersectMBO/plutus` @ `1.71.0.0` (cardano-node 11.2.x),
+/// `plutus-ledger-api/src/PlutusLedgerApi/Common/SerialisedScript.hs`
+/// L244-274 (`deserialiseScript`, "Called inside phase-1 validation"):
+///
+/// ```haskell
+/// (remderBS, dScript) <- deserialiseSScript sScript   -- scriptCBORDecoder ll pv
+/// when (ll /= PlutusV1 && ll /= PlutusV2 && remderBS /= mempty) $
+///   throwing _ScriptDecodeError $ RemainderError remderBS
+/// ```
+///
+/// and `scriptCBORDecoder` (L195-239) runs `checkConstant` (type size
+/// `<= mbHeader`), `checkBuiltin` (`builtinsAvailableIn ll pv`) and
+/// `checkConstr` (`<= mbConstr`) inside the flat decoder, plus `decodeTerm`'s
+/// 1.1.0 gate for `constr`/`case`. All of that is
+/// [`crate::flat::term::validate_program_decoder_rules`].
+///
+/// Deliberately NOT checked, because `deserialiseScript` does not: the program
+/// version (`plcVersionsAvailableIn`, a phase-2 check in `mkTermToEvaluate`).
+/// Mainnet holds PlutusV2 reference scripts declaring 1.1.0 that were created
+/// at PV10, where 1.1.0 is unavailable for V2; Haskell accepted them.
+///
+/// The ledger-language-introduced-in gate (`ledgerLanguageIntroducedIn ll <=
+/// pv`) is the caller's, which already gates each language by PV.
+///
+/// The decoded program is memoised in [`SCRIPT_DECODE_CACHE`], so the phase-2
+/// evaluation of the same script does not decode it again.
+pub fn validate_script_well_formed(
+    bytes: &[u8],
+    language: ScriptLanguage,
+    major_pv: u32,
+) -> Result<(), UplcError> {
+    let program = decode_script_bytes(bytes).map_err(|e| match e {
+        PhaseTwoError::ScriptEvaluationFailed(inner) => inner,
+        other => UplcError::FlatDecode(other.to_string()),
+    })?;
+    crate::flat::term::validate_program_decoder_rules(
+        &program.term,
+        &program.version,
+        language,
+        major_pv,
+    )?;
+    // `RemainderError`: V3 and later refuse bytes after the CBOR bytestring
+    // that wraps the flat program; V1 and V2 ignore them.
+    if matches!(
+        language,
+        ScriptLanguage::PlutusV3 | ScriptLanguage::PlutusV4
+    ) {
+        let mut d = minicbor::Decoder::new(bytes);
+        d.bytes()
+            .map_err(|e| UplcError::FlatDecode(format!("CBOR-bytes wrapper: {e}")))?;
+        let remainder = bytes.len().saturating_sub(d.position());
+        if remainder != 0 {
+            return Err(UplcError::FlatDecode(format!(
+                "RemainderError: {remainder} byte(s) after the CBOR-wrapped script"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn debug_dump_data(d: &crate::data::Data, depth: usize) {
     use crate::data::Data;
     let pad = "  ".repeat(depth);

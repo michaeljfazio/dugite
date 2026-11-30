@@ -18,6 +18,7 @@ use dugite_primitives::transaction::{
     Certificate, GovAction, NativeScript, Rational, ScriptRef, Transaction, TransactionInput, Voter,
 };
 use dugite_primitives::value::Lovelace;
+use dugite_uplc::redeemer_resolve::ScriptLanguage;
 use tracing::debug;
 
 use crate::utxo::UtxoLookup;
@@ -1211,19 +1212,19 @@ pub(crate) fn check_malformed_script_witnesses(
 
     // Plutus V1 → PV5+
     for s in &tx.witness_set.plutus_v1_scripts {
-        if pv < 5 || !plutus_witness_script_decodes(s) {
+        if pv < 5 || !plutus_script_well_formed(s, ScriptLanguage::PlutusV1, pv) {
             malformed.push(dugite_primitives::hash::blake2b_224_tagged(1, s).to_hex());
         }
     }
     // Plutus V2 → PV7+
     for s in &tx.witness_set.plutus_v2_scripts {
-        if pv < 7 || !plutus_witness_script_decodes(s) {
+        if pv < 7 || !plutus_script_well_formed(s, ScriptLanguage::PlutusV2, pv) {
             malformed.push(dugite_primitives::hash::blake2b_224_tagged(2, s).to_hex());
         }
     }
     // Plutus V3 → PV9+
     for s in &tx.witness_set.plutus_v3_scripts {
-        if pv < 9 || !plutus_witness_script_decodes(s) {
+        if pv < 9 || !plutus_script_well_formed(s, ScriptLanguage::PlutusV3, pv) {
             malformed.push(dugite_primitives::hash::blake2b_224_tagged(3, s).to_hex());
         }
     }
@@ -1286,19 +1287,19 @@ pub(super) fn check_malformed_reference_scripts(
                 // Decoded successfully into our enum → trivially OK.
             }
             ScriptRef::PlutusV1(bytes) => {
-                if pv < 5 || !plutus_ref_script_decodes(bytes) {
+                if pv < 5 || !plutus_script_well_formed(bytes, ScriptLanguage::PlutusV1, pv) {
                     // Plutus arm only — native_original is unused for Plutus refs.
                     malformed.push(compute_script_ref_hash(script_ref).to_hex());
                 }
             }
             ScriptRef::PlutusV2(bytes) => {
-                if pv < 7 || !plutus_ref_script_decodes(bytes) {
+                if pv < 7 || !plutus_script_well_formed(bytes, ScriptLanguage::PlutusV2, pv) {
                     // Plutus arm only — native_original is unused for Plutus refs.
                     malformed.push(compute_script_ref_hash(script_ref).to_hex());
                 }
             }
             ScriptRef::PlutusV3(bytes) => {
-                if pv < 9 || !plutus_ref_script_decodes(bytes) {
+                if pv < 9 || !plutus_script_well_formed(bytes, ScriptLanguage::PlutusV3, pv) {
                     // Plutus arm only — native_original is unused for Plutus refs.
                     malformed.push(compute_script_ref_hash(script_ref).to_hex());
                 }
@@ -1306,7 +1307,7 @@ pub(super) fn check_malformed_reference_scripts(
             ScriptRef::PlutusV4(bytes) => {
                 // Dijkstra era; PV gate to be confirmed. Conservative: require
                 // PV >= 11 (post-Conway) AND decodes.
-                if pv < 11 || !plutus_ref_script_decodes(bytes) {
+                if pv < 11 || !plutus_script_well_formed(bytes, ScriptLanguage::PlutusV4, pv) {
                     // Plutus arm only — native_original is unused for Plutus refs.
                     malformed.push(compute_script_ref_hash(script_ref).to_hex());
                 }
@@ -1321,60 +1322,36 @@ pub(super) fn check_malformed_reference_scripts(
     }
 }
 
-/// Decode a WITNESS-SET Plutus script's bytes (`witness_set.plutus_vN_scripts`
-/// element).
+/// Is a Plutus script well-formed for `language` at major protocol version `pv`?
+/// This is Haskell `isValidPlutus pv`, i.e. `isRight . decodePlutusRunnable pv`,
+/// which is `deserialiseScript ll pv` (plutus-ledger-api
+/// `SerialisedScript.hs`, "Called inside phase-1 validation").
 ///
-/// Mirrors Haskell `decodePlutusRunnable v bs`, which requires the
-/// **mandatory CBOR-bytestring wrapper**: `deserialiseScript` first runs
-/// `CBOR.decodeBytes` to recover the flat payload, then flat-decodes it —
-/// a script whose flat bytes are NOT wrapped in a CBOR bytestring is a
-/// hard decode error for every language. This is `Program::from_cbor`
-/// ONLY (issue #792) — the previous `|| Program::from_flat(bytes)`
-/// fallback let an adversary attach a raw-flat (unwrapped) witness script
-/// that Haskell rejects but dugite accepted.
+/// `bytes` is the script as `witness_set.plutus_vN_scripts[i]` or
+/// `ScriptRef::PlutusVN` holds it: the CONTENT of the on-wire bytestring, which
+/// is itself a CBOR bytestring wrapping the flat program. Both sources use the
+/// same convention (`compute_script_ref_hash` hashes `lang_tag || bytes` and
+/// cardano-ledger hashes `lang_tag || cbor(flat)`; real on-chain fixtures
+/// decode with `Program::from_cbor` and fail `from_flat`). A raw-flat
+/// (unwrapped) script is a hard decode error, as in Haskell (issue #792).
 ///
-/// Byte-format note: the witness-set array element (`[* bytes]` per CDDL)
-/// is itself a CBOR bytestring whose CONTENT is *another* CBOR-encoded
-/// bytestring wrapping the flat program — i.e. `witness_set.plutus_vN_scripts[i]`,
-/// once read off the wire (one bytestring unwrap performed by the array
-/// decoder), still needs the `from_cbor` unwrap to reach the flat bytes.
-/// This matches `dugite_uplc::eval_redeemer::decode_script_bytes_uncached`'s
-/// own documented convention ("on-chain Plutus scripts are CBOR-encoded
-/// byte-strings holding the flat-encoded program") and
-/// `crate::plutus`'s production Phase-2 test fixtures, which build witness
-/// scripts via `Program::to_cbor()` (not `to_flat()`).
+/// Beyond decoding, `deserialiseScript` applies rules that depend on the
+/// language and the protocol version (#1189): builtin availability
+/// (`checkBuiltin`), the constant-type size bound and `constr` field-count
+/// bound from PV11 (`checkConstant`/`checkConstr`), the `constr`/`case`
+/// needs-1.1.0 rule, and `RemainderError` (bytes after the CBOR wrapper) for
+/// V3 and later. See [`dugite_uplc::eval_redeemer::validate_script_well_formed`].
 ///
-/// Do NOT reuse this for `ScriptRef` (reference scripts) — see
-/// [`plutus_ref_script_decodes`], which uses the opposite (already
-/// singly-unwrapped) convention.
-///
-/// V3+ trailing-byte (`RemainderError`) decoder-exhaustion enforcement is
-/// explicitly OUT OF SCOPE here — that root cause lives in `dugite-uplc`
-/// (tracked separately, issues #822/#836).
-fn plutus_witness_script_decodes(bytes: &[u8]) -> bool {
-    dugite_uplc::program::Program::from_cbor(bytes).is_ok()
-}
-
-/// Decode a REFERENCE script's bytes (`ScriptRef::PlutusVN` payload).
-///
-/// Byte-format note: `read_script_ref` (`script_ref = #6.24(bytes .cbor
-/// script)`, `script = [lang_tag, script_value]`) performs a SINGLE
-/// bytestring unwrap of `script_value`, leaving `ScriptRef::PlutusVN(bytes)`
-/// holding a CBOR-bytestring-WRAPPED flat program — exactly like a witness
-/// script — NOT raw flat. This is confirmed three ways: (1) an actual
-/// captured on-chain reference script (uplc fixture `tx6.json`) begins with
-/// a CBOR bytestring header whose declared length wraps a flat program; (2)
-/// `compute_script_ref_hash` hashes `lang_tag || bytes` and this must equal
-/// the on-chain script hash, which cardano-ledger computes over
-/// `lang_tag || cbor(flat)` — so `bytes` is `cbor(flat)`; (3) the phase-2
-/// eval path (`dugite_uplc::…::decode_script_bytes`, #836) decodes these
-/// very bytes with `from_cbor` and succeeds on real fixtures. A prior
-/// revision used `from_flat` here (based on a synthetic Dijkstra round-trip
-/// rather than real chain data) — that FALSE-REJECTED every legitimate
-/// reference script as `MalformedReferenceScripts` (a consensus divergence).
-/// Use `from_cbor` — the same as witness scripts.
-fn plutus_ref_script_decodes(bytes: &[u8]) -> bool {
-    dugite_uplc::program::Program::from_cbor(bytes).is_ok()
+/// It does NOT check the declared program version: that is `mkTermToEvaluate`,
+/// phase 2. Mainnet holds PlutusV2 reference scripts declaring 1.1.0 created at
+/// PV10, and Haskell accepted them.
+fn plutus_script_well_formed(bytes: &[u8], language: ScriptLanguage, pv: u64) -> bool {
+    dugite_uplc::eval_redeemer::validate_script_well_formed(
+        bytes,
+        language,
+        u32::try_from(pv).unwrap_or(u32::MAX),
+    )
+    .is_ok()
 }
 
 /// Return `true` when the transaction has any Plutus scripts or redeemers.
