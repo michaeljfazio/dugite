@@ -144,6 +144,7 @@ fn params_at(pv: u64) -> ProtocolParameters {
     let mut params = ProtocolParameters::mainnet_defaults();
     params.protocol_version_major = pv;
     params.cost_models.plutus_v2 = Some(vec![100; 175]);
+    params.cost_models.plutus_v3 = Some(vec![100; 251]);
     params.max_tx_size = 1_000_000;
     params
 }
@@ -180,33 +181,72 @@ fn script_ref_cbor(lang: u8, script: &[u8]) -> Vec<u8> {
     inner
 }
 
-/// A tx that spends one Byron UTxO (no witness needed) and produces ONE output
-/// carrying `ref_script = (lang, bytes)`. No script runs, so only phase 1
-/// speaks. `salt` makes each tx's hash distinct.
-fn build_ref_script_tx_cbor(ref_script: (u8, &[u8]), salt: u64) -> Vec<u8> {
+/// Where the reference script sits in the tx.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Place {
+    /// On the (only) normal output.
+    Output,
+    /// On the collateral-return output. Haskell's `txOuts` for the well-formed
+    /// check is `normalOuts <> collateralReturn`.
+    CollateralReturn,
+}
+
+const REF_INPUT_ID: [u8; 32] = [0x3A; 32];
+
+/// A tx that spends one Byron UTxO (no witness needed) and carries
+/// `ref_script = (lang, bytes)` on the output named by `place`. With
+/// `ref_input`, it also lists `REF_INPUT_ID` as a REFERENCE input. No script
+/// runs, so only phase 1 speaks. `salt` makes each tx's hash distinct.
+fn build_ref_script_tx_cbor(
+    ref_script: Option<(u8, &[u8])>,
+    place: Place,
+    ref_input: bool,
+    salt: u64,
+) -> Vec<u8> {
     let fee = FEE + salt;
+    let with_collateral_return = place == Place::CollateralReturn;
+    let mut recipient = vec![0x61u8];
+    recipient.extend_from_slice(&[0xBB; 28]);
+    let write_out = |enc: &mut Encoder<&mut Vec<u8>>, value: u64, with_script: bool| {
+        let carries = with_script && ref_script.is_some();
+        enc.map(if carries { 3 } else { 2 }).unwrap();
+        enc.u8(0).unwrap();
+        enc.bytes(&recipient).unwrap();
+        enc.u8(1).unwrap();
+        enc.u64(value).unwrap();
+        if carries {
+            let (lang, script) = ref_script.unwrap();
+            enc.u8(3).unwrap();
+            enc.tag(minicbor::data::Tag::new(24)).unwrap();
+            enc.bytes(&script_ref_cbor(lang, script)).unwrap();
+        }
+    };
+
     let mut buf = Vec::new();
     let mut enc = Encoder::new(&mut buf);
     enc.array(4).unwrap();
-    enc.map(3).unwrap();
+    enc.map(3 + u64::from(ref_input) + 2 * u64::from(with_collateral_return))
+        .unwrap();
     enc.u8(0).unwrap();
     enc.array(1).unwrap();
     tx_in_cbor(&mut enc, &BYRON_INPUT_ID);
     enc.u8(1).unwrap();
     enc.array(1).unwrap();
-    enc.map(3).unwrap();
-    enc.u8(0).unwrap();
-    let mut recipient = vec![0x61u8];
-    recipient.extend_from_slice(&[0xBB; 28]);
-    enc.bytes(&recipient).unwrap();
-    enc.u8(1).unwrap();
-    enc.u64(INPUT_VALUE - fee).unwrap();
-    enc.u8(3).unwrap();
-    enc.tag(minicbor::data::Tag::new(24)).unwrap();
-    enc.bytes(&script_ref_cbor(ref_script.0, ref_script.1))
-        .unwrap();
+    write_out(&mut enc, INPUT_VALUE - fee, place == Place::Output);
     enc.u8(2).unwrap();
     enc.u64(fee).unwrap();
+    if with_collateral_return {
+        enc.u8(13).unwrap();
+        enc.array(1).unwrap();
+        tx_in_cbor(&mut enc, &COLLATERAL_ID);
+        enc.u8(16).unwrap();
+        write_out(&mut enc, INPUT_VALUE - 1, true);
+    }
+    if ref_input {
+        enc.u8(18).unwrap();
+        enc.array(1).unwrap();
+        tx_in_cbor(&mut enc, &REF_INPUT_ID);
+    }
     enc.map(0).unwrap();
     enc.bool(true).unwrap();
     enc.null().unwrap();
@@ -214,14 +254,34 @@ fn build_ref_script_tx_cbor(ref_script: (u8, &[u8]), salt: u64) -> Vec<u8> {
 }
 
 fn ref_script_ledger(pv: u64) -> (LedgerState, UtxoSet) {
+    ref_script_ledger_with(pv, None)
+}
+
+/// The ledger plus a standalone `UtxoSet` seeded with the Byron input, a Byron
+/// collateral input, and (when given) a UTxO at `REF_INPUT_ID` carrying
+/// `ref_input_script`.
+fn ref_script_ledger_with(
+    pv: u64,
+    ref_input_script: Option<dugite_primitives::transaction::ScriptRef>,
+) -> (LedgerState, UtxoSet) {
     let params = params_at(pv);
     let mut ledger = LedgerState::new(params.clone());
     ledger.epochs.protocol_params = params;
     ledger.epoch_length = 100;
     let mut utxo_set = UtxoSet::new();
-    let (input, output) = (txin(BYRON_INPUT_ID), byron_out(INPUT_VALUE));
-    ledger.utxo.utxo_set.insert(input.clone(), output.clone());
-    utxo_set.insert(input, output);
+    let mut entries = vec![
+        (txin(BYRON_INPUT_ID), byron_out(INPUT_VALUE)),
+        (txin(COLLATERAL_ID), byron_out(INPUT_VALUE)),
+    ];
+    if let Some(script_ref) = ref_input_script {
+        let mut out = byron_out(INPUT_VALUE);
+        out.script_ref = Some(script_ref);
+        entries.push((txin(REF_INPUT_ID), out));
+    }
+    for (input, output) in entries {
+        ledger.utxo.utxo_set.insert(input.clone(), output.clone());
+        utxo_set.insert(input, output);
+    }
     (ledger, utxo_set)
 }
 
@@ -310,12 +370,24 @@ struct Case {
     well_formed: bool,
 }
 
-/// Run a case through the mempool and `apply_block(ValidateAll)`.
-fn check_ref_script_case(case: &Case, salt: u64) {
-    let cbor = build_ref_script_tx_cbor((case.lang, &case.script), salt);
+/// Run a case through the mempool and `apply_block(ValidateAll)` and return
+/// EVERY failed expectation. The two paths are checked independently (no
+/// early return), so a regression on one path is reported even when the other
+/// path also fails.
+fn ref_case_failures(case: &Case, place: Place, salt: u64) -> Vec<String> {
+    let mut failures = Vec::new();
+    let cbor = build_ref_script_tx_cbor(Some((case.lang, &case.script)), place, false, salt);
     let tx = decode_transaction(era_id_for(case.pv), &cbor).expect("decode");
+    let carried = match place {
+        Place::Output => tx.body.outputs[0].script_ref.is_some(),
+        Place::CollateralReturn => tx
+            .body
+            .collateral_return
+            .as_ref()
+            .is_some_and(|o| o.script_ref.is_some()),
+    };
     assert!(
-        tx.body.outputs[0].script_ref.is_some(),
+        carried,
         "{}: the fixture must carry the reference script through the production decoder",
         case.name
     );
@@ -323,53 +395,61 @@ fn check_ref_script_case(case: &Case, salt: u64) {
     // Mempool.
     let (ledger, utxo) = ref_script_ledger(case.pv);
     let errors = mempool_errors(&ledger, &utxo, &tx);
-    let malformed: Vec<_> = errors.iter().filter(|e| is_malformed(e)).collect();
     if case.well_formed {
-        assert!(
-            errors.is_empty(),
-            "{}: Haskell accepts this script at PV{}; mempool errors {errors:?}",
-            case.name,
-            case.pv
-        );
-    } else {
-        assert!(
-            malformed
-                .iter()
-                .any(|e| matches!(e, ValidationError::MalformedReferenceScripts { .. })),
-            "{}: Haskell's deserialiseScript refuses this script at PV{}, so the mempool must \
-             report MalformedReferenceScripts; got {errors:?}",
-            case.name,
-            case.pv
-        );
+        if !errors.is_empty() {
+            failures.push(format!(
+                "[mempool] {}: Haskell accepts this script at PV{}; got {errors:?}",
+                case.name, case.pv
+            ));
+        }
+    } else if !errors
+        .iter()
+        .any(|e| matches!(e, ValidationError::MalformedReferenceScripts { .. }))
+    {
+        failures.push(format!(
+            "[mempool] {}: Haskell's deserialiseScript refuses this script at PV{}, so the \
+             mempool must report MalformedReferenceScripts; got {errors:?}",
+            case.name, case.pv
+        ));
     }
 
     // Block apply.
     let (ledger, _utxo) = ref_script_ledger(case.pv);
     let result = apply_single_tx_block(ledger, tx, case.pv);
-    if case.well_formed {
-        assert!(
-            result.is_ok(),
-            "{}: apply_block(ValidateAll) must accept at PV{}; got {result:?}",
-            case.name,
-            case.pv
-        );
-    } else {
-        let err = result.expect_err(&format!(
-            "{}: apply_block(ValidateAll) must reject the block at PV{}",
+    match (case.well_formed, result) {
+        (true, Ok(())) => {}
+        (true, Err(e)) => failures.push(format!(
+            "[block] {}: apply_block(ValidateAll) must accept at PV{}; got Err({e})",
             case.name, case.pv
-        ));
-        assert!(
-            err.contains("MalformedReferenceScripts") || err.contains("Malformed"),
-            "{}: the block must be refused for the malformed reference script; got {err}",
-            case.name
-        );
+        )),
+        (false, Ok(())) => failures.push(format!(
+            "[block] {}: apply_block(ValidateAll) must reject the block at PV{}",
+            case.name, case.pv
+        )),
+        (false, Err(e)) => {
+            if !e.contains("(MalformedReferenceScripts)") {
+                failures.push(format!(
+                    "[block] {}: the block must be refused with MalformedReferenceScripts; \
+                     got {e}",
+                    case.name
+                ));
+            }
+        }
     }
+    failures
+}
+
+fn check_ref_script_case(case: &Case, salt: u64) {
+    let failures = ref_case_failures(case, Place::Output, salt);
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 fn run_cases(cases: Vec<Case>, salt_base: u64) {
+    let mut failures = Vec::new();
     for (i, case) in cases.iter().enumerate() {
-        check_ref_script_case(case, salt_base + i as u64);
+        failures.extend(ref_case_failures(case, Place::Output, salt_base + i as u64));
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// A builtin that is not yet available for the ledger language at the protocol
@@ -630,6 +710,122 @@ fn program_version_is_not_a_phase_1_check() {
     );
 }
 
+/// `txOuts = normalOuts <> collateralReturn`: a malformed reference script on
+/// the COLLATERAL RETURN output is refused too, and a well-formed one is not.
+#[test]
+fn collateral_return_reference_script_is_checked() {
+    let bad = cbor_of(
+        (1, 0, 0),
+        validator(mentions_builtin(BuiltinId::Ripemd_160)),
+    );
+    let good = cbor_of((1, 0, 0), validator(unit_body()));
+    let mut failures = Vec::new();
+    for (i, case) in [
+        Case {
+            name: "V2 ripemd on the collateral return at PV10",
+            lang: 2,
+            pv: 10,
+            script: bad,
+            well_formed: false,
+        },
+        Case {
+            name: "V2 plain script on the collateral return at PV10 (control)",
+            lang: 2,
+            pv: 10,
+            script: good,
+            well_formed: true,
+        },
+    ]
+    .iter()
+    .enumerate()
+    {
+        failures.extend(ref_case_failures(
+            case,
+            Place::CollateralReturn,
+            600 + i as u64,
+        ));
+    }
+    assert!(
+        failures.is_empty(),
+        "{}",
+        failures.join(
+            "
+"
+        )
+    );
+}
+
+/// `case` needs program 1.1.0 just as `constr` does.
+#[test]
+fn case_in_a_1_0_0_program_is_malformed() {
+    let case_term = |ver| {
+        cbor_of(
+            ver,
+            validator(Term::Case {
+                scrutinee: Rc::new(Term::Const(Constant::Unit)),
+                branches: vec![],
+            }),
+        )
+    };
+    run_cases(
+        vec![
+            Case {
+                name: "V3 case in 1.0.0 at PV10",
+                lang: 3,
+                pv: 10,
+                script: case_term((1, 0, 0)),
+                well_formed: false,
+            },
+            Case {
+                name: "V2 case in 1.0.0 at PV8",
+                lang: 2,
+                pv: 8,
+                script: case_term((1, 0, 0)),
+                well_formed: false,
+            },
+            Case {
+                name: "V3 case in 1.1.0 at PV10 (control)",
+                lang: 3,
+                pv: 10,
+                script: case_term((1, 1, 0)),
+                well_formed: true,
+            },
+        ],
+        700,
+    );
+}
+
+/// Haskell checks only the scripts on outputs this tx PRODUCES. A malformed
+/// script sitting on a REFERENCE INPUT's UTxO is not re-checked at phase 1, so
+/// the tx is accepted on both paths.
+#[test]
+fn malformed_script_on_a_reference_input_is_not_rechecked() {
+    use dugite_primitives::transaction::ScriptRef;
+    let pv = 10;
+    // Garbage that is not even a CBOR bytestring: malformed at every PV.
+    let garbage = ScriptRef::PlutusV2(vec![0xff, 0x00, 0x01]);
+    let cbor = build_ref_script_tx_cbor(None, Place::Output, true, 800);
+    let tx = decode_transaction(era_id_for(pv), &cbor).expect("decode");
+    assert_eq!(
+        tx.body.reference_inputs.len(),
+        1,
+        "the tx lists a reference input"
+    );
+
+    let (ledger, utxo) = ref_script_ledger_with(pv, Some(garbage.clone()));
+    let errors = mempool_errors(&ledger, &utxo, &tx);
+    assert!(
+        errors.is_empty(),
+        "[mempool] a reference input's script is not re-checked; got {errors:?}"
+    );
+    let (ledger, _utxo) = ref_script_ledger_with(pv, Some(garbage));
+    let result = apply_single_tx_block(ledger, tx, pv);
+    assert!(
+        result.is_ok(),
+        "[block] a reference input's script is not re-checked; got {result:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Witness-script case (the script is run, so phase 2 speaks too)
 // ---------------------------------------------------------------------------
@@ -637,8 +833,8 @@ fn program_version_is_not_a_phase_1_check() {
 mod witness {
     use super::*;
 
-    fn script_hash(script: &[u8]) -> Hash28 {
-        let mut tagged = vec![0x02u8];
+    fn script_hash(lang: u8, script: &[u8]) -> Hash28 {
+        let mut tagged = vec![lang];
         tagged.extend_from_slice(script);
         blake2b_224(&tagged)
     }
@@ -660,14 +856,14 @@ mod witness {
         }
     }
 
-    fn ledger_at(pv: u64, script: &[u8]) -> (LedgerState, UtxoSet) {
+    fn ledger_at(pv: u64, lang: u8, script: &[u8]) -> (LedgerState, UtxoSet) {
         let params = params_at(pv);
         let mut ledger = LedgerState::new(params.clone());
         ledger.epochs.protocol_params = params;
         ledger.epoch_length = 100;
         let mut utxo_set = UtxoSet::new();
         for (input, output) in [
-            (txin(SCRIPT_INPUT_ID), script_out(script_hash(script))),
+            (txin(SCRIPT_INPUT_ID), script_out(script_hash(lang, script))),
             (txin(COLLATERAL_ID), byron_out(5_000_000)),
         ] {
             ledger.utxo.utxo_set.insert(input.clone(), output.clone());
@@ -677,7 +873,7 @@ mod witness {
     }
 
     /// A tx that spends the script-locked input with a PlutusV2 witness script.
-    fn build_tx_cbor(pv: u64, script: &[u8], salt: u64) -> Vec<u8> {
+    fn build_tx_cbor(pv: u64, lang: u8, script: &[u8], salt: u64) -> Vec<u8> {
         let fee = 300_000 + salt;
         let params = params_at(pv);
         let redeemer_ex = (100_000u64, 10_000_000u64);
@@ -708,8 +904,8 @@ mod witness {
             &[],
             &params.cost_models,
             false,
-            true,
-            false,
+            lang != 3,
+            lang == 3,
             Some(&redeemers),
             None,
             false,
@@ -741,7 +937,8 @@ mod witness {
         enc.map(2).unwrap();
         enc.u8(5).unwrap();
         enc.writer_mut().extend_from_slice(&redeemers);
-        enc.u8(6).unwrap();
+        // Witness-set key 6 is PlutusV2 scripts, key 7 PlutusV3.
+        enc.u8(if lang == 3 { 7 } else { 6 }).unwrap();
         enc.array(1).unwrap();
         enc.bytes(script).unwrap();
         enc.bool(true).unwrap();
@@ -749,42 +946,60 @@ mod witness {
         buf
     }
 
-    fn check(name: &str, pv: u64, script: &[u8], well_formed: bool, salt: u64) {
-        let cbor = build_tx_cbor(pv, script, salt);
+    /// Every failed expectation for a witness script, mempool and block checked
+    /// independently.
+    fn failures(
+        name: &str,
+        pv: u64,
+        lang: u8,
+        script: &[u8],
+        well_formed: bool,
+        salt: u64,
+    ) -> Vec<String> {
+        let mut failures = Vec::new();
+        let cbor = build_tx_cbor(pv, lang, script, salt);
         let tx = decode_transaction(era_id_for(pv), &cbor).expect("decode");
-        assert_eq!(tx.witness_set.plutus_v2_scripts.len(), 1, "{name}");
+        let carried = match lang {
+            3 => tx.witness_set.plutus_v3_scripts.len(),
+            _ => tx.witness_set.plutus_v2_scripts.len(),
+        };
+        assert_eq!(carried, 1, "{name}");
 
-        let (ledger, utxo) = ledger_at(pv, script);
+        let (ledger, utxo) = ledger_at(pv, lang, script);
         let errors = mempool_errors(&ledger, &utxo, &tx);
         if well_formed {
-            assert!(
-                errors.is_empty(),
-                "{name}: Haskell accepts this witness script at PV{pv}; mempool errors {errors:?}"
-            );
-        } else {
-            assert!(
-                errors
-                    .iter()
-                    .any(|e| matches!(e, ValidationError::MalformedScriptWitnesses { .. })),
-                "{name}: Haskell refuses this witness script at PV{pv} in phase 1; got {errors:?}"
-            );
+            if !errors.is_empty() {
+                failures.push(format!(
+                    "[mempool] {name}: Haskell accepts this witness script at PV{pv}; got {errors:?}"
+                ));
+            }
+        } else if !errors
+            .iter()
+            .any(|e| matches!(e, ValidationError::MalformedScriptWitnesses { .. }))
+        {
+            failures.push(format!(
+                "[mempool] {name}: Haskell refuses this witness script at PV{pv} in phase 1; got {errors:?}"
+            ));
         }
 
-        let (ledger, _utxo) = ledger_at(pv, script);
-        let result = apply_single_tx_block(ledger, tx, pv);
-        if well_formed {
-            assert!(
-                result.is_ok(),
-                "{name}: apply_block(ValidateAll) must accept at PV{pv}; got {result:?}"
-            );
-        } else {
-            let err = result.expect_err(&format!("{name}: the block must be rejected at PV{pv}"));
-            assert!(
-                err.contains("MalformedScriptWitnesses") || err.contains("Malformed"),
-                "{name}: the block must be refused as a phase-1 malformed witness script; \
-                 got {err}"
-            );
+        let (ledger, _utxo) = ledger_at(pv, lang, script);
+        match (well_formed, apply_single_tx_block(ledger, tx, pv)) {
+            (true, Ok(())) => {}
+            (true, Err(e)) => failures.push(format!(
+                "[block] {name}: apply_block(ValidateAll) must accept at PV{pv}; got Err({e})"
+            )),
+            (false, Ok(())) => failures.push(format!(
+                "[block] {name}: apply_block(ValidateAll) must reject the block at PV{pv}"
+            )),
+            (false, Err(e)) => {
+                if !e.contains("(MalformedScriptWitnesses)") {
+                    failures.push(format!(
+                        "[block] {name}: the block must be refused with MalformedScriptWitnesses; got {e}"
+                    ));
+                }
+            }
         }
+        failures
     }
 
     #[test]
@@ -794,8 +1009,43 @@ mod witness {
             validator(mentions_builtin(BuiltinId::VerifyEcdsaSecp256k1Signature)),
         );
         // V2 gains `verifyEcdsaSecp256k1Signature` at PV8.
-        check("V2 ecdsa witness at PV7", 7, &script, false, 1);
-        check("V2 ecdsa witness at PV8", 8, &script, true, 2);
+        let mut f = failures("V2 ecdsa witness at PV7", 7, 2, &script, false, 1);
+        f.extend(failures("V2 ecdsa witness at PV8", 8, 2, &script, true, 2));
+        assert!(
+            f.is_empty(),
+            "{}",
+            f.join(
+                "
+"
+            )
+        );
+    }
+
+    /// `RemainderError` on a WITNESS script: V3 refuses bytes after the CBOR
+    /// wrapper. The same script without them is the control.
+    #[test]
+    fn v3_witness_script_with_trailing_bytes_is_malformed() {
+        // A V3 validator takes one argument (the script context) and returns unit.
+        let mut script = cbor_of((1, 0, 0), Term::Lam(Rc::new(unit_body())));
+        let control = script.clone();
+        script.extend_from_slice(&[0x00, 0x00]);
+        let mut f = failures("V3 witness with trailing bytes", 10, 3, &script, false, 3);
+        f.extend(failures(
+            "V3 witness, no trailing bytes",
+            10,
+            3,
+            &control,
+            true,
+            4,
+        ));
+        assert!(
+            f.is_empty(),
+            "{}",
+            f.join(
+                "
+"
+            )
+        );
     }
 }
 

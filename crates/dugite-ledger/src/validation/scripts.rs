@@ -1169,25 +1169,33 @@ pub(super) fn check_extraneous_script_witnesses(
 
 /// Check that every script in the transaction's witness set is well-formed.
 ///
-/// Mirrors Haskell's `MalformedScriptWitnesses` predicate from the Babbage
-/// UTXOW rule (`eras/babbage/impl/src/Cardano/Ledger/Babbage/Rules/Utxow.hs`,
-/// line 260):
+/// Mirrors Haskell's `MalformedScriptWitnesses` predicate. cardano-ledger
+/// `95b369053fd3`, `eras/babbage/impl/src/Cardano/Ledger/Babbage/Rules/Utxow.hs`
+/// L280-290 (`validateScriptsWellFormedTxOuts`):
 ///
 /// ```haskell
-/// invalidScriptWits =
-///   Map.filter (not . validScript (pp ^. ppProtocolVersionL)) scriptWits
-/// failureOnNonEmptySet (Map.keysSet invalidScriptWits) MalformedScriptWitnesses
+/// failureOnNonEmptySet (filterInvalidScripts witScripts) MalformedScriptWitnesses
+/// filterInvalidScripts = Map.keysSet . Map.filterWithKey
+///   (\scriptHash -> not . isValidScript plutusScriptsCache (pp ^. ppProtocolVersionL) scriptHash)
 /// ```
 ///
-/// `validScript pv script` (Alonzo `Cardano.Ledger.Alonzo.Scripts`, line 650):
-/// - Native: `deepseq` (force to NF — trivially OK in Rust where decoding
-///   already produced a fully-evaluated struct, no laziness/thunks).
-/// - Plutus: `isValidPlutus pv plutusScript` —
-///   `isValidPlutus v = isRight . decodePlutusRunnable v`. The script's
-///   flat-encoded bytes must decode AND the language version must be
-///   supported at the given major protocol version.
+/// `isValidScript` (`eras/alonzo/impl/src/Cardano/Ledger/Alonzo/TxAuxData.hs`
+/// L494-515):
+/// - Native: `deepseq` (trivially OK in Rust, decoding already produced a
+///   fully-evaluated struct).
+/// - Plutus: `isValidPlutusScript (pvMajor pv)`, or the cached runnable decoded
+///   at the same PV: `isValidPlutus v = isRight . decodePlutusRunnable v`
+///   (`Plutus/Language.hs` L237-238), which is
+///   `PVn.deserialiseScript (toMajorProtocolVersion pv) bs`.
 ///
-/// PV gates for Plutus languages:
+/// So the script is well-formed only if `deserialiseScript ll pv` accepts it:
+/// the CBOR wrapper and flat program decode, builtins are available for the
+/// language at the PV, the PV11 size bounds hold, `constr`/`case` have program
+/// 1.1.0 or later, and V3+ has no trailing bytes. The declared program version
+/// is not checked (phase 2). See [`plutus_script_well_formed`].
+///
+/// PV gates for Plutus languages (the caller's side of `deserialiseScript`'s
+/// `ledgerLanguageIntroducedIn` check):
 /// - PlutusV1: PV >= 5 (Alonzo)
 /// - PlutusV2: PV >= 7 (Babbage)
 /// - PlutusV3: PV >= 9 (Conway)
@@ -1240,14 +1248,18 @@ pub(crate) fn check_malformed_script_witnesses(
 /// Check that every reference script attached to an output PRODUCED by this
 /// transaction is well-formed.
 ///
-/// Mirrors Haskell `MalformedReferenceScripts` (Babbage UTXOW rule, same file
-/// as `MalformedScriptWitnesses`, line 261):
+/// Mirrors Haskell `MalformedReferenceScripts`, same rule and same
+/// `isValidScript` as [`check_malformed_script_witnesses`] (cardano-ledger
+/// `95b369053fd3`, `Babbage/Rules/Utxow.hs` L267-290):
 ///
 /// ```haskell
-/// rScripts = mapMaybe (strictMaybeToMaybe . view referenceScriptTxOutL) (toList txOuts)
-/// invalidRefScripts = filter (not . validScript (pp ^. ppProtocolVersionL)) rScripts
-/// invalidRefScriptHashes = Set.fromList $ map (hashScript @era) invalidRefScripts
-/// failureOnNonEmptySet invalidRefScriptHashes MalformedReferenceScripts
+/// validateScriptsWellFormed pp stAnnTx =
+///   validateScriptsWellFormedTxOuts cache pp (tx ^. witsTxL . scriptTxWitsL)
+///     (normalOuts <> foldMap StrictSeq.singleton returnOut)
+/// -- ...
+/// refScripts = Map.fromElems hashScript $
+///   mapMaybe (strictMaybeToMaybe . view referenceScriptTxOutL) (toList txOuts)
+/// failureOnNonEmptySet (filterInvalidScripts refScripts) MalformedReferenceScripts
 /// ```
 ///
 /// `txOuts = normalOuts <> foldMap singleton collateralReturn` — only outputs
@@ -1305,8 +1317,9 @@ pub(super) fn check_malformed_reference_scripts(
                 }
             }
             ScriptRef::PlutusV4(bytes) => {
-                // Dijkstra era; PV gate to be confirmed. Conservative: require
-                // PV >= 11 (post-Conway) AND decodes.
+                // Dijkstra era. KNOWN GAP (#1253): Haskell introduces PlutusV4 at
+                // dijkstraPV = 12 and Conway refuses it, while this gate is
+                // pv >= 11. Not changed by the well-formedness fix.
                 if pv < 11 || !plutus_script_well_formed(bytes, ScriptLanguage::PlutusV4, pv) {
                     // Plutus arm only — native_original is unused for Plutus refs.
                     malformed.push(compute_script_ref_hash(script_ref).to_hex());

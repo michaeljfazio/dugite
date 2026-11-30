@@ -829,7 +829,11 @@ fn decode_script_bytes_uncached(bytes: &[u8]) -> Result<Program, PhaseTwoError> 
 /// at PV10, where 1.1.0 is unavailable for V2; Haskell accepted them.
 ///
 /// The ledger-language-introduced-in gate (`ledgerLanguageIntroducedIn ll <=
-/// pv`) is the caller's, which already gates each language by PV.
+/// pv`) is NOT applied here; it is the caller's. dugite-ledger gates V1 (PV5),
+/// V2 (PV7) and V3 (PV9) itself, but NOT PlutusV4 correctly: it refuses V4
+/// below PV11, while Haskell's PlutusV4 introduction is dijkstraPV = 12 and
+/// Conway refuses V4. That is a known gap (#1253), not fixed here. The V4
+/// builtin table mirrors V3's, as Haskell decodes V4 with `PV3.deserialiseScript`.
 ///
 /// The decoded program is memoised in [`SCRIPT_DECODE_CACHE`], so the phase-2
 /// evaluation of the same script does not decode it again.
