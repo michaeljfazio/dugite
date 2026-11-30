@@ -160,6 +160,18 @@ impl Harness {
         security_param: u64,
         storage: dugite_storage::StorageConfig,
     ) -> Self {
+        Self::new_with_genesis(pv_major, security_param, storage, |g| g).await
+    }
+
+    /// As [`Self::new_with`], with the Shelley genesis text passed through `edit`
+    /// before the node starts (a genesis parameter is in every ledger state a
+    /// rollback restores, unlike a value written into the live state).
+    pub(super) async fn new_with_genesis(
+        pv_major: u64,
+        security_param: u64,
+        storage: dugite_storage::StorageConfig,
+        edit: impl FnOnce(String) -> String,
+    ) -> Self {
         let _ = tracing_subscriber::fmt()
             .with_test_writer()
             .with_env_filter(
@@ -170,7 +182,7 @@ impl Harness {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(
             dir.path().join("shelley-genesis.json"),
-            shelley_genesis_json(pv_major, security_param),
+            edit(shelley_genesis_json(pv_major, security_param)),
         )
         .expect("write genesis");
         let node = build_node(dir.path(), storage);

@@ -581,14 +581,31 @@ fn import_inline_datum(inline_cbor: &[u8]) -> dugite_primitives::transaction::Ou
 /// header CBOR, the item the block's hash is taken over. This is what Haskell's
 /// envelope check counts for `ccMaxBHSize` (`originalBytesSize` of the
 /// `MemoBytes` header, in both TPraos and Praos), not a re-encoding. `None` for
-/// a Byron header (own rules) and for a block with no preserved bytes (built in
-/// memory, never received).
-pub(crate) fn block_header_wire_size(block: &dugite_primitives::block::Block) -> Option<u64> {
+/// a Byron header (own rules, `Ok(None)`) and for a block with no preserved
+/// bytes at all (`Ok(None)`: built in memory, never received).
+///
+/// A Shelley-or-later block that HAS bytes but whose header span cannot be
+/// found is an `Err`, never a pass: the size check would otherwise be skipped
+/// for exactly the block whose bytes could not be measured (reject over silent
+/// skip).
+pub(crate) fn block_header_wire_size(
+    block: &dugite_primitives::block::Block,
+) -> Result<Option<u64>, String> {
     if block.header.header_protocol == dugite_primitives::block::HeaderProtocol::Byron {
-        return None;
+        return Ok(None);
     }
-    let (start, end) = dugite_serialization::block_header_span(block.raw_cbor.as_deref()?)?;
-    Some((end - start) as u64)
+    let Some(raw) = block.raw_cbor.as_deref() else {
+        return Ok(None);
+    };
+    match dugite_serialization::block_header_span(raw) {
+        Some((start, end)) => Ok(Some((end - start) as u64)),
+        None => Err(format!(
+            "the header of the {} block at slot {} cannot be measured: no header span in its {} bytes",
+            block.era,
+            block.slot().0,
+            raw.len()
+        )),
+    }
 }
 
 /// Whether the failure of the node's OWN forged block is the fault of the
@@ -7203,10 +7220,13 @@ impl Node {
         // `originalBytesSize hdr`, `MemoBytes`, never a re-encoding), against
         // the ticked ledger's `maxBlockHeaderSize`, from the same forecast as
         // the body size (#1331).
+        let header_size = block_header_wire_size(block).map_err(|e| {
+            dugite_consensus::ConsensusError::InvalidBlock(format!("envelope check: {e}"))
+        })?;
         if let Err(e) = self.consensus.validate_envelope(
             block.slot(),
             block.header.body_size,
-            block_header_wire_size(block),
+            header_size,
             ls.block_capacity_after_tick(block.slot().0).0,
             ls.max_block_header_size_after_tick(block.slot().0),
         ) {
