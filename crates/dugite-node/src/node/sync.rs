@@ -672,7 +672,9 @@ impl Node {
                 // A block that does not extend the ledger tip fails for the tip it
                 // was applied to, not for what it contains: never a reason to
                 // blacklist its hash or punish its peer.
-                if *block.prev_hash() != tip_hash {
+                // At Origin the first block extends genesis, not a block: the ledger
+                // exempts it too (`apply_block`).
+                if ls.tip.point != Point::Origin && *block.prev_hash() != tip_hash {
                     warn!(
                         slot = next_slot.0,
                         "Gap-bridge: stored block does not extend the ledger tip — \
