@@ -1,5 +1,5 @@
 use dugite_crypto::keys::PaymentVerificationKey;
-use dugite_primitives::block::{BlockHeader, Tip};
+use dugite_primitives::block::{BlockHeader, HeaderProtocol, Tip};
 use dugite_primitives::hash::{blake2b_224, blake2b_256, Hash28, Hash32};
 use std::collections::{HashMap, HashSet};
 use thiserror::Error;
@@ -445,8 +445,9 @@ impl OuroborosPraos {
         check_field!("opcert.sigma", header.operational_cert.sigma, 64);
 
         // ── KES fields (non-empty only for Shelley+ blocks) ────────────────
-        // `kes_signature` and `hot_vkey` are empty for Byron; the `is_empty()`
-        // fast-path in `verify_kes_signature` handles that case.  When present
+        // `kes_signature` and `hot_vkey` are empty for Byron; the Byron-family skip
+        // in `verify_kes_signature` handles that case (it is keyed on the header's
+        // `HeaderProtocol`, not on the signature being empty).  When present
         // they MUST be exactly Sum6KesSig (448 bytes) / Ed25519 (32 bytes).
         // Issue #545 E4: add to pre-flight to match Haskell's `decodeVerKeyKES`
         // `failSizeCheck` semantics and provide `MalformedHeaderField` diagnostics
@@ -1570,11 +1571,20 @@ impl OuroborosPraos {
         slots_per_kes_period: u64,
         header: &BlockHeader,
     ) -> Result<(), ConsensusError> {
-        // Skip verification if no KES signature is available (Byron blocks)
-        if header.kes_signature.is_empty() {
+        // A Byron (OBFT) header carries no KES signature: the one header family
+        // that skips KES (issue #1281). The skip is keyed on the family the
+        // decoder recorded, never on the signature being empty, so leaving the
+        // signature out does not skip KES: an empty signature on a TPraos/Praos
+        // header is a wrong-sized one and takes the size check below. Strict mode
+        // rejects it, and every peer block is verified strict (the node sets it
+        // after the startup replay, before it takes any peer block); non-strict,
+        // the pre-startup default, skips any wrong size, as before. Haskell
+        // verifies the KES signature of every TPraos/Praos header; the Shelley+
+        // decoders fix its length at 448.
+        if header.header_protocol == HeaderProtocol::Byron {
             debug!(
                 slot = header.slot.0,
-                "Praos: KES signature is empty — skipping"
+                "Praos: Byron header has no KES signature — skipping"
             );
             return Ok(());
         }
@@ -3969,6 +3979,48 @@ mod tests {
             matches!(result, Err(ConsensusError::InvalidKesSignature)),
             "Expected InvalidKesSignature for wrong-size KES sig in strict mode, got: {result:?}"
         );
+    }
+
+    /// An empty KES signature skips verification only for a Byron header. For
+    /// a TPraos or Praos header it is a wrong-sized signature: rejected in
+    /// strict mode (both the instance and the static, parallel-verification
+    /// entry points), and never the "Byron skip".
+    #[test]
+    fn an_empty_kes_signature_skips_kes_only_for_a_byron_header() {
+        use dugite_primitives::block::HeaderProtocol;
+        let params = CryptoVerificationParams {
+            strict_verification: true,
+            slots_per_kes_period: 129_600,
+            max_kes_evolutions: 62,
+        };
+        let mut strict = OuroborosPraos::new(11);
+        strict.set_strict_verification(true);
+
+        for (family, skipped) in [
+            (HeaderProtocol::Byron, true),
+            (HeaderProtocol::TPraos, false),
+            (HeaderProtocol::Praos, false),
+        ] {
+            let mut header = make_valid_header(100);
+            header.header_protocol = family;
+            header.kes_signature = vec![];
+
+            let instance = strict.verify_kes_signature(&header);
+            let static_path = OuroborosPraos::verify_kes_signature_static(&params, &header);
+            if skipped {
+                assert!(instance.is_ok(), "{family:?}: {instance:?}");
+                assert!(static_path.is_ok(), "{family:?}: {static_path:?}");
+            } else {
+                assert!(
+                    matches!(instance, Err(ConsensusError::InvalidKesSignature)),
+                    "{family:?} with no KES signature must not skip KES: {instance:?}"
+                );
+                assert!(
+                    matches!(static_path, Err(ConsensusError::InvalidKesSignature)),
+                    "{family:?} with no KES signature must not skip KES: {static_path:?}"
+                );
+            }
+        }
     }
 
     #[test]

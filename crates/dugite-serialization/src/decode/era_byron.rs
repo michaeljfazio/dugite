@@ -1309,6 +1309,22 @@ mod tests {
         assert!(!main.is_byron_ebb(), "a main block is not an EBB");
     }
 
+    /// The KES skip in `verify_kes_signature` is keyed on the header family, so
+    /// every Byron decode must record `HeaderProtocol::Byron` (and carry no KES
+    /// signature), main blocks and EBBs alike.
+    #[test]
+    fn byron_headers_record_the_byron_family_the_kes_skip_keys_on() {
+        use dugite_primitives::block::HeaderProtocol;
+        let prev = [0xab; 32];
+        let ebb = decode_byron_ebb_block(&make_ebb_inner(764824073, &prev, 5, 7), 0).unwrap();
+        let main =
+            decode_byron_main_block(&make_main_inner(764824073, &prev, 5, 10, 7), 0).unwrap();
+        for block in [ebb, main] {
+            assert_eq!(block.header.header_protocol, HeaderProtocol::Byron);
+            assert!(block.header.kes_signature.is_empty());
+        }
+    }
+
     #[test]
     fn ebb_slot_mainnet_formula() {
         // epoch=5, rel_slot=0 → absolute_slot = 5 * 21600 + 0 = 108000
