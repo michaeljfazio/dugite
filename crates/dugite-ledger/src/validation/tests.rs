@@ -16087,11 +16087,12 @@ mod tests {
     }
 
     /// Multiple TreasuryWithdrawals proposals each with mismatched
-    /// destinations are aggregated into a SINGLE
-    /// `TreasuryWithdrawalsNetworkIdMismatch` error whose `mismatched`
-    /// payload covers every offending entry across all proposals.
+    /// destinations give ONE `TreasuryWithdrawalsNetworkIdMismatch` PER
+    /// proposal, each carrying that proposal's mismatches
+    /// (Gov.hs L538-544 runs inside `processProposal`, folded per proposal at
+    /// L568-570).
     #[test]
-    fn test_validate_transaction_aggregates_tw_mismatches_into_single_error() {
+    fn test_validate_transaction_reports_tw_mismatches_per_proposal() {
         let params = conway_pparams_pv10();
         let utxo_set = UtxoSet::new();
 
@@ -16123,23 +16124,20 @@ mod tests {
                 )
             })
             .count();
-        assert_eq!(
-            count, 1,
-            "All TW destination mismatches must aggregate into ONE error"
-        );
-        let mismatched = errors
+        assert_eq!(count, 2, "one error per proposal");
+        let sizes: Vec<usize> = errors
             .iter()
-            .find_map(|e| match e {
+            .filter_map(|e| match e {
                 ValidationError::TreasuryWithdrawalsNetworkIdMismatch { mismatched, .. } => {
-                    Some(mismatched)
+                    Some(mismatched.len())
                 }
                 _ => None,
             })
-            .expect("variant present");
+            .collect();
         assert_eq!(
-            mismatched.len(),
-            4,
-            "all 4 mismatches surfaced; got: {mismatched:?}"
+            sizes,
+            vec![2, 2],
+            "each proposal carries its own 2 mismatches"
         );
     }
 
