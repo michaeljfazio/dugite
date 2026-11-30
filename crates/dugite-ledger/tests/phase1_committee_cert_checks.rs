@@ -210,10 +210,18 @@ fn tx_with(tag: u8, n: u8, certs: Vec<Certificate>, signers: &[&Signer]) -> Tran
 }
 
 fn block_of(txs: Vec<Transaction>) -> Block {
+    block_at(txs, 1, 1)
+}
+
+fn block_at(txs: Vec<Transaction>, block_no: u64, slot: u64) -> Block {
     Block {
         header: BlockHeader {
-            header_hash: Hash32::from_bytes([1; 32]),
-            prev_hash: Hash32::ZERO,
+            header_hash: Hash32::from_bytes([block_no as u8; 32]),
+            prev_hash: if block_no == 1 {
+                Hash32::ZERO
+            } else {
+                Hash32::from_bytes([(block_no - 1) as u8; 32])
+            },
             issuer_vkey: vec![],
             vrf_vkey: vec![],
             vrf_result: VrfOutput {
@@ -224,8 +232,8 @@ fn block_of(txs: Vec<Transaction>) -> Block {
             nonce_vrf_proof: vec![],
             header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
             prev_nonce: None,
-            block_number: BlockNo(1),
-            slot: SlotNo(1),
+            block_number: BlockNo(block_no),
+            slot: SlotNo(slot),
             epoch_nonce: Hash32::ZERO,
             body_size: 0,
             body_hash: Hash32::ZERO,
@@ -506,4 +514,130 @@ fn resignations_by_different_members_in_one_block_are_accepted() {
     let tx2 = tx_with(0x0D, 1, vec![resign(&b)], &[&b]);
     let result = apply(&mut ledger, vec![tx1, tx2]);
     assert!(result.is_ok(), "{result:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Controls on the real apply path: what Haskell accepts, or rejects for another
+// reason, stays that way.
+// ---------------------------------------------------------------------------
+
+/// An expired member is still a member: `isCurrentMember` is
+/// `Map.member coldCred . committeeMembers` and ignores the term (GovCert.hs
+/// L197-198), so a resignation after the term ended is accepted.
+#[test]
+fn resignation_by_a_member_whose_term_has_expired_is_accepted() {
+    let cold = Signer::new(0x41);
+    let (mut ledger, utxo) = ledger();
+    Arc::make_mut(&mut ledger.gov.governance)
+        .committee_expiration
+        .insert(cold.key(), EpochNo(0));
+    ledger.epoch = EpochNo(5);
+    assert_accepted(
+        ledger,
+        &utxo,
+        tx_with(0x14, 0, vec![resign(&cold)], &[&cold]),
+    );
+}
+
+/// After an enacted `NoConfidence` the committee is empty: a resignation is
+/// `ConwayCommitteeIsUnknown` unless a pending `UpdateCommittee` names the
+/// member.
+#[test]
+fn resignation_after_no_confidence_is_unknown_unless_a_proposal_names_the_member() {
+    let cold = Signer::new(0x42);
+    let (mut ledger, utxo) = ledger();
+    {
+        let gov = Arc::make_mut(&mut ledger.gov.governance);
+        gov.committee_expiration.clear();
+        gov.committee_hot_keys.clear();
+        gov.committee_resigned.clear();
+        gov.no_confidence = true;
+    }
+    assert_rejected(
+        ledger.clone(),
+        &utxo,
+        tx_with(0x15, 0, vec![resign(&cold)], &[&cold]),
+        &[is_unknown],
+        "not a current CC member",
+    );
+    propose_member(&mut ledger, &cold);
+    assert_accepted(
+        ledger,
+        &utxo,
+        tx_with(0x16, 0, vec![resign(&cold)], &[&cold]),
+    );
+}
+
+/// A potential member resigns; an epoch boundary passes without the
+/// `UpdateCommittee` being enacted. `updateCommitteeState` (Epoch.hs L423-425,
+/// `Map.intersection creds members`) drops the resignation of a credential that
+/// is not on the enacted committee, so the member, still named by the pending
+/// proposal, may resign again.
+#[test]
+fn a_potential_members_resignation_is_pruned_at_a_boundary_without_enactment() {
+    let cold = Signer::new(0x43);
+    let (mut ledger, _) = ledger();
+    // epoch = slot / epoch_length: no Byron prefix.
+    ledger.shelley_transition_epoch = 0;
+    ledger.byron_epoch_length = 0;
+    propose_member(&mut ledger, &cold);
+    let tx1 = tx_with(0x17, 0, vec![resign(&cold)], &[&cold]);
+    ledger
+        .apply_block(&block_at(vec![tx1], 1, 1), BlockValidationMode::ValidateAll)
+        .expect("first resignation");
+    assert!(ledger
+        .gov
+        .governance
+        .committee_resigned
+        .contains_key(&cold.key()));
+    // An empty block in the next epoch (epoch_length is 100).
+    ledger
+        .apply_block(&block_at(vec![], 2, 150), BlockValidationMode::ValidateAll)
+        .expect("boundary block");
+    assert!(
+        ledger.epoch.0 >= 1,
+        "boundary must have crossed: epoch {}",
+        ledger.epoch.0
+    );
+    assert!(
+        !ledger
+            .gov
+            .governance
+            .committee_resigned
+            .contains_key(&cold.key()),
+        "the resignation of a non-member is pruned at the boundary"
+    );
+    let tx2 = tx_with(0x18, 1, vec![resign(&cold)], &[&cold]);
+    let result = ledger.apply_block(
+        &block_at(vec![tx2], 3, 151),
+        BlockValidationMode::ValidateAll,
+    );
+    assert!(
+        result.is_ok(),
+        "second resignation must be accepted: {result:?}"
+    );
+}
+
+/// A transaction the producer marks `is_valid = false` skips CERTS and GOV in
+/// Haskell's LEDGER rule, so an unknown-member resignation in it is not a
+/// failure: the block is accepted, the collateral is consumed and the
+/// certificate has no effect.
+#[test]
+fn an_invalid_tx_carrying_an_unknown_member_resignation_is_accepted() {
+    let cold = Signer::new(0x44);
+    let (mut ledger, _) = ledger();
+    let mut tx = tx_with(0x19, 0, vec![resign(&cold)], &[&cold]);
+    tx.is_valid = false;
+    tx.body.collateral = vec![seed_input(0)];
+    tx.body.outputs.clear();
+    let result = ledger.apply_block(&block_of(vec![tx]), BlockValidationMode::ValidateAll);
+    assert!(result.is_ok(), "{result:?}");
+    assert!(
+        !ledger
+            .gov
+            .governance
+            .committee_resigned
+            .contains_key(&cold.key()),
+        "an invalid tx must not apply its certificates"
+    );
 }

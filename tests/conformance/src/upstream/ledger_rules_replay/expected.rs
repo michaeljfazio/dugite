@@ -75,7 +75,6 @@ pub const ISSUE_TITLES: &[(u64, &str)] = &[
     (1132, "ledger: Haskell snapshot import drops cgsDRepPulsingState, so nothing ratifies at the first Conway boundary after import"),
     (1133, "ledger: Haskell snapshot import drops cgsFuturePParams"),
     (1134, "ledger: Haskell snapshot import ignores cgsCommittee = SNothing (no-confidence)"),
-    (1190, "ledger: validator accepts a committee cold-key resignation (cert 15) that Haskell rejects"),
     (1191, "ledger: validator accepts a DRep unregistration whose refund differs from the deposit"),
     (1192, "ledger: validator accepts a proposal whose deposit differs from ppGovActionDeposit"),
     (1194, "ledger: instant_stake keeps zero-stake entries (Haskell invariant: never zero)"),
@@ -280,7 +279,6 @@ pub fn issue_for(id: &str, observed: &str) -> Result<Option<String>, String> {
     let mut issues: Vec<&str> = Vec::new();
     if observed.starts_with("ACCEPTED_BY_DUGITE_REJECTED_BY_HASKELL") {
         match id {
-            "LEDGER/test_6097" | "LEDGER/test_6133" => issues.push("#1190"),
             "LEDGER/test_6121" => issues.push("#1191"),
             "LEDGER/test_5672" => issues.push("#1192"),
             _ => {}

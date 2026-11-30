@@ -1217,9 +1217,7 @@ pub enum ValidationError {
     /// Reference: `checkAndOverwriteCommitteeMemberState` in cardano-ledger
     /// 95b369053f, `eras/conway/impl/src/Cardano/Ledger/Conway/Rules/GovCert.hs`
     /// L197-205.
-    #[error(
-        "Committee certificate cold credential is not a current CC member: {cold_credential_hash}"
-    )]
+    #[error("CommitteeHotAuth cold credential is not a current CC member: {cold_credential_hash}")]
     UnelectedCommitteeMember { cold_credential_hash: String },
     /// Haskell `ConwayCommitteeHasPreviouslyResigned` (GOVCERT tag 3): the cold
     /// credential of a `CommitteeHotAuth` or a `CommitteeColdResign` certificate
@@ -1230,7 +1228,7 @@ pub enum ValidationError {
     /// 95b369053f, `eras/conway/impl/src/Cardano/Ledger/Conway/Rules/GovCert.hs`
     /// L190-196.
     #[error(
-        "Committee certificate rejected: cold credential {cold_credential_hash} has previously \
+        "CommitteeHotAuth rejected: cold credential {cold_credential_hash} has previously \
          resigned (ConwayCommitteeHasPreviouslyResigned)"
     )]
     CommitteeHasPreviouslyResigned { cold_credential_hash: String },
