@@ -226,6 +226,10 @@ fn unreg(x: &Signer, refund: u64) -> Certificate {
 }
 
 fn block_of(tx: Transaction, block_no: u64, prev: Hash32) -> Block {
+    block_of_txs(vec![tx], block_no, prev)
+}
+
+fn block_of_txs(txs: Vec<Transaction>, block_no: u64, prev: Hash32) -> Block {
     Block {
         header: BlockHeader {
             header_hash: Hash32::from_bytes([block_no as u8; 32]),
@@ -257,7 +261,7 @@ fn block_of(tx: Transaction, block_no: u64, prev: Hash32) -> Block {
             },
             kes_signature: vec![],
         },
-        transactions: vec![tx],
+        transactions: txs,
         era: Era::Conway,
         raw_cbor: None,
         byron: None,
@@ -613,8 +617,12 @@ fn wrong_refund_tx(x: &Signer, tag: u8, refund: u64) -> Transaction {
 fn wrong_refund_on_an_in_tx_registered_drep_is_rejected_by_the_mempool_validator() {
     let x = Signer::new(0x5B);
     let (ledger, utxo) = ledger_at(10);
-    // Production context: `drep_deposits` is None.
-    assert!(ledger.mempool_validation_context().drep_deposits.is_none());
+    // X is not registered yet, so the production context holds no stored
+    // deposit for it: the comparison below uses the in-tx RegDRep deposit.
+    assert!(!ledger
+        .mempool_validation_context()
+        .drep_registry
+        .is_some_and(|r| r.contains_key(&x.cred().to_typed_hash32())));
     let right = mempool_errors(&ledger, &utxo, &wrong_refund_tx(&x, 0x2A, DREP_DEPOSIT));
     assert!(
         right.is_empty(),
@@ -765,4 +773,138 @@ fn the_same_vote_delegation_is_accepted_at_pv9() {
         warns.is_empty(),
         "apply_block must not log a Phase-1 failure for this tx; got {warns:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// The refund of an UnRegDRep is compared with the deposit STORED in that DRep's
+// state (GovCert.hs L234-242), whichever block registered it.
+//
+//   drepRefundMismatch = do
+//     drepState <- mDRepState
+//     let paidDeposit = drepState ^. drepDepositL
+//     guard (refund /= paidDeposit)
+//     pure paidDeposit
+//   failOnJust drepRefundMismatch $ injectFailure . ConwayDRepIncorrectRefund . Mismatch refund
+//
+// cardano-ledger 95b369053fd32422695a81fb7d5289d6dd35eee2 (cardano-node
+// 11.2.1 - 11.2.3), identical at 54e24ba4858b (11.2.0) and at 226b002d5b5e
+// (11.0.1).
+// ---------------------------------------------------------------------------
+
+/// `UnRegDRep X refund` for an X registered by an EARLIER block, with the
+/// deposit/refund balance of the transaction made to match `refund` so that
+/// only the refund predicate is in play.
+fn unreg_of_registered_drep(
+    x: &Signer,
+    tag: u8,
+    out: TransactionInput,
+    amount: u64,
+    refund: u64,
+) -> Transaction {
+    tx_with(
+        tag,
+        out,
+        amount,
+        vec![unreg(x, refund)],
+        -(refund as i64),
+        &[x],
+    )
+}
+
+#[test]
+fn refund_that_differs_from_the_stored_deposit_is_rejected_on_both_paths() {
+    let x = Signer::new(0x61);
+    let (mut ledger, utxo, out, amount, prev) = ledger_with_registered_drep(&x);
+    let tx = unreg_of_registered_drep(&x, 0x31, out, amount, DREP_DEPOSIT + 10);
+    let errors = mempool_errors(&ledger, &utxo, &tx);
+    assert!(
+        has(&errors, |e| matches!(
+            e,
+            ValidationError::DRepIncorrectRefund { declared, expected, .. }
+                if *declared == DREP_DEPOSIT + 10 && *expected == DREP_DEPOSIT
+        )),
+        "the mempool validator must raise DRepIncorrectRefund; got {errors:?}"
+    );
+    let (result, _) = apply_single_tx_block(&mut ledger, tx, 2, prev);
+    let err = result.expect_err("apply_block(ValidateAll) must refuse the block");
+    assert!(err.contains("DRepIncorrectRefund"), "{err}");
+    assert!(
+        is_registered(&ledger, &x),
+        "a refused block must leave the DRep registered"
+    );
+}
+
+#[test]
+fn refund_equal_to_the_stored_deposit_is_accepted_on_both_paths() {
+    let x = Signer::new(0x62);
+    let (mut ledger, utxo, out, amount, prev) = ledger_with_registered_drep(&x);
+    let tx = unreg_of_registered_drep(&x, 0x32, out, amount, DREP_DEPOSIT);
+    let errors = mempool_errors(&ledger, &utxo, &tx);
+    assert!(errors.is_empty(), "mempool must accept; got {errors:?}");
+    let (result, warns) = apply_single_tx_block(&mut ledger, tx, 2, prev);
+    assert!(result.is_ok(), "{result:?} {warns:?}");
+    assert!(!is_registered(&ledger, &x));
+}
+
+/// The comparison is with the deposit the DRep PAID, not with the current
+/// `ppDRepDeposit`: after a parameter change the two differ.
+#[test]
+fn refund_is_compared_with_the_paid_deposit_not_the_current_parameter() {
+    let x = Signer::new(0x63);
+    let (mut ledger, utxo, out, amount, prev) = ledger_with_registered_drep(&x);
+    ledger.epochs.protocol_params.drep_deposit = Lovelace(DREP_DEPOSIT * 3);
+
+    // The paid deposit is refunded: accepted.
+    let ok = unreg_of_registered_drep(&x, 0x33, out.clone(), amount, DREP_DEPOSIT);
+    let errors = mempool_errors(&ledger, &utxo, &ok);
+    assert!(
+        errors.is_empty(),
+        "refunding the PAID deposit must be accepted; got {errors:?}"
+    );
+
+    // The new parameter value is refunded: rejected, expected = the paid one.
+    let bad = unreg_of_registered_drep(&x, 0x34, out, amount, DREP_DEPOSIT * 3);
+    let errors = mempool_errors(&ledger, &utxo, &bad);
+    assert!(
+        has(&errors, |e| matches!(
+            e,
+            ValidationError::DRepIncorrectRefund { declared, expected, .. }
+                if *declared == DREP_DEPOSIT * 3 && *expected == DREP_DEPOSIT
+        )),
+        "refunding the CURRENT parameter must raise DRepIncorrectRefund; got {errors:?}"
+    );
+    let (result, _) = apply_single_tx_block(&mut ledger, bad, 2, prev);
+    assert!(
+        result
+            .expect_err("block must be refused")
+            .contains("DRepIncorrectRefund"),
+        "apply_block must name the predicate"
+    );
+}
+
+/// Two transactions of one block: tx 1 registers X, tx 2 unregisters it with
+/// the wrong refund. The deposit registry the validator reads must have been
+/// refreshed after tx 1.
+#[test]
+fn wrong_refund_on_a_drep_registered_by_an_earlier_tx_of_the_block_is_rejected() {
+    let x = Signer::new(0x64);
+    let (mut ledger, _) = ledger_at(10);
+    let tx1 = tx_with(
+        0x35,
+        seed_input(),
+        10_000_000,
+        vec![reg(&x)],
+        DREP_DEPOSIT as i64,
+        &[&x],
+    );
+    let (out, amount) = output_of(&tx1);
+    let tx2 = unreg_of_registered_drep(&x, 0x36, out, amount, DREP_DEPOSIT + 1);
+    let err = ledger
+        .apply_block(
+            &block_of_txs(vec![tx1, tx2], 1, Hash32::ZERO),
+            BlockValidationMode::ValidateAll,
+        )
+        .expect_err("tx 2 must be refused")
+        .to_string();
+    assert!(err.contains("DRepIncorrectRefund"), "{err}");
 }
