@@ -87,13 +87,49 @@ fn the_tick_counter_needs_consecutive_stuck_observations() {
     );
 }
 
-/// The real task halts a node whose ledger is stuck behind the ChainDB, and
-/// names the restart as the remedy while the ledger tip is on the chain.
+/// Defence in depth: before stopping the node the watchdog cuts the ChainDB
+/// selection back to the ledger tip, when the ledger's own block is on the chain.
+/// Whatever left the selection ahead is dropped and fetched again; no halt.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_ledger_stuck_behind_the_chain_db_halts_the_node() {
+async fn a_stuck_ledger_has_the_selection_cut_back_before_any_halt() {
     let (h, tip) = watched_harness().await;
     put_chain_db_ahead(&h, tip).await;
     let _tx = start(&h);
+
+    // Long enough for the cut (10 ticks) and several more periods.
+    tokio::time::sleep(TIMEOUT * 4).await;
+
+    assert!(
+        h.node.ledger_halted().is_none(),
+        "the selection is cut back, the node keeps running"
+    );
+    assert!(!h.node.chain_db.read().await.has_block(&ahead_hash()));
+    assert_eq!(
+        h.chain_db_tip_point().await,
+        Point::Specific(SlotNo(tip.0), tip.1),
+        "the selection ends at the ledger tip"
+    );
+}
+
+/// If the cut does not help (the ChainDB is ahead of the SAME ledger tip again),
+/// the node halts, and names the restart as the remedy while the ledger tip is on
+/// the chain.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ledger_still_stuck_after_the_cut_halts_the_node() {
+    let (h, tip) = watched_harness().await;
+    put_chain_db_ahead(&h, tip).await;
+    let _tx = start(&h);
+    // Wait for the cut.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while h.node.chain_db.read().await.has_block(&ahead_hash()) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the cut never happened"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // The state recurs at the same ledger tip.
+    put_chain_db_ahead(&h, tip).await;
 
     assert!(
         halted_within(&h, Duration::from_secs(5)).await,
@@ -178,10 +214,16 @@ async fn a_lifted_loe_gives_the_ledger_a_full_timeout() {
         !halted_within(&h, TIMEOUT / 2).await,
         "no halt before a full timeout has passed since the lift"
     );
-    assert!(
-        halted_within(&h, Duration::from_secs(5)).await,
-        "a ledger that stays stuck after the lift is halted"
-    );
+    // A ledger that stays stuck after the lift is acted on after a full timeout:
+    // the selection is cut back to the ledger tip.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while h.node.chain_db.read().await.has_block(&ahead_hash()) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "a ledger that stays stuck after the lift must be acted on"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 /// A node idle at tip for longer than the timeout, then a block that is the
@@ -232,4 +274,71 @@ async fn a_ledger_at_the_chain_db_tip_is_not_halted() {
     let (h, _tip) = watched_harness().await;
     let _tx = start(&h);
     assert!(!halted_within(&h, Duration::from_millis(800)).await);
+}
+
+/// A block the deferred Phase-2 flush finds block-fatal (path:
+/// `flush_pending_phase2`, `DUGITE_DEFER_PHASE2_WINDOW`): the ledger has been
+/// rolled back to the last confirmed block, and the block must be rejected as the
+/// synchronous apply path rejects a ledger failure: cached invalid, the selection
+/// truncated to its parent, the serving peer reported. Before, only the ledger
+/// moved: the block stayed the selected tip above a ledger that would never apply
+/// it (the refetch is `AlreadyKnown`), so one invalid block from a peer left the
+/// node stuck, and the watchdog halted it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_block_the_deferred_phase_2_flush_rejects_is_not_left_on_the_chain() {
+    let (mut h, tip) = watched_harness().await;
+    let (slot, cbor) = h
+        .honest_leader_block(Era::Conway, PV, tip.0 + 1, tip.0 + 200, 2, tip.1)
+        .await;
+    let block = h.decode(&cbor).expect("decodes");
+    let peer: std::net::SocketAddr = "127.0.0.1:3555".parse().unwrap();
+    h.node
+        .stored_block_peers
+        .lock()
+        .record(block.hash(), &cbor, peer);
+    h.node
+        .chain_db
+        .write()
+        .await
+        .add_block(
+            *block.hash(),
+            SlotNo(slot),
+            block.block_number(),
+            tip.1,
+            cbor,
+        )
+        .expect("store");
+    assert_eq!(
+        h.chain_db_tip_point().await,
+        Point::Specific(SlotNo(slot), *block.hash())
+    );
+    let parent = Point::Specific(SlotNo(tip.0), tip.1);
+    let error = dugite_ledger::state::LedgerError::Phase2CollectErrors {
+        slot,
+        tx_hash: "00".into(),
+        error: "collect".into(),
+    };
+
+    h.node
+        .reject_phase2_fatal_block(&block, &error, &parent)
+        .await;
+
+    assert_eq!(h.chain_db_tip_point().await, parent, "selection truncated");
+    assert!(
+        h.is_marked_invalid(block.hash()).await,
+        "cached invalid (its body is bound to its header)"
+    );
+    let (reported, kind) = h.peer_rx.try_recv().expect("the serving peer is reported");
+    assert_eq!(
+        (reported, kind),
+        (
+            peer,
+            super::connection_lifecycle::PeerFailureKind::ProtocolFault
+        )
+    );
+    let _tx = start(&h);
+    assert!(
+        !halted_within(&h, Duration::from_millis(800)).await,
+        "nothing is left for the watchdog"
+    );
 }
