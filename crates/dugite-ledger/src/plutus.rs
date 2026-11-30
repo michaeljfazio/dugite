@@ -29,6 +29,14 @@ pub enum PlutusError {
     /// this never legitimises `is_valid = false` (#733/#734).
     #[error("Phase-2 collection error (UtxosFailure CollectErrors): {0}")]
     CollectError(String),
+    /// The typed form of one collection error: a Byron-address output cannot be
+    /// translated into a PlutusV1 script context (`CollectErrors [BadTranslation
+    /// (BabbageContextError (ByronTxOutInContext source))]`). Kept apart from
+    /// [`Self::CollectError`] so the wire encoder can name the failure and the
+    /// offending output instead of falling back to the generic mempool failure.
+    /// Classified exactly like `CollectError` everywhere.
+    #[error("Phase-2 collection error (UtxosFailure CollectErrors): ByronTxOutInContext: a Byron-address output ({0}) cannot be translated into a Plutus V1 script context")]
+    ByronTxOutInContext(dugite_uplc::phase_two::TxOutSource),
     /// The dugite CEK **panicked** on this script (caught by
     /// `catch_unwind`). NOT a Haskell error class — a Haskell-validated
     /// chain CAN contain scripts that panic dugite's evaluator, so this
@@ -52,6 +60,7 @@ impl PlutusError {
     pub fn is_collect_error(&self) -> bool {
         match self {
             PlutusError::CollectError(_)
+            | PlutusError::ByronTxOutInContext(_)
             | PlutusError::MissingTxCbor
             | PlutusError::MissingOutputCbor(_) => true,
             // A CEK panic is NOT a Haskell CollectError — it must be
@@ -749,6 +758,9 @@ fn run_single_phase2_eval(
             }
             Ok(())
         }
+        Err(dugite_uplc::phase_two::PhaseTwoError::ByronTxOutInContext(source)) => {
+            Err(PlutusError::ByronTxOutInContext(source))
+        }
         Err(e) => {
             let error_msg = match &e {
                 dugite_uplc::phase_two::PhaseTwoError::ScriptEvaluationFailedWithLogs {
@@ -976,6 +988,9 @@ pub fn evaluate_plutus_scripts_with_reports(
     }));
     let results = match eval_outcome {
         Ok(Ok(r)) => r,
+        Ok(Err(dugite_uplc::phase_two::PhaseTwoError::ByronTxOutInContext(source))) => {
+            return Err(PlutusError::ByronTxOutInContext(source));
+        }
         Ok(Err(e)) => {
             // Same partition as `run_single_phase2_eval` (#733/#734).
             let msg = format!("eval_phase_two_raw error: {e}");

@@ -167,6 +167,7 @@ fn is_phase2_outcome_error(e: &ValidationError) -> bool {
         ValidationError::ScriptFailed(_)
             | ValidationError::IsValidTagMismatch { .. }
             | ValidationError::Phase2CollectError(_)
+            | ValidationError::Phase2ByronTxOutInContext(_)
             | ValidationError::Phase2EvalPanic(_)
     )
 }
@@ -251,6 +252,16 @@ fn reject_or_tolerate_confirmed_tx_errors_with(
                     slot: block.slot().0,
                     tx_hash: tx.hash.to_hex(),
                     error: msg.clone(),
+                });
+            }
+            // The typed twin of `Phase2CollectError`: identical fatality.
+            ValidationError::Phase2ByronTxOutInContext(_)
+                if block.era >= Era::Babbage && phase2_collect_fatal_enabled() =>
+            {
+                return Err(LedgerError::Phase2CollectErrors {
+                    slot: block.slot().0,
+                    tx_hash: tx.hash.to_hex(),
+                    error: e.to_string(),
                 });
             }
             ValidationError::ScriptFailed(msg) => {
@@ -5026,6 +5037,34 @@ mod tests {
         )
         .is_ok());
         assert_eq!(counted(), before + 2);
+    }
+
+    /// The typed `ByronTxOutInContext` is a collection error like
+    /// `Phase2CollectError`: block-fatal at Babbage+ regardless of `is_valid`,
+    /// and never a tolerated Phase-1 divergence.
+    #[test]
+    fn test_byron_tx_out_in_context_is_block_fatal_at_babbage_plus() {
+        let tx = make_simple_tx(0x11, vec![], vec![make_output(1_000_000)], 0);
+        let conway = make_test_block(Era::Conway, 100, 1, 10, 0, vec![tx.clone()]);
+        let alonzo = make_test_block(Era::Alonzo, 100, 1, 6, 0, vec![tx.clone()]);
+        let byron = || {
+            ValidationError::Phase2ByronTxOutInContext(
+                dugite_uplc::phase_two::TxOutSource::FromOutput { index: 0 },
+            )
+        };
+        assert!(matches!(
+            reject_or_tolerate_confirmed_tx_errors_with(&conway, &tx, vec![byron()], false),
+            Err(LedgerError::Phase2CollectErrors { .. })
+        ));
+        // Not a Phase-1 error: with count-and-continue it is still decided as Phase-2.
+        assert!(matches!(
+            reject_or_tolerate_confirmed_tx_errors_with(&conway, &tx, vec![byron()], true),
+            Err(LedgerError::Phase2CollectErrors { .. })
+        ));
+        // Alonzo never raises it (its V1 instance drops Byron outputs); tolerated like any Alonzo collect error.
+        assert!(
+            reject_or_tolerate_confirmed_tx_errors_with(&alonzo, &tx, vec![byron()], false).is_ok()
+        );
     }
 
     #[test]

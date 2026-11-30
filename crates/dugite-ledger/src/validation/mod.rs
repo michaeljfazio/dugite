@@ -939,6 +939,10 @@ impl ValidationContext {
 /// rather than naming the wrong output.
 pub const COLLATERAL_RETURN_OUTPUT_INDEX: usize = usize::MAX;
 
+/// Which output a phase-2 script-context translation error names (re-exported so
+/// the admission layer need not depend on the evaluator crate).
+pub use dugite_uplc::phase_two::TxOutSource;
+
 #[derive(Debug, thiserror::Error)]
 pub enum ValidationError {
     #[error("No inputs in transaction")]
@@ -1124,6 +1128,12 @@ pub enum ValidationError {
     /// (#733/#734).
     #[error("phase-2 collection error (UtxosFailure CollectErrors): {0}")]
     Phase2CollectError(String),
+    /// The typed `CollectErrors [BadTranslation (BabbageContextError
+    /// (ByronTxOutInContext source))]`: a Byron-address output on a spending
+    /// input, a reference input or a created output of a transaction that runs
+    /// a PlutusV1 script. Same classification as [`Self::Phase2CollectError`].
+    #[error("phase-2 collection error (UtxosFailure CollectErrors): ByronTxOutInContext: a Byron-address output ({0}) cannot be translated into a Plutus V1 script context")]
+    Phase2ByronTxOutInContext(dugite_uplc::phase_two::TxOutSource),
     /// The dugite CEK panicked (caught by `catch_unwind`). Rejects at
     /// ADMISSION (reject-by-default on adversarial input) but is NOT a
     /// Haskell CollectError: at block apply it must stay warn-and-trust —
@@ -2665,6 +2675,9 @@ pub(crate) fn phase2_admission_error(
             | PlutusError::MissingTxCbor
             | PlutusError::MissingOutputCbor(_)),
         ) => Some(ValidationError::Phase2CollectError(e.to_string())),
+        Err(PlutusError::ByronTxOutInContext(source)) => {
+            Some(ValidationError::Phase2ByronTxOutInContext(source.clone()))
+        }
         // A dugite-CEK panic rejects at admission for BOTH polarities
         // (reject-by-default on adversarial input) but is deliberately NOT
         // a Haskell CollectError: at block apply it stays warn-and-trust —
