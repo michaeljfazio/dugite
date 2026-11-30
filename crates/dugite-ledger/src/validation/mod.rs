@@ -1091,8 +1091,15 @@ pub enum ValidationError {
         limit: u64,
         total: u64,
     },
+    /// `output_index` is the position in `body.outputs`, or
+    /// [`COLLATERAL_RETURN_OUTPUT_INDEX`] for `body.collateral_return`; the
+    /// `OutputTooBigUTxO` wire failure carries the offending `TxOut`.
     #[error("Output value too large: maximum={maximum}, actual={actual}")]
-    OutputValueTooLarge { maximum: u64, actual: u64 },
+    OutputValueTooLarge {
+        maximum: u64,
+        actual: u64,
+        output_index: usize,
+    },
     #[error("Plutus transaction missing raw CBOR for script evaluation")]
     MissingRawCbor,
     #[error("Plutus transaction missing slot configuration for script evaluation")]

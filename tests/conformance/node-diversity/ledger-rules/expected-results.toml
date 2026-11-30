@@ -116,13 +116,6 @@ class = "ledger-rules: MissingRequiredSigner degrades to the generic ConwayMempo
 issue = 1141
 
 [[entry]]
-id = "00087"
-expected = "OutputTooBigUTxO"
-observed = "pass"
-class = "ledger-rules: the max-value-size check is skipped for ADA-only outputs"
-issue = 1151
-
-[[entry]]
 id = "00088"
 expected = "OutsideForecast"
 observed = "unmapped:ConwayMempoolFailure (generic fallback, text: \"transaction validation failed\"; ledger: Phase2CollectError)"

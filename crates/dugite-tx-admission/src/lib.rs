@@ -213,6 +213,48 @@ pub fn enrich_validation_errors(
         }
     }
 
+    // ── OutputTooBigUTxO (Conway UTXO tag 11) ──
+    //
+    // Haskell raises ONE `OutputTooBigUTxO (NonEmpty (Int, Int, TxOut era))`
+    // for every offending output of the tx, the collateral-return output
+    // included (`allSizedOutputsTxBodyF`). dugite raises one
+    // `OutputValueTooLarge` per offender, in sequence order; Haskell's
+    // `foldl'` PREPENDS, so the wire list is in REVERSE order.
+    let output_too_big_idx: Vec<usize> = errors
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| matches!(e, VE::OutputValueTooLarge { .. }).then_some(i))
+        .collect();
+    if !output_too_big_idx.is_empty() {
+        let outs: Option<Vec<(u64, u64, String)>> = output_too_big_idx
+            .iter()
+            .rev()
+            .map(|&i| match &errors[i] {
+                VE::OutputValueTooLarge {
+                    maximum,
+                    actual,
+                    output_index,
+                } => {
+                    let out = if *output_index
+                        == dugite_ledger::validation::COLLATERAL_RETURN_OUTPUT_INDEX
+                    {
+                        tx.body.collateral_return.as_ref()
+                    } else {
+                        tx.body.outputs.get(*output_index)
+                    };
+                    out.map(|o| (*actual, *maximum, raw_output_hex(o)))
+                }
+                _ => unreachable!("filtered above"),
+            })
+            .collect();
+        if let Some(outputs) = outs {
+            mapped.push(TxValidationError::OutputTooBigUTxO { outputs });
+            for &i in &output_too_big_idx {
+                consumed[i] = true;
+            }
+        }
+    }
+
     // ── BabbageOutputTooSmallUTxO (Conway UTXO tag 21) ──
     //
     // Haskell aggregates EVERY offending output in the tx into ONE
@@ -666,7 +708,9 @@ pub fn convert_validation_error(
             limit,
             total,
         },
-        VE::OutputValueTooLarge { maximum, actual } => {
+        VE::OutputValueTooLarge {
+            maximum, actual, ..
+        } => {
             TxValidationError::OutputValueTooLarge { maximum, actual }
         }
         VE::MissingRawCbor => TxValidationError::MissingRawCbor,
@@ -1903,6 +1947,67 @@ mod tests {
         }
     }
 
+    /// `OutputTooBigUTxO` aggregates every `OutputValueTooLarge` of one
+    /// validation call into ONE failure, resolves the collateral-return
+    /// sentinel, and lists the offenders in REVERSE sequence order (Haskell's
+    /// `foldl'` prepends, `Alonzo/Rules/Utxo.hs:438-444`).
+    #[test]
+    fn enrich_output_too_big_aggregates_in_reverse_sequence_order() {
+        use dugite_primitives::address::{Address, EnterpriseAddress};
+        use dugite_primitives::credentials::Credential;
+        use dugite_primitives::hash::Hash28;
+        use dugite_primitives::network::NetworkId;
+        use dugite_primitives::transaction::{OutputDatum, TransactionOutput};
+        use dugite_primitives::value::Value;
+
+        let make_output = |coin: u64| TransactionOutput {
+            address: Address::Enterprise(EnterpriseAddress {
+                network: NetworkId::Mainnet,
+                payment: Credential::VerificationKey(Hash28::from_bytes([0x11; 28])),
+            }),
+            value: Value {
+                coin: Lovelace(coin),
+                multi_asset: Default::default(),
+            },
+            datum: OutputDatum::None,
+            script_ref: None,
+            is_legacy: false,
+            raw_cbor: None,
+        };
+        let mut body = dugite_primitives::transaction::TransactionBody::default();
+        body.outputs.push(make_output(1)); // index 0
+        body.outputs.push(make_output(2)); // index 1
+        body.collateral_return = Some(make_output(3));
+        let tx = minimal_tx(body);
+        let too_big = |output_index| VE::OutputValueTooLarge {
+            maximum: 0,
+            actual: 1,
+            output_index,
+        };
+        let errors = vec![
+            too_big(0),
+            too_big(1),
+            too_big(dugite_ledger::validation::COLLATERAL_RETURN_OUTPUT_INDEX),
+        ];
+        let mapped = enrich_validation_errors(errors, &tx, &EmptyUtxo, 10);
+        assert_eq!(mapped.len(), 1, "one aggregated failure: {mapped:?}");
+        match &mapped[0] {
+            TxValidationError::OutputTooBigUTxO { outputs } => {
+                let coins: Vec<&str> = outputs.iter().map(|(_, _, o)| o.as_str()).collect();
+                assert_eq!(
+                    coins,
+                    vec![
+                        // collateral return (coin 3), then index 1 (coin 2), then index 0.
+                        "82581d611111111111111111111111111111111111111111111111111111111103",
+                        "82581d611111111111111111111111111111111111111111111111111111111102",
+                        "82581d611111111111111111111111111111111111111111111111111111111101",
+                    ]
+                );
+            }
+            other => panic!("expected OutputTooBigUTxO, got {other:?}"),
+        }
+    }
+
     /// The sentinel index resolves to `body.collateral_return` — Haskell
     /// folds the collateral-return output into the SAME
     /// `BabbageOutputTooSmallUTxO` via `allSizedOutputsTxBodyF`, and 18d in
@@ -2411,6 +2516,7 @@ mod tests {
         let e = convert_validation_error(VE::OutputValueTooLarge {
             maximum: 5000,
             actual: 6000,
+            output_index: 0,
         });
         assert!(matches!(
             e,

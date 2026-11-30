@@ -1918,14 +1918,71 @@ mod tests {
             .any(|e| matches!(e, ValidationError::OutputValueTooLarge { .. })));
     }
 
+    /// Haskell's `validateOutputTooBigUTxO` measures the serialised value of
+    /// EVERY output, an ADA-only one included. 9_800_000 lovelace is a 5-byte
+    /// CBOR uint (`1a 0095 ...`), so with `maxValSize = 1` it is too big.
+    /// (This used to assert the opposite, pinning the defect.)
     #[test]
-    fn test_ada_only_output_skips_max_val_size_check() {
+    fn test_ada_only_output_is_measured_against_max_val_size() {
         let (utxo_set, input) = make_simple_utxo_set();
         let mut params = ProtocolParameters::mainnet_defaults();
         params.max_val_size = 1;
         let tx = make_simple_tx(input, 9_800_000, 200_000);
-        let result = validate_transaction(&tx, &utxo_set, &params, 100, 300, None);
-        assert!(result.is_ok());
+        let errors = validate_transaction(&tx, &utxo_set, &params, 100, 300, None)
+            .expect_err("a 5-byte ADA-only value exceeds maxValSize = 1");
+        assert!(
+            errors.iter().any(|e| matches!(
+                e,
+                ValidationError::OutputValueTooLarge {
+                    maximum: 1,
+                    actual: 5,
+                    ..
+                }
+            )),
+            "got {errors:?}"
+        );
+    }
+
+    /// The comparison is strictly greater-than: a value exactly `maxValSize`
+    /// bytes long passes (5 bytes against a limit of 5).
+    #[test]
+    fn test_ada_only_output_at_exactly_max_val_size_passes() {
+        let (utxo_set, input) = make_simple_utxo_set();
+        let mut params = ProtocolParameters::mainnet_defaults();
+        params.max_val_size = 5;
+        let tx = make_simple_tx(input, 9_800_000, 200_000);
+        if let Err(errors) = validate_transaction(&tx, &utxo_set, &params, 100, 300, None) {
+            assert!(
+                !errors
+                    .iter()
+                    .any(|e| matches!(e, ValidationError::OutputValueTooLarge { .. })),
+                "got {errors:?}"
+            );
+        }
+    }
+
+    /// Babbage/Conway measure the collateral-return output as well
+    /// (`allSizedOutputsTxBodyF`).
+    #[test]
+    fn test_collateral_return_is_measured_against_max_val_size() {
+        let (utxo_set, input) = make_simple_utxo_set();
+        let mut params = ProtocolParameters::mainnet_defaults();
+        params.max_val_size = 1;
+        let mut tx = make_simple_tx(input, 9_800_000, 200_000);
+        // Make the regular output fit so only the collateral return can trip it.
+        tx.body.outputs[0].value = Value::lovelace(5);
+        tx.body.collateral_return = Some(tx.body.outputs[0].clone());
+        tx.body.collateral_return.as_mut().unwrap().value = Value::lovelace(9_800_000);
+        let errors =
+            validate_transaction(&tx, &utxo_set, &params, 100, 300, None).expect_err("rejected");
+        let too_big = errors
+            .iter()
+            .filter(|e| matches!(e, ValidationError::OutputValueTooLarge { .. }))
+            .count();
+        assert_eq!(
+            too_big, 1,
+            "only the collateral return exceeds 1 byte: {errors:?}"
+        );
     }
 
     #[test]
