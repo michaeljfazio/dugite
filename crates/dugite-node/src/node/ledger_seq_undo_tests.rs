@@ -181,3 +181,79 @@ async fn fork_replay_with_an_unusable_ledger_seq_rejects_the_bad_block_and_keeps
     let next = extend(&mut h, tip_pair.0 + 50, block_no + 1, tip_pair.1).await;
     assert_eq!(h.ledger_tip_point().await, point(next));
 }
+
+/// The snapshot slow path of a rollback adopts a snapshot and replays the
+/// stored chain to the target. The stored copy of the first block after the
+/// snapshot is replaced by `corrupt(bytes)` (same hash), the seq is made
+/// unusable, and a rollback to that block is attempted.
+async fn slow_path_rollback_over(corrupt: impl FnOnce(&[u8]) -> Vec<u8>) -> (Harness, bool) {
+    let mut h = Harness::new_with(PV, 40, dugite_storage::StorageConfig::default()).await;
+    let a = h.bootstrap(Era::Conway, PV).await;
+    h.node.save_ledger_snapshot().await;
+    let x1 = extend(&mut h, a.0 + 1, 2, a.1).await;
+    let _x2 = extend(&mut h, x1.0 + 1, 3, x1.1).await;
+
+    {
+        let mut db = h.node.chain_db.write().await;
+        let bytes = db.get_block(&x1.1).unwrap().expect("x1 stored");
+        let bad = corrupt(&bytes);
+        let block = dugite_serialization::decode_block_with_byron_epoch_length(
+            &bytes,
+            h.node.byron_epoch_length,
+        )
+        .unwrap();
+        // Selected chain back on the snapshot's tip, so the corrupted copy
+        // extends it and is the stored successor the replay reads.
+        db.rollback_to_point(&point(a)).unwrap();
+        db.remove_volatile_blocks_durable(&[x1.1]);
+        db.add_block(
+            x1.1,
+            block.slot(),
+            block.block_number(),
+            *block.prev_hash(),
+            bad,
+        )
+        .unwrap();
+    }
+    // Anchored on a point that is on no chain here: it can reconstruct neither
+    // the rollback target nor the snapshot tip the ledger will be put at.
+    anchor_seq_at(
+        &h,
+        (
+            a.0 + 500,
+            dugite_primitives::hash::Hash32::from_bytes([0x77; 32]),
+        ),
+    )
+    .await;
+    let ok = h.node.handle_ledger_rollback(&point(x1)).await;
+    (h, ok)
+}
+
+/// The replay after the snapshot adoption stops short without a partial apply
+/// (a stored block does not decode): the ledger is a state of the chain but
+/// the seq describes the chain it replaced, so it is re-anchored; the rollback
+/// reports failure and the node keeps running.
+#[tokio::test(flavor = "multi_thread")]
+async fn snapshot_rollback_that_stops_short_reanchors_the_seq() {
+    let (h, ok) = slow_path_rollback_over(|bytes| bytes[..bytes.len() / 2].to_vec()).await;
+    assert!(!ok, "the rollback did not reach its target");
+    assert!(
+        h.node.ledger_halted().is_none(),
+        "no partial apply: no halt"
+    );
+    assert_seq_usable(&h).await;
+}
+
+/// A stored block that fails its `ApplyOnly` apply after the snapshot replaced
+/// the ledger leaves a partially applied ledger with no undo: the node halts
+/// (the next start recovers from a snapshot) instead of carrying on.
+#[tokio::test(flavor = "multi_thread")]
+async fn snapshot_rollback_that_fails_to_apply_a_stored_block_halts_the_ledger() {
+    // A Babbage era tag on a Conway ledger: it decodes, and the apply refuses it.
+    let (h, ok) = slow_path_rollback_over(|bytes| super::era_tag_tests::retag(bytes, 6)).await;
+    assert!(!ok);
+    assert!(
+        h.node.ledger_halted().is_some(),
+        "a failed apply during the replay halts the ledger"
+    );
+}
