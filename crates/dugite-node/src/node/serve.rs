@@ -1674,8 +1674,14 @@ mod tests {
             let guard = writer_ledger.write().await;
             writer_holds_lock_tx.send(()).expect("receiver still alive");
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            drop(guard);
+            // Record the release BEFORE dropping the guard. The reader can
+            // take the lock and return the moment the guard drops, so storing
+            // the flag afterwards let the reader observe `false` for a
+            // correct wait (a race that surfaced under the slower coverage
+            // build). The store cannot be seen early by the reader: the
+            // reader cannot return while the guard is still held.
             writer_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            drop(guard);
         });
 
         // Wait until the writer confirms it holds the lock before
