@@ -3210,6 +3210,42 @@ mod tests {
         );
     }
 
+    /// A failed apply is undone from the seq's tip, so the seq must be able to
+    /// reconstruct the ledger tip BEFORE the block goes in: coherent and tipped
+    /// on the ledger tip. An incoherent window, or one whose tip is elsewhere,
+    /// is not.
+    #[test]
+    fn failed_apply_is_undoable_only_when_the_seq_can_reconstruct_the_ledger_tip() {
+        let ledger = make_genesis_like_anchor();
+
+        let mut seq = LedgerSeq::with_defaults(make_genesis_like_anchor(), 2160);
+        assert!(ledger.failed_apply_is_undoable(&seq), "fresh seq at Origin");
+
+        // The seq's tip is not the ledger tip.
+        let mut elsewhere = make_genesis_like_anchor();
+        elsewhere.tip.point = Point::Specific(SlotNo(100), make_hash(0xAA));
+        let moved = LedgerSeq::with_defaults(elsewhere, 2160);
+        assert!(!ledger.failed_apply_is_undoable(&moved), "tip elsewhere");
+
+        // A delta that does not chain makes the window incoherent.
+        seq.push(make_chained_delta(
+            100,
+            0xAB,
+            Point::Specific(SlotNo(99), make_hash(0xAA)),
+        ));
+        assert!(seq.is_incoherent());
+        let mut at_delta = make_genesis_like_anchor();
+        at_delta.tip.point = Point::Specific(SlotNo(100), make_hash(0xAB));
+        assert!(
+            !at_delta.failed_apply_is_undoable(&seq),
+            "an incoherent window declines even its own tip"
+        );
+
+        // Re-anchoring on the live ledger makes the failure undoable again.
+        seq.reset_anchor(at_delta.clone_without_utxos());
+        assert!(at_delta.failed_apply_is_undoable(&seq));
+    }
+
     /// The mechanism of #985, stated as an assertion: reconstructing from a
     /// stale anchor yields a state that is CURRENT in every field a delta
     /// touches and STALE in every field none does.
