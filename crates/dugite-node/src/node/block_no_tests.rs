@@ -188,3 +188,207 @@ async fn startup_replay_refuses_a_stored_block_with_an_inflated_number() {
     assert_eq!(h.ledger_tip_point().await, point((ok.slot().0, *ok.hash())));
     assert_eq!(h.chain_db_tip_point().await, h.ledger_tip_point().await);
 }
+
+// ── Real preprod Byron blocks ────────────────────────────────────────────────
+//
+// The whole preprod Byron era (genesis EBB + 45 main blocks), through the real
+// `apply_fetched_block`. Provenance: `tests/fixtures/preprod_byron_era/README.md`.
+
+const PREPROD_MAGIC: u64 = 1;
+
+fn preprod_byron_era() -> Vec<Vec<u8>> {
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/preprod_byron_era/preprod_byron_era.hex");
+    std::fs::read_to_string(&p)
+        .unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| hex::decode(l.trim()).expect("hex"))
+        .collect()
+}
+
+/// A ledger at preprod genesis, seeded through the production
+/// `init_fresh_ledger` path as a from-genesis node start seeds it.
+fn preprod_genesis_ledger() -> dugite_ledger::LedgerState {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../config/preprod/byron-genesis.json");
+    let (genesis, _hash) =
+        crate::genesis::ByronGenesis::load_with_hash(&path).expect("byron genesis");
+    let utxos: Vec<(Vec<u8>, u64)> = genesis
+        .initial_utxos()
+        .into_iter()
+        .map(|e| (e.address, e.lovelace))
+        .collect();
+    let k = genesis.security_param();
+    let params = dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults();
+    super::Node::init_fresh_ledger(
+        &params,
+        &params,
+        None,
+        None,
+        &utxos,
+        Some(&genesis),
+        PREPROD_MAGIC,
+        10 * k,
+        genesis.slot_duration_ms(),
+    )
+}
+
+async fn preprod_harness() -> Harness {
+    let mut h = Harness::new_with(PV, 40, dugite_storage::StorageConfig::default()).await;
+    h.node.byron_epoch_length = 21_600;
+    *h.node.ledger_state.write().await = preprod_genesis_ledger();
+    h
+}
+
+/// GREEN, the Byron surface the check newly gates: the genesis EBB at `Origin`
+/// (number 0), the first main block after it (1), every main block through
+/// number 45, each delivered through `apply_fetched_block` with the check on and
+/// applied in `ValidateAll`. Then the Byron-to-Shelley step: with the real
+/// ledger tip at number 45, the first Shelley block must be 46.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_whole_preprod_byron_era_passes_through_the_node_with_the_check_on() {
+    let mut h = preprod_harness().await;
+    let raw = preprod_byron_era();
+    assert_eq!(raw.len(), 46);
+    let mut last = Hash32::ZERO;
+    for (i, cbor) in raw.iter().enumerate() {
+        let block = h.decode(cbor).expect("decodes");
+        assert_eq!(block.block_number().0, i as u64);
+        assert_eq!(block.is_byron_ebb(), i == 0, "only block 0 is an EBB");
+        // The check itself, as the live path runs it, accepts the honest block.
+        h.node
+            .validate_peer_header_full(&block)
+            .await
+            .unwrap_or_else(|e| panic!("honest block {i} refused: {e}"));
+        let b = h.deliver(cbor).await;
+        assert_eq!(
+            h.ledger_tip_point().await,
+            Point::Specific(b.slot(), *b.hash()),
+            "block {i} applied"
+        );
+        last = *b.hash();
+    }
+    let tip_block_no = h.node.ledger_state.read().await.tip.block_number.0;
+    assert_eq!(tip_block_no, 45);
+
+    // Byron -> Shelley: HFC `succ` across the era change. Position p is wire
+    // number p - 1, so 47 is the successor 46.
+    let mut shelley = Vec::new();
+    for position in [47u64, 46, 48] {
+        let cbor = h.forge_at(Era::Conway, PV, 84_243, position, last).await;
+        shelley.push(h.decode(&cbor).expect("decodes"));
+    }
+    let ls = h.node.ledger_state.read().await;
+    ls.check_block_no(&shelley[0], false)
+        .expect("46 follows 45");
+    for (bad, actual) in [(&shelley[1], 45), (&shelley[2], 47)] {
+        match ls.check_block_no(bad, false) {
+            Err(dugite_ledger::state::LedgerError::UnexpectedBlockNo {
+                expected,
+                actual: a,
+            }) => {
+                assert_eq!((expected, a), (46, actual));
+            }
+            other => panic!("expected UnexpectedBlockNo, got {other:?}"),
+        }
+    }
+}
+
+/// RED when the check is off: real Byron blocks whose number is wrong are
+/// refused by the node's header validation, with the exact expectation Haskell
+/// derives: the genesis EBB must be 0, a main block after the tip main block
+/// +1, and the main block after the EBB the EBB's number + 1.
+#[tokio::test(flavor = "multi_thread")]
+async fn real_byron_blocks_with_the_wrong_number_are_refused() {
+    let mut h = preprod_harness().await;
+    let raw = preprod_byron_era();
+    let refused = |r: Result<(), dugite_consensus::ConsensusError>| match r {
+        Err(dugite_consensus::ConsensusError::UnexpectedBlockNo { expected, actual }) => {
+            (expected, actual)
+        }
+        other => panic!("expected UnexpectedBlockNo, got {other:?}"),
+    };
+
+    // The genesis EBB at Origin must be 0.
+    let mut ebb = h.decode(&raw[0]).expect("decodes");
+    ebb.header.block_number = dugite_primitives::time::BlockNo(1);
+    assert_eq!(
+        refused(h.node.validate_peer_header_full(&ebb).await),
+        (0, 1)
+    );
+    let first = h.deliver(&raw[0]).await;
+
+    // An EBB after an EBB is the successor, not a repeat (`(IsEBB, IsEBB) ->
+    // succ b`): the node looks the tip block up to learn that it is an EBB.
+    let mut second_ebb = h.decode(&raw[0]).expect("decodes");
+    second_ebb.header.prev_hash = *first.hash();
+    second_ebb.header.block_number = dugite_primitives::time::BlockNo(1);
+    h.node
+        .validate_peer_header_full(&second_ebb)
+        .await
+        .expect("the successor of an EBB, even an EBB");
+    for wrong in [0, 2] {
+        second_ebb.header.block_number = dugite_primitives::time::BlockNo(wrong);
+        assert_eq!(
+            refused(h.node.validate_peer_header_full(&second_ebb).await),
+            (1, wrong)
+        );
+    }
+
+    // The first main block after the EBB must be 1: not a repeat, not a skip.
+    for wrong in [0, 2, 9] {
+        let mut b = h.decode(&raw[1]).expect("decodes");
+        b.header.block_number = dugite_primitives::time::BlockNo(wrong);
+        assert_eq!(
+            refused(h.node.validate_peer_header_full(&b).await),
+            (1, wrong)
+        );
+    }
+    h.deliver(&raw[1]).await;
+
+    // Main after main: +1.
+    for wrong in [1, 3, 20] {
+        let mut b = h.decode(&raw[2]).expect("decodes");
+        b.header.block_number = dugite_primitives::time::BlockNo(wrong);
+        assert_eq!(
+            refused(h.node.validate_peer_header_full(&b).await),
+            (2, wrong)
+        );
+    }
+    // The honest block is still accepted.
+    h.deliver(&raw[2]).await;
+    assert_eq!(h.node.ledger_state.read().await.tip.block_number.0, 2);
+}
+
+/// Fork replay and the startup replay can leave the ledger tip elsewhere than a
+/// block's parent (a rollback that did not land on the intersection, a skipped
+/// block). A block that does not extend the ledger tip is not judged against it:
+/// judging it would blame (and blacklist) an honest block.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_block_that_does_not_extend_the_ledger_tip_is_not_judged_against_it() {
+    let mut h = Harness::new_with(PV, 40, dugite_storage::StorageConfig::default()).await;
+    let a = h.bootstrap(Era::Conway, PV).await;
+    let _x = extend(&mut h, a.0 + 1, 2, a.1).await;
+    // An honest branch off a: a sibling of x, its child and its grandchild. None
+    // extends the ledger tip x, and the grandchild's number (position 4) is wrong
+    // for x's successor (position 3) though right for its own parent.
+    let (slot, sibling) = h
+        .honest_leader_block(Era::Conway, PV, a.0 + 1, a.0 + 200, 2, a.1)
+        .await;
+    let sibling = h.decode(&sibling).expect("decodes");
+    let (_, grandchild) = h
+        .honest_leader_block(Era::Conway, PV, slot + 1, slot + 200, 3, *sibling.hash())
+        .await;
+    let grandchild = h.decode(&grandchild).expect("decodes");
+    let (_, great) = h
+        .honest_leader_block(Era::Conway, PV, slot + 1, slot + 300, 4, *grandchild.hash())
+        .await;
+    let great = h.decode(&great).expect("decodes");
+    for b in [&sibling, &grandchild, &great] {
+        h.node
+            .validate_peer_header_full(b)
+            .await
+            .unwrap_or_else(|e| panic!("a block off the tip must not be judged: {e}"));
+    }
+}

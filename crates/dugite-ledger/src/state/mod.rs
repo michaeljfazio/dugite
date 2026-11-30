@@ -2455,31 +2455,44 @@ impl LedgerState {
     /// chain; `prev_hash` alone does not stop it, because the lie is in a field
     /// the hash covers but the hash chain does not constrain.
     ///
-    /// The predecessor is the ledger tip, so this holds only for a block that
-    /// extends it: the caller runs it where that is true. It is NOT part of
-    /// `apply_block`: the node calls it on every path that validates a block
-    /// before applying it (the peer-header validation on the live path and on
-    /// fork replay, and the startup replay of the VolatileDB's blocks), and
-    /// `ApplyOnly` replays of the ImmutableDB do not check it, as Haskell's
-    /// `revalidateHeader` only asserts the envelope on reapplication.
+    /// The predecessor is the ledger tip, so the check applies only to a block
+    /// that extends it: a block whose `prev_hash` is not the tip's hash (and
+    /// the ledger is not at `Origin`) is not judged here and returns `Ok`.
+    /// Replay can leave the ledger tip somewhere other than the block's parent
+    /// (a rollback that did not land on the intersection, a skipped block), and
+    /// judging against the wrong predecessor would blame an honest block.
     ///
-    /// One case is not checked: a BYRON block on an `Origin` ledger. dugite's
-    /// Byron pipeline never hands the ledger the genesis EBB (EBBs are bridged
-    /// by hash, `advance_past_ebb`), so the first Byron block it applies is the
-    /// first MAIN block, number 1, where Haskell's chain has the EBB at 0. Every
-    /// later Byron block, and every non-Byron block at `Origin`, is checked
-    /// exactly.
+    /// `tip_is_byron_ebb` says whether the ledger tip block is a Byron EBB.
+    /// The ledger does not record it (adding it would change the snapshot
+    /// layout), so the node looks the tip block up, and only when `block` is
+    /// itself an EBB, the one case the answer matters (an EBB after an EBB is
+    /// `succ`, not a repeat).
+    ///
+    /// On the live path EBBs are applied as blocks, so the tip after an EBB is
+    /// the EBB itself and carries the EBB's own number, which is its
+    /// predecessor's: the main block after it is `tip + 1`. The genesis EBB is
+    /// the first block at `Origin` and is number 0, the first main block 1.
+    ///
+    /// It is NOT part of `apply_block`: the node calls it on every path that
+    /// validates a block before applying it (the peer-header validation on the
+    /// live path and on fork replay, and the startup replay of the
+    /// VolatileDB's blocks), and `ApplyOnly` replays of the ImmutableDB do not
+    /// check it, as Haskell's `revalidateHeader` only asserts the envelope on
+    /// reapplication.
     pub fn check_block_no(
         &self,
         block: &dugite_primitives::block::Block,
+        tip_is_byron_ebb: bool,
     ) -> Result<(), LedgerError> {
         use dugite_primitives::block::expected_next_block_no;
-        let tip = (self.tip.point != Point::Origin).then_some(self.tip.block_number);
-        if tip.is_none() && block.era == Era::Byron {
-            return Ok(());
-        }
+        let tip = match self.tip.point.hash() {
+            None => None,
+            Some(tip_hash) if block.prev_hash() == tip_hash => Some(self.tip.block_number),
+            // Does not extend the tip: not this check's block to judge.
+            Some(_) => return Ok(()),
+        };
         let actual = block.block_number();
-        match expected_next_block_no(tip, block.is_byron_ebb()) {
+        match expected_next_block_no(tip, tip_is_byron_ebb, block.is_byron_ebb()) {
             Some(expected) if expected == actual => Ok(()),
             expected => Err(LedgerError::UnexpectedBlockNo {
                 expected: expected.map_or(u64::MAX, |e| e.0),

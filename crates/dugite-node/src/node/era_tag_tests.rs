@@ -349,7 +349,10 @@ impl Harness {
                 .await;
             let block = self.decode(&cbor).expect("honest block decodes");
             assert_eq!(block.era, era);
-            match self.node.validate_peer_header_checked(&block, false).await {
+            self.node.skip_block_no_check_for_test = true;
+            let checked = self.node.validate_peer_header_full(&block).await;
+            self.node.skip_block_no_check_for_test = false;
+            match checked {
                 Ok(()) => return (slot, cbor),
                 Err(e) => last_err = e.to_string(),
             }
