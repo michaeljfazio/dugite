@@ -92,7 +92,10 @@ fn every_era_decodes_and_re_encodes_every_int_threshold() {
 /// major types 0 and 1 with a 64-bit argument, and a bignum.
 #[test]
 fn every_era_refuses_a_threshold_outside_int64() {
-    let beyond: [(&str, &[u8]); 4] = [
+    let beyond: [(&str, &[u8]); 6] = [
+        // tag 2 / tag 3 bignums: `decodeInt` takes major types 0 and 1 only.
+        ("tag 2 bignum 1", &[0xc2, 0x41, 0x01]),
+        ("tag 3 bignum 0", &[0xc3, 0x41, 0x00]),
         ("2^63", &[0x1b, 0x80, 0, 0, 0, 0, 0, 0, 0]),
         (
             "2^64 - 1",

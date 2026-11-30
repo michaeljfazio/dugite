@@ -26,7 +26,7 @@ use dugite_primitives::network::NetworkId;
 use dugite_primitives::protocol_params::ProtocolParameters;
 use dugite_primitives::time::{BlockNo, SlotNo};
 use dugite_primitives::transaction::{
-    NativeScript, OutputDatum, Transaction, TransactionInput, TransactionOutput,
+    NativeScript, OutputDatum, ScriptRef, Transaction, TransactionInput, TransactionOutput,
 };
 use dugite_primitives::value::Value;
 use dugite_serialization::{
@@ -122,11 +122,13 @@ fn tx_cbor(
     in_value: u64,
     witness_script: Option<&[u8]>,
     ref_script: Option<&[u8]>,
+    reference_input: Option<&[u8; 32]>,
 ) -> Vec<u8> {
     let mut buf = Vec::new();
     let mut enc = Encoder::new(&mut buf);
     enc.array(4).unwrap();
-    enc.map(4).unwrap();
+    enc.map(if reference_input.is_some() { 5 } else { 4 })
+        .unwrap();
     enc.u8(0).unwrap();
     enc.array(1).unwrap();
     tx_in_cbor(&mut enc, input);
@@ -137,6 +139,11 @@ fn tx_cbor(
     enc.u64(FEE).unwrap();
     enc.u8(3).unwrap();
     enc.u64(TTL).unwrap();
+    if let Some(r) = reference_input {
+        enc.u8(18).unwrap();
+        enc.array(1).unwrap();
+        tx_in_cbor(&mut enc, r);
+    }
     match witness_script {
         Some(s) => {
             enc.map(1).unwrap();
@@ -213,12 +220,40 @@ fn n_of_k(threshold: i64, locks: &[u16]) -> Vec<u8> {
 const HOLDS: u16 = 2_000;
 const FAILS: u16 = 500;
 
-/// Spend a script-locked output with `script` as the witness through
-/// `apply_block(ValidateAll)`; returns whether the block applied and the input is spent.
-fn spends(script: &[u8]) -> bool {
-    let cbor = tx_cbor(&SCRIPT_INPUT_ID, INPUT_VALUE, Some(script), None);
+const REF_INPUT_ID: [u8; 32] = [0x55; 32];
+
+/// Spend a script-locked output with `script` through `apply_block(ValidateAll)`;
+/// returns whether the block applied. With `by_reference` the script is not in the
+/// witness set: it sits as a reference script on another UTxO, which went through
+/// bincode (the UTxO store's format) before the block saw it.
+fn spends_via(script: &[u8], by_reference: bool) -> bool {
+    let mut utxos = vec![(txin(SCRIPT_INPUT_ID), native_locked_out(script))];
+    let cbor = if by_reference {
+        let decoded = decode_native_script_cbor_for_era(script, Era::Conway).expect("decodes");
+        let holder = TransactionOutput {
+            script_ref: Some(ScriptRef::NativeScript {
+                script: decoded,
+                raw_cbor: Some(script.to_vec()),
+            }),
+            ..native_locked_out(&[0x82, 0x01, 0x80])
+        };
+        let stored: TransactionOutput =
+            bincode::deserialize(&bincode::serialize(&holder).expect("serialize"))
+                .expect("deserialize");
+        assert!(stored.script_ref == holder.script_ref);
+        utxos.push((txin(REF_INPUT_ID), stored));
+        tx_cbor(
+            &SCRIPT_INPUT_ID,
+            INPUT_VALUE,
+            None,
+            None,
+            Some(&REF_INPUT_ID),
+        )
+    } else {
+        tx_cbor(&SCRIPT_INPUT_ID, INPUT_VALUE, Some(script), None, None)
+    };
     let tx = decode_transaction(CONWAY_ERA_ID, &cbor).expect("the transaction decodes");
-    let (mut ledger, _) = ledger_at(10, vec![(txin(SCRIPT_INPUT_ID), native_locked_out(script))]);
+    let (mut ledger, _) = ledger_at(10, utxos);
     let applied = ledger
         .apply_block(
             &block_of(tx, Era::Conway, 10),
@@ -231,6 +266,10 @@ fn spends(script: &[u8]) -> bool {
         "an applied block spends the input, a refused one leaves it"
     );
     applied
+}
+
+fn spends(script: &[u8]) -> bool {
+    spends_via(script, false)
 }
 
 /// `isValidMOf n xs` through the production apply path, one case per threshold class.
@@ -255,6 +294,11 @@ fn apply_block_evaluates_a_threshold_as_a_signed_int() {
     for (label, threshold, locks, want) in cases {
         let script = n_of_k(*threshold, locks);
         assert_eq!(spends(&script), *want, "{label}");
+        assert_eq!(
+            spends_via(&script, true),
+            *want,
+            "{label}, as a reference script"
+        );
     }
 }
 

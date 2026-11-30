@@ -132,6 +132,30 @@ mod tests {
         }
     }
 
+    /// The proto threshold is `uint32`; the signed `i64` threshold is clamped into
+    /// `[0, u32::MAX]`, which keeps the verdict (<= 0 holds for everyone, above the
+    /// child count for no one).
+    #[test]
+    fn n_of_k_threshold_is_clamped_into_the_proto_range() {
+        let k_of = |n: i64| {
+            let ns = NativeScript::ScriptNOfK(
+                n,
+                vec![NativeScript::ScriptPubkey(Hash32::from_bytes([1u8; 32]))],
+            );
+            match native_script_to_proto(&ns).native_script.unwrap() {
+                pb::native_script::NativeScript::ScriptNOfK(p) => p.k,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(k_of(i64::MIN), 0);
+        assert_eq!(k_of(-1), 0);
+        assert_eq!(k_of(0), 0);
+        assert_eq!(k_of(1), 1);
+        assert_eq!(k_of(i64::from(u32::MAX)), u32::MAX);
+        assert_eq!(k_of(1 << 32), u32::MAX);
+        assert_eq!(k_of(i64::MAX), u32::MAX);
+    }
+
     /// A maxTxSize-deep script must not overflow the stack when projected: the
     /// projection is cut at the protobuf depth bound and the source script is intact.
     #[test]

@@ -599,8 +599,11 @@ impl LedgerState {
     // 41: #1163 — `NativeScript::ScriptNOfK`'s threshold widened from `u32` to
     //     `i64` (Haskell's `RequireMOf !Int`), so every `n of k` script in a
     //     native reference script in `utxo_set` is 4 bytes wider under
-    //     bincode's fixed-width integers. Not backfillable in place: a v40
-    //     snapshot's thresholds were clamped into `[0, u32::MAX]` when decoded.
+    //     bincode's fixed-width integers. A v40 snapshot's thresholds were
+    //     clamped into `[0, u32::MAX]` when decoded, but each native reference
+    //     script carries its original bytes since v40, so a migration that
+    //     re-decodes them was possible. It was not written: no tagged release
+    //     carries v40 (v2.8.0 is 38), so released nodes replay from chunks anyway.
     //     The LSM UTxO store's value layout changed with it; see
     //     `UTXO_STORE_SCHEMA_VERSION` in `utxo_store.rs`.
     pub(crate) const SNAPSHOT_VERSION: u8 = 41;
