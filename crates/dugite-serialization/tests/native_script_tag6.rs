@@ -79,7 +79,7 @@ fn ref_script_output(script: &[u8]) -> Vec<u8> {
 
 /// `(body, witness set, aux data or None)` for a transaction carrying `script` at `site`.
 fn parts(script: &[u8], site: Site) -> (Vec<u8>, Vec<u8>, Option<Vec<u8>>) {
-    let mut body = vec![0xa3, 0x00, 0x80, 0x01];
+    let mut body = vec![0xa4, 0x00, 0x80, 0x01];
     let mut wits = vec![0xa0];
     let mut aux = None;
     match site {
@@ -107,7 +107,7 @@ fn parts(script: &[u8], site: Site) -> (Vec<u8>, Vec<u8>, Option<Vec<u8>>) {
             aux = Some(a);
         }
     }
-    body.extend_from_slice(&[0x02, 0x00]);
+    body.extend_from_slice(&[0x02, 0x00, 0x03, 0x00]); // fee, then the Shelley-required ttl (#1219)
     (body, wits, aux)
 }
 
@@ -346,8 +346,9 @@ fn collateral_return_reference_script_follows_the_era() {
 /// A Dijkstra tx whose sub-transaction carries `script` at `site`.
 fn tx_with_sub_transaction(script: &[u8], site: Site) -> Vec<u8> {
     let (mut sub_body, wits, aux) = parts(script, site);
-    // The shared body has a fee (key 2); a sub-transaction body has none. Drop `02 00`.
-    sub_body.truncate(sub_body.len() - 2);
+    // The shared body has a fee (key 2) and a ttl (key 3); a sub-transaction body has
+    // neither. Drop `02 00 03 00`.
+    sub_body.truncate(sub_body.len() - 4);
     sub_body[0] = 0xa2;
     let mut sub = vec![0x83];
     sub.extend(sub_body);

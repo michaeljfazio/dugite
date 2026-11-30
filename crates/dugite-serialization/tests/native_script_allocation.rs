@@ -66,7 +66,7 @@ fn tx(era_id: u16, script: &[u8]) -> Vec<u8> {
     // Shelley .. Conway standalone txs are `[body, witness_set, is_valid, aux]`.
     let _ = era_id;
     let mut v = vec![0x84];
-    v.extend_from_slice(&[0xa3, 0x00, 0x80, 0x01, 0x80, 0x02, 0x00]);
+    v.extend_from_slice(&[0xa4, 0x00, 0x80, 0x01, 0x80, 0x02, 0x00, 0x03, 0x00]);
     v.extend_from_slice(&[0xa1, 0x01, 0x81]);
     v.extend_from_slice(script);
     v.push(0xf5);
