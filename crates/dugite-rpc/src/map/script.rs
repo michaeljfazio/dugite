@@ -60,7 +60,10 @@ fn native_script_to_proto_at(s: &NativeScript, depth: usize) -> pb::NativeScript
                 .collect(),
         }),
         NativeScript::ScriptNOfK(n, items) => Inner::ScriptNOfK(pb::ScriptNOfK {
-            k: *n,
+            // The proto field is `uint32`. A threshold at or below 0 is satisfied by
+            // every set of signers and one above the child count by none, so
+            // clamping into `[0, u32::MAX]` keeps the verdict.
+            k: (*n).clamp(0, i64::from(u32::MAX)) as u32,
             scripts: items
                 .iter()
                 .map(|i| native_script_to_proto_at(i, next))

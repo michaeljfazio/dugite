@@ -105,7 +105,7 @@ pub fn evaluate_native_script_with_guards(
     enum Combinator {
         All,
         Any,
-        NOfK(usize),
+        NOfK(i64),
     }
 
     // Open `node`: a leaf yields its verdict, a container a frame.
@@ -129,7 +129,7 @@ pub fn evaluate_native_script_with_guards(
                 satisfied: 0,
             }),
             NativeScript::ScriptNOfK(n, scripts) => Err(Frame {
-                kind: Combinator::NOfK(*n as usize),
+                kind: Combinator::NOfK(*n),
                 children: scripts.iter(),
                 satisfied: 0,
             }),
@@ -205,7 +205,10 @@ pub fn evaluate_native_script_with_guards(
                 let done = match top.kind {
                     Combinator::All => true,
                     Combinator::Any => false,
-                    Combinator::NOfK(n) => top.satisfied >= n,
+                    // `isValidMOf n xs`: `n <= 0` holds at once, otherwise `n` children
+                    // must hold. `satisfied` is at most the child count, far below
+                    // `i64::MAX`, so the widening cast is exact.
+                    Combinator::NOfK(n) => top.satisfied as i64 >= n,
                 };
                 stack.pop();
                 verdict = Some(done);
@@ -1780,6 +1783,47 @@ mod tests {
         ));
     }
 
+    /// #1163: `RequireMOf m xs` is `isValidMOf m xs` with `m :: Int`
+    /// (cardano-ledger 95b369053fd3, `Allegra/Scripts.hs:509-520`,
+    /// `Shelley/Scripts.hs:314-323`): `m <= 0` holds for every signer set, even over no
+    /// children, and `m` above the child count holds for none.
+    #[test]
+    fn test_native_script_threshold_is_a_signed_int() {
+        let kh_a = key_hash(0x01);
+        let kh_b = key_hash(0x02);
+        let children = || {
+            vec![
+                NativeScript::ScriptPubkey(kh_a),
+                NativeScript::ScriptPubkey(kh_b),
+            ]
+        };
+        let none = HashSet::new();
+        let one: HashSet<Hash32> = [kh_a].into_iter().collect();
+        let both: HashSet<Hash32> = [kh_a, kh_b].into_iter().collect();
+        let eval = |n: i64, kids: Vec<NativeScript>, signers: &HashSet<Hash32>| {
+            evaluate_native_script(&NativeScript::ScriptNOfK(n, kids), signers, None, None)
+        };
+
+        // n <= 0: always true, with no signers and over an empty child list.
+        for n in [0, -1, -2, i64::from(i32::MIN), i64::MIN] {
+            assert!(eval(n, children(), &none), "n = {n}, no signers");
+            assert!(eval(n, vec![], &none), "n = {n}, no children");
+        }
+        // n above the child count: false, even when every child holds.
+        for n in [3, 4, i64::from(u32::MAX), 1 << 32, (1 << 32) + 1, i64::MAX] {
+            assert!(!eval(n, children(), &both), "n = {n}, all children hold");
+        }
+        // `2^32 + 1` truncated to `u32` is `1`, which one signer satisfied.
+        assert!(eval(1, children(), &one));
+        assert!(!eval((1 << 32) + 1, children(), &one));
+        // In range: the count of satisfied children against `n`.
+        assert!(!eval(2, children(), &one));
+        assert!(eval(2, children(), &both));
+        assert!(eval(1, children(), &one));
+        assert!(!eval(1, children(), &none));
+        assert!(!eval(1, vec![], &none));
+    }
+
     /// Issue #787: timelocks are evaluated against the TRANSACTION'S OWN
     /// `ValidityInterval` bounds (`invalid_before` / `invalid_hereafter`),
     /// never an application/current slot. `SNothing` (an unset bound)
@@ -2800,7 +2844,7 @@ mod tests {
             NativeScript::ScriptAll(scripts) => scripts.iter().all(go),
             NativeScript::ScriptAny(scripts) => scripts.iter().any(go),
             NativeScript::ScriptNOfK(n, scripts) => {
-                scripts.iter().filter(|s| go(s)).count() >= *n as usize
+                scripts.iter().filter(|s| go(s)).count() as i64 >= *n
             }
             NativeScript::InvalidBefore(l) => before.is_some_and(|s| *l <= s),
             NativeScript::InvalidHereafter(l) => hereafter.is_some_and(|e| e <= *l),
@@ -2832,7 +2876,8 @@ mod tests {
                 NativeScript::ScriptAny((0..n).map(|_| random_script(rng, depth - 1)).collect())
             }
             2 => {
-                let threshold = next(rng, 5) as u32;
+                // -1 and below, in range, and above the child count: every class of `Int`.
+                let threshold = next(rng, 7) as i64 - 2;
                 let n = next(rng, 5);
                 NativeScript::ScriptNOfK(
                     threshold,

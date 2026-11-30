@@ -91,7 +91,7 @@ impl Dialect {
 #[derive(Clone, Copy)]
 pub(crate) struct Kind {
     disc: u64,
-    threshold: u32,
+    threshold: i64,
 }
 
 fn read_keyhash(r: &mut Reader<'_>) -> Result<NativeScript, SerializationError> {

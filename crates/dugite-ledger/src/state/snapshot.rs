@@ -595,7 +595,15 @@ impl LedgerState {
     //     version byte is the only thing that can reject them. The LSM UTxO
     //     store's value layout changed with it; see `UTXO_STORE_SCHEMA_VERSION`
     //     in `utxo_store.rs`.
-    pub(crate) const SNAPSHOT_VERSION: u8 = 40;
+    //
+    // 41: #1163 — `NativeScript::ScriptNOfK`'s threshold widened from `u32` to
+    //     `i64` (Haskell's `RequireMOf !Int`), so every `n of k` script in a
+    //     native reference script in `utxo_set` is 4 bytes wider under
+    //     bincode's fixed-width integers. Not backfillable in place: a v40
+    //     snapshot's thresholds were clamped into `[0, u32::MAX]` when decoded.
+    //     The LSM UTxO store's value layout changed with it; see
+    //     `UTXO_STORE_SCHEMA_VERSION` in `utxo_store.rs`.
+    pub(crate) const SNAPSHOT_VERSION: u8 = 41;
 
     /// The current on-disk snapshot layout version.
     ///

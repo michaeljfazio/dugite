@@ -180,7 +180,11 @@ fn snapshot_format_hash_stability() {
     // (one entry, with such a script): with `utxo_set` empty,
     // `TransactionOutput`'s layout was outside this hash, so the field could
     // be dropped or added without the hash moving.
-    const EXPECTED_HASH: &str = "61db156aa4c3600ba1912f90998c60254c723cd9b65d67ac87f3a87257b218bb";
+    //
+    // #1163 — SNAPSHOT_VERSION 40 -> 41. `NativeScript::ScriptNOfK`'s threshold is an
+    // `i64`, not a `u32`. The fixture's reference script gained an `n of k` node with a
+    // negative threshold, so the width of that integer is inside this hash.
+    const EXPECTED_HASH: &str = "8ba285c5b01654e7f8cfdacf7e370423cf316b65f897efcc5c69acd75350c71b";
 
     if EXPECTED_HASH == "COMPUTE_ON_FIRST_RUN" {
         panic!(
@@ -231,7 +235,7 @@ fn snapshot_format_hash_stability() {
 /// code, so pinning a version number to it would have been pinning noise.
 #[test]
 fn snapshot_hash_is_pinned_to_the_current_snapshot_version() {
-    const EXPECTED_SNAPSHOT_VERSION: u8 = 40;
+    const EXPECTED_SNAPSHOT_VERSION: u8 = 41;
 
     assert_eq!(
         dugite_ledger::LedgerState::snapshot_version(),

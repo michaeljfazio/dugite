@@ -382,24 +382,20 @@ impl<'b> Reader<'b> {
 
     /// Read the `m` of a native script `RequireMOf m [..]`.
     ///
-    /// Haskell stores it as a signed machine `Int` (`RequireMOf !Int`) and decodes it with
-    /// `decCBOR @Int` (`decodeInt`), so any value in `[-2^63, 2^63 - 1]` is a valid script
-    /// that is part of the chain (a negative `m` is satisfied by every set of signers, an
-    /// `m` above the number of sub-scripts by none). Values outside the `Int` range fail
-    /// the decode, as upstream.
-    ///
-    /// dugite stores the threshold as `u32`. The evaluation rule is `m <= #satisfied`
-    /// with `#satisfied <= #sub-scripts`, so clamping `m` into `[0, u32::MAX]` preserves
-    /// the verdict for every possible signer set. The script HASH never depends on the
-    /// clamped value: it is computed over the original bytes.
-    pub fn read_native_script_threshold(&mut self) -> Result<u32, SerializationError> {
+    /// Haskell stores it as a signed machine `Int` (`RequireMOf !Int`,
+    /// `Allegra/Scripts.hs:194`, `Shelley/Scripts.hs:104`) and decodes it with
+    /// `decCBOR @Int` (`decodeInt`), so exactly the values in `[-2^63, 2^63 - 1]` are
+    /// accepted and anything outside fails the decode. The value is returned
+    /// unmodified: a negative `m` is satisfied by every set of signers and an `m` above
+    /// the number of sub-scripts by none (`isValidMOf`), and the script HASH is taken
+    /// over the original bytes, never over this value.
+    pub fn read_native_script_threshold(&mut self) -> Result<i64, SerializationError> {
         let v = self.read_int()?;
-        if v < i128::from(i64::MIN) || v > i128::from(i64::MAX) {
-            return Err(SerializationError::CborDecode(format!(
+        i64::try_from(v).map_err(|_| {
+            SerializationError::CborDecode(format!(
                 "native_script RequireMOf: {v} does not fit a machine Int"
-            )));
-        }
-        Ok(v.clamp(0, i128::from(u32::MAX)) as u32)
+            ))
+        })
     }
 
     /// Close a sum record read with [`read_array_header`](Self::read_array_header)

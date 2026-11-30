@@ -136,8 +136,12 @@ pub enum NativeScript {
     ScriptPubkey(Hash32),
     ScriptAll(#[serde(with = "crate::nested::grow_serde")] Vec<NativeScript>),
     ScriptAny(#[serde(with = "crate::nested::grow_serde")] Vec<NativeScript>),
+    /// `RequireMOf m [..]`. The threshold is a signed 64-bit `Int` in the
+    /// reference (`TimelockMOf !Int`, cardano-ledger 95b369053fd3
+    /// `Allegra/Scripts.hs:194-195`, decoded with `decodeInt`): negative values and
+    /// values above the child count are valid scripts, so it is never clamped.
     ScriptNOfK(
-        u32,
+        i64,
         #[serde(with = "crate::nested::grow_serde")] Vec<NativeScript>,
     ),
     InvalidBefore(SlotNo),

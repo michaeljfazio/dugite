@@ -880,9 +880,8 @@ pub(crate) fn parse_json_native_script(
         }
         "atLeast" | "ScriptNOfK" => {
             let required = json["required"]
-                .as_u64()
-                .ok_or_else(|| anyhow::anyhow!("atLeast script missing 'required'"))?
-                as u32;
+                .as_i64()
+                .ok_or_else(|| anyhow::anyhow!("atLeast script missing 'required'"))?;
             let scripts = parse_json_script_list(json)?;
             Ok(NativeScript::ScriptNOfK(required, scripts))
         }
