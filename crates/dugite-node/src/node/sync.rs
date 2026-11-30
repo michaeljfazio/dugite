@@ -293,18 +293,6 @@ impl Node {
     /// rollback decision (Haskell parity with `ChainSync.Client::rollBackward`).
     /// See the 2026-04-21 fix for the original cascade bug this guards against.
     pub async fn handle_ledger_rollback(&self, rollback_point: &Point) -> bool {
-        // Called ONLY from a real ledger-level chain switch (TriggeredFork) or a
-        // failed-fork revert (abandon_failed_fork) — never from a peer's ChainSync
-        // `MsgRollBackward`. So every call here IS a real reorg event; count every
-        // one for observability, even no-ops (#1098: this metric was previously
-        // conflated with per-peer ChainSync protocol chatter under the name
-        // `dugite_rollback_count_total` — that name now counts ONLY the
-        // ChainSync messages, at the `MsgRollBackward` handling site). The
-        // startup catch-up calls `handle_rollback_inner` directly: it is not a
-        // reorg.
-        self.metrics
-            .ledger_reorg_total
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.handle_rollback_inner(rollback_point).await
     }
 
@@ -470,8 +458,21 @@ impl Node {
         self.publish_ledger_can_reach_origin().await;
     }
 
-    pub(super) async fn handle_rollback_inner(&self, rollback_point: &Point) -> bool {
+    async fn handle_rollback_inner(&self, rollback_point: &Point) -> bool {
         let rollback_slot = rollback_point.slot().map(|s| s.0).unwrap_or(0);
+
+        // This function is reached ONLY via `handle_ledger_rollback`, which
+        // is called ONLY from a real ledger-level chain switch (TriggeredFork)
+        // or a failed-fork revert (abandon_failed_fork) — never from a peer's
+        // ChainSync `MsgRollBackward` (see `handle_ledger_rollback`'s doc
+        // comment). So every call here IS a real reorg event; count every one
+        // for observability, even no-ops (#1098: this metric was previously
+        // conflated with per-peer ChainSync protocol chatter under the name
+        // `dugite_rollback_count_total` — that name now counts ONLY the
+        // ChainSync messages, at the `MsgRollBackward` handling site).
+        self.metrics
+            .ledger_reorg_total
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
         // Guard: reject rollback targets older than our ImmutableDB tip.
         //

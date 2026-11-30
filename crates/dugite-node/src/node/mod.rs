@@ -3237,40 +3237,59 @@ impl Node {
         cs.set_ledger_can_reach_origin(can);
     }
 
-    /// After the startup replay, bring a ledger that is behind the ChainDB
-    /// tip up to it, then publish the ledger tip on the forecast watch.
+    /// After the startup replay, make the selected chain end at the ledger tip,
+    /// then publish the ledger tip on the forecast watch.
     ///
     /// The forecast horizon of ChainSync intake is `ledger tip + 3k/f`
     /// (`forecast_park_or_disconnect`). It used to be re-seeded from the ChainDB
     /// tip here (#742, #762) so a ledger left behind by a partial replay did not
     /// park every peer. That let the horizon walk forward over a ledger that
     /// never moved: each restart over a ChainDB ahead of the ledger moved the
-    /// anchor to where the previous run had fetched to. Haskell has no such
-    /// state: its ledger is the selected chain's, so the horizon is anchored on
-    /// it. Here the gap is closed instead, by replaying the stored blocks onto
-    /// the ledger (the gap-bridge), and the watch then follows the ledger only.
-    /// A ledger that cannot be brought up stays where it is, and so does the
-    /// horizon.
-    pub(crate) async fn catch_ledger_up_to_chain_db(&self) {
-        let chaindb_tip = self.chain_db.read().await.get_tip().point;
-        let ledger_slot = self
-            .ledger_state
-            .read()
-            .await
-            .tip
-            .point
-            .slot()
-            .map(|s| s.0)
-            .unwrap_or(0);
-        let chaindb_slot = chaindb_tip.slot().map(|s| s.0).unwrap_or(0);
-        if chaindb_slot > ledger_slot {
-            warn!(
-                ledger_slot,
-                chaindb_slot,
-                "Ledger tip is behind the ChainDB tip after replay: replaying the stored \
-                 blocks onto the ledger"
-            );
-            self.handle_rollback_inner(&chaindb_tip).await;
+    /// anchor to where the previous run had fetched to.
+    ///
+    /// The replay validates the VolatileDB in full (`replay_from_lsm`), so a
+    /// selected chain beyond the ledger tip is what the replay stopped short of,
+    /// or rejected. Haskell adopts a VolatileDB block only after its initial chain
+    /// selection validated it (`ChainSel.initialChainSelection`, ouroboros-
+    /// consensus 5.4.0.1: `ApplyVal` plus header validation). Advancing the ledger
+    /// over those blocks here would adopt them on weaker checks (the gap-bridge
+    /// runs no header validation: no VRF, KES, opcert or leader check), and the
+    /// opcert counters reseed below would miss them. So they are NOT adopted: the
+    /// selection is truncated to the ledger tip and the stored copies are removed
+    /// durably, and the normal validated path fetches and applies them again.
+    /// Blocks at or below the ImmutableDB tip are never touched.
+    pub(crate) async fn truncate_chain_db_to_ledger_tip(&self) {
+        let ledger_point = self.ledger_state.read().await.tip.point.clone();
+        let ledger_slot = ledger_point.slot().map(|s| s.0).unwrap_or(0);
+        let (chain_slot, imm_slot) = {
+            let db = self.chain_db.read().await;
+            (
+                db.get_tip().point.slot().map(|s| s.0).unwrap_or(0),
+                db.get_immutable_tip_point()
+                    .and_then(|p| p.slot())
+                    .map(|s| s.0)
+                    .unwrap_or(0),
+            )
+        };
+        if chain_slot > ledger_slot && ledger_slot >= imm_slot {
+            let mut db = self.chain_db.write().await;
+            match db.rollback_to_point(&ledger_point) {
+                Ok(removed) => {
+                    warn!(
+                        ledger_slot,
+                        chain_slot,
+                        blocks = removed.len(),
+                        "The ChainDB selected chain is ahead of the ledger after replay: \
+                         truncating it to the ledger tip and dropping the stored copies, \
+                         which are fetched and validated again"
+                    );
+                    db.remove_volatile_blocks_durable(&removed);
+                }
+                Err(e) => error!(
+                    error = %e,
+                    "Could not truncate the ChainDB selected chain to the ledger tip"
+                ),
+            }
         }
         self.publish_view_now().await;
     }
@@ -3583,6 +3602,11 @@ impl Node {
             }
         }
 
+        // The horizon must never run ahead of the ledger: blocks the replay did not
+        // apply are dropped from the selection, not used as the anchor. Before the
+        // opcert reseed below, so the counters describe the chain that is kept.
+        self.truncate_chain_db_to_ledger_tip().await;
+
         // Reseed the consensus validator's opcert counters from the post-replay
         // ledger state.
         //
@@ -3643,10 +3667,6 @@ impl Node {
             // the chain-apply loop, not just the live-block path).
             self.publish_ledger_view(&ls);
         }
-
-        // The horizon must never run ahead of the ledger: a ChainDB that is
-        // ahead of the ledger is caught up (below), not used as the anchor.
-        self.catch_ledger_up_to_chain_db().await;
 
         // Enable strict verification (full crypto checks for new blocks).
         // After replay, we're at the chain tip from storage — enable strict
