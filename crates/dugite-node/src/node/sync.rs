@@ -1188,7 +1188,9 @@ impl Node {
                     block.slot(),
                     block.header.body_size,
                     None, // header CBOR size not available during ChainSync header processing
-                    ls.epochs.protocol_params.max_block_body_size,
+                    // The limit of the ledger ticked to the block's slot, not the
+                    // pre-tick one (#1315).
+                    ls.block_capacity_after_tick(block.slot().0).0,
                     ls.epochs.protocol_params.max_block_header_size,
                 ) {
                     error!(

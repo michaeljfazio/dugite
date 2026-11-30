@@ -2790,46 +2790,9 @@ impl LedgerState {
         winner.extra_entropy.unwrap_or(current)
     }
 
-    /// Forecast the active `maxBlockBodySize` for `target_epoch` while the
-    /// ledger is still in the current epoch.
-    ///
-    /// The Praos/TPraos envelope check (`maxBlockBodySize`) for the FIRST block
-    /// of epoch N+1 must use epoch N+1's value — the boundary PPUP that raises
-    /// it has *conceptually* already been enacted by the TICK that precedes
-    /// header/body validation in the Haskell reference (chainChecks runs over
-    /// the ticked ledger view). dugite validates the header before the epoch
-    /// transition mutates state, so without this forecast it would check the
-    /// boundary block against the OLD epoch's limit and wrongly reject it.
-    /// Concretely: mainnet raised `maxBlockBodySize` 65536→73728 at the
-    /// 305→306 boundary; the first epoch-306 block (6573513) has a 71271-byte
-    /// body and is valid only under 73728. Mirrors
-    /// [`Self::forecast_d_for_epoch`] (proposals keyed by `target_epoch - 1`,
-    /// requiring a quorum of genesis delegates to have voted the
-    /// byte-identical value — see
-    /// [`crate::validation::ppup::voted_future_pparams`], issue #784),
-    /// without mutating state.
-    pub fn forecast_max_block_body_size_for_epoch(&self, target_epoch: u64) -> u64 {
-        let current = self.epochs.protocol_params.max_block_body_size;
-        if target_epoch != self.epoch.0.saturating_add(1) {
-            return current;
-        }
-        let lookup_epoch = EpochNo(target_epoch.saturating_sub(1));
-        let Some(proposals) = self.epochs.pending_pp_updates.get(&lookup_epoch) else {
-            return current;
-        };
-        let proposal_map = crate::validation::ppup::fold_pp_proposals(proposals);
-        let Some(winner) = crate::validation::ppup::voted_future_pparams(
-            &proposal_map,
-            self.update_quorum,
-            &self.epochs.protocol_params,
-        ) else {
-            return current;
-        };
-        winner.max_block_body_size.unwrap_or(current)
-    }
-
     /// The block capacity (`maxBlockBodySize`, `maxBlockExUnits`) of the ledger
-    /// TICKED to `slot`, for the forger's mempool selection (#1240).
+    /// TICKED to `slot`: the forger's mempool selection (#1240) AND the body-size
+    /// limit a peer block is checked against (#1315).
     ///
     /// Haskell selects the block's transactions against the TICKED ledger
     /// (`getTransactionsToForge` takes `tickedLedgerState`, and the comment on
@@ -2839,12 +2802,22 @@ impl LedgerState {
     /// epoch for the old limit and the node's own acceptance rejects it when
     /// the limit shrank.
     ///
+    /// The same limit is the one the envelope check of a PEER block uses: in
+    /// Haskell `envelopeChecks` reads `plvMaxBodySize lv`, the `ppMaxBBSizeL` of
+    /// the ticked/forecast ledger view (`SupportsProtocol.hs` 86-98 and
+    /// `futureForecast`, which ticks with `nextEpochPParams`). A limit raised or
+    /// shrunk at the boundary the block crosses is the NEW limit; judging the
+    /// first block of the epoch by the old one rejects a valid block (raise) or
+    /// accepts an oversize one (shrink).
+    ///
     /// Only the first boundary can be forecast from ledger state (see
-    /// [`Self::era_due_at_epoch`]); a slot in the ledger's own epoch, or two or
-    /// more epochs ahead, uses the current limits. Conway and later read
-    /// `nextEpochPParams` of the governance state ([`FuturePParams`]); earlier
-    /// eras read the PPUP quorum fold, as
-    /// [`Self::forecast_max_block_body_size_for_epoch`] does.
+    /// [`Self::era_due_at_epoch`]), and with no block between tip and the slot
+    /// nothing can change the forecast afterwards: a slot in the ledger's own
+    /// epoch uses the current limits, a slot in ANY later epoch uses the limits
+    /// the first boundary adopts (as `futureForecast` over a longer gap does).
+    /// Conway and later read `nextEpochPParams` of the governance state
+    /// ([`FuturePParams`], which covers governance-enacted parameter changes);
+    /// earlier eras read the PPUP quorum fold.
     pub fn block_capacity_after_tick(&self, slot: u64) -> (u64, u64, u64) {
         let current = &self.epochs.protocol_params;
         let cur = (
@@ -2853,7 +2826,7 @@ impl LedgerState {
             current.max_block_ex_units.steps,
         );
         let target_epoch = self.epoch_of_slot(slot);
-        if self.tip.point == Point::Origin || target_epoch != self.epoch.0.saturating_add(1) {
+        if target_epoch <= self.epoch.0 {
             return cur;
         }
         if self.era >= Era::Conway {
