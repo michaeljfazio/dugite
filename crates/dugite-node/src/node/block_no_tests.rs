@@ -209,9 +209,11 @@ fn preprod_byron_era() -> Vec<Vec<u8>> {
 
 /// A ledger at preprod genesis, seeded through the production
 /// `init_fresh_ledger` path as a from-genesis node start seeds it.
-fn preprod_genesis_ledger() -> dugite_ledger::LedgerState {
+fn genesis_ledger(network: &str, magic: u64) -> dugite_ledger::LedgerState {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../config/preprod/byron-genesis.json");
+        .join("../../config")
+        .join(network)
+        .join("byron-genesis.json");
     let (genesis, _hash) =
         crate::genesis::ByronGenesis::load_with_hash(&path).expect("byron genesis");
     let utxos: Vec<(Vec<u8>, u64)> = genesis
@@ -228,7 +230,7 @@ fn preprod_genesis_ledger() -> dugite_ledger::LedgerState {
         None,
         &utxos,
         Some(&genesis),
-        PREPROD_MAGIC,
+        magic,
         10 * k,
         genesis.slot_duration_ms(),
     )
@@ -237,7 +239,7 @@ fn preprod_genesis_ledger() -> dugite_ledger::LedgerState {
 async fn preprod_harness() -> Harness {
     let mut h = Harness::new_with(PV, 40, dugite_storage::StorageConfig::default()).await;
     h.node.byron_epoch_length = 21_600;
-    *h.node.ledger_state.write().await = preprod_genesis_ledger();
+    *h.node.ledger_state.write().await = genesis_ledger("preprod", PREPROD_MAGIC);
     h
 }
 
@@ -391,4 +393,162 @@ async fn a_block_that_does_not_extend_the_ledger_tip_is_not_judged_against_it() 
             .await
             .unwrap_or_else(|e| panic!("a block off the tip must not be judged: {e}"));
     }
+}
+
+// ── Mainnet epoch 0 / epoch 1 boundary: the first mid-chain EBB ─────────────────
+//
+// Provenance: `tests/fixtures/mainnet_byron_epoch_boundary/README.md`. A false reject
+// at this boundary would stop every mainnet from-genesis sync at slot 21600.
+
+const MAINNET_MAGIC: u64 = 764_824_073;
+
+fn mainnet_boundary() -> Vec<Vec<u8>> {
+    let d = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/mainnet_byron_epoch_boundary");
+    [
+        "1_last_main_block_of_epoch0.cbor",
+        "2_epoch1_ebb.cbor",
+        "3_first_main_block_of_epoch1.cbor",
+    ]
+    .iter()
+    .map(|n| std::fs::read(d.join(n)).unwrap_or_else(|e| panic!("{n}: {e}")))
+    .collect()
+}
+
+/// The node's header validation (`validate_peer_header_full`, the live and fork
+/// replay path) with the real mainnet ledger positioned at the tip each block
+/// extends: block 21586 (a main block), then the EBB (number 21586 again), then
+/// the first main block of epoch 1 (21587). The ledger is the genesis ledger
+/// seeded by `init_fresh_ledger` with only its tip moved, so the full apply of
+/// these blocks (which needs the real delegation and UTxO state of 21586
+/// blocks) is not exercised: this drives the node's check, not the apply.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_mainnet_ebb_passes_the_nodes_header_validation_at_its_tip() {
+    let mut h = Harness::new_with(PV, 40, dugite_storage::StorageConfig::default()).await;
+    h.node.byron_epoch_length = 21_600;
+    let raw = mainnet_boundary();
+    let blocks: Vec<_> = raw.iter().map(|b| h.decode(b).expect("decodes")).collect();
+    let tip_block_nos = [21_585u64, 21_586, 21_586];
+    let expected_nos = [21_586u64, 21_586, 21_587];
+    for i in 0..3 {
+        let mut ledger = genesis_ledger("mainnet", MAINNET_MAGIC);
+        // A genesis ledger carries a placeholder era until its first block; at
+        // block 21586 it has long been Byron.
+        ledger.era = Era::Byron;
+        // The tip each block extends: its parent's slot, hash and number.
+        let (parent_slot, parent_hash) = match i {
+            0 => (21_598, Hash32::from_bytes([0x11; 32])),
+            _ => (blocks[i - 1].slot().0, *blocks[i - 1].hash()),
+        };
+        ledger.tip = dugite_primitives::block::Tip {
+            point: Point::Specific(SlotNo(parent_slot), parent_hash),
+            block_number: dugite_primitives::time::BlockNo(tip_block_nos[i]),
+        };
+        let mut block = blocks[i].clone();
+        if i == 0 {
+            block.header.prev_hash = parent_hash; // the fixture's parent is not in it
+        }
+        assert_eq!(block.block_number().0, expected_nos[i]);
+        *h.node.ledger_state.write().await = ledger;
+        h.node
+            .validate_peer_header_full(&block)
+            .await
+            .unwrap_or_else(|e| panic!("honest mainnet block {i} refused: {e}"));
+
+        // The same block with a wrong number is refused, with Haskell's expectation.
+        for wrong in [
+            expected_nos[i] - 1,
+            expected_nos[i] + 1,
+            expected_nos[i] + 9,
+        ] {
+            let mut bad = block.clone();
+            bad.header.block_number = dugite_primitives::time::BlockNo(wrong);
+            match h.node.validate_peer_header_full(&bad).await {
+                Err(dugite_consensus::ConsensusError::UnexpectedBlockNo { expected, actual }) => {
+                    assert_eq!((expected, actual), (expected_nos[i], wrong), "block {i}");
+                }
+                other => panic!("block {i} wrong number {wrong}: {other:?}"),
+            }
+        }
+    }
+}
+
+// ── The intersection gap ─────────────────────────────────────────────────────────
+
+/// `seed_peer_headers` anchors the ChainSync client's view of a peer at OUR OWN
+/// stored block, read back from the ChainDB with its real number and EBB flag, so
+/// the first header after an intersection or a rollback is judged.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_chainsync_client_is_seeded_from_our_stored_block() {
+    use super::sync::{seed_peer_headers, HeaderFacts, PeerHeaderChain};
+    use dugite_network::codec::Point as CodecPoint;
+
+    let mut h = preprod_harness().await;
+    let raw = preprod_byron_era();
+    let mut stored = Vec::new();
+    for cbor in &raw[..5] {
+        stored.push(h.deliver(cbor).await);
+    }
+    let facts = |prev: &dugite_primitives::block::Block, no: u64| HeaderFacts {
+        hash: [0xCD; 32],
+        prev_hash: *prev.hash().as_bytes(),
+        block_no: no,
+        byron: true,
+        byron_ebb: false,
+    };
+    let point = |b: &dugite_primitives::block::Block| {
+        CodecPoint::Specific(b.slot().0, *b.hash().as_bytes())
+    };
+    let refused = |r: Result<(), dugite_consensus::ConsensusError>| match r {
+        Err(dugite_consensus::ConsensusError::UnexpectedBlockNo { expected, actual }) => {
+            (expected, actual)
+        }
+        other => panic!("expected UnexpectedBlockNo, got {other:?}"),
+    };
+
+    // Intersection at our block 3: the peer's first header must be 4. An inflated
+    // one disconnects the peer; without the seed it would have been unjudged.
+    for wrong in [3u64, 5, 99] {
+        let mut chain = PeerHeaderChain::new();
+        seed_peer_headers(&mut chain, &h.node.chain_db, &point(&stored[3]), 21_600).await;
+        assert_eq!(
+            refused(chain.roll_forward(&facts(&stored[3], wrong))),
+            (4, wrong)
+        );
+        chain
+            .roll_forward(&facts(&stored[3], 4))
+            .expect("the honest first header");
+    }
+    let mut unseeded = PeerHeaderChain::new();
+    unseeded
+        .roll_forward(&facts(&stored[3], 99))
+        .expect("control: without a seed the first header is unjudged");
+
+    // The stored genesis EBB seeds as an EBB (flag read from the stored block):
+    // a header repeating its number after it is a main block `succ`.
+    let mut chain = PeerHeaderChain::new();
+    seed_peer_headers(&mut chain, &h.node.chain_db, &point(&stored[0]), 21_600).await;
+    assert_eq!(refused(chain.roll_forward(&facts(&stored[0], 0))), (1, 0));
+
+    // A point we do not hold: nothing is seeded and the header is left unjudged.
+    let mut chain = PeerHeaderChain::new();
+    seed_peer_headers(
+        &mut chain,
+        &h.node.chain_db,
+        &CodecPoint::Specific(77, [0x77; 32]),
+        21_600,
+    )
+    .await;
+    let mut f = facts(&stored[3], 99);
+    f.prev_hash = [0x77; 32];
+    chain
+        .roll_forward(&f)
+        .expect("lookup failed: left unjudged");
+
+    // Origin: the first header must be 0.
+    let mut chain = PeerHeaderChain::new();
+    seed_peer_headers(&mut chain, &h.node.chain_db, &CodecPoint::Origin, 21_600).await;
+    let mut first = facts(&stored[0], 1);
+    first.prev_hash = [0u8; 32];
+    assert_eq!(refused(chain.roll_forward(&first)), (0, 1));
 }
