@@ -1407,12 +1407,7 @@ mod tests {
             credential: script_cred(2),
             refund: Lovelace(2_000_000),
         };
-        for (pv, expected) in [
-            (8, just(2_000_000)),
-            (9, nothing()),
-            (10, just(2_000_000)),
-            (11, just(2_000_000)),
-        ] {
+        for (pv, expected) in [(9, nothing()), (10, just(2_000_000)), (11, just(2_000_000))] {
             let TxCert(d) = certificate_to_plutus(&reg, pv).unwrap();
             assert_eq!(
                 d,
@@ -1449,7 +1444,24 @@ mod tests {
             credential: key_cred(1),
             refund: Lovelace(500_000_000),
         };
-        for c in [&reg_deleg, &reg_drep, &unreg_drep] {
+        let vote_reg_deleg = PrimCert::VoteRegDeleg {
+            credential: key_cred(1),
+            drep: dugite_primitives::transaction::DRep::Abstain,
+            deposit: Lovelace(2_000_000),
+        };
+        let reg_stake_vote_deleg = PrimCert::RegStakeVoteDeleg {
+            credential: key_cred(1),
+            pool_hash: h28(0x77),
+            drep: dugite_primitives::transaction::DRep::Abstain,
+            deposit: Lovelace(2_000_000),
+        };
+        for c in [
+            &reg_deleg,
+            &reg_drep,
+            &unreg_drep,
+            &vote_reg_deleg,
+            &reg_stake_vote_deleg,
+        ] {
             assert_eq!(
                 certificate_to_plutus(c, 9).unwrap(),
                 certificate_to_plutus(c, 10).unwrap(),

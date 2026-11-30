@@ -540,6 +540,76 @@ mod tests {
         );
     }
 
+    /// The deposit-bearing stake (de)registration certs (tags 7 and 8) must
+    /// follow the protocol version at BOTH V3 translation sites that
+    /// `populate_tx_info_v3` owns: `txInfoTxCerts` and the `Certifying` key of
+    /// `txInfoRedeemers`. (The third site, the script's own `ScriptInfo`, is
+    /// pinned by the on-chain fixtures.) Hardcoding either site to a fixed
+    /// version must turn this red.
+    #[test]
+    fn populate_tx_info_v3_deposit_certs_follow_protocol_version_at_both_sites() {
+        use crate::data::Data;
+        use crate::script_context::{ScriptPurpose, TxCert};
+        use dugite_primitives::credentials::Credential as PrimCred;
+        use dugite_primitives::hash::Hash;
+        use dugite_primitives::transaction::{
+            Certificate, ExUnits, PlutusData, Redeemer, RedeemerTag,
+        };
+        use dugite_primitives::value::Lovelace;
+
+        let (script_hash, script_bytes) = v3_script_hash(0xaa);
+        let cred = PrimCred::Script(Hash::<28>(script_hash));
+        let mut body = minimal_tx_body(vec![], vec![], 1);
+        body.certificates = vec![
+            Certificate::ConwayStakeRegistration {
+                credential: cred.clone(),
+                deposit: Lovelace(2_000_000),
+            },
+            Certificate::ConwayStakeDeregistration {
+                credential: cred,
+                refund: Lovelace(2_000_000),
+            },
+        ];
+        let mut ws = empty_witness_set();
+        ws.plutus_v3_scripts = vec![script_bytes];
+        ws.redeemers = (0..2)
+            .map(|index| Redeemer {
+                tag: RedeemerTag::Cert,
+                index,
+                data: PlutusData::Integer(BigInt::from(0)),
+                ex_units: ExUnits { mem: 1, steps: 1 },
+            })
+            .collect();
+        let tx = build_tx(body, ws);
+
+        let just = Data::Constr(BigInt::from(0), vec![Data::I(BigInt::from(2_000_000))]);
+        let nothing = Data::Constr(BigInt::from(1), vec![]);
+        // The Maybe field (index 1) of a `TxCertRegStaking` / `TxCertUnRegStaking`.
+        let maybe_of = |c: &TxCert| match &c.0 {
+            Data::Constr(_, f) => f[1].clone(),
+            other => panic!("cert must be Constr; got {other:?}"),
+        };
+        for (pv, expected) in [(9, &nothing), (10, &just)] {
+            let info = populate_tx_info_v3(&tx, &[], &slot_cfg(), pv).unwrap();
+            assert_eq!(info.certs.len(), 2);
+            for (i, c) in info.certs.iter().enumerate() {
+                assert_eq!(&maybe_of(c), expected, "txInfoTxCerts[{i}] at pv {pv}");
+            }
+            assert_eq!(info.redeemers.len(), 2);
+            for (i, (purpose, _)) in info.redeemers.iter().enumerate() {
+                let ScriptPurpose::Certifying(idx, c) = purpose else {
+                    panic!("redeemer {i} must be Certifying; got {purpose:?}");
+                };
+                assert_eq!(*idx, i as u64);
+                assert_eq!(
+                    &maybe_of(c),
+                    expected,
+                    "txInfoRedeemers Certifying key {i} at pv {pv}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn populate_tx_info_v3_translates_withdrawal_with_pubkey_credential() {
         use dugite_primitives::value::Lovelace;
