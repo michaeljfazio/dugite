@@ -577,6 +577,20 @@ fn import_inline_datum(inline_cbor: &[u8]) -> dugite_primitives::transaction::Ou
     }
 }
 
+/// The size in bytes of a block's header as it was received: the original
+/// header CBOR, the item the block's hash is taken over. This is what Haskell's
+/// envelope check counts for `ccMaxBHSize` (`originalBytesSize` of the
+/// `MemoBytes` header, in both TPraos and Praos), not a re-encoding. `None` for
+/// a Byron header (own rules) and for a block with no preserved bytes (built in
+/// memory, never received).
+pub(crate) fn block_header_wire_size(block: &dugite_primitives::block::Block) -> Option<u64> {
+    if block.header.header_protocol == dugite_primitives::block::HeaderProtocol::Byron {
+        return None;
+    }
+    let (start, end) = dugite_serialization::block_header_span(block.raw_cbor.as_deref()?)?;
+    Some((end - start) as u64)
+}
+
 /// Whether the failure of the node's OWN forged block is the fault of the
 /// transactions in it (#1240). Only then may the forger evict them from the
 /// mempool. A `WrongBlockEra` failure is the block's era TAG: no transaction
@@ -7184,12 +7198,17 @@ impl Node {
         // raised `maxBlockBodySize` 65536→73728 at the 305→306 boundary; the
         // first epoch-306 block has a 71271-byte body and is valid only under
         // 73728 — checking it against the stale 65536 wedged the sync.
+        //
+        // The header size is the ORIGINAL header bytes as received (Haskell
+        // `originalBytesSize hdr`, `MemoBytes`, never a re-encoding), against
+        // the ticked ledger's `maxBlockHeaderSize`, from the same forecast as
+        // the body size (#1331).
         if let Err(e) = self.consensus.validate_envelope(
             block.slot(),
             block.header.body_size,
-            None,
+            block_header_wire_size(block),
             ls.block_capacity_after_tick(block.slot().0).0,
-            ls.epochs.protocol_params.max_block_header_size,
+            ls.max_block_header_size_after_tick(block.slot().0),
         ) {
             return Err(dugite_consensus::ConsensusError::InvalidBlock(format!(
                 "envelope check: {e}"
@@ -7199,7 +7218,10 @@ impl Node {
         let current_slot_for_check = wall_clock_slot
             .or_else(|| ls.tip.point.slot())
             .unwrap_or(block.slot());
-        let pv_major = ls.epochs.protocol_params.protocol_version_major;
+        // `ObsoleteNode`'s protocol version is the header's own in TPraos eras
+        // and the ticked ledger view's in Praos eras; see
+        // `LedgerState::envelope_protocol_major` (#1331).
+        let pv_major = ls.envelope_protocol_major(&block.header);
         let tip_slot = ls.tip.point.slot();
 
         match self.consensus.validate_header_full(
@@ -11792,6 +11814,8 @@ mod body_size_tick_tests;
 mod era_tag_tests;
 #[cfg(test)]
 mod forge_era_tests;
+#[cfg(test)]
+mod header_envelope_tests;
 #[cfg(test)]
 mod rollback_window_tests;
 #[cfg(test)]
