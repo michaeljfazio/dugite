@@ -111,9 +111,18 @@ pub(super) fn try_build_node(
     dir: &std::path::Path,
     storage: dugite_storage::StorageConfig,
 ) -> anyhow::Result<Node> {
+    try_build_node_for_magic(dir, storage, 42)
+}
+
+/// As [`try_build_node`] for the network `magic`.
+pub(super) fn try_build_node_for_magic(
+    dir: &std::path::Path,
+    storage: dugite_storage::StorageConfig,
+    magic: u64,
+) -> anyhow::Result<Node> {
     let config = NodeConfig {
         shelley_genesis_file: Some("shelley-genesis.json".into()),
-        network_magic: Some(42),
+        network_magic: Some(magic),
         ..NodeConfig::default()
     };
     Node::new(NodeArgs {

@@ -2364,6 +2364,10 @@ impl Node {
         // Extract opcert counters and current era before moving ledger into
         // the lock, so we avoid blocking_read() inside the tokio runtime.
         let snapshot_era = ledger.era;
+        // A genesis ledger (tip `Origin`) has no era of its own: `LedgerState::new`
+        // stamps `Conway` as a placeholder. Only a ledger that has applied blocks
+        // (a snapshot, a Mithril import) says which era the chain is in.
+        let snapshot_has_tip = ledger.tip.point != dugite_primitives::block::Point::Origin;
         // `TestXHardForkAtEpoch` triggers are config: re-applied on every start,
         // never part of a snapshot.
         ledger.set_hard_fork_triggers(args.config.hard_fork_triggers());
@@ -2462,7 +2466,7 @@ impl Node {
         // This replaces the hardcoded era lookup tables with a proper state machine
         // that tracks era boundaries and provides slot↔time conversions.
         let era_history = {
-            use dugite_consensus::era_history::{EraHistory, EraParams};
+            use dugite_consensus::era_history::EraParams;
 
             let k = consensus.security_param;
             let active_slots_coeff = consensus.active_slot_coeff;
@@ -2501,33 +2505,13 @@ impl Node {
                 genesis_window: stability_window,
             };
 
-            let shelley_transition_epoch = epoch::shelley_transition_epoch_for_magic(network_magic);
-
-            let mut eh =
-                EraHistory::from_genesis(byron_params, shelley_params, shelley_transition_epoch);
-
-            // If we loaded a ledger snapshot, reconstruct past era transitions
-            // so the era history covers all eras up to the current ledger era.
-            // This uses the same hardcoded era boundaries as the previous
-            // build_era_summaries() for known networks — only needed once on
-            // first startup after the EraHistory feature is introduced.
-            // NOTE: snapshot_era was extracted before wrapping ledger in Arc<RwLock>
-            // to avoid blocking_read() panic inside the tokio runtime.
-            {
-                // Reconstruct past era transitions for the loaded snapshot era
-                // using the per-network HFC era table. Only record transitions
-                // whose target era is ≤ the snapshot's current era — i.e. eras
-                // already crossed on-chain. Issue #465: preview's Dijkstra
-                // entry lives in the table so a Dijkstra-era snapshot recovers
-                // `EraHistory::current_era() == Dijkstra` immediately, before
-                // the first Dijkstra block applies through the sync pipeline.
-                let current_era = snapshot_era;
-                for (era, epoch) in epoch::era_transitions_for_magic(network_magic) {
-                    if current_era >= era && eh.current_era() < era {
-                        eh.record_era_transition(era, epoch);
-                    }
-                }
-            }
+            let eh = epoch::initial_era_history(
+                network_magic,
+                byron_params,
+                shelley_params,
+                snapshot_era,
+                snapshot_has_tip,
+            );
 
             info!(
                 eras = eh.len(),
@@ -11742,6 +11726,8 @@ impl Node {
 
 #[cfg(test)]
 mod body_binding_tests;
+#[cfg(test)]
+mod era_history_startup_tests;
 #[cfg(test)]
 mod era_tag_tests;
 #[cfg(test)]

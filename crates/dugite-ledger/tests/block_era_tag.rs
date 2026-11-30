@@ -187,7 +187,9 @@ fn upgrade_on_the_first_block_of_a_new_epoch_is_accepted() {
         Some((
             Era::Babbage,
             Era::Conway,
-            dugite_primitives::time::EpochNo(0)
+            // The era starts in the epoch of its first block (1), not in the
+            // epoch the ledger was in before the boundary (0).
+            dugite_primitives::time::EpochNo(1)
         ))
     );
 }
@@ -594,4 +596,26 @@ fn hard_fork_triggers_survive_a_snapshot_rollback_and_the_trigger_epoch_still_pa
     assert!(ls
         .check_block_era(&block(Era::Alonzo, EPOCH + 100, 2, tip_hash(&ls)))
         .is_err());
+}
+
+// -- The era-history transition epoch -----------------------------------------
+
+/// The epoch recorded for an era transition is the epoch the new era STARTS in
+/// (the epoch of the first block of the new era), not the epoch the ledger was
+/// in before the boundary. The node feeds `pending_era_transition` straight
+/// into `EraHistory::record_era_transition(new_era, epoch)`.
+#[test]
+fn pending_era_transition_names_the_epoch_the_new_era_starts_in() {
+    let mut ls = ledger_at(Era::Babbage, 8);
+    schedule_pv(&mut ls, 9);
+    let b = block(Era::Conway, EPOCH + 100, 2, tip_hash(&ls));
+    ls.apply_block(&b, BlockValidationMode::ValidateAll)
+        .expect("the due fork block applies");
+    let (prev, new, epoch) = ls.pending_era_transition.expect("a transition is pending");
+    assert_eq!((prev, new), (Era::Babbage, Era::Conway));
+    assert_eq!(ls.epoch.0, 1, "the block is in epoch 1");
+    assert_eq!(
+        epoch.0, 1,
+        "Conway starts in epoch 1, not in the old epoch 0"
+    );
 }

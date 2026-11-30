@@ -2345,6 +2345,27 @@ impl LedgerState {
         self.era_due_at_epoch(self.epoch.0.saturating_add(1))
     }
 
+    /// The epoch a hard fork to `block.era` starts in, for the HFC era history.
+    ///
+    /// The new era's first epoch is the epoch of the tick that enacts it, which
+    /// is the epoch the block is in. It must NOT be `self.epoch`: this is read
+    /// before the block's epoch boundary is processed, so `self.epoch` is the
+    /// epoch BEFORE the fork, and recording it moved every live transition one
+    /// epoch early (#1238).
+    ///
+    /// Across several skipped boundaries the fork is enacted at the first one
+    /// that adopts the block's era ([`Self::era_due_at_epoch`]); when the first
+    /// boundary does not, the block's own epoch is the best that ledger state
+    /// can say (devnet-only, an empty epoch between tip and block).
+    pub(crate) fn era_transition_epoch(&self, block: &dugite_primitives::block::Block) -> EpochNo {
+        let block_epoch = self.epoch_of_slot(block.slot().0);
+        let first_boundary = self.epoch.0.saturating_add(1);
+        if block_epoch > first_boundary && self.era_due_at_epoch(first_boundary) == block.era {
+            return EpochNo(first_boundary);
+        }
+        EpochNo(block_epoch.max(self.epoch.0))
+    }
+
     /// The era the ledger is in at the start of `target_epoch`, at or after the
     /// next boundary.
     ///

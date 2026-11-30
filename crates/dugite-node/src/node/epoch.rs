@@ -47,32 +47,45 @@ pub const PREVIEW_DIJKSTRA_EPOCH_PLACEHOLDER: u64 = 9_999_999;
 
 /// Per-network table of post-Shelley era transitions, in HFC order.
 ///
-/// Each entry is `(target_era, transition_epoch)`. The caller replays only
-/// those entries whose target era is `<= snapshot_era`, reconstructing the
-/// HFC era history when cold-starting from a ledger snapshot.
+/// Each entry is `(target_era, transition_epoch)`: the epoch in which the era's
+/// FIRST block lives. The caller replays only those entries whose target era is
+/// `<= snapshot_era`, reconstructing the HFC era history when cold-starting from
+/// a ledger snapshot. Every entry must lie at or after the Byron to Shelley
+/// transition epoch ([`shelley_transition_epoch_for_magic`]); an era cannot start
+/// before the one it follows.
 ///
-/// Sources:
-/// - Mainnet (764824073): on-chain history — Babbage 365 (Vasil), Conway 517
-///   (Chang). Pre-Babbage transitions are folded into the Shelley entry
-///   created by `EraHistory::from_genesis`.
-/// - Preprod (1): testnet eras collapse to epoch 0; Babbage 4, Conway 186.
-/// - Preview (2): instant Allegra/Mary/Alonzo; Babbage 3, Conway 646, Dijkstra
-///   at `PREVIEW_DIJKSTRA_EPOCH_PLACEHOLDER` (HFI pending). Issue #465.
+/// Source of truth (#1238): Koios `era_summaries` (the epoch of the first block
+/// of each protocol-version major), cross-checked against the network's genesis
+/// timestamps (boundary time = `systemStart` + elapsed slots, equal to the first
+/// block time within one slot-leader gap). Haskell's HFC `Summary` has one entry
+/// per era and the era's start epoch is the epoch of the fork's enactment, which
+/// is the epoch of its first block.
+///
+/// - Mainnet (764824073): Shelley 208, Allegra 236, Mary 251, Alonzo 290,
+///   Babbage 365 (Vasil), Conway 507 (Chang). Pre-Babbage eras used to be folded
+///   into the Shelley entry; Haskell reports each as its own `EraSummary`.
+/// - Preprod (1): Shelley 4, Allegra 5, Mary 6, Alonzo 7, Babbage 12, Conway 163.
+/// - Preview (2): no Byron; Allegra/Mary/Alonzo at epoch 0, Babbage 3, Conway
+///   646, Dijkstra at `PREVIEW_DIJKSTRA_EPOCH_PLACEHOLDER` (HFI pending). #465.
+/// - Any other network: instant transitions through Conway at the Shelley start.
 pub fn era_transitions_for_magic(network_magic: u64) -> Vec<(dugite_primitives::era::Era, u64)> {
     use dugite_primitives::era::Era;
     match network_magic {
         764824073 => vec![
+            (Era::Allegra, 236),
+            (Era::Mary, 251),
+            (Era::Alonzo, 290),
             (Era::Babbage, 365),
-            (Era::Conway, 517),
+            (Era::Conway, 507),
             // Dijkstra on mainnet: not yet proposed.
         ],
         1 => vec![
             // Preprod
-            (Era::Allegra, 0),
-            (Era::Mary, 0),
-            (Era::Alonzo, 0),
-            (Era::Babbage, 4),
-            (Era::Conway, 186),
+            (Era::Allegra, 5),
+            (Era::Mary, 6),
+            (Era::Alonzo, 7),
+            (Era::Babbage, 12),
+            (Era::Conway, 163),
             // Dijkstra on preprod: not yet proposed.
         ],
         2 => vec![
@@ -84,15 +97,58 @@ pub fn era_transitions_for_magic(network_magic: u64) -> Vec<(dugite_primitives::
             (Era::Conway, 646),
             (Era::Dijkstra, PREVIEW_DIJKSTRA_EPOCH_PLACEHOLDER),
         ],
-        _ => vec![
-            // Generic testnet: assume instant transitions through Conway.
-            (Era::Allegra, 0),
-            (Era::Mary, 0),
-            (Era::Alonzo, 0),
-            (Era::Babbage, 0),
-            (Era::Conway, 0),
-        ],
+        _ => {
+            // Generic testnet: instant transitions through Conway, at the epoch
+            // the Shelley era itself starts (not before it).
+            let start = shelley_transition_epoch_for_magic(network_magic);
+            vec![
+                (Era::Allegra, start),
+                (Era::Mary, start),
+                (Era::Alonzo, start),
+                (Era::Babbage, start),
+                (Era::Conway, start),
+            ]
+        }
     }
+}
+
+/// The HFC era history a node starts with.
+///
+/// `snapshot_has_tip` says whether the ledger the node starts from has applied
+/// any block (a loaded snapshot, a Mithril import). A genesis ledger has not:
+/// its `era` is the `Conway` placeholder, and replaying the per-network table up
+/// to that placeholder claimed every transition had happened before a single
+/// block was applied (#1238). On preprod that table put the transitions before
+/// the Shelley start and tripped a debug assertion at startup; on every network
+/// it left the history wrong until the real transitions overwrote it. A fresh
+/// chain starts as Byron then Shelley, and each later era is recorded when the
+/// first block of it applies.
+pub fn initial_era_history(
+    network_magic: u64,
+    byron_params: dugite_consensus::era_history::EraParams,
+    shelley_params: dugite_consensus::era_history::EraParams,
+    snapshot_era: dugite_primitives::era::Era,
+    snapshot_has_tip: bool,
+) -> dugite_consensus::era_history::EraHistory {
+    let mut eh = dugite_consensus::era_history::EraHistory::from_genesis(
+        byron_params,
+        shelley_params,
+        shelley_transition_epoch_for_magic(network_magic),
+    );
+    if !snapshot_has_tip {
+        return eh;
+    }
+    // Reconstruct past era transitions for the loaded snapshot era from the
+    // per-network table: only those whose target era is already crossed
+    // (<= the snapshot's era). Issue #465: preview's Dijkstra entry lives in the
+    // table so a Dijkstra-era snapshot recovers `current_era() == Dijkstra`
+    // before the first Dijkstra block applies.
+    for (era, epoch) in era_transitions_for_magic(network_magic) {
+        if snapshot_era >= era && eh.current_era() < era {
+            eh.record_era_transition(era, epoch);
+        }
+    }
+    eh
 }
 
 // ─── Snapshot policy ─────────────────────────────────────────────────────────
@@ -665,17 +721,237 @@ mod tests {
         );
     }
 
-    /// Mainnet table must include Babbage 365 and Conway 517 (on-chain bounds).
-    /// No Dijkstra on mainnet yet.
+    // ── #1238: the era history against the real chains ──────────────────────
+
+    use dugite_consensus::era_history::EraParams;
+    use dugite_primitives::era::Era;
+
+    /// One network's real shape and the era boundaries Koios `era_summaries`
+    /// reports (epoch and first-block time of the first block of each era's
+    /// first protocol-version major; fetched 2026-11-30).
+    struct Chain {
+        magic: u64,
+        system_start: u64,
+        byron_epoch_slots: u64,
+        byron_slot_ms: u64,
+        shelley_epoch_slots: u64,
+        k: u64,
+        /// Byron to Shelley epoch.
+        shelley_epoch: u64,
+        /// `(era, epoch, Koios first_block_time)`, Shelley onwards. `None` when
+        /// Koios has no row (the era is instant at the Shelley start).
+        eras: &'static [(Era, u64, Option<u64>)],
+    }
+
+    const PREPROD: Chain = Chain {
+        magic: 1,
+        system_start: 1_654_041_600,
+        byron_epoch_slots: 21_600,
+        byron_slot_ms: 20_000,
+        shelley_epoch_slots: 432_000,
+        k: 2160,
+        shelley_epoch: 4,
+        eras: &[
+            (Era::Shelley, 4, Some(1_655_769_600)),
+            (Era::Allegra, 5, Some(1_656_201_600)),
+            (Era::Mary, 6, Some(1_656_633_610)),
+            (Era::Alonzo, 7, Some(1_657_065_622)),
+            (Era::Babbage, 12, Some(1_659_225_624)),
+            (Era::Conway, 163, Some(1_724_457_613)),
+        ],
+    };
+
+    const MAINNET: Chain = Chain {
+        magic: 764_824_073,
+        system_start: 1_506_203_091,
+        byron_epoch_slots: 21_600,
+        byron_slot_ms: 20_000,
+        shelley_epoch_slots: 432_000,
+        k: 2160,
+        shelley_epoch: 208,
+        eras: &[
+            (Era::Shelley, 208, Some(1_596_059_091)),
+            (Era::Allegra, 236, Some(1_608_155_091)),
+            (Era::Mary, 251, Some(1_614_635_091)),
+            (Era::Alonzo, 290, Some(1_631_483_266)),
+            (Era::Babbage, 365, Some(1_663_883_187)),
+            (Era::Conway, 507, Some(1_725_227_146)),
+        ],
+    };
+
+    const PREVIEW: Chain = Chain {
+        magic: 2,
+        system_start: 1_666_656_000,
+        byron_epoch_slots: 4320,
+        byron_slot_ms: 1000,
+        shelley_epoch_slots: 86_400,
+        k: 432,
+        shelley_epoch: 0,
+        eras: &[
+            (Era::Shelley, 0, None),
+            (Era::Allegra, 0, None),
+            (Era::Mary, 0, None),
+            (Era::Alonzo, 0, Some(1_666_656_000)),
+            (Era::Babbage, 3, Some(1_666_915_215)),
+            (Era::Conway, 646, Some(1_722_470_440)),
+        ],
+    };
+
+    fn params(c: &Chain) -> (EraParams, EraParams) {
+        let sw = dugite_consensus::stability_window_slots(c.k, 0.05);
+        (
+            EraParams {
+                epoch_size: c.byron_epoch_slots,
+                slot_length_ms: c.byron_slot_ms,
+                safe_zone: c.k * 2,
+                genesis_window: c.k * 2,
+            },
+            EraParams {
+                epoch_size: c.shelley_epoch_slots,
+                slot_length_ms: 1000,
+                safe_zone: sw,
+                genesis_window: sw,
+            },
+        )
+    }
+
+    /// Check one network's history, built the way `Node::new` builds it from a
+    /// ledger in `snapshot_era`, against every real boundary: epoch, slot and
+    /// time of each era's start.
+    fn assert_history_matches_chain(c: &Chain, snapshot_era: Era) {
+        let (byron, shelley) = params(c);
+        let eh = initial_era_history(c.magic, byron, shelley, snapshot_era, true);
+        let byron_slots = c.shelley_epoch * c.byron_epoch_slots;
+        let mut seen = vec![Era::Byron];
+        for (era, epoch, first_block_time) in c.eras {
+            if *era > snapshot_era {
+                continue;
+            }
+            seen.push(*era);
+            let entry = eh
+                .entries()
+                .iter()
+                .find(|e| e.era == *era)
+                .unwrap_or_else(|| panic!("magic {}: {era:?} missing from the history", c.magic));
+            assert_eq!(entry.start.epoch, *epoch, "magic {} {era:?} epoch", c.magic);
+            let slot = byron_slots + (epoch - c.shelley_epoch) * c.shelley_epoch_slots;
+            assert_eq!(entry.start.slot, slot, "magic {} {era:?} slot", c.magic);
+            let secs = byron_slots * c.byron_slot_ms / 1000
+                + (epoch - c.shelley_epoch) * c.shelley_epoch_slots;
+            assert_eq!(
+                entry.start.time_pico,
+                secs as u128 * 1_000_000_000_000,
+                "magic {} {era:?} time",
+                c.magic
+            );
+            if let Some(first) = first_block_time {
+                // The first block of an era is at or just after its boundary (slot
+                // leadership at f = 0.05 leaves gaps of minutes).
+                let boundary = c.system_start + secs;
+                assert!(
+                    *first >= boundary && *first - boundary < 600,
+                    "magic {} {era:?}: Koios first block {first} vs boundary {boundary}",
+                    c.magic
+                );
+            }
+        }
+        let eras: Vec<Era> = eh.entries().iter().map(|e| e.era).collect();
+        assert_eq!(eras, seen, "magic {}: one entry per era", c.magic);
+        // Every era is closed by the next one at the next one's start.
+        for w in eh.entries().windows(2) {
+            assert_eq!(w[0].end.as_ref(), Some(&w[1].start));
+        }
+    }
+
+    /// Preprod, mainnet and preview histories match the real boundaries at every
+    /// snapshot era. Before #1238 the preprod table put Allegra, Mary and Alonzo
+    /// at epoch 0 (before the Shelley start at epoch 4: a debug assertion
+    /// panic in `EraHistory::record_era_transition`), Babbage at 4 (real: 12)
+    /// and Conway at 186 (real: 163), and mainnet's Conway at 517 (real: 507).
     #[test]
-    fn test_era_transitions_mainnet_bounds() {
-        use dugite_primitives::era::Era;
-        let table = era_transitions_for_magic(764824073);
-        assert_eq!(
-            table,
-            vec![(Era::Babbage, 365), (Era::Conway, 517)],
-            "mainnet table must match on-chain HF history; Dijkstra not yet proposed"
-        );
+    fn era_history_matches_the_real_era_boundaries() {
+        for chain in [&PREPROD, &MAINNET, &PREVIEW] {
+            for era in [
+                Era::Shelley,
+                Era::Allegra,
+                Era::Mary,
+                Era::Alonzo,
+                Era::Babbage,
+                Era::Conway,
+            ] {
+                assert_history_matches_chain(chain, era);
+            }
+        }
+    }
+
+    /// The table itself, entry by entry, against the Koios epochs.
+    #[test]
+    fn era_transition_tables_equal_the_koios_epochs() {
+        for chain in [&PREPROD, &MAINNET, &PREVIEW] {
+            let table = era_transitions_for_magic(chain.magic);
+            for (era, epoch, _) in chain.eras.iter().filter(|(e, _, _)| *e > Era::Shelley) {
+                assert!(
+                    table.contains(&(*era, *epoch)),
+                    "magic {}: table {table:?} lacks ({era:?}, {epoch})",
+                    chain.magic
+                );
+            }
+        }
+    }
+
+    /// Every table entry lies at or after the Shelley start and is ascending, for
+    /// every network magic including unknown ones (a generic network with a Byron
+    /// prefix, like guild, used to put every era before the Shelley start).
+    #[test]
+    fn era_transition_tables_never_start_an_era_before_shelley() {
+        for magic in [764_824_073, 1, 2, 4, 141, 42, 999_999] {
+            let start = shelley_transition_epoch_for_magic(magic);
+            let table = era_transitions_for_magic(magic);
+            let mut prev = (Era::Shelley, start);
+            for (era, epoch) in table {
+                assert!(
+                    epoch >= start,
+                    "magic {magic}: {era:?} at {epoch} < {start}"
+                );
+                assert!(era > prev.0 && epoch >= prev.1, "magic {magic}: order");
+                prev = (era, epoch);
+            }
+        }
+    }
+
+    /// A fresh chain (a genesis ledger, whose era is the `Conway` placeholder)
+    /// starts as Byron then Shelley on every network: the transitions are
+    /// recorded as blocks apply, never assumed.
+    #[test]
+    fn a_genesis_ledger_seeds_no_era_transitions() {
+        for chain in [&PREPROD, &MAINNET, &PREVIEW] {
+            let (byron, shelley) = params(chain);
+            let eh = initial_era_history(chain.magic, byron, shelley, Era::Conway, false);
+            assert_eq!(eh.current_era(), Era::Shelley, "magic {}", chain.magic);
+            assert_eq!(eh.len(), 2);
+        }
+    }
+
+    /// Every network magic seeds without panicking, for every snapshot era (this
+    /// test runs with debug assertions on, like the startup the issue reports).
+    #[test]
+    fn seeding_never_panics_for_any_network_or_snapshot_era() {
+        for magic in [764_824_073, 1, 2, 4, 141, 42] {
+            for era in [
+                Era::Shelley,
+                Era::Allegra,
+                Era::Mary,
+                Era::Alonzo,
+                Era::Babbage,
+                Era::Conway,
+                Era::Dijkstra,
+            ] {
+                let (byron, shelley) = params(&PREPROD);
+                for tip in [false, true] {
+                    let _ = initial_era_history(magic, byron.clone(), shelley.clone(), era, tip);
+                }
+            }
+        }
     }
 
     // ── Issue #648: link_latest_snapshot tests ────────────────────────────
