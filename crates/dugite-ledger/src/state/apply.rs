@@ -2417,6 +2417,8 @@ impl LedgerState {
 
         // Snapshot pre-block epoch to detect epoch transitions.
         let pre_epoch = self.epoch;
+        // Pre-block era starts, to capture the crossing this block records.
+        let era_starts_before = self.era_starts.clone();
         // Capture the pre-block governance Arc so we can detect (by pointer)
         // whether this block mutated governance at all.
         let gov_before = std::sync::Arc::clone(&self.gov.governance);
@@ -2743,6 +2745,11 @@ impl LedgerState {
             pending_donations: self.utxo.pending_donations,
             era: self.era,
             pending_avvm_return: self.epochs.pending_avvm_return,
+            era_start: if self.era_starts != era_starts_before {
+                self.era_starts.last().copied()
+            } else {
+                None
+            },
             opcert_counter_update,
         };
 
@@ -4715,6 +4722,30 @@ mod tests {
         assert_eq!(state.era, Era::Conway);
         assert_eq!(state.era_starts, vec![(Era::Conway, EpochNo(1))]);
 
+        // A third block, so that the fork block is a rollback target with a
+        // block after it (the crossing is IN the window, after the anchor).
+        let mut third = make_test_block(Era::Conway, state.epoch_length + 20, 3, 9, 0, vec![]);
+        third.header.prev_hash = fork.header.header_hash;
+        let d3 = state
+            .apply_block_with_delta(&third, BlockValidationMode::ApplyOnly)
+            .expect("the third block applies");
+        seq.push(d3);
+
+        // Rollback to a point AFTER the in-window crossing: the era start must
+        // survive. The state is rebuilt from the anchor plus deltas, and the
+        // anchor predates the crossing (#1323).
+        let after = Point::Specific(fork.slot(), fork.header.header_hash);
+        state
+            .rollback_via_seq(&mut seq, &after)
+            .expect("rolls back to the fork block");
+        assert_eq!(state.era, Era::Conway);
+        assert_eq!(
+            state.era_starts,
+            vec![(Era::Conway, EpochNo(1))],
+            "a rollback to a point after the crossing keeps the era start"
+        );
+
+        // Rollback to a point BEFORE the crossing takes it out.
         let target = Point::Specific(first.slot(), first.header.header_hash);
         state
             .rollback_via_seq(&mut seq, &target)
@@ -4723,6 +4754,45 @@ mod tests {
         assert!(
             state.era_starts.is_empty(),
             "the rolled-back era's start is gone with it"
+        );
+    }
+
+    /// A rejected block AFTER an in-window era crossing: the restore rebuilds
+    /// the pre-block state from the seq and must keep the crossing's start.
+    #[test]
+    fn test_restore_after_a_rejection_keeps_an_in_window_era_start() {
+        let mut state = conway_state();
+        let first = make_test_block(Era::Babbage, 100, 1, 9, 0, vec![]);
+        let mut seq = crate::ledger_seq::LedgerSeq::with_defaults(state.clone_without_utxos(), 100);
+        let d1 = state
+            .apply_block_with_delta(&first, BlockValidationMode::ApplyOnly)
+            .expect("first block applies");
+        seq.push(d1);
+        let mut fork = make_test_block(Era::Conway, state.epoch_length + 10, 2, 9, 0, vec![]);
+        fork.header.prev_hash = first.header.header_hash;
+        state.set_hard_fork_triggers([(Era::Conway, 1)].into_iter().collect());
+        let d2 = state
+            .apply_block_with_delta(&fork, BlockValidationMode::ApplyOnly)
+            .expect("the due fork applies");
+        seq.push(d2);
+        assert_eq!(state.era_starts, vec![(Era::Conway, EpochNo(1))]);
+
+        let missing = make_simple_tx(
+            0xB1,
+            vec![txin(0xB0)],
+            vec![make_output(1_000_000)],
+            200_000,
+        );
+        let mut bad = make_test_block(Era::Conway, state.epoch_length + 20, 3, 9, 0, vec![missing]);
+        bad.header.prev_hash = fork.header.header_hash;
+        state
+            .apply_block_with_delta(&bad, BlockValidationMode::ValidateAll)
+            .expect_err("the third block is invalid");
+        assert!(state.restore_after_failed_apply(&seq));
+        assert_eq!(
+            state.era_starts,
+            vec![(Era::Conway, EpochNo(1))],
+            "the restore keeps a crossing recorded after the anchor"
         );
     }
 
