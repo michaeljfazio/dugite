@@ -474,7 +474,7 @@
     "ConwayGovFailure/ProposalReturnAccountDoesNotExist [3, 16] -> ProposalReturnAccountDoesNotExist"
   ],
   "00149": [
-    "pass"
+    "ConwayGovFailure/InvalidPrevGovActionId [3, 8] -> InvalidPrevGovActionId"
   ],
   "00150": [
     "ConwayGovFailure/InvalidPrevGovActionId [3, 8] -> InvalidPrevGovActionId",

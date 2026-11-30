@@ -153,7 +153,11 @@ impl LedgerState {
                     prev,
                     &self.gov.governance,
                 );
-                let in_flight = self.gov.governance.proposals.contains_key(prev);
+                // Same purpose only (Proposals.hs L326-327).
+                let in_flight = self.gov.governance.proposals.get(prev).is_some_and(|p| {
+                    gov_action_purpose_tag(&p.procedure.gov_action)
+                        == gov_action_purpose_tag(&proposal.gov_action)
+                });
                 if !valid_root && !in_flight {
                     warn!(
                         tx = %tx_hash.to_hex(),

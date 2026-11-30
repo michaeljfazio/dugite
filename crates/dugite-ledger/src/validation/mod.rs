@@ -272,6 +272,20 @@ fn gov_action_has_lineage(action: &GovAction) -> bool {
     )
 }
 
+/// The governance PURPOSE of a lineal action (Haskell `GovRelation`'s four
+/// fields): `NoConfidence` and `UpdateCommittee` share the committee purpose.
+/// `None` for `TreasuryWithdrawals` and `InfoAction`, which are in no purpose
+/// graph and can never be a parent.
+fn gov_action_purpose(action: &GovAction) -> Option<u8> {
+    match action {
+        GovAction::ParameterChange { .. } => Some(0),
+        GovAction::HardForkInitiation { .. } => Some(1),
+        GovAction::NoConfidence { .. } | GovAction::UpdateCommittee { .. } => Some(2),
+        GovAction::NewConstitution { .. } => Some(3),
+        GovAction::TreasuryWithdrawals { .. } | GovAction::InfoAction => None,
+    }
+}
+
 /// Short stable name for a `GovAction`, used in the
 /// `InvalidPrevGovActionId` error message.
 fn gov_action_type_name(action: &GovAction) -> &'static str {
@@ -3596,12 +3610,23 @@ pub fn validate_transaction_with_context(
                     // in-flight proposal, or an earlier proposal in this tx.
                     Some(prev) => {
                         let matches_root = roots.root_for(action) == Some(prev);
-                        let in_flight = context
-                            .active_proposals
-                            .as_ref()
-                            .is_some_and(|active| active.contains_key(prev));
-                        let earlier_in_tx =
-                            prev.transaction_id == tx.hash && (prev.action_index as usize) < idx;
+                        // `Map.member parentId (pGraph ^. govRelationL ...)`
+                        // (Proposals.hs L326-327): the parent must be a node of
+                        // THIS purpose's graph, so its action must have the
+                        // child's purpose.
+                        let purpose = gov_action_purpose(action);
+                        let in_flight = context.active_proposals.as_ref().is_some_and(|active| {
+                            active
+                                .get(prev)
+                                .is_some_and(|p| gov_action_purpose(&p.gov_action) == purpose)
+                        });
+                        let earlier_in_tx = prev.transaction_id == tx.hash
+                            && (prev.action_index as usize) < idx
+                            && tx
+                                .body
+                                .proposal_procedures
+                                .get(prev.action_index as usize)
+                                .is_some_and(|p| gov_action_purpose(&p.gov_action) == purpose);
                         matches_root || in_flight || earlier_in_tx
                     }
                 };
