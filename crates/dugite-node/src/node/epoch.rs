@@ -112,6 +112,112 @@ pub fn era_transitions_for_magic(network_magic: u64) -> Vec<(dugite_primitives::
     }
 }
 
+/// Every era, in HFC order.
+const ERAS_IN_ORDER: [dugite_primitives::era::Era; 8] = {
+    use dugite_primitives::era::Era;
+    [
+        Era::Byron,
+        Era::Shelley,
+        Era::Allegra,
+        Era::Mary,
+        Era::Alonzo,
+        Era::Babbage,
+        Era::Conway,
+        Era::Dijkstra,
+    ]
+};
+
+/// Record `era` at `epoch` (clamped to the current era's start: an era cannot
+/// start before the one it follows). An invalid transition is logged, never
+/// applied.
+fn record_clamped(
+    eh: &mut dugite_consensus::era_history::EraHistory,
+    era: dugite_primitives::era::Era,
+    epoch: u64,
+) {
+    let epoch = epoch.max(eh.current_era_start_epoch());
+    if let Err(e) = eh.record_era_transition(era, epoch) {
+        tracing::error!(%era, epoch, "era history: refusing an invalid era transition: {e}");
+    }
+}
+
+/// Record every era after the history's current one up to `target`, from the
+/// per-network table, at an epoch no later than `cap` (the epoch of the
+/// transition that follows, when known). An era the table does not know starts
+/// at `fallback_epoch`.
+fn fill_eras_up_to(
+    eh: &mut dugite_consensus::era_history::EraHistory,
+    network_magic: u64,
+    target: dugite_primitives::era::Era,
+    cap: Option<u64>,
+    fallback_epoch: u64,
+) {
+    let table = era_transitions_for_magic(network_magic);
+    for era in ERAS_IN_ORDER {
+        if era > target || era <= eh.current_era() {
+            continue;
+        }
+        let mut epoch = table
+            .iter()
+            .find(|(e, _)| *e == era)
+            .map_or(fallback_epoch, |(_, epoch)| *epoch);
+        if let Some(cap) = cap {
+            epoch = epoch.min(cap);
+        }
+        record_clamped(eh, era, epoch);
+    }
+}
+
+/// Whether [`reconcile_era_history`] has anything to do: the ledger has logged
+/// a transition, or it has applied blocks and is in a later era than the
+/// history knows.
+pub fn era_history_is_behind(
+    eh: &dugite_consensus::era_history::EraHistory,
+    ls: &dugite_ledger::state::LedgerState,
+) -> bool {
+    if ls.tip.point == dugite_primitives::block::Point::Origin {
+        return false;
+    }
+    !ls.era_transition_log.is_empty() || ls.era > eh.current_era()
+}
+
+/// Bring the HFC era history up to the ledger (#1238).
+///
+/// The history must name every era the ledger has crossed. Recording only the
+/// single `pending_era_transition` of a live apply left it short wherever more
+/// than one transition lands between two looks (a startup replay, a rollback
+/// re-apply), and wherever the ledger's era moves with NO transition: a genesis
+/// ledger carries the `Conway` placeholder era, so a devnet that starts in
+/// Conway, or preview, whose first block is Alonzo, never saw Allegra, Mary or
+/// Alonzo recorded.
+///
+/// 1. Each transition the ledger logged is recorded at its own epoch, after the
+///    eras before it (from the per-network table, never later than the
+///    transition).
+/// 2. Any era still missing up to the ledger's era is recorded from the table.
+///
+/// A ledger with no tip has no era of its own and changes nothing. Idempotent,
+/// and cheap when there is nothing to do, so it runs after every apply.
+pub fn reconcile_era_history(
+    eh: &mut dugite_consensus::era_history::EraHistory,
+    network_magic: u64,
+    ls: &mut dugite_ledger::state::LedgerState,
+) {
+    let log = std::mem::take(&mut ls.era_transition_log);
+    ls.pending_era_transition = None;
+    if ls.tip.point == dugite_primitives::block::Point::Origin {
+        return;
+    }
+    for (prev, new, epoch) in log {
+        if new <= eh.current_era() {
+            continue;
+        }
+        fill_eras_up_to(eh, network_magic, prev, Some(epoch.0), epoch.0);
+        record_clamped(eh, new, epoch.0);
+    }
+    fill_eras_up_to(eh, network_magic, ls.era, None, ls.epoch.0);
+}
+
 /// The HFC era history a node starts with.
 ///
 /// `snapshot_has_tip` says whether the ledger the node starts from has applied
@@ -143,11 +249,7 @@ pub fn initial_era_history(
     // (<= the snapshot's era). Issue #465: preview's Dijkstra entry lives in the
     // table so a Dijkstra-era snapshot recovers `current_era() == Dijkstra`
     // before the first Dijkstra block applies.
-    for (era, epoch) in era_transitions_for_magic(network_magic) {
-        if snapshot_era >= era && eh.current_era() < era {
-            eh.record_era_transition(era, epoch);
-        }
-    }
+    fill_eras_up_to(&mut eh, network_magic, snapshot_era, None, 0);
     eh
 }
 
@@ -679,7 +781,8 @@ mod tests {
         let snapshot_era = Era::Dijkstra;
         for (era, epoch) in era_transitions_for_magic(2) {
             if snapshot_era >= era && eh.current_era() < era {
-                eh.record_era_transition(era, epoch);
+                eh.record_era_transition(era, epoch)
+                    .expect("valid transition");
             }
         }
 
@@ -710,7 +813,8 @@ mod tests {
         let snapshot_era = Era::Conway;
         for (era, epoch) in era_transitions_for_magic(2) {
             if snapshot_era >= era && eh.current_era() < era {
-                eh.record_era_transition(era, epoch);
+                eh.record_era_transition(era, epoch)
+                    .expect("valid transition");
             }
         }
 

@@ -188,6 +188,13 @@ pub struct LedgerState {
     /// Consumed by the node layer to update the consensus-level `EraHistory`.
     /// `(previous_era, new_era, transition_epoch)`.
     pub pending_era_transition: Option<(Era, Era, EpochNo)>,
+    /// Every era transition applied since the node layer last drained it, in
+    /// order, `(previous_era, new_era, transition_epoch)`. Unlike
+    /// [`Self::pending_era_transition`], which a later transition overwrites,
+    /// nothing is lost when many blocks apply between two drains (startup
+    /// replay, rollback re-apply). Runtime-only: it is not part of the snapshot
+    /// wire format (#1238).
+    pub era_transition_log: Vec<(Era, Era, EpochNo)>,
     /// Current epoch
     pub epoch: EpochNo,
     /// Shelley epoch length in slots
@@ -1481,6 +1488,7 @@ impl LedgerState {
             tip: Tip::origin(),
             era: Era::Conway,
             pending_era_transition: None,
+            era_transition_log: Vec::new(),
             epoch: EpochNo(0),
             epoch_length: 432000,          // mainnet default
             shelley_transition_epoch: 208, // mainnet default
@@ -2084,6 +2092,7 @@ impl LedgerState {
             tip,
             era: Era::Conway,
             pending_era_transition: None,
+            era_transition_log: Vec::new(),
             epoch: hs.epoch,
             // Genesis-derived fields — caller applies via set_epoch_length() etc.
             epoch_length: 432000,
@@ -2146,6 +2155,7 @@ impl LedgerState {
             tip: self.tip.clone(),
             era: self.era,
             pending_era_transition: self.pending_era_transition,
+            era_transition_log: self.era_transition_log.clone(),
             epoch: self.epoch,
             epoch_length: self.epoch_length,
             shelley_transition_epoch: self.shelley_transition_epoch,
@@ -2345,6 +2355,14 @@ impl LedgerState {
         self.era_due_at_epoch(self.epoch.0.saturating_add(1))
     }
 
+    /// Note that `block` moves the ledger to a later era: set the pending
+    /// transition and append to the transition log.
+    pub(crate) fn record_era_transition(&mut self, block: &dugite_primitives::block::Block) {
+        let event = (self.era, block.era, self.era_transition_epoch(block));
+        self.pending_era_transition = Some(event);
+        self.era_transition_log.push(event);
+    }
+
     /// The epoch a hard fork to `block.era` starts in, for the HFC era history.
     ///
     /// The new era's first epoch is the epoch of the tick that enacts it, which
@@ -2353,17 +2371,29 @@ impl LedgerState {
     /// epoch BEFORE the fork, and recording it moved every live transition one
     /// epoch early (#1238).
     ///
-    /// Across several skipped boundaries the fork is enacted at the first one
-    /// that adopts the block's era ([`Self::era_due_at_epoch`]); when the first
-    /// boundary does not, the block's own epoch is the best that ledger state
-    /// can say (devnet-only, an empty epoch between tip and block).
+    /// Across several skipped boundaries the fork is enacted at the FIRST
+    /// boundary from which [`Self::era_due_at_epoch`] reaches the block's era
+    /// (the due era only grows with the epoch, so this is a binary search over
+    /// the skipped boundaries, not just the first one). When no boundary up to
+    /// the block's epoch reaches it, the block's own epoch is the best ledger
+    /// state can say (devnet-only, an empty epoch between tip and block).
     pub(crate) fn era_transition_epoch(&self, block: &dugite_primitives::block::Block) -> EpochNo {
-        let block_epoch = self.epoch_of_slot(block.slot().0);
+        let block_epoch = self.epoch_of_slot(block.slot().0).max(self.epoch.0);
         let first_boundary = self.epoch.0.saturating_add(1);
-        if block_epoch > first_boundary && self.era_due_at_epoch(first_boundary) == block.era {
-            return EpochNo(first_boundary);
+        if first_boundary > block_epoch || self.era_due_at_epoch(block_epoch) < block.era {
+            return EpochNo(block_epoch);
         }
-        EpochNo(block_epoch.max(self.epoch.0))
+        // Smallest boundary in [first_boundary, block_epoch] that reaches the era.
+        let (mut lo, mut hi) = (first_boundary, block_epoch);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.era_due_at_epoch(mid) >= block.era {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        EpochNo(lo)
     }
 
     /// The era the ledger is in at the start of `target_epoch`, at or after the
@@ -3319,6 +3349,7 @@ impl LedgerState {
         self.era = new_state.era;
         self.epoch = new_state.epoch;
         self.pending_era_transition = new_state.pending_era_transition;
+        self.era_transition_log = new_state.era_transition_log.clone();
         self.utxo.epoch_fees = new_state.utxo.epoch_fees;
         self.utxo.pending_donations = new_state.utxo.pending_donations;
         // #782: top-level field, not covered by the sub-state copies above.

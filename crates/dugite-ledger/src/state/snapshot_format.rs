@@ -581,6 +581,7 @@ impl From<LedgerStateSnapshot> for super::LedgerState {
             tip: s.tip,
             era: s.era,
             pending_era_transition: s.pending_era_transition,
+            era_transition_log: Vec::new(),
             epoch: s.epoch,
             epoch_length: s.epoch_length,
             shelley_transition_epoch: s.shelley_transition_epoch,

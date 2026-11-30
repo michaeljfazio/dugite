@@ -619,3 +619,22 @@ fn pending_era_transition_names_the_epoch_the_new_era_starts_in() {
         "Conway starts in epoch 1, not in the old epoch 0"
     );
 }
+
+/// A fork enacted at the SECOND skipped boundary is recorded at that boundary,
+/// not at the first one and not at the block's epoch. A Babbage ledger with a
+/// `TestConwayHardForkAtEpoch` trigger at epoch 2, and the next block in epoch 3.
+#[test]
+fn the_transition_epoch_is_the_first_skipped_boundary_that_adopts_the_era() {
+    let mut ls = ledger_at(Era::Babbage, 8);
+    ls.set_hard_fork_triggers([(Era::Conway, 2)].into_iter().collect());
+    let b = block(Era::Conway, 3 * EPOCH + 100, 2, tip_hash(&ls));
+    ls.apply_block(&b, BlockValidationMode::ValidateAll)
+        .expect("the fork block applies");
+    let (_, new, epoch) = ls.pending_era_transition.expect("a transition");
+    assert_eq!(new, Era::Conway);
+    assert_eq!(
+        epoch.0, 2,
+        "Conway starts at the trigger epoch 2, not 1 or 3"
+    );
+    assert_eq!(ls.era_transition_log.len(), 1, "the log carries it too");
+}

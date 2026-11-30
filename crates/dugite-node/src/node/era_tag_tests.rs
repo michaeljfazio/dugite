@@ -169,6 +169,17 @@ impl Harness {
         security_param: u64,
         storage: dugite_storage::StorageConfig,
     ) -> Self {
+        Self::new_with_magic(pv_major, security_param, storage, 42).await
+    }
+
+    /// As [`Self::new_with`] on the network `magic` (the era-history tables are
+    /// keyed by it).
+    pub(super) async fn new_with_magic(
+        pv_major: u64,
+        security_param: u64,
+        storage: dugite_storage::StorageConfig,
+        magic: u64,
+    ) -> Self {
         let _ = tracing_subscriber::fmt()
             .with_test_writer()
             .with_env_filter(
@@ -182,7 +193,8 @@ impl Harness {
             shelley_genesis_json(pv_major, security_param),
         )
         .expect("write genesis");
-        let node = build_node(dir.path(), storage);
+        let node = try_build_node_for_magic(dir.path(), storage, magic)
+            .expect("Node::new on a temp database");
 
         let (creds, vrf_keyhash) = pool_credentials();
 

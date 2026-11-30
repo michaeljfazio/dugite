@@ -293,7 +293,27 @@ impl Node {
     /// rollback decision (Haskell parity with `ChainSync.Client::rollBackward`).
     /// See the 2026-04-21 fix for the original cascade bug this guards against.
     pub async fn handle_ledger_rollback(&self, rollback_point: &Point) -> bool {
-        self.handle_rollback_inner(rollback_point).await
+        let rolled_back = self.handle_rollback_inner(rollback_point).await;
+        // The re-apply after a rollback can cross era transitions (#1238).
+        self.reconcile_era_history_with_ledger().await;
+        rolled_back
+    }
+
+    /// Bring the HFC era history up to the ledger: record every era the ledger
+    /// has crossed and the history has not (see
+    /// [`epoch::reconcile_era_history`]). A no-op, behind two read locks, when
+    /// the history is already current.
+    pub(crate) async fn reconcile_era_history_with_ledger(&self) {
+        {
+            let ls = self.ledger_state.read().await;
+            let eh = self.era_history.read().await;
+            if !super::epoch::era_history_is_behind(&eh, &ls) {
+                return;
+            }
+        }
+        let mut ls = self.ledger_state.write().await;
+        let mut eh = self.era_history.write().await;
+        super::epoch::reconcile_era_history(&mut eh, self.network_magic, &mut ls);
     }
 
     /// Mark an unpaired UTxO store paired once it and the ledger have both
@@ -1701,17 +1721,9 @@ impl Node {
                     }
                 }
                 // Consume pending era transition and propagate to the HFC state machine.
-                if let Some((prev_era, new_era, epoch)) = ls.pending_era_transition.take() {
+                if ls.pending_era_transition.is_some() {
                     let mut eh = self.era_history.write().await;
-                    if eh.current_era() < new_era {
-                        eh.record_era_transition(new_era, epoch.0);
-                        tracing::info!(
-                            prev = %prev_era,
-                            new = %new_era,
-                            epoch = epoch.0,
-                            "Era transition recorded in HFC era history",
-                        );
-                    }
+                    super::epoch::reconcile_era_history(&mut eh, self.network_magic, &mut ls);
                 }
                 applied_count += 1;
             }
@@ -1719,6 +1731,11 @@ impl Node {
             // so readers see the new tip without taking the ledger lock.
             if applied_count > 0 {
                 self.publish_ledger_view(&ls);
+                // The ledger's era can move with no transition to consume (a
+                // genesis ledger starts as a placeholder): reconcile once per
+                // batch.
+                let mut eh = self.era_history.write().await;
+                super::epoch::reconcile_era_history(&mut eh, self.network_magic, &mut ls);
             }
         }
 
@@ -2441,6 +2458,16 @@ impl Node {
     /// would throw away the rollback capability the delta replay exists to build
     /// (#1057).
     pub async fn replay_ledger_from_storage(&mut self, shutdown_rx: watch::Receiver<bool>) -> bool {
+        let replayed = self.replay_ledger_from_storage_inner(shutdown_rx).await;
+        // Replayed blocks cross era transitions without a consumer (#1238).
+        self.reconcile_era_history_with_ledger().await;
+        replayed
+    }
+
+    async fn replay_ledger_from_storage_inner(
+        &mut self,
+        shutdown_rx: watch::Receiver<bool>,
+    ) -> bool {
         // Migrate legacy immutable-replay/ to immutable/ (backwards compat)
         let legacy_dir = self.database_path.join("immutable-replay");
         let immutable_dir = self.database_path.join("immutable");

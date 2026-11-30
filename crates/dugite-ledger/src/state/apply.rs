@@ -666,8 +666,7 @@ impl LedgerState {
                 &mut self.consensus,
                 &mut self.epochs,
             )?;
-            self.pending_era_transition =
-                Some((self.era, block.era, self.era_transition_epoch(block)));
+            self.record_era_transition(block);
         }
 
         // ── Step 3: Epoch transitions ─────────────────────────────────────
@@ -1205,8 +1204,7 @@ impl LedgerState {
 
             self.tip = block.tip();
             if block.era > self.era {
-                self.pending_era_transition =
-                    Some((self.era, block.era, self.era_transition_epoch(block)));
+                self.record_era_transition(block);
             }
             self.era = block.era;
 
