@@ -569,6 +569,27 @@ impl Node {
                 let mut current_slot = ledger_slot;
                 let mut replayed = 0u64;
                 let mut ls = self.ledger_state.write().await;
+                // Blocks above the immutable tip were not applied by this
+                // ledger: they are VolatileDB blocks, stored before they were
+                // applied, that a peer sent and that may have been rejected or
+                // never reached (the ledger stopped below them). Haskell applies
+                // a block it has not applied before with `ValidateAll`; only a
+                // block it re-applies from its own ImmutableDB uses
+                // `ValidateNone` (ouroboros-consensus 5.4.0.1
+                // `Ledger/Abstract.hs` `applyBlockLedgerResult` /
+                // `reapplyBlockLedgerResult`; `Storage/LedgerDB/Forker.hs`
+                // `validate` picks `ApplyVal` for a block not applied before).
+                // So VolatileDB blocks are validated here and ImmutableDB ones
+                // are re-applied, as the startup replay does (#1216).
+                // An unpaired UTxO store may be ahead of the ledger, and
+                // validating would reject honest blocks; the startup replay makes
+                // the same exception.
+                let can_validate_volatile = ls.utxo.utxo_set.store_is_paired();
+                // A validated apply that fails is undone from the LedgerSeq, whose
+                // tip must be the state before that block: anchored once, then one
+                // delta per validated block.
+                let mut seq_anchored = false;
+                let mut rejected = false;
                 // Point cursor: a Byron EBB shares its slot with the first
                 // main block of the epoch, so the walk must step by
                 // (slot, hash) — a slot-only step would skip the main block
@@ -589,12 +610,87 @@ impl Node {
                             if next_slot.0 > rollback_slot {
                                 break;
                             }
-                            match dugite_serialization::decode_block_minimal_with_byron_epoch_length(
-                                &cbor,
-                                self.byron_epoch_length,
-                            ) {
+                            let validate = can_validate_volatile
+                                && db.get_volatile_block_meta(&next_hash).is_some();
+                            // ApplyOnly never reads the witness set, so it
+                            // decodes minimally; ValidateAll needs the full block.
+                            let decoded = if validate {
+                                dugite_serialization::decode_block_with_byron_epoch_length(
+                                    &cbor,
+                                    self.byron_epoch_length,
+                                )
+                            } else {
+                                dugite_serialization::decode_block_minimal_with_byron_epoch_length(
+                                    &cbor,
+                                    self.byron_epoch_length,
+                                )
+                            };
+                            match decoded {
                                 Ok(block) => {
-                                    if let Err(e) =
+                                    if validate {
+                                        // A VolatileDB body is stored before its
+                                        // hash is checked against the header.
+                                        if block.era.is_shelley_based()
+                                            && !crate::node::stored_body_bound_to_header(
+                                                &block, &cbor,
+                                            )
+                                        {
+                                            error!(
+                                                slot = next_slot.0,
+                                                hash = %next_hash.to_hex(),
+                                                "Gap-bridge: stored block body does not match \
+                                                 its header — stopping advance, rollback not done"
+                                            );
+                                            rejected = true;
+                                            break;
+                                        }
+                                        if !seq_anchored {
+                                            // Blocks re-applied so far (if any)
+                                            // pushed no deltas; start the window at
+                                            // the state this block is applied to.
+                                            let mut seq = self.ledger_seq.write().await;
+                                            seq.reset_anchor(ls.clone_without_utxos());
+                                            seq_anchored = true;
+                                        }
+                                        ls.phase2_apply_horizon = if block.era
+                                            >= dugite_primitives::era::Era::Babbage
+                                        {
+                                            let pre_tip =
+                                                ls.tip.point.slot().map(|s| s.0).unwrap_or(0);
+                                            self.era_history.read().await.phase2_apply_horizon_slot(
+                                                dugite_primitives::time::SlotNo(pre_tip),
+                                            )
+                                        } else {
+                                            None
+                                        };
+                                        match tokio::task::block_in_place(|| {
+                                            ls.apply_block_with_delta(
+                                                &block,
+                                                BlockValidationMode::ValidateAll,
+                                            )
+                                        }) {
+                                            Ok(delta) => {
+                                                self.ledger_seq.write().await.push(delta);
+                                            }
+                                            Err(e) => {
+                                                {
+                                                    let seq = self.ledger_seq.read().await;
+                                                    crate::node::undo_failed_block_apply(
+                                                        &mut ls, &seq, next_slot, &next_hash,
+                                                    );
+                                                }
+                                                error!(
+                                                    slot = next_slot.0,
+                                                    hash = %next_hash.to_hex(),
+                                                    "Gap-bridge: VolatileDB block failed ledger \
+                                                     validation: {e} — stopping advance, \
+                                                     rollback not done"
+                                                );
+                                                rejected = true;
+                                                break;
+                                            }
+                                        }
+                                    } else if let Err(e) =
                                         ls.apply_block(&block, BlockValidationMode::ApplyOnly)
                                     {
                                         warn!(
@@ -637,7 +733,9 @@ impl Node {
                 // moved off. Re-anchor before returning.
                 drop(ls);
                 self.reanchor_ledger_seq("gap-bridge replay").await;
-                return true;
+                // A block the ledger rejected means the target was not reached:
+                // the ledger sits at the last block it accepted.
+                return !rejected;
             }
         }
 
