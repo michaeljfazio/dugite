@@ -388,3 +388,33 @@ fn update_committee_chaining_to_a_no_confidence_earlier_in_the_tx_is_accepted() 
     );
     check(ledger, &utxo, tx, &[]);
 }
+
+// ---- the ApplyOnly (replay) copy of the check ----------------------------
+//
+// `ApplyOnly` skips the validator, so the GOV apply path in `eras/conway.rs` is
+// the only place a bad parent can be refused there. Reverting that copy keeps
+// every `ValidateAll` test above green, which is why it has its own tests.
+
+fn apply_only(mut ledger: LedgerState, tx: Transaction) -> Result<(), String> {
+    ledger
+        .apply_block(&block_of(tx), BlockValidationMode::ApplyOnly)
+        .map_err(|e| e.to_string())
+}
+
+#[test]
+fn apply_only_refuses_a_parent_of_another_purpose() {
+    let (mut ledger, _) = setup();
+    in_flight(&mut ledger, 0xC7, constitution(None));
+    let tx = tx_with_proposals(0x7A, vec![param_change(parent(0xC7, 0))]);
+    let err = apply_only(ledger, tx).expect_err("ApplyOnly must refuse a cross-purpose parent");
+    assert!(err.contains("InvalidPrevGovActionId"), "{err}");
+}
+
+#[test]
+fn apply_only_accepts_a_parent_of_the_same_purpose() {
+    let (mut ledger, _) = setup();
+    in_flight(&mut ledger, 0xC8, param_change(None));
+    let tx = tx_with_proposals(0x7B, vec![param_change(parent(0xC8, 0))]);
+    let result = apply_only(ledger, tx);
+    assert!(result.is_ok(), "{result:?}");
+}
