@@ -7148,19 +7148,7 @@ impl Node {
         // Flush volatile blocks, persist ChainDB, and quiesce the snapshot
         // worker, with a timeout to prevent hanging on shutdown.
         let shutdown_result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            {
-                let mut db = self.chain_db.write().await;
-                match db.flush_all_to_immutable() {
-                    Ok(n) if n > 0 => {
-                        info!(blocks = n, "Flushed volatile blocks to ImmutableDB")
-                    }
-                    Ok(_) => {}
-                    Err(e) => error!("Failed to flush volatile blocks on shutdown: {e}"),
-                }
-                if let Err(e) = db.persist() {
-                    error!("Failed to persist ChainDB on shutdown: {e}");
-                }
-            }
+            self.flush_chain_db_for_shutdown().await;
             // Snapshot worker quiescence (issue #695). Drop the sender
             // first so the worker's recv() returns None and it can
             // exit, then await the handle (bounded by the outer 30s
@@ -7596,6 +7584,39 @@ impl Node {
                 }
             }
         });
+    }
+
+    /// How many blocks the ImmutableDB flush must retain so that nothing the
+    /// ledger has not applied is finalised, with k blocks of rollback room under
+    /// the applied tip: `(ChainDB tip block - ledger tip block) + k`.
+    pub(crate) async fn flush_lag_retain(&self) -> u64 {
+        let ledger_block_no = self.ledger_state.read().await.tip.block_number.0;
+        let chain_block_no = self.chain_db.read().await.get_tip().block_number.0;
+        chain_block_no
+            .saturating_sub(ledger_block_no)
+            .saturating_add(self.consensus.security_param)
+    }
+
+    /// The shutdown flush of finalised blocks, bounded like the runtime flush by
+    /// the ledger tip (see [`Self::flush_lag_retain`]).
+    pub(crate) async fn flush_chain_db_for_shutdown(&self) {
+        let retain = self.flush_lag_retain().await;
+        let mut db = self.chain_db.write().await;
+        // `flush_all_to_immutable` is the k-deep flush from the ChainDB tip; the
+        // retain form keeps k blocks under the ledger tip instead.
+        let flushed = if retain <= self.consensus.security_param {
+            db.flush_all_to_immutable()
+        } else {
+            db.flush_to_immutable_batch_retain(retain, u64::MAX)
+        };
+        match flushed {
+            Ok(n) if n > 0 => info!(blocks = n, "Flushed volatile blocks to ImmutableDB"),
+            Ok(_) => {}
+            Err(e) => error!("Failed to flush volatile blocks on shutdown: {e}"),
+        }
+        if let Err(e) = db.persist() {
+            error!("Failed to persist ChainDB on shutdown: {e}");
+        }
     }
 
     /// The reason the ledger was halted, if it was.
@@ -9743,17 +9764,14 @@ impl Node {
             })
             .unwrap_or(10_000)
             .max(self.consensus.security_param);
-        // Never flush a block the ledger has not applied. A block moves to the
-        // ImmutableDB only once it is k deep AND applied: the gap-bridge re-applies
-        // ImmutableDB blocks without validation, which is Haskell's reapply of its
-        // own validated chain and is sound only if everything below the immutable
-        // tip passed the ledger rules (#1216). `retain_blocks` is raised to the
-        // number of stored blocks the ledger is behind.
-        let retain_blocks = {
-            let ledger_block_no = self.ledger_state.read().await.tip.block_number.0;
-            let chain_block_no = self.chain_db.read().await.get_tip().block_number.0;
-            retain_blocks.max(chain_block_no.saturating_sub(ledger_block_no))
-        };
+        // Never flush a block the ledger has not applied, and keep k blocks of
+        // rollback room under the applied tip. A block moves to the ImmutableDB
+        // only once it is k deep AND applied: the gap-bridge re-applies ImmutableDB
+        // blocks without validation, which is Haskell's reapply of its own
+        // validated chain and is sound only if everything below the immutable tip
+        // passed the ledger rules (#1216). `retain_blocks` is raised to the number
+        // of stored blocks the ledger is behind plus k.
+        let retain_blocks = retain_blocks.max(self.flush_lag_retain().await);
 
         // Flush k-deep volatile blocks to ImmutableDB in bounded batches,
         // releasing the ChainDB write lock between batches so inbound ChainSync
