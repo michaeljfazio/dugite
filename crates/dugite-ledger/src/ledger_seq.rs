@@ -487,19 +487,6 @@ pub enum GovernanceChange {
         credential_hash: Hash32,
     },
 
-    // Constitutional committee
-    CommitteeHotAuth {
-        cold_credential_hash: Hash32,
-        hot_credential_hash: Hash32,
-        cold_is_script: bool,
-        hot_is_script: bool,
-    },
-    CommitteeResign {
-        cold_credential_hash: Hash32,
-        anchor: Option<Anchor>,
-        is_script: bool,
-    },
-
     // Governance proposals
     ProposeAction {
         action_id: GovActionId,
@@ -1591,37 +1578,6 @@ fn apply_governance_change(state: &mut LedgerState, change: &GovernanceChange) {
         }
         GovernanceChange::VoteUndelegate { credential_hash } => {
             gov.vote_delegations.remove(credential_hash);
-        }
-        GovernanceChange::CommitteeHotAuth {
-            cold_credential_hash,
-            hot_credential_hash,
-            cold_is_script,
-            hot_is_script,
-        } => {
-            gov.committee_hot_keys
-                .insert(*cold_credential_hash, *hot_credential_hash);
-            gov.committee_resigned.remove(cold_credential_hash);
-            if *cold_is_script {
-                gov.script_committee_credentials
-                    .insert(*cold_credential_hash);
-            }
-            if *hot_is_script {
-                gov.script_committee_hot_credentials
-                    .insert(*hot_credential_hash);
-            }
-        }
-        GovernanceChange::CommitteeResign {
-            cold_credential_hash,
-            anchor,
-            is_script,
-        } => {
-            gov.committee_resigned
-                .insert(*cold_credential_hash, anchor.clone());
-            gov.committee_hot_keys.remove(cold_credential_hash);
-            if *is_script {
-                gov.script_committee_credentials
-                    .insert(*cold_credential_hash);
-            }
         }
         GovernanceChange::ProposeAction {
             action_id,
