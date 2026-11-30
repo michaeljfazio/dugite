@@ -3070,6 +3070,12 @@ NEWEPOCH/test_5754	STATE_MISMATCH post=dstate:acct/*,gov:proposal/*,gov:proposal
 NEWEPOCH/test_5767	STATE_MISMATCH post=dstate:acct/*,gov:proposal/*,gov:proposal/order/* pre=inputs:drep_pulsing_state,inputs:nes_ru #84037845160e	#1132
 NEWEPOCH/test_5768	STATE_MISMATCH post=dstate:acct/*,gov:proposal/*,gov:proposal/order/* pre=inputs:drep_pulsing_state,inputs:nes_ru #62c35efe052c	#1132
 
+# 4 vector(s), issue -: AGREED_REJECT validator=InvalidPrevGovActionId pre=none
+LEDGER/test_5660	AGREED_REJECT validator=InvalidPrevGovActionId pre=none #e719ef52b3e9	-
+LEDGER/test_5666	AGREED_REJECT validator=InvalidPrevGovActionId pre=none #e719ef52b3e9	-
+LEDGER/test_5672	AGREED_REJECT validator=InvalidPrevGovActionId pre=none #8aa379ffd015	-
+LEDGER/test_5681	AGREED_REJECT validator=InvalidPrevGovActionId pre=none #e6a3e3de339c	-
+
 # 4 vector(s), issue -: AGREED_REJECT validator=ProposalCantFollow pre=none
 LEDGER/test_5990	AGREED_REJECT validator=ProposalCantFollow pre=none #3c6228790dd6	-
 LEDGER/test_6002	AGREED_REJECT validator=ProposalCantFollow pre=none #7771aa8bbb9c	-
@@ -3080,11 +3086,6 @@ LEDGER/test_6008	AGREED_REJECT validator=ProposalCantFollow pre=none #5f717f3205
 LEDGER/test_5899	AGREED_REJECT validator=DisallowedVoters pre=none #21d666e94abb	-
 LEDGER/test_5903	AGREED_REJECT validator=DisallowedVoters pre=none #a5b9db81cf20	-
 LEDGER/test_5911	AGREED_REJECT validator=DisallowedVoters pre=none #78f4f67b7ffe	-
-
-# 3 vector(s), issue -: AGREED_REJECT validator=InvalidPrevGovActionId pre=none
-LEDGER/test_5660	AGREED_REJECT validator=InvalidPrevGovActionId pre=none #e719ef52b3e9	-
-LEDGER/test_5666	AGREED_REJECT validator=InvalidPrevGovActionId pre=none #e719ef52b3e9	-
-LEDGER/test_5681	AGREED_REJECT validator=InvalidPrevGovActionId pre=none #e6a3e3de339c	-
 
 # 3 vector(s), issue -: AGREED_REJECT validator=UnelectedCommitteeMember pre=none
 LEDGER/test_6097	AGREED_REJECT validator=UnelectedCommitteeMember pre=none #245f91bec364	-
@@ -3233,9 +3234,6 @@ NEWEPOCH/test_6852	STATE_MISMATCH post=non_myopic:likelihood/*,snapshots:mark/de
 # 2 vector(s), issue #1197,#1198: STATE_MISMATCH post=snapshots:mark/deleg/*,vstate:dormant_epochs pre=inputs:drep_pulsing_state,inputs:nes_ru
 NEWEPOCH/test_5060	STATE_MISMATCH post=snapshots:mark/deleg/*,vstate:dormant_epochs pre=inputs:drep_pulsing_state,inputs:nes_ru #111f8db7f130	#1197,#1198
 NEWEPOCH/test_6842	STATE_MISMATCH post=snapshots:mark/deleg/*,vstate:dormant_epochs pre=inputs:drep_pulsing_state,inputs:nes_ru #a0585611a11e	#1197,#1198
-
-# 1 vector(s), issue #1192: ACCEPTED_BY_DUGITE_REJECTED_BY_HASKELL validator=ok applied pre=none
-LEDGER/test_5672	ACCEPTED_BY_DUGITE_REJECTED_BY_HASKELL validator=ok applied pre=none #3172c9feb52a	#1192
 
 # 1 vector(s), issue -: AGREED_REJECT validator=ConflictingCommitteeUpdate pre=none
 LEDGER/test_5951	AGREED_REJECT validator=ConflictingCommitteeUpdate pre=none #70b4dd8babf8	-
