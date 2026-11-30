@@ -320,7 +320,7 @@ fn categorize_validation_error(error: &dugite_ledger::ValidationError) -> String
     use dugite_ledger::ValidationError;
     match error {
         ValidationError::NoInputs => "NoInputs".to_string(),
-        ValidationError::InputNotFound(_) => "InputNotFound".to_string(),
+        ValidationError::BadInputsUTxO(_) => "BadInputsUTxO".to_string(),
         ValidationError::ValueNotConserved { .. } => "ValueNotConserved".to_string(),
         ValidationError::FeeTooSmall { .. } => "FeeTooSmall".to_string(),
         ValidationError::OutputTooSmall { .. } => "OutputTooSmall".to_string(),
@@ -329,7 +329,6 @@ fn categorize_validation_error(error: &dugite_ledger::ValidationError) -> String
         ValidationError::NotYetValid { .. } => "NotYetValid".to_string(),
         ValidationError::InsufficientCollateral { .. } => "InsufficientCollateral".to_string(),
         ValidationError::TooManyCollateralInputs { .. } => "TooManyCollateralInputs".to_string(),
-        ValidationError::CollateralNotFound(_) => "CollateralNotFound".to_string(),
         ValidationError::CollateralHasTokens(_) => "CollateralHasTokens".to_string(),
         ValidationError::CollateralMismatch { .. } => "CollateralMismatch".to_string(),
         ValidationError::MultiAssetNotConserved { .. } => "MultiAssetNotConserved".to_string(),
@@ -342,7 +341,6 @@ fn categorize_validation_error(error: &dugite_ledger::ValidationError) -> String
         ValidationError::ReferenceInputOverlapsInput(_) => {
             "ReferenceInputOverlapsInput".to_string()
         }
-        ValidationError::ReferenceInputNotFound(_) => "ReferenceInputNotFound".to_string(),
         ValidationError::ExUnitsExceeded => "ExUnitsExceeded".to_string(),
         ValidationError::MissingSpendRedeemer { .. } => "MissingSpendRedeemer".to_string(),
         ValidationError::RedeemerIndexOutOfRange { .. } => "RedeemerIndexOutOfRange".to_string(),

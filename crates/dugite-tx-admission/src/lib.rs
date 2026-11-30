@@ -563,7 +563,9 @@ pub fn convert_validation_error(
     use dugite_ledger::validation::ValidationError as VE;
     match e {
         VE::NoInputs => TxValidationError::NoInputs,
-        VE::InputNotFound(input) => TxValidationError::InputNotFound { input },
+        VE::BadInputsUTxO(inputs) => TxValidationError::BadInputsUTxO {
+            inputs: inputs.iter().map(|i| i.to_string()).collect(),
+        },
         VE::ValueNotConserved {
             inputs,
             outputs,
@@ -618,12 +620,10 @@ pub fn convert_validation_error(
                  per-transaction maximum {maximum}"
             ),
         },
-        VE::CollateralNotFound(input) => TxValidationError::CollateralNotFound { input },
         VE::CollateralHasTokens(value) => TxValidationError::CollateralHasTokens { value },
         VE::CollateralMismatch { declared, computed } => {
             TxValidationError::CollateralMismatch { declared, computed }
         }
-        VE::ReferenceInputNotFound(input) => TxValidationError::ReferenceInputNotFound { input },
         VE::ReferenceInputOverlapsInput(input) => {
             TxValidationError::ReferenceInputOverlapsInput { input }
         }
@@ -1694,6 +1694,59 @@ mod tests {
 
     use dugite_ledger::validation::ValidationError as VE;
     use dugite_primitives::transaction::Transaction;
+
+    /// The REAL consumer path for missing inputs: the Phase-1 validator's verdict,
+    /// the ledger->wire conversion and the `ApplyTxErr` encoder, end to end.
+    ///
+    /// A transaction that spends two absent inputs, names one of them (plus another
+    /// absent input) as collateral, and references a third absent input must produce
+    /// ONE `BadInputsUTxO` over the whole union, listed once and in `Set TxIn`
+    /// order, as Haskell's `validateBadInputsUTxO utxo allInputs` does.
+    ///
+    /// Expected bytes are derived from the encoder rules (see the goldens in
+    /// `dugite-network` `encode.rs`), not captured from a Haskell node. Only the
+    /// bad-inputs failure is kept for the byte comparison: this transaction is
+    /// deliberately minimal, so the validator also reports unrelated failures.
+    #[test]
+    fn missing_inputs_reach_the_wire_as_one_sorted_bad_inputs_set() {
+        use dugite_primitives::transaction::TransactionInput;
+        let txin = |b: u8, ix: u32| TransactionInput {
+            transaction_id: Hash32::from_bytes([b; 32]),
+            index: ix,
+        };
+        let body = dugite_primitives::transaction::TransactionBody {
+            inputs: vec![txin(0x90, 1), txin(0x20, 7)],
+            collateral: vec![txin(0x90, 1), txin(0x55, 0)],
+            reference_inputs: vec![txin(0x10, 2)],
+            ..Default::default()
+        };
+        let tx = minimal_tx(body);
+        let params = dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults();
+        let utxo = dugite_ledger::utxo::UtxoSet::new();
+
+        let errors =
+            dugite_ledger::validation::validate_transaction(&tx, &utxo, &params, 100, 300, None)
+                .expect_err("every input is absent");
+        let bad: Vec<VE> = errors
+            .into_iter()
+            .filter(|e| matches!(e, VE::BadInputsUTxO(_)))
+            .collect();
+        assert_eq!(bad.len(), 1, "exactly one BadInputsUTxO, got {bad:?}");
+
+        let rejection = rejection_from_validation_errors(bad, &tx, &utxo, 10);
+        let bytes = dugite_network::protocol::local_tx_submission::encode::encode_apply_tx_err(
+            &rejection, 6,
+        );
+        let member = |b: u8, ix: u8| format!("825820{}{ix:02x}", hex::encode([b; 32]));
+        let expected = format!(
+            "81820681820182008201d9010284{}{}{}{}",
+            member(0x10, 2),
+            member(0x20, 7),
+            member(0x55, 0),
+            member(0x90, 1),
+        );
+        assert_eq!(hex::encode(bytes), expected);
+    }
 
     /// `ZeroTreasuryWithdrawalsGOV` must be re-derived from
     /// `tx.body.proposal_procedures` (Haskell needs the whole `GovAction`,

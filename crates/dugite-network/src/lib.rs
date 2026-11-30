@@ -220,8 +220,12 @@ pub enum TxValidationError {
     // condition this variant represented can no longer arise; deleting the
     // variant makes that structural rather than merely undertested.
     NoInputs,
-    InputNotFound {
-        input: String,
+    /// Haskell `BadInputsUTxO (NonEmptySet TxIn)`: ONE failure holding every
+    /// missing input of `spend ∪ collateral ∪ reference` as `"<txid hex>#<ix>"`.
+    /// The encoder sorts and deduplicates, so wire order never depends on the
+    /// order a producer filled this in.
+    BadInputsUTxO {
+        inputs: Vec<String>,
     },
     ValueNotConserved {
         inputs: u64,
@@ -316,9 +320,6 @@ pub enum TxValidationError {
         max: u64,
         actual: u64,
     },
-    CollateralNotFound {
-        input: String,
-    },
     /// `CollateralContainsNonADA (Value era)` (Conway `ConwayUtxoPredFailure`
     /// tag 15) — the FULL multi-asset `Value` Haskell reports (oracle-
     /// verified against `Cardano.Ledger.Babbage.Rules.Utxo`, #1050): either
@@ -333,9 +334,6 @@ pub enum TxValidationError {
     CollateralMismatch {
         declared: u64,
         computed: u64,
-    },
-    ReferenceInputNotFound {
-        input: String,
     },
     ReferenceInputOverlapsInput {
         input: String,

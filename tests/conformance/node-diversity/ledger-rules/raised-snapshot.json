@@ -150,8 +150,7 @@
     "ConwayUtxowFailure/UtxoFailure/BadInputsUTxO [1, 0, 1] -> BadInputsUTxO"
   ],
   "00051": [
-    "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
-    "ledger failures: ReferenceInputNotFound"
+    "ConwayUtxowFailure/UtxoFailure/BadInputsUTxO [1, 0, 1] -> BadInputsUTxO"
   ],
   "00052": [
     "ConwayUtxowFailure/UtxoFailure/BadInputsUTxO [1, 0, 1] -> BadInputsUTxO"
