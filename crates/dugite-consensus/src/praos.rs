@@ -942,6 +942,9 @@ impl OuroborosPraos {
                     // `Rules/Overlay.hs` L212-214) is the same
                     // `checkLeaderValue ... ?! VRFLeaderValueTooBig`. Neither
                     // has an early-epoch, snapshot-age or "established" gate.
+                    // The threshold formula itself is `checkLeaderValue` in
+                    // cardano-protocol `Protocol/TPraos/BlockHeader.hs` L384-404
+                    // (cardano-ledger 95b369053f).
                     // Overlay slots never reach here: they return above, judged
                     // by the genesis-delegate schedule (`Overlay.hs` L263-274),
                     // which does not consult stake.

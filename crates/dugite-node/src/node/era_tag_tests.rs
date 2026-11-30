@@ -1409,31 +1409,21 @@ async fn a_pool_outside_the_devnet_genesis_distribution_is_refused() {
 // Haskell `doValidateVRFSignature` ends in
 //   checkLeaderNatValue vrfLeaderVal sigma f ?! VRFLeaderValueTooBig ...
 // (`Protocol/Praos.hs` L599-600, release-ouroboros-consensus-5.4.0.1), with no
-// warm-up exemption. These tests use real VRF/KES blocks from the real forge.
+// warm-up exemption. These tests use real VRF/KES blocks from the real forge,
+// chosen so the SAME block is elected at one stake and not at the other.
 
-/// Stake of the harness pool that makes it hold ~all stake, and ~none.
-const BIG_STAKE: u64 = 1_000_000_000_000;
+/// Stake that makes the harness pool hold ~none of it (a millionth).
 const TINY_STAKE: u64 = 1;
-/// The other pool in every snapshot holds this much.
-const OTHER_STAKE: u64 = 1_000_000;
-
-/// A snapshot where the harness pool holds `stake` (registered with the real
-/// VRF key) next to another pool holding [`OTHER_STAKE`].
-fn staked_snapshot(h: &Harness, stake: u64) -> StakeSnapshot {
-    let (_, real) = pool_credentials();
-    let mut snap = issuer_snapshot(h, 0, Some(real));
-    snap.pool_stake.insert(h.creds.pool_id, Lovelace(stake));
-    snap
-}
 
 /// Ledger in epoch 0 with a bootstrap block, strict, `set` and `mark` giving the
-/// harness pool `set_stake` and `mark_stake`.
+/// harness pool `set_stake` and `mark_stake` (real VRF key in both).
 async fn stake_harness(set_stake: u64, mark_stake: u64) -> (Harness, (u64, Hash32)) {
+    let (_, real) = pool_credentials();
     let mut h = Harness::new(10).await;
     let parent = h.bootstrap(Era::Conway, 10).await;
     assert!(parent.0 < EPOCH_LENGTH, "bootstrap block is in epoch 0");
-    let set = staked_snapshot(&h, set_stake);
-    let mark = staked_snapshot(&h, mark_stake);
+    let set = issuer_snapshot(&h, 0, Some((real, set_stake)));
+    let mark = issuer_snapshot(&h, 0, Some((real, mark_stake)));
     {
         let mut ls = h.node.ledger_state.write().await;
         ls.epochs.snapshots.set = Some(set);
@@ -1441,38 +1431,6 @@ async fn stake_harness(set_stake: u64, mark_stake: u64) -> (Harness, (u64, Hash3
     }
     h.node.consensus.set_strict_verification(true);
     (h, parent)
-}
-
-/// Does `block`'s leader VRF value clear the threshold at `stake` of
-/// `stake + OTHER_STAKE`? Computed with the same exact-rational routine the
-/// validator uses, from the block's own VRF output.
-fn elected_at(h: &Harness, block: &Block, stake: u64) -> bool {
-    let (f_num, f_den) = h.node.consensus.active_slot_coeff_rational;
-    dugite_crypto::vrf::check_leader_value_full_rational(
-        &dugite_consensus::slot_leader::vrf_leader_value(&block.header.vrf_result.output),
-        stake,
-        stake + OTHER_STAKE,
-        f_num,
-        f_den,
-    )
-}
-
-/// The block for the first slot in `from..to` whose honestly forged block is
-/// elected with `BIG_STAKE` and not with `TINY_STAKE`.
-async fn slot_elected_only_with_big_stake(
-    h: &mut Harness,
-    parent: (u64, Hash32),
-    from: u64,
-    to: u64,
-) -> Vec<u8> {
-    for slot in from..to {
-        let cbor = h.forge_at(Era::Conway, 10, slot, 2, parent.1).await;
-        let block = h.decode(&cbor).expect("decodes");
-        if elected_at(h, &block, BIG_STAKE) && !elected_at(h, &block, TINY_STAKE) {
-            return cbor;
-        }
-    }
-    panic!("no slot in {from}..{to} separates the two stakes");
 }
 
 fn is_leader_value_refusal(e: &dugite_consensus::ConsensusError) -> bool {
@@ -1484,9 +1442,17 @@ fn is_leader_value_refusal(e: &dugite_consensus::ConsensusError) -> bool {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_leader_value_over_the_threshold_is_refused() {
     let (mut h, parent) = stake_harness(TINY_STAKE, TINY_STAKE).await;
-    // The slot is chosen so the SAME block is elected at BIG_STAKE: only the
-    // stake in `set` separates refusal from acceptance below.
-    let cbor = slot_elected_only_with_big_stake(&mut h, parent, parent.0 + 1, EPOCH_LENGTH).await;
+    // Elected at BIG_STAKE, not at TINY_STAKE: only the stake in `set`
+    // separates refusal from acceptance (the test below).
+    let cbor = elected_block(
+        &mut h,
+        parent,
+        parent.0 + 1,
+        EPOCH_LENGTH,
+        BIG_STAKE,
+        Some(TINY_STAKE),
+    )
+    .await;
     let block = h.decode(&cbor).expect("decodes");
     let err = h
         .node
@@ -1494,31 +1460,23 @@ async fn a_leader_value_over_the_threshold_is_refused() {
         .await
         .expect_err("the pool holds a millionth of the stake");
     assert!(is_leader_value_refusal(&err), "{err:?}");
-
-    let failures = h.header_failures();
-    let bad = h.deliver(&cbor).await;
-    assert_eq!(h.header_failures(), failures + 1);
-    assert_eq!(
-        h.ledger_tip_point().await,
-        Point::Specific(SlotNo(parent.0), parent.1),
-        "the refused block must not move the ledger"
-    );
-    assert!(h.is_marked_invalid(bad.hash()).await);
+    deliver_expecting_refusal(&mut h, &cbor, parent).await;
 }
 
 /// A leader value under the threshold is accepted and applied.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_leader_value_under_the_threshold_is_accepted() {
     let (mut h, parent) = stake_harness(BIG_STAKE, BIG_STAKE).await;
-    let cbor = slot_elected_only_with_big_stake(&mut h, parent, parent.0 + 1, EPOCH_LENGTH).await;
-    let failures = h.header_failures();
-    let block = h.deliver(&cbor).await;
-    assert_eq!(
-        h.ledger_tip_point().await,
-        Point::Specific(block.slot(), *block.hash()),
-        "an elected block applies"
-    );
-    assert_eq!(h.header_failures(), failures);
+    let cbor = elected_block(
+        &mut h,
+        parent,
+        parent.0 + 1,
+        EPOCH_LENGTH,
+        BIG_STAKE,
+        Some(TINY_STAKE),
+    )
+    .await;
+    deliver_expecting_apply(&mut h, &cbor).await;
 }
 
 /// The first block of N+1 is judged against `mark`: elected under `mark` and not
@@ -1526,25 +1484,33 @@ async fn a_leader_value_under_the_threshold_is_accepted() {
 #[tokio::test(flavor = "multi_thread")]
 async fn first_block_of_next_epoch_elected_under_mark_but_not_set_is_accepted() {
     let (mut h, parent) = stake_harness(TINY_STAKE, BIG_STAKE).await;
-    let cbor =
-        slot_elected_only_with_big_stake(&mut h, parent, EPOCH_LENGTH, 2 * EPOCH_LENGTH).await;
-    let failures = h.header_failures();
-    let block = h.deliver(&cbor).await;
+    let cbor = elected_block(
+        &mut h,
+        parent,
+        EPOCH_LENGTH,
+        2 * EPOCH_LENGTH,
+        BIG_STAKE,
+        Some(TINY_STAKE),
+    )
+    .await;
+    let block = deliver_expecting_apply(&mut h, &cbor).await;
     assert!(block.slot().0 >= EPOCH_LENGTH);
-    assert_eq!(
-        h.ledger_tip_point().await,
-        Point::Specific(block.slot(), *block.hash()),
-        "judged against `mark`, the block is elected"
-    );
-    assert_eq!(h.header_failures(), failures);
 }
 
-/// The opposite: elected under `set` and not under `mark` is refused.
+/// The opposite: elected under `set` and not under `mark` is refused, with the
+/// leader-eligibility error, a header failure, and a blacklist entry.
 #[tokio::test(flavor = "multi_thread")]
 async fn first_block_of_next_epoch_elected_under_set_but_not_mark_is_refused() {
     let (mut h, parent) = stake_harness(BIG_STAKE, TINY_STAKE).await;
-    let cbor =
-        slot_elected_only_with_big_stake(&mut h, parent, EPOCH_LENGTH, 2 * EPOCH_LENGTH).await;
+    let cbor = elected_block(
+        &mut h,
+        parent,
+        EPOCH_LENGTH,
+        2 * EPOCH_LENGTH,
+        BIG_STAKE,
+        Some(TINY_STAKE),
+    )
+    .await;
     let block = h.decode(&cbor).expect("decodes");
     let err = h
         .node
@@ -1552,11 +1518,5 @@ async fn first_block_of_next_epoch_elected_under_set_but_not_mark_is_refused() {
         .await
         .expect_err("`mark` gives the pool a millionth of the stake");
     assert!(is_leader_value_refusal(&err), "{err:?}");
-    let failures = h.header_failures();
-    h.deliver(&cbor).await;
-    assert_eq!(h.header_failures(), failures + 1);
-    assert_eq!(
-        h.ledger_tip_point().await,
-        Point::Specific(SlotNo(parent.0), parent.1)
-    );
+    deliver_expecting_refusal(&mut h, &cbor, parent).await;
 }

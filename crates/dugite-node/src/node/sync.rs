@@ -7977,6 +7977,141 @@ mod additional_sync_tests {
         );
     }
 
+    #[cfg(test)]
+    const EAGER_OTHER_STAKE: u64 = 1_000_000;
+
+    /// A view one epoch BEHIND the fixture header's epoch, whose `mark` and `set`
+    /// give the header's issuer `mark_stake` and `set_stake` next to another pool
+    /// holding [`EAGER_OTHER_STAKE`]. Returns the wrapped header, its slot, the
+    /// view, and whether the header's REAL leader VRF value is elected at the
+    /// given stake (computed with the validator's own routine).
+    #[cfg(test)]
+    fn eager_boundary_view(
+        mark_stake: u64,
+        set_stake: u64,
+    ) -> (
+        Vec<u8>,
+        u64,
+        crate::node::ledger_view::LedgerView,
+        impl Fn(u64) -> bool,
+    ) {
+        use dugite_ledger::state::{PoolRegistration, StakeSnapshot};
+        use dugite_primitives::time::EpochNo;
+        use dugite_primitives::value::Lovelace;
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        let (buf, slot, pool_id, vrf_keyhash) = eager_fixture_header();
+        let header = dugite_serialization::decode_wire_wrapped_block_header(&buf).expect("decode");
+        assert!(!header.is_tpraos(), "the fixture is a Praos header");
+
+        let mut state = dugite_ledger::LedgerState::new(
+            dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults(),
+        );
+        state.shelley_transition_epoch = 0;
+        state.epoch_length = 1000;
+        let header_epoch = slot / 1000;
+        // The view is the previous epoch's tip: the header is the first of N+1.
+        state.epoch = EpochNo(header_epoch - 1);
+
+        let other = dugite_primitives::hash::Hash28::from_bytes([0xAB; 28]);
+        let reg = |id| PoolRegistration {
+            pool_id: id,
+            vrf_keyhash: if id == pool_id {
+                vrf_keyhash
+            } else {
+                Hash32::from_bytes([0xCD; 32])
+            },
+            pledge: Lovelace(0),
+            cost: Lovelace(0),
+            margin_numerator: 0,
+            margin_denominator: 1,
+            reward_account: Vec::new(),
+            owners: Vec::new(),
+            relays: Vec::new(),
+            metadata_url: None,
+            metadata_hash: None,
+        };
+        let snapshot = |epoch: u64, stake: u64| {
+            let mut pool_stake = HashMap::new();
+            pool_stake.insert(pool_id, Lovelace(stake));
+            pool_stake.insert(other, Lovelace(EAGER_OTHER_STAKE));
+            let params: HashMap<_, _> = [(pool_id, reg(pool_id)), (other, reg(other))].into();
+            StakeSnapshot {
+                epoch: EpochNo(epoch),
+                pool_stake,
+                pool_params: Arc::new(params),
+                ..StakeSnapshot::empty(EpochNo(epoch))
+            }
+        };
+        // mark = the distribution that governs epoch `header_epoch`; set = the
+        // view's own epoch.
+        state.epochs.snapshots.mark = Some(snapshot(header_epoch - 1, mark_stake));
+        state.epochs.snapshots.set = Some(snapshot(header_epoch - 2, set_stake));
+
+        let view = crate::node::ledger_view::LedgerView::from_state(&state);
+        let (f_num, f_den) =
+            dugite_consensus::praos::OuroborosPraos::new(11).active_slot_coeff_rational;
+        let output = header.vrf_result.output.clone();
+        let elected_at = move |stake: u64| {
+            dugite_crypto::vrf::check_leader_value_full_rational(
+                &dugite_consensus::slot_leader::vrf_leader_value(&output),
+                stake,
+                stake + EAGER_OTHER_STAKE,
+                f_num,
+                f_den,
+            )
+        };
+        (buf, slot, view, elected_at)
+    }
+
+    /// The eager ChainSync path judges the first header of epoch N+1 from the
+    /// previous epoch's tip against `mark` (Haskell TICKF), and the leader-value
+    /// check is fatal there: a header elected under `mark` but not `set` passes.
+    /// An eager failure disconnects the peer, so this is the false-reject guard.
+    #[test]
+    fn eager_validate_accepts_a_first_of_epoch_header_elected_under_mark_but_not_set() {
+        use std::collections::HashMap;
+        let (buf, slot, view, elected_at) = eager_boundary_view(1_000_000_000_000, 1);
+        assert!(
+            elected_at(1_000_000_000_000),
+            "precondition: elected under mark"
+        );
+        assert!(!elected_at(1), "precondition: not elected under set");
+        let mut consensus = dugite_consensus::praos::OuroborosPraos::new(11);
+        consensus.set_strict_verification(true);
+        let peer: SocketAddr = "127.0.0.1:3001".parse().unwrap();
+        let mut counters = HashMap::new();
+        let result = eager_validate_header(&peer, &buf, slot, &consensus, &view, &mut counters);
+        assert!(
+            matches!(result, Ok(true)),
+            "elected under `mark`, the header must pass eager validation: {result:?}"
+        );
+    }
+
+    /// The opposite: elected under `set` but not under `mark`, the header is
+    /// refused (and the peer would be disconnected), as Haskell refuses it.
+    #[test]
+    fn eager_validate_refuses_a_first_of_epoch_header_over_the_mark_threshold() {
+        use std::collections::HashMap;
+        let (buf, slot, view, elected_at) = eager_boundary_view(1, 1_000_000_000_000);
+        assert!(
+            elected_at(1_000_000_000_000),
+            "precondition: elected under set"
+        );
+        assert!(!elected_at(1), "precondition: not elected under mark");
+        let mut consensus = dugite_consensus::praos::OuroborosPraos::new(11);
+        consensus.set_strict_verification(true);
+        let peer: SocketAddr = "127.0.0.1:3001".parse().unwrap();
+        let mut counters = HashMap::new();
+        let result = eager_validate_header(&peer, &buf, slot, &consensus, &view, &mut counters);
+        assert!(
+            matches!(&result, Err(dugite_consensus::ConsensusError::InvalidBlock(m))
+                if m.contains("leader eligibility")),
+            "over the `mark` threshold: {result:?}"
+        );
+    }
+
     // ── extract_header_fetch_info ────────────────────────────────────────────
 
     /// REAL mainnet Babbage header (lifted from the block-33760 fixture),
