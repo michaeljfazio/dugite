@@ -91,6 +91,14 @@ pub enum ChainSelMessage {
     /// deferred candidate is now adoptable, `StoredAsFork` when nothing
     /// changed.
     ReprocessLoE {
+        /// The tip of the chain that was selected before a fork switch that
+        /// has since FAILED (`None` for a plain LoE reprocess). Haskell's
+        /// current chain is never replaced by a candidate that is merely
+        /// equal to it, and after a failed switch dugite's selected chain has
+        /// been rolled back to the intersection, so the previous tip has to be
+        /// named here to keep its incumbent standing over an equally good
+        /// candidate (see `run_selection_pass`).
+        incumbent: Option<BlockHeaderHash>,
         /// Fulfillment channel for the selection outcome.
         result_tx: oneshot::Sender<AddBlockResult>,
     },
@@ -358,7 +366,10 @@ pub async fn add_block_runner(
                     trace!(hash = %hash.to_hex(), "add_block_runner: result receiver dropped");
                 }
             }
-            ChainSelMessage::ReprocessLoE { result_tx } => {
+            ChainSelMessage::ReprocessLoE {
+                incumbent,
+                result_tx,
+            } => {
                 let invalid_snapshot: Option<std::collections::HashSet<Hash32>> = {
                     let cache = invalid_cache.write().await;
                     if cache.is_empty() {
@@ -372,6 +383,7 @@ pub async fn add_block_runner(
                     &invalid_snapshot,
                     true,
                     &ledger_can_reach_origin,
+                    incumbent,
                 )
                 .await
                 .unwrap_or(AddBlockResult::StoredAsFork);
@@ -401,6 +413,7 @@ async fn run_selection_pass(
     invalid_snapshot: &Option<std::collections::HashSet<Hash32>>,
     prefer_praos: bool,
     ledger_can_reach_origin: &Arc<std::sync::atomic::AtomicBool>,
+    incumbent: Option<BlockHeaderHash>,
 ) -> Option<AddBlockResult> {
     let mut db = chain_db.write().await;
 
@@ -475,96 +488,126 @@ async fn run_selection_pass(
             .collect(),
     };
 
-    // Helper: pick the best fork using the Praos comparator.  Returns the
-    // (hash, block_no, slot) of the preferred candidate, or None.
-    fn select_best_praos(
-        fork_tips: Vec<(Hash32, BlockNo, SlotNo)>,
-        current_header: &dugite_primitives::block::BlockHeader,
-        db: &ChainDB,
-    ) -> Option<(Hash32, BlockNo, SlotNo)> {
-        // Era for the slot-window decision: use the current tip's era,
-        // which always matches the candidate's era within a 5-slot
-        // tiebreaker window.
-        let era = current_header.protocol_version.era();
-        let slot_window: u64 = match era {
+    // Praos slot window for the VRF tiebreaker of the era a header is in.
+    fn slot_window_for(era: Era) -> u64 {
+        match era {
             Era::Conway | Era::Dijkstra => 5, // RestrictedVRFTiebreaker 5
-            // Byron uses density not Praos; `prefer_chain_with_headers`
-            // short-circuits to `compare_density` and never consults
-            // `slot_window`. Value is irrelevant — keep `u64::MAX` for
-            // consistency with other unrestricted arms.
-            Era::Byron => u64::MAX,
-            _ => u64::MAX, // pre-Conway Praos: unrestricted
-        };
-
-        let mut sel = ChainSelection::new();
-        sel.set_tip(Tip {
-            point: Point::Specific(current_header.slot, current_header.header_hash),
-            block_number: current_header.block_number,
-        });
-
-        fork_tips
-            .into_iter()
-            .filter_map(|(h, bn, slot)| {
-                let cand_header = db.get_volatile_header(&h)?.clone();
-                let cand_tip = Tip {
-                    point: Point::Specific(cand_header.slot, cand_header.header_hash),
-                    block_number: cand_header.block_number,
-                };
-                let pref = sel.prefer_chain_with_headers(
-                    &cand_tip,
-                    current_header,
-                    &cand_header,
-                    era,
-                    slot_window,
-                );
-                if matches!(pref, ChainPreference::PreferCandidate) {
-                    Some((h, bn, slot))
-                } else {
-                    None
-                }
-            })
-            // Among preferred candidates, prefer highest block_no.
-            .max_by_key(|(_, bn, _)| bn.0)
-    }
-
-    // Legacy fallback for callers that did not pass a header (or where
-    // some required header is missing).  This preserves the strict-greater
-    // semantics used by the older chain_sel_queue tests.
-    fn select_best_legacy(
-        fork_tips: Vec<(Hash32, BlockNo, SlotNo)>,
-        current_tip_block_no: u64,
-    ) -> Option<(Hash32, BlockNo, SlotNo)> {
-        fork_tips
-            .into_iter()
-            .filter(|(_h, bn, _slot)| bn.0 > current_tip_block_no)
-            .max_by_key(|(_h, bn, _slot)| bn.0)
-    }
-
-    let best_fork = match (prefer_praos, current_tip_header.as_ref()) {
-        (true, Some(cur_h)) => {
-            // Praos path. `select_best_praos` consults the comparator for
-            // every fork-tip whose header is cached. Returning `None` here
-            // means either:
-            //   (a) no candidate's header is cached (legacy / Byron path),
-            //       in which case we must fall back to give those callers
-            //       some chance of triggering a fork switch; OR
-            //   (b) every cached candidate was explicitly rejected by
-            //       Praos (PreferCurrent or Equal).
-            //
-            // Case (b) is safe to fall through because `select_best_legacy`
-            // is strictly weaker than Praos for the cases they both decide:
-            // any candidate Praos rejected via the EQUAL-block_no
-            // tiebreaker has bn == current_tip_block_no, which `> filter`
-            // also rejects. A candidate with bn > current_tip would have
-            // been chosen by Praos's `compare_length` (PreferCandidate),
-            // so we never reach this fallback for that case.
-            select_best_praos(fork_tips.clone(), cur_h, &db)
-                .or_else(|| select_best_legacy(fork_tips, current_tip_block_no))
+            // Byron uses density, not Praos; `prefer_chain_with_headers`
+            // short-circuits to `compare_density` and never consults the
+            // window. Pre-Conway Praos is unrestricted.
+            _ => u64::MAX,
         }
-        _ => select_best_legacy(fork_tips, current_tip_block_no),
+    }
+
+    // Candidates preferred over the CURRENT chain (the selected tip), as
+    // Haskell's `constructPreferableCandidates` / `preferAnchoredCandidate`
+    // filter them. Candidates whose header is not cached are judged on length
+    // alone (legacy callers and the Byron path).
+    let preferred: Vec<(Hash32, BlockNo, SlotNo)> = {
+        let mut out: Vec<(Hash32, BlockNo, SlotNo)> = Vec::new();
+        for (h, bn, slot) in &fork_tips {
+            let longer = bn.0 > current_tip_block_no;
+            let wins = match (prefer_praos, current_tip_header.as_ref()) {
+                (true, Some(cur_h)) => match db.get_volatile_header(h) {
+                    Some(cand_header) => {
+                        let era = cur_h.protocol_version.era();
+                        let mut sel = ChainSelection::new();
+                        sel.set_tip(Tip {
+                            point: Point::Specific(cur_h.slot, cur_h.header_hash),
+                            block_number: cur_h.block_number,
+                        });
+                        let cand_tip = Tip {
+                            point: Point::Specific(cand_header.slot, cand_header.header_hash),
+                            block_number: cand_header.block_number,
+                        };
+                        matches!(
+                            sel.prefer_chain_with_headers(
+                                &cand_tip,
+                                cur_h,
+                                cand_header,
+                                era,
+                                slot_window_for(era),
+                            ),
+                            ChainPreference::PreferCandidate
+                        ) || longer
+                    }
+                    None => longer,
+                },
+                _ => longer,
+            };
+            if wins {
+                out.push((*h, *bn, *slot));
+            }
+        }
+        // A fixed order, so ties between equally good candidates resolve the
+        // same way on every run (the fork-tip set is a hash map).
+        out.sort_by_key(|(h, _, _)| *h.as_bytes());
+        out.dedup_by_key(|(h, _, _)| *h);
+        out
     };
 
-    if let Some((fork_hash, fork_bn, fork_slot)) = best_fork {
+    // Whether `cand` is preferred over `best` in the Praos chain order:
+    // longer chain first, then, between chains of equal length, the tiebreaker
+    // of `comparePraos` on the two tips. Haskell sorts the candidates with
+    // `compareChainDiffs` (`ChainSel.hs`, `sortCandidates`) and takes the first
+    // valid one; this picks the maximum of the same order. When a header is not
+    // cached the length decides and the earlier candidate stands.
+    fn beats(
+        best: &(Hash32, BlockNo, SlotNo),
+        cand: &(Hash32, BlockNo, SlotNo),
+        db: &ChainDB,
+    ) -> bool {
+        if cand.1 .0 != best.1 .0 {
+            return cand.1 .0 > best.1 .0;
+        }
+        let (Some(best_h), Some(cand_h)) = (
+            db.get_volatile_header(&best.0),
+            db.get_volatile_header(&cand.0),
+        ) else {
+            return false;
+        };
+        let era = best_h.protocol_version.era();
+        let mut sel = ChainSelection::new();
+        sel.set_tip(Tip {
+            point: Point::Specific(best_h.slot, best_h.header_hash),
+            block_number: best_h.block_number,
+        });
+        let cand_tip = Tip {
+            point: Point::Specific(cand_h.slot, cand_h.header_hash),
+            block_number: cand_h.block_number,
+        };
+        matches!(
+            sel.prefer_chain_with_headers(&cand_tip, best_h, cand_h, era, slot_window_for(era)),
+            ChainPreference::PreferCandidate
+        )
+    }
+
+    // The best of `cands` in the Praos order. `incumbent` (the tip of the
+    // chain selected before a failed switch) is the current chain in
+    // Haskell's terms: it starts as the best and is displaced only by a
+    // candidate that is strictly preferred over it, never by an equal one.
+    fn pick_best(
+        cands: &[(Hash32, BlockNo, SlotNo)],
+        incumbent: Option<Hash32>,
+        db: &ChainDB,
+    ) -> Option<usize> {
+        if cands.is_empty() {
+            return None;
+        }
+        let mut best = incumbent
+            .and_then(|inc| cands.iter().position(|c| c.0 == inc))
+            .unwrap_or(0);
+        for i in 0..cands.len() {
+            if i != best && beats(&cands[best], &cands[i], db) {
+                best = i;
+            }
+        }
+        Some(best)
+    }
+
+    let mut remaining = preferred;
+    while let Some(i) = pick_best(&remaining, incumbent, &db) {
+        let (fork_hash, fork_bn, fork_slot) = remaining.remove(i);
         info!(
             fork_hash = %fork_hash.to_hex(),
             fork_block_no = fork_bn.0,
@@ -587,9 +630,10 @@ async fn run_selection_pass(
         // `switch_to_fork` returned None: the intersection is not
         // reachable within the VolatileDB window.  Per Haskell
         // `isReachable = Nothing` (`Paths.hs`), this is the
-        // `StoreButDontChange` case — the block stays in VolatileDB but
-        // no chain selection occurs.  We fall through so the caller does
-        // NOT attempt a ledger rollback; the block will re-enter chain
+        // `StoreButDontChange` case for THIS candidate — the block stays in
+        // VolatileDB and the next best candidate is tried, since an
+        // unreachable chain is no candidate at all. The caller does NOT
+        // attempt a ledger rollback for it; the block will re-enter chain
         // selection later if its ancestry becomes complete.
         // #1057: report the INPUTS to the decision, not just its outcome.
         //
@@ -743,6 +787,7 @@ async fn process_add_block(
         &invalid_snapshot,
         header.is_some(),
         ledger_can_reach_origin,
+        None,
     )
     .await
     {
@@ -898,9 +943,28 @@ impl ChainSelHandle {
     /// the fork-switch plan), `Some(StoredAsFork)` when nothing changed,
     /// `None` when the runner has exited.
     pub async fn reprocess_loe(&self) -> Option<AddBlockResult> {
+        self.reprocess(None).await
+    }
+
+    /// Re-run chain selection after a fork switch FAILED and the selected
+    /// chain was rolled back to the intersection. `incumbent` is the tip of
+    /// the chain that was selected before the switch: it competes as the
+    /// current chain, so it stays selected unless a candidate (including the
+    /// failed candidate's valid prefix) is strictly preferred over it.
+    pub async fn reselect_after_failed_fork(
+        &self,
+        incumbent: Option<BlockHeaderHash>,
+    ) -> Option<AddBlockResult> {
+        self.reprocess(incumbent).await
+    }
+
+    async fn reprocess(&self, incumbent: Option<BlockHeaderHash>) -> Option<AddBlockResult> {
         let (result_tx, result_rx) = oneshot::channel();
         self.tx
-            .send(ChainSelMessage::ReprocessLoE { result_tx })
+            .send(ChainSelMessage::ReprocessLoE {
+                incumbent,
+                result_tx,
+            })
             .await
             .ok()?;
         result_rx.await.ok()
@@ -1573,6 +1637,103 @@ mod tests {
             "d extended the selected chain and must be reported AddedAsTip, got: {r:?}"
         );
         assert_eq!(chain_db.read().await.get_tip_info().unwrap().1, hh(d));
+    }
+
+    /// Two forks of equal length off the selected chain A, both preferred over
+    /// A. Haskell sorts candidates with `compareChainDiffs`, so the order
+    /// between them is the Praos chain order (`comparePraos`: within the
+    /// 5-slot window the lower VRF wins), never a property of their hashes.
+    /// Run with the hashes both ways round, so a hash-order pick cannot pass.
+    ///
+    /// Returns the tip the selection pass chose, with `incumbent` named as the
+    /// chain selected before a failed switch (`None` for a plain reprocess).
+    async fn select_between_two_forks(
+        slot_gap: u64,
+        low_vrf_hash: u8,
+        high_vrf_hash: u8,
+        incumbent: Option<u8>,
+    ) -> Hash32 {
+        let dir = tempfile::tempdir().unwrap();
+        let chain_db = make_chain_db(dir.path());
+        let (handle, runner) = ChainSelHandle::new(Arc::clone(&chain_db));
+        let _runner = tokio::spawn(runner);
+
+        let a = [0xC0u8; 32];
+        handle
+            .submit_block_with_header(
+                Hash32::from_bytes(a),
+                SlotNo(100),
+                BlockNo(1),
+                Hash32::ZERO,
+                fake_cbor(&Hash32::from_bytes(a)),
+                praos_header(a, [0u8; 32], 100, 1, vec![0xAA; 32], 0, vec![0xFF; 32], 9),
+            )
+            .await
+            .unwrap();
+        let (lo, hi) = ([low_vrf_hash; 32], [high_vrf_hash; 32]);
+        {
+            let mut db = chain_db.write().await;
+            // `hi` first, at the earlier slot; `lo` (lower VRF) a few slots later.
+            for (h, slot, vrf, vkey) in [
+                (hi, 110u64, 0xFFu8, 0xBBu8),
+                (lo, 110 + slot_gap, 0x00, 0xCC),
+            ] {
+                db.add_block_with_header(
+                    Hash32::from_bytes(h),
+                    SlotNo(slot),
+                    BlockNo(2),
+                    Hash32::from_bytes(a),
+                    fake_cbor(&Hash32::from_bytes(h)),
+                    praos_header(h, a, slot, 2, vec![vkey; 32], 1, vec![vrf; 32], 9),
+                )
+                .unwrap();
+            }
+            // Both are fork tips off A, as after a failed switch.
+            db.rollback_to_point(&Point::Specific(SlotNo(100), Hash32::from_bytes(a)))
+                .unwrap();
+        }
+        let r = handle
+            .reselect_after_failed_fork(incumbent.map(|b| Hash32::from_bytes([b; 32])))
+            .await
+            .unwrap();
+        match r {
+            AddBlockResult::TriggeredFork { apply, .. } => {
+                assert_eq!(apply.len(), 1);
+                apply[0]
+            }
+            other => panic!("expected a switch, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_equal_length_candidates_are_ordered_by_the_praos_tiebreak_not_by_hash() {
+        for (low_vrf_hash, high_vrf_hash) in [(0x11u8, 0x22u8), (0x22, 0x11)] {
+            let chosen = select_between_two_forks(2, low_vrf_hash, high_vrf_hash, None).await;
+            assert_eq!(
+                chosen,
+                Hash32::from_bytes([low_vrf_hash; 32]),
+                "within the window the lower VRF is preferred (low-vrf hash {low_vrf_hash:#x})"
+            );
+        }
+    }
+
+    /// Outside the 5-slot window `RestrictedVRFTiebreaker` does not compare
+    /// the VRFs, so the two forks are equal and the chain that was selected
+    /// before the failed switch stays. Both hash orders, so neither a hash
+    /// order nor an iteration order can pass.
+    #[tokio::test]
+    async fn test_incumbent_stays_over_an_equal_candidate() {
+        for (a_hash, b_hash) in [(0x11u8, 0x22u8), (0x22, 0x11)] {
+            // `hi` is the earlier fork; name each in turn as the incumbent.
+            for incumbent in [a_hash, b_hash] {
+                let chosen = select_between_two_forks(20, a_hash, b_hash, Some(incumbent)).await;
+                assert_eq!(
+                    chosen,
+                    Hash32::from_bytes([incumbent; 32]),
+                    "an equal candidate does not displace the incumbent"
+                );
+            }
+        }
     }
 
     /// A poisoned best candidate does not hide a valid, preferred one: the

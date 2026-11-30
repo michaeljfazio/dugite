@@ -27,7 +27,7 @@ const PV: u64 = 10;
 
 /// A spend of an input that does not exist: the ledger rejects any block
 /// that carries it.
-fn missing_input_spend() -> Transaction {
+pub(super) fn missing_input_spend() -> Transaction {
     let input = TransactionInput {
         transaction_id: Hash32::from_bytes([0x99; 32]),
         index: 0,
@@ -36,7 +36,7 @@ fn missing_input_spend() -> Transaction {
 }
 
 /// The real forge at `slot` (already known to be a leader slot), with `txs`.
-async fn forge_with(
+pub(super) async fn forge_with(
     h: &mut Harness,
     slot: u64,
     block_no: u64,
@@ -81,7 +81,7 @@ fn substitute_body(honest: &[u8], other: &[u8]) -> Vec<u8> {
 
 /// An honest empty block at the next leader slot after `parent`, and a copy
 /// of it with a substituted body.
-async fn honest_and_substituted(
+pub(super) async fn honest_and_substituted(
     h: &mut Harness,
     parent: (u64, Hash32),
     block_no: u64,
@@ -132,7 +132,7 @@ async fn deliver_block(h: &mut Harness, block: Block) {
     h.node.apply_fetched_block(received).await;
 }
 
-fn point(p: (u64, Hash32)) -> Point {
+pub(super) fn point(p: (u64, Hash32)) -> Point {
     Point::Specific(SlotNo(p.0), p.1)
 }
 
