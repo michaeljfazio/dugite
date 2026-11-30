@@ -495,3 +495,88 @@ async fn chunk_replay_halt_says_report_when_the_stored_block_is_intact() {
         "intact bytes: the hint is to report the rejection: {halted}"
     );
 }
+
+/// The tail chunk of the ImmutableDB torn by a crash: its last block is cut
+/// short, so the last secondary-index entry lists bytes the chunk no longer
+/// has. Opening the database repairs both files to the verified prefix, and
+/// startup replay then neither halts nor loses the blocks before the torn
+/// one. Without the repair the chunk replay reads an index entry past the end
+/// of the chunk and halts on an ordinary torn write.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_torn_tail_chunk_is_repaired_on_open_and_replay_does_not_halt() {
+    let (crash, snapshot_tip, past) = crash_image_with_the_ledger_behind().await;
+    let immutable = crash.path().join("db").join("immutable");
+
+    let tail = std::fs::read_dir(&immutable)
+        .expect("immutable dir")
+        .filter_map(|e| {
+            let name = e.ok()?.file_name().to_string_lossy().into_owned();
+            name.strip_suffix(".chunk")?.parse::<u64>().ok()
+        })
+        .max()
+        .expect("a chunk file");
+    let chunk_path = immutable.join(format!("{tail:05}.chunk"));
+    let secondary_path = immutable.join(format!("{tail:05}.secondary"));
+    let entries: Vec<Vec<u8>> = std::fs::read(&secondary_path)
+        .expect("secondary index")
+        .chunks_exact(56)
+        .map(|e| e.to_vec())
+        .collect();
+    assert!(entries.len() >= 3, "the tail chunk holds several blocks");
+    let last_start = u64::from_be_bytes(entries[entries.len() - 1][0..8].try_into().unwrap());
+    let intact_tip: [u8; 32] = entries[entries.len() - 2][16..48].try_into().unwrap();
+    let intact_tip = Hash32::from_bytes(intact_tip);
+    assert_ne!(
+        intact_tip, snapshot_tip.1,
+        "blocks past the snapshot are intact"
+    );
+
+    // The torn write: the last block is cut inside, its index entry stays.
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&chunk_path)
+        .expect("open chunk");
+    file.set_len(last_start + 10).expect("tear the chunk");
+    file.sync_all().expect("sync");
+    drop(file);
+
+    let mut node = build_node(crash.path(), lsm_storage());
+    // Opening trimmed the INDEX as well as the data: one entry fewer, and
+    // the chunk ends where the last intact block does.
+    let trimmed = std::fs::read(&secondary_path).expect("secondary index");
+    assert_eq!(
+        trimmed.len(),
+        (entries.len() - 1) * 56,
+        "index entry dropped"
+    );
+    assert_eq!(
+        std::fs::metadata(&chunk_path).unwrap().len(),
+        last_start,
+        "chunk truncated to the last intact block"
+    );
+
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    node.replay_ledger_from_storage(shutdown_rx).await;
+
+    assert!(
+        node.ledger_halted().is_none(),
+        "a torn tail must not halt startup: {:?}",
+        node.ledger_halted()
+    );
+    // The torn block is still in the VolatileDB (it is within k of the tip),
+    // so the chain, and with it the ledger, loses nothing: the ledger ends
+    // on the ChainDB tip, past the last intact block of the chunk.
+    let tip = node.ledger_state.read().await.tip.point.clone();
+    let chain_tip = node.chain_db.read().await.get_tip().point;
+    assert_eq!(tip, chain_tip, "the ledger reaches the chain tip");
+    assert_ne!(tip.hash().copied(), Some(snapshot_tip.1));
+    let intact_slot = past
+        .iter()
+        .find(|b| b.1 == intact_tip)
+        .map(|b| b.0)
+        .expect("the intact block is one of the blocks past the snapshot");
+    assert!(
+        tip.slot().expect("a tip slot").0 >= intact_slot,
+        "the ledger is at or past the last intact block of the chunk"
+    );
+}
