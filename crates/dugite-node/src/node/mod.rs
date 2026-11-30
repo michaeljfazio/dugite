@@ -7192,6 +7192,10 @@ impl Node {
                                             } else {
                                                 match db.rollback_to_point(&tip) {
                                                     Ok(removed) => {
+                                                        // `rollback_to_point` scheduled them for fork GC
+                                                        // (60 s): a GC before the child arrives would
+                                                        // leave the child without a parent.
+                                                        db.keep_volatile_blocks_out_of_gc(&removed);
                                                         frag.rollback_to(&tip);
                                                         Cut::Done(removed.len())
                                                     }

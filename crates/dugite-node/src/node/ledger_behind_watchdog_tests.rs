@@ -124,6 +124,12 @@ async fn a_stuck_ledger_has_the_selection_cut_back_before_any_halt() {
         "the block stays stored (as a fork): Haskell's ChainSel never deletes stored blocks"
     );
     assert_eq!(
+        h.node.chain_db.read().await.volatile_gc_pending(),
+        0,
+        "the cut blocks are kept out of the fork-GC schedule: a GC before the child \
+         arrives would leave it without a parent"
+    );
+    assert_eq!(
         h.chain_db_tip_point().await,
         Point::Specific(SlotNo(tip.0), tip.1),
         "the selection ends at the ledger tip"
@@ -500,8 +506,7 @@ async fn the_deferred_phase_2_flush_rejects_a_block_with_a_fatal_collect_error()
 async fn a_ledger_below_the_immutable_tip_halts_without_a_cut() {
     let (h, _imm) = super::ledger_anchor_tests::ledger_below_the_immutable_tip().await;
     let before = h.chain_db_tip_point().await;
-    let volatile_before = h.node.chain_db.read().await.volatile_block_count();
-    assert!(volatile_before > 0);
+    assert!(h.node.chain_db.read().await.volatile_block_count() > 0);
     let _tx = start(&h);
 
     assert!(
@@ -514,8 +519,8 @@ async fn a_ledger_below_the_immutable_tip_halts_without_a_cut() {
         "the selection is untouched"
     );
     assert_eq!(
-        h.node.chain_db.read().await.volatile_block_count(),
-        volatile_before,
-        "the volatile chain is not drained"
+        h.node.chain_db.read().await.volatile_gc_pending(),
+        0,
+        "no rollback ran: nothing was unselected and scheduled for GC"
     );
 }

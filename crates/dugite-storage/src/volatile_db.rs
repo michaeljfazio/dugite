@@ -2145,6 +2145,16 @@ impl VolatileDB {
         count
     }
 
+    /// Take `hashes` out of the fork-GC schedule: the blocks stay stored until they
+    /// are adopted, removed explicitly, or flushed. `rollback_to_point` schedules
+    /// the blocks it unselects for GC after `GC_DELAY`; a caller that unselects
+    /// blocks it expects to re-evaluate (the stalled-ledger cut) must keep them.
+    pub fn keep_out_of_gc(&mut self, hashes: &[Hash32]) {
+        for h in hashes {
+            self.gc_schedule.remove(h);
+        }
+    }
+
     /// Get the number of orphaned blocks pending GC.
     pub fn gc_pending_count(&self) -> usize {
         self.gc_schedule.len()
@@ -4267,5 +4277,21 @@ mod tests {
             std::fs::metadata(&wal_path).unwrap().len() > floor,
             "WAL grew with appends but was not recompacted back to the floor"
         );
+    }
+
+    /// `keep_out_of_gc` takes rolled-back blocks out of the fork-GC schedule.
+    #[test]
+    fn keep_out_of_gc_unschedules_rolled_back_blocks() {
+        let mut db = VolatileDB::new();
+        let h1 = Hash32::from_bytes([1; 32]);
+        let h2 = Hash32::from_bytes([2; 32]);
+        db.add_block(h1, 1, 1, Hash32::ZERO, vec![1]);
+        db.add_block(h2, 2, 2, h1, vec![2]);
+        let removed = db.rollback_to_point(1, Some(&h1));
+        assert_eq!(removed, vec![h2]);
+        assert_eq!(db.gc_pending_count(), 1, "rollback schedules the suffix");
+        db.keep_out_of_gc(&removed);
+        assert_eq!(db.gc_pending_count(), 0);
+        assert!(db.get_block(&h2).is_some(), "and the block stays stored");
     }
 }
