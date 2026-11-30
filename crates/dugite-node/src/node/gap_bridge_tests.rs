@@ -166,8 +166,8 @@ async fn bridge_reports_a_target_it_could_not_reach() {
 /// rejects is applied here, which proves the two sides differ.
 #[tokio::test(flavor = "multi_thread")]
 async fn bridge_reapplies_immutable_blocks_without_validation() {
-    std::env::set_var("DUGITE_VOLATILE_RETAIN", "2");
     let mut h = Harness::new_with(PV, 2, dugite_storage::StorageConfig::default()).await;
+    h.node.volatile_retain_override = Some(2);
     let b1 = h.bootstrap(Era::Conway, PV).await;
     let at_b1 = h.node.ledger_state.read().await.clone();
 
@@ -214,16 +214,22 @@ async fn bridge_reapplies_immutable_blocks_without_validation() {
     assert!(!h.is_marked_invalid(x.hash()).await);
 }
 
-/// A block the ledger has not applied is never flushed to the ImmutableDB, so
-/// the "ImmutableDB blocks passed the ledger rules" premise holds.
-#[tokio::test(flavor = "multi_thread")]
-async fn flush_never_passes_the_ledger_tip() {
-    std::env::set_var("DUGITE_VOLATILE_RETAIN", "2");
+/// A node whose ledger is at B5 (k = 2) while the ChainDB holds seven more
+/// stored blocks the ledger never applied. Returns the slot of B3, the deepest
+/// block that may be finalised: k blocks under the applied tip.
+async fn ledger_behind_by_seven() -> (Harness, u64) {
     let mut h = Harness::new_with(PV, 2, dugite_storage::StorageConfig::default()).await;
-    let b1 = h.bootstrap(Era::Conway, PV).await;
-    // Six stored blocks above B1 that the ledger never applied.
-    let mut prev = b1.1;
-    for n in 2..=7u64 {
+    h.node.volatile_retain_override = Some(2);
+    let mut tip = h.bootstrap(Era::Conway, PV).await;
+    let mut b3_slot = 0;
+    for n in 2..=5u64 {
+        tip = super::startup_replay_tests::extend(&mut h, tip.0 + 1, n, tip.1).await;
+        if n == 3 {
+            b3_slot = tip.0;
+        }
+    }
+    let mut prev = tip.1;
+    for n in 6..=12u64 {
         let hash = Hash32::from_bytes([n as u8; 32]);
         h.node
             .chain_db
@@ -231,7 +237,7 @@ async fn flush_never_passes_the_ledger_tip() {
             .await
             .add_block(
                 hash,
-                SlotNo(b1.0 + n),
+                SlotNo(tip.0 + n),
                 dugite_primitives::time::BlockNo(n),
                 prev,
                 vec![0x80],
@@ -239,16 +245,101 @@ async fn flush_never_passes_the_ledger_tip() {
             .expect("store");
         prev = hash;
     }
-    h.node.run_background_maintenance().await;
+    (h, b3_slot)
+}
+
+async fn immutable_slot(h: &Harness) -> Option<u64> {
     let db = h.node.chain_db.read().await;
-    let imm = db
-        .get_immutable_tip_point()
+    db.get_immutable_tip_point()
         .and_then(|p| p.slot())
-        .map(|s| s.0);
+        .map(|s| s.0)
+}
+
+/// A block the ledger has not applied is never flushed to the ImmutableDB, and
+/// k blocks of rollback room stay under the applied tip (lag + k, not lag), so
+/// the "ImmutableDB blocks passed the ledger rules" premise holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn flush_keeps_k_blocks_under_the_ledger_tip() {
+    let (mut h, b3_slot) = ledger_behind_by_seven().await;
+    h.node.run_background_maintenance().await;
+    let imm = immutable_slot(&h).await;
     assert!(
-        imm.is_none_or(|s| s <= b1.0),
-        "the ImmutableDB took a block the ledger has not applied: {imm:?}"
+        imm.is_none_or(|s| s <= b3_slot),
+        "the runtime flush went past ledger tip - k: {imm:?} (B3 is {b3_slot})"
     );
+}
+
+/// The shutdown flush is bounded the same way.
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_flush_keeps_k_blocks_under_the_ledger_tip() {
+    let (h, b3_slot) = ledger_behind_by_seven().await;
+    h.node.flush_chain_db_for_shutdown().await;
+    let imm = immutable_slot(&h).await;
+    assert!(
+        imm.is_none_or(|s| s <= b3_slot),
+        "the shutdown flush went past ledger tip - k: {imm:?} (B3 is {b3_slot})"
+    );
+}
+
+/// From Origin the first block's parent is genesis, not a block hash: the
+/// parent check must not stop a bridge that starts at Origin.
+#[tokio::test(flavor = "multi_thread")]
+async fn bridge_applies_from_origin_over_a_genesis_parent() {
+    let mut h = Harness::new_with(PV, 40, dugite_storage::StorageConfig::default()).await;
+    let genesis = Hash32::from_bytes([7; 32]);
+    let b1 = store_unapplied(&mut h, (0, genesis), 1, vec![]).await;
+    assert_eq!(h.ledger_tip_point().await, Point::Origin);
+
+    let reached = h.node.handle_ledger_rollback(&point(b1)).await;
+
+    assert!(reached, "the bridge must start from Origin");
+    assert_eq!(h.ledger_tip_point().await, point(b1));
+}
+
+/// A stored body that is not the one its header commits to: the copy is
+/// discarded, the hash stays adoptable (never cached invalid), the chain is
+/// truncated to the parent and the peer that served the bytes is reported.
+#[tokio::test(flavor = "multi_thread")]
+async fn bridge_discards_a_stored_body_that_does_not_match_its_header() {
+    let (mut h, tip) = harness().await;
+    let (slot, _honest, bad) =
+        super::body_binding_tests::honest_and_substituted(&mut h, tip, 2).await;
+    let block = h.decode(&bad).expect("decodes");
+    h.node
+        .stored_block_peers
+        .lock()
+        .record(block.hash(), &bad, server());
+    h.node
+        .chain_db
+        .write()
+        .await
+        .add_block(
+            *block.hash(),
+            SlotNo(slot),
+            block.block_number(),
+            tip.1,
+            bad,
+        )
+        .expect("store");
+
+    let reached = h
+        .node
+        .handle_ledger_rollback(&point((slot, *block.hash())))
+        .await;
+
+    assert!(!reached);
+    assert_eq!(h.ledger_tip_point().await, point(tip));
+    assert!(
+        !h.node.chain_db.read().await.has_block(block.hash()),
+        "the stored copy is removed"
+    );
+    assert!(
+        !h.is_marked_invalid(block.hash()).await,
+        "the hash stays adoptable"
+    );
+    assert_eq!(h.chain_db_tip_point().await, point(tip));
+    let (peer, kind) = h.peer_rx.try_recv().expect("the serving peer is reported");
+    assert_eq!((peer, kind), (server(), PeerFailureKind::ProtocolFault));
 }
 
 /// The bridge releases the ledger lock between blocks, so the ledger can be
