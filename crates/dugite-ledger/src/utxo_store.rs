@@ -301,8 +301,20 @@ impl UtxoStore {
     }
 
     /// Whether the store is empty.
+    ///
+    /// Reads the maintained count, which is 0 on a freshly opened store until
+    /// [`Self::count_entries`] runs. Use [`Self::holds_entries`] to ask the
+    /// tree itself.
     pub fn is_empty(&self) -> bool {
         self.count == 0
+    }
+
+    /// Whether the tree holds at least one entry, whatever the maintained
+    /// count says.
+    pub fn holds_entries(&self) -> bool {
+        let from = Key::from(&[0x00u8; KEY_SIZE][..]);
+        let to = Key::from(&[0xFFu8; KEY_SIZE][..]);
+        self.tree.range(&from, &to).next().is_some()
     }
 
     /// Number of addresses in the secondary index.
@@ -891,14 +903,42 @@ impl UtxoStore {
 
     /// Save a persistent snapshot of the UTxO store.
     pub fn save_snapshot(&mut self, name: &str) -> Result<(), UtxoStoreError> {
-        self.tree.save_snapshot(name, "utxo")?;
-        debug!("UTxO store snapshot saved: {name}");
+        self.save_snapshot_labeled(name, "utxo")
+    }
+
+    /// Save a persistent snapshot of the UTxO store under `label`, which
+    /// [`Self::snapshot_label`] reads back.
+    pub fn save_snapshot_labeled(&mut self, name: &str, label: &str) -> Result<(), UtxoStoreError> {
+        self.tree.save_snapshot(name, label)?;
+        debug!("UTxO store snapshot saved: {name} ({label})");
         Ok(())
+    }
+
+    /// The names of this store's complete snapshots, sorted.
+    pub fn list_snapshots(&self) -> Vec<String> {
+        self.tree.list_snapshots()
+    }
+
+    /// The label a named snapshot was saved with.
+    pub fn snapshot_label(&self, name: &str) -> Result<String, UtxoStoreError> {
+        Ok(self.tree.snapshot_label(name)?)
     }
 
     /// Delete a persistent snapshot.
     pub fn delete_snapshot(&self, name: &str) -> Result<(), UtxoStoreError> {
         self.tree.delete_snapshot(name)?;
+        Ok(())
+    }
+
+    /// Write the memtable to disk without taking a snapshot.
+    pub fn flush(&mut self) -> Result<(), UtxoStoreError> {
+        self.tree.flush()?;
+        Ok(())
+    }
+
+    /// Rename a persistent snapshot, replacing any snapshot named `to`.
+    pub fn rename_snapshot(&self, from: &str, to: &str) -> Result<(), UtxoStoreError> {
+        self.tree.rename_snapshot(from, to)?;
         Ok(())
     }
 

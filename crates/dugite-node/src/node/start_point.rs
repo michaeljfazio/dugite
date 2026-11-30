@@ -1,0 +1,428 @@
+//! Which ledger snapshot the node starts from, and which ones it keeps.
+//!
+//! cardano-node's LedgerDB comes up anchored at the immutable tip and
+//! re-pushes the volatile chain as individually rollback-able states, so a
+//! rollback of up to k blocks after a restart is served in memory
+//! (`LedgerDB/V2.hs` snapshots `anchorHandle`; init `pruneToImmTipOnly`s).
+//!
+//! dugite writes its snapshots at the live tip and gets the same guarantee
+//! from which one it starts with. A snapshot is a start point only when the
+//! ChainDB says it is final enough: its tip is on the selected chain and at
+//! least k blocks below the selected tip, or on the immutable chain. The
+//! startup replay then re-applies the whole volatile suffix after it, with
+//! validation, pushing a delta per block, so the in-memory window again
+//! covers every rollback up to k. The snapshot's own tip only has to match
+//! the ChainDB's block at its slot: a file never vouches for itself, and one
+//! whose tip a fork switch orphaned is never chosen.
+//!
+//! With the LSM backend a ledger snapshot holds no UTxOs. It is a start
+//! point only together with the UTxO store snapshot saved at its tip
+//! ([`dugite_ledger::state::utxo_store_snapshot_name`]); either one without
+//! the other is not.
+
+use std::path::{Path, PathBuf};
+
+use dugite_primitives::hash::Hash32;
+use dugite_primitives::time::SlotNo;
+use tracing::{debug, info, warn};
+
+/// The prefix of a ledger snapshot file name; see [`ledger_snapshot_path`].
+const FILE_PREFIX: &str = "ledger-snapshot-epoch";
+
+/// `ledger-snapshot.bin`: a hard link to the newest ledger snapshot.
+pub(crate) const LATEST_SNAPSHOT: &str = "ledger-snapshot.bin";
+
+/// The file a ledger snapshot with this epoch and tip slot is written to.
+pub(crate) fn ledger_snapshot_path(database_path: &Path, epoch: u64, slot: u64) -> PathBuf {
+    database_path.join(format!("{FILE_PREFIX}{epoch}-slot{slot}.bin"))
+}
+
+/// A ledger snapshot file on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SnapshotFile {
+    /// The tip slot its name carries; `None` for the legacy `epochN.bin` name.
+    pub slot: Option<u64>,
+    pub epoch: u64,
+    pub path: PathBuf,
+}
+
+/// Every `ledger-snapshot-epoch*.bin` file, newest tip slot first; legacy
+/// names without a slot last.
+pub(crate) fn ledger_snapshot_files(database_path: &Path) -> Vec<SnapshotFile> {
+    let mut files: Vec<SnapshotFile> = std::fs::read_dir(database_path)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let rest = name
+                .to_str()?
+                .strip_prefix(FILE_PREFIX)?
+                .strip_suffix(".bin")?
+                .to_string();
+            let mut parts = rest.splitn(2, "-slot");
+            let epoch = parts.next()?.parse::<u64>().ok()?;
+            let slot = match parts.next() {
+                Some(s) => Some(s.parse::<u64>().ok()?),
+                None => None,
+            };
+            Some(SnapshotFile {
+                slot,
+                epoch,
+                path: entry.path(),
+            })
+        })
+        .collect();
+    files.sort_by_key(|f| std::cmp::Reverse((f.slot.is_some(), f.slot, f.epoch)));
+    files
+}
+
+/// How final a snapshot's tip is on the selected chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Depth {
+    /// At least k blocks below the selected tip: every rollback the
+    /// protocol allows stays above it.
+    KDeep,
+    /// On the immutable chain, but fewer than k blocks below the selected
+    /// tip (the VolatileDB holds less than k blocks). Rollbacks below the
+    /// immutable tip are refused anyway, so it is a start point too.
+    Immutable,
+    /// On the volatile selected chain, within k blocks of its tip: a
+    /// rollback target, never a start point.
+    Shallow,
+}
+
+/// A ledger snapshot whose tip is on the selected chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Candidate {
+    pub path: PathBuf,
+    pub slot: u64,
+    /// The selected chain's block at `slot`. The file's loaded tip must be
+    /// exactly this point; check it with [`Candidate::matches`].
+    pub hash: Hash32,
+    pub depth: Depth,
+}
+
+impl Candidate {
+    /// Whether a loaded snapshot's tip is this candidate's point.
+    pub(crate) fn matches(&self, tip: &dugite_primitives::block::Point) -> bool {
+        tip.slot() == Some(SlotNo(self.slot)) && tip.hash() == Some(&self.hash)
+    }
+}
+
+/// Whether a ledger snapshot needs the UTxO store snapshot saved at its tip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StorePairing {
+    /// In-memory backend, or an LSM store that has no labelled snapshot at
+    /// all (written before labels existed; see `restore_utxo_store_at_open`).
+    NotNeeded,
+    /// LSM backend: an LSM-mode ledger snapshot is usable only with the
+    /// store snapshot saved at its tip, labelled with that exact tip.
+    Required { store_dir: PathBuf },
+}
+
+impl StorePairing {
+    /// The pairing rule for a database whose store is at `store_dir`.
+    pub(crate) fn for_backend(lsm: bool, store_dir: &Path) -> Self {
+        if lsm && dugite_ledger::state::utxo_store_has_labelled_snapshot(store_dir) {
+            StorePairing::Required {
+                store_dir: store_dir.to_path_buf(),
+            }
+        } else {
+            StorePairing::NotNeeded
+        }
+    }
+}
+
+/// The tip hash a snapshot's `.meta.json` sidecar records, if any.
+fn sidecar_tip_hash(path: &Path) -> Option<Hash32> {
+    dugite_ledger::SnapshotMeta::load(path)?
+        .tip_hash
+        .and_then(|h| Hash32::from_hex(&h).ok())
+}
+
+/// Whether the sidecar says the snapshot carries its own UTxO set.
+fn holds_its_utxos(path: &Path) -> bool {
+    dugite_ledger::SnapshotMeta::load(path)
+        .is_some_and(|m| m.backend == dugite_ledger::SnapshotBackend::DugiteMem.as_tag())
+}
+
+/// Every ledger snapshot whose tip is on the ChainDB's selected chain,
+/// newest first, with how deep it is.
+///
+/// The tip hash comes from the sidecar, then from the paired store
+/// snapshot's label, and only then from `load_hash` (a full load; pass one
+/// that returns `None` where that is too costly). A file whose hash is
+/// unknown, whose tip is not the selected chain's block at its slot, or that
+/// lacks its store snapshot under [`StorePairing::Required`] is left out.
+pub(crate) fn candidates(
+    database_path: &Path,
+    chain_db: &dugite_storage::ChainDB,
+    k: u64,
+    pairing: &StorePairing,
+    load_hash: &mut dyn FnMut(&Path) -> Option<Hash32>,
+) -> Vec<Candidate> {
+    let tip_block_no = chain_db.get_tip().block_number.0;
+    let immutable_tip_block_no = chain_db.get_immutable_tip().block_number.0;
+    let has_immutable = chain_db.get_immutable_tip_point().is_some();
+    let mut out = Vec::new();
+    for file in ledger_snapshot_files(database_path) {
+        let Some(slot) = file.slot else { continue };
+        if slot == 0 && sidecar_tip_hash(&file.path).is_none() {
+            // An Origin snapshot: starting from genesis is the same thing.
+            continue;
+        }
+        let needs_store =
+            matches!(pairing, StorePairing::Required { .. }) && !holds_its_utxos(&file.path);
+        let store_tip = match pairing {
+            StorePairing::Required { store_dir } => {
+                dugite_ledger::state::utxo_store_snapshot_tip(store_dir, slot).map(|(_, h)| h)
+            }
+            StorePairing::NotNeeded => None,
+        };
+        let Some(hash) = sidecar_tip_hash(&file.path)
+            .or(store_tip)
+            .or_else(|| load_hash(&file.path))
+        else {
+            debug!(snapshot = %file.path.display(), "ledger snapshot tip unknown; not a candidate");
+            continue;
+        };
+        if needs_store && store_tip != Some(hash) {
+            debug!(
+                snapshot = %file.path.display(),
+                "ledger snapshot has no UTxO store snapshot saved at its tip; not a candidate"
+            );
+            continue;
+        }
+        if chain_db.canonical_point_slot(&hash) != Some(SlotNo(slot)) {
+            debug!(
+                snapshot = %file.path.display(),
+                "ledger snapshot tip is not on the selected chain"
+            );
+            continue;
+        }
+        let depth = match chain_db.get_volatile_block_meta(&hash) {
+            Some((_, block_no)) if tip_block_no.saturating_sub(block_no.0) >= k => Depth::KDeep,
+            Some(_) => Depth::Shallow,
+            // On the immutable chain, at or below its tip.
+            None if has_immutable && tip_block_no.saturating_sub(immutable_tip_block_no) >= k => {
+                Depth::KDeep
+            }
+            None => Depth::Immutable,
+        };
+        out.push(Candidate {
+            path: file.path,
+            slot,
+            hash,
+            depth,
+        });
+    }
+    out
+}
+
+/// The start points among `candidates`, in the order to try them: the
+/// k-deep ones newest first, then the ones on the immutable chain newest
+/// first. With none, the node starts from genesis.
+pub(crate) fn start_points(candidates: &[Candidate]) -> Vec<Candidate> {
+    let mut out: Vec<Candidate> = candidates
+        .iter()
+        .filter(|c| c.depth == Depth::KDeep)
+        .cloned()
+        .collect();
+    out.extend(
+        candidates
+            .iter()
+            .filter(|c| c.depth == Depth::Immutable)
+            .cloned(),
+    );
+    out
+}
+
+/// The slot of the start point the next restart would use: every snapshot
+/// below it may be pruned, and it and everything newer must be kept.
+pub(crate) fn prune_floor(candidates: &[Candidate]) -> Option<u64> {
+    start_points(candidates).first().map(|c| c.slot)
+}
+
+/// [`prune_floor`] for the database as it is now, without loading any
+/// snapshot (a file whose tip hash is unknown is ignored).
+pub(crate) fn current_prune_floor(
+    database_path: &Path,
+    chain_db: &dugite_storage::ChainDB,
+    k: u64,
+    lsm: bool,
+) -> Option<u64> {
+    let pairing = StorePairing::for_backend(lsm, &database_path.join("utxo-store"));
+    prune_floor(&candidates(
+        database_path,
+        chain_db,
+        k,
+        &pairing,
+        &mut |_| None,
+    ))
+}
+
+/// Remove the ledger snapshots, and the UTxO store snapshots, whose tip is
+/// below `floor` (the slot of the start point a restart would use; see
+/// [`prune_floor`]), except the `keep_newest` newest ledger snapshots and
+/// their store snapshots. Nothing is removed without a floor: until a
+/// snapshot is final enough to start from, every newer one may become it.
+///
+/// Each ledger file goes before its store snapshot, so a crash part-way
+/// leaves at most a store snapshot without its ledger file, which is not a
+/// start point and is removed by the next prune. `ledger-snapshot.bin`
+/// links to the newest file and is never removed.
+pub(crate) fn prune_snapshots(database_path: &Path, floor: Option<u64>, keep_newest: usize) {
+    let Some(floor) = floor else {
+        return;
+    };
+    let mut kept_slots: Vec<u64> = Vec::new();
+    for (i, file) in ledger_snapshot_files(database_path).into_iter().enumerate() {
+        if i < keep_newest || file.slot.is_some_and(|s| s >= floor) {
+            kept_slots.extend(file.slot);
+            continue;
+        }
+        match std::fs::remove_file(&file.path) {
+            Ok(()) => debug!(snapshot = %file.path.display(), "Pruned old ledger snapshot"),
+            Err(e) => {
+                warn!(snapshot = %file.path.display(), "Failed to remove old snapshot: {e}");
+                continue;
+            }
+        }
+        let meta = dugite_ledger::SnapshotMeta::sidecar_path(&file.path);
+        match std::fs::remove_file(&meta) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => warn!(sidecar = %meta.display(), "Failed to remove snapshot sidecar: {e}"),
+        }
+    }
+    let store_dir = database_path.join("utxo-store");
+    let snapshots_dir = store_dir.join("snapshots");
+    for entry in std::fs::read_dir(&snapshots_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let base = name
+            .strip_suffix(dugite_ledger::state::UTXO_SNAPSHOT_STAGING_SUFFIX)
+            .unwrap_or(&name);
+        let stale = match dugite_ledger::state::parse_utxo_store_snapshot_name(base) {
+            Some(slot) => slot < floor && !kept_slots.contains(&slot),
+            // The fixed-name snapshots of an earlier build: a start point
+            // with its own store snapshot exists now, so they pair with
+            // nothing anyone will use.
+            None => {
+                base == dugite_ledger::state::LEGACY_UTXO_SNAPSHOT
+                    || base == dugite_ledger::state::LEGACY_UTXO_SNAPSHOT_PREV
+            }
+        };
+        if !stale {
+            continue;
+        }
+        match std::fs::remove_dir_all(entry.path()) {
+            Ok(()) => debug!(snapshot = %name, "Pruned old UTxO store snapshot"),
+            Err(e) => warn!(snapshot = %name, "Failed to remove old UTxO store snapshot: {e}"),
+        }
+    }
+}
+
+/// Give a `ledger-snapshot.bin` that links to no `ledger-snapshot-epoch*`
+/// file (one written by `mithril-import`, `snapshot-convert` or an earlier
+/// build) the epoch file name of its tip, so it is a candidate and the
+/// pruner sees it. Reads the tip from the sidecar, or by loading the file
+/// when there is none.
+pub(crate) fn adopt_standalone_latest(database_path: &Path) {
+    let latest = database_path.join(LATEST_SNAPSHOT);
+    let Ok(latest_meta) = std::fs::metadata(&latest) else {
+        return;
+    };
+    if ledger_snapshot_files(database_path)
+        .iter()
+        .any(|f| same_file(&f.path, &latest, &latest_meta))
+    {
+        return;
+    }
+    let (epoch, slot) = match dugite_ledger::SnapshotMeta::load(&latest) {
+        Some(m) => (m.epoch, m.slot),
+        None => match dugite_ledger::LedgerState::load_snapshot(&latest) {
+            Ok(state) => (
+                state.epoch.0,
+                state.tip.point.slot().map(|s| s.0).unwrap_or(0),
+            ),
+            Err(e) => {
+                warn!(snapshot = %latest.display(), "Cannot read the ledger snapshot: {e}");
+                return;
+            }
+        },
+    };
+    let named = ledger_snapshot_path(database_path, epoch, slot);
+    if named.exists() {
+        // A copy of the database (a copy breaks hard links), or a latest
+        // file rewritten at the same tip. The named file is a candidate in
+        // its own right; the latest file is only its convenience alias.
+        debug!(
+            latest = %latest.display(),
+            existing = %named.display(),
+            "ledger-snapshot.bin is not linked to the file of the same tip; using that file"
+        );
+        return;
+    }
+    if let Err(e) = std::fs::hard_link(&latest, &named) {
+        warn!(snapshot = %latest.display(), "Failed to name the ledger snapshot by its tip: {e}");
+        return;
+    }
+    let meta = dugite_ledger::SnapshotMeta::sidecar_path(&latest);
+    if meta.exists() {
+        if let Err(e) = std::fs::hard_link(&meta, dugite_ledger::SnapshotMeta::sidecar_path(&named))
+        {
+            warn!(sidecar = %meta.display(), "Failed to link the snapshot sidecar: {e}");
+        }
+    }
+    info!(snapshot = %named.display(), "Named ledger-snapshot.bin by its tip");
+}
+
+#[cfg(unix)]
+fn same_file(a: &Path, _b: &Path, b_meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(a).is_ok_and(|m| m.dev() == b_meta.dev() && m.ino() == b_meta.ino())
+}
+
+#[cfg(not(unix))]
+fn same_file(a: &Path, b: &Path, _b_meta: &std::fs::Metadata) -> bool {
+    std::fs::read(a).ok() == std::fs::read(b).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cand(slot: u64, depth: Depth) -> Candidate {
+        Candidate {
+            path: PathBuf::from(format!("s{slot}")),
+            slot,
+            hash: Hash32::from_bytes([slot as u8; 32]),
+            depth,
+        }
+    }
+
+    /// k-deep snapshots first, newest first; then the ones on the
+    /// ImmutableDB, even when newer; never a shallow one.
+    #[test]
+    fn start_points_are_k_deep_first_then_immutable_never_shallow() {
+        let all = vec![
+            cand(50, Depth::Shallow),
+            cand(40, Depth::Immutable),
+            cand(30, Depth::KDeep),
+            cand(20, Depth::Immutable),
+            cand(10, Depth::KDeep),
+        ];
+        let order: Vec<u64> = start_points(&all).iter().map(|c| c.slot).collect();
+        assert_eq!(order, vec![30, 10, 40, 20]);
+        assert_eq!(prune_floor(&all), Some(30));
+        assert_eq!(prune_floor(&[cand(50, Depth::Shallow)]), None);
+        assert!(start_points(&[cand(50, Depth::Shallow)]).is_empty());
+    }
+}

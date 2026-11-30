@@ -1661,6 +1661,25 @@ impl VolatileDB {
             .any(|h| invalid.contains(h))
     }
 
+    /// Haskell `truncateRejectedBlocks` for one candidate: the newest block
+    /// of the chain ending at `tip_hash` below which (inclusive) no block is
+    /// known-invalid. `Some(tip_hash)` when the chain holds no invalid block;
+    /// the parent of its OLDEST invalid block otherwise
+    /// (`Diff.takeWhileOldest (not . isRejected)`); `None` when that parent
+    /// is not stored here (the truncated candidate is empty).
+    pub fn valid_prefix_tip(&self, tip_hash: &Hash32, invalid: &HashSet<Hash32>) -> Option<Hash32> {
+        if invalid.is_empty() {
+            return Some(*tip_hash);
+        }
+        // Oldest first.
+        let chain = self.walk_chain_back(tip_hash);
+        match chain.iter().position(|h| invalid.contains(h)) {
+            None => Some(*tip_hash),
+            Some(0) => None,
+            Some(oldest_invalid) => Some(chain[oldest_invalid - 1]),
+        }
+    }
+
     pub fn walk_chain_back(&self, tip_hash: &Hash32) -> Vec<Hash32> {
         let mut chain = Vec::new();
         let mut visited = HashSet::new();
@@ -3559,6 +3578,39 @@ mod tests {
         assert!(
             !db.candidate_contains_invalid(&h(1), &inv),
             "chain ending at h(1) does not reach h(2)"
+        );
+    }
+
+    /// `truncateRejectedBlocks` for one candidate: cut back to the parent of
+    /// the OLDEST invalid block, empty when that parent is not stored.
+    #[test]
+    fn test_valid_prefix_tip_cuts_before_the_oldest_invalid_block() {
+        let mut db = VolatileDB::new();
+        // h(1) → h(2) → h(3) → h(4) off immutable anchor h(0).
+        for i in 1..=4u8 {
+            db.add_block(h(i), 100 * i as u64, 10 * i as u64, h(i - 1), vec![i]);
+        }
+        let set = |v: &[u8]| v.iter().map(|&i| h(i)).collect::<HashSet<Hash32>>();
+        assert_eq!(db.valid_prefix_tip(&h(4), &set(&[])), Some(h(4)));
+        assert_eq!(
+            db.valid_prefix_tip(&h(4), &set(&[9])),
+            Some(h(4)),
+            "unrelated"
+        );
+        assert_eq!(
+            db.valid_prefix_tip(&h(4), &set(&[4])),
+            Some(h(3)),
+            "invalid tip"
+        );
+        assert_eq!(
+            db.valid_prefix_tip(&h(4), &set(&[3, 2])),
+            Some(h(1)),
+            "the OLDEST invalid block decides"
+        );
+        assert_eq!(
+            db.valid_prefix_tip(&h(4), &set(&[1])),
+            None,
+            "nothing valid is stored below the oldest invalid block"
         );
     }
 

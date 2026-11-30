@@ -7,10 +7,11 @@
 //! and is carried across verbatim; only the UTxO *tables* are re-encoded into
 //! the target backend's representation:
 //!
-//! - **→ mem**: stream the source LSM `ledger` snapshot into an in-memory
-//!   `UtxoSet` (the snapshot bincode then carries the UTxO inline).
+//! - **→ mem**: stream the source LSM store snapshot saved at the ledger
+//!   snapshot's tip (`slot-<S>`) into an in-memory `UtxoSet` (the snapshot
+//!   bincode then carries the UTxO inline).
 //! - **→ lsm**: stream the source in-memory `UtxoSet` into a fresh target LSM
-//!   store + `ledger` snapshot (the bincode then carries an empty `utxo_set`).
+//!   store + `slot-<S>` snapshot (the bincode then carries an empty `utxo_set`).
 //!
 //! Because both backends hold the *identical* UTxO set, the converted snapshot
 //! is observationally equivalent (same set → same ledger → same hashes).
@@ -18,9 +19,10 @@
 //! dugite asserts it via the round-trip equivalence test
 //! `convert_roundtrip_mem_lsm_mem_preserves_utxo_set` (below).
 //!
-//! The source is read through `UtxoStore::open_from_snapshot(.., "ledger")`,
-//! which opens the consistent point-in-time LSM snapshot (hard-linked SSTs) —
-//! so a conversion is safe to run even while the source node is live.
+//! The source is read through `UtxoStore::open_from_snapshot(.., "slot-<S>")`
+//! (or the fixed-name `ledger` snapshot of an earlier build), which opens the
+//! consistent point-in-time LSM snapshot (hard-linked SSTs) — so a conversion
+//! is safe to run even while the source node is live.
 
 use std::path::Path;
 
@@ -54,17 +56,38 @@ pub fn detect_source_backend(
     dugite_ledger::infer_backend_from_snapshot(state, source_db)
 }
 
-/// Open a source LSM `ledger` snapshot and stream every `(TxIn, TxOut)` into
-/// `sink`. Returns the number of entries streamed.
+/// Open the source LSM store snapshot saved at `state`'s tip and stream
+/// every `(TxIn, TxOut)` into `sink`. Returns the number of entries streamed.
+///
+/// The snapshot is the one named for the tip's slot, and its label must
+/// name the tip: a store snapshot of another block cannot stand for this
+/// ledger. A store of an earlier build has a single `ledger` snapshot
+/// instead, whose label may not carry a tip; it is used when no slot-named
+/// one exists, as that build's own start did.
 fn stream_source_lsm<F: FnMut(TransactionInput, TransactionOutput)>(
     source_db: &Path,
+    state: &LedgerState,
     mut sink: F,
 ) -> Result<u64> {
     let store_path = source_db.join("utxo-store");
-    let store = UtxoStore::open_from_snapshot(&store_path, "ledger").map_err(|e| {
+    let slot = state.tip.point.slot().map(|s| s.0).unwrap_or(0);
+    let slot_name = dugite_ledger::state::utxo_store_snapshot_name(slot);
+    let tip_label = dugite_ledger::state::utxo_snapshot_label(&state.tip.point);
+    let name = match dugite_ledger::state::utxo_store_snapshot_label(&store_path, &slot_name) {
+        Some(label) if label == tip_label => slot_name,
+        Some(label) => {
+            return Err(anyhow!(
+                "the UTxO store snapshot `{slot_name}` in {} is at another tip \
+                 ({label}) than the ledger snapshot ({tip_label})",
+                store_path.display(),
+            ))
+        }
+        None => dugite_ledger::state::LEGACY_UTXO_SNAPSHOT.to_string(),
+    };
+    let store = UtxoStore::open_from_snapshot(&store_path, &name).map_err(|e| {
         anyhow!(
-            "open source LSM `ledger` snapshot at {}: {e} \
-             (a snapshot is written on each epoch-boundary save)",
+            "open source LSM store snapshot `{name}` at {}: {e} \
+             (one is written with each ledger snapshot)",
             store_path.display()
         )
     })?;
@@ -114,7 +137,7 @@ pub fn convert_snapshot(
             match source_backend {
                 SnapshotBackend::DugiteLsm => {
                     let mut mem = UtxoSet::new();
-                    let n = stream_source_lsm(source_db, |i, o| mem.insert(i, o))?;
+                    let n = stream_source_lsm(source_db, &state, |i, o| mem.insert(i, o))?;
                     state.utxo.utxo_set = mem;
                     n
                 }
@@ -138,14 +161,19 @@ pub fn convert_snapshot(
                     n
                 }
                 SnapshotBackend::DugiteLsm => {
-                    stream_source_lsm(source_db, |i, o| store.insert(i, o))?
+                    stream_source_lsm(source_db, &state, |i, o| store.insert(i, o))?
                 }
             };
-            // Flush the memtable to a consistent on-disk `ledger` snapshot so the
-            // target node finds the UTxO on startup (cardano-lsm has no WAL).
+            // Flush the memtable to a consistent on-disk snapshot so the target
+            // node finds the UTxO on startup (cardano-lsm has no WAL). Named
+            // for the tip's slot and labelled with the tip, so startup pairs it
+            // with the ledger snapshot.
             store
-                .save_snapshot("ledger")
-                .map_err(|e| anyhow!("save target LSM `ledger` snapshot: {e}"))?;
+                .save_snapshot_labeled(
+                    &dugite_ledger::state::utxo_store_snapshot_name(slot),
+                    &dugite_ledger::state::utxo_snapshot_label(&state.tip.point),
+                )
+                .map_err(|e| anyhow!("save target LSM store snapshot: {e}"))?;
             // Replace the in-memory `utxo_set` with an empty, store-attached one so
             // the bincode carries an empty UTxO and `save_snapshot` tags it
             // `dugite-lsm`.
@@ -255,6 +283,13 @@ mod tests {
         );
         assert!(lsm.join("utxo-store").exists());
         assert_eq!(
+            dugite_ledger::state::utxo_store_snapshot_label(&lsm.join("utxo-store"), "slot-0"),
+            Some(dugite_ledger::state::utxo_snapshot_label(
+                &lsm_state.tip.point
+            )),
+            "the store snapshot is named for the tip's slot and labelled with the tip"
+        );
+        assert_eq!(
             dugite_ledger::SnapshotMeta::load(&lsm.join("ledger-snapshot.bin"))
                 .unwrap()
                 .backend,
@@ -287,5 +322,43 @@ mod tests {
                 .backend,
             "dugite-mem"
         );
+    }
+
+    /// A source store of an earlier build keeps its UTxO set in a single
+    /// snapshot named `ledger`: it is read when no slot-named one exists. A
+    /// slot-named one at another tip is refused.
+    #[test]
+    fn convert_reads_a_legacy_store_snapshot_and_refuses_another_tip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
+        for i in 0..20u32 {
+            state
+                .utxo
+                .utxo_set
+                .insert(mk_input(7, i), mk_output(2_000_000));
+        }
+        state
+            .save_snapshot(&src.join("ledger-snapshot.bin"))
+            .unwrap();
+        let lsm = tmp.path().join("lsm");
+        convert_snapshot(&src, &lsm, SnapshotBackend::DugiteLsm).unwrap();
+        let store = lsm.join("utxo-store");
+        let snaps = store.join("snapshots");
+        std::fs::rename(snaps.join("slot-0"), snaps.join("ledger")).unwrap();
+        let mem = tmp.path().join("mem");
+        let s = convert_snapshot(&lsm, &mem, SnapshotBackend::DugiteMem).unwrap();
+        assert_eq!(s.utxo_count, 20, "the legacy snapshot is read");
+
+        // A slot-named snapshot whose label names another tip.
+        {
+            let mut st = UtxoStore::open(&store).unwrap();
+            st.save_snapshot_labeled("slot-0", &format!("utxo tip=0:{}", "ab".repeat(32)))
+                .unwrap();
+        }
+        let err = convert_snapshot(&lsm, &tmp.path().join("mem2"), SnapshotBackend::DugiteMem)
+            .unwrap_err();
+        assert!(err.to_string().contains("another tip"), "{err}");
     }
 }

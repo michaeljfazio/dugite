@@ -538,6 +538,23 @@ pub enum GovernanceChange {
     IncrementProposalCount,
 }
 
+/// A reconstructed state, with the in-flight reward fold dropped as a
+/// restart drops it (#1284).
+///
+/// `epochs.rupd_fold` is transient (see `InFlightFold`): no delta records
+/// it, so a reconstruction would otherwise carry the copy in its base state,
+/// the anchor or a checkpoint. That copy may be from before an epoch
+/// boundary the target is past, and the next pulse would then resume the
+/// previous epoch's fold (`just_built_table` is false) against the rotated
+/// snapshots. Dropped, the next block rebuilds it from the target's frozen
+/// inputs, and the boundary completes whatever is left. Both yield the same
+/// reward update (`fold_incremental == fold_batch`), exactly as after a
+/// restart mid-epoch.
+fn without_reward_fold(mut state: LedgerState) -> LedgerState {
+    state.epochs.rupd_fold = Default::default();
+    state
+}
+
 // ─── Epoch transition ──────────────────────────────────────────────────────
 
 /// All scalar and collection changes made during an epoch transition.
@@ -576,6 +593,12 @@ pub struct EpochTransitionDelta {
     pub previous_epoch_nonce: Hash32,
     /// New last_epoch_block_nonce.
     pub last_epoch_block_nonce: Hash32,
+    /// `epochs.non_myopic` (`esNonMyopic`) after this transition (absolute
+    /// snapshot). Only the boundary writes it (`updateNonMyopic`, installed
+    /// from the reward update), and it cannot be rebuilt from current state:
+    /// each boundary decays the previous value. Without it a reconstruction
+    /// across a boundary holds the anchor's copy (#1284).
+    pub non_myopic: crate::state::non_myopic::NonMyopic,
     /// `consensus.extra_entropy` after this transition (Shelley `ppExtraEntropy`,
     /// set by a pre-Conway PP update and folded into the epoch nonce at TICKN).
     /// Only mutated inside `process_epoch_transition`, so an unconditional
@@ -914,7 +937,7 @@ impl LedgerSeq {
     /// `checkpoint_interval` blocks regardless of how many deltas exist.
     pub fn tip_state(&self) -> LedgerState {
         if self.deltas.is_empty() {
-            return (*self.anchor).clone_without_utxos();
+            return without_reward_fold((*self.anchor).clone_without_utxos());
         }
         self.state_at_index(self.deltas.len() - 1)
     }
@@ -946,7 +969,7 @@ impl LedgerSeq {
             let delta = &self.deltas[i];
             apply_delta_to_state(&mut state, delta);
         }
-        state
+        without_reward_fold(state)
     }
 
     /// Reconstruct the ledger state at a specific chain point within the
@@ -1666,6 +1689,7 @@ fn apply_epoch_transition_delta(state: &mut LedgerState, et: &EpochTransitionDel
     state.consensus.previous_epoch_nonce = et.previous_epoch_nonce;
     state.consensus.last_epoch_block_nonce = et.last_epoch_block_nonce;
     state.consensus.extra_entropy = et.extra_entropy;
+    state.epochs.non_myopic = et.non_myopic.clone();
     state.certs.stake_distribution = et.stake_distribution.clone();
 
     if et.pending_pp_updates_cleared {
