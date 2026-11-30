@@ -3237,6 +3237,44 @@ impl Node {
         cs.set_ledger_can_reach_origin(can);
     }
 
+    /// After the startup replay, bring a ledger that is behind the ChainDB
+    /// tip up to it, then publish the ledger tip on the forecast watch.
+    ///
+    /// The forecast horizon of ChainSync intake is `ledger tip + 3k/f`
+    /// (`forecast_park_or_disconnect`). It used to be re-seeded from the ChainDB
+    /// tip here (#742, #762) so a ledger left behind by a partial replay did not
+    /// park every peer. That let the horizon walk forward over a ledger that
+    /// never moved: each restart over a ChainDB ahead of the ledger moved the
+    /// anchor to where the previous run had fetched to. Haskell has no such
+    /// state: its ledger is the selected chain's, so the horizon is anchored on
+    /// it. Here the gap is closed instead, by replaying the stored blocks onto
+    /// the ledger (the gap-bridge), and the watch then follows the ledger only.
+    /// A ledger that cannot be brought up stays where it is, and so does the
+    /// horizon.
+    pub(crate) async fn catch_ledger_up_to_chain_db(&self) {
+        let chaindb_tip = self.chain_db.read().await.get_tip().point;
+        let ledger_slot = self
+            .ledger_state
+            .read()
+            .await
+            .tip
+            .point
+            .slot()
+            .map(|s| s.0)
+            .unwrap_or(0);
+        let chaindb_slot = chaindb_tip.slot().map(|s| s.0).unwrap_or(0);
+        if chaindb_slot > ledger_slot {
+            warn!(
+                ledger_slot,
+                chaindb_slot,
+                "Ledger tip is behind the ChainDB tip after replay: replaying the stored \
+                 blocks onto the ledger"
+            );
+            self.handle_rollback_inner(&chaindb_tip).await;
+        }
+        self.publish_view_now().await;
+    }
+
     /// Convenience: re-publish the view by taking the read lock and
     /// constructing from current state. Used by call sites that no
     /// longer hold the write lock when they want to refresh the view
@@ -3286,22 +3324,13 @@ impl Node {
             if let Some(slot) = tip.point.slot() {
                 self.metrics.set_slot(slot.0);
                 self.metrics.set_block_number(tip.block_number.0);
-                // #742: seed the ledger-tip watch with the ChainDB tip so the
-                // forecast-horizon admission gate (forecast_park_or_disconnect)
-                // measures incoming headers against the node's EFFECTIVE tip,
-                // not the stale snapshot tip. The startup volatile replay
-                // (reapply mode) advances the ledger toward this tip but never
-                // fires `ledger_tip_slot_tx` (publish_ledger_view runs only on
-                // the live apply path). Without this seed, a restart with a
-                // large fetched-ahead volatile gap (e.g. blocks fetched past a
-                // block whose apply then halted) parks EVERY incoming header on
-                // "beyond forecast horizon" against the snapshot tip and wedges
-                // the whole sync (observed live: restart from an epoch-511
-                // snapshot whose ChainDB had fetched ~172k slots ahead). Only an
-                // admission gate — apply-time validation stays authoritative and
-                // the genesis LoE still caps adoption, so an optimistic seed
-                // during the brief local replay is safe.
-                self.set_ledger_tip_watch(slot.0);
+                // The ledger-tip watch (the forecast-horizon gate's anchor) is NOT
+                // seeded from the ChainDB tip: the horizon is anchored on the
+                // LEDGER, as Haskell's is (`checkTime` forecasts from the ledger at
+                // the candidate's intersection with the selected chain). `Node::new`
+                // created the watch at the ledger tip and the post-replay publish
+                // below moves it with the ledger (#742's deadlock is closed by
+                // catching the ledger up to the ChainDB, #1251).
                 self.update_sync_progress(slot.0, &ls.slot_config).await;
                 // Era-aware tip-age computation (see Node::slot_to_wallclock_ms).
                 let slot_time_ms = self.slot_to_wallclock_ms(slot.0, &ls.slot_config).await;
@@ -3615,40 +3644,9 @@ impl Node {
             self.publish_ledger_view(&ls);
         }
 
-        // #762: the post-replay `publish_ledger_view` above sends the LEDGER
-        // tip on `ledger_tip_slot_tx`. When the replay only PARTIALLY advanced
-        // the ledger toward the ChainDB tip — chunk files that do not connect
-        // to the loaded snapshot, or an LSM fork-rollback to an earlier
-        // canonical snapshot — that ledger tip is BELOW the ChainDB tip, and
-        // the publish REGRESSES the #742 startup seed (which set tip_rx to the
-        // ChainDB tip). The per-peer forecast-horizon admission gate
-        // (forecast_park_or_disconnect) then measures every incoming header
-        // against the regressed, lower tip and parks them all → permanent
-        // wedge in genesis bulk-sync mode (self-heals only on a SECOND restart,
-        // once replay re-saved a snapshot at the ChainDB tip so nothing is
-        // replayed). The forecast gate is admission-only — apply-time
-        // validation and the genesis LoE stay authoritative — so seeding it at
-        // the node's actual block coverage (the ChainDB tip) is safe and
-        // correct. Never let tip_rx regress below the ChainDB tip after replay.
-        {
-            let chaindb_tip_slot = self
-                .chain_db
-                .read()
-                .await
-                .get_tip()
-                .point
-                .slot()
-                .map(|s| s.0)
-                .unwrap_or(0);
-            if chaindb_tip_slot > *self.ledger_tip_slot_tx.borrow() {
-                self.set_ledger_tip_watch(chaindb_tip_slot);
-                info!(
-                    chaindb_tip_slot,
-                    "Re-seeded ledger-tip watch to ChainDB tip after replay \
-                     (post-replay ledger tip lagged the ChainDB tip; #762)"
-                );
-            }
-        }
+        // The horizon must never run ahead of the ledger: a ChainDB that is
+        // ahead of the ledger is caught up (below), not used as the anchor.
+        self.catch_ledger_up_to_chain_db().await;
 
         // Enable strict verification (full crypto checks for new blocks).
         // After replay, we're at the chain tip from storage — enable strict
@@ -11744,6 +11742,8 @@ impl Node {
 mod body_binding_tests;
 #[cfg(test)]
 mod era_tag_tests;
+#[cfg(test)]
+mod ledger_anchor_tests;
 #[cfg(test)]
 mod rollback_window_tests;
 #[cfg(test)]
