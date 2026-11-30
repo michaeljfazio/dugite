@@ -986,6 +986,30 @@ mod tests {
         assert_eq!(errors.len(), 1, "nothing else is reported: {errors:?}");
     }
 
+    /// A missing reference input must not hide the multi-asset conservation
+    /// failure: Haskell reports `BadInputsUTxO` AND `ValueNotConserved` together
+    /// (neither short-circuits), and dugite raised the reference-input failure
+    /// AFTER Rule 3b before it joined the shared bad-inputs set.
+    #[test]
+    fn test_missing_reference_input_does_not_hide_multi_asset_imbalance() {
+        let (utxo_set, present) = make_simple_utxo_set();
+        let params = ProtocolParameters::mainnet_defaults();
+        let mut tx = make_simple_tx(present, 9_800_000, 200_000);
+        tx.body.reference_inputs = vec![txin_at(0x66, 0)];
+        tx.body.mint.insert(
+            Hash28::from_bytes([10u8; 28]),
+            BTreeMap::from([(AssetName::new(b"Token".to_vec()).unwrap(), 5i64)]),
+        );
+        let errors = validate_transaction(&tx, &utxo_set, &params, 100, 300, None).unwrap_err();
+        assert_eq!(bad_inputs(&errors).len(), 1, "{errors:?}");
+        assert!(
+            errors
+                .iter()
+                .any(|e| matches!(e, ValidationError::MultiAssetNotConserved { .. })),
+            "MultiAssetNotConserved must still be reported: {errors:?}"
+        );
+    }
+
     /// An input that is both spent and named as collateral is ONE member of the
     /// set, not two failures; spend, collateral and reference members merge into
     /// the one failure.

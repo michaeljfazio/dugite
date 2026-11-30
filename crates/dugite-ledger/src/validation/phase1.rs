@@ -1614,11 +1614,23 @@ pub(super) fn run_phase1_rules(
             }
         }
     }
-    for input in body.collateral.iter().chain(body.reference_inputs.iter()) {
+    for input in body.collateral.iter() {
         if utxo_set.lookup(input).is_none() {
             missing_inputs.insert(input);
         }
     }
+    // Rule 3b below used to run with a missing REFERENCE input pending, because that
+    // failure was raised later (Rule 9). It must stay reachable when the ONLY failure
+    // so far is a bad-inputs set made solely of reference inputs.
+    let only_reference_inputs_missing = {
+        let before = missing_inputs.len();
+        for input in body.reference_inputs.iter() {
+            if utxo_set.lookup(input).is_none() {
+                missing_inputs.insert(input);
+            }
+        }
+        before == 0 && !missing_inputs.is_empty()
+    };
     if !missing_inputs.is_empty() {
         errors.push(ValidationError::BadInputsUTxO(
             missing_inputs.into_iter().cloned().collect(),
@@ -1701,7 +1713,9 @@ pub(super) fn run_phase1_rules(
     // ------------------------------------------------------------------
     // Rule 3b: Multi-asset conservation
     // ------------------------------------------------------------------
-    if errors.is_empty() && (!body.mint.is_empty() || has_multi_assets_in_tx(tx, utxo_set)) {
+    if (errors.is_empty() || (only_reference_inputs_missing && errors.len() == 1))
+        && (!body.mint.is_empty() || has_multi_assets_in_tx(tx, utxo_set))
+    {
         use dugite_primitives::hash::PolicyId;
         use dugite_primitives::value::AssetName;
         use std::collections::BTreeMap;
