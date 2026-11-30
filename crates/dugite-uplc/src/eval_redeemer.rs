@@ -76,11 +76,16 @@ pub struct RedeemerEvalOutcome {
 /// [`crate::script_context::ScriptContextV3`] costs an O(1) refcount bump
 /// rather than a deep clone of the whole tx's inputs/outputs/certs/etc.
 ///
-/// Building lazily (on first redeemer of a given language, rather than
-/// eagerly for every language up front) preserves today's error-surfacing
-/// order byte-for-byte: a `PhaseTwoError` from populating a language's
-/// `TxInfo` still surfaces at exactly the point the first redeemer of that
-/// language would have hit it.
+/// A language's `TxInfo` is still built lazily, on the first redeemer of that
+/// language, but [`collect_redeemer_context`] now visits EVERY redeemer (in
+/// Haskell's `ScriptsNeeded` order) before any script is evaluated, so every
+/// language the tx uses is built, and any translation failure surfaces,
+/// before the first script runs (`collectPlutusScriptsWithContext`,
+/// `Alonzo/Plutus/Evaluate.hs:142-184`). The evaluation pass then finds each
+/// `TxInfo` already cached, so the TxInfo build costs the same as before. The
+/// V3/V4 `ScriptInfo` is NOT cached: it is built once in the collection pass
+/// and again when the redeemer's context is assembled, i.e. twice per V3/V4
+/// redeemer (for a spend that includes the witness-datum lookup).
 #[derive(Default)]
 pub(crate) struct TxInfoCache {
     v1: Option<Rc<crate::script_context::TxInfoV1>>,
@@ -142,6 +147,11 @@ impl TxInfoCache {
 /// every redeemer BEFORE evaluating any of them reproduces Haskell's
 /// `collectPlutusScriptsWithContext` (contexts first, scripts after). The built `TxInfo`
 /// lands in `tx_info_cache`, so the later evaluation pass reuses it for free.
+///
+/// The `ScriptInfo` build is included for fidelity with Haskell's `mkPlutusWithContext`,
+/// but no failure is reachable through it today (its only `Err` is an internal CBOR
+/// re-encode of an already-decoded datum), so it is the `TxInfo` build that does the
+/// collecting.
 ///
 /// Only translation is checked here. Script decoding and language availability stay in
 /// [`eval_resolved_redeemer`]: a script that will not decode is a script FAILURE in
@@ -1451,6 +1461,33 @@ mod tests {
             .next()
             .unwrap();
         (tx, resolved, resolved_redeemer)
+    }
+
+    /// The V3 arm of the collection pass builds the V3 `TxInfo` and reports its failure.
+    /// A reference input that is not in the resolved set cannot be translated.
+    #[test]
+    fn collect_context_v3_arm_builds_txinfo_and_reports_a_translation_failure() {
+        let script_cbor = trace_then_unit_v3_script("x");
+        let (tx, resolved, r) = minimal_v3_setup(script_cbor);
+        let sc = slot_cfg();
+
+        let mut cache = TxInfoCache::new();
+        collect_redeemer_context(&tx, &resolved, &r, &sc, &mut cache).expect("translates");
+        assert!(
+            cache.v3.is_some(),
+            "the V3 TxInfo is built by the collect pass"
+        );
+        assert!(cache.v1.is_none() && cache.v2.is_none());
+
+        let mut broken = tx.clone();
+        broken.body.reference_inputs = vec![dugite_primitives::transaction::TransactionInput {
+            transaction_id: dugite_primitives::hash::Hash::<32>([0x99; 32]),
+            index: 7,
+        }];
+        let mut cache = TxInfoCache::new();
+        let err = collect_redeemer_context(&broken, &resolved, &r, &sc, &mut cache)
+            .expect_err("an unresolved reference input cannot be translated");
+        assert!(cache.v3.is_none(), "{err:?}");
     }
 
     #[test]

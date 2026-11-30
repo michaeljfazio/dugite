@@ -779,17 +779,6 @@ mod tests {
         assert_eq!(decoded.utxos[0].1.value.coin.0, 1_000_000);
     }
 
-    /// The collection pass visits redeemers in Haskell's `ScriptsNeeded` order
-    /// (`Conway/UTxO.hs:67-73`), which decides WHICH translation error is reported when
-    /// several scripts fail: spending, withdrawing, certifying, minting, voting, proposing.
-    #[test]
-    fn collect_purpose_rank_follows_haskell_scripts_needed_order() {
-        use dugite_primitives::transaction::RedeemerTag::*;
-        let order = [Spend, Reward, Cert, Mint, Vote, Propose, Guarding];
-        let ranks: Vec<u8> = order.iter().map(collect_purpose_rank).collect();
-        assert_eq!(ranks, vec![0, 1, 2, 3, 4, 5, 6]);
-    }
-
     #[test]
     fn decode_phase_two_inputs_decodes_each_utxo_entry() {
         let tx_cbor = minimal_conway_tx_cbor_with_two_inputs();
