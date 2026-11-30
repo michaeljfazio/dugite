@@ -331,23 +331,15 @@ pub fn capture_phase2_work_item(
     }
 }
 
-/// When `DUGITE_PHASE2_DUMP_DIR` is set, write the exact CEK inputs of a tx to
-/// `<dir>/phase2-divergence-tx<idx>-<txid>.json` so a Phase-2 evaluation
-/// divergence (on-chain `is_valid=false` but dugite says the scripts pass — a
-/// `ValidationTagMismatch`) can be reproduced byte-for-byte offline. No-op when
-/// the env var is unset, so it is safe to leave wired in permanently.
-pub fn maybe_dump_phase2_divergence(item: &Phase2WorkItem) {
-    let dir = match std::env::var("DUGITE_PHASE2_DUMP_DIR") {
-        Ok(d) if !d.is_empty() => d,
-        _ => return,
-    };
+/// The self-contained JSON document `maybe_dump_phase2_divergence` writes.
+fn phase2_divergence_doc(item: &Phase2WorkItem) -> serde_json::Value {
     let hex = |b: &[u8]| -> String { b.iter().map(|x| format!("{x:02x}")).collect() };
     let pairs: Vec<serde_json::Value> = item
         .utxo_pairs
         .iter()
         .map(|(i, o)| serde_json::json!({ "input": hex(i), "output": hex(o) }))
         .collect();
-    let doc = serde_json::json!({
+    serde_json::json!({
         "tx_idx": item.tx_idx,
         "is_valid": item.is_valid,
         "tx_cbor": hex(&item.tx_cbor),
@@ -360,12 +352,31 @@ pub fn maybe_dump_phase2_divergence(item: &Phase2WorkItem) {
         // replay must guess the version and can misclassify the divergence
         // (wrong variant -> spurious budget / builtin failures).
         "protocol_major": item.protocol_major,
+        // The tx's real era (HFC era index). Phase-2 decodes the tx and its
+        // resolved outputs under this era's grammar and applies its era-gated
+        // translation rules (e.g. the Babbage PlutusV1 reference-input
+        // refusal), so a replay WITHOUT it re-probes newest-first and can
+        // reproduce a different verdict than the node produced.
+        "era": item.era.to_era_index(),
         // dugite SlotConfig -> dugite_uplc SlotConfig mapping (see apply.rs).
         "sc_network_start_unix_seconds": item.slot_config.zero_time / 1_000,
         "sc_slot_zero_offset": item.slot_config.zero_slot,
         "sc_slot_length_ms": item.slot_config.slot_length,
         "sc_safe_zone_horizon_slot": item.slot_config.safe_zone_horizon_slot,
-    });
+    })
+}
+
+/// When `DUGITE_PHASE2_DUMP_DIR` is set, write the exact CEK inputs of a tx to
+/// `<dir>/phase2-divergence-tx<idx>-<txid>.json` so a Phase-2 evaluation
+/// divergence (on-chain `is_valid=false` but dugite says the scripts pass — a
+/// `ValidationTagMismatch`) can be reproduced byte-for-byte offline. No-op when
+/// the env var is unset, so it is safe to leave wired in permanently.
+pub fn maybe_dump_phase2_divergence(item: &Phase2WorkItem) {
+    let dir = match std::env::var("DUGITE_PHASE2_DUMP_DIR") {
+        Ok(d) if !d.is_empty() => d,
+        _ => return,
+    };
+    let doc = phase2_divergence_doc(item);
     // Key the filename on a content hash of the tx so distinct divergences
     // across different blocks accumulate instead of overwriting each other
     // (the per-block `tx_idx` repeats every block). Same tx -> same file.
@@ -1030,7 +1041,7 @@ pub fn has_plutus_scripts(tx: &Transaction) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use dugite_primitives::hash::Hash32;
 
@@ -3090,7 +3101,7 @@ mod tests {
     /// A V1 spend (datum-hash locked) transaction carrying one reference input,
     /// as the CBOR a Babbage or Conway block would carry. Returns
     /// `(tx_cbor, utxo_set, tx)` with `tx.era` left for the caller to set.
-    fn build_v1_tx_with_reference_input(
+    pub(crate) fn build_v1_tx_with_reference_input(
         era: dugite_primitives::era::Era,
     ) -> (Transaction, crate::utxo::UtxoSet) {
         use dugite_primitives::address::{Address, EnterpriseAddress};
@@ -3250,5 +3261,71 @@ mod tests {
             "Conway V1 + reference input is unchanged: {:?}",
             result.err()
         );
+    }
+
+    /// The work item the block-apply loop captures for `tx` (parallel path).
+    #[cfg(feature = "parallel-verification")]
+    fn captured_item(tx: &Transaction, utxo_set: &crate::utxo::UtxoSet, pv: u32) -> Phase2WorkItem {
+        capture_phase2_work_item(
+            0,
+            tx,
+            utxo_set,
+            None,
+            (14_000_000, 2_000_000),
+            SlotConfig::preview(),
+            pv,
+        )
+    }
+
+    /// Block apply defaults to the parallel path
+    /// (`capture_phase2_work_item` -> `run_phase2_parallel`), NOT to the
+    /// sequential `evaluate_plutus_scripts`: the real era has to survive the
+    /// capture and reach the PlutusV1 reference-input rule there too.
+    #[cfg(feature = "parallel-verification")]
+    #[test]
+    fn test_parallel_path_babbage_v1_reference_input_fails_translation() {
+        let (tx, utxo_set) = build_v1_tx_with_reference_input(dugite_primitives::era::Era::Babbage);
+        let item = captured_item(&tx, &utxo_set, 8);
+        assert_eq!(item.era, dugite_primitives::era::Era::Babbage);
+        let outcomes = run_phase2_parallel(vec![item]);
+        match &outcomes[0].result {
+            Err(PlutusError::CollectError(msg)) => assert!(
+                msg.contains("ReferenceInputsNotSupported"),
+                "the Haskell error is ReferenceInputsNotSupported, got: {msg}"
+            ),
+            other => panic!("parallel path: Babbage V1 + reference input must fail: {other:?}"),
+        }
+    }
+
+    #[cfg(feature = "parallel-verification")]
+    #[test]
+    fn test_parallel_path_conway_v1_reference_input_still_passes() {
+        let (tx, utxo_set) = build_v1_tx_with_reference_input(dugite_primitives::era::Era::Conway);
+        let outcomes = run_phase2_parallel(vec![captured_item(&tx, &utxo_set, 9)]);
+        assert!(
+            outcomes[0].result.is_ok(),
+            "parallel path: Conway V1 + reference input is unchanged: {:?}",
+            outcomes[0].result
+        );
+    }
+
+    /// A divergence dump must carry the era, or an offline replay re-probes
+    /// newest-first and can reproduce a different verdict than the node did.
+    #[cfg(feature = "parallel-verification")]
+    #[test]
+    fn test_divergence_dump_records_the_real_era() {
+        for era in [
+            dugite_primitives::era::Era::Alonzo,
+            dugite_primitives::era::Era::Babbage,
+            dugite_primitives::era::Era::Conway,
+        ] {
+            let (tx, utxo_set) = build_v1_tx_with_reference_input(era);
+            let doc = phase2_divergence_doc(&captured_item(&tx, &utxo_set, 8));
+            assert_eq!(
+                doc["era"].as_u64(),
+                Some(u64::from(era.to_era_index())),
+                "{era:?}"
+            );
+        }
     }
 }

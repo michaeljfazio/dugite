@@ -516,7 +516,12 @@ pub(crate) fn decode_phase_two_inputs(
                 // (#730/#733).  Strictness for NEWLY CREATED outputs is
                 // enforced when the creating tx itself is decoded, not
                 // here.
-                if output_era_id >= 6 {
+                //
+                // Alonzo (era 4) is retried too: its array-only decoder
+                // rejects the map-shaped output that dugite re-encodes for a
+                // genesis-seeded UTxO (`raw_cbor: None`, e.g. an initial-funds
+                // or Byron-bootstrap output spent by an Alonzo tx).
+                if output_era_id == 4 || output_era_id >= 6 {
                     dugite_serialization::decode_transaction_output(5, output_cbor)
                         .map_err(|_| first_err)
                 } else {
@@ -714,6 +719,23 @@ mod tests {
             Era::Conway,
             "the era-less probe is newest-first"
         );
+    }
+
+    /// A genesis-seeded UTxO (`raw_cbor: None`) is re-encoded as a MAP-shaped
+    /// output whatever era the spending tx is in. An Alonzo tx resolves its
+    /// outputs through the array-only Alonzo decoder, which rejects that map;
+    /// the Babbage retry must therefore cover era 4 as well as era 6+.
+    #[test]
+    fn decode_phase_two_inputs_alonzo_tx_accepts_map_shaped_genesis_output() {
+        let tx_cbor = minimal_conway_tx_cbor();
+        let utxos = vec![(
+            make_input_cbor(0x11, 0),
+            make_conway_map_output_cbor(1_000_000),
+        )];
+        let decoded = decode_phase_two_inputs(Some(Era::Alonzo), &tx_cbor, &utxos, None)
+            .expect("an Alonzo tx must resolve a map-shaped output via the Babbage retry");
+        assert_eq!(decoded.tx.era, Era::Alonzo);
+        assert_eq!(decoded.utxos[0].1.value.coin.0, 1_000_000);
     }
 
     #[test]

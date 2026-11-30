@@ -13,7 +13,7 @@
 
 use std::fs;
 
-use dugite_uplc::phase_two::{eval_phase_two_raw, SlotConfig};
+use dugite_uplc::phase_two::{eval_phase_two_raw_for_era, SlotConfig};
 
 fn hexd(s: &str) -> Vec<u8> {
     hex::decode(s).expect("invalid hex in dump")
@@ -171,11 +171,21 @@ fn main() {
         safe_zone_horizon_slot: v["sc_safe_zone_horizon_slot"].as_u64(),
     };
     let major_pv = v["protocol_major"].as_u64().unwrap() as u32;
+    // The era the node evaluated the tx under. Dumps written before the era
+    // was recorded have no `era` key: those replay era-less (newest-first
+    // probe), exactly as before. A PRESENT but unknown era index is a corrupt
+    // dump, not a reason to silently fall back to the probe.
+    let era = v.get("era").filter(|e| !e.is_null()).map(|e| {
+        let idx = e.as_u64().expect("dump `era` must be an era index") as u16;
+        dugite_primitives::era::Era::from_era_index(idx)
+            .unwrap_or_else(|| panic!("dump `era` {idx} is not a known era index"))
+    });
 
     eprintln!(
-        "[replay] {} | pv={} tx_idx={} utxos={} budget(cpu={}, mem={})",
+        "[replay] {} | pv={} era={:?} tx_idx={} utxos={} budget(cpu={}, mem={})",
         path,
         major_pv,
+        era,
         v["tx_idx"],
         utxos.len(),
         budget.0,
@@ -184,7 +194,10 @@ fn main() {
 
     // Declared exUnits (= the Haskell-computed budget the submitter put on the
     // wire). Comparing dugite's consumed to this gives the exact over-charge.
-    match dugite_serialization::decode_transaction(6, &tx_cbor) {
+    match dugite_serialization::decode_transaction(
+        era.map_or(6, |e| e.to_era_index() as u16),
+        &tx_cbor,
+    ) {
         Ok(tx) => {
             for r in &tx.witness_set.redeemers {
                 eprintln!(
@@ -197,7 +210,8 @@ fn main() {
     }
 
     let mut obs = ();
-    match eval_phase_two_raw(
+    match eval_phase_two_raw_for_era(
+        era,
         &tx_cbor,
         &utxos,
         Some(&cost_models_cbor),

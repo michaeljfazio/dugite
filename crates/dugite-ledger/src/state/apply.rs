@@ -5261,6 +5261,43 @@ mod tests {
         );
     }
 
+    /// The block-apply loop's real consumer chain, parallel path: the tx
+    /// captured by `capture_phase2_work_item` -> `run_phase2_parallel` ->
+    /// `apply_phase2_outcomes`. A Babbage tx whose PlutusV1 script is run with a
+    /// reference input is a `ReferenceInputsNotSupported` collection error, and
+    /// so block-fatal; the same bytes labelled Conway are accepted. The only
+    /// thing separating the two verdicts is the era the work item carries.
+    #[cfg(feature = "parallel-verification")]
+    #[test]
+    fn test_parallel_apply_path_applies_the_real_era_to_v1_reference_inputs() {
+        use crate::plutus::tests::build_v1_tx_with_reference_input;
+        let drive = |era: Era, block_era: Era, pv: u32| {
+            let (tx, utxo_set) = build_v1_tx_with_reference_input(era);
+            let item = capture_phase2_work_item(
+                0,
+                &tx,
+                &utxo_set,
+                None,
+                (14_000_000, 2_000_000),
+                crate::plutus::SlotConfig::preview(),
+                pv,
+            );
+            let block = make_test_block(block_era, 100, 1, pv as u64, 0, vec![tx]);
+            apply_phase2_outcomes(&block, crate::plutus::run_phase2_parallel(vec![item]))
+        };
+        assert!(
+            matches!(
+                drive(Era::Babbage, Era::Babbage, 8),
+                Err(LedgerError::Phase2CollectErrors { .. })
+            ),
+            "a Babbage V1 tx with a reference input must reject the block"
+        );
+        assert!(
+            drive(Era::Conway, Era::Conway, 9).is_ok(),
+            "Conway keeps accepting the same shape"
+        );
+    }
+
     /// Deferred Phase-2 fatality decision — the consensus-critical verdict shared
     /// by the inline drain (Step 8d) and the cross-block deferred/pooled path
     /// (`apply_block_defer_phase2` → `run_phase2_parallel_pooled` →
