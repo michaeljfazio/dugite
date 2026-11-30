@@ -826,6 +826,8 @@ enum StoreAt {
     SnapshotSlot,
     /// A drain that crashed part-way, over what a genesis replay then wrote.
     PartialDrain,
+    /// A wipe that crashed after moving the store aside, half-deleted.
+    CrashedWipe,
 }
 
 struct SwitchImage {
@@ -963,7 +965,7 @@ async fn switch_image(n: usize, snap_after: usize, store_at: StoreAt) -> SwitchI
         index: 9,
     };
     match store_at {
-        StoreAt::Tip => {
+        StoreAt::Tip | StoreAt::CrashedWipe => {
             // The store of another run keeps no snapshot at this ledger's tip
             // (with one, the open would restore the store from it and mask
             // the layering).
@@ -1012,6 +1014,17 @@ async fn switch_image(n: usize, snap_after: usize, store_at: StoreAt) -> SwitchI
         !snapshot_set.iter().any(|(i, _)| *i == phantom),
         "control: the snapshot never held the phantom"
     );
+    if store_at == StoreAt::CrashedWipe {
+        // The state a crash part-way through deleting the store leaves: the
+        // store moved aside, its labelled snapshots gone, the rest still there.
+        let tomb = db.join(super::start_point::WIPE_TOMBSTONE);
+        std::fs::rename(&store_dir, &tomb).expect("move aside");
+        let _ = std::fs::remove_dir_all(tomb.join("snapshots"));
+        assert!(
+            !store_dir.exists() && tomb.is_dir(),
+            "control: half-deleted"
+        );
+    }
     SwitchImage {
         image,
         final_tip,
@@ -1040,6 +1053,14 @@ async fn assert_restart_converges(s: &SwitchImage) {
     assert!(
         o.utxo_matches,
         "the UTxO set after the restart must be exactly the live set"
+    );
+    assert!(
+        !c.image
+            .path()
+            .join("db")
+            .join(super::start_point::WIPE_TOMBSTONE)
+            .exists(),
+        "no wipe tombstone is left behind"
     );
     // `utxo_matches` compares against the live set, which never held the
     // phantom: equality means the phantom did not survive the conversion.
@@ -1077,17 +1098,37 @@ async fn mem_snapshot_over_a_store_that_agrees_converges() {
     assert_restart_converges(&s).await;
 }
 
+/// A wipe that crashed half-way: the store was moved aside and half deleted.
+/// The restart deletes the leftover and rebuilds from the snapshot.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_half_deleted_store_from_a_crashed_wipe_is_not_used() {
+    let s = switch_image(4, 0, StoreAt::CrashedWipe).await;
+    assert_restart_converges(&s).await;
+}
+
 /// If the stale store cannot be wiped, the node does not start: layering the
-/// snapshot over it would invent outputs.
+/// snapshot over it would invent outputs. The wipe is blocked here by a
+/// leftover tombstone that cannot be deleted (a read-only directory).
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unwipeable_stale_store_stops_the_node() {
     use std::os::unix::fs::PermissionsExt;
     let s = switch_image(4, 0, StoreAt::Tip).await;
-    let locked = s.image.path().join("db").join("utxo-store").join("locked");
+    let locked = s
+        .image
+        .path()
+        .join("db")
+        .join(super::start_point::WIPE_TOMBSTONE)
+        .join("locked");
     std::fs::create_dir_all(&locked).expect("mkdir");
     std::fs::write(locked.join("f"), b"x").expect("write");
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).expect("chmod");
+    // chmod does not stop root: skip where the directory is still writable.
+    if std::fs::write(locked.join("probe"), b"x").is_ok() {
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).ok();
+        eprintln!("skipped: running as a user that ignores directory permissions");
+        return;
+    }
     let r = super::era_tag_tests::try_build_node(s.image.path(), s.storage.clone());
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).expect("chmod back");
     let err = r.err().expect("Node::new must refuse to start");

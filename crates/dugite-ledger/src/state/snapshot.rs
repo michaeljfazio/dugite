@@ -1040,7 +1040,7 @@ impl LedgerState {
     ) -> Result<(), LedgerError> {
         let drains = !self.utxo.utxo_set.is_empty() && !self.utxo.utxo_set.has_store();
         if drains && store.holds_entries() {
-            return Err(LedgerError::EpochTransition(format!(
+            return Err(LedgerError::UtxoError(format!(
                 "refusing to drain {} inline UTxOs into a UTxO store that already holds \
                  entries: the two sets would be merged and the store's stale entries would \
                  become phantom outputs. The store must be empty: delete `utxo-store`, or \

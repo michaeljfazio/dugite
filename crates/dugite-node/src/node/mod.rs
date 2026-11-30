@@ -1821,6 +1821,8 @@ impl Node {
         );
         let store_dir = args.database_path.join("utxo-store");
         start_point::adopt_standalone_latest(&args.database_path);
+        // Before the store is read: a wipe that crashed leaves its tombstone.
+        start_point::remove_wipe_leftovers(&args.database_path);
         if lsm && store_dir.exists() {
             match dugite_ledger::state::migrate_legacy_utxo_store_snapshots(&store_dir) {
                 Ok(0) => {}
@@ -2204,14 +2206,23 @@ impl Node {
             if (ledger.tip.point == Point::Origin || wipe_utxo_store_before_replay)
                 && utxo_path.exists()
             {
+                let reason = if ledger.tip.point == Point::Origin {
+                    "the ledger is at origin (from-genesis replay)"
+                } else if !ledger.utxo.utxo_set.is_empty() {
+                    "the ledger snapshot carries its own UTxO set (in-memory snapshot converted \
+                     to the LSM backend)"
+                } else {
+                    "the store's value layout is not this binary's"
+                };
                 warn!(
                     path = %utxo_path.display(),
-                    "Ledger is at origin (from-genesis replay) but a UTxO store exists on disk — \
-                     wiping it so the replay rebuilds the UTxO set from an empty store. A stale \
-                     store would otherwise inflate sumCoinUTxO at the Byron→Shelley boundary and \
-                     drive the reserves recompute to 0 (MIR debit underflow panic)."
+                    reason,
+                    "A UTxO store exists on disk but {reason} — wiping it so the UTxO set is \
+                     rebuilt from an empty store. A stale store would otherwise be merged with \
+                     the rebuilt set (at the Byron→Shelley boundary it inflates sumCoinUTxO and \
+                     drives the reserves recompute to 0: MIR debit underflow panic)."
                 );
-                if let Err(e) = std::fs::remove_dir_all(&utxo_path) {
+                if let Err(e) = start_point::wipe_utxo_store(&utxo_path) {
                     // Fatal (#1285). Continuing would layer the snapshot's UTxO
                     // set, or the genesis set, over the stale store: phantom
                     // outputs the node would accept spends of. The wipe is
