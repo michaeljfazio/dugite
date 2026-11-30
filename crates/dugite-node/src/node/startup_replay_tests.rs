@@ -383,18 +383,33 @@ fn find_in_chunk_files(db: &std::path::Path, bytes: &[u8]) -> Option<(std::path:
 /// Replace the era tag of the block `cbor` inside the chunk file that holds
 /// it with one that names no era. The block stays one well-formed item of the
 /// same length at the same offset, so the chunk layout and the secondary
-/// index are untouched: only its decode fails.
-fn make_undecodable_in_chunk_files(db: &std::path::Path, cbor: &[u8]) {
+/// index are untouched: only its decode fails. With `record_crc`, the index
+/// entry's CRC is rewritten to match the damaged bytes, so the stored block
+/// looks intact to the CRC check: the shape of a decoder that refuses a block
+/// that really is on the chain.
+fn make_undecodable_in_chunk_files(db: &std::path::Path, cbor: &[u8], record_crc: bool) {
     use std::io::{Seek, SeekFrom, Write};
     assert_eq!(&cbor[..2], &[0x82, 0x07], "forged Conway block");
     let (path, at) = find_in_chunk_files(db, cbor).expect("the block is in a chunk file");
     let mut f = std::fs::OpenOptions::new()
         .write(true)
-        .open(path)
+        .open(&path)
         .expect("open chunk");
     f.seek(SeekFrom::Start(at as u64 + 1)).expect("seek");
     f.write_all(&[20]).expect("overwrite era tag");
     f.sync_all().expect("sync");
+    if record_crc {
+        let mut damaged = cbor.to_vec();
+        damaged[1] = 20;
+        let secondary = path.with_extension("secondary");
+        let mut index = std::fs::read(&secondary).expect("secondary index");
+        let entry = index
+            .chunks_exact_mut(56)
+            .find(|e| u64::from_be_bytes(e[0..8].try_into().unwrap()) == at as u64)
+            .expect("the index lists the block");
+        entry[12..16].copy_from_slice(&crc32fast::hash(&damaged).to_be_bytes());
+        std::fs::write(&secondary, index).expect("rewrite index");
+    }
 }
 
 /// Positive control: with the chunk files intact, startup replay brings the
@@ -421,12 +436,10 @@ async fn chunk_replay_of_an_intact_database_reaches_the_tip() {
     );
 }
 
-/// A block that is in a chunk file, listed by its secondary index, and does
-/// not decode: the ledger stops at the block before it and the node halts
-/// with a re-import hint. It does not step over the block, apply the ones
-/// after it, or fall through to the LSM replay that would.
-#[tokio::test(flavor = "multi_thread")]
-async fn chunk_replay_halts_at_a_listed_block_that_does_not_decode() {
+/// Corrupt the third block after the snapshot in the chunk files, replay, and
+/// return what the node halted with. Checks the ledger stopped at the block
+/// before it.
+async fn halt_message_after_corrupting_a_listed_block(record_crc: bool) -> String {
     let (crash, snapshot_tip, past) = crash_image_with_the_ledger_behind().await;
     let mut node = build_node(crash.path(), lsm_storage());
     assert_eq!(
@@ -442,20 +455,43 @@ async fn chunk_replay_halts_at_a_listed_block_that_does_not_decode() {
         find_in_chunk_files(&crash.path().join("db"), &past[bad + 1].2).is_some(),
         "a block after the corrupted one is in a chunk file"
     );
-    make_undecodable_in_chunk_files(&crash.path().join("db"), &past[bad].2);
+    make_undecodable_in_chunk_files(&crash.path().join("db"), &past[bad].2, record_crc);
 
     let (_shutdown_tx, shutdown_rx) = watch::channel(false);
     node.replay_ledger_from_storage(shutdown_rx).await;
 
     let halted = node.ledger_halted().expect("the node must halt");
-    assert!(
-        halted.contains("mithril-import") && halted.contains("does not decode"),
-        "halt names the corruption and the remedy: {halted}"
-    );
+    assert!(halted.contains("does not decode"), "{halted}");
     let (slot, hash, _) = &past[bad - 1];
     assert_eq!(
         node.ledger_state.read().await.tip.point,
         Point::Specific(SlotNo(*slot), *hash),
         "the ledger stops at the block before the undecodable one"
+    );
+    halted
+}
+
+/// A block that is in a chunk file, listed by its secondary index, and does
+/// not decode: the ledger stops at the block before it and the node halts
+/// with a re-import hint. It does not step over the block, apply the ones
+/// after it, or fall through to the LSM replay that would.
+#[tokio::test(flavor = "multi_thread")]
+async fn chunk_replay_halts_at_a_listed_block_that_does_not_decode() {
+    let halted = halt_message_after_corrupting_a_listed_block(false).await;
+    assert!(
+        halted.contains("mithril-import"),
+        "damaged bytes: the hint is to re-import: {halted}"
+    );
+}
+
+/// The same block, with the index CRC matching the stored bytes: the chunk is
+/// not damaged, the decoder refused a block that is on the chain, and
+/// re-importing the same bytes cannot help. The halt says to report it.
+#[tokio::test(flavor = "multi_thread")]
+async fn chunk_replay_halt_says_report_when_the_stored_block_is_intact() {
+    let halted = halt_message_after_corrupting_a_listed_block(true).await;
+    assert!(
+        halted.contains("report it") && !halted.contains("mithril-import"),
+        "intact bytes: the hint is to report the rejection: {halted}"
     );
 }

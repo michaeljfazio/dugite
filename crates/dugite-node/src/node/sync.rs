@@ -2798,10 +2798,12 @@ impl Node {
                 if e.downcast_ref::<crate::mithril::ChunkCorruption>()
                     .is_some() =>
             {
+                let corruption = e
+                    .downcast_ref::<crate::mithril::ChunkCorruption>()
+                    .expect("checked by the guard");
                 self.halt_ledger(
                     &format!("The Mithril chunk files cannot be replayed: {e}."),
-                    "Re-import the snapshot with `dugite-node mithril-import`, or restore \
-                     the database from a good copy.",
+                    corruption.remedy(),
                 );
             }
             Ok(_) => {}
