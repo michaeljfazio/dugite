@@ -28,14 +28,30 @@ fn ahead_hash() -> Hash32 {
 /// Store a block far above `tip` in the ChainDB (it does not decode, so the
 /// ledger can never apply it).
 async fn put_chain_db_ahead(h: &Harness, tip: (u64, Hash32)) -> u64 {
+    put_chain_db_ahead_as(h, tip, ahead_hash()).await
+}
+
+async fn put_chain_db_ahead_as(h: &Harness, tip: (u64, Hash32), hash: Hash32) -> u64 {
     let slot = tip.0 + 1_000;
     h.node
         .chain_db
         .write()
         .await
-        .add_block(ahead_hash(), SlotNo(slot), BlockNo(2), tip.1, vec![0xff])
+        .add_block(hash, SlotNo(slot), BlockNo(2), tip.1, vec![0xff])
         .expect("store");
     slot
+}
+
+/// Wait until the ChainDB selection ends at `point` (the cut happened).
+async fn wait_for_selection_at(h: &Harness, point: &Point) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while h.chain_db_tip_point().await != *point {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the cut never happened"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 async fn halted_within(h: &Harness, wait: Duration) -> bool {
@@ -103,7 +119,10 @@ async fn a_stuck_ledger_has_the_selection_cut_back_before_any_halt() {
         h.node.ledger_halted().is_none(),
         "the selection is cut back, the node keeps running"
     );
-    assert!(!h.node.chain_db.read().await.has_block(&ahead_hash()));
+    assert!(
+        h.node.chain_db.read().await.has_block(&ahead_hash()),
+        "the block stays stored (as a fork): Haskell's ChainSel never deletes stored blocks"
+    );
     assert_eq!(
         h.chain_db_tip_point().await,
         Point::Specific(SlotNo(tip.0), tip.1),
@@ -120,16 +139,9 @@ async fn a_ledger_still_stuck_after_the_cut_halts_the_node() {
     put_chain_db_ahead(&h, tip).await;
     let _tx = start(&h);
     // Wait for the cut.
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while h.node.chain_db.read().await.has_block(&ahead_hash()) {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the cut never happened"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    // The state recurs at the same ledger tip.
-    put_chain_db_ahead(&h, tip).await;
+    wait_for_selection_at(&h, &Point::Specific(SlotNo(tip.0), tip.1)).await;
+    // The state recurs at the same ledger tip (another block above it).
+    put_chain_db_ahead_as(&h, tip, Hash32::from_bytes([0xBB; 32])).await;
 
     assert!(
         halted_within(&h, Duration::from_secs(5)).await,
@@ -216,14 +228,7 @@ async fn a_lifted_loe_gives_the_ledger_a_full_timeout() {
     );
     // A ledger that stays stuck after the lift is acted on after a full timeout:
     // the selection is cut back to the ledger tip.
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while h.node.chain_db.read().await.has_block(&ahead_hash()) {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "a ledger that stays stuck after the lift must be acted on"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    wait_for_selection_at(&h, &Point::Specific(SlotNo(tip.0), tip.1)).await;
 }
 
 /// A node idle at tip for longer than the timeout, then a block that is the
@@ -336,9 +341,181 @@ async fn a_block_the_deferred_phase_2_flush_rejects_is_not_left_on_the_chain() {
             super::connection_lifecycle::PeerFailureKind::ProtocolFault
         )
     );
+}
+
+/// The cut reads the ledger tip before it takes the ChainDB write lock; the apply
+/// loop can advance the ledger in between. The cut must re-check under the lock
+/// and abandon: deleting blocks the ledger has applied would corrupt the node.
+/// Here a ChainDB read guard holds the cut waiting for the write lock until the
+/// ledger has applied the block that was ahead; the cut must then NOT run.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_cut_does_not_delete_a_block_the_ledger_applied_in_the_meantime() {
+    let (h, tip) = watched_harness().await;
+    let slot = put_chain_db_ahead(&h, tip).await;
     let _tx = start(&h);
+
+    // Hold the ChainDB for reading: the watchdog still observes, but its cut (a
+    // write) waits here once the count is reached.
+    let guard = h.node.chain_db.read().await;
+    tokio::time::sleep(TIMEOUT * 3).await;
+    // The apply loop catches up: the ledger now applies the block that was ahead.
+    h.node.ledger_state.write().await.tip.point = Point::Specific(SlotNo(slot), ahead_hash());
+    drop(guard);
+    tokio::time::sleep(TIMEOUT * 2).await;
+
     assert!(
-        !halted_within(&h, Duration::from_millis(800)).await,
-        "nothing is left for the watchdog"
+        h.node.chain_db.read().await.has_block(&ahead_hash()),
+        "a block the ledger has applied must not be cut out of the ChainDB"
+    );
+    assert_eq!(
+        h.chain_db_tip_point().await,
+        Point::Specific(SlotNo(slot), ahead_hash())
+    );
+    assert!(h.node.ledger_halted().is_none());
+}
+
+/// After the cut nothing is deleted and nothing is disconnected: the next block
+/// that extends the cut blocks reaches the real fetch path (`apply_fetched_block`),
+/// chain selection prefers the fork through them again, and the fork switch
+/// re-applies the blocks with the full ledger rules. The ledger then catches up.
+#[tokio::test(flavor = "multi_thread")]
+async fn after_the_cut_the_blocks_are_applied_again_when_a_child_arrives() {
+    let (mut h, b1) = watched_harness().await;
+    // B2: an honest block, stored and selected, that the ledger never applied.
+    let (s2, c2) = h
+        .honest_leader_block(Era::Conway, PV, b1.0 + 1, b1.0 + 200, 2, b1.1)
+        .await;
+    let b2 = h.decode(&c2).expect("decodes");
+    h.node
+        .chain_db
+        .write()
+        .await
+        .add_block(*b2.hash(), SlotNo(s2), b2.block_number(), b1.1, c2)
+        .expect("store");
+    let b1_point = Point::Specific(SlotNo(b1.0), b1.1);
+    assert_eq!(
+        h.chain_db_tip_point().await,
+        Point::Specific(SlotNo(s2), *b2.hash())
+    );
+    // B3, a child of B2, to be delivered afterwards.
+    let (s3, c3) = h
+        .honest_leader_block(Era::Conway, PV, s2 + 1, s2 + 200, 3, *b2.hash())
+        .await;
+    let _tx = start(&h);
+    wait_for_selection_at(&h, &b1_point).await;
+    assert!(h.node.ledger_halted().is_none(), "cut, not halted");
+    assert_eq!(
+        h.ledger_tip_point().await,
+        b1_point,
+        "the ledger is still at B1"
+    );
+
+    // The child arrives through the real fetch path.
+    let b3 = h.deliver(&c3).await;
+
+    assert_eq!(
+        h.ledger_tip_point().await,
+        Point::Specific(SlotNo(s3), *b3.hash()),
+        "B2 and B3 are applied again"
+    );
+    assert_eq!(h.chain_db_tip_point().await, h.ledger_tip_point().await);
+}
+
+/// The deferred Phase-2 flush (`flush_pending_phase2`, call site and all) finds a
+/// block-fatal collection error: the block must leave the chain, be cached
+/// invalid and its peer reported, not only the ledger rolled back.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_deferred_phase_2_flush_rejects_a_block_with_a_fatal_collect_error() {
+    use super::body_binding_tests::{forge_with, missing_input_spend};
+    let (mut h, tip) = watched_harness().await;
+    let (slot, _) = h
+        .honest_leader_block(Era::Conway, PV, tip.0 + 1, tip.0 + 200, 2, tip.1)
+        .await;
+    // A block that carries a transaction, so a work item has something to refer to.
+    let cbor = forge_with(&mut h, slot, 2, tip.1, vec![missing_input_spend()]).await;
+    let block = h.decode(&cbor).expect("decodes");
+    let peer: std::net::SocketAddr = "127.0.0.1:3556".parse().unwrap();
+    h.node
+        .stored_block_peers
+        .lock()
+        .record(block.hash(), &cbor, peer);
+    h.node
+        .chain_db
+        .write()
+        .await
+        .add_block(
+            *block.hash(),
+            SlotNo(slot),
+            block.block_number(),
+            tip.1,
+            cbor,
+        )
+        .expect("store");
+    let parent = Point::Specific(SlotNo(tip.0), tip.1);
+    assert_eq!(
+        h.chain_db_tip_point().await,
+        Point::Specific(SlotNo(slot), *block.hash())
+    );
+    // A deferred window of one block whose only transaction cannot be collected
+    // (no transaction bytes): `MissingTxCbor`, a block-fatal collect error in
+    // Babbage and later.
+    let item = dugite_ledger::plutus::Phase2WorkItem {
+        tx_idx: 0,
+        is_valid: true,
+        tx_cbor: Vec::new(),
+        utxo_pairs: Vec::new(),
+        cost_models_cbor: None,
+        max_ex: (1, 1),
+        slot_config: dugite_ledger::plutus::SlotConfig::default(),
+        protocol_major: 10,
+        era: Era::Conway,
+        utxo_complete: true,
+    };
+    h.node.pending_phase2 = vec![(Box::new(block.clone()), vec![item])];
+    h.node.pending_phase2_anchor = Some(parent.clone());
+    h.node.defer_phase2_window = 4;
+
+    h.node.flush_pending_phase2(false).await;
+
+    assert_eq!(
+        h.node.defer_phase2_window, 0,
+        "the flush reached its fatal arm"
+    );
+    assert_eq!(h.chain_db_tip_point().await, parent, "selection truncated");
+    assert!(h.is_marked_invalid(block.hash()).await, "cached invalid");
+    let (reported, kind) = h.peer_rx.try_recv().expect("the serving peer is reported");
+    assert_eq!(
+        (reported, kind),
+        (
+            peer,
+            super::connection_lifecycle::PeerFailureKind::ProtocolFault
+        )
+    );
+}
+
+/// A ledger tip BELOW the ImmutableDB tip is not cut: rolling the volatile chain
+/// back to a point that is not on it would drain the whole volatile chain. The
+/// node halts instead and the volatile chain is untouched.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ledger_below_the_immutable_tip_halts_without_a_cut() {
+    let (h, _imm) = super::ledger_anchor_tests::ledger_below_the_immutable_tip().await;
+    let before = h.chain_db_tip_point().await;
+    let volatile_before = h.node.chain_db.read().await.volatile_block_count();
+    assert!(volatile_before > 0);
+    let _tx = start(&h);
+
+    assert!(
+        halted_within(&h, Duration::from_secs(5)).await,
+        "the node must halt"
+    );
+    assert_eq!(
+        h.chain_db_tip_point().await,
+        before,
+        "the selection is untouched"
+    );
+    assert_eq!(
+        h.node.chain_db.read().await.volatile_block_count(),
+        volatile_before,
+        "the volatile chain is not drained"
     );
 }

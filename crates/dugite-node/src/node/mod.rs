@@ -7124,48 +7124,109 @@ impl Node {
                         let loe_active = gsm.borrow().loe_slot.is_some();
                         let behind = chaindb_slot > ledger_slot && !loe_active;
                         let stuck_ticks = state.observe(&ledger_point, behind);
+                        if recovered_at.as_ref().is_some_and(|p| *p != ledger_point) {
+                            // The ledger advanced since the last cut: the next stall is a
+                            // new one and earns its own cut.
+                            recovered_at = None;
+                        }
                         if stuck_ticks >= needed {
-                            let on_chain = match ledger_point.hash() {
-                                None => true,
-                                Some(h) => chain_db.read().await.is_on_chain(h),
-                            };
-                            // Defence in depth: before stopping the node, cut the
-                            // ChainDB selection back to the ledger tip when the
-                            // ledger's own block is on the chain. Whatever left the
-                            // selection ahead (a path that rejected a block without
-                            // truncating, a failed fork rollback) is dropped, and the
-                            // normal validated path fetches the blocks again. Once
-                            // per ledger tip: stuck again at the SAME tip after the
-                            // cut means the cut did not help, and the node halts.
-                            if on_chain && recovered_at.as_ref() != Some(&ledger_point) {
-                                let cut = {
-                                    let mut db = chain_db.write().await;
-                                    match db.rollback_to_point(&ledger_point) {
-                                        Ok(removed) => {
-                                            db.remove_volatile_blocks_durable(&removed);
-                                            Some(removed.len())
-                                        }
-                                        Err(e) => {
-                                            error!(error = %e, "Could not cut the ChainDB selection back to the ledger tip");
-                                            None
+                            // Defence in depth: before stopping the node, cut the ChainDB
+                            // SELECTION back to the ledger tip. Whatever left the
+                            // selection ahead of the ledger (a path that rejected a block
+                            // without truncating, a failed fork rollback) is dropped from
+                            // the selection only: the blocks stay stored as a fork, as in
+                            // Haskell's ChainSel (`ChainSel.hs:1318-1321, 1365-1370`
+                            // truncate and mark invalid; they never delete stored
+                            // blocks). The next block that extends them makes chain
+                            // selection prefer that fork again and the fork switch
+                            // re-applies it with the full ledger rules, so a block that
+                            // really is bad is then rejected, cached and its peer
+                            // punished by the normal path. Nothing is deleted, so a
+                            // `!connects_to_tip` child of a cut block, or an
+                            // `AlreadyKnown` redelivery, cannot strand the node.
+                            //
+                            // The ledger tip was read earlier and the apply loop may have
+                            // moved it since, so everything is decided UNDER the ChainDB
+                            // write lock with a ledger read guard (which keeps the apply
+                            // loop from advancing) held for the whole cut: the tip must
+                            // still be the one observed, and must be on the volatile
+                            // selected chain or be the ImmutableDB tip (a ledger tip
+                            // below the ImmutableDB tip would make the rollback drain the
+                            // whole volatile chain). Lock order chain_db -> ledger as the
+                            // gap-bridge takes them; the ledger and fragment locks are
+                            // `try_`, so the watchdog never waits on a lock the apply
+                            // loop holds while it holds the ChainDB: a busy lock means
+                            // the node is applying, not stuck.
+                            enum Cut {
+                                Moved,
+                                Done(usize),
+                                Halt { on_chain: bool },
+                            }
+                            let cut = {
+                                let mut db = chain_db.write().await;
+                                match (ledger.try_read(), fragment.try_write()) {
+                                    (Ok(ls), Ok(mut frag)) => {
+                                        let tip = ls.tip.point.clone();
+                                        if tip != ledger_point {
+                                            Cut::Moved
+                                        } else {
+                                            let imm = db.get_immutable_tip_point();
+                                            let imm_slot = imm
+                                                .as_ref()
+                                                .and_then(|p| p.slot())
+                                                .map(|s| s.0)
+                                                .unwrap_or(0);
+                                            let on_chain = match tip.hash() {
+                                                None => true,
+                                                Some(h) => db.is_on_chain(h),
+                                            };
+                                            let cuttable = match &tip {
+                                                Point::Origin => imm.is_none(),
+                                                Point::Specific(slot, _) => {
+                                                    imm.as_ref() == Some(&tip)
+                                                        || (on_chain && slot.0 > imm_slot)
+                                                }
+                                            };
+                                            if !cuttable || recovered_at.as_ref() == Some(&tip) {
+                                                Cut::Halt { on_chain }
+                                            } else {
+                                                match db.rollback_to_point(&tip) {
+                                                    Ok(removed) => {
+                                                        frag.rollback_to(&tip);
+                                                        Cut::Done(removed.len())
+                                                    }
+                                                    Err(e) => {
+                                                        error!(error = %e, "Could not cut the ChainDB selection back to the ledger tip");
+                                                        Cut::Halt { on_chain }
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
-                                };
-                                if let Some(blocks) = cut {
-                                    fragment.write().await.rollback_to(&ledger_point);
+                                    // Busy: the apply loop holds the ledger or the fragment.
+                                    _ => Cut::Moved,
+                                }
+                            };
+                            let on_chain = match cut {
+                                Cut::Moved => {
+                                    state = LedgerBehindTicks::default();
+                                    continue;
+                                }
+                                Cut::Done(blocks) => {
                                     warn!(
                                         ledger_slot,
                                         chaindb_slot,
                                         blocks,
                                         "The ledger sat behind the ChainDB tip without moving: cut \
-                                         the selection back to the ledger tip and dropped the \
-                                         stored blocks above it (they are fetched and validated again)"
+                                         the selection back to the ledger tip (the stored blocks \
+                                         stay as a fork and are re-evaluated when a child arrives)"
                                     );
                                     recovered_at = Some(ledger_point.clone());
                                     state = LedgerBehindTicks::default();
                                     continue;
                                 }
-                            }
+                                Cut::Halt { on_chain } => on_chain,
+                            };
                             // A restart re-validates the stored chain from the ledger
                             // snapshot and drops what the ledger rejects, which clears
                             // a ledger that sits ON the chain. A ledger tip that is not
@@ -9074,7 +9135,18 @@ impl Node {
                 // later un-confirmed block in the window via the LedgerSeq path.
                 match prev_confirmed {
                     Some(rb) => {
-                        let _ = self.handle_ledger_rollback(&rb).await;
+                        if !self.handle_ledger_rollback(&rb).await {
+                            // The ledger could not be put back at the last confirmed
+                            // block: truncating the selection under it would leave the
+                            // two disagreeing in the other direction. Stop.
+                            self.halt_ledger(
+                                "The deferred Phase-2 flush found a block-fatal block but the \
+                                 ledger could not be rolled back to the last confirmed block.",
+                                "Restart the node: the startup replay re-validates the stored blocks.",
+                            );
+                            self.defer_phase2_window = 0;
+                            return;
+                        }
                         // The synchronous path (`apply_fetched_block`) caches the
                         // block invalid, truncates the selected chain to its parent
                         // and punishes the peer. Rolling back the ledger alone left
