@@ -12740,6 +12740,8 @@ mod forge_fork_replay_tests;
 #[cfg(test)]
 mod fork_reselect_tests;
 #[cfg(test)]
+mod gap_bridge_tests;
+#[cfg(test)]
 mod genesis_extra_config_tests;
 #[cfg(test)]
 mod genesis_startup_tests;
