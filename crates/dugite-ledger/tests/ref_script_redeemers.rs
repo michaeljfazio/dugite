@@ -962,3 +962,367 @@ fn unprovided_vote_and_propose_scripts_are_refused_by_apply_block() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// `is_valid = false` transactions are Phase-1 validated (#1184)
+// ---------------------------------------------------------------------------
+//
+// Haskell's LEDGER rule runs UTXOW (so UTXO and UTXOS) for BOTH tags and only
+// the certificate, withdrawal and governance rules for `IsValid True`
+// (cardano-ledger f649f975, `Alonzo/Rules/Ledger.hs` L119-139,
+// `Conway/Rules/Ledger.hs` L360-440). UTXOW's needed key witnesses include the
+// COLLATERAL inputs (`Babbage/TxBody.hs` L223-229 `spendableInputsTxBodyF`).
+//
+// dugite ran the validator only for `is_valid = true`, so an `is_valid = false`
+// transaction whose collateral input belonged to someone else and carried no
+// witness consumed that UTxO, and with a `collateral_return` it paid the value to
+// the block producer.
+
+/// The victim's key hash: nothing in any transaction below signs for it.
+const VICTIM_KEY: [u8; 28] = [0xAA; 28];
+
+const ROWS: [Row; 2] = [CONWAY10_V3, BABBAGE_V2];
+const PROVISIONS: [Provision; 3] = [
+    Provision::Witness,
+    Provision::RefInput,
+    Provision::SpentInput,
+];
+
+fn victim_out(coin: u64) -> TransactionOutput {
+    let mut o = other_out(coin, None);
+    o.address = Address::Enterprise(EnterpriseAddress {
+        network: NetworkId::Mainnet,
+        payment: Credential::VerificationKey(Hash28::from_bytes(VICTIM_KEY)),
+    });
+    o
+}
+
+/// The honest `is_valid = false` transaction: a script-locked spend whose script
+/// fails, with the producer's OWN (witnessed) collateral.
+fn honest_invalid(row: Row, provision: Provision) -> Built {
+    let mut b = build(row, Purpose::Spend, provision, true, true);
+    b.tx.is_valid = false;
+    b
+}
+
+/// The attack: the same transaction, but its collateral is the victim's UTxO (no
+/// witness anywhere) and the `collateral_return` pays the remainder to the
+/// attacker. Returns the victim input and the attacker's output.
+fn steal_collateral(b: &mut Built) -> (TransactionInput, TransactionInput) {
+    let victim = txin(0x30);
+    b.utxos.push((victim.clone(), victim_out(10_000_000)));
+    b.tx.body.collateral = vec![victim.clone()];
+    // 10 ADA of collateral less 7 ADA returned = 3 ADA = 150% of the 2 ADA fee.
+    b.tx.body.collateral_return = Some(other_out(7_000_000, None));
+    let attacker_out = TransactionInput {
+        transaction_id: b.tx.hash,
+        index: b.tx.body.outputs.len() as u32,
+    };
+    (victim, attacker_out)
+}
+
+/// A key-only transaction: no script, no redeemer, no `script_data_hash`.
+fn plain_invalid(row: Row) -> Built {
+    let mut b = build(row, Purpose::Spend, Provision::Witness, true, false);
+    // Replace the script spend by a spend of the key-locked funding input.
+    let fund = txin(0x10);
+    b.tx.body.inputs = vec![fund.clone()];
+    b.tx.body.outputs = vec![other_out(FUND_VALUE - FEE, None)];
+    b.tx.body.script_data_hash = None;
+    b.tx.body.collateral = vec![];
+    b.tx.witness_set.redeemers = vec![];
+    b.tx.witness_set.plutus_v2_scripts = vec![];
+    b.tx.witness_set.plutus_v3_scripts = vec![];
+    b.spent = fund;
+    b.tx.is_valid = false;
+    b
+}
+
+fn hex_of(bytes: [u8; 28]) -> String {
+    Hash28::from_bytes(bytes).to_hex()
+}
+
+fn assert_theft_refused(
+    label: &str,
+    b: &Built,
+    row: Row,
+    victim: &TransactionInput,
+    attacker_out: &TransactionInput,
+) {
+    let mut ledger = ledger_for(b, row);
+    let err = ledger
+        .apply_block(
+            &block_of(b.tx.clone(), row.era, row.pv),
+            BlockValidationMode::ValidateAll,
+        )
+        .expect_err(&format!(
+            "{label}: apply_block(ValidateAll) must refuse the block"
+        ));
+    let err = format!("{err:?}");
+    assert!(
+        err.contains("Missing VKey witness for input credential")
+            && err.contains(&hex_of(VICTIM_KEY)),
+        "{label}: the refusal names the victim's missing witness: {err}"
+    );
+    assert!(
+        ledger.utxo.utxo_set.contains(victim),
+        "{label}: the victim's UTxO must survive the refused block"
+    );
+    assert!(
+        !ledger.utxo.utxo_set.contains(attacker_out),
+        "{label}: the attacker's collateral-return output must not exist"
+    );
+    assert!(
+        ledger.utxo.utxo_set.contains(&b.spent),
+        "{label}: nothing else is consumed either"
+    );
+}
+
+/// (a) An unwitnessed collateral input owned by someone else, with a
+/// `collateral_return` to the attacker, in an `is_valid = false` transaction that
+/// carries redeemers: the block is refused and the victim's UTxO survives.
+#[test]
+fn invalid_tx_with_unwitnessed_foreign_collateral_is_refused_by_apply_block() {
+    for row in ROWS {
+        for provision in PROVISIONS {
+            let mut b = honest_invalid(row, provision);
+            let (victim, attacker_out) = steal_collateral(&mut b);
+            assert_theft_refused(
+                &format!("{row:?} {provision:?}"),
+                &b,
+                row,
+                &victim,
+                &attacker_out,
+            );
+        }
+    }
+}
+
+/// (b) The same theft with no redeemers at all (a key-only transaction).
+#[test]
+fn invalid_tx_with_no_redeemers_and_foreign_collateral_is_refused_by_apply_block() {
+    for row in ROWS {
+        let mut b = plain_invalid(row);
+        let (victim, attacker_out) = steal_collateral(&mut b);
+        assert!(b.tx.witness_set.redeemers.is_empty());
+        assert_theft_refused(
+            &format!("{row:?} no redeemers"),
+            &b,
+            row,
+            &victim,
+            &attacker_out,
+        );
+    }
+}
+
+/// (d) The honest `is_valid = false` transaction still applies and consumes
+/// exactly its collateral: the witnessed collateral input is spent, the script
+/// input the transaction named is not, and the collateral return exists.
+#[test]
+fn properly_witnessed_invalid_tx_still_applies_and_consumes_collateral() {
+    for row in ROWS {
+        for provision in PROVISIONS {
+            let mut b = honest_invalid(row, provision);
+            let collateral = b.tx.body.collateral[0].clone();
+            // A return output as well: the witnessed producer gets 7 ADA back.
+            b.tx.body.collateral_return = Some(vkey_out(Value::lovelace(7_000_000), None));
+            let ret = TransactionInput {
+                transaction_id: b.tx.hash,
+                index: b.tx.body.outputs.len() as u32,
+            };
+            let mut ledger = ledger_for(&b, row);
+            ledger
+                .apply_block(
+                    &block_of(b.tx.clone(), row.era, row.pv),
+                    BlockValidationMode::ValidateAll,
+                )
+                .unwrap_or_else(|e| {
+                    panic!("{row:?} {provision:?}: an honest invalid tx applies: {e}")
+                });
+            assert!(
+                !ledger.utxo.utxo_set.contains(&collateral),
+                "{row:?} {provision:?}: the collateral is consumed"
+            );
+            assert!(
+                ledger.utxo.utxo_set.contains(&b.spent),
+                "{row:?} {provision:?}: the regular input is not"
+            );
+            assert!(
+                ledger.utxo.utxo_set.contains(&ret),
+                "{row:?} {provision:?}: the collateral return exists"
+            );
+            assert!(
+                !ledger.utxo.utxo_set.contains(&TransactionInput {
+                    transaction_id: b.tx.hash,
+                    index: 0,
+                }),
+                "{row:?} {provision:?}: the regular outputs do not"
+            );
+        }
+    }
+}
+
+/// Certificates of an `is_valid = false` transaction are not checked, nor applied.
+/// Conway: a wrong-deposit stake registration (CERTS). Both eras: a delegation to
+/// a pool nobody registered (DELEG). The same transaction tagged `is_valid = true`
+/// is refused for both, so the skip is the tag's doing.
+#[test]
+fn invalid_tx_with_bad_certificates_still_applies() {
+    for row in ROWS {
+        let mut b = honest_invalid(row, Provision::Witness);
+        let key_deposit = b.params.key_deposit.0;
+        b.tx.body.certificates = vec![Certificate::StakeDelegation {
+            credential: Credential::VerificationKey(key_hash()),
+            pool_hash: Hash28::from_bytes([0x77; 28]),
+        }];
+        if row.era == Era::Conway {
+            b.tx.body
+                .certificates
+                .push(Certificate::ConwayStakeRegistration {
+                    credential: Credential::VerificationKey(key_hash()),
+                    deposit: Lovelace(key_deposit + 1),
+                });
+            // UTXO's balance runs for both tags and counts the declared deposit.
+            b.tx.body.outputs[0].value.coin = Lovelace(SCRIPT_VALUE - FEE - (key_deposit + 1));
+        }
+
+        // The valid twin: refused, and the reasons are the certificate rules.
+        let mut twin = Built {
+            utxos: b.utxos.clone(),
+            tx: b.tx.clone(),
+            params: b.params.clone(),
+            spent: b.spent.clone(),
+        };
+        twin.tx.is_valid = true;
+        let ledger = ledger_for(&twin, row);
+        let errors = validate_transaction_with_context(
+            &twin.tx,
+            &twin.utxo_set(),
+            &twin.params,
+            100,
+            600,
+            Some(&SlotConfig::preview()),
+            ledger.mempool_validation_context(),
+        )
+        .expect_err("a valid-tagged tx with bad certificates is refused");
+        assert!(
+            errors
+                .iter()
+                .any(|e| matches!(e, ValidationError::DelegateePoolNotRegistered { .. })),
+            "{row:?}: control fires the DELEG predicate: {errors:?}"
+        );
+        if row.era == Era::Conway {
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| matches!(e, ValidationError::StakeRegistrationDepositMismatch { .. })),
+                "{row:?}: control fires the CERTS deposit predicate: {errors:?}"
+            );
+        }
+
+        let mut ledger = ledger_for(&b, row);
+        ledger
+            .apply_block(
+                &block_of(b.tx.clone(), row.era, row.pv),
+                BlockValidationMode::ValidateAll,
+            )
+            .unwrap_or_else(|e| panic!("{row:?}: an invalid tx's certificates are skipped: {e}"));
+        assert!(
+            ledger.certs.stake_key_deposits.is_empty() && ledger.certs.reward_accounts.is_empty(),
+            "{row:?}: and not applied"
+        );
+    }
+}
+
+/// No failure of a rule Haskell runs only for `IsValid True` may reach an
+/// `is_valid = false` transaction, whatever certificates, withdrawals, votes and
+/// proposals it carries. The same transaction tagged valid raises them, which
+/// proves the transaction exercises the rules.
+#[test]
+fn invalid_tx_raises_no_certificate_or_governance_failure() {
+    for row in ROWS {
+        let mut b = honest_invalid(row, Provision::Witness);
+        let cred = |n: u8| Credential::VerificationKey(Hash28::from_bytes([n; 28]));
+        b.tx.body.certificates = vec![
+            Certificate::StakeDeregistration(cred(1)),
+            Certificate::StakeDelegation {
+                credential: cred(2),
+                pool_hash: Hash28::from_bytes([0x78; 28]),
+            },
+            Certificate::PoolRetirement {
+                pool_hash: Hash28::from_bytes([0x79; 28]),
+                epoch: 0,
+            },
+        ];
+        // A withdrawal from an account that does not exist.
+        let mut ra = vec![0xE1u8];
+        ra.extend_from_slice(&[3u8; 28]);
+        b.tx.body.withdrawals.insert(ra, Lovelace(5));
+        if row.era == Era::Conway {
+            b.tx.body.certificates.extend([
+                Certificate::RegDRep {
+                    credential: cred(4),
+                    deposit: Lovelace(1),
+                    anchor: None,
+                },
+                Certificate::UnregDRep {
+                    credential: cred(5),
+                    refund: Lovelace(1),
+                },
+                Certificate::CommitteeHotAuth {
+                    cold_credential: cred(6),
+                    hot_credential: cred(7),
+                },
+            ]);
+            b.tx.body.treasury_value = Some(Lovelace(123));
+            b.tx.body
+                .proposal_procedures
+                .push(guardrail_proposal(Hash28::from_bytes([9; 28])));
+            let mut votes = BTreeMap::new();
+            votes.insert(
+                GovActionId {
+                    transaction_id: Hash32::from_bytes([0x21; 32]),
+                    action_index: 0,
+                },
+                VotingProcedure {
+                    vote: Vote::Yes,
+                    anchor: None,
+                },
+            );
+            b.tx.body
+                .voting_procedures
+                .insert(Voter::DRep(cred(8)), votes);
+        }
+        let ledger = ledger_for(&b, row);
+        let run_with = |valid: bool| {
+            let mut tx = b.tx.clone();
+            tx.is_valid = valid;
+            validate_transaction_with_context(
+                &tx,
+                &b.utxo_set(),
+                &b.params,
+                100,
+                600,
+                Some(&SlotConfig::preview()),
+                ledger.mempool_validation_context(),
+            )
+            .expect_err("the transaction has other (UTXOW) failures")
+        };
+        let valid_errors = run_with(true);
+        let valid_only = valid_errors
+            .iter()
+            .filter(|e| e.runs_only_for_valid_tx())
+            .count();
+        let expected_min = if row.era == Era::Conway { 8 } else { 3 };
+        assert!(
+            valid_only >= expected_min,
+            "{row:?}: the control raises the certificate/governance failures ({valid_only}): \
+             {valid_errors:?}"
+        );
+        let invalid_errors = run_with(false);
+        assert!(
+            !invalid_errors.iter().any(|e| e.runs_only_for_valid_tx()),
+            "{row:?}: an invalid tx raises none of them: {invalid_errors:?}"
+        );
+    }
+}

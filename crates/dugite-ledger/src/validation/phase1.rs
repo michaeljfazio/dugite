@@ -1122,6 +1122,14 @@ pub(super) fn run_phase1_rules(
 ) {
     let body = &tx.body;
 
+    // The certificate and governance rules (DELEGS/CERTS/POOL/GOV) run only for
+    // an `is_valid = true` transaction; UTXOW, UTXO and UTXOS run for both tags.
+    // Each predicate below that belongs to the first group is gated on this. See
+    // the note in `validate_transaction_with_pools` for the Haskell source, and
+    // `ValidationError::runs_only_for_valid_tx` for the classification of every
+    // failure.
+    let cert_gov_rules_run = tx.is_valid;
+
     // Did every input resolve to a UTxO?
     //
     // #1030 item 1: the precondition for the checks that need input VALUES
@@ -1281,7 +1289,7 @@ pub(super) fn run_phase1_rules(
     // past or current epoch). Skipped when `current_epoch` is not
     // provided (mempool admission without epoch context).
     // ------------------------------------------------------------------
-    if let Some(epoch) = current_epoch {
+    if let Some(epoch) = current_epoch.filter(|_| cert_gov_rules_run) {
         for cert in &body.certificates {
             if let Certificate::PoolRetirement {
                 epoch: retirement_epoch,
@@ -1322,7 +1330,7 @@ pub(super) fn run_phase1_rules(
     //
     // Reference: `Conway.Rules.Deleg.conwayDelegTransition` (issue #785).
     // ------------------------------------------------------------------
-    if params.protocol_version_major >= 9 {
+    if params.protocol_version_major >= 9 && cert_gov_rules_run {
         for cert in &body.certificates {
             let deposit = match cert {
                 Certificate::ConwayStakeRegistration { deposit, .. } => Some(deposit),
@@ -1363,7 +1371,7 @@ pub(super) fn run_phase1_rules(
     // certificate tag is used.  Pre-Conway `StakeDeregistration` (tag 1)
     // implicitly refunds `key_deposit` without carrying an explicit amount.
     // ------------------------------------------------------------------
-    if params.protocol_version_major >= 9 {
+    if params.protocol_version_major >= 9 && cert_gov_rules_run {
         for cert in &body.certificates {
             if let Certificate::ConwayStakeDeregistration { credential, refund } = cert {
                 let key = credential.to_typed_hash32();
@@ -1390,7 +1398,7 @@ pub(super) fn run_phase1_rules(
     // Reference: Haskell `StakePoolCostTooLowPOOL` in
     // `cardano-ledger-shelley:Cardano.Ledger.Shelley.Rules.Pool`.
     // ------------------------------------------------------------------
-    for cert in &body.certificates {
+    for cert in body.certificates.iter().filter(|_| cert_gov_rules_run) {
         if let Certificate::PoolRegistration(pool_params) = cert {
             if pool_params.cost.0 < params.min_pool_cost.0 {
                 errors.push(ValidationError::StakePoolCostTooLow {
@@ -1442,7 +1450,7 @@ pub(super) fn run_phase1_rules(
     // Reference: Haskell `PoolMedataHashTooBig` in
     // `eras/shelley/impl/src/Cardano/Ledger/Shelley/Rules/Pool.hs`.
     // ------------------------------------------------------------------
-    for cert in &body.certificates {
+    for cert in body.certificates.iter().filter(|_| cert_gov_rules_run) {
         if let Certificate::PoolRegistration(pool_params) = cert {
             if let Some(meta) = &pool_params.pool_metadata {
                 let bytes = meta.hash.as_bytes();
@@ -1494,7 +1502,7 @@ pub(super) fn run_phase1_rules(
     // Reference: Haskell `WrongNetworkInTxBody` in
     // `cardano-ledger-alonzo:Cardano.Ledger.Alonzo.Rules.Utxo`.
     // ------------------------------------------------------------------
-    if let Some(tx_network_id) = body.network_id {
+    if let Some(tx_network_id) = body.network_id.filter(|_| cert_gov_rules_run) {
         let expected_network = if tx_network_id == 0 {
             dugite_primitives::network::NetworkId::Testnet
         } else {
@@ -1573,7 +1581,7 @@ pub(super) fn run_phase1_rules(
     // Reference: Haskell `ProposalDepositIncorrect` in
     // `cardano-ledger-conway:Cardano.Ledger.Conway.Rules.Gov`.
     // ------------------------------------------------------------------
-    if params.protocol_version_major >= 9 {
+    if params.protocol_version_major >= 9 && cert_gov_rules_run {
         for proposal in &body.proposal_procedures {
             if proposal.deposit != params.gov_action_deposit {
                 errors.push(ValidationError::ProposalDepositIncorrect {
@@ -1900,7 +1908,7 @@ pub(super) fn run_phase1_rules(
     // match the node's network. Bit 0 of the reward account header
     // encodes the network: 0 = testnet, 1 = mainnet.
     // ------------------------------------------------------------------
-    if let Some(expected_net) = node_network {
+    if let Some(expected_net) = node_network.filter(|_| cert_gov_rules_run) {
         if params.protocol_version_major >= 5 {
             for cert in &body.certificates {
                 if let Certificate::PoolRegistration(pool_params) = cert {

@@ -214,20 +214,6 @@ class = "ledger-rules: CommitteeColdResign is not checked against the committee 
 issue = 1148
 
 [[entry]]
-id = "00274"
-expected = "pass"
-observed = "DelegateeStakePoolNotRegistered"
-class = "ledger-rules: a transaction with is_valid=false is validated as if it were valid"
-issue = 1150
-
-[[entry]]
-id = "00275"
-expected = "pass"
-observed = "DelegateeStakePoolNotRegistered"
-class = "ledger-rules: a transaction with is_valid=false is validated as if it were valid"
-issue = 1150
-
-[[entry]]
 id = "00278"
 expected = "NoCollateralInputs"
 observed = "InsufficientCollateral"
@@ -394,20 +380,6 @@ expected = "InlineDatumsNotSupported"
 observed = "unmapped:ConwayMempoolFailure (generic fallback, text: \"transaction validation failed\"; ledger: Phase2CollectError)"
 class = "ledger-rules: Phase2CollectError degrades to the generic ConwayMempoolFailure instead of the CollectErrors payload"
 issue = 1144
-
-[[entry]]
-id = "00357"
-expected = "pass"
-observed = "StakeCredentialInvalidVoteDelegation"
-class = "ledger-rules: a transaction with is_valid=false is validated as if it were valid"
-issue = 1150
-
-[[entry]]
-id = "00359"
-expected = "pass"
-observed = "WithdrawalsNotInRewardsCERTS"
-class = "ledger-rules: a transaction with is_valid=false is validated as if it were valid"
-issue = 1150
 
 [[entry]]
 id = "00365"

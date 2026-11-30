@@ -834,10 +834,10 @@
     "ConwayCertsFailure/CertFailure/DelegFailure/IncorrectDepositDELEG [2, 1, 1, 1] -> IncorrectDepositDELEG"
   ],
   "00274": [
-    "ConwayCertsFailure/CertFailure/DelegFailure/DelegateeStakePoolNotRegisteredDELEG [2, 1, 1, 6] -> DelegateeStakePoolNotRegistered"
+    "pass"
   ],
   "00275": [
-    "ConwayCertsFailure/CertFailure/DelegFailure/DelegateeStakePoolNotRegisteredDELEG [2, 1, 1, 6] -> DelegateeStakePoolNotRegistered"
+    "pass"
   ],
   "00276": [
     "pass"
@@ -1086,19 +1086,16 @@
     "ConwayGovFailure/MalformedProposal [3, 1] -> MalformedProposal"
   ],
   "00356": [
-    "ConwayUtxowFailure/MissingVKeyWitnessesUTXOW [1, 2] -> MissingVerificationKeyWitnessesUTXOW",
-    "ConwayCertsFailure/CertFailure/DelegFailure/StakeKeyNotRegisteredDELEG [2, 1, 1, 3] -> StakeCredentialInvalidVoteDelegation"
+    "ConwayUtxowFailure/MissingVKeyWitnessesUTXOW [1, 2] -> MissingVerificationKeyWitnessesUTXOW"
   ],
   "00357": [
-    "ConwayCertsFailure/CertFailure/DelegFailure/StakeKeyNotRegisteredDELEG [2, 1, 1, 3] -> StakeCredentialInvalidVoteDelegation"
+    "pass"
   ],
   "00358": [
     "pass"
   ],
   "00359": [
-    "ConwayCertsFailure/WithdrawalsNotInRewardsCERTS [2, 0] -> WithdrawalsNotInRewardsCERTS",
-    "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
-    "ledger failures: WithdrawalsNotInRewardsCERTS, WdrlNotDelegatedToDRep"
+    "pass"
   ],
   "00360": [
     "pass"
