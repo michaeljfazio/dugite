@@ -1376,7 +1376,14 @@ pub(super) fn run_phase1_rules(
         // `ppKeyDeposit` (`registerConwayAccount stakeCred ppKeyDepositCompact`,
         // `Conway/Rules/Deleg.hs` L238-239), so that is the refund its
         // deregistration must declare. Value conservation refunds that amount.
+        //
+        // A credential deregistered earlier in the transaction is no longer
+        // registered, so a second deregistration has no account to compare with
+        // (`mAccountState` is `Nothing`, L241-245) and only
+        // `StakeKeyNotRegisteredDELEG` fires for it.
         let mut registered_in_tx: std::collections::HashSet<Hash32> =
+            std::collections::HashSet::new();
+        let mut deregistered_in_tx: std::collections::HashSet<Hash32> =
             std::collections::HashSet::new();
         for cert in &body.certificates {
             match cert {
@@ -1385,10 +1392,14 @@ pub(super) fn run_phase1_rules(
                 | Certificate::RegStakeDeleg { credential: c, .. }
                 | Certificate::RegStakeVoteDeleg { credential: c, .. }
                 | Certificate::VoteRegDeleg { credential: c, .. } => {
-                    registered_in_tx.insert(c.to_typed_hash32());
+                    let key = c.to_typed_hash32();
+                    deregistered_in_tx.remove(&key);
+                    registered_in_tx.insert(key);
                 }
                 Certificate::StakeDeregistration(c) => {
-                    registered_in_tx.remove(&c.to_typed_hash32());
+                    let key = c.to_typed_hash32();
+                    registered_in_tx.remove(&key);
+                    deregistered_in_tx.insert(key);
                 }
                 _ => {}
             }
@@ -1396,9 +1407,12 @@ pub(super) fn run_phase1_rules(
                 let key = credential.to_typed_hash32();
                 let stored = if registered_in_tx.remove(&key) {
                     Some(params.key_deposit.0)
+                } else if deregistered_in_tx.contains(&key) {
+                    None
                 } else {
                     stake_key_deposits.and_then(|m| m.get(&key).copied())
                 };
+                deregistered_in_tx.insert(key);
                 if let Some(expected) = stored {
                     if refund.0 != expected {
                         errors.push(ValidationError::StakeDeregistrationRefundMismatch {

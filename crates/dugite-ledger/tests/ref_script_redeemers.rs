@@ -1678,3 +1678,190 @@ fn conway_dereg_of_a_credential_registered_in_the_same_tx_must_declare_the_key_d
         "{errors:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Valid transactions: deposits and refunds in UTXO's value conservation
+// ---------------------------------------------------------------------------
+
+/// A valid-tagged key-only transaction carrying `certs`, whose output is
+/// adjusted by `extra` lovelace relative to the fee-only balance.
+fn valid_key_tx(row: Row, certs: Vec<Certificate>, extra: i64) -> Built {
+    let mut b = plain_invalid(row);
+    b.tx.is_valid = true;
+    b.tx.body.certificates = certs;
+    b.tx.body.outputs[0].value.coin = Lovelace((FUND_VALUE as i64 - FEE as i64 + extra) as u64);
+    b
+}
+
+fn apply_prepared(
+    b: &Built,
+    row: Row,
+    prep: impl FnOnce(&mut LedgerState),
+) -> (LedgerState, Result<(), String>) {
+    let mut ledger = ledger_for(b, row);
+    prep(&mut ledger);
+    let r = ledger
+        .apply_block(
+            &block_of(b.tx.clone(), row.era, row.pv),
+            BlockValidationMode::ValidateAll,
+        )
+        .map_err(|e| format!("{e:?}"));
+    (ledger, r)
+}
+
+/// A credential in `sgsStake` is registered at genesis with `ppKeyDeposit`
+/// (`Shelley/Transition.hs` L568-581), and deregistering it refunds that stored
+/// amount, so a valid deregistration balanced with `+ key_deposit` applies.
+#[test]
+fn deregistering_a_genesis_staked_credential_refunds_the_key_deposit() {
+    for (row, cert) in [
+        (
+            CONWAY10_V3,
+            Certificate::ConwayStakeDeregistration {
+                credential: witnessed_cred(),
+                refund: Lovelace(params(CONWAY10_V3).key_deposit.0),
+            },
+        ),
+        (
+            BABBAGE_V2,
+            Certificate::StakeDeregistration(witnessed_cred()),
+        ),
+    ] {
+        let kd = params(row).key_deposit.0;
+        let seed = |l: &mut LedgerState| {
+            l.seed_genesis_delegation(
+                witnessed_cred().to_typed_hash32(),
+                Hash28::from_bytes([0x55; 28]),
+            )
+        };
+        let good = valid_key_tx(row, vec![cert.clone()], kd as i64);
+        let (ledger, r) = apply_prepared(&good, row, seed);
+        r.unwrap_or_else(|e| {
+            panic!("{row:?}: a genesis-staked dereg balanced with +key_deposit applies: {e}")
+        });
+        assert!(
+            !ledger
+                .certs
+                .reward_accounts
+                .contains_key(&witnessed_cred().to_typed_hash32()),
+            "{row:?}: the account is gone"
+        );
+        let bad = valid_key_tx(row, vec![cert], 0);
+        let (_, r) = apply_prepared(&bad, row, seed);
+        assert!(
+            r.expect_err("no refund claimed")
+                .contains("Value not conserved"),
+            "{row:?}"
+        );
+    }
+}
+
+/// Registering and deregistering a credential in one valid transaction nets to
+/// zero: the deregistration refunds `ppKeyDeposit` (registered earlier in the
+/// transaction).
+#[test]
+fn a_valid_tx_registering_and_deregistering_a_credential_applies() {
+    for (row, certs) in [
+        (
+            CONWAY10_V3,
+            vec![
+                Certificate::ConwayStakeRegistration {
+                    credential: witnessed_cred(),
+                    deposit: Lovelace(params(CONWAY10_V3).key_deposit.0),
+                },
+                Certificate::ConwayStakeDeregistration {
+                    credential: witnessed_cred(),
+                    refund: Lovelace(params(CONWAY10_V3).key_deposit.0),
+                },
+            ],
+        ),
+        (
+            BABBAGE_V2,
+            vec![
+                Certificate::StakeRegistration(witnessed_cred()),
+                Certificate::StakeDeregistration(witnessed_cred()),
+            ],
+        ),
+    ] {
+        let b = valid_key_tx(row, certs, 0);
+        let (_, r) = apply_prepared(&b, row, |_| {});
+        r.unwrap_or_else(|e| panic!("{row:?}: reg + dereg in one tx applies: {e}"));
+    }
+}
+
+/// A credential registered under an older `keyDeposit` refunds what is STORED for
+/// it, not the current parameter.
+#[test]
+fn a_dereg_refunds_the_stored_deposit_not_the_current_parameter() {
+    for (row, mk) in [
+        (
+            CONWAY10_V3,
+            (|stored: u64| Certificate::ConwayStakeDeregistration {
+                credential: witnessed_cred(),
+                refund: Lovelace(stored),
+            }) as fn(u64) -> Certificate,
+        ),
+        (BABBAGE_V2, |_| {
+            Certificate::StakeDeregistration(witnessed_cred())
+        }),
+    ] {
+        let kd = params(row).key_deposit.0;
+        let stored = kd - 500_000;
+        let prep = |l: &mut LedgerState| {
+            let k = witnessed_cred().to_typed_hash32();
+            l.certs.reward_accounts.insert(k, Lovelace(0));
+            l.certs.stake_key_deposits.insert(k, stored);
+        };
+        let good = valid_key_tx(row, vec![mk(stored)], stored as i64);
+        let (_, r) = apply_prepared(&good, row, prep);
+        r.unwrap_or_else(|e| panic!("{row:?}: balanced with the stored deposit applies: {e}"));
+        let bad = valid_key_tx(row, vec![mk(stored)], kd as i64);
+        let (_, r) = apply_prepared(&bad, row, prep);
+        assert!(
+            r.expect_err("balanced with the parameter is refused")
+                .contains("Value not conserved"),
+            "{row:?}"
+        );
+    }
+}
+
+/// A second deregistration of a credential this transaction already deregistered
+/// has no account to compare a refund with, so the refund-mismatch predicate does
+/// not fire for it (only "not registered" does).
+#[test]
+fn a_second_dereg_of_a_stored_credential_raises_no_refund_mismatch() {
+    let row = CONWAY10_V3;
+    let kd = params(row).key_deposit.0;
+    let dereg = |refund: u64| Certificate::ConwayStakeDeregistration {
+        credential: witnessed_cred(),
+        refund: Lovelace(refund),
+    };
+    let b = valid_key_tx(row, vec![dereg(kd), dereg(kd + 1)], 2 * kd as i64);
+    let mut ledger = ledger_for(&b, row);
+    let k = witnessed_cred().to_typed_hash32();
+    ledger.certs.reward_accounts.insert(k, Lovelace(0));
+    ledger.certs.stake_key_deposits.insert(k, kd);
+    let errors = validate_transaction_with_context(
+        &b.tx,
+        &b.utxo_set(),
+        &b.params,
+        100,
+        600,
+        Some(&SlotConfig::preview()),
+        ledger.mempool_validation_context(),
+    )
+    .expect_err("the second dereg is of an unregistered credential");
+    assert!(
+        errors.iter().any(|e| matches!(
+            e,
+            ValidationError::StakeKeyNotRegisteredForDeregistration { .. }
+        )),
+        "{errors:?}"
+    );
+    assert!(
+        !errors
+            .iter()
+            .any(|e| matches!(e, ValidationError::StakeDeregistrationRefundMismatch { .. })),
+        "{errors:?}"
+    );
+}

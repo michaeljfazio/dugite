@@ -390,6 +390,12 @@ pub(super) fn calculate_deposits_and_refunds(
             Certificate::RegDRep { .. } => {
                 deposits += params.drep_deposit.0;
             }
+            // The DRep refund is the DECLARED amount (`conwayDRepRefundsTxCerts`,
+            // `Conway/TxCert.hs` L850-856 at cardano-ledger f649f975, ledger-conway
+            // >= 1.24). cardano-node 11.0.1 and 11.1.x refund the stored DRep
+            // deposit, or the deposit of a `RegDRep` earlier in the same
+            // transaction, or 0; cardano-ledger commit 1eb20eab31 (PR 5919)
+            // changed this to the declared amount. dugite follows 11.2.x.
             Certificate::UnregDRep { refund, .. } => {
                 refunds += refund.0;
             }

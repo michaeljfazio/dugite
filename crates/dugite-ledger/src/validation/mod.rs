@@ -1097,6 +1097,15 @@ pub enum ValidationError {
     MissingRawCbor,
     #[error("Plutus transaction missing slot configuration for script evaluation")]
     MissingSlotConfig,
+    /// UTXOS fails an `is_valid = false` transaction whose scripts all pass with
+    /// `ValidationTagMismatch (IsValid False) PassedUnexpectedly`, and a
+    /// transaction with no redeemers has no script to fail, so it always fails
+    /// (`evalPlutusScripts [] = mempty = Passes []`). Needs no evaluator.
+    #[error(
+        "ValidationTagMismatch (IsValid False) PassedUnexpectedly: the transaction declares \
+         is_valid=false but has no redeemers, so there is no script that could fail"
+    )]
+    InvalidTxHasNothingToEvaluate,
     /// The tx body `is_valid` flag does not match the Phase-2 Plutus evaluation
     /// result.
     ///
@@ -1110,12 +1119,6 @@ pub enum ValidationError {
     /// Cardano mempool (`applyTx`) enforces this at admission time; we mirror
     /// that check in `validate_transaction_with_context` so BPs never admit
     /// tag-mismatched txs.
-    #[error(
-        "ValidationTagMismatch (IsValid False) PassedUnexpectedly: the transaction declares \
-         is_valid=false but has no redeemers, so there is no script that could fail"
-    )]
-    InvalidTxHasNothingToEvaluate,
-
     #[error("is_valid tag mismatch: declared={declared}, evaluated={evaluated}")]
     IsValidTagMismatch { declared: bool, evaluated: bool },
     /// Phase-2 **collection/context** error — the script context could not be

@@ -2977,7 +2977,19 @@ impl LedgerState {
     /// Seed a genesis stake delegation into the ledger state.
     ///
     /// Maps a stake credential (as padded Hash32) to a pool ID (Hash28).
-    /// Registers the credential in reward accounts with zero balance.
+    /// Registers the credential in reward accounts with zero balance, and records
+    /// the deposit it holds.
+    ///
+    /// Haskell registers each `sgsStake` credential with `ppKeyDeposit`
+    /// (`shelleyRegisterInitialAccounts`, `Shelley/Transition.hs` L568-581, and
+    /// `injectStakeCredentials` L276-296: `registerShelleyAccount cred ptr deposit
+    /// (Just pool)` with `deposit = ppKeyDeposit`), and a deregistration refunds
+    /// that stored amount. The initial `utxosDeposited` is zero
+    /// (`createInitialState`, L441-442: `smartUTxOState pp initialUtxo zero zero
+    /// govState zero`) and neither function touches it, so
+    /// `total_stake_key_deposits` is left alone; the first epoch boundary
+    /// recomputes it from the stored deposits, as Haskell's `totalObligation`
+    /// does.
     pub fn seed_genesis_delegation(&mut self, stake_credential: Hash32, pool_id: Hash28) {
         self.certs.delegations.insert(stake_credential, pool_id);
         // Register stake credential in reward accounts if not present.
@@ -2985,6 +2997,11 @@ impl LedgerState {
             .reward_accounts
             .entry(stake_credential)
             .or_insert(Lovelace(0));
+        let key_deposit = self.epochs.protocol_params.key_deposit.0;
+        self.certs
+            .stake_key_deposits
+            .entry(stake_credential)
+            .or_insert(key_deposit);
     }
 
     /// Finalize genesis state for cold-start block production.
