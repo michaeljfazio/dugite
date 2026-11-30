@@ -3254,8 +3254,8 @@ impl Node {
     /// Instead the two are made to agree:
     ///
     /// 1. A ledger BELOW the ImmutableDB tip is caught up over the ImmutableDB
-    ///    blocks. They are final (flushed only once applied and k deep, see
-    ///    `flush_lag_retain`), so re-applying them without validation is
+    ///    blocks. They are final (flushed only once applied and k deep: the flush gate of the
+    ///    gap-bridge change, which merges before this one), so re-applying them without validation is
     ///    Haskell's reapply of its own chain, as the startup replay does. If the
     ///    ledger still cannot reach the immutable tip the node halts explicitly:
     ///    a gap of 3k/f or more would otherwise park every header for good.
@@ -3268,7 +3268,7 @@ impl Node {
     ///    on the selected chain), the `chain_fragment` is rolled back with it, and
     ///    the stored copies are removed durably, to be fetched and validated again
     ///    by the normal path.
-    pub(crate) async fn settle_chain_db_with_ledger(&self) {
+    pub(crate) async fn settle_chain_db_with_ledger(&self, shutdown_rx: &watch::Receiver<bool>) {
         let ledger_point = self.ledger_state.read().await.tip.point.clone();
         let ledger_slot = ledger_point.slot().map(|s| s.0).unwrap_or(0);
         let imm_point = self.chain_db.read().await.get_immutable_tip_point();
@@ -3278,31 +3278,102 @@ impl Node {
             .map(|s| s.0)
             .unwrap_or(0);
 
-        if let Some(imm_point) = imm_point.as_ref().filter(|_| ledger_slot < imm_slot) {
+        // Behind the ImmutableDB tip by slot, or AT its slot on another block (a
+        // Byron EBB shares its slot with the first main block of the epoch): both
+        // leave the ledger off the final chain.
+        let off_immutable_tip = imm_point.as_ref().is_some_and(|imm| {
+            ledger_slot < imm_slot || (ledger_slot == imm_slot && ledger_point.hash() != imm.hash())
+        });
+        if let Some(imm_point) = imm_point.as_ref().filter(|_| off_immutable_tip) {
             warn!(
                 ledger_slot,
                 immutable_tip_slot = imm_slot,
-                gap_slots = imm_slot - ledger_slot,
+                gap_slots = imm_slot.saturating_sub(ledger_slot),
                 "Ledger tip is BELOW the ImmutableDB tip after replay — catching the \
                  ledger up over the final blocks"
             );
-            self.handle_ledger_rollback(imm_point).await;
-            let reached = self
-                .ledger_state
-                .read()
-                .await
-                .tip
-                .point
-                .slot()
-                .map(|s| s.0)
-                .unwrap_or(0);
-            if reached < imm_slot {
+            // The ImmutableDB blocks are final: applied without validation, as the
+            // startup replay applies them. Walk by (slot, hash) so a same-slot EBB /
+            // main pair is not skipped; stop on shutdown; log progress.
+            let mut cur_slot = ledger_slot;
+            let mut cur_hash = ledger_point
+                .hash()
+                .copied()
+                .unwrap_or(dugite_primitives::hash::Hash32::ZERO);
+            let mut applied = 0u64;
+            let mut last_log = std::time::Instant::now();
+            let started = std::time::Instant::now();
+            loop {
+                if applied.is_multiple_of(256) && *shutdown_rx.borrow() {
+                    info!(
+                        applied,
+                        "Shutdown requested during the ImmutableDB catch-up"
+                    );
+                    return;
+                }
+                if cur_slot >= imm_slot && Some(&cur_hash) == imm_point.hash() {
+                    break;
+                }
+                let next = self.chain_db.read().await.get_next_block_after_point(
+                    dugite_primitives::time::SlotNo(cur_slot),
+                    &cur_hash,
+                );
+                let (next_slot, next_hash, cbor) = match next {
+                    Ok(Some(n)) if n.0 .0 <= imm_slot => n,
+                    _ => break,
+                };
+                let block = match dugite_serialization::decode_block_minimal_with_byron_epoch_length(
+                    &cbor,
+                    self.byron_epoch_length,
+                ) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        warn!(
+                            slot = next_slot.0,
+                            "ImmutableDB catch-up: decode failed: {e}"
+                        );
+                        break;
+                    }
+                };
+                {
+                    let mut ls = self.ledger_state.write().await;
+                    if let Err(e) = ls.apply_block(&block, BlockValidationMode::ApplyOnly) {
+                        warn!(
+                            slot = next_slot.0,
+                            "ImmutableDB catch-up: apply failed: {e}"
+                        );
+                        break;
+                    }
+                }
+                cur_slot = next_slot.0;
+                cur_hash = next_hash;
+                applied += 1;
+                if last_log.elapsed().as_secs() >= 5 {
+                    info!(
+                        applied,
+                        slot = cur_slot,
+                        target_slot = imm_slot,
+                        elapsed_s = started.elapsed().as_secs(),
+                        "ImmutableDB catch-up progress"
+                    );
+                    last_log = std::time::Instant::now();
+                }
+            }
+            if applied > 0 {
+                // Applied without deltas: the LedgerSeq window no longer describes it.
+                self.reanchor_ledger_seq("startup immutable catch-up").await;
+            }
+            // The ledger must now BE the immutable tip (slot and hash): at the
+            // right slot on another block, or short of it, is a ledger that is
+            // not on the final chain (a Byron EBB, an apply failure).
+            let reached = self.ledger_state.read().await.tip.point.clone();
+            if reached != *imm_point {
                 self.halt_ledger(
                     &format!(
-                        "The ledger tip (slot {reached}) is below the ImmutableDB tip (slot \
-                         {imm_slot}) and could not be caught up over the stored blocks \
-                         (crash-damaged index per #926, or an apply failure). Peers would \
-                         be parked beyond the forecast horizon."
+                        "The ledger tip ({reached:?}) is not the ImmutableDB tip ({imm_point:?}) \
+                         and could not be caught up over the stored blocks (crash-damaged \
+                         index per #926, or an apply failure). Peers would be parked beyond \
+                         the forecast horizon."
                     ),
                     "Re-import via `dugite-node mithril-import` (#927).",
                 );
@@ -3326,12 +3397,11 @@ impl Node {
             // `rollback_to_point` falls back by slot: only cut when the ledger's
             // own block is on the selected chain, else it would cut to some other
             // block.
+            // `is_on_chain`: the volatile selected chain or the ImmutableDB. A stored
+            // FORK block (`get_volatile_block_meta` is true for it too) is not.
             let on_selected_chain = match ledger_point.hash() {
                 None => true, // Origin
-                Some(h) => {
-                    db.get_volatile_block_meta(h).is_some()
-                        || db.get_immutable_tip_point().and_then(|p| p.hash().copied()) == Some(*h)
-                }
+                Some(h) => db.is_on_chain(h),
             };
             if !on_selected_chain {
                 warn!(
@@ -3649,7 +3719,7 @@ impl Node {
         // The horizon must never run ahead of the ledger: make the ChainDB agree
         // with it (see `settle_chain_db_with_ledger`). Before the opcert reseed
         // below, so the counters describe the chain that is kept.
-        self.settle_chain_db_with_ledger().await;
+        self.settle_chain_db_with_ledger(&shutdown_rx).await;
         if let Some(reason) = self.ledger_halted() {
             return Err(anyhow::anyhow!(
                 "ledger halted after startup replay: {reason}"

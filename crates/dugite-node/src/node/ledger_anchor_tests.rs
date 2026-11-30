@@ -27,6 +27,11 @@ fn gate_tip(h: &Harness) -> u64 {
     *h.node.ledger_tip_slot_tx.subscribe().borrow()
 }
 
+/// A shutdown receiver that never fires.
+fn no_shutdown() -> tokio::sync::watch::Receiver<bool> {
+    tokio::sync::watch::channel(false).1
+}
+
 fn point(p: (u64, Hash32)) -> Point {
     Point::Specific(SlotNo(p.0), p.1)
 }
@@ -142,7 +147,7 @@ async fn a_volatile_block_with_a_bad_header_is_not_adopted_by_the_settle_step() 
         .expect("store");
     }
 
-    h.node.settle_chain_db_with_ledger().await;
+    h.node.settle_chain_db_with_ledger(&no_shutdown()).await;
 
     let ledger = point(tip);
     assert_eq!(
@@ -158,29 +163,48 @@ async fn a_volatile_block_with_a_bad_header_is_not_adopted_by_the_settle_step() 
     assert!(!h.node.chain_db.read().await.has_block(block.hash()));
 }
 
-/// The ledger's own block must be on the selected chain before the selection is
+/// The ledger's own block must be on the CANONICAL chain before the selection is
 /// cut: `rollback_to_point` falls back by slot and would cut to another block.
+/// A stored FORK block is in the VolatileDB (it has block metadata) without being
+/// on the selected chain, so the guard must not be "the block is stored".
 #[tokio::test(flavor = "multi_thread")]
-async fn a_ledger_tip_off_the_selected_chain_leaves_the_selection_alone() {
+async fn a_ledger_tip_on_a_stored_fork_block_leaves_the_selection_alone() {
     let mut h = Harness::new_with(PV, 40, dugite_storage::StorageConfig::default()).await;
     let tip = h.bootstrap(Era::Conway, PV).await;
-    let ahead = Hash32::from_bytes([0xAA; 32]);
-    h.node
-        .chain_db
-        .write()
-        .await
-        .add_block(ahead, SlotNo(tip.0 + 50), BlockNo(2), tip.1, vec![0xff])
-        .expect("store");
-    // The ledger sits on a block of its own at B1's slot.
-    h.node.ledger_state.write().await.tip.point =
-        Point::Specific(SlotNo(tip.0), Hash32::from_bytes([0xEE; 32]));
+    // The selected chain runs B1 -> G (a block the ledger cannot apply).
+    let g = Hash32::from_bytes([0xAA; 32]);
+    let g_slot = tip.0 + 500;
+    // F: a real stored sibling of G on B1, at a lower slot, that the ledger sits on.
+    let (f_slot, f_cbor) = h
+        .honest_leader_block(Era::Conway, PV, tip.0 + 1, tip.0 + 200, 2, tip.1)
+        .await;
+    let f = h.decode(&f_cbor).expect("decodes");
+    {
+        let mut db = h.node.chain_db.write().await;
+        db.add_block(g, SlotNo(g_slot), BlockNo(2), tip.1, vec![0xff])
+            .expect("store G");
+        db.add_block(*f.hash(), SlotNo(f_slot), f.block_number(), tip.1, f_cbor)
+            .expect("store F");
+        assert!(
+            db.get_volatile_block_meta(f.hash()).is_some(),
+            "F is a stored block"
+        );
+        assert!(
+            !db.is_on_chain(f.hash()),
+            "but a fork block, not on the chain"
+        );
+        assert!(db.is_on_chain(&g));
+    }
+    // The ledger sits on the fork block.
+    h.node.ledger_state.write().await.tip.point = Point::Specific(SlotNo(f_slot), *f.hash());
 
-    h.node.settle_chain_db_with_ledger().await;
+    h.node.settle_chain_db_with_ledger(&no_shutdown()).await;
 
     assert!(
-        h.node.chain_db.read().await.has_block(&ahead),
-        "nothing was cut"
+        h.node.chain_db.read().await.has_block(&g),
+        "nothing was cut: the selected chain still holds G"
     );
+    assert_eq!(h.chain_db_tip_point().await, point((g_slot, g)));
 }
 
 /// Builds a ledger that is BELOW the ImmutableDB tip: blocks B1..B6 applied with
@@ -215,7 +239,7 @@ async fn a_ledger_below_the_immutable_tip_is_caught_up_over_the_final_blocks() {
     let (h, imm) = ledger_below_the_immutable_tip().await;
     assert!(h.ledger_tip_point().await.slot().map(|s| s.0) < Some(imm));
 
-    h.node.settle_chain_db_with_ledger().await;
+    h.node.settle_chain_db_with_ledger(&no_shutdown()).await;
 
     assert!(h.node.ledger_halted().is_none(), "no halt");
     let ledger_slot = h.ledger_tip_point().await.slot().map(|s| s.0);
@@ -259,7 +283,75 @@ async fn a_ledger_that_cannot_reach_the_immutable_tip_halts_the_node() {
         .get_immutable_tip_point()
         .is_some());
 
-    h.node.settle_chain_db_with_ledger().await;
+    h.node.settle_chain_db_with_ledger(&no_shutdown()).await;
 
     assert!(h.node.ledger_halted().is_some(), "the node halts");
+}
+
+/// The ledger is AT the ImmutableDB tip's slot but on another block (a Byron EBB
+/// shares its slot with the first main block of the epoch): by slot alone it
+/// looks caught up. It must not pass for the final chain: the catch-up requires
+/// the immutable tip itself, slot and hash, or the node halts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ledger_on_another_block_at_the_immutable_slot_is_not_caught_up() {
+    let (h, imm) = ledger_below_the_immutable_tip().await;
+    // The ledger sits at the immutable tip's slot on a block of its own.
+    h.node.ledger_state.write().await.tip.point =
+        Point::Specific(SlotNo(imm), Hash32::from_bytes([0xEE; 32]));
+
+    h.node.settle_chain_db_with_ledger(&no_shutdown()).await;
+
+    assert!(
+        h.node.ledger_halted().is_some(),
+        "a ledger that is not the immutable tip, by hash, halts the node"
+    );
+}
+
+/// The catch-up over the ImmutableDB stops on shutdown instead of finishing a
+/// long walk, and does not halt.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_immutable_catch_up_stops_on_shutdown() {
+    let (h, imm) = ledger_below_the_immutable_tip().await;
+    let before = h.ledger_tip_point().await;
+    let (_tx, rx) = tokio::sync::watch::channel(true);
+
+    h.node.settle_chain_db_with_ledger(&rx).await;
+
+    assert_eq!(h.ledger_tip_point().await, before, "nothing was applied");
+    assert!(h.node.ledger_halted().is_none(), "and nothing halted");
+    assert!(before.slot().map(|s| s.0) < Some(imm));
+}
+
+/// Through `run`: a ledger that cannot be caught up to the ImmutableDB tip makes
+/// the node return the halt error, not run on.
+#[tokio::test(flavor = "multi_thread")]
+async fn run_returns_the_halt_error_when_the_ledger_cannot_reach_the_immutable_tip() {
+    let mut h = Harness::new_with(PV, 2, dugite_storage::StorageConfig::default()).await;
+    h.node.volatile_retain_override = Some(2);
+    let tip = h.bootstrap(Era::Conway, PV).await;
+    let mut prev = tip.1;
+    for n in 2..=6u64 {
+        let hash = Hash32::from_bytes([n as u8; 32]);
+        h.node
+            .chain_db
+            .write()
+            .await
+            .add_block(hash, SlotNo(tip.0 + n), BlockNo(n), prev, vec![0x80])
+            .expect("store");
+        prev = hash;
+    }
+    h.node
+        .chain_db
+        .write()
+        .await
+        .flush_to_immutable_batch_retain(2, u64::MAX)
+        .expect("flush");
+
+    h.node.stop_run_after_replay_for_test = true;
+    let err = h.node.run().await.expect_err("the node must not run on");
+
+    assert!(
+        err.to_string().contains("ledger halted"),
+        "the halt error is returned: {err}"
+    );
 }
