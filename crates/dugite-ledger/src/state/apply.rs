@@ -4678,10 +4678,52 @@ mod tests {
             state.pending_era_transition.is_some(),
             "precondition: the era transition ran before the rejection"
         );
+        assert_eq!(
+            state.era_starts.len(),
+            1,
+            "precondition: the rejected block recorded an era start"
+        );
         assert!(state.restore_after_failed_apply(&seq));
         assert_eq!(state.pending_era_transition, None);
+        assert!(
+            state.era_starts.is_empty(),
+            "the restore takes the rejected block's era start back out (#1323)"
+        );
         assert_eq!(state.era, Era::Babbage);
         assert!(ledger_fingerprint(&state) == before, "no other trace");
+    }
+
+    /// A rollback across an era boundary undoes the era's recorded start with
+    /// the era (#1323): the next fork may enact the same era at another epoch.
+    #[test]
+    fn test_rollback_via_seq_across_an_era_boundary_prunes_the_era_start() {
+        let mut state = conway_state();
+        let mut seq = crate::ledger_seq::LedgerSeq::with_defaults(state.clone_without_utxos(), 100);
+        let first = make_test_block(Era::Babbage, 100, 1, 9, 0, vec![]);
+        let d1 = state
+            .apply_block_with_delta(&first, BlockValidationMode::ApplyOnly)
+            .expect("first block applies");
+        seq.push(d1);
+        assert!(state.era_starts.is_empty(), "the chain began in Babbage");
+        let mut fork = make_test_block(Era::Conway, state.epoch_length + 10, 2, 9, 0, vec![]);
+        fork.header.prev_hash = first.header.header_hash;
+        state.set_hard_fork_triggers([(Era::Conway, 1)].into_iter().collect());
+        let d2 = state
+            .apply_block_with_delta(&fork, BlockValidationMode::ApplyOnly)
+            .expect("the due fork applies");
+        seq.push(d2);
+        assert_eq!(state.era, Era::Conway);
+        assert_eq!(state.era_starts, vec![(Era::Conway, EpochNo(1))]);
+
+        let target = Point::Specific(first.slot(), first.header.header_hash);
+        state
+            .rollback_via_seq(&mut seq, &target)
+            .expect("rolls back to the first block");
+        assert_eq!(state.era, Era::Babbage);
+        assert!(
+            state.era_starts.is_empty(),
+            "the rolled-back era's start is gone with it"
+        );
     }
 
     /// A rejected block whose first tx donated to the treasury: the donation

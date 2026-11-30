@@ -180,7 +180,7 @@ fn snapshot_format_hash_stability() {
     // (one entry, with such a script): with `utxo_set` empty,
     // `TransactionOutput`'s layout was outside this hash, so the field could
     // be dropped or added without the hash moving.
-    const EXPECTED_HASH: &str = "61db156aa4c3600ba1912f90998c60254c723cd9b65d67ac87f3a87257b218bb";
+    const EXPECTED_HASH: &str = "db73e319ff62e23d113c1fb35e6c8c9b001637e5d8461b69f79fbabc635815ab";
 
     if EXPECTED_HASH == "COMPUTE_ON_FIRST_RUN" {
         panic!(
@@ -231,7 +231,7 @@ fn snapshot_format_hash_stability() {
 /// code, so pinning a version number to it would have been pinning noise.
 #[test]
 fn snapshot_hash_is_pinned_to_the_current_snapshot_version() {
-    const EXPECTED_SNAPSHOT_VERSION: u8 = 40;
+    const EXPECTED_SNAPSHOT_VERSION: u8 = 41;
 
     assert_eq!(
         dugite_ledger::LedgerState::snapshot_version(),
@@ -304,6 +304,11 @@ fn snapshot_save_load_round_trip() {
     // Compare key fields
     assert_eq!(state.epoch, loaded.epoch);
     assert_eq!(state.era, loaded.era);
+    assert_eq!(
+        state.era_starts, loaded.era_starts,
+        "the era starts survive a snapshot round trip (#1323)"
+    );
+    assert!(!loaded.era_starts.is_empty(), "the fixture carries starts");
     assert_eq!(state.epochs.treasury, loaded.epochs.treasury);
     assert_eq!(state.epochs.reserves, loaded.epochs.reserves);
     assert_eq!(state.epoch_length, loaded.epoch_length);

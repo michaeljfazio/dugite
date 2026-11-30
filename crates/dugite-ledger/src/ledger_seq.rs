@@ -1871,7 +1871,7 @@ fn _assert_ledger_state_fields_audited(state: LedgerState) {
         tip: _,
         era: _,
         pending_era_transition: _,
-        era_transition_log: _,
+        era_starts: _,
         epoch: _,
         epoch_length: _,
         shelley_transition_epoch: _,

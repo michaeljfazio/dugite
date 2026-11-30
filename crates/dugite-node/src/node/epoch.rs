@@ -168,17 +168,57 @@ fn fill_eras_up_to(
     }
 }
 
-/// Whether [`reconcile_era_history`] has anything to do: the ledger has logged
-/// a transition, or it has applied blocks and is in a later era than the
-/// history knows.
+/// Whether [`reconcile_era_history`] has anything to do: the ledger has applied
+/// blocks and is in a later era than the history knows.
 pub fn era_history_is_behind(
     eh: &dugite_consensus::era_history::EraHistory,
     ls: &dugite_ledger::state::LedgerState,
 ) -> bool {
-    if ls.tip.point == dugite_primitives::block::Point::Origin {
-        return false;
+    ls.tip.point != dugite_primitives::block::Point::Origin && ls.era > eh.current_era()
+}
+
+/// The era before `era` in HFC order.
+fn era_before(era: dugite_primitives::era::Era) -> Option<dugite_primitives::era::Era> {
+    let i = ERAS_IN_ORDER.iter().position(|e| *e == era)?;
+    i.checked_sub(1).map(|j| ERAS_IN_ORDER[j])
+}
+
+/// Bring `eh` up to a ledger in `ledger_era` at `ledger_epoch` whose crossed
+/// eras started at `era_starts` (ascending; see `LedgerState::era_starts`).
+///
+/// Used by BOTH the start-up seeding and the per-apply reconcile, so the two can
+/// never disagree (#1323):
+/// 1. each persisted start is recorded at its own epoch, after the eras before
+///    it, which come from the per-network table and are never later than it;
+/// 2. any era still missing up to the ledger's era comes from the table, or
+///    starts at `ledger_epoch` when the table does not know it.
+///
+/// Persisted epochs win over the table: they are what the chain did. Idempotent.
+fn bring_history_to_ledger(
+    eh: &mut dugite_consensus::era_history::EraHistory,
+    network_magic: u64,
+    era_starts: &[(
+        dugite_primitives::era::Era,
+        dugite_primitives::time::EpochNo,
+    )],
+    ledger_era: dugite_primitives::era::Era,
+    ledger_epoch: u64,
+) {
+    for (era, epoch) in era_starts {
+        if *era <= eh.current_era() {
+            continue;
+        }
+        if *era > ledger_era {
+            // Starts above the ledger's own era are stale (a rollback regressed
+            // the era); the ledger prunes them, never trust them here.
+            break;
+        }
+        if let Some(before) = era_before(*era) {
+            fill_eras_up_to(eh, network_magic, before, Some(epoch.0), ledger_epoch);
+        }
+        record_clamped(eh, *era, epoch.0);
     }
-    !ls.era_transition_log.is_empty() || ls.era > eh.current_era()
+    fill_eras_up_to(eh, network_magic, ledger_era, None, ledger_epoch);
 }
 
 /// Bring the HFC era history up to the ledger (#1238).
@@ -189,12 +229,7 @@ pub fn era_history_is_behind(
 /// re-apply), and wherever the ledger's era moves with NO transition: a genesis
 /// ledger carries the `Conway` placeholder era, so a devnet that starts in
 /// Conway, or preview, whose first block is Alonzo, never saw Allegra, Mary or
-/// Alonzo recorded.
-///
-/// 1. Each transition the ledger logged is recorded at its own epoch, after the
-///    eras before it (from the per-network table, never later than the
-///    transition).
-/// 2. Any era still missing up to the ledger's era is recorded from the table.
+/// Alonzo recorded. See [`bring_history_to_ledger`].
 ///
 /// A ledger with no tip has no era of its own and changes nothing. Idempotent,
 /// and cheap when there is nothing to do, so it runs after every apply.
@@ -203,19 +238,11 @@ pub fn reconcile_era_history(
     network_magic: u64,
     ls: &mut dugite_ledger::state::LedgerState,
 ) {
-    let log = std::mem::take(&mut ls.era_transition_log);
     ls.pending_era_transition = None;
     if ls.tip.point == dugite_primitives::block::Point::Origin {
         return;
     }
-    for (prev, new, epoch) in log {
-        if new <= eh.current_era() {
-            continue;
-        }
-        fill_eras_up_to(eh, network_magic, prev, Some(epoch.0), epoch.0);
-        record_clamped(eh, new, epoch.0);
-    }
-    fill_eras_up_to(eh, network_magic, ls.era, None, ls.epoch.0);
+    bring_history_to_ledger(eh, network_magic, &ls.era_starts, ls.era, ls.epoch.0);
 }
 
 /// The HFC era history a node starts with.
@@ -229,12 +256,22 @@ pub fn reconcile_era_history(
 /// it left the history wrong until the real transitions overwrote it. A fresh
 /// chain starts as Byron then Shelley, and each later era is recorded when the
 /// first block of it applies.
+///
+/// A loaded ledger carries the epoch each era it crossed into started in
+/// (`era_starts`, #1323): those are used as they are, and only eras it never
+/// crossed into (the one the chain began in, and its predecessors) come from the
+/// per-network table.
 pub fn initial_era_history(
     network_magic: u64,
     byron_params: dugite_consensus::era_history::EraParams,
     shelley_params: dugite_consensus::era_history::EraParams,
     snapshot_era: dugite_primitives::era::Era,
     snapshot_has_tip: bool,
+    era_starts: &[(
+        dugite_primitives::era::Era,
+        dugite_primitives::time::EpochNo,
+    )],
+    ledger_epoch: u64,
 ) -> dugite_consensus::era_history::EraHistory {
     let mut eh = dugite_consensus::era_history::EraHistory::from_genesis(
         byron_params,
@@ -244,12 +281,16 @@ pub fn initial_era_history(
     if !snapshot_has_tip {
         return eh;
     }
-    // Reconstruct past era transitions for the loaded snapshot era from the
-    // per-network table: only those whose target era is already crossed
-    // (<= the snapshot's era). Issue #465: preview's Dijkstra entry lives in the
-    // table so a Dijkstra-era snapshot recovers `current_era() == Dijkstra`
-    // before the first Dijkstra block applies.
-    fill_eras_up_to(&mut eh, network_magic, snapshot_era, None, 0);
+    // Issue #465: preview's Dijkstra entry lives in the table so a Dijkstra-era
+    // snapshot recovers `current_era() == Dijkstra` before the first Dijkstra
+    // block applies.
+    bring_history_to_ledger(
+        &mut eh,
+        network_magic,
+        era_starts,
+        snapshot_era,
+        ledger_epoch,
+    );
     eh
 }
 
@@ -924,7 +965,7 @@ mod tests {
     /// time of each era's start.
     fn assert_history_matches_chain(c: &Chain, snapshot_era: Era) {
         let (byron, shelley) = params(c);
-        let eh = initial_era_history(c.magic, byron, shelley, snapshot_era, true);
+        let eh = initial_era_history(c.magic, byron, shelley, snapshot_era, true, &[], 0);
         let byron_slots = c.shelley_epoch * c.byron_epoch_slots;
         let mut seen = vec![Era::Byron];
         for (era, epoch, first_block_time) in c.eras {
@@ -1030,7 +1071,7 @@ mod tests {
     fn a_genesis_ledger_seeds_no_era_transitions() {
         for chain in [&PREPROD, &MAINNET, &PREVIEW] {
             let (byron, shelley) = params(chain);
-            let eh = initial_era_history(chain.magic, byron, shelley, Era::Conway, false);
+            let eh = initial_era_history(chain.magic, byron, shelley, Era::Conway, false, &[], 0);
             assert_eq!(eh.current_era(), Era::Shelley, "magic {}", chain.magic);
             assert_eq!(eh.len(), 2);
         }
@@ -1052,7 +1093,15 @@ mod tests {
             ] {
                 let (byron, shelley) = params(&PREPROD);
                 for tip in [false, true] {
-                    let _ = initial_era_history(magic, byron.clone(), shelley.clone(), era, tip);
+                    let _ = initial_era_history(
+                        magic,
+                        byron.clone(),
+                        shelley.clone(),
+                        era,
+                        tip,
+                        &[],
+                        0,
+                    );
                 }
             }
         }

@@ -98,6 +98,11 @@ pub fn populated_ledger_state() -> LedgerState {
 
     // ── coordination scalars ────────────────────────────────────────────
     state.epoch = EpochNo(317);
+    // Two entries (#1323), so the layout hash covers the pair type and the Vec.
+    state.era_starts = vec![
+        (dugite_primitives::era::Era::Babbage, EpochNo(236)),
+        (dugite_primitives::era::Era::Conway, EpochNo(290)),
+    ];
     state.epoch_length = 432_000;
     state.shelley_transition_epoch = 208;
     state.byron_epoch_length = 21_600;

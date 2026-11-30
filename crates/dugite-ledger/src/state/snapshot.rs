@@ -595,7 +595,15 @@ impl LedgerState {
     //     version byte is the only thing that can reject them. The LSM UTxO
     //     store's value layout changed with it; see `UTXO_STORE_SCHEMA_VERSION`
     //     in `utxo_store.rs`.
-    pub(crate) const SNAPSHOT_VERSION: u8 = 40;
+    // v41 (#1323): `LedgerStateSnapshot.era_starts`, the epoch each crossed-into
+    //     era started in, `Vec<(Era, EpochNo)>` after `era`. Haskell persists
+    //     every past era's bound in the `HardForkState` telescope; dugite kept
+    //     them only as a per-network table, so a devnet's mid-chain fork epoch
+    //     (and a future era on any network) was lost on restart and
+    //     `GetEraSummaries` answered from the table. Not backfillable: the epoch
+    //     of a past fork is nowhere in a v40 snapshot. A v40 snapshot is
+    //     rejected by the version byte.
+    pub(crate) const SNAPSHOT_VERSION: u8 = 41;
 
     /// The current on-disk snapshot layout version.
     ///
