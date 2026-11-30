@@ -27,7 +27,7 @@ const PV: u64 = 10;
 
 /// A spend of an input that does not exist: the ledger rejects any block
 /// that carries it.
-fn missing_input_spend() -> Transaction {
+pub(super) fn missing_input_spend() -> Transaction {
     let input = TransactionInput {
         transaction_id: Hash32::from_bytes([0x99; 32]),
         index: 0,
@@ -36,7 +36,7 @@ fn missing_input_spend() -> Transaction {
 }
 
 /// The real forge at `slot` (already known to be a leader slot), with `txs`.
-async fn forge_with(
+pub(super) async fn forge_with(
     h: &mut Harness,
     slot: u64,
     block_no: u64,
@@ -81,7 +81,7 @@ fn substitute_body(honest: &[u8], other: &[u8]) -> Vec<u8> {
 
 /// An honest empty block at the next leader slot after `parent`, and a copy
 /// of it with a substituted body.
-async fn honest_and_substituted(
+pub(super) async fn honest_and_substituted(
     h: &mut Harness,
     parent: (u64, Hash32),
     block_no: u64,
@@ -132,7 +132,7 @@ async fn deliver_block(h: &mut Harness, block: Block) {
     h.node.apply_fetched_block(received).await;
 }
 
-fn point(p: (u64, Hash32)) -> Point {
+pub(super) fn point(p: (u64, Hash32)) -> Point {
     Point::Specific(SlotNo(p.0), p.1)
 }
 
@@ -602,62 +602,4 @@ async fn sibling_of_a_rejected_block_applies_beside_the_rejected_blocks_child() 
         point((bp_slot, *bp.hash())),
         "and the ledger applied it"
     );
-}
-
-/// A seq that cannot reconstruct the ledger tip (here: anchored on an older
-/// point with no deltas, as after a bulk advance that skipped the re-anchor) is
-/// no reason for an INVALID peer block to end the process. The failed apply is
-/// undone through a seq re-anchored on the live ledger, the block is rejected
-/// as usual, and the next honest block applies.
-///
-/// Before the fix `undo_failed_block_apply` found nothing to rebuild the
-/// pre-block state from and called `process::exit(1)`.
-#[tokio::test(flavor = "multi_thread")]
-async fn invalid_peer_block_with_an_unusable_ledger_seq_is_rejected_and_the_node_keeps_running() {
-    let mut h = Harness::new_with(PV, 40, dugite_storage::StorageConfig::default()).await;
-    let a = h.bootstrap(Era::Conway, PV).await;
-    let x = extend(&mut h, a.0 + 1, 2, a.1).await;
-
-    // Anchor the seq on the older tip A: the ledger tip X is in no window.
-    {
-        let mut anchor = h.node.ledger_state.read().await.clone_without_utxos();
-        anchor.tip.point = point(a);
-        let mut seq = h.node.ledger_seq.write().await;
-        seq.reset_anchor(anchor);
-        assert_eq!(
-            seq.find_rollback_n(&point(x)),
-            None,
-            "control: the seq cannot reconstruct the ledger tip"
-        );
-    }
-
-    // A bound block that fails the ledger.
-    let (bad_slot, _) = h
-        .honest_leader_block(Era::Conway, PV, x.0 + 1, x.0 + 200, 3, x.1)
-        .await;
-    let bad_cbor = forge_with(&mut h, bad_slot, 3, x.1, vec![missing_input_spend()]).await;
-    let bad = h.deliver(&bad_cbor).await;
-
-    // Still here: the block is rejected, cached, the chain stays at its parent
-    // and the peer is reported.
-    assert_eq!(h.ledger_tip_point().await, point(x));
-    assert_eq!(h.chain_db_tip_point().await, point(x));
-    assert!(
-        h.is_marked_invalid(bad.hash()).await,
-        "a bound body that fails the ledger is cached as invalid"
-    );
-    assert_peer_reported_once(&mut h);
-    assert!(
-        h.node
-            .ledger_state
-            .read()
-            .await
-            .failed_apply_is_undoable(&*h.node.ledger_seq.read().await),
-        "the seq was re-anchored on the live ledger before the apply"
-    );
-
-    // And the chain goes on.
-    let next = extend(&mut h, bad_slot + 1, 3, x.1).await;
-    assert_eq!(h.ledger_tip_point().await, point(next));
-    assert_eq!(h.chain_db_tip_point().await, h.ledger_tip_point().await);
 }

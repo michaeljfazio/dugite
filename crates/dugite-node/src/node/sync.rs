@@ -458,6 +458,26 @@ impl Node {
         self.publish_ledger_can_reach_origin().await;
     }
 
+    /// [`Self::reanchor_ledger_seq`] for a caller that already holds the
+    /// ledger guard (taking the read lock again under a write guard would
+    /// deadlock). Lock order: ledger before seq.
+    pub(crate) async fn reanchor_ledger_seq_on(
+        &self,
+        ls: &dugite_ledger::LedgerState,
+        reason: &str,
+    ) {
+        let mut seq = self.ledger_seq.write().await;
+        let dropped = seq.deltas().len();
+        seq.reset_anchor(ls.clone_without_utxos());
+        info!(
+            reason,
+            dropped_deltas = dropped,
+            "LedgerSeq re-anchored on the live ledger state"
+        );
+        drop(seq);
+        self.publish_ledger_can_reach_origin().await;
+    }
+
     async fn handle_rollback_inner(&self, rollback_point: &Point) -> bool {
         let rollback_slot = rollback_point.slot().map(|s| s.0).unwrap_or(0);
 
@@ -718,6 +738,9 @@ impl Node {
                         let db = self.chain_db.read().await;
                         let mut current_slot = replay_from;
                         let mut replayed = 0u64;
+                        // An `ApplyOnly` failure leaves the ledger partially
+                        // applied: it is then a state of no chain.
+                        let mut apply_failed = false;
                         // Point cursor (slot, hash): steps through same-slot
                         // Byron EBB/main pairs that a slot-only walk skips.
                         let mut current_hash = ls
@@ -744,6 +767,7 @@ impl Node {
                                                     slot = next_slot.0,
                                                     "Ledger apply failed during rollback replay: {e} — aborting replay"
                                                 );
+                                                apply_failed = true;
                                                 break;
                                             }
                                             replayed += 1;
@@ -781,7 +805,34 @@ impl Node {
                         // forward on the next event — recoverable, unlike
                         // `clear_volatile`.
                         let final_slot = ls.tip.point.slot().map(|s| s.0).unwrap_or(0);
+                        if apply_failed {
+                            // The snapshot replaced the ledger wholesale and a
+                            // stored block then failed to apply, with no undo:
+                            // this ledger is partially applied and the seq
+                            // describes another chain. Nothing here can repair
+                            // it; the next start recovers from a snapshot.
+                            drop(ls);
+                            self.halt_ledger(
+                                &format!(
+                                    "Replaying the stored chain after restoring a snapshot for a \
+                                     rollback to slot {rollback_slot} failed to apply a block \
+                                     (ledger reached slot {final_slot})."
+                                ),
+                                "Restart the node: it resumes from the newest ledger snapshot \
+                                 on the selected chain.",
+                            );
+                            return false;
+                        }
                         if final_slot < rollback_slot {
+                            // The ledger was replaced wholesale and stopped short
+                            // (a decode or read error, no partial apply): it is
+                            // a state of the chain, but the seq describes the
+                            // chain it replaced.
+                            self.reanchor_ledger_seq_on(
+                                &ls,
+                                "rollback via snapshot slow path (incomplete)",
+                            )
+                            .await;
                             // Publish whatever state we reached so downstream
                             // views are consistent with the ledger.
                             self.publish_ledger_view(&ls);
@@ -3051,6 +3102,9 @@ impl Node {
                                 break;
                             }
                             let mut ls = self.ledger_state.write().await;
+                            if validate {
+                                self.ensure_failed_apply_is_undoable(&ls).await;
+                            }
                             let block_no = ls.tip.block_number.0 + 1;
                             let mut delta_opt = None;
                             if validate {
