@@ -1017,7 +1017,37 @@ impl LedgerState {
     /// All subsequent UTxO operations will use the LSM-backed store.
     /// If the ledger has in-memory UTxOs (from bincode snapshot load),
     /// they are migrated to the store before attachment.
-    pub fn attach_utxo_store(&mut self, mut store: crate::utxo_store::UtxoStore) {
+    ///
+    /// # Errors
+    ///
+    /// An inline UTxO set (a `dugite-mem` snapshot being converted) is the
+    /// complete UTxO set at its tip. Draining it into a store that already
+    /// holds entries would union two UTxO sources: whatever the store held at
+    /// some other slot (a previous LSM run, a backend switch, a drain that
+    /// crashed) would survive as phantom outputs, and the node would accept a
+    /// transaction that spends one (#1285). That is refused, never merged.
+    /// The caller owns the rebuild and must hand over an empty store; the node
+    /// wipes `utxo-store` before opening it. Haskell likewise never reads
+    /// live tables left over from another run: ouroboros-consensus
+    /// `Ouroboros.Consensus.Storage.LedgerDB.V2.LSM.loadSnapshot` (ouroboros-
+    /// consensus-lsm, LSM.hs lines 541-580 at 9c25f1f0ad) opens the tables
+    /// with `LSM.openTableFromSnapshotWith ... (fromString $ snapshotToDirName ds)`,
+    /// i.e. from the snapshot's own named tables, and fails on a checksum
+    /// mismatch; it never layers them over an existing session's contents.
+    pub fn attach_utxo_store(
+        &mut self,
+        mut store: crate::utxo_store::UtxoStore,
+    ) -> Result<(), LedgerError> {
+        let drains = !self.utxo.utxo_set.is_empty() && !self.utxo.utxo_set.has_store();
+        if drains && store.holds_entries() {
+            return Err(LedgerError::EpochTransition(format!(
+                "refusing to drain {} inline UTxOs into a UTxO store that already holds \
+                 entries: the two sets would be merged and the store's stale entries would \
+                 become phantom outputs. The store must be empty: delete `utxo-store`, or \
+                 delete the database and re-import via `dugite-node mithril-import`",
+                self.utxo.utxo_set.len()
+            )));
+        }
         // Migrate any in-memory UTxOs to the store. `iter()` used to
         // materialise every entry into a throw-away `Vec` before the copy
         // loop; at preview scale (~3M UTxOs) that intermediate buffer was
@@ -1026,7 +1056,7 @@ impl LedgerState {
         // set at the ledger tip. A store that already had entries holds
         // whatever was last written to it.
         let paired = !store.holds_entries();
-        if !self.utxo.utxo_set.is_empty() && !self.utxo.utxo_set.has_store() {
+        if drains {
             let count = self.utxo.utxo_set.len();
             tracing::info!("Migrating {} in-memory UTxOs to on-disk store", count);
             self.utxo.utxo_set.scan_all(|input, output| {
@@ -1038,6 +1068,7 @@ impl LedgerState {
         self.utxo.utxo_set.attach_store(store);
         self.utxo.utxo_set.set_store_paired(paired);
         tracing::info!("UTxO store attached ({} entries)", self.utxo.utxo_set.len());
+        Ok(())
     }
 }
 

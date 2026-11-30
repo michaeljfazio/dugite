@@ -2212,13 +2212,18 @@ impl Node {
                      drive the reserves recompute to 0 (MIR debit underflow panic)."
                 );
                 if let Err(e) = std::fs::remove_dir_all(&utxo_path) {
-                    // Non-fatal: if the wipe fails the recompute tripwire in
-                    // `recompute_shelley_initial_reserves` still aborts loudly with
-                    // an actionable message rather than corrupting the ledger.
-                    warn!(
-                        path = %utxo_path.display(),
-                        "Failed to wipe stale UTxO store before from-genesis replay: {e}"
-                    );
+                    // Fatal (#1285). Continuing would layer the snapshot's UTxO
+                    // set, or the genesis set, over the stale store: phantom
+                    // outputs the node would accept spends of. The wipe is
+                    // idempotent, so the restart after the operator fixes the
+                    // disk or permissions finishes it.
+                    return Err(anyhow::anyhow!(
+                        "Failed to wipe the stale UTxO store at {}: {e}. The UTxO set is rebuilt \
+                         from an empty store, and starting over the stale one would merge two \
+                         UTxO sources. Check the disk and permissions and restart, or delete \
+                         `utxo-store` by hand.",
+                        utxo_path.display()
+                    ));
                 }
             }
 
@@ -2282,7 +2287,9 @@ impl Node {
                     // which a preview replay caught as `InvalidPrevGovActionId`.
                     // See `utxo_store_is_usable` and its use at the ledger-choice
                     // site above.
-                    ledger.attach_utxo_store(store);
+                    ledger
+                        .attach_utxo_store(store)
+                        .map_err(|e| anyhow::anyhow!("Attaching the UTxO store failed: {e}"))?;
                     // Before anything is derived from the store (the stake
                     // rebuild below, the replay).
                     restore_utxo_store_at_open(&mut ledger)?;

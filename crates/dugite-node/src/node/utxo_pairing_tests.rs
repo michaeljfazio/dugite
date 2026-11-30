@@ -804,3 +804,296 @@ async fn an_unopenable_store_under_an_lsm_ledger_snapshot_is_refused() {
         "{err}"
     );
 }
+
+// ── An in-memory snapshot converted under the LSM backend (#1285) ───────────
+//
+// A `dugite-mem` ledger snapshot carries its whole UTxO set inline and the
+// node drains it into the LSM store on start. Whatever the store held before
+// must not survive that: it is the set at some other slot, and an output in it
+// that the snapshot's set lacks would be a phantom the node accepts spends of.
+// Haskell never reads another run's live tables: the V2 LedgerDB loader takes
+// the tables from the snapshot being loaded. These tests build real database
+// images and restart the real `Node::new` over them.
+
+/// What the LSM store holds when the node restarts over the mem snapshot.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum StoreAt {
+    /// The tip, after every block (the store is AHEAD of the snapshot: B < A).
+    Tip,
+    /// After block 1 (the store is BEHIND the snapshot: B > A).
+    Behind,
+    /// The same slot as the snapshot (the positive control).
+    SnapshotSlot,
+    /// A drain that crashed part-way, over what a genesis replay then wrote.
+    PartialDrain,
+}
+
+struct SwitchImage {
+    image: tempfile::TempDir,
+    final_tip: Point,
+    live_utxo: Vec<(TransactionInput, TransactionOutput)>,
+    storage: dugite_storage::StorageConfig,
+    phantom: TransactionInput,
+}
+
+/// How many UTxOs the snapshot's inline set holds besides the spend chain's.
+const EXTRAS: u8 = 8;
+
+fn extra_input(i: u8) -> TransactionInput {
+    TransactionInput {
+        transaction_id: Hash32::from_bytes([0x60 + i; 32]),
+        index: 0,
+    }
+}
+
+/// Re-save every ledger snapshot file under `db` as an in-memory snapshot
+/// that carries `utxos` inline, as `mithril-import` writes one.
+fn rewrite_snapshots_as_mem(db: &std::path::Path, utxos: &[(TransactionInput, TransactionOutput)]) {
+    let mut paths: Vec<std::path::PathBuf> = super::start_point::ledger_snapshot_files(db)
+        .into_iter()
+        .map(|f| f.path)
+        .collect();
+    let latest = db.join(super::start_point::LATEST_SNAPSHOT);
+    if latest.exists() {
+        paths.push(latest);
+    }
+    assert!(!paths.is_empty(), "a ledger snapshot to convert");
+    for path in paths {
+        let mut state = dugite_ledger::LedgerState::load_snapshot(&path).expect("load snapshot");
+        assert!(state.utxo.utxo_set.is_empty(), "control: an LSM-form file");
+        for (i, o) in utxos {
+            state.utxo.utxo_set.insert(i.clone(), o.clone());
+        }
+        // Remove the file first: `save_snapshot` renames over it, and a
+        // hard-linked `latest` must not keep the old form alive.
+        std::fs::remove_file(&path).expect("remove");
+        state.save_snapshot(&path).expect("save as mem");
+        let meta = dugite_ledger::SnapshotMeta::load(&path).expect("sidecar");
+        assert_eq!(meta.backend, "dugite-mem", "control: a mem snapshot");
+    }
+}
+
+/// Chain of `n` spends. The ledger snapshot is taken after block `snap_after`
+/// and converted to an in-memory snapshot carrying the UTxO set at that tip.
+/// The store ends up as `store_at` says, plus one phantom output no block ever
+/// created.
+async fn switch_image(n: usize, snap_after: usize, store_at: StoreAt) -> SwitchImage {
+    std::env::set_var("DUGITE_VOLATILE_RETAIN", "2");
+    let storage = lsm();
+    let mut h = Harness::new_with(PV, 2, storage.clone()).await;
+    let mut tip = h.bootstrap(Era::Conway, PV).await;
+    let mut block_no = 1;
+    while h
+        .node
+        .chain_db
+        .read()
+        .await
+        .get_immutable_tip_point()
+        .is_none()
+    {
+        block_no += 1;
+        assert!(block_no < 20, "ImmutableDB never received a block");
+        tip = extend(&mut h, tip.0 + 1, block_no, tip.1).await;
+        h.node.run_background_maintenance().await;
+    }
+    let sk = key();
+    let mut input = TransactionInput {
+        transaction_id: Hash32::from_bytes([0x45; 32]),
+        index: 0,
+    };
+    {
+        let mut ls = h.node.ledger_state.write().await;
+        ls.utxo
+            .utxo_set
+            .insert(input.clone(), out(&sk, 100_000_000));
+        for i in 0..EXTRAS {
+            ls.utxo
+                .utxo_set
+                .insert(extra_input(i), out(&sk, 1_000_000 + i as u64));
+        }
+    }
+    let store_dir = h.dir.path().join("db").join("utxo-store");
+    let behind = tempfile::tempdir().expect("tempdir");
+    let mut snapshot_set = Vec::new();
+    let mut coin = 100_000_000u64;
+    for i in 0..=n {
+        if i > 0 {
+            let tx = spend(&sk, input.clone(), coin);
+            coin -= 400_000;
+            input = TransactionInput {
+                transaction_id: tx.hash,
+                index: 0,
+            };
+            block_no += 1;
+            tip = deliver_tx(&mut h, tip, block_no, tx).await;
+        }
+        if i == snap_after {
+            snapshot_set = sorted_utxo(&h.node).await;
+            h.node.save_ledger_snapshot().await;
+        }
+        if i == 1 {
+            // A coherent copy of the store as it is after block 1.
+            h.node
+                .ledger_state
+                .write()
+                .await
+                .save_utxo_snapshot()
+                .expect("flush store");
+            copy_image(&store_dir, behind.path());
+        }
+    }
+    let live_utxo = sorted_utxo(&h.node).await;
+    {
+        let mut db = h.node.chain_db.write().await;
+        db.persist().expect("persist ImmutableDB");
+        db.sync_volatile_wal().expect("sync VolatileDB WAL");
+    }
+    let image = tempfile::tempdir().expect("tempdir");
+    copy_image(h.dir.path(), image.path());
+    let final_tip = Point::Specific(SlotNo(tip.0), tip.1);
+    drop(h);
+
+    let db = image.path().join("db");
+    rewrite_snapshots_as_mem(&db, &snapshot_set);
+
+    // The store the restart finds.
+    let store_dir = db.join("utxo-store");
+    let phantom = TransactionInput {
+        transaction_id: Hash32::from_bytes([0x7f; 32]),
+        index: 9,
+    };
+    match store_at {
+        StoreAt::Tip => {
+            // The store of another run keeps no snapshot at this ledger's tip
+            // (with one, the open would restore the store from it and mask
+            // the layering).
+            let store = dugite_ledger::utxo_store::UtxoStore::open(&store_dir).expect("open");
+            for name in store.list_snapshots() {
+                store.delete_snapshot(&name).expect("delete snapshot");
+            }
+            assert!(store.list_snapshots().is_empty(), "control: unlabelled");
+        }
+        StoreAt::Behind => {
+            std::fs::remove_dir_all(&store_dir).expect("remove store");
+            std::fs::create_dir_all(&store_dir).expect("mkdir");
+            copy_image(behind.path(), &store_dir);
+        }
+        StoreAt::SnapshotSlot | StoreAt::PartialDrain => {
+            std::fs::remove_dir_all(&store_dir).expect("remove store");
+            let mut store = dugite_ledger::utxo_store::UtxoStore::open(&store_dir).expect("open");
+            let take = if store_at == StoreAt::PartialDrain {
+                3
+            } else {
+                snapshot_set.len()
+            };
+            for (i, o) in snapshot_set.iter().take(take) {
+                store.insert(i.clone(), o.clone());
+            }
+            store.flush().expect("flush");
+        }
+    }
+    if store_at != StoreAt::SnapshotSlot {
+        let mut store = dugite_ledger::utxo_store::UtxoStore::open(&store_dir).expect("open");
+        store.insert(phantom.clone(), out(&sk, 777_000_000));
+        store.flush().expect("flush");
+    }
+    // Control: the store the node will find is not empty, and its stale
+    // content really differs from the snapshot's set (a phantom to find).
+    {
+        let store = dugite_ledger::utxo_store::UtxoStore::open(&store_dir).expect("open");
+        assert!(store.holds_entries(), "control: a populated store");
+        assert_eq!(
+            store.contains(&phantom),
+            store_at != StoreAt::SnapshotSlot,
+            "control: the phantom is where it should be"
+        );
+    }
+    assert!(
+        !snapshot_set.iter().any(|(i, _)| *i == phantom),
+        "control: the snapshot never held the phantom"
+    );
+    SwitchImage {
+        image,
+        final_tip,
+        live_utxo,
+        storage,
+        phantom,
+    }
+}
+
+/// Restart over the image (real `Node::new`, then the startup replay) and
+/// require exactly the live UTxO set at the tip: no phantom, nothing lost.
+async fn assert_restart_converges(s: &SwitchImage) {
+    let c = Crash {
+        image: tempfile::tempdir().expect("tempdir"),
+        hashes: vec![],
+        final_tip: s.final_tip.clone(),
+        live_utxo: s.live_utxo.clone(),
+        storage: s.storage.clone(),
+    };
+    copy_image(s.image.path(), c.image.path());
+    let o = restart_and_replay(&c).await;
+    assert_eq!(
+        o.tip, c.final_tip,
+        "the ledger must reach the pre-switch tip"
+    );
+    assert!(
+        o.utxo_matches,
+        "the UTxO set after the restart must be exactly the live set"
+    );
+    // `utxo_matches` compares against the live set, which never held the
+    // phantom: equality means the phantom did not survive the conversion.
+    assert!(
+        !s.live_utxo.iter().any(|(i, _)| *i == s.phantom),
+        "control: the live set has no phantom"
+    );
+}
+
+/// Store AHEAD of the snapshot (B < A).
+#[tokio::test(flavor = "multi_thread")]
+async fn mem_snapshot_behind_an_lsm_store_rebuilds_the_store() {
+    let s = switch_image(4, 0, StoreAt::Tip).await;
+    assert_restart_converges(&s).await;
+}
+
+/// Store BEHIND the snapshot (B > A).
+#[tokio::test(flavor = "multi_thread")]
+async fn mem_snapshot_ahead_of_an_lsm_store_rebuilds_the_store() {
+    let s = switch_image(6, 3, StoreAt::Behind).await;
+    assert_restart_converges(&s).await;
+}
+
+/// A drain that crashed part-way: the restart finishes it from the snapshot.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crashed_drain_is_redone_from_the_snapshot() {
+    let s = switch_image(4, 0, StoreAt::PartialDrain).await;
+    assert_restart_converges(&s).await;
+}
+
+/// Positive control: the store and the snapshot agree.
+#[tokio::test(flavor = "multi_thread")]
+async fn mem_snapshot_over_a_store_that_agrees_converges() {
+    let s = switch_image(4, 0, StoreAt::SnapshotSlot).await;
+    assert_restart_converges(&s).await;
+}
+
+/// If the stale store cannot be wiped, the node does not start: layering the
+/// snapshot over it would invent outputs.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unwipeable_stale_store_stops_the_node() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = switch_image(4, 0, StoreAt::Tip).await;
+    let locked = s.image.path().join("db").join("utxo-store").join("locked");
+    std::fs::create_dir_all(&locked).expect("mkdir");
+    std::fs::write(locked.join("f"), b"x").expect("write");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).expect("chmod");
+    let r = super::era_tag_tests::try_build_node(s.image.path(), s.storage.clone());
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).expect("chmod back");
+    let err = r.err().expect("Node::new must refuse to start");
+    assert!(
+        err.to_string()
+            .contains("Failed to wipe the stale UTxO store"),
+        "{err}"
+    );
+}
