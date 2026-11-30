@@ -250,3 +250,60 @@ async fn flush_never_passes_the_ledger_tip() {
         "the ImmutableDB took a block the ledger has not applied: {imm:?}"
     );
 }
+
+/// The bridge releases the ledger lock between blocks, so the ledger can be
+/// moved by another writer. The walk's cursor then no longer matches the ledger
+/// tip: the advance stops and NOTHING is rejected (the block was never judged
+/// against its real parent). Here the cursor says "fork tip" while the ledger
+/// is at B1, and the next stored block B2 extends B1: without the check it
+/// would be applied on a walk that has lost track of the ledger.
+#[tokio::test(flavor = "multi_thread")]
+async fn bridge_stops_without_rejecting_when_the_ledger_moved_under_it() {
+    let (mut h, b1) = harness().await;
+    let b2 = store_unapplied(&mut h, b1, 2, vec![]).await;
+    let stale = Hash32::from_bytes([0xCC; 32]);
+
+    let reached = h
+        .node
+        .bridge_ledger_to_point(&point(b2), b2.0, b1.0, stale)
+        .await;
+
+    assert!(!reached);
+    assert_eq!(h.ledger_tip_point().await, point(b1), "nothing was applied");
+    assert!(!h.is_marked_invalid(&b2.1).await, "nothing is blacklisted");
+    assert_eq!(
+        h.chain_db_tip_point().await,
+        point(b2),
+        "the chain is untouched"
+    );
+    assert!(h.peer_rx.try_recv().is_err(), "no peer is punished");
+}
+
+/// A stored block that does not extend the ledger tip fails for the tip, not
+/// for its content: it must not be cached invalid and its peer must not be
+/// punished. The cursor and the ledger agree on a tip B2 does not extend.
+#[tokio::test(flavor = "multi_thread")]
+async fn bridge_never_rejects_a_block_that_does_not_extend_the_ledger_tip() {
+    let (mut h, b1) = harness().await;
+    let b2 = store_unapplied(&mut h, b1, 2, vec![]).await;
+    // The ledger sits on another block at B1's slot (a fork the ChainDB does not
+    // hold), and the walk's cursor agrees with it.
+    let fork = Hash32::from_bytes([0xDD; 32]);
+    h.node.ledger_state.write().await.tip.point = Point::Specific(SlotNo(b1.0), fork);
+
+    let reached = h
+        .node
+        .bridge_ledger_to_point(&point(b2), b2.0, b1.0, fork)
+        .await;
+
+    assert!(!reached);
+    assert!(
+        !h.is_marked_invalid(&b2.1).await,
+        "an honest hash must not be blacklisted"
+    );
+    assert!(
+        h.peer_rx.try_recv().is_err(),
+        "an honest peer must not be punished"
+    );
+    assert_eq!(h.chain_db_tip_point().await, point(b2));
+}
