@@ -401,8 +401,14 @@ pub(crate) fn decode_alonzo_tx_body(
     let mut inputs: Vec<TransactionInput> = Vec::new();
     let mut outputs: Vec<TransactionOutput> = Vec::new();
     let mut fee = Lovelace(0);
-    // Keys seen in the body map, for the required-key check below (#1345).
+    // Keys seen in the body map, for the required-key and duplicate-key checks
+    // (#1345, #1364). Allegra and Mary share `AllegraTxBodyRaw`
+    // (`type MaryTxBodyRaw l = AllegraTxBodyRaw MultiAsset l MaryEra`).
     let mut seen_keys: u64 = 0;
+    let type_name = match era {
+        Era::Alonzo => "AlonzoTxBodyRaw",
+        _ => "AllegraTxBodyRaw",
+    };
     let mut ttl: Option<SlotNo> = None;
     let mut certificates: Vec<Certificate> = Vec::new();
     let mut withdrawals: BTreeMap<Vec<u8>, Lovelace> = BTreeMap::new();
@@ -436,7 +442,7 @@ pub(crate) fn decode_alonzo_tx_body(
         i += 1;
 
         let key = r.read_uint()?;
-        crate::decode::helpers::mark_body_key(&mut seen_keys, key);
+        crate::decode::helpers::mark_body_key(&mut seen_keys, key, type_name)?;
         match key {
             0 => {
                 inputs = r.read_array(read_tx_input)?;
@@ -3204,6 +3210,112 @@ mod required_keys_1345 {
                 ),
                 "unexpected error: {err}"
             );
+        }
+    }
+}
+
+/// A repeated tx-body map key is refused (#1364).
+///
+/// cardano-ledger rev 95b369053fd3: `applyField` (cardano-ledger-binary `Decoding/Coders.hs`
+/// L563-570) fails `duplicateKey name tag` (L612-618) when a key is already in the `seen`
+/// set; Dijkstra's `decodeSparseKeyed` (`Decoding/Decoder.hs` L1219-1247) fails
+/// "Duplicate field key <k>". No decoder-version gate.
+#[cfg(test)]
+mod duplicate_key_1364 {
+    use super::*;
+
+    const ERAS: [Era; 3] = [Era::Allegra, Era::Mary, Era::Alonzo];
+    const TAIL: &[(u8, &[u8])] = &[(3, &[0x05])];
+
+    /// A body map of the entries `(key, value bytes)` in order, definite or indefinite length.
+    fn body(entries: &[(u8, &[u8])], indefinite: bool) -> Vec<u8> {
+        let mut out = if indefinite {
+            vec![0xbf]
+        } else {
+            vec![0xa0 + entries.len() as u8]
+        };
+        for (k, v) in entries {
+            out.push(*k);
+            out.extend_from_slice(v);
+        }
+        if indefinite {
+            out.push(0xff);
+        }
+        out
+    }
+
+    /// The required keys with a minimal valid value each, then `extra` appended.
+    fn required_then(extra: &[(u8, &[u8])]) -> Vec<(u8, Vec<u8>)> {
+        let mut v: Vec<(u8, Vec<u8>)> = vec![(0, vec![0x80]), (1, vec![0x80]), (2, vec![0x00])];
+        v.extend(extra.iter().map(|(k, b)| (*k, b.to_vec())));
+        v
+    }
+
+    fn encode(entries: &[(u8, Vec<u8>)], indefinite: bool) -> Vec<u8> {
+        let borrowed: Vec<(u8, &[u8])> = entries.iter().map(|(k, b)| (*k, b.as_slice())).collect();
+        body(&borrowed, indefinite)
+    }
+
+    fn decode(bytes: &[u8], era: Era) -> Result<TransactionBody, SerializationError> {
+        decode_alonzo_tx_body(&mut Reader::new(bytes), era)
+    }
+
+    fn expected(key: u8, era: Era) -> String {
+        let name = if era == Era::Alonzo {
+            "AlonzoTxBodyRaw"
+        } else {
+            "AllegraTxBodyRaw"
+        };
+        format!("Duplicate key: {key} while decoding type {name}")
+    }
+
+    #[test]
+    fn body_without_a_repeat_is_accepted() {
+        for era in ERAS {
+            for indefinite in [false, true] {
+                let b = encode(&required_then(TAIL), indefinite);
+                decode(&b, era).expect("a body with every key once decodes");
+            }
+        }
+    }
+
+    /// Each key repeated with the SAME value (the dataset's `auto-repeated-entry`) and with a
+    /// DIFFERENT value (last-wins would have taken it), definite and indefinite map.
+    #[test]
+    fn every_repeated_key_is_refused() {
+        for era in ERAS {
+            for indefinite in [false, true] {
+                let base = required_then(TAIL);
+                for (key, value) in base.clone() {
+                    let mut same = base.clone();
+                    same.push((key, value.clone()));
+                    let mut other = base.clone();
+                    other.push((key, if key == 2 { vec![0x01] } else { value.clone() }));
+                    for entries in [same, other] {
+                        let err = decode(&encode(&entries, indefinite), era)
+                            .expect_err("a repeated key must be refused")
+                            .to_string();
+                        assert!(
+                            err.contains(&expected(key, era)),
+                            "key {key} {era:?} indefinite={indefinite}: unexpected error: {err}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The check is on the key, before the value is decoded: a repeat whose value is garbage is
+    /// still reported as the duplicate.
+    #[test]
+    fn repeat_is_reported_before_its_value_is_decoded() {
+        for era in ERAS {
+            let mut entries = required_then(TAIL);
+            entries.push((0, vec![0xff]));
+            let err = decode(&encode(&entries, false), era)
+                .expect_err("repeat")
+                .to_string();
+            assert!(err.contains(&expected(0, era)), "unexpected error: {err}");
         }
     }
 }
