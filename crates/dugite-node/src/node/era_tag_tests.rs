@@ -1018,3 +1018,65 @@ async fn the_peer_that_served_the_rejected_bytes_is_the_one_faulted() {
         "the re-tagged bytes were never stored"
     );
 }
+
+/// The forecast-horizon gate reads the ledger-tip watch. A node starts with no
+/// subscriber on it: the chainsync tasks subscribe only once peers connect. A
+/// tip published before then (the start-up seed, the post-replay publish) must
+/// still be what the first subscriber reads, or the gate measures every header
+/// against the restored snapshot's tip, and a start more than a stability
+/// window behind the ChainDB tip parks every peer for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tip_published_before_any_peer_subscribes_reaches_the_forecast_gate() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("shelley-genesis.json"),
+        shelley_genesis_json(10, 40),
+    )
+    .expect("write genesis");
+    let node = build_node(dir.path(), dugite_storage::StorageConfig::default());
+    assert_eq!(
+        node.ledger_tip_slot_tx.receiver_count(),
+        0,
+        "a freshly built node holds no receiver on the tip watch"
+    );
+
+    // The post-replay publish, as `run` makes it before any peer is connected.
+    let tip_slot = 62_840_306;
+    let mut ls = node.ledger_state.read().await.clone();
+    ls.tip = dugite_primitives::block::Tip {
+        point: Point::Specific(SlotNo(tip_slot), Hash32::from_bytes([7; 32])),
+        block_number: BlockNo(2_597_555),
+    };
+    node.publish_ledger_view(&ls);
+
+    // The first chainsync task subscribes afterwards and runs the gate on the
+    // next header, 22 slots on.
+    let mut rx = node.ledger_tip_slot_tx.subscribe();
+    assert_eq!(*rx.borrow(), tip_slot, "the published tip is kept");
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let peer: std::net::SocketAddr = "127.0.0.1:3001".parse().unwrap();
+    let gate = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        super::sync::forecast_park_or_disconnect(
+            &peer,
+            tip_slot + 22,
+            &node.ledger_view,
+            &mut rx,
+            &cancel,
+            None,
+            0,
+        ),
+    )
+    .await;
+    assert!(
+        matches!(gate, Ok(Ok(()))),
+        "a header just past the published tip passes the gate at once: {gate:?}"
+    );
+
+    // The other start-up seeds take the same path.
+    node.set_ledger_tip_watch(tip_slot + 1_000);
+    assert_eq!(
+        *node.ledger_tip_slot_tx.subscribe().borrow(),
+        tip_slot + 1_000
+    );
+}

@@ -3096,13 +3096,25 @@ impl Node {
     /// exhaustion wake. `watch::send` is no-op + lock-free when the
     /// value is unchanged, so back-to-back publishes at the same slot
     /// have negligible cost.
+    /// Publish `slot` on `ledger_tip_slot_tx`, the tip the per-peer
+    /// forecast-horizon gate measures headers against.
+    ///
+    /// The value is stored whether or not a receiver exists. `watch::Sender::send`
+    /// stores nothing when there are no receivers, and at start-up there are none
+    /// until the first chainsync task subscribes. With `send`, every start-up seed
+    /// was dropped, and the gate measured every header against the restored
+    /// snapshot's tip. A start from a snapshot more than a stability window behind
+    /// the ChainDB tip then parked every peer on "beyond forecast horizon", and
+    /// nothing could be fetched to move it: a permanent halt.
+    pub(crate) fn set_ledger_tip_watch(&self, slot: u64) {
+        self.ledger_tip_slot_tx.send_replace(slot);
+    }
+
     pub(crate) fn publish_ledger_view(&self, ls: &LedgerState) {
         let new_tip_slot = ls.tip.point.slot().map(|s| s.0).unwrap_or(0);
         self.ledger_view
             .store(Arc::new(ledger_view::LedgerView::from_state(ls)));
-        // `send` returns Err only when there are zero receivers — that's
-        // fine, we don't care if no one is listening yet.
-        let _ = self.ledger_tip_slot_tx.send(new_tip_slot);
+        self.set_ledger_tip_watch(new_tip_slot);
         // #1057: chain selection lives in `dugite-storage`, which sits below the
         // ledger and cannot read it, but `switch_chain`'s genesis-anchor arm must
         // only fire when the ledger can EXECUTE the resulting plan. Published from
@@ -3226,7 +3238,7 @@ impl Node {
                 // admission gate — apply-time validation stays authoritative and
                 // the genesis LoE still caps adoption, so an optimistic seed
                 // during the brief local replay is safe.
-                let _ = self.ledger_tip_slot_tx.send(slot.0);
+                self.set_ledger_tip_watch(slot.0);
                 self.update_sync_progress(slot.0, &ls.slot_config).await;
                 // Era-aware tip-age computation (see Node::slot_to_wallclock_ms).
                 let slot_time_ms = self.slot_to_wallclock_ms(slot.0, &ls.slot_config).await;
@@ -3566,7 +3578,7 @@ impl Node {
                 .map(|s| s.0)
                 .unwrap_or(0);
             if chaindb_tip_slot > *self.ledger_tip_slot_tx.borrow() {
-                let _ = self.ledger_tip_slot_tx.send(chaindb_tip_slot);
+                self.set_ledger_tip_watch(chaindb_tip_slot);
                 info!(
                     chaindb_tip_slot,
                     "Re-seeded ledger-tip watch to ChainDB tip after replay \
@@ -8364,7 +8376,7 @@ impl Node {
                         self.metrics
                             .treasury_lovelace
                             .store(ls.epochs.treasury.0, std::sync::atomic::Ordering::Relaxed);
-                        let _ = self.ledger_tip_slot_tx.send(local_tip);
+                        self.set_ledger_tip_watch(local_tip);
                     }
                     // Consume pending era transition and propagate to the HFC state machine.
                     if let Some((prev_era, new_era, epoch)) = ls.pending_era_transition.take() {
