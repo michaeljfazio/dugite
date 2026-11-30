@@ -577,6 +577,14 @@ fn import_inline_datum(inline_cbor: &[u8]) -> dugite_primitives::transaction::Ou
     }
 }
 
+/// Whether the failure of the node's OWN forged block is the fault of the
+/// transactions in it (#1240). Only then may the forger evict them from the
+/// mempool. A `WrongBlockEra` failure is the block's era TAG: no transaction
+/// is at fault, so evicting would drop valid mempool entries on every attempt.
+fn own_block_failure_blames_transactions(e: &dugite_ledger::state::LedgerError) -> bool {
+    !matches!(e, dugite_ledger::state::LedgerError::WrongBlockEra { .. })
+}
+
 /// Undo a block apply that returned `Err`, before the ledger lock is released.
 ///
 /// The ledger's undo journal has already reverted the UTxO set; this restores
@@ -11094,11 +11102,18 @@ impl Node {
         // Collect transactions from mempool using protocol params limits.
         // Enforce byte-size AND execution-unit budgets so the forged block
         // stays within maxBlockBodySize and maxBlockExecutionUnits.
+        //
+        // Both the era the block is stamped with and the capacity it is filled
+        // to are those of the ledger TICKED to the forging slot (#1240): the
+        // era a due hard fork enacts at this slot's epoch boundary, and the
+        // limits that boundary adopts. Haskell ticks first (`applyChainTick`
+        // in `getTickedLedgerState`) and forges in the ticked era; the
+        // untouched `ls.era` is the PREVIOUS era on the first block after a
+        // due fork, and the node's own `check_block_era` rejects that tag.
         let ls = self.ledger_state.read().await;
-        let max_block_body_size = ls.epochs.protocol_params.max_block_body_size;
-        let max_block_ex_mem = ls.epochs.protocol_params.max_block_ex_units.mem;
-        let max_block_ex_steps = ls.epochs.protocol_params.max_block_ex_units.steps;
-        let current_era = ls.era;
+        let (max_block_body_size, max_block_ex_mem, max_block_ex_steps) =
+            ls.block_capacity_after_tick(next_slot.0);
+        let current_era = ls.era_at_slot_after_tick(next_slot.0);
         drop(ls);
         // Pass `next_slot` so the mempool excludes TTL-expired txs from the
         // forged block. Including a tx with `ttl < forge_slot` produces a
@@ -11525,7 +11540,7 @@ impl Node {
                 // and propagating blocks that contain invalid transactions.
                 // Fix A (forge path): collect delta so LedgerSeq tracks own-
                 // forged blocks too, enabling seq-based rollback on the next fork.
-                let forged_delta = {
+                let (forged_delta, forged_era_transition) = {
                     let mut ls = self.ledger_state.write().await;
                     // #733: per-block apply horizon snapshot at the pre-block
                     // ledger tip (one-shot). Our own forged block must pass
@@ -11561,7 +11576,13 @@ impl Node {
                             // topology).
                             self.metrics
                                 .set_governance_snapshot(&governance_snapshot_from_ledger(&ls));
-                            delta
+                            // An era transition enacted by this block is
+                            // consumed here, as every other apply path does
+                            // (#1240): left pending, a block producer that
+                            // forges the boundary block itself would keep
+                            // answering slot/epoch queries from the old era
+                            // history until a peer block happened to apply.
+                            (delta, ls.pending_era_transition.take())
                         }
                         Err(e) => {
                             // Undo the partial apply before anything else sees it.
@@ -11596,8 +11617,19 @@ impl Node {
                             // the next forge attempt does not re-include them.  Then remove
                             // the bad block from the VolatileDB so it does not occupy the
                             // current height and block future forges at the same slot.
-                            let bad_tx_hashes: Vec<_> =
-                                block.transactions.iter().map(|tx| tx.hash).collect();
+                            //
+                            // A `WrongBlockEra` failure is the block's TAG, not
+                            // its transactions (#1240): nothing in the mempool
+                            // is at fault, so it is kept. Evicting here would
+                            // drop every valid transaction the producer tried
+                            // to include, on every attempt, for as long as the
+                            // tag stayed wrong.
+                            let bad_tx_hashes: Vec<_> = if own_block_failure_blames_transactions(&e)
+                            {
+                                block.transactions.iter().map(|tx| tx.hash).collect()
+                            } else {
+                                Vec::new()
+                            };
                             if !bad_tx_hashes.is_empty() {
                                 self.mempool.remove_txs_with_reason(
                                     &bad_tx_hashes,
@@ -11624,6 +11656,18 @@ impl Node {
                 {
                     let mut seq = self.ledger_seq.write().await;
                     seq.push(forged_delta);
+                }
+                if let Some((prev_era, new_era, epoch)) = forged_era_transition {
+                    let mut eh = self.era_history.write().await;
+                    if eh.current_era() < new_era {
+                        eh.record_era_transition(new_era, epoch.0);
+                        info!(
+                            prev = %prev_era,
+                            new = %new_era,
+                            epoch = epoch.0,
+                            "Era transition recorded in HFC era history (own forged block)",
+                        );
+                    }
                 }
 
                 // Update chain fragment with the new forged block header.
@@ -11744,6 +11788,8 @@ impl Node {
 mod body_binding_tests;
 #[cfg(test)]
 mod era_tag_tests;
+#[cfg(test)]
+mod forge_era_tests;
 #[cfg(test)]
 mod rollback_window_tests;
 #[cfg(test)]

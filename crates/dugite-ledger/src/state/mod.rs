@@ -2345,6 +2345,34 @@ impl LedgerState {
         self.era_due_at_epoch(self.epoch.0.saturating_add(1))
     }
 
+    /// The era of a block forged at `slot` on top of this ledger: the era of
+    /// the ledger TICKED to `slot` (#1240).
+    ///
+    /// Haskell's forging loop ticks the tip ledger to the forging slot
+    /// (`getTickedLedgerState`, `applyChainTick`, which runs the hard fork
+    /// combinator's `extendToSlot` and so performs any era transition due at
+    /// an epoch boundary on the way) and forges in the era of THAT state
+    /// (`hardForkForgeBlock` matches the `IsLeader` proof, the ticked ledger
+    /// and the `BlockForging` of one era). A slot inside the ledger's own
+    /// epoch needs no tick, so the era is the ledger's. A slot in a later epoch
+    /// crosses at least one boundary, so the era is the one the tick adopts,
+    /// [`Self::era_due_at_epoch`]: the SAME function
+    /// [`Self::check_block_era`] compares the block's tag against, so the
+    /// forger and the acceptance rule cannot disagree.
+    ///
+    /// A ledger whose tip is `Origin` has no era of its own (see
+    /// [`Self::check_block_era`]) and keeps its placeholder.
+    pub fn era_at_slot_after_tick(&self, slot: u64) -> Era {
+        if self.tip.point == Point::Origin {
+            return self.era;
+        }
+        let forge_epoch = self.epoch_of_slot(slot);
+        if forge_epoch <= self.epoch.0 {
+            return self.era;
+        }
+        self.era_due_at_epoch(forge_epoch)
+    }
+
     /// The era the ledger is in at the start of `target_epoch`, at or after the
     /// next boundary.
     ///
@@ -2798,6 +2826,64 @@ impl LedgerState {
             return current;
         };
         winner.max_block_body_size.unwrap_or(current)
+    }
+
+    /// The block capacity (`maxBlockBodySize`, `maxBlockExUnits`) of the ledger
+    /// TICKED to `slot`, for the forger's mempool selection (#1240).
+    ///
+    /// Haskell selects the block's transactions against the TICKED ledger
+    /// (`getTransactionsToForge` takes `tickedLedgerState`, and the comment on
+    /// it reads "respect the capacity of the ledger state we're extending"), so
+    /// a limit that changes at the epoch boundary the block crosses is the NEW
+    /// limit. Selecting against the pre-tick limit fills the first block of an
+    /// epoch for the old limit and the node's own acceptance rejects it when
+    /// the limit shrank.
+    ///
+    /// Only the first boundary can be forecast from ledger state (see
+    /// [`Self::era_due_at_epoch`]); a slot in the ledger's own epoch, or two or
+    /// more epochs ahead, uses the current limits. Conway and later read
+    /// `nextEpochPParams` of the governance state ([`FuturePParams`]); earlier
+    /// eras read the PPUP quorum fold, as
+    /// [`Self::forecast_max_block_body_size_for_epoch`] does.
+    pub fn block_capacity_after_tick(&self, slot: u64) -> (u64, u64, u64) {
+        let current = &self.epochs.protocol_params;
+        let cur = (
+            current.max_block_body_size,
+            current.max_block_ex_units.mem,
+            current.max_block_ex_units.steps,
+        );
+        let target_epoch = self.epoch_of_slot(slot);
+        if self.tip.point == Point::Origin || target_epoch != self.epoch.0.saturating_add(1) {
+            return cur;
+        }
+        if self.era >= Era::Conway {
+            let next = self
+                .gov
+                .governance
+                .future_pparams
+                .next_epoch_pparams(current);
+            return (
+                next.max_block_body_size,
+                next.max_block_ex_units.mem,
+                next.max_block_ex_units.steps,
+            );
+        }
+        let Some(proposals) = self.epochs.pending_pp_updates.get(&self.epoch) else {
+            return cur;
+        };
+        let proposal_map = crate::validation::ppup::fold_pp_proposals(proposals);
+        let Some(winner) = crate::validation::ppup::voted_future_pparams(
+            &proposal_map,
+            self.update_quorum,
+            current,
+        ) else {
+            return cur;
+        };
+        (
+            winner.max_block_body_size.unwrap_or(cur.0),
+            winner.max_block_ex_units.map_or(cur.1, |u| u.mem),
+            winner.max_block_ex_units.map_or(cur.2, |u| u.steps),
+        )
     }
 
     /// Set the Shelley genesis hash.
