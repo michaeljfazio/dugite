@@ -62,7 +62,7 @@ use crate::node::n2c_query::QueryHandler;
 use crate::node::networking::{DiffusionMode, NodePeerManager, PeerManagerConfig};
 use dugite_primitives::block::Point;
 use dugite_primitives::protocol_params::ProtocolParameters;
-use dugite_storage::background::{CopyToImmutable, GcScheduler, SnapshotScheduler};
+use dugite_storage::background::SnapshotScheduler;
 use dugite_storage::{ChainDB, ChainSelHandle};
 
 use crate::config::NodeConfig;
@@ -840,6 +840,7 @@ pub struct NodeArgs {
     /// unexpected disconnect storms (the original #655 acceptance
     /// criteria). When OFF, body apply continues to fully re-validate
     /// every header — defense in depth, identical to today.
+    #[allow(dead_code)] // orphaned when the unwired `process_forward_blocks` was deleted
     pub skip_eagerly_validated_header_crypto: bool,
     /// Handle to the live tracing subscriber.  When present, the SIGHUP handler
     /// re-reads the node config's `LogDirective` and applies it via
@@ -1127,16 +1128,10 @@ pub struct Node {
     pub(crate) expected_shelley_genesis_hash: Option<dugite_primitives::hash::Hash32>,
     /// Whether genesis block validation has been performed (only need to validate once)
     pub(crate) genesis_validated: bool,
-    /// Live (post-replay) epoch transitions — only incremented during the sync
-    /// loop, not during chunk replay.  Used for `snapshots_established` since
-    /// replay-built snapshots may have approximate stake values.
-    pub(crate) live_epoch_transitions: u32,
     /// Snapshot policy controlling when ledger snapshots are taken.
     pub(crate) snapshot_policy: epoch::SnapshotPolicy,
     /// Consensus mode: "praos" (default) or "genesis"
     pub(crate) consensus_mode: String,
-    /// Issue #655 P2.b — see `NodeConfig::skip_eagerly_validated_header_crypto`.
-    pub(crate) skip_eagerly_validated_header_crypto: bool,
     /// Watch receiver for current disk space level, updated by disk monitor
     pub(crate) disk_space_rx: watch::Receiver<crate::disk_monitor::DiskSpaceLevel>,
     /// GSM event sender — produces events for the GSM actor.
@@ -1215,19 +1210,6 @@ pub struct Node {
     // (or periodically from a dedicated tick).  Wrapping them in a Mutex
     // allows the sync loop (`&mut self`) and future ticker tasks (`Arc`) to
     // share them if needed, but for now only the sync loop touches them.
-    /// Copies the oldest volatile block to ImmutableDB when the fragment
-    /// grows beyond the security parameter k.
-    ///
-    /// Matches Haskell's `copyToImmutableDB` in Background.hs.
-    pub(crate) copy_to_immutable: CopyToImmutable,
-
-    /// Deferred GC for VolatileDB entries after copy-to-immutable.
-    ///
-    /// Entries are scheduled with a 60-second delay (matching Haskell's
-    /// `gcDelay`) and removed on the next `run_pending` call after expiry.
-    /// Matches Haskell's `garbageCollectBlocks` / `GcSchedule`.
-    pub(crate) gc_scheduler: GcScheduler,
-
     /// Decides when to save LedgerSeq anchor snapshots to disk.
     ///
     /// Triggers at epoch boundaries, every N blocks, and on graceful
@@ -3081,7 +3063,6 @@ impl Node {
             expected_byron_genesis_hash,
             expected_shelley_genesis_hash,
             genesis_validated: false,
-            live_epoch_transitions: 0,
             consensus_mode: args.consensus_mode,
             peer_registry,
             loe_out,
@@ -3089,7 +3070,6 @@ impl Node {
             historicity_cutoff_secs,
             csj,
             gsm_min_active_blp: genesis_params.min_big_ledger_peers,
-            skip_eagerly_validated_header_crypto: args.skip_eagerly_validated_header_crypto,
             disk_space_rx: watch::channel(crate::disk_monitor::DiskSpaceLevel::Ok).1,
             gsm_event_tx,
             gsm_snapshot_rx,
@@ -3103,8 +3083,6 @@ impl Node {
             // which was already initialised from the Shelley genesis above.
             // For fresh nodes without genesis config, consensus defaults to
             // 2160 (mainnet/preview/preprod all use k=2160).
-            copy_to_immutable: CopyToImmutable::new(consensus_security_param as usize),
-            gc_scheduler: GcScheduler::new(),
             // Slot-based snapshot interval = k * 2 (#701, Haskell defInterval).
             // For mainnet/preprod k=2160 → 4320 slots ≈ 72 min.
             // For preview k=432 → 864 slots ≈ 14 min.
@@ -7090,12 +7068,6 @@ impl Node {
             );
         }
 
-        // Leader eligibility uses the "set" snapshot (previous-epoch stake).
-        let set_snapshot = ls.epochs.snapshots.set.as_ref();
-        let total_active_stake: u64 = set_snapshot
-            .map(|snap| snap.pool_stake.values().map(|s| s.0).sum())
-            .unwrap_or(0);
-
         // Overlay (BFT) schedule context — only when d > 0 and pre-Babbage.
         //
         // The overlay schedule depends on the decentralisation parameter `d`, and
@@ -7134,34 +7106,24 @@ impl Node {
         let mut header_with_nonce = block.header.clone();
         header_with_nonce.epoch_nonce = epoch_nonce;
 
-        // Pool registration for VRF key binding + leader stake.
+        // Issuer view (pool stake, total active stake, registered VRF key) from
+        // ONE pool distribution. Haskell forecasts a header in epoch N+1 from an
+        // epoch-N ledger through TICKF, which reads the PRE-rotation `mark`
+        // (`pd' = ssStakeMarkPoolDistr`); a header in epoch N reads `nesPd`, the
+        // post-rotation `set`. `LedgerState::issuer_view_for_slot` selects.
+        //
+        // A pool absent from that distribution is `VRFKeyUnknown` in Haskell
+        // (`Protocol/Praos.hs` L584-587): `issuer_info = None` makes strict mode
+        // refuse the block as an unregistered pool. There is no fallback to
+        // live pool registration.
         let pool_id = dugite_primitives::hash::blake2b_224(&block.header.issuer_vkey);
         let issuer_info = if !block.header.issuer_vkey.is_empty() {
-            let pool_reg = set_snapshot
-                .and_then(|snap| snap.pool_params.get(&pool_id))
-                .or_else(|| ls.certs.pool_params.get(&pool_id));
-            pool_reg.map(|reg| {
-                if total_active_stake == 0 {
-                    // No stake snapshot yet (first ~3 epochs of Shelley sync):
-                    // VRF key binding + crypto still run; leader threshold is
-                    // skipped (stake = 1/1). Haskell uses `MissingStake` here.
-                    BlockIssuerInfo {
-                        vrf_keyhash: reg.vrf_keyhash,
-                        pool_stake: 1,
-                        total_active_stake: 1,
-                    }
-                } else {
-                    let pool_stake = set_snapshot
-                        .and_then(|snap| snap.pool_stake.get(&pool_id))
-                        .map(|s| s.0)
-                        .unwrap_or(0);
-                    BlockIssuerInfo {
-                        vrf_keyhash: reg.vrf_keyhash,
-                        pool_stake,
-                        total_active_stake,
-                    }
-                }
-            })
+            ls.issuer_view_for_slot(block.slot().0, &pool_id)
+                .map(|v| BlockIssuerInfo {
+                    vrf_keyhash: v.vrf_keyhash,
+                    pool_stake: v.pool_stake,
+                    total_active_stake: v.total_active_stake,
+                })
         } else {
             None
         };
