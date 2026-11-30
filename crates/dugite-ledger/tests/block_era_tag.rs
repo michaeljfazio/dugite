@@ -698,9 +698,9 @@ fn the_forger_capacity_is_that_of_the_ticked_ledger() {
         ),
         "a slot inside the ledger's epoch keeps the current capacity"
     );
-    // With no block between the tip and a slot two epochs on, nothing can change
-    // the forecast after the first boundary: the first boundary's limits hold
-    // (Haskell's `futureForecast` over a longer gap).
+    // Two epochs on: dugite's own apply steps every skipped boundary, so the
+    // first boundary's limits hold (self-consistency; Haskell's TICKF is the
+    // identity for a gap of two or more epochs and would use the current ones).
     assert_eq!(
         ls.block_capacity_after_tick(2 * EPOCH + 100),
         (

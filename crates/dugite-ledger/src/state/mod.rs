@@ -2811,10 +2811,24 @@ impl LedgerState {
     /// accepts an oversize one (shrink).
     ///
     /// Only the first boundary can be forecast from ledger state (see
-    /// [`Self::era_due_at_epoch`]), and with no block between tip and the slot
-    /// nothing can change the forecast afterwards: a slot in the ledger's own
-    /// epoch uses the current limits, a slot in ANY later epoch uses the limits
-    /// the first boundary adopts (as `futureForecast` over a longer gap does).
+    /// [`Self::era_due_at_epoch`]). A slot in the ledger's own epoch uses the
+    /// current limits; a slot in ANY later epoch uses the limits the first
+    /// boundary adopts.
+    ///
+    /// For a gap of TWO OR MORE epochs that is dugite self-consistency, NOT
+    /// Haskell parity: Haskell does not tick through the boundaries of such a
+    /// gap, Conway `TICKF` is the identity unless the slot is in the very next
+    /// epoch (`Conway/Rules/Tickf.hs:64`, cardano-ledger-conway 1.24.0.2:
+    /// `if curEpochNo /= succ (nesEL nes) then pure nes`, and likewise
+    /// `NewEpoch.hs:161`), so a block there is judged by the CURRENT limits. We
+    /// use the first boundary's because dugite's own apply steps every skipped
+    /// boundary, so a block after an empty epoch is applied under the limits
+    /// the first boundary enacted. This is not "nothing after the first
+    /// boundary can change the parameters": the frozen pulser can enact a
+    /// further change at the second boundary, which this forecast does not
+    /// see. The case needs an epoch with no block at all (devnet-only: a
+    /// mainnet/preprod/preview epoch is empty with probability ~10^-1900 or
+    /// less).
     /// Conway and later read `nextEpochPParams` of the governance state
     /// ([`FuturePParams`], which covers governance-enacted parameter changes);
     /// earlier eras read the PPUP quorum fold.

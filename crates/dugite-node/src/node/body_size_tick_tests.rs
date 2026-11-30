@@ -204,9 +204,11 @@ async fn a_shrunk_body_size_limit_refuses_the_first_block_of_the_epoch() {
     let _ = b;
 }
 
-/// RAISE across an EMPTY epoch: the block is two epochs past the ledger tip. No
-/// block between the tip and it can change the forecast after the first
-/// boundary, so the first boundary's limit holds.
+/// RAISE across an EMPTY epoch: the block is two epochs past the ledger tip.
+/// dugite's apply steps every skipped boundary, so the block is applied under
+/// the limit the first boundary enacted and is judged by it (self-consistency;
+/// Haskell's TICKF is the identity over a gap of two or more epochs and would
+/// judge it by the current limit; devnet-only).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_raised_limit_holds_for_a_block_after_an_empty_epoch() {
     let (mut h, tip) = node_in_epoch_one().await;
