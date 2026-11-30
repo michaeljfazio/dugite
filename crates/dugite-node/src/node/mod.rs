@@ -7679,7 +7679,7 @@ impl Node {
             // come back under the honest hash after a restart.
             db.remove_volatile_blocks_durable(&[bad_hash]);
         }
-        let _ = self.handle_ledger_rollback(parent).await;
+        self.rollback_ledger_logged(parent, "caller").await;
         let peer = match culprit {
             WrongEraCulprit::Peer(peer) => Some(peer),
             // Blame the peer that served THESE bytes, not whoever served the
@@ -7739,7 +7739,7 @@ impl Node {
         }
         // Roll the ledger back to the intersection to stay consistent with the
         // (now rolled-back) VolatileDB selected chain.
-        let _ = self.handle_ledger_rollback(intersection).await;
+        self.rollback_ledger_logged(intersection, "caller").await;
     }
 
     /// Apply a block fetched by a per-peer BlockFetch worker to the ledger.
@@ -8335,7 +8335,7 @@ impl Node {
                                             );
                                         }
                                     }
-                                    let _ = self.handle_ledger_rollback(&rollback_point).await;
+                                    self.rollback_ledger_logged(&rollback_point, "caller").await;
                                     break;
                                 }
                                 warn!(
@@ -9060,7 +9060,7 @@ impl Node {
                         );
                     }
                 }
-                let _ = self.handle_ledger_rollback(&parent_point).await;
+                self.rollback_ledger_logged(&parent_point, "caller").await;
                 return;
             }
 
@@ -9588,7 +9588,7 @@ impl Node {
                      ledger back to the last confirmed block and disabling deferral."
                 );
                 if let Some(rb) = anchor {
-                    let _ = self.handle_ledger_rollback(&rb).await;
+                    self.rollback_ledger_logged(&rb, "caller").await;
                 }
                 self.defer_phase2_window = 0;
                 return;
@@ -9743,6 +9743,17 @@ impl Node {
             })
             .unwrap_or(10_000)
             .max(self.consensus.security_param);
+        // Never flush a block the ledger has not applied. A block moves to the
+        // ImmutableDB only once it is k deep AND applied: the gap-bridge re-applies
+        // ImmutableDB blocks without validation, which is Haskell's reapply of its
+        // own validated chain and is sound only if everything below the immutable
+        // tip passed the ledger rules (#1216). `retain_blocks` is raised to the
+        // number of stored blocks the ledger is behind.
+        let retain_blocks = {
+            let ledger_block_no = self.ledger_state.read().await.tip.block_number.0;
+            let chain_block_no = self.chain_db.read().await.get_tip().block_number.0;
+            retain_blocks.max(chain_block_no.saturating_sub(ledger_block_no))
+        };
 
         // Flush k-deep volatile blocks to ImmutableDB in bounded batches,
         // releasing the ChainDB write lock between batches so inbound ChainSync

@@ -295,7 +295,30 @@ impl Node {
     /// selection (`ChainSelQueue::TriggeredFork`) owns the global ledger
     /// rollback decision (Haskell parity with `ChainSync.Client::rollBackward`).
     /// See the 2026-04-21 fix for the original cascade bug this guards against.
-    pub async fn handle_ledger_rollback(&self, rollback_point: &Point) -> bool {
+    pub fn handle_ledger_rollback<'a>(
+        &'a self,
+        rollback_point: &'a Point,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+        // Boxed: the gap-bridge rejects a stored block through
+        // `reject_stored_block`, which rolls back through here again.
+        Box::pin(self.handle_ledger_rollback_boxed(rollback_point))
+    }
+
+    /// As [`Self::handle_ledger_rollback`], and logs when the target was not
+    /// reached. Callers that cannot act on the result use this rather than
+    /// discarding it.
+    pub(crate) async fn rollback_ledger_logged(&self, rollback_point: &Point, context: &str) {
+        if !self.handle_ledger_rollback(rollback_point).await {
+            warn!(
+                context,
+                target = ?rollback_point,
+                "Ledger rollback did not reach its target: the ledger and the selected \
+                 chain may disagree"
+            );
+        }
+    }
+
+    async fn handle_ledger_rollback_boxed(&self, rollback_point: &Point) -> bool {
         let rolled_back = self.handle_rollback_inner(rollback_point).await;
         // The re-apply after a rollback can cross era transitions (#1238).
         self.reconcile_era_history_with_ledger().await;
@@ -501,6 +524,278 @@ impl Node {
         self.publish_ledger_can_reach_origin().await;
     }
 
+    /// Advance a ledger that is BEHIND `target` (a point on the stored chain) by
+    /// replaying the stored blocks between its tip and `target` onto it.
+    ///
+    /// Blocks above the immutable tip were not applied by this ledger: they are
+    /// VolatileDB blocks, stored before they were applied, that a peer sent and
+    /// that may have been rejected or never reached. Haskell applies a block it
+    /// has not applied before with `ValidateAll`; only a block it re-applies from
+    /// its own ImmutableDB uses `ValidateNone` (ouroboros-consensus 5.4.0.1
+    /// `Ledger/Abstract.hs` `applyBlockLedgerResult` / `reapplyBlockLedgerResult`;
+    /// `Storage/LedgerDB/Forker.hs` `validate` picks `ApplyVal` for a block not
+    /// applied before). So VolatileDB blocks get the ledger rules in full here and
+    /// ImmutableDB ones are re-applied, as the startup replay does (#1216).
+    /// An unpaired UTxO store may be ahead of the ledger and validating would
+    /// reject honest blocks; the startup replay makes the same exception, and
+    /// `DUGITE_TRUSTED_CATCHUP` opts out as it does on the other apply paths.
+    ///
+    /// NOT done here: the Praos header checks (VRF, KES, opcert) that fork replay
+    /// and the live path run through `validate_peer_header_full`. This is the
+    /// ledger half of validation only; a follow-up is needed for the header half.
+    ///
+    /// A block the ledger rejects is handled as `ChainSel.validateCandidate`
+    /// does (ouroboros-consensus 5.4.0.1 `ChainSel.hs:1318-1337`): the chain is
+    /// truncated at the last valid block, the block is recorded invalid and its
+    /// peer is punished, by the same three-way split as `reject_stored_block`,
+    /// run after every lock is released.
+    ///
+    /// Returns whether the ledger tip is `target`. Locks are taken per block, so
+    /// the apply path is not starved over a long window.
+    async fn bridge_ledger_to_point(
+        &self,
+        target: &Point,
+        rollback_slot: u64,
+        ledger_slot: u64,
+    ) -> bool {
+        use dugite_primitives::hash::Hash32;
+
+        /// What the bridge stopped on, to be acted on once no lock is held.
+        enum Rejected {
+            /// The stored body is not the one its header commits to.
+            Unbound {
+                hash: Hash32,
+                cbor: Vec<u8>,
+                parent: Point,
+            },
+            /// The ledger rules rejected the block.
+            Ledger {
+                block: Box<dugite_primitives::block::Block>,
+                cbor: Vec<u8>,
+                error: dugite_ledger::state::LedgerError,
+                parent: Point,
+            },
+        }
+
+        let trusted = std::env::var("DUGITE_TRUSTED_CATCHUP")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let can_validate_volatile = !trusted
+            && self
+                .ledger_state
+                .read()
+                .await
+                .utxo
+                .utxo_set
+                .store_is_paired();
+        let mut current_slot = ledger_slot;
+        // Point cursor: a Byron EBB shares its slot with the first main block of
+        // the epoch, so the walk must step by (slot, hash) — a slot-only step
+        // would skip the main block right after applying the EBB.  An
+        // Origin/unknown hash falls back to the slot-based lookup inside ChainDB.
+        let mut current_hash = self
+            .ledger_state
+            .read()
+            .await
+            .tip
+            .point
+            .hash()
+            .copied()
+            .unwrap_or(Hash32::ZERO);
+        let mut replayed = 0u64;
+        // A validated apply that fails is undone from the LedgerSeq, whose tip
+        // must be the state before that block: anchored at the first validated
+        // block, then one delta per validated block.
+        let mut seq_anchored = false;
+        let mut rejected: Option<Rejected> = None;
+
+        while current_slot < rollback_slot {
+            let (next, volatile) = {
+                let db = self.chain_db.read().await;
+                let next = db.get_next_block_after_point(
+                    dugite_primitives::time::SlotNo(current_slot),
+                    &current_hash,
+                );
+                let volatile = matches!(
+                    &next,
+                    Ok(Some((_, h, _))) if db.get_volatile_block_meta(h).is_some()
+                );
+                (next, volatile)
+            };
+            let (next_slot, next_hash, cbor) = match next {
+                Ok(Some(n)) => n,
+                Ok(None) => break,
+                Err(e) => {
+                    warn!("Gap-bridge: ChainDB read error: {e}");
+                    break;
+                }
+            };
+            if next_slot.0 > rollback_slot {
+                break;
+            }
+            let validate = can_validate_volatile && volatile;
+            // ApplyOnly never reads the witness set, so it decodes minimally;
+            // ValidateAll needs the full block.
+            let decoded = if validate {
+                dugite_serialization::decode_block_with_byron_epoch_length(
+                    &cbor,
+                    self.byron_epoch_length,
+                )
+            } else {
+                dugite_serialization::decode_block_minimal_with_byron_epoch_length(
+                    &cbor,
+                    self.byron_epoch_length,
+                )
+            };
+            let block = match decoded {
+                Ok(b) => b,
+                Err(e) => {
+                    warn!(
+                        "Gap-bridge: failed to decode block at slot {}: {e}",
+                        next_slot.0
+                    );
+                    break;
+                }
+            };
+            let mut ls = self.ledger_state.write().await;
+            if validate {
+                // A VolatileDB body is stored before its hash is checked against
+                // the header.
+                if block.era.is_shelley_based()
+                    && !crate::node::stored_body_bound_to_header(&block, &cbor)
+                {
+                    rejected = Some(Rejected::Unbound {
+                        hash: next_hash,
+                        cbor,
+                        parent: ls.tip.point.clone(),
+                    });
+                    break;
+                }
+                if !seq_anchored {
+                    // Blocks re-applied so far (if any) pushed no deltas; start
+                    // the window at the state this block is applied to.
+                    let mut seq = self.ledger_seq.write().await;
+                    seq.reset_anchor(ls.clone_without_utxos());
+                    seq_anchored = true;
+                }
+                ls.phase2_apply_horizon = if block.era >= dugite_primitives::era::Era::Babbage {
+                    let pre_tip = ls.tip.point.slot().map(|s| s.0).unwrap_or(0);
+                    self.era_history
+                        .read()
+                        .await
+                        .phase2_apply_horizon_slot(dugite_primitives::time::SlotNo(pre_tip))
+                } else {
+                    None
+                };
+                match tokio::task::block_in_place(|| {
+                    ls.apply_block_with_delta(&block, BlockValidationMode::ValidateAll)
+                }) {
+                    Ok(delta) => {
+                        self.ledger_seq.write().await.push(delta);
+                    }
+                    Err(error) => {
+                        {
+                            let seq = self.ledger_seq.read().await;
+                            crate::node::undo_failed_block_apply(
+                                &mut ls, &seq, next_slot, &next_hash,
+                            );
+                        }
+                        let parent = ls.tip.point.clone();
+                        rejected = Some(Rejected::Ledger {
+                            block: Box::new(block),
+                            cbor,
+                            error,
+                            parent,
+                        });
+                        break;
+                    }
+                }
+            } else {
+                if let Err(e) = ls.apply_block(&block, BlockValidationMode::ApplyOnly) {
+                    warn!(
+                        slot = next_slot.0,
+                        "Gap-bridge: ledger apply failed: {e} — stopping advance"
+                    );
+                    break;
+                }
+                // No delta was pushed: the window no longer ends at this state.
+                seq_anchored = false;
+            }
+            drop(ls);
+            replayed += 1;
+            current_slot = next_slot.0;
+            current_hash = next_hash;
+        }
+
+        // Publish view after gap-bridge replay (#651 P2 / #652 P0).
+        let reached = {
+            let ls = self.ledger_state.read().await;
+            if replayed > 0 {
+                self.publish_ledger_view(&ls);
+            }
+            ls.tip.point == *target
+        };
+        info!(
+            ledger_slot,
+            rollback_slot, replayed, reached, "Gap-bridge: advanced ledger toward rollback target"
+        );
+        // #985: the gap-bridge replays blocks straight into `ledger_state`
+        // without (all) LedgerSeq deltas, so the seq's anchor and window now
+        // describe a chain the ledger has moved off. Re-anchor before returning.
+        self.reanchor_ledger_seq("gap-bridge replay").await;
+
+        match rejected {
+            None => reached,
+            Some(Rejected::Unbound { hash, cbor, parent }) => {
+                error!(
+                    slot = current_slot,
+                    hash = %hash.to_hex(),
+                    "Gap-bridge: stored block body does not match its header — discarding \
+                     the stored copy, chain kept at its parent"
+                );
+                self.discard_unbound_copy(
+                    hash,
+                    &parent,
+                    super::WrongEraCulprit::StoredBytes(&cbor),
+                )
+                .await;
+                false
+            }
+            Some(Rejected::Ledger {
+                block,
+                cbor,
+                error,
+                parent,
+            }) => {
+                error!(
+                    hash = %block.header.header_hash.to_hex(),
+                    "Gap-bridge: VolatileDB block failed ledger validation: {error} — \
+                     chain truncated at its parent"
+                );
+                self.reject_stored_block(
+                    &block,
+                    &cbor,
+                    &error,
+                    &parent,
+                    "gap-bridge: ledger apply failed",
+                )
+                .await;
+                // A body proven bound to its header is the block the hash names:
+                // punish whoever served these bytes, as Haskell's
+                // `InvalidBlockPunishment` does. The discard arms of
+                // `reject_stored_block` have already taken the peer.
+                if let Some(peer) = self
+                    .stored_block_peers
+                    .lock()
+                    .take(&block.header.header_hash, &cbor)
+                {
+                    self.report_peer_fault(peer);
+                }
+                false
+            }
+        }
+    }
+
     async fn handle_rollback_inner(&self, rollback_point: &Point) -> bool {
         let rollback_slot = rollback_point.slot().map(|s| s.0).unwrap_or(0);
 
@@ -558,184 +853,13 @@ impl Node {
             }
 
             if rollback_slot > ledger_slot {
-                // The rollback target is AHEAD of the ledger. This happens on
-                // restart when the chunk replay couldn't apply VolatileDB-only
-                // intermediate blocks: the ledger sits at the last successful
-                // ImmutableDB block while ChainSync finds an intersection further
-                // along the chain. We need to advance (not roll back) the ledger
-                // by replaying blocks from ChainDB up to the rollback point.
+                // The rollback target is AHEAD of the ledger (a restart whose replay
+                // stopped short, or a ledger left behind by a rejected block): advance
+                // it by replaying the stored blocks, see `bridge_ledger_to_point`.
                 drop(ls);
-                let db = self.chain_db.read().await;
-                let mut current_slot = ledger_slot;
-                let mut replayed = 0u64;
-                let mut ls = self.ledger_state.write().await;
-                // Blocks above the immutable tip were not applied by this
-                // ledger: they are VolatileDB blocks, stored before they were
-                // applied, that a peer sent and that may have been rejected or
-                // never reached (the ledger stopped below them). Haskell applies
-                // a block it has not applied before with `ValidateAll`; only a
-                // block it re-applies from its own ImmutableDB uses
-                // `ValidateNone` (ouroboros-consensus 5.4.0.1
-                // `Ledger/Abstract.hs` `applyBlockLedgerResult` /
-                // `reapplyBlockLedgerResult`; `Storage/LedgerDB/Forker.hs`
-                // `validate` picks `ApplyVal` for a block not applied before).
-                // So VolatileDB blocks are validated here and ImmutableDB ones
-                // are re-applied, as the startup replay does (#1216).
-                // An unpaired UTxO store may be ahead of the ledger, and
-                // validating would reject honest blocks; the startup replay makes
-                // the same exception.
-                let can_validate_volatile = ls.utxo.utxo_set.store_is_paired();
-                // A validated apply that fails is undone from the LedgerSeq, whose
-                // tip must be the state before that block: anchored once, then one
-                // delta per validated block.
-                let mut seq_anchored = false;
-                let mut rejected = false;
-                // Point cursor: a Byron EBB shares its slot with the first
-                // main block of the epoch, so the walk must step by
-                // (slot, hash) — a slot-only step would skip the main block
-                // right after applying the EBB.  An Origin/unknown hash
-                // falls back to the slot-based lookup inside ChainDB.
-                let mut current_hash = ls
-                    .tip
-                    .point
-                    .hash()
-                    .copied()
-                    .unwrap_or(dugite_primitives::hash::Hash32::ZERO);
-                while current_slot < rollback_slot {
-                    match db.get_next_block_after_point(
-                        dugite_primitives::time::SlotNo(current_slot),
-                        &current_hash,
-                    ) {
-                        Ok(Some((next_slot, next_hash, cbor))) => {
-                            if next_slot.0 > rollback_slot {
-                                break;
-                            }
-                            let validate = can_validate_volatile
-                                && db.get_volatile_block_meta(&next_hash).is_some();
-                            // ApplyOnly never reads the witness set, so it
-                            // decodes minimally; ValidateAll needs the full block.
-                            let decoded = if validate {
-                                dugite_serialization::decode_block_with_byron_epoch_length(
-                                    &cbor,
-                                    self.byron_epoch_length,
-                                )
-                            } else {
-                                dugite_serialization::decode_block_minimal_with_byron_epoch_length(
-                                    &cbor,
-                                    self.byron_epoch_length,
-                                )
-                            };
-                            match decoded {
-                                Ok(block) => {
-                                    if validate {
-                                        // A VolatileDB body is stored before its
-                                        // hash is checked against the header.
-                                        if block.era.is_shelley_based()
-                                            && !crate::node::stored_body_bound_to_header(
-                                                &block, &cbor,
-                                            )
-                                        {
-                                            error!(
-                                                slot = next_slot.0,
-                                                hash = %next_hash.to_hex(),
-                                                "Gap-bridge: stored block body does not match \
-                                                 its header — stopping advance, rollback not done"
-                                            );
-                                            rejected = true;
-                                            break;
-                                        }
-                                        if !seq_anchored {
-                                            // Blocks re-applied so far (if any)
-                                            // pushed no deltas; start the window at
-                                            // the state this block is applied to.
-                                            let mut seq = self.ledger_seq.write().await;
-                                            seq.reset_anchor(ls.clone_without_utxos());
-                                            seq_anchored = true;
-                                        }
-                                        ls.phase2_apply_horizon = if block.era
-                                            >= dugite_primitives::era::Era::Babbage
-                                        {
-                                            let pre_tip =
-                                                ls.tip.point.slot().map(|s| s.0).unwrap_or(0);
-                                            self.era_history.read().await.phase2_apply_horizon_slot(
-                                                dugite_primitives::time::SlotNo(pre_tip),
-                                            )
-                                        } else {
-                                            None
-                                        };
-                                        match tokio::task::block_in_place(|| {
-                                            ls.apply_block_with_delta(
-                                                &block,
-                                                BlockValidationMode::ValidateAll,
-                                            )
-                                        }) {
-                                            Ok(delta) => {
-                                                self.ledger_seq.write().await.push(delta);
-                                            }
-                                            Err(e) => {
-                                                {
-                                                    let seq = self.ledger_seq.read().await;
-                                                    crate::node::undo_failed_block_apply(
-                                                        &mut ls, &seq, next_slot, &next_hash,
-                                                    );
-                                                }
-                                                error!(
-                                                    slot = next_slot.0,
-                                                    hash = %next_hash.to_hex(),
-                                                    "Gap-bridge: VolatileDB block failed ledger \
-                                                     validation: {e} — stopping advance, \
-                                                     rollback not done"
-                                                );
-                                                rejected = true;
-                                                break;
-                                            }
-                                        }
-                                    } else if let Err(e) =
-                                        ls.apply_block(&block, BlockValidationMode::ApplyOnly)
-                                    {
-                                        warn!(
-                                            slot = next_slot.0,
-                                            "Gap-bridge: ledger apply failed: {e} — stopping advance"
-                                        );
-                                        break;
-                                    }
-                                    replayed += 1;
-                                    current_slot = next_slot.0;
-                                    current_hash = next_hash;
-                                }
-                                Err(e) => {
-                                    warn!(
-                                        "Gap-bridge: failed to decode block at slot {}: {e}",
-                                        next_slot.0
-                                    );
-                                    break;
-                                }
-                            }
-                        }
-                        Ok(None) => break,
-                        Err(e) => {
-                            warn!("Gap-bridge: ChainDB read error: {e}");
-                            break;
-                        }
-                    }
-                }
-                // Publish view after gap-bridge replay (#651 P2 / #652 P0).
-                if replayed > 0 {
-                    self.publish_ledger_view(&ls);
-                }
-                info!(
-                    ledger_slot,
-                    rollback_slot, replayed, "Gap-bridge: advanced ledger to meet rollback target"
-                );
-                // #985: the gap-bridge replays blocks straight into
-                // `ledger_state` without producing LedgerSeq deltas, so the
-                // seq's anchor and window now describe a chain the ledger has
-                // moved off. Re-anchor before returning.
-                drop(ls);
-                self.reanchor_ledger_seq("gap-bridge replay").await;
-                // A block the ledger rejected means the target was not reached:
-                // the ledger sits at the last block it accepted.
-                return !rejected;
+                return self
+                    .bridge_ledger_to_point(rollback_point, rollback_slot, ledger_slot)
+                    .await;
             }
         }
 
