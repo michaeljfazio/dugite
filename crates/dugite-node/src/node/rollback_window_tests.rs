@@ -11,11 +11,11 @@
 use dugite_primitives::block::Point;
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::Hash32;
-use dugite_primitives::time::{BlockNo, SlotNo};
+use dugite_primitives::time::SlotNo;
 use dugite_primitives::transaction::{Transaction, TransactionInput};
 use tokio::sync::{mpsc, watch};
 
-use super::era_tag_tests::{build_node, pool_credentials, Harness};
+use super::era_tag_tests::{build_node, pool_credentials, wire_block_no, Harness};
 use super::startup_replay_tests::{
     copy_crash_image, extend, lsm_storage, output_to, signed_spend, spender,
 };
@@ -44,7 +44,7 @@ async fn forge_with(
         &h.creds,
         &cfg,
         SlotNo(slot),
-        BlockNo(block_no),
+        wire_block_no(block_no),
         prev,
         &nonce,
         txs,

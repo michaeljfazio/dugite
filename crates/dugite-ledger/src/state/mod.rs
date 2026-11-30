@@ -2435,11 +2435,57 @@ impl LedgerState {
     ///
     /// Called from `apply_block_impl` (every mode, every path) and from the
     /// node's header validation and pre-storage check (always strict).
+    ///
+    /// (Block-number continuity is a separate rule: [`Self::check_block_no`].)
     pub fn check_block_era(
         &self,
         block: &dugite_primitives::block::Block,
     ) -> Result<(), LedgerError> {
         self.check_block_era_inner(block, true)
+    }
+
+    /// A block's number must be its predecessor's plus one (Haskell
+    /// `validateEnvelope`, `UnexpectedBlockNo`; the rule, with its Byron EBB and
+    /// first-block cases, is [`dugite_primitives::block::expected_next_block_no`]).
+    ///
+    /// (Issue #1239: no path enforced this; an inflated number won selection.)
+    ///
+    /// Chain selection prefers the chain with the greater block number, so a
+    /// header that inflates its number would win selection over the honest
+    /// chain; `prev_hash` alone does not stop it, because the lie is in a field
+    /// the hash covers but the hash chain does not constrain.
+    ///
+    /// The predecessor is the ledger tip, so this holds only for a block that
+    /// extends it: the caller runs it where that is true. It is NOT part of
+    /// `apply_block`: the node calls it on every path that validates a block
+    /// before applying it (the peer-header validation on the live path and on
+    /// fork replay, and the startup replay of the VolatileDB's blocks), and
+    /// `ApplyOnly` replays of the ImmutableDB do not check it, as Haskell's
+    /// `revalidateHeader` only asserts the envelope on reapplication.
+    ///
+    /// One case is not checked: a BYRON block on an `Origin` ledger. dugite's
+    /// Byron pipeline never hands the ledger the genesis EBB (EBBs are bridged
+    /// by hash, `advance_past_ebb`), so the first Byron block it applies is the
+    /// first MAIN block, number 1, where Haskell's chain has the EBB at 0. Every
+    /// later Byron block, and every non-Byron block at `Origin`, is checked
+    /// exactly.
+    pub fn check_block_no(
+        &self,
+        block: &dugite_primitives::block::Block,
+    ) -> Result<(), LedgerError> {
+        use dugite_primitives::block::expected_next_block_no;
+        let tip = (self.tip.point != Point::Origin).then_some(self.tip.block_number);
+        if tip.is_none() && block.era == Era::Byron {
+            return Ok(());
+        }
+        let actual = block.block_number();
+        match expected_next_block_no(tip, block.is_byron_ebb()) {
+            Some(expected) if expected == actual => Ok(()),
+            expected => Err(LedgerError::UnexpectedBlockNo {
+                expected: expected.map_or(u64::MAX, |e| e.0),
+                actual: actual.0,
+            }),
+        }
     }
 
     /// [`Self::check_block_era`] with the strictness chosen by the validation
@@ -3581,6 +3627,11 @@ fn stake_credential_hash(address: &dugite_primitives::address::Address) -> Optio
 pub enum LedgerError {
     #[error("Block does not connect to tip: expected {expected}, got {got}")]
     BlockDoesNotConnect { expected: String, got: String },
+    /// The block's number is not the one its predecessor dictates
+    /// (`UnexpectedBlockNo`, Haskell `validateEnvelope`). See
+    /// [`LedgerState::check_block_no`].
+    #[error("Unexpected block number: expected {expected}, got {actual}")]
+    UnexpectedBlockNo { expected: u64, actual: u64 },
     /// The block's era tag disagrees with the era the ledger is in.
     ///
     /// Haskell fixes a block's era from the ledger state (`extendToSlot`),

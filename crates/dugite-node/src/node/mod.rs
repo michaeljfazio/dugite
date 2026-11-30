@@ -7036,6 +7036,19 @@ impl Node {
         &mut self,
         block: &dugite_primitives::block::Block,
     ) -> Result<(), dugite_consensus::ConsensusError> {
+        self.validate_peer_header_checked(block, true).await
+    }
+
+    /// [`Self::validate_peer_header_full`], with the block-number continuity
+    /// check against the ledger tip switchable. Only a test helper turns it
+    /// off: it probes for a slot where a pool is elected for a block that
+    /// extends some OTHER parent than the ledger tip (a competing fork), and
+    /// that block's number is right for its parent, not for the tip.
+    async fn validate_peer_header_checked(
+        &mut self,
+        block: &dugite_primitives::block::Block,
+        check_continuity: bool,
+    ) -> Result<(), dugite_consensus::ConsensusError> {
         // Haskell `getCurrentSlot` (wall clock) for the future-block guard.
         let wall_clock_slot = self.current_wall_clock_slot().await;
         let ls = self.ledger_state.read().await;
@@ -7053,6 +7066,29 @@ impl Node {
                 return Err(dugite_consensus::ConsensusError::WrongEra(format!(
                     "era tag check: {e}"
                 )));
+            }
+        }
+
+        // Envelope continuity (Haskell `validateEnvelope`, `UnexpectedBlockNo`):
+        // the header's block number must be the ledger tip's plus one (an EBB
+        // shares its predecessor's; the first block is 0). Every peer block
+        // reaches here with the ledger tip as its predecessor, on the live path
+        // and on fork replay, so a header that inflates (or repeats) its block
+        // number is refused before it can win chain selection by length.
+        //
+        // This runs BEFORE the Byron early return below: the rule is
+        // era-independent (Byron's EBB exception is in `expected_next_block_no`).
+        //
+        // (A Byron block on an Origin ledger is the one case not checked; see
+        // `LedgerState::check_block_no`.)
+        if check_continuity {
+            if let Err(dugite_ledger::state::LedgerError::UnexpectedBlockNo { expected, actual }) =
+                ls.check_block_no(block)
+            {
+                return Err(dugite_consensus::ConsensusError::UnexpectedBlockNo {
+                    expected,
+                    actual,
+                });
             }
         }
 
@@ -11740,6 +11776,8 @@ impl Node {
 
 // ─── Tests ───────────────────────────────────────────────────────────────────
 
+#[cfg(test)]
+mod block_no_tests;
 #[cfg(test)]
 mod body_binding_tests;
 #[cfg(test)]

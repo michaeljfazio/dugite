@@ -9,7 +9,7 @@ use dugite_primitives::credentials::Credential;
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::{blake2b_256, Hash32};
 use dugite_primitives::network::NetworkId;
-use dugite_primitives::time::{BlockNo, SlotNo};
+use dugite_primitives::time::SlotNo;
 use dugite_primitives::transaction::{
     OutputDatum, Transaction, TransactionInput, TransactionOutput, VKeyWitness,
 };
@@ -110,7 +110,7 @@ async fn deliver_tx(
             &h.creds,
             &cfg,
             SlotNo(slot),
-            dugite_primitives::time::BlockNo(block_no),
+            super::era_tag_tests::wire_block_no(block_no),
             tip.1,
             &nonce,
             vec![tx.clone()],
@@ -582,7 +582,7 @@ async fn forge_with(
         &h.creds,
         &cfg,
         SlotNo(slot),
-        BlockNo(block_no),
+        super::era_tag_tests::wire_block_no(block_no),
         prev,
         &nonce,
         txs,

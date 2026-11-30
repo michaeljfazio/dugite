@@ -13,12 +13,12 @@
 use dugite_primitives::block::{Block, Point};
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::Hash32;
-use dugite_primitives::time::{BlockNo, SlotNo};
+use dugite_primitives::time::SlotNo;
 use dugite_primitives::transaction::{Transaction, TransactionInput};
 use tokio::sync::{mpsc, watch};
 
 use super::connection_lifecycle::{FetchedBlock, PeerFailureKind};
-use super::era_tag_tests::{build_node, pool_credentials, retag, Harness};
+use super::era_tag_tests::{build_node, pool_credentials, retag, wire_block_no, Harness};
 use super::startup_replay_tests::{
     copy_crash_image, extend, lsm_storage, output_to, signed_spend, signed_spend_with_fee, spender,
 };
@@ -58,7 +58,7 @@ async fn forge_with(
         &h.creds,
         &cfg,
         SlotNo(slot),
-        BlockNo(block_no),
+        wire_block_no(block_no),
         prev,
         &nonce,
         txs,
@@ -298,7 +298,7 @@ async fn substituted_copy_below_the_tip_is_removed() {
 /// stored as the next block after the chain tip in its VolatileDB. Returns
 /// the harness on the restarted node, that tip, and the honest block the bad
 /// copy stands for.
-async fn restarted_with_stored_copy(
+pub(super) async fn restarted_with_stored_copy(
     honest_spends: bool,
     make_bad: impl FnOnce(&[u8], &[u8]) -> Vec<u8>,
 ) -> (Harness, (u64, Hash32), Vec<u8>, Block) {

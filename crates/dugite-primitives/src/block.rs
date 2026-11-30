@@ -457,6 +457,55 @@ pub struct ByronUpdVote {
     pub proposal_id_raw: Vec<u8>,
 }
 
+/// The block number the next block must carry: the block-number rule of
+/// Haskell's `validateEnvelope`.
+///
+/// ```haskell
+/// -- ouroboros-consensus, Ouroboros/Consensus/HeaderValidation.hs
+/// validateEnvelope cfg ledgerView oldTip hdr = do
+///   unless (actualBlockNo == expectedBlockNo) $
+///     throwError $ UnexpectedBlockNo expectedBlockNo actualBlockNo
+///   ...
+///   expectedBlockNo =
+///     case oldTip of
+///       Origin -> expectedFirstBlockNo p
+///       NotOrigin tip ->
+///         expectedNextBlockNo p (annTipInfo tip) (getTipInfo hdr) (annTipBlockNo tip)
+/// ```
+///
+/// `expectedFirstBlockNo` is `BlockNo 0` and the default `expectedNextBlockNo`
+/// is `succ`. Byron overrides the latter because an epoch boundary block
+/// shares its block number with its predecessor
+/// (`Ouroboros.Consensus.Byron.Ledger.HeaderValidation`):
+///
+/// ```haskell
+/// expectedNextBlockNo _ (TipInfoIsEBB _ prevIsEBB) (TipInfoIsEBB _ curIsEBB) b =
+///   case (prevIsEBB, curIsEBB) of
+///     (IsNotEBB, IsEBB) -> b
+///     _otherwise -> succ b
+/// ```
+///
+/// The hard-fork combinator delegates to the era's rule when the old tip and
+/// the new block are in the same era and answers `succ b` otherwise
+/// (`HardFork/Combinator/Block.hs`, `Left _mismatch -> succ b`), so the first
+/// block of a new era is its predecessor's number plus one.
+///
+/// `tip` is the block number of the chain tip, `None` for `Origin`;
+/// `new_is_byron_ebb` says whether the NEW block is a Byron EBB. The
+/// predecessor's own EBB-ness matters to Haskell only for an EBB that follows
+/// an EBB, which no valid chain contains, so it is not an input: a non-EBB
+/// block is always `tip + 1` (after an EBB, whose number is its predecessor's,
+/// `succ` is still the next main block's number).
+///
+/// `None` only when the tip is `u64::MAX` and no successor exists.
+pub fn expected_next_block_no(tip: Option<BlockNo>, new_is_byron_ebb: bool) -> Option<BlockNo> {
+    match tip {
+        None => Some(BlockNo(0)),
+        Some(t) if new_is_byron_ebb => Some(t),
+        Some(t) => t.0.checked_add(1).map(BlockNo),
+    }
+}
+
 impl Block {
     pub fn hash(&self) -> &BlockHeaderHash {
         &self.header.header_hash
@@ -472,6 +521,15 @@ impl Block {
 
     pub fn prev_hash(&self) -> &BlockHeaderHash {
         &self.header.prev_hash
+    }
+
+    /// Whether this is a Byron epoch boundary block (EBB).
+    ///
+    /// The Byron decoders give a MAIN block its [`ByronBlockAux`] and an EBB
+    /// none (an EBB has no body), so a Byron-era block without it is an EBB.
+    /// Haskell reads the same fact from the header (`byronHeaderIsEBB`).
+    pub fn is_byron_ebb(&self) -> bool {
+        self.era == Era::Byron && self.byron.is_none()
     }
 
     pub fn tx_count(&self) -> usize {
@@ -987,5 +1045,40 @@ mod tests {
         };
         let ranges = block.tx_byte_ranges().expect("ranges");
         assert!(ranges.is_empty());
+    }
+
+    // ---- expected_next_block_no (Haskell `validateEnvelope`, block number) ----
+
+    #[test]
+    fn origin_expects_block_zero() {
+        assert_eq!(expected_next_block_no(None, false), Some(BlockNo(0)));
+        // The Byron genesis EBB is the first block and is number 0 too.
+        assert_eq!(expected_next_block_no(None, true), Some(BlockNo(0)));
+    }
+
+    #[test]
+    fn next_block_is_exactly_the_successor() {
+        assert_eq!(
+            expected_next_block_no(Some(BlockNo(7)), false),
+            Some(BlockNo(8))
+        );
+    }
+
+    #[test]
+    fn a_byron_ebb_shares_its_predecessors_number() {
+        assert_eq!(
+            expected_next_block_no(Some(BlockNo(7)), true),
+            Some(BlockNo(7))
+        );
+        // The main block after the EBB is the predecessor's number plus one.
+        assert_eq!(
+            expected_next_block_no(Some(BlockNo(7)), false),
+            Some(BlockNo(8))
+        );
+    }
+
+    #[test]
+    fn the_numeric_maximum_has_no_successor() {
+        assert_eq!(expected_next_block_no(Some(BlockNo(u64::MAX)), false), None);
     }
 }

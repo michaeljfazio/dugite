@@ -3054,6 +3054,32 @@ impl Node {
                             let block_no = ls.tip.block_number.0 + 1;
                             let mut delta_opt = None;
                             if validate {
+                                // Envelope continuity, as for a peer block on the
+                                // live path: a stored block is untrusted until
+                                // validated, and one stored before the check
+                                // existed (or kept after a rejection, which the
+                                // invalid-block cache does not survive) must not
+                                // take the chain by an inflated number. Nothing
+                                // has been applied yet, so there is nothing to undo.
+                                if let Err(e) = ls.check_block_no(&block) {
+                                    let parent_point = ls.tip.point.clone();
+                                    drop(ls);
+                                    error!(
+                                        slot = next_slot.0,
+                                        hash = %next_hash.to_hex(),
+                                        "Replay: VolatileDB block has the wrong block number: \
+                                         {e} — chain kept at its parent"
+                                    );
+                                    self.reject_stored_block(
+                                        &block,
+                                        &cbor,
+                                        &e,
+                                        &parent_point,
+                                        "startup replay: block number check failed",
+                                    )
+                                    .await;
+                                    break;
+                                }
                                 ls.phase2_apply_horizon =
                                     if block.era >= dugite_primitives::era::Era::Babbage {
                                         let pre_tip = ls.tip.point.slot().map(|s| s.0).unwrap_or(0);
