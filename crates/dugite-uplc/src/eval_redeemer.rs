@@ -136,6 +136,38 @@ impl TxInfoCache {
     }
 }
 
+/// The COLLECTION step for one redeemer: build every context the script needs, run no
+/// script. Reports the first translation failure (`BadTranslation`) exactly as the
+/// per-redeemer `TxInfo` / `ScriptInfo` builders do during evaluation, so calling it for
+/// every redeemer BEFORE evaluating any of them reproduces Haskell's
+/// `collectPlutusScriptsWithContext` (contexts first, scripts after). The built `TxInfo`
+/// lands in `tx_info_cache`, so the later evaluation pass reuses it for free.
+///
+/// Only translation is checked here. Script decoding and language availability stay in
+/// [`eval_resolved_redeemer`]: a script that will not decode is a script FAILURE in
+/// Haskell (`runPlutusScript`), not a collection error.
+pub(crate) fn collect_redeemer_context(
+    tx: &Transaction,
+    resolved: &[(PrimTxIn, PrimTxOut, Vec<u8>)],
+    r: &ResolvedRedeemer,
+    slot_config: &SlotConfig,
+    tx_info_cache: &mut TxInfoCache,
+) -> Result<(), PhaseTwoError> {
+    match r.language {
+        ScriptLanguage::PlutusV1 => {
+            tx_info_cache.get_or_build_v1(tx, resolved, slot_config)?;
+        }
+        ScriptLanguage::PlutusV2 => {
+            tx_info_cache.get_or_build_v2(tx, resolved, slot_config)?;
+        }
+        ScriptLanguage::PlutusV3 | ScriptLanguage::PlutusV4 => {
+            tx_info_cache.get_or_build_v3(tx, resolved, slot_config)?;
+            purpose_to_script_info_v3(r, tx, resolved)?;
+        }
+    }
+    Ok(())
+}
+
 /// Evaluate a single resolved redeemer against the supplied tx +
 /// resolved-UTxO context. Returns the CEK outcome on success.
 ///

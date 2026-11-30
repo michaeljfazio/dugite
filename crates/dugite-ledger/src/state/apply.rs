@@ -5298,6 +5298,39 @@ mod tests {
         );
     }
 
+    /// Block apply, parallel path, `is_valid = false`: a Babbage tx whose first script
+    /// (PlutusV2) genuinely fails but whose second (PlutusV1) cannot be translated is a
+    /// `CollectErrors` rejection in Haskell. Without the collect-first pass the failure of
+    /// the first script masked it and the block was applied, the collateral consumed.
+    /// Control: with every context translatable the same failing script is accepted.
+    #[cfg(feature = "parallel-verification")]
+    #[test]
+    fn test_parallel_apply_path_failing_script_does_not_mask_a_translation_failure() {
+        use crate::plutus::tests::build_failing_v2_then_v1_tx;
+        let drive = |reference_input: bool| {
+            let (tx, utxo_set) = build_failing_v2_then_v1_tx(Era::Babbage, reference_input);
+            let item = capture_phase2_work_item(
+                0,
+                &tx,
+                &utxo_set,
+                None,
+                (14_000_000, 2_000_000),
+                crate::plutus::SlotConfig::preview(),
+                8,
+            );
+            let block = make_test_block(Era::Babbage, 100, 1, 8, 0, vec![tx]);
+            apply_phase2_outcomes(&block, crate::plutus::run_phase2_parallel(vec![item]))
+        };
+        assert!(
+            matches!(drive(true), Err(LedgerError::Phase2CollectErrors { .. })),
+            "the masked translation failure must reject the block"
+        );
+        assert!(
+            drive(false).is_ok(),
+            "an is_valid=false tx whose scripts all translate and one fails is admitted"
+        );
+    }
+
     /// Deferred Phase-2 fatality decision — the consensus-critical verdict shared
     /// by the inline drain (Step 8d) and the cross-block deferred/pooled path
     /// (`apply_block_defer_phase2` → `run_phase2_parallel_pooled` →

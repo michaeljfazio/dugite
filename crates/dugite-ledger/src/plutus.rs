@@ -3328,4 +3328,227 @@ pub(crate) mod tests {
             );
         }
     }
+
+    // -----------------------------------------------------------------------
+    // Collect every script context BEFORE running any script.
+    //
+    // Haskell (cardano-ledger rev 95b369053fd3): `scriptsWithContextFromLedgerTxInfo-
+    // WithResult` (Alonzo/Plutus/Evaluate.hs:142-184) builds a `PlutusWithContext` for
+    // EVERY script first; any translation failure is a `CollectErrors`, which the UTXOS
+    // rule raises for isValid = true AND false (Babbage/Rules/Utxos.hs:142-143, 205-206)
+    // before it evaluates a single script.
+    // -----------------------------------------------------------------------
+
+    /// A tx with two datum-hash-locked spends: input 0 is guarded by a PlutusV2 script that
+    /// always FAILS, input 1 by a PlutusV1 script that always succeeds. With
+    /// `reference_input` the tx also has a reference input, which a Babbage PlutusV1
+    /// translation refuses (`ReferenceInputsNotSupported`) while the V2 translation is fine.
+    pub(crate) fn build_failing_v2_then_v1_tx(
+        era: dugite_primitives::era::Era,
+        reference_input: bool,
+    ) -> (Transaction, crate::utxo::UtxoSet) {
+        use dugite_primitives::address::{Address, EnterpriseAddress};
+        use dugite_primitives::credentials::Credential;
+        use dugite_primitives::hash::Hash28;
+        use dugite_primitives::network::NetworkId;
+        use dugite_primitives::transaction::{OutputDatum, TransactionInput, TransactionOutput};
+        use dugite_primitives::value::Value;
+        use minicbor::Encoder;
+
+        let v2_script = build_script_cbor("(program 1.0.0 (error))");
+        let v1_script = build_script_cbor("(program 1.0.0 (lam _ (lam _ (lam _ (con unit ())))))");
+        let hash_of = |tag: u8, cbor: &[u8]| {
+            let mut tagged = vec![tag];
+            tagged.extend_from_slice(cbor);
+            *dugite_primitives::hash::blake2b_224(&tagged).as_bytes()
+        };
+        let v2_hash = hash_of(0x02, &v2_script);
+        let v1_hash = hash_of(0x01, &v1_script);
+        let datum_cbor = [0xd8u8, 0x79, 0x80];
+        let datum_hash = dugite_primitives::hash::blake2b_256(&datum_cbor);
+        // Sorted-input order: 0x31.. (the V2 script) is index 0, 0x33.. (the V1 script) 1.
+        let in_v2 = [0x31u8; 32];
+        let in_v1 = [0x33u8; 32];
+        let ref_hash = [0x32u8; 32];
+
+        let mut buf = Vec::new();
+        let mut enc = Encoder::new(&mut buf);
+        enc.array(4).expect("infallible");
+        enc.map(if reference_input { 4 } else { 3 })
+            .expect("infallible");
+        enc.u8(0).expect("infallible");
+        enc.array(2).expect("infallible");
+        for h in [in_v2, in_v1] {
+            enc.array(2).expect("infallible");
+            enc.bytes(&h).expect("infallible");
+            enc.u8(0).expect("infallible");
+        }
+        enc.u8(1).expect("infallible");
+        enc.array(1).expect("infallible");
+        enc.map(2).expect("infallible");
+        enc.u8(0).expect("infallible");
+        enc.bytes(&{
+            let mut a = vec![0x61u8];
+            a.extend_from_slice(&[0xBBu8; 28]);
+            a
+        })
+        .expect("infallible");
+        enc.u8(1).expect("infallible");
+        enc.u32(18_000_000).expect("infallible");
+        enc.u8(2).expect("infallible");
+        enc.u32(1_000_000).expect("infallible");
+        if reference_input {
+            enc.u8(18).expect("infallible");
+            enc.array(1).expect("infallible");
+            enc.array(2).expect("infallible");
+            enc.bytes(&ref_hash).expect("infallible");
+            enc.u8(0).expect("infallible");
+        }
+        // witnesses {3: [v1], 4: [datum], 5: [r0, r1], 6: [v2]}
+        enc.map(4).expect("infallible");
+        enc.u8(3).expect("infallible");
+        enc.array(1).expect("infallible");
+        enc.bytes(&v1_script).expect("infallible");
+        enc.u8(4).expect("infallible");
+        enc.array(1).expect("infallible");
+        enc.writer_mut().extend_from_slice(&datum_cbor);
+        enc.u8(5).expect("infallible");
+        enc.array(2).expect("infallible");
+        for ix in [0u8, 1] {
+            enc.array(4).expect("infallible");
+            enc.u8(0).expect("infallible");
+            enc.u8(ix).expect("infallible");
+            enc.tag(minicbor::data::Tag::new(121)).expect("infallible");
+            enc.array(0).expect("infallible");
+            enc.array(2).expect("infallible");
+            enc.u64(2_000_000).expect("infallible");
+            enc.u64(14_000_000).expect("infallible");
+        }
+        enc.u8(6).expect("infallible");
+        enc.array(1).expect("infallible");
+        enc.bytes(&v2_script).expect("infallible");
+        // is_valid = FALSE: the producer claims the scripts fail.
+        enc.bool(false).expect("infallible");
+        enc.null().expect("infallible");
+
+        let script_out = |hash: [u8; 28]| TransactionOutput {
+            address: Address::Enterprise(EnterpriseAddress {
+                network: NetworkId::Mainnet,
+                payment: Credential::Script(Hash28::from_bytes(hash)),
+            }),
+            value: Value::lovelace(10_000_000),
+            datum: OutputDatum::DatumHash(datum_hash),
+            script_ref: None,
+            is_legacy: false,
+            raw_cbor: None,
+        };
+        let key_out = || TransactionOutput {
+            address: Address::Enterprise(EnterpriseAddress {
+                network: NetworkId::Mainnet,
+                payment: Credential::VerificationKey(Hash28::from_bytes([0xCC; 28])),
+            }),
+            value: Value::lovelace(2_000_000),
+            datum: OutputDatum::None,
+            script_ref: None,
+            is_legacy: false,
+            raw_cbor: None,
+        };
+        let txin = |h: [u8; 32]| TransactionInput {
+            transaction_id: Hash32::from_bytes(h),
+            index: 0,
+        };
+        let mut utxo_set = crate::utxo::UtxoSet::new();
+        utxo_set.insert(txin(in_v2), script_out(v2_hash));
+        utxo_set.insert(txin(in_v1), script_out(v1_hash));
+        utxo_set.insert(txin(ref_hash), key_out());
+
+        let mut tx = Transaction::empty_with_hash(Hash32::ZERO);
+        tx.era = era;
+        tx.is_valid = false;
+        tx.raw_cbor = Some(buf);
+        tx.body.inputs = vec![txin(in_v2), txin(in_v1)];
+        if reference_input {
+            tx.body.reference_inputs = vec![txin(ref_hash)];
+        }
+        tx.witness_set.plutus_v1_scripts = vec![v1_script];
+        tx.witness_set.plutus_v2_scripts = vec![v2_script];
+        (tx, utxo_set)
+    }
+
+    fn eval_sequential(
+        tx: &Transaction,
+        utxo_set: &crate::utxo::UtxoSet,
+        pv: u32,
+    ) -> Result<(), PlutusError> {
+        evaluate_plutus_scripts(
+            tx,
+            utxo_set,
+            None,
+            (14_000_000, 2_000_000),
+            &SlotConfig::preview(),
+            pv,
+        )
+    }
+
+    /// Mempool path. The V2 script at redeemer 0 genuinely fails, but the V1 script at
+    /// redeemer 1 cannot be translated (Babbage + reference input): Haskell collects every
+    /// context first, so this is `CollectErrors` and the `is_valid = false` tx is REJECTED,
+    /// not admitted as a collateral-consuming failure.
+    #[test]
+    fn test_failing_script_does_not_mask_a_later_translation_failure() {
+        use crate::validation::{phase2_admission_error, ValidationError};
+        let (tx, utxo_set) =
+            build_failing_v2_then_v1_tx(dugite_primitives::era::Era::Babbage, true);
+        let result = eval_sequential(&tx, &utxo_set, 8);
+        match &result {
+            Err(PlutusError::CollectError(msg)) => {
+                assert!(msg.contains("ReferenceInputsNotSupported"), "got: {msg}")
+            }
+            other => panic!("the translation failure must win over the failed script: {other:?}"),
+        }
+        assert!(
+            matches!(
+                phase2_admission_error(false, &result),
+                Some(ValidationError::Phase2CollectError(_))
+            ),
+            "an is_valid=false tx with a collect error must be rejected at admission"
+        );
+    }
+
+    /// Control: every script translates, one genuinely fails, `is_valid = false`: the
+    /// legitimate collateral-consuming path is still ADMITTED.
+    #[test]
+    fn test_failing_script_with_all_contexts_translatable_is_still_admitted() {
+        use crate::validation::phase2_admission_error;
+        let (tx, utxo_set) =
+            build_failing_v2_then_v1_tx(dugite_primitives::era::Era::Babbage, false);
+        let result = eval_sequential(&tx, &utxo_set, 8);
+        assert!(
+            matches!(result, Err(PlutusError::EvalFailed(_))),
+            "the V2 script fails: {result:?}"
+        );
+        assert!(phase2_admission_error(false, &result).is_none());
+    }
+
+    /// The same two cases on the parallel path block apply defaults to.
+    #[cfg(feature = "parallel-verification")]
+    #[test]
+    fn test_parallel_path_failing_script_does_not_mask_a_later_translation_failure() {
+        let (tx, utxo_set) =
+            build_failing_v2_then_v1_tx(dugite_primitives::era::Era::Babbage, true);
+        let outcomes = run_phase2_parallel(vec![captured_item(&tx, &utxo_set, 8)]);
+        assert!(
+            matches!(&outcomes[0].result, Err(PlutusError::CollectError(m)) if m.contains("ReferenceInputsNotSupported")),
+            "{:?}",
+            outcomes[0].result
+        );
+        let (tx, utxo_set) =
+            build_failing_v2_then_v1_tx(dugite_primitives::era::Era::Babbage, false);
+        let outcomes = run_phase2_parallel(vec![captured_item(&tx, &utxo_set, 8)]);
+        assert!(
+            matches!(&outcomes[0].result, Err(PlutusError::EvalFailed(_))),
+            "{:?}",
+            outcomes[0].result
+        );
+    }
 }
