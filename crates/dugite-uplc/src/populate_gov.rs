@@ -693,9 +693,27 @@ pub fn proposals_to_plutus(
 /// | 9      | `TxCertAuthHotCommittee(cold, hot)`                     |
 /// | 10     | `TxCertResignColdCommittee(cold)`                       |
 ///
+/// **Bootstrap-phase quirk.** At protocol major version 9 exactly, the
+/// deposit-carrying stake registration / deregistration certificates
+/// (CBOR tags 7 and 8, `ConwayStakeRegistration` / `ConwayStakeDeregistration`)
+/// translate with the deposit/refund as `Nothing`. cardano-ledger
+/// `Conway/TxInfo.hs` `transTxCert`: "In protocol version 9, a bug in
+/// `RegTxCert` and `UnRegTxCert` pattern definitions was causing the deposit
+/// in `RegDepositTxCert` and `UnRegDepositTxCert` to be omitted ... this
+/// buggy behavior for protocol version 9 has been exercised on Mainnet,
+/// therefore this conditional translation can never be removed", with
+/// `transDeposit | hardforkConwayBootstrapPhase pv = Nothing`, and
+/// `hardforkConwayBootstrapPhase pv = pvMajor pv == natVersion @9`
+/// (`Conway/Era.hs`). Only those two arms are gated; `RegDepositDelegTxCert`,
+/// `RegDRepTxCert` and `UnRegDRepTxCert` keep their deposit at every version.
+/// `major_pv` must be the protocol version in force for the tx being evaluated.
+///
 /// Pre-Conway MIR + GenesisKeyDelegation certs surface a typed
 /// `Internal` error — Conway phase-2 never sees them on chain.
-pub fn certificate_to_plutus(c: &PrimCert) -> Result<TxCert, PhaseTwoError> {
+pub fn certificate_to_plutus(c: &PrimCert, major_pv: u32) -> Result<TxCert, PhaseTwoError> {
+    // `hardforkConwayBootstrapPhase pv = pvMajor pv == natVersion @9`
+    // (cardano-ledger `Conway/Era.hs`). Exactly 9: not `< 10`.
+    let bootstrap_phase = major_pv == 9;
     let data = match c {
         PrimCert::StakeRegistration(cred) => {
             Data::Constr(BigInt::from(0), vec![cred_data(cred), option_int(None)])
@@ -708,11 +726,17 @@ pub fn certificate_to_plutus(c: &PrimCert) -> Result<TxCert, PhaseTwoError> {
             deposit,
         } => Data::Constr(
             BigInt::from(0),
-            vec![cred_data(credential), option_int(Some(deposit.0))],
+            vec![
+                cred_data(credential),
+                option_int((!bootstrap_phase).then_some(deposit.0)),
+            ],
         ),
         PrimCert::ConwayStakeDeregistration { credential, refund } => Data::Constr(
             BigInt::from(1),
-            vec![cred_data(credential), option_int(Some(refund.0))],
+            vec![
+                cred_data(credential),
+                option_int((!bootstrap_phase).then_some(refund.0)),
+            ],
         ),
         PrimCert::StakeDelegation {
             credential,
@@ -1003,8 +1027,14 @@ fn delegatee_stake_vote(pool_hash: &[u8; 28], drep: &PrimDRep) -> Data {
 
 /// Translate the tx body's `certificates: Vec<Certificate>` into
 /// `Vec<TxCert>` preserving input order.
-pub fn certificates_to_plutus(certs: &[PrimCert]) -> Result<Vec<TxCert>, PhaseTwoError> {
-    certs.iter().map(certificate_to_plutus).collect()
+pub fn certificates_to_plutus(
+    certs: &[PrimCert],
+    major_pv: u32,
+) -> Result<Vec<TxCert>, PhaseTwoError> {
+    certs
+        .iter()
+        .map(|c| certificate_to_plutus(c, major_pv))
+        .collect()
 }
 
 #[cfg(test)]
@@ -1330,7 +1360,7 @@ mod tests {
     #[test]
     fn cert_stake_registration_uses_constr_0_with_none_deposit() {
         let c = PrimCert::StakeRegistration(key_cred(1));
-        let TxCert(d) = certificate_to_plutus(&c).unwrap();
+        let TxCert(d) = certificate_to_plutus(&c, 10).unwrap();
         let Ok((tag, fields)) = d.into_constr() else {
             panic!("expected Constr");
         };
@@ -1345,7 +1375,7 @@ mod tests {
             credential: key_cred(1),
             deposit: Lovelace(2_000_000),
         };
-        let TxCert(d) = certificate_to_plutus(&c).unwrap();
+        let TxCert(d) = certificate_to_plutus(&c, 10).unwrap();
         let Ok((tag, fields)) = d.into_constr() else {
             panic!("expected Constr");
         };
@@ -1353,6 +1383,84 @@ mod tests {
         assert_eq!(
             fields[1],
             Data::Constr(BigInt::from(0), vec![Data::I(BigInt::from(2_000_000))])
+        );
+    }
+
+    /// `Just n` / `Nothing` as the Plutus `Maybe Integer` field of a V3 `TxCert`.
+    fn just(n: i64) -> Data {
+        Data::Constr(BigInt::from(0), vec![Data::I(BigInt::from(n))])
+    }
+    fn nothing() -> Data {
+        Data::Constr(BigInt::from(1), vec![])
+    }
+
+    #[test]
+    fn cert_deposit_stake_reg_and_dereg_omit_deposit_only_at_protocol_9() {
+        // cardano-ledger `transTxCert`: `hardforkConwayBootstrapPhase pv`
+        // (`pvMajor pv == 9`) maps the deposit of `RegDepositTxCert` /
+        // `UnRegDepositTxCert` to `Nothing`; every other version keeps `Just`.
+        let reg = PrimCert::ConwayStakeRegistration {
+            credential: key_cred(1),
+            deposit: Lovelace(2_000_000),
+        };
+        let dereg = PrimCert::ConwayStakeDeregistration {
+            credential: script_cred(2),
+            refund: Lovelace(2_000_000),
+        };
+        for (pv, expected) in [
+            (8, just(2_000_000)),
+            (9, nothing()),
+            (10, just(2_000_000)),
+            (11, just(2_000_000)),
+        ] {
+            let TxCert(d) = certificate_to_plutus(&reg, pv).unwrap();
+            assert_eq!(
+                d,
+                Data::Constr(
+                    BigInt::from(0),
+                    vec![cred_data(&key_cred(1)), expected.clone()]
+                ),
+                "registration at pv {pv}"
+            );
+            let TxCert(d) = certificate_to_plutus(&dereg, pv).unwrap();
+            assert_eq!(
+                d,
+                Data::Constr(BigInt::from(1), vec![cred_data(&script_cred(2)), expected]),
+                "deregistration at pv {pv}"
+            );
+        }
+    }
+
+    #[test]
+    fn cert_other_deposit_carrying_forms_keep_deposit_at_protocol_9() {
+        // Only the two arms above are gated; combined registration +
+        // delegation and the DRep (un)registration keep their deposit at pv 9.
+        let reg_deleg = PrimCert::RegStakeDeleg {
+            credential: key_cred(1),
+            pool_hash: h28(0x77),
+            deposit: Lovelace(2_000_000),
+        };
+        let reg_drep = PrimCert::RegDRep {
+            credential: key_cred(1),
+            deposit: Lovelace(500_000_000),
+            anchor: None,
+        };
+        let unreg_drep = PrimCert::UnregDRep {
+            credential: key_cred(1),
+            refund: Lovelace(500_000_000),
+        };
+        for c in [&reg_deleg, &reg_drep, &unreg_drep] {
+            assert_eq!(
+                certificate_to_plutus(c, 9).unwrap(),
+                certificate_to_plutus(c, 10).unwrap(),
+                "{c:?} must not depend on the protocol version"
+            );
+        }
+        // Legacy tags 0/1 never carry a deposit, at any version.
+        let legacy = PrimCert::StakeRegistration(key_cred(1));
+        assert_eq!(
+            certificate_to_plutus(&legacy, 9).unwrap(),
+            certificate_to_plutus(&legacy, 10).unwrap()
         );
     }
 
@@ -1374,7 +1482,7 @@ mod tests {
             pool_metadata: None,
         };
         let c = PrimCert::PoolRegistration(params);
-        let TxCert(d) = certificate_to_plutus(&c).unwrap();
+        let TxCert(d) = certificate_to_plutus(&c, 10).unwrap();
         let Ok((tag, fields)) = d.into_constr() else {
             panic!("expected Constr");
         };
@@ -1389,7 +1497,7 @@ mod tests {
             pool_hash: h28(0xcc),
             epoch: 500,
         };
-        let TxCert(d) = certificate_to_plutus(&c).unwrap();
+        let TxCert(d) = certificate_to_plutus(&c, 10).unwrap();
         let Ok((tag, fields)) = d.into_constr() else {
             panic!("expected Constr");
         };
@@ -1403,7 +1511,7 @@ mod tests {
             cold_credential: key_cred(1),
             hot_credential: script_cred(2),
         };
-        let TxCert(Data::Constr(ref tag, _)) = certificate_to_plutus(&c).unwrap() else {
+        let TxCert(Data::Constr(ref tag, _)) = certificate_to_plutus(&c, 10).unwrap() else {
             panic!("expected Constr");
         };
         assert_eq!(tag, &BigInt::from(9));
@@ -1416,7 +1524,7 @@ mod tests {
             genesis_delegate_hash: h32(2),
             vrf_keyhash: h32(3),
         };
-        let err = certificate_to_plutus(&c).unwrap_err();
+        let err = certificate_to_plutus(&c, 10).unwrap_err();
         assert!(matches!(err, PhaseTwoError::Internal(_)));
     }
 
@@ -1426,7 +1534,7 @@ mod tests {
             source: dugite_primitives::transaction::MIRSource::Reserves,
             target: dugite_primitives::transaction::MIRTarget::OtherAccountingPot(0),
         };
-        let err = certificate_to_plutus(&c).unwrap_err();
+        let err = certificate_to_plutus(&c, 10).unwrap_err();
         assert!(matches!(err, PhaseTwoError::Internal(_)));
     }
 
@@ -1438,7 +1546,7 @@ mod tests {
             genesis_delegate_hash: h32(0),
             vrf_keyhash: h32(0),
         };
-        let err = certificates_to_plutus(&[ok, bad]).unwrap_err();
+        let err = certificates_to_plutus(&[ok, bad], 10).unwrap_err();
         assert!(matches!(err, PhaseTwoError::Internal(_)));
     }
 
@@ -1505,7 +1613,7 @@ mod tests {
             credential: key_cred(1),
             drep: drep_key(0x33),
         };
-        let TxCert(d) = certificate_to_plutus(&c).unwrap();
+        let TxCert(d) = certificate_to_plutus(&c, 10).unwrap();
         assert_eq!(
             d,
             Data::Constr(
@@ -1530,7 +1638,7 @@ mod tests {
             credential: script_cred(1),
             drep: drep_script(0x44),
         };
-        let TxCert(d) = certificate_to_plutus(&c).unwrap();
+        let TxCert(d) = certificate_to_plutus(&c, 10).unwrap();
         assert_eq!(
             d,
             Data::Constr(
@@ -1555,7 +1663,7 @@ mod tests {
             credential: key_cred(1),
             drep: dugite_primitives::transaction::DRep::Abstain,
         };
-        let TxCert(d) = certificate_to_plutus(&c).unwrap();
+        let TxCert(d) = certificate_to_plutus(&c, 10).unwrap();
         assert_eq!(
             d,
             Data::Constr(
@@ -1574,7 +1682,7 @@ mod tests {
             credential: key_cred(1),
             drep: dugite_primitives::transaction::DRep::NoConfidence,
         };
-        let TxCert(d) = certificate_to_plutus(&c).unwrap();
+        let TxCert(d) = certificate_to_plutus(&c, 10).unwrap();
         assert_eq!(
             d,
             Data::Constr(
@@ -1596,7 +1704,7 @@ mod tests {
             pool_hash: h28(0x55),
             drep: drep_key(0x66),
         };
-        let TxCert(d) = certificate_to_plutus(&c).unwrap();
+        let TxCert(d) = certificate_to_plutus(&c, 10).unwrap();
         assert_eq!(
             d,
             Data::Constr(
@@ -1628,7 +1736,7 @@ mod tests {
             drep: drep_script(0x88),
             deposit: Lovelace(2_000_000),
         };
-        let TxCert(d) = certificate_to_plutus(&c).unwrap();
+        let TxCert(d) = certificate_to_plutus(&c, 10).unwrap();
         assert_eq!(
             d,
             Data::Constr(
@@ -1660,7 +1768,7 @@ mod tests {
             drep: dugite_primitives::transaction::DRep::Abstain,
             deposit: Lovelace(2_000_000),
         };
-        let TxCert(d) = certificate_to_plutus(&c).unwrap();
+        let TxCert(d) = certificate_to_plutus(&c, 10).unwrap();
         assert_eq!(
             d,
             Data::Constr(

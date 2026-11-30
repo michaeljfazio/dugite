@@ -112,11 +112,12 @@ impl TxInfoCache {
         tx: &Transaction,
         resolved: &[(PrimTxIn, PrimTxOut, Vec<u8>)],
         slot_config: &SlotConfig,
+        major_pv: u32,
     ) -> Result<Rc<crate::script_context::TxInfoV2>, PhaseTwoError> {
         if let Some(cached) = &self.v2 {
             return Ok(cached.clone());
         }
-        let built = Rc::new(populate_tx_info_v2(tx, resolved, slot_config)?);
+        let built = Rc::new(populate_tx_info_v2(tx, resolved, slot_config, major_pv)?);
         self.v2 = Some(built.clone());
         Ok(built)
     }
@@ -126,11 +127,12 @@ impl TxInfoCache {
         tx: &Transaction,
         resolved: &[(PrimTxIn, PrimTxOut, Vec<u8>)],
         slot_config: &SlotConfig,
+        major_pv: u32,
     ) -> Result<Rc<crate::script_context::TxInfoV3>, PhaseTwoError> {
         if let Some(cached) = &self.v3 {
             return Ok(cached.clone());
         }
-        let built = Rc::new(populate_tx_info_v3(tx, resolved, slot_config)?);
+        let built = Rc::new(populate_tx_info_v3(tx, resolved, slot_config, major_pv)?);
         self.v3 = Some(built.clone());
         Ok(built)
     }
@@ -868,7 +870,7 @@ fn build_script_context(
             Ok(ctx.to_data(conway_or_later))
         }
         ScriptLanguage::PlutusV2 => {
-            let tx_info = tx_info_cache.get_or_build_v2(tx, resolved, slot_config)?;
+            let tx_info = tx_info_cache.get_or_build_v2(tx, resolved, slot_config, major_pv)?;
             let ctx = ScriptContextV2 {
                 tx_info,
                 purpose: r.purpose.clone(),
@@ -883,7 +885,7 @@ fn build_script_context(
         // slot here is also correct, not just convenient: a tx mixing V3
         // and V4 redeemers observes the identical `TxInfo`.
         ScriptLanguage::PlutusV3 | ScriptLanguage::PlutusV4 => {
-            let tx_info = tx_info_cache.get_or_build_v3(tx, resolved, slot_config)?;
+            let tx_info = tx_info_cache.get_or_build_v3(tx, resolved, slot_config, major_pv)?;
             // V3 builds a `ScriptInfo` from the purpose + (for spend)
             // the resolved inline/witness datum.
             let script_info = purpose_to_script_info_v3(r, tx, resolved)?;
@@ -1152,7 +1154,7 @@ mod tests {
             raw_witness_cbor: None,
         };
         let resolved = vec![(input, spent_out, vec![])];
-        let resolved_redeemer = crate::redeemer_resolve::resolve_redeemers(&tx, &resolved)
+        let resolved_redeemer = crate::redeemer_resolve::resolve_redeemers(&tx, &resolved, 10)
             .expect("redeemer resolves")
             .into_iter()
             .next()
@@ -1413,7 +1415,7 @@ mod tests {
             raw_witness_cbor: None,
         };
         let resolved = vec![(input, spent_out, vec![])];
-        let resolved_redeemer = crate::redeemer_resolve::resolve_redeemers(&tx, &resolved)
+        let resolved_redeemer = crate::redeemer_resolve::resolve_redeemers(&tx, &resolved, 10)
             .expect("redeemer resolves")
             .into_iter()
             .next()
@@ -1631,7 +1633,7 @@ mod tests {
             raw_witness_cbor: None,
         };
         let resolved = vec![(input, spent_out, vec![])];
-        let resolved_redeemer = crate::redeemer_resolve::resolve_redeemers(&tx, &resolved)
+        let resolved_redeemer = crate::redeemer_resolve::resolve_redeemers(&tx, &resolved, 10)
             .expect("V4 redeemer resolves via script_ref")
             .into_iter()
             .next()

@@ -69,6 +69,7 @@ pub fn populate_tx_info_v3(
     tx: &PrimTransaction,
     resolved: &[(PrimTxIn, PrimTxOut, Vec<u8>)],
     slot_config: &SlotConfig,
+    major_pv: u32,
 ) -> Result<TxInfoV3, PhaseTwoError> {
     // Both `inputsTxBodyL` and `refInputsTxBodyL` are `Set TxIn` in
     // cardano-ledger — presented in ascending `Ord TxIn` order.
@@ -96,7 +97,7 @@ pub fn populate_tx_info_v3(
     let votes = voting_procedures_to_plutus(&tx.body.voting_procedures);
     let proposal_procedures = proposals_to_plutus(&tx.body.proposal_procedures)?;
     // Translate certificates into the V3 TxCert list (field 5 of txInfoV3).
-    let certs = certificates_to_plutus(&tx.body.certificates)?;
+    let certs = certificates_to_plutus(&tx.body.certificates, major_pv)?;
     tracing::trace!(count = certs.len(), "populate_tx_info_v3: certs translated");
     // Translate withdrawals into the V3 wdrl map (field 6 of txInfoV3).
     // V3 key type is `Credential` DIRECTLY — NOT wrapped in StakingHash as V1/V2 did.
@@ -127,7 +128,7 @@ pub fn populate_tx_info_v3(
     let redeemers: Vec<(ScriptPurpose, Data)> = if tx.witness_set.redeemers.is_empty() {
         Vec::new()
     } else {
-        let mut resolved = resolve_redeemers(tx, resolved)?;
+        let mut resolved = resolve_redeemers(tx, resolved, major_pv)?;
         // Sort by (purpose_rank, redeemer_index) to replicate Haskell's
         // `Map (ConwayPlutusPurpose AsIx) _` toList order.
         resolved.sort_by_key(|rr| (purpose_rank(&rr.tag), rr.index));
@@ -155,7 +156,7 @@ pub fn populate_tx_info_v3(
                                     n = tx.body.certificates.len()
                                 ))
                             })?;
-                        ScriptPurpose::Certifying(i, certificate_to_plutus(cert)?)
+                        ScriptPurpose::Certifying(i, certificate_to_plutus(cert, major_pv)?)
                     }
                     other => other,
                 };
@@ -343,7 +344,7 @@ mod tests {
             minimal_tx_body(vec![], vec![], 170_000),
             empty_witness_set(),
         );
-        let info = populate_tx_info_v3(&tx, &[], &slot_cfg()).unwrap();
+        let info = populate_tx_info_v3(&tx, &[], &slot_cfg(), 10).unwrap();
         assert_eq!(info.fee, BigInt::from(170_000));
         assert_eq!(info.txid, [0xab; 32]);
         assert!(info.inputs.is_empty());
@@ -372,7 +373,7 @@ mod tests {
         let tx = build_tx(body, empty_witness_set());
         let resolved = vec![(input.clone(), enterprise_output(500_000), vec![])];
 
-        let info = populate_tx_info_v3(&tx, &resolved, &slot_cfg()).unwrap();
+        let info = populate_tx_info_v3(&tx, &resolved, &slot_cfg(), 10).unwrap();
         assert_eq!(info.inputs.len(), 1);
         assert_eq!(info.inputs[0].out_ref.tx_id, [0xcc; 32]);
         assert_eq!(info.inputs[0].out_ref.idx, 7);
@@ -393,7 +394,7 @@ mod tests {
         let tx = build_tx(body, empty_witness_set());
         let resolved = vec![(ref_in, enterprise_output(99), vec![])];
 
-        let info = populate_tx_info_v3(&tx, &resolved, &slot_cfg()).unwrap();
+        let info = populate_tx_info_v3(&tx, &resolved, &slot_cfg(), 10).unwrap();
         assert_eq!(info.reference_inputs.len(), 1);
         assert_eq!(info.reference_inputs[0].out_ref.tx_id, [0xdd; 32]);
     }
@@ -406,7 +407,7 @@ mod tests {
             1,
         );
         let tx = build_tx(body, empty_witness_set());
-        let info = populate_tx_info_v3(&tx, &[], &slot_cfg()).unwrap();
+        let info = populate_tx_info_v3(&tx, &[], &slot_cfg(), 10).unwrap();
         assert_eq!(info.outputs.len(), 2);
         assert!(matches!(
             info.outputs[0].address.payment,
@@ -431,7 +432,7 @@ mod tests {
         let mut body = minimal_tx_body(vec![], vec![], 1);
         body.mint = mint;
         let tx = build_tx(body, empty_witness_set());
-        let info = populate_tx_info_v3(&tx, &[], &slot_cfg()).unwrap();
+        let info = populate_tx_info_v3(&tx, &[], &slot_cfg(), 10).unwrap();
         assert_eq!(info.mint.policies.len(), 1);
         assert_eq!(info.mint.policies[0].0, [0x11; 28]);
         assert_eq!(info.mint.policies[0].1[0].1, BigInt::from(42));
@@ -443,7 +444,7 @@ mod tests {
         body.validity_interval_start = Some(SlotNo(10));
         body.ttl = Some(SlotNo(20));
         let tx = build_tx(body, empty_witness_set());
-        let info = populate_tx_info_v3(&tx, &[], &slot_cfg()).unwrap();
+        let info = populate_tx_info_v3(&tx, &[], &slot_cfg(), 10).unwrap();
         assert_eq!(info.valid_range.lower, Some(1_666_656_010_000));
         assert_eq!(info.valid_range.upper, Some(1_666_656_020_000));
     }
@@ -461,7 +462,7 @@ mod tests {
         let mut body = minimal_tx_body(vec![], vec![], 1);
         body.required_signers = vec![padded];
         let tx = build_tx(body, empty_witness_set());
-        let info = populate_tx_info_v3(&tx, &[], &slot_cfg()).unwrap();
+        let info = populate_tx_info_v3(&tx, &[], &slot_cfg(), 10).unwrap();
         assert_eq!(info.signatories.len(), 1);
         let expected: [u8; 28] = std::array::from_fn(|i| (i + 1) as u8);
         assert_eq!(info.signatories[0], expected);
@@ -474,7 +475,7 @@ mod tests {
         let mut witness_set = empty_witness_set();
         witness_set.plutus_data = vec![PrimPlutusData::Integer(BigInt::from(7))];
         let tx = build_tx(minimal_tx_body(vec![], vec![], 1), witness_set);
-        let info = populate_tx_info_v3(&tx, &[], &slot_cfg()).unwrap();
+        let info = populate_tx_info_v3(&tx, &[], &slot_cfg(), 10).unwrap();
         assert_eq!(info.datums.len(), 1);
         let (h, d) = &info.datums[0];
         // Reconstruct hash independently for the pin.
@@ -489,7 +490,7 @@ mod tests {
         body.treasury_value = Some(Lovelace(1_000_000_000));
         body.donation = Some(Lovelace(50_000));
         let tx = build_tx(body, empty_witness_set());
-        let info = populate_tx_info_v3(&tx, &[], &slot_cfg()).unwrap();
+        let info = populate_tx_info_v3(&tx, &[], &slot_cfg(), 10).unwrap();
         assert_eq!(info.current_treasury, Some(BigInt::from(1_000_000_000)));
         assert_eq!(info.treasury_donation, Some(BigInt::from(50_000)));
     }
@@ -511,7 +512,7 @@ mod tests {
             h28(0xcc),
         ))];
         let tx = build_tx(body, empty_witness_set());
-        let info = populate_tx_info_v3(&tx, &[], &slot_cfg()).unwrap();
+        let info = populate_tx_info_v3(&tx, &[], &slot_cfg(), 10).unwrap();
         // Should have exactly 1 cert
         assert_eq!(info.certs.len(), 1);
         // TxCertUnRegStaking = Constr 1 [cred, Maybe Lovelace]
@@ -550,7 +551,7 @@ mod tests {
         body.withdrawals
             .insert(reward_addr.clone(), Lovelace(333_000));
         let tx = build_tx(body, empty_witness_set());
-        let info = populate_tx_info_v3(&tx, &[], &slot_cfg()).unwrap();
+        let info = populate_tx_info_v3(&tx, &[], &slot_cfg(), 10).unwrap();
 
         assert_eq!(info.wdrl.len(), 1, "must have 1 withdrawal entry");
         let (cred, amt) = &info.wdrl[0];
@@ -573,7 +574,7 @@ mod tests {
         body.withdrawals
             .insert(reward_addr.clone(), Lovelace(111_000));
         let tx = build_tx(body, empty_witness_set());
-        let info = populate_tx_info_v3(&tx, &[], &slot_cfg()).unwrap();
+        let info = populate_tx_info_v3(&tx, &[], &slot_cfg(), 10).unwrap();
 
         assert_eq!(info.wdrl.len(), 1);
         let (cred, amt) = &info.wdrl[0];
@@ -599,7 +600,7 @@ mod tests {
         body.withdrawals.insert(addr_hi.clone(), Lovelace(200_000));
         body.withdrawals.insert(addr_lo.clone(), Lovelace(100_000));
         let tx = build_tx(body, empty_witness_set());
-        let info = populate_tx_info_v3(&tx, &[], &slot_cfg()).unwrap();
+        let info = populate_tx_info_v3(&tx, &[], &slot_cfg(), 10).unwrap();
 
         assert_eq!(info.wdrl.len(), 2);
         // BTreeMap iterates in key order: addr_lo (0x10) < addr_hi (0x20)
@@ -625,7 +626,7 @@ mod tests {
         };
         let body = minimal_tx_body(vec![input], vec![], 1);
         let tx = build_tx(body, empty_witness_set());
-        let err = populate_tx_info_v3(&tx, &[], &slot_cfg()).unwrap_err();
+        let err = populate_tx_info_v3(&tx, &[], &slot_cfg(), 10).unwrap_err();
         assert!(matches!(err, PhaseTwoError::UtxoDecode(_)));
     }
 
@@ -643,7 +644,7 @@ mod tests {
             raw_cbor: None,
         }];
         let tx = build_tx(body, empty_witness_set());
-        let err = populate_tx_info_v3(&tx, &[], &slot_cfg()).unwrap_err();
+        let err = populate_tx_info_v3(&tx, &[], &slot_cfg(), 10).unwrap_err();
         assert!(matches!(err, PhaseTwoError::Internal(_)));
     }
 
@@ -737,7 +738,7 @@ mod tests {
         ];
         let tx = build_tx(body, ws);
         let resolved = vec![(input, spent_out, vec![])];
-        let info = populate_tx_info_v3(&tx, &resolved, &slot_cfg()).unwrap();
+        let info = populate_tx_info_v3(&tx, &resolved, &slot_cfg(), 10).unwrap();
 
         // txInfoRedeemers must have 2 entries.
         assert_eq!(info.redeemers.len(), 2, "must have 2 redeemers");
@@ -848,7 +849,7 @@ mod tests {
             ex_units: ExUnits { mem: 1, steps: 1 },
         }];
         let tx = build_tx(body, ws);
-        let info = populate_tx_info_v3(&tx, &[], &slot_cfg()).unwrap();
+        let info = populate_tx_info_v3(&tx, &[], &slot_cfg(), 10).unwrap();
 
         assert_eq!(info.redeemers.len(), 1, "must have 1 voting redeemer");
         // ScriptPurpose::Voting = Constr 4 [Voter]
@@ -900,7 +901,7 @@ mod tests {
             (dup, enterprise_output(7), vec![]),
             (other, enterprise_output(9), vec![]),
         ];
-        let info = populate_tx_info_v3(&tx, &resolved, &slot_cfg()).unwrap();
+        let info = populate_tx_info_v3(&tx, &resolved, &slot_cfg(), 10).unwrap();
         assert_eq!(info.inputs.len(), 2, "the duplicate must collapse");
         assert_eq!(info.inputs[0].out_ref.tx_id, [0x11; 32]);
         assert_eq!(info.inputs[1].out_ref.tx_id, [0x38; 32]);
