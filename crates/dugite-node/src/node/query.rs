@@ -1959,6 +1959,124 @@ mod tests {
         );
     }
 
+    /// cardano-ledger's own golden for `CommitteeMembersState`
+    /// (`libs/cardano-ledger-api/golden/conway/cbor/queryCommitteeMembersState.cbor`
+    /// at rev 95b369053fd32422695a81fb7d5289d6dd35eee2, byte for byte; it is
+    /// `[CommitteeMembersState, CommitteeMembersState]` and the second holds a
+    /// key-hash cold member with a SCRIPT hot credential, expiration 250, epoch 150).
+    /// Its decoded JSON sits beside it in `golden/conway/json/`.
+    const HASKELL_COMMITTEE_MEMBERS_STATE_GOLDEN: &str = concat!(
+        "8283a0800083a58201581cb16b56f5ec064be6ac3cab6035efae86b366cc3dc4",
+        "a0d571603d70e584820281827368747470733a2f2f6578616d706c652e636f6d",
+        "582003170a2e7597b7b7e3d84c05391d139a62b157e78786d8c082f29dcf4c11",
+        "1314028081008200581c58e1b65718531b42494610c506cef10ff031fa817a8f",
+        "f75c0ab180e78482008201581c4bb4efce5b9566c44aafce0437573d28d6b226",
+        "cbb15cf8ff3601293c008118fa81038200581c65fc709a5e019b8aba76f6977c",
+        "1c8770e4b36fa76f434efc588747b784820280008119012c820419015e820058",
+        "1ca646474b8f5431261506b6c273d307c7569a4eb6c96b42dd4a29520a848101",
+        "0181186481018200581ce0a714319812c3f773ba04ec5d6b3ffcd5aad8500680",
+        "5b047b0825418482008200581c92bf8969a49623af689a49861adf7639b25fd6",
+        "63c95733f147f44e71008118c8810281d81e8202031896",
+    );
+
+    /// The bytes dugite emits for a member with a script hot credential must equal
+    /// Haskell's golden bytes for the same member: the cold credential key, the
+    /// `HotCredAuthStatus` (`[0, [1, h28]]`), the `MemberStatus` and the expiration.
+    /// `NextEpochChange` (4th field) is compared separately: the golden's value
+    /// (`ToBeExpired`) comes from a committee/epoch pairing this ledger fixture does
+    /// not reproduce.
+    #[test]
+    fn committee_state_script_hot_credential_matches_the_haskell_golden() {
+        use crate::node::n2c_query::encoding::{
+            committee_after_enacted, encode_query_result, strip_wrappers_for_test,
+        };
+        use crate::node::n2c_query::QueryResult;
+        use dugite_primitives::transaction::Certificate;
+
+        // Raw bytes of: cold-credential key + the first three member-state fields.
+        fn member_prefix(cbor: &[u8], cold_hash_prefix: &[u8]) -> Vec<u8> {
+            let mut dec = minicbor::Decoder::new(cbor);
+            let n = dec.map().unwrap().unwrap();
+            for _ in 0..n {
+                let key_start = dec.position();
+                dec.skip().unwrap();
+                let key_end = dec.position();
+                let key = &cbor[key_start..key_end];
+                dec.array().unwrap(); // CommitteeMemberState array(4)
+                let val_start = dec.position();
+                for _ in 0..3 {
+                    dec.skip().unwrap();
+                }
+                let val_end = dec.position();
+                dec.skip().unwrap(); // NextEpochChange
+                if key
+                    .windows(cold_hash_prefix.len())
+                    .any(|w| w == cold_hash_prefix)
+                {
+                    let mut out = key.to_vec();
+                    out.extend_from_slice(&cbor[val_start..val_end]);
+                    return out;
+                }
+            }
+            panic!("member not found");
+        }
+
+        let golden: Vec<u8> = {
+            let h = HASKELL_COMMITTEE_MEMBERS_STATE_GOLDEN;
+            (0..h.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap())
+                .collect()
+        };
+        let mut gd = minicbor::Decoder::new(&golden);
+        assert_eq!(gd.array().unwrap(), Some(2));
+        gd.skip().unwrap(); // first (empty) state
+        let golden_state = &golden[gd.position()..];
+        let mut inner = minicbor::Decoder::new(golden_state);
+        inner.array().unwrap();
+        let golden_map = &golden_state[inner.position()..];
+        let want = member_prefix(golden_map, &[0x58, 0xe1, 0xb6, 0x57]);
+
+        let unhex = |h: &str| -> [u8; 28] {
+            let mut b = [0u8; 28];
+            for (i, byte) in b.iter_mut().enumerate() {
+                *byte = u8::from_str_radix(&h[2 * i..2 * i + 2], 16).unwrap();
+            }
+            b
+        };
+        let cold = Credential::VerificationKey(Hash28::from_bytes(unhex(
+            "58e1b65718531b42494610c506cef10ff031fa817a8ff75c0ab180e7",
+        )));
+        let hot = Credential::Script(Hash28::from_bytes(unhex(
+            "4bb4efce5b9566c44aafce0437573d28d6b226cbb15cf8ff3601293c",
+        )));
+        let mut ls = LedgerState::new(ProtocolParameters::mainnet_defaults());
+        ls.epoch = EpochNo(150);
+        Arc::make_mut(&mut ls.gov.governance)
+            .committee_expiration
+            .insert(cold.to_typed_hash32(), EpochNo(250));
+        apply_committee_certs(
+            &mut ls,
+            vec![Certificate::CommitteeHotAuth {
+                cold_credential: cold,
+                hot_credential: hot,
+            }],
+        );
+        let snapshot = build_committee_snapshot(&ls);
+        let next = committee_after_enacted(&snapshot, &[]);
+        let encoded = encode_query_result(&QueryResult::CommitteeState(snapshot, next));
+        let ours = strip_wrappers_for_test(&encoded);
+        let mut od = minicbor::Decoder::new(&ours);
+        od.array().unwrap();
+        let our_map = &ours[od.position()..];
+        let got = member_prefix(our_map, &[0x58, 0xe1, 0xb6, 0x57]);
+
+        assert_eq!(
+            got, want,
+            "dugite's member bytes must equal Haskell's golden bytes"
+        );
+    }
+
     /// The key-hash case is unchanged.
     #[test]
     fn committee_state_reports_a_key_hot_credential_as_a_key() {
