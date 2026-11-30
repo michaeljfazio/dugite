@@ -290,3 +290,172 @@ pub(super) fn copy_crash_image(src: &std::path::Path, dst: &std::path::Path) {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Chunk replay stops at a block it cannot decode
+// ---------------------------------------------------------------------------
+
+/// [`extend`], returning the block's bytes too.
+async fn extend_with_bytes(
+    h: &mut Harness,
+    from_slot: u64,
+    block_no: u64,
+    prev: Hash32,
+) -> (u64, Hash32, Vec<u8>) {
+    let (slot, cbor) = h
+        .honest_leader_block(Era::Conway, PV, from_slot, from_slot + 200, block_no, prev)
+        .await;
+    let block = h.deliver(&cbor).await;
+    assert_eq!(
+        h.ledger_tip_point().await,
+        Point::Specific(SlotNo(slot), *block.hash()),
+        "block {block_no} must apply"
+    );
+    (slot, *block.hash(), cbor)
+}
+
+/// How many blocks the crash image holds past the ledger snapshot.
+const PAST: usize = 8;
+
+/// A database as a crash leaves it, with the ledger behind the chain: the
+/// ledger snapshot is [`PAST`] blocks old, and those blocks are in the
+/// ImmutableDB's chunk files (all but the last k = 2, which the ChainDB keeps
+/// volatile). Returns the image, the snapshot tip and the blocks after it as
+/// `(slot, hash, bytes)`.
+async fn crash_image_with_the_ledger_behind() -> (
+    tempfile::TempDir,
+    (u64, Hash32),
+    Vec<(u64, Hash32, Vec<u8>)>,
+) {
+    std::env::set_var("DUGITE_VOLATILE_RETAIN", "2");
+    let mut h = Harness::new_with(PV, 2, lsm_storage()).await;
+    let mut tip = h.bootstrap(Era::Conway, PV).await;
+    let mut block_no = 1;
+    while h
+        .node
+        .chain_db
+        .read()
+        .await
+        .get_immutable_tip_point()
+        .is_none()
+    {
+        block_no += 1;
+        assert!(block_no < 20, "ImmutableDB never received a block");
+        tip = extend(&mut h, tip.0 + 1, block_no, tip.1).await;
+        h.node.run_background_maintenance().await;
+    }
+    h.node.save_ledger_snapshot().await;
+    let snapshot_tip = tip;
+    let mut past = Vec::new();
+    for _ in 0..PAST {
+        block_no += 1;
+        let (slot, hash, cbor) = extend_with_bytes(&mut h, tip.0 + 1, block_no, tip.1).await;
+        tip = (slot, hash);
+        past.push((slot, hash, cbor));
+        h.node.run_background_maintenance().await;
+    }
+    {
+        let mut db = h.node.chain_db.write().await;
+        db.persist().expect("persist ImmutableDB");
+        db.sync_volatile_wal().expect("sync VolatileDB WAL");
+    }
+    let crash = tempfile::tempdir().expect("tempdir");
+    copy_crash_image(h.dir.path(), crash.path());
+    drop(h);
+    (crash, snapshot_tip, past)
+}
+
+/// The chunk file under `db` that holds `bytes`, and where.
+fn find_in_chunk_files(db: &std::path::Path, bytes: &[u8]) -> Option<(std::path::PathBuf, usize)> {
+    for entry in std::fs::read_dir(db.join("immutable")).expect("immutable dir") {
+        let path = entry.expect("entry").path();
+        if path.extension().and_then(|e| e.to_str()) != Some("chunk") {
+            continue;
+        }
+        let chunk = std::fs::read(&path).expect("read chunk");
+        if let Some(at) = chunk.windows(bytes.len()).position(|w| w == bytes) {
+            return Some((path, at));
+        }
+    }
+    None
+}
+
+/// Replace the era tag of the block `cbor` inside the chunk file that holds
+/// it with one that names no era. The block stays one well-formed item of the
+/// same length at the same offset, so the chunk layout and the secondary
+/// index are untouched: only its decode fails.
+fn make_undecodable_in_chunk_files(db: &std::path::Path, cbor: &[u8]) {
+    use std::io::{Seek, SeekFrom, Write};
+    assert_eq!(&cbor[..2], &[0x82, 0x07], "forged Conway block");
+    let (path, at) = find_in_chunk_files(db, cbor).expect("the block is in a chunk file");
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .expect("open chunk");
+    f.seek(SeekFrom::Start(at as u64 + 1)).expect("seek");
+    f.write_all(&[20]).expect("overwrite era tag");
+    f.sync_all().expect("sync");
+}
+
+/// Positive control: with the chunk files intact, startup replay brings the
+/// ledger to the tip and nothing halts. Without it the test below could pass
+/// because every replay halts.
+#[tokio::test(flavor = "multi_thread")]
+async fn chunk_replay_of_an_intact_database_reaches_the_tip() {
+    let (crash, snapshot_tip, past) = crash_image_with_the_ledger_behind().await;
+    let mut node = build_node(crash.path(), lsm_storage());
+    assert_eq!(
+        node.ledger_state.read().await.tip.point,
+        Point::Specific(SlotNo(snapshot_tip.0), snapshot_tip.1),
+        "the ledger comes back at the snapshot"
+    );
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    node.replay_ledger_from_storage(shutdown_rx).await;
+
+    assert!(node.ledger_halted().is_none(), "{:?}", node.ledger_halted());
+    let (slot, hash, _) = past.last().unwrap();
+    assert_eq!(
+        node.ledger_state.read().await.tip.point,
+        Point::Specific(SlotNo(*slot), *hash),
+        "an intact database replays to its tip"
+    );
+}
+
+/// A block that is in a chunk file, listed by its secondary index, and does
+/// not decode: the ledger stops at the block before it and the node halts
+/// with a re-import hint. It does not step over the block, apply the ones
+/// after it, or fall through to the LSM replay that would.
+#[tokio::test(flavor = "multi_thread")]
+async fn chunk_replay_halts_at_a_listed_block_that_does_not_decode() {
+    let (crash, snapshot_tip, past) = crash_image_with_the_ledger_behind().await;
+    let mut node = build_node(crash.path(), lsm_storage());
+    assert_eq!(
+        node.ledger_state.read().await.tip.point,
+        Point::Specific(SlotNo(snapshot_tip.0), snapshot_tip.1),
+        "the ledger comes back at the snapshot"
+    );
+
+    // The third block after the snapshot, with a block after it in the same
+    // chunk files, so that stepping over it would be possible.
+    let bad = 2;
+    assert!(
+        find_in_chunk_files(&crash.path().join("db"), &past[bad + 1].2).is_some(),
+        "a block after the corrupted one is in a chunk file"
+    );
+    make_undecodable_in_chunk_files(&crash.path().join("db"), &past[bad].2);
+
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    node.replay_ledger_from_storage(shutdown_rx).await;
+
+    let halted = node.ledger_halted().expect("the node must halt");
+    assert!(
+        halted.contains("mithril-import") && halted.contains("does not decode"),
+        "halt names the corruption and the remedy: {halted}"
+    );
+    let (slot, hash, _) = &past[bad - 1];
+    assert_eq!(
+        node.ledger_state.read().await.tip.point,
+        Point::Specific(SlotNo(*slot), *hash),
+        "the ledger stops at the block before the undecodable one"
+    );
+}

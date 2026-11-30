@@ -13,7 +13,6 @@
 //! rebuild ledger state (or the node loads the ancillary Haskell ledger state).
 
 use anyhow::{Context, Result};
-#[cfg(test)]
 use dugite_primitives::hash::Hash32;
 #[cfg(test)]
 use dugite_primitives::time::{BlockNo, SlotNo};
@@ -106,6 +105,73 @@ impl SecondaryIndexEntry {
 #[cfg(test)]
 fn verify_block_checksum(block_data: &[u8], expected: u32) -> bool {
     crc32fast::hash(block_data) == expected
+}
+
+// ---------------------------------------------------------------------------
+// Chunk corruption
+// ---------------------------------------------------------------------------
+
+/// What a replay callback returns when it cannot decode the block it was
+/// handed. [`replay_from_chunk_files`] turns it into a [`ChunkCorruption`]
+/// once it knows which chunk and offset the bytes came from.
+///
+/// A callback that skips an undecodable block instead of returning this
+/// leaves the ledger missing a block that is on the chain (#1344).
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct BlockDecodeFailed(pub String);
+
+/// A chunk file that does not hold the blocks its index (or its neighbours)
+/// say it holds. Replay stops: carrying on would apply later blocks to a
+/// ledger that is missing one.
+///
+/// Haskell's ImmutableDB treats the same conditions as corruption and
+/// truncates at the last valid block (`parseChunkFile`: `ChunkErrRead` for a
+/// block that does not decode, `ChunkErrHashMismatch` for one whose previous
+/// hash is not the last block's hash; `validateChunk` for the first block of
+/// a chunk against the last block of the previous one). dugite does not
+/// repair the chunk files, so it refuses to continue.
+#[derive(Debug, thiserror::Error)]
+pub enum ChunkCorruption {
+    /// The secondary index lists a block at `offset` and it does not decode.
+    #[error(
+        "chunk {} holds a block that does not decode: the secondary index lists one at byte \
+         offset {offset} ({len} bytes): {detail}",
+        chunk.display()
+    )]
+    UndecodableIndexedBlock {
+        chunk: std::path::PathBuf,
+        offset: u64,
+        len: usize,
+        detail: String,
+    },
+    /// No secondary index, and the bytes at `offset` are not the block that
+    /// follows the last one accepted.
+    #[error("chunk {} has a gap at byte offset {offset}: {detail}", chunk.display())]
+    Gap {
+        chunk: std::path::PathBuf,
+        offset: u64,
+        detail: String,
+    },
+}
+
+/// Map a callback's [`BlockDecodeFailed`] to the chunk and offset it came from.
+fn locate_decode_failure(
+    err: anyhow::Error,
+    chunk: &Path,
+    offset: u64,
+    len: usize,
+) -> anyhow::Error {
+    match err.downcast::<BlockDecodeFailed>() {
+        Ok(BlockDecodeFailed(detail)) => ChunkCorruption::UndecodableIndexedBlock {
+            chunk: chunk.to_path_buf(),
+            offset,
+            len,
+            detail,
+        }
+        .into(),
+        Err(other) => other,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -499,6 +565,10 @@ where
     })?;
 
     let mut total_blocks = 0u64;
+    // Hash of the last block the probe accepted, so the first block of the
+    // next chunk can be checked against it. Unknown after a chunk that had a
+    // secondary index (its blocks are not decoded here) and at the start.
+    let mut last_hash: Option<Hash32> = None;
 
     for chunk_num in &chunk_numbers[start_idx..] {
         let chunk_path = immutable_dir.join(format!("{chunk_num:05}.chunk"));
@@ -509,12 +579,18 @@ where
             let count = replay_chunk_with_index(&chunk_path, &secondary_path, &mut on_block)?;
             if count > 0 {
                 total_blocks += count;
+                last_hash = None;
                 continue;
             }
         }
 
         // Fallback: sequential CBOR probe for block boundaries (no full decode)
-        let count = replay_chunk_sequential(&chunk_path, &mut on_block)?;
+        let count = replay_chunk_sequential(
+            &chunk_path,
+            byron_epoch_length,
+            &mut last_hash,
+            &mut on_block,
+        )?;
         total_blocks += count;
     }
 
@@ -680,15 +756,33 @@ where
             continue;
         }
 
-        on_block(&chunk_data[block_start..block_end])?;
+        // A block the index lists that does not decode is corruption, not a
+        // slice to step over: the callback reports it and replay stops here.
+        on_block(&chunk_data[block_start..block_end]).map_err(|e| {
+            locate_decode_failure(e, chunk_path, block_start as u64, block_end - block_start)
+        })?;
         count += 1;
     }
 
     Ok(count)
 }
 
-/// Replay a single chunk file by sequential CBOR probing (no full decode).
-fn replay_chunk_sequential<F>(chunk_path: &Path, on_block: &mut F) -> Result<u64>
+/// Replay a single chunk file by sequential CBOR probing.
+///
+/// There is no secondary index, so the probe cannot tell a block that fails
+/// to decode from a slice that was never a block. Slices that are not blocks
+/// are stepped over only before the first block of the chunk. A chunk file
+/// is a plain concatenation of blocks, so once one block has been accepted
+/// the next block starts exactly where it ends: bytes there that do not
+/// decode are an undecodable block, not padding. Every accepted block must
+/// also name the previously accepted block as its parent, across chunks
+/// (`last_hash`), or a block was lost between them.
+fn replay_chunk_sequential<F>(
+    chunk_path: &Path,
+    byron_epoch_length: u64,
+    last_hash: &mut Option<Hash32>,
+    on_block: &mut F,
+) -> Result<u64>
 where
     F: FnMut(&[u8]) -> Result<()>,
 {
@@ -700,31 +794,75 @@ where
     // SAFETY: File is opened read-only and not modified externally during the lifetime of this Mmap.
     let chunk_data = unsafe { Mmap::map(&chunk_file).context("Failed to mmap chunk file")? };
 
+    let gap = |offset: usize, detail: String| -> anyhow::Error {
+        ChunkCorruption::Gap {
+            chunk: chunk_path.to_path_buf(),
+            offset: offset as u64,
+            detail,
+        }
+        .into()
+    };
+
     let mut count = 0u64;
     let mut offset = 0;
+    // True while `offset` is the end of the block just accepted: the next
+    // block must start here.
+    let mut at_block_boundary = false;
     while offset < chunk_data.len() {
         let remaining = &chunk_data[offset..];
-        let item_size = match cbor_item_size(remaining) {
-            Some(size) if size > 0 => size,
-            _ => {
+        // Validate the probed boundary actually yields a decodable block
+        // before invoking the callback. Without this gate, every random
+        // byte sequence inside a block body that looks like a CBOR item
+        // (which is very common: tx CBOR has nested arrays/maps/strings)
+        // would call into the callback and log "decode failed" warnings.
+        let probed = match cbor_item_size(remaining) {
+            Some(size) if size > 0 => {
+                dugite_serialization::decode_block_minimal_with_byron_epoch_length(
+                    &remaining[..size],
+                    byron_epoch_length,
+                )
+                .map(|block| (size, block))
+                .map_err(|e| e.to_string())
+            }
+            _ => Err("not a complete CBOR item".to_string()),
+        };
+        let (item_size, block) = match probed {
+            Ok(found) => found,
+            Err(detail) if at_block_boundary => {
+                return Err(gap(
+                    offset,
+                    format!(
+                        "the bytes after the last accepted block are not a block ({detail}); \
+                         {} bytes of the chunk remain",
+                        remaining.len()
+                    ),
+                ));
+            }
+            Err(_) => {
                 offset += 1;
                 continue;
             }
         };
-        // Validate the probed boundary actually yields a decodable block
-        // before invoking the callback. Without this gate, every random
-        // byte sequence inside a block body that looks like a CBOR item
-        // (which is very common — tx CBOR has nested arrays/maps/strings)
-        // would call into the callback and log "decode failed" warnings.
-        // Sequential probing without a secondary index is inherently lossy;
-        // we only want to surface boundaries that are actually blocks.
-        if dugite_serialization::decode_block_minimal(&remaining[..item_size]).is_err() {
-            offset += 1;
-            continue;
+        if let Some(expected) = last_hash.as_ref() {
+            if block.prev_hash() != expected {
+                return Err(gap(
+                    offset,
+                    format!(
+                        "the block at slot {} names parent {} but the last accepted block is {}: \
+                         a block between them did not decode",
+                        block.slot().0,
+                        block.prev_hash().to_hex(),
+                        expected.to_hex()
+                    ),
+                ));
+            }
         }
-        on_block(&remaining[..item_size])?;
+        on_block(&remaining[..item_size])
+            .map_err(|e| locate_decode_failure(e, chunk_path, offset as u64, item_size))?;
+        *last_hash = Some(*block.hash());
         count += 1;
         offset += item_size;
+        at_block_boundary = true;
     }
 
     Ok(count)
@@ -968,6 +1106,31 @@ fn ancillary_verification_key_hex(network_magic: u64) -> Option<&'static str> {
         2 => Some(PREVIEW_ANCILLARY_VKEY),
         1 => Some(PREPROD_ANCILLARY_VKEY),
         _ => None,
+    }
+}
+
+/// Write `blocks` (`(slot, cbor)`, in order) to `NNNNN.chunk` in `dir`, the
+/// way cardano-node lays a chunk out: the blocks back to back, and, when
+/// `with_index`, a `NNNNN.secondary` with one 56-byte entry per block.
+#[cfg(test)]
+pub(crate) fn write_test_chunk(
+    dir: &Path,
+    chunk_number: u64,
+    blocks: &[(u64, Vec<u8>)],
+    with_index: bool,
+) {
+    let mut chunk = Vec::new();
+    let mut secondary = Vec::new();
+    for (slot, cbor) in blocks {
+        let mut entry = vec![0u8; 56];
+        entry[0..8].copy_from_slice(&(chunk.len() as u64).to_be_bytes());
+        entry[48..56].copy_from_slice(&slot.to_be_bytes());
+        secondary.extend_from_slice(&entry);
+        chunk.extend_from_slice(cbor);
+    }
+    fs::write(dir.join(format!("{chunk_number:05}.chunk")), chunk).unwrap();
+    if with_index {
+        fs::write(dir.join(format!("{chunk_number:05}.secondary")), secondary).unwrap();
     }
 }
 
@@ -1526,5 +1689,212 @@ mod tests {
         .unwrap();
         let slot = read_chunk_first_block_slot(dir.path(), chunk_num, 21600).unwrap();
         assert_eq!(slot, None);
+    }
+
+    // -----------------------------------------------------------------
+    // Chunk replay refuses a block it cannot decode
+    // -----------------------------------------------------------------
+
+    /// Three real blocks (Alonzo, Babbage, Conway test vectors) chained by
+    /// their previous-block hashes: each vector's parent field is rewritten
+    /// to the hash of the block before it. Returns `(slot, cbor)`.
+    fn linked_vector_chain() -> Vec<(u64, Vec<u8>)> {
+        let dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../dugite-serialization/tests/test_vectors/"
+        );
+        let mut chain: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut parent: Option<Hash32> = None;
+        for name in ["alonzo", "babbage", "conway"] {
+            let hex_text = fs::read_to_string(format!("{dir}{name}.hex")).unwrap();
+            let mut raw = hex::decode(hex_text.trim()).unwrap();
+            if let Some(parent) = parent {
+                let original = dugite_serialization::decode_block_minimal(&raw)
+                    .unwrap()
+                    .prev_hash()
+                    .to_owned();
+                let at: Vec<usize> = raw
+                    .windows(32)
+                    .enumerate()
+                    .filter(|(_, w)| *w == original.as_bytes())
+                    .map(|(i, _)| i)
+                    .collect();
+                assert_eq!(at.len(), 1, "{name}: the parent hash appears once");
+                raw[at[0]..at[0] + 32].copy_from_slice(parent.as_bytes());
+            }
+            let block = dugite_serialization::decode_block_minimal(&raw).unwrap();
+            if let Some(parent) = parent {
+                assert_eq!(*block.prev_hash(), parent);
+            }
+            parent = Some(*block.hash());
+            chain.push((block.slot().0, raw));
+        }
+        chain
+    }
+
+    /// The block with its era tag replaced by one that names no era. The
+    /// bytes stay one well-formed CBOR item of the same length, so the chunk
+    /// layout does not change: only the decode fails.
+    fn undecodable(cbor: &[u8]) -> Vec<u8> {
+        let mut out = cbor.to_vec();
+        assert_eq!(out[0], 0x82, "[era, block]");
+        out[1] = 20;
+        assert!(dugite_serialization::decode_block_minimal(&out).is_err());
+        out
+    }
+
+    /// The decode the node's chunk replay does, reporting failure as the
+    /// node does.
+    fn decode_like_the_node(seen: &mut Vec<Hash32>) -> impl FnMut(&[u8]) -> Result<()> + '_ {
+        move |cbor| {
+            let block = dugite_serialization::decode_block_minimal_with_byron_epoch_length(cbor, 0)
+                .map_err(|e| BlockDecodeFailed(e.to_string()))?;
+            seen.push(*block.hash());
+            Ok(())
+        }
+    }
+
+    fn corruption(err: &anyhow::Error) -> &ChunkCorruption {
+        err.downcast_ref::<ChunkCorruption>()
+            .unwrap_or_else(|| panic!("expected ChunkCorruption, got: {err:#}"))
+    }
+
+    /// Positive control: a clean chunk replays every block, with and without
+    /// a secondary index, and across two chunks.
+    #[test]
+    fn clean_chunks_replay_every_block() {
+        let chain = linked_vector_chain();
+        for with_index in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            write_test_chunk(dir.path(), 0, &chain, with_index);
+            let mut seen = Vec::new();
+            let n =
+                replay_from_chunk_files(dir.path(), 0, 0, decode_like_the_node(&mut seen)).unwrap();
+            assert_eq!(n, 3, "with_index={with_index}");
+            assert_eq!(seen.len(), 3);
+        }
+        // Two chunks, no index: the second chunk's first block names the
+        // first chunk's last.
+        let dir = tempfile::tempdir().unwrap();
+        write_test_chunk(dir.path(), 0, &chain[..2], false);
+        write_test_chunk(dir.path(), 1, &chain[2..], false);
+        let mut seen = Vec::new();
+        let n = replay_from_chunk_files(dir.path(), 0, 0, decode_like_the_node(&mut seen)).unwrap();
+        assert_eq!(n, 3);
+    }
+
+    /// Bytes ahead of the first block are still stepped over.
+    #[test]
+    fn leading_junk_before_the_first_block_is_still_skipped() {
+        let chain = linked_vector_chain();
+        let dir = tempfile::tempdir().unwrap();
+        let mut bytes = vec![0xff, 0xff, 0xff];
+        for (_, cbor) in &chain {
+            bytes.extend_from_slice(cbor);
+        }
+        fs::write(dir.path().join("00000.chunk"), bytes).unwrap();
+        let mut seen = Vec::new();
+        let n = replay_from_chunk_files(dir.path(), 0, 0, decode_like_the_node(&mut seen)).unwrap();
+        assert_eq!(n, 3);
+    }
+
+    /// The secondary index lists a block, the block does not decode: replay
+    /// stops at it and never reaches the block after it.
+    #[test]
+    fn indexed_chunk_refuses_a_listed_block_that_does_not_decode() {
+        let chain = linked_vector_chain();
+        let bad_offset = chain[0].1.len() as u64;
+        let blocks = vec![
+            chain[0].clone(),
+            (chain[1].0, undecodable(&chain[1].1)),
+            chain[2].clone(),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        write_test_chunk(dir.path(), 0, &blocks, true);
+        let mut seen = Vec::new();
+        let err = replay_from_chunk_files(dir.path(), 0, 0, decode_like_the_node(&mut seen))
+            .expect_err("a listed block that does not decode must stop replay");
+        match corruption(&err) {
+            ChunkCorruption::UndecodableIndexedBlock { offset, len, .. } => {
+                assert_eq!(*offset, bad_offset);
+                assert_eq!(*len, chain[1].1.len());
+            }
+            other => panic!("wrong corruption: {other}"),
+        }
+        assert_eq!(seen.len(), 1, "only the block before it was handed over");
+    }
+
+    /// No index, the middle block does not decode: the probe refuses at the
+    /// end of the last accepted block instead of stepping over it.
+    #[test]
+    fn probed_chunk_refuses_an_undecodable_block_between_two_good_ones() {
+        let chain = linked_vector_chain();
+        let blocks = vec![
+            chain[0].clone(),
+            (chain[1].0, undecodable(&chain[1].1)),
+            chain[2].clone(),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        write_test_chunk(dir.path(), 0, &blocks, false);
+        let mut seen = Vec::new();
+        let err = replay_from_chunk_files(dir.path(), 0, 0, decode_like_the_node(&mut seen))
+            .expect_err("a gap in the chunk must stop replay");
+        match corruption(&err) {
+            ChunkCorruption::Gap { offset, .. } => {
+                assert_eq!(*offset, chain[0].1.len() as u64)
+            }
+            other => panic!("wrong corruption: {other}"),
+        }
+        assert_eq!(seen.len(), 1);
+    }
+
+    /// The undecodable block is the LAST one of the chunk: nothing after it
+    /// to compare, so only the boundary rule can see it.
+    #[test]
+    fn probed_chunk_refuses_an_undecodable_final_block() {
+        let chain = linked_vector_chain();
+        let blocks = vec![chain[0].clone(), (chain[1].0, undecodable(&chain[1].1))];
+        let dir = tempfile::tempdir().unwrap();
+        write_test_chunk(dir.path(), 0, &blocks, false);
+        let mut seen = Vec::new();
+        let err = replay_from_chunk_files(dir.path(), 0, 0, decode_like_the_node(&mut seen))
+            .expect_err("a trailing block that does not decode must stop replay");
+        assert!(matches!(corruption(&err), ChunkCorruption::Gap { .. }));
+    }
+
+    /// The undecodable block is the FIRST of its chunk: the probe cannot see
+    /// it at a boundary, so the next block's parent hash must catch it.
+    #[test]
+    fn probed_chunk_refuses_when_the_next_block_names_a_different_parent() {
+        let chain = linked_vector_chain();
+        let dir = tempfile::tempdir().unwrap();
+        write_test_chunk(dir.path(), 0, &chain[..1], false);
+        write_test_chunk(
+            dir.path(),
+            1,
+            &[(chain[1].0, undecodable(&chain[1].1)), chain[2].clone()],
+            false,
+        );
+        let mut seen = Vec::new();
+        let err = replay_from_chunk_files(dir.path(), 0, 0, decode_like_the_node(&mut seen))
+            .expect_err("the third block's parent is the unreadable second");
+        assert!(
+            matches!(corruption(&err), ChunkCorruption::Gap { detail, .. } if detail.contains("names parent")),
+            "{err:#}"
+        );
+        assert_eq!(seen.len(), 1);
+    }
+
+    /// A block missing from between two chunks altogether.
+    #[test]
+    fn probed_chunks_refuse_a_missing_block_between_them() {
+        let chain = linked_vector_chain();
+        let dir = tempfile::tempdir().unwrap();
+        write_test_chunk(dir.path(), 0, &chain[..1], false);
+        write_test_chunk(dir.path(), 1, &chain[2..], false);
+        let mut seen = Vec::new();
+        let err = replay_from_chunk_files(dir.path(), 0, 0, decode_like_the_node(&mut seen))
+            .expect_err("block 2 is gone");
+        assert!(matches!(corruption(&err), ChunkCorruption::Gap { .. }));
     }
 }

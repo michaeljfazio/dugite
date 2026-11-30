@@ -2482,6 +2482,11 @@ impl Node {
                     "Replaying ledger from chunk files",
                 );
                 self.replay_from_chunk_files(dir, shutdown_rx.clone()).await;
+                if self.ledger_halted().is_some() {
+                    // Do not fall through to the LSM replay: it would apply
+                    // the blocks past the one the chunk replay stopped at.
+                    return false;
+                }
                 // Don't return — fall through to LSM replay check below.
                 // Chunk files from Mithril may not cover blocks that were
                 // previously synced by Dugite and flushed to ImmutableDB.
@@ -2694,11 +2699,19 @@ impl Node {
                             .map(|b| format!("{b:02x}"))
                             .collect::<Vec<_>>()
                             .join(" ");
-                        warn!(
-                            "Failed to decode block during chunk replay: {e} \
-                             (slice_len={} first24={first16})",
+                        // #1344: the chunk reader only hands over a slice it
+                        // knows is a block (the secondary index lists it, or
+                        // the probe decoded it). One that then fails to
+                        // decode is a block of the chain this node cannot
+                        // read; stepping over it would apply every later
+                        // block to a ledger missing this one. Haskell's
+                        // ImmutableDB treats it as corruption
+                        // (`ChunkErrRead`), so stop.
+                        return Err(crate::mithril::BlockDecodeFailed(format!(
+                            "{e} (slice_len={} first24={first16})",
                             cbor.len()
-                        );
+                        ))
+                        .into());
                     }
                 }
                 Ok(())
@@ -2775,8 +2788,23 @@ impl Node {
         })
         .await;
 
-        if let Err(e) = result {
-            error!("Chunk-file replay task panicked: {e}");
+        match result {
+            Err(e) => error!("Chunk-file replay task panicked: {e}"),
+            // A chunk that does not hold the blocks it should: the ledger
+            // stopped at the last block before it. Halt rather than let the
+            // later replay and the live sync run on a ledger missing a block
+            // of the chain (#1344).
+            Ok(Err(e))
+                if e.downcast_ref::<crate::mithril::ChunkCorruption>()
+                    .is_some() =>
+            {
+                self.halt_ledger(
+                    &format!("The Mithril chunk files cannot be replayed: {e}."),
+                    "Re-import the snapshot with `dugite-node mithril-import`, or restore \
+                     the database from a good copy.",
+                );
+            }
+            Ok(_) => {}
         }
 
         // Issue #742 defense-in-depth: publish the post-chunk-replay view so
