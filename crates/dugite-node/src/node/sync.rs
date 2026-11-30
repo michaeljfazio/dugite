@@ -552,11 +552,12 @@ impl Node {
     ///
     /// Returns whether the ledger tip is `target`. Locks are taken per block, so
     /// the apply path is not starved over a long window.
-    async fn bridge_ledger_to_point(
+    pub(super) async fn bridge_ledger_to_point(
         &self,
         target: &Point,
         rollback_slot: u64,
         ledger_slot: u64,
+        ledger_hash: dugite_primitives::hash::Hash32,
     ) -> bool {
         use dugite_primitives::hash::Hash32;
 
@@ -593,15 +594,7 @@ impl Node {
         // the epoch, so the walk must step by (slot, hash) — a slot-only step
         // would skip the main block right after applying the EBB.  An
         // Origin/unknown hash falls back to the slot-based lookup inside ChainDB.
-        let mut current_hash = self
-            .ledger_state
-            .read()
-            .await
-            .tip
-            .point
-            .hash()
-            .copied()
-            .unwrap_or(Hash32::ZERO);
+        let mut current_hash = ledger_hash;
         let mut replayed = 0u64;
         // A validated apply that fails is undone from the LedgerSeq, whose tip
         // must be the state before that block: anchored at the first validated
@@ -659,6 +652,34 @@ impl Node {
             };
             let mut ls = self.ledger_state.write().await;
             if validate {
+                // The locks are released between blocks so the apply path is not
+                // starved over a long window (the alternative, holding the ledger
+                // lock across the whole walk, would block live applies and queries
+                // for as long as the validation of the window takes). So the ledger
+                // may have been moved by another writer since the cursor was set:
+                // check, under the write lock taken for the apply, that it still
+                // sits where the walk believes it does. If not, stop; nothing is
+                // rejected, because the block was never judged against its parent.
+                let tip_hash = ls.tip.point.hash().copied().unwrap_or(Hash32::ZERO);
+                if tip_hash != current_hash {
+                    warn!(
+                        slot = next_slot.0,
+                        "Gap-bridge: the ledger tip moved during the advance — stopping, \
+                         nothing rejected"
+                    );
+                    break;
+                }
+                // A block that does not extend the ledger tip fails for the tip it
+                // was applied to, not for what it contains: never a reason to
+                // blacklist its hash or punish its peer.
+                if *block.prev_hash() != tip_hash {
+                    warn!(
+                        slot = next_slot.0,
+                        "Gap-bridge: stored block does not extend the ledger tip — \
+                         stopping, nothing rejected"
+                    );
+                    break;
+                }
                 // A VolatileDB body is stored before its hash is checked against
                 // the header.
                 if block.era.is_shelley_based()
@@ -699,6 +720,14 @@ impl Node {
                             crate::node::undo_failed_block_apply(
                                 &mut ls, &seq, next_slot, &next_hash,
                             );
+                        }
+                        if is_context_dependent_failure(&error) {
+                            warn!(
+                                slot = next_slot.0,
+                                "Gap-bridge: block failed for the state it was applied to \
+                                 ({error}) — stopping, nothing rejected"
+                            );
+                            break;
                         }
                         let parent = ls.tip.point.clone();
                         rejected = Some(Rejected::Ledger {
@@ -856,9 +885,15 @@ impl Node {
                 // The rollback target is AHEAD of the ledger (a restart whose replay
                 // stopped short, or a ledger left behind by a rejected block): advance
                 // it by replaying the stored blocks, see `bridge_ledger_to_point`.
+                let ledger_hash = ls
+                    .tip
+                    .point
+                    .hash()
+                    .copied()
+                    .unwrap_or(dugite_primitives::hash::Hash32::ZERO);
                 drop(ls);
                 return self
-                    .bridge_ledger_to_point(rollback_point, rollback_slot, ledger_slot)
+                    .bridge_ledger_to_point(rollback_point, rollback_slot, ledger_slot, ledger_hash)
                     .await;
             }
         }
@@ -2694,6 +2729,20 @@ const MAINNET_BYRON_SLOTS_PER_EPOCH: u64 = 21_600;
 // ───────────────────────────────────────────────────────────────────────────
 // Issue #654 — eager forecast-horizon check + watch-channel backpressure
 // ───────────────────────────────────────────────────────────────────────────
+
+/// Whether a ledger failure says something about the machine state the block was
+/// applied to rather than about the block. Only an INTRINSIC failure may cache a
+/// block invalid or punish its peer; a context-dependent one must not (the same
+/// block applied to its real parent may be valid). Fork replay has no such
+/// split: it applies each block to the state it just built, so every failure
+/// there is the block's. Here the apply target is a walk that can be stale, so
+/// the split is made explicit. The variants: `BlockDoesNotConnect`.
+fn is_context_dependent_failure(e: &dugite_ledger::state::LedgerError) -> bool {
+    matches!(
+        e,
+        dugite_ledger::state::LedgerError::BlockDoesNotConnect { .. }
+    )
+}
 
 /// Hard upper bound on how long a chainsync receive task will park waiting
 /// for the ledger tip to advance enough to forecast a received header
