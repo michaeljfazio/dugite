@@ -1536,27 +1536,10 @@ impl LedgerState {
                     .collect(),
             );
             let committee_authorized_hot_keys: Arc<HashSet<dugite_primitives::hash::Hash32>> =
-                Arc::new(
-                    self.gov
-                        .governance
-                        .committee_hot_keys
-                        .values()
-                        .copied()
-                        .collect(),
-                );
+                Arc::new(self.gov.governance.committee_authorized_hot_keys());
             let committee_authorized_elected_hot_keys: Arc<
                 HashSet<dugite_primitives::hash::Hash32>,
-            > = Arc::new(
-                self.gov
-                    .governance
-                    .committee_hot_keys
-                    .iter()
-                    .filter(|(cold, _)| {
-                        self.gov.governance.committee_expiration.contains_key(*cold)
-                    })
-                    .map(|(_, hot)| *hot)
-                    .collect(),
-            );
+            > = Arc::new(self.gov.governance.committee_authorized_elected_hot_keys());
             // #1028: doubly-optional. `None` = no constitution enacted (context
             // unknown, check skipped); `Some(None)` = constitution enacted with
             // NO guardrail script (Haskell `SNothing`), against which a proposal
@@ -1746,12 +1729,7 @@ impl LedgerState {
                         // most a few dozen members) so the GOV predicates can evolve
                         // the committee state through this tx's own certificates.
                         .with_committee_hot_key_registry(
-                            self.gov
-                                .governance
-                                .committee_hot_keys
-                                .iter()
-                                .map(|(c, h)| (*c, *h))
-                                .collect(),
+                            self.gov.governance.committee_unresigned_hot_keys(),
                             self.gov
                                 .governance
                                 .committee_expiration
@@ -2155,24 +2133,10 @@ impl LedgerState {
                             .copied()
                             .collect(),
                     );
-                    block_committee_authorized_hot_keys = std::sync::Arc::new(
-                        self.gov
-                            .governance
-                            .committee_hot_keys
-                            .values()
-                            .copied()
-                            .collect(),
-                    );
+                    block_committee_authorized_hot_keys =
+                        std::sync::Arc::new(self.gov.governance.committee_authorized_hot_keys());
                     block_committee_authorized_elected_hot_keys = std::sync::Arc::new(
-                        self.gov
-                            .governance
-                            .committee_hot_keys
-                            .iter()
-                            .filter(|(cold, _)| {
-                                self.gov.governance.committee_expiration.contains_key(*cold)
-                            })
-                            .map(|(_, hot)| *hot)
-                            .collect(),
+                        self.gov.governance.committee_authorized_elected_hot_keys(),
                     );
                 }
 
