@@ -105,6 +105,46 @@ pub fn read_network_id(r: &mut Reader<'_>) -> Result<u8, SerializationError> {
     }
 }
 
+/// Haskell `decodeSparse` required-key check for a tx-body map (#1345).
+///
+/// cardano-ledger-binary `Decoding/Coders.hs` L552-559: after the map is read,
+/// `all (\(key, _) -> member key used) required` must hold, otherwise
+/// `unusedRequiredKeys` (L642-653) fails with `DecoderErrorCustom
+/// "value of type <T>" "field <name> with key <k>, and field ..., not decoded."`.
+/// There is no decoder-version gate, so the check applies to every era and
+/// protocol version.
+///
+/// `seen` is a bitmask of the map keys the body carried (bit `k` set for key `k`,
+/// keys >= 64 are never required and never recorded). `required` lists
+/// `(key, field name)` in Haskell's order. The message reproduces Haskell's
+/// `unusedRequiredKeys` wording.
+pub(crate) fn require_body_keys(
+    type_name: &str,
+    seen: u64,
+    required: &[(u8, &str)],
+) -> Result<(), SerializationError> {
+    let missing: Vec<String> = required
+        .iter()
+        .filter(|(k, _)| seen & (1u64 << *k) == 0)
+        .map(|(k, f)| format!("field {f} with key {k}"))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(SerializationError::CborDecode(format!(
+        "{type_name}: {}, not decoded.",
+        missing.join(", and ")
+    )))
+}
+
+/// Record that tx-body map key `key` was present (see [`require_body_keys`]).
+#[inline]
+pub(crate) fn mark_body_key(seen: &mut u64, key: u64) {
+    if key < 64 {
+        *seen |= 1u64 << key;
+    }
+}
+
 // =========================================================================
 // Tests
 // =========================================================================

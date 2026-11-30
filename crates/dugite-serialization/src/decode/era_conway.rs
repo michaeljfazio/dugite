@@ -483,6 +483,8 @@ pub(crate) fn decode_conway_tx_body(
     let mut inputs: Vec<TransactionInput> = Vec::new();
     let mut outputs: Vec<TransactionOutput> = Vec::new();
     let mut fee = Lovelace(0);
+    // Keys seen in the body map, for the required-key check below (#1345).
+    let mut seen_keys: u64 = 0;
     let mut ttl: Option<SlotNo> = None;
     let mut certificates: Vec<Certificate> = Vec::new();
     let mut withdrawals: BTreeMap<Vec<u8>, Lovelace> = BTreeMap::new();
@@ -556,6 +558,7 @@ pub(crate) fn decode_conway_tx_body(
         i += 1;
 
         let key = r.read_uint()?;
+        crate::decode::helpers::mark_body_key(&mut seen_keys, key);
         match key {
             0 => {
                 // inputs: set<transaction_input>  (tag 258 in Conway)
@@ -720,6 +723,15 @@ pub(crate) fn decode_conway_tx_body(
         }
     }
 
+    // Haskell `decodeSparse` required-key check (cardano-ledger-binary `Coders.hs`
+    // L552-559, `unusedRequiredKeys` L642-653): keys 0 (inputs), 1 (outputs) and 2
+    // (fee) must be present, no decoder-version gate. See #1345.
+    crate::decode::helpers::require_body_keys(
+        &format!("{era:?} tx body"),
+        seen_keys,
+        &[(0, "inputs"), (1, "outputs"), (2, "fee")],
+    )?;
+
     Ok(TransactionBody {
         inputs,
         outputs,
@@ -865,6 +877,8 @@ pub(crate) fn decode_sub_tx_body(
     use dugite_primitives::transaction::SubTransaction;
 
     let mut sub = SubTransaction::default();
+    // Keys seen in the sub-tx body map, for the required-key check below (#1345).
+    let mut seen_keys: u64 = 0;
 
     let len = r.read_map_header()?;
     let total: i64 = len.map(|n| n as i64).unwrap_or(-1);
@@ -882,6 +896,7 @@ pub(crate) fn decode_sub_tx_body(
         }
         i += 1;
         let key = r.read_uint()?;
+        crate::decode::helpers::mark_body_key(&mut seen_keys, key);
         match key {
             0 => {
                 // spend inputs: set<transaction_input>  (tag 258 in Dijkstra)
@@ -994,6 +1009,14 @@ pub(crate) fn decode_sub_tx_body(
             }
         }
     }
+    // Dijkstra `requiredFields` for a SubTx (`Dijkstra/TxBody.hs` L477-480):
+    // `SSubTx -> [(0, "inputs"), (1, "outputs")]`; a sub-tx has no fee field. Same
+    // `decodeSparse` check as the top-level body. See #1345.
+    crate::decode::helpers::require_body_keys(
+        "Dijkstra sub-tx body",
+        seen_keys,
+        &[(0, "inputs"), (1, "outputs")],
+    )?;
     Ok(sub)
 }
 
@@ -3939,7 +3962,11 @@ mod tests {
         set.extend(&conway_input(0xaa, 0));
         set.extend(&conway_input(0xbb, 1));
 
-        let mut data = vec![0xa1]; // map(1)
+        let mut data = vec![0xa3]; // map(1)
+        data.extend(cbor_uint(1));
+        data.push(0x80); // outputs [] (required key, #1345)
+        data.extend(cbor_uint(2));
+        data.extend(cbor_uint(0)); // fee (required key, #1345)
         data.extend(cbor_uint(0));
         data.extend(&set);
 
@@ -4294,7 +4321,11 @@ mod tests {
         // Minimal tx body map with keys 2 (fee), 21 (treasury), 22 (donation)
         // Build: map(3){ 2: fee, 21: treasury, 22: donation }
         // key 2 = fee (coin), key 21 = current_treasury_value, key 22 = donation
-        let mut data = vec![0xa3]; // map(3)
+        let mut data = vec![0xa5]; // map(3)
+        data.extend(cbor_uint(0));
+        data.push(0x80); // inputs [] (required key, #1345)
+        data.extend(cbor_uint(1));
+        data.push(0x80); // outputs [] (required key, #1345)
         data.extend(cbor_uint(2));
         data.extend(cbor_uint(1000)); // fee
         data.extend(cbor_uint(21));
@@ -5033,7 +5064,11 @@ mod tests {
         //
         // Key 23 is an OMap, which Haskell encodes as a bare ARRAY of values
         // (`encodeStrictSeq encCBOR (toStrictSeq omap)`) — not a map (#936).
-        let mut data = vec![0xa4];
+        let mut data = vec![0xa6];
+        data.extend(cbor_uint(0));
+        data.push(0x80); // inputs [] (required key, #1345)
+        data.extend(cbor_uint(1));
+        data.push(0x80); // outputs [] (required key, #1345)
         data.extend(cbor_uint(2));
         data.extend(cbor_uint(7)); // fee
         data.extend(cbor_uint(23));
@@ -6888,5 +6923,90 @@ mod tests {
             reference_native_script_original_bytes(&out, Era::Dijkstra),
             Some(s)
         );
+    }
+}
+
+/// Required tx-body keys 0/1/2 (#1345). Conway and Dijkstra (top-level body).
+///
+/// Haskell `decodeSparse` (cardano-ledger-binary `Coders.hs` L552-559, `unusedRequiredKeys`
+/// L642-653) fails with "field <name> with key <k>, not decoded." when a key of the
+/// `requiredFields` list is absent; there is no decoder-version gate.
+#[cfg(test)]
+mod required_keys_1345 {
+    use super::*;
+
+    /// A body map holding exactly `keys` (each of 0..=3 with a minimal valid value).
+    fn body(keys: &[u64]) -> Vec<u8> {
+        let mut out = vec![0xa0 + keys.len() as u8];
+        for &k in keys {
+            out.push(k as u8);
+            match k {
+                0 | 1 => out.push(0x80),
+                2 => out.push(0x00),
+                _ => out.push(0x05),
+            }
+        }
+        out
+    }
+
+    fn decode(bytes: &[u8], era: Era) -> Result<TransactionBody, SerializationError> {
+        decode_conway_tx_body(&mut Reader::new(bytes), era)
+    }
+
+    #[test]
+    fn every_required_key_present_is_accepted() {
+        for era in [Era::Conway, Era::Dijkstra] {
+            let keys: &[u64] = &[0, 1, 2];
+            decode(&body(keys), era).expect("all required keys present");
+        }
+    }
+
+    #[test]
+    fn each_missing_required_key_is_refused() {
+        for era in [Era::Conway, Era::Dijkstra] {
+            for (missing, name) in [(0u64, "inputs"), (1, "outputs"), (2, "fee")] {
+                let keys: Vec<u64> = [0u64, 1, 2].into_iter().filter(|k| *k != missing).collect();
+                let err = decode(&body(&keys), era)
+                    .expect_err("a body without a required key must be refused")
+                    .to_string();
+                assert!(
+                    err.contains(&format!("field {name} with key {missing}, not decoded.")),
+                    "unexpected error for missing key {missing}: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn all_missing_keys_are_reported_together() {
+        for era in [Era::Conway, Era::Dijkstra] {
+            let keys: &[u64] = &[];
+            let err = decode(&body(keys), era)
+                .expect_err("empty body")
+                .to_string();
+            assert!(
+                err.contains(
+                    "field inputs with key 0, and field outputs with key 1, and field fee with key 2, not decoded."
+                ),
+                "unexpected error: {err}"
+            );
+        }
+    }
+
+    /// A Dijkstra sub-tx body requires keys 0 and 1 but NOT the fee (`Dijkstra/TxBody.hs`
+    /// L477-480: `SSubTx -> [(0, "inputs"), (1, "outputs")]`).
+    #[test]
+    fn dijkstra_sub_tx_requires_inputs_and_outputs_but_not_fee() {
+        decode_sub_tx_body(&mut Reader::new(&body(&[0, 1]))).expect("sub-tx needs no fee");
+        for (missing, name) in [(0u64, "inputs"), (1, "outputs")] {
+            let keys: Vec<u64> = [0u64, 1].into_iter().filter(|k| *k != missing).collect();
+            let err = decode_sub_tx_body(&mut Reader::new(&body(&keys)))
+                .expect_err("a sub-tx body without a required key must be refused")
+                .to_string();
+            assert!(
+                err.contains(&format!("field {name} with key {missing}, not decoded.")),
+                "unexpected error for missing key {missing}: {err}"
+            );
+        }
     }
 }

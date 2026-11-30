@@ -401,6 +401,8 @@ pub(crate) fn decode_alonzo_tx_body(
     let mut inputs: Vec<TransactionInput> = Vec::new();
     let mut outputs: Vec<TransactionOutput> = Vec::new();
     let mut fee = Lovelace(0);
+    // Keys seen in the body map, for the required-key check below (#1345).
+    let mut seen_keys: u64 = 0;
     let mut ttl: Option<SlotNo> = None;
     let mut certificates: Vec<Certificate> = Vec::new();
     let mut withdrawals: BTreeMap<Vec<u8>, Lovelace> = BTreeMap::new();
@@ -434,6 +436,7 @@ pub(crate) fn decode_alonzo_tx_body(
         i += 1;
 
         let key = r.read_uint()?;
+        crate::decode::helpers::mark_body_key(&mut seen_keys, key);
         match key {
             0 => {
                 inputs = r.read_array(read_tx_input)?;
@@ -502,6 +505,15 @@ pub(crate) fn decode_alonzo_tx_body(
             }
         }
     }
+
+    // Haskell `decodeSparse` required-key check (cardano-ledger-binary `Coders.hs`
+    // L552-559, `unusedRequiredKeys` L642-653): keys 0 (inputs), 1 (outputs) and 2
+    // (fee) must be present, no decoder-version gate. See #1345.
+    crate::decode::helpers::require_body_keys(
+        &format!("{era:?} tx body"),
+        seen_keys,
+        &[(0, "inputs"), (1, "outputs"), (2, "fee")],
+    )?;
 
     Ok(TransactionBody {
         inputs,
@@ -2361,7 +2373,11 @@ mod tests {
     #[test]
     fn alonzo_body_key_15_accepted() {
         // Key 15 (network_id) is the highest valid Alonzo key.
-        let mut tb = vec![0xa2]; // map(2)
+        let mut tb = vec![0xa4]; // map(2)
+        tb.extend(cbor_uint(1));
+        tb.push(0x80); // outputs [] (required key, #1345)
+        tb.extend(cbor_uint(2));
+        tb.extend(cbor_uint(0)); // fee (required key, #1345)
         tb.extend(cbor_uint(0));
         tb.push(0x80); // inputs []
         tb.extend(cbor_uint(15));
@@ -2398,7 +2414,9 @@ mod tests {
         let mut collateral_arr = vec![0x81]; // array(1)
         collateral_arr.append(&mut inp);
 
-        let mut tb = vec![0xa3]; // map(3)
+        let mut tb = vec![0xa4]; // map(3)
+        tb.extend(cbor_uint(1));
+        tb.push(0x80); // outputs [] (required key, #1345)
         tb.extend(cbor_uint(0));
         tb.push(0x80); // inputs []
         tb.extend(cbor_uint(2));
@@ -2421,7 +2439,9 @@ mod tests {
         let mut arr = vec![0x81]; // array(1)
         arr.extend(cbor_bytes(&signer));
 
-        let mut tb = vec![0xa3]; // map(3)
+        let mut tb = vec![0xa4]; // map(3)
+        tb.extend(cbor_uint(1));
+        tb.push(0x80); // outputs [] (required key, #1345)
         tb.extend(cbor_uint(0));
         tb.push(0x80);
         tb.extend(cbor_uint(2));
@@ -3116,6 +3136,74 @@ mod tests {
                 target: dugite_primitives::transaction::MIRTarget::OtherAccountingPot(9999),
             } => {}
             other => panic!("expected MIR OtherAccountingPot(9999), got {other:?}"),
+        }
+    }
+}
+
+/// Required tx-body keys 0/1/2 (#1345). Allegra, Mary and Alonzo share this decoder.
+///
+/// Haskell `decodeSparse` (cardano-ledger-binary `Coders.hs` L552-559, `unusedRequiredKeys`
+/// L642-653) fails with "field <name> with key <k>, not decoded." when a key of the
+/// `requiredFields` list is absent; there is no decoder-version gate.
+#[cfg(test)]
+mod required_keys_1345 {
+    use super::*;
+
+    /// A body map holding exactly `keys` (each of 0..=3 with a minimal valid value).
+    fn body(keys: &[u64]) -> Vec<u8> {
+        let mut out = vec![0xa0 + keys.len() as u8];
+        for &k in keys {
+            out.push(k as u8);
+            match k {
+                0 | 1 => out.push(0x80),
+                2 => out.push(0x00),
+                _ => out.push(0x05),
+            }
+        }
+        out
+    }
+
+    fn decode(bytes: &[u8], era: Era) -> Result<TransactionBody, SerializationError> {
+        decode_alonzo_tx_body(&mut Reader::new(bytes), era)
+    }
+
+    #[test]
+    fn every_required_key_present_is_accepted() {
+        for era in [Era::Allegra, Era::Mary, Era::Alonzo] {
+            let keys: &[u64] = &[0, 1, 2];
+            decode(&body(keys), era).expect("all required keys present");
+        }
+    }
+
+    #[test]
+    fn each_missing_required_key_is_refused() {
+        for era in [Era::Allegra, Era::Mary, Era::Alonzo] {
+            for (missing, name) in [(0u64, "inputs"), (1, "outputs"), (2, "fee")] {
+                let keys: Vec<u64> = [0u64, 1, 2].into_iter().filter(|k| *k != missing).collect();
+                let err = decode(&body(&keys), era)
+                    .expect_err("a body without a required key must be refused")
+                    .to_string();
+                assert!(
+                    err.contains(&format!("field {name} with key {missing}, not decoded.")),
+                    "unexpected error for missing key {missing}: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn all_missing_keys_are_reported_together() {
+        for era in [Era::Allegra, Era::Mary, Era::Alonzo] {
+            let keys: &[u64] = &[];
+            let err = decode(&body(keys), era)
+                .expect_err("empty body")
+                .to_string();
+            assert!(
+                err.contains(
+                    "field inputs with key 0, and field outputs with key 1, and field fee with key 2, not decoded."
+                ),
+                "unexpected error: {err}"
+            );
         }
     }
 }
