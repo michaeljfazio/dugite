@@ -169,6 +169,52 @@ fn apply_stall_detected(
     ledger_slot > chaindb_slot && work_arriving && stalled >= timeout
 }
 
+/// How long the ledger may sit unchanged while it is BEHIND the ChainDB tip
+/// before the node halts (#1332). It equals the longest "no ledger progress"
+/// peer disconnect, `FORECAST_PARK_TIMEOUT_BULK` (300 s, used while the node is
+/// behind the network tip): a peer is dropped after 60 s (at tip) or 300 s
+/// (bulk) without ledger progress, and halting the whole node is the harsher
+/// action, so it waits for the longer of the two.
+///
+/// It is measured in CONSECUTIVE WATCHDOG TICKS, not wall-clock time since the
+/// last ledger advance: `timeout / interval` ticks in a row that each saw the
+/// ChainDB ahead of the ledger and the ledger tip POINT (slot and hash)
+/// unchanged. A wall-clock timer since the last advance arms during any quiet
+/// stretch (an idle node at tip), and the first tick that saw a just-arrived
+/// block ahead of the ledger (it is the ChainDB tip before the apply takes the
+/// ledger lock) would halt a healthy node; so would a tick after a process
+/// freeze or after a Genesis LoE lifts. Counting consecutive ticks needs the
+/// bad state to be observed `timeout / interval` times running.
+const LEDGER_BEHIND_STALL_TIMEOUT: Duration = sync::FORECAST_PARK_TIMEOUT_BULK;
+
+/// Consecutive-tick state of the "ledger behind the ChainDB" watchdog (pure).
+#[derive(Debug, Default)]
+struct LedgerBehindTicks {
+    last_point: Option<Point>,
+    ticks: u32,
+}
+
+impl LedgerBehindTicks {
+    /// Observe one tick. `behind` is "ChainDB tip slot > ledger tip slot and no
+    /// Genesis LoE". Returns the number of consecutive ticks on which the ledger
+    /// was behind AND its tip point equalled the previous tick's. Anything else
+    /// (not behind, an LoE, a changed point, the first observation) resets it.
+    fn observe(&mut self, point: &Point, behind: bool) -> u32 {
+        if behind && self.last_point.as_ref() == Some(point) {
+            self.ticks = self.ticks.saturating_add(1);
+        } else {
+            self.ticks = 0;
+        }
+        self.last_point = Some(point.clone());
+        self.ticks
+    }
+}
+
+/// The number of consecutive stuck ticks that make `timeout` at `interval`.
+fn ledger_behind_ticks_needed(interval: Duration, timeout: Duration) -> u32 {
+    (timeout.as_millis() / interval.as_millis().max(1)).max(1) as u32
+}
+
 // ── N2N broadcast channel capacities ──────────────────────────────────────
 
 /// Block-announcement broadcast channel capacity for N2N and N2C servers.
@@ -4310,6 +4356,13 @@ impl Node {
             });
         }
 
+        // #1332: halt when the ledger is behind the ChainDB tip and not moving.
+        self.spawn_ledger_behind_watchdog(
+            APPLY_STALL_CHECK_INTERVAL,
+            LEDGER_BEHIND_STALL_TIMEOUT,
+            shutdown_rx.clone(),
+        );
+
         // Register topology peers in the peer manager with full metadata
         let detailed_peers = self.topology.detailed_peers();
         if detailed_peers.is_empty() {
@@ -6996,6 +7049,83 @@ impl Node {
         error!("LEDGER HALT: {reason} Shutting down. {remedy}");
         self.ledger_halt
             .send_replace(Some(format!("{reason} {remedy}")));
+    }
+
+    /// Halt the node when the ledger is behind the ChainDB tip and does not move
+    /// for `timeout` of consecutive watchdog ticks (#1332).
+    ///
+    /// Blocks keep arriving into the VolatileDB above a stuck ledger (ChainSync
+    /// intake is bounded by the forecast horizon, but nothing else notices), and
+    /// the per-block apply cost grows with the VolatileDB. Rather than let it
+    /// grow, the node stops with an error that says what is wrong. Counting
+    /// consecutive ticks (see `LEDGER_BEHIND_STALL_TIMEOUT`) means a quiet node,
+    /// a just-arrived block, a lifted Genesis LoE or a frozen process never
+    /// trips it. Not active under a Genesis limit on eagerness, which holds the
+    /// ledger back on purpose.
+    pub(crate) fn spawn_ledger_behind_watchdog(
+        &self,
+        interval: Duration,
+        timeout: Duration,
+        mut shutdown: watch::Receiver<bool>,
+    ) {
+        let chain_db = self.chain_db.clone();
+        let ledger = self.ledger_state.clone();
+        let halt = self.ledger_halt.clone();
+        let gsm = self.gsm_snapshot_rx.clone();
+        let needed = ledger_behind_ticks_needed(interval, timeout);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut state = LedgerBehindTicks::default();
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        let chaindb_slot = chain_db
+                            .read()
+                            .await
+                            .get_tip()
+                            .point
+                            .slot()
+                            .map(|s| s.0)
+                            .unwrap_or(0);
+                        let ledger_point = ledger.read().await.tip.point.clone();
+                        let ledger_slot = ledger_point.slot().map(|s| s.0).unwrap_or(0);
+                        let loe_active = gsm.borrow().loe_slot.is_some();
+                        let behind = chaindb_slot > ledger_slot && !loe_active;
+                        let stuck_ticks = state.observe(&ledger_point, behind);
+                        if stuck_ticks >= needed {
+                            // A restart re-validates the stored chain from the ledger
+                            // snapshot and drops what the ledger rejects, which clears
+                            // a ledger that sits ON the chain. A ledger tip that is not
+                            // on the ChainDB's chain at all is reproduced by the replay,
+                            // so the remedy there is a re-import.
+                            let on_chain = match ledger_point.hash() {
+                                None => true,
+                                Some(h) => chain_db.read().await.is_on_chain(h),
+                            };
+                            let reason = format!(
+                                "The ledger (slot {ledger_slot}) is behind the ChainDB tip \
+                                 (slot {chaindb_slot}) and has not moved for {stuck_ticks} \
+                                 consecutive checks ({}s) while stored blocks wait above it.",
+                                (interval * stuck_ticks).as_secs()
+                            );
+                            let remedy = if on_chain {
+                                "Restart the node: the startup replay re-validates the \
+                                 stored blocks and drops the ones the ledger rejects."
+                            } else {
+                                "The ledger tip is not on the ChainDB's chain, so a restart \
+                                 would reproduce this: re-import via \
+                                 `dugite-node mithril-import`."
+                            };
+                            error!("LEDGER HALT: {reason} Shutting down. {remedy}");
+                            halt.send_replace(Some(format!("{reason} {remedy}")));
+                            break;
+                        }
+                    }
+                    _ = shutdown.changed() => break,
+                }
+            }
+        });
     }
 
     /// The reason the ledger was halted, if it was.
@@ -11887,6 +12017,8 @@ mod body_binding_tests;
 mod era_tag_tests;
 #[cfg(test)]
 mod ledger_anchor_tests;
+#[cfg(test)]
+mod ledger_behind_watchdog_tests;
 #[cfg(test)]
 mod rollback_window_tests;
 #[cfg(test)]

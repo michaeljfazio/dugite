@@ -8123,3 +8123,235 @@ mod forecast_horizon_intake_tests {
         assert!(second < sw3, "reconnect moved the horizon: {second}");
     }
 }
+
+/// Byron ChainSync intake is bounded by Byron's own forecast horizon, `2k`
+/// slots past the ledger tip (`maxFor = s + 1 + 2k`, `2k` at Origin:
+/// ouroboros-consensus 5.4.0.1 `Byron/Ledger/Ledger.hs:320-323`). These run the
+/// real `chainsync_client_task` against the real preprod Byron era (46 blocks:
+/// the epoch-0 EBB and 45 main blocks up to slot 84 242, the same fixture as the
+/// block-number tests), served header by header.
+///
+/// Cross-era (Byron to Shelley): Haskell bounds a Shelley header seen from a
+/// Byron ledger by `tip + 1 + 2k` while the transition is unknown, and by
+/// `bound + 3k/f` once it is known (`HardFork/Combinator/Ledger.hs:563-571`,
+/// `Cardano/CanHardFork.hs:476-477`). Dugite's Shelley gate uses `tip + 1 +
+/// 3k/f`: wider than Haskell's by `3k/f - 2k` while the transition is unknown
+/// (a bounded excess, about 125 000 slots on preprod), no wider once it is known.
+/// Not changed: the excess is bounded, and a narrower gate would need the
+/// transition state.
+#[cfg(test)]
+mod byron_intake_tests {
+    use super::*;
+    use dugite_network::mux::Direction;
+    use dugite_network::protocol::chainsync::{
+        decode_message as cs_decode, encode_message as cs_encode, ChainSyncMessage,
+    };
+    use dugite_network::MuxChannel;
+    use std::sync::atomic::AtomicUsize;
+    use tokio_util::bytes::Bytes;
+
+    const PREPROD_BYRON_EPOCH_SLOTS: u64 = 21_600;
+    const K: u64 = 2160;
+
+    /// `(slot, wire header)` for every block of the preprod Byron era, in order.
+    fn preprod_byron_headers() -> Vec<(u64, Vec<u8>)> {
+        let hex = include_str!("../../tests/fixtures/preprod_byron_era/preprod_byron_era.hex");
+        hex.lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|line| {
+                let line = line.trim();
+                let bytes: Vec<u8> = (0..line.len() / 2)
+                    .map(|i| u8::from_str_radix(&line[2 * i..2 * i + 2], 16).unwrap())
+                    .collect();
+                let block = dugite_serialization::decode_block_with_byron_epoch_length(
+                    &bytes,
+                    PREPROD_BYRON_EPOCH_SLOTS,
+                )
+                .expect("a real preprod Byron block decodes");
+                // `[era tag, [header, body, extra]]`: the header is the first element
+                // of the inner array; era tag 0 is the EBB, 1 a main block.
+                let mut d = minicbor::Decoder::new(&bytes);
+                d.array().unwrap();
+                let tag = d.u64().unwrap();
+                d.array().unwrap();
+                let start = d.position();
+                d.skip().unwrap();
+                let header = &bytes[start..d.position()];
+                let mut out = Vec::new();
+                let mut e = minicbor::Encoder::new(&mut out);
+                e.array(2).unwrap();
+                e.u64(0).unwrap();
+                e.array(2).unwrap();
+                e.array(2).unwrap();
+                e.u64(tag).unwrap();
+                e.u64(header.len() as u64).unwrap();
+                e.tag(minicbor::data::Tag::new(24)).unwrap();
+                e.bytes(header).unwrap();
+                (block.slot().0, out)
+            })
+            .collect()
+    }
+
+    async fn serve(
+        mut egress_rx: mpsc::Receiver<(u16, Direction, Bytes)>,
+        ingress_tx: mpsc::Sender<Bytes>,
+        headers: Vec<Vec<u8>>,
+    ) {
+        let mut next = 0usize;
+        while let Some((_, _, data)) = egress_rx.recv().await {
+            let reply = match cs_decode(&data) {
+                Ok(ChainSyncMessage::MsgFindIntersect(_)) => ChainSyncMessage::MsgIntersectFound {
+                    point: dugite_network::codec::Point::Origin,
+                    tip_slot: 84_242,
+                    tip_hash: [9u8; 32],
+                    tip_block_number: 45,
+                },
+                Ok(ChainSyncMessage::MsgRequestNext) => match headers.get(next) {
+                    Some(h) => {
+                        next += 1;
+                        ChainSyncMessage::MsgRollForward {
+                            header: h.clone(),
+                            tip_slot: 84_242,
+                            tip_hash: [9u8; 32],
+                            tip_block_number: 45,
+                        }
+                    }
+                    None => ChainSyncMessage::MsgAwaitReply,
+                },
+                _ => continue,
+            };
+            if ingress_tx
+                .send(Bytes::from(cs_encode(&reply)))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    }
+
+    /// Run a ChainSync session against the served era. With `apply` the ledger
+    /// keeps up (the tip watch follows the highest accepted slot, as block apply
+    /// moves it); without it the ledger is stuck at Origin. Returns the accepted
+    /// header slots once intake stops growing.
+    async fn session(
+        lc: &mut ConnectionLifecycleManager,
+        addr: SocketAddr,
+        headers: Vec<Vec<u8>>,
+        apply: bool,
+        want: usize,
+    ) -> Vec<u64> {
+        let (egress_tx, egress_rx) = mpsc::channel::<(u16, Direction, Bytes)>(1024);
+        let (ingress_tx, ingress_rx) = mpsc::channel::<Bytes>(1024);
+        let channel = MuxChannel::new(
+            2,
+            Direction::InitiatorDir,
+            egress_tx,
+            ingress_rx,
+            64 * 1024,
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let server = tokio::spawn(serve(egress_rx, ingress_tx, headers));
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(lc.make_chainsync_task(addr)(channel, cancel.clone()));
+        let chains = lc.candidate_chains.clone();
+        let tip_tx = lc.ledger_tip_slot_tx.clone();
+        let deadline = std::time::Instant::now() + Duration::from_secs(90);
+        let mut last = 0usize;
+        let mut still_since = std::time::Instant::now();
+        let mut slots: Vec<u64> = Vec::new();
+        while std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            slots = chains
+                .read()
+                .await
+                .get(&addr)
+                .map(|c| c.pending_headers.iter().map(|h| h.slot).collect())
+                .unwrap_or_default();
+            if apply {
+                if let Some(max) = slots.iter().max() {
+                    tip_tx.send_replace(*max);
+                }
+            }
+            if slots.len() >= want {
+                break;
+            }
+            if slots.len() != last {
+                last = slots.len();
+                still_since = std::time::Instant::now();
+            } else if still_since.elapsed() > Duration::from_secs(2) && last > 0 {
+                break;
+            }
+        }
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+        server.abort();
+        slots
+    }
+
+    fn manager() -> ConnectionLifecycleManager {
+        let mut lc = ConnectionLifecycleManager::new_for_test();
+        lc.byron_epoch_length = PREPROD_BYRON_EPOCH_SLOTS;
+        lc.security_param = K;
+        lc
+    }
+
+    /// With the ledger stuck at Origin only headers below `2k` slots are
+    /// accepted from a Byron peer; the rest of the era stays unfetched.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn byron_intake_stops_at_two_k_while_the_ledger_is_stuck() {
+        let all = preprod_byron_headers();
+        assert_eq!(all.len(), 46, "the whole preprod Byron era");
+        assert!(
+            all.iter().any(|(s, _)| *s >= 2 * K),
+            "the era reaches past 2k slots, or the test proves nothing"
+        );
+        let mut lc = manager();
+        let addr: SocketAddr = "127.0.0.1:39701".parse().unwrap();
+
+        let slots = session(
+            &mut lc,
+            addr,
+            all.iter().map(|(_, h)| h.clone()).collect(),
+            false,
+            all.len(),
+        )
+        .await;
+
+        assert!(
+            !slots.is_empty(),
+            "the EBB and the first blocks are accepted"
+        );
+        assert!(
+            slots.iter().all(|s| *s < 2 * K + 1),
+            "no Byron header at or past 2k + 1 ({}) may be accepted while the ledger \
+             is stuck at Origin: {slots:?}",
+            2 * K + 1
+        );
+    }
+
+    /// A whole-era sync still flows: with the ledger following the accepted
+    /// headers every one of the 46 blocks, EBB included, gets through. (EBBs share
+    /// a slot with the next main block; the bound is on slots, so they pass.)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_whole_byron_era_sync_flows_when_the_ledger_keeps_up() {
+        let all = preprod_byron_headers();
+        let mut lc = manager();
+        let addr: SocketAddr = "127.0.0.1:39702".parse().unwrap();
+
+        let slots = session(
+            &mut lc,
+            addr,
+            all.iter().map(|(_, h)| h.clone()).collect(),
+            true,
+            all.len(),
+        )
+        .await;
+
+        assert_eq!(
+            slots.len(),
+            all.len(),
+            "every header of the era is accepted when the ledger keeps up"
+        );
+    }
+}
