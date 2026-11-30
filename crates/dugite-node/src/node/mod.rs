@@ -508,17 +508,23 @@ pub(crate) fn apply_peer_metrics(
 /// script at the live tip — spurious phase-2 failures).
 fn decode_imported_script_ref(
     kind: dugite_serialization::mempack::txout::ScriptRefKind,
+    era: dugite_primitives::era::Era,
 ) -> anyhow::Result<dugite_primitives::transaction::ScriptRef> {
     use dugite_primitives::transaction::ScriptRef;
     use dugite_serialization::mempack::txout::ScriptRefKind;
     match kind {
         ScriptRefKind::Native(cbor) => {
-            let script = dugite_serialization::decode_native_script_cbor(&cbor).map_err(|e| {
-                anyhow::anyhow!(e).context(
-                    "import: malformed native reference-script (tag-5) CBOR; refusing to import \
-                     a silently-dropped script_ref",
-                )
-            })?;
+            // The snapshot era's own grammar: each era's MemPack unpacks its own `Script`
+            // type (cardano-ledger 95b369053fd3 `Allegra/Scripts.hs:277-280` for Allegra
+            // through Conway, `Dijkstra/Scripts.hs:365-368` for Dijkstra, whose decoder
+            // adds tag 6). Conway rejects a tag-6 script the way Haskell's `Invalid n` does.
+            let script = dugite_serialization::decode_native_script_cbor_for_era(&cbor, era)
+                .map_err(|e| {
+                    anyhow::anyhow!(e).context(format!(
+                        "import: malformed native reference-script (tag-5) CBOR for a {era:?} \
+                         snapshot; refusing to import a silently-dropped script_ref"
+                    ))
+                })?;
             // `cbor` is the script's MemoBytes (`Timelock`'s MemPack instance packs
             // them, cardano-ledger f649f975 `Allegra/Scripts.hs:257-260`). Keep them:
             // the script hashes and is sized over them, never over a re-encode (#1275).
@@ -9859,7 +9865,7 @@ impl Node {
                                              a silently-dropped script_ref"
                                     ))
                                 })?;
-                            Some(decode_imported_script_ref(kind)?)
+                            Some(decode_imported_script_ref(kind, hs.era)?)
                         }
                         None => None,
                     };
@@ -11990,6 +11996,13 @@ mod tests {
     use dugite_primitives::transaction::ScriptRef;
     use dugite_serialization::mempack::txout::ScriptRefKind;
 
+    /// `decode_imported_script_ref` for a Conway snapshot, the era every fixture below uses.
+    fn conway_script_ref(
+        kind: dugite_serialization::mempack::txout::ScriptRefKind,
+    ) -> anyhow::Result<dugite_primitives::transaction::ScriptRef> {
+        super::decode_imported_script_ref(kind, dugite_primitives::era::Era::Conway)
+    }
+
     #[test]
     fn decode_imported_script_ref_maps_plutus_language_tags_to_global_versions() {
         // The MemPack Plutus language tag is era-relative but monotonic across
@@ -11998,7 +12011,7 @@ mod tests {
         // the correct CIP prefix (0x01/0x02/0x03/0x04).
         let body = vec![0xAB, 0xCD, 0xEF];
         assert_eq!(
-            super::decode_imported_script_ref(ScriptRefKind::Plutus {
+            conway_script_ref(ScriptRefKind::Plutus {
                 lang_tag: 0,
                 body: body.clone()
             })
@@ -12006,7 +12019,7 @@ mod tests {
             ScriptRef::PlutusV1(body.clone())
         );
         assert_eq!(
-            super::decode_imported_script_ref(ScriptRefKind::Plutus {
+            conway_script_ref(ScriptRefKind::Plutus {
                 lang_tag: 1,
                 body: body.clone()
             })
@@ -12014,7 +12027,7 @@ mod tests {
             ScriptRef::PlutusV2(body.clone())
         );
         assert_eq!(
-            super::decode_imported_script_ref(ScriptRefKind::Plutus {
+            conway_script_ref(ScriptRefKind::Plutus {
                 lang_tag: 2,
                 body: body.clone()
             })
@@ -12022,7 +12035,7 @@ mod tests {
             ScriptRef::PlutusV3(body.clone())
         );
         assert_eq!(
-            super::decode_imported_script_ref(ScriptRefKind::Plutus {
+            conway_script_ref(ScriptRefKind::Plutus {
                 lang_tag: 3,
                 body: body.clone()
             })
@@ -12032,7 +12045,7 @@ mod tests {
         // NO-SILENT-NONE (#10(B)): unknown language tag → HARD ERROR, never a
         // silently-dropped script_ref.
         assert!(
-            super::decode_imported_script_ref(ScriptRefKind::Plutus { lang_tag: 9, body }).is_err(),
+            conway_script_ref(ScriptRefKind::Plutus { lang_tag: 9, body }).is_err(),
             "unknown Plutus language tag must hard-error, not silently drop"
         );
     }
@@ -12043,9 +12056,57 @@ mod tests {
         // array(2) [0, bytes(28)] — a ScriptPubkey.
         let mut cbor = vec![0x82, 0x00, 0x58, 28];
         cbor.extend_from_slice(&[0x42u8; 28]);
-        let sr = super::decode_imported_script_ref(ScriptRefKind::Native(cbor))
-            .expect("native script must decode");
+        let sr = conway_script_ref(ScriptRefKind::Native(cbor)).expect("native script must decode");
         assert!(matches!(sr, ScriptRef::NativeScript { .. }));
+    }
+
+    /// A snapshot's reference native scripts decode with the grammar of the snapshot's own era.
+    ///
+    /// Each era's MemPack unpacks its own `Script` type: Allegra through Conway share
+    /// `Timelock` (`Allegra/Scripts.hs:277-280`, `decRaw n = Invalid n` above tag 5), and
+    /// Dijkstra unpacks `DijkstraNativeScript` (`Dijkstra/Scripts.hs:365-368`), whose decoder
+    /// accepts `6 -> DijkstraRequireGuard` (`:295-319`), cardano-ledger 95b369053fd3. The blob
+    /// is a real MemPack tag-0 `AlonzoScript` frame (tag, VarLen length, memo bytes) read by
+    /// `parse_script_ref_kind`, as the importer reads it. The memo bytes are a tag-6 script
+    /// with an indefinite outer array, so the bytes also pin that the import keeps them.
+    #[test]
+    fn imported_native_reference_script_uses_the_snapshot_era_grammar() {
+        use dugite_primitives::era::Era;
+        // [6, [0, key_hash]] in indefinite form: 9f 06 82 00 58 1c <28 bytes> ff
+        let mut memo = vec![0x9f, 0x06, 0x82, 0x00, 0x58, 0x1c];
+        memo.extend_from_slice(&[0x42u8; 28]);
+        memo.push(0xff);
+        assert!(memo.len() < 0x80, "a one-byte VarLen length");
+        let mut blob = vec![0u8, memo.len() as u8];
+        blob.extend_from_slice(&memo);
+        let kind = || dugite_serialization::mempack::txout::parse_script_ref_kind(&blob).unwrap();
+
+        let imported = super::decode_imported_script_ref(kind(), Era::Dijkstra)
+            .expect("a Dijkstra snapshot's tag-6 script imports");
+        match imported {
+            ScriptRef::NativeScript {
+                script,
+                raw_cbor: Some(bytes),
+            } => {
+                assert!(matches!(
+                    script,
+                    dugite_primitives::transaction::NativeScript::RequireGuard(_)
+                ));
+                assert_eq!(bytes, memo, "the memo bytes are kept verbatim");
+            }
+            other => panic!("expected a native script with its bytes, got {other:?}"),
+        }
+
+        // The same entry under any earlier era's snapshot is refused: Haskell's `Timelock`
+        // decoder fails with `Invalid 6`, so `unpackM` fails and the snapshot does not load.
+        for era in [Era::Babbage, Era::Conway] {
+            let err = super::decode_imported_script_ref(kind(), era)
+                .expect_err("tag 6 must be refused before Dijkstra");
+            assert!(
+                format!("{err:#}").contains("unknown type 6"),
+                "{era:?}: refused for the tag, got: {err:#}"
+            );
+        }
     }
 
     #[test]
@@ -12058,7 +12119,7 @@ mod tests {
         // `0x9f` is an indefinite-array opener with no body/terminator → invalid.
         let malformed = vec![0x9f, 0x00];
         assert!(
-            super::decode_imported_script_ref(ScriptRefKind::Native(malformed)).is_err(),
+            conway_script_ref(ScriptRefKind::Native(malformed)).is_err(),
             "malformed native reference-script CBOR must hard-error, not silently drop"
         );
     }
@@ -13753,7 +13814,7 @@ mod tests {
         ];
         blob.extend_from_slice(&memo);
         let kind = dugite_serialization::mempack::txout::parse_script_ref_kind(&blob).unwrap();
-        let script_ref = super::decode_imported_script_ref(kind).unwrap();
+        let script_ref = conway_script_ref(kind).unwrap();
 
         // What the importer builds: decoded fields, no output wire bytes.
         let imported = |out: &TransactionOutput, script_ref| TransactionOutput {

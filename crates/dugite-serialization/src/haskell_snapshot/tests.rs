@@ -1345,3 +1345,20 @@ fn bare_decoders_require_the_input_to_be_consumed_exactly() {
     assert!(super::decode_bare_ledger_state(&[0x80]).is_err());
     assert!(super::decode_bare_new_epoch_state(&[0x80]).is_err());
 }
+
+// ── telescope era ────────────────────────────────────────────────────────────
+
+/// The telescope's length fixes the era whose native-script grammar the snapshot's reference
+/// scripts use: Conway (array(7)) has no tag 6, Dijkstra (array(8)) has it.
+#[test]
+fn telescope_length_names_the_snapshot_era() {
+    use super::telescope_era;
+    use dugite_primitives::era::Era;
+    assert_eq!(telescope_era(1).unwrap(), Era::Byron);
+    assert_eq!(telescope_era(6).unwrap(), Era::Babbage);
+    assert_eq!(telescope_era(7).unwrap(), Era::Conway);
+    assert_eq!(telescope_era(8).unwrap(), Era::Dijkstra);
+    // No era past Dijkstra is known, and an empty telescope names none.
+    assert!(telescope_era(9).is_err());
+    assert!(telescope_era(0).is_err());
+}
