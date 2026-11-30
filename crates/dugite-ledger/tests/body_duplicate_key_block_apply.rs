@@ -2,10 +2,10 @@
 //!
 //! cardano-ledger rev 95b369053fd3, Shelley through Conway: each era decodes its body through
 //! `SparseKeyed`, whose `decodeSparse` (cardano-ledger-binary `Decoding/Coders.hs` L552-559)
-//! threads a `seen` set through `applyField` (L563-570): a key already seen fails with
-//! `duplicateKey name tag` (L612-618), `DecoderErrorCustom "Duplicate key:" "<k> while decoding
+//! threads a `seen` set through `applyField` (L565-572): a key already seen fails with
+//! `duplicateKey name tag` (L634-640), `DecoderErrorCustom "Duplicate key:" "<k> while decoding
 //! type <name>"`, BEFORE the field is looked up or its value decoded, with no decoder-version
-//! gate. Dijkstra decodes with `decodeSparseKeyed` (`Decoding/Decoder.hs` L1219-1247), whose
+//! gate. Dijkstra decodes with `decodeSparseKeyed` (`Decoding/Decoder.hs` L1267-1276), whose
 //! `step` fails `"Duplicate field key <k>"` the same way.
 //!
 //! Before the fix dugite's body loops overwrote on a repeat (last value wins) and applied the
@@ -356,4 +356,61 @@ fn shelley_block_repeating_the_ttl_key_is_refused() {
         ..Shape::plain()
     };
     assert_refused(era, &block_bytes(era, shape), 3);
+}
+
+/// Dijkstra (era tag 8) through `decode_block` and `decode_block_minimal`. Decode only: the block
+/// is not applied, because the Dijkstra ledger rules are out of scope here. The refusal is the
+/// `decodeSparseKeyed` one (`Decoding/Decoder.hs` L1267-1276), whose name is the decoded type.
+#[test]
+fn dijkstra_block_repeating_a_key_is_refused_at_decode() {
+    let era = EraCase {
+        name: "Dijkstra",
+        tag: 8,
+        vector: "conway.hex",
+        protocol_major: 12,
+        five_elements: true,
+        needs_ttl: false,
+        tagged_inputs: true,
+    };
+    // Control: the same block without a repeat decodes.
+    for (mode, decoded) in [
+        (
+            "decode_block",
+            decode_block(&block_bytes(&era, Shape::plain())),
+        ),
+        (
+            "decode_block_minimal",
+            decode_block_minimal(&block_bytes(&era, Shape::plain())),
+        ),
+    ] {
+        let block = decoded.unwrap_or_else(|e| panic!("Dijkstra: {mode}: {e}"));
+        assert_eq!(block.transactions.len(), 1, "Dijkstra: {mode}");
+    }
+    for key in [0u8, 1, 2] {
+        for indefinite in [false, true] {
+            let shape = Shape {
+                dup_key: Some(key),
+                indefinite,
+                ..Shape::plain()
+            };
+            let bytes = block_bytes(&era, shape);
+            for (mode, decoded) in [
+                ("decode_block", decode_block(&bytes)),
+                ("decode_block_minimal", decode_block_minimal(&bytes)),
+            ] {
+                let err = decoded
+                    .err()
+                    .unwrap_or_else(|| {
+                        panic!("Dijkstra: {mode}: a body that repeats key {key} must be refused")
+                    })
+                    .to_string();
+                assert!(
+                    err.contains(&format!(
+                        "Annotator (DijkstraTxBodyRaw 'TopTx DijkstraEra): Duplicate field key {key}"
+                    )),
+                    "Dijkstra: {mode}: unexpected error: {err}"
+                );
+            }
+        }
+    }
 }

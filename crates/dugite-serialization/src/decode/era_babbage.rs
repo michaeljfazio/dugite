@@ -2200,8 +2200,8 @@ mod required_keys_1345 {
 /// A repeated tx-body map key is refused (#1364).
 ///
 /// cardano-ledger rev 95b369053fd3: `applyField` (cardano-ledger-binary `Decoding/Coders.hs`
-/// L563-570) fails `duplicateKey name tag` (L612-618) when a key is already in the `seen`
-/// set; Dijkstra's `decodeSparseKeyed` (`Decoding/Decoder.hs` L1219-1247) fails
+/// L565-572) fails `duplicateKey name tag` (L634-640) when a key is already in the `seen`
+/// set; Dijkstra's `decodeSparseKeyed` (`Decoding/Decoder.hs` L1267-1276) fails
 /// "Duplicate field key <k>". No decoder-version gate.
 #[cfg(test)]
 mod duplicate_key_1364 {
@@ -2218,7 +2218,11 @@ mod duplicate_key_1364 {
             vec![0xa0 + entries.len() as u8]
         };
         for (k, v) in entries {
-            out.push(*k);
+            if *k < 24 {
+                out.push(*k);
+            } else {
+                out.extend([0x18, *k]);
+            }
             out.extend_from_slice(v);
         }
         if indefinite {
@@ -2296,6 +2300,37 @@ mod duplicate_key_1364 {
                 .expect_err("repeat")
                 .to_string();
             assert!(err.contains(&expected(0, era)), "unexpected error: {err}");
+        }
+    }
+
+    /// Order: the repeat is reported when it is met, before the required-key check at the end of
+    /// the map. Haskell's `applyField` fails inside the loop; `unusedRequiredKeys` runs after it.
+    #[test]
+    fn repeat_with_a_required_key_missing_reports_the_repeat() {
+        for era in ERAS {
+            // Key 0 twice, keys 1 and 2 absent.
+            let entries: Vec<(u8, Vec<u8>)> = vec![(0, vec![0x80]), (0, vec![0x80])];
+            let err = decode(&encode(&entries, false), era)
+                .expect_err("repeat")
+                .to_string();
+            assert!(err.contains(&expected(0, era)), "unexpected error: {err}");
+            assert!(!err.contains("not decoded"), "unexpected error: {err}");
+        }
+    }
+
+    /// Order: an unknown key met before the repeat is the error reported. Haskell's `applyField`
+    /// (and `step`) only reach the duplicate check when they get to the second occurrence.
+    #[test]
+    fn unknown_key_before_the_repeat_reports_the_unknown_key() {
+        for era in ERAS {
+            let mut entries = required_then(TAIL);
+            entries.push((99, vec![0x00]));
+            entries.push((0, vec![0x80]));
+            let err = decode(&encode(&entries, false), era)
+                .expect_err("unknown key")
+                .to_string();
+            assert!(err.contains("99"), "unexpected error: {err}");
+            assert!(!err.contains("uplicate"), "unexpected error: {err}");
         }
     }
 }

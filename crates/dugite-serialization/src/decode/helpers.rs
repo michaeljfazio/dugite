@@ -140,9 +140,9 @@ pub(crate) fn require_body_keys(
 /// Record that tx-body map key `key` was present (see [`require_body_keys`]) and
 /// refuse the body if the key was already present.
 ///
-/// Haskell `applyField` (cardano-ledger-binary `Decoding/Coders.hs` L563-570,
+/// Haskell `applyField` (cardano-ledger-binary `Decoding/Coders.hs` L565-572,
 /// rev 95b369053fd3) reads the key, and when it is already in the `seen` set fails
-/// with `duplicateKey name tag` (L612-618): `DecoderErrorCustom "Duplicate key:"
+/// with `duplicateKey name tag` (L634-640): `DecoderErrorCustom "Duplicate key:"
 /// "<k> while decoding type <name>"`. The check runs before the field is looked
 /// up and before its value is decoded, and there is no decoder-version gate, so it
 /// holds in every era that decodes its body through `SparseKeyed` (Shelley
@@ -169,11 +169,17 @@ pub(crate) fn mark_body_key(
 /// [`mark_body_key`] for a body Haskell decodes with `decodeSparseKeyed`
 /// (Dijkstra, top-level and sub-tx).
 ///
-/// `Decoding/Decoder.hs` L1219-1247 (rev 95b369053fd3): `step` reads the key,
+/// `Decoding/Decoder.hs` L1267-1276 (rev 95b369053fd3): `step` reads the key,
 /// and `Set.member key seen` fails with `failMsg $ "Duplicate field key " <> show
 /// key`, where `failMsg msg = fail $ show name <> ": " <> msg`. The check runs
-/// before `decoderByKey`, so a repeated unknown key is also reported as a
-/// duplicate. No decoder-version gate.
+/// before `decoderByKey`. No decoder-version gate. A repeated UNKNOWN key cannot
+/// reach that check: its first occurrence already fails as "Unknown field key".
+///
+/// `type_name` is the rendering of `show name` for the `TypeName` (`Cardano.Base.
+/// Typeable`, cardano-base: `show (typeRep t)`), i.e. the `typeRep` of the decoded
+/// type `Annotator (DijkstraTxBodyRaw l DijkstraEra)`, with `l` the promoted
+/// `'TopTx` or `'SubTx`. The tick and the exact spacing are GHC's `Show TypeRep`
+/// output, written here from reading the source, not captured from a running node.
 #[inline]
 pub(crate) fn mark_sparse_keyed_body_key(
     seen: &mut u64,
