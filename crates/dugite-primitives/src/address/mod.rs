@@ -90,6 +90,9 @@ impl ByronAddress {
     /// Used by the Shelley `OutputBootAddrAttrsTooBig` predicate (Haskell
     /// `bootstrapAddressAttrsSize`). Callers must treat `None` as a failure,
     /// not as "small enough".
+    ///
+    /// Known gap, tracked in #1379: this measures the serialized attribute map,
+    /// whereas Haskell counts the HD payload length plus unknown-attribute bytes.
     pub fn attributes_byte_size(&self) -> Option<usize> {
         self.decode().map(|p| p.attributes.len())
     }

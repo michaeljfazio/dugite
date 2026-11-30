@@ -1592,10 +1592,12 @@ mod tests {
         assert_eq!(out.value.coin.0, 1_000_000);
     }
 
-    /// The Byron era's own output decoder goes through the same strict address
-    /// decode as every later era (cardano-ledger-byron `Address` is
-    /// `decodeCrcProtected`): a bad CRC, a wrong envelope and an unstructured
-    /// address are all refused.
+    /// The Byron era's own output decoder goes through `Address::from_bytes`,
+    /// the same strict decode as every later era: a bad CRC, a wrong envelope
+    /// and an unstructured address are all refused. It is not identical to
+    /// Haskell inside a Byron block: Haskell's `enforceSize 2` accepts a
+    /// non-minimal outer array head (`98 02 ..`) there, while `from_bytes`
+    /// requires header `0x82`. That older gap is tracked in #1378.
     #[test]
     fn read_byron_tx_output_rejects_a_malformed_address() {
         let good = hex::decode(REAL_ADDR_HEX).unwrap();
