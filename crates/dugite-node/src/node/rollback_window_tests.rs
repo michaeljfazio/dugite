@@ -1148,10 +1148,41 @@ async fn e1_a_removed_store_under_lsm_snapshots_starts_from_genesis() {
         ls.utxo.utxo_set.store().is_some_and(|s| !s.holds_entries()),
         "the store is new and empty, for the genesis replay to fill"
     );
+    let db = crash.path().join("db");
     assert!(
-        super::start_point::ledger_snapshot_files(&crash.path().join("db")).is_empty(),
+        super::start_point::ledger_snapshot_files(&db).is_empty(),
         "the LSM-form snapshots are set aside"
     );
+    assert!(
+        !db.join(super::start_point::LATEST_SNAPSHOT).exists(),
+        "ledger-snapshot.bin is set aside too, or the next start adopts it again"
+    );
+    drop(ls);
+    drop(node);
+    // A second start over what the first left: the store is still empty, and
+    // there is nothing LSM-form to adopt.
+    let again = tempfile::tempdir().unwrap();
+    copy_tree(crash.path(), again.path());
+    let node = super::era_tag_tests::try_build_node(again.path(), lsm_storage())
+        .expect("a second start also comes up");
+    assert_eq!(
+        node.ledger_state.read().await.tip.point,
+        Point::Origin,
+        "the second start is at genesis too"
+    );
+}
+
+fn copy_tree(src: &std::path::Path, dst: &std::path::Path) {
+    for entry in std::fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let to = dst.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            std::fs::create_dir_all(&to).unwrap();
+            copy_tree(&entry.path(), &to);
+        } else if entry.file_name() != "lock" {
+            std::fs::copy(entry.path(), &to).unwrap();
+        }
+    }
 }
 
 /// The legitimate empty-store start: an in-memory database reopened with the

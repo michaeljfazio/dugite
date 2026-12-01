@@ -1265,6 +1265,106 @@ async fn a_missing_store_falls_back_past_an_lsm_snapshot_to_a_mem_snapshot() {
     assert_restart_converges(&s).await;
 }
 
+/// Starts on the same database, one after another: the first sets the
+/// LSM-form snapshots aside; neither the alias `ledger-snapshot.bin` nor a
+/// store that is still empty (or holds one entry) may bring them back on a
+/// later start. Each start must come up, at genesis.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_store_is_not_brought_back_by_the_latest_alias_on_later_starts() {
+    let c = crash_n_ahead(lsm(), 3, Variant::Paired).await;
+    let db = c.image.path().join("db");
+    let latest = db.join(super::start_point::LATEST_SNAPSHOT);
+    assert!(latest.exists(), "control: the alias is on disk");
+    std::fs::remove_dir_all(db.join("utxo-store")).expect("remove store");
+
+    // Each start runs on a copy of the database the previous one left: the
+    // lock a dropped node held is released in the background, and a second
+    // `Node::new` on the same directory could meet it.
+    let mut current = db.clone();
+    let mut keep = Vec::new();
+    for start in 1..=3 {
+        if start == 3 {
+            // A store holding one entry, as a half-finished rebuild leaves.
+            let mut store = dugite_ledger::utxo_store::UtxoStore::open(current.join("utxo-store"))
+                .expect("open");
+            store.insert(key_input(), out(&key(), 5_000_000));
+            store.flush().expect("flush");
+        }
+        let next = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(next.path().join("db")).expect("mkdir");
+        copy_image(&current, &next.path().join("db"));
+        // The harness keeps genesis files beside `db`.
+        for entry in std::fs::read_dir(c.image.path()).expect("read dir") {
+            let entry = entry.expect("entry");
+            if entry.file_name() != "db" && entry.file_type().expect("type").is_file() {
+                std::fs::copy(entry.path(), next.path().join(entry.file_name())).expect("copy");
+            }
+        }
+        let node = build_node(next.path(), c.storage.clone());
+        assert_eq!(
+            node.ledger_state.read().await.tip.point,
+            Point::Origin,
+            "start {start}: genesis, never an LSM snapshot over a store that disagrees"
+        );
+        drop(node);
+        let ndb = next.path().join("db");
+        assert!(
+            !ndb.join(super::start_point::LATEST_SNAPSHOT).exists()
+                && lsm_form_snapshots(&ndb).is_empty(),
+            "start {start}: nothing LSM-form can be adopted"
+        );
+        current = ndb;
+        keep.push(next);
+    }
+}
+
+fn key_input() -> TransactionInput {
+    TransactionInput {
+        transaction_id: Hash32::from_bytes([0x71; 32]),
+        index: 0,
+    }
+}
+
+/// An existing but empty store directory (`rm -rf utxo-store/*`, a fresh
+/// volume mounted over it, a crash after `create_dir_all`) is a missing store.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_store_directory_under_an_lsm_snapshot_starts_from_genesis() {
+    let c = crash_n_ahead(lsm(), 3, Variant::Paired).await;
+    let store = c.image.path().join("db").join("utxo-store");
+    std::fs::remove_dir_all(&store).expect("remove store");
+    std::fs::create_dir_all(&store).expect("empty dir");
+    let node = build_node(c.image.path(), c.storage.clone());
+    assert_eq!(node.ledger_state.read().await.tip.point, Point::Origin);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_store_directory_falls_back_to_a_mem_snapshot() {
+    let s = switch_image_with(6, 0, StoreAt::Missing, Some(3)).await;
+    std::fs::create_dir_all(s.image.path().join("db").join("utxo-store")).expect("empty dir");
+    let (tip, lsm_left, _) = start_over(s.image.path(), &s.storage).await;
+    assert_eq!(tip, s.snapshot_tip, "the mem snapshot, not genesis");
+    assert!(lsm_left.is_empty());
+}
+
+/// The refusal stays for a store that was opened (it has its schema marker)
+/// but holds nothing, under an LSM snapshot: the UTxO set is unknown and the
+/// node does not replay over it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_opened_but_empty_store_under_an_lsm_snapshot_is_still_refused() {
+    let c = crash_n_ahead(lsm(), 3, Variant::Paired).await;
+    let store = c.image.path().join("db").join("utxo-store");
+    std::fs::remove_dir_all(&store).expect("remove store");
+    drop(dugite_ledger::utxo_store::UtxoStore::open(&store).expect("open"));
+    assert!(
+        !dugite_ledger::utxo_store::UtxoStore::is_new_store_dir(&store).unwrap(),
+        "control: not a new directory"
+    );
+    let err = super::era_tag_tests::try_build_node(c.image.path(), c.storage.clone())
+        .err()
+        .expect("Node::new must refuse");
+    assert!(err.to_string().contains("UTxO store is empty"), "{err}");
+}
+
 /// A crash between moving the store aside and creating the new one, with its
 /// labelled snapshots already deleted: the same as a missing store.
 #[tokio::test(flavor = "multi_thread")]
@@ -1292,7 +1392,7 @@ async fn a_crashed_wipe_under_an_lsm_snapshot_starts_from_genesis() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unusable_store_does_not_end_the_search_before_a_mem_snapshot() {
     let s = switch_image_with(6, 0, StoreAt::Unlabelled, Some(3)).await;
-    super::tests_store_probe::FROM_SLOT.store(0, std::sync::atomic::Ordering::Relaxed);
+    let _probe = super::tests_store_probe::LoweredProbe::to(0);
     let (tip, lsm_left, _) = start_over(s.image.path(), &s.storage).await;
     assert_eq!(tip, s.snapshot_tip, "the older mem snapshot, not genesis");
     assert!(lsm_left.is_empty(), "the LSM-form snapshot is set aside");

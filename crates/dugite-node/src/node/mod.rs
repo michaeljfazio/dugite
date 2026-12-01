@@ -1853,7 +1853,7 @@ impl Node {
         if !store_schema_current {
             wipe_utxo_store_before_replay = true;
         }
-        // No store directory at all (an operator deleted it, or a crash hit
+        // No store directory, or an empty one (an operator deleted it, or a crash hit
         // the wipe between moving the store aside and creating the new one).
         // That is not a store written before labels existed: it holds nothing
         // an LSM-form snapshot could pair with. Those snapshots are
@@ -1861,7 +1861,12 @@ impl Node {
         // own UTxOs, else to genesis, instead of replaying from genesis only
         // when the snapshot is recent enough to fail the size probe, or
         // refusing to start when it is not (#1376).
-        let store_missing = lsm && store_dir.try_exists().is_ok_and(|exists| !exists);
+        // The same test as `UtxoStore::open` uses to decide the directory is
+        // new: absent, empty, or holding only the schema marker's temporary
+        // file (`rm -rf utxo-store/*`, a fresh volume mounted over it, a
+        // crash in `prepare_dir` after `create_dir_all`).
+        let store_missing = lsm
+            && dugite_ledger::utxo_store::UtxoStore::is_new_store_dir(&store_dir).unwrap_or(false);
         if store_missing {
             let (kept, quarantined) =
                 Self::quarantine_snapshots_that_read_the_store(&args.database_path);
@@ -1983,11 +1988,7 @@ impl Node {
         // the search here would replay from genesis with one on disk (#1376).
         let mut store_unusable = false;
         for candidate in &ordered {
-            if unlabelled_store
-                && !dugite_ledger::SnapshotMeta::load(&candidate.path).is_some_and(|m| {
-                    m.backend == dugite_ledger::SnapshotBackend::DugiteMem.as_tag()
-                })
-            {
+            if unlabelled_store && !Self::snapshot_carries_inline_utxos(&candidate.path) {
                 if !store_unusable
                     && !Self::utxo_store_is_usable(
                         &store_dir,
@@ -1999,7 +2000,18 @@ impl Node {
                     // The same reason as for a missing store: left in place,
                     // an LSM snapshot is paired with whatever store the next
                     // rebuild grows.
-                    Self::quarantine_snapshots_that_read_the_store(&args.database_path);
+                    let (kept, quarantined) =
+                        Self::quarantine_snapshots_that_read_the_store(&args.database_path);
+                    warn!(
+                        path = %store_dir.display(),
+                        slot = candidate.slot,
+                        quarantined,
+                        kept,
+                        "The UTxO store failed the size probe for a ledger snapshot that keeps \
+                         its UTxOs in it: the snapshots that read it are quarantined; one that \
+                         carries its own UTxOs is kept and the store is rebuilt from it, else \
+                         the ledger replays from genesis."
+                    );
                 }
                 if store_unusable {
                     continue;
@@ -9994,12 +10006,11 @@ impl Node {
 
     // ─── init_fresh_ledger() ─────────────────────────────────────────────────
 
-    /// Create a fresh ledger state with genesis configuration applied.
     /// The slot above which the probe requires a populated store.
     fn store_size_check_from_slot() -> u64 {
         #[cfg(test)]
         {
-            tests_store_probe::FROM_SLOT.load(std::sync::atomic::Ordering::Relaxed)
+            tests_store_probe::FROM_SLOT.with(|c| c.get())
         }
         #[cfg(not(test))]
         {
@@ -10130,20 +10141,37 @@ impl Node {
 
     /// Quarantine every ledger snapshot in `database_path` that keeps its
     /// UTxOs in the store, and keep those that carry them inline. Returns
-    /// `(kept, quarantined)`.
+    /// `(kept, quarantined)`; only a rename that happened is counted.
     ///
     /// Used when the store cannot serve any snapshot: another layout, or no
     /// store at all. An LSM snapshot left in place would be loaded against
     /// whatever store exists next (one regrown by a genesis replay, say) and
-    /// paired with it without proof.
+    /// paired with it without proof. That includes `ledger-snapshot.bin`, the
+    /// alias of the newest file: it is set aside too, or the next start's
+    /// `adopt_standalone_latest` would name it by its tip and make it a
+    /// candidate again. A sidecar goes with its file.
     fn quarantine_snapshots_that_read_the_store(database_path: &std::path::Path) -> (usize, usize) {
         let (mut kept, mut quarantined) = (0usize, 0usize);
-        for file in start_point::ledger_snapshot_files(database_path) {
-            if Self::snapshot_carries_inline_utxos(&file.path) {
+        let mut paths: Vec<std::path::PathBuf> = start_point::ledger_snapshot_files(database_path)
+            .into_iter()
+            .map(|f| f.path)
+            .collect();
+        let latest = database_path.join(start_point::LATEST_SNAPSHOT);
+        if latest.exists() {
+            paths.push(latest);
+        }
+        for path in paths {
+            if Self::snapshot_carries_inline_utxos(&path) {
                 kept += 1;
-            } else {
-                LedgerState::quarantine_snapshot(&file.path);
+            } else if let Some(target) = LedgerState::quarantine_snapshot(&path) {
                 quarantined += 1;
+                let sidecar = dugite_ledger::SnapshotMeta::sidecar_path(&path);
+                if sidecar.exists() {
+                    let moved = dugite_ledger::SnapshotMeta::sidecar_path(&target);
+                    if let Err(e) = std::fs::rename(&sidecar, &moved) {
+                        warn!(sidecar = %sidecar.display(), "Failed to quarantine the snapshot sidecar: {e}");
+                    }
+                }
             }
         }
         (kept, quarantined)
@@ -10161,7 +10189,11 @@ impl Node {
     /// an LSM snapshot, which is quarantined with the store.
     fn snapshot_carries_inline_utxos(snapshot_path: &std::path::Path) -> bool {
         let Some(meta) = dugite_ledger::SnapshotMeta::load(snapshot_path) else {
-            return false;
+            // No sidecar to read the form from: the content says. An
+            // in-memory snapshot holds its UTxO set inline, an LSM one holds
+            // none. A file that does not load is not provably in-memory.
+            return LedgerState::load_snapshot(snapshot_path)
+                .is_ok_and(|state| !state.utxo.utxo_set.is_empty());
         };
         if meta.backend != dugite_ledger::SnapshotBackend::DugiteMem.as_tag() {
             return false;
@@ -10205,6 +10237,7 @@ impl Node {
         Ok(state)
     }
 
+    /// Create a fresh ledger state with genesis configuration applied.
     #[allow(clippy::too_many_arguments)] // genesis assembly legitimately needs every era's inputs
     pub(crate) fn init_fresh_ledger(
         protocol_params: &ProtocolParameters,
@@ -14335,9 +14368,29 @@ mod tests {
 }
 
 /// Test seam for [`Node::utxo_store_is_usable`]: the real threshold is a slot
-/// no test chain reaches. Each test runs in its own process.
+/// no test chain reaches. Thread-local, so a test that lowers it cannot affect
+/// another test, however the tests are scheduled; `Node::new` runs on the
+/// calling thread.
 #[cfg(test)]
 pub(crate) mod tests_store_probe {
-    pub(crate) static FROM_SLOT: std::sync::atomic::AtomicU64 =
-        std::sync::atomic::AtomicU64::new(10_000_000);
+    thread_local! {
+        pub(crate) static FROM_SLOT: std::cell::Cell<u64> =
+            const { std::cell::Cell::new(10_000_000) };
+    }
+
+    /// Lowers the threshold until dropped.
+    pub(crate) struct LoweredProbe;
+
+    impl LoweredProbe {
+        pub(crate) fn to(slot: u64) -> Self {
+            FROM_SLOT.with(|c| c.set(slot));
+            LoweredProbe
+        }
+    }
+
+    impl Drop for LoweredProbe {
+        fn drop(&mut self) {
+            FROM_SLOT.with(|c| c.set(10_000_000));
+        }
+    }
 }
