@@ -1129,6 +1129,30 @@ pub struct StakeDistributionState {
     pub stake_map: HashMap<Hash32, Lovelace>,
 }
 
+/// The delegation half of a mark snapshot: only credentials that carry stake.
+///
+/// cardano-ledger rev 95b369053fd3 builds the snapshot's `ActiveStake` as a
+/// `VMap Credential StakeWithDelegation` whose `swdStake` is
+/// `NonZero (CompactForm Coin)` (`libs/cardano-ledger-core/.../State/Stake.hs`
+/// L105): stake and delegation live in ONE record, so a credential whose
+/// instant stake plus reward balance is zero has no entry at all
+/// (`resolveActiveInstantStakeCredentials`, same file L220-246: the
+/// account-only arm is `nonZero $ balance`). dugite stores the two halves in
+/// separate maps, so the delegation map must be restricted to the credentials
+/// present in `snapshot_stake`.
+pub(crate) fn delegations_with_stake(
+    delegations: &imbl::HashMap<Hash32, Hash28>,
+    snapshot_stake: &HashMap<Hash32, Lovelace>,
+) -> Arc<HashMap<Hash32, Hash28>> {
+    Arc::new(
+        delegations
+            .iter()
+            .filter(|(cred, _)| snapshot_stake.contains_key(*cred))
+            .map(|(k, v)| (*k, *v))
+            .collect(),
+    )
+}
+
 /// Cardano uses a "mark / set / go" snapshot model:
 /// - "mark" is the snapshot taken at the current epoch boundary
 /// - "set" is the snapshot from the previous epoch (used for leader election)
@@ -3087,13 +3111,7 @@ impl LedgerState {
         );
 
         // Convert imbl::HashMap delegations → Arc<std::HashMap> for StakeSnapshot.
-        let genesis_delegations = Arc::new(
-            self.certs
-                .delegations
-                .iter()
-                .map(|(k, v)| (*k, *v))
-                .collect::<HashMap<_, _>>(),
-        );
+        let genesis_delegations = delegations_with_stake(&self.certs.delegations, &snapshot_stake);
         let snap = StakeSnapshot {
             epoch: self.epoch,
             delegations: genesis_delegations,

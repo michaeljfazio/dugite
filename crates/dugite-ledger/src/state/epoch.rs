@@ -227,7 +227,12 @@ impl LedgerState {
                 .copied()
                 .unwrap_or(Lovelace(0));
             let total_stake = Lovelace(utxo_stake.0 + reward_balance.0);
-            *pool_stake.entry(*pool_id).or_insert(Lovelace(0)) += total_stake;
+            // A credential with zero stake contributes nothing: Haskell's
+            // `calculatePoolStake` folds the NonZero `ActiveStake`, so a pool
+            // whose only delegators hold no stake gets no entry.
+            if total_stake.0 > 0 {
+                *pool_stake.entry(*pool_id).or_insert(Lovelace(0)) += total_stake;
+            }
         }
 
         // Resolve deferred pointer-addressed UTxO stake at SNAP time (Haskell's sisPtrStake).
@@ -337,13 +342,10 @@ impl LedgerState {
         );
 
         // Convert imbl::HashMap delegations → Arc<std::HashMap> for StakeSnapshot.
-        let mark_delegations_epoch = std::sync::Arc::new(
-            self.certs
-                .delegations
-                .iter()
-                .map(|(k, v)| (*k, *v))
-                .collect::<std::collections::HashMap<_, _>>(),
-        );
+        // Only credentials that carry stake belong in the mark snapshot (see
+        // `delegations_with_stake`).
+        let mark_delegations_epoch =
+            crate::state::delegations_with_stake(&self.certs.delegations, &snapshot_stake);
         self.epochs.snapshots.mark = Some(StakeSnapshot {
             epoch: new_epoch,
             delegations: mark_delegations_epoch,
