@@ -1428,7 +1428,7 @@ fn apply_utxo_diff(state: &mut LedgerState, diff: &UtxoDiff) {
                 state.certs.stake_distribution.add_stake(cred_hash, coin);
             }
             StakeRouting::Pointer(ptr) => {
-                *state.epochs.ptr_stake.entry(ptr).or_insert(0) += coin;
+                state.epochs.add_ptr_stake(ptr, coin);
             }
             StakeRouting::None => {}
         }
@@ -1443,9 +1443,7 @@ fn apply_utxo_diff(state: &mut LedgerState, diff: &UtxoDiff) {
                 state.certs.stake_distribution.sub_stake(&cred_hash, coin);
             }
             StakeRouting::Pointer(ptr) => {
-                if let Some(entry) = state.epochs.ptr_stake.get_mut(&ptr) {
-                    *entry = entry.saturating_sub(coin);
-                }
+                state.epochs.sub_ptr_stake(&ptr, coin);
             }
             StakeRouting::None => {}
         }
@@ -2213,6 +2211,75 @@ mod tests {
         assert!(
             state.utxo.utxo_set.lookup(&mk_input(0xA0)).is_none(),
             "the spent UTxO must be removed from the set"
+        );
+    }
+
+    /// The pointer arm of `apply_utxo_diff` (the rollback / anchor-advance
+    /// reconstruction path) keeps `ptr_stake` free of zero entries, as
+    /// `sisPtrStake` does (`Shelley/State/Stake.hs` L139-141).
+    #[test]
+    fn apply_utxo_diff_pointer_stake_never_holds_a_zero_entry() {
+        use dugite_primitives::address::{Address, PointerAddress};
+        use dugite_primitives::credentials::{Credential, Pointer};
+        use dugite_primitives::hash::Hash28;
+        use dugite_primitives::network::NetworkId;
+        use dugite_primitives::transaction::{TransactionInput, TransactionOutput};
+        use dugite_primitives::value::Value;
+
+        let mk_addr = |slot: u64| {
+            Address::Pointer(PointerAddress {
+                network: NetworkId::Testnet,
+                payment: Credential::VerificationKey(Hash28::from_bytes([0x11; 28])),
+                pointer: Pointer {
+                    slot,
+                    tx_index: 0,
+                    cert_index: 0,
+                },
+            })
+        };
+        let mk_output = |slot: u64, lovelace: u64| TransactionOutput {
+            address: mk_addr(slot),
+            value: Value::lovelace(lovelace),
+            datum: dugite_primitives::transaction::OutputDatum::None,
+            script_ref: None,
+            is_legacy: false,
+            raw_cbor: None,
+        };
+        let mk_input = |b: u8| TransactionInput {
+            transaction_id: make_hash(b),
+            index: 0,
+        };
+        let ptr = |slot: u64| Pointer {
+            slot,
+            tx_index: 0,
+            cert_index: 0,
+        };
+
+        let mut state = make_anchor();
+        state.epochs.ptr_stake_excluded = false;
+
+        // Insert a funded output and a zero-coin output.
+        let mut d1 = make_delta(10, 10, 0);
+        d1.utxo_diff
+            .record_insert(mk_input(0xA0), mk_output(1, 5_000_000));
+        d1.utxo_diff.record_insert(mk_input(0xA1), mk_output(2, 0));
+        apply_delta_to_state(&mut state, &d1);
+        assert_eq!(state.epochs.ptr_stake.get(&ptr(1)), Some(&5_000_000));
+        assert_eq!(
+            state.epochs.ptr_stake.get(&ptr(2)),
+            None,
+            "a zero-coin output creates no pointer entry"
+        );
+
+        // Spend the whole funded output.
+        let mut d2 = make_delta(20, 20, 0);
+        d2.utxo_diff
+            .record_delete(mk_input(0xA0), mk_output(1, 5_000_000));
+        apply_delta_to_state(&mut state, &d2);
+        assert!(
+            state.epochs.ptr_stake.is_empty(),
+            "spending a pointer's whole stake deletes the entry, got {:?}",
+            state.epochs.ptr_stake
         );
     }
 

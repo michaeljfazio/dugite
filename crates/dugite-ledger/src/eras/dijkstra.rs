@@ -1331,9 +1331,7 @@ fn apply_sub_transactions(
                     certs.stake_distribution.sub_stake(&cred_hash, coin);
                 }
                 StakeRouting::Pointer(ptr) => {
-                    if let Some(entry) = epochs.ptr_stake.get_mut(&ptr) {
-                        *entry = entry.saturating_sub(coin);
-                    }
+                    epochs.sub_ptr_stake(&ptr, coin);
                 }
                 StakeRouting::None => {}
             }
@@ -1354,7 +1352,7 @@ fn apply_sub_transactions(
                     certs.stake_distribution.add_stake(cred_hash, coin);
                 }
                 StakeRouting::Pointer(ptr) => {
-                    *epochs.ptr_stake.entry(ptr).or_insert(0) += coin;
+                    epochs.add_ptr_stake(ptr, coin);
                 }
                 StakeRouting::None => {}
             }
