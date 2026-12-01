@@ -78,11 +78,17 @@ pub struct Reader<'b> {
     origin: &'b [u8],
     /// The Haskell decoder version this run decodes at (`getDecoderVersion`).
     ///
-    /// Only [`Reader::read_recd_header`] reads it: from version
-    /// [`RECD_FIELD_READING_VERSION`] the `RecD` record types switch to a field-reading
-    /// `decodeRecordNamed`. Every era before Dijkstra decodes below it, so the default
-    /// ([`PRE_DIJKSTRA_DECODER_VERSION`]) is the right one unless a Dijkstra entry point
-    /// says otherwise through [`Reader::with_decoder_version`].
+    /// Three consumers read it:
+    /// - [`Reader::read_recd_header`]: from version [`RECD_FIELD_READING_VERSION`] the `RecD`
+    ///   record types switch to a field-reading `decodeRecordNamed`.
+    /// - [`Reader::read_decode_map`]: a repeated map key is refused from version 9 and keeps
+    ///   the last value below it.
+    /// - `header_fields::read_header_bytes`: an indefinite byte string is accepted only from
+    ///   version 12.
+    ///
+    /// The default ([`PRE_DIJKSTRA_DECODER_VERSION`], 9) is Conway's; pre-Conway data MUST be
+    /// read through [`Reader::for_era`], and Dijkstra through its own entry point
+    /// ([`Reader::with_decoder_version`]).
     decoder_version: u8,
 }
 
@@ -94,7 +100,8 @@ pub const RECD_FIELD_READING_VERSION: u8 = 12;
 pub fn decoder_version_for_era(era: dugite_primitives::era::Era) -> u8 {
     use dugite_primitives::era::Era;
     match era {
-        Era::Byron | Era::Shelley => 2,
+        Era::Byron => 0,
+        Era::Shelley => 2,
         Era::Allegra => 3,
         Era::Mary => 4,
         Era::Alonzo => 5,
@@ -827,8 +834,12 @@ impl<'b> Reader<'b> {
     ///   decoded: <m>" (`decodeListLikeEnforceNoDuplicates`, L1033-1047).
     /// - 2 <= version < 9: `Map.fromList <$> decodeCollection ...`, a repeated key keeps
     ///   the LAST value.
-    /// - version < 2: the canonical-order `decodeMapSkel`. No dugite era decodes at
-    ///   version < 2 (`Byron` and `Shelley` decode at 2), so it is not modelled.
+    /// - version < 2: the canonical-order `decodeMapSkel`. Not modelled: only Byron
+    ///   (`ProtVerLow ByronEra = 0`) decodes below 2, and Byron data never reaches this
+    ///   function (it has its own decoder).
+    ///
+    /// **Pre-Conway data must be read through [`Reader::for_era`].** [`Reader::new`] means
+    /// decoder version 9, so a plain reader refuses a repeat Haskell accepts below version 9.
     ///
     /// The rule is the same for definite and indefinite maps. The repeat is reported
     /// after the whole map is read, like Haskell; the refusal itself is what matters.
@@ -844,7 +855,11 @@ impl<'b> Reader<'b> {
     {
         let pairs = self.read_map(k, v)?;
         let count = pairs.len();
-        let map: std::collections::BTreeMap<K, V> = pairs.into_iter().collect();
+        // Explicit insert loop: the last value for a repeated key wins (`Map.fromList`).
+        let mut map = std::collections::BTreeMap::new();
+        for (key, value) in pairs {
+            map.insert(key, value);
+        }
         if self.decoder_version >= 9 && map.len() != count {
             return Err(SerializationError::CborDecode(format!(
                 "Final number of elements: {} does not match the total count that was \
@@ -1440,7 +1455,8 @@ mod tests {
             PRE_DIJKSTRA_DECODER_VERSION
         );
         for (era, v) in [
-            (Era::Shelley, 2u8),
+            (Era::Byron, 0u8),
+            (Era::Shelley, 2),
             (Era::Allegra, 3),
             (Era::Mary, 4),
             (Era::Alonzo, 5),
