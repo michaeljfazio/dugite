@@ -68,6 +68,11 @@ pub struct UtxoEnvironment {
     pub protocol_params: UtxoProtocolParams,
     /// Current treasury balance (used for donation validation).
     pub treasury: u64,
+    /// The node's network id (Haskell `Globals.networkId`): 0 = testnet, 1 =
+    /// mainnet. Absent means the vector does not exercise a network rule, and the
+    /// network checks are not run for it.
+    #[serde(default)]
+    pub network: Option<u8>,
 }
 
 /// Simplified protocol parameters for UTXO validation.

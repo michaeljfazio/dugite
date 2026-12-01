@@ -11,7 +11,6 @@ use crate::schema::{
     GovEnvironment, GovSignal, GovState, TestCertificate, TestTransaction, UtxoEnvironment,
     UtxoState,
 };
-use dugite_ledger::validate_transaction;
 use dugite_ledger::validation::ValidationError;
 use std::path::Path;
 
@@ -168,7 +167,33 @@ fn run_utxo_test(vector_path: &str, vector: &ConformanceTestVector) -> Conforman
     let tx_size = test_tx.tx_size;
 
     // Run Dugite validation
-    let validation_result = validate_transaction(&tx, &utxo_set, &params, env.slot, tx_size, None);
+    let node_network = env.network.map(|n| {
+        if n == 0 {
+            dugite_primitives::network::NetworkId::Testnet
+        } else {
+            dugite_primitives::network::NetworkId::Mainnet
+        }
+    });
+    let validation_result = dugite_ledger::validation::validate_transaction_with_pools(
+        &tx,
+        &utxo_set,
+        &params,
+        env.slot,
+        tx_size,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        node_network,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
 
     // Filter out witness-related errors: UTXO conformance tests exercise the UTXO
     // ledger rule which does not include witness checking (that is the UTXOW rule).

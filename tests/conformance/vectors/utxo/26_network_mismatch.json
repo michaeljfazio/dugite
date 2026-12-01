@@ -19,7 +19,8 @@
       "gov_action_deposit": 100000000000,
       "min_fee_ref_script_cost_per_byte": 15
     },
-    "treasury": 0
+    "treasury": 0,
+    "network": 1
   },
   "input_state": {
     "utxo": [
