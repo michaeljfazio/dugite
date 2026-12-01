@@ -19240,8 +19240,6 @@ fn test_apply_block_babbage_collateral_return_value_over_max_val_size_is_refused
 fn test_validate_collateral_return_value_over_max_val_size_is_refused_for_both_tags() {
     // UTXO's Phase-1 checks run before UTXOS reads `isValid`, so the cap binds
     // an `is_valid = false` tx exactly as it binds an `is_valid = true` one.
-    // (Block apply only calls this validator for `is_valid = true`; that is a
-    // separate, pre-existing gap and is not asserted here.)
     for is_valid in [true, false] {
         let over = collateral_return_value_size_verdict(10, Era::Conway, 4_001, 4_000, is_valid);
         assert_eq!(
@@ -19256,6 +19254,37 @@ fn test_validate_collateral_return_value_over_max_val_size_is_refused_for_both_t
             "is_valid={is_valid}: exactly maxValSize must not fire; got {at_max:?}"
         );
     }
+}
+
+// Block apply runs Phase-1 for `is_valid = false` txs only once main's
+// a7ebc9e905 is in the tree; this branch's base predates it, so these two are
+// `#[ignore]`d and must be enabled when the stack is rebased onto main. They
+// assert on the rule's own error: the fixture has no redeemers, so an
+// `is_valid = false` block is ALSO refused for the tag mismatch
+// (`PassedUnexpectedly`), which is why a bare `is_err()` would prove nothing.
+
+#[test]
+#[ignore = "needs block apply to run Phase-1 for is_valid=false txs (main a7ebc9e905); enable on rebase"]
+fn test_apply_block_invalid_tx_collateral_return_value_over_max_val_size_is_refused() {
+    let result = apply_collateral_return_value_size_block(10, Era::Conway, 4_001, 4_000, false);
+    assert!(
+        matches!(&result, Err(LedgerError::BlockTxValidationFailed { errors, .. })
+            if errors.contains("Output value too large")
+                && errors.contains("maximum=4000, actual=4001")),
+        "an is_valid=false block with a 4001-byte collateral return must carry the output-size \
+         failure; got {result:?}"
+    );
+}
+
+#[test]
+#[ignore = "needs block apply to run Phase-1 for is_valid=false txs (main a7ebc9e905); enable on rebase"]
+fn test_apply_block_invalid_tx_collateral_return_value_at_max_val_size_has_no_size_failure() {
+    // Still refused for the tag mismatch, so assert the ABSENCE of this rule's error.
+    let result = apply_collateral_return_value_size_block(10, Era::Conway, 4_000, 4_000, false);
+    assert!(
+        !is_output_value_too_large(&result),
+        "exactly maxValSize must not raise the output-size failure; got {result:?}"
+    );
 }
 
 #[test]
