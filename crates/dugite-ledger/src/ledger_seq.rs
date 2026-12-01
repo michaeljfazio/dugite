@@ -682,6 +682,19 @@ pub struct BlockFieldsDelta {
     /// `compute_reward_update`). Plain `u64` scalar — unconditional capture
     /// is free.
     pub pending_avvm_return: u64,
+    /// `epochs.ptr_stake_excluded` after this block (absolute scalar).
+    ///
+    /// The only writer is `ConwayRules::on_era_transition` (Babbage->Conway),
+    /// which also CLEARS `epochs.ptr_stake`; neither change has any other
+    /// delta, and the transition runs inside a block, not at an epoch
+    /// boundary, so `EpochTransitionDelta` cannot carry it. A reconstruction
+    /// from a pre-fork base (anchor or checkpoint) replays `era = Conway` from
+    /// `era` above, so without this it kept counting pointer stake. Applied
+    /// FIRST in `apply_delta_to_state`, before the block's own UTxO diff, as
+    /// the transition precedes the block's UTxO changes live.
+    /// Mirrors Haskell's `ConwayInstantStake`, which has no pointer map at
+    /// all (the Babbage->Conway `translateEra` drops it).
+    pub ptr_stake_excluded: bool,
     /// Per-block absolute update to `consensus.opcert_counters[pool_id]`
     /// (max operational-cert sequence number observed for that pool), if
     /// this block's header carried a non-empty `issuer_vkey`. `None` for
@@ -710,6 +723,7 @@ impl Default for BlockFieldsDelta {
             pending_donations: Lovelace(0),
             era: Era::Byron,
             pending_avvm_return: 0,
+            ptr_stake_excluded: false,
             opcert_counter_update: None,
         }
     }
@@ -1217,6 +1231,20 @@ impl LedgerSeq {
 /// compiler will warn only if the enum is `#[non_exhaustive]` — therefore
 /// reviewers MUST audit this function when adding new delta variants.
 pub fn apply_delta_to_state(state: &mut LedgerState, delta: &LedgerDelta) {
+    // ── 0. Pointer-stake exclusion (Babbage->Conway) ─────────────────────────
+    //
+    // Placed before the UTxO diff so the fork block's own inputs/outputs are
+    // routed with the post-transition flag, as live (`on_era_transition` runs
+    // before the block's UTxO changes). The order is not observable through
+    // `ptr_stake` today, because the clear erases whatever a wrong order would
+    // have added, but it keeps this faithful to the live sequence. Edge-triggered
+    // (false -> true) so it clears `ptr_stake` once, as the transition does,
+    // and never reverts an already-excluded base.
+    if delta.block_fields.ptr_stake_excluded && !state.epochs.ptr_stake_excluded {
+        state.epochs.ptr_stake_excluded = true;
+        state.epochs.ptr_stake.clear();
+    }
+
     // ── 1. UTxO changes ─────────────────────────────────────────────────────
     apply_utxo_diff(state, &delta.utxo_diff);
 
@@ -1855,6 +1883,12 @@ fn _assert_ledger_state_fields_audited(state: LedgerState) {
                 pending_pp_updates: _,
                 future_pp_updates: _,
                 needs_stake_rebuild: _,
+                // Babbage->Conway only: `on_era_transition` clears `ptr_stake`
+                // and sets `ptr_stake_excluded`. Captured as the absolute
+                // `BlockFieldsDelta::ptr_stake_excluded` and restored (with
+                // the clear) at the top of `apply_delta_to_state`. Before the
+                // transition `ptr_stake` is rebuilt by `apply_utxo_diff`, so it
+                // needs no snapshot of its own.
                 ptr_stake: _,
                 ptr_stake_excluded: _,
                 protocol_params: _,
@@ -1968,6 +2002,7 @@ mod tests {
             pending_donations: Lovelace(0),
             era: Era::Conway,
             pending_avvm_return: 0,
+            ptr_stake_excluded: false,
             opcert_counter_update: None,
         };
         delta

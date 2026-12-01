@@ -19214,3 +19214,193 @@ fn a_rollback_mid_pulse_then_replay_reaches_the_same_boundary() {
     );
     assert_eq!(replayed, live);
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Babbage→Conway reconstruction: pointer-stake exclusion
+//
+// `ConwayRules::on_era_transition` sets `epochs.ptr_stake_excluded = true` and
+// clears `epochs.ptr_stake`. Neither had a delta representation, so a
+// `LedgerSeq` reconstruction from a pre-fork base (the anchor or a checkpoint)
+// replayed `era = Conway` but kept the pre-fork pointer stake and left the
+// exclusion flag false: `stake_routing` then credited pointer outputs again.
+// These tests drive the REAL apply path (`apply_block_with_delta`) and
+// reconstruct through the REAL consumers (`state_at_index`,
+// `rollback_via_seq`).
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// A transaction with no inputs and one output to a pointer address.
+fn make_pointer_output_tx(
+    tag: u8,
+    pointer: dugite_primitives::credentials::Pointer,
+    coin: u64,
+) -> Transaction {
+    use dugite_primitives::address::PointerAddress;
+    let mut tx = make_certs_block(1, 1, Hash32::ZERO, vec![])
+        .transactions
+        .remove(0);
+    tx.hash = Hash32::from_bytes([tag; 32]);
+    tx.body.outputs = vec![TransactionOutput {
+        address: Address::Pointer(PointerAddress {
+            network: NetworkId::Mainnet,
+            payment: dugite_primitives::credentials::Credential::VerificationKey(
+                Hash28::from_bytes([tag; 28]),
+            ),
+            pointer,
+        }),
+        value: Value::lovelace(coin),
+        datum: OutputDatum::None,
+        script_ref: None,
+        is_legacy: false,
+        raw_cbor: None,
+    }];
+    tx
+}
+
+/// Forward-apply a Babbage block, the first Conway block (which runs
+/// `on_era_transition` and carries a pointer output of its own), then
+/// `conway_tail` empty Conway blocks. Returns the forward state, the seq and
+/// the block hashes.
+fn babbage_to_conway_seq(
+    checkpoint_interval: usize,
+    conway_tail: usize,
+) -> (LedgerState, crate::ledger_seq::LedgerSeq, Vec<Hash32>) {
+    use dugite_primitives::credentials::Pointer;
+    let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
+    state.era = Era::Babbage;
+    state.epochs.protocol_params.protocol_version_major = 8;
+    // A hard fork lands on the first block of a new epoch (`check_block_era`).
+    state.shelley_transition_epoch = 0;
+    state.epoch_length = 100;
+    state.epochs.ptr_stake.insert(
+        Pointer {
+            slot: 1,
+            tx_index: 0,
+            cert_index: 0,
+        },
+        1_000_000,
+    );
+    let mut seq =
+        crate::ledger_seq::LedgerSeq::new(state.clone_without_utxos(), 100, checkpoint_interval);
+
+    // Block 1: Babbage, creates a pointer output (the live path counts it).
+    let mut b = make_test_block(
+        10,
+        1,
+        Hash32::ZERO,
+        vec![make_pointer_output_tx(
+            0xA1,
+            Pointer {
+                slot: 2,
+                tx_index: 0,
+                cert_index: 0,
+            },
+            2_000_000,
+        )],
+    );
+    b.era = Era::Babbage;
+    // Block 2: first Conway block; its pointer output must NOT be counted.
+    let c = make_test_block(
+        100,
+        2,
+        *b.hash(),
+        vec![make_pointer_output_tx(
+            0xA2,
+            Pointer {
+                slot: 3,
+                tx_index: 0,
+                cert_index: 0,
+            },
+            3_000_000,
+        )],
+    );
+    let mut blocks = vec![b, c];
+    for i in 0..conway_tail {
+        let prev_hash = *blocks.last().unwrap().hash();
+        blocks.push(make_empty_block(110 + i as u64, 3 + i as u64, prev_hash));
+    }
+    let mut hashes = Vec::new();
+    for blk in &blocks {
+        let d = state
+            .apply_block_with_delta(blk, BlockValidationMode::ApplyOnly)
+            .expect("block applies");
+        seq.push(d);
+        hashes.push(*blk.hash());
+    }
+    (state, seq, hashes)
+}
+
+fn assert_ptr_stake_matches_forward(
+    reconstructed: &LedgerState,
+    forward: &LedgerState,
+    what: &str,
+) {
+    assert_eq!(reconstructed.era, forward.era, "{what}: era");
+    assert_eq!(
+        reconstructed.epochs.ptr_stake_excluded, forward.epochs.ptr_stake_excluded,
+        "{what}: ptr_stake_excluded"
+    );
+    assert_eq!(
+        reconstructed.epochs.ptr_stake, forward.epochs.ptr_stake,
+        "{what}: ptr_stake"
+    );
+}
+
+/// Base = anchor (pre-fork): reconstruct post-fork states with `state_at_index`.
+#[test]
+fn reconstruction_across_conway_fork_restores_ptr_stake_exclusion_from_anchor() {
+    let (forward, seq, _hashes) = babbage_to_conway_seq(100, 2);
+    assert_eq!(forward.era, Era::Conway);
+    assert!(
+        forward.epochs.ptr_stake_excluded,
+        "sanity: forward excluded"
+    );
+    assert!(
+        forward.epochs.ptr_stake.is_empty(),
+        "sanity: forward purged"
+    );
+
+    // Pre-fork index 0 keeps its (counted) pointer stake.
+    let pre = seq.state_at_index(0);
+    assert!(!pre.epochs.ptr_stake_excluded);
+    assert_eq!(pre.epochs.ptr_stake.len(), 2);
+
+    // The fork block itself and every block after it.
+    for idx in 1..seq.len() {
+        let r = seq.state_at_index(idx);
+        assert_ptr_stake_matches_forward(&r, &forward, &format!("state_at_index({idx})"));
+    }
+}
+
+/// Base = a checkpoint taken BEFORE the fork block.
+#[test]
+fn reconstruction_across_conway_fork_restores_ptr_stake_exclusion_from_checkpoint() {
+    // Interval 1: a checkpoint after every delta, so the base for index 2+ is
+    // a checkpoint at or after index 0 and replay starts from pre-fork state.
+    let (forward, seq, _hashes) = babbage_to_conway_seq(1, 3);
+    for idx in 1..seq.len() {
+        let r = seq.state_at_index(idx);
+        assert_ptr_stake_matches_forward(
+            &r,
+            &forward,
+            &format!("checkpointed state_at_index({idx})"),
+        );
+    }
+}
+
+/// The user-visible consumer: a fork rollback that lands after the fork block.
+#[test]
+fn rollback_after_conway_fork_keeps_ptr_stake_exclusion() {
+    let (mut forward, mut seq, hashes) = babbage_to_conway_seq(100, 3);
+    // Roll back the last block; the target is the 4th block (index 3).
+    let target = Point::Specific(SlotNo(111), hashes[3]);
+    let n = forward
+        .rollback_via_seq(&mut seq, &target)
+        .expect("target is in the volatile window");
+    assert_eq!(n, 1);
+    assert_eq!(forward.era, Era::Conway);
+    assert!(
+        forward.epochs.ptr_stake_excluded,
+        "rolled-back state must still exclude pointer stake"
+    );
+    assert!(forward.epochs.ptr_stake.is_empty());
+}

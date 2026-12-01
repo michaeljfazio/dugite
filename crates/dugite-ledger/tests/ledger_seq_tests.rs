@@ -57,6 +57,7 @@ fn fee_delta(slot: u64, hash_byte: u8, running_fees: u64, block_no: u64) -> Ledg
         pending_donations: Lovelace(0),
         era: Era::Conway,
         pending_avvm_return: 0,
+        ptr_stake_excluded: false,
         opcert_counter_update: None,
     };
     delta
@@ -1003,6 +1004,7 @@ fn apply_block_with_inserts(
         pending_donations: Lovelace(0),
         era: Era::Conway,
         pending_avvm_return: 0,
+        ptr_stake_excluded: false,
         opcert_counter_update: None,
     };
     // Mirror the tip update apply_delta_to_state would do.

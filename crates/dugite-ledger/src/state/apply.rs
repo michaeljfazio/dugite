@@ -2776,6 +2776,7 @@ impl LedgerState {
             pending_donations: self.utxo.pending_donations,
             era: self.era,
             pending_avvm_return: self.epochs.pending_avvm_return,
+            ptr_stake_excluded: self.epochs.ptr_stake_excluded,
             opcert_counter_update,
         };
 
