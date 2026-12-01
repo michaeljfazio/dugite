@@ -962,3 +962,906 @@ fn unprovided_vote_and_propose_scripts_are_refused_by_apply_block() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// `is_valid = false` transactions are Phase-1 validated (#1184)
+// ---------------------------------------------------------------------------
+//
+// Haskell's LEDGER rule runs UTXOW (so UTXO and UTXOS) for BOTH tags and only
+// the certificate, withdrawal and governance rules for `IsValid True`
+// (cardano-ledger f649f975, `Alonzo/Rules/Ledger.hs` L119-139,
+// `Conway/Rules/Ledger.hs` L360-440). UTXOW's needed key witnesses include the
+// COLLATERAL inputs (`Babbage/TxBody.hs` L223-229 `spendableInputsTxBodyF`).
+//
+// dugite ran the validator only for `is_valid = true`, so an `is_valid = false`
+// transaction whose collateral input belonged to someone else and carried no
+// witness consumed that UTxO, and with a `collateral_return` it paid the value to
+// the block producer.
+
+/// The victim's key hash: nothing in any transaction below signs for it.
+const VICTIM_KEY: [u8; 28] = [0xAA; 28];
+
+const ROWS: [Row; 2] = [CONWAY10_V3, BABBAGE_V2];
+const PROVISIONS: [Provision; 3] = [
+    Provision::Witness,
+    Provision::RefInput,
+    Provision::SpentInput,
+];
+
+fn victim_out(coin: u64) -> TransactionOutput {
+    let mut o = other_out(coin, None);
+    o.address = Address::Enterprise(EnterpriseAddress {
+        network: NetworkId::Mainnet,
+        payment: Credential::VerificationKey(Hash28::from_bytes(VICTIM_KEY)),
+    });
+    o
+}
+
+/// The honest `is_valid = false` transaction: a script-locked spend whose script
+/// fails, with the producer's OWN (witnessed) collateral.
+fn honest_invalid(row: Row, provision: Provision) -> Built {
+    let mut b = build(row, Purpose::Spend, provision, true, true);
+    b.tx.is_valid = false;
+    b
+}
+
+/// The attack: the same transaction, but its collateral is the victim's UTxO (no
+/// witness anywhere) and the `collateral_return` pays the remainder to the
+/// attacker. Returns the victim input and the attacker's output.
+fn steal_collateral(b: &mut Built) -> (TransactionInput, TransactionInput) {
+    let victim = txin(0x30);
+    b.utxos.push((victim.clone(), victim_out(10_000_000)));
+    b.tx.body.collateral = vec![victim.clone()];
+    // 10 ADA of collateral less 7 ADA returned = 3 ADA = 150% of the 2 ADA fee.
+    b.tx.body.collateral_return = Some(other_out(7_000_000, None));
+    let attacker_out = TransactionInput {
+        transaction_id: b.tx.hash,
+        index: b.tx.body.outputs.len() as u32,
+    };
+    (victim, attacker_out)
+}
+
+/// A key-only transaction: no script, no redeemer, no `script_data_hash`.
+fn plain_invalid(row: Row) -> Built {
+    let mut b = build(row, Purpose::Spend, Provision::Witness, true, false);
+    // Replace the script spend by a spend of the key-locked funding input.
+    let fund = txin(0x10);
+    b.tx.body.inputs = vec![fund.clone()];
+    b.tx.body.outputs = vec![other_out(FUND_VALUE - FEE, None)];
+    b.tx.body.script_data_hash = None;
+    b.tx.body.collateral = vec![];
+    b.tx.witness_set.redeemers = vec![];
+    b.tx.witness_set.plutus_v2_scripts = vec![];
+    b.tx.witness_set.plutus_v3_scripts = vec![];
+    b.spent = fund;
+    b.tx.is_valid = false;
+    b
+}
+
+fn hex_of(bytes: [u8; 28]) -> String {
+    Hash28::from_bytes(bytes).to_hex()
+}
+
+fn assert_theft_refused(
+    label: &str,
+    b: &Built,
+    row: Row,
+    victim: &TransactionInput,
+    attacker_out: &TransactionInput,
+) {
+    let mut ledger = ledger_for(b, row);
+    let err = ledger
+        .apply_block(
+            &block_of(b.tx.clone(), row.era, row.pv),
+            BlockValidationMode::ValidateAll,
+        )
+        .expect_err(&format!(
+            "{label}: apply_block(ValidateAll) must refuse the block"
+        ));
+    let err = format!("{err:?}");
+    assert!(
+        err.contains("Missing VKey witness for input credential")
+            && err.contains(&hex_of(VICTIM_KEY)),
+        "{label}: the refusal names the victim's missing witness: {err}"
+    );
+    assert!(
+        ledger.utxo.utxo_set.contains(victim),
+        "{label}: the victim's UTxO must survive the refused block"
+    );
+    assert!(
+        !ledger.utxo.utxo_set.contains(attacker_out),
+        "{label}: the attacker's collateral-return output must not exist"
+    );
+    assert!(
+        ledger.utxo.utxo_set.contains(&b.spent),
+        "{label}: nothing else is consumed either"
+    );
+}
+
+/// (a) An unwitnessed collateral input owned by someone else, with a
+/// `collateral_return` to the attacker, in an `is_valid = false` transaction that
+/// carries redeemers: the block is refused and the victim's UTxO survives.
+#[test]
+fn invalid_tx_with_unwitnessed_foreign_collateral_is_refused_by_apply_block() {
+    for row in ROWS {
+        for provision in PROVISIONS {
+            let mut b = honest_invalid(row, provision);
+            let (victim, attacker_out) = steal_collateral(&mut b);
+            assert_theft_refused(
+                &format!("{row:?} {provision:?}"),
+                &b,
+                row,
+                &victim,
+                &attacker_out,
+            );
+        }
+    }
+}
+
+/// (b) The same theft with no redeemers at all (a key-only transaction).
+#[test]
+fn invalid_tx_with_no_redeemers_and_foreign_collateral_is_refused_by_apply_block() {
+    for row in ROWS {
+        let mut b = plain_invalid(row);
+        let (victim, attacker_out) = steal_collateral(&mut b);
+        assert!(b.tx.witness_set.redeemers.is_empty());
+        assert_theft_refused(
+            &format!("{row:?} no redeemers"),
+            &b,
+            row,
+            &victim,
+            &attacker_out,
+        );
+    }
+}
+
+/// (d) The honest `is_valid = false` transaction still applies and consumes
+/// exactly its collateral: the witnessed collateral input is spent, the script
+/// input the transaction named is not, and the collateral return exists.
+#[test]
+fn properly_witnessed_invalid_tx_still_applies_and_consumes_collateral() {
+    for row in ROWS {
+        for provision in PROVISIONS {
+            let mut b = honest_invalid(row, provision);
+            let collateral = b.tx.body.collateral[0].clone();
+            // A return output as well: the witnessed producer gets 7 ADA back.
+            b.tx.body.collateral_return = Some(vkey_out(Value::lovelace(7_000_000), None));
+            let ret = TransactionInput {
+                transaction_id: b.tx.hash,
+                index: b.tx.body.outputs.len() as u32,
+            };
+            let mut ledger = ledger_for(&b, row);
+            ledger
+                .apply_block(
+                    &block_of(b.tx.clone(), row.era, row.pv),
+                    BlockValidationMode::ValidateAll,
+                )
+                .unwrap_or_else(|e| {
+                    panic!("{row:?} {provision:?}: an honest invalid tx applies: {e}")
+                });
+            assert!(
+                !ledger.utxo.utxo_set.contains(&collateral),
+                "{row:?} {provision:?}: the collateral is consumed"
+            );
+            assert!(
+                ledger.utxo.utxo_set.contains(&b.spent),
+                "{row:?} {provision:?}: the regular input is not"
+            );
+            assert!(
+                ledger.utxo.utxo_set.contains(&ret),
+                "{row:?} {provision:?}: the collateral return exists"
+            );
+            assert!(
+                !ledger.utxo.utxo_set.contains(&TransactionInput {
+                    transaction_id: b.tx.hash,
+                    index: 0,
+                }),
+                "{row:?} {provision:?}: the regular outputs do not"
+            );
+        }
+    }
+}
+
+/// Apply `b` as a one-transaction block under `ValidateAll`.
+fn apply_one(b: &Built, row: Row) -> (LedgerState, Result<(), String>) {
+    let mut ledger = ledger_for(b, row);
+    let r = ledger
+        .apply_block(
+            &block_of(b.tx.clone(), row.era, row.pv),
+            BlockValidationMode::ValidateAll,
+        )
+        .map_err(|e| format!("{e:?}"));
+    (ledger, r)
+}
+
+/// An honest invalid transaction (witnessed collateral, failing script) whose
+/// first regular output is re-balanced by `delta` lovelace relative to the
+/// fee-only balance: positive adds to the output (more consumed than the fee
+/// accounts for, e.g. a refund), negative takes from it (a deposit).
+fn invalid_with_certs(
+    row: Row,
+    certs: Vec<Certificate>,
+    produced_extra: i64,
+    params_edit: impl FnOnce(&mut ProtocolParameters),
+) -> Built {
+    let mut b = honest_invalid(row, Provision::Witness);
+    params_edit(&mut b.params);
+    b.tx.body.certificates = certs;
+    let coin = SCRIPT_VALUE as i64 - FEE as i64 + produced_extra;
+    b.tx.body.outputs[0].value.coin = Lovelace(coin as u64);
+    b
+}
+
+fn witnessed_cred() -> Credential {
+    Credential::VerificationKey(key_hash())
+}
+
+/// UTXO's `validateValueNotConservedUTxO` runs for BOTH tags, and it reads the
+/// deposits and refunds from the protocol parameters and the stored state, not
+/// from the amounts the certificates declare (cardano-ledger f649f975
+/// `Shelley/TxCert.hs` L618-660, `Conway/TxCert.hs` L833-856). The certificate
+/// rules that compare a declared amount with the real one do not run for an
+/// `is_valid = false` transaction. So a block that balances with the PARAMETER
+/// applies, and one that balances with the declared amount is refused.
+fn assert_balances_with_parameter_not_declared(
+    label: &str,
+    row: Row,
+    certs: impl Fn() -> Vec<Certificate>,
+    by_parameter: i64,
+    by_declared: i64,
+    params_edit: impl Fn(&mut ProtocolParameters) + Copy,
+) {
+    let good = invalid_with_certs(row, certs(), by_parameter, params_edit);
+    let (ledger, r) = apply_one(&good, row);
+    r.unwrap_or_else(|e| panic!("{label} {row:?}: balanced with the parameter applies: {e}"));
+    assert!(
+        !ledger.utxo.utxo_set.contains(&good.tx.body.collateral[0]),
+        "{label} {row:?}: and consumes the collateral"
+    );
+
+    let bad = invalid_with_certs(row, certs(), by_declared, params_edit);
+    let (ledger, r) = apply_one(&bad, row);
+    let e = r.expect_err(&format!(
+        "{label} {row:?}: balanced with the declared amount is refused"
+    ));
+    assert!(
+        e.contains("Value not conserved"),
+        "{label} {row:?}: refused for ValueNotConserved: {e}"
+    );
+    assert!(
+        ledger.utxo.utxo_set.contains(&bad.tx.body.collateral[0]),
+        "{label} {row:?}: a refused block consumes nothing"
+    );
+}
+
+/// A wrong-deposit stake registration: Haskell counts `ppKeyDeposit`.
+#[test]
+fn invalid_tx_value_conservation_counts_the_key_deposit_parameter() {
+    let row = CONWAY10_V3;
+    let key_deposit = params(row).key_deposit.0 as i64;
+    assert_balances_with_parameter_not_declared(
+        "wrong-deposit registration",
+        row,
+        || {
+            vec![Certificate::ConwayStakeRegistration {
+                credential: witnessed_cred(),
+                deposit: Lovelace(key_deposit as u64 + 1),
+            }]
+        },
+        -key_deposit,
+        -(key_deposit + 1),
+        |_| {},
+    );
+}
+
+/// Conway deregistration of a credential nobody registered: Haskell refunds
+/// nothing (no stored deposit), whatever refund the certificate declares.
+#[test]
+fn invalid_tx_value_conservation_refunds_nothing_for_an_unregistered_conway_dereg() {
+    let row = CONWAY10_V3;
+    let declared = 2_000_000i64;
+    assert_balances_with_parameter_not_declared(
+        "conway dereg of an unregistered credential",
+        row,
+        || {
+            vec![Certificate::ConwayStakeDeregistration {
+                credential: witnessed_cred(),
+                refund: Lovelace(declared as u64),
+            }]
+        },
+        0,
+        declared,
+        |_| {},
+    );
+}
+
+/// Babbage legacy deregistration of a credential nobody registered: Haskell
+/// refunds nothing, not `ppKeyDeposit`.
+#[test]
+fn invalid_tx_value_conservation_refunds_nothing_for_an_unregistered_legacy_dereg() {
+    let row = BABBAGE_V2;
+    let key_deposit = params(row).key_deposit.0 as i64;
+    assert_balances_with_parameter_not_declared(
+        "legacy dereg of an unregistered credential",
+        row,
+        || vec![Certificate::StakeDeregistration(witnessed_cred())],
+        0,
+        key_deposit,
+        |_| {},
+    );
+}
+
+/// `RegDRep` declaring a deposit of 1: Haskell counts `ppDRepDeposit`.
+#[test]
+fn invalid_tx_value_conservation_counts_the_drep_deposit_parameter() {
+    let row = CONWAY10_V3;
+    let drep_deposit = 3_000_000i64;
+    assert_balances_with_parameter_not_declared(
+        "RegDRep deposit 1",
+        row,
+        || {
+            vec![Certificate::RegDRep {
+                credential: witnessed_cred(),
+                deposit: Lovelace(1),
+                anchor: None,
+            }]
+        },
+        -drep_deposit,
+        -1,
+        |p| p.drep_deposit = Lovelace(drep_deposit as u64),
+    );
+}
+
+/// Certificates of an `is_valid = false` transaction are not checked, nor applied.
+/// Conway: a wrong-deposit stake registration (CERTS). Both eras: a delegation to
+/// a pool nobody registered (DELEG). The same transaction tagged `is_valid = true`
+/// is refused for both, so the skip is the tag's doing.
+#[test]
+fn invalid_tx_with_bad_certificates_still_applies() {
+    for row in ROWS {
+        let key_deposit = params(row).key_deposit.0;
+        let mut certs = vec![Certificate::StakeDelegation {
+            credential: witnessed_cred(),
+            pool_hash: Hash28::from_bytes([0x77; 28]),
+        }];
+        let mut extra = 0i64;
+        if row.era == Era::Conway {
+            certs.push(Certificate::ConwayStakeRegistration {
+                credential: witnessed_cred(),
+                deposit: Lovelace(key_deposit + 1),
+            });
+            // Balanced with the PARAMETER: see the value-conservation tests.
+            extra = -(key_deposit as i64);
+        }
+        let b = invalid_with_certs(row, certs, extra, |_| {});
+
+        // The valid twin: refused, and the reasons are the certificate rules.
+        let mut twin = Built {
+            utxos: b.utxos.clone(),
+            tx: b.tx.clone(),
+            params: b.params.clone(),
+            spent: b.spent.clone(),
+        };
+        twin.tx.is_valid = true;
+        let ledger = ledger_for(&twin, row);
+        let errors = validate_transaction_with_context(
+            &twin.tx,
+            &twin.utxo_set(),
+            &twin.params,
+            100,
+            600,
+            Some(&SlotConfig::preview()),
+            ledger.mempool_validation_context(),
+        )
+        .expect_err("a valid-tagged tx with bad certificates is refused");
+        assert!(
+            errors
+                .iter()
+                .any(|e| matches!(e, ValidationError::DelegateePoolNotRegistered { .. })),
+            "{row:?}: control fires the DELEG predicate: {errors:?}"
+        );
+        if row.era == Era::Conway {
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| matches!(e, ValidationError::StakeRegistrationDepositMismatch { .. })),
+                "{row:?}: control fires the CERTS deposit predicate: {errors:?}"
+            );
+        }
+
+        let (ledger, r) = apply_one(&b, row);
+        r.unwrap_or_else(|e| panic!("{row:?}: an invalid tx's certificates are skipped: {e}"));
+        assert!(
+            ledger.certs.stake_key_deposits.is_empty() && ledger.certs.reward_accounts.is_empty(),
+            "{row:?}: and not applied"
+        );
+    }
+}
+
+/// No failure of a rule Haskell runs only for `IsValid True` may reach an
+/// `is_valid = false` transaction, whatever certificates, withdrawals, votes and
+/// proposals it carries. The same transaction tagged valid raises them, which
+/// proves the transaction exercises the rules.
+#[test]
+fn invalid_tx_raises_no_certificate_or_governance_failure() {
+    for row in ROWS {
+        let mut b = honest_invalid(row, Provision::Witness);
+        let cred = |n: u8| Credential::VerificationKey(Hash28::from_bytes([n; 28]));
+        b.tx.body.certificates = vec![
+            Certificate::StakeDeregistration(cred(1)),
+            Certificate::StakeDelegation {
+                credential: cred(2),
+                pool_hash: Hash28::from_bytes([0x78; 28]),
+            },
+            Certificate::PoolRetirement {
+                pool_hash: Hash28::from_bytes([0x79; 28]),
+                epoch: 0,
+            },
+        ];
+        // A withdrawal from an account that does not exist.
+        let mut ra = vec![0xE1u8];
+        ra.extend_from_slice(&[3u8; 28]);
+        b.tx.body.withdrawals.insert(ra, Lovelace(5));
+        if row.era == Era::Conway {
+            b.tx.body.certificates.extend([
+                Certificate::RegDRep {
+                    credential: cred(4),
+                    deposit: Lovelace(1),
+                    anchor: None,
+                },
+                Certificate::UnregDRep {
+                    credential: cred(5),
+                    refund: Lovelace(1),
+                },
+                Certificate::CommitteeHotAuth {
+                    cold_credential: cred(6),
+                    hot_credential: cred(7),
+                },
+            ]);
+            b.tx.body.treasury_value = Some(Lovelace(123));
+            b.tx.body
+                .proposal_procedures
+                .push(guardrail_proposal(Hash28::from_bytes([9; 28])));
+            let mut votes = BTreeMap::new();
+            votes.insert(
+                GovActionId {
+                    transaction_id: Hash32::from_bytes([0x21; 32]),
+                    action_index: 0,
+                },
+                VotingProcedure {
+                    vote: Vote::Yes,
+                    anchor: None,
+                },
+            );
+            b.tx.body
+                .voting_procedures
+                .insert(Voter::DRep(cred(8)), votes);
+        }
+        let ledger = ledger_for(&b, row);
+        let run_with = |valid: bool| {
+            let mut tx = b.tx.clone();
+            tx.is_valid = valid;
+            validate_transaction_with_context(
+                &tx,
+                &b.utxo_set(),
+                &b.params,
+                100,
+                600,
+                Some(&SlotConfig::preview()),
+                ledger.mempool_validation_context(),
+            )
+            .expect_err("the transaction has other (UTXOW) failures")
+        };
+        let valid_errors = run_with(true);
+        let valid_only = valid_errors
+            .iter()
+            .filter(|e| e.runs_only_for_valid_tx())
+            .count();
+        let expected_min = if row.era == Era::Conway { 8 } else { 3 };
+        assert!(
+            valid_only >= expected_min,
+            "{row:?}: the control raises the certificate/governance failures ({valid_only}): \
+             {valid_errors:?}"
+        );
+        let invalid_errors = run_with(false);
+        assert!(
+            !invalid_errors.iter().any(|e| e.runs_only_for_valid_tx()),
+            "{row:?}: an invalid tx raises none of them: {invalid_errors:?}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// An `is_valid = false` transaction with nothing to evaluate
+// ---------------------------------------------------------------------------
+//
+// UTXOS fails an `is_valid = false` transaction with `ValidationTagMismatch
+// (IsValid False) PassedUnexpectedly` whenever every script it runs passes, and
+// no scripts passes vacuously: `evalPlutusScripts [] = mempty = Passes []`
+// (cardano-ledger f649f975 `Alonzo/Plutus/Evaluate.hs` L191-192,
+// `Cardano/Ledger/Plutus/Evaluate.hs` L180-181; Alonzo `Rules/Utxos.hs` L180-182
+// and L235-238; Babbage `Rules/Utxos.hs` L201-215, reused by Conway L224).
+// `feesOK` skips the collateral checks when there are no redeemers
+// (`Babbage/Rules/Utxo.hs` L194-196), so before this was enforced such a
+// transaction could return any amount through `collateral_return`.
+
+const ALONZO_V2: Row = Row {
+    era: Era::Alonzo,
+    pv: 6,
+    lang: 2,
+};
+
+const NOTHING_ROWS: [Row; 3] = [CONWAY10_V3, BABBAGE_V2, ALONZO_V2];
+
+/// A key-only `is_valid = false` transaction. In Babbage and Conway it may also
+/// return `1e15` lovelace of collateral it never put up.
+fn mint_by_collateral_return(row: Row, own_collateral: bool) -> (Built, Option<TransactionInput>) {
+    let mut b = plain_invalid(row);
+    if own_collateral {
+        b.tx.body.collateral = vec![txin(0x11)];
+    }
+    let mut ret = None;
+    if row.era >= Era::Babbage {
+        b.tx.body.collateral_return = Some(other_out(1_000_000_000_000_000, None));
+        ret = Some(TransactionInput {
+            transaction_id: b.tx.hash,
+            index: b.tx.body.outputs.len() as u32,
+        });
+    }
+    (b, ret)
+}
+
+/// Apply: refused, nothing consumed, nothing minted.
+#[test]
+fn invalid_tx_with_nothing_to_evaluate_is_refused_by_apply_block() {
+    for row in NOTHING_ROWS {
+        for own_collateral in [false, true] {
+            let (b, ret) = mint_by_collateral_return(row, own_collateral);
+            let (ledger, r) = apply_one(&b, row);
+            let label = format!("{row:?} own_collateral={own_collateral}");
+            let e = r.expect_err(&format!("{label}: the block is refused"));
+            assert!(
+                e.contains("PassedUnexpectedly"),
+                "{label}: refused as ValidationTagMismatch PassedUnexpectedly: {e}"
+            );
+            assert!(ledger.utxo.utxo_set.contains(&b.spent), "{label}");
+            assert!(
+                ledger.utxo.utxo_set.contains(&txin(0x11)),
+                "{label}: the collateral survives"
+            );
+            if let Some(ret) = ret {
+                assert!(
+                    !ledger.utxo.utxo_set.contains(&ret),
+                    "{label}: the 1e15 collateral return was not minted"
+                );
+            }
+        }
+    }
+}
+
+/// Control: the same transaction tagged `is_valid = true` applies, so the refusal
+/// above is the tag's doing and not another defect of the fixture.
+#[test]
+fn the_valid_tagged_twin_of_a_nothing_to_evaluate_tx_applies() {
+    for row in NOTHING_ROWS {
+        let mut b = plain_invalid(row);
+        b.tx.is_valid = true;
+        let (_, r) = apply_one(&b, row);
+        r.unwrap_or_else(|e| panic!("{row:?}: the valid twin applies: {e}"));
+    }
+}
+
+/// Mempool admission (also what the forge and a peer's TxSubmission2 go through):
+/// refused with the dedicated failure, which the wire maps to
+/// `ValidationTagMismatch`.
+#[test]
+fn invalid_tx_with_nothing_to_evaluate_is_refused_by_mempool_admission() {
+    for row in NOTHING_ROWS {
+        let (b, _) = mint_by_collateral_return(row, false);
+        let ledger = ledger_for(&b, row);
+        let errors = validate_transaction_with_context(
+            &b.tx,
+            &b.utxo_set(),
+            &b.params,
+            100,
+            600,
+            Some(&SlotConfig::preview()),
+            ledger.mempool_validation_context(),
+        )
+        .expect_err(&format!("{row:?}: the mempool refuses"));
+        assert!(
+            errors
+                .iter()
+                .any(|e| matches!(e, ValidationError::InvalidTxHasNothingToEvaluate)),
+            "{row:?}: {errors:?}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A collection error is fatal whatever the tag
+// ---------------------------------------------------------------------------
+
+/// Babbage PlutusV2 with no V2 cost model: Haskell's `CollectErrors [NoCostModel]`
+/// is raised by UTXOS for either tag (`Babbage/Rules/Utxos.hs` L206 for an invalid
+/// transaction), so the invalid one is refused just like its valid twin.
+#[test]
+fn a_missing_cost_model_is_fatal_for_an_invalid_tx_too() {
+    for is_valid in [true, false] {
+        let row = BABBAGE_V2;
+        let mut b = honest_invalid(row, Provision::Witness);
+        b.tx.is_valid = is_valid;
+        b.params.cost_models.plutus_v2 = None;
+        b.tx.body.script_data_hash = Some(dugite_serialization::compute_script_data_hash(
+            &b.tx.witness_set.redeemers,
+            &[],
+            &b.params.cost_models,
+            false,
+            true,
+            false,
+            None,
+            None,
+            false,
+        ));
+        let (ledger, r) = apply_one(&b, row);
+        let e = r.expect_err(&format!("is_valid={is_valid}: refused"));
+        assert!(
+            e.contains("Phase2CollectErrors") && e.contains("NoCostModel"),
+            "is_valid={is_valid}: refused for the collection error: {e}"
+        );
+        assert!(
+            ledger.utxo.utxo_set.contains(&txin(0x11)),
+            "is_valid={is_valid}: nothing consumed"
+        );
+    }
+}
+
+/// A credential registered earlier in the same transaction is stored with
+/// `ppKeyDeposit`, so a Conway deregistration of it must declare exactly that
+/// refund (`Conway/Rules/Deleg.hs` L240-259); value conservation refunds that
+/// amount, so the declared one has to be checked against it.
+#[test]
+fn conway_dereg_of_a_credential_registered_in_the_same_tx_must_declare_the_key_deposit() {
+    let row = CONWAY10_V3;
+    let kd = params(row).key_deposit.0;
+    let mut b = invalid_with_certs(
+        row,
+        vec![
+            Certificate::ConwayStakeRegistration {
+                credential: witnessed_cred(),
+                deposit: Lovelace(kd),
+            },
+            Certificate::ConwayStakeDeregistration {
+                credential: witnessed_cred(),
+                refund: Lovelace(kd + 1),
+            },
+        ],
+        0,
+        |_| {},
+    );
+    b.tx.is_valid = true;
+    let ledger = ledger_for(&b, row);
+    let errors = validate_transaction_with_context(
+        &b.tx,
+        &b.utxo_set(),
+        &b.params,
+        100,
+        600,
+        Some(&SlotConfig::preview()),
+        ledger.mempool_validation_context(),
+    )
+    .expect_err("refused");
+    assert!(
+        errors
+            .iter()
+            .any(|e| matches!(e, ValidationError::StakeDeregistrationRefundMismatch { .. })),
+        "{errors:?}"
+    );
+    // The honest declaration is not flagged by that predicate.
+    if let Certificate::ConwayStakeDeregistration { refund, .. } = &mut b.tx.body.certificates[1] {
+        *refund = Lovelace(kd);
+    }
+    let errors = validate_transaction_with_context(
+        &b.tx,
+        &b.utxo_set(),
+        &b.params,
+        100,
+        600,
+        Some(&SlotConfig::preview()),
+        ledger.mempool_validation_context(),
+    )
+    .expect_err("refused for the other reasons (script fails)");
+    assert!(
+        !errors
+            .iter()
+            .any(|e| matches!(e, ValidationError::StakeDeregistrationRefundMismatch { .. })),
+        "{errors:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Valid transactions: deposits and refunds in UTXO's value conservation
+// ---------------------------------------------------------------------------
+
+/// A valid-tagged key-only transaction carrying `certs`, whose output is
+/// adjusted by `extra` lovelace relative to the fee-only balance.
+fn valid_key_tx(row: Row, certs: Vec<Certificate>, extra: i64) -> Built {
+    let mut b = plain_invalid(row);
+    b.tx.is_valid = true;
+    b.tx.body.certificates = certs;
+    b.tx.body.outputs[0].value.coin = Lovelace((FUND_VALUE as i64 - FEE as i64 + extra) as u64);
+    b
+}
+
+fn apply_prepared(
+    b: &Built,
+    row: Row,
+    prep: impl FnOnce(&mut LedgerState),
+) -> (LedgerState, Result<(), String>) {
+    let mut ledger = ledger_for(b, row);
+    prep(&mut ledger);
+    let r = ledger
+        .apply_block(
+            &block_of(b.tx.clone(), row.era, row.pv),
+            BlockValidationMode::ValidateAll,
+        )
+        .map_err(|e| format!("{e:?}"));
+    (ledger, r)
+}
+
+/// A credential in `sgsStake` is registered at genesis with `ppKeyDeposit`
+/// (`Shelley/Transition.hs` L568-581), and deregistering it refunds that stored
+/// amount, so a valid deregistration balanced with `+ key_deposit` applies.
+#[test]
+fn deregistering_a_genesis_staked_credential_refunds_the_key_deposit() {
+    for (row, cert) in [
+        (
+            CONWAY10_V3,
+            Certificate::ConwayStakeDeregistration {
+                credential: witnessed_cred(),
+                refund: Lovelace(params(CONWAY10_V3).key_deposit.0),
+            },
+        ),
+        (
+            BABBAGE_V2,
+            Certificate::StakeDeregistration(witnessed_cred()),
+        ),
+    ] {
+        let kd = params(row).key_deposit.0;
+        let seed = |l: &mut LedgerState| {
+            l.seed_genesis_delegation(
+                witnessed_cred().to_typed_hash32(),
+                Hash28::from_bytes([0x55; 28]),
+            )
+        };
+        let good = valid_key_tx(row, vec![cert.clone()], kd as i64);
+        let (ledger, r) = apply_prepared(&good, row, seed);
+        r.unwrap_or_else(|e| {
+            panic!("{row:?}: a genesis-staked dereg balanced with +key_deposit applies: {e}")
+        });
+        assert!(
+            !ledger
+                .certs
+                .reward_accounts
+                .contains_key(&witnessed_cred().to_typed_hash32()),
+            "{row:?}: the account is gone"
+        );
+        let bad = valid_key_tx(row, vec![cert], 0);
+        let (_, r) = apply_prepared(&bad, row, seed);
+        assert!(
+            r.expect_err("no refund claimed")
+                .contains("Value not conserved"),
+            "{row:?}"
+        );
+    }
+}
+
+/// Registering and deregistering a credential in one valid transaction nets to
+/// zero: the deregistration refunds `ppKeyDeposit` (registered earlier in the
+/// transaction).
+#[test]
+fn a_valid_tx_registering_and_deregistering_a_credential_applies() {
+    for (row, certs) in [
+        (
+            CONWAY10_V3,
+            vec![
+                Certificate::ConwayStakeRegistration {
+                    credential: witnessed_cred(),
+                    deposit: Lovelace(params(CONWAY10_V3).key_deposit.0),
+                },
+                Certificate::ConwayStakeDeregistration {
+                    credential: witnessed_cred(),
+                    refund: Lovelace(params(CONWAY10_V3).key_deposit.0),
+                },
+            ],
+        ),
+        (
+            BABBAGE_V2,
+            vec![
+                Certificate::StakeRegistration(witnessed_cred()),
+                Certificate::StakeDeregistration(witnessed_cred()),
+            ],
+        ),
+    ] {
+        let b = valid_key_tx(row, certs, 0);
+        let (_, r) = apply_prepared(&b, row, |_| {});
+        r.unwrap_or_else(|e| panic!("{row:?}: reg + dereg in one tx applies: {e}"));
+    }
+}
+
+/// A credential registered under an older `keyDeposit` refunds what is STORED for
+/// it, not the current parameter.
+#[test]
+fn a_dereg_refunds_the_stored_deposit_not_the_current_parameter() {
+    for (row, mk) in [
+        (
+            CONWAY10_V3,
+            (|stored: u64| Certificate::ConwayStakeDeregistration {
+                credential: witnessed_cred(),
+                refund: Lovelace(stored),
+            }) as fn(u64) -> Certificate,
+        ),
+        (BABBAGE_V2, |_| {
+            Certificate::StakeDeregistration(witnessed_cred())
+        }),
+    ] {
+        let kd = params(row).key_deposit.0;
+        let stored = kd - 500_000;
+        let prep = |l: &mut LedgerState| {
+            let k = witnessed_cred().to_typed_hash32();
+            l.certs.reward_accounts.insert(k, Lovelace(0));
+            l.certs.stake_key_deposits.insert(k, stored);
+        };
+        let good = valid_key_tx(row, vec![mk(stored)], stored as i64);
+        let (_, r) = apply_prepared(&good, row, prep);
+        r.unwrap_or_else(|e| panic!("{row:?}: balanced with the stored deposit applies: {e}"));
+        let bad = valid_key_tx(row, vec![mk(stored)], kd as i64);
+        let (_, r) = apply_prepared(&bad, row, prep);
+        assert!(
+            r.expect_err("balanced with the parameter is refused")
+                .contains("Value not conserved"),
+            "{row:?}"
+        );
+    }
+}
+
+/// A second deregistration of a credential this transaction already deregistered
+/// has no account to compare a refund with, so the refund-mismatch predicate does
+/// not fire for it (only "not registered" does).
+#[test]
+fn a_second_dereg_of_a_stored_credential_raises_no_refund_mismatch() {
+    let row = CONWAY10_V3;
+    let kd = params(row).key_deposit.0;
+    let dereg = |refund: u64| Certificate::ConwayStakeDeregistration {
+        credential: witnessed_cred(),
+        refund: Lovelace(refund),
+    };
+    let b = valid_key_tx(row, vec![dereg(kd), dereg(kd + 1)], 2 * kd as i64);
+    let mut ledger = ledger_for(&b, row);
+    let k = witnessed_cred().to_typed_hash32();
+    ledger.certs.reward_accounts.insert(k, Lovelace(0));
+    ledger.certs.stake_key_deposits.insert(k, kd);
+    let errors = validate_transaction_with_context(
+        &b.tx,
+        &b.utxo_set(),
+        &b.params,
+        100,
+        600,
+        Some(&SlotConfig::preview()),
+        ledger.mempool_validation_context(),
+    )
+    .expect_err("the second dereg is of an unregistered credential");
+    assert!(
+        errors.iter().any(|e| matches!(
+            e,
+            ValidationError::StakeKeyNotRegisteredForDeregistration { .. }
+        )),
+        "{errors:?}"
+    );
+    assert!(
+        !errors
+            .iter()
+            .any(|e| matches!(e, ValidationError::StakeDeregistrationRefundMismatch { .. })),
+        "{errors:?}"
+    );
+}

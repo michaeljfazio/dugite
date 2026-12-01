@@ -1122,6 +1122,14 @@ pub(super) fn run_phase1_rules(
 ) {
     let body = &tx.body;
 
+    // The certificate and governance rules (DELEGS/CERTS/POOL/GOV) run only for
+    // an `is_valid = true` transaction; UTXOW, UTXO and UTXOS run for both tags.
+    // Each predicate below that belongs to the first group is gated on this. See
+    // the note in `validate_transaction_with_pools` for the Haskell source, and
+    // `ValidationError::runs_only_for_valid_tx` for the classification of every
+    // failure.
+    let cert_gov_rules_run = tx.is_valid;
+
     // Did every input resolve to a UTxO?
     //
     // #1030 item 1: the precondition for the checks that need input VALUES
@@ -1281,7 +1289,7 @@ pub(super) fn run_phase1_rules(
     // past or current epoch). Skipped when `current_epoch` is not
     // provided (mempool admission without epoch context).
     // ------------------------------------------------------------------
-    if let Some(epoch) = current_epoch {
+    if let Some(epoch) = current_epoch.filter(|_| cert_gov_rules_run) {
         for cert in &body.certificates {
             if let Certificate::PoolRetirement {
                 epoch: retirement_epoch,
@@ -1322,7 +1330,7 @@ pub(super) fn run_phase1_rules(
     //
     // Reference: `Conway.Rules.Deleg.conwayDelegTransition` (issue #785).
     // ------------------------------------------------------------------
-    if params.protocol_version_major >= 9 {
+    if params.protocol_version_major >= 9 && cert_gov_rules_run {
         for cert in &body.certificates {
             let deposit = match cert {
                 Certificate::ConwayStakeRegistration { deposit, .. } => Some(deposit),
@@ -1363,11 +1371,49 @@ pub(super) fn run_phase1_rules(
     // certificate tag is used.  Pre-Conway `StakeDeregistration` (tag 1)
     // implicitly refunds `key_deposit` without carrying an explicit amount.
     // ------------------------------------------------------------------
-    if params.protocol_version_major >= 9 {
+    if params.protocol_version_major >= 9 && cert_gov_rules_run {
+        // A credential registered EARLIER IN THIS TRANSACTION was stored with
+        // `ppKeyDeposit` (`registerConwayAccount stakeCred ppKeyDepositCompact`,
+        // `Conway/Rules/Deleg.hs` L238-239), so that is the refund its
+        // deregistration must declare. Value conservation refunds that amount.
+        //
+        // A credential deregistered earlier in the transaction is no longer
+        // registered, so a second deregistration has no account to compare with
+        // (`mAccountState` is `Nothing`, L241-245) and only
+        // `StakeKeyNotRegisteredDELEG` fires for it.
+        let mut registered_in_tx: std::collections::HashSet<Hash32> =
+            std::collections::HashSet::new();
+        let mut deregistered_in_tx: std::collections::HashSet<Hash32> =
+            std::collections::HashSet::new();
         for cert in &body.certificates {
+            match cert {
+                Certificate::StakeRegistration(c)
+                | Certificate::ConwayStakeRegistration { credential: c, .. }
+                | Certificate::RegStakeDeleg { credential: c, .. }
+                | Certificate::RegStakeVoteDeleg { credential: c, .. }
+                | Certificate::VoteRegDeleg { credential: c, .. } => {
+                    let key = c.to_typed_hash32();
+                    deregistered_in_tx.remove(&key);
+                    registered_in_tx.insert(key);
+                }
+                Certificate::StakeDeregistration(c) => {
+                    let key = c.to_typed_hash32();
+                    registered_in_tx.remove(&key);
+                    deregistered_in_tx.insert(key);
+                }
+                _ => {}
+            }
             if let Certificate::ConwayStakeDeregistration { credential, refund } = cert {
                 let key = credential.to_typed_hash32();
-                if let Some(expected) = stake_key_deposits.and_then(|m| m.get(&key).copied()) {
+                let stored = if registered_in_tx.remove(&key) {
+                    Some(params.key_deposit.0)
+                } else if deregistered_in_tx.contains(&key) {
+                    None
+                } else {
+                    stake_key_deposits.and_then(|m| m.get(&key).copied())
+                };
+                deregistered_in_tx.insert(key);
+                if let Some(expected) = stored {
                     if refund.0 != expected {
                         errors.push(ValidationError::StakeDeregistrationRefundMismatch {
                             declared: refund.0,
@@ -1390,7 +1436,7 @@ pub(super) fn run_phase1_rules(
     // Reference: Haskell `StakePoolCostTooLowPOOL` in
     // `cardano-ledger-shelley:Cardano.Ledger.Shelley.Rules.Pool`.
     // ------------------------------------------------------------------
-    for cert in &body.certificates {
+    for cert in body.certificates.iter().filter(|_| cert_gov_rules_run) {
         if let Certificate::PoolRegistration(pool_params) = cert {
             if pool_params.cost.0 < params.min_pool_cost.0 {
                 errors.push(ValidationError::StakePoolCostTooLow {
@@ -1403,14 +1449,12 @@ pub(super) fn run_phase1_rules(
 
     // ------------------------------------------------------------------
     // Rule 1h1a: Pool margin must be a valid rational in [0, 1]
-    //            (Haskell `PoolMarginsInvalidPOOL`)
     //
-    // Haskell's POOL rule rejects registrations with:
-    //   * denominator == 0 (division by zero; panics in reward calculation)
-    //   * numerator > denominator (margin > 100%)
-    //
-    // Reference: Haskell `PoolMarginsInvalidPOOL` in
-    // `cardano-ledger-shelley:Cardano.Ledger.Shelley.Rules.Pool`.
+    // Not a POOL predicate: `Shelley/Rules/Pool.hs` (cardano-ledger
+    // f649f975) has no margin failure. The margin is a `UnitInterval`, and its
+    // decoder rejects a denominator of 0 or a ratio above 1, so a transaction
+    // carrying one never decodes. It is therefore a property of the decoded
+    // transaction, checked for either `is_valid` tag.
     // ------------------------------------------------------------------
     for cert in &body.certificates {
         if let Certificate::PoolRegistration(pool_params) = cert {
@@ -1442,7 +1486,7 @@ pub(super) fn run_phase1_rules(
     // Reference: Haskell `PoolMedataHashTooBig` in
     // `eras/shelley/impl/src/Cardano/Ledger/Shelley/Rules/Pool.hs`.
     // ------------------------------------------------------------------
-    for cert in &body.certificates {
+    for cert in body.certificates.iter().filter(|_| cert_gov_rules_run) {
         if let Certificate::PoolRegistration(pool_params) = cert {
             if let Some(meta) = &pool_params.pool_metadata {
                 let bytes = meta.hash.as_bytes();
@@ -1494,7 +1538,7 @@ pub(super) fn run_phase1_rules(
     // Reference: Haskell `WrongNetworkInTxBody` in
     // `cardano-ledger-alonzo:Cardano.Ledger.Alonzo.Rules.Utxo`.
     // ------------------------------------------------------------------
-    if let Some(tx_network_id) = body.network_id {
+    if let Some(tx_network_id) = body.network_id.filter(|_| cert_gov_rules_run) {
         let expected_network = if tx_network_id == 0 {
             dugite_primitives::network::NetworkId::Testnet
         } else {
@@ -1573,7 +1617,7 @@ pub(super) fn run_phase1_rules(
     // Reference: Haskell `ProposalDepositIncorrect` in
     // `cardano-ledger-conway:Cardano.Ledger.Conway.Rules.Gov`.
     // ------------------------------------------------------------------
-    if params.protocol_version_major >= 9 {
+    if params.protocol_version_major >= 9 && cert_gov_rules_run {
         for proposal in &body.proposal_procedures {
             if proposal.deposit != params.gov_action_deposit {
                 errors.push(ValidationError::ProposalDepositIncorrect {
@@ -1900,7 +1944,7 @@ pub(super) fn run_phase1_rules(
     // match the node's network. Bit 0 of the reward account header
     // encodes the network: 0 = testnet, 1 = mainnet.
     // ------------------------------------------------------------------
-    if let Some(expected_net) = node_network {
+    if let Some(expected_net) = node_network.filter(|_| cert_gov_rules_run) {
         if params.protocol_version_major >= 5 {
             for cert in &body.certificates {
                 if let Certificate::PoolRegistration(pool_params) = cert {

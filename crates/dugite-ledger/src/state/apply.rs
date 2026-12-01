@@ -1693,7 +1693,18 @@ impl LedgerState {
 
                 let has_redeemers = !tx.witness_set.redeemers.is_empty();
 
-                if tx.is_valid {
+                // Phase-1 runs for EVERY transaction, whatever its `is_valid`
+                // tag. Haskell's LEDGER rule runs UTXOW (and so UTXO and
+                // UTXOS) for both tags and only the certificate, withdrawal
+                // and governance rules for `IsValid True`
+                // (`Conway/Rules/Ledger.hs` L360-440, `Alonzo/Rules/Ledger.hs`
+                // L119-139, cardano-ledger f649f975). An `is_valid = false`
+                // transaction therefore still needs its witnesses (collateral
+                // inputs included), fee, collateral and balance checked: it
+                // consumes the collateral, and with a `collateral_return` it
+                // moves it. `validate_transaction_with_context` skips the
+                // certificate/governance predicates for it.
+                {
                     // The Conway treasury-value check (Haskell
                     // `validateTreasuryValue`, `ConwayTreasuryValueMismatch`,
                     // against the treasury at block entry) is the validator's
@@ -1816,6 +1827,14 @@ impl LedgerState {
                     } else {
                         None
                     };
+                    // An `is_valid = false` transaction's Phase-2 outcome is
+                    // decided by the branch below, exactly as before Phase-1
+                    // covered it: keep the validator from evaluating scripts a
+                    // second time (and from ruling on the tag) for it. In a
+                    // `parallel-verification` build the block-level guard
+                    // already does this; the extra guard nests and restores.
+                    let _invalid_tx_skips_phase2 =
+                        (!tx.is_valid).then(crate::validation::Phase2SkipGuard::new);
                     // ctx is consumed (and all per-tx Arc clones dropped) here:
                     // `phase2_slot_config` carries the #733 apply horizon —
                     // inert in parallel builds (phase-2 deferred), live for
@@ -1832,7 +1851,19 @@ impl LedgerState {
                     if let Some(start) = validate_start {
                         t_validate += start.elapsed();
                     }
-                    if let Err(errors) = result {
+                    if let Err(mut errors) = result {
+                        if !tx.is_valid {
+                            // Phase-2 handling of an invalid transaction is
+                            // the branch below; only its Phase-1 verdict
+                            // belongs here. A collection error is the
+                            // exception: Haskell raises `CollectErrors`
+                            // whatever the tag, so it stays and is handled
+                            // exactly as for a valid transaction.
+                            errors.retain(|e| {
+                                !is_phase2_outcome_error(e)
+                                    || matches!(e, ValidationError::Phase2CollectError(_))
+                            });
+                        }
                         reject_or_tolerate_confirmed_tx_errors(block, tx, errors)?;
                     }
                     // ValidationContext consumed by validate_transaction_with_context.
@@ -1849,7 +1880,7 @@ impl LedgerState {
                     // reflects the apply-point state for this transaction. The actual
                     // `eval_phase_two_raw` call runs in the parallel pass after the loop.
                     #[cfg(feature = "parallel-verification")]
-                    if has_redeemers {
+                    if tx.is_valid && has_redeemers {
                         let max_ex = (
                             self.epochs.protocol_params.max_tx_ex_units.steps,
                             self.epochs.protocol_params.max_tx_ex_units.mem,
@@ -1864,7 +1895,9 @@ impl LedgerState {
                             self.epochs.protocol_params.protocol_version_major as u32,
                         ));
                     }
-                } else if has_redeemers {
+                }
+
+                if !tx.is_valid && has_redeemers {
                     // Producer claims tx is invalid with scripts present.
                     // Verify scripts actually fail; if they pass, producer is stealing collateral.
                     //
@@ -4777,51 +4810,6 @@ mod tests {
         assert!(
             ledger_fingerprint(&state) == before,
             "a refused restore changes nothing"
-        );
-    }
-
-    /// Haskell's Alonzo+ LEDGER runs DELEGS/CERTS and GOV only for an
-    /// `IsValid True` transaction, so a certificate an `is_valid = false`
-    /// transaction carries is never checked. A wrong-deposit registration in
-    /// such a tx must not reject the block.
-    #[test]
-    fn test_validate_all_applies_is_valid_false_tx_with_bad_deposit_cert() {
-        let sk = spender_key();
-        let mut state = conway_state();
-        let key_deposit = state.epochs.protocol_params.key_deposit.0;
-        let collateral = TransactionInput {
-            transaction_id: Hash32::from_bytes([0x65u8; 32]),
-            index: 0,
-        };
-        seed_utxo(
-            &mut state,
-            collateral.clone(),
-            output_to_key(&sk, 5_000_000),
-        );
-        let mut tx = make_simple_tx(0x66, vec![collateral.clone()], vec![], 200_000);
-        tx.body.collateral = vec![collateral.clone()];
-        let stake_cred = Credential::VerificationKey(sk.verification_key().hash());
-        tx.body.certificates = vec![Certificate::ConwayStakeRegistration {
-            credential: stake_cred.clone(),
-            deposit: Lovelace(key_deposit + 1),
-        }];
-        tx.is_valid = false;
-        sign_tx(&mut tx, &sk);
-        let block = make_test_block(Era::Conway, 1_000, 1, 9, 0, vec![tx]);
-
-        state
-            .apply_block(&block, BlockValidationMode::ValidateAll)
-            .expect("an is_valid=false tx's certificates are not validated");
-        assert!(
-            !state.utxo.utxo_set.contains(&collateral),
-            "collateral is consumed"
-        );
-        assert!(
-            !state
-                .certs
-                .stake_key_deposits
-                .contains_key(&credential_to_hash(&stake_cred)),
-            "an is_valid=false tx's certificates are not applied"
         );
     }
 
