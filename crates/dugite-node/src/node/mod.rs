@@ -1309,6 +1309,11 @@ struct PendingPhase2 {
     items: Vec<dugite_ledger::plutus::Phase2WorkItem>,
     peer: SocketAddr,
     body_bound: bool,
+    /// The ledger tip the block was applied on: its parent, recorded at
+    /// deferral time. A refusal cuts back to it, and it needs no lookup: the
+    /// block connected to the ledger tip to be applied at all, and the chain it
+    /// was on may no longer be the selected one by the time the window flushes.
+    parent: dugite_primitives::block::Point,
 }
 
 /// What a deferred Phase-2 flush concluded about its window.
@@ -7298,8 +7303,16 @@ impl Node {
         // already cut it back, so the plan is moot. Continuing would roll the
         // ledger "forward" to the intersection by re-applying the refused block
         // without validation (the replay only covers blocks above it).
-        if self.flush_pending_phase2(false, Some(&rollback)).await
-            == Phase2FlushOutcome::RejectedOnNewChain
+        //
+        // The switch carries on only after a confirmed window, or a refusal of
+        // a block on the abandoned fork that left the ledger sound. Anything
+        // else (a refusal on the new chain, a cancelled flush, a halted ledger)
+        // abandons the plan.
+        let flushed = self.flush_pending_phase2(false, Some(&rollback)).await;
+        if !matches!(
+            flushed,
+            Phase2FlushOutcome::Confirmed | Phase2FlushOutcome::Rejected
+        ) || self.ledger_halted().is_some()
         {
             return ForkSwitchOutcome::Aborted;
         }
@@ -8354,10 +8367,15 @@ impl Node {
         // If this block opens a new deferred window, record the pre-apply ledger
         // tip as the window anchor (the exact rollback target should the window's
         // first block later prove block-fatal under pooled Plutus).
-        if should_defer_phase2 && self.pending_phase2.is_empty() {
+        let deferred_parent = if should_defer_phase2 {
             let pre_tip = self.ledger_state.read().await.tip.point.clone();
-            self.pending_phase2_anchor = Some(pre_tip);
-        }
+            if self.pending_phase2.is_empty() {
+                self.pending_phase2_anchor = Some(pre_tip.clone());
+            }
+            Some(pre_tip)
+        } else {
+            None
+        };
         let (delta, deferred_items) = {
             let mut ls = self.ledger_state.write().await;
             // #733: per-block apply horizon snapshot at the pre-block
@@ -8677,7 +8695,7 @@ impl Node {
         // Cross-block Phase-2 pooling: stash this block + its deferred Plutus
         // work items for the run loop's pooled flush. `block` is moved here
         // after its last borrow (the announce above), so no clone is needed.
-        if should_defer_phase2 {
+        if let Some(parent) = deferred_parent {
             // Track the running redeemer count so the run loop flushes by
             // work-item count (memory) before the block window fills.
             self.pending_phase2_items += deferred_items.len();
@@ -8686,6 +8704,7 @@ impl Node {
                 items: deferred_items,
                 peer: fetched.peer,
                 body_bound: body_bound_to_header,
+                parent,
             });
         }
     }
@@ -8750,7 +8769,12 @@ impl Node {
         let mut items = Vec::with_capacity(n_blocks);
         for pending in batch {
             items.push(pending.items);
-            blocks.push((pending.block, pending.peer, pending.body_bound));
+            blocks.push((
+                pending.block,
+                pending.peer,
+                pending.body_bound,
+                pending.parent,
+            ));
         }
         let n_items: usize = items.iter().map(Vec::len).sum();
         let t_flush = std::time::Instant::now();
@@ -8794,13 +8818,10 @@ impl Node {
             }
         };
 
-        // Apply each block's fatality verdict in chain order. `prev_confirmed`
-        // tracks the last block that drained non-fatal (starting at the window
-        // anchor = parent of block[0]). The FIRST block with a block-fatal
-        // CollectError is the rejection point — identical to the block the
-        // synchronous path would have rejected.
-        let mut prev_confirmed: Option<dugite_primitives::block::Point> = anchor;
-        for (idx, ((block, peer, body_bound), outcomes)) in
+        // Apply each block's fatality verdict in chain order. The FIRST block
+        // with a block-fatal CollectError is the rejection point — identical to
+        // the block the synchronous path would have rejected.
+        for (idx, ((block, peer, body_bound, parent), outcomes)) in
             blocks.into_iter().zip(outcomes_per_block).enumerate()
         {
             if let Err(e) = dugite_ledger::state::apply_phase2_outcomes(&block, outcomes) {
@@ -8809,49 +8830,28 @@ impl Node {
                 self.metrics
                     .block_apply_failures
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let verdict = if body_bound {
+                    "block marked invalid"
+                } else {
+                    "block's body is not proven bound to its header, so its hash is NOT \
+                     marked invalid"
+                };
                 error!(
                     %peer,
                     slot = fatal_slot,
                     hash = %bad_hash.to_hex(),
                     pooled_blocks = n_blocks,
-                    "Deferred Phase-2 (pooled) found a block-fatal error: {e} — block \
-                     marked invalid, ledger rolled back to the block's parent, peer \
-                     reported, deferral disabled. The window's later blocks are undone \
-                     with it."
+                    "Deferred Phase-2 (pooled) found a block-fatal error: {e} — {verdict}, \
+                     ledger rolled back to the block's parent, peer reported, deferral \
+                     disabled. The window's later blocks are undone with it."
                 );
                 // Disable further deferral for the remainder of this run so the
                 // blocks fetched next are validated synchronously (conservative).
                 self.defer_phase2_window = 0;
-                // The refused block's parent: a real on-chain point (slot+hash,
-                // never a slot-1 guess). It is the previous window entry when
-                // that entry is the block's predecessor; if the defer gate flipped
-                // mid-window, blocks applied synchronously sit between the two,
-                // and cutting back to the previous entry would drop valid
-                // blocks, so the parent is looked up by the block's own
-                // `prev_hash`.
-                let prev_hash = *block.prev_hash();
-                let parent = match prev_confirmed {
-                    Some(ref p) if p.hash() == Some(&prev_hash) => Some(p.clone()),
-                    _ if prev_hash == dugite_primitives::hash::Hash32::ZERO => {
-                        Some(dugite_primitives::block::Point::Origin)
-                    }
-                    _ => self
-                        .chain_db
-                        .read()
-                        .await
-                        .canonical_point_slot(&prev_hash)
-                        .map(|slot| dugite_primitives::block::Point::Specific(slot, prev_hash)),
-                };
-                let Some(parent) = parent else {
-                    // The parent's slot is unknown, so the ledger cannot be put
-                    // back at a known point; carrying on would leave it past a
-                    // block it must not hold.
-                    self.halt_ledger(
-                        "A deferred Phase-2 refusal could not locate the refused block's parent.",
-                        "Restart the node: it replays the volatile suffix with full validation.",
-                    );
-                    return Phase2FlushOutcome::Rejected;
-                };
+                // The block's parent was recorded when it was applied: a real
+                // on-chain point (slot+hash, never a slot-1 guess), valid
+                // wherever the block's chain now sits. This undoes the fatal
+                // block AND every later un-confirmed block in the window.
                 // The same verdict the synchronous ledger-failure path reaches
                 // (`ChainSel.validateCandidate`, `ValidateLedgerError`): the
                 // block goes into the invalid-block set, the selected chain is
@@ -8884,10 +8884,6 @@ impl Node {
                 debug!(window_index = idx, "Deferred Phase-2 refusal handled");
                 return Phase2FlushOutcome::Rejected;
             }
-            prev_confirmed = Some(dugite_primitives::block::Point::Specific(
-                block.slot(),
-                *block.hash(),
-            ));
         }
         self.metrics.record_deferred_phase2_flush(n_blocks as u64);
         debug!(

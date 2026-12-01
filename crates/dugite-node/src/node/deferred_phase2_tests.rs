@@ -428,3 +428,92 @@ async fn a_refusal_cuts_back_to_the_refused_blocks_own_parent() {
     assert_eq!(h.ledger_tip_point().await, point(pc), "C stays applied");
     assert_eq!(h.chain_db_tip_point().await, point(pc));
 }
+
+// ─── gate flips, re-adoption, deeper refusals ───────────────────────────────
+
+/// After an aborted switch, the new fork's blocks above the refused block stay
+/// in the VolatileDB. A further block on that fork must not get it re-adopted.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_aborted_fork_is_not_readopted_by_a_later_block() {
+    let (mut h, a) = deferring_harness().await;
+    let (window, (slot, cbor)) = window_then_fork(&mut h, a, 0).await;
+    poison(&mut h, 0);
+    let tip = h.deliver(&cbor).await;
+    assert_eq!(h.ledger_tip_point().await, point(a));
+    // A child of the aborted fork's tip, then one more.
+    let (s6, c6) = h
+        .honest_leader_block(Era::Conway, PV, slot + 1, slot + 300, 6, *tip.hash())
+        .await;
+    let b6 = h.deliver(&c6).await;
+    let (_s7, c7) = h
+        .honest_leader_block(Era::Conway, PV, s6 + 1, s6 + 300, 7, *b6.hash())
+        .await;
+    h.deliver(&c7).await;
+    assert_eq!(
+        h.ledger_tip_point().await,
+        point(a),
+        "fork through B not re-adopted"
+    );
+    assert_eq!(h.chain_db_tip_point().await, point(a));
+    assert!(!spent(&h, 0x46).await);
+    assert!(h.is_marked_invalid(window[0].hash()).await);
+    assert_eq!(h.node.ledger_halted(), None);
+    // Re-delivering the refused block and the trigger changes nothing.
+    h.deliver(&cbor).await;
+    assert_eq!(h.ledger_tip_point().await, point(a));
+    assert_eq!(h.chain_db_tip_point().await, point(a));
+}
+
+/// Gate flip mid-window AND a fork switch: window [B(def), C(sync), D(def)],
+/// fork off B, D refused. D and its parent C are both on the abandoned fork,
+/// so C is no longer on the ChainDB selected chain when the flush looks its
+/// slot up. The node must not halt: the switch can complete.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gate_flip_then_a_refusal_on_the_abandoned_fork_does_not_halt() {
+    let (mut h, a) = deferring_harness().await;
+    let b = deliver_deferred(&mut h, a, 2, Some(utxo(0x46))).await;
+    let pb = (b.slot().0, *b.hash());
+    h.node.defer_phase2_window = 0;
+    let c = deliver_deferred(&mut h, pb, 3, Some(utxo(0x47))).await;
+    h.node.defer_phase2_window = 8;
+    let d = deliver_deferred(&mut h, (c.slot().0, *c.hash()), 4, Some(utxo(0x48))).await;
+    assert_eq!(h.node.pending_phase2.len(), 2);
+    let mut prev = pb.1;
+    let mut from = d.slot().0 + 20;
+    let mut last = None;
+    for block_no in 3..=5u64 {
+        let (slot, cbor) = h
+            .honest_leader_block(Era::Conway, PV, from, from + 300, block_no, prev)
+            .await;
+        if block_no == 5 {
+            last = Some((slot, cbor));
+            break;
+        }
+        let blk = h.deliver(&cbor).await;
+        prev = *blk.hash();
+        from = slot + 1;
+    }
+    let (slot, cbor) = last.unwrap();
+    poison(&mut h, 1);
+    let tip = h.deliver(&cbor).await;
+    assert_eq!(h.node.ledger_halted(), None, "must not halt");
+    assert!(h.is_marked_invalid(d.hash()).await);
+    assert_eq!(h.ledger_tip_point().await, point((slot, *tip.hash())));
+    assert_eq!(h.chain_db_tip_point().await, h.ledger_tip_point().await);
+}
+
+/// Scan claim: contiguous window [B, C, D], fork off B, D refused (its parent
+/// C is on the abandoned fork too).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_two_blocks_above_the_intersection_is_cached_and_the_switch_completes() {
+    let (mut h, a) = deferring_harness().await;
+    let (window, (slot, cbor)) = window_then_fork(&mut h, a, 0).await;
+    poison(&mut h, 2);
+    let tip = h.deliver(&cbor).await;
+    assert_eq!(h.node.ledger_halted(), None);
+    assert!(h.is_marked_invalid(window[2].hash()).await);
+    assert!(!h.is_marked_invalid(window[1].hash()).await);
+    assert_eq!(h.ledger_tip_point().await, point((slot, *tip.hash())));
+    assert_eq!(h.chain_db_tip_point().await, h.ledger_tip_point().await);
+    assert_peer_reported_once(&mut h);
+}
