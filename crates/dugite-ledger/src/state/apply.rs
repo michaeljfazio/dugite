@@ -481,6 +481,23 @@ fn apply_phase2_outcomes_with(
             reject_or_count_tag_mismatch(block, tx, mismatch, count_and_continue)?;
             continue;
         }
+        // The scripts failed and the tag says `is_valid = false`: the evaluation
+        // COMPLETED and agrees with the chain (Haskell `babbageEvalScriptsTxInvalid`
+        // on `Fails`), the expected shape of every such transaction. It is not a
+        // "could not complete", and logging it as one buried the evaluations that
+        // really could not finish. (`is_valid = true` with failing scripts is a
+        // mismatch, decided above.)
+        if !outcome.is_valid {
+            if let Err(crate::plutus::PlutusError::EvalFailed(msg)) = &outcome.result {
+                debug!(
+                    tx_hash = %tx.hash.to_hex(),
+                    slot = block.slot().0,
+                    error = %msg,
+                    "Phase-2 scripts failed as the is_valid=false tag says"
+                );
+                continue;
+            }
+        }
         // No verdict: a collection error that was not fatal above (an Alonzo
         // block, an incomplete UTxO, or `DUGITE_PHASE2_APPLY_FATAL=0`). The
         // scripts neither passed nor failed, so no tag is contradicted.
@@ -5626,6 +5643,100 @@ mod tests {
                 before,
                 "{era:?}: agreeing outcomes count nothing"
             );
+        }
+    }
+
+    /// The "could not complete" WARN is for an evaluation that did not finish:
+    /// a collection error that is not block-fatal (an Alonzo block, an
+    /// incomplete UTxO), for either tag. A completed evaluation that agrees
+    /// with the tag (`is_valid = false`, scripts fail) is not one. The verdicts
+    /// are the same either way; only the logging differs.
+    #[cfg(feature = "parallel-verification")]
+    #[test]
+    fn could_not_complete_is_logged_only_when_the_evaluation_did_not_finish() {
+        use crate::plutus::{Phase2Outcome, PlutusError};
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl Write for Sink {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
+            type Writer = Sink;
+            fn make_writer(&'a self) -> Sink {
+                self.clone()
+            }
+        }
+        let warnings = |f: &dyn Fn() -> Result<(), LedgerError>| {
+            let buf = Arc::new(Mutex::new(Vec::new()));
+            let sub = tracing_subscriber::fmt()
+                .with_writer(Sink(buf.clone()))
+                .with_max_level(tracing::Level::WARN)
+                .with_ansi(false)
+                .finish();
+            let verdict = tracing::subscriber::with_default(sub, f);
+            let text = String::from_utf8_lossy(&buf.lock().unwrap()).into_owned();
+            (verdict.is_ok(), text.matches("could not complete").count())
+        };
+
+        let tx = make_simple_tx(0x13, vec![], vec![make_output(1_000_000)], 0);
+        let oc = |is_valid, result, utxo_complete| Phase2Outcome {
+            tx_idx: 0,
+            is_valid,
+            result,
+            utxo_complete,
+        };
+        let alonzo = make_test_block(Era::Alonzo, 100, 1, 6, 0, vec![tx.clone()]);
+        let conway = make_test_block(Era::Conway, 100, 1, 10, 0, vec![tx]);
+
+        // Agreeing: the scripts failed and the tag says so. Silent, accepted.
+        let agreeing = || {
+            apply_phase2_outcomes_with(
+                &conway,
+                vec![oc(false, Err(PlutusError::EvalFailed("x".into())), true)],
+                false,
+            )
+        };
+        assert_eq!(warnings(&agreeing), (true, 0));
+
+        // Not finished: non-fatal collection errors, for either tag.
+        for is_valid in [true, false] {
+            let alonzo_collect = || {
+                apply_phase2_outcomes_with(
+                    &alonzo,
+                    vec![oc(
+                        is_valid,
+                        Err(PlutusError::CollectError("c".into())),
+                        true,
+                    )],
+                    false,
+                )
+            };
+            assert_eq!(
+                warnings(&alonzo_collect),
+                (true, 1),
+                "Alonzo is_valid={is_valid}"
+            );
+            let gap = || {
+                apply_phase2_outcomes_with(
+                    &conway,
+                    vec![oc(
+                        is_valid,
+                        Err(PlutusError::CollectError("c".into())),
+                        false,
+                    )],
+                    false,
+                )
+            };
+            assert_eq!(warnings(&gap), (true, 1), "UTxO gap is_valid={is_valid}");
         }
     }
 }

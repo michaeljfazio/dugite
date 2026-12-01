@@ -2169,3 +2169,66 @@ fn the_deferred_pooled_path_refuses_both_mismatches_and_accepts_the_agreeing_pai
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// The "could not complete" WARN is for an evaluation that did not finish
+// ---------------------------------------------------------------------------
+
+/// The WARN-and-above lines `f` emits on this thread.
+fn warnings_during<R>(f: impl FnOnce() -> R) -> (R, String) {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+    impl Write for Sink {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
+        type Writer = Sink;
+        fn make_writer(&'a self) -> Sink {
+            self.clone()
+        }
+    }
+    let buf = Arc::new(Mutex::new(Vec::new()));
+    let sub = tracing_subscriber::fmt()
+        .with_writer(Sink(buf.clone()))
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .finish();
+    let r = tracing::subscriber::with_default(sub, f);
+    let text = String::from_utf8_lossy(&buf.lock().unwrap()).into_owned();
+    (r, text)
+}
+
+/// An `is_valid = false` transaction whose script fails as the tag says: the
+/// evaluation completed and AGREES with the chain, so block apply must not log
+/// that it "could not complete". It did on every such transaction of a replay,
+/// which also hid the evaluations that genuinely could not finish.
+#[test]
+fn an_invalid_tx_whose_script_fails_as_tagged_logs_no_could_not_complete_warning() {
+    for (row, purpose) in apply_matrix() {
+        for provision in TAG_PROVISIONS {
+            let label = format!("{row:?} {purpose:?} via {provision:?}");
+            let b = tagged(row, purpose, provision, false, true);
+            let (result, warnings) = warnings_during(|| apply_one(&b, row));
+            let (ledger, verdict) = result;
+            verdict.unwrap_or_else(|e| panic!("{label}: the agreeing block applies: {e}"));
+            // Applied as tagged: only the collateral is consumed.
+            assert!(
+                !ledger.utxo.utxo_set.contains(&b.tx.body.collateral[0]),
+                "{label}: collateral consumed"
+            );
+            assert!(
+                !warnings.contains("could not complete"),
+                "{label}: a completed, agreeing evaluation is not 'could not complete':\n{warnings}"
+            );
+        }
+    }
+}
