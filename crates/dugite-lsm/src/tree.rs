@@ -21,7 +21,7 @@ use crate::error::{Error, Result};
 use crate::key::Key;
 use crate::level::Level;
 use crate::memtable::MemTable;
-use crate::run::Run;
+use crate::run::{run_file_id, sync_dir, Run};
 use crate::session_lock::SessionLock;
 use crate::snapshot::{self, SnapshotMetadata};
 use crate::value::Value;
@@ -59,6 +59,19 @@ pub struct LsmTree {
     cache: Mutex<BlockCache>,
     /// Exclusive session lock.
     _lock: SessionLock,
+    /// Test-only: simulate a process crash at this point of a compaction.
+    #[cfg(test)]
+    crash_at: Option<CrashPoint>,
+}
+
+/// Where a test simulates a process crash during `maybe_compact`.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CrashPoint {
+    /// The merged run is written, the manifest on disk is still the old one.
+    AfterCompaction,
+    /// The new manifest is saved, the consumed run files are not yet deleted.
+    AfterManifest,
 }
 
 impl LsmTree {
@@ -76,8 +89,13 @@ impl LsmTree {
         let lock = SessionLock::acquire(&db_path)?;
 
         // Load manifest or start fresh
-        let (mut levels, next_run_id, runs) =
+        let (mut levels, next_run_id, runs, named_run_ids) =
             load_manifest(&db_path, &active_dir, config.page_size)?;
+
+        // A crash can leave run files no manifest names: the output of a
+        // compaction that died before its manifest was saved, or the inputs
+        // of one that died before they were deleted.
+        remove_orphan_runs(&active_dir, &named_run_ids)?;
 
         // Replay WAL to recover memtable
         let mut memtable = MemTable::new();
@@ -110,6 +128,8 @@ impl LsmTree {
             next_run_id,
             cache,
             _lock: lock,
+            #[cfg(test)]
+            crash_at: None,
         })
     }
 
@@ -170,6 +190,8 @@ impl LsmTree {
             next_run_id: metadata.next_run_id,
             cache,
             _lock: lock,
+            #[cfg(test)]
+            crash_at: None,
         })
     }
 
@@ -510,11 +532,15 @@ impl LsmTree {
         self.levels[0].add_run(run_id);
         self.runs.insert(run_id, run);
 
-        // Clear the WAL (memtable data is now safely on disk)
-        self.wal.clear()?;
-
-        // Save manifest
+        // The run is durable, then named by a durable manifest, and only then
+        // is the WAL (the other copy of these ops) cleared: a crash before the
+        // manifest replays the WAL over the previous runs, instead of losing
+        // the ops with a run no manifest names.
+        if self.config.fsync {
+            Run::sync_files(&self.active_dir, run_id)?;
+        }
         self.save_manifest()?;
+        self.wal.clear()?;
 
         // Check for compaction
         self.maybe_compact()?;
@@ -537,11 +563,31 @@ impl LsmTree {
                 cache: &mut cache,
                 size_ratio: self.config.size_ratio,
             };
-            compact_level(&mut params, level_idx)?;
+            let (consumed, new_id) = compact_level(&mut params, level_idx)?;
             drop(cache);
+            if self.config.fsync {
+                Run::sync_files(&self.active_dir, new_id)?;
+            }
 
-            // Save manifest after each compaction
+            #[cfg(test)]
+            if self.crash_at == Some(CrashPoint::AfterCompaction) {
+                return Err(Error::Manifest("injected crash".to_string()));
+            }
+
+            // Save (and fsync) the manifest that no longer names the consumed
+            // runs BEFORE deleting their files: a crash in between leaves
+            // orphan files (removed at the next open), never a manifest that
+            // names a missing run (#1301).
             self.save_manifest()?;
+
+            #[cfg(test)]
+            if self.crash_at == Some(CrashPoint::AfterManifest) {
+                return Err(Error::Manifest("injected crash".to_string()));
+            }
+
+            for id in consumed {
+                Run::delete_files(&self.active_dir, id)?;
+            }
         }
         Ok(())
     }
@@ -562,23 +608,66 @@ impl LsmTree {
         let tmp_path = self.db_path.join(format!("{MANIFEST_FILE}.tmp"));
         let manifest_path = self.db_path.join(MANIFEST_FILE);
 
-        fs::write(&tmp_path, &bytes)?;
+        // Durable before the rename, and the rename durable before the caller
+        // deletes anything the old manifest named.
+        {
+            use std::io::Write;
+            let mut f = fs::File::create(&tmp_path)?;
+            f.write_all(&bytes)?;
+            if self.config.fsync {
+                f.sync_all()?;
+            }
+        }
         fs::rename(&tmp_path, &manifest_path)?;
+        if self.config.fsync {
+            sync_dir(&self.db_path)?;
+        }
 
         Ok(())
     }
 }
 
+/// Delete the run files in `active_dir` whose id the manifest does not name.
+///
+/// Called at open, under the session lock, so no run is being written.
+fn remove_orphan_runs(active_dir: &Path, named: &std::collections::HashSet<u64>) -> Result<()> {
+    for entry in fs::read_dir(active_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(id) = name.to_str().and_then(run_file_id) else {
+            continue;
+        };
+        if !named.contains(&id) {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 /// Load the manifest and reconstruct levels/runs, or return empty state if no manifest.
+///
+/// The last element is every run id the manifest names, including those whose
+/// files could not be opened.
+#[allow(clippy::type_complexity)]
 fn load_manifest(
     db_path: &Path,
     active_dir: &Path,
     page_size: usize,
-) -> Result<(Vec<Level>, u64, HashMap<u64, Run>)> {
+) -> Result<(
+    Vec<Level>,
+    u64,
+    HashMap<u64, Run>,
+    std::collections::HashSet<u64>,
+)> {
     let manifest_path = db_path.join(MANIFEST_FILE);
 
     if !manifest_path.exists() {
-        return Ok((Vec::new(), 0, HashMap::new()));
+        return Ok((
+            Vec::new(),
+            0,
+            HashMap::new(),
+            std::collections::HashSet::new(),
+        ));
     }
 
     let bytes = fs::read(&manifest_path)?;
@@ -609,7 +698,8 @@ fn load_manifest(
         }
     }
 
-    Ok((levels, metadata.next_run_id, runs))
+    let named: std::collections::HashSet<u64> = metadata.runs.iter().map(|&(_, id)| id).collect();
+    Ok((levels, metadata.next_run_id, runs, named))
 }
 
 /// Iterator over a range of key-value pairs.
@@ -875,6 +965,132 @@ mod tests {
             }
         }
         finish(&d3, "crash before old-run deletion");
+    }
+
+    /// Every key of `batches` batches of 20 keys reads back with its value.
+    fn assert_all_keys_present(tree: &LsmTree, batches: u8, label: &str) {
+        for b in 0..batches {
+            for i in 0u8..20 {
+                let key = Key::from([b, i]);
+                let got = tree.get(&key).unwrap();
+                assert_eq!(
+                    got.as_ref().map(|v| v.as_ref().to_vec()),
+                    Some(vec![b; 30]),
+                    "{label}: key [{b}, {i}] lost"
+                );
+            }
+        }
+    }
+
+    /// Run a store through `size_ratio - 1` flushed runs, then a flush whose
+    /// compaction "crashes" at `crash`. Returns the crash image: a copy of the
+    /// directory exactly as the dead process left it.
+    fn crash_during_compaction(crash: CrashPoint) -> (tempfile::TempDir, PathBuf) {
+        let base = tempfile::tempdir().unwrap();
+        let db = base.path().join("db");
+        let config = LsmConfig {
+            memtable_size: 1024 * 1024,
+            wal_enabled: true,
+            ..LsmConfig::default()
+        };
+        let image = base.path().join("image");
+        {
+            let mut tree = LsmTree::open(&db, config).unwrap();
+            let batches = tree.config.size_ratio as u8;
+            for b in 0..batches {
+                for i in 0u8..20 {
+                    tree.insert(&Key::from([b, i]), &Value::from(vec![b; 30]))
+                        .unwrap();
+                }
+                if b + 1 == batches {
+                    tree.crash_at = Some(crash);
+                    // The compaction this flush triggers dies at `crash`.
+                    assert!(tree.flush().is_err(), "the injected crash must fire");
+                } else {
+                    tree.flush().unwrap();
+                }
+            }
+            copy_dir(&db, &image);
+            // The process is gone: nothing else runs against `db`.
+        }
+        (base, image)
+    }
+
+    /// A crash after the merged run is written but before the manifest is
+    /// saved must leave a store whose every key is still readable. Before the
+    /// fix the consumed runs were already deleted, the manifest still named
+    /// them, and `load_manifest` skipped them: every key vanished.
+    #[test]
+    fn test_compaction_crash_before_manifest_loses_no_key() {
+        let (_base, image) = crash_during_compaction(CrashPoint::AfterCompaction);
+        let config = LsmConfig {
+            memtable_size: 1024 * 1024,
+            wal_enabled: true,
+            ..LsmConfig::default()
+        };
+        let tree = LsmTree::open(&image, config).unwrap();
+        let batches = tree.config.size_ratio as u8;
+        assert_all_keys_present(&tree, batches, "crash before manifest");
+    }
+
+    /// A crash after the new manifest is saved but before the consumed run
+    /// files are deleted reopens at the compacted state, reads every key, and
+    /// removes the orphaned files so they do not accumulate.
+    #[test]
+    fn test_compaction_crash_after_manifest_reads_every_key_and_collects_orphans() {
+        let (_base, image) = crash_during_compaction(CrashPoint::AfterManifest);
+        let on_disk = |dir: &Path| -> std::collections::BTreeSet<u64> {
+            fs::read_dir(dir.join("active"))
+                .unwrap()
+                .filter_map(|e| run_file_id(e.unwrap().file_name().to_str().unwrap()))
+                .collect()
+        };
+        assert!(
+            on_disk(&image).len() > 1,
+            "the image must still hold the consumed runs' files"
+        );
+        let config = LsmConfig {
+            memtable_size: 1024 * 1024,
+            wal_enabled: true,
+            ..LsmConfig::default()
+        };
+        let tree = LsmTree::open(&image, config).unwrap();
+        let batches = tree.config.size_ratio as u8;
+        assert_all_keys_present(&tree, batches, "crash after manifest");
+        let named: std::collections::BTreeSet<u64> = tree.runs.keys().copied().collect();
+        assert_eq!(named.len(), 1, "compaction merged the runs into one");
+        assert_eq!(
+            on_disk(&image),
+            named,
+            "orphaned run files must be removed at open"
+        );
+    }
+
+    /// A store reopened after a normal compaction names exactly the runs on
+    /// disk: nothing leaks, and the manifest names no missing file.
+    #[test]
+    fn test_compaction_leaves_only_manifest_runs_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = LsmConfig {
+            memtable_size: 1024 * 1024,
+            wal_enabled: true,
+            ..LsmConfig::default()
+        };
+        let mut tree = LsmTree::open(dir.path(), config).unwrap();
+        for b in 0u8..8 {
+            for i in 0u8..20 {
+                tree.insert(&Key::from([b, i]), &Value::from(vec![b; 30]))
+                    .unwrap();
+            }
+            tree.flush().unwrap();
+        }
+        let on_disk: std::collections::BTreeSet<u64> = fs::read_dir(dir.path().join("active"))
+            .unwrap()
+            .filter_map(|e| run_file_id(e.unwrap().file_name().to_str().unwrap()))
+            .collect();
+        let named: std::collections::BTreeSet<u64> = tree.runs.keys().copied().collect();
+        assert_eq!(on_disk, named);
+        assert_all_keys_present(&tree, 8, "after compaction");
     }
 
     /// A renamed snapshot keeps its label and runs, and still restores after
@@ -1416,6 +1632,7 @@ mod proptests {
             let config = LsmConfig {
                 memtable_size: 256,
                 wal_enabled: false,
+                fsync: false,
                 ..LsmConfig::default()
             };
             let mut tree = LsmTree::open(dir.path(), config).unwrap();
@@ -1449,6 +1666,7 @@ mod proptests {
             let config = LsmConfig {
                 memtable_size: 4096,
                 wal_enabled: false,
+                fsync: false,
                 ..LsmConfig::default()
             };
             let mut tree = LsmTree::open(dir.path(), config).unwrap();
@@ -1469,6 +1687,7 @@ mod proptests {
             let config = LsmConfig {
                 memtable_size: 256,
                 wal_enabled: false,
+                fsync: false,
                 ..LsmConfig::default()
             };
             let mut tree = LsmTree::open(dir.path(), config).unwrap();
@@ -1501,6 +1720,7 @@ mod proptests {
             let config = LsmConfig {
                 memtable_size: 256,
                 wal_enabled: false,
+                fsync: false,
                 ..LsmConfig::default()
             };
             let mut tree = LsmTree::open(dir.path(), config).unwrap();
@@ -1544,7 +1764,8 @@ mod proptests {
                 let config = LsmConfig {
                     memtable_size: 100 * 1024 * 1024, // Large — no flush
                     wal_enabled: true,
-                    ..LsmConfig::default()
+                    fsync: false,
+                ..LsmConfig::default()
                 };
                 let mut tree = LsmTree::open(&db_path, config).unwrap();
                 for (key, value) in &entries {
@@ -1557,6 +1778,7 @@ mod proptests {
             let config = LsmConfig {
                 memtable_size: 100 * 1024 * 1024,
                 wal_enabled: true,
+                fsync: false,
                 ..LsmConfig::default()
             };
             let tree = LsmTree::open(&db_path, config).unwrap();
@@ -1697,6 +1919,7 @@ mod stress_tests {
             size_ratio: 4,
             wal_enabled: false, // WAL tested separately
             page_size: 4096,
+            fsync: false,
             ..LsmConfig::default()
         };
         let mut tree = LsmTree::open(dir.path(), config).unwrap();
@@ -1803,6 +2026,7 @@ mod stress_tests {
             let config = LsmConfig {
                 memtable_size: 100 * 1024 * 1024, // Large — no auto-flush
                 wal_enabled: true,
+                fsync: false,
                 ..LsmConfig::default()
             };
             let mut tree = LsmTree::open(&db_path, config).unwrap();
@@ -1821,6 +2045,7 @@ mod stress_tests {
             let config = LsmConfig {
                 memtable_size: 100 * 1024 * 1024,
                 wal_enabled: true,
+                fsync: false,
                 ..LsmConfig::default()
             };
             let tree = LsmTree::open(&db_path, config).unwrap();
@@ -1844,6 +2069,7 @@ mod stress_tests {
         let config = LsmConfig {
             memtable_size: 4096,
             wal_enabled: false,
+            fsync: false,
             ..LsmConfig::default()
         };
         let mut tree = LsmTree::open(dir.path(), config).unwrap();
@@ -2277,6 +2503,7 @@ mod levelling_tests {
             size_ratio: 4,
             wal_enabled: false,
             // `open_snapshot` reads with the default page size.
+            fsync: false,
             ..LsmConfig::default()
         }
     }
