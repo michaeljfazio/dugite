@@ -18877,6 +18877,136 @@ fn test_apply_block_allegra_ttl_equal_to_slot_is_expired() {
     );
 }
 
+// ── Output-value size cap: fixed 4000 in Mary, `maxValSize` from Alonzo ─────
+//
+// cardano-ledger 95b369053fd3:
+//   Allegra/Rules/Utxo.hs L216-218  `-- MaxValSize = 4000`,
+//                                   `runTest $ validateOutputTooBigUTxO pp outputs`
+//   Allegra/Rules/Utxo.hs L254-265  `maxValSize = 4000 :: Int64` (a literal)
+//   Mary/Era.hs L71                 `EraRule "UTXO" MaryEra = Allegra.UTXO MaryEra`
+//   Alonzo/Rules/Utxo.hs L433-445   `maxValSize = pp ^. ppMaxValSizeL`
+// Mary has no `maxValSize` protocol parameter, so dugite's field (default 5000)
+// must not be consulted below PV 5.
+
+/// A value carrying `policies` single-asset policies, so its serialised length
+/// is a pure function of `policies`.
+fn many_policy_value(lovelace: u64, policies: u8) -> Value {
+    let mut v = Value::lovelace(lovelace);
+    for i in 0..policies {
+        let mut policy_bytes = [0u8; 28];
+        policy_bytes[0] = i;
+        policy_bytes[1] = 0xFF;
+        v.multi_asset
+            .entry(Hash28::from_bytes(policy_bytes))
+            .or_default()
+            .insert(
+                dugite_primitives::value::AssetName::new(vec![i; 4]).unwrap(),
+                1,
+            );
+    }
+    v
+}
+
+/// Apply a one-tx block whose single output (and the input it spends) carries
+/// `many_policy_value(.., policies)`, under `pv_major`/`era`, through
+/// `apply_block(ValidateAll)`. Returns the apply result and the measured size
+/// of the output value.
+fn apply_value_size_block(
+    pv_major: u64,
+    era: Era,
+    policies: u8,
+    max_val_size: u64,
+) -> (Result<(), LedgerError>, u64) {
+    let mut params = ProtocolParameters::mainnet_defaults();
+    params.protocol_version_major = pv_major;
+    params.min_utxo_value = Lovelace(1_000_000);
+    params.max_val_size = max_val_size;
+    let mut state = LedgerState::new(params);
+    let input = TransactionInput {
+        transaction_id: Hash32::from_bytes([0xE2; 32]),
+        index: 0,
+    };
+    let mut in_out = make_lovelace_output(100_000_000);
+    in_out.value = many_policy_value(100_000_000, policies);
+    state.utxo.utxo_set.insert(input.clone(), in_out);
+    let mut out = make_lovelace_output(95_000_000);
+    out.value = many_policy_value(95_000_000, policies);
+    let measured = dugite_serialization::encode_value(&out.value).len() as u64;
+    let mut tx = make_simple_tx(0xE3, vec![input], vec![out]);
+    tx.body.fee = Lovelace(5_000_000);
+    tx.era = era;
+    let mut block = make_test_block(1_000, 1, Hash32::ZERO, vec![tx]);
+    block.header.protocol_version.major = pv_major;
+    block.era = era;
+    let result = state
+        .apply_block(&block, BlockValidationMode::ValidateAll)
+        .map(|_| ());
+    (result, measured)
+}
+
+fn is_output_value_too_large(result: &Result<(), LedgerError>) -> bool {
+    matches!(result, Err(LedgerError::BlockTxValidationFailed { errors, .. })
+        if errors.contains("Output value too large"))
+}
+
+#[test]
+fn test_apply_block_mary_output_value_over_4000_is_rejected() {
+    // 120 policies measure between 4000 and 5000 bytes: over Mary's fixed
+    // 4000, under dugite's default `max_val_size` of 5000.
+    let (result, measured) = apply_value_size_block(4, Era::Mary, 120, 5_000);
+    assert!(
+        measured > 4_000 && measured <= 5_000,
+        "fixture must straddle the two limits, measured {measured}"
+    );
+    assert!(
+        is_output_value_too_large(&result),
+        "Mary output value of {measured} bytes must be rejected at the fixed 4000; got {result:?}"
+    );
+    assert!(
+        matches!(&result, Err(LedgerError::BlockTxValidationFailed { errors, .. })
+            if errors.contains("maximum=4000")),
+        "the reported maximum must be 4000; got {result:?}"
+    );
+}
+
+#[test]
+fn test_apply_block_mary_output_value_ignores_max_val_size_field() {
+    // Even with the field raised, the Mary limit stays 4000.
+    let (result, measured) = apply_value_size_block(4, Era::Mary, 120, 10_000);
+    assert!(measured > 4_000);
+    assert!(
+        is_output_value_too_large(&result),
+        "Mary must not consult maxValSize; got {result:?}"
+    );
+}
+
+#[test]
+fn test_apply_block_mary_output_value_at_most_4000_is_accepted() {
+    let (result, measured) = apply_value_size_block(4, Era::Mary, 100, 5_000);
+    assert!(measured <= 4_000, "fixture must fit, measured {measured}");
+    assert!(
+        result.is_ok(),
+        "a value of {measured} bytes is within Mary's 4000; got {result:?}"
+    );
+}
+
+#[test]
+fn test_apply_block_alonzo_output_value_uses_max_val_size_parameter() {
+    // The same 4000-5000 byte value is legal from Alonzo at maxValSize=5000...
+    let (result, measured) = apply_value_size_block(5, Era::Alonzo, 120, 5_000);
+    assert!(measured > 4_000 && measured <= 5_000);
+    assert!(
+        result.is_ok(),
+        "Alonzo at maxValSize=5000 must accept {measured} bytes; got {result:?}"
+    );
+    // ...and is rejected once the parameter is lowered below it.
+    let (result, _) = apply_value_size_block(5, Era::Alonzo, 120, 4_000);
+    assert!(
+        is_output_value_too_large(&result),
+        "Alonzo must honour the maxValSize parameter; got {result:?}"
+    );
+}
+
 // ── A pool registration needs the OPERATOR (cold) key witness ───────────────
 //
 // cardano-ledger f649f9751074d2ab3de033fc3912f29c9862c1f5: `poolCertKeyHashWitness`

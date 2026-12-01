@@ -823,6 +823,14 @@ fn verify_single_witness<W: HasWitnessFields>(
 /// First protocol version whose decoder requires a 32-byte bootstrap chain code.
 const BOOTSTRAP_CHAIN_CODE_SIZE_PV: u64 = 12;
 
+/// First protocol version at which `maxValSize` is a protocol parameter
+/// (Alonzo). Below it the output-value size limit is the fixed Allegra/Mary
+/// constant.
+const ALONZO_MIN_PV: u64 = 5;
+
+/// Allegra/Mary `maxValSize`, hard-coded in `validateOutputTooBigUTxO`.
+const ALLEGRA_MARY_MAX_VAL_SIZE: u64 = 4000;
+
 /// Verify one Byron bootstrap witness (structural + signature check).
 ///
 /// Step 1: Pre-flight: vkey must be 32 bytes, sig 64 bytes, and (from PV 12
@@ -1792,13 +1800,28 @@ pub(super) fn run_phase1_rules(
     // ------------------------------------------------------------------
     // Rule 5a: Output value CBOR size <= max_val_size
     // ------------------------------------------------------------------
-    if params.max_val_size > 0 {
+    //
+    // The limit is era-gated. Allegra and Mary (PV 3-4) hard-code
+    // `maxValSize = 4000` (`Allegra/Rules/Utxo.hs` `validateOutputTooBigUTxO`,
+    // reached by Mary through `EraRule "UTXO" MaryEra = Allegra.UTXO MaryEra`);
+    // `maxValSize` becomes a protocol parameter only from Alonzo (PV >= 5,
+    // `Alonzo/Rules/Utxo.hs` `ppMaxValSizeL`). Mary has no such parameter, so
+    // the dugite field carries a default (5000) there that must not be used
+    // (#1301).
+    let max_val_size = if params.protocol_version_major < ALONZO_MIN_PV {
+        Some(ALLEGRA_MARY_MAX_VAL_SIZE)
+    } else if params.max_val_size > 0 {
+        Some(params.max_val_size)
+    } else {
+        None
+    };
+    if let Some(max_val_size) = max_val_size {
         for output in &body.outputs {
             if !output.value.multi_asset.is_empty() {
                 let val_size = estimate_value_cbor_size(&output.value);
-                if val_size > params.max_val_size {
+                if val_size > max_val_size {
                     errors.push(ValidationError::OutputValueTooLarge {
-                        maximum: params.max_val_size,
+                        maximum: max_val_size,
                         actual: val_size,
                     });
                 }
