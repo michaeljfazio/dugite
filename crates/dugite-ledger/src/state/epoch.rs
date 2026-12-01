@@ -950,6 +950,12 @@ impl LedgerState {
                 entry.0 = entry.0.saturating_add(stake.0);
             }
 
+            // A pool with delegators keeps its entry at stake 0 (it is in
+            // PoolDistr), whichever path built `pool_stake`.
+            for pool_id in snap.pool_num_delegators.keys() {
+                new_pool_stake.entry(*pool_id).or_insert(Lovelace(0));
+            }
+
             let new_total: u64 = new_pool_stake
                 .values()
                 .fold(0u64, |acc, s| acc.saturating_add(s.0));

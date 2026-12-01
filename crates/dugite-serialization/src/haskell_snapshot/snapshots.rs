@@ -283,6 +283,16 @@ fn decode_snapshot_new(
 /// In the new layout, owners/relays/metadata are NOT carried in the snapshot
 /// (they live in `PState.psStakePools`).  We return empty Vecs/None for those
 /// fields — downstream stake math only uses vrf/pledge/cost/margin/reward.
+/// `spssSelfDelegatedOwners` [2] and `spssNumDelegators` [8] ARE carried and
+/// are decoded: they come from the pool's unfiltered delegator set and cannot
+/// be recovered from the non-zero `ActiveStake` half.
+///
+/// cardano-ledger rev 95b369053fd3 (`State/SnapShots.hs` L280-294) encodes
+/// `StakePoolSnapShot` as `encodeListLen 11` in the order stake, stakeRatio,
+/// selfDelegatedOwners, selfDelegatedOwnersStake, vrf, blsKey, pledge, cost,
+/// margin, numDelegators, accountId. This decoder reads the 10-field
+/// cardano-node 11.0.1 form (no `blsKey`); the rev above is newer than that
+/// and is NOT decoded here.
 ///
 /// Returns `(pool, bytes_consumed)`.
 fn decode_snapshot_pool(data: &[u8]) -> Result<(HaskellSnapShotPool, usize), SerializationError> {
@@ -386,6 +396,8 @@ fn decode_legacy_snapshot_pool(
             owners,
             relays,
             metadata,
+            self_delegated_owners: Vec::new(),
+            num_delegators: None,
         },
         off,
     ))
@@ -407,9 +419,22 @@ fn decode_new_snapshot_pool(
     let n = skip_cbor_value(&data[off..])?;
     off += n;
 
-    // [2] spssSelfDelegatedOwners: tag(258)? array([bytes(28)]) — skip
-    let n = skip_cbor_value(&data[off..])?;
+    // [2] spssSelfDelegatedOwners: tag(258)? array([bytes(28)])
+    let n = skip_set_tag(&data[off..])?;
     off += n;
+    let (owners_len, n) = decode_array_len(&data[off..])?;
+    off += n;
+    let owners_cap = super::cbor_utils::bounded_alloc_capacity(
+        owners_len,
+        MAX_POOL_OWNERS,
+        data.len().saturating_sub(off),
+    )?;
+    let mut self_delegated_owners = Vec::with_capacity(owners_cap);
+    for _ in 0..owners_len {
+        let (hash, n) = decode_hash28(&data[off..])?;
+        off += n;
+        self_delegated_owners.push(hash);
+    }
 
     // [3] spssSelfDelegatedOwnersStake: uint — skip
     let n = skip_cbor_value(&data[off..])?;
@@ -431,8 +456,9 @@ fn decode_new_snapshot_pool(
     let ((margin_num, margin_den), n) = decode_rational(&data[off..])?;
     off += n;
 
-    // [8] spssNumDelegators: uint — skip
-    let n = skip_cbor_value(&data[off..])?;
+    // [8] spssNumDelegators: uint (count of the pool's UNFILTERED delegator set,
+    // zero-stake delegators included)
+    let (num_delegators, n) = decode_uint(&data[off..])?;
     off += n;
 
     // [9] spssAccountId: Credential = array(2)[uint(0|1), bytes(28)].  Synthesise
@@ -458,6 +484,8 @@ fn decode_new_snapshot_pool(
             owners: Vec::new(),
             relays: Vec::new(),
             metadata: None,
+            self_delegated_owners,
+            num_delegators: Some(num_delegators),
         },
         off,
     ))

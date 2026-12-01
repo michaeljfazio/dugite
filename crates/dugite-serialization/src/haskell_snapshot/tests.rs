@@ -1477,3 +1477,54 @@ fn decode_hash28_set_reads_both_length_forms_and_bounds_them() {
     // A missing break is an error, not a silent truncation.
     assert!(decode_hash28_set(&bytes[..bytes.len() - 1], 1024).is_err());
 }
+
+/// `StakePoolSnapShot` carries `spssSelfDelegatedOwners` [2] and
+/// `spssNumDelegators` [8] (cardano-ledger rev 95b369053fd3,
+/// `State/SnapShots.hs` L280-294 `EncCBOR`): they come from the pool's
+/// UNFILTERED delegator set, so a pool whose only delegator holds nothing has
+/// `numDelegators` 1 with no entry in the ActiveStake map. Both must survive
+/// the decode.
+#[test]
+fn snapshot_pool_with_delegators_but_no_stake_keeps_its_delegator_facts() {
+    let owner = [0xA3u8; 28];
+    let pool_id = [0x92u8; 28];
+    let mut pool: Vec<u8> = vec![0x8a]; // array(10)
+    pool.push(0x00); // [0] spssStake
+    pool.extend([0xd8, 0x1e, 0x82, 0x00, 0x01]); // [1] stakeRatio 0/1
+    pool.extend([0xd9, 0x01, 0x02, 0x81, 0x58, 0x1c]); // [2] set, 1 owner
+    pool.extend(owner);
+    pool.push(0x00); // [3] selfDelegatedOwnersStake
+    pool.extend([0x58, 0x20]); // [4] vrf
+    pool.extend([0x83u8; 32]);
+    pool.push(0x00); // [5] pledge
+    pool.push(0x00); // [6] cost
+    pool.extend([0xd8, 0x1e, 0x82, 0x01, 0x18, 0x64]); // [7] margin 1/100
+    pool.push(0x01); // [8] numDelegators = 1
+    pool.extend([0x82, 0x00, 0x58, 0x1c]); // [9] accountId (key credential)
+    pool.extend([0xBBu8; 28]);
+
+    let mut snap: Vec<u8> = vec![0x82, 0xa0, 0xa1, 0x58, 0x1c]; // empty ActiveStake, 1 pool
+    snap.extend(pool_id);
+    snap.extend(&pool);
+
+    let mut data: Vec<u8> = vec![0x84];
+    for _ in 0..3 {
+        data.extend(&snap);
+    }
+    data.push(0x00); // fee
+
+    let (snaps, consumed) = decode_snapshots(&data).unwrap();
+    assert_eq!(consumed, data.len());
+    for s in [&snaps.mark, &snaps.set, &snaps.go] {
+        assert!(s.stake.is_empty() && s.delegations.is_empty());
+        let p = s
+            .pool_params
+            .get(&dugite_primitives::hash::Hash28::from_bytes(pool_id))
+            .unwrap();
+        assert_eq!(p.num_delegators, Some(1));
+        assert_eq!(
+            p.self_delegated_owners,
+            vec![dugite_primitives::hash::Hash28::from_bytes(owner)]
+        );
+    }
+}
