@@ -410,10 +410,9 @@ fn names_the_collateral_return(e: &dugite_ledger::validation::ValidationError) -
                 == &vec![dugite_ledger::validation::COLLATERAL_RETURN_OUTPUT_INDEX])
 }
 
-/// The validator behind block apply (for `is_valid = true`) and mempool
-/// admission (either tag) reports the collateral return under the sentinel
-/// index for BOTH tags. Block apply only calls it for `is_valid = true`, a
-/// separate pre-existing gap that this test does not assert.
+/// The Phase-1 validator, the one call behind block apply and mempool
+/// admission, reports the collateral return under the sentinel index for BOTH
+/// `is_valid` tags (UTXO does not read the tag).
 #[test]
 fn collateral_return_oversized_attrs_refused_by_the_validator_for_both_tags() {
     for is_valid in [true, false] {
@@ -442,6 +441,97 @@ fn collateral_return_oversized_attrs_refused_by_the_validator_for_both_tags() {
                 dugite_ledger::validation::ValidationError::OutputBootAddrAttrsTooBig { .. }
             )),
             "is_valid={is_valid}: 64 with magic present must not fire; got {errors:?}"
+        );
+    }
+}
+
+/// When regular outputs AND the collateral return are over the cap, the one
+/// aggregated failure lists the regular output indices in order and the
+/// collateral return LAST: Haskell `filter`s `allOutputs`, which is the outputs
+/// followed by the collateral return (`Babbage/TxBody.hs` L238-247,
+/// `Shelley/Rules/Utxo.hs` L558-564).
+#[test]
+fn regular_outputs_then_collateral_return_are_listed_in_all_outputs_order() {
+    let big = || byron_with_attrs(&[hd(65)]);
+    let (ledger, mut t) = collateral_return_case(Era::Conway, 10, big(), true);
+    let small = t.body.outputs[0].clone();
+    t.body.outputs = vec![
+        output(big(), INPUT_VALUE / 4),
+        small,
+        output(big(), INPUT_VALUE / 4),
+    ];
+    let errors = validator_errors(&ledger, &t);
+    let listed: Vec<Vec<usize>> = errors
+        .iter()
+        .filter_map(|e| match e {
+            dugite_ledger::validation::ValidationError::OutputBootAddrAttrsTooBig {
+                oversized_outputs,
+            } => Some(oversized_outputs.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        listed,
+        vec![vec![
+            0,
+            2,
+            dugite_ledger::validation::COLLATERAL_RETURN_OUTPUT_INDEX
+        ]],
+        "one failure; regular output indices first, the collateral return last; got {errors:?}"
+    );
+}
+
+// ── `is_valid = false` through block apply ──────────────────────────────────
+//
+// Block apply runs Phase-1 for `is_valid = false` transactions only once the
+// Phase-1 run for such txs (main's a7ebc9e905) is in the tree. This branch's
+// base predates it, so these are `#[ignore]`d here and must be enabled when the
+// stack is rebased onto main. They assert on the rule's own error: these
+// fixtures have no redeemers, so an `is_valid = false` block is ALSO refused for
+// the tag mismatch, which is why a bare `is_err()` would prove nothing.
+
+fn apply_invalid_collateral_return(address: Address) -> Result<(), String> {
+    let (ledger, t) = collateral_return_case(Era::Conway, 10, address, false);
+    apply(ledger, t, Era::Conway, 10)
+}
+
+#[test]
+#[ignore = "needs block apply to run Phase-1 for is_valid=false txs (main a7ebc9e905); enable on rebase"]
+fn invalid_tx_collateral_return_oversized_attrs_is_refused_with_the_rule_error() {
+    for (label, address) in [
+        ("hd65", byron_with_attrs(&[hd(65)])),
+        (
+            "40+25+magic",
+            byron_with_attrs(&[hd(40), (2, vec![0x02]), (3, vec![0xBB; 25])]),
+        ),
+    ] {
+        let err = apply_invalid_collateral_return(address)
+            .expect_err("an is_valid=false block with an oversized collateral return is refused");
+        assert!(
+            err.contains("OutputBootAddrAttrsTooBig"),
+            "{label}: the refusal must carry the rule's own error, got: {err}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "needs block apply to run Phase-1 for is_valid=false txs (main a7ebc9e905); enable on rebase"]
+fn invalid_tx_collateral_return_at_the_cap_does_not_carry_the_rule_error() {
+    // The block is still refused (tag mismatch: no failing script), so the
+    // assertion is on the ABSENCE of this rule's error, not on success.
+    for (label, address) in [
+        ("hd64", byron_with_attrs(&[hd(64)])),
+        (
+            "40+24+magic",
+            byron_with_attrs(&[hd(40), (2, vec![0x02]), (3, vec![0xBB; 24])]),
+        ),
+    ] {
+        let r = apply_invalid_collateral_return(address);
+        assert!(
+            !r.as_ref()
+                .err()
+                .is_some_and(|e| e.contains("OutputBootAddrAttrsTooBig")),
+            "{label}: at the cap must not raise the rule's error, got {r:?}"
         );
     }
 }

@@ -1887,6 +1887,147 @@ mod tests {
         }
     }
 
+    /// A Byron output whose HD-payload attribute is `n` bytes (a clear-cut case
+    /// either side of the 64 cap), built through the strict wire decoder.
+    fn byron_output_with_hd_payload(n: usize) -> dugite_primitives::transaction::TransactionOutput {
+        use dugite_primitives::address::byron::{ByronAddrType, ByronAddressPayload};
+        use dugite_primitives::address::Address;
+        use dugite_primitives::transaction::{OutputDatum, TransactionOutput};
+        use dugite_primitives::value::Value;
+
+        // attributes = { 1: bstr(bstr(n bytes)) }, definite-length heads.
+        assert!(
+            (24..=250).contains(&n),
+            "head widths below assume 1-byte lengths"
+        );
+        let mut attributes = vec![0xa1, 0x01, 0x58, (n + 2) as u8, 0x58, n as u8];
+        attributes.extend(std::iter::repeat_n(0xAAu8, n));
+        let wire = ByronAddressPayload {
+            addr_type: ByronAddrType::PubKey,
+            root: [0x44; 28],
+            attributes,
+        }
+        .to_wire_bytes();
+        TransactionOutput {
+            address: Address::from_bytes(&wire).expect("a strict Byron address"),
+            value: Value::lovelace(9_000_000),
+            datum: OutputDatum::None,
+            script_ref: None,
+            is_legacy: false,
+            raw_cbor: None,
+        }
+    }
+
+    /// Run the REAL ledger Phase-1 on `tx` at PV 10, then `enrich_validation_errors`,
+    /// then `encode_apply_tx_err`, and return the `OutputBootAddrAttrsTooBig`
+    /// failure's bytes (`[1,[0,[10, list]]]`, the wrappers stripped) together
+    /// with the ledger's own index list.
+    fn boot_attrs_failure_through_the_wire(tx: &Transaction) -> (Vec<usize>, Vec<u8>) {
+        let mut params = dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults();
+        params.protocol_version_major = 10;
+        let errors = dugite_ledger::validation::validate_transaction(
+            tx, &EmptyUtxo, &params, 1_000, 1_000, None,
+        )
+        .expect_err("a transaction with an oversized Byron output is refused");
+        let indices = errors
+            .iter()
+            .find_map(|e| match e {
+                VE::OutputBootAddrAttrsTooBig { oversized_outputs } => {
+                    Some(oversized_outputs.clone())
+                }
+                _ => None,
+            })
+            .expect("the ledger reports OutputBootAddrAttrsTooBig");
+        let mapped = enrich_validation_errors(errors, tx, &EmptyUtxo, 10);
+        let failure = mapped
+            .into_iter()
+            .find(|e| matches!(e, TxValidationError::OutputBootAddrAttrsTooBigUTXO { .. }))
+            .expect("enrichment produced the typed failure, not the generic fallback");
+        let bytes =
+            dugite_network::protocol::local_tx_submission::encode::encode_apply_tx_err(&failure, 6);
+        // `[[6, [failure]]]`: strip HFC array(1), `[era, failures]`, era, array(1).
+        assert_eq!(
+            &bytes[..4],
+            &[0x81, 0x82, 0x06, 0x81],
+            "ApplyTxErr wrappers"
+        );
+        (indices, bytes[4..].to_vec())
+    }
+
+    /// The failure bytes `[1,[0,[10, list(n)[TxOut...]]]]`, TxOuts as
+    /// `encode_ledger_transaction_output` writes them.
+    fn expected_boot_attrs_failure(
+        outs: &[&dugite_primitives::transaction::TransactionOutput],
+    ) -> Vec<u8> {
+        let mut want = vec![0x82, 0x01, 0x82, 0x00, 0x82, 0x0A, 0x80 + outs.len() as u8];
+        for o in outs {
+            want.extend(dugite_serialization::encode_ledger_transaction_output(o));
+        }
+        want
+    }
+
+    /// Ledger -> enrich -> encode for a COLLATERAL RETURN: the bytes carry the
+    /// collateral return's own `TxOut`.
+    #[test]
+    fn collateral_return_boot_attrs_failure_reaches_the_wire_with_its_txout() {
+        let col_ret = byron_output_with_hd_payload(65);
+        let body = dugite_primitives::transaction::TransactionBody {
+            collateral_return: Some(col_ret.clone()),
+            ..Default::default()
+        };
+        let tx = minimal_tx(body);
+        let (indices, bytes) = boot_attrs_failure_through_the_wire(&tx);
+        assert_eq!(
+            indices,
+            vec![dugite_ledger::validation::COLLATERAL_RETURN_OUTPUT_INDEX]
+        );
+        assert_eq!(
+            hex::encode(&bytes),
+            hex::encode(expected_boot_attrs_failure(&[&col_ret])),
+            "the wire failure must list exactly the collateral return's TxOut"
+        );
+    }
+
+    /// Regular outputs over the cap come first and the collateral return last,
+    /// in the ledger's index list AND on the wire (Haskell `filter`s
+    /// `allOutputs`, the outputs followed by the collateral return).
+    #[test]
+    fn regular_outputs_precede_the_collateral_return_on_the_wire() {
+        let out0 = byron_output_with_hd_payload(65);
+        let out2 = byron_output_with_hd_payload(80);
+        let col_ret = byron_output_with_hd_payload(70);
+        let mut small = out0.clone();
+        small.address = dugite_primitives::address::Address::Enterprise(
+            dugite_primitives::address::EnterpriseAddress {
+                network: dugite_primitives::network::NetworkId::Mainnet,
+                payment: dugite_primitives::credentials::Credential::VerificationKey(
+                    dugite_primitives::hash::Hash28::from_bytes([0x11; 28]),
+                ),
+            },
+        );
+        let body = dugite_primitives::transaction::TransactionBody {
+            outputs: vec![out0.clone(), small, out2.clone()],
+            collateral_return: Some(col_ret.clone()),
+            ..Default::default()
+        };
+        let tx = minimal_tx(body);
+        let (indices, bytes) = boot_attrs_failure_through_the_wire(&tx);
+        assert_eq!(
+            indices,
+            vec![
+                0,
+                2,
+                dugite_ledger::validation::COLLATERAL_RETURN_OUTPUT_INDEX
+            ],
+            "regular indices ascending, the sentinel last"
+        );
+        assert_eq!(
+            hex::encode(&bytes),
+            hex::encode(expected_boot_attrs_failure(&[&out0, &out2, &col_ret])),
+            "wire order: out 0, out 2, then the collateral return"
+        );
+    }
+
     /// `BabbageOutputTooSmallUTxO` must aggregate every offending
     /// `ValidationError::OutputTooSmall` occurrence from ONE
     /// `validate_transaction` call into a single typed arm, re-encoding
