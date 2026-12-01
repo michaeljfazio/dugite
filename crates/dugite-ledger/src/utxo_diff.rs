@@ -152,6 +152,7 @@ impl DiffSeq {
     /// Clear all diffs.
     pub fn clear(&mut self) {
         self.diffs.clear();
+        self.era_transition_diff = UtxoDiff::new();
     }
 }
 

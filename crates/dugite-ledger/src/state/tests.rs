@@ -21736,7 +21736,24 @@ fn era_transition_byron_output(addr_type: u32, lovelace: u64) -> TransactionOutp
     oe.array(2).unwrap();
     oe.tag(minicbor::data::Tag::new(24)).unwrap();
     oe.bytes(&inner).unwrap();
-    oe.u32(0xDEAD_BEEFu32).unwrap();
+    // The checksum is the real CRC-32/ISO-HDLC of the inner payload: the
+    // strict Byron address decoder refuses any other value, and an address it
+    // refuses is no longer recognised as a redeem (AVVM) address.
+    let crc = {
+        let mut crc = 0xFFFF_FFFFu32;
+        for b in &inner {
+            crc ^= u32::from(*b);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    };
+    oe.u32(crc).unwrap();
     TransactionOutput {
         address: Address::Byron(ByronAddress { payload: outer }),
         value: Value::lovelace(lovelace),
@@ -21754,30 +21771,49 @@ fn era_transition_input(tag: u8) -> TransactionInput {
     }
 }
 
-/// `from` ledger with `entries` live, a seq anchored on it, then ONE `to`-era
-/// block applied (the fork block). Returns (forward state, seq).
-fn apply_fork_block_over_utxo(
+/// A ledger in era `from` with `entries` live (optionally in an attached LSM
+/// store, as the node runs), a seq anchored on it, then the FORK block (era
+/// `to`, the first block of epoch 1, as every real HFC fork is) and one more
+/// `to`-era block. Returns (forward state, seq, fork block hash, anchor
+/// reserves).
+fn apply_fork_blocks_over_utxo(
     from: Era,
     to: Era,
     entries: &[(TransactionInput, TransactionOutput)],
-) -> (LedgerState, crate::ledger_seq::LedgerSeq) {
+    lsm: bool,
+) -> (LedgerState, crate::ledger_seq::LedgerSeq, Hash32, Lovelace) {
     let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
     state.era = from;
+    // Epoch 0 -> 1 at slot 100: the fork block is an epoch boundary block.
+    state.shelley_transition_epoch = 0;
+    state.epoch_length = 100;
+    if lsm {
+        state
+            .utxo
+            .utxo_set
+            .attach_store(crate::utxo_store::UtxoStore::new_temp().unwrap());
+    }
     for (i, o) in entries {
         state.utxo.utxo_set.insert(i.clone(), o.clone());
     }
+    let anchor_reserves = state.epochs.reserves;
     let mut seq = crate::ledger_seq::LedgerSeq::with_defaults(state.clone_without_utxos(), 100);
-    let mut blk = make_test_block(100, 1, Hash32::ZERO, vec![]);
-    blk.era = to;
-    let d = state
-        .apply_block_with_delta(&blk, BlockValidationMode::ApplyOnly)
-        .expect("fork block applies");
-    seq.push(d);
-    (state, seq)
+    let mut fork = make_test_block(100, 1, Hash32::ZERO, vec![]);
+    fork.era = to;
+    let mut next = make_test_block(101, 2, *fork.hash(), vec![]);
+    next.era = to;
+    for blk in [&fork, &next] {
+        let d = state
+            .apply_block_with_delta(blk, BlockValidationMode::ApplyOnly)
+            .expect("block applies");
+        seq.push(d);
+    }
+    (state, seq, *fork.hash(), anchor_reserves)
 }
 
-#[test]
-fn rollback_across_byron_to_shelley_restores_zero_value_txouts() {
+/// Byron->Shelley: the zero-value TxOut and the reserves, across a rollback to
+/// the fork block itself and then to the anchor (before the fork).
+fn byron_to_shelley_rollback_case(lsm: bool) {
     let zero = (
         era_transition_input(0x0A),
         era_transition_byron_output(0, 0),
@@ -21787,14 +21823,30 @@ fn rollback_across_byron_to_shelley_restores_zero_value_txouts() {
         era_transition_byron_output(0, 5_000_000),
     );
     let entries = [zero.clone(), live.clone()];
-    let (mut state, mut seq) = apply_fork_block_over_utxo(Era::Byron, Era::Shelley, &entries);
-    let reserves_before = state.epochs.reserves;
-    assert!(
-        state.utxo.utxo_set.lookup(&zero.0).is_none(),
-        "sanity: zero-value TxOut purged forward"
+    let (mut state, mut seq, fork_hash, anchor_reserves) =
+        apply_fork_blocks_over_utxo(Era::Byron, Era::Shelley, &entries, lsm);
+    // Forward: purged, and reserves = maxLovelaceSupply - sumCoinUTxO(live).
+    let reserves_forward = state.epochs.reserves;
+    assert_eq!(
+        reserves_forward.0,
+        state.max_lovelace_supply - 5_000_000,
+        "forward reserves"
     );
-    assert!(state.utxo.utxo_set.lookup(&live.0).is_some());
+    assert!(state.utxo.utxo_set.lookup(&zero.0).is_none());
+    assert_eq!(state.utxo.utxo_set.len(), 1);
 
+    // Partial rollback to the fork block: the purge stays in force.
+    let n = state
+        .rollback_via_seq(&mut seq, &Point::Specific(SlotNo(100), fork_hash))
+        .expect("the fork block is in the window");
+    assert_eq!(n, 1);
+    assert!(state.utxo.utxo_set.lookup(&zero.0).is_none());
+    assert_eq!(state.utxo.utxo_set.lookup(&live.0), Some(live.1.clone()));
+    assert_eq!(state.utxo.utxo_set.len(), 1);
+    assert_eq!(state.epochs.reserves, reserves_forward);
+
+    // Rollback past the fork: the purged entry is back, reserves are the
+    // anchor's.
     let n = state
         .rollback_via_seq(&mut seq, &Point::Origin)
         .expect("the anchor is in the window");
@@ -21805,14 +21857,13 @@ fn rollback_across_byron_to_shelley_restores_zero_value_txouts() {
         "rollback past the fork must restore the purged zero-value TxOut"
     );
     assert_eq!(state.utxo.utxo_set.lookup(&live.0), Some(live.1.clone()));
-    assert_ne!(
-        reserves_before, state.epochs.reserves,
-        "sanity: the fork changed reserves, the rollback restored them"
-    );
+    assert_eq!(state.utxo.utxo_set.len(), 2);
+    assert_eq!(state.epochs.reserves, anchor_reserves);
 }
 
-#[test]
-fn rollback_across_shelley_to_allegra_restores_avvm_utxos_and_reserves() {
+/// Shelley->Allegra: the AVVM UTxO and the reserves, across the same two
+/// rollbacks.
+fn shelley_to_allegra_rollback_case(lsm: bool) {
     let redeem = (
         era_transition_input(0x0C),
         era_transition_byron_output(2, 7_000_000),
@@ -21822,17 +21873,25 @@ fn rollback_across_shelley_to_allegra_restores_avvm_utxos_and_reserves() {
         era_transition_byron_output(0, 3_000_000),
     );
     let entries = [redeem.clone(), live.clone()];
-    let (mut state, mut seq) = apply_fork_block_over_utxo(Era::Shelley, Era::Allegra, &entries);
-    let reserves_anchor = seq.anchor_state().epochs.reserves;
-    assert!(
-        state.utxo.utxo_set.lookup(&redeem.0).is_none(),
-        "sanity: AVVM UTxO removed forward"
-    );
+    let (mut state, mut seq, fork_hash, anchor_reserves) =
+        apply_fork_blocks_over_utxo(Era::Shelley, Era::Allegra, &entries, lsm);
+    let reserves_forward = state.epochs.reserves;
     assert_eq!(
-        state.epochs.reserves.0,
-        reserves_anchor.0 + 7_000_000,
-        "sanity: AVVM coin returned to reserves forward"
+        reserves_forward.0,
+        anchor_reserves.0 + 7_000_000,
+        "forward: AVVM coin returned to reserves"
     );
+    assert!(state.utxo.utxo_set.lookup(&redeem.0).is_none());
+    assert_eq!(state.utxo.utxo_set.len(), 1);
+
+    let n = state
+        .rollback_via_seq(&mut seq, &Point::Specific(SlotNo(100), fork_hash))
+        .expect("the fork block is in the window");
+    assert_eq!(n, 1);
+    assert!(state.utxo.utxo_set.lookup(&redeem.0).is_none());
+    assert_eq!(state.utxo.utxo_set.lookup(&live.0), Some(live.1.clone()));
+    assert_eq!(state.utxo.utxo_set.len(), 1);
+    assert_eq!(state.epochs.reserves, reserves_forward);
 
     let n = state
         .rollback_via_seq(&mut seq, &Point::Origin)
@@ -21844,5 +21903,26 @@ fn rollback_across_shelley_to_allegra_restores_avvm_utxos_and_reserves() {
         "rollback past the fork must restore the AVVM redeem UTxO"
     );
     assert_eq!(state.utxo.utxo_set.lookup(&live.0), Some(live.1.clone()));
-    assert_eq!(state.epochs.reserves, reserves_anchor);
+    assert_eq!(state.utxo.utxo_set.len(), 2);
+    assert_eq!(state.epochs.reserves, anchor_reserves);
+}
+
+#[test]
+fn rollback_across_byron_to_shelley_restores_zero_value_txouts() {
+    byron_to_shelley_rollback_case(false);
+}
+
+#[test]
+fn rollback_across_byron_to_shelley_restores_zero_value_txouts_lsm_store() {
+    byron_to_shelley_rollback_case(true);
+}
+
+#[test]
+fn rollback_across_shelley_to_allegra_restores_avvm_utxos_and_reserves() {
+    shelley_to_allegra_rollback_case(false);
+}
+
+#[test]
+fn rollback_across_shelley_to_allegra_restores_avvm_utxos_and_reserves_lsm_store() {
+    shelley_to_allegra_rollback_case(true);
 }
