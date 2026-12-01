@@ -20253,3 +20253,109 @@ fn test_advance_past_ebb_leaves_the_ebbs_own_block_no() {
         0,
     );
 }
+
+// ---------------------------------------------------------------------------
+// The mark snapshot holds only credentials that carry stake.
+//
+// cardano-ledger rev 95b369053fd3. SNAP (`Shelley/Rules/Snap.hs` L77-104)
+// builds `ssStakeMark` with `snapShotFromInstantStake`
+// (`cardano-ledger-core/.../State/SnapShots.hs` L619-631), which resolves the
+// instant stake into an `ActiveStake`: a `VMap` of `StakeWithDelegation`
+// whose `swdStake :: NonZero (CompactForm Coin)` (`State/Stake.hs` L105).
+// `resolveActiveInstantStakeCredentials` (L220-246) keeps an account-only
+// credential only if `nonZero $ balance` succeeds. Stake and delegation share
+// one record, so a delegated credential with zero stake appears in neither
+// the stake map nor the delegation map, and a pool with no stake-holding
+// delegator has no pool-stake entry (`calculatePoolStake`, SnapShots.hs L640).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mark_snapshot_drops_delegations_of_zero_stake_credentials() {
+    let params = ProtocolParameters::mainnet_defaults();
+    let mut state = LedgerState::new(params);
+    state.epoch_length = 100;
+    state.shelley_transition_epoch = 0;
+    state.byron_epoch_length = 0;
+
+    let pool_p = Hash28::from_bytes([0x91; 28]);
+    let pool_q = Hash28::from_bytes([0x92; 28]);
+    let funded = Credential::VerificationKey(Hash28::from_bytes([0xA1; 28]));
+    let empty = Credential::VerificationKey(Hash28::from_bytes([0xA2; 28]));
+    let lone = Credential::VerificationKey(Hash28::from_bytes([0xA3; 28]));
+    let funded_key = credential_to_hash(&funded);
+    let empty_key = credential_to_hash(&empty);
+    let lone_key = credential_to_hash(&lone);
+
+    for pool_id in [pool_p, pool_q] {
+        let mut reward_addr = vec![0xe0u8];
+        reward_addr.extend_from_slice(&[0xBB; 28]);
+        Arc::make_mut(&mut state.certs.pool_params).insert(
+            pool_id,
+            PoolRegistration {
+                pool_id,
+                vrf_keyhash: Hash32::from_bytes([pool_id.as_ref()[0]; 32]),
+                pledge: Lovelace(0),
+                cost: Lovelace(340_000_000),
+                margin_numerator: 1,
+                margin_denominator: 100,
+                reward_account: reward_addr,
+                owners: vec![pool_id],
+                relays: vec![],
+                metadata_url: None,
+                metadata_hash: None,
+            },
+        );
+    }
+    // `funded` holds 5 ADA of UTxO stake; `empty` (pool P) and `lone`
+    // (pool Q) are registered, delegated, and hold nothing at all.
+    add_stake_utxo(&mut state, &funded, 5_000_000);
+    for (key, pool) in [
+        (funded_key, pool_p),
+        (empty_key, pool_p),
+        (lone_key, pool_q),
+    ] {
+        state.certs.reward_accounts.insert(key, Lovelace(0));
+        state.certs.delegations.insert(key, pool);
+    }
+    state.epochs.needs_stake_rebuild = false;
+
+    let b1 = make_test_block(50, 1, Hash32::ZERO, vec![]);
+    state
+        .apply_block(&b1, BlockValidationMode::ApplyOnly)
+        .unwrap();
+    let b2 = make_test_block(150, 2, *b1.hash(), vec![]);
+    state
+        .apply_block(&b2, BlockValidationMode::ApplyOnly)
+        .unwrap();
+    assert_eq!(state.epoch, EpochNo(1), "control: crossed one boundary");
+
+    let mark = state
+        .epochs
+        .snapshots
+        .mark
+        .as_ref()
+        .expect("the boundary captured a mark snapshot");
+    assert_eq!(
+        mark.stake_distribution.get(&funded_key),
+        Some(&Lovelace(5_000_000)),
+        "control: the funded credential is in the snapshot"
+    );
+    assert_eq!(mark.delegations.get(&funded_key), Some(&pool_p));
+    assert_eq!(
+        mark.delegations.get(&empty_key),
+        None,
+        "a zero-stake credential has no delegation in the mark snapshot"
+    );
+    assert_eq!(
+        mark.delegations.get(&lone_key),
+        None,
+        "a zero-stake credential has no delegation in the mark snapshot"
+    );
+    assert_eq!(mark.delegations.len(), mark.stake_distribution.len());
+    assert_eq!(mark.pool_stake.get(&pool_p), Some(&Lovelace(5_000_000)));
+    assert_eq!(
+        mark.pool_stake.get(&pool_q),
+        None,
+        "a pool whose only delegators hold no stake has no pool-stake entry"
+    );
+}
