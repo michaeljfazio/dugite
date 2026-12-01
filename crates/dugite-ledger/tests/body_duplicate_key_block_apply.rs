@@ -14,12 +14,14 @@
 //! control rows apply the same body without the repeat, so a refusal can only be the repeated key.
 
 use dugite_ledger::state::{BlockValidationMode, LedgerState};
-use dugite_primitives::address::{Address, ByronAddress};
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::protocol_params::ProtocolParameters;
 use dugite_primitives::transaction::{OutputDatum, TransactionInput, TransactionOutput};
 use dugite_primitives::value::Value;
 use dugite_serialization::{decode_block, decode_block_minimal};
+
+#[path = "common/byron_fixture.rs"]
+mod byron_fixture;
 
 const INPUT_ID: [u8; 32] = [0x77; 32];
 const INPUT_VALUE: u64 = 10_000_000;
@@ -212,9 +214,7 @@ fn block_bytes(era: &EraCase, shape: Shape) -> Vec<u8> {
 
 fn byron_out(lovelace: u64) -> TransactionOutput {
     TransactionOutput {
-        address: Address::Byron(ByronAddress {
-            payload: vec![0x82, 0x00, 0x01],
-        }),
+        address: byron_fixture::address(),
         value: Value::lovelace(lovelace),
         datum: OutputDatum::None,
         script_ref: None,
@@ -254,6 +254,12 @@ fn assert_decodes_and_applies(era: &EraCase, bytes: &[u8]) {
         assert_eq!(block.transactions.len(), 1, "{}: {mode}", era.name);
         // Inside the ttl window, and the header's claimed body size made the real one.
         block.header.slot = dugite_primitives::time::SlotNo(1);
+        // The spent input is at the fixture Byron address: the tx needs its witness.
+        let tx_hash = block.transactions[0].hash;
+        block.transactions[0]
+            .witness_set
+            .vkey_witnesses
+            .push(byron_fixture::witness(&tx_hash));
         block.header.body_size = (bytes.len() - 3 - header_len(era)) as u64;
         let mut ledger = ledger(era);
         ledger
