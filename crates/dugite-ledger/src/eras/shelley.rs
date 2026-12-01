@@ -115,7 +115,14 @@ fn drop_zero_value_byron_txouts(utxo: &mut UtxoSubState) {
     );
     let dropped = zero_inputs.len();
     for input in &zero_inputs {
-        utxo.utxo_set.remove(input);
+        // Record the removal in the block's diff (#1412): `on_era_transition`
+        // runs before the block's own diff exists, and a removal outside it is
+        // invisible to `rollback_via_seq` and to `LedgerSeq` reconstruction.
+        if let Some(output) = utxo.utxo_set.remove(input) {
+            utxo.diff_seq
+                .era_transition_diff
+                .record_delete(input.clone(), output);
+        }
     }
     if dropped > 0 {
         info!(
@@ -225,7 +232,12 @@ fn return_redeem_addrs_to_reserves(utxo: &mut UtxoSubState, epochs: &mut EpochSu
 
     // Phase 2: remove them from the UTxO set.
     for input in &redeem_inputs {
-        utxo.utxo_set.remove(input);
+        // Recorded in the block's diff (#1412), as in the zero-value purge.
+        if let Some(output) = utxo.utxo_set.remove(input) {
+            utxo.diff_seq
+                .era_transition_diff
+                .record_delete(input.clone(), output);
+        }
     }
 
     // Phase 3: credit the total coin to reserves.
