@@ -36,7 +36,7 @@ fn missing_input_spend() -> Transaction {
 }
 
 /// The real forge at `slot` (already known to be a leader slot), with `txs`.
-async fn forge_with(
+pub(super) async fn forge_with(
     h: &mut Harness,
     slot: u64,
     block_no: u64,

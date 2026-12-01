@@ -1028,10 +1028,7 @@ pub struct Node {
     defer_phase2_window: usize,
     /// The deferred (block, Phase-2 work items) accumulated under
     /// `defer_phase2_window`, drained by [`Self::flush_pending_phase2`].
-    pending_phase2: Vec<(
-        Box<dugite_primitives::block::Block>,
-        Vec<dugite_ledger::plutus::Phase2WorkItem>,
-    )>,
+    pending_phase2: Vec<PendingPhase2>,
     /// Exact ledger tip point immediately BEFORE the first block of the current
     /// deferred window was applied (the parent of `pending_phase2[0]`). On a
     /// deferred block-fatal at window index 0 this is the precise rollback
@@ -1299,6 +1296,34 @@ pub struct Node {
 }
 
 // ─── GsmActorParts ──────────────────────────────────────────────────────────
+
+/// A block applied to the ledger whose Plutus evaluation is deferred
+/// (`DUGITE_DEFER_PHASE2_WINDOW`), with what a refusal needs: the peer that
+/// served it and whether its body is proven bound to its header.
+///
+/// A deferred refusal must do what the synchronous ledger-failure path does
+/// (`reject_invalid_peer_block`: cache the hash, cut the selected chain back,
+/// report the peer), so the verdict has to carry the same inputs.
+struct PendingPhase2 {
+    block: Box<dugite_primitives::block::Block>,
+    items: Vec<dugite_ledger::plutus::Phase2WorkItem>,
+    peer: SocketAddr,
+    body_bound: bool,
+}
+
+/// What a deferred Phase-2 flush concluded about its window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase2FlushOutcome {
+    /// Every block of the window drained without a block-fatal error (or the
+    /// window was empty).
+    Confirmed,
+    /// A block was refused: it is cached invalid, the selected chain and the
+    /// ledger are back at its parent, and the peer is reported.
+    Rejected,
+    /// Shutdown interrupted the evaluation; the ledger is back at the window
+    /// anchor.
+    Cancelled,
+}
 
 /// Outcome of a `TriggeredFork` switch-plan execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5801,7 +5826,7 @@ impl Node {
                     // allow_cancel = false: this flush must COMPLETE (the window
                     // is small + memory-bounded), never observe its own shutdown
                     // signal and bail before persisting confirmed state.
-                    self.flush_pending_phase2(false).await;
+                    self.flush_pending_phase2(false, false).await;
                     break;
                 }
 
@@ -5855,7 +5880,7 @@ impl Node {
                             || self.pending_phase2.len() >= self.defer_phase2_window
                             || fetched_blocks_rx.is_empty())
                     {
-                        self.flush_pending_phase2(true).await;
+                        self.flush_pending_phase2(true, false).await;
                     }
                     // After the apply, if the queue is empty we are about to
                     // block waiting → starvation Ongoing. A FULL queue during
@@ -5877,7 +5902,7 @@ impl Node {
                         blocks_since_maintenance = 0;
                         // Confirm all deferred Plutus before maintenance flushes
                         // volatile→immutable so nothing un-confirmed is finalised.
-                        self.flush_pending_phase2(true).await;
+                        self.flush_pending_phase2(true, false).await;
                         self.run_background_maintenance().await;
                     }
                 }
@@ -5890,7 +5915,7 @@ impl Node {
                 _ = maintenance_ticker.tick() => {
                     blocks_since_maintenance = 0;
                     // Confirm deferred Plutus before the volatile→immutable flush.
-                    self.flush_pending_phase2(true).await;
+                    self.flush_pending_phase2(true, false).await;
                     self.run_background_maintenance().await;
                 }
 
@@ -7258,7 +7283,7 @@ impl Node {
         // the run loop). Cannot recurse: flush_pending_phase2 calls
         // handle_ledger_rollback, never apply_fork_switch_plan, and it empties
         // pending_phase2 before that call.
-        self.flush_pending_phase2(false).await;
+        self.flush_pending_phase2(false, true).await;
 
         // Chain selection determined a competing fork is strictly
         // preferred.  The VolatileDB chain switch is already
@@ -8637,15 +8662,39 @@ impl Node {
             // Track the running redeemer count so the run loop flushes by
             // work-item count (memory) before the block window fills.
             self.pending_phase2_items += deferred_items.len();
-            self.pending_phase2.push((Box::new(block), deferred_items));
+            self.pending_phase2.push(PendingPhase2 {
+                block: Box::new(block),
+                items: deferred_items,
+                peer: fetched.peer,
+                body_bound: body_bound_to_header,
+            });
         }
     }
 
     /// Drain the deferred Phase-2 (Plutus) window: evaluate every pooled block's
     /// work items on the memory-bounded pool, then apply each block's fatality
-    /// verdict in order. On a block-fatal collection error, roll the ledger back
-    /// to before that block and stop (mirrors the synchronous per-block `Err`
-    /// path, just deferred). A no-op when the window is empty.
+    /// verdict in order. On a block-fatal collection error, do what the
+    /// synchronous per-block `Err` path does, just deferred: cache the block
+    /// invalid, cut the selected chain and the ledger back to its parent, report
+    /// the peer that served it, and stop (see [`Self::reject_invalid_peer_block`]).
+    /// A no-op when the window is empty.
+    ///
+    /// The window's blocks are already stored in the ChainDB and selected as its
+    /// tip, so a refusal that rolled back only the ledger left the refused block
+    /// as the ChainDB tip: every later block then failed `connects_to_tip` and
+    /// the node stalled until a restart. Haskell never has that state because a
+    /// block joins the selected chain only after `validateCandidate` accepted
+    /// it, and on `ValidateLedgerError` it calls `addInvalidBlock` and truncates
+    /// the candidate to the last valid block (ouroboros-consensus 5.4.0.1,
+    /// `ChainDB/Impl/ChainSel.hs` 1318-1337, 1365-1370). `copyToImmutableDB`
+    /// likewise copies only blocks of the validated chain (`Impl/Background.hs`
+    /// 169-176); here the window is always flushed before
+    /// `run_background_maintenance`, so an unconfirmed block never reaches the
+    /// ImmutableDB.
+    ///
+    /// `in_fork_switch` is set when the flush runs ahead of a fork switch, whose
+    /// ChainDB selected chain is already the new fork: the refusal then moves
+    /// only the ledger and leaves the selected chain to the switch.
     ///
     /// Memory + cancel safety: the pooled eval is concurrency-capped and chunked
     /// (see [`dugite_ledger::plutus::run_phase2_parallel_pooled_cancellable`]) so
@@ -8659,15 +8708,24 @@ impl Node {
     /// Byte-exact: state was already applied in-order by `apply_fetched_block`;
     /// this only runs the deferred read-only fatality check whose decision is a
     /// pure function of each block's self-contained work items.
-    async fn flush_pending_phase2(&mut self, allow_cancel: bool) {
+    async fn flush_pending_phase2(
+        &mut self,
+        allow_cancel: bool,
+        in_fork_switch: bool,
+    ) -> Phase2FlushOutcome {
         if self.pending_phase2.is_empty() {
-            return;
+            return Phase2FlushOutcome::Confirmed;
         }
         let batch = std::mem::take(&mut self.pending_phase2);
         let anchor = self.pending_phase2_anchor.take();
         self.pending_phase2_items = 0;
         let n_blocks = batch.len();
-        let (blocks, items): (Vec<_>, Vec<_>) = batch.into_iter().unzip();
+        let mut blocks = Vec::with_capacity(n_blocks);
+        let mut items = Vec::with_capacity(n_blocks);
+        for pending in batch {
+            items.push(pending.items);
+            blocks.push((pending.block, pending.peer, pending.body_bound));
+        }
         let n_items: usize = items.iter().map(Vec::len).sum();
         let t_flush = std::time::Instant::now();
 
@@ -8706,7 +8764,7 @@ impl Node {
                     let _ = self.handle_ledger_rollback(&rb).await;
                 }
                 self.defer_phase2_window = 0;
-                return;
+                return Phase2FlushOutcome::Cancelled;
             }
         };
 
@@ -8716,40 +8774,70 @@ impl Node {
         // CollectError is the rejection point — identical to the block the
         // synchronous path would have rejected.
         let mut prev_confirmed: Option<dugite_primitives::block::Point> = anchor;
-        for (block, outcomes) in blocks.into_iter().zip(outcomes_per_block) {
+        for (idx, ((block, peer, body_bound), outcomes)) in
+            blocks.into_iter().zip(outcomes_per_block).enumerate()
+        {
             if let Err(e) = dugite_ledger::state::apply_phase2_outcomes(&block, outcomes) {
                 let fatal_slot = block.slot().0;
+                let bad_hash = *block.hash();
                 self.metrics
                     .block_apply_failures
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 error!(
+                    %peer,
                     slot = fatal_slot,
+                    hash = %bad_hash.to_hex(),
                     pooled_blocks = n_blocks,
-                    "Deferred Phase-2 (pooled) found a block-fatal error: {e} — rolling \
-                     the ledger back to the last confirmed block and disabling deferral. \
-                     The rejected block (and any later un-confirmed window blocks) are \
-                     undone; they are re-fetched and re-validated synchronously."
+                    "Deferred Phase-2 (pooled) found a block-fatal error: {e} — block \
+                     marked invalid, chain kept at the last confirmed block, peer \
+                     reported, deferral disabled. The window's later blocks are undone \
+                     with it."
                 );
+                // Disable further deferral for the remainder of this run so the
+                // blocks fetched next are validated synchronously (conservative).
+                self.defer_phase2_window = 0;
                 // Roll back to the last confirmed on-chain point (real slot+hash,
                 // never a slot-1 guess). This undoes the fatal block AND every
-                // later un-confirmed block in the window via the LedgerSeq path.
-                match prev_confirmed {
-                    Some(rb) => {
-                        let _ = self.handle_ledger_rollback(&rb).await;
-                    }
-                    None => {
-                        // No anchor (should not happen) — halt deferral; the
-                        // serial re-validation on restart/refetch is the backstop.
-                        error!(
-                            "Deferred Phase-2 fatal at window head with no anchor — \
-                             cannot roll back precisely; halting deferral."
-                        );
-                    }
+                // later un-confirmed block in the window.
+                let Some(parent) = prev_confirmed else {
+                    // No anchor. `apply_fetched_block` records the anchor before
+                    // it defers the first block of a window, so this cannot
+                    // happen; if it does the ledger cannot be put back at a
+                    // known point, and carrying on would leave it past a block
+                    // it must not hold.
+                    self.halt_ledger(
+                        "A deferred Phase-2 refusal has no window anchor to roll back to.",
+                        "Restart the node: it replays the volatile suffix with full validation.",
+                    );
+                    return Phase2FlushOutcome::Rejected;
+                };
+                // The same verdict the synchronous ledger-failure path reaches
+                // (`ChainSel.validateCandidate`, `ValidateLedgerError`): the
+                // block goes into the invalid-block set, the selected chain is
+                // cut back to its parent, and the peer that served it is
+                // reported. Rolling back the ledger alone left the refused
+                // block as the ChainDB tip, so every later block failed
+                // `connects_to_tip` and was skipped: a stall until restart.
+                if in_fork_switch {
+                    // The selected chain was already switched to the new fork,
+                    // so cutting it back to a point of the OLD chain would be
+                    // wrong. The switch rolls the ledger to the intersection
+                    // and replays the new fork with full validation, which
+                    // meets this block again if the fork holds it.
+                    self.refuse_deferred_block_off_chain(peer, bad_hash, body_bound, &parent)
+                        .await;
+                } else {
+                    self.reject_invalid_peer_block(
+                        peer,
+                        bad_hash,
+                        "deferred Phase-2 evaluation refused the block",
+                        &parent,
+                        body_bound,
+                    )
+                    .await;
                 }
-                // Disable further deferral for the remainder of this run so the
-                // re-fetched blocks are validated synchronously (conservative).
-                self.defer_phase2_window = 0;
-                return;
+                debug!(window_index = idx, "Deferred Phase-2 refusal handled");
+                return Phase2FlushOutcome::Rejected;
             }
             prev_confirmed = Some(dugite_primitives::block::Point::Specific(
                 block.slot(),
@@ -8763,6 +8851,31 @@ impl Node {
             elapsed_ms = t_flush.elapsed().as_millis() as u64,
             "Deferred Phase-2 window flushed (pooled, memory-bounded)"
         );
+        Phase2FlushOutcome::Confirmed
+    }
+
+    /// A deferred refusal found while a fork switch is running: the ChainDB
+    /// selected chain is already the new fork, so only the ledger is moved
+    /// (back to `parent`, from where the switch rolls it to the intersection)
+    /// and the verdict recorded. The hash is cached only for a body proven
+    /// bound to its header, as in [`Self::reject_invalid_peer_block`].
+    async fn refuse_deferred_block_off_chain(
+        &self,
+        peer: SocketAddr,
+        bad_hash: dugite_primitives::hash::Hash32,
+        body_bound: bool,
+        parent: &dugite_primitives::block::Point,
+    ) {
+        if body_bound {
+            if let Some(ref handle) = self.chain_sel_handle {
+                handle.invalid_cache.write().await.insert(
+                    bad_hash,
+                    "deferred Phase-2 evaluation refused the block".to_string(),
+                );
+            }
+        }
+        let _ = self.handle_ledger_rollback(parent).await;
+        self.report_peer_fault(peer);
     }
 
     // ─── run_background_maintenance() ────────────────────────────────────────
@@ -11742,6 +11855,8 @@ impl Node {
 
 #[cfg(test)]
 mod body_binding_tests;
+#[cfg(test)]
+mod deferred_phase2_tests;
 #[cfg(test)]
 mod era_tag_tests;
 #[cfg(test)]
