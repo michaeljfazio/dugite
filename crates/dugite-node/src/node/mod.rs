@@ -1320,6 +1320,12 @@ enum Phase2FlushOutcome {
     /// A block was refused: it is cached invalid, the selected chain and the
     /// ledger are back at its parent, and the peer is reported.
     Rejected,
+    /// As [`Self::Rejected`], found by the flush ahead of a fork switch, for a
+    /// block ON the new selected chain (at or below the intersection). The
+    /// selected chain and the ledger are cut back to its parent, which is
+    /// below the switch's intersection, so the switch plan no longer applies
+    /// and must be abandoned.
+    RejectedOnNewChain,
     /// Shutdown interrupted the evaluation; the ledger is back at the window
     /// anchor.
     Cancelled,
@@ -5826,7 +5832,7 @@ impl Node {
                     // allow_cancel = false: this flush must COMPLETE (the window
                     // is small + memory-bounded), never observe its own shutdown
                     // signal and bail before persisting confirmed state.
-                    self.flush_pending_phase2(false, false).await;
+                    self.flush_pending_phase2(false, None).await;
                     break;
                 }
 
@@ -5880,7 +5886,7 @@ impl Node {
                             || self.pending_phase2.len() >= self.defer_phase2_window
                             || fetched_blocks_rx.is_empty())
                     {
-                        self.flush_pending_phase2(true, false).await;
+                        self.flush_pending_phase2(true, None).await;
                     }
                     // After the apply, if the queue is empty we are about to
                     // block waiting → starvation Ongoing. A FULL queue during
@@ -5902,7 +5908,7 @@ impl Node {
                         blocks_since_maintenance = 0;
                         // Confirm all deferred Plutus before maintenance flushes
                         // volatile→immutable so nothing un-confirmed is finalised.
-                        self.flush_pending_phase2(true, false).await;
+                        self.flush_pending_phase2(true, None).await;
                         self.run_background_maintenance().await;
                     }
                 }
@@ -5915,7 +5921,7 @@ impl Node {
                 _ = maintenance_ticker.tick() => {
                     blocks_since_maintenance = 0;
                     // Confirm deferred Plutus before the volatile→immutable flush.
-                    self.flush_pending_phase2(true, false).await;
+                    self.flush_pending_phase2(true, None).await;
                     self.run_background_maintenance().await;
                 }
 
@@ -7262,7 +7268,10 @@ impl Node {
         //
         // A fork switch rolls the ledger backward through the volatile window,
         // which can include blocks whose deferred Plutus is still pending. This
-        // is the SOLE ledger-rollback path that can orphan a pending block: it
+        // is the ledger-rollback path that flushes a pending window first. (The
+        // forge fork path, in the block-production arm, also rolls the ledger
+        // back but does not flush: it runs at the tip, where deferral is not
+        // engaged.) This one
         // is reached both inline (an arriving block triggers the fork) and from
         // the run-loop LoE arm (a GDD/LoE advance unlocks a candidate). In
         // GENESIS mode especially, LoE/GDD makes such switches reachable while
@@ -7283,7 +7292,17 @@ impl Node {
         // the run loop). Cannot recurse: flush_pending_phase2 calls
         // handle_ledger_rollback, never apply_fork_switch_plan, and it empties
         // pending_phase2 before that call.
-        self.flush_pending_phase2(false, true).await;
+        //
+        // A refusal of a block the switch keeps (at or below the intersection)
+        // leaves the new selected chain through an invalid block: the flush has
+        // already cut it back, so the plan is moot. Continuing would roll the
+        // ledger "forward" to the intersection by re-applying the refused block
+        // without validation (the replay only covers blocks above it).
+        if self.flush_pending_phase2(false, Some(&rollback)).await
+            == Phase2FlushOutcome::RejectedOnNewChain
+        {
+            return ForkSwitchOutcome::Aborted;
+        }
 
         // Chain selection determined a competing fork is strictly
         // preferred.  The VolatileDB chain switch is already
@@ -8692,9 +8711,16 @@ impl Node {
     /// `run_background_maintenance`, so an unconfirmed block never reaches the
     /// ImmutableDB.
     ///
-    /// `in_fork_switch` is set when the flush runs ahead of a fork switch, whose
-    /// ChainDB selected chain is already the new fork: the refusal then moves
-    /// only the ledger and leaves the selected chain to the switch.
+    /// `fork_rollback` is `Some` when the flush runs ahead of a fork switch (the
+    /// plan's rolled-back hashes): the ChainDB selected chain is then already
+    /// the new fork. A refused block in that list is on the abandoned fork, so
+    /// only the verdict is recorded and the switch drops it. A refused block
+    /// NOT in the list is at or below the intersection, on the new selected
+    /// chain too: the chain is cut back to its parent exactly as outside a
+    /// switch, and [`Phase2FlushOutcome::RejectedOnNewChain`] tells the switch
+    /// to abandon its plan. Moving only the ledger there would let the switch's
+    /// rollback to the intersection re-apply the refused block unvalidated
+    /// (the replay covers only blocks above the intersection).
     ///
     /// Memory + cancel safety: the pooled eval is concurrency-capped and chunked
     /// (see [`dugite_ledger::plutus::run_phase2_parallel_pooled_cancellable`]) so
@@ -8711,7 +8737,7 @@ impl Node {
     async fn flush_pending_phase2(
         &mut self,
         allow_cancel: bool,
-        in_fork_switch: bool,
+        fork_rollback: Option<&[dugite_primitives::hash::Hash32]>,
     ) -> Phase2FlushOutcome {
         if self.pending_phase2.is_empty() {
             return Phase2FlushOutcome::Confirmed;
@@ -8789,24 +8815,39 @@ impl Node {
                     hash = %bad_hash.to_hex(),
                     pooled_blocks = n_blocks,
                     "Deferred Phase-2 (pooled) found a block-fatal error: {e} — block \
-                     marked invalid, chain kept at the last confirmed block, peer \
+                     marked invalid, ledger rolled back to the block's parent, peer \
                      reported, deferral disabled. The window's later blocks are undone \
                      with it."
                 );
                 // Disable further deferral for the remainder of this run so the
                 // blocks fetched next are validated synchronously (conservative).
                 self.defer_phase2_window = 0;
-                // Roll back to the last confirmed on-chain point (real slot+hash,
-                // never a slot-1 guess). This undoes the fatal block AND every
-                // later un-confirmed block in the window.
-                let Some(parent) = prev_confirmed else {
-                    // No anchor. `apply_fetched_block` records the anchor before
-                    // it defers the first block of a window, so this cannot
-                    // happen; if it does the ledger cannot be put back at a
-                    // known point, and carrying on would leave it past a block
-                    // it must not hold.
+                // The refused block's parent: a real on-chain point (slot+hash,
+                // never a slot-1 guess). It is the previous window entry when
+                // that entry is the block's predecessor; if the defer gate flipped
+                // mid-window, blocks applied synchronously sit between the two,
+                // and cutting back to the previous entry would drop valid
+                // blocks, so the parent is looked up by the block's own
+                // `prev_hash`.
+                let prev_hash = *block.prev_hash();
+                let parent = match prev_confirmed {
+                    Some(ref p) if p.hash() == Some(&prev_hash) => Some(p.clone()),
+                    _ if prev_hash == dugite_primitives::hash::Hash32::ZERO => {
+                        Some(dugite_primitives::block::Point::Origin)
+                    }
+                    _ => self
+                        .chain_db
+                        .read()
+                        .await
+                        .canonical_point_slot(&prev_hash)
+                        .map(|slot| dugite_primitives::block::Point::Specific(slot, prev_hash)),
+                };
+                let Some(parent) = parent else {
+                    // The parent's slot is unknown, so the ledger cannot be put
+                    // back at a known point; carrying on would leave it past a
+                    // block it must not hold.
                     self.halt_ledger(
-                        "A deferred Phase-2 refusal has no window anchor to roll back to.",
+                        "A deferred Phase-2 refusal could not locate the refused block's parent.",
                         "Restart the node: it replays the volatile suffix with full validation.",
                     );
                     return Phase2FlushOutcome::Rejected;
@@ -8818,12 +8859,13 @@ impl Node {
                 // reported. Rolling back the ledger alone left the refused
                 // block as the ChainDB tip, so every later block failed
                 // `connects_to_tip` and was skipped: a stall until restart.
-                if in_fork_switch {
-                    // The selected chain was already switched to the new fork,
-                    // so cutting it back to a point of the OLD chain would be
-                    // wrong. The switch rolls the ledger to the intersection
-                    // and replays the new fork with full validation, which
-                    // meets this block again if the fork holds it.
+                let on_abandoned_fork =
+                    fork_rollback.is_some_and(|rollback| rollback.contains(&bad_hash));
+                if on_abandoned_fork {
+                    // The selected chain is already the new fork, which does not
+                    // hold this block; the switch rolls the ledger to the
+                    // intersection and replays the new fork with full
+                    // validation.
                     self.refuse_deferred_block_off_chain(peer, bad_hash, body_bound, &parent)
                         .await;
                 } else {
@@ -8835,6 +8877,9 @@ impl Node {
                         body_bound,
                     )
                     .await;
+                }
+                if fork_rollback.is_some() && !on_abandoned_fork {
+                    return Phase2FlushOutcome::RejectedOnNewChain;
                 }
                 debug!(window_index = idx, "Deferred Phase-2 refusal handled");
                 return Phase2FlushOutcome::Rejected;
@@ -8854,10 +8899,10 @@ impl Node {
         Phase2FlushOutcome::Confirmed
     }
 
-    /// A deferred refusal found while a fork switch is running: the ChainDB
-    /// selected chain is already the new fork, so only the ledger is moved
-    /// (back to `parent`, from where the switch rolls it to the intersection)
-    /// and the verdict recorded. The hash is cached only for a body proven
+    /// A deferred refusal of a block on the fork a switch abandons: the ChainDB
+    /// selected chain is already the new fork, which does not hold the block, so
+    /// only the ledger is moved (back to `parent`, from where the switch rolls
+    /// it to the intersection) and the verdict recorded. The hash is cached only for a body proven
     /// bound to its header, as in [`Self::reject_invalid_peer_block`].
     async fn refuse_deferred_block_off_chain(
         &self,
@@ -8874,7 +8919,12 @@ impl Node {
                 );
             }
         }
-        let _ = self.handle_ledger_rollback(parent).await;
+        if !self.handle_ledger_rollback(parent).await {
+            self.halt_ledger(
+                "A deferred Phase-2 refusal could not roll the ledger back to the refused block's parent.",
+                "Restart the node: it replays the volatile suffix with full validation.",
+            );
+        }
         self.report_peer_fault(peer);
     }
 

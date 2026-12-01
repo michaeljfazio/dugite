@@ -145,7 +145,7 @@ async fn a_confirmed_window_is_left_alone() {
         "control: the block is deferred"
     );
 
-    let out = h.node.flush_pending_phase2(false, false).await;
+    let out = h.node.flush_pending_phase2(false, None).await;
 
     assert_eq!(out, Phase2FlushOutcome::Confirmed);
     assert_eq!(h.ledger_tip_point().await, point((b.slot().0, *b.hash())));
@@ -166,7 +166,7 @@ async fn a_refused_deferred_block_is_marked_invalid_and_the_chain_cut_back() {
     poison(&mut h, 0);
     assert_eq!(h.chain_db_tip_point().await, point((b.slot().0, *b.hash())));
 
-    let out = h.node.flush_pending_phase2(false, false).await;
+    let out = h.node.flush_pending_phase2(false, None).await;
 
     assert_eq!(out, Phase2FlushOutcome::Rejected);
     assert_eq!(h.ledger_tip_point().await, point(a), "ledger back at A");
@@ -191,7 +191,7 @@ async fn the_node_still_follows_the_chain_after_a_deferred_refusal() {
     let (mut h, a) = deferring_harness().await;
     let b = deliver_deferred(&mut h, a, 2, Some(utxo(0x46))).await;
     poison(&mut h, 0);
-    h.node.flush_pending_phase2(false, false).await;
+    h.node.flush_pending_phase2(false, None).await;
 
     let (c_slot, c_cbor) = h
         .honest_leader_block(
@@ -228,7 +228,7 @@ async fn only_the_refused_block_of_a_window_is_marked_invalid() {
     assert_eq!(h.node.pending_phase2.len(), 3);
     poison(&mut h, 1);
 
-    let out = h.node.flush_pending_phase2(false, false).await;
+    let out = h.node.flush_pending_phase2(false, None).await;
 
     assert_eq!(out, Phase2FlushOutcome::Rejected);
     assert_eq!(h.ledger_tip_point().await, point(p1), "B1 stays confirmed");
@@ -239,25 +239,192 @@ async fn only_the_refused_block_of_a_window_is_marked_invalid() {
     assert_peer_reported_once(&mut h);
 }
 
-/// A refusal found by the flush a fork switch runs first: the selected chain
-/// is already the new fork, so it is not cut back, but the verdict is the
-/// same: B is cached invalid, the ledger is back at its parent for the switch
-/// to roll on, and the peer is reported.
+// ─── real fork switches ─────────────────────────────────────────────────────
+//
+// The flush a fork switch runs first meets a selected chain that is already the
+// new fork. Where the refused block sits relative to the intersection decides
+// what is safe: on the abandoned fork the switch drops it; at or below the
+// intersection it is on the NEW chain too, and the switch's rollback to the
+// intersection would re-apply it without validation (the replay covers only
+// blocks above the intersection) unless the flush cuts the chain back.
+
+async fn spent(h: &Harness, n: u8) -> bool {
+    !h.node
+        .ledger_state
+        .read()
+        .await
+        .utxo
+        .utxo_set
+        .contains(&utxo(n))
+}
+
+/// A deferred window `[B, C, D]` on `A` (block numbers 2, 3, 4), then a
+/// competing branch off window block `fork_from` (0 = B, 1 = C) that ends one
+/// block longer than D, so its last block triggers the switch. Returns the
+/// window blocks and the triggering block's slot and bytes.
+async fn window_then_fork(
+    h: &mut Harness,
+    a: (u64, Hash32),
+    fork_from: usize,
+) -> (Vec<Block>, (u64, Vec<u8>)) {
+    let b = deliver_deferred(h, a, 2, Some(utxo(0x46))).await;
+    let c = deliver_deferred(h, (b.slot().0, *b.hash()), 3, Some(utxo(0x47))).await;
+    let d = deliver_deferred(h, (c.slot().0, *c.hash()), 4, Some(utxo(0x48))).await;
+    assert_eq!(
+        h.node.pending_phase2.len(),
+        3,
+        "control: B, C and D pending"
+    );
+    let window = vec![b, c, d];
+    let parent_block_no = 2 + fork_from as u64;
+    let mut prev = *window[fork_from].hash();
+    // The first fork block is far enough after D that it cannot win a
+    // tiebreak: it is a side fork. The last one makes the branch longest.
+    let mut from = window[2].slot().0 + 20;
+    let mut last = None;
+    for block_no in (parent_block_no + 1)..=5 {
+        let (slot, cbor) = h
+            .honest_leader_block(Era::Conway, PV, from, from + 300, block_no, prev)
+            .await;
+        if block_no == 5 {
+            last = Some((slot, cbor));
+            break;
+        }
+        let blk = h.deliver(&cbor).await;
+        assert_eq!(
+            h.ledger_tip_point().await,
+            point((window[2].slot().0, *window[2].hash())),
+            "control: the fork block is a side fork"
+        );
+        prev = *blk.hash();
+        from = slot + 1;
+    }
+    (window, last.expect("the branch reaches block number 5"))
+}
+
+/// Control: the real switch with a clean window ends on the new branch.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_refusal_during_a_fork_switch_leaves_the_selected_chain_to_the_switch() {
+async fn a_real_fork_switch_over_a_clean_window_completes() {
     let (mut h, a) = deferring_harness().await;
-    let b = deliver_deferred(&mut h, a, 2, Some(utxo(0x46))).await;
+    let (_window, (slot, cbor)) = window_then_fork(&mut h, a, 0).await;
+    let tip = h.deliver(&cbor).await;
+    assert_eq!(h.ledger_tip_point().await, point((slot, *tip.hash())));
+    assert_eq!(h.chain_db_tip_point().await, h.ledger_tip_point().await);
+    assert!(h.node.pending_phase2.is_empty());
+}
+
+/// The refused block (C) is on the fork the switch abandons: it is cached
+/// invalid and the switch completes onto the new branch.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_on_the_abandoned_fork_lets_the_switch_complete() {
+    let (mut h, a) = deferring_harness().await;
+    let (window, (slot, cbor)) = window_then_fork(&mut h, a, 0).await;
+    poison(&mut h, 1);
+    let tip = h.deliver(&cbor).await;
+
+    assert!(
+        h.is_marked_invalid(window[1].hash()).await,
+        "C is cached invalid"
+    );
+    assert!(!h.is_marked_invalid(window[0].hash()).await, "B is not");
+    assert_eq!(h.ledger_tip_point().await, point((slot, *tip.hash())));
+    assert_eq!(h.chain_db_tip_point().await, h.ledger_tip_point().await);
+    assert_peer_reported_once(&mut h);
+}
+
+/// The refused block (B) is the fork's intersection: it is on the new
+/// selected chain too. It must not be adopted: the chain and the ledger are
+/// cut back to its parent, its spend is not in the ledger, and the node
+/// follows an honest sibling afterwards.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_at_the_intersection_is_not_adopted_by_the_switch() {
+    let (mut h, a) = deferring_harness().await;
+    let (window, (_slot, cbor)) = window_then_fork(&mut h, a, 0).await;
     poison(&mut h, 0);
+    h.deliver(&cbor).await;
 
-    let out = h.node.flush_pending_phase2(false, true).await;
-
-    assert_eq!(out, Phase2FlushOutcome::Rejected);
-    assert_eq!(h.ledger_tip_point().await, point(a));
+    assert!(
+        h.is_marked_invalid(window[0].hash()).await,
+        "B is cached invalid"
+    );
+    assert!(
+        !spent(&h, 0x46).await,
+        "B's spend must not be in the ledger"
+    );
+    assert_eq!(h.ledger_tip_point().await, point(a), "ledger at B's parent");
     assert_eq!(
         h.chain_db_tip_point().await,
-        point((b.slot().0, *b.hash())),
-        "the switch owns the selected chain"
+        point(a),
+        "chain cut to B's parent"
     );
-    assert!(h.is_marked_invalid(b.hash()).await);
+    assert_eq!(h.node.ledger_halted(), None);
     assert_peer_reported_once(&mut h);
+
+    let from = window[0].slot().0 + 1;
+    let (bp_slot, bp_cbor) = h
+        .honest_leader_block(Era::Conway, PV, from, from + 100, 2, a.1)
+        .await;
+    let bp = h.deliver(&bp_cbor).await;
+    assert_eq!(h.ledger_tip_point().await, point((bp_slot, *bp.hash())));
+    assert_eq!(h.chain_db_tip_point().await, h.ledger_tip_point().await);
+}
+
+/// The refused block (B) is strictly below the intersection (C): same
+/// outcome, and C, which was valid, is not blamed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_below_the_intersection_is_not_adopted_by_the_switch() {
+    let (mut h, a) = deferring_harness().await;
+    let (window, (_slot, cbor)) = window_then_fork(&mut h, a, 1).await;
+    poison(&mut h, 0);
+    h.deliver(&cbor).await;
+
+    assert!(
+        h.is_marked_invalid(window[0].hash()).await,
+        "B is cached invalid"
+    );
+    assert!(
+        !h.is_marked_invalid(window[1].hash()).await,
+        "C is only undone"
+    );
+    assert!(
+        !spent(&h, 0x46).await,
+        "B's spend must not be in the ledger"
+    );
+    assert!(!spent(&h, 0x47).await, "nor C's");
+    assert_eq!(h.ledger_tip_point().await, point(a));
+    assert_eq!(h.chain_db_tip_point().await, point(a));
+    assert_eq!(h.node.ledger_halted(), None);
+    assert_peer_reported_once(&mut h);
+}
+
+/// A window entry whose parent is not the previous entry (the defer gate
+/// flipped mid-window, so a synchronously applied block sits between them):
+/// the chain is cut back to the refused block's own parent, not past the
+/// valid block before it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_cuts_back_to_the_refused_blocks_own_parent() {
+    let (mut h, a) = deferring_harness().await;
+    let b = deliver_deferred(&mut h, a, 2, Some(utxo(0x46))).await;
+    let pb = (b.slot().0, *b.hash());
+    // C is applied synchronously: deferral is off for it.
+    h.node.defer_phase2_window = 0;
+    let c = deliver_deferred(&mut h, pb, 3, Some(utxo(0x47))).await;
+    h.node.defer_phase2_window = 8;
+    assert_eq!(
+        h.node.pending_phase2.len(),
+        1,
+        "control: C was not deferred"
+    );
+    let pc = (c.slot().0, *c.hash());
+    let d = deliver_deferred(&mut h, pc, 4, Some(utxo(0x48))).await;
+    assert_eq!(h.node.pending_phase2.len(), 2, "control: B and D pending");
+    poison(&mut h, 1);
+
+    let out = h.node.flush_pending_phase2(false, None).await;
+
+    assert_eq!(out, Phase2FlushOutcome::Rejected);
+    assert!(h.is_marked_invalid(d.hash()).await, "D is refused");
+    assert!(!h.is_marked_invalid(c.hash()).await);
+    assert_eq!(h.ledger_tip_point().await, point(pc), "C stays applied");
+    assert_eq!(h.chain_db_tip_point().await, point(pc));
 }
