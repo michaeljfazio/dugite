@@ -289,9 +289,8 @@ fn decode_snapshot_new(
 /// cardano-ledger rev 95b369053fd3 (`State/SnapShots.hs` L280-294) encodes
 /// `StakePoolSnapShot` as `encodeListLen 11` in the order stake, stakeRatio,
 /// selfDelegatedOwners, selfDelegatedOwnersStake, vrf, blsKey, pledge, cost,
-/// margin, numDelegators, accountId. This decoder reads the 10-field
-/// cardano-node 11.0.1 form (no `blsKey`); the rev above is newer than that
-/// and is NOT decoded here.
+/// margin, numDelegators, accountId (cardano-node 11.2.x). The 10-field
+/// cardano-node 11.0.1 form has no `blsKey`. Both are decoded, by array length.
 ///
 /// Returns `(pool, bytes_consumed)`.
 fn decode_snapshot_pool(data: &[u8]) -> Result<(HaskellSnapShotPool, usize), SerializationError> {
@@ -414,15 +413,20 @@ fn decode_legacy_snapshot_pool(
     ))
 }
 
-/// New `StakePoolSnapShot` 10-field layout (cardano-node ≥ 11.0.1).
+/// New `StakePoolSnapShot`: the 10-field cardano-node 11.0.1 layout, or the
+/// 11-field cardano-node 11.2.x layout, which adds `spssBlsKey ::
+/// StrictMaybe BlsKeyState` between `spssVrf` and `spssPledge`
+/// (cardano-ledger-core 1.22.0.0; `State/SnapShots.hs` L280-294 at rev
+/// 95b369053fd3). The array length picks the layout; the BLS key is not
+/// carried by the ledger, so it is skipped.
 fn decode_new_snapshot_pool(
     data: &[u8],
     mut off: usize,
     arr_len: usize,
 ) -> Result<(HaskellSnapShotPool, usize), SerializationError> {
-    if arr_len != 10 {
+    if arr_len != 10 && arr_len != 11 {
         return Err(SerializationError::CborDecode(format!(
-            "StakePoolSnapShot: expected array(10), got array({arr_len})"
+            "StakePoolSnapShot: expected array(10) or array(11), got array({arr_len})"
         )));
     }
 
@@ -455,11 +459,18 @@ fn decode_new_snapshot_pool(
     let (vrf_hash, n) = decode_hash32(&data[off..])?;
     off += n;
 
-    // [5] spssPledge: uint
+    // [5] (array(11) only) spssBlsKey: StrictMaybe BlsKeyState = array(0) |
+    // array(1)[BlsKeyState] — skipped.
+    if arr_len == 11 {
+        let n = skip_cbor_value(&data[off..])?;
+        off += n;
+    }
+
+    // [5|6] spssPledge: uint
     let (pledge, n) = decode_uint(&data[off..])?;
     off += n;
 
-    // [6] spssCost: uint
+    // [6|7] spssCost: uint
     let (cost, n) = decode_uint(&data[off..])?;
     off += n;
 

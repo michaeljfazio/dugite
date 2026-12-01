@@ -287,9 +287,13 @@ fn decode_pstate(data: &[u8]) -> Result<(HaskellPState, usize), SerializationErr
     ))
 }
 
-/// Decode a `StakePoolState` (array of 9 or 10 fields).
+/// Decode a `StakePoolState` (array of 9, 10 or 11 fields).
 ///
-/// If 10 fields are present, the last field (delegators set) is skipped.
+/// If 10 fields are present, the last field (delegators set) is skipped. The
+/// cardano-node 11.2.x form is `array(11)`: it adds `spsBlsKey :: StrictMaybe
+/// BlsKeyState` right after `spsVrf` (cardano-ledger-core 1.22.0.0,
+/// `State/StakePool.hs` `EncCBOR StakePoolState` at rev 95b369053fd3), which is
+/// skipped here.
 fn decode_stake_pool_state(
     data: &[u8],
 ) -> Result<(HaskellStakePoolState, usize), SerializationError> {
@@ -297,15 +301,21 @@ fn decode_stake_pool_state(
 
     let (arr_len, n) = decode_array_len(&data[off..])?;
     off += n;
-    if arr_len != 9 && arr_len != 10 {
+    if !(9..=11).contains(&arr_len) {
         return Err(SerializationError::CborDecode(format!(
-            "StakePoolState: expected array(9) or array(10), got array({arr_len})"
+            "StakePoolState: expected array(9), array(10) or array(11), got array({arr_len})"
         )));
     }
 
     // [0] vrf_hash: bytes(32)
     let (vrf_hash, n) = decode_hash32(&data[off..])?;
     off += n;
+
+    // (array(11) only) spsBlsKey: StrictMaybe BlsKeyState — skipped.
+    if arr_len == 11 {
+        let n = skip_cbor_value(&data[off..])?;
+        off += n;
+    }
 
     // [1] pledge: uint
     let (pledge, n) = decode_uint(&data[off..])?;
@@ -400,8 +410,8 @@ fn decode_stake_pool_state(
     let (deposit, n) = decode_uint(&data[off..])?;
     off += n;
 
-    // [9] delegators set (only in array(10)) — skip
-    if arr_len == 10 {
+    // [9] delegators set (array(10) and array(11)) — skip
+    if arr_len >= 10 {
         let n = skip_cbor_value(&data[off..])?;
         off += n;
     }
@@ -1113,4 +1123,86 @@ fn decode_credential_coin_map(
     off += reader.finish(&data[off..])?;
 
     Ok((map, off))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_stake_pool_state;
+
+    /// `StrictMaybe BlsKeyState`, `SJust`: `array(1)[BlsKeyState]`,
+    /// `BlsKeyState = array(2)[BlsKey, EpochNo]`, `BlsKey = array(2)[bstr(96), bstr(48)]`
+    /// (`State/StakePool.hs` `EncCBOR BlsKey`, `EncCBOR BlsKeyState`).
+    fn some_bls_key() -> Vec<u8> {
+        let mut v = vec![0x81, 0x82, 0x82, 0x58, 0x60];
+        v.extend([0x11u8; 96]);
+        v.extend([0x58, 0x30]);
+        v.extend([0x22u8; 48]);
+        v.push(0x0a); // registered in epoch 10
+        v
+    }
+
+    /// `StakePoolState` fields after `spsVrf`, in `EncCBOR StakePoolState` order,
+    /// written by hand from the Haskell encoder (cardano-ledger rev 95b369053fd3):
+    /// pledge 1000, cost 340000, margin 3/20, account (key, 0xBB..), owners {},
+    /// relays [], metadata null, deposit 500000, delegators {}.
+    fn tail() -> Vec<u8> {
+        let mut v = vec![0x19, 0x03, 0xe8];
+        v.extend([0x1a, 0x00, 0x05, 0x30, 0x20]);
+        v.extend([0xd8, 0x1e, 0x82, 0x03, 0x14]);
+        v.extend([0x82, 0x00, 0x58, 0x1c]);
+        v.extend([0xBBu8; 28]);
+        v.extend([0xd9, 0x01, 0x02, 0x80]);
+        v.push(0x80);
+        v.push(0xf6);
+        v.extend([0x1a, 0x00, 0x07, 0xa1, 0x20]);
+        v.extend([0xd9, 0x01, 0x02, 0x80]);
+        v
+    }
+
+    fn pool_state(len: u8, bls: Option<Vec<u8>>) -> Vec<u8> {
+        let mut v = vec![0x80 | len, 0x58, 0x20];
+        v.extend([0x83u8; 32]);
+        if let Some(b) = bls {
+            v.extend(b);
+        }
+        v.extend(tail());
+        v
+    }
+
+    /// cardano-node 11.2.x writes `StakePoolState` as `array(11)` with `spsBlsKey` after
+    /// `spsVrf` (cardano-ledger-core 1.22.0.0); 11.0.1 wrote `array(10)` without it.
+    /// Every field after the key must decode the same from either layout.
+    #[test]
+    fn stake_pool_state_decodes_the_11_0_1_and_11_2_x_layouts() {
+        let layouts = [
+            ("11.0.1 array(10)", pool_state(10, None)),
+            (
+                "11.2.x array(11), SNothing",
+                pool_state(11, Some(vec![0x80])),
+            ),
+            (
+                "11.2.x array(11), SJust",
+                pool_state(11, Some(some_bls_key())),
+            ),
+        ];
+        for (name, bytes) in layouts {
+            let (p, consumed) =
+                decode_stake_pool_state(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(consumed, bytes.len(), "{name}: consumed every byte");
+            assert_eq!(p.vrf_hash.as_bytes(), &[0x83u8; 32], "{name}");
+            assert_eq!((p.pledge, p.cost), (1000, 340_000), "{name}");
+            assert_eq!((p.margin_num, p.margin_den), (3, 20), "{name}");
+            assert_eq!(p.reward_account[0], 0xE0, "{name}");
+            assert_eq!(&p.reward_account[1..], &[0xBBu8; 28], "{name}");
+            assert_eq!(p.deposit, 500_000, "{name}");
+        }
+    }
+
+    /// An `array(12)` is not any layout: refused, not guessed at.
+    #[test]
+    fn stake_pool_state_refuses_an_unknown_length() {
+        let mut bytes = pool_state(11, Some(vec![0x80]));
+        bytes[0] = 0x8c;
+        assert!(decode_stake_pool_state(&bytes).is_err());
+    }
 }

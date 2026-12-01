@@ -1396,3 +1396,75 @@ fn snapshot_pool_with_delegators_but_no_stake_keeps_its_delegator_facts() {
         );
     }
 }
+
+/// `StakePoolSnapShot` at cardano-node 11.2.x is `array(11)`: `spssBlsKey ::
+/// StrictMaybe BlsKeyState` sits between `spssVrf` and `spssPledge`
+/// (`State/SnapShots.hs` L280-294, cardano-ledger rev 95b369053fd3; the field came
+/// in with cardano-ledger-core 1.22.0.0, which cardano-api 11.11 and 11.12 require).
+/// The bytes are written by hand from that encoder, `SNothing` = `0x80`,
+/// `SJust x` = `0x81 <x>` (`encodeStrictMaybe`). Every field after the key must be
+/// read from the right offset, and a 11.0.1 `array(10)` must still decode.
+#[test]
+fn snapshot_pool_decodes_the_11_0_1_and_11_2_x_layouts() {
+    let pool_id = [0x92u8; 28];
+    let build = |len: u8, bls: Option<Vec<u8>>| -> Vec<u8> {
+        let mut pool: Vec<u8> = vec![0x80 | len];
+        pool.extend([0x1a, 0x00, 0x0f, 0x42, 0x40]); // [0] stake 1_000_000
+        pool.extend([0xd8, 0x1e, 0x82, 0x01, 0x02]); // [1] stakeRatio 1/2
+        pool.extend([0xd9, 0x01, 0x02, 0x80]); // [2] owners {}
+        pool.push(0x00); // [3] selfDelegatedOwnersStake
+        pool.extend([0x58, 0x20]); // [4] vrf
+        pool.extend([0x83u8; 32]);
+        if let Some(b) = bls {
+            pool.extend(b); // [5] spssBlsKey (11.2.x only)
+        }
+        pool.extend([0x19, 0x03, 0xe8]); // pledge 1000
+        pool.extend([0x1a, 0x00, 0x05, 0x30, 0x20]); // cost 340000
+        pool.extend([0xd8, 0x1e, 0x82, 0x03, 0x14]); // margin 3/20
+        pool.push(0x07); // numDelegators 7
+        pool.extend([0x82, 0x00, 0x58, 0x1c]); // accountId (key)
+        pool.extend([0xBBu8; 28]);
+        let mut snap: Vec<u8> = vec![0x82, 0xa0, 0xa1, 0x58, 0x1c];
+        snap.extend(pool_id);
+        snap.extend(&pool);
+        let mut data: Vec<u8> = vec![0x84];
+        for _ in 0..3 {
+            data.extend(&snap);
+        }
+        data.push(0x00);
+        data
+    };
+    let mut some_key = vec![0x81, 0x82, 0x82, 0x58, 0x60];
+    some_key.extend([0x11u8; 96]);
+    some_key.extend([0x58, 0x30]);
+    some_key.extend([0x22u8; 48]);
+    some_key.push(0x0a);
+
+    for (name, data) in [
+        ("11.0.1 array(10)", build(10, None)),
+        ("11.2.x array(11), SNothing", build(11, Some(vec![0x80]))),
+        ("11.2.x array(11), SJust", build(11, Some(some_key))),
+    ] {
+        let (snaps, consumed) = decode_snapshots(&data).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(consumed, data.len(), "{name}");
+        for s in [&snaps.mark, &snaps.set, &snaps.go] {
+            let p = s
+                .pool_params
+                .get(&dugite_primitives::hash::Hash28::from_bytes(pool_id))
+                .unwrap();
+            assert_eq!(p.vrf_hash.as_bytes(), &[0x83u8; 32], "{name}");
+            assert_eq!((p.pledge, p.cost), (1000, 340_000), "{name}");
+            assert_eq!((p.margin_num, p.margin_den), (3, 20), "{name}");
+            assert_eq!(p.num_delegators, Some(7), "{name}");
+            assert_eq!(&p.reward_account[1..], &[0xBBu8; 28], "{name}");
+        }
+    }
+
+    // array(12) is neither layout.
+    let mut bad = build(11, Some(vec![0x80]));
+    // The pool header byte follows `84 82 a0 a1 58 1c <28 bytes>`.
+    let header = 1 + 1 + 1 + 1 + 2 + 28;
+    assert_eq!(bad[header], 0x8b);
+    bad[header] = 0x8c;
+    assert!(decode_snapshots(&bad).is_err());
+}

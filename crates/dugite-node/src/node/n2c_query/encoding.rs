@@ -2271,7 +2271,7 @@ fn encode_relay_cbor(enc: &mut minicbor::Encoder<&mut Vec<u8>>, relay: &RelaySna
 /// ```text
 /// SnapShot = array(2)
 ///   [0] activeStake        Map< array(2)[cred_tag, hash28] , array(2)[swdStake, swdDelegation] >
-///   [1] stakePoolsSnapShot Map< pool_id28 , array(10) >
+///   [1] stakePoolsSnapShot Map< pool_id28 , array(11) >
 /// ```
 ///
 /// and each `stakePoolsSnapShot` value is
@@ -2282,12 +2282,23 @@ fn encode_relay_cbor(enc: &mut minicbor::Encoder<&mut Vec<u8>>, relay: &RelaySna
 ///   [2] selfDelegatedOwners       tag(258) array of hash28
 ///   [3] selfDelegatedOwnersStake  Coin
 ///   [4] vrf                       bytes(32)
-///   [5] pledge                    Coin
-///   [6] cost                      Coin
-///   [7] margin                    tag(30) array(2)[num, den]   -- lowest terms
-///   [8] numDelegators             uint
-///   [9] accountId                 array(2)[0|1, hash28]
+///   [5] blsKey                    StrictMaybe BlsKeyState: array(0) when absent
+///   [6] pledge                    Coin
+///   [7] cost                      Coin
+///   [8] margin                    tag(30) array(2)[num, den]   -- lowest terms
+///   [9] numDelegators             uint
+///   [10] accountId                array(2)[0|1, hash28]
 /// ```
+///
+/// **cardano-node 11.2.x form.** `[5] blsKey` is `spssBlsKey`, added in
+/// cardano-ledger-core 1.22.0.0; cardano-node 11.2.x (cardano-api 11.11 / 11.12
+/// require `cardano-ledger-core >= 1.22` / `>= 1.23`) writes `encodeListLen 11`
+/// (`State/SnapShots.hs` L280-294 at rev 95b369053fd3) with NO protocol-version
+/// or era gate. dugite tracks no BLS keys (a key can only be registered from
+/// Dijkstra), so every pool answers `SNothing`, which `encodeStrictMaybe` writes
+/// as `array(0)` = `0x80`. The 10-field layout described below is the cardano-node
+/// 11.0.1 capture; a 11.0.1 client decoding `array(11)` here fails its
+/// `decodeRecordNamedT "StakePoolSnapShot" (const 10)` size check.
 ///
 /// **HOW THIS SHAPE WAS ESTABLISHED, because it cannot be read off cardano-ledger.**
 /// dugite previously emitted `array(3)[stake_map, delegation_map, pool_params_map]` with
@@ -2377,11 +2388,11 @@ pub(crate) fn encode_snap_shot(
         enc.bytes(pool_id).ok();
     }
 
-    // [1] stakePoolsSnapShot: Map<pool_id, array(10)>
+    // [1] stakePoolsSnapShot: Map<pool_id, array(11)>
     enc.map(snap.pool_entries.len() as u64).ok();
     for pe in &snap.pool_entries {
         enc.bytes(&pe.pool_id).ok();
-        enc.array(10).ok();
+        enc.array(11).ok();
         enc.u64(pe.stake).ok();
         encode_rational(enc, pe.ratio_num, pe.ratio_den);
         enc.tag(minicbor::data::Tag::new(258)).ok();
@@ -2391,6 +2402,8 @@ pub(crate) fn encode_snap_shot(
         }
         enc.u64(pe.self_delegated_owners_stake).ok();
         enc.bytes(&pe.vrf_keyhash).ok();
+        // spssBlsKey = SNothing: `encodeStrictMaybe` writes `encodeListLen 0`.
+        enc.array(0).ok();
         enc.u64(pe.pledge).ok();
         enc.u64(pe.cost).ok();
         encode_rational(enc, pe.margin_num, pe.margin_den);
@@ -4635,6 +4648,12 @@ mod tests {
     ///                                       margin, numDelegators, accountId ]
     /// ```
     ///
+    /// The captured bytes are cardano-node 11.0.1's `array(10)` reply. cardano-node
+    /// 11.2.x writes `array(11)` (`spssBlsKey`, see [`encode_snap_shot`]); that one
+    /// field is the only difference, and it is taken from the Haskell encoder at rev
+    /// 95b369053fd3, not from a 11.2.x capture (none is available). The 11.0.1
+    /// bytes themselves stay a decoder fixture in `dugite-serialization`.
+    ///
     /// THIS TEST EXISTS TO FAIL LOUDLY ON A NODE BUMP. The field names beyond what
     /// cardano-cli renders are inferred labels for a pinned-revision record, not a
     /// documented upstream type — so if a future cardano-node changes this shape, the
@@ -4647,7 +4666,7 @@ mod tests {
     /// distinction #951 turned on (encoder and decoder agreeing on a WRONG order still
     /// round-trips; only an upstream-derived fixture catches it).
     #[test]
-    fn snap_shot_bytes_match_a_cardano_node_11_0_1_capture() {
+    fn snap_shot_bytes_match_the_11_2_x_encoder_over_the_11_0_1_capture() {
         use crate::node::n2c_query::types::{PoolSnapshotEntry, SnapshotStakeData};
 
         let hx = |h: &str| hex::decode(h).expect("fixture hex");
@@ -4690,8 +4709,11 @@ mod tests {
             "821b0004cbd15e726000581cd520c60eb7c1b62bbd8f2ad5ac1e36a1d3efb5ded9e42a8c22dfea3f",
             "a1",
             "581c6745303dc0604949ae78d7ee48aff63a4af0d39420ba92f5b4e386a1",
-            "8a1b00398dd06d5c8000d81e820305d901028000",
+            // `8b` = array(11): the 11.0.1 capture's `8a` plus the 11.2.x
+            // `spssBlsKey` field, `80` (`SNothing`), between vrf and pledge.
+            "8b1b00398dd06d5c8000d81e820305d901028000",
             "58207e07d1b302caefa4494d8b6bf82ae4b8bf87fc9abfbb514119fc604d5ff46ad3",
+            "80",
             "0000d81e8200010c8200581cd7cab9a64de7c2338fa4b7c160ebb21a703b2773c6c056f27c4105bc",
         );
         assert_eq!(
