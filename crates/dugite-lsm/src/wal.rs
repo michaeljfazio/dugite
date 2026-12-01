@@ -270,18 +270,24 @@ impl WalWriter {
         let had_writer = self.writer.take().is_some();
 
         // Delete all segment files
-        if let Ok(entries) = fs::read_dir(&self.wal_dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                if name.starts_with("wal-") && name.ends_with(".log") {
-                    match fs::remove_file(entry.path()) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => return Err(e.into()),
+        match fs::read_dir(&self.wal_dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry?;
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    if name.starts_with("wal-") && name.ends_with(".log") {
+                        match fs::remove_file(entry.path()) {
+                            Ok(()) => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(e) => return Err(e.into()),
+                        }
                     }
                 }
             }
+            // No directory: no segments.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
 
         // Start a fresh segment, unless the WAL never had a writer.
@@ -485,6 +491,17 @@ fn open_segment(wal_dir: &Path, segment_num: u64) -> Result<BufWriter<File>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A WAL directory that cannot be listed fails `clear`; the segments in
+    /// it are not known to be gone.
+    #[test]
+    fn test_clear_propagates_a_read_dir_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let not_a_dir = dir.path().join("wal");
+        fs::write(&not_a_dir, b"a file where the WAL directory should be").unwrap();
+        let mut wal = WalWriter::new(&not_a_dir, 1024, false).unwrap();
+        assert!(wal.clear().is_err());
+    }
 
     // ── log_batch tests ──────────────────────────────────────────────────
 

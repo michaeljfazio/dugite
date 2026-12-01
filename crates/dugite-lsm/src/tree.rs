@@ -246,6 +246,19 @@ impl LsmTree {
             }
         }
 
+        // Every snapshot run must open (page count, fence index, file length)
+        // while the old state is still intact: a corrupt snapshot is refused
+        // here, not discovered after `active/` is gone.
+        let config = LsmConfig::default();
+        for &(_, run_id) in &metadata.runs {
+            Run::open(&snapshots_dir.join(name), run_id, config.page_size).map_err(|e| {
+                Error::RunUnavailable {
+                    run_id,
+                    source: Box::new(e),
+                }
+            })?;
+        }
+
         // The highest next_run_id the replaced state could have used: its
         // manifest's, and one past any run file still on disk.
         let mut next_run_id = metadata.next_run_id;
@@ -262,8 +275,6 @@ impl LsmTree {
             }
         }
 
-        let config = LsmConfig::default();
-
         // From here the store is in neither state until the marker is gone.
         write_restore_marker(&db_path, config.fsync)?;
         snap_crash_point(SnapCrash::AfterMarker)?;
@@ -271,7 +282,12 @@ impl LsmTree {
         if active_dir.exists() {
             let mut removed = 0;
             for entry in fs::read_dir(&active_dir)? {
-                fs::remove_file(entry?.path())?;
+                let entry = entry?;
+                if entry.file_type()?.is_dir() {
+                    fs::remove_dir_all(entry.path())?;
+                } else {
+                    fs::remove_file(entry.path())?;
+                }
                 removed += 1;
                 if removed == 2 {
                     snap_crash_point(SnapCrash::MidWipe)?;
@@ -1302,8 +1318,7 @@ mod tests {
     /// A crash at each step of `open_snapshot`: the next plain open either
     /// is a typed error or is exactly the old state or exactly the
     /// snapshot's, never a mix, and a repeated `open_snapshot` completes it.
-    #[test]
-    fn test_open_snapshot_crash_at_each_step_never_mixes_states() {
+    fn crash_matrix(scenario: fn(&Path) -> (PathBuf, State, State)) {
         for point in [
             SnapCrash::AfterLock,
             SnapCrash::AfterMarker,
@@ -1313,7 +1328,7 @@ mod tests {
             SnapCrash::AfterManifest,
         ] {
             let base = tempfile::tempdir().unwrap();
-            let (db, old, snap) = snapshot_scenario(base.path());
+            let (db, old, snap) = scenario(base.path());
             arm(Some(point));
             assert!(LsmTree::open_snapshot(&db, "snap").is_err(), "{point:?}");
             arm(None);
@@ -1341,6 +1356,79 @@ mod tests {
             let tree = LsmTree::open(&db, quiet_config()).unwrap();
             assert_eq!(full_state(&tree).unwrap(), snap, "{point:?}: not completed");
         }
+    }
+
+    #[test]
+    fn test_open_snapshot_crash_at_each_step_never_mixes_states() {
+        crash_matrix(snapshot_scenario);
+    }
+
+    /// The old state's runs are a subset of the snapshot's (old {0},
+    /// snapshot {0, 1}) and its WAL holds an op: the shape in which a restore
+    /// that crashed after clearing the WAL used to open as the old state
+    /// without its WAL write, with the extra restored run deleted as an orphan.
+    #[test]
+    fn test_open_snapshot_crash_matrix_with_old_runs_a_subset_of_the_snapshots() {
+        crash_matrix(subset_scenario);
+    }
+
+    /// Old manifest {0} + a WAL op; snapshot "snap" {0, 1}. Returns
+    /// `(db, old state, snapshot state)`.
+    fn subset_scenario(base: &Path) -> (PathBuf, State, State) {
+        let db = base.join("db");
+        let snap;
+        {
+            let mut tree = LsmTree::open(&db, quiet_config()).unwrap();
+            flush_batches(&mut tree, 0..2);
+            snap = full_state(&tree).unwrap();
+            tree.save_snapshot("snap", "label").unwrap();
+        }
+        // Make the live manifest name only run 0.
+        let bytes = fs::read(db.join(MANIFEST_FILE)).unwrap();
+        let mut manifest = SnapshotMetadata::from_bytes(&bytes).unwrap();
+        manifest.runs.retain(|&(_, id)| id == 0);
+        assert_eq!(manifest.runs.len(), 1);
+        fs::write(db.join(MANIFEST_FILE), manifest.to_bytes().unwrap()).unwrap();
+        let old;
+        {
+            let mut tree = LsmTree::open(&db, quiet_config()).unwrap();
+            tree.insert(&Key::from([200, 0]), &Value::from([1]))
+                .unwrap();
+            old = full_state(&tree).unwrap();
+        }
+        assert_ne!(old, snap);
+        (db, old, snap)
+    }
+
+    /// A subdirectory in `active/` does not stop a restore.
+    #[test]
+    fn test_open_snapshot_tolerates_a_subdirectory_in_active() {
+        let base = tempfile::tempdir().unwrap();
+        let (db, _old, snap) = snapshot_scenario(base.path());
+        let sub = db.join("active").join("stray");
+        fs::create_dir_all(sub.join("nested")).unwrap();
+        fs::write(sub.join("nested").join("f"), b"x").unwrap();
+        drop(LsmTree::open_snapshot(&db, "snap").unwrap());
+        let tree = LsmTree::open(&db, quiet_config()).unwrap();
+        assert_eq!(full_state(&tree).unwrap(), snap);
+    }
+
+    /// A snapshot run that no longer opens is refused while the old state is
+    /// still intact.
+    #[test]
+    fn test_open_snapshot_refuses_a_corrupt_snapshot_run_and_keeps_the_old_state() {
+        let base = tempfile::tempdir().unwrap();
+        let (db, old, _snap) = snapshot_scenario(base.path());
+        let snap_dir = snapshot::snapshot_dir(&db).join("snap");
+        let data = fs::read_dir(&snap_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|e| e == "data"))
+            .expect("the snapshot holds a run");
+        truncate(&data, 0);
+        assert!(LsmTree::open_snapshot(&db, "snap").is_err());
+        let tree = LsmTree::open(&db, quiet_config()).unwrap();
+        assert_eq!(full_state(&tree).unwrap(), old);
     }
 
     /// An unknown snapshot name changes nothing.
