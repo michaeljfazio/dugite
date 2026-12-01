@@ -1325,6 +1325,13 @@ fn apply_sub_transactions(
         for (input, output) in &spent {
             // SUB the spent output's instant-stake (mirrors apply_utxo_changes
             // Phase 2 / apply_utxo_diff delete leg — #7).
+            //
+            // The pointer arms below are dead in production and unpinned here:
+            // Dijkstra follows Conway, whose `ConwayInstantStake` has no pointer
+            // map, and `ptr_stake_excluded` is always true from the Conway
+            // transition on, so `stake_routing` never returns `Pointer`. They
+            // route through `add_ptr_stake` / `sub_ptr_stake` (pinned in
+            // `state/tests.rs` and `ledger_seq.rs`) so no raw writer is left.
             let coin = output.value.coin.0;
             match stake_routing(&output.address, ptr_stake_excluded) {
                 StakeRouting::Credential(cred_hash) => {
