@@ -2957,6 +2957,7 @@ impl LedgerState {
             } else {
                 None
             },
+            ptr_stake_excluded: self.epochs.ptr_stake_excluded,
             opcert_counter_update,
         };
 
