@@ -122,7 +122,7 @@ fn out(address: Credential, value: Value) -> TransactionOutput {
         value,
         datum: OutputDatum::None,
         script_ref: None,
-        is_legacy: false,
+        is_legacy: true,
         raw_cbor: None,
     }
 }
@@ -341,6 +341,20 @@ fn control_with_a_cost_model_the_transaction_applies_and_is_admitted() {
         r.unwrap_or_else(|e| panic!("{row:?}: applies: {e}"));
         assert!(!ledger.utxo.utxo_set.contains(&b.spent), "{row:?}");
         admit(&b).unwrap_or_else(|e| panic!("{row:?}: admitted: {e:?}"));
+
+        // The `is_valid = false` twin: the script passes, so it is a tag
+        // mismatch in Haskell; what matters here is only that the cost model is
+        // not the reason it is refused.
+        let b = build(row, true, true, false);
+        let (_, r) = apply_one(&b, row);
+        // Applied today; once a tag mismatch is block-fatal it is refused as
+        // `PassedUnexpectedly`. Either way not as a collection error.
+        if let Err(e) = r {
+            assert!(
+                e.contains("PassedUnexpectedly") && !e.contains("Phase2CollectErrors"),
+                "{row:?}: refused as a tag mismatch, not for the cost model: {e}"
+            );
+        }
     }
 }
 
@@ -400,8 +414,12 @@ fn a_script_without_a_redeemer_refuses_the_block_in_every_era() {
             let label = format!("{row:?} is_valid={is_valid}");
             let e = r.expect_err(&format!("{label}: the block is refused"));
             assert!(
-                e.contains("edeemer"),
-                "{label}: refused for the redeemer: {e}"
+                e.contains("BlockTxValidationFailed") && e.contains("Missing Mint redeemer"),
+                "{label}: refused by Phase-1 for the missing redeemer: {e}"
+            );
+            assert!(
+                !e.contains("Phase2CollectErrors"),
+                "{label}: not a Phase-2 error: {e}"
             );
             assert!(ledger.utxo.utxo_set.contains(&b.spent), "{label}");
         }

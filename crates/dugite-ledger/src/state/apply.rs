@@ -486,6 +486,12 @@ fn apply_phase2_outcomes_with(
         // replay — correction 4) stay warn-and-trust. Alonzo blocks never arm
         // the time-translation horizon (correction 2) and keep warn-only
         // semantics for the remaining collect classes (no false fatality).
+        //
+        // `NoCostModel` is NOT decided here: the validator raises it before any
+        // script runs (`Phase2CollectError`, handled in
+        // `reject_or_tolerate_confirmed_tx_errors_with`, which refuses it in
+        // Alonzo as well). Only errors the evaluator raises reach this function,
+        // and those stay warn-only in Alonzo.
         if let Err(e) = &outcome.result {
             if e.is_eval_panic() {
                 warn!(
