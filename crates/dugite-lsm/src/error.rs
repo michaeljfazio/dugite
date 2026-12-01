@@ -36,8 +36,20 @@ pub enum Error {
     /// The manifest names a run that cannot be opened (its file is missing,
     /// truncated or corrupt). The tree is not opened without it: its keys
     /// would read as absent.
-    #[error("run {run_id} named by the manifest cannot be opened: {reason}")]
-    RunUnavailable { run_id: u64, reason: String },
+    #[error("run {run_id} named by the manifest cannot be opened: {source}")]
+    RunUnavailable {
+        run_id: u64,
+        #[source]
+        source: Box<Error>,
+    },
+
+    /// An `open_snapshot` restore began and did not finish: the store is
+    /// neither the state it had before nor the snapshot's. Run
+    /// `open_snapshot` again to complete it.
+    #[error(
+        "a snapshot restore was interrupted; the store is in neither state until it is completed"
+    )]
+    RestoreInProgress,
 
     /// Key is too large to fit in a single page.
     #[error("key too large: {size} bytes (max {max})")]
