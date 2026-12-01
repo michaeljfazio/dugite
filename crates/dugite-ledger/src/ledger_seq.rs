@@ -1373,7 +1373,6 @@ pub fn apply_delta_to_state(state: &mut LedgerState, delta: &LedgerDelta) {
 
 fn apply_utxo_diff(state: &mut LedgerState, diff: &UtxoDiff) {
     use crate::state::{stake_routing, StakeRouting};
-    use dugite_primitives::value::Lovelace;
 
     let ptr_stake_excluded = state.epochs.ptr_stake_excluded;
 
@@ -1400,12 +1399,7 @@ fn apply_utxo_diff(state: &mut LedgerState, diff: &UtxoDiff) {
         let coin = output.value.coin.0;
         match stake_routing(&output.address, ptr_stake_excluded) {
             StakeRouting::Credential(cred_hash) => {
-                *state
-                    .certs
-                    .stake_distribution
-                    .stake_map
-                    .entry(cred_hash)
-                    .or_insert(Lovelace(0)) += Lovelace(coin);
+                state.certs.stake_distribution.add_stake(cred_hash, coin);
             }
             StakeRouting::Pointer(ptr) => {
                 *state.epochs.ptr_stake.entry(ptr).or_insert(0) += coin;
@@ -1420,9 +1414,7 @@ fn apply_utxo_diff(state: &mut LedgerState, diff: &UtxoDiff) {
         let coin = output.value.coin.0;
         match stake_routing(&output.address, ptr_stake_excluded) {
             StakeRouting::Credential(cred_hash) => {
-                if let Some(stake) = state.certs.stake_distribution.stake_map.get_mut(&cred_hash) {
-                    stake.0 = stake.0.saturating_sub(coin);
-                }
+                state.certs.stake_distribution.sub_stake(&cred_hash, coin);
             }
             StakeRouting::Pointer(ptr) => {
                 if let Some(entry) = state.epochs.ptr_stake.get_mut(&ptr) {
@@ -2202,8 +2194,9 @@ mod tests {
                 .stake_map
                 .get(&cred_key)
                 .copied(),
-            Some(Lovelace(0)),
-            "apply_utxo_diff must SUBTRACT the spent output's coin symmetrically"
+            None,
+            "apply_utxo_diff must SUBTRACT the spent output's coin symmetrically, and a \
+             result of zero deletes the entry (instant stake is never zero)"
         );
         assert!(
             state.utxo.utxo_set.lookup(&mk_input(0xA0)).is_none(),

@@ -1742,11 +1742,6 @@ pub(crate) fn apply_conway_cert(
             deposit,
         } => {
             let key = credential.to_typed_hash32();
-            certs
-                .stake_distribution
-                .stake_map
-                .entry(key)
-                .or_insert(Lovelace(0));
             certs.reward_accounts.entry(key).or_insert(Lovelace(0));
             if matches!(credential, Credential::Script(_)) {
                 certs.script_stake_credentials.insert(key);
@@ -1883,11 +1878,6 @@ pub(crate) fn apply_conway_cert(
         } => {
             let key = credential.to_typed_hash32();
             // Register stake.
-            certs
-                .stake_distribution
-                .stake_map
-                .entry(key)
-                .or_insert(Lovelace(0));
             certs.reward_accounts.entry(key).or_insert(Lovelace(0));
             if matches!(credential, Credential::Script(_)) {
                 certs.script_stake_credentials.insert(key);
@@ -1912,11 +1902,6 @@ pub(crate) fn apply_conway_cert(
         } => {
             let key = credential.to_typed_hash32();
             // Register stake.
-            certs
-                .stake_distribution
-                .stake_map
-                .entry(key)
-                .or_insert(Lovelace(0));
             certs.reward_accounts.entry(key).or_insert(Lovelace(0));
             if matches!(credential, Credential::Script(_)) {
                 certs.script_stake_credentials.insert(key);
@@ -1943,11 +1928,6 @@ pub(crate) fn apply_conway_cert(
         } => {
             let key = credential.to_typed_hash32();
             // Register stake.
-            certs
-                .stake_distribution
-                .stake_map
-                .entry(key)
-                .or_insert(Lovelace(0));
             certs.reward_accounts.entry(key).or_insert(Lovelace(0));
             if matches!(credential, Credential::Script(_)) {
                 certs.script_stake_credentials.insert(key);

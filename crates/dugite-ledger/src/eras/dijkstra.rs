@@ -670,7 +670,6 @@ fn apply_sub_transactions(
 ) -> Result<UtxoDiff, LedgerError> {
     use crate::state::{stake_routing, StakeRouting};
     use dugite_primitives::transaction::{SubTransaction, TransactionInput, TransactionOutput};
-    use dugite_primitives::value::Lovelace;
     use std::collections::HashMap;
 
     let ptr_stake_excluded = epochs.ptr_stake_excluded;
@@ -1145,9 +1144,7 @@ fn apply_sub_transactions(
             let coin = output.value.coin.0;
             match stake_routing(&output.address, ptr_stake_excluded) {
                 StakeRouting::Credential(cred_hash) => {
-                    if let Some(stake) = certs.stake_distribution.stake_map.get_mut(&cred_hash) {
-                        stake.0 = stake.0.saturating_sub(coin);
-                    }
+                    certs.stake_distribution.sub_stake(&cred_hash, coin);
                 }
                 StakeRouting::Pointer(ptr) => {
                     if let Some(entry) = epochs.ptr_stake.get_mut(&ptr) {
@@ -1170,11 +1167,7 @@ fn apply_sub_transactions(
             let coin = output.value.coin.0;
             match stake_routing(&output.address, ptr_stake_excluded) {
                 StakeRouting::Credential(cred_hash) => {
-                    *certs
-                        .stake_distribution
-                        .stake_map
-                        .entry(cred_hash)
-                        .or_insert(Lovelace(0)) += Lovelace(coin);
+                    certs.stake_distribution.add_stake(cred_hash, coin);
                 }
                 StakeRouting::Pointer(ptr) => {
                     *epochs.ptr_stake.entry(ptr).or_insert(0) += coin;
@@ -3166,8 +3159,9 @@ mod tests {
             .expect("sub_spend must validate and commit");
             assert_eq!(
                 certs.stake_distribution.stake_map.get(&cred_key).copied(),
-                Some(Lovelace(0)),
-                "forward-path sub-tx must SUB the spent base output's coin from stake_map (#7)"
+                None,
+                "forward-path sub-tx must SUB the spent base output's coin from stake_map (#7); \
+                 a result of zero deletes the entry (instant stake is never zero)"
             );
         }
 
