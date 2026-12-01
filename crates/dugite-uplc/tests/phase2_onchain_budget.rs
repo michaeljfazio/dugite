@@ -56,6 +56,16 @@ fn eval_onchain_fixture_results(
     name: &str,
     expect_valid: bool,
 ) -> Result<Vec<dugite_uplc::phase_two::RedeemerResult>, String> {
+    eval_onchain_fixture_at_pv(name, expect_valid, None)
+}
+
+/// As [`eval_onchain_fixture_results`], with the protocol major version
+/// overridden (`None` keeps the fixture's own `protocol_major`).
+fn eval_onchain_fixture_at_pv(
+    name: &str,
+    expect_valid: bool,
+    pv_override: Option<u32>,
+) -> Result<Vec<dugite_uplc::phase_two::RedeemerResult>, String> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/phase2_onchain")
         .join(name);
@@ -93,7 +103,8 @@ fn eval_onchain_fixture_results(
         safe_zone_horizon_slot: doc["sc_safe_zone_horizon_slot"].as_u64(),
     };
     // protocol_major selects the V1/V2 BuiltinSemanticsVariant; Babbage = 8.
-    let major_pv = doc["protocol_major"].as_u64().unwrap_or(8) as u32;
+    let major_pv =
+        pv_override.unwrap_or_else(|| doc["protocol_major"].as_u64().unwrap_or(8) as u32);
 
     eval_phase_two_raw(
         &tx_cbor,
@@ -310,5 +321,65 @@ fn cek_v3_spend_71579b77_flat_evaluates() {
         Err(e) => panic!(
             "issue #761 Bug 2 CEK regression: flat program should evaluate to unit\nerror: {e}"
         ),
+    }
+}
+
+/// Six real preprod Conway transactions from the protocol-version-9 window,
+/// each carrying a deposit-bearing stake (de)registration certificate (CBOR tag
+/// 7 or 8) witnessed by a PlutusV3 script. The chain accepted every one.
+///
+/// At protocol major version 9 exactly, cardano-ledger's Conway `transTxCert`
+/// translates those two certificate forms with the deposit as `Nothing`
+/// (`hardforkConwayBootstrapPhase pv = pvMajor pv == natVersion @9`). dugite
+/// used to emit `Just deposit` unconditionally, so a script that inspects the
+/// certificate either overspent its declared budget or failed outright.
+///
+/// One fixture per behaviour: the earliest tx (an equality check on the
+/// certificate), two true overspends of the same constant, a registration that
+/// hit `Error term`, the only deregistration (tag 8), and a Mint redeemer
+/// alongside the Cert redeemer. Cert/0 must consume EXACTLY the ExUnits the
+/// transaction declares, so a wrong-but-cheaper context cannot pass.
+const PV9_CERT_FIXTURES: [&str; 6] = [
+    "pv9_cert_69719672_752d6f08.json",
+    "pv9_cert_70172043_79f32777.json",
+    "pv9_cert_70522875_ac53b1ed.json",
+    "pv9_cert_71092321_d4fb0cf2.json",
+    "pv9_cert_71092761_0997feb9.json",
+    "pv9_cert_71656210_26564827.json",
+];
+
+#[test]
+fn pv9_deposit_cert_txs_validate_with_exact_cert_budget() {
+    use dugite_primitives::transaction::RedeemerTag::Cert;
+    let mut failures = Vec::new();
+    for name in PV9_CERT_FIXTURES {
+        match eval_onchain_fixture_results(name, true) {
+            Err(e) => failures.push(format!("{name}: must pass phase-2 at protocol 9: {e}")),
+            Ok(results) => {
+                let cert = results
+                    .iter()
+                    .find(|r| r.tag == Cert && r.index == 0)
+                    .unwrap_or_else(|| panic!("{name}: no Cert/0 result"));
+                let got = (cert.consumed.cpu, cert.consumed.mem);
+                let declared = declared_ex_units(name, &Cert, 0);
+                if got != declared {
+                    failures.push(format!(
+                        "{name}: Cert/0 consumed {got:?}, declared {declared:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Negative control: the same transactions at protocol 10, where Haskell emits
+/// `Just deposit`, must fail. Proves the protocol-9 branch is what makes the
+/// positive test pass, and that it is `== 9` rather than "anything old".
+#[test]
+fn pv9_deposit_cert_txs_fail_at_protocol_10() {
+    for name in PV9_CERT_FIXTURES {
+        let r = eval_onchain_fixture_at_pv(name, true, Some(10));
+        assert!(r.is_err(), "{name}: must fail at protocol 10, got {r:?}");
     }
 }

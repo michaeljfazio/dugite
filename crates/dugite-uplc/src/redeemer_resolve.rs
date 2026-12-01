@@ -116,10 +116,11 @@ pub struct ResolvedRedeemer {
 pub fn resolve_redeemers(
     tx: &Transaction,
     resolved: &[(PrimTxIn, PrimTxOut, Vec<u8>)],
+    major_pv: u32,
 ) -> Result<Vec<ResolvedRedeemer>, PhaseTwoError> {
     let mut out = Vec::with_capacity(tx.witness_set.redeemers.len());
     for r in &tx.witness_set.redeemers {
-        out.push(resolve_redeemer(tx, resolved, r)?);
+        out.push(resolve_redeemer(tx, resolved, r, major_pv)?);
     }
     Ok(out)
 }
@@ -129,11 +130,12 @@ pub fn resolve_redeemer(
     tx: &Transaction,
     resolved: &[(PrimTxIn, PrimTxOut, Vec<u8>)],
     r: &Redeemer,
+    major_pv: u32,
 ) -> Result<ResolvedRedeemer, PhaseTwoError> {
     match r.tag {
         RedeemerTag::Spend => resolve_spend(tx, resolved, r),
         RedeemerTag::Mint => resolve_mint(tx, r, resolved),
-        RedeemerTag::Cert => resolve_cert(tx, r, resolved),
+        RedeemerTag::Cert => resolve_cert(tx, r, resolved, major_pv),
         RedeemerTag::Reward => resolve_reward(tx, r, resolved),
         RedeemerTag::Vote => resolve_vote(tx, r, resolved),
         RedeemerTag::Propose => resolve_propose(tx, r, resolved),
@@ -250,6 +252,7 @@ fn resolve_cert(
     tx: &Transaction,
     r: &Redeemer,
     resolved: &[(PrimTxIn, PrimTxOut, Vec<u8>)],
+    major_pv: u32,
 ) -> Result<ResolvedRedeemer, PhaseTwoError> {
     // The pointer is a plain list position in every era, as in Haskell's
     // `redeemerPointerInverse`. Before PV9 a repeated certificate is needed
@@ -282,7 +285,7 @@ fn resolve_cert(
         // V4 shares V3's Conway `TxCert` shape (see `ScriptLanguage`'s doc
         // comment — V4 is V3 semantics under a distinct language tag).
         ScriptLanguage::PlutusV3 | ScriptLanguage::PlutusV4 => {
-            crate::populate_gov::certificate_to_plutus(cert)?
+            crate::populate_gov::certificate_to_plutus(cert, major_pv)?
         }
     };
     let purpose = ScriptPurpose::Certifying(idx as u64, tx_cert);
@@ -1074,7 +1077,7 @@ mod tests {
         }];
         let tx = build_tx(body, ws);
         let resolved = vec![(input, spent_out, vec![])];
-        let r = resolve_redeemers(&tx, &resolved).unwrap();
+        let r = resolve_redeemers(&tx, &resolved, 10).unwrap();
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].language, ScriptLanguage::PlutusV3);
         assert_eq!(r[0].script_bytes, script_bytes);
@@ -1112,7 +1115,7 @@ mod tests {
         }];
         let tx = build_tx(body, ws);
         let resolved = vec![(input, spent_out, vec![])];
-        let r = resolve_redeemers(&tx, &resolved).unwrap();
+        let r = resolve_redeemers(&tx, &resolved, 10).unwrap();
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].language, ScriptLanguage::PlutusV3);
         assert_eq!(r[0].script_bytes, script_bytes);
@@ -1153,7 +1156,7 @@ mod tests {
         }];
         let tx = build_tx(body, ws);
         let resolved = vec![(input, spent_out, vec![])];
-        let r = resolve_redeemers(&tx, &resolved).unwrap();
+        let r = resolve_redeemers(&tx, &resolved, 10).unwrap();
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].language, ScriptLanguage::PlutusV4);
         assert_eq!(r[0].script_bytes, script_bytes);
@@ -1194,7 +1197,7 @@ mod tests {
         }];
         let tx = build_tx(body, ws);
         let resolved = vec![(input, spent_out, vec![])];
-        let r = resolve_redeemers(&tx, &resolved).unwrap();
+        let r = resolve_redeemers(&tx, &resolved, 10).unwrap();
         assert_eq!(r[0].language, ScriptLanguage::PlutusV2);
         assert_eq!(r[0].datum, Some(datum));
     }
@@ -1225,7 +1228,7 @@ mod tests {
         }];
         let tx = build_tx(body, ws);
         let resolved = vec![(input, spent_out, vec![])];
-        let err = resolve_redeemers(&tx, &resolved).unwrap_err();
+        let err = resolve_redeemers(&tx, &resolved, 10).unwrap_err();
         assert!(matches!(err, PhaseTwoError::MissingDatum { .. }));
     }
 
@@ -1257,7 +1260,7 @@ mod tests {
         }];
         let tx = build_tx(body, ws);
         let resolved = vec![(input, spent_out, vec![])];
-        let err = resolve_redeemers(&tx, &resolved).unwrap_err();
+        let err = resolve_redeemers(&tx, &resolved, 10).unwrap_err();
         assert!(matches!(err, PhaseTwoError::Internal(_)));
     }
 
@@ -1271,7 +1274,7 @@ mod tests {
             ex_units: ExUnits { mem: 1, steps: 1 },
         }];
         let tx = build_tx(minimal_body(), ws);
-        let err = resolve_redeemers(&tx, &[]).unwrap_err();
+        let err = resolve_redeemers(&tx, &[], 10).unwrap_err();
         assert!(matches!(err, PhaseTwoError::Internal(_)));
     }
 
@@ -1353,7 +1356,7 @@ mod tests {
             (input_b.clone(), spent_out_b, vec![]),
         ];
 
-        let r = resolve_redeemers(&tx, &resolved)
+        let r = resolve_redeemers(&tx, &resolved, 10)
             .expect("spend redeemer must resolve to the script-locked sorted[1] input");
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].script_hash, script_hash);
@@ -1394,7 +1397,7 @@ mod tests {
             ex_units: ExUnits { mem: 1, steps: 1 },
         }];
         let tx = build_tx(body, ws);
-        let r = resolve_redeemers(&tx, &[]).unwrap();
+        let r = resolve_redeemers(&tx, &[], 10).unwrap();
         assert_eq!(r[0].script_hash, policy_hash);
         assert!(matches!(r[0].purpose, ScriptPurpose::Minting(h) if h == policy_hash));
     }
@@ -1409,7 +1412,7 @@ mod tests {
             ex_units: ExUnits { mem: 1, steps: 1 },
         }];
         let tx = build_tx(minimal_body(), ws);
-        let err = resolve_redeemers(&tx, &[]).unwrap_err();
+        let err = resolve_redeemers(&tx, &[], 10).unwrap_err();
         assert!(matches!(err, PhaseTwoError::Internal(_)));
     }
 
@@ -1428,7 +1431,7 @@ mod tests {
             ex_units: ExUnits { mem: 1, steps: 1 },
         }];
         let tx = build_tx(minimal_body(), ws);
-        let err = resolve_redeemers(&tx, &[]).unwrap_err();
+        let err = resolve_redeemers(&tx, &[], 10).unwrap_err();
         assert!(matches!(err, PhaseTwoError::Internal(_)));
     }
 
@@ -1460,7 +1463,7 @@ mod tests {
             ex_units: ExUnits { mem: 1, steps: 1 },
         }];
         let tx = build_tx(body, ws);
-        let err = resolve_redeemers(&tx, &[]).unwrap_err();
+        let err = resolve_redeemers(&tx, &[], 10).unwrap_err();
         // Key voter cannot dispatch Plutus → Internal
         assert!(matches!(err, PhaseTwoError::Internal(_)));
     }
@@ -1514,7 +1517,7 @@ mod tests {
             ex_units: ExUnits { mem: 1, steps: 1 },
         }];
         let tx = build_tx(body, ws);
-        let r = resolve_redeemers(&tx, &[]).unwrap();
+        let r = resolve_redeemers(&tx, &[], 10).unwrap();
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].script_hash, script_hash);
         assert!(matches!(r[0].purpose, ScriptPurpose::Voting(_)));
@@ -1531,7 +1534,7 @@ mod tests {
             ex_units: ExUnits { mem: 1, steps: 1 },
         }];
         let tx = build_tx(minimal_body(), ws);
-        let err = resolve_redeemers(&tx, &[]).unwrap_err();
+        let err = resolve_redeemers(&tx, &[], 10).unwrap_err();
         assert!(matches!(err, PhaseTwoError::Internal(_)));
     }
 
@@ -1561,7 +1564,7 @@ mod tests {
             ex_units: ExUnits { mem: 1, steps: 1 },
         }];
         let tx = build_tx(body, ws);
-        let err = resolve_redeemers(&tx, &[]).unwrap_err();
+        let err = resolve_redeemers(&tx, &[], 10).unwrap_err();
         // InfoAction has no policy_hash → Internal
         assert!(matches!(err, PhaseTwoError::Internal(_)));
     }
@@ -1611,7 +1614,7 @@ mod tests {
             ex_units: ExUnits { mem: 1, steps: 1 },
         }];
         let tx = build_tx(body, ws);
-        let r = resolve_redeemers(&tx, &[]).unwrap();
+        let r = resolve_redeemers(&tx, &[], 10).unwrap();
         assert_eq!(r.len(), 1);
         assert_eq!(
             r[0].script_hash, script_hash,
@@ -1690,7 +1693,7 @@ mod tests {
             ex_units: ExUnits { mem: 1, steps: 1 },
         }];
         let tx = build_tx(body, ws);
-        let r = resolve_redeemers(&tx, &[]).unwrap();
+        let r = resolve_redeemers(&tx, &[], 10).unwrap();
         assert_eq!(r.len(), 1);
         assert_eq!(
             r[0].script_hash, script_hash,
