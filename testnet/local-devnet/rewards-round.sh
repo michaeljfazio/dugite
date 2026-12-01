@@ -488,9 +488,40 @@ snap_pool() { # snap_pool <json> <pool-hex> <mark|set|go>
 ledger_state_json() {
     cardano-cli conway query ledger-state --testnet-magic "$LD_MAGIC" --socket-path "$1" --output-json 2>/dev/null
 }
+# The credentials are NOT direct keys of pstakeMark/Set/Go. They sit in the
+# snapshot's activeStake map, keyed "keyHash-<hex28>", at a path that depends
+# on the cardano-cli that renders the reply:
+#   cli 11.0.0.0 (default LD_ORACLE=11.0.1), captured against cardano-node 11.0.1:
+#     pstakeMark = {activeStake, stakePoolsSnapShot}           (same for Set / Go)
+#   cli 11.7.0.0 (LD_ORACLE=11.2.2), captured against cardano-node 11.2.2:
+#     pstakeMark = {epochNo, leiosCommitteeSize, snapShot:{activeStake, stakePoolsSnapShot}}
+#     pstakeSet  = {leiosCommittee, snapShot:{...}}    pstakeGo = {snapShot:{...}}
+# The earlier lookup tested has("keyHash-…") on the outer object, which is false
+# for every credential on both versions, so every "out" expectation passed
+# vacuously and every "in" expectation failed. Each oracle line reads only its
+# own path, and a missing activeStake map is "unreadable", never "absent".
+if [ "${LD_ORACLE:-11.0.1}" = "11.0.1" ]; then
+    LS_ACTIVE_STAKE_PATH='.activeStake'
+else
+    LS_ACTIVE_STAKE_PATH='.snapShot.activeStake'
+fi
 ls_snap_has() { # ls_snap_has <ledger-state-json> <pstakeMark|pstakeSet|pstakeGo> <keyhash28hex>
-    printf '%s' "$1" | jq -e --arg h "keyHash-$3" \
-        '((.stateBefore.esSnapshots // .esSnapshots // {})[$2] // {}) | has($h)' >/dev/null 2>&1
+    printf '%s' "$1" | jq -e --arg f "$2" --arg h "keyHash-$3" "
+        (.stateBefore.esSnapshots // error(\"no esSnapshots\"))[\$f] | $LS_ACTIVE_STAKE_PATH
+        | if type == \"object\" then has(\$h) else error(\"no activeStake map\") end" >/dev/null 2>&1
+}
+# ls_snap_readable <ledger-state-json> — true only if all three snapshots carry
+# the activeStake map, so "absent" can be told apart from "unreadable".
+ls_snap_readable() {
+    printf '%s' "$1" | jq -e "
+        .stateBefore.esSnapshots as \$s
+        | [\$s.pstakeMark, \$s.pstakeSet, \$s.pstakeGo] | all($LS_ACTIVE_STAKE_PATH | type == \"object\")" >/dev/null 2>&1
+}
+# ls_snap_state <ledger-state-json> <field> <keyhash28hex> -> in | out | unreadable
+ls_snap_state() {
+    if ! ls_snap_readable "$1"; then echo unreadable
+    elif ls_snap_has "$1" "$2" "$3"; then echo in
+    else echo out; fi
 }
 
 # wait_until_epoch <target-epoch> [budget-seconds] — no-op if already there.
@@ -622,11 +653,11 @@ step "7b. RED-PROOF — tracker must fail-closed on an unregistered credential"
 # credential, ls_snap_has's presence detection could not be trusted, and every
 # later mark/set/go assertion in segment (a) would be checking nothing.
 LSH_BOGUS=$(ledger_state_json "$LD_CARDANO_BP_SOCK")
-if ls_snap_has "$LSH_BOGUS" pstakeGo "$BOGUS_HASH"; then
-    seg_bad tracker red-proof-unregistered "FAIL-OPEN: an unregistered credential ($BOGUS_HASH) reported present in go"
-else
-    seg_ok tracker red-proof-unregistered "fail-closed confirmed: an unregistered credential is correctly absent"
-fi
+case "$(ls_snap_state "$LSH_BOGUS" pstakeGo "$BOGUS_HASH")" in
+    in)  seg_bad tracker red-proof-unregistered "FAIL-OPEN: an unregistered credential ($BOGUS_HASH) reported present in go" ;;
+    out) seg_ok tracker red-proof-unregistered "fail-closed confirmed: an unregistered credential is correctly absent" ;;
+    *)   seg_bad tracker red-proof-unregistered "ledger-state snapshots unreadable on the Haskell socket; absence cannot be told apart from a failed read" ;;
+esac
 
 # tracker_checkpoint <label> <want_mark:in|out> <want_set:in|out> <want_go:in|out>
 # The pool1-aggregate parity block is the anchor: a wrong dugite stake-snapshot
@@ -656,8 +687,8 @@ tracker_checkpoint() {
     lsd=$(ledger_state_json "$LD_DUGITE_BP_SOCK")
     lsh=$(ledger_state_json "$LD_CARDANO_BP_SOCK")
     for f in pstakeMark pstakeSet pstakeGo; do
-        ls_snap_has "$lsd" "$f" "$DELEG3_HASH" && hd=in || hd=out
-        ls_snap_has "$lsh" "$f" "$DELEG3_HASH" && hh=in || hh=out
+        hd=$(ls_snap_state "$lsd" "$f" "$DELEG3_HASH")
+        hh=$(ls_snap_state "$lsh" "$f" "$DELEG3_HASH")
         if [ "$hd" = "in" ] && [ "$hh" = "in" ]; then
             seg_ok tracker "$label-delegator3-$f" "delegator3 present in $f on both sockets"
         else
@@ -672,8 +703,8 @@ tracker_checkpoint() {
             set)  want="$ws"; field=pstakeSet  ;;
             go)   want="$wg"; field=pstakeGo   ;;
         esac
-        ls_snap_has "$lsd" "$field" "$D_HASH" && hd=in || hd=out
-        ls_snap_has "$lsh" "$field" "$D_HASH" && hh=in || hh=out
+        hd=$(ls_snap_state "$lsd" "$field" "$D_HASH")
+        hh=$(ls_snap_state "$lsh" "$field" "$D_HASH")
         if [ "$hd" = "$want" ] && [ "$hh" = "$want" ]; then
             seg_ok tracker "$label-D-$name" "delegator-D $name=$hd (expected $want) on both sockets"
         else

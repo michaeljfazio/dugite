@@ -8,6 +8,7 @@ ZOO_LIB="$(cd "$(dirname "$ZOO_SELF")" && pwd)"
 ZOO_ROOT="$(cd "$ZOO_LIB/.." && pwd)"
 
 . "$ZOO_ROOT/../lib/common.sh"
+require_oracle
 
 # Per-tx working dir under the zoo state so artifacts persist across reruns.
 ZOO_STATE="${ZOO_STATE:-$ZOO_ROOT/state}"

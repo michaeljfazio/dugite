@@ -41,7 +41,10 @@ the soak ends).
 
 ## Prerequisites
 
-- `cardano-node` >= 11.0.1 and `cardano-cli` >= 11.0.0 on `$PATH`
+- `cardano-node` >= 11.0.1 and `cardano-cli` >= 11.0.0 on `$PATH`, or named
+  with `CARDANO_NODE_BIN` / `CARDANO_CLI_BIN`. The cardano-node 11.2.2 oracle
+  (with cardano-cli 11.7.0.0) is opt-in with `LD_ORACLE=11.2.2`; see
+  `testnet/local-devnet/README.md`
 - `target/release/dugite-node` built (`cargo build --release` from the repo root)
 - `jq` for JSON manipulation
 - ~2 GB of free disk for the soak
@@ -251,7 +254,7 @@ tx-zoo, so they are not inert filler even on a short run.
 
 ## Troubleshooting
 
-- **`ERROR: cardano-cli x.y.z < 11.0.0 required`** — install a newer cardano-cli; see prerequisites.
+- **`ERROR: cardano-node at ... is version 'x.y.z'; the devnet oracle must be >= ...`** (or the cardano-cli equivalent) — install a newer binary, or set `CARDANO_NODE_BIN` / `CARDANO_CLI_BIN`; see prerequisites. An 11.2.x cardano-node also needs `LD_ORACLE=11.2.2`.
 - **`ERROR: Port 3001 is in use`** — another devnet (or the public soak rig) is using a port. Run `./stop.sh` or `lsof -iTCP:3001`.
 - **`Genesis is N seconds old (>300s). Re-run ./setup.sh`** — the start time has drifted; re-run setup.
 - **Tips not advancing after `run.sh`** — check `logs/<node>.log` for the failing node. Most common cause is a KES key path mismatch (re-run `setup.sh`).
