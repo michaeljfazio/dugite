@@ -2303,11 +2303,16 @@ impl LedgerState {
 
     /// Replace this ledger with a state loaded from a snapshot (rollback via
     /// snapshot, fork-rollback replay, recovery), keeping the CONFIG that is not
-    /// part of a snapshot: the `TestXHardForkAtEpoch` triggers. Every runtime
+    /// part of a snapshot: the `TestXHardForkAtEpoch` triggers, the node's
+    /// network (`node_network`, `#[serde(skip)]`: without it the `networkId`
+    /// checks go inert) and the chain's `network_magic` (not in the snapshot: a
+    /// loaded state carries mainnet's, which the Byron rules read). Every runtime
     /// `*ls = snapshot_state` goes through here, or a legitimate trigger fork
     /// would be rejected after the reload.
     pub fn adopt_snapshot_state(&mut self, mut snapshot_state: LedgerState) {
         snapshot_state.hard_fork_triggers = std::mem::take(&mut self.hard_fork_triggers);
+        snapshot_state.node_network = self.node_network;
+        snapshot_state.network_magic = self.network_magic;
         *self = snapshot_state;
     }
 

@@ -514,13 +514,21 @@ impl ByronGenesis {
 
 impl ShelleyGenesis {
     /// The `networkId` the genesis declares, which is what cardano-node feeds to
-    /// `Globals.networkId`: `"Mainnet"` is mainnet, anything else a testnet.
+    /// `Globals.networkId`. cardano-node accepts exactly `"Mainnet"` and
+    /// `"Testnet"`; [`Self::validate`] refuses anything else at startup, so by the
+    /// time this is called the value is one of the two.
     pub fn network(&self) -> dugite_primitives::network::NetworkId {
         if self.network_id == "Mainnet" {
             dugite_primitives::network::NetworkId::Mainnet
         } else {
             dugite_primitives::network::NetworkId::Testnet
         }
+    }
+
+    /// Set the ledger's network from this genesis. It wins over the default
+    /// `LedgerState::set_shelley_transition` derives from the magic.
+    pub fn apply_network(&self, ledger: &mut dugite_ledger::LedgerState) {
+        ledger.node_network = Some(self.network());
     }
 }
 
@@ -642,6 +650,14 @@ impl ShelleyGenesis {
     /// Issues #545 E8/E9 (consensus defense-in-depth via `checked_div` /
     /// `checked_rem`) and #546 (startup rejection) both contribute here.
     pub fn validate(&self) -> Result<()> {
+        if self.network_id != "Mainnet" && self.network_id != "Testnet" {
+            anyhow::bail!(
+                "Invalid Shelley genesis: networkId is {:?}, but cardano-node accepts only \
+                 \"Mainnet\" or \"Testnet\". The network id decides which addresses, \
+                 withdrawals and transactions are on this node's network.",
+                self.network_id
+            );
+        }
         if self.slots_per_k_e_s_period == 0 {
             anyhow::bail!(
                 "Invalid Shelley genesis: slotsPerKESPeriod is 0 — \
@@ -2820,6 +2836,65 @@ mod tests {
             msg.contains("securityParam"),
             "Error must mention securityParam, got: {msg}"
         );
+    }
+
+    // ── networkId (#1400) ─────────────────────────────────────────────────
+
+    #[test]
+    fn network_reads_the_genesis_network_id() {
+        let mut g = make_valid_shelley_genesis();
+        g.network_id = "Mainnet".to_string();
+        assert_eq!(g.network(), dugite_primitives::network::NetworkId::Mainnet);
+        g.network_id = "Testnet".to_string();
+        assert_eq!(g.network(), dugite_primitives::network::NetworkId::Testnet);
+    }
+
+    /// cardano-node accepts only `"Mainnet"` and `"Testnet"`; anything else is
+    /// refused at startup, not read as a testnet.
+    #[test]
+    fn validate_refuses_a_network_id_other_than_mainnet_or_testnet() {
+        for ok in ["Mainnet", "Testnet"] {
+            let mut g = make_valid_shelley_genesis();
+            g.network_id = ok.to_string();
+            g.validate().unwrap();
+        }
+        for bad in ["mainnet", "Preview", "", "Testnet "] {
+            let mut g = make_valid_shelley_genesis();
+            g.network_id = bad.to_string();
+            let e = g.validate().unwrap_err().to_string();
+            assert!(
+                e.contains("networkId") && e.contains("Mainnet"),
+                "{bad:?}: {e}"
+            );
+        }
+    }
+
+    /// The genesis's `networkId` wins over the network the magic implies: a chain
+    /// with a custom magic and `networkId: Mainnet` is mainnet, and mainnet's
+    /// magic with `networkId: Testnet` is a testnet.
+    #[test]
+    fn the_genesis_network_wins_over_the_magic_default() {
+        use dugite_primitives::network::NetworkId::{Mainnet, Testnet};
+        for (magic, id, expected) in [
+            (4242u64, "Mainnet", Mainnet),
+            (764_824_073, "Testnet", Testnet),
+            (764_824_073, "Mainnet", Mainnet),
+            (2, "Testnet", Testnet),
+        ] {
+            let mut ledger = dugite_ledger::LedgerState::new(
+                dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults(),
+            );
+            ledger.set_shelley_transition(0, 21_600, magic);
+            // The default, from the magic alone.
+            assert_eq!(
+                ledger.node_network,
+                Some(dugite_ledger::state::network_id_for_magic(magic))
+            );
+            let mut g = make_valid_shelley_genesis();
+            g.network_id = id.to_string();
+            g.apply_network(&mut ledger);
+            assert_eq!(ledger.node_network, Some(expected), "{magic} {id}");
+        }
     }
 
     // ── SlotConfig anchoring tests ────────────────────────────────────────────

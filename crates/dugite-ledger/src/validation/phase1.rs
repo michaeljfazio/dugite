@@ -1523,20 +1523,22 @@ pub(super) fn run_phase1_rules(
 
     // ------------------------------------------------------------------
     // Rule 1i: Pool reward account network must match transaction network_id
-    //          (Haskell `WrongNetworkInTxBody`, Alonzo+)
+    //          (NOT a Haskell predicate)
     //
     // When the transaction body declares a `network_id` (Alonzo and later),
     // every pool registration certificate's reward account must be on the
     // same network. The network is encoded in bit 0 of the reward account
     // header byte: 0 = testnet, 1 = mainnet.
     //
-    // This mirrors Rule 5b (output address network check) but applies to the
-    // pool reward account embedded in the certificate. A pool that registers
-    // with a testnet reward account on mainnet would allow its operator
-    // rewards to be sent to the wrong network, so this is a correctness check.
-    //
-    // Reference: Haskell `WrongNetworkInTxBody` in
-    // `cardano-ledger-alonzo:Cardano.Ledger.Alonzo.Rules.Utxo`.
+    // Haskell has no such rule. `WrongNetworkInTxBody` is Rule 5b: the body's id
+    // against the NODE's network (`validateWrongNetworkInTxBody`). A pool
+    // reward account is checked against the node's network by `WrongNetworkPOOL`
+    // (Rule 5d-pool), not against the body's id. Where the body's id equals the
+    // node's (the only case a block can carry, 5b refuses the rest) this raises
+    // exactly when 5d-pool does, so it never refuses what Haskell accepts; it
+    // only adds a failure that is not in Haskell's set, and it is the only
+    // check on that account when the node's network is unknown. Kept as it was
+    // (#1400); do not read it as a mirror of Rule 5b.
     // ------------------------------------------------------------------
     if let Some(tx_network_id) = body.network_id.filter(|_| cert_gov_rules_run) {
         let expected_network = if tx_network_id == 0 {

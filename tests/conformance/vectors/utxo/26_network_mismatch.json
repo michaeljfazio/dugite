@@ -1,6 +1,6 @@
 {
   "rule": "UTXO",
-  "description": "Transaction network_id is testnet (0) but output address uses mainnet (1)",
+  "description": "Node is mainnet (1) but the transaction body declares network_id testnet (0) (WrongNetworkInTxBody)",
   "environment": {
     "slot": 1000,
     "protocol_params": {

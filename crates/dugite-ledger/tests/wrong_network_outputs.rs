@@ -547,3 +547,54 @@ fn a_ledger_restored_from_a_snapshot_still_checks_the_network() {
     }
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// A rollback below the in-memory window replaces the whole ledger with a
+/// snapshot (`adopt_snapshot_state`). `node_network` and `network_magic` are not
+/// in a snapshot, so the replacement has none and mainnet's magic: the `networkId`
+/// checks would go inert again, and the Byron rules would read the wrong magic.
+#[test]
+fn adopting_a_snapshot_keeps_the_network_and_the_magic() {
+    let dir = std::env::temp_dir().join(format!("1400-adopt-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for row in ROWS {
+        let node = NetworkId::Testnet;
+        let magic = 2u64;
+        // The body declares mainnet on a testnet node.
+        let b = build(row, node, byron_addr(Some(2)), None, Some(1));
+        let mut live = LedgerState::new(b.params.clone());
+        live.epochs.protocol_params = b.params.clone();
+        live.epoch_length = 100;
+        live.set_shelley_transition(0, 21_600, magic);
+        live.node_network = Some(node);
+        let path = dir.join(format!("{}.bin", row.pv));
+        live.save_snapshot(&path).unwrap();
+
+        // What a deep rollback does: load a snapshot, adopt it into the live ledger.
+        let loaded = LedgerState::load_snapshot(&path).unwrap();
+        assert_eq!(loaded.node_network, None, "a snapshot carries no network");
+        assert_eq!(
+            loaded.network_magic,
+            NetworkId::Mainnet.magic(),
+            "a snapshot carries no magic"
+        );
+        live.adopt_snapshot_state(loaded);
+
+        let label = format!("{row:?}");
+        assert_eq!(live.node_network, Some(node), "{label}: network kept");
+        assert_eq!(live.network_magic, magic, "{label}: magic kept");
+        for (i, o) in &b.utxos {
+            live.utxo.utxo_set.insert(i.clone(), o.clone());
+        }
+        let e = live
+            .apply_block(
+                &block_of(b.tx.clone(), row),
+                BlockValidationMode::ValidateAll,
+            )
+            .expect_err(&format!("{label}: still refuses the wrong body id"));
+        assert!(
+            format!("{e:?}").contains("WrongNetworkInTxBody"),
+            "{label}: {e:?}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
