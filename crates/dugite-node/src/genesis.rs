@@ -1039,6 +1039,11 @@ impl AlonzoGenesis {
             if let Some(costs) = parse_cost_model(v1_value) {
                 debug!(count = costs.len(), "Loaded PlutusV1 cost model");
                 params.cost_models.plutus_v1 = Some(costs);
+            } else {
+                warn!(
+                    "Alonzo genesis PlutusV1 cost model could not be parsed: PlutusV1 has no \
+                     cost model, and a block that runs a PlutusV1 script is refused with NoCostModel"
+                );
             }
         }
         if let Some(v2_value) = self.cost_models.get("PlutusV2") {

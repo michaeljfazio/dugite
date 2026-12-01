@@ -1548,7 +1548,11 @@ impl Node {
                     alonzo_genesis_loaded = Some(genesis);
                 }
                 Err(e) => {
-                    warn!("Failed to load Alonzo genesis: {e}");
+                    warn!(
+                        "Failed to load Alonzo genesis: {e}. Without it there is no PlutusV1 cost \
+                         model, and the first Alonzo block that runs a Plutus script is refused \
+                         with NoCostModel"
+                    );
                 }
             }
         }
