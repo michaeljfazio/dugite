@@ -141,6 +141,15 @@ impl LsmTree {
     ///
     /// The snapshot's runs are restored to the active directory, and the tree
     /// is opened with the state captured at snapshot time.
+    ///
+    /// The restored state is also made the store's durable state: the WAL is
+    /// cleared (its ops belong to the state this replaces) and a manifest
+    /// naming exactly the restored runs is saved (temp file, fsync, rename,
+    /// fsync of the directory), so a later plain [`LsmTree::open`] reads the
+    /// snapshot's state and not a manifest left by the replaced one. A crash
+    /// before the manifest is saved leaves the old manifest naming runs that
+    /// are gone, which `open` reports as [`Error::RunUnavailable`]; calling
+    /// `open_snapshot` again completes the restore.
     pub fn open_snapshot(path: impl AsRef<Path>, name: &str) -> Result<Self> {
         let db_path = path.as_ref().to_path_buf();
         fs::create_dir_all(&db_path)?;
@@ -183,7 +192,7 @@ impl LsmTree {
         let wal = WalWriter::new(&wal_dir, config.wal_segment_size, config.wal_enabled)?;
         let cache = Mutex::new(BlockCache::new(config.cache_capacity()));
 
-        Ok(LsmTree {
+        let mut tree = LsmTree {
             db_path,
             active_dir,
             config,
@@ -196,7 +205,17 @@ impl LsmTree {
             _lock: lock,
             #[cfg(test)]
             crash_at: None,
-        })
+        };
+
+        // Make the restored state the durable one. The WAL goes first: its
+        // ops belong to the state being replaced, and a manifest that named
+        // the snapshot's runs over them would replay them on top.
+        tree.wal.clear()?;
+        if tree.config.fsync {
+            sync_dir(&tree.active_dir)?;
+        }
+        tree.save_manifest()?;
+        Ok(tree)
     }
 
     /// Look up a key. Returns `Some(value)` if found, `None` if not found.
@@ -653,8 +672,8 @@ fn remove_orphan_runs(active_dir: &Path, named: &std::collections::HashSet<u64>)
 
 /// Load the manifest and reconstruct levels/runs, or return empty state if no manifest.
 ///
-/// The last element is every run id the manifest names, including those whose
-/// files could not be opened.
+/// Fails with [`Error::RunUnavailable`] when a run the manifest names cannot be
+/// opened. The last element is every run id the manifest names.
 #[allow(clippy::type_complexity)]
 fn load_manifest(
     db_path: &Path,
@@ -690,19 +709,13 @@ fn load_manifest(
         }
         levels[level_num].add_run(run_id);
 
-        // Try to open the run — if files are missing, skip it (corrupt state)
-        match Run::open(active_dir, run_id, page_size) {
-            Ok(run) => {
-                runs.insert(run_id, run);
-            }
-            Err(e) => {
-                // Run files missing — remove from level and continue
-                tracing::warn!(run_id, "failed to open run named by the manifest: {e}");
-                if let Some(level) = levels.get_mut(level_num) {
-                    level.remove_run(run_id);
-                }
-            }
-        }
+        // A run the manifest names must open. Opening the tree without it
+        // would answer reads as if its keys had never existed.
+        let run = Run::open(active_dir, run_id, page_size).map_err(|e| Error::RunUnavailable {
+            run_id,
+            reason: e.to_string(),
+        })?;
+        runs.insert(run_id, run);
     }
 
     let named: std::collections::HashSet<u64> = metadata.runs.iter().map(|&(_, id)| id).collect();
@@ -987,6 +1000,142 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Insert `[b, 0..20) -> [b; 30]` and flush, for each `b` in `batches`.
+    fn flush_batches(tree: &mut LsmTree, batches: std::ops::Range<u8>) {
+        for b in batches {
+            for i in 0u8..20 {
+                tree.insert(&Key::from([b, i]), &Value::from(vec![b; 30]))
+                    .unwrap();
+            }
+            tree.flush().unwrap();
+        }
+    }
+
+    fn quiet_config() -> LsmConfig {
+        LsmConfig {
+            memtable_size: 1024 * 1024,
+            wal_enabled: true,
+            ..LsmConfig::default()
+        }
+    }
+
+    /// Flush, snapshot, compact (which consumes the snapshot-time runs'
+    /// files and renumbers), `open_snapshot`, then a PLAIN `open`: the plain
+    /// open reads exactly the snapshot's state. Before the fix `open_snapshot`
+    /// wrote no manifest, so the plain open read the manifest of the compacted
+    /// state, failed to open the runs that `open_snapshot` had deleted, logged
+    /// it, and came up with zero runs and zero keys.
+    #[test]
+    fn test_plain_open_after_open_snapshot_sees_exactly_the_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        {
+            let mut tree = LsmTree::open(&db, quiet_config()).unwrap();
+            flush_batches(&mut tree, 0..1);
+            tree.save_snapshot("snap", "label").unwrap();
+            // Enough further flushes to trigger compaction, which deletes
+            // the runs the snapshot holds from `active/`.
+            let more = tree.config.size_ratio as u8;
+            flush_batches(&mut tree, 1..1 + more);
+            // An unflushed op sits in the WAL and belongs to the replaced state.
+            tree.insert(&Key::from([200, 0]), &Value::from([1]))
+                .unwrap();
+        }
+        {
+            let tree = LsmTree::open_snapshot(&db, "snap").unwrap();
+            assert_all_keys_present(&tree, 1, "open_snapshot");
+        }
+        let tree = LsmTree::open(&db, quiet_config()).unwrap();
+        assert!(
+            !tree.runs.is_empty(),
+            "the plain open must name the snapshot's runs"
+        );
+        assert_all_keys_present(&tree, 1, "plain open after open_snapshot");
+        assert_eq!(
+            tree.get(&Key::from([1, 0])).unwrap(),
+            None,
+            "a key written after the snapshot is not in the snapshot's state"
+        );
+        assert_eq!(
+            tree.get(&Key::from([200, 0])).unwrap(),
+            None,
+            "the replaced state's WAL must not replay over the snapshot"
+        );
+    }
+
+    /// The manifest `open_snapshot` saves names exactly the restored runs.
+    #[test]
+    fn test_open_snapshot_manifest_names_exactly_the_restored_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        {
+            let mut tree = LsmTree::open(&db, quiet_config()).unwrap();
+            flush_batches(&mut tree, 0..2);
+            tree.save_snapshot("snap", "label").unwrap();
+            flush_batches(&mut tree, 2..3);
+        }
+        let restored: std::collections::BTreeSet<u64> = {
+            let tree = LsmTree::open_snapshot(&db, "snap").unwrap();
+            tree.runs.keys().copied().collect()
+        };
+        let bytes = fs::read(db.join(MANIFEST_FILE)).unwrap();
+        let manifest = SnapshotMetadata::from_bytes(&bytes).unwrap();
+        let named: std::collections::BTreeSet<u64> =
+            manifest.runs.iter().map(|&(_, id)| id).collect();
+        assert_eq!(named, restored);
+        assert!(!named.is_empty());
+    }
+
+    /// A manifest-named run that is gone is a typed error, never a tree that
+    /// opens without it. Before the fix the run was skipped with a log line
+    /// and every key in it read as absent.
+    #[test]
+    fn test_open_with_a_missing_named_run_is_a_typed_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let id = {
+            let mut tree = LsmTree::open(&db, quiet_config()).unwrap();
+            flush_batches(&mut tree, 0..2);
+            *tree.runs.keys().next().unwrap()
+        };
+        let victim: Vec<PathBuf> = fs::read_dir(db.join("active"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| run_file_id(p.file_name().unwrap().to_str().unwrap()) == Some(id))
+            .collect();
+        assert!(!victim.is_empty());
+        for p in &victim {
+            fs::remove_file(p).unwrap();
+        }
+        match LsmTree::open(&db, quiet_config()) {
+            Err(Error::RunUnavailable { run_id, .. }) => assert_eq!(run_id, id),
+            Err(e) => panic!("wrong error: {e}"),
+            Ok(_) => panic!("opened a tree whose named run {id} is missing"),
+        }
+    }
+
+    /// A named run whose file is corrupt is the same typed error.
+    #[test]
+    fn test_open_with_a_corrupt_named_run_is_a_typed_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let id = {
+            let mut tree = LsmTree::open(&db, quiet_config()).unwrap();
+            flush_batches(&mut tree, 0..1);
+            *tree.runs.keys().next().unwrap()
+        };
+        for e in fs::read_dir(db.join("active")).unwrap() {
+            let p = e.unwrap().path();
+            if run_file_id(p.file_name().unwrap().to_str().unwrap()) == Some(id) {
+                fs::write(&p, b"garbage").unwrap();
+            }
+        }
+        assert!(matches!(
+            LsmTree::open(&db, quiet_config()),
+            Err(Error::RunUnavailable { run_id, .. }) if run_id == id
+        ));
     }
 
     /// Run a store through `size_ratio - 1` flushed runs, then a flush whose
