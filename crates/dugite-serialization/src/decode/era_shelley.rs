@@ -1088,7 +1088,12 @@ fn read_mir_cert(r: &mut Reader<'_>) -> Result<Certificate, SerializationError> 
             // entries for those and the indefinite type fell through to the
             // error arm — blocking every Shelley block carrying a MIR cert.
             // `read_map` handles both encodings.
-            let creds = r.read_map(read_stake_credential, |r| r.read_int().map(|d| d as i64))?;
+            // `StakeAddressesMIR (Map (Credential Staking) DeltaCoin)` is `decodeMap` at the
+            // era's decoder version (`ShelleyTxCert.hs` L360-375, cardano-ledger rev
+            // 95b369053fd3): MIR certificates exist only below version 9, so a repeated
+            // credential keeps the LAST amount, once.
+            let creds =
+                r.read_decode_pairs(read_stake_credential, |r| r.read_int().map(|d| d as i64))?;
             MIRTarget::StakeCredentials(creds)
         }
         Type::U8 | Type::U16 | Type::U32 | Type::U64 => {
@@ -1404,7 +1409,10 @@ pub(crate) fn read_pre_conway_update_proposal(
     // Haskell `Update` is `RecD Update <! From <! From` (`Shelley/PParams.hs:267`), NOT
     // version-gated: the indefinite form is `9f ff <proposals> <epoch>` at every version.
     r.read_ungated_recd_header("pre-conway update", 2)?;
-    let proposed_updates = r.read_map(
+    // `ProposedPPUpdates` is `Map (KeyHash GenesisRole) (PParamsUpdate)`, `decodeMap` at the
+    // era's decoder version (`Shelley/PParams.hs` L312, cardano-ledger rev 95b369053fd3): below
+    // version 9 a repeated genesis key keeps the LAST update, once.
+    let proposed_updates = r.read_decode_pairs(
         |r| {
             let h28 = read_hash28(r)?;
             Ok(h28.to_hash32_padded())

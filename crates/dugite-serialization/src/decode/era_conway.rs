@@ -1322,8 +1322,10 @@ pub(crate) fn read_multiasset_map_u64(
     //   m <$ when (Map.null m) (fail "Empty Assets are not allowed")
     // ```
     //
-    // Use read_map to handle both definite- and indefinite-length outer map.
-    let policy_pairs = r.read_map(
+    // Both levels are `decodeMap decCBOR`, version-gated (`Reader::read_decode_map`): a repeated
+    // policy or asset name is refused from decoder version 9. From version 12 (`decodeDijkstra`)
+    // the OUTER map is non-empty too.
+    let policy_map = r.read_decode_map(
         |r| {
             let policy_bytes = r.read_bytes()?;
             let policy =
@@ -1334,8 +1336,7 @@ pub(crate) fn read_multiasset_map_u64(
             Ok(policy)
         },
         |r| {
-            // Inner asset map — also use read_map to handle indefinite lengths.
-            let asset_pairs = r.read_map(
+            let assets = r.read_decode_map(
                 |r| {
                     let name_bytes = r.read_bytes_owned()?;
                     AssetName::new(name_bytes).map_err(|_| {
@@ -1352,22 +1353,29 @@ pub(crate) fn read_multiasset_map_u64(
                     Ok(amount)
                 },
             )?;
-            if asset_pairs.is_empty() {
+            if assets.is_empty() {
                 return Err(SerializationError::CborDecode(
                     "multiasset: Empty Assets are not allowed".into(),
                 ));
             }
-            Ok(asset_pairs.into_iter().collect::<BTreeMap<_, _>>())
+            Ok(assets)
         },
     )?;
-    Ok(policy_pairs.into_iter().collect())
+    if r.decoder_version() >= 12 && policy_map.is_empty() {
+        return Err(SerializationError::CborDecode(
+            "multiasset: Empty Assets are not allowed".into(),
+        ));
+    }
+    Ok(policy_map)
 }
 
 pub(crate) fn read_mint_map(
     r: &mut Reader<'_>,
 ) -> Result<BTreeMap<Hash28, BTreeMap<AssetName, i64>>, SerializationError> {
-    // Use read_map to handle both definite- and indefinite-length outer map.
-    let policy_pairs = r.read_map(
+    // The mint field shares `decodeMultiAsset` with the value (signed amount decoder): the same
+    // version-gated `decodeMap` at both levels, zero and empty refusals, and from version 12 a
+    // non-empty outer map.
+    let policy_map = r.read_decode_map(
         |r| {
             let policy_bytes = r.read_bytes()?;
             let policy =
@@ -1378,12 +1386,7 @@ pub(crate) fn read_mint_map(
             Ok(policy)
         },
         |r| {
-            // Inner asset map — also use read_map to handle indefinite lengths.
-            // Same Conway (decoder version >= 9) strictness as
-            // `read_multiasset_map_u64` above: Haskell's `decodeMultiAsset` is
-            // shared by the mint field (with a signed amount decoder), so zero
-            // quantities and empty asset maps are decode FAILURES.
-            let asset_pairs = r.read_map(
+            let assets = r.read_decode_map(
                 |r| {
                     let name_bytes = r.read_bytes_owned()?;
                     AssetName::new(name_bytes).map_err(|_| {
@@ -1400,15 +1403,20 @@ pub(crate) fn read_mint_map(
                     Ok(amount)
                 },
             )?;
-            if asset_pairs.is_empty() {
+            if assets.is_empty() {
                 return Err(SerializationError::CborDecode(
                     "mint: Empty Assets are not allowed".into(),
                 ));
             }
-            Ok(asset_pairs.into_iter().collect::<BTreeMap<_, _>>())
+            Ok(assets)
         },
     )?;
-    Ok(policy_pairs.into_iter().collect())
+    if r.decoder_version() >= 12 && policy_map.is_empty() {
+        return Err(SerializationError::CborDecode(
+            "mint: Empty Assets are not allowed".into(),
+        ));
+    }
+    Ok(policy_map)
 }
 
 pub(crate) fn read_withdrawals(
@@ -1995,10 +2003,20 @@ pub(crate) fn read_voting_procedures(
     // (`Conway/Governance/Procedures.hs` L447-455, cardano-ledger rev 95b369053fd3): both the
     // outer map and each inner map are `decodeMap`, so a repeated voter or a repeated
     // governance action id is refused from decoder version 9. See `Reader::read_decode_map`.
-    r.read_decode_map(
+    //
+    // `decodeMapByKey decCBOR $ \voter -> do subMap <- decCBOR; when (null subMap) $ fail
+    // "VotingProcedures require votes, but Voter: ... didn't have any"`: a voter with no votes
+    // is refused at every decoder version (the type only exists from Conway).
+    let voters = r.read_decode_map(
         |r| read_voter(r),
         |r| r.read_decode_map(|r| read_gov_action_id(r), |r| read_voting_procedure(r)),
-    )
+    )?;
+    if let Some((voter, _)) = voters.iter().find(|(_, votes)| votes.is_empty()) {
+        return Err(SerializationError::CborDecode(format!(
+            "VotingProcedures require votes, but Voter: {voter:?} didn't have any"
+        )));
+    }
+    Ok(voters)
 }
 
 /// Read a voter:
@@ -2164,8 +2182,11 @@ pub(crate) fn read_gov_action(
         }
         2 => {
             // TreasuryWithdrawals
-            let pairs = r.read_map(|r| r.read_bytes_owned(), |r| read_lovelace(r))?;
-            let withdrawals: BTreeMap<Vec<u8>, Lovelace> = pairs.into_iter().collect();
+            // `TreasuryWithdrawals (Map RewardAccount Coin)`: `decCBOR` of a `Map`, i.e.
+            // `decodeMap` (`Procedures.hs` L967-969, cardano-ledger rev 95b369053fd3): a repeated
+            // account is refused from decoder version 9.
+            let withdrawals: BTreeMap<Vec<u8>, Lovelace> =
+                r.read_decode_map(|r| r.read_bytes_owned(), |r| read_lovelace(r))?;
             let policy_hash = read_optional_hash28_gov(r)?;
             Ok(GovAction::TreasuryWithdrawals {
                 withdrawals,
@@ -2183,8 +2204,10 @@ pub(crate) fn read_gov_action(
             // members_to_remove: set<credential>
             let remove_list: Vec<Credential> = r.read_set_strict(|r| read_stake_credential(r))?;
             // members_to_add: { credential => epoch }
-            let add_pairs = r.read_map(|r| read_stake_credential(r), |r| r.read_uint())?;
-            let members_to_add: BTreeMap<Credential, u64> = add_pairs.into_iter().collect();
+            // `Map (Credential ColdCommitteeRole) EpochNo`: `decodeMap`, a repeated member is
+            // refused from decoder version 9.
+            let members_to_add: BTreeMap<Credential, u64> =
+                r.read_decode_map(|r| read_stake_credential(r), |r| r.read_uint())?;
             // threshold: unit_interval (rational)
             let threshold_rat = r.read_rational()?;
             let threshold = Rational {
@@ -2442,7 +2465,10 @@ pub(crate) fn read_cost_models(r: &mut Reader<'_>) -> Result<CostModels, Seriali
     let mut unknown_cost_models: std::collections::BTreeMap<u8, Vec<i64>> =
         std::collections::BTreeMap::new();
     // Use read_map to handle both definite- and indefinite-length maps.
-    let pairs = r.read_map(
+    // Version >= 9: `decodeCostModelsLenientLazy`, `decCBOR` of a `Map Word8 [Int64]`, which is
+    // `decodeMap`. Below 9: `decodeCostModelsFailing`, `decodeMapByKey` (`CostModels.hs`
+    // L372-392, cardano-ledger rev 95b369053fd3). Both are the version-gated rule.
+    let pairs = r.read_decode_map(
         |r| r.read_uint(),
         |r| r.read_array(|r| Ok(r.read_int()? as i64)),
     )?;
