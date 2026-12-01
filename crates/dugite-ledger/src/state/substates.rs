@@ -400,3 +400,40 @@ pub struct EpochSubState {
     /// commit `40db083021`, issue #736); zero for all Conway epochs.
     pub pending_avvm_return: u64,
 }
+
+impl EpochSubState {
+    /// Add a UTxO output's coin to a pointer's deferred instant stake.
+    ///
+    /// cardano-ledger `Shelley/State/Stake.hs` `applyUTxOShelleyInstantStake`
+    /// (rev 95b369053fd3, lines 134-140): the pointer arm is
+    /// `Map.alter (keepOrDeleteCompact cc) stakingPtr sisPtrStake`, so a zero
+    /// `new` on an absent key creates no entry. The invariant (line 147) is
+    /// "stake is never zero"; `resolveShelleyInstantStake` (lines 168-170) relies
+    /// on it with `unsafeNonZero ptrStake`.
+    pub(crate) fn add_ptr_stake(
+        &mut self,
+        ptr: dugite_primitives::credentials::Pointer,
+        coin: u64,
+    ) {
+        if coin == 0 {
+            return;
+        }
+        *self.ptr_stake.entry(ptr).or_insert(0) += coin;
+    }
+
+    /// Subtract a spent UTxO output's coin from a pointer's deferred instant
+    /// stake, deleting the entry when the result is zero (the `Just old` arm of
+    /// `keepOrDeleteCompact`, `Stake.hs` lines 130-132).
+    pub(crate) fn sub_ptr_stake(
+        &mut self,
+        ptr: &dugite_primitives::credentials::Pointer,
+        coin: u64,
+    ) {
+        if let Some(stake) = self.ptr_stake.get_mut(ptr) {
+            *stake = stake.saturating_sub(coin);
+            if *stake == 0 {
+                self.ptr_stake.remove(ptr);
+            }
+        }
+    }
+}

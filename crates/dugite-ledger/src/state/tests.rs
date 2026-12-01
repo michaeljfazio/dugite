@@ -21443,3 +21443,163 @@ fn a_reregistered_drep_old_vote_is_not_tallied_at_ratification() {
     assert!(!state.gov.governance.no_confidence, "and not enacted");
     assert_eq!(state.gov.governance.enacted_committee, None);
 }
+
+// ---------------------------------------------------------------------------
+// Pointer stake never holds a zero entry (Shelley through Babbage).
+//
+// cardano-ledger rev 95b369053fd3, `Shelley/State/Stake.hs`:
+//   `applyUTxOShelleyInstantStake` (lines 116-145): the pointer arm is
+//   `Map.alter (keepOrDeleteCompact cc) stakingPtr sisPtrStake` (lines 137-140),
+//   with the same `keepOrDeleteCompact` as the credential arm (lines 125-132),
+//   so a zero result is `Nothing` on insert and on update.
+//   Line 147: "The invariant in `InstantStake` is that stake is never zero."
+//   `resolveShelleyInstantStake` (lines 168-170) relies on it:
+//   `unsafeNonZero ptrStake`.
+// Conway has no pointer arm (`ConwayInstantStake` carries credentials only).
+// ---------------------------------------------------------------------------
+
+fn pointer_stake_addr(slot: u64) -> Address {
+    Address::Pointer(dugite_primitives::address::PointerAddress {
+        network: NetworkId::Mainnet,
+        payment: Credential::VerificationKey(Hash28::from_bytes([0xFFu8; 28])),
+        pointer: dugite_primitives::credentials::Pointer {
+            slot,
+            tx_index: 0,
+            cert_index: 0,
+        },
+    })
+}
+
+fn pointer_stake_ptr(slot: u64) -> dugite_primitives::credentials::Pointer {
+    dugite_primitives::credentials::Pointer {
+        slot,
+        tx_index: 0,
+        cert_index: 0,
+    }
+}
+
+/// Apply one `era` block that spends the whole 5 ADA at pointer 1, pays 1 ADA
+/// to pointer 3, and pays a zero-coin output to pointer 2.
+fn pointer_stake_apply_block(era: Era, pv_major: u64) -> LedgerState {
+    let mut params = ProtocolParameters::mainnet_defaults();
+    params.protocol_version_major = pv_major;
+    let mut state = LedgerState::new(params);
+    state.era = era;
+    assert!(
+        !state.epochs.ptr_stake_excluded,
+        "pre-Conway keeps pointers"
+    );
+
+    let input = TransactionInput {
+        transaction_id: Hash32::from_bytes([0xA1; 32]),
+        index: 0,
+    };
+    state.utxo.utxo_set.insert(
+        input.clone(),
+        instant_stake_test_output(pointer_stake_addr(1), 5_000_000),
+    );
+    state
+        .epochs
+        .ptr_stake
+        .insert(pointer_stake_ptr(1), 5_000_000);
+    state.epochs.needs_stake_rebuild = false;
+
+    let mut tx = instant_stake_test_tx(
+        0xB1,
+        vec![input],
+        vec![
+            instant_stake_test_output(
+                Address::Byron(ByronAddress {
+                    payload: vec![0u8; 32],
+                }),
+                3_800_000,
+            ),
+            instant_stake_test_output(pointer_stake_addr(3), 1_000_000),
+            instant_stake_test_output(pointer_stake_addr(2), 0),
+        ],
+        200_000,
+        vec![],
+    );
+    tx.era = era;
+    let mut block = make_test_block(50, 1, Hash32::ZERO, vec![tx]);
+    block.era = era;
+    block.header.protocol_version.major = pv_major;
+    state
+        .apply_block(&block, BlockValidationMode::ApplyOnly)
+        .unwrap();
+    state
+}
+
+const POINTER_STAKE_ERAS: [(Era, u64); 5] = [
+    (Era::Shelley, 2),
+    (Era::Allegra, 3),
+    (Era::Mary, 4),
+    (Era::Alonzo, 6),
+    (Era::Babbage, 8),
+];
+
+/// Spending a pointer's whole stake deletes its entry.
+#[test]
+fn pointer_stake_spend_to_zero_deletes_the_entry() {
+    for (era, pv) in POINTER_STAKE_ERAS {
+        let state = pointer_stake_apply_block(era, pv);
+        assert_eq!(
+            state.epochs.ptr_stake.get(&pointer_stake_ptr(1)),
+            None,
+            "{era:?}: spending a pointer's whole stake must delete its entry"
+        );
+    }
+}
+
+/// A zero-coin output to a pointer address creates no entry.
+#[test]
+fn pointer_stake_zero_coin_output_creates_no_entry() {
+    for (era, pv) in POINTER_STAKE_ERAS {
+        let state = pointer_stake_apply_block(era, pv);
+        assert_eq!(
+            state.epochs.ptr_stake.get(&pointer_stake_ptr(2)),
+            None,
+            "{era:?}: a zero-coin pointer output must not create an entry"
+        );
+    }
+}
+
+/// Control and invariant: the funded pointer is present, and nothing is zero.
+#[test]
+fn pointer_stake_holds_only_the_funded_entry_after_block_apply() {
+    for (era, pv) in POINTER_STAKE_ERAS {
+        let state = pointer_stake_apply_block(era, pv);
+        let expected: HashMap<_, _> = [(pointer_stake_ptr(3), 1_000_000u64)].into();
+        assert_eq!(
+            state.epochs.ptr_stake, expected,
+            "{era:?}: ptr_stake must hold exactly the funded pointer"
+        );
+    }
+}
+
+/// `rebuild_stake_distribution` (startup, snapshot load, Mithril import)
+/// rebuilds `ptr_stake` from the UTxO set: it must drop a zero-coin output and
+/// purge a stale zero entry left by a pre-fix snapshot.
+#[test]
+fn pointer_stake_rebuild_holds_no_zero_entry() {
+    let params = ProtocolParameters::mainnet_defaults();
+    let mut state = LedgerState::new(params);
+    for (i, (slot, coin)) in [(1u64, 5_000_000u64), (2, 0)].iter().enumerate() {
+        let input = TransactionInput {
+            transaction_id: Hash32::from_bytes([0xD0 + i as u8; 32]),
+            index: 0,
+        };
+        state.utxo.utxo_set.insert(
+            input,
+            instant_stake_test_output(pointer_stake_addr(*slot), *coin),
+        );
+    }
+    // Stale entries as an old snapshot would have carried them.
+    state.epochs.ptr_stake.insert(pointer_stake_ptr(2), 0);
+    state.epochs.ptr_stake.insert(pointer_stake_ptr(9), 0);
+
+    state.rebuild_stake_distribution();
+
+    let expected: HashMap<_, _> = [(pointer_stake_ptr(1), 5_000_000u64)].into();
+    assert_eq!(state.epochs.ptr_stake, expected);
+}
