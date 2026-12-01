@@ -397,7 +397,7 @@ pub(crate) fn handle_account_state(state: &NodeStateSnapshot) -> QueryResult {
 ///                       (#1027); every other sub-field this codebase does
 ///                       not independently track is structurally-correct
 ///                       but empty (see [`QueryResult::DebugEpochState`]).
-/// `SnapShots`         = `array(4)[mark, set, go, fee]` with real data
+/// `SnapShots`         = `array(4)[Mark array(3), Set array(2), Go array(1), fee]` with real data (11.2.x wrappers)
 /// `NonMyopic`         = `array(2)[likelihoods_map, reward_pot]` with real data (#1067)
 ///
 /// Tools like db-analyser expect the EpochState structure at the top level of
@@ -406,6 +406,7 @@ pub(crate) fn handle_account_state(state: &NodeStateSnapshot) -> QueryResult {
 pub(crate) fn handle_debug_epoch_state(state: &NodeStateSnapshot) -> QueryResult {
     debug!("Query: DebugEpochState");
     QueryResult::DebugEpochState {
+        epoch: state.epoch.0,
         treasury: state.treasury,
         reserves: state.reserves,
         snap_mark: Box::new(state.snap_mark.clone()),
