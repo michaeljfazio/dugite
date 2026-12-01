@@ -75,22 +75,112 @@ version_ge() {
     [ "$(printf '%s\n%s' "$2" "$1" | sort -V | head -n1)" = "$2" ]
 }
 
+# ---- Haskell oracle binaries (cardano-node + cardano-cli) ----
+#
+# LD_ORACLE selects which Haskell oracle line the devnet checks against:
+#
+#   LD_ORACLE=11.0.1 (default)  cardano-node >= 11.0.1, cardano-cli >= 11.0.0,
+#                               rendered MinNodeVersion 11.0.1 — unchanged.
+#   LD_ORACLE=11.2.2 (opt-in)   cardano-node >= 11.2.2, cardano-cli >= 11.7.0.0
+#                               (the cli shipped in the 11.2.2 release; both
+#                               report git rev 875ce5c93fb46ae6ce81d7f30cf68bf430efd5e4),
+#                               rendered MinNodeVersion 11.2.2.
+#
+# The 11.2.2 oracle is selected only explicitly: it needs LD_ORACLE=11.2.2, and
+# the default line refuses an 11.2.x cardano-node so a run's oracle is never
+# chosen by whatever happens to be on PATH. Either floor is a hard failure.
+#
+# Point the devnet at specific binaries with absolute paths, e.g.
+#   export LD_ORACLE=11.2.2
+#   export CARDANO_NODE_BIN=$HOME/.local/opt/cardano-node-11.2.2/bin/cardano-node
+#   export CARDANO_CLI_BIN=$HOME/.local/opt/cardano-node-11.2.2/bin/cardano-cli
+# Unset, each defaults to the `cardano-node` / `cardano-cli` found on PATH.
+#
+# Every devnet script, and every tool those scripts start (python, jq
+# pipelines, the tx-zoo), calls plain `cardano-node` / `cardano-cli`. Rather
+# than rewrite hundreds of call sites, the two chosen binaries are symlinked
+# into $LD_ORACLE_SHIM_DIR, which goes first on PATH. Only those two names are
+# shadowed: the release tarball's bin/ also holds bech32, cardano-submit-api
+# and others, which a whole-directory PATH entry would shadow too.
+LD_ORACLE="${LD_ORACLE:-11.0.1}"
+case "$LD_ORACLE" in
+    11.0.1) LD_MIN_CARDANO_NODE_VERSION="11.0.1"; LD_MIN_CARDANO_CLI_VERSION="11.0.0" ;;
+    11.2.2) LD_MIN_CARDANO_NODE_VERSION="11.2.2"; LD_MIN_CARDANO_CLI_VERSION="11.7.0.0" ;;
+    *) die "LD_ORACLE='$LD_ORACLE' is not a supported oracle line (use 11.0.1, the default, or 11.2.2)" ;;
+esac
+export LD_ORACLE
+LD_ORACLE_SHIM_DIR="$LD_ROOT/.oracle-bin"
+
+# Resolve one oracle binary to an absolute path. Honours an explicit
+# CARDANO_*_BIN; otherwise searches PATH WITHOUT the shim dir, so a nested
+# script can never mistake the shim for the real binary.
+_ld_resolve_oracle_bin() {
+    local name="$1" given="$2" p dir
+    if [ -n "$given" ]; then
+        p="$given"
+    else
+        p="$(PATH="$(printf '%s' "$PATH" | tr ':' '\n' | grep -vxF "$LD_ORACLE_SHIM_DIR" | paste -sd: -)" \
+             command -v "$name" 2>/dev/null || true)"
+    fi
+    [ -n "$p" ] || return 0
+    dir="$(cd "$(dirname "$p")" 2>/dev/null && pwd)" || return 0
+    printf '%s/%s' "$dir" "$(basename "$p")"
+}
+
+_ld_install_oracle_shims() {
+    CARDANO_NODE_BIN="$(_ld_resolve_oracle_bin cardano-node "${CARDANO_NODE_BIN:-}")"
+    CARDANO_CLI_BIN="$(_ld_resolve_oracle_bin cardano-cli "${CARDANO_CLI_BIN:-}")"
+    export CARDANO_NODE_BIN CARDANO_CLI_BIN
+    [ -n "$CARDANO_NODE_BIN" ] && [ -n "$CARDANO_CLI_BIN" ] || return 0
+    mkdir -p "$LD_ORACLE_SHIM_DIR" 2>/dev/null || return 0
+    local name target
+    for name in cardano-node cardano-cli; do
+        if [ "$name" = cardano-node ]; then target="$CARDANO_NODE_BIN"; else target="$CARDANO_CLI_BIN"; fi
+        # Re-link only on change: scripts source this file concurrently, and
+        # `ln -sf` briefly unlinks the name.
+        if [ "$(readlink "$LD_ORACLE_SHIM_DIR/$name" 2>/dev/null)" != "$target" ]; then
+            ln -sfn "$target" "$LD_ORACLE_SHIM_DIR/$name"
+        fi
+    done
+    case ":$PATH:" in
+        *":$LD_ORACLE_SHIM_DIR:"*) ;;
+        *) PATH="$LD_ORACLE_SHIM_DIR:$PATH"; export PATH ;;
+    esac
+}
+_ld_install_oracle_shims
+
+# Fail unless both oracle binaries exist and meet the LD_ORACLE floor. Called by
+# every entry point that starts cardano-node or builds/queries with
+# cardano-cli. The result is cached in the environment per binary pair, so the
+# many tx-zoo scripts that source this file do not each re-run `--version`.
+require_oracle() {
+    local pair="$CARDANO_NODE_BIN|$CARDANO_CLI_BIN"
+    [ "${LD_ORACLE_VERIFIED:-}" = "$pair" ] && return 0
+    [ -n "$CARDANO_NODE_BIN" ] && [ -x "$CARDANO_NODE_BIN" ] \
+        || die "cardano-node not found (CARDANO_NODE_BIN='${CARDANO_NODE_BIN}') — set CARDANO_NODE_BIN to a cardano-node >= $LD_MIN_CARDANO_NODE_VERSION (see testnet/local-devnet/README.md)"
+    [ -n "$CARDANO_CLI_BIN" ] && [ -x "$CARDANO_CLI_BIN" ] \
+        || die "cardano-cli not found (CARDANO_CLI_BIN='${CARDANO_CLI_BIN}') — set CARDANO_CLI_BIN to a cardano-cli >= $LD_MIN_CARDANO_CLI_VERSION (see testnet/local-devnet/README.md)"
+    local node_ver cli_ver
+    node_ver="$("$CARDANO_NODE_BIN" --version 2>/dev/null | awk 'NR==1 {print $2}')"
+    cli_ver="$("$CARDANO_CLI_BIN" --version 2>/dev/null | awk 'NR==1 {print $2}')"
+    [ -n "$node_ver" ] && version_ge "$node_ver" "$LD_MIN_CARDANO_NODE_VERSION" \
+        || die "cardano-node at $CARDANO_NODE_BIN is version '${node_ver:-unknown}'; the devnet oracle must be >= $LD_MIN_CARDANO_NODE_VERSION — set CARDANO_NODE_BIN (see testnet/local-devnet/README.md)"
+    [ -n "$cli_ver" ] && version_ge "$cli_ver" "$LD_MIN_CARDANO_CLI_VERSION" \
+        || die "cardano-cli at $CARDANO_CLI_BIN is version '${cli_ver:-unknown}'; the devnet oracle must be >= $LD_MIN_CARDANO_CLI_VERSION — set CARDANO_CLI_BIN (see testnet/local-devnet/README.md)"
+    if [ "$LD_ORACLE" = "11.0.1" ] && version_ge "$node_ver" "11.2.0"; then
+        die "cardano-node at $CARDANO_NODE_BIN is $node_ver, but LD_ORACLE is the default 11.0.1 line — an 11.2.x oracle must be selected explicitly with LD_ORACLE=11.2.2 (see testnet/local-devnet/README.md)"
+    fi
+    LD_ORACLE_VERIFIED="$pair"
+    export LD_ORACLE_VERIFIED
+    log_info "Haskell oracle (LD_ORACLE=$LD_ORACLE): cardano-node $node_ver ($CARDANO_NODE_BIN), cardano-cli $cli_ver ($CARDANO_CLI_BIN)"
+}
+
 # ---- Prereq checks ----
 check_prereqs() {
     command -v jq >/dev/null || die "jq not installed"
-    command -v cardano-cli >/dev/null || die "cardano-cli not installed"
-    command -v cardano-node >/dev/null || die "cardano-node not installed"
+    require_oracle
     [ -x "$DUGITE_BIN" ] || die "dugite-node binary not found at $DUGITE_BIN — run 'cargo build --release'"
-
-    local cli_ver
-    cli_ver="$(cardano-cli --version | awk 'NR==1 {print $2}')"
-    version_ge "$cli_ver" "11.0.0" || die "cardano-cli $cli_ver < 11.0.0 required"
-
-    local node_ver
-    node_ver="$(cardano-node --version | awk 'NR==1 {print $2}')"
-    version_ge "$node_ver" "11.0.1" || die "cardano-node $node_ver < 11.0.1 required"
-
-    log_info "Prereqs OK (cardano-cli $cli_ver, cardano-node $node_ver, dugite-node at $DUGITE_BIN)"
+    log_info "Prereqs OK (dugite-node at $DUGITE_BIN)"
 }
 
 # ---- Port availability ----

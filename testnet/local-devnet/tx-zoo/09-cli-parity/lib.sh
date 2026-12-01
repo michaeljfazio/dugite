@@ -18,6 +18,7 @@ ZOO_DIR="$(cd "$ZOO09_DIR/.." && pwd)"
 LD_ROOT="$(cd "$ZOO_DIR/.." && pwd)"
 
 . "$LD_ROOT/lib/common.sh"
+require_oracle
 
 # Output CSV — written by run.sh; individual scripts append rows.
 PARITY_CSV="${PARITY_CSV:-$LD_ROOT/evidence/current/cli-parity.csv}"
@@ -36,7 +37,15 @@ _parity_ensure_csv() {
 # Maps query name → tracking issue URL.
 # Populated by individual test scripts using: KNOWN_DIVERGENCES[name]=url
 declare -gA KNOWN_DIVERGENCES=(
-    # EMPTY — every comparable query is byte-identical to cardano-node 11.0.1.
+    # EMPTY. Against the default cardano-node 11.0.1 oracle every comparable
+    # query is byte-identical. Against the opt-in cardano-node 11.2.2 /
+    # cardano-cli 11.7.0.0 oracle (LD_ORACLE=11.2.2, #1426), stake-distribution,
+    # stake-snapshot and ledger-state DIVERGE at the start of epoch 2. ouroboros-consensus 5.4
+    # (`seedInitialStakeSnapshots`, Ouroboros/Consensus/Cardano/Node.hs at
+    # 4e7de319) seeds go = set = mark from genesis on an epoch-0 hard-fork
+    # trigger, so cardano-node pays the first rewards at the 1->2 boundary and
+    # dugite does not. That is a real dugite difference, so it stays out of this
+    # array.
     #
     # This array is ONLY for real divergences: both sides answered and the
     # answers differ. It must never be used to paper over an ERROR row (that
