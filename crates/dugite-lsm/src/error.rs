@@ -33,6 +33,12 @@ pub enum Error {
     #[error("manifest error: {0}")]
     Manifest(String),
 
+    /// The manifest names a run that cannot be opened (its file is missing,
+    /// truncated or corrupt). The tree is not opened without it: its keys
+    /// would read as absent.
+    #[error("run {run_id} named by the manifest cannot be opened: {reason}")]
+    RunUnavailable { run_id: u64, reason: String },
+
     /// Key is too large to fit in a single page.
     #[error("key too large: {size} bytes (max {max})")]
     KeyTooLarge { size: usize, max: usize },
