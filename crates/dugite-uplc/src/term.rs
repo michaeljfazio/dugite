@@ -194,6 +194,15 @@ pub enum Constant {
 /// head against it), and the container's own types have been compared, so
 /// comparing each nested constant's type again would walk a type of depth `k`
 /// at nesting level `k` — quadratic in the depth of a nested constant.
+///
+/// INVARIANT this relies on: every element of a list or array has the type the
+/// container records, and each component of a pair the type the pair records.
+/// The flat decoder builds constants from the container's type, `mkCons`
+/// refuses a head of another type, and the other builtins build lists from
+/// elements of the list they were given, so a `Constant` that did not satisfy
+/// it could only be built by hand (a test). It is deliberately not checked
+/// here: checking is exactly the walk this avoids, and a `debug_assert` would
+/// make debug builds quadratic again.
 fn constant_eq(a: &Constant, b: &Constant, check_types: bool) -> bool {
     use Constant as C;
     match (a, b) {
@@ -377,9 +386,19 @@ impl Drop for TypeTag {
         if self.is_leaf() {
             return;
         }
+        thread_local! {
+            /// What a detached child is replaced with: one shared leaf per
+            /// thread, so dropping a type allocates nothing per node.
+            static LEAF: Rc<TypeTag> = Rc::new(TypeTag::Unit);
+        }
         fn detach(t: &mut TypeTag, out: &mut Vec<TypeTag>) {
             let mut take = |x: &mut Rc<TypeTag>| {
-                let child = std::mem::replace(x, Rc::new(TypeTag::Unit));
+                // `try_with`: a type can be dropped while the thread's locals
+                // are being destroyed, when the shared leaf is gone.
+                let leaf = LEAF
+                    .try_with(Rc::clone)
+                    .unwrap_or_else(|_| Rc::new(TypeTag::Unit));
+                let child = std::mem::replace(x, leaf);
                 if let Ok(owned) = Rc::try_unwrap(child) {
                     out.push(owned);
                 }

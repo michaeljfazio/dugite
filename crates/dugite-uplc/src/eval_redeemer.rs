@@ -183,7 +183,7 @@ pub(crate) fn eval_resolved_redeemer(
     // [`decode_script_bytes_uncached`]'s doc comment for the evidence;
     // there is no legitimate raw-flat (unwrapped) input this decoder
     // should ever accept.
-    let program = decode_script_bytes(&r.script_bytes)?;
+    let program = decode_script_bytes(&r.script_bytes, major_pv)?;
     // Availability / version validation (#821) runs unconditionally here,
     // regardless of whether `program` was a cache hit — see the module-level
     // note on `crate::flat::term::validate_program_availability` for why
@@ -585,7 +585,7 @@ pub fn prepare_script_bytes_gated(
     let applied = require_applied_costs(cost_models, language, major_pv)?;
     crate::flat::term::validate_ledger_language_available(language, major_pv)
         .map_err(ProgramEvalError::Decode)?;
-    let program = match decode_script_bytes(script_bytes) {
+    let program = match decode_script_bytes(script_bytes, major_pv) {
         Ok(p) => p,
         Err(PhaseTwoError::ScriptEvaluationFailed(e)) => return Err(ProgramEvalError::Decode(e)),
         Err(other) => {
@@ -749,8 +749,11 @@ fn resolve_applied_costs(
 // is no weak-hash collision risk. `Rc<Term>`-based `Program` is not `Send`,
 // hence a `thread_local` cache (each apply/rayon thread keeps its own).
 thread_local! {
-    static SCRIPT_DECODE_CACHE: std::cell::RefCell<std::collections::HashMap<Vec<u8>, Program>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
+    /// Index 0: decoded with no constant-type bound (protocol versions below
+    /// 11); index 1: decoded with `mbHeader = 32` (PV >= 11), which refuses
+    /// some scripts the first accepts, so the two never share an entry.
+    static SCRIPT_DECODE_CACHE: std::cell::RefCell<[std::collections::HashMap<Vec<u8>, Program>; 2]> =
+        std::cell::RefCell::new([std::collections::HashMap::new(), std::collections::HashMap::new()]);
 }
 
 /// Bound on distinct cached scripts per thread (popular mainnet validators
@@ -780,13 +783,15 @@ const SCRIPT_DECODE_CACHE_CAP: usize = 4096;
 ///
 /// The decode is memoized per thread (see [`SCRIPT_DECODE_CACHE`]) — a pure
 /// performance optimisation that does not change the decoded program.
-fn decode_script_bytes(bytes: &[u8]) -> Result<Program, PhaseTwoError> {
-    if let Some(prog) = SCRIPT_DECODE_CACHE.with(|c| c.borrow().get(bytes).cloned()) {
+fn decode_script_bytes(bytes: &[u8], major_pv: u32) -> Result<Program, PhaseTwoError> {
+    let class = usize::from(major_pv >= crate::flat::term::VAN_ROSSEM_PV);
+    if let Some(prog) = SCRIPT_DECODE_CACHE.with(|c| c.borrow()[class].get(bytes).cloned()) {
         return Ok(prog);
     }
-    let prog = decode_script_bytes_uncached(bytes)?;
+    let prog = decode_script_bytes_uncached(bytes, major_pv)?;
     SCRIPT_DECODE_CACHE.with(|c| {
-        let mut m = c.borrow_mut();
+        let mut c = c.borrow_mut();
+        let m = &mut c[class];
         if m.len() >= SCRIPT_DECODE_CACHE_CAP {
             m.clear();
         }
@@ -798,8 +803,8 @@ fn decode_script_bytes(bytes: &[u8]) -> Result<Program, PhaseTwoError> {
 /// The uncached decode (the actual CBOR-then-flat deserialization). See
 /// [`decode_script_bytes`]'s doc comment for the on-chain-verified
 /// rationale for always requiring the CBOR-bytestring wrapper.
-fn decode_script_bytes_uncached(bytes: &[u8]) -> Result<Program, PhaseTwoError> {
-    Program::from_cbor(bytes).map_err(PhaseTwoError::ScriptEvaluationFailed)
+fn decode_script_bytes_uncached(bytes: &[u8], major_pv: u32) -> Result<Program, PhaseTwoError> {
+    Program::from_cbor_for_pv(bytes, Some(major_pv)).map_err(PhaseTwoError::ScriptEvaluationFailed)
 }
 
 /// Phase-1 well-formedness of a Plutus script: is `bytes` accepted by
@@ -842,7 +847,7 @@ pub fn validate_script_well_formed(
     language: ScriptLanguage,
     major_pv: u32,
 ) -> Result<(), UplcError> {
-    let program = decode_script_bytes(bytes).map_err(|e| match e {
+    let program = decode_script_bytes(bytes, major_pv).map_err(|e| match e {
         PhaseTwoError::ScriptEvaluationFailed(inner) => inner,
         other => UplcError::FlatDecode(other.to_string()),
     })?;
@@ -1075,7 +1080,7 @@ mod tests {
         // Pure garbage — not a valid CBOR byte-string wrapper.
         // Undecodable SCRIPT bytes are a script-evaluation failure
         // (Haskell PlutusFailure), not a collection error (#734).
-        let err = decode_script_bytes(&[0xfe, 0xfe, 0xfe]).unwrap_err();
+        let err = decode_script_bytes(&[0xfe, 0xfe, 0xfe], 10).unwrap_err();
         assert!(matches!(err, PhaseTwoError::ScriptEvaluationFailed(_)));
         assert!(err.is_script_evaluation_failure());
     }
@@ -1095,7 +1100,7 @@ mod tests {
         }
         .to_flat()
         .unwrap();
-        assert!(decode_script_bytes(&bare_flat).is_err());
+        assert!(decode_script_bytes(&bare_flat, 10).is_err());
 
         // The CBOR-wrapped form of the exact same program must decode.
         let cbor_wrapped = Program {
@@ -1104,7 +1109,7 @@ mod tests {
         }
         .to_cbor()
         .unwrap();
-        assert!(decode_script_bytes(&cbor_wrapped).is_ok());
+        assert!(decode_script_bytes(&cbor_wrapped, 10).is_ok());
     }
 
     /// Build a minimal `ResolvedRedeemer` that points at the smallest

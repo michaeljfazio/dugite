@@ -7,11 +7,14 @@
 //! and drop it without overflowing a thread's stack and in linear time, on
 //! the smallest stack the node runs script work on.
 //!
-//! The depths come from the largest transaction that can exist. A transaction
-//! cannot be larger than the block body (mainnet `maxBlockBodySize` 90112
-//! bytes), and each nested level costs, in the flat encoding, 10 bits of type
-//! (`Apply`, `ProtoList`, each a 1-bit continuation plus a 4-bit atom) and 2
-//! bits of value (a continuation bit and a terminator bit).
+//! The depths come from the largest script a transaction can carry. The block
+//! body (mainnet `maxBlockBodySize`, 90,112 bytes) bounds what one block can
+//! hold, which is the outer limit used here; a single transaction is further
+//! limited by `maxTxSize` (mainnet 16,384 bytes), so a mainnet transaction
+//! reaches about 13,000 levels of type and 10,900 of type and value. Each
+//! nested level costs, in the flat encoding, 10 bits of type (`Apply`,
+//! `ProtoList`, each a 1-bit continuation plus a 4-bit atom) and 2 bits of
+//! value (a continuation bit and a terminator bit).
 
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -23,7 +26,8 @@ use dugite_uplc::redeemer_resolve::ScriptLanguage;
 use dugite_uplc::term::{BuiltinId, ConstList, TypeTag};
 use dugite_uplc::{Constant, Program, Term};
 
-/// Mainnet `maxBlockBodySize`: no transaction is larger.
+/// Mainnet `maxBlockBodySize`: the outer bound on any script (a transaction
+/// is limited further, by `maxTxSize` of 16,384 bytes).
 const MAX_TX_BYTES: usize = 90_112;
 const TYPE_BITS_PER_LEVEL: usize = 10;
 const TYPE_AND_VALUE_BITS_PER_LEVEL: usize = 12;

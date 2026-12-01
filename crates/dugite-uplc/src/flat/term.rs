@@ -95,7 +95,7 @@ fn plc_version_1_1_0() -> (
 /// intra-era hard fork (`vanRossemPV = MajorProtocolVersion 11` in
 /// `PlutusLedgerApi.Common.ProtocolVersions`). Below this PV both bounds are
 /// `maxBound`, i.e. no limit at all.
-const VAN_ROSSEM_PV: u32 = 11;
+pub(crate) const VAN_ROSSEM_PV: u32 = 11;
 
 /// Cap on a `Constr`'s NUMBER OF FIELDS once `maxBoundsByPV` is active
 /// (PV >= 11) — `MaxBounds { mbConstr = 1024 }`.
@@ -152,9 +152,36 @@ const MAX_CONSTANT_UNI_SIZE: usize = 32;
 // Public entry points
 // ---------------------------------------------------------------------------
 
-/// Decode a single [`Term`] from a flat bit stream.
+/// Decode a single [`Term`] from a flat bit stream, with no protocol-version
+/// bound on a constant's type (see [`decode_term_for_pv`]).
 pub fn decode_term(r: &mut BitReader<'_>) -> FlatResult<Term> {
+    decode_term_for_pv(r, None)
+}
+
+/// Decode a single [`Term`] as plutus' `scriptCBORDecoder` does for `major_pv`:
+/// from protocol version 11 a constant whose type is larger than
+/// `mbHeader = 32` is refused as soon as its TYPE has been read, BEFORE its
+/// value is decoded.
+///
+/// `IntersectMBO/plutus` @ `1.71.0.0`,
+/// `UntypedPlutusCore/Core/Instance/Flat.hs` L148-155 (`handleTerm 4`):
+///
+/// ```haskell
+/// SomeTypeIn (Kinded uni) <- decodeKindedUniFlat @uni
+/// case checkStar uni of
+///   Just Refl ->
+///     case constantPred (SomeTypeIn uni) of
+///       Nothing -> Constant ann . Some . ValueOf uni <$> decodeValue uni
+///       Just e -> fail e
+/// ```
+///
+/// The order matters for cost: the value of a constant of an unbounded type
+/// can be far larger than its encoding (a list of deeply nested pairs), so
+/// the bound has to stop the decode before the value is built, not after.
+/// `None` applies no bound (below PV11 `maxBoundsByPV` is `maxBound`).
+pub fn decode_term_for_pv(r: &mut BitReader<'_>, major_pv: Option<u32>) -> FlatResult<Term> {
     let _intern = InternScope::open();
+    let _pv = PvScope::set(major_pv);
     decode_term_depth(r, 0)
 }
 
@@ -166,11 +193,54 @@ pub fn encode_term(w: &mut BitWriter, t: &Term) -> FlatResult<()> {
 /// Decode a [`Constant`] from a flat bit stream.
 pub fn decode_constant(r: &mut BitReader<'_>) -> FlatResult<Constant> {
     let _intern = InternScope::open();
+    decode_constant_in_scope(r)
+}
+
+/// Read a constant's type, apply the protocol-version bound to it, then read
+/// its value (the order of `handleTerm 4`).
+fn decode_constant_in_scope(r: &mut BitReader<'_>) -> FlatResult<Constant> {
     let type_tag = decode_type_tag(r)?;
+    if let Some(major_pv) = DECODE_PV.with(|c| c.get()) {
+        if major_pv >= VAN_ROSSEM_PV {
+            let size = uni_size(&type_tag);
+            if size > MAX_CONSTANT_UNI_SIZE {
+                return Err(UplcError::FlatDecode(format!(
+                    "constant of type size {size} is not available in protocol \
+                     version {major_pv} (maximum {MAX_CONSTANT_UNI_SIZE} from \
+                     protocol version {VAN_ROSSEM_PV})"
+                )));
+            }
+        }
+    }
     decode_constant_value(r, &type_tag)
 }
 
+thread_local! {
+    /// The protocol version of the decode in progress, if the caller gave one.
+    static DECODE_PV: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Sets [`DECODE_PV`] for one decode and restores the previous value.
+struct PvScope(Option<u32>);
+
+impl PvScope {
+    fn set(major_pv: Option<u32>) -> PvScope {
+        PvScope(DECODE_PV.with(|c| c.replace(major_pv)))
+    }
+}
+
+impl Drop for PvScope {
+    fn drop(&mut self) {
+        DECODE_PV.with(|c| c.set(self.0));
+    }
+}
+
 /// Encode a [`Constant`] into a [`BitWriter`].
+///
+/// NOT stack-safe for a deeply nested value: the value is encoded by recursion
+/// (`encode_constant_value`), one frame per nesting level. The node only
+/// DECODES scripts (every decode path is guarded against depth); encoding is
+/// for building scripts in tools and tests, which run it on a large stack.
 pub fn encode_constant(w: &mut BitWriter, c: &Constant) -> FlatResult<()> {
     let tag = constant_type_tag(c)?;
     encode_type_tag(w, &tag)?;
@@ -575,7 +645,7 @@ fn decode_term_inner(r: &mut BitReader<'_>, depth: usize) -> FlatResult<Term> {
             Ok(Term::App(Rc::new(fun), Rc::new(arg)))
         }
         4 => {
-            let c = decode_constant(r)?;
+            let c = decode_constant_in_scope(r)?;
             Ok(Term::Const(c))
         }
         5 => {
@@ -876,14 +946,33 @@ enum UniNode {
 #[derive(Default)]
 struct TypeInterner {
     table: std::collections::HashMap<(u8, usize, usize), Rc<TypeTag>>,
+    /// Types whose value carries no information: `unit` and pairs of such.
+    /// plutus builds the value of such a type once and shares it
+    /// (`decodeDefaultUniValue`'s `compile`: `Pure`), keyed here by the
+    /// interned pointer of the type.
+    all_unit: std::collections::HashSet<usize>,
+    /// The shared value of each all-unit type that has been decoded.
+    all_unit_values: std::collections::HashMap<usize, ConstBox>,
 }
 
 impl TypeInterner {
+    fn clear(&mut self) {
+        self.table.clear();
+        self.all_unit.clear();
+        self.all_unit_values.clear();
+    }
+
     fn leaf(&mut self, kind: u8, t: TypeTag) -> Rc<TypeTag> {
-        self.table
+        let is_unit = matches!(t, TypeTag::Unit);
+        let rc = self
+            .table
             .entry((kind, 0, 0))
             .or_insert_with(|| Rc::new(t))
-            .clone()
+            .clone();
+        if is_unit {
+            self.all_unit.insert(Rc::as_ptr(&rc) as usize);
+        }
+        rc
     }
 
     fn list(&mut self, elem: Rc<TypeTag>) -> Rc<TypeTag> {
@@ -904,10 +993,16 @@ impl TypeInterner {
 
     fn pair(&mut self, a: Rc<TypeTag>, b: Rc<TypeTag>) -> Rc<TypeTag> {
         let key = (102, Rc::as_ptr(&a) as usize, Rc::as_ptr(&b) as usize);
-        self.table
+        let both_unit = self.all_unit.contains(&key.1) && self.all_unit.contains(&key.2);
+        let rc = self
+            .table
             .entry(key)
             .or_insert_with(|| Rc::new(TypeTag::Pair(a, b)))
-            .clone()
+            .clone();
+        if both_unit {
+            self.all_unit.insert(Rc::as_ptr(&rc) as usize);
+        }
+        rc
     }
 }
 
@@ -935,7 +1030,7 @@ impl Drop for InternScope {
             let mut c = c.borrow_mut();
             c.0 = c.0.saturating_sub(1);
             if c.0 == 0 {
-                c.1.table.clear();
+                c.1.clear();
             }
         });
     }
@@ -1038,7 +1133,7 @@ pub(crate) fn parse_type_from_atoms(atoms: &[u8]) -> FlatResult<TypeTag> {
         let r = parse_uni_from_atoms(&mut c.1, atoms);
         // No decode entry point is open (a direct call): do not keep the table.
         if c.0 == 0 {
-            c.1.table.clear();
+            c.1.clear();
         }
         r
     })?;
@@ -1135,6 +1230,64 @@ fn decode_constant_value(r: &mut BitReader<'_>, tag: &TypeTag) -> FlatResult<Con
     })
 }
 
+/// Whether `ty` (an interned type of the decode in progress) is all-unit:
+/// `unit`, or a pair of all-unit types. Its value is a single point and
+/// occupies no bits.
+fn is_all_unit(ty: &Rc<TypeTag>) -> bool {
+    TYPE_INTERNER.with(|c| c.borrow().1.all_unit.contains(&(Rc::as_ptr(ty) as usize)))
+}
+
+/// The value of an all-unit type, built ONCE per decode and shared.
+///
+/// plutus does the same: `PlutusCore/Default/Universe.hs` L167-186
+/// (`decodeDefaultUniValue`, "sharing all-unit subtrees across values"),
+/// where `compile DefaultUniUnit = pure ()` and `compile (DefaultUniPair a b)`
+/// of two `Pure` sides is `Pure`, so a list of such pairs holds one value
+/// however many elements it has. Without it a list of `n` elements of a
+/// `d`-deep all-unit pair would cost `n * d` constructed nodes for only `n`
+/// bits of input.
+fn shared_unit_value(r: &mut BitReader<'_>, ty: &Rc<TypeTag>) -> FlatResult<ConstBox> {
+    let key = Rc::as_ptr(ty) as usize;
+    if let Some(b) = TYPE_INTERNER.with(|c| c.borrow().1.all_unit_values.get(&key).cloned()) {
+        return Ok(b);
+    }
+    // Reads no bits, whatever the depth.
+    let value = ConstBox::new(decode_constant_value(r, ty)?);
+    TYPE_INTERNER.with(|c| c.borrow_mut().1.all_unit_values.insert(key, value.clone()));
+    Ok(value)
+}
+
+/// One side of a pair: shared if its type is all-unit.
+fn decode_pair_side(r: &mut BitReader<'_>, ty: &Rc<TypeTag>) -> FlatResult<ConstBox> {
+    if is_all_unit(ty) {
+        shared_unit_value(r, ty)
+    } else {
+        Ok(ConstBox::new(decode_constant_value(r, ty)?))
+    }
+}
+
+/// The elements of a list or array: a 1 bit before each, a 0 bit to end.
+/// Elements of an all-unit type are all the one shared value.
+fn decode_elements(r: &mut BitReader<'_>, elem_type: &Rc<TypeTag>) -> FlatResult<Vec<Constant>> {
+    let mut elements = Vec::new();
+    if is_all_unit(elem_type) {
+        let mut shared: Option<ConstBox> = None;
+        while r.read_bit()? {
+            if shared.is_none() {
+                shared = Some(shared_unit_value(r, elem_type)?);
+            }
+            if let Some(v) = &shared {
+                elements.push((**v).clone());
+            }
+        }
+    } else {
+        while r.read_bit()? {
+            elements.push(decode_constant_value(r, elem_type)?);
+        }
+    }
+    Ok(elements)
+}
+
 fn decode_constant_value_inner(r: &mut BitReader<'_>, tag: &TypeTag) -> FlatResult<Constant> {
     match tag {
         TypeTag::Integer => {
@@ -1175,11 +1328,7 @@ fn decode_constant_value_inner(r: &mut BitReader<'_>, tag: &TypeTag) -> FlatResu
             // A list constant is a flat cons-list: each element is preceded
             // by a 1-continuation bit; a 0 bit terminates.
             // Each element value is decoded recursively with the element type.
-            let mut elements = Vec::new();
-            while r.read_bit()? {
-                let elem = decode_constant_value(r, elem_type)?;
-                elements.push(elem);
-            }
+            let elements = decode_elements(r, elem_type)?;
             Ok(Constant::ProtoList {
                 elem_type: (**elem_type).clone(),
                 elements: elements.into(),
@@ -1187,24 +1336,22 @@ fn decode_constant_value_inner(r: &mut BitReader<'_>, tag: &TypeTag) -> FlatResu
         }
         TypeTag::Pair(a_type, b_type) => {
             // A pair constant is just the two element values back-to-back
-            // (no separator bits).
-            let a = decode_constant_value(r, a_type)?;
-            let b = decode_constant_value(r, b_type)?;
+            // (no separator bits). A side whose type is all-unit carries no
+            // bits and is built once and shared (see [`shared_unit_value`]).
+            let a = decode_pair_side(r, a_type)?;
+            let b = decode_pair_side(r, b_type)?;
             Ok(Constant::ProtoPair {
                 a_type: (**a_type).clone(),
                 b_type: (**b_type).clone(),
-                a: ConstBox::new(a),
-                b: ConstBox::new(b),
+                a,
+                b,
             })
         }
         TypeTag::Array(elem_type) => {
             // `decodeDefaultUniValue`: `compile (DefaultUniArray a) =
             // Strict.fromList <$> decodeListWith (compile a)` — bit-identical
             // to a list constant, with no condition beyond the element decoder.
-            let mut elements = Vec::new();
-            while r.read_bit()? {
-                elements.push(decode_constant_value(r, elem_type)?);
-            }
+            let elements = decode_elements(r, elem_type)?;
             Ok(Constant::Array {
                 elem_type: (**elem_type).clone(),
                 elements: elements.into(),
