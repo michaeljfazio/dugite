@@ -2425,8 +2425,17 @@ pub(crate) fn encode_snap_shot(
     enc.array(2).ok();
 
     // [0] activeStake: Map<Credential, [stake, pool]>
-    enc.map(snap.stake_entries.len() as u64).ok();
-    for (cred_type, cred_hash, lovelace, pool_id) in &snap.stake_entries {
+    //
+    // A Haskell `Map` is written in KEY order, and `Credential` derives `Ord` with
+    // `ScriptHashObj` before `KeyHashObj` (`Credential.hs` L98-101 at rev
+    // 95b369053fd3), then by hash bytes. The entries come from a hash map in no
+    // particular order, so they are sorted here: a live dugite follower and a real
+    // cardano-node 11.2.2 on the same chain at the same epoch held the same 20
+    // entries in different order, which made the `SnapShots` bytes differ.
+    let mut stake_entries: Vec<&(u8, Vec<u8>, u64, Vec<u8>)> = snap.stake_entries.iter().collect();
+    stake_entries.sort_by(|a, b| (a.0 != 1, &a.1).cmp(&(b.0 != 1, &b.1)));
+    enc.map(stake_entries.len() as u64).ok();
+    for (cred_type, cred_hash, lovelace, pool_id) in stake_entries {
         // Credential is a RECORD, not a 29-byte blob: array(2)[tag, hash28].
         enc.array(2).ok();
         enc.u8(*cred_type).ok();
@@ -2437,9 +2446,11 @@ pub(crate) fn encode_snap_shot(
         enc.bytes(pool_id).ok();
     }
 
-    // [1] stakePoolsSnapShot: Map<pool_id, array(11)>
-    enc.map(snap.pool_entries.len() as u64).ok();
-    for pe in &snap.pool_entries {
+    // [1] stakePoolsSnapShot: Map<pool_id, array(11)> — in `KeyHash` order (bytes).
+    let mut pool_entries: Vec<_> = snap.pool_entries.iter().collect();
+    pool_entries.sort_by(|a, b| a.pool_id.cmp(&b.pool_id));
+    enc.map(pool_entries.len() as u64).ok();
+    for pe in pool_entries {
         enc.bytes(&pe.pool_id).ok();
         enc.array(11).ok();
         enc.u64(pe.stake).ok();
@@ -4785,6 +4796,56 @@ mod tests {
         let go = read_snap_shot(&mut d);
         let fee = d.u64().unwrap();
         ([mark, set, go], fee, mark_epoch)
+    }
+
+    /// A Haskell `Map` is written in key order: the entries dugite holds come from a
+    /// hash map, so the encoder must sort them. A live dugite follower and a real
+    /// cardano-node 11.2.2 on one chain at one epoch held the same 20 entries in
+    /// different order. Fed the real capture's entries REVERSED, the bytes are still
+    /// the real ones; and a script credential sorts before every key credential
+    /// (`data Credential = ScriptHashObj | KeyHashObj`, derived `Ord`).
+    #[test]
+    fn snapshot_maps_are_written_in_haskell_key_order() {
+        let real = snapshots_slice(CARDANO_NODE_11_2_2_NEW_EPOCH_STATE, true);
+        let ([mut mark, mut set, mut go], fee, epoch) = read_snapshots(real);
+        for s in [&mut mark, &mut set, &mut go] {
+            s.stake_entries.reverse();
+            s.pool_entries.reverse();
+        }
+        let mut buf = Vec::new();
+        encode_snapshots(
+            &mut minicbor::Encoder::new(&mut buf),
+            epoch,
+            &mark,
+            &set,
+            &go,
+            fee,
+        );
+        assert_eq!(hex::encode(&buf), hex::encode(real));
+
+        // Script (tag 1) before key (tag 0), then by hash bytes.
+        let snap = SnapshotStakeData {
+            stake_entries: vec![
+                (0, vec![0x01; 28], 1, vec![0xAA; 28]),
+                (1, vec![0xFF; 28], 2, vec![0xAA; 28]),
+                (0, vec![0x00; 28], 3, vec![0xAA; 28]),
+            ],
+            pool_entries: vec![],
+        };
+        let mut buf = Vec::new();
+        encode_snap_shot(&mut minicbor::Encoder::new(&mut buf), &snap);
+        let mut d = Decoder::new(&buf);
+        d.array().unwrap();
+        assert_eq!(d.map().unwrap(), Some(3));
+        let mut keys = Vec::new();
+        for _ in 0..3 {
+            d.array().unwrap();
+            let ty = d.u8().unwrap();
+            let h = d.bytes().unwrap()[0];
+            d.skip().unwrap();
+            keys.push((ty, h));
+        }
+        assert_eq!(keys, vec![(1, 0xFF), (0, 0x00), (0, 0x01)]);
     }
 
     /// F1/F2: the `SnapShots` bytes dugite writes are the bytes a real cardano-node
