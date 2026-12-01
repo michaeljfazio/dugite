@@ -67,27 +67,19 @@ fn dec_err(msg: impl Into<String>) -> ByronError {
 /// `[tag, #6.24(bytes(cbor [key, sig]))]` with tag 0 (VK) or 2 (redeem), read
 /// by `decodeKnownCborDataItem`; any other tag, arity or key/signature length
 /// is a decode failure, which makes the whole block undecodable upstream. The
-/// vector itself is read as a definite or an indefinite array.
+/// vector is a `Vector TxInWitness` (`TxWitness.hs` L60), decoded by
+/// `decodeVector` = `decodeContainerSkelWithReplicate decodeListLen ..`
+/// (`cardano-ledger-binary` `Decoding/Decoder.hs` L1084-L1090), which reads a
+/// DEFINITE-length list only: an indefinite one is a decode failure.
 pub fn decode_byron_witnesses(raw: &[u8]) -> Result<Vec<ByronInWitness>, ByronError> {
     let mut d = minicbor::Decoder::new(raw);
     let len = d.array().map_err(|e| dec_err(format!("vector: {e}")))?;
+    let Some(n) = len else {
+        return Err(dec_err("indefinite-length witness vector"));
+    };
     let mut out = Vec::new();
-    match len {
-        Some(n) => {
-            for _ in 0..n {
-                out.push(decode_one(&mut d)?);
-            }
-        }
-        None => loop {
-            match d.datatype() {
-                Ok(minicbor::data::Type::Break) => {
-                    d.skip().map_err(|e| dec_err(format!("break: {e}")))?;
-                    break;
-                }
-                Ok(_) => out.push(decode_one(&mut d)?),
-                Err(e) => return Err(dec_err(format!("vector: {e}"))),
-            }
-        },
+    for _ in 0..n {
+        out.push(decode_one(&mut d)?);
     }
     if d.position() != raw.len() {
         return Err(dec_err("trailing bytes after the witness vector"));
@@ -111,6 +103,12 @@ fn decode_one(d: &mut minicbor::Decoder<'_>) -> Result<ByronInWitness, ByronErro
     let mut i = minicbor::Decoder::new(inner);
     if i.array().map_err(|e| dec_err(format!("pair: {e}")))? != Some(2) {
         return Err(dec_err("witness pair: expected array(2)"));
+    }
+    // A verification key is read by `decodeBytesCanonical`
+    // (`Signing/VerificationKey.hs` L96-L97): a 64-byte string must carry the
+    // minimal `58 40` head.
+    if tag == 0 && inner.get(i.position()..i.position() + 2) != Some(&[0x58, 0x40][..]) {
+        return Err(dec_err("verification key: non-canonical bytestring head"));
     }
     let key = i.bytes().map_err(|e| dec_err(format!("key: {e}")))?;
     let sig = i.bytes().map_err(|e| dec_err(format!("sig: {e}")))?;
@@ -137,10 +135,59 @@ fn decode_one(d: &mut minicbor::Decoder<'_>) -> Result<ByronInWitness, ByronErro
     }
 }
 
+/// Minimal CBOR head for `major` (0-7) and argument `n`.
+fn cbor_head(major: u8, n: u64) -> Vec<u8> {
+    let m = major << 5;
+    match n {
+        0..=23 => vec![m | n as u8],
+        24..=0xff => vec![m | 24, n as u8],
+        0x100..=0xffff => [&[m | 25][..], &(n as u16).to_be_bytes()].concat(),
+        0x1_0000..=0xffff_ffff => [&[m | 26][..], &(n as u32).to_be_bytes()].concat(),
+        _ => [&[m | 27][..], &n.to_be_bytes()].concat(),
+    }
+}
+
+/// The attributes as upstream HASHES them: the re-encoding of the decoded
+/// `Attributes AddrAttributes`, not the wire bytes.
+///
+/// `Common/Address.hs` L255-L265 hashes `Address' (addrType, spendingData,
+/// attributes)`, i.e. `encCBOR` of the attributes value held in the decoded
+/// `Address` (`Common/AddrAttributes.hs` L89-L119, `Common/Attributes.hs`
+/// L192-L211 `encCBORAttributes`): `encCBOR` of a `Map Word8 LBS.ByteString`
+/// holding key 1 (the HD derivation path, `serialize` of its bytes) when
+/// present, key 2 (the testnet magic, `serialize` of the `Word32`) when not
+/// main/stage, and every other key as it was read. A `Map` encodes as a
+/// definite map, minimal heads, ascending keys; every value is a byte string
+/// with a minimal head. The decoder is laxer (`decodeMapLen`, `decodeWord8`,
+/// `decodeBytes` accept wide heads; the nested values of keys 1 and 2 are
+/// decoded canonically, so their bytes are already what `serialize` yields),
+/// so an address whose wire attributes use a wide head hashes as its minimal
+/// form. `None` for attributes that do not decode as such a map (upstream: the
+/// address, hence the block, does not decode).
+fn canonical_attributes(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut d = minicbor::Decoder::new(raw);
+    let n = d.map().ok()??;
+    let mut out = cbor_head(5, n);
+    let mut prev: Option<u8> = None;
+    for _ in 0..n {
+        let k = d.u8().ok()?;
+        if prev.is_some_and(|p| p >= k) {
+            return None;
+        }
+        prev = Some(k);
+        let v = d.bytes().ok()?;
+        out.extend(cbor_head(0, k as u64));
+        out.extend(cbor_head(2, v.len() as u64));
+        out.extend_from_slice(v);
+    }
+    (d.position() == raw.len()).then_some(out)
+}
+
 /// `blake2b_224(sha3_256(cbor (addrType, spendingData, attributes)))`
 /// (`Common/Address.hs` L255-L265, `makeAddress`).
 ///
-/// `spending_data` and `attributes` are already CBOR; the address type is a
+/// `spending_data` and `attributes` are already CBOR (the attributes in the
+/// form [`canonical_attributes`] returns); the address type is a
 /// canonical `Word8`.
 fn address_root(addr_type: u8, spending_data: &[u8], attributes: &[u8]) -> [u8; 28] {
     let mut spec = Vec::with_capacity(2 + spending_data.len() + attributes.len());
@@ -158,7 +205,9 @@ fn vk_matches_address(xpub: &[u8; 64], addr: &ByronAddressPayload) -> bool {
     let mut asd = Vec::with_capacity(4 + 64);
     asd.extend_from_slice(&[0x82, 0x00, 0x58, 0x40]);
     asd.extend_from_slice(xpub);
-    addr.addr_type == ByronAddrType::PubKey && addr.root == address_root(0, &asd, &addr.attributes)
+    addr.addr_type == ByronAddrType::PubKey
+        && canonical_attributes(&addr.attributes)
+            .is_some_and(|attrs| addr.root == address_root(0, &asd, &attrs))
 }
 
 /// `checkAddrSpendingData` for a redeem key (`Common/Address.hs` L320-L321).
@@ -167,7 +216,9 @@ fn redeem_matches_address(key: &[u8; 32], addr: &ByronAddressPayload) -> bool {
     let mut asd = Vec::with_capacity(4 + 32);
     asd.extend_from_slice(&[0x82, 0x02, 0x58, 0x20]);
     asd.extend_from_slice(key);
-    addr.addr_type == ByronAddrType::Redeem && addr.root == address_root(2, &asd, &addr.attributes)
+    addr.addr_type == ByronAddrType::Redeem
+        && canonical_attributes(&addr.attributes)
+            .is_some_and(|attrs| addr.root == address_root(2, &asd, &attrs))
 }
 
 /// The bytes a witness signs: `signTag <> serialize' txHash`

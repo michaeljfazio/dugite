@@ -214,7 +214,7 @@ fn a_flipped_bit_in_a_vk_signature_is_rejected() {
     // signature of the LAST witness and the error names that input.
     let n = witnesses_of(&txs[i]).len();
     let raw = txs[i].raw_witness_cbor.as_mut().unwrap();
-    let last = raw.len() - if raw[0] == 0x9f { 2 } else { 1 };
+    let last = raw.len() - 1;
     raw[last] ^= 0x01;
     let mut utxo = base;
     let err = expect_err(apply_txs(
@@ -234,7 +234,7 @@ fn a_flipped_bit_in_a_redeem_signature_is_rejected() {
     let (block, i) = find_tx(is_redeem);
     let mut txs = block.transactions.clone();
     let raw = txs[i].raw_witness_cbor.as_mut().unwrap();
-    let last = raw.len() - if raw[0] == 0x9f { 2 } else { 1 };
+    let last = raw.len() - 1;
     raw[last] ^= 0x80;
     let mut utxo = corpus_utxo();
     let err = expect_err(apply_txs(
@@ -413,16 +413,11 @@ fn the_witness_after_a_valid_one_is_checked_at_its_own_input() {
     // of each witness.
     let raw = block.transactions[i].raw_witness_cbor.clone().unwrap();
     let spans = witness_spans(&raw);
-    let mut swapped = vec![raw[0]];
+    let mut swapped = raw[..spans[0].start].to_vec();
     swapped.extend_from_slice(&raw[spans[1].clone()]);
     swapped.extend_from_slice(&raw[spans[0].clone()]);
     for s in &spans[2..] {
         swapped.extend_from_slice(&raw[s.clone()]);
-    }
-    if raw[0] == 0x9f {
-        swapped.push(0xff);
-    } else {
-        swapped[0] = raw[0];
     }
     assert_eq!(decode_byron_witnesses(&swapped).unwrap().len(), ws.len());
     let mut txs = block.transactions.clone();
@@ -487,12 +482,13 @@ fn witnesses_pair_with_inputs_by_position_and_zip_truncates_as_upstream() {
     .expect("an empty witness vector pairs with nothing and is accepted upstream");
 
     // one extra witness (a copy of the last one) appended
-    let mut extra = vec![0x9f];
+    // (a DEFINITE vector: upstream reads the vector with `decodeListLen`)
+    assert!(spans.len() < 23, "short vector");
+    let mut extra = vec![0x80 | (spans.len() as u8 + 1)];
     for s in &spans {
         extra.extend_from_slice(&raw[s.clone()]);
     }
     extra.extend_from_slice(&raw[spans.last().unwrap().clone()]);
-    extra.push(0xff);
     let mut txs = block.transactions.clone();
     txs[i].raw_witness_cbor = Some(extra);
     apply_txs(
@@ -542,12 +538,110 @@ fn a_malformed_witness_vector_is_a_decode_failure() {
 }
 
 #[test]
+fn the_witness_vector_is_definite_and_the_vk_key_head_is_canonical() {
+    // `decodeVector` reads `decodeListLen` (definite only); a verification key
+    // is `decodeBytesCanonical`. Both are decode failures upstream.
+    let (block, i) = find_tx(is_vk);
+    let good = block.transactions[i].raw_witness_cbor.clone().unwrap();
+    assert_ne!(good[0], 0x9f, "real vectors are definite");
+    let spans = witness_spans(&good);
+    let mut indef = vec![0x9f];
+    for s in &spans {
+        indef.extend_from_slice(&good[s.clone()]);
+    }
+    indef.push(0xff);
+    assert!(matches!(
+        decode_byron_witnesses(&indef),
+        Err(ByronError::WitnessDecode(_))
+    ));
+    // `58 40` -> `59 00 40` for the key inside the first witness
+    let w = good[spans[0].clone()].to_vec();
+    // rebuild the nested payload with the wide head
+    let nested_start = w.iter().position(|b| *b == 0x58).unwrap(); // `58 <len>` of the tag-24 bytes
+    let nested = &w[nested_start + 2..];
+    let mut wide = vec![0x82, 0x59, 0x00, 0x40];
+    wide.extend_from_slice(&nested[3..]);
+    let mut rebuilt = w[..nested_start].to_vec();
+    rebuilt.extend([0x58, wide.len() as u8]);
+    rebuilt.extend(wide);
+    let mut v = vec![0x81];
+    v.extend(rebuilt);
+    assert!(matches!(
+        decode_byron_witnesses(&v),
+        Err(ByronError::WitnessDecode(_))
+    ));
+}
+
+#[test]
+fn wide_heads_in_a_spent_addresses_attributes_do_not_change_its_root() {
+    // `checkAddrSpendingData` hashes the RE-ENCODED attributes
+    // (`encCBORAttributes`: definite map, minimal heads, ascending keys), not the
+    // wire bytes; the decoder accepts wide heads (`decodeMapLen`, `decodeWord8`,
+    // `decodeBytes`). So an address whose attributes were written with wide
+    // heads is the same address and its witness must be accepted.
+    use dugite_primitives::address::byron::ByronAddressPayload;
+    use dugite_primitives::address::ByronAddress;
+
+    fn widen(attrs: &[u8]) -> Vec<u8> {
+        let mut d = minicbor::Decoder::new(attrs);
+        let n = d.map().unwrap().unwrap();
+        let mut out = vec![0xb8, n as u8]; // map head, 1-byte argument
+        for _ in 0..n {
+            let k = d.u8().unwrap();
+            let v = d.bytes().unwrap();
+            out.extend([0x18, k]); // key as a 1-byte-argument uint
+            out.extend([0x59, 0, v.len() as u8]); // bytes head, 2-byte argument
+            out.extend_from_slice(v);
+        }
+        out
+    }
+
+    let utxo = corpus_utxo();
+    let (mut checked, mut with_attrs) = (0, 0);
+    for (_, block) in corpus_blocks() {
+        for tx in &block.transactions {
+            if !tx.body.inputs.iter().all(|i| utxo.contains_key(i)) {
+                continue; // spends an output created in the same block
+            }
+            let verify = |u: &Utxo| {
+                dugite_ledger::eras::byron_witness::verify_byron_tx_witnesses(
+                    tx,
+                    |i| u.get(i).cloned(),
+                    MAINNET_MAGIC,
+                )
+            };
+            verify(&utxo).expect("honest");
+            let mut wide = utxo.clone();
+            for i in &tx.body.inputs {
+                let Address::Byron(b) = &wide[i].address else {
+                    panic!()
+                };
+                let mut p = ByronAddressPayload::from_wire_bytes(&b.payload).unwrap();
+                if p.attributes != [0xa0] {
+                    with_attrs += 1;
+                }
+                p.attributes = widen(&p.attributes);
+                wide.get_mut(i).unwrap().address = Address::Byron(ByronAddress {
+                    payload: p.to_wire_bytes(),
+                });
+            }
+            verify(&wide).unwrap_or_else(|e| {
+                panic!("wide-head attributes must hash as their minimal form: {e:?}")
+            });
+            checked += 1;
+        }
+    }
+    assert!(checked >= 100, "{checked} transactions checked");
+    assert!(with_attrs >= 1, "the corpus has addresses with attributes");
+}
+
+#[test]
 fn replay_does_not_verify_witnesses() {
     // `reapply` (`NoTxValidation`) skips the check; so does ApplyOnly.
     let (block, i) = find_tx(is_vk);
     let mut txs = block.transactions.clone();
     let raw = txs[i].raw_witness_cbor.as_mut().unwrap();
-    let last = raw.len() - if raw[0] == 0x9f { 2 } else { 1 };
+    let last = raw.len() - 1;
     raw[last] ^= 0x01;
     apply_txs(
         &txs,
@@ -572,7 +666,7 @@ fn a_missing_input_is_reported_before_any_witness_is_looked_at() {
     utxo.remove(block.transactions[i].body.inputs.last().unwrap());
     let mut txs = block.transactions.clone();
     let raw = txs[i].raw_witness_cbor.as_mut().unwrap();
-    let last = raw.len() - if raw[0] == 0x9f { 2 } else { 1 };
+    let last = raw.len() - 1;
     raw[last] ^= 0x01; // would also be a signature failure
     let e = expect_err(apply_txs(
         &txs,
@@ -596,7 +690,7 @@ fn block_apply_enforces_witnesses_with_the_ledgers_network_magic() {
     let (block, i) = find_tx(is_redeem);
     let mut tampered = block.clone();
     let raw = tampered.transactions[i].raw_witness_cbor.as_mut().unwrap();
-    let last = raw.len() - if raw[0] == 0x9f { 2 } else { 1 };
+    let last = raw.len() - 1;
     raw[last] ^= 0x01;
 
     let fresh = |magic: u64| {
