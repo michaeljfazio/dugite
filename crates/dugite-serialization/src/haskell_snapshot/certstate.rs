@@ -228,7 +228,7 @@ fn decode_pstate(data: &[u8]) -> Result<(HaskellPState, usize), SerializationErr
     }
     off += reader.finish(&data[off..])?;
 
-    // [1] stakePools: map(bytes(28) → StakePoolState(9|10))
+    // [1] stakePools: map(bytes(28) → StakePoolState(9|10|11))
     let (mut reader, n) = MapReader::new(&data[off..])?;
     off += n;
     let mut stake_pools = HashMap::with_capacity(reader.size_hint());
@@ -246,7 +246,8 @@ fn decode_pstate(data: &[u8]) -> Result<(HaskellPState, usize), SerializationErr
     // Bug #504 root cause: PoolParams ≠ StakePoolState. PoolParams is the
     // standard CDDL `pool_params` array(9) [operator (pool_id, 28B), vrf_hash
     // (32B), pledge, cost, margin, reward_account, owners, relays, metadata].
-    // StakePoolState (which lives in `stakePools`) is array(10) starting with
+    // StakePoolState (which lives in `stakePools`) is array(10) (array(11) from
+    // cardano-node 11.2.x, with `spsBlsKey` after the vrf hash) starting with
     // vrf_hash (32B) — no operator field because the map key already pins it.
     //
     // The old decoder reused `decode_stake_pool_state` here and tried to read
