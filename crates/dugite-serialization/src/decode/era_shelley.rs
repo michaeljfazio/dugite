@@ -716,7 +716,9 @@ fn read_multiasset_map_u64(
 /// `Withdrawals` derives `DecCBOR` from `Map AccountAddress Coin` (`Address.hs` L980-982,
 /// cardano-ledger rev 95b369053fd3), i.e. `decodeMap`: a repeated account is refused from
 /// decoder version 9 (Conway) and keeps the last coin below it. [`Reader::read_decode_map`]
-/// applies the rule at the reader's era-bound decoder version.
+/// applies the rule at the reader's era-bound decoder version. The reader MUST come from
+/// [`Reader::for_era`] for pre-Conway data: [`Reader::new`] means version 9, which would
+/// falsely refuse a repeat that Haskell accepts below version 9.
 pub(crate) fn read_withdrawals(
     r: &mut Reader<'_>,
 ) -> Result<BTreeMap<Vec<u8>, Lovelace>, SerializationError> {
