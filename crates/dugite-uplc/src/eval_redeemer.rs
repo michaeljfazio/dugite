@@ -1923,6 +1923,60 @@ mod tests {
         }
     }
 
+    /// A constant whose type has more than 64 atoms is a well-formed, EVALUABLE
+    /// script below PV11 (`maxBoundsByPV` is `maxBound` there), through the
+    /// phase-2 entry point as well as the phase-1 one. From PV11 `mbHeader = 32`
+    /// refuses it at decode. `list^k integer` has `2k + 1` atoms.
+    #[test]
+    fn gated_evaluation_has_no_constant_type_bound_below_pv11() {
+        use crate::term::TypeTag;
+        let script = |k: usize| {
+            let mut elem = TypeTag::Integer;
+            for _ in 1..k {
+                elem = TypeTag::List(Box::new(elem));
+            }
+            Program {
+                version: ver(1, 0, 0),
+                term: Term::Const(Constant::ProtoList {
+                    elem_type: elem,
+                    elements: vec![],
+                }),
+            }
+            .to_cbor()
+            .unwrap()
+        };
+        let v2_models = CostModels {
+            plutus_v2: Some(vec![1; 332]),
+            ..CostModels::default()
+        };
+        for k in [31usize, 32, 100, 500] {
+            let at_pv10 = eval_script_bytes_gated(
+                &script(k),
+                ScriptLanguage::PlutusV2,
+                10,
+                &v2_models,
+                big_budget(),
+            );
+            assert!(at_pv10.is_ok(), "{} atoms at PV10: {at_pv10:?}", 2 * k + 1);
+        }
+        // PV11: 31 atoms (k = 15) is the largest accepted, 33 the smallest refused.
+        for (k, accepted) in [(15usize, true), (16, false), (100, false)] {
+            let at_pv11 = eval_script_bytes_gated(
+                &script(k),
+                ScriptLanguage::PlutusV2,
+                11,
+                &v2_models,
+                big_budget(),
+            );
+            assert_eq!(
+                at_pv11.is_ok(),
+                accepted,
+                "{} atoms at PV11: {at_pv11:?}",
+                2 * k + 1
+            );
+        }
+    }
+
     /// The semantics variant comes from the SCRIPT's language and the block's protocol version:
     /// `consByteString 256` wraps (lenient `fromIntegral`) for PlutusV2 and fails (strict `Word8`
     /// range check) for PlutusV3. Forcing one variant for both makes one of the two assertions

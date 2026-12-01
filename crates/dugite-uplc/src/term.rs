@@ -221,7 +221,11 @@ impl Constant {
 /// inspect the top-level type, so a flat enum here is sufficient.
 /// Nested universes (lists of lists, pairs of pairs) are still
 /// representable because the constants themselves recurse.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// A constant's type is as deep as its script allows (plutus bounds it only
+/// from protocol version 11), so `Clone`, `PartialEq` and `Drop` are written
+/// without recursion: the derived ones use one native stack frame per level.
+#[derive(Debug)]
 #[allow(non_camel_case_types)]
 pub enum TypeTag {
     Integer,
@@ -239,6 +243,128 @@ pub enum TypeTag {
     Array(Box<TypeTag>),
     /// PV1.1.0 multi-asset value type.
     Value,
+}
+
+impl TypeTag {
+    /// A type with no type arguments.
+    fn is_leaf(&self) -> bool {
+        !matches!(
+            self,
+            TypeTag::List(_) | TypeTag::Pair(..) | TypeTag::Array(_)
+        )
+    }
+}
+
+impl Clone for TypeTag {
+    fn clone(&self) -> Self {
+        // One pending step of an iterative post-order copy.
+        enum Step<'a> {
+            Visit(&'a TypeTag),
+            BuildList,
+            BuildArray,
+            BuildPair,
+        }
+        let mut work = vec![Step::Visit(self)];
+        let mut built: Vec<TypeTag> = Vec::new();
+        while let Some(step) = work.pop() {
+            match step {
+                Step::Visit(t) => match t {
+                    TypeTag::List(x) => {
+                        work.push(Step::BuildList);
+                        work.push(Step::Visit(x));
+                    }
+                    TypeTag::Array(x) => {
+                        work.push(Step::BuildArray);
+                        work.push(Step::Visit(x));
+                    }
+                    TypeTag::Pair(a, b) => {
+                        work.push(Step::BuildPair);
+                        work.push(Step::Visit(b));
+                        work.push(Step::Visit(a));
+                    }
+                    TypeTag::Integer => built.push(TypeTag::Integer),
+                    TypeTag::ByteString => built.push(TypeTag::ByteString),
+                    TypeTag::String => built.push(TypeTag::String),
+                    TypeTag::Unit => built.push(TypeTag::Unit),
+                    TypeTag::Bool => built.push(TypeTag::Bool),
+                    TypeTag::Data => built.push(TypeTag::Data),
+                    TypeTag::Bls12_381G1Element => built.push(TypeTag::Bls12_381G1Element),
+                    TypeTag::Bls12_381G2Element => built.push(TypeTag::Bls12_381G2Element),
+                    TypeTag::Bls12_381MlResult => built.push(TypeTag::Bls12_381MlResult),
+                    TypeTag::Value => built.push(TypeTag::Value),
+                },
+                // Every `Build*` step runs after the `Visit`s that pushed its
+                // operands, so the operands are on top of `built`.
+                Step::BuildList | Step::BuildArray => {
+                    if let Some(x) = built.pop() {
+                        built.push(if matches!(step, Step::BuildList) {
+                            TypeTag::List(Box::new(x))
+                        } else {
+                            TypeTag::Array(Box::new(x))
+                        });
+                    }
+                }
+                Step::BuildPair => {
+                    if let (Some(b), Some(a)) = (built.pop(), built.pop()) {
+                        built.push(TypeTag::Pair(Box::new(a), Box::new(b)));
+                    }
+                }
+            }
+        }
+        debug_assert_eq!(built.len(), 1);
+        built.pop().unwrap_or(TypeTag::Unit)
+    }
+}
+
+impl PartialEq for TypeTag {
+    fn eq(&self, other: &Self) -> bool {
+        let mut pending: Vec<(&TypeTag, &TypeTag)> = vec![(self, other)];
+        while let Some((a, b)) = pending.pop() {
+            match (a, b) {
+                (TypeTag::List(x), TypeTag::List(y)) | (TypeTag::Array(x), TypeTag::Array(y)) => {
+                    pending.push((x, y));
+                }
+                (TypeTag::Pair(x1, x2), TypeTag::Pair(y1, y2)) => {
+                    pending.push((x1, y1));
+                    pending.push((x2, y2));
+                }
+                _ if a.is_leaf()
+                    && b.is_leaf()
+                    && std::mem::discriminant(a) == std::mem::discriminant(b) => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+
+impl Eq for TypeTag {}
+
+impl Drop for TypeTag {
+    fn drop(&mut self) {
+        // Detach the children into a work list and drop them one at a time, so
+        // that dropping a deeply nested type never recurses.
+        if self.is_leaf() {
+            return;
+        }
+        fn detach(t: &mut TypeTag, out: &mut Vec<TypeTag>) {
+            match t {
+                TypeTag::List(x) | TypeTag::Array(x) => {
+                    out.push(std::mem::replace(&mut **x, TypeTag::Unit))
+                }
+                TypeTag::Pair(x, y) => {
+                    out.push(std::mem::replace(&mut **x, TypeTag::Unit));
+                    out.push(std::mem::replace(&mut **y, TypeTag::Unit));
+                }
+                _ => {}
+            }
+        }
+        let mut pending: Vec<TypeTag> = Vec::new();
+        detach(self, &mut pending);
+        while let Some(mut t) = pending.pop() {
+            detach(&mut t, &mut pending);
+        }
+    }
 }
 
 /// All Plutus Core builtin function identifiers.

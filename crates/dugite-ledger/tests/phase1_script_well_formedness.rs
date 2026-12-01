@@ -106,6 +106,21 @@ fn constant_of_type_size_33() -> Term {
     })
 }
 
+/// A constant whose TYPE has exactly `atoms` universe-tag atoms
+/// (`defaultUniSize`): `list^k integer`, which is `2k + 1` atoms, so `atoms`
+/// must be odd (every `DefaultUni` application tree here has an odd size).
+fn constant_of_type_atoms(atoms: usize) -> Term {
+    assert!(atoms % 2 == 1, "list^k integer has an odd atom count");
+    let mut elem = TypeTag::Integer;
+    for _ in 0..(atoms - 1) / 2 - 1 {
+        elem = TypeTag::List(Box::new(elem));
+    }
+    Term::Const(Constant::ProtoList {
+        elem_type: elem,
+        elements: vec![],
+    })
+}
+
 fn constr_with_fields(n: usize) -> Term {
     Term::Constr {
         tag: 0,
@@ -594,6 +609,41 @@ fn pv11_size_bounds_apply_from_pv11_only() {
     );
 }
 
+/// `checkConstant` has no bound below PV11 (`maxBoundsByPV` is `maxBound`
+/// there), so a constant whose type has any number of atoms is well-formed at
+/// PV10 for every language. A fixed decoder cap of 64 atoms used to refuse 65
+/// and above. From PV11 the bound is `defaultUniSize <= 32`; type sizes are
+/// odd, so 31 is the largest accepted and 33 the smallest refused.
+#[test]
+fn constant_type_atom_count_is_unbounded_below_pv11() {
+    let script =
+        |atoms: usize, v: (u64, u64, u64)| cbor_of(v, validator(constant_of_type_atoms(atoms)));
+    let mut cases = Vec::new();
+    for (lang, v) in [(2u8, (1, 0, 0)), (3u8, (1, 0, 0))] {
+        for atoms in [63usize, 65, 201, 1001] {
+            cases.push(Case {
+                name: Box::leak(
+                    format!("V{lang} {atoms}-atom constant type at PV10").into_boxed_str(),
+                ),
+                lang,
+                pv: 10,
+                script: script(atoms, v),
+                well_formed: true,
+            });
+        }
+    }
+    for atoms in [31usize, 33, 65, 201] {
+        cases.push(Case {
+            name: Box::leak(format!("V3 {atoms}-atom constant type at PV11").into_boxed_str()),
+            lang: 3,
+            pv: 11,
+            script: script(atoms, (1, 0, 0)),
+            well_formed: atoms <= 32,
+        });
+    }
+    run_cases(cases, 300);
+}
+
 /// `decodeTerm`: `constr` and `case` need a program version of at least 1.1.0.
 /// That is part of the flat decoder, so a 1.0.0 program using `constr` is
 /// malformed at every protocol version.
@@ -1019,6 +1069,42 @@ mod witness {
 "
             )
         );
+    }
+
+    /// An EXECUTED witness script (the redeemer runs it in phase 2 at block
+    /// apply) whose constant type has more than 64 atoms: well-formed at PV10,
+    /// and refused from PV11 where `mbHeader = 32` applies.
+    #[test]
+    fn v2_witness_script_with_a_large_constant_type_is_unbounded_below_pv11() {
+        let script = |atoms: usize| cbor_of((1, 0, 0), validator(constant_of_type_atoms(atoms)));
+        let mut f = Vec::new();
+        for (i, atoms) in [63usize, 65, 201].into_iter().enumerate() {
+            f.extend(failures(
+                &format!("V2 witness, {atoms}-atom constant type at PV10"),
+                10,
+                2,
+                &script(atoms),
+                true,
+                10 + i as u64,
+            ));
+        }
+        f.extend(failures(
+            "V2 witness, 31 atoms at PV11",
+            11,
+            2,
+            &script(31),
+            true,
+            20,
+        ));
+        f.extend(failures(
+            "V2 witness, 65 atoms at PV11",
+            11,
+            2,
+            &script(65),
+            false,
+            21,
+        ));
+        assert!(f.is_empty(), "{}", f.join("\n"));
     }
 
     /// `RemainderError` on a WITNESS script: V3 refuses bytes after the CBOR

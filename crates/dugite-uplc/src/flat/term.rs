@@ -451,7 +451,7 @@ fn validate_term_inner(
             // van Rossem `mbHeader`: reject constants whose TYPE tree exceeds
             // 32 (`checkConstant`/`defaultUniSize`). Unbounded before PV11.
             if major_pv >= VAN_ROSSEM_PV {
-                let size = uni_size(&c.type_tag());
+                let size = constant_uni_size(c);
                 if size > MAX_CONSTANT_UNI_SIZE {
                     return Err(UplcError::FlatDecode(format!(
                         "constant of type size {size} is not available in protocol \
@@ -717,21 +717,38 @@ fn encode_term_list(w: &mut BitWriter, terms: &[Rc<Term>], depth: usize) -> Flat
 /// `Pair(a,b)` = `Apply(Apply(ProtoPair, a), b)` ⇒ `1 + (1 + 1 + size(a)) + size(b)`.
 /// `Array` is encoded as `Apply(ProtoArray, a)`, so it matches `List`.
 pub fn uni_size(tag: &TypeTag) -> usize {
-    match tag {
-        TypeTag::Integer
-        | TypeTag::ByteString
-        | TypeTag::String
-        | TypeTag::Unit
-        | TypeTag::Bool
-        | TypeTag::Data
-        | TypeTag::Bls12_381G1Element
-        | TypeTag::Bls12_381G2Element
-        | TypeTag::Bls12_381MlResult
-        | TypeTag::Value => 1,
-        // Apply(ProtoList, a) / Apply(ProtoArray, a)
-        TypeTag::List(a) | TypeTag::Array(a) => 2 + uni_size(a),
-        // Apply(Apply(ProtoPair, a), b)
-        TypeTag::Pair(a, b) => 3 + uni_size(a) + uni_size(b),
+    // Iterative: below PV11 a constant's type can be as deep as the script
+    // allows, so one native stack frame per level is not safe.
+    let mut size = 0usize;
+    let mut pending: Vec<&TypeTag> = vec![tag];
+    while let Some(t) = pending.pop() {
+        match t {
+            // Apply(ProtoList, a) / Apply(ProtoArray, a)
+            TypeTag::List(a) | TypeTag::Array(a) => {
+                size += 2;
+                pending.push(a);
+            }
+            // Apply(Apply(ProtoPair, a), b)
+            TypeTag::Pair(a, b) => {
+                size += 3;
+                pending.push(a);
+                pending.push(b);
+            }
+            _ => size += 1,
+        }
+    }
+    size
+}
+
+/// [`uni_size`] of a constant's type, without building (cloning) the
+/// [`TypeTag`] first: that clone is itself a recursive walk of the type.
+pub fn constant_uni_size(c: &Constant) -> usize {
+    match c {
+        Constant::ProtoList { elem_type, .. } | Constant::Array { elem_type, .. } => {
+            2 + uni_size(elem_type)
+        }
+        Constant::ProtoPair { a_type, b_type, .. } => 3 + uni_size(a_type) + uni_size(b_type),
+        _ => 1,
     }
 }
 
@@ -786,28 +803,40 @@ fn decode_type_tag(r: &mut BitReader<'_>) -> FlatResult<TypeTag> {
         return Err(UplcError::FlatDecode("empty universe-tag list".into()));
     }
     // Parse the atom sequence into a TypeTag.
-    let (tag, consumed) = parse_type_from_atoms(&atoms, 0)?;
-    if consumed != atoms.len() {
-        return Err(UplcError::FlatDecode(format!(
-            "universe-tag list has {} leftover atoms after parsing type",
-            atoms.len() - consumed
-        )));
-    }
-    Ok(tag)
+    parse_type_from_atoms(&atoms)
 }
 
 /// Read the raw cons-list of 4-bit type atoms from the bit stream.
+///
+/// The list length is NOT bounded here, because plutus does not bound it below
+/// protocol version 11. `IntersectMBO/plutus` @ `1.71.0.0`,
+/// `plutus-core/plutus-core/src/PlutusCore/FlatInstances.hs` L128-135:
+///
+/// ```haskell
+/// decodeKindedUniFlat :: Closed uni => Get (SomeTypeIn (Kinded uni))
+/// decodeKindedUniFlat =
+///   go . decodeKindedUni . map (fromIntegral :: Word8 -> Int)
+///     =<< decodeListWith decodeConstant
+/// ```
+///
+/// reads the whole list with no limit, and the only bound on the resulting type
+/// is `checkConstant` (`defaultUniSize uni <= mbHeader`, `SerialisedScript.hs`
+/// L205-211), where `maxBoundsByPV` (`Versions.hs` L397-402) is `maxBound`
+/// below van Rossem (PV11) and `32` from it. That bound is applied after the
+/// decode, by [`validate_term_depth`], for PV >= 11 only.
+///
+/// A fixed cap here (it was 64) refused, at every protocol version, a type
+/// that cardano-node accepts at PV7-10.
+///
+/// No resource bound is needed to keep this loop safe: each iteration consumes
+/// 5 bits (`1` + a 4-bit atom) and `read_bit`/`read_bits8` fail at the end of
+/// the input, so the list is at most `input_bits / 5` atoms long and the input
+/// is itself bounded by the script's CBOR bytestring, hence by the transaction
+/// size limit. The atoms are parsed iteratively ([`parse_type_from_atoms`]) so
+/// the length of the list cannot overflow the native stack either.
 fn read_atom_list(r: &mut BitReader<'_>) -> FlatResult<Vec<u8>> {
-    // Cap at a safe maximum — no real Plutus type uses more than a handful
-    // of atoms, and this guards against adversarial infinite loops.
-    const MAX_TYPE_ATOMS: usize = 64;
     let mut atoms = Vec::new();
     while r.read_bit()? {
-        if atoms.len() >= MAX_TYPE_ATOMS {
-            return Err(UplcError::FlatDecode(format!(
-                "universe-tag list exceeds {MAX_TYPE_ATOMS} atoms"
-            )));
-        }
         atoms.push(r.read_bits8(CONST_TAG_WIDTH)?);
     }
     Ok(atoms)
@@ -835,72 +864,100 @@ enum UniNode {
     ProtoPair1(TypeTag),
 }
 
-/// Parse one universe node from the pre-order atom list at `pos`.
-/// Returns `(node, next_pos)`. Mirrors Haskell `withDecodedUni`: reading an
-/// `Apply` (7) recursively decodes the function side then the argument side,
-/// then applies them (the `withApplicable` kind check).
-fn parse_uni_from_atoms(atoms: &[u8], pos: usize) -> FlatResult<(UniNode, usize)> {
-    let atom = *atoms
-        .get(pos)
-        .ok_or_else(|| UplcError::FlatDecode("unexpected end of universe-tag atom list".into()))?;
-    match atom {
-        0 => Ok((UniNode::Complete(TypeTag::Integer), pos + 1)),
-        1 => Ok((UniNode::Complete(TypeTag::ByteString), pos + 1)),
-        2 => Ok((UniNode::Complete(TypeTag::String), pos + 1)),
-        3 => Ok((UniNode::Complete(TypeTag::Unit), pos + 1)),
-        4 => Ok((UniNode::Complete(TypeTag::Bool), pos + 1)),
-        5 => Ok((UniNode::ProtoList, pos + 1)),
-        6 => Ok((UniNode::ProtoPair, pos + 1)),
-        7 => {
-            // Apply: decode the function side, then the argument side, then
-            // apply (mirrors Haskell `withDecodedUni`/`withApplicable`).
-            let (func, after_f) = parse_uni_from_atoms(atoms, pos + 1)?;
-            let (arg, after_a) = parse_uni_from_atoms(atoms, after_f)?;
-            let arg_tag = match arg {
-                UniNode::Complete(t) => t,
-                _ => {
-                    return Err(UplcError::FlatDecode(
-                        "universe-tag Apply argument is an unapplied type constructor".into(),
-                    ))
-                }
-            };
-            let applied = match func {
-                UniNode::ProtoList => UniNode::Complete(TypeTag::List(Box::new(arg_tag))),
-                UniNode::ProtoArray => UniNode::Complete(TypeTag::Array(Box::new(arg_tag))),
-                UniNode::ProtoPair => UniNode::ProtoPair1(arg_tag),
-                UniNode::ProtoPair1(first) => {
-                    UniNode::Complete(TypeTag::Pair(Box::new(first), Box::new(arg_tag)))
-                }
-                UniNode::Complete(_) => {
-                    return Err(UplcError::FlatDecode(
-                        "universe-tag Apply of a fully-applied (non-constructor) type".into(),
-                    ))
-                }
-            };
-            Ok((applied, after_a))
+/// Apply `func` to `arg` — the `DefaultUniApply` node (Haskell `withApplicable`).
+fn apply_uni_nodes(func: UniNode, arg: UniNode) -> FlatResult<UniNode> {
+    let arg_tag = match arg {
+        UniNode::Complete(t) => t,
+        _ => {
+            return Err(UplcError::FlatDecode(
+                "universe-tag Apply argument is an unapplied type constructor".into(),
+            ))
         }
-        8 => Ok((UniNode::Complete(TypeTag::Data), pos + 1)),
-        9 => Ok((UniNode::Complete(TypeTag::Bls12_381G1Element), pos + 1)),
-        10 => Ok((UniNode::Complete(TypeTag::Bls12_381G2Element), pos + 1)),
-        11 => Ok((UniNode::Complete(TypeTag::Bls12_381MlResult), pos + 1)),
-        // `withDecodedUni`: `12 -> k DefaultUniProtoArray`, `13 -> k DefaultUniValue`.
-        // Neither is gated by protocol version or ledger language (see
-        // `decode_value_payload` for the provenance).
-        12 => Ok((UniNode::ProtoArray, pos + 1)),
-        13 => Ok((UniNode::Complete(TypeTag::Value), pos + 1)),
-        _ => Err(UplcError::FlatDecode(format!(
-            "unknown universe tag atom {atom:#06b}"
-        ))),
-    }
+    };
+    Ok(match func {
+        UniNode::ProtoList => UniNode::Complete(TypeTag::List(Box::new(arg_tag))),
+        UniNode::ProtoArray => UniNode::Complete(TypeTag::Array(Box::new(arg_tag))),
+        UniNode::ProtoPair => UniNode::ProtoPair1(arg_tag),
+        UniNode::ProtoPair1(first) => {
+            UniNode::Complete(TypeTag::Pair(Box::new(first), Box::new(arg_tag)))
+        }
+        UniNode::Complete(_) => {
+            return Err(UplcError::FlatDecode(
+                "universe-tag Apply of a fully-applied (non-constructor) type".into(),
+            ))
+        }
+    })
 }
 
-/// Parse a single concrete [`TypeTag`] from the pre-order atom list starting at
-/// `pos`. Returns `(tag, next_pos)`. The top-level node must be fully applied
-/// (an unapplied `ProtoList`/`ProtoPair` is a malformed constant type).
-fn parse_type_from_atoms(atoms: &[u8], pos: usize) -> FlatResult<(TypeTag, usize)> {
-    let (node, next) = parse_uni_from_atoms(atoms, pos)?;
-    match node {
-        UniNode::Complete(t) => Ok((t, next)),
+/// Parse the pre-order atom list into one universe node, ITERATIVELY.
+///
+/// Mirrors Haskell `withDecodedUni`: an `Apply` (7) is the root of a compound
+/// type and is followed by its function side then its argument side. The list
+/// is scanned right to left with a value stack, which evaluates a prefix
+/// expression without recursion: when `Apply` is reached, the function side's
+/// node is on top of the stack and the argument side's node is below it.
+///
+/// The recursive form this replaces needed one native stack frame per nested
+/// type level, which is harmless under a 64-atom cap but not once the type is
+/// unbounded (below PV11 it can be as long as the transaction allows).
+///
+/// Accepts exactly the lists the recursive parser accepted: one well-formed
+/// application tree and nothing else. A list with leftover atoms leaves more
+/// than one node on the stack, and an `Apply` without two operands underflows
+/// it.
+fn parse_uni_from_atoms(atoms: &[u8]) -> FlatResult<UniNode> {
+    let mut stack: Vec<UniNode> = Vec::new();
+    for &atom in atoms.iter().rev() {
+        let node = match atom {
+            0 => UniNode::Complete(TypeTag::Integer),
+            1 => UniNode::Complete(TypeTag::ByteString),
+            2 => UniNode::Complete(TypeTag::String),
+            3 => UniNode::Complete(TypeTag::Unit),
+            4 => UniNode::Complete(TypeTag::Bool),
+            5 => UniNode::ProtoList,
+            6 => UniNode::ProtoPair,
+            7 => {
+                let underflow =
+                    || UplcError::FlatDecode("unexpected end of universe-tag atom list".into());
+                let func = stack.pop().ok_or_else(underflow)?;
+                let arg = stack.pop().ok_or_else(underflow)?;
+                apply_uni_nodes(func, arg)?
+            }
+            8 => UniNode::Complete(TypeTag::Data),
+            9 => UniNode::Complete(TypeTag::Bls12_381G1Element),
+            10 => UniNode::Complete(TypeTag::Bls12_381G2Element),
+            11 => UniNode::Complete(TypeTag::Bls12_381MlResult),
+            // `withDecodedUni`: `12 -> k DefaultUniProtoArray`, `13 -> k DefaultUniValue`.
+            // Neither is gated by protocol version or ledger language (see
+            // `decode_value_payload` for the provenance).
+            12 => UniNode::ProtoArray,
+            13 => UniNode::Complete(TypeTag::Value),
+            _ => {
+                return Err(UplcError::FlatDecode(format!(
+                    "unknown universe tag atom {atom:#06b}"
+                )))
+            }
+        };
+        stack.push(node);
+    }
+    let node = stack
+        .pop()
+        .ok_or_else(|| UplcError::FlatDecode("empty universe-tag list".into()))?;
+    if !stack.is_empty() {
+        return Err(UplcError::FlatDecode(format!(
+            "universe-tag list has {} leftover node(s) after parsing type",
+            stack.len()
+        )));
+    }
+    Ok(node)
+}
+
+/// Parse a single concrete [`TypeTag`] from the whole pre-order atom list. The
+/// top-level node must be fully applied (an unapplied `ProtoList`/`ProtoPair`
+/// is a malformed constant type) and nothing may follow it.
+pub(crate) fn parse_type_from_atoms(atoms: &[u8]) -> FlatResult<TypeTag> {
+    match parse_uni_from_atoms(atoms)? {
+        UniNode::Complete(t) => Ok(t),
         _ => Err(UplcError::FlatDecode(
             "universe-tag list is an unapplied type constructor (List/Pair/Array without argument)"
                 .into(),
@@ -926,39 +983,39 @@ fn encode_type_tag(w: &mut BitWriter, t: &TypeTag) -> FlatResult<()> {
     Ok(())
 }
 
-/// Recursively collect the flat 4-bit atom sequence for a type.
-fn collect_type_atoms(t: &TypeTag, atoms: &mut Vec<u8>) -> FlatResult<()> {
-    match t {
-        TypeTag::Integer => atoms.push(0),
-        TypeTag::ByteString => atoms.push(1),
-        TypeTag::String => atoms.push(2),
-        TypeTag::Unit => atoms.push(3),
-        TypeTag::Bool => atoms.push(4),
-        TypeTag::List(elem) => {
-            // List a = Apply(ProtoList, a) → pre-order [7, 5, …a].
-            atoms.push(7); // Apply
-            atoms.push(5); // ProtoList
-            collect_type_atoms(elem, atoms)?;
+/// Collect the flat 4-bit atom sequence for a type, in pre-order, iteratively
+/// (a type can be as deep as the script allows; see [`read_atom_list`]).
+pub(crate) fn collect_type_atoms(t: &TypeTag, atoms: &mut Vec<u8>) -> FlatResult<()> {
+    let mut pending: Vec<&TypeTag> = vec![t];
+    while let Some(t) = pending.pop() {
+        match t {
+            TypeTag::Integer => atoms.push(0),
+            TypeTag::ByteString => atoms.push(1),
+            TypeTag::String => atoms.push(2),
+            TypeTag::Unit => atoms.push(3),
+            TypeTag::Bool => atoms.push(4),
+            TypeTag::List(elem) => {
+                // List a = Apply(ProtoList, a) → pre-order [7, 5, …a].
+                atoms.extend_from_slice(&[7, 5]);
+                pending.push(elem);
+            }
+            TypeTag::Pair(a, b) => {
+                // Pair a b = Apply(Apply(ProtoPair, a), b) → pre-order [7, 7, 6, …a, …b].
+                atoms.extend_from_slice(&[7, 7, 6]);
+                pending.push(b);
+                pending.push(a);
+            }
+            TypeTag::Data => atoms.push(8),
+            TypeTag::Bls12_381G1Element => atoms.push(9),
+            TypeTag::Bls12_381G2Element => atoms.push(10),
+            TypeTag::Bls12_381MlResult => atoms.push(11),
+            TypeTag::Array(elem) => {
+                // Array a = Apply(ProtoArray, a) → pre-order [7, 12, …a].
+                atoms.extend_from_slice(&[7, 12]);
+                pending.push(elem);
+            }
+            TypeTag::Value => atoms.push(13),
         }
-        TypeTag::Pair(a, b) => {
-            // Pair a b = Apply(Apply(ProtoPair, a), b) → pre-order [7, 7, 6, …a, …b].
-            atoms.push(7); // Apply (outer)
-            atoms.push(7); // Apply (inner)
-            atoms.push(6); // ProtoPair
-            collect_type_atoms(a, atoms)?;
-            collect_type_atoms(b, atoms)?;
-        }
-        TypeTag::Data => atoms.push(8),
-        TypeTag::Bls12_381G1Element => atoms.push(9),
-        TypeTag::Bls12_381G2Element => atoms.push(10),
-        TypeTag::Bls12_381MlResult => atoms.push(11),
-        TypeTag::Array(elem) => {
-            // Array a = Apply(ProtoArray, a) → pre-order [7, 12, …a].
-            atoms.push(7); // Apply
-            atoms.push(12); // ProtoArray
-            collect_type_atoms(elem, atoms)?;
-        }
-        TypeTag::Value => atoms.push(13),
     }
     Ok(())
 }
@@ -985,6 +1042,14 @@ fn constant_type_tag(c: &Constant) -> FlatResult<TypeTag> {
 }
 
 fn decode_constant_value(r: &mut BitReader<'_>, tag: &TypeTag) -> FlatResult<Constant> {
+    // A list-of-list-of-... value recurses once per type level, and below PV11
+    // the type is not bounded, so grow the stack as `decode_term_depth` does.
+    stacker::maybe_grow(128 * 1024, 1024 * 1024, || {
+        decode_constant_value_inner(r, tag)
+    })
+}
+
+fn decode_constant_value_inner(r: &mut BitReader<'_>, tag: &TypeTag) -> FlatResult<Constant> {
     match tag {
         TypeTag::Integer => {
             // Haskell `Flat Integer` is zig-zag of a Natural with
@@ -1465,19 +1530,22 @@ mod tests {
     #[test]
     fn parse_type_from_haskell_atom_order() {
         // Apply-first sequences (as emitted by Haskell encodeUni) must decode.
-        let (t, n) = parse_type_from_atoms(&[7, 5, 0], 0).expect("List Integer");
+        let t = parse_type_from_atoms(&[7, 5, 0]).expect("List Integer");
         assert_eq!(t, TypeTag::List(Box::new(TypeTag::Integer)));
-        assert_eq!(n, 3);
 
-        let (t, n) = parse_type_from_atoms(&[7, 7, 6, 0, 1], 0).expect("Pair Int BS");
+        let t = parse_type_from_atoms(&[7, 7, 6, 0, 1]).expect("Pair Int BS");
         assert_eq!(
             t,
             TypeTag::Pair(Box::new(TypeTag::Integer), Box::new(TypeTag::ByteString))
         );
-        assert_eq!(n, 5);
 
         // The old (reversed) order [5, 7, 0] is now an unapplied ProtoList → error.
-        assert!(parse_type_from_atoms(&[5, 7, 0], 0).is_err());
+        assert!(parse_type_from_atoms(&[5, 7, 0]).is_err());
+        // Leftover atoms, an Apply without operands, and an empty list are errors.
+        assert!(parse_type_from_atoms(&[0, 0]).is_err());
+        assert!(parse_type_from_atoms(&[7, 5]).is_err());
+        assert!(parse_type_from_atoms(&[]).is_err());
+        assert!(parse_type_from_atoms(&[14]).is_err());
     }
 
     #[test]
@@ -1494,10 +1562,178 @@ mod tests {
             ))),
         ] {
             let a = atoms(&t);
-            let (decoded, n) = parse_type_from_atoms(&a, 0).expect("decode");
+            let decoded = parse_type_from_atoms(&a).expect("decode");
             assert_eq!(decoded, t, "roundtrip {t:?}");
-            assert_eq!(n, a.len(), "consumed all atoms for {t:?}");
         }
+    }
+
+    /// The hand-written iterative `Clone`/`PartialEq` of `TypeTag` agree with
+    /// structure: a clone equals its source, and any one-atom difference is
+    /// unequal.
+    #[test]
+    fn type_tag_clone_and_eq_are_structural() {
+        let t = TypeTag::Pair(
+            Box::new(TypeTag::List(Box::new(TypeTag::Array(Box::new(
+                TypeTag::Bool,
+            ))))),
+            Box::new(TypeTag::Pair(
+                Box::new(TypeTag::Data),
+                Box::new(TypeTag::Value),
+            )),
+        );
+        assert_eq!(t.clone(), t);
+        let other = TypeTag::Pair(
+            Box::new(TypeTag::List(Box::new(TypeTag::Array(Box::new(
+                TypeTag::Bool,
+            ))))),
+            Box::new(TypeTag::Pair(
+                Box::new(TypeTag::Data),
+                Box::new(TypeTag::Unit),
+            )),
+        );
+        assert_ne!(t, other);
+        assert_ne!(
+            TypeTag::List(Box::new(TypeTag::Integer)),
+            TypeTag::Array(Box::new(TypeTag::Integer))
+        );
+        assert_ne!(TypeTag::Integer, TypeTag::ByteString);
+        assert_eq!(TypeTag::Integer, TypeTag::Integer);
+    }
+
+    /// The previous RECURSIVE pre-order parser, kept as the reference for the
+    /// differential test below.
+    fn reference_parse(atoms: &[u8], pos: usize) -> Option<(UniNode, usize)> {
+        let atom = *atoms.get(pos)?;
+        Some(match atom {
+            0 => (UniNode::Complete(TypeTag::Integer), pos + 1),
+            1 => (UniNode::Complete(TypeTag::ByteString), pos + 1),
+            5 => (UniNode::ProtoList, pos + 1),
+            6 => (UniNode::ProtoPair, pos + 1),
+            7 => {
+                let (func, after_f) = reference_parse(atoms, pos + 1)?;
+                let (arg, after_a) = reference_parse(atoms, after_f)?;
+                (apply_uni_nodes(func, arg).ok()?, after_a)
+            }
+            8 => (UniNode::Complete(TypeTag::Data), pos + 1),
+            12 => (UniNode::ProtoArray, pos + 1),
+            _ => return None,
+        })
+    }
+
+    fn reference_type(atoms: &[u8]) -> Option<TypeTag> {
+        match reference_parse(atoms, 0)? {
+            (UniNode::Complete(t), n) if n == atoms.len() => Some(t),
+            _ => None,
+        }
+    }
+
+    /// Every atom string up to length 7 over a representative alphabet gives
+    /// the same verdict and the same type from the iterative parser as from
+    /// the recursive one it replaced.
+    #[test]
+    fn iterative_atom_parser_matches_the_recursive_reference() {
+        let alphabet = [0u8, 1, 5, 6, 7, 8, 12];
+        let base = alphabet.len() as u32;
+        let mut checked = 0usize;
+        let mut accepted = 0usize;
+        for len in 1..=7u32 {
+            for n in 0..base.pow(len) {
+                let mut v = Vec::new();
+                let mut m = n;
+                for _ in 0..len {
+                    v.push(alphabet[(m % base) as usize]);
+                    m /= base;
+                }
+                let got = parse_type_from_atoms(&v).ok();
+                assert_eq!(got, reference_type(&v), "atoms {v:?}");
+                checked += 1;
+                accepted += usize::from(got.is_some());
+            }
+        }
+        assert!(accepted > 100, "the alphabet must reach well-formed types");
+        assert!(checked > 100_000);
+    }
+
+    /// `list^depth integer` with an empty value, flat-encoded as a constant,
+    /// written atom by atom so no recursive `TypeTag` is built to make it.
+    fn deep_list_constant_bytes(depth: usize) -> Vec<u8> {
+        deep_list_constant_bytes_with(depth, false)
+    }
+
+    /// As [`deep_list_constant_bytes`]; with `nested_value` the VALUE is also
+    /// `depth` levels deep: `[[[...[]...]]]`, one element per level.
+    fn deep_list_constant_bytes_with(depth: usize, nested_value: bool) -> Vec<u8> {
+        let mut w = BitWriter::new();
+        for _ in 0..depth {
+            for atom in [7u8, 5] {
+                w.write_bit(true);
+                w.write_bits8(atom, CONST_TAG_WIDTH).expect("atom");
+            }
+        }
+        w.write_bit(true);
+        w.write_bits8(0, CONST_TAG_WIDTH).expect("atom");
+        w.write_bit(false); // end of the type list
+        if nested_value {
+            for _ in 1..depth {
+                w.write_bit(true); // one element follows
+            }
+            for _ in 0..depth {
+                w.write_bit(false); // close a list
+            }
+        } else {
+            w.write_bit(false); // the value: an empty list
+        }
+        w.finish()
+    }
+
+    /// No cap on the type's atom count: more than 64 atoms decode, and the
+    /// size is `2 * depth + 1`.
+    #[test]
+    fn constant_type_atom_count_is_not_capped() {
+        for depth in [31usize, 32, 33, 100, 500] {
+            let bytes = deep_list_constant_bytes(depth);
+            let mut r = BitReader::new(&bytes);
+            let c = decode_constant(&mut r).expect("decode");
+            assert_eq!(uni_size(&c.type_tag()), 2 * depth + 1, "depth {depth}");
+        }
+    }
+
+    /// A type as long as a transaction allows (a 16 KiB script is about 13000
+    /// nested lists) decodes, sizes and drops on a SMALL native stack: nothing
+    /// on the path recurses once per type level on the native stack.
+    #[test]
+    fn very_deep_constant_value_does_not_overflow_a_small_stack() {
+        // Far past the old 64-atom cap (32 levels). Constant's own derived
+        // `Clone`/`Drop` still recurse once per value level, so this stays well
+        // inside what a debug build's 2 MiB stack carries.
+        let depth = 1_000usize;
+        let h = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                let bytes = deep_list_constant_bytes_with(depth, true);
+                let mut r = BitReader::new(&bytes);
+                let c = decode_constant(&mut r).expect("decode");
+                assert_eq!(constant_uni_size(&c), 2 * depth + 1);
+                let copy = c.clone();
+                assert_eq!(copy, c);
+            })
+            .expect("spawn");
+        h.join().expect("no stack overflow");
+    }
+
+    #[test]
+    fn very_deep_constant_type_does_not_overflow_a_small_stack() {
+        let depth = 13_000usize;
+        let h = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                let bytes = deep_list_constant_bytes(depth);
+                let mut r = BitReader::new(&bytes);
+                let c = decode_constant(&mut r).expect("decode");
+                assert_eq!(constant_uni_size(&c), 2 * depth + 1);
+            })
+            .expect("spawn");
+        h.join().expect("no stack overflow");
     }
 
     #[test]
