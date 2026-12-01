@@ -2872,6 +2872,16 @@ pub(crate) fn phase2_admission_error(
 /// V2 scripts never observes a missing V1 cost model); native scripts and unknown
 /// tags never need a cost model. Only TOTAL absence counts (a present-but-short cost
 /// model is `maxBound`-padded upstream, not a `NoCostModel`). See #826 / #860.3.
+/// Leading text of the [`ValidationError::Phase2CollectError`] message raised for
+/// Haskell `NoCostModel`. The one place that builds it and the one place that
+/// recognises it ([`is_no_cost_model_collect_error`]) share this constant.
+pub(crate) const NO_COST_MODEL_PREFIX: &str = "NoCostModel:";
+
+/// Whether a [`ValidationError::Phase2CollectError`] message is `NoCostModel`.
+pub(crate) fn is_no_cost_model_collect_error(message: &str) -> bool {
+    message.starts_with(NO_COST_MODEL_PREFIX)
+}
+
 pub(crate) fn missing_cost_model_languages(
     executed_langs: impl IntoIterator<Item = u8>,
     cost_models: &dugite_primitives::transaction::CostModels,
@@ -5109,8 +5119,8 @@ pub fn validate_transaction_with_pools(
                     missing_cost_model_languages(executed.values().copied(), &params.cost_models);
                 if !missing.is_empty() {
                     errors.push(ValidationError::Phase2CollectError(format!(
-                        "NoCostModel: executed Plutus language(s) {missing:?} have no cost model \
-                         in the protocol parameters"
+                        "{NO_COST_MODEL_PREFIX} executed Plutus language(s) {missing:?} have no \
+                         cost model in the protocol parameters"
                     )));
                 }
             }

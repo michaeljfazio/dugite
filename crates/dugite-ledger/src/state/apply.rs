@@ -43,6 +43,24 @@ use tracing::{debug, error, trace, warn};
 /// limit is rejected with [`LedgerError::BlockTxValidationFailed`].
 const MAX_REF_SCRIPT_SIZE_PER_TX: u64 = 200 * 1024; // 200 KiB
 
+/// Whether the validator's Phase-2 collection error `message` refuses a block of
+/// `era`.
+///
+/// Babbage and Conway raise every `CollectErrors` member
+/// (`Babbage/Rules/Utxos.hs` L139-155 `expectScriptsToPass`, L201-215
+/// `babbageEvalScriptsTxInvalid`). Alonzo's `scriptsTransition`
+/// (`Alonzo/Rules/Utxos.hs` L168-187) filters out only `BadTranslation`, so a
+/// `NoCostModel` (and a `NoRedeemer`/`NoWitness`, which dugite's Phase-1 already
+/// refuses first) refuses the block there too, for either `is_valid` tag.
+///
+/// What stays tolerated in Alonzo is the rest of the collection errors this
+/// path can carry: the time translation that Alonzo never arms, and dugite's own
+/// decode and context failures, which no Haskell `CollectError` corresponds to.
+fn collect_error_is_block_fatal(era: Era, message: &str) -> bool {
+    phase2_collect_fatal_enabled()
+        && (era >= Era::Babbage || crate::validation::is_no_cost_model_collect_error(message))
+}
+
 /// Whether a phase-2 collection error (Haskell `UtxosFailure CollectErrors`)
 /// is BLOCK-FATAL at apply (#733). Default true — the Haskell-faithful
 /// behaviour for Babbage+ blocks. `DUGITE_PHASE2_APPLY_FATAL=0` reverts to
@@ -245,7 +263,7 @@ fn reject_or_tolerate_confirmed_tx_errors_with(
     for e in &errors {
         match e {
             ValidationError::Phase2CollectError(msg)
-                if block.era >= Era::Babbage && phase2_collect_fatal_enabled() =>
+                if collect_error_is_block_fatal(block.era, msg) =>
             {
                 return Err(LedgerError::Phase2CollectErrors {
                     slot: block.slot().0,
@@ -4905,6 +4923,45 @@ mod tests {
         state
             .apply_block(&block, BlockValidationMode::ValidateAll)
             .expect("a member proposed earlier in the block may authorise a hot key");
+    }
+
+    /// Which collection errors refuse a block, by era. Babbage and Conway refuse
+    /// every one; Alonzo refuses all but `BadTranslation`
+    /// (`Alonzo/Rules/Utxos.hs` L168-187, cardano-ledger 95b369053fd3), and the
+    /// only member of that set the validator raises is `NoCostModel`.
+    #[test]
+    fn test_collect_errors_refuse_a_block_by_era() {
+        use crate::validation::NO_COST_MODEL_PREFIX;
+        let tx = make_simple_tx(0x69, vec![], vec![], 0);
+        let no_cost_model = || {
+            ValidationError::Phase2CollectError(format!(
+                "{NO_COST_MODEL_PREFIX} executed Plutus language(s) [1] have no cost model"
+            ))
+        };
+        let translation = || {
+            ValidationError::Phase2CollectError(
+                "time translation past horizon: slot=728 horizon=400".to_string(),
+            )
+        };
+        for (era, pv, fatal_translation) in [
+            (Era::Alonzo, 6, false),
+            (Era::Babbage, 8, true),
+            (Era::Conway, 10, true),
+        ] {
+            let block = make_test_block(era, 1_000, 1, pv, 0, vec![]);
+            assert!(
+                matches!(
+                    reject_or_tolerate_confirmed_tx_errors(&block, &tx, vec![no_cost_model()]),
+                    Err(LedgerError::Phase2CollectErrors { .. })
+                ),
+                "{era:?}: NoCostModel refuses the block"
+            );
+            assert_eq!(
+                reject_or_tolerate_confirmed_tx_errors(&block, &tx, vec![translation()]).is_err(),
+                fatal_translation,
+                "{era:?}: a translation failure refuses the block only from Babbage"
+            );
+        }
     }
 
     /// A Phase-2 outcome error must not mask a Phase-1 error in the same tx:
