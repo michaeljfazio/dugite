@@ -108,6 +108,55 @@ impl ByronAddress {
         Some(attrs_end - attrs_start)
     }
 
+    /// The network a Byron/bootstrap address is on, as cardano-ledger's `getNetwork`
+    /// derives it (`Cardano/Ledger/Address.hs`):
+    ///
+    /// ```haskell
+    /// getNetwork (AddrBootstrap (BootstrapAddress byronAddr)) =
+    ///   case Byron.aaNetworkMagic . Byron.attrData . Byron.addrAttributes $ byronAddr of
+    ///     Byron.NetworkMainOrStage -> Mainnet
+    ///     Byron.NetworkTestnet _ -> Testnet
+    /// ```
+    ///
+    /// `NetworkTestnet` is what an attribute map holding key 2 (the network magic)
+    /// decodes to, whatever the magic's value; no key 2 is `NetworkMainOrStage`.
+    /// `None` when the payload cannot be decoded as `[root, attrs, type]`.
+    pub fn bootstrap_network(&self) -> Option<NetworkId> {
+        let inner_bytes: &[u8] = if self.payload.first() == Some(&0x82) {
+            let mut d = minicbor::Decoder::new(&self.payload);
+            d.array().ok()?;
+            if d.tag().ok()?.as_u64() != 24 {
+                return None;
+            }
+            d.bytes().ok()?
+        } else {
+            &self.payload
+        };
+        let mut d = minicbor::Decoder::new(inner_bytes);
+        d.array().ok()?;
+        d.bytes().ok()?;
+        let mut has_magic = false;
+        match d.map().ok()? {
+            Some(n) => {
+                for _ in 0..n {
+                    has_magic |= d.u64().ok()? == 2;
+                    d.skip().ok()?;
+                }
+            }
+            None => {
+                while d.datatype().ok()? != minicbor::data::Type::Break {
+                    has_magic |= d.u64().ok()? == 2;
+                    d.skip().ok()?;
+                }
+            }
+        }
+        Some(if has_magic {
+            NetworkId::Testnet
+        } else {
+            NetworkId::Mainnet
+        })
+    }
+
     /// Whether this is a Byron Redeem (AVVM) address — `addr_type == 2` in the
     /// inner `[ root, attrs, addr_type ]` payload.
     ///
@@ -278,6 +327,17 @@ impl Address {
             Address::Pointer(a) => Some(a.network),
             Address::Reward(a) => Some(a.network),
             Address::Byron(_) => None,
+        }
+    }
+
+    /// cardano-ledger's `getNetwork`: the network every address kind is on,
+    /// Byron/bootstrap addresses included (see [`ByronAddress::bootstrap_network`]).
+    /// Unlike [`Self::network_id`] this is `Some` for a Byron address, and `None`
+    /// only for one whose payload cannot be read.
+    pub fn ledger_network(&self) -> Option<NetworkId> {
+        match self {
+            Address::Byron(b) => b.bootstrap_network(),
+            other => other.network_id(),
         }
     }
 
@@ -888,5 +948,47 @@ mod tests {
         }
         .is_redeem());
         assert!(!ByronAddress { payload: vec![] }.is_redeem());
+    }
+
+    /// `getNetwork` of a bootstrap address (`Cardano/Ledger/Address.hs` L173-178):
+    /// key 2 in the attribute map is `NetworkTestnet _` whatever it holds, no key 2
+    /// is `NetworkMainOrStage`; a payload that is not `[root, attrs, type]` has none.
+    #[test]
+    fn bootstrap_network_follows_the_network_magic_attribute() {
+        let wrap = |attrs: &[u8]| {
+            let mut inner = vec![0x83, 0x58, 0x1c];
+            inner.extend([0x5Au8; 28]);
+            inner.extend(attrs);
+            inner.push(0x00);
+            let mut payload = vec![0x82, 0xd8, 0x18, 0x58, inner.len() as u8];
+            payload.extend(inner);
+            payload.extend([0, 0, 0, 0, 0]);
+            Address::Byron(ByronAddress { payload })
+        };
+        // {} ; {2: h'01'} ; {1: h'aa', 2: h'02'} ; indefinite {_ 2: h'01'} ; {1: h'aa'}
+        assert_eq!(wrap(&[0xa0]).ledger_network(), Some(NetworkId::Mainnet));
+        assert_eq!(
+            wrap(&[0xa1, 0x02, 0x41, 0x01]).ledger_network(),
+            Some(NetworkId::Testnet)
+        );
+        assert_eq!(
+            wrap(&[0xa2, 0x01, 0x41, 0xaa, 0x02, 0x41, 0x02]).ledger_network(),
+            Some(NetworkId::Testnet)
+        );
+        assert_eq!(
+            wrap(&[0xbf, 0x02, 0x41, 0x01, 0xff]).ledger_network(),
+            Some(NetworkId::Testnet)
+        );
+        assert_eq!(
+            wrap(&[0xa1, 0x01, 0x41, 0xaa]).ledger_network(),
+            Some(NetworkId::Mainnet)
+        );
+        assert_eq!(
+            Address::Byron(ByronAddress {
+                payload: vec![0xff]
+            })
+            .ledger_network(),
+            None
+        );
     }
 }

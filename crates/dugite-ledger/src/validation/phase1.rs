@@ -1873,50 +1873,61 @@ pub(super) fn run_phase1_rules(
     }
 
     // ------------------------------------------------------------------
-    // Rule 5b: Network ID consistency
+    // Rule 5b: the body's declared network id must be the node's
+    //          (Haskell `WrongNetworkInTxBody`, Alonzo+)
+    //
+    // `validateWrongNetworkInTxBody netId txBody` (Alonzo/Rules/Utxo.hs
+    // L449-459, cardano-ledger 95b369053fd3; run by Alonzo L573 and Babbage
+    // L418, Conway through Babbage): when the body carries a network id, it
+    // must equal `Globals.networkId`. It compares the body with the NODE, not
+    // with the outputs' addresses (those are Rule 5c).
     // ------------------------------------------------------------------
-    if let Some(tx_network_id) = body.network_id {
-        let expected_network = if tx_network_id == 0 {
+    if let (Some(tx_network_id), Some(expected_net)) = (body.network_id, node_network) {
+        let supplied = if tx_network_id == 0 {
             dugite_primitives::network::NetworkId::Testnet
         } else {
             dugite_primitives::network::NetworkId::Mainnet
         };
-        for output in &body.outputs {
-            if let Some(addr_network) = output.address.network_id() {
-                if addr_network != expected_network {
-                    errors.push(ValidationError::NetworkMismatch {
-                        expected: expected_network,
-                        actual: addr_network,
-                    });
-                    break;
-                }
-            }
+        if supplied != expected_net {
+            errors.push(ValidationError::NetworkMismatch {
+                expected: expected_net,
+                actual: supplied,
+            });
         }
     }
 
     // ------------------------------------------------------------------
     // Rule 5c: Unconditional output address network check
     //
-    // Unlike Rule 5b (which fires only when `tx.body.network_id` is set),
-    // this check applies unconditionally using the node's configured network
-    // (Haskell's `Globals.networkId`).  Every output address with a parseable
-    // network tag must be on the node's network.
+    // `validateWrongNetwork netId outputs` (Shelley/Rules/Utxo.hs L481-493,
+    // cardano-ledger 95b369053fd3): every output address must satisfy
+    // `getNetwork a == netId`, `netId` being `Globals.networkId`. The failure
+    // carries the whole set of offenders.
     //
-    // Only enforced when `node_network` is provided. Addresses that return
-    // `None` from `network_id()` (e.g. Byron addresses) are accepted without
-    // a network check (they carry no explicit network tag).
+    // * Shelley..Alonzo run it over `outputs`. From Babbage (PV >= 7) it runs
+    //   over `allOutputs`, which appends the collateral return
+    //   (`Babbage/Rules/Utxo.hs` L399-412; Conway reuses it). It is a UTXO
+    //   rule, so it does not look at `is_valid`.
+    // * `getNetwork` of a bootstrap address is not "none": it is `Mainnet`
+    //   unless the address's attributes carry a network magic, then `Testnet`
+    //   (`Cardano/Ledger/Address.hs`, `Address::ledger_network`). A Byron
+    //   output on a testnet therefore passes only when it carries the magic.
     //
-    // Reference: Haskell `WrongNetwork` predicate in
-    // `cardano-ledger-shelley:Cardano.Ledger.Shelley.Rules.Utxo`.
+    // Only enforced when `node_network` is provided.
     // ------------------------------------------------------------------
     if let Some(expected_net) = node_network {
         // Haskell's `WrongNetwork Network (Set Addr)` carries the WHOLE set of
         // offending addresses, so collect them all rather than reporting the
         // first: a one-element answer is not the same predicate failure (#979).
+        let collateral_return = if params.protocol_version_major >= 7 {
+            body.collateral_return.as_ref()
+        } else {
+            None
+        };
         let mut wrong_outputs: Vec<String> = Vec::new();
         let mut wrong_output_net = None;
-        for output in &body.outputs {
-            if let Some(addr_network) = output.address.network_id() {
+        for output in body.outputs.iter().chain(collateral_return) {
+            if let Some(addr_network) = output.address.ledger_network() {
                 if addr_network != expected_net {
                     wrong_output_net = Some(addr_network);
                     wrong_outputs.push(to_hex_bytes(&output.address.to_bytes()));
@@ -4811,39 +4822,60 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Test 44 — Rule 5b: output on wrong network rejected
+    // Test 44 — Rule 5b: the body's network id must be the node's
+    //           (`validateWrongNetworkInTxBody`, Alonzo/Rules/Utxo.hs L449-459)
     // -----------------------------------------------------------------------
     #[test]
     fn test_output_wrong_network_rejected() {
         let (utxo_set, mut tx, _) = make_valid_tx();
         let params = ProtocolParameters::mainnet_defaults();
 
-        // Set tx network_id = mainnet (1)
-        tx.body.network_id = Some(1);
-
-        // Add a testnet enterprise address output
-        let testnet_addr = dugite_primitives::address::Address::Enterprise(EnterpriseAddress {
-            network: NetworkId::Testnet,
-            payment: Credential::VerificationKey(Hash28::from_bytes([0xBBu8; 28])),
-        });
-        tx.body
-            .outputs
-            .push(dugite_primitives::transaction::TransactionOutput {
-                address: testnet_addr,
-                value: Value::lovelace(0),
-                datum: dugite_primitives::transaction::OutputDatum::None,
-                script_ref: None,
-                is_legacy: false,
-                raw_cbor: None,
-            });
-
-        let errors = validate_transaction(&tx, &utxo_set, &params, 100, 300, None).unwrap_err();
+        // The body declares testnet (0); the node is mainnet.
+        tx.body.network_id = Some(0);
+        let run = |tx: &Transaction, net| {
+            validate_transaction_with_pools(
+                tx,
+                &utxo_set,
+                &params,
+                100,
+                300,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(net),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        let errors = run(&tx, NetworkId::Mainnet).unwrap_err();
         assert!(
-            errors
-                .iter()
-                .any(|e| matches!(e, ValidationError::NetworkMismatch { .. })),
-            "output on testnet with tx network_id=mainnet must produce NetworkMismatch, got {errors:?}"
+            errors.iter().any(|e| matches!(
+                e,
+                ValidationError::NetworkMismatch {
+                    expected: NetworkId::Mainnet,
+                    actual: NetworkId::Testnet
+                }
+            )),
+            "body network id testnet on a mainnet node must produce NetworkMismatch, got {errors:?}"
         );
+
+        // The body declaring the node's own network is fine.
+        tx.body.network_id = Some(1);
+        if let Err(errors) = run(&tx, NetworkId::Mainnet) {
+            assert!(
+                !errors
+                    .iter()
+                    .any(|e| matches!(e, ValidationError::NetworkMismatch { .. })),
+                "{errors:?}"
+            );
+        }
     }
 
     // -----------------------------------------------------------------------

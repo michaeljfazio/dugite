@@ -1076,7 +1076,12 @@ pub enum ValidationError {
     NativeScriptFailed { hashes: Vec<String> },
     #[error("Witness signature verification failed for vkey: {0}")]
     InvalidWitnessSignature(String),
-    #[error("Output address network mismatch: expected {expected:?}, got {actual:?}")]
+    /// Haskell `WrongNetworkInTxBody (Mismatch supplied expected)`: the network id
+    /// the transaction body declares (`actual`) is not the node's (`expected`).
+    #[error(
+        "Transaction body network id mismatch: expected {expected:?}, got {actual:?} \
+         (WrongNetworkInTxBody)"
+    )]
     NetworkMismatch {
         expected: dugite_primitives::network::NetworkId,
         actual: dugite_primitives::network::NetworkId,
