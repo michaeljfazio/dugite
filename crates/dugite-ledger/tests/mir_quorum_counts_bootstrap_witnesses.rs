@@ -14,7 +14,7 @@
 //! transaction's Byron input.
 
 use dugite_ledger::state::{BlockValidationMode, LedgerState};
-use dugite_primitives::address::{Address, ByronAddress};
+use dugite_primitives::address::Address;
 use dugite_primitives::block::{Block, BlockHeader, OperationalCert, ProtocolVersion, VrfOutput};
 use dugite_primitives::credentials::Credential;
 use dugite_primitives::era::Era;
@@ -27,6 +27,9 @@ use dugite_primitives::transaction::{
 };
 use dugite_primitives::value::{Lovelace, Value};
 use sha3::Digest as _;
+
+#[path = "common/byron_fixture.rs"]
+mod byron_fixture;
 
 const FEE: u64 = 200_000;
 const INPUT_AMOUNT: u64 = 10_000_000;
@@ -50,15 +53,9 @@ fn bootstrap_key_hash(vkey: &[u8]) -> Hash28 {
     blake2b_224(&sha3::Sha3_256::digest(&buf))
 }
 
-/// A Byron address whose root is `root`: `[tag24(bytes([root, {}, 0])), crc]`.
+/// A well-formed Byron address (valid CRC) whose root is `root`.
 fn byron_address(root: &Hash28) -> Address {
-    let mut inner = vec![0x83, 0x58, 0x1c];
-    inner.extend_from_slice(root.as_bytes());
-    inner.extend([0xa0, 0x00]);
-    let mut payload = vec![0x82, 0xd8, 0x18, 0x58, inner.len() as u8];
-    payload.extend(inner);
-    payload.push(0x00); // crc (not inspected)
-    Address::Byron(ByronAddress { payload })
+    Address::Byron(byron_fixture::address_with_root(*root.as_bytes()))
 }
 
 fn out(address: Address, lovelace: u64) -> TransactionOutput {
@@ -78,12 +75,7 @@ fn mir_tx(sk: &dugite_crypto::keys::PaymentSigningKey) -> Transaction {
     let mut tx = Transaction::empty_with_hash(Hash32::from_bytes([0x5C; 32]));
     tx.era = Era::Shelley;
     tx.body.inputs = vec![seed_input()];
-    tx.body.outputs = vec![out(
-        Address::Byron(ByronAddress {
-            payload: vec![0x82, 0x00, 0x01],
-        }),
-        INPUT_AMOUNT - FEE,
-    )];
+    tx.body.outputs = vec![out(byron_fixture::address(), INPUT_AMOUNT - FEE)];
     tx.body.fee = Lovelace(FEE);
     tx.body.certificates = vec![Certificate::MoveInstantaneousRewards {
         source: MIRSource::Reserves,
