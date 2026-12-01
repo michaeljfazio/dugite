@@ -781,6 +781,17 @@ impl LedgerState {
         // `check_block_era` for the rule and the Haskell reference.
         self.check_block_era_for_mode(block, mode)?;
 
+        // A chain whose FIRST block is already Conway (or later) never runs the
+        // Babbage->Conway `on_era_transition`: `LedgerState::new` boots in
+        // Conway, so `block.era > self.era` is false below and the flag that
+        // transition sets stayed false (#1416). A genesis-at-Conway ledger in
+        // Haskell holds a `ConwayInstantStake`, which has no pointer map, so
+        // pointer-addressed outputs must never be counted. The flag reaches
+        // `LedgerSeq` through `BlockFieldsDelta::ptr_stake_excluded`.
+        if self.tip.point.denotes_origin() && block.era >= Era::Conway {
+            self.epochs.ptr_stake_excluded = true;
+        }
+
         // ── Step 2: HFC era boundary transformation ─────────────────────
         //
         // When the block era exceeds the current ledger era, dispatch
