@@ -161,7 +161,7 @@ Dugite uses a time-based snapshot policy matching Haskell's cardano-node:
 
 - **Normal sync**: snapshots every 72 minutes (k * 2 seconds, where k=2160)
 - **Bulk sync**: snapshots every 50,000 blocks plus 6 minutes of wall-clock time
-- **Maximum retained**: 2 snapshots on disk at any time
+- **Retention**: the newest 2 ledger snapshots (`--snapshot-max-retained`) are always kept. So are the snapshot a restart would start from (the newest one at least k blocks deep on the selected chain, or on the immutable chain) and every snapshot newer than it, each with its UTxO store snapshot. This is not a cap: a snapshot becomes the start point only once it is k blocks deep, so it has to be kept until then, or the start point would never advance and a restart would replay everything since the oldest survivor. Disk use is bounded by k: about k blocks' worth of snapshots, roughly ten ledger snapshots at mainnet's 72-minute interval, plus the newest 2.
 
 Ledger snapshots include the full ledger state (stake distribution, protocol parameters, governance state, etc.). The UTxO set is persisted separately via the UtxoStore's LSM snapshots.
 

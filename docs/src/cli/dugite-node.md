@@ -56,7 +56,7 @@ dugite-node run [OPTIONS]
 | `--stdout-overflow` | `drop` | Channel-full policy for the non-blocking stdout writer: `drop` (keep going, count dropped lines) or `block` (lossless, but re-introduces blocking on the hot path) |
 | `--mempool-max-tx` | `16384` | Maximum number of transactions in the mempool |
 | `--mempool-max-bytes` | `536870912` | Maximum mempool size in bytes (default 512 MB) |
-| `--snapshot-max-retained` | `2` | Newest ledger snapshots always kept. Also kept: the snapshot a restart would start from (the newest one k blocks deep on the selected chain, or on the immutable chain) and every snapshot newer than it |
+| `--snapshot-max-retained` | `2` | Newest ledger snapshots always kept. Also kept: the snapshot a restart would start from (the newest one k blocks deep on the selected chain, or on the immutable chain) and every snapshot newer than it. This is a minimum, not a cap: disk use is bounded by k (about ten ledger snapshots on mainnet), not by this flag |
 | `--snapshot-bulk-min-blocks` | `50000` | Minimum blocks between bulk-sync snapshots |
 | `--snapshot-bulk-min-secs` | `360` | Minimum seconds between bulk-sync snapshots |
 | `--storage-profile` | `high-memory` | Storage profile: `ultra-memory` (32GB), `high-memory` (16GB), `low-memory` (8GB), or `minimal` (4GB) |

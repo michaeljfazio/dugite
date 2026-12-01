@@ -110,7 +110,9 @@ pub struct SnapshotPolicy {
     pub bulk_min_blocks: u64,
     /// Minimum time between snapshots during bulk sync
     pub bulk_min_interval: std::time::Duration,
-    /// Maximum snapshots to retain on disk
+    /// Newest snapshots always kept (`--snapshot-max-retained`). Not a cap:
+    /// the pruner also keeps the snapshot a restart would start from and every
+    /// snapshot newer than it; see `start_point::prune_snapshots`.
     pub max_snapshots: usize,
     /// Last snapshot time
     pub last_snapshot_time: std::time::Instant,
