@@ -196,7 +196,13 @@ fn snapshot_format_hash_stability() {
     // `NativeScript::ScriptNOfK`'s threshold is an `i64`, not a `u32`. The
     // fixture's reference script gained an `n of k` node with a negative
     // threshold, so the width of that integer is inside this hash.
-    const EXPECTED_HASH: &str = "dbafb475a07152c799fe599b19f669e7c610a4ec56f2731ac2c9e0070857dea6";
+    //
+    // #1197 — SNAPSHOT_VERSION 43 -> 44. `StakeSnapshot` (mark/set/go) gains
+    // `pool_num_delegators` and `pool_self_delegated_owners`: Haskell's
+    // `StakePoolSnapShot` derives `spssNumDelegators` and `selfDelegatedOwners`
+    // from the pool's unfiltered delegator set, which the non-zero ActiveStake
+    // half (`delegations`) cannot supply. The fixture's snapshots populate both.
+    const EXPECTED_HASH: &str = "b5961bebb61c6b229fb950fe3c859a3f590ea3f094bdd9a7155cfb4397b22b2c";
 
     if EXPECTED_HASH == "COMPUTE_ON_FIRST_RUN" {
         panic!(
@@ -247,7 +253,7 @@ fn snapshot_format_hash_stability() {
 /// code, so pinning a version number to it would have been pinning noise.
 #[test]
 fn snapshot_hash_is_pinned_to_the_current_snapshot_version() {
-    const EXPECTED_SNAPSHOT_VERSION: u8 = 43;
+    const EXPECTED_SNAPSHOT_VERSION: u8 = 44;
 
     assert_eq!(
         dugite_ledger::LedgerState::snapshot_version(),

@@ -1080,6 +1080,8 @@ mod tests {
             epoch_fees: Lovelace(0),
             epoch_block_count: 0,
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
+            pool_num_delegators: Default::default(),
+            pool_self_delegated_owners: Default::default(),
         });
         let mut rewards = HashMap::new();
         rewards.insert(cred_a, Lovelace(42));
@@ -1142,6 +1144,8 @@ mod tests {
             epoch_fees: Lovelace(0),
             epoch_block_count: 0,
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
+            pool_num_delegators: Default::default(),
+            pool_self_delegated_owners: Default::default(),
         });
         let mut rewards = HashMap::new();
         rewards.insert(cred_a, Lovelace(100));
@@ -1177,6 +1181,8 @@ mod tests {
             epoch_fees: Lovelace(0),
             epoch_block_count: 0,
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
+            pool_num_delegators: Default::default(),
+            pool_self_delegated_owners: Default::default(),
         }
     }
 

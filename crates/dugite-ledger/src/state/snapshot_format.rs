@@ -845,6 +845,8 @@ pub struct StakeSnapshotWire {
     pub epoch_fees: Lovelace,
     pub epoch_block_count: u64,
     pub epoch_blocks_by_pool: BTreeMap<Hash28, u64>,
+    pub pool_num_delegators: BTreeMap<Hash28, u64>,
+    pub pool_self_delegated_owners: BTreeMap<Hash28, Vec<Hash28>>,
 }
 
 impl From<&StakeSnapshot> for StakeSnapshotWire {
@@ -862,6 +864,16 @@ impl From<&StakeSnapshot> for StakeSnapshotWire {
                 .iter()
                 .map(|(k, v)| (*k, *v))
                 .collect(),
+            pool_num_delegators: s
+                .pool_num_delegators
+                .iter()
+                .map(|(k, v)| (*k, *v))
+                .collect(),
+            pool_self_delegated_owners: s
+                .pool_self_delegated_owners
+                .iter()
+                .map(|(k, v)| (*k, v.clone()))
+                .collect(),
         }
     }
 }
@@ -877,6 +889,8 @@ impl From<StakeSnapshotWire> for StakeSnapshot {
             epoch_fees: s.epoch_fees,
             epoch_block_count: s.epoch_block_count,
             epoch_blocks_by_pool: Arc::new(s.epoch_blocks_by_pool.into_iter().collect()),
+            pool_num_delegators: s.pool_num_delegators.into_iter().collect(),
+            pool_self_delegated_owners: s.pool_self_delegated_owners.into_iter().collect(),
         }
     }
 }
@@ -1641,6 +1655,8 @@ mod tests {
                 mark.pool_params, "snapshots.mark.pool_params";
                 mark.stake_distribution, "snapshots.mark.stake_distribution";
                 mark.epoch_blocks_by_pool, "snapshots.mark.epoch_blocks_by_pool";
+                mark.pool_num_delegators, "snapshots.mark.pool_num_delegators";
+                mark.pool_self_delegated_owners, "snapshots.mark.pool_self_delegated_owners";
             );
         }
         at_least_two!(
@@ -2028,6 +2044,8 @@ mod tests {
             epoch_fees: Lovelace(500_000_000),
             epoch_block_count: 21540,
             epoch_blocks_by_pool: Arc::new(std::collections::HashMap::new()),
+            pool_num_delegators: Default::default(),
+            pool_self_delegated_owners: Default::default(),
         };
         state.epochs.snapshots.go = Some(go_snap.clone());
 
