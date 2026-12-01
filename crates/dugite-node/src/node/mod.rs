@@ -2017,6 +2017,7 @@ impl Node {
                     network_magic,
                     byron_epoch_length,
                     byron_slot_duration_ms,
+                    &args.config.hard_fork_triggers(),
                 )
             }
         };
@@ -10124,24 +10125,27 @@ impl Node {
         network_magic: u64,
         byron_epoch_length: u64,
         byron_slot_duration_ms: u64,
+        hard_fork_triggers: &std::collections::BTreeMap<dugite_primitives::era::Era, u64>,
     ) -> LedgerState {
         let mut ledger = LedgerState::new(protocol_params.clone());
         // #994: `LedgerState::new` seeds prev = cur. At genesis `cgsPrevPParams`
         // carries only the cost models the genesis FILES supplied, never the
         // injected `defaultV2CostModel` — see `genesis_prev_protocol_params`.
         ledger.epochs.prev_protocol_params = genesis_prev_protocol_params.clone();
-        // A chain that boots in Conway or later has no pointer stake: Haskell
-        // builds the genesis instant stake at the Conway type
+        // A chain whose FIRST block is Conway or later has no pointer stake:
+        // Haskell builds the genesis instant stake at the Conway type
         // (`ConwayInstantStake`, credential map only). The exclusion has to be
         // in force BEFORE the genesis funds are seeded and
         // `finalize_genesis_state` rebuilds the stake distribution, or a
         // pointer-addressed fund lands in `ptr_stake` and stays there (nothing
         // later routes a spend of it). `LedgerState::new` boots in Conway with
         // the flag false, and no Babbage->Conway transition ever runs on such a
-        // chain (#1416). A chain that boots below PV 9 keeps counting it until
-        // its own transition. An existing database written before this fix
-        // keeps flag=false and has to be wiped.
-        if protocol_params.protocol_version_major >= 9 {
+        // chain (#1416). The key is the era the chain starts in, not the genesis
+        // protocol version: a PV 10 genesis whose `TestConwayHardForkAtEpoch` is
+        // 2 starts in Babbage and keeps counting pointer stake until its own
+        // transition. An existing database written before this fix keeps
+        // flag=false and has to be wiped.
+        if chain_starts_in_conway(protocol_params.protocol_version_major, hard_fork_triggers) {
             ledger.epochs.ptr_stake_excluded = true;
         }
         let shelley_transition_epoch = epoch::shelley_transition_epoch_for_magic(network_magic);
@@ -10314,6 +10318,28 @@ impl Node {
         }
 
         ledger
+    }
+}
+
+/// Whether the chain's FIRST block is in Conway or later, as the ledger's own
+/// era schedule decides it (`era_due_at_epoch`): an era with a
+/// `TestXHardForkAtEpoch` trigger is active at epoch 0 only when the trigger is
+/// 0; an era without one follows the protocol-version rule
+/// (`TriggerHardForkAtVersion`), so Conway is active at epoch 0 when the
+/// genesis protocol major has reached Conway's first major.
+fn chain_starts_in_conway(
+    genesis_pv_major: u64,
+    triggers: &std::collections::BTreeMap<dugite_primitives::era::Era, u64>,
+) -> bool {
+    use dugite_primitives::era::Era;
+    // A Dijkstra fork at epoch 0 implies Conway at epoch 0 (eras step one at a
+    // time at one boundary).
+    if triggers.get(&Era::Dijkstra) == Some(&0) {
+        return true;
+    }
+    match triggers.get(&Era::Conway) {
+        Some(&at) => at == 0,
+        None => Era::from_protocol_major(genesis_pv_major) >= Era::Conway,
     }
 }
 
