@@ -1414,9 +1414,10 @@ pub(crate) fn read_mint_map(
 pub(crate) fn read_withdrawals(
     r: &mut Reader<'_>,
 ) -> Result<BTreeMap<Vec<u8>, Lovelace>, SerializationError> {
-    // Use read_map to handle both definite- and indefinite-length maps.
-    let pairs = r.read_map(|r| r.read_bytes_owned(), |r| r.read_uint().map(Lovelace))?;
-    Ok(pairs.into_iter().collect())
+    // `Withdrawals` / `DirectDeposits` are `Map AccountAddress Coin`: `decodeMap` at the
+    // reader's era-bound decoder version (>= 9 here for every Conway-family era, so a repeated
+    // account is refused). See `era_shelley::read_withdrawals`.
+    crate::decode::era_shelley::read_withdrawals(r)
 }
 
 /// Read a datum_option: `[0, datum_hash]` or `[1, tag(24) bytes]`.
@@ -1990,16 +1991,14 @@ pub(crate) fn read_pool_params(r: &mut Reader<'_>) -> Result<PoolParams, Seriali
 pub(crate) fn read_voting_procedures(
     r: &mut Reader<'_>,
 ) -> Result<BTreeMap<Voter, BTreeMap<GovActionId, VotingProcedure>>, SerializationError> {
-    // Use read_map to handle both definite- and indefinite-length maps.
-    let pairs = r.read_map(
+    // `VotingProcedures` is `decodeMapByKey decCBOR` over `Map GovActionId (VotingProcedure)`
+    // (`Conway/Governance/Procedures.hs` L447-455, cardano-ledger rev 95b369053fd3): both the
+    // outer map and each inner map are `decodeMap`, so a repeated voter or a repeated
+    // governance action id is refused from decoder version 9. See `Reader::read_decode_map`.
+    r.read_decode_map(
         |r| read_voter(r),
-        |r| {
-            let inner_pairs =
-                r.read_map(|r| read_gov_action_id(r), |r| read_voting_procedure(r))?;
-            Ok(inner_pairs.into_iter().collect::<BTreeMap<_, _>>())
-        },
-    )?;
-    Ok(pairs.into_iter().collect())
+        |r| r.read_decode_map(|r| read_gov_action_id(r), |r| read_voting_procedure(r)),
+    )
 }
 
 /// Read a voter:
@@ -3088,12 +3087,11 @@ pub(crate) fn decode_aux_data_map(
     r: &mut Reader<'_>,
     era: Era,
 ) -> Result<BTreeMap<u32, AuxiliaryData>, SerializationError> {
-    // Use read_map to handle both definite- and indefinite-length maps.
-    let pairs = r.read_map(
+    // `IntMap` (`decodeIntMap`): a repeated transaction index is refused from decoder version 9.
+    r.read_decode_map(
         |r| Ok(r.read_uint()? as u32),
         |r| decode_auxiliary_data(r, era),
-    )?;
-    Ok(pairs.into_iter().collect())
+    )
 }
 
 /// Conway/Dijkstra auxiliary data.

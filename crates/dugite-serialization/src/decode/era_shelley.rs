@@ -167,7 +167,7 @@ pub(crate) fn decode_shelley_block_spans(
     mode: DecodeMode,
     mut spans: Option<&mut Vec<(usize, usize)>>,
 ) -> Result<Block, SerializationError> {
-    let mut r = Reader::new(inner_cbor);
+    let mut r = Reader::for_era(inner_cbor, Era::Shelley);
 
     // block = [header, tx_bodies, tx_witness_sets, auxiliary_data_set]
     // Note: Shelley has 4 elements (no invalid_transactions field).
@@ -245,7 +245,10 @@ pub(crate) fn decode_shelley_block_spans(
             parsed_witnesses.push(Some(ws.value));
         } else {
             let ws_start = r.position();
-            r.skip()?;
+            // Walks the witness-set map entry by entry so a repeated key is refused as in
+            // the full decode (`SparseKeyed`, `ShelleyTxWitsRaw`); a Shelley witness set holds
+            // no `RecD`, so every value is skipped structurally.
+            crate::decode::era_alonzo::skip_witness_set_with(&mut r, |r| r.skip())?;
             raw_witnesses.push(r.slice_from(ws_start).to_vec());
             parsed_witnesses.push(None);
         }
@@ -709,9 +712,15 @@ fn read_multiasset_map_u64(
 /// exactly the shape dugite's own encoder can produce and this decoder
 /// previously could not read back — found live by `fuzz_structured_tx_encode`
 /// once the generator started reaching >23-entry maps.
-fn read_withdrawals(r: &mut Reader<'_>) -> Result<BTreeMap<Vec<u8>, Lovelace>, SerializationError> {
-    let pairs = r.read_map(|r| r.read_bytes_owned(), |r| r.read_uint().map(Lovelace))?;
-    Ok(pairs.into_iter().collect())
+///
+/// `Withdrawals` derives `DecCBOR` from `Map AccountAddress Coin` (`Address.hs` L980-982,
+/// cardano-ledger rev 95b369053fd3), i.e. `decodeMap`: a repeated account is refused from
+/// decoder version 9 (Conway) and keeps the last coin below it. [`Reader::read_decode_map`]
+/// applies the rule at the reader's era-bound decoder version.
+pub(crate) fn read_withdrawals(
+    r: &mut Reader<'_>,
+) -> Result<BTreeMap<Vec<u8>, Lovelace>, SerializationError> {
+    r.read_decode_map(|r| r.read_bytes_owned(), |r| r.read_uint().map(Lovelace))
 }
 
 // ============================================================================
@@ -1235,8 +1244,9 @@ fn read_native_script(r: &mut Reader<'_>) -> Result<NativeScript, SerializationE
 fn decode_aux_data_map(
     r: &mut Reader<'_>,
 ) -> Result<BTreeMap<u32, AuxiliaryData>, SerializationError> {
-    let pairs = r.read_map(|r| r.read_uint().map(|n| n as u32), decode_auxiliary_data)?;
-    Ok(pairs.into_iter().collect())
+    // `auxDataMap <- decCBOR` is an `IntMap`: `decodeIntMap` (`Decoder.hs` L848-868), the same
+    // duplicate rule as `decodeMap` (refused from decoder version 9, last wins below).
+    r.read_decode_map(|r| r.read_uint().map(|n| n as u32), decode_auxiliary_data)
 }
 
 /// Shelley-era auxiliary data: a metadata map and nothing else.
@@ -1318,7 +1328,7 @@ pub(crate) fn open_pre_alonzo_tx_envelope(
 ///
 /// The transaction hash is `blake2b_256(raw_body_cbor)`.
 pub(crate) fn decode_shelley_tx_standalone(cbor: &[u8]) -> Result<Transaction, SerializationError> {
-    let mut r = Reader::new(cbor);
+    let mut r = Reader::for_era(cbor, Era::Shelley);
 
     let has_flag_slot = open_pre_alonzo_tx_envelope(&mut r, "shelley tx")?;
 
