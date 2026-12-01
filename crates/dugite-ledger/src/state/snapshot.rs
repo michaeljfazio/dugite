@@ -637,7 +637,17 @@ impl LedgerState {
     //     `ActiveStake` half. A v43 or older snapshot cannot supply them (its
     //     `delegations` also still holds zero-stake credentials), so it is
     //     rejected rather than guessed at.
-    pub(crate) const SNAPSHOT_VERSION: u8 = 44;
+    //
+    // 45 (#1198; #1099, #1323, #1163 and #1197 took 41-44 first): no layout
+    //     change. `GovernanceState.num_dormant_epochs` is now counted as
+    //     Haskell's `updateNumDormantEpochs` does (no proposal with
+    //     `expires_epoch >= new_epoch`, not "no proposals"), so a snapshot
+    //     written after a boundary where every remaining proposal was in its
+    //     last epoch carries an UNDERCOUNTED counter, and every DRep expiry
+    //     bumped by it (`drepExpiry` += dormant epochs when the next proposal
+    //     arrives) is too small. Neither is recomputable from the snapshot, so
+    //     the version byte is what rejects those databases.
+    pub(crate) const SNAPSHOT_VERSION: u8 = 45;
 
     /// The current on-disk snapshot layout version.
     ///

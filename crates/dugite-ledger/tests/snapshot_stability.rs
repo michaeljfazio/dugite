@@ -253,7 +253,7 @@ fn snapshot_format_hash_stability() {
 /// code, so pinning a version number to it would have been pinning noise.
 #[test]
 fn snapshot_hash_is_pinned_to_the_current_snapshot_version() {
-    const EXPECTED_SNAPSHOT_VERSION: u8 = 44;
+    const EXPECTED_SNAPSHOT_VERSION: u8 = 45;
 
     assert_eq!(
         dugite_ledger::LedgerState::snapshot_version(),
