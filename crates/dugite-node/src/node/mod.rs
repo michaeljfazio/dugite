@@ -10130,6 +10130,20 @@ impl Node {
         // carries only the cost models the genesis FILES supplied, never the
         // injected `defaultV2CostModel` — see `genesis_prev_protocol_params`.
         ledger.epochs.prev_protocol_params = genesis_prev_protocol_params.clone();
+        // A chain that boots in Conway or later has no pointer stake: Haskell
+        // builds the genesis instant stake at the Conway type
+        // (`ConwayInstantStake`, credential map only). The exclusion has to be
+        // in force BEFORE the genesis funds are seeded and
+        // `finalize_genesis_state` rebuilds the stake distribution, or a
+        // pointer-addressed fund lands in `ptr_stake` and stays there (nothing
+        // later routes a spend of it). `LedgerState::new` boots in Conway with
+        // the flag false, and no Babbage->Conway transition ever runs on such a
+        // chain (#1416). A chain that boots below PV 9 keeps counting it until
+        // its own transition. An existing database written before this fix
+        // keeps flag=false and has to be wiped.
+        if protocol_params.protocol_version_major >= 9 {
+            ledger.epochs.ptr_stake_excluded = true;
+        }
         let shelley_transition_epoch = epoch::shelley_transition_epoch_for_magic(network_magic);
         if let Some(genesis) = shelley_genesis {
             // Must run BEFORE seed_genesis_utxos so reserves init from the
@@ -11744,6 +11758,8 @@ impl Node {
 mod body_binding_tests;
 #[cfg(test)]
 mod era_tag_tests;
+#[cfg(test)]
+mod genesis_ptr_stake_tests;
 #[cfg(test)]
 mod rollback_window_tests;
 #[cfg(test)]

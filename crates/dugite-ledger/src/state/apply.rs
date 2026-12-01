@@ -634,8 +634,19 @@ impl LedgerState {
         // Haskell holds a `ConwayInstantStake`, which has no pointer map, so
         // pointer-addressed outputs must never be counted. The flag reaches
         // `LedgerSeq` through `BlockFieldsDelta::ptr_stake_excluded`.
-        if self.tip.point.denotes_origin() && block.era >= Era::Conway {
+        //
+        // This is the backstop: `init_fresh_ledger` sets the flag before the
+        // genesis funds are seeded. It is edge-triggered and clears
+        // `ptr_stake`, as `on_era_transition` and `apply_delta_to_state` do,
+        // so a state that reaches here with the flag false and pointer stake
+        // already counted cannot keep it. Same Origin spelling as the era-check
+        // exemption in `check_block_era_inner`.
+        if self.tip.point == Point::Origin
+            && block.era >= Era::Conway
+            && !self.epochs.ptr_stake_excluded
+        {
             self.epochs.ptr_stake_excluded = true;
+            self.epochs.ptr_stake.clear();
         }
 
         // ── Step 2: HFC era boundary transformation ─────────────────────

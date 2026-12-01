@@ -19495,3 +19495,90 @@ fn genesis_at_conway_reconstruction_keeps_ptr_stake_exclusion() {
         );
     }
 }
+
+/// A first block that pays a pointer-addressed output, in era `era`.
+fn first_block_with_pointer_output(era: Era) -> Block {
+    use dugite_primitives::address::PointerAddress;
+    use dugite_primitives::credentials::{Credential, Pointer};
+    let mut tx = make_certs_block(1, 1, Hash32::ZERO, vec![])
+        .transactions
+        .remove(0);
+    tx.hash = Hash32::from_bytes([0xB2; 32]);
+    tx.body.outputs = vec![TransactionOutput {
+        address: Address::Pointer(PointerAddress {
+            network: NetworkId::Mainnet,
+            payment: Credential::VerificationKey(Hash28::from_bytes([0xB2; 28])),
+            pointer: Pointer {
+                slot: 9,
+                tx_index: 0,
+                cert_index: 0,
+            },
+        }),
+        value: Value::lovelace(6_000_000),
+        datum: OutputDatum::None,
+        script_ref: None,
+        is_legacy: false,
+        raw_cbor: None,
+    }];
+    let mut blk = make_test_block(10, 1, Hash32::ZERO, vec![tx]);
+    blk.era = era;
+    blk
+}
+
+/// A genesis fund at a pointer address that landed in `ptr_stake` while the
+/// flag was still false (genesis seeding runs before any block). The
+/// first-block backstop must clear it, as `on_era_transition` does, and a
+/// reconstruction must agree with the forward state.
+#[test]
+fn genesis_at_conway_first_block_clears_a_seeded_pointer_fund() {
+    use dugite_primitives::credentials::Pointer;
+    let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
+    let seeded = Pointer {
+        slot: 7,
+        tx_index: 0,
+        cert_index: 0,
+    };
+    state.epochs.ptr_stake.insert(seeded, 5_000_000);
+    let mut seq = crate::ledger_seq::LedgerSeq::with_defaults(state.clone_without_utxos(), 100);
+
+    let blk = first_block_with_pointer_output(Era::Conway);
+    let d = state
+        .apply_block_with_delta(&blk, BlockValidationMode::ApplyOnly)
+        .expect("first Conway block applies");
+    seq.push(d);
+
+    assert!(state.epochs.ptr_stake_excluded);
+    assert!(
+        state.epochs.ptr_stake.is_empty(),
+        "forward: {:?}",
+        state.epochs.ptr_stake
+    );
+    let r = seq.state_at_index(0);
+    assert!(r.epochs.ptr_stake_excluded);
+    assert_eq!(r.epochs.ptr_stake, state.epochs.ptr_stake);
+}
+
+/// Negative control: a chain that starts in Babbage counts pointer stake, and
+/// the flag stays false.
+#[test]
+fn genesis_at_babbage_keeps_counting_pointer_stake() {
+    let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
+    let blk = first_block_with_pointer_output(Era::Babbage);
+    state
+        .apply_block(&blk, BlockValidationMode::ApplyOnly)
+        .expect("first Babbage block applies");
+    assert!(!state.epochs.ptr_stake_excluded);
+    assert_eq!(state.epochs.ptr_stake.values().sum::<u64>(), 6_000_000);
+}
+
+/// A chain that starts in Dijkstra excludes pointer stake too.
+#[test]
+fn genesis_at_dijkstra_excludes_pointer_stake() {
+    let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
+    let blk = first_block_with_pointer_output(Era::Dijkstra);
+    state
+        .apply_block(&blk, BlockValidationMode::ApplyOnly)
+        .expect("first Dijkstra block applies");
+    assert!(state.epochs.ptr_stake_excluded);
+    assert!(state.epochs.ptr_stake.is_empty());
+}
