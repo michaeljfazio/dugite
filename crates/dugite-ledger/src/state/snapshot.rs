@@ -595,7 +595,16 @@ impl LedgerState {
     //     version byte is the only thing that can reject them. The LSM UTxO
     //     store's value layout changed with it; see `UTXO_STORE_SCHEMA_VERSION`
     //     in `utxo_store.rs`.
-    pub(crate) const SNAPSHOT_VERSION: u8 = 40;
+    //
+    // 41: #1198 — no layout change. `GovernanceState.num_dormant_epochs` is
+    //     now counted as Haskell's `updateNumDormantEpochs` does (no proposal
+    //     with `expires_epoch >= new_epoch`, not "no proposals"), so a v40
+    //     snapshot written after a boundary where every remaining proposal was
+    //     in its last epoch carries an UNDERCOUNTED counter, and every DRep
+    //     expiry bumped by it (`drepExpiry` += dormant epochs when the next
+    //     proposal arrives) is too small. Neither is recomputable from the
+    //     snapshot, so the version byte is what rejects those databases.
+    pub(crate) const SNAPSHOT_VERSION: u8 = 41;
 
     /// The current on-disk snapshot layout version.
     ///

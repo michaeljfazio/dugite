@@ -19228,7 +19228,10 @@ fn a_rollback_mid_pulse_then_replay_reaches_the_same_boundary() {
 
 /// A Conway ledger at epoch 1 holding one proposal that expires after
 /// `expires_after`, advanced across the 1 -> 2 boundary by a real block.
-fn dormant_after_boundary_with_proposal_expiring(expires_after: u64) -> (u64, usize) {
+fn dormant_after_boundary_with_proposal_expiring(
+    expires_after: u64,
+    via_block: bool,
+) -> (u64, usize) {
     let mut params = ProtocolParameters::mainnet_defaults();
     params.protocol_version_major = 9;
     let mut state = LedgerState::new(params);
@@ -19268,11 +19271,16 @@ fn dormant_after_boundary_with_proposal_expiring(expires_after: u64) -> (u64, us
             },
         );
     }
-    // First block of epoch 2 (slot 200).
-    let b = make_test_block(200, 1, Hash32::ZERO, vec![]);
-    state
-        .apply_block(&b, BlockValidationMode::ApplyOnly)
-        .expect("boundary block applies");
+    if via_block {
+        // First block of epoch 2 (slot 200): the production boundary path.
+        let b = make_test_block(200, 1, Hash32::ZERO, vec![]);
+        state
+            .apply_block(&b, BlockValidationMode::ApplyOnly)
+            .expect("boundary block applies");
+    } else {
+        // The monolithic `process_epoch_transition` path unit tests drive.
+        state.process_epoch_transition(EpochNo(2));
+    }
     assert_eq!(state.epoch, EpochNo(2));
     (
         state.gov.governance.num_dormant_epochs,
@@ -19285,19 +19293,26 @@ fn dormant_after_boundary_with_proposal_expiring(expires_after: u64) -> (u64, us
 /// epoch is dormant.
 #[test]
 fn a_proposal_in_its_last_epoch_does_not_stop_the_epoch_being_dormant() {
-    let (dormant, proposals) = dormant_after_boundary_with_proposal_expiring(1);
-    assert_eq!(
-        proposals, 1,
-        "the proposal is only removed a boundary later"
-    );
-    assert_eq!(dormant, 1, "no proposal is active for epoch 2");
+    for via_block in [true, false] {
+        let (dormant, proposals) = dormant_after_boundary_with_proposal_expiring(1, via_block);
+        assert_eq!(
+            proposals, 1,
+            "the proposal is only removed a boundary later"
+        );
+        assert_eq!(
+            dormant, 1,
+            "no proposal is active for epoch 2 (via_block={via_block})"
+        );
+    }
 }
 
 /// Control: a proposal still active in the new epoch (`gasExpiresAfter >= 2`)
 /// keeps the counter where it was.
 #[test]
 fn an_active_proposal_stops_the_epoch_being_dormant() {
-    let (dormant, proposals) = dormant_after_boundary_with_proposal_expiring(2);
-    assert_eq!(proposals, 1);
-    assert_eq!(dormant, 0);
+    for via_block in [true, false] {
+        let (dormant, proposals) = dormant_after_boundary_with_proposal_expiring(2, via_block);
+        assert_eq!(proposals, 1);
+        assert_eq!(dormant, 0, "via_block={via_block}");
+    }
 }
