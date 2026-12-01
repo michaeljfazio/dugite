@@ -7,6 +7,11 @@
 //! SnapShots = array(4) [mark, set, go, fee: uint]
 //! ```
 //!
+//! At cardano-node 11.2.x (cardano-ledger-core 1.22.0.0) the three snapshots are
+//! wrapped: `mark = array(3)[SnapShot, msEpochNo, msLeiosCommitteeSize]`,
+//! `set = array(2)[SnapShot, LeiosCommittee]`, `go = array(1)[SnapShot]`. Both the
+//! bare (11.0.1 and earlier) and the wrapped slots are read; see [`decode_snapshots`].
+//!
 //! Each individual `SnapShot` is encoded in one of two formats depending on the
 //! version of the Haskell node that produced the snapshot file:
 //!
@@ -66,7 +71,49 @@ const MAX_POOL_OWNERS: usize = 1024;
 /// Real pools typically advertise 1-6 relays; 1024 is generous.
 const MAX_POOL_RELAYS: usize = 1024;
 
+/// Which of the three snapshot slots of `SnapShots` is being read.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Slot {
+    Mark,
+    Set,
+    Go,
+}
+
+impl Slot {
+    fn name(self) -> &'static str {
+        match self {
+            Slot::Mark => "MarkSnapShot",
+            Slot::Set => "SetSnapShot",
+            Slot::Go => "GoSnapShot",
+        }
+    }
+
+    /// The array length of the cardano-node 11.2.x wrapper of this slot.
+    fn wrapper_len(self) -> usize {
+        match self {
+            Slot::Mark => 3,
+            Slot::Set => 2,
+            Slot::Go => 1,
+        }
+    }
+}
+
 /// Decode a complete `SnapShots = array(4) [mark, set, go, fee]`.
+///
+/// Two layouts, told apart per slot by the major type of the slot array's
+/// first element:
+///
+/// * cardano-node 11.0.1 (and earlier): each slot is a bare `SnapShot`, whose
+///   first element is a MAP.
+/// * cardano-node 11.2.x (cardano-ledger-core 1.22.0.0, rev 95b369053fd3
+///   `State/SnapShots.hs` L397-407, L439-447, L479-483, L543-550): each slot is
+///   a wrapper whose first element is the `SnapShot`, an ARRAY:
+///   `MarkSnapShot = array(3)[SnapShot, msEpochNo, msLeiosCommitteeSize::Word16]`,
+///   `SetSnapShot  = array(2)[SnapShot, LeiosCommittee]`,
+///   `GoSnapShot   = array(1)[SnapShot]`.
+///   The mark epoch, the committee size and the committee are not carried by
+///   dugite (the committee is empty and the size 0 before Dijkstra) and are
+///   skipped after being checked for their shape.
 ///
 /// Returns `(snapshots, bytes_consumed)`.
 pub fn decode_snapshots(data: &[u8]) -> Result<(HaskellSnapShots, usize), SerializationError> {
@@ -82,15 +129,15 @@ pub fn decode_snapshots(data: &[u8]) -> Result<(HaskellSnapShots, usize), Serial
     }
 
     // [0] mark
-    let (mark, n) = decode_snapshot(&data[off..])?;
+    let (mark, n) = decode_snapshot_slot(&data[off..], Slot::Mark)?;
     off += n;
 
     // [1] set
-    let (set, n) = decode_snapshot(&data[off..])?;
+    let (set, n) = decode_snapshot_slot(&data[off..], Slot::Set)?;
     off += n;
 
     // [2] go
-    let (go, n) = decode_snapshot(&data[off..])?;
+    let (go, n) = decode_snapshot_slot(&data[off..], Slot::Go)?;
     off += n;
 
     // [3] fee: uint (accumulated fees not yet included in rewards)
@@ -98,6 +145,54 @@ pub fn decode_snapshots(data: &[u8]) -> Result<(HaskellSnapShots, usize), Serial
     off += n;
 
     Ok((HaskellSnapShots { mark, set, go, fee }, off))
+}
+
+/// Decode one slot of `SnapShots`: a bare `SnapShot` (11.0.1) or the 11.2.x
+/// wrapper around one. See [`decode_snapshots`].
+fn decode_snapshot_slot(
+    data: &[u8],
+    slot: Slot,
+) -> Result<(HaskellSnapShot, usize), SerializationError> {
+    // Peek: header, then the major type of the first element.
+    let (arr_len, hdr) = decode_array_len(data)?;
+    let first_major = data.get(hdr).map(|b| b >> 5).ok_or_else(|| {
+        SerializationError::CborDecode(format!("{}: unexpected EOF", slot.name()))
+    })?;
+    if first_major == 5 {
+        // 11.0.1: the slot IS the SnapShot.
+        return decode_snapshot(data);
+    }
+    // 11.2.x: the slot is a wrapper, and its first element is the SnapShot.
+    if arr_len != slot.wrapper_len() {
+        return Err(SerializationError::CborDecode(format!(
+            "{}: expected array({}), got array({arr_len})",
+            slot.name(),
+            slot.wrapper_len()
+        )));
+    }
+    let mut off = hdr;
+    let (snap, n) = decode_snapshot(&data[off..])?;
+    off += n;
+    match slot {
+        Slot::Mark => {
+            // msEpochNo, msLeiosCommitteeSize (Word16)
+            let (_epoch, n) = decode_uint(&data[off..])?;
+            off += n;
+            let (size, n) = decode_uint(&data[off..])?;
+            off += n;
+            if size > u64::from(u16::MAX) {
+                return Err(SerializationError::CborDecode(format!(
+                    "MarkSnapShot: msLeiosCommitteeSize {size} does not fit a Word16"
+                )));
+            }
+        }
+        Slot::Set => {
+            // ssLeiosCommittee: not carried (empty before Dijkstra).
+            off += skip_cbor_value(&data[off..])?;
+        }
+        Slot::Go => {}
+    }
+    Ok((snap, off))
 }
 
 /// Decode a single `SnapShot`, dispatching on old (array(3)) vs new (array(2)) format.

@@ -113,6 +113,9 @@ pub enum QueryResult {
     /// how the gap was found. Do not add fields to this list without
     /// diffing against a live node.
     DebugEpochState {
+        /// The ledger's current epoch: `msEpochNo` of the mark snapshot (the epoch
+        /// at the beginning of which the mark was taken).
+        epoch: u64,
         treasury: u64,
         reserves: u64,
         /// Mark snapshot (most recent epoch boundary)

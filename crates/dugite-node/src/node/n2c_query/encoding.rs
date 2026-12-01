@@ -298,6 +298,7 @@ pub(crate) fn encode_query_result_value(
             enc.bytes(&inner_buf).ok();
         }
         QueryResult::DebugEpochState {
+            epoch,
             treasury,
             reserves,
             snap_mark,
@@ -312,8 +313,8 @@ pub(crate) fn encode_query_result_value(
             non_myopic,
         } => {
             encode_debug_epoch_state(
-                enc, *treasury, *reserves, snap_mark, snap_set, snap_go, *snap_fee, gov, retiring,
-                dreps, committee, gen_delegs, non_myopic,
+                enc, *epoch, *treasury, *reserves, snap_mark, snap_set, snap_go, *snap_fee, gov,
+                retiring, dreps, committee, gen_delegs, non_myopic,
             );
         }
         QueryResult::DebugNewEpochState {
@@ -2291,14 +2292,18 @@ fn encode_relay_cbor(enc: &mut minicbor::Encoder<&mut Vec<u8>>, relay: &RelaySna
 /// ```
 ///
 /// **cardano-node 11.2.x form.** `[5] blsKey` is `spssBlsKey`, added in
-/// cardano-ledger-core 1.22.0.0; cardano-node 11.2.x (cardano-api 11.11 / 11.12
-/// require `cardano-ledger-core >= 1.22` / `>= 1.23`) writes `encodeListLen 11`
+/// cardano-ledger-core 1.22.0.0: cardano-node 11.2.x writes `encodeListLen 11`
 /// (`State/SnapShots.hs` L280-294 at rev 95b369053fd3) with NO protocol-version
-/// or era gate. dugite tracks no BLS keys (a key can only be registered from
-/// Dijkstra), so every pool answers `SNothing`, which `encodeStrictMaybe` writes
-/// as `array(0)` = `0x80`. The 10-field layout described below is the cardano-node
-/// 11.0.1 capture; a 11.0.1 client decoding `array(11)` here fails its
-/// `decodeRecordNamedT "StakePoolSnapShot" (const 10)` size check.
+/// or era gate. This was verified against a REAL cardano-node 11.2.2, not only
+/// the source: its snapshot pools are `array(11)` with `array(0)` at `[5]`
+/// (`dugite-serialization/tests/fixtures/cardano_node_11_2_2_devnet_epoch4_new_epoch_state.cbor`,
+/// pinned byte for byte by `snapshots_bytes_match_a_real_cardano_node_11_2_2_capture`).
+/// dugite tracks no BLS keys (a key can only be registered from Dijkstra), so
+/// every pool answers `SNothing`, which `encodeStrictMaybe` writes as `array(0)` =
+/// `0x80`. The 10-field layout described below is the cardano-node 11.0.1 capture;
+/// a 11.0.1 client decoding `array(11)` here fails its
+/// `decodeRecordNamedT "StakePoolSnapShot" (const 10)` size check. The snapshots
+/// themselves are wrapped by [`encode_snapshots`].
 ///
 /// **HOW THIS SHAPE WAS ESTABLISHED, because it cannot be read off cardano-ledger.**
 /// dugite previously emitted `array(3)[stake_map, delegation_map, pool_params_map]` with
@@ -2307,9 +2312,10 @@ fn encode_relay_cbor(enc: &mut minicbor::Encoder<&mut Vec<u8>>, relay: &RelaySna
 /// snapshot desynchronises everything after it, and cardano-cli then exits 0 while
 /// printing a raw-CBOR diagnostic dump instead of JSON.
 ///
-/// cardano-ledger master is NOT the oracle: cardano-node 11.0.1 pins CHaP at 2026-05-02,
-/// and master's `StakePoolState` has ELEVEN fields (it gained `spsBlsKey`) in a different
-/// order, so aligning to it would have produced a second wrong answer. Instead the
+/// For the 11.0.1 shape, cardano-ledger master was NOT the oracle: cardano-node 11.0.1
+/// pins CHaP at 2026-05-02 and master's records had moved on, so aligning to it would
+/// have produced a second wrong answer. (The 11.2.x shape above is the one that moved
+/// to master's, and it was confirmed against a real 11.2.2 node.) The 11.0.1
 /// running node's own N2C socket was proxied to capture its reply bytes, and each CBOR
 /// position was matched against the field NAMES that cardano-cli renders from the SAME
 /// reply — values pinning the mapping unambiguously:
@@ -2367,6 +2373,49 @@ pub(crate) fn encode_non_myopic(
 
     // [1] rewardPotNM
     enc.u64(nm.reward_pot).ok();
+}
+
+/// Encode `SnapShots` as cardano-node 11.2.x writes it: `array(4)[Mark, Set, Go, fee]`
+/// with each snapshot WRAPPED (cardano-ledger-core 1.22.0.0, rev 95b369053fd3
+/// `State/SnapShots.hs` L397-407, L439-447, L479-483, L543-550):
+///
+/// ```text
+/// MarkSnapShot = array(3) [SnapShot, msEpochNo, msLeiosCommitteeSize :: Word16]
+/// SetSnapShot  = array(2) [SnapShot, LeiosCommittee]
+/// GoSnapShot   = array(1) [SnapShot]
+/// ```
+///
+/// `msEpochNo` is the epoch at the beginning of which the mark was taken, which is the
+/// current epoch. Before Dijkstra the committee size is 0 and the `LeiosCommittee` is
+/// empty, which a real 11.2.2 node writes as `array(0)` (`0x80`): the bytes were
+/// captured from a cardano-node 11.2.2 at epoch 4 (`tests/fixtures`
+/// `cardano_node_11_2_2_devnet_epoch4_new_epoch_state.cbor`, `[3][2]` = `83 .. 04 00`,
+/// `82 .. 80`, `81 ..`). The mark pool distribution is not serialised upstream.
+///
+/// A cardano-node 11.0.1 client (bare snapshots, 10-field pools) cannot decode this; the
+/// owner's rule is to match 11.2.x.
+pub(crate) fn encode_snapshots(
+    enc: &mut minicbor::Encoder<&mut Vec<u8>>,
+    epoch: u64,
+    mark: &SnapshotStakeData,
+    set: &SnapshotStakeData,
+    go: &SnapshotStakeData,
+    fee: u64,
+) {
+    enc.array(4).ok();
+    // MarkSnapShot
+    enc.array(3).ok();
+    encode_snap_shot(enc, mark);
+    enc.u64(epoch).ok();
+    enc.u64(0).ok(); // msLeiosCommitteeSize: zero before Dijkstra
+                     // SetSnapShot
+    enc.array(2).ok();
+    encode_snap_shot(enc, set);
+    enc.array(0).ok(); // ssLeiosCommittee: empty before Dijkstra
+                       // GoSnapShot
+    enc.array(1).ok();
+    encode_snap_shot(enc, go);
+    enc.u64(fee).ok();
 }
 
 pub(crate) fn encode_snap_shot(
@@ -2431,7 +2480,7 @@ fn encode_rational(enc: &mut minicbor::Encoder<&mut Vec<u8>>, num: u64, den: u64
 /// array(4) [
 ///   ChainAccountState,   -- array(2) [treasury, reserves]
 ///   LedgerState,         -- simplified placeholder (CBOR-skippable)
-///   SnapShots,           -- array(4) [mark, set, go, fee]
+///   SnapShots,           -- array(4) [Mark array(3), Set array(2), Go array(1), fee] (see `encode_snapshots`)
 ///   NonMyopic,           -- array(2) [likelihoods_map, reward_pot_coin]
 /// ]
 /// ```
@@ -2496,7 +2545,7 @@ fn encode_ledger_state(
     // PState = array(4)[psVRFKeyHashes, psStakePools, psFutureStakePoolParams, psRetiring]
     enc.array(4).ok();
     enc.map(0).ok(); // psVRFKeyHashes — VRF-hash dedup registry, not tracked
-    enc.map(0).ok(); // psStakePools — StakePoolState (array(10), incl. per-pool deposit + delegator set) not tracked at this granularity
+    enc.map(0).ok(); // psStakePools — StakePoolState (array(10) at 11.0.1, array(11) at 11.2.x with spsBlsKey; incl. per-pool deposit + delegator set) not tracked at this granularity
     enc.map(0).ok(); // psFutureStakePoolParams — pending pool re-registrations, not tracked
     enc.map(retiring.len() as u64).ok(); // psRetiring — REAL data, same source GetPoolState (tag 19) uses
     for (pool_id, epoch) in retiring {
@@ -2589,6 +2638,7 @@ fn encode_vstate_committee_state(
 #[allow(clippy::too_many_arguments)]
 fn encode_debug_epoch_state(
     enc: &mut minicbor::Encoder<&mut Vec<u8>>,
+    epoch: u64,
     treasury: u64,
     reserves: u64,
     snap_mark: &SnapshotStakeData,
@@ -2613,12 +2663,8 @@ fn encode_debug_epoch_state(
     // [1] LedgerState — see `encode_ledger_state` (#1027).
     encode_ledger_state(enc, gov, retiring, dreps, committee, gen_delegs);
 
-    // [2] SnapShots = array(4) [mark, set, go, fee]
-    enc.array(4).ok();
-    encode_snap_shot(enc, snap_mark);
-    encode_snap_shot(enc, snap_set);
-    encode_snap_shot(enc, snap_go);
-    enc.u64(snap_fee).ok();
+    // [2] SnapShots
+    encode_snapshots(enc, epoch, snap_mark, snap_set, snap_go, snap_fee);
 
     // [3] NonMyopic — real per-pool likelihoods and reward pot (#1067).
     encode_non_myopic(enc, non_myopic);
@@ -2868,12 +2914,8 @@ fn encode_debug_new_epoch_state(
     // [3][1] LedgerState — see `encode_ledger_state` (#1027).
     encode_ledger_state(enc, gov, retiring, dreps, committee, gen_delegs);
 
-    // [3][2] SnapShots = array(4) [mark, set, go, fee]
-    enc.array(4).ok();
-    encode_snap_shot(enc, snap_mark);
-    encode_snap_shot(enc, snap_set);
-    encode_snap_shot(enc, snap_go);
-    enc.u64(snap_fee).ok();
+    // [3][2] SnapShots
+    encode_snapshots(enc, epoch, snap_mark, snap_set, snap_go, snap_fee);
 
     // [3][3] NonMyopic — real per-pool likelihoods and reward pot (#1067).
     // cncli does not inspect this field, but `cardano-cli query ledger-state`
@@ -4628,100 +4670,208 @@ mod tests {
         );
     }
 
-    /// BYTE FIXTURE captured from cardano-node 11.0.1's OWN N2C socket.
-    ///
-    /// `SnapShot` is not a type I could read off cardano-ledger: cardano-node 11.0.1 pins
-    /// CHaP at index-state 2026-05-02, and `master`'s nearest equivalent record has an
-    /// extra field in a different order, so aligning to master would replace one wrong
-    /// answer with another. The shape below was established empirically — proxy the
-    /// running node's socket, reassemble mini-protocol 7, take the `MsgResult
-    /// [4, [tag24(bstr)]]` payload, and read `NewEpochState[3][2][0]` — and each CBOR
-    /// position was then named by matching it to the field names cardano-cli renders from
-    /// the SAME reply (`stateBefore.esSnapshots.pstakeMark`):
-    ///
-    /// ```text
-    ///   activeStake         key  array(2)[cred_tag, hash28]
-    ///                       val  array(2)[swdStake, swdDelegation]
-    ///   stakePoolsSnapShot  key  pool_id28
-    ///                       val  array(10)[ stake, stakeRatio, selfDelegatedOwners,
-    ///                                       selfDelegatedOwnersStake, vrf, pledge, cost,
-    ///                                       margin, numDelegators, accountId ]
-    /// ```
-    ///
-    /// The captured bytes are cardano-node 11.0.1's `array(10)` reply. cardano-node
-    /// 11.2.x writes `array(11)` (`spssBlsKey`, see [`encode_snap_shot`]); that one
-    /// field is the only difference, and it is taken from the Haskell encoder at rev
-    /// 95b369053fd3, not from a 11.2.x capture (none is available). The 11.0.1
-    /// bytes themselves stay a decoder fixture in `dugite-serialization`.
-    ///
-    /// THIS TEST EXISTS TO FAIL LOUDLY ON A NODE BUMP. The field names beyond what
-    /// cardano-cli renders are inferred labels for a pinned-revision record, not a
-    /// documented upstream type — so if a future cardano-node changes this shape, the
-    /// right response is to RE-CAPTURE from the new node and update these bytes
-    /// deliberately, never to adjust the encoder until the test passes again. Silent
-    /// re-fitting is how a wire encoder ends up matching nothing.
-    ///
-    /// Values are cardano-node's own, so the assertion is byte equality against the
-    /// reference implementation rather than against dugite's own output shape — the
-    /// distinction #951 turned on (encoder and decoder agreeing on a WRONG order still
-    /// round-trips; only an upstream-derived fixture catches it).
-    #[test]
-    fn snap_shot_bytes_match_the_11_2_x_encoder_over_the_11_0_1_capture() {
+    /// A real cardano-node 11.2.2 `NewEpochState` (see
+    /// `dugite-serialization/tests/fixtures/README-cardano-node-11.2.2.md`).
+    const CARDANO_NODE_11_2_2_NEW_EPOCH_STATE: &[u8] = include_bytes!(
+        "../../../../dugite-serialization/tests/fixtures/cardano_node_11_2_2_devnet_epoch4_new_epoch_state.cbor"
+    );
+
+    /// The `SnapShots` element of a `NewEpochState` (`[3][2]`) or an `EpochState`
+    /// (`[2]`), as a byte slice. `bytes` starts at the `NewEpochState` /
+    /// `EpochState` array header.
+    fn snapshots_slice(bytes: &[u8], is_new_epoch_state: bool) -> &[u8] {
+        let mut d = Decoder::new(bytes);
+        if is_new_epoch_state {
+            assert_eq!(d.array().unwrap(), Some(7));
+            d.skip().unwrap(); // [0] epoch
+            d.skip().unwrap(); // [1] blocks made prev
+            d.skip().unwrap(); // [2] blocks made cur
+        }
+        assert_eq!(d.array().unwrap(), Some(4)); // EpochState
+        d.skip().unwrap(); // AccountState
+        d.skip().unwrap(); // LedgerState
+        let start = d.position();
+        d.skip().unwrap(); // SnapShots
+        &bytes[start..d.position()]
+    }
+
+    /// Read one `SnapShot` (`array(2)[activeStake, stakePoolsSnapShot]`) into the
+    /// encoder's own input type, from real bytes.
+    fn read_snap_shot(d: &mut Decoder<'_>) -> crate::node::n2c_query::types::SnapshotStakeData {
         use crate::node::n2c_query::types::{PoolSnapshotEntry, SnapshotStakeData};
-
-        let hx = |h: &str| hex::decode(h).expect("fixture hex");
-        let cred = hx("0521e95cf8dad704f7b55fbc929cd94bbebe1e175d775a3ad9eb77de");
-        let deleg = hx("d520c60eb7c1b62bbd8f2ad5ac1e36a1d3efb5ded9e42a8c22dfea3f");
-        let pool = hx("6745303dc0604949ae78d7ee48aff63a4af0d39420ba92f5b4e386a1");
-        let vrf = hx("7e07d1b302caefa4494d8b6bf82ae4b8bf87fc9abfbb514119fc604d5ff46ad3");
-        let account = hx("d7cab9a64de7c2338fa4b7c160ebb21a703b2773c6c056f27c4105bc");
-
-        let snap = SnapshotStakeData {
-            stake_entries: vec![(0u8, cred, 1_350_000_000_000_000u64, deleg)],
-            pool_entries: vec![PoolSnapshotEntry {
-                pool_id: pool,
-                stake: 16_200_000_000_000_000,
-                // 3/5 — already in lowest terms, as a Haskell `Rational` always is.
-                ratio_num: 3,
-                ratio_den: 5,
-                self_delegated_owners: vec![],
-                self_delegated_owners_stake: 0,
-                vrf_keyhash: vrf,
-                pledge: 0,
-                cost: 0,
-                margin_num: 0,
-                margin_den: 1,
-                num_delegators: 12,
-                account_is_script: false,
-                account_hash28: account,
-            }],
+        assert_eq!(d.array().unwrap(), Some(2));
+        let mut stake_entries = Vec::new();
+        for _ in 0..d.map().unwrap().unwrap() {
+            assert_eq!(d.array().unwrap(), Some(2));
+            let ty = d.u8().unwrap();
+            let cred = d.bytes().unwrap().to_vec();
+            assert_eq!(d.array().unwrap(), Some(2));
+            let lovelace = d.u64().unwrap();
+            let pool = d.bytes().unwrap().to_vec();
+            stake_entries.push((ty, cred, lovelace, pool));
+        }
+        let rational = |d: &mut Decoder<'_>| {
+            assert_eq!(d.tag().unwrap().as_u64(), 30);
+            assert_eq!(d.array().unwrap(), Some(2));
+            (d.u64().unwrap(), d.u64().unwrap())
         };
+        let mut pool_entries = Vec::new();
+        for _ in 0..d.map().unwrap().unwrap() {
+            let pool_id = d.bytes().unwrap().to_vec();
+            assert_eq!(
+                d.array().unwrap(),
+                Some(11),
+                "StakePoolSnapShot is 11 fields"
+            );
+            let stake = d.u64().unwrap();
+            let (ratio_num, ratio_den) = rational(d);
+            assert_eq!(d.tag().unwrap().as_u64(), 258);
+            let mut self_delegated_owners = Vec::new();
+            for _ in 0..d.array().unwrap().unwrap() {
+                self_delegated_owners.push(d.bytes().unwrap().to_vec());
+            }
+            let self_delegated_owners_stake = d.u64().unwrap();
+            let vrf_keyhash = d.bytes().unwrap().to_vec();
+            assert_eq!(d.array().unwrap(), Some(0), "spssBlsKey is SNothing");
+            let pledge = d.u64().unwrap();
+            let cost = d.u64().unwrap();
+            let (margin_num, margin_den) = rational(d);
+            let num_delegators = d.u64().unwrap();
+            assert_eq!(d.array().unwrap(), Some(2));
+            let account_is_script = d.u8().unwrap() == 1;
+            let account_hash28 = d.bytes().unwrap().to_vec();
+            pool_entries.push(PoolSnapshotEntry {
+                pool_id,
+                stake,
+                ratio_num,
+                ratio_den,
+                self_delegated_owners,
+                self_delegated_owners_stake,
+                vrf_keyhash,
+                pledge,
+                cost,
+                margin_num,
+                margin_den,
+                num_delegators,
+                account_is_script,
+                account_hash28,
+            });
+        }
+        SnapshotStakeData {
+            stake_entries,
+            pool_entries,
+        }
+    }
+
+    /// The mark, set and go `SnapshotStakeData` and the fee of a real 11.2.x
+    /// `SnapShots`, read through its wrappers.
+    fn read_snapshots(
+        snapshots: &[u8],
+    ) -> (
+        [crate::node::n2c_query::types::SnapshotStakeData; 3],
+        u64,
+        u64,
+    ) {
+        let mut d = Decoder::new(snapshots);
+        assert_eq!(d.array().unwrap(), Some(4));
+        assert_eq!(d.array().unwrap(), Some(3), "MarkSnapShot");
+        let mark = read_snap_shot(&mut d);
+        let mark_epoch = d.u64().unwrap();
+        assert_eq!(d.u64().unwrap(), 0, "msLeiosCommitteeSize");
+        assert_eq!(d.array().unwrap(), Some(2), "SetSnapShot");
+        let set = read_snap_shot(&mut d);
+        assert_eq!(d.array().unwrap(), Some(0), "an empty LeiosCommittee");
+        assert_eq!(d.array().unwrap(), Some(1), "GoSnapShot");
+        let go = read_snap_shot(&mut d);
+        let fee = d.u64().unwrap();
+        ([mark, set, go], fee, mark_epoch)
+    }
+
+    /// F1/F2: the `SnapShots` bytes dugite writes are the bytes a real cardano-node
+    /// 11.2.2 wrote. The snapshots are read out of the real capture (a one-pool,
+    /// 20-delegator devnet at epoch 4), written back through `encode_snapshots`,
+    /// and compared byte for byte, wrappers, mark epoch, committee, 11-field pools
+    /// and all. Then the same through the two real query encoders, so a regression in
+    /// either wiring site is caught too.
+    ///
+    /// THIS TEST EXISTS TO FAIL LOUDLY ON A NODE BUMP. If a future cardano-node
+    /// changes this shape, RE-CAPTURE from the new node and update the fixture
+    /// deliberately, never adjust the encoder until the test passes again.
+    #[test]
+    fn snapshots_bytes_match_a_real_cardano_node_11_2_2_capture() {
+        let real = snapshots_slice(CARDANO_NODE_11_2_2_NEW_EPOCH_STATE, true);
+        let ([mark, set, go], fee, epoch) = read_snapshots(real);
+        assert_eq!(epoch, 4, "the capture is at epoch 4");
+        assert_eq!(mark.pool_entries.len(), 1);
+        assert_eq!(mark.stake_entries.len(), 20);
 
         let mut buf = Vec::new();
-        let mut enc = minicbor::Encoder::new(&mut buf);
-        encode_snap_shot(&mut enc, &snap);
-
-        // Captured bytes, verbatim. `d81e` = tag(30) rational, `d90102` = tag(258) set.
-        let expected = concat!(
-            "82",
-            "a1",
-            "8200581c0521e95cf8dad704f7b55fbc929cd94bbebe1e175d775a3ad9eb77de",
-            "821b0004cbd15e726000581cd520c60eb7c1b62bbd8f2ad5ac1e36a1d3efb5ded9e42a8c22dfea3f",
-            "a1",
-            "581c6745303dc0604949ae78d7ee48aff63a4af0d39420ba92f5b4e386a1",
-            // `8b` = array(11): the 11.0.1 capture's `8a` plus the 11.2.x
-            // `spssBlsKey` field, `80` (`SNothing`), between vrf and pledge.
-            "8b1b00398dd06d5c8000d81e820305d901028000",
-            "58207e07d1b302caefa4494d8b6bf82ae4b8bf87fc9abfbb514119fc604d5ff46ad3",
-            "80",
-            "0000d81e8200010c8200581cd7cab9a64de7c2338fa4b7c160ebb21a703b2773c6c056f27c4105bc",
+        encode_snapshots(
+            &mut minicbor::Encoder::new(&mut buf),
+            epoch,
+            &mark,
+            &set,
+            &go,
+            fee,
         );
         assert_eq!(
             hex::encode(&buf),
-            expected,
-            "SnapShot bytes must equal cardano-node 11.0.1's own reply for the same values \
-             — if a node bump changed this, RE-CAPTURE and update the fixture deliberately \
-             rather than adjusting the encoder to match"
+            hex::encode(real),
+            "SnapShots bytes must equal cardano-node 11.2.2's own"
+        );
+
+        // Through the query encoders (DebugNewEpochState, DebugEpochState).
+        let gov = || Box::new(crate::node::n2c_query::types::GovStateSnapshot::default());
+        let new_epoch_state = QueryResult::DebugNewEpochState {
+            epoch,
+            blocks_made_prev: vec![],
+            blocks_made_cur: vec![],
+            treasury: 0,
+            reserves: 0,
+            snap_mark: Box::new(mark.clone()),
+            snap_set: Box::new(set.clone()),
+            snap_go: Box::new(go.clone()),
+            snap_fee: fee,
+            total_active_stake: 1,
+            pool_distr: vec![],
+            gov: gov(),
+            retiring: vec![],
+            dreps: vec![],
+            committee: Box::new(CommitteeSnapshot::default()),
+            gen_delegs: vec![],
+            non_myopic: Box::new(crate::node::n2c_query::types::NonMyopicSnapshot::default()),
+            possible_reward_update: Box::new(
+                crate::node::n2c_query::types::PossibleRewardUpdateSnapshot::default(),
+            ),
+        };
+        let encoded = encode_query_result(&new_epoch_state);
+        // MsgResult array(2), 4, HFC array(1), then the NewEpochState.
+        let nes = &encoded[3..];
+        assert_eq!(
+            hex::encode(snapshots_slice(nes, true)),
+            hex::encode(real),
+            "DebugNewEpochState writes the 11.2.x SnapShots"
+        );
+        let epoch_state = QueryResult::DebugEpochState {
+            epoch,
+            treasury: 0,
+            reserves: 0,
+            snap_mark: Box::new(mark),
+            snap_set: Box::new(set),
+            snap_go: Box::new(go),
+            snap_fee: fee,
+            gov: gov(),
+            retiring: vec![],
+            dreps: vec![],
+            committee: Box::new(CommitteeSnapshot::default()),
+            gen_delegs: vec![],
+            non_myopic: Box::new(crate::node::n2c_query::types::NonMyopicSnapshot::default()),
+        };
+        let encoded = encode_query_result(&epoch_state);
+        assert_eq!(
+            hex::encode(snapshots_slice(&encoded[3..], false)),
+            hex::encode(real),
+            "DebugEpochState writes the 11.2.x SnapShots"
         );
     }
 

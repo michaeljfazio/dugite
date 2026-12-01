@@ -1401,13 +1401,16 @@ fn snapshot_pool_with_delegators_but_no_stake_keeps_its_delegator_facts() {
 /// StrictMaybe BlsKeyState` sits between `spssVrf` and `spssPledge`
 /// (`State/SnapShots.hs` L280-294, cardano-ledger rev 95b369053fd3; the field came
 /// in with cardano-ledger-core 1.22.0.0, which cardano-api 11.11 and 11.12 require).
-/// The bytes are written by hand from that encoder, `SNothing` = `0x80`,
+/// The same release wrapped the three snapshots (`MarkSnapShot` array(3),
+/// `SetSnapShot` array(2), `GoSnapShot` array(1)), so the 11.2.x cases here are
+/// built WRAPPED, as a real 11.2.2 state is (see the real-capture test below); the
+/// 11.0.1 case is three bare snapshots with `array(10)` pools. `SNothing` = `0x80`,
 /// `SJust x` = `0x81 <x>` (`encodeStrictMaybe`). Every field after the key must be
-/// read from the right offset, and a 11.0.1 `array(10)` must still decode.
+/// read from the right offset.
 #[test]
 fn snapshot_pool_decodes_the_11_0_1_and_11_2_x_layouts() {
     let pool_id = [0x92u8; 28];
-    let build = |len: u8, bls: Option<Vec<u8>>| -> Vec<u8> {
+    let build = |len: u8, bls: Option<Vec<u8>>, wrapped: bool| -> Vec<u8> {
         let mut pool: Vec<u8> = vec![0x80 | len];
         pool.extend([0x1a, 0x00, 0x0f, 0x42, 0x40]); // [0] stake 1_000_000
         pool.extend([0xd8, 0x1e, 0x82, 0x01, 0x02]); // [1] stakeRatio 1/2
@@ -1428,8 +1431,19 @@ fn snapshot_pool_decodes_the_11_0_1_and_11_2_x_layouts() {
         snap.extend(pool_id);
         snap.extend(&pool);
         let mut data: Vec<u8> = vec![0x84];
-        for _ in 0..3 {
+        if wrapped {
+            data.push(0x83); // MarkSnapShot [snap, msEpochNo 4, msLeiosCommitteeSize 0]
             data.extend(&snap);
+            data.extend([0x04, 0x00]);
+            data.push(0x82); // SetSnapShot [snap, LeiosCommittee {}]
+            data.extend(&snap);
+            data.push(0x80);
+            data.push(0x81); // GoSnapShot [snap]
+            data.extend(&snap);
+        } else {
+            for _ in 0..3 {
+                data.extend(&snap);
+            }
         }
         data.push(0x00);
         data
@@ -1441,9 +1455,15 @@ fn snapshot_pool_decodes_the_11_0_1_and_11_2_x_layouts() {
     some_key.push(0x0a);
 
     for (name, data) in [
-        ("11.0.1 array(10)", build(10, None)),
-        ("11.2.x array(11), SNothing", build(11, Some(vec![0x80]))),
-        ("11.2.x array(11), SJust", build(11, Some(some_key))),
+        ("11.0.1 bare, array(10)", build(10, None, false)),
+        (
+            "11.2.x wrapped, array(11), SNothing",
+            build(11, Some(vec![0x80]), true),
+        ),
+        (
+            "11.2.x wrapped, array(11), SJust",
+            build(11, Some(some_key), true),
+        ),
     ] {
         let (snaps, consumed) = decode_snapshots(&data).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(consumed, data.len(), "{name}");
@@ -1460,11 +1480,58 @@ fn snapshot_pool_decodes_the_11_0_1_and_11_2_x_layouts() {
         }
     }
 
-    // array(12) is neither layout.
-    let mut bad = build(11, Some(vec![0x80]));
-    // The pool header byte follows `84 82 a0 a1 58 1c <28 bytes>`.
-    let header = 1 + 1 + 1 + 1 + 2 + 28;
+    // A pool array(12) is neither layout.
+    let mut bad = build(11, Some(vec![0x80]), true);
+    // `84 83 82 a0 a1 58 1c <28 bytes>` precede the first pool header.
+    let header = 1 + 1 + 1 + 1 + 1 + 2 + 28;
     assert_eq!(bad[header], 0x8b);
     bad[header] = 0x8c;
     assert!(decode_snapshots(&bad).is_err());
+
+    // The wrapper lengths are fixed: Mark 3, Set 2, Go 1.
+    let mut bad = build(11, Some(vec![0x80]), true);
+    assert_eq!(bad[1], 0x83);
+    bad[1] = 0x82; // a Mark wrapper of length 2
+    assert!(decode_snapshots(&bad).is_err(), "Mark must be array(3)");
+
+    // msLeiosCommitteeSize is a Word16.
+    let mut data = build(11, Some(vec![0x80]), true);
+    let at = data.windows(2).position(|w| w == [0x04, 0x00]).unwrap();
+    data.splice(at + 1..at + 2, [0x1a, 0x00, 0x01, 0x00, 0x00]);
+    assert!(decode_snapshots(&data).is_err(), "65536 is not a Word16");
+}
+
+/// A real cardano-node 11.2.2 `NewEpochState`, captured from its own N2C socket
+/// (`cardano-cli query ledger-state`, `tag(24)` payload of the reply, through a
+/// byte-teeing relay) on a one-pool devnet at epoch 4: 20 stake delegators, all on
+/// the one pool, so the mark, set and go snapshots each hold that pool. Nothing in
+/// it was written by hand. See `tests/fixtures/README-cardano-node-11.2.2.md`.
+const CARDANO_NODE_11_2_2_NEW_EPOCH_STATE: &[u8] =
+    include_bytes!("../../tests/fixtures/cardano_node_11_2_2_devnet_epoch4_new_epoch_state.cbor");
+
+/// At the 11.2.x pin `SnapShots` is `array(4)[Mark, Set, Go, fee]` with the three
+/// snapshots WRAPPED: `MarkSnapShot = array(3)[SnapShot, msEpochNo,
+/// msLeiosCommitteeSize]`, `SetSnapShot = array(2)[SnapShot, LeiosCommittee]`,
+/// `GoSnapShot = array(1)[SnapShot]` (cardano-ledger 95b369053fd3
+/// `State/SnapShots.hs` L397-407, L439-447, L479-483, L543-550). The importer used
+/// to read three bare `SnapShot`s and refused a real 11.2.x state.
+#[test]
+fn a_real_cardano_node_11_2_2_new_epoch_state_decodes_with_its_wrapped_snapshots() {
+    let (nes, _utxo) = super::decode_bare_new_epoch_state(CARDANO_NODE_11_2_2_NEW_EPOCH_STATE)
+        .unwrap_or_else(|e| panic!("a real 11.2.2 state must import: {e}"));
+    for (name, s) in [
+        ("mark", &nes.snapshots.mark),
+        ("set", &nes.snapshots.set),
+        ("go", &nes.snapshots.go),
+    ] {
+        assert_eq!(s.stake.len(), 20, "{name}: 20 delegators with stake");
+        assert_eq!(s.delegations.len(), 20, "{name}");
+        assert_eq!(s.pool_params.len(), 1, "{name}: one pool");
+        let p = s.pool_params.values().next().unwrap();
+        assert_eq!(p.num_delegators, Some(20), "{name}");
+        assert_eq!((p.pledge, p.cost), (0, 0), "{name}");
+        assert_eq!((p.margin_num, p.margin_den), (0, 1), "{name}");
+        assert_eq!(p.reward_account.len(), 29, "{name}");
+    }
+    assert_eq!(nes.snapshots.fee, 0);
 }
