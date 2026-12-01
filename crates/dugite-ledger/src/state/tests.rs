@@ -19214,3 +19214,95 @@ fn a_rollback_mid_pulse_then_replay_reaches_the_same_boundary() {
     );
     assert_eq!(replayed, live);
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Non-myopic likelihoods use a SIGNED circulation
+//
+// Haskell's `Coin` is an `Integer`: `totalStake = circulation es maxSupply =
+// maxSupply <-> casReserves` is negative when reserves exceed the supply, and
+// `sigma = poolTotalStake %? totalStake` and the leader probability follow it
+// (cardano-ledger 95b369053f, `Shelley/Rewards.hs:393`, `PulsingReward.hs:144`,
+// `PoolRank.hs` `likelihood`). dugite read it as a saturating `u64`, i.e. 0.
+//
+// The numbers below are the pinned ImpSpec corpus vector `NEWEPOCH/test_5102`
+// (`conformance-corpus-v20261128-084556`, verified against
+// `corpus-manifest.json`): reserves `45000000001056429` against ImpTest's
+// `sgMaxLovelaceSupply = 45e15` (`ImpTest.hs:894`), a pool with 1_000_000
+// lovelace in the go snapshot and no blocks, `activeSlotsCoeff = 1/5`,
+// `epochLength = 4320`, `d = 0`, an empty likelihood history. Haskell's dump has
+// `likelihood/8ad982d3...` starting `[0, 10.136351, 20.248972]`.
+// ─────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn likelihood_uses_a_negative_circulation_when_reserves_exceed_the_supply() {
+    use crate::state::non_myopic::Likelihood;
+    let pool_id = Hash28::from_hex("8ad982d33e4b4bb08b4c4ee785dae57247d62b21aa7f5af9a397612a")
+        .expect("pool id");
+
+    let mut params = ProtocolParameters::mainnet_defaults();
+    params.protocol_version_major = 9;
+    params.active_slots_coeff = 0.2;
+    let mut state = LedgerState::new(params);
+    state.epochs.prev_protocol_params.active_slots_coeff = 0.2;
+    state.epoch_length = 4320;
+    state.shelley_transition_epoch = 0;
+    state.byron_epoch_length = 0;
+    state.max_lovelace_supply = 45_000_000_000_000_000;
+    state.epochs.reserves = Lovelace(45_000_000_001_056_429);
+    state.epochs.prev_d = Rational {
+        numerator: 0,
+        denominator: 1,
+    };
+    state.randomness_stabilisation_window = 40;
+    state.epochs.snapshots.go = Some(StakeSnapshot {
+        epoch: EpochNo(0),
+        delegations: Arc::new(HashMap::new()),
+        pool_stake: HashMap::from([(pool_id, Lovelace(1_000_000))]),
+        pool_params: Arc::new(HashMap::from([(
+            pool_id,
+            PoolRegistration {
+                pool_id,
+                vrf_keyhash: Hash32::ZERO,
+                pledge: Lovelace(0),
+                cost: Lovelace(340_000_000),
+                margin_numerator: 1,
+                margin_denominator: 100,
+                reward_account: vec![0xe0; 29],
+                owners: vec![],
+                relays: vec![],
+                metadata_url: None,
+                metadata_hash: None,
+            },
+        )])),
+        stake_distribution: Arc::new(HashMap::new()),
+        epoch_fees: Lovelace(0),
+        epoch_block_count: 0,
+        epoch_blocks_by_pool: Arc::new(HashMap::new()),
+    });
+
+    // A block past the 4k/f mark starts the pulser (and freezes the monetary
+    // step); the first block of the next epoch applies the reward update.
+    let b0 = make_test_block(4000, 1, Hash32::ZERO, vec![]);
+    state
+        .apply_block(&b0, BlockValidationMode::ApplyOnly)
+        .expect("block applies");
+    let b1 = make_test_block(4320, 2, *b0.hash(), vec![]);
+    state
+        .apply_block(&b1, BlockValidationMode::ApplyOnly)
+        .expect("boundary block applies");
+    assert_eq!(state.epoch, EpochNo(1));
+
+    let Likelihood(l) = state
+        .epochs
+        .non_myopic
+        .likelihoods
+        .get(&pool_id)
+        .expect("the pool has a likelihood")
+        .clone();
+    assert_eq!(l.len(), 100);
+    assert_eq!(
+        l[..3],
+        [0.0f32, 10.136351, 20.248972],
+        "Haskell's likelihood for this pool and state"
+    );
+}

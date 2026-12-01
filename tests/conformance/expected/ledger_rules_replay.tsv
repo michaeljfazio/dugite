@@ -2822,9 +2822,7 @@ LEDGER/test_7995	STATE_MISMATCH post=instant_stake:* pre=none #8c8bbe907e94	#119
 LEDGER/test_7998	STATE_MISMATCH post=instant_stake:* pre=none #6ba7a267efbb	#1194
 LEDGER/test_8008	STATE_MISMATCH post=instant_stake:* pre=none #e414a2b99536	#1194
 
-# 72 vector(s), issue #1196: STATE_MISMATCH post=non_myopic:likelihood/* pre=inputs:drep_pulsing_state,inputs:nes_ru
-NEWEPOCH/test_5102	STATE_MISMATCH post=non_myopic:likelihood/* pre=inputs:drep_pulsing_state,inputs:nes_ru #a0d9efd05e85	#1196
-NEWEPOCH/test_5103	STATE_MISMATCH post=non_myopic:likelihood/* pre=inputs:drep_pulsing_state,inputs:nes_ru #a79e3b61df54	#1196
+# 70 vector(s), issue #1196: STATE_MISMATCH post=non_myopic:likelihood/* pre=inputs:drep_pulsing_state,inputs:nes_ru
 NEWEPOCH/test_5104	STATE_MISMATCH post=non_myopic:likelihood/* pre=inputs:drep_pulsing_state,inputs:nes_ru #7302e395e052	#1196
 NEWEPOCH/test_5181	STATE_MISMATCH post=non_myopic:likelihood/* pre=inputs:drep_pulsing_state,inputs:nes_ru #5e6a2f6b731b	#1196
 NEWEPOCH/test_5187	STATE_MISMATCH post=non_myopic:likelihood/* pre=inputs:drep_pulsing_state,inputs:nes_ru #c53ef7257105	#1196
