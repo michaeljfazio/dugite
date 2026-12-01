@@ -1478,6 +1478,103 @@ mod tests {
         assert_eq!(chain_db.read().await.get_tip_info().unwrap().1, a3);
     }
 
+    /// Scenario of the report: the selected tip is A; a rejected sibling B (same
+    /// height, wins the Praos VRF tiebreak against the honest block) stays in the
+    /// VolatileDB as a fork tip. An honest block C then extends A, and its child D
+    /// extends C. Chain selection must report each as `AddedAsTip`, so the caller
+    /// applies it to the ledger. Reporting `StoredAsFork` for C left the ChainDB
+    /// tip ahead of the ledger, and every later block was skipped as out of order.
+    ///
+    /// Haskell `chainSelectionForBlock` / `truncateRejectedBlocks`: a candidate
+    /// is cut back to the prefix before its oldest rejected block (here B is cut
+    /// back to A, which is not preferred over the selected chain), so a rejected
+    /// sibling cannot suppress a valid candidate.
+    #[tokio::test]
+    async fn test_rejected_sibling_winning_the_tiebreak_does_not_shadow_an_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let chain_db = make_chain_db(dir.path());
+        let (handle, runner) = ChainSelHandle::new(Arc::clone(&chain_db));
+        let _runner = tokio::spawn(runner);
+
+        let (a, b, c, d) = ([0xC0u8; 32], [0xB2u8; 32], [0xC2u8; 32], [0xD3u8; 32]);
+        let hh = |x: [u8; 32]| Hash32::from_bytes(x);
+        let a_header = praos_header(a, [0u8; 32], 100, 1, vec![0xAA; 32], 0, vec![0xFF; 32], 9);
+        handle
+            .submit_block_with_header(
+                hh(a),
+                SlotNo(100),
+                BlockNo(1),
+                Hash32::ZERO,
+                fake_cbor(&hh(a)),
+                a_header,
+            )
+            .await
+            .unwrap();
+
+        // B (lowest VRF, within the 5-slot window of C) is adopted, then rejected:
+        // the selected chain rolls back to A and B stays as a fork tip.
+        let b_header = praos_header(b, a, 110, 2, vec![0xBB; 32], 1, vec![0x00; 32], 9);
+        let r = handle
+            .submit_block_with_header(
+                hh(b),
+                SlotNo(110),
+                BlockNo(2),
+                hh(a),
+                fake_cbor(&hh(b)),
+                b_header,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(r, AddBlockResult::AddedAsTip { .. }), "b: {r:?}");
+        handle
+            .invalid_cache
+            .write()
+            .await
+            .insert(hh(b), "test: rejected".to_string());
+        chain_db
+            .write()
+            .await
+            .rollback_to_point(&Point::Specific(SlotNo(100), hh(a)))
+            .unwrap();
+        assert_eq!(chain_db.read().await.get_tip_info().unwrap().1, hh(a));
+
+        // C: honest sibling of B, higher VRF, so B wins the tiebreak against it.
+        let c_header = praos_header(c, a, 112, 2, vec![0xCC; 32], 1, vec![0xFF; 32], 9);
+        let r = handle
+            .submit_block_with_header(
+                hh(c),
+                SlotNo(112),
+                BlockNo(2),
+                hh(a),
+                fake_cbor(&hh(c)),
+                c_header,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(r, AddBlockResult::AddedAsTip { tip_hash, .. } if tip_hash == hh(c)),
+            "c extended the selected chain and must be reported AddedAsTip, got: {r:?}"
+        );
+
+        let d_header = praos_header(d, c, 120, 3, vec![0xCC; 32], 2, vec![0xFF; 32], 9);
+        let r = handle
+            .submit_block_with_header(
+                hh(d),
+                SlotNo(120),
+                BlockNo(3),
+                hh(c),
+                fake_cbor(&hh(d)),
+                d_header,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(r, AddBlockResult::AddedAsTip { tip_hash, .. } if tip_hash == hh(d)),
+            "d extended the selected chain and must be reported AddedAsTip, got: {r:?}"
+        );
+        assert_eq!(chain_db.read().await.get_tip_info().unwrap().1, hh(d));
+    }
+
     /// A poisoned best candidate does not hide a valid, preferred one: the
     /// poisoned candidate is dropped and selection goes on over the rest.
     #[tokio::test]
