@@ -224,14 +224,11 @@ NEWEPOCH/test_6516	STATE_MISMATCH post=dstate:acct/*,gov:proposal/*,gov:proposal
 NEWEPOCH/test_6529	STATE_MISMATCH post=dstate:acct/*,gov:proposal/*,gov:proposal/order/*,vstate:dormant_epochs pre=inputs:drep_pulsing_state,inputs:nes_ru #02cb19ad4286	#1132,#1198
 NEWEPOCH/test_6549	STATE_MISMATCH post=dstate:acct/*,gov:proposal/*,gov:proposal/order/*,vstate:dormant_epochs pre=inputs:drep_pulsing_state,inputs:nes_ru #e138893e0a1a	#1132,#1198
 
-# 11 vector(s), issue #1198: STATE_MISMATCH post=vstate:dormant_epochs pre=inputs:drep_pulsing_state,inputs:nes_ru
-NEWEPOCH/test_4999	STATE_MISMATCH post=vstate:dormant_epochs pre=inputs:drep_pulsing_state,inputs:nes_ru #44b2ce322eb9	#1198
-NEWEPOCH/test_5007	STATE_MISMATCH post=vstate:dormant_epochs pre=inputs:drep_pulsing_state,inputs:nes_ru #44b2ce322eb9	#1198
+# 8 vector(s), issue #1198: STATE_MISMATCH post=vstate:dormant_epochs pre=inputs:drep_pulsing_state,inputs:nes_ru
 NEWEPOCH/test_5013	STATE_MISMATCH post=vstate:dormant_epochs pre=inputs:drep_pulsing_state,inputs:nes_ru #44b2ce322eb9	#1198
 NEWEPOCH/test_5561	STATE_MISMATCH post=vstate:dormant_epochs pre=inputs:drep_pulsing_state,inputs:nes_ru #44b2ce322eb9	#1198
 NEWEPOCH/test_5582	STATE_MISMATCH post=vstate:dormant_epochs pre=inputs:drep_pulsing_state,inputs:nes_ru #44b2ce322eb9	#1198
 NEWEPOCH/test_5588	STATE_MISMATCH post=vstate:dormant_epochs pre=inputs:drep_pulsing_state,inputs:nes_ru #44b2ce322eb9	#1198
-NEWEPOCH/test_5593	STATE_MISMATCH post=vstate:dormant_epochs pre=inputs:drep_pulsing_state,inputs:nes_ru #44b2ce322eb9	#1198
 NEWEPOCH/test_6506	STATE_MISMATCH post=vstate:dormant_epochs pre=inputs:drep_pulsing_state,inputs:nes_ru #44b2ce322eb9	#1198
 NEWEPOCH/test_6515	STATE_MISMATCH post=vstate:dormant_epochs pre=inputs:drep_pulsing_state,inputs:nes_ru #44b2ce322eb9	#1198
 NEWEPOCH/test_6528	STATE_MISMATCH post=vstate:dormant_epochs pre=inputs:drep_pulsing_state,inputs:nes_ru #44b2ce322eb9	#1198
