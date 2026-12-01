@@ -1633,6 +1633,45 @@ fn snapshot_pool_decodes_the_11_0_1_and_11_2_x_layouts() {
     assert!(decode_snapshots(&data).is_err(), "65536 is not a Word16");
 }
 
+/// Dugite carries no Leios committee, so a state that has one must be REFUSED on
+/// import, not imported with the committee dropped (reject over skip). Before
+/// Dijkstra the mark's `msLeiosCommitteeSize` is 0 and the set's `ssLeiosCommittee` is
+/// `array(0)`, as a real cardano-node 11.2.2 writes them.
+#[test]
+fn a_leios_committee_is_refused_not_dropped() {
+    let snap: &[u8] = &[0x82, 0xa0, 0xa0]; // an empty SnapShot
+    let build = |mark_size: &[u8], committee: &[u8]| -> Vec<u8> {
+        let mut d = vec![0x84, 0x83];
+        d.extend(snap);
+        d.push(0x04); // msEpochNo
+        d.extend(mark_size); // msLeiosCommitteeSize
+        d.push(0x82);
+        d.extend(snap);
+        d.extend(committee); // ssLeiosCommittee
+        d.push(0x81);
+        d.extend(snap);
+        d.push(0x00); // fee
+        d
+    };
+    // Control: size 0 and an empty committee import.
+    let ok = build(&[0x00], &[0x80]);
+    let (_, n) = decode_snapshots(&ok).expect("the pre-Dijkstra shape imports");
+    assert_eq!(n, ok.len());
+
+    // A non-zero committee size.
+    let e = decode_snapshots(&build(&[0x05], &[0x80]))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("Leios") && e.contains("not supported"), "{e}");
+    // A non-empty committee (one element).
+    let e = decode_snapshots(&build(&[0x00], &[0x81, 0x00]))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("Leios") && e.contains("not supported"), "{e}");
+    // A committee that is not even an array.
+    assert!(decode_snapshots(&build(&[0x00], &[0xa0])).is_err());
+}
+
 /// A real cardano-node 11.2.2 `NewEpochState`, captured from its own N2C socket
 /// (`cardano-cli query ledger-state`, `tag(24)` payload of the reply, through a
 /// byte-teeing relay) on a one-pool devnet at epoch 4: 20 stake delegators, all on
