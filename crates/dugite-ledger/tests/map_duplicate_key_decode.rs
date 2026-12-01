@@ -972,13 +972,18 @@ fn multiasset_repeats_are_refused_from_version_9_and_last_wins_below() {
     });
 }
 
-/// From decoder version 12 (`decodeDijkstra`) the OUTER multi-asset map is non-empty too; at 9
-/// through 11 an empty one decodes.
+/// `decodeMultiAsset` (`Mary/Value.hs` L330-354): from decoder version 12 (`decodeDijkstra`) the
+/// OUTER map is non-empty too; at 9 through 11 (`decodeConway`) an empty outer map decodes. This
+/// is a property of the multi-asset decoder, shown on an output value `[coin, {}]`, where
+/// Haskell accepts the empty map at 9-11. The mint FIELD is stricter than the decoder: Conway's
+/// body guards key 9 with `fieldGuarded (emptyFailure "Mint" "non-empty") (== mempty)`
+/// (`Conway/TxBody.hs` L216-221), so an empty mint is refused from 9; that predates this change
+/// and is tracked separately, so nothing is asserted about a Conway empty mint here.
 #[test]
-fn an_empty_mint_map_is_refused_from_version_12_only() {
+fn an_empty_outer_multiasset_map_is_refused_from_version_12_only() {
     each_era(ERAS.iter().filter(|e| e.tag >= 7), |era| {
         let wits = empty_witness();
-        let body = body_bytes(era, &[(9, vec![0xa0])]);
+        let body = body_bytes(era, &[output_with_assets(&[0xa0])]);
         let block = block_bytes(era, &body, &wits, None);
         let tx = tx_bytes(era, &body, &wits, None);
         if era.decoder_version >= 12 {
@@ -989,7 +994,7 @@ fn an_empty_mint_map_is_refused_from_version_12_only() {
                     decode_transaction(era.era_id, &tx).map(|_| ()),
                 ),
             ] {
-                let e = r.expect_err(&format!("{}: {mode}: empty mint refused", era.name));
+                let e = r.expect_err(&format!("{}: {mode}: empty value map refused", era.name));
                 assert!(
                     e.to_string().contains("Empty Assets"),
                     "{}: {mode}: {e}",
@@ -997,10 +1002,29 @@ fn an_empty_mint_map_is_refused_from_version_12_only() {
                 );
             }
         } else {
-            assert_block_and_tx_decode(era, &block, &tx, "empty mint map", |t, ctx| {
-                assert!(t.body.mint.is_empty(), "{ctx}")
+            assert_block_and_tx_decode(era, &block, &tx, "output value [coin, {}]", |t, ctx| {
+                assert_eq!(t.body.outputs.len(), 1, "{ctx}");
+                assert!(t.body.outputs[0].value.multi_asset.is_empty(), "{ctx}");
             });
         }
+    });
+}
+
+/// The same outer-map rule on the mint field at version 12: refused (the multi-asset decoder
+/// and, independently, the Dijkstra body field guard).
+#[test]
+fn an_empty_mint_map_is_refused_in_dijkstra() {
+    each_era(ERAS.iter().filter(|e| e.decoder_version >= 12), |era| {
+        let wits = empty_witness();
+        let body = body_bytes(era, &[(9, vec![0xa0])]);
+        let block = block_bytes(era, &body, &wits, None);
+        let tx = tx_bytes(era, &body, &wits, None);
+        assert!(decode_block(&block).is_err(), "{}: decode_block", era.name);
+        assert!(
+            decode_transaction(era.era_id, &tx).is_err(),
+            "{}: decode_transaction",
+            era.name
+        );
     });
 }
 
@@ -1175,15 +1199,18 @@ fn mir_credentials_repeat_keeps_the_last_amount_once() {
                 dugite_primitives::transaction::Certificate::MoveInstantaneousRewards {
                     target: dugite_primitives::transaction::MIRTarget::StakeCredentials(c),
                     ..
-                } => assert_eq!(c.len(), 1, "{ctx}: one entry, the last"),
+                } => {
+                    assert_eq!(c.len(), 1, "{ctx}: one entry");
+                    assert_eq!(c[0].1, 250, "{ctx}: the last amount survives");
+                }
                 other => panic!("{ctx}: {other:?}"),
             },
         );
     });
 }
 
-/// Pre-Conway proposed updates: a repeated genesis key keeps the last update, once; and a
-/// repeated cost-model language inside it keeps the last cost model.
+/// Pre-Conway proposed updates: a repeated genesis key keeps the last update, once. (A repeated
+/// cost-model language inside one is `proposed_update_cost_model_language_repeat_keeps_the_last`.)
 #[test]
 fn proposed_updates_repeat_keeps_the_last_update_once() {
     each_era(ERAS.iter().filter(|e| e.decoder_version < 9), |era| {
@@ -1214,4 +1241,43 @@ fn proposed_updates_repeat_keeps_the_last_update_once() {
             },
         );
     });
+}
+
+/// A cost-model language repeated inside a proposed update (Alonzo and Babbage, the pre-Conway
+/// eras with Plutus parameters, key 18) keeps the LAST model: `decodeCostModelsFailing` is
+/// `decodeMapByKey`, last-wins below version 9 (`CostModels.hs` L380-392).
+#[test]
+fn proposed_update_cost_model_language_repeat_keeps_the_last() {
+    each_era(
+        ERAS.iter()
+            .filter(|e| e.decoder_version >= 5 && e.decoder_version < 9),
+        |era| {
+            let wits = empty_witness();
+            // update = [ { genesis_key => { 18: { 0: [1, 2], 0: [3] } } }, epoch ]
+            let mut update = vec![0x82, 0xa1];
+            update.extend(bstr(&[0x77; 28]));
+            update.extend([0xa1, 0x12, 0xa2, 0x00, 0x82, 0x01, 0x02, 0x00, 0x81, 0x03]);
+            update.extend(uint(9));
+            let body = body_bytes(era, &[(6, update)]);
+            assert_block_and_tx_decode(
+                era,
+                &block_bytes(era, &body, &wits, None),
+                &tx_bytes(era, &body, &wits, None),
+                "cost-model language twice",
+                |t, ctx| {
+                    let u = t
+                        .body
+                        .update
+                        .as_ref()
+                        .unwrap_or_else(|| panic!("{ctx}: update"));
+                    let cm = u.proposed_updates[0]
+                        .1
+                        .cost_models
+                        .as_ref()
+                        .unwrap_or_else(|| panic!("{ctx}: cost models"));
+                    assert_eq!(cm.plutus_v1, Some(vec![3]), "{ctx}: the last model wins");
+                },
+            );
+        },
+    );
 }
