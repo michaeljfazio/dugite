@@ -19214,3 +19214,90 @@ fn a_rollback_mid_pulse_then_replay_reaches_the_same_boundary() {
     );
     assert_eq!(replayed, live);
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// numDormantEpochs counts proposals that are still ACTIVE for the new epoch
+//
+// Haskell `updateNumDormantEpochs eNo newProposals vState` increments the
+// counter when no proposal has `gasExpiresAfter >= eNo` (Conway.Rules.Epoch,
+// cardano-ledger 95b369053f). A proposal in its last epoch (`gasExpiresAfter
+// = eNo - 1`) survives the boundary in the proposal map (it is only expired
+// one boundary later) but no longer counts: `null (filter ((eNo <=) .
+// gasExpiresAfter) ps)`. dugite tested `proposals.is_empty()`.
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// A Conway ledger at epoch 1 holding one proposal that expires after
+/// `expires_after`, advanced across the 1 -> 2 boundary by a real block.
+fn dormant_after_boundary_with_proposal_expiring(expires_after: u64) -> (u64, usize) {
+    let mut params = ProtocolParameters::mainnet_defaults();
+    params.protocol_version_major = 9;
+    let mut state = LedgerState::new(params);
+    state.epoch_length = 100;
+    state.shelley_transition_epoch = 0;
+    state.byron_epoch_length = 0;
+    state.epoch = EpochNo(1);
+    {
+        let gov = Arc::make_mut(&mut state.gov.governance);
+        gov.proposals.insert(
+            GovActionId {
+                transaction_id: Hash32::from_bytes([0xDD; 32]),
+                action_index: 0,
+            },
+            ProposalState {
+                procedure: ProposalProcedure {
+                    deposit: Lovelace(100_000_000_000),
+                    return_addr: {
+                        let mut v = vec![0xE1u8];
+                        v.extend_from_slice(&[0xAA; 28]);
+                        v
+                    },
+                    gov_action: GovAction::NoConfidence {
+                        prev_action_id: None,
+                    },
+                    anchor: Anchor {
+                        url: "https://example.com".to_string(),
+                        data_hash: Hash32::ZERO,
+                    },
+                },
+                proposed_epoch: EpochNo(0),
+                expires_epoch: EpochNo(expires_after),
+                yes_votes: 0,
+                no_votes: 0,
+                submission_index: 0,
+                abstain_votes: 0,
+            },
+        );
+    }
+    // First block of epoch 2 (slot 200).
+    let b = make_test_block(200, 1, Hash32::ZERO, vec![]);
+    state
+        .apply_block(&b, BlockValidationMode::ApplyOnly)
+        .expect("boundary block applies");
+    assert_eq!(state.epoch, EpochNo(2));
+    (
+        state.gov.governance.num_dormant_epochs,
+        state.gov.governance.proposals.len(),
+    )
+}
+
+/// The proposal's last epoch was epoch 1 (`gasExpiresAfter = 1`): at the
+/// boundary into epoch 2 it is still in the map but no longer active, so the
+/// epoch is dormant.
+#[test]
+fn a_proposal_in_its_last_epoch_does_not_stop_the_epoch_being_dormant() {
+    let (dormant, proposals) = dormant_after_boundary_with_proposal_expiring(1);
+    assert_eq!(
+        proposals, 1,
+        "the proposal is only removed a boundary later"
+    );
+    assert_eq!(dormant, 1, "no proposal is active for epoch 2");
+}
+
+/// Control: a proposal still active in the new epoch (`gasExpiresAfter >= 2`)
+/// keeps the counter where it was.
+#[test]
+fn an_active_proposal_stops_the_epoch_being_dormant() {
+    let (dormant, proposals) = dormant_after_boundary_with_proposal_expiring(2);
+    assert_eq!(proposals, 1);
+    assert_eq!(dormant, 0);
+}
