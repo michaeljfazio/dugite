@@ -178,7 +178,7 @@ fn bench_prefix_scan(c: &mut Criterion) {
     group.throughput(Throughput::Elements(100));
     group.bench_function(BenchmarkId::new("window_100_of_10k", POPULATE), |b| {
         b.iter(|| {
-            let iter = tree.range(black_box(&lo), black_box(&hi));
+            let iter = tree.range(black_box(&lo), black_box(&hi)).unwrap();
             let mut n = 0u64;
             for kv in iter {
                 black_box(kv);
@@ -194,7 +194,9 @@ fn bench_prefix_scan(c: &mut Criterion) {
     group.throughput(Throughput::Elements(POPULATE as u64));
     group.bench_function(BenchmarkId::new("full_scan", POPULATE), |b| {
         b.iter(|| {
-            let iter = tree.range(black_box(&lo_full), black_box(&hi_full));
+            let iter = tree
+                .range(black_box(&lo_full), black_box(&hi_full))
+                .unwrap();
             let mut n = 0u64;
             for kv in iter {
                 black_box(kv);

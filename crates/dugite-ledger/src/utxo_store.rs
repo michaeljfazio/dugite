@@ -314,7 +314,12 @@ impl UtxoStore {
     pub fn holds_entries(&self) -> bool {
         let from = Key::from(&[0x00u8; KEY_SIZE][..]);
         let to = Key::from(&[0xFFu8; KEY_SIZE][..]);
-        self.tree.range(&from, &to).next().is_some()
+        match self.tree.range(&from, &to) {
+            Ok(mut it) => it.next().is_some(),
+            // A run that cannot be read must not answer "empty" (the same
+            // rule as a failed `get`): the node would replay over it.
+            Err(e) => panic!("FATAL: UtxoStore range scan failed: {e}"),
+        }
     }
 
     /// Number of addresses in the secondary index.
@@ -781,7 +786,12 @@ impl UtxoStore {
             }
             let from = Key::from(&from_bytes[..]);
             let to = Key::from(&to_bytes[..]);
-            for (key, value) in self.tree.range(&from, &to) {
+            let entries = match self.tree.range(&from, &to) {
+                Ok(it) => it,
+                // Skipping a chunk would hand callers a short UTxO set.
+                Err(e) => panic!("FATAL: UtxoStore scan_all range failed: {e}"),
+            };
+            for (key, value) in entries {
                 let Some(input) = decode_key(&key) else {
                     warn!(
                         key_len = key.as_ref().len(),

@@ -27,8 +27,62 @@ use crate::snapshot::{self, SnapshotMetadata};
 use crate::value::Value;
 use crate::wal::{self, WalOp, WalWriter};
 
+/// Where a test simulates a process crash inside `open_snapshot`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(not(test), allow(dead_code))]
+enum SnapCrash {
+    AfterLock,
+    AfterMarker,
+    MidWipe,
+    AfterRestore,
+    AfterWalClear,
+    AfterManifest,
+}
+
+#[cfg(test)]
+thread_local! {
+    static SNAP_CRASH: std::cell::Cell<Option<SnapCrash>> = const { std::cell::Cell::new(None) };
+}
+
+/// Fail with an injected error when a test armed a crash at `point`.
+#[cfg(test)]
+fn snap_crash_point(point: SnapCrash) -> Result<()> {
+    if SNAP_CRASH.with(|c| c.get()) == Some(point) {
+        return Err(Error::Io(std::io::Error::other("injected crash")));
+    }
+    Ok(())
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn snap_crash_point(_point: SnapCrash) -> Result<()> {
+    Ok(())
+}
+
 /// Manifest file name.
 const MANIFEST_FILE: &str = "MANIFEST";
+
+/// Present while an `open_snapshot` restore is in progress.
+const RESTORE_MARKER_FILE: &str = "RESTORE-IN-PROGRESS";
+
+/// Write the restore marker durably.
+fn write_restore_marker(db_path: &Path, fsync: bool) -> Result<()> {
+    let f = fs::File::create(db_path.join(RESTORE_MARKER_FILE))?;
+    if fsync {
+        f.sync_all()?;
+        sync_dir(db_path)?;
+    }
+    Ok(())
+}
+
+/// Remove the restore marker and make the removal durable.
+fn remove_restore_marker(db_path: &Path, fsync: bool) -> Result<()> {
+    fs::remove_file(db_path.join(RESTORE_MARKER_FILE))?;
+    if fsync {
+        sync_dir(db_path)?;
+    }
+    Ok(())
+}
 
 /// An LSM-tree database.
 ///
@@ -92,6 +146,11 @@ impl LsmTree {
         // Acquire exclusive lock
         let lock = SessionLock::acquire(&db_path)?;
 
+        // An interrupted `open_snapshot` left the store in neither state.
+        if db_path.join(RESTORE_MARKER_FILE).exists() {
+            return Err(Error::RestoreInProgress);
+        }
+
         // Load manifest or start fresh
         let (mut levels, next_run_id, runs, named_run_ids) =
             load_manifest(&db_path, &active_dir, config.page_size)?;
@@ -142,14 +201,23 @@ impl LsmTree {
     /// The snapshot's runs are restored to the active directory, and the tree
     /// is opened with the state captured at snapshot time.
     ///
-    /// The restored state is also made the store's durable state: the WAL is
+    /// The restored state also becomes the store's durable state: the WAL is
     /// cleared (its ops belong to the state this replaces) and a manifest
-    /// naming exactly the restored runs is saved (temp file, fsync, rename,
-    /// fsync of the directory), so a later plain [`LsmTree::open`] reads the
-    /// snapshot's state and not a manifest left by the replaced one. A crash
-    /// before the manifest is saved leaves the old manifest naming runs that
-    /// are gone, which `open` reports as [`Error::RunUnavailable`]; calling
-    /// `open_snapshot` again completes the restore.
+    /// naming exactly the restored runs is saved, so a later plain
+    /// [`LsmTree::open`] reads the snapshot's state.
+    ///
+    /// The replacement is not one atomic step, so it is bracketed by a
+    /// durable marker file. The snapshot is validated first; then the marker
+    /// is written (file and directory fsynced) BEFORE anything is wiped, and
+    /// removed only after the new manifest and the WAL clear are durable.
+    /// While the marker exists a plain `open` fails with
+    /// [`Error::RestoreInProgress`]: a crash part-way leaves a store that is
+    /// neither the old state nor the snapshot's (restored runs under the old
+    /// WAL, the old manifest over an emptied `active/`), and no check of the
+    /// manifest alone can tell. Calling `open_snapshot` again completes it.
+    ///
+    /// `next_run_id` never moves back below the replaced state's, so an id
+    /// the old state used is not handed out again.
     pub fn open_snapshot(path: impl AsRef<Path>, name: &str) -> Result<Self> {
         let db_path = path.as_ref().to_path_buf();
         fs::create_dir_all(&db_path)?;
@@ -159,18 +227,64 @@ impl LsmTree {
 
         // Acquire lock
         let lock = SessionLock::acquire(&db_path)?;
+        snap_crash_point(SnapCrash::AfterLock)?;
 
-        // Clean active directory (we're replacing it with snapshot state)
+        // Validate the snapshot BEFORE anything is wiped: an unknown name or
+        // a snapshot missing a run file must leave the store as it was.
+        if !snapshots_dir.join(name).exists() {
+            return Err(Error::SnapshotNotFound(name.to_string()));
+        }
+        let metadata = snapshot::load_snapshot_metadata(&snapshots_dir, name)?;
+        for &(_, run_id) in &metadata.runs {
+            for file in snapshot::run_file_paths(&snapshots_dir.join(name), run_id) {
+                if !file.exists() {
+                    return Err(Error::Manifest(format!(
+                        "snapshot {name} is missing {}",
+                        file.display()
+                    )));
+                }
+            }
+        }
+
+        // The highest next_run_id the replaced state could have used: its
+        // manifest's, and one past any run file still on disk.
+        let mut next_run_id = metadata.next_run_id;
+        if let Ok(bytes) = fs::read(db_path.join(MANIFEST_FILE)) {
+            if let Ok(old) = SnapshotMetadata::from_bytes(&bytes) {
+                next_run_id = next_run_id.max(old.next_run_id);
+            }
+        }
+        if let Ok(entries) = fs::read_dir(&active_dir) {
+            for entry in entries.flatten() {
+                if let Some(id) = entry.file_name().to_str().and_then(run_file_id) {
+                    next_run_id = next_run_id.max(id + 1);
+                }
+            }
+        }
+
+        let config = LsmConfig::default();
+
+        // From here the store is in neither state until the marker is gone.
+        write_restore_marker(&db_path, config.fsync)?;
+        snap_crash_point(SnapCrash::AfterMarker)?;
+
         if active_dir.exists() {
+            let mut removed = 0;
+            for entry in fs::read_dir(&active_dir)? {
+                fs::remove_file(entry?.path())?;
+                removed += 1;
+                if removed == 2 {
+                    snap_crash_point(SnapCrash::MidWipe)?;
+                }
+            }
             fs::remove_dir_all(&active_dir)?;
         }
         fs::create_dir_all(&active_dir)?;
 
-        // Open snapshot
-        let metadata = snapshot::open_snapshot(&snapshots_dir, &active_dir, name)?;
+        // Link the snapshot's runs in.
+        snapshot::open_snapshot(&snapshots_dir, &active_dir, name)?;
 
         // Reconstruct levels and runs
-        let config = LsmConfig::default();
         let mut levels: Vec<Level> = Vec::new();
         let mut runs = HashMap::new();
 
@@ -187,6 +301,7 @@ impl LsmTree {
         if levels.is_empty() {
             levels.push(Level::new(0));
         }
+        snap_crash_point(SnapCrash::AfterRestore)?;
 
         let wal_dir = db_path.join("wal");
         let wal = WalWriter::new(&wal_dir, config.wal_segment_size, config.wal_enabled)?;
@@ -200,21 +315,28 @@ impl LsmTree {
             wal,
             runs,
             levels,
-            next_run_id: metadata.next_run_id,
+            next_run_id,
             cache,
             _lock: lock,
             #[cfg(test)]
             crash_at: None,
         };
 
-        // Make the restored state the durable one. The WAL goes first: its
-        // ops belong to the state being replaced, and a manifest that named
-        // the snapshot's runs over them would replay them on top.
+        // Make the restored state the durable one. The WAL goes first (its
+        // ops belong to the state being replaced), and its deletes are made
+        // durable before the manifest: a segment that survived a power loss
+        // would replay over the snapshot's runs.
         tree.wal.clear()?;
         if tree.config.fsync {
+            tree.wal.sync_dir()?;
             sync_dir(&tree.active_dir)?;
         }
+        snap_crash_point(SnapCrash::AfterWalClear)?;
         tree.save_manifest()?;
+        snap_crash_point(SnapCrash::AfterManifest)?;
+
+        // Only now is the restore complete.
+        remove_restore_marker(&tree.db_path, tree.config.fsync)?;
         Ok(tree)
     }
 
@@ -289,7 +411,7 @@ impl LsmTree {
     /// Returns a collected Vec because the merged result requires processing
     /// all sources. For the UTxO use case, ranges are rare (full scans at
     /// epoch boundaries) so this is acceptable.
-    pub fn range(&self, from: &Key, to: &Key) -> RangeIter {
+    pub fn range(&self, from: &Key, to: &Key) -> Result<RangeIter> {
         // Collect entries from memtable
         let mut all_entries: crate::merge::MergeInputs = Vec::new();
 
@@ -305,10 +427,11 @@ impl LsmTree {
         for level in self.levels.iter().rev() {
             for &run_id in &level.run_ids {
                 if let Some(run) = self.runs.get(&run_id) {
-                    if let Ok(entries) = run.scan_range(from, to) {
-                        all_entries.push((seq, entries));
-                        seq += 1;
-                    }
+                    // A run that cannot be read is an error: skipping it would
+                    // answer as if its keys did not exist.
+                    let entries = run.scan_range(from, to)?;
+                    all_entries.push((seq, entries));
+                    seq += 1;
                 }
             }
         }
@@ -327,9 +450,9 @@ impl LsmTree {
             .filter_map(|(k, v)| v.map(|val| (k, val)))
             .collect();
 
-        RangeIter {
+        Ok(RangeIter {
             inner: result.into_iter(),
-        }
+        })
     }
 
     /// Save a persistent snapshot of the current tree state.
@@ -713,7 +836,7 @@ fn load_manifest(
         // would answer reads as if its keys had never existed.
         let run = Run::open(active_dir, run_id, page_size).map_err(|e| Error::RunUnavailable {
             run_id,
-            reason: e.to_string(),
+            source: Box::new(e),
         })?;
         runs.insert(run_id, run);
     }
@@ -801,7 +924,10 @@ mod tests {
                 .unwrap();
         }
 
-        let results: Vec<_> = tree.range(&Key::from([3]), &Key::from([7])).collect();
+        let results: Vec<_> = tree
+            .range(&Key::from([3]), &Key::from([7]))
+            .unwrap()
+            .collect();
         assert_eq!(results.len(), 5);
         assert_eq!(results[0].0.as_ref(), &[3]);
         assert_eq!(results[4].0.as_ref(), &[7]);
@@ -1136,6 +1262,211 @@ mod tests {
             LsmTree::open(&db, quiet_config()),
             Err(Error::RunUnavailable { run_id, .. }) if run_id == id
         ));
+    }
+
+    type State = std::collections::BTreeMap<Vec<u8>, Vec<u8>>;
+
+    /// Every live entry of `tree`, through the real range scan.
+    fn full_state(tree: &LsmTree) -> Result<State> {
+        let it = tree.range(&Key::new(vec![]), &Key::new(vec![0xff; 16]))?;
+        Ok(it
+            .map(|(k, v)| (k.as_ref().to_vec(), v.as_ref().to_vec()))
+            .collect())
+    }
+
+    /// A store with snapshot "snap" holding batch 0, then compacted past it,
+    /// then an unflushed WAL-only write. Returns `(db, old state, snapshot
+    /// state)`; the tree is closed.
+    fn snapshot_scenario(base: &Path) -> (PathBuf, State, State) {
+        let db = base.join("db");
+        let (old, snap);
+        {
+            let mut tree = LsmTree::open(&db, quiet_config()).unwrap();
+            flush_batches(&mut tree, 0..1);
+            snap = full_state(&tree).unwrap();
+            tree.save_snapshot("snap", "label").unwrap();
+            let more = tree.config.size_ratio as u8;
+            flush_batches(&mut tree, 1..1 + more);
+            tree.insert(&Key::from([200, 0]), &Value::from([1]))
+                .unwrap();
+            old = full_state(&tree).unwrap();
+        }
+        assert_ne!(old, snap);
+        (db, old, snap)
+    }
+
+    fn arm(point: Option<SnapCrash>) {
+        SNAP_CRASH.with(|c| c.set(point));
+    }
+
+    /// A crash at each step of `open_snapshot`: the next plain open either
+    /// is a typed error or is exactly the old state or exactly the
+    /// snapshot's, never a mix, and a repeated `open_snapshot` completes it.
+    #[test]
+    fn test_open_snapshot_crash_at_each_step_never_mixes_states() {
+        for point in [
+            SnapCrash::AfterLock,
+            SnapCrash::AfterMarker,
+            SnapCrash::MidWipe,
+            SnapCrash::AfterRestore,
+            SnapCrash::AfterWalClear,
+            SnapCrash::AfterManifest,
+        ] {
+            let base = tempfile::tempdir().unwrap();
+            let (db, old, snap) = snapshot_scenario(base.path());
+            arm(Some(point));
+            assert!(LsmTree::open_snapshot(&db, "snap").is_err(), "{point:?}");
+            arm(None);
+            match LsmTree::open(&db, quiet_config()) {
+                Err(Error::RestoreInProgress) => {
+                    assert_ne!(
+                        point,
+                        SnapCrash::AfterLock,
+                        "{point:?}: nothing was touched"
+                    )
+                }
+                Err(e) => panic!("{point:?}: untyped or wrong error: {e}"),
+                Ok(tree) => {
+                    let got = full_state(&tree).unwrap();
+                    assert!(
+                        got == old || got == snap,
+                        "{point:?}: a mix of both states ({} keys)",
+                        got.len()
+                    );
+                    assert_eq!(point, SnapCrash::AfterLock, "{point:?}: opened mid-restore");
+                    assert_eq!(got, old, "{point:?}");
+                }
+            }
+            drop(LsmTree::open_snapshot(&db, "snap").unwrap());
+            let tree = LsmTree::open(&db, quiet_config()).unwrap();
+            assert_eq!(full_state(&tree).unwrap(), snap, "{point:?}: not completed");
+        }
+    }
+
+    /// An unknown snapshot name changes nothing.
+    #[test]
+    fn test_open_snapshot_of_an_unknown_name_touches_nothing() {
+        let base = tempfile::tempdir().unwrap();
+        let (db, old, _snap) = snapshot_scenario(base.path());
+        assert!(matches!(
+            LsmTree::open_snapshot(&db, "nope"),
+            Err(Error::SnapshotNotFound(_))
+        ));
+        let tree = LsmTree::open(&db, quiet_config()).unwrap();
+        assert_eq!(full_state(&tree).unwrap(), old);
+    }
+
+    /// `next_run_id` never moves back: a snapshot older than the store would
+    /// otherwise hand out an id the replaced state's runs used, and a crash
+    /// could then pair a reused id with the wrong file.
+    #[test]
+    fn test_open_snapshot_never_moves_next_run_id_back() {
+        let base = tempfile::tempdir().unwrap();
+        let (db, _old, _snap) = snapshot_scenario(base.path());
+        let before = {
+            let bytes = fs::read(db.join(MANIFEST_FILE)).unwrap();
+            SnapshotMetadata::from_bytes(&bytes).unwrap().next_run_id
+        };
+        let tree = LsmTree::open_snapshot(&db, "snap").unwrap();
+        assert!(
+            tree.next_run_id >= before,
+            "next_run_id went back from {before} to {}",
+            tree.next_run_id
+        );
+    }
+
+    /// The old WAL segments coming back after the clear (an unlink lost to a
+    /// power cut) must not make a plain open accept the store: the restore is
+    /// unfinished until the manifest is saved.
+    #[test]
+    fn test_old_wal_returning_after_the_clear_is_not_accepted() {
+        let base = tempfile::tempdir().unwrap();
+        let (db, _old, _snap) = snapshot_scenario(base.path());
+        let saved = base.path().join("wal-saved");
+        copy_dir(&db.join("wal"), &saved);
+        arm(Some(SnapCrash::AfterWalClear));
+        assert!(LsmTree::open_snapshot(&db, "snap").is_err());
+        arm(None);
+        fs::remove_dir_all(db.join("wal")).unwrap();
+        copy_dir(&saved, &db.join("wal"));
+        assert!(matches!(
+            LsmTree::open(&db, quiet_config()),
+            Err(Error::RestoreInProgress)
+        ));
+    }
+
+    /// A WAL segment that cannot be deleted fails the restore; it is never
+    /// ignored, and the store stays unfinished until a restore completes.
+    #[test]
+    fn test_open_snapshot_fails_when_a_wal_segment_cannot_be_removed() {
+        let base = tempfile::tempdir().unwrap();
+        let (db, _old, _snap) = snapshot_scenario(base.path());
+        let stuck = db.join("wal").join("wal-999999.log");
+        fs::create_dir_all(stuck.join("inner")).unwrap();
+        assert!(LsmTree::open_snapshot(&db, "snap").is_err());
+        assert!(matches!(
+            LsmTree::open(&db, quiet_config()),
+            Err(Error::RestoreInProgress)
+        ));
+    }
+
+    /// Insert enough to make a run of several pages and flush it.
+    fn flush_multi_page(tree: &mut LsmTree) {
+        for i in 0u16..3000 {
+            tree.insert(&Key::from(i.to_be_bytes()), &Value::from(vec![7u8; 100]))
+                .unwrap();
+        }
+        tree.flush().unwrap();
+    }
+
+    fn data_file_of(db: &Path, tree: &LsmTree) -> PathBuf {
+        let id = *tree.runs.keys().next().unwrap();
+        db.join("active").join(format!("run-{id:06}.data"))
+    }
+
+    fn truncate(path: &Path, to: u64) {
+        let f = fs::OpenOptions::new().write(true).open(path).unwrap();
+        f.set_len(to).unwrap();
+    }
+
+    /// A data file cut at a page boundary, or to nothing, is a named run that
+    /// cannot be opened, not a smaller run.
+    #[test]
+    fn test_open_with_a_truncated_named_run_is_a_typed_error() {
+        for cut in [None, Some(0u64)] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("db");
+            let (path, len) = {
+                let mut tree = LsmTree::open(&db, quiet_config()).unwrap();
+                flush_multi_page(&mut tree);
+                let path = data_file_of(&db, &tree);
+                (path.clone(), fs::metadata(&path).unwrap().len())
+            };
+            let page = quiet_config().page_size as u64;
+            assert!(len > page, "the run must span several pages");
+            truncate(&path, cut.unwrap_or(len - page));
+            assert!(
+                matches!(
+                    LsmTree::open(&db, quiet_config()),
+                    Err(Error::RunUnavailable { .. })
+                ),
+                "cut {cut:?}"
+            );
+        }
+    }
+
+    /// A run that goes bad after open makes `range` fail, not shrink.
+    #[test]
+    fn test_range_over_a_truncated_run_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let mut tree = LsmTree::open(&db, quiet_config()).unwrap();
+        flush_multi_page(&mut tree);
+        assert_eq!(full_state(&tree).unwrap().len(), 3000);
+        let path = data_file_of(&db, &tree);
+        let len = fs::metadata(&path).unwrap().len();
+        truncate(&path, len - quiet_config().page_size as u64);
+        assert!(full_state(&tree).is_err(), "a truncated run was skipped");
     }
 
     /// Run a store through `size_ratio - 1` flushed runs, then a flush whose
@@ -1519,7 +1850,10 @@ mod tests {
         tree.insert(&Key::from([5]), &Value::from([50])).unwrap();
 
         // Range with no matching keys
-        let results: Vec<_> = tree.range(&Key::from([10]), &Key::from([20])).collect();
+        let results: Vec<_> = tree
+            .range(&Key::from([10]), &Key::from([20]))
+            .unwrap()
+            .collect();
         assert!(results.is_empty());
     }
 
@@ -1781,7 +2115,7 @@ mod tests {
         // Full range scan
         let start = Key::from(0u16.to_be_bytes());
         let end = Key::from(99u16.to_be_bytes());
-        let results: Vec<_> = tree.range(&start, &end).collect();
+        let results: Vec<_> = tree.range(&start, &end).unwrap().collect();
 
         // Should have all 100 entries, sorted
         assert_eq!(results.len(), 100);
@@ -1928,7 +2262,7 @@ mod proptests {
 
             let start = Key::from([0u8; 0]);
             let end = Key::from([0xFFu8; 64]);
-            let results: Vec<_> = tree.range(&start, &end).collect();
+            let results: Vec<_> = tree.range(&start, &end).unwrap().collect();
 
             // Verify sorted order
             for window in results.windows(2) {
@@ -2229,7 +2563,7 @@ mod stress_tests {
         // Verify: range scan returns correct count
         let start = Key::from([0u8; 0]);
         let end = Key::from([0xFFu8; 36]);
-        let range_count = tree.range(&start, &end).count();
+        let range_count = tree.range(&start, &end).unwrap().count();
         assert_eq!(
             range_count,
             live_utxos.len(),
@@ -2610,7 +2944,7 @@ mod mainnet_scale_tests {
         eprintln!("[test_mainnet_scale_delete_amplification] range scanning for exact count...");
         let start = Key::from(vec![0x00u8; 36]);
         let end = Key::from(vec![0xFFu8; 36]);
-        let count = tree.range(&start, &end).count();
+        let count = tree.range(&start, &end).unwrap().count();
         assert_eq!(
             count, REMAINING as usize,
             "range scan returned {count} entries but expected {REMAINING} after deletes"
@@ -2751,6 +3085,7 @@ mod levelling_tests {
         }
         let scanned: Vec<(Key, Value)> = tree
             .range(&Key::new(vec![]), &Key::new(vec![0xff; 16]))
+            .unwrap()
             .collect();
         let expected: Vec<(Key, Value)> = model
             .iter()

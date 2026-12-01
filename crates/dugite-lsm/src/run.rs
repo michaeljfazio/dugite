@@ -94,6 +94,31 @@ impl Run {
 
         // Count entries by reading all pages (only done at open time)
         let pages = reader.read_all_pages()?;
+
+        // The fence index names one page per fence entry, at an offset inside
+        // the file. A data file cut at a page boundary (or to nothing) still
+        // reads as a valid shorter file, so the page count and the last
+        // fence offset must agree with the index that was saved with it.
+        let invalid = |what: String| {
+            crate::error::Error::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{}: {what}", data_path.display()),
+            ))
+        };
+        if pages.len() != fence.len() {
+            return Err(invalid(format!(
+                "data file holds {} pages, the fence index names {}",
+                pages.len(),
+                fence.len()
+            )));
+        }
+        if let Some(last) = fence.all_page_offsets().last() {
+            if last + page_size as u64 > file_len {
+                return Err(invalid(format!(
+                    "fence index names a page at offset {last}, past the {file_len}-byte file"
+                )));
+            }
+        }
         let entry_count: usize = pages.iter().map(|p| p.entries.len()).sum();
 
         Ok(Run {
