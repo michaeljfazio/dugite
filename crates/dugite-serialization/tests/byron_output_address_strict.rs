@@ -47,9 +47,9 @@ fn cbor_bytes(b: &[u8]) -> Vec<u8> {
 }
 
 /// A one-input, one-output transaction paying `address` (raw address bytes):
-/// `[ {0: [[txid, 0]], 1: [[address, 1_000_000]], 2: 200_000}, {}, true, null ]`.
+/// `[ {0: [[txid, 0]], 1: [[address, 1_000_000]], 2: 200_000, 3: 0}, {}, true, null ]`.
 fn tx_paying(address: &[u8]) -> Vec<u8> {
-    let mut tx = vec![0x84, 0xa3];
+    let mut tx = vec![0x84, 0xa4];
     // 0: inputs
     tx.extend_from_slice(&[0x00, 0x81, 0x82, 0x58, 0x20]);
     tx.extend_from_slice(&[0x11; 32]);
@@ -60,13 +60,12 @@ fn tx_paying(address: &[u8]) -> Vec<u8> {
     tx.extend_from_slice(&[0x1a, 0x00, 0x0f, 0x42, 0x40]);
     // 2: fee
     tx.extend_from_slice(&[0x02, 0x1a, 0x00, 0x03, 0x0d, 0x40]);
+    // 3: ttl (REQUIRED in a Shelley body, optional later, so one body serves every era;
+    // without it the Shelley case would be refused for the missing field, not the address)
+    tx.extend_from_slice(&[0x03, 0x00]);
     // witness set, is_valid, aux data
     tx.extend_from_slice(&[0xa0, 0xf5, 0xf6]);
     tx
-}
-
-fn decodes(era: u16, address: &[u8]) -> bool {
-    decode_transaction(era, &tx_paying(address)).is_ok()
 }
 
 #[test]
@@ -111,10 +110,15 @@ fn malformed_byron_output_is_rejected_at_decode_in_every_era() {
     ];
     for (name, era) in ERAS {
         for (label, addr) in &cases {
-            assert!(
-                !decodes(era, addr),
+            let err = decode_transaction(era, &tx_paying(addr)).expect_err(&format!(
                 "{name}: an output at {label} ({}) must fail at decode",
                 hex::encode(addr)
+            ));
+            // Refused for the ADDRESS, not for a missing body field.
+            let msg = err.to_string();
+            assert!(
+                msg.contains("output address") && !msg.contains("ttl"),
+                "{name}: {label} was refused for a missing body field, not the address: {msg}"
             );
         }
     }
