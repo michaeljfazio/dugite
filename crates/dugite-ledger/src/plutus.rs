@@ -3432,9 +3432,13 @@ pub(crate) mod tests {
         enc.u32(18_000_000).expect("infallible");
         if spec.byron_output {
             // Legacy `[address, coin]` output whose address bytes are a Byron address
-            // (`[tag24 bytes, crc]`: the leading 0x82 header nibble is 0b1000).
+            // (`[tag24 bytes, crc]`: the leading 0x82 header nibble is 0b1000). It is a
+            // REAL mainnet address (`Ae2tdPwUPEZFRbyhz3cpfC2CumGzNkFBN2L42rcUc2yjQpEkxDbkPodpMAi`,
+            // CRC-valid, empty attributes): the decoder refuses an unreadable Byron
+            // payload, so a made-up one never reaches the translation under test.
+            const MAINNET_BYRON_ADDRESS: &str = "82d818582183581cba970ad36654d8dd8f74274b733452ddeab9a62a397746be3c42ccdda0001a9026da5b";
             enc.array(2).expect("infallible");
-            enc.bytes(&[0x82, 0xd8, 0x18, 0x41, 0x00, 0x1a, 0, 0, 0, 0])
+            enc.bytes(&hex::decode(MAINNET_BYRON_ADDRESS).expect("valid hex"))
                 .expect("infallible");
             enc.u32(1_000_000).expect("infallible");
         }
