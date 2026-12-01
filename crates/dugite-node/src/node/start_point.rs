@@ -423,7 +423,17 @@ fn wipe_utxo_store_with(
     use std::io::ErrorKind;
     let parent = store.parent().unwrap_or(Path::new("."));
     let tombstone = parent.join(WIPE_TOMBSTONE);
-    remove_path_if_exists(&tombstone)?;
+    // A leftover tombstone that cannot be deleted blocks the rename; say which
+    // path it is, since it is not the store the operator was told about.
+    remove_path_if_exists(&tombstone).map_err(|e| {
+        std::io::Error::new(
+            e.kind(),
+            format!(
+                "cannot delete the leftover tombstone {}: {e}",
+                tombstone.display()
+            ),
+        )
+    })?;
     match rename(store, &tombstone) {
         Ok(()) => {
             sync_dir(parent)?;
@@ -463,13 +473,35 @@ fn remove_path_if_exists(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Empty `dir` and keep it. The `snapshots` directory goes last: a store
-/// left half-emptied should still look like one with labelled snapshots.
+/// Empty `dir` and keep it, in the order a crash part-way must survive: the
+/// schema marker first, the `snapshots` directory last.
+///
+/// Without the marker a store that still has files reads as a store written
+/// before the marker existed, which the next start wipes, so a half-emptied
+/// store is never taken for a current one. The labelled snapshots go last so
+/// that, whatever else is gone, the store still looks like one with labelled
+/// snapshots (see [`StorePairing`]) until they are.
 fn empty_dir(dir: &Path) -> std::io::Result<()> {
+    empty_dir_with(dir, remove_path_if_exists)
+}
+
+fn empty_dir_with(
+    dir: &Path,
+    mut remove: impl FnMut(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<Result<_, _>>()?;
-    entries.sort_by_key(|e| e.file_name() == "snapshots");
+    entries.sort_by_key(|e| {
+        let name = e.file_name();
+        if name == dugite_ledger::utxo_store::SCHEMA_FILE {
+            0
+        } else if name == "snapshots" {
+            2
+        } else {
+            1
+        }
+    });
     for entry in entries {
-        remove_path_if_exists(&entry.path())?;
+        remove(&entry.path())?;
     }
     Ok(())
 }
@@ -538,6 +570,111 @@ mod wipe_tests {
             assert!(store.is_dir(), "the mount point itself stays");
             assert_eq!(std::fs::read_dir(&store).unwrap().count(), 0, "{kind:?}");
         }
+    }
+
+    /// The store is moved aside BEFORE any of it is deleted: at the moment of
+    /// the rename every file is still there, so no crash can leave the store
+    /// under its own name with part of it gone.
+    #[test]
+    fn the_store_is_renamed_before_anything_in_it_is_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = populated_store(dir.path());
+        let seen = std::cell::RefCell::new(Vec::new());
+        wipe_utxo_store_with(&store, |from, to| {
+            for rel in ["schema", "runs/0", "snapshots/utxo-1/label"] {
+                seen.borrow_mut().push((rel, from.join(rel).exists()));
+            }
+            std::fs::rename(from, to)
+        })
+        .unwrap();
+        let seen = seen.into_inner();
+        assert_eq!(seen.len(), 3, "the rename ran");
+        assert!(
+            seen.iter().all(|(_, there)| *there),
+            "every file was still in the store when it was renamed: {seen:?}"
+        );
+        assert!(!store.exists());
+    }
+
+    /// A deletion that fails AFTER the rename leaves no store under its own
+    /// name: the leftover is a tombstone the next start deletes.
+    #[cfg(unix)]
+    #[test]
+    fn a_deletion_that_fails_after_the_rename_leaves_no_store() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = populated_store(dir.path());
+        let locked = store.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("f"), b"x").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if std::fs::write(locked.join("probe"), b"x").is_ok() {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            eprintln!("skipped: running as a user that ignores directory permissions");
+            return;
+        }
+        let r = wipe_utxo_store(&store);
+        let tomb = dir.path().join(WIPE_TOMBSTONE);
+        let still_there = tomb.join("locked").exists();
+        std::fs::set_permissions(tomb.join("locked"), std::fs::Permissions::from_mode(0o755)).ok();
+        assert!(r.is_ok(), "the store is gone under its own name: {r:?}");
+        assert!(!store.exists(), "no store under its own name");
+        assert!(still_there, "control: the deletion really failed");
+        remove_wipe_leftovers(dir.path());
+        assert!(!tomb.exists(), "the next start deletes the leftover");
+    }
+
+    /// A leftover tombstone that cannot be deleted is named in the error:
+    /// it is not the store the operator would look at.
+    #[cfg(unix)]
+    #[test]
+    fn an_undeletable_tombstone_is_named_in_the_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let store = populated_store(dir.path());
+        let tomb = dir.path().join(WIPE_TOMBSTONE);
+        let locked = tomb.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(locked.join("f"), b"x").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        if std::fs::write(locked.join("probe"), b"x").is_ok() {
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+            eprintln!("skipped: running as a user that ignores directory permissions");
+            return;
+        }
+        let err = wipe_utxo_store(&store).unwrap_err();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            err.to_string().contains(&tomb.display().to_string()),
+            "the error names the tombstone: {err}"
+        );
+        assert!(store.join("schema").exists(), "the store was not touched");
+    }
+
+    /// Emptying in place removes the schema marker first and the snapshots
+    /// last, so a store half-emptied by a crash never reads as a current one
+    /// and keeps looking like one with labelled snapshots until they go.
+    #[test]
+    fn emptying_in_place_removes_the_marker_first_and_the_snapshots_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = populated_store(dir.path());
+        std::fs::write(store.join(dugite_ledger::utxo_store::SCHEMA_FILE), b"3").unwrap();
+        let order = std::cell::RefCell::new(Vec::new());
+        empty_dir_with(&store, |p| {
+            order
+                .borrow_mut()
+                .push(p.file_name().unwrap().to_string_lossy().into_owned());
+            remove_path_if_exists(p)
+        })
+        .unwrap();
+        let order = order.into_inner();
+        assert_eq!(order.len(), 4, "{order:?}");
+        assert_eq!(
+            order.first().map(String::as_str),
+            Some("UTXO_SCHEMA_VERSION")
+        );
+        assert_eq!(order.last().map(String::as_str), Some("snapshots"));
+        assert_eq!(std::fs::read_dir(&store).unwrap().count(), 0);
     }
 
     /// Any other failure to move the store aside is an error, never a go-on.
