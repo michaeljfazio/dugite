@@ -164,6 +164,16 @@ pub(crate) struct CachedValidationRegistry {
     pub vote_delegations: std::sync::Arc<std::collections::HashSet<Hash32>>,
 }
 
+/// The network a chain with `network_magic` is on when no genesis says otherwise:
+/// mainnet's magic is mainnet, every other magic is a testnet.
+pub fn network_id_for_magic(network_magic: u64) -> dugite_primitives::network::NetworkId {
+    if network_magic == dugite_primitives::network::NetworkId::Mainnet.magic() {
+        dugite_primitives::network::NetworkId::Mainnet
+    } else {
+        dugite_primitives::network::NetworkId::Testnet
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LedgerState {
     // ── Component sub-states (independently borrowable) ──────────────
@@ -2257,6 +2267,14 @@ impl LedgerState {
         self.shelley_transition_epoch = shelley_transition_epoch;
         self.byron_epoch_length = byron_epoch_length;
         self.network_magic = network_magic;
+        // `node_network` is `#[serde(skip)]`, so a restored snapshot and a
+        // from-genesis ledger both start with `None`, which turns every
+        // `Globals.networkId` check (output, withdrawal, pool reward account, and
+        // the body's `network_id`) off. Every path that configures the chain
+        // passes through here, so default it from the magic; a caller that has
+        // the Shelley genesis's `networkId` overrides it (that is Haskell's
+        // source of `Globals.networkId`).
+        self.node_network = Some(network_id_for_magic(network_magic));
         debug!(
             "Ledger: Shelley transition at epoch {}, byron_epoch_len={}, network_magic={}",
             shelley_transition_epoch, byron_epoch_length, network_magic,

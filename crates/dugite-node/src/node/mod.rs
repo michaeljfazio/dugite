@@ -1917,6 +1917,11 @@ impl Node {
                 }
             }
             state.set_shelley_transition(ste, byron_epoch_length, network_magic);
+            // `node_network` is not persisted in a snapshot: set it from the genesis
+            // on every restore (`set_shelley_transition` defaulted it from the magic).
+            if let Some(ref genesis) = shelley_genesis {
+                state.node_network = Some(genesis.network());
+            }
             if let Some(hash) = shelley_genesis_hash {
                 state.genesis_hash = hash;
             }
@@ -9638,13 +9643,12 @@ impl Node {
         // update cardano-node applies.
         state.finalise_genesis_derived_windows();
 
-        // Set network
-        let network_id = if network_magic == 764824073 {
-            dugite_primitives::network::NetworkId::Mainnet
-        } else {
-            dugite_primitives::network::NetworkId::Testnet
-        };
-        state.node_network = Some(network_id);
+        // Set network: the genesis's `networkId` (Haskell's `Globals.networkId`),
+        // else the one the magic implies.
+        state.node_network = Some(match shelley_genesis {
+            Some(g) => g.network(),
+            None => dugite_ledger::state::network_id_for_magic(network_magic),
+        });
 
         // ── Load UTxOs from MemPack tables blob ──────────────────────────
         //
@@ -10153,6 +10157,9 @@ impl Node {
         }
         // Set Byron→Shelley transition boundary for correct HFC epoch numbering
         ledger.set_shelley_transition(shelley_transition_epoch, byron_epoch_length, network_magic);
+        if let Some(g) = shelley_genesis {
+            ledger.node_network = Some(g.network());
+        }
         if let Some(hash) = shelley_genesis_hash {
             ledger.set_genesis_hash(hash);
         }

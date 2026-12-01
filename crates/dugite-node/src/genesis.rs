@@ -512,6 +512,18 @@ impl ByronGenesis {
 // Shelley genesis
 // ──────────────────────────────────────────────────────────────────────────
 
+impl ShelleyGenesis {
+    /// The `networkId` the genesis declares, which is what cardano-node feeds to
+    /// `Globals.networkId`: `"Mainnet"` is mainnet, anything else a testnet.
+    pub fn network(&self) -> dugite_primitives::network::NetworkId {
+        if self.network_id == "Mainnet" {
+            dugite_primitives::network::NetworkId::Mainnet
+        } else {
+            dugite_primitives::network::NetworkId::Testnet
+        }
+    }
+}
+
 /// Shelley genesis configuration (compatible with cardano-node shelley-genesis.json)
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]

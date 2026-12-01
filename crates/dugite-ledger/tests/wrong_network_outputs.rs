@@ -493,3 +493,57 @@ fn a_body_network_id_other_than_the_nodes_is_refused() {
         );
     }
 }
+
+/// `node_network` is `#[serde(skip)]`: a ledger restored from a native snapshot has
+/// it unset, and so does one built from genesis. Haskell's `Globals.networkId` is
+/// always known, so a restored ledger must refuse a mismatching body network id,
+/// output and collateral return just as a ledger the node never restarted does.
+///
+/// This restores the way the node does: `save_snapshot`, `load_snapshot`, then the
+/// startup fixup's `set_shelley_transition(.., network_magic)`.
+#[test]
+fn a_ledger_restored_from_a_snapshot_still_checks_the_network() {
+    let dir = std::env::temp_dir().join(format!("1400-restore-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (node, magic) in [
+        (NetworkId::Mainnet, 764_824_073u64),
+        (NetworkId::Testnet, 2),
+    ] {
+        for row in ROWS {
+            // The body declares the other network; the outputs are fine for the node.
+            let other_id = if node == NetworkId::Mainnet { 0 } else { 1 };
+            let b = build(row, node, byron_addr(None), None, Some(other_id));
+            let b = if node == NetworkId::Testnet {
+                build(row, node, byron_addr(Some(2)), None, Some(other_id))
+            } else {
+                b
+            };
+            let mut live = LedgerState::new(b.params.clone());
+            live.epochs.protocol_params = b.params.clone();
+            live.epoch_length = 100;
+            live.node_network = Some(node);
+            let path = dir.join(format!("{node:?}-{}.bin", row.pv));
+            live.save_snapshot(&path).unwrap();
+
+            let mut restored = LedgerState::load_snapshot(&path).unwrap();
+            restored.set_shelley_transition(0, 21_600, magic);
+            for (i, o) in &b.utxos {
+                restored.utxo.utxo_set.insert(i.clone(), o.clone());
+            }
+            let label = format!("{row:?} {node:?}");
+            assert_eq!(restored.node_network, Some(node), "{label}: network known");
+            let e = restored
+                .apply_block(
+                    &block_of(b.tx.clone(), row),
+                    BlockValidationMode::ValidateAll,
+                )
+                .expect_err(&format!("{label}: a restored ledger refuses the body id"));
+            assert!(
+                format!("{e:?}").contains("WrongNetworkInTxBody"),
+                "{label}: {e:?}"
+            );
+            assert!(restored.utxo.utxo_set.contains(&b.spent), "{label}");
+        }
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
