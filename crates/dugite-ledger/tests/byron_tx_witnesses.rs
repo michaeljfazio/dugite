@@ -752,3 +752,64 @@ fn an_address_claiming_the_other_type_with_the_witness_key_root_is_rejected() {
         "{e:?}"
     );
 }
+
+/// `UTxO/TxWitness.hs` L136-L140 `recoverSigData = hashDecoded atx`: a witness
+/// signs the hash of the ORIGINAL `Tx` bytes, not the transaction id
+/// (`UTxO/UTxO.hs` L176-L188 `txId`, a hash of the re-encoded `Tx`), and the two
+/// differ for a `Tx` whose output address is not canonically encoded.
+///
+/// Construction: the corpus holds no such transaction, so the stored id is set
+/// directly to a value that is not the raw-bytes hash. The real witnesses were
+/// signed over the raw bytes, so they must verify whatever `tx.hash` says.
+#[test]
+fn witnesses_sign_the_hash_of_the_original_tx_bytes_not_the_stored_id() {
+    let (block, i) = find_tx(is_vk);
+    let base = corpus_utxo();
+    let mut txs = block.transactions.clone();
+
+    let raw = txs[i]
+        .raw_body_cbor
+        .clone()
+        .expect("decoder keeps tx bytes");
+    assert_eq!(
+        txs[i].hash,
+        dugite_primitives::hash::blake2b_256(&raw),
+        "premise: the id is the raw-bytes hash before the test edits it"
+    );
+    txs[i].hash = Hash32::from_bytes([0xAB; 32]);
+    assert_ne!(txs[i].hash, dugite_primitives::hash::blake2b_256(&raw));
+
+    // Through the Byron block-apply path, ValidateAll: the witness stage must
+    // pass. A later stage may still look at the id, so only witness errors
+    // are excluded.
+    let mut utxo = base.clone();
+    if let Err(e) = apply_txs(&txs, &mut utxo, ByronApplyMode::ValidateAll, MAINNET_MAGIC) {
+        assert!(
+            !matches!(
+                e.reason,
+                ByronError::WitnessWrongSignature { .. } | ByronError::WitnessWrongKey { .. }
+            ),
+            "witnesses signed over the original bytes must verify: {e:?}"
+        );
+    }
+
+    // The other direction: leave the id as it was, but change the original
+    // bytes. The witnesses no longer sign them, so they are refused, even
+    // though the unchanged id is the hash the witnesses DID sign.
+    let mut txs = block.transactions.clone();
+    let id_before = txs[i].hash;
+    let n = txs[i].raw_body_cbor.as_ref().unwrap().len();
+    txs[i].raw_body_cbor.as_mut().unwrap()[n - 1] ^= 0x01;
+    assert_eq!(txs[i].hash, id_before);
+    let mut utxo = base;
+    let err = expect_err(apply_txs(
+        &txs,
+        &mut utxo,
+        ByronApplyMode::ValidateAll,
+        MAINNET_MAGIC,
+    ));
+    assert!(
+        matches!(err, ByronError::WitnessWrongSignature { sign_tag: 1, .. }),
+        "{err:?}"
+    );
+}

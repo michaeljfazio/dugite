@@ -23,7 +23,22 @@
 //!   `checkRedeemAddress`.
 //! * `UTxO/TxWitness.hs` L136-L140 `recoverSigData`: the signed datum is the
 //!   CBOR encoding of the tx hash, a 32-byte bytestring (`58 20 <hash>`), with
-//!   the hash taken over the ORIGINAL tx bytes.
+//!   the hash taken over the ORIGINAL tx bytes:
+//!
+//!   ```haskell
+//!   recoverSigData :: ATxAux ByteString -> Annotated TxSigData ByteString
+//!   recoverSigData atx = Annotated sigData (serialize' sigData)
+//!    where
+//!     sigData = TxSigData . hashDecoded . aTaTx $ atx
+//!   ```
+//!
+//!   `hashDecoded` hashes the annotation of `aTaTx`, the bytes of the `Tx`
+//!   (`[inputs, outputs, attributes]`) alone, not the `TxAux` and not the
+//!   witnesses. That is `Transaction::raw_body_cbor`, which the Byron decoder
+//!   fills with exactly that range. `Transaction::hash` is NOT used: it is the
+//!   transaction id (`UTxO/UTxO.hs` L176-L188 `txId = serializeCborHash` of the
+//!   decoded `Tx`), which is the hash of a re-encoding and can differ from the
+//!   hash of the original bytes when an output address is not canonical.
 //! * `Crypto/Signing/Tag.hs` L71-L75 (cardano-ledger `eras/byron/crypto`):
 //!   `SignTx -> "\x01" <> network`, `SignRedeemTx -> "\x02" <> network`, where
 //!   `network` is the CBOR encoding of the protocol magic id.
@@ -262,6 +277,22 @@ where
         outputs.push(out);
     }
 
+    // The hash of the ORIGINAL `Tx` bytes (`hashDecoded atx`), never
+    // `tx.hash` (the tx id). Witnesses without the bytes they sign cannot be
+    // checked: refuse rather than fall back to the id.
+    let sig_hash: [u8; 32] = if outputs.is_empty() || witnesses.is_empty() {
+        [0u8; 32]
+    } else {
+        match tx.raw_body_cbor.as_deref() {
+            Some(raw) => *dugite_primitives::hash::blake2b_256(raw).as_bytes(),
+            None => {
+                return Err(dec_err(
+                    "a Byron transaction with witnesses carries no original tx bytes",
+                ))
+            }
+        }
+    };
+
     let magic_cbor = network_magic_cbor(protocol_magic);
     // `zip`: truncates to the shorter of the two, as upstream.
     for (index, (out, witness)) in outputs.iter().zip(witnesses.iter()).enumerate() {
@@ -270,7 +301,7 @@ where
                 0x01u8,
                 dugite_crypto::byron::verify_xsig(
                     xpub,
-                    &signed_message(0x01, &magic_cbor, tx.hash.as_bytes()),
+                    &signed_message(0x01, &magic_cbor, &sig_hash),
                     sig,
                 ),
             ),
@@ -284,7 +315,7 @@ where
                     0x02u8,
                     dugite_crypto::byron::verify_xsig(
                         &padded,
-                        &signed_message(0x02, &magic_cbor, tx.hash.as_bytes()),
+                        &signed_message(0x02, &magic_cbor, &sig_hash),
                         sig,
                     ),
                 )
