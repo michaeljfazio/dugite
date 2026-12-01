@@ -197,6 +197,29 @@ pub(crate) fn mark_sparse_keyed_body_key(
     Ok(())
 }
 
+/// [`mark_body_key`] for a pre-Conway witness-set map (Shelley-Babbage `SparseKeyed`).
+///
+/// Shelley through Mary decode `ShelleyTxWitsRaw` (`Shelley/TxWits.hs` L242-253, name
+/// `"ShelleyTxWitsRaw"`); Alonzo and Babbage decode `AlonzoTxWitsRaw` at decoder version
+/// below 12 through `SparseKeyed "AlonzoTxWits"` (`Alonzo/TxWits.hs` L627-628). Both run
+/// `applyField` (`Coders.hs` L565-572, cardano-ledger rev 95b369053fd3): a key already
+/// seen is `duplicateKey name tag`, before the field is looked up or its value decoded, at
+/// every protocol version. The map keys are 0-8, so the `u64` bitmask covers every key a
+/// witness set can hold; a larger key is an unknown key and is refused by the caller.
+#[inline]
+pub(crate) fn mark_witness_set_key(
+    seen: &mut u64,
+    key: u64,
+    era: dugite_primitives::era::Era,
+) -> Result<(), SerializationError> {
+    use dugite_primitives::era::Era;
+    let type_name = match era {
+        Era::Byron | Era::Shelley | Era::Allegra | Era::Mary => "ShelleyTxWitsRaw",
+        _ => "AlonzoTxWits",
+    };
+    mark_body_key(seen, key, type_name)
+}
+
 // =========================================================================
 // Tests
 // =========================================================================
@@ -433,17 +456,15 @@ enum MetaKind {
 /// emits indefinite-length metadata maps on preview/preprod for some CIP-20
 /// message transactions (#673), and Haskell's `encodeMap` switches to the
 /// indefinite form above 23 entries (#932).
+///
+/// The label map is `Map Word64 Metadatum` (`decCBOR` -> `decodeMap`): a repeated label is
+/// refused from the reader's decoder version 9 and keeps the LAST value below it
+/// ([`Reader::read_decode_map`]). Inside a `Metadatum` a map is a list of pairs, so repeated keys
+/// there are never an error (`Metadata.hs` L62 `Map ![(Metadatum, Metadatum)]`, `decodeMapN` L240-257).
 pub fn read_metadata_map(
     r: &mut Reader<'_>,
 ) -> Result<BTreeMap<u64, TransactionMetadatum>, SerializationError> {
-    let mut result = BTreeMap::new();
-    r.for_each_map_entry(|r| {
-        let label = r.read_uint()?;
-        let value = read_metadatum(r)?;
-        result.insert(label, value);
-        Ok(())
-    })?;
-    Ok(result)
+    r.read_decode_map(|r| r.read_uint(), |r| read_metadatum(r))
 }
 
 #[cfg(test)]
