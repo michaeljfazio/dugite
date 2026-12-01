@@ -20758,8 +20758,10 @@ fn reconstruction_across_conway_fork_restores_ptr_stake_exclusion_from_anchor() 
 /// Base = a checkpoint taken BEFORE the fork block.
 #[test]
 fn reconstruction_across_conway_fork_restores_ptr_stake_exclusion_from_checkpoint() {
-    // Interval 1: a checkpoint after every delta, so the base for index 2+ is
-    // a checkpoint at or after index 0 and replay starts from pre-fork state.
+    // Interval 1: a checkpoint after every delta. `push` builds checkpoint 1
+    // from the pre-fork checkpoint 0 plus the fork delta, so reconstructing
+    // index 2+ starts from a checkpoint that already crossed the fork and
+    // index 1 replays the fork delta onto the pre-fork checkpoint.
     let (forward, seq, _hashes) = babbage_to_conway_seq(1, 3);
     for idx in 1..seq.len() {
         let r = seq.state_at_index(idx);
