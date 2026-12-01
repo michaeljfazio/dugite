@@ -141,6 +141,7 @@ fn ledger_for(genesis: &ShelleyGenesis, magic: u64) -> LedgerState {
         magic,
         21_600,
         20_000,
+        &std::collections::BTreeMap::new(),
     )
 }
 

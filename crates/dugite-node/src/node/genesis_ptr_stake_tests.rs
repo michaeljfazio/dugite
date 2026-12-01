@@ -45,8 +45,9 @@ fn genesis_with_pointer_fund() -> ShelleyGenesis {
     serde_json::from_str(&json).expect("genesis parses")
 }
 
-/// The ledger the node boots from for a chain at protocol version `pv`.
-fn boot(pv: u64) -> LedgerState {
+/// The ledger the node boots from for a chain at protocol version `pv`, with
+/// the config's `TestXHardForkAtEpoch` triggers.
+fn boot_with_triggers(pv: u64, triggers: &std::collections::BTreeMap<Era, u64>) -> LedgerState {
     let genesis = genesis_with_pointer_fund();
     let mut params = ProtocolParameters::mainnet_defaults();
     params.protocol_version_major = pv;
@@ -60,7 +61,13 @@ fn boot(pv: u64) -> LedgerState {
         42,
         0,
         1000,
+        triggers,
     )
+}
+
+/// The ledger the node boots from for a chain at protocol version `pv`.
+fn boot(pv: u64) -> LedgerState {
+    boot_with_triggers(pv, &Default::default())
 }
 
 fn block(era: Era, slot: u64, block_no: u64, prev: Hash32) -> Block {
@@ -131,10 +138,10 @@ fn babbage_genesis_boot_counts_a_pointer_fund() {
     assert_eq!(ledger.epochs.ptr_stake.values().sum::<u64>(), FUND);
 }
 
-/// Forward state equals `state_at_index(0)`, and the next stake distribution
-/// (the first epoch boundary) holds no pointer stake.
+/// Forward state equals `state_at_index` at every index, across the first
+/// epoch boundary.
 #[test]
-fn conway_genesis_forward_state_equals_reconstruction_and_snap_excludes_it() {
+fn conway_genesis_forward_state_equals_reconstruction() {
     let mut ledger = boot(10);
     let mut seq =
         dugite_ledger::ledger_seq::LedgerSeq::with_defaults(ledger.clone_without_utxos(), 100);
@@ -159,15 +166,47 @@ fn conway_genesis_forward_state_equals_reconstruction_and_snap_excludes_it() {
         );
         assert_eq!(r.epochs.ptr_stake, ledger.epochs.ptr_stake, "index {idx}");
     }
-    let mark = ledger
-        .epochs
-        .snapshots
-        .mark
-        .as_ref()
-        .expect("mark snapshot");
-    assert_eq!(
-        mark.stake_distribution.values().map(|l| l.0).sum::<u64>(),
-        0,
-        "the next stake distribution holds no pointer stake"
+    // Sanity only: this ledger has no pools or delegations and `pointer_map`
+    // is empty at PV >= 9, so a stake-distribution assertion could not go red.
+    // The exclusion is asserted above through `ptr_stake`, the flag, and the
+    // reconstruction.
+}
+
+/// Genesis at PV 10 whose Conway fork is configured for epoch 2
+/// (`TestConwayHardForkAtEpoch = 2`): the chain starts in Babbage, so the fund
+/// stays counted and the flag stays false until the real Babbage->Conway
+/// transition, which then excludes it.
+#[test]
+fn pv10_genesis_that_starts_in_babbage_keeps_the_fund_until_the_transition() {
+    let triggers: std::collections::BTreeMap<Era, u64> = [(Era::Conway, 2)].into_iter().collect();
+    let mut ledger = boot_with_triggers(10, &triggers);
+    assert!(
+        !ledger.epochs.ptr_stake_excluded,
+        "a chain whose Conway fork is at epoch 2 starts in Babbage"
     );
+    assert_eq!(ledger.epochs.ptr_stake.values().sum::<u64>(), FUND);
+
+    let b0 = block(Era::Babbage, 10, 1, Hash32::ZERO);
+    ledger
+        .apply_block(&b0, BlockValidationMode::ApplyOnly)
+        .expect("first Babbage block applies");
+    assert!(!ledger.epochs.ptr_stake_excluded);
+    assert_eq!(ledger.epochs.ptr_stake.values().sum::<u64>(), FUND);
+
+    // First block of epoch 2: the real Babbage->Conway transition.
+    let b1 = block(Era::Conway, 2 * EPOCH_LENGTH, 2, *b0.hash());
+    ledger
+        .apply_block(&b1, BlockValidationMode::ApplyOnly)
+        .expect("fork block applies");
+    assert!(ledger.epochs.ptr_stake_excluded);
+    assert!(ledger.epochs.ptr_stake.is_empty());
+}
+
+/// A Conway fork trigger at epoch 0 is a chain that starts in Conway.
+#[test]
+fn conway_trigger_at_epoch_zero_is_a_chain_that_starts_in_conway() {
+    let triggers: std::collections::BTreeMap<Era, u64> = [(Era::Conway, 0)].into_iter().collect();
+    let ledger = boot_with_triggers(10, &triggers);
+    assert!(ledger.epochs.ptr_stake_excluded);
+    assert!(ledger.epochs.ptr_stake.is_empty());
 }
