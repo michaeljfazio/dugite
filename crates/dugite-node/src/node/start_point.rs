@@ -268,15 +268,19 @@ pub(crate) fn current_prune_floor(
 /// their store snapshots. Nothing is removed without a floor: until a
 /// snapshot is final enough to start from, every newer one may become it.
 ///
-/// `keep_newest` is therefore a floor on retention, not a cap: every snapshot
-/// at or above the start point is kept too. A cap could not hold without
-/// freezing the start point. A snapshot becomes the start point only once it
-/// is k blocks deep, so it must outlive the roughly k/interval snapshots
-/// written after it; deleting down to N files would remove each one before
-/// it got that deep, and a restart would replay everything since the oldest
-/// survivor. Disk use is bounded by k instead: about `k * slot-time /
-/// interval` ledger files (mainnet: 2160 blocks, 72 minutes apart, so
-/// roughly ten) plus `keep_newest`, each with its UTxO store snapshot.
+/// `keep_newest` is therefore a minimum, not a cap: every snapshot at or
+/// above the start point is kept too. This is a deliberate trade for a fresh
+/// start point. A snapshot becomes the start point once it is k blocks deep,
+/// so keeping everything above the current one lets the start point trail the
+/// tip by about k blocks. (A hard cap is possible with a generational policy:
+/// keep the floor, the oldest snapshot above it, and the newest N, which is
+/// N + 2 files, at the price of a start point up to about 2k old. Naively
+/// keeping only the floor and the newest N is not such a policy: it deletes
+/// each snapshot before it gets k deep, so the start point never advances.)
+/// The file count at nominal density is about `slot-length / (2 f) + 1`
+/// (mainnet: about 11), each with its UTxO store snapshot. Restarts,
+/// epoch-boundary and shutdown snapshots, and a chain below nominal density
+/// all add to it; k + 1 is the only hard bound.
 ///
 /// Each ledger file goes before its store snapshot, so a crash part-way
 /// leaves at most a store snapshot without its ledger file, which is not a
@@ -436,16 +440,16 @@ mod tests {
         assert!(start_points(&[cand(50, Depth::Shallow)]).is_empty());
     }
 
-    /// What `--snapshot-max-retained` can and cannot bound.
+    /// What `--snapshot-max-retained` bounds: a minimum, with disk use set by k.
     ///
     /// A snapshot becomes the restart point only once it is k blocks deep, so
-    /// it has to survive the pruner for those k blocks of snapshots after it
-    /// was written. A cap on the TOTAL number of files (the newest N plus the
-    /// start point) would delete every snapshot long before it got that deep:
-    /// the start point would stay at the first one ever written and a restart
-    /// would replay everything since. The pruner therefore keeps every
-    /// snapshot at or above the start point, and `keep_newest` only adds to
-    /// that.
+    /// it has to survive the pruner until then. Keeping only the floor and the
+    /// newest N would delete every snapshot long before it got that deep: the
+    /// start point would stay at the first one ever written. The pruner keeps
+    /// every snapshot at or above the start point (a fresher start point than
+    /// a generational cap of floor + oldest-above-floor + newest N would give,
+    /// at the price of more files), and `keep_newest` only adds
+    /// to that.
     ///
     /// This drives the real `prune_snapshots` / `prune_floor` over a long
     /// timeline (a snapshot every `CADENCE` slots, k-deep meaning `DEPTH`
