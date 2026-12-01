@@ -19712,7 +19712,7 @@ fn pointer_stake_holds_only_the_funded_entry_after_block_apply() {
 
 /// `rebuild_stake_distribution` (startup, snapshot load, Mithril import)
 /// rebuilds `ptr_stake` from the UTxO set: it must drop a zero-coin output and
-/// purge a stale zero entry left by a pre-fix snapshot.
+/// leave the map holding only the non-zero pointers.
 #[test]
 fn pointer_stake_rebuild_holds_no_zero_entry() {
     let params = ProtocolParameters::mainnet_defaults();
@@ -19727,12 +19727,118 @@ fn pointer_stake_rebuild_holds_no_zero_entry() {
             instant_stake_test_output(pointer_stake_addr(*slot), *coin),
         );
     }
-    // Stale entries as an old snapshot would have carried them.
-    state.epochs.ptr_stake.insert(pointer_stake_ptr(2), 0);
-    state.epochs.ptr_stake.insert(pointer_stake_ptr(9), 0);
-
+    // The rebuild replaces `ptr_stake` wholesale, so stale entries seeded here
+    // would vanish with or without the zero guard and prove nothing. What this
+    // pins is the guard itself: the zero-coin output at pointer 2 is IN the
+    // UTxO set, so only the `coin > 0` check keeps it out of the rebuilt map.
     state.rebuild_stake_distribution();
 
     let expected: HashMap<_, _> = [(pointer_stake_ptr(1), 5_000_000u64)].into();
     assert_eq!(state.epochs.ptr_stake, expected);
+}
+
+// ---------------------------------------------------------------------------
+// Pointer stake through the collateral path (`is_valid = false`).
+//
+// cardano-ledger rev 95b369053fd3: `Alonzo/Rules/Utxo.hs` L794
+// `deleteInstantStake (UTxO utxoDel)` for the consumed collateral, and
+// `Babbage/Rules/Utxo.hs` L500-501 (delete, plus `addInstantStake (UTxO
+// collouts)` for the collateral return). Both go through
+// `applyUTxOShelleyInstantStake`, so the zero-dropping rule holds.
+// ---------------------------------------------------------------------------
+
+/// Apply one `is_valid = false` block. The collateral input is the ONLY UTxO at
+/// pointer 1 (5 ADA). The regular input sits at pointer 4 and is not consumed.
+/// `ret` is an optional collateral return to pointer 2 (Babbage only).
+fn pointer_collateral_apply_block(era: Era, pv_major: u64, ret: Option<u64>) -> LedgerState {
+    let mut params = ProtocolParameters::mainnet_defaults();
+    params.protocol_version_major = pv_major;
+    let mut state = LedgerState::new(params);
+    state.era = era;
+
+    let regular = TransactionInput {
+        transaction_id: Hash32::from_bytes([0xA4; 32]),
+        index: 0,
+    };
+    let collateral = TransactionInput {
+        transaction_id: Hash32::from_bytes([0xA1; 32]),
+        index: 0,
+    };
+    state.utxo.utxo_set.insert(
+        regular.clone(),
+        instant_stake_test_output(pointer_stake_addr(4), 7_000_000),
+    );
+    state.utxo.utxo_set.insert(
+        collateral.clone(),
+        instant_stake_test_output(pointer_stake_addr(1), 5_000_000),
+    );
+    state
+        .epochs
+        .ptr_stake
+        .insert(pointer_stake_ptr(4), 7_000_000);
+    state
+        .epochs
+        .ptr_stake
+        .insert(pointer_stake_ptr(1), 5_000_000);
+    state.epochs.needs_stake_rebuild = false;
+
+    let mut tx = make_invalid_tx_with_collateral(
+        Hash32::from_bytes([0xB1; 32]),
+        regular,
+        collateral,
+        ret.map(|c| instant_stake_test_output(pointer_stake_addr(2), c)),
+        None,
+    );
+    tx.era = era;
+    let mut block = make_test_block(50, 1, Hash32::ZERO, vec![tx]);
+    block.era = era;
+    block.header.protocol_version.major = pv_major;
+    state
+        .apply_block(&block, BlockValidationMode::ApplyOnly)
+        .unwrap();
+    // Control: the collateral was consumed, the regular input was not.
+    assert_eq!(state.utxo.utxo_set.len(), if ret.is_some() { 2 } else { 1 });
+    state
+}
+
+/// The collateral input is the only UTxO at its pointer: the entry is deleted,
+/// not left at 0, and the unconsumed regular input's pointer is untouched.
+#[test]
+fn pointer_stake_collateral_spend_to_zero_deletes_the_entry() {
+    for (era, pv) in [(Era::Alonzo, 6), (Era::Babbage, 7), (Era::Babbage, 8)] {
+        let state = pointer_collateral_apply_block(era, pv, None);
+        let expected: HashMap<_, _> = [(pointer_stake_ptr(4), 7_000_000u64)].into();
+        assert_eq!(
+            state.epochs.ptr_stake, expected,
+            "{era:?} pv{pv}: consumed collateral must delete its pointer entry"
+        );
+    }
+}
+
+/// A zero-coin collateral return to a pointer address creates no entry.
+#[test]
+fn pointer_stake_zero_coin_collateral_return_creates_no_entry() {
+    for pv in [7, 8] {
+        let state = pointer_collateral_apply_block(Era::Babbage, pv, Some(0));
+        let expected: HashMap<_, _> = [(pointer_stake_ptr(4), 7_000_000u64)].into();
+        assert_eq!(
+            state.epochs.ptr_stake, expected,
+            "Babbage pv{pv}: a zero-coin collateral return must create no entry"
+        );
+    }
+}
+
+/// Control: a funded collateral return does credit its pointer, so the arm is
+/// live and the two tests above are not vacuous.
+#[test]
+fn pointer_stake_funded_collateral_return_credits_its_pointer() {
+    for pv in [7, 8] {
+        let state = pointer_collateral_apply_block(Era::Babbage, pv, Some(1_000_000));
+        let expected: HashMap<_, _> = [
+            (pointer_stake_ptr(4), 7_000_000u64),
+            (pointer_stake_ptr(2), 1_000_000u64),
+        ]
+        .into();
+        assert_eq!(state.epochs.ptr_stake, expected, "Babbage pv{pv}");
+    }
 }

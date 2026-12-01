@@ -2135,6 +2135,13 @@ mod tests {
         if let Some(k) = add_key {
             certs.stake_distribution.stake_map.insert(k, Lovelace(coin));
         }
+        // A pointer-addressed output has its coin in `ptr_stake` (the map equals
+        // the per-pointer UTxO sum); seed it so the fixture is consistent.
+        if let StakeRouting::Pointer(ptr) =
+            stake_routing(&output.address, epochs.ptr_stake_excluded)
+        {
+            epochs.add_ptr_stake(ptr, coin);
+        }
 
         // Build a tx that spends the input and produces an identical output
         // (net zero stake change expected).
@@ -2163,7 +2170,12 @@ mod tests {
                 );
             }
             StakeRouting::Pointer(_) => {
-                // ptr_stake not pre-seeded in this test; just verify no panic.
+                // Spent and re-added: the pointer's stake is back to `coin`.
+                if let StakeRouting::Pointer(ptr) =
+                    stake_routing(&output.address, epochs.ptr_stake_excluded)
+                {
+                    assert_eq!(epochs.ptr_stake.get(&ptr).copied().unwrap_or(0), coin);
+                }
             }
             StakeRouting::None => {
                 // No routing: stake_map must be unchanged (empty).
@@ -2282,6 +2294,13 @@ mod tests {
             index: 0,
         };
         utxo.utxo_set.insert(input.clone(), output.clone());
+        // The map equals the per-pointer UTxO sum, so seed the seeded output.
+        let ptr = Pointer {
+            slot: 42,
+            tx_index: 1,
+            cert_index: 0,
+        };
+        epochs.add_ptr_stake(ptr, 4_000_000);
 
         let tx = make_tx(
             Hash32::from_bytes([0xeeu8; 32]),
@@ -2296,6 +2315,8 @@ mod tests {
             certs.stake_distribution.stake_map.is_empty(),
             "pointer address must not create credential stake_map entries"
         );
+        // Spent and re-created at the same pointer: back to the original.
+        assert_eq!(epochs.ptr_stake.get(&ptr), Some(&4_000_000));
     }
 
     // --- Duplicate input regression (the actual ep181 bug) ---
