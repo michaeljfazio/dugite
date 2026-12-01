@@ -424,11 +424,26 @@ impl EpochSubState {
     /// Subtract a spent UTxO output's coin from a pointer's deferred instant
     /// stake, deleting the entry when the result is zero (the `Just old` arm of
     /// `keepOrDeleteCompact`, `Stake.hs` lines 130-132).
+    ///
+    /// Two cases deliberately differ from Haskell: on an absent key Haskell's
+    /// `Map.alter` takes the `Nothing` arm and INSERTS the (wrapped) difference,
+    /// and on underflow it wraps (`Word64` subtraction). Here an absent key is
+    /// left alone and underflow saturates. Neither is reachable: the map equals
+    /// the per-pointer sum of the UTxO set's coin, and a spent output is in that
+    /// set, so a spent non-zero output always has an entry holding at least its
+    /// coin. A zero-coin output never has an entry, which is the one legitimate
+    /// absent-key case. The `debug_assert!` pins this in test builds.
     pub(crate) fn sub_ptr_stake(
         &mut self,
         ptr: &dugite_primitives::credentials::Pointer,
         coin: u64,
     ) {
+        debug_assert!(
+            coin == 0 || self.ptr_stake.get(ptr).is_some_and(|s| *s >= coin),
+            "ptr_stake out of step with the UTxO set: spending {coin} from {ptr:?}, \
+             map holds {:?}",
+            self.ptr_stake.get(ptr)
+        );
         if let Some(stake) = self.ptr_stake.get_mut(ptr) {
             *stake = stake.saturating_sub(coin);
             if *stake == 0 {
