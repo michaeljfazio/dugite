@@ -1823,4 +1823,128 @@ mod tests {
             "the script-locked UTxO is untouched by a refused submission"
         );
     }
+
+    // ── A collateral return over maxValSize is refused at admission ─────────
+    //
+    // cardano-ledger 95b369053fd3 `Babbage/Rules/Utxo.hs` L398-404: UTXO runs
+    // `validateOutputTooBigUTxO pp allOutputs`, and `allOutputs` includes the
+    // collateral return (`Babbage/TxBody.hs` L238-247). `validate_tx` is the
+    // one call behind N2C LocalTxSubmission and N2N TxSubmission2 admission.
+
+    /// A Conway tx whose only oversized value is its COLLATERAL RETURN (the
+    /// regular output is ADA-only), submitted through `validate_tx` against a
+    /// ledger with `maxValSize = max_val_size`. Returns the value's measured
+    /// size and the verdict.
+    fn submit_collateral_return_of_policies(
+        policies: u8,
+        max_val_size: u64,
+    ) -> (u64, Result<(), TxValidationError>) {
+        use dugite_primitives::network::NetworkId;
+
+        let mut value = dugite_primitives::value::Value::lovelace(90_000_000);
+        for i in 0..policies {
+            let mut policy = [0u8; 28];
+            policy[0] = i;
+            policy[1] = 0xFF;
+            value
+                .multi_asset
+                .entry(dugite_primitives::hash::Hash28::from_bytes(policy))
+                .or_default()
+                .insert(
+                    dugite_primitives::value::AssetName::new(vec![i; 4]).unwrap(),
+                    1,
+                );
+        }
+        let measured = dugite_serialization::encode_value(&value).len() as u64;
+
+        let mut params = ProtocolParameters::mainnet_defaults();
+        params.protocol_version_major = 10;
+        params.max_val_size = max_val_size;
+        let mut ledger_state = LedgerState::new(params.clone());
+        ledger_state.epochs.protocol_params = params;
+        let spend = txin(0x41);
+        let collateral = txin(0x42);
+        ledger_state
+            .utxo
+            .utxo_set
+            .insert(spend.clone(), txout(100_000_000));
+        let mut col_in = txout(100_000_000);
+        col_in.value.multi_asset = value.multi_asset.clone();
+        ledger_state
+            .utxo
+            .utxo_set
+            .insert(collateral.clone(), col_in);
+
+        let mut tx = {
+            let bytes = minimal_decodable_conway_tx_bytes();
+            dugite_serialization::decode_transaction(6, &bytes).expect("decode")
+        };
+        tx.body.inputs = vec![spend];
+        tx.body.outputs = vec![txout(95_000_000)];
+        tx.body.fee = Lovelace(5_000_000);
+        tx.body.collateral = vec![collateral];
+        tx.body.collateral_return = Some(dugite_primitives::transaction::TransactionOutput {
+            value,
+            ..txout(90_000_000)
+        });
+        let tx_bytes = dugite_serialization::encode_transaction(&tx);
+
+        let validator = LedgerTxValidator {
+            ledger: Arc::new(RwLock::new(ledger_state)),
+            slot_config: dugite_ledger::plutus::SlotConfig {
+                zero_time: 0,
+                zero_slot: 0,
+                slot_length: 1000,
+                safe_zone_horizon_slot: None,
+            },
+            metrics: Arc::new(crate::metrics::NodeMetrics::new()),
+            mempool: None,
+            network: NetworkId::Testnet,
+            era_history: Arc::new(RwLock::new(conway_era_history_for_test())),
+        };
+        (
+            measured,
+            validator.validate_tx(6 /* Conway wire era index */, &tx_bytes),
+        )
+    }
+
+    /// The `OutputValueTooLarge` numbers in a verdict, whether it came back as
+    /// the single failure or inside `Multiple`.
+    fn output_value_too_large(result: &Result<(), TxValidationError>) -> Option<(u64, u64)> {
+        fn find(e: &TxValidationError) -> Option<(u64, u64)> {
+            match e {
+                TxValidationError::OutputValueTooLarge { maximum, actual } => {
+                    Some((*maximum, *actual))
+                }
+                TxValidationError::Multiple(es) => es.iter().find_map(find),
+                _ => None,
+            }
+        }
+        result.as_ref().err().and_then(find)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn validate_tx_refuses_a_collateral_return_over_max_val_size() {
+        // 120 single-asset policies serialise to between 4000 and 5000 bytes.
+        let (measured, over) = submit_collateral_return_of_policies(120, measured_cap_below(120));
+        assert_eq!(
+            output_value_too_large(&over),
+            Some((measured - 1, measured)),
+            "a collateral return one byte over maxValSize must be refused; got {over:?}"
+        );
+        let (measured, at_cap) = submit_collateral_return_of_policies(120, measured);
+        assert_eq!(
+            output_value_too_large(&at_cap),
+            None,
+            "a collateral return exactly at maxValSize ({measured}) must not be refused \
+             for its size; got {at_cap:?}"
+        );
+    }
+
+    /// `maxValSize` that sits exactly one byte under the measured size of a
+    /// collateral return carrying `policies` policies.
+    fn measured_cap_below(policies: u8) -> u64 {
+        let (measured, _) = submit_collateral_return_of_policies(policies, u64::MAX);
+        measured - 1
+    }
 }
