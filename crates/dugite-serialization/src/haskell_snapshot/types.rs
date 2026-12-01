@@ -260,6 +260,13 @@ pub struct HaskellSnapShotPool {
     pub owners: Vec<Hash28>,
     pub relays: Vec<HaskellRelay>,
     pub metadata: Option<(String, Hash32)>,
+    /// `spssSelfDelegatedOwners` (`StakePoolSnapShot` field [2]): owners that
+    /// delegate to the pool, zero-stake ones included. Empty in the legacy
+    /// `StakePoolParams` layout, which does not carry it.
+    pub self_delegated_owners: Vec<Hash28>,
+    /// `spssNumDelegators` (`StakePoolSnapShot` field [8]), counted from the
+    /// pool's unfiltered delegator set. `None` in the legacy layout.
+    pub num_delegators: Option<u64>,
 }
 
 /// Governance state decoded from `ConwayGovState array(7)`.

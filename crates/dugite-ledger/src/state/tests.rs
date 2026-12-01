@@ -17474,6 +17474,8 @@ fn test_from_haskell_snapshot_backfills_snapshot_pool_owners_issue_668() {
         owners: vec![],
         relays: vec![],
         metadata: None,
+        self_delegated_owners: vec![],
+        num_delegators: None,
     };
     hs.new_epoch_state
         .snapshots
@@ -19484,4 +19486,76 @@ fn mark_snapshot_genesis_seed_matches() {
     let mark = f.state.epochs.snapshots.mark.clone().expect("genesis mark");
     assert_zero_stake_mark(&f, &mark, false);
     assert!(f.state.epochs.snapshots.set.is_some());
+}
+
+/// `recompute_snapshot_pool_stakes` runs at every startup and rebuilds
+/// `pool_stake` from `delegations` (which holds only credentials with stake).
+/// A pool whose delegators all hold nothing must keep its `Some(0)` entry in
+/// mark, set and go, exactly as when the snapshot was first built.
+#[test]
+fn recompute_snapshot_pool_stakes_keeps_the_zero_stake_pool_entry() {
+    let mut f = zero_stake_mark_state(false);
+    zero_stake_cross_boundary(&mut f, Era::Conway);
+    // Fill set and go too, as a node that has run for two more epochs would.
+    let mark = f.state.epochs.snapshots.mark.clone().unwrap();
+    f.state.epochs.snapshots.set = Some(mark.clone());
+    f.state.epochs.snapshots.go = Some(mark);
+
+    f.state.recompute_snapshot_pool_stakes();
+
+    for (name, snap) in [
+        ("mark", &f.state.epochs.snapshots.mark),
+        ("set", &f.state.epochs.snapshots.set),
+        ("go", &f.state.epochs.snapshots.go),
+    ] {
+        let snap = snap.as_ref().unwrap();
+        assert_eq!(
+            snap.pool_stake.get(&f.pool_q),
+            Some(&Lovelace(0)),
+            "{name}: Q keeps its zero entry after the startup recompute"
+        );
+        assert_eq!(snap.pool_stake.get(&f.pool_p), Some(&Lovelace(5_000_000)));
+    }
+}
+
+/// A cardano-node >= 11.0.1 snapshot carries `spssNumDelegators` and
+/// `spssSelfDelegatedOwners`; a pool with delegators but no stake gets a zero
+/// `pool_stake` entry. A legacy-layout pool (`num_delegators: None`) is derived.
+#[test]
+fn haskell_snapshot_import_carries_delegator_facts() {
+    use dugite_serialization::haskell_snapshot::types::{HaskellSnapShot, HaskellSnapShotPool};
+    let pool_q = Hash28::from_bytes([0x92; 28]);
+    let pool_legacy = Hash28::from_bytes([0x93; 28]);
+    let owner = Hash28::from_bytes([0xA3; 28]);
+    let mk = |num: Option<u64>, owners: Vec<Hash28>| HaskellSnapShotPool {
+        vrf_hash: Hash32::from_bytes([0x83; 32]),
+        pledge: 0,
+        cost: 340_000_000,
+        margin_num: 1,
+        margin_den: 100,
+        reward_account: vec![0xe0; 29],
+        owners: vec![],
+        relays: vec![],
+        metadata: None,
+        self_delegated_owners: owners,
+        num_delegators: num,
+    };
+    let mut pool_params = std::collections::HashMap::new();
+    pool_params.insert(pool_q, mk(Some(1), vec![owner]));
+    pool_params.insert(pool_legacy, mk(None, vec![]));
+    let hs = HaskellSnapShot {
+        stake: Default::default(),
+        delegations: Default::default(),
+        pool_params,
+    };
+    let snap = convert_stake_snapshot(&hs, EpochNo(5), &HashMap::new());
+    assert_eq!(snap.pool_num_delegators.get(&pool_q), Some(&1));
+    assert_eq!(
+        snap.pool_self_delegated_owners.get(&pool_q),
+        Some(&vec![owner])
+    );
+    assert_eq!(snap.pool_stake.get(&pool_q), Some(&Lovelace(0)));
+    // Legacy pool: no wire facts and no active delegator, so nothing derived.
+    assert_eq!(snap.pool_num_delegators.get(&pool_legacy), None);
+    assert_eq!(snap.pool_stake.get(&pool_legacy), None);
 }
