@@ -172,7 +172,6 @@ fn run(rule: &str, known_over_acceptance: &[&str], decode: &dyn Fn(&[u8]) -> Res
 /// those bytes there and dugite now does as well.
 const BLOCK_OVER_ACCEPTED: &[&str] = &[
     "manual-invalid/auxiliary-data-key-past-transaction-index.input.cbor",
-    "manual-invalid/auxiliary-data-key-twice.input.cbor",
     "manual-invalid/invalid-transactions-repeated.input.cbor",
     "manual-invalid/invalid-transactions-unsorted.input.cbor",
 ];
