@@ -3077,4 +3077,21 @@ mod tests {
         // The ActiveStake half still holds only the credential with stake.
         assert_eq!(data.stake_entries.len(), 1);
     }
+
+    /// The startup `recompute_snapshot_pool_stakes` rebuilds `pool_stake` from the
+    /// non-zero `delegations`; Q (stake 0, one delegator) must still be in
+    /// PoolDistr afterwards, as on a node that never restarted.
+    #[test]
+    fn pool_distr_keeps_the_zero_stake_pool_after_the_startup_recompute() {
+        let (snap, _, pool_q) = zero_stake_delegator_snapshot();
+        let mut ls = LedgerState::new(ProtocolParameters::mainnet_defaults());
+        ls.epochs.snapshots.set = Some(snap);
+        ls.recompute_snapshot_pool_stakes();
+        let (entries, _) = build_pool_distr(ls.epochs.snapshots.set.as_ref().unwrap());
+        let q = entries
+            .iter()
+            .find(|e| e.pool_id == pool_q.as_ref())
+            .expect("Q is still in PoolDistr after the recompute");
+        assert_eq!((q.stake, q.delegator_count), (0, 1));
+    }
 }

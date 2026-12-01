@@ -3964,15 +3964,31 @@ fn convert_stake_snapshot(
         snapshot_pool_params.insert(*pool_id, reg);
     }
 
-    // The Haskell wire form carries only the non-zero `ActiveStake`, so a
-    // zero-stake delegator is invisible here: these two fields are derived
-    // from the active delegators and are exact only for snapshots dugite
-    // built itself.
-    let (pool_num_delegators, pool_self_delegated_owners) = pool_delegator_data(
+    // `StakePoolSnapShot` carries `spssNumDelegators` and
+    // `spssSelfDelegatedOwners` (counted from the pool's unfiltered delegator
+    // set), so a cardano-node >= 11.0.1 snapshot supplies them exactly, and a
+    // pool with delegators but no stake keeps a zero `pool_stake` entry. The
+    // legacy `StakePoolParams` layout (<= 10.6.2) carries neither: for those
+    // pools only, derive them from the active (non-zero) delegators.
+    let (mut pool_num_delegators, mut pool_self_delegated_owners) = pool_delegator_data(
         delegations.values(),
         |k| delegations.get(k),
         &snapshot_pool_params,
     );
+    for (pool_id, pool) in &snap.pool_params {
+        let Some(n) = pool.num_delegators else {
+            continue;
+        };
+        pool_num_delegators.remove(pool_id);
+        pool_self_delegated_owners.remove(pool_id);
+        if n > 0 {
+            pool_num_delegators.insert(*pool_id, n);
+            pool_stake.entry(*pool_id).or_insert(Lovelace(0));
+        }
+        if !pool.self_delegated_owners.is_empty() {
+            pool_self_delegated_owners.insert(*pool_id, pool.self_delegated_owners.clone());
+        }
+    }
     StakeSnapshot {
         epoch,
         pool_num_delegators,
