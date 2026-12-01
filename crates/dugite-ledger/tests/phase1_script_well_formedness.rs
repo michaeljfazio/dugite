@@ -35,7 +35,7 @@ use dugite_ledger::plutus::SlotConfig;
 use dugite_ledger::state::{BlockValidationMode, LedgerState};
 use dugite_ledger::utxo::UtxoSet;
 use dugite_ledger::validation::{validate_transaction_with_context, ValidationError};
-use dugite_primitives::address::{Address, ByronAddress, EnterpriseAddress};
+use dugite_primitives::address::{Address, EnterpriseAddress};
 use dugite_primitives::block::{Block, BlockHeader, OperationalCert, ProtocolVersion, VrfOutput};
 use dugite_primitives::credentials::Credential;
 use dugite_primitives::era::Era;
@@ -51,6 +51,9 @@ use dugite_serialization::{compute_script_data_hash, decode_transaction};
 use dugite_uplc::term::{BuiltinId, Constant, Term, TypeTag};
 use dugite_uplc::Program;
 use minicbor::Encoder;
+
+#[path = "common/byron_fixture.rs"]
+mod byron_fixture;
 
 const BABBAGE_ERA_ID: u16 = 5;
 const CONWAY_ERA_ID: u16 = 6;
@@ -121,10 +124,8 @@ fn constr_with_fields(n: usize) -> Term {
 
 fn byron_out(lovelace: u64) -> TransactionOutput {
     TransactionOutput {
-        // Payload with no extractable root: no bootstrap witness is required.
-        address: Address::Byron(ByronAddress {
-            payload: vec![0x82, 0x00, 0x01],
-        }),
+        // A real Byron address: the tx must carry `byron_fixture::witness`.
+        address: byron_fixture::address(),
         value: Value::lovelace(lovelace),
         datum: OutputDatum::None,
         script_ref: None,
@@ -193,7 +194,7 @@ enum Place {
 
 const REF_INPUT_ID: [u8; 32] = [0x3A; 32];
 
-/// A tx that spends one Byron UTxO (no witness needed) and carries
+/// A tx that spends one Byron UTxO (witnessed by the fixture key) and carries
 /// `ref_script = (lang, bytes)` on the output named by `place`. With
 /// `ref_input`, it also lists `REF_INPUT_ID` as a REFERENCE input. No script
 /// runs, so only phase 1 speaks. `salt` makes each tx's hash distinct.
@@ -283,6 +284,16 @@ fn ref_script_ledger_with(
         utxo_set.insert(input, output);
     }
     (ledger, utxo_set)
+}
+
+/// Decode a tx built by this file's builders and attach the vkey witness that
+/// covers the fixture Byron address its inputs (and collateral) sit at.
+fn decode_spending_byron(era_id: u16, cbor: &[u8]) -> Transaction {
+    let mut tx = decode_transaction(era_id, cbor).expect("decode");
+    tx.witness_set
+        .vkey_witnesses
+        .push(byron_fixture::witness(&tx.hash));
+    tx
 }
 
 fn block_of(tx: Transaction, era: Era, pv: u64) -> Block {
@@ -377,7 +388,7 @@ struct Case {
 fn ref_case_failures(case: &Case, place: Place, salt: u64) -> Vec<String> {
     let mut failures = Vec::new();
     let cbor = build_ref_script_tx_cbor(Some((case.lang, &case.script)), place, false, salt);
-    let tx = decode_transaction(era_id_for(case.pv), &cbor).expect("decode");
+    let tx = decode_spending_byron(era_id_for(case.pv), &cbor);
     let carried = match place {
         Place::Output => tx.body.outputs[0].script_ref.is_some(),
         Place::CollateralReturn => tx
@@ -805,7 +816,7 @@ fn malformed_script_on_a_reference_input_is_not_rechecked() {
     // Garbage that is not even a CBOR bytestring: malformed at every PV.
     let garbage = ScriptRef::PlutusV2(vec![0xff, 0x00, 0x01]);
     let cbor = build_ref_script_tx_cbor(None, Place::Output, true, 800);
-    let tx = decode_transaction(era_id_for(pv), &cbor).expect("decode");
+    let tx = decode_spending_byron(era_id_for(pv), &cbor);
     assert_eq!(
         tx.body.reference_inputs.len(),
         1,
@@ -958,7 +969,7 @@ mod witness {
     ) -> Vec<String> {
         let mut failures = Vec::new();
         let cbor = build_tx_cbor(pv, lang, script, salt);
-        let tx = decode_transaction(era_id_for(pv), &cbor).expect("decode");
+        let tx = decode_spending_byron(era_id_for(pv), &cbor);
         let carried = match lang {
             3 => tx.witness_set.plutus_v3_scripts.len(),
             _ => tx.witness_set.plutus_v2_scripts.len(),
