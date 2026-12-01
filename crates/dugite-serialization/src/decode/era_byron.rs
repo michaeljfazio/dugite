@@ -62,7 +62,7 @@
 use crate::decode::helpers::read_hash32;
 use crate::decode::reader::Reader;
 use crate::error::SerializationError;
-use dugite_primitives::address::Address;
+use dugite_primitives::address::{Address, ByronAddress};
 use dugite_primitives::block::{
     Block, BlockHeader, ByronBlockAux, ByronDlgCert, ByronParamsUpdate, ByronUpdProposal,
     ByronUpdVote, OperationalCert, ProtocolVersion, VrfOutput,
@@ -202,7 +202,27 @@ fn read_byron_tx_input(r: &mut Reader<'_>) -> Result<TransactionInput, Serializa
 /// Byron outputs use the format:
 /// `tx_out = [address, amount]`
 /// where `address = [addr_payload, crc32]` (a 2-element array).
+#[cfg(test)]
 fn read_byron_tx_output(r: &mut Reader<'_>) -> Result<TransactionOutput, SerializationError> {
+    read_byron_tx_output_spanned(r, &mut Vec::new())
+}
+
+/// A Byron output address whose wire bytes differ from the canonical
+/// re-encoding Haskell stores: `(start, end)` of the original bytes within the
+/// transaction, and the canonical bytes that replace them.
+type AddressRewrite = (usize, usize, Vec<u8>);
+
+/// [`read_byron_tx_output`], recording in `rewrites` where the address is not
+/// already in canonical form.
+///
+/// The address is decoded the way the Byron era decodes it (any outer array
+/// head, see [`dugite_primitives::address::ByronAddress::from_byron_era_wire_bytes`]),
+/// NOT with the Shelley-onwards `Address::from_bytes` that requires header
+/// `0x82`. The output carries the canonical bytes Byron's UTxO stores.
+fn read_byron_tx_output_spanned(
+    r: &mut Reader<'_>,
+    rewrites: &mut Vec<AddressRewrite>,
+) -> Result<TransactionOutput, SerializationError> {
     // [address, coin]
     let arr_len = r.read_array_header()?;
     match arr_len {
@@ -213,27 +233,54 @@ fn read_byron_tx_output(r: &mut Reader<'_>) -> Result<TransactionOutput, Seriali
             ));
         }
     }
-    // Skip address — read raw bytes of the address CBOR
-    // Byron address is a 2-element array [addr_payload, crc32]
-    // We capture the raw bytes for the Address type.
+    // Capture the raw bytes of the address CBOR (a CRC-protected array(2)).
     let addr_start = r.position();
     r.skip()?;
+    let addr_end = r.position();
     let addr_raw = r.slice_from(addr_start).to_vec();
 
     let amount = r.read_uint()?;
 
-    // Parse address from raw CBOR bytes.
-    let address = Address::from_bytes(&addr_raw)
+    let byron = ByronAddress::from_byron_era_wire_bytes(&addr_raw)
         .map_err(|e| SerializationError::InvalidData(format!("byron output address: {e}")))?;
+    if byron.payload != addr_raw {
+        rewrites.push((addr_start, addr_end, byron.payload.clone()));
+    }
 
     Ok(TransactionOutput {
-        address,
+        address: Address::Byron(byron),
         value: Value::lovelace(amount),
         datum: OutputDatum::None,
         script_ref: None,
         is_legacy: true,
         raw_cbor: None,
     })
+}
+
+/// The Byron transaction id.
+///
+/// cardano-ledger rev 95b369053fd3 `Cardano/Chain/UTxO/UTxO.hs` L187-188:
+/// `txOutputUTxO` keys a transaction's outputs by `txId = serializeCborHash`
+/// of the DECODED `Tx`, i.e. the hash of its re-encoding, not of the bytes in
+/// the block. (The block's `TxProof` and the witness signatures use the
+/// original bytes: `recoverTxProof` / `recoverSigData`.) The two coincide for
+/// every canonically encoded transaction. When an output address was not
+/// canonical, the id is the hash of the transaction with each such address
+/// replaced by its canonical form. This does not re-encode any other part of
+/// the transaction.
+fn byron_tx_id(raw_tx_cbor: &[u8], rewrites: &[AddressRewrite]) -> Hash32 {
+    if rewrites.is_empty() {
+        return blake2b_256(raw_tx_cbor);
+    }
+    let mut spliced = Vec::with_capacity(raw_tx_cbor.len());
+    let mut at = 0;
+    for (start, end, canonical) in rewrites {
+        spliced.extend_from_slice(&raw_tx_cbor[at..*start]);
+        spliced.extend_from_slice(canonical);
+        at = *end;
+    }
+    spliced.extend_from_slice(&raw_tx_cbor[at..]);
+    blake2b_256(&spliced)
 }
 
 /// Decode a single Byron transaction from its raw CBOR bytes.
@@ -246,7 +293,6 @@ fn decode_byron_tx(
     raw_tx_cbor: &[u8],
     _raw_witness_cbor: &[u8],
 ) -> Result<Transaction, SerializationError> {
-    let tx_hash = blake2b_256(raw_tx_cbor);
     let mut r = Reader::new(raw_tx_cbor);
 
     // [inputs, outputs, attributes]
@@ -269,7 +315,10 @@ fn decode_byron_tx(
     let inputs = r.read_array(read_byron_tx_input)?;
 
     // Outputs: definite or indefinite array of tx_out
-    let outputs: Vec<TransactionOutput> = r.read_array(read_byron_tx_output)?;
+    let mut rewrites: Vec<AddressRewrite> = Vec::new();
+    let outputs: Vec<TransactionOutput> =
+        r.read_array(|r| read_byron_tx_output_spanned(r, &mut rewrites))?;
+    let tx_hash = byron_tx_id(raw_tx_cbor, &rewrites);
 
     // Attributes: map (usually empty)
     r.skip()?;
@@ -1592,12 +1641,9 @@ mod tests {
         assert_eq!(out.value.coin.0, 1_000_000);
     }
 
-    /// The Byron era's own output decoder goes through `Address::from_bytes`,
-    /// the same strict decode as every later era: a bad CRC, a wrong envelope
-    /// and an unstructured address are all refused. It is not identical to
-    /// Haskell inside a Byron block: Haskell's `enforceSize 2` accepts a
-    /// non-minimal outer array head (`98 02 ..`) there, while `from_bytes`
-    /// requires header `0x82`. That older gap is tracked in #1378.
+    /// The Byron era's own output decoder refuses a bad CRC, a wrong envelope
+    /// and an unstructured address, but accepts any width of the outer array
+    /// head (see `byron_era_accepts_a_non_minimal_outer_array_head`).
     #[test]
     fn read_byron_tx_output_rejects_a_malformed_address() {
         let good = hex::decode(REAL_ADDR_HEX).unwrap();
@@ -1618,6 +1664,64 @@ mod tests {
         let data = byron_tx_out_with_address(&[0x82, 0x00, 0x01]);
         let mut r = Reader::new(&data);
         assert!(read_byron_tx_output(&mut r).is_err(), "82 00 01");
+    }
+
+    /// `REAL_ADDR_HEX` with its outer `82` written as `98 02`.
+    fn wide_head_addr() -> Vec<u8> {
+        let mut a = hex::decode(REAL_ADDR_HEX).unwrap();
+        assert_eq!(a[0], 0x82);
+        a.splice(0..1, [0x98, 0x02]);
+        a
+    }
+
+    /// A Byron tx `[[input], [output], {}]` paying `address_cbor`.
+    fn byron_tx_paying(address_cbor: &[u8]) -> Vec<u8> {
+        let mut inner = vec![0x82];
+        inner.extend(cbor_bytes(&[0x11; 32]));
+        inner.push(0x00);
+        let mut tx = vec![0x83, 0x81, 0x82, 0x00, 0xd8, 0x18];
+        tx.extend(cbor_bytes(&inner));
+        tx.push(0x81);
+        tx.extend(byron_tx_out_with_address(address_cbor));
+        tx.push(0xa0);
+        tx
+    }
+
+    /// Haskell, Byron era: `decodeCrcProtected`'s `enforceSize` is a plain
+    /// `decodeListLen`, so `98 02 ..` decodes. The output then carries the
+    /// canonical `82 ..` bytes Byron's UTxO stores (`toCompactAddress`).
+    #[test]
+    fn byron_era_accepts_a_non_minimal_outer_array_head() {
+        let wide = wide_head_addr();
+        let data = byron_tx_out_with_address(&wide);
+        let out = read_byron_tx_output(&mut Reader::new(&data)).expect("Byron era accepts 98 02");
+        let Address::Byron(b) = &out.address else {
+            panic!("expected Byron")
+        };
+        assert_eq!(b.payload, hex::decode(REAL_ADDR_HEX).unwrap());
+        // Shelley onwards, the same bytes are not an address at all.
+        assert!(Address::from_bytes(&wide).is_err());
+    }
+
+    /// The id of the transaction is the hash of its RE-ENCODING
+    /// (`txOutputUTxO`, `txId = serializeCborHash`): a transaction carrying the
+    /// wide address has the id of the same transaction carrying the canonical
+    /// one, so a later spend that names that id finds the output.
+    #[test]
+    fn byron_tx_with_wide_address_has_the_canonical_transactions_id() {
+        let wide_bytes = byron_tx_paying(&wide_head_addr());
+        let wide = decode_byron_tx(&wide_bytes, &[]).unwrap();
+        let canon_bytes = byron_tx_paying(&hex::decode(REAL_ADDR_HEX).unwrap());
+        let canon = decode_byron_tx(&canon_bytes, &[]).unwrap();
+        assert_eq!(wide.hash, canon.hash);
+        assert_eq!(
+            canon.hash,
+            blake2b_256(&canon_bytes),
+            "canonical: unchanged rule"
+        );
+        assert_ne!(wide.hash, blake2b_256(&wide_bytes));
+        // The block's own bytes are what is sized and kept.
+        assert_eq!(wide.raw_cbor.as_deref(), Some(&wide_bytes[..]));
     }
 
     // ── decode_byron_tx_standalone ────────────────────────────────────────
