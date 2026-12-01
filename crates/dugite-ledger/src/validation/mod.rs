@@ -1097,6 +1097,15 @@ pub enum ValidationError {
     MissingRawCbor,
     #[error("Plutus transaction missing slot configuration for script evaluation")]
     MissingSlotConfig,
+    /// UTXOS fails an `is_valid = false` transaction whose scripts all pass with
+    /// `ValidationTagMismatch (IsValid False) PassedUnexpectedly`, and a
+    /// transaction with no redeemers has no script to fail, so it always fails
+    /// (`evalPlutusScripts [] = mempty = Passes []`). Needs no evaluator.
+    #[error(
+        "ValidationTagMismatch (IsValid False) PassedUnexpectedly: the transaction declares \
+         is_valid=false but has no redeemers, so there is no script that could fail"
+    )]
+    InvalidTxHasNothingToEvaluate,
     /// The tx body `is_valid` flag does not match the Phase-2 Plutus evaluation
     /// result.
     ///
@@ -2605,6 +2614,164 @@ pub enum ValidationError {
     },
 }
 
+impl ValidationError {
+    /// `true` when this failure comes from a rule that Haskell's LEDGER rule
+    /// runs only for an `IsValid True` transaction: the certificate rules
+    /// (DELEGS/CERTS/DELEG/POOL/GOVCERT), the governance rule (GOV), the
+    /// pre-Conway protocol-parameter-update rule (PPUP, inside UTXOS) and the
+    /// Conway `IsValid True` LEDGER checks (treasury value, per-transaction
+    /// reference-script size, withdrawal delegation and completeness).
+    ///
+    /// `false` for everything UTXOW, UTXO and UTXOS raise, which Haskell runs
+    /// for both tags, and for the failures that are decode-time properties of
+    /// the transaction itself (era gating, a pool margin outside `[0, 1]`, a
+    /// malformed pool reward account).
+    ///
+    /// The match is exhaustive on purpose. Adding a [`ValidationError`] variant
+    /// does not compile until it is placed in one group or the other, so a new
+    /// predicate cannot silently reach an `is_valid = false` transaction (or
+    /// silently skip one). `validate_transaction_with_pools` asserts, in debug
+    /// builds, that it never returns a failure for which this is `true` when
+    /// the transaction is `is_valid = false`.
+    ///
+    /// Sources (cardano-ledger f649f9751074d2ab3de033fc3912f29c9862c1f5):
+    /// `eras/alonzo/impl/src/Cardano/Ledger/Alonzo/Rules/Ledger.hs` L119-139
+    /// (Alonzo, reused by Babbage in
+    /// `eras/babbage/impl/src/Cardano/Ledger/Babbage/Rules/Ledger.hs` L108),
+    /// `eras/conway/impl/src/Cardano/Ledger/Conway/Rules/Ledger.hs` L360-440,
+    /// `eras/alonzo/impl/src/Cardano/Ledger/Alonzo/Rules/Utxos.hs` L159-245.
+    pub fn runs_only_for_valid_tx(&self) -> bool {
+        match self {
+            Self::RefScriptsSizeTooBig { .. }
+            | Self::TreasuryValueMismatch { .. }
+            | Self::UnelectedCommitteeMember { .. }
+            | Self::CommitteeHasPreviouslyResigned { .. }
+            | Self::WdrlNotDelegatedToDRep { .. }
+            | Self::MalformedProposal { .. }
+            | Self::DisallowedVoters { .. }
+            | Self::DisallowedVotesDuringBootstrap { .. }
+            | Self::DisallowedProposalDuringBootstrap { .. }
+            | Self::TreasuryWithdrawalReturnAccountsDoNotExist { .. }
+            | Self::VotersDoNotExist { .. }
+            | Self::GovActionsDoNotExist { .. }
+            | Self::InvalidPrevGovActionId { .. }
+            | Self::ProposalCantFollow { .. }
+            | Self::UnelectedCommitteeVoters { .. }
+            | Self::VotingOnExpiredGovAction { .. }
+            | Self::ProposalReturnAccountDoesNotExist { .. }
+            | Self::ProposalProcedureNetworkIdMismatch { .. }
+            | Self::TreasuryWithdrawalsNetworkIdMismatch { .. }
+            | Self::ZeroTreasuryWithdrawals { .. }
+            | Self::ConflictingCommitteeUpdate { .. }
+            | Self::ExpirationEpochTooSmall { .. }
+            | Self::TxRefScriptSizeTooLarge { .. }
+            | Self::PoolRetirementTooLate { .. }
+            | Self::PoolRetirementTooEarly { .. }
+            | Self::WrongNetworkPool { .. }
+            | Self::StakeRegistrationDepositMismatch { .. }
+            | Self::ZeroWithdrawal { .. }
+            | Self::WithdrawalsNotInRewardsCERTS { .. }
+            | Self::ConwayWithdrawalsMissingAccounts { .. }
+            | Self::ConwayIncompleteWithdrawals { .. }
+            | Self::StakeKeyHasNonZeroBalance { .. }
+            | Self::StakeDeregistrationRefundMismatch { .. }
+            | Self::StakeKeyAlreadyRegistered { .. }
+            | Self::StakeKeyNotRegisteredForDeregistration { .. }
+            | Self::DelegateePoolNotRegistered { .. }
+            | Self::StakePoolNotRegisteredForRetirement { .. }
+            | Self::DelegateeDRepNotRegistered { .. }
+            | Self::StakeKeyNotRegisteredForDelegation { .. }
+            | Self::DRepAlreadyRegistered { .. }
+            | Self::DRepIncorrectDeposit { .. }
+            | Self::DRepNotRegistered { .. }
+            | Self::DRepIncorrectRefund { .. }
+            | Self::ProposalDepositIncorrect { .. }
+            | Self::VrfKeyHashAlreadyRegistered { .. }
+            | Self::StakePoolCostTooLow { .. }
+            | Self::PoolRewardAccountWrongNetwork { .. }
+            | Self::InvalidGuardrailsScriptHash { .. }
+            | Self::PoolMedataHashTooBig { .. }
+            | Self::MIRCertificateTooLateInEpoch { .. }
+            | Self::InsufficientForInstantaneousRewards { .. }
+            | Self::MIRTransferNotCurrentlyAllowed
+            | Self::MIRNegativesNotCurrentlyAllowed
+            | Self::MIRProducesNegativeUpdate { .. }
+            | Self::InsufficientForTransferDELEG { .. }
+            | Self::MIRNegativeTransfer { .. }
+            | Self::NonGenesisUpdatePPUP { .. }
+            | Self::PPUpdateWrongEpoch { .. }
+            | Self::PVCannotFollowPPUP { .. } => true,
+            Self::NoInputs
+            | Self::InputNotFound(..)
+            | Self::ValueNotConserved { .. }
+            | Self::FeeTooSmall { .. }
+            | Self::OutputTooSmall { .. }
+            | Self::TxTooLarge { .. }
+            | Self::MissingRequiredSigner(..)
+            | Self::MissingWitness(..)
+            | Self::TtlExpired { .. }
+            | Self::NotYetValid { .. }
+            | Self::InvalidTxHasNothingToEvaluate
+            | Self::ScriptFailed(..)
+            | Self::InsufficientCollateral { .. }
+            | Self::TooManyCollateralInputs { .. }
+            | Self::CollateralNotFound(..)
+            | Self::CollateralHasTokens(..)
+            | Self::CollateralMismatch { .. }
+            | Self::ReferenceInputNotFound(..)
+            | Self::ReferenceInputOverlapsInput(..)
+            | Self::ReferenceInputsNotDisjointFromInputs(..)
+            | Self::MultiAssetNotConserved { .. }
+            | Self::InvalidMint
+            | Self::ExUnitsExceeded
+            | Self::ScriptDataHashMismatch { .. }
+            | Self::UnexpectedScriptDataHash
+            | Self::MissingScriptDataHash
+            | Self::DuplicateInput(..)
+            | Self::NativeScriptFailed { .. }
+            | Self::InvalidWitnessSignature(..)
+            | Self::NetworkMismatch { .. }
+            | Self::AuxiliaryDataHashWithoutData
+            | Self::AuxiliaryDataWithoutHash
+            | Self::BlockExUnitsExceeded { .. }
+            | Self::OutputValueTooLarge { .. }
+            | Self::MissingRawCbor
+            | Self::MissingSlotConfig
+            | Self::IsValidTagMismatch { .. }
+            | Self::Phase2CollectError(..)
+            | Self::Phase2EvalPanic(..)
+            | Self::MissingSpendRedeemer { .. }
+            | Self::MissingRedeemer { .. }
+            | Self::RedeemerIndexOutOfRange { .. }
+            | Self::MissingInputWitness(..)
+            | Self::MissingScriptWitness(..)
+            | Self::MissingWithdrawalWitness(..)
+            | Self::MissingWithdrawalScriptWitness(..)
+            | Self::MissingCertificateWitness(..)
+            | Self::MissingCertificateScriptWitness(..)
+            | Self::ValueOverflow
+            | Self::EraGatingViolation { .. }
+            | Self::GovernancePreConway { .. }
+            | Self::MissingDatumWitness(..)
+            | Self::ExtraDatumWitness(..)
+            | Self::UnspendableUTxONoDatumHash { .. }
+            | Self::InvalidMetadata { .. }
+            | Self::ExtraRedeemer { .. }
+            | Self::ScriptLockedCollateral { .. }
+            | Self::ExtraneousScriptWitness { .. }
+            | Self::MalformedScriptWitnesses { .. }
+            | Self::MalformedReferenceScripts { .. }
+            | Self::PoolMarginInvalid { .. }
+            | Self::InvalidRewardAccount(..)
+            | Self::AuxiliaryDataHashMismatch { .. }
+            | Self::WrongNetworkInOutput { .. }
+            | Self::WrongNetworkWithdrawal { .. }
+            | Self::OutputBootAddrAttrsTooBig { .. }
+            | Self::MIRInsufficientGenesisSigs { .. } => false,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // PPUP supporting types
 // ---------------------------------------------------------------------------
@@ -2810,6 +2977,28 @@ pub fn validate_transaction_with_context(
         context.constitution_script_hash,
         context.vote_delegations.as_deref(),
     );
+
+    // An `is_valid = false` transaction skips the certificate, governance and
+    // pre-Conway protocol-parameter-update rules below: Haskell's LEDGER rule
+    // runs only UTXOW for it (see the note in `validate_transaction_with_pools`).
+    // Only the genesis-delegate quorum for a MIR certificate is a UTXOW
+    // predicate (`validateMIRInsufficientGenesisSigs`, Shelley to Babbage), and
+    // it applies to either tag.
+    if !tx.is_valid {
+        let mut utxow_errors: Vec<ValidationError> = Vec::new();
+        if params.protocol_version_major < 9 {
+            mir::check_mir_genesis_quorum(tx, params, &context, &mut utxow_errors);
+        }
+        return match (pools_result, utxow_errors.is_empty()) {
+            (Ok(()), true) => Ok(()),
+            (Ok(()), false) => Err(utxow_errors),
+            (Err(errs), true) => Err(errs),
+            (Err(mut errs), false) => {
+                errs.append(&mut utxow_errors);
+                Err(errs)
+            }
+        };
+    }
 
     // ------------------------------------------------------------------
     // Conway GOVCERT: ConwayDRepIncorrectRefund
@@ -3770,6 +3959,44 @@ pub fn validate_transaction_with_pools(
     );
 
     // ------------------------------------------------------------------
+    // Rules that do NOT run for an `is_valid = false` transaction.
+    //
+    // Haskell's LEDGER rule runs UTXOW (and so UTXO and UTXOS) for both tags,
+    // but only runs the certificate, withdrawal and governance sub-rules when
+    // the transaction is `IsValid True`:
+    //
+    //   Alonzo/Babbage (eras/alonzo/impl/.../Alonzo/Rules/Ledger.hs):
+    //     certState' <- if tx ^. isPhase2ValidTxL == Phase2Valid
+    //                     then do testIncompleteAndMissingWithdrawals ...
+    //                             trans @(EraRule "DELEGS") ...
+    //                     else pure certState
+    //   Conway (eras/conway/impl/.../Conway/Rules/Ledger.hs):
+    //     (utxoState', certStateAfterCERTS) <-
+    //       if tx ^. isPhase2ValidTxL == Phase2Valid
+    //         then do validateTreasuryValue; validateRefScriptSize;
+    //                 validateWithdrawalsDelegated; CERTS; GOV
+    //         else pure (utxoState, certState)
+    //
+    // (cardano-ledger f649f9751074d2ab3de033fc3912f29c9862c1f5.) So a
+    // registry-dependent predicate below must not fire for an invalid
+    // transaction: it would reject a block Haskell accepts. The registries the
+    // predicates read are therefore withheld, which is the "check skipped"
+    // convention every one of them already has when a caller has no ledger
+    // state. The registries `run_phase1_rules` needs for UTXO's value
+    // conservation (`registered_pools`, `stake_key_deposits`) were handed to
+    // it above, unshadowed.
+    // ------------------------------------------------------------------
+    let cert_gov_rules_run = tx.is_valid;
+    let registered_pools = registered_pools.filter(|_| cert_gov_rules_run);
+    let reward_accounts = reward_accounts.filter(|_| cert_gov_rules_run);
+    let registered_dreps = registered_dreps.filter(|_| cert_gov_rules_run);
+    let registered_vrf_keys = registered_vrf_keys.filter(|_| cert_gov_rules_run);
+    let committee_members = committee_members.filter(|_| cert_gov_rules_run);
+    let committee_resigned = committee_resigned.filter(|_| cert_gov_rules_run);
+    let vote_delegations = vote_delegations.filter(|_| cert_gov_rules_run);
+    let constitution_script_hash = constitution_script_hash.filter(|_| cert_gov_rules_run);
+
+    // ------------------------------------------------------------------
     // Stake deregistration: non-zero reward account balance check
     //
     // Haskell `StakeKeyHasNonZeroAccountBalanceDELEG` (Shelley DELEG rule and
@@ -4382,7 +4609,7 @@ pub fn validate_transaction_with_pools(
         // Reference: Haskell `ConwayDRepIncorrectDeposit` in
         // `cardano-ledger-conway:Cardano.Ledger.Conway.Rules.GovCert`.
         // ------------------------------------------------------------------
-        for cert in &tx.body.certificates {
+        for cert in tx.body.certificates.iter().filter(|_| cert_gov_rules_run) {
             if let dugite_primitives::transaction::Certificate::RegDRep { deposit, .. } = cert {
                 if *deposit != params.drep_deposit {
                     errors.push(ValidationError::DRepIncorrectDeposit {
@@ -4695,7 +4922,9 @@ pub fn validate_transaction_with_pools(
     }
 
     // ppuWellFormed check for ParameterChange proposals (Conway GOV rule)
-    conway::check_pparam_update_well_formed(params, &tx.body, &mut errors);
+    if cert_gov_rules_run {
+        conway::check_pparam_update_well_formed(params, &tx.body, &mut errors);
+    }
 
     // Babbage+ UTXOW: every reference script attached to an output PRODUCED
     // by this transaction must pass `validScript pv` — Plutus scripts must
@@ -4965,6 +5194,31 @@ pub fn validate_transaction_with_pools(
             );
         }
     }
+
+    // UTXOS for an `is_valid = false` transaction fails it with
+    // `ValidationTagMismatch (IsValid False) PassedUnexpectedly` whenever every
+    // script it runs passes, and a transaction with nothing to run passes
+    // vacuously: `evalPlutusScripts [] = mempty = Passes []`
+    // (`Alonzo/Plutus/Evaluate.hs` L191-192, `Cardano/Ledger/Plutus/Evaluate.hs`
+    // L180-181). Alonzo `scriptsNotValidateTransition`
+    // (`Alonzo/Rules/Utxos.hs` L231-241: `Passes _ps -> failBecause
+    // (ValidationTagMismatch .. PassedUnexpectedly)`, driven by `mapM_ (action
+    // . evalPlutusScripts) scriptsWithContext` L180-182) and Babbage/Conway
+    // `babbageEvalScriptsTxInvalid` (`Babbage/Rules/Utxos.hs` L201-215, reused
+    // by `Conway/Rules/Utxos.hs` L224) behave alike. `feesOK` skips the
+    // collateral checks when there are no redeemers (`Babbage/Rules/Utxo.hs`
+    // L194-196), so without this a transaction with no redeemers is also a free
+    // `collateral_return` of any size. A transaction with no redeemers needs no
+    // evaluator to decide this.
+    if !tx.is_valid && tx.witness_set.redeemers.is_empty() {
+        errors.push(ValidationError::InvalidTxHasNothingToEvaluate);
+    }
+
+    debug_assert!(
+        tx.is_valid || !errors.iter().any(ValidationError::runs_only_for_valid_tx),
+        "an is_valid=false transaction raised a failure of a rule that only runs for \
+         is_valid=true transactions: {errors:?}"
+    );
 
     if errors.is_empty() {
         debug!(tx_hash = %tx.hash.to_hex(), "Validation: transaction valid");

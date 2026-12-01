@@ -101,6 +101,7 @@ pub fn populate_tx_info_v2(
     tx: &PrimTransaction,
     resolved: &[(PrimTxIn, PrimTxOut, Vec<u8>)],
     slot_config: &SlotConfig,
+    major_pv: u32,
 ) -> Result<TxInfoV2, PhaseTwoError> {
     // #818: same Conway field-presence gate as V1 — Haskell runs this
     // unconditionally at the top of BOTH the V1 and V2 `toPlutusTxInfo`
@@ -143,7 +144,7 @@ pub fn populate_tx_info_v2(
     let redeemers: Vec<(ScriptPurpose, Data)> = if tx.witness_set.redeemers.is_empty() {
         Vec::new()
     } else {
-        let mut rs = resolve_redeemers(tx, resolved)?;
+        let mut rs = resolve_redeemers(tx, resolved, major_pv)?;
         rs.sort_by_key(|rr| (purpose_rank(&rr.tag), rr.index));
         rs.into_iter()
             .map(|rr| {
@@ -502,7 +503,7 @@ mod tests {
         let err = populate_tx_info_v1(&tx, &[], &slot_cfg()).unwrap_err();
         assert!(matches!(err, PhaseTwoError::Internal(_)));
         // V2 hits the identical gate.
-        let err2 = populate_tx_info_v2(&tx, &[], &slot_cfg()).unwrap_err();
+        let err2 = populate_tx_info_v2(&tx, &[], &slot_cfg(), 10).unwrap_err();
         assert!(matches!(err2, PhaseTwoError::Internal(_)));
     }
 
@@ -655,7 +656,7 @@ mod tests {
             body.reference_inputs = vec![ref_in.clone()];
             let mut tx = build_tx(body);
             tx.era = era;
-            populate_tx_info_v2(&tx, &resolved, &slot_cfg()).unwrap_or_else(|e| {
+            populate_tx_info_v2(&tx, &resolved, &slot_cfg(), 10).unwrap_or_else(|e| {
                 panic!("V2 must allow inline datum / reference script / reference inputs in {era:?}: {e}")
             });
         }
@@ -664,7 +665,7 @@ mod tests {
     #[test]
     fn v2_minimal_tx_yields_empty_collections() {
         let tx = build_tx(minimal_body(123));
-        let info = populate_tx_info_v2(&tx, &[], &slot_cfg()).unwrap();
+        let info = populate_tx_info_v2(&tx, &[], &slot_cfg(), 10).unwrap();
         assert_eq!(info.fee, BigInt::from(123));
         assert!(info.reference_inputs.is_empty());
         assert!(info.redeemers.is_empty()); // minimal tx has no redeemers
@@ -680,7 +681,7 @@ mod tests {
         body.reference_inputs = vec![ref_in.clone()];
         let tx = build_tx(body);
         let resolved = vec![(ref_in, enterprise_output(1), vec![])];
-        let info = populate_tx_info_v2(&tx, &resolved, &slot_cfg()).unwrap();
+        let info = populate_tx_info_v2(&tx, &resolved, &slot_cfg(), 10).unwrap();
         assert_eq!(info.reference_inputs.len(), 1);
     }
 
@@ -693,7 +694,7 @@ mod tests {
         let mut body = minimal_body(1);
         body.inputs = vec![input];
         let tx = build_tx(body);
-        let err = populate_tx_info_v2(&tx, &[], &slot_cfg()).unwrap_err();
+        let err = populate_tx_info_v2(&tx, &[], &slot_cfg(), 10).unwrap_err();
         assert!(matches!(err, PhaseTwoError::UtxoDecode(_)));
     }
 
@@ -775,7 +776,7 @@ mod tests {
 
         let tx = build_tx_with_witness(body, ws);
         let resolved = vec![(input, spent_out, vec![])];
-        let info = populate_tx_info_v2(&tx, &resolved, &slot_cfg()).unwrap();
+        let info = populate_tx_info_v2(&tx, &resolved, &slot_cfg(), 10).unwrap();
 
         // 2 redeemers: Spend (ConwayPlutusPurpose rank 0) then Cert (rank 2).
         assert_eq!(info.redeemers.len(), 2);
@@ -818,7 +819,7 @@ mod tests {
             BigInt::from(11),
         )];
         let v1 = populate_tx_info_v1(&tx, &[], &slot_cfg()).unwrap();
-        let v2 = populate_tx_info_v2(&tx, &[], &slot_cfg()).unwrap();
+        let v2 = populate_tx_info_v2(&tx, &[], &slot_cfg(), 10).unwrap();
         assert_eq!(v1.signatories, v2.signatories);
         assert_eq!(v1.data, v2.data);
         assert_eq!(v1.fee, v2.fee);
@@ -850,7 +851,7 @@ mod tests {
             (other, enterprise_output(9), vec![]),
         ];
         let v1 = populate_tx_info_v1(&tx, &resolved, &slot_cfg()).unwrap();
-        let v2 = populate_tx_info_v2(&tx, &resolved, &slot_cfg()).unwrap();
+        let v2 = populate_tx_info_v2(&tx, &resolved, &slot_cfg(), 10).unwrap();
         for (name, inputs) in [("V1", &v1.inputs), ("V2", &v2.inputs)] {
             assert_eq!(inputs.len(), 2, "{name}: the duplicate must collapse");
             assert_eq!(inputs[0].out_ref.tx_id, [0x11; 32], "{name}: sorted order");
