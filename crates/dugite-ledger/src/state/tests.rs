@@ -18944,6 +18944,64 @@ fn apply_value_size_block(
     (result, measured)
 }
 
+/// `many_policy_value(lovelace, policies)` plus one more single-asset policy
+/// whose asset name is `name_len` bytes, to tune the length byte by byte.
+fn tuned_value(lovelace: u64, policies: u8, name_len: usize) -> Value {
+    let mut v = many_policy_value(lovelace, policies);
+    v.multi_asset
+        .entry(Hash28::from_bytes([0xEE; 28]))
+        .or_default()
+        .insert(
+            dugite_primitives::value::AssetName::new(vec![0x41; name_len]).unwrap(),
+            1,
+        );
+    v
+}
+
+/// Apply a one-tx block (as `apply_value_size_block`) whose output value
+/// serialises to exactly `target` bytes. Found by search, and asserted.
+fn apply_exact_value_size_block(
+    pv_major: u64,
+    era: Era,
+    target: u64,
+    max_val_size: u64,
+) -> Result<(), LedgerError> {
+    let (policies, name_len) = (60u8..140)
+        .flat_map(|p| (0usize..=32).map(move |l| (p, l)))
+        .find(|&(p, l)| {
+            dugite_serialization::encode_value(&tuned_value(95_000_000, p, l)).len() as u64
+                == target
+        })
+        .expect("a value of the target size exists");
+    let mut params = ProtocolParameters::mainnet_defaults();
+    params.protocol_version_major = pv_major;
+    params.min_utxo_value = Lovelace(1_000_000);
+    params.max_val_size = max_val_size;
+    let mut state = LedgerState::new(params);
+    let input = TransactionInput {
+        transaction_id: Hash32::from_bytes([0xE4; 32]),
+        index: 0,
+    };
+    let mut in_out = make_lovelace_output(100_000_000);
+    in_out.value = tuned_value(100_000_000, policies, name_len);
+    state.utxo.utxo_set.insert(input.clone(), in_out);
+    let mut out = make_lovelace_output(95_000_000);
+    out.value = tuned_value(95_000_000, policies, name_len);
+    assert_eq!(
+        dugite_serialization::encode_value(&out.value).len() as u64,
+        target
+    );
+    let mut tx = make_simple_tx(0xE5, vec![input], vec![out]);
+    tx.body.fee = Lovelace(5_000_000);
+    tx.era = era;
+    let mut block = make_test_block(1_000, 1, Hash32::ZERO, vec![tx]);
+    block.header.protocol_version.major = pv_major;
+    block.era = era;
+    state
+        .apply_block(&block, BlockValidationMode::ValidateAll)
+        .map(|_| ())
+}
+
 fn is_output_value_too_large(result: &Result<(), LedgerError>) -> bool {
     matches!(result, Err(LedgerError::BlockTxValidationFailed { errors, .. })
         if errors.contains("Output value too large"))
@@ -18966,6 +19024,26 @@ fn test_apply_block_mary_output_value_over_4000_is_rejected() {
         matches!(&result, Err(LedgerError::BlockTxValidationFailed { errors, .. })
             if errors.contains("maximum=4000")),
         "the reported maximum must be 4000; got {result:?}"
+    );
+}
+
+#[test]
+fn test_apply_block_mary_output_value_of_exactly_4000_bytes_is_accepted() {
+    let result = apply_exact_value_size_block(4, Era::Mary, 4_000, 5_000);
+    assert!(
+        result.is_ok(),
+        "strict `>`: 4000 bytes applies; got {result:?}"
+    );
+}
+
+#[test]
+fn test_apply_block_mary_output_value_of_4001_bytes_is_refused() {
+    let result = apply_exact_value_size_block(4, Era::Mary, 4_001, 5_000);
+    assert!(
+        matches!(&result, Err(LedgerError::BlockTxValidationFailed { errors, .. })
+            if errors.contains("Output value too large")
+                && errors.contains("maximum=4000, actual=4001")),
+        "4001 bytes must be refused with maximum=4000, actual=4001; got {result:?}"
     );
 }
 
