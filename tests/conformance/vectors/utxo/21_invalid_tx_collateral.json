@@ -1,6 +1,6 @@
 {
   "rule": "UTXO",
-  "description": "Invalid tx (is_valid: false): collateral consumed, regular outputs skipped",
+  "description": "Invalid tx (is_valid: false) with no redeemers: UTXOS fails it with ValidationTagMismatch PassedUnexpectedly (nothing to evaluate passes vacuously)",
   "environment": {
     "slot": 1000,
     "protocol_params": {
@@ -89,26 +89,7 @@
     "validity_start": null
   },
   "expected_output": {
-    "type": "success",
-    "state": {
-      "utxo": [
-        {
-          "tx_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-          "index": 0,
-          "output": {
-            "address": {
-              "type": "enterprise",
-              "network": 0,
-              "payment": { "type": "vkey", "hash": "0d6a577e9441ad8ed9663931906e4d43ece8f82c712b1d0235affb06" }
-            },
-            "lovelace": 10000000,
-            "assets": {}
-          }
-        }
-      ],
-      "fees": 300000,
-      "deposits": 0,
-      "donations": 0
-    }
+    "type": "failure",
+    "errors": ["InvalidTxHasNothingToEvaluate"]
   }
 }
