@@ -1865,3 +1865,307 @@ fn a_second_dereg_of_a_stored_credential_raises_no_refund_mismatch() {
         "{errors:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// `ValidationTagMismatch` is block-fatal (#1188)
+// ---------------------------------------------------------------------------
+//
+// cardano-ledger 95b369053fd3 (the node 11.2.x ledger):
+//
+// * `Babbage/Rules/Utxos.hs` L139-155 `expectScriptsToPass` (called by Conway's
+//   `conwayEvalScriptsTxValid`, `Conway/Rules/Utxos.hs` L248): a `Fails` evaluation of an
+//   `is_valid = true` transaction is `failBecause (ValidationTagMismatch (IsValid True)
+//   (FailedUnexpectedly …))`.
+// * `Babbage/Rules/Utxos.hs` L201-222 `babbageEvalScriptsTxInvalid`: a `Passes` evaluation of
+//   an `is_valid = false` transaction is `failBecause (ValidationTagMismatch (IsValid False)
+//   PassedUnexpectedly)`.
+// * A `UTXOS` failure fails `UTXO`, `UTXOW` and `LEDGER`
+//   (`Conway/Rules/Ledger.hs` L439-450 runs `UTXOW` for BOTH tags); `Shelley/Rules/Ledgers.hs`
+//   L208-222 folds `LEDGER` over the block's transactions; `Alonzo/Rules/Bbody.hs` L207-213
+//   embeds `LEDGERS`; `Shelley/API/Validation.hs` L151-154 `applyBlockEither` is `Left` on any
+//   failure. So the block is refused.
+// * The mempool (`Shelley/API/Mempool.hs` `applyTxWithFullValidation`) runs the same rules and
+//   returns `Left ApplyTxError`: the transaction is rejected, the node goes on.
+//
+// dugite warned and trusted the tag at block apply, so a block producer could spend a
+// script-locked UTxO with a script that fails (the second shape of #1288), or tag a passing
+// script `is_valid = false` and take the collateral.
+
+/// A transaction with a redeemer and collateral whose script passes or fails, tagged `is_valid`.
+fn tagged(row: Row, purpose: Purpose, provision: Provision, is_valid: bool, fails: bool) -> Built {
+    let mut b = build(row, purpose, provision, true, fails);
+    b.tx.is_valid = is_valid;
+    b
+}
+
+/// The purposes whose fixture passes Phase-1 against an empty certificate/governance state, so
+/// that the tag is the only thing under test at block apply. (Cert, Vote and Propose need a
+/// registered pool, DRep or committee: their Phase-2 verdicts go through the same code, and
+/// the validator-level test below covers them.)
+fn apply_matrix() -> Vec<(Row, Purpose)> {
+    matrix()
+        .into_iter()
+        .filter(|(_, p)| matches!(p, Purpose::Spend | Purpose::Mint | Purpose::Reward))
+        .collect()
+}
+
+const TAG_PROVISIONS: [Provision; 3] = [
+    Provision::Witness,
+    Provision::RefInput,
+    Provision::SpentInput,
+];
+
+/// `is_valid = true` with a failing script: the block is refused for every purpose, every way
+/// of providing the script, in Babbage and Conway. The script-locked UTxO survives and the
+/// attacker's output does not exist.
+#[test]
+fn valid_tagged_tx_whose_script_fails_is_refused_by_apply_block() {
+    for (row, purpose) in apply_matrix() {
+        for provision in TAG_PROVISIONS {
+            let label = format!("{row:?} {purpose:?} via {provision:?}");
+            let b = tagged(row, purpose, provision, true, true);
+            let (ledger, r) = apply_one(&b, row);
+            let e = r.expect_err(&format!("{label}: the block must be refused"));
+            assert!(
+                e.contains("ValidationTagMismatch") && e.contains("FailedUnexpectedly"),
+                "{label}: refused as ValidationTagMismatch FailedUnexpectedly: {e}"
+            );
+            assert!(
+                ledger.utxo.utxo_set.contains(&b.spent),
+                "{label}: the refused block consumes nothing"
+            );
+            assert!(
+                !ledger.utxo.utxo_set.contains(&TransactionInput {
+                    transaction_id: b.tx.hash,
+                    index: 0,
+                }),
+                "{label}: the refused transaction produces nothing"
+            );
+        }
+    }
+}
+
+/// `is_valid = false` with a passing script: the block is refused, and the collateral the
+/// producer meant to take survives.
+#[test]
+fn invalid_tagged_tx_whose_script_passes_is_refused_by_apply_block() {
+    for (row, purpose) in apply_matrix() {
+        for provision in TAG_PROVISIONS {
+            let label = format!("{row:?} {purpose:?} via {provision:?}");
+            let b = tagged(row, purpose, provision, false, false);
+            let collateral = b.tx.body.collateral[0].clone();
+            let (ledger, r) = apply_one(&b, row);
+            let e = r.expect_err(&format!("{label}: the block must be refused"));
+            assert!(
+                e.contains("ValidationTagMismatch") && e.contains("PassedUnexpectedly"),
+                "{label}: refused as ValidationTagMismatch PassedUnexpectedly: {e}"
+            );
+            assert!(
+                ledger.utxo.utxo_set.contains(&collateral),
+                "{label}: the collateral is not consumed"
+            );
+            assert!(
+                ledger.utxo.utxo_set.contains(&b.spent),
+                "{label}: nothing else is consumed either"
+            );
+        }
+    }
+}
+
+/// The two AGREEING pairs still apply: a passing script tagged valid spends its input, a
+/// failing script tagged invalid consumes only the collateral.
+#[test]
+fn agreeing_tags_still_apply_under_validate_all() {
+    for (row, purpose) in apply_matrix() {
+        for provision in TAG_PROVISIONS {
+            let label = format!("{row:?} {purpose:?} via {provision:?}");
+
+            let good = tagged(row, purpose, provision, true, false);
+            let (ledger, r) = apply_one(&good, row);
+            r.unwrap_or_else(|e| panic!("{label}: valid + passing applies: {e}"));
+            assert!(
+                !ledger.utxo.utxo_set.contains(&good.spent),
+                "{label}: the input is spent"
+            );
+
+            let bad = tagged(row, purpose, provision, false, true);
+            let collateral = bad.tx.body.collateral[0].clone();
+            let (ledger, r) = apply_one(&bad, row);
+            r.unwrap_or_else(|e| panic!("{label}: invalid + failing applies: {e}"));
+            assert!(
+                !ledger.utxo.utxo_set.contains(&collateral),
+                "{label}: the collateral is consumed"
+            );
+            assert!(
+                ledger.utxo.utxo_set.contains(&bad.spent),
+                "{label}: the regular input is not"
+            );
+        }
+    }
+}
+
+/// The mempool path is unchanged: both mismatches are refused (the transaction is dropped,
+/// the node goes on) and both agreeing pairs are admitted, for every purpose. This is the
+/// Phase-2 half of the validator that `LedgerTxValidator` calls for N2C LocalTxSubmission and
+/// N2N TxSubmission2 (`validate_transaction_with_context`).
+#[test]
+fn the_mempool_refuses_both_mismatches_and_admits_both_agreeing_pairs() {
+    for (row, purpose) in matrix() {
+        for provision in [Provision::RefInput, Provision::Witness] {
+            let label = format!("{row:?} {purpose:?} via {provision:?}");
+            for (is_valid, fails) in [(true, true), (false, false), (true, false), (false, true)] {
+                let b = tagged(row, purpose, provision, is_valid, fails);
+                let verdict = run(&b);
+                if purpose == Purpose::Spend {
+                    // The same verdict through the entry point the mempool calls, with a
+                    // ledger state behind it.
+                    let ledger = ledger_for(&b, row);
+                    let with_context = validate_transaction_with_context(
+                        &b.tx,
+                        &b.utxo_set(),
+                        &ledger.epochs.protocol_params,
+                        100,
+                        600,
+                        Some(&SlotConfig::preview()),
+                        ledger.mempool_validation_context(),
+                    );
+                    assert_eq!(
+                        format!("{with_context:?}"),
+                        format!("{verdict:?}"),
+                        "{label}: is_valid={is_valid} fails={fails}: the contextual validator agrees"
+                    );
+                }
+                match (is_valid, fails) {
+                    (true, true) => {
+                        let errors = verdict.expect_err(&label);
+                        assert!(
+                            errors
+                                .iter()
+                                .any(|e| matches!(e, ValidationError::ScriptFailed(_))),
+                            "{label}: valid + failing is ScriptFailed: {errors:?}"
+                        );
+                    }
+                    (false, false) => {
+                        let errors = verdict.expect_err(&label);
+                        assert!(
+                            errors.iter().any(|e| matches!(
+                                e,
+                                ValidationError::IsValidTagMismatch {
+                                    declared: false,
+                                    evaluated: true
+                                }
+                            )),
+                            "{label}: invalid + passing is IsValidTagMismatch: {errors:?}"
+                        );
+                    }
+                    _ => {
+                        verdict.unwrap_or_else(|e| {
+                            panic!("{label}: is_valid={is_valid} fails={fails} is admitted: {e:?}")
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The survey switch, `DUGITE_PHASE1_COUNT_AND_CONTINUE=1`, applies a mismatching block as
+/// tagged and counts it. The switch is read once per process, so the check runs in a child
+/// process (`survey_switch_child`) started with the variable set.
+#[test]
+fn the_survey_switch_counts_and_applies_a_tag_mismatch() {
+    let exe = std::env::current_exe().expect("test binary path");
+    let out = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "survey_switch_child",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("DUGITE_PHASE1_COUNT_AND_CONTINUE", "1")
+        .output()
+        .expect("run the child test");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.status.success() && text.contains("1 passed"),
+        "the child test must run and pass:\n{text}"
+    );
+}
+
+/// Run by [`the_survey_switch_counts_and_applies_a_tag_mismatch`] only.
+#[test]
+#[ignore = "runs in a child process with DUGITE_PHASE1_COUNT_AND_CONTINUE=1"]
+fn survey_switch_child() {
+    use std::sync::atomic::Ordering;
+    assert!(
+        dugite_ledger::state::phase1_count_and_continue_enabled(),
+        "the child is started with the switch set"
+    );
+    let counted = || dugite_ledger::state::PHASE2_TAG_MISMATCHES_COUNTED.load(Ordering::Relaxed);
+    let mut expected = 0;
+    // (is_valid, fails): both polarities.
+    for (is_valid, fails) in [(true, true), (false, false)] {
+        let b = tagged(
+            CONWAY10_V3,
+            Purpose::Spend,
+            Provision::RefInput,
+            is_valid,
+            fails,
+        );
+        let (ledger, r) = apply_one(&b, CONWAY10_V3);
+        r.unwrap_or_else(|e| panic!("is_valid={is_valid}: the switch applies the block: {e}"));
+        expected += 1;
+        assert_eq!(counted(), expected, "is_valid={is_valid}: counted once");
+        // Applied as tagged: a valid tag spends the input, an invalid tag consumes only the
+        // collateral.
+        if is_valid {
+            assert!(!ledger.utxo.utxo_set.contains(&b.spent));
+        } else {
+            assert!(ledger.utxo.utxo_set.contains(&b.spent));
+            assert!(!ledger.utxo.utxo_set.contains(&b.tx.body.collateral[0]));
+        }
+    }
+}
+
+/// The bulk-sync path the node uses (`apply_block_defer_phase2`, then a pooled Plutus
+/// evaluation, then `apply_phase2_outcomes`) reaches the same verdict as the inline path:
+/// the state is applied first and the drain refuses the block, which the node then rolls back
+/// (`flush_pending_phase2`).
+#[cfg(feature = "parallel-verification")]
+#[test]
+fn the_deferred_pooled_path_refuses_both_mismatches_and_accepts_the_agreeing_pairs() {
+    for (row, purpose) in apply_matrix() {
+        for (is_valid, fails) in [(true, true), (false, false), (true, false), (false, true)] {
+            let label = format!("{row:?} {purpose:?} is_valid={is_valid} fails={fails}");
+            let b = tagged(row, purpose, Provision::RefInput, is_valid, fails);
+            let mut ledger = ledger_for(&b, row);
+            let block = block_of(b.tx.clone(), row.era, row.pv);
+            let items = ledger
+                .apply_block_defer_phase2(&block, BlockValidationMode::ValidateAll)
+                .unwrap_or_else(|e| panic!("{label}: the state applies, Plutus is deferred: {e}"));
+            assert_eq!(items.len(), 1, "{label}: one work item captured");
+            let outcomes = dugite_ledger::plutus::run_phase2_parallel_pooled(vec![items]).remove(0);
+            let verdict = dugite_ledger::state::apply_phase2_outcomes(&block, outcomes);
+            if is_valid == fails {
+                // valid + failing, invalid + passing.
+                let e = format!("{:?}", verdict.expect_err(&label));
+                let name = if is_valid {
+                    "FailedUnexpectedly"
+                } else {
+                    "PassedUnexpectedly"
+                };
+                assert!(
+                    e.contains("ValidationTagMismatch") && e.contains(name),
+                    "{label}: {e}"
+                );
+            } else {
+                verdict.unwrap_or_else(|e| panic!("{label}: agreeing pair is accepted: {e}"));
+            }
+        }
+    }
+}

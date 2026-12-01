@@ -132,17 +132,18 @@ fn phase1_survey_start_check(
     if survey && block_producer {
         return Err(
             "DUGITE_PHASE1_COUNT_AND_CONTINUE=1 cannot be used with block-producer \
-                    credentials: a node surveying for Phase-1 failures applies blocks \
-                    cardano-node refuses. Unset it, or start without the KES/VRF/opcert \
-                    flags"
+                    credentials: a node surveying for Phase-1 failures and is_valid tag \
+                    mismatches applies blocks cardano-node refuses. Unset it, or start \
+                    without the KES/VRF/opcert flags"
                 .to_string(),
         );
     }
     if tainted && !survey {
         return Err(
             "this database was synced with DUGITE_PHASE1_COUNT_AND_CONTINUE=1 and \
-                    applied blocks that fail Phase-1 validation, so its ledger may diverge \
-                    from the chain. Delete the database directory and resync"
+                    applied blocks that fail Phase-1 validation or whose is_valid tag \
+                    contradicts their scripts, so its ledger may diverge from the chain. \
+                    Delete the database directory and resync"
                 .to_string(),
         );
     }
