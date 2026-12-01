@@ -620,7 +620,7 @@ fn constant_type_atom_count_is_unbounded_below_pv11() {
         |atoms: usize, v: (u64, u64, u64)| cbor_of(v, validator(constant_of_type_atoms(atoms)));
     let mut cases = Vec::new();
     for (lang, v) in [(2u8, (1, 0, 0)), (3u8, (1, 0, 0))] {
-        for atoms in [63usize, 65, 201, 1001] {
+        for atoms in [63usize, 65, 201, 1001, 24001] {
             cases.push(Case {
                 name: Box::leak(
                     format!("V{lang} {atoms}-atom constant type at PV10").into_boxed_str(),
@@ -632,7 +632,7 @@ fn constant_type_atom_count_is_unbounded_below_pv11() {
             });
         }
     }
-    for atoms in [31usize, 33, 65, 201] {
+    for atoms in [31usize, 33, 65, 201, 24001] {
         cases.push(Case {
             name: Box::leak(format!("V3 {atoms}-atom constant type at PV11").into_boxed_str()),
             lang: 3,
