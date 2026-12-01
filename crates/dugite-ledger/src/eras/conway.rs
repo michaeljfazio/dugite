@@ -2108,7 +2108,22 @@ fn process_governance_votes_and_proposals(
     // GovernanceState whenever the Arc is shared (e.g. a mark/set snapshot holds
     // a reference), so this guard skips the whole GOV rule for the overwhelming
     // majority of Conway txs that carry neither votes nor proposals.
-    if tx.body.voting_procedures.is_empty() && tx.body.proposal_procedures.is_empty() {
+    //
+    // A tx that unregisters a DRep is not a no-op here either: GOV drops that DRep's votes from
+    // every proposal (below).
+    let unregistered_dreps: Vec<&Credential> = tx
+        .body
+        .certificates
+        .iter()
+        .filter_map(|c| match c {
+            Certificate::UnregDRep { credential, .. } => Some(credential),
+            _ => None,
+        })
+        .collect();
+    if tx.body.voting_procedures.is_empty()
+        && tx.body.proposal_procedures.is_empty()
+        && unregistered_dreps.is_empty()
+    {
         return Ok(());
     }
 
@@ -2292,6 +2307,43 @@ fn process_governance_votes_and_proposals(
                 &mut governance.proposal_roots,
                 &mut governance.proposal_graph,
             );
+        }
+    }
+
+    // GOV's `cleanupProposalVotes` (`Conway/Rules/Gov.hs` L617-626, cardano-ledger rev
+    // 95b369053fd3): after the tx's proposals are added and its votes cast, every DRep with an
+    // `UnRegDRepTxCert` in THIS tx is removed from `gasDRepVotes` of EVERY proposal, the votes this
+    // same tx just cast included:
+    //
+    //   unregisteredDReps = foldl' collectRemovals mempty gsCertificates
+    //   cleanupVoters gas = gas & gasDRepVotesL %~ (`Map.withoutKeys` unregisteredDReps)
+    //
+    // It is a per-transaction step of the GOV rule, not an epoch-boundary one, so the vote is
+    // gone before the next transaction and before any ratification reads it.
+    if !unregistered_dreps.is_empty() {
+        let voters: Vec<Voter> = unregistered_dreps
+            .into_iter()
+            .map(|c| Voter::DRep(c.clone()))
+            .collect();
+        let touched: Vec<GovActionId> = governance
+            .votes_by_action
+            .iter()
+            .filter(|(_, votes)| voters.iter().any(|v| votes.contains_key(v)))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in touched {
+            let emptied = match governance.votes_by_action.get_mut(&id) {
+                Some(votes) => {
+                    for v in &voters {
+                        votes.remove(v);
+                    }
+                    votes.is_empty()
+                }
+                None => false,
+            };
+            if emptied {
+                governance.votes_by_action.remove(&id);
+            }
         }
     }
     Ok(())
