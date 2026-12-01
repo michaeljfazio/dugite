@@ -28,7 +28,6 @@ use dugite_ledger::state::{BlockValidationMode, LedgerState};
 use dugite_ledger::utxo::UtxoSet;
 use dugite_ledger::utxo_store::UtxoStore;
 use dugite_ledger::validation::{validate_transaction_with_context, ValidationError};
-use dugite_primitives::address::{Address, ByronAddress};
 use dugite_primitives::block::{Block, BlockHeader, OperationalCert, ProtocolVersion, VrfOutput};
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::{blake2b_224, Hash32};
@@ -39,6 +38,9 @@ use dugite_primitives::transaction::{
 };
 use dugite_primitives::value::Value;
 use dugite_serialization::decode_transaction;
+
+#[path = "common/byron_fixture.rs"]
+mod byron_fixture;
 use minicbor::Encoder;
 
 const CONWAY_ERA_ID: u16 = 6;
@@ -122,9 +124,7 @@ fn ledger_with(utxos: &[(TransactionInput, TransactionOutput)]) -> LedgerState {
 
 fn byron_out(lovelace: u64) -> TransactionOutput {
     TransactionOutput {
-        address: Address::Byron(ByronAddress {
-            payload: vec![0x82, 0x00, 0x01],
-        }),
+        address: byron_fixture::address(),
         value: Value::lovelace(lovelace),
         datum: OutputDatum::None,
         script_ref: None,
@@ -265,7 +265,12 @@ struct Produced {
 /// Apply the producing block under `ValidateAll`; the outputs are the ones block application
 /// stores.
 fn produce(script: &[u8]) -> Produced {
-    let tx = decode_transaction(CONWAY_ERA_ID, &producer_cbor(script)).expect("decode producer");
+    let mut tx =
+        decode_transaction(CONWAY_ERA_ID, &producer_cbor(script)).expect("decode producer");
+    // The producer spends a UTxO at the fixture Byron address: it needs its witness.
+    tx.witness_set
+        .vkey_witnesses
+        .push(byron_fixture::witness(&tx.hash));
     let hash = tx.hash;
     let mut ledger = ledger_with(&[(
         TransactionInput {
