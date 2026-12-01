@@ -21,8 +21,13 @@
 //!
 //! The source is read through `UtxoStore::open_from_snapshot(.., "slot-<S>")`
 //! (or the fixed-name `ledger` snapshot of an earlier build), which opens the
-//! consistent point-in-time LSM snapshot (hard-linked SSTs) — so a conversion
-//! is safe to run even while the source node is live.
+//! consistent point-in-time LSM snapshot (hard-linked SSTs). That open takes
+//! the store's session lock, so it fails with a locked-database error while a
+//! node holds the source, and it REWRITES the source store: `active/` is
+//! replaced by the snapshot's runs, the WAL is cleared, and the manifest is
+//! saved to name them. The source's `ledger-snapshot.bin` and its store
+//! snapshots are not modified, but the source store is left at the snapshot's
+//! state, so convert a copy, not a database a node will resume from.
 
 use std::path::Path;
 
@@ -101,7 +106,9 @@ fn stream_source_lsm<F: FnMut(TransactionInput, TransactionOutput)>(
 
 /// Convert `source_db`'s `ledger-snapshot.bin` to `target_backend`, writing the
 /// result (`ledger-snapshot.bin` + `.meta.json`, plus a `utxo-store/` for an
-/// LSM target) into `target_db`. The source is never modified.
+/// LSM target) into `target_db`. The source's ledger snapshot and store
+/// snapshots are not modified; an LSM source's live store is reset to the
+/// snapshot's state (see the module doc).
 pub fn convert_snapshot(
     source_db: &Path,
     target_db: &Path,

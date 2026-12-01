@@ -275,7 +275,11 @@ impl WalWriter {
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
                 if name.starts_with("wal-") && name.ends_with(".log") {
-                    let _ = fs::remove_file(entry.path());
+                    match fs::remove_file(entry.path()) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e.into()),
+                    }
                 }
             }
         }
@@ -286,6 +290,16 @@ impl WalWriter {
             self.segment_num += 1;
             self.segment_bytes = 0;
             self.writer = Some(open_segment(&self.wal_dir, self.segment_num)?);
+        }
+        Ok(())
+    }
+
+    /// fsync the WAL directory, making the deletes and creates of `clear`
+    /// durable. A segment that comes back after a power loss would replay
+    /// ops that belong to a state the caller has replaced.
+    pub fn sync_dir(&self) -> Result<()> {
+        if self.wal_dir.exists() {
+            crate::run::sync_dir(&self.wal_dir)?;
         }
         Ok(())
     }

@@ -269,6 +269,15 @@ fn same_file(_a: &Path, _b: &Path) -> bool {
     false
 }
 
+/// The three files of run `run_id` in `dir`.
+pub(crate) fn run_file_paths(dir: &Path, run_id: u64) -> [PathBuf; 3] {
+    [
+        run_data_path(dir, run_id),
+        run_bloom_path(dir, run_id),
+        run_index_path(dir, run_id),
+    ]
+}
+
 /// Hard-link the three files of a run from src_dir to dst_dir.
 fn hard_link_run(src_dir: &Path, dst_dir: &Path, run_id: u64) -> Result<()> {
     let files = [
