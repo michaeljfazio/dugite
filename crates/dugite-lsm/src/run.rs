@@ -236,8 +236,17 @@ impl Run {
 }
 
 /// fsync a directory, making the entries created or renamed in it durable.
+///
+/// A directory cannot be opened as a file on Windows, so there this is a no-op.
+#[cfg(unix)]
 pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
     fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+/// See the unix version.
+#[cfg(not(unix))]
+pub(crate) fn sync_dir(_dir: &Path) -> Result<()> {
     Ok(())
 }
 

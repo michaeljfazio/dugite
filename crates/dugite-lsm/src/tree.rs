@@ -72,6 +72,10 @@ enum CrashPoint {
     AfterCompaction,
     /// The new manifest is saved, the consumed run files are not yet deleted.
     AfterManifest,
+    /// A flush wrote its run, but the manifest does not name it yet.
+    FlushBeforeManifest,
+    /// A flush saved the manifest naming its run; the WAL is not yet cleared.
+    FlushAfterManifest,
 }
 
 impl LsmTree {
@@ -417,12 +421,7 @@ impl LsmTree {
         self.save_manifest()?;
 
         for run_id in old_ids {
-            for suffix in &[".data", ".bloom", ".index"] {
-                let path = self.active_dir.join(format!("{run_id:020}{suffix}"));
-                if path.exists() {
-                    let _ = fs::remove_file(&path);
-                }
-            }
+            Run::delete_files(&self.active_dir, run_id)?;
         }
 
         // Invalidate the block cache — entries from the old state are stale.
@@ -539,7 +538,15 @@ impl LsmTree {
         if self.config.fsync {
             Run::sync_files(&self.active_dir, run_id)?;
         }
+        #[cfg(test)]
+        if self.crash_at == Some(CrashPoint::FlushBeforeManifest) {
+            return Err(Error::Manifest("injected crash".to_string()));
+        }
         self.save_manifest()?;
+        #[cfg(test)]
+        if self.crash_at == Some(CrashPoint::FlushAfterManifest) {
+            return Err(Error::Manifest("injected crash".to_string()));
+        }
         self.wal.clear()?;
 
         // Check for compaction
@@ -690,7 +697,7 @@ fn load_manifest(
             }
             Err(e) => {
                 // Run files missing — remove from level and continue
-                eprintln!("Warning: failed to open run {run_id}: {e}");
+                tracing::warn!(run_id, "failed to open run named by the manifest: {e}");
                 if let Some(level) = levels.get_mut(level_num) {
                     level.remove_run(run_id);
                 }
@@ -1091,6 +1098,80 @@ mod tests {
         let named: std::collections::BTreeSet<u64> = tree.runs.keys().copied().collect();
         assert_eq!(on_disk, named);
         assert_all_keys_present(&tree, 8, "after compaction");
+    }
+
+    /// A flush that dies between writing its run and saving the manifest, or
+    /// between saving the manifest and clearing the WAL, loses no key: the
+    /// ops are in the WAL until a manifest names the run that holds them.
+    /// Before the reorder the WAL was cleared first, and the first crash lost
+    /// every op of the flushed memtable.
+    #[test]
+    fn test_flush_crash_at_each_step_loses_no_key() {
+        for crash in [
+            CrashPoint::FlushBeforeManifest,
+            CrashPoint::FlushAfterManifest,
+        ] {
+            let base = tempfile::tempdir().unwrap();
+            let db = base.path().join("db");
+            let image = base.path().join("image");
+            let config = || LsmConfig {
+                memtable_size: 1024 * 1024,
+                wal_enabled: true,
+                ..LsmConfig::default()
+            };
+            {
+                let mut tree = LsmTree::open(&db, config()).unwrap();
+                for b in 0u8..2 {
+                    for i in 0u8..20 {
+                        tree.insert(&Key::from([b, i]), &Value::from(vec![b; 30]))
+                            .unwrap();
+                    }
+                    if b == 0 {
+                        tree.flush().unwrap();
+                    }
+                }
+                tree.crash_at = Some(crash);
+                assert!(tree.flush().is_err(), "{crash:?}: the crash must fire");
+                copy_dir(&db, &image);
+            }
+            let tree = LsmTree::open(&image, config()).unwrap();
+            assert_all_keys_present(&tree, 2, &format!("{crash:?}"));
+        }
+    }
+
+    /// `restore_from_snapshot` deletes the run files only the old state used
+    /// (it looked for `{id:020}.data` and removed nothing).
+    #[test]
+    fn test_restore_deletes_the_old_state_run_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = LsmConfig {
+            memtable_size: 1024 * 1024,
+            wal_enabled: true,
+            ..LsmConfig::default()
+        };
+        let mut tree = LsmTree::open(dir.path(), config).unwrap();
+        tree.insert(&Key::from([1u8]), &Value::from([10u8]))
+            .unwrap();
+        tree.save_snapshot("ledger", "tip=1").unwrap();
+        tree.insert(&Key::from([2u8]), &Value::from([20u8]))
+            .unwrap();
+        tree.flush().unwrap();
+        let ids = |dir: &Path| -> std::collections::BTreeSet<u64> {
+            fs::read_dir(dir.join("active"))
+                .unwrap()
+                .filter_map(|e| run_file_id(e.unwrap().file_name().to_str().unwrap()))
+                .collect()
+        };
+        let before = ids(dir.path());
+        assert!(!before.is_empty());
+        tree.restore_from_snapshot("ledger").unwrap();
+        let named: std::collections::BTreeSet<u64> = tree.runs.keys().copied().collect();
+        assert_eq!(
+            ids(dir.path()),
+            named,
+            "only the snapshot's runs remain in active/"
+        );
+        assert!(tree.get(&Key::from([2u8])).unwrap().is_none());
     }
 
     /// A renamed snapshot keeps its label and runs, and still restores after

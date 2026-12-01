@@ -921,6 +921,7 @@ dependencies = [
  "fs2",
  "parking_lot",
  "thiserror 2.0.18",
+ "tracing",
 ]
 
 [[package]]
