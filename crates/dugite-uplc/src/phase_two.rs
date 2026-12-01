@@ -49,7 +49,7 @@ use crate::machine::cost::ExBudget;
 use dugite_primitives::transaction::{Transaction, TransactionInput, TransactionOutput};
 
 /// Slot config — `(network_start_unix_seconds, slot_zero_offset,
-/// slot_length_ms, safe_zone_horizon_slot)`. Mirrors the Cardano
+/// slot_length_micros, safe_zone_horizon_slot)`. Mirrors the Cardano
 /// `SlotConfig` used to translate slots ↔ POSIX time for
 /// `txValidRange` in TxInfo.
 ///
@@ -70,7 +70,9 @@ use dugite_primitives::transaction::{Transaction, TransactionInput, TransactionO
 pub struct SlotConfig {
     pub network_start_unix_seconds: u64,
     pub slot_zero_offset: u64,
-    pub slot_length_ms: u32,
+    /// Microseconds per slot (cardano-ledger's `NominalDiffTimeMicro`); a whole-millisecond
+    /// length converts exactly, a sub-second one (`0.2` s = 200_000) is exact too.
+    pub slot_length_micros: u64,
     pub safe_zone_horizon_slot: Option<u64>,
 }
 
@@ -645,7 +647,7 @@ mod tests {
         SlotConfig {
             network_start_unix_seconds: 1_596_491_091,
             slot_zero_offset: 4_492_800,
-            slot_length_ms: 1_000,
+            slot_length_micros: 1_000_000,
             safe_zone_horizon_slot: None,
         }
     }

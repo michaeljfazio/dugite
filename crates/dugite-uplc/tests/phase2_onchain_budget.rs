@@ -99,7 +99,9 @@ fn eval_onchain_fixture_at_pv(
     let slot_config = SlotConfig {
         network_start_unix_seconds: doc["sc_network_start_unix_seconds"].as_u64().unwrap(),
         slot_zero_offset: doc["sc_slot_zero_offset"].as_u64().unwrap(),
-        slot_length_ms: doc["sc_slot_length_ms"].as_u64().unwrap() as u32,
+        slot_length_micros: doc["sc_slot_length_micros"]
+            .as_u64()
+            .unwrap_or_else(|| doc["sc_slot_length_ms"].as_u64().unwrap() * 1_000),
         safe_zone_horizon_slot: doc["sc_safe_zone_horizon_slot"].as_u64(),
     };
     // protocol_major selects the V1/V2 BuiltinSemanticsVariant; Babbage = 8.

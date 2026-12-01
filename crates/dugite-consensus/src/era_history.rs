@@ -46,8 +46,12 @@ impl std::error::Error for PastHorizonError {}
 pub struct EraParams {
     /// Slots per epoch.
     pub epoch_size: u64,
-    /// Milliseconds per slot.
-    pub slot_length_ms: u64,
+    /// Microseconds per slot: cardano-ledger holds the slot length as a
+    /// `NominalDiffTimeMicro` (`Shelley/Genesis.hs` L264, L316 at rev `95b369053fd3`) and
+    /// consensus turns it into an exact `NominalDiffTime` (`shelleyEraParams`,
+    /// `Shelley/Ledger/Ledger.hs` L168), so sub-second slots (`0.2` s = 200_000) are exact
+    /// here too. Whole-millisecond values (every real network) convert exactly.
+    pub slot_length_micros: u64,
     /// Number of slots past the era end bound where predictions are still valid.
     /// Byron uses `2 * k`, Shelley+ uses `ceil(3 * k / active_slots_coeff)`
     /// (Haskell `computeStabilityWindow`).
@@ -152,7 +156,7 @@ impl EraSummaryEntry {
         let slots_in_era = epochs_in_era * self.params.epoch_size;
         let end_slot = self.start.slot + slots_in_era;
         let time_delta_pico =
-            slots_in_era as u128 * self.params.slot_length_ms as u128 * 1_000_000_000;
+            slots_in_era as u128 * self.params.slot_length_micros as u128 * 1_000_000;
         let end_time_pico = self.start.time_pico + time_delta_pico;
         Bound {
             time_pico: end_time_pico,
@@ -207,7 +211,7 @@ impl EraHistory {
         } else {
             let epochs = shelley_transition_epoch;
             let slots = epochs * byron_params.epoch_size;
-            let time_pico = slots as u128 * byron_params.slot_length_ms as u128 * 1_000_000_000;
+            let time_pico = slots as u128 * byron_params.slot_length_micros as u128 * 1_000_000;
             Bound {
                 time_pico,
                 slot: slots,
@@ -308,7 +312,7 @@ impl EraHistory {
         let entry = self.find_era_for_slot(slot.0)?;
         let slots_into_era = slot.0 - entry.start.slot;
         let time_delta_pico =
-            slots_into_era as u128 * entry.params.slot_length_ms as u128 * 1_000_000_000;
+            slots_into_era as u128 * entry.params.slot_length_micros as u128 * 1_000_000;
         let relative_pico = entry.start.time_pico + time_delta_pico;
 
         Ok(pico_to_utc(relative_pico, system_start))
@@ -324,25 +328,32 @@ impl EraHistory {
         system_start: &SystemStart,
     ) -> Result<SlotNo, PastHorizonError> {
         let elapsed = time.signed_duration_since(system_start.utc_time);
-        if elapsed.num_milliseconds() < 0 {
+        if elapsed < chrono::Duration::zero() {
             return Err(PastHorizonError {
                 msg: "time is before system start".into(),
             });
         }
 
-        // Convert elapsed time to picoseconds relative to system start.
-        let elapsed_ms = elapsed.num_milliseconds() as u128;
-        let elapsed_pico = elapsed_ms * 1_000_000_000;
+        // Convert elapsed time to picoseconds relative to system start, at the
+        // clock's own (nanosecond) resolution. For whole-millisecond slot lengths this
+        // gives the same slot as truncating to milliseconds first; for a sub-second
+        // slot length it does not drop the sub-millisecond part.
+        let whole_secs = elapsed.num_seconds();
+        let sub_nanos = (elapsed - chrono::Duration::seconds(whole_secs))
+            .num_nanoseconds()
+            .unwrap_or(0)
+            .max(0) as u128;
+        let elapsed_pico = whole_secs as u128 * 1_000_000_000_000 + sub_nanos * 1_000;
 
         let entry = self.find_era_for_time_pico(elapsed_pico)?;
         let time_into_era_pico = elapsed_pico - entry.start.time_pico;
-        let ms_per_slot = entry.params.slot_length_ms as u128;
-        if ms_per_slot == 0 {
+        let micros_per_slot = entry.params.slot_length_micros as u128;
+        if micros_per_slot == 0 {
             return Err(PastHorizonError {
-                msg: "slot_length_ms is zero".into(),
+                msg: "slot_length_micros is zero".into(),
             });
         }
-        let pico_per_slot = ms_per_slot * 1_000_000_000;
+        let pico_per_slot = micros_per_slot * 1_000_000;
         let slots_into_era = time_into_era_pico / pico_per_slot;
 
         Ok(SlotNo(entry.start.slot + slots_into_era as u64))
@@ -375,14 +386,14 @@ impl EraHistory {
         Ok(entry.params.epoch_size)
     }
 
-    /// Return the slot length (milliseconds) for the given epoch's era.
+    /// Return the slot length (microseconds) for the given epoch's era.
     ///
-    /// Era-dependent: Byron mainnet slots are 20 000 ms, Shelley-onwards slots
-    /// are 1 000 ms.  Used to translate a slot count into wall-clock time
+    /// Era-dependent: Byron mainnet slots are 20 000 000 µs, Shelley-onwards slots
+    /// are 1 000 000 µs.  Used to translate a slot count into wall-clock time
     /// correctly across the Byron/Shelley boundary.
-    pub fn epoch_slot_length_ms(&self, epoch: EpochNo) -> Result<u64, PastHorizonError> {
+    pub fn epoch_slot_length_micros(&self, epoch: EpochNo) -> Result<u64, PastHorizonError> {
         let entry = self.find_era_for_epoch(epoch.0)?;
-        Ok(entry.params.slot_length_ms)
+        Ok(entry.params.slot_length_micros)
     }
 
     /// Compute the safe-zone horizon slot — the exclusive upper bound past
@@ -532,7 +543,7 @@ impl EraHistory {
                     time_pico: b.time_pico,
                 }),
                 epoch_size: entry.params.epoch_size,
-                slot_length_ms: entry.params.slot_length_ms,
+                slot_length_micros: entry.params.slot_length_micros,
                 safe_zone: entry.params.safe_zone,
                 genesis_window: entry.params.genesis_window,
             })
@@ -614,9 +625,20 @@ pub struct EraSummaryExport {
     pub start_time_pico: u128,
     pub end: Option<EraBoundExport>,
     pub epoch_size: u64,
-    pub slot_length_ms: u64,
+    /// Microseconds. The wire writes whole milliseconds, truncated
+    /// (`slotLengthToMillisec`): see `slot_length_ms_wire`.
+    pub slot_length_micros: u64,
     pub safe_zone: u64,
     pub genesis_window: u64,
+}
+
+impl EraSummaryExport {
+    /// The slot length as the N2C `EraParams` writes it: whole milliseconds, truncated
+    /// (cardano-slotting `Time.hs` L125-129, L156-163: `toCBOR = toCBOR .
+    /// slotLengthToMillisec`, `truncate . (* 1000)`).
+    pub fn slot_length_ms_wire(&self) -> u64 {
+        self.slot_length_micros / 1_000
+    }
 }
 
 /// Flat export of an era bound for N2C wire format.
@@ -663,7 +685,7 @@ mod tests {
     fn mainnet_byron_params() -> EraParams {
         EraParams {
             epoch_size: MAINNET_BYRON_EPOCH_SIZE,
-            slot_length_ms: MAINNET_BYRON_SLOT_MS,
+            slot_length_micros: MAINNET_BYRON_SLOT_MS * 1_000,
             safe_zone: MAINNET_K * 2,
             genesis_window: MAINNET_K * 2, // byronEraParams: 2k
         }
@@ -672,7 +694,7 @@ mod tests {
     fn mainnet_shelley_params() -> EraParams {
         EraParams {
             epoch_size: MAINNET_SHELLEY_EPOCH_SIZE,
-            slot_length_ms: MAINNET_SHELLEY_SLOT_MS,
+            slot_length_micros: MAINNET_SHELLEY_SLOT_MS * 1_000,
             safe_zone: (3.0 * MAINNET_K as f64 / MAINNET_ACTIVE_SLOTS_COEFF).floor() as u64,
             genesis_window: 129_600, // shelleyEraParams: ceil(3k/f)
         }
@@ -687,7 +709,7 @@ mod tests {
     fn preview_byron_params() -> EraParams {
         EraParams {
             epoch_size: 4320,
-            slot_length_ms: 1000,
+            slot_length_micros: 1_000_000,
             safe_zone: PREVIEW_K * 2,
             genesis_window: PREVIEW_K * 2, // byronEraParams: 2k
         }
@@ -696,7 +718,7 @@ mod tests {
     fn preview_shelley_params() -> EraParams {
         EraParams {
             epoch_size: PREVIEW_SHELLEY_EPOCH_SIZE,
-            slot_length_ms: PREVIEW_SHELLEY_SLOT_MS,
+            slot_length_micros: PREVIEW_SHELLEY_SLOT_MS * 1_000,
             safe_zone: (3.0 * PREVIEW_K as f64 / PREVIEW_ACTIVE_SLOTS_COEFF).floor() as u64,
             genesis_window: 25_920, // shelleyEraParams: ceil(3*432/0.05)
         }
@@ -731,7 +753,7 @@ mod tests {
         assert_eq!(shelley.start, *byron_end);
         assert!(shelley.end.is_none()); // open
         assert_eq!(shelley.params.epoch_size, 432000);
-        assert_eq!(shelley.params.slot_length_ms, 1000);
+        assert_eq!(shelley.params.slot_length_micros, 1_000_000);
     }
 
     #[test]
@@ -983,13 +1005,13 @@ mod tests {
         // Create a history with only Byron (closed at epoch 10) and Shelley (closed at epoch 20)
         let byron_params = EraParams {
             epoch_size: 100,
-            slot_length_ms: 1000,
+            slot_length_micros: 1_000_000,
             safe_zone: 200,
             genesis_window: 100,
         };
         let shelley_params = EraParams {
             epoch_size: 100,
-            slot_length_ms: 1000,
+            slot_length_micros: 1_000_000,
             safe_zone: 200,
             genesis_window: 100,
         };
@@ -1035,7 +1057,7 @@ mod tests {
         assert_eq!(byron.start_epoch, 0);
         assert_eq!(byron.start_time_pico, 0);
         assert_eq!(byron.epoch_size, 21600);
-        assert_eq!(byron.slot_length_ms, 20000);
+        assert_eq!(byron.slot_length_micros, 20_000_000);
         assert_eq!(byron.safe_zone, 4320); // 2 * 2160
         assert_eq!(byron.genesis_window, 4320);
 
@@ -1186,13 +1208,13 @@ mod tests {
         // Custom network with non-standard epoch length and slot duration
         let byron_params = EraParams {
             epoch_size: 500,
-            slot_length_ms: 2000, // 2s slots
+            slot_length_micros: 2_000_000, // 2s slots
             safe_zone: 100,
             genesis_window: 100,
         };
         let shelley_params = EraParams {
             epoch_size: 1000,
-            slot_length_ms: 500, // 0.5s slots
+            slot_length_micros: 500_000, // 0.5s slots
             safe_zone: 200,
             genesis_window: 100,
         };
@@ -1229,7 +1251,7 @@ mod tests {
     fn devnet_400_safe360() -> EraHistory {
         let p = EraParams {
             epoch_size: 400,
-            slot_length_ms: 1000,
+            slot_length_micros: 1_000_000,
             safe_zone: 360,
             genesis_window: 120,
         };
@@ -1316,7 +1338,7 @@ mod tests {
     fn test_phase2_apply_horizon_zero_safe_zone_unbounded() {
         let p = EraParams {
             epoch_size: 400,
-            slot_length_ms: 1000,
+            slot_length_micros: 1_000_000,
             safe_zone: 0,
             genesis_window: 120,
         };
@@ -1329,7 +1351,7 @@ mod tests {
         // safe_zone=0 → unbounded — no horizon enforcement.
         let p = EraParams {
             epoch_size: 400,
-            slot_length_ms: 1000,
+            slot_length_micros: 1_000_000,
             safe_zone: 0,
             genesis_window: 120,
         };
@@ -1347,7 +1369,7 @@ mod tests {
         // hard-coding Byron — same arithmetic, smaller numbers.
         let p = EraParams {
             epoch_size: 432000,
-            slot_length_ms: 1000,
+            slot_length_micros: 1_000_000,
             safe_zone: 129600,
             genesis_window: 129600,
         };

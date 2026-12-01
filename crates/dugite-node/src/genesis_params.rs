@@ -27,8 +27,8 @@ pub struct GenesisParams {
     pub security_param_k: u64,
     /// Active slot coefficient `f` from the Shelley genesis.
     pub active_slot_coeff: f64,
-    /// Shelley-era slot length in seconds (mainnet: 1.0).
-    pub slot_length_secs: f64,
+    /// Shelley-era slot length in microseconds, exact (mainnet: 1_000_000).
+    pub slot_length_micros: u64,
     /// Genesis window `sgen = ceil(3k/f)` in slots.
     pub sgen_slots: u64,
     /// Historicity cutoff in seconds: `sgen × slot_length + 3600`.
@@ -41,16 +41,21 @@ pub struct GenesisParams {
 }
 
 impl GenesisParams {
+    /// The stability window `sgen` in whole seconds, floored (`sgen × slot length`).
+    pub fn stability_window_secs(&self) -> u64 {
+        (u128::from(self.sgen_slots) * u128::from(self.slot_length_micros) / 1_000_000) as u64
+    }
+
     /// Build from network genesis values.
     ///
-    /// `slot_length_secs` is the SHELLEY-era slot length (the historicity
+    /// `slot_length_micros` is the SHELLEY-era slot length (the historicity
     /// cutoff and LoP rates are defined against Shelley-based eras; Byron
     /// headers never reach those subsystems in practice because the cutoff
     /// only matters near the wall-clock present).
     pub fn from_network(
         security_param_k: u64,
         active_slot_coeff: f64,
-        slot_length_secs: f64,
+        slot_length_micros: u64,
         min_big_ledger_peers: usize,
         options: LowLevelGenesisOptions,
     ) -> Self {
@@ -59,11 +64,16 @@ impl GenesisParams {
         // 3k/f slots of wall-clock time + 1 hour, matching
         // `gcHistoricityCutoff = 3 * 2160 * 20 + 3600` (mainnet f=0.05 ⇒
         // 3k/f slots × 1 s/slot = 3*2160*20 s).
-        let historicity_cutoff_secs = (sgen_slots as f64 * slot_length_secs).round() as u64 + 3600;
+        // Integer arithmetic, rounded half up to a whole second: identical to the float
+        // `round()` it replaces for a whole-second slot length, and exact for any other.
+        let historicity_cutoff_secs = ((u128::from(sgen_slots) * u128::from(slot_length_micros)
+            + 500_000)
+            / 1_000_000) as u64
+            + 3600;
         GenesisParams {
             security_param_k,
             active_slot_coeff,
-            slot_length_secs,
+            slot_length_micros,
             sgen_slots,
             historicity_cutoff_secs,
             min_big_ledger_peers,
@@ -79,7 +89,7 @@ mod tests {
     #[test]
     fn mainnet_params() {
         // Mainnet/preprod: k=2160, f=0.05, 1 s slots.
-        let p = GenesisParams::from_network(2160, 0.05, 1.0, 5, Default::default());
+        let p = GenesisParams::from_network(2160, 0.05, 1_000_000, 5, Default::default());
         assert_eq!(p.sgen_slots, 129_600);
         // gcHistoricityCutoff = 3*2160*20 + 3600 = 133_200 s.
         assert_eq!(p.historicity_cutoff_secs, 133_200);
@@ -93,7 +103,7 @@ mod tests {
     fn preview_params() {
         // Preview: k=432, f=0.05, 1 s slots — sgen MUST be network-derived
         // (the old hardcoded 129 600 was a mainnet value).
-        let p = GenesisParams::from_network(432, 0.05, 1.0, 5, Default::default());
+        let p = GenesisParams::from_network(432, 0.05, 1_000_000, 5, Default::default());
         assert_eq!(p.sgen_slots, 25_920);
         assert_eq!(p.historicity_cutoff_secs, 25_920 + 3600);
     }
@@ -101,7 +111,7 @@ mod tests {
     #[test]
     fn devnet_params() {
         // Local devnet shape: k=10, f=0.1, 1 s slots.
-        let p = GenesisParams::from_network(10, 0.1, 1.0, 5, Default::default());
+        let p = GenesisParams::from_network(10, 0.1, 1_000_000, 5, Default::default());
         assert_eq!(p.sgen_slots, 300);
         assert_eq!(p.historicity_cutoff_secs, 300 + 3600);
     }

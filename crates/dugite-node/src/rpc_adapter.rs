@@ -429,7 +429,7 @@ impl LedgerContext for NodeRpcAdapter {
                     .end
                     .as_ref()
                     .map(|b| era_boundary_view(b, system_start_ms)),
-                slot_length_ms: entry.params.slot_length_ms as u32,
+                slot_length_ms: (entry.params.slot_length_micros / 1_000) as u32,
                 epoch_length_slots: entry.params.epoch_size as u32,
             })
             .collect();
@@ -456,7 +456,8 @@ impl LedgerContext for NodeRpcAdapter {
             system_start_unix: system_start_unix_seconds(&sg.system_start),
             security_param: sg.security_param as u32,
             epoch_length: sg.epoch_length as u32,
-            slot_length: sg.slot_length as u32,
+            // The RPC field is whole seconds; the exact value is `slot_length.micros()`.
+            slot_length: (sg.slot_length.micros() / 1_000_000) as u32,
             max_lovelace_supply: sg.max_lovelace_supply,
             max_kes_evolutions: sg.max_k_e_s_evolutions as u32,
             slots_per_kes_period: sg.slots_per_k_e_s_period as u32,

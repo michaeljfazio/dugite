@@ -635,6 +635,7 @@ pub fn build(fixture: &Fixture, skip: Option<Section>) -> Result<Prepared, Strin
         zero_time: SYSTEM_START_MS,
         zero_slot: 0,
         slot_length: 1000,
+        precise_slot_length_micros: 1_000_000,
         safe_zone_horizon_slot: None,
     };
     ledger.slot_config = slot_config;

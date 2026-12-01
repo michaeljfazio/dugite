@@ -2120,8 +2120,10 @@ impl LedgerState {
     pub fn set_slot_config(&mut self, slot_config: SlotConfig) {
         self.slot_config = slot_config;
         debug!(
-            "Ledger: slot config (zero_time={}, zero_slot={}, slot_length={})",
-            slot_config.zero_time, slot_config.zero_slot, slot_config.slot_length,
+            "Ledger: slot config (zero_time={}, zero_slot={}, slot_length_micros={})",
+            slot_config.zero_time,
+            slot_config.zero_slot,
+            slot_config.slot_length_micros(),
         );
     }
 

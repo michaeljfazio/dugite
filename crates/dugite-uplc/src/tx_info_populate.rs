@@ -209,7 +209,7 @@ const BYRON_SLOT_LENGTH_MS: i128 = 20_000;
 ///          + (slot - slot_zero_offset) * slot_length_for_era(slot)
 /// ```
 ///
-/// where `slot_length_for_era` is the Shelley slot length (`slot_length_ms`)
+/// where `slot_length_for_era` is the Shelley slot length (`slot_length_micros`)
 /// at/after the pivot and the Byron slot length ([`BYRON_SLOT_LENGTH_MS`])
 /// before it. For a Byron slot `(slot - slot_zero_offset)` is negative, so the
 /// product walks backward from `network_start` at the Byron rate — exactly what
@@ -230,13 +230,15 @@ pub fn slot_to_posix_ms(slot: u64, sc: &SlotConfig) -> Result<i64, PhaseTwoError
     // Piecewise slot length: Byron rate below the Shelley pivot, Shelley rate
     // at/after it. `slot_zero_offset` IS the Shelley start slot; everything
     // before it is the Byron era (uniform 20s slots).
-    let slot_len_ms: i128 = if slot >= sc.slot_zero_offset {
-        sc.slot_length_ms as i128
+    let slot_len_micros: i128 = if slot >= sc.slot_zero_offset {
+        sc.slot_length_micros as i128
     } else {
-        BYRON_SLOT_LENGTH_MS
+        BYRON_SLOT_LENGTH_MS * 1_000
     };
     let rel = (slot as i128) - (sc.slot_zero_offset as i128);
-    let delta_ms = rel * slot_len_ms;
+    // Exact in microseconds, floored to whole milliseconds at the end (POSIX time is
+    // milliseconds); identical to `rel * slot_length_ms` for a whole-millisecond length.
+    let delta_ms = (rel * slot_len_micros).div_euclid(1_000);
     let start_ms = (sc.network_start_unix_seconds as i128) * 1_000;
     let total = start_ms
         .checked_add(delta_ms)
@@ -1477,7 +1479,7 @@ mod tests {
         SlotConfig {
             network_start_unix_seconds: 1_666_656_000,
             slot_zero_offset: 0,
-            slot_length_ms: 1_000,
+            slot_length_micros: 1_000_000,
             safe_zone_horizon_slot: None,
         }
     }
@@ -1487,6 +1489,21 @@ mod tests {
         let sc = preview_slot_config();
         let ms = slot_to_posix_ms(0, &sc).unwrap();
         assert_eq!(ms, 1_666_656_000_000);
+    }
+
+    /// A sub-second slot length is exact: 0.2 s slots, and one (12.5 ms) that is not a
+    /// whole number of milliseconds, where per-slot millisecond truncation (12 ms) would
+    /// drift: Haskell takes the exact `NominalDiffTime` product and floors once, at the end
+    /// (`slot * eraSlotLength`, cardano-slotting `Time.hs` L109-112, then milliseconds).
+    #[test]
+    fn slot_to_posix_ms_is_exact_for_sub_second_slot_lengths() {
+        let mut sc = preview_slot_config();
+        sc.slot_length_micros = 200_000;
+        assert_eq!(slot_to_posix_ms(7, &sc).unwrap() - 1_666_656_000_000, 1_400);
+        sc.slot_length_micros = 12_500;
+        // 3 slots = 37.5 ms -> 37; 8 slots = exactly 100 ms (not 96).
+        assert_eq!(slot_to_posix_ms(3, &sc).unwrap() - 1_666_656_000_000, 37);
+        assert_eq!(slot_to_posix_ms(8, &sc).unwrap() - 1_666_656_000_000, 100);
     }
 
     #[test]
@@ -1506,7 +1523,7 @@ mod tests {
         let sc = SlotConfig {
             network_start_unix_seconds: 1_655_769_600,
             slot_zero_offset: 86_400,
-            slot_length_ms: 1_000,
+            slot_length_micros: 1_000_000,
             safe_zone_horizon_slot: None,
         };
         // Byron slot 1000 → byron_start(1654041600000) + 1000*20000.

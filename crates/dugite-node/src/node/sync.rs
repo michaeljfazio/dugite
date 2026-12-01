@@ -171,8 +171,9 @@ impl Node {
     ) -> u64 {
         let fallback = || {
             ledger_slot_config.zero_time
-                + slot.saturating_sub(ledger_slot_config.zero_slot)
-                    * ledger_slot_config.slot_length as u64
+                + (u128::from(slot.saturating_sub(ledger_slot_config.zero_slot))
+                    * u128::from(ledger_slot_config.slot_length_micros())
+                    / 1_000) as u64
         };
         let Some(genesis) = self.shelley_genesis.as_ref() else {
             return fallback();
@@ -5802,9 +5803,11 @@ pub async fn chainsync_client_task(
                 return Ok(());
             };
             let sc = &view.slot_config;
-            let slot_ms = sc
-                .zero_time
-                .saturating_add(judged_slot.saturating_sub(sc.zero_slot) * sc.slot_length as u64);
+            let slot_ms = sc.zero_time.saturating_add(
+                (u128::from(judged_slot.saturating_sub(sc.zero_slot))
+                    * u128::from(sc.slot_length_micros())
+                    / 1_000) as u64,
+            );
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()

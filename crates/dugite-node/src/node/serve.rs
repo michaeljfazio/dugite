@@ -1552,13 +1552,13 @@ mod tests {
     fn conway_era_history_for_test() -> dugite_consensus::EraHistory {
         let byron = dugite_consensus::EraParams {
             epoch_size: 21600,
-            slot_length_ms: 20000,
+            slot_length_micros: 20_000_000,
             safe_zone: 4320,
             genesis_window: 4320,
         };
         let shelley = dugite_consensus::EraParams {
             epoch_size: 432000,
-            slot_length_ms: 1000,
+            slot_length_micros: 1_000_000,
             safe_zone: 129600,
             genesis_window: 129600,
         };
@@ -1654,6 +1654,7 @@ mod tests {
                 zero_time: 0,
                 zero_slot: 0,
                 slot_length: 1000,
+                precise_slot_length_micros: 1_000_000,
                 safe_zone_horizon_slot: None,
             },
             metrics: Arc::new(crate::metrics::NodeMetrics::new()),
@@ -1801,6 +1802,7 @@ mod tests {
                 zero_time: 0,
                 zero_slot: 0,
                 slot_length: 1000,
+                precise_slot_length_micros: 1_000_000,
                 safe_zone_horizon_slot: None,
             },
             metrics: Arc::new(crate::metrics::NodeMetrics::new()),

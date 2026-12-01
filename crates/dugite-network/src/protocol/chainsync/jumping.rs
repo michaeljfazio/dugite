@@ -692,7 +692,7 @@ mod tests {
     fn era_params_mainnet_shelley() -> EraParams {
         EraParams {
             epoch_size: 432_000,
-            slot_length_ms: 1_000,
+            slot_length_micros: 1_000_000,
             safe_zone: 2 * 2160,
             genesis_window: 129_600,
         }
@@ -745,7 +745,7 @@ mod tests {
     fn single_era_history(epoch_size: u64) -> EraHistory {
         let p = EraParams {
             epoch_size,
-            slot_length_ms: 1_000,
+            slot_length_micros: 1_000_000,
             safe_zone: 4_320,
             genesis_window: 4_320,
         };
@@ -758,13 +758,13 @@ mod tests {
     fn mainnet_two_era_history() -> EraHistory {
         let byron = EraParams {
             epoch_size: 21_600,
-            slot_length_ms: 20_000,
+            slot_length_micros: 20_000_000,
             safe_zone: 4_320,
             genesis_window: 4_320,
         };
         let shelley = EraParams {
             epoch_size: 432_000,
-            slot_length_ms: 1_000,
+            slot_length_micros: 1_000_000,
             safe_zone: 129_600,
             genesis_window: 129_600,
         };
@@ -776,7 +776,7 @@ mod tests {
         use dugite_primitives::era::Era;
         let p = EraParams {
             epoch_size: 1_000,
-            slot_length_ms: 1_000,
+            slot_length_micros: 1_000_000,
             safe_zone: 200,
             genesis_window: 200,
         };
@@ -1466,7 +1466,7 @@ mod tests {
         assert_eq!(slot, 4_505_000);
         // Shelley params: 432000-slot epochs
         assert_eq!(params.epoch_size, 432_000);
-        assert_eq!(params.slot_length_ms, 1_000);
+        assert_eq!(params.slot_length_micros, 1_000_000);
     }
 
     #[test]
@@ -1481,7 +1481,7 @@ mod tests {
         assert_eq!(slot, 5_500);
         // Byron params: 21600-slot epochs, 20s slots
         assert_eq!(params.epoch_size, 21_600);
-        assert_eq!(params.slot_length_ms, 20_000);
+        assert_eq!(params.slot_length_micros, 20_000_000);
     }
 
     #[test]
@@ -1523,7 +1523,7 @@ mod tests {
         let (slot, params) = result.unwrap();
         assert_eq!(slot, 4_493_000);
         // Must be Shelley params (1s slots, 432000-slot epochs).
-        assert_eq!(params.slot_length_ms, 1_000);
+        assert_eq!(params.slot_length_micros, 1_000_000);
         assert_eq!(params.epoch_size, 432_000);
     }
 
@@ -1540,7 +1540,7 @@ mod tests {
         let (slot, params) = result.unwrap();
         assert_eq!(slot, 4_486_000);
         // Byron params (20s slots)
-        assert_eq!(params.slot_length_ms, 20_000);
+        assert_eq!(params.slot_length_micros, 20_000_000);
         assert_eq!(params.epoch_size, 21_600);
     }
 }

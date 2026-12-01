@@ -88,8 +88,17 @@ pub struct SlotConfig {
     pub zero_time: u64,
     /// Slot number at zero_time
     pub zero_slot: u64,
-    /// Slot length in milliseconds
+    /// Slot length in whole milliseconds, truncated. This is the PERSISTED field (the
+    /// ledger snapshot layout is unchanged); [`Self::slot_length_micros`] is the exact
+    /// value every computation uses.
     pub slot_length: u32,
+    /// Slot length in microseconds, exact (cardano-ledger `NominalDiffTimeMicro`). Not
+    /// persisted (`serde(skip)`): `set_slot_config` re-applies it from the genesis at
+    /// every start. `0` means "not set", and [`Self::slot_length_micros`] then derives it
+    /// from `slot_length`, which is exact for every whole-millisecond length (all real
+    /// networks).
+    #[serde(skip)]
+    pub precise_slot_length_micros: u64,
     /// Exclusive upper-bound slot past which slot→POSIX translation must
     /// fail with `TimeTranslationPastHorizon`. `None` means unbounded
     /// (only safe for tests; production callers MUST plumb the value
@@ -115,18 +124,40 @@ impl Default for SlotConfig {
             zero_time: 1_596_059_091_000, // Shelley start (mainnet)
             zero_slot: 4_492_800,         // First Shelley slot (mainnet)
             slot_length: 1_000,           // 1 second
+            precise_slot_length_micros: 1_000_000,
             safe_zone_horizon_slot: None,
         }
     }
 }
 
 impl SlotConfig {
+    /// A slot config with an exact slot length in microseconds.
+    pub fn from_micros(zero_time: u64, zero_slot: u64, slot_length_micros: u64) -> Self {
+        SlotConfig {
+            zero_time,
+            zero_slot,
+            slot_length: u32::try_from(slot_length_micros / 1_000).unwrap_or(u32::MAX),
+            precise_slot_length_micros: slot_length_micros,
+            safe_zone_horizon_slot: None,
+        }
+    }
+
+    /// The exact slot length in microseconds.
+    pub fn slot_length_micros(&self) -> u64 {
+        if self.precise_slot_length_micros != 0 {
+            self.precise_slot_length_micros
+        } else {
+            u64::from(self.slot_length) * 1_000
+        }
+    }
+
     /// Preview testnet slot config
     pub fn preview() -> Self {
         SlotConfig {
             zero_time: 1_666_656_000_000, // Preview genesis time
             zero_slot: 0,
             slot_length: 1_000,
+            precise_slot_length_micros: 1_000_000,
             safe_zone_horizon_slot: None,
         }
     }
@@ -137,6 +168,7 @@ impl SlotConfig {
             zero_time: 1_654_041_600_000, // Preprod genesis time
             zero_slot: 0,
             slot_length: 1_000,
+            precise_slot_length_micros: 1_000_000,
             safe_zone_horizon_slot: None,
         }
     }
@@ -355,6 +387,7 @@ pub fn maybe_dump_phase2_divergence(item: &Phase2WorkItem) {
         "sc_network_start_unix_seconds": item.slot_config.zero_time / 1_000,
         "sc_slot_zero_offset": item.slot_config.zero_slot,
         "sc_slot_length_ms": item.slot_config.slot_length,
+        "sc_slot_length_micros": item.slot_config.slot_length_micros(),
         "sc_safe_zone_horizon_slot": item.slot_config.safe_zone_horizon_slot,
     });
     // Key the filename on a content hash of the tx so distinct divergences
@@ -413,7 +446,7 @@ pub fn run_phase2_parallel(items: Vec<Phase2WorkItem>) -> Vec<Phase2Outcome> {
             let dugite_slot_config = dugite_uplc::phase_two::SlotConfig {
                 network_start_unix_seconds: item.slot_config.zero_time / 1_000,
                 slot_zero_offset: item.slot_config.zero_slot,
-                slot_length_ms: item.slot_config.slot_length,
+                slot_length_micros: item.slot_config.slot_length_micros(),
                 safe_zone_horizon_slot: item.slot_config.safe_zone_horizon_slot,
             };
             let result = run_single_phase2_eval(
@@ -456,7 +489,7 @@ fn eval_phase2_item(block_idx: usize, item: &Phase2WorkItem) -> (usize, Phase2Ou
     let dugite_slot_config = dugite_uplc::phase_two::SlotConfig {
         network_start_unix_seconds: item.slot_config.zero_time / 1_000,
         slot_zero_offset: item.slot_config.zero_slot,
-        slot_length_ms: item.slot_config.slot_length,
+        slot_length_micros: item.slot_config.slot_length_micros(),
         safe_zone_horizon_slot: item.slot_config.safe_zone_horizon_slot,
     };
     let result = run_single_phase2_eval(
@@ -669,7 +702,7 @@ pub fn run_phase2_parallel(items: Vec<Phase2WorkItem>) -> Vec<Phase2Outcome> {
             let dugite_slot_config = dugite_uplc::phase_two::SlotConfig {
                 network_start_unix_seconds: item.slot_config.zero_time / 1_000,
                 slot_zero_offset: item.slot_config.zero_slot,
-                slot_length_ms: item.slot_config.slot_length,
+                slot_length_micros: item.slot_config.slot_length_micros(),
                 safe_zone_horizon_slot: item.slot_config.safe_zone_horizon_slot,
             };
             let result = run_single_phase2_eval(
@@ -870,7 +903,7 @@ pub fn evaluate_plutus_scripts(
     let dugite_slot_config = dugite_uplc::phase_two::SlotConfig {
         network_start_unix_seconds: slot_config.zero_time / 1_000,
         slot_zero_offset: slot_config.zero_slot,
-        slot_length_ms: slot_config.slot_length,
+        slot_length_micros: slot_config.slot_length_micros(),
         safe_zone_horizon_slot: slot_config.safe_zone_horizon_slot,
     };
     let result = run_single_phase2_eval(
@@ -953,7 +986,7 @@ pub fn evaluate_plutus_scripts_with_reports(
     let dugite_slot_config = dugite_uplc::phase_two::SlotConfig {
         network_start_unix_seconds: slot_config.zero_time / 1_000,
         slot_zero_offset: slot_config.zero_slot,
-        slot_length_ms: slot_config.slot_length,
+        slot_length_micros: slot_config.slot_length_micros(),
         // Plumb the safe-zone horizon into the inner evaluator so its
         // `slot_to_posix_ms` rejects past-horizon validity bounds with
         // `TimeTranslationPastHorizon`. When the caller leaves the field
@@ -1092,6 +1125,7 @@ mod tests {
                 zero_time: 1_596_059_091_000,
                 zero_slot: 4_492_800,
                 slot_length: 1_000,
+                precise_slot_length_micros: 1_000_000,
                 safe_zone_horizon_slot: None,
             },
             protocol_major: 9,
@@ -3056,5 +3090,23 @@ mod tests {
             "V2 script returning non-Unit must NOT be blocked by presence of a V3 script: {:?}",
             result.err()
         );
+    }
+
+    /// `SlotConfig` is part of the persisted ledger snapshot. The exact microsecond slot
+    /// length is not persisted (`serde(skip)`), so the bytes of a snapshot's slot config
+    /// are what they always were: zero time, zero slot, whole-millisecond slot length,
+    /// horizon.
+    #[test]
+    fn slot_config_persisted_layout_is_unchanged() {
+        let sc = SlotConfig::from_micros(1_666_656_000_000, 7, 200_000);
+        let bytes = bincode::serialize(&sc).unwrap();
+        let old_shape: (u64, u64, u32, Option<u64>) = (1_666_656_000_000, 7, 200, None);
+        assert_eq!(bytes, bincode::serialize(&old_shape).unwrap());
+        // A config read back from a snapshot has no exact value; it derives it from the
+        // persisted milliseconds, which is exact for every whole-millisecond slot length.
+        let back: SlotConfig = bincode::deserialize(&bytes).unwrap();
+        assert_eq!(back.precise_slot_length_micros, 0);
+        assert_eq!(back.slot_length_micros(), 200_000);
+        assert_eq!(SlotConfig::default().slot_length_micros(), 1_000_000);
     }
 }

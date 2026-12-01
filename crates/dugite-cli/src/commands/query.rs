@@ -1076,7 +1076,8 @@ fn parse_stake_for_pool(raw: &[u8], pool_id_hex: &str, use_mark: bool) -> Result
 struct ShelleyGenesisParams {
     active_slots_coeff: f64,
     epoch_length: u64,
-    slot_length: u64,
+    /// Microseconds, exact (the genesis `slotLength` is a `NominalDiffTimeMicro`).
+    slot_length_micros: u64,
     system_start_unix: u64,
 }
 
@@ -1095,9 +1096,21 @@ fn read_shelley_genesis(path: &std::path::Path) -> Result<ShelleyGenesisParams> 
         .as_u64()
         .ok_or_else(|| anyhow::anyhow!("Missing epochLength in genesis"))?;
 
-    let slot_length = genesis["slotLength"]
-        .as_u64()
+    // Read from the number's own text: a float would make `0.2` inexact.
+    #[derive(serde::Deserialize)]
+    struct RawSlotLength {
+        #[serde(rename = "slotLength")]
+        slot_length: Option<Box<serde_json::value::RawValue>>,
+    }
+    let raw: RawSlotLength =
+        serde_json::from_str(&content).map_err(|e| anyhow::anyhow!("Invalid genesis JSON: {e}"))?;
+    let raw_slot_length = raw
+        .slot_length
         .ok_or_else(|| anyhow::anyhow!("Missing slotLength in genesis"))?;
+    let slot_length_micros =
+        dugite_primitives::time::parse_slot_length_micros(raw_slot_length.get())
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .micros();
 
     let system_start_str = genesis["systemStart"]
         .as_str()
@@ -1109,7 +1122,7 @@ fn read_shelley_genesis(path: &std::path::Path) -> Result<ShelleyGenesisParams> 
     Ok(ShelleyGenesisParams {
         active_slots_coeff,
         epoch_length,
-        slot_length,
+        slot_length_micros,
         system_start_unix,
     })
 }
@@ -1153,9 +1166,11 @@ fn is_leap_year(y: u64) -> bool {
 /// Convert a Cardano slot number to a UTC timestamp string ("YYYY-MM-DDThh:mm:ssZ").
 ///
 /// `system_start_unix` is the Unix timestamp (seconds since 1970) of slot 0.
-/// `slot_length` is the duration of each slot in seconds (usually 1 for mainnet/testnet).
-fn slot_to_utc(slot: u64, system_start_unix: u64, slot_length: u64) -> String {
-    let unix_secs = system_start_unix + slot * slot_length;
+/// `slot_length_micros` is the duration of each slot in microseconds (1_000_000 for
+/// mainnet/testnet); the instant is floored to whole seconds.
+fn slot_to_utc(slot: u64, system_start_unix: u64, slot_length_micros: u64) -> String {
+    let unix_secs =
+        system_start_unix + (u128::from(slot) * u128::from(slot_length_micros) / 1_000_000) as u64;
     let secs_per_day = 86_400u64;
     let days = unix_secs / secs_per_day;
     let day_secs = unix_secs % secs_per_day;
@@ -3164,7 +3179,8 @@ impl QueryCmd {
                 let json_entries: Vec<serde_json::Value> = schedule
                     .iter()
                     .map(|s| {
-                        let time = slot_to_utc(s.slot.0, gp.system_start_unix, gp.slot_length);
+                        let time =
+                            slot_to_utc(s.slot.0, gp.system_start_unix, gp.slot_length_micros);
                         serde_json::json!({
                             "slotNumber": s.slot.0,
                             "slotTime": time,
@@ -4359,9 +4375,18 @@ mod tests {
     #[test]
     fn test_slot_to_utc() {
         // Preview systemStart = 2022-10-25T00:00:00Z = Unix 1666656000, 1s slots.
-        assert_eq!(slot_to_utc(0, 1666656000, 1), "2022-10-25T00:00:00Z");
-        assert_eq!(slot_to_utc(86400, 1666656000, 1), "2022-10-26T00:00:00Z");
-        assert_eq!(slot_to_utc(3600, 1666656000, 1), "2022-10-25T01:00:00Z");
+        assert_eq!(
+            slot_to_utc(0, 1666656000, 1_000_000),
+            "2022-10-25T00:00:00Z"
+        );
+        assert_eq!(
+            slot_to_utc(86400, 1666656000, 1_000_000),
+            "2022-10-26T00:00:00Z"
+        );
+        assert_eq!(
+            slot_to_utc(3600, 1666656000, 1_000_000),
+            "2022-10-25T01:00:00Z"
+        );
     }
 
     // ── Task 2: Protocol State CBOR Parser ──────────────────────────────────
@@ -4493,7 +4518,7 @@ mod tests {
     #[test]
     fn test_slot_to_utc_epoch_boundary() {
         // Slot 0 at Unix epoch → "1970-01-01T00:00:00Z"
-        assert_eq!(slot_to_utc(0, 0, 1), "1970-01-01T00:00:00Z");
+        assert_eq!(slot_to_utc(0, 0, 1_000_000), "1970-01-01T00:00:00Z");
     }
 
     #[test]
@@ -4501,14 +4526,14 @@ mod tests {
         // Verify Feb 29 2024 renders correctly.
         // 2024-02-29T00:00:00Z Unix = 1709164800 (precomputed)
         let ts = 1_709_164_800u64;
-        let result = slot_to_utc(0, ts, 1);
+        let result = slot_to_utc(0, ts, 1_000_000);
         assert_eq!(result, "2024-02-29T00:00:00Z");
     }
 
     #[test]
     fn test_slot_to_utc_time_components() {
         // system_start=0, slot_length=1, slot=3661 → 1h 1m 1s → 01:01:01
-        let result = slot_to_utc(3661, 0, 1);
+        let result = slot_to_utc(3661, 0, 1_000_000);
         assert!(result.contains("01:01:01"), "got: {result}");
     }
 
@@ -5017,7 +5042,7 @@ mod tests {
         let params = read_shelley_genesis(&path).unwrap();
         assert_eq!(params.active_slots_coeff, 0.05);
         assert_eq!(params.epoch_length, 432000);
-        assert_eq!(params.slot_length, 1);
+        assert_eq!(params.slot_length_micros, 1_000_000);
         // 2022-10-25T00:00:00Z (preview system start).
         assert_eq!(params.system_start_unix, 1666656000);
     }

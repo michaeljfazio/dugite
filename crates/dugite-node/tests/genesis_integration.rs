@@ -44,7 +44,7 @@ fn spawn_governor(
     let registry = PeerStateRegistry::new();
     let params = EraParams {
         epoch_size: 1_000,
-        slot_length_ms: 1_000,
+        slot_length_micros: 1_000_000,
         safe_zone: 200,
         genesis_window: 50,
     };

@@ -1,0 +1,128 @@
+{
+    "activeSlotsCoeff": 0.5,
+    "epochLength": 100,
+    "extraConfig": {
+        "initialFunds": {
+            "data": {
+                "0000e4760499321dfac1f5d15521a6c85413f4512845064b7a34345c3141cc5d5f315e29bef26e1329b201aae991f56922eebfa501ce7ea43d": 1350000000000000,
+                "0006787b86a51a3c53ee5129a95fa87d8053c31a378f676770c37bc29d4573f66b1e75057d474b1ddc107acb0a2ecfcf6cd54806443808b09e": 1350000000000000,
+                "002a03a264ece91f6b2040f0a470a110c0937dd1c40755a3c8ca0ae280294e8339ede6e81a2a52fac4cae2fc05943ed68b98759ab9edb0c3d4": 1350000000000000,
+                "00301b4e93de056a155433ae5eb3753dfc26df3490380b05b8ae7cedb2e7d037efbf258a02ac2ba7ec3e5fceff73d7abcaa0bc0c994a6c8bff": 1350000000000000,
+                "00361b119404c40122ebab7ae61f3170d12a9a34ae2590bf30af253a7b601cc828f8ce2ebb3b2e3418800028ae5187c0368b9be46f185501c6": 1350000000000000,
+                "003b7cbffe33b6fa320b1a4f6be69ec928db5d9361e9dea16bbc3bd0ee73fd23e6eb465af658133fe47fe846f31e8a6889beb828c1d679abd9": 1350000000000000,
+                "00410b01e2c938728ba39d8b065eac518122bf148707c67799bb259e52cdfc2420e9780dfdf94dc281977d92ef39a4321e420f71cfdf2403d1": 1350000000000000,
+                "00456eb8e1168838bc18744c18b5466383f077fc64eb53b6fe68301c0f00feb78d0970462d00631db2dc24c262ab87f371e0420d72c6b95342": 1350000000000000,
+                "004ac3a755335c9e8743122d7d5eb217bbad0ae99cafcd5cfc246b57638d27f708ff1145479086d41357a8015679da41125610ab275ec55ab6": 1350000000000000,
+                "0061e7541daf11be982c1d3555a8bfeef2e82efc08a7198f10a09712b66bafb41e099db39fc750b4742d381f780fac408ef345d0c054a47ccf": 1350000000000000,
+                "007e6e64fc93f07d0c18448118d31d2d374cebbf52ae1acb6ad4c58fc69d9e48ad23bcd08074541b3e48e56560a9dbea774c1f2931a1dc1ff8": 1350000000000000,
+                "008954985d0946a8152489df082a56df3d08cde81d7208f7c9d5208b868f696908c5a1a3fc729c0e1a9f91f6d311d796661e3994391e4dae5a": 1350000000000000,
+                "00c09727f79c6def6f69e7a39fcc501cdc0ffefa78be9c7879b34d5f6a939e360b1ebd6795f12efef345a02f0b997d167129cf9fe14efc23d1": 1350000000000000,
+                "00c29bbc0e4c4f47b4236cc88c64f1b0dab01b830ef1480b7774e83a29d5b5bead55d5ab56061fd3cccf1f384e9605dc22fa554f7b0a9aa03d": 1350000000000000,
+                "00c6cdb02a326efba5ed9ab7acef78739e68f756bfbd4a58479c49cd360969694f5c3272f726cc32b1206029c1a3c7c0d25094a42e0a412d46": 1350000000000000,
+                "00d9b1b392aba9bc2a17c0a8eab29cd3ad2efa7850ab4690eea83d65fb2b03d14312292a72e6459331a14613a764d10d0f6bf0bcbb6345a4a4": 1350000000000000,
+                "00e11e6ce2499038ef30f21e17400db145a3e5902c2cc82b6ff5865ea4a6d8e2a0228b6217c21077742787643f2e5ff769c15efe51c45ecd3e": 1350000000000000,
+                "00e3758fc2a3b5c98352c1eace73f6b8e9f4674bfbd5e893870ddf2975be9980a4120c176ed00d5175570c5d2bcaee86d932b92b228e28ef57": 1350000000000000,
+                "00e9ffcf016a2da5fc5f5d0c2f67b4e0ac3d323e9d1871fa7ec5c17599d592271cbc81b690e8e220ff1a8951602e8ce93c3c6e71a97d121c6a": 1350000000000000,
+                "00ea15c8a22d6cb960306f7a6f6f2ac2d84511d54639adcbba3ce9a1bdd3781e02f6b10c29912b68506d38249644f6a5487b55108fd99c4bbf": 1350000000000000,
+                "60f515b93f56d172e457d54139b465a60bf58ba3c961360fb1c33d5cae": 27000000000000000
+            }
+        },
+        "stakeCredentials": {
+            "data": {
+                "00feb78d0970462d00631db2dc24c262ab87f371e0420d72c6b95342": "d60a9da1dfcdfeefd7d32e77534b07f2195e27a6f977e823b2361b6e",
+                "0969694f5c3272f726cc32b1206029c1a3c7c0d25094a42e0a412d46": "d60a9da1dfcdfeefd7d32e77534b07f2195e27a6f977e823b2361b6e",
+                "294e8339ede6e81a2a52fac4cae2fc05943ed68b98759ab9edb0c3d4": "d60a9da1dfcdfeefd7d32e77534b07f2195e27a6f977e823b2361b6e",
+                "2b03d14312292a72e6459331a14613a764d10d0f6bf0bcbb6345a4a4": "d60a9da1dfcdfeefd7d32e77534b07f2195e27a6f977e823b2361b6e",
+                "41cc5d5f315e29bef26e1329b201aae991f56922eebfa501ce7ea43d": "d60a9da1dfcdfeefd7d32e77534b07f2195e27a6f977e823b2361b6e",
+                "4573f66b1e75057d474b1ddc107acb0a2ecfcf6cd54806443808b09e": "d60a9da1dfcdfeefd7d32e77534b07f2195e27a6f977e823b2361b6e",
+                "601cc828f8ce2ebb3b2e3418800028ae5187c0368b9be46f185501c6": "d60a9da1dfcdfeefd7d32e77534b07f2195e27a6f977e823b2361b6e",
+                "6bafb41e099db39fc750b4742d381f780fac408ef345d0c054a47ccf": "d60a9da1dfcdfeefd7d32e77534b07f2195e27a6f977e823b2361b6e",
+                "73fd23e6eb465af658133fe47fe846f31e8a6889beb828c1d679abd9": "d60a9da1dfcdfeefd7d32e77534b07f2195e27a6f977e823b2361b6e",
+                "8d27f708ff1145479086d41357a8015679da41125610ab275ec55ab6": "d60a9da1dfcdfeefd7d32e77534b07f2195e27a6f977e823b2361b6e",
+                "8f696908c5a1a3fc729c0e1a9f91f6d311d796661e3994391e4dae5a": "d60a9da1dfcdfeefd7d32e77534b07f2195e27a6f977e823b2361b6e",
+                "939e360b1ebd6795f12efef345a02f0b997d167129cf9fe14efc23d1": "d60a9da1dfcdfeefd7d32e77534b07f2195e27a6f977e823b2361b6e",
+                "9d9e48ad23bcd08074541b3e48e56560a9dbea774c1f2931a1dc1ff8": "d60a9da1dfcdfeefd7d32e77534b07f2195e27a6f977e823b2361b6e",
+                "a6d8e2a0228b6217c21077742787643f2e5ff769c15efe51c45ecd3e": "d60a9da1dfcdfeefd7d32e77534b07f2195e27a6f977e823b2361b6e",
+                "be9980a4120c176ed00d5175570c5d2bcaee86d932b92b228e28ef57": "d60a9da1dfcdfeefd7d32e77534b07f2195e27a6f977e823b2361b6e",
+                "cdfc2420e9780dfdf94dc281977d92ef39a4321e420f71cfdf2403d1": "d60a9da1dfcdfeefd7d32e77534b07f2195e27a6f977e823b2361b6e",
+                "d3781e02f6b10c29912b68506d38249644f6a5487b55108fd99c4bbf": "d60a9da1dfcdfeefd7d32e77534b07f2195e27a6f977e823b2361b6e",
+                "d592271cbc81b690e8e220ff1a8951602e8ce93c3c6e71a97d121c6a": "d60a9da1dfcdfeefd7d32e77534b07f2195e27a6f977e823b2361b6e",
+                "d5b5bead55d5ab56061fd3cccf1f384e9605dc22fa554f7b0a9aa03d": "d60a9da1dfcdfeefd7d32e77534b07f2195e27a6f977e823b2361b6e",
+                "e7d037efbf258a02ac2ba7ec3e5fceff73d7abcaa0bc0c994a6c8bff": "d60a9da1dfcdfeefd7d32e77534b07f2195e27a6f977e823b2361b6e"
+            }
+        },
+        "stakePools": {
+            "data": {
+                "d60a9da1dfcdfeefd7d32e77534b07f2195e27a6f977e823b2361b6e": {
+                    "accountAddress": {
+                        "credential": {
+                            "keyHash": "aef280c79857d67fd7076cfdd10eb45ae7858e1c8714b96cb9e93eb4"
+                        },
+                        "network": "Testnet"
+                    },
+                    "blsKey": null,
+                    "cost": 0,
+                    "margin": 0,
+                    "metadata": null,
+                    "owners": [],
+                    "pledge": 0,
+                    "poolId": "d60a9da1dfcdfeefd7d32e77534b07f2195e27a6f977e823b2361b6e",
+                    "relays": [],
+                    "vrf": "86e0becd91881a23e2a0cfef2b542519370abba0f477fd75d5d3e4b311e1591d"
+                }
+            }
+        }
+    },
+    "genDelegs": {
+        "2c28dda8eba761a8c022db284807ecded8540f3b4d9faf0e617e3389": {
+            "delegate": "ec57ca82ddd01bb894d99db5ac23ef596bf436d34b2bee6842211e8b",
+            "vrf": "b66dbd821a0bd01e43cbac82c181a6ab6841ded4fc09f914923c1355a81faa39"
+        },
+        "c0d8dfcf17485a386fc203a60c500e05e2803213d508dcd3a658bc0b": {
+            "delegate": "3bb83b42c94774bf640368a3bde0c8e31cce3f34b881ca52107dbe10",
+            "vrf": "76d200c1c2e9852567f6f44001c303e5b5b68113652c3fd6ac5aa1d13b7ae6f7"
+        },
+        "c70beda8e6671af30935e38d8a37c2a25177753e29605bf30e681618": {
+            "delegate": "953f952a5d6579653c0593e24b9a2705036cf19d741504b4f8bbca08",
+            "vrf": "ec44cc5aa1eda31014486342c93583f8dd47a2e3142c069d50ab2f2fb3534f20"
+        }
+    },
+    "initialFunds": {},
+    "maxKESEvolutions": 60,
+    "maxLovelaceSupply": 60000000000000000,
+    "networkId": "Testnet",
+    "networkMagic": 42,
+    "protocolParams": {
+        "a0": 0.3,
+        "decentralisationParam": 1,
+        "eMax": 18,
+        "extraEntropy": {
+            "tag": "NeutralNonce"
+        },
+        "keyDeposit": 2000000,
+        "maxBlockBodySize": 90112,
+        "maxBlockHeaderSize": 1100,
+        "maxTxSize": 16384,
+        "minFeeA": 44,
+        "minFeeB": 155381,
+        "minPoolCost": 340000000,
+        "minUTxOValue": 0,
+        "nOpt": 500,
+        "poolDeposit": 500000000,
+        "protocolVersion": {
+            "major": 10,
+            "minor": 0
+        },
+        "rho": 3.0e-3,
+        "tau": 0.2
+    },
+    "securityParam": 40,
+    "slotLength": 0.2,
+    "slotsPerKESPeriod": 129600,
+    "staking": {
+        "pools": {},
+        "stake": {}
+    },
+    "systemStart": "2026-12-01T00:00:00Z",
+    "updateQuorum": 2
+}

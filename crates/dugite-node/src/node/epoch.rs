@@ -616,7 +616,7 @@ mod tests {
 
         let params = EraParams {
             epoch_size: 86400,
-            slot_length_ms: 1000,
+            slot_length_micros: 1_000_000,
             safe_zone: 129600,
             genesis_window: 25_920,
         };
@@ -647,7 +647,7 @@ mod tests {
 
         let params = EraParams {
             epoch_size: 86400,
-            slot_length_ms: 1000,
+            slot_length_micros: 1_000_000,
             safe_zone: 129600,
             genesis_window: 25_920,
         };

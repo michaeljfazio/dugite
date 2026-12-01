@@ -2474,7 +2474,7 @@ impl Node {
                     // Fallback: mainnet default (10 * 2160)
                     21600
                 },
-                slot_length_ms: byron_slot_duration_ms,
+                slot_length_micros: byron_slot_duration_ms.saturating_mul(1_000),
                 safe_zone: k * 2,
                 // Haskell `byronEraParams`: eraGenesisWin = GenesisWindow (2 * k).
                 genesis_window: k * 2,
@@ -2484,10 +2484,10 @@ impl Node {
                 .as_ref()
                 .map(|g| g.epoch_length)
                 .unwrap_or(432000);
-            let shelley_slot_length_ms = shelley_genesis
+            let shelley_slot_length_micros = shelley_genesis
                 .as_ref()
-                .map(|g| g.slot_length * 1000)
-                .unwrap_or(1000);
+                .map(|g| g.slot_length.micros())
+                .unwrap_or(1_000_000);
             // Haskell `shelleyEraParams`: both the safe zone and the genesis
             // window are the stability window `ceil(3k/f)`
             // (`computeStabilityWindow`). All real networks yield exact
@@ -2496,7 +2496,7 @@ impl Node {
 
             let shelley_params = EraParams {
                 epoch_size: shelley_epoch_length,
-                slot_length_ms: shelley_slot_length_ms,
+                slot_length_micros: shelley_slot_length_micros,
                 safe_zone: stability_window,
                 genesis_window: stability_window,
             };
@@ -2735,21 +2735,20 @@ impl Node {
             consensus.active_slot_coeff,
             shelley_genesis
                 .as_ref()
-                .map(|g| g.slot_length as f64)
-                .unwrap_or(1.0),
+                .map(|g| g.slot_length.micros())
+                .unwrap_or(1_000_000),
             args.config.min_big_ledger_peers_for_trusted_state,
             args.config
                 .low_level_genesis_options
                 .clone()
                 .unwrap_or_default(),
         );
-        // Stability window in seconds (sgen × slot_length_secs).  Used to
+        // Stability window in seconds (sgen × slot length).  Used to
         // decide whether a no-marker tip is "recent" enough to skip
         // PreSyncing and start directly in Syncing (issue #757: Mithril
         // snapshot bootstrap stalls k blocks short of live tip because
         // PreSyncing LoE caps selection at k and BLPs never arrive in time).
-        let syncing_startup_threshold_secs =
-            (genesis_params.sgen_slots as f64 * genesis_params.slot_length_secs) as u64;
+        let syncing_startup_threshold_secs = genesis_params.stability_window_secs();
         let gsm_config = crate::gsm::GsmConfig {
             min_active_blp: genesis_params.min_big_ledger_peers,
             gdd_rate_limit_ms: (genesis_params.options.effective_gdd_rate_limit_secs() * 1000.0)
@@ -2858,7 +2857,9 @@ impl Node {
                         .ok()
                         .map(|t| {
                             let tip_wallclock_ms = t.timestamp_millis().max(0) as u64
-                                + initial_tip_slot * sg.slot_length.saturating_mul(1000);
+                                + (u128::from(initial_tip_slot)
+                                    * u128::from(sg.slot_length.micros())
+                                    / 1_000) as u64;
                             let now_ms = std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
                                 .unwrap_or_default()
@@ -2936,7 +2937,7 @@ impl Node {
             if let Some(ref sg) = shelley_genesis {
                 m.set_shelley_chain_params(
                     sg.epoch_length,
-                    sg.slot_length.saturating_mul(1000), // genesis is seconds; metric wants ms
+                    sg.slot_length.millis_truncated(), // the gauge is whole milliseconds
                     sg.active_slots_coeff,
                 );
             }
@@ -3783,6 +3784,7 @@ impl Node {
                 zero_time: 0,
                 zero_slot: 0,
                 slot_length: 1000,
+                precise_slot_length_micros: 1_000_000,
                 // Per-tx horizon is plumbed in `LedgerTxValidator::validate`
                 // before each `evaluate_plutus_scripts` call from the live
                 // EraHistory; this fallback SlotConfig is only used when
@@ -5327,6 +5329,7 @@ impl Node {
                 zero_time: 0,
                 zero_slot: 0,
                 slot_length: 1000,
+                precise_slot_length_micros: 1_000_000,
                 // Per-tx horizon is plumbed in `LedgerTxValidator::validate`
                 // before each `evaluate_plutus_scripts` call from the live
                 // EraHistory; this fallback SlotConfig is only used when
@@ -5710,7 +5713,11 @@ impl Node {
         // for block production opportunities.  Only active when the node
         // is configured as a block producer.
         let has_block_producer = self.block_producer.is_some();
-        let mut forge_ticker = tokio::time::interval(Duration::from_secs(1));
+        let mut forge_ticker = tokio::time::interval(forge_tick_period(
+            self.shelley_genesis
+                .as_ref()
+                .map(|g| g.slot_length.micros()),
+        ));
         forge_ticker.tick().await; // skip first immediate tick
 
         // ChainDB maintenance ticker — drives the volatile→immutable copy and
@@ -8998,7 +9005,9 @@ impl Node {
                     // Era-correct slot length (Byron 20 000 ms vs Shelley+ 1 000
                     // ms) so the monitor's epoch time-remaining is right across
                     // the Byron boundary. Fall back to 1 000 ms on past-horizon.
-                    let slot_len_ms = eh.epoch_slot_length_ms(eh_epoch).unwrap_or(1000);
+                    let slot_len_ms = eh
+                        .epoch_slot_length_micros(eh_epoch)
+                        .map_or(1000, |micros| micros / 1_000);
                     self.metrics
                         .set_epoch_progress(epoch_len, slot_in_epoch, slot_len_ms);
                 }
@@ -10482,6 +10491,17 @@ pub(crate) fn next_forged_block_number(
 /// The snapshot therefore still LAGS while catching up — but coherently, and
 /// it converges; that is a lag, not the torn read a per-field refresh would
 /// have introduced.
+/// How often the forging check runs: once per slot, but never slower than once a second.
+///
+/// The check used to be a fixed one second, one slot on every real network. With a
+/// sub-second slot length (a `0.2` s devnet) it would look at only every fifth slot and
+/// miss the leader slots in between, so the period follows the Shelley slot length
+/// (exact microseconds) up to a one-second cap. For a 1 s slot length it is exactly the
+/// old one second.
+pub(crate) fn forge_tick_period(slot_length_micros: Option<u64>) -> Duration {
+    Duration::from_micros(slot_length_micros.unwrap_or(1_000_000).clamp(1, 1_000_000))
+}
+
 pub(crate) fn query_state_refresh_interval(at_tip: bool) -> std::time::Duration {
     if at_tip {
         std::time::Duration::ZERO
@@ -11746,6 +11766,8 @@ mod body_binding_tests;
 mod era_tag_tests;
 #[cfg(test)]
 mod rollback_window_tests;
+#[cfg(test)]
+mod slot_length_tests;
 #[cfg(test)]
 mod start_point_tests;
 #[cfg(test)]

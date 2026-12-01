@@ -522,7 +522,10 @@ pub struct ShelleyGenesis {
     pub active_slots_coeff: f64,
     pub security_param: u64,
     pub epoch_length: u64,
-    pub slot_length: u64,
+    /// `sgSlotLength :: NominalDiffTimeMicro`: microseconds, read from the JSON number's
+    /// own text (see [`deserialize_slot_length`]); never through a float.
+    #[serde(deserialize_with = "deserialize_slot_length")]
+    pub slot_length: dugite_primitives::time::SlotLength,
     pub max_lovelace_supply: u64,
     pub max_k_e_s_evolutions: u64,
     pub slots_per_k_e_s_period: u64,
@@ -541,6 +544,18 @@ pub struct ShelleyGenesis {
     /// Absent on mainnet/preview/preprod; used by custom devnets.
     #[serde(default)]
     pub staking: Option<ShelleyGenesisStaking>,
+}
+
+/// Read `slotLength` as microseconds from the number's text, floored at the sixth
+/// decimal exactly as aeson's `FromJSON (Fixed E6)` does (cardano-ledger `95b369053fd3`
+/// `Shelley/Genesis.hs` L264-270, L316, L494-513). A float would turn `0.2` into
+/// 0.200000000000000011...; the raw text keeps it exact.
+fn deserialize_slot_length<'de, D>(d: D) -> Result<dugite_primitives::time::SlotLength, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw: Box<serde_json::value::RawValue> = Deserialize::deserialize(d)?;
+    dugite_primitives::time::parse_slot_length_micros(raw.get()).map_err(serde::de::Error::custom)
 }
 
 /// A genesis delegation pair: delegate key hash and VRF key hash.
@@ -758,20 +773,16 @@ impl ShelleyGenesis {
         let zero_time =
             network_start_ms.saturating_add(zero_slot.saturating_mul(byron_slot_duration_ms));
 
-        // slot_length in genesis is in seconds; SlotConfig needs milliseconds.
-        let slot_length_ms = (self.slot_length * 1000) as u32;
-
-        SlotConfig {
-            zero_time,
-            zero_slot,
-            slot_length: slot_length_ms,
-            // Per-tx safe-zone horizon is injected by the tx validator
-            // (`LedgerTxValidator::validate`) using
-            // `EraHistory::safe_zone_horizon_slot(ledger_tip)` immediately
-            // before each `evaluate_plutus_scripts` call. The static
-            // SlotConfig built here has no per-tip knowledge.
-            safe_zone_horizon_slot: None,
-        }
+        // The genesis slot length is held in exact microseconds; `SlotConfig` keeps the
+        // truncated millisecond view for its persisted field and the exact value beside it.
+        let mut config = SlotConfig::from_micros(zero_time, zero_slot, self.slot_length.micros());
+        // Per-tx safe-zone horizon is injected by the tx validator
+        // (`LedgerTxValidator::validate`) using
+        // `EraHistory::safe_zone_horizon_slot(ledger_tip)` immediately
+        // before each `evaluate_plutus_scripts` call. The static
+        // SlotConfig built here has no per-tip knowledge.
+        config.safe_zone_horizon_slot = None;
+        config
     }
 
     /// Convert genesis delegations to wire-format triples for N2C encoding.
@@ -2708,7 +2719,7 @@ mod tests {
             active_slots_coeff: 0.05,
             security_param: 2160,
             epoch_length: 432000,
-            slot_length: 1,
+            slot_length: dugite_primitives::time::SlotLength::from_secs(1),
             max_lovelace_supply: 45_000_000_000_000_000,
             max_k_e_s_evolutions: 62,
             slots_per_k_e_s_period: 129600,
@@ -2821,7 +2832,7 @@ mod tests {
             active_slots_coeff: 0.05,
             security_param: 2160,
             epoch_length: 432000,
-            slot_length: slot_length_s,
+            slot_length: dugite_primitives::time::SlotLength::from_secs(slot_length_s),
             max_lovelace_supply: 45_000_000_000_000_000,
             max_k_e_s_evolutions: 62,
             slots_per_k_e_s_period: 129600,
