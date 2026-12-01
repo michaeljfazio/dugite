@@ -1122,6 +1122,7 @@ impl LedgerState {
                     fee_policy,
                     block.slot().0,
                     byron_mode,
+                    self.network_magic,
                     |input| self.utxo.utxo_set.lookup(input),
                 )
                 .map_err(|e| LedgerError::BlockTxValidationFailed {

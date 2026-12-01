@@ -242,9 +242,11 @@ fn read_byron_tx_output(r: &mut Reader<'_>) -> Result<TransactionOutput, Seriali
 /// The tx hash is `blake2b_256(raw_tx_cbor)`.
 ///
 /// Byron Tx format: `[inputs, outputs, attributes]`
+/// `raw_witness_cbor` (the tx's witness vector, original bytes) is kept on the
+/// transaction: the Byron ledger verifies the witnesses from it.
 fn decode_byron_tx(
     raw_tx_cbor: &[u8],
-    _raw_witness_cbor: &[u8],
+    raw_witness_cbor: &[u8],
 ) -> Result<Transaction, SerializationError> {
     let tx_hash = blake2b_256(raw_tx_cbor);
     let mut r = Reader::new(raw_tx_cbor);
@@ -323,7 +325,7 @@ fn decode_byron_tx(
         auxiliary_data: None,
         raw_cbor: Some(raw_tx_cbor.to_vec()),
         raw_body_cbor: Some(raw_tx_cbor.to_vec()),
-        raw_witness_cbor: None,
+        raw_witness_cbor: Some(raw_witness_cbor.to_vec()),
     })
 }
 
