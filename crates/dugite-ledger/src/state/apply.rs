@@ -627,6 +627,10 @@ impl LedgerState {
         // `check_block_era` for the rule and the Haskell reference.
         self.check_block_era_for_mode(block, mode)?;
 
+        // #1412: drop any removals a previous, failed apply recorded from its
+        // era transition; this block's own are recorded below at Step 2.
+        self.utxo.diff_seq.era_transition_diff = UtxoDiff::new();
+
         // ── Step 2: HFC era boundary transformation ─────────────────────
         //
         // When the block era exceeds the current ledger era, dispatch
@@ -1041,7 +1045,9 @@ impl LedgerState {
         }
 
         // Allocate a per-block diff to record all UTxO inserts and deletes.
-        let mut block_diff = UtxoDiff::new();
+        // Seeded with the era transition's own UTxO removals (#1412), so the
+        // diff — and with it rollback and `LedgerSeq` reconstruction — sees them.
+        let mut block_diff = std::mem::take(&mut self.utxo.diff_seq.era_transition_diff);
 
         // ── Step 5: Byron early return ────────────────────────────────────
         //
