@@ -71,12 +71,20 @@ pub struct DiffSeq {
     /// without needing to go through a higher-level API that would require the
     /// full `LedgerState` write lock to be held for complex computations.
     pub diffs: VecDeque<(SlotNo, Hash32, UtxoDiff)>,
+    /// UTxO removals made by `on_era_transition` (Byron->Shelley zero-value
+    /// purge, Shelley->Allegra AVVM return), which runs BEFORE the block's own
+    /// diff exists. `apply_block_impl` drains this into the block's diff so a
+    /// rollback or reconstruction across the fork can restore the entries.
+    /// Transient: cleared at the start of every block apply, so a block that
+    /// fails after the transition cannot leak its removals into the next diff.
+    pub era_transition_diff: UtxoDiff,
 }
 
 impl DiffSeq {
     pub fn new() -> Self {
         DiffSeq {
             diffs: VecDeque::new(),
+            era_transition_diff: UtxoDiff::new(),
         }
     }
 
