@@ -957,16 +957,16 @@ impl LedgerState {
         &mut self,
     ) -> Result<UtxoStoreRestore, LedgerError> {
         let want = utxo_snapshot_label(&self.tip.point);
-        // `attach_utxo_store` marks a store paired only when it was empty and
-        // then received this ledger's own inline UTxO set, so the flag read
-        // here, before anything below touches it, says whether that drain
-        // just happened.
-        let drained_here = self.utxo.utxo_set.store_is_paired();
+        // `attach_utxo_store` records explicitly when it filled an empty
+        // store from this ledger's own inline UTxO set. (The paired flag alone
+        // cannot say: attach also marks an empty store under an empty set
+        // paired, and that store holds nothing to restore from.)
+        let drained_here = self.utxo.utxo_set.take_drained_at_attach();
         let Some(store) = self.utxo.utxo_set.store_mut() else {
             return Ok(UtxoStoreRestore::NoStore);
         };
         let Some(name) = paired_utxo_snapshot(store, &want) else {
-            if drained_here && store.holds_entries() && !store.has_labelled_snapshot() {
+            if drained_here && !store.has_labelled_snapshot() {
                 // The store was empty and now holds exactly the inline set of
                 // the snapshot just loaded: the UTxO set at its tip, with
                 // nothing stale to tell apart from it. There is no store
@@ -1071,6 +1071,7 @@ impl LedgerState {
         // set at the ledger tip. A store that already had entries holds
         // whatever was last written to it.
         let paired = !store.holds_entries();
+        let drained = drains && paired;
         if drains {
             let count = self.utxo.utxo_set.len();
             tracing::info!("Migrating {} in-memory UTxOs to on-disk store", count);
@@ -1082,6 +1083,7 @@ impl LedgerState {
         store.rebuild_address_index();
         self.utxo.utxo_set.attach_store(store);
         self.utxo.utxo_set.set_store_paired(paired);
+        self.utxo.utxo_set.set_drained_at_attach(drained);
         tracing::info!("UTxO store attached ({} entries)", self.utxo.utxo_set.len());
         Ok(())
     }

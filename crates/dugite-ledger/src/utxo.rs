@@ -133,6 +133,11 @@ pub struct UtxoSet {
     /// established at every open.
     #[serde(skip)]
     store_paired: bool,
+    /// Set by `LedgerState::attach_utxo_store` when it filled an empty store
+    /// from this set's inline UTxOs. Consumed by the restore that follows the
+    /// attach. Never persisted.
+    #[serde(skip)]
+    drained_at_attach: bool,
 }
 
 impl UtxoSet {
@@ -144,6 +149,7 @@ impl UtxoSet {
             store: None,
             journal: None,
             store_paired: false,
+            drained_at_attach: false,
         }
     }
 
@@ -200,6 +206,7 @@ impl UtxoSet {
     /// Detach and return the LSM-backed store, reverting to in-memory mode.
     pub fn detach_store(&mut self) -> Option<UtxoStore> {
         self.store_paired = false;
+        self.drained_at_attach = false;
         self.store.take()
     }
 
@@ -221,6 +228,22 @@ impl UtxoSet {
     /// tip. See [`Self::store_is_paired`].
     pub fn set_store_paired(&mut self, paired: bool) {
         self.store_paired = paired;
+        if !paired {
+            self.drained_at_attach = false;
+        }
+    }
+
+    /// Record that the attached store was just filled from this set's inline
+    /// UTxOs while it was empty, so it holds exactly the set at the ledger tip.
+    pub fn set_drained_at_attach(&mut self, drained: bool) {
+        self.drained_at_attach = drained;
+    }
+
+    /// Whether the attached store was filled from the inline set at attach.
+    /// Reading it consumes it: it describes the store only until the first
+    /// restore decision.
+    pub fn take_drained_at_attach(&mut self) -> bool {
+        std::mem::take(&mut self.drained_at_attach)
     }
 
     /// Get a reference to the attached UtxoStore (if any).
@@ -623,6 +646,7 @@ impl Clone for UtxoSet {
             store: None,
             journal: None,
             store_paired: false,
+            drained_at_attach: false,
         }
     }
 }
