@@ -1138,3 +1138,116 @@ async fn an_unwipeable_stale_store_stops_the_node() {
         "{err}"
     );
 }
+
+// ── A clean drain leaves the store paired ───────────────────────────────────
+
+/// Draining an in-memory snapshot into a freshly wiped store leaves a store
+/// that holds exactly the set at the ledger tip, so the startup replay must
+/// validate the VolatileDB suffix over it.
+///
+/// Observed through the replay itself: a stored copy at the chain tip whose
+/// body does not bind to its header is discarded (chain cut back, hash not
+/// cached) only when the replay validates; under `ApplyOnly` the copy would be
+/// applied and the ledger tip would end on it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clean_drain_leaves_the_store_paired_and_the_volatile_replay_validated() {
+    let s = switch_image(4, 0, StoreAt::Tip).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    copy_image(s.image.path(), dir.path());
+    let node = build_node(dir.path(), s.storage.clone());
+    {
+        let ls = node.ledger_state.read().await;
+        assert_ne!(
+            ls.tip.point, s.final_tip,
+            "control: the ledger starts behind the chain, from the mem snapshot"
+        );
+        assert_ne!(ls.tip.point, Point::Origin, "control: not a genesis start");
+        assert!(
+            ls.utxo
+                .utxo_set
+                .store()
+                .is_some_and(|st| st.holds_entries()),
+            "control: the snapshot's set was drained into the store"
+        );
+        assert!(
+            !ls.utxo.utxo_set.contains(&s.phantom),
+            "control: the store held nothing stale"
+        );
+        assert!(
+            ls.utxo.utxo_set.store_is_paired(),
+            "a clean drain provably holds the set at the ledger tip: the store is paired"
+        );
+    }
+    let (tx, rx) = mpsc::channel(16);
+    let (peer_tx, peer_rx) = mpsc::channel(16);
+    let mut h = Harness {
+        node,
+        creds: pool_credentials().0,
+        tx,
+        peer_rx,
+        dir,
+    };
+    h.node.fetched_blocks_rx = Some(rx);
+    h.node.peer_failure_tx = Some(peer_tx);
+
+    // A stored copy on the chain tip whose body is not its header's.
+    let Point::Specific(tip_slot, tip_hash) = s.final_tip.clone() else {
+        panic!("control: a specific tip");
+    };
+    let tip_block_no = h.node.chain_db.read().await.get_tip().block_number.0;
+    let (_, honest, bad) = super::body_binding_tests::honest_and_substituted(
+        &mut h,
+        (tip_slot.0, tip_hash),
+        tip_block_no + 1,
+    )
+    .await;
+    let bad_block = h.decode(&bad).expect("decodes");
+    let honest_block = h.decode(&honest).expect("decodes");
+    assert!(!super::body_bound_to_header(&bad_block), "control");
+    h.node
+        .chain_db
+        .write()
+        .await
+        .add_block(
+            *bad_block.hash(),
+            bad_block.slot(),
+            bad_block.block_number(),
+            *bad_block.prev_hash(),
+            bad,
+        )
+        .expect("store the copy");
+    assert_eq!(
+        h.chain_db_tip_point().await,
+        Point::Specific(bad_block.slot(), *bad_block.hash()),
+        "control: the copy is the chain tip"
+    );
+
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    h.node.replay_ledger_from_storage(shutdown_rx).await;
+
+    assert_eq!(
+        h.ledger_tip_point().await,
+        s.final_tip,
+        "the validated replay stops before the copy"
+    );
+    assert_eq!(h.chain_db_tip_point().await, s.final_tip, "chain cut back");
+    assert!(
+        !h.node.chain_db.read().await.has_block(bad_block.hash()),
+        "the copy is removed"
+    );
+    assert!(
+        !h.is_marked_invalid(bad_block.hash()).await,
+        "an unbound copy never blacklists the honest hash"
+    );
+    assert_eq!(
+        sorted_utxo(&h.node).await,
+        s.live_utxo,
+        "the UTxO set at the tip is exactly the live one"
+    );
+    let ok = h.deliver(&honest).await;
+    assert_eq!(
+        h.ledger_tip_point().await,
+        Point::Specific(ok.slot(), *honest_block.hash()),
+        "the honest copy then applies"
+    );
+}

@@ -69,7 +69,7 @@ async fn forge_with(
 
 /// `honest`'s header with `other`'s body: valid framing, same header hash,
 /// a body the header does not commit to.
-fn substitute_body(honest: &[u8], other: &[u8]) -> Vec<u8> {
+pub(super) fn substitute_body(honest: &[u8], other: &[u8]) -> Vec<u8> {
     let start = |cbor: &[u8]| {
         let comps = dugite_serialization::extract_block_body_components(cbor).expect("components");
         comps[0].as_ptr() as usize - cbor.as_ptr() as usize
@@ -81,7 +81,7 @@ fn substitute_body(honest: &[u8], other: &[u8]) -> Vec<u8> {
 
 /// An honest empty block at the next leader slot after `parent`, and a copy
 /// of it with a substituted body.
-async fn honest_and_substituted(
+pub(super) async fn honest_and_substituted(
     h: &mut Harness,
     parent: (u64, Hash32),
     block_no: u64,

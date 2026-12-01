@@ -666,6 +666,13 @@ fn restore_utxo_store_at_open(ledger: &mut LedgerState) -> Result<()> {
                 "UTxO store restored to the ledger snapshot's tip"
             );
         }
+        Ok(dugite_ledger::state::UtxoStoreRestore::DrainedAtTip) => {
+            info!(
+                utxos = ledger.utxo.utxo_set.len(),
+                "UTxO store filled from the converted snapshot; it holds the set at the \
+                 ledger snapshot's tip"
+            );
+        }
         Ok(dugite_ledger::state::UtxoStoreRestore::NoStore) => {}
         Ok(dugite_ledger::state::UtxoStoreRestore::Unpaired { label })
             if ledger
