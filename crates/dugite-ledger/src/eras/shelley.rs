@@ -695,12 +695,7 @@ impl EraRules for ShelleyRules {
                 .copied()
                 .unwrap_or(Lovelace(0));
             let total_stake = Lovelace(utxo_stake.0.saturating_add(reward_balance.0));
-            // A credential with zero stake contributes nothing: Haskell's
-            // `calculatePoolStake` folds the NonZero `ActiveStake`, so a pool
-            // whose only delegators hold no stake gets no entry.
-            if total_stake.0 > 0 {
-                *pool_stake.entry(*pool_id).or_insert(Lovelace(0)) += total_stake;
-            }
+            *pool_stake.entry(*pool_id).or_insert(Lovelace(0)) += total_stake;
         }
 
         // Resolve deferred pointer-addressed UTxO stake at SNAP time.
@@ -762,7 +757,14 @@ impl EraRules for ShelleyRules {
         // `delegations_with_stake`).
         let mark_delegations =
             crate::state::delegations_with_stake(&certs.delegations, &snapshot_stake);
+        let (pool_num_delegators, pool_self_delegated_owners) = crate::state::pool_delegator_data(
+            certs.delegations.values(),
+            |k| certs.delegations.get(k),
+            &certs.pool_params,
+        );
         epochs.snapshots.mark = Some(StakeSnapshot {
+            pool_num_delegators,
+            pool_self_delegated_owners,
             epoch: new_epoch,
             delegations: mark_delegations,
             pool_stake,
@@ -2268,6 +2270,8 @@ mod tests {
             epoch_fees: Lovelace(500_000_000), // 500 ADA fees
             epoch_block_count: 100,
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
+            pool_num_delegators: Default::default(),
+            pool_self_delegated_owners: Default::default(),
         };
 
         epochs.snapshots.go = Some(go_snapshot);
@@ -2444,6 +2448,8 @@ mod tests {
             epoch_fees: Lovelace(500_000_000), // 500 ADA fees
             epoch_block_count: 100,
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
+            pool_num_delegators: Default::default(),
+            pool_self_delegated_owners: Default::default(),
         };
 
         epochs.snapshots.go = Some(go_snapshot);

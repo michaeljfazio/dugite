@@ -180,7 +180,13 @@ fn snapshot_format_hash_stability() {
     // (one entry, with such a script): with `utxo_set` empty,
     // `TransactionOutput`'s layout was outside this hash, so the field could
     // be dropped or added without the hash moving.
-    const EXPECTED_HASH: &str = "61db156aa4c3600ba1912f90998c60254c723cd9b65d67ac87f3a87257b218bb";
+    //
+    // SNAPSHOT_VERSION 40 -> 41. `StakeSnapshot` (mark/set/go) gains
+    // `pool_num_delegators` and `pool_self_delegated_owners`: Haskell's
+    // `StakePoolSnapShot` derives `spssNumDelegators` and `selfDelegatedOwners`
+    // from the pool's unfiltered delegator set, which the non-zero ActiveStake
+    // half (`delegations`) cannot supply. The fixture's snapshots populate both.
+    const EXPECTED_HASH: &str = "722609d030cf50dc8a51f270176de42aea89279ad2ae382f0e4e94ccdc5f2239";
 
     if EXPECTED_HASH == "COMPUTE_ON_FIRST_RUN" {
         panic!(
@@ -231,7 +237,7 @@ fn snapshot_format_hash_stability() {
 /// code, so pinning a version number to it would have been pinning noise.
 #[test]
 fn snapshot_hash_is_pinned_to_the_current_snapshot_version() {
-    const EXPECTED_SNAPSHOT_VERSION: u8 = 40;
+    const EXPECTED_SNAPSHOT_VERSION: u8 = 41;
 
     assert_eq!(
         dugite_ledger::LedgerState::snapshot_version(),

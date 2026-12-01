@@ -8913,6 +8913,8 @@ mod tests {
             epoch_fees: Lovelace(0),
             epoch_block_count: 0,
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
+            pool_num_delegators: Default::default(),
+            pool_self_delegated_owners: Default::default(),
         });
 
         let mut set_pool_stake = std::collections::HashMap::new();
@@ -8926,6 +8928,8 @@ mod tests {
             epoch_fees: Lovelace(0),
             epoch_block_count: 0,
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
+            pool_num_delegators: Default::default(),
+            pool_self_delegated_owners: Default::default(),
         });
 
         // SPO voting power must come from mark (5B), not set (1B)
@@ -8959,6 +8963,8 @@ mod tests {
             epoch_fees: Lovelace(0),
             epoch_block_count: 0,
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
+            pool_num_delegators: Default::default(),
+            pool_self_delegated_owners: Default::default(),
         });
 
         // Set has only one pool: total = 1B (stale, should NOT be used)
@@ -8973,6 +8979,8 @@ mod tests {
             epoch_fees: Lovelace(0),
             epoch_block_count: 0,
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
+            pool_num_delegators: Default::default(),
+            pool_self_delegated_owners: Default::default(),
         });
 
         let total = state.compute_total_spo_stake();
@@ -9055,6 +9063,8 @@ mod tests {
             epoch_fees: Lovelace(0),
             epoch_block_count: 0,
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
+            pool_num_delegators: Default::default(),
+            pool_self_delegated_owners: Default::default(),
         });
 
         // Override: pool has 3B (simulates the set snapshot = previous mark)
@@ -9157,6 +9167,8 @@ mod tests {
             epoch_fees: Lovelace(0),
             epoch_block_count: 0,
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
+            pool_num_delegators: Default::default(),
+            pool_self_delegated_owners: Default::default(),
         });
 
         state

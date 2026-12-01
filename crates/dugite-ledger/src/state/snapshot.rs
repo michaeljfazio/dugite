@@ -595,7 +595,16 @@ impl LedgerState {
     //     version byte is the only thing that can reject them. The LSM UTxO
     //     store's value layout changed with it; see `UTXO_STORE_SCHEMA_VERSION`
     //     in `utxo_store.rs`.
-    pub(crate) const SNAPSHOT_VERSION: u8 = 40;
+    //
+    // 41: `StakeSnapshot` gained `pool_num_delegators` and
+    //     `pool_self_delegated_owners`. Haskell's `StakePoolSnapShot` takes
+    //     `spssNumDelegators` and `selfDelegatedOwners` from the pool's
+    //     unfiltered delegator set (zero-stake delegators included), while the
+    //     snapshot's `delegations` is the non-zero `ActiveStake` half. A v40
+    //     snapshot cannot supply them (its `delegations` also still holds
+    //     zero-stake credentials), so it is rejected rather than guessed at.
+    //     NOTE: other open PRs also move 40 -> 41; renumber at merge.
+    pub(crate) const SNAPSHOT_VERSION: u8 = 41;
 
     /// The current on-disk snapshot layout version.
     ///

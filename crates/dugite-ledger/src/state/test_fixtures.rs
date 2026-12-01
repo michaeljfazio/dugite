@@ -455,6 +455,18 @@ pub fn populated_ledger_state() -> LedgerState {
             m.insert(h28(0x1c), 9);
             m
         }),
+        pool_num_delegators: {
+            let mut m = HashMap::new();
+            m.insert(h28(0x11), 3);
+            m.insert(h28(0x1c), 1);
+            m
+        },
+        pool_self_delegated_owners: {
+            let mut m = HashMap::new();
+            m.insert(h28(0x11), vec![h28(0x12), h28(0x13)]);
+            m.insert(h28(0x1c), vec![h28(0x1d)]);
+            m
+        },
     };
     state.epochs.snapshots.mark = Some(snap.clone());
     state.epochs.snapshots.set = Some(snap.clone());

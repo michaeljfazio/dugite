@@ -176,6 +176,42 @@ pub(crate) fn query_drep_expiry(
     }
 }
 
+/// `calculatePoolDistr'` over one snapshot: every pool with at least one
+/// delegator, zero-stake delegators included (`State/SnapShots.hs` L650-660,
+/// `guard (spssNumDelegators spss > 0)`), plus the clamped total active stake.
+pub(crate) fn build_pool_distr(
+    snap: &dugite_ledger::state::StakeSnapshot,
+) -> (Vec<crate::node::n2c_query::types::PoolDistrEntry>, u64) {
+    // `spssNumDelegators`, from the pool's unfiltered delegator set:
+    // a pool whose delegators all hold zero stake is still in
+    // PoolDistr (at stake 0), a pool with no delegator is not.
+    let delegators = &snap.pool_num_delegators;
+    // `ssTotalActiveStake` of the snapshot — the denominator of
+    // every ratio below and the `pdTotalActiveStake` field.
+    let total: u64 = snap.pool_stake.values().map(|l| l.0).sum();
+    let mut entries: Vec<crate::node::n2c_query::types::PoolDistrEntry> = snap
+        .pool_stake
+        .iter()
+        .map(
+            |(pool_id, stake)| crate::node::n2c_query::types::PoolDistrEntry {
+                pool_id: pool_id.as_ref().to_vec(),
+                stake: stake.0,
+                vrf_keyhash: snap
+                    .pool_params
+                    .get(pool_id)
+                    .map(|p| p.vrf_keyhash.as_ref().to_vec())
+                    .unwrap_or_default(),
+                delegator_count: delegators.get(pool_id).copied().unwrap_or(0),
+            },
+        )
+        .collect();
+    // `VMap.toMap` yields ascending key order; the response is a
+    // CBOR map, so a stable order keeps it byte-comparable.
+    entries.sort_by(|a, b| a.pool_id.cmp(&b.pool_id));
+    // See the note above: NonZero at construction.
+    (entries, total.max(1))
+}
+
 /// Build a `SnapshotStakeData` from a single `StakeSnapshot`.
 ///
 /// The `script_creds` set distinguishes script-hash credentials (type=1) from
@@ -235,34 +271,28 @@ fn build_snapshot_stake_data(
             let (ratio_num, ratio_den) = reduce(stake, total_active);
             let (margin_num, margin_den) = reduce(reg.margin_numerator, reg.margin_denominator);
 
-            // numDelegators / selfDelegatedOwners need the delegation set, so both are
-            // derived here rather than guessed: an owner counts as self-delegating only
-            // when it delegates to THIS pool.
-            let mut num_delegators = 0u64;
-            for (cred, delegated_to) in snap.delegations.iter() {
-                if delegated_to == pool_id {
-                    num_delegators += 1;
-                    let _ = cred;
-                }
-            }
+            // `spssNumDelegators` and `spssSelfDelegatedOwners` come from the pool's
+            // UNFILTERED delegator set (`State/SnapShots.hs` L241, L256-257), which
+            // includes delegators holding no stake. `snap.delegations` is the
+            // NonZero `ActiveStake` half and cannot answer either, so SNAP stores
+            // both (`pool_num_delegators`, `pool_self_delegated_owners`).
+            let num_delegators = snap.pool_num_delegators.get(pool_id).copied().unwrap_or(0);
             let mut self_delegated_owners: Vec<Vec<u8>> = Vec::new();
             let mut self_delegated_owners_stake = 0u64;
-            for owner in reg.owners.iter() {
-                let owner28 = owner.as_ref().to_vec();
-                let delegates_here = snap.delegations.iter().any(|(cred, delegated_to)| {
-                    delegated_to == pool_id && cred.as_ref()[..28] == owner28[..]
-                });
-                if delegates_here {
-                    let owner_stake = snap
-                        .stake_distribution
-                        .iter()
-                        .find(|(cred, _)| cred.as_ref()[..28] == owner28[..])
-                        .map(|(_, l)| l.0)
-                        .unwrap_or(0);
-                    self_delegated_owners_stake =
-                        self_delegated_owners_stake.saturating_add(owner_stake);
-                    self_delegated_owners.push(owner28);
-                }
+            for owner in snap
+                .pool_self_delegated_owners
+                .get(pool_id)
+                .map(|v| v.as_slice())
+                .unwrap_or(&[])
+            {
+                let owner_stake = snap
+                    .stake_distribution
+                    .get(&owner.to_hash32_padded())
+                    .map(|l| l.0)
+                    .unwrap_or(0);
+                self_delegated_owners_stake =
+                    self_delegated_owners_stake.saturating_add(owner_stake);
+                self_delegated_owners.push(owner.as_ref().to_vec());
             }
             // Sets are ordered on the wire.
             self_delegated_owners.sort_unstable();
@@ -396,41 +426,7 @@ impl Node {
         let (pool_distr, pool_distr_total_active_stake) = {
             match ls.epochs.snapshots.set.as_ref() {
                 None => (Vec::new(), 1u64),
-                Some(snap) => {
-                    // `spssNumDelegators` — the count of credentials delegating
-                    // to the pool IN THIS SNAPSHOT.
-                    let mut delegators: std::collections::HashMap<
-                        dugite_primitives::hash::Hash28,
-                        u64,
-                    > = std::collections::HashMap::new();
-                    for pool_id in snap.delegations.values() {
-                        *delegators.entry(*pool_id).or_default() += 1;
-                    }
-                    // `ssTotalActiveStake` of the snapshot — the denominator of
-                    // every ratio below and the `pdTotalActiveStake` field.
-                    let total: u64 = snap.pool_stake.values().map(|l| l.0).sum();
-                    let mut entries: Vec<crate::node::n2c_query::types::PoolDistrEntry> = snap
-                        .pool_stake
-                        .iter()
-                        .map(
-                            |(pool_id, stake)| crate::node::n2c_query::types::PoolDistrEntry {
-                                pool_id: pool_id.as_ref().to_vec(),
-                                stake: stake.0,
-                                vrf_keyhash: snap
-                                    .pool_params
-                                    .get(pool_id)
-                                    .map(|p| p.vrf_keyhash.as_ref().to_vec())
-                                    .unwrap_or_default(),
-                                delegator_count: delegators.get(pool_id).copied().unwrap_or(0),
-                            },
-                        )
-                        .collect();
-                    // `VMap.toMap` yields ascending key order; the response is a
-                    // CBOR map, so a stable order keeps it byte-comparable.
-                    entries.sort_by(|a, b| a.pool_id.cmp(&b.pool_id));
-                    // See the note above: NonZero at construction.
-                    (entries, total.max(1))
-                }
+                Some(snap) => build_pool_distr(snap),
             }
         };
 
@@ -2442,5 +2438,96 @@ mod tests {
             after_removal.iter().map(|p| p.tx_id[0]).collect::<Vec<_>>(),
             vec![0xCC, 0xBB]
         );
+    }
+
+    // ─── zero-stake delegators in the snapshot answers ──────────────────────
+    //
+    // `StakePoolSnapShot` is built from the pool's UNFILTERED delegator set
+    // (cardano-ledger rev 95b369053fd3, `State/SnapShots.hs` L241
+    // `spssNumDelegators = Set.size spsDelegators`, L256-257
+    // `selfDelegatedOwners`), and `calculatePoolDistr'` keeps a pool when
+    // `spssNumDelegators > 0` (L650-660). The ActiveStake half
+    // (`snap.delegations`) holds only credentials with stake, so these answers
+    // must read the stored delegator facts, not count `delegations`.
+
+    /// A snapshot as SNAP stores it: pool Q's only delegator (also its owner)
+    /// holds nothing, so it is in neither `delegations` nor
+    /// `stake_distribution`, but Q still has one delegator and a zero entry.
+    fn zero_stake_delegator_snapshot() -> (dugite_ledger::state::StakeSnapshot, Hash28, Hash28) {
+        use dugite_ledger::state::{PoolRegistration, StakeSnapshot};
+        let pool_p = Hash28::from_bytes([0x91; 28]);
+        let pool_q = Hash28::from_bytes([0x92; 28]);
+        let q_owner = Hash28::from_bytes([0xA3; 28]);
+        let funded = Hash32::from_bytes([0xA1; 32]);
+        let reg = |pool_id: Hash28, owner: Hash28| PoolRegistration {
+            pool_id,
+            vrf_keyhash: Hash32::from_bytes([pool_id.as_ref()[0]; 32]),
+            pledge: Lovelace(0),
+            cost: Lovelace(340_000_000),
+            margin_numerator: 1,
+            margin_denominator: 100,
+            reward_account: vec![0xe0; 29],
+            owners: vec![owner],
+            relays: vec![],
+            metadata_url: None,
+            metadata_hash: None,
+        };
+        let mut snap = StakeSnapshot::empty(EpochNo(1));
+        snap.delegations = Arc::new([(funded, pool_p)].into_iter().collect());
+        snap.stake_distribution = Arc::new([(funded, Lovelace(5_000_000))].into_iter().collect());
+        snap.pool_stake = [(pool_p, Lovelace(5_000_000)), (pool_q, Lovelace(0))]
+            .into_iter()
+            .collect();
+        snap.pool_params = Arc::new(
+            [
+                (pool_p, reg(pool_p, pool_p)),
+                (pool_q, reg(pool_q, q_owner)),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        snap.pool_num_delegators = [(pool_p, 1), (pool_q, 1)].into_iter().collect();
+        snap.pool_self_delegated_owners = [(pool_q, vec![q_owner])].into_iter().collect();
+        (snap, pool_p, pool_q)
+    }
+
+    #[test]
+    fn pool_distr_keeps_a_pool_whose_only_delegator_holds_no_stake() {
+        let (snap, pool_p, pool_q) = zero_stake_delegator_snapshot();
+        let (entries, total) = build_pool_distr(&snap);
+        assert_eq!(total, 5_000_000);
+        let q = entries
+            .iter()
+            .find(|e| e.pool_id == pool_q.as_ref())
+            .expect("Q is in PoolDistr");
+        assert_eq!((q.stake, q.delegator_count), (0, 1));
+        let p = entries
+            .iter()
+            .find(|e| e.pool_id == pool_p.as_ref())
+            .unwrap();
+        assert_eq!((p.stake, p.delegator_count), (5_000_000, 1));
+    }
+
+    #[test]
+    fn snapshot_stake_data_reports_unfiltered_delegator_facts() {
+        let (snap, _, pool_q) = zero_stake_delegator_snapshot();
+        let data = build_snapshot_stake_data(&snap, &std::collections::HashSet::new());
+        let q = data
+            .pool_entries
+            .iter()
+            .find(|e| e.pool_id == pool_q.as_ref())
+            .expect("Q has a pool snapshot entry");
+        assert_eq!(
+            q.num_delegators, 1,
+            "numDelegators counts the zero-stake one"
+        );
+        assert_eq!(
+            q.self_delegated_owners,
+            vec![vec![0xA3u8; 28]],
+            "a zero-stake self-delegated owner is kept"
+        );
+        assert_eq!(q.self_delegated_owners_stake, 0);
+        // The ActiveStake half still holds only the credential with stake.
+        assert_eq!(data.stake_entries.len(), 1);
     }
 }
