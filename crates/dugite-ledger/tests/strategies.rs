@@ -647,6 +647,8 @@ pub fn arb_ledger_state(config: LedgerStateConfig) -> impl Strategy<Value = Ledg
                     epoch_fees: Lovelace(fee_pot),
                     epoch_block_count: 0,
                     epoch_blocks_by_pool: Arc::new(HashMap::new()),
+                    pool_num_delegators: Default::default(),
+                    pool_self_delegated_owners: Default::default(),
                 };
                 state.epochs.snapshots = EpochSnapshots {
                     mark: Some(snapshot.clone()),

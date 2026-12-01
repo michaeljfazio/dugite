@@ -227,12 +227,7 @@ impl LedgerState {
                 .copied()
                 .unwrap_or(Lovelace(0));
             let total_stake = Lovelace(utxo_stake.0 + reward_balance.0);
-            // A credential with zero stake contributes nothing: Haskell's
-            // `calculatePoolStake` folds the NonZero `ActiveStake`, so a pool
-            // whose only delegators hold no stake gets no entry.
-            if total_stake.0 > 0 {
-                *pool_stake.entry(*pool_id).or_insert(Lovelace(0)) += total_stake;
-            }
+            *pool_stake.entry(*pool_id).or_insert(Lovelace(0)) += total_stake;
         }
 
         // Resolve deferred pointer-addressed UTxO stake at SNAP time (Haskell's sisPtrStake).
@@ -346,7 +341,14 @@ impl LedgerState {
         // `delegations_with_stake`).
         let mark_delegations_epoch =
             crate::state::delegations_with_stake(&self.certs.delegations, &snapshot_stake);
+        let (pool_num_delegators, pool_self_delegated_owners) = crate::state::pool_delegator_data(
+            self.certs.delegations.values(),
+            |k| self.certs.delegations.get(k),
+            &self.certs.pool_params,
+        );
         self.epochs.snapshots.mark = Some(StakeSnapshot {
+            pool_num_delegators,
+            pool_self_delegated_owners,
             epoch: new_epoch,
             delegations: mark_delegations_epoch,
             pool_stake,
@@ -1249,6 +1251,8 @@ mod tests {
                 m.insert(pool_id, 1u64);
                 m
             }),
+            pool_num_delegators: Default::default(),
+            pool_self_delegated_owners: Default::default(),
         };
 
         // Wire up GO snapshot and bprev block data so the RUPD fires.
@@ -1471,6 +1475,8 @@ mod tests {
                 m.insert(pool_id, 1u64);
                 m
             }),
+            pool_num_delegators: Default::default(),
+            pool_self_delegated_owners: Default::default(),
         };
 
         state.epochs.snapshots.go = Some(go_snap);
