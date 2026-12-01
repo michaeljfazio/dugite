@@ -8,7 +8,10 @@
 # and diffs. Exits non-zero if any query diverges.
 #
 # PREREQUISITES
-#   - cardano-cli on PATH (the upstream Haskell CLI)
+#   - cardano-cli (the upstream Haskell CLI): $CARDANO_CLI_BIN if set,
+#     otherwise the one on PATH. Against the local devnet's opt-in
+#     cardano-node 11.2.2 oracle, use the cardano-cli 11.7.0.0 shipped with
+#     it (testnet/local-devnet/README.md).
 #   - jq on PATH
 #   - A running dugite-node exposing its N2C socket (DUGITE_SOCKET)
 #   - A running cardano-node exposing its N2C socket (HASKELL_SOCKET)
@@ -102,6 +105,7 @@ ENVIRONMENT
     Any of the flags above may also be set as UPPER_SNAKE env vars:
     DUGITE_SOCKET, HASKELL_SOCKET, NETWORK_MAGIC, OUT_DIR, POOL_ID,
     STAKE_ADDR, TX_IN, ADDRESS, QUERY_TIMEOUT.
+    CARDANO_CLI_BIN   cardano-cli to run (absolute path) [default: cardano-cli on PATH]
 
 EXAMPLES
     # Full run with defaults
@@ -148,7 +152,10 @@ die() {
     exit 2
 }
 
-command -v cardano-cli >/dev/null 2>&1 || die "cardano-cli not found on PATH"
+CARDANO_CLI_BIN="${CARDANO_CLI_BIN:-$(command -v cardano-cli 2>/dev/null || true)}"
+[[ -n "$CARDANO_CLI_BIN" && -x "$CARDANO_CLI_BIN" ]] \
+    || die "cardano-cli not found (set CARDANO_CLI_BIN or put cardano-cli on PATH)"
+CARDANO_CLI_VERSION="$("$CARDANO_CLI_BIN" --version 2>/dev/null | head -n1)"
 command -v jq          >/dev/null 2>&1 || die "jq not found on PATH"
 command -v diff        >/dev/null 2>&1 || die "diff not found on PATH"
 
@@ -463,7 +470,7 @@ EOF_ARGS
 
     local rc=0
     CARDANO_NODE_SOCKET_PATH="$socket" \
-        run_with_timeout "$QUERY_TIMEOUT" cardano-cli "${argv[@]}" \
+        run_with_timeout "$QUERY_TIMEOUT" "$CARDANO_CLI_BIN" "${argv[@]}" \
         > "$json_out" 2> "$err_out" || rc=$?
     echo "$rc" > "$exit_out"
 }
@@ -590,6 +597,7 @@ write_reports() {
         echo "# N2C compatibility regression report"
         echo ""
         echo "- Run date: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        echo "- cardano-cli: \`$CARDANO_CLI_BIN\` ($CARDANO_CLI_VERSION)"
         echo "- Dugite socket: \`$DUGITE_SOCKET\`"
         echo "- Haskell socket: \`$HASKELL_SOCKET\`"
         echo "- Network magic: $NETWORK_MAGIC"

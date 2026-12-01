@@ -166,11 +166,12 @@ spec_overlay LD_CONWAY_SPEC_EXTRA \
     "$LD_CONFIG/spec/conway-spec.json" "$TMP_SPEC/conway-spec.json"
 
 # Step B.5: pre-generate TWO Constitutional Committee key pairs so we can patch
-# the conway-genesis.json after Step D. cardano-cli 11.0.0's
-# create-testnet-data IGNORES the `committee` field in its --spec-conway
-# input — it always emits members={} and threshold=0 regardless of what the
-# spec says. To bootstrap real seated CC members we have to post-process the
-# generated conway-genesis.json *before* we hash it (Step D.5 below).
+# the conway-genesis.json after Step D. create-testnet-data IGNORES the
+# `committee` field in its --spec-conway input — it always emits members={}
+# and threshold=0 regardless of what the spec says (cardano-cli 11.0.0.0, and
+# re-checked on 11.7.0.0: a spec threshold of 2/3 still comes out as 0). To
+# bootstrap real seated CC members we have to post-process the generated
+# conway-genesis.json *before* we hash it (Step D.5 below).
 #
 # Two members are seated so the tx-zoo can exercise both wire paths in the
 # same run: cc-1 is authorised by 05g and resigned by 05h (testing the
@@ -197,8 +198,11 @@ CC_EXPIRY_EPOCH=1000
 log_info "CC cold-key hashes: cc-1=$CC1_COLD_HASH cc-2=$CC2_COLD_HASH (expiry epoch $CC_EXPIRY_EPOCH)"
 
 # Step C: write the on-chain pool relay descriptor.
-# cardano-cli 11.0.0.0 expects a Map keyed by pool index (Word) → array of relay entries,
+# cardano-cli expects a Map keyed by pool index (Word) → array of relay entries,
 # NOT a top-level array. Numeric-string keys are accepted as Word values.
+# cardano-cli 11.0.0.0 accepted this file but wrote `"relays": []` for every
+# genesis pool; 11.7.0.0 writes these relays into the genesis pool params, so
+# both nodes now start with them registered.
 cat > "$LD_CONFIG/relays.json" <<EOF
 {
   "1": [ { "single host address": { "IPv4": "127.0.0.1", "IPv6": null, "port": $LD_RELAY_PORT } } ],
@@ -264,6 +268,62 @@ cardano-cli conway genesis create-testnet-data \
 
 log_info "Genesis generated at $LD_GENESIS"
 ls -1 "$LD_GENESIS"
+
+# Step D.1: move the Shelley genesis funds and staking out of `extraConfig`.
+#
+# cardano-cli 11.7.0.0 (the cli shipped with cardano-node 11.2.2) writes the
+# initial funds, the genesis pools and the genesis delegations under
+# `extraConfig.{initialFunds,stakePools,stakeCredentials}.data`, and leaves the
+# top-level `initialFunds` / `staking` empty. cardano-cli 11.0.0.0 wrote them at
+# the top level. cardano-node 11.2.2 reads BOTH places: cardano-ledger
+# 95b369053fd3 (the 11.2.x pin), eras/shelley/impl/src/Cardano/Ledger/Shelley/Genesis.hs
+#   L214-221  data ShelleyExtraConfig { secInitialFunds, secStakePools, secStakeCredentials }
+#   L255-259  FromJSON ShelleyExtraConfig: "initialFunds" / "stakePools" / "stakeCredentials"
+#   L511-513  FromJSON ShelleyGenesis: obj .: "initialFunds", obj .:? "staking",
+#             obj .:? "extraConfig"
+# dugite reads only the top-level form today (#1423). Until dugite reads
+# `extraConfig`, the devnet is generated in the layout both nodes read, so the
+# genesis keeps exactly the funds, pools and delegations the cli generated —
+# only their location changes, and every genesis hash below is taken over the
+# rewritten file, so both nodes boot the same bytes. With the default
+# cardano-cli 11.0.0.0 there is no `extraConfig`, and this step only checks the
+# counts below.
+#
+# Refuse anything this rewrite does not understand, rather than dropping it:
+# a `file` injection, an unknown extraConfig key, or a key present in both
+# places (whose precedence the rewrite would have to guess).
+_shelley="$LD_GENESIS/shelley-genesis.json"
+if jq -e 'has("extraConfig") and .extraConfig != null' "$_shelley" >/dev/null; then
+    jq -e '
+        (.extraConfig | keys - ["initialFunds","stakePools","stakeCredentials"] | length == 0)
+        and ([.extraConfig[] | select(. != null) | keys == ["data"]] | all)
+    ' "$_shelley" >/dev/null \
+        || die "shelley-genesis.json extraConfig has a shape setup.sh does not rewrite: $(jq -c '.extraConfig | map_values(if type == "object" then keys else . end)' "$_shelley")"
+    jq -e '
+        def overlap(a; b): ((a // {}) | keys) - (((a // {}) | keys) - ((b // {}) | keys)) | length > 0;
+        (overlap(.initialFunds; .extraConfig.initialFunds.data)
+         or overlap(.staking.pools; .extraConfig.stakePools.data)
+         or overlap(.staking.stake; .extraConfig.stakeCredentials.data)) | not
+    ' "$_shelley" >/dev/null \
+        || die "shelley-genesis.json names the same address/pool/credential both at the top level and under extraConfig"
+    jq '
+        .initialFunds  = ((.initialFunds // {})  + (.extraConfig.initialFunds.data // {}))
+        | .staking       = (.staking // {})
+        | .staking.pools = ((.staking.pools // {}) + (.extraConfig.stakePools.data // {}))
+        | .staking.stake = ((.staking.stake // {}) + (.extraConfig.stakeCredentials.data // {}))
+        | del(.extraConfig)
+    ' "$_shelley" > "$_shelley.flat"
+    mv "$_shelley.flat" "$_shelley"
+    log_info "Moved shelley-genesis extraConfig funds/pools/delegations to the top level"
+fi
+# create-testnet-data was asked for 2 pools, 20 delegators and 1 utxo key.
+# Assert the counts so a future cli that moves this data again cannot leave
+# the stake redirect below operating on an empty map.
+_n_funds="$(jq '.initialFunds | length' "$_shelley")"
+_n_pools="$(jq '.staking.pools | length' "$_shelley")"
+_n_stake="$(jq '.staking.stake | length' "$_shelley")"
+[ "$_n_funds" -eq 21 ] && [ "$_n_pools" -eq 2 ] && [ "$_n_stake" -eq 20 ] \
+    || die "shelley-genesis.json has initialFunds=$_n_funds pools=$_n_pools stake=$_n_stake; expected 21/2/20 from create-testnet-data"
 
 # Step D.4: redirect ALL 20 stake-delegators to pool1. cardano-cli splits
 # the delegators evenly across the two generated pools by default
@@ -395,8 +455,8 @@ mkdir -p "$LD_KEYS/pool1" "$LD_KEYS/pool2" "$LD_KEYS/utxo" "$LD_KEYS/genesis-key
 # sweep below.
 
 # Pools — cardano-cli writes them as pool1/, pool2/ inside pools-keys/.
-# Note: cardano-cli 11.0.0.0 emits the operational counter as opcert.counter
-# (NOT cold.counter as the original plan assumed).
+# Note: cardano-cli emits the operational counter as opcert.counter (NOT
+# cold.counter as the original plan assumed) — 11.0.0.0 and 11.7.0.0 alike.
 for n in 1 2; do
     src="$LD_GENESIS/pools-keys/pool$n"
     dst="$LD_KEYS/pool$n"
@@ -498,6 +558,16 @@ render_template "$LD_CONFIG/templates/cardano-bp.topology.tmpl.json"   "$LD_CONF
 # JSON sanity check honest); only started by run.sh in two-forger mode.
 render_template "$LD_CONFIG/templates/cardano-arbiter.config.tmpl.json"   "$LD_CONFIG/cardano-arbiter.config.json"
 render_template "$LD_CONFIG/templates/cardano-arbiter.topology.tmpl.json" "$LD_CONFIG/cardano-arbiter.topology.json"
+
+# The templates pin MinNodeVersion for the default 11.0.1 oracle. Only the
+# opt-in 11.2.2 oracle (LD_ORACLE=11.2.2, see lib/common.sh) raises it.
+if [ "$LD_ORACLE" != "11.0.1" ]; then
+    for f in "$LD_CONFIG/cardano-bp.config.json" "$LD_CONFIG/cardano-arbiter.config.json"; do
+        jq --arg v "$LD_MIN_CARDANO_NODE_VERSION" '.MinNodeVersion = $v' "$f" > "$f.tmp" && mv "$f.tmp" "$f" \
+            || die "could not set MinNodeVersion in $f"
+    done
+    log_info "cardano-node configs pinned to MinNodeVersion $LD_MIN_CARDANO_NODE_VERSION (LD_ORACLE=$LD_ORACLE)"
+fi
 
 # Sanity check — every rendered file must parse as JSON
 for f in "$LD_CONFIG"/dugite-*.json "$LD_CONFIG"/cardano-*.json; do
