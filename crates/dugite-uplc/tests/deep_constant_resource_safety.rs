@@ -1,0 +1,319 @@
+//! Resource safety of constants as deep as a transaction can carry.
+//!
+//! Below protocol version 11 plutus bounds neither the size of a constant's
+//! type nor how deeply list and pair values nest (`maxBoundsByPV`), so a
+//! script that cardano-node accepts can hold a constant tens of thousands of
+//! levels deep. dugite must decode, validate, evaluate, clone, compare, print
+//! and drop it without overflowing a thread's stack and in linear time, on
+//! the smallest stack the node runs script work on.
+//!
+//! The depths come from the largest transaction that can exist. A transaction
+//! cannot be larger than the block body (mainnet `maxBlockBodySize` 90112
+//! bytes), and each nested level costs, in the flat encoding, 10 bits of type
+//! (`Apply`, `ProtoList`, each a 1-bit continuation plus a 4-bit atom) and 2
+//! bits of value (a continuation bit and a terminator bit).
+
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use dugite_uplc::cost_models::CostModels;
+use dugite_uplc::eval_redeemer::{eval_script_bytes_gated, validate_script_well_formed};
+use dugite_uplc::machine::ExBudget;
+use dugite_uplc::redeemer_resolve::ScriptLanguage;
+use dugite_uplc::term::{BuiltinId, ConstList, TypeTag};
+use dugite_uplc::{Constant, Program, Term};
+
+/// Mainnet `maxBlockBodySize`: no transaction is larger.
+const MAX_TX_BYTES: usize = 90_112;
+const TYPE_BITS_PER_LEVEL: usize = 10;
+const TYPE_AND_VALUE_BITS_PER_LEVEL: usize = 12;
+/// Room for the script's CBOR/flat header and the rest of the transaction.
+const OVERHEAD_BITS: usize = 1024;
+
+/// Deepest constant TYPE (empty value) a transaction can carry.
+const MAX_TYPE_DEPTH: usize = (MAX_TX_BYTES * 8 - OVERHEAD_BITS) / TYPE_BITS_PER_LEVEL;
+/// Deepest constant when the VALUE nests as deep as its type.
+const MAX_VALUE_DEPTH: usize = (MAX_TX_BYTES * 8 - OVERHEAD_BITS) / TYPE_AND_VALUE_BITS_PER_LEVEL;
+
+/// The smallest stack a thread that runs script work gets: a tokio worker and
+/// a rayon thread both use the 2 MiB `std::thread` default (the node
+/// configures neither). Debug frames are several times larger than release
+/// ones, so this is stricter than production.
+const NODE_STACK: usize = 2 * 1024 * 1024;
+
+/// The stack the node-path threads in these tests get. `DEEP_CONSTANT_STACK_KB`
+/// lowers it, to measure how much stack the work really needs.
+fn node_stack() -> usize {
+    std::env::var("DEEP_CONSTANT_STACK_KB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map_or(NODE_STACK, |kb| kb * 1024)
+}
+/// A generous bound for linear work in a debug build (the measured time is
+/// under a second; quadratic work at these depths takes tens of seconds).
+const GENEROUS: Duration = Duration::from_secs(10);
+
+fn run_on_stack<R: Send + 'static>(stack: usize, f: impl FnOnce() -> R + Send + 'static) -> R {
+    std::thread::Builder::new()
+        .stack_size(stack)
+        .spawn(f)
+        .expect("spawn")
+        .join()
+        .expect("the thread must not overflow its stack or panic")
+}
+
+/// `list^depth integer`, with every level shared.
+fn deep_type(depth: usize) -> TypeTag {
+    let mut t = Rc::new(TypeTag::Integer);
+    for _ in 1..depth {
+        t = Rc::new(TypeTag::List(t));
+    }
+    TypeTag::List(t)
+}
+
+/// A constant whose type is `list^depth integer` and whose value is empty.
+fn deep_type_constant(depth: usize) -> Constant {
+    match deep_type(depth) {
+        TypeTag::List(ref elem) => Constant::ProtoList {
+            elem_type: (**elem).clone(),
+            elements: ConstList::default(),
+        },
+        _ => unreachable!(),
+    }
+}
+
+/// A constant nested `depth` levels deep in both type and value:
+/// `[[[...[]...]]]` of type `list^depth integer`.
+fn deep_value_constant(depth: usize) -> Constant {
+    let mut cur = Constant::ProtoList {
+        elem_type: TypeTag::Integer,
+        elements: ConstList::default(),
+    };
+    // The type of `cur`: `list integer`.
+    let mut cur_ty = Rc::new(TypeTag::List(Rc::new(TypeTag::Integer)));
+    for _ in 1..depth {
+        cur = Constant::ProtoList {
+            elem_type: (*cur_ty).clone(),
+            elements: vec![cur].into(),
+        };
+        cur_ty = Rc::new(TypeTag::List(cur_ty));
+    }
+    cur
+}
+
+/// Build the script bytes on a thread with a huge stack (the test fixture is
+/// not what is under test), then drop everything there too.
+fn script_bytes(build: impl FnOnce() -> Term + Send + 'static) -> Vec<u8> {
+    run_on_stack(1 << 30, move || {
+        Program {
+            version: Program::version_triple(1, 0, 0),
+            term: build(),
+        }
+        .to_cbor()
+        .expect("encode")
+    })
+}
+
+fn v2_models() -> CostModels {
+    CostModels {
+        plutus_v2: Some(vec![1; 332]),
+        ..CostModels::default()
+    }
+}
+
+fn big_budget() -> ExBudget {
+    ExBudget {
+        cpu: 10_000_000_000_000,
+        mem: 14_000_000_000,
+    }
+}
+
+/// Everything the node does with a decoded script, in the order it does it:
+/// phase-1 well-formedness at PV10 (accepted) and PV11 (refused: far over the
+/// size bound), a plain decode, clone, compare, bounded print, phase-2
+/// evaluation at PV10, and drops. Returns the time spent.
+fn exercise_script(bytes: Vec<u8>, what: &'static str) {
+    let elapsed = run_on_stack(node_stack(), move || {
+        let start = Instant::now();
+        validate_script_well_formed(&bytes, ScriptLanguage::PlutusV2, 10)
+            .unwrap_or_else(|e| panic!("{what}: phase 1 at PV10 must accept: {e:?}"));
+        assert!(
+            validate_script_well_formed(&bytes, ScriptLanguage::PlutusV2, 11).is_err(),
+            "{what}: phase 1 at PV11 must refuse a type this large"
+        );
+        let program = Program::from_cbor(&bytes).expect("decode");
+        let copy = program.clone();
+        assert!(
+            program.term == copy.term,
+            "{what}: a clone equals its source"
+        );
+        // A second, independent decode shares nothing with the first, so this
+        // comparison walks the whole constant and the whole type.
+        let again = Program::from_cbor(&bytes).expect("decode again");
+        assert!(program.term == again.term, "{what}: decodes are equal");
+        if let Term::Const(c) = &program.term {
+            let deep_copy = c.clone();
+            assert!(deep_copy == *c);
+        }
+        drop(again);
+        let shown = format!("{:?}", program.term);
+        assert!(
+            shown.len() < 1_000_000,
+            "{what}: Debug must be bounded, got {} bytes",
+            shown.len()
+        );
+        drop(copy);
+        drop(program);
+        let outcome = eval_script_bytes_gated(
+            &bytes,
+            ScriptLanguage::PlutusV2,
+            10,
+            &v2_models(),
+            big_budget(),
+        );
+        assert!(outcome.is_ok(), "{what}: phase 2 at PV10: {outcome:?}");
+        drop(outcome);
+        start.elapsed()
+    });
+    eprintln!("{what}: decode+validate+clone+eq+print+evaluate+drop in {elapsed:?}");
+    assert!(elapsed < GENEROUS, "{what}: took {elapsed:?}");
+}
+
+#[test]
+fn deepest_possible_constant_type_is_safe_on_the_node_stack() {
+    let depth = MAX_TYPE_DEPTH;
+    assert!(depth > 70_000, "the computed depth is {depth}");
+    let bytes = script_bytes(move || Term::Const(deep_type_constant(depth)));
+    assert!(
+        bytes.len() <= MAX_TX_BYTES,
+        "the fixture must fit in a transaction ({} bytes)",
+        bytes.len()
+    );
+    exercise_script(bytes, "deepest type");
+}
+
+#[test]
+fn deepest_possible_constant_value_is_safe_on_the_node_stack() {
+    let depth = MAX_VALUE_DEPTH;
+    assert!(depth > 58_000, "the computed depth is {depth}");
+    let bytes = script_bytes(move || Term::Const(deep_value_constant(depth)));
+    assert!(
+        bytes.len() <= MAX_TX_BYTES,
+        "the fixture must fit in a transaction ({} bytes)",
+        bytes.len()
+    );
+    exercise_script(bytes, "deepest value");
+}
+
+/// Decode time is linear in the depth, not quadratic: doubling the depth must
+/// not come near quadrupling the time. (The bound is generous because debug
+/// timings are noisy; a quadratic decode misses it by an order of magnitude at
+/// these depths.)
+#[test]
+fn decode_time_is_linear_in_the_depth() {
+    let time = |depth: usize| {
+        let bytes = script_bytes(move || Term::Const(deep_value_constant(depth)));
+        run_on_stack(node_stack(), move || {
+            let start = Instant::now();
+            let program = Program::from_cbor(&bytes).expect("decode");
+            let t = start.elapsed();
+            drop(program);
+            t
+        })
+    };
+    let small = time(MAX_VALUE_DEPTH / 4).max(Duration::from_millis(5));
+    let large = time(MAX_VALUE_DEPTH);
+    eprintln!("decode {small:?} at depth/4, {large:?} at the maximum depth");
+    assert!(
+        large < small * 4 * 3,
+        "decode of 4x the depth took {large:?} against {small:?}: not linear"
+    );
+}
+
+/// `mkCons` compares the head's type with the list's element type on every
+/// call. At deep types a mismatch must fail safely with a BOUNDED message (the
+/// error is formatted eagerly), and a match must be answered without walking
+/// the type, so a script that conses many times is not charged unbudgeted work
+/// per call. The two heads are separate constants (decoded separately, equal
+/// types), consed alternately onto a list of the same element type.
+#[test]
+fn mkcons_on_deep_types_is_safe_and_not_charged_per_depth() {
+    // Three constants of this depth must fit in one transaction.
+    let depth = MAX_TYPE_DEPTH / 4;
+    assert!(3 * depth * TYPE_BITS_PER_LEVEL / 8 < MAX_TX_BYTES);
+
+    // `list (list^depth integer)`: the element type of the list.
+    let list_of = move || Constant::ProtoList {
+        elem_type: deep_type(depth),
+        elements: ConstList::default(),
+    };
+    let lam = |body: Term| Term::Lam(Rc::new(body));
+    let app = |f: Term, x: Term| Term::App(Rc::new(f), Rc::new(x));
+    let cons = move |head: Term, list: Term| {
+        app(
+            app(Term::Force(Rc::new(Term::Builtin(BuiltinId::MkCons))), head),
+            list,
+        )
+    };
+
+    // (lam h1 (lam h2 (lam l <300 conses of h1, h2, ... onto l>))) head1 head2 list
+    let matching = script_bytes(move || {
+        let (h1, h2, l) = (Term::Var(3), Term::Var(2), Term::Var(1));
+        let mut body = l;
+        for i in 0..300 {
+            body = cons(if i % 2 == 0 { h1.clone() } else { h2.clone() }, body);
+        }
+        app(
+            app(
+                app(lam(lam(lam(body))), Term::Const(deep_type_constant(depth))),
+                Term::Const(deep_type_constant(depth)),
+            ),
+            Term::Const(list_of()),
+        )
+    });
+    let started = Instant::now();
+    run_on_stack(node_stack(), move || {
+        let out = eval_script_bytes_gated(
+            &matching,
+            ScriptLanguage::PlutusV2,
+            10,
+            &v2_models(),
+            big_budget(),
+        );
+        assert!(out.is_ok(), "300 matching conses: {out:?}");
+    });
+    eprintln!(
+        "300 matching mkCons at depth {depth}: {:?}",
+        started.elapsed()
+    );
+    assert!(started.elapsed() < GENEROUS);
+
+    // Mismatch: the head's type differs from the list's element type only at
+    // the very bottom (Bool instead of Integer).
+    let mismatching = script_bytes(move || {
+        let mut ty = Rc::new(TypeTag::Bool);
+        for _ in 1..depth {
+            ty = Rc::new(TypeTag::List(ty));
+        }
+        let head = Constant::ProtoList {
+            elem_type: (*ty).clone(),
+            elements: ConstList::default(),
+        };
+        cons(Term::Const(head), Term::Const(list_of()))
+    });
+    run_on_stack(node_stack(), move || {
+        let out = eval_script_bytes_gated(
+            &mismatching,
+            ScriptLanguage::PlutusV2,
+            10,
+            &v2_models(),
+            big_budget(),
+        );
+        let err = format!("{:?}", out.expect_err("the types disagree"));
+        assert!(
+            err.len() < 100_000,
+            "the failure message must be bounded, got {} bytes",
+            err.len()
+        );
+    });
+}

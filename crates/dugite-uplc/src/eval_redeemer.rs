@@ -1933,13 +1933,13 @@ mod tests {
         let script = |k: usize| {
             let mut elem = TypeTag::Integer;
             for _ in 1..k {
-                elem = TypeTag::List(Box::new(elem));
+                elem = TypeTag::List(Rc::new(elem));
             }
             Program {
                 version: ver(1, 0, 0),
                 term: Term::Const(Constant::ProtoList {
                     elem_type: elem,
-                    elements: vec![],
+                    elements: vec![].into(),
                 }),
             }
             .to_cbor()

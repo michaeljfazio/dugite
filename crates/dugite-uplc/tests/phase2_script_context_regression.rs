@@ -354,7 +354,7 @@ fn flat_round_trips_list_integer_constant() {
         version: ver(1, 0, 0),
         term: Term::Const(Constant::ProtoList {
             elem_type: TypeTag::Integer,
-            elements: elements.clone(),
+            elements: elements.clone().into(),
         }),
     };
 
@@ -369,7 +369,8 @@ fn flat_round_trips_list_integer_constant() {
         panic!("expected Const(ProtoList)");
     };
     assert_eq!(
-        decoded_elems, elements,
+        decoded_elems.into_vec(),
+        elements,
         "List elements must survive flat round-trip"
     );
 }
@@ -385,8 +386,8 @@ fn flat_round_trips_pair_constant() {
         term: Term::Const(Constant::ProtoPair {
             a_type: TypeTag::Integer,
             b_type: TypeTag::ByteString,
-            a: Box::new(Constant::Integer(BigInt::from(99i64))),
-            b: Box::new(Constant::ByteString(vec![0xde, 0xad, 0xbe, 0xef])),
+            a: dugite_uplc::term::ConstBox::new(Constant::Integer(BigInt::from(99i64))),
+            b: dugite_uplc::term::ConstBox::new(Constant::ByteString(vec![0xde, 0xad, 0xbe, 0xef])),
         }),
     };
 
@@ -416,7 +417,7 @@ fn flat_round_trips_list_data_constant() {
         version: ver(1, 0, 0),
         term: Term::Const(Constant::ProtoList {
             elem_type: TypeTag::Data,
-            elements: items.clone(),
+            elements: items.clone().into(),
         }),
     };
 
@@ -430,7 +431,7 @@ fn flat_round_trips_list_data_constant() {
     else {
         panic!("expected Const(ProtoList)");
     };
-    assert_eq!(decoded_items, items);
+    assert_eq!(decoded_items.into_vec(), items);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

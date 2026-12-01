@@ -54,7 +54,7 @@ use super::bits::{BitReader, BitWriter};
 use super::{FlatResult, FLAT_MAX_DEPTH};
 use crate::data::Data;
 use crate::redeemer_resolve::ScriptLanguage;
-use crate::term::{BuiltinId, Constant, Term, TypeTag};
+use crate::term::{BuiltinId, ConstBox, Constant, Term, TypeTag};
 
 use crate::UplcError;
 use std::rc::Rc;
@@ -154,6 +154,7 @@ const MAX_CONSTANT_UNI_SIZE: usize = 32;
 
 /// Decode a single [`Term`] from a flat bit stream.
 pub fn decode_term(r: &mut BitReader<'_>) -> FlatResult<Term> {
+    let _intern = InternScope::open();
     decode_term_depth(r, 0)
 }
 
@@ -164,6 +165,7 @@ pub fn encode_term(w: &mut BitWriter, t: &Term) -> FlatResult<()> {
 
 /// Decode a [`Constant`] from a flat bit stream.
 pub fn decode_constant(r: &mut BitReader<'_>) -> FlatResult<Constant> {
+    let _intern = InternScope::open();
     let type_tag = decode_type_tag(r)?;
     decode_constant_value(r, &type_tag)
 }
@@ -853,7 +855,7 @@ fn read_atom_list(r: &mut BitReader<'_>) -> FlatResult<Vec<u8>> {
 /// encodes as `[7, 7, 6, …a, …b]` — the Apply tag(s) come FIRST.
 enum UniNode {
     /// A fully-applied, concrete type.
-    Complete(TypeTag),
+    Complete(Rc<TypeTag>),
     /// `DefaultUniProtoList` — awaits one argument.
     ProtoList,
     /// `DefaultUniProtoArray` — awaits one argument.
@@ -861,11 +863,86 @@ enum UniNode {
     /// `DefaultUniProtoPair` — awaits two arguments.
     ProtoPair,
     /// `DefaultUniProtoPair` applied to its first argument — awaits the second.
-    ProtoPair1(TypeTag),
+    ProtoPair1(Rc<TypeTag>),
+}
+
+/// Hash-consing table for the types of one decode. Equal subtrees become ONE
+/// `Rc`, so a type is stored once per distinct shape and two equal types are
+/// pointer-equal (`TypeTag::eq` and the builtins' type checks then answer in
+/// O(1) instead of walking a type that can be tens of thousands of levels
+/// deep). Keys are the node kind and the identities of the already-interned
+/// children, so a lookup is O(1). This is an optimisation only: structural
+/// equality is the fallback and the verdict never depends on it.
+#[derive(Default)]
+struct TypeInterner {
+    table: std::collections::HashMap<(u8, usize, usize), Rc<TypeTag>>,
+}
+
+impl TypeInterner {
+    fn leaf(&mut self, kind: u8, t: TypeTag) -> Rc<TypeTag> {
+        self.table
+            .entry((kind, 0, 0))
+            .or_insert_with(|| Rc::new(t))
+            .clone()
+    }
+
+    fn list(&mut self, elem: Rc<TypeTag>) -> Rc<TypeTag> {
+        let key = (100, Rc::as_ptr(&elem) as usize, 0);
+        self.table
+            .entry(key)
+            .or_insert_with(|| Rc::new(TypeTag::List(elem)))
+            .clone()
+    }
+
+    fn array(&mut self, elem: Rc<TypeTag>) -> Rc<TypeTag> {
+        let key = (101, Rc::as_ptr(&elem) as usize, 0);
+        self.table
+            .entry(key)
+            .or_insert_with(|| Rc::new(TypeTag::Array(elem)))
+            .clone()
+    }
+
+    fn pair(&mut self, a: Rc<TypeTag>, b: Rc<TypeTag>) -> Rc<TypeTag> {
+        let key = (102, Rc::as_ptr(&a) as usize, Rc::as_ptr(&b) as usize);
+        self.table
+            .entry(key)
+            .or_insert_with(|| Rc::new(TypeTag::Pair(a, b)))
+            .clone()
+    }
+}
+
+thread_local! {
+    /// The interner of the outermost decode in progress on this thread, and
+    /// how many decode entry points are open (the table is dropped when the
+    /// outermost one returns, so it never outlives a decode).
+    static TYPE_INTERNER: std::cell::RefCell<(usize, TypeInterner)> =
+        std::cell::RefCell::new((0, TypeInterner::default()));
+}
+
+/// Keeps the type interner alive for the duration of one public decode.
+struct InternScope;
+
+impl InternScope {
+    fn open() -> InternScope {
+        TYPE_INTERNER.with(|c| c.borrow_mut().0 += 1);
+        InternScope
+    }
+}
+
+impl Drop for InternScope {
+    fn drop(&mut self) {
+        TYPE_INTERNER.with(|c| {
+            let mut c = c.borrow_mut();
+            c.0 = c.0.saturating_sub(1);
+            if c.0 == 0 {
+                c.1.table.clear();
+            }
+        });
+    }
 }
 
 /// Apply `func` to `arg` — the `DefaultUniApply` node (Haskell `withApplicable`).
-fn apply_uni_nodes(func: UniNode, arg: UniNode) -> FlatResult<UniNode> {
+fn apply_uni_nodes(it: &mut TypeInterner, func: UniNode, arg: UniNode) -> FlatResult<UniNode> {
     let arg_tag = match arg {
         UniNode::Complete(t) => t,
         _ => {
@@ -875,12 +952,10 @@ fn apply_uni_nodes(func: UniNode, arg: UniNode) -> FlatResult<UniNode> {
         }
     };
     Ok(match func {
-        UniNode::ProtoList => UniNode::Complete(TypeTag::List(Box::new(arg_tag))),
-        UniNode::ProtoArray => UniNode::Complete(TypeTag::Array(Box::new(arg_tag))),
+        UniNode::ProtoList => UniNode::Complete(it.list(arg_tag)),
+        UniNode::ProtoArray => UniNode::Complete(it.array(arg_tag)),
         UniNode::ProtoPair => UniNode::ProtoPair1(arg_tag),
-        UniNode::ProtoPair1(first) => {
-            UniNode::Complete(TypeTag::Pair(Box::new(first), Box::new(arg_tag)))
-        }
+        UniNode::ProtoPair1(first) => UniNode::Complete(it.pair(first, arg_tag)),
         UniNode::Complete(_) => {
             return Err(UplcError::FlatDecode(
                 "universe-tag Apply of a fully-applied (non-constructor) type".into(),
@@ -905,15 +980,15 @@ fn apply_uni_nodes(func: UniNode, arg: UniNode) -> FlatResult<UniNode> {
 /// application tree and nothing else. A list with leftover atoms leaves more
 /// than one node on the stack, and an `Apply` without two operands underflows
 /// it.
-fn parse_uni_from_atoms(atoms: &[u8]) -> FlatResult<UniNode> {
+fn parse_uni_from_atoms(it: &mut TypeInterner, atoms: &[u8]) -> FlatResult<UniNode> {
     let mut stack: Vec<UniNode> = Vec::new();
     for &atom in atoms.iter().rev() {
         let node = match atom {
-            0 => UniNode::Complete(TypeTag::Integer),
-            1 => UniNode::Complete(TypeTag::ByteString),
-            2 => UniNode::Complete(TypeTag::String),
-            3 => UniNode::Complete(TypeTag::Unit),
-            4 => UniNode::Complete(TypeTag::Bool),
+            0 => UniNode::Complete(it.leaf(0, TypeTag::Integer)),
+            1 => UniNode::Complete(it.leaf(1, TypeTag::ByteString)),
+            2 => UniNode::Complete(it.leaf(2, TypeTag::String)),
+            3 => UniNode::Complete(it.leaf(3, TypeTag::Unit)),
+            4 => UniNode::Complete(it.leaf(4, TypeTag::Bool)),
             5 => UniNode::ProtoList,
             6 => UniNode::ProtoPair,
             7 => {
@@ -921,17 +996,17 @@ fn parse_uni_from_atoms(atoms: &[u8]) -> FlatResult<UniNode> {
                     || UplcError::FlatDecode("unexpected end of universe-tag atom list".into());
                 let func = stack.pop().ok_or_else(underflow)?;
                 let arg = stack.pop().ok_or_else(underflow)?;
-                apply_uni_nodes(func, arg)?
+                apply_uni_nodes(it, func, arg)?
             }
-            8 => UniNode::Complete(TypeTag::Data),
-            9 => UniNode::Complete(TypeTag::Bls12_381G1Element),
-            10 => UniNode::Complete(TypeTag::Bls12_381G2Element),
-            11 => UniNode::Complete(TypeTag::Bls12_381MlResult),
+            8 => UniNode::Complete(it.leaf(8, TypeTag::Data)),
+            9 => UniNode::Complete(it.leaf(9, TypeTag::Bls12_381G1Element)),
+            10 => UniNode::Complete(it.leaf(10, TypeTag::Bls12_381G2Element)),
+            11 => UniNode::Complete(it.leaf(11, TypeTag::Bls12_381MlResult)),
             // `withDecodedUni`: `12 -> k DefaultUniProtoArray`, `13 -> k DefaultUniValue`.
             // Neither is gated by protocol version or ledger language (see
             // `decode_value_payload` for the provenance).
             12 => UniNode::ProtoArray,
-            13 => UniNode::Complete(TypeTag::Value),
+            13 => UniNode::Complete(it.leaf(13, TypeTag::Value)),
             _ => {
                 return Err(UplcError::FlatDecode(format!(
                     "unknown universe tag atom {atom:#06b}"
@@ -955,9 +1030,20 @@ fn parse_uni_from_atoms(atoms: &[u8]) -> FlatResult<UniNode> {
 /// Parse a single concrete [`TypeTag`] from the whole pre-order atom list. The
 /// top-level node must be fully applied (an unapplied `ProtoList`/`ProtoPair`
 /// is a malformed constant type) and nothing may follow it.
+///
+/// Equal subtrees are shared through the decode's interner.
 pub(crate) fn parse_type_from_atoms(atoms: &[u8]) -> FlatResult<TypeTag> {
-    match parse_uni_from_atoms(atoms)? {
-        UniNode::Complete(t) => Ok(t),
+    let node = TYPE_INTERNER.with(|c| {
+        let mut c = c.borrow_mut();
+        let r = parse_uni_from_atoms(&mut c.1, atoms);
+        // No decode entry point is open (a direct call): do not keep the table.
+        if c.0 == 0 {
+            c.1.table.clear();
+        }
+        r
+    })?;
+    match node {
+        UniNode::Complete(t) => Ok((*t).clone()),
         _ => Err(UplcError::FlatDecode(
             "universe-tag list is an unapplied type constructor (List/Pair/Array without argument)"
                 .into(),
@@ -1027,16 +1113,16 @@ fn constant_type_tag(c: &Constant) -> FlatResult<TypeTag> {
         Constant::String(_) => Ok(TypeTag::String),
         Constant::Unit => Ok(TypeTag::Unit),
         Constant::Bool(_) => Ok(TypeTag::Bool),
-        Constant::ProtoList { elem_type, .. } => Ok(TypeTag::List(Box::new(elem_type.clone()))),
+        Constant::ProtoList { elem_type, .. } => Ok(TypeTag::List(Rc::new(elem_type.clone()))),
         Constant::ProtoPair { a_type, b_type, .. } => Ok(TypeTag::Pair(
-            Box::new(a_type.clone()),
-            Box::new(b_type.clone()),
+            Rc::new(a_type.clone()),
+            Rc::new(b_type.clone()),
         )),
         Constant::Data(_) => Ok(TypeTag::Data),
         Constant::Bls12_381G1Element(_) => Ok(TypeTag::Bls12_381G1Element),
         Constant::Bls12_381G2Element(_) => Ok(TypeTag::Bls12_381G2Element),
         Constant::Bls12_381MlResult(_) => Ok(TypeTag::Bls12_381MlResult),
-        Constant::Array { elem_type, .. } => Ok(TypeTag::Array(Box::new(elem_type.clone()))),
+        Constant::Array { elem_type, .. } => Ok(TypeTag::Array(Rc::new(elem_type.clone()))),
         Constant::Value(_) => Ok(TypeTag::Value),
     }
 }
@@ -1096,7 +1182,7 @@ fn decode_constant_value_inner(r: &mut BitReader<'_>, tag: &TypeTag) -> FlatResu
             }
             Ok(Constant::ProtoList {
                 elem_type: (**elem_type).clone(),
-                elements,
+                elements: elements.into(),
             })
         }
         TypeTag::Pair(a_type, b_type) => {
@@ -1107,8 +1193,8 @@ fn decode_constant_value_inner(r: &mut BitReader<'_>, tag: &TypeTag) -> FlatResu
             Ok(Constant::ProtoPair {
                 a_type: (**a_type).clone(),
                 b_type: (**b_type).clone(),
-                a: Box::new(a),
-                b: Box::new(b),
+                a: ConstBox::new(a),
+                b: ConstBox::new(b),
             })
         }
         TypeTag::Array(elem_type) => {
@@ -1121,7 +1207,7 @@ fn decode_constant_value_inner(r: &mut BitReader<'_>, tag: &TypeTag) -> FlatResu
             }
             Ok(Constant::Array {
                 elem_type: (**elem_type).clone(),
-                elements,
+                elements: elements.into(),
             })
         }
         TypeTag::Value => decode_value_payload(r),
@@ -1506,22 +1592,22 @@ mod tests {
         assert_eq!(atoms(&TypeTag::Data), vec![8]);
         // List Integer = [7, 5, 0]
         assert_eq!(
-            atoms(&TypeTag::List(Box::new(TypeTag::Integer))),
+            atoms(&TypeTag::List(std::rc::Rc::new(TypeTag::Integer))),
             vec![7, 5, 0]
         );
         // Pair Integer ByteString = [7, 7, 6, 0, 1]
         assert_eq!(
             atoms(&TypeTag::Pair(
-                Box::new(TypeTag::Integer),
-                Box::new(TypeTag::ByteString)
+                std::rc::Rc::new(TypeTag::Integer),
+                std::rc::Rc::new(TypeTag::ByteString)
             )),
             vec![7, 7, 6, 0, 1]
         );
         // Nested: List (Pair Data Data) = [7, 5, 7, 7, 6, 8, 8]
         assert_eq!(
-            atoms(&TypeTag::List(Box::new(TypeTag::Pair(
-                Box::new(TypeTag::Data),
-                Box::new(TypeTag::Data)
+            atoms(&TypeTag::List(std::rc::Rc::new(TypeTag::Pair(
+                std::rc::Rc::new(TypeTag::Data),
+                std::rc::Rc::new(TypeTag::Data)
             )))),
             vec![7, 5, 7, 7, 6, 8, 8]
         );
@@ -1531,12 +1617,15 @@ mod tests {
     fn parse_type_from_haskell_atom_order() {
         // Apply-first sequences (as emitted by Haskell encodeUni) must decode.
         let t = parse_type_from_atoms(&[7, 5, 0]).expect("List Integer");
-        assert_eq!(t, TypeTag::List(Box::new(TypeTag::Integer)));
+        assert_eq!(t, TypeTag::List(std::rc::Rc::new(TypeTag::Integer)));
 
         let t = parse_type_from_atoms(&[7, 7, 6, 0, 1]).expect("Pair Int BS");
         assert_eq!(
             t,
-            TypeTag::Pair(Box::new(TypeTag::Integer), Box::new(TypeTag::ByteString))
+            TypeTag::Pair(
+                std::rc::Rc::new(TypeTag::Integer),
+                std::rc::Rc::new(TypeTag::ByteString)
+            )
         );
 
         // The old (reversed) order [5, 7, 0] is now an unapplied ProtoList → error.
@@ -1554,11 +1643,14 @@ mod tests {
             TypeTag::Integer,
             TypeTag::Bool,
             TypeTag::Data,
-            TypeTag::List(Box::new(TypeTag::Integer)),
-            TypeTag::Pair(Box::new(TypeTag::Integer), Box::new(TypeTag::ByteString)),
-            TypeTag::List(Box::new(TypeTag::Pair(
-                Box::new(TypeTag::Data),
-                Box::new(TypeTag::Data),
+            TypeTag::List(std::rc::Rc::new(TypeTag::Integer)),
+            TypeTag::Pair(
+                std::rc::Rc::new(TypeTag::Integer),
+                std::rc::Rc::new(TypeTag::ByteString),
+            ),
+            TypeTag::List(std::rc::Rc::new(TypeTag::Pair(
+                std::rc::Rc::new(TypeTag::Data),
+                std::rc::Rc::new(TypeTag::Data),
             ))),
         ] {
             let a = atoms(&t);
@@ -1573,28 +1665,28 @@ mod tests {
     #[test]
     fn type_tag_clone_and_eq_are_structural() {
         let t = TypeTag::Pair(
-            Box::new(TypeTag::List(Box::new(TypeTag::Array(Box::new(
-                TypeTag::Bool,
-            ))))),
-            Box::new(TypeTag::Pair(
-                Box::new(TypeTag::Data),
-                Box::new(TypeTag::Value),
+            std::rc::Rc::new(TypeTag::List(std::rc::Rc::new(TypeTag::Array(
+                std::rc::Rc::new(TypeTag::Bool),
+            )))),
+            std::rc::Rc::new(TypeTag::Pair(
+                std::rc::Rc::new(TypeTag::Data),
+                std::rc::Rc::new(TypeTag::Value),
             )),
         );
         assert_eq!(t.clone(), t);
         let other = TypeTag::Pair(
-            Box::new(TypeTag::List(Box::new(TypeTag::Array(Box::new(
-                TypeTag::Bool,
-            ))))),
-            Box::new(TypeTag::Pair(
-                Box::new(TypeTag::Data),
-                Box::new(TypeTag::Unit),
+            std::rc::Rc::new(TypeTag::List(std::rc::Rc::new(TypeTag::Array(
+                std::rc::Rc::new(TypeTag::Bool),
+            )))),
+            std::rc::Rc::new(TypeTag::Pair(
+                std::rc::Rc::new(TypeTag::Data),
+                std::rc::Rc::new(TypeTag::Unit),
             )),
         );
         assert_ne!(t, other);
         assert_ne!(
-            TypeTag::List(Box::new(TypeTag::Integer)),
-            TypeTag::Array(Box::new(TypeTag::Integer))
+            TypeTag::List(std::rc::Rc::new(TypeTag::Integer)),
+            TypeTag::Array(std::rc::Rc::new(TypeTag::Integer))
         );
         assert_ne!(TypeTag::Integer, TypeTag::ByteString);
         assert_eq!(TypeTag::Integer, TypeTag::Integer);
@@ -1602,27 +1694,32 @@ mod tests {
 
     /// The previous RECURSIVE pre-order parser, kept as the reference for the
     /// differential test below.
-    fn reference_parse(atoms: &[u8], pos: usize) -> Option<(UniNode, usize)> {
+    fn reference_parse(
+        it: &mut TypeInterner,
+        atoms: &[u8],
+        pos: usize,
+    ) -> Option<(UniNode, usize)> {
         let atom = *atoms.get(pos)?;
         Some(match atom {
-            0 => (UniNode::Complete(TypeTag::Integer), pos + 1),
-            1 => (UniNode::Complete(TypeTag::ByteString), pos + 1),
+            0 => (UniNode::Complete(it.leaf(0, TypeTag::Integer)), pos + 1),
+            1 => (UniNode::Complete(it.leaf(1, TypeTag::ByteString)), pos + 1),
             5 => (UniNode::ProtoList, pos + 1),
             6 => (UniNode::ProtoPair, pos + 1),
             7 => {
-                let (func, after_f) = reference_parse(atoms, pos + 1)?;
-                let (arg, after_a) = reference_parse(atoms, after_f)?;
-                (apply_uni_nodes(func, arg).ok()?, after_a)
+                let (func, after_f) = reference_parse(it, atoms, pos + 1)?;
+                let (arg, after_a) = reference_parse(it, atoms, after_f)?;
+                (apply_uni_nodes(it, func, arg).ok()?, after_a)
             }
-            8 => (UniNode::Complete(TypeTag::Data), pos + 1),
+            8 => (UniNode::Complete(it.leaf(8, TypeTag::Data)), pos + 1),
             12 => (UniNode::ProtoArray, pos + 1),
             _ => return None,
         })
     }
 
     fn reference_type(atoms: &[u8]) -> Option<TypeTag> {
-        match reference_parse(atoms, 0)? {
-            (UniNode::Complete(t), n) if n == atoms.len() => Some(t),
+        let mut it = TypeInterner::default();
+        match reference_parse(&mut it, atoms, 0)? {
+            (UniNode::Complete(t), n) if n == atoms.len() => Some((*t).clone()),
             _ => None,
         }
     }
@@ -1657,12 +1754,6 @@ mod tests {
     /// `list^depth integer` with an empty value, flat-encoded as a constant,
     /// written atom by atom so no recursive `TypeTag` is built to make it.
     fn deep_list_constant_bytes(depth: usize) -> Vec<u8> {
-        deep_list_constant_bytes_with(depth, false)
-    }
-
-    /// As [`deep_list_constant_bytes`]; with `nested_value` the VALUE is also
-    /// `depth` levels deep: `[[[...[]...]]]`, one element per level.
-    fn deep_list_constant_bytes_with(depth: usize, nested_value: bool) -> Vec<u8> {
         let mut w = BitWriter::new();
         for _ in 0..depth {
             for atom in [7u8, 5] {
@@ -1673,16 +1764,7 @@ mod tests {
         w.write_bit(true);
         w.write_bits8(0, CONST_TAG_WIDTH).expect("atom");
         w.write_bit(false); // end of the type list
-        if nested_value {
-            for _ in 1..depth {
-                w.write_bit(true); // one element follows
-            }
-            for _ in 0..depth {
-                w.write_bit(false); // close a list
-            }
-        } else {
-            w.write_bit(false); // the value: an empty list
-        }
+        w.write_bit(false); // the value: an empty list
         w.finish()
     }
 
@@ -1698,42 +1780,53 @@ mod tests {
         }
     }
 
-    /// A type as long as a transaction allows (a 16 KiB script is about 13000
-    /// nested lists) decodes, sizes and drops on a SMALL native stack: nothing
-    /// on the path recurses once per type level on the native stack.
+    /// Equal types inside one decode are ONE allocation: the subtrees are
+    /// hash-consed, so a type is materialised once however often it occurs
+    /// and `TypeTag::eq` answers on the first pointer comparison. Two
+    /// separate decodes share nothing.
     #[test]
-    fn very_deep_constant_value_does_not_overflow_a_small_stack() {
-        // Far past the old 64-atom cap (32 levels). Constant's own derived
-        // `Clone`/`Drop` still recurse once per value level, so this stays well
-        // inside what a debug build's 2 MiB stack carries.
-        let depth = 1_000usize;
-        let h = std::thread::Builder::new()
-            .stack_size(2 * 1024 * 1024)
-            .spawn(move || {
-                let bytes = deep_list_constant_bytes_with(depth, true);
-                let mut r = BitReader::new(&bytes);
-                let c = decode_constant(&mut r).expect("decode");
-                assert_eq!(constant_uni_size(&c), 2 * depth + 1);
-                let copy = c.clone();
-                assert_eq!(copy, c);
-            })
-            .expect("spawn");
-        h.join().expect("no stack overflow");
-    }
-
-    #[test]
-    fn very_deep_constant_type_does_not_overflow_a_small_stack() {
-        let depth = 13_000usize;
-        let h = std::thread::Builder::new()
-            .stack_size(256 * 1024)
-            .spawn(move || {
-                let bytes = deep_list_constant_bytes(depth);
-                let mut r = BitReader::new(&bytes);
-                let c = decode_constant(&mut r).expect("decode");
-                assert_eq!(constant_uni_size(&c), 2 * depth + 1);
-            })
-            .expect("spawn");
-        h.join().expect("no stack overflow");
+    fn equal_types_in_one_decode_share_their_subtrees() {
+        let one = deep_list_constant_bytes(50);
+        // Two constants decoded SEPARATELY (nothing shared), then encoded as
+        // ONE term `[(con T) (con T)]` and decoded again as one.
+        let constant = || {
+            let mut r = BitReader::new(&one);
+            decode_constant(&mut r).expect("decode")
+        };
+        let mut w = BitWriter::new();
+        let term = Term::App(
+            Rc::new(Term::Const(constant())),
+            Rc::new(Term::Const(constant())),
+        );
+        encode_term(&mut w, &term).expect("encode");
+        let bytes = w.finish();
+        let mut r = BitReader::new(&bytes);
+        let Term::App(f, x) = decode_term(&mut r).expect("decode") else {
+            panic!("expected an application");
+        };
+        let (
+            Term::Const(Constant::ProtoList { elem_type: a, .. }),
+            Term::Const(Constant::ProtoList { elem_type: b, .. }),
+        ) = (&*f, &*x)
+        else {
+            panic!("expected two list constants");
+        };
+        let (TypeTag::List(ra), TypeTag::List(rb)) = (a, b) else {
+            panic!("expected nested list types");
+        };
+        assert!(Rc::ptr_eq(ra, rb), "equal subtrees must be shared");
+        assert_eq!(a, b);
+        // A separate decode of the same bytes does not share with the first.
+        let mut r2 = BitReader::new(&bytes);
+        let Term::App(f2, _) = decode_term(&mut r2).expect("decode") else {
+            panic!("expected an application");
+        };
+        let Term::Const(Constant::ProtoList { elem_type: c, .. }) = &*f2 else {
+            panic!("expected a list constant");
+        };
+        let TypeTag::List(rc) = c else { panic!() };
+        assert!(!Rc::ptr_eq(ra, rc));
+        assert_eq!(a, c);
     }
 
     #[test]
@@ -2109,24 +2202,29 @@ mod tests {
         assert_eq!(uni_size(&T::Data), 1);
         assert_eq!(uni_size(&T::Value), 1);
         // Apply(ProtoList, integer) = 1 + 1 + 1
-        assert_eq!(uni_size(&T::List(Box::new(T::Integer))), 3);
+        assert_eq!(uni_size(&T::List(std::rc::Rc::new(T::Integer))), 3);
         // Apply(ProtoArray, integer) is encoded like List
-        assert_eq!(uni_size(&T::Array(Box::new(T::Integer))), 3);
+        assert_eq!(uni_size(&T::Array(std::rc::Rc::new(T::Integer))), 3);
         // Apply(ProtoList, Apply(ProtoList, integer)) = 1 + 1 + 3
         assert_eq!(
-            uni_size(&T::List(Box::new(T::List(Box::new(T::Integer))))),
+            uni_size(&T::List(std::rc::Rc::new(T::List(std::rc::Rc::new(
+                T::Integer
+            ))))),
             5
         );
         // Apply(Apply(ProtoPair, integer), integer) = (1+1+1) + 1 + 1
         assert_eq!(
-            uni_size(&T::Pair(Box::new(T::Integer), Box::new(T::Integer))),
+            uni_size(&T::Pair(
+                std::rc::Rc::new(T::Integer),
+                std::rc::Rc::new(T::Integer)
+            )),
             5
         );
         // pair (list integer) (list integer) = 3 + 3 + 3
         assert_eq!(
             uni_size(&T::Pair(
-                Box::new(T::List(Box::new(T::Integer))),
-                Box::new(T::List(Box::new(T::Integer)))
+                std::rc::Rc::new(T::List(std::rc::Rc::new(T::Integer))),
+                std::rc::Rc::new(T::List(std::rc::Rc::new(T::Integer)))
             )),
             9
         );
@@ -2141,12 +2239,12 @@ mod tests {
         use crate::term::TypeTag as T;
         for tag in [
             T::Integer,
-            T::List(Box::new(T::Integer)),
-            T::List(Box::new(T::List(Box::new(T::ByteString)))),
-            T::Pair(Box::new(T::Integer), Box::new(T::Bool)),
+            T::List(std::rc::Rc::new(T::Integer)),
+            T::List(std::rc::Rc::new(T::List(std::rc::Rc::new(T::ByteString)))),
+            T::Pair(std::rc::Rc::new(T::Integer), std::rc::Rc::new(T::Bool)),
             T::Pair(
-                Box::new(T::List(Box::new(T::Integer))),
-                Box::new(T::List(Box::new(T::Data))),
+                std::rc::Rc::new(T::List(std::rc::Rc::new(T::Integer))),
+                std::rc::Rc::new(T::List(std::rc::Rc::new(T::Data))),
             ),
         ] {
             assert_eq!(
@@ -2181,13 +2279,13 @@ mod tests {
         // size(list^n integer) = 2n + 1, so 15 levels = 31.
         let mut elem = T::Integer;
         for _ in 0..15 {
-            elem = T::List(Box::new(elem));
+            elem = T::List(std::rc::Rc::new(elem));
         }
         assert_eq!(uni_size(&elem), 31);
         // The constant's own type is List(elem) ⇒ 2 + 31 = 33.
         let too_big = Term::Const(Constant::ProtoList {
             elem_type: elem.clone(),
-            elements: vec![],
+            elements: vec![].into(),
         });
         assert_eq!(uni_size(&too_big_type(&too_big)), 33);
 
@@ -2204,11 +2302,11 @@ mod tests {
         // One level shallower: List(list^14 integer) ⇒ 2 + 29 = 31 ≤ 32.
         let mut ok_elem = T::Integer;
         for _ in 0..14 {
-            ok_elem = T::List(Box::new(ok_elem));
+            ok_elem = T::List(std::rc::Rc::new(ok_elem));
         }
         let ok = Term::Const(Constant::ProtoList {
             elem_type: ok_elem,
-            elements: vec![],
+            elements: vec![].into(),
         });
         assert_eq!(uni_size(&too_big_type(&ok)), 31);
         validate_program_availability(&ok, &ver(1, 0, 0), ScriptLanguage::PlutusV3, 11)
@@ -2448,7 +2546,7 @@ mod tests {
             t,
             Term::Const(C::Array {
                 elem_type: TT::Integer,
-                elements: vec![]
+                elements: vec![].into()
             })
         );
     }
@@ -2463,7 +2561,7 @@ mod tests {
             t,
             Term::Const(C::Array {
                 elem_type: TT::Unit,
-                elements: vec![C::Unit; 5]
+                elements: vec![C::Unit; 5].into()
             })
         );
     }
@@ -2621,15 +2719,15 @@ mod tests {
         assert_eq!(
             decode_raw(&with_atoms(&[7, 12, 7, 5, 0])).unwrap(),
             C::Array {
-                elem_type: TT::List(Box::new(TT::Integer)),
-                elements: vec![]
+                elem_type: TT::List(std::rc::Rc::new(TT::Integer)),
+                elements: vec![].into()
             }
         );
         assert_eq!(
             decode_raw(&with_atoms(&[7, 5, 7, 12, 0])).unwrap(),
             C::ProtoList {
-                elem_type: TT::Array(Box::new(TT::Integer)),
-                elements: vec![]
+                elem_type: TT::Array(std::rc::Rc::new(TT::Integer)),
+                elements: vec![].into()
             }
         );
     }
@@ -2643,7 +2741,7 @@ mod tests {
             Term::Const(C::Value(BTreeMap::new())),
             Term::Const(C::Array {
                 elem_type: TT::Integer,
-                elements: vec![C::Integer(BigInt::from(1))],
+                elements: vec![C::Integer(BigInt::from(1))].into(),
             }),
         ];
         for t in &consts {
@@ -2670,11 +2768,11 @@ mod tests {
         // The size bound still applies from PV11: array^16 integer has size 33.
         let mut ty = TT::Integer;
         for _ in 0..15 {
-            ty = TT::Array(Box::new(ty));
+            ty = TT::Array(std::rc::Rc::new(ty));
         }
         let deep = Term::Const(C::Array {
             elem_type: ty,
-            elements: vec![],
+            elements: vec![].into(),
         });
         assert_eq!(uni_size(&too_big_type(&deep)), 33);
         assert!(

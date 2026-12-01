@@ -98,11 +98,11 @@ fn unit_body() -> Term {
 fn constant_of_type_size_33() -> Term {
     let mut elem = TypeTag::Integer;
     for _ in 0..15 {
-        elem = TypeTag::List(Box::new(elem));
+        elem = TypeTag::List(Rc::new(elem));
     }
     Term::Const(Constant::ProtoList {
         elem_type: elem,
-        elements: vec![],
+        elements: vec![].into(),
     })
 }
 
@@ -113,11 +113,11 @@ fn constant_of_type_atoms(atoms: usize) -> Term {
     assert!(atoms % 2 == 1, "list^k integer has an odd atom count");
     let mut elem = TypeTag::Integer;
     for _ in 0..(atoms - 1) / 2 - 1 {
-        elem = TypeTag::List(Box::new(elem));
+        elem = TypeTag::List(Rc::new(elem));
     }
     Term::Const(Constant::ProtoList {
         elem_type: elem,
-        elements: vec![],
+        elements: vec![].into(),
     })
 }
 

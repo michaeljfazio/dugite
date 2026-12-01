@@ -105,7 +105,7 @@ pub enum Term {
 /// The flat encoding tags these via the universe-tag bit sequence
 /// described in `crates/dugite-uplc/DESIGN.md` §3.2. New variants for
 /// future Plutus versions are appended; we do not reorder.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 #[allow(non_camel_case_types)]
 pub enum Constant {
     /// Arbitrary-precision integer.
@@ -127,15 +127,15 @@ pub enum Constant {
     /// applications without re-parsing the wire bytes.
     ProtoList {
         elem_type: TypeTag,
-        elements: Vec<Constant>,
+        elements: ConstList,
     },
     /// `ProtoPair t1 t2 a b` — a flat-encoded pair, parameterised by
     /// the static types of its components.
     ProtoPair {
         a_type: TypeTag,
         b_type: TypeTag,
-        a: Box<Constant>,
-        b: Box<Constant>,
+        a: ConstBox,
+        b: ConstBox,
     },
     /// PlutusData — recursive sum type used by the script context.
     ///
@@ -171,7 +171,7 @@ pub enum Constant {
     /// all of the same type (recorded in `elem_type` for type-checking).
     Array {
         elem_type: TypeTag,
-        elements: Vec<Constant>,
+        elements: ConstList,
     },
     /// PV1.1.0 `value` — a Cardano multi-asset value
     /// `Map<PolicyId, Map<TokenName, Integer>>` (policy IDs and token
@@ -188,7 +188,81 @@ pub enum Constant {
     Value(std::collections::BTreeMap<Vec<u8>, std::collections::BTreeMap<Vec<u8>, i128>>),
 }
 
+/// Structural equality. `check_types` is false for the elements of a list or
+/// array and the components of a pair: their static types are fixed by the
+/// type of the container (decoding builds them from it and `mkCons` checks the
+/// head against it), and the container's own types have been compared, so
+/// comparing each nested constant's type again would walk a type of depth `k`
+/// at nesting level `k` — quadratic in the depth of a nested constant.
+fn constant_eq(a: &Constant, b: &Constant, check_types: bool) -> bool {
+    use Constant as C;
+    match (a, b) {
+        (C::Integer(x), C::Integer(y)) => x == y,
+        (C::ByteString(x), C::ByteString(y)) => x == y,
+        (C::String(x), C::String(y)) => x == y,
+        (C::Unit, C::Unit) => true,
+        (C::Bool(x), C::Bool(y)) => x == y,
+        (
+            C::ProtoList {
+                elem_type: t1,
+                elements: e1,
+            },
+            C::ProtoList {
+                elem_type: t2,
+                elements: e2,
+            },
+        )
+        | (
+            C::Array {
+                elem_type: t1,
+                elements: e1,
+            },
+            C::Array {
+                elem_type: t2,
+                elements: e2,
+            },
+        ) => (!check_types || t1 == t2) && e1 == e2,
+        (
+            C::ProtoPair {
+                a_type: at1,
+                b_type: bt1,
+                a: a1,
+                b: b1,
+            },
+            C::ProtoPair {
+                a_type: at2,
+                b_type: bt2,
+                a: a2,
+                b: b2,
+            },
+        ) => (!check_types || (at1 == at2 && bt1 == bt2)) && a1 == a2 && b1 == b2,
+        (C::Data(x), C::Data(y)) => x == y,
+        (C::Bls12_381G1Element(x), C::Bls12_381G1Element(y)) => x == y,
+        (C::Bls12_381G2Element(x), C::Bls12_381G2Element(y)) => x == y,
+        (C::Bls12_381MlResult(x), C::Bls12_381MlResult(y)) => x == y,
+        (C::Value(x), C::Value(y)) => x == y,
+        _ => false,
+    }
+}
+
+impl PartialEq for Constant {
+    fn eq(&self, other: &Self) -> bool {
+        constant_eq(self, other, true)
+    }
+}
+
+impl Eq for Constant {}
+
 impl Constant {
+    /// A list, array or pair: the variants whose payload holds further
+    /// constants.
+    pub fn is_container(&self) -> bool {
+        matches!(
+            self,
+            Constant::ProtoList { .. } | Constant::ProtoPair { .. } | Constant::Array { .. }
+        )
+    }
+
     /// Static [`TypeTag`] describing this constant's value type.
     /// Used by builtin denotations that need to enforce type matching
     /// at the value level (e.g. `mkCons` must reject a head whose type
@@ -200,15 +274,15 @@ impl Constant {
             Constant::String(_) => TypeTag::String,
             Constant::Unit => TypeTag::Unit,
             Constant::Bool(_) => TypeTag::Bool,
-            Constant::ProtoList { elem_type, .. } => TypeTag::List(Box::new(elem_type.clone())),
+            Constant::ProtoList { elem_type, .. } => TypeTag::List(Rc::new(elem_type.clone())),
             Constant::ProtoPair { a_type, b_type, .. } => {
-                TypeTag::Pair(Box::new(a_type.clone()), Box::new(b_type.clone()))
+                TypeTag::Pair(Rc::new(a_type.clone()), Rc::new(b_type.clone()))
             }
             Constant::Data(_) => TypeTag::Data,
             Constant::Bls12_381G1Element(_) => TypeTag::Bls12_381G1Element,
             Constant::Bls12_381G2Element(_) => TypeTag::Bls12_381G2Element,
             Constant::Bls12_381MlResult(_) => TypeTag::Bls12_381MlResult,
-            Constant::Array { elem_type, .. } => TypeTag::Array(Box::new(elem_type.clone())),
+            Constant::Array { elem_type, .. } => TypeTag::Array(Rc::new(elem_type.clone())),
             Constant::Value(_) => TypeTag::Value,
         }
     }
@@ -223,10 +297,17 @@ impl Constant {
 /// representable because the constants themselves recurse.
 ///
 /// A constant's type is as deep as its script allows (plutus bounds it only
-/// from protocol version 11), so `Clone`, `PartialEq` and `Drop` are written
-/// without recursion: the derived ones use one native stack frame per level.
-#[derive(Debug)]
+/// from protocol version 11, and a transaction can carry tens of thousands of
+/// levels), so the representation and every operation on it must stay safe at
+/// that depth:
+///
+/// - Children are `Rc`-shared, so `Clone` is a refcount bump and a type is
+///   materialised ONCE per constant (the flat decoder also hash-conses equal
+///   subtrees, so equal types are pointer-equal and compare in O(1)).
+/// - `PartialEq` and `Drop` are written with explicit work stacks, and `Debug`
+///   is depth- and size-bounded, so none of them recurses once per level.
 #[allow(non_camel_case_types)]
+#[derive(Clone)]
 pub enum TypeTag {
     Integer,
     ByteString,
@@ -234,13 +315,13 @@ pub enum TypeTag {
     Unit,
     Bool,
     Data,
-    List(Box<TypeTag>),
-    Pair(Box<TypeTag>, Box<TypeTag>),
+    List(Rc<TypeTag>),
+    Pair(Rc<TypeTag>, Rc<TypeTag>),
     Bls12_381G1Element,
     Bls12_381G2Element,
     Bls12_381MlResult,
     /// PV1.1.0 immutable array type.
-    Array(Box<TypeTag>),
+    Array(Rc<TypeTag>),
     /// PV1.1.0 multi-asset value type.
     Value,
 }
@@ -255,78 +336,25 @@ impl TypeTag {
     }
 }
 
-impl Clone for TypeTag {
-    fn clone(&self) -> Self {
-        // One pending step of an iterative post-order copy.
-        enum Step<'a> {
-            Visit(&'a TypeTag),
-            BuildList,
-            BuildArray,
-            BuildPair,
-        }
-        let mut work = vec![Step::Visit(self)];
-        let mut built: Vec<TypeTag> = Vec::new();
-        while let Some(step) = work.pop() {
-            match step {
-                Step::Visit(t) => match t {
-                    TypeTag::List(x) => {
-                        work.push(Step::BuildList);
-                        work.push(Step::Visit(x));
-                    }
-                    TypeTag::Array(x) => {
-                        work.push(Step::BuildArray);
-                        work.push(Step::Visit(x));
-                    }
-                    TypeTag::Pair(a, b) => {
-                        work.push(Step::BuildPair);
-                        work.push(Step::Visit(b));
-                        work.push(Step::Visit(a));
-                    }
-                    TypeTag::Integer => built.push(TypeTag::Integer),
-                    TypeTag::ByteString => built.push(TypeTag::ByteString),
-                    TypeTag::String => built.push(TypeTag::String),
-                    TypeTag::Unit => built.push(TypeTag::Unit),
-                    TypeTag::Bool => built.push(TypeTag::Bool),
-                    TypeTag::Data => built.push(TypeTag::Data),
-                    TypeTag::Bls12_381G1Element => built.push(TypeTag::Bls12_381G1Element),
-                    TypeTag::Bls12_381G2Element => built.push(TypeTag::Bls12_381G2Element),
-                    TypeTag::Bls12_381MlResult => built.push(TypeTag::Bls12_381MlResult),
-                    TypeTag::Value => built.push(TypeTag::Value),
-                },
-                // Every `Build*` step runs after the `Visit`s that pushed its
-                // operands, so the operands are on top of `built`.
-                Step::BuildList | Step::BuildArray => {
-                    if let Some(x) = built.pop() {
-                        built.push(if matches!(step, Step::BuildList) {
-                            TypeTag::List(Box::new(x))
-                        } else {
-                            TypeTag::Array(Box::new(x))
-                        });
-                    }
-                }
-                Step::BuildPair => {
-                    if let (Some(b), Some(a)) = (built.pop(), built.pop()) {
-                        built.push(TypeTag::Pair(Box::new(a), Box::new(b)));
-                    }
-                }
-            }
-        }
-        debug_assert_eq!(built.len(), 1);
-        built.pop().unwrap_or(TypeTag::Unit)
-    }
-}
-
 impl PartialEq for TypeTag {
     fn eq(&self, other: &Self) -> bool {
         let mut pending: Vec<(&TypeTag, &TypeTag)> = vec![(self, other)];
         while let Some((a, b)) = pending.pop() {
             match (a, b) {
                 (TypeTag::List(x), TypeTag::List(y)) | (TypeTag::Array(x), TypeTag::Array(y)) => {
-                    pending.push((x, y));
+                    // Equal pointers are equal types: the common case, since
+                    // the types of one decoded constant share their subtrees.
+                    if !Rc::ptr_eq(x, y) {
+                        pending.push((x, y));
+                    }
                 }
                 (TypeTag::Pair(x1, x2), TypeTag::Pair(y1, y2)) => {
-                    pending.push((x1, y1));
-                    pending.push((x2, y2));
+                    if !Rc::ptr_eq(x1, y1) {
+                        pending.push((x1, y1));
+                    }
+                    if !Rc::ptr_eq(x2, y2) {
+                        pending.push((x2, y2));
+                    }
                 }
                 _ if a.is_leaf()
                     && b.is_leaf()
@@ -342,19 +370,25 @@ impl Eq for TypeTag {}
 
 impl Drop for TypeTag {
     fn drop(&mut self) {
-        // Detach the children into a work list and drop them one at a time, so
-        // that dropping a deeply nested type never recurses.
+        // Detach the children this value is the LAST owner of into a work list
+        // and drop them one at a time, so dropping a deeply nested type never
+        // recurses. A shared child is only decremented; its last owner does
+        // the same.
         if self.is_leaf() {
             return;
         }
         fn detach(t: &mut TypeTag, out: &mut Vec<TypeTag>) {
-            match t {
-                TypeTag::List(x) | TypeTag::Array(x) => {
-                    out.push(std::mem::replace(&mut **x, TypeTag::Unit))
+            let mut take = |x: &mut Rc<TypeTag>| {
+                let child = std::mem::replace(x, Rc::new(TypeTag::Unit));
+                if let Ok(owned) = Rc::try_unwrap(child) {
+                    out.push(owned);
                 }
+            };
+            match t {
+                TypeTag::List(x) | TypeTag::Array(x) => take(x),
                 TypeTag::Pair(x, y) => {
-                    out.push(std::mem::replace(&mut **x, TypeTag::Unit));
-                    out.push(std::mem::replace(&mut **y, TypeTag::Unit));
+                    take(x);
+                    take(y);
                 }
                 _ => {}
             }
@@ -363,6 +397,260 @@ impl Drop for TypeTag {
         detach(self, &mut pending);
         while let Some(mut t) = pending.pop() {
             detach(&mut t, &mut pending);
+        }
+    }
+}
+
+/// Bounded `Debug` state: types and constants nest as deep as a script allows
+/// and can share subtrees, so an unbounded rendering is both a stack hazard
+/// and, on a shared tree, exponentially large. Error paths format types and
+/// constants eagerly (`{ty:?}`), so every `Debug` of a type or a nested
+/// constant stops at [`DEBUG_MAX_DEPTH`] levels and [`DEBUG_MAX_NODES`] nodes
+/// and prints an ellipsis beyond. A type of up to 32 atoms (the protocol
+/// version 11 limit) is printed in full.
+const DEBUG_MAX_DEPTH: u32 = 64;
+const DEBUG_MAX_NODES: u32 = 4096;
+
+thread_local! {
+    static DEBUG_STATE: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Entered by one nested `Debug` call; `None` means "print an ellipsis".
+struct DebugScope;
+
+impl DebugScope {
+    fn enter() -> Option<DebugScope> {
+        DEBUG_STATE.with(|c| {
+            let (mut depth, mut budget) = c.get();
+            if depth == 0 {
+                budget = DEBUG_MAX_NODES;
+            }
+            if depth >= DEBUG_MAX_DEPTH || budget == 0 {
+                return None;
+            }
+            depth += 1;
+            budget -= 1;
+            c.set((depth, budget));
+            Some(DebugScope)
+        })
+    }
+}
+
+impl Drop for DebugScope {
+    fn drop(&mut self) {
+        DEBUG_STATE.with(|c| {
+            let (depth, budget) = c.get();
+            c.set((depth.saturating_sub(1), budget));
+        });
+    }
+}
+
+impl std::fmt::Debug for TypeTag {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Some(_scope) = DebugScope::enter() else {
+            return f.write_str("…");
+        };
+        match self {
+            TypeTag::Integer => f.write_str("Integer"),
+            TypeTag::ByteString => f.write_str("ByteString"),
+            TypeTag::String => f.write_str("String"),
+            TypeTag::Unit => f.write_str("Unit"),
+            TypeTag::Bool => f.write_str("Bool"),
+            TypeTag::Data => f.write_str("Data"),
+            TypeTag::List(x) => f.debug_tuple("List").field(x).finish(),
+            TypeTag::Pair(x, y) => f.debug_tuple("Pair").field(x).field(y).finish(),
+            TypeTag::Bls12_381G1Element => f.write_str("Bls12_381G1Element"),
+            TypeTag::Bls12_381G2Element => f.write_str("Bls12_381G2Element"),
+            TypeTag::Bls12_381MlResult => f.write_str("Bls12_381MlResult"),
+            TypeTag::Array(x) => f.debug_tuple("Array").field(x).finish(),
+            TypeTag::Value => f.write_str("Value"),
+        }
+    }
+}
+
+/// Run `f` on a stack that is grown if the remaining one is nearly used up.
+/// The recursion of nested constants (`Clone` is shared, but `PartialEq` and
+/// `Drop` of the last owner walk the value) goes through this once per nested
+/// container level, so a value as deep as a transaction allows cannot overflow
+/// the thread's stack. Same parameters as the flat decoder's term recursion.
+#[inline]
+pub(crate) fn on_grown_stack<R>(f: impl FnOnce() -> R) -> R {
+    stacker::maybe_grow(128 * 1024, 1024 * 1024, f)
+}
+
+/// The elements of a list or array constant.
+///
+/// A shared, immutable vector: cloning a `Constant` (the CEK machine does so
+/// on every variable lookup and builtin application) is a refcount bump
+/// instead of a walk of the whole nested value, and a nested value is
+/// materialised once. Read access is through `Deref<Target = Vec<Constant>>`;
+/// to build or modify, use [`ConstList::from`] and [`ConstList::into_vec`].
+///
+/// `PartialEq` and `Drop` recurse once per nested level and so run on a grown
+/// stack ([`on_grown_stack`]); `Debug` is bounded.
+#[derive(Clone)]
+pub struct ConstList(Rc<Vec<Constant>>);
+
+impl ConstList {
+    pub fn new(v: Vec<Constant>) -> Self {
+        ConstList(Rc::new(v))
+    }
+
+    /// The elements as an owned vector (a shallow copy if the list is shared).
+    pub fn into_vec(mut self) -> Vec<Constant> {
+        let rc = std::mem::replace(&mut self.0, Rc::new(Vec::new()));
+        Rc::try_unwrap(rc).unwrap_or_else(|shared| (*shared).clone())
+    }
+}
+
+impl Default for ConstList {
+    fn default() -> Self {
+        ConstList::new(Vec::new())
+    }
+}
+
+impl From<Vec<Constant>> for ConstList {
+    fn from(v: Vec<Constant>) -> Self {
+        ConstList::new(v)
+    }
+}
+
+impl FromIterator<Constant> for ConstList {
+    fn from_iter<I: IntoIterator<Item = Constant>>(iter: I) -> Self {
+        ConstList::new(iter.into_iter().collect())
+    }
+}
+
+impl std::ops::Deref for ConstList {
+    type Target = Vec<Constant>;
+    fn deref(&self) -> &Vec<Constant> {
+        &self.0
+    }
+}
+
+impl IntoIterator for ConstList {
+    type Item = Constant;
+    type IntoIter = std::vec::IntoIter<Constant>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.into_vec().into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a ConstList {
+    type Item = &'a Constant;
+    type IntoIter = std::slice::Iter<'a, Constant>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl PartialEq for ConstList {
+    fn eq(&self, other: &Self) -> bool {
+        if Rc::ptr_eq(&self.0, &other.0) {
+            return true;
+        }
+        if self.0.len() != other.0.len() {
+            return false;
+        }
+        let compare = || {
+            self.0
+                .iter()
+                .zip(other.0.iter())
+                .all(|(a, b)| constant_eq(a, b, false))
+        };
+        if self.0.iter().any(Constant::is_container) {
+            on_grown_stack(compare)
+        } else {
+            compare()
+        }
+    }
+}
+
+impl Eq for ConstList {}
+
+impl std::fmt::Debug for ConstList {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Some(_scope) = DebugScope::enter() else {
+            return f.write_str("…");
+        };
+        f.debug_list().entries(self.0.iter()).finish()
+    }
+}
+
+impl Drop for ConstList {
+    fn drop(&mut self) {
+        // Only the last owner frees the elements, and only a list that holds
+        // further containers can recurse.
+        if let Some(v) = Rc::get_mut(&mut self.0) {
+            if v.iter().any(Constant::is_container) {
+                let taken = std::mem::take(v);
+                on_grown_stack(move || drop(taken));
+            }
+        }
+    }
+}
+
+/// One component of a pair constant: a shared, immutable [`Constant`] (see
+/// [`ConstList`] for why).
+#[derive(Clone)]
+pub struct ConstBox(Rc<Constant>);
+
+impl ConstBox {
+    pub fn new(c: Constant) -> Self {
+        ConstBox(Rc::new(c))
+    }
+
+    /// The component as an owned constant (a shallow copy if it is shared).
+    pub fn into_inner(mut self) -> Constant {
+        let rc = std::mem::replace(&mut self.0, Rc::new(Constant::Unit));
+        Rc::try_unwrap(rc).unwrap_or_else(|shared| (*shared).clone())
+    }
+}
+
+impl From<Constant> for ConstBox {
+    fn from(c: Constant) -> Self {
+        ConstBox::new(c)
+    }
+}
+
+impl std::ops::Deref for ConstBox {
+    type Target = Constant;
+    fn deref(&self) -> &Constant {
+        &self.0
+    }
+}
+
+impl PartialEq for ConstBox {
+    fn eq(&self, other: &Self) -> bool {
+        if Rc::ptr_eq(&self.0, &other.0) {
+            return true;
+        }
+        if self.0.is_container() {
+            on_grown_stack(|| constant_eq(&self.0, &other.0, false))
+        } else {
+            constant_eq(&self.0, &other.0, false)
+        }
+    }
+}
+
+impl Eq for ConstBox {}
+
+impl std::fmt::Debug for ConstBox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Some(_scope) = DebugScope::enter() else {
+            return f.write_str("…");
+        };
+        std::fmt::Debug::fmt(&*self.0, f)
+    }
+}
+
+impl Drop for ConstBox {
+    fn drop(&mut self) {
+        if let Some(c) = Rc::get_mut(&mut self.0) {
+            if c.is_container() {
+                let taken = std::mem::replace(c, Constant::Unit);
+                on_grown_stack(move || drop(taken));
+            }
         }
     }
 }

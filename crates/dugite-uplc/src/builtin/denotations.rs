@@ -376,21 +376,22 @@ pub fn denote(
             let v = take_one(args, id)?;
             let (_, elems) = unwrap_proto_list(v, id)?;
             elems
-                .into_iter()
-                .next()
+                .first()
+                .cloned()
                 .map(Value::Const)
                 .ok_or_else(|| builtin_failure(id, "headList on empty list"))
         }
         TailList => {
             let v = take_one(args, id)?;
-            let (elem_type, mut elems) = unwrap_proto_list(v, id)?;
+            let (elem_type, elems) = unwrap_proto_list(v, id)?;
+            let mut elems = elems.into_vec();
             if elems.is_empty() {
                 return Err(builtin_failure(id, "tailList on empty list"));
             }
             elems.remove(0);
             Ok(Value::Const(Constant::ProtoList {
                 elem_type,
-                elements: elems,
+                elements: elems.into(),
             }))
         }
         NullList => {
@@ -416,7 +417,8 @@ pub fn denote(
             let mut it = args.into_iter();
             let head = it.next().ok_or_else(|| builtin_arity_mismatch(id))?;
             let list = it.next().ok_or_else(|| builtin_arity_mismatch(id))?;
-            let (elem_type, mut elems) = unwrap_proto_list(list, id)?;
+            let (elem_type, elems) = unwrap_proto_list(list, id)?;
+            let mut elems = elems.into_vec();
             // The head must be a plain Const value.
             let head_const = match head {
                 Value::Const(c) => c,
@@ -442,7 +444,7 @@ pub fn denote(
             elems.insert(0, head_const);
             Ok(Value::Const(Constant::ProtoList {
                 elem_type,
-                elements: elems,
+                elements: elems.into(),
             }))
         }
         MkNilData => {
@@ -451,7 +453,7 @@ pub fn denote(
             match v {
                 Value::Const(Constant::Unit) => Ok(Value::Const(Constant::ProtoList {
                     elem_type: crate::term::TypeTag::Data,
-                    elements: Vec::new(),
+                    elements: Vec::new().into(),
                 })),
                 _ => Err(UplcError::BuiltinTypeError {
                     builtin: id.name(),
@@ -465,10 +467,10 @@ pub fn denote(
             match v {
                 Value::Const(Constant::Unit) => Ok(Value::Const(Constant::ProtoList {
                     elem_type: crate::term::TypeTag::Pair(
-                        Box::new(crate::term::TypeTag::Data),
-                        Box::new(crate::term::TypeTag::Data),
+                        std::rc::Rc::new(crate::term::TypeTag::Data),
+                        std::rc::Rc::new(crate::term::TypeTag::Data),
                     ),
-                    elements: Vec::new(),
+                    elements: Vec::new().into(),
                 })),
                 _ => Err(UplcError::BuiltinTypeError {
                     builtin: id.name(),
@@ -481,12 +483,12 @@ pub fn denote(
         FstPair => {
             let v = take_one(args, id)?;
             let (a, _b) = unwrap_proto_pair(v, id)?;
-            Ok(Value::Const(*a))
+            Ok(Value::Const(a.into_inner()))
         }
         SndPair => {
             let v = take_one(args, id)?;
             let (_a, b) = unwrap_proto_pair(v, id)?;
-            Ok(Value::Const(*b))
+            Ok(Value::Const(b.into_inner()))
         }
 
         // ── Data builtins (V1) ────────────────────────────────────────
@@ -559,7 +561,7 @@ pub fn denote(
             let pairs: Result<Vec<(crate::data::Data, crate::data::Data)>, _> = elems
                 .into_iter()
                 .map(|c| match c {
-                    Constant::ProtoPair { a, b, .. } => match (*a, *b) {
+                    Constant::ProtoPair { a, b, .. } => match (a.into_inner(), b.into_inner()) {
                         (Constant::Data(k), Constant::Data(vv)) => {
                             Ok((data_from_rc(k), data_from_rc(vv)))
                         }
@@ -621,11 +623,13 @@ pub fn denote(
                         .collect();
                     Ok(Value::Const(Constant::ProtoPair {
                         a_type: crate::term::TypeTag::Integer,
-                        b_type: crate::term::TypeTag::List(Box::new(crate::term::TypeTag::Data)),
-                        a: Box::new(Constant::Integer(tag)),
-                        b: Box::new(Constant::ProtoList {
+                        b_type: crate::term::TypeTag::List(std::rc::Rc::new(
+                            crate::term::TypeTag::Data,
+                        )),
+                        a: crate::term::ConstBox::new(Constant::Integer(tag)),
+                        b: crate::term::ConstBox::new(Constant::ProtoList {
                             elem_type: crate::term::TypeTag::Data,
-                            elements,
+                            elements: elements.into(),
                         }),
                     }))
                 }
@@ -641,16 +645,16 @@ pub fn denote(
                         .map(|(k, v)| Constant::ProtoPair {
                             a_type: crate::term::TypeTag::Data,
                             b_type: crate::term::TypeTag::Data,
-                            a: Box::new(Constant::Data(std::rc::Rc::new(k))),
-                            b: Box::new(Constant::Data(std::rc::Rc::new(v))),
+                            a: crate::term::ConstBox::new(Constant::Data(std::rc::Rc::new(k))),
+                            b: crate::term::ConstBox::new(Constant::Data(std::rc::Rc::new(v))),
                         })
                         .collect();
                     Ok(Value::Const(Constant::ProtoList {
                         elem_type: crate::term::TypeTag::Pair(
-                            Box::new(crate::term::TypeTag::Data),
-                            Box::new(crate::term::TypeTag::Data),
+                            std::rc::Rc::new(crate::term::TypeTag::Data),
+                            std::rc::Rc::new(crate::term::TypeTag::Data),
                         ),
-                        elements,
+                        elements: elements.into(),
                     }))
                 }
                 Err(_) => Err(builtin_failure(id, "unMapData on non-Map Data")),
@@ -697,8 +701,8 @@ pub fn denote(
             Ok(Value::Const(Constant::ProtoPair {
                 a_type: crate::term::TypeTag::Data,
                 b_type: crate::term::TypeTag::Data,
-                a: Box::new(Constant::Data(std::rc::Rc::new(a))),
-                b: Box::new(Constant::Data(std::rc::Rc::new(b))),
+                a: crate::term::ConstBox::new(Constant::Data(std::rc::Rc::new(a))),
+                b: crate::term::ConstBox::new(Constant::Data(std::rc::Rc::new(b))),
             }))
         }
         SerialiseData => {
@@ -1258,7 +1262,8 @@ pub fn denote(
             let mut it = args.into_iter();
             let count = unwrap_integer(it.next().ok_or_else(|| builtin_arity_mismatch(id))?, id)?;
             let list = it.next().ok_or_else(|| builtin_arity_mismatch(id))?;
-            let (elem_type, mut elems) = unwrap_proto_list(list, id)?;
+            let (elem_type, elems) = unwrap_proto_list(list, id)?;
+            let mut elems = elems.into_vec();
             let n = bigint_to_usize_clamped(&count);
             if n >= elems.len() {
                 elems.clear();
@@ -1267,7 +1272,7 @@ pub fn denote(
             }
             Ok(Value::Const(Constant::ProtoList {
                 elem_type,
-                elements: elems,
+                elements: elems.into(),
             }))
         }
 
@@ -1284,9 +1289,9 @@ pub fn denote(
                 Ok(n) if n < elems.len() => n,
                 _ => return Err(builtin_failure(id, "indexArray: index out of range")),
             };
-            Ok(Value::Const(elems.into_iter().nth(idx).ok_or_else(
-                || builtin_failure(id, "indexArray: index out of range (internal)"),
-            )?))
+            Ok(Value::Const(elems.get(idx).cloned().ok_or_else(|| {
+                builtin_failure(id, "indexArray: index out of range (internal)")
+            })?))
         }
         LengthOfArray => {
             // (arr: Array T) -> Integer
@@ -1668,7 +1673,7 @@ fn take_one(args: Vec<Value>, id: BuiltinId) -> Result<Value, UplcError> {
 fn unwrap_proto_list(
     v: Value,
     id: BuiltinId,
-) -> Result<(crate::term::TypeTag, Vec<Constant>), UplcError> {
+) -> Result<(crate::term::TypeTag, crate::term::ConstList), UplcError> {
     match v {
         Value::Const(Constant::ProtoList {
             elem_type,
@@ -1684,7 +1689,10 @@ fn unwrap_proto_list(
     }
 }
 
-fn unwrap_proto_pair(v: Value, id: BuiltinId) -> Result<(Box<Constant>, Box<Constant>), UplcError> {
+fn unwrap_proto_pair(
+    v: Value,
+    id: BuiltinId,
+) -> Result<(crate::term::ConstBox, crate::term::ConstBox), UplcError> {
     match v {
         Value::Const(Constant::ProtoPair { a, b, .. }) => Ok((a, b)),
         other => Err(UplcError::BuiltinTypeError {
@@ -1782,7 +1790,7 @@ where
 fn unwrap_array(
     v: Value,
     id: BuiltinId,
-) -> Result<(crate::term::TypeTag, Vec<Constant>), UplcError> {
+) -> Result<(crate::term::TypeTag, crate::term::ConstList), UplcError> {
     match v {
         Value::Const(Constant::Array {
             elem_type,
@@ -2537,8 +2545,8 @@ mod tests {
         let p = Value::Const(Constant::ProtoPair {
             a_type: TypeTag::Integer,
             b_type: TypeTag::ByteString,
-            a: Box::new(Constant::Integer(BigInt::from(7))),
-            b: Box::new(Constant::ByteString(vec![0xab])),
+            a: crate::term::ConstBox::new(Constant::Integer(BigInt::from(7))),
+            b: crate::term::ConstBox::new(Constant::ByteString(vec![0xab])),
         });
         assert_eq!(run(BuiltinId::FstPair, vec![p.clone()]).unwrap(), int(7));
         assert_eq!(run(BuiltinId::SndPair, vec![p]).unwrap(), bs(&[0xab]));
@@ -2666,7 +2674,7 @@ mod tests {
         // result is Pair(Integer, List Data)
         if let Value::Const(Constant::ProtoPair { a, b, .. }) = v {
             assert_eq!(*a, Constant::Integer(BigInt::from(3)));
-            if let Constant::ProtoList { elements, .. } = *b {
+            if let Constant::ProtoList { elements, .. } = b.into_inner() {
                 assert_eq!(elements.len(), 1);
                 assert_eq!(
                     elements[0],
