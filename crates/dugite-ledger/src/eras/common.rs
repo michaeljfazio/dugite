@@ -313,9 +313,7 @@ pub(crate) fn apply_utxo_changes(
                 certs.stake_distribution.sub_stake(&cred_hash, coin);
             }
             StakeRouting::Pointer(ptr) => {
-                if let Some(entry) = epochs.ptr_stake.get_mut(&ptr) {
-                    *entry = entry.saturating_sub(coin);
-                }
+                epochs.sub_ptr_stake(&ptr, coin);
             }
             StakeRouting::None => {}
         }
@@ -370,7 +368,7 @@ pub(crate) fn apply_utxo_changes(
                 certs.stake_distribution.add_stake(cred_hash, coin);
             }
             StakeRouting::Pointer(ptr) => {
-                *epochs.ptr_stake.entry(ptr).or_insert(0) += coin;
+                epochs.add_ptr_stake(ptr, coin);
             }
             StakeRouting::None => {}
         }
@@ -439,9 +437,7 @@ pub(crate) fn apply_collateral_consumption(
                     certs.stake_distribution.sub_stake(&cred, coin);
                 }
                 StakeRouting::Pointer(ptr) => {
-                    if let Some(entry) = epochs.ptr_stake.get_mut(&ptr) {
-                        *entry = entry.saturating_sub(coin);
-                    }
+                    epochs.sub_ptr_stake(&ptr, coin);
                 }
                 StakeRouting::None => {}
             }
@@ -458,7 +454,7 @@ pub(crate) fn apply_collateral_consumption(
                 certs.stake_distribution.add_stake(cred, coin);
             }
             StakeRouting::Pointer(ptr) => {
-                *epochs.ptr_stake.entry(ptr).or_insert(0) += coin;
+                epochs.add_ptr_stake(ptr, coin);
             }
             StakeRouting::None => {}
         }

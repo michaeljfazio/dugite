@@ -838,7 +838,11 @@ impl LedgerState {
                     }
                 }
                 StakeRouting::Pointer(ptr) => {
-                    *new_ptr_stake.entry(ptr).or_insert(0) += coin;
+                    // Pointer stake is never zero either (`sisPtrStake`, same
+                    // `keepOrDeleteCompact` as the credential map).
+                    if coin > 0 {
+                        *new_ptr_stake.entry(ptr).or_insert(0) += coin;
+                    }
                 }
                 StakeRouting::None => {}
             }
