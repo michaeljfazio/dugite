@@ -2434,7 +2434,17 @@ pub(crate) fn encode_snap_shot(
     // entries in different order, which made the `SnapShots` bytes differ.
     let mut stake_entries: Vec<&(u8, Vec<u8>, u64, Vec<u8>)> = snap.stake_entries.iter().collect();
     stake_entries.sort_by(|a, b| (a.0 != 1, &a.1).cmp(&(b.0 != 1, &b.1)));
-    enc.map(stake_entries.len() as u64).ok();
+    // `ActiveStake` is a `VMap` newtype deriving `EncCBOR` (`State/Stake.hs` L146-149,
+    // cardano-ledger 95b369053fd3), and `EncCBOR (VMap ..) = encodeVMap encCBOR encCBOR`
+    // (`EncCBOR.hs` L330-334): `variableMapLenEncoding`, definite up to 23 entries and
+    // indefinite (`bf .. ff`) above (`Encoder.hs` L433-443). The pool map below is a
+    // `VMap` too (`ssStakePoolsSnapShot`, `SnapShots.hs` L323, encoded at L337-339).
+    let stake_indefinite = stake_entries.len() > ENCODE_MAP_DEFINITE_MAX;
+    if stake_indefinite {
+        enc.begin_map().ok();
+    } else {
+        enc.map(stake_entries.len() as u64).ok();
+    }
     for (cred_type, cred_hash, lovelace, pool_id) in stake_entries {
         // Credential is a RECORD, not a 29-byte blob: array(2)[tag, hash28].
         enc.array(2).ok();
@@ -2445,11 +2455,19 @@ pub(crate) fn encode_snap_shot(
         enc.u64(*lovelace).ok();
         enc.bytes(pool_id).ok();
     }
+    if stake_indefinite {
+        enc.end().ok();
+    }
 
     // [1] stakePoolsSnapShot: Map<pool_id, array(11)> — in `KeyHash` order (bytes).
     let mut pool_entries: Vec<_> = snap.pool_entries.iter().collect();
     pool_entries.sort_by(|a, b| a.pool_id.cmp(&b.pool_id));
-    enc.map(pool_entries.len() as u64).ok();
+    let pools_indefinite = pool_entries.len() > ENCODE_MAP_DEFINITE_MAX;
+    if pools_indefinite {
+        enc.begin_map().ok();
+    } else {
+        enc.map(pool_entries.len() as u64).ok();
+    }
     for pe in pool_entries {
         enc.bytes(&pe.pool_id).ok();
         enc.array(11).ok();
@@ -2471,6 +2489,9 @@ pub(crate) fn encode_snap_shot(
         enc.array(2).ok();
         enc.u8(u8::from(pe.account_is_script)).ok();
         enc.bytes(&pe.account_hash28).ok();
+    }
+    if pools_indefinite {
+        enc.end().ok();
     }
 }
 
@@ -4846,6 +4867,94 @@ mod tests {
             keys.push((ty, h));
         }
         assert_eq!(keys, vec![(1, 0xFF), (0, 0x00), (0, 0x01)]);
+    }
+
+    fn synthetic_pool(id: u8) -> crate::node::n2c_query::types::PoolSnapshotEntry {
+        crate::node::n2c_query::types::PoolSnapshotEntry {
+            pool_id: vec![id; 28],
+            stake: 1,
+            ratio_num: 1,
+            ratio_den: 1,
+            self_delegated_owners: vec![],
+            self_delegated_owners_stake: 0,
+            vrf_keyhash: vec![0x11; 32],
+            pledge: 0,
+            cost: 0,
+            margin_num: 0,
+            margin_den: 1,
+            num_delegators: 1,
+            account_is_script: false,
+            account_hash28: vec![0x22; 28],
+        }
+    }
+
+    /// Haskell writes a `VMap` through `variableMapLenEncoding`: a definite header up to
+    /// 23 entries and an indefinite map (`bf .. ff`) above (`Encoder.hs` L433-443;
+    /// `ActiveStake` and the pool map are both `VMap`s, `State/Stake.hs` L146-149,
+    /// `SnapShots.hs` L323, `EncCBOR.hs` L330-334, cardano-ledger 95b369053fd3). 23 entries
+    /// stay definite; 24 are indefinite, for the stake map and the pool map alike.
+    #[test]
+    fn snapshot_maps_switch_to_the_indefinite_form_above_23_entries() {
+        for (n, indefinite) in [(23usize, false), (24, true)] {
+            let snap = SnapshotStakeData {
+                stake_entries: (0..n as u8)
+                    .map(|i| (0u8, vec![i; 28], 1, vec![0xAA; 28]))
+                    .collect(),
+                pool_entries: (0..n as u8).map(synthetic_pool).collect(),
+            };
+            let mut buf = Vec::new();
+            encode_snap_shot(&mut minicbor::Encoder::new(&mut buf), &snap);
+            let mut d = Decoder::new(&buf);
+            assert_eq!(d.array().unwrap(), Some(2));
+            // Stake map.
+            let start = d.position();
+            d.skip().unwrap();
+            let end = d.position();
+            let header = buf[start];
+            assert_eq!(
+                header == 0xbf,
+                indefinite,
+                "{n} stake entries: header {header:#x}"
+            );
+            assert_eq!(buf[end - 1] == 0xff, indefinite, "{n} stake entries: break");
+            // Pool map.
+            let start = d.position();
+            d.skip().unwrap();
+            let end = d.position();
+            assert_eq!(
+                buf[start] == 0xbf,
+                indefinite,
+                "{n} pools: header {:#x}",
+                buf[start]
+            );
+            assert_eq!(buf[end - 1] == 0xff, indefinite, "{n} pools: break");
+            assert_eq!(end, buf.len());
+        }
+    }
+
+    /// The pool map is written in `KeyHash` order whatever order the pools come in.
+    #[test]
+    fn snapshot_pools_are_written_in_pool_id_order() {
+        let snap = SnapshotStakeData {
+            stake_entries: vec![],
+            pool_entries: vec![
+                synthetic_pool(0x30),
+                synthetic_pool(0x10),
+                synthetic_pool(0x20),
+            ],
+        };
+        let mut buf = Vec::new();
+        encode_snap_shot(&mut minicbor::Encoder::new(&mut buf), &snap);
+        let mut d = Decoder::new(&buf);
+        d.array().unwrap();
+        assert_eq!(d.map().unwrap(), Some(0));
+        assert_eq!(d.map().unwrap(), Some(3));
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            ids.push(d.bytes().unwrap()[0]);
+            d.skip().unwrap();
+        }
+        assert_eq!(ids, vec![0x10, 0x20, 0x30]);
     }
 
     /// F1/F2: the `SnapShots` bytes dugite writes are the bytes a real cardano-node

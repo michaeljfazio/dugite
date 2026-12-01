@@ -185,10 +185,30 @@ fn decode_snapshot_slot(
                     "MarkSnapShot: msLeiosCommitteeSize {size} does not fit a Word16"
                 )));
             }
+            // Dugite carries no Leios committee. Importing a state that has one
+            // would silently drop it, so it is refused until Dijkstra is supported.
+            if size != 0 {
+                return Err(SerializationError::CborDecode(format!(
+                    "MarkSnapShot: msLeiosCommitteeSize is {size}; a state with a Leios \
+                     committee (Dijkstra) is not supported"
+                )));
+            }
         }
         Slot::Set => {
-            // ssLeiosCommittee: not carried (empty before Dijkstra).
-            off += skip_cbor_value(&data[off..])?;
+            // ssLeiosCommittee: empty before Dijkstra (`array(0)`, as a real
+            // cardano-node 11.2.2 writes it). A non-empty one is refused, not dropped.
+            let (len, n) = decode_array_len(&data[off..]).map_err(|e| {
+                SerializationError::CborDecode(format!(
+                    "SetSnapShot: ssLeiosCommittee is not the empty array: {e}"
+                ))
+            })?;
+            if len != 0 {
+                return Err(SerializationError::CborDecode(format!(
+                    "SetSnapShot: ssLeiosCommittee has {len} element(s); a state with a Leios \
+                     committee (Dijkstra) is not supported"
+                )));
+            }
+            off += n;
         }
         Slot::Go => {}
     }
