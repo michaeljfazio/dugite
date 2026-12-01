@@ -181,7 +181,16 @@ pub fn enrich_validation_errors(
         if let VE::OutputBootAddrAttrsTooBig { oversized_outputs } = e {
             let outs: Option<Vec<String>> = oversized_outputs
                 .iter()
-                .map(|&idx| tx.body.outputs.get(idx).map(raw_output_hex))
+                .map(|&idx| {
+                    // The sentinel names `collateral_return`, which Haskell folds
+                    // into the same failure via `allSizedOutputsTxBodyF`.
+                    let out = if idx == dugite_ledger::validation::COLLATERAL_RETURN_OUTPUT_INDEX {
+                        tx.body.collateral_return.as_ref()
+                    } else {
+                        tx.body.outputs.get(idx)
+                    };
+                    out.map(raw_output_hex)
+                })
                 .collect();
             if let Some(outputs_raw_cbor) = outs {
                 mapped.push(TxValidationError::OutputBootAddrAttrsTooBigUTXO { outputs_raw_cbor });
@@ -1829,6 +1838,53 @@ mod tests {
         let mapped = enrich_validation_errors(errors, &tx, &EmptyUtxo, 10);
         assert_eq!(mapped.len(), 1);
         assert!(matches!(&mapped[0], TxValidationError::ScriptFailed { .. }));
+    }
+
+    /// The collateral return is reported under the sentinel index and must
+    /// resolve to `tx.body.collateral_return`, as `OutputTooSmall` does.
+    #[test]
+    fn enrich_output_boot_addr_attrs_too_big_resolves_the_collateral_return() {
+        use dugite_primitives::address::{Address, EnterpriseAddress};
+        use dugite_primitives::credentials::Credential;
+        use dugite_primitives::hash::Hash28;
+        use dugite_primitives::network::NetworkId;
+        use dugite_primitives::transaction::{OutputDatum, TransactionOutput};
+        use dugite_primitives::value::Value;
+
+        let collateral_return = TransactionOutput {
+            address: Address::Enterprise(EnterpriseAddress {
+                network: NetworkId::Mainnet,
+                payment: Credential::VerificationKey(Hash28::from_bytes([0x11; 28])),
+            }),
+            value: Value {
+                coin: Lovelace(1_000_000),
+                multi_asset: Default::default(),
+            },
+            datum: OutputDatum::None,
+            script_ref: None,
+            is_legacy: false,
+            raw_cbor: None,
+        };
+        let body = dugite_primitives::transaction::TransactionBody {
+            collateral_return: Some(collateral_return),
+            ..Default::default()
+        };
+        let tx = minimal_tx(body);
+
+        let errors = vec![VE::OutputBootAddrAttrsTooBig {
+            oversized_outputs: vec![dugite_ledger::validation::COLLATERAL_RETURN_OUTPUT_INDEX],
+        }];
+        let mapped = enrich_validation_errors(errors, &tx, &EmptyUtxo, 10);
+        assert_eq!(mapped.len(), 1);
+        match &mapped[0] {
+            TxValidationError::OutputBootAddrAttrsTooBigUTXO { outputs_raw_cbor } => {
+                assert_eq!(
+                    outputs_raw_cbor,
+                    &vec!["82581d61111111111111111111111111111111111111111111111111111111111a000f4240".to_string()]
+                );
+            }
+            other => panic!("expected OutputBootAddrAttrsTooBigUTXO, got {other:?}"),
+        }
     }
 
     /// `BabbageOutputTooSmallUTxO` must aggregate every offending

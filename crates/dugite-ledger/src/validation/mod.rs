@@ -2355,7 +2355,7 @@ pub enum ValidationError {
         hash_size: usize,
     },
     /// One or more transaction outputs use a Byron/bootstrap address whose
-    /// serialized attributes exceed the 64-byte cap.
+    /// `bootstrapAddressAttrsSize` exceeds the cap of 64.
     ///
     /// Reference: Haskell `OutputBootAddrAttrsTooBig` /
     /// `validateOutputBootAddrAttrsTooBig` in
@@ -2371,7 +2371,8 @@ pub enum ValidationError {
     #[error("OutputBootAddrAttrsTooBig: {oversized_outputs:?}")]
     OutputBootAddrAttrsTooBig {
         /// Zero-based output indices for every Byron/bootstrap output
-        /// whose serialized attributes exceed 64 bytes.
+        /// whose attributes exceed the cap; the Babbage+ collateral return
+        /// is reported as [`COLLATERAL_RETURN_OUTPUT_INDEX`].
         oversized_outputs: Vec<usize>,
     },
     // ---------------------------------------------------------------------

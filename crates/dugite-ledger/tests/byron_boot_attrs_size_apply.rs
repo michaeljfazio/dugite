@@ -279,3 +279,169 @@ fn hd_and_unknown_sum_and_magic_is_free() {
         byron_with_attrs(&[hd(40), (2, vec![0x02]), (3, vec![0xBB; 25])])
     });
 }
+
+// ── The COLLATERAL RETURN is an output for this rule from Babbage ───────────
+//
+// `Babbage/Rules/Utxo.hs` L399-407:
+//   `runTestOnSignal $ Shelley.validateOutputBootAddrAttrsTooBig allOutputs`
+// where `allOutputs` is `allSizedOutputsBabbageTxBodyF` (`Babbage/TxBody.hs`
+// L238-247): the outputs, then the collateral return. Conway inherits it via
+// `Babbage.babbageUtxoValidation`. UTXO is Phase-1, so `isValid` is not read.
+
+const COLLATERAL_VALUE: u64 = 10_000_000;
+const COLLATERAL_RETURN_VALUE: u64 = 9_000_000;
+
+fn collateral_input() -> TransactionInput {
+    TransactionInput {
+        transaction_id: Hash32::from_bytes([0xA2; 32]),
+        index: 0,
+    }
+}
+
+/// A one-tx case in which ONLY the collateral return pays `address`: a ledger
+/// at `pv` holding the spent input and a collateral input, both owned by `sk()`,
+/// and the signed tx (tagged `is_valid`).
+fn collateral_return_case(
+    era: Era,
+    pv: u64,
+    address: Address,
+    is_valid: bool,
+) -> (LedgerState, Transaction) {
+    let key = sk();
+    let owner = enterprise(key.verification_key().hash());
+    let mut ledger = ledger_with(pv, owner.clone());
+    ledger
+        .utxo
+        .utxo_set
+        .insert(collateral_input(), output(owner.clone(), COLLATERAL_VALUE));
+    let hash = Hash32::from_bytes([0xB2; 32]);
+    let signed = VKeyWitness {
+        vkey: key.verification_key().to_bytes().to_vec(),
+        signature: key.sign(hash.as_bytes()),
+    };
+    let mut t = tx(era, vec![output(owner, INPUT_VALUE - FEE)], vec![signed]);
+    t.body.collateral = vec![collateral_input()];
+    t.body.collateral_return = Some(output(address, COLLATERAL_RETURN_VALUE));
+    t.is_valid = is_valid;
+    (ledger, t)
+}
+
+fn pay_collateral_return(era: Era, pv: u64, address: Address) -> Result<(), String> {
+    let (ledger, t) = collateral_return_case(era, pv, address, true);
+    apply(ledger, t, era, pv)
+}
+
+/// Babbage (PV 7) and Conway (PV 9, 10): the eras with a collateral return.
+const RETURN_ERAS: [(Era, u64); 3] = [(Era::Babbage, 7), (Era::Conway, 9), (Era::Conway, 10)];
+
+fn assert_return_accepted(label: &str, address: impl Fn() -> Address) {
+    for (era, pv) in RETURN_ERAS {
+        let r = pay_collateral_return(era, pv, address());
+        assert!(
+            r.is_ok(),
+            "{era:?}/pv{pv}/{label}: collateral return must apply, got {r:?}"
+        );
+    }
+}
+
+fn assert_return_refused(label: &str, address: impl Fn() -> Address) {
+    for (era, pv) in RETURN_ERAS {
+        let err = pay_collateral_return(era, pv, address())
+            .expect_err(&format!("{era:?}/pv{pv}/{label}: must be refused"));
+        assert!(
+            err.contains("OutputBootAddrAttrsTooBig"),
+            "{era:?}/pv{pv}/{label}: expected OutputBootAddrAttrsTooBig, got: {err}"
+        );
+    }
+}
+
+#[test]
+fn collateral_return_hd_payload_boundary_64_accepted_65_refused() {
+    assert_return_accepted("hd64", || byron_with_attrs(&[hd(64)]));
+    assert_return_refused("hd65", || byron_with_attrs(&[hd(65)]));
+}
+
+/// 40 HD + 24 unknown = 64 with the network magic present: the magic counts
+/// for nothing, so 64 passes and one more byte refuses.
+#[test]
+fn collateral_return_boundary_with_network_magic_present() {
+    assert_return_accepted("40+24+magic", || {
+        byron_with_attrs(&[hd(40), (2, vec![0x02]), (3, vec![0xBB; 24])])
+    });
+    assert_return_refused("40+25+magic", || {
+        byron_with_attrs(&[hd(40), (2, vec![0x02]), (3, vec![0xBB; 25])])
+    });
+}
+
+/// Below PV 7 there is no collateral return: the gate stays off. (An Alonzo
+/// wire tx cannot carry key 16; this pins that the validator does not consult
+/// it below Babbage.)
+#[test]
+fn collateral_return_is_not_checked_below_babbage() {
+    let r = pay_collateral_return(Era::Alonzo, 5, byron_with_attrs(&[hd(65)]));
+    assert!(
+        !r.as_ref()
+            .err()
+            .is_some_and(|e| e.contains("OutputBootAddrAttrsTooBig")),
+        "Alonzo must not consult a collateral return; got {r:?}"
+    );
+}
+
+fn validator_errors(
+    ledger: &LedgerState,
+    t: &Transaction,
+) -> Vec<dugite_ledger::validation::ValidationError> {
+    dugite_ledger::validation::validate_transaction(
+        t,
+        &ledger.utxo.utxo_set,
+        &ledger.epochs.protocol_params,
+        1_000,
+        1_000,
+        None,
+    )
+    .err()
+    .unwrap_or_default()
+}
+
+fn names_the_collateral_return(e: &dugite_ledger::validation::ValidationError) -> bool {
+    matches!(e,
+        dugite_ledger::validation::ValidationError::OutputBootAddrAttrsTooBig { oversized_outputs }
+            if oversized_outputs
+                == &vec![dugite_ledger::validation::COLLATERAL_RETURN_OUTPUT_INDEX])
+}
+
+/// The validator behind block apply (for `is_valid = true`) and mempool
+/// admission (either tag) reports the collateral return under the sentinel
+/// index for BOTH tags. Block apply only calls it for `is_valid = true`, a
+/// separate pre-existing gap that this test does not assert.
+#[test]
+fn collateral_return_oversized_attrs_refused_by_the_validator_for_both_tags() {
+    for is_valid in [true, false] {
+        let over = [
+            ("hd65", byron_with_attrs(&[hd(65)])),
+            (
+                "40+25+magic",
+                byron_with_attrs(&[hd(40), (2, vec![0x02]), (3, vec![0xBB; 25])]),
+            ),
+        ];
+        for (label, address) in over {
+            let (ledger, t) = collateral_return_case(Era::Conway, 10, address, is_valid);
+            let errors = validator_errors(&ledger, &t);
+            assert!(
+                errors.iter().any(names_the_collateral_return),
+                "is_valid={is_valid}/{label}: expected OutputBootAddrAttrsTooBig on the \
+                 collateral return, got {errors:?}"
+            );
+        }
+        let at_cap = byron_with_attrs(&[hd(40), (2, vec![0x02]), (3, vec![0xBB; 24])]);
+        let (ledger, t) = collateral_return_case(Era::Conway, 10, at_cap, is_valid);
+        let errors = validator_errors(&ledger, &t);
+        assert!(
+            !errors.iter().any(|e| matches!(
+                e,
+                dugite_ledger::validation::ValidationError::OutputBootAddrAttrsTooBig { .. }
+            )),
+            "is_valid={is_valid}: 64 with magic present must not fire; got {errors:?}"
+        );
+    }
+}
