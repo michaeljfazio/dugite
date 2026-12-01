@@ -233,6 +233,7 @@ fn genesis_ledger(network: &str, magic: u64) -> dugite_ledger::LedgerState {
         magic,
         10 * k,
         genesis.slot_duration_ms(),
+        &std::collections::BTreeMap::new(),
     )
 }
 
