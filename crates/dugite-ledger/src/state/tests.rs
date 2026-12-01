@@ -19470,3 +19470,109 @@ fn instant_stake_partial_spend_keeps_the_remainder() {
         Some(&Lovelace(3_000_000))
     );
 }
+
+/// Every Conway registration certificate is an accounts-map fact and must not
+/// plant an instant-stake placeholder. One block per certificate, driven
+/// through `apply_block` so the `eras/conway.rs` sites are the ones exercised
+/// (tag 7, `RegStakeDeleg`, `RegStakeVoteDeleg`, `VoteRegDeleg`).
+#[test]
+fn instant_stake_conway_registration_certificates_create_no_entry() {
+    let pool = Hash28::from_bytes([0x91; 28]);
+    let deposit = Lovelace(2_000_000);
+    let mut offenders: Vec<&str> = Vec::new();
+
+    for i in 0..4usize {
+        let params = ProtocolParameters::mainnet_defaults();
+        let mut state = LedgerState::new(params);
+        let cred = Credential::VerificationKey(Hash28::from_bytes([0x50 + i as u8; 28]));
+        let key = credential_to_hash(&cred);
+        let (name, cert) = match i {
+            0 => (
+                "ConwayStakeRegistration",
+                Certificate::ConwayStakeRegistration {
+                    credential: cred.clone(),
+                    deposit,
+                },
+            ),
+            1 => (
+                "RegStakeDeleg",
+                Certificate::RegStakeDeleg {
+                    credential: cred.clone(),
+                    pool_hash: pool,
+                    deposit,
+                },
+            ),
+            2 => (
+                "RegStakeVoteDeleg",
+                Certificate::RegStakeVoteDeleg {
+                    credential: cred.clone(),
+                    pool_hash: pool,
+                    drep: DRep::Abstain,
+                    deposit,
+                },
+            ),
+            _ => (
+                "VoteRegDeleg",
+                Certificate::VoteRegDeleg {
+                    credential: cred.clone(),
+                    drep: DRep::Abstain,
+                    deposit,
+                },
+            ),
+        };
+        let tx = instant_stake_test_tx(0xC0 + i as u8, vec![], vec![], 0, vec![cert]);
+        let block = make_test_block(50, 1, Hash32::ZERO, vec![tx]);
+        state
+            .apply_block(&block, BlockValidationMode::ApplyOnly)
+            .unwrap();
+        assert!(
+            state.certs.reward_accounts.contains_key(&key),
+            "control: {name} registered the credential"
+        );
+        if state.certs.stake_distribution.stake_map.contains_key(&key) {
+            offenders.push(name);
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "these certificates created an instant-stake entry: {offenders:?}"
+    );
+}
+
+/// `rebuild_stake_distribution` runs at node startup: it must hold no zero
+/// entry, neither for a zero-coin output nor as a placeholder for a delegated
+/// credential with no UTxO.
+#[test]
+fn instant_stake_rebuild_holds_no_zero_entry() {
+    let params = ProtocolParameters::mainnet_defaults();
+    let mut state = LedgerState::new(params);
+    let funded = Credential::VerificationKey(Hash28::from_bytes([0x61; 28]));
+    let zero_out = Credential::VerificationKey(Hash28::from_bytes([0x62; 28]));
+    let delegated_only = Credential::VerificationKey(Hash28::from_bytes([0x63; 28]));
+    let funded_key = credential_to_hash(&funded);
+
+    for (i, (cred, coin)) in [(&funded, 5_000_000u64), (&zero_out, 0)].iter().enumerate() {
+        let input = TransactionInput {
+            transaction_id: Hash32::from_bytes([0xD0 + i as u8; 32]),
+            index: 0,
+        };
+        state.utxo.utxo_set.insert(
+            input,
+            instant_stake_test_output(instant_stake_base_addr(cred), *coin),
+        );
+    }
+    state.certs.delegations.insert(
+        credential_to_hash(&delegated_only),
+        Hash28::from_bytes([0x91; 28]),
+    );
+
+    state.rebuild_stake_distribution();
+
+    let stake = &state.certs.stake_distribution.stake_map;
+    assert_eq!(stake.get(&funded_key), Some(&Lovelace(5_000_000)));
+    assert!(
+        stake.values().all(|v| v.0 > 0),
+        "rebuilt instant stake holds a zero entry: {stake:?}"
+    );
+    assert_eq!(stake.len(), 1);
+}
