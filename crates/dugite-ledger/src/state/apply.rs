@@ -5067,6 +5067,74 @@ mod tests {
         ));
     }
 
+    /// A dugite-uplc `Internal` error is a bug in the evaluator, not a verdict on
+    /// the script, however `run_cek` wraps it. It takes the CEK-panic path: at
+    /// apply it is trusted in BOTH polarities (never a tag mismatch, never
+    /// counted), and at admission it rejects both polarities. A genuine script
+    /// error (`MachineError`) is still a failure.
+    #[test]
+    fn test_uplc_internal_error_takes_the_panic_path_not_a_tag_verdict() {
+        use crate::plutus::{classify_phase_two_error, PlutusError};
+        use crate::validation::phase2_admission_error;
+        use dugite_uplc::phase_two::PhaseTwoError as PT;
+        use dugite_uplc::UplcError as UE;
+        use std::sync::atomic::Ordering;
+
+        let tx = make_simple_tx(0x13, vec![], vec![make_output(1_000_000)], 0);
+        let block = make_test_block(Era::Conway, 100, 1, 10, 0, vec![tx]);
+        let counted = || PHASE2_TAG_MISMATCHES_COUNTED.load(Ordering::Relaxed);
+        let before = counted();
+
+        let injected = [
+            PT::ScriptEvaluationFailed(UE::Internal("invariant".into())),
+            PT::ScriptEvaluationFailedWithLogs {
+                error: UE::Internal("invariant".into()),
+                logs: vec!["t".into()],
+            },
+        ];
+        for e in &injected {
+            for is_valid in [true, false] {
+                let class = classify_phase_two_error(e, e.to_string());
+                assert!(
+                    matches!(class, PlutusError::EvalPanic(_)),
+                    "{e:?}: {class:?}"
+                );
+                // Apply: trusted, never a tag mismatch, never fatal.
+                #[cfg(feature = "parallel-verification")]
+                {
+                    let oc = crate::plutus::Phase2Outcome {
+                        tx_idx: 0,
+                        is_valid,
+                        result: Err(class),
+                        utxo_complete: true,
+                    };
+                    assert!(
+                        apply_phase2_outcomes_with(&block, vec![oc], false).is_ok(),
+                        "{e:?} is_valid={is_valid}"
+                    );
+                }
+                // Admission: rejected, as a panic, in both polarities.
+                let class = classify_phase_two_error(e, e.to_string());
+                assert!(
+                    matches!(
+                        phase2_admission_error(is_valid, &Err(class)),
+                        Some(ValidationError::Phase2EvalPanic(_))
+                    ),
+                    "{e:?} is_valid={is_valid}"
+                );
+            }
+        }
+        assert_eq!(counted(), before, "an internal error is not a tag mismatch");
+        let _ = &block;
+
+        // A genuine script error is unchanged.
+        let machine = PT::ScriptEvaluationFailed(UE::MachineError("x".into()));
+        assert!(matches!(
+            classify_phase_two_error(&machine, machine.to_string()),
+            PlutusError::EvalFailed(_)
+        ));
+    }
+
     /// The switch is read strictly: only `1` and `true` (any case) turn it on.
     #[test]
     fn test_count_and_continue_switch_parses_strictly() {

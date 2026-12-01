@@ -769,12 +769,30 @@ fn run_single_phase2_eval(
             // collection/context errors (`CollectErrors`: decode, missing
             // script/datum, past-horizon time translation) become
             // CollectError and reject regardless of is_valid (#733/#734).
-            if e.is_script_evaluation_failure() {
-                Err(PlutusError::EvalFailed(error_msg))
-            } else {
-                Err(PlutusError::CollectError(error_msg))
-            }
+            Err(classify_phase_two_error(&e, error_msg))
         }
+    }
+}
+
+/// Map a phase-2 evaluator error to its ledger class.
+///
+/// A [`dugite_uplc::UplcError::Internal`] (a bug in dugite-uplc, documented as
+/// unreachable from adversarial input) is NOT a verdict on the script, even
+/// though `run_cek` wraps it as a script-evaluation failure: it is an
+/// `EvalPanic`, the same class as a caught CEK panic. At apply it is logged and
+/// the tag is trusted (counting it as a failure would halt on an `is_valid=true`
+/// tx and silently "agree" with an `is_valid=false` one); at admission it
+/// rejects both polarities.
+pub(crate) fn classify_phase_two_error(
+    e: &dugite_uplc::phase_two::PhaseTwoError,
+    error_msg: String,
+) -> PlutusError {
+    if e.is_internal_bug() {
+        PlutusError::EvalPanic(format!("dugite-uplc internal error: {error_msg}"))
+    } else if e.is_script_evaluation_failure() {
+        PlutusError::EvalFailed(error_msg)
+    } else {
+        PlutusError::CollectError(error_msg)
     }
 }
 
