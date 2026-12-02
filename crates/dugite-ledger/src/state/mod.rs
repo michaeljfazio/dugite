@@ -3447,6 +3447,19 @@ impl LedgerState {
         Some(n)
     }
 
+    /// Whether `seq` can reconstruct this ledger's CURRENT state, which is
+    /// what [`Self::restore_after_failed_apply`] needs after a failed apply.
+    ///
+    /// `find_rollback_n` is `None` on an incoherent window and treats the two
+    /// spellings of Origin as equal; `Some(0)` is "the seq tip IS the ledger
+    /// tip". A caller about to apply a block checks this FIRST: once the
+    /// apply has failed, the pre-block state can no longer be rebuilt from
+    /// the live ledger, so a seq that cannot do it has to be re-anchored
+    /// before the block goes in, not after.
+    pub fn failed_apply_is_undoable(&self, seq: &crate::ledger_seq::LedgerSeq) -> bool {
+        seq.find_rollback_n(&self.tip.point) == Some(0)
+    }
+
     /// Undo a block apply that returned `Err`, using the [`LedgerSeq`] whose
     /// tip is the state before that block.
     ///
@@ -3466,10 +3479,7 @@ impl LedgerState {
     /// returns `Left` and its partially-applied state is dropped
     /// (`Cardano.Ledger.Shelley.API.Validation`, cardano-ledger `f649f975`).
     pub fn restore_after_failed_apply(&mut self, seq: &crate::ledger_seq::LedgerSeq) -> bool {
-        // `find_rollback_n` is `None` on an incoherent window and treats the
-        // two spellings of Origin as equal; `Some(0)` is "the seq tip IS the
-        // ledger tip".
-        if seq.find_rollback_n(&self.tip.point) != Some(0) {
+        if !self.failed_apply_is_undoable(seq) {
             return false;
         }
         self.install_non_utxo_state(seq.tip_state());
