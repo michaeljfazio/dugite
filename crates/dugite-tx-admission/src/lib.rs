@@ -636,6 +636,16 @@ pub fn convert_validation_error(
         VE::ReferenceInputOverlapsInput(input) => {
             TxValidationError::ReferenceInputOverlapsInput { input }
         }
+        VE::Phase2ByronTxOutInContext(source) => TxValidationError::ByronTxOutInContext {
+            source: match source {
+                dugite_ledger::validation::TxOutSource::FromInput { tx_id, index } => {
+                    dugite_network::ContextTxOutSource::FromInput { tx_id, index }
+                }
+                dugite_ledger::validation::TxOutSource::FromOutput { index } => {
+                    dugite_network::ContextTxOutSource::FromOutput { index }
+                }
+            },
+        },
         VE::ReferenceInputsNotDisjointFromInputs(inputs) => {
             TxValidationError::ReferenceInputsNotDisjointFromInputs { inputs }
         }

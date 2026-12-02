@@ -726,6 +726,7 @@ pub fn check_v1_output_restrictions(
     tx: &dugite_primitives::transaction::Transaction,
     resolved: &[(PrimTxIn, PrimTxOut, Vec<u8>)],
 ) -> Result<(), PhaseTwoError> {
+    use crate::phase_two::TxOutSource;
     use dugite_primitives::era::Era;
     let conway_or_later = tx.era >= Era::Conway;
 
@@ -748,23 +749,27 @@ pub fn check_v1_output_restrictions(
             .map(|(_, out, _)| out)
     };
 
-    // Regular inputs' resolved outputs + created outputs: checked in
-    // every era V1 can run under (inline datum both Babbage and Conway;
-    // reference script Babbage-only, checked below).
-    let mut touched: Vec<&PrimTxOut> = tx.body.inputs.iter().filter_map(resolve).collect();
-    touched.extend(tx.body.outputs.iter());
-    // Conway also translates (then discards) reference inputs — still
-    // subject to the surviving inline-datum check, just not the dropped
-    // reference-script/blanket-reference-inputs checks. A reference input
-    // that fails to resolve is covered by the standard `UtxoDecode`
-    // contract elsewhere in the pipeline (`resolved` is guaranteed to
-    // contain every input the tx references), so a missing entry here is
-    // silently skipped rather than raising a new error class.
-    if conway_or_later {
-        touched.extend(tx.body.reference_inputs.iter().filter_map(resolve));
-    }
-
-    for out in touched {
+    // One output, in the order Haskell's `transTxOutV1` tests it: reference
+    // script (Babbage only), inline datum, then a Byron address.
+    //
+    //   Conway/TxInfo.hs:336-341
+    //     transTxOutV1 txOutSource txOut = do
+    //       when (isSJust (txOut ^. dataTxOutL)) $
+    //         Left $ inject $ Babbage.InlineDatumsNotSupported @era txOutSource
+    //       case Alonzo.transTxOut txOut of
+    //         Nothing -> Left $ inject $ Babbage.ByronTxOutInContext @era txOutSource
+    //         Just plutusTxOut -> Right plutusTxOut
+    //
+    // Alonzo's own instance silently DROPS Byron outputs (`mapMaybe`/`catMaybes`),
+    // so only Alonzo is exempt from the Byron refusal.
+    let check_output = |out: &PrimTxOut, source: TxOutSource| -> Result<(), PhaseTwoError> {
+        if !conway_or_later && out.script_ref.is_some() {
+            return Err(PhaseTwoError::Internal(
+                "V1 ScriptContext: an input or output carries a reference script, which \
+                 pre-Conway V1 TxInfo cannot represent (ReferenceScriptsNotSupported)"
+                    .to_string(),
+            ));
+        }
         if matches!(
             out.datum,
             dugite_primitives::transaction::OutputDatum::InlineDatum { .. }
@@ -775,13 +780,42 @@ pub fn check_v1_output_restrictions(
                     .to_string(),
             ));
         }
-        if !conway_or_later && out.script_ref.is_some() {
-            return Err(PhaseTwoError::Internal(
-                "V1 ScriptContext: an input or output carries a reference script, which \
-                 pre-Conway V1 TxInfo cannot represent (ReferenceScriptsNotSupported)"
-                    .to_string(),
-            ));
+        if tx.era != Era::Alonzo && matches!(out.address, PrimAddress::Byron(_)) {
+            return Err(PhaseTwoError::ByronTxOutInContext(source));
         }
+        Ok(())
+    };
+    let from_input = |input: &PrimTxIn| TxOutSource::FromInput {
+        tx_id: input.transaction_id.0,
+        index: input.index,
+    };
+
+    // Haskell's walk (Conway/TxInfo.hs:431-437): spending inputs (`Set` order),
+    // THEN reference inputs (`Set` order; translated with the same V1 function
+    // and discarded, `PV1.TxInfo` has no reference-input field), THEN outputs
+    // (index order). The first `Left` wins. A reference input that does not
+    // resolve is covered by the standard `UtxoDecode` contract elsewhere in the
+    // pipeline (`resolved` holds every input the tx references), so a missing
+    // entry here is skipped rather than raising a new error class.
+    for input in sort_inputs(&tx.body.inputs) {
+        if let Some(out) = resolve(&input) {
+            check_output(out, from_input(&input))?;
+        }
+    }
+    if conway_or_later {
+        for input in sort_inputs(&tx.body.reference_inputs) {
+            if let Some(out) = resolve(&input) {
+                check_output(out, from_input(&input))?;
+            }
+        }
+    }
+    for (index, out) in tx.body.outputs.iter().enumerate() {
+        check_output(
+            out,
+            TxOutSource::FromOutput {
+                index: index as u32,
+            },
+        )?;
     }
     Ok(())
 }

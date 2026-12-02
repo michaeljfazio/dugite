@@ -120,6 +120,28 @@ pub struct RedeemerResult {
     pub logs: Vec<String>,
 }
 
+/// Where a translated output came from: Haskell's `TxOutSource`
+/// (`Cardano.Ledger.Plutus.TxInfo`), the payload of the context error that names
+/// WHICH output could not be put in a script context.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TxOutSource {
+    /// `TxOutFromInput txIn`: a spending or reference input.
+    FromInput { tx_id: [u8; 32], index: u32 },
+    /// `TxOutFromOutput txIx`: the n-th output created by the transaction.
+    FromOutput { index: u32 },
+}
+
+impl std::fmt::Display for TxOutSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TxOutSource::FromInput { tx_id, index } => {
+                write!(f, "input {}#{index}", hex::encode(tx_id))
+            }
+            TxOutSource::FromOutput { index } => write!(f, "output #{index}"),
+        }
+    }
+}
+
 /// All failure modes the phase-2 evaluator can surface to the ledger.
 ///
 /// The taxonomy was inherited from the `aiken-lang/uplc` crate this one
@@ -178,6 +200,13 @@ pub enum PhaseTwoError {
     /// cardano-node would reject it at block-apply.
     #[error("time translation past horizon: slot={slot} horizon={horizon}")]
     TimeTranslationPastHorizon { slot: u64, horizon: u64 },
+    /// A Byron-address output cannot be put in a PlutusV1 script context.
+    /// Mirrors Haskell `BabbageContextError`'s `ByronTxOutInContext`
+    /// (`Babbage/TxInfo.hs`), raised by `transTxOutV1` for a spending input,
+    /// a reference input or a created output. A `CollectErrors
+    /// [BadTranslation ..]` failure: it rejects the tx whatever `is_valid` says.
+    #[error("ByronTxOutInContext: a Byron-address output ({0}) cannot be translated into a Plutus V1 script context")]
+    ByronTxOutInContext(TxOutSource),
 }
 
 impl PhaseTwoError {
@@ -210,7 +239,8 @@ impl PhaseTwoError {
             | PhaseTwoError::MissingScript(_)
             | PhaseTwoError::MissingDatum { .. }
             | PhaseTwoError::Internal(_)
-            | PhaseTwoError::TimeTranslationPastHorizon { .. } => false,
+            | PhaseTwoError::TimeTranslationPastHorizon { .. }
+            | PhaseTwoError::ByronTxOutInContext(_) => false,
         }
     }
 }
