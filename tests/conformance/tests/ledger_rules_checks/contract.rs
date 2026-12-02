@@ -228,6 +228,45 @@ fn issue_assignment_follows_the_class() {
 }
 
 #[test]
+fn dormant_epochs_without_a_proposal_difference_is_never_absorbed() {
+    // `vstate:dormant_epochs` is covered by #1132 only alongside a `gov:proposal/`
+    // difference. Without one it is unexplained, even when the same result carries a
+    // class that maps to another issue: that issue must not absorb it.
+    for (id, observed) in [
+        (
+            "NEWEPOCH/test_1",
+            "STATE_MISMATCH post=non_myopic:likelihood/*,vstate:dormant_epochs pre=none #a",
+        ),
+        (
+            "NEWEPOCH/test_1",
+            "STATE_MISMATCH post=gov:future_pparams/tag,vstate:dormant_epochs pre=none #a",
+        ),
+        (
+            "LEDGER/test_1",
+            "STATE_MISMATCH post=instant_stake:*,vstate:dormant_epochs pre=none #a",
+        ),
+        (
+            "NEWEPOCH/test_1",
+            "STATE_MISMATCH post=snapshots:mark/deleg/*,vstate:dormant_epochs pre=inputs:drep_pulsing_state #a",
+        ),
+    ] {
+        let r = issue_for(id, observed);
+        assert!(r.is_err(), "absorbed as {r:?}: {observed}");
+    }
+    // ...and the recorded shape (alongside a proposal difference and the dropped
+    // pulser) still maps to #1132 together with any other class it carries
+    assert_eq!(
+        issue_for(
+            "NEWEPOCH/test_1",
+            "STATE_MISMATCH post=gov:proposal/*,non_myopic:likelihood/*,vstate:dormant_epochs pre=inputs:drep_pulsing_state #a"
+        )
+        .unwrap()
+        .as_deref(),
+        Some("#1132,#1196")
+    );
+}
+
+#[test]
 fn committed_file_is_bound_to_the_pinned_corpus() {
     let e = Expected::load().expect("the expected-results file must be committed and well formed");
     assert_eq!(

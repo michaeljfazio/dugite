@@ -309,10 +309,18 @@ pub fn issue_for(id: &str, observed: &str) -> Result<Option<String>, String> {
     // `vstate:dormant_epochs` has no issue of its own (#1198 is fixed). Haskell's
     // `updateNumDormantEpochs` reads the proposals AFTER the pulser's enacted and expired
     // actions are removed, and the import drops that result (#1132): every remaining
-    // `dormant_epochs` difference co-occurs with a `gov:proposal/` difference (113 of 113 on
-    // `conformance-corpus-v20261128-084556`; in each, Haskell has removed the proposal that
-    // dugite still holds, so its count has the extra dormant epoch). It is covered by #1132 when
-    // it does, and unattributed (`no issue covers`) when it stands alone.
+    // `dormant_epochs` difference co-occurs with a `gov:proposal/` difference (81 of 81 vector
+    // rows in the contract regenerated on `conformance-corpus-v20261128-084556`; in each,
+    // Haskell has removed the proposal that dugite still holds, so its count has the extra
+    // dormant epoch). It is covered by #1132 only then. A `dormant_epochs` difference WITHOUT a
+    // `gov:proposal/` difference is unexplained, even when another class in the same result
+    // maps to an issue: it fails here instead of being absorbed by that issue.
+    if has("vstate:dormant_epochs") && !has("gov:proposal/") {
+        return Err(format!(
+            "{id}: `vstate:dormant_epochs` differs without a `gov:proposal/` difference, \
+             which no issue covers: `{observed}`"
+        ));
+    }
     if issues.is_empty() {
         return Err(format!("{id}: no issue covers `{observed}`"));
     }

@@ -20,7 +20,7 @@ upgrade costs you:
 | UTxO store schema bumped | Same as a `SNAPSHOT_VERSION` bump, and the LSM UTxO store is **wiped and rebuilt** by the replay. |
 | Import format changed | **Full `mithril-import` required.** Replay cannot repair it. |
 
-The current value is **40**, defined at
+The current value is **41**, defined at
 `crates/dugite-ledger/src/state/snapshot.rs`.
 
 The LSM UTxO store, `<database-path>/utxo-store/`, has its own value layout,
@@ -56,7 +56,7 @@ Find the version you are upgrading **from**:
 | **Before v2.1.0** | Pre-v2.1.0 Mithril imports discarded governance roots (`Proposals.pRoots`), which silently corrupts reward calculation (issue #898). A chunk replay will not repair it. | **Full `mithril-import` required** — see below |
 | **v2.1.0 – v2.2.x** | `SNAPSHOT_VERSION` reached 31 in v2.3.0 (from 29 in v2.1.0, 30 in v2.2.x). Snapshot is quarantined and the ledger replays from chunks. | Stop, upgrade, restart. Allow extra time on first start |
 | **v2.3.0 – v2.4.2** | `SNAPSHOT_VERSION` unchanged at 31. | **Drop-in.** Stop, upgrade, restart |
-| **v2.8.0 or earlier, to the first release after v2.8.0** | `SNAPSHOT_VERSION` 40 (v2.8.0 has 38) and UTxO store schema 2 (issue #1275: a native reference script keeps its original bytes). The snapshot is quarantined, `utxo-store/` is wiped, and the ledger replays every chunk from genesis. | Stop, upgrade, restart. Allow time for a **full replay** on first start; blocks are not discarded, no re-import is needed |
+| **v2.8.0 or earlier, to the first release after v2.8.0** | `SNAPSHOT_VERSION` 41 (v2.8.0 has 38) and UTxO store schema 2 (issue #1275: a native reference script keeps its original bytes; issue #1198: the dormant-epoch counter is recounted). The snapshot is quarantined, `utxo-store/` is wiped, and the ledger replays every chunk from genesis. | Stop, upgrade, restart. Allow time for a **full replay** on first start; blocks are not discarded, no re-import is needed |
 
 ### Release after v2.8.0
 
