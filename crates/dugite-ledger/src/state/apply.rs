@@ -4522,7 +4522,7 @@ mod tests {
         assert!(store.holds_entries());
         let mut state = conway_state();
         state.tip.point = tip_at(3, 0xb4);
-        state.attach_utxo_store(store);
+        state.attach_utxo_store(store).expect("attach");
         assert!(!state.utxo.utxo_set.store_is_paired());
 
         // The same at the UtxoSet layer, with a store never counted.
@@ -4537,8 +4537,70 @@ mod tests {
         let store = crate::utxo_store::UtxoStore::open(empty_dir.path()).unwrap();
         assert!(!store.holds_entries());
         let mut state = conway_state();
-        state.attach_utxo_store(store);
+        state.attach_utxo_store(store).expect("attach");
         assert!(state.utxo.utxo_set.store_is_paired(), "an empty store is");
+    }
+
+    /// An inline UTxO set is drained into an EMPTY store, and the store then
+    /// holds exactly that set (the positive control for the refusal below).
+    #[test]
+    fn test_inline_utxos_drain_into_an_empty_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::utxo_store::UtxoStore::open(dir.path()).unwrap();
+        let mut state = conway_state();
+        state.tip.point = tip_at(7, 0xc1);
+        state
+            .utxo
+            .utxo_set
+            .insert(txin(0xc2), make_output(2_000_000));
+        state
+            .utxo
+            .utxo_set
+            .insert(txin(0xc3), make_output(3_000_000));
+        state.attach_utxo_store(store).expect("empty store drains");
+        assert_eq!(state.utxo.utxo_set.len(), 2);
+        assert!(state.utxo.utxo_set.contains(&txin(0xc2)));
+        assert!(state.utxo.utxo_set.contains(&txin(0xc3)));
+        assert!(
+            state.utxo.utxo_set.store_is_paired(),
+            "an emptied-out store"
+        );
+    }
+
+    /// A store that already holds entries must NOT be drained over (#1285): the
+    /// stale entry would survive as a phantom UTxO. The store is left as it
+    /// was, and the refusal names the cause.
+    #[test]
+    fn test_inline_utxos_are_not_drained_over_a_populated_store() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut store = crate::utxo_store::UtxoStore::open(dir.path()).unwrap();
+            store.insert(txin(0xc4), make_output(9_000_000)); // the stale entry
+            store.flush().unwrap();
+        }
+        let store = crate::utxo_store::UtxoStore::open(dir.path()).unwrap();
+        let mut state = conway_state();
+        state.tip.point = tip_at(7, 0xc5);
+        state
+            .utxo
+            .utxo_set
+            .insert(txin(0xc6), make_output(1_000_000));
+        let err = state
+            .attach_utxo_store(store)
+            .expect_err("a populated store must be refused");
+        assert!(
+            err.to_string().contains("already holds entries"),
+            "unexpected refusal: {err}"
+        );
+        assert!(
+            !state.utxo.utxo_set.has_store(),
+            "a refused attach leaves no store attached"
+        );
+        let store = crate::utxo_store::UtxoStore::open(dir.path()).unwrap();
+        assert!(
+            !store.contains(&txin(0xc6)),
+            "nothing of the snapshot's set was written into the stale store"
+        );
     }
 
     /// The store snapshot labels name the tips a ledger snapshot can pair at.

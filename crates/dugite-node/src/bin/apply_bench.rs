@@ -437,7 +437,10 @@ fn main() {
                 // (clone) store during the run — we only care about the in-memory
                 // apply cost, not LSM durability. Mirrors the catch-up path.
                 store.set_wal_enabled(false);
-                ledger.attach_utxo_store(store);
+                if let Err(e) = ledger.attach_utxo_store(store) {
+                    eprintln!("[apply_bench] ERROR attaching the LSM UTxO store: {e}");
+                    std::process::exit(1);
+                }
                 eprintln!(
                     "[apply_bench] LSM store attached in {:.1}s — UTxO set: {} entries",
                     t_store.elapsed().as_secs_f64(),

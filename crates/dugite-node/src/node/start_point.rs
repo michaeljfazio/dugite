@@ -409,6 +409,162 @@ fn same_file(a: &Path, b: &Path, _b_meta: &std::fs::Metadata) -> bool {
     std::fs::read(a).ok() == std::fs::read(b).ok()
 }
 
+/// What a stale UTxO store is renamed to while it is deleted.
+pub(crate) const WIPE_TOMBSTONE: &str = "utxo-store.wiping";
+
+/// Delete a UTxO store so that no start can see half of one (#1285).
+///
+/// `remove_dir_all` removes the store's files one by one. A crash part-way
+/// leaves a store with its labelled snapshots gone and its schema marker and
+/// runs still there, which the next start reads as a store written before
+/// snapshots carried labels and then uses as it is. So the store is renamed
+/// to [`WIPE_TOMBSTONE`] first (one atomic step; the parent is synced so the
+/// rename is durable) and only then deleted; a tombstone left by a crash is
+/// deleted at the next start by [`remove_wipe_leftovers`].
+///
+/// A store that cannot be renamed because it is a mount point (`EBUSY`) or on
+/// another device (`EXDEV`) is emptied in place instead, its labelled
+/// snapshots last. Anything else that stops the store from being gone is an
+/// error: the caller must not go on with the stale one.
+pub(crate) fn wipe_utxo_store(store: &Path) -> std::io::Result<()> {
+    wipe_utxo_store_with(store, |from, to| std::fs::rename(from, to))
+}
+
+fn wipe_utxo_store_with(
+    store: &Path,
+    rename: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    let parent = store.parent().unwrap_or(Path::new("."));
+    let tombstone = parent.join(WIPE_TOMBSTONE);
+    remove_path_if_exists(&tombstone)?;
+    match rename(store, &tombstone) {
+        Ok(()) => {
+            sync_dir(parent)?;
+            if let Err(e) = remove_path_if_exists(&tombstone) {
+                // The store is gone under its own name; this only leaks disk
+                // until the next start deletes the tombstone.
+                warn!(path = %tombstone.display(), "Failed to delete the wiped UTxO store: {e}");
+            }
+            Ok(())
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::ResourceBusy | ErrorKind::CrossesDevices
+            ) =>
+        {
+            empty_dir(store)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Delete a tombstone a crashed wipe left in `database_path`.
+pub(crate) fn remove_wipe_leftovers(database_path: &Path) {
+    let tombstone = database_path.join(WIPE_TOMBSTONE);
+    if let Err(e) = remove_path_if_exists(&tombstone) {
+        warn!(path = %tombstone.display(), "Failed to delete a wiped UTxO store's leftovers: {e}");
+    }
+}
+
+fn remove_path_if_exists(path: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Empty `dir` and keep it. The `snapshots` directory goes last: a store
+/// left half-emptied should still look like one with labelled snapshots.
+fn empty_dir(dir: &Path) -> std::io::Result<()> {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<Result<_, _>>()?;
+    entries.sort_by_key(|e| e.file_name() == "snapshots");
+    for entry in entries {
+        remove_path_if_exists(&entry.path())?;
+    }
+    Ok(())
+}
+
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::fs::File::open(dir)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod wipe_tests {
+    use super::*;
+    use std::io::{Error, ErrorKind};
+
+    fn populated_store(dir: &Path) -> PathBuf {
+        let store = dir.join("utxo-store");
+        std::fs::create_dir_all(store.join("snapshots/utxo-1")).unwrap();
+        std::fs::create_dir_all(store.join("runs")).unwrap();
+        std::fs::write(store.join("schema"), b"v").unwrap();
+        std::fs::write(store.join("runs/0"), b"run").unwrap();
+        std::fs::write(store.join("snapshots/utxo-1/label"), b"l").unwrap();
+        store
+    }
+
+    #[test]
+    fn a_wipe_leaves_neither_the_store_nor_a_tombstone() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = populated_store(dir.path());
+        wipe_utxo_store(&store).unwrap();
+        assert!(!store.exists());
+        assert!(!dir.path().join(WIPE_TOMBSTONE).exists());
+    }
+
+    /// A crash after the rename leaves a half-deleted tombstone and no store
+    /// under its own name; the next start deletes it.
+    #[test]
+    fn a_half_deleted_tombstone_is_removed_at_the_next_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let tomb = dir.path().join(WIPE_TOMBSTONE);
+        std::fs::create_dir_all(tomb.join("runs")).unwrap();
+        std::fs::write(tomb.join("schema"), b"v").unwrap();
+        remove_wipe_leftovers(dir.path());
+        assert!(!tomb.exists());
+        // And a wipe over a leftover tombstone is not blocked by it.
+        let store = populated_store(dir.path());
+        std::fs::create_dir_all(&tomb).unwrap();
+        std::fs::write(tomb.join("old"), b"x").unwrap();
+        wipe_utxo_store(&store).unwrap();
+        assert!(!store.exists() && !tomb.exists());
+    }
+
+    /// A mount point cannot be renamed (`EBUSY`): it is emptied in place.
+    #[test]
+    fn a_store_that_cannot_be_renamed_is_emptied_in_place() {
+        for kind in [ErrorKind::ResourceBusy, ErrorKind::CrossesDevices] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = populated_store(dir.path());
+            wipe_utxo_store_with(&store, |_, _| Err(Error::from(kind))).unwrap();
+            assert!(store.is_dir(), "the mount point itself stays");
+            assert_eq!(std::fs::read_dir(&store).unwrap().count(), 0, "{kind:?}");
+        }
+    }
+
+    /// Any other failure to move the store aside is an error, never a go-on.
+    #[test]
+    fn a_store_that_cannot_be_moved_or_emptied_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = populated_store(dir.path());
+        let r = wipe_utxo_store_with(&store, |_, _| Err(Error::from(ErrorKind::PermissionDenied)));
+        assert_eq!(r.unwrap_err().kind(), ErrorKind::PermissionDenied);
+        assert!(store.join("schema").exists(), "nothing was touched");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
