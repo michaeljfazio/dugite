@@ -31,7 +31,7 @@ pub mod test_fixtures;
 pub use apply::apply_phase2_outcomes;
 pub use apply::{
     parse_count_and_continue_switch, phase1_count_and_continue_enabled, set_phase1_survey_database,
-    PHASE1_DIVERGENCES_COUNTED, PHASE1_SURVEY_TAINT_FILE,
+    PHASE1_DIVERGENCES_COUNTED, PHASE1_SURVEY_TAINT_FILE, PHASE2_TAG_MISMATCHES_COUNTED,
 };
 
 // Re-export governance free functions and types for use by tests
@@ -3961,11 +3961,23 @@ pub enum LedgerError {
     EpochTransition(String),
     #[error("Invalid protocol parameter: {0}")]
     InvalidProtocolParam(String),
-    #[error("Validation tag mismatch for tx {tx_hash}: block flag is_valid={block_flag} but evaluation result is_valid={eval_result}")]
+    /// The `is_valid` tag of a block transaction contradicts the Plutus
+    /// evaluation of its scripts: `is_valid = true` with failing scripts
+    /// (`FailedUnexpectedly`), or `is_valid = false` with passing scripts
+    /// (`PassedUnexpectedly`). Haskell `ValidationTagMismatch`
+    /// (`Alonzo/Rules/Utxos.hs`, `Babbage/Rules/Utxos.hs expectScriptsToPass`
+    /// and `babbageEvalScriptsTxInvalid`, reused by Conway): a `UTXOS`
+    /// predicate failure, which fails the transaction's `LEDGER` rule and so
+    /// the whole block (`LEDGERS` folds the transactions, `BBODY` embeds
+    /// `LEDGERS`, `applyBlockEither` returns `Left` on any failure). Block-fatal
+    /// at apply. `detail` starts with the Haskell constructor name.
+    #[error("Validation tag mismatch at slot {slot} tx {tx_hash}: block flag is_valid={block_flag} but evaluation result is_valid={eval_result} (ValidationTagMismatch {detail})")]
     ValidationTagMismatch {
+        slot: u64,
         tx_hash: String,
         block_flag: bool,
         eval_result: bool,
+        detail: String,
     },
     #[error("Transaction validation failed at slot {slot} tx {tx_hash}: {errors}")]
     BlockTxValidationFailed {

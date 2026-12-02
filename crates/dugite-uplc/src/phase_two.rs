@@ -210,6 +210,21 @@ pub enum PhaseTwoError {
 }
 
 impl PhaseTwoError {
+    /// Whether this is the CEK reporting a bug in dugite-uplc itself
+    /// ([`crate::UplcError::Internal`]), which `run_cek` wraps as a
+    /// `ScriptEvaluationFailed*`. It says nothing about the script: Haskell has
+    /// no such outcome, so callers must not read it as the script failing.
+    pub fn is_internal_bug(&self) -> bool {
+        matches!(
+            self,
+            PhaseTwoError::ScriptEvaluationFailed(crate::UplcError::Internal(_))
+                | PhaseTwoError::ScriptEvaluationFailedWithLogs {
+                    error: crate::UplcError::Internal(_),
+                    ..
+                }
+        )
+    }
+
     /// Whether this error is a genuine **script-evaluation failure** —
     /// the CEK machine ran the script and the script failed.
     ///
