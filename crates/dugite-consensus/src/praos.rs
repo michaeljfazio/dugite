@@ -485,7 +485,7 @@ impl OuroborosPraos {
         header: &BlockHeader,
         current_slot: SlotNo,
         mode: ValidationMode,
-        ledger_pv_major: Option<u64>,
+        envelope_pv_major: Option<u64>,
     ) -> Result<(), ConsensusError> {
         trace!(
             slot = header.slot.0,
@@ -556,24 +556,26 @@ impl OuroborosPraos {
         // verification so wrong-length fields cannot silently bypass them.
         Self::check_header_field_sizes(header, self.strict_verification)?;
 
-        // Protocol version check (Haskell `chainChecks` / `envelopeChecks`):
-        // ObsoleteNode — the LEDGER's enacted protocol-version major exceeds the
-        // node's max-supported major, so we can't validate this chain and must be
-        // upgraded. This is the ONLY protocol-version check in Haskell.
+        // Protocol version check (Haskell `envelopeCheck`, `ObsoleteNode`): the
+        // protocol major the ENVELOPE compares with the node's maximum exceeds it,
+        // so we cannot validate this chain and must be upgraded.
         //
-        // The block HEADER's declared `bprotver` is NOT validated against the
-        // ledger pv (or `ledger_pv + 1`, or anything). It is purely the producing
-        // node's self-declared version — the hard-fork readiness signal — and may
-        // legitimately run AHEAD of the enacted ledger pv. Cross-validated against
-        // cardano-ledger `Cardano.Ledger.Chain.chainChecks` + consensus
-        // `Ouroboros.Consensus.Shelley.Protocol.{TPraos,Praos}.envelopeChecks`:
-        // chainChecks reads only the ledger PV (`ccProtocolVersion`), the header
-        // size, and the body size — never the header's `bprotver`. dugite
-        // previously rejected real blocks whose header pv ran ahead of the ledger
-        // (e.g. mainnet epoch 236 Allegra blocks carry header pv 4 while the
-        // enacted ledger pv is 3) — that `header_pv <= ledger_pv + 1` rule was
-        // fabricated and has been removed.
-        if let Some(pv_major) = ledger_pv_major {
+        // WHICH major is protocol-dependent (`EnvelopeChecks.hs:74-76`, the
+        // callers `TPraos.hs:66-77` and `Praos.hs:59-73`): in TPraos eras
+        // (Shelley to Alonzo) it is the header's own declared `bprotver`; in
+        // Praos eras (Babbage on) it is the ledger view's protocol version
+        // (`plvProtocolVersion`), the ledger TICKED to the header's slot. The
+        // caller chooses (`LedgerState::envelope_protocol_major`) and passes it as
+        // `envelope_pv_major`.
+        //
+        // In Praos eras the header's declared version is NOT compared with
+        // anything: it is the producing node's hard-fork readiness signal and
+        // legitimately runs AHEAD of the enacted ledger version (e.g. mainnet
+        // epoch 236 Allegra blocks carry header pv 4 while the enacted ledger pv
+        // is 3). A fabricated `header_pv <= ledger_pv + 1` rule was removed for
+        // that reason, and comparing it here would halt the node exactly when a
+        // fork is announced.
+        if let Some(pv_major) = envelope_pv_major {
             if pv_major > self.max_major_prot_ver {
                 warn!(
                     chain_pv = pv_major,
@@ -662,7 +664,7 @@ impl OuroborosPraos {
         issuer_info: Option<&BlockIssuerInfo>,
         overlay_ctx: Option<&OverlayContext>,
         mode: ValidationMode,
-        ledger_pv_major: Option<u64>,
+        envelope_pv_major: Option<u64>,
         ledger_tip_slot: Option<SlotNo>,
     ) -> Result<(), ConsensusError> {
         // 1. Structural checks (always fatal for actual crypto failures, but
@@ -686,12 +688,11 @@ impl OuroborosPraos {
         // BFT-overlay VRF key binding, and opcert signature checks below).
         Self::check_header_field_sizes(header, self.strict_verification)?;
 
-        // 1b. Protocol version check (Haskell `chainChecks`): ObsoleteNode only —
-        // the LEDGER's enacted PV major exceeds the node's max-supported major.
-        // The header's declared `bprotver` is NOT validated (it is the producer's
-        // self-declared HF-readiness signal and may run ahead of the ledger pv).
-        // See validate_header_full for the full cross-reference.
-        if let Some(pv_major) = ledger_pv_major {
+        // 1b. Protocol version check (Haskell `envelopeCheck`, `ObsoleteNode`):
+        // `envelope_pv_major` is the header's own declared major in TPraos eras
+        // and the ticked ledger's major in Praos eras, chosen by the caller (see
+        // validate_header_full for the cross-reference).
+        if let Some(pv_major) = envelope_pv_major {
             if pv_major > self.max_major_prot_ver {
                 warn!(
                     chain_pv = pv_major,
@@ -1004,7 +1005,7 @@ impl OuroborosPraos {
         issuer_info: Option<&BlockIssuerInfo>,
         overlay_ctx: Option<&OverlayContext>,
         mode: ValidationMode,
-        ledger_pv_major: Option<u64>,
+        envelope_pv_major: Option<u64>,
         ledger_tip_slot: Option<SlotNo>,
     ) -> Result<(), ConsensusError> {
         let mut temp = self.clone();
@@ -1019,7 +1020,7 @@ impl OuroborosPraos {
             issuer_info,
             overlay_ctx,
             mode,
-            ledger_pv_major,
+            envelope_pv_major,
             ledger_tip_slot,
         );
         // Restore the (possibly-updated) counters to the caller's map.

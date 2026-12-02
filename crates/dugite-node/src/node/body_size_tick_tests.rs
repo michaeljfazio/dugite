@@ -30,7 +30,7 @@ const PV: u64 = 10;
 /// A node with the pool in `set` AND `mark`, one block in epoch 0 and one in
 /// epoch 1 (so the 0 -> 1 boundary has installed a real pulser). Returns the
 /// harness and the tip `(slot, hash)`.
-async fn node_in_epoch_one() -> (Harness, (u64, Hash32)) {
+pub(super) async fn node_in_epoch_one() -> (Harness, (u64, Hash32)) {
     let mut h = Harness::new_with(PV, 40, dugite_storage::StorageConfig::default()).await;
     let boot = h.bootstrap(Era::Conway, PV).await;
     refill_mark(&h).await;
@@ -55,7 +55,7 @@ async fn node_in_epoch_one() -> (Harness, (u64, Hash32)) {
 
 /// Give the pool its stake in `mark` (what a slot of the NEXT epoch is elected
 /// from) after a boundary rotated the snapshots.
-async fn refill_mark(h: &Harness) {
+pub(super) async fn refill_mark(h: &Harness) {
     let mut ls = h.node.ledger_state.write().await;
     let set = ls.epochs.snapshots.set.clone().expect("set snapshot");
     ls.epochs.snapshots.mark = Some(set);
@@ -117,7 +117,11 @@ async fn schedule_body_size_change(h: &Harness, current_limit: u64, new_limit: u
 /// A leader block of the first epoch-2-or-later slot at or after `from`, built
 /// BEFORE the limit is armed (so its own validation is not what is under test),
 /// and its declared body size.
-async fn candidate_block(h: &mut Harness, prev: Hash32, from: u64) -> (u64, Vec<u8>, u64) {
+pub(super) async fn candidate_block(
+    h: &mut Harness,
+    prev: Hash32,
+    from: u64,
+) -> (u64, Vec<u8>, u64) {
     let (slot, cbor) = h
         .honest_leader_block(Era::Conway, PV, from, from + 100, 3, prev)
         .await;

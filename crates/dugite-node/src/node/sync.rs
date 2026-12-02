@@ -1190,14 +1190,25 @@ impl Node {
                 // Envelope checks (Haskell's `envelopeChecks`): body size and
                 // optional header size against protocol parameter limits.
                 // These are always fatal — no strict/non-strict bypass.
+                let header_size = match super::block_header_wire_size(block) {
+                    Ok(size) => size,
+                    Err(e) => {
+                        error!(
+                            slot = block.slot().0,
+                            block_no = block.block_number().0,
+                            "Envelope check failed: {e} — rejecting batch"
+                        );
+                        return 0;
+                    }
+                };
                 if let Err(e) = self.consensus.validate_envelope(
                     block.slot(),
                     block.header.body_size,
-                    None, // header CBOR size not available during ChainSync header processing
-                    // The limit of the ledger ticked to the block's slot, not the
-                    // pre-tick one (#1315).
+                    // The original header bytes against the ledger ticked to the
+                    // block's slot, not the pre-tick limits (#1315, #1331).
+                    header_size,
                     ls.block_capacity_after_tick(block.slot().0).0,
-                    ls.epochs.protocol_params.max_block_header_size,
+                    ls.max_block_header_size_after_tick(block.slot().0),
                 ) {
                     error!(
                         slot = block.slot().0,
@@ -1260,7 +1271,7 @@ impl Node {
                     issuer_info.as_ref(),
                     overlay_ctx.as_ref(),
                     mode,
-                    Some(ls.epochs.protocol_params.protocol_version_major),
+                    Some(ls.envelope_protocol_major(&block.header)),
                     ls.tip.point.slot(),
                 ) {
                     if strict {
