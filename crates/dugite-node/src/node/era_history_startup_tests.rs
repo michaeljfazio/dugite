@@ -242,3 +242,172 @@ async fn preview_from_genesis_yields_all_seven_eras() {
     // Ascending, never before the era it follows.
     assert!(history.windows(2).all(|w| w[0].1 <= w[1].1), "{history:?}");
 }
+
+// ── The era starts survive a restart (#1323) ────────────────────────────────
+
+/// A devnet that forks Babbage to Conway at epoch 1 reports Conway at epoch 1
+/// after a restart, not at the table's epoch 0: the ledger snapshot carries the
+/// epoch each crossed-into era started in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_keeps_a_devnet_forks_epoch() {
+    let mut h = Harness::new_with(8, 10, dugite_storage::StorageConfig::default()).await;
+    h.node
+        .ledger_state
+        .write()
+        .await
+        .set_hard_fork_triggers([(Era::Conway, 1)].into_iter().collect());
+    let b1 = h.bootstrap(Era::Babbage, 8).await;
+    // k = 10 leaves a 60-slot forecast window: a Babbage block in between keeps
+    // the fork block inside it.
+    let (_, f) = h
+        .honest_leader_block(Era::Babbage, 8, 50, 100, 2, b1.1)
+        .await;
+    let filler = h.deliver(&f).await;
+    let (_, c2) = h
+        .honest_leader_block(Era::Conway, 8, 100, 140, 3, *filler.hash())
+        .await;
+    let b2 = h.deliver(&c2).await;
+    let live = history_of(&h).await;
+    assert_eq!(*live.last().unwrap(), (Era::Conway, 1), "live");
+    assert_eq!(live[live.len() - 2], (Era::Babbage, 0));
+
+    h.node.save_ledger_snapshot().await;
+    // The snapshot is only a start point once it is k = 10 blocks deep.
+    let mut prev = *b2.hash();
+    let mut from = 141;
+    for block_no in 4..18 {
+        let (slot, cbor) = h
+            .honest_leader_block(Era::Conway, 8, from, from + 100, block_no, prev)
+            .await;
+        prev = *h.deliver(&cbor).await.hash();
+        from = slot + 1;
+    }
+    {
+        let mut db = h.node.chain_db.write().await;
+        db.persist().expect("persist ImmutableDB");
+        db.sync_volatile_wal().expect("sync VolatileDB WAL");
+    }
+    let restart = tempfile::tempdir().expect("tempdir");
+    super::startup_replay_tests::copy_crash_image(h.dir.path(), restart.path());
+    drop(h);
+
+    let node = super::era_tag_tests::build_node(restart.path(), Default::default());
+    assert_eq!(
+        node.ledger_state.read().await.era,
+        Era::Conway,
+        "the snapshot was loaded"
+    );
+    let after: Vec<(Era, u64)> = node
+        .era_history
+        .read()
+        .await
+        .entries()
+        .iter()
+        .map(|e| (e.era, e.start.epoch))
+        .collect();
+    assert_eq!(after, live, "the restarted history equals the live one");
+}
+
+fn chain_params() -> (
+    dugite_consensus::era_history::EraParams,
+    dugite_consensus::era_history::EraParams,
+) {
+    let byron = dugite_consensus::era_history::EraParams {
+        epoch_size: 21_600,
+        slot_length_ms: 20_000,
+        safe_zone: 4320,
+        genesis_window: 4320,
+    };
+    let shelley = dugite_consensus::era_history::EraParams {
+        epoch_size: 432_000,
+        slot_length_ms: 1000,
+        safe_zone: 129_600,
+        genesis_window: 129_600,
+    };
+    (byron, shelley)
+}
+
+/// The start-up seeding and the per-apply reconcile fill an era the table does
+/// not know the SAME way: from the ledger's epoch. (They used to differ: `0` at
+/// start-up, the ledger epoch in reconcile; a Dijkstra snapshot on mainnet or
+/// preprod started with a zero-width Conway.)
+#[test]
+fn start_up_and_reconcile_fill_an_unknown_era_alike() {
+    for (magic, ledger_epoch) in [(764_824_073u64, 600u64), (1, 300), (999, 7)] {
+        let (byron, shelley) = chain_params();
+        let startup = super::epoch::initial_era_history(
+            magic,
+            byron.clone(),
+            shelley.clone(),
+            Era::Dijkstra,
+            true,
+            &[],
+            ledger_epoch,
+        );
+
+        let mut ls = dugite_ledger::state::LedgerState::new(
+            dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults(),
+        );
+        ls.era = Era::Dijkstra;
+        ls.epoch = dugite_primitives::time::EpochNo(ledger_epoch);
+        ls.tip.point = dugite_primitives::block::Point::Specific(
+            dugite_primitives::time::SlotNo(1),
+            dugite_primitives::hash::Hash32::from_bytes([1; 32]),
+        );
+        let mut reconciled = dugite_consensus::EraHistory::from_genesis(
+            byron,
+            shelley,
+            super::epoch::shelley_transition_epoch_for_magic(magic),
+        );
+        super::epoch::reconcile_era_history(&mut reconciled, magic, &mut ls);
+
+        assert_eq!(
+            startup.entries(),
+            reconciled.entries(),
+            "magic {magic}: the two paths agree"
+        );
+        let dijkstra = startup
+            .entries()
+            .iter()
+            .find(|e| e.era == Era::Dijkstra)
+            .expect("Dijkstra recorded");
+        assert_eq!(
+            dijkstra.start.epoch,
+            ledger_epoch.max(
+                startup
+                    .entries()
+                    .iter()
+                    .rev()
+                    .nth(1)
+                    .map(|e| e.start.epoch)
+                    .unwrap()
+            ),
+            "magic {magic}: an era the table does not know starts at the ledger's epoch"
+        );
+    }
+}
+
+/// A persisted start beats the table, including preview's Dijkstra placeholder.
+#[test]
+fn a_persisted_era_start_beats_the_table() {
+    use dugite_primitives::time::EpochNo;
+    let (byron, shelley) = chain_params();
+    let eh = super::epoch::initial_era_history(
+        2,
+        byron,
+        shelley,
+        Era::Dijkstra,
+        true,
+        &[(Era::Conway, EpochNo(650)), (Era::Dijkstra, EpochNo(700))],
+        701,
+    );
+    let start = |era| {
+        eh.entries()
+            .iter()
+            .find(|e| e.era == era)
+            .map(|e| e.start.epoch)
+    };
+    assert_eq!(start(Era::Conway), Some(650), "table says 646");
+    assert_eq!(start(Era::Dijkstra), Some(700), "table says 9_999_999");
+    assert_eq!(start(Era::Babbage), Some(3), "not persisted: the table");
+}

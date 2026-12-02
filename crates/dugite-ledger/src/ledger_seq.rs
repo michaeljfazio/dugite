@@ -682,6 +682,16 @@ pub struct BlockFieldsDelta {
     /// `compute_reward_update`). Plain `u64` scalar — unconditional capture
     /// is free.
     pub pending_avvm_return: u64,
+    /// The era start THIS block recorded, `(era, first_epoch)`, when it moved
+    /// the ledger to a later era; `None` for every other block (#1323).
+    ///
+    /// `LedgerState::era_starts` lives directly on the state, and a state
+    /// rebuilt from the anchor plus deltas (a rollback, a failed-apply
+    /// restore) would otherwise carry the ANCHOR's value: a crossing recorded
+    /// after the anchor would be lost with the rollback target still past it.
+    /// A single-crossing record is enough: era starts are ascending, one per
+    /// era, and a crossing replaces any entry at or above its era.
+    pub era_start: Option<(Era, EpochNo)>,
     /// Per-block absolute update to `consensus.opcert_counters[pool_id]`
     /// (max operational-cert sequence number observed for that pool), if
     /// this block's header carried a non-empty `issuer_vkey`. `None` for
@@ -710,6 +720,7 @@ impl Default for BlockFieldsDelta {
             pending_donations: Lovelace(0),
             era: Era::Byron,
             pending_avvm_return: 0,
+            era_start: None,
             opcert_counter_update: None,
         }
     }
@@ -1798,6 +1809,11 @@ fn apply_block_fields(state: &mut LedgerState, fields: &BlockFieldsDelta) {
     state.utxo.pending_donations = fields.pending_donations;
     state.era = fields.era;
     state.epochs.pending_avvm_return = fields.pending_avvm_return;
+    // #1323: the era start this block recorded, if any (see the field doc).
+    if let Some((era, epoch)) = fields.era_start {
+        state.era_starts.retain(|(e, _)| *e < era);
+        state.era_starts.push((era, epoch));
+    }
 
     if let Some(pool_id) = fields.pool_block_increment {
         *Arc::make_mut(&mut state.consensus.epoch_blocks_by_pool)
@@ -1871,7 +1887,10 @@ fn _assert_ledger_state_fields_audited(state: LedgerState) {
         tip: _,
         era: _,
         pending_era_transition: _,
-        era_transition_log: _,
+        // #1323: captured per block as `BlockFieldsDelta::era_start` (the crossing
+        // the block recorded) and restored by an arm in `apply_delta_to_state`;
+        // the anchor supplies every start from before the window.
+        era_starts: _era_starts_via_block_fields_era_start,
         epoch: _,
         epoch_length: _,
         shelley_transition_epoch: _,
@@ -1969,6 +1988,7 @@ mod tests {
             pending_donations: Lovelace(0),
             era: Era::Conway,
             pending_avvm_return: 0,
+            era_start: None,
             opcert_counter_update: None,
         };
         delta

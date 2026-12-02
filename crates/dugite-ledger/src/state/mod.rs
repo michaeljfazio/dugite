@@ -188,13 +188,17 @@ pub struct LedgerState {
     /// Consumed by the node layer to update the consensus-level `EraHistory`.
     /// `(previous_era, new_era, transition_epoch)`.
     pub pending_era_transition: Option<(Era, Era, EpochNo)>,
-    /// Every era transition applied since the node layer last drained it, in
-    /// order, `(previous_era, new_era, transition_epoch)`. Unlike
-    /// [`Self::pending_era_transition`], which a later transition overwrites,
-    /// nothing is lost when many blocks apply between two drains (startup
-    /// replay, rollback re-apply). Runtime-only: it is not part of the snapshot
-    /// wire format (#1238).
-    pub era_transition_log: Vec<(Era, Era, EpochNo)>,
+    /// The epoch each era the ledger has crossed INTO started in, ascending:
+    /// `(era, first_epoch)`. Recorded when a block moves the ledger to a later
+    /// era, never for the era the chain began in (a genesis ledger has no
+    /// transition into it), and kept in the snapshot. Haskell persists the
+    /// bound of every past era in the `HardForkState` telescope (`Past`
+    /// carries `pastStart`/`pastEnd`), so they survive restart and rollback
+    /// with the ledger state; this is that record for dugite's HFC era
+    /// history (#1323). Unlike [`Self::pending_era_transition`], which a later
+    /// transition overwrites, nothing is lost when many blocks apply between
+    /// two looks (startup replay, rollback re-apply).
+    pub era_starts: Vec<(Era, EpochNo)>,
     /// Current epoch
     pub epoch: EpochNo,
     /// Shelley epoch length in slots
@@ -1488,7 +1492,7 @@ impl LedgerState {
             tip: Tip::origin(),
             era: Era::Conway,
             pending_era_transition: None,
-            era_transition_log: Vec::new(),
+            era_starts: Vec::new(),
             epoch: EpochNo(0),
             epoch_length: 432000,          // mainnet default
             shelley_transition_epoch: 208, // mainnet default
@@ -2092,7 +2096,7 @@ impl LedgerState {
             tip,
             era: Era::Conway,
             pending_era_transition: None,
-            era_transition_log: Vec::new(),
+            era_starts: Vec::new(),
             epoch: hs.epoch,
             // Genesis-derived fields — caller applies via set_epoch_length() etc.
             epoch_length: 432000,
@@ -2155,7 +2159,7 @@ impl LedgerState {
             tip: self.tip.clone(),
             era: self.era,
             pending_era_transition: self.pending_era_transition,
-            era_transition_log: self.era_transition_log.clone(),
+            era_starts: self.era_starts.clone(),
             epoch: self.epoch,
             epoch_length: self.epoch_length,
             shelley_transition_epoch: self.shelley_transition_epoch,
@@ -2388,7 +2392,10 @@ impl LedgerState {
     pub(crate) fn record_era_transition(&mut self, block: &dugite_primitives::block::Block) {
         let event = (self.era, block.era, self.era_transition_epoch(block));
         self.pending_era_transition = Some(event);
-        self.era_transition_log.push(event);
+        // Ascending and one entry per era: a re-applied transition (after a
+        // rollback) replaces the entry of an era at or above it.
+        self.era_starts.retain(|(era, _)| *era < event.1);
+        self.era_starts.push((event.1, event.2));
     }
 
     /// The epoch a hard fork to `block.era` starts in, for the HFC era history.
@@ -3480,7 +3487,7 @@ impl LedgerState {
         self.era = new_state.era;
         self.epoch = new_state.epoch;
         self.pending_era_transition = new_state.pending_era_transition;
-        self.era_transition_log = new_state.era_transition_log.clone();
+        self.era_starts = new_state.era_starts.clone();
         self.utxo.epoch_fees = new_state.utxo.epoch_fees;
         self.utxo.pending_donations = new_state.utxo.pending_donations;
         // #782: top-level field, not covered by the sub-state copies above.

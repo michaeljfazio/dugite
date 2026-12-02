@@ -2428,6 +2428,8 @@ impl Node {
         // stamps `Conway` as a placeholder. Only a ledger that has applied blocks
         // (a snapshot, a Mithril import) says which era the chain is in.
         let snapshot_has_tip = ledger.tip.point != dugite_primitives::block::Point::Origin;
+        let snapshot_era_starts = ledger.era_starts.clone();
+        let snapshot_epoch = ledger.epoch.0;
         // `TestXHardForkAtEpoch` triggers are config: re-applied on every start,
         // never part of a snapshot.
         ledger.set_hard_fork_triggers(args.config.hard_fork_triggers());
@@ -2571,6 +2573,8 @@ impl Node {
                 shelley_params,
                 snapshot_era,
                 snapshot_has_tip,
+                &snapshot_era_starts,
+                snapshot_epoch,
             );
 
             info!(

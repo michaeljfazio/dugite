@@ -606,7 +606,16 @@ impl LedgerState {
     //     a snapshot taken after Byron carries an empty window and loses
     //     nothing, but the version byte cannot tell the two apart. Real bump,
     //     not an extension of 40: 40 is on local and validation databases.
-    pub(crate) const SNAPSHOT_VERSION: u8 = 41;
+    //
+    // 42 (#1323): `LedgerStateSnapshot.era_starts`, the epoch each crossed-into
+    //     era started in, `Vec<(Era, EpochNo)>` after `era`. Haskell persists
+    //     every past era's bound in the `HardForkState` telescope; dugite kept
+    //     them only as a per-network table, so a devnet's mid-chain fork epoch
+    //     (and a future era on any network) was lost on restart and
+    //     `GetEraSummaries` answered from the table. Not backfillable: the epoch
+    //     of a past fork is nowhere in an older snapshot. A v41 or older
+    //     snapshot is rejected by the version byte.
+    pub(crate) const SNAPSHOT_VERSION: u8 = 42;
 
     /// The current on-disk snapshot layout version.
     ///

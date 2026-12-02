@@ -81,6 +81,10 @@ pub struct LedgerStateSnapshot {
     /// Pending era transition detected from the block stream.
     #[serde(skip, default)]
     pub pending_era_transition: Option<(Era, Era, EpochNo)>,
+    /// The epoch each crossed-into era started in, ascending (#1323; added in
+    /// SNAPSHOT_VERSION 42). `era_history` needs them after a restart: the
+    /// per-network table cannot know a devnet's mid-chain fork epoch.
+    pub era_starts: Vec<(Era, EpochNo)>,
     /// Current epoch
     pub epoch: EpochNo,
     /// Shelley epoch length in slots
@@ -457,6 +461,7 @@ impl From<&super::LedgerState> for LedgerStateSnapshot {
             tip: s.tip.clone(),
             era: s.era,
             pending_era_transition: s.pending_era_transition,
+            era_starts: s.era_starts.clone(),
             epoch: s.epoch,
             epoch_length: s.epoch_length,
             shelley_transition_epoch: s.shelley_transition_epoch,
@@ -581,7 +586,7 @@ impl From<LedgerStateSnapshot> for super::LedgerState {
             tip: s.tip,
             era: s.era,
             pending_era_transition: s.pending_era_transition,
-            era_transition_log: Vec::new(),
+            era_starts: s.era_starts,
             epoch: s.epoch,
             epoch_length: s.epoch_length,
             shelley_transition_epoch: s.shelley_transition_epoch,
@@ -1374,6 +1379,7 @@ mod tests {
             tip,
             era,
             pending_era_transition,
+            era_starts,
             epoch,
             epoch_length,
             shelley_transition_epoch,
@@ -1487,6 +1493,7 @@ mod tests {
             stake_key_deposits, "stake_key_deposits";
             pool_deposits, "pool_deposits";
             stake_distribution.stake_map, "stake_distribution.stake_map";
+            era_starts, "era_starts";
         );
         // #1084: Byron's substate. Already `BTreeMap`/`BTreeSet` on the LIVE
         // type (no `*Wire` mirror), so the same 2+-entry convention applies
