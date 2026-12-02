@@ -1,7 +1,7 @@
 //! Protocol parameter, genesis, and reward query handlers (tags 2, 3, 4, 5, 8, 11, 12, 13, 14, 29).
 
 use num_bigint::BigInt;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::node::n2c_query::types::{
     GenesisConfigSnapshot, NodeStateSnapshot, NonMyopicRewardEntry, QueryResult,
@@ -386,6 +386,38 @@ pub(crate) fn handle_account_state(state: &NodeStateSnapshot) -> QueryResult {
     }
 }
 
+/// The first protocol version at which the snapshot fields dugite writes as constants
+/// can be non-trivial: Dijkstra (`eraProtVerLow @DijkstraEra = 12`) introduces
+/// `ppLeiosCommitteeSize`, so from there `msLeiosCommitteeSize`, `ssLeiosCommittee`
+/// and `spssBlsKey` (`State/SnapShots.hs` L386-447, L197, cardano-ledger
+/// 95b369053fd3) need not be 0 / empty / `SNothing`.
+const SNAPSHOT_CONSTANTS_UNSUPPORTED_FROM_PV: u64 = 12;
+
+/// Guard for the two queries whose reply carries `SnapShots`.
+///
+/// `encode_snapshots` writes `msLeiosCommitteeSize = 0`, an empty `ssLeiosCommittee`
+/// and `spssBlsKey = SNothing` without reading them from the ledger, because dugite's
+/// ledger carries none of the three (an imported state that holds any of them is
+/// refused). That is exactly what a cardano-node 11.2.x writes before Dijkstra. At
+/// protocol version 12 or later the constants may be wrong, so the query is refused
+/// with an error instead of answered with bytes that might not be the node's.
+/// Lifting the refusal is tracked in #1442.
+fn snapshot_constants_unsupported(state: &NodeStateSnapshot, query: &str) -> Option<QueryResult> {
+    let pv = state.protocol_params.protocol_version_major;
+    if pv >= SNAPSHOT_CONSTANTS_UNSUPPORTED_FROM_PV {
+        warn!(
+            protocol_version_major = pv,
+            "Query: {query} refused: the Leios committee and pool BLS keys are not tracked \
+             at this protocol version"
+        );
+        return Some(QueryResult::Error(format!(
+            "{query} is not supported at protocol version {pv}: the snapshots' Leios \
+             committee and pool BLS keys (Dijkstra) are not tracked"
+        )));
+    }
+    None
+}
+
 /// Handle DebugEpochState (tag 8).
 ///
 /// Returns the full Haskell-compatible `EpochState` structure:
@@ -405,6 +437,9 @@ pub(crate) fn handle_account_state(state: &NodeStateSnapshot) -> QueryResult {
 /// need for epoch-boundary analysis.
 pub(crate) fn handle_debug_epoch_state(state: &NodeStateSnapshot) -> QueryResult {
     debug!("Query: DebugEpochState");
+    if let Some(refused) = snapshot_constants_unsupported(state, "DebugEpochState") {
+        return refused;
+    }
     QueryResult::DebugEpochState {
         epoch: state.epoch.0,
         treasury: state.treasury,
@@ -429,6 +464,9 @@ pub(crate) fn handle_debug_epoch_state(state: &NodeStateSnapshot) -> QueryResult
 /// computation.  We return the full array(7) structure that Haskell encodes.
 pub(crate) fn handle_debug_new_epoch_state(state: &NodeStateSnapshot) -> QueryResult {
     debug!("Query: DebugNewEpochState");
+    if let Some(refused) = snapshot_constants_unsupported(state, "DebugNewEpochState") {
+        return refused;
+    }
 
     // NewEpochState [1] = nesBprev (`blocksBefore`), [2] = nesBcur (`blocksCurrent`).
     // These were the wrong way round: the CURRENT epoch's counts were reported as the
@@ -627,6 +665,36 @@ mod tests {
                 assert_eq!(reserves, 10_000_000_000);
             }
             _ => panic!("Expected DebugNewEpochState"),
+        }
+    }
+
+    /// At protocol version 12 (Dijkstra) the snapshot fields dugite writes as
+    /// constants (Leios committee size, Leios committee, pool BLS key) may be
+    /// non-trivial, so both snapshot-carrying queries are refused rather than
+    /// answered with bytes that may not be the node's. PV 11 still answers.
+    #[test]
+    fn snapshot_queries_are_refused_from_protocol_version_12() {
+        let mut state = make_state();
+        state.protocol_params.protocol_version_major = 11;
+        assert!(matches!(
+            handle_debug_epoch_state(&state),
+            QueryResult::DebugEpochState { .. }
+        ));
+        assert!(matches!(
+            handle_debug_new_epoch_state(&state),
+            QueryResult::DebugNewEpochState { .. }
+        ));
+        state.protocol_params.protocol_version_major = 12;
+        for r in [
+            handle_debug_epoch_state(&state),
+            handle_debug_new_epoch_state(&state),
+        ] {
+            match r {
+                QueryResult::Error(msg) => {
+                    assert!(msg.contains("protocol version 12"), "{msg}")
+                }
+                other => panic!("expected a refusal at PV12, got {other:?}"),
+            }
         }
     }
 
