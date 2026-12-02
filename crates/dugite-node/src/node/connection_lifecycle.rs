@@ -7949,3 +7949,177 @@ mod range_byte_abort_751_tests {
         );
     }
 }
+
+/// How far ChainSync intake runs ahead of a ledger that cannot advance.
+///
+/// Haskell's ChainSync client forecasts each header's ledger view from the
+/// ledger and blocks at `succ(tip) + 3k/f` (`checkTime`, ouroboros-consensus
+/// 5.4.0.1 `ChainSync/Client.hs`; `SupportsProtocol.hs:67,77`). These tests run
+/// the real `chainsync_client_task` against a peer that streams headers
+/// without end while the ledger is stuck, and measure what it accepted.
+#[cfg(test)]
+mod forecast_horizon_intake_tests {
+    use super::*;
+    use dugite_network::mux::Direction;
+    use dugite_network::protocol::chainsync::{
+        decode_message as cs_decode, encode_message as cs_encode, ChainSyncMessage,
+    };
+    use dugite_network::MuxChannel;
+    use std::sync::atomic::AtomicUsize;
+    use tokio_util::bytes::Bytes;
+
+    /// Slots between consecutive served headers (mainnet/preview f = 0.05).
+    const SLOT_STEP: u64 = 20;
+
+    /// An HFC-wrapped Babbage header (wire era tag 5, which the eager
+    /// validation skips) at `slot`.
+    fn header_at(block_no: u64, slot: u64) -> Vec<u8> {
+        let mut inner = Vec::new();
+        let mut e = minicbor::Encoder::new(&mut inner);
+        e.array(2).unwrap();
+        e.array(10).unwrap();
+        e.u64(block_no).unwrap();
+        e.u64(slot).unwrap();
+        e.bytes(&[0u8; 32]).unwrap(); // prev hash
+        e.bytes(&[1u8; 32]).unwrap(); // issuer vkey
+        e.bytes(&[2u8; 32]).unwrap(); // vrf vkey
+        e.array(2).unwrap();
+        e.bytes(&[3u8; 32]).unwrap();
+        e.bytes(&[4u8; 80]).unwrap();
+        e.u64(1000).unwrap(); // body size
+        e.bytes(&[5u8; 32]).unwrap(); // body hash
+        e.array(4).unwrap();
+        e.bytes(&[6u8; 32]).unwrap();
+        e.u64(0).unwrap();
+        e.u64(0).unwrap();
+        e.bytes(&[7u8; 64]).unwrap();
+        e.array(2).unwrap();
+        e.u64(8).unwrap();
+        e.u64(0).unwrap();
+        e.bytes(&[8u8; 448]).unwrap(); // body signature
+        let mut out = Vec::new();
+        let mut e = minicbor::Encoder::new(&mut out);
+        e.array(2).unwrap();
+        e.u64(5).unwrap();
+        e.tag(minicbor::data::Tag::new(24)).unwrap();
+        e.bytes(&inner).unwrap();
+        out
+    }
+
+    /// A peer that agrees an intersection at Origin and answers every
+    /// `MsgRequestNext` with the next header, forever.
+    async fn serve_endless_headers(
+        mut egress_rx: mpsc::Receiver<(u16, Direction, Bytes)>,
+        ingress_tx: mpsc::Sender<Bytes>,
+        served: Arc<AtomicUsize>,
+    ) {
+        while let Some((_, _, data)) = egress_rx.recv().await {
+            let reply = match cs_decode(&data) {
+                Ok(ChainSyncMessage::MsgFindIntersect(_)) => ChainSyncMessage::MsgIntersectFound {
+                    point: dugite_network::codec::Point::Origin,
+                    tip_slot: 100_000_000,
+                    tip_hash: [9u8; 32],
+                    tip_block_number: 5_000_000,
+                },
+                Ok(ChainSyncMessage::MsgRequestNext) => {
+                    let n = served.fetch_add(1, std::sync::atomic::Ordering::SeqCst) as u64 + 1;
+                    ChainSyncMessage::MsgRollForward {
+                        header: header_at(n, n * SLOT_STEP),
+                        tip_slot: 100_000_000,
+                        tip_hash: [9u8; 32],
+                        tip_block_number: 5_000_000,
+                    }
+                }
+                _ => continue,
+            };
+            if ingress_tx
+                .send(Bytes::from(cs_encode(&reply)))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    }
+
+    /// Run one ChainSync session against the endless peer until intake stops
+    /// growing, and return the highest header slot it accepted.
+    async fn highest_accepted_slot(lc: &mut ConnectionLifecycleManager, addr: SocketAddr) -> u64 {
+        let (egress_tx, egress_rx) = mpsc::channel::<(u16, Direction, Bytes)>(1024);
+        let (ingress_tx, ingress_rx) = mpsc::channel::<Bytes>(1024);
+        let channel = MuxChannel::new(
+            2,
+            Direction::InitiatorDir,
+            egress_tx,
+            ingress_rx,
+            64 * 1024,
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let served = Arc::new(AtomicUsize::new(0));
+        let server = tokio::spawn(serve_endless_headers(egress_rx, ingress_tx, served));
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(lc.make_chainsync_task(addr)(channel, cancel.clone()));
+
+        let accepted = |lc: &ConnectionLifecycleManager| {
+            let chains = lc.candidate_chains.clone();
+            async move {
+                chains
+                    .read()
+                    .await
+                    .get(&addr)
+                    .and_then(|c| c.pending_headers.last().map(|h| h.slot))
+                    .unwrap_or(0)
+            }
+        };
+        // Intake is done when the highest accepted slot has not moved for a
+        // while; give up after a generous deadline.
+        let deadline = std::time::Instant::now() + Duration::from_secs(90);
+        let mut last = 0;
+        let mut still_since = std::time::Instant::now();
+        while std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let now = accepted(lc).await;
+            if now != last {
+                last = now;
+                still_since = std::time::Instant::now();
+            } else if still_since.elapsed() > Duration::from_secs(2) && last > 0 {
+                break;
+            }
+        }
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+        server.abort();
+        last
+    }
+
+    /// A ledger at Origin that never advances: the peer's headers are accepted
+    /// only below `3k/f` (129 600 slots on mainnet/preview parameters), not
+    /// below `4k/f` (172 800), and a reconnect after a fault does not move it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn intake_stops_at_three_k_over_f_while_the_ledger_is_stuck() {
+        let mut lc = ConnectionLifecycleManager::new_for_test();
+        let (sw3, sw4) = {
+            let v = lc.ledger_view.load();
+            (v.stability_window_3kf, v.randomness_stabilisation_window)
+        };
+        assert_eq!((sw3, sw4), (129_600, 172_800), "mainnet parameters");
+        let addr: SocketAddr = "127.0.0.1:39601".parse().unwrap();
+
+        let first = highest_accepted_slot(&mut lc, addr).await;
+        assert!(
+            first >= sw3 - 10 * SLOT_STEP,
+            "intake must reach the horizon for the test to mean anything: {first}"
+        );
+        assert!(
+            first < sw3,
+            "a header at or past 3k/f ({sw3}) must not be accepted while the ledger \
+             is stuck, got slot {first}"
+        );
+
+        // The peer was faulted and the node reconnects: a fresh session, the
+        // same stuck ledger, the same horizon.
+        lc.candidate_chains.write().await.remove(&addr);
+        let second = highest_accepted_slot(&mut lc, addr).await;
+        assert!(second < sw3, "reconnect moved the horizon: {second}");
+    }
+}
