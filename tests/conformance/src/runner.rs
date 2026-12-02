@@ -93,6 +93,11 @@ fn is_witness_error(e: &ValidationError) -> bool {
             | ValidationError::MissingWitness(_)
             | ValidationError::InvalidWitnessSignature(_)
             | ValidationError::NativeScriptFailed { .. }
+            // A vector has no script witnesses, so a redeemer it carries (to make the
+            // transaction Plutus-shaped and `is_valid = false`-capable) has no
+            // script and no script data hash. Both are UTXOW predicates.
+            | ValidationError::MissingScriptDataHash
+            | ValidationError::ExtraRedeemer { .. }
     )
 }
 

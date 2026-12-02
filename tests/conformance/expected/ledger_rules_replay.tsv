@@ -3243,8 +3243,8 @@ LEDGER/test_5951	AGREED_REJECT validator=ConflictingCommitteeUpdate pre=none #70
 # 1 vector(s), issue -: AGREED_REJECT validator=DRepAlreadyRegistered pre=none
 LEDGER/test_6123	AGREED_REJECT validator=DRepAlreadyRegistered pre=none #6b55ea60aeb5	-
 
-# 1 vector(s), issue -: AGREED_REJECT validator=DRepIncorrectDeposit+ValueNotConserved pre=none
-LEDGER/test_6119	AGREED_REJECT validator=DRepIncorrectDeposit+ValueNotConserved pre=none #59ad3de8556b	-
+# 1 vector(s), issue -: AGREED_REJECT validator=DRepIncorrectDeposit pre=none
+LEDGER/test_6119	AGREED_REJECT validator=DRepIncorrectDeposit pre=none #9fcd48303440	-
 
 # 1 vector(s), issue -: AGREED_REJECT validator=DRepNotRegistered pre=none
 LEDGER/test_6124	AGREED_REJECT validator=DRepNotRegistered pre=none #c145b384de1c	-
@@ -3285,14 +3285,14 @@ LEDGER/test_7872	AGREED_REJECT validator=ReferenceInputsNotDisjointFromInputs pr
 # 1 vector(s), issue -: AGREED_REJECT validator=ScriptDataHashMismatch pre=none
 LEDGER/test_7843	AGREED_REJECT validator=ScriptDataHashMismatch pre=none #b1838e99a9d8	-
 
-# 1 vector(s), issue -: AGREED_REJECT validator=StakeDeregistrationRefundMismatch+ValueNotConserved pre=none
-LEDGER/test_5025	AGREED_REJECT validator=StakeDeregistrationRefundMismatch+ValueNotConserved pre=none #69759260af9a	-
+# 1 vector(s), issue -: AGREED_REJECT validator=StakeDeregistrationRefundMismatch pre=none
+LEDGER/test_5025	AGREED_REJECT validator=StakeDeregistrationRefundMismatch pre=none #179b43029ab5	-
 
 # 1 vector(s), issue -: AGREED_REJECT validator=StakeKeyNotRegisteredForDelegation pre=none
 LEDGER/test_5076	AGREED_REJECT validator=StakeKeyNotRegisteredForDelegation pre=none #a8b8ad40cdda	-
 
-# 1 vector(s), issue -: AGREED_REJECT validator=StakeRegistrationDepositMismatch+ValueNotConserved pre=none
-LEDGER/test_5021	AGREED_REJECT validator=StakeRegistrationDepositMismatch+ValueNotConserved pre=none #5c7f76a13545	-
+# 1 vector(s), issue -: AGREED_REJECT validator=StakeRegistrationDepositMismatch pre=none
+LEDGER/test_5021	AGREED_REJECT validator=StakeRegistrationDepositMismatch pre=none #a2b4bd043d4c	-
 
 # 1 vector(s), issue -: AGREED_REJECT validator=TreasuryWithdrawalReturnAccountsDoNotExist pre=none
 LEDGER/test_5967	AGREED_REJECT validator=TreasuryWithdrawalReturnAccountsDoNotExist pre=none #5f07677b6e60	-

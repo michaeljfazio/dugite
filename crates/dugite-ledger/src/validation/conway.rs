@@ -303,27 +303,40 @@ pub(super) fn check_era_gating(
     }
 }
 
-/// Calculate total deposits and refunds from certificates in a transaction.
+/// Calculate total deposits and refunds from certificates in a transaction, as
+/// UTXO's `validateValueNotConservedUTxO` does.
 ///
-/// Deposits are charged for:
-/// - Stake registration (pre-Conway: `key_deposit`, Conway: inline deposit amount)
-/// - Pool registration (new pools only; re-registrations are free)
-/// - DRep registration
-/// - Combined registration+delegation certificates (RegStakeDeleg, RegStakeVoteDeleg,
-///   VoteRegDeleg)
+/// UTXO runs for both `is_valid` tags and reads the DEPOSIT and REFUND amounts
+/// from the protocol parameters and the stored state, never from the amounts a
+/// certificate declares (those are checked by the DELEG/GOVCERT rules, which
+/// run only for an `is_valid = true` transaction). cardano-ledger
+/// f649f9751074d2ab3de033fc3912f29c9862c1f5:
 ///
-/// Refunds are returned for:
-/// - Stake deregistration
-/// - DRep unregistration
+/// * `Shelley/TxCert.hs` L618-624 `shelleyTotalDepositsTxCerts`:
+///   `numKeys <x> ppKeyDeposit + numNewRegPoolCerts <x> ppPoolDeposit`, where
+///   `numKeys` counts `isRegStakeTxCert` (`Core/TxCert.hs` L157-158) and Conway's
+///   `lookupRegStakeTxCert` (`Conway/TxCert.hs` L135-139) is `RegTxCert`,
+///   `RegDepositTxCert` and `RegDepositDelegTxCert`: every stake registration,
+///   whatever deposit it declares, including the combined registration +
+///   delegation certificates.
+/// * `Conway/TxCert.hs` L833-836 `conwayDRepDepositsTxCerts`:
+///   `nDReps <x> ppDRepDeposit`.
+/// * `Shelley/TxCert.hs` L640-660 `shelleyTotalRefundsTxCerts`: a deregistration
+///   refunds `ppKeyDeposit` when the credential was registered EARLIER IN THE
+///   SAME TRANSACTION, else the deposit stored for it, else nothing. The refund
+///   a Conway `UnRegDepositTxCert` declares is not read
+///   (`lookupUnRegStakeTxCert`, `Conway/TxCert.hs` L140-143).
+/// * `Conway/TxCert.hs` L850-856 `conwayDRepRefundsTxCerts`: a DRep
+///   deregistration refunds the amount it declares.
 ///
 /// When `registered_pools` is `Some`, pool re-registrations (updating an existing
 /// pool's parameters) do not charge an additional deposit — only new pool
 /// registrations do. When `None`, all pool registrations are treated as new.
 ///
-/// When `stake_key_deposits` is `Some`, pre-Conway `StakeDeregistration` refund
-/// amounts are looked up from the per-credential deposit map (the deposit paid
-/// at registration time). When `None`, the current `key_deposit` parameter is
-/// used as a fallback.
+/// `stake_key_deposits` is the per-credential deposit paid at registration. When
+/// it is `None` (a caller with no ledger state) the stored deposit is unknown, so
+/// a pre-Conway `StakeDeregistration` refunds the current `key_deposit` and a
+/// Conway one refunds the amount it declares.
 pub(super) fn calculate_deposits_and_refunds(
     certificates: &[Certificate],
     params: &ProtocolParameters,
@@ -336,26 +349,32 @@ pub(super) fn calculate_deposits_and_refunds(
     // PoolRegistration cert for the same pool in the same tx is treated as an
     // update (no additional deposit).
     let mut newly_registered: HashSet<Hash28> = HashSet::new();
+    // Stake credentials registered earlier in this transaction (`regCreds`).
+    let mut registered_in_tx: HashSet<Hash32> = HashSet::new();
 
     for cert in certificates {
         match cert {
-            Certificate::StakeRegistration(_) => {
+            Certificate::StakeRegistration(credential)
+            | Certificate::ConwayStakeRegistration { credential, .. }
+            | Certificate::RegStakeDeleg { credential, .. }
+            | Certificate::RegStakeVoteDeleg { credential, .. }
+            | Certificate::VoteRegDeleg { credential, .. } => {
                 deposits += params.key_deposit.0;
+                registered_in_tx.insert(credential.to_typed_hash32());
             }
-            Certificate::StakeDeregistration(credential) => {
-                // Use the stored per-credential deposit for correct refund when
-                // key_deposit changes via governance. Falls back to current param
-                // when deposit map is unavailable or credential not found.
+            Certificate::StakeDeregistration(credential)
+            | Certificate::ConwayStakeDeregistration { credential, .. } => {
                 let key = credential.to_typed_hash32();
-                refunds += stake_key_deposits
-                    .and_then(|m| m.get(&key).copied())
-                    .unwrap_or(params.key_deposit.0);
-            }
-            Certificate::ConwayStakeRegistration { deposit, .. } => {
-                deposits += deposit.0;
-            }
-            Certificate::ConwayStakeDeregistration { refund, .. } => {
-                refunds += refund.0;
+                if registered_in_tx.remove(&key) {
+                    refunds += params.key_deposit.0;
+                } else if let Some(map) = stake_key_deposits {
+                    // A credential with no stored deposit refunds nothing.
+                    refunds += map.get(&key).copied().unwrap_or(0);
+                } else if let Certificate::ConwayStakeDeregistration { refund, .. } = cert {
+                    refunds += refund.0;
+                } else {
+                    refunds += params.key_deposit.0;
+                }
             }
             Certificate::PoolRegistration(pool_params) => {
                 // Only charge deposit for NEW pool registrations.
@@ -368,20 +387,17 @@ pub(super) fn calculate_deposits_and_refunds(
                     newly_registered.insert(pool_params.operator);
                 }
             }
-            Certificate::RegDRep { deposit, .. } => {
-                deposits += deposit.0;
+            Certificate::RegDRep { .. } => {
+                deposits += params.drep_deposit.0;
             }
+            // The DRep refund is the DECLARED amount (`conwayDRepRefundsTxCerts`,
+            // `Conway/TxCert.hs` L850-856 at cardano-ledger f649f975, ledger-conway
+            // >= 1.24). cardano-node 11.0.1 and 11.1.x refund the stored DRep
+            // deposit, or the deposit of a `RegDRep` earlier in the same
+            // transaction, or 0; cardano-ledger commit 1eb20eab31 (PR 5919)
+            // changed this to the declared amount. dugite follows 11.2.x.
             Certificate::UnregDRep { refund, .. } => {
                 refunds += refund.0;
-            }
-            Certificate::RegStakeDeleg { deposit, .. } => {
-                deposits += deposit.0;
-            }
-            Certificate::RegStakeVoteDeleg { deposit, .. } => {
-                deposits += deposit.0;
-            }
-            Certificate::VoteRegDeleg { deposit, .. } => {
-                deposits += deposit.0;
             }
             _ => {}
         }
@@ -1575,14 +1591,12 @@ mod tests {
     fn test_deposit_new_drep_registration() {
         let params = ProtocolParameters::mainnet_defaults(); // drep_deposit = 500_000_000
 
-        // Use a deposit amount distinct from params.drep_deposit.0 to prove
-        // that the implementation reads the inline cert field rather than
-        // falling back to the protocol parameter.
+        // UTXO counts `ppDRepDeposit` per `RegDRep`, never the amount the
+        // certificate declares (`Conway/TxCert.hs` L833-836); the declared amount is
+        // GOVCERT's to check, and GOVCERT does not run for an `is_valid = false`
+        // transaction. Use a declared deposit distinct from the parameter.
         let inline_deposit: u64 = 750_000_000;
-        assert_ne!(
-            inline_deposit, params.drep_deposit.0,
-            "test setup: inline_deposit must differ from params.drep_deposit for this test to be meaningful"
-        );
+        assert_ne!(inline_deposit, params.drep_deposit.0);
 
         let cert = Certificate::RegDRep {
             credential: test_credential(0x02),
@@ -1593,10 +1607,8 @@ mod tests {
         let (deposits, refunds) = calculate_deposits_and_refunds(&[cert], &params, None, None);
 
         assert_eq!(
-            deposits, inline_deposit,
-            "RegDRep should charge the inline cert deposit ({inline_deposit}), \
-             not params.drep_deposit ({})",
-            params.drep_deposit.0
+            deposits, params.drep_deposit.0,
+            "RegDRep charges params.drep_deposit, not the declared {inline_deposit}"
         );
         assert_eq!(refunds, 0, "RegDRep should produce no refund");
     }

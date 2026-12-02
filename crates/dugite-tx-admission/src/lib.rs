@@ -671,6 +671,12 @@ pub fn convert_validation_error(
         }
         VE::MissingRawCbor => TxValidationError::MissingRawCbor,
         VE::MissingSlotConfig => TxValidationError::MissingSlotConfig,
+        // UTXOS' `ValidationTagMismatch (IsValid False) PassedUnexpectedly` for a
+        // transaction with nothing to evaluate.
+        VE::InvalidTxHasNothingToEvaluate => TxValidationError::IsValidTagMismatch {
+            declared: false,
+            evaluated: true,
+        },
         VE::IsValidTagMismatch { declared, evaluated } => {
             TxValidationError::IsValidTagMismatch { declared, evaluated }
         }
@@ -1349,6 +1355,19 @@ mod tests {
 
         let e = convert_validation_error(VE::ValueOverflow);
         assert!(matches!(e, TxValidationError::ValueOverflow));
+
+        // An invalid tx with nothing to evaluate is UTXOS' PassedUnexpectedly.
+        let e = convert_validation_error(VE::InvalidTxHasNothingToEvaluate);
+        assert!(
+            matches!(
+                e,
+                TxValidationError::IsValidTagMismatch {
+                    declared: false,
+                    evaluated: true
+                }
+            ),
+            "InvalidTxHasNothingToEvaluate maps to the tag mismatch, got {e:?}"
+        );
 
         // IsValidTagMismatch (#522) must map 1:1 to the network variant so
         // the rejection reason is visible to the submitting client.

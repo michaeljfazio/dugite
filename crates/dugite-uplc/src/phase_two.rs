@@ -311,7 +311,7 @@ pub fn eval_phase_two_raw_for_era<O: RedeemerObserver>(
         .collect();
 
     let resolved_redeemers =
-        crate::redeemer_resolve::resolve_redeemers(&decoded.tx, &resolved_triples)?;
+        crate::redeemer_resolve::resolve_redeemers(&decoded.tx, &resolved_triples, major_pv)?;
 
     let initial_ex_budget = crate::machine::ExBudget {
         cpu: initial_budget.0 as i64,

@@ -603,3 +603,75 @@ async fn sibling_of_a_rejected_block_applies_beside_the_rejected_blocks_child() 
         "and the ledger applied it"
     );
 }
+
+/// Fork replay meets a substituted copy AFTER a valid prefix block. The prefix
+/// block and the substituted block's hash stay usable: neither is cached as
+/// invalid, the substituted bytes are gone, and when the honest copy arrives
+/// the branch through the prefix is adopted whole.
+///
+/// Haskell: a body that does not match its header is refused by BlockFetch
+/// (`blockMatchesHeader`, `ClientInterface.hs`) and never reaches chain
+/// selection, so `cdbInvalid` (`ChainSel.validateCandidate` /
+/// `addInvalidBlock`, keyed by header hash on a LEDGER failure only) never
+/// holds either hash.
+#[tokio::test(flavor = "multi_thread")]
+async fn substituted_copy_after_a_valid_prefix_blacklists_neither_block_and_the_honest_branch_is_adopted(
+) {
+    let mut h = Harness::new_with(PV, 40, dugite_storage::StorageConfig::default()).await;
+    let a = h.bootstrap(Era::Conway, PV).await;
+    let x = extend(&mut h, a.0 + 1, 2, a.1).await;
+
+    // The competing branch A -> P -> B -> E. P is more than the 5-slot Conway
+    // window after X, so it cannot win a tiebreak against X: it is a side fork.
+    let (p_slot, p_cbor) = h
+        .honest_leader_block(Era::Conway, PV, x.0 + 20, x.0 + 300, 2, a.1)
+        .await;
+    let p = h.deliver(&p_cbor).await;
+    assert_eq!(h.ledger_tip_point().await, point(x), "P is a side fork");
+    let (b_slot, b_honest, b_bad) = honest_and_substituted(&mut h, (p_slot, *p.hash()), 3).await;
+    let b = h.decode(&b_honest).unwrap();
+    let (e_slot, e_cbor) = h
+        .honest_leader_block(Era::Conway, PV, b_slot + 1, b_slot + 200, 4, *b.hash())
+        .await;
+    // B's copy is already stored, as one stored before the live path checked
+    // bodies before storage: only fork replay can catch it now.
+    let bad_block = h.decode(&b_bad).unwrap();
+    h.node
+        .chain_db
+        .write()
+        .await
+        .add_block(
+            *bad_block.hash(),
+            bad_block.slot(),
+            bad_block.block_number(),
+            *bad_block.prev_hash(),
+            b_bad,
+        )
+        .expect("store the copy");
+
+    // E makes A -> P -> B -> E the longest chain: the switch replays P (valid),
+    // then B (body does not bind).
+    let e = h.deliver(&e_cbor).await;
+    assert!(!h.is_marked_invalid(b.hash()).await, "B is not blacklisted");
+    assert!(!h.is_marked_invalid(p.hash()).await, "P is not blacklisted");
+    assert!(!h.is_marked_invalid(e.hash()).await, "E is not blacklisted");
+    assert!(
+        !h.node.chain_db.read().await.has_block(b.hash()),
+        "the substituted copy is removed"
+    );
+    assert!(
+        h.node.chain_db.read().await.has_block(p.hash()),
+        "the valid prefix block is kept"
+    );
+    assert_eq!(h.chain_db_tip_point().await, h.ledger_tip_point().await);
+
+    // The honest B arrives: A -> P -> B -> E is adopted whole.
+    h.deliver(&b_honest).await;
+    assert!(!h.is_marked_invalid(b.hash()).await);
+    assert_eq!(
+        h.ledger_tip_point().await,
+        point((e_slot, *e.hash())),
+        "the honest branch is adopted"
+    );
+    assert_eq!(h.chain_db_tip_point().await, h.ledger_tip_point().await);
+}
