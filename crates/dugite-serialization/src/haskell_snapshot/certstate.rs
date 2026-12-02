@@ -18,7 +18,7 @@ use crate::haskell_snapshot::cbor_utils::bounded_alloc_capacity;
 use crate::haskell_snapshot::cbor_utils::{
     decode_array_len, decode_bytes, decode_credential, decode_hash28, decode_hash28_set,
     decode_hash32, decode_int, decode_null, decode_rational, decode_text, decode_uint,
-    skip_cbor_value, MapReader,
+    expect_bls_key_nothing, skip_cbor_value, MapReader,
 };
 use crate::haskell_snapshot::types::{
     HaskellAccountState, HaskellCertState, HaskellCommitteeAuth, HaskellDRep, HaskellDRepState,
@@ -294,8 +294,8 @@ fn decode_pstate(data: &[u8]) -> Result<(HaskellPState, usize), SerializationErr
 /// If 10 fields are present, the last field (delegators set) is skipped. The
 /// cardano-node 11.2.x form is `array(11)`: it adds `spsBlsKey :: StrictMaybe
 /// BlsKeyState` right after `spsVrf` (cardano-ledger-core 1.22.0.0,
-/// `State/StakePool.hs` `EncCBOR StakePoolState` at rev 95b369053fd3), which is
-/// skipped here.
+/// `State/StakePool.hs` `EncCBOR StakePoolState` at rev 95b369053fd3). Only
+/// `SNothing` is accepted there; a registered BLS key is refused.
 fn decode_stake_pool_state(
     data: &[u8],
 ) -> Result<(HaskellStakePoolState, usize), SerializationError> {
@@ -313,10 +313,10 @@ fn decode_stake_pool_state(
     let (vrf_hash, n) = decode_hash32(&data[off..])?;
     off += n;
 
-    // (array(11) only) spsBlsKey: StrictMaybe BlsKeyState — skipped.
+    // (array(11) only) spsBlsKey: StrictMaybe BlsKeyState. Only `SNothing` is
+    // accepted: a registered key is refused, since the ledger has nowhere to carry it.
     if arr_len == 11 {
-        let n = skip_cbor_value(&data[off..])?;
-        off += n;
+        off += expect_bls_key_nothing(&data[off..], "StakePoolState")?;
     }
 
     // [1] pledge: uint
@@ -1144,10 +1144,6 @@ mod tests {
                 "11.2.x array(11), SNothing",
                 pool_state(11, Some(vec![0x80])),
             ),
-            (
-                "11.2.x array(11), SJust",
-                pool_state(11, Some(some_bls_key())),
-            ),
         ];
         for (name, bytes) in layouts {
             let (p, consumed) =
@@ -1160,6 +1156,18 @@ mod tests {
             assert_eq!(&p.reward_account[1..], &[0xBBu8; 28], "{name}");
             assert_eq!(p.deposit, 500_000, "{name}");
         }
+    }
+
+    /// A registered BLS key (`SJust BlsKeyState`) is refused, not skipped: dugite's
+    /// ledger has no field for it, so importing the pool would silently drop the key.
+    #[test]
+    fn stake_pool_state_refuses_a_registered_bls_key() {
+        let e = decode_stake_pool_state(&pool_state(11, Some(some_bls_key())))
+            .expect_err("a registered BLS key must be refused");
+        assert!(
+            e.to_string().contains("StakePoolState") && e.to_string().contains("BLS key"),
+            "{e}"
+        );
     }
 
     /// An `array(12)` is not any layout: refused, not guessed at.

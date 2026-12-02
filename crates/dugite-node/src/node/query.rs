@@ -3058,7 +3058,7 @@ mod tests {
     #[test]
     fn snapshot_stake_data_reports_unfiltered_delegator_facts() {
         let (snap, _, pool_q) = zero_stake_delegator_snapshot();
-        let data = build_snapshot_stake_data(&snap, &std::collections::HashSet::new());
+        let data = build_snapshot_stake_data(&snap);
         let q = data
             .pool_entries
             .iter()

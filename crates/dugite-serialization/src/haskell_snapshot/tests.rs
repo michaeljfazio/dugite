@@ -1538,7 +1538,8 @@ fn snapshot_pool_with_delegators_but_no_stake_keeps_its_delegator_facts() {
 /// built WRAPPED, as a real 11.2.2 state is (see the real-capture test below); the
 /// 11.0.1 case is three bare snapshots with `array(10)` pools. `SNothing` = `0x80`,
 /// `SJust x` = `0x81 <x>` (`encodeStrictMaybe`). Every field after the key must be
-/// read from the right offset.
+/// read from the right offset. A registered key (`SJust`) is refused: dugite's
+/// ledger cannot carry it (reject over skip).
 #[test]
 fn snapshot_pool_decodes_the_11_0_1_and_11_2_x_layouts() {
     let pool_id = [0x92u8; 28];
@@ -1592,10 +1593,6 @@ fn snapshot_pool_decodes_the_11_0_1_and_11_2_x_layouts() {
             "11.2.x wrapped, array(11), SNothing",
             build(11, Some(vec![0x80]), true),
         ),
-        (
-            "11.2.x wrapped, array(11), SJust",
-            build(11, Some(some_key), true),
-        ),
     ] {
         let (snaps, consumed) = decode_snapshots(&data).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(consumed, data.len(), "{name}");
@@ -1611,6 +1608,19 @@ fn snapshot_pool_decodes_the_11_0_1_and_11_2_x_layouts() {
             assert_eq!(&p.reward_account[1..], &[0xBBu8; 28], "{name}");
         }
     }
+
+    // A registered BLS key (`SJust BlsKeyState`) is REFUSED, not skipped: the ledger
+    // has nowhere to carry it, so importing it would silently drop it.
+    let e = decode_snapshots(&build(11, Some(some_key.clone()), true))
+        .expect_err("a pool with a registered BLS key must be refused");
+    assert!(
+        e.to_string().contains("StakePoolSnapShot") && e.to_string().contains("BLS key"),
+        "{e}"
+    );
+    // A StrictMaybe of length 2 is not a StrictMaybe.
+    let mut two = some_key.clone();
+    two[0] = 0x82;
+    assert!(decode_snapshots(&build(11, Some(two), true)).is_err());
 
     // A pool array(12) is neither layout.
     let mut bad = build(11, Some(vec![0x80]), true);

@@ -54,8 +54,8 @@
 use crate::error::SerializationError;
 use crate::haskell_snapshot::cbor_utils::{
     decode_array_len, decode_bytes, decode_credential, decode_hash28, decode_hash28_set,
-    decode_hash32, decode_null, decode_rational, decode_text, decode_uint, skip_cbor_value,
-    MapReader,
+    decode_hash32, decode_null, decode_rational, decode_text, decode_uint, expect_bls_key_nothing,
+    skip_cbor_value, MapReader,
 };
 use crate::haskell_snapshot::types::{
     HaskellRelay, HaskellSnapShot, HaskellSnapShotPool, HaskellSnapShots,
@@ -521,8 +521,8 @@ fn decode_legacy_snapshot_pool(
 /// 11-field cardano-node 11.2.x layout, which adds `spssBlsKey ::
 /// StrictMaybe BlsKeyState` between `spssVrf` and `spssPledge`
 /// (cardano-ledger-core 1.22.0.0; `State/SnapShots.hs` L280-294 at rev
-/// 95b369053fd3). The array length picks the layout; the BLS key is not
-/// carried by the ledger, so it is skipped.
+/// 95b369053fd3). The array length picks the layout. The BLS key is not carried
+/// by the ledger, so only `SNothing` is accepted; a registered key is refused.
 fn decode_new_snapshot_pool(
     data: &[u8],
     mut off: usize,
@@ -539,21 +539,8 @@ fn decode_new_snapshot_pool(
     off += n;
 
     // [2] spssSelfDelegatedOwners: tag(258)? array([bytes(28)])
-    let n = skip_set_tag(&data[off..])?;
+    let (self_delegated_owners, n) = decode_hash28_set(&data[off..], MAX_POOL_OWNERS)?;
     off += n;
-    let (owners_len, n) = decode_array_len(&data[off..])?;
-    off += n;
-    let owners_cap = super::cbor_utils::bounded_alloc_capacity(
-        owners_len,
-        MAX_POOL_OWNERS,
-        data.len().saturating_sub(off),
-    )?;
-    let mut self_delegated_owners = Vec::with_capacity(owners_cap);
-    for _ in 0..owners_len {
-        let (hash, n) = decode_hash28(&data[off..])?;
-        off += n;
-        self_delegated_owners.push(hash);
-    }
 
     // [3] spssSelfDelegatedOwnersStake: uint — skip
     let n = skip_cbor_value(&data[off..])?;
@@ -564,10 +551,10 @@ fn decode_new_snapshot_pool(
     off += n;
 
     // [5] (array(11) only) spssBlsKey: StrictMaybe BlsKeyState = array(0) |
-    // array(1)[BlsKeyState] — skipped.
+    // array(1)[BlsKeyState]. Only `SNothing` is accepted: a registered key is
+    // refused, since the ledger has nowhere to carry it.
     if arr_len == 11 {
-        let n = skip_cbor_value(&data[off..])?;
-        off += n;
+        off += expect_bls_key_nothing(&data[off..], "StakePoolSnapShot")?;
     }
 
     // [5|6] spssPledge: uint
