@@ -781,5 +781,9 @@ fn the_transition_epoch_is_the_first_skipped_boundary_that_adopts_the_era() {
         epoch.0, 2,
         "Conway starts at the trigger epoch 2, not 1 or 3"
     );
-    assert_eq!(ls.era_transition_log.len(), 1, "the log carries it too");
+    assert_eq!(
+        ls.era_starts,
+        vec![(Era::Conway, dugite_primitives::time::EpochNo(2))],
+        "the start is kept for the snapshot"
+    );
 }

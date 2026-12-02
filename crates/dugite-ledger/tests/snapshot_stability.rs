@@ -186,7 +186,12 @@ fn snapshot_format_hash_stability() {
     // genesis, which is the same version-41 layout, never released). The
     // fixture's Byron substate carries a two-signer window so the field is
     // inside this hash.
-    const EXPECTED_HASH: &str = "79b42d67159aa0cdd08016a9848deff6a2266a54825cc791d0d3172423150146";
+    //
+    // #1323 — SNAPSHOT_VERSION 41 -> 42. `LedgerStateSnapshot` gains
+    // `era_starts` (`Vec<(Era, EpochNo)>`, after `era`), the epoch each
+    // crossed-into era started in. #1099 had taken 41 first; this layout is
+    // both fields together, so it takes the next number.
+    const EXPECTED_HASH: &str = "96523131da92c22688906893269d0c6b7f5d7c0d7033a13c68007cafc457e8e8";
 
     if EXPECTED_HASH == "COMPUTE_ON_FIRST_RUN" {
         panic!(
@@ -237,7 +242,7 @@ fn snapshot_format_hash_stability() {
 /// code, so pinning a version number to it would have been pinning noise.
 #[test]
 fn snapshot_hash_is_pinned_to_the_current_snapshot_version() {
-    const EXPECTED_SNAPSHOT_VERSION: u8 = 41;
+    const EXPECTED_SNAPSHOT_VERSION: u8 = 42;
 
     assert_eq!(
         dugite_ledger::LedgerState::snapshot_version(),
@@ -310,6 +315,11 @@ fn snapshot_save_load_round_trip() {
     // Compare key fields
     assert_eq!(state.epoch, loaded.epoch);
     assert_eq!(state.era, loaded.era);
+    assert_eq!(
+        state.era_starts, loaded.era_starts,
+        "the era starts survive a snapshot round trip (#1323)"
+    );
+    assert!(!loaded.era_starts.is_empty(), "the fixture carries starts");
     assert_eq!(state.epochs.treasury, loaded.epochs.treasury);
     assert_eq!(state.epochs.reserves, loaded.epochs.reserves);
     assert_eq!(state.epoch_length, loaded.epoch_length);
