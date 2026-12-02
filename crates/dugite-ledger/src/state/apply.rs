@@ -22,8 +22,9 @@ use crate::eras::{EraRules, EraRulesImpl, RuleContext};
 use crate::ledger_seq::{BlockFieldsDelta, LedgerDelta};
 #[cfg(not(feature = "parallel-verification"))]
 use crate::plutus::evaluate_plutus_scripts;
+use crate::plutus::Phase2WorkItem;
 #[cfg(feature = "parallel-verification")]
-use crate::plutus::{capture_phase2_work_item, run_phase2_parallel, Phase2WorkItem};
+use crate::plutus::{capture_phase2_work_item, run_phase2_parallel};
 use crate::utxo_diff::UtxoDiff;
 use crate::validation::{calculate_ref_script_size, ValidationError};
 use dugite_primitives::block::{Block, Point};
@@ -59,11 +60,22 @@ fn phase2_collect_fatal_enabled() -> bool {
 }
 
 /// Operator survey switch, default OFF: `DUGITE_PHASE1_COUNT_AND_CONTINUE=1`
-/// applies a block whose transactions fail Phase-1 validation instead of
+/// applies a block whose transactions fail Phase-1 validation, or whose
+/// `is_valid` tag contradicts the Plutus evaluation of its scripts, instead of
 /// refusing it, and logs and counts every such transaction
 /// ([`PHASE1_DIVERGENCES_COUNTED`], exported as
-/// `dugite_phase1_divergences_counted_total`). One sync then lists every block
-/// the default would halt on, instead of stopping at the first.
+/// `dugite_phase1_divergences_counted_total`, and
+/// [`PHASE2_TAG_MISMATCHES_COUNTED`], exported as
+/// `dugite_phase2_tag_mismatches_counted_total`). One sync then lists every
+/// block the default would halt on, instead of stopping at the first.
+///
+/// A tag mismatch is Haskell `ValidationTagMismatch` (`FailedUnexpectedly` for
+/// `is_valid = true` with failing scripts, `PassedUnexpectedly` for
+/// `is_valid = false` with passing scripts). By default it refuses the block
+/// ([`LedgerError::ValidationTagMismatch`]). It is the only operator escape
+/// for a block dugite's evaluator contradicts: `DUGITE_PHASE2_APPLY_FATAL=0`
+/// covers the Phase-2 collection error only, because it would leave no trace in
+/// the database that the ledger may have diverged.
 ///
 /// "Phase-1" here is every validator error that is not a Phase-2 outcome. That
 /// includes the missing-redeemer and missing-script-witness failures of #1288
@@ -82,9 +94,9 @@ fn phase2_collect_fatal_enabled() -> bool {
 /// may hold the effects of blocks the chain rejects.
 ///
 /// It is narrower than `DUGITE_TRUSTED_CATCHUP=1`, which skips validation of
-/// fetched blocks entirely: every block is still validated, Phase-2 handling
-/// (including the block-fatal collection error) is unchanged, and decode,
-/// header and body checks still refuse. Read once per process.
+/// fetched blocks entirely: every block is still validated, the block-fatal
+/// Phase-2 collection error is unchanged, and decode, header and body checks
+/// still refuse. Read once per process.
 pub fn phase1_count_and_continue_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -96,7 +108,8 @@ pub fn phase1_count_and_continue_enabled() -> bool {
         if on {
             warn!(
                 "DUGITE_PHASE1_COUNT_AND_CONTINUE is set: a fetched block whose \
-                 transactions fail Phase-1 validation is APPLIED, and each failure is \
+                 transactions fail Phase-1 validation, or whose is_valid tag contradicts \
+                 the Plutus evaluation of their scripts, is APPLIED, and each failure is \
                  logged and counted. cardano-node refuses such a block; this ledger may \
                  diverge from the chain. Use it only to survey a chain, and discard the \
                  database if anything was counted."
@@ -121,6 +134,14 @@ pub fn parse_count_and_continue_switch(value: Option<&str>) -> bool {
 pub static PHASE1_DIVERGENCES_COUNTED: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// Phase-2 `is_valid` tag mismatches of confirmed-block transactions counted
+/// under [`phase1_count_and_continue_enabled`] (either polarity). As for
+/// [`PHASE1_DIVERGENCES_COUNTED`], a counted transaction's block is normally
+/// applied but may still be refused for another reason, so this counts
+/// mismatches, not applied blocks. Always 0 by default.
+pub static PHASE2_TAG_MISMATCHES_COUNTED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// The file the first counted Phase-1 failure writes into the database
 /// directory: the database has been surveyed with hits, and its ledger may
 /// have diverged. The node refuses to start on it without the switch.
@@ -137,16 +158,17 @@ pub fn set_phase1_survey_database(database_path: &std::path::Path) {
 }
 
 /// Write the taint marker, once per process, naming the first counted failure.
-fn mark_phase1_survey_taint(tx_hash: &str, slot: u64) {
+/// `what` completes "transaction X (slot N) ...".
+fn mark_phase1_survey_taint(tx_hash: &str, slot: u64, what: &str) {
     static WRITTEN: std::sync::Once = std::sync::Once::new();
     WRITTEN.call_once(|| {
         let Some(path) = PHASE1_SURVEY_TAINT_PATH.get() else {
             return;
         };
         let body = format!(
-            "A block whose transaction {tx_hash} (slot {slot}) fails Phase-1 validation was \
-             applied under DUGITE_PHASE1_COUNT_AND_CONTINUE=1. This database's ledger may \
-             diverge from the chain: discard it and resync.\n"
+            "A block whose transaction {tx_hash} (slot {slot}) {what} was applied under \
+             DUGITE_PHASE1_COUNT_AND_CONTINUE=1. This database's ledger may diverge from the \
+             chain: discard it and resync.\n"
         );
         if let Err(e) = std::fs::write(path, body) {
             error!(
@@ -172,6 +194,88 @@ fn is_phase2_outcome_error(e: &ValidationError) -> bool {
     )
 }
 
+/// How a confirmed transaction's `is_valid` tag contradicts the Plutus
+/// evaluation of its scripts (Haskell `TagMismatchDescription`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TagMismatch {
+    /// `is_valid = true`, but the scripts fail (`FailedUnexpectedly`). Carries
+    /// the evaluator's message.
+    FailedUnexpectedly(String),
+    /// `is_valid = false`, but the scripts pass (`PassedUnexpectedly`).
+    PassedUnexpectedly,
+}
+
+/// The tag mismatch, if any, that a transaction's Phase-2 evaluation result
+/// shows. Only a script EVALUATION outcome speaks to the tag: a collection
+/// error (`CollectErrors`, decided by the callers) and a dugite CEK panic
+/// (`EvalPanic`, not an outcome Haskell has) are neither a pass nor a fail,
+/// so they never yield a mismatch here.
+///
+/// Haskell, cardano-ledger 95b369053fd3 (the node 11.2.x ledger):
+/// `Babbage/Rules/Utxos.hs` L139-155 `expectScriptsToPass` (Conway
+/// `conwayEvalScriptsTxValid` calls it, `Conway/Rules/Utxos.hs` L248) raises
+/// `ValidationTagMismatch (IsValid True) (FailedUnexpectedly …)` on `Fails`;
+/// L201-215 `babbageEvalScriptsTxInvalid` raises
+/// `ValidationTagMismatch (IsValid False) PassedUnexpectedly` on `Passes`.
+#[cfg(any(feature = "parallel-verification", test))]
+fn phase2_tag_mismatch(
+    is_valid: bool,
+    result: &Result<(), crate::plutus::PlutusError>,
+) -> Option<TagMismatch> {
+    match (is_valid, result) {
+        (true, Err(crate::plutus::PlutusError::EvalFailed(msg))) => {
+            Some(TagMismatch::FailedUnexpectedly(msg.clone()))
+        }
+        (false, Ok(())) => Some(TagMismatch::PassedUnexpectedly),
+        _ => None,
+    }
+}
+
+/// Decide what a block apply does with a tag mismatch of a transaction of a
+/// block received from a peer (#1188: both polarities used to be logged and
+/// trusted, which let a block producer spend a script-locked UTxO with a failing
+/// script, or take the collateral for a passing one): refuse the block, as Haskell does (the
+/// `ValidationTagMismatch` is a `UTXOS` predicate failure, so `LEDGER`,
+/// `LEDGERS` and `BBODY` fail and `applyBlockEither` returns `Left`), unless
+/// the operator survey switch is on, which logs, counts and applies the block
+/// as tagged.
+fn reject_or_count_tag_mismatch(
+    block: &Block,
+    tx: &dugite_primitives::transaction::Transaction,
+    mismatch: TagMismatch,
+    count_and_continue: bool,
+) -> Result<(), LedgerError> {
+    let (block_flag, detail) = match &mismatch {
+        TagMismatch::FailedUnexpectedly(msg) => (true, format!("FailedUnexpectedly: {msg}")),
+        TagMismatch::PassedUnexpectedly => (false, "PassedUnexpectedly".to_string()),
+    };
+    if !count_and_continue {
+        return Err(LedgerError::ValidationTagMismatch {
+            slot: block.slot().0,
+            tx_hash: tx.hash.to_hex(),
+            block_flag,
+            eval_result: !block_flag,
+            detail,
+        });
+    }
+    PHASE2_TAG_MISMATCHES_COUNTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    mark_phase1_survey_taint(
+        &tx.hash.to_hex(),
+        block.slot().0,
+        "contradicts its is_valid tag (ValidationTagMismatch)",
+    );
+    error!(
+        tx_hash = %tx.hash.to_hex(),
+        slot = block.slot().0,
+        block = block.block_number().0,
+        era = ?block.era,
+        is_valid = block_flag,
+        mismatch = %detail,
+        "Phase-2 is_valid tag mismatch on confirmed block (count-and-continue)"
+    );
+    Ok(())
+}
+
 /// Decide what a `ValidateAll` block apply does with the validator's errors
 /// for one transaction of a block received from a peer.
 ///
@@ -193,12 +297,13 @@ fn is_phase2_outcome_error(e: &ValidationError) -> bool {
 /// is wrong. Sources: cardano-ledger `f649f975`, ouroboros-consensus
 /// 4.2.1.0 `82ecba32`.
 ///
-/// Phase-2 outcomes keep their existing apply-time semantics: a Babbage+
-/// collection error is block-fatal (Haskell `UtxosFailure (CollectErrors …)`,
-/// raised for either tag), while an `is_valid` disagreement with dugite's CEK
-/// and a CEK panic are logged. Haskell rejects a tag mismatch too
-/// (`ValidationTagMismatch`); tolerating it here is a separate decision about
-/// the evaluator's maturity and is not changed by this function.
+/// Phase-2 outcomes: a Babbage+ collection error is block-fatal (Haskell
+/// `UtxosFailure (CollectErrors …)`, raised for either tag), and so is an
+/// `is_valid` disagreement with the evaluation (Haskell
+/// `ValidationTagMismatch`, see [`phase2_tag_mismatch`]) unless the survey
+/// switch counts it. A CEK panic, and a collection error that is not fatal here
+/// (an Alonzo block, `DUGITE_PHASE2_APPLY_FATAL=0`), are neither a pass nor a
+/// fail of the scripts: they are logged and the block is trusted.
 fn reject_or_tolerate_confirmed_tx_errors(
     block: &Block,
     tx: &dugite_primitives::transaction::Transaction,
@@ -224,7 +329,11 @@ fn reject_or_tolerate_confirmed_tx_errors_with(
         let err_str: Vec<String> = errors.iter().map(|e| e.to_string()).collect();
         if count_and_continue {
             PHASE1_DIVERGENCES_COUNTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            mark_phase1_survey_taint(&tx.hash.to_hex(), block.slot().0);
+            mark_phase1_survey_taint(
+                &tx.hash.to_hex(),
+                block.slot().0,
+                "fails Phase-1 validation",
+            );
             error!(
                 tx_hash = %tx.hash.to_hex(),
                 slot = block.slot().0,
@@ -264,27 +373,30 @@ fn reject_or_tolerate_confirmed_tx_errors_with(
                     error: e.to_string(),
                 });
             }
-            ValidationError::ScriptFailed(msg) => {
-                warn!(
-                    tx_hash = %tx.hash.to_hex(),
-                    slot = block.slot().0,
-                    error = %msg,
-                    "Plutus evaluation divergence: uplc says scripts fail but block \
-                     is_valid=true on-chain — trusting on-chain consensus"
-                );
-            }
-            ValidationError::IsValidTagMismatch { .. } => {
-                warn!(
-                    tx_hash = %tx.hash.to_hex(),
-                    slot = block.slot().0,
-                    "Plutus evaluation divergence: uplc says scripts PASS but block \
-                     is_valid=false on-chain — trusting on-chain consensus (tx applied \
-                     as invalid; dugite CEK over-permissive)"
-                );
-            }
+            // `is_valid = true` and the scripts fail. The validator raises this
+            // only for a tx it evaluated itself (a build without
+            // `parallel-verification`); the parallel build decides it in
+            // `apply_phase2_outcomes`.
+            ValidationError::ScriptFailed(msg) => reject_or_count_tag_mismatch(
+                block,
+                tx,
+                TagMismatch::FailedUnexpectedly(msg.clone()),
+                count_and_continue,
+            )?,
+            // `is_valid = false` and the scripts pass. The caller strips this
+            // for an `is_valid = false` tx (its Phase-2 verdict is decided by
+            // the branch after Phase-1), so it only arrives here from a caller
+            // that does not: refuse it all the same.
+            ValidationError::IsValidTagMismatch { .. } => reject_or_count_tag_mismatch(
+                block,
+                tx,
+                TagMismatch::PassedUnexpectedly,
+                count_and_continue,
+            )?,
             other => {
                 // Alonzo collection error (time translation never arms the
-                // horizon there) or a dugite-CEK panic.
+                // horizon there) or a dugite-CEK panic: the scripts neither
+                // passed nor failed, so there is no tag to contradict.
                 warn!(
                     tx_hash = %tx.hash.to_hex(),
                     slot = block.slot().0,
@@ -299,8 +411,9 @@ fn reject_or_tolerate_confirmed_tx_errors_with(
 }
 
 /// Apply the result of a block's Phase-2 (Plutus) evaluation: convert the
-/// per-tx [`Phase2Outcome`]s into the block-fatal rejection decision (Babbage+
-/// collection error) or a divergence warning, exactly as Step 8d does inline.
+/// per-tx [`Phase2Outcome`]s into the block-fatal rejection decision (a
+/// Babbage+ collection error, or an `is_valid` tag that contradicts the
+/// evaluation), exactly as Step 8d does inline.
 ///
 /// Extracted so the deferred bulk-sync path can reproduce the identical
 /// fatality decision after pooling+evaluating work items across many blocks
@@ -308,12 +421,26 @@ fn reject_or_tolerate_confirmed_tx_errors_with(
 /// `(block, outcomes)`** — it mutates no ledger state (state is already applied
 /// in Step 8b), so deferring *when* it runs cannot change *what* it decides.
 ///
-/// Returns `Err(Phase2CollectErrors)` for a block-fatal collection error and
-/// `Ok(())` otherwise (logging is_valid divergences warn-and-trust).
+/// Returns `Err(Phase2CollectErrors)` for a block-fatal collection error,
+/// `Err(ValidationTagMismatch)` for a tag mismatch (either polarity) and
+/// `Ok(())` otherwise. Under the survey switch
+/// ([`phase1_count_and_continue_enabled`]) a tag mismatch is counted and the
+/// block continues.
 #[cfg(feature = "parallel-verification")]
 pub fn apply_phase2_outcomes(
     block: &Block,
     outcomes: Vec<crate::plutus::Phase2Outcome>,
+) -> Result<(), LedgerError> {
+    apply_phase2_outcomes_with(block, outcomes, phase1_count_and_continue_enabled())
+}
+
+/// [`apply_phase2_outcomes`] with the survey switch passed in, so both settings
+/// are testable in one process.
+#[cfg(feature = "parallel-verification")]
+fn apply_phase2_outcomes_with(
+    block: &Block,
+    outcomes: Vec<crate::plutus::Phase2Outcome>,
+    count_and_continue: bool,
 ) -> Result<(), LedgerError> {
     for outcome in outcomes {
         // Look up the transaction by index. Duplicate txs were skipped during
@@ -322,7 +449,7 @@ pub fn apply_phase2_outcomes(
             Some(t) => t,
             None => continue,
         };
-        // #733: a phase-2 COLLECTION error is block-fatal in Babbage+ regardless
+        // A phase-2 COLLECTION error is block-fatal in Babbage+ regardless
         // of the is_valid tag — Haskell raises `UtxosFailure (CollectErrors …)`
         // before any script runs, so every honest node rejects this block.
         // Carve-outs: CEK panics (not a Haskell error class — correction 3) and
@@ -354,41 +481,46 @@ pub fn apply_phase2_outcomes(
                 });
             }
         }
-        if outcome.is_valid {
-            // is_valid=true: phase-2 failure is a ScriptFailed on a confirmed
-            // block — log a warning and trust on-chain consensus.
-            if let Err(e) = outcome.result {
-                warn!(
+        // The scripts ran to a verdict that the tag contradicts: the block is
+        // invalid on every honest node. The tx was already applied as tagged in
+        // Step 8b, so under the survey switch the ledger continues exactly as it
+        // did when this was warn-and-trust. The dump written by
+        // `run_phase2_parallel` (`DUGITE_PHASE2_DUMP_DIR`) is the offline repro
+        // for a CEK that is over-permissive (`is_valid=false`) or over-strict
+        // (`is_valid=true`).
+        if let Some(mismatch) = phase2_tag_mismatch(outcome.is_valid, &outcome.result) {
+            reject_or_count_tag_mismatch(block, tx, mismatch, count_and_continue)?;
+            continue;
+        }
+        // The scripts failed and the tag says `is_valid = false`: the evaluation
+        // COMPLETED and agrees with the chain (Haskell `babbageEvalScriptsTxInvalid`
+        // on `Fails`), the expected shape of every such transaction. It is not a
+        // "could not complete", and logging it as one buried the evaluations that
+        // really could not finish. (`is_valid = true` with failing scripts is a
+        // mismatch, decided above.)
+        if !outcome.is_valid {
+            if let Err(crate::plutus::PlutusError::EvalFailed(msg)) = &outcome.result {
+                debug!(
                     tx_hash = %tx.hash.to_hex(),
                     slot = block.slot().0,
-                    error = %e,
-                    "Plutus evaluation divergence (parallel): uplc says scripts fail \
-                     but block is_valid=true on-chain — trusting on-chain consensus"
+                    error = %msg,
+                    "Phase-2 scripts failed as the is_valid=false tag says"
                 );
+                continue;
             }
-        } else {
-            // is_valid=false: the producer's scripts failed on-chain (collateral
-            // consumed). dugite's CEK says they pass — a Phase-2 evaluation
-            // divergence. On a block received via ChainSync the is_valid flag is
-            // CONSENSUS TRUTH: honest (Haskell) nodes enforce it with a correct
-            // CEK, so any block on the selected chain carries a genuine flag and
-            // the divergence is a dugite-CEK bug, not collateral theft. The tx
-            // was ALREADY applied as invalid (collateral consumed, no outputs) in
-            // Step 8b, so the ledger state is byte-exact regardless. Trust the
-            // on-chain flag and log the divergence (symmetric with the
-            // is_valid=true branch above) instead of hard-halting the whole sync.
-            // The DUGITE_PHASE2_DUMP_DIR repro was captured in
-            // run_phase2_parallel for offline CEK root-causing.
-            if outcome.result.is_ok() {
-                warn!(
-                    tx_hash = %tx.hash.to_hex(),
-                    slot = block.slot().0,
-                    "Plutus evaluation divergence (parallel): uplc says scripts PASS \
-                     but block is_valid=false on-chain — trusting on-chain consensus \
-                     (tx applied as invalid; dugite CEK over-permissive — see \
-                     DUGITE_PHASE2_DUMP_DIR)"
-                );
-            }
+        }
+        // No verdict: a collection error that was not fatal above (an Alonzo
+        // block, an incomplete UTxO, or `DUGITE_PHASE2_APPLY_FATAL=0`). The
+        // scripts neither passed nor failed, so no tag is contradicted.
+        if let Err(e) = outcome.result {
+            warn!(
+                tx_hash = %tx.hash.to_hex(),
+                slot = block.slot().0,
+                is_valid = outcome.is_valid,
+                error = %e,
+                "Phase-2 evaluation could not complete on a confirmed block — \
+                 trusting on-chain consensus"
+            );
         }
     }
     Ok(())
@@ -1360,6 +1492,10 @@ impl LedgerState {
         // with a zero-allocation Vec and let it grow on demand.
         #[cfg(feature = "parallel-verification")]
         let mut phase2_work_items: Vec<Phase2WorkItem> = Vec::new();
+        // Without `parallel-verification` Phase-2 runs inline in the per-tx loop
+        // and nothing is ever captured: the (empty) vec only types the return.
+        #[cfg(not(feature = "parallel-verification"))]
+        let phase2_work_items: Vec<Phase2WorkItem> = Vec::new();
         // Activate the phase-2 skip flag only in ValidateAll mode (the only
         // mode that calls `validate_transaction_with_context`). In ApplyOnly
         // mode, the flag would never be read, but we still set it for safety.
@@ -1977,22 +2113,17 @@ impl LedgerState {
                             self.epochs.protocol_params.protocol_version_major as u32,
                         );
                         match &eval_result {
-                            Ok(()) => {
-                                // Phase-2 divergence on a confirmed block: the
-                                // on-chain is_valid=false flag is consensus truth
-                                // (see the parallel branch in Step 8d for the full
-                                // rationale). Trust it, log, and fall through to
-                                // Step 8b which applies the tx as invalid — keeping
-                                // the ledger state byte-exact — instead of halting
-                                // the sync.
-                                warn!(
-                                    tx_hash = %tx.hash.to_hex(),
-                                    slot = block.slot().0,
-                                    "Plutus evaluation divergence: uplc says scripts PASS but block \
-                                     is_valid=false on-chain — trusting on-chain consensus (tx applied \
-                                     as invalid; dugite CEK over-permissive)"
-                                );
-                            }
+                            // `is_valid = false` but the scripts pass: Haskell
+                            // `ValidationTagMismatch … PassedUnexpectedly`,
+                            // block-fatal (the survey switch counts it and
+                            // falls through to Step 8b, which applies the tx as
+                            // invalid).
+                            Ok(()) => reject_or_count_tag_mismatch(
+                                block,
+                                tx,
+                                TagMismatch::PassedUnexpectedly,
+                                phase1_count_and_continue_enabled(),
+                            )?,
                             Err(e)
                                 if e.is_collect_error()
                                     && block.era >= Era::Babbage
@@ -2280,9 +2411,10 @@ impl LedgerState {
         // in parallel via rayon. Results are collected in tx_idx order (rayon
         // `par_iter` + `sort_by_key` in `run_phase2_parallel`).
         //
-        // Error semantics (per-result):
-        //   is_valid=true  → ScriptFailed warning (trusting on-chain consensus)
-        //   is_valid=false → ValidationTagMismatch → early-return Err (fatal)
+        // Error semantics (per-result), see `apply_phase2_outcomes`:
+        //   is_valid=true,  scripts fail → ValidationTagMismatch (FailedUnexpectedly), Err (fatal)
+        //   is_valid=false, scripts pass → ValidationTagMismatch (PassedUnexpectedly), Err (fatal)
+        //   collection error (Babbage+)  → Phase2CollectErrors, Err (fatal)
         //
         // This mirrors the sequential path exactly: same checks, same error
         // precedence, same result per transaction. The fingerprint is unaffected
@@ -2422,6 +2554,8 @@ impl LedgerState {
         // In deferred mode return the captured Phase-2 work items (possibly
         // empty for ApplyOnly / Byron / script-free blocks); the inline path
         // already drained them above and returns an empty vec.
+        #[cfg(not(feature = "parallel-verification"))]
+        let mut phase2_work_items = phase2_work_items;
         Ok(if defer_phase2 {
             std::mem::take(&mut phase2_work_items)
         } else {
@@ -5168,8 +5302,16 @@ mod tests {
             reject_or_tolerate_confirmed_tx_errors(&block, &tx, vec![phase1()]),
             Err(LedgerError::BlockTxValidationFailed { .. })
         ));
-        // Phase-2 tolerances are unchanged by this fix.
-        assert!(reject_or_tolerate_confirmed_tx_errors(&block, &tx, vec![script()]).is_ok());
+        // A script failure on an `is_valid = true` tx is a tag mismatch: block-fatal.
+        assert!(matches!(
+            reject_or_tolerate_confirmed_tx_errors(&block, &tx, vec![script()]),
+            Err(LedgerError::ValidationTagMismatch {
+                block_flag: true,
+                eval_result: false,
+                ..
+            })
+        ));
+        // A CEK panic is neither a pass nor a fail of the scripts: still tolerated.
         assert!(reject_or_tolerate_confirmed_tx_errors(
             &block,
             &tx,
@@ -5183,6 +5325,74 @@ mod tests {
                 vec![ValidationError::Phase2CollectError("c".to_string())]
             ),
             Err(LedgerError::Phase2CollectErrors { .. })
+        ));
+    }
+
+    /// A dugite-uplc `Internal` error is a bug in the evaluator, not a verdict on
+    /// the script, however `run_cek` wraps it. It takes the CEK-panic path: at
+    /// apply it is trusted in BOTH polarities (never a tag mismatch, never
+    /// counted), and at admission it rejects both polarities. A genuine script
+    /// error (`MachineError`) is still a failure.
+    #[test]
+    fn test_uplc_internal_error_takes_the_panic_path_not_a_tag_verdict() {
+        use crate::plutus::{classify_phase_two_error, PlutusError};
+        use crate::validation::phase2_admission_error;
+        use dugite_uplc::phase_two::PhaseTwoError as PT;
+        use dugite_uplc::UplcError as UE;
+        use std::sync::atomic::Ordering;
+
+        let tx = make_simple_tx(0x13, vec![], vec![make_output(1_000_000)], 0);
+        let block = make_test_block(Era::Conway, 100, 1, 10, 0, vec![tx]);
+        let counted = || PHASE2_TAG_MISMATCHES_COUNTED.load(Ordering::Relaxed);
+        let before = counted();
+
+        let injected = [
+            PT::ScriptEvaluationFailed(UE::Internal("invariant".into())),
+            PT::ScriptEvaluationFailedWithLogs {
+                error: UE::Internal("invariant".into()),
+                logs: vec!["t".into()],
+            },
+        ];
+        for e in &injected {
+            for is_valid in [true, false] {
+                let class = classify_phase_two_error(e, e.to_string());
+                assert!(
+                    matches!(class, PlutusError::EvalPanic(_)),
+                    "{e:?}: {class:?}"
+                );
+                // Apply: trusted, never a tag mismatch, never fatal.
+                #[cfg(feature = "parallel-verification")]
+                {
+                    let oc = crate::plutus::Phase2Outcome {
+                        tx_idx: 0,
+                        is_valid,
+                        result: Err(class),
+                        utxo_complete: true,
+                    };
+                    assert!(
+                        apply_phase2_outcomes_with(&block, vec![oc], false).is_ok(),
+                        "{e:?} is_valid={is_valid}"
+                    );
+                }
+                // Admission: rejected, as a panic, in both polarities.
+                let class = classify_phase_two_error(e, e.to_string());
+                assert!(
+                    matches!(
+                        phase2_admission_error(is_valid, &Err(class)),
+                        Some(ValidationError::Phase2EvalPanic(_))
+                    ),
+                    "{e:?} is_valid={is_valid}"
+                );
+            }
+        }
+        assert_eq!(counted(), before, "an internal error is not a tag mismatch");
+        let _ = &block;
+
+        // A genuine script error is unchanged.
+        let machine = PT::ScriptEvaluationFailed(UE::MachineError("x".into()));
+        assert!(matches!(
+            classify_phase_two_error(&machine, machine.to_string()),
+            PlutusError::EvalFailed(_)
         ));
     }
 
@@ -5249,7 +5459,10 @@ mod tests {
         ));
         assert_eq!(counted(), before + 2);
 
-        // A tx with only Phase-2 outcomes is not a Phase-1 divergence.
+        // A tx with only Phase-2 outcomes is not a Phase-1 divergence: its tag
+        // mismatch is counted by the Phase-2 counter, not this one.
+        let tags = || PHASE2_TAG_MISMATCHES_COUNTED.load(Ordering::Relaxed);
+        let tags_before = tags();
         assert!(reject_or_tolerate_confirmed_tx_errors_with(
             &block,
             &tx,
@@ -5258,6 +5471,67 @@ mod tests {
         )
         .is_ok());
         assert_eq!(counted(), before + 2);
+        assert_eq!(tags(), tags_before + 1);
+    }
+
+    /// The tag-mismatch survey switch: off by default, where the mismatch refuses
+    /// the block and nothing is counted. On, it is counted and the block continues.
+    /// A CEK panic and a non-fatal collection error are not a mismatch, so they
+    /// are never counted.
+    #[test]
+    fn test_tag_mismatch_is_fatal_by_default_and_counted_under_the_survey_switch() {
+        use std::sync::atomic::Ordering;
+        let block = make_test_block(Era::Conway, 1_000, 1, 9, 0, vec![]);
+        let tx = make_simple_tx(0x69, vec![], vec![], 0);
+        let fails = || TagMismatch::FailedUnexpectedly("script returned Error".to_string());
+        let counted = || PHASE2_TAG_MISMATCHES_COUNTED.load(Ordering::Relaxed);
+
+        for mismatch in [fails(), TagMismatch::PassedUnexpectedly] {
+            let before = counted();
+            let flag = matches!(mismatch, TagMismatch::FailedUnexpectedly(_));
+            match reject_or_count_tag_mismatch(&block, &tx, mismatch.clone(), false) {
+                Err(LedgerError::ValidationTagMismatch {
+                    block_flag,
+                    eval_result,
+                    detail,
+                    slot,
+                    ..
+                }) => {
+                    assert_eq!(block_flag, flag);
+                    assert_eq!(eval_result, !flag);
+                    assert_eq!(slot, 1_000);
+                    assert!(detail.starts_with(if flag {
+                        "FailedUnexpectedly"
+                    } else {
+                        "PassedUnexpectedly"
+                    }));
+                }
+                other => panic!("{mismatch:?}: expected ValidationTagMismatch, got {other:?}"),
+            }
+            assert_eq!(counted(), before, "nothing is counted by default");
+            assert!(reject_or_count_tag_mismatch(&block, &tx, mismatch, true).is_ok());
+            assert_eq!(counted(), before + 1);
+        }
+
+        // Only a script EVALUATION outcome yields a mismatch.
+        use crate::plutus::PlutusError as PE;
+        let failed = Err(PE::EvalFailed("boom".to_string()));
+        let panicked = Err(PE::EvalPanic("p".to_string()));
+        let collect = Err(PE::CollectError("c".to_string()));
+        assert_eq!(
+            phase2_tag_mismatch(true, &failed),
+            Some(TagMismatch::FailedUnexpectedly("boom".to_string()))
+        );
+        assert_eq!(phase2_tag_mismatch(false, &failed), None);
+        assert_eq!(phase2_tag_mismatch(true, &Ok(())), None);
+        assert_eq!(
+            phase2_tag_mismatch(false, &Ok(())),
+            Some(TagMismatch::PassedUnexpectedly)
+        );
+        for tag in [true, false] {
+            assert_eq!(phase2_tag_mismatch(tag, &panicked), None);
+            assert_eq!(phase2_tag_mismatch(tag, &collect), None);
+        }
     }
 
     /// The typed `ByronTxOutInContext` is a collection error like
@@ -5556,10 +5830,11 @@ mod tests {
     /// by the inline drain (Step 8d) and the cross-block deferred/pooled path
     /// (`apply_block_defer_phase2` → `run_phase2_parallel_pooled` →
     /// `apply_phase2_outcomes`). Deferring *when* Plutus runs must not change
-    /// *what* it decides, so this locks the exact per-outcome semantics: only a
-    /// Babbage+ CollectError with all inputs resolved is block-fatal; panics,
-    /// partial-replay gaps, the Alonzo era, and genuine script failures all
-    /// warn-and-trust. (#733 carve-outs.)
+    /// *what* it decides, so this locks the exact per-outcome semantics: a
+    /// Babbage+ CollectError with all inputs resolved, and an `is_valid` tag that
+    /// contradicts the script verdict, are block-fatal; panics, partial-replay
+    /// gaps and the Alonzo era's collection errors warn-and-trust. (#733
+    /// carve-outs.)
     #[cfg(feature = "parallel-verification")]
     #[test]
     fn deferred_phase2_fatality_decision_matches_semantics() {
@@ -5610,14 +5885,200 @@ mod tests {
         )
         .is_ok());
 
-        // (5) Genuine script failure on is_valid=true → warn-and-trust, NOT fatal.
-        assert!(apply_phase2_outcomes(
-            &conway,
-            vec![oc(Err(PlutusError::EvalFailed("x".into())), true)]
-        )
-        .is_ok());
+        // (5) Script failure on is_valid=true → ValidationTagMismatch, BLOCK-FATAL.
+        assert!(
+            matches!(
+                apply_phase2_outcomes(
+                    &conway,
+                    vec![oc(Err(PlutusError::EvalFailed("x".into())), true)]
+                ),
+                Err(LedgerError::ValidationTagMismatch {
+                    block_flag: true,
+                    ..
+                })
+            ),
+            "is_valid=true with failing scripts must be block-fatal"
+        );
 
         // (6) All scripts pass → Ok.
         assert!(apply_phase2_outcomes(&conway, vec![oc(Ok(()), true)]).is_ok());
+    }
+
+    /// The tag-mismatch verdict of the deferred path, both polarities and both
+    /// settings of the survey switch, in every era a Plutus script can run in:
+    /// the verdict does not depend on the era (Alonzo's `alonzoEvalScriptsTxValid`
+    /// and `alonzoEvalScriptsTxInvalid` raise the same `ValidationTagMismatch`).
+    #[cfg(feature = "parallel-verification")]
+    #[test]
+    fn deferred_phase2_tag_mismatch_is_fatal_in_both_polarities_unless_counted() {
+        use crate::plutus::{Phase2Outcome, PlutusError};
+        use std::sync::atomic::Ordering;
+
+        let tx = make_simple_tx(0x12, vec![], vec![make_output(1_000_000)], 0);
+        let counted = || PHASE2_TAG_MISMATCHES_COUNTED.load(Ordering::Relaxed);
+        let oc = |is_valid, result| Phase2Outcome {
+            tx_idx: 0,
+            is_valid,
+            result,
+            utxo_complete: true,
+        };
+        for (era, pv) in [(Era::Alonzo, 6), (Era::Babbage, 8), (Era::Conway, 10)] {
+            let block = make_test_block(era, 100, 1, pv, 0, vec![tx.clone()]);
+
+            // (is_valid, scripts fail) pairs that CONTRADICT the tag.
+            for (is_valid, fails) in [(true, true), (false, false)] {
+                let result = || {
+                    if fails {
+                        Err(PlutusError::EvalFailed("x".into()))
+                    } else {
+                        Ok(())
+                    }
+                };
+                let before = counted();
+                let refused =
+                    apply_phase2_outcomes_with(&block, vec![oc(is_valid, result())], false);
+                assert!(
+                    matches!(
+                        refused,
+                        Err(LedgerError::ValidationTagMismatch { block_flag, .. })
+                            if block_flag == is_valid
+                    ),
+                    "{era:?} is_valid={is_valid}: expected a block-fatal tag mismatch, got {refused:?}"
+                );
+                assert_eq!(counted(), before, "nothing is counted by default");
+
+                assert!(
+                    apply_phase2_outcomes_with(&block, vec![oc(is_valid, result())], true).is_ok(),
+                    "{era:?} is_valid={is_valid}: the survey switch continues"
+                );
+                assert_eq!(counted(), before + 1, "{era:?} is_valid={is_valid}");
+            }
+
+            // The AGREEING pairs and the no-verdict outcomes are never a mismatch.
+            let before = counted();
+            for (is_valid, result) in [
+                (true, Ok(())),
+                (false, Err(PlutusError::EvalFailed("x".into()))),
+                (true, Err(PlutusError::EvalPanic("p".into()))),
+                (false, Err(PlutusError::EvalPanic("p".into()))),
+                (true, Err(PlutusError::CollectError("c".into()))),
+                (false, Err(PlutusError::CollectError("c".into()))),
+            ] {
+                let label = format!("{era:?} is_valid={is_valid} {result:?}");
+                let r = if era >= Era::Babbage
+                    && matches!(result, Err(PlutusError::CollectError(_)))
+                {
+                    // Babbage+ collection errors are block-fatal, but as a collection error.
+                    let r = apply_phase2_outcomes_with(&block, vec![oc(is_valid, result)], false);
+                    assert!(
+                        matches!(r, Err(LedgerError::Phase2CollectErrors { .. })),
+                        "{label}: {r:?}"
+                    );
+                    continue;
+                } else {
+                    apply_phase2_outcomes_with(&block, vec![oc(is_valid, result)], false)
+                };
+                assert!(r.is_ok(), "{label}: {r:?}");
+            }
+            assert_eq!(
+                counted(),
+                before,
+                "{era:?}: agreeing outcomes count nothing"
+            );
+        }
+    }
+
+    /// The "could not complete" WARN is for an evaluation that did not finish:
+    /// a collection error that is not block-fatal (an Alonzo block, an
+    /// incomplete UTxO), for either tag. A completed evaluation that agrees
+    /// with the tag (`is_valid = false`, scripts fail) is not one. The verdicts
+    /// are the same either way; only the logging differs.
+    #[cfg(feature = "parallel-verification")]
+    #[test]
+    fn could_not_complete_is_logged_only_when_the_evaluation_did_not_finish() {
+        use crate::plutus::{Phase2Outcome, PlutusError};
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl Write for Sink {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Sink {
+            type Writer = Sink;
+            fn make_writer(&'a self) -> Sink {
+                self.clone()
+            }
+        }
+        let warnings = |f: &dyn Fn() -> Result<(), LedgerError>| {
+            let buf = Arc::new(Mutex::new(Vec::new()));
+            let sub = tracing_subscriber::fmt()
+                .with_writer(Sink(buf.clone()))
+                .with_max_level(tracing::Level::WARN)
+                .with_ansi(false)
+                .finish();
+            let verdict = tracing::subscriber::with_default(sub, f);
+            let text = String::from_utf8_lossy(&buf.lock().unwrap()).into_owned();
+            (verdict.is_ok(), text.matches("could not complete").count())
+        };
+
+        let tx = make_simple_tx(0x13, vec![], vec![make_output(1_000_000)], 0);
+        let oc = |is_valid, result, utxo_complete| Phase2Outcome {
+            tx_idx: 0,
+            is_valid,
+            result,
+            utxo_complete,
+        };
+        let alonzo = make_test_block(Era::Alonzo, 100, 1, 6, 0, vec![tx.clone()]);
+        let conway = make_test_block(Era::Conway, 100, 1, 10, 0, vec![tx]);
+
+        // Agreeing: the scripts failed and the tag says so. Silent, accepted.
+        let agreeing = || {
+            apply_phase2_outcomes_with(
+                &conway,
+                vec![oc(false, Err(PlutusError::EvalFailed("x".into())), true)],
+                false,
+            )
+        };
+        assert_eq!(warnings(&agreeing), (true, 0));
+
+        // Not finished: non-fatal collection errors, for either tag.
+        for is_valid in [true, false] {
+            let alonzo_collect = || {
+                apply_phase2_outcomes_with(
+                    &alonzo,
+                    vec![oc(
+                        is_valid,
+                        Err(PlutusError::CollectError("c".into())),
+                        true,
+                    )],
+                    false,
+                )
+            };
+            assert_eq!(
+                warnings(&alonzo_collect),
+                (true, 1),
+                "Alonzo is_valid={is_valid}"
+            );
+            let gap = || {
+                apply_phase2_outcomes_with(
+                    &conway,
+                    vec![oc(
+                        is_valid,
+                        Err(PlutusError::CollectError("c".into())),
+                        false,
+                    )],
+                    false,
+                )
+            };
+            assert_eq!(warnings(&gap), (true, 1), "UTxO gap is_valid={is_valid}");
+        }
     }
 }
