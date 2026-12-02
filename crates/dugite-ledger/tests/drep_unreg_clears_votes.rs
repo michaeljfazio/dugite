@@ -1,7 +1,7 @@
 //! A DRep that unregisters loses its votes on every proposal, in the same transaction.
 //!
 //! cardano-ledger rev 95b369053fd3, `eras/conway/impl/src/Cardano/Ledger/Conway/Rules/Gov.hs`
-//! L609-626, the end of `govTransition`:
+//! L610-626, the end of `govTransition`:
 //!
 //! ```haskell
 //! let !updatedProposalStates =
@@ -307,6 +307,12 @@ fn unregistering_a_drep_removes_its_votes_from_every_proposal() {
 
 /// `cleanupProposalVotes` runs AFTER the transaction's own votes are added, so a vote cast in
 /// the same transaction as the unregistration is dropped as well.
+///
+/// This exact shape (`[UnRegDRep a]` + a vote by `a`) is reachable only under `ApplyOnly`: under
+/// full validation GOV rejects it with `VotersDoNotExist`, because `knownDReps` is read from
+/// `certStateAfterCERTS` (see `full_validation::unreg_alone_plus_a_vote_is_voters_do_not_exist`).
+/// The on-chain shape of the same ordering is `[UnRegDRep a, RegDRep a]` + a vote by `a`
+/// (`full_validation::unreg_then_reg_with_a_vote_drops_the_vote_and_keeps_the_drep`).
 #[test]
 fn a_vote_cast_in_the_unregistering_transaction_is_dropped_too() {
     let (mut c, action, a, b) = setup(10);
@@ -350,4 +356,476 @@ fn control_without_an_unregistration_every_vote_stays() {
     let t3 = tx(0x13, txin(0xA2));
     c.apply(vec![t3]);
     assert_eq!(c.votes(&action).len(), 2);
+}
+
+/// The same rule under full validation (`BlockValidationMode::ValidateAll`, what a block from a
+/// peer is applied with), with signed transactions that Haskell accepts.
+///
+/// Which shapes are valid comes from GOV's environment. `Conway/Rules/Ledger.hs` L405-428 (rev
+/// 95b369053fd3) runs CERTS first and hands GOV the state after it:
+///
+/// ```haskell
+/// certStateAfterCERTS <-
+///   trans @(EraRule "CERTS" era) $ TRC (CertsEnv pp curEpochNo committee committeeProposals, certState', ...)
+/// ...
+/// proposalsState <- trans @(EraRule "GOV" era) $ TRC (GovEnv (txIdTxBody txBody) curEpochNo pp ... certStateAfterCERTS ...
+/// ```
+///
+/// and `Conway/Rules/Gov.hs` takes the known DReps from that state and rejects a vote by any
+/// other DRep:
+///
+/// ```haskell
+/// 468  certVState = certState ^. certVStateL
+/// 472  knownDReps = vsDReps certVState
+/// 595  DRepVoter cred -> DRepVoter <$> internMap cred knownDReps
+/// 604  failOnNonEmpty unknownVoters (injectFailure . VotersDoNotExist)
+/// ```
+///
+/// So `[UnRegDRep a]` + a vote by `a` fails with `VotersDoNotExist` (`a` is gone after CERTS),
+/// while `[UnRegDRep a, RegDRep a]` + a vote by `a` is valid (`a` is registered again after
+/// CERTS). In the valid one, `unregisteredDReps` (L614-618) still collects `a` from
+/// `gsCertificates` whatever the order, and `cleanupProposalVotes` (L619-625) runs on the
+/// proposals AFTER this tx's votes are added (L611-613), so both `a`'s earlier vote and the one
+/// this tx casts are removed, and `a` stays registered with no vote.
+mod full_validation {
+    use super::*;
+    use dugite_ledger::ledger_seq::LedgerSeq;
+    use dugite_ledger::utxo::UtxoSet;
+    use dugite_ledger::validation::{validate_transaction_with_context, ValidationError};
+    use dugite_primitives::address::ByronAddress;
+    use dugite_primitives::transaction::VKeyWitness;
+
+    const GOV_DEPOSIT: u64 = 1_000_000;
+    const DREP_DEPOSIT: u64 = 3_000_000;
+    const FEE: u64 = 1_000_000;
+    const INPUT_AMOUNT: u64 = 100_000_000;
+
+    struct Signer {
+        sk: dugite_crypto::keys::PaymentSigningKey,
+    }
+
+    impl Signer {
+        fn new(seed: u8) -> Self {
+            Self {
+                sk: dugite_crypto::keys::PaymentSigningKey::from_bytes(&[seed; 32]).unwrap(),
+            }
+        }
+        fn cred(&self) -> Credential {
+            Credential::VerificationKey(self.sk.verification_key().hash())
+        }
+        fn reward_addr(&self) -> Vec<u8> {
+            let mut a = vec![0xe0];
+            a.extend_from_slice(self.sk.verification_key().hash().as_bytes());
+            a
+        }
+        fn witness(&self, tx_hash: &Hash32) -> VKeyWitness {
+            VKeyWitness {
+                vkey: self.sk.verification_key().to_bytes().to_vec(),
+                signature: self.sk.sign(tx_hash.as_bytes()),
+            }
+        }
+    }
+
+    fn byron_out(lovelace: u64) -> TransactionOutput {
+        TransactionOutput {
+            // Byron payload: no witness is required to spend it.
+            address: Address::Byron(ByronAddress {
+                payload: vec![0x82, 0x00, 0x01],
+            }),
+            value: Value::lovelace(lovelace),
+            datum: OutputDatum::None,
+            script_ref: None,
+            is_legacy: false,
+            raw_cbor: None,
+        }
+    }
+
+    fn seed(tag: u8) -> TransactionInput {
+        TransactionInput {
+            transaction_id: Hash32::from_bytes([tag; 32]),
+            index: 0,
+        }
+    }
+
+    /// One signed transaction spending its own seed input. `net_deposit` is the certificate
+    /// deposits minus refunds; proposal deposits are added here.
+    struct TxSpec<'a> {
+        tag: u8,
+        certs: Vec<Certificate>,
+        proposals: Vec<ProposalProcedure>,
+        votes: Vec<(&'a Signer, GovActionId, Vote)>,
+        net_deposit: i64,
+        signers: Vec<&'a Signer>,
+    }
+
+    fn build(spec: TxSpec<'_>) -> Transaction {
+        let hash = Hash32::from_bytes([spec.tag; 32]);
+        let total = spec.net_deposit + (spec.proposals.len() as u64 * GOV_DEPOSIT) as i64;
+        let mut voting_procedures = BTreeMap::new();
+        for (who, action, vote) in spec.votes {
+            voting_procedures
+                .entry(Voter::DRep(who.cred()))
+                .or_insert_with(BTreeMap::new)
+                .insert(action, VotingProcedure { vote, anchor: None });
+        }
+        Transaction {
+            era: Era::Conway,
+            hash,
+            body: TransactionBody {
+                inputs: vec![seed(spec.tag)],
+                outputs: vec![byron_out((INPUT_AMOUNT as i64 - FEE as i64 - total) as u64)],
+                fee: Lovelace(FEE),
+                certificates: spec.certs,
+                proposal_procedures: spec.proposals,
+                voting_procedures,
+                ..Default::default()
+            },
+            witness_set: TransactionWitnessSet {
+                vkey_witnesses: spec.signers.iter().map(|s| s.witness(&hash)).collect(),
+                native_scripts: vec![],
+                bootstrap_witnesses: vec![],
+                plutus_v1_scripts: vec![],
+                plutus_v2_scripts: vec![],
+                plutus_v3_scripts: vec![],
+                plutus_data: vec![],
+                redeemers: vec![],
+                raw_redeemers_cbor: None,
+                raw_plutus_data_cbor: None,
+                original_script_data_hash: None,
+            },
+            is_valid: true,
+            auxiliary_data: None,
+            raw_cbor: None,
+            raw_body_cbor: None,
+            raw_witness_cbor: None,
+        }
+    }
+
+    fn reg(s: &Signer) -> Certificate {
+        Certificate::RegDRep {
+            credential: s.cred(),
+            deposit: Lovelace(DREP_DEPOSIT),
+            anchor: None,
+        }
+    }
+
+    fn unreg(s: &Signer) -> Certificate {
+        Certificate::UnregDRep {
+            credential: s.cred(),
+            refund: Lovelace(DREP_DEPOSIT),
+        }
+    }
+
+    /// The seed inputs every test may spend, one per transaction tag.
+    const TAGS: std::ops::Range<u8> = 0x30..0x40;
+
+    struct Fixture {
+        ledger: LedgerState,
+        a: Signer,
+        b: Signer,
+        r: Signer,
+        action: GovActionId,
+        blocks: u64,
+    }
+
+    impl Fixture {
+        /// The setup applied: see [`Self::apply_setup`].
+        fn new() -> Self {
+            let mut f = Self::new_unapplied();
+            f.apply_setup(None);
+            f
+        }
+
+        /// PV10 (votes by DReps are allowed outside bootstrap): the ledger before any block.
+        fn new_unapplied() -> Self {
+            let mut params = ProtocolParameters::mainnet_defaults();
+            params.protocol_version_major = 10;
+            params.gov_action_deposit = Lovelace(GOV_DEPOSIT);
+            params.drep_deposit = Lovelace(DREP_DEPOSIT);
+            let mut ledger = LedgerState::new(params.clone());
+            ledger.era = Era::Conway;
+            ledger.epochs.protocol_params = params;
+            ledger.epoch_length = 100;
+            for tag in TAGS {
+                ledger
+                    .utxo
+                    .utxo_set
+                    .insert(seed(tag), byron_out(INPUT_AMOUNT));
+            }
+            let (a, b, r) = (Signer::new(0x61), Signer::new(0x62), Signer::new(0x63));
+            // The proposal's return account must be registered (PV >= 10).
+            ledger
+                .certs
+                .reward_accounts
+                .insert(r.cred().to_typed_hash32(), Lovelace(0));
+            Fixture {
+                ledger,
+                a,
+                b,
+                r,
+                action: GovActionId {
+                    transaction_id: Hash32::from_bytes([0x30; 32]),
+                    action_index: 0,
+                },
+                blocks: 0,
+            }
+        }
+
+        /// Block 1 registers DReps `a` and `b` and submits an InfoAction; block 2 carries `a`'s
+        /// `No` and `b`'s `Yes`. Both apply under `ValidateAll`. When `seq` is given, each block's
+        /// delta is pushed to it.
+        fn apply_setup(&mut self, mut seq: Option<&mut LedgerSeq>) {
+            let f = self;
+            let t1 = build(TxSpec {
+                tag: 0x30,
+                certs: vec![reg(&f.a), reg(&f.b)],
+                proposals: vec![ProposalProcedure {
+                    deposit: Lovelace(GOV_DEPOSIT),
+                    return_addr: f.r.reward_addr(),
+                    gov_action: GovAction::InfoAction,
+                    anchor: Anchor {
+                        url: String::new(),
+                        data_hash: Hash32::ZERO,
+                    },
+                }],
+                votes: vec![],
+                net_deposit: 2 * DREP_DEPOSIT as i64,
+                signers: vec![&f.a, &f.b],
+            });
+            f.apply_valid(vec![t1], seq.as_deref_mut());
+            let action = f.action.clone();
+            let t2 = build(TxSpec {
+                tag: 0x31,
+                certs: vec![],
+                proposals: vec![],
+                votes: vec![(&f.a, action.clone(), Vote::No), (&f.b, action, Vote::Yes)],
+                net_deposit: 0,
+                signers: vec![&f.a, &f.b],
+            });
+            f.apply_valid(vec![t2], seq);
+            assert_eq!(
+                f.votes(),
+                vec![
+                    (Voter::DRep(f.a.cred()), Vote::No),
+                    (Voter::DRep(f.b.cred()), Vote::Yes)
+                ]
+                .into_iter()
+                .collect::<BTreeMap<_, _>>(),
+                "setup: both DReps' votes are recorded"
+            );
+        }
+
+        fn next_block(&mut self, txs: Vec<Transaction>) -> Block {
+            self.blocks += 1;
+            let mut block = block_of(txs, 10);
+            block.header.block_number = BlockNo(self.blocks);
+            block.header.slot = SlotNo(self.blocks);
+            block.header.header_hash = Hash32::from_bytes([0xB0 + self.blocks as u8; 32]);
+            if let Some(tip) = self.ledger.tip.point.hash() {
+                block.header.prev_hash = *tip;
+            }
+            block
+        }
+
+        /// The mempool validator's verdict on `tx` against the current ledger.
+        fn mempool_errors(&self, tx: &Transaction) -> Vec<ValidationError> {
+            let mut utxo = UtxoSet::new();
+            for input in &tx.body.inputs {
+                if let Some(o) = self.ledger.utxo.utxo_set.lookup(input) {
+                    utxo.insert(input.clone(), o);
+                }
+            }
+            validate_transaction_with_context(
+                tx,
+                &utxo,
+                &self.ledger.epochs.protocol_params,
+                self.blocks + 1,
+                300,
+                None,
+                self.ledger.mempool_validation_context(),
+            )
+            .err()
+            .unwrap_or_default()
+        }
+
+        /// Every transaction passes the mempool validator against the pre-block ledger (they
+        /// spend distinct seed inputs and do not depend on each other's validity), and the
+        /// block applies under `ValidateAll`, which rejects the whole block on any Phase-1
+        /// failure.
+        fn apply_valid(&mut self, txs: Vec<Transaction>, seq: Option<&mut LedgerSeq>) {
+            for tx in &txs {
+                let errors = self.mempool_errors(tx);
+                assert!(
+                    errors.is_empty(),
+                    "Haskell accepts tx {}; the validator raised {errors:?}",
+                    tx.hash.to_hex()
+                );
+            }
+            let block = self.next_block(txs);
+            let delta = self
+                .ledger
+                .apply_block_with_delta(&block, BlockValidationMode::ValidateAll)
+                .expect("ValidateAll applies the block");
+            if let Some(seq) = seq {
+                seq.push(delta);
+            }
+        }
+
+        fn apply_only(&mut self, txs: Vec<Transaction>) {
+            let block = self.next_block(txs);
+            self.ledger
+                .apply_block(&block, BlockValidationMode::ApplyOnly)
+                .expect("ApplyOnly applies the block");
+        }
+
+        fn votes(&self) -> BTreeMap<Voter, Vote> {
+            self.ledger
+                .gov
+                .governance
+                .votes_by_action
+                .get(&self.action)
+                .map(|m| m.iter().map(|(v, p)| (v.clone(), p.vote.clone())).collect())
+                .unwrap_or_default()
+        }
+
+        fn registered(&self, s: &Signer) -> bool {
+            self.ledger
+                .gov
+                .governance
+                .dreps
+                .contains_key(&s.cred().to_typed_hash32())
+        }
+
+        fn only_b(&self) -> BTreeMap<Voter, Vote> {
+            [(Voter::DRep(self.b.cred()), Vote::Yes)]
+                .into_iter()
+                .collect()
+        }
+    }
+
+    /// (a) The on-chain-reachable same-tx shape: `[UnRegDRep a, RegDRep a]` + a vote by `a`.
+    /// Valid under full validation (GOV sees `a` registered after CERTS), and the clearing still
+    /// drops both `a`'s earlier `No` and the `Yes` this tx casts; `a` stays registered. A later
+    /// vote by `a` is recorded normally.
+    #[test]
+    fn unreg_then_reg_with_a_vote_drops_the_vote_and_keeps_the_drep() {
+        let mut f = Fixture::new();
+        let action = f.action.clone();
+        let t3 = build(TxSpec {
+            tag: 0x32,
+            certs: vec![unreg(&f.a), reg(&f.a)],
+            proposals: vec![],
+            votes: vec![(&f.a, action.clone(), Vote::Yes)],
+            net_deposit: 0,
+            signers: vec![&f.a],
+        });
+        f.apply_valid(vec![t3], None);
+        assert!(f.registered(&f.a), "a is registered again after the tx");
+        assert_eq!(
+            f.votes(),
+            f.only_b(),
+            "both of a's votes are gone, b's stays"
+        );
+        // A vote by the re-registered `a` in a LATER tx is an ordinary vote.
+        let t4 = build(TxSpec {
+            tag: 0x33,
+            certs: vec![],
+            proposals: vec![],
+            votes: vec![(&f.a, action, Vote::Abstain)],
+            net_deposit: 0,
+            signers: vec![&f.a],
+        });
+        f.apply_valid(vec![t4], None);
+        let mut expected = f.only_b();
+        expected.insert(Voter::DRep(f.a.cred()), Vote::Abstain);
+        assert_eq!(f.votes(), expected);
+    }
+
+    /// The shape the `ApplyOnly` test above uses, `[UnRegDRep a]` + a vote by `a`, is NOT valid:
+    /// `VotersDoNotExist` (Gov.hs L595, L604), on the mempool path and on `apply_block`.
+    #[test]
+    fn unreg_alone_plus_a_vote_is_voters_do_not_exist() {
+        let mut f = Fixture::new();
+        let action = f.action.clone();
+        let t3 = build(TxSpec {
+            tag: 0x32,
+            certs: vec![unreg(&f.a)],
+            proposals: vec![],
+            votes: vec![(&f.a, action, Vote::Yes)],
+            net_deposit: -(DREP_DEPOSIT as i64),
+            signers: vec![&f.a],
+        });
+        let errors = f.mempool_errors(&t3);
+        assert!(
+            errors
+                .iter()
+                .any(|e| matches!(e, ValidationError::VotersDoNotExist { .. })),
+            "expected VotersDoNotExist, got {errors:?}"
+        );
+        let block = f.next_block(vec![t3]);
+        let result = f
+            .ledger
+            .apply_block(&block, BlockValidationMode::ValidateAll);
+        assert!(
+            result.is_err(),
+            "ValidateAll must reject the block; got {result:?}"
+        );
+    }
+
+    fn vote_then_unreg(f: &Fixture) -> Vec<Transaction> {
+        let t3 = build(TxSpec {
+            tag: 0x32,
+            certs: vec![],
+            proposals: vec![],
+            votes: vec![(&f.a, f.action.clone(), Vote::Yes)],
+            net_deposit: 0,
+            signers: vec![&f.a],
+        });
+        let t4 = build(TxSpec {
+            tag: 0x33,
+            certs: vec![unreg(&f.a)],
+            proposals: vec![],
+            votes: vec![],
+            net_deposit: -(DREP_DEPOSIT as i64),
+            signers: vec![&f.a],
+        });
+        vec![t3, t4]
+    }
+
+    /// (b) tx1 votes as `a` (replacing its `No` with `Yes`), tx2 in the SAME block unregisters
+    /// `a`: after the block `a` has no vote on the proposal. `ApplyOnly` (replay).
+    #[test]
+    fn a_vote_then_an_unregistration_in_the_same_block_leaves_no_vote_apply_only() {
+        let mut f = Fixture::new();
+        let txs = vote_then_unreg(&f);
+        f.apply_only(txs);
+        assert!(!f.registered(&f.a));
+        assert_eq!(f.votes(), f.only_b());
+    }
+
+    /// (c) The same block under `ValidateAll` through `apply_block_with_delta` and the
+    /// `LedgerSeq`, as the node applies a peer's block, then a rollback of that block, which must
+    /// restore `a`'s registration and its earlier `No`.
+    #[test]
+    fn a_vote_then_an_unregistration_in_the_same_block_validated_then_rolled_back() {
+        let mut f = Fixture::new_unapplied();
+        let mut seq = LedgerSeq::with_defaults(f.ledger.clone_without_utxos(), 100);
+        f.apply_setup(Some(&mut seq));
+        let before = f.ledger.tip.point.clone();
+        let txs = vote_then_unreg(&f);
+        f.apply_valid(txs, Some(&mut seq));
+        assert!(!f.registered(&f.a), "a unregistered by the block");
+        assert_eq!(f.votes(), f.only_b(), "a's vote is gone after the block");
+
+        let n = f
+            .ledger
+            .rollback_via_seq(&mut seq, &before)
+            .expect("the rollback target is in the window");
+        assert_eq!(n, 1, "exactly the one block is rolled back");
+        assert_eq!(f.ledger.tip.point, before);
+        assert!(f.registered(&f.a), "the rollback restores a's registration");
+        let mut expected = f.only_b();
+        expected.insert(Voter::DRep(f.a.cred()), Vote::No);
+        assert_eq!(f.votes(), expected, "the rollback restores a's earlier No");
+    }
 }
