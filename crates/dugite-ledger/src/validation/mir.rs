@@ -47,7 +47,7 @@
 use std::collections::HashMap;
 
 use dugite_primitives::credentials::Credential;
-use dugite_primitives::hash::{blake2b_224, Hash32};
+use dugite_primitives::hash::Hash32;
 use dugite_primitives::protocol_params::ProtocolParameters;
 use dugite_primitives::transaction::{Certificate, MIRSource, MIRTarget, Transaction};
 
@@ -309,6 +309,7 @@ pub(crate) fn check_send_to_opposite_pot_mir(
 /// ```text
 /// genDelegates = Set.fromList $ asWitness . genDelegKeyHash <$> Map.elems genMapping
 /// genSig = Set.intersection genDelegates witsKeyHashes
+/// -- witsKeyHashes = keyHashWitnessesTxWits: vkey AND bootstrap witness hashes
 /// failureUnless (not (null mirCerts) ==> Set.size genSig >= fromIntegral quorum)
 /// ```
 pub fn check_mir_genesis_quorum(
@@ -334,16 +335,11 @@ pub fn check_mir_genesis_quorum(
         return;
     };
 
-    // Same 32-byte-vkey guard as the general witness-completeness check
-    // (`phase1::run_phase1_rules`, Rule 9b) — a malformed vkey must not be
-    // hashed and counted toward the quorum.
-    let vkey_witness_hashes: std::collections::HashSet<dugite_primitives::hash::Hash28> = tx
-        .witness_set
-        .vkey_witnesses
-        .iter()
-        .filter(|w| w.vkey.len() == 32)
-        .map(|w| blake2b_224(&w.vkey))
-        .collect();
+    // `witsKeyHashes = keyHashWitnessesTxWits` (Shelley `Rules/Utxow.hs` L306;
+    // cardano-ledger-core `Core.hs` L552-554): the vkey witness hashes UNION the
+    // bootstrap witness key hashes, the same set the missing-witness check uses
+    // (issue #1272). Only well-formed vkeys are hashed, as there.
+    let vkey_witness_hashes = super::phase1::provided_witness_key_hashes(tx);
 
     let signers: Vec<dugite_primitives::hash::Hash28> = genesis_delegate_keys
         .intersection(&vkey_witness_hashes)

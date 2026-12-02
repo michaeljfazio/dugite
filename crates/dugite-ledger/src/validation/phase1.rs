@@ -975,7 +975,7 @@ fn bootstrap_witness_key_hashes(tx: &Transaction) -> HashSet<Hash28> {
 /// for every bootstrap witness. Only exactly-32-byte vkeys are hashed (D9 /
 /// audit #544: Haskell rejects other lengths at CBOR decode, so a fabricated
 /// short key must never satisfy a requirement).
-fn provided_witness_key_hashes(tx: &Transaction) -> HashSet<Hash28> {
+pub(crate) fn provided_witness_key_hashes(tx: &Transaction) -> HashSet<Hash28> {
     let mut provided: HashSet<Hash28> = tx
         .witness_set
         .vkey_witnesses
