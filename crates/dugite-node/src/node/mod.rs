@@ -1588,6 +1588,30 @@ impl Node {
                 Vec::new()
             };
 
+        // Refuse a configured Alonzo or Conway genesis that does not load
+        // BEFORE the ChainDB is opened, so a refused start writes nothing to the
+        // database. The files are loaded again, and applied, further down in
+        // their usual order; this pass only parses and validates them.
+        for (era, file) in [
+            ("Alonzo", &args.config.alonzo_genesis_file),
+            ("Conway", &args.config.conway_genesis_file),
+        ] {
+            let Some(file) = file else { continue };
+            let genesis_path = config_dir.join(file);
+            let loaded = if era == "Alonzo" {
+                AlonzoGenesis::load_with_hash(&genesis_path).map(|_| ())
+            } else {
+                ConwayGenesis::load_with_hash(&genesis_path).map(|_| ())
+            };
+            if let Err(e) = loaded {
+                error!("Failed to load {era} genesis: {e:#}");
+                return Err(e.context(format!(
+                    "failed to load the {era} genesis {}",
+                    genesis_path.display()
+                )));
+            }
+        }
+
         // Open ChainDB with the security parameter k from Byron genesis, which
         // is also what fixes the ImmutableDB chunk size (`10 * k`). No era
         // information is needed or wanted here: cardano-node derives the chunk
@@ -1670,8 +1694,18 @@ impl Node {
                     genesis.apply_to_protocol_params(&mut protocol_params);
                     alonzo_genesis_loaded = Some(genesis);
                 }
+                // A configured Alonzo genesis that does not load is FATAL, as in
+                // cardano-node, which cannot build its initial ledger state without
+                // it. Continuing (as this used to, with a `warn!`) dropped the WHOLE
+                // genesis: the node ran on built-in defaults for every parameter it
+                // carries and skipped its hash check.
                 Err(e) => {
-                    warn!("Failed to load Alonzo genesis: {e}");
+                    // `{e:#}`: the whole context chain, down to the loader's reason.
+                    error!("Failed to load Alonzo genesis: {e:#}");
+                    return Err(e.context(format!(
+                        "failed to load the Alonzo genesis {}",
+                        genesis_path.display()
+                    )));
                 }
             }
         }
@@ -1717,8 +1751,18 @@ impl Node {
                     conway_v3_cost_model = genesis.plutus_v3_cost_model.clone();
                     genesis.apply_to_protocol_params(&mut protocol_params);
                 }
+                // A configured Conway genesis that does not load is FATAL, as in
+                // cardano-node, which cannot build its initial ledger state without
+                // it. Continuing (as this used to, with a `warn!`) dropped the WHOLE
+                // genesis: the node ran on built-in defaults for every parameter it
+                // carries and skipped its hash check.
                 Err(e) => {
-                    warn!("Failed to load Conway genesis: {e}");
+                    // `{e:#}`: the whole context chain, down to the loader's reason.
+                    error!("Failed to load Conway genesis: {e:#}");
+                    return Err(e.context(format!(
+                        "failed to load the Conway genesis {}",
+                        genesis_path.display()
+                    )));
                 }
             }
         }
@@ -12635,6 +12679,8 @@ mod forge_fork_replay_tests;
 mod fork_reselect_tests;
 #[cfg(test)]
 mod genesis_extra_config_tests;
+#[cfg(test)]
+mod genesis_startup_tests;
 #[cfg(test)]
 mod header_envelope_tests;
 #[cfg(test)]

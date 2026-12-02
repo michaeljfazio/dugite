@@ -36,7 +36,7 @@ const SLOTS_PER_KES_PERIOD: u64 = 129_600;
 
 /// A devnet-shaped Shelley genesis. `systemStart` is far in the past so every
 /// slot the tests use is behind the wall clock (no FutureBlock).
-fn shelley_genesis_json(pv_major: u64, security_param: u64) -> String {
+pub(super) fn shelley_genesis_json(pv_major: u64, security_param: u64) -> String {
     format!(
         r#"{{
   "systemStart": "2020-01-01T00:00:00Z",
@@ -125,6 +125,15 @@ pub(super) fn try_build_node_for_magic(
         network_magic: Some(magic),
         ..NodeConfig::default()
     };
+    try_build_node_with_config(dir, storage, config)
+}
+
+/// `Node::new` on the database in `dir` with the node configuration `config`.
+pub(super) fn try_build_node_with_config(
+    dir: &std::path::Path,
+    storage: dugite_storage::StorageConfig,
+    config: NodeConfig,
+) -> anyhow::Result<Node> {
     Node::new(NodeArgs {
         config,
         topology: Topology::default(),
