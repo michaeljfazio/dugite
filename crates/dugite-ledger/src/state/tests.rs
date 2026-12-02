@@ -19258,15 +19258,12 @@ fn test_validate_collateral_return_value_over_max_val_size_is_refused_for_both_t
     }
 }
 
-// Block apply runs Phase-1 for `is_valid = false` txs only once main's
-// a7ebc9e905 is in the tree; this branch's base predates it, so these two are
-// `#[ignore]`d and must be enabled when the stack is rebased onto main. They
+// Block apply runs Phase-1 for `is_valid = false` txs. These two
 // assert on the rule's own error: the fixture has no redeemers, so an
 // `is_valid = false` block is ALSO refused for the tag mismatch
 // (`PassedUnexpectedly`), which is why a bare `is_err()` would prove nothing.
 
 #[test]
-#[ignore = "needs block apply to run Phase-1 for is_valid=false txs (main a7ebc9e905); enable on rebase"]
 fn test_apply_block_invalid_tx_collateral_return_value_over_max_val_size_is_refused() {
     let result = apply_collateral_return_value_size_block(10, Era::Conway, 4_001, 4_000, false);
     assert!(
@@ -19279,7 +19276,6 @@ fn test_apply_block_invalid_tx_collateral_return_value_over_max_val_size_is_refu
 }
 
 #[test]
-#[ignore = "needs block apply to run Phase-1 for is_valid=false txs (main a7ebc9e905); enable on rebase"]
 fn test_apply_block_invalid_tx_collateral_return_value_at_max_val_size_has_no_size_failure() {
     // Still refused for the tag mismatch, so assert the ABSENCE of this rule's error.
     let result = apply_collateral_return_value_size_block(10, Era::Conway, 4_000, 4_000, false);
