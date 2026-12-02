@@ -1917,6 +1917,11 @@ mod tests {
                 TxValidationError::OutputValueTooLarge { maximum, actual } => {
                     Some((*maximum, *actual))
                 }
+                // The Babbage+ shape (#1349): `(actual, maximum, output)` per
+                // oversized output, Haskell's `OutputTooBigUTxO`.
+                TxValidationError::OutputTooBigUTxO { outputs } => outputs
+                    .first()
+                    .map(|(actual, maximum, _)| (*maximum, *actual)),
                 TxValidationError::Multiple(es) => es.iter().find_map(find),
                 _ => None,
             }

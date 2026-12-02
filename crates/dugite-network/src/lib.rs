@@ -402,6 +402,17 @@ pub enum TxValidationError {
         maximum: u64,
         actual: u64,
     },
+    /// `OutputTooBigUTxO` (Conway `ConwayUtxoPredFailure` tag 11) —
+    /// `NonEmpty (Int, Int, TxOut era)`: `(actualSize, maxValSize, txOut)` for
+    /// every output whose serialised value exceeds `maxValSize`.
+    ///
+    /// Haskell builds the list with `foldl'` PREPENDING each offender, so it is
+    /// in REVERSE sequence order (`Alonzo/Rules/Utxo.hs:438-444`); the
+    /// aggregating caller must hand the triples over in that order.
+    OutputTooBigUTxO {
+        /// `(actual_size, max_val_size, raw_hex_cbor_of_txout)`.
+        outputs: Vec<(u64, u64, String)>,
+    },
     MissingRawCbor,
     MissingSlotConfig,
     MissingSpendRedeemer {
