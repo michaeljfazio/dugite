@@ -205,6 +205,15 @@ pub trait TxValidator: Send + Sync + 'static {
 /// pipeline, encoded in protocol responses to inform the submitting peer.
 /// This enum mirrors the full set of `dugite_ledger::validation::ValidationError`
 /// variants to enable lossless error propagation from ledger → network → client.
+/// Haskell's `TxOutSource`: which output a script-context translation error names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContextTxOutSource {
+    /// `TxOutFromInput txIn` (a spending or reference input).
+    FromInput { tx_id: [u8; 32], index: u32 },
+    /// `TxOutFromOutput txIx` (the n-th created output).
+    FromOutput { index: u32 },
+}
+
 #[derive(Debug, Clone)]
 pub enum TxValidationError {
     DecodeFailed {
@@ -346,6 +355,13 @@ pub enum TxValidationError {
     /// by Haskell `cardano-ledger` PR #5011 at PV >= 11 for V3-only txs.
     ReferenceInputsNotDisjointFromInputs {
         inputs: Vec<String>,
+    },
+    /// Phase-2 PlutusV1 `TxInfo` translation: a Byron-address output on a
+    /// spending input, a reference input or a created output. Wire shape:
+    /// `CollectErrors [BadTranslation (ConwayContextError (BabbageContextError
+    /// (ByronTxOutInContext source)))]` inside `UtxosFailure`.
+    ByronTxOutInContext {
+        source: ContextTxOutSource,
     },
     MultiAssetNotConserved {
         policy: String,

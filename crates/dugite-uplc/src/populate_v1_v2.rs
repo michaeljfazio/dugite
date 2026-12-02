@@ -399,7 +399,16 @@ mod tests {
         let mut tx = build_tx(body);
         tx.era = Era::Babbage;
         let err = populate_tx_info_v1(&tx, &[], &slot_cfg()).unwrap_err();
-        assert!(matches!(err, PhaseTwoError::Internal(_)));
+        // Typed since the failure is now named on the wire: output #0.
+        assert!(
+            matches!(
+                err,
+                PhaseTwoError::ByronTxOutInContext(crate::phase_two::TxOutSource::FromOutput {
+                    index: 0
+                })
+            ),
+            "{err:?}"
+        );
     }
 
     /// A resolved INPUT (not just a created output) with a Byron address
@@ -638,6 +647,146 @@ mod tests {
         let tx = conway_tx(body);
         let err = populate_tx_info_v1(&tx, &resolved, &slot_cfg()).unwrap_err();
         assert!(matches!(err, PhaseTwoError::Internal(_)));
+    }
+
+    fn byron_out(lovelace: u64) -> TransactionOutput {
+        let mut out = enterprise_output(lovelace);
+        out.address = PrimAddress::Byron(dugite_primitives::address::ByronAddress {
+            payload: vec![0u8; 32],
+        });
+        out
+    }
+
+    fn input_source(byte: u8, index: u32) -> crate::phase_two::TxOutSource {
+        crate::phase_two::TxOutSource::FromInput {
+            tx_id: [byte; 32],
+            index,
+        }
+    }
+
+    /// Haskell's Conway `transTxOutV1` refuses a Byron output on a REFERENCE
+    /// input too (translated with the same function, then discarded): the V1
+    /// reference-input walk used to skip the check and accept the tx.
+    #[test]
+    fn v1_conway_rejects_byron_output_on_reference_input() {
+        let ref_in = TransactionInput {
+            transaction_id: h32(0xee),
+            index: 3,
+        };
+        let resolved = vec![(ref_in.clone(), byron_out(1), vec![])];
+        let mut body = minimal_body(1);
+        body.reference_inputs = vec![ref_in];
+        let err = populate_tx_info_v1(&conway_tx(body), &resolved, &slot_cfg()).unwrap_err();
+        match err {
+            PhaseTwoError::ByronTxOutInContext(src) => assert_eq!(src, input_source(0xee, 3)),
+            other => panic!("expected ByronTxOutInContext, got {other:?}"),
+        }
+    }
+
+    /// The same refusal on a SPENDING input and on a created OUTPUT, each
+    /// naming its own `TxOutSource`.
+    #[test]
+    fn v1_conway_rejects_byron_output_on_spent_input_and_on_output() {
+        let spent = TransactionInput {
+            transaction_id: h32(0x11),
+            index: 0,
+        };
+        let resolved = vec![(spent.clone(), byron_out(1), vec![])];
+        let mut body = minimal_body(1);
+        body.inputs = vec![spent];
+        let err = populate_tx_info_v1(&conway_tx(body), &resolved, &slot_cfg()).unwrap_err();
+        assert!(
+            matches!(&err, PhaseTwoError::ByronTxOutInContext(s) if *s == input_source(0x11, 0)),
+            "{err:?}"
+        );
+
+        let mut body = minimal_body(1);
+        body.outputs = vec![enterprise_output(1), byron_out(1)];
+        let err = populate_tx_info_v1(&conway_tx(body), &[], &slot_cfg()).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                PhaseTwoError::ByronTxOutInContext(crate::phase_two::TxOutSource::FromOutput {
+                    index: 1
+                })
+            ),
+            "{err:?}"
+        );
+    }
+
+    /// Haskell's walk is spending inputs, THEN reference inputs, THEN outputs;
+    /// the first failure wins. Within one output the inline-datum check comes
+    /// before the Byron one.
+    #[test]
+    fn v1_byron_refusal_follows_haskells_walk_order() {
+        let spent = TransactionInput {
+            transaction_id: h32(0x77),
+            index: 0,
+        };
+        let ref_in = TransactionInput {
+            transaction_id: h32(0x22),
+            index: 0,
+        };
+        let resolved = vec![
+            (spent.clone(), byron_out(1), vec![]),
+            (ref_in.clone(), byron_out(1), vec![]),
+        ];
+        let mut body = minimal_body(1);
+        body.inputs = vec![spent];
+        body.reference_inputs = vec![ref_in];
+        body.outputs = vec![byron_out(1)];
+        let err = populate_tx_info_v1(&conway_tx(body), &resolved, &slot_cfg()).unwrap_err();
+        assert!(
+            matches!(&err, PhaseTwoError::ByronTxOutInContext(s) if *s == input_source(0x77, 0)),
+            "the spending input is translated first (even though its txid sorts after the reference input's): {err:?}"
+        );
+
+        // A Byron address that ALSO carries an inline datum: inline datum first.
+        let ref_in = TransactionInput {
+            transaction_id: h32(0x33),
+            index: 0,
+        };
+        let mut both = byron_out(1);
+        both.datum = PrimOutputDatum::InlineDatum {
+            data: dugite_primitives::transaction::PlutusData::Integer(num_bigint::BigInt::from(0)),
+            raw_cbor: None,
+        };
+        let resolved = vec![(ref_in.clone(), both, vec![])];
+        let mut body = minimal_body(1);
+        body.reference_inputs = vec![ref_in];
+        let err = populate_tx_info_v1(&conway_tx(body), &resolved, &slot_cfg()).unwrap_err();
+        assert!(matches!(err, PhaseTwoError::Internal(_)), "{err:?}");
+    }
+
+    /// Alonzo's own V1 instance silently DROPS Byron outputs (`mapMaybe`),
+    /// so only Alonzo is exempt; Babbage refuses on a spent input / output.
+    #[test]
+    fn v1_alonzo_drops_byron_outputs_but_babbage_refuses_them() {
+        let mut body = minimal_body(1);
+        body.outputs = vec![byron_out(1)];
+        populate_tx_info_v1(&build_tx(body.clone()), &[], &slot_cfg())
+            .expect("Alonzo V1 drops Byron outputs rather than failing");
+        let err = populate_tx_info_v1(&babbage_tx(body), &[], &slot_cfg()).unwrap_err();
+        assert!(
+            matches!(err, PhaseTwoError::ByronTxOutInContext(_)),
+            "{err:?}"
+        );
+    }
+
+    /// V2 refuses a Byron reference input too (its own address translation),
+    /// so the V1 gap was V1-specific; V2 is not the typed error (that is the
+    /// generic collect error, unchanged here).
+    #[test]
+    fn v2_conway_also_refuses_byron_output_on_reference_input() {
+        let ref_in = TransactionInput {
+            transaction_id: h32(0xee),
+            index: 0,
+        };
+        let resolved = vec![(ref_in.clone(), byron_out(1), vec![])];
+        let mut body = minimal_body(1);
+        body.reference_inputs = vec![ref_in];
+        populate_tx_info_v2(&conway_tx(body), &resolved, &slot_cfg(), 10)
+            .expect_err("V2 cannot put a Byron output in its context either");
     }
 
     /// V2 is fully exempt from ALL of the V1-only per-output/per-input

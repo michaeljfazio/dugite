@@ -375,27 +375,6 @@ class = "ledger-rules: Phase2CollectError degrades to the generic ConwayMempoolF
 issue = 1144
 
 [[entry]]
-id = "00365"
-expected = "ByronTxOutInContext"
-observed = "pass"
-class = "ledger-rules: a Byron output on a reference input is accepted by a Plutus V1 script context"
-issue = 1159
-
-[[entry]]
-id = "00366"
-expected = "ByronTxOutInContext"
-observed = "unmapped:ConwayMempoolFailure (generic fallback, text: \"transaction validation failed\"; ledger: Phase2CollectError)"
-class = "ledger-rules: Phase2CollectError degrades to the generic ConwayMempoolFailure instead of the CollectErrors payload"
-issue = 1144
-
-[[entry]]
-id = "00367"
-expected = "ByronTxOutInContext"
-observed = "unmapped:ConwayMempoolFailure (generic fallback, text: \"transaction validation failed\"; ledger: Phase2CollectError)"
-class = "ledger-rules: Phase2CollectError degrades to the generic ConwayMempoolFailure instead of the CollectErrors payload"
-issue = 1144
-
-[[entry]]
 id = "00380"
 expected = "MissingRequiredDatums"
 observed = "unmapped:ConwayMempoolFailure (generic fallback, text: \"transaction validation failed\"; ledger: MissingDatumWitness)"

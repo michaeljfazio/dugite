@@ -1111,15 +1111,13 @@
     "pass"
   ],
   "00365": [
-    "pass"
+    "ConwayUtxowFailure/UtxoFailure/UtxosFailure/CollectErrors/CollectErrors/BadTranslation/BabbageContextError/ByronTxOutInContext [3, 8, 0] -> ByronTxOutInContext"
   ],
   "00366": [
-    "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
-    "ledger failures: Phase2CollectError"
+    "ConwayUtxowFailure/UtxoFailure/UtxosFailure/CollectErrors/CollectErrors/BadTranslation/BabbageContextError/ByronTxOutInContext [3, 8, 0] -> ByronTxOutInContext"
   ],
   "00367": [
-    "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
-    "ledger failures: Phase2CollectError"
+    "ConwayUtxowFailure/UtxoFailure/UtxosFailure/CollectErrors/CollectErrors/BadTranslation/BabbageContextError/ByronTxOutInContext [3, 8, 0] -> ByronTxOutInContext"
   ],
   "00368": [
     "ConwayGovFailure/MalformedProposal [3, 1] -> MalformedProposal"

@@ -307,6 +307,48 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
             }
         }
 
+        // PlutusV1 TxInfo translation refused a Byron-address output:
+        //   Ledger(1) -> Utxow(0) -> Utxo(0) -> UtxosFailure(0) -> CollectErrors(1)
+        //     [ BadTranslation(3) -> ConwayContextError.BabbageContextError(8)
+        //         -> ByronTxOutInContext(0) -> TxOutSource ]
+        // Tags, each from `Sum C n` at cardano-ledger-conway-1.24.0.1:
+        //   Conway/Rules/Utxo.hs:326 `UtxosFailure a -> Sum .. 0`
+        //   Conway/Rules/Utxos.hs:120 `CollectErrors cs -> Sum .. 1`
+        //   Alonzo/Plutus/Context.hs:416 `BadTranslation x -> Sum .. 3`
+        //   Conway/TxInfo.hs:254-255 `BabbageContextError e -> Sum .. 8`
+        //   Babbage/TxInfo.hs:299-300 `ByronTxOutInContext s -> Sum .. 0`
+        //   core Plutus/TxInfo.hs:101-102 `TxOutFromInput txIn -> Sum .. 0`,
+        //                                 `TxOutFromOutput txIx -> Sum .. 1`
+        // The `NonEmpty (CollectError era)` is a list; translation stops at the
+        // first failing script, so it carries exactly one element.
+        TxValidationError::ByronTxOutInContext { source } => {
+            encode_utxo_failure(enc, 0, |enc| {
+                enc.array(2).expect("infallible");
+                enc.u8(1).expect("infallible"); // CollectErrors
+                enc.array(1).expect("infallible");
+                enc.array(2).expect("infallible");
+                enc.u8(3).expect("infallible"); // BadTranslation
+                enc.array(2).expect("infallible");
+                enc.u8(8).expect("infallible"); // ConwayContextError.BabbageContextError
+                enc.array(2).expect("infallible");
+                enc.u8(0).expect("infallible"); // ByronTxOutInContext
+                match source {
+                    crate::ContextTxOutSource::FromInput { tx_id, index } => {
+                        enc.array(2).expect("infallible");
+                        enc.u8(0).expect("infallible"); // TxOutFromInput
+                        enc.array(2).expect("infallible");
+                        enc.bytes(tx_id).expect("infallible");
+                        enc.u32(*index).expect("infallible");
+                    }
+                    crate::ContextTxOutSource::FromOutput { index } => {
+                        enc.array(2).expect("infallible");
+                        enc.u8(1).expect("infallible"); // TxOutFromOutput
+                        enc.u32(*index).expect("infallible");
+                    }
+                }
+            });
+        }
+
         // ── Conway UTXOS: ValidationTagMismatch (#1053) ──
         //
         // Ledger(1) → Utxow(0) → Utxo(0=UtxosFailure) → Utxos(0=ValidationTagMismatch)
@@ -2607,6 +2649,53 @@ mod tests {
             },
             &want,
             "BabbageOutputTooSmallUTxO (multiple outputs)",
+        );
+    }
+
+    /// `CollectErrors [BadTranslation (BabbageContextError ByronTxOutInContext src)]`.
+    /// Bytes derived by hand from the quoted `Sum C n` tags (see the encoder),
+    /// not from the encoder: Ledger 1 / Utxow 0 / Utxo 0 (UtxosFailure) /
+    /// CollectErrors 1 / BadTranslation 3 / BabbageContextError 8 /
+    /// ByronTxOutInContext 0 / TxOutFromInput 0 or TxOutFromOutput 1.
+    #[test]
+    fn golden_byron_tx_out_in_context() {
+        let mut want = vec![
+            0x82, 0x01, // Ledger [1, ..]  (ConwayUtxowFailure)
+            0x82, 0x00, // Utxow  [0, ..]  (UtxoFailure)
+            0x82, 0x00, // Utxo   [0, ..]  (UtxosFailure)
+            0x82, 0x01, // Utxos  [1, ..]  (CollectErrors)
+            0x81, // NonEmpty list(1)
+            0x82, 0x03, // BadTranslation [3, ..]
+            0x82, 0x08, // ConwayContextError.BabbageContextError [8, ..]
+            0x82, 0x00, // ByronTxOutInContext [0, ..]
+            0x82, 0x00, // TxOutFromInput [0, ..]
+            0x82, // TxIn array(2)
+            0x58, 0x20, // bstr(32)
+        ];
+        want.extend_from_slice(&[0xAB; 32]);
+        want.push(0x07); // index 7
+        assert_ledger_bytes(
+            &TxValidationError::ByronTxOutInContext {
+                source: crate::ContextTxOutSource::FromInput {
+                    tx_id: [0xAB; 32],
+                    index: 7,
+                },
+            },
+            &want,
+            "ByronTxOutInContext (TxOutFromInput)",
+        );
+
+        let want = vec![
+            0x82, 0x01, 0x82, 0x00, 0x82, 0x00, 0x82, 0x01, 0x81, 0x82, 0x03, 0x82, 0x08, 0x82,
+            0x00, // .. ByronTxOutInContext
+            0x82, 0x01, 0x02, // TxOutFromOutput [1, 2]
+        ];
+        assert_ledger_bytes(
+            &TxValidationError::ByronTxOutInContext {
+                source: crate::ContextTxOutSource::FromOutput { index: 2 },
+            },
+            &want,
+            "ByronTxOutInContext (TxOutFromOutput)",
         );
     }
 
