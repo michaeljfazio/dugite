@@ -528,6 +528,38 @@ fn invalid_tagged_wrong_withdrawal_does_not_carry_the_rule() {
     }
 }
 
+/// PV11 splits the failure (`Shelley/Rules/Ledger.hs` L366-374,
+/// `testIncompleteAndMissingWithdrawals`): an unregistered account is
+/// `ConwayWithdrawalsMissingAccounts`, a partial one `ConwayIncompleteWithdrawals`,
+/// and neither is reported under the PV <= 10 name.
+#[test]
+fn pv11_reports_missing_and_incomplete_withdrawals_separately() {
+    let (era, pv) = (Era::Conway, 11);
+    let l = ledger(pv, PREPROD_MAGIC, NetworkId::Testnet);
+    let err = apply_tx(l, withdrawal_tx(era, 5_000_000, true), era, pv)
+        .expect_err("unregistered withdrawal at PV11 must be refused");
+    assert!(
+        err.contains("ConwayWithdrawalsMissingAccounts")
+            && !err.contains("ConwayIncompleteWithdrawals")
+            && !err.contains(WDRL_RULE),
+        "expected ConwayWithdrawalsMissingAccounts only, got: {err}"
+    );
+
+    let l = preprod_with_reward_balance(pv, 7_000_000);
+    let err = apply_tx(l, withdrawal_tx(era, 5_000_000, true), era, pv)
+        .expect_err("partial withdrawal at PV11 must be refused");
+    assert!(
+        err.contains("ConwayIncompleteWithdrawals")
+            && !err.contains("ConwayWithdrawalsMissingAccounts")
+            && !err.contains(WDRL_RULE),
+        "expected ConwayIncompleteWithdrawals only, got: {err}"
+    );
+
+    let l = preprod_with_reward_balance(pv, 5_000_000);
+    let r = apply_tx(l, withdrawal_tx(era, 5_000_000, true), era, pv);
+    assert!(r.is_ok(), "exact withdrawal at PV11 must apply, got {r:?}");
+}
+
 // ── UTXO: `WrongNetwork` and `WrongNetworkWithdrawal` ───────────────────────
 //
 // `Shelley/Rules/Utxo.hs` L481-511 (`validateWrongNetwork`,
@@ -583,11 +615,26 @@ fn withdrawal_from_the_other_network_is_refused() {
 // `hardforkAlonzoValidatePoolAccountAddressNetID pv = pvMajor pv > eraProtVerLow @MaryEra`,
 // i.e. PV >= 5. POOL runs only for an `is_valid = true` tx.
 
+/// Pool deposit used by the POOL tests, small enough for `INPUT_VALUE`.
+const POOL_DEPOSIT: u64 = 1_000_000;
+
+/// A preprod ledger at `pv` whose pool deposit is `POOL_DEPOSIT`.
+fn pool_ledger(pv: u64) -> LedgerState {
+    let mut l = ledger(pv, PREPROD_MAGIC, NetworkId::Testnet);
+    l.epochs.protocol_params.pool_deposit = Lovelace(POOL_DEPOSIT);
+    l
+}
+
+/// A balanced pool registration whose operator is `sk()` (so the tx's one
+/// signature witnesses it) and whose reward account is on `reward_network`.
 fn pool_registration_tx(era: Era, reward_network: NetworkId) -> Transaction {
     use dugite_primitives::transaction::{Certificate, PoolParams, Rational};
     let mut t = tx(
         era,
-        vec![output(byron(Some(PREPROD_MAGIC)), INPUT_VALUE - FEE)],
+        vec![output(
+            byron(Some(PREPROD_MAGIC)),
+            INPUT_VALUE - FEE - POOL_DEPOSIT,
+        )],
         None,
     );
     let mut reward_account = vec![0xE0 | reward_network.to_u8()];
@@ -595,7 +642,7 @@ fn pool_registration_tx(era: Era, reward_network: NetworkId) -> Transaction {
     t.body
         .certificates
         .push(Certificate::PoolRegistration(PoolParams {
-            operator: Hash28::from_bytes([0x88; 28]),
+            operator: sk().verification_key().hash(),
             vrf_keyhash: Hash32::from_bytes([0x99; 32]),
             pledge: Lovelace(0),
             cost: Lovelace(340_000_000),
@@ -621,7 +668,7 @@ fn pool_reward_account_on_the_other_network_is_refused_from_pv5() {
         (Era::Conway, 9),
         (Era::Conway, 10),
     ] {
-        let l = ledger(pv, PREPROD_MAGIC, NetworkId::Testnet);
+        let l = pool_ledger(pv);
         let err = apply_tx(l, pool_registration_tx(era, NetworkId::Mainnet), era, pv)
             .expect_err(&format!("{era:?}/pv{pv}: must be refused"));
         assert!(
@@ -637,11 +684,11 @@ fn pool_reward_account_on_the_other_network_is_refused_from_pv5() {
 #[test]
 fn pool_reward_account_network_is_not_checked_below_pv5() {
     for (era, pv) in [(Era::Shelley, 2), (Era::Allegra, 3), (Era::Mary, 4)] {
-        let l = ledger(pv, PREPROD_MAGIC, NetworkId::Testnet);
+        let l = pool_ledger(pv);
         let r = apply_tx(l, pool_registration_tx(era, NetworkId::Mainnet), era, pv);
         assert!(
-            !r.as_ref().err().is_some_and(|e| e.contains(POOL_RULE)),
-            "{era:?}/pv{pv}: must not raise {POOL_RULE}, got {r:?}"
+            r.is_ok(),
+            "{era:?}/pv{pv}: the registration must apply, got {r:?}"
         );
     }
 }

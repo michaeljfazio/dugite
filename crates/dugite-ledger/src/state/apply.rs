@@ -1918,17 +1918,13 @@ impl LedgerState {
                     // are now `imbl::HashMap` (persistent HAMT), so apply-time
                     // mutations (`drain_withdrawal_accounts`, `apply_shelley_cert`)
                     // are O(log N) structural updates — no deep-clone ever fires.
-                    // The per-block snapshot Arcs (`block_reward_accounts_arc`,
-                    // `block_stake_key_deposits_arc`) are independent std::HashMaps
-                    // built once at registry-build time (O(N) before this loop) and
-                    // hold the pre-block state for validation.  The live imbl maps
-                    // accumulate mutations independently with zero CoW overhead.
-                    //
-                    // The `block_reward_accounts_arc` snapshot correctly reflects
-                    // the PRE-BLOCK state for all txs (Haskell LEDGER: validates
-                    // against pre-tx state; the withdrawal-drain predicate uses the
-                    // pre-block balance, consistent with Haskell's sequential
-                    // drainAccounts application).
+                    // Validation reads the LIVE `self.certs.reward_accounts`
+                    // (an O(1) imbl clone, see `with_reward_accounts_imbl` below),
+                    // so each tx is checked against the state left by the txs
+                    // before it in this block, not a pre-block snapshot.  This
+                    // matches Haskell LEDGERS, which threads the ledger state
+                    // through the txs sequentially: the withdrawal-drain
+                    // predicate sees balances already drained by earlier txs.
                     let tx_size = tx.raw_cbor.as_ref().map_or(0, |c| c.len() as u64);
                     // All ValidationContext registries are pre-built once per
                     // block above (see "Block-level validation registry
