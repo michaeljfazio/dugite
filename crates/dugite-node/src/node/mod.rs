@@ -1945,7 +1945,35 @@ impl Node {
         if !store_schema_current {
             wipe_utxo_store_before_replay = true;
         }
-        let pairing = if store_schema_current {
+        // No store directory, or an empty one (an operator deleted it, or a crash hit
+        // the wipe between moving the store aside and creating the new one).
+        // That is not a store written before labels existed: it holds nothing
+        // an LSM-form snapshot could pair with. Those snapshots are
+        // quarantined, so the node falls back to a snapshot that carries its
+        // own UTxOs, else to genesis, instead of replaying from genesis only
+        // when the snapshot is recent enough to fail the size probe, or
+        // refusing to start when it is not (#1376).
+        // The same test as `UtxoStore::open` uses to decide the directory is
+        // new: absent, empty, or holding only the schema marker's temporary
+        // file (`rm -rf utxo-store/*`, a fresh volume mounted over it, a
+        // crash in `prepare_dir` after `create_dir_all`).
+        let store_missing = lsm
+            && dugite_ledger::utxo_store::UtxoStore::is_new_store_dir(&store_dir).unwrap_or(false);
+        if store_missing {
+            let (kept, quarantined) =
+                Self::quarantine_snapshots_that_read_the_store(&args.database_path);
+            if quarantined > 0 {
+                warn!(
+                    path = %store_dir.display(),
+                    quarantined,
+                    kept,
+                    "The UTxO store does not exist, so the ledger snapshots that keep their \
+                     UTxOs in it are quarantined; one that carries its own UTxOs is kept and \
+                     the store is rebuilt from it, else the ledger replays from genesis."
+                );
+            }
+        }
+        let pairing = if store_schema_current && !store_missing {
             start_point::StorePairing::for_backend(lsm, &store_dir)
         } else {
             start_point::StorePairing::NotNeeded
@@ -1956,8 +1984,10 @@ impl Node {
         // and the replay re-applies the VolatileDB without validation (see
         // `restore_utxo_store_at_open`). Once it reaches the ChainDB tip the
         // next snapshot is labelled, and from then on starts are paired.
-        let unlabelled_store =
-            lsm && store_schema_current && pairing == start_point::StorePairing::NotNeeded;
+        let unlabelled_store = lsm
+            && store_schema_current
+            && !store_missing
+            && pairing == start_point::StorePairing::NotNeeded;
         let start_k = shelley_genesis
             .as_ref()
             .map(|g| g.security_param)
@@ -2042,18 +2072,42 @@ impl Node {
             }
         };
         let mut started: Option<LedgerState> = None;
+        // Set once the store fails the size probe: every snapshot that reads
+        // the store shares that one store, so none after it can use it either
+        // (the probe's threshold depends on the slot, and an older snapshot's
+        // may be zero). A snapshot that carries its own UTxOs never reads the
+        // store, which is rebuilt from it, so those stay candidates: ending
+        // the search here would replay from genesis with one on disk (#1376).
+        let mut store_unusable = false;
         for candidate in &ordered {
-            if unlabelled_store
-                && !dugite_ledger::SnapshotMeta::load(&candidate.path).is_some_and(|m| {
-                    m.backend == dugite_ledger::SnapshotBackend::DugiteMem.as_tag()
-                })
-                && !Self::utxo_store_is_usable(
-                    &store_dir,
-                    &args.storage_config.utxo,
-                    candidate.slot,
-                )
-            {
-                break;
+            if unlabelled_store && !Self::snapshot_carries_inline_utxos(&candidate.path) {
+                if !store_unusable
+                    && !Self::utxo_store_is_usable(
+                        &store_dir,
+                        &args.storage_config.utxo,
+                        candidate.slot,
+                    )
+                {
+                    store_unusable = true;
+                    // The same reason as for a missing store: left in place,
+                    // an LSM snapshot is paired with whatever store the next
+                    // rebuild grows.
+                    let (kept, quarantined) =
+                        Self::quarantine_snapshots_that_read_the_store(&args.database_path);
+                    warn!(
+                        path = %store_dir.display(),
+                        slot = candidate.slot,
+                        quarantined,
+                        kept,
+                        "The UTxO store failed the size probe for a ledger snapshot that keeps \
+                         its UTxOs in it: the snapshots that read it are quarantined; one that \
+                         carries its own UTxOs is kept and the store is rebuilt from it, else \
+                         the ledger replays from genesis."
+                    );
+                }
+                if store_unusable {
+                    continue;
+                }
             }
             match Self::load_snapshot_with_backend_guard(
                 &candidate.path,
@@ -2065,7 +2119,7 @@ impl Node {
                     let Ok(mut state) = Self::kept_snapshot_carries_utxos(
                         &candidate.path,
                         state,
-                        !store_schema_current,
+                        !store_schema_current || store_missing,
                     ) else {
                         continue;
                     };
@@ -10483,7 +10537,18 @@ impl Node {
 
     // ─── init_fresh_ledger() ─────────────────────────────────────────────────
 
-    /// Create a fresh ledger state with genesis configuration applied.
+    /// The slot above which the probe requires a populated store.
+    fn store_size_check_from_slot() -> u64 {
+        #[cfg(test)]
+        {
+            tests_store_probe::FROM_SLOT.with(|c| c.get())
+        }
+        #[cfg(not(test))]
+        {
+            10_000_000
+        }
+    }
+
     /// Is the on-disk UTxO store complete enough to trust a ledger snapshot
     /// taken at `snapshot_slot`? (#989)
     ///
@@ -10516,7 +10581,7 @@ impl Node {
     ) -> bool {
         // A synced preview testnet has ~3M UTxOs, mainnet ~15M. Below slot 10M
         // a small store is legitimate, so nothing is required of it.
-        let min_expected = if snapshot_slot > 10_000_000 {
+        let min_expected = if snapshot_slot > Self::store_size_check_from_slot() {
             100_000
         } else {
             0
@@ -10593,15 +10658,7 @@ impl Node {
             Err(e @ dugite_ledger::utxo_store::UtxoStoreError::SchemaMismatch { .. }) => e,
             _ => return true,
         };
-        let (mut kept, mut quarantined) = (0usize, 0usize);
-        for file in start_point::ledger_snapshot_files(database_path) {
-            if Self::snapshot_carries_inline_utxos(&file.path) {
-                kept += 1;
-            } else {
-                LedgerState::quarantine_snapshot(&file.path);
-                quarantined += 1;
-            }
-        }
+        let (kept, quarantined) = Self::quarantine_snapshots_that_read_the_store(database_path);
         warn!(
             path = %store_dir.display(),
             quarantined,
@@ -10611,6 +10668,44 @@ impl Node {
              is kept and the store is rebuilt from it."
         );
         false
+    }
+
+    /// Quarantine every ledger snapshot in `database_path` that keeps its
+    /// UTxOs in the store, and keep those that carry them inline. Returns
+    /// `(kept, quarantined)`; only a rename that happened is counted.
+    ///
+    /// Used when the store cannot serve any snapshot: another layout, or no
+    /// store at all. An LSM snapshot left in place would be loaded against
+    /// whatever store exists next (one regrown by a genesis replay, say) and
+    /// paired with it without proof. That includes `ledger-snapshot.bin`, the
+    /// alias of the newest file: it is set aside too, or the next start's
+    /// `adopt_standalone_latest` would name it by its tip and make it a
+    /// candidate again. A sidecar goes with its file.
+    fn quarantine_snapshots_that_read_the_store(database_path: &std::path::Path) -> (usize, usize) {
+        let (mut kept, mut quarantined) = (0usize, 0usize);
+        let mut paths: Vec<std::path::PathBuf> = start_point::ledger_snapshot_files(database_path)
+            .into_iter()
+            .map(|f| f.path)
+            .collect();
+        let latest = database_path.join(start_point::LATEST_SNAPSHOT);
+        if latest.exists() {
+            paths.push(latest);
+        }
+        for path in paths {
+            if Self::snapshot_carries_inline_utxos(&path) {
+                kept += 1;
+            } else if let Some(target) = LedgerState::quarantine_snapshot(&path) {
+                quarantined += 1;
+                let sidecar = dugite_ledger::SnapshotMeta::sidecar_path(&path);
+                if sidecar.exists() {
+                    let moved = dugite_ledger::SnapshotMeta::sidecar_path(&target);
+                    if let Err(e) = std::fs::rename(&sidecar, &moved) {
+                        warn!(sidecar = %sidecar.display(), "Failed to quarantine the snapshot sidecar: {e}");
+                    }
+                }
+            }
+        }
+        (kept, quarantined)
     }
 
     /// Whether the snapshot at `snapshot_path` carries its UTxOs inline, so
@@ -10625,7 +10720,11 @@ impl Node {
     /// an LSM snapshot, which is quarantined with the store.
     fn snapshot_carries_inline_utxos(snapshot_path: &std::path::Path) -> bool {
         let Some(meta) = dugite_ledger::SnapshotMeta::load(snapshot_path) else {
-            return false;
+            // No sidecar to read the form from: the content says. An
+            // in-memory snapshot holds its UTxO set inline, an LSM one holds
+            // none. A file that does not load is not provably in-memory.
+            return LedgerState::load_snapshot(snapshot_path)
+                .is_ok_and(|state| !state.utxo.utxo_set.is_empty());
         };
         if meta.backend != dugite_ledger::SnapshotBackend::DugiteMem.as_tag() {
             return false;
@@ -10669,6 +10768,7 @@ impl Node {
         Ok(state)
     }
 
+    /// Create a fresh ledger state with genesis configuration applied.
     #[allow(clippy::too_many_arguments)] // genesis assembly legitimately needs every era's inputs
     pub(crate) fn init_fresh_ledger(
         protocol_params: &ProtocolParameters,
@@ -14938,6 +15038,34 @@ mod tests {
                 hex::encode(reply),
                 "{name}: the committed fixture is not the node's reply"
             );
+        }
+    }
+}
+
+/// Test seam for [`Node::utxo_store_is_usable`]: the real threshold is a slot
+/// no test chain reaches. Thread-local, so a test that lowers it cannot affect
+/// another test, however the tests are scheduled; `Node::new` runs on the
+/// calling thread.
+#[cfg(test)]
+pub(crate) mod tests_store_probe {
+    thread_local! {
+        pub(crate) static FROM_SLOT: std::cell::Cell<u64> =
+            const { std::cell::Cell::new(10_000_000) };
+    }
+
+    /// Lowers the threshold until dropped.
+    pub(crate) struct LoweredProbe;
+
+    impl LoweredProbe {
+        pub(crate) fn to(slot: u64) -> Self {
+            FROM_SLOT.with(|c| c.set(slot));
+            LoweredProbe
+        }
+    }
+
+    impl Drop for LoweredProbe {
+        fn drop(&mut self) {
+            FROM_SLOT.with(|c| c.set(10_000_000));
         }
     }
 }

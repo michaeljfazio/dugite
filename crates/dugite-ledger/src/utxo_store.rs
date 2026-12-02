@@ -176,7 +176,7 @@ impl UtxoStore {
     /// marker's temporary file: [`Self::prepare_dir`] writes that file first,
     /// so a directory holding only it was left by a crash before the rename,
     /// and nothing was ever written to the tree.
-    fn is_new_store_dir(path: &Path) -> Result<bool, UtxoStoreError> {
+    pub fn is_new_store_dir(path: &Path) -> Result<bool, UtxoStoreError> {
         match std::fs::read_dir(path) {
             Ok(entries) => {
                 for entry in entries {
