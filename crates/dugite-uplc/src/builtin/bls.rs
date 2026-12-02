@@ -1462,11 +1462,11 @@ mod tests {
         // universe-tag check, which never inspects list contents.
         let bad_scalars = Value::Const(Constant::ProtoList {
             elem_type: TypeTag::Bool,
-            elements: vec![],
+            elements: vec![].into(),
         });
         let points = Value::Const(Constant::ProtoList {
             elem_type: TypeTag::Bls12_381G1Element,
-            elements: vec![],
+            elements: vec![].into(),
         });
         let err = denote_multi_scalar_mul(
             BuiltinId::Bls12_381_G1_MultiScalarMul,
@@ -1482,11 +1482,11 @@ mod tests {
         // expected must fail (wrong group), not silently unlift as `[]`.
         let scalars = Value::Const(Constant::ProtoList {
             elem_type: TypeTag::Integer,
-            elements: vec![],
+            elements: vec![].into(),
         });
         let bad_points = Value::Const(Constant::ProtoList {
             elem_type: TypeTag::Bls12_381G2Element,
-            elements: vec![],
+            elements: vec![].into(),
         });
         let err = denote_multi_scalar_mul(
             BuiltinId::Bls12_381_G1_MultiScalarMul,
@@ -1500,11 +1500,11 @@ mod tests {
     fn msm_g2_rejects_wrong_typed_empty_points_list() {
         let scalars = Value::Const(Constant::ProtoList {
             elem_type: TypeTag::Integer,
-            elements: vec![],
+            elements: vec![].into(),
         });
         let bad_points = Value::Const(Constant::ProtoList {
             elem_type: TypeTag::Bls12_381G1Element,
-            elements: vec![],
+            elements: vec![].into(),
         });
         let err = denote_multi_scalar_mul(
             BuiltinId::Bls12_381_G2_MultiScalarMul,
@@ -1520,11 +1520,11 @@ mod tests {
         // G1 identity — Haskell's `blsMSM (zip [] [])` = `blsZero`.
         let scalars = Value::Const(Constant::ProtoList {
             elem_type: TypeTag::Integer,
-            elements: vec![],
+            elements: vec![].into(),
         });
         let points = Value::Const(Constant::ProtoList {
             elem_type: TypeTag::Bls12_381G1Element,
-            elements: vec![],
+            elements: vec![].into(),
         });
         let result = denote_multi_scalar_mul(
             BuiltinId::Bls12_381_G1_MultiScalarMul,
@@ -1565,11 +1565,12 @@ mod tests {
                 // No matching point for this second scalar — must be
                 // ignored, not cause a BuiltinFailure.
                 Constant::Integer(BigInt::from(99)),
-            ],
+            ]
+            .into(),
         });
         let points = Value::Const(Constant::ProtoList {
             elem_type: TypeTag::Bls12_381G1Element,
-            elements: vec![Constant::Bls12_381G1Element(Box::new(p0_bytes))],
+            elements: vec![Constant::Bls12_381G1Element(Box::new(p0_bytes))].into(),
         });
         let msm_result = denote_multi_scalar_mul(
             BuiltinId::Bls12_381_G1_MultiScalarMul,
