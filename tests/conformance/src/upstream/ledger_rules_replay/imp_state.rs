@@ -34,6 +34,7 @@
 use std::collections::HashMap;
 
 use dugite_primitives::address::Address;
+use dugite_primitives::era::Era;
 use dugite_primitives::hash::{Hash28, Hash32, PolicyId};
 use dugite_primitives::time::{EpochNo, SlotNo};
 use dugite_primitives::transaction::{OutputDatum, ScriptRef, TransactionInput, TransactionOutput};
@@ -106,7 +107,7 @@ pub fn decode_imp_state(kind: RuleKind, bytes: &[u8], vec: &ImpVector) -> Result
             Ok(ImpState {
                 kind,
                 nes,
-                utxo: convert_utxo(&entries)?,
+                utxo: convert_utxo(&entries, IMP_ERA)?,
                 carried: Carried { nes_level: true },
                 env_slot: None,
                 reward_update_present,
@@ -156,7 +157,7 @@ pub fn decode_imp_state(kind: RuleKind, bytes: &[u8], vec: &ImpVector) -> Result
             Ok(ImpState {
                 kind,
                 nes,
-                utxo: convert_utxo(&ls.utxo)?,
+                utxo: convert_utxo(&ls.utxo, IMP_ERA)?,
                 carried: Carried { nes_level: false },
                 env_slot: Some(env.slot),
                 reward_update_present: false,
@@ -255,6 +256,7 @@ pub fn reconstruct_tip_slot(epoch: u64, reward_update_present: bool) -> u64 {
 /// `import_haskell_ledger_snapshot` converts a MemPack tables blob.
 fn convert_utxo(
     entries: &[HaskellUtxoEntry],
+    era: Era,
 ) -> Result<Vec<(TransactionInput, TransactionOutput)>, String> {
     entries
         .iter()
@@ -319,14 +321,12 @@ fn convert_utxo(
                     })?;
                     Some(match kind {
                         ScriptRefKind::Native(cbor) => ScriptRef::NativeScript {
-                            script: dugite_serialization::decode_native_script_cbor(&cbor)
-                                .map_err(|er| {
-                                    format!(
-                                        "native script for {}#{}: {er}",
-                                        e.txid.to_hex(),
-                                        e.txix
-                                    )
-                                })?,
+                            script: dugite_serialization::decode_native_script_cbor_for_era(
+                                &cbor, era,
+                            )
+                            .map_err(|er| {
+                                format!("native script for {}#{}: {er}", e.txid.to_hex(), e.txix)
+                            })?,
                             // The MemPack body is the script's memo bytes.
                             raw_cbor: Some(cbor),
                         },
@@ -386,10 +386,15 @@ pub fn to_haskell_ledger_state(
         tip_block_no: 1,
         tip_hash,
         epoch: nes.epoch,
+        era: IMP_ERA,
         new_epoch_state: nes,
         praos_state: zero_praos(),
     }
 }
+
+/// The era of every ImpSpec dump: the vectors are Conway `Environment (LEDGER era)` states, so
+/// their reference scripts decode with the Conway native-script grammar.
+const IMP_ERA: Era = Era::Conway;
 
 /// Hash28 → typed Hash32 (28-byte hash, type byte at index 28), the key the
 /// ledger uses for credentials (`Credential::to_typed_hash32`).
