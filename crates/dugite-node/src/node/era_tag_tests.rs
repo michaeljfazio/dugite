@@ -31,7 +31,7 @@ use crate::config::NodeConfig;
 use crate::forge::{forge_block, BlockProducerConfig, BlockProducerCredentials};
 use crate::topology::Topology;
 
-const EPOCH_LENGTH: u64 = 100;
+pub(super) const EPOCH_LENGTH: u64 = 100;
 const SLOTS_PER_KES_PERIOD: u64 = 129_600;
 
 /// A devnet-shaped Shelley genesis. `systemStart` is far in the past so every
@@ -150,7 +150,7 @@ pub(super) fn try_build_node(
 impl Harness {
     /// A node whose ledger is at protocol version `pv_major`, with the test
     /// pool holding 100% of the `set` snapshot.
-    async fn new(pv_major: u64) -> Self {
+    pub(super) async fn new(pv_major: u64) -> Self {
         Self::new_with(pv_major, 40, dugite_storage::StorageConfig::default()).await
     }
 
@@ -217,7 +217,7 @@ impl Harness {
     /// Make the ledger know that protocol version `major` is adopted at the next
     /// epoch boundary: a quorum of genesis delegates voted for it (pre-Conway
     /// PPUP, the way every hard fork up to Conway was enacted).
-    async fn schedule_hard_fork(&self, major: u64) {
+    pub(super) async fn schedule_hard_fork(&self, major: u64) {
         use dugite_primitives::transaction::ProtocolParamUpdate;
         let mut ls = self.node.ledger_state.write().await;
         let ppu = ProtocolParamUpdate {
