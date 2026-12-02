@@ -1054,12 +1054,41 @@ pub(crate) fn decode_account_balance_intervals(
     )>,
     SerializationError,
 > {
-    // `AccountBalanceIntervals` is a `Map` (cardano-ledger 95b369053fd3
-    // `eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/Scripts.hs` L715-719, `deriving newtype
-    // DecCBOR`), so `decodeMap`'s duplicate rule applies: at Dijkstra's decoder version (12) a
-    // repeated credential is refused, as `read_decode_pairs` does. This used to push every
-    // pair, keeping both.
-    r.read_decode_pairs(read_stake_credential, decode_account_balance_interval)
+    use dugite_primitives::transaction::AccountBalanceInterval;
+
+    // No repeated-key refusal here yet, deliberately. In Haskell this is
+    // `Map AccountAddress (AccountBalanceInterval era)` (cardano-ledger 95b369053fd3
+    // `eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/Scripts.hs` L715-719), and an
+    // `AccountAddress` is decoded from a CBOR bytestring (network + account id;
+    // `libs/cardano-ledger-core/src/Cardano/Ledger/Address.hs` L183-186, L387-388, L913-916),
+    // not the `[tag, hash28]` credential record read below. A duplicate check on credentials
+    // would compare the wrong key, so `decodeMap`'s duplicate rule belongs with the fix that
+    // decodes the key as an `AccountAddress` (#1459).
+    let len = r.read_map_header()?;
+    let mut out: Vec<(_, AccountBalanceInterval)> = match len {
+        Some(n) => Vec::with_capacity(n.min(1024) as usize),
+        None => Vec::new(),
+    };
+    let total: i64 = len.map(|n| n as i64).unwrap_or(-1);
+    let mut i: i64 = 0;
+    loop {
+        if total >= 0 && i >= total {
+            break;
+        }
+        if total < 0 {
+            let ty = r.peek_major()?;
+            if ty == minicbor::data::Type::Break {
+                r.skip()?;
+                break;
+            }
+        }
+        i += 1;
+
+        let cred = read_stake_credential(r)?;
+        let interval = decode_account_balance_interval(r)?;
+        out.push((cred, interval));
+    }
+    Ok(out)
 }
 
 /// Decode a single `AccountBalanceInterval` — a 2-element CBOR array
