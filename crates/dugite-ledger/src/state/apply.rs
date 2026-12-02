@@ -4567,6 +4567,47 @@ mod tests {
         );
     }
 
+    /// After a clean drain, with no store snapshot at the tip, the restore
+    /// leaves the store paired and untouched (`DrainedAtTip`); the answer is
+    /// consumed, so a second restore finds the store unpaired. An empty store
+    /// under an empty set is paired too but was not drained: it is `Unpaired`.
+    #[test]
+    fn test_restore_after_a_clean_drain_is_drained_at_tip() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::utxo_store::UtxoStore::open(dir.path()).unwrap();
+        let mut state = conway_state();
+        state.tip.point = tip_at(7, 0xd1);
+        state
+            .utxo
+            .utxo_set
+            .insert(txin(0xd2), make_output(2_000_000));
+        state.attach_utxo_store(store).expect("drain");
+        assert!(state.utxo.utxo_set.store_is_paired());
+        assert_eq!(
+            state.restore_utxo_store_to_ledger_snapshot().unwrap(),
+            crate::state::UtxoStoreRestore::DrainedAtTip
+        );
+        assert!(state.utxo.utxo_set.store_is_paired(), "still paired");
+        assert!(state.utxo.utxo_set.contains(&txin(0xd2)), "untouched");
+        assert!(matches!(
+            state.restore_utxo_store_to_ledger_snapshot().unwrap(),
+            crate::state::UtxoStoreRestore::Unpaired { .. }
+        ));
+        assert!(!state.utxo.utxo_set.store_is_paired());
+
+        // Empty store, empty set: paired by attach, but nothing was drained.
+        let empty = tempfile::tempdir().unwrap();
+        let store = crate::utxo_store::UtxoStore::open(empty.path()).unwrap();
+        let mut state = conway_state();
+        state.tip.point = tip_at(7, 0xd3);
+        state.attach_utxo_store(store).expect("attach");
+        assert!(state.utxo.utxo_set.store_is_paired());
+        assert!(matches!(
+            state.restore_utxo_store_to_ledger_snapshot().unwrap(),
+            crate::state::UtxoStoreRestore::Unpaired { .. }
+        ));
+    }
+
     /// A store that already holds entries must NOT be drained over (#1285): the
     /// stale entry would survive as a phantom UTxO. The store is left as it
     /// was, and the refusal names the cause.

@@ -970,16 +970,31 @@ impl LedgerState {
     /// snapshot that pairs with the ledger state.
     ///
     /// On `Restored` the store is marked paired and its address index is
-    /// rebuilt (the restore empties it). Otherwise the store is left alone,
-    /// marked unpaired, and the caller must not validate against it.
+    /// rebuilt (the restore empties it). On `DrainedAtTip` it keeps the paired
+    /// mark the drain gave it. Otherwise the store is left alone, marked
+    /// unpaired, and the caller must not validate against it.
     pub fn restore_utxo_store_to_ledger_snapshot(
         &mut self,
     ) -> Result<UtxoStoreRestore, LedgerError> {
         let want = utxo_snapshot_label(&self.tip.point);
+        // `attach_utxo_store` records explicitly when it filled an empty
+        // store from this ledger's own inline UTxO set. (The paired flag alone
+        // cannot say: attach also marks an empty store under an empty set
+        // paired, and that store holds nothing to restore from.)
+        let drained_here = self.utxo.utxo_set.take_drained_at_attach();
         let Some(store) = self.utxo.utxo_set.store_mut() else {
             return Ok(UtxoStoreRestore::NoStore);
         };
         let Some(name) = paired_utxo_snapshot(store, &want) else {
+            if drained_here && !store.has_labelled_snapshot() {
+                // The store was empty and now holds exactly the inline set of
+                // the snapshot just loaded: the UTxO set at its tip, with
+                // nothing stale to tell apart from it. There is no store
+                // snapshot to restore, and none is needed. Marking it unpaired
+                // here would make the startup replay apply the VolatileDB
+                // without validation over a store that is provably at the tip.
+                return Ok(UtxoStoreRestore::DrainedAtTip);
+            }
             let label = store
                 .snapshot_label(&utxo_store_snapshot_name(
                     self.tip.point.slot().map(|s| s.0).unwrap_or(0),
@@ -1076,6 +1091,7 @@ impl LedgerState {
         // set at the ledger tip. A store that already had entries holds
         // whatever was last written to it.
         let paired = !store.holds_entries();
+        let drained = drains && paired;
         if drains {
             let count = self.utxo.utxo_set.len();
             tracing::info!("Migrating {} in-memory UTxOs to on-disk store", count);
@@ -1087,6 +1103,7 @@ impl LedgerState {
         store.rebuild_address_index();
         self.utxo.utxo_set.attach_store(store);
         self.utxo.utxo_set.set_store_paired(paired);
+        self.utxo.utxo_set.set_drained_at_attach(drained);
         tracing::info!("UTxO store attached ({} entries)", self.utxo.utxo_set.len());
         Ok(())
     }
@@ -1816,6 +1833,11 @@ fn paired_utxo_snapshot(store: &crate::utxo_store::UtxoStore, label: &str) -> Op
 pub enum UtxoStoreRestore {
     /// The store now holds the UTxO set at the ledger tip.
     Restored,
+    /// The store was empty when attached and was just filled from this
+    /// ledger's own inline UTxO set (an in-memory snapshot converted to the
+    /// LSM backend), so it already holds the set at the ledger tip and stays
+    /// paired. It was not touched.
+    DrainedAtTip,
     /// No on-disk store is attached; the UTxO set came with the snapshot.
     NoStore,
     /// The store's "ledger" snapshot is missing, unlabelled, or from another
