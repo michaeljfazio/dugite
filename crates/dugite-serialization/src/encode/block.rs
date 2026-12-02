@@ -6,7 +6,7 @@ use dugite_primitives::hash::{blake2b_256, Hash32};
 use dugite_primitives::transaction::Transaction;
 
 use super::transaction::{
-    encode_auxiliary_data, encode_transaction_body_for_era, encode_witness_set_for_era,
+    encode_auxiliary_data_for_era, encode_transaction_body_for_era, encode_witness_set_for_era,
 };
 
 /// Encode an operational certificate: [hot_vkey, sequence_number, kes_period, sigma]
@@ -264,15 +264,15 @@ pub fn encode_aux_data_segment(transactions: &[Transaction]) -> Vec<u8> {
     let aux_entries: Vec<_> = transactions
         .iter()
         .enumerate()
-        .filter_map(|(i, tx)| tx.auxiliary_data.as_ref().map(|aux| (i, aux)))
+        .filter_map(|(i, tx)| tx.auxiliary_data.as_ref().map(|aux| (i, tx.era, aux)))
         .collect();
     let mut buf = encode_map_open(aux_entries.len());
-    for (idx, aux) in &aux_entries {
+    for (idx, era, aux) in &aux_entries {
         buf.extend(encode_uint(*idx as u64));
         if let Some(raw) = &aux.raw_cbor {
             buf.extend_from_slice(raw);
         } else {
-            buf.extend(encode_auxiliary_data(aux));
+            buf.extend(encode_auxiliary_data_for_era(aux, *era));
         }
     }
     encode_map_close(&mut buf, aux_entries.len());
