@@ -1947,14 +1947,14 @@ fn test_governance_proposal_and_vote() {
         vote: Vote::Yes,
         anchor: None,
     };
-    state.process_vote(&drep_voter, &action_id, &yes_vote);
+    state.record_vote_for_test(&drep_voter, &action_id, &yes_vote);
 
     let spo_voter = Voter::StakePool(Hash32::from_bytes([1u8; 32]));
     let no_vote = VotingProcedure {
         vote: Vote::No,
         anchor: None,
     };
-    state.process_vote(&spo_voter, &action_id, &no_vote);
+    state.record_vote_for_test(&spo_voter, &action_id, &no_vote);
 
     let p = &state.gov.governance.proposals[&action_id];
     assert_eq!(p.yes_votes, 1);
@@ -2297,7 +2297,7 @@ fn proposal_is_not_ratifiable_at_the_first_boundary_after_submission() {
         action_index: 0,
     };
     for i in 0..10u8 {
-        state.process_vote(
+        state.record_vote_for_test(
             &Voter::DRep(Credential::VerificationKey(Hash28::from_bytes([i; 28]))),
             &action_id,
             &VotingProcedure {
@@ -2400,7 +2400,7 @@ fn test_parameter_change_ratification() {
         let voter = Voter::DRep(Credential::VerificationKey(Hash28::from_bytes(
             [i as u8; 28],
         )));
-        state.process_vote(
+        state.record_vote_for_test(
             &voter,
             &action_id,
             &VotingProcedure {
@@ -2414,7 +2414,7 @@ fn test_parameter_change_ratification() {
         let voter = Voter::DRep(Credential::VerificationKey(Hash28::from_bytes(
             [i as u8; 28],
         )));
-        state.process_vote(
+        state.record_vote_for_test(
             &voter,
             &action_id,
             &VotingProcedure {
@@ -2510,7 +2510,7 @@ fn test_parameter_change_not_ratified_below_threshold() {
         let voter = Voter::DRep(Credential::VerificationKey(Hash28::from_bytes(
             [i as u8; 28],
         )));
-        state.process_vote(
+        state.record_vote_for_test(
             &voter,
             &action_id,
             &VotingProcedure {
@@ -2588,7 +2588,7 @@ fn test_treasury_withdrawal_ratification() {
         let voter = Voter::DRep(Credential::VerificationKey(Hash28::from_bytes(
             [i as u8; 28],
         )));
-        state.process_vote(
+        state.record_vote_for_test(
             &voter,
             &action_id,
             &VotingProcedure {
@@ -2658,7 +2658,7 @@ fn test_no_confidence_ratification() {
         let voter = Voter::DRep(Credential::VerificationKey(Hash28::from_bytes(
             [i as u8; 28],
         )));
-        state.process_vote(
+        state.record_vote_for_test(
             &voter,
             &action_id,
             &VotingProcedure {
@@ -2672,7 +2672,7 @@ fn test_no_confidence_ratification() {
     for i in 0..6 {
         let pool_hash = Hash28::from_bytes([100 + i as u8; 28]).to_hash32_padded();
         let voter = Voter::StakePool(pool_hash);
-        state.process_vote(
+        state.record_vote_for_test(
             &voter,
             &action_id,
             &VotingProcedure {
@@ -2748,7 +2748,7 @@ fn test_hard_fork_ratification() {
         let voter = Voter::DRep(Credential::VerificationKey(Hash28::from_bytes(
             [i as u8; 28],
         )));
-        state.process_vote(
+        state.record_vote_for_test(
             &voter,
             &action_id,
             &VotingProcedure {
@@ -2762,7 +2762,7 @@ fn test_hard_fork_ratification() {
     for i in 0..6 {
         let pool_hash = Hash28::from_bytes([100 + i as u8; 28]).to_hash32_padded();
         let voter = Voter::StakePool(pool_hash);
-        state.process_vote(
+        state.record_vote_for_test(
             &voter,
             &action_id,
             &VotingProcedure {
@@ -6207,7 +6207,7 @@ fn test_drep_denominator_yes_no_only() {
 
     // 3 yes, 3 no, 4 abstain
     for (cred, _) in dreps.iter().take(3) {
-        state.process_vote(
+        state.record_vote_for_test(
             &Voter::DRep(cred.clone()),
             &action_id,
             &VotingProcedure {
@@ -6217,7 +6217,7 @@ fn test_drep_denominator_yes_no_only() {
         );
     }
     for (cred, _) in dreps.iter().skip(3).take(3) {
-        state.process_vote(
+        state.record_vote_for_test(
             &Voter::DRep(cred.clone()),
             &action_id,
             &VotingProcedure {
@@ -6227,7 +6227,7 @@ fn test_drep_denominator_yes_no_only() {
         );
     }
     for (cred, _) in dreps.iter().skip(6) {
-        state.process_vote(
+        state.record_vote_for_test(
             &Voter::DRep(cred.clone()),
             &action_id,
             &VotingProcedure {
@@ -6343,7 +6343,7 @@ fn test_always_no_confidence_counts_no_for_other_actions() {
     };
 
     for (cred, _) in dreps.iter().take(2) {
-        state.process_vote(
+        state.record_vote_for_test(
             &Voter::DRep(cred.clone()),
             &action_id,
             &VotingProcedure {
@@ -7929,7 +7929,7 @@ fn test_abstain_excluded_from_denominator() {
     };
 
     // DRep1 votes Yes (100 stake), DRep2 votes Abstain (100 stake), DRep3 votes No (100 stake)
-    state.process_vote(
+    state.record_vote_for_test(
         &Voter::DRep(drep1_cred.clone()),
         &action_id,
         &VotingProcedure {
@@ -7937,7 +7937,7 @@ fn test_abstain_excluded_from_denominator() {
             anchor: None,
         },
     );
-    state.process_vote(
+    state.record_vote_for_test(
         &Voter::DRep(drep2_cred.clone()),
         &action_id,
         &VotingProcedure {
@@ -7945,7 +7945,7 @@ fn test_abstain_excluded_from_denominator() {
             anchor: None,
         },
     );
-    state.process_vote(
+    state.record_vote_for_test(
         &Voter::DRep(drep3_cred.clone()),
         &action_id,
         &VotingProcedure {
@@ -8022,7 +8022,7 @@ fn test_all_dreps_abstain() {
     };
 
     // Only DRep votes Abstain
-    state.process_vote(
+    state.record_vote_for_test(
         &Voter::DRep(drep_cred),
         &action_id,
         &VotingProcedure {
@@ -8116,7 +8116,7 @@ fn test_mix_yes_no_abstain_votes() {
 
     // 3 Yes, 1 No, 1 Abstain
     for cred in drep_creds.iter().take(3) {
-        state.process_vote(
+        state.record_vote_for_test(
             &Voter::DRep(cred.clone()),
             &action_id,
             &VotingProcedure {
@@ -8125,7 +8125,7 @@ fn test_mix_yes_no_abstain_votes() {
             },
         );
     }
-    state.process_vote(
+    state.record_vote_for_test(
         &Voter::DRep(drep_creds[3].clone()),
         &action_id,
         &VotingProcedure {
@@ -8133,7 +8133,7 @@ fn test_mix_yes_no_abstain_votes() {
             anchor: None,
         },
     );
-    state.process_vote(
+    state.record_vote_for_test(
         &Voter::DRep(drep_creds[4].clone()),
         &action_id,
         &VotingProcedure {
@@ -8834,7 +8834,7 @@ fn test_update_committee_no_cc_required() {
     for i in 0..7 {
         let drep_cred = Credential::VerificationKey(Hash28::from_bytes([i as u8; 28]));
         let drep_voter = Voter::DRep(drep_cred);
-        state.process_vote(
+        state.record_vote_for_test(
             &drep_voter,
             &action_id,
             &VotingProcedure {
@@ -8846,7 +8846,7 @@ fn test_update_committee_no_cc_required() {
     for i in 0..3 {
         let pool_hash28 = Hash28::from_bytes([100 + i as u8; 28]);
         let spo_voter = Voter::StakePool(pool_hash28.to_hash32_padded());
-        state.process_vote(
+        state.record_vote_for_test(
             &spo_voter,
             &action_id,
             &VotingProcedure {
@@ -8981,7 +8981,7 @@ fn test_chained_parameter_changes() {
     // CC votes Yes on first proposal
     let hot_cred = Credential::VerificationKey(Hash28::from_bytes([20u8; 28]));
     let cc_voter = Voter::ConstitutionalCommittee(hot_cred);
-    state.process_vote(
+    state.record_vote_for_test(
         &cc_voter,
         &action_id1,
         &VotingProcedure {
@@ -8996,7 +8996,7 @@ fn test_chained_parameter_changes() {
         let voter = Voter::DRep(Credential::VerificationKey(Hash28::from_bytes(
             [i as u8; 28],
         )));
-        state.process_vote(
+        state.record_vote_for_test(
             &voter,
             &action_id1,
             &VotingProcedure {
@@ -9046,7 +9046,7 @@ fn test_chained_parameter_changes() {
     };
 
     // CC votes Yes on second proposal
-    state.process_vote(
+    state.record_vote_for_test(
         &cc_voter,
         &action_id2,
         &VotingProcedure {
@@ -9060,7 +9060,7 @@ fn test_chained_parameter_changes() {
         let voter = Voter::DRep(Credential::VerificationKey(Hash28::from_bytes(
             [i as u8; 28],
         )));
-        state.process_vote(
+        state.record_vote_for_test(
             &voter,
             &action_id2,
             &VotingProcedure {
@@ -9135,7 +9135,7 @@ fn test_cost_model_update_via_governance() {
     // CC votes Yes
     let hot_cred = Credential::VerificationKey(Hash28::from_bytes([20u8; 28]));
     let cc_voter = Voter::ConstitutionalCommittee(hot_cred);
-    state.process_vote(
+    state.record_vote_for_test(
         &cc_voter,
         &action_id,
         &VotingProcedure {
@@ -9149,7 +9149,7 @@ fn test_cost_model_update_via_governance() {
         let voter = Voter::DRep(Credential::VerificationKey(Hash28::from_bytes(
             [i as u8; 28],
         )));
-        state.process_vote(
+        state.record_vote_for_test(
             &voter,
             &action_id,
             &VotingProcedure {
@@ -9287,7 +9287,7 @@ fn test_hard_fork_initiation_ratification() {
 
     // CC votes Yes
     let hot_cred = Credential::VerificationKey(Hash28::from_bytes([20u8; 28]));
-    state.process_vote(
+    state.record_vote_for_test(
         &Voter::ConstitutionalCommittee(hot_cred),
         &action_id,
         &VotingProcedure {
@@ -9301,7 +9301,7 @@ fn test_hard_fork_initiation_ratification() {
         let voter = Voter::DRep(Credential::VerificationKey(Hash28::from_bytes(
             [i as u8; 28],
         )));
-        state.process_vote(
+        state.record_vote_for_test(
             &voter,
             &action_id,
             &VotingProcedure {
@@ -9314,7 +9314,7 @@ fn test_hard_fork_initiation_ratification() {
     // SPOs vote Yes (need 51% for pvt_hard_fork)
     for i in 0..3 {
         let pool_hash28 = Hash28::from_bytes([100 + i as u8; 28]);
-        state.process_vote(
+        state.record_vote_for_test(
             &Voter::StakePool(pool_hash28.to_hash32_padded()),
             &action_id,
             &VotingProcedure {
@@ -9382,7 +9382,7 @@ fn test_prev_action_id_chain_mismatch_blocks_ratification() {
 
     // CC votes Yes
     let hot_cred = Credential::VerificationKey(Hash28::from_bytes([20u8; 28]));
-    state.process_vote(
+    state.record_vote_for_test(
         &Voter::ConstitutionalCommittee(hot_cred),
         &action_id,
         &VotingProcedure {
@@ -9440,7 +9440,7 @@ fn test_committee_min_size_update_via_governance() {
 
     // CC votes Yes
     let hot_cred = Credential::VerificationKey(Hash28::from_bytes([20u8; 28]));
-    state.process_vote(
+    state.record_vote_for_test(
         &Voter::ConstitutionalCommittee(hot_cred),
         &action_id,
         &VotingProcedure {
@@ -9454,7 +9454,7 @@ fn test_committee_min_size_update_via_governance() {
         let voter = Voter::DRep(Credential::VerificationKey(Hash28::from_bytes(
             [i as u8; 28],
         )));
-        state.process_vote(
+        state.record_vote_for_test(
             &voter,
             &action_id,
             &VotingProcedure {
@@ -15290,7 +15290,7 @@ fn test_treasury_withdrawal_via_governance_reduces_treasury() {
         let voter = Voter::DRep(Credential::VerificationKey(Hash28::from_bytes(
             [i as u8; 28],
         )));
-        state.process_vote(
+        state.record_vote_for_test(
             &voter,
             &action_id,
             &VotingProcedure {

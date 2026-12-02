@@ -1504,4 +1504,47 @@ mod tests {
         let future = dump.pp_future.expect("pp_future must be populated");
         assert_eq!(future.n_opt, 333);
     }
+
+    /// A resigned committee member must dump with NO hot key. Haskell's
+    /// `CommitteeMemberResigned` replaces the member's `CommitteeHotCredential`
+    /// (cardano-ledger `Rules/GovCert.hs` `checkAndOverwriteCommitteeMemberState`),
+    /// so the cardano-node dump has no hot credential for a resigned member.
+    /// Drives the live cert handler, then the real dump.
+    #[test]
+    fn capture_dumps_no_hot_key_for_a_resigned_committee_member() {
+        use dugite_primitives::credentials::Credential;
+        use dugite_primitives::transaction::Certificate;
+
+        let mut state = make_state();
+        let cold = Credential::VerificationKey(h28(0xC0));
+        let hot = Credential::VerificationKey(h28(0xB0));
+        Arc::make_mut(&mut state.gov.governance)
+            .committee_expiration
+            .insert(cold.to_typed_hash32(), EpochNo(500));
+        for cert in [
+            Certificate::CommitteeHotAuth {
+                cold_credential: cold.clone(),
+                hot_credential: hot,
+            },
+            Certificate::CommitteeColdResign {
+                cold_credential: cold.clone(),
+                anchor: None,
+            },
+        ] {
+            crate::eras::conway::apply_conway_cert(
+                &cert,
+                EpochNo(42),
+                &mut state.certs,
+                &mut state.gov,
+                &state.epochs,
+            );
+        }
+
+        let dump = capture(&state, 42, 432_000, None);
+        assert_eq!(dump.governance.cc_members.len(), 1);
+        assert_eq!(
+            dump.governance.cc_members[0].hot_key_hex, "",
+            "a resigned member must not dump a stale hot key"
+        );
+    }
 }
