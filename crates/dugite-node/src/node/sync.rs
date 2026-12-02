@@ -28,6 +28,12 @@ use dugite_primitives::block::Point;
 
 use super::Node;
 
+#[cfg(test)]
+tokio::task_local! {
+    /// A test's `DUGITE_REPLAY_LIMIT`, scoped to the task that replays.
+    pub(crate) static REPLAY_LIMIT_FOR_TEST: u64;
+}
+
 // ─── Genesis block validation (free function, used by tests) ─────────────────
 
 /// Validate genesis blocks against expected hashes from the configuration.
@@ -2544,7 +2550,13 @@ impl Node {
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(u64::MAX);
-
+        // Tests set the limit for their own task only. Setting the process
+        // environment from a test leaked the limit into every other test
+        // replaying concurrently in the same `cargo test` process.
+        #[cfg(test)]
+        let replay_limit = REPLAY_LIMIT_FOR_TEST
+            .try_with(|limit| *limit)
+            .unwrap_or(replay_limit);
         if blocks_behind > replay_limit {
             warn!(
                 blocks_behind,

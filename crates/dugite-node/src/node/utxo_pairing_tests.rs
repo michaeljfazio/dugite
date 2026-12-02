@@ -506,11 +506,13 @@ async fn an_unpaired_store_is_never_labelled_with_the_ledger_tip() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_interrupted_unpaired_replay_leaves_the_next_start_unpaired() {
     let c = crash_n_ahead(lsm(), 3, Variant::LegacyLabel).await;
-    std::env::set_var("DUGITE_REPLAY_LIMIT", "0");
     let mut node = build_node(c.image.path(), c.storage.clone());
     let (_shutdown_tx, shutdown_rx) = watch::channel(false);
-    node.replay_ledger_from_storage(shutdown_rx).await;
-    std::env::remove_var("DUGITE_REPLAY_LIMIT");
+    // A limit of 0 for this task only: a process-wide `set_var` stopped the
+    // replays of other tests running at the same time.
+    super::sync::REPLAY_LIMIT_FOR_TEST
+        .scope(0, node.replay_ledger_from_storage(shutdown_rx))
+        .await;
     let second = tempfile::tempdir().expect("tempdir");
     copy_image(c.image.path(), second.path());
     drop(node);
