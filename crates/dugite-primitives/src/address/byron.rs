@@ -146,6 +146,47 @@ impl ByronAddressPayload {
         (d.position() == self.attributes.len()).then_some(size)
     }
 
+    /// The bytes Haskell's `serialize' byronProtVer addr` produces for this
+    /// address: every container head and byte-string head minimal, attributes
+    /// as a definite map in ascending key order, the CRC recomputed over the
+    /// re-encoded body.
+    ///
+    /// cardano-ledger rev 95b369053fd3: the Byron `Address` keeps no raw bytes;
+    /// `toCompactAddress addr = CompactAddress (BSS.toShort (serialize'
+    /// byronProtVer addr))` (`Cardano/Chain/Common/Compact.hs` L56-58) is what
+    /// Byron's UTxO stores (`UTxO/Compact.hs` `toCompactTxOut`), and
+    /// `ToCBOR Address` is `encodeCrcProtected (root, attributes, type)`
+    /// (`Address.hs` L157-159). An address whose wire form is not already
+    /// minimal (for example an outer head `98 02`) therefore enters Byron's
+    /// UTxO, and so Shelley's, in this form. For an address that is already
+    /// minimal the result equals the input.
+    ///
+    /// `None` if the stored attribute map is not well formed.
+    pub fn canonical_wire_bytes(&self) -> Option<Vec<u8>> {
+        let mut d = minicbor::Decoder::new(&self.attributes);
+        let n = d.map().ok()??;
+        let mut attributes = Vec::new();
+        let mut e = minicbor::Encoder::new(&mut attributes);
+        e.map(n).ok()?;
+        for _ in 0..n {
+            let key = d.u8().ok()?;
+            let value = d.bytes().ok()?;
+            e.u8(key).ok()?;
+            e.bytes(value).ok()?;
+        }
+        if d.position() != self.attributes.len() {
+            return None;
+        }
+        Some(
+            Self {
+                addr_type: self.addr_type,
+                root: self.root,
+                attributes,
+            }
+            .to_wire_bytes(),
+        )
+    }
+
     /// Parse from wire-format CBOR bytes, exactly as cardano-ledger decodes a
     /// Byron `Address` (rev 95b369053fd3):
     ///

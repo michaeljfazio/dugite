@@ -76,6 +76,27 @@ impl ByronAddress {
         })
     }
 
+    /// Decode a Byron address as the BYRON ERA does, and return it in the form
+    /// Byron's UTxO stores.
+    ///
+    /// Inside a Byron block the address decoder is `Cardano.Chain.Common.
+    /// Address` `decCBOR` through `decodeCrcProtected` (`Chain/Common/CBOR.hs`
+    /// L125-140), whose `enforceSize` is a plain `decodeListLen`: ANY width of
+    /// the outer array head is accepted (`98 02 ..`), unlike the Shelley-onwards
+    /// `decodeAddr`, which sends only header `0x82` to the Byron decoder
+    /// ([`Address::from_bytes`]). The decoded value keeps no raw bytes; Byron's
+    /// UTxO stores `serialize'` of it ([`byron::ByronAddressPayload::
+    /// canonical_wire_bytes`]), so `payload` here is that canonical form, and a
+    /// non-minimal head is gone from the moment the output exists.
+    pub fn from_byron_era_wire_bytes(bytes: &[u8]) -> Result<Self, AddressError> {
+        let decoded = byron::ByronAddressPayload::from_wire_bytes(bytes)
+            .map_err(|e| AddressError::InvalidByronAddress(e.to_string()))?;
+        let payload = decoded.canonical_wire_bytes().ok_or_else(|| {
+            AddressError::InvalidByronAddress("attribute map cannot be re-encoded".into())
+        })?;
+        Ok(ByronAddress { payload })
+    }
+
     /// Strictly decode the stored payload. `None` if it is not a well-formed
     /// Byron address (an address built through [`Address::from_bytes`] always
     /// decodes; only a hand-built or injected `payload` can fail here).
@@ -678,6 +699,9 @@ mod tests {
                 let raw = bs58::decode(key).into_vec().unwrap();
                 Address::from_bytes(&raw)
                     .unwrap_or_else(|e| panic!("{net} genesis address {key} must decode: {e}"));
+                // Real addresses are already in the form Byron's UTxO stores.
+                let era = ByronAddress::from_byron_era_wire_bytes(&raw).unwrap();
+                assert_eq!(era.payload, raw, "{net} genesis address {key} is canonical");
                 checked += 1;
             }
         }
@@ -872,6 +896,48 @@ mod tests {
         wide_outer.extend_from_slice(&ae2[1..]);
         assert!(byron::ByronAddressPayload::from_wire_bytes(&wide_outer).is_ok());
         assert_rejected(&wide_outer, "from_bytes needs header 0x82");
+    }
+
+    /// Byron-era decode (`from_byron_era_wire_bytes`): any outer head width,
+    /// and the stored form is Haskell's `serialize'` of the decoded address
+    /// (`toCompactAddress`): minimal heads everywhere, CRC recomputed.
+    #[test]
+    fn test_byron_era_decode_stores_the_canonical_reencoding() {
+        let canonical = hex::decode(MAINNET_AE2_HEX).unwrap();
+        // Already minimal: identity.
+        let same = ByronAddress::from_byron_era_wire_bytes(&canonical).unwrap();
+        assert_eq!(same.payload, canonical);
+
+        // Wide outer head `98 02`: accepted in the Byron era, stored minimal.
+        let mut wide_outer = vec![0x98, 0x02];
+        wide_outer.extend_from_slice(&canonical[1..]);
+        assert!(Address::from_bytes(&wide_outer).is_err());
+        assert_eq!(
+            ByronAddress::from_byron_era_wire_bytes(&wide_outer)
+                .unwrap()
+                .payload,
+            canonical
+        );
+
+        // Wide INNER array head (`98 03`) and wide attribute map head (`b8 01`):
+        // the body is re-encoded, so the CRC changes with it.
+        let root = [0xABu8; 28];
+        let mut inner = vec![0x98, 0x03, 0x58, 0x1c];
+        inner.extend_from_slice(&root);
+        inner.extend_from_slice(&[0xb8, 0x01, 0x02, 0x41, 0x01, 0x00]);
+        let wide_inner = wire(&inner);
+        let mut min_inner = vec![0x83, 0x58, 0x1c];
+        min_inner.extend_from_slice(&root);
+        min_inner.extend_from_slice(&[0xa1, 0x02, 0x41, 0x01, 0x00]);
+        let got = ByronAddress::from_byron_era_wire_bytes(&wide_inner).unwrap();
+        assert_eq!(got.payload, wire(&min_inner));
+        assert_ne!(got.payload, wide_inner);
+
+        // Still strict about everything Haskell refuses.
+        assert!(ByronAddress::from_byron_era_wire_bytes(&[0x82, 0x00, 0x01]).is_err());
+        let mut flipped = canonical.clone();
+        *flipped.last_mut().unwrap() ^= 1;
+        assert!(ByronAddress::from_byron_era_wire_bytes(&flipped).is_err());
     }
 
     #[test]
