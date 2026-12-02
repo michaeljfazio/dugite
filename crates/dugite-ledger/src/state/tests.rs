@@ -19364,3 +19364,46 @@ fn a_rollback_mid_pulse_then_replay_reaches_the_same_boundary() {
     );
     assert_eq!(replayed, live);
 }
+
+/// The bulk-sync path does not apply an EBB as a block: it moves the ledger
+/// tip onto it with `advance_past_ebb`. The block-number check of the next
+/// block reads that tip, so its number must be the EBB's own, which Haskell
+/// makes the predecessor's (`expectedNextBlockNo`: `(IsNotEBB, IsEBB) -> b`).
+/// Otherwise the first main block of every Byron epoch synced this way would
+/// be refused as `UnexpectedBlockNo`.
+#[test]
+fn test_advance_past_ebb_leaves_the_ebbs_own_block_no() {
+    // Mid-chain: tip a main block numbered 50.
+    let mut state = make_byron_ledger_state();
+    state.tip = Tip {
+        point: Point::Specific(SlotNo(21_599), Hash32::from_bytes([0xA0; 32])),
+        block_number: BlockNo(50),
+    };
+    let ebb_hash = test_ebb_hash(1);
+    state.advance_past_ebb(ebb_hash).expect("Byron ledger");
+    assert_eq!(state.tip.point.hash(), Some(&ebb_hash));
+    assert_eq!(state.tip.block_number, BlockNo(50), "the EBB's number");
+    state
+        .check_block_no(&make_byron_main_block_test(21_601, 51, ebb_hash), true)
+        .expect("the first main block of the epoch");
+    assert_unexpected_block_no(
+        state.check_block_no(&make_byron_main_block_test(21_601, 52, ebb_hash), true),
+        51,
+        52,
+    );
+
+    // Genesis: the genesis EBB is number 0 and the first main block 1.
+    let mut state = make_byron_ledger_state();
+    assert_eq!(state.tip.point, Point::Origin);
+    let genesis_ebb = test_ebb_hash(0);
+    state.advance_past_ebb(genesis_ebb).expect("Byron ledger");
+    assert_eq!(state.tip.block_number, BlockNo(0));
+    state
+        .check_block_no(&make_byron_main_block_test(1, 1, genesis_ebb), true)
+        .expect("the first main block after the genesis EBB");
+    assert_unexpected_block_no(
+        state.check_block_no(&make_byron_main_block_test(1, 0, genesis_ebb), true),
+        1,
+        0,
+    );
+}

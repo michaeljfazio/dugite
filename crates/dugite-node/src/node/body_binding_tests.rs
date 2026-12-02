@@ -27,7 +27,7 @@ const PV: u64 = 10;
 
 /// A spend of an input that does not exist: the ledger rejects any block
 /// that carries it.
-fn missing_input_spend() -> Transaction {
+pub(super) fn missing_input_spend() -> Transaction {
     let input = TransactionInput {
         transaction_id: Hash32::from_bytes([0x99; 32]),
         index: 0,
@@ -36,7 +36,7 @@ fn missing_input_spend() -> Transaction {
 }
 
 /// The real forge at `slot` (already known to be a leader slot), with `txs`.
-async fn forge_with(
+pub(super) async fn forge_with(
     h: &mut Harness,
     slot: u64,
     block_no: u64,

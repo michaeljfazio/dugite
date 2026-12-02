@@ -552,3 +552,73 @@ async fn the_chainsync_client_is_seeded_from_our_stored_block() {
     first.prev_hash = [0u8; 32];
     assert_eq!(refused(chain.roll_forward(&first)), (0, 1));
 }
+
+/// The block-number check reads the ledger tip's number, so every path that
+/// moves the ledger tip must leave there the number of the tip block's own
+/// header (Haskell's `annTipBlockNo` is `blockNo hdr`, `getAnnTip`). A wrong
+/// number there refuses the next honest block as `UnexpectedBlockNo` and the
+/// node stops following the chain.
+///
+/// The path here: a fork switch that rolls the ledger back through the
+/// LedgerSeq (the ledger is AHEAD of the intersection), replays a valid block
+/// and then fails on a ledger-invalid one. Chain A-X1-X2-X3 is applied; the
+/// fork X2-P-B (B spends a missing input) is longer, so B's arrival switches
+/// to it. Wherever the node settles, the tip's number is its block's, and the
+/// honest successor of that tip applies.
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_failed_fork_replay_the_tip_keeps_its_blocks_number_and_the_chain_goes_on() {
+    use super::body_binding_tests::{forge_with, missing_input_spend};
+
+    let mut h = Harness::new_with(PV, 40, dugite_storage::StorageConfig::default()).await;
+    let a = h.bootstrap(Era::Conway, PV).await;
+    let x1 = extend(&mut h, a.0 + 1, 2, a.1).await;
+    let x2 = extend(&mut h, x1.0 + 1, 3, x1.1).await;
+    let x3 = extend(&mut h, x2.0 + 1, 4, x2.1).await;
+    assert_eq!(h.node.ledger_state.read().await.tip.block_number.0, 3);
+
+    // P: a sibling of x3 (position 4), as long as the selected chain: stored only.
+    let (p_slot, p_cbor) = h
+        .honest_leader_block(Era::Conway, PV, x3.0 + 1, x3.0 + 200, 4, x2.1)
+        .await;
+    let p = h.deliver(&p_cbor).await;
+    assert_eq!(
+        h.ledger_tip_point().await,
+        point(x3),
+        "P alone does not win"
+    );
+
+    // B: P's child (position 5), longer than x3, and invalid for the ledger.
+    let (b_slot, _) = h
+        .honest_leader_block(Era::Conway, PV, p_slot + 1, p_slot + 200, 5, *p.hash())
+        .await;
+    let b_cbor = forge_with(&mut h, b_slot, 5, *p.hash(), vec![missing_input_spend()]).await;
+    let b = h.deliver(&b_cbor).await;
+    assert!(h.is_marked_invalid(b.hash()).await, "B is rejected");
+
+    let tip = h.ledger_tip_point().await;
+    assert_ne!(tip, point((b_slot, *b.hash())), "the node is not on B");
+    assert_eq!(h.chain_db_tip_point().await, tip);
+    let tip_hash = *tip.hash().expect("a block tip");
+    let tip_slot = tip.slot().expect("a block tip").0;
+    let ledger_no = h.node.ledger_state.read().await.tip.block_number.0;
+    let stored = h
+        .node
+        .chain_db
+        .read()
+        .await
+        .get_block(&tip_hash)
+        .unwrap()
+        .expect("the tip block is stored");
+    assert_eq!(
+        h.decode(&stored).unwrap().block_number().0,
+        ledger_no,
+        "the ledger tip's number is its block's own"
+    );
+
+    // The honest successor of wherever it settled applies: wire number
+    // `ledger_no + 1`, harness position `ledger_no + 2`.
+    let next = extend(&mut h, b_slot + 1, ledger_no + 2, tip_hash).await;
+    assert_eq!(h.ledger_tip_point().await, point(next));
+    assert_eq!(h.chain_db_tip_point().await, h.ledger_tip_point().await);
+    assert!(tip_slot < next.0);
+}
