@@ -396,3 +396,372 @@ fn invalid_tagged_tx_with_matching_or_absent_network_id_does_not_carry_the_rule(
         }
     }
 }
+
+// ═══════════════════════════════════════════════════════════════════════════
+// The other block-apply rules that read the ledger's network.
+//
+// Before the ledger's network was set at startup, every rule below was skipped
+// in block apply on a node that had not imported a Haskell snapshot. They are
+// tested here through `apply_block(ValidateAll)` on a preprod ledger.
+// ═══════════════════════════════════════════════════════════════════════════
+
+/// Every Shelley-based era with a protocol major in it.
+const ALL_ERAS: [(Era, u64); 7] = [
+    (Era::Shelley, 2),
+    (Era::Allegra, 3),
+    (Era::Mary, 4),
+    (Era::Alonzo, 5),
+    (Era::Babbage, 7),
+    (Era::Conway, 9),
+    (Era::Conway, 10),
+];
+
+/// `apply_block(ValidateAll)` of `t` on `l`, the error rendered as text.
+fn apply_tx(mut l: LedgerState, t: Transaction, era: Era, pv: u64) -> Result<(), String> {
+    l.apply_block(&block(t, era, pv), BlockValidationMode::ValidateAll)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// The owner's reward account on `network` (header 0xE0 testnet, 0xE1 mainnet).
+fn owner_reward_account(network: NetworkId) -> Vec<u8> {
+    let mut a = vec![0xE0 | network.to_u8()];
+    a.extend_from_slice(sk().verification_key().hash().as_bytes());
+    a
+}
+
+/// A preprod ledger at `pv` on which the owner's stake credential is
+/// registered with `balance` in its reward account (and, from PV10, delegated
+/// to a DRep, which Conway requires of a key-hash account that withdraws).
+fn preprod_with_reward_balance(pv: u64, balance: u64) -> LedgerState {
+    let mut l = ledger(pv, PREPROD_MAGIC, NetworkId::Testnet);
+    let key = sk().verification_key().hash().to_hash32_padded();
+    l.certs.reward_accounts.insert(key, Lovelace(balance));
+    std::sync::Arc::make_mut(&mut l.gov.governance)
+        .vote_delegations
+        .insert(key, dugite_primitives::transaction::DRep::Abstain);
+    l
+}
+
+/// A preprod tx withdrawing `amount` from the owner's (testnet) reward
+/// account, its output balanced for the withdrawal.
+fn withdrawal_tx(era: Era, amount: u64, is_valid: bool) -> Transaction {
+    let out = output(byron(Some(PREPROD_MAGIC)), INPUT_VALUE - FEE + amount);
+    let mut t = tx(era, vec![out], None);
+    t.body
+        .withdrawals
+        .insert(owner_reward_account(NetworkId::Testnet), Lovelace(amount));
+    t.is_valid = is_valid;
+    t
+}
+
+// ── Withdrawal amount must drain the account ────────────────────────────────
+//
+// cardano-ledger 95b369053fd3:
+// * `libs/cardano-ledger-core/src/Cardano/Ledger/State/Account.hs` L203-265:
+//   `withdrawalsThatDoNotDrainAccounts` — a withdrawal is good iff its account
+//   address is on `networkId` AND the account is registered AND
+//   `withdrawalAmount == balance`.
+// * `eras/shelley/impl/src/Cardano/Ledger/Shelley/Rules/Ledger.hs` L338 (and
+//   L356-374): Shelley-Mary LEDGER runs it on the certState BEFORE DELEGS.
+// * `Alonzo/Rules/Ledger.hs` L123-126 and `Conway/Rules/Ledger.hs` L376-398:
+//   from Alonzo, only `if tx ^. isPhase2ValidTxL == Phase2Valid`.
+
+const WDRL_RULE: &str = "WithdrawalsNotInRewardsCERTS";
+
+#[test]
+fn withdrawal_from_an_unregistered_account_is_refused() {
+    for (era, pv) in ALL_ERAS {
+        let l = ledger(pv, PREPROD_MAGIC, NetworkId::Testnet);
+        let err = apply_tx(l, withdrawal_tx(era, 5_000_000, true), era, pv).expect_err(&format!(
+            "{era:?}/pv{pv}: unregistered withdrawal must be refused"
+        ));
+        assert!(
+            err.contains(WDRL_RULE),
+            "{era:?}/pv{pv}: expected {WDRL_RULE}, got: {err}"
+        );
+    }
+}
+
+#[test]
+fn withdrawal_of_the_wrong_amount_is_refused() {
+    for (era, pv) in ALL_ERAS {
+        let l = preprod_with_reward_balance(pv, 7_000_000);
+        let err = apply_tx(l, withdrawal_tx(era, 5_000_000, true), era, pv).expect_err(&format!(
+            "{era:?}/pv{pv}: partial withdrawal must be refused"
+        ));
+        assert!(
+            err.contains(WDRL_RULE),
+            "{era:?}/pv{pv}: expected {WDRL_RULE}, got: {err}"
+        );
+    }
+}
+
+#[test]
+fn withdrawal_of_the_whole_balance_is_accepted() {
+    for (era, pv) in ALL_ERAS {
+        let l = preprod_with_reward_balance(pv, 5_000_000);
+        let r = apply_tx(l, withdrawal_tx(era, 5_000_000, true), era, pv);
+        assert!(
+            r.is_ok(),
+            "{era:?}/pv{pv}: exact withdrawal must apply, got {r:?}"
+        );
+    }
+}
+
+/// From Alonzo, LEDGER skips the withdrawal rule for an `is_valid = false`
+/// tx. The block is still refused here (no redeemers: tag mismatch), so the
+/// assertion is on the ABSENCE of the rule's error.
+#[test]
+fn invalid_tagged_wrong_withdrawal_does_not_carry_the_rule() {
+    for (era, pv) in ERAS {
+        let l = preprod_with_reward_balance(pv, 7_000_000);
+        let r = apply_tx(l, withdrawal_tx(era, 5_000_000, false), era, pv);
+        assert!(
+            !r.as_ref().err().is_some_and(|e| e.contains(WDRL_RULE)),
+            "{era:?}/pv{pv}: is_valid=false must not raise {WDRL_RULE}, got {r:?}"
+        );
+        assert!(
+            r.is_err(),
+            "{era:?}/pv{pv}: still refused for the tag mismatch"
+        );
+    }
+}
+
+// ── UTXO: `WrongNetwork` and `WrongNetworkWithdrawal` ───────────────────────
+//
+// `Shelley/Rules/Utxo.hs` L481-511 (`validateWrongNetwork`,
+// `validateWrongNetworkWithdrawal`); run by every era's UTXO rule
+// (Alonzo `Utxo.hs` L566-570, Babbage L411-415), both `is_valid` tags.
+
+#[test]
+fn output_on_the_other_network_is_refused() {
+    for (era, pv) in ALL_ERAS {
+        let l = ledger(pv, PREPROD_MAGIC, NetworkId::Testnet);
+        let out = enterprise(NetworkId::Mainnet, Hash28::from_bytes([0x33; 28]));
+        let t = tx(era, vec![output(out, INPUT_VALUE - FEE)], None);
+        let err = apply_tx(l, t, era, pv)
+            .expect_err(&format!("{era:?}/pv{pv}: mainnet output on preprod"));
+        assert!(
+            err.contains("(WrongNetworkInOutput)"),
+            "{era:?}/pv{pv}: expected WrongNetwork, got: {err}"
+        );
+    }
+}
+
+#[test]
+fn withdrawal_from_the_other_network_is_refused() {
+    for (era, pv) in ALL_ERAS {
+        let l = preprod_with_reward_balance(pv, 5_000_000);
+        let mut t = tx(
+            era,
+            vec![output(
+                byron(Some(PREPROD_MAGIC)),
+                INPUT_VALUE - FEE + 5_000_000,
+            )],
+            None,
+        );
+        t.body.withdrawals.insert(
+            owner_reward_account(NetworkId::Mainnet),
+            Lovelace(5_000_000),
+        );
+        let err = apply_tx(l, t, era, pv)
+            .expect_err(&format!("{era:?}/pv{pv}: mainnet withdrawal on preprod"));
+        assert!(
+            err.contains("(WrongNetworkWithdrawal)"),
+            "{era:?}/pv{pv}: expected WrongNetworkWithdrawal, got: {err}"
+        );
+    }
+}
+
+// ── POOL: `WrongNetworkPOOL`, from PV5 ──────────────────────────────────────
+//
+// `Shelley/Rules/Pool.hs` L230-241:
+//   when (hardforkAlonzoValidatePoolAccountAddressNetID pv) $ do
+//     actualNetID <- liftSTS $ asks networkId
+//     ... actualNetID == suppliedNetID ?! WrongNetworkPOOL ...
+// `hardforkAlonzoValidatePoolAccountAddressNetID pv = pvMajor pv > eraProtVerLow @MaryEra`,
+// i.e. PV >= 5. POOL runs only for an `is_valid = true` tx.
+
+fn pool_registration_tx(era: Era, reward_network: NetworkId) -> Transaction {
+    use dugite_primitives::transaction::{Certificate, PoolParams, Rational};
+    let mut t = tx(
+        era,
+        vec![output(byron(Some(PREPROD_MAGIC)), INPUT_VALUE - FEE)],
+        None,
+    );
+    let mut reward_account = vec![0xE0 | reward_network.to_u8()];
+    reward_account.extend_from_slice(&[0xAA; 28]);
+    t.body
+        .certificates
+        .push(Certificate::PoolRegistration(PoolParams {
+            operator: Hash28::from_bytes([0x88; 28]),
+            vrf_keyhash: Hash32::from_bytes([0x99; 32]),
+            pledge: Lovelace(0),
+            cost: Lovelace(340_000_000),
+            margin: Rational {
+                numerator: 1,
+                denominator: 100,
+            },
+            reward_account,
+            pool_owners: vec![],
+            relays: vec![],
+            pool_metadata: None,
+        }));
+    t
+}
+
+const POOL_RULE: &str = "(WrongNetworkPOOL)";
+
+#[test]
+fn pool_reward_account_on_the_other_network_is_refused_from_pv5() {
+    for (era, pv) in [
+        (Era::Alonzo, 5),
+        (Era::Babbage, 7),
+        (Era::Conway, 9),
+        (Era::Conway, 10),
+    ] {
+        let l = ledger(pv, PREPROD_MAGIC, NetworkId::Testnet);
+        let err = apply_tx(l, pool_registration_tx(era, NetworkId::Mainnet), era, pv)
+            .expect_err(&format!("{era:?}/pv{pv}: must be refused"));
+        assert!(
+            err.contains(POOL_RULE),
+            "{era:?}/pv{pv}: expected {POOL_RULE}, got: {err}"
+        );
+    }
+}
+
+/// Below PV5 Haskell does not check the pool reward account's network (the
+/// mainnet pools registered with testnet reward accounts in Shelley-Mary are
+/// why the hard-fork gate exists).
+#[test]
+fn pool_reward_account_network_is_not_checked_below_pv5() {
+    for (era, pv) in [(Era::Shelley, 2), (Era::Allegra, 3), (Era::Mary, 4)] {
+        let l = ledger(pv, PREPROD_MAGIC, NetworkId::Testnet);
+        let r = apply_tx(l, pool_registration_tx(era, NetworkId::Mainnet), era, pv);
+        assert!(
+            !r.as_ref().err().is_some_and(|e| e.contains(POOL_RULE)),
+            "{era:?}/pv{pv}: must not raise {POOL_RULE}, got {r:?}"
+        );
+    }
+}
+
+// ── Conway GOV: proposal return address / treasury withdrawal networks ─────
+//
+// `Conway/Rules/Gov.hs` L476 (`expectedNetworkId <- liftSTS $ asks networkId`)
+// and L532-544:
+//   aaNetworkId pProcReturnAddr == expectedNetworkId
+//     ?! ProposalProcedureNetworkIdMismatch pProcReturnAddr expectedNetworkId
+//   TreasuryWithdrawals wdrls _ -> failOnNonEmptySet
+//     (Set.filter ((/= expectedNetworkId) . aaNetworkId) $ Map.keysSet wdrls)
+//     TreasuryWithdrawalsNetworkIdMismatch ...
+// GOV runs only for an `is_valid = true` tx.
+
+const PROPOSAL_DEPOSIT: u64 = 1_000_000;
+
+fn proposal_tx(
+    pv: u64,
+    return_network: NetworkId,
+    action: dugite_primitives::transaction::GovAction,
+) -> (LedgerState, Transaction) {
+    use dugite_primitives::transaction::{Anchor, ProposalProcedure};
+    let mut l = ledger(pv, PREPROD_MAGIC, NetworkId::Testnet);
+    l.epochs.protocol_params.gov_action_deposit = Lovelace(PROPOSAL_DEPOSIT);
+    let mut t = tx(
+        Era::Conway,
+        vec![output(
+            byron(Some(PREPROD_MAGIC)),
+            INPUT_VALUE - FEE - PROPOSAL_DEPOSIT,
+        )],
+        None,
+    );
+    t.body.proposal_procedures.push(ProposalProcedure {
+        deposit: Lovelace(PROPOSAL_DEPOSIT),
+        return_addr: owner_reward_account(return_network),
+        gov_action: action,
+        anchor: Anchor {
+            url: "https://example.invalid/a.json".to_string(),
+            data_hash: Hash32::from_bytes([0x5A; 32]),
+        },
+    });
+    (l, t)
+}
+
+#[test]
+fn proposal_return_address_on_the_other_network_is_refused() {
+    for pv in [9, 10] {
+        let (l, t) = proposal_tx(
+            pv,
+            NetworkId::Mainnet,
+            dugite_primitives::transaction::GovAction::InfoAction,
+        );
+        let err = apply_tx(l, t, Era::Conway, pv).expect_err("must be refused");
+        assert!(
+            err.contains("ProposalProcedureNetworkIdMismatch"),
+            "pv{pv}: expected ProposalProcedureNetworkIdMismatch, got: {err}"
+        );
+    }
+}
+
+#[test]
+fn treasury_withdrawal_to_the_other_network_is_refused() {
+    for pv in [9, 10] {
+        let mut wdrls = BTreeMap::new();
+        wdrls.insert(
+            owner_reward_account(NetworkId::Mainnet),
+            Lovelace(1_000_000),
+        );
+        let (l, t) = proposal_tx(
+            pv,
+            NetworkId::Testnet,
+            dugite_primitives::transaction::GovAction::TreasuryWithdrawals {
+                withdrawals: wdrls,
+                policy_hash: None,
+            },
+        );
+        let err = apply_tx(l, t, Era::Conway, pv).expect_err("must be refused");
+        assert!(
+            err.contains("TreasuryWithdrawalsNetworkIdMismatch"),
+            "pv{pv}: expected TreasuryWithdrawalsNetworkIdMismatch, got: {err}"
+        );
+        assert!(
+            !err.contains("ProposalProcedureNetworkIdMismatch"),
+            "pv{pv}: the return address is on preprod, got: {err}"
+        );
+    }
+}
+
+// ── A snapshot rollback keeps the ledger's network ──────────────────────────
+//
+// The rollback slow path loads a snapshot and adopts it
+// (`adopt_snapshot_with_utxo_store` → `adopt_snapshot_state`). The network and
+// the magic are config, not snapshot content.
+
+#[test]
+fn the_network_survives_a_snapshot_rollback() {
+    let (era, pv) = (Era::Conway, 10);
+    let mut l = ledger(pv, PREPROD_MAGIC, NetworkId::Testnet);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rollback.snapshot");
+    l.save_snapshot(&path).expect("save snapshot");
+    let loaded = LedgerState::load_snapshot(&path).expect("load snapshot");
+    assert_eq!(
+        loaded.node_network, None,
+        "the network is not snapshot content"
+    );
+
+    l.adopt_snapshot_state(loaded);
+    assert_eq!(l.node_network, Some(NetworkId::Testnet));
+    assert_eq!(l.network_magic, PREPROD_MAGIC);
+
+    // The adopted ledger still refuses the issue's tx.
+    let owner = enterprise(NetworkId::Testnet, sk().verification_key().hash());
+    l.utxo.utxo_set.insert(input(), output(owner, INPUT_VALUE));
+    let t = tx(
+        era,
+        vec![output(byron(Some(PREPROD_MAGIC)), INPUT_VALUE - FEE)],
+        Some(1),
+    );
+    let err = apply_tx(l, t, era, pv).expect_err("network_id=1 after a rollback");
+    assert!(err.contains(RULE), "expected {RULE}, got: {err}");
+}

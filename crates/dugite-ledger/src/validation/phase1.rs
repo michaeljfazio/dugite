@@ -14,7 +14,9 @@
 //! - Rule 4  — fee >= minimum (base + ref-script + ex-unit costs)
 //! - Rule 5  — all outputs >= minimum UTxO value
 //! - Rule 5a — output value CBOR size <= max_val_size
-//! - Rule 5b — network ID consistency
+//! - Rule 5c — output addresses on the ledger's network (`WrongNetwork`)
+//! - Rule 5d — withdrawal accounts on the ledger's network (`WrongNetworkWithdrawal`)
+//! - Rule 5e — the body's network id is the ledger's (`WrongNetworkInTxBody`)
 //! - Rule 6  — transaction size <= max_tx_size
 //! - Rule 7  — TTL (time-to-live)
 //! - Rule 8  — validity interval start
