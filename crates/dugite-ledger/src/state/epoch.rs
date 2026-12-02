@@ -832,7 +832,10 @@ impl LedgerState {
             let coin = output.value.coin.0;
             match stake_routing(&output.address, ptr_stake_excluded) {
                 StakeRouting::Credential(cred_hash) => {
-                    *new_map.entry(cred_hash).or_insert(Lovelace(0)) += Lovelace(coin);
+                    // Instant stake is never zero (see `StakeDistributionState::add_stake`).
+                    if coin > 0 {
+                        *new_map.entry(cred_hash).or_insert(Lovelace(0)) += Lovelace(coin);
+                    }
                 }
                 StakeRouting::Pointer(ptr) => {
                     *new_ptr_stake.entry(ptr).or_insert(0) += coin;
@@ -851,10 +854,8 @@ impl LedgerState {
              derive a stake distribution from a partial set. Wipe `<database-path>/utxo-store` \
              and restart so the replay rebuilds the UTxO set from an empty store."
         );
-        // Also ensure all registered stake credentials have entries (even with 0 stake)
-        for cred_hash in self.certs.delegations.keys() {
-            new_map.entry(*cred_hash).or_insert(Lovelace(0));
-        }
+        // No zero-stake placeholder entries: Haskell's `InstantStake` holds only
+        // non-zero stake, and registration lives in the accounts map, not here.
         self.certs.stake_distribution.stake_map = new_map;
         self.epochs.ptr_stake = new_ptr_stake;
     }
