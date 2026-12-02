@@ -523,11 +523,32 @@ pub fn ledger_network_id(
     network_magic: u64,
 ) -> dugite_primitives::network::NetworkId {
     use dugite_primitives::network::NetworkId;
-    match shelley_genesis.map(|g| g.network_id.as_str()) {
-        Some("Mainnet") => NetworkId::Mainnet,
-        Some("Testnet") => NetworkId::Testnet,
-        _ if network_magic == NetworkId::Mainnet.magic() => NetworkId::Mainnet,
-        _ => NetworkId::Testnet,
+    match shelley_genesis {
+        // Loading admits only "Mainnet" and "Testnet" (`deserialize_network_id`).
+        Some(g) if g.network_id == "Mainnet" => NetworkId::Mainnet,
+        Some(_) => NetworkId::Testnet,
+        None if network_magic == NetworkId::Mainnet.magic() => NetworkId::Mainnet,
+        None => NetworkId::Testnet,
+    }
+}
+
+/// The Shelley genesis `networkId` is Haskell's `Network`, whose JSON instance
+/// is the generic one for two nullary constructors: exactly `"Testnet"` or
+/// `"Mainnet"` (cardano-ledger 95b369053fd3,
+/// `libs/cardano-ledger-core/src/Cardano/Ledger/BaseTypes.hs` L885-888:
+/// `data Network = Testnet | Mainnet deriving (..., ToJSON, FromJSON, ...)`).
+/// cardano-node refuses any other value at genesis load, so dugite does too
+/// rather than guess a network from the magic.
+fn deserialize_network_id<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let s = String::deserialize(deserializer)?;
+    match s.as_str() {
+        "Mainnet" | "Testnet" => Ok(s),
+        other => Err(serde::de::Error::custom(format!(
+            "networkId must be \"Mainnet\" or \"Testnet\", got {other:?}"
+        ))),
     }
 }
 
@@ -536,6 +557,7 @@ pub fn ledger_network_id(
 #[serde(rename_all = "camelCase")]
 pub struct ShelleyGenesis {
     pub network_magic: u64,
+    #[serde(deserialize_with = "deserialize_network_id")]
     pub network_id: String,
     pub system_start: String,
     pub active_slots_coeff: f64,
@@ -2914,6 +2936,20 @@ mod tests {
         // No genesis: the magic decides (only mainnet's is Mainnet).
         assert_eq!(ledger_network_id(None, 764_824_073), NetworkId::Mainnet);
         assert_eq!(ledger_network_id(None, 1), NetworkId::Testnet);
+
+        // Any other `networkId` is a genesis-load error, as in cardano-node.
+        for bad in ["Preprod", "mainnet", "testnet", ""] {
+            let json = json.replace(
+                r#""networkId": "Testnet""#,
+                &format!(r#""networkId": "{bad}""#),
+            );
+            let err = serde_json::from_str::<ShelleyGenesis>(&json)
+                .expect_err(&format!("networkId {bad:?} must be refused"));
+            assert!(
+                err.to_string().contains("networkId must be"),
+                "{bad:?}: {err}"
+            );
+        }
     }
 
     /// `slotLength` is `NominalDiffTimeMicro` in cardano-ledger (rev 95b369053fd3
