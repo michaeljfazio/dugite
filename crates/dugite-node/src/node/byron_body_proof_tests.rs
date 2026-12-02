@@ -22,7 +22,7 @@ use dugite_primitives::protocol_params::ProtocolParameters;
 
 use crate::genesis::ByronGenesis;
 
-const PREPROD_MAGIC: u64 = 1;
+pub(super) const PREPROD_MAGIC: u64 = 1;
 const MAINNET_MAGIC: u64 = 764_824_073;
 
 fn fixture(name: &str) -> String {
@@ -33,7 +33,7 @@ fn fixture(name: &str) -> String {
 }
 
 /// The whole preprod Byron era as raw CBOR, in chain order.
-fn preprod_byron_era() -> Vec<Vec<u8>> {
+pub(super) fn preprod_byron_era() -> Vec<Vec<u8>> {
     fixture("preprod_byron_era.hex")
         .lines()
         .filter(|l| !l.trim().is_empty())
@@ -43,7 +43,7 @@ fn preprod_byron_era() -> Vec<Vec<u8>> {
 
 /// A ledger at genesis for `network` ("preprod" / "mainnet"), seeded through
 /// the production `init_fresh_ledger` path.
-fn genesis_ledger(network: &str, magic: u64) -> LedgerState {
+pub(super) fn genesis_ledger(network: &str, magic: u64) -> LedgerState {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../config")
         .join(network)
@@ -69,7 +69,7 @@ fn genesis_ledger(network: &str, magic: u64) -> LedgerState {
     )
 }
 
-fn decode(raw: &[u8]) -> Block {
+pub(super) fn decode(raw: &[u8]) -> Block {
     dugite_serialization::decode_block_with_byron_epoch_length(raw, 21_600)
         .expect("Byron block decodes")
 }

@@ -595,7 +595,18 @@ impl LedgerState {
     //     version byte is the only thing that can reject them. The LSM UTxO
     //     store's value layout changed with it; see `UTXO_STORE_SCHEMA_VERSION`
     //     in `utxo_store.rs`.
-    pub(crate) const SNAPSHOT_VERSION: u8 = 40;
+    //
+    // 41: Byron's PBFT signer window. `ByronSubState` (`LedgerStateSnapshot.byron`)
+    //     gains a trailing `pbft: ByronPbftState` — the last `k` block signers
+    //     `(slot, genesis key)` plus their per-key counts and the window size `k`, Haskell's
+    //     `PBftState` (`inWindow`, `counts`), which `PBFT.updateChainDepState`
+    //     needs for the `floor(0.22 k)` signature threshold and the slot
+    //     monotonicity check. A positional addition inside an existing field, so
+    //     a v40 snapshot taken mid-Byron would mis-deserialize and is rejected;
+    //     a snapshot taken after Byron carries an empty window and loses
+    //     nothing, but the version byte cannot tell the two apart. Real bump,
+    //     not an extension of 40: 40 is on local and validation databases.
+    pub(crate) const SNAPSHOT_VERSION: u8 = 41;
 
     /// The current on-disk snapshot layout version.
     ///

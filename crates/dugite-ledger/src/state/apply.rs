@@ -1175,6 +1175,35 @@ impl LedgerState {
                     )?;
                 }
 
+                // PBFT chain-dependent state (`PBFT::updateChainDepState`
+                // steps 2/4/5, `reupdateChainDepState` on replay): the signer
+                // is the GENESIS key the block's delegate currently holds the
+                // delegation of, read from the SAME pre-payload map as the
+                // signature check (upstream's ticked ledger view). `ValidateAll`
+                // enforces slot monotonicity and the `floor(0.22 k)` window
+                // threshold; replay only extends the window, as the next
+                // validated block's counts depend on it. Regular blocks only:
+                // an EBB (`byron == None`) never enters the window.
+                let delegate_hash = crate::eras::byron::byron_key_hash(&aux.delegate_pubkey);
+                match delegation_map_rev_pre_payload.get(&delegate_hash).copied() {
+                    Some(genesis_key) => crate::eras::byron::pbft_update(
+                        &mut self.byron.pbft,
+                        block.slot().0,
+                        genesis_key,
+                        byron_mode == ByronApplyMode::ValidateAll,
+                    )?,
+                    // ValidateAll rejected this at `verify_block_signature`
+                    // above. On replay upstream's `reupdateChainDepState`
+                    // would `error`; the window is left as it was rather than
+                    // halting a replay on a delegation-state divergence the
+                    // next validated block will surface anyway.
+                    None => warn!(
+                        slot = block.slot().0,
+                        "Byron replay: block delegate is not a registered genesis \
+                         delegate — PBFT window not extended"
+                    ),
+                }
+
                 crate::eras::byron::apply_delegation_payload(
                     &mut self.byron.delegation,
                     &self.byron.allowed_delegators,
@@ -1240,6 +1269,14 @@ impl LedgerState {
             );
             // Byron has no Phase-2; nothing to defer.
             return Ok(Vec::new());
+        }
+
+        // Byron -> Shelley: the PBFT window does not survive the transition
+        // (`translateChainDepStateByronToShelley` carries no PBFT state). The
+        // clear lands in this block's `byron_snapshot` delta (the substate is
+        // content-diffed), so a rollback to before the boundary restores it.
+        if !self.byron.pbft.signers.is_empty() {
+            self.byron.pbft.clear();
         }
 
         // ══════════════════════════════════════════════════════════════════

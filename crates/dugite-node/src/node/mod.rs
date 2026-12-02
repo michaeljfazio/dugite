@@ -10242,6 +10242,7 @@ impl Node {
                         &heavy_delegation,
                         params,
                         network_magic,
+                        bg.security_param(),
                     );
                 }
                 None => {
@@ -11807,6 +11808,8 @@ impl Node {
 mod body_binding_tests;
 #[cfg(test)]
 mod byron_body_proof_tests;
+#[cfg(test)]
+mod byron_pbft_tests;
 #[cfg(test)]
 mod era_tag_tests;
 #[cfg(test)]

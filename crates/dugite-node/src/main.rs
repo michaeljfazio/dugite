@@ -883,6 +883,7 @@ async fn run_dump_snapshot(args: DumpSnapshotArgs) -> Result<()> {
                     &heavy_delegation,
                     params,
                     network_magic,
+                    bg.security_param(),
                 );
             }
             None => {

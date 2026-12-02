@@ -858,10 +858,17 @@ pub fn populated_ledger_state() -> LedgerState {
             proposal_registration_slot,
         };
 
+        // Two signers by two genesis keys: a window or count map of 0 or 1
+        // entries has nothing to reorder, which is how this test went blind
+        // to hash-ordered containers once before.
+        let mut pbft = crate::eras::byron::ByronPbftState::default();
+        pbft.append(2160, 4_320, Hash28::from_bytes([0xB1; 28]));
+        pbft.append(2160, 4_341, Hash28::from_bytes([0xB2; 28]));
         state.byron = ByronSubState {
             delegation,
             update,
             allowed_delegators,
+            pbft,
         };
     }
 
