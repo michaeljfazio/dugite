@@ -483,10 +483,8 @@ fn regular_outputs_then_collateral_return_are_listed_in_all_outputs_order() {
 
 // ── `is_valid = false` through block apply ──────────────────────────────────
 //
-// Block apply runs Phase-1 for `is_valid = false` transactions only once the
-// Phase-1 run for such txs (main's a7ebc9e905) is in the tree. This branch's
-// base predates it, so these are `#[ignore]`d here and must be enabled when the
-// stack is rebased onto main. They assert on the rule's own error: these
+// Block apply runs Phase-1 for `is_valid = false` transactions (main's
+// a7ebc9e905). These assert on the rule's own error: these
 // fixtures have no redeemers, so an `is_valid = false` block is ALSO refused for
 // the tag mismatch, which is why a bare `is_err()` would prove nothing.
 
@@ -496,7 +494,6 @@ fn apply_invalid_collateral_return(address: Address) -> Result<(), String> {
 }
 
 #[test]
-#[ignore = "needs block apply to run Phase-1 for is_valid=false txs (main a7ebc9e905); enable on rebase"]
 fn invalid_tx_collateral_return_oversized_attrs_is_refused_with_the_rule_error() {
     for (label, address) in [
         ("hd65", byron_with_attrs(&[hd(65)])),
@@ -515,7 +512,6 @@ fn invalid_tx_collateral_return_oversized_attrs_is_refused_with_the_rule_error()
 }
 
 #[test]
-#[ignore = "needs block apply to run Phase-1 for is_valid=false txs (main a7ebc9e905); enable on rebase"]
 fn invalid_tx_collateral_return_at_the_cap_does_not_carry_the_rule_error() {
     // The block is still refused (tag mismatch: no failing script), so the
     // assertion is on the ABSENCE of this rule's error, not on success.
