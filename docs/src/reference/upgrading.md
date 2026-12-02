@@ -56,14 +56,14 @@ Find the version you are upgrading **from**:
 | **Before v2.1.0** | Pre-v2.1.0 Mithril imports discarded governance roots (`Proposals.pRoots`), which silently corrupts reward calculation (issue #898). A chunk replay will not repair it. | **Full `mithril-import` required** — see below |
 | **v2.1.0 – v2.2.x** | `SNAPSHOT_VERSION` reached 31 in v2.3.0 (from 29 in v2.1.0, 30 in v2.2.x). Snapshot is quarantined and the ledger replays from chunks. | Stop, upgrade, restart. Allow extra time on first start |
 | **v2.3.0 – v2.4.2** | `SNAPSHOT_VERSION` unchanged at 31. | **Drop-in.** Stop, upgrade, restart |
-| **v2.8.0 or earlier, to the first release after v2.8.0** | `SNAPSHOT_VERSION` 44 (v2.8.0 has 38), the mark/set/go snapshots keep the per-pool delegator count and self-delegated owners (issue #1197), and UTxO store schema 3 (issue #1275: a native reference script keeps its original bytes; issue #1163: the threshold of a native `n of k` script is a signed 64-bit integer, as in the reference). The snapshot is quarantined, `utxo-store/` is wiped, and the ledger replays every chunk from genesis. | Stop, upgrade, restart. Allow time for a **full replay** on first start; blocks are not discarded, no re-import is needed |
+| **v2.8.0 or earlier, to the first release after v2.8.0** | `SNAPSHOT_VERSION` 45 (v2.8.0 has 38), the mark/set/go snapshots keep the per-pool delegator count and self-delegated owners (issue #1197), the dormant-epoch counter is counted as the reference does (issue #1198), and UTxO store schema 3 (issue #1275: a native reference script keeps its original bytes; issue #1163: the threshold of a native `n of k` script is a signed 64-bit integer, as in the reference). The snapshot is quarantined, `utxo-store/` is wiped, and the ledger replays every chunk from genesis. | Stop, upgrade, restart. Allow time for a **full replay** on first start; blocks are not discarded, no re-import is needed |
 
 ### Release after v2.8.0
 
 **Full replay, no re-import.** Native reference scripts now keep their original
 bytes in the UTxO store and the ledger snapshot (issue #1275), and the threshold
 of a native `n of k` script is stored as a signed 64-bit integer (issue #1163,
-`SNAPSHOT_VERSION` 44, UTxO store schema 3). Older stores lack the bytes and
+`SNAPSHOT_VERSION` 45, UTxO store schema 3). Older stores lack the bytes and
 cannot be repaired in place, so on first start the node quarantines
 `ledger-snapshot.bin`, wipes `utxo-store/`, and rebuilds both by replaying the
 ImmutableDB from genesis. A node restored with `mithril-import` instead gets the
