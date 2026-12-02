@@ -1563,7 +1563,8 @@ mod tests {
             genesis_window: 129600,
         };
         let mut eh = dugite_consensus::EraHistory::from_genesis(byron, shelley, 0);
-        eh.record_era_transition(dugite_primitives::era::Era::Conway, 1);
+        eh.record_era_transition(dugite_primitives::era::Era::Conway, 1)
+            .expect("valid transition");
         eh
     }
 

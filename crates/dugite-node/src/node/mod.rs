@@ -2424,6 +2424,10 @@ impl Node {
         // Extract opcert counters and current era before moving ledger into
         // the lock, so we avoid blocking_read() inside the tokio runtime.
         let snapshot_era = ledger.era;
+        // A genesis ledger (tip `Origin`) has no era of its own: `LedgerState::new`
+        // stamps `Conway` as a placeholder. Only a ledger that has applied blocks
+        // (a snapshot, a Mithril import) says which era the chain is in.
+        let snapshot_has_tip = ledger.tip.point != dugite_primitives::block::Point::Origin;
         // `TestXHardForkAtEpoch` triggers are config: re-applied on every start,
         // never part of a snapshot.
         ledger.set_hard_fork_triggers(args.config.hard_fork_triggers());
@@ -2522,7 +2526,7 @@ impl Node {
         // This replaces the hardcoded era lookup tables with a proper state machine
         // that tracks era boundaries and provides slot↔time conversions.
         let era_history = {
-            use dugite_consensus::era_history::{EraHistory, EraParams};
+            use dugite_consensus::era_history::EraParams;
 
             let k = consensus.security_param;
             let active_slots_coeff = consensus.active_slot_coeff;
@@ -2561,33 +2565,13 @@ impl Node {
                 genesis_window: stability_window,
             };
 
-            let shelley_transition_epoch = epoch::shelley_transition_epoch_for_magic(network_magic);
-
-            let mut eh =
-                EraHistory::from_genesis(byron_params, shelley_params, shelley_transition_epoch);
-
-            // If we loaded a ledger snapshot, reconstruct past era transitions
-            // so the era history covers all eras up to the current ledger era.
-            // This uses the same hardcoded era boundaries as the previous
-            // build_era_summaries() for known networks — only needed once on
-            // first startup after the EraHistory feature is introduced.
-            // NOTE: snapshot_era was extracted before wrapping ledger in Arc<RwLock>
-            // to avoid blocking_read() panic inside the tokio runtime.
-            {
-                // Reconstruct past era transitions for the loaded snapshot era
-                // using the per-network HFC era table. Only record transitions
-                // whose target era is ≤ the snapshot's current era — i.e. eras
-                // already crossed on-chain. Issue #465: preview's Dijkstra
-                // entry lives in the table so a Dijkstra-era snapshot recovers
-                // `EraHistory::current_era() == Dijkstra` immediately, before
-                // the first Dijkstra block applies through the sync pipeline.
-                let current_era = snapshot_era;
-                for (era, epoch) in epoch::era_transitions_for_magic(network_magic) {
-                    if current_era >= era && eh.current_era() < era {
-                        eh.record_era_transition(era, epoch);
-                    }
-                }
-            }
+            let eh = epoch::initial_era_history(
+                network_magic,
+                byron_params,
+                shelley_params,
+                snapshot_era,
+                snapshot_has_tip,
+            );
 
             info!(
                 eras = eh.len(),
@@ -7604,20 +7588,13 @@ impl Node {
                                         // Publish view post-apply (#651 P2 / #652 P0).
                                         self.publish_ledger_view(&ls);
                                         // Propagate era transitions discovered during fork replay.
-                                        if let Some((prev_era, new_era, epoch)) =
-                                            ls.pending_era_transition.take()
-                                        {
-                                            drop(ls);
+                                        if ls.pending_era_transition.is_some() {
                                             let mut eh = self.era_history.write().await;
-                                            if eh.current_era() < new_era {
-                                                eh.record_era_transition(new_era, epoch.0);
-                                                info!(
-                                                    prev = %prev_era,
-                                                    new = %new_era,
-                                                    epoch = epoch.0,
-                                                    "Era transition recorded in HFC era history (fork replay)",
-                                                );
-                                            }
+                                            epoch::reconcile_era_history(
+                                                &mut eh,
+                                                self.network_magic,
+                                                &mut ls,
+                                            );
                                         }
                                         delta
                                     }
@@ -8555,17 +8532,9 @@ impl Node {
                         self.set_ledger_tip_watch(local_tip);
                     }
                     // Consume pending era transition and propagate to the HFC state machine.
-                    if let Some((prev_era, new_era, epoch)) = ls.pending_era_transition.take() {
+                    if ls.pending_era_transition.is_some() {
                         let mut eh = self.era_history.write().await;
-                        if eh.current_era() < new_era {
-                            eh.record_era_transition(new_era, epoch.0);
-                            info!(
-                                prev = %prev_era,
-                                new = %new_era,
-                                epoch = epoch.0,
-                                "Era transition recorded in HFC era history",
-                            );
-                        }
+                        epoch::reconcile_era_history(&mut eh, self.network_magic, &mut ls);
                     }
                     (delta, items)
                 }
@@ -9053,6 +9022,11 @@ impl Node {
     ) {
         let timing = post_apply_timing_enabled();
         let t_start = if timing { Some(Instant::now()) } else { None };
+
+        // Every apply path (peer block, own forged block) ends here: bring the
+        // era history up to the ledger, whether or not a transition was pending
+        // (#1238).
+        self.reconcile_era_history_with_ledger().await;
 
         // 1. Metrics — gauge updates that drive Prometheus + the tip_age timer.
         self.metrics.set_block_number(block_number.0);
@@ -11532,20 +11506,13 @@ impl Node {
                                             Ok(delta) => {
                                                 // Publish view post-apply (#651 P2 / #652 P0).
                                                 self.publish_ledger_view(&ls);
-                                                if let Some((prev_era, new_era, epoch)) =
-                                                    ls.pending_era_transition.take()
-                                                {
-                                                    drop(ls);
+                                                if ls.pending_era_transition.is_some() {
                                                     let mut eh = self.era_history.write().await;
-                                                    if eh.current_era() < new_era {
-                                                        eh.record_era_transition(new_era, epoch.0);
-                                                        info!(
-                                                            prev = %prev_era,
-                                                            new = %new_era,
-                                                            epoch = epoch.0,
-                                                            "Era transition recorded in HFC era history (forge fork replay)",
-                                                        );
-                                                    }
+                                                    epoch::reconcile_era_history(
+                                                        &mut eh,
+                                                        self.network_magic,
+                                                        &mut ls,
+                                                    );
                                                 }
                                                 delta
                                             }
@@ -11763,17 +11730,10 @@ impl Node {
                     let mut seq = self.ledger_seq.write().await;
                     seq.push(forged_delta);
                 }
-                if let Some((prev_era, new_era, epoch)) = forged_era_transition {
-                    let mut eh = self.era_history.write().await;
-                    if eh.current_era() < new_era {
-                        eh.record_era_transition(new_era, epoch.0);
-                        info!(
-                            prev = %prev_era,
-                            new = %new_era,
-                            epoch = epoch.0,
-                            "Era transition recorded in HFC era history (own forged block)",
-                        );
-                    }
+                if forged_era_transition.is_some() {
+                    // #1311 with #1314: every apply path brings the era history up to
+                    // the ledger the same way.
+                    self.reconcile_era_history_with_ledger().await;
                 }
 
                 // Update chain fragment with the new forged block header.
@@ -11898,6 +11858,8 @@ mod body_size_tick_tests;
 mod byron_body_proof_tests;
 #[cfg(test)]
 mod byron_pbft_tests;
+#[cfg(test)]
+mod era_history_startup_tests;
 #[cfg(test)]
 mod era_tag_tests;
 #[cfg(test)]
