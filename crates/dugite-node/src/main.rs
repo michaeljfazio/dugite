@@ -911,6 +911,10 @@ async fn run_dump_snapshot(args: DumpSnapshotArgs) -> Result<()> {
     let shelley_transition_epoch =
         crate::node::epoch::shelley_transition_epoch_for_magic(network_magic);
     ledger.set_shelley_transition(shelley_transition_epoch, byron_epoch_length, network_magic);
+    ledger.set_node_network(crate::genesis::ledger_network_id(
+        shelley_genesis_opt.as_ref(),
+        network_magic,
+    ));
     // Apply Plutus SlotConfig anchored at the Shelley hard-fork boundary.
     // Must happen after shelley_transition_epoch is computed (needs network_magic).
     if let Some(ref sg) = shelley_genesis_opt {
