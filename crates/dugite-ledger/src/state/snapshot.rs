@@ -615,7 +615,20 @@ impl LedgerState {
     //     `GetEraSummaries` answered from the table. Not backfillable: the epoch
     //     of a past fork is nowhere in an older snapshot. A v41 or older
     //     snapshot is rejected by the version byte.
-    pub(crate) const SNAPSHOT_VERSION: u8 = 42;
+    //
+    // 43 (#1163; #1099 and #1323 took 41 and 42 first):
+    //     `NativeScript::ScriptNOfK`'s threshold widened from `u32` to
+    //     `i64` (Haskell's `RequireMOf !Int`), so every `n of k` script in a
+    //     native reference script in `utxo_set` is 4 bytes wider under
+    //     bincode's fixed-width integers. A v40 snapshot's thresholds were
+    //     clamped into `[0, u32::MAX]` when decoded, but each native reference
+    //     script carries its original bytes since v40, so a migration that
+    //     re-decodes them was possible. It was not written: no tagged release
+    //     carries v40 (v2.8.0 is 38), so released nodes replay from chunks anyway.
+    //     The LSM UTxO store's value layout changed with it; see
+    //     `UTXO_STORE_SCHEMA_VERSION` in `utxo_store.rs`. A v42 or older
+    //     snapshot is rejected by the version byte.
+    pub(crate) const SNAPSHOT_VERSION: u8 = 43;
 
     /// The current on-disk snapshot layout version.
     ///

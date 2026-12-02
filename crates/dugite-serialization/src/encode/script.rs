@@ -76,7 +76,7 @@ pub fn encode_native_script(script: &NativeScript) -> Vec<u8> {
             NativeScript::ScriptNOfK(n, scripts) => {
                 out.extend(encode_array_header(3));
                 out.extend(encode_uint(3));
-                out.extend(encode_uint(*n as u64));
+                out.extend(encode_int(i128::from(*n)));
                 out.extend(encode_array_header(scripts.len()));
                 pending.extend(scripts.iter().rev());
             }

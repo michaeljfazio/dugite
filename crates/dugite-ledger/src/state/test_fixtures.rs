@@ -146,14 +146,21 @@ pub fn populated_ledger_state() -> LedgerState {
             ),
             value: dugite_primitives::value::Value::lovelace(2_000_000),
             datum: dugite_primitives::transaction::OutputDatum::None,
-            // `RequireAllOf [RequireTimeStart 1]`, both arrays indefinite.
+            // `RequireAllOf [RequireMOf (-1) [RequireTimeStart 1]]`, the outer arrays
+            // indefinite. The negative threshold puts the `i64` of `ScriptNOfK` inside the
+            // layout hash (#1163).
             script_ref: Some(dugite_primitives::transaction::ScriptRef::NativeScript {
                 script: dugite_primitives::transaction::NativeScript::ScriptAll(vec![
-                    dugite_primitives::transaction::NativeScript::InvalidBefore(
-                        dugite_primitives::time::SlotNo(1),
+                    dugite_primitives::transaction::NativeScript::ScriptNOfK(
+                        -1,
+                        vec![dugite_primitives::transaction::NativeScript::InvalidBefore(
+                            dugite_primitives::time::SlotNo(1),
+                        )],
                     ),
                 ]),
-                raw_cbor: Some(vec![0x9f, 0x01, 0x9f, 0x9f, 0x04, 0x01, 0xff, 0xff, 0xff]),
+                raw_cbor: Some(vec![
+                    0x9f, 0x01, 0x9f, 0x83, 0x03, 0x20, 0x81, 0x82, 0x04, 0x01, 0xff, 0xff,
+                ]),
             }),
             is_legacy: false,
             // Not serialized: a stored output keeps no wire bytes of its own.
