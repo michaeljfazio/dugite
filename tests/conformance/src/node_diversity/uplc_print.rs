@@ -390,7 +390,7 @@ mod tests {
         );
         let list = Constant::ProtoList {
             elem_type: TypeTag::Data,
-            elements: vec![Constant::Data(Rc::new(Data::I(BigInt::from(0))))],
+            elements: vec![Constant::Data(Rc::new(Data::I(BigInt::from(0))))].into(),
         };
         assert_eq!(show(&Term::Const(list)), "(con (list data) [I 0])");
     }
@@ -399,13 +399,16 @@ mod tests {
     fn pairs_lists_and_unit_print_in_the_corpus_syntax() {
         let p = Constant::ProtoPair {
             a_type: TypeTag::Integer,
-            b_type: TypeTag::Pair(Box::new(TypeTag::Unit), Box::new(TypeTag::Bool)),
-            a: Box::new(Constant::Integer(BigInt::from(12345))),
-            b: Box::new(Constant::ProtoPair {
+            b_type: TypeTag::Pair(
+                std::rc::Rc::new(TypeTag::Unit),
+                std::rc::Rc::new(TypeTag::Bool),
+            ),
+            a: dugite_uplc::term::ConstBox::new(Constant::Integer(BigInt::from(12345))),
+            b: dugite_uplc::term::ConstBox::new(Constant::ProtoPair {
                 a_type: TypeTag::Unit,
                 b_type: TypeTag::Bool,
-                a: Box::new(Constant::Unit),
-                b: Box::new(Constant::Bool(true)),
+                a: dugite_uplc::term::ConstBox::new(Constant::Unit),
+                b: dugite_uplc::term::ConstBox::new(Constant::Bool(true)),
             }),
         };
         assert_eq!(

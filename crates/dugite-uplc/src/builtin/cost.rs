@@ -1433,8 +1433,8 @@ mod tests {
         let pair = Constant::ProtoPair {
             a_type: crate::term::TypeTag::Integer,
             b_type: crate::term::TypeTag::Integer,
-            a: Box::new(Constant::Integer(BigInt::from(1))),
-            b: Box::new(Constant::Integer(BigInt::from(2))),
+            a: crate::term::ConstBox::new(Constant::Integer(BigInt::from(1))),
+            b: crate::term::ConstBox::new(Constant::Integer(BigInt::from(2))),
         };
         assert_eq!(size_of_constant(&pair), i64::MAX);
     }

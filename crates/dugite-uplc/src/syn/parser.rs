@@ -305,17 +305,17 @@ impl<'a> Parser<'a> {
                 let result = match head {
                     "list" => {
                         let inner = self.parse_type()?;
-                        TypeTag::List(Box::new(inner))
+                        TypeTag::List(std::rc::Rc::new(inner))
                     }
                     "pair" => {
                         let a = self.parse_type()?;
                         self.skip_trivia();
                         let b = self.parse_type()?;
-                        TypeTag::Pair(Box::new(a), Box::new(b))
+                        TypeTag::Pair(std::rc::Rc::new(a), std::rc::Rc::new(b))
                     }
                     "array" => {
                         let inner = self.parse_type()?;
-                        TypeTag::Array(Box::new(inner))
+                        TypeTag::Array(std::rc::Rc::new(inner))
                     }
                     other => {
                         return Err(ParseError::at(
@@ -382,7 +382,7 @@ impl<'a> Parser<'a> {
                 let elems = self.parse_list_literal(elem)?;
                 Ok(Constant::ProtoList {
                     elem_type: (**elem).clone(),
-                    elements: elems,
+                    elements: elems.into(),
                 })
             }
             TypeTag::Pair(a_ty, b_ty) => {
@@ -398,8 +398,8 @@ impl<'a> Parser<'a> {
                 Ok(Constant::ProtoPair {
                     a_type: (**a_ty).clone(),
                     b_type: (**b_ty).clone(),
-                    a: Box::new(a),
-                    b: Box::new(b),
+                    a: crate::term::ConstBox::new(a),
+                    b: crate::term::ConstBox::new(b),
                 })
             }
             TypeTag::Bls12_381G1Element => {
@@ -448,7 +448,7 @@ impl<'a> Parser<'a> {
                 let elems = self.parse_list_literal(elem)?;
                 Ok(Constant::Array {
                     elem_type: (**elem).clone(),
-                    elements: elems,
+                    elements: elems.into(),
                 })
             }
             TypeTag::Value => {

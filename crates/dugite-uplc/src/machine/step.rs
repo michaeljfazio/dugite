@@ -354,7 +354,7 @@ fn return_compute(
                                         crate::machine::value::Value::Const(head),
                                         crate::machine::value::Value::Const(Constant::ProtoList {
                                             elem_type,
-                                            elements: tail,
+                                            elements: tail.into(),
                                         }),
                                     ],
                                     Some(2),
@@ -365,8 +365,8 @@ fn return_compute(
                         Constant::ProtoPair { a, b, .. } => (
                             0,
                             vec![
-                                crate::machine::value::Value::Const(*a),
-                                crate::machine::value::Value::Const(*b),
+                                crate::machine::value::Value::Const(a.into_inner()),
+                                crate::machine::value::Value::Const(b.into_inner()),
                             ],
                             Some(1),
                         ),
