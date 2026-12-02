@@ -1,0 +1,5 @@
+{
+    "type": "DRepVerificationKey_ed25519",
+    "description": "Delegated Representative Verification Key",
+    "cborHex": "58203255fb4be16906a5b9b04a6e3a15ff6097fdb2ad0afc3d77d18db12c04296656"
+}

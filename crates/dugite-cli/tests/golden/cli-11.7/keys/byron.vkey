@@ -1,0 +1,5 @@
+{
+    "type": "PaymentVerificationKeyByron_ed25519_bip32",
+    "description": "Payment Verification Key",
+    "cborHex": "584062c2cc826ebf3e34ca42eededd9bd6504a5f226dca5d914a431b8101e34226329291c24e15b4bfd84a85ae3d6db6e8b26914984afd711921d53a7f7ee3c4e32f"
+}

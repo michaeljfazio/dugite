@@ -1,0 +1,25 @@
+{
+    "Pool registration": {
+        "pool params": {
+            "cost": 170000000,
+            "margin": "0/1",
+            "metadata": null,
+            "owners": [
+                "de798a883255564bcdf1a8537049d13868955156587101e656e5c509"
+            ],
+            "pledge": 0,
+            "pool id": "pool1pc7mxrddjkqahnjkd6xncr2cyulses5n5827x7t2eu6lzlsl00n",
+            "relays": [
+                {
+                    "single host address": {
+                        "IPv4": "10.0.0.1",
+                        "IPv6": "2001:db8:0:1::abcd",
+                        "port": 1
+                    }
+                }
+            ],
+            "reward account": "stake_test1ur08nz5gxf24vj7d7x59xuzf6yux39232ev8zq0x2mju2zgm73w92",
+            "vrf key hash": "855a234e281bfe976d7b273479cfb21b440c1c74e3fc97bcc6605667ec0aaea3"
+        }
+    }
+}

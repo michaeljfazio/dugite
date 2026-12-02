@@ -1,0 +1,5 @@
+{
+    "type": "PaymentSigningKeyByron_ed25519_bip32",
+    "description": "Payment Signing Key",
+    "cborHex": "5880d86c219197dbd9c95d6de51af8bfbb60bbd94883558f38908240df1253957b5a61b6515e637607aa7d5ae66da08671d24ff25ba7d9a6257090c81e33f24bb8cb62c2cc826ebf3e34ca42eededd9bd6504a5f226dca5d914a431b8101e34226329291c24e15b4bfd84a85ae3d6db6e8b26914984afd711921d53a7f7ee3c4e32f"
+}

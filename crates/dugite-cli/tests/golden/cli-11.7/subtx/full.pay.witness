@@ -1,0 +1,5 @@
+{
+    "type": "TxWitness DijkstraEra",
+    "description": "Key Witness ShelleyEra",
+    "cborHex": "825820f289ac638d18c479ff7de6fc200b9a68203a7a2870a74b6227ace02a84c09710584084e227a9bf90ea496df209b0f0bef7eca69c611dad4e921f9d133d646080fa3ce1291bc93ea2f36edb91e44fad2f9590cfcd2b54e78753a712734faa980b360c"
+}

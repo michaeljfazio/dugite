@@ -1,0 +1,5 @@
+{
+    "type": "Certificate",
+    "description": "Stake Address Registration Certificate",
+    "cborHex": "83078200581cde798a883255564bcdf1a8537049d13868955156587101e656e5c5091a001e8480"
+}
