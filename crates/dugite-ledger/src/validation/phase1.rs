@@ -1876,8 +1876,23 @@ pub(super) fn run_phase1_rules(
     } else {
         None
     };
+    //
+    // From Babbage (PV >= 7) Haskell checks `allOutputs`, the regular outputs
+    // PLUS the collateral-return output (`Babbage/Rules/Utxo.hs` L398-404,
+    // `allOutputs = fmap sizedValue allSizedOutputs` then
+    // `Alonzo.validateOutputTooBigUTxO pp allOutputs`; `allSizedOutputsBabbageTxBodyF`,
+    // `Babbage/TxBody.hs` L238-247, appends the collateral return). Conway
+    // inherits it through `Babbage.babbageUtxoValidation`
+    // (`Conway/Rules/Utxo.hs` L253). The rule is Phase-1 and is NOT gated on
+    // `is_valid`: it runs in UTXO, before UTXOS ever looks at the tag. Same
+    // gate as the min-UTxO collateral-return check above (#1387).
     if let Some(max_val_size) = max_val_size {
-        for output in &body.outputs {
+        let collateral_return = if params.protocol_version_major >= 7 {
+            body.collateral_return.as_ref()
+        } else {
+            None
+        };
+        for output in body.outputs.iter().chain(collateral_return) {
             if !output.value.multi_asset.is_empty() {
                 let val_size = estimate_value_cbor_size(&output.value);
                 if val_size > max_val_size {
