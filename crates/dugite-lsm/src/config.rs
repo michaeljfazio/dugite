@@ -37,6 +37,13 @@ pub struct LsmConfig {
     /// inline datums (max ~16KB). Oversized entries that exceed the page
     /// capacity are automatically placed in jumbo pages.
     pub page_size: usize,
+
+    /// fsync new runs and the manifest before anything they replace is
+    /// deleted, so a power loss cannot leave a manifest that names a run
+    /// whose bytes never reached the disk. Disable only for throwaway stores
+    /// (tests, benchmarks).
+    /// Default: true.
+    pub fsync: bool,
 }
 
 impl Default for LsmConfig {
@@ -49,6 +56,7 @@ impl Default for LsmConfig {
             wal_enabled: true,
             wal_segment_size: 64 * 1024 * 1024, // 64 MB
             page_size: 65536,
+            fsync: true,
         }
     }
 }

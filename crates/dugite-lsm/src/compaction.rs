@@ -57,8 +57,10 @@ pub struct CompactParams<'a> {
 /// at `level_idx + 1`. If the target level is the last level and already has
 /// a run, that run is included in the merge (levelling behavior).
 ///
-/// Returns the IDs of runs that were consumed (and should be deleted) and
-/// the ID of the new merged run.
+/// Returns the IDs of runs that were consumed and the ID of the new merged
+/// run. The consumed runs' files are NOT deleted: the caller must save a
+/// manifest that no longer names them (and fsync it) first, then delete them
+/// with [`Run::delete_files`].
 pub fn compact_level(params: &mut CompactParams<'_>, level_idx: usize) -> Result<(Vec<u64>, u64)> {
     let CompactParams {
         active_dir,
@@ -171,11 +173,13 @@ pub fn compact_level(params: &mut CompactParams<'_>, level_idx: usize) -> Result
         levels[target_level].add_run(new_id);
     }
 
-    // Remove consumed runs from the runs map and delete their files
+    // Drop the consumed runs from memory. Their FILES stay on disk: the
+    // manifest on disk still names them, and the caller deletes them only
+    // after saving a manifest that no longer does. Deleting them here left a
+    // crash window with a manifest naming runs that no longer existed.
     for &id in &consumed_ids {
         runs.remove(&id);
         cache.invalidate_run(id);
-        Run::delete_files(active_dir, id)?;
     }
 
     // Insert new run
