@@ -171,7 +171,7 @@ fn issue_assignment_follows_the_class() {
     assert_eq!(i("LEDGER/test_1", "AGREED_REJECT validator=X"), None);
     // every issue issue_for returns has a pinned title (checked against GitHub by
     // scripts/node-diversity/check-expected-issues.sh)
-    for n in [1132u64, 1133, 1134, 1195, 1196, 1197] {
+    for n in [1132u64, 1133, 1134, 1195, 1197] {
         assert!(
             ISSUE_TITLES.iter().any(|(m, _)| *m == n),
             "no title for #{n}"
@@ -220,6 +220,12 @@ fn issue_assignment_follows_the_class() {
     .is_err());
     // a result that fits no issue is an error, never a placeholder
     assert!(issue_for("LEDGER/test_1", "STATE_MISMATCH post=pots:fees pre=none #a").is_err());
+    // non-myopic likelihoods have no issue of their own any more (#1196 is fixed)
+    assert!(issue_for(
+        "NEWEPOCH/test_1",
+        "STATE_MISMATCH post=non_myopic:likelihood/* pre=inputs:drep_pulsing_state #a"
+    )
+    .is_err());
 }
 
 #[test]
