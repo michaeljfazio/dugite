@@ -437,10 +437,15 @@ pub(crate) fn decode_shelley_header_inner(
 /// There is no decoder-version gate. Allegra and later (`ofield` for key 3) keep
 /// it optional, and they do not come through this function: only the Shelley era
 /// tag (HFC index 1) does. See #1219.
+///
+/// Keys 0 (inputs), 1 (outputs) and 2 (fee) are required in every era (#1345): the
+/// same `SparseKeyed` list, same `decodeSparse` check, no decoder-version gate.
 fn decode_shelley_tx_body(r: &mut Reader<'_>) -> Result<TransactionBody, SerializationError> {
     let mut inputs: Vec<TransactionInput> = Vec::new();
     let mut outputs: Vec<TransactionOutput> = Vec::new();
     let mut fee = Lovelace(0);
+    // Keys seen in the body map, for the required-key check below (#1345).
+    let mut seen_keys: u64 = 0;
     let mut ttl: Option<SlotNo> = None;
     let mut certificates: Vec<Certificate> = Vec::new();
     let mut withdrawals: BTreeMap<Vec<u8>, Lovelace> = BTreeMap::new();
@@ -471,6 +476,7 @@ fn decode_shelley_tx_body(r: &mut Reader<'_>) -> Result<TransactionBody, Seriali
         i += 1;
 
         let key = r.read_uint()?;
+        crate::decode::helpers::mark_body_key(&mut seen_keys, key);
         match key {
             0 => {
                 // inputs: [* transaction_input]
@@ -522,9 +528,14 @@ fn decode_shelley_tx_body(r: &mut Reader<'_>) -> Result<TransactionBody, Seriali
         }
     }
 
-    // Required-key check (Haskell `decodeSparse` -> `unusedRequiredKeys`). Keys 0-2 sit in
-    // the same required list but this decoder still defaults them; only the ttl
-    // divergence of #1219 is closed here.
+    // Haskell `decodeSparse` required-key check (cardano-ledger-binary `Coders.hs`
+    // L552-559, `unusedRequiredKeys` L642-653): Shelley requires 0 (inputs), 1 (outputs),
+    // 2 (fee) and 3 (ttl) (#1219, #1345).
+    crate::decode::helpers::require_body_keys(
+        "Shelley tx body",
+        seen_keys,
+        &[(0, "inputs"), (1, "outputs"), (2, "fee"), (3, "ttl")],
+    )?;
     let ttl = ttl.ok_or_else(|| {
         SerializationError::CborDecode(
             "Shelley tx body: field ttl with key 3, not decoded.".to_string(),
@@ -3208,5 +3219,68 @@ mod tests {
         tx.push(0xf6); // null aux
         let tx = decode_shelley_tx_standalone(&tx).unwrap();
         assert!(tx.is_valid);
+    }
+}
+
+/// Required tx-body keys 0/1/2 (#1345). Shelley also requires key 3.
+///
+/// Haskell `decodeSparse` (cardano-ledger-binary `Coders.hs` L552-559, `unusedRequiredKeys`
+/// L642-653) fails with "field <name> with key <k>, not decoded." when a key of the
+/// `requiredFields` list is absent; there is no decoder-version gate.
+#[cfg(test)]
+mod required_keys_1345 {
+    use super::*;
+
+    /// A body map holding exactly `keys` (each of 0..=3 with a minimal valid value).
+    fn body(keys: &[u64]) -> Vec<u8> {
+        let mut out = vec![0xa0 + keys.len() as u8];
+        for &k in keys {
+            out.push(k as u8);
+            match k {
+                0 | 1 => out.push(0x80),
+                2 => out.push(0x00),
+                _ => out.push(0x05),
+            }
+        }
+        out
+    }
+
+    fn decode(bytes: &[u8]) -> Result<TransactionBody, SerializationError> {
+        decode_shelley_tx_body(&mut Reader::new(bytes))
+    }
+
+    #[test]
+    fn every_required_key_present_is_accepted() {
+        let keys: &[u64] = &[0, 1, 2, 3];
+        decode(&body(keys)).expect("all required keys present");
+    }
+
+    #[test]
+    fn each_missing_required_key_is_refused() {
+        for (missing, name) in [(0u64, "inputs"), (1, "outputs"), (2, "fee")] {
+            let keys: Vec<u64> = [0u64, 1, 2, 3]
+                .into_iter()
+                .filter(|k| *k != missing)
+                .collect();
+            let err = decode(&body(&keys))
+                .expect_err("a body without a required key must be refused")
+                .to_string();
+            assert!(
+                err.contains(&format!("field {name} with key {missing}, not decoded.")),
+                "unexpected error for missing key {missing}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn all_missing_keys_are_reported_together() {
+        let keys: &[u64] = &[3];
+        let err = decode(&body(keys)).expect_err("empty body").to_string();
+        assert!(
+                err.contains(
+                    "field inputs with key 0, and field outputs with key 1, and field fee with key 2, not decoded."
+                ),
+                "unexpected error: {err}"
+            );
     }
 }
