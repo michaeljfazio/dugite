@@ -172,7 +172,7 @@ fn issue_assignment_follows_the_class() {
     // every issue issue_for returns has a pinned title (checked against GitHub by
     // scripts/node-diversity/check-expected-issues.sh)
     for n in [
-        1132u64, 1133, 1134, 1190, 1191, 1192, 1194, 1195, 1196, 1197, 1198,
+        1132u64, 1133, 1134, 1190, 1191, 1192, 1195, 1196, 1197, 1198,
     ] {
         assert!(
             ISSUE_TITLES.iter().any(|(m, _)| *m == n),
@@ -199,14 +199,13 @@ fn issue_assignment_follows_the_class() {
         .as_deref(),
         Some("#1134")
     );
-    assert_eq!(
-        i(
-            "LEDGER/test_1",
-            "STATE_MISMATCH post=instant_stake:* pre=none #a"
-        )
-        .as_deref(),
-        Some("#1194")
-    );
+    // #1194 (instant_stake zero entries) is fixed: its class no longer maps to an
+    // issue, so a reappearing instant_stake divergence fails regeneration.
+    assert!(issue_for(
+        "LEDGER/test_1",
+        "STATE_MISMATCH post=instant_stake:* pre=none #a"
+    )
+    .is_err());
     assert_eq!(
         i(
             "LEDGER/test_6121",
@@ -243,11 +242,11 @@ fn an_unrecognised_class_fails_instead_of_getting_an_issue() {
     assert_eq!(entry_for("LEDGER/test_1", &Verdict::Match), Ok(None));
     let e = entry_for(
         "LEDGER/test_1",
-        &Verdict::Diverges("STATE_MISMATCH post=instant_stake:* pre=none #a".into()),
+        &Verdict::Diverges("STATE_MISMATCH post=vstate:dormant_epochs pre=none #a".into()),
     )
     .unwrap()
     .unwrap();
-    assert_eq!(e.issue, "#1194");
+    assert_eq!(e.issue, "#1198");
 }
 
 #[test]

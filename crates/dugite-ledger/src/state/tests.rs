@@ -364,7 +364,9 @@ fn test_process_stake_registration() {
     state.process_certificate(&cert);
 
     let key = credential_to_hash(&cred);
-    assert!(state.certs.stake_distribution.stake_map.contains_key(&key));
+    assert!(state.certs.reward_accounts.contains_key(&key));
+    // Instant stake is never zero: registration creates no entry.
+    assert!(!state.certs.stake_distribution.stake_map.contains_key(&key));
 }
 
 #[test]
@@ -5997,6 +5999,14 @@ fn test_conway_stake_deregistration_with_nonzero_balance() {
         deposit: Lovelace(2_000_000),
     });
     assert!(state.certs.reward_accounts.contains_key(&key));
+    // Registration is an accounts-map fact; it creates no instant-stake entry.
+    assert!(!state.certs.stake_distribution.stake_map.contains_key(&key));
+    // The credential holds UTxO stake, which deregistration must not touch.
+    state
+        .certs
+        .stake_distribution
+        .stake_map
+        .insert(key, Lovelace(3_000_000));
 
     // Add rewards
     *state.certs.reward_accounts.get_mut(&key).unwrap() = Lovelace(1_000_000);
@@ -19683,4 +19693,356 @@ fn pbft_window_is_cleared_at_the_byron_to_shelley_transition_and_rollback_restor
         state.byron.pbft, window,
         "rollback across the boundary restores it"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Instant stake never holds a zero entry.
+//
+// cardano-ledger rev 95b369053fd3, `Conway/State/Stake.hs`:
+//   `applyUTxOConwayInstantStake` (lines 101-120): `Map.alter` with
+//   `keepOrDeleteCompact`, which maps a zero result to `Nothing` on both the
+//   insert arm (`Nothing`, `CompactCoin 0 -> Nothing`) and the update arm
+//   (`Just old`, `old `f` new == CompactCoin 0 -> Nothing`).
+//   Line 122: "The invariant in `InstantStake` is that stake is never zero."
+// A registration certificate touches the accounts map only; it creates no
+// instant-stake entry.
+// ---------------------------------------------------------------------------
+
+fn instant_stake_test_output(address: Address, coin: u64) -> TransactionOutput {
+    TransactionOutput {
+        address,
+        value: Value::lovelace(coin),
+        datum: OutputDatum::None,
+        script_ref: None,
+        is_legacy: false,
+        raw_cbor: None,
+    }
+}
+
+fn instant_stake_test_tx(
+    hash_byte: u8,
+    inputs: Vec<TransactionInput>,
+    outputs: Vec<TransactionOutput>,
+    fee: u64,
+    certificates: Vec<Certificate>,
+) -> Transaction {
+    Transaction {
+        era: dugite_primitives::era::Era::Conway,
+        hash: Hash32::from_bytes([hash_byte; 32]),
+        body: TransactionBody {
+            inputs,
+            outputs,
+            fee: Lovelace(fee),
+            ttl: None,
+            certificates,
+            withdrawals: BTreeMap::new(),
+            auxiliary_data_hash: None,
+            validity_interval_start: None,
+            mint: BTreeMap::new(),
+            script_data_hash: None,
+            collateral: vec![],
+            required_signers: vec![],
+            network_id: None,
+            collateral_return: None,
+            total_collateral: None,
+            reference_inputs: vec![],
+            update: None,
+            voting_procedures: BTreeMap::new(),
+            proposal_procedures: vec![],
+            treasury_value: None,
+            donation: None,
+            sub_transactions: vec![],
+            account_balance_intervals: vec![],
+            direct_deposits: ::std::collections::BTreeMap::new(),
+            guards: Vec::new(),
+        },
+        witness_set: TransactionWitnessSet {
+            vkey_witnesses: vec![],
+            native_scripts: vec![],
+            bootstrap_witnesses: vec![],
+            plutus_v1_scripts: vec![],
+            plutus_v2_scripts: vec![],
+            plutus_v3_scripts: vec![],
+            plutus_data: vec![],
+            redeemers: vec![],
+            raw_redeemers_cbor: None,
+            raw_plutus_data_cbor: None,
+            original_script_data_hash: None,
+        },
+        is_valid: true,
+        auxiliary_data: None,
+        raw_cbor: None,
+        raw_body_cbor: None,
+        raw_witness_cbor: None,
+    }
+}
+
+fn instant_stake_base_addr(cred: &Credential) -> Address {
+    Address::Base(BaseAddress {
+        network: NetworkId::Mainnet,
+        payment: Credential::VerificationKey(Hash28::from_bytes([0xFFu8; 28])),
+        stake: cred.clone(),
+    })
+}
+
+/// Drive one Conway block through `apply_block`: it spends `spent`'s only
+/// output (5 ADA) to an unstaked address, pays a zero-coin output to
+/// `zero_out`'s base address, and registers `registered`.
+fn instant_stake_apply_block() -> (LedgerState, Hash32, Hash32, Hash32) {
+    let params = ProtocolParameters::mainnet_defaults();
+    let mut state = LedgerState::new(params);
+
+    let spent = Credential::VerificationKey(Hash28::from_bytes([0x11; 28]));
+    let zero_out = Credential::VerificationKey(Hash28::from_bytes([0x22; 28]));
+    let registered = Credential::VerificationKey(Hash28::from_bytes([0x33; 28]));
+    let spent_key = credential_to_hash(&spent);
+
+    let input = TransactionInput {
+        transaction_id: Hash32::from_bytes([0xA1; 32]),
+        index: 0,
+    };
+    state.utxo.utxo_set.insert(
+        input.clone(),
+        instant_stake_test_output(instant_stake_base_addr(&spent), 5_000_000),
+    );
+    state
+        .certs
+        .stake_distribution
+        .stake_map
+        .insert(spent_key, Lovelace(5_000_000));
+    state.epochs.needs_stake_rebuild = false;
+
+    let tx = instant_stake_test_tx(
+        0xB1,
+        vec![input],
+        vec![
+            instant_stake_test_output(
+                Address::Byron(ByronAddress {
+                    payload: vec![0u8; 32],
+                }),
+                4_800_000,
+            ),
+            instant_stake_test_output(instant_stake_base_addr(&zero_out), 0),
+        ],
+        200_000,
+        vec![Certificate::StakeRegistration(registered.clone())],
+    );
+    let block = make_test_block(50, 1, Hash32::ZERO, vec![tx]);
+    state
+        .apply_block(&block, BlockValidationMode::ApplyOnly)
+        .unwrap();
+
+    // Control: the registration really went through the certificate path.
+    assert!(
+        state
+            .certs
+            .reward_accounts
+            .contains_key(&credential_to_hash(&registered)),
+        "control: the registration certificate was processed"
+    );
+    (
+        state,
+        spent_key,
+        credential_to_hash(&zero_out),
+        credential_to_hash(&registered),
+    )
+}
+
+/// Spending a credential's whole stake deletes its entry.
+#[test]
+fn instant_stake_spend_to_zero_deletes_the_entry() {
+    let (state, spent_key, _, _) = instant_stake_apply_block();
+    assert_eq!(
+        state.certs.stake_distribution.stake_map.get(&spent_key),
+        None,
+        "spending a credential's whole stake must delete its entry"
+    );
+}
+
+/// A zero-coin output to a staked address creates no entry.
+#[test]
+fn instant_stake_zero_coin_output_creates_no_entry() {
+    let (state, _, zero_key, _) = instant_stake_apply_block();
+    assert_eq!(
+        state.certs.stake_distribution.stake_map.get(&zero_key),
+        None,
+        "a zero-coin output must not create an entry"
+    );
+}
+
+/// A stake registration creates no instant-stake entry.
+#[test]
+fn instant_stake_registration_creates_no_entry() {
+    let (state, _, _, reg_key) = instant_stake_apply_block();
+    assert_eq!(
+        state.certs.stake_distribution.stake_map.get(&reg_key),
+        None,
+        "a registration must not create an instant-stake entry"
+    );
+}
+
+/// The invariant itself, over everything the block touched.
+#[test]
+fn instant_stake_holds_no_zero_entry_after_block_apply() {
+    let (state, ..) = instant_stake_apply_block();
+    let stake = &state.certs.stake_distribution.stake_map;
+    assert!(
+        stake.values().all(|v| v.0 > 0),
+        "instant stake invariant: no zero entry, got {stake:?}"
+    );
+}
+
+/// Partial spend keeps the remainder (the delete is only for a zero result).
+#[test]
+fn instant_stake_partial_spend_keeps_the_remainder() {
+    let params = ProtocolParameters::mainnet_defaults();
+    let mut state = LedgerState::new(params);
+    let cred = Credential::VerificationKey(Hash28::from_bytes([0x44; 28]));
+    let key = credential_to_hash(&cred);
+
+    let input = TransactionInput {
+        transaction_id: Hash32::from_bytes([0xA2; 32]),
+        index: 0,
+    };
+    state.utxo.utxo_set.insert(
+        input.clone(),
+        instant_stake_test_output(instant_stake_base_addr(&cred), 5_000_000),
+    );
+    state
+        .certs
+        .stake_distribution
+        .stake_map
+        .insert(key, Lovelace(5_000_000));
+    state.epochs.needs_stake_rebuild = false;
+
+    // 5 ADA in, 3 ADA back to the same credential, 1.8 ADA out, 0.2 fee.
+    let tx = instant_stake_test_tx(
+        0xB2,
+        vec![input],
+        vec![
+            instant_stake_test_output(instant_stake_base_addr(&cred), 3_000_000),
+            instant_stake_test_output(
+                Address::Byron(ByronAddress {
+                    payload: vec![0u8; 32],
+                }),
+                1_800_000,
+            ),
+        ],
+        200_000,
+        vec![],
+    );
+    let block = make_test_block(50, 1, Hash32::ZERO, vec![tx]);
+    state
+        .apply_block(&block, BlockValidationMode::ApplyOnly)
+        .unwrap();
+    assert_eq!(
+        state.certs.stake_distribution.stake_map.get(&key),
+        Some(&Lovelace(3_000_000))
+    );
+}
+
+/// Every Conway registration certificate is an accounts-map fact and must not
+/// plant an instant-stake placeholder. One block per certificate, driven
+/// through `apply_block` so the `eras/conway.rs` sites are the ones exercised
+/// (tag 7, `RegStakeDeleg`, `RegStakeVoteDeleg`, `VoteRegDeleg`).
+#[test]
+fn instant_stake_conway_registration_certificates_create_no_entry() {
+    let pool = Hash28::from_bytes([0x91; 28]);
+    let deposit = Lovelace(2_000_000);
+    let mut offenders: Vec<&str> = Vec::new();
+
+    for i in 0..4usize {
+        let params = ProtocolParameters::mainnet_defaults();
+        let mut state = LedgerState::new(params);
+        let cred = Credential::VerificationKey(Hash28::from_bytes([0x50 + i as u8; 28]));
+        let key = credential_to_hash(&cred);
+        let (name, cert) = match i {
+            0 => (
+                "ConwayStakeRegistration",
+                Certificate::ConwayStakeRegistration {
+                    credential: cred.clone(),
+                    deposit,
+                },
+            ),
+            1 => (
+                "RegStakeDeleg",
+                Certificate::RegStakeDeleg {
+                    credential: cred.clone(),
+                    pool_hash: pool,
+                    deposit,
+                },
+            ),
+            2 => (
+                "RegStakeVoteDeleg",
+                Certificate::RegStakeVoteDeleg {
+                    credential: cred.clone(),
+                    pool_hash: pool,
+                    drep: DRep::Abstain,
+                    deposit,
+                },
+            ),
+            _ => (
+                "VoteRegDeleg",
+                Certificate::VoteRegDeleg {
+                    credential: cred.clone(),
+                    drep: DRep::Abstain,
+                    deposit,
+                },
+            ),
+        };
+        let tx = instant_stake_test_tx(0xC0 + i as u8, vec![], vec![], 0, vec![cert]);
+        let block = make_test_block(50, 1, Hash32::ZERO, vec![tx]);
+        state
+            .apply_block(&block, BlockValidationMode::ApplyOnly)
+            .unwrap();
+        assert!(
+            state.certs.reward_accounts.contains_key(&key),
+            "control: {name} registered the credential"
+        );
+        if state.certs.stake_distribution.stake_map.contains_key(&key) {
+            offenders.push(name);
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "these certificates created an instant-stake entry: {offenders:?}"
+    );
+}
+
+/// `rebuild_stake_distribution` runs at node startup: it must hold no zero
+/// entry, neither for a zero-coin output nor as a placeholder for a delegated
+/// credential with no UTxO.
+#[test]
+fn instant_stake_rebuild_holds_no_zero_entry() {
+    let params = ProtocolParameters::mainnet_defaults();
+    let mut state = LedgerState::new(params);
+    let funded = Credential::VerificationKey(Hash28::from_bytes([0x61; 28]));
+    let zero_out = Credential::VerificationKey(Hash28::from_bytes([0x62; 28]));
+    let delegated_only = Credential::VerificationKey(Hash28::from_bytes([0x63; 28]));
+    let funded_key = credential_to_hash(&funded);
+
+    for (i, (cred, coin)) in [(&funded, 5_000_000u64), (&zero_out, 0)].iter().enumerate() {
+        let input = TransactionInput {
+            transaction_id: Hash32::from_bytes([0xD0 + i as u8; 32]),
+            index: 0,
+        };
+        state.utxo.utxo_set.insert(
+            input,
+            instant_stake_test_output(instant_stake_base_addr(cred), *coin),
+        );
+    }
+    state.certs.delegations.insert(
+        credential_to_hash(&delegated_only),
+        Hash28::from_bytes([0x91; 28]),
+    );
+
+    state.rebuild_stake_distribution();
+
+    let stake = &state.certs.stake_distribution.stake_map;
+    assert_eq!(stake.get(&funded_key), Some(&Lovelace(5_000_000)));
+    assert!(
+        stake.values().all(|v| v.0 > 0),
+        "rebuilt instant stake holds a zero entry: {stake:?}"
+    );
+    assert_eq!(stake.len(), 1);
 }

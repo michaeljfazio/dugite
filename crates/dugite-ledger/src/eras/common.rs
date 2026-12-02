@@ -310,9 +310,7 @@ pub(crate) fn apply_utxo_changes(
         let coin = spent_output.value.coin.0;
         match stake_routing(&spent_output.address, epochs.ptr_stake_excluded) {
             StakeRouting::Credential(cred_hash) => {
-                if let Some(stake) = certs.stake_distribution.stake_map.get_mut(&cred_hash) {
-                    stake.0 = stake.0.saturating_sub(coin);
-                }
+                certs.stake_distribution.sub_stake(&cred_hash, coin);
             }
             StakeRouting::Pointer(ptr) => {
                 if let Some(entry) = epochs.ptr_stake.get_mut(&ptr) {
@@ -369,11 +367,7 @@ pub(crate) fn apply_utxo_changes(
         let coin = output.value.coin.0;
         match stake_routing(&output.address, epochs.ptr_stake_excluded) {
             StakeRouting::Credential(cred_hash) => {
-                *certs
-                    .stake_distribution
-                    .stake_map
-                    .entry(cred_hash)
-                    .or_insert(Lovelace(0)) += Lovelace(coin);
+                certs.stake_distribution.add_stake(cred_hash, coin);
             }
             StakeRouting::Pointer(ptr) => {
                 *epochs.ptr_stake.entry(ptr).or_insert(0) += coin;
@@ -442,9 +436,7 @@ pub(crate) fn apply_collateral_consumption(
             let coin = spent.value.coin.0;
             match stake_routing(&spent.address, epochs.ptr_stake_excluded) {
                 StakeRouting::Credential(cred) => {
-                    if let Some(stake) = certs.stake_distribution.stake_map.get_mut(&cred) {
-                        stake.0 = stake.0.saturating_sub(coin);
-                    }
+                    certs.stake_distribution.sub_stake(&cred, coin);
                 }
                 StakeRouting::Pointer(ptr) => {
                     if let Some(entry) = epochs.ptr_stake.get_mut(&ptr) {
@@ -463,11 +455,7 @@ pub(crate) fn apply_collateral_consumption(
         let coin = col_return.value.coin.0;
         match stake_routing(&col_return.address, epochs.ptr_stake_excluded) {
             StakeRouting::Credential(cred) => {
-                *certs
-                    .stake_distribution
-                    .stake_map
-                    .entry(cred)
-                    .or_insert(Lovelace(0)) += Lovelace(coin);
+                certs.stake_distribution.add_stake(cred, coin);
             }
             StakeRouting::Pointer(ptr) => {
                 *epochs.ptr_stake.entry(ptr).or_insert(0) += coin;
@@ -583,11 +571,6 @@ pub(crate) fn apply_shelley_cert(
     match cert {
         Certificate::StakeRegistration(credential) => {
             let key = credential_to_hash(credential);
-            certs
-                .stake_distribution
-                .stake_map
-                .entry(key)
-                .or_insert(Lovelace(0));
             certs.reward_accounts.entry(key).or_insert(Lovelace(0));
             if matches!(credential, Credential::Script(_)) {
                 certs.script_stake_credentials.insert(key);
@@ -1708,7 +1691,8 @@ mod tests {
 
         let key = credential_to_hash(&cred);
         assert_eq!(certs.reward_accounts.get(&key), Some(&Lovelace(0)));
-        assert!(certs.stake_distribution.stake_map.contains_key(&key));
+        // Instant stake is never zero: registration creates no entry.
+        assert!(!certs.stake_distribution.stake_map.contains_key(&key));
         assert_eq!(
             certs.total_stake_key_deposits,
             epochs.protocol_params.key_deposit.0
