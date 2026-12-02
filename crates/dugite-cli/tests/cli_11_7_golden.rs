@@ -272,6 +272,8 @@ fn sub_transaction_sign_witness_assemble() {
             "keys/pay.skey",
             "--signing-key-file",
             "keys/stake.skey",
+            "--signing-key-file",
+            "keys/pay2.skey",
             "--out-file",
             signed.to_str().unwrap(),
         ]);
@@ -325,10 +327,16 @@ fn sub_transaction_sign_witness_assemble() {
 
 #[track_caller]
 fn refused_like_cardano_cli(o: &Output, case: &str, out: &Path) {
-    let rc = std::fs::read_to_string(golden().join(format!("subtx/{case}.rc"))).unwrap();
-    assert_eq!(o.status.code().unwrap().to_string(), rc.trim());
-    let want = std::fs::read_to_string(golden().join(format!("subtx/{case}.stderr"))).unwrap();
-    let first = want.lines().find(|l| l.starts_with("Error: ")).unwrap();
+    let rc = std::fs::read_to_string(golden().join(format!("{case}.rc"))).unwrap();
+    assert_eq!(o.status.code().unwrap().to_string(), rc.trim(), "{case}");
+    let want = std::fs::read_to_string(golden().join(format!("{case}.stderr"))).unwrap();
+    // cardano-cli's error line: `Error: ...` from a command, or the last
+    // line of an optparse error (`invalid address: ...`). The rest of its
+    // stderr is a Haskell call stack or the usage text.
+    let first = want
+        .lines()
+        .find(|l| l.starts_with("Error: ") || l.starts_with("invalid address: "))
+        .unwrap();
     let got = String::from_utf8_lossy(&o.stderr);
     assert!(got.contains(first), "want {first:?}, got {got:?}");
     assert!(!out.exists(), "no output may be written");
@@ -349,7 +357,7 @@ fn sub_transaction_assemble_rejects_a_foreign_witness() {
         "--out-file",
         out.to_str().unwrap(),
     ]);
-    refused_like_cardano_cli(&o, "bad-witness", &out);
+    refused_like_cardano_cli(&o, "subtx/bad-witness", &out);
 }
 
 #[test]
@@ -380,7 +388,7 @@ fn sub_transaction_build_raw_rejects_duplicate_guards() {
     ]);
     a.extend(["--out-file".into(), out.to_str().unwrap().to_string()]);
     let a: Vec<&str> = a.iter().map(String::as_str).collect();
-    refused_like_cardano_cli(&dugite(&a), "dup-guards", &out);
+    refused_like_cardano_cli(&dugite(&a), "subtx/dup-guards", &out);
 }
 
 /// An option cardano-cli has but dugite-cli does not implement must be
@@ -409,5 +417,72 @@ fn sub_transaction_build_raw_refuses_unimplemented_options() {
         let err = String::from_utf8_lossy(&o.stderr);
         assert!(err.contains("does not implement"), "{extra:?}: {err}");
         assert!(!out.exists(), "{extra:?}: output written");
+    }
+}
+
+/// `sign` refuses a Byron key before it reads the sub-transaction: the
+/// golden's `--sub-tx-file` does not exist, and cardano-cli still reports
+/// the Byron key.
+#[test]
+fn sub_transaction_sign_refuses_a_byron_key_first() {
+    let dir = scratch("byron-sign");
+    let out = dir.join("sign.out");
+    let o = dugite(&[
+        "dijkstra",
+        "sub-transaction",
+        "sign",
+        "--sub-tx-file",
+        "byron/does-not-exist.raw",
+        "--signing-key-file",
+        "keys/pay.skey",
+        "--signing-key-file",
+        "keys/byron.skey",
+        "--out-file",
+        out.to_str().unwrap(),
+    ]);
+    refused_like_cardano_cli(&o, "byron/sign", &out);
+}
+
+#[test]
+fn sub_transaction_witness_refuses_a_byron_key() {
+    let dir = scratch("byron-witness");
+    let out = dir.join("witness.out");
+    let o = dugite(&[
+        "dijkstra",
+        "sub-transaction",
+        "witness",
+        "--sub-tx-file",
+        "subtx/minimal.raw",
+        "--signing-key-file",
+        "keys/byron.skey",
+        "--out-file",
+        out.to_str().unwrap(),
+    ]);
+    refused_like_cardano_cli(&o, "byron/witness", &out);
+}
+
+/// Every address cardano-cli's `--tx-out` / `--withdrawal` parser refuses
+/// (truncated, trailing bytes, wrong header type, network id 2, network vs
+/// HRP mismatch, bech32m) is refused by dugite-cli the same way, with
+/// nothing written.
+#[test]
+fn sub_transaction_build_raw_refuses_bad_addresses() {
+    let dir = scratch("badaddr");
+    let mut names: Vec<String> = std::fs::read_dir(golden().join("badaddr"))
+        .unwrap()
+        .filter_map(|e| {
+            let n = e.unwrap().file_name().into_string().unwrap();
+            n.strip_suffix(".args").map(str::to_string)
+        })
+        .collect();
+    names.sort();
+    assert_eq!(names.len(), 15, "{names:?}");
+    for name in names {
+        let args = std::fs::read_to_string(golden().join(format!("badaddr/{name}.args"))).unwrap();
+        let out = dir.join(format!("{name}.raw"));
+        let mut a = vec!["dijkstra", "sub-transaction", "build-raw"];
+        a.extend(args.lines());
+        a.extend(["--out-file", out.to_str().unwrap()]);
+        refused_like_cardano_cli(&dugite(&a), &format!("badaddr/{name}"), &out);
     }
 }

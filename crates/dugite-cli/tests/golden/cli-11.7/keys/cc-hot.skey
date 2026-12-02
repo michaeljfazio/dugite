@@ -1,0 +1,5 @@
+{
+    "type": "ConstitutionalCommitteeHotSigningKey_ed25519",
+    "description": "Constitutional Committee Hot Signing Key",
+    "cborHex": "5820015833e6de64c7df2e86aecf77795690674ec5d400413445f79236820a498ca7"
+}

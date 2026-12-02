@@ -11,13 +11,13 @@
 --read-only-tx-in-reference
 1111111111111111111111111111111111111111111111111111111111111111#3
 --tx-out
-addr_test1vz7klmf6pe89dumd4damzvkp8srp0c40wz23927dvytftgsyumyjj+2000000
+addr_test1vp30jfs9dmxwmy6e7vrl2vvs2vlz9j7vxn6tjcsmyt0yqmq9g0e72+2000000
 --tx-out
-addr1qxgz829f2lqrmv6pufggy8wt7eru3d8kkj5c9ph0slre34w70x9gsvj42e9umudg2dcyn5fcdz24z4jcwyq7v4h9c5ys7gw26c+3000000 + 7 d441227553a0f1a965fee7d60a0f724b368dd1bddbc208730fccebcf.cafe + 1 00000000000000000000000000000000000000000000000000000000 + 2 d441227553a0f1a965fee7d60a0f724b368dd1bddbc208730fccebcf
+addr1qxp3nxnjhemkxx0xqtterhh559qswjvt79gjhszv7zen5gk70x9gsvj42e9umudg2dcyn5fcdz24z4jcwyq7v4h9c5ysakw6lg+3000000 + 7 d441227553a0f1a965fee7d60a0f724b368dd1bddbc208730fccebcf.cafe + 1 00000000000000000000000000000000000000000000000000000000 + 2 d441227553a0f1a965fee7d60a0f724b368dd1bddbc208730fccebcf
 --tx-out-datum-hash
 ff00000000000000000000000000000000000000000000000000000000000001
 --tx-out
-addr_test1vz7klmf6pe89dumd4damzvkp8srp0c40wz23927dvytftgsyumyjj+1
+addr_test1vp30jfs9dmxwmy6e7vrl2vvs2vlz9j7vxn6tjcsmyt0yqmq9g0e72+1
 --invalid-before
 100
 --invalid-hereafter
@@ -43,6 +43,6 @@ stake1u808nz5gxf24vj7d7x59xuzf6yux39232ev8zq0x2mju2zgu5mvph+7
 --treasury-donation
 10
 --guard-key-hash
-9023a8a957c03db341e250821dcbf647c8b4f6b4a98286ef87c798d5
+83199a72be776319e602d791def4a14107498bf1512bc04cf0b33a22
 --guard-verification-key-file
 keys/pay.vkey

@@ -97,6 +97,14 @@ pub fn view_certificate(cbor: &[u8]) -> Result<(CertEra, String, Value)> {
     }
 }
 
+/// The number of fields after a certificate's tag. An empty array has no
+/// tag at all (`8003` would otherwise read the next item as the tag and
+/// underflow).
+fn fields_after_tag(n: u64) -> Result<u64> {
+    n.checked_sub(1)
+        .ok_or_else(|| anyhow!("certificate: empty array"))
+}
+
 fn bytes_len(d: &mut Decoder<'_>, len: usize, what: &str) -> Result<Vec<u8>> {
     let b = d.bytes()?.to_vec();
     if b.len() != len {
@@ -346,7 +354,7 @@ pub fn decode_pool_registration(cbor: &[u8], era: CertEra) -> Result<Option<Pool
     if d.u64()? != 3 {
         return Ok(None);
     }
-    let p = pool_params(&mut d, n - 1, era)?;
+    let p = pool_params(&mut d, fields_after_tag(n)?, era)?;
     if d.position() != cbor.len() {
         bail!("trailing bytes after certificate");
     }
@@ -427,7 +435,7 @@ fn render(cbor: &[u8], era: CertEra) -> Result<(String, Value)> {
             )
         }
         3 => {
-            let p = pool_params(&mut d, n - 1, era)?;
+            let p = pool_params(&mut d, fields_after_tag(n)?, era)?;
             (
                 "Pool registration",
                 json!({"pool params": pool_params_json(&p)?}),
@@ -610,4 +618,20 @@ pub fn run_view(certificate_file: &Path, yaml: bool, out_file: Option<&Path>) ->
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `[]` followed by `3`: an empty certificate array must be a decode
+    /// error, not an underflow panic when the next item is read as the
+    /// pool-registration tag.
+    #[test]
+    fn empty_certificate_array_is_an_error() {
+        let cbor = [0x80, 0x03];
+        assert!(view_certificate(&cbor).is_err());
+        assert!(decode_pool_registration(&cbor, CertEra::Conway).is_err());
+        assert!(decode_pool_registration(&cbor, CertEra::Dijkstra).is_err());
+    }
 }

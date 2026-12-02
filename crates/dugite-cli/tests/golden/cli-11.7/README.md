@@ -1,0 +1,20 @@
+# cardano-cli 11.7.0.0 goldens
+
+`tests/cli_11_7_golden.rs` byte-compares dugite-cli against the files in this directory.
+
+Every expected output here was written by the real cardano-cli 11.7.0.0, the cli shipped with cardano-node 11.2.2, git rev `875ce5c93fb46ae6ce81d7f30cf68bf430efd5e4`. Two scripts produced them:
+
+- `gen-certificates.sh` writes `keys/`, `certs/` and `bls/`.
+- `gen-subtx.sh` writes `subtx/`, `badaddr/` and `byron/`. It also replaces the `pay`, `pay2` and `byron` keys.
+
+To regenerate, run `CARDANO_CLI=/path/to/cardano-cli-11.7.0.0 ./gen-certificates.sh && ./gen-subtx.sh`. Keys are random, so a re-run changes every file.
+
+`bech32.py` builds the malformed addresses in `badaddr/`, because no cardano-cli command will write them.
+
+## The keys are throwaway test keys
+
+`keys/` contains signing keys (`*.skey`). They are **test-only**. `gen-*.sh` generated them for these fixtures, and no address derived from them has ever been funded.
+
+**Never use them on any network**, mainnet or test. Anyone with this repository has them.
+
+The repository's `.gitignore` excludes `keys/`, `*.skey`, `*.vkey`, `*.signed` and `*.raw` everywhere. A negation at the end of `.gitignore` re-includes this one directory and nothing else.

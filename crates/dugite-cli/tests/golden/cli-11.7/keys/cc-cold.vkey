@@ -1,0 +1,5 @@
+{
+    "type": "ConstitutionalCommitteeColdVerificationKey_ed25519",
+    "description": "Constitutional Committee Cold Verification Key",
+    "cborHex": "58203cbd7ac2a87be5ec35cdd46e7fbbf033eaff8e34a39ce5fabc0ac5e14b26f3bb"
+}

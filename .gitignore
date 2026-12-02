@@ -78,3 +78,8 @@ target-replay/
 
 # Python bytecode from the validation scripts
 __pycache__/
+
+# dugite-cli cardano-cli 11.7 goldens: throwaway test-only keys and cardano-cli
+# outputs that keys/, *.skey, *.vkey, *.signed and *.raw above would drop.
+# Scoped to this one directory; see its README.md.
+!/crates/dugite-cli/tests/golden/cli-11.7/**

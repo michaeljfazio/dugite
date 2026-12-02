@@ -1,0 +1,10 @@
+Command failed: sub-transaction witness
+Error: Byron (bootstrap) witnesses are not supported for sub-transactions.
+CallStack (from HasCallStack):
+  throwCliError, called at src/Cardano/CLI/EraBased/Transaction/SubTransaction/Run.hs:511:26 in cardano-cli-11.7.0.0-F4M4UEqkO4IKDDe9DnRbt5:Cardano.CLI.EraBased.Transaction.SubTransaction.Run
+  runSubTransactionWitnessCmd, called at src/Cardano/CLI/EraBased/Transaction/SubTransaction/Run.hs:75:40 in cardano-cli-11.7.0.0-F4M4UEqkO4IKDDe9DnRbt5:Cardano.CLI.EraBased.Transaction.SubTransaction.Run
+  runSubTransactionCmds, called at src/Cardano/CLI/EraBased/Run.hs:60:5 in cardano-cli-11.7.0.0-F4M4UEqkO4IKDDe9DnRbt5:Cardano.CLI.EraBased.Run
+  runCmds, called at src/Cardano/CLI/EraBased/Run.hs:36:35 in cardano-cli-11.7.0.0-F4M4UEqkO4IKDDe9DnRbt5:Cardano.CLI.EraBased.Run
+  runAnyEraCommand, called at src/Cardano/CLI/Run.hs:56:5 in cardano-cli-11.7.0.0-F4M4UEqkO4IKDDe9DnRbt5:Cardano.CLI.Run
+  runClientCommand, called at app/cardano-cli.hs:58:14 in cardano-cli-11.7.0.0-7ur6co9puikAPJvOMXjvQI-cardano-cli:Main
+

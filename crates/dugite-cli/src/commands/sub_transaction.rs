@@ -359,12 +359,39 @@ const ED25519_SKEY_TYPES: &[&str] = &[
     "ConstitutionalCommitteeHotSigningKey_ed25519",
 ];
 
-fn key_witness(skey_path: &Path, body_hash: &[u8; 32]) -> Result<(Vec<u8>, Vec<u8>)> {
+/// The envelope type cardano-cli writes for a Byron signing key
+/// (`address key-gen --byron-key`; cardano-api `AsSigningKey AsByronKey`).
+const BYRON_SKEY_TYPE: &str = "PaymentSigningKeyByron_ed25519_bip32";
+
+/// cardano-cli `TxCmdSubTxByronWitnessUnsupported` (`TxCmdError.hs`
+/// L224-225).
+const BYRON_UNSUPPORTED: &str =
+    "Byron (bootstrap) witnesses are not supported for sub-transactions.";
+
+/// A signing key as `readWitnessSigningData` classifies it.
+enum SigningKey {
+    Byron,
+    Ed25519(Box<dugite_crypto::keys::PaymentSigningKey>),
+}
+
+fn read_signing_key(skey_path: &Path) -> Result<SigningKey> {
     let env: serde_json::Value = serde_json::from_str(&read_text(skey_path)?)
         .map_err(|e| anyhow!("{}: not a text envelope: {e}", skey_path.display()))?;
     let ty = env["type"].as_str().unwrap_or_default();
-    if ty.starts_with("Byron") || ty.contains("ByronKey") {
-        bail!("Byron (bootstrap) witnesses are not supported for sub-transactions.");
+    let cbor = hex::decode(env["cborHex"].as_str().unwrap_or_default())
+        .map_err(|e| anyhow!("{}: invalid cborHex: {e}", skey_path.display()))?;
+    let mut d = Decoder::new(&cbor);
+    let raw = d
+        .bytes()
+        .map_err(|e| anyhow!("{}: {e}", skey_path.display()))?;
+    let whole = d.position() == cbor.len();
+    if ty == BYRON_SKEY_TYPE {
+        // An extended key: 64-byte secret, 32-byte public key, 32-byte
+        // chain code.
+        if raw.len() != 128 || !whole {
+            bail!("{}: a Byron signing key is 128 bytes", skey_path.display());
+        }
+        return Ok(SigningKey::Byron);
     }
     if !ED25519_SKEY_TYPES.contains(&ty) {
         bail!(
@@ -374,37 +401,54 @@ fn key_witness(skey_path: &Path, body_hash: &[u8; 32]) -> Result<(Vec<u8>, Vec<u
             ED25519_SKEY_TYPES.join(", ")
         );
     }
-    let cbor = hex::decode(env["cborHex"].as_str().unwrap_or_default())?;
-    let mut d = Decoder::new(&cbor);
-    let raw = d.bytes()?;
-    if raw.len() != 32 || d.position() != cbor.len() {
+    if raw.len() != 32 || !whole {
         bail!(
             "{}: an Ed25519 signing key is 32 bytes",
             skey_path.display()
         );
     }
-    let sk = dugite_crypto::keys::PaymentSigningKey::from_bytes(raw)?;
-    Ok((
+    Ok(SigningKey::Ed25519(Box::new(
+        dugite_crypto::keys::PaymentSigningKey::from_bytes(raw)?,
+    )))
+}
+
+fn key_witness(
+    sk: &dugite_crypto::keys::PaymentSigningKey,
+    body_hash: &[u8; 32],
+) -> (Vec<u8>, Vec<u8>) {
+    (
         sk.verification_key().to_bytes().to_vec(),
         sk.sign(body_hash),
-    ))
+    )
 }
 
 fn sign(sub_tx: &Path, keys: &[PathBuf], out: &Path) -> Result<()> {
-    // cardano-cli reads (and rejects Byron) keys before the sub-transaction.
-    let tx = SubTx::parse(&read_envelope(sub_tx, UNSIGNED_TYPE)?);
-    let tx = tx?;
+    // `runSubTransactionSignCmd`: every key is read, and a Byron key
+    // refused, before the sub-transaction file is read.
+    let mut sks = Vec::new();
+    let mut byron = false;
+    for k in keys {
+        match read_signing_key(k)? {
+            SigningKey::Byron => byron = true,
+            SigningKey::Ed25519(sk) => sks.push(sk),
+        }
+    }
+    if byron {
+        bail!("{BYRON_UNSUPPORTED}");
+    }
+    let tx = SubTx::parse(&read_envelope(sub_tx, UNSIGNED_TYPE)?)?;
     let h = tx.id();
-    let wits = keys
-        .iter()
-        .map(|k| key_witness(k, &h))
-        .collect::<Result<Vec<_>>>()?;
+    let wits: Vec<_> = sks.iter().map(|sk| key_witness(sk, &h)).collect();
     write_envelope(out, SIGNED_TYPE, LEDGER_DESCR, &tx.signed(&wits)?)
 }
 
 fn witness(sub_tx: &Path, key: &Path, out: &Path) -> Result<()> {
+    // `runSubTransactionWitnessCmd`: the sub-transaction is read first.
     let tx = SubTx::parse(&read_envelope(sub_tx, UNSIGNED_TYPE)?)?;
-    let (vk, sig) = key_witness(key, &tx.id())?;
+    let SigningKey::Ed25519(sk) = read_signing_key(key)? else {
+        bail!("{BYRON_UNSUPPORTED}");
+    };
+    let (vk, sig) = key_witness(&sk, &tx.id());
     let mut cbor = Vec::new();
     Encoder::new(&mut cbor).array(2)?.bytes(&vk)?.bytes(&sig)?;
     write_envelope(out, WITNESS_TYPE, WITNESS_DESCR, &cbor)
@@ -420,7 +464,7 @@ fn assemble(sub_tx: &Path, witness_files: &[PathBuf], out: &Path) -> Result<()> 
         if d.datatype()? == Type::Array {
             let mut probe = d.clone();
             if probe.array()? == Some(4) {
-                bail!("Byron (bootstrap) witnesses are not supported for sub-transactions.");
+                bail!("{BYRON_UNSUPPORTED}");
             }
         }
         let (vk, sig) = witvkey(&mut d)?;
@@ -634,8 +678,8 @@ fn guard_vkey_file(path: &str) -> Result<Vec<u8>> {
 }
 
 fn guard_vkey_inline(s: &str) -> Result<Vec<u8>> {
-    let raw = if let Ok((hrp, data)) = bech32::decode(s) {
-        if hrp.as_str() != "addr_vk" {
+    let raw = if let Some((hrp, data)) = bech32_strict(s) {
+        if hrp != "addr_vk" {
             bail!("--guard-verification-key: expected an addr_vk bech32 key");
         }
         data
@@ -766,23 +810,84 @@ fn parse_value(s: &str) -> Result<(u64, MultiAsset)> {
     Ok((coin, assets))
 }
 
-fn address_bytes(addr: &str) -> Result<Vec<u8>> {
-    let (hrp, data) = bech32::decode(addr).map_err(|_| {
-        anyhow!("address '{addr}': dugite-cli accepts Shelley bech32 addresses only")
-    })?;
-    if !matches!(hrp.as_str(), "addr" | "addr_test") || data.is_empty() {
-        bail!("address '{addr}': not a payment address");
+/// Decode BIP-173 bech32 (not bech32m), as the Haskell `bech32` library
+/// cardano-api uses does. Returns the lower-cased HRP and the data.
+fn bech32_strict(s: &str) -> Option<(String, Vec<u8>)> {
+    let c = bech32::primitives::decode::CheckedHrpstring::new::<bech32::Bech32>(s).ok()?;
+    Some((
+        c.hrp().as_str().to_ascii_lowercase(),
+        c.byte_iter().collect(),
+    ))
+}
+
+/// cardano-cli's optparse error for an address its parser rejects.
+fn invalid_address(flag: &str, s: &str) -> anyhow::Error {
+    anyhow!("option {flag}: \nunexpected \"+\"\ninvalid address: {s}")
+}
+
+/// The bech32 prefix cardano-api requires for a network id (0 = testnet,
+/// 1 = mainnet; ledger `word8ToNetwork` rejects any other).
+fn network_hrp(header: u8, mainnet: &'static str, testnet: &'static str) -> Option<&'static str> {
+    match header & 0x0f {
+        0 => Some(testnet),
+        1 => Some(mainnet),
+        _ => None,
+    }
+}
+
+/// A `--tx-out` address. cardano-api deserialises it with the ledger's
+/// strict `decodeAddr` (header type 0-7, network 0/1, exact length, no
+/// trailing bytes) and requires the HRP that matches the network
+/// (`addr` / `addr_test`). Byron (base58) and pointer addresses are valid
+/// for cardano-cli, but dugite-cli refuses them rather than risk a
+/// different encoding.
+fn address_bytes(s: &str) -> Result<Vec<u8>> {
+    const FLAG: &str = "--tx-out";
+    let Some((hrp, data)) = bech32_strict(s) else {
+        let base58 = !s.is_empty()
+            && s.bytes()
+                .all(|c| c.is_ascii_alphanumeric() && !matches!(c, b'0' | b'O' | b'I' | b'l'));
+        if base58 && bech32::decode(s).is_err() {
+            bail!(
+                "address '{s}': dugite-cli does not implement Byron addresses in \
+                 sub-transactions yet; no output written"
+            );
+        }
+        return Err(invalid_address(FLAG, s));
+    };
+    let Some(&header) = data.first() else {
+        return Err(invalid_address(FLAG, s));
+    };
+    if network_hrp(header, "addr", "addr_test") != Some(hrp.as_str()) {
+        return Err(invalid_address(FLAG, s));
+    }
+    let want = match header >> 4 {
+        0..=3 => 57,
+        6 | 7 => 29,
+        4 | 5 => bail!(
+            "address '{s}': dugite-cli does not implement pointer addresses in \
+             sub-transactions; no output written"
+        ),
+        _ => return Err(invalid_address(FLAG, s)),
+    };
+    if data.len() != want {
+        return Err(invalid_address(FLAG, s));
     }
     Ok(data)
 }
 
+/// A `--withdrawal` stake address: header type 14/15, network 0/1 with the
+/// matching `stake` / `stake_test` HRP, 29 bytes.
 fn stake_address_bytes(s: &str) -> Result<Vec<u8>> {
-    let (hrp, data) = bech32::decode(s).map_err(|e| anyhow!("stake address '{s}': {e}"))?;
-    if !matches!(hrp.as_str(), "stake" | "stake_test")
-        || data.len() != 29
-        || (data[0] & 0xe0) != 0xe0
-    {
-        bail!("'{s}' is not a stake address");
+    const FLAG: &str = "--withdrawal";
+    let Some((hrp, data)) = bech32_strict(s) else {
+        return Err(invalid_address(FLAG, s));
+    };
+    let ok = data.len() == 29
+        && matches!(data[0] >> 4, 14 | 15)
+        && network_hrp(data[0], "stake", "stake_test") == Some(hrp.as_str());
+    if !ok {
+        return Err(invalid_address(FLAG, s));
     }
     Ok(data)
 }
@@ -1188,6 +1293,22 @@ mod tests {
         // {24: 0, 1: 0} -> {1: 0, 24: 0}
         let c = reencode(&[0xa2, 0x18, 0x18, 0x00, 0x01, 0x00], true, false).unwrap();
         assert_eq!(c, vec![0xa2, 0x01, 0x00, 0x18, 0x18, 0x00]);
+    }
+
+    /// cardano-cli accepts pointer and Byron addresses; dugite-cli refuses
+    /// them (fail closed) rather than write a possibly different encoding.
+    #[test]
+    fn pointer_and_byron_addresses_are_refused_not_misencoded() {
+        // addr_test pointer address (header 0x40), as cardano-cli accepts it.
+        let ptr = "addr_test1gz7klmf6pe89dumd4damzvkp8srp0c40wz23927dvytftgspqgpszlfg3h";
+        let e = address_bytes(ptr).unwrap_err().to_string();
+        assert!(e.contains("does not implement pointer addresses"), "{e}");
+        let byron = "DdzFFzCqrhsjZHKn8Y9Txr4B9PaEtYcYp8TGa4gQTfJfjvuNLqvB8hPG35WRgK4FN4FsxW45wqZNJSTXK75Jc1XfYcAqpTi6eqP8pVrW";
+        let e = address_bytes(byron).unwrap_err().to_string();
+        assert!(e.contains("does not implement Byron addresses"), "{e}");
+        // A well-formed enterprise testnet address passes.
+        let ok = "addr_test1vz7klmf6pe89dumd4damzvkp8srp0c40wz23927dvytftgsyumyjj";
+        assert_eq!(address_bytes(ok).unwrap().len(), 29);
     }
 
     #[test]
