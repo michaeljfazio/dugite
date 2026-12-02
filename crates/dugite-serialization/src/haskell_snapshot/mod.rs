@@ -20,6 +20,7 @@ use cbor_utils::{
     decode_array_len, decode_credential, decode_hash28, decode_hash32, decode_rational,
     decode_uint, decode_with_origin_len, skip_cbor_value, MapReader,
 };
+use dugite_primitives::era::Era;
 use dugite_primitives::hash::{Hash28, Hash32};
 use dugite_primitives::time::{EpochNo, SlotNo};
 use std::collections::HashMap;
@@ -67,7 +68,7 @@ pub fn decode_state_file(data: &[u8]) -> Result<HaskellLedgerState, Serializatio
     }
 
     // ── Ledger telescope ───────────────────────────────────────────────────
-    let (tip_slot, tip_block_no, tip_hash, epoch, new_epoch_state, n) =
+    let (tip_slot, tip_block_no, tip_hash, epoch, new_epoch_state, era, n) =
         decode_ledger_telescope(&data[off..])?;
     off += n;
 
@@ -86,6 +87,7 @@ pub fn decode_state_file(data: &[u8]) -> Result<HaskellLedgerState, Serializatio
         tip_block_no,
         tip_hash,
         epoch,
+        era,
         new_epoch_state,
         praos_state,
     })
@@ -95,13 +97,39 @@ pub fn decode_state_file(data: &[u8]) -> Result<HaskellLedgerState, Serializatio
 // Internal helpers
 // ═══════════════════════════════════════════════════════════════════════════════
 
+/// The era of an HFC telescope of `tele_len` elements: the last element is the current era,
+/// at index `tele_len - 1` (Byron 0, Shelley 1, ..., Conway 6, Dijkstra 7).
+pub(crate) fn telescope_era(tele_len: usize) -> Result<Era, SerializationError> {
+    tele_len
+        .checked_sub(1)
+        .and_then(|i| u16::try_from(i).ok())
+        .and_then(Era::from_era_index)
+        .ok_or_else(|| {
+            SerializationError::CborDecode(format!(
+                "ledger telescope: array({tele_len}) names no known era"
+            ))
+        })
+}
+
 /// Navigate the HFC ledger telescope to the Conway era and decode the
 /// `ShelleyLedgerState` payload.
 ///
 /// Returns `(tip_slot, tip_block_no, tip_hash, epoch, new_epoch_state, bytes_consumed)`.
+#[allow(clippy::type_complexity)]
 fn decode_ledger_telescope(
     data: &[u8],
-) -> Result<(SlotNo, u64, Hash32, EpochNo, HaskellNewEpochState, usize), SerializationError> {
+) -> Result<
+    (
+        SlotNo,
+        u64,
+        Hash32,
+        EpochNo,
+        HaskellNewEpochState,
+        Era,
+        usize,
+    ),
+    SerializationError,
+> {
     let mut off = 0;
 
     // The telescope is an array(N) where N = era_index + 1.
@@ -113,6 +141,11 @@ fn decode_ledger_telescope(
             "ledger telescope: empty array".into(),
         ));
     }
+
+    // The current era is the last telescope element: era index N-1 (Byron 0 ... Conway 6,
+    // Dijkstra 7). The reference scripts of the snapshot's UTxO are decoded with that era's
+    // grammar (Allegra's `Timelock` through Conway; Dijkstra's adds tag 6).
+    let era = telescope_era(tele_len)?;
 
     // Skip past eras (indices 0..N-2): each is array(2) [start_bound, end_bound].
     for i in 0..tele_len - 1 {
@@ -186,6 +219,7 @@ fn decode_ledger_telescope(
         tip_hash,
         epoch,
         new_epoch_state,
+        era,
         off,
     ))
 }
@@ -869,6 +903,7 @@ pub fn minimal_haskell_state_for_test(
         tip_block_no: 0,
         tip_hash: Hash32::ZERO,
         epoch: EpochNo(0),
+        era: Era::Conway,
         new_epoch_state,
         praos_state,
     }

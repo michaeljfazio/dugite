@@ -3,6 +3,7 @@
 //! These mirror the Haskell CBOR structure and are converted to dugite's
 //! native LedgerState in a separate step.
 
+use dugite_primitives::era::Era;
 use dugite_primitives::hash::{Hash28, Hash32};
 use dugite_primitives::protocol_params::ProtocolParameters;
 use dugite_primitives::time::{EpochNo, SlotNo};
@@ -15,6 +16,9 @@ pub struct HaskellLedgerState {
     pub tip_block_no: u64,
     pub tip_hash: Hash32,
     pub epoch: EpochNo,
+    /// The era of the telescope's current element (index = array length - 1). It fixes the
+    /// native-script grammar of the UTxO's reference scripts.
+    pub era: Era,
     pub new_epoch_state: HaskellNewEpochState,
     pub praos_state: HaskellPraosState,
 }
