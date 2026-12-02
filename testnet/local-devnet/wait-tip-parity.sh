@@ -32,6 +32,8 @@ set -uo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")" || exit 2
 . ./lib/common.sh
+# Refuse an oracle outside the LD_ORACLE line before doing anything.
+require_oracle
 set +e
 set +u
 unsetopt ERR_EXIT ERR_RETURN 2>/dev/null || true

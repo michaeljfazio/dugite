@@ -16,6 +16,15 @@
 # worktree path (since deleted), so the script ran nowhere else.
 cd "$(dirname "$0")" || exit 1
 . ./lib/common.sh
+# Refuse an oracle outside the LD_ORACLE line before doing anything.
+require_oracle
+
+# The skill's restart helper lives under .claude/, which only the main checkout
+# has; RESTART_DUGITE_BP points at a copy when running from anywhere else.
+# Checked up front: finding it missing only after stopping dugite-bp and
+# waiting out the window would waste the run.
+RESTART_DUGITE_BP="${RESTART_DUGITE_BP:-../../.claude/skills/devnet-validate/scripts/restart-dugite-bp.sh}"
+[ -x "$RESTART_DUGITE_BP" ] || { echo "INCONCLUSIVE: restart helper not found at $RESTART_DUGITE_BP"; exit 1; }
 set +e
 unsetopt ERR_EXIT ERR_RETURN 2>/dev/null || true
 
@@ -59,10 +68,6 @@ echo "dugite-bp stopped; no forger => no blocks across the window"
 sleep 140
 
 echo "=== restarting dugite-bp ==="
-# The skill's restart helper lives under .claude/, which only the main checkout
-# has; RESTART_DUGITE_BP points at a copy when running from anywhere else.
-RESTART_DUGITE_BP="${RESTART_DUGITE_BP:-../../.claude/skills/devnet-validate/scripts/restart-dugite-bp.sh}"
-[ -x "$RESTART_DUGITE_BP" ] || { echo "INCONCLUSIVE: restart helper not found at $RESTART_DUGITE_BP"; ./stop.sh >/dev/null 2>&1; exit 1; }
 "$RESTART_DUGITE_BP" 2>&1 | tail -3
 # The first block after restart lands in epoch 1 and triggers the boundary.
 for _ in $(seq 1 90); do

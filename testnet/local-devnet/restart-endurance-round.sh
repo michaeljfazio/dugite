@@ -42,6 +42,8 @@
 #                       was always 0).
 cd "$(dirname "${BASH_SOURCE[0]}")" || exit 2
 . ./lib/common.sh
+# Refuse an oracle outside the LD_ORACLE line before doing anything.
+require_oracle
 . ./lib/expect-log-errors.sh
 
 # ORDER IS LOAD-BEARING: `lib/common.sh` line 4 is `set -euo pipefail`, so

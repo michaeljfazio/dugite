@@ -167,6 +167,8 @@ if [ "$SKIP_SETUP" -eq 0 ]; then
 fi
 
 . ./lib/common.sh
+# Refuse an oracle outside the LD_ORACLE line before doing anything.
+require_oracle
 set +e
 
 WORK="$LD_STATE/rewards-round"
@@ -491,16 +493,16 @@ ledger_state_json() {
 # The credentials are NOT direct keys of pstakeMark/Set/Go. They sit in the
 # snapshot's activeStake map, keyed "keyHash-<hex28>", at a path that depends
 # on the cardano-cli that renders the reply:
-#   cli 11.0.0.0 (default LD_ORACLE=11.0.1), captured against cardano-node 11.0.1:
+#   cli 11.0.0.0 (opt-in LD_ORACLE=11.0.1), captured against cardano-node 11.0.1:
 #     pstakeMark = {activeStake, stakePoolsSnapShot}           (same for Set / Go)
-#   cli 11.7.0.0 (LD_ORACLE=11.2.2), captured against cardano-node 11.2.2:
+#   cli 11.7.0.0 (default LD_ORACLE=11.2.2), captured against cardano-node 11.2.2:
 #     pstakeMark = {epochNo, leiosCommitteeSize, snapShot:{activeStake, stakePoolsSnapShot}}
 #     pstakeSet  = {leiosCommittee, snapShot:{...}}    pstakeGo = {snapShot:{...}}
 # The earlier lookup tested has("keyHash-…") on the outer object, which is false
 # for every credential on both versions, so every "out" expectation passed
 # vacuously and every "in" expectation failed. Each oracle line reads only its
 # own path, and a missing activeStake map is "unreadable", never "absent".
-if [ "${LD_ORACLE:-11.0.1}" = "11.0.1" ]; then
+if [ "$LD_ORACLE" = "11.0.1" ]; then
     LS_ACTIVE_STAKE_PATH='.activeStake'
 else
     LS_ACTIVE_STAKE_PATH='.snapShot.activeStake'

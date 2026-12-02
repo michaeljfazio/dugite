@@ -9,7 +9,7 @@
 #
 # PREREQUISITES
 #   - cardano-cli (the upstream Haskell CLI): $CARDANO_CLI_BIN if set,
-#     otherwise the one on PATH. Against the local devnet's opt-in
+#     otherwise the one on PATH. Against the local devnet's default
 #     cardano-node 11.2.2 oracle, use the cardano-cli 11.7.0.0 shipped with
 #     it (testnet/local-devnet/README.md).
 #   - jq on PATH
