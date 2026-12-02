@@ -10,7 +10,6 @@
 # issue #1191: ledger: validator accepts a DRep unregistration whose refund differs from the deposit
 # issue #1192: ledger: validator accepts a proposal whose deposit differs from ppGovActionDeposit
 # issue #1194: ledger: instant_stake keeps zero-stake entries (Haskell invariant: never zero)
-# issue #1195: ledger: DRep unregistration keeps the DRep's votes on proposals
 # issue #1196: ledger: non-myopic pool likelihoods differ from Haskell at NEWEPOCH
 # issue #1197: ledger: mark snapshot keeps delegations of zero-stake credentials
 # issue #1198: ledger: dormant_epochs differs from Haskell at NEWEPOCH
@@ -3371,9 +3370,6 @@ NEWEPOCH/test_6854	STATE_MISMATCH post=dstate:acct/*,gov:proposal/*,gov:proposal
 
 # 1 vector(s), issue #1132,#1198: STATE_MISMATCH post=gov:proposal/*,gov:proposal/order/*,pots:treasury,vstate:dormant_epochs pre=inputs:drep_pulsing_state,inputs:nes_ru
 NEWEPOCH/test_5562	STATE_MISMATCH post=gov:proposal/*,gov:proposal/order/*,pots:treasury,vstate:dormant_epochs pre=inputs:drep_pulsing_state,inputs:nes_ru #daffe4cc01dd	#1132,#1198
-
-# 1 vector(s), issue #1195: STATE_MISMATCH post=gov:vote/*/drep/* pre=none
-LEDGER/test_5889	STATE_MISMATCH post=gov:vote/*/drep/* pre=none #8e00398b03fb	#1195
 
 # 1 vector(s), issue #1196,#1197,#1198: STATE_MISMATCH post=non_myopic:likelihood/*,snapshots:mark/deleg/*,vstate:dormant_epochs pre=inputs:drep_pulsing_state,inputs:nes_ru
 NEWEPOCH/test_6853	STATE_MISMATCH post=non_myopic:likelihood/*,snapshots:mark/deleg/*,vstate:dormant_epochs pre=inputs:drep_pulsing_state,inputs:nes_ru #577c505e7cc9	#1196,#1197,#1198

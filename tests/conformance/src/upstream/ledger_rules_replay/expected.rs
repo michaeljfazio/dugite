@@ -79,7 +79,6 @@ pub const ISSUE_TITLES: &[(u64, &str)] = &[
     (1191, "ledger: validator accepts a DRep unregistration whose refund differs from the deposit"),
     (1192, "ledger: validator accepts a proposal whose deposit differs from ppGovActionDeposit"),
     (1194, "ledger: instant_stake keeps zero-stake entries (Haskell invariant: never zero)"),
-    (1195, "ledger: DRep unregistration keeps the DRep's votes on proposals"),
     (1196, "ledger: non-myopic pool likelihoods differ from Haskell at NEWEPOCH"),
     (1197, "ledger: mark snapshot keeps delegations of zero-stake credentials"),
     (1198, "ledger: dormant_epochs differs from Haskell at NEWEPOCH"),
@@ -262,10 +261,9 @@ impl Expected {
 /// * `#1132`: NEWEPOCH proposals not ratified / enacted / expired (the import
 ///   never maps `cgsDRepPulsingState`); `#1133`: `cgsFuturePParams` dropped;
 ///   `#1134`: `cgsCommittee = SNothing` ignored.
-/// * `#1194`: `instant_stake` keeps zero entries; `#1195`: a DRep deregistration
-///   keeps its votes (LEDGER); `#1196`: non-myopic likelihoods; `#1197`:
-///   mark-snapshot delegations of zero-stake credentials; `#1198`:
-///   `dormant_epochs`.
+/// * `#1194`: `instant_stake` keeps zero entries; `#1196`: non-myopic
+///   likelihoods; `#1197`: mark-snapshot delegations of zero-stake credentials;
+///   `#1198`: `dormant_epochs`.
 /// * `#1190` / `#1191` / `#1192`: the validator accepts what Haskell rejected
 ///   (resign-committee-cold cert / DRep refund / proposal deposit); keyed by
 ///   vector id, because the observed result does not carry the transaction.
@@ -297,9 +295,6 @@ pub fn issue_for(id: &str, observed: &str) -> Result<Option<String>, String> {
     }
     if has("instant_stake:") {
         issues.push("#1194");
-    }
-    if has("gov:vote/") && id.starts_with("LEDGER/") {
-        issues.push("#1195");
     }
     if has("non_myopic:likelihood/") {
         issues.push("#1196");
