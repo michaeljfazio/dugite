@@ -208,6 +208,24 @@ impl Run {
         Ok(entries)
     }
 
+    /// fsync the run's files and their directory, so the run is durable
+    /// before a manifest that names it is saved. Files that do not exist
+    /// (a compaction that merged to nothing writes no run) are skipped.
+    pub fn sync_files(dir: &Path, id: u64) -> Result<()> {
+        for path in [
+            run_data_path(dir, id),
+            run_bloom_path(dir, id),
+            run_index_path(dir, id),
+        ] {
+            match fs::File::open(&path) {
+                Ok(f) => f.sync_all()?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        sync_dir(dir)
+    }
+
     /// Delete the run files from disk.
     pub fn delete_files(dir: &Path, id: u64) -> Result<()> {
         let _ = fs::remove_file(run_data_path(dir, id));
@@ -215,6 +233,32 @@ impl Run {
         let _ = fs::remove_file(run_index_path(dir, id));
         Ok(())
     }
+}
+
+/// fsync a directory, making the entries created or renamed in it durable.
+///
+/// A directory cannot be opened as a file on Windows, so there this is a no-op.
+#[cfg(unix)]
+pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
+    fs::File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+/// See the unix version.
+#[cfg(not(unix))]
+pub(crate) fn sync_dir(_dir: &Path) -> Result<()> {
+    Ok(())
+}
+
+/// The id of a run file name (`run-<id>.data|bloom|index`), or `None` for any
+/// other file.
+pub(crate) fn run_file_id(name: &str) -> Option<u64> {
+    let rest = name.strip_prefix("run-")?;
+    let (id, ext) = rest.split_once('.')?;
+    if !matches!(ext, "data" | "bloom" | "index") {
+        return None;
+    }
+    id.parse().ok()
 }
 
 /// Generate the data file path for a run.
