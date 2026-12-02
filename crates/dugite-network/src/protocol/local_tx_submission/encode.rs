@@ -1262,6 +1262,32 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
                 });
             }
         }
+        // Tag 11: OutputTooBigUTxO (NonEmpty (Int, Int, TxOut era)) —
+        //   `OutputTooBigUTxO outs -> Sum (OutputTooBigUTxO @era) 11 !> To outs`
+        //   (Conway/Rules/Utxo.hs:337). Each element is a 3-tuple, so
+        //   array(3)[actualSize, maxValSize, txOut]; the `NonEmpty` is a LIST.
+        TxValidationError::OutputTooBigUTxO { outputs } => {
+            let parsed: Vec<(u64, u64, Vec<u8>)> = outputs
+                .iter()
+                .filter_map(|(actual, max, out_hex)| {
+                    hex::decode(out_hex).ok().map(|raw| (*actual, *max, raw))
+                })
+                .collect();
+            if parsed.len() != outputs.len() || parsed.is_empty() {
+                partial_fallback(enc, err);
+            } else {
+                encode_utxo_failure(enc, 11, |e| {
+                    list_open(e, parsed.len());
+                    for (actual, max, raw) in &parsed {
+                        e.array(3).expect("infallible");
+                        e.u64(*actual).expect("infallible");
+                        e.u64(*max).expect("infallible");
+                        e.writer_mut().extend_from_slice(raw);
+                    }
+                    list_close(e, parsed.len());
+                });
+            }
+        }
         TxValidationError::BabbageOutputTooSmallUTxO { outputs } => {
             let parsed: Vec<(Vec<u8>, u64)> = outputs
                 .iter()
@@ -2696,6 +2722,29 @@ mod tests {
             },
             &want,
             "ByronTxOutInContext (TxOutFromOutput)",
+        );
+    }
+
+    /// `OutputTooBigUTxO (NonEmpty (Int, Int, TxOut era))` - Conway UTXO tag 11:
+    /// a LIST of `array(3)[actualSize, maxValSize, txOut]`.
+    #[test]
+    fn golden_output_too_big_utxo() {
+        let raw_a = vec![0x82u8, 0x0A, 0x0B];
+        let raw_b = vec![0x82u8, 0x0C, 0x0D];
+        let mut want = vec![
+            0x82, 0x01, 0x82, 0x00, 0x82, 0x0B, // Ledger / Utxow / Utxo[11]
+            0x82, // list(2)
+            0x83, 0x05, 0x01, // triple 1: actual = 5, max = 1
+        ];
+        want.extend_from_slice(&raw_a);
+        want.extend_from_slice(&[0x83, 0x09, 0x01]); // triple 2: actual = 9, max = 1
+        want.extend_from_slice(&raw_b);
+        assert_ledger_bytes(
+            &TxValidationError::OutputTooBigUTxO {
+                outputs: vec![(5, 1, hex::encode(&raw_a)), (9, 1, hex::encode(&raw_b))],
+            },
+            &want,
+            "OutputTooBigUTxO",
         );
     }
 

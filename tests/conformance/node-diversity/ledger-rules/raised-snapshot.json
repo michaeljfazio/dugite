@@ -273,7 +273,7 @@
     "ConwayUtxowFailure/MissingVKeyWitnessesUTXOW [1, 2] -> MissingVerificationKeyWitnessesUTXOW"
   ],
   "00087": [
-    "pass"
+    "ConwayUtxowFailure/UtxoFailure/OutputTooBigUTxO [1, 0, 11] -> OutputTooBigUTxO"
   ],
   "00088": [
     "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
