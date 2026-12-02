@@ -5191,6 +5191,43 @@ mod tests {
         );
     }
 
+    /// Block apply: Haskell's `validateOutputTooBigUTxO` measures the serialised
+    /// value of every output, ADA-only ones included. With `maxValSize` lowered
+    /// to 1 byte a 5-byte ADA-only output rejects the block; with the default
+    /// 5000 the same block applies.
+    #[test]
+    fn test_validate_all_rejects_ada_only_output_over_max_val_size() {
+        let sk = spender_key();
+        let build = |max_val_size: u64| {
+            let mut state = conway_state();
+            state.epochs.protocol_params.max_val_size = max_val_size;
+            seed_utxo(&mut state, txin(0x74), output_to_key(&sk, 10_000_000));
+            let mut tx = make_simple_tx(
+                0x75,
+                vec![txin(0x74)],
+                vec![make_output(9_800_000)],
+                200_000,
+            );
+            sign_tx(&mut tx, &sk);
+            let block = make_test_block(Era::Conway, 1_000, 1, 9, 0, vec![tx]);
+            (state, block)
+        };
+
+        let (mut state, block) = build(1);
+        let err = state
+            .apply_block(&block, BlockValidationMode::ValidateAll)
+            .expect_err("an ADA-only output over maxValSize must reject the block");
+        assert!(
+            err.to_string().to_lowercase().contains("value"),
+            "the rejection names the output value size: {err}"
+        );
+
+        let (mut state, block) = build(5000);
+        state
+            .apply_block(&block, BlockValidationMode::ValidateAll)
+            .expect("the same block under the default maxValSize applies");
+    }
+
     /// GOVCERT's `isPotentialFutureMember` reads the proposals threaded
     /// through LEDGERS, so a hot-key authorisation for a member named by an
     /// UpdateCommittee proposed EARLIER IN THE SAME BLOCK is valid.

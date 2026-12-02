@@ -1860,6 +1860,42 @@ pub(super) fn run_phase1_rules(
 
     // ------------------------------------------------------------------
     // Rule 5a: Output value CBOR size <= max_val_size
+    //
+    // Haskell measures the serialised `Value` of EVERY output, an ADA-only one
+    // included (cardano-ledger-conway 1.24.0.1, rev 95b369053fd3):
+    //
+    //   Alonzo/Rules/Utxo.hs:433-445
+    //     validateOutputTooBigUTxO pp outputs =
+    //       failureOnNonEmpty outputsTooBig OutputTooBigUTxO
+    //       where
+    //         maxValSize = pp ^. ppMaxValSizeL
+    //         protVer = pp ^. ppProtocolVersionL
+    //         outputsTooBig = F.foldl' accum [] outputs
+    //         accum ans txOut =
+    //           let v = txOut ^. valueTxOutL
+    //               serSize = fromIntegral $ BSL.length $ serialize (pvMajor protVer) v
+    //            in if serSize > maxValSize then ... : ans else ans
+    //   Babbage/Rules/Utxo.hs:399-404 (Conway reuses `babbageUtxoValidation`)
+    //     let allSizedOutputs = txBody ^. allSizedOutputsTxBodyF
+    //     let allOutputs = fmap sizedValue allSizedOutputs
+    //     {-   ∀ txout ∈ allOuts txb, serSize (getValue txout) ≤ maxValSize pp   -}
+    //     runTest $ Alonzo.validateOutputTooBigUTxO pp allOutputs
+    //   Allegra/Rules/Utxo.hs:216-218, 254-265 (Allegra and Mary share it)
+    //     -- MaxValSize = 4000 ; BSL.length (serialize version v) > maxValSize
+    //
+    // `allSizedOutputsTxBodyF` appends the collateral-return output
+    // (Babbage/TxBody.hs:241-246) at every Babbage/Conway PV, so it is measured
+    // too. `MaryValue`'s `EncCBOR` writes a value with no multi-asset part as a
+    // bare `Coin` (Mary/Value.hs:354-362): a uint of 1, 2, 3, 5 or 9 bytes, so
+    // `encode_value` (which already emits that) is the measured size. The
+    // version argument cannot change the byte count on this path for any Mary+
+    // PV. This is the SERIALISED size, not Alonzo's `Val.size` word count (used
+    // by the min-UTxO formula): the two are different functions.
+    //
+    // The `max_val_size > 0` guard has no Haskell counterpart (`maxValSize = 0`
+    // would reject every output). It is kept: dugite uses 0 for "no such
+    // parameter" in the pre-Alonzo eras. The Mary era's own fixed 4000 limit
+    // is a separate matter.
     // ------------------------------------------------------------------
     //
     // The limit is era-gated. Allegra and Mary (PV 3-4) hard-code
@@ -1886,21 +1922,24 @@ pub(super) fn run_phase1_rules(
     // (`Conway/Rules/Utxo.hs` L253). The rule is Phase-1 and is NOT gated on
     // `is_valid`: it runs in UTXO, before UTXOS ever looks at the tag. Same
     // gate as the min-UTxO collateral-return check above (#1387).
+    // Integration of #1384/#1397 (era-gated limit, collateral return) with
+    // #1349 (every output measured, ADA-only included; output index reported).
     if let Some(max_val_size) = max_val_size {
         let collateral_return = if params.protocol_version_major >= 7 {
-            body.collateral_return.as_ref()
+            body.collateral_return
+                .as_ref()
+                .map(|o| (super::COLLATERAL_RETURN_OUTPUT_INDEX, o))
         } else {
             None
         };
-        for output in body.outputs.iter().chain(collateral_return) {
-            if !output.value.multi_asset.is_empty() {
-                let val_size = estimate_value_cbor_size(&output.value);
-                if val_size > max_val_size {
-                    errors.push(ValidationError::OutputValueTooLarge {
-                        maximum: max_val_size,
-                        actual: val_size,
-                    });
-                }
+        for (output_index, output) in body.outputs.iter().enumerate().chain(collateral_return) {
+            let val_size = estimate_value_cbor_size(&output.value);
+            if val_size > max_val_size {
+                errors.push(ValidationError::OutputValueTooLarge {
+                    maximum: max_val_size,
+                    actual: val_size,
+                    output_index,
+                });
             }
         }
     }
@@ -3015,6 +3054,7 @@ mod tests {
                 ValidationError::OutputValueTooLarge {
                     maximum: 4999,
                     actual: 5000,
+                    ..
                 }
             )),
             "expected OutputValueTooLarge {{ maximum: 4999, actual: 5000 }}, got {errors:?}"

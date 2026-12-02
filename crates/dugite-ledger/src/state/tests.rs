@@ -19208,9 +19208,9 @@ fn collateral_return_value_size_verdict(
 
 fn output_value_too_large_in(errors: &[crate::validation::ValidationError]) -> Option<(u64, u64)> {
     errors.iter().find_map(|e| match e {
-        crate::validation::ValidationError::OutputValueTooLarge { maximum, actual } => {
-            Some((*maximum, *actual))
-        }
+        crate::validation::ValidationError::OutputValueTooLarge {
+            maximum, actual, ..
+        } => Some((*maximum, *actual)),
         _ => None,
     })
 }
