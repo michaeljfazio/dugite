@@ -1616,9 +1616,26 @@ impl Node {
                         genesis.apply_to_protocol_params(&mut protocol_params);
                         (Some(genesis), Some(hash))
                     }
+                    // A configured Shelley genesis that does not load is FATAL, as in
+                    // cardano-node, which aborts when it cannot build the initial ledger
+                    // state from its genesis files. Continuing without it (as this used
+                    // to, with a `warn!`) starts a node with no Shelley parameters, no
+                    // initial funds and no genesis staking: every refusal the loader
+                    // makes (an extraConfig conflict, injection on Mainnet, an injection
+                    // file hash mismatch, a delegation to an unregistered pool, an
+                    // unparsable file) would become a silently wrong ledger.
+                    //
+                    // No legitimate configuration relies on the old tolerance: a
+                    // Byron-only config leaves `ShelleyGenesisFile` unset and never gets
+                    // here, and a configured but missing file is already refused by
+                    // `NodeConfig::validate` before `Node::new` runs.
                     Err(e) => {
-                        warn!("Failed to load Shelley genesis: {e}");
-                        (None, None)
+                        // `{e:#}`: the whole context chain, down to the loader's reason.
+                        error!("Failed to load Shelley genesis: {e:#}");
+                        return Err(e.context(format!(
+                            "failed to load the Shelley genesis {}",
+                            genesis_path.display()
+                        )));
                     }
                 }
             } else {
@@ -12536,6 +12553,8 @@ mod era_tag_tests;
 mod forge_era_tests;
 #[cfg(test)]
 mod forge_fork_replay_tests;
+#[cfg(test)]
+mod genesis_extra_config_tests;
 #[cfg(test)]
 mod header_envelope_tests;
 #[cfg(test)]
