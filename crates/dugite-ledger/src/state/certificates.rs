@@ -753,9 +753,8 @@ impl LedgerState {
     pub(crate) fn process_withdrawal(&mut self, reward_account: &[u8], amount: Lovelace) {
         let key = Self::reward_account_to_hash(reward_account);
         if let Some(balance) = self.certs.reward_accounts.get_mut(&key) {
-            // Per Cardano spec, withdrawal amount must exactly equal the reward balance.
-            // During sync from genesis, we may not have accumulated all rewards yet,
-            // so we only warn and process as best-effort.
+            // The exact-drain rule (withdrawal == balance) is enforced in
+            // validation before a tx reaches apply; this helper only drains.
             if balance.0 != amount.0 {
                 debug!(
                     account = %key.to_hex(),
