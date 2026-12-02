@@ -917,9 +917,25 @@ fi
 
 # segment (d): cancel pool2's retirement — one epoch of margin before its
 # boundary, matching cardano-node-tests' `depoch-1` convention exactly.
-cardano-cli conway stake-address stake-delegation-certificate \
-    --stake-verification-key-file "$LD_GENESIS/pools-keys/pool2/staking-reward.vkey" --stake-pool-id "$POOL2_ID" \
-    --out-file "$WORK/pool2.cancel.deleg.cert" 2>"$WORK/pool2cancel.err"
+#
+# pool2's genesis `staking-reward` key is NOT a registered stake credential:
+# genesis staking registers a pool's reward credential only if it is also in
+# sgsStake (see segment (c)). A delegation-only certificate for it is rejected
+# by cardano-node (`StakeKeyNotRegisteredDELEG`), so — exactly as segment (c)
+# does — register-and-delegate unless the credential is already registered.
+# The Haskell socket decides: dugite treated this key as registered before the
+# fix for #1434, and the harness must not inherit that.
+REG_P2=$(stake_reg_check "$LD_CARDANO_BP_SOCK" "$POOL2_REWARD_ADDR")
+if [ "$REG_P2" = "yes" ]; then
+    seg_note pool2-cancel already-registered "pool2 reward account already registered — delegating only"
+    cardano-cli conway stake-address stake-delegation-certificate \
+        --stake-verification-key-file "$LD_GENESIS/pools-keys/pool2/staking-reward.vkey" --stake-pool-id "$POOL2_ID" \
+        --out-file "$WORK/pool2.cancel.deleg.cert" 2>"$WORK/pool2cancel.err"
+else
+    cardano-cli conway stake-address registration-and-delegation-certificate \
+        --stake-verification-key-file "$LD_GENESIS/pools-keys/pool2/staking-reward.vkey" --stake-pool-id "$POOL2_ID" \
+        --key-reg-deposit-amt "$STAKE_DEPOSIT" --out-file "$WORK/pool2.cancel.deleg.cert" 2>"$WORK/pool2cancel.err"
+fi
 cardano-cli conway stake-pool registration-certificate \
     --cold-verification-key-file "$LD_KEYS/pool2/cold.vkey" --vrf-verification-key-file "$LD_KEYS/pool2/vrf.vkey" \
     --pool-pledge 0 --pool-cost "$MIN_POOL_COST" --pool-margin 0.0 \
