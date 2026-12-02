@@ -3522,14 +3522,10 @@ impl LedgerState {
     /// the first SNAP rotation at epoch 0→1 preserves the same pool stake
     /// into `go`, matching Haskell's observable behaviour on a quiet devnet.
     ///
-    /// **Conway-from-genesis caveat**: on chains that boot directly in
-    /// Conway (e.g. the local devnet at PV10+), this pre-fill is wrong: the
-    /// genesis snapshot rotates into `ssStakeGo` at boundary 0→1 and causes
-    /// the RUPD per-pool distribution at boundary 1→2 to mis-fire. The
-    /// genesis bootstrap in `dugite-node::main` therefore clears these
-    /// snapshots back to `None` for Conway-from-genesis chains, after which
-    /// the forge falls back to `pool_distribution_for_slot`'s live-state
-    /// branch.
+    /// On a chain whose genesis ledger is already Shelley-based (Shelley
+    /// triggered at epoch 0), `Node::init_fresh_ledger` then also seeds `go`
+    /// from this `mark` (see [`Self::seed_initial_stake_snapshots`]), as
+    /// cardano-node 11.2.x does.
     ///
     /// No-op on Mithril-restored state, where snapshots are already loaded
     /// from the Haskell snapshot file.
@@ -3610,6 +3606,52 @@ impl LedgerState {
 
         self.epochs.snapshots.mark = Some(snap.clone());
         self.epochs.snapshots.set = Some(snap);
+    }
+
+    /// Warm the `set` and `go` stake snapshots from the genesis `mark`, for a
+    /// chain whose genesis ledger is already in a Shelley-based era because
+    /// the Shelley hard fork is triggered at epoch 0.
+    ///
+    /// Mirrors ouroboros-consensus-cardano 5.4.0.1 (the version cardano-node
+    /// 11.2.2 ships), `Ouroboros/Consensus/Cardano/Node.hs:398-408`:
+    ///
+    /// ```haskell
+    /// seedInitialStakeSnapshots maxKeyAge trigger nes = case trigger of
+    ///   TriggerHardForkAtEpoch (EpochNo 0) -> nes & snapshotsL %~ seedGo . seedSet
+    ///   TriggerHardForkAtEpoch (EpochNo 1) -> nes & snapshotsL %~ seedSet
+    ///   _ -> nes
+    ///  where
+    ///   seedSet ss = ss & ssStakeSetL .~ mkSetSnapShot (ss ^. ssStakeMarkL) maxKeyAge
+    ///   seedGo ss = ss & ssStakeGoL .~ mkGoSnapShot (ss ^. ssStakeSetL)
+    /// ```
+    ///
+    /// applied in `shelleyInjection` (`:936-946`) to the ledger state of the
+    /// era that is current at slot 0, right after cardano-ledger's
+    /// `injectIntoTestState` (`resetStakeDistribution`, which seeds only
+    /// `ssStakeMark` and `nesPd`). `mkSetSnapShot`/`mkGoSnapShot`
+    /// (cardano-ledger-core `State/SnapShots.hs:499-521`) copy the mark's
+    /// `SnapShot` unchanged; the Leios committee they also build is empty
+    /// before Dijkstra. `ssFee`, `nesBprev` and the epoch are untouched.
+    ///
+    /// Only the epoch-0 branch is reachable: the injection runs on the era
+    /// that `injectInitialExtLedgerState` reaches at slot 0, and an era is
+    /// current at slot 0 only if its own trigger is `TriggerHardForkAtEpoch 0`.
+    /// With Shelley at epoch 1 the genesis era is Byron and nothing is seeded.
+    /// So the caller gates this on "the genesis ledger is Shelley-based"
+    /// (Shelley triggered at epoch 0), and this sets `go = set = mark`.
+    ///
+    /// A genesis without staking leaves `mark` as `None` (Haskell: an empty
+    /// snapshot), and `set`/`go` stay `None` (also empty).
+    pub fn seed_initial_stake_snapshots(&mut self) {
+        let Some(mark) = self.epochs.snapshots.mark.as_ref() else {
+            return;
+        };
+        // seedSet: set = mkSetSnapShot mark
+        let set = mark.clone();
+        // seedGo: go = mkGoSnapShot set (the set just seeded)
+        let go = set.clone();
+        self.epochs.snapshots.set = Some(set);
+        self.epochs.snapshots.go = Some(go);
     }
 
     /// Advance the ledger tip through a Byron Epoch Boundary Block (EBB).
