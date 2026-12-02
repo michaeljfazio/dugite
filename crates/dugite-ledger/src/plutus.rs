@@ -1331,6 +1331,11 @@ pub(crate) mod tests {
                     Term::Const(Constant::Integer(42.into())),
                 )))))),
             ),
+            // V3 always-fails.
+            "(program 1.1.0 (error))" => (
+                dugite_uplc::program::Program::version_triple(1, 1, 0),
+                Term::Error,
+            ),
             // V1/V2 always-fails.
             "(program 1.0.0 (error))" => (
                 dugite_uplc::program::Program::version_triple(1, 0, 0),
@@ -3327,5 +3332,476 @@ pub(crate) mod tests {
                 "{era:?}"
             );
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Collect every script context BEFORE running any script.
+    //
+    // Haskell (cardano-ledger rev 95b369053fd3): `scriptsWithContextFromLedgerTxInfo-
+    // WithResult` (Alonzo/Plutus/Evaluate.hs:142-184) builds a `PlutusWithContext` for
+    // EVERY script first; any translation failure is a `CollectErrors`, which the UTXOS
+    // rule raises for isValid = true AND false (Babbage/Rules/Utxos.hs:142-143, 205-206)
+    // before it evaluates a single script.
+    // -----------------------------------------------------------------------
+
+    /// What [`build_collect_tx`] assembles.
+    pub(crate) struct CollectSpec {
+        pub era: dugite_primitives::era::Era,
+        /// Add a reference input (a Babbage PlutusV1 translation refuses ANY).
+        pub reference_input: bool,
+        /// Add a Byron-address output (every language's translation refuses it; only V1's
+        /// carries the typed `ByronTxOutInContext`).
+        pub byron_output: bool,
+        /// Give every PlutusV1 spend an INLINE datum on the output it spends: a V1-only
+        /// refusal that survives into Conway (`InlineDatumsNotSupported`).
+        pub v1_inline_datum: bool,
+        /// Datum-hash-locked spends as `(input id byte, language 1|2|3, script cbor)`, in
+        /// ASCENDING input-id order so the spend redeemer index is the position.
+        pub spends: Vec<(u8, u8, Vec<u8>)>,
+        /// One minting policy as `(language, script cbor)`; its redeemer index is 0.
+        pub mint: Option<(u8, Vec<u8>)>,
+        /// The redeemers in WIRE order as `(tag 0=spend 1=mint, index)`.
+        pub redeemer_order: Vec<(u8, u8)>,
+    }
+
+    /// An `is_valid = false` Plutus tx assembled from `spec`. The scripts are whatever
+    /// the spec names (an `always-fails`, an `always-succeeds`, or undecodable bytes), so
+    /// each test picks which script fails at run time and which cannot be translated.
+    pub(crate) fn build_collect_tx(spec: &CollectSpec) -> (Transaction, crate::utxo::UtxoSet) {
+        use dugite_primitives::address::{Address, EnterpriseAddress};
+        use dugite_primitives::credentials::Credential;
+        use dugite_primitives::hash::Hash28;
+        use dugite_primitives::network::NetworkId;
+        use dugite_primitives::transaction::{OutputDatum, TransactionInput, TransactionOutput};
+        use dugite_primitives::value::Value;
+        use minicbor::Encoder;
+
+        let hash_of = |lang: u8, cbor: &[u8]| {
+            let mut tagged = vec![lang];
+            tagged.extend_from_slice(cbor);
+            *dugite_primitives::hash::blake2b_224(&tagged).as_bytes()
+        };
+        let datum_cbor = [0xd8u8, 0x79, 0x80];
+        let datum_hash = dugite_primitives::hash::blake2b_256(&datum_cbor);
+        let ref_hash = [0x32u8; 32];
+        let scripts_of = |lang: u8| -> Vec<Vec<u8>> {
+            let mut v: Vec<Vec<u8>> = spec
+                .spends
+                .iter()
+                .filter(|(_, l, _)| *l == lang)
+                .map(|(_, _, c)| c.clone())
+                .collect();
+            if let Some((l, c)) = &spec.mint {
+                if *l == lang {
+                    v.push(c.clone());
+                }
+            }
+            v
+        };
+
+        let mut buf = Vec::new();
+        let mut enc = Encoder::new(&mut buf);
+        enc.array(4).expect("infallible");
+        let mut body_keys = 3;
+        if spec.mint.is_some() {
+            body_keys += 1;
+        }
+        if spec.reference_input {
+            body_keys += 1;
+        }
+        enc.map(body_keys).expect("infallible");
+        enc.u8(0).expect("infallible");
+        enc.array(spec.spends.len() as u64).expect("infallible");
+        for (h, _, _) in &spec.spends {
+            enc.array(2).expect("infallible");
+            enc.bytes(&[*h; 32]).expect("infallible");
+            enc.u8(0).expect("infallible");
+        }
+        enc.u8(1).expect("infallible");
+        enc.array(if spec.byron_output { 2 } else { 1 })
+            .expect("infallible");
+        enc.map(2).expect("infallible");
+        enc.u8(0).expect("infallible");
+        enc.bytes(&{
+            let mut a = vec![0x61u8];
+            a.extend_from_slice(&[0xBBu8; 28]);
+            a
+        })
+        .expect("infallible");
+        enc.u8(1).expect("infallible");
+        enc.u32(18_000_000).expect("infallible");
+        if spec.byron_output {
+            // Legacy `[address, coin]` output whose address bytes are a Byron address
+            // (`[tag24 bytes, crc]`: the leading 0x82 header nibble is 0b1000). It is a
+            // REAL mainnet address (`Ae2tdPwUPEZFRbyhz3cpfC2CumGzNkFBN2L42rcUc2yjQpEkxDbkPodpMAi`,
+            // CRC-valid, empty attributes): the decoder refuses an unreadable Byron
+            // payload, so a made-up one never reaches the translation under test.
+            const MAINNET_BYRON_ADDRESS: &str = "82d818582183581cba970ad36654d8dd8f74274b733452ddeab9a62a397746be3c42ccdda0001a9026da5b";
+            enc.array(2).expect("infallible");
+            enc.bytes(&hex::decode(MAINNET_BYRON_ADDRESS).expect("valid hex"))
+                .expect("infallible");
+            enc.u32(1_000_000).expect("infallible");
+        }
+        enc.u8(2).expect("infallible");
+        enc.u32(1_000_000).expect("infallible");
+        if let Some((lang, cbor)) = &spec.mint {
+            enc.u8(9).expect("infallible");
+            enc.map(1).expect("infallible");
+            enc.bytes(&hash_of(*lang, cbor)).expect("infallible");
+            enc.map(1).expect("infallible");
+            enc.bytes(&[]).expect("infallible");
+            enc.u8(1).expect("infallible");
+        }
+        if spec.reference_input {
+            enc.u8(18).expect("infallible");
+            enc.array(1).expect("infallible");
+            enc.array(2).expect("infallible");
+            enc.bytes(&ref_hash).expect("infallible");
+            enc.u8(0).expect("infallible");
+        }
+        // witnesses {3: v1, 4: [datum], 5: redeemers, 6: v2, 7: v3}
+        let langs: Vec<(u8, u8)> = [(1u8, 3u8), (2, 6), (3, 7)]
+            .into_iter()
+            .filter(|(l, _)| !scripts_of(*l).is_empty())
+            .collect();
+        enc.map(2 + langs.len() as u64).expect("infallible");
+        for (lang, key) in &langs {
+            if *key == 6 || *key == 7 {
+                continue;
+            }
+            enc.u8(*key).expect("infallible");
+            let sc = scripts_of(*lang);
+            enc.array(sc.len() as u64).expect("infallible");
+            for c in sc {
+                enc.bytes(&c).expect("infallible");
+            }
+        }
+        enc.u8(4).expect("infallible");
+        enc.array(1).expect("infallible");
+        enc.writer_mut().extend_from_slice(&datum_cbor);
+        enc.u8(5).expect("infallible");
+        enc.array(spec.redeemer_order.len() as u64)
+            .expect("infallible");
+        for (tag, ix) in &spec.redeemer_order {
+            enc.array(4).expect("infallible");
+            enc.u8(*tag).expect("infallible");
+            enc.u8(*ix).expect("infallible");
+            enc.tag(minicbor::data::Tag::new(121)).expect("infallible");
+            enc.array(0).expect("infallible");
+            enc.array(2).expect("infallible");
+            enc.u64(2_000_000).expect("infallible");
+            enc.u64(14_000_000).expect("infallible");
+        }
+        for (lang, key) in &langs {
+            if *key == 3 {
+                continue;
+            }
+            enc.u8(*key).expect("infallible");
+            let sc = scripts_of(*lang);
+            enc.array(sc.len() as u64).expect("infallible");
+            for c in sc {
+                enc.bytes(&c).expect("infallible");
+            }
+        }
+        // is_valid = FALSE: the producer claims the scripts fail.
+        enc.bool(false).expect("infallible");
+        enc.null().expect("infallible");
+
+        let script_out = |hash: [u8; 28]| TransactionOutput {
+            address: Address::Enterprise(EnterpriseAddress {
+                network: NetworkId::Mainnet,
+                payment: Credential::Script(Hash28::from_bytes(hash)),
+            }),
+            value: Value::lovelace(10_000_000),
+            datum: OutputDatum::DatumHash(datum_hash),
+            script_ref: None,
+            is_legacy: false,
+            raw_cbor: None,
+        };
+        let txin = |h: [u8; 32]| TransactionInput {
+            transaction_id: Hash32::from_bytes(h),
+            index: 0,
+        };
+        let mut utxo_set = crate::utxo::UtxoSet::new();
+        for (h, lang, cbor) in &spec.spends {
+            let mut out = script_out(hash_of(*lang, cbor));
+            if spec.v1_inline_datum && *lang == 1 {
+                out.datum = OutputDatum::InlineDatum {
+                    data: dugite_primitives::transaction::PlutusData::Constr(0, vec![]),
+                    raw_cbor: None,
+                };
+            }
+            utxo_set.insert(txin([*h; 32]), out);
+        }
+        utxo_set.insert(
+            txin(ref_hash),
+            TransactionOutput {
+                address: Address::Enterprise(EnterpriseAddress {
+                    network: NetworkId::Mainnet,
+                    payment: Credential::VerificationKey(Hash28::from_bytes([0xCC; 28])),
+                }),
+                value: Value::lovelace(2_000_000),
+                datum: OutputDatum::None,
+                script_ref: None,
+                is_legacy: false,
+                raw_cbor: None,
+            },
+        );
+
+        let mut tx = Transaction::empty_with_hash(Hash32::ZERO);
+        tx.era = spec.era;
+        tx.is_valid = false;
+        tx.raw_cbor = Some(buf);
+        tx.body.inputs = spec.spends.iter().map(|(h, _, _)| txin([*h; 32])).collect();
+        if spec.reference_input {
+            tx.body.reference_inputs = vec![txin(ref_hash)];
+        }
+        tx.witness_set.plutus_v1_scripts = scripts_of(1);
+        tx.witness_set.plutus_v2_scripts = scripts_of(2);
+        tx.witness_set.plutus_v3_scripts = scripts_of(3);
+        (tx, utxo_set)
+    }
+
+    /// Two datum-hash-locked spends: input 0 is guarded by a PlutusV2 script that always
+    /// FAILS, input 1 by a PlutusV1 script that always succeeds. With `reference_input`
+    /// the tx also has a reference input, which a Babbage PlutusV1 translation refuses
+    /// (`ReferenceInputsNotSupported`) while the V2 translation is fine.
+    pub(crate) fn build_failing_v2_then_v1_tx(
+        era: dugite_primitives::era::Era,
+        reference_input: bool,
+    ) -> (Transaction, crate::utxo::UtxoSet) {
+        build_collect_tx(&CollectSpec {
+            era,
+            reference_input,
+            byron_output: false,
+            v1_inline_datum: false,
+            spends: vec![
+                (0x31, 2, build_script_cbor("(program 1.0.0 (error))")),
+                (
+                    0x33,
+                    1,
+                    build_script_cbor("(program 1.0.0 (lam _ (lam _ (lam _ (con unit ())))))"),
+                ),
+            ],
+            mint: None,
+            redeemer_order: vec![(0, 0), (0, 1)],
+        })
+    }
+
+    fn eval_sequential(
+        tx: &Transaction,
+        utxo_set: &crate::utxo::UtxoSet,
+        pv: u32,
+    ) -> Result<(), PlutusError> {
+        evaluate_plutus_scripts(
+            tx,
+            utxo_set,
+            None,
+            (14_000_000, 2_000_000),
+            &SlotConfig::preview(),
+            pv,
+        )
+    }
+
+    /// Mempool path. The V2 script at redeemer 0 genuinely fails, but the V1 script at
+    /// redeemer 1 cannot be translated (Babbage + reference input): Haskell collects every
+    /// context first, so this is `CollectErrors` and the `is_valid = false` tx is REJECTED,
+    /// not admitted as a collateral-consuming failure.
+    #[test]
+    fn test_failing_script_does_not_mask_a_later_translation_failure() {
+        use crate::validation::{phase2_admission_error, ValidationError};
+        let (tx, utxo_set) =
+            build_failing_v2_then_v1_tx(dugite_primitives::era::Era::Babbage, true);
+        let result = eval_sequential(&tx, &utxo_set, 8);
+        match &result {
+            Err(PlutusError::CollectError(msg)) => {
+                assert!(msg.contains("ReferenceInputsNotSupported"), "got: {msg}")
+            }
+            other => panic!("the translation failure must win over the failed script: {other:?}"),
+        }
+        assert!(
+            matches!(
+                phase2_admission_error(false, &result),
+                Some(ValidationError::Phase2CollectError(_))
+            ),
+            "an is_valid=false tx with a collect error must be rejected at admission"
+        );
+    }
+
+    /// Control: every script translates, one genuinely fails, `is_valid = false`: the
+    /// legitimate collateral-consuming path is still ADMITTED.
+    #[test]
+    fn test_failing_script_with_all_contexts_translatable_is_still_admitted() {
+        use crate::validation::phase2_admission_error;
+        let (tx, utxo_set) =
+            build_failing_v2_then_v1_tx(dugite_primitives::era::Era::Babbage, false);
+        let result = eval_sequential(&tx, &utxo_set, 8);
+        assert!(
+            matches!(result, Err(PlutusError::EvalFailed(_))),
+            "the V2 script fails: {result:?}"
+        );
+        assert!(phase2_admission_error(false, &result).is_none());
+    }
+
+    fn v1_ok() -> Vec<u8> {
+        build_script_cbor("(program 1.0.0 (lam _ (lam _ (lam _ (con unit ())))))")
+    }
+
+    /// Which error is reported when SEVERAL scripts' translations fail. Haskell folds
+    /// `ltiScriptsUsed` in `ScriptsNeeded` order (spending before minting,
+    /// `Alonzo/UTxO.hs:318-322`) and stops translating at the first failure
+    /// (`Alonzo/Plutus/Evaluate.hs:182-183`). Here the PlutusV1 SPEND cannot translate
+    /// (`ReferenceInputsNotSupported`) and neither can the PlutusV2 MINT
+    /// (`ByronTxOutInContext`); the redeemers are on the wire mint-first, so only the
+    /// purpose order, not wire order and not its reverse, reports the spend's error.
+    #[test]
+    fn test_collect_reports_the_first_failing_script_in_scripts_needed_order() {
+        let (tx, utxo_set) = build_collect_tx(&CollectSpec {
+            era: dugite_primitives::era::Era::Babbage,
+            reference_input: true,
+            byron_output: true,
+            v1_inline_datum: false,
+            spends: vec![(0x31, 1, v1_ok())],
+            mint: Some((2, build_script_cbor("(program 1.0.0 (error))"))),
+            redeemer_order: vec![(1, 0), (0, 0)],
+        });
+        match eval_sequential(&tx, &utxo_set, 8) {
+            Err(PlutusError::CollectError(msg)) => assert!(
+                msg.contains("ReferenceInputsNotSupported"),
+                "the spend (rank 0) fails first: {msg}"
+            ),
+            other => panic!("expected the spend's ReferenceInputsNotSupported, got {other:?}"),
+        }
+    }
+
+    /// Conway: a failing PlutusV3 script first, then a PlutusV1 script whose input output
+    /// carries an inline datum (a V1-only refusal Conway keeps, `Conway/TxInfo.hs:431-437`).
+    /// The V3 translation is fine, so only the collect-first pass rejects this tx.
+    #[test]
+    fn test_conway_failing_v3_does_not_mask_a_later_v1_inline_datum() {
+        use crate::validation::{phase2_admission_error, ValidationError};
+        let (tx, utxo_set) = build_collect_tx(&CollectSpec {
+            era: dugite_primitives::era::Era::Conway,
+            reference_input: false,
+            byron_output: false,
+            v1_inline_datum: true,
+            spends: vec![
+                (0x31, 3, build_script_cbor("(program 1.1.0 (error))")),
+                (0x33, 1, v1_ok()),
+            ],
+            mint: None,
+            redeemer_order: vec![(0, 0), (0, 1)],
+        });
+        let result = eval_sequential(&tx, &utxo_set, 9);
+        assert!(
+            matches!(&result, Err(PlutusError::CollectError(m)) if m.contains("nline")),
+            "{result:?}"
+        );
+        assert!(matches!(
+            phase2_admission_error(false, &result),
+            Some(ValidationError::Phase2CollectError(_))
+        ));
+    }
+
+    /// A Byron-address output under PlutusV1 surfaces through the collect pass as the TYPED
+    /// `ByronTxOutInContext` (the wire encoder names it), rejected at admission. A Byron
+    /// output cannot MASK behind an earlier script: dugite's V2 and V3 builders refuse it
+    /// too, so any earlier script fails to translate on the same output first.
+    #[test]
+    fn test_byron_output_under_v1_is_the_typed_collect_error() {
+        use crate::validation::{phase2_admission_error, ValidationError};
+        let (tx, utxo_set) = build_collect_tx(&CollectSpec {
+            era: dugite_primitives::era::Era::Conway,
+            reference_input: false,
+            byron_output: true,
+            v1_inline_datum: false,
+            spends: vec![(0x31, 1, v1_ok())],
+            mint: None,
+            redeemer_order: vec![(0, 0)],
+        });
+        let result = eval_sequential(&tx, &utxo_set, 9);
+        assert!(
+            matches!(result, Err(PlutusError::ByronTxOutInContext(_))),
+            "{result:?}"
+        );
+        assert!(matches!(
+            phase2_admission_error(false, &result),
+            Some(ValidationError::Phase2ByronTxOutInContext(_))
+        ));
+    }
+
+    /// Conway control: the same two scripts WITHOUT the Byron output translate (Conway
+    /// drops Babbage's V1 reference-input refusal), the V3 script fails, `is_valid = false`
+    /// is admitted.
+    #[test]
+    fn test_conway_failing_v3_with_all_contexts_translatable_is_admitted() {
+        use crate::validation::phase2_admission_error;
+        let (tx, utxo_set) = build_collect_tx(&CollectSpec {
+            era: dugite_primitives::era::Era::Conway,
+            reference_input: true,
+            byron_output: false,
+            v1_inline_datum: false,
+            spends: vec![
+                (0x31, 3, build_script_cbor("(program 1.1.0 (error))")),
+                (0x33, 1, v1_ok()),
+            ],
+            mint: None,
+            redeemer_order: vec![(0, 0), (0, 1)],
+        });
+        let result = eval_sequential(&tx, &utxo_set, 9);
+        assert!(
+            matches!(result, Err(PlutusError::EvalFailed(_))),
+            "{result:?}"
+        );
+        assert!(phase2_admission_error(false, &result).is_none());
+    }
+
+    /// An undecodable script does not hide a translation failure: Haskell's
+    /// `mkSupportedPlutusRunnable` is total (decoding is deferred to evaluation), so every
+    /// context is collected, and only then does the undecodable script FAIL. dugite used to
+    /// stop at the undecodable script and admit the tx.
+    #[test]
+    fn test_undecodable_script_does_not_mask_a_later_translation_failure() {
+        use crate::validation::{phase2_admission_error, ValidationError};
+        let (tx, utxo_set) = build_collect_tx(&CollectSpec {
+            era: dugite_primitives::era::Era::Babbage,
+            reference_input: true,
+            byron_output: false,
+            v1_inline_datum: false,
+            spends: vec![(0x31, 2, vec![0xde, 0xad, 0xbe, 0xef]), (0x33, 1, v1_ok())],
+            mint: None,
+            redeemer_order: vec![(0, 0), (0, 1)],
+        });
+        let result = eval_sequential(&tx, &utxo_set, 8);
+        assert!(
+            matches!(&result, Err(PlutusError::CollectError(m)) if m.contains("ReferenceInputsNotSupported")),
+            "{result:?}"
+        );
+        assert!(matches!(
+            phase2_admission_error(false, &result),
+            Some(ValidationError::Phase2CollectError(_))
+        ));
+    }
+
+    /// The same two cases on the parallel path block apply defaults to.
+    #[cfg(feature = "parallel-verification")]
+    #[test]
+    fn test_parallel_path_failing_script_does_not_mask_a_later_translation_failure() {
+        let (tx, utxo_set) =
+            build_failing_v2_then_v1_tx(dugite_primitives::era::Era::Babbage, true);
+        let outcomes = run_phase2_parallel(vec![captured_item(&tx, &utxo_set, 8)]);
+        assert!(
+            matches!(&outcomes[0].result, Err(PlutusError::CollectError(m)) if m.contains("ReferenceInputsNotSupported")),
+            "{:?}",
+            outcomes[0].result
+        );
+        let (tx, utxo_set) =
+            build_failing_v2_then_v1_tx(dugite_primitives::era::Era::Babbage, false);
+        let outcomes = run_phase2_parallel(vec![captured_item(&tx, &utxo_set, 8)]);
+        assert!(
+            matches!(&outcomes[0].result, Err(PlutusError::EvalFailed(_))),
+            "{:?}",
+            outcomes[0].result
+        );
     }
 }

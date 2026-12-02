@@ -363,6 +363,32 @@ pub fn eval_phase_two_raw_for_era<O: RedeemerObserver>(
     // doing so) the same TxInfo once per redeemer, which is O(n²) in the
     // redeemer count.
     let mut tx_info_cache = crate::eval_redeemer::TxInfoCache::new();
+    // COLLECT every script context BEFORE running any script. Haskell's
+    // `collectPlutusScriptsWithContext` builds all `PlutusWithContext` first
+    // (`Alonzo/Plutus/Evaluate.hs:142-184`) and `CollectErrors` rejects the tx whatever
+    // `isValid` says (`Babbage/Rules/Utxos.hs:142-143`, `205-206`). Translating lazily
+    // inside the evaluation loop let an earlier script that genuinely FAILS return before a
+    // later script's translation was ever tried, admitting an `is_valid = false` tx that
+    // Haskell rejects.
+    //
+    // Order: Haskell's `merge` folds `ltiScriptsUsed` left to right and, once one script
+    // has failed, never translates a later one (`gg (Right _) (Left cs) = Left cs`), so the
+    // translation error reported is the FIRST failing script's. `ltiScriptsUsed` follows
+    // `getConwayScriptsNeeded` (`Conway/UTxO.hs:67-73`): spending, withdrawing,
+    // certifying, minting, voting, proposing, each by ascending redeemer index.
+    let mut collect_order: Vec<&crate::redeemer_resolve::ResolvedRedeemer> =
+        resolved_redeemers.iter().collect();
+    collect_order.sort_by_key(|r| (collect_purpose_rank(&r.tag), r.index));
+    for resolved_r in collect_order {
+        crate::eval_redeemer::collect_redeemer_context(
+            &decoded.tx,
+            &resolved_triples,
+            resolved_r,
+            &slot_config,
+            &mut tx_info_cache,
+            major_pv,
+        )?;
+    }
     let mut results: Vec<RedeemerResult> = Vec::with_capacity(resolved_redeemers.len());
     for resolved_r in &resolved_redeemers {
         // The observer wants the raw redeemer CBOR — but the wire
@@ -469,6 +495,22 @@ pub fn eval_phase_two_raw_for_era<O: RedeemerObserver>(
         });
     }
     Ok(results)
+}
+
+/// Position of a redeemer's purpose in Haskell's `ScriptsNeeded` list
+/// (`getConwayScriptsNeeded`, `Conway/UTxO.hs:67-73`; Alonzo/Babbage
+/// `getAlonzoScriptsNeeded`, `Alonzo/UTxO.hs:318-322`, are the same without the last two).
+fn collect_purpose_rank(tag: &dugite_primitives::transaction::RedeemerTag) -> u8 {
+    use dugite_primitives::transaction::RedeemerTag;
+    match tag {
+        RedeemerTag::Spend => 0,
+        RedeemerTag::Reward => 1,
+        RedeemerTag::Cert => 2,
+        RedeemerTag::Mint => 3,
+        RedeemerTag::Vote => 4,
+        RedeemerTag::Propose => 5,
+        RedeemerTag::Guarding => 6,
+    }
 }
 
 /// Decode the wire-format inputs (`tx_cbor` + resolved-UTxO pairs + cost
