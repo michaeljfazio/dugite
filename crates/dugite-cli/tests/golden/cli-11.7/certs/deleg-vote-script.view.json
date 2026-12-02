@@ -1,0 +1,11 @@
+{
+    "Stake address delegation": {
+        "delegatee": {
+            "DRep": "drep-scriptHash-d441227553a0f1a965fee7d60a0f724b368dd1bddbc208730fccebcf",
+            "delegatee type": "vote"
+        },
+        "stake credential": {
+            "keyHash": "de798a883255564bcdf1a8537049d13868955156587101e656e5c509"
+        }
+    }
+}

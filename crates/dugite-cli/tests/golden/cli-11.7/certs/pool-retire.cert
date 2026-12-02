@@ -1,0 +1,5 @@
+{
+    "type": "Certificate",
+    "description": "Stake Pool Retirement Certificate",
+    "cborHex": "8304581c0e3db30dad9581dbce566e8d3c0d58273f0cc293a1d5e3796acf35f119012c"
+}

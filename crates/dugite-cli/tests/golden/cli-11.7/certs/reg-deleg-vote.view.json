@@ -1,0 +1,12 @@
+{
+    "Stake address registration and delegation": {
+        "delegatee": {
+            "DRep": "drep-keyHash-0aed1b84109d5690eb5e43fefa329dac43ec02245bfeb39903d29e2f",
+            "delegatee type": "vote"
+        },
+        "deposit": 2000000,
+        "stake credential": {
+            "keyHash": "de798a883255564bcdf1a8537049d13868955156587101e656e5c509"
+        }
+    }
+}

@@ -1,0 +1,5 @@
+{
+    "type": "Certificate",
+    "description": "DRep Key Update Certificate",
+    "cborHex": "83128200581c0aed1b84109d5690eb5e43fefa329dac43ec02245bfeb39903d29e2ff6"
+}
