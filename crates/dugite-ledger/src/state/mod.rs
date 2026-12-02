@@ -3664,6 +3664,14 @@ pub enum LedgerError {
     /// `eras::byron::apply_delegation_payload`'s doc).
     #[error("Byron {kind} signature verification failed at slot {slot}")]
     ByronSignatureInvalid { slot: u64, kind: String },
+    /// A Byron block's body does not match the proof its header carries
+    /// (`ValidateAll` mode only). Upstream's `validateHeaderMatchesBody`
+    /// (`Cardano.Chain.Block.Validation`) raises `DelegationProofValidationError`,
+    /// `UTxOProofValidationError` or `UpdateProofValidationError`; `part`
+    /// names which. Block-fatal: the header is honest but the body was
+    /// substituted, so the block is invalid on every Haskell node.
+    #[error("Byron block body proof mismatch at slot {slot}: {part} (ChainValidationProofValidationError)")]
+    ByronBodyProofMismatch { slot: u64, part: &'static str },
 }
 
 #[cfg(test)]

@@ -1040,6 +1040,22 @@ impl LedgerState {
             }
         }
 
+        // -- Byron BBODY: header body-proof binding (#1214, #1099) ----------
+        //
+        // `Cardano.Chain.Block.Validation::updateBody` runs
+        // `whenBlockValidation (validateBlockProofs b)` BEFORE the delegation,
+        // UTxO and update state transitions: the proof in the header must
+        // equal the proof recomputed from the body. Without it a peer can pair
+        // an honest header with a substituted body. `ValidateAll` only
+        // (`NoBlockValidation`, used for replay, skips it). Runs before the
+        // Byron tick below so a rejected block leaves no partial state.
+        // EBBs carry `byron == None` and have no such proof.
+        if mode == BlockValidationMode::ValidateAll && block.era == Era::Byron {
+            if let Some(aux) = block.byron.as_ref() {
+                crate::eras::byron::verify_body_proof(aux, block.slot().0)?;
+            }
+        }
+
         // Allocate a per-block diff to record all UTxO inserts and deletes.
         let mut block_diff = UtxoDiff::new();
 

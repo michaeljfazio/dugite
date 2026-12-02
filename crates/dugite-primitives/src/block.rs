@@ -321,6 +321,36 @@ pub struct ByronBlockAux {
     /// `updPayload`'s `votes` element — zero or more votes confirming a
     /// previously-registered proposal.
     pub upd_votes: Vec<ByronUpdVote>,
+    /// The body proof the block HEADER claims (header field 2), or `None`
+    /// when that field is not a well-formed `Proof` (`[[count, root, wits],
+    /// ssc, dlgHash, updHash]` with 32-byte hashes). Compared against
+    /// [`Self::recovered_body_proof`] by the ledger in `ValidateAll` mode
+    /// (`validateHeaderMatchesBody`); `None` is a mismatch there, never a
+    /// panic or a decode failure, so replay is unaffected.
+    pub claimed_body_proof: Option<ByronBodyProof>,
+    /// The body proof RECOMPUTED from this block's own body bytes
+    /// (`Cardano.Chain.Block.Proof::recoverProof`), always computed at decode
+    /// time from the exact wire spans.
+    pub recovered_body_proof: ByronBodyProof,
+}
+
+/// The parts of a Byron block-body proof that Haskell's
+/// `validateHeaderMatchesBody` compares (`Cardano.Chain.Block.Validation`).
+///
+/// The `ssc` element of the proof is NOT represented: upstream's
+/// `proofSsc = SscProof` is a constant and the comparison never reads it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ByronBodyProof {
+    /// `txpNumber` — the number of transactions in the tx payload.
+    pub tx_count: u64,
+    /// `txpRoot` — Merkle root over the transactions' raw bytes.
+    pub tx_root: Hash32,
+    /// `txpWitnessesHash` — hash of `0x9f ‖ raw witnesses ‖ 0xff`.
+    pub witnesses_hash: Hash32,
+    /// `proofDelegation` — hash of the raw `dlgPayload` span.
+    pub dlg_hash: Hash32,
+    /// `proofUpdate` — hash of the raw `updPayload` span.
+    pub upd_hash: Hash32,
 }
 
 /// One `dlg` element of a Byron block's `dlgPayload`

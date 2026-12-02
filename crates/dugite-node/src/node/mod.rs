@@ -610,13 +610,31 @@ pub(crate) fn undo_failed_block_apply(
     }
 }
 
+/// The Byron header <-> body binding for a Byron MAIN block:
+/// `Cardano.Chain.Block.Validation::validateHeaderMatchesBody`, as
+/// `Cardano.Chain.Byron.API.Common::abobMatchesBody` runs it at BlockFetch
+/// time. `None` for every block that has no Byron body proof (any other era,
+/// and an EBB, which upstream accepts without a body check).
+pub(crate) fn byron_body_proof_check(
+    block: &dugite_primitives::block::Block,
+) -> Option<Result<(), dugite_ledger::state::LedgerError>> {
+    if block.era != dugite_primitives::era::Era::Byron {
+        return None;
+    }
+    block
+        .byron
+        .as_ref()
+        .map(|aux| dugite_ledger::eras::byron::verify_body_proof(aux, block.slot().0))
+}
+
 /// Whether a block's body is proven to be the body its header commits to:
-/// a Shelley-based block whose raw bytes pass the header's body-hash check.
+/// a Shelley-based block whose raw bytes pass the header's body-hash check,
+/// or a Byron main block whose recomputed body proof equals its header's.
 ///
 /// Only then is a ledger failure a property of the block the header hash
 /// names, and only then may the hash enter the invalid-block cache. A Byron
-/// body (dugite does not check the Byron body proof) or a block without its
-/// raw bytes is never proven bound.
+/// EBB (no body proof exists) or a block without its raw bytes is never
+/// proven bound.
 pub(crate) fn body_bound_to_header(block: &dugite_primitives::block::Block) -> bool {
     block
         .raw_cbor
@@ -625,11 +643,14 @@ pub(crate) fn body_bound_to_header(block: &dugite_primitives::block::Block) -> b
 }
 
 /// As [`body_bound_to_header`], for `block` decoded from the stored bytes
-/// `cbor`. Byron bodies have no body hash, so they are never bound.
+/// `cbor`. A Byron body has no body hash: its binding is the body proof.
 pub(crate) fn stored_body_bound_to_header(
     block: &dugite_primitives::block::Block,
     cbor: &[u8],
 ) -> bool {
+    if let Some(proof) = byron_body_proof_check(block) {
+        return proof.is_ok();
+    }
     block.era.is_shelley_based()
         && dugite_consensus::praos::validate_block_body_hash(&block.header, cbor).is_ok()
 }
@@ -7406,6 +7427,25 @@ impl Node {
                                     break;
                                 }
                             }
+                            // A Byron main block whose stored body is not the one
+                            // its header's proof commits to: same handling.
+                            if let Some(Err(e)) = byron_body_proof_check(&fork_block) {
+                                warn!(
+                                    slot = fork_slot.0,
+                                    block = fork_block_no.0,
+                                    error = %e,
+                                    "Fork replay: Byron body proof verification failed — \
+                                     abandoning fork, discarding the stored copy \
+                                     (hash NOT blacklisted)"
+                                );
+                                self.discard_unbound_copy(
+                                    fork_block.header.header_hash,
+                                    &rollback_point,
+                                    WrongEraCulprit::StoredBytes(&cbor),
+                                )
+                                .await;
+                                break;
+                            }
 
                             // Full Praos header crypto on fork-replayed blocks too
                             // (cardano-node `updateChainDepState` parity). Each fork
@@ -7903,6 +7943,29 @@ impl Node {
                 }
                 body_bound_to_header = true;
             }
+        }
+        // Byron: `blockMatchesHeader` is `abobMatchesBody`
+        // (`Cardano.Chain.Byron.API.Common`), i.e. `validateHeaderMatchesBody`
+        // for a main block, and `True` for an EBB (no body proof exists).
+        // Same placement and consequence as the Shelley check above: before
+        // storage, the hash stays adoptable, the peer is faulted.
+        match byron_body_proof_check(&block) {
+            Some(Err(e)) => {
+                warn!(
+                    peer = %fetched.peer,
+                    slot = block_slot.0,
+                    block = block_number.0,
+                    hash = %block_hash.to_hex(),
+                    error = %e,
+                    "Byron block body does not match its header proof — rejecting the \
+                     block before storage (substitution / corruption), block hash NOT \
+                     marked invalid"
+                );
+                self.report_peer_fault(fetched.peer);
+                return;
+            }
+            Some(Ok(())) => body_bound_to_header = true,
+            None => {}
         }
 
         // Store in ChainDB via ChainSelQueue.
@@ -11742,6 +11805,8 @@ impl Node {
 
 #[cfg(test)]
 mod body_binding_tests;
+#[cfg(test)]
+mod byron_body_proof_tests;
 #[cfg(test)]
 mod era_tag_tests;
 #[cfg(test)]

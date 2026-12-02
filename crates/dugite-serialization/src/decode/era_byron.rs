@@ -64,8 +64,8 @@ use crate::decode::reader::Reader;
 use crate::error::SerializationError;
 use dugite_primitives::address::Address;
 use dugite_primitives::block::{
-    Block, BlockHeader, ByronBlockAux, ByronDlgCert, ByronParamsUpdate, ByronUpdProposal,
-    ByronUpdVote, OperationalCert, ProtocolVersion, VrfOutput,
+    Block, BlockHeader, ByronBlockAux, ByronBodyProof, ByronDlgCert, ByronParamsUpdate,
+    ByronUpdProposal, ByronUpdVote, OperationalCert, ProtocolVersion, VrfOutput,
 };
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::{blake2b_256, Hash32};
@@ -635,6 +635,88 @@ fn read_byron_upd_payload(
 }
 
 // ============================================================================
+// Byron body proof (header <-> body binding)
+// ============================================================================
+
+/// Largest power of two strictly smaller than `n` (`Merkle.hs::powerOfTwo`):
+/// an exact power of two is halved, anything else is rounded down to its
+/// highest set bit. `n >= 2` here (a single leaf never splits).
+fn merkle_power_of_two(n: usize) -> usize {
+    if n & (n - 1) == 0 {
+        n >> 1
+    } else {
+        1usize << (usize::BITS - 1 - n.leading_zeros())
+    }
+}
+
+/// `Cardano.Chain.Common.Merkle::mkMerkleTreeDecoded` + `mtRoot` over
+/// already-hashed leaves. `leaves[i] = blake2b_256(0x00 || raw_tx_i)`
+/// (`mkLeafDecoded`); a branch is `blake2b_256(0x01 || left || right)`
+/// (`mkRoot`); an empty tree's root is `blake2b_256("")` (`emptyHash`).
+fn byron_merkle_root(leaves: &[Hash32]) -> Hash32 {
+    fn go(leaves: &[Hash32]) -> Hash32 {
+        if leaves.len() == 1 {
+            return leaves[0];
+        }
+        let i = merkle_power_of_two(leaves.len());
+        let (l, r) = leaves.split_at(i);
+        let (l, r) = (go(l), go(r));
+        let mut buf = [0u8; 65];
+        buf[0] = 0x01;
+        buf[1..33].copy_from_slice(l.as_bytes());
+        buf[33..].copy_from_slice(r.as_bytes());
+        blake2b_256(&buf)
+    }
+    if leaves.is_empty() {
+        blake2b_256(&[])
+    } else {
+        go(leaves)
+    }
+}
+
+/// `blake2b_256(0x00 || raw_tx)` -- `mkLeafDecoded` over the transaction's own
+/// annotated span.
+fn byron_merkle_leaf(raw_tx: &[u8]) -> Hash32 {
+    let mut buf = Vec::with_capacity(1 + raw_tx.len());
+    buf.push(0x00);
+    buf.extend_from_slice(raw_tx);
+    blake2b_256(&buf)
+}
+
+/// Decode the header's claimed body proof (`Proof`, `Proof.hs` `DecCBOR`):
+/// `array(4) [array(3) [uint count, bytes32 root, bytes32 witnessesHash],
+/// ssc, bytes32 delegation, bytes32 update]`. `ssc` is skipped -- the
+/// comparison never reads it (`proofSsc = SscProof` is a constant).
+///
+/// Returns `None` for anything else; the caller treats `None` as a mismatch
+/// in validating mode only.
+fn read_claimed_body_proof(raw: &[u8]) -> Option<ByronBodyProof> {
+    let mut r = Reader::new(raw);
+    if !matches!(r.read_array_header().ok()?, Some(4)) {
+        return None;
+    }
+    if !matches!(r.read_array_header().ok()?, Some(3)) {
+        return None;
+    }
+    let tx_count = r.read_uint().ok()?;
+    let tx_root = read_hash32(&mut r).ok()?;
+    let witnesses_hash = read_hash32(&mut r).ok()?;
+    r.skip().ok()?; // ssc
+    let dlg_hash = read_hash32(&mut r).ok()?;
+    let upd_hash = read_hash32(&mut r).ok()?;
+    if r.position() != raw.len() {
+        return None;
+    }
+    Some(ByronBodyProof {
+        tx_count,
+        tx_root,
+        witnesses_hash,
+        dlg_hash,
+        upd_hash,
+    })
+}
+
+// ============================================================================
 // Byron main block decoder
 // ============================================================================
 
@@ -680,8 +762,9 @@ pub fn decode_byron_main_block(
     let prev_hash = read_hash32(&mut r)?;
     let prev_hash_raw = r.slice_from(prev_hash_start).to_vec();
 
-    // field 2: body_proof — span captured, value otherwise unused (the
-    // header-body proof binding check, §2.3, is tier B / out of scope).
+    // field 2: body_proof -- span captured; decoded below into
+    // `claimed_body_proof` for the header-body binding check
+    // (`validateHeaderMatchesBody`).
     let body_proof_start = r.position();
     r.skip()?;
     let body_proof_raw = r.slice_from(body_proof_start).to_vec();
@@ -789,6 +872,11 @@ pub fn decode_byron_main_block(
 
     // tx_payload: array of TxPayload
     // TxPayload = [tx_KeepRaw, witness_KeepRaw]
+    //
+    // Body-proof inputs (`recoverTxProof`): one Merkle leaf per tx's raw span,
+    // and the witnesses' raw spans for the `0x9f .. 0xff` hash.
+    let mut merkle_leaves: Vec<Hash32> = Vec::new();
+    let mut witnesses_buf: Vec<u8> = vec![0x9f];
     let transactions = r.read_array(|r| {
         // TxPayload = [tx, witness]
         let tp_arr = r.read_array_header()?;
@@ -805,14 +893,33 @@ pub fn decode_byron_main_block(
         let witness_start = r.position();
         r.skip()?;
         let raw_witness = r.slice_from(witness_start);
+        merkle_leaves.push(byron_merkle_leaf(raw_tx));
+        witnesses_buf.extend_from_slice(raw_witness);
         decode_byron_tx(raw_tx, raw_witness)
     })?;
+    witnesses_buf.push(0xff);
+    let tx_count = transactions.len() as u64;
 
     // ssc — dead subsystem, no oracle output; stays skipped (design doc §3.6).
     r.skip()?;
     // dlgPayload / updPayload (#1084) — decoded into `ByronBlockAux`.
+    let dlg_start = r.position();
     let dlg_certs = read_byron_dlg_payload(&mut r)?;
+    let dlg_raw = r.slice_from(dlg_start);
+    let upd_start = r.position();
     let (upd_proposal, upd_votes) = read_byron_upd_payload(&mut r)?;
+    let upd_raw = r.slice_from(upd_start);
+
+    // `recoverProof` (`Block/Proof.hs`): every element hashes its own wire
+    // span -- `hashDecoded`, not a re-encode.
+    let recovered_body_proof = ByronBodyProof {
+        tx_count,
+        tx_root: byron_merkle_root(&merkle_leaves),
+        witnesses_hash: blake2b_256(&witnesses_buf),
+        dlg_hash: blake2b_256(dlg_raw),
+        upd_hash: blake2b_256(upd_raw),
+    };
+    let claimed_body_proof = read_claimed_body_proof(&body_proof_raw);
 
     // -------------------------------------------------------------------------
     // 3. Extra (skip)
@@ -874,6 +981,8 @@ pub fn decode_byron_main_block(
         dlg_certs,
         upd_proposal,
         upd_votes,
+        claimed_body_proof,
+        recovered_body_proof,
     };
 
     Ok(Block {
@@ -1086,6 +1195,105 @@ pub(crate) fn decode_byron_tx_standalone(cbor: &[u8]) -> Result<Transaction, Ser
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // -----------------------------------------------------------------------
+    // Body-proof Merkle tree (`Cardano.Chain.Common.Merkle`)
+    // -----------------------------------------------------------------------
+
+    fn leaf(i: u8) -> Hash32 {
+        byron_merkle_leaf(&[i])
+    }
+
+    fn branch(l: Hash32, r: Hash32) -> Hash32 {
+        let mut b = vec![0x01];
+        b.extend_from_slice(l.as_bytes());
+        b.extend_from_slice(r.as_bytes());
+        blake2b_256(&b)
+    }
+
+    /// Haskell's `powerOfTwo` doc: `powerOfTwo 64 == 32`, `powerOfTwo 65 == 64`.
+    #[test]
+    fn merkle_power_of_two_is_strictly_smaller() {
+        assert_eq!(merkle_power_of_two(2), 1);
+        assert_eq!(merkle_power_of_two(3), 2);
+        assert_eq!(merkle_power_of_two(4), 2);
+        assert_eq!(merkle_power_of_two(5), 4);
+        assert_eq!(merkle_power_of_two(64), 32);
+        assert_eq!(merkle_power_of_two(65), 64);
+    }
+
+    /// Hand-built trees: `mkMerkleTree'` splits at `powerOfTwo len`, so the
+    /// LEFT subtree is the largest power of two strictly below the count.
+    #[test]
+    fn merkle_root_has_the_haskell_shape() {
+        let l: Vec<Hash32> = (0..9u8).map(leaf).collect();
+        // empty: `emptyHash = hashRaw mempty`
+        assert_eq!(byron_merkle_root(&[]), blake2b_256(&[]));
+        // one leaf is its own root (`go _ [x] = leafBuilder x`)
+        assert_eq!(byron_merkle_root(&l[..1]), l[0]);
+        assert_eq!(byron_merkle_root(&l[..2]), branch(l[0], l[1]));
+        // 3 = 2 + 1
+        assert_eq!(byron_merkle_root(&l[..3]), branch(branch(l[0], l[1]), l[2]));
+        // 4 = 2 + 2
+        let b01 = branch(l[0], l[1]);
+        let b23 = branch(l[2], l[3]);
+        assert_eq!(byron_merkle_root(&l[..4]), branch(b01, b23));
+        // 5 = 4 + 1
+        assert_eq!(byron_merkle_root(&l[..5]), branch(branch(b01, b23), l[4]));
+        // 6 = 4 + 2
+        assert_eq!(
+            byron_merkle_root(&l[..6]),
+            branch(branch(b01, b23), branch(l[4], l[5]))
+        );
+        // 7 = 4 + 3
+        assert_eq!(
+            byron_merkle_root(&l[..7]),
+            branch(branch(b01, b23), branch(branch(l[4], l[5]), l[6]))
+        );
+        // 9 = 8 + 1
+        let b45 = branch(l[4], l[5]);
+        let b67 = branch(l[6], l[7]);
+        assert_eq!(
+            byron_merkle_root(&l[..9]),
+            branch(branch(branch(b01, b23), branch(b45, b67)), l[8])
+        );
+    }
+
+    /// A leaf is `blake2b_256(0x00 || raw)`, a branch `blake2b_256(0x01 || l || r)`.
+    #[test]
+    fn merkle_leaf_and_branch_carry_their_domain_tags() {
+        assert_eq!(byron_merkle_leaf(b"abc"), blake2b_256(b"\x00abc"));
+    }
+
+    /// The claimed proof decodes only from the exact `Proof` shape.
+    #[test]
+    fn claimed_body_proof_decodes_exact_shape_only() {
+        let h = |b: u8| cbor_bytes(&[b; 32]);
+        let tx_proof = cbor_arr3(&cbor_uint(7), &h(1), &h(2));
+        let ok = {
+            let mut v = vec![0x84u8];
+            v.extend(&tx_proof);
+            v.extend(cbor_uint(0)); // ssc: skipped
+            v.extend(h(3));
+            v.extend(h(4));
+            v
+        };
+        let p = read_claimed_body_proof(&ok).expect("decodes");
+        assert_eq!(p.tx_count, 7);
+        assert_eq!(p.tx_root.as_bytes(), &[1u8; 32]);
+        assert_eq!(p.witnesses_hash.as_bytes(), &[2u8; 32]);
+        assert_eq!(p.dlg_hash.as_bytes(), &[3u8; 32]);
+        assert_eq!(p.upd_hash.as_bytes(), &[4u8; 32]);
+
+        // trailing bytes, a short hash, the wrong arity: all `None`, never a panic
+        let mut trailing = ok.clone();
+        trailing.push(0);
+        assert!(read_claimed_body_proof(&trailing).is_none());
+        assert!(read_claimed_body_proof(&ok[..ok.len() - 1]).is_none());
+        assert!(read_claimed_body_proof(&cbor_uint(0)).is_none());
+        assert!(read_claimed_body_proof(&[]).is_none());
+        assert!(read_claimed_body_proof(&cbor_arr2(&tx_proof, &h(3))).is_none());
+    }
 
     // -----------------------------------------------------------------------
     // Helper: encode a 2-element CBOR array  [a, b]

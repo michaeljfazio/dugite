@@ -1653,6 +1653,20 @@ impl Node {
                     }
                 }
 
+                // Byron main block: the header's body proof must match the
+                // body (`abobMatchesBody`), the same gate as above.
+                if let Some(Err(e)) = crate::node::byron_body_proof_check(block) {
+                    error!(
+                        slot = block.slot().0,
+                        block_no = block.block_number().0,
+                        hash = %block.hash().to_hex(),
+                        error = %e,
+                        "Bulk apply: Byron block body proof verification failed — \
+                         stopping batch (substitution / corruption)"
+                    );
+                    break;
+                }
+
                 let ledger_mode = if strict {
                     BlockValidationMode::ValidateAll
                 } else {
@@ -3030,9 +3044,11 @@ impl Node {
                             // one its header commits to must not be applied
                             // under the honest hash; drop the copy (the hash
                             // stays adoptable) and keep the chain at its parent.
-                            // A Byron body proof is not checked by dugite.
+                            // A Byron main block's body must match its header's
+                            // body proof (`abobMatchesBody`) the same way.
                             if validate
-                                && block.era.is_shelley_based()
+                                && (block.era.is_shelley_based()
+                                    || crate::node::byron_body_proof_check(&block).is_some())
                                 && !crate::node::body_bound_to_header(&block)
                             {
                                 let parent_point = self.ledger_state.read().await.tip.point.clone();

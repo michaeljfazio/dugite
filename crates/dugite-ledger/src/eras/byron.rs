@@ -1193,6 +1193,43 @@ pub fn verify_block_signature(
     Ok(())
 }
 
+/// Byron `validateHeaderMatchesBody` (`Cardano.Chain.Block.Validation`,
+/// reached from `updateBody` via `whenBlockValidation (validateBlockProofs b)`):
+/// the proof in the block header must equal the proof recomputed from the
+/// block's own body. Checked in this order, first failure wins:
+/// delegation hash, then the tx proof (count, Merkle root, witnesses hash),
+/// then the update hash. The ssc proof is never compared upstream
+/// (`proofSsc = SscProof` is a constant), and neither is it here.
+///
+/// A header whose proof does not decode (`claimed_body_proof == None`) is
+/// reported as a UTxO-proof mismatch; upstream would fail to decode the header
+/// at all, which is block-fatal too.
+///
+/// `ValidateAll` only: upstream's `whenBlockValidation` skips this under
+/// `NoBlockValidation`, which is what `reapplyBlock` (replay of blocks already
+/// validated) uses.
+pub fn verify_body_proof(aux: &ByronBlockAux, slot: u64) -> Result<(), LedgerError> {
+    let mismatch = |part: &'static str| LedgerError::ByronBodyProofMismatch { slot, part };
+    let claimed = aux
+        .claimed_body_proof
+        .as_ref()
+        .ok_or_else(|| mismatch("header body proof is malformed (UTxOProofValidationError)"))?;
+    let recovered = &aux.recovered_body_proof;
+    if claimed.dlg_hash != recovered.dlg_hash {
+        return Err(mismatch("DelegationProofValidationError"));
+    }
+    if claimed.tx_count != recovered.tx_count
+        || claimed.tx_root != recovered.tx_root
+        || claimed.witnesses_hash != recovered.witnesses_hash
+    {
+        return Err(mismatch("UTxOProofValidationError"));
+    }
+    if claimed.upd_hash != recovered.upd_hash {
+        return Err(mismatch("UpdateProofValidationError"));
+    }
+    Ok(())
+}
+
 /// `floor(srMinThd/1e15 * numGenKeys)` (`ProtocolParameters.hs:217`,
 /// `upAdptThd`) — the confirmation/endorsement threshold. Integer floor of
 /// an exact rational; no floats. On mainnet/preprod/preview,
@@ -4209,6 +4246,18 @@ mod byron_update_state_tests {
             dlg_certs: Vec::new(),
             upd_proposal: None,
             upd_votes: Vec::new(),
+            claimed_body_proof: Some(zero_body_proof()),
+            recovered_body_proof: zero_body_proof(),
+        }
+    }
+
+    fn zero_body_proof() -> dugite_primitives::block::ByronBodyProof {
+        dugite_primitives::block::ByronBodyProof {
+            tx_count: 0,
+            tx_root: Hash32::ZERO,
+            witnesses_hash: Hash32::ZERO,
+            dlg_hash: Hash32::ZERO,
+            upd_hash: Hash32::ZERO,
         }
     }
 
