@@ -660,10 +660,12 @@ pub fn convert_validation_error(
             script_hashes: hashes,
         },
         VE::InvalidWitnessSignature(vkey) => TxValidationError::InvalidWitnessSignature { vkey },
-        VE::NetworkMismatch { expected, actual } => TxValidationError::NetworkMismatch {
-            expected: format!("{expected:?}"),
-            actual: format!("{actual:?}"),
-        },
+        VE::WrongNetworkInTxBody { expected, supplied } => {
+            TxValidationError::WrongNetworkInTxBody {
+                expected: network_id_to_wire(expected),
+                supplied: network_id_to_wire(supplied),
+            }
+        }
         VE::AuxiliaryDataHashWithoutData => TxValidationError::AuxiliaryDataHashWithoutData,
         VE::AuxiliaryDataWithoutHash => TxValidationError::AuxiliaryDataWithoutHash,
         VE::BlockExUnitsExceeded {
@@ -912,15 +914,6 @@ pub fn convert_validation_error(
                 expected: minimum,
             }
         }
-        VE::PoolRewardAccountWrongNetwork {
-            expected,
-            actual,
-            pool_id,
-        } => TxValidationError::WrongNetworkPOOL {
-            expected: network_id_to_wire(expected),
-            supplied: network_id_to_wire(actual),
-            pool_id,
-        },
         VE::AuxiliaryDataHashMismatch { declared, computed } => {
             TxValidationError::ConflictingMetadataHashUTXOW {
                 supplied: declared,

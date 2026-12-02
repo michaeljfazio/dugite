@@ -2257,6 +2257,22 @@ impl LedgerState {
         self.shelley_transition_epoch = shelley_transition_epoch;
         self.byron_epoch_length = byron_epoch_length;
         self.network_magic = network_magic;
+        // The ledger's network (Haskell `Globals.networkId`), read by the UTXO
+        // rules `WrongNetwork`, `WrongNetworkWithdrawal` and
+        // `WrongNetworkInTxBody` and the POOL rule `WrongNetworkPOOL`. Every
+        // startup path calls this setter, so the network is configured
+        // wherever block apply runs. Derived from the magic exactly as the
+        // mempool's validator derives it (only mainnet's magic is Mainnet).
+        // Before this, only the Haskell-snapshot import set it, so a node
+        // synced from genesis or from its own snapshot skipped every one of
+        // those rules in block apply.
+        self.node_network = Some(
+            if network_magic == dugite_primitives::network::NetworkId::Mainnet.magic() {
+                dugite_primitives::network::NetworkId::Mainnet
+            } else {
+                dugite_primitives::network::NetworkId::Testnet
+            },
+        );
         debug!(
             "Ledger: Shelley transition at epoch {}, byron_epoch_len={}, network_magic={}",
             shelley_transition_epoch, byron_epoch_length, network_magic,

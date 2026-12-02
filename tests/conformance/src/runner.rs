@@ -168,7 +168,25 @@ fn run_utxo_test(vector_path: &str, vector: &ConformanceTestVector) -> Conforman
     let tx_size = test_tx.tx_size;
 
     // Run Dugite validation
-    let validation_result = validate_transaction(&tx, &utxo_set, &params, env.slot, tx_size, None);
+    let validation_result = match env.network_id {
+        None => validate_transaction(&tx, &utxo_set, &params, env.slot, tx_size, None),
+        Some(n) => {
+            let network = if n == 0 {
+                dugite_primitives::network::NetworkId::Testnet
+            } else {
+                dugite_primitives::network::NetworkId::Mainnet
+            };
+            dugite_ledger::validation::validate_transaction_with_context(
+                &tx,
+                &utxo_set,
+                &params,
+                env.slot,
+                tx_size,
+                None,
+                dugite_ledger::validation::ValidationContext::default().with_network(network),
+            )
+        }
+    };
 
     // Filter out witness-related errors: UTXO conformance tests exercise the UTXO
     // ledger rule which does not include witness checking (that is the UTXOW rule).
@@ -341,7 +359,7 @@ fn categorize_validation_error(error: &dugite_ledger::ValidationError) -> String
         ValidationError::InvalidMint => "InvalidMint".to_string(),
         ValidationError::DuplicateInput(_) => "DuplicateInput".to_string(),
         ValidationError::OutputValueTooLarge { .. } => "OutputValueTooLarge".to_string(),
-        ValidationError::NetworkMismatch { .. } => "NetworkMismatch".to_string(),
+        ValidationError::WrongNetworkInTxBody { .. } => "WrongNetworkInTxBody".to_string(),
         ValidationError::AuxiliaryDataHashWithoutData => "AuxiliaryDataHashWithoutData".to_string(),
         ValidationError::AuxiliaryDataWithoutHash => "AuxiliaryDataWithoutHash".to_string(),
         ValidationError::ReferenceInputOverlapsInput(_) => {

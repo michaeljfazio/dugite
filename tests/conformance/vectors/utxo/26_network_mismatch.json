@@ -1,6 +1,6 @@
 {
   "rule": "UTXO",
-  "description": "Transaction network_id is testnet (0) but output address uses mainnet (1)",
+  "description": "Transaction network_id is testnet (0) on a mainnet ledger (Haskell WrongNetworkInTxBody); the mainnet output is on the ledger's network",
   "environment": {
     "slot": 1000,
     "protocol_params": {
@@ -19,7 +19,8 @@
       "gov_action_deposit": 100000000000,
       "min_fee_ref_script_cost_per_byte": 15
     },
-    "treasury": 0
+    "treasury": 0,
+    "network_id": 1
   },
   "input_state": {
     "utxo": [
@@ -76,6 +77,6 @@
   },
   "expected_output": {
     "type": "failure",
-    "errors": ["NetworkMismatch"]
+    "errors": ["WrongNetworkInTxBody"]
   }
 }

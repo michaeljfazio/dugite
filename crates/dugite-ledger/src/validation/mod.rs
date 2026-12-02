@@ -1076,11 +1076,6 @@ pub enum ValidationError {
     NativeScriptFailed { hashes: Vec<String> },
     #[error("Witness signature verification failed for vkey: {0}")]
     InvalidWitnessSignature(String),
-    #[error("Output address network mismatch: expected {expected:?}, got {actual:?}")]
-    NetworkMismatch {
-        expected: dugite_primitives::network::NetworkId,
-        actual: dugite_primitives::network::NetworkId,
-    },
     #[error("Auxiliary data hash declared but no auxiliary data present")]
     AuxiliaryDataHashWithoutData,
     #[error("Auxiliary data present but no auxiliary data hash in tx body")]
@@ -2195,29 +2190,22 @@ pub enum ValidationError {
         /// Declared margin denominator.
         denominator: u64,
     },
-    /// Alonzo+ POOL rule: pool registration reward account network must match the
-    /// network ID declared in the transaction body.
+    /// Alonzo+ UTXO rule: the network id declared in the transaction body
+    /// (key 15) is not the ledger's network.
     ///
-    /// When a transaction body carries a `network_id` field (Alonzo+), every pool
-    /// registration certificate's reward account must be on the same network.
-    /// Mixing networks (e.g., a testnet reward account in a mainnet transaction)
-    /// is rejected as `WrongNetworkInTxBody`.
-    ///
-    /// Reference: Haskell `WrongNetworkInTxBody` in
-    /// `cardano-ledger-alonzo:Cardano.Ledger.Alonzo.Rules.Utxo`.
+    /// Reference: Haskell `WrongNetworkInTxBody (Mismatch RelEQ Network)`,
+    /// raised by `validateWrongNetworkInTxBody` in
+    /// `eras/alonzo/impl/src/Cardano/Ledger/Alonzo/Rules/Utxo.hs`. A UTXO
+    /// failure, so it applies to both `is_valid` tags.
     #[error(
-        "Pool registration rejected: reward account network {actual:?} does not match \
-         transaction network {expected:?} (WrongNetworkInTxBody)"
+        "Transaction body network id {supplied:?} does not match ledger network {expected:?} \
+         (WrongNetworkInTxBody)"
     )]
-    PoolRewardAccountWrongNetwork {
+    WrongNetworkInTxBody {
+        /// The ledger's network (Haskell `mismatchExpected`).
         expected: dugite_primitives::network::NetworkId,
-        actual: dugite_primitives::network::NetworkId,
-        /// Hex-encoded 28-byte operator key hash of the offending pool.
-        ///
-        /// Carried because Haskell's counterpart is `WrongNetworkPOOL
-        /// (Mismatch Network) (KeyHash StakePool)` — the pool id is part of
-        /// the wire shape, so an error without it cannot be encoded (#979).
-        pool_id: String,
+        /// The network declared in the body (Haskell `mismatchSupplied`).
+        supplied: dugite_primitives::network::NetworkId,
     },
     /// Pool registration: reward account has wrong length.
     ///
@@ -2251,8 +2239,7 @@ pub enum ValidationError {
     /// Output address network does not match the node's configured network.
     ///
     /// Every transaction output address must be on the same network as the node.
-    /// This is an unconditional check (unlike Rule 5b which only fires when the
-    /// tx body carries a `network_id` field).
+    /// This is an unconditional check.
     ///
     /// Reference: Haskell `WrongNetwork` in
     /// `cardano-ledger-shelley:Cardano.Ledger.Shelley.Rules.Utxo`.
@@ -2689,7 +2676,6 @@ impl ValidationError {
             | Self::ProposalDepositIncorrect { .. }
             | Self::VrfKeyHashAlreadyRegistered { .. }
             | Self::StakePoolCostTooLow { .. }
-            | Self::PoolRewardAccountWrongNetwork { .. }
             | Self::InvalidGuardrailsScriptHash { .. }
             | Self::PoolMedataHashTooBig { .. }
             | Self::MIRCertificateTooLateInEpoch { .. }
@@ -2731,7 +2717,7 @@ impl ValidationError {
             | Self::DuplicateInput(..)
             | Self::NativeScriptFailed { .. }
             | Self::InvalidWitnessSignature(..)
-            | Self::NetworkMismatch { .. }
+            | Self::WrongNetworkInTxBody { .. }
             | Self::AuxiliaryDataHashWithoutData
             | Self::AuxiliaryDataWithoutHash
             | Self::BlockExUnitsExceeded { .. }

@@ -371,10 +371,6 @@ pub enum TxValidationError {
     InvalidWitnessSignature {
         vkey: String,
     },
-    NetworkMismatch {
-        expected: String,
-        actual: String,
-    },
     AuxiliaryDataHashWithoutData,
     AuxiliaryDataWithoutHash,
     BlockExUnitsExceeded {
@@ -1025,6 +1021,15 @@ pub enum TxValidationError {
         supplied: String,
         /// Hex-encoded hash recomputed over the auxiliary data.
         expected: String,
+    },
+    /// `WrongNetworkInTxBody` (Conway UTXO tag 16) —
+    /// `ToGroup (swapMismatch mm)`: FLATTENED and SWAPPED, so
+    /// `array(3)[16, expected, supplied]`.
+    WrongNetworkInTxBody {
+        /// Network the ledger is configured for (`mismatchExpected`).
+        expected: u8,
+        /// Network declared in the transaction body (`mismatchSupplied`).
+        supplied: u8,
     },
     /// `WrongNetwork` (UTXO tag 7) — `Network` then `Set Addr`.
     ///

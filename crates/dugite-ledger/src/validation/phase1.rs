@@ -1539,56 +1539,6 @@ pub(super) fn run_phase1_rules(
     }
 
     // ------------------------------------------------------------------
-    // Rule 1i: Pool reward account network must match transaction network_id
-    //          (Haskell `WrongNetworkInTxBody`, Alonzo+)
-    //
-    // When the transaction body declares a `network_id` (Alonzo and later),
-    // every pool registration certificate's reward account must be on the
-    // same network. The network is encoded in bit 0 of the reward account
-    // header byte: 0 = testnet, 1 = mainnet.
-    //
-    // This mirrors Rule 5b (output address network check) but applies to the
-    // pool reward account embedded in the certificate. A pool that registers
-    // with a testnet reward account on mainnet would allow its operator
-    // rewards to be sent to the wrong network, so this is a correctness check.
-    //
-    // Reference: Haskell `WrongNetworkInTxBody` in
-    // `cardano-ledger-alonzo:Cardano.Ledger.Alonzo.Rules.Utxo`.
-    // ------------------------------------------------------------------
-    if let Some(tx_network_id) = body.network_id.filter(|_| cert_gov_rules_run) {
-        let expected_network = if tx_network_id == 0 {
-            dugite_primitives::network::NetworkId::Testnet
-        } else {
-            dugite_primitives::network::NetworkId::Mainnet
-        };
-        for cert in &body.certificates {
-            if let Certificate::PoolRegistration(pool_params) = cert {
-                // Reward account format: header_byte || 28-byte credential hash.
-                // Bit 0 of the header encodes the network: 0 = testnet, 1 = mainnet.
-                // Length is already checked in Rule 1i-pre above; skip here if bad.
-                if let Some(header) = pool_params.reward_account.first() {
-                    let network_bit = header & 0x01;
-                    let actual_network = if network_bit == 0 {
-                        dugite_primitives::network::NetworkId::Testnet
-                    } else {
-                        dugite_primitives::network::NetworkId::Mainnet
-                    };
-                    if actual_network != expected_network {
-                        errors.push(ValidationError::PoolRewardAccountWrongNetwork {
-                            expected: expected_network,
-                            actual: actual_network,
-                            pool_id: pool_params.operator.to_hex(),
-                        });
-                        // Report once per transaction — multiple pools with wrong
-                        // network are caught by the same error.
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    // ------------------------------------------------------------------
     // Rule 2: All inputs must exist in the UTxO set
     //
     // At PV < 9 the wire decoder does not dedup the raw `Vec` of inputs —
@@ -1911,32 +1861,9 @@ pub(super) fn run_phase1_rules(
     }
 
     // ------------------------------------------------------------------
-    // Rule 5b: Network ID consistency
-    // ------------------------------------------------------------------
-    if let Some(tx_network_id) = body.network_id {
-        let expected_network = if tx_network_id == 0 {
-            dugite_primitives::network::NetworkId::Testnet
-        } else {
-            dugite_primitives::network::NetworkId::Mainnet
-        };
-        for output in &body.outputs {
-            if let Some(addr_network) = output.address.network_id() {
-                if addr_network != expected_network {
-                    errors.push(ValidationError::NetworkMismatch {
-                        expected: expected_network,
-                        actual: addr_network,
-                    });
-                    break;
-                }
-            }
-        }
-    }
-
-    // ------------------------------------------------------------------
     // Rule 5c: Unconditional output address network check
     //
-    // Unlike Rule 5b (which fires only when `tx.body.network_id` is set),
-    // this check applies unconditionally using the node's configured network
+    // Applies unconditionally using the node's configured network
     // (Haskell's `Globals.networkId`).  Every output address with a parseable
     // network tag must be on the node's network.
     //
@@ -2041,6 +1968,52 @@ pub(super) fn run_phase1_rules(
                 expected: expected_net,
                 actual,
                 accounts: wrong_accounts,
+            });
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Rule 5e: The body's declared network id must be the ledger's network
+    //          (Haskell `WrongNetworkInTxBody`, Alonzo+)
+    //
+    // cardano-ledger 95b369053fd3,
+    // `eras/alonzo/impl/src/Cardano/Ledger/Alonzo/Rules/Utxo.hs` L449-459:
+    //
+    //   validateWrongNetworkInTxBody netId txBody =
+    //     case txBody ^. networkIdTxBodyL of
+    //       SNothing -> pure ()
+    //       SJust bid ->
+    //         failureUnless (netId == bid) $
+    //           WrongNetworkInTxBody Mismatch {mismatchSupplied = bid, mismatchExpected = netId}
+    //
+    // `netId` is `Globals.networkId`, the ledger's network. The UTXO rule runs
+    // it right after `WrongNetwork` and `WrongNetworkWithdrawal` and before
+    // `MaxTxSizeUTxO` (Alonzo `Utxo.hs` L566-576; Babbage `Utxo.hs` L411-421,
+    // which Conway runs via `Babbage.babbageUtxoValidation`), hence its place
+    // here. UTXO is not gated on `isValid`, so this runs for both tags. Only
+    // Alonzo+ bodies carry a network id (key 15); earlier ones decode to `None`.
+    //
+    // This replaces two rules with no Haskell counterpart that compared the
+    // body's network id with the OUTPUT addresses (`NetworkMismatch`) and with
+    // pool reward accounts (`PoolRewardAccountWrongNetwork`). Haskell compares
+    // each of those with the ledger's network only (`WrongNetwork`, Rule 5c;
+    // `WrongNetworkPOOL`, Rule 5d-pool). Since `Network` has two values, any
+    // disagreement between the body and an address means one of them differs
+    // from the ledger's network, so the Haskell rules already refuse every tx
+    // the old ones did, with Haskell's failures.
+    // ------------------------------------------------------------------
+    if let (Some(expected_net), Some(body_net)) = (node_network, body.network_id) {
+        // The decoder admits only 0 and 1 (`read_network_id`), as Haskell's
+        // `Network` decoder does.
+        let supplied = if body_net == 0 {
+            dugite_primitives::network::NetworkId::Testnet
+        } else {
+            dugite_primitives::network::NetworkId::Mainnet
+        };
+        if supplied != expected_net {
+            errors.push(ValidationError::WrongNetworkInTxBody {
+                expected: expected_net,
+                supplied,
             });
         }
     }
@@ -4845,18 +4818,52 @@ mod tests {
         );
     }
 
+    /// Phase-1 failures of `tx` on a ledger configured for `network`.
+    fn errors_on_network(
+        tx: &Transaction,
+        utxo_set: &UtxoSet,
+        params: &ProtocolParameters,
+        network: NetworkId,
+    ) -> Vec<ValidationError> {
+        validate_transaction_with_pools(
+            tx,
+            utxo_set,
+            params,
+            100,
+            300,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(network),
+            None,
+            None,
+            None,
+            None, // constitution_script_hash
+            None, // vote_delegations
+        )
+        .err()
+        .unwrap_or_default()
+    }
+
     // -----------------------------------------------------------------------
-    // Test 43 — Rule 1i: pool reward account network mismatch
+    // Test 43 — a pool reward account on the wrong network is Haskell's
+    // `WrongNetworkPOOL` (reward account vs the LEDGER's network). The body's
+    // network id is compared with the ledger's network only
+    // (`WrongNetworkInTxBody`), never with the reward account.
     // -----------------------------------------------------------------------
     #[test]
-    fn test_pool_reward_account_wrong_network_rejected() {
+    fn test_pool_reward_account_wrong_network_is_wrong_network_pool() {
         use dugite_primitives::transaction::{Certificate, PoolParams, Rational};
         let (utxo_set, mut tx, _) = make_valid_tx();
         let params = ProtocolParameters::mainnet_defaults();
 
-        // Set network_id = mainnet (1) in the transaction body
+        // A mainnet body, on a mainnet ledger, registering a pool whose
+        // reward account is on testnet (header 0xE0, bit 0 = 0).
         tx.body.network_id = Some(1);
-        // Pool reward account uses testnet header (0xE0 — bit 0 = 0 = testnet)
         tx.body
             .certificates
             .push(Certificate::PoolRegistration(PoolParams {
@@ -4878,49 +4885,79 @@ mod tests {
                 pool_metadata: None,
             }));
 
-        let errors = validate_transaction(&tx, &utxo_set, &params, 100, 300, None).unwrap_err();
+        let errors = errors_on_network(&tx, &utxo_set, &params, NetworkId::Mainnet);
         assert!(
             errors
                 .iter()
-                .any(|e| matches!(e, ValidationError::PoolRewardAccountWrongNetwork { .. })),
-            "pool reward account on wrong network must produce PoolRewardAccountWrongNetwork, got {errors:?}"
+                .any(|e| matches!(e, ValidationError::WrongNetworkPool { .. })),
+            "a testnet reward account on mainnet must produce WrongNetworkPool, got {errors:?}"
+        );
+        assert!(
+            !errors
+                .iter()
+                .any(|e| matches!(e, ValidationError::WrongNetworkInTxBody { .. })),
+            "the body declares the ledger's network, so no WrongNetworkInTxBody, got {errors:?}"
         );
     }
 
     // -----------------------------------------------------------------------
-    // Test 44 — Rule 5b: output on wrong network rejected
+    // Test 44 — a body declaring mainnet on a testnet ledger whose outputs
+    // are on testnet: Haskell reports `WrongNetworkInTxBody` only. Outputs are
+    // compared with the ledger's network (`WrongNetwork`), not with the body.
     // -----------------------------------------------------------------------
     #[test]
-    fn test_output_wrong_network_rejected() {
+    fn test_body_network_id_is_compared_with_the_ledger_not_the_outputs() {
         let (utxo_set, mut tx, _) = make_valid_tx();
         let params = ProtocolParameters::mainnet_defaults();
-
-        // Set tx network_id = mainnet (1)
         tx.body.network_id = Some(1);
-
-        // Add a testnet enterprise address output
-        let testnet_addr = dugite_primitives::address::Address::Enterprise(EnterpriseAddress {
+        tx.body.outputs[0].address = Address::Enterprise(EnterpriseAddress {
             network: NetworkId::Testnet,
             payment: Credential::VerificationKey(Hash28::from_bytes([0xBBu8; 28])),
         });
-        tx.body
-            .outputs
-            .push(dugite_primitives::transaction::TransactionOutput {
-                address: testnet_addr,
-                value: Value::lovelace(0),
-                datum: dugite_primitives::transaction::OutputDatum::None,
-                script_ref: None,
-                is_legacy: false,
-                raw_cbor: None,
-            });
-
-        let errors = validate_transaction(&tx, &utxo_set, &params, 100, 300, None).unwrap_err();
+        // The tx's only output is now on testnet, so on a testnet ledger the
+        // body's network id is the only network failure.
+        let errors = errors_on_network(&tx, &utxo_set, &params, NetworkId::Testnet);
+        let network_errors: Vec<_> = errors
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    ValidationError::WrongNetworkInTxBody { .. }
+                        | ValidationError::WrongNetworkInOutput { .. }
+                )
+            })
+            .collect();
         assert!(
-            errors
-                .iter()
-                .any(|e| matches!(e, ValidationError::NetworkMismatch { .. })),
-            "output on testnet with tx network_id=mainnet must produce NetworkMismatch, got {errors:?}"
+            matches!(
+                network_errors.as_slice(),
+                [ValidationError::WrongNetworkInTxBody {
+                    expected: NetworkId::Testnet,
+                    supplied: NetworkId::Mainnet,
+                }]
+            ),
+            "expected exactly WrongNetworkInTxBody {{Testnet, Mainnet}}, got {errors:?}"
         );
+        // Same tx, network id matching the ledger: no network failure.
+        tx.body.network_id = Some(0);
+        let errors = errors_on_network(&tx, &utxo_set, &params, NetworkId::Testnet);
+        assert!(
+            !errors.iter().any(|e| matches!(
+                e,
+                ValidationError::WrongNetworkInTxBody { .. }
+                    | ValidationError::WrongNetworkInOutput { .. }
+            )),
+            "a matching network id must not fail, got {errors:?}"
+        );
+    }
+
+    /// UTXO runs for both `is_valid` tags; this is not a certificate rule.
+    #[test]
+    fn test_wrong_network_in_tx_body_runs_for_both_tags() {
+        let e = ValidationError::WrongNetworkInTxBody {
+            expected: NetworkId::Testnet,
+            supplied: NetworkId::Mainnet,
+        };
+        assert!(!e.runs_only_for_valid_tx());
     }
 
     // -----------------------------------------------------------------------

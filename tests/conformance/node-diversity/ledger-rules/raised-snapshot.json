@@ -404,13 +404,10 @@
     "ConwayCertsFailure/WithdrawalsNotInRewardsCERTS [2, 0] -> WithdrawalsNotInRewardsCERTS"
   ],
   "00127": [
-    "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
-    "ledger failures: NetworkMismatch"
+    "ConwayUtxowFailure/UtxoFailure/WrongNetworkInTxBody [1, 0, 16] -> WrongNetworkInTxBody"
   ],
   "00128": [
-    "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
-    "ConwayUtxowFailure/UtxoFailure/WrongNetwork [1, 0, 7] -> WrongNetworkInTxOutput",
-    "ledger failures: NetworkMismatch, WrongNetworkInOutput"
+    "ConwayUtxowFailure/UtxoFailure/WrongNetwork [1, 0, 7] -> WrongNetworkInTxOutput"
   ],
   "00129": [
     "ConwayUtxowFailure/UtxoFailure/WrongNetworkWithdrawal [1, 0, 8] -> WrongNetworkWithdrawal",
