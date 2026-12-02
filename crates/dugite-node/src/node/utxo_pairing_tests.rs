@@ -830,11 +830,18 @@ enum StoreAt {
     PartialDrain,
     /// A wipe that crashed after moving the store aside, half-deleted.
     CrashedWipe,
+    /// No `utxo-store` directory at all.
+    Missing,
+    /// A store directory that holds entries and no labelled snapshot (as a
+    /// store written before labels does), for a probe that finds it too small.
+    Unlabelled,
 }
 
 struct SwitchImage {
     image: tempfile::TempDir,
     final_tip: Point,
+    /// The tip of the in-memory snapshot the node can start from.
+    snapshot_tip: Point,
     live_utxo: Vec<(TransactionInput, TransactionOutput)>,
     storage: dugite_storage::StorageConfig,
     phantom: TransactionInput,
@@ -852,14 +859,24 @@ fn extra_input(i: u8) -> TransactionInput {
 
 /// Re-save every ledger snapshot file under `db` as an in-memory snapshot
 /// that carries `utxos` inline, as `mithril-import` writes one.
-fn rewrite_snapshots_as_mem(db: &std::path::Path, utxos: &[(TransactionInput, TransactionOutput)]) {
+fn rewrite_snapshots_as_mem(
+    db: &std::path::Path,
+    utxos: &[(TransactionInput, TransactionOutput)],
+    keep_newest_lsm: bool,
+) {
     let mut paths: Vec<std::path::PathBuf> = super::start_point::ledger_snapshot_files(db)
         .into_iter()
         .map(|f| f.path)
         .collect();
-    let latest = db.join(super::start_point::LATEST_SNAPSHOT);
-    if latest.exists() {
-        paths.push(latest);
+    if keep_newest_lsm {
+        // The newest file, and `ledger-snapshot.bin` that links to it, stay in
+        // the LSM form.
+        paths.remove(0);
+    } else {
+        let latest = db.join(super::start_point::LATEST_SNAPSHOT);
+        if latest.exists() {
+            paths.push(latest);
+        }
     }
     assert!(!paths.is_empty(), "a ledger snapshot to convert");
     for path in paths {
@@ -882,6 +899,17 @@ fn rewrite_snapshots_as_mem(db: &std::path::Path, utxos: &[(TransactionInput, Tr
 /// The store ends up as `store_at` says, plus one phantom output no block ever
 /// created.
 async fn switch_image(n: usize, snap_after: usize, store_at: StoreAt) -> SwitchImage {
+    switch_image_with(n, snap_after, store_at, None).await
+}
+
+/// [`switch_image`], with a second ledger snapshot in the LSM form taken after
+/// block `newer_lsm_after` (later than the in-memory one), left as it is.
+async fn switch_image_with(
+    n: usize,
+    snap_after: usize,
+    store_at: StoreAt,
+    newer_lsm_after: Option<usize>,
+) -> SwitchImage {
     std::env::set_var("DUGITE_VOLATILE_RETAIN", "2");
     let storage = lsm();
     let mut h = Harness::new_with(PV, 2, storage.clone()).await;
@@ -919,6 +947,7 @@ async fn switch_image(n: usize, snap_after: usize, store_at: StoreAt) -> SwitchI
     let store_dir = h.dir.path().join("db").join("utxo-store");
     let behind = tempfile::tempdir().expect("tempdir");
     let mut snapshot_set = Vec::new();
+    let mut snapshot_tip = Point::Origin;
     let mut coin = 100_000_000u64;
     for i in 0..=n {
         if i > 0 {
@@ -933,6 +962,11 @@ async fn switch_image(n: usize, snap_after: usize, store_at: StoreAt) -> SwitchI
         }
         if i == snap_after {
             snapshot_set = sorted_utxo(&h.node).await;
+            snapshot_tip = Point::Specific(SlotNo(tip.0), tip.1);
+            h.node.save_ledger_snapshot().await;
+        }
+        if newer_lsm_after == Some(i) {
+            assert!(i > snap_after, "control: the LSM snapshot is the newer one");
             h.node.save_ledger_snapshot().await;
         }
         if i == 1 {
@@ -958,7 +992,7 @@ async fn switch_image(n: usize, snap_after: usize, store_at: StoreAt) -> SwitchI
     drop(h);
 
     let db = image.path().join("db");
-    rewrite_snapshots_as_mem(&db, &snapshot_set);
+    rewrite_snapshots_as_mem(&db, &snapshot_set, newer_lsm_after.is_some());
 
     // The store the restart finds.
     let store_dir = db.join("utxo-store");
@@ -967,7 +1001,7 @@ async fn switch_image(n: usize, snap_after: usize, store_at: StoreAt) -> SwitchI
         index: 9,
     };
     match store_at {
-        StoreAt::Tip | StoreAt::CrashedWipe => {
+        StoreAt::Tip | StoreAt::CrashedWipe | StoreAt::Missing | StoreAt::Unlabelled => {
             // The store of another run keeps no snapshot at this ledger's tip
             // (with one, the open would restore the store from it and mask
             // the layering).
@@ -1027,9 +1061,14 @@ async fn switch_image(n: usize, snap_after: usize, store_at: StoreAt) -> SwitchI
             "control: half-deleted"
         );
     }
+    if store_at == StoreAt::Missing {
+        std::fs::remove_dir_all(&store_dir).expect("remove store");
+        assert!(!store_dir.exists(), "control: no store directory");
+    }
     SwitchImage {
         image,
         final_tip,
+        snapshot_tip,
         live_utxo,
         storage,
         phantom,
@@ -1139,6 +1178,227 @@ async fn an_unwipeable_stale_store_stops_the_node() {
             .contains("Failed to wipe the stale UTxO store"),
         "{err}"
     );
+}
+
+// ── A missing UTxO store ────────────────────────────────────────────────────
+//
+// With no `utxo-store` directory an LSM-form ledger snapshot has nothing to
+// pair with. Whether the directory was deleted or a crash hit the wipe between
+// moving the store aside and creating the new one, the node must start by
+// itself from a snapshot that carries its own UTxOs, else from genesis. It
+// must neither halt on the empty store nor throw away such a snapshot.
+
+/// The ledger snapshot files in `db` that keep their UTxOs in the store.
+fn lsm_form_snapshots(db: &std::path::Path) -> Vec<std::path::PathBuf> {
+    super::start_point::ledger_snapshot_files(db)
+        .into_iter()
+        .map(|f| f.path)
+        .filter(|p| {
+            !dugite_ledger::SnapshotMeta::load(p)
+                .is_some_and(|m| m.backend == dugite_ledger::SnapshotBackend::DugiteMem.as_tag())
+        })
+        .collect()
+}
+
+/// Real `Node::new` over a copy of `image`: the ledger tip it starts at, and
+/// whether it started with LSM-form snapshots left on disk.
+async fn start_over(
+    image: &std::path::Path,
+    storage: &dugite_storage::StorageConfig,
+) -> (Point, Vec<std::path::PathBuf>, bool) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    copy_image(image, dir.path());
+    let node = build_node(dir.path(), storage.clone());
+    let ls = node.ledger_state.read().await;
+    let tip = ls.tip.point.clone();
+    let tomb = dir
+        .path()
+        .join("db")
+        .join(super::start_point::WIPE_TOMBSTONE);
+    (
+        tip,
+        lsm_form_snapshots(&dir.path().join("db")),
+        tomb.exists(),
+    )
+}
+
+/// A snapshot that carries its own UTxOs is the start point; the store is
+/// rebuilt from it and the node ends at the chain tip with the live set.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_store_starts_from_a_mem_snapshot() {
+    let s = switch_image(4, 0, StoreAt::Missing).await;
+    let (tip, lsm, _) = start_over(s.image.path(), &s.storage).await;
+    assert_eq!(tip, s.snapshot_tip, "the mem snapshot, not genesis");
+    assert!(lsm.is_empty(), "control: no LSM-form snapshot in the image");
+    assert_restart_converges(&s).await;
+}
+
+/// An LSM-form snapshot alone: nothing to pair with, so it is set aside and
+/// the node starts from genesis instead of refusing to start.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_store_under_an_lsm_snapshot_starts_from_genesis() {
+    let c = crash_n_ahead(lsm(), 3, Variant::Paired).await;
+    let db = c.image.path().join("db");
+    std::fs::remove_dir_all(db.join("utxo-store")).expect("remove store");
+    assert!(
+        !lsm_form_snapshots(&db).is_empty(),
+        "control: an LSM-form snapshot is on disk"
+    );
+    let (tip, lsm_left, _) = start_over(c.image.path(), &c.storage).await;
+    assert_eq!(tip, Point::Origin, "the ledger starts from genesis");
+    assert!(lsm_left.is_empty(), "the LSM-form snapshots are set aside");
+}
+
+/// A newer LSM-form snapshot beside an older in-memory one: the in-memory one
+/// is used, not genesis.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_store_falls_back_past_an_lsm_snapshot_to_a_mem_snapshot() {
+    let s = switch_image_with(6, 0, StoreAt::Missing, Some(3)).await;
+    let db = s.image.path().join("db");
+    assert_eq!(lsm_form_snapshots(&db).len(), 1, "control: one LSM-form");
+    assert_eq!(
+        super::start_point::ledger_snapshot_files(&db).len(),
+        2,
+        "control: and one in-memory snapshot"
+    );
+    let (tip, lsm_left, _) = start_over(s.image.path(), &s.storage).await;
+    assert_eq!(tip, s.snapshot_tip, "the older mem snapshot, not genesis");
+    assert!(lsm_left.is_empty(), "the LSM-form snapshot is set aside");
+    assert_restart_converges(&s).await;
+}
+
+/// Starts on the same database, one after another: the first sets the
+/// LSM-form snapshots aside; neither the alias `ledger-snapshot.bin` nor a
+/// store that is still empty (or holds one entry) may bring them back on a
+/// later start. Each start must come up, at genesis.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_store_is_not_brought_back_by_the_latest_alias_on_later_starts() {
+    let c = crash_n_ahead(lsm(), 3, Variant::Paired).await;
+    let db = c.image.path().join("db");
+    let latest = db.join(super::start_point::LATEST_SNAPSHOT);
+    assert!(latest.exists(), "control: the alias is on disk");
+    std::fs::remove_dir_all(db.join("utxo-store")).expect("remove store");
+
+    // Each start runs on a copy of the database the previous one left: the
+    // lock a dropped node held is released in the background, and a second
+    // `Node::new` on the same directory could meet it.
+    let mut current = db.clone();
+    let mut keep = Vec::new();
+    for start in 1..=3 {
+        if start == 3 {
+            // A store holding one entry, as a half-finished rebuild leaves.
+            let mut store = dugite_ledger::utxo_store::UtxoStore::open(current.join("utxo-store"))
+                .expect("open");
+            store.insert(key_input(), out(&key(), 5_000_000));
+            store.flush().expect("flush");
+        }
+        let next = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(next.path().join("db")).expect("mkdir");
+        copy_image(&current, &next.path().join("db"));
+        // The harness keeps genesis files beside `db`.
+        for entry in std::fs::read_dir(c.image.path()).expect("read dir") {
+            let entry = entry.expect("entry");
+            if entry.file_name() != "db" && entry.file_type().expect("type").is_file() {
+                std::fs::copy(entry.path(), next.path().join(entry.file_name())).expect("copy");
+            }
+        }
+        let node = build_node(next.path(), c.storage.clone());
+        assert_eq!(
+            node.ledger_state.read().await.tip.point,
+            Point::Origin,
+            "start {start}: genesis, never an LSM snapshot over a store that disagrees"
+        );
+        drop(node);
+        let ndb = next.path().join("db");
+        assert!(
+            !ndb.join(super::start_point::LATEST_SNAPSHOT).exists()
+                && lsm_form_snapshots(&ndb).is_empty(),
+            "start {start}: nothing LSM-form can be adopted"
+        );
+        current = ndb;
+        keep.push(next);
+    }
+}
+
+fn key_input() -> TransactionInput {
+    TransactionInput {
+        transaction_id: Hash32::from_bytes([0x71; 32]),
+        index: 0,
+    }
+}
+
+/// An existing but empty store directory (`rm -rf utxo-store/*`, a fresh
+/// volume mounted over it, a crash after `create_dir_all`) is a missing store.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_store_directory_under_an_lsm_snapshot_starts_from_genesis() {
+    let c = crash_n_ahead(lsm(), 3, Variant::Paired).await;
+    let store = c.image.path().join("db").join("utxo-store");
+    std::fs::remove_dir_all(&store).expect("remove store");
+    std::fs::create_dir_all(&store).expect("empty dir");
+    let node = build_node(c.image.path(), c.storage.clone());
+    assert_eq!(node.ledger_state.read().await.tip.point, Point::Origin);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_store_directory_falls_back_to_a_mem_snapshot() {
+    let s = switch_image_with(6, 0, StoreAt::Missing, Some(3)).await;
+    std::fs::create_dir_all(s.image.path().join("db").join("utxo-store")).expect("empty dir");
+    let (tip, lsm_left, _) = start_over(s.image.path(), &s.storage).await;
+    assert_eq!(tip, s.snapshot_tip, "the mem snapshot, not genesis");
+    assert!(lsm_left.is_empty());
+}
+
+/// The refusal stays for a store that was opened (it has its schema marker)
+/// but holds nothing, under an LSM snapshot: the UTxO set is unknown and the
+/// node does not replay over it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_opened_but_empty_store_under_an_lsm_snapshot_is_still_refused() {
+    let c = crash_n_ahead(lsm(), 3, Variant::Paired).await;
+    let store = c.image.path().join("db").join("utxo-store");
+    std::fs::remove_dir_all(&store).expect("remove store");
+    drop(dugite_ledger::utxo_store::UtxoStore::open(&store).expect("open"));
+    assert!(
+        !dugite_ledger::utxo_store::UtxoStore::is_new_store_dir(&store).unwrap(),
+        "control: not a new directory"
+    );
+    let err = super::era_tag_tests::try_build_node(c.image.path(), c.storage.clone())
+        .err()
+        .expect("Node::new must refuse");
+    assert!(err.to_string().contains("UTxO store is empty"), "{err}");
+}
+
+/// A crash between moving the store aside and creating the new one, with its
+/// labelled snapshots already deleted: the same as a missing store.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crashed_wipe_under_an_lsm_snapshot_starts_from_genesis() {
+    let c = crash_n_ahead(lsm(), 3, Variant::Paired).await;
+    let db = c.image.path().join("db");
+    let tomb = db.join(super::start_point::WIPE_TOMBSTONE);
+    std::fs::rename(db.join("utxo-store"), &tomb).expect("move aside");
+    let _ = std::fs::remove_dir_all(tomb.join("snapshots"));
+    assert!(
+        !db.join("utxo-store").exists() && tomb.is_dir(),
+        "control: half-deleted"
+    );
+    assert!(!lsm_form_snapshots(&db).is_empty(), "control: LSM-form");
+    let (tip, lsm_left, tomb_left) = start_over(c.image.path(), &c.storage).await;
+    assert_eq!(tip, Point::Origin, "the ledger starts from genesis");
+    assert!(lsm_left.is_empty(), "the LSM-form snapshots are set aside");
+    assert!(!tomb_left, "the tombstone is deleted");
+}
+
+/// A store that exists but fails the size probe disqualifies the LSM-form
+/// snapshots, not the in-memory one beside them: the search goes on.
+///
+/// The probe only runs above slot 10M; the seam lowers that for this test.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unusable_store_does_not_end_the_search_before_a_mem_snapshot() {
+    let s = switch_image_with(6, 0, StoreAt::Unlabelled, Some(3)).await;
+    let _probe = super::tests_store_probe::LoweredProbe::to(0);
+    let (tip, lsm_left, _) = start_over(s.image.path(), &s.storage).await;
+    assert_eq!(tip, s.snapshot_tip, "the older mem snapshot, not genesis");
+    assert!(lsm_left.is_empty(), "the LSM-form snapshot is set aside");
+    assert_restart_converges(&s).await;
 }
 
 // ── A clean drain leaves the store paired ───────────────────────────────────
