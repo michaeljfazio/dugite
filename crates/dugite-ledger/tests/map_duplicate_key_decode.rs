@@ -402,6 +402,11 @@ fn input() -> TransactionInput {
 
 /// Decode with `decode_block` and apply with `ValidateAll`, as the sync pipeline does.
 fn assert_block_applies(era: &EraCase, block: &[u8], body_start: usize) {
+    apply_block_to_ledger(era, block, body_start);
+}
+
+/// As [`assert_block_applies`], returning the ledger after the block.
+fn apply_block_to_ledger(era: &EraCase, block: &[u8], body_start: usize) -> LedgerState {
     let mut b = decode_block(block).unwrap_or_else(|e| panic!("{}: decode_block: {e}", era.name));
     b.header.slot = dugite_primitives::time::SlotNo(1);
     let tx_hash = b.transactions[0].hash;
@@ -424,6 +429,7 @@ fn assert_block_applies(era: &EraCase, block: &[u8], body_start: usize) {
         "{}: the tx was applied, so its input is spent",
         era.name
     );
+    ledger
 }
 
 fn body_start(era: &EraCase) -> usize {
@@ -1011,7 +1017,7 @@ fn an_empty_outer_multiasset_map_is_refused_from_version_12_only() {
 }
 
 /// The same outer-map rule on the mint field at version 12: refused (the multi-asset decoder
-/// and, independently, the Dijkstra body field guard).
+/// and, independently, the Dijkstra body field guard), by every entry point, for that reason.
 #[test]
 fn an_empty_mint_map_is_refused_in_dijkstra() {
     each_era(ERAS.iter().filter(|e| e.decoder_version >= 12), |era| {
@@ -1019,13 +1025,113 @@ fn an_empty_mint_map_is_refused_in_dijkstra() {
         let body = body_bytes(era, &[(9, vec![0xa0])]);
         let block = block_bytes(era, &body, &wits, None);
         let tx = tx_bytes(era, &body, &wits, None);
-        assert!(decode_block(&block).is_err(), "{}: decode_block", era.name);
-        assert!(
-            decode_transaction(era.era_id, &tx).is_err(),
-            "{}: decode_transaction",
-            era.name
-        );
+        for (mode, r) in [
+            ("decode_block", decode_block(&block).map(|_| ())),
+            (
+                "decode_block_minimal",
+                decode_block_minimal(&block).map(|_| ()),
+            ),
+            (
+                "decode_transaction",
+                decode_transaction(era.era_id, &tx).map(|_| ()),
+            ),
+        ] {
+            let e = r
+                .expect_err(&format!("{}: {mode}: empty mint refused", era.name))
+                .to_string();
+            assert!(
+                e.contains("mint: Empty Assets are not allowed"),
+                "{}: {mode}: refused for another reason: {e}",
+                era.name
+            );
+        }
     });
+}
+
+/// A repeated policy whose LAST entry prunes to nothing: `{P: {a: 5}, P: {a: 0}}` and
+/// `{P: {a: 5}, P: {}}`. Below version 9 `decodeMultiAsset` is `pruneZeroMultiAsset .
+/// MultiAsset <$> decodeMap ..` (cardano-ledger 95b369053fd3 `Mary/Value.hs` L345-346): the
+/// map is built first, last entry wins, THEN zeros and empty policies are pruned, so P is
+/// gone. Pruning each entry before the last-wins insert kept `{P: {a: 5}}`. Mint and output
+/// value, Mary through Babbage, every decode entry point.
+#[test]
+fn a_repeated_policy_whose_last_entry_prunes_away_is_dropped_below_version_9() {
+    each_era(
+        ERAS.iter().filter(|e| e.tag >= 4 && e.decoder_version < 9),
+        |era| {
+            let wits = empty_witness();
+            for (label, ma) in [
+                (
+                    "{P:{a:5}, P:{a:0}}",
+                    ma_policies(&[
+                        (0x10, ma_assets(&[(b"a", 5)])),
+                        (0x10, ma_assets(&[(b"a", 0)])),
+                    ]),
+                ),
+                (
+                    "{P:{a:5}, P:{}}",
+                    ma_policies(&[(0x10, ma_assets(&[(b"a", 5)])), (0x10, ma_assets(&[]))]),
+                ),
+            ] {
+                for (field, body) in [
+                    ("mint", body_bytes(era, &[(9, ma.clone())])),
+                    ("output", body_bytes(era, &[output_with_assets(&ma)])),
+                ] {
+                    assert_block_and_tx_decode(
+                        era,
+                        &block_bytes(era, &body, &wits, None),
+                        &tx_bytes(era, &body, &wits, None),
+                        &format!("{field}: {label}"),
+                        |t, ctx| {
+                            if field == "mint" {
+                                assert!(t.body.mint.is_empty(), "{ctx}: mint {:?}", t.body.mint);
+                            } else {
+                                assert!(
+                                    t.body.outputs[0].value.multi_asset.is_empty(),
+                                    "{ctx}: output value {:?}",
+                                    t.body.outputs[0].value.multi_asset
+                                );
+                            }
+                        },
+                    );
+                }
+            }
+        },
+    );
+}
+
+/// The same, through block APPLY: a block whose mint AND output both carry `{P:{a:5}, P:{a:0}}`
+/// applies with no minting script (nothing is minted) and leaves an ada-only output in the UTxO
+/// set. With the per-entry prune the mint kept `P:a:5`, which needs P's script: refused.
+#[test]
+fn a_repeated_policy_whose_last_entry_prunes_away_applies_as_ada_only() {
+    each_era(
+        ERAS.iter().filter(|e| e.tag >= 4 && e.decoder_version < 9),
+        |era| {
+            let ma = ma_policies(&[
+                (0x10, ma_assets(&[(b"a", 5)])),
+                (0x10, ma_assets(&[(b"a", 0)])),
+            ]);
+            let body = body_bytes(era, &[(9, ma.clone()), output_with_assets(&ma)]);
+            let block = block_bytes(era, &body, &empty_witness(), None);
+            let ledger = apply_block_to_ledger(era, &block, body_start(era));
+            let outs: Vec<Value> = ledger
+                .utxo
+                .utxo_set
+                .iter()
+                .into_iter()
+                .map(|(_, o)| o.value)
+                .collect();
+            assert_eq!(outs.len(), 1, "{}: one output, the new one", era.name);
+            assert!(
+                outs[0].multi_asset.is_empty(),
+                "{}: the stored output is ada-only: {:?}",
+                era.name,
+                outs[0].multi_asset
+            );
+            assert_eq!(outs[0].coin, Lovelace(INPUT_VALUE - FEE), "{}", era.name);
+        },
+    );
 }
 
 fn proposal(gov_action: &[u8]) -> Vec<u8> {
@@ -1243,9 +1349,32 @@ fn proposed_updates_repeat_keeps_the_last_update_once() {
     });
 }
 
+/// A CBOR array of `n` small uints, the last one `last`.
+fn cost_array(n: usize, last: u64) -> Vec<u8> {
+    let mut a = vec![0x98, n as u8];
+    a.extend(std::iter::repeat_n(0x01, n - 1));
+    a.extend(uint(last));
+    a
+}
+
+/// `update = [ { genesis_key => { 18: { (language, model).. } } }, epoch ]`, body key 6.
+fn update_with_cost_models(models: &[(u8, Vec<u8>)]) -> (u8, Vec<u8>) {
+    let mut update = vec![0x82, 0xa1];
+    update.extend(bstr(&[0x77; 28]));
+    update.extend([0xa1, 0x12, 0xa0 + models.len() as u8]);
+    for (lang, model) in models {
+        update.push(*lang);
+        update.extend_from_slice(model);
+    }
+    update.extend(uint(9));
+    (6, update)
+}
+
 /// A cost-model language repeated inside a proposed update (Alonzo and Babbage, the pre-Conway
 /// eras with Plutus parameters, key 18) keeps the LAST model: `decodeCostModelsFailing` is
-/// `decodeMapByKey`, last-wins below version 9 (`CostModels.hs` L380-392).
+/// `decodeMapByKey`, last-wins below version 9 (`CostModels.hs` L380-392). Both models have the
+/// length `decodeCostModelLegacy` requires below version 9 (`costModelInitParamCount`, L299-307:
+/// PlutusV1 166, PlutusV2 175) and differ only in their last value.
 #[test]
 fn proposed_update_cost_model_language_repeat_keeps_the_last() {
     each_era(
@@ -1253,31 +1382,147 @@ fn proposed_update_cost_model_language_repeat_keeps_the_last() {
             .filter(|e| e.decoder_version >= 5 && e.decoder_version < 9),
         |era| {
             let wits = empty_witness();
-            // update = [ { genesis_key => { 18: { 0: [1, 2], 0: [3] } } }, epoch ]
-            let mut update = vec![0x82, 0xa1];
-            update.extend(bstr(&[0x77; 28]));
-            update.extend([0xa1, 0x12, 0xa2, 0x00, 0x82, 0x01, 0x02, 0x00, 0x81, 0x03]);
-            update.extend(uint(9));
-            let body = body_bytes(era, &[(6, update)]);
-            assert_block_and_tx_decode(
-                era,
-                &block_bytes(era, &body, &wits, None),
-                &tx_bytes(era, &body, &wits, None),
-                "cost-model language twice",
-                |t, ctx| {
-                    let u = t
-                        .body
-                        .update
-                        .as_ref()
-                        .unwrap_or_else(|| panic!("{ctx}: update"));
-                    let cm = u.proposed_updates[0]
-                        .1
-                        .cost_models
-                        .as_ref()
-                        .unwrap_or_else(|| panic!("{ctx}: cost models"));
-                    assert_eq!(cm.plutus_v1, Some(vec![3]), "{ctx}: the last model wins");
-                },
-            );
+            for (lang, n) in [(0u8, 166usize), (1, 175)] {
+                let body = body_bytes(
+                    era,
+                    &[update_with_cost_models(&[
+                        (lang, cost_array(n, 2)),
+                        (lang, cost_array(n, 3)),
+                    ])],
+                );
+                assert_block_and_tx_decode(
+                    era,
+                    &block_bytes(era, &body, &wits, None),
+                    &tx_bytes(era, &body, &wits, None),
+                    &format!("cost-model language {lang} twice"),
+                    |t, ctx| {
+                        let u = t
+                            .body
+                            .update
+                            .as_ref()
+                            .unwrap_or_else(|| panic!("{ctx}: update"));
+                        let cm = u.proposed_updates[0]
+                            .1
+                            .cost_models
+                            .as_ref()
+                            .unwrap_or_else(|| panic!("{ctx}: cost models"));
+                        let model = if lang == 0 {
+                            cm.plutus_v1.as_ref()
+                        } else {
+                            cm.plutus_v2.as_ref()
+                        };
+                        let model = model.unwrap_or_else(|| panic!("{ctx}: model"));
+                        assert_eq!(model.len(), n, "{ctx}");
+                        assert_eq!(model.last(), Some(&3), "{ctx}: the last model wins");
+                    },
+                );
+            }
         },
     );
+}
+
+/// Below version 9 `decodeMapByKey` runs `decodeCostModelLegacy` on EVERY entry as it reads it
+/// (`CostModels.hs` L391-408), so a wrong-length model is refused even when a later entry for the
+/// same language would replace it, and so is a model for a language above PlutusV2 or an unknown
+/// language (`decodeEnumBounded`, `Language.hs` L332-333).
+#[test]
+fn proposed_update_cost_model_of_the_wrong_length_is_refused_below_version_9() {
+    each_era(
+        ERAS.iter()
+            .filter(|e| e.decoder_version >= 5 && e.decoder_version < 9),
+        |era| {
+            let wits = empty_witness();
+            for (what, models, reason) in [
+                (
+                    "dropped V1 entry of the wrong length",
+                    vec![(0u8, cost_array(2, 1)), (0, cost_array(166, 3))],
+                    "Expected array with 166 entries, but encoded array has 2 entries",
+                ),
+                (
+                    "kept V1 entry of the wrong length",
+                    vec![(0u8, cost_array(166, 1)), (0, cost_array(165, 3))],
+                    "Expected array with 166 entries, but encoded array has 165 entries",
+                ),
+                (
+                    "V2 of the V1 length",
+                    vec![(1u8, cost_array(166, 1))],
+                    "Expected array with 175 entries, but encoded array has 166 entries",
+                ),
+                (
+                    "PlutusV3",
+                    vec![(2u8, cost_array(175, 1))],
+                    "Legacy CostModel decoding is not supported",
+                ),
+                (
+                    "unknown language",
+                    vec![(4u8, cost_array(175, 1))],
+                    "is not a known language",
+                ),
+            ] {
+                let body = body_bytes(era, &[update_with_cost_models(&models)]);
+                let block = block_bytes(era, &body, &wits, None);
+                let tx = tx_bytes(era, &body, &wits, None);
+                for (mode, r) in [
+                    ("decode_block", decode_block(&block).map(|_| ())),
+                    (
+                        "decode_block_minimal",
+                        decode_block_minimal(&block).map(|_| ()),
+                    ),
+                    (
+                        "decode_transaction",
+                        decode_transaction(era.era_id, &tx).map(|_| ()),
+                    ),
+                ] {
+                    let e = r
+                        .err()
+                        .unwrap_or_else(|| panic!("{}: {mode}: {what} must be refused", era.name))
+                        .to_string();
+                    assert!(
+                        e.contains(reason),
+                        "{}: {mode}: {what}: refused for another reason: {e}",
+                        era.name
+                    );
+                }
+            }
+        },
+    );
+}
+
+/// Dijkstra `AccountBalanceIntervals` is a `Map` (`Dijkstra/Scripts.hs` L715-719, `deriving
+/// newtype DecCBOR`): at decoder version 12 `decodeMap` refuses a repeated credential. Body key 26.
+#[test]
+fn account_balance_intervals_repeat_is_refused_in_dijkstra() {
+    each_era(ERAS.iter().filter(|e| e.decoder_version >= 12), |era| {
+        let wits = empty_witness();
+        let entry = |fill: u8, lower: u64| {
+            let mut e = vec![0x82, 0x00];
+            e.extend(bstr(&[fill; 28]));
+            e.push(0x82);
+            e.extend(uint(lower));
+            e.push(0xf6);
+            e
+        };
+        let mut repeated = vec![0xa2];
+        repeated.extend(entry(0x31, 1));
+        repeated.extend(entry(0x31, 2));
+        let body = body_bytes(era, &[(26, repeated)]);
+        assert_block_and_tx_refused(
+            era,
+            &block_bytes(era, &body, &wits, None),
+            &tx_bytes(era, &body, &wits, None),
+            "account balance interval credential twice",
+        );
+        // Control: two distinct credentials decode.
+        let mut distinct = vec![0xa2];
+        distinct.extend(entry(0x31, 1));
+        distinct.extend(entry(0x32, 2));
+        let body = body_bytes(era, &[(26, distinct)]);
+        assert_block_and_tx_decode(
+            era,
+            &block_bytes(era, &body, &wits, None),
+            &tx_bytes(era, &body, &wits, None),
+            "two distinct credentials",
+            |t, ctx| assert_eq!(t.body.account_balance_intervals.len(), 2, "{ctx}"),
+        );
+    });
 }

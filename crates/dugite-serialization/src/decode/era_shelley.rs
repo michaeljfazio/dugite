@@ -664,7 +664,6 @@ fn read_shelley_value(r: &mut Reader<'_>) -> Result<Value, SerializationError> {
 fn read_multiasset_map_u64(
     r: &mut Reader<'_>,
 ) -> Result<BTreeMap<Hash28, BTreeMap<AssetName, u64>>, SerializationError> {
-    let mut result = BTreeMap::new();
     let policy_pairs = r.read_map(
         |r| {
             let policy_bytes = r.read_bytes()?;
@@ -685,19 +684,16 @@ fn read_multiasset_map_u64(
             )
         },
     )?;
-    for (policy, asset_pairs) in policy_pairs {
-        let mut assets: BTreeMap<AssetName, u64> = asset_pairs.into_iter().collect();
-        // Haskell `decodeMultiAsset` for decoder version < 9 (Mary/Allegra era
-        // CBOR) prunes zero-quantity assets and drops policies whose asset map
-        // becomes (or arrives) empty — `pruneZeroMultiAsset`/`filterMultiAsset`
-        // (Mary/Value.hs). See era_alonzo::read_multiasset_map_u64 for the
-        // quoted Haskell (#730).
-        assets.retain(|_, qty| *qty != 0);
-        if !assets.is_empty() {
-            result.insert(policy, assets);
-        }
-    }
-    Ok(result)
+    // Haskell `decodeMultiAsset` for decoder version < 9 (Mary/Allegra era CBOR):
+    // `pruneZeroMultiAsset . MultiAsset <$> decodeMap ..` (cardano-ledger 95b369053fd3
+    // `Mary/Value.hs` L345-346, #730). The policy map is built first (a repeated policy
+    // keeps its LAST entry), then zero quantities and emptied policies are dropped. See
+    // `era_alonzo::prune_zero_multi_asset`.
+    let policies: BTreeMap<Hash28, BTreeMap<AssetName, u64>> = policy_pairs
+        .into_iter()
+        .map(|(policy, asset_pairs)| (policy, asset_pairs.into_iter().collect()))
+        .collect();
+    Ok(crate::decode::era_alonzo::prune_zero_multi_asset(policies))
 }
 
 /// Read `withdrawals = { reward_account_bytes => coin }`.
@@ -1089,7 +1085,7 @@ fn read_mir_cert(r: &mut Reader<'_>) -> Result<Certificate, SerializationError> 
             // error arm — blocking every Shelley block carrying a MIR cert.
             // `read_map` handles both encodings.
             // `StakeAddressesMIR (Map (Credential Staking) DeltaCoin)` is `decodeMap` at the
-            // era's decoder version (`ShelleyTxCert.hs` L360-375, cardano-ledger rev
+            // era's decoder version (`Shelley/TxCert.hs` L360-375, cardano-ledger rev
             // 95b369053fd3): MIR certificates exist only below version 9, so a repeated
             // credential keeps the LAST amount, once.
             let creds =
@@ -1490,7 +1486,9 @@ pub fn pre_conway_ppu_from_cbor(
     cbor: &[u8],
     era: Era,
 ) -> Result<ProtocolParamUpdate, SerializationError> {
-    let mut r = Reader::new(cbor);
+    // At the era's decoder version: the map rules (`decodeMap`, the legacy cost-model check)
+    // differ below version 9, and `Reader::new` means version 9.
+    let mut r = Reader::for_era(cbor, era);
     read_pre_conway_protocol_param_update(&mut r, era)
 }
 
