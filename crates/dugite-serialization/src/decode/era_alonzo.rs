@@ -701,8 +701,6 @@ fn read_multiasset_map_u64(
     ))
 }
 
-/// Read a mint map: `{ policy_id => { asset_name => int } }`.
-/// Quantities are signed (minting is positive, burning is negative).
 /// `pruneZeroMultiAsset` (`Mary/Value.hs`): drop zero quantities, then drop a policy whose
 /// asset map is (or became) empty. Applied to the ALREADY last-wins policy map.
 pub(crate) fn prune_zero_multi_asset<A: Ord, Q: Default + PartialEq>(
@@ -717,6 +715,8 @@ pub(crate) fn prune_zero_multi_asset<A: Ord, Q: Default + PartialEq>(
         .collect()
 }
 
+/// Read a mint map: `{ policy_id => { asset_name => int } }`.
+/// Quantities are signed (minting is positive, burning is negative).
 fn read_mint_map(
     r: &mut Reader<'_>,
 ) -> Result<BTreeMap<Hash28, BTreeMap<AssetName, i64>>, SerializationError> {

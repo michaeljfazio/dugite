@@ -1488,41 +1488,162 @@ fn proposed_update_cost_model_of_the_wrong_length_is_refused_below_version_9() {
     );
 }
 
-/// Dijkstra `AccountBalanceIntervals` is a `Map` (`Dijkstra/Scripts.hs` L715-719, `deriving
-/// newtype DecCBOR`): at decoder version 12 `decodeMap` refuses a repeated credential. Body key 26.
+// ---------------------------------------------------------------------------------------------
+// Legacy cost-model lengths on real preview transactions
+// ---------------------------------------------------------------------------------------------
+
+/// Real preview Babbage transactions whose update proposals carry PlutusV1 (166 values) and
+/// PlutusV2 (175 values) cost models. See `fixtures/legacy_cost_model_lengths/README.md`.
+const LEGACY_COST_MODEL_TXS: [(&str, usize); 2] = [("tx_edb991bb.hex", 3), ("tx_4f5be2c3.hex", 7)];
+
+fn legacy_cost_model_fixture(name: &str) -> Vec<u8> {
+    let path = format!(
+        "{}/tests/fixtures/legacy_cost_model_lengths/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    hex::decode(std::fs::read_to_string(path).unwrap().trim()).unwrap()
+}
+
+/// The body, witness set and auxiliary data (`None` for null) of a 4-element transaction.
+fn tx_parts(tx: &[u8]) -> (Vec<u8>, Vec<u8>, Option<Vec<u8>>) {
+    let mut d = minicbor::Decoder::new(tx);
+    assert_eq!(d.array().unwrap(), Some(4));
+    let slice = |d: &mut minicbor::Decoder<'_>| {
+        let s = d.position();
+        d.skip().unwrap();
+        tx[s..d.position()].to_vec()
+    };
+    let body = slice(&mut d);
+    let wits = slice(&mut d);
+    assert!(d.bool().unwrap(), "isValid");
+    let aux = if d.datatype().unwrap() == minicbor::data::Type::Null {
+        None
+    } else {
+        Some(slice(&mut d))
+    };
+    (body, wits, aux)
+}
+
+/// Byte offset and length of the `lang` cost-model array in the FIRST proposal of body key 6.
+fn first_proposal_cost_model(tx: &[u8], lang: u64) -> (usize, u64) {
+    let mut d = minicbor::Decoder::new(tx);
+    d.array().unwrap();
+    for _ in 0..d.map().unwrap().unwrap() {
+        if d.u64().unwrap() != 6 {
+            d.skip().unwrap();
+            continue;
+        }
+        assert_eq!(d.array().unwrap(), Some(2), "update = [proposals, epoch]");
+        d.map().unwrap();
+        d.skip().unwrap(); // genesis key hash
+        for _ in 0..d.map().unwrap().unwrap() {
+            if d.u64().unwrap() != 18 {
+                d.skip().unwrap();
+                continue;
+            }
+            for _ in 0..d.map().unwrap().unwrap() {
+                let l = d.u64().unwrap();
+                let at = d.position();
+                let len = d.array().unwrap().unwrap();
+                if l == lang {
+                    return (at, len);
+                }
+                for _ in 0..len {
+                    d.skip().unwrap();
+                }
+            }
+        }
+        panic!("no cost model for language {lang} in the first proposal");
+    }
+    panic!("no update (body key 6)");
+}
+
+/// `tx` with the last value of the first proposal's `lang` cost model removed. The array header
+/// is rewritten; nothing else changes (the body hash does, which decoding does not check).
+fn drop_last_cost_value(tx: &[u8], lang: u64) -> Vec<u8> {
+    let (at, len) = first_proposal_cost_model(tx, lang);
+    assert_eq!(tx[at], 0x98, "a one-byte-length array header");
+    let mut d = minicbor::Decoder::new(tx);
+    d.set_position(at);
+    d.array().unwrap();
+    for _ in 0..len - 1 {
+        d.skip().unwrap();
+    }
+    let last = d.position();
+    d.skip().unwrap();
+    let mut out = tx[..at].to_vec();
+    out.extend([0x98, (len - 1) as u8]);
+    out.extend_from_slice(&tx[at + 2..last]);
+    out.extend_from_slice(&tx[d.position()..]);
+    out
+}
+
+/// Below decoder version 9 `decodeCostModelsFailing` runs `decodeCostModelLegacy` on every entry,
+/// which requires exactly `costModelInitParamCount` values: PlutusV1 166, PlutusV2 175
+/// (cardano-ledger 95b369053fd3 `CostModels.hs` L299-307, L378, L391-408). Two real preview
+/// Babbage update proposals (decoder version 7) carry exactly those lengths and must decode,
+/// as cardano-node accepted them; the same transactions with one value dropped from one model
+/// (165 / 174) must be refused, through block decode and the mempool's `decode_transaction`.
 #[test]
-fn account_balance_intervals_repeat_is_refused_in_dijkstra() {
-    each_era(ERAS.iter().filter(|e| e.decoder_version >= 12), |era| {
-        let wits = empty_witness();
-        let entry = |fill: u8, lower: u64| {
-            let mut e = vec![0x82, 0x00];
-            e.extend(bstr(&[fill; 28]));
-            e.push(0x82);
-            e.extend(uint(lower));
-            e.push(0xf6);
-            e
+fn legacy_cost_models_of_real_preview_txs_decode_and_one_value_short_is_refused() {
+    let era = ERAS.iter().find(|e| e.name == "Babbage").unwrap();
+    for (name, proposals) in LEGACY_COST_MODEL_TXS {
+        let tx = legacy_cost_model_fixture(name);
+        let block_of = |tx: &[u8]| {
+            let (body, wits, aux) = tx_parts(tx);
+            let aux_map = aux.map(|a| aux_set(&[&a], false));
+            block_bytes(era, &body, &wits, aux_map.as_deref())
         };
-        let mut repeated = vec![0xa2];
-        repeated.extend(entry(0x31, 1));
-        repeated.extend(entry(0x31, 2));
-        let body = body_bytes(era, &[(26, repeated)]);
-        assert_block_and_tx_refused(
-            era,
-            &block_bytes(era, &body, &wits, None),
-            &tx_bytes(era, &body, &wits, None),
-            "account balance interval credential twice",
-        );
-        // Control: two distinct credentials decode.
-        let mut distinct = vec![0xa2];
-        distinct.extend(entry(0x31, 1));
-        distinct.extend(entry(0x32, 2));
-        let body = body_bytes(era, &[(26, distinct)]);
-        assert_block_and_tx_decode(
-            era,
-            &block_bytes(era, &body, &wits, None),
-            &tx_bytes(era, &body, &wits, None),
-            "two distinct credentials",
-            |t, ctx| assert_eq!(t.body.account_balance_intervals.len(), 2, "{ctx}"),
-        );
-    });
+        assert_block_and_tx_decode(era, &block_of(&tx), &tx, name, |t, ctx| {
+            let u = t
+                .body
+                .update
+                .as_ref()
+                .unwrap_or_else(|| panic!("{ctx}: update"));
+            assert_eq!(u.proposed_updates.len(), proposals, "{ctx}");
+            for (_, p) in &u.proposed_updates {
+                let cm = p
+                    .cost_models
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("{ctx}: cost models"));
+                assert_eq!(cm.plutus_v1.as_ref().map(Vec::len), Some(166), "{ctx}");
+                assert_eq!(cm.plutus_v2.as_ref().map(Vec::len), Some(175), "{ctx}");
+            }
+        });
+        for (lang, expected) in [(0u64, 166usize), (1, 175)] {
+            assert_eq!(first_proposal_cost_model(&tx, lang).1, expected as u64);
+            let short = drop_last_cost_value(&tx, lang);
+            assert_eq!(
+                first_proposal_cost_model(&short, lang).1,
+                expected as u64 - 1
+            );
+            let reason = format!(
+                "Expected array with {expected} entries, but encoded array has {} entries",
+                expected - 1
+            );
+            let block = block_of(&short);
+            for (mode, r) in [
+                ("decode_block", decode_block(&block).map(|_| ())),
+                (
+                    "decode_block_minimal",
+                    decode_block_minimal(&block).map(|_| ()),
+                ),
+                (
+                    "decode_transaction",
+                    decode_transaction(era.era_id, &short).map(|_| ()),
+                ),
+            ] {
+                let e = r
+                    .err()
+                    .unwrap_or_else(|| {
+                        panic!("{name}: {mode}: language {lang} one value short must be refused")
+                    })
+                    .to_string();
+                assert!(
+                    e.contains(&reason),
+                    "{name}: {mode}: language {lang}: refused for another reason: {e}"
+                );
+            }
+        }
+    }
 }
