@@ -19087,6 +19087,220 @@ fn test_apply_block_alonzo_output_value_uses_max_val_size_parameter() {
     );
 }
 
+// ── Output-value size cap covers the COLLATERAL RETURN from Babbage ──────────
+//
+// cardano-ledger 95b369053fd3:
+//   Babbage/Rules/Utxo.hs L398-404  `allSizedOutputs = txBody ^. allSizedOutputsTxBodyF`,
+//                                   `allOutputs = fmap sizedValue allSizedOutputs`,
+//                                   `runTest $ Alonzo.validateOutputTooBigUTxO pp allOutputs`
+//   Babbage/TxBody.hs L238-247      `allSizedOutputsBabbageTxBodyF` = outputs |> collateralReturn
+//   Conway/Rules/Utxo.hs L253       `Babbage.babbageUtxoValidation` (inherited)
+// UTXO is Phase-1 and runs before UTXOS reads the `isValid` tag, so the cap
+// applies to BOTH tag polarities.
+
+/// A ledger state and a one-tx whose REGULAR output is small and whose
+/// COLLATERAL RETURN value serialises to exactly `target` bytes, under
+/// `pv_major`/`era`, tagged `is_valid`. The collateral input carries the same
+/// multi-asset bundle as the return, so the collateral balance is ADA-only.
+fn collateral_return_value_size_case(
+    pv_major: u64,
+    era: Era,
+    target: u64,
+    max_val_size: u64,
+    is_valid: bool,
+) -> (LedgerState, Transaction) {
+    let (policies, name_len) = (60u8..250)
+        .flat_map(|p| (0usize..=32).map(move |l| (p, l)))
+        .find(|&(p, l)| {
+            dugite_serialization::encode_value(&tuned_value(90_000_000, p, l)).len() as u64
+                == target
+        })
+        .expect("a value of the target size exists");
+    let mut params = ProtocolParameters::mainnet_defaults();
+    params.protocol_version_major = pv_major;
+    params.min_utxo_value = Lovelace(1_000_000);
+    params.max_val_size = max_val_size;
+    let mut state = LedgerState::new(params);
+    let spend = TransactionInput {
+        transaction_id: Hash32::from_bytes([0xE6; 32]),
+        index: 0,
+    };
+    let collateral = TransactionInput {
+        transaction_id: Hash32::from_bytes([0xE7; 32]),
+        index: 0,
+    };
+    state
+        .utxo
+        .utxo_set
+        .insert(spend.clone(), make_lovelace_output(100_000_000));
+    let mut col_out = make_lovelace_output(100_000_000);
+    col_out.value = tuned_value(100_000_000, policies, name_len);
+    state.utxo.utxo_set.insert(collateral.clone(), col_out);
+    let mut col_ret = make_lovelace_output(90_000_000);
+    col_ret.value = tuned_value(90_000_000, policies, name_len);
+    assert_eq!(
+        dugite_serialization::encode_value(&col_ret.value).len() as u64,
+        target
+    );
+    let mut tx = make_simple_tx(0xE8, vec![spend], vec![make_lovelace_output(95_000_000)]);
+    tx.body.fee = Lovelace(5_000_000);
+    tx.body.collateral = vec![collateral];
+    tx.body.collateral_return = Some(col_ret);
+    tx.is_valid = is_valid;
+    tx.era = era;
+    (state, tx)
+}
+
+/// `collateral_return_value_size_case` applied as a one-tx block through
+/// `apply_block(ValidateAll)`.
+fn apply_collateral_return_value_size_block(
+    pv_major: u64,
+    era: Era,
+    target: u64,
+    max_val_size: u64,
+    is_valid: bool,
+) -> Result<(), LedgerError> {
+    let (mut state, tx) =
+        collateral_return_value_size_case(pv_major, era, target, max_val_size, is_valid);
+    let mut block = make_test_block(1_000, 1, Hash32::ZERO, vec![tx]);
+    block.header.protocol_version.major = pv_major;
+    block.era = era;
+    state
+        .apply_block(&block, BlockValidationMode::ValidateAll)
+        .map(|_| ())
+}
+
+/// The same case through `validate_transaction_with_context`, the one call
+/// behind both block apply (`is_valid = true`) and mempool admission (either
+/// tag). Returns every validation error it reports.
+fn collateral_return_value_size_verdict(
+    pv_major: u64,
+    era: Era,
+    target: u64,
+    max_val_size: u64,
+    is_valid: bool,
+) -> Vec<crate::validation::ValidationError> {
+    let (state, tx) =
+        collateral_return_value_size_case(pv_major, era, target, max_val_size, is_valid);
+    match crate::validation::validate_transaction_with_context(
+        &tx,
+        &state.utxo.utxo_set,
+        &state.epochs.protocol_params,
+        1_000,
+        1_000,
+        None,
+        crate::validation::ValidationContext::new(),
+    ) {
+        Ok(()) => Vec::new(),
+        Err(errors) => errors,
+    }
+}
+
+fn output_value_too_large_in(errors: &[crate::validation::ValidationError]) -> Option<(u64, u64)> {
+    errors.iter().find_map(|e| match e {
+        crate::validation::ValidationError::OutputValueTooLarge { maximum, actual } => {
+            Some((*maximum, *actual))
+        }
+        _ => None,
+    })
+}
+
+#[test]
+fn test_apply_block_conway_collateral_return_value_of_exactly_max_val_size_is_accepted() {
+    let result = apply_collateral_return_value_size_block(10, Era::Conway, 4_000, 4_000, true);
+    assert!(
+        result.is_ok(),
+        "strict `>`: a 4000-byte collateral return at maxValSize=4000 applies; got {result:?}"
+    );
+}
+
+#[test]
+fn test_apply_block_conway_collateral_return_value_over_max_val_size_is_refused() {
+    let result = apply_collateral_return_value_size_block(10, Era::Conway, 4_001, 4_000, true);
+    assert!(
+        matches!(&result, Err(LedgerError::BlockTxValidationFailed { errors, .. })
+            if errors.contains("Output value too large")
+                && errors.contains("maximum=4000, actual=4001")),
+        "a 4001-byte collateral return must be refused; got {result:?}"
+    );
+}
+
+#[test]
+fn test_apply_block_babbage_collateral_return_value_over_max_val_size_is_refused() {
+    // PV 7 is the first Babbage protocol version: the gate is `>= 7`.
+    let result = apply_collateral_return_value_size_block(7, Era::Babbage, 4_001, 4_000, true);
+    assert!(
+        matches!(&result, Err(LedgerError::BlockTxValidationFailed { errors, .. })
+            if errors.contains("maximum=4000, actual=4001")),
+        "Babbage (PV 7) must check the collateral return too; got {result:?}"
+    );
+    let result = apply_collateral_return_value_size_block(7, Era::Babbage, 4_000, 4_000, true);
+    assert!(result.is_ok(), "exactly maxValSize applies; got {result:?}");
+}
+
+#[test]
+fn test_validate_collateral_return_value_over_max_val_size_is_refused_for_both_tags() {
+    // UTXO's Phase-1 checks run before UTXOS reads `isValid`, so the cap binds
+    // an `is_valid = false` tx exactly as it binds an `is_valid = true` one.
+    for is_valid in [true, false] {
+        let over = collateral_return_value_size_verdict(10, Era::Conway, 4_001, 4_000, is_valid);
+        assert_eq!(
+            output_value_too_large_in(&over),
+            Some((4_000, 4_001)),
+            "is_valid={is_valid}: 4001-byte collateral return must be refused; got {over:?}"
+        );
+        let at_max = collateral_return_value_size_verdict(10, Era::Conway, 4_000, 4_000, is_valid);
+        assert_eq!(
+            output_value_too_large_in(&at_max),
+            None,
+            "is_valid={is_valid}: exactly maxValSize must not fire; got {at_max:?}"
+        );
+    }
+}
+
+// Block apply runs Phase-1 for `is_valid = false` txs only once main's
+// a7ebc9e905 is in the tree; this branch's base predates it, so these two are
+// `#[ignore]`d and must be enabled when the stack is rebased onto main. They
+// assert on the rule's own error: the fixture has no redeemers, so an
+// `is_valid = false` block is ALSO refused for the tag mismatch
+// (`PassedUnexpectedly`), which is why a bare `is_err()` would prove nothing.
+
+#[test]
+#[ignore = "needs block apply to run Phase-1 for is_valid=false txs (main a7ebc9e905); enable on rebase"]
+fn test_apply_block_invalid_tx_collateral_return_value_over_max_val_size_is_refused() {
+    let result = apply_collateral_return_value_size_block(10, Era::Conway, 4_001, 4_000, false);
+    assert!(
+        matches!(&result, Err(LedgerError::BlockTxValidationFailed { errors, .. })
+            if errors.contains("Output value too large")
+                && errors.contains("maximum=4000, actual=4001")),
+        "an is_valid=false block with a 4001-byte collateral return must carry the output-size \
+         failure; got {result:?}"
+    );
+}
+
+#[test]
+#[ignore = "needs block apply to run Phase-1 for is_valid=false txs (main a7ebc9e905); enable on rebase"]
+fn test_apply_block_invalid_tx_collateral_return_value_at_max_val_size_has_no_size_failure() {
+    // Still refused for the tag mismatch, so assert the ABSENCE of this rule's error.
+    let result = apply_collateral_return_value_size_block(10, Era::Conway, 4_000, 4_000, false);
+    assert!(
+        !is_output_value_too_large(&result),
+        "exactly maxValSize must not raise the output-size failure; got {result:?}"
+    );
+}
+
+#[test]
+fn test_apply_block_alonzo_ignores_a_collateral_return_value_over_max_val_size() {
+    // Collateral return does not exist before Babbage (PV < 7): the gate leaves
+    // Alonzo behaviour unchanged. (An Alonzo wire tx cannot carry key 16; this
+    // pins that the validator does not start consulting it below PV 7.)
+    let result = apply_collateral_return_value_size_block(6, Era::Alonzo, 4_001, 4_000, true);
+    assert!(
+        !is_output_value_too_large(&result),
+        "below PV 7 the collateral return is not an output; got {result:?}"
+    );
+}
+
 // ── A pool registration needs the OPERATOR (cold) key witness ───────────────
 //
 // cardano-ledger f649f9751074d2ab3de033fc3912f29c9862c1f5: `poolCertKeyHashWitness`
