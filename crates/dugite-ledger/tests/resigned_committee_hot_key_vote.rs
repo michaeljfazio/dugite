@@ -36,7 +36,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 use dugite_ledger::state::{BlockValidationMode, LedgerState, ProposalState};
 use dugite_ledger::utxo::UtxoSet;
 use dugite_ledger::validation::{validate_transaction_with_context, ValidationError};
-use dugite_primitives::address::{Address, ByronAddress};
 use dugite_primitives::block::{Block, BlockHeader, OperationalCert, ProtocolVersion, VrfOutput};
 use dugite_primitives::credentials::Credential;
 use dugite_primitives::era::Era;
@@ -49,6 +48,9 @@ use dugite_primitives::transaction::{
     Voter, VotingProcedure,
 };
 use dugite_primitives::value::{Lovelace, Value};
+
+#[path = "common/byron_fixture.rs"]
+mod byron_fixture;
 
 const FEE: u64 = 200_000;
 const INPUT_AMOUNT: u64 = 10_000_000;
@@ -132,9 +134,7 @@ impl Signer {
 
 fn byron_out(lovelace: u64) -> TransactionOutput {
     TransactionOutput {
-        address: Address::Byron(ByronAddress {
-            payload: vec![0x82, 0x00, 0x01],
-        }),
+        address: byron_fixture::address(),
         value: Value::lovelace(lovelace),
         datum: OutputDatum::None,
         script_ref: None,
@@ -260,7 +260,12 @@ fn tx_with(
         hash,
         body,
         witness_set: TransactionWitnessSet {
-            vkey_witnesses: signers.iter().map(|s| s.witness(&hash)).collect(),
+            // The spent input is at the fixture Byron address: its witness too.
+            vkey_witnesses: signers
+                .iter()
+                .map(|s| s.witness(&hash))
+                .chain(std::iter::once(byron_fixture::witness(&hash)))
+                .collect(),
             native_scripts: Vec::new(),
             bootstrap_witnesses: Vec::new(),
             plutus_v1_scripts: Vec::new(),

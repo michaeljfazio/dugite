@@ -260,68 +260,24 @@ impl LedgerState {
         }
     }
 
-    /// Process a governance vote.
+    /// Test-only: record a vote the way block apply does.
     ///
-    /// Validates that a CC voter is an elected (current) committee member.
-    /// Post-bootstrap (protocol >= 10), votes from non-committee credentials are
-    /// rejected with `UnelectedCommitteeVoter` per Haskell's GOV rule.
-    ///
-    /// During bootstrap (protocol == 9) this check is skipped since committee
-    /// membership rules are not yet fully active.
-    #[allow(dead_code)]
-    pub(crate) fn process_vote(
+    /// Block apply (`process_governance_votes_and_proposals` in `eras/conway.rs`)
+    /// stores EVERY vote the transaction carries in `votes_by_action`, last vote
+    /// per voter wins. Whether a committee voter is eligible is decided at
+    /// ratification (`committeeAcceptedRatio`) and by the GOV predicates, never by
+    /// dropping the vote on arrival, so this helper does not filter either. It
+    /// replaces the former `process_vote`, which dropped an expired or
+    /// unauthorised committee member's vote and so pinned a rule production does
+    /// not follow. The tally and DRep-activity updates are kept because tests
+    /// that predate the replacement assert on them.
+    #[cfg(test)]
+    pub(crate) fn record_vote_for_test(
         &mut self,
         voter: &Voter,
         action_id: &GovActionId,
         procedure: &VotingProcedure,
     ) {
-        // --- Check: Unelected CC member vote rejection (protocol >= 10) ---
-        //
-        // Per Haskell `Conway.GOV` rule, a `ConstitutionalCommittee` voter must
-        // correspond to a hot credential that is currently authorized for an elected
-        // (non-expired, non-resigned) cold credential in `committee_hot_keys`.
-        //
-        // Haskell: `isElected govState voter` checks that the hot credential maps
-        // back to a cold credential that is a current committee member.
-        //
-        // We check during vote processing (not just ratification) to match Haskell's
-        // UTXOW / GOV rule which rejects the entire transaction carrying such a vote.
-        // Here we emit a warning and skip the vote record to avoid permanent state
-        // pollution, while still allowing block replay for confirmed blocks.
-        if let Voter::ConstitutionalCommittee(cred) = voter {
-            if !self.is_bootstrap_phase() {
-                let hot_hash = credential_to_hash(cred);
-                // A vote is valid if the hot credential is authorised for any
-                // current (non-expired, non-resigned) cold credential.
-                let is_elected = self.gov.governance.committee_hot_keys.iter().any(
-                    |(cold_hash, registered_hot)| {
-                        *registered_hot == hot_hash
-                            && !self
-                                .gov
-                                .governance
-                                .committee_resigned
-                                .contains_key(cold_hash)
-                            && self
-                                .gov
-                                .governance
-                                .committee_expiration
-                                .get(cold_hash)
-                                .is_some_and(|exp| self.epoch <= *exp)
-                    },
-                );
-                if !is_elected {
-                    warn!(
-                        tx = %action_id.transaction_id.to_hex(),
-                        action_index = action_id.action_index,
-                        hot_cred = %hot_hash.to_hex(),
-                        "UnelectedCommitteeVoter: CC vote from unelected hot credential — ignoring"
-                    );
-                    return;
-                }
-            }
-        }
-
-        // Update vote tally on the proposal
         if let Some(proposal) = Arc::make_mut(&mut self.gov.governance)
             .proposals
             .get_mut(action_id)
@@ -332,8 +288,6 @@ impl LedgerState {
                 Vote::Abstain => proposal.abstain_votes += 1,
             }
         }
-
-        // Track DRep activity — voting counts as activity per CIP-1694
         if let Voter::DRep(cred) = voter {
             let drep_hash = credential_to_hash(cred);
             let expiry = self.compute_drep_expiry();
@@ -344,19 +298,11 @@ impl LedgerState {
                 drep.drep_expiry = expiry;
             }
         }
-
-        // Record the vote (indexed by action_id for efficient ratification).
-        // Inner map is keyed by `Voter`; insert is O(log n) last-vote-wins.
         Arc::make_mut(&mut self.gov.governance)
             .votes_by_action
             .entry(action_id.clone())
             .or_default()
             .insert(voter.clone(), procedure.clone());
-
-        debug!(
-            "Vote cast by {:?} on {:?}: {:?}",
-            voter, action_id, procedure.vote
-        );
     }
 
     /// Delta-capturing variant of [`process_proposal`].
@@ -569,101 +515,6 @@ impl LedgerState {
                 action_id,
                 proposal: state_for_delta,
             });
-    }
-
-    /// Delta-capturing variant of [`process_vote`].
-    ///
-    /// Performs the exact same validation and state mutations as `process_vote`.
-    /// Additionally, pushes a [`GovernanceChange::CastVote`] entry into `delta` after
-    /// all mutations succeed.
-    ///
-    /// When a vote is rejected (unelected CC member post-bootstrap), no delta entry
-    /// is pushed — matching the early-return semantics of the underlying method.
-    #[allow(dead_code)]
-    pub(crate) fn process_vote_with_delta(
-        &mut self,
-        voter: &Voter,
-        action_id: &GovActionId,
-        procedure: &VotingProcedure,
-        delta: &mut LedgerDelta,
-    ) {
-        // --- Check: Unelected CC member vote rejection (protocol >= 10) ---
-        //
-        // Mirrors the identical check in `process_vote`.
-        if let Voter::ConstitutionalCommittee(cred) = voter {
-            if !self.is_bootstrap_phase() {
-                let hot_hash = credential_to_hash(cred);
-                let is_elected = self.gov.governance.committee_hot_keys.iter().any(
-                    |(cold_hash, registered_hot)| {
-                        *registered_hot == hot_hash
-                            && !self
-                                .gov
-                                .governance
-                                .committee_resigned
-                                .contains_key(cold_hash)
-                            && self
-                                .gov
-                                .governance
-                                .committee_expiration
-                                .get(cold_hash)
-                                .is_some_and(|exp| self.epoch <= *exp)
-                    },
-                );
-                if !is_elected {
-                    warn!(
-                        tx = %action_id.transaction_id.to_hex(),
-                        action_index = action_id.action_index,
-                        hot_cred = %hot_hash.to_hex(),
-                        "UnelectedCommitteeVoter: CC vote from unelected hot credential — ignoring"
-                    );
-                    return;
-                }
-            }
-        }
-
-        // Update vote tally on the proposal.
-        if let Some(proposal) = Arc::make_mut(&mut self.gov.governance)
-            .proposals
-            .get_mut(action_id)
-        {
-            match procedure.vote {
-                Vote::Yes => proposal.yes_votes += 1,
-                Vote::No => proposal.no_votes += 1,
-                Vote::Abstain => proposal.abstain_votes += 1,
-            }
-        }
-
-        // Track DRep activity — voting counts as activity per CIP-1694.
-        if let Voter::DRep(cred) = voter {
-            let drep_hash = credential_to_hash(cred);
-            let expiry = self.compute_drep_expiry();
-            if let Some(drep) = Arc::make_mut(&mut self.gov.governance)
-                .dreps
-                .get_mut(&drep_hash)
-            {
-                drep.drep_expiry = expiry;
-            }
-        }
-
-        // Record the vote (indexed by action_id for efficient ratification).
-        // Inner map is keyed by `Voter`; insert is O(log n) last-vote-wins.
-        Arc::make_mut(&mut self.gov.governance)
-            .votes_by_action
-            .entry(action_id.clone())
-            .or_default()
-            .insert(voter.clone(), procedure.clone());
-
-        debug!(
-            "Vote cast (with delta) by {:?} on {:?}: {:?}",
-            voter, action_id, procedure.vote
-        );
-
-        // Vote was recorded — push to delta after all mutations complete.
-        delta.governance_changes.push(GovernanceChange::CastVote {
-            action_id: action_id.clone(),
-            voter: voter.clone(),
-            procedure: procedure.clone(),
-        });
     }
 
     /// Check all active governance proposals for ratification.
@@ -5018,7 +4869,7 @@ mod tests {
 
     pub(super) fn cc_vote_yes(state: &mut LedgerState, action_id: &GovActionId) {
         let hot_cred = Credential::VerificationKey(Hash28::from_bytes([20u8; 28]));
-        state.process_vote(
+        state.record_vote_for_test(
             &Voter::ConstitutionalCommittee(hot_cred),
             action_id,
             &VotingProcedure {
@@ -5037,13 +4888,13 @@ mod tests {
         let voter = Voter::DRep(Credential::VerificationKey(Hash28::from_bytes(
             [i as u8; 28],
         )));
-        state.process_vote(&voter, action_id, &VotingProcedure { vote, anchor: None });
+        state.record_vote_for_test(&voter, action_id, &VotingProcedure { vote, anchor: None });
     }
 
     pub(super) fn spo_vote(state: &mut LedgerState, i: usize, action_id: &GovActionId, vote: Vote) {
         let pool_hash = Hash28::from_bytes([100 + i as u8; 28]).to_hash32_padded();
         let voter = Voter::StakePool(pool_hash);
-        state.process_vote(&voter, action_id, &VotingProcedure { vote, anchor: None });
+        state.record_vote_for_test(&voter, action_id, &VotingProcedure { vote, anchor: None });
     }
 
     // ========================================================================
@@ -5962,7 +5813,7 @@ mod tests {
         // Both CC members vote Yes
         cc_vote_yes(&mut state, &action_id);
         let hot2_cred = Credential::VerificationKey(Hash28::from_bytes([21u8; 28]));
-        state.process_vote(
+        state.record_vote_for_test(
             &Voter::ConstitutionalCommittee(hot2_cred),
             &action_id,
             &VotingProcedure {

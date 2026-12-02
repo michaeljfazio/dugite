@@ -1971,13 +1971,17 @@ pub(crate) fn apply_conway_cert(
             if matches!(cold_credential, Credential::Script(_)) {
                 governance.script_committee_credentials.insert(cold_key);
             }
+            // `script_committee_hot_credentials` is keyed by the HOT credential
+            // hash: `GetCommitteeState` resolves a member's current hot key via
+            // `committee_hot_keys` and then probes this set with it, the Mithril
+            // import fills it by hot hash, and `prune_committee_state` drops
+            // markers by hot hash. Keying it by the cold credential here made a
+            // script hot credential invisible to that probe, so the query reported
+            // it as a key hash. A displaced hot key's marker is never looked up
+            // again (typed hashes keep key and script hot credentials distinct),
+            // so it needs no removal here.
             if matches!(hot_credential, Credential::Script(_)) {
-                governance.script_committee_hot_credentials.insert(cold_key);
-            } else {
-                // Re-auth with key hot key: remove previous script tracking.
-                governance
-                    .script_committee_hot_credentials
-                    .remove(&cold_key);
+                governance.script_committee_hot_credentials.insert(hot_key);
             }
             debug!(
                 "CC hot key authorized: {} -> {}",
@@ -1995,6 +1999,21 @@ pub(crate) fn apply_conway_cert(
             governance
                 .committee_resigned
                 .insert(cold_key, anchor.clone());
+            // Haskell's `CommitteeMemberResigned` REPLACES the member's
+            // `CommitteeHotCredential` (one `CommitteeAuthorization` per cold
+            // credential), so the hot credential is gone after a resignation.
+            // dugite keeps the two in separate maps, so drop the hot key here, and
+            // its script-type marker unless another member authorizes the same hot
+            // credential (mirrors `prune_committee_state`).
+            if let Some(hot_key) = governance.committee_hot_keys.remove(&cold_key) {
+                if !governance
+                    .committee_hot_keys
+                    .values()
+                    .any(|other| *other == hot_key)
+                {
+                    governance.script_committee_hot_credentials.remove(&hot_key);
+                }
+            }
             if matches!(cold_credential, Credential::Script(_)) {
                 governance.script_committee_credentials.insert(cold_key);
             }
@@ -3910,6 +3929,112 @@ mod tests {
         );
     }
 
+    /// Apply `certs` to fresh sub-states through the live Conway tx handler.
+    fn apply_committee_certs(certs_in_tx: Vec<Certificate>) -> GovSubState {
+        let rules = ConwayRules::new();
+        let params = ProtocolParameters::mainnet_defaults();
+        let ctx = make_conway_ctx(&params);
+        let mut utxo = make_utxo_sub(vec![]);
+        let mut certs = make_cert_sub();
+        let mut gov = make_gov_sub();
+        let mut epochs = make_epoch_sub();
+        for (i, cert) in certs_in_tx.into_iter().enumerate() {
+            let mut tx = make_tx(0x10 + i as u8, vec![], vec![], 0);
+            tx.body.certificates = vec![cert];
+            rules
+                .apply_valid_tx(
+                    &tx,
+                    BlockValidationMode::ApplyOnly,
+                    &ctx,
+                    &mut utxo,
+                    &mut certs,
+                    &mut gov,
+                    &mut epochs,
+                )
+                .expect("committee certificate applies");
+        }
+        gov
+    }
+
+    /// Resignation REPLACES the hot credential in Haskell
+    /// (`CommitteeMemberResigned` overwrites `CommitteeHotCredential`; cardano-ledger
+    /// `Rules/GovCert.hs` `checkAndOverwriteCommitteeMemberState`), so no hot key
+    /// survives it, and neither does the hot credential's script marker.
+    #[test]
+    fn test_conway_committee_resign_drops_hot_key_and_script_marker() {
+        let cold = Credential::VerificationKey(Hash28::from_bytes([0xC0; 28]));
+        let hot = Credential::Script(Hash28::from_bytes([0xBB; 28]));
+        let gov = apply_committee_certs(vec![
+            Certificate::CommitteeHotAuth {
+                cold_credential: cold.clone(),
+                hot_credential: hot.clone(),
+            },
+            Certificate::CommitteeColdResign {
+                cold_credential: cold.clone(),
+                anchor: None,
+            },
+        ]);
+        let g = &gov.governance;
+        assert!(g.committee_resigned.contains_key(&cold.to_typed_hash32()));
+        assert!(
+            !g.committee_hot_keys.contains_key(&cold.to_typed_hash32()),
+            "a resigned member must not keep its hot key"
+        );
+        assert!(
+            !g.script_committee_hot_credentials
+                .contains(&hot.to_typed_hash32()),
+            "the dropped hot credential's script marker must go with it"
+        );
+    }
+
+    /// Resigning one member must not strip the script marker of a hot credential
+    /// another member still authorizes.
+    #[test]
+    fn test_conway_committee_resign_keeps_marker_shared_hot_credential() {
+        let cold_a = Credential::VerificationKey(Hash28::from_bytes([0xC1; 28]));
+        let cold_b = Credential::VerificationKey(Hash28::from_bytes([0xC2; 28]));
+        let hot = Credential::Script(Hash28::from_bytes([0xBB; 28]));
+        let gov = apply_committee_certs(vec![
+            Certificate::CommitteeHotAuth {
+                cold_credential: cold_a.clone(),
+                hot_credential: hot.clone(),
+            },
+            Certificate::CommitteeHotAuth {
+                cold_credential: cold_b.clone(),
+                hot_credential: hot.clone(),
+            },
+            Certificate::CommitteeColdResign {
+                cold_credential: cold_a,
+                anchor: None,
+            },
+        ]);
+        let g = &gov.governance;
+        assert_eq!(
+            g.committee_hot_keys.get(&cold_b.to_typed_hash32()),
+            Some(&hot.to_typed_hash32())
+        );
+        assert!(g
+            .script_committee_hot_credentials
+            .contains(&hot.to_typed_hash32()));
+    }
+
+    /// `script_committee_hot_credentials` is keyed by the HOT credential hash
+    /// (the query probes it with the member's current hot key). A script hot
+    /// credential authorised by a key cold credential must be found under the hot
+    /// hash and nowhere under the cold hash.
+    #[test]
+    fn test_conway_script_hot_credential_is_keyed_by_hot_hash() {
+        let cold = Credential::VerificationKey(Hash28::from_bytes([0xC0; 28]));
+        let hot = Credential::Script(Hash28::from_bytes([0xBB; 28]));
+        let gov = apply_committee_certs(vec![Certificate::CommitteeHotAuth {
+            cold_credential: cold.clone(),
+            hot_credential: hot.clone(),
+        }]);
+        let set = &gov.governance.script_committee_hot_credentials;
+        assert!(set.contains(&hot.to_typed_hash32()));
+        assert!(!set.contains(&cold.to_typed_hash32()));
+    }
+
     /// Governance votes are recorded correctly.
     #[test]
     fn test_conway_governance_votes() {
@@ -5733,7 +5858,7 @@ mod tests {
     // `test_update_committee_no_cc_required_when_confidence` in
     // state/governance.rs already proves the basic enactment loop works
     // when proposals + votes are added via `process_proposal` /
-    // `process_vote` directly on `LedgerState`.  The chunk-replay path
+    // `record_vote_for_test` directly on `LedgerState`.  The chunk-replay path
     // dispatches through `ConwayRules::apply_valid_tx →
     // process_governance_votes_and_proposals`, which is a different code
     // path with no bootstrap guard, no `prev_action_id` chain validation,

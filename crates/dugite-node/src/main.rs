@@ -1245,9 +1245,12 @@ fn constitution_json(
 /// seven members.
 ///
 /// Resignation wins over any hot-key entry. It is permanent upstream
-/// (`checkAndOverwriteCommitteeMemberState`) and dugite drops the hot key on
-/// resign, so the two maps are disjoint in practice; the precedence makes that
-/// independent of the drop rather than reliant on it.
+/// (`checkAndOverwriteCommitteeMemberState`) and block apply drops the hot key
+/// on resign (Haskell's `CommitteeMemberResigned` replaces the
+/// `CommitteeHotCredential`), so the two maps are disjoint. A ledger-state
+/// snapshot written before that drop existed can still carry a resigned
+/// member's stale hot key, so the precedence below is kept rather than relying
+/// on the drop alone.
 fn committee_state_json(gov: &dugite_ledger::state::GovernanceState) -> serde_json::Value {
     let mut creds = serde_json::Map::new();
     for (cold, hot) in &gov.committee_hot_keys {
