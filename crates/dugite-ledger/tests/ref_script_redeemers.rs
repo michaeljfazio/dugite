@@ -1970,29 +1970,29 @@ fn nothing_to_evaluate_without_a_phase1_failure_still_raises_passed_unexpectedly
     }
 }
 
-/// (4) A UTXOW failure recorded before UTXO is called also suppresses it: an
-/// `is_valid = false` Babbage transaction with a MIR certificate and too few
-/// genesis-delegate signatures (`validateMIRInsufficientGenesisSigs`, run by
-/// `babbageUtxowMirTransition` before `babbageUtxowTransition` calls UTXO,
-/// cardano-ledger 95b369053fd3 `Babbage/Rules/Utxow.hs` L310-320, L406, L439)
-/// raises only that failure.
-#[test]
-fn nothing_to_evaluate_after_a_mir_quorum_failure_raises_only_it() {
+/// The genesis-delegate key that `with_failed_mir_quorum` registers and that no
+/// transaction here signs with.
+const UNSIGNING_DELEGATE: [u8; 28] = [0xB2; 28];
+
+/// Add a MIR certificate to `b`, which no genesis delegate signs.
+fn with_failed_mir_quorum(b: &mut Built) {
     use dugite_primitives::transaction::{MIRSource, MIRTarget};
-    let row = BABBAGE_V2;
-    let mut b = plain_invalid(row);
     b.tx.body.certificates = vec![Certificate::MoveInstantaneousRewards {
         source: MIRSource::Reserves,
         target: MIRTarget::OtherAccountingPot(1_000),
     }];
-    let ledger = ledger_for(&b, row);
+}
+
+/// Mempool admission with one genesis delegate registered and a quorum of 1.
+fn mempool_with_mir_quorum(b: &Built, row: Row) -> Result<(), Vec<ValidationError>> {
+    let ledger = ledger_for(b, row);
     let ctx = ledger
         .mempool_validation_context()
         .with_genesis_delegate_keys(std::collections::HashSet::from([Hash28::from_bytes(
-            [0xB2; 28],
+            UNSIGNING_DELEGATE,
         )]))
         .with_update_quorum(1);
-    let errors = validate_transaction_with_context(
+    validate_transaction_with_context(
         &b.tx,
         &b.utxo_set(),
         &b.params,
@@ -2001,12 +2001,77 @@ fn nothing_to_evaluate_after_a_mir_quorum_failure_raises_only_it() {
         Some(&SlotConfig::preview()),
         ctx,
     )
-    .expect_err("the mempool refuses");
+}
+
+/// `apply_block(ValidateAll)` with the same genesis delegate and quorum in the
+/// ledger state.
+fn apply_with_mir_quorum(b: &Built, row: Row) -> (LedgerState, Result<(), String>) {
+    let mut ledger = ledger_for(b, row);
+    ledger.genesis_delegates.insert(
+        Hash28::from_bytes([0xA0; 28]),
+        (Hash28::from_bytes(UNSIGNING_DELEGATE), Hash32::ZERO),
+    );
+    ledger.update_quorum = 1;
+    let r = ledger
+        .apply_block(
+            &block_of(b.tx.clone(), row.era, row.pv),
+            BlockValidationMode::ValidateAll,
+        )
+        .map_err(|e| format!("{e:?}"));
+    (ledger, r)
+}
+
+/// Assert that both paths refuse `b` with exactly the MIR quorum failure.
+fn assert_only_the_mir_quorum_failure(label: &str, b: &Built, row: Row) {
+    let errors = mempool_with_mir_quorum(b, row).expect_err(&format!("{label}: mempool refuses"));
     assert!(
         matches!(
             errors.as_slice(),
-            [ValidationError::MIRInsufficientGenesisSigs { .. }]
+            [ValidationError::MIRInsufficientGenesisSigs {
+                present: 0,
+                required: 1,
+                ..
+            }]
         ),
-        "only the MIR quorum failure, no PassedUnexpectedly: {errors:?}"
+        "{label}: mempool raises only the MIR quorum failure: {errors:?}"
     );
+    let (ledger, r) = apply_with_mir_quorum(b, row);
+    let e = r.expect_err(&format!("{label}: the block is refused"));
+    let only = format!("errors: {:?}", errors[0].to_string());
+    assert!(
+        e.contains(&only),
+        "{label}: the block error carries exactly the MIR quorum failure: {e}"
+    );
+    assert!(!e.contains("PassedUnexpectedly"), "{label}: {e}");
+    assert!(ledger.utxo.utxo_set.contains(&b.spent), "{label}");
+}
+
+/// (4) A UTXOW failure recorded before UTXO is called also suppresses it: an
+/// `is_valid = false` transaction with no redeemers, a MIR certificate and too
+/// few genesis-delegate signatures (`validateMIRInsufficientGenesisSigs`, run
+/// before UTXO: cardano-ledger 95b369053fd3 Alonzo `Rules/Utxow.hs` L370-371
+/// before L386; Babbage `babbageUtxowMirTransition` L310-320 before
+/// `babbageUtxowTransition`, L439, whose UTXO call is L406) raises only that
+/// failure, in the mempool and under `apply_block(ValidateAll)`.
+#[test]
+fn nothing_to_evaluate_after_a_mir_quorum_failure_raises_only_it() {
+    for row in [BABBAGE_V2, ALONZO_V2] {
+        let mut b = plain_invalid(row);
+        with_failed_mir_quorum(&mut b);
+        assert_only_the_mir_quorum_failure(&format!("{row:?}"), &b, row);
+    }
+}
+
+/// (5) The same for an `is_valid = false` transaction whose Plutus script
+/// PASSES: UTXOS's `whenFailureFree` (`Babbage/Rules/Utxos.hs` L208-215) skips
+/// the evaluation, so there is no `ValidationTagMismatch PassedUnexpectedly`
+/// after the quorum failure.
+#[test]
+fn a_passing_script_after_a_mir_quorum_failure_raises_only_it() {
+    let row = BABBAGE_V2;
+    let mut b = build(row, Purpose::Spend, Provision::Witness, true, false);
+    b.tx.is_valid = false;
+    assert!(!b.tx.witness_set.redeemers.is_empty());
+    with_failed_mir_quorum(&mut b);
+    assert_only_the_mir_quorum_failure(&format!("{row:?} passing script"), &b, row);
 }
