@@ -1,0 +1,293 @@
+//! The forger stamps the era of the ledger TICKED to the forging slot (#1240).
+//!
+//! Haskell ticks the tip ledger to the forging slot (`getTickedLedgerState`,
+//! `applyChainTick`, which performs any hard-fork-combinator era transition due
+//! at the epoch boundary) and forges in the ticked era. dugite stamped
+//! `ls.era`, the era BEFORE the tick, so on the first block after a due hard
+//! fork the block carried the old era tag and the node's own strict era check
+//! (`check_block_era`, #1236) rejected it: a block producer could not produce
+//! the first block of a hard-fork epoch.
+//!
+//! These tests drive the REAL forge path, `Node::try_forge_block_at`: leader
+//! election, mempool selection, `forge_block`, ChainSelQueue, ledger apply with
+//! `ValidateAll`, announce. Nothing is mocked below it. The block that comes
+//! out is read back from the ChainDB.
+
+use dugite_ledger::state::FuturePParams;
+use dugite_primitives::block::Point;
+use dugite_primitives::era::Era;
+use dugite_primitives::hash::Hash32;
+use dugite_primitives::time::SlotNo;
+
+use super::era_tag_tests::{pool_credentials, Harness, EPOCH_LENGTH};
+
+impl Harness {
+    /// Make the node a block producer that is allowed to forge: credentials,
+    /// one hot peer, a recorded ChainSync intersection, and the pool in the
+    /// `mark` snapshot too (a slot in the NEXT epoch reads `mark`, the
+    /// forecast of the next `set`).
+    async fn enable_forging(&mut self) {
+        self.node.block_producer = Some(pool_credentials().0);
+        {
+            let mut pm = self.node.peer_manager.write().await;
+            let addr: std::net::SocketAddr = "127.0.0.1:3001".parse().unwrap();
+            pm.inner
+                .add_peer(addr, dugite_network::PeerSource::Topology);
+            assert!(pm.inner.promote_to_warm(&addr));
+            assert!(pm.inner.promote_to_hot(&addr));
+        }
+        self.node
+            .peer_intersection_established
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut ls = self.node.ledger_state.write().await;
+        let set = ls.epochs.snapshots.set.clone().expect("set snapshot");
+        ls.epochs.snapshots.mark = Some(set);
+    }
+
+    /// Call the real forge at each slot of `[from, to)` until the ledger tip
+    /// moves; return the new tip's `(slot, hash)`, or `None` if the forge never
+    /// produced an applied block.
+    async fn forge_first_block_in(&mut self, from: u64, to: u64) -> Option<(u64, Hash32)> {
+        let before = self.ledger_tip_point().await;
+        for slot in from..to {
+            self.node.try_forge_block_at(SlotNo(slot)).await;
+            let now = self.ledger_tip_point().await;
+            if now != before {
+                return match now {
+                    Point::Specific(s, h) => Some((s.0, h)),
+                    Point::Origin => None,
+                };
+            }
+        }
+        None
+    }
+
+    /// The block stored under `hash`, decoded.
+    async fn stored_block(&self, hash: &Hash32) -> dugite_primitives::block::Block {
+        let cbor = self
+            .node
+            .chain_db
+            .read()
+            .await
+            .get_block(hash)
+            .expect("ChainDB read")
+            .expect("forged block is stored");
+        self.decode(&cbor).expect("forged block decodes")
+    }
+}
+
+/// Babbage -> Conway through a PPUP vote for protocol version 9: the ledger is
+/// still Babbage when the first block of epoch 1 is forged. The forged block
+/// must be the CONWAY block the tick adopts, and the node's own strict
+/// acceptance (ledger `ValidateAll` apply) must take it.
+#[tokio::test(flavor = "multi_thread")]
+async fn forged_first_block_of_a_due_babbage_to_conway_fork_is_conway_and_applies() {
+    let mut h = Harness::new(8).await;
+    let parent = h.bootstrap(Era::Babbage, 8).await;
+    h.schedule_hard_fork(9).await;
+    h.enable_forging().await;
+    assert_eq!(h.ledger_era().await, Era::Babbage, "ledger is pre-tick");
+
+    let (slot, hash) = h
+        .forge_first_block_in(EPOCH_LENGTH, EPOCH_LENGTH + 100)
+        .await
+        .expect("the forge must produce a block the node's own acceptance takes");
+
+    assert!(slot >= EPOCH_LENGTH, "first block of epoch 1");
+    let block = h.stored_block(&hash).await;
+    assert_eq!(block.era, Era::Conway, "stamped with the TICKED era");
+    assert_eq!(*block.prev_hash(), parent.1);
+    assert_eq!(
+        h.ledger_era().await,
+        Era::Conway,
+        "applied: ledger is Conway"
+    );
+    assert_eq!(h.chain_db_tip_point().await, h.ledger_tip_point().await);
+    // The header protocol version is the node software's, not the ledger's
+    // (Haskell `shelleyProtocolVersion $ configBlock`, constant per node).
+    assert_eq!(
+        block.header.protocol_version,
+        h.node.config.node_protocol_version()
+    );
+}
+
+/// The same fork enacted by a `TestConwayHardForkAtEpoch` trigger (how a
+/// devnet is driven across a fork with no vote): no protocol-version change.
+#[tokio::test(flavor = "multi_thread")]
+async fn forged_first_block_of_a_trigger_fork_is_conway_and_applies() {
+    let mut h = Harness::new(8).await;
+    let _parent = h.bootstrap(Era::Babbage, 8).await;
+    h.node
+        .ledger_state
+        .write()
+        .await
+        .set_hard_fork_triggers([(Era::Conway, 1)].into_iter().collect());
+    h.enable_forging().await;
+
+    let (_, hash) = h
+        .forge_first_block_in(EPOCH_LENGTH, EPOCH_LENGTH + 100)
+        .await
+        .expect("the forge must produce an applied block");
+    assert_eq!(h.stored_block(&hash).await.era, Era::Conway);
+    assert_eq!(h.ledger_era().await, Era::Conway);
+}
+
+/// PV9 -> PV10 inside Conway: the era tag does not change, so the era rule has
+/// nothing to reject, but the same forge path must still produce a block the
+/// node accepts across an ENACTED `HardForkInitiation`.
+///
+/// The enactment is real: the frozen pulser the first epoch boundary installed
+/// is given a ratified `HardForkInitiation` to PV10 (the proposal in its frozen
+/// set, its id in `rsEnacted`) and `futurePParams` is definite at PV10, which
+/// is what Haskell's `predictFuturePParams` holds from that boundary on. The
+/// boundary into epoch 2 then enacts it through the ledger's own EPOCH rule.
+#[tokio::test(flavor = "multi_thread")]
+async fn forged_first_block_of_a_pv9_to_pv10_conway_fork_applies() {
+    use dugite_ledger::state::ProposalState;
+    use dugite_primitives::time::EpochNo;
+    use dugite_primitives::transaction::{GovAction, GovActionId, ProposalProcedure};
+
+    let mut h = Harness::new(9).await;
+    let parent = h.bootstrap(Era::Conway, 9).await;
+    h.enable_forging().await;
+
+    // Epoch 1: one block, so the epoch 0 -> 1 boundary installs a real pulser.
+    let (slot1, hash1) = h
+        .forge_first_block_in(EPOCH_LENGTH, EPOCH_LENGTH + 100)
+        .await
+        .expect("an epoch 1 block applies");
+    assert!(slot1 < 2 * EPOCH_LENGTH, "block is in epoch 1");
+    assert_ne!(hash1, parent.1);
+
+    let gid = GovActionId {
+        transaction_id: Hash32::from_bytes([0xaa; 32]),
+        action_index: 0,
+    };
+    {
+        let mut ls = h.node.ledger_state.write().await;
+        assert_eq!(ls.epoch, EpochNo(1));
+        // The boundary rotated the snapshots; give the pool its stake back in
+        // `mark`, which is what a slot of the NEXT epoch is elected from.
+        let set = ls.epochs.snapshots.set.clone().expect("set snapshot");
+        ls.epochs.snapshots.mark = Some(set);
+        let mut next = ls.epochs.protocol_params.clone();
+        next.protocol_version_major = 10;
+        next.protocol_version_minor = 0;
+        let gov = std::sync::Arc::make_mut(&mut ls.gov.governance);
+        gov.future_pparams = FuturePParams::DefinitePParamsUpdate(Box::new(next.clone()));
+        let pulser = gov
+            .drep_pulsing_state
+            .as_mut()
+            .expect("the epoch 0 -> 1 boundary froze a pulser");
+        pulser.snapshot.proposals.insert(
+            gid.clone(),
+            ProposalState {
+                procedure: ProposalProcedure {
+                    deposit: dugite_primitives::value::Lovelace(0),
+                    return_addr: vec![0xe0; 29],
+                    gov_action: GovAction::HardForkInitiation {
+                        prev_action_id: None,
+                        protocol_version: (10, 0),
+                    },
+                    anchor: dugite_primitives::transaction::Anchor {
+                        url: "https://example.invalid/hfi.json".to_string(),
+                        data_hash: Hash32::from_bytes([0xbb; 32]),
+                    },
+                },
+                proposed_epoch: EpochNo(0),
+                expires_epoch: EpochNo(10),
+                yes_votes: 0,
+                no_votes: 0,
+                abstain_votes: 0,
+                submission_index: 0,
+            },
+        );
+        pulser.ratify_state.computed_at_epoch = EpochNo(1);
+        pulser.ratify_state.enacted = vec![gid.clone()];
+        pulser.ratify_state.has_pparams_changes = true;
+        pulser.ratify_state.cur_pparams = next;
+        assert_eq!(ls.epochs.protocol_params.protocol_version_major, 9);
+        assert_eq!(ls.next_epoch_protocol_major(), 10);
+        assert_eq!(ls.era_due_at_next_boundary(), Era::Conway);
+    }
+
+    let (slot2, hash2) = h
+        .forge_first_block_in(2 * EPOCH_LENGTH, 2 * EPOCH_LENGTH + 100)
+        .await
+        .expect("the first block of the PV10 epoch applies");
+    assert!(slot2 >= 2 * EPOCH_LENGTH);
+    assert_eq!(h.stored_block(&hash2).await.era, Era::Conway);
+    let ls = h.node.ledger_state.read().await;
+    assert_eq!(ls.era, Era::Conway);
+    assert_eq!(
+        ls.epochs.protocol_params.protocol_version_major, 10,
+        "the boundary enacted the HardForkInitiation"
+    );
+}
+
+/// A slot inside the ledger's own epoch needs no tick: the era is the ledger's,
+/// even when a fork is due at the NEXT boundary.
+#[tokio::test(flavor = "multi_thread")]
+async fn forged_block_inside_the_current_epoch_keeps_the_ledger_era_before_a_due_fork() {
+    let mut h = Harness::new(8).await;
+    let parent = h.bootstrap(Era::Babbage, 8).await;
+    h.schedule_hard_fork(9).await;
+    h.enable_forging().await;
+    let from = parent.0 + 1;
+    assert!(from + 20 < EPOCH_LENGTH, "stay inside epoch 0");
+    let (_, hash) = h
+        .forge_first_block_in(from, EPOCH_LENGTH - 1)
+        .await
+        .expect("a block inside epoch 0 applies");
+    assert_eq!(h.stored_block(&hash).await.era, Era::Babbage);
+    assert_eq!(h.ledger_era().await, Era::Babbage);
+}
+
+/// No fork due: the first block of the next epoch keeps the ledger's era.
+#[tokio::test(flavor = "multi_thread")]
+async fn forged_first_block_of_an_epoch_with_no_fork_due_keeps_the_era() {
+    let mut h = Harness::new(10).await;
+    let _parent = h.bootstrap(Era::Conway, 10).await;
+    h.enable_forging().await;
+    let (_, hash) = h
+        .forge_first_block_in(EPOCH_LENGTH, EPOCH_LENGTH + 100)
+        .await
+        .expect("applies");
+    assert_eq!(h.stored_block(&hash).await.era, Era::Conway);
+}
+
+/// The forger's era and the acceptance rule agree for every due-fork shape the
+/// ledger can express, evaluated for the forging slot.
+#[tokio::test(flavor = "multi_thread")]
+async fn forger_era_equals_the_era_the_acceptance_rule_requires() {
+    let mut h = Harness::new(8).await;
+    // Ledger at Origin: the placeholder era is kept.
+    {
+        let ls = h.node.ledger_state.read().await;
+        assert_eq!(ls.era_at_slot_after_tick(EPOCH_LENGTH + 5), ls.era);
+    }
+    let _parent = h.bootstrap(Era::Babbage, 8).await;
+    h.schedule_hard_fork(9).await;
+    let ls = h.node.ledger_state.read().await;
+    assert_eq!(ls.era_at_slot_after_tick(EPOCH_LENGTH + 5), Era::Conway);
+    assert_eq!(
+        ls.era_at_slot_after_tick(EPOCH_LENGTH + 5),
+        ls.era_due_at_next_boundary()
+    );
+    assert_eq!(ls.era_at_slot_after_tick(EPOCH_LENGTH - 1), Era::Babbage);
+}
+
+/// The eviction decision of the forge's self-apply failure path: a wrong era tag
+/// is not the transactions' fault, so they stay in the mempool.
+#[test]
+fn a_wrong_era_failure_does_not_blame_the_mempool_transactions() {
+    use dugite_ledger::state::LedgerError;
+    let wrong_era = LedgerError::WrongBlockEra {
+        block_era: Era::Babbage,
+        ledger_era: Era::Babbage,
+        reason: "era is not the era the epoch tick adopts",
+    };
+    assert!(!super::own_block_failure_blames_transactions(&wrong_era));
+    let other = LedgerError::InvalidTransaction("bad tx".into());
+    assert!(super::own_block_failure_blames_transactions(&other));
+}

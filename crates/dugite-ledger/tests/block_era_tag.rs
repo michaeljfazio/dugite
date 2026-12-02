@@ -595,3 +595,141 @@ fn hard_fork_triggers_survive_a_snapshot_rollback_and_the_trigger_epoch_still_pa
         .check_block_era(&block(Era::Alonzo, EPOCH + 100, 2, tip_hash(&ls)))
         .is_err());
 }
+
+// ── The forger's era (#1240) ─────────────────────────────────────────────────
+
+/// `era_at_slot_after_tick` is the era of the ledger ticked to the forging
+/// slot. Whatever shape the ledger has (no fork due, a due fork of every kind
+/// mainnet took, a `TestXHardForkAtEpoch` trigger), the era it names is the one
+/// and only tag the strict acceptance rule takes for a block at that slot.
+#[test]
+fn the_forger_era_is_the_only_era_the_acceptance_rule_takes() {
+    const ALL: [Era; 8] = [
+        Era::Byron,
+        Era::Shelley,
+        Era::Allegra,
+        Era::Mary,
+        Era::Alonzo,
+        Era::Babbage,
+        Era::Conway,
+        Era::Dijkstra,
+    ];
+    let forks = [
+        (Era::Shelley, 2, Some(3)),
+        (Era::Allegra, 3, Some(4)),
+        (Era::Mary, 4, Some(5)),
+        (Era::Alonzo, 6, Some(7)),
+        (Era::Babbage, 8, Some(9)),
+        (Era::Conway, 11, Some(12)),
+        // No fork due.
+        (Era::Babbage, 8, None),
+        (Era::Conway, 10, None),
+    ];
+    for (old, old_pv, new_pv) in forks {
+        let mut ls = ledger_at(old, old_pv);
+        if let Some(pv) = new_pv {
+            schedule_pv(&mut ls, pv);
+        }
+        let slot = EPOCH + 100;
+        let forged = ls.era_at_slot_after_tick(slot);
+        for tag in ALL {
+            let verdict = ls.check_block_era(&block(tag, slot, 2, tip_hash(&ls)));
+            assert_eq!(
+                verdict.is_ok(),
+                tag == forged,
+                "ledger {old} pv{old_pv} fork {new_pv:?}: forger stamps {forged}, tag {tag} -> {verdict:?}"
+            );
+        }
+        // Inside the ledger's own epoch there is no tick.
+        assert_eq!(ls.era_at_slot_after_tick(150), old);
+    }
+}
+
+/// A `TestConwayHardForkAtEpoch` trigger is the same shape, with no
+/// protocol-version change at all.
+#[test]
+fn the_forger_era_follows_a_trigger_fork() {
+    let mut ls = ledger_at(Era::Babbage, 8);
+    ls.set_hard_fork_triggers([(Era::Conway, 1)].into_iter().collect());
+    let slot = EPOCH + 100;
+    assert_eq!(ls.era_at_slot_after_tick(slot), Era::Conway);
+    assert!(ls
+        .check_block_era(&block(Era::Conway, slot, 2, tip_hash(&ls)))
+        .is_ok());
+    assert!(ls
+        .check_block_era(&block(Era::Babbage, slot, 2, tip_hash(&ls)))
+        .is_err());
+}
+
+/// The forger fills the block to the capacity of the ledger TICKED to its slot:
+/// a limit that changes at the boundary the block crosses is the NEW limit.
+/// Conway reads `futurePParams`; earlier eras read the PPUP quorum.
+#[test]
+fn the_forger_capacity_is_that_of_the_ticked_ledger() {
+    use dugite_primitives::transaction::{ExUnits, ProtocolParamUpdate};
+
+    // Conway: futurePParams shrinks the body size and the execution budget.
+    let mut ls = ledger_at(Era::Conway, 10);
+    let cur = ls.epochs.protocol_params.clone();
+    let mut next = cur.clone();
+    next.max_block_body_size = cur.max_block_body_size / 2;
+    next.max_block_ex_units = ExUnits {
+        mem: cur.max_block_ex_units.mem / 2,
+        steps: cur.max_block_ex_units.steps / 2,
+    };
+    std::sync::Arc::make_mut(&mut ls.gov.governance).future_pparams =
+        FuturePParams::DefinitePParamsUpdate(Box::new(next.clone()));
+    let first_next = EPOCH + 100;
+    assert_eq!(
+        ls.block_capacity_after_tick(first_next),
+        (
+            next.max_block_body_size,
+            next.max_block_ex_units.mem,
+            next.max_block_ex_units.steps
+        ),
+        "a slot past the boundary is selected against the NEW capacity"
+    );
+    assert_eq!(
+        ls.block_capacity_after_tick(150),
+        (
+            cur.max_block_body_size,
+            cur.max_block_ex_units.mem,
+            cur.max_block_ex_units.steps
+        ),
+        "a slot inside the ledger's epoch keeps the current capacity"
+    );
+    assert_eq!(
+        ls.block_capacity_after_tick(2 * EPOCH + 100).0,
+        cur.max_block_body_size,
+        "two boundaries ahead cannot be forecast from ledger state: current capacity"
+    );
+
+    // Babbage: a PPUP quorum voted a smaller body size and execution budget.
+    let mut ls = ledger_at(Era::Babbage, 8);
+    ls.set_update_quorum(2);
+    let cur = ls.epochs.protocol_params.clone();
+    let ppu = ProtocolParamUpdate {
+        max_block_body_size: Some(cur.max_block_body_size / 2),
+        max_block_ex_units: Some(ExUnits {
+            mem: cur.max_block_ex_units.mem / 2,
+            steps: cur.max_block_ex_units.steps / 2,
+        }),
+        ..Default::default()
+    };
+    let epoch = ls.epoch;
+    ls.epochs.pending_pp_updates.insert(
+        epoch,
+        vec![
+            (Hash32::from_bytes([1; 32]), ppu.clone()),
+            (Hash32::from_bytes([2; 32]), ppu),
+        ],
+    );
+    assert_eq!(
+        ls.block_capacity_after_tick(first_next),
+        (
+            cur.max_block_body_size / 2,
+            cur.max_block_ex_units.mem / 2,
+            cur.max_block_ex_units.steps / 2
+        )
+    );
+}
