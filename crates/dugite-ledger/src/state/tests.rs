@@ -19214,3 +19214,49 @@ fn a_rollback_mid_pulse_then_replay_reaches_the_same_boundary() {
     );
     assert_eq!(replayed, live);
 }
+
+/// Byron's PBFT window is not carried across the hard fork
+/// (`translateChainDepStateByronToShelley`): the first non-Byron block clears
+/// it, keeping `k`. The clear is part of that block's delta, so a rollback to
+/// before the boundary brings the window back.
+#[test]
+fn pbft_window_is_cleared_at_the_byron_to_shelley_transition_and_rollback_restores_it() {
+    let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
+    state.byron.pbft = crate::eras::byron::ByronPbftState::new(2160);
+    for i in 0..3u8 {
+        state
+            .byron
+            .pbft
+            .append(2160, 100 + u64::from(i), Hash28::from_bytes([i + 1; 28]));
+    }
+    let window = state.byron.pbft.clone();
+    let anchor_point = state.tip.point.clone();
+    let mut seq = LedgerSeq::with_defaults(state.clone_without_utxos(), 100);
+
+    let b0 = make_test_block(200, 1, Hash32::ZERO, vec![]);
+    let d0 = state
+        .apply_block_with_delta(&b0, BlockValidationMode::ApplyOnly)
+        .unwrap();
+    seq.push(d0);
+    assert!(
+        state.byron.pbft.signers.is_empty(),
+        "cleared at the boundary"
+    );
+    assert!(state.byron.pbft.counts.is_empty());
+    assert_eq!(state.byron.pbft.k, 2160, "k survives the clear");
+    assert!(seq.state_at_index(0).byron.pbft.signers.is_empty());
+
+    let b1 = make_test_block(201, 2, *b0.hash(), vec![]);
+    let d1 = state
+        .apply_block_with_delta(&b1, BlockValidationMode::ApplyOnly)
+        .unwrap();
+    seq.push(d1);
+
+    assert_eq!(state.rollback_via_seq(&mut seq, &b0.point()), Some(1));
+    assert!(state.byron.pbft.signers.is_empty());
+    assert_eq!(state.rollback_via_seq(&mut seq, &anchor_point), Some(1));
+    assert_eq!(
+        state.byron.pbft, window,
+        "rollback across the boundary restores it"
+    );
+}

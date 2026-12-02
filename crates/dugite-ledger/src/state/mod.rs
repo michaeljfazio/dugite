@@ -3672,6 +3672,26 @@ pub enum LedgerError {
     /// substituted, so the block is invalid on every Haskell node.
     #[error("Byron block body proof mismatch at slot {slot}: {part} (ChainValidationProofValidationError)")]
     ByronBodyProofMismatch { slot: u64, part: &'static str },
+    /// A Byron delegation certificate, update proposal or vote violates the
+    /// scheduling / registration / voting rules (`ValidateAll` only).
+    /// Upstream's `ChainValidationDelegationSchedulingError` and
+    /// `ChainValidationUpdateError` (`wrapError`, unconditional): block-fatal.
+    #[error("Byron rule violation at slot {slot}: {rule}")]
+    ByronRuleViolation { slot: u64, rule: String },
+    /// A Byron block's slot is older than the last signed slot of the PBFT
+    /// window (`ValidateAll` only): upstream's `PBftInvalidSlot`.
+    #[error("Byron PBFT invalid slot: block slot {slot} < last signed slot {last_signed_slot} (PBftInvalidSlot)")]
+    ByronPbftInvalidSlot { slot: u64, last_signed_slot: u64 },
+    /// A genesis key (through its delegate) would sign more than
+    /// `floor(0.22 * k)` of the last `k` Byron blocks (`ValidateAll` only):
+    /// upstream's `PBftExceededSignThreshold`.
+    #[error("Byron PBFT signature threshold exceeded at slot {slot}: genesis key {genesis_key} would have signed {signed} of the window, threshold {threshold} (PBftExceededSignThreshold)")]
+    ByronPbftExceededSignThreshold {
+        slot: u64,
+        genesis_key: String,
+        signed: u64,
+        threshold: u64,
+    },
 }
 
 #[cfg(test)]
