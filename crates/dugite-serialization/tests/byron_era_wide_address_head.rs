@@ -68,9 +68,9 @@ fn byron_tx_paying(address: &[u8]) -> Vec<u8> {
     out
 }
 
-/// A Shelley-family tx `[ {0: [[txid, 0]], 1: [[address, 1_000_000]], 2: fee}, {}, true, null ]`.
+/// A Shelley-family tx `[ {0: [[txid, 0]], 1: [[address, 1_000_000]], 2: fee, 3: 0}, {}, true, null ]`.
 fn later_era_tx_paying(address: &[u8]) -> Vec<u8> {
-    let mut tx = vec![0x84, 0xa3];
+    let mut tx = vec![0x84, 0xa4];
     tx.extend_from_slice(&[0x00, 0x81, 0x82, 0x58, 0x20]);
     tx.extend_from_slice(&[0x11; 32]);
     tx.push(0x00);
@@ -78,6 +78,9 @@ fn later_era_tx_paying(address: &[u8]) -> Vec<u8> {
     tx.extend_from_slice(&cbor_bytes(address));
     tx.extend_from_slice(&[0x1a, 0x00, 0x0f, 0x42, 0x40]);
     tx.extend_from_slice(&[0x02, 0x1a, 0x00, 0x03, 0x0d, 0x40]);
+    // 3: ttl (REQUIRED in a Shelley body, optional later, so one body serves every era;
+    // without it the Shelley case would be refused for the missing field, not the address)
+    tx.extend_from_slice(&[0x03, 0x00]);
     tx.extend_from_slice(&[0xa0, 0xf5, 0xf6]);
     tx
 }
