@@ -1136,8 +1136,12 @@ impl VolatileDB {
     ///
     /// `<=` rather than Haskell's `<`: the persisted copy of the anchor block
     /// itself is never reached by the forward walk (it starts at the anchor's
-    /// successors), and it is already immutable. An EBB successor sharing the
-    /// anchor's slot is reached by the walk, so it is never removed here.
+    /// successors), and it is already immutable. A Byron EBB precedes the
+    /// main block that shares its slot, so the same-slot cases are safe in
+    /// both directions: when the anchor is an EBB, its same-slot main-block
+    /// child is reached by the walk and kept; when the anchor is a main
+    /// block, its same-slot parent EBB is an ancestor, already immutable
+    /// garbage.
     pub fn prune_unreachable_from(
         &mut self,
         anchor: &Hash32,
@@ -2270,6 +2274,53 @@ mod tests {
         db.add_block(h(7), 111, 16, h(6), b"o2".to_vec());
         assert_eq!(db.prune_unreachable_from(&h(0xAA), 100).above_anchor, 2);
         assert_eq!(db.len(), 0);
+    }
+
+    /// Same-slot Byron EBB cases at the `<=` boundary. An EBB precedes the
+    /// main block that shares its slot. (i) Anchor is an EBB: its same-slot
+    /// main-block child is reached by the walk, kept and not counted.
+    /// (ii) Anchor is a main block: its stale same-slot parent EBB is pruned
+    /// and counted as at-or-below garbage, not as disconnected.
+    #[test]
+    fn prune_unreachable_same_slot_ebb_both_directions() {
+        // (i) The immutable tip is an EBB at slot 200.
+        let mut db = VolatileDB::new();
+        let ebb = h(0xE0);
+        db.add_block(ebb, 200, 20, h(0xD0), b"ebb".to_vec()); // replayed tip copy
+        db.add_block(h(0xE1), 200, 20, ebb, b"main".to_vec()); // same-slot child
+        db.add_block(h(0xE2), 201, 21, h(0xE1), b"next".to_vec());
+        let pruned = db.prune_unreachable_from(&ebb, 200);
+        assert_eq!(
+            pruned,
+            UnreachablePrune {
+                at_or_below_anchor: 1,
+                above_anchor: 0
+            },
+            "only the replayed EBB tip copy is garbage"
+        );
+        assert!(db.has_block(&h(0xE1)), "same-slot main child is kept");
+        assert!(db.has_block(&h(0xE2)));
+        assert!(!db.has_block(&ebb));
+
+        // (ii) The immutable tip is the main block at slot 200; its parent
+        // EBB at the same slot is a stale replayed ancestor.
+        let mut db = VolatileDB::new();
+        let main = h(0xE1);
+        db.add_block(ebb, 200, 20, h(0xD0), b"ebb".to_vec());
+        db.add_block(main, 200, 20, ebb, b"main".to_vec()); // replayed tip copy
+        db.add_block(h(0xE2), 201, 21, main, b"next".to_vec());
+        let pruned = db.prune_unreachable_from(&main, 200);
+        assert_eq!(
+            pruned,
+            UnreachablePrune {
+                at_or_below_anchor: 2,
+                above_anchor: 0
+            },
+            "the parent EBB and the tip copy are garbage, not disconnected"
+        );
+        assert!(!db.has_block(&ebb), "the stale parent EBB is pruned");
+        assert!(db.has_block(&h(0xE2)), "the connected child is kept");
+        assert_eq!(db.len(), 1);
     }
 
     /// The prune splits what it removes by slot against the anchor: stale
