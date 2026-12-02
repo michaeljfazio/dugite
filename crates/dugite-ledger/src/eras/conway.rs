@@ -2325,7 +2325,7 @@ fn process_governance_votes_and_proposals(
         }
     }
 
-    // GOV's `cleanupProposalVotes` (`Conway/Rules/Gov.hs` L617-626, cardano-ledger rev
+    // GOV's `cleanupProposalVotes` (`Conway/Rules/Gov.hs` L610-626, cardano-ledger rev
     // 95b369053fd3): after the tx's proposals are added and its votes cast, every DRep with an
     // `UnRegDRepTxCert` in THIS tx is removed from `gasDRepVotes` of EVERY proposal, the votes this
     // same tx just cast included:

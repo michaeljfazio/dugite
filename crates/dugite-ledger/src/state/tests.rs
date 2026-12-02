@@ -21220,3 +21220,226 @@ fn likelihood_uses_a_negative_circulation_when_reserves_exceed_the_supply() {
         "Haskell's likelihood for this pool and state"
     );
 }
+
+// ---------------------------------------------------------------------------
+// A DRep that unregisters and re-registers: its old vote is not tallied
+// ---------------------------------------------------------------------------
+//
+// GOV drops an unregistering DRep's votes in the transaction that carries the
+// `UnRegDRepTxCert` (cardano-ledger rev 95b369053fd3,
+// `eras/conway/impl/src/Cardano/Ledger/Conway/Rules/Gov.hs` L610-626,
+// `cleanupProposalVotes`). Re-registering does not bring the vote back, and
+// RATIFY then counts that DRep as one that did not vote (`Rules/Ratify.hs`
+// L270-273, `dRepAcceptedRatio`):
+//
+//   case Map.lookup cred gasDRepVotes of
+//     -- drep hasn't voted for this action, so we don't count
+//     -- the vote but we consider it in the denominator:
+//     Nothing -> (yes, tot + stake)
+//
+// The fixture is a NoConfidence action with 10 DReps of equal stake and 6 of
+// 10 SPOs voting Yes. 7 DReps vote Yes: 7/10 >= dvt_motion_no_confidence
+// (0.67), so it ratifies. DRep 0 (a Yes voter) then unregisters and
+// re-registers, and its delegator re-delegates to it in the same transaction,
+// so its stake is back in the denominator. Without its vote that is 6/10 <
+// 0.67: not ratified. The control applies the same block with only the
+// re-delegation and still ratifies, so the flip is the vote alone. Every
+// vote and certificate goes through `apply_block`.
+
+/// Returns the state after the epoch boundary, the action id, and DRep 0's
+/// vote as it stood just before the boundary.
+fn ratify_after_drep0_block(reregister: bool) -> (LedgerState, GovActionId, Option<Vote>) {
+    let mut params = ProtocolParameters::mainnet_defaults();
+    params.protocol_version_major = 10;
+    let mut state = LedgerState::new(params);
+    state.era = Era::Conway;
+    state.epoch_length = 100;
+
+    let cold = Credential::VerificationKey(Hash28::from_bytes([10u8; 28]));
+    let hot = Credential::VerificationKey(Hash28::from_bytes([20u8; 28]));
+    state.process_certificate(&Certificate::CommitteeHotAuth {
+        cold_credential: cold,
+        hot_credential: hot,
+    });
+
+    // 10 DReps, each with one delegator of 1e9 stake, recorded in both the
+    // forward map and the DRep's `delegs` set (as a real delegation is).
+    let drep_cred = |i: u8| Credential::VerificationKey(Hash28::from_bytes([1 + i; 28]));
+    let delegator = |i: u8| Credential::VerificationKey(Hash28::from_bytes([200 + i; 28]));
+    for i in 0..10u8 {
+        let cred = drep_cred(i);
+        let key = credential_to_hash(&cred);
+        let dkey = credential_to_hash(&delegator(i));
+        let mut delegs: ImblHashSet<Hash32> = Default::default();
+        delegs.insert(dkey);
+        let gov = Arc::make_mut(&mut state.gov.governance);
+        gov.dreps.insert(
+            key,
+            DRepRegistration {
+                credential: cred,
+                deposit: Lovelace(500_000_000),
+                anchor: None,
+                registered_epoch: EpochNo(0),
+                drep_expiry: EpochNo(20),
+                active: true,
+                delegs,
+            },
+        );
+        gov.vote_delegations.insert(dkey, DRep::KeyHash(key));
+        state.certs.reward_accounts.insert(dkey, Lovelace(0));
+        state
+            .certs
+            .stake_distribution
+            .stake_map
+            .insert(dkey, Lovelace(1_000_000_000));
+    }
+    state.epochs.needs_stake_rebuild = false;
+    setup_spos_with_stake(&mut state, 10, 1_000_000_000);
+
+    let tx_hash = Hash32::from_bytes([99u8; 32]);
+    state.process_proposal(
+        &tx_hash,
+        0,
+        &ProposalProcedure {
+            deposit: Lovelace(100_000_000_000),
+            return_addr: vec![0u8; 29],
+            gov_action: GovAction::NoConfidence {
+                prev_action_id: None,
+            },
+            anchor: Anchor {
+                url: "https://example.com".to_string(),
+                data_hash: Hash32::ZERO,
+            },
+        },
+    );
+    let action = GovActionId {
+        transaction_id: tx_hash,
+        action_index: 0,
+    };
+
+    let tx_with = |tag: u8| {
+        let mut tx = make_simple_tx(tag, vec![], vec![]);
+        tx.body.fee = Lovelace(0);
+        tx
+    };
+    let block = |slot: u64, prev: Hash32, txs: Vec<Transaction>| {
+        let mut b = make_test_block(slot, slot, prev, txs);
+        b.header.protocol_version.major = 10;
+        b
+    };
+    let yes = VotingProcedure {
+        vote: Vote::Yes,
+        anchor: None,
+    };
+
+    // Block 1: DReps 0..7 and SPOs 0..6 vote Yes.
+    let mut votes_tx = tx_with(0xE1);
+    for i in 0..7u8 {
+        votes_tx.body.voting_procedures.insert(
+            Voter::DRep(drep_cred(i)),
+            [(action.clone(), yes.clone())].into_iter().collect(),
+        );
+    }
+    for i in 0..6u8 {
+        votes_tx.body.voting_procedures.insert(
+            Voter::StakePool(Hash28::from_bytes([100 + i; 28]).to_hash32_padded()),
+            [(action.clone(), yes.clone())].into_iter().collect(),
+        );
+    }
+    let b1 = block(1, Hash32::ZERO, vec![votes_tx]);
+    state
+        .apply_block(&b1, BlockValidationMode::ApplyOnly)
+        .expect("block 1 applies");
+    assert_eq!(
+        state
+            .gov
+            .governance
+            .votes_by_action
+            .get(&action)
+            .map(|m| m.len()),
+        Some(13),
+        "setup: 7 DRep and 6 SPO votes"
+    );
+
+    // Block 2: DRep 0 unregisters and re-registers (or not, in the control),
+    // and its delegator re-delegates to it.
+    let drep0 = drep_cred(0);
+    let mut certs = Vec::new();
+    if reregister {
+        certs.push(Certificate::UnregDRep {
+            credential: drep0.clone(),
+            refund: Lovelace(500_000_000),
+        });
+        certs.push(Certificate::RegDRep {
+            credential: drep0.clone(),
+            deposit: Lovelace(500_000_000),
+            anchor: None,
+        });
+    }
+    certs.push(Certificate::VoteDelegation {
+        credential: delegator(0),
+        drep: DRep::KeyHash(credential_to_hash(&drep0)),
+    });
+    let mut certs_tx = tx_with(0xE2);
+    certs_tx.body.certificates = certs;
+    let b2 = block(2, b1.header.header_hash, vec![certs_tx]);
+    state
+        .apply_block(&b2, BlockValidationMode::ApplyOnly)
+        .expect("block 2 applies");
+    assert!(
+        state
+            .gov
+            .governance
+            .dreps
+            .contains_key(&credential_to_hash(&drep0)),
+        "DRep 0 is registered after block 2"
+    );
+    assert_eq!(
+        state
+            .gov
+            .governance
+            .vote_delegations
+            .get(&credential_to_hash(&delegator(0))),
+        Some(&DRep::KeyHash(credential_to_hash(&drep0))),
+        "DRep 0's delegator is delegated to it after block 2"
+    );
+    let drep0_vote = state
+        .gov
+        .governance
+        .votes_by_action
+        .get(&action)
+        .and_then(|m| m.get(&Voter::DRep(drep0.clone())))
+        .map(|p| p.vote.clone());
+
+    state.freeze_prior_boundary_pulser();
+    state.epochs.rupd_pulser_started = true;
+    state.process_epoch_transition(EpochNo(1));
+    (state, action, drep0_vote)
+}
+
+#[test]
+fn control_without_reregistration_the_no_confidence_action_ratifies() {
+    let (state, action, drep0_vote) = ratify_after_drep0_block(false);
+    assert_eq!(drep0_vote, Some(Vote::Yes));
+    assert!(
+        !state.gov.governance.proposals.contains_key(&action),
+        "7/10 DRep Yes: ratified, so removed from the proposals"
+    );
+    assert!(state.gov.governance.no_confidence, "and enacted");
+    assert_eq!(state.gov.governance.enacted_committee, Some(action));
+}
+
+#[test]
+fn a_reregistered_drep_old_vote_is_not_tallied_at_ratification() {
+    let (state, action, drep0_vote) = ratify_after_drep0_block(true);
+    assert_eq!(
+        drep0_vote, None,
+        "re-registration does not bring the vote back"
+    );
+    assert!(
+        state.gov.governance.proposals.contains_key(&action),
+        "6/10 DRep Yes (DRep 0 counted as not voted): not ratified"
+    );
+    assert!(!state.gov.governance.no_confidence, "and not enacted");
+    assert_eq!(state.gov.governance.enacted_committee, None);
+}
