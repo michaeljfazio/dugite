@@ -172,7 +172,7 @@ fn issue_assignment_follows_the_class() {
     // every issue issue_for returns has a pinned title (checked against GitHub by
     // scripts/node-diversity/check-expected-issues.sh)
     for n in [
-        1132u64, 1133, 1134, 1190, 1191, 1192, 1194, 1195, 1196, 1197, 1198,
+        1132u64, 1133, 1134, 1190, 1191, 1192, 1194, 1195, 1196, 1197,
     ] {
         assert!(
             ISSUE_TITLES.iter().any(|(m, _)| *m == n),
@@ -181,8 +181,16 @@ fn issue_assignment_follows_the_class() {
     }
     assert_eq!(
         i("NEWEPOCH/test_1", "STATE_MISMATCH post=gov:proposal/*,vstate:dormant_epochs pre=inputs:drep_pulsing_state #a").as_deref(),
-        Some("#1132,#1198")
+        Some("#1132")
     );
+    // `dormant_epochs` has no issue of its own: it is covered by the pulser's dropped
+    // proposal removals (#1132) only alongside a `gov:proposal/` difference, and a
+    // stand-alone one fits no issue
+    assert!(issue_for(
+        "NEWEPOCH/test_1",
+        "STATE_MISMATCH post=vstate:dormant_epochs pre=none #a"
+    )
+    .is_err());
     assert_eq!(
         i(
             "NEWEPOCH/test_1",
