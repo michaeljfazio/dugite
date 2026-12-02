@@ -137,12 +137,64 @@ pub(crate) fn require_body_keys(
     )))
 }
 
-/// Record that tx-body map key `key` was present (see [`require_body_keys`]).
+/// Record that tx-body map key `key` was present (see [`require_body_keys`]) and
+/// refuse the body if the key was already present.
+///
+/// Haskell `applyField` (cardano-ledger-binary `Decoding/Coders.hs` L565-572,
+/// rev 95b369053fd3) reads the key, and when it is already in the `seen` set fails
+/// with `duplicateKey name tag` (L634-640): `DecoderErrorCustom "Duplicate key:"
+/// "<k> while decoding type <name>"`. The check runs before the field is looked
+/// up and before its value is decoded, and there is no decoder-version gate, so it
+/// holds in every era that decodes its body through `SparseKeyed` (Shelley
+/// through Conway) and every protocol version. `type_name` is the era's
+/// `SparseKeyed` name. Keys >= 64 are never recorded: no era defines one, so the
+/// body decoders reject them as unknown on their first occurrence.
 #[inline]
-pub(crate) fn mark_body_key(seen: &mut u64, key: u64) {
+pub(crate) fn mark_body_key(
+    seen: &mut u64,
+    key: u64,
+    type_name: &str,
+) -> Result<(), SerializationError> {
     if key < 64 {
+        if *seen & (1u64 << key) != 0 {
+            return Err(SerializationError::CborDecode(format!(
+                "Duplicate key: {key} while decoding type {type_name}"
+            )));
+        }
         *seen |= 1u64 << key;
     }
+    Ok(())
+}
+
+/// [`mark_body_key`] for a body Haskell decodes with `decodeSparseKeyed`
+/// (Dijkstra, top-level and sub-tx).
+///
+/// `Decoding/Decoder.hs` L1267-1276 (rev 95b369053fd3): `step` reads the key,
+/// and `Set.member key seen` fails with `failMsg $ "Duplicate field key " <> show
+/// key`, where `failMsg msg = fail $ show name <> ": " <> msg`. The check runs
+/// before `decoderByKey`. No decoder-version gate. A repeated UNKNOWN key cannot
+/// reach that check: its first occurrence already fails as "Unknown field key".
+///
+/// `type_name` is the rendering of `show name` for the `TypeName` (`Cardano.Base.
+/// Typeable`, cardano-base: `show (typeRep t)`), i.e. the `typeRep` of the decoded
+/// type `Annotator (DijkstraTxBodyRaw l DijkstraEra)`, with `l` the promoted
+/// `'TopTx` or `'SubTx`. The tick and the exact spacing are GHC's `Show TypeRep`
+/// output, written here from reading the source, not captured from a running node.
+#[inline]
+pub(crate) fn mark_sparse_keyed_body_key(
+    seen: &mut u64,
+    key: u64,
+    type_name: &str,
+) -> Result<(), SerializationError> {
+    if key < 64 {
+        if *seen & (1u64 << key) != 0 {
+            return Err(SerializationError::CborDecode(format!(
+                "{type_name}: Duplicate field key {key}"
+            )));
+        }
+        *seen |= 1u64 << key;
+    }
+    Ok(())
 }
 
 // =========================================================================

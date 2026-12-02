@@ -558,7 +558,14 @@ pub(crate) fn decode_conway_tx_body(
         i += 1;
 
         let key = r.read_uint()?;
-        crate::decode::helpers::mark_body_key(&mut seen_keys, key);
+        match era {
+            Era::Dijkstra => crate::decode::helpers::mark_sparse_keyed_body_key(
+                &mut seen_keys,
+                key,
+                "Annotator (DijkstraTxBodyRaw 'TopTx DijkstraEra)",
+            )?,
+            _ => crate::decode::helpers::mark_body_key(&mut seen_keys, key, "TxBodyRaw")?,
+        }
         match key {
             0 => {
                 // inputs: set<transaction_input>  (tag 258 in Conway)
@@ -896,7 +903,11 @@ pub(crate) fn decode_sub_tx_body(
         }
         i += 1;
         let key = r.read_uint()?;
-        crate::decode::helpers::mark_body_key(&mut seen_keys, key);
+        crate::decode::helpers::mark_sparse_keyed_body_key(
+            &mut seen_keys,
+            key,
+            "Annotator (DijkstraTxBodyRaw 'SubTx DijkstraEra)",
+        )?;
         match key {
             0 => {
                 // spend inputs: set<transaction_input>  (tag 258 in Dijkstra)
@@ -7006,6 +7017,184 @@ mod required_keys_1345 {
             assert!(
                 err.contains(&format!("field {name} with key {missing}, not decoded.")),
                 "unexpected error for missing key {missing}: {err}"
+            );
+        }
+    }
+}
+
+/// A repeated tx-body map key is refused (#1364).
+///
+/// cardano-ledger rev 95b369053fd3: `applyField` (cardano-ledger-binary `Decoding/Coders.hs`
+/// L565-572) fails `duplicateKey name tag` (L634-640) when a key is already in the `seen`
+/// set; Dijkstra's `decodeSparseKeyed` (`Decoding/Decoder.hs` L1267-1276) fails
+/// "Duplicate field key <k>". No decoder-version gate.
+#[cfg(test)]
+mod duplicate_key_1364 {
+    use super::*;
+
+    const ERAS: [Era; 2] = [Era::Conway, Era::Dijkstra];
+    const TAIL: &[(u8, &[u8])] = &[(3, &[0x05])];
+
+    /// A body map of the entries `(key, value bytes)` in order, definite or indefinite length.
+    fn body(entries: &[(u8, &[u8])], indefinite: bool) -> Vec<u8> {
+        let mut out = if indefinite {
+            vec![0xbf]
+        } else {
+            vec![0xa0 + entries.len() as u8]
+        };
+        for (k, v) in entries {
+            if *k < 24 {
+                out.push(*k);
+            } else {
+                out.extend([0x18, *k]);
+            }
+            out.extend_from_slice(v);
+        }
+        if indefinite {
+            out.push(0xff);
+        }
+        out
+    }
+
+    /// The required keys with a minimal valid value each, then `extra` appended.
+    fn required_then(extra: &[(u8, &[u8])]) -> Vec<(u8, Vec<u8>)> {
+        let mut v: Vec<(u8, Vec<u8>)> = vec![(0, vec![0x80]), (1, vec![0x80]), (2, vec![0x00])];
+        v.extend(extra.iter().map(|(k, b)| (*k, b.to_vec())));
+        v
+    }
+
+    fn encode(entries: &[(u8, Vec<u8>)], indefinite: bool) -> Vec<u8> {
+        let borrowed: Vec<(u8, &[u8])> = entries.iter().map(|(k, b)| (*k, b.as_slice())).collect();
+        body(&borrowed, indefinite)
+    }
+
+    fn decode(bytes: &[u8], era: Era) -> Result<TransactionBody, SerializationError> {
+        decode_conway_tx_body(&mut Reader::new(bytes), era)
+    }
+
+    fn expected(key: u8, era: Era) -> String {
+        if era == Era::Dijkstra {
+            format!("Annotator (DijkstraTxBodyRaw 'TopTx DijkstraEra): Duplicate field key {key}")
+        } else {
+            format!("Duplicate key: {key} while decoding type TxBodyRaw")
+        }
+    }
+
+    #[test]
+    fn body_without_a_repeat_is_accepted() {
+        for era in ERAS {
+            for indefinite in [false, true] {
+                let b = encode(&required_then(TAIL), indefinite);
+                decode(&b, era).expect("a body with every key once decodes");
+            }
+        }
+    }
+
+    /// Each key repeated with the SAME value (the dataset's `auto-repeated-entry`) and with a
+    /// DIFFERENT value (last-wins would have taken it), definite and indefinite map.
+    #[test]
+    fn every_repeated_key_is_refused() {
+        for era in ERAS {
+            for indefinite in [false, true] {
+                let base = required_then(TAIL);
+                for (key, value) in base.clone() {
+                    let mut same = base.clone();
+                    same.push((key, value.clone()));
+                    let mut other = base.clone();
+                    other.push((key, if key == 2 { vec![0x01] } else { value.clone() }));
+                    for entries in [same, other] {
+                        let err = decode(&encode(&entries, indefinite), era)
+                            .expect_err("a repeated key must be refused")
+                            .to_string();
+                        assert!(
+                            err.contains(&expected(key, era)),
+                            "key {key} {era:?} indefinite={indefinite}: unexpected error: {err}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The check is on the key, before the value is decoded: a repeat whose value is garbage is
+    /// still reported as the duplicate.
+    #[test]
+    fn repeat_is_reported_before_its_value_is_decoded() {
+        for era in ERAS {
+            let mut entries = required_then(TAIL);
+            entries.push((0, vec![0xff]));
+            let err = decode(&encode(&entries, false), era)
+                .expect_err("repeat")
+                .to_string();
+            assert!(err.contains(&expected(0, era)), "unexpected error: {err}");
+        }
+    }
+
+    /// Order: the repeat is reported when it is met, before the required-key check at the end of
+    /// the map. Haskell's `applyField` fails inside the loop; `unusedRequiredKeys` runs after it.
+    #[test]
+    fn repeat_with_a_required_key_missing_reports_the_repeat() {
+        for era in ERAS {
+            // Key 0 twice, keys 1 and 2 absent.
+            let entries: Vec<(u8, Vec<u8>)> = vec![(0, vec![0x80]), (0, vec![0x80])];
+            let err = decode(&encode(&entries, false), era)
+                .expect_err("repeat")
+                .to_string();
+            assert!(err.contains(&expected(0, era)), "unexpected error: {err}");
+            assert!(!err.contains("not decoded"), "unexpected error: {err}");
+        }
+    }
+
+    /// Order: an unknown key met before the repeat is the error reported. Haskell's `applyField`
+    /// (and `step`) only reach the duplicate check when they get to the second occurrence.
+    #[test]
+    fn unknown_key_before_the_repeat_reports_the_unknown_key() {
+        for era in ERAS {
+            let mut entries = required_then(TAIL);
+            entries.push((99, vec![0x00]));
+            entries.push((0, vec![0x80]));
+            let err = decode(&encode(&entries, false), era)
+                .expect_err("unknown key")
+                .to_string();
+            assert!(err.contains("99"), "unexpected error: {err}");
+            assert!(!err.contains("uplicate"), "unexpected error: {err}");
+        }
+    }
+}
+
+/// A repeated key in a Dijkstra sub-tx body map is refused (#1364): the sub-tx body goes through
+/// the same `decodeSparseKeyed` (`Decoding/Decoder.hs` L1267-1276, rev 95b369053fd3).
+#[cfg(test)]
+mod duplicate_key_sub_tx_1364 {
+    use super::*;
+
+    fn decode(
+        bytes: &[u8],
+    ) -> Result<dugite_primitives::transaction::SubTransaction, SerializationError> {
+        decode_sub_tx_body(&mut Reader::new(bytes))
+    }
+
+    #[test]
+    fn sub_tx_body_without_a_repeat_is_accepted() {
+        // {0: [], 1: []}
+        decode(&[0xa2, 0x00, 0x80, 0x01, 0x80]).expect("keys once");
+    }
+
+    #[test]
+    fn sub_tx_body_repeating_a_key_is_refused() {
+        for (label, bytes) in [
+            ("definite", vec![0xa3, 0x00, 0x80, 0x01, 0x80, 0x00, 0x80]),
+            (
+                "indefinite",
+                vec![0xbf, 0x00, 0x80, 0x01, 0x80, 0x01, 0x80, 0xff],
+            ),
+        ] {
+            let err = decode(&bytes).expect_err("repeat").to_string();
+            assert!(
+                err.contains(
+                    "Annotator (DijkstraTxBodyRaw 'SubTx DijkstraEra): Duplicate field key"
+                ),
+                "{label}: unexpected error: {err}"
             );
         }
     }
