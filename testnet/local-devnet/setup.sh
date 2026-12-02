@@ -91,6 +91,10 @@ rm -f "$LD_CONFIG"/dugite-*.json "$LD_CONFIG"/cardano-*.json \
 
 mkdir -p "$LD_GENESIS" "$LD_KEYS" "$LD_STATE" "$LD_LOGS" "$LD_EVIDENCE"
 
+# The oracle line this devnet is generated with (genesis, configs,
+# MinNodeVersion). run.sh refuses to start it under any other line.
+record_oracle_line
+
 log_info "Dir prep complete"
 
 # ---- Genesis generation ----
@@ -291,12 +295,14 @@ ls -1 "$LD_GENESIS"
 #
 # Refuse anything this rewrite does not understand, rather than dropping it:
 # a `file` injection, an unknown extraConfig key, or a key present in both
-# places (whose precedence the rewrite would have to guess).
+# places (whose precedence the rewrite would have to guess). An entry that is
+# `{}` is accepted as empty: that is how an `Injection` with nothing injected
+# (NoInjection) is written, and it adds nothing.
 _shelley="$LD_GENESIS/shelley-genesis.json"
 if jq -e 'has("extraConfig") and .extraConfig != null' "$_shelley" >/dev/null; then
     jq -e '
         (.extraConfig | keys - ["initialFunds","stakePools","stakeCredentials"] | length == 0)
-        and ([.extraConfig[] | select(. != null) | keys == ["data"]] | all)
+        and ([.extraConfig[] | select(. != null) | (. == {} or keys == ["data"])] | all)
     ' "$_shelley" >/dev/null \
         || die "shelley-genesis.json extraConfig has a shape setup.sh does not rewrite: $(jq -c '.extraConfig | map_values(if type == "object" then keys else . end)' "$_shelley")"
     jq -e '
@@ -559,15 +565,14 @@ render_template "$LD_CONFIG/templates/cardano-bp.topology.tmpl.json"   "$LD_CONF
 render_template "$LD_CONFIG/templates/cardano-arbiter.config.tmpl.json"   "$LD_CONFIG/cardano-arbiter.config.json"
 render_template "$LD_CONFIG/templates/cardano-arbiter.topology.tmpl.json" "$LD_CONFIG/cardano-arbiter.topology.json"
 
-# The templates pin MinNodeVersion for the default 11.0.1 oracle. Only the
-# opt-in 11.2.2 oracle (LD_ORACLE=11.2.2, see lib/common.sh) raises it.
-if [ "$LD_ORACLE" != "11.0.1" ]; then
-    for f in "$LD_CONFIG/cardano-bp.config.json" "$LD_CONFIG/cardano-arbiter.config.json"; do
-        jq --arg v "$LD_MIN_CARDANO_NODE_VERSION" '.MinNodeVersion = $v' "$f" > "$f.tmp" && mv "$f.tmp" "$f" \
-            || die "could not set MinNodeVersion in $f"
-    done
-    log_info "cardano-node configs pinned to MinNodeVersion $LD_MIN_CARDANO_NODE_VERSION (LD_ORACLE=$LD_ORACLE)"
-fi
+# The templates pin MinNodeVersion for the default 11.2.2 oracle. Every line
+# (see lib/common.sh) sets it to its own floor, so the opt-in 11.0.1 line
+# lowers it to 11.0.1 and a node below the line's floor refuses to start.
+for f in "$LD_CONFIG/cardano-bp.config.json" "$LD_CONFIG/cardano-arbiter.config.json"; do
+    jq --arg v "$LD_MIN_CARDANO_NODE_VERSION" '.MinNodeVersion = $v' "$f" > "$f.tmp" && mv "$f.tmp" "$f" \
+        || die "could not set MinNodeVersion in $f"
+done
+log_info "cardano-node configs pinned to MinNodeVersion $LD_MIN_CARDANO_NODE_VERSION (LD_ORACLE=$LD_ORACLE)"
 
 # Sanity check — every rendered file must parse as JSON
 for f in "$LD_CONFIG"/dugite-*.json "$LD_CONFIG"/cardano-*.json; do

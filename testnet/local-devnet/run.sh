@@ -7,7 +7,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$SCRIPT_DIR/lib/common.sh"
 
 log_info "=== Local devnet run ==="
-require_oracle
+require_oracle_matches_setup
 
 # Genesis-time freshness check — refuse to start if >5 min has passed since setup
 GENESIS_START="$(jq -r .systemStart "$LD_GENESIS/shelley-genesis.json")"
