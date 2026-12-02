@@ -109,6 +109,43 @@ impl ByronAddressPayload {
         out
     }
 
+    /// `bootstrapAddressAttrsSize`, the quantity `OutputBootAddrAttrsTooBig`
+    /// caps at 64.
+    ///
+    /// cardano-ledger rev 95b369053fd3, `libs/cardano-ledger-core/src/Cardano/
+    /// Ledger/Address.hs` L332-339:
+    ///
+    /// ```text
+    /// bootstrapAddressAttrsSize (BootstrapAddress addr) =
+    ///   maybe 0 payloadLen derivationPath + Byron.unknownAttributesLength attrs
+    ///   where payloadLen = BS.length . Byron.getHDAddressPayload
+    /// ```
+    ///
+    /// That is: the length of the HD payload's CONTENT (attribute key 1, the
+    /// byte string inside the attribute's own byte string, no CBOR framing),
+    /// plus the summed lengths of the byte strings held by every key the
+    /// ledger does not interpret (`Attributes.hs` L140-142,
+    /// `unknownAttributesLength`). Key 2 (the network magic) and all CBOR
+    /// framing (map head, key bytes, byte-string heads) count for nothing.
+    ///
+    /// `None` if the stored attribute map is not the well-formed shape
+    /// `decode_inner` admits (callers treat that as a refusal, never as small).
+    pub fn bootstrap_attrs_size(&self) -> Option<usize> {
+        let mut d = minicbor::Decoder::new(&self.attributes);
+        let n = d.map().ok()??;
+        let mut size = 0usize;
+        for _ in 0..n {
+            let key = d.u8().ok()?;
+            let value = d.bytes().ok()?;
+            size += match key {
+                1 => canonical_bytes_item_payload_len(value)?,
+                2 => 0,
+                _ => value.len(),
+            };
+        }
+        (d.position() == self.attributes.len()).then_some(size)
+    }
+
     /// Parse from wire-format CBOR bytes, exactly as cardano-ledger decodes a
     /// Byron `Address` (rev 95b369053fd3):
     ///
@@ -301,7 +338,7 @@ fn decode_inner(inner: &[u8]) -> Result<ByronAddressPayload, ByronAddressError> 
         previous_key = Some(key);
         let value = d.bytes().map_err(cbor)?;
         match key {
-            1 if !is_canonical_bytes_item(value) => {
+            1 if canonical_bytes_item_payload_len(value).is_none() => {
                 return Err(ByronAddressError::Cbor(
                     "HD address payload is not a canonical byte string".into(),
                 ))
@@ -342,37 +379,37 @@ fn decode_inner(inner: &[u8]) -> Result<ByronAddressPayload, ByronAddressError> 
 }
 
 /// `decodeFull byronProtVer` of `decodeBytesCanonical`: `v` is exactly one
-/// definite byte string whose length header is minimal.
-fn is_canonical_bytes_item(v: &[u8]) -> bool {
-    let Some(&first) = v.first() else {
-        return false;
-    };
+/// definite byte string whose length header is minimal. Returns the length of
+/// the byte string's CONTENT (what `BS.length . getHDAddressPayload` counts),
+/// or `None` if `v` is not such an item.
+fn canonical_bytes_item_payload_len(v: &[u8]) -> Option<usize> {
+    let first = *v.first()?;
     if first >> 5 != 2 {
-        return false;
+        return None;
     }
     let (header, len): (usize, u64) = match first & 0x1f {
         n @ 0..=23 => (1, u64::from(n)),
         24 => match v.get(1) {
             Some(&l) if l >= 24 => (2, u64::from(l)),
-            _ => return false,
+            _ => return None,
         },
         25 => match v.get(1..3) {
             Some(b) if u16::from_be_bytes([b[0], b[1]]) >= 256 => {
                 (3, u64::from(u16::from_be_bytes([b[0], b[1]])))
             }
-            _ => return false,
+            _ => return None,
         },
         26 => match v.get(1..5) {
             Some(b) if u32::from_be_bytes([b[0], b[1], b[2], b[3]]) >= 65_536 => {
                 (5, u64::from(u32::from_be_bytes([b[0], b[1], b[2], b[3]])))
             }
-            _ => return false,
+            _ => return None,
         },
         // 8-byte lengths cannot fit a buffer we hold; indefinite (31) and the
         // reserved values are not canonical bytes.
-        _ => return false,
+        _ => return None,
     };
-    (v.len() as u64) == header as u64 + len
+    ((v.len() as u64) == header as u64 + len).then_some(len as usize)
 }
 
 /// `decodeFullDecoder ... decodeWord32Canonical`: `v` is exactly one unsigned

@@ -686,15 +686,21 @@ fn metadatum_has_oversize_leaf(
 // ---------------------------------------------------------------------------
 
 /// Return the zero-based indices of every output whose address is a
-/// Byron/bootstrap address with serialized attributes exceeding the
+/// Byron/bootstrap address whose `bootstrapAddressAttrsSize` exceeds the
 /// 64-byte cap, or whose Byron payload cannot be decoded at all.
 ///
 /// Reference: Haskell `validateOutputBootAddrAttrsTooBig` in
-/// `eras/shelley/impl/src/Cardano/Ledger/Shelley/Rules/Utxo.hs`:
+/// `eras/shelley/impl/src/Cardano/Ledger/Shelley/Rules/Utxo.hs` (cardano-ledger
+/// rev 95b369053fd3, L546-562):
 ///
 /// ```text
 /// ∀ ( _ ↦ (a,_)) ∈ txoutstxb, a ∈ Addrbootstrap → bootstrapAttrsSize a ≤ 64
 /// ```
+///
+/// `bootstrapAddressAttrsSize` (`Cardano/Ledger/Address.hs` L332-339) is the HD
+/// payload's content length plus the unknown attributes' content lengths, NOT
+/// the length of the serialized attribute map: see
+/// `ByronAddressPayload::bootstrap_attrs_size`.
 ///
 /// Applies to all eras Shelley+. Non-Byron outputs are not subject to it.
 ///
@@ -710,7 +716,7 @@ pub(super) fn output_boot_addr_attrs_too_big_indices(
     let mut bad = Vec::new();
     for (idx, output) in outputs.iter().enumerate() {
         if let dugite_primitives::address::Address::Byron(byron) = &output.address {
-            match byron.attributes_byte_size() {
+            match byron.bootstrap_attrs_size() {
                 Some(size) if size <= 64 => {}
                 _ => bad.push(idx),
             }
@@ -3845,23 +3851,22 @@ mod tests {
     // -----------------------------------------------------------------------
     // Tests — `OutputBootAddrAttrsTooBig` predicate (Haskell, Shelley+)
     //
-    // Helper builds Byron addresses with a controllable inner attribute
-    // payload size. Per Haskell `validateOutputBootAddrAttrsTooBig` the
-    // attribute map (`{ key => bytes(payload) }`) must serialize to <= 64
-    // bytes; outputs that exceed the cap are aggregated by their indices
-    // into a single `OutputBootAddrAttrsTooBig` error.
+    // Per Haskell `bootstrapAddressAttrsSize` the measure is the HD payload's
+    // content length plus the unknown attributes' content lengths (no CBOR
+    // framing, no network magic); it must be <= 64. Outputs over the cap are
+    // aggregated by index into a single `OutputBootAddrAttrsTooBig` error.
     // -----------------------------------------------------------------------
 
-    /// Encode a VALID Byron address (correct CRC) with a single opaque
-    /// attribute (key 3, which the ledger does not interpret) carrying
-    /// `attr_payload_len` arbitrary bytes — same shape used by the
-    /// `dugite_primitives::address::tests::synth_byron_addr` helper.
-    fn synth_byron_address_bytes(attr_payload_len: usize) -> Vec<u8> {
+    /// A VALID Byron address (correct CRC) whose attribute map is `entries`
+    /// (`(key, byte-string value)`, keys strictly increasing).
+    fn synth_byron_address_with(entries: &[(u8, Vec<u8>)]) -> Vec<u8> {
         let mut attributes = Vec::new();
         let mut e = minicbor::Encoder::new(&mut attributes);
-        e.map(1).unwrap();
-        e.u8(3).unwrap();
-        e.bytes(&vec![0xAAu8; attr_payload_len]).unwrap();
+        e.map(entries.len() as u64).unwrap();
+        for (k, v) in entries {
+            e.u8(*k).unwrap();
+            e.bytes(v).unwrap();
+        }
         dugite_primitives::address::byron::ByronAddressPayload {
             addr_type: dugite_primitives::address::byron::ByronAddrType::PubKey,
             root: [0u8; 28],
@@ -3870,11 +3875,11 @@ mod tests {
         .to_wire_bytes()
     }
 
-    fn byron_output_with_attr_payload(attr_payload_len: usize) -> TransactionOutput {
+    fn byron_output_from(address_bytes: Vec<u8>) -> TransactionOutput {
         TransactionOutput {
             address: dugite_primitives::address::Address::Byron(
                 dugite_primitives::address::ByronAddress {
-                    payload: synth_byron_address_bytes(attr_payload_len),
+                    payload: address_bytes,
                 },
             ),
             value: Value::lovelace(2_000_000),
@@ -3885,11 +3890,28 @@ mod tests {
         }
     }
 
+    /// One opaque attribute (key 3, which the ledger does not interpret)
+    /// holding `attr_payload_len` bytes: Haskell measures exactly that many.
+    fn byron_output_with_attr_payload(attr_payload_len: usize) -> TransactionOutput {
+        byron_output_from(synth_byron_address_with(&[(
+            3,
+            vec![0xAAu8; attr_payload_len],
+        )]))
+    }
+
+    /// An HD payload (key 1) of `hd_len` content bytes; Haskell measures
+    /// exactly `hd_len`, whatever the CBOR framing around it costs.
+    fn byron_output_with_hd_payload(hd_len: usize) -> TransactionOutput {
+        let mut v = Vec::new();
+        minicbor::Encoder::new(&mut v)
+            .bytes(&vec![0xAAu8; hd_len])
+            .unwrap();
+        byron_output_from(synth_byron_address_with(&[(1, v)]))
+    }
+
     #[test]
     fn test_output_boot_addr_attrs_too_big_rejected() {
-        // 65-byte attribute payload → attrs map = 1 (map header) + 1 (key)
-        //                              + 2 (bytes header for len 65) + 65
-        //                              = 69 bytes > 64 → fires.
+        // 65 unknown-attribute bytes > 64 -> fires.
         let outputs = vec![byron_output_with_attr_payload(65)];
         let bad = super::output_boot_addr_attrs_too_big_indices(&outputs);
         assert_eq!(bad, vec![0]);
@@ -3897,10 +3919,47 @@ mod tests {
 
     #[test]
     fn test_output_boot_addr_attrs_at_64_bytes_accepted() {
-        // 60-byte payload → 1 + 1 + 2 + 60 = 64 → exactly at cap → accepted.
-        let outputs = vec![byron_output_with_attr_payload(60)];
+        // Exactly 64 unknown-attribute bytes -> at the cap -> accepted. (The
+        // serialized map is 68 bytes: the old measure refused this.)
+        let outputs = vec![byron_output_with_attr_payload(64)];
         let bad = super::output_boot_addr_attrs_too_big_indices(&outputs);
         assert!(bad.is_empty(), "expected empty, got {bad:?}");
+    }
+
+    #[test]
+    fn test_output_boot_addr_hd_payload_boundary() {
+        // 60 HD bytes (the serialized map is 66, over the old cap) and the
+        // 64-byte boundary pass; 65 fires.
+        for ok in [60, 64] {
+            let bad =
+                super::output_boot_addr_attrs_too_big_indices(&[byron_output_with_hd_payload(ok)]);
+            assert!(bad.is_empty(), "HD payload of {ok} bytes: got {bad:?}");
+        }
+        let bad =
+            super::output_boot_addr_attrs_too_big_indices(&[byron_output_with_hd_payload(65)]);
+        assert_eq!(bad, vec![0], "HD payload of 65 bytes");
+    }
+
+    #[test]
+    fn test_output_boot_addr_attrs_size_sums_hd_and_unknown() {
+        // 40 HD + 24 unknown = 64 passes; 40 + 25 = 65 fires. The network magic
+        // (key 2) is never counted.
+        let mut hd = Vec::new();
+        minicbor::Encoder::new(&mut hd)
+            .bytes(&[0xAAu8; 40])
+            .unwrap();
+        let build = |unknown: usize| {
+            byron_output_from(synth_byron_address_with(&[
+                (1, hd.clone()),
+                (2, vec![0x02]),
+                (3, vec![0xBBu8; unknown]),
+            ]))
+        };
+        assert!(super::output_boot_addr_attrs_too_big_indices(&[build(24)]).is_empty());
+        assert_eq!(
+            super::output_boot_addr_attrs_too_big_indices(&[build(25)]),
+            vec![0]
+        );
     }
 
     #[test]

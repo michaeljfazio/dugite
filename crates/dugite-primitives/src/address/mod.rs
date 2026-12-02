@@ -83,18 +83,16 @@ impl ByronAddress {
         byron::ByronAddressPayload::from_wire_bytes(&self.payload).ok()
     }
 
-    /// Return the serialized byte size of the address-attributes map embedded
-    /// in this Byron/bootstrap address, or `None` if the payload cannot be
-    /// decoded as a well-formed Byron CBOR address.
+    /// Haskell's `bootstrapAddressAttrsSize` (see
+    /// [`byron::ByronAddressPayload::bootstrap_attrs_size`]): the HD payload's
+    /// content length plus the bytes of unknown attributes, with no CBOR
+    /// framing and no network magic. `None` if the payload cannot be decoded as
+    /// a well-formed Byron address.
     ///
-    /// Used by the Shelley `OutputBootAddrAttrsTooBig` predicate (Haskell
-    /// `bootstrapAddressAttrsSize`). Callers must treat `None` as a failure,
-    /// not as "small enough".
-    ///
-    /// Known gap, tracked in #1379: this measures the serialized attribute map,
-    /// whereas Haskell counts the HD payload length plus unknown-attribute bytes.
-    pub fn attributes_byte_size(&self) -> Option<usize> {
-        self.decode().map(|p| p.attributes.len())
+    /// Used by the Shelley `OutputBootAddrAttrsTooBig` predicate. Callers must
+    /// treat `None` as a failure, not as "small enough".
+    pub fn bootstrap_attrs_size(&self) -> Option<usize> {
+        self.decode()?.bootstrap_attrs_size()
     }
 
     /// Whether this is a Byron Redeem (AVVM) address — `addr_type == 2` in the
@@ -889,7 +887,8 @@ mod tests {
         let Address::Byron(b) = addr else {
             panic!("expected Byron")
         };
-        assert_eq!(b.attributes_byte_size(), Some(6));
+        // Haskell `unknownAttributesLength`: the 3 content bytes, not the 6-byte map.
+        assert_eq!(b.bootstrap_attrs_size(), Some(3));
     }
 
     #[test]
@@ -955,63 +954,83 @@ mod tests {
     }
 
     // ---------------------------------------------------------------------
-    // Byron `attributes_byte_size` — used by `OutputBootAddrAttrsTooBig`.
+    // `bootstrap_attrs_size` — used by `OutputBootAddrAttrsTooBig`.
     //
-    // Build a synthetic Byron address with a controllable `attrs` map size
-    // and confirm we measure the same number of bytes the Haskell side
-    // would count via `bootstrapAttrsSize`.
+    // cardano-ledger rev 95b369053fd3 `bootstrapAddressAttrsSize`:
+    //   maybe 0 payloadLen derivationPath + unknownAttributesLength attrs
+    // i.e. the HD payload's CONTENT length plus the content lengths of the
+    // unknown attributes; no CBOR framing, no network magic.
     // ---------------------------------------------------------------------
 
-    /// Encode a synthetic Byron address whose `attrs` map carries a single
-    /// opaque attribute (key `0x03`) with a payload of
-    /// `attr_payload_len` arbitrary bytes. Returns the full
-    /// outer-CBOR-encoded address bytes.
-    fn synth_byron_addr(attr_payload_len: usize) -> Vec<u8> {
-        // Inner payload: [ root(28-byte bs), { 1 => bs(payload) }, addr_type=0 ]
+    /// A Byron address `[ root, { key => bytes(value) ... }, 0 ]` with the
+    /// given `(key, value)` attribute entries (keys strictly increasing).
+    fn addr_with_attrs(entries: &[(u8, Vec<u8>)]) -> ByronAddress {
         let mut inner = Vec::new();
         let mut e = minicbor::Encoder::new(&mut inner);
         e.array(3).unwrap();
         e.bytes(&[0u8; 28]).unwrap();
-        e.map(1).unwrap();
-        // Key 3 is not one the ledger interprets, so its value is opaque and
-        // any byte string is a well-formed attribute.
-        e.u8(3).unwrap();
-        let attr_payload = vec![0xAAu8; attr_payload_len];
-        e.bytes(&attr_payload).unwrap();
+        e.map(entries.len() as u64).unwrap();
+        for (k, v) in entries {
+            e.u8(*k).unwrap();
+            e.bytes(v).unwrap();
+        }
         e.u8(0).unwrap(); // AddrType::PubKey
-        wire(&inner)
+        ByronAddress::from_wire_bytes(&wire(&inner)).expect("well-formed Byron address")
+    }
+
+    /// Attribute key 1 holds `serialize (HDAddressPayload bs)`: a CBOR byte
+    /// string, itself carried as the attribute's byte string.
+    fn hd_entry(hd_len: usize) -> (u8, Vec<u8>) {
+        let mut v = Vec::new();
+        minicbor::Encoder::new(&mut v)
+            .bytes(&vec![0xAAu8; hd_len])
+            .unwrap();
+        (1, v)
     }
 
     #[test]
-    fn test_byron_attributes_byte_size_basic() {
-        // A 10-byte attribute payload encodes as: map(1) | u8(3) | bytes(10)
-        // CBOR: 0xA1 (map with 1 pair)
-        //       0x03 (u8 key)
-        //       0x4A (bytes header for length 10)
-        //       <10 bytes>
-        // Total = 1 + 1 + 1 + 10 = 13.
-        let addr_bytes = synth_byron_addr(10);
-        let addr = ByronAddress {
-            payload: addr_bytes,
-        };
-        assert_eq!(addr.attributes_byte_size(), Some(13));
+    fn test_bootstrap_attrs_size_unknown_attribute_counts_content_bytes() {
+        // map(1) | key 3 | bytes(10) serialises to 13 bytes, but Haskell counts
+        // the 10 content bytes only.
+        assert_eq!(
+            addr_with_attrs(&[(3, vec![0xAA; 10])]).bootstrap_attrs_size(),
+            Some(10)
+        );
+        // 100 content bytes (the serialized map is 104).
+        assert_eq!(
+            addr_with_attrs(&[(3, vec![0xAA; 100])]).bootstrap_attrs_size(),
+            Some(100)
+        );
     }
 
     #[test]
-    fn test_byron_attributes_byte_size_oversized() {
-        // 100-byte payload: map(1) | u8 | bytes header(2 bytes for 100) | 100
-        // CBOR length-100 byte string header is 0x58 0x64 (2 bytes).
-        // Total = 1 + 1 + 2 + 100 = 104.
-        let addr_bytes = synth_byron_addr(100);
-        let addr = ByronAddress {
-            payload: addr_bytes,
-        };
-        assert_eq!(addr.attributes_byte_size(), Some(104));
+    fn test_bootstrap_attrs_size_hd_payload_counts_inner_content() {
+        // A 60-byte HD payload: the attribute's value is 62 bytes (CBOR head
+        // 0x58 0x3c + 60) and the map is 66 bytes. Haskell counts 60.
+        let size = |n: usize| addr_with_attrs(&[hd_entry(n)]).bootstrap_attrs_size();
+        assert_eq!(size(0), Some(0));
+        assert_eq!(size(23), Some(23)); // one-byte head
+        assert_eq!(size(24), Some(24)); // two-byte head
+        assert_eq!(size(60), Some(60));
+        assert_eq!(size(64), Some(64));
+        assert_eq!(size(65), Some(65));
+        assert_eq!(size(300), Some(300)); // three-byte head
     }
 
     #[test]
-    fn test_byron_attributes_byte_size_empty() {
-        // Empty attrs map encodes as 0xA0 (1 byte total).
+    fn test_bootstrap_attrs_size_sums_hd_and_unknown_and_ignores_magic() {
+        let magic = (2u8, vec![0x02]); // key 2: network magic, never counted
+        let a = addr_with_attrs(&[hd_entry(30), magic.clone(), (7, vec![0xBB; 5])]);
+        assert_eq!(a.bootstrap_attrs_size(), Some(35));
+        // Unknown keys on either side of the HD key all count.
+        let b = addr_with_attrs(&[(0, vec![0xCC; 4]), hd_entry(30), (9, vec![0xDD; 2])]);
+        assert_eq!(b.bootstrap_attrs_size(), Some(36));
+        // Magic alone costs nothing.
+        assert_eq!(addr_with_attrs(&[magic]).bootstrap_attrs_size(), Some(0));
+    }
+
+    #[test]
+    fn test_bootstrap_attrs_size_empty_attributes() {
         let mut inner = Vec::new();
         let mut e = minicbor::Encoder::new(&mut inner);
         e.array(3).unwrap();
@@ -1022,7 +1041,15 @@ mod tests {
         let addr = ByronAddress {
             payload: wire(&inner),
         };
-        assert_eq!(addr.attributes_byte_size(), Some(1));
+        assert_eq!(addr.bootstrap_attrs_size(), Some(0));
+    }
+
+    #[test]
+    fn test_bootstrap_attrs_size_undecodable_is_none() {
+        let addr = ByronAddress {
+            payload: vec![0x82, 0x00, 0x01],
+        };
+        assert_eq!(addr.bootstrap_attrs_size(), None);
     }
 
     /// Build a Byron address `[ root(28B), attrs(empty), addr_type ]`, either
