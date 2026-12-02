@@ -2201,6 +2201,10 @@ impl Node {
                 }
             }
             state.set_shelley_transition(ste, byron_epoch_length, network_magic);
+            state.set_node_network(crate::genesis::ledger_network_id(
+                shelley_genesis.as_ref(),
+                network_magic,
+            ));
             if let Some(hash) = shelley_genesis_hash {
                 state.genesis_hash = hash;
             }
@@ -4317,12 +4321,10 @@ impl Node {
             slot_config: n2c_slot_config,
             metrics: self.metrics.clone(),
             mempool: Some(self.mempool.clone()),
-            network: if self.network_magic == dugite_primitives::network::NetworkId::Mainnet.magic()
-            {
-                dugite_primitives::network::NetworkId::Mainnet
-            } else {
-                dugite_primitives::network::NetworkId::Testnet
-            },
+            network: crate::genesis::ledger_network_id(
+                self.shelley_genesis.as_ref(),
+                self.network_magic,
+            ),
             era_history: self.era_history.clone(),
         });
 
@@ -5870,13 +5872,10 @@ impl Node {
                 metrics: self.metrics.clone(),
                 mempool: Some(self.mempool.clone()),
                 era_history: self.era_history.clone(),
-                network: if self.network_magic
-                    == dugite_primitives::network::NetworkId::Mainnet.magic()
-                {
-                    dugite_primitives::network::NetworkId::Mainnet
-                } else {
-                    dugite_primitives::network::NetworkId::Testnet
-                },
+                network: crate::genesis::ledger_network_id(
+                    self.shelley_genesis.as_ref(),
+                    self.network_magic,
+                ),
             });
 
         let mut lifecycle = ConnectionLifecycleManager::new(
@@ -10575,13 +10574,11 @@ impl Node {
         // update cardano-node applies.
         state.finalise_genesis_derived_windows();
 
-        // Set network
-        let network_id = if network_magic == 764824073 {
-            dugite_primitives::network::NetworkId::Mainnet
-        } else {
-            dugite_primitives::network::NetworkId::Testnet
-        };
-        state.node_network = Some(network_id);
+        // Set network (Shelley genesis `networkId`, as cardano-node reads it).
+        state.set_node_network(crate::genesis::ledger_network_id(
+            shelley_genesis,
+            network_magic,
+        ));
 
         // ── Load UTxOs from MemPack tables blob ──────────────────────────
         //
@@ -11136,6 +11133,10 @@ impl Node {
         }
         // Set Byron→Shelley transition boundary for correct HFC epoch numbering
         ledger.set_shelley_transition(shelley_transition_epoch, byron_epoch_length, network_magic);
+        ledger.set_node_network(crate::genesis::ledger_network_id(
+            shelley_genesis,
+            network_magic,
+        ));
         if let Some(hash) = shelley_genesis_hash {
             ledger.set_genesis_hash(hash);
         }

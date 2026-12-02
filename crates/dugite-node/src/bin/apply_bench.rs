@@ -91,6 +91,9 @@ struct Args {
     verbose: bool,
     /// Human-readable name for the benchmark preset (for diagnostics).
     preset_name: &'static str,
+    /// Network magic of the snapshot's chain (default mainnet). A snapshot
+    /// carries no network, so the ledger's network is set from this.
+    network_magic: u64,
     /// If set, save the final ledger state to this path after applying
     /// all blocks (useful for generating snapshot checkpoints without
     /// running a full node).
@@ -113,6 +116,7 @@ impl Args {
         let mut save_snapshot: Option<PathBuf> = None;
         let mut restore_lsm = false;
         let mut defer_phase2 = 0usize;
+        let mut network_magic = dugite_primitives::network::NetworkId::Mainnet.magic();
 
         let mut i = 1;
         while i < args.len() {
@@ -157,6 +161,10 @@ impl Args {
                     i += 1;
                     defer_phase2 = args[i].parse().expect("--defer-phase2 must be a usize");
                 }
+                "--network-magic" => {
+                    i += 1;
+                    network_magic = args[i].parse().expect("--network-magic must be a u64");
+                }
                 "--help" | "-h" => {
                     eprintln!("{USAGE}");
                     std::process::exit(0);
@@ -192,6 +200,7 @@ impl Args {
                 block_count,
                 verbose,
                 preset_name: "Alonzo-ep290",
+                network_magic,
                 save_snapshot,
                 restore_lsm,
                 defer_phase2,
@@ -216,6 +225,7 @@ impl Args {
                 block_count,
                 verbose,
                 preset_name: "Alonzo-ep300",
+                network_magic,
                 save_snapshot,
                 restore_lsm,
                 defer_phase2,
@@ -234,6 +244,7 @@ impl Args {
                 block_count,
                 verbose,
                 preset_name: "Mary-ep286",
+                network_magic,
                 save_snapshot,
                 restore_lsm,
                 defer_phase2,
@@ -254,6 +265,7 @@ OPTIONS:
   --start-slot <n>        First slot to include (default: 38472728)
   --block-count <n>       Number of blocks to apply (default: 3000, 0=all)
   --timing / -v           Print per-block timings to stderr
+  --network-magic N       Network magic of the snapshot's chain (default: mainnet)
   --alonzo                Use the Alonzo/Plutus preset (ep290 snapshot, /tmp/alonzo-bench-*)
   --alonzo-ep300          Use the Alonzo ep300 preset (ep300 snapshot, /tmp/alonzo-bench-*)
   --save-snapshot <path>  Save the final ledger state to this path (for checkpoint generation)
@@ -403,6 +415,19 @@ fn main() {
             std::process::exit(1);
         }
     };
+    // A snapshot carries no network (`node_network` is not serialized, and
+    // decoding resets the magic to mainnet's). Without one, block apply skips
+    // every network rule and the withdrawal-balance rule, so the timing would
+    // not be representative. Mainnet's magic means Mainnet; any other is a
+    // testnet (the node's fallback when it has no Shelley genesis).
+    ledger.network_magic = args.network_magic;
+    ledger.set_node_network(
+        if args.network_magic == dugite_primitives::network::NetworkId::Mainnet.magic() {
+            dugite_primitives::network::NetworkId::Mainnet
+        } else {
+            dugite_primitives::network::NetworkId::Testnet
+        },
+    );
     eprintln!(
         "[apply_bench] Snapshot loaded in {:.1}s  (epoch={} tip_slot={})",
         t0.elapsed().as_secs_f64(),

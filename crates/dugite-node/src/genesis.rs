@@ -514,6 +514,23 @@ impl ByronGenesis {
 // Shelley genesis
 // ──────────────────────────────────────────────────────────────────────────
 
+/// The ledger's network (Haskell `Globals.networkId`): the Shelley genesis
+/// `networkId` (cardano-node's `sgNetworkId`) when there is a genesis, else
+/// derived from the magic (only mainnet's magic is Mainnet). Block apply and
+/// the mempool validators all take the network from here.
+pub fn ledger_network_id(
+    shelley_genesis: Option<&ShelleyGenesis>,
+    network_magic: u64,
+) -> dugite_primitives::network::NetworkId {
+    use dugite_primitives::network::NetworkId;
+    match shelley_genesis.map(|g| g.network_id.as_str()) {
+        Some("Mainnet") => NetworkId::Mainnet,
+        Some("Testnet") => NetworkId::Testnet,
+        _ if network_magic == NetworkId::Mainnet.magic() => NetworkId::Mainnet,
+        _ => NetworkId::Testnet,
+    }
+}
+
 /// Shelley genesis configuration (compatible with cardano-node shelley-genesis.json)
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2877,6 +2894,26 @@ mod tests {
         assert_eq!(pp.n_opt, 150);
         assert_eq!(pp.min_pool_cost, Lovelace(340000000));
         assert_eq!(pp.max_block_body_size, 65536);
+
+        // The ledger's network is the genesis `networkId`, whatever the magic.
+        use dugite_primitives::network::NetworkId;
+        assert_eq!(ledger_network_id(Some(&genesis), 2), NetworkId::Testnet);
+        let mut private_mainnet = genesis.clone();
+        private_mainnet.network_id = "Mainnet".to_string();
+        assert_eq!(
+            ledger_network_id(Some(&private_mainnet), 42),
+            NetworkId::Mainnet,
+            "a private network whose genesis says Mainnet is a Mainnet ledger"
+        );
+        let mut testnet_on_mainnet_magic = genesis.clone();
+        testnet_on_mainnet_magic.network_id = "Testnet".to_string();
+        assert_eq!(
+            ledger_network_id(Some(&testnet_on_mainnet_magic), 764_824_073),
+            NetworkId::Testnet
+        );
+        // No genesis: the magic decides (only mainnet's is Mainnet).
+        assert_eq!(ledger_network_id(None, 764_824_073), NetworkId::Mainnet);
+        assert_eq!(ledger_network_id(None, 1), NetworkId::Testnet);
     }
 
     /// `slotLength` is `NominalDiffTimeMicro` in cardano-ledger (rev 95b369053fd3

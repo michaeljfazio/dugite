@@ -2403,8 +2403,9 @@ impl LedgerState {
         // rules `WrongNetwork`, `WrongNetworkWithdrawal` and
         // `WrongNetworkInTxBody` and the POOL rule `WrongNetworkPOOL`. Every
         // startup path calls this setter, so the network is configured
-        // wherever block apply runs. Derived from the magic exactly as the
-        // mempool's validator derives it (only mainnet's magic is Mainnet).
+        // wherever block apply runs. This is the FALLBACK, derived from the
+        // magic (only mainnet's magic is Mainnet); a node with a Shelley
+        // genesis then sets the genesis `networkId` via `set_node_network`.
         // Before this, only the Haskell-snapshot import set it, so a node
         // synced from genesis or from its own snapshot skipped every one of
         // those rules in block apply.
@@ -2446,9 +2447,27 @@ impl LedgerState {
     /// part of a snapshot: the `TestXHardForkAtEpoch` triggers. Every runtime
     /// `*ls = snapshot_state` goes through here, or a legitimate trigger fork
     /// would be rejected after the reload.
+    ///
+    /// The network (`node_network`, Haskell `Globals.networkId`) and the
+    /// network magic are config too: neither is in a snapshot (`node_network`
+    /// is `#[serde(skip)]`, and decoding resets the magic to mainnet's). A
+    /// rollback that adopted a snapshot without them would leave block apply
+    /// with no network, skipping `WrongNetwork`, `WrongNetworkWithdrawal`,
+    /// `WrongNetworkInTxBody`, `WrongNetworkPOOL` and the withdrawal-balance
+    /// rule for the rest of the process.
     pub fn adopt_snapshot_state(&mut self, mut snapshot_state: LedgerState) {
         snapshot_state.hard_fork_triggers = std::mem::take(&mut self.hard_fork_triggers);
+        snapshot_state.node_network = self.node_network;
+        snapshot_state.network_magic = self.network_magic;
         *self = snapshot_state;
+    }
+
+    /// Set the ledger's network (Haskell `Globals.networkId`) from the
+    /// Shelley genesis `networkId`, which is where cardano-node reads it
+    /// (`sgNetworkId`). `set_shelley_transition` sets a fallback derived from
+    /// the magic; a node with a Shelley genesis overrides it with this.
+    pub fn set_node_network(&mut self, network: dugite_primitives::network::NetworkId) {
+        self.node_network = Some(network);
     }
 
     /// Install the `TestXHardForkAtEpoch` triggers from the node config.
