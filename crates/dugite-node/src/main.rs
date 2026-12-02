@@ -19,7 +19,7 @@ mod startup;
 mod topology;
 mod verify_snapshot;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
 use std::path::PathBuf;
 use tracing::info;
@@ -687,12 +687,19 @@ async fn run_dump_snapshot(args: DumpSnapshotArgs) -> Result<()> {
     let mut shelley_genesis_hash: Option<dugite_primitives::hash::Hash32> = None;
     if let Some(ref genesis_path) = node_config.shelley_genesis_file {
         let genesis_path = config_dir.join(genesis_path);
-        if let Ok((genesis, hash)) = genesis::ShelleyGenesis::load_with_hash(&genesis_path) {
-            genesis.apply_to_protocol_params(&mut protocol_params);
-            info!(epoch_len = genesis.epoch_length, "Shelley genesis loaded");
-            shelley_genesis_hash = Some(hash);
-            shelley_genesis_opt = Some(genesis);
-        }
+        // Fatal, as in `Node::new`: a dump built without the configured Shelley
+        // genesis would describe a ledger no node has.
+        let (genesis, hash) =
+            genesis::ShelleyGenesis::load_with_hash(&genesis_path).with_context(|| {
+                format!(
+                    "failed to load the Shelley genesis {}",
+                    genesis_path.display()
+                )
+            })?;
+        genesis.apply_to_protocol_params(&mut protocol_params);
+        info!(epoch_len = genesis.epoch_length, "Shelley genesis loaded");
+        shelley_genesis_hash = Some(hash);
+        shelley_genesis_opt = Some(genesis);
     }
 
     if let Some(ref genesis_path) = node_config.alonzo_genesis_file {

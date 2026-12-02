@@ -719,6 +719,9 @@ impl ShelleyGenesis {
         genesis
             .resolve_extra_config(path.parent())
             .with_context(|| format!("Shelley genesis extraConfig: {}", path.display()))?;
+        genesis
+            .check_delegations_target_registered_pools()
+            .with_context(|| format!("Shelley genesis staking: {}", path.display()))?;
         let hash = dugite_primitives::hash::blake2b_256(content.as_bytes());
         debug!(
             genesis_hash = %hash.to_hex(),
@@ -777,6 +780,51 @@ impl ShelleyGenesis {
         )?;
         if had_staking || !pools.is_empty() || !stake.is_empty() {
             self.staking = Some(ShelleyGenesisStaking { pools, stake });
+        }
+        // The sources are now folded into the legacy fields: clear them, so that
+        // resolving this (already-resolved) genesis again is a no-op instead of
+        // an `InjectionConflictingSources` error. cardano-api 11.12
+        // `resolveShelleyInitialFunds` (`LedgerState.hs` L1637-1643) does the same
+        // (`secInitialFunds = NoInjection`) for the field it resolves.
+        self.extra_config = Some(ShelleyExtraConfig::default());
+        Ok(())
+    }
+
+    /// Refuse a genesis that delegates a stake credential to a pool it does not
+    /// register.
+    ///
+    /// cardano-ledger `95b369053fd3`
+    /// `eras/shelley/impl/src/Cardano/Ledger/Shelley/Transition.hs` L286-299
+    /// (`injectStakeCredentials`, and L582-586 for the deprecated
+    /// `shelleyRegisterInitialAccounts`): each delegation is applied only when
+    /// ``stakePool `Map.member` stakePools``; ``otherwise = error $
+    /// delegationInvariantMsg ..`` ("Delegation of .. to an unregistered stake
+    /// pool .."). cardano-node aborts building the initial ledger state. dugite
+    /// used to seed the delegation anyway, pointing at a pool that does not
+    /// exist.
+    ///
+    /// Pool ids are compared as bytes (hex is case-insensitive). An entry whose
+    /// hex does not decode is left to the seeding code, which skips it.
+    pub fn check_delegations_target_registered_pools(&self) -> Result<()> {
+        let Some(staking) = &self.staking else {
+            return Ok(());
+        };
+        let registered: std::collections::HashSet<Vec<u8>> = staking
+            .pools
+            .keys()
+            .filter_map(|k| hex::decode(k).ok())
+            .collect();
+        let mut delegations: Vec<(&String, &String)> = staking.stake.iter().collect();
+        delegations.sort();
+        for (cred, pool) in delegations {
+            if let Ok(pool_bytes) = hex::decode(pool) {
+                if !registered.contains(&pool_bytes) {
+                    anyhow::bail!(
+                        "Delegation of {cred} to an unregistered stake pool {pool}: the \
+                         genesis staking delegates to a pool it does not register"
+                    );
+                }
+            }
         }
         Ok(())
     }
@@ -3409,6 +3457,74 @@ mod tests {
             format!("{e:#}").contains("invalid file path segment"),
             "{e:#}"
         );
+    }
+
+    #[test]
+    fn an_empty_data_source_beside_a_non_empty_legacy_field_is_still_a_conflict() {
+        // `{"data": {}}` parses to `EmbeddedInjection` of an empty map, not
+        // `NoInjection` (`Genesis.hs` L833-846: `(Nothing, Just d) -> EmbeddedInjection
+        // d`), so `resolveInjectionSource` (`Transition.hs` L497-517) takes the
+        // `otherwise` branch and throws `InjectionConflictingSources`.
+        let dir = tempfile::tempdir().unwrap();
+        let json = with(&legacy_layout(CLI_11_7_GENESIS), |v| {
+            v["extraConfig"] = serde_json::json!({ "initialFunds": { "data": {} } });
+        });
+        let e = ShelleyGenesis::load_with_hash(&write_genesis(dir.path(), &json)).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("Both legacy and 'extraConfig.initialFunds'"),
+            "{e:#}"
+        );
+        // Same for a staking field.
+        let json = with(&legacy_layout(CLI_11_7_GENESIS), |v| {
+            v["extraConfig"] = serde_json::json!({ "stakeCredentials": { "data": {} } });
+        });
+        let e = ShelleyGenesis::load_with_hash(&write_genesis(dir.path(), &json)).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("Both legacy and 'extraConfig.stakeCredentials'"),
+            "{e:#}"
+        );
+    }
+
+    #[test]
+    fn resolving_an_already_resolved_genesis_is_a_no_op() {
+        // cardano-api 11.12 `resolveShelleyInitialFunds` (`LedgerState.hs` L1637-1643)
+        // clears the source it folded, so a second resolution does not trip
+        // `InjectionConflictingSources`.
+        let dir = tempfile::tempdir().unwrap();
+        let (mut g, _) =
+            ShelleyGenesis::load_with_hash(&write_genesis(dir.path(), CLI_11_7_GENESIS)).unwrap();
+        let once = seeded(&g);
+        g.resolve_extra_config(Some(dir.path()))
+            .expect("a second resolution succeeds");
+        assert_eq!(seeded(&g), once, "and changes nothing");
+        assert_eq!(once.0.len(), 21);
+    }
+
+    #[test]
+    fn a_delegation_to_an_unregistered_pool_is_refused() {
+        // `Transition.hs` L286-299 (and L582-586 for the legacy path): `error $
+        // delegationInvariantMsg ..`. Both layouts.
+        let dir = tempfile::tempdir().unwrap();
+        let unregistered = "ab".repeat(28);
+        let json = with(&legacy_layout(CLI_11_7_GENESIS), |v| {
+            let stake = v["staking"]["stake"].as_object_mut().unwrap();
+            let first = stake.keys().next().unwrap().clone();
+            stake[&first] = serde_json::json!(unregistered);
+        });
+        let e = ShelleyGenesis::load_with_hash(&write_genesis(dir.path(), &json)).unwrap_err();
+        assert!(
+            format!("{e:#}").contains(&format!("to an unregistered stake pool {unregistered}")),
+            "{e:#}"
+        );
+        // A pool id that differs from the registered one only in hex case is the same pool.
+        let json = with(&legacy_layout(CLI_11_7_GENESIS), |v| {
+            let stake = v["staking"]["stake"].as_object_mut().unwrap();
+            for p in stake.values_mut() {
+                *p = serde_json::json!(p.as_str().unwrap().to_uppercase());
+            }
+        });
+        let (g, _) = ShelleyGenesis::load_with_hash(&write_genesis(dir.path(), &json)).unwrap();
+        assert_eq!(seeded(&g).2.len(), 20);
     }
 
     #[test]
