@@ -210,7 +210,7 @@ async fn a_ledger_tip_on_a_stored_fork_block_leaves_the_selection_alone() {
 /// Builds a ledger that is BELOW the ImmutableDB tip: blocks B1..B6 applied with
 /// k = 2 and flushed, then the ledger put back at B1. Returns the harness and
 /// the ImmutableDB tip slot.
-async fn ledger_below_the_immutable_tip() -> (Harness, u64) {
+pub(super) async fn ledger_below_the_immutable_tip() -> (Harness, u64) {
     let mut h = Harness::new_with(PV, 2, dugite_storage::StorageConfig::default()).await;
     h.node.volatile_retain_override = Some(2);
     let mut tip = h.bootstrap(Era::Conway, PV).await;

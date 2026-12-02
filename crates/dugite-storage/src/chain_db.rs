@@ -1213,6 +1213,17 @@ impl ChainDB {
         self.volatile.remove_block(hash);
     }
 
+    /// Keep `hashes` (blocks `rollback_to_point` just unselected) out of the
+    /// fork-GC schedule, so they stay stored as a fork.
+    pub fn keep_volatile_blocks_out_of_gc(&mut self, hashes: &[Hash32]) {
+        self.volatile.keep_out_of_gc(hashes);
+    }
+
+    /// Number of unselected volatile blocks scheduled for fork GC.
+    pub fn volatile_gc_pending(&self) -> usize {
+        self.volatile.gc_pending_count()
+    }
+
     /// Remove blocks from the VolatileDB DURABLY: the WAL is rewritten, so a
     /// reopen does not bring them back. [`Self::remove_volatile_block`] is
     /// memory-only (it suits GC of blocks the WAL will drop on its own).
