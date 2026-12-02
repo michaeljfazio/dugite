@@ -4069,9 +4069,9 @@ pub(crate) fn seed_peer_counter_from_global(
 /// - the hard timeout [`FORECAST_PARK_TIMEOUT`] elapses
 ///   (return `Err` so the caller disconnects with a labelled reason).
 ///
-/// The stability window is picked per era: the Conway
-/// `randomness_stabilisation_window` if set on the view, falling back to
-/// the pre-Conway `stability_window_3kf`.
+/// The stability window is the view's `stability_window_3kf` (3k/f) in every
+/// era, as Haskell's forecast uses; `randomness_stabilisation_window` (4k/f)
+/// is a nonce-freeze bound and plays no part here.
 pub(crate) async fn forecast_park_or_disconnect(
     peer_addr: &SocketAddr,
     header_slot: u64,
@@ -4119,11 +4119,16 @@ pub(crate) async fn forecast_park_or_disconnect(
     const PARK_WARN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
     loop {
         let view = ledger_view.load();
-        let stability_window = if view.randomness_stabilisation_window > 0 {
-            view.randomness_stabilisation_window
-        } else {
-            view.stability_window_3kf
-        };
+        // The forecast bound is 3k/f in every era: Haskell's
+        // `ledgerViewForecastAt` uses `SL.stabilityWindow globals`, and
+        // `mkShelleyGlobals` sets that to `computeStabilityWindow` (3k/f), never
+        // `computeRandomnessStabilisationWindow` (4k/f)
+        // (ouroboros-consensus 5.4.0.1 `Shelley/Ledger/SupportsProtocol.hs:67,77,
+        // 117,127`; cardano-ledger `Shelley/StabilityWindow.hs`). A header in
+        // [3k/f, 4k/f) past the tip is one Haskell refuses to forecast; it must
+        // wait, not be validated against a view Haskell has no ledger view for
+        // (#1251). `validate_header_full` already bounds by 3k/f.
+        let stability_window = view.stability_window_3kf;
         // For the forecast-horizon check we prefer the **freshest** tip slot
         // available — the watch-channel value updated on every block apply
         // (issue #654) — rather than `view.last_applied_slot`, which during
@@ -7229,7 +7234,7 @@ mod forecast_park_tests {
                 dugite_primitives::hash::Hash32::ZERO,
             )
         };
-        state.randomness_stabilisation_window = stability_window;
+        state.stability_window_3kf = stability_window;
         let view = LedgerView::from_state(&state);
         Arc::new(arc_swap::ArcSwap::from_pointee(view))
     }
@@ -7271,7 +7276,7 @@ mod forecast_park_tests {
                 SlotNo(1_500),
                 dugite_primitives::hash::Hash32::ZERO,
             );
-            state.randomness_stabilisation_window = 100;
+            state.stability_window_3kf = 100;
             view_for_writer.store(Arc::new(LedgerView::from_state(&state)));
             let _ = tx.send(1_500);
         });
@@ -10401,7 +10406,7 @@ mod fix1_replay_publish_tests {
                 dugite_primitives::hash::Hash32::ZERO,
             )
         };
-        state.randomness_stabilisation_window = sw;
+        state.stability_window_3kf = sw;
         Arc::new(arc_swap::ArcSwap::from_pointee(LedgerView::from_state(
             &state,
         )))
@@ -10444,7 +10449,7 @@ mod fix1_replay_publish_tests {
                 SlotNo(73_000_000),
                 dugite_primitives::hash::Hash32::ZERO,
             );
-            state.randomness_stabilisation_window = 129_600;
+            state.stability_window_3kf = 129_600;
             view_for_writer.store(Arc::new(LedgerView::from_state(&state)));
             let _ = tx.send(73_000_000u64);
         });
