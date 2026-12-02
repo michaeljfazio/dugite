@@ -691,18 +691,32 @@ fn read_multiasset_map_u64(
     // zeros made every script walking such a Value over-cost vs cardano-node
     // (#730). Conway (v9+) instead REJECTS zeros — see
     // era_conway::read_multiasset_map_u64.
-    let mut result = BTreeMap::new();
-    for (k, mut v) in entries {
-        v.retain(|_, amount| *amount != 0);
-        if !v.is_empty() {
-            result.insert(k, v);
-        }
-    }
-    Ok(result)
+    // `pruneZeroMultiAsset . MultiAsset <$> decodeMap ..` (cardano-ledger 95b369053fd3
+    // `eras/mary/impl/src/Cardano/Ledger/Mary/Value.hs` L345-346): the policy map is built
+    // FIRST (a repeated policy keeps its LAST entry), THEN pruned. Pruning each entry before
+    // the last-wins insert kept `{P:{a:5}}` from `{P:{a:5}, P:{a:0}}` or `{P:{a:5}, P:{}}`,
+    // where Haskell drops P.
+    Ok(crate::decode::era_alonzo::prune_zero_multi_asset(
+        entries.into_iter().collect(),
+    ))
 }
 
 /// Read a mint map: `{ policy_id => { asset_name => int } }`.
 /// Quantities are signed (minting is positive, burning is negative).
+/// `pruneZeroMultiAsset` (`Mary/Value.hs`): drop zero quantities, then drop a policy whose
+/// asset map is (or became) empty. Applied to the ALREADY last-wins policy map.
+pub(crate) fn prune_zero_multi_asset<A: Ord, Q: Default + PartialEq>(
+    policies: BTreeMap<Hash28, BTreeMap<A, Q>>,
+) -> BTreeMap<Hash28, BTreeMap<A, Q>> {
+    policies
+        .into_iter()
+        .filter_map(|(policy, mut assets)| {
+            assets.retain(|_, q| *q != Q::default());
+            (!assets.is_empty()).then_some((policy, assets))
+        })
+        .collect()
+}
+
 fn read_mint_map(
     r: &mut Reader<'_>,
 ) -> Result<BTreeMap<Hash28, BTreeMap<AssetName, i64>>, SerializationError> {
@@ -739,14 +753,14 @@ fn read_mint_map(
     // above: the mint field shares Haskell's `decodeMultiAsset` (with a signed
     // amount decoder), so zero quantities are pruned and emptied policies
     // dropped.
-    let mut result = BTreeMap::new();
-    for (k, mut v) in entries {
-        v.retain(|_, amount| *amount != 0);
-        if !v.is_empty() {
-            result.insert(k, v);
-        }
-    }
-    Ok(result)
+    // `pruneZeroMultiAsset . MultiAsset <$> decodeMap ..` (cardano-ledger 95b369053fd3
+    // `eras/mary/impl/src/Cardano/Ledger/Mary/Value.hs` L345-346): the policy map is built
+    // FIRST (a repeated policy keeps its LAST entry), THEN pruned. Pruning each entry before
+    // the last-wins insert kept `{P:{a:5}}` from `{P:{a:5}, P:{a:0}}` or `{P:{a:5}, P:{}}`,
+    // where Haskell drops P.
+    Ok(crate::decode::era_alonzo::prune_zero_multi_asset(
+        entries.into_iter().collect(),
+    ))
 }
 
 fn read_withdrawals(r: &mut Reader<'_>) -> Result<BTreeMap<Vec<u8>, Lovelace>, SerializationError> {

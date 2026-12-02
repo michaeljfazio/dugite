@@ -1054,33 +1054,12 @@ pub(crate) fn decode_account_balance_intervals(
     )>,
     SerializationError,
 > {
-    use dugite_primitives::transaction::AccountBalanceInterval;
-
-    let len = r.read_map_header()?;
-    let mut out: Vec<(_, AccountBalanceInterval)> = match len {
-        Some(n) => Vec::with_capacity(n.min(1024) as usize),
-        None => Vec::new(),
-    };
-    let total: i64 = len.map(|n| n as i64).unwrap_or(-1);
-    let mut i: i64 = 0;
-    loop {
-        if total >= 0 && i >= total {
-            break;
-        }
-        if total < 0 {
-            let ty = r.peek_major()?;
-            if ty == minicbor::data::Type::Break {
-                r.skip()?;
-                break;
-            }
-        }
-        i += 1;
-
-        let cred = read_stake_credential(r)?;
-        let interval = decode_account_balance_interval(r)?;
-        out.push((cred, interval));
-    }
-    Ok(out)
+    // `AccountBalanceIntervals` is a `Map` (cardano-ledger 95b369053fd3
+    // `eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/Scripts.hs` L715-719, `deriving newtype
+    // DecCBOR`), so `decodeMap`'s duplicate rule applies: at Dijkstra's decoder version (12) a
+    // repeated credential is refused, as `read_decode_pairs` does. This used to push every
+    // pair, keeping both.
+    r.read_decode_pairs(read_stake_credential, decode_account_balance_interval)
 }
 
 /// Decode a single `AccountBalanceInterval` — a 2-element CBOR array
@@ -2468,9 +2447,58 @@ pub(crate) fn read_cost_models(r: &mut Reader<'_>) -> Result<CostModels, Seriali
     // Version >= 9: `decodeCostModelsLenientLazy`, `decCBOR` of a `Map Word8 [Int64]`, which is
     // `decodeMap`. Below 9: `decodeCostModelsFailing`, `decodeMapByKey` (`CostModels.hs`
     // L372-392, cardano-ledger rev 95b369053fd3). Both are the version-gated rule.
+    //
+    // Below version 9 each entry also goes through `decodeCostModelLegacy` (`CostModels.hs`
+    // L391-408), which `decodeMapByKey` runs on EVERY entry as it is read, so an entry a later
+    // repeat overwrites is still checked:
+    //
+    // ```haskell
+    // decodeCostModelLegacy lang = do
+    //   when (lang > PlutusV2) $
+    //     fail $ "Legacy CostModel decoding is not supported for " ++ show lang ++ " language version"
+    //   values <- decCBOR
+    //   let numValues = length values
+    //       expectedNumValues = costModelInitParamCount lang
+    //   when (numValues /= expectedNumValues) $ fail $ "Expected array with " ..
+    // ```
+    //
+    // The key is `decCBOR @Language` (`decodeEnumBounded`, `Language.hs` L332-333), so a key
+    // above 3 fails, and 2/3 (V3/V4) fail the `lang > PlutusV2` guard.
+    // `costModelInitParamCount` (L299-307): PlutusV1 166, PlutusV2 175.
+    let legacy = r.decoder_version() < 9;
+    // The key just read, for the value decoder's legacy check (`read_map` calls the two
+    // closures alternately, key then value, once per entry).
+    let current_key = std::cell::Cell::new(0u64);
     let pairs = r.read_decode_map(
-        |r| r.read_uint(),
-        |r| r.read_array(|r| Ok(r.read_int()? as i64)),
+        |r| {
+            let key = r.read_uint()?;
+            if legacy && key > 1 {
+                return Err(SerializationError::CborDecode(if key <= 3 {
+                    format!(
+                        "Legacy CostModel decoding is not supported for language {key} \
+                         below protocol version 9"
+                    )
+                } else {
+                    format!("cost-model language {key} is not a known language")
+                }));
+            }
+            current_key.set(key);
+            Ok(key)
+        },
+        |r| {
+            let costs = r.read_array(|r| Ok(r.read_int()? as i64))?;
+            if legacy {
+                let expected = if current_key.get() == 0 { 166 } else { 175 };
+                if costs.len() != expected {
+                    return Err(SerializationError::CborDecode(format!(
+                        "Expected array with {expected} entries, but encoded array has {} \
+                         entries.",
+                        costs.len()
+                    )));
+                }
+            }
+            Ok(costs)
+        },
     )?;
     for (key, costs) in pairs {
         match key {
