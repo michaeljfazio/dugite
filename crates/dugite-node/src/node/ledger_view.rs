@@ -253,10 +253,12 @@ impl LedgerView {
         header_epoch: u64,
     ) -> Option<&dugite_ledger::state::StakeSnapshot> {
         let want = header_epoch.checked_sub(1)?;
-        [self.snapshots.set.as_ref(), self.snapshots.mark.as_ref()]
-            .into_iter()
-            .flatten()
-            .find(|s| s.epoch.0 == want && !s.pool_stake.is_empty())
+        // The shared selector decides WHICH snapshot (mark for the epoch after
+        // the view's, else set). The epoch tag and non-empty guards below only
+        // turn a stale or unpopulated view into a skip.
+        self.snapshots
+            .issuer_snapshot(self.epoch.0, header_epoch)
+            .filter(|s| s.epoch.0 == want && !s.pool_stake.is_empty())
     }
 }
 

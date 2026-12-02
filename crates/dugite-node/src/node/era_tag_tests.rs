@@ -1130,3 +1130,320 @@ async fn a_tip_published_before_any_peer_subscribes_reaches_the_forecast_gate() 
         tip_slot + 1_000
     );
 }
+
+// ─── Issuer view at an epoch boundary ────────────────────────────────────────
+//
+// A header in epoch N+1, validated against a ledger still in epoch N, reads the
+// issuer's pool distribution from the PRE-rotation `mark` (Haskell TICKF:
+// `pd' = ssStakeMarkPoolDistr`, Conway `Rules/Tickf.hs` L48/L62-63). A header in
+// epoch N reads `set` (`nesPd`). The stake and the VRF key hash come from the
+// same snapshot, and a pool absent from it is `VRFKeyUnknown`
+// (`Protocol/Praos.hs` L584-587): no fallback to live registration.
+//
+// Every block here is chosen by construction to be ELECTED at the pool's stake
+// (see `elected_block`), so these tests keep their meaning once the
+// leader-value check is fatal: the only thing that can refuse or accept them is
+// the issuer view under test.
+
+/// Stake that makes the harness pool hold ~all stake.
+const BIG_STAKE: u64 = 1_000_000_000_000;
+/// The other pool in every snapshot holds this much.
+const OTHER_STAKE: u64 = 1_000_000;
+
+/// The key the harness pool is NOT registered with in the other snapshot.
+fn stale_vrf_keyhash() -> Hash32 {
+    Hash32::from_bytes([0xAB; 32])
+}
+
+/// Registration of the harness pool with `vrf_keyhash`.
+fn registration(h: &Harness, vrf_keyhash: Hash32) -> PoolRegistration {
+    PoolRegistration {
+        pool_id: h.creds.pool_id,
+        vrf_keyhash,
+        pledge: Lovelace(0),
+        cost: Lovelace(0),
+        margin_numerator: 0,
+        margin_denominator: 1,
+        reward_account: vec![0xe0; 29],
+        owners: vec![],
+        relays: vec![],
+        metadata_url: None,
+        metadata_hash: None,
+    }
+}
+
+/// A snapshot with a second pool holding [`OTHER_STAKE`] and, when `entry` is
+/// `Some((key, stake))`, the harness pool registered with `key` holding
+/// `stake`. `None` is a snapshot that does not contain the harness pool.
+fn issuer_snapshot(h: &Harness, epoch: u64, entry: Option<(Hash32, u64)>) -> StakeSnapshot {
+    let mut snap = StakeSnapshot::empty(EpochNo(epoch));
+    let other = blake2b_224(b"another pool");
+    snap.pool_stake.insert(other, Lovelace(OTHER_STAKE));
+    let mut params = HashMap::from([(
+        other,
+        PoolRegistration {
+            pool_id: other,
+            ..registration(h, Hash32::from_bytes([0xCD; 32]))
+        },
+    )]);
+    if let Some((key, stake)) = entry {
+        snap.pool_stake.insert(h.creds.pool_id, Lovelace(stake));
+        params.insert(h.creds.pool_id, registration(h, key));
+    }
+    snap.pool_params = Arc::new(params);
+    snap
+}
+
+/// What a test wants in `set` / `mark`: no snapshot at all (`None`), a snapshot
+/// without the harness pool (`Some(None)`), or one holding it under a key at
+/// [`BIG_STAKE`] (`Some(Some(key))`).
+type SnapSpec = Option<Option<Hash32>>;
+
+fn build_snapshot(h: &Harness, spec: SnapSpec) -> Option<StakeSnapshot> {
+    spec.map(|entry| issuer_snapshot(h, 0, entry.map(|key| (key, BIG_STAKE))))
+}
+
+/// Bootstrap a Conway ledger into epoch 0, then install `set` and `mark` and
+/// switch the consensus engine to strict verification (as after replay).
+/// `live_key` registers the pool in the live `certs.pool_params` only.
+async fn boundary_harness(
+    set: SnapSpec,
+    mark: SnapSpec,
+    live_key: Option<Hash32>,
+) -> (Harness, (u64, Hash32)) {
+    let mut h = Harness::new(10).await;
+    let parent = h.bootstrap(Era::Conway, 10).await;
+    assert!(parent.0 < EPOCH_LENGTH, "bootstrap block is in epoch 0");
+    let set = build_snapshot(&h, set);
+    let mark = build_snapshot(&h, mark);
+    let live = live_key.map(|k| registration(&h, k));
+    {
+        let mut ls = h.node.ledger_state.write().await;
+        ls.epochs.snapshots.set = set;
+        ls.epochs.snapshots.mark = mark;
+        if let Some(reg) = live {
+            ls.certs.pool_params = Arc::new(HashMap::from([(reg.pool_id, reg)]));
+        }
+    }
+    h.node.consensus.set_strict_verification(true);
+    (h, parent)
+}
+
+/// Does `block`'s leader VRF value clear the threshold at `stake` of
+/// `stake + OTHER_STAKE`? Computed with the exact-rational routine the
+/// validator uses, from the block's own VRF output.
+fn elected_at(h: &Harness, block: &Block, stake: u64) -> bool {
+    let (f_num, f_den) = h.node.consensus.active_slot_coeff_rational;
+    dugite_crypto::vrf::check_leader_value_full_rational(
+        &dugite_consensus::slot_leader::vrf_leader_value(&block.header.vrf_result.output),
+        stake,
+        stake + OTHER_STAKE,
+        f_num,
+        f_den,
+    )
+}
+
+/// The honestly forged block (real VRF/KES) at the first slot in `from..to`
+/// that is elected at `elected` stake and, when `not_elected` is given, NOT
+/// elected at that stake.
+async fn elected_block(
+    h: &mut Harness,
+    parent: (u64, Hash32),
+    from: u64,
+    to: u64,
+    elected: u64,
+    not_elected: Option<u64>,
+) -> Vec<u8> {
+    for slot in from..to {
+        let cbor = h.forge_at(Era::Conway, 10, slot, 2, parent.1).await;
+        let block = h.decode(&cbor).expect("decodes");
+        if elected_at(h, &block, elected) && not_elected.is_none_or(|s| !elected_at(h, &block, s)) {
+            return cbor;
+        }
+    }
+    panic!("no slot in {from}..{to} is elected at {elected} (and not at {not_elected:?})");
+}
+
+/// A block elected at [`BIG_STAKE`], in epoch N+1 (the ledger is in epoch N).
+async fn first_block_of_next_epoch(h: &mut Harness, parent: (u64, Hash32)) -> Vec<u8> {
+    elected_block(h, parent, EPOCH_LENGTH, 2 * EPOCH_LENGTH, BIG_STAKE, None).await
+}
+
+/// Deliver a block that must be refused: counted, blacklisted, ledger unmoved.
+async fn deliver_expecting_refusal(h: &mut Harness, cbor: &[u8], parent: (u64, Hash32)) {
+    let failures = h.header_failures();
+    let bad = h.deliver(cbor).await;
+    assert_eq!(h.header_failures(), failures + 1, "one header failure");
+    assert!(
+        h.is_marked_invalid(bad.hash()).await,
+        "a block that fails header validation is blacklisted"
+    );
+    assert_eq!(
+        h.ledger_tip_point().await,
+        Point::Specific(SlotNo(parent.0), parent.1),
+        "the refused block must not move the ledger"
+    );
+}
+
+/// Deliver a block that must be applied.
+async fn deliver_expecting_apply(h: &mut Harness, cbor: &[u8]) -> Block {
+    let failures = h.header_failures();
+    let block = h.deliver(cbor).await;
+    assert_eq!(
+        h.ledger_tip_point().await,
+        Point::Specific(block.slot(), *block.hash()),
+        "the block must apply"
+    );
+    assert_eq!(h.header_failures(), failures, "no header failure");
+    block
+}
+
+/// The pool's VRF key is rotated: `set` still holds the old key, `mark` the new
+/// one. The first block of N+1 is signed with the new key and must be accepted,
+/// because Haskell judges it against `mark`.
+#[tokio::test(flavor = "multi_thread")]
+async fn first_block_of_next_epoch_is_judged_against_the_mark_vrf_key() {
+    let (_, real) = pool_credentials();
+    let (mut h, parent) = boundary_harness(
+        Some(Some(stale_vrf_keyhash())),
+        Some(Some(real)),
+        Some(stale_vrf_keyhash()),
+    )
+    .await;
+    let cbor = first_block_of_next_epoch(&mut h, parent).await;
+    let block = h.decode(&cbor).expect("decodes");
+    assert!(block.slot().0 >= EPOCH_LENGTH);
+    h.node
+        .validate_peer_header_full(&block)
+        .await
+        .expect("the new key is registered in `mark`, which is the view for epoch N+1");
+    deliver_expecting_apply(&mut h, &cbor).await;
+}
+
+/// The converse: `set` holds the key the block is signed with, `mark` an older
+/// or different one. Haskell reads `mark` for this header, so it is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn first_block_of_next_epoch_with_a_key_only_the_set_snapshot_has_is_refused() {
+    let (_, real) = pool_credentials();
+    let (mut h, parent) = boundary_harness(
+        Some(Some(real)),
+        Some(Some(stale_vrf_keyhash())),
+        Some(real),
+    )
+    .await;
+    let cbor = first_block_of_next_epoch(&mut h, parent).await;
+    let block = h.decode(&cbor).expect("decodes");
+    let err = h
+        .node
+        .validate_peer_header_full(&block)
+        .await
+        .expect_err("`mark` registers a different key for the pool");
+    assert!(
+        matches!(err, dugite_consensus::ConsensusError::VrfKeyMismatch),
+        "{err:?}"
+    );
+    deliver_expecting_refusal(&mut h, &cbor, parent).await;
+}
+
+/// A block in the ledger's OWN epoch still reads `set`; `mark` is ignored.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_block_in_the_ledgers_own_epoch_is_judged_against_the_set_vrf_key() {
+    let (_, real) = pool_credentials();
+    let (mut h, parent) =
+        boundary_harness(Some(Some(real)), Some(Some(stale_vrf_keyhash())), None).await;
+    let cbor = elected_block(&mut h, parent, parent.0 + 1, EPOCH_LENGTH, BIG_STAKE, None).await;
+    let block = h.decode(&cbor).expect("decodes");
+    assert!(block.slot().0 < EPOCH_LENGTH);
+    h.node
+        .validate_peer_header_full(&block)
+        .await
+        .expect("same epoch: `set` registers the signing key");
+    deliver_expecting_apply(&mut h, &cbor).await;
+}
+
+/// A pool that `mark` does not contain is `VRFKeyUnknown`, even though `set` and
+/// the live registration both hold it: the live-registration fallback is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pool_missing_from_mark_is_refused_even_if_set_and_live_registration_have_it() {
+    let (_, real) = pool_credentials();
+    let (mut h, parent) = boundary_harness(Some(Some(real)), Some(None), Some(real)).await;
+    let cbor = first_block_of_next_epoch(&mut h, parent).await;
+    let block = h.decode(&cbor).expect("decodes");
+    let err = h
+        .node
+        .validate_peer_header_full(&block)
+        .await
+        .expect_err("the pool is not in the distribution for epoch N+1");
+    assert!(
+        matches!(
+            err,
+            dugite_consensus::ConsensusError::UnregisteredPool { .. }
+        ),
+        "{err:?}"
+    );
+    deliver_expecting_refusal(&mut h, &cbor, parent).await;
+}
+
+// ─── Conway-from-genesis devnet: `set` cleared, `mark` pre-filled ────────────
+//
+// A devnet that boots in Conway keeps the genesis distribution in `mark` and
+// clears `set` (Haskell: `nesPd` is the genesis distribution, built by
+// `resetStakeDistribution`, `Transition.hs` L600-608, and
+// `seedInitialStakeSnapshots`, consensus `Cardano/Node.hs` L403-411). Until the
+// first SNAP rotation populates `set`, a block in epoch 0 is judged against that
+// genesis distribution, not against live stake and not refused as unregistered.
+
+/// Two pools in the genesis distribution (the harness pool and another), `set`
+/// cleared, NOTHING live: the block is judged against the `mark` pre-fill.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_two_pool_devnet_genesis_judges_epoch_zero_blocks_against_the_mark_prefill() {
+    let (_, real) = pool_credentials();
+    let (mut h, parent) = boundary_harness(None, Some(Some(real)), None).await;
+    {
+        let ls = h.node.ledger_state.read().await;
+        assert!(ls.epochs.snapshots.set.is_none());
+        let mark = ls.epochs.snapshots.mark.as_ref().expect("pre-fill");
+        assert_eq!(
+            mark.pool_stake.len(),
+            2,
+            "two pools in the genesis distribution"
+        );
+        assert!(
+            ls.certs.pool_params.is_empty(),
+            "nothing live to fall back on"
+        );
+    }
+    let cbor = elected_block(&mut h, parent, parent.0 + 1, EPOCH_LENGTH, BIG_STAKE, None).await;
+    let block = h.decode(&cbor).expect("decodes");
+    assert!(
+        block.slot().0 < EPOCH_LENGTH,
+        "a block in the ledger's own epoch"
+    );
+    h.node
+        .validate_peer_header_full(&block)
+        .await
+        .expect("the pre-fill registers this pool and its key");
+    deliver_expecting_apply(&mut h, &cbor).await;
+}
+
+/// The same devnet: a pool the genesis distribution does not hold is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pool_outside_the_devnet_genesis_distribution_is_refused() {
+    let (_, real) = pool_credentials();
+    let (mut h, parent) = boundary_harness(None, Some(None), Some(real)).await;
+    let cbor = elected_block(&mut h, parent, parent.0 + 1, EPOCH_LENGTH, BIG_STAKE, None).await;
+    let block = h.decode(&cbor).expect("decodes");
+    let err = h
+        .node
+        .validate_peer_header_full(&block)
+        .await
+        .expect_err("registered live, but not in the genesis distribution");
+    assert!(
+        matches!(
+            err,
+            dugite_consensus::ConsensusError::UnregisteredPool { .. }
+        ),
+        "{err:?}"
+    );
+    deliver_expecting_refusal(&mut h, &cbor, parent).await;
+}
