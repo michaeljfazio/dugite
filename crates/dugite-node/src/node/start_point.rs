@@ -268,6 +268,20 @@ pub(crate) fn current_prune_floor(
 /// their store snapshots. Nothing is removed without a floor: until a
 /// snapshot is final enough to start from, every newer one may become it.
 ///
+/// `keep_newest` is therefore a minimum, not a cap: every snapshot at or
+/// above the start point is kept too. This is a deliberate trade for a fresh
+/// start point. A snapshot becomes the start point once it is k blocks deep,
+/// so keeping everything above the current one lets the start point trail the
+/// tip by about k blocks. (A hard cap is possible with a generational policy:
+/// keep the floor, the oldest snapshot above it, and the newest N, which is
+/// N + 2 files, at the price of a start point up to about 2k old. Naively
+/// keeping only the floor and the newest N is not such a policy: it deletes
+/// each snapshot before it gets k deep, so the start point never advances.)
+/// The file count at nominal density is about `slot-length / (2 f) + 1`
+/// (mainnet: about 11), each with its UTxO store snapshot. Restarts,
+/// epoch-boundary and shutdown snapshots, and a chain below nominal density
+/// all add to it; k + 1 is the only hard bound.
+///
 /// Each ledger file goes before its store snapshot, so a crash part-way
 /// leaves at most a store snapshot without its ledger file, which is not a
 /// start point and is removed by the next prune. `ledger-snapshot.bin`
@@ -424,5 +438,74 @@ mod tests {
         assert_eq!(prune_floor(&all), Some(30));
         assert_eq!(prune_floor(&[cand(50, Depth::Shallow)]), None);
         assert!(start_points(&[cand(50, Depth::Shallow)]).is_empty());
+    }
+
+    /// What `--snapshot-max-retained` bounds: a minimum, with disk use set by k.
+    ///
+    /// A snapshot becomes the restart point only once it is k blocks deep, so
+    /// it has to survive the pruner until then. Keeping only the floor and the
+    /// newest N would delete every snapshot long before it got that deep: the
+    /// start point would stay at the first one ever written. The pruner keeps
+    /// every snapshot at or above the start point (a fresher start point than
+    /// a generational cap of floor + oldest-above-floor + newest N would give,
+    /// at the price of more files), and `keep_newest` only adds
+    /// to that.
+    ///
+    /// This drives the real `prune_snapshots` / `prune_floor` over a long
+    /// timeline (a snapshot every `CADENCE` slots, k-deep meaning `DEPTH`
+    /// slots below the tip) with the default `keep_newest = 2`, and checks the
+    /// three things that follow: the start point always exists, it keeps
+    /// advancing (its age stays within `DEPTH + CADENCE`), and the number of
+    /// files is bounded by `DEPTH / CADENCE` plus the extras, whatever the
+    /// run length and `keep_newest`.
+    #[test]
+    fn prune_keeps_the_start_point_advancing_and_bounds_files_by_k() {
+        const CADENCE: u64 = 100;
+        const DEPTH: u64 = 1_000;
+        for keep_newest in [0usize, 2, 5] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let mut max_files = 0usize;
+            for n in 1..=200u64 {
+                let tip = n * CADENCE;
+                let path = ledger_snapshot_path(dir, n / 10, tip);
+                std::fs::write(&path, b"x").unwrap();
+                // Candidates as `candidates()` builds them: newest first, a
+                // snapshot k-deep once the tip is `DEPTH` slots past it.
+                let cands: Vec<Candidate> = ledger_snapshot_files(dir)
+                    .into_iter()
+                    .map(|f| {
+                        let slot = f.slot.unwrap();
+                        cand(
+                            slot,
+                            if tip - slot >= DEPTH {
+                                Depth::KDeep
+                            } else {
+                                Depth::Shallow
+                            },
+                        )
+                    })
+                    .collect();
+                let floor = prune_floor(&cands);
+                prune_snapshots(dir, floor, keep_newest);
+                let files = ledger_snapshot_files(dir);
+                max_files = max_files.max(files.len());
+                if let Some(floor) = floor {
+                    assert!(
+                        files.iter().any(|f| f.slot == Some(floor)),
+                        "keep_newest={keep_newest}, tip {tip}: the start point {floor} was pruned"
+                    );
+                    assert!(
+                        tip - floor <= DEPTH + CADENCE,
+                        "keep_newest={keep_newest}, tip {tip}: the start point {floor} stopped advancing"
+                    );
+                }
+            }
+            let bound = (DEPTH / CADENCE) as usize + 1 + keep_newest;
+            assert!(
+                max_files <= bound,
+                "keep_newest={keep_newest}: {max_files} files exceed the k-derived bound {bound}"
+            );
+        }
     }
 }
