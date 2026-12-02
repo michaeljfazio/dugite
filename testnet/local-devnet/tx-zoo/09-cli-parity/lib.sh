@@ -37,9 +37,9 @@ _parity_ensure_csv() {
 # Maps query name → tracking issue URL.
 # Populated by individual test scripts using: KNOWN_DIVERGENCES[name]=url
 declare -gA KNOWN_DIVERGENCES=(
-    # EMPTY. Against the default cardano-node 11.0.1 oracle every comparable
-    # query is byte-identical. Against the opt-in cardano-node 11.2.2 /
-    # cardano-cli 11.7.0.0 oracle (LD_ORACLE=11.2.2, #1426), stake-distribution,
+    # EMPTY. Against the opt-in cardano-node 11.0.1 oracle (LD_ORACLE=11.0.1)
+    # every comparable query is byte-identical. Against the default
+    # cardano-node 11.2.2 / cardano-cli 11.7.0.0 oracle (#1426), stake-distribution,
     # stake-snapshot and ledger-state DIVERGE at the start of epoch 2. ouroboros-consensus 5.4
     # (`seedInitialStakeSnapshots`, Ouroboros/Consensus/Cardano/Node.hs at
     # 4e7de319) seeds go = set = mark from genesis on an epoch-0 hard-fork
