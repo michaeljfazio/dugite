@@ -55,6 +55,22 @@ pub enum ByronError {
     /// Integer overflow while summing input or output values
     #[error("Value overflow in Byron transaction accounting")]
     ValueOverflow,
+
+    /// `TxValidationWitnessWrongSignature`: the witness paired with the input
+    /// at `input_index` does not sign the tx id under `sign_tag` (1 = `SignTx`,
+    /// 2 = `SignRedeemTx`) and the network's protocol magic.
+    #[error("Byron witness for input {input_index} has a wrong signature (sign tag {sign_tag})")]
+    WitnessWrongSignature { input_index: usize, sign_tag: u8 },
+
+    /// `TxValidationWitnessWrongKey`: the witness key paired with the input at
+    /// `input_index` does not hash to that input's address.
+    #[error("Byron witness for input {input_index} does not match the input's address")]
+    WitnessWrongKey { input_index: usize },
+
+    /// The transaction's witness vector does not decode as a `[TxInWitness]`
+    /// (upstream: the block fails to decode).
+    #[error("Byron witness vector does not decode: {0}")]
+    WitnessDecode(String),
 }
 
 /// Byron fee policy: `minFee = a + ceiling(size * b)`.
@@ -331,6 +347,8 @@ impl Default for ByronBlockEffect {
 /// 3. Outputs may only contain ADA (no multi-asset).
 /// 4. `sum(inputs) == sum(outputs) + fee` (value conservation).
 /// 5. `fee >= min_fee_a * tx_size_bytes + min_fee_b` (minimum fee).
+/// 6. Before 1-5, per transaction: every witness verifies against the input
+///    it is paired with (see [`super::byron_witness`]).
 ///
 /// # Behavior on missing inputs (ApplyOnly mode)
 ///
@@ -356,6 +374,7 @@ pub fn apply_byron_block<FLookup>(
     fee_policy: ByronFeePolicy,
     slot: u64,
     mode: ByronApplyMode,
+    protocol_magic: u64,
     mut lookup_utxo: FLookup,
 ) -> Result<ByronBlockEffect, ByronBlockError>
 where
@@ -386,6 +405,22 @@ where
         match mode {
             ByronApplyMode::ValidateAll => {
                 // Strict mode: validate all Byron rules; reject on any violation.
+                //
+                // Witnesses first, as `updateUTxOTxWitness` does
+                // (`UTxO/Validation.hs` L379-L394): inputs resolve, each
+                // (input, witness) pair is verified, THEN `validateTxAux`
+                // (size, fee, balance) and `validateTx` (inputs, outputs).
+                // See `byron_witness`.
+                super::byron_witness::verify_byron_tx_witnesses(
+                    tx,
+                    &mut lookup_utxo,
+                    protocol_magic,
+                )
+                .map_err(|reason| ByronBlockError {
+                    slot,
+                    tx_hash: tx.hash.to_hex(),
+                    reason,
+                })?;
                 let tx_effect = validate_byron_tx(tx, &mut lookup_utxo, fee_policy, tx_size_bytes)
                     .map_err(|reason| ByronBlockError {
                         slot,
@@ -2669,10 +2704,14 @@ mod tests {
         );
 
         // apply_byron_block takes only a lookup closure; mutation is done by the caller
-        let result =
-            apply_byron_block(&[tx], TEST_POLICY, 1000, ByronApplyMode::ValidateAll, |i| {
-                utxo.get(i).cloned()
-            });
+        let result = apply_byron_block(
+            &[tx],
+            TEST_POLICY,
+            1000,
+            ByronApplyMode::ValidateAll,
+            764824073,
+            |i| utxo.get(i).cloned(),
+        );
 
         assert!(result.is_ok(), "expected Ok, got {result:?}");
         let effect = result.unwrap();
@@ -2710,10 +2749,14 @@ mod tests {
             155_381,
         );
 
-        let result =
-            apply_byron_block(&[tx], TEST_POLICY, 1000, ByronApplyMode::ValidateAll, |i| {
-                utxo.get(i).cloned()
-            });
+        let result = apply_byron_block(
+            &[tx],
+            TEST_POLICY,
+            1000,
+            ByronApplyMode::ValidateAll,
+            764824073,
+            |i| utxo.get(i).cloned(),
+        );
 
         assert!(
             result.is_err(),
@@ -2736,9 +2779,14 @@ mod tests {
             fee,
         );
 
-        let result = apply_byron_block(&[tx], TEST_POLICY, 1000, ByronApplyMode::ApplyOnly, |i| {
-            utxo.get(i).cloned()
-        });
+        let result = apply_byron_block(
+            &[tx],
+            TEST_POLICY,
+            1000,
+            ByronApplyMode::ApplyOnly,
+            764824073,
+            |i| utxo.get(i).cloned(),
+        );
 
         // The block is confirmed on-chain; we succeed and skip the UTxO change
         assert!(
@@ -2795,6 +2843,7 @@ mod tests {
             TEST_POLICY,
             2000,
             ByronApplyMode::ValidateAll,
+            764824073,
             |i| utxo.get(i).cloned(),
         );
 
