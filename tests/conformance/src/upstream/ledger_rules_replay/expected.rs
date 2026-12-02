@@ -75,7 +75,6 @@ pub const ISSUE_TITLES: &[(u64, &str)] = &[
     (1132, "ledger: Haskell snapshot import drops cgsDRepPulsingState, so nothing ratifies at the first Conway boundary after import"),
     (1133, "ledger: Haskell snapshot import drops cgsFuturePParams"),
     (1134, "ledger: Haskell snapshot import ignores cgsCommittee = SNothing (no-confidence)"),
-    (1195, "ledger: DRep unregistration keeps the DRep's votes on proposals"),
     (1197, "ledger: mark snapshot keeps delegations of zero-stake credentials"),
 ];
 
@@ -256,9 +255,8 @@ impl Expected {
 /// * `#1132`: NEWEPOCH proposals not ratified / enacted / expired (the import
 ///   never maps `cgsDRepPulsingState`); `#1133`: `cgsFuturePParams` dropped;
 ///   `#1134`: `cgsCommittee = SNothing` ignored.
-/// * `#1195`: a DRep deregistration keeps its votes (LEDGER); `#1197`:
-///   mark-snapshot delegations of zero-stake credentials. A `dormant_epochs`
-///   difference is covered by `#1132` (see the arm below). A
+/// * `#1197`: mark-snapshot delegations of zero-stake credentials. A
+///   `dormant_epochs` difference is covered by `#1132` (see the arm below). A
 ///   `non_myopic:likelihood/` difference has no issue (#1196 is fixed).
 /// * No `ACCEPTED_BY_DUGITE_REJECTED_BY_HASKELL` result has an issue: the last
 ///   ones (#1190, #1191, and `LEDGER/test_5672`, which was attributed to #1192
@@ -282,9 +280,6 @@ pub fn issue_for(id: &str, observed: &str) -> Result<Option<String>, String> {
     }
     if has("gov:proposal/") && has("inputs:drep_pulsing_state") {
         issues.push("#1132");
-    }
-    if has("gov:vote/") && id.starts_with("LEDGER/") {
-        issues.push("#1195");
     }
     if has("snapshots:mark/deleg/") {
         issues.push("#1197");
