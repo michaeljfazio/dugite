@@ -2418,7 +2418,9 @@ impl LedgerState {
 
     /// The protocol-version major in force when a block at `slot` is validated:
     /// the next-epoch major for a block that crosses an epoch boundary, else
-    /// the current one. Diagnostics only.
+    /// the current one. This is the ticked ledger view's major
+    /// (`plvProtocolVersion`) that a Praos header's `ObsoleteNode` check
+    /// compares with the node's maximum: see [`Self::envelope_protocol_major`].
     pub fn protocol_major_for_slot(&self, slot: u64) -> u64 {
         // Any block past the next boundary is judged against the FIRST
         // boundary's forecast (the only one ledger state can give).
@@ -2833,9 +2835,46 @@ impl LedgerState {
     /// ([`FuturePParams`], which covers governance-enacted parameter changes);
     /// earlier eras read the PPUP quorum fold.
     pub fn block_capacity_after_tick(&self, slot: u64) -> (u64, u64, u64) {
+        let (body, _header, mem, steps) = self.ticked_block_limits(slot);
+        (body, mem, steps)
+    }
+
+    /// The maximum block HEADER size (`ppMaxBHSizeL`) of the ledger ticked to
+    /// `slot`: `ccMaxBHSize = plvMaxHeaderSize lv`, from the same ledger view
+    /// and the same forecast as the body size (see
+    /// [`Self::block_capacity_after_tick`], including its note on a gap of two
+    /// or more epochs).
+    pub fn max_block_header_size_after_tick(&self, slot: u64) -> u64 {
+        self.ticked_block_limits(slot).1
+    }
+
+    /// The protocol-version major the envelope's `ObsoleteNode` check compares
+    /// with the node's maximum, for `header`.
+    ///
+    /// Haskell's `envelopeCheck` takes `ehvProtVer` from different places in
+    /// the two protocols (`Shelley/Protocol/EnvelopeChecks.hs:74-76`):
+    /// * TPraos (Shelley to Alonzo): the header's own declared `bprotver`;
+    /// * Praos (Babbage on): the LEDGER VIEW's protocol version, the major of
+    ///   the ledger ticked to the header's slot (`plvProtocolVersion lv`). The
+    ///   header's declared version is NOT compared there: honest nodes run
+    ///   ahead of the enacted version while a fork is announced.
+    ///
+    /// The maximum itself is a node-configuration constant (the major of the
+    /// node's `cardanoProtocolVersion`), not a ledger value.
+    pub fn envelope_protocol_major(&self, header: &dugite_primitives::block::BlockHeader) -> u64 {
+        match header.header_protocol {
+            dugite_primitives::block::HeaderProtocol::TPraos => header.protocol_version.major,
+            _ => self.protocol_major_for_slot(header.slot.0),
+        }
+    }
+
+    /// `(maxBlockBodySize, maxBlockHeaderSize, maxBlockExUnits.mem,
+    /// maxBlockExUnits.steps)` of the ledger ticked to `slot`.
+    fn ticked_block_limits(&self, slot: u64) -> (u64, u64, u64, u64) {
         let current = &self.epochs.protocol_params;
         let cur = (
             current.max_block_body_size,
+            current.max_block_header_size,
             current.max_block_ex_units.mem,
             current.max_block_ex_units.steps,
         );
@@ -2851,6 +2890,7 @@ impl LedgerState {
                 .next_epoch_pparams(current);
             return (
                 next.max_block_body_size,
+                next.max_block_header_size,
                 next.max_block_ex_units.mem,
                 next.max_block_ex_units.steps,
             );
@@ -2868,8 +2908,9 @@ impl LedgerState {
         };
         (
             winner.max_block_body_size.unwrap_or(cur.0),
-            winner.max_block_ex_units.map_or(cur.1, |u| u.mem),
-            winner.max_block_ex_units.map_or(cur.2, |u| u.steps),
+            winner.max_block_header_size.unwrap_or(cur.1),
+            winner.max_block_ex_units.map_or(cur.2, |u| u.mem),
+            winner.max_block_ex_units.map_or(cur.3, |u| u.steps),
         )
     }
 

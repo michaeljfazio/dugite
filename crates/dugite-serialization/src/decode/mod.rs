@@ -617,6 +617,38 @@ mod tests {
         assert_eq!(header.header_hash, block.header.header_hash);
     }
 
+    /// The header size the envelope check counts (the original header bytes) for
+    /// real chain blocks of four eras, against the `maxBlockHeaderSize` of 1100 that
+    /// mainnet, preprod and preview all carry. Evidence that an honest header is
+    /// well inside the limit the envelope now enforces.
+    #[test]
+    fn real_block_headers_are_inside_the_protocol_header_limit() {
+        let mut sizes = Vec::new();
+        for name in ["shelley", "mary", "babbage", "conway"] {
+            let hex_str = std::fs::read_to_string(format!(
+                "{}/tests/test_vectors/{name}.hex",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap();
+            let block = hex::decode(hex_str.trim()).unwrap();
+            let (start, end) = super::cbor_helpers::block_header_span(&block)
+                .expect("a Shelley+ block has a header span");
+            assert_eq!(
+                end - start,
+                extract_inner_header_bytes_from_block_vector(&block).len(),
+                "{name}: the span is the header the hash is taken over"
+            );
+            sizes.push((name, end - start));
+        }
+        eprintln!("real header sizes: {sizes:?}");
+        for (name, size) in &sizes {
+            assert!(
+                *size <= 1100,
+                "{name} header is {size} bytes, over maxBlockHeaderSize 1100 ({sizes:?})"
+            );
+        }
+    }
+
     /// Byron era_tags (0, 1) are rejected so the caller can route them to a
     /// PBFT-aware path instead of attempting Praos validation.
     #[test]
