@@ -1782,6 +1782,54 @@ mod tests {
         assert!(read_byron_tx_output(&mut r).is_err());
     }
 
+    /// `[address, coin]` with the address given as its raw CBOR.
+    fn byron_tx_out_with_address(address_cbor: &[u8]) -> Vec<u8> {
+        let mut data = vec![0x82];
+        data.extend_from_slice(address_cbor);
+        data.extend(cbor_uint(1_000_000));
+        data
+    }
+
+    /// Real mainnet address `Ae2tdPwUPEZFRbyhz3cpfC2CumGzNkFBN2L42rcUc2yjQpEkxDbkPodpMAi`.
+    const REAL_ADDR_HEX: &str =
+        "82d818582183581cba970ad36654d8dd8f74274b733452ddeab9a62a397746be3c42ccdda0001a9026da5b";
+
+    #[test]
+    fn read_byron_tx_output_accepts_a_real_address() {
+        let data = byron_tx_out_with_address(&hex::decode(REAL_ADDR_HEX).unwrap());
+        let mut r = Reader::new(&data);
+        let out = read_byron_tx_output(&mut r).expect("a real Byron output must decode");
+        assert_eq!(out.value.coin.0, 1_000_000);
+    }
+
+    /// The Byron era's own output decoder goes through `Address::from_bytes`,
+    /// the same strict decode as every later era: a bad CRC, a wrong envelope
+    /// and an unstructured address are all refused. It is not identical to
+    /// Haskell inside a Byron block: Haskell's `enforceSize 2` accepts a
+    /// non-minimal outer array head (`98 02 ..`) there, while `from_bytes`
+    /// requires header `0x82`. That older gap is tracked in #1378.
+    #[test]
+    fn read_byron_tx_output_rejects_a_malformed_address() {
+        let good = hex::decode(REAL_ADDR_HEX).unwrap();
+
+        let mut flipped = good.clone();
+        *flipped.last_mut().unwrap() ^= 0x01;
+        let data = byron_tx_out_with_address(&flipped);
+        let mut r = Reader::new(&data);
+        assert!(read_byron_tx_output(&mut r).is_err(), "flipped CRC");
+
+        // `[tag24(bytes), crc]` where the bytes are not a Byron address body.
+        let envelope_only = [0x82, 0xd8, 0x18, 0x43, 0x82, 0x00, 0x01, 0x1a, 0, 0, 0, 0];
+        let data = byron_tx_out_with_address(&envelope_only);
+        let mut r = Reader::new(&data);
+        assert!(read_byron_tx_output(&mut r).is_err(), "unstructured body");
+
+        // A three-byte address `82 00 01` (the issue's reproduction).
+        let data = byron_tx_out_with_address(&[0x82, 0x00, 0x01]);
+        let mut r = Reader::new(&data);
+        assert!(read_byron_tx_output(&mut r).is_err(), "82 00 01");
+    }
+
     // ── decode_byron_tx_standalone ────────────────────────────────────────
 
     #[test]

@@ -38,9 +38,7 @@ mod tests {
             index: 0,
         };
         let output = TransactionOutput {
-            address: Address::Byron(ByronAddress {
-                payload: vec![0u8; 32],
-            }),
+            address: crate::byron_fixture::address(),
             value: Value::lovelace(10_000_000),
             datum: OutputDatum::None,
             script_ref: None,
@@ -58,9 +56,7 @@ mod tests {
             body: TransactionBody {
                 inputs: vec![input],
                 outputs: vec![TransactionOutput {
-                    address: Address::Byron(ByronAddress {
-                        payload: vec![0u8; 32],
-                    }),
+                    address: crate::byron_fixture::address(),
                     value: Value::lovelace(output_value),
                     datum: OutputDatum::None,
                     script_ref: None,
@@ -92,7 +88,7 @@ mod tests {
                 guards: Vec::new(),
             },
             witness_set: TransactionWitnessSet {
-                vkey_witnesses: vec![],
+                vkey_witnesses: vec![crate::byron_fixture::witness(&Hash32::ZERO)],
                 native_scripts: vec![],
                 bootstrap_witnesses: vec![],
                 plutus_v1_scripts: vec![],
@@ -506,9 +502,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: input_value,
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -529,9 +523,7 @@ mod tests {
             body: TransactionBody {
                 inputs: vec![input],
                 outputs: vec![TransactionOutput {
-                    address: Address::Byron(ByronAddress {
-                        payload: vec![0u8; 32],
-                    }),
+                    address: crate::byron_fixture::address(),
                     value: output_value,
                     datum: OutputDatum::None,
                     script_ref: None,
@@ -563,7 +555,7 @@ mod tests {
                 guards: Vec::new(),
             },
             witness_set: TransactionWitnessSet {
-                vkey_witnesses: vec![],
+                vkey_witnesses: vec![crate::byron_fixture::witness(&Hash32::ZERO)],
                 native_scripts: vec![],
                 bootstrap_witnesses: vec![],
                 plutus_v1_scripts: vec![],
@@ -603,9 +595,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: input_value,
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -626,9 +616,7 @@ mod tests {
             body: TransactionBody {
                 inputs: vec![input],
                 outputs: vec![TransactionOutput {
-                    address: Address::Byron(ByronAddress {
-                        payload: vec![0u8; 32],
-                    }),
+                    address: crate::byron_fixture::address(),
                     value: output_value,
                     datum: OutputDatum::None,
                     script_ref: None,
@@ -735,9 +723,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: input_value,
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -837,9 +823,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -854,9 +838,7 @@ mod tests {
         utxo_set.insert(
             col_input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(5_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -911,9 +893,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -934,9 +914,7 @@ mod tests {
         utxo_set.insert(
             col_input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: col_value,
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -964,9 +942,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -983,9 +959,7 @@ mod tests {
             utxo_set.insert(
                 col.clone(),
                 TransactionOutput {
-                    address: Address::Byron(ByronAddress {
-                        payload: vec![0u8; 32],
-                    }),
+                    address: crate::byron_fixture::address(),
                     value: Value::lovelace(1_000_000),
                     datum: OutputDatum::None,
                     script_ref: None,
@@ -1015,9 +989,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -1032,9 +1004,7 @@ mod tests {
         utxo_set.insert(
             col_input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(5_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -1070,9 +1040,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -1087,9 +1055,7 @@ mod tests {
         utxo_set.insert(
             ref_input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(5_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -1316,9 +1282,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -1333,9 +1297,7 @@ mod tests {
         utxo_set.insert(
             col_input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(5_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -1346,9 +1308,7 @@ mod tests {
         let params = ProtocolParameters::mainnet_defaults();
         let mut tx = make_plutus_tx_with_collateral(input, 9_800_000, 200_000, vec![col_input]);
         tx.body.collateral_return = Some(TransactionOutput {
-            address: Address::Byron(ByronAddress {
-                payload: vec![0u8; 32],
-            }),
+            address: crate::byron_fixture::address(),
             value: Value::lovelace(4_700_000),
             datum: OutputDatum::None,
             script_ref: None,
@@ -1382,9 +1342,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -1399,9 +1357,7 @@ mod tests {
         utxo_set.insert(
             col_input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(5_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -1412,9 +1368,7 @@ mod tests {
         let params = ProtocolParameters::mainnet_defaults();
         let mut tx = make_plutus_tx_with_collateral(input, 9_800_000, 200_000, vec![col_input]);
         tx.body.collateral_return = Some(TransactionOutput {
-            address: Address::Byron(ByronAddress {
-                payload: vec![0u8; 32],
-            }),
+            address: crate::byron_fixture::address(),
             value: Value::lovelace(4_700_000),
             datum: OutputDatum::None,
             script_ref: None,
@@ -1440,9 +1394,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -1460,9 +1412,7 @@ mod tests {
         utxo_set.insert(
             ref_input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(2_000_000),
                 datum: OutputDatum::None,
                 script_ref: Some(ScriptRef::native(native_script)),
@@ -1524,9 +1474,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
                 // script_ref on the spending input — the fix makes this count
@@ -1578,9 +1526,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
                 script_ref: Some(ScriptRef::native(native_script)),
@@ -1638,9 +1584,7 @@ mod tests {
         utxo_set.insert(
             provider_input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(1_000_000),
                 datum: OutputDatum::None,
                 script_ref: Some(ScriptRef::native(native_script)),
@@ -1831,9 +1775,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(100_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -1858,9 +1800,7 @@ mod tests {
             body: TransactionBody {
                 inputs: vec![input],
                 outputs: vec![TransactionOutput {
-                    address: Address::Byron(ByronAddress {
-                        payload: vec![0u8; 32],
-                    }),
+                    address: crate::byron_fixture::address(),
                     value: output_value,
                     datum: OutputDatum::None,
                     script_ref: None,
@@ -1951,9 +1891,7 @@ mod tests {
         utxo.insert(
             col_input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(5_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -2007,9 +1945,7 @@ mod tests {
         utxo_set.insert(
             col_input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(5_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -2024,9 +1960,7 @@ mod tests {
             body: TransactionBody {
                 inputs: vec![input],
                 outputs: vec![TransactionOutput {
-                    address: Address::Byron(ByronAddress {
-                        payload: vec![0u8; 32],
-                    }),
+                    address: crate::byron_fixture::address(),
                     value: Value::lovelace(9_000_000),
                     datum: OutputDatum::None,
                     script_ref: None,
@@ -2116,9 +2050,7 @@ mod tests {
         utxo_set.insert(
             col_input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(5_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -2133,9 +2065,7 @@ mod tests {
             body: TransactionBody {
                 inputs: vec![input],
                 outputs: vec![TransactionOutput {
-                    address: Address::Byron(ByronAddress {
-                        payload: vec![0u8; 32],
-                    }),
+                    address: crate::byron_fixture::address(),
                     value: Value::lovelace(9_000_000),
                     datum: OutputDatum::None,
                     script_ref: None,
@@ -2242,9 +2172,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -2259,9 +2187,7 @@ mod tests {
         utxo_set.insert(
             col_input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(5_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -2304,9 +2230,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(100_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -2321,9 +2245,7 @@ mod tests {
         utxo_set.insert(
             col_input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(50_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -2456,9 +2378,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -2515,9 +2435,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(1_000_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -2576,9 +2494,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -2689,9 +2605,7 @@ mod tests {
         utxo_set.insert(
             col_input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -2727,9 +2641,7 @@ mod tests {
             body: TransactionBody {
                 inputs: vec![input],
                 outputs: vec![TransactionOutput {
-                    address: Address::Byron(ByronAddress {
-                        payload: vec![0u8; 32],
-                    }),
+                    address: crate::byron_fixture::address(),
                     value: Value::lovelace(9_800_000),
                     datum: OutputDatum::None,
                     script_ref: None,
@@ -2761,7 +2673,7 @@ mod tests {
                 guards: Vec::new(),
             },
             witness_set: TransactionWitnessSet {
-                vkey_witnesses: vec![],
+                vkey_witnesses: vec![crate::byron_fixture::witness(&Hash32::ZERO)],
                 native_scripts: vec![],
                 bootstrap_witnesses: vec![],
                 plutus_v1_scripts,
@@ -3394,9 +3306,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -3411,9 +3321,7 @@ mod tests {
         utxo_set.insert(
             ref_input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(2_000_000),
                 datum: OutputDatum::None,
                 script_ref: Some(ScriptRef::PlutusV2(vec![0x01, 0x02, 0x03])),
@@ -3856,9 +3764,7 @@ mod tests {
         utxo_set.insert(
             spending_input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(5_000_000),
                 datum: OutputDatum::None,
                 script_ref: Some(ScriptRef::PlutusV2(script_bytes.clone())),
@@ -3885,9 +3791,7 @@ mod tests {
         utxo_set.insert(
             ref_input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(2_000_000),
                 datum: OutputDatum::None,
                 script_ref: Some(ScriptRef::PlutusV1(ref_script_bytes.clone())),
@@ -3933,9 +3837,7 @@ mod tests {
         utxo_set.insert(
             spending_input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
                 script_ref: Some(ScriptRef::PlutusV2(script_bytes)),
@@ -3961,9 +3863,7 @@ mod tests {
         utxo_set_no_script.insert(
             plain_input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -4013,9 +3913,7 @@ mod tests {
         utxo_set.insert(
             spending_input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -4033,9 +3931,7 @@ mod tests {
         utxo_set.insert(
             script_utxo_input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(2_000_000),
                 datum: OutputDatum::None,
                 script_ref: Some(ScriptRef::native(native_script.clone())),
@@ -4104,9 +4000,7 @@ mod tests {
         utxo_set.insert(
             spending_input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -4178,9 +4072,7 @@ mod tests {
             utxo_set.insert(
                 inp,
                 TransactionOutput {
-                    address: Address::Byron(ByronAddress {
-                        payload: vec![0u8; 32],
-                    }),
+                    address: crate::byron_fixture::address(),
                     value: Value::lovelace(1_000_000),
                     datum: OutputDatum::None,
                     script_ref: Some(ScriptRef::PlutusV2(script_bytes.clone())),
@@ -4222,9 +4114,7 @@ mod tests {
         utxo_set.insert(
             col_input_low.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 // Exactly 151 — truncating division would (wrongly) accept this.
                 value: Value::lovelace(151),
                 datum: OutputDatum::None,
@@ -4242,9 +4132,7 @@ mod tests {
         utxo_set.insert(
             col_input_ok.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(152),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -4312,9 +4200,7 @@ mod tests {
         utxo_set.insert(
             col_input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(150),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -4363,9 +4249,7 @@ mod tests {
         utxo_set.insert(
             col_input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(300),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -4386,9 +4270,7 @@ mod tests {
         let mut tx_pass = make_simple_tx(spend_input.clone(), 0, 101);
         tx_pass.body.collateral = vec![col_input.clone()];
         tx_pass.body.collateral_return = Some(TransactionOutput {
-            address: Address::Byron(ByronAddress {
-                payload: vec![0u8; 32],
-            }),
+            address: crate::byron_fixture::address(),
             value: Value::lovelace(148),
             datum: OutputDatum::None,
             script_ref: None,
@@ -4408,9 +4290,7 @@ mod tests {
         let mut tx_fail = make_simple_tx(spend_input, 0, 101);
         tx_fail.body.collateral = vec![col_input];
         tx_fail.body.collateral_return = Some(TransactionOutput {
-            address: Address::Byron(ByronAddress {
-                payload: vec![0u8; 32],
-            }),
+            address: crate::byron_fixture::address(),
             value: Value::lovelace(149),
             datum: OutputDatum::None,
             script_ref: None,
@@ -4461,9 +4341,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -4482,9 +4360,7 @@ mod tests {
             body: TransactionBody {
                 inputs: vec![input],
                 outputs: vec![TransactionOutput {
-                    address: Address::Byron(ByronAddress {
-                        payload: vec![0u8; 32],
-                    }),
+                    address: crate::byron_fixture::address(),
                     value: Value::lovelace(9_000_000),
                     datum: OutputDatum::None,
                     script_ref: None,
@@ -4571,9 +4447,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -4591,9 +4465,7 @@ mod tests {
             body: TransactionBody {
                 inputs: vec![input],
                 outputs: vec![TransactionOutput {
-                    address: Address::Byron(ByronAddress {
-                        payload: vec![0u8; 32],
-                    }),
+                    address: crate::byron_fixture::address(),
                     value: Value::lovelace(9_000_000),
                     datum: OutputDatum::None,
                     script_ref: None,
@@ -4692,9 +4564,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -4714,9 +4584,7 @@ mod tests {
             body: TransactionBody {
                 inputs: vec![input],
                 outputs: vec![TransactionOutput {
-                    address: Address::Byron(ByronAddress {
-                        payload: vec![0u8; 32],
-                    }),
+                    address: crate::byron_fixture::address(),
                     value: Value::lovelace(9_800_000),
                     datum: OutputDatum::None,
                     script_ref: None,
@@ -4803,9 +4671,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -4825,9 +4691,7 @@ mod tests {
             body: TransactionBody {
                 inputs: vec![input],
                 outputs: vec![TransactionOutput {
-                    address: Address::Byron(ByronAddress {
-                        payload: vec![0u8; 32],
-                    }),
+                    address: crate::byron_fixture::address(),
                     value: Value::lovelace(9_800_000),
                     datum: OutputDatum::None,
                     script_ref: None,
@@ -4933,9 +4797,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -4959,9 +4821,7 @@ mod tests {
             body: TransactionBody {
                 inputs: vec![input],
                 outputs: vec![TransactionOutput {
-                    address: Address::Byron(ByronAddress {
-                        payload: vec![0u8; 32],
-                    }),
+                    address: crate::byron_fixture::address(),
                     value: Value::lovelace(9_800_000),
                     datum: OutputDatum::None,
                     script_ref: None,
@@ -5113,9 +4973,7 @@ mod tests {
             body: TransactionBody {
                 inputs: vec![input_a, input_b],
                 outputs: vec![TransactionOutput {
-                    address: Address::Byron(ByronAddress {
-                        payload: vec![0u8; 32],
-                    }),
+                    address: crate::byron_fixture::address(),
                     value: Value::lovelace(9_800_000),
                     datum: OutputDatum::None,
                     script_ref: None,
@@ -5247,9 +5105,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(5_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -5359,9 +5215,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(5_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -5487,9 +5341,7 @@ mod tests {
         utxo_set.insert(
             ref_input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(2_000_000),
                 datum: OutputDatum::None,
                 // The Plutus script body lives here — not in the witness set.
@@ -5507,9 +5359,7 @@ mod tests {
             body: TransactionBody {
                 inputs: vec![spend_input],
                 outputs: vec![TransactionOutput {
-                    address: Address::Byron(ByronAddress {
-                        payload: vec![0u8; 32],
-                    }),
+                    address: crate::byron_fixture::address(),
                     value: Value::lovelace(4_800_000),
                     datum: OutputDatum::None,
                     script_ref: None,
@@ -5627,9 +5477,7 @@ mod tests {
         utxo_set.insert(
             ref_input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(2_000_000),
                 datum: OutputDatum::None,
                 script_ref: Some(ScriptRef::PlutusV2(plutus_script_bytes)),
@@ -5644,9 +5492,7 @@ mod tests {
             body: TransactionBody {
                 inputs: vec![spend_input],
                 outputs: vec![TransactionOutput {
-                    address: Address::Byron(ByronAddress {
-                        payload: vec![0u8; 32],
-                    }),
+                    address: crate::byron_fixture::address(),
                     value: Value::lovelace(4_800_000),
                     datum: OutputDatum::None,
                     script_ref: None,
@@ -5761,9 +5607,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(5_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -5778,9 +5622,7 @@ mod tests {
             body: TransactionBody {
                 inputs: vec![input],
                 outputs: vec![TransactionOutput {
-                    address: Address::Byron(ByronAddress {
-                        payload: vec![0u8; 32],
-                    }),
+                    address: crate::byron_fixture::address(),
                     value: Value::lovelace(4_800_000),
                     datum: OutputDatum::None,
                     script_ref: None,
@@ -5872,9 +5714,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(5_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -5889,9 +5729,7 @@ mod tests {
             body: TransactionBody {
                 inputs: vec![input],
                 outputs: vec![TransactionOutput {
-                    address: Address::Byron(ByronAddress {
-                        payload: vec![0u8; 32],
-                    }),
+                    address: crate::byron_fixture::address(),
                     value: Value::lovelace(4_800_000),
                     datum: OutputDatum::None,
                     script_ref: None,
@@ -5992,9 +5830,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(5_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -6009,9 +5845,7 @@ mod tests {
             body: TransactionBody {
                 inputs: vec![input],
                 outputs: vec![TransactionOutput {
-                    address: Address::Byron(ByronAddress {
-                        payload: vec![0u8; 32],
-                    }),
+                    address: crate::byron_fixture::address(),
                     value: Value::lovelace(4_800_000),
                     datum: OutputDatum::None,
                     script_ref: None,
@@ -6099,9 +5933,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(5_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -6116,9 +5948,7 @@ mod tests {
             body: TransactionBody {
                 inputs: vec![input],
                 outputs: vec![TransactionOutput {
-                    address: Address::Byron(ByronAddress {
-                        payload: vec![0u8; 32],
-                    }),
+                    address: crate::byron_fixture::address(),
                     value: Value::lovelace(4_800_000),
                     datum: OutputDatum::None,
                     script_ref: None,
@@ -6224,9 +6054,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(5_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -6241,9 +6069,7 @@ mod tests {
             body: TransactionBody {
                 inputs: vec![input.clone()],
                 outputs: vec![TransactionOutput {
-                    address: Address::Byron(ByronAddress {
-                        payload: vec![0u8; 32],
-                    }),
+                    address: crate::byron_fixture::address(),
                     value: Value::lovelace(4_800_000),
                     datum: OutputDatum::None,
                     script_ref: None,
@@ -6362,9 +6188,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(5_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -6379,9 +6203,7 @@ mod tests {
             body: TransactionBody {
                 inputs: vec![input],
                 outputs: vec![TransactionOutput {
-                    address: Address::Byron(ByronAddress {
-                        payload: vec![0u8; 32],
-                    }),
+                    address: crate::byron_fixture::address(),
                     value: Value::lovelace(4_800_000),
                     datum: OutputDatum::None,
                     script_ref: None,
@@ -6482,9 +6304,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -6499,9 +6319,7 @@ mod tests {
             body: TransactionBody {
                 inputs: vec![input],
                 outputs: vec![TransactionOutput {
-                    address: Address::Byron(ByronAddress {
-                        payload: vec![0u8; 32],
-                    }),
+                    address: crate::byron_fixture::address(),
                     value: Value::lovelace(9_800_000),
                     datum: OutputDatum::None,
                     script_ref: None,
@@ -6634,9 +6452,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(5_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -6653,9 +6469,7 @@ mod tests {
             body: TransactionBody {
                 inputs: vec![input.clone()],
                 outputs: vec![TransactionOutput {
-                    address: Address::Byron(ByronAddress {
-                        payload: vec![0u8; 32],
-                    }),
+                    address: crate::byron_fixture::address(),
                     value: Value::lovelace(4_800_000),
                     datum: OutputDatum::None,
                     script_ref: None,
@@ -6735,9 +6549,7 @@ mod tests {
             body: TransactionBody {
                 inputs: vec![input],
                 outputs: vec![TransactionOutput {
-                    address: Address::Byron(ByronAddress {
-                        payload: vec![0u8; 32],
-                    }),
+                    address: crate::byron_fixture::address(),
                     value: Value::lovelace(4_800_000),
                     datum: OutputDatum::None,
                     script_ref: None,
@@ -6830,9 +6642,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(5_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -6847,9 +6657,7 @@ mod tests {
             body: TransactionBody {
                 inputs: vec![input],
                 outputs: vec![TransactionOutput {
-                    address: Address::Byron(ByronAddress {
-                        payload: vec![0u8; 32],
-                    }),
+                    address: crate::byron_fixture::address(),
                     value: Value::lovelace(4_800_000),
                     datum: OutputDatum::None,
                     script_ref: None,
@@ -6945,9 +6753,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(5_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -6979,9 +6785,7 @@ mod tests {
             body: TransactionBody {
                 inputs: vec![input],
                 outputs: vec![TransactionOutput {
-                    address: Address::Byron(ByronAddress {
-                        payload: vec![0u8; 32],
-                    }),
+                    address: crate::byron_fixture::address(),
                     value: Value::lovelace(4_800_000),
                     datum: OutputDatum::None,
                     script_ref: None,
@@ -7069,9 +6873,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(5_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -7102,9 +6904,7 @@ mod tests {
             body: TransactionBody {
                 inputs: vec![input],
                 outputs: vec![TransactionOutput {
-                    address: Address::Byron(ByronAddress {
-                        payload: vec![0u8; 32],
-                    }),
+                    address: crate::byron_fixture::address(),
                     value: Value::lovelace(4_800_000),
                     datum: OutputDatum::None,
                     script_ref: None,
@@ -7201,9 +7001,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(5_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -7235,9 +7033,7 @@ mod tests {
             body: TransactionBody {
                 inputs: vec![input],
                 outputs: vec![TransactionOutput {
-                    address: Address::Byron(ByronAddress {
-                        payload: vec![0u8; 32],
-                    }),
+                    address: crate::byron_fixture::address(),
                     value: Value::lovelace(4_800_000),
                     datum: OutputDatum::None,
                     script_ref: None,
@@ -7334,9 +7130,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(5_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -7371,9 +7165,7 @@ mod tests {
             body: TransactionBody {
                 inputs: vec![input],
                 outputs: vec![TransactionOutput {
-                    address: Address::Byron(ByronAddress {
-                        payload: vec![0u8; 32],
-                    }),
+                    address: crate::byron_fixture::address(),
                     value: Value::lovelace(4_800_000),
                     datum: OutputDatum::None,
                     script_ref: None,
@@ -7459,9 +7251,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(5_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -7492,9 +7282,7 @@ mod tests {
             body: TransactionBody {
                 inputs: vec![input],
                 outputs: vec![TransactionOutput {
-                    address: Address::Byron(ByronAddress {
-                        payload: vec![0u8; 32],
-                    }),
+                    address: crate::byron_fixture::address(),
                     value: Value::lovelace(4_800_000),
                     datum: OutputDatum::None,
                     script_ref: None,
@@ -7588,9 +7376,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -7605,9 +7391,7 @@ mod tests {
             body: TransactionBody {
                 inputs: vec![input],
                 outputs: vec![TransactionOutput {
-                    address: Address::Byron(ByronAddress {
-                        payload: vec![0u8; 32],
-                    }),
+                    address: crate::byron_fixture::address(),
                     value: Value::lovelace(9_800_000),
                     datum: OutputDatum::None,
                     script_ref: None,
@@ -7712,9 +7496,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -7733,9 +7515,7 @@ mod tests {
             body: TransactionBody {
                 inputs: vec![input],
                 outputs: vec![TransactionOutput {
-                    address: Address::Byron(ByronAddress {
-                        payload: vec![0u8; 32],
-                    }),
+                    address: crate::byron_fixture::address(),
                     value: Value::lovelace(9_800_000),
                     datum: OutputDatum::None,
                     script_ref: None,
@@ -7829,9 +7609,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -7846,9 +7624,7 @@ mod tests {
             body: TransactionBody {
                 inputs: vec![input],
                 outputs: vec![TransactionOutput {
-                    address: Address::Byron(ByronAddress {
-                        payload: vec![0u8; 32],
-                    }),
+                    address: crate::byron_fixture::address(),
                     value: Value::lovelace(9_800_000),
                     datum: OutputDatum::None,
                     script_ref: None,
@@ -7945,9 +7721,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -7962,9 +7736,7 @@ mod tests {
             body: TransactionBody {
                 inputs: vec![input],
                 outputs: vec![TransactionOutput {
-                    address: Address::Byron(ByronAddress {
-                        payload: vec![0u8; 32],
-                    }),
+                    address: crate::byron_fixture::address(),
                     value: Value::lovelace(9_800_000),
                     datum: OutputDatum::None,
                     script_ref: None,
@@ -8062,9 +7834,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -8079,9 +7849,7 @@ mod tests {
             body: TransactionBody {
                 inputs: vec![input],
                 outputs: vec![TransactionOutput {
-                    address: Address::Byron(ByronAddress {
-                        payload: vec![0u8; 32],
-                    }),
+                    address: crate::byron_fixture::address(),
                     value: Value::lovelace(9_800_000),
                     datum: OutputDatum::None,
                     script_ref: None,
@@ -8540,9 +8308,7 @@ mod tests {
         utxo_set.insert(
             vkey_input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(15_618_531),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -9487,9 +9253,7 @@ mod tests {
         utxo_set.insert(
             spending_input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
                 script_ref: Some(ScriptRef::PlutusV2(script_bytes)),
@@ -9547,9 +9311,7 @@ mod tests {
         utxo_set.insert(
             spending_input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
                 script_ref: None, // no script ref — must still be rejected
@@ -9626,9 +9388,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -9689,9 +9449,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -9758,9 +9516,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -9819,9 +9575,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -9910,9 +9664,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -10478,9 +10230,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -10717,9 +10467,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -10900,9 +10648,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -11196,9 +10942,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(1_000_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -11473,9 +11217,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -11586,9 +11328,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(utxo_value),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -11763,9 +11503,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -11863,9 +11601,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(1_000_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -11949,9 +11685,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -12030,9 +11764,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(1_000_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -12115,9 +11847,7 @@ mod tests {
             utxo_set.insert(
                 input.clone(),
                 TransactionOutput {
-                    address: Address::Byron(ByronAddress {
-                        payload: vec![0u8; 32],
-                    }),
+                    address: crate::byron_fixture::address(),
                     value: Value::lovelace(1_000_000_000),
                     datum: OutputDatum::None,
                     script_ref: None,
@@ -12194,9 +11924,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(1_000_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -12269,9 +11997,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(1_000_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -12345,9 +12071,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(1_000_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -12420,9 +12144,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(1_000_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -12497,9 +12219,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(1_000_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -12572,9 +12292,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(1_000_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -12650,9 +12368,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -13204,9 +12920,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(dugite_primitives::address::ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -13547,9 +13261,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(utxo_value),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -13719,9 +13431,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(input_value),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -13831,6 +13541,10 @@ mod tests {
                 }
             })
             .collect();
+        // The spent input is a Byron address: its witness is also required.
+        tx.witness_set
+            .vkey_witnesses
+            .push(crate::byron_fixture::witness(&tx.hash));
         let mut ctx = ValidationContext::new();
         if already_registered {
             ctx = ctx.with_pools(HashSet::from([operator]));
@@ -14353,9 +14067,7 @@ mod tests {
             body: TransactionBody {
                 inputs: vec![input.clone()],
                 outputs: vec![TransactionOutput {
-                    address: Address::Byron(ByronAddress {
-                        payload: vec![0u8; 32],
-                    }),
+                    address: crate::byron_fixture::address(),
                     value: Value::lovelace(8_800_000),
                     datum: OutputDatum::None,
                     script_ref: None,
@@ -14844,9 +14556,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(100_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -14868,9 +14578,7 @@ mod tests {
             body: TransactionBody {
                 inputs: vec![input],
                 outputs: vec![TransactionOutput {
-                    address: Address::Byron(ByronAddress {
-                        payload: vec![0u8; 32],
-                    }),
+                    address: crate::byron_fixture::address(),
                     value: Value::lovelace(98_800_000),
                     datum: OutputDatum::None,
                     script_ref: None,
@@ -17080,9 +16788,7 @@ mod tests {
         utxo_set.insert(
             collateral.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(5_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -17276,9 +16982,7 @@ mod tests {
         utxo_set.insert(
             collateral.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(5_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -17852,9 +17556,7 @@ mod tests {
         utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(10_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -18940,9 +18642,7 @@ mod tests {
         state.utxo.utxo_set.insert(
             input.clone(),
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(5_000_000),
                 datum: OutputDatum::None,
                 script_ref: None,
@@ -19078,9 +18778,7 @@ mod tests {
 
         fn byron_out(lovelace: u64, script_ref: Option<ScriptRef>) -> TransactionOutput {
             TransactionOutput {
-                address: Address::Byron(ByronAddress {
-                    payload: vec![0u8; 32],
-                }),
+                address: crate::byron_fixture::address(),
                 value: Value::lovelace(lovelace),
                 datum: OutputDatum::None,
                 script_ref,

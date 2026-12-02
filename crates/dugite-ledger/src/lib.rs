@@ -1,5 +1,8 @@
 //! Cardano ledger: UTxO management, transaction validation, rewards, governance.
 
+#[cfg(any(test, feature = "test-fixtures"))]
+#[doc(hidden)]
+pub mod byron_fixture;
 pub mod eras;
 pub mod ledger_seq;
 pub mod plutus;

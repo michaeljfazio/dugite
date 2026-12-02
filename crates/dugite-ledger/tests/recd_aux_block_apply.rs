@@ -19,7 +19,6 @@ use dugite_ledger::plutus::SlotConfig;
 use dugite_ledger::state::{BlockValidationMode, LedgerState};
 use dugite_ledger::utxo::UtxoSet;
 use dugite_ledger::validation::validate_transaction_with_context;
-use dugite_primitives::address::{Address, ByronAddress};
 use dugite_primitives::block::{Block, BlockHeader, OperationalCert, ProtocolVersion, VrfOutput};
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::{blake2b_256, Hash32};
@@ -136,9 +135,7 @@ fn block_bytes(aux_hash: &[u8; 32]) -> Vec<u8> {
 fn byron_out(lovelace: u64) -> TransactionOutput {
     TransactionOutput {
         // Payload with no extractable root: no bootstrap witness is required.
-        address: Address::Byron(ByronAddress {
-            payload: vec![0x82, 0x00, 0x01],
-        }),
+        address: dugite_ledger::byron_fixture::address(),
         value: Value::lovelace(lovelace),
         datum: OutputDatum::None,
         script_ref: None,
@@ -244,7 +241,11 @@ fn block_with_break_first_aux_data_decodes_and_applies_with_the_hash_matching() 
             1,
             "{mode}: the block was truncated"
         );
-        let tx = block.transactions[0].clone();
+        let mut tx = block.transactions[0].clone();
+        // The spent input is at the fixture Byron address: it needs its witness.
+        tx.witness_set
+            .vkey_witnesses
+            .push(dugite_ledger::byron_fixture::witness(&tx.hash));
         let aux = tx.auxiliary_data.as_ref().expect("aux data");
         assert_eq!(aux.raw_cbor.as_deref(), Some(&AUX[..]), "{mode}: preimage");
         assert_eq!(

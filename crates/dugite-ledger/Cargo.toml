@@ -41,8 +41,14 @@ reward-debug-dump = []
 # against `cardano-cli debug log-epoch-state` (tasks #21/#22/#23).
 # Off by default — production builds incur zero overhead.
 epoch-state-debug = []
+# A valid Byron address and the witness that spends it, built from a FIXED
+# signing seed (`byron_fixture`). For tests only: it is never part of a
+# production build. The crate enables it for its own tests through the
+# self dev-dependency below; other crates' tests enable it as a dev-dependency.
+test-fixtures = []
 
 [dev-dependencies]
+dugite-ledger = { path = ".", features = ["test-fixtures"] }
 serde_json = { workspace = true }
 hex = { workspace = true }
 proptest = { workspace = true }

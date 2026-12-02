@@ -169,20 +169,9 @@ impl Signer {
     }
 }
 
+/// The wire bytes of a valid Byron address (correct CRC) with this root.
 fn byron_payload(root: &[u8; 28]) -> Vec<u8> {
-    let mut inner = Vec::new();
-    let mut e = Encoder::new(&mut inner);
-    e.array(3).unwrap();
-    e.bytes(root).unwrap();
-    e.map(0).unwrap();
-    e.u8(0).unwrap();
-    let mut outer = Vec::new();
-    let mut e = Encoder::new(&mut outer);
-    e.array(2).unwrap();
-    e.tag(minicbor::data::Tag::new(24)).unwrap();
-    e.bytes(&inner).unwrap();
-    e.u32(0).unwrap(); // CRC is not checked
-    outer
+    dugite_ledger::byron_fixture::address_with_root(*root).payload
 }
 
 fn native_script_pubkey(key_hash: &[u8; 28]) -> Vec<u8> {
