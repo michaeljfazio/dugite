@@ -1021,6 +1021,46 @@ pub struct DRepRegistration {
 }
 
 impl GovernanceState {
+    /// Cold -> hot authorisations of members that have NOT resigned.
+    ///
+    /// Haskell keeps one `CommitteeState` entry per cold credential, either
+    /// `CommitteeHotCredential hot` or `CommitteeMemberResigned anchor`, and a
+    /// resignation REPLACES the hot credential (cardano-ledger
+    /// 95b369053fd32422695a81fb7d5289d6dd35eee2, Rules/GovCert.hs L273-276).
+    /// dugite keeps the hot key and the resignation in two maps, and the
+    /// block-apply resignation handler leaves the hot key behind, so every
+    /// reader that asks "which hot credentials are authorised" must skip a cold
+    /// credential that is in `committee_resigned`. Haskell's
+    /// `authorizedHotCommitteeCredentials` does exactly that
+    /// (cardano-ledger-core State/CertState.hs L344-349: `CommitteeMemberResigned {} -> acc`).
+    pub fn committee_unresigned_hot_keys(&self) -> HashMap<Hash32, Hash32> {
+        self.committee_hot_keys
+            .iter()
+            .filter(|(cold, _)| !self.committee_resigned.contains_key(*cold))
+            .map(|(cold, hot)| (*cold, *hot))
+            .collect()
+    }
+
+    /// `authorizedHotCommitteeCredentials`: the hot credentials the GOV rule's
+    /// `VotersDoNotExist` predicate accepts (Rules/Gov.hs L474 `knownCommitteeMembers`,
+    /// L594 `internVoter`, L604 `VotersDoNotExist`).
+    pub fn committee_authorized_hot_keys(&self) -> std::collections::HashSet<Hash32> {
+        self.committee_unresigned_hot_keys().into_values().collect()
+    }
+
+    /// `authorizedElectedHotCommitteeCredentials`: the authorised hot
+    /// credentials whose cold credential is in the ENACTED committee (drives
+    /// the PV >= 11 `UnelectedCommitteeVoters` predicate). Haskell builds it
+    /// with `authorizedHotCommitteeCredentials`, so resigned members are
+    /// skipped here too (Governance.hs L585-595).
+    pub fn committee_authorized_elected_hot_keys(&self) -> std::collections::HashSet<Hash32> {
+        self.committee_unresigned_hot_keys()
+            .into_iter()
+            .filter(|(cold, _)| self.committee_expiration.contains_key(cold))
+            .map(|(_, hot)| hot)
+            .collect()
+    }
+
     /// The frozen pulser's INPUTS, if a pulser exists.
     ///
     /// Every reader of frozen ratification inputs goes through this, so a
@@ -1411,12 +1451,7 @@ impl LedgerState {
         // `authorizedElectedHotCommitteeCredentials` in Haskell: the hot keys
         // of cold credentials that are in the ENACTED committee (drives the
         // PV >= 11 `UnelectedCommitteeVoters` predicate).
-        let committee_authorized_elected_hot_keys: std::collections::HashSet<Hash32> = gov
-            .committee_hot_keys
-            .iter()
-            .filter(|(cold, _)| gov.committee_expiration.contains_key(*cold))
-            .map(|(_, hot)| *hot)
-            .collect();
+        let committee_authorized_elected_hot_keys = gov.committee_authorized_elected_hot_keys();
 
         let mut ctx = crate::validation::ValidationContext::new()
             .with_pools(self.certs.pool_params.keys().copied().collect())
@@ -1442,13 +1477,10 @@ impl LedgerState {
             })
             .with_active_proposals(active_proposals)
             .with_enacted_gov_roots(self.enacted_gov_roots())
-            .with_committee_authorized_hot_keys(gov.committee_hot_keys.values().copied().collect())
+            .with_committee_authorized_hot_keys(gov.committee_authorized_hot_keys())
             .with_committee_authorized_elected_hot_keys(committee_authorized_elected_hot_keys)
             .with_committee_hot_key_registry(
-                gov.committee_hot_keys
-                    .iter()
-                    .map(|(c, h)| (*c, *h))
-                    .collect(),
+                gov.committee_unresigned_hot_keys(),
                 gov.committee_expiration.keys().copied().collect(),
             )
             .with_committee_members(gov.committee_auth_eligible_members())
