@@ -7209,7 +7209,7 @@ impl Node {
             block.slot(),
             block.header.body_size,
             None,
-            ls.forecast_max_block_body_size_for_epoch(block_epoch),
+            ls.block_capacity_after_tick(block.slot().0).0,
             ls.epochs.protocol_params.max_block_header_size,
         ) {
             return Err(dugite_consensus::ConsensusError::InvalidBlock(format!(
@@ -11850,6 +11850,8 @@ impl Node {
 
 #[cfg(test)]
 mod body_binding_tests;
+#[cfg(test)]
+mod body_size_tick_tests;
 #[cfg(test)]
 mod byron_body_proof_tests;
 #[cfg(test)]
