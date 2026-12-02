@@ -169,6 +169,52 @@ fn apply_stall_detected(
     ledger_slot > chaindb_slot && work_arriving && stalled >= timeout
 }
 
+/// How long the ledger may sit unchanged while it is BEHIND the ChainDB tip
+/// before the node halts (#1332). It equals the longest "no ledger progress"
+/// peer disconnect, `FORECAST_PARK_TIMEOUT_BULK` (300 s, used while the node is
+/// behind the network tip): a peer is dropped after 60 s (at tip) or 300 s
+/// (bulk) without ledger progress, and halting the whole node is the harsher
+/// action, so it waits for the longer of the two.
+///
+/// It is measured in CONSECUTIVE WATCHDOG TICKS, not wall-clock time since the
+/// last ledger advance: `timeout / interval` ticks in a row that each saw the
+/// ChainDB ahead of the ledger and the ledger tip POINT (slot and hash)
+/// unchanged. A wall-clock timer since the last advance arms during any quiet
+/// stretch (an idle node at tip), and the first tick that saw a just-arrived
+/// block ahead of the ledger (it is the ChainDB tip before the apply takes the
+/// ledger lock) would halt a healthy node; so would a tick after a process
+/// freeze or after a Genesis LoE lifts. Counting consecutive ticks needs the
+/// bad state to be observed `timeout / interval` times running.
+const LEDGER_BEHIND_STALL_TIMEOUT: Duration = sync::FORECAST_PARK_TIMEOUT_BULK;
+
+/// Consecutive-tick state of the "ledger behind the ChainDB" watchdog (pure).
+#[derive(Debug, Default)]
+struct LedgerBehindTicks {
+    last_point: Option<Point>,
+    ticks: u32,
+}
+
+impl LedgerBehindTicks {
+    /// Observe one tick. `behind` is "ChainDB tip slot > ledger tip slot and no
+    /// Genesis LoE". Returns the number of consecutive ticks on which the ledger
+    /// was behind AND its tip point equalled the previous tick's. Anything else
+    /// (not behind, an LoE, a changed point, the first observation) resets it.
+    fn observe(&mut self, point: &Point, behind: bool) -> u32 {
+        if behind && self.last_point.as_ref() == Some(point) {
+            self.ticks = self.ticks.saturating_add(1);
+        } else {
+            self.ticks = 0;
+        }
+        self.last_point = Some(point.clone());
+        self.ticks
+    }
+}
+
+/// The number of consecutive stuck ticks that make `timeout` at `interval`.
+fn ledger_behind_ticks_needed(interval: Duration, timeout: Duration) -> u32 {
+    (timeout.as_millis() / interval.as_millis().max(1)).max(1) as u32
+}
+
 // ── N2N broadcast channel capacities ──────────────────────────────────────
 
 /// Block-announcement broadcast channel capacity for N2N and N2C servers.
@@ -4408,6 +4454,13 @@ impl Node {
             });
         }
 
+        // #1332: halt when the ledger is behind the ChainDB tip and not moving.
+        self.spawn_ledger_behind_watchdog(
+            APPLY_STALL_CHECK_INTERVAL,
+            LEDGER_BEHIND_STALL_TIMEOUT,
+            shutdown_rx.clone(),
+        );
+
         // Register topology peers in the peer manager with full metadata
         let detailed_peers = self.topology.detailed_peers();
         if detailed_peers.is_empty() {
@@ -7052,6 +7105,35 @@ impl Node {
         }
     }
 
+    /// A block the deferred Phase-2 flush found block-fatal: treat it as the
+    /// synchronous apply path treats a ledger failure (`reject_stored_block`:
+    /// invalid cache when the body is bound to its header, chain truncated to
+    /// `parent`, stored copy discarded otherwise) and report the peer that served
+    /// those bytes. The ledger is already at `parent`.
+    async fn reject_phase2_fatal_block(
+        &self,
+        block: &dugite_primitives::block::Block,
+        error: &dugite_ledger::state::LedgerError,
+        parent: &dugite_primitives::block::Point,
+    ) {
+        let cbor = block.raw_cbor.clone().unwrap_or_default();
+        self.reject_stored_block(
+            block,
+            &cbor,
+            error,
+            parent,
+            "deferred phase-2: block-fatal collection error",
+        )
+        .await;
+        if let Some(peer) = self
+            .stored_block_peers
+            .lock()
+            .take(&block.header.header_hash, &cbor)
+        {
+            self.report_peer_fault(peer);
+        }
+    }
+
     /// Report a peer that served a provably bad block (the run loop demotes it
     /// with reputation + teardown, as for any `ProtocolFault`). A no-op until
     /// `run()` has created the channel.
@@ -7094,6 +7176,187 @@ impl Node {
         error!("LEDGER HALT: {reason} Shutting down. {remedy}");
         self.ledger_halt
             .send_replace(Some(format!("{reason} {remedy}")));
+    }
+
+    /// Halt the node when the ledger is behind the ChainDB tip and does not move
+    /// for `timeout` of consecutive watchdog ticks (#1332).
+    ///
+    /// Blocks keep arriving into the VolatileDB above a stuck ledger (ChainSync
+    /// intake is bounded by the forecast horizon, but nothing else notices), and
+    /// the per-block apply cost grows with the VolatileDB. Rather than let it
+    /// grow, the node stops with an error that says what is wrong. Counting
+    /// consecutive ticks (see `LEDGER_BEHIND_STALL_TIMEOUT`) means a quiet node,
+    /// a just-arrived block, a lifted Genesis LoE or a frozen process never
+    /// trips it. Not active under a Genesis limit on eagerness, which holds the
+    /// ledger back on purpose.
+    pub(crate) fn spawn_ledger_behind_watchdog(
+        &self,
+        interval: Duration,
+        timeout: Duration,
+        mut shutdown: watch::Receiver<bool>,
+    ) {
+        let chain_db = self.chain_db.clone();
+        let ledger = self.ledger_state.clone();
+        let halt = self.ledger_halt.clone();
+        let gsm = self.gsm_snapshot_rx.clone();
+        let fragment = self.chain_fragment.clone();
+        let needed = ledger_behind_ticks_needed(interval, timeout);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut state = LedgerBehindTicks::default();
+            let mut recovered_at: Option<Point> = None;
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        let chaindb_slot = chain_db
+                            .read()
+                            .await
+                            .get_tip()
+                            .point
+                            .slot()
+                            .map(|s| s.0)
+                            .unwrap_or(0);
+                        let ledger_point = ledger.read().await.tip.point.clone();
+                        let ledger_slot = ledger_point.slot().map(|s| s.0).unwrap_or(0);
+                        let loe_active = gsm.borrow().loe_slot.is_some();
+                        let behind = chaindb_slot > ledger_slot && !loe_active;
+                        let stuck_ticks = state.observe(&ledger_point, behind);
+                        if recovered_at.as_ref().is_some_and(|p| *p != ledger_point) {
+                            // The ledger advanced since the last cut: the next stall is a
+                            // new one and earns its own cut.
+                            recovered_at = None;
+                        }
+                        if stuck_ticks >= needed {
+                            // Defence in depth: before stopping the node, cut the ChainDB
+                            // SELECTION back to the ledger tip. Whatever left the
+                            // selection ahead of the ledger (a path that rejected a block
+                            // without truncating, a failed fork rollback) is dropped from
+                            // the selection only: the blocks stay stored as a fork, as in
+                            // Haskell's ChainSel (`ChainSel.hs:1318-1321, 1365-1370`
+                            // truncate and mark invalid; they never delete stored
+                            // blocks). The next block that extends them makes chain
+                            // selection prefer that fork again and the fork switch
+                            // re-applies it with the full ledger rules, so a block that
+                            // really is bad is then rejected, cached and its peer
+                            // punished by the normal path. Nothing is deleted, so a
+                            // `!connects_to_tip` child of a cut block, or an
+                            // `AlreadyKnown` redelivery, cannot strand the node.
+                            //
+                            // The ledger tip was read earlier and the apply loop may have
+                            // moved it since, so everything is decided UNDER the ChainDB
+                            // write lock with a ledger read guard (which keeps the apply
+                            // loop from advancing) held for the whole cut: the tip must
+                            // still be the one observed, and must be on the volatile
+                            // selected chain or be the ImmutableDB tip (a ledger tip
+                            // below the ImmutableDB tip would make the rollback drain the
+                            // whole volatile chain). Lock order chain_db -> ledger as the
+                            // gap-bridge takes them; the ledger and fragment locks are
+                            // `try_`, so the watchdog never waits on a lock the apply
+                            // loop holds while it holds the ChainDB: a busy lock means
+                            // the node is applying, not stuck.
+                            enum Cut {
+                                Moved,
+                                Done(usize),
+                                Halt { on_chain: bool },
+                            }
+                            let cut = {
+                                let mut db = chain_db.write().await;
+                                match (ledger.try_read(), fragment.try_write()) {
+                                    (Ok(ls), Ok(mut frag)) => {
+                                        let tip = ls.tip.point.clone();
+                                        if tip != ledger_point {
+                                            Cut::Moved
+                                        } else {
+                                            let imm = db.get_immutable_tip_point();
+                                            let imm_slot = imm
+                                                .as_ref()
+                                                .and_then(|p| p.slot())
+                                                .map(|s| s.0)
+                                                .unwrap_or(0);
+                                            let on_chain = match tip.hash() {
+                                                None => true,
+                                                Some(h) => db.is_on_chain(h),
+                                            };
+                                            let cuttable = match &tip {
+                                                Point::Origin => imm.is_none(),
+                                                Point::Specific(slot, _) => {
+                                                    imm.as_ref() == Some(&tip)
+                                                        || (on_chain && slot.0 > imm_slot)
+                                                }
+                                            };
+                                            if !cuttable || recovered_at.as_ref() == Some(&tip) {
+                                                Cut::Halt { on_chain }
+                                            } else {
+                                                match db.rollback_to_point(&tip) {
+                                                    Ok(removed) => {
+                                                        // `rollback_to_point` scheduled them for fork GC
+                                                        // (60 s): a GC before the child arrives would
+                                                        // leave the child without a parent.
+                                                        db.keep_volatile_blocks_out_of_gc(&removed);
+                                                        frag.rollback_to(&tip);
+                                                        Cut::Done(removed.len())
+                                                    }
+                                                    Err(e) => {
+                                                        error!(error = %e, "Could not cut the ChainDB selection back to the ledger tip");
+                                                        Cut::Halt { on_chain }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    // Busy: the apply loop holds the ledger or the fragment.
+                                    _ => Cut::Moved,
+                                }
+                            };
+                            let on_chain = match cut {
+                                Cut::Moved => {
+                                    state = LedgerBehindTicks::default();
+                                    continue;
+                                }
+                                Cut::Done(blocks) => {
+                                    warn!(
+                                        ledger_slot,
+                                        chaindb_slot,
+                                        blocks,
+                                        "The ledger sat behind the ChainDB tip without moving: cut \
+                                         the selection back to the ledger tip (the stored blocks \
+                                         stay as a fork and are re-evaluated when a child arrives)"
+                                    );
+                                    recovered_at = Some(ledger_point.clone());
+                                    state = LedgerBehindTicks::default();
+                                    continue;
+                                }
+                                Cut::Halt { on_chain } => on_chain,
+                            };
+                            // A restart re-validates the stored chain from the ledger
+                            // snapshot and drops what the ledger rejects, which clears
+                            // a ledger that sits ON the chain. A ledger tip that is not
+                            // on the ChainDB's chain at all is reproduced by the replay,
+                            // so the remedy there is a re-import.
+                            let reason = format!(
+                                "The ledger (slot {ledger_slot}) is behind the ChainDB tip \
+                                 (slot {chaindb_slot}) and has not moved for {stuck_ticks} \
+                                 consecutive checks ({}s) while stored blocks wait above it.",
+                                (interval * stuck_ticks).as_secs()
+                            );
+                            let remedy = if on_chain {
+                                "Restart the node: the startup replay re-validates the \
+                                 stored blocks and drops the ones the ledger rejects."
+                            } else {
+                                "The ledger tip is not on the ChainDB's chain, so a restart \
+                                 would reproduce this: re-import via \
+                                 `dugite-node mithril-import`."
+                            };
+                            error!("LEDGER HALT: {reason} Shutting down. {remedy}");
+                            halt.send_replace(Some(format!("{reason} {remedy}")));
+                            break;
+                        }
+                    }
+                    _ = shutdown.changed() => break,
+                }
+            }
+        });
     }
 
     /// The reason the ledger was halted, if it was.
@@ -9017,7 +9280,25 @@ impl Node {
                 // later un-confirmed block in the window via the LedgerSeq path.
                 match prev_confirmed {
                     Some(rb) => {
-                        let _ = self.handle_ledger_rollback(&rb).await;
+                        if !self.handle_ledger_rollback(&rb).await {
+                            // The ledger could not be put back at the last confirmed
+                            // block: truncating the selection under it would leave the
+                            // two disagreeing in the other direction. Stop.
+                            self.halt_ledger(
+                                "The deferred Phase-2 flush found a block-fatal block but the \
+                                 ledger could not be rolled back to the last confirmed block.",
+                                "Restart the node: the startup replay re-validates the stored blocks.",
+                            );
+                            self.defer_phase2_window = 0;
+                            return;
+                        }
+                        // The synchronous path (`apply_fetched_block`) caches the
+                        // block invalid, truncates the selected chain to its parent
+                        // and punishes the peer. Rolling back the ledger alone left
+                        // the block, and the window after it, on the selected chain
+                        // above a ledger that would never apply them: the refetch
+                        // is `AlreadyKnown` and skipped (ChainSel.hs:1318-1337).
+                        self.reject_phase2_fatal_block(&block, &e, &rb).await;
                     }
                     None => {
                         // No anchor (should not happen) — halt deferral; the
@@ -12171,6 +12452,8 @@ mod forge_fork_replay_tests;
 mod header_envelope_tests;
 #[cfg(test)]
 mod ledger_anchor_tests;
+#[cfg(test)]
+mod ledger_behind_watchdog_tests;
 #[cfg(test)]
 mod ledger_seq_undo_tests;
 #[cfg(test)]

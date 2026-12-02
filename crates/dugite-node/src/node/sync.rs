@@ -4057,6 +4057,31 @@ pub(crate) fn seed_peer_counter_from_global(
     }
 }
 
+/// The forecast gate for a Shelley-based header: `ledger tip + 1 + 3k/f`.
+/// (The node calls `forecast_park_with_window` directly, with the era's window.)
+#[cfg(test)]
+pub(crate) async fn forecast_park_or_disconnect(
+    peer_addr: &SocketAddr,
+    header_slot: u64,
+    ledger_view: &Arc<arc_swap::ArcSwap<super::ledger_view::LedgerView>>,
+    tip_rx: &mut watch::Receiver<u64>,
+    cancel: &CancellationToken,
+    gsm_snapshot_rx: Option<&watch::Receiver<crate::gsm::GsmSnapshot>>,
+    network_tip_slot: u64,
+) -> anyhow::Result<()> {
+    forecast_park_with_window(
+        peer_addr,
+        header_slot,
+        ledger_view,
+        tip_rx,
+        cancel,
+        gsm_snapshot_rx,
+        network_tip_slot,
+        None,
+    )
+    .await
+}
+
 /// Run the forecast check for an incoming header's slot against the
 /// lock-free `LedgerView`. If the slot is within `[at, max_for)`
 /// (`max_for = tip + 1 + stability_window`), return `Ok(())` immediately.
@@ -4072,7 +4097,8 @@ pub(crate) fn seed_peer_counter_from_global(
 /// The stability window is the view's `stability_window_3kf` (3k/f) in every
 /// era, as Haskell's forecast uses; `randomness_stabilisation_window` (4k/f)
 /// is a nonce-freeze bound and plays no part here.
-pub(crate) async fn forecast_park_or_disconnect(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn forecast_park_with_window(
     peer_addr: &SocketAddr,
     header_slot: u64,
     ledger_view: &Arc<arc_swap::ArcSwap<super::ledger_view::LedgerView>>,
@@ -4092,6 +4118,8 @@ pub(crate) async fn forecast_park_or_disconnect(
     // Used to select the timeout MAGNITUDE only; it never suppresses the
     // disconnect (see [`FORECAST_PARK_TIMEOUT_BULK`]).
     network_tip_slot: u64,
+    // `Some(k)` for a Byron header: Byron's forecast horizon is 2k slots, not 3k/f.
+    byron_k: Option<u64>,
 ) -> anyhow::Result<()> {
     use dugite_consensus::forecast::forecast_for;
     use dugite_primitives::time::SlotNo;
@@ -4128,7 +4156,16 @@ pub(crate) async fn forecast_park_or_disconnect(
         // [3k/f, 4k/f) past the tip is one Haskell refuses to forecast; it must
         // wait, not be validated against a view Haskell has no ledger view for
         // (#1251). `validate_header_full` already bounds by 3k/f.
-        let stability_window = view.stability_window_3kf;
+        // Byron (PBFT) forecasts `2k` slots past the tip: `maxFor = s + 1 + 2k`
+        // (ouroboros-consensus 5.4.0.1 `Byron/Ledger/Ledger.hs:316-323`, exclusive
+        // bound, which `forecast_for` implements). Haskell's `Origin -> 2k` arm is
+        // dead: `at = NotOrigin lastSlot` with `cvsLastSlot` 0 at genesis, so the
+        // bound before the first block is `0 + 1 + 2k`; `byron_k` below makes an
+        // Origin ledger forecast from slot 0 the same way.
+        let stability_window = match byron_k {
+            Some(k) => k.saturating_mul(2),
+            None => view.stability_window_3kf,
+        };
         // For the forecast-horizon check we prefer the **freshest** tip slot
         // available — the watch-channel value updated on every block apply
         // (issue #654) — rather than `view.last_applied_slot`, which during
@@ -4143,6 +4180,11 @@ pub(crate) async fn forecast_park_or_disconnect(
             Some(SlotNo(latest_tip_slot))
         } else {
             view.last_applied_slot
+        };
+        let tip_slot_no = if byron_k.is_some() {
+            tip_slot_no.or(Some(SlotNo(0)))
+        } else {
+            tip_slot_no
         };
         match forecast_for(tip_slot_no, stability_window, SlotNo(header_slot)) {
             Ok(()) => return Ok(()),
@@ -6197,11 +6239,11 @@ pub async fn chainsync_client_task(
                         // far enough in the future that we couldn't possibly
                         // validate them, without burning CPU on each one.
                         //
-                        // Byron headers are skipped: forecast horizon doesn't
-                        // apply to PBFT (Byron) the same way it applies to Praos,
-                        // and Byron is at most ~1 day of mainnet — the missed
-                        // fan-out is negligible during bulk sync.
-                        if !is_byron_wrapped_header(&header) {
+                        // Byron headers are gated too, at Byron's own horizon of 2k
+                        // slots past the tip (Haskell's Byron `ledgerViewForecastAt`,
+                        // `Byron/Ledger/Ledger.hs:320-323`). They used to skip the
+                        // gate, so Byron intake was unbounded by the ledger.
+                        {
                             // Haskell parity (Client.hs `pauseBucket`, Site D):
                             // pause the LoP bucket for the entire forecast-
                             // horizon wait — the peer is not responsible for
@@ -6209,7 +6251,7 @@ pub async fn chainsync_client_task(
                             // loop-top reconcile re-pauses afterwards if the
                             // wire-level throttle is engaged.
                             lop_bucket.pause(std::time::Instant::now());
-                            let park_result = forecast_park_or_disconnect(
+                            let park_result = forecast_park_with_window(
                                 &peer_addr,
                                 slot,
                                 &ledger_view,
@@ -6221,6 +6263,9 @@ pub async fn chainsync_client_task(
                                 // use the patient timeout, so a transient apply
                                 // stall does not churn the whole peer set.
                                 metrics.get_peer_tip(),
+                                // Byron headers are bounded by 2k slots (Haskell's Byron
+                                // forecast); every other era by 3k/f.
+                                is_byron_wrapped_header(&header).then_some(security_param),
                             )
                             .await;
                             lop_bucket.resume(std::time::Instant::now());
@@ -7254,6 +7299,32 @@ mod forecast_park_tests {
             .expect("slot 1050 is within [1000, 1101)");
         // Should be near-instant, certainly <500ms.
         assert!(start.elapsed() < Duration::from_millis(500));
+    }
+
+    /// Byron's forecast from a ledger at Origin is `0 + 1 + 2k`, not `2k`:
+    /// Haskell's `at` is `NotOrigin lastSlot` (0 at genesis), so its `Origin`
+    /// arm is dead (`Byron/Ledger/Ledger.hs:316-323`). A header at slot `2k`
+    /// is therefore in range; the exclusive bound is `2k + 1`.
+    #[tokio::test]
+    async fn byron_forecast_at_origin_reaches_two_k_inclusive() {
+        let k = 100u64;
+        let view = make_view_swap(0, 129_600);
+        let (_tx, mut rx) = watch::channel(0u64);
+        let cancel = CancellationToken::new();
+        let peer: SocketAddr = "127.0.0.1:3001".parse().unwrap();
+
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            forecast_park_with_window(&peer, 2 * k, &view, &mut rx, &cancel, None, 0, Some(k)),
+        )
+        .await
+        .expect("slot 2k is within [0, 2k + 1) and must not park")
+        .expect("in range");
+        // One past the bound parks (and is cancelled here).
+        cancel.cancel();
+        forecast_park_with_window(&peer, 2 * k + 1, &view, &mut rx, &cancel, None, 0, Some(k))
+            .await
+            .expect("cancel returns Ok");
     }
 
     /// Issue #654: a header past the horizon parks until the tip advances
