@@ -5157,11 +5157,12 @@ fn test_forecast_extra_entropy_for_epoch_split_vote_returns_current() {
     assert_eq!(state.forecast_extra_entropy_for_epoch(5), original);
 }
 
-/// Same completeness caveat for `forecast_max_block_body_size_for_epoch`: a
-/// quorum-met identical-value proposal must forecast that value.
+/// Same completeness caveat for the ticked block capacity: a quorum-met
+/// identical-value proposal must forecast that value (pre-Conway, PPUP).
 #[test]
-fn test_forecast_max_block_body_size_for_epoch_quorum_met() {
+fn test_block_capacity_after_tick_ppup_quorum_met() {
     let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
+    state.era = Era::Babbage;
     state.update_quorum = 2;
     state.epoch = EpochNo(4);
 
@@ -5182,7 +5183,8 @@ fn test_forecast_max_block_body_size_for_epoch_quorum_met() {
         .or_default()
         .push((Hash32::from_bytes([2u8; 32]), ppu));
 
-    assert_eq!(state.forecast_max_block_body_size_for_epoch(5), 73_728);
+    let first_slot_of_5 = state.first_slot_of_epoch(5);
+    assert_eq!(state.block_capacity_after_tick(first_slot_of_5).0, 73_728);
 }
 
 #[test]
