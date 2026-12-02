@@ -11215,28 +11215,28 @@ impl Node {
         // === Conway-from-genesis correction ===
         //
         // For chains that boot directly in Conway (e.g. local devnet at
-        // PV10+), the historical genesis init is wrong in two ways and
+        // PV10+), the default genesis init has the wrong `prev_d`, which
         // would otherwise compound into a ~3.6T-lovelace per-boundary
         // ledger divergence vs the Haskell reference (see
         // .claude/skills/devnet-validate/audit-findings/
         // 2026-05-28-round2-rupd-divergence.md):
         //
-        // 1. `LedgerState::new` defaults `prev_d = 1/1` (Shelley overlay
-        //    convention). Conway always has `d = 0`, so at boundary 0→1
-        //    `compute_reward_update` would take the overlay branch and
-        //    drain `floor(rho * reserves)` from reserves to treasury
-        //    immediately. Haskell with the correct `prev_d = 0/1` enters
-        //    the non-overlay branch and sees `bprev_total_blocks = 0`
-        //    (no preceding epoch), producing `expansion = 0`. Override
-        //    `prev_d` to Conway's invariant.
+        // `LedgerState::new` defaults `prev_d = 1/1` (Shelley overlay
+        // convention). Conway always has `d = 0`, so at boundary 0→1
+        // `compute_reward_update` would take the overlay branch and
+        // drain `floor(rho * reserves)` from reserves to treasury
+        // immediately. Haskell with the correct `prev_d = 0/1` enters
+        // the non-overlay branch and sees `bprev_total_blocks = 0`
+        // (no preceding epoch), producing `expansion = 0`. Override
+        // `prev_d` to Conway's invariant.
         //
-        // 2. The genesis stake snapshots are seeded separately, below, by
-        //    whether the genesis ledger is Shelley-based — not by protocol
-        //    version.
+        // The genesis stake snapshots are NOT touched here: they are seeded
+        // separately, below, by whether the genesis ledger is Shelley-based,
+        // not by protocol version.
         //
         // Byron-genesis chains (mainnet/preprod) and the Mithril-restore path
         // are unaffected: they never reach Conway during the harmful
-        // boundary 0→1 window, or they load their snapshots from a file.
+        // boundary 0→1 window, or they load their state from a file.
         let conway_from_genesis = ledger.epochs.protocol_params.protocol_version_major >= 9;
         if conway_from_genesis {
             ledger.epochs.prev_d = dugite_primitives::transaction::Rational {

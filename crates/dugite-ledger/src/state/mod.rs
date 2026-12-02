@@ -3518,9 +3518,7 @@ impl LedgerState {
     /// In Haskell, leader election reads `nesPd` (active pool distribution),
     /// which `resetStakeDistribution` fills with the post-genesis pool stake.
     /// Dugite's forge path uses `snapshots.set` for the same purpose, so we
-    /// populate both `mark` and `set` with the same genesis-derived data —
-    /// the first SNAP rotation at epoch 0→1 preserves the same pool stake
-    /// into `go`, matching Haskell's observable behaviour on a quiet devnet.
+    /// populate both `mark` and `set` with the same genesis-derived data.
     ///
     /// On a chain whose genesis ledger is already Shelley-based (Shelley
     /// triggered at epoch 0), `Node::init_fresh_ledger` then also seeds `go`
