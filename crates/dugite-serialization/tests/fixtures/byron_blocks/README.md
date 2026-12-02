@@ -21,3 +21,18 @@ bytes in memory.
   carry update-proposal traffic (blocks 2 and 23: one proposal, 7 votes each).
   Applying them from `config/preprod/byron-genesis.json` in `ValidateAll`
   mode is the test `whole_preprod_byron_era_applies_validate_all_from_genesis`.
+* `mainnet_tx_blocks.txt`: 42 more real mainnet Byron main blocks that carry
+  transactions (143 in all), one `<header hash> <hex of [1, block]>` per line,
+  fetched by (slot, hash) over node-to-node BlockFetch from a public mainnet
+  relay. Chosen from epochs 1, 2, 10, 40, 80, 120, 160 and 200 (the first
+  blocks with transactions and the busiest ones of each), plus the two epoch-1
+  blocks that redeem AVVM vouchers (slots 28005 and 33249). Blocks the relay
+  served wrapped as `[4, #6.24(bytes)]` are stored as the inner `[1, block]`.
+  Not edited; the decoder's header hash equals the hash on each line.
+* `mainnet_tx_utxos.json`: for every input of those transactions (and of the
+  mainnet pallas blocks 2, 4, 5, 6) that is not created in the same block, the
+  output it spends: `"<txid>#<ix>": {"address": <Byron address wire bytes hex>,
+  "lovelace": n}`, taken from a public Cardano indexer's UTxO/transaction data
+  (Base58 addresses decoded to their CBOR). The addresses are what the
+  witness-verification tests (`dugite-ledger/tests/byron_tx_witnesses.rs`) pair
+  with each witness.
