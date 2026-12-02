@@ -2449,6 +2449,13 @@ pub(crate) fn encode_non_myopic(
 ///
 /// A cardano-node 11.0.1 client (bare snapshots, 10-field pools) cannot decode this; the
 /// owner's rule is to match 11.2.x.
+///
+/// GUARD: the committee size, the committee and every pool's `spssBlsKey` are written
+/// as the pre-Dijkstra constants (0, `array(0)`, `SNothing`), not read from the
+/// ledger, which tracks none of them. That is only right below protocol version 12:
+/// the two query handlers that reach this function refuse at PV >= 12
+/// (`protocol::snapshot_constants_unsupported`), and the importer refuses a state
+/// holding a Leios committee or a pool BLS key.
 pub(crate) fn encode_snapshots(
     enc: &mut minicbor::Encoder<&mut Vec<u8>>,
     epoch: u64,
@@ -2528,11 +2535,19 @@ pub(crate) fn encode_snap_shot(
         enc.array(11).ok();
         enc.u64(pe.stake).ok();
         encode_rational(enc, pe.ratio_num, pe.ratio_den);
+        // spssSelfDelegatedOwners :: Set (KeyHash Staking) (`SnapShots.hs` L189, L286).
+        // `EncCBOR (Set a) = encodeSet encCBOR` (`EncCBOR.hs` L321-322), which at
+        // version >= 9 is tag 258 then `variableListLenEncoding`: a definite array up
+        // to 23 elements and an indefinite one (`9f .. ff`) above (`Encoder.hs`
+        // L458-491, cardano-ledger 95b369053fd3). A `Set` is written in key order.
+        let mut owners: Vec<&Vec<u8>> = pe.self_delegated_owners.iter().collect();
+        owners.sort();
         enc.tag(minicbor::data::Tag::new(258)).ok();
-        enc.array(pe.self_delegated_owners.len() as u64).ok();
-        for o in &pe.self_delegated_owners {
+        let owners_indefinite = open_variable_array(enc, owners.len());
+        for o in owners {
             enc.bytes(o).ok();
         }
+        close_if_indefinite(enc, owners_indefinite);
         enc.u64(pe.self_delegated_owners_stake).ok();
         enc.bytes(&pe.vrf_keyhash).ok();
         // spssBlsKey = SNothing: `encodeStrictMaybe` writes `encodeListLen 0`.
@@ -5021,6 +5036,73 @@ mod tests {
             );
             assert_eq!(buf[end - 1] == 0xff, indefinite, "{n} pools: break");
             assert_eq!(end, buf.len());
+        }
+    }
+
+    /// `spssSelfDelegatedOwners` is a `Set`: `encodeSet` writes tag 258 then
+    /// `variableListLenEncoding`, a definite array up to 23 owners and an indefinite
+    /// one (`9f .. ff`) above (`Encoder.hs` L458-491, `EncCBOR.hs` L321-322,
+    /// `SnapShots.hs` L189/L286, cardano-ledger 95b369053fd3). Driven through the
+    /// `DebugEpochState` query encoder, the path a client's `query ledger-state`
+    /// reaches, for a pool with 23 and with 24 owners, given in reverse order.
+    #[test]
+    fn snapshot_pool_owners_set_switches_to_indefinite_above_23() {
+        for (n, indefinite) in [(23usize, false), (24, true)] {
+            let mut pool = synthetic_pool(0x10);
+            pool.self_delegated_owners = (0..n as u8).rev().map(|i| vec![i; 28]).collect();
+            let snap = SnapshotStakeData {
+                stake_entries: vec![],
+                pool_entries: vec![pool],
+            };
+            let result = QueryResult::DebugEpochState {
+                epoch: 7,
+                treasury: 0,
+                reserves: 0,
+                snap_mark: Box::new(snap.clone()),
+                snap_set: Box::new(SnapshotStakeData::default()),
+                snap_go: Box::new(SnapshotStakeData::default()),
+                snap_fee: 0,
+                gov: Box::new(crate::node::n2c_query::types::GovStateSnapshot::default()),
+                retiring: vec![],
+                dreps: vec![],
+                committee: Box::new(CommitteeSnapshot::default()),
+                gen_delegs: vec![],
+                non_myopic: Box::new(crate::node::n2c_query::types::NonMyopicSnapshot::default()),
+            };
+            let encoded = encode_query_result(&result);
+            let snaps = snapshots_slice(&encoded[3..], false);
+            let mut d = Decoder::new(snaps);
+            assert_eq!(d.array().unwrap(), Some(4)); // SnapShots
+            assert_eq!(d.array().unwrap(), Some(3)); // MarkSnapShot
+            assert_eq!(d.array().unwrap(), Some(2)); // SnapShot
+            d.skip().unwrap(); // activeStake
+            assert_eq!(d.map().unwrap(), Some(1)); // pools
+            d.bytes().unwrap(); // pool id
+            assert_eq!(d.array().unwrap(), Some(11));
+            d.skip().unwrap(); // spssStake
+            d.skip().unwrap(); // spssStakeRatio
+            assert_eq!(d.tag().unwrap(), minicbor::data::Tag::new(258));
+            let header = snaps[d.position()];
+            let start = d.position();
+            let len = d.array().unwrap();
+            let mut owners = Vec::new();
+            if indefinite {
+                assert_eq!(header, 0x9f, "{n} owners: header {header:#x}");
+                assert_eq!(len, None);
+                while d.datatype().unwrap() != minicbor::data::Type::Break {
+                    owners.push(d.bytes().unwrap()[0]);
+                }
+                assert_eq!(snaps[d.position()], 0xff, "{n} owners: break");
+            } else {
+                assert_eq!(header, 0x80 + n as u8, "{n} owners: header {header:#x}");
+                assert_eq!(len, Some(n as u64));
+                for _ in 0..n {
+                    owners.push(d.bytes().unwrap()[0]);
+                }
+            }
+            assert!(d.position() > start);
+            // A Set is written in key order.
+            assert_eq!(owners, (0..n as u8).collect::<Vec<_>>(), "{n} owners order");
         }
     }
 
