@@ -622,8 +622,6 @@ pub struct NodeMetrics {
     validation_errors: std::sync::Mutex<HashMap<String, u64>>,
     /// Epoch milliseconds when the last block was received (0 = never)
     pub last_block_received_at: AtomicU64,
-    /// Epoch millis of last RollForward event (for chainsync_idle calculation)
-    pub last_roll_forward_at: AtomicU64,
     /// Duration of last ledger replay in seconds (stored as f64 bits)
     pub replay_duration_secs: AtomicU64,
     /// Tip age in seconds (wall_clock - slot_to_time(tip_slot))
@@ -928,7 +926,6 @@ impl NodeMetrics {
             startup_instant: std::time::Instant::now(),
             validation_errors: std::sync::Mutex::new(HashMap::new()),
             last_block_received_at: AtomicU64::new(0),
-            last_roll_forward_at: AtomicU64::new(0),
             replay_duration_secs: AtomicU64::new(0),
             tip_age_secs: AtomicU64::new(0),
             tip_slot_time_ms: AtomicU64::new(0),
@@ -1203,10 +1200,7 @@ impl NodeMetrics {
             .store(known_big as u64, Ordering::Relaxed);
     }
 
-    pub fn add_blocks_received(&self, count: u64) {
-        self.blocks_received.fetch_add(count, Ordering::Relaxed);
-    }
-
+    #[allow(dead_code)] // orphaned when the unwired `process_forward_blocks` was deleted
     pub fn add_blocks_applied(&self, count: u64) {
         self.blocks_applied.fetch_add(count, Ordering::Relaxed);
     }
@@ -1404,16 +1398,6 @@ impl NodeMetrics {
             txp_c = c(txs_processed),
             used_g = g(self.peak_mem_bytes.load(Relaxed)),
         )
-    }
-
-    /// Record a RollForward event timestamp for chainsync_idle tracking.
-    pub fn record_roll_forward(&self) {
-        let now_millis = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
-        self.last_roll_forward_at
-            .store(now_millis, Ordering::Relaxed);
     }
 
     /// Set the tip slot time in milliseconds (POSIX). Tip age is computed dynamically.
@@ -1624,19 +1608,6 @@ impl NodeMetrics {
         self.is_block_producer.store(1, Ordering::Relaxed);
         if let Ok(mut guard) = self.pool_id_hex.lock() {
             *guard = pool_id_hex.to_string();
-        }
-    }
-
-    /// Compute and store the chainsync idle time.
-    pub fn update_chainsync_idle(&self) {
-        let last_rf = self.last_roll_forward_at.load(Ordering::Relaxed);
-        if last_rf > 0 {
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64;
-            let idle_secs = now_ms.saturating_sub(last_rf) / 1000;
-            self.chainsync_idle_secs.store(idle_secs, Ordering::Relaxed);
         }
     }
 

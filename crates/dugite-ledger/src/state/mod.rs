@@ -1189,6 +1189,70 @@ impl Default for EpochSnapshots {
     }
 }
 
+/// What header validation (and forging) needs to know about a block issuer:
+/// the pool's relative stake (`pool_stake / total_active_stake`) and the VRF
+/// key hash it is registered with. Both come from ONE pool distribution, as in
+/// Haskell, where a single `Map.lookup hk pd` yields an `IndividualPoolStake`
+/// carrying both `individualPoolStake` and `individualPoolStakeVrf`
+/// (ouroboros-consensus `Protocol/Praos.hs` L584-587, release-5.4.0.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IssuerView {
+    pub vrf_keyhash: Hash32,
+    pub pool_stake: u64,
+    pub total_active_stake: u64,
+}
+
+impl EpochSnapshots {
+    /// The snapshot that supplies the pool distribution for a header in
+    /// `block_epoch`, validated against a ledger whose epoch is `ledger_epoch`.
+    ///
+    /// Haskell `Tickf.hs` L48 (`let pd' = ssStakeMarkPoolDistr ss`) and L62-63
+    /// (`nes {nesPd = pd'}`) forecast the first epoch after the ledger's by
+    /// reading the PRE-rotation `mark` (cardano-ledger 95b369053f, Conway
+    /// `Rules/Tickf.hs`; Shelley `Rules/Tick.hs` L214/L240). A header in the
+    /// ledger's own epoch reads `nesPd`, which is the post-rotation `set`.
+    /// `SupportsProtocol.hs` L86-123 (release-ouroboros-consensus-5.4.0.1) wires
+    /// `plvPoolDistr = nesPd` and forecasts through `futureForecast`.
+    ///
+    /// Before the first SNAP rotation `set` is `None` on a chain that boots in
+    /// Conway: genesis keeps the genesis distribution in `mark` and clears
+    /// `set`. Haskell's `nesPd` there IS that genesis distribution, built by
+    /// `resetStakeDistribution` (`Transition.hs` L600-608) from the same fake
+    /// snapshot that `seedInitialStakeSnapshots` (consensus `Cardano/Node.hs`
+    /// L403-411) installs as `mark`, so a header in the ledger's own epoch reads
+    /// `mark` when `set` is absent. `None` only when neither exists.
+    ///
+    /// Further than one epoch ahead is not forecastable; `set` is returned as
+    /// the fallback, which the forecast-horizon gate normally catches first.
+    pub fn issuer_snapshot(&self, ledger_epoch: u64, block_epoch: u64) -> Option<&StakeSnapshot> {
+        if block_epoch == ledger_epoch.saturating_add(1) {
+            self.mark.as_ref()
+        } else {
+            self.set.as_ref().or(self.mark.as_ref())
+        }
+    }
+}
+
+impl StakeSnapshot {
+    /// The issuer's view from this snapshot, or `None` when the pool is absent
+    /// from the distribution.
+    ///
+    /// Haskell `doValidateVRFSignature` (`Protocol/Praos.hs` L584-587) answers an
+    /// absent pool with `VRFKeyUnknown`; there is no fallback to live
+    /// registration (neither it nor TPraos `praosVrfChecks` receives a
+    /// `PState`). Membership requires a stake entry: `calculatePoolDistr'`
+    /// (`State/SnapShots.hs` L654) guards on `spssNumDelegators > 0`.
+    pub fn issuer_view(&self, pool_id: &Hash28) -> Option<IssuerView> {
+        let pool_stake = self.pool_stake.get(pool_id)?.0;
+        let reg = self.pool_params.get(pool_id)?;
+        Some(IssuerView {
+            vrf_keyhash: reg.vrf_keyhash,
+            pool_stake,
+            total_active_stake: self.pool_stake.values().map(|s| s.0).sum(),
+        })
+    }
+}
+
 /// A snapshot of the stake distribution at an epoch boundary.
 /// Uses `Arc` for large HashMaps to avoid deep-cloning during epoch rotation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2689,65 +2753,94 @@ impl LedgerState {
         slot: u64,
         pool_id: &dugite_primitives::hash::Hash28,
     ) -> (u64, u64) {
-        let block_epoch = self.epoch_of_slot(slot);
-        let cur_epoch = self.epoch.0;
-        let snapshot = if block_epoch == cur_epoch.saturating_add(1) {
-            // Epoch-boundary forecast: read pre-rotation `mark`, which becomes
-            // the new `set` (= new `nesPd`) after NEWEPOCH.
-            self.epochs.snapshots.mark.as_ref()
-        } else {
-            // Same epoch (or behind, which should not happen at tip): the
-            // post-rotation `set` is the active pool distribution.
-            self.epochs.snapshots.set.as_ref()
-        };
-        match snapshot {
+        match self
+            .epochs
+            .snapshots
+            .issuer_snapshot(self.epoch.0, self.epoch_of_slot(slot))
+        {
             Some(s) => {
                 let total: u64 = s.pool_stake.values().map(|stake| stake.0).sum();
                 let pool = s.pool_stake.get(pool_id).map(|stake| stake.0).unwrap_or(0);
                 (pool, total)
             }
             None => {
-                // Genesis / cold-start fallback: no SNAP rotation has populated
-                // `set`/`mark` yet. Compute pool distribution from live
-                // delegations + stake/reward balances. This mirrors Haskell's
-                // genesis `nesPd` (computed from `sgsPools`) which is a
-                // SEPARATE field from `esSnapshots` and is used for leader
-                // election in epoch 0 even though `ssStakeGo/Set/Mark` are
-                // all `mempty`. Without this fallback, leaving the snapshots
-                // unseeded at genesis would silence forge-eligibility in
-                // epoch 0 — but pre-seeding them (the prior approach) leaks
-                // the genesis stake into `ssStakeGo` at boundary 1→2 via
-                // SNAP rotation and causes the RUPD per-pool distribution to
-                // mis-fire ~22 ADA at boundary 1→2 vs Haskell's 0.
-                let mut pool_stake: HashMap<dugite_primitives::hash::Hash28, u64> =
-                    HashMap::with_capacity(self.certs.pool_params.len());
-                for (cred_hash, delegated_pool) in self.certs.delegations.iter() {
-                    if !self.certs.pool_params.contains_key(delegated_pool) {
-                        continue;
-                    }
-                    let utxo_stake = self
-                        .certs
-                        .stake_distribution
-                        .stake_map
-                        .get(cred_hash)
-                        .map(|l| l.0)
-                        .unwrap_or(0);
-                    let reward_balance = self
-                        .certs
-                        .reward_accounts
-                        .get(cred_hash)
-                        .map(|l| l.0)
-                        .unwrap_or(0);
-                    let total_for_cred = utxo_stake.saturating_add(reward_balance);
-                    if total_for_cred > 0 {
-                        *pool_stake.entry(*delegated_pool).or_insert(0) += total_for_cred;
-                    }
-                }
+                let pool_stake = self.live_pool_stake();
                 let total: u64 = pool_stake.values().sum();
                 let pool = pool_stake.get(pool_id).copied().unwrap_or(0);
                 (pool, total)
             }
         }
+    }
+
+    /// The issuer's pool stake, total active stake and registered VRF key hash
+    /// for a block at `slot`, read from ONE pool distribution (see
+    /// [`EpochSnapshots::issuer_snapshot`] for which snapshot and why).
+    ///
+    /// `None` means the pool is absent from that distribution, which Haskell
+    /// reports as `VRFKeyUnknown` (`Protocol/Praos.hs` L584-587): the caller
+    /// must reject, not fall back to live registration.
+    ///
+    /// When neither `set` nor `mark` exists (a genesis ledger with no
+    /// pre-fill) the distribution is the live-delegation fallback that
+    /// [`Self::pool_distribution_for_slot`] uses for forging, standing in for
+    /// Haskell's genesis `nesPd`; its VRF key comes from live registration.
+    /// A Conway-from-genesis devnet never reaches it: its genesis distribution
+    /// is the `mark` pre-fill, which [`EpochSnapshots::issuer_snapshot`] reads.
+    /// On mainnet, preprod and preview that `nesPd` is empty and `d = 1`, so
+    /// every slot is an overlay slot and the distribution is never consulted.
+    pub fn issuer_view_for_slot(&self, slot: u64, pool_id: &Hash28) -> Option<IssuerView> {
+        match self
+            .epochs
+            .snapshots
+            .issuer_snapshot(self.epoch.0, self.epoch_of_slot(slot))
+        {
+            Some(s) => s.issuer_view(pool_id),
+            None => {
+                let pool_stake = self.live_pool_stake();
+                let reg = self.certs.pool_params.get(pool_id)?;
+                Some(IssuerView {
+                    vrf_keyhash: reg.vrf_keyhash,
+                    pool_stake: *pool_stake.get(pool_id)?,
+                    total_active_stake: pool_stake.values().sum(),
+                })
+            }
+        }
+    }
+
+    /// Pool distribution computed from live delegations + stake and reward
+    /// balances. Stands in for Haskell's genesis `nesPd` (computed from
+    /// `sgsPools`), a SEPARATE field from `esSnapshots` that drives leader
+    /// election in epoch 0 even though `ssStakeGo/Set/Mark` are all `mempty`.
+    /// Without it, leaving the snapshots unseeded at genesis would silence
+    /// forge-eligibility in epoch 0; pre-seeding them instead leaks the
+    /// genesis stake into `ssStakeGo` at boundary 1->2 via SNAP rotation and
+    /// mis-fires the RUPD per-pool distribution.
+    fn live_pool_stake(&self) -> HashMap<dugite_primitives::hash::Hash28, u64> {
+        let mut pool_stake: HashMap<dugite_primitives::hash::Hash28, u64> =
+            HashMap::with_capacity(self.certs.pool_params.len());
+        for (cred_hash, delegated_pool) in self.certs.delegations.iter() {
+            if !self.certs.pool_params.contains_key(delegated_pool) {
+                continue;
+            }
+            let utxo_stake = self
+                .certs
+                .stake_distribution
+                .stake_map
+                .get(cred_hash)
+                .map(|l| l.0)
+                .unwrap_or(0);
+            let reward_balance = self
+                .certs
+                .reward_accounts
+                .get(cred_hash)
+                .map(|l| l.0)
+                .unwrap_or(0);
+            let total_for_cred = utxo_stake.saturating_add(reward_balance);
+            if total_for_cred > 0 {
+                *pool_stake.entry(*delegated_pool).or_insert(0) += total_for_cred;
+            }
+        }
+        pool_stake
     }
 
     pub fn epoch_nonce_for_slot(&self, slot: u64) -> Hash32 {

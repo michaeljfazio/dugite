@@ -304,6 +304,7 @@ pub fn initial_era_history(
 /// - **Bulk sync (replay):** snapshot every `bulk_min_blocks` blocks AND `bulk_min_interval` elapsed
 pub struct SnapshotPolicy {
     /// Time between snapshots during normal operation (k * 2 seconds)
+    #[allow(dead_code)] // orphaned when the unwired `process_forward_blocks` was deleted
     pub normal_interval: std::time::Duration,
     /// Minimum blocks processed before snapshot during bulk sync
     pub bulk_min_blocks: u64,
@@ -351,11 +352,13 @@ impl SnapshotPolicy {
     }
 
     /// Record that blocks have been applied.
+    #[allow(dead_code)] // orphaned when the unwired `process_forward_blocks` was deleted
     pub fn record_blocks(&mut self, count: u64) {
         self.blocks_since_snapshot += count;
     }
 
     /// Check if a snapshot should be taken during normal (at-tip) operation.
+    #[allow(dead_code)] // orphaned when the unwired `process_forward_blocks` was deleted
     pub fn should_snapshot_normal(&self) -> bool {
         self.last_snapshot_time.elapsed() >= self.normal_interval
     }
@@ -372,6 +375,7 @@ impl SnapshotPolicy {
     }
 
     /// Mark that a snapshot was taken.
+    #[allow(dead_code)] // orphaned when the unwired `process_forward_blocks` was deleted
     pub fn snapshot_taken(&mut self) {
         self.last_snapshot_time = std::time::Instant::now();
         self.blocks_since_snapshot = 0;
