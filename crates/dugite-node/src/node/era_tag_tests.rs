@@ -111,9 +111,18 @@ pub(super) fn try_build_node(
     dir: &std::path::Path,
     storage: dugite_storage::StorageConfig,
 ) -> anyhow::Result<Node> {
+    try_build_node_for_magic(dir, storage, 42)
+}
+
+/// As [`try_build_node`] for the network `magic`.
+pub(super) fn try_build_node_for_magic(
+    dir: &std::path::Path,
+    storage: dugite_storage::StorageConfig,
+    magic: u64,
+) -> anyhow::Result<Node> {
     let config = NodeConfig {
         shelley_genesis_file: Some("shelley-genesis.json".into()),
-        network_magic: Some(42),
+        network_magic: Some(magic),
         ..NodeConfig::default()
     };
     Node::new(NodeArgs {
@@ -160,7 +169,7 @@ impl Harness {
         security_param: u64,
         storage: dugite_storage::StorageConfig,
     ) -> Self {
-        Self::new_with_genesis(pv_major, security_param, storage, |g| g).await
+        Self::new_with_genesis_magic(pv_major, security_param, storage, |g| g, 42).await
     }
 
     /// As [`Self::new_with`], with the Shelley genesis text passed through `edit`
@@ -171,6 +180,28 @@ impl Harness {
         security_param: u64,
         storage: dugite_storage::StorageConfig,
         edit: impl FnOnce(String) -> String,
+    ) -> Self {
+        Self::new_with_genesis_magic(pv_major, security_param, storage, edit, 42).await
+    }
+
+    /// As [`Self::new_with`] on the network `magic` (the era-history tables are
+    /// keyed by it).
+    pub(super) async fn new_with_magic(
+        pv_major: u64,
+        security_param: u64,
+        storage: dugite_storage::StorageConfig,
+        magic: u64,
+    ) -> Self {
+        Self::new_with_genesis_magic(pv_major, security_param, storage, |g| g, magic).await
+    }
+
+    /// Both of the above: genesis `edit` and network `magic`.
+    pub(super) async fn new_with_genesis_magic(
+        pv_major: u64,
+        security_param: u64,
+        storage: dugite_storage::StorageConfig,
+        edit: impl FnOnce(String) -> String,
+        magic: u64,
     ) -> Self {
         let _ = tracing_subscriber::fmt()
             .with_test_writer()
@@ -185,7 +216,8 @@ impl Harness {
             edit(shelley_genesis_json(pv_major, security_param)),
         )
         .expect("write genesis");
-        let node = build_node(dir.path(), storage);
+        let node = try_build_node_for_magic(dir.path(), storage, magic)
+            .expect("Node::new on a temp database");
 
         let (creds, vrf_keyhash) = pool_credentials();
 

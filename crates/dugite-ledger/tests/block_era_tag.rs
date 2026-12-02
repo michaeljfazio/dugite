@@ -187,7 +187,9 @@ fn upgrade_on_the_first_block_of_a_new_epoch_is_accepted() {
         Some((
             Era::Babbage,
             Era::Conway,
-            dugite_primitives::time::EpochNo(0)
+            // The era starts in the epoch of its first block (1), not in the
+            // epoch the ledger was in before the boundary (0).
+            dugite_primitives::time::EpochNo(1)
         ))
     );
 }
@@ -739,4 +741,45 @@ fn the_forger_capacity_is_that_of_the_ticked_ledger() {
             cur.max_block_ex_units.steps / 2
         )
     );
+}
+
+// -- The era-history transition epoch -----------------------------------------
+
+/// The epoch recorded for an era transition is the epoch the new era STARTS in
+/// (the epoch of the first block of the new era), not the epoch the ledger was
+/// in before the boundary. The node feeds `pending_era_transition` straight
+/// into `EraHistory::record_era_transition(new_era, epoch)`.
+#[test]
+fn pending_era_transition_names_the_epoch_the_new_era_starts_in() {
+    let mut ls = ledger_at(Era::Babbage, 8);
+    schedule_pv(&mut ls, 9);
+    let b = block(Era::Conway, EPOCH + 100, 2, tip_hash(&ls));
+    ls.apply_block(&b, BlockValidationMode::ValidateAll)
+        .expect("the due fork block applies");
+    let (prev, new, epoch) = ls.pending_era_transition.expect("a transition is pending");
+    assert_eq!((prev, new), (Era::Babbage, Era::Conway));
+    assert_eq!(ls.epoch.0, 1, "the block is in epoch 1");
+    assert_eq!(
+        epoch.0, 1,
+        "Conway starts in epoch 1, not in the old epoch 0"
+    );
+}
+
+/// A fork enacted at the SECOND skipped boundary is recorded at that boundary,
+/// not at the first one and not at the block's epoch. A Babbage ledger with a
+/// `TestConwayHardForkAtEpoch` trigger at epoch 2, and the next block in epoch 3.
+#[test]
+fn the_transition_epoch_is_the_first_skipped_boundary_that_adopts_the_era() {
+    let mut ls = ledger_at(Era::Babbage, 8);
+    ls.set_hard_fork_triggers([(Era::Conway, 2)].into_iter().collect());
+    let b = block(Era::Conway, 3 * EPOCH + 100, 2, tip_hash(&ls));
+    ls.apply_block(&b, BlockValidationMode::ValidateAll)
+        .expect("the fork block applies");
+    let (_, new, epoch) = ls.pending_era_transition.expect("a transition");
+    assert_eq!(new, Era::Conway);
+    assert_eq!(
+        epoch.0, 2,
+        "Conway starts at the trigger epoch 2, not 1 or 3"
+    );
+    assert_eq!(ls.era_transition_log.len(), 1, "the log carries it too");
 }

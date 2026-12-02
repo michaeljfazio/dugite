@@ -140,27 +140,65 @@ impl EraSummaryEntry {
     }
 
     /// Compute the end bound for this era at the given transition epoch.
-    /// Panics if `transition_epoch < self.start.epoch`.
-    fn compute_end_bound(&self, transition_epoch: u64) -> Bound {
-        debug_assert!(
-            transition_epoch >= self.start.epoch,
-            "transition epoch {} < start epoch {}",
+    ///
+    /// Errors when `transition_epoch < self.start.epoch` (an era cannot end
+    /// before it starts: Haskell's `mkUpperBound` takes a non-negative epoch
+    /// count) or when the bound does not fit in `u64`. This is a real error in
+    /// every build profile: a release build used to wrap (#1238).
+    fn compute_end_bound(&self, transition_epoch: u64) -> Result<Bound, InvalidTransition> {
+        let invalid = |reason: &'static str| InvalidTransition {
+            era: self.era,
+            start_epoch: self.start.epoch,
             transition_epoch,
-            self.start.epoch
-        );
-        let epochs_in_era = transition_epoch - self.start.epoch;
-        let slots_in_era = epochs_in_era * self.params.epoch_size;
-        let end_slot = self.start.slot + slots_in_era;
-        let time_delta_pico =
-            slots_in_era as u128 * self.params.slot_length_ms as u128 * 1_000_000_000;
-        let end_time_pico = self.start.time_pico + time_delta_pico;
-        Bound {
+            reason,
+        };
+        let epochs_in_era = transition_epoch
+            .checked_sub(self.start.epoch)
+            .ok_or_else(|| invalid("transition epoch precedes the era's start epoch"))?;
+        let slots_in_era = epochs_in_era
+            .checked_mul(self.params.epoch_size)
+            .ok_or_else(|| invalid("slot count overflows"))?;
+        let end_slot = self
+            .start
+            .slot
+            .checked_add(slots_in_era)
+            .ok_or_else(|| invalid("end slot overflows"))?;
+        let time_delta_pico = (slots_in_era as u128)
+            .checked_mul(self.params.slot_length_ms as u128 * 1_000_000_000)
+            .ok_or_else(|| invalid("end time overflows"))?;
+        let end_time_pico = self
+            .start
+            .time_pico
+            .checked_add(time_delta_pico)
+            .ok_or_else(|| invalid("end time overflows"))?;
+        Ok(Bound {
             time_pico: end_time_pico,
             slot: end_slot,
             epoch: transition_epoch,
-        }
+        })
     }
 }
+
+/// An era transition that cannot be recorded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidTransition {
+    pub era: Era,
+    pub start_epoch: u64,
+    pub transition_epoch: u64,
+    pub reason: &'static str,
+}
+
+impl fmt::Display for InvalidTransition {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "cannot end {:?} (starts at epoch {}) at epoch {}: {}",
+            self.era, self.start_epoch, self.transition_epoch, self.reason
+        )
+    }
+}
+
+impl std::error::Error for InvalidTransition {}
 
 // ---------------------------------------------------------------------------
 // EraHistory state machine
@@ -244,14 +282,18 @@ impl EraHistory {
     /// eras share epoch_size, slot_length, safe_zone from Shelley genesis).
     ///
     /// Panics if the entries are empty (invariant: always non-empty).
-    pub fn record_era_transition(&mut self, new_era: Era, transition_epoch: u64) {
+    pub fn record_era_transition(
+        &mut self,
+        new_era: Era,
+        transition_epoch: u64,
+    ) -> Result<(), InvalidTransition> {
         let current = self
             .entries
             .last_mut()
             .expect("EraHistory must be non-empty");
 
-        // Compute the end bound for the current era.
-        let end_bound = current.compute_end_bound(transition_epoch);
+        // Compute the end bound for the current era. Nothing is mutated on error.
+        let end_bound = current.compute_end_bound(transition_epoch)?;
 
         // Close the current era.
         current.end = Some(end_bound.clone());
@@ -267,6 +309,16 @@ impl EraHistory {
             end: None,
             params: new_params,
         });
+        Ok(())
+    }
+
+    /// The start epoch of the current (last, open) era.
+    pub fn current_era_start_epoch(&self) -> u64 {
+        self.entries
+            .last()
+            .expect("EraHistory must be non-empty")
+            .start
+            .epoch
     }
 
     /// The current (last, open) era.
@@ -783,11 +835,16 @@ mod tests {
 
         // Record: Shelley→Allegra at epoch 0 (instant), Allegra→Mary at epoch 0,
         // Mary→Alonzo at epoch 0, Alonzo→Babbage at epoch 3, Babbage→Conway at epoch 646
-        eh.record_era_transition(Era::Allegra, 0);
-        eh.record_era_transition(Era::Mary, 0);
-        eh.record_era_transition(Era::Alonzo, 0);
-        eh.record_era_transition(Era::Babbage, 3);
-        eh.record_era_transition(Era::Conway, 646);
+        eh.record_era_transition(Era::Allegra, 0)
+            .expect("valid transition");
+        eh.record_era_transition(Era::Mary, 0)
+            .expect("valid transition");
+        eh.record_era_transition(Era::Alonzo, 0)
+            .expect("valid transition");
+        eh.record_era_transition(Era::Babbage, 3)
+            .expect("valid transition");
+        eh.record_era_transition(Era::Conway, 646)
+            .expect("valid transition");
 
         assert_eq!(eh.len(), 7);
         assert_eq!(eh.current_era(), Era::Conway);
@@ -995,7 +1052,8 @@ mod tests {
         };
         let mut eh = EraHistory::from_genesis(byron_params, shelley_params, 10);
         // Close Shelley at epoch 20 and open Allegra
-        eh.record_era_transition(Era::Allegra, 20);
+        eh.record_era_transition(Era::Allegra, 20)
+            .expect("valid transition");
 
         // Allegra is the open era (epoch 20+), so slots in Allegra should work
         let (epoch, _) = eh.slot_to_epoch(SlotNo(2500)).unwrap();
@@ -1050,9 +1108,11 @@ mod tests {
         assert_eq!(byron_end.epoch, 208);
 
         // Now add Babbage and Conway transitions (matching current hardcoded values)
-        // In current code: Shelley covers 208..365, Babbage 365..517, Conway 517+
-        eh.record_era_transition(Era::Babbage, 365);
-        eh.record_era_transition(Era::Conway, 517);
+        // In current code: Shelley covers 208..365, Babbage 365..507, Conway 507+
+        eh.record_era_transition(Era::Babbage, 365)
+            .expect("valid transition");
+        eh.record_era_transition(Era::Conway, 507)
+            .expect("valid transition");
 
         let exports = eh.to_era_summary_exports();
         assert_eq!(exports.len(), 4); // Byron, Shelley, Babbage, Conway
@@ -1068,12 +1128,31 @@ mod tests {
         assert_eq!(babbage.start_slot, shelley_end.slot);
         assert_eq!(babbage.start_epoch, 365);
         let babbage_end = babbage.end.as_ref().unwrap();
-        assert_eq!(babbage_end.epoch, 517);
+        assert_eq!(babbage_end.epoch, 507);
 
         let conway = &exports[3];
         assert_eq!(conway.start_slot, babbage_end.slot);
-        assert_eq!(conway.start_epoch, 517);
+        assert_eq!(conway.start_epoch, 507);
         assert!(conway.end.is_none());
+    }
+
+    /// An era cannot end before it starts: a hard error in every build profile,
+    /// with the history left untouched (a release build used to wrap).
+    #[test]
+    fn recording_a_transition_before_the_era_start_is_an_error() {
+        let mut eh =
+            EraHistory::from_genesis(mainnet_byron_params(), mainnet_shelley_params(), 208);
+        let before = eh.clone();
+        let err = eh
+            .record_era_transition(Era::Allegra, 0)
+            .expect_err("epoch 0 precedes the Shelley start at 208");
+        assert_eq!(err.start_epoch, 208);
+        assert_eq!(err.transition_epoch, 0);
+        assert_eq!(eh.len(), before.len());
+        assert_eq!(eh.current_era(), Era::Shelley);
+        assert_eq!(eh.entries(), before.entries(), "nothing was mutated");
+        eh.record_era_transition(Era::Allegra, 208)
+            .expect("a zero-width Shelley is fine");
     }
 
     #[test]
@@ -1085,9 +1164,12 @@ mod tests {
             0, // instant Byron
         );
 
-        eh.record_era_transition(Era::Allegra, 0);
-        eh.record_era_transition(Era::Mary, 0);
-        eh.record_era_transition(Era::Alonzo, 0);
+        eh.record_era_transition(Era::Allegra, 0)
+            .expect("valid transition");
+        eh.record_era_transition(Era::Mary, 0)
+            .expect("valid transition");
+        eh.record_era_transition(Era::Alonzo, 0)
+            .expect("valid transition");
 
         // All zero-width eras start and end at origin
         for i in 0..4 {
@@ -1109,7 +1191,8 @@ mod tests {
         assert_eq!(offset, 0);
 
         // Close Alonzo at epoch 3, open Babbage
-        eh.record_era_transition(Era::Babbage, 3);
+        eh.record_era_transition(Era::Babbage, 3)
+            .expect("valid transition");
 
         // Slot at epoch 3 start = 3 * 86400 = 259200
         let (epoch, _) = eh.slot_to_epoch(SlotNo(259200)).unwrap();
@@ -1123,11 +1206,16 @@ mod tests {
 
         // Preview: Byron/Shelley/Allegra/Mary at epoch 0 (instant)
         // Alonzo 0→3, Babbage 3→646, Conway 646+
-        eh.record_era_transition(Era::Allegra, 0);
-        eh.record_era_transition(Era::Mary, 0);
-        eh.record_era_transition(Era::Alonzo, 0);
-        eh.record_era_transition(Era::Babbage, 3);
-        eh.record_era_transition(Era::Conway, 646);
+        eh.record_era_transition(Era::Allegra, 0)
+            .expect("valid transition");
+        eh.record_era_transition(Era::Mary, 0)
+            .expect("valid transition");
+        eh.record_era_transition(Era::Alonzo, 0)
+            .expect("valid transition");
+        eh.record_era_transition(Era::Babbage, 3)
+            .expect("valid transition");
+        eh.record_era_transition(Era::Conway, 646)
+            .expect("valid transition");
 
         let exports = eh.to_era_summary_exports();
         assert_eq!(exports.len(), 7);

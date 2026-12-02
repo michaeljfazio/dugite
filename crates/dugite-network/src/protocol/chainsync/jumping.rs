@@ -783,7 +783,8 @@ mod tests {
         let mut eh = EraHistory::from_genesis(p.clone(), p.clone(), 0);
         // Byron→Shelley instant, then Shelley closes at epoch 5 (slot 5000),
         // opening Allegra.
-        eh.record_era_transition(Era::Allegra, 5);
+        eh.record_era_transition(Era::Allegra, 5)
+            .expect("valid transition");
         eh
     }
 
