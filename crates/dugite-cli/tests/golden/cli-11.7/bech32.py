@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""bech32.py HRP HEX [m] -- print the BIP-173 bech32 encoding of HEX under HRP
-(bech32m when a third argument is given). Used by gen-subtx.sh to build
-malformed addresses that cardano-cli's own commands will not write."""
+"""bech32.py HRP HEX [m|pad] -- print the BIP-173 bech32 encoding of HEX under
+HRP. `m` encodes bech32m instead; `pad` sets the unused padding bits of the
+last data character to 1 (the checksum stays valid). Used by gen-subtx.sh to
+build malformed addresses that cardano-cli's own commands will not write."""
 import sys
 
 CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
@@ -37,8 +38,13 @@ def to_5bit(data):
 
 
 hrp, payload = sys.argv[1], bytes.fromhex(sys.argv[2])
-const = 0x2BC830A3 if len(sys.argv) > 3 else 1
+mode = sys.argv[3] if len(sys.argv) > 3 else ""
+const = 0x2BC830A3 if mode == "m" else 1
 data = to_5bit(payload)
+if mode == "pad":
+    unused = len(data) * 5 - len(payload) * 8
+    assert unused > 0, "payload length leaves no padding bits"
+    data[-1] |= (1 << unused) - 1
 pm = polymod(hrp_expand(hrp) + data + [0] * 6) ^ const
 checksum = [(pm >> 5 * (5 - i)) & 31 for i in range(6)]
 print(hrp + "1" + "".join(CHARSET[x] for x in data + checksum))

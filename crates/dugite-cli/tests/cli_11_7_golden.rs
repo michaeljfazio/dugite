@@ -476,7 +476,7 @@ fn sub_transaction_build_raw_refuses_bad_addresses() {
         })
         .collect();
     names.sort();
-    assert_eq!(names.len(), 15, "{names:?}");
+    assert_eq!(names.len(), 16, "{names:?}");
     for name in names {
         let args = std::fs::read_to_string(golden().join(format!("badaddr/{name}.args"))).unwrap();
         let out = dir.join(format!("{name}.raw"));

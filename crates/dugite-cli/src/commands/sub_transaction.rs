@@ -812,12 +812,19 @@ fn parse_value(s: &str) -> Result<(u64, MultiAsset)> {
 
 /// Decode BIP-173 bech32 (not bech32m), as the Haskell `bech32` library
 /// cardano-api uses does. Returns the lower-cased HRP and the data.
+///
+/// The data must re-encode to the same string: that refuses non-zero
+/// padding bits and surplus padding, which cardano-cli 11.7.0.0 refuses
+/// with `invalid address` (golden `badaddr/nonzero-padding`) but the
+/// `bech32` crate's byte iterator silently drops.
 fn bech32_strict(s: &str) -> Option<(String, Vec<u8>)> {
     let c = bech32::primitives::decode::CheckedHrpstring::new::<bech32::Bech32>(s).ok()?;
-    Some((
-        c.hrp().as_str().to_ascii_lowercase(),
-        c.byte_iter().collect(),
-    ))
+    let bytes: Vec<u8> = c.byte_iter().collect();
+    let again = bech32::encode::<bech32::Bech32>(c.hrp(), &bytes).ok()?;
+    if again != s.to_ascii_lowercase() {
+        return None;
+    }
+    Some((c.hrp().as_str().to_ascii_lowercase(), bytes))
 }
 
 /// cardano-cli's optparse error for an address its parser rejects.

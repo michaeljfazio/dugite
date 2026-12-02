@@ -7,9 +7,9 @@ Every expected output here was written by the real cardano-cli 11.7.0.0, the cli
 - `gen-certificates.sh` writes `keys/`, `certs/` and `bls/`.
 - `gen-subtx.sh` writes `subtx/`, `badaddr/` and `byron/`. It also replaces the `pay`, `pay2` and `byron` keys.
 
-To regenerate, run `CARDANO_CLI=/path/to/cardano-cli-11.7.0.0 ./gen-certificates.sh && ./gen-subtx.sh`. Keys are random, so a re-run changes every file.
+To regenerate, run `export CARDANO_CLI=/path/to/cardano-cli-11.7.0.0 && ./gen-certificates.sh && ./gen-subtx.sh`. Both scripts read `CARDANO_CLI`, so it must be exported, not set for the first command only. Keys are random, so a re-run changes every file.
 
-`bech32.py` builds the malformed addresses in `badaddr/`, because no cardano-cli command will write them.
+`bech32.py` builds the malformed addresses in `badaddr/` (bech32m and non-zero padding bits among them), because no cardano-cli command will write them.
 
 ## The keys are throwaway test keys
 
