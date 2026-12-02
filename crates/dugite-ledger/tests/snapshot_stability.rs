@@ -191,7 +191,12 @@ fn snapshot_format_hash_stability() {
     // `era_starts` (`Vec<(Era, EpochNo)>`, after `era`), the epoch each
     // crossed-into era started in. #1099 had taken 41 first; this layout is
     // both fields together, so it takes the next number.
-    const EXPECTED_HASH: &str = "96523131da92c22688906893269d0c6b7f5d7c0d7033a13c68007cafc457e8e8";
+    //
+    // #1163 — SNAPSHOT_VERSION 42 -> 43 (#1099 and #1323 took 41 and 42 first).
+    // `NativeScript::ScriptNOfK`'s threshold is an `i64`, not a `u32`. The
+    // fixture's reference script gained an `n of k` node with a negative
+    // threshold, so the width of that integer is inside this hash.
+    const EXPECTED_HASH: &str = "dbafb475a07152c799fe599b19f669e7c610a4ec56f2731ac2c9e0070857dea6";
 
     if EXPECTED_HASH == "COMPUTE_ON_FIRST_RUN" {
         panic!(
@@ -242,7 +247,7 @@ fn snapshot_format_hash_stability() {
 /// code, so pinning a version number to it would have been pinning noise.
 #[test]
 fn snapshot_hash_is_pinned_to_the_current_snapshot_version() {
-    const EXPECTED_SNAPSHOT_VERSION: u8 = 42;
+    const EXPECTED_SNAPSHOT_VERSION: u8 = 43;
 
     assert_eq!(
         dugite_ledger::LedgerState::snapshot_version(),

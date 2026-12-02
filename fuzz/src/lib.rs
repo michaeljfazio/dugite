@@ -157,6 +157,12 @@ impl<'a> Gen<'a> {
         u32::arbitrary(&mut self.u).unwrap_or(0)
     }
 
+    /// A signed 64-bit draw over the full range: negative values and values at or
+    /// above 2^32 are what a native script's `RequireMOf` threshold (`Int`) can hold.
+    pub fn i64(&mut self) -> i64 {
+        i64::arbitrary(&mut self.u).unwrap_or(0)
+    }
+
     /// Pick one of `n` alternatives, uniformly over the byte range.
     pub fn choice(&mut self, n: u8) -> u8 {
         self.byte() % n.max(1)
@@ -964,7 +970,7 @@ impl Gen<'_> {
             0 => NativeScript::ScriptPubkey(self.hash28().to_hash32_padded()),
             1 => NativeScript::ScriptAll(children(self)),
             2 => NativeScript::ScriptAny(children(self)),
-            3 => NativeScript::ScriptNOfK(self.u32(), children(self)),
+            3 => NativeScript::ScriptNOfK(self.i64(), children(self)),
             4 => NativeScript::InvalidBefore(SlotNo(self.u64())),
             _ => NativeScript::InvalidHereafter(SlotNo(self.u64())),
         }

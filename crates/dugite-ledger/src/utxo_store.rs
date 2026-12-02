@@ -95,7 +95,9 @@ fn decode_key(key: &Key) -> Option<TransactionInput> {
 ///   `ScriptRef::NativeScript` holding the script tree only.
 /// * 2: `ScriptRef::NativeScript` also holds the script's original bytes
 ///   (#1275), which its hash and its reference-script fee are taken over.
-pub const UTXO_STORE_SCHEMA_VERSION: u32 = 2;
+/// * 3: the threshold of a native `n of k` script is an `i64`, not a `u32`
+///   (#1163): a v2 value holding such a script would mis-deserialize.
+pub const UTXO_STORE_SCHEMA_VERSION: u32 = 3;
 
 /// Marker file in the store root holding [`UTXO_STORE_SCHEMA_VERSION`].
 pub const SCHEMA_FILE: &str = "UTXO_SCHEMA_VERSION";

@@ -67,8 +67,9 @@ fn deep_script_round_trips_through_bincode() {
     });
 }
 
-/// The serde wire format is the derived one: stored UTxO sets and snapshots written
-/// before the hand-written impls must still decode.
+/// The serde wire format is the derived one: the hand-written impls must not change it.
+/// The threshold is an `i64` (8 bytes) since SNAPSHOT_VERSION 41 / UTxO store schema 3
+/// (the reference's `RequireMOf !Int`); before that it was a `u32`.
 #[test]
 fn bincode_wire_format_is_unchanged() {
     let s = NativeScript::ScriptNOfK(
@@ -80,7 +81,7 @@ fn bincode_wire_format_is_unchanged() {
     );
     let mut want = Vec::new();
     want.extend_from_slice(&3u32.to_le_bytes()); // variant ScriptNOfK
-    want.extend_from_slice(&2u32.to_le_bytes()); // n
+    want.extend_from_slice(&2i64.to_le_bytes()); // n
     want.extend_from_slice(&2u64.to_le_bytes()); // child count
     want.extend_from_slice(&0u32.to_le_bytes()); // variant ScriptPubkey
                                                  // `Hash32` serialises as its 64-character hex string.
