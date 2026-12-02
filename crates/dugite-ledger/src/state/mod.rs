@@ -1180,6 +1180,37 @@ pub struct StakeDistributionState {
     pub stake_map: HashMap<Hash32, Lovelace>,
 }
 
+impl StakeDistributionState {
+    /// Add a UTxO output's coin to a credential's instant stake.
+    ///
+    /// cardano-ledger `Conway/State/Stake.hs` `applyUTxOConwayInstantStake`
+    /// (rev 95b369053fd3, lines 101-120): the update is `Map.alter` with
+    /// `keepOrDeleteCompact`, whose `Nothing` arm maps a zero `new` to `Nothing`
+    /// (no entry is created). The documented invariant (line 122) is "stake is
+    /// never zero". A zero-coin output therefore creates no entry.
+    pub(crate) fn add_stake(&mut self, cred: Hash32, coin: u64) {
+        if coin == 0 {
+            return;
+        }
+        *self.stake_map.entry(cred).or_insert(Lovelace(0)) += Lovelace(coin);
+    }
+
+    /// Subtract a spent UTxO output's coin from a credential's instant stake.
+    ///
+    /// Same rule as [`Self::add_stake`]: the `Just old` arm of
+    /// `keepOrDeleteCompact` maps a zero result to `Nothing`, i.e. the entry is
+    /// DELETED rather than left at zero. A credential with no entry is left
+    /// alone (a consistent state never spends stake it never added).
+    pub(crate) fn sub_stake(&mut self, cred: &Hash32, coin: u64) {
+        if let Some(stake) = self.stake_map.get_mut(cred) {
+            stake.0 = stake.0.saturating_sub(coin);
+            if stake.0 == 0 {
+                self.stake_map.remove(cred);
+            }
+        }
+    }
+}
+
 /// Cardano uses a "mark / set / go" snapshot model:
 /// - "mark" is the snapshot taken at the current epoch boundary
 /// - "set" is the snapshot from the previous epoch (used for leader election)

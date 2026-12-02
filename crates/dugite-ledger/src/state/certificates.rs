@@ -249,11 +249,6 @@ impl LedgerState {
         match cert {
             Certificate::StakeRegistration(credential) => {
                 let key = credential_to_hash(credential);
-                self.certs
-                    .stake_distribution
-                    .stake_map
-                    .entry(key)
-                    .or_insert(Lovelace(0));
                 self.certs.reward_accounts.entry(key).or_insert(Lovelace(0));
                 // Track script credentials so N2C query responses can set credential_type correctly.
                 if matches!(credential, Credential::Script(_)) {
@@ -300,11 +295,6 @@ impl LedgerState {
             } => {
                 // Conway cert tag 7: same behavior as StakeRegistration
                 let key = credential_to_hash(credential);
-                self.certs
-                    .stake_distribution
-                    .stake_map
-                    .entry(key)
-                    .or_insert(Lovelace(0));
                 self.certs.reward_accounts.entry(key).or_insert(Lovelace(0));
                 if matches!(credential, Credential::Script(_)) {
                     self.certs.script_stake_credentials.insert(key);
@@ -421,11 +411,6 @@ impl LedgerState {
                 ..
             } => {
                 let key = credential_to_hash(credential);
-                self.certs
-                    .stake_distribution
-                    .stake_map
-                    .entry(key)
-                    .or_insert(Lovelace(0));
                 self.certs.reward_accounts.entry(key).or_insert(Lovelace(0));
                 self.certs.delegations.insert(key, *pool_hash);
                 self.certs.total_stake_key_deposits += self.epochs.protocol_params.key_deposit.0;
@@ -556,11 +541,6 @@ impl LedgerState {
             } => {
                 let key = credential_to_hash(credential);
                 // Register stake credential
-                self.certs
-                    .stake_distribution
-                    .stake_map
-                    .entry(key)
-                    .or_insert(Lovelace(0));
                 self.certs.reward_accounts.entry(key).or_insert(Lovelace(0));
                 // Stake delegation
                 self.certs.delegations.insert(key, *pool_hash);
@@ -586,11 +566,6 @@ impl LedgerState {
             } => {
                 let key = credential_to_hash(credential);
                 // Register stake credential
-                self.certs
-                    .stake_distribution
-                    .stake_map
-                    .entry(key)
-                    .or_insert(Lovelace(0));
                 self.certs.reward_accounts.entry(key).or_insert(Lovelace(0));
                 // Vote delegation
                 Arc::make_mut(&mut self.gov.governance)
