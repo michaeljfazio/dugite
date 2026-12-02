@@ -1,0 +1,5 @@
+{
+    "type": "ConstitutionalCommitteeColdSigningKey_ed25519",
+    "description": "Constitutional Committee Cold Signing Key",
+    "cborHex": "5820e8e271d590b7821e51efec7f7872d872331bac1e6d42d74dc74bbc5ade572532"
+}

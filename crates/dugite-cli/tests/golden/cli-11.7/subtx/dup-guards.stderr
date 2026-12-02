@@ -1,0 +1,10 @@
+Command failed: sub-transaction build-raw
+Error: Duplicate guards: keyHash-83199a72be776319e602d791def4a14107498bf1512bc04cf0b33a22
+CallStack (from HasCallStack):
+  throwCliError, called at src/Cardano/CLI/EraBased/Transaction/SubTransaction/Run.hs:166:32 in cardano-cli-11.7.0.0-F4M4UEqkO4IKDDe9DnRbt5:Cardano.CLI.EraBased.Transaction.SubTransaction.Run
+  runSubTransactionBuildRawCmd, called at src/Cardano/CLI/EraBased/Transaction/SubTransaction/Run.hs:73:41 in cardano-cli-11.7.0.0-F4M4UEqkO4IKDDe9DnRbt5:Cardano.CLI.EraBased.Transaction.SubTransaction.Run
+  runSubTransactionCmds, called at src/Cardano/CLI/EraBased/Run.hs:60:5 in cardano-cli-11.7.0.0-F4M4UEqkO4IKDDe9DnRbt5:Cardano.CLI.EraBased.Run
+  runCmds, called at src/Cardano/CLI/EraBased/Run.hs:36:35 in cardano-cli-11.7.0.0-F4M4UEqkO4IKDDe9DnRbt5:Cardano.CLI.EraBased.Run
+  runAnyEraCommand, called at src/Cardano/CLI/Run.hs:56:5 in cardano-cli-11.7.0.0-F4M4UEqkO4IKDDe9DnRbt5:Cardano.CLI.Run
+  runClientCommand, called at app/cardano-cli.hs:58:14 in cardano-cli-11.7.0.0-7ur6co9puikAPJvOMXjvQI-cardano-cli:Main
+

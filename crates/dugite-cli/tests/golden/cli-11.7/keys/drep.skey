@@ -1,0 +1,5 @@
+{
+    "type": "DRepSigningKey_ed25519",
+    "description": "Delegated Representative Signing Key",
+    "cborHex": "5820cebd5ff6ec5e58a9b9eb7069821ffea805d8ad15c66db62e1a7357b43967c093"
+}

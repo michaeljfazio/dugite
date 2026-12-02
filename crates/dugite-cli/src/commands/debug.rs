@@ -58,6 +58,31 @@ enum DebugSubcommand {
         #[command(subcommand)]
         command: DebugTransactionSubcommand,
     },
+    /// Certificate commands
+    Certificate {
+        #[command(subcommand)]
+        command: DebugCertificateSubcommand,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum DebugCertificateSubcommand {
+    /// Print a certificate.
+    View {
+        /// Format certificate view output to JSON (default).
+        #[arg(long = "output-json", conflicts_with = "output_yaml")]
+        output_json: bool,
+        /// Format certificate view output to YAML.
+        #[arg(long = "output-yaml")]
+        output_yaml: bool,
+        /// Optional output file. Default is to write to stdout.
+        #[arg(long = "out-file", value_name = "FILEPATH")]
+        out_file: Option<PathBuf>,
+        /// Input filepath of the certificate. Use `-` to read from standard
+        /// input.
+        #[arg(long = "certificate-file", value_name = "FILEPATH")]
+        certificate_file: PathBuf,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -95,6 +120,16 @@ impl DebugCmd {
                     tx_file,
                     ..
                 } => cmd_view(output_yaml, out_file.as_deref(), tx_body_file, tx_file),
+            },
+            DebugSubcommand::Certificate { command } => match command {
+                DebugCertificateSubcommand::View {
+                    output_yaml,
+                    out_file,
+                    certificate_file,
+                    ..
+                } => {
+                    super::cert_view::run_view(&certificate_file, output_yaml, out_file.as_deref())
+                }
             },
         }
     }

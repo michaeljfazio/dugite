@@ -1,0 +1,15 @@
+Pool registration:
+  pool params:
+    bls key:
+      blsPossessionProof: b894e89b140afcf7e586f72ea5402036882c50d1b02e9af093b652c73d2fff0c1a1d0a444fdf1f22ded50a617792a52a
+      blsPubKey: b5fef6607d283606f6baf5678f562dcc25e704f419a9736450b7ef0cdc0e1cec2750652313a79a4549be7bb8d051505a07125489f6095264118d8a236344a67363ce76c79510b842271c7f32ff6be2c621d08f067c8fcb75dead94987bf5b589
+    cost: 340000000
+    margin: 1/20
+    metadata: null
+    owners:
+    - de798a883255564bcdf1a8537049d13868955156587101e656e5c509
+    pledge: 1000
+    pool id: pool1pc7mxrddjkqahnjkd6xncr2cyulses5n5827x7t2eu6lzlsl00n
+    relays: []
+    reward account: stake_test1ur08nz5gxf24vj7d7x59xuzf6yux39232ev8zq0x2mju2zgm73w92
+    vrf key hash: 855a234e281bfe976d7b273479cfb21b440c1c74e3fc97bcc6605667ec0aaea3

@@ -1,0 +1,5 @@
+{
+    "type": "Certificate",
+    "description": "DRep Key Retirement Certificate",
+    "cborHex": "83118200581c0aed1b84109d5690eb5e43fefa329dac43ec02245bfeb39903d29e2f1a1dcd6500"
+}

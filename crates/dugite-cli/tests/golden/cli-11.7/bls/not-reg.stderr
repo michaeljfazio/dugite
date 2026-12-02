@@ -1,0 +1,10 @@
+Command failed: stake-pool bls-registration-certificate
+Error: certs/pool-retire.cert is not a stake pool registration certificate
+CallStack (from HasCallStack):
+  $, called at src/Cardano/CLI/EraBased/StakePool/Run.hs:176:77 in cardano-cli-11.7.0.0-F4M4UEqkO4IKDDe9DnRbt5:Cardano.CLI.EraBased.StakePool.Run
+  runStakePoolBlsRegistrationCertificateCmd, called at src/Cardano/CLI/EraBased/StakePool/Run.hs:66:50 in cardano-cli-11.7.0.0-F4M4UEqkO4IKDDe9DnRbt5:Cardano.CLI.EraBased.StakePool.Run
+  runStakePoolCmds, called at src/Cardano/CLI/EraBased/Run.hs:58:5 in cardano-cli-11.7.0.0-F4M4UEqkO4IKDDe9DnRbt5:Cardano.CLI.EraBased.Run
+  runCmds, called at src/Cardano/CLI/EraBased/Run.hs:36:35 in cardano-cli-11.7.0.0-F4M4UEqkO4IKDDe9DnRbt5:Cardano.CLI.EraBased.Run
+  runAnyEraCommand, called at src/Cardano/CLI/Run.hs:56:5 in cardano-cli-11.7.0.0-F4M4UEqkO4IKDDe9DnRbt5:Cardano.CLI.Run
+  runClientCommand, called at app/cardano-cli.hs:58:14 in cardano-cli-11.7.0.0-7ur6co9puikAPJvOMXjvQI-cardano-cli:Main
+

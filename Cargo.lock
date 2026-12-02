@@ -1478,6 +1478,7 @@ dependencies = [
  "bech32",
  "blake2 0.10.6",
  "blake2b_simd",
+ "blst",
  "bs58",
  "chrono",
  "clap",

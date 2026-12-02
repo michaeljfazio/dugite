@@ -1,0 +1,5 @@
+{
+    "type": "Certificate",
+    "description": "Vote Delegation Certificate",
+    "cborHex": "83098200581cde798a883255564bcdf1a8537049d13868955156587101e656e5c5098201581cd441227553a0f1a965fee7d60a0f724b368dd1bddbc208730fccebcf"
+}
