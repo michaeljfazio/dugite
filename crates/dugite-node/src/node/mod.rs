@@ -3285,6 +3285,56 @@ impl Node {
         cs.set_ledger_can_reach_origin(can);
     }
 
+    /// Re-anchor the `LedgerSeq` on `ls` when it cannot reconstruct `ls`, so a
+    /// block applied next that fails can be undone instead of ending the process.
+    ///
+    /// `undo_failed_block_apply` rebuilds the pre-block state from the seq's tip;
+    /// when the seq is incoherent (#985) or its tip is not the ledger tip, that
+    /// is impossible and the only safe move left is `exit(1)`. The block that
+    /// finds the seq in that state need not be a bug of its sender's making: any
+    /// invalid block (a peer's, with a valid header) that arrives before the next
+    /// valid block has re-anchored the seq would take the node down. The live
+    /// ledger IS the pre-block state, so anchoring on it before the apply costs
+    /// one `clone_without_utxos` and makes the failure recoverable, which is
+    /// what the self-heal after a successful apply does one block later (#1300).
+    ///
+    /// The caller holds the ledger write guard (`ls`); only the seq lock is
+    /// taken here, in the documented ledger-before-seq order.
+    pub(crate) async fn ensure_failed_apply_is_undoable(&self, ls: &LedgerState) {
+        {
+            let seq = self.ledger_seq.read().await;
+            if ls.failed_apply_is_undoable(&seq) {
+                return;
+            }
+        }
+        let mut seq = self.ledger_seq.write().await;
+        // Re-check under the write lock: nothing else moves the seq while the
+        // ledger guard is held, but the check is cheap and keeps this honest.
+        if ls.failed_apply_is_undoable(&seq) {
+            return;
+        }
+        // ERROR, and counted: Haskell throws `CriticalInvariantViolation` when
+        // its LedgerSeq breaks an invariant (`LedgerDB/V2/Forker.hs`); here the
+        // node can carry on, but the path that advanced the ledger without
+        // re-anchoring is a bug that has to be found.
+        self.metrics
+            .ledger_seq_unusable_reanchors
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        error!(
+            ledger_tip = ?ls.tip.point,
+            seq_tip = ?seq.tip_point(),
+            seq_incoherent = seq.is_incoherent(),
+            "LedgerSeq cannot reconstruct the ledger tip before a block apply — \
+             re-anchoring on the live ledger so a failed apply can be undone. Some \
+             path advanced the ledger without re-anchoring the LedgerSeq; please \
+             report this with the preceding log context"
+        );
+        seq.reset_anchor(ls.clone_without_utxos());
+        drop(seq);
+        // The anchor moved: re-publish the Origin-reachability answer.
+        self.publish_ledger_can_reach_origin().await;
+    }
+
     /// Convenience: re-publish the view by taking the read lock and
     /// constructing from current state. Used by call sites that no
     /// longer hold the write lock when they want to refresh the view
@@ -7570,6 +7620,10 @@ impl Node {
                             // acquiring ledger_seq (same invariant as Fix A).
                             let fork_delta = {
                                 let mut ls = self.ledger_state.write().await;
+                                // The rollback above can answer `true` without
+                                // consulting the seq (target slot equals the ledger
+                                // slot, or lies below the immutable tip).
+                                self.ensure_failed_apply_is_undoable(&ls).await;
                                 // #733: per-block apply horizon snapshot at
                                 // the pre-block ledger tip (one-shot).
                                 ls.phase2_apply_horizon =
@@ -8410,6 +8464,7 @@ impl Node {
         }
         let (delta, deferred_items) = {
             let mut ls = self.ledger_state.write().await;
+            self.ensure_failed_apply_is_undoable(&ls).await;
             // #733: per-block apply horizon snapshot at the pre-block
             // ledger tip (one-shot, conservative — sound across HF windows).
             ls.phase2_apply_horizon = if matches!(validation_mode, BlockValidationMode::ValidateAll)
@@ -11632,6 +11687,7 @@ impl Node {
                         None
                     };
                     // Issue #653 — relief-worker scheduling.
+                    self.ensure_failed_apply_is_undoable(&ls).await;
                     let apply_result = tokio::task::block_in_place(|| {
                         ls.apply_block_with_delta(&block, BlockValidationMode::ValidateAll)
                     });
@@ -11870,6 +11926,8 @@ mod era_tag_tests;
 mod forge_era_tests;
 #[cfg(test)]
 mod header_envelope_tests;
+#[cfg(test)]
+mod ledger_seq_undo_tests;
 #[cfg(test)]
 mod rollback_window_tests;
 #[cfg(test)]

@@ -395,6 +395,11 @@ pub struct NodeMetrics {
     /// investigated (#669); without it the warn-and-return handler is
     /// indistinguishable from a network silence.
     pub block_apply_failures: AtomicU64,
+    /// Times the LedgerSeq could not reconstruct the ledger tip before a block
+    /// apply and was re-anchored on the live ledger. Every increment is an
+    /// unmarked advance of the ledger that missed `reanchor_ledger_seq`: a
+    /// bug to find (the counterpart of Haskell's `CriticalInvariantViolation`).
+    pub ledger_seq_unusable_reanchors: AtomicU64,
     /// Cumulative number of fetched blocks that were stored in the ChainDB but
     /// SKIPPED at ledger apply because they did not connect to the ledger tip
     /// (`prev_hash != ledger.tip`).  Out-of-order pipelined blocks bump this
@@ -833,6 +838,7 @@ impl NodeMetrics {
             transactions_validated: AtomicU64::new(0),
             transactions_rejected: AtomicU64::new(0),
             block_apply_failures: AtomicU64::new(0),
+            ledger_seq_unusable_reanchors: AtomicU64::new(0),
             fetched_blocks_not_connecting: AtomicU64::new(0),
             peers_connected: AtomicU64::new(0),
             peers_outbound: AtomicU64::new(0),
@@ -1705,6 +1711,14 @@ impl NodeMetrics {
                  A rising value means the chain has stalled at the offending block; \
                  inspect logs for the structured ERROR with peer and tx context.",
                 &self.block_apply_failures,
+            ),
+            (
+                "dugite_ledger_seq_unusable_reanchors_total",
+                "Block applies that found the LedgerSeq unable to reconstruct the ledger \
+                 tip and re-anchored it first. Any non-zero value means some path advanced \
+                 the ledger without re-anchoring the seq; report it with the WARN/ERROR \
+                 context.",
+                &self.ledger_seq_unusable_reanchors,
             ),
             (
                 "dugite_phase1_divergences_counted_total",
