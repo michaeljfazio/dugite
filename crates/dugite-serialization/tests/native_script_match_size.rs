@@ -253,7 +253,7 @@ fn ref_script_output(script: &[u8]) -> Vec<u8> {
 
 /// `(body, witness set, aux data or None)` for a transaction carrying `script` at `site`.
 fn parts(script: &[u8], site: Site) -> (Vec<u8>, Vec<u8>, Option<Vec<u8>>) {
-    let mut body = vec![0xa3, 0x00, 0x80, 0x01];
+    let mut body = vec![0xa4, 0x00, 0x80, 0x01];
     let mut wits = vec![0xa0];
     let mut aux = None;
     match site {
@@ -279,7 +279,7 @@ fn parts(script: &[u8], site: Site) -> (Vec<u8>, Vec<u8>, Option<Vec<u8>>) {
             aux = Some(a);
         }
     }
-    body.extend_from_slice(&[0x02, 0x00]);
+    body.extend_from_slice(&[0x02, 0x00, 0x03, 0x00]); // fee, then the Shelley-required ttl (#1219)
     (body, wits, aux)
 }
 

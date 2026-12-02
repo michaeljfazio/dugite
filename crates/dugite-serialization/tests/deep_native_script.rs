@@ -75,7 +75,7 @@ fn deep_indefinite_script_bytes(depth: usize) -> Vec<u8> {
 
 /// Wire tx for `era_id` (1 Shelley .. 7 Dijkstra) whose witness set carries `script`.
 fn tx_bytes(era_id: u16, script: &[u8]) -> Vec<u8> {
-    let body = [0xa3, 0x00, 0x80, 0x01, 0x80, 0x02, 0x00];
+    let body = [0xa4, 0x00, 0x80, 0x01, 0x80, 0x02, 0x00, 0x03, 0x00];
     // witness set `{1: [script]}`
     let mut ws = vec![0xa1, 0x01, 0x81];
     ws.extend_from_slice(script);

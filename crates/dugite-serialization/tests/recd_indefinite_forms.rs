@@ -125,7 +125,18 @@ fn gov_action_id(form: Form) -> Vec<u8> {
 
 /// A tx body `{0: [], 1: [], 2: 0, <extra>}` (inputs and outputs empty, fee 0).
 fn body(extra: &[(u8, Vec<u8>)]) -> Vec<u8> {
-    let mut b = vec![0xa3 + extra.len() as u8, 0x00, 0x80, 0x01, 0x80, 0x02, 0x00];
+    // `3: 0` (ttl) is REQUIRED in a Shelley body (#1219), so it is always present.
+    let mut b = vec![
+        0xa4 + extra.len() as u8,
+        0x00,
+        0x80,
+        0x01,
+        0x80,
+        0x02,
+        0x00,
+        0x03,
+        0x00,
+    ];
     for (k, v) in extra {
         b.push(*k);
         b.extend_from_slice(v);
@@ -166,9 +177,9 @@ struct Case {
 
 fn body_with_value(value: Vec<u8>) -> Vec<u8> {
     let out = cat(&[&[0xa2, 0x00], &addr(), &[0x01], &value]);
-    let mut b = vec![0xa3, 0x00, 0x80, 0x01, 0x81];
+    let mut b = vec![0xa4, 0x00, 0x80, 0x01, 0x81];
     b.extend(out);
-    b.extend([0x02, 0x00]);
+    b.extend([0x02, 0x00, 0x03, 0x00]);
     b
 }
 
@@ -760,7 +771,11 @@ fn pre_conway_certificates_credentials_and_mir_accept_indefinite_arrays() {
 fn tx_inputs_and_witnesses_accept_indefinite_arrays_in_every_era() {
     for (era_id, era) in [(1u16, 2u8), (3, 4), (4, 5), (5, 6), (6, 7)] {
         let txin = rec(Form::After, &[bstr(&[0xaa; 32]), vec![0x00]]);
-        let b = cat(&[&[0xa3, 0x00, 0x81], &txin, &[0x01, 0x80, 0x02, 0x00]]);
+        let b = cat(&[
+            &[0xa4, 0x00, 0x81],
+            &txin,
+            &[0x01, 0x80, 0x02, 0x00, 0x03, 0x00],
+        ]);
         let wit = rec(Form::After, &[bstr(&[0x01; 32]), bstr(&[0x02; 64])]);
         let w = cat(&[&[0xa1, 0x00, 0x81], &wit]);
         let envelope = if era_id <= 3 {

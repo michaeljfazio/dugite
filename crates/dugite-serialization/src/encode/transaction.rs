@@ -3686,6 +3686,8 @@ mod tests {
         genesis_hash[..28].fill(7);
 
         let body = TransactionBody {
+            // ttl is required in a Shelley body (#1219).
+            ttl: Some(dugite_primitives::time::SlotNo(1000)),
             update: Some(UpdateProposal {
                 proposed_updates: vec![(Hash::from_bytes(genesis_hash), ppu)],
                 epoch: 42,
