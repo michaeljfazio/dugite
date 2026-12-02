@@ -62,7 +62,7 @@
 //!   0 : [* transaction_input],      ; inputs
 //!   1 : [* transaction_output],     ; outputs
 //!   2 : coin,                       ; fee
-//!   ? 3 : uint,                     ; TTL (slot)
+//!   3 : uint,                       ; TTL (slot), REQUIRED in Shelley (optional from Allegra)
 //!   ? 4 : [* certificate],          ; certificates
 //!   ? 5 : withdrawals,              ; withdrawals
 //!   ? 6 : update,                   ; update proposals
@@ -428,6 +428,15 @@ pub(crate) fn decode_shelley_header_inner(
 /// are HARD-REJECTED, matching Haskell cardano-ledger's per-era SparseKeyed
 /// `bodyFields` catch-all (`invalidField n -> invalidKey -> cborError`). The
 /// reject is un-gated (no `ifDecoderVersionAtLeast`). See #31-E.
+///
+/// Key 3 (`ttl`) is REQUIRED here: cardano-ledger-shelley 1.20.0.1
+/// `Shelley/TxBody.hs` L136-144 lists `(3, "ttl")` in the `SparseKeyed`
+/// required-field list (`[(0,"inputs"),(1,"outputs"),(2,"fee"),(3,"ttl")]`),
+/// and `decodeSparse` (cardano-ledger-binary `Decoding/Coders.hs` L557-559,
+/// L642-653) fails with "field ttl with key 3, not decoded." when it is absent.
+/// There is no decoder-version gate. Allegra and later (`ofield` for key 3) keep
+/// it optional, and they do not come through this function: only the Shelley era
+/// tag (HFC index 1) does. See #1219.
 fn decode_shelley_tx_body(r: &mut Reader<'_>) -> Result<TransactionBody, SerializationError> {
     let mut inputs: Vec<TransactionInput> = Vec::new();
     let mut outputs: Vec<TransactionOutput> = Vec::new();
@@ -513,11 +522,20 @@ fn decode_shelley_tx_body(r: &mut Reader<'_>) -> Result<TransactionBody, Seriali
         }
     }
 
+    // Required-key check (Haskell `decodeSparse` -> `unusedRequiredKeys`). Keys 0-2 sit in
+    // the same required list but this decoder still defaults them; only the ttl
+    // divergence of #1219 is closed here.
+    let ttl = ttl.ok_or_else(|| {
+        SerializationError::CborDecode(
+            "Shelley tx body: field ttl with key 3, not decoded.".to_string(),
+        )
+    })?;
+
     Ok(TransactionBody {
         inputs,
         outputs,
         fee,
-        ttl,
+        ttl: Some(ttl),
         certificates,
         withdrawals,
         auxiliary_data_hash,
@@ -1868,13 +1886,15 @@ mod tests {
         for _ in 0..n_txs {
             // Minimal tx body: map with fee(key=2) and inputs(key=0) and outputs(key=1)
             // {0: [], 1: [], 2: 1000000}
-            let mut tb = vec![0xa3]; // map(3)
+            let mut tb = vec![0xa4]; // map(4)
             tb.extend(&cbor_uint(0)); // key 0
             tb.push(0x80); // array(0) inputs
             tb.extend(&cbor_uint(1)); // key 1
             tb.push(0x80); // array(0) outputs
             tb.extend(&cbor_uint(2)); // key 2
             tb.extend(&cbor_uint(1_000_000)); // fee
+            tb.extend(&cbor_uint(3)); // key 3: ttl is required in Shelley (#1219)
+            tb.extend(&cbor_uint(1000));
             tx_bodies.extend(&tb);
 
             // Empty witness set: {}
@@ -2070,7 +2090,20 @@ mod tests {
     /// Build a Shelley block carrying one tx with an arbitrary body-map content
     /// inserted after the mandatory keys 0/1/2. `extra_entries` is appended
     /// directly to the body map and the map header is updated to match.
+    ///
+    /// Key 3 (`ttl`) is REQUIRED in a Shelley body (#1219), so this appends `3 => 1000`
+    /// after `extra_entries`. Use [`shelley_block_with_tx_body_no_ttl`] to supply key 3
+    /// yourself or to omit it.
     fn shelley_block_with_tx_body(extra_entries: &[u8], extra_count: usize) -> Vec<u8> {
+        let mut with_ttl = extra_entries.to_vec();
+        with_ttl.extend(cbor_uint(3));
+        with_ttl.extend(cbor_uint(1000));
+        shelley_block_with_tx_body_no_ttl(&with_ttl, extra_count + 1)
+    }
+
+    /// As [`shelley_block_with_tx_body`] but adds nothing: the body is exactly keys 0/1/2
+    /// plus `extra_entries`.
+    fn shelley_block_with_tx_body_no_ttl(extra_entries: &[u8], extra_count: usize) -> Vec<u8> {
         let _ = make_shelley_block(1); // sanity-check helper signature
                                        // Rebuild the block manually instead of patching offsets.
 
@@ -2108,8 +2141,31 @@ mod tests {
         let mut extra = Vec::new();
         extra.extend(cbor_uint(3));
         extra.extend(cbor_uint(42));
-        let block = decode_shelley_block(&shelley_block_with_tx_body(&extra, 1)).unwrap();
+        let block = decode_shelley_block(&shelley_block_with_tx_body_no_ttl(&extra, 1)).unwrap();
         assert_eq!(block.transactions[0].body.ttl, Some(SlotNo(42)));
+    }
+
+    /// #1219: a Shelley-era body without key 3 is a decode error. Haskell
+    /// `Shelley/TxBody.hs` L136-144 lists `(3, "ttl")` as required (cardano-ledger-shelley
+    /// 1.20.0.1); `decodeSparse` fails "field ttl with key 3, not decoded.".
+    #[test]
+    fn shelley_body_without_ttl_is_rejected() {
+        let bytes = shelley_block_with_tx_body_no_ttl(&[], 0);
+        let err = decode_shelley_block(&bytes).unwrap_err().to_string();
+        assert!(err.contains("ttl"), "unexpected error: {err}");
+        let err = decode_shelley_block_minimal(&bytes)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ttl"), "unexpected error: {err}");
+    }
+
+    /// The same body bytes under the ALLEGRA era tag decode: from Allegra key 3 is an
+    /// `ofield` (`Allegra/TxBody.hs` L202-209), absent means `invalidHereafter = SNothing`.
+    #[test]
+    fn allegra_body_without_ttl_is_accepted() {
+        let bytes = shelley_block_with_tx_body_no_ttl(&[], 0);
+        let block = crate::decode::era_allegra::decode_allegra_block(&bytes).unwrap();
+        assert_eq!(block.transactions[0].body.ttl, None);
     }
 
     #[test]
@@ -2612,13 +2668,15 @@ mod tests {
         // tx_bodies = array(1)[ minimal body ]
         out.push(0x81); // array(1)
                         // {0: [], 1: [], 2: 1_000_000}
-        out.push(0xa3);
+        out.push(0xa4);
         out.extend(cbor_uint(0));
         out.push(0x80);
         out.extend(cbor_uint(1));
         out.push(0x80);
         out.extend(cbor_uint(2));
         out.extend(cbor_uint(1_000_000));
+        out.extend(cbor_uint(3)); // ttl: required in Shelley (#1219)
+        out.extend(cbor_uint(1000));
         // tx_witnesses = array(1)[ ws_cbor ]
         out.push(0x81);
         out.extend_from_slice(ws_cbor);
@@ -2858,7 +2916,7 @@ mod tests {
         block.extend_from_slice(&template[1..header_only_end]);
         block.push(0x81); // tx_bodies array(1)
                           // body: {0: [], 1: [out], 2: fee}
-        block.push(0xa3);
+        block.push(0xa4);
         block.extend(cbor_uint(0));
         block.push(0x80);
         block.extend(cbor_uint(1));
@@ -2866,6 +2924,8 @@ mod tests {
         block.extend(&out);
         block.extend(cbor_uint(2));
         block.extend(cbor_uint(1));
+        block.extend(cbor_uint(3)); // ttl: required in Shelley (#1219)
+        block.extend(cbor_uint(1000));
         // ws and aux
         block.push(0x81);
         block.push(0xa0);
@@ -2904,7 +2964,7 @@ mod tests {
         let mut block = vec![0x84];
         block.extend_from_slice(&template[1..header_only_end]);
         block.push(0x81); // array(1) tx_bodies
-        block.push(0xa3);
+        block.push(0xa4);
         block.extend(cbor_uint(0));
         block.push(0x80);
         block.extend(cbor_uint(1));
@@ -2912,6 +2972,8 @@ mod tests {
         block.extend(&out);
         block.extend(cbor_uint(2));
         block.extend(cbor_uint(0));
+        block.extend(cbor_uint(3)); // ttl: required in Shelley (#1219)
+        block.extend(cbor_uint(1000));
         block.push(0x81);
         block.push(0xa0);
         block.push(0xa0);
@@ -2937,7 +2999,7 @@ mod tests {
         let mut block = vec![0x84];
         block.extend_from_slice(&template[1..header_only_end]);
         block.push(0x81);
-        block.push(0xa3);
+        block.push(0xa4);
         block.extend(cbor_uint(0));
         block.push(0x80);
         block.extend(cbor_uint(1));
@@ -2945,6 +3007,8 @@ mod tests {
         block.extend(&out);
         block.extend(cbor_uint(2));
         block.extend(cbor_uint(0));
+        block.extend(cbor_uint(3)); // ttl: required in Shelley (#1219)
+        block.extend(cbor_uint(1000));
         block.push(0x81);
         block.push(0xa0);
         block.push(0xa0);
@@ -2964,13 +3028,15 @@ mod tests {
         let mut block = vec![0x84];
         block.extend_from_slice(&template[1..header_only_end]);
         block.push(0x81); // 1 tx
-        block.push(0xa3);
+        block.push(0xa4);
         block.extend(cbor_uint(0));
         block.push(0x80);
         block.extend(cbor_uint(1));
         block.push(0x80);
         block.extend(cbor_uint(2));
         block.extend(cbor_uint(0));
+        block.extend(cbor_uint(3)); // ttl: required in Shelley
+        block.extend(cbor_uint(1000));
         block.push(0x81); // ws array(1)
         block.push(0xa0);
         // aux_data_set = map(1) {0 => aux}
@@ -3063,13 +3129,15 @@ mod tests {
         // [body, ws, is_valid_bool, aux_or_null]
         let mut tx = vec![0x84];
         // body = {0: [], 1: [], 2: 1_000_000}
-        tx.push(0xa3);
+        tx.push(0xa4);
         tx.extend(cbor_uint(0));
         tx.push(0x80);
         tx.extend(cbor_uint(1));
         tx.push(0x80);
         tx.extend(cbor_uint(2));
         tx.extend(cbor_uint(1_000_000));
+        tx.extend(cbor_uint(3)); // ttl: required in Shelley (#1219)
+        tx.extend(cbor_uint(1000));
         // ws = {}
         tx.push(0xa0);
         // is_valid = true
@@ -3126,13 +3194,15 @@ mod tests {
     fn shelley_standalone_tx_is_valid_non_bool_skipped() {
         // Replace is_valid with uint(0) — decoder must skip and treat as valid.
         let mut tx = vec![0x84];
-        tx.push(0xa3);
+        tx.push(0xa4);
         tx.extend(cbor_uint(0));
         tx.push(0x80);
         tx.extend(cbor_uint(1));
         tx.push(0x80);
         tx.extend(cbor_uint(2));
         tx.extend(cbor_uint(0));
+        tx.extend(cbor_uint(3)); // ttl: required in Shelley (#1219)
+        tx.extend(cbor_uint(1000));
         tx.push(0xa0); // ws
         tx.extend(cbor_uint(0)); // is_valid as uint instead of bool
         tx.push(0xf6); // null aux

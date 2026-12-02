@@ -1001,6 +1001,8 @@ mod tests {
             }],
             outputs: vec![],
             fee: Lovelace(200_000),
+            // ttl is required in a Shelley body (#1219).
+            ttl: Some(dugite_primitives::time::SlotNo(1000)),
             certificates: vec![cert.clone()],
             ..Default::default()
         };
