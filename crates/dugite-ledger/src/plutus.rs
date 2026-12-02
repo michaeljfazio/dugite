@@ -331,23 +331,15 @@ pub fn capture_phase2_work_item(
     }
 }
 
-/// When `DUGITE_PHASE2_DUMP_DIR` is set, write the exact CEK inputs of a tx to
-/// `<dir>/phase2-divergence-tx<idx>-<txid>.json` so a Phase-2 evaluation
-/// divergence (on-chain `is_valid=false` but dugite says the scripts pass — a
-/// `ValidationTagMismatch`) can be reproduced byte-for-byte offline. No-op when
-/// the env var is unset, so it is safe to leave wired in permanently.
-pub fn maybe_dump_phase2_divergence(item: &Phase2WorkItem) {
-    let dir = match std::env::var("DUGITE_PHASE2_DUMP_DIR") {
-        Ok(d) if !d.is_empty() => d,
-        _ => return,
-    };
+/// The self-contained JSON document `maybe_dump_phase2_divergence` writes.
+fn phase2_divergence_doc(item: &Phase2WorkItem) -> serde_json::Value {
     let hex = |b: &[u8]| -> String { b.iter().map(|x| format!("{x:02x}")).collect() };
     let pairs: Vec<serde_json::Value> = item
         .utxo_pairs
         .iter()
         .map(|(i, o)| serde_json::json!({ "input": hex(i), "output": hex(o) }))
         .collect();
-    let doc = serde_json::json!({
+    serde_json::json!({
         "tx_idx": item.tx_idx,
         "is_valid": item.is_valid,
         "tx_cbor": hex(&item.tx_cbor),
@@ -360,12 +352,31 @@ pub fn maybe_dump_phase2_divergence(item: &Phase2WorkItem) {
         // replay must guess the version and can misclassify the divergence
         // (wrong variant -> spurious budget / builtin failures).
         "protocol_major": item.protocol_major,
+        // The tx's real era (HFC era index). Phase-2 decodes the tx and its
+        // resolved outputs under this era's grammar and applies its era-gated
+        // translation rules (e.g. the Babbage PlutusV1 reference-input
+        // refusal), so a replay WITHOUT it re-probes newest-first and can
+        // reproduce a different verdict than the node produced.
+        "era": item.era.to_era_index(),
         // dugite SlotConfig -> dugite_uplc SlotConfig mapping (see apply.rs).
         "sc_network_start_unix_seconds": item.slot_config.zero_time / 1_000,
         "sc_slot_zero_offset": item.slot_config.zero_slot,
         "sc_slot_length_ms": item.slot_config.slot_length,
         "sc_safe_zone_horizon_slot": item.slot_config.safe_zone_horizon_slot,
-    });
+    })
+}
+
+/// When `DUGITE_PHASE2_DUMP_DIR` is set, write the exact CEK inputs of a tx to
+/// `<dir>/phase2-divergence-tx<idx>-<txid>.json` so a Phase-2 evaluation
+/// divergence (on-chain `is_valid=false` but dugite says the scripts pass — a
+/// `ValidationTagMismatch`) can be reproduced byte-for-byte offline. No-op when
+/// the env var is unset, so it is safe to leave wired in permanently.
+pub fn maybe_dump_phase2_divergence(item: &Phase2WorkItem) {
+    let dir = match std::env::var("DUGITE_PHASE2_DUMP_DIR") {
+        Ok(d) if !d.is_empty() => d,
+        _ => return,
+    };
+    let doc = phase2_divergence_doc(item);
     // Key the filename on a content hash of the tx so distinct divergences
     // across different blocks accumulate instead of overwriting each other
     // (the per-block `tx_idx` repeats every block). Same tx -> same file.
@@ -1030,7 +1041,7 @@ pub fn has_plutus_scripts(tx: &Transaction) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use dugite_primitives::hash::Hash32;
 
@@ -3071,5 +3082,250 @@ mod tests {
             "V2 script returning non-Unit must NOT be blocked by presence of a V3 script: {:?}",
             result.err()
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // The tx era must reach phase-2 as the REAL era (not the newest era the
+    // bytes happen to decode as). A Babbage-era transaction decodes as Conway
+    // too; the probe used to label it Conway, which relaxed the PlutusV1
+    // reference-input restriction.
+    //
+    // Haskell (cardano-ledger-babbage 1.15.0.1, rev 95b369053fd3):
+    //   Babbage/TxInfo.hs:365-369, the PlutusV1 instance:
+    //     refInputs = txBody ^. referenceInputsTxBodyL
+    //     unless (Set.null refInputs) $ Left (ReferenceInputsNotSupported refInputs)
+    //   Conway's own V1 instance (Conway/TxInfo.hs:431-437) translates every
+    //   reference input with `transTxInInfoV1` and DISCARDS the result.
+    // -----------------------------------------------------------------------
+
+    /// A V1 spend (datum-hash locked) transaction carrying one reference input,
+    /// as the CBOR a Babbage or Conway block would carry. Returns
+    /// `(tx_cbor, utxo_set, tx)` with `tx.era` left for the caller to set.
+    pub(crate) fn build_v1_tx_with_reference_input(
+        era: dugite_primitives::era::Era,
+    ) -> (Transaction, crate::utxo::UtxoSet) {
+        use dugite_primitives::address::{Address, EnterpriseAddress};
+        use dugite_primitives::credentials::Credential;
+        use dugite_primitives::hash::Hash28;
+        use dugite_primitives::network::NetworkId;
+        use dugite_primitives::transaction::{OutputDatum, TransactionInput, TransactionOutput};
+        use dugite_primitives::value::Value;
+        use minicbor::Encoder;
+
+        let script_cbor =
+            build_script_cbor("(program 1.0.0 (lam _ (lam _ (lam _ (con unit ())))))");
+        let mut tagged = vec![0x01u8];
+        tagged.extend_from_slice(&script_cbor);
+        let script_hash = *dugite_primitives::hash::blake2b_224(&tagged).as_bytes();
+        // Unit datum `d87980` (Constr 0 []) and its hash.
+        let datum_cbor = [0xd8u8, 0x79, 0x80];
+        let datum_hash = dugite_primitives::hash::blake2b_256(&datum_cbor);
+
+        let spent_hash = [0x31u8; 32];
+        let ref_hash = [0x32u8; 32];
+
+        let mut buf = Vec::new();
+        let mut enc = Encoder::new(&mut buf);
+        enc.array(4).expect("infallible");
+        // body {0: [spent], 1: [out], 2: fee, 18: [ref]}
+        enc.map(4).expect("infallible");
+        enc.u8(0).expect("infallible");
+        enc.array(1).expect("infallible");
+        enc.array(2).expect("infallible");
+        enc.bytes(&spent_hash).expect("infallible");
+        enc.u8(0).expect("infallible");
+        enc.u8(1).expect("infallible");
+        enc.array(1).expect("infallible");
+        enc.map(2).expect("infallible");
+        enc.u8(0).expect("infallible");
+        enc.bytes(&{
+            let mut a = vec![0x61u8];
+            a.extend_from_slice(&[0xBBu8; 28]);
+            a
+        })
+        .expect("infallible");
+        enc.u8(1).expect("infallible");
+        enc.u32(9_000_000).expect("infallible");
+        enc.u8(2).expect("infallible");
+        enc.u32(1_000_000).expect("infallible");
+        enc.u8(18).expect("infallible");
+        enc.array(1).expect("infallible");
+        enc.array(2).expect("infallible");
+        enc.bytes(&ref_hash).expect("infallible");
+        enc.u8(0).expect("infallible");
+        // witnesses {3: [v1 script], 4: [datum], 5: [redeemer]}
+        enc.map(3).expect("infallible");
+        enc.u8(3).expect("infallible");
+        enc.array(1).expect("infallible");
+        enc.bytes(&script_cbor).expect("infallible");
+        enc.u8(4).expect("infallible");
+        enc.array(1).expect("infallible");
+        enc.writer_mut().extend_from_slice(&datum_cbor);
+        enc.u8(5).expect("infallible");
+        enc.array(1).expect("infallible");
+        enc.array(4).expect("infallible");
+        enc.u8(0).expect("infallible");
+        enc.u8(0).expect("infallible");
+        enc.tag(minicbor::data::Tag::new(121)).expect("infallible");
+        enc.array(0).expect("infallible");
+        enc.array(2).expect("infallible");
+        enc.u64(2_000_000).expect("infallible");
+        enc.u64(14_000_000).expect("infallible");
+        enc.bool(true).expect("infallible");
+        enc.null().expect("infallible");
+
+        let mut utxo_set = crate::utxo::UtxoSet::new();
+        let spent = TransactionInput {
+            transaction_id: Hash32::from_bytes(spent_hash),
+            index: 0,
+        };
+        utxo_set.insert(
+            spent.clone(),
+            TransactionOutput {
+                address: Address::Enterprise(EnterpriseAddress {
+                    network: NetworkId::Mainnet,
+                    payment: Credential::Script(Hash28::from_bytes(script_hash)),
+                }),
+                value: Value::lovelace(10_000_000),
+                datum: OutputDatum::DatumHash(datum_hash),
+                script_ref: None,
+                is_legacy: false,
+                raw_cbor: None,
+            },
+        );
+        let reference = TransactionInput {
+            transaction_id: Hash32::from_bytes(ref_hash),
+            index: 0,
+        };
+        utxo_set.insert(
+            reference.clone(),
+            TransactionOutput {
+                address: Address::Enterprise(EnterpriseAddress {
+                    network: NetworkId::Mainnet,
+                    payment: Credential::VerificationKey(Hash28::from_bytes([0xCC; 28])),
+                }),
+                value: Value::lovelace(2_000_000),
+                datum: OutputDatum::None,
+                script_ref: None,
+                is_legacy: false,
+                raw_cbor: None,
+            },
+        );
+
+        let mut tx = Transaction::empty_with_hash(Hash32::ZERO);
+        tx.era = era;
+        tx.raw_cbor = Some(buf);
+        tx.body.inputs = vec![spent];
+        tx.body.reference_inputs = vec![reference];
+        tx.witness_set.plutus_v1_scripts = vec![script_cbor];
+        (tx, utxo_set)
+    }
+
+    /// Babbage: ANY reference input fails a V1 translation
+    /// (`ReferenceInputsNotSupported`), a `CollectErrors` rejection.
+    #[test]
+    fn test_babbage_v1_script_with_reference_input_fails_translation() {
+        let (tx, utxo_set) = build_v1_tx_with_reference_input(dugite_primitives::era::Era::Babbage);
+        let result = evaluate_plutus_scripts(
+            &tx,
+            &utxo_set,
+            None,
+            (14_000_000, 2_000_000),
+            &SlotConfig::preview(),
+            8,
+        );
+        match result {
+            Err(PlutusError::CollectError(msg)) => assert!(
+                msg.contains("ReferenceInputsNotSupported"),
+                "the Haskell error is ReferenceInputsNotSupported, got: {msg}"
+            ),
+            other => panic!("a Babbage V1 tx with a reference input must fail: {other:?}"),
+        }
+    }
+
+    /// Conway keeps whatever it did: the same shape translates (the reference
+    /// input is translated, then discarded) and the always-succeeds script passes.
+    #[test]
+    fn test_conway_v1_script_with_reference_input_still_passes() {
+        let (tx, utxo_set) = build_v1_tx_with_reference_input(dugite_primitives::era::Era::Conway);
+        let result = evaluate_plutus_scripts(
+            &tx,
+            &utxo_set,
+            None,
+            (14_000_000, 2_000_000),
+            &SlotConfig::preview(),
+            9,
+        );
+        assert!(
+            result.is_ok(),
+            "Conway V1 + reference input is unchanged: {:?}",
+            result.err()
+        );
+    }
+
+    /// The work item the block-apply loop captures for `tx` (parallel path).
+    #[cfg(feature = "parallel-verification")]
+    fn captured_item(tx: &Transaction, utxo_set: &crate::utxo::UtxoSet, pv: u32) -> Phase2WorkItem {
+        capture_phase2_work_item(
+            0,
+            tx,
+            utxo_set,
+            None,
+            (14_000_000, 2_000_000),
+            SlotConfig::preview(),
+            pv,
+        )
+    }
+
+    /// Block apply defaults to the parallel path
+    /// (`capture_phase2_work_item` -> `run_phase2_parallel`), NOT to the
+    /// sequential `evaluate_plutus_scripts`: the real era has to survive the
+    /// capture and reach the PlutusV1 reference-input rule there too.
+    #[cfg(feature = "parallel-verification")]
+    #[test]
+    fn test_parallel_path_babbage_v1_reference_input_fails_translation() {
+        let (tx, utxo_set) = build_v1_tx_with_reference_input(dugite_primitives::era::Era::Babbage);
+        let item = captured_item(&tx, &utxo_set, 8);
+        assert_eq!(item.era, dugite_primitives::era::Era::Babbage);
+        let outcomes = run_phase2_parallel(vec![item]);
+        match &outcomes[0].result {
+            Err(PlutusError::CollectError(msg)) => assert!(
+                msg.contains("ReferenceInputsNotSupported"),
+                "the Haskell error is ReferenceInputsNotSupported, got: {msg}"
+            ),
+            other => panic!("parallel path: Babbage V1 + reference input must fail: {other:?}"),
+        }
+    }
+
+    #[cfg(feature = "parallel-verification")]
+    #[test]
+    fn test_parallel_path_conway_v1_reference_input_still_passes() {
+        let (tx, utxo_set) = build_v1_tx_with_reference_input(dugite_primitives::era::Era::Conway);
+        let outcomes = run_phase2_parallel(vec![captured_item(&tx, &utxo_set, 9)]);
+        assert!(
+            outcomes[0].result.is_ok(),
+            "parallel path: Conway V1 + reference input is unchanged: {:?}",
+            outcomes[0].result
+        );
+    }
+
+    /// A divergence dump must carry the era, or an offline replay re-probes
+    /// newest-first and can reproduce a different verdict than the node did.
+    #[cfg(feature = "parallel-verification")]
+    #[test]
+    fn test_divergence_dump_records_the_real_era() {
+        for era in [
+            dugite_primitives::era::Era::Alonzo,
+            dugite_primitives::era::Era::Babbage,
+            dugite_primitives::era::Era::Conway,
+        ] {
+            let (tx, utxo_set) = build_v1_tx_with_reference_input(era);
+            let doc = phase2_divergence_doc(&captured_item(&tx, &utxo_set, 8));
+            assert_eq!(
+                doc["era"].as_u64(),
+                Some(u64::from(era.to_era_index())),
+                "{era:?}"
+            );
+        }
     }
 }

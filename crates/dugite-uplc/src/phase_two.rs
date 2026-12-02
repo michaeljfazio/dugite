@@ -297,9 +297,11 @@ pub fn eval_phase_two_raw<O: RedeemerObserver>(
 
 /// [`eval_phase_two_raw`] for a transaction whose era the caller knows.
 ///
-/// `era = Some(Era::Dijkstra)` decodes the transaction (and so its native scripts and
-/// reference scripts) under Dijkstra's grammar, which alone accepts native-script tag 6.
-/// `None` and every other era keep the newest-first Conway/Babbage/Alonzo probe.
+/// `era = Some(era)` decodes the transaction under THAT era's grammar and labels it with
+/// that era, which is what the script-context builder gates on (Alonzo's lenient V1
+/// Byron handling, Babbage's V1 reference-input restriction, Dijkstra's native-script
+/// tag 6). `None` keeps the newest-first Conway/Babbage/Alonzo probe for tools that do
+/// not know the era; see [`decode_tx_multi_era`].
 #[allow(clippy::too_many_arguments)]
 pub fn eval_phase_two_raw_for_era<O: RedeemerObserver>(
     era: Option<dugite_primitives::era::Era>,
@@ -514,7 +516,12 @@ pub(crate) fn decode_phase_two_inputs(
                 // (#730/#733).  Strictness for NEWLY CREATED outputs is
                 // enforced when the creating tx itself is decoded, not
                 // here.
-                if output_era_id >= 6 {
+                //
+                // Alonzo (era 4) is retried too: its array-only decoder
+                // rejects the map-shaped output that dugite re-encodes for a
+                // genesis-seeded UTxO (`raw_cbor: None`, e.g. an initial-funds
+                // or Byron-bootstrap output spent by an Alonzo tx).
+                if output_era_id == 4 || output_era_id >= 6 {
                     dugite_serialization::decode_transaction_output(5, output_cbor)
                         .map_err(|_| first_err)
                 } else {
@@ -535,32 +542,35 @@ pub(crate) fn decode_phase_two_inputs(
     })
 }
 
-/// Attempt to decode `tx_cbor` as a Conway/Babbage/Alonzo transaction.
+/// Decode `tx_cbor` as a transaction of the era the caller knows it is in.
 ///
-/// We try post-Alonzo eras in newest-first order because (a) at-tip txs are
-/// nearly always Conway today and (b) Conway accepts the strictest CDDL, so
-/// a successful Conway decode is the strongest era signal. If every era
-/// rejects the bytes, we surface the **last** (= oldest-era / least-strict)
-/// decoder's error, which is the most likely to describe a real malformedness
-/// rather than an era mismatch.
+/// The era is the ledger's, never inferred from the bytes. A Babbage-era
+/// transaction also decodes as a Conway one, so a newest-first probe labelled it
+/// Conway and the script-context builder (which gates on `Transaction::era`)
+/// applied Conway's relaxed PlutusV1 rules to it. In Haskell the `EraPlutusTxInfo`
+/// instance is a type parameter, fixed by the era of the ledger state the tx is
+/// applied in (`collectPlutusScriptsWithContext`, `Alonzo/Plutus/Evaluate.hs`), so
+/// a tx in a Babbage block always gets Babbage's rules.
+///
+/// Every production caller passes `Some(era)` (`dugite-ledger`'s
+/// `evaluate_plutus_scripts` and the parallel work items both pass `tx.era`).
+/// `None` is only for tools that do not know the era (the diagnostic
+/// `eval_phase_two_raw` entry point, the replay binary, examples); it keeps the
+/// newest-first Conway/Babbage/Alonzo probe and, like any probe, may mislabel a
+/// Babbage transaction.
 fn decode_tx_multi_era(
     era: Option<dugite_primitives::era::Era>,
     tx_cbor: &[u8],
 ) -> Result<Transaction, PhaseTwoError> {
-    // A Dijkstra tx is decoded as Dijkstra: its `raw_cbor` is Conway-shaped, and decoding
-    // it as Conway would refuse tag 6 (Dijkstra-only native script). The resolved outputs
-    // follow the tx's era via `era_id_for_outputs`.
-    if era == Some(dugite_primitives::era::Era::Dijkstra) {
-        return dugite_serialization::decode_transaction_for_era(
-            dugite_primitives::era::Era::Dijkstra,
-            tx_cbor,
-        )
-        .map_err(|e| PhaseTwoError::TxDecode(format!("era=Dijkstra: {e}")));
+    // Dijkstra's raw_cbor is Conway-shaped, and decoding it as Conway would refuse
+    // tag 6 (Dijkstra-only native script); the resolved outputs follow the tx's era
+    // via `era_id_for_outputs`. `decode_transaction_for_era` handles every era.
+    if let Some(era) = era {
+        return dugite_serialization::decode_transaction_for_era(era, tx_cbor)
+            .map_err(|e| PhaseTwoError::TxDecode(format!("era={era:?}: {e}")));
     }
-    // Era ids in dispatch order: Conway, Babbage, Alonzo. (Dijkstra shares
-    // Conway's wire shape; the conway decoder accepts both — we don't need to
-    // try id=7 separately.) Plutus is impossible in Allegra/Mary/Shelley/Byron
-    // so we never attempt those.
+    // Era ids in dispatch order: Conway, Babbage, Alonzo. Plutus is impossible in
+    // Allegra/Mary/Shelley/Byron so we never attempt those.
     let mut last_err: Option<String> = None;
     for era_id in [6u16, 5, 4] {
         match dugite_serialization::decode_transaction(era_id, tx_cbor) {
@@ -691,6 +701,41 @@ mod tests {
         assert_eq!(decoded.tx.era, Era::Conway);
         assert_eq!(decoded.tx.body.fee.0, 123_456);
         assert!(decoded.utxos.is_empty());
+    }
+
+    /// The tx is labelled with the era the CALLER names, never with the newest
+    /// era its bytes decode as: the same bytes are Babbage with `Some(Babbage)`
+    /// and Conway with `Some(Conway)`; only the era-less probe picks Conway.
+    #[test]
+    fn decode_phase_two_inputs_labels_the_tx_with_the_callers_era() {
+        let tx_cbor = minimal_conway_tx_cbor();
+        for era in [Era::Alonzo, Era::Babbage, Era::Conway] {
+            let decoded = decode_phase_two_inputs(Some(era), &tx_cbor, &[], None).expect("decode");
+            assert_eq!(decoded.tx.era, era, "the real era must survive the decode");
+        }
+        let probed = decode_phase_two_inputs(None, &tx_cbor, &[], None).expect("decode");
+        assert_eq!(
+            probed.tx.era,
+            Era::Conway,
+            "the era-less probe is newest-first"
+        );
+    }
+
+    /// A genesis-seeded UTxO (`raw_cbor: None`) is re-encoded as a MAP-shaped
+    /// output whatever era the spending tx is in. An Alonzo tx resolves its
+    /// outputs through the array-only Alonzo decoder, which rejects that map;
+    /// the Babbage retry must therefore cover era 4 as well as era 6+.
+    #[test]
+    fn decode_phase_two_inputs_alonzo_tx_accepts_map_shaped_genesis_output() {
+        let tx_cbor = minimal_conway_tx_cbor();
+        let utxos = vec![(
+            make_input_cbor(0x11, 0),
+            make_conway_map_output_cbor(1_000_000),
+        )];
+        let decoded = decode_phase_two_inputs(Some(Era::Alonzo), &tx_cbor, &utxos, None)
+            .expect("an Alonzo tx must resolve a map-shaped output via the Babbage retry");
+        assert_eq!(decoded.tx.era, Era::Alonzo);
+        assert_eq!(decoded.utxos[0].1.value.coin.0, 1_000_000);
     }
 
     #[test]
