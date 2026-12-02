@@ -137,13 +137,14 @@ flowchart LR
     G -.- RD["Reward Distribution<br/>(epoch N)"]
 ```
 
-### Snapshot Establishment
+### Which snapshot judges a header
 
-After a node starts, the snapshots are not immediately trustworthy for block production:
+A header is judged against the pool distribution Haskell's `protocolLedgerView` would hold for its slot:
 
-- **`snapshots_established`** requires at least **3 live (post-replay) epoch transitions** before returning true. This ensures that all three snapshot positions (mark, set, go) have been populated by the running node with precise stake calculations.
-- **Replay-built snapshots** may contain approximate stake values due to differences in reward calculation during fast replay versus live operation. These are sufficient for validation but not authoritative for forging.
-- **VRF leader eligibility failures are non-fatal** until snapshots are fully established. During the establishment period, a pool may fail leader checks because the stake distribution in the snapshot does not yet reflect the true on-chain state. The node logs these failures but continues normal operation.
+- A header in the ledger's own epoch reads **set** (Haskell's `nesPd`, the post-rotation distribution).
+- A header in the epoch after the ledger's (the ledger has not ticked yet) reads **mark**, the pre-rotation snapshot that becomes `set` at the boundary (Haskell `TICKF`: `pd' = ssStakeMarkPoolDistr`).
+- The issuer's pool stake, total active stake and registered VRF key hash all come from that one snapshot. A pool absent from it is refused (`VRFKeyUnknown`); there is no fallback to live pool registration.
+- In strict mode a VRF output over the leader threshold is refused (`VRFLeaderValueTooBig`). There is no warm-up exemption: Haskell has none. Overlay slots (TPraos, `d > 0`) are judged by the genesis-delegate schedule and never reach the stake check.
 
 ### Reward Calculation and Distribution
 

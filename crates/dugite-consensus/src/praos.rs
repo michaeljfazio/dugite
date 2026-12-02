@@ -235,12 +235,6 @@ pub struct OuroborosPraos {
     /// When false (during initial sync), VRF/KES/opcert failures are non-fatal.
     /// When true (caught up to chain tip), verification failures reject blocks.
     pub strict_verification: bool,
-    /// Whether stake snapshots have been correctly established.
-    /// After snapshot load, the mark/set/go snapshots may have drifted pool_stake
-    /// values. It takes 3 epoch transitions for all snapshots to be rebuilt with
-    /// correct stake distributions. When false, VRF leader eligibility failures
-    /// are non-fatal even in strict mode.
-    pub snapshots_established: bool,
     /// Lightweight checkpoints: static map of (block_number → expected_header_hash).
     /// Checked during header validation — if a block's number matches a checkpoint
     /// but its hash doesn't, the header is rejected (anti-eclipse defense).
@@ -294,7 +288,6 @@ impl OuroborosPraos {
             max_kes_evolutions: MAX_KES_EVOLUTIONS,
             tip: Tip::origin(),
             strict_verification: false,
-            snapshots_established: false,
             checkpoints: HashMap::new(),
             max_major_prot_ver,
             opcert_counters: HashMap::new(),
@@ -318,7 +311,6 @@ impl OuroborosPraos {
             max_kes_evolutions: MAX_KES_EVOLUTIONS,
             tip: Tip::origin(),
             strict_verification: false,
-            snapshots_established: false,
             checkpoints: HashMap::new(),
             max_major_prot_ver,
             opcert_counters: HashMap::new(),
@@ -344,7 +336,6 @@ impl OuroborosPraos {
             max_kes_evolutions,
             tip: Tip::origin(),
             strict_verification: false,
-            snapshots_established: false,
             checkpoints: HashMap::new(),
             max_major_prot_ver,
             opcert_counters: HashMap::new(),
@@ -943,7 +934,22 @@ impl OuroborosPraos {
                 };
                 if !is_leader {
                     let sigma_display = info.relative_stake_f64();
-                    if self.strict_verification && self.snapshots_established {
+                    // Fatal in strict mode with NO warm-up exemption. Haskell
+                    // `doValidateVRFSignature` (ouroboros-consensus
+                    // `Protocol/Praos.hs` L599-600, release-5.4.0.1) is
+                    //   checkLeaderNatValue vrfLeaderVal sigma f
+                    //     ?! VRFLeaderValueTooBig (bvValue vrfLeaderVal) sigma f
+                    // and TPraos `praosVrfChecks` (cardano-protocol-tpraos
+                    // `Rules/Overlay.hs` L212-214) is the same
+                    // `checkLeaderValue ... ?! VRFLeaderValueTooBig`. Neither
+                    // has an early-epoch, snapshot-age or "established" gate.
+                    // The threshold formula itself is `checkLeaderValue` in
+                    // cardano-protocol `Protocol/TPraos/BlockHeader.hs` L384-404
+                    // (cardano-ledger 95b369053f).
+                    // Overlay slots never reach here: they return above, judged
+                    // by the genesis-delegate schedule (`Overlay.hs` L263-274),
+                    // which does not consult stake.
+                    if self.strict_verification {
                         return Err(ConsensusError::InvalidBlock(format!(
                             "VRF leader eligibility check failed: slot={}, sigma={}, proto={}",
                             header.slot.0, sigma_display, header.protocol_version.major,
@@ -2005,6 +2011,30 @@ mod tests {
         }
     }
 
+    /// A 64-byte VRF output whose Praos leader value is under the threshold at
+    /// 100% relative stake for the default active-slot coefficient.
+    ///
+    /// The leader check is fatal in strict mode (Haskell `VRFLeaderValueTooBig`
+    /// has no warm-up exemption), so a header that is meant to pass strict
+    /// validation must be one the pool could really have been elected for.
+    /// Found by search over constant outputs: an all-zero output hashes to an
+    /// arbitrary leader value, not a small one.
+    fn elected_vrf_output_at_full_stake() -> Vec<u8> {
+        let (f_num, f_den) = OuroborosPraos::new(11).active_slot_coeff_rational;
+        (0u8..=255)
+            .map(|n| vec![n; 64])
+            .find(|output| {
+                dugite_crypto::vrf::check_leader_value_full_rational(
+                    &crate::slot_leader::vrf_leader_value(output),
+                    1,
+                    1,
+                    f_num,
+                    f_den,
+                )
+            })
+            .expect("some 64-byte output is elected at full stake")
+    }
+
     /// Create a valid test header at the given slot.
     ///
     /// Uses Praos-legal sizes for all structural fields (issue #539):
@@ -2018,7 +2048,7 @@ mod tests {
             issuer_vkey: vec![1u8; 32],
             vrf_vkey: vec![2u8; 32],
             vrf_result: dugite_primitives::block::VrfOutput {
-                output: vec![0u8; 64],
+                output: elected_vrf_output_at_full_stake(),
                 proof: vec![0u8; 80],
             },
             nonce_vrf_output: vec![],
@@ -5083,6 +5113,105 @@ mod tests {
             .is_ok());
     }
 
+    // ---- The leader-value check is fatal, and never runs on overlay slots ----
+
+    /// An issuer with zero relative stake: no VRF output can be elected.
+    fn zero_stake_issuer_info_for(header: &BlockHeader) -> BlockIssuerInfo {
+        BlockIssuerInfo {
+            vrf_keyhash: blake2b_256(&header.vrf_vkey),
+            pool_stake: 0,
+            total_active_stake: 1_000_000,
+        }
+    }
+
+    /// Haskell `VRFLeaderValueTooBig` (`Protocol/Praos.hs` L599-600) is fatal
+    /// with no warm-up exemption: strict mode refuses a leader value over the
+    /// threshold on a non-overlay slot, with a fresh engine (no snapshot age).
+    #[test]
+    fn strict_mode_refuses_a_leader_value_over_the_threshold() {
+        let mut praos = OuroborosPraos::new(11);
+        praos.set_strict_verification(true);
+        let header = make_valid_header(100);
+        let info = zero_stake_issuer_info_for(&header);
+        let result = praos.validate_header_full(
+            &header,
+            SlotNo(200),
+            Some(&info),
+            None,
+            ValidationMode::Replay,
+            Some(9),
+            None,
+        );
+        assert!(
+            matches!(&result, Err(ConsensusError::InvalidBlock(m)) if m.contains("leader eligibility")),
+            "expected the leader-eligibility refusal, got {result:?}"
+        );
+    }
+
+    /// The same header with an elected stake passes, so the refusal above is the
+    /// stake and not another check.
+    #[test]
+    fn strict_mode_accepts_a_leader_value_under_the_threshold() {
+        let mut praos = OuroborosPraos::new(11);
+        praos.set_strict_verification(true);
+        let header = make_valid_header(100);
+        let info = pool_issuer_info_for(&header);
+        praos
+            .validate_header_full(
+                &header,
+                SlotNo(200),
+                Some(&info),
+                None,
+                ValidationMode::Replay,
+                Some(9),
+                None,
+            )
+            .expect("elected at full stake");
+    }
+
+    /// Non-strict mode still logs and continues (sync-time tolerance).
+    #[test]
+    fn non_strict_mode_tolerates_a_leader_value_over_the_threshold() {
+        let mut praos = OuroborosPraos::new(11);
+        let header = make_valid_header(100);
+        let info = zero_stake_issuer_info_for(&header);
+        praos
+            .validate_header_full(
+                &header,
+                SlotNo(200),
+                Some(&info),
+                None,
+                ValidationMode::Replay,
+                Some(9),
+                None,
+            )
+            .expect("non-strict");
+    }
+
+    /// An overlay slot is judged by the genesis-delegate schedule (Haskell
+    /// `Overlay.hs` L263-274), not stake: the same zero-stake issuer info that
+    /// the test above refuses on a pool slot is never consulted on an active
+    /// overlay slot.
+    #[test]
+    fn overlay_slot_does_not_run_the_stake_check() {
+        let mut praos = OuroborosPraos::new(11);
+        praos.set_strict_verification(true);
+        let header = make_valid_header(100);
+        let ctx = make_overlay_ctx_active_at_slot_100(&header);
+        let info = zero_stake_issuer_info_for(&header);
+        praos
+            .validate_header_full(
+                &header,
+                SlotNo(200),
+                Some(&info),
+                Some(&ctx),
+                ValidationMode::Replay,
+                Some(9),
+                None,
+            )
+            .expect("an active overlay slot is not stake-checked");
+    }
+
     // ---- Site :687 — Pool VRF key binding (Praos path) -------------------
 
     #[test]
@@ -5154,7 +5283,6 @@ mod tests {
     fn issue_539_pool_short_vrf_output_strict_rejects() {
         let mut praos = OuroborosPraos::new(11);
         praos.set_strict_verification(true);
-        praos.snapshots_established = true;
         let mut header = make_valid_header(100);
         header.vrf_result.output = vec![0u8; 63]; // wrong size: need 64
         let info = pool_issuer_info_for(&header);
@@ -5177,7 +5305,6 @@ mod tests {
     fn issue_539_pool_long_vrf_output_strict_rejects() {
         let mut praos = OuroborosPraos::new(11);
         praos.set_strict_verification(true);
-        praos.snapshots_established = true;
         let mut header = make_valid_header(100);
         header.vrf_result.output = vec![0u8; 65]; // wrong size: need 64
         let info = pool_issuer_info_for(&header);

@@ -1447,3 +1447,120 @@ async fn a_pool_outside_the_devnet_genesis_distribution_is_refused() {
     );
     deliver_expecting_refusal(&mut h, &cbor, parent).await;
 }
+
+// ─── The leader-value check is fatal ─────────────────────────────────────────
+//
+// Haskell `doValidateVRFSignature` ends in
+//   checkLeaderNatValue vrfLeaderVal sigma f ?! VRFLeaderValueTooBig ...
+// (`Protocol/Praos.hs` L599-600, release-ouroboros-consensus-5.4.0.1), with no
+// warm-up exemption. These tests use real VRF/KES blocks from the real forge,
+// chosen so the SAME block is elected at one stake and not at the other.
+
+/// Stake that makes the harness pool hold ~none of it (a millionth).
+const TINY_STAKE: u64 = 1;
+
+/// Ledger in epoch 0 with a bootstrap block, strict, `set` and `mark` giving the
+/// harness pool `set_stake` and `mark_stake` (real VRF key in both).
+async fn stake_harness(set_stake: u64, mark_stake: u64) -> (Harness, (u64, Hash32)) {
+    let (_, real) = pool_credentials();
+    let mut h = Harness::new(10).await;
+    let parent = h.bootstrap(Era::Conway, 10).await;
+    assert!(parent.0 < EPOCH_LENGTH, "bootstrap block is in epoch 0");
+    let set = issuer_snapshot(&h, 0, Some((real, set_stake)));
+    let mark = issuer_snapshot(&h, 0, Some((real, mark_stake)));
+    {
+        let mut ls = h.node.ledger_state.write().await;
+        ls.epochs.snapshots.set = Some(set);
+        ls.epochs.snapshots.mark = Some(mark);
+    }
+    h.node.consensus.set_strict_verification(true);
+    (h, parent)
+}
+
+fn is_leader_value_refusal(e: &dugite_consensus::ConsensusError) -> bool {
+    matches!(e, dugite_consensus::ConsensusError::InvalidBlock(m)
+        if m.contains("leader eligibility"))
+}
+
+/// A leader value over the threshold is refused through the real apply path.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leader_value_over_the_threshold_is_refused() {
+    let (mut h, parent) = stake_harness(TINY_STAKE, TINY_STAKE).await;
+    // Elected at BIG_STAKE, not at TINY_STAKE: only the stake in `set`
+    // separates refusal from acceptance (the test below).
+    let cbor = elected_block(
+        &mut h,
+        parent,
+        parent.0 + 1,
+        EPOCH_LENGTH,
+        BIG_STAKE,
+        Some(TINY_STAKE),
+    )
+    .await;
+    let block = h.decode(&cbor).expect("decodes");
+    let err = h
+        .node
+        .validate_peer_header_full(&block)
+        .await
+        .expect_err("the pool holds a millionth of the stake");
+    assert!(is_leader_value_refusal(&err), "{err:?}");
+    deliver_expecting_refusal(&mut h, &cbor, parent).await;
+}
+
+/// A leader value under the threshold is accepted and applied.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leader_value_under_the_threshold_is_accepted() {
+    let (mut h, parent) = stake_harness(BIG_STAKE, BIG_STAKE).await;
+    let cbor = elected_block(
+        &mut h,
+        parent,
+        parent.0 + 1,
+        EPOCH_LENGTH,
+        BIG_STAKE,
+        Some(TINY_STAKE),
+    )
+    .await;
+    deliver_expecting_apply(&mut h, &cbor).await;
+}
+
+/// The first block of N+1 is judged against `mark`: elected under `mark` and not
+/// under `set` is accepted.
+#[tokio::test(flavor = "multi_thread")]
+async fn first_block_of_next_epoch_elected_under_mark_but_not_set_is_accepted() {
+    let (mut h, parent) = stake_harness(TINY_STAKE, BIG_STAKE).await;
+    let cbor = elected_block(
+        &mut h,
+        parent,
+        EPOCH_LENGTH,
+        2 * EPOCH_LENGTH,
+        BIG_STAKE,
+        Some(TINY_STAKE),
+    )
+    .await;
+    let block = deliver_expecting_apply(&mut h, &cbor).await;
+    assert!(block.slot().0 >= EPOCH_LENGTH);
+}
+
+/// The opposite: elected under `set` and not under `mark` is refused, with the
+/// leader-eligibility error, a header failure, and a blacklist entry.
+#[tokio::test(flavor = "multi_thread")]
+async fn first_block_of_next_epoch_elected_under_set_but_not_mark_is_refused() {
+    let (mut h, parent) = stake_harness(BIG_STAKE, TINY_STAKE).await;
+    let cbor = elected_block(
+        &mut h,
+        parent,
+        EPOCH_LENGTH,
+        2 * EPOCH_LENGTH,
+        BIG_STAKE,
+        Some(TINY_STAKE),
+    )
+    .await;
+    let block = h.decode(&cbor).expect("decodes");
+    let err = h
+        .node
+        .validate_peer_header_full(&block)
+        .await
+        .expect_err("`mark` gives the pool a millionth of the stake");
+    assert!(is_leader_value_refusal(&err), "{err:?}");
+    deliver_expecting_refusal(&mut h, &cbor, parent).await;
+}

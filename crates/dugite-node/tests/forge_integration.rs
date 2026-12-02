@@ -358,10 +358,9 @@ fn test_opcert_counter_tracking() {
     let vrf_keyhash = blake2b_256(&vrf_vkey);
     let issuer_info = BlockIssuerInfo {
         vrf_keyhash,
-        // 100% relative stake (1/1): the leader eligibility check will pass
-        // trivially. With all-zero VRF output the leader value is deterministic;
-        // we skip this check by setting snapshots_established = false so it is
-        // non-fatal during replay.
+        // 100% relative stake (1/1). The leader check is fatal in strict mode
+        // (Haskell `VRFLeaderValueTooBig` has no exemption), so the header below
+        // carries a VRF output that really is elected at this stake.
         pool_stake: 1,
         total_active_stake: 1,
     };
@@ -374,13 +373,30 @@ fn test_opcert_counter_tracking() {
     // We use ValidationMode::Replay to skip all expensive crypto checks — only
     // structural and counter checks run. This matches Haskell's
     // `reupdateChainDepState` path used for locally-stored blocks.
+    //
+    // The VRF output is one whose Praos leader value is under the threshold at
+    // sigma = 1 for the engine's active-slot coefficient, found by search: an
+    // all-zero output hashes to an arbitrary leader value, not a small one.
+    let (f_num, f_den) = OuroborosPraos::new(11).active_slot_coeff_rational;
+    let elected_output: Vec<u8> = (0u8..=255)
+        .map(|n| vec![n; 64])
+        .find(|output| {
+            vrf::check_leader_value_full_rational(
+                &dugite_consensus::slot_leader::vrf_leader_value(output),
+                1,
+                1,
+                f_num,
+                f_den,
+            )
+        })
+        .expect("some 64-byte output is elected at 100% stake");
     let make_header = |counter: u64| BlockHeader {
         header_hash: Hash32::ZERO,
         prev_hash: Hash32::ZERO,
         issuer_vkey: issuer_vkey.clone(),
         vrf_vkey: vrf_vkey.clone(),
         vrf_result: VrfOutput {
-            output: vec![0u8; 64],
+            output: elected_output.clone(),
             proof: vec![0u8; 80],
         },
         nonce_vrf_output: vec![],
@@ -409,12 +425,10 @@ fn test_opcert_counter_tracking() {
     // current_slot must be ≥ block slot to avoid FutureBlock error.
     let current_slot = SlotNo(1_000_000);
 
-    // Build a praos engine in strict mode.
-    // snapshots_established = false: VRF leader eligibility is non-fatal
-    // (we don't have real stake snapshots — only the counter matters here).
+    // Build a praos engine in strict mode. The leader check runs and passes
+    // (the header carries an elected VRF output); the counter is under test.
     let mut praos = OuroborosPraos::new(11);
     praos.set_strict_verification(true);
-    praos.snapshots_established = false; // keeps leader eligibility non-fatal
 
     // Helper: call validate_header_full in Replay mode with pool info supplied.
     // Returns the Result for the caller to assert on.
