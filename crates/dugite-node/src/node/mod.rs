@@ -7793,6 +7793,18 @@ impl Node {
     /// and the LoE reprocess path (fork adoption unlocked by a GDD/LoE
     /// advance with no new block arriving — Haskell
     /// `ChainSelReprocessLoEBlocks`).
+    ///
+    /// When the replay is abandoned because a block of the fork was rejected,
+    /// the selected chain and the ledger sit at the fork's intersection. That
+    /// is not a chain Haskell would ever be on: its candidate is validated
+    /// BEFORE it replaces the current chain, so a bad candidate leaves the
+    /// current chain in place, or hands over its valid prefix when that is
+    /// preferred (`ChainSel.hs`, `chainSelection`'s `go`, ouroboros-consensus
+    /// 5.4.0.1, l. 1140-1195). So selection is run again over what the
+    /// VolatileDB holds, with the chain selected before the switch competing
+    /// as the current chain, and its result replayed. Each round that goes
+    /// round again has put another block in the invalid set or removed a bad
+    /// copy, so the candidates shrink; the cap is a backstop (#1321).
     async fn apply_fork_switch_plan(
         &mut self,
         intersection_hash: dugite_primitives::hash::Hash32,
@@ -7800,10 +7812,66 @@ impl Node {
         rollback: Vec<dugite_primitives::hash::Hash32>,
         apply: Vec<dugite_primitives::hash::Hash32>,
     ) -> ForkSwitchOutcome {
+        const MAX_RESELECT_ROUNDS: usize = 16;
+        // `rollback` is newest first: its head is the tip selected before the
+        // switch.
+        let incumbent = rollback.first().copied();
+        let (mut outcome, mut abandoned) = self
+            .apply_fork_switch_plan_once(intersection_hash, intersection_slot, rollback, apply)
+            .await;
+        let mut rounds = 0;
+        while abandoned {
+            let Some(handle) = self.chain_sel_handle.clone() else {
+                break;
+            };
+            if rounds == MAX_RESELECT_ROUNDS {
+                warn!(
+                    rounds,
+                    "Chain selection after a failed fork replay did not settle; \
+                     staying at the current tip until the next block"
+                );
+                break;
+            }
+            rounds += 1;
+            let Some(dugite_storage::AddBlockResult::TriggeredFork {
+                intersection_hash,
+                intersection_slot,
+                rollback,
+                apply,
+            }) = handle.reselect_after_failed_fork(incumbent).await
+            else {
+                break;
+            };
+            info!(
+                intersection_slot = intersection_slot.0,
+                apply_count = apply.len(),
+                round = rounds,
+                "Failed fork replay: re-selected a chain from the stored candidates"
+            );
+            (outcome, abandoned) = self
+                .apply_fork_switch_plan_once(intersection_hash, intersection_slot, rollback, apply)
+                .await;
+        }
+        outcome
+    }
+
+    /// One replay of a switch plan. The flag is true when the replay was
+    /// abandoned because a block of the fork was rejected (and so put in the
+    /// invalid set or discarded), which makes a fresh selection pass worth
+    /// running.
+    async fn apply_fork_switch_plan_once(
+        &mut self,
+        intersection_hash: dugite_primitives::hash::Hash32,
+        intersection_slot: dugite_primitives::time::SlotNo,
+        rollback: Vec<dugite_primitives::hash::Hash32>,
+        apply: Vec<dugite_primitives::hash::Hash32>,
+    ) -> (ForkSwitchOutcome, bool) {
+        // Set where a rejected block abandons the replay.
+        let mut abandoned = false;
         // A halted ledger takes no further switch, from either caller (an
         // arriving block, or the run-loop LoE arm), while the node shuts down.
         if self.ledger_halted().is_some() {
-            return ForkSwitchOutcome::Aborted;
+            return (ForkSwitchOutcome::Aborted, false);
         }
         // ── Phase-2 deferral safety: flush BEFORE the ledger rolls back ──────
         //
@@ -7882,7 +7950,7 @@ impl Node {
             // Do NOT clear_volatile here — VolatileDB already holds
             // the fork, and clearing it causes the permanent
             // StoreButDontChange cascade (Bug B design doc 2026-05-16).
-            return ForkSwitchOutcome::Aborted;
+            return (ForkSwitchOutcome::Aborted, false);
         }
 
         // Replay the new fork's blocks from VolatileDB onto the ledger,
@@ -7975,6 +8043,7 @@ impl Node {
                                         WrongEraCulprit::StoredBytes(&cbor),
                                     )
                                     .await;
+                                    abandoned = true;
                                     break;
                                 }
                             }
@@ -8023,6 +8092,7 @@ impl Node {
                                         WrongEraCulprit::StoredBytes(&cbor),
                                     )
                                     .await;
+                                    abandoned = true;
                                     break;
                                 }
                                 // FutureBlock during fork replay: transient — do NOT
@@ -8071,6 +8141,7 @@ impl Node {
                                     &rollback_point,
                                 )
                                 .await;
+                                abandoned = true;
                                 break;
                             }
 
@@ -8151,7 +8222,7 @@ impl Node {
                                             "fork replay: ledger apply failed",
                                         )
                                         .await;
-                                        return ForkSwitchOutcome::Aborted;
+                                        return (ForkSwitchOutcome::Aborted, true);
                                     }
                                 }
                             };
@@ -8259,7 +8330,7 @@ impl Node {
             self.post_block_apply_updates(&last_block, last_slot, last_bn)
                 .await;
         }
-        ForkSwitchOutcome::Replayed
+        (ForkSwitchOutcome::Replayed, abandoned)
     }
 
     async fn apply_fetched_block(&mut self, fetched: FetchedBlock) {
@@ -12553,6 +12624,8 @@ mod era_tag_tests;
 mod forge_era_tests;
 #[cfg(test)]
 mod forge_fork_replay_tests;
+#[cfg(test)]
+mod fork_reselect_tests;
 #[cfg(test)]
 mod genesis_extra_config_tests;
 #[cfg(test)]
