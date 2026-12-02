@@ -1,0 +1,23 @@
+Pool registration:
+  pool params:
+    cost: 340000000
+    margin: 1/20
+    metadata:
+      hash: '0000000000000000000000000000000000000000000000000000000000000001'
+      url: https://example.com/pool.json
+    owners:
+    - de798a883255564bcdf1a8537049d13868955156587101e656e5c509
+    pledge: 1000
+    pool id: pool1pc7mxrddjkqahnjkd6xncr2cyulses5n5827x7t2eu6lzlsl00n
+    relays:
+    - single host address:
+        IPv4: 1.2.3.4
+        IPv6: null
+        port: 3001
+    - single host name:
+        dnsName: relay.example.com
+        port: 3002
+    - multi host name:
+        dnsName: srv.example.com
+    reward account: stake_test1ur08nz5gxf24vj7d7x59xuzf6yux39232ev8zq0x2mju2zgm73w92
+    vrf key hash: 855a234e281bfe976d7b273479cfb21b440c1c74e3fc97bcc6605667ec0aaea3

@@ -1,0 +1,12 @@
+Pool registration:
+  pool params:
+    cost: 170000000
+    margin: 1/3
+    metadata: null
+    owners:
+    - de798a883255564bcdf1a8537049d13868955156587101e656e5c509
+    pledge: 0
+    pool id: pool1pc7mxrddjkqahnjkd6xncr2cyulses5n5827x7t2eu6lzlsl00n
+    relays: []
+    reward account: stake1u808nz5gxf24vj7d7x59xuzf6yux39232ev8zq0x2mju2zgu5mvph
+    vrf key hash: 855a234e281bfe976d7b273479cfb21b440c1c74e3fc97bcc6605667ec0aaea3

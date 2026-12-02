@@ -67,6 +67,50 @@ enum TopCommand {
         #[command(subcommand)]
         command: Commands,
     },
+    /// Dijkstra era commands. Only the commands that exist in Dijkstra alone
+    /// (cardano-cli 11.7.0.0): sub-transactions and BLS pool keys.
+    Dijkstra {
+        #[command(subcommand)]
+        command: DijkstraCommands,
+    },
+}
+
+/// The Dijkstra-only command surface.
+#[derive(clap::Subcommand, Debug)]
+enum DijkstraCommands {
+    /// Stake pool commands.
+    StakePool {
+        #[command(subcommand)]
+        command: DijkstraStakePoolCommands,
+    },
+    /// Sub-transaction commands.
+    SubTransaction(commands::sub_transaction::SubTransactionCmd),
+}
+
+#[derive(clap::Subcommand, Debug)]
+enum DijkstraStakePoolCommands {
+    /// Create a new stake pool registration certificate with a BLS key.
+    BlsRegistrationCertificate {
+        #[command(subcommand)]
+        command: BlsRegistrationCommands,
+    },
+}
+
+#[derive(clap::Subcommand, Debug)]
+enum BlsRegistrationCommands {
+    /// Add or replace the BLS key in an existing stake pool registration
+    /// certificate, without access to the cold key.
+    Offline {
+        /// Filepath of the stake pool registration certificate.
+        #[arg(long = "registration-certificate-file", value_name = "FILEPATH")]
+        registration_certificate_file: std::path::PathBuf,
+        /// Input filepath of the BLS signing key.
+        #[arg(long = "bls-signing-key-file", value_name = "FILEPATH")]
+        bls_signing_key_file: std::path::PathBuf,
+        /// The output file.
+        #[arg(long = "out-file", value_name = "FILEPATH")]
+        out_file: std::path::PathBuf,
+    },
 }
 
 #[derive(clap::Subcommand, Debug)]
@@ -162,5 +206,23 @@ fn main() -> Result<()> {
         | TopCommand::Allegra { command: cmd }
         | TopCommand::Shelley { command: cmd }
         | TopCommand::Latest { command: cmd } => cmd.run(),
+        TopCommand::Dijkstra { command } => match command {
+            DijkstraCommands::SubTransaction(cmd) => cmd.run(),
+            DijkstraCommands::StakePool {
+                command:
+                    DijkstraStakePoolCommands::BlsRegistrationCertificate {
+                        command:
+                            BlsRegistrationCommands::Offline {
+                                registration_certificate_file,
+                                bls_signing_key_file,
+                                out_file,
+                            },
+                    },
+            } => commands::bls_registration::run(
+                &registration_certificate_file,
+                &bls_signing_key_file,
+                &out_file,
+            ),
+        },
     }
 }

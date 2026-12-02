@@ -1,0 +1,5 @@
+{
+    "type": "ConstitutionalCommitteeHotVerificationKey_ed25519",
+    "description": "Constitutional Committee Hot Verification Key",
+    "cborHex": "5820d78ef9462456b89f58bbd7f0760e50a94f5bd57ec27a5138be59d3765f7b6985"
+}

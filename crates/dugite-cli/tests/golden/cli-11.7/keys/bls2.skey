@@ -1,0 +1,5 @@
+{
+    "type": "BlsSigningKey_bls12-381-BLS-Signature-Mininimal-Signature-Size",
+    "description": "BLS12-381 signing key",
+    "cborHex": "582023196817d036eeecfc807d8f190aaaef45552a6d9e6fd1afa248b4eee9ee6dfd"
+}
