@@ -3280,27 +3280,30 @@ impl LedgerState {
 
     /// Seed a genesis pool registration into the ledger state.
     ///
-    /// Inserts the pool registration into `pool_params` and registers
-    /// the reward account with zero balance.
+    /// Inserts the pool registration into `pool_params` and nothing else.
+    ///
+    /// The pool's reward account and owners are NOT registered as stake
+    /// accounts. Haskell's genesis pool injection writes only
+    /// `psStakePools` (cardano-ledger 95b369053fd3,
+    /// `eras/shelley/impl/src/Cardano/Ledger/Shelley/Transition.hs` L527-545,
+    /// `injectStakePools`: `Map.insert poolId (mkStakePoolState ...)` and
+    /// `psStakePoolsL .~ poolsMap`); the accounts map is written only by the
+    /// `sgsStake` injection (L270-305 Shelley, and
+    /// `eras/conway/impl/src/Cardano/Ledger/Conway/Transition.hs` L214-237
+    /// Conway). A pool reward credential is registered at genesis only if it
+    /// also appears in `staking.stake`, which `seed_genesis_delegation`
+    /// handles.
+    ///
+    /// Registering it here made a delegation-only certificate for that
+    /// credential pass the DELEG registration check, so dugite admitted and
+    /// forged a transaction cardano-node rejects with
+    /// `StakeKeyNotRegisteredDELEG`, and it refused a registration
+    /// certificate for the same credential that cardano-node accepts.
     pub fn seed_genesis_pool(&mut self, registration: PoolRegistration) {
         let pool_id = registration.pool_id;
-        let reward_account = registration.reward_account.clone();
 
         let pool_params = Arc::make_mut(&mut self.certs.pool_params);
         pool_params.insert(pool_id, registration);
-
-        // Register reward account with zero balance if not already present
-        if reward_account.len() >= 29 {
-            // Extract the 28-byte credential hash from the reward address
-            // (byte 0 is the header, bytes 1-28 are the credential)
-            let mut cred = [0u8; 32];
-            cred[..28].copy_from_slice(&reward_account[1..29]);
-            let cred_hash = Hash32::from_bytes(cred);
-            self.certs
-                .reward_accounts
-                .entry(cred_hash)
-                .or_insert(Lovelace(0));
-        }
 
         debug!("Ledger: seeded genesis pool {}", pool_id.to_hex());
     }

@@ -15194,6 +15194,110 @@ mod tests {
             );
         }
     }
+
+    /// A genesis `staking` section registers only the `staking.stake`
+    /// credentials as accounts, never a pool's reward credential or owners.
+    ///
+    /// cardano-ledger 95b369053fd3 `Shelley/Transition.hs` L527-545
+    /// (`injectStakePools` writes only `psStakePoolsL`) and
+    /// `Conway/Transition.hs` L214-237 (`injectStakeCredentials` writes
+    /// `accountsL` from `sgsStake`). ouroboros-consensus a030e37fe37d
+    /// `Ouroboros/Consensus/Cardano/Node.hs` L876-884 runs
+    /// `L.injectIntoTestState` for every Shelley-based era of the initial
+    /// state. Driven through `init_fresh_ledger` with a genesis parsed from
+    /// JSON, the shape `create-testnet-data` writes for the devnet.
+    #[test]
+    fn genesis_staking_registers_only_staked_credentials() {
+        use super::Node;
+        use dugite_primitives::credentials::Credential;
+        use dugite_primitives::hash::Hash28;
+        use dugite_primitives::protocol_params::ProtocolParameters;
+
+        let pool_id = "11".repeat(28);
+        let reward = "22".repeat(28);
+        let owner = "33".repeat(28);
+        let staked = "44".repeat(28);
+        let json = format!(
+            r#"{{
+            "networkMagic": 42,
+            "networkId": "Testnet",
+            "systemStart": "2024-01-01T00:00:00Z",
+            "activeSlotsCoeff": 0.05,
+            "securityParam": 10,
+            "epochLength": 500,
+            "slotLength": 1,
+            "maxLovelaceSupply": 45000000000000000,
+            "maxKESEvolutions": 62,
+            "slotsPerKESPeriod": 129600,
+            "updateQuorum": 5,
+            "protocolParams": {{
+                "minFeeA": 44, "minFeeB": 155381, "maxBlockBodySize": 65536,
+                "maxTxSize": 16384, "maxBlockHeaderSize": 1100, "keyDeposit": 2000000,
+                "poolDeposit": 500000000, "eMax": 18, "nOpt": 150, "a0": 0.3,
+                "rho": 0.003, "tau": 0.2, "minPoolCost": 340000000,
+                "protocolVersion": {{ "major": 10, "minor": 0 }}
+            }},
+            "staking": {{
+                "pools": {{
+                    "{pool_id}": {{
+                        "cost": 340000000,
+                        "margin": 0.02,
+                        "metadata": null,
+                        "owners": ["{owner}"],
+                        "pledge": 0,
+                        "vrf": "{vrf}",
+                        "relays": [],
+                        "accountAddress": {{
+                            "credential": {{ "keyHash": "{reward}" }},
+                            "network": "Testnet"
+                        }}
+                    }}
+                }},
+                "stake": {{ "{staked}": "{pool_id}" }}
+            }}
+        }}"#,
+            vrf = "55".repeat(32),
+        );
+        let genesis: crate::genesis::ShelleyGenesis = serde_json::from_str(&json).unwrap();
+
+        let mut params = ProtocolParameters::mainnet_defaults();
+        params.protocol_version_major = 10;
+        params.key_deposit = dugite_primitives::value::Lovelace(2_000_000);
+        let ledger = Node::init_fresh_ledger(
+            &params,
+            &params,
+            Some(&genesis),
+            None,
+            &[],
+            None,
+            42,
+            21_600,
+            20_000,
+        );
+
+        let key = |hex: &str| {
+            Credential::VerificationKey(Hash28::from_hex(hex).unwrap()).to_typed_hash32()
+        };
+        assert!(
+            ledger
+                .certs
+                .pool_params
+                .contains_key(&Hash28::from_hex(&pool_id).unwrap()),
+            "the genesis pool must be registered"
+        );
+        for (name, hex) in [("reward credential", &reward), ("owner", &owner)] {
+            assert!(
+                !ledger.certs.reward_accounts.contains_key(&key(hex)),
+                "the genesis pool's {name} is not in staking.stake, so it is not an account"
+            );
+        }
+        assert!(ledger.certs.reward_accounts.contains_key(&key(&staked)));
+        assert_eq!(
+            ledger.certs.stake_key_deposits.get(&key(&staked)).copied(),
+            Some(2_000_000)
+        );
+        assert_eq!(ledger.certs.reward_accounts.len(), 1);
+    }
 }
 
 /// Test seam for [`Node::utxo_store_is_usable`]: the real threshold is a slot
