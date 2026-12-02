@@ -1868,20 +1868,41 @@ pub(super) fn run_phase1_rules(
     }
 
     // ------------------------------------------------------------------
-    // Rule 5a2: Byron-output attribute size <= 64 bytes
+    // Rule 5a2: Byron-output attribute size <= 64
     //          (Haskell `OutputBootAddrAttrsTooBig`, Shelley+)
     //
     // Per Haskell `validateOutputBootAddrAttrsTooBig` every output whose
-    // address is a Byron/bootstrap address must encode its attribute map
-    // in 64 bytes or fewer. Non-Byron outputs are not checked. Every
-    // offending output across the transaction aggregates into a single
-    // predicate failure carrying the zero-based output indices.
+    // address is a Byron/bootstrap address must have a
+    // `bootstrapAddressAttrsSize` of 64 or less: the HD payload's content
+    // length plus the unknown attributes' content lengths, with no CBOR
+    // framing and no network magic (see `output_boot_addr_attrs_too_big_indices`).
+    // Non-Byron outputs are not checked. Every offending output across the
+    // transaction aggregates into a single predicate failure carrying the
+    // output indices.
+    //
+    // From Babbage the check runs over `allOutputs`, the regular outputs PLUS
+    // the collateral return: `Babbage/Rules/Utxo.hs` L399-407
+    // (`runTestOnSignal $ Shelley.validateOutputBootAddrAttrsTooBig allOutputs`,
+    // `allOutputs = fmap sizedValue allSizedOutputs`), with
+    // `allSizedOutputsBabbageTxBodyF` (`Babbage/TxBody.hs` L238-247) appending
+    // the collateral return; Conway inherits it via `Babbage.babbageUtxoValidation`.
+    // It is a UTXO Phase-1 rule, so it is not gated on `is_valid`. Gate: the
+    // Babbage UTXO rule, PV >= 7. The collateral return is reported under
+    // `COLLATERAL_RETURN_OUTPUT_INDEX`, as `OutputTooSmall` reports it.
     //
     // Reference: Haskell `OutputBootAddrAttrsTooBig` in
     // `eras/shelley/impl/src/Cardano/Ledger/Shelley/Rules/Utxo.hs`.
     // ------------------------------------------------------------------
     {
-        let oversized = output_boot_addr_attrs_too_big_indices(&body.outputs);
+        let mut oversized = output_boot_addr_attrs_too_big_indices(&body.outputs);
+        if params.protocol_version_major >= 7 {
+            if let Some(col_ret) = &body.collateral_return {
+                if !output_boot_addr_attrs_too_big_indices(std::slice::from_ref(col_ret)).is_empty()
+                {
+                    oversized.push(super::COLLATERAL_RETURN_OUTPUT_INDEX);
+                }
+            }
+        }
         if !oversized.is_empty() {
             errors.push(ValidationError::OutputBootAddrAttrsTooBig {
                 oversized_outputs: oversized,
