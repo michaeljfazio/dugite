@@ -44,9 +44,22 @@ fn stake_cred() -> Hash32 {
     Hash32::from_bytes(padded)
 }
 
+/// Preprod magic: Shelley is triggered at epoch 4, so the genesis ledger is
+/// Byron and `seedInitialStakeSnapshots` never runs.
+const PREPROD_MAGIC: u64 = 1;
+/// Preview magic: Shelley is triggered at epoch 0, but preview's genesis has
+/// `"staking": null`.
+const PREVIEW_MAGIC: u64 = 2;
+
 /// A devnet-shaped Shelley genesis: one pool, one delegator whose base
 /// address holds the initial funds.
 fn devnet_genesis() -> ShelleyGenesis {
+    genesis_json(DEVNET_MAGIC, true)
+}
+
+/// The same genesis with the given magic, and with `staking` either the
+/// one-pool block or `null`.
+fn genesis_json(magic: u64, with_staking: bool) -> ShelleyGenesis {
     let pool_hex = hex::encode(pool_id().as_bytes());
     let stake_hex = hex::encode(STAKE_KEY_HASH);
     // Base address, key/key, testnet: header 0x00.
@@ -54,9 +67,34 @@ fn devnet_genesis() -> ShelleyGenesis {
     addr.extend_from_slice(&PAYMENT_KEY_HASH);
     addr.extend_from_slice(&STAKE_KEY_HASH);
     let addr_hex = hex::encode(addr);
+    let staking = if with_staking {
+        format!(
+            r#"{{
+                "pools": {{
+                    "{pool_hex}": {{
+                        "cost": 340000000,
+                        "margin": 0.1,
+                        "metadata": null,
+                        "owners": ["{stake_hex}"],
+                        "pledge": 0,
+                        "publicKey": "{vrf}",
+                        "relays": [],
+                        "rewardAccount": {{
+                            "credential": {{ "keyHash": "{stake_hex}" }},
+                            "network": "Testnet"
+                        }}
+                    }}
+                }},
+                "stake": {{ "{stake_hex}": "{pool_hex}" }}
+            }}"#,
+            vrf = hex::encode([0x44u8; 32]),
+        )
+    } else {
+        "null".to_string()
+    };
     let json = format!(
         r#"{{
-            "networkMagic": {DEVNET_MAGIC},
+            "networkMagic": {magic},
             "networkId": "Testnet",
             "systemStart": "2026-01-01T00:00:00Z",
             "activeSlotsCoeff": 0.1,
@@ -76,44 +114,31 @@ fn devnet_genesis() -> ShelleyGenesis {
                 "protocolVersion": {{ "major": 10, "minor": 0 }}
             }},
             "initialFunds": {{ "{addr_hex}": 10000000000000 }},
-            "staking": {{
-                "pools": {{
-                    "{pool_hex}": {{
-                        "cost": 340000000,
-                        "margin": 0.1,
-                        "metadata": null,
-                        "owners": ["{stake_hex}"],
-                        "pledge": 0,
-                        "publicKey": "{vrf}",
-                        "relays": [],
-                        "rewardAccount": {{
-                            "credential": {{ "keyHash": "{stake_hex}" }},
-                            "network": "Testnet"
-                        }}
-                    }}
-                }},
-                "stake": {{ "{stake_hex}": "{pool_hex}" }}
-            }}
+            "staking": {staking}
         }}"#,
-        vrf = hex::encode([0x44u8; 32]),
     );
-    serde_json::from_str(&json).expect("devnet genesis parses")
+    serde_json::from_str(&json).expect("genesis parses")
 }
 
 /// A ledger at genesis for a Conway-from-genesis devnet, seeded through the
 /// production `init_fresh_ledger` path.
 fn genesis_ledger() -> LedgerState {
-    let genesis = devnet_genesis();
+    ledger_for(&devnet_genesis(), DEVNET_MAGIC)
+}
+
+/// A ledger at genesis for `genesis` under `magic`, through the production
+/// `init_fresh_ledger` path. The magic selects the Shelley transition epoch.
+fn ledger_for(genesis: &ShelleyGenesis, magic: u64) -> LedgerState {
     let mut params = ProtocolParameters::mainnet_defaults();
     genesis.apply_to_protocol_params(&mut params);
     super::Node::init_fresh_ledger(
         &params,
         &params,
-        Some(&genesis),
+        Some(genesis),
         Some(Hash32::from_bytes([0x07; 32])),
         &[],
         None,
-        DEVNET_MAGIC,
+        magic,
         21_600,
         20_000,
     )
@@ -191,6 +216,24 @@ fn epoch0_trigger_seeds_go_and_set_from_genesis_mark() {
     let mark = snaps.mark.as_ref().expect("genesis staking seeds mark");
     let pool_stake = mark.pool_stake.get(&pool_id()).copied().map(|l| l.0);
     assert_eq!(pool_stake, Some(10_000_000_000_000), "mark = genesis stake");
+    // mark's pool parameters are the genesis pool's (`sgsPools`).
+    let params = mark
+        .pool_params
+        .get(&pool_id())
+        .expect("mark carries the genesis pool's parameters");
+    assert_eq!(mark.pool_params.len(), 1, "exactly the one genesis pool");
+    assert_eq!(params.cost.0, 340_000_000, "genesis pool cost");
+    assert_eq!(params.pledge.0, 0, "genesis pool pledge");
+    assert_eq!(
+        (params.margin_numerator, params.margin_denominator),
+        (1, 10),
+        "genesis pool margin"
+    );
+    assert_eq!(
+        params.owners,
+        vec![Hash28::from_bytes(STAKE_KEY_HASH)],
+        "genesis pool owners"
+    );
     let set = snaps
         .set
         .as_ref()
@@ -206,6 +249,10 @@ fn epoch0_trigger_seeds_go_and_set_from_genesis_mark() {
             *s.delegations, *mark.delegations,
             "{name}.delegations = mark"
         );
+        assert_eq!(
+            *s.pool_params, *mark.pool_params,
+            "{name}.pool_params = mark"
+        );
     }
     assert_eq!(snaps.ss_fee.0, 0, "ssFee untouched");
 }
@@ -215,6 +262,8 @@ fn epoch0_trigger_seeds_go_and_set_from_genesis_mark() {
 #[test]
 fn epoch0_trigger_pays_first_rewards_at_one_to_two_boundary() {
     let mut ledger = genesis_ledger();
+    let genesis_reserves = ledger.epochs.reserves.0;
+    let genesis_treasury = ledger.epochs.treasury.0;
     let mut next = (BLOCK_EVERY, 1u64, Hash32::ZERO);
 
     // Epoch 0, then the first block of epoch 1 crosses 0→1. The reward update
@@ -222,6 +271,17 @@ fn epoch0_trigger_pays_first_rewards_at_one_to_two_boundary() {
     apply_until(&mut ledger, &mut next, EPOCH_LENGTH);
     assert_eq!(ledger.epoch.0, 1);
     assert_eq!(total_rewards(&ledger), 0, "no rewards at 0→1 (bprev empty)");
+    // With nesBprev empty and d = 0, eta = 0 so the expansion is 0, and there
+    // are no fees: the 0→1 reward update moves nothing between the pots. The
+    // seeded `go` must not make it pay out a boundary early.
+    assert_eq!(
+        ledger.epochs.reserves.0, genesis_reserves,
+        "reserves unchanged across 0→1"
+    );
+    assert_eq!(
+        ledger.epochs.treasury.0, genesis_treasury,
+        "treasury unchanged across 0→1"
+    );
 
     // Epoch 1, then the first block of epoch 2 crosses 1→2. The reward update
     // computed during epoch 1 reads go = the seeded genesis stake and the 40
@@ -245,4 +305,34 @@ fn epoch0_trigger_pays_first_rewards_at_one_to_two_boundary() {
         delegator, at_one_to_two,
         "the only account (pool reward account = delegator) holds them"
     );
+}
+
+/// Negative gate: a genesis WITH staking, under a magic whose Shelley hard
+/// fork is triggered after epoch 0 (preprod, epoch 4). The genesis era is
+/// Byron, so `shelleyInjection` never applies `seedInitialStakeSnapshots`,
+/// and `go` must stay unset.
+#[test]
+fn later_shelley_trigger_with_staking_leaves_go_unset() {
+    let ledger = ledger_for(&genesis_json(PREPROD_MAGIC, true), PREPROD_MAGIC);
+    let snaps = &ledger.epochs.snapshots;
+    assert!(
+        snaps.mark.is_some(),
+        "precondition: the genesis staking was seeded into mark"
+    );
+    assert!(
+        snaps.go.is_none(),
+        "Shelley triggered at epoch 4: go must not be seeded"
+    );
+}
+
+/// Negative gate: a preview-shaped genesis — Shelley triggered at epoch 0 but
+/// `"staking": null`. `mark` stays empty, so the seed returns early and every
+/// snapshot stays `None` (Haskell: empty snapshots).
+#[test]
+fn epoch0_trigger_without_staking_leaves_every_snapshot_unset() {
+    let ledger = ledger_for(&genesis_json(PREVIEW_MAGIC, false), PREVIEW_MAGIC);
+    let snaps = &ledger.epochs.snapshots;
+    assert!(snaps.mark.is_none(), "no staking: mark unset");
+    assert!(snaps.set.is_none(), "no staking: set unset");
+    assert!(snaps.go.is_none(), "no staking: go unset");
 }
