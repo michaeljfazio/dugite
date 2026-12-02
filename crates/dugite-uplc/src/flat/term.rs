@@ -239,11 +239,35 @@ pub fn validate_program_availability(
     language: ScriptLanguage,
     major_pv: u32,
 ) -> FlatResult<()> {
-    let version_1_1_0_or_later = version >= &plc_version_1_1_0();
-    validate_term_depth(term, language, major_pv, version_1_1_0_or_later, 0)?;
+    validate_program_decoder_rules(term, version, language, major_pv)?;
     // Last, as in Haskell: the decoder's checks above run at deserialisation,
     // the program-version check only afterwards, in `mkTermToEvaluate`.
     validate_plc_version_available(version, language, major_pv)
+}
+
+/// Only the rules plutus applies while DESERIALISING a script
+/// (`scriptCBORDecoder`, `PlutusLedgerApi/Common/SerialisedScript.hs`): the
+/// constant-type size bound (`checkConstant`), builtin availability
+/// (`checkBuiltin`), the `constr` field-count bound (`checkConstr`) and the
+/// `constr`/`case` needs-1.1.0 rule. It does NOT check that the declared
+/// program version is in `plcVersionsAvailableIn` — that is
+/// [`validate_plc_version_available`], run by `mkTermToEvaluate` in phase 2.
+///
+/// This is what the ledger's phase-1 `validScript` (`isValidPlutus` →
+/// `deserialiseScript`) runs, so a script with a disallowed program version
+/// is still well-formed there.
+pub fn validate_program_decoder_rules(
+    term: &Term,
+    version: &(
+        num_bigint::BigUint,
+        num_bigint::BigUint,
+        num_bigint::BigUint,
+    ),
+    language: ScriptLanguage,
+    major_pv: u32,
+) -> FlatResult<()> {
+    let version_1_1_0_or_later = version >= &plc_version_1_1_0();
+    validate_term_depth(term, language, major_pv, version_1_1_0_or_later, 0)
 }
 
 /// A protocol major version and the Plutus Core program versions
@@ -253,8 +277,9 @@ type PlcVersionsIntroduced = (u32, &'static [(u8, u8, u8)]);
 /// The Plutus Core program versions each ledger language gains at each
 /// protocol major version — Haskell `plcVersionsIntroducedIn`.
 ///
-/// `IntersectMBO/plutus` @ `1.70.0.0` (the version the current mainnet release,
-/// cardano-node 11.1.3, ships),
+/// `IntersectMBO/plutus` @ `1.71.0.0` (cardano-node 11.2.x, the version dugite
+/// matches; the table below is unchanged from `1.70.0.0` for every protocol
+/// version up to 11),
 /// `plutus-ledger-api/src/PlutusLedgerApi/Common/Versions.hs` L362-382:
 ///
 /// ```haskell
@@ -312,9 +337,9 @@ pub fn plc_version_available_in(
 /// Reject a program whose declared Plutus Core version is not available for
 /// its ledger language at `major_pv`.
 ///
-/// `IntersectMBO/plutus` @ `1.70.0.0` (cardano-node 11.1.3),
+/// `IntersectMBO/plutus` @ `1.71.0.0` (cardano-node 11.2.x),
 /// `plutus-ledger-api/src/PlutusLedgerApi/Common/Eval.hs` L123-127
-/// (`mkTermToEvaluate`; the same check at `1.63.0.0`, `1.71.0.0`, `1.72.0.0`):
+/// (`mkTermToEvaluate`; the same check at `1.63.0.0`, `1.70.0.0`, `1.72.0.0`):
 ///
 /// ```haskell
 /// -- check that the Plutus Core language version is available
