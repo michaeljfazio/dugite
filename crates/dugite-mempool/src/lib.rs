@@ -4756,9 +4756,7 @@ mod tests {
                     index: n,
                 }],
                 outputs: vec![TransactionOutput {
-                    address: Address::Byron(ByronAddress {
-                        payload: vec![0; 32],
-                    }),
+                    address: dugite_ledger::byron_fixture::address(),
                     value: Value::lovelace(output_value),
                     datum: OutputDatum::None,
                     script_ref: None,
@@ -4790,7 +4788,9 @@ mod tests {
                 guards: Vec::new(),
             },
             witness_set: TransactionWitnessSet {
-                vkey_witnesses: vec![],
+                vkey_witnesses: vec![dugite_ledger::byron_fixture::witness(&Hash32::from_bytes(
+                    id_bytes,
+                ))],
                 native_scripts: vec![],
                 bootstrap_witnesses: vec![],
                 plutus_v1_scripts: vec![],
@@ -4844,9 +4844,7 @@ mod tests {
             utxo.insert(
                 input.clone(),
                 TransactionOutput {
-                    address: Address::Byron(ByronAddress {
-                        payload: vec![0; 32],
-                    }),
+                    address: dugite_ledger::byron_fixture::address(),
                     value: Value::lovelace(input_value),
                     datum: OutputDatum::None,
                     script_ref: None,
@@ -5007,9 +5005,7 @@ mod tests {
                 utxo.insert(
                     input.clone(),
                     TransactionOutput {
-                        address: Address::Byron(ByronAddress {
-                            payload: vec![0; 32],
-                        }),
+                        address: dugite_ledger::byron_fixture::address(),
                         value: Value::lovelace(input_value),
                         datum: OutputDatum::None,
                         script_ref: None,

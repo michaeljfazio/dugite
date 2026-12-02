@@ -2323,24 +2323,20 @@ mod tests {
     /// Build a minimal Byron address payload in the outer wire format
     /// (`array(2)[tag(24, bstr(inner)), crc32]`).
     ///
-    /// `addr_type`: 0 = PubKey, 1 = Script, 2 = Redeem (ATRedeem/AVVM).
+    /// `addr_type`: 0 = PubKey, 2 = Redeem (ATRedeem/AVVM); the decoder
+    /// rejects every other tag (cardano-ledger `DecCBOR AddrType`).
     fn make_byron_payload(addr_type: u32) -> Vec<u8> {
-        // Inner: array(3)[bstr(28), map(0), u32(addr_type)]
-        let mut inner = Vec::new();
-        let mut e = minicbor::Encoder::new(&mut inner);
-        e.array(3).unwrap();
-        e.bytes(&[0xABu8; 28]).unwrap(); // 28-byte root hash (synthetic)
-        e.map(0).unwrap(); // empty attributes (mainnet)
-        e.u32(addr_type).unwrap();
-
-        // Outer: array(2)[tag(24, bstr(inner)), crc32_placeholder]
-        let mut outer = Vec::new();
-        let mut oe = minicbor::Encoder::new(&mut outer);
-        oe.array(2).unwrap();
-        oe.tag(minicbor::data::Tag::new(24)).unwrap();
-        oe.bytes(&inner).unwrap();
-        oe.u32(0xDEAD_BEEFu32).unwrap(); // CRC not checked in is_redeem()
-        outer
+        use dugite_primitives::address::byron::{ByronAddrType, ByronAddressPayload};
+        ByronAddressPayload {
+            addr_type: match addr_type {
+                0 => ByronAddrType::PubKey,
+                2 => ByronAddrType::Redeem,
+                other => panic!("{other} is not a Byron address type"),
+            },
+            root: [0xABu8; 28],     // synthetic root
+            attributes: vec![0xa0], // empty attributes (mainnet)
+        }
+        .to_wire_bytes()
     }
 
     fn make_byron_output(addr_type: u32, lovelace: u64) -> TransactionOutput {
@@ -2674,7 +2670,9 @@ mod tests {
         ctx.era = Era::Allegra;
 
         let pubkey_utxo = (make_redeem_input(0x10, 0), make_byron_output(0, 50_000_000));
-        let script_utxo = (make_redeem_input(0x11, 0), make_byron_output(1, 75_000_000));
+        // (The old script type 1 no longer decodes: cardano-ledger's `AddrType` has
+        // only PubKey and Redeem.)
+        let script_utxo = (make_redeem_input(0x11, 0), make_byron_output(0, 75_000_000));
         let mut utxo = make_utxo_sub(vec![pubkey_utxo.clone(), script_utxo.clone()]);
         let mut certs = make_cert_sub();
         let mut gov = make_gov_sub();

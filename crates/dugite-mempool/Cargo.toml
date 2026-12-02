@@ -16,6 +16,7 @@ parking_lot = { workspace = true }
 dashmap = { workspace = true }
 
 [dev-dependencies]
+dugite-ledger = { workspace = true, features = ["test-fixtures"] }
 dugite-serialization = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 criterion = { workspace = true }

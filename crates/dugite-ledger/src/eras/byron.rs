@@ -2333,15 +2333,23 @@ mod tests {
         })
     }
 
-    /// Build a Byron address whose inner payload is the canonical
-    /// `[ root(28B), attrs(empty map), addr_type ]` array, so `is_redeem()`
-    /// decodes it. `addr_type`: 0 = PubKey, 1 = Script, 2 = Redeem (AVVM).
+    /// Build a VALID Byron address (correct CRC) with the given root byte.
+    /// `addr_type`: 0 = PubKey, 2 = Redeem (AVVM); the strict decoder rejects
+    /// every other tag.
     fn make_byron_typed_address(root_byte: u8, addr_type: u8) -> Address {
-        let mut payload = vec![0x83u8, 0x58, 0x1c]; // array(3), bytes(len=28)
-        payload.extend(std::iter::repeat_n(root_byte, 28));
-        payload.push(0xa0); // attrs: empty map
-        payload.push(addr_type); // CBOR uint 0..=23 == literal byte
-        Address::Byron(ByronAddress { payload })
+        use dugite_primitives::address::byron::{ByronAddrType, ByronAddressPayload};
+        Address::Byron(ByronAddress {
+            payload: ByronAddressPayload {
+                addr_type: match addr_type {
+                    0 => ByronAddrType::PubKey,
+                    2 => ByronAddrType::Redeem,
+                    other => panic!("{other} is not a Byron address type"),
+                },
+                root: [root_byte; 28],
+                attributes: vec![0xa0], // empty attributes map
+            }
+            .to_wire_bytes(),
+        })
     }
 
     fn make_redeem_address(root_byte: u8) -> Address {

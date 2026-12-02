@@ -11,7 +11,7 @@
 //! inner_cbor = CBOR array(3)[
 //!     bstr(28)(addr_root),          // Blake2b-224(SHA3-256(addr_spec_cbor))
 //!     map(attributes),              // {} mainnet, {2: bytes(magic)} testnet
-//!     u8(addr_type),                // 0=PubKey 1=Script 2=Redeem
+//!     u8(addr_type),                // 0=PubKey 2=Redeem (1 is rejected)
 //! ]
 //!
 //! addr_spec_cbor = CBOR array(3)[
@@ -27,11 +27,14 @@ use blake2b_simd::Params as Blake2bParams;
 use sha3::{Digest, Sha3_256};
 use thiserror::Error;
 
-/// Address type discriminant (matches Cardano's `AddrType`).
+/// Address type discriminant (matches cardano-ledger's `AddrType`).
+///
+/// cardano-ledger rev 95b369053fd3, `Cardano/Chain/Common/AddrSpendingData.hs`
+/// L108-113: only `ATVerKey` (0) and `ATRedeem` (2) decode; every other tag,
+/// including the old cardano-sl script type 1, is `DecoderErrorUnknownTag`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ByronAddrType {
     PubKey = 0,
-    Script = 1,
     Redeem = 2,
 }
 
@@ -39,7 +42,6 @@ impl ByronAddrType {
     fn from_u8(v: u8) -> Result<Self, ByronAddressError> {
         match v {
             0 => Ok(Self::PubKey),
-            1 => Ok(Self::Script),
             2 => Ok(Self::Redeem),
             other => Err(ByronAddressError::InvalidAddrType(other)),
         }
@@ -72,6 +74,8 @@ pub enum ByronAddressError {
     InvalidAddrType(u8),
     #[error("invalid root hash length: expected 28, got {0}")]
     InvalidRootLen(usize),
+    #[error("{0} trailing byte(s) after the address")]
+    TrailingBytes(usize),
 }
 
 impl ByronAddressPayload {
@@ -105,29 +109,53 @@ impl ByronAddressPayload {
         out
     }
 
-    /// Parse from wire-format CBOR bytes.  Validates the CRC-32 checksum.
+    /// Parse from wire-format CBOR bytes, exactly as cardano-ledger decodes a
+    /// Byron `Address` (rev 95b369053fd3):
+    ///
+    /// * `Address.hs` `decodeBootstrapAddress` runs `decodeFull'` over the WHOLE
+    ///   buffer, so any trailing byte fails the decode.
+    /// * `Cardano/Chain/Common/CBOR.hs` `decodeCrcProtected`: `enforceSize 2`,
+    ///   then the tag-24 nested bytes, then a `Word32` CRC that must equal
+    ///   `crc32 body`, then `decodeFull'` of the body (again no trailing bytes).
+    /// * `Address.hs` `DecCBOR Address`: the body is a definite `array(3)` of
+    ///   `[root(28 bytes), attributes, addrType]`; the head need not be minimal.
+    /// * `Attributes.hs` `decCBORAttributes` at `byronProtVer` (version 1):
+    ///   `decodeMapSkel`, i.e. a DEFINITE-length map with strictly increasing
+    ///   `Word8` keys and byte-string values. Key 1 must hold a canonical byte
+    ///   string (`HDAddressPayload`), key 2 a canonical `Word32`
+    ///   (`AddrAttributes.hs`); other keys are kept opaque.
+    /// * `AddrSpendingData.hs` `DecCBOR AddrType`: canonical `Word8`, 0 or 2.
     pub fn from_wire_bytes(bytes: &[u8]) -> Result<Self, ByronAddressError> {
+        let cbor = |e: minicbor::decode::Error| ByronAddressError::Cbor(e.to_string());
         let mut d = minicbor::Decoder::new(bytes);
 
-        d.array()
-            .map_err(|e| ByronAddressError::Cbor(e.to_string()))?;
+        // `enforceSize "decodeCrcProtected" 2`: a definite array of exactly 2.
+        match d.array().map_err(cbor)? {
+            Some(2) => {}
+            other => {
+                return Err(ByronAddressError::Cbor(format!(
+                    "expected array(2), got {other:?}"
+                )))
+            }
+        }
 
-        let tag = d
-            .tag()
-            .map_err(|e| ByronAddressError::Cbor(e.to_string()))?;
+        // `decodeNestedCborBytes`: tag 24 over a definite byte string.
+        let tag = d.tag().map_err(cbor)?;
         if tag.as_u64() != 24 {
             return Err(ByronAddressError::Cbor(format!(
                 "expected tag 24, got {}",
                 tag.as_u64()
             )));
         }
-        let inner = d
-            .bytes()
-            .map_err(|e| ByronAddressError::Cbor(e.to_string()))?;
+        let inner = d.bytes().map_err(cbor)?;
 
-        let expected_crc = d
-            .u32()
-            .map_err(|e| ByronAddressError::Cbor(e.to_string()))?;
+        let expected_crc = d.u32().map_err(cbor)?;
+
+        // `decodeFull'`: the whole buffer must be consumed.
+        if d.position() != bytes.len() {
+            return Err(ByronAddressError::TrailingBytes(bytes.len() - d.position()));
+        }
+
         let actual_crc = crc32_ieee(inner);
         if actual_crc != expected_crc {
             return Err(ByronAddressError::CrcMismatch {
@@ -231,35 +259,138 @@ fn encode_inner(p: &ByronAddressPayload) -> Vec<u8> {
 
 /// Decode an inner payload CBOR blob into `ByronAddressPayload`.
 fn decode_inner(inner: &[u8]) -> Result<ByronAddressPayload, ByronAddressError> {
+    let cbor = |e: minicbor::decode::Error| ByronAddressError::Cbor(e.to_string());
+
+    // The body is the tuple `(root, attributes, addrType)` that
+    // `decodeCrcProtected` decodes: a DEFINITE array of exactly 3. Its head may
+    // use a wider-than-minimal length (the NDC corpus's VALID
+    // `byron-payload-array-with-a-wide-head` is `98 03 ..`): only the hashed
+    // `Address'` preimage insists on `decodeListLenCanonical`, and that is not
+    // on the decode path. An indefinite array is refused.
     let mut d = minicbor::Decoder::new(inner);
+    match d.array().map_err(cbor)? {
+        Some(3) => {}
+        other => {
+            return Err(ByronAddressError::Cbor(format!(
+                "inner payload is not a definite array(3), got {other:?}"
+            )))
+        }
+    }
 
-    d.array()
-        .map_err(|e| ByronAddressError::Cbor(e.to_string()))?;
-
-    let root_bytes = d
-        .bytes()
-        .map_err(|e| ByronAddressError::Cbor(e.to_string()))?;
+    let root_bytes = d.bytes().map_err(cbor)?;
     if root_bytes.len() != 28 {
         return Err(ByronAddressError::InvalidRootLen(root_bytes.len()));
     }
     let mut root = [0u8; 28];
     root.copy_from_slice(root_bytes);
 
-    // Capture the raw CBOR bytes of the attributes map.
+    // Attributes: definite map, strictly increasing Word8 keys, bytes values.
     let attrs_start = d.position();
-    d.skip()
-        .map_err(|e| ByronAddressError::Cbor(e.to_string()))?;
+    let n = d
+        .map()
+        .map_err(cbor)?
+        .ok_or_else(|| ByronAddressError::Cbor("indefinite-length attributes map".into()))?;
+    let mut previous_key: Option<u8> = None;
+    for _ in 0..n {
+        let key = d.u8().map_err(cbor)?;
+        if previous_key.is_some_and(|p| key <= p) {
+            return Err(ByronAddressError::Cbor(
+                "attribute keys are not strictly increasing".into(),
+            ));
+        }
+        previous_key = Some(key);
+        let value = d.bytes().map_err(cbor)?;
+        match key {
+            1 if !is_canonical_bytes_item(value) => {
+                return Err(ByronAddressError::Cbor(
+                    "HD address payload is not a canonical byte string".into(),
+                ))
+            }
+            2 if !is_canonical_u32_item(value) => {
+                return Err(ByronAddressError::Cbor(
+                    "network magic is not a canonical Word32".into(),
+                ))
+            }
+            _ => {}
+        }
+    }
     let attrs_end = d.position();
     let attributes = inner[attrs_start..attrs_end].to_vec();
 
-    let addr_type_raw = d.u8().map_err(|e| ByronAddressError::Cbor(e.to_string()))?;
-    let addr_type = ByronAddrType::from_u8(addr_type_raw)?;
+    // `decodeWord8Canonical`: a one-byte unsigned integer, 0 or 2.
+    let addr_type_byte = *inner
+        .get(attrs_end)
+        .ok_or_else(|| ByronAddressError::Cbor("missing address type".into()))?;
+    if addr_type_byte >= 0x18 {
+        return Err(ByronAddressError::Cbor(
+            "address type is not a canonical small unsigned integer".into(),
+        ));
+    }
+    let addr_type = ByronAddrType::from_u8(addr_type_byte)?;
+
+    // `decodeFull'` of the body: nothing may follow the address type.
+    let consumed = attrs_end + 1;
+    if consumed != inner.len() {
+        return Err(ByronAddressError::TrailingBytes(inner.len() - consumed));
+    }
 
     Ok(ByronAddressPayload {
         addr_type,
         root,
         attributes,
     })
+}
+
+/// `decodeFull byronProtVer` of `decodeBytesCanonical`: `v` is exactly one
+/// definite byte string whose length header is minimal.
+fn is_canonical_bytes_item(v: &[u8]) -> bool {
+    let Some(&first) = v.first() else {
+        return false;
+    };
+    if first >> 5 != 2 {
+        return false;
+    }
+    let (header, len): (usize, u64) = match first & 0x1f {
+        n @ 0..=23 => (1, u64::from(n)),
+        24 => match v.get(1) {
+            Some(&l) if l >= 24 => (2, u64::from(l)),
+            _ => return false,
+        },
+        25 => match v.get(1..3) {
+            Some(b) if u16::from_be_bytes([b[0], b[1]]) >= 256 => {
+                (3, u64::from(u16::from_be_bytes([b[0], b[1]])))
+            }
+            _ => return false,
+        },
+        26 => match v.get(1..5) {
+            Some(b) if u32::from_be_bytes([b[0], b[1], b[2], b[3]]) >= 65_536 => {
+                (5, u64::from(u32::from_be_bytes([b[0], b[1], b[2], b[3]])))
+            }
+            _ => return false,
+        },
+        // 8-byte lengths cannot fit a buffer we hold; indefinite (31) and the
+        // reserved values are not canonical bytes.
+        _ => return false,
+    };
+    (v.len() as u64) == header as u64 + len
+}
+
+/// `decodeFullDecoder ... decodeWord32Canonical`: `v` is exactly one unsigned
+/// integer that fits in 32 bits, in its shortest encoding.
+fn is_canonical_u32_item(v: &[u8]) -> bool {
+    let Some(&first) = v.first() else {
+        return false;
+    };
+    if first >> 5 != 0 {
+        return false;
+    }
+    match first & 0x1f {
+        0..=23 => v.len() == 1,
+        24 => v.len() == 2 && v[1] >= 24,
+        25 => v.len() == 3 && u16::from_be_bytes([v[1], v[2]]) >= 256,
+        26 => v.len() == 5 && u32::from_be_bytes([v[1], v[2], v[3], v[4]]) >= 65_536,
+        _ => false,
+    }
 }
 
 /// CRC-32/ISO-HDLC checksum (same as `crc::CRC_32_ISO_HDLC` used by the in-house decoder).
