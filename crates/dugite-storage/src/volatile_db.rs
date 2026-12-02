@@ -502,6 +502,25 @@ fn replay_wal(path: &Path) -> io::Result<Vec<WalEntry>> {
     Ok(entries)
 }
 
+/// What [`VolatileDB::prune_unreachable_from`] removed, split by slot against
+/// the anchor (the immutable tip).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UnreachablePrune {
+    /// Unreachable blocks at or below the anchor's slot: already immutable,
+    /// or forks that can never be adopted. Garbage, not loss.
+    pub at_or_below_anchor: usize,
+    /// Unreachable blocks above the anchor's slot: disconnected from the
+    /// immutable tip, dropped, and to be re-fetched from peers.
+    pub above_anchor: usize,
+}
+
+impl UnreachablePrune {
+    /// Total number of blocks removed.
+    pub fn total(&self) -> usize {
+        self.at_or_below_anchor + self.above_anchor
+    }
+}
+
 /// A block stored in the volatile DB.
 #[derive(Debug, Clone)]
 pub struct VolatileBlock {
@@ -1098,8 +1117,32 @@ impl VolatileDB {
     /// ChainDB tip is always reachable from the immutable tip, so live sync
     /// simply re-fetches the pruned region from the network.
     ///
-    /// Returns the number of blocks removed.
-    pub fn prune_unreachable_from(&mut self, anchor: &Hash32) -> usize {
+    /// Every unreachable block is removed. The returned [`UnreachablePrune`]
+    /// splits them by slot against `anchor_slot` (the immutable tip's slot),
+    /// because the two halves mean very different things:
+    ///
+    /// * `at_or_below_anchor` — blocks at or below the immutable tip. These
+    ///   are either already in the ImmutableDB (the volatile→immutable flush
+    ///   defers WAL reclamation, so every clean restart replays the flushed
+    ///   ancestors, the anchor block itself included) or dead forks that can
+    ///   never be adopted because they would roll back past the immutable
+    ///   tip. Haskell's VolatileDB garbage-collects exactly this set by slot
+    ///   (`VolatileDB.garbageCollect`, ouroboros-consensus
+    ///   `Storage/VolatileDB/API.hs`). Nothing is lost and nothing needs
+    ///   re-fetching.
+    /// * `above_anchor` — blocks newer than the immutable tip that do not
+    ///   connect to it: the crash-left gap described above. These really are
+    ///   dropped and must be re-fetched from peers.
+    ///
+    /// `<=` rather than Haskell's `<`: the persisted copy of the anchor block
+    /// itself is never reached by the forward walk (it starts at the anchor's
+    /// successors), and it is already immutable. An EBB successor sharing the
+    /// anchor's slot is reached by the walk, so it is never removed here.
+    pub fn prune_unreachable_from(
+        &mut self,
+        anchor: &Hash32,
+        anchor_slot: u64,
+    ) -> UnreachablePrune {
         use std::collections::VecDeque;
         let mut reachable: HashSet<Hash32> = HashSet::new();
         let mut queue: VecDeque<Hash32> = VecDeque::new();
@@ -1113,17 +1156,24 @@ impl VolatileDB {
                 }
             }
         }
+        let mut outcome = UnreachablePrune::default();
         let unreachable: Vec<Hash32> = self
             .blocks
-            .keys()
-            .filter(|h| !reachable.contains(*h))
-            .copied()
+            .iter()
+            .filter(|(h, _)| !reachable.contains(*h))
+            .map(|(h, b)| {
+                if b.slot <= anchor_slot {
+                    outcome.at_or_below_anchor += 1;
+                } else {
+                    outcome.above_anchor += 1;
+                }
+                *h
+            })
             .collect();
-        let n = unreachable.len();
-        if n > 0 {
+        if !unreachable.is_empty() {
             self.remove_blocks_by_hashes(&unreachable);
         }
-        n
+        outcome
     }
 
     /// Remove a specific set of blocks by hash.
@@ -2182,8 +2232,16 @@ mod tests {
         db.add_block(h(6), 110, 15, h(5), b"o1".to_vec());
         db.add_block(h(7), 111, 16, h(6), b"o2".to_vec());
 
-        let pruned = db.prune_unreachable_from(&anchor);
-        assert_eq!(pruned, 2, "the two gap-suffix blocks must be pruned");
+        // Anchor (immutable tip) at slot 100: the gap suffix is above it.
+        let pruned = db.prune_unreachable_from(&anchor, 100);
+        assert_eq!(
+            pruned,
+            UnreachablePrune {
+                at_or_below_anchor: 0,
+                above_anchor: 2
+            },
+            "the two gap-suffix blocks must be pruned as disconnected"
+        );
         assert!(db.get_block(&h(1)).is_some());
         assert!(db.get_block(&h(2)).is_some());
         assert!(db.get_block(&h(9)).is_some(), "connected fork survives");
@@ -2198,7 +2256,7 @@ mod tests {
         let anchor = h(0xAA);
         db.add_block(h(1), 101, 11, anchor, b"b1".to_vec());
         db.add_block(h(2), 102, 12, h(1), b"b2".to_vec());
-        assert_eq!(db.prune_unreachable_from(&anchor), 0);
+        assert_eq!(db.prune_unreachable_from(&anchor, 100).total(), 0);
         assert_eq!(db.len(), 2);
     }
 
@@ -2210,8 +2268,41 @@ mod tests {
         let mut db = VolatileDB::new();
         db.add_block(h(6), 110, 15, h(5), b"o1".to_vec());
         db.add_block(h(7), 111, 16, h(6), b"o2".to_vec());
-        assert_eq!(db.prune_unreachable_from(&h(0xAA)), 2);
+        assert_eq!(db.prune_unreachable_from(&h(0xAA), 100).above_anchor, 2);
         assert_eq!(db.len(), 0);
+    }
+
+    /// The prune splits what it removes by slot against the anchor: stale
+    /// copies of already-immutable blocks (the anchor block itself included)
+    /// and dead forks below the anchor are garbage; only blocks ABOVE the
+    /// anchor that fail to connect are reported as disconnected. Every
+    /// unreachable block is still removed, and every reachable one kept.
+    #[test]
+    fn prune_unreachable_splits_garbage_from_disconnected() {
+        let mut db = VolatileDB::new();
+        // Immutable tip at slot 100.
+        let anchor = h(0xAA);
+        // Stale replayed ancestors: a1 <- anchor (the anchor itself is
+        // replayed too).
+        db.add_block(h(0xA1), 99, 9, h(0xA0), b"a1".to_vec());
+        db.add_block(anchor, 100, 10, h(0xA1), b"anchor".to_vec());
+        // A dead fork below the anchor.
+        db.add_block(h(0xF1), 98, 9, h(0xA0), b"dead".to_vec());
+        // Connected suffix.
+        db.add_block(h(1), 101, 11, anchor, b"b1".to_vec());
+        // Disconnected suffix above the anchor (parent h(5) missing).
+        db.add_block(h(6), 110, 15, h(5), b"o1".to_vec());
+
+        let pruned = db.prune_unreachable_from(&anchor, 100);
+        assert_eq!(
+            pruned,
+            UnreachablePrune {
+                at_or_below_anchor: 3,
+                above_anchor: 1
+            }
+        );
+        assert_eq!(db.len(), 1);
+        assert!(db.has_block(&h(1)), "the connected block survives");
     }
 
     /// A Byron EBB and the first main block of an epoch share an absolute
@@ -4194,7 +4285,15 @@ mod tests {
         let mut db2 = VolatileDB::open(path).expect("reopen");
         assert_eq!(db2.len(), 6, "replay restores the full deferred WAL");
         let anchor = mk(3).0;
-        db2.prune_unreachable_from(&anchor);
+        let pruned = db2.prune_unreachable_from(&anchor, mk(3).1);
+        assert_eq!(
+            pruned,
+            UnreachablePrune {
+                at_or_below_anchor: 3,
+                above_anchor: 0
+            },
+            "flushed ancestors (anchor included) are garbage, not disconnected"
+        );
         assert_eq!(db2.len(), 3, "recovery prunes the flushed ancestor blocks");
         for i in 1..=3u64 {
             assert!(!db2.has_block(&mk(i).0), "b{i} pruned on recovery");
