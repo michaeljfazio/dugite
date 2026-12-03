@@ -154,7 +154,7 @@
     "ledger failures: ReferenceInputNotFound"
   ],
   "00052": [
-    "ConwayUtxowFailure/UtxoFailure/UtxosFailure/ValidationTagMismatch [1, 0, 0, 0] -> ValidationTagMismatch (PassedUnexpectedly)"
+    "ConwayUtxowFailure/UtxoFailure/BadInputsUTxO [1, 0, 1] -> BadInputsUTxO"
   ],
   "00053": [
     "ConwayUtxowFailure/ConflictingMetadataHash [1, 7] -> ConflictingMetadataHash"

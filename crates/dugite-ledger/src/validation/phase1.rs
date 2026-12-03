@@ -1633,6 +1633,40 @@ pub(super) fn run_phase1_rules(
         }
     }
 
+    // Rule 2b: every COLLATERAL input must exist in the UTxO, UNCONDITIONALLY.
+    //
+    // Haskell folds the collateral set into the same bad-inputs check as the
+    // spending inputs (cardano-ledger-conway 1.24.0.1, rev 95b369053fd3):
+    //
+    //   Alonzo  (Alonzo/Rules/Utxo.hs:523-526, 544-546)
+    //     inputsAndCollateral = Set.union (txBody ^. inputsTxBodyL)
+    //                                     (txBody ^. collateralInputsTxBodyL)
+    //     {- inputsAndCollateral = txins txb ∪ collateral txb -}
+    //     runTest $ Shelley.validateBadInputsUTxO utxo inputsAndCollateral
+    //   Babbage (Babbage/Rules/Utxo.hs:364, 388-390; Conway reuses it through
+    //            `babbageUtxoValidation`, Conway/Rules/Utxo.hs:250-254)
+    //     allInputs = txBody ^. allInputsTxBodyF   -- inputs ∪ collateral ∪ reference
+    //     {- allInputs = spendInputs txb ∪ collInputs txb ∪ refInputs txb -}
+    //     runTest $ Shelley.validateBadInputsUTxO utxo allInputs
+    //
+    // A bare `runTest`: not gated on scripts, redeemers or `isValid`. The
+    // collateral-specific predicates (`feesOK`) ARE gated on a non-empty
+    // redeemer map and see `Map.restrictKeys utxo collateral`, which silently
+    // drops a missing input — so they can never be the thing that reports it.
+    // dugite used to look collateral up only inside `check_collateral`, which
+    // runs for Plutus transactions, so a native-script (or script-free)
+    // transaction naming an absent collateral input was accepted.
+    //
+    // Deliberately NOT an `InputNotFound`: that variant gates the value
+    // conservation and witness checks through `inputs_resolved`, and Haskell
+    // still evaluates those when only a collateral input is missing (the
+    // collateral value is not part of `consumed`).
+    for col_input in super::input_set::tx_in_set(&body.collateral) {
+        if utxo_set.lookup(col_input).is_none() {
+            errors.push(ValidationError::CollateralNotFound(col_input.to_string()));
+        }
+    }
+
     // ------------------------------------------------------------------
     // Per-proposal deposit validation (Haskell `ProposalDepositIncorrect`)
     //
