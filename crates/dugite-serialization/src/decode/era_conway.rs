@@ -1460,8 +1460,9 @@ pub(crate) fn read_datum_option(r: &mut Reader<'_>) -> Result<OutputDatum, Seria
 ///   itself — an array, NOT wrapped in a bytes string. Reading `read_bytes`
 ///   here trips the "expected bytes, got array" decode failure that orphaned
 ///   preprod block 4734057 at slot 123,678,510.
-/// - `script_type == 1/2/3` (plutus_v1/v2/v3): the value is a bytes string
-///   containing the serialized Plutus script.
+/// - `script_type == 1/2/3/4` (plutus_v1/v2/v3/v4): the value is a bytes string
+///   containing the serialized Plutus script. A language the era does not support
+///   (PlutusV4 before Dijkstra) is refused, as Haskell's decoder refuses it.
 ///
 /// This mirrors the Babbage `read_script_ref` shape (see `era_babbage.rs`).
 pub(crate) fn read_script_ref(
@@ -1486,12 +1487,41 @@ pub(crate) fn read_script_ref(
                 script: kept.value,
             }
         }
-        1 => ScriptRef::PlutusV1(sr.read_bytes_owned()?),
-        2 => ScriptRef::PlutusV2(sr.read_bytes_owned()?),
-        3 => ScriptRef::PlutusV3(sr.read_bytes_owned()?),
-        // PlutusV4: Dijkstra language tag 4. Wire shape identical to V3 —
-        // `bstr(flat_program)`. Cost-model slot 3 (issue #475 Phase 5).
-        4 => ScriptRef::PlutusV4(sr.read_bytes_owned()?),
+        // A Plutus language the era does not support is a DECODE failure, at every
+        // protocol version of the era. cardano-ledger 95b369053fd3:
+        // `decodeScript` maps tags 1-4 to `decodePlutusScript SPlutusV1..V4`
+        // (`Alonzo/Scripts.hs:737-743`, and `:751-757` for decoder PV >= 12), and
+        // `decodePlutusScript` ends in the era's `mkPlutusScript`
+        // (`Alonzo/Scripts.hs:695-702`). Conway's `mkPlutusScript` accepts V1-V3 only
+        // and sends every other language to `eraUnsupportedLanguage`
+        // (`Conway/Scripts.hs:100-105`), which is `fail "<lang> isn't supported in the
+        // <era> era"` (`Alonzo/Scripts.hs:775-778`). The reference script is decoded by
+        // `decodeCIC "Script"` inside `decodeBabbageTxOut`'s key 3
+        // (`Babbage/TxOut.hs:648-650`, `:778-784`), and Conway's `TxOut` is
+        // `BabbageTxOut ConwayEra` (`Conway/TxOut.hs:37`). Dijkstra's `mkPlutusScript`
+        // admits V4 (`Dijkstra/Scripts.hs:492`). The collateral return is the same
+        // `TxOut` type, so it goes through here too.
+        1..=4 => {
+            let (supported, name) = match script_type {
+                1 => (era.supports_plutus(), "PlutusV1"),
+                2 => (era.supports_plutus_v2(), "PlutusV2"),
+                3 => (era.supports_plutus_v3(), "PlutusV3"),
+                _ => (era.supports_plutus_v4(), "PlutusV4"),
+            };
+            // `decodePlutusScript` reads the bytes (`decCBOR`) before `mkPlutusScript`.
+            let bytes = sr.read_bytes_owned()?;
+            if !supported {
+                return Err(SerializationError::CborDecode(format!(
+                    "script_ref: {name} isn't supported in the {era:?} era"
+                )));
+            }
+            match script_type {
+                1 => ScriptRef::PlutusV1(bytes),
+                2 => ScriptRef::PlutusV2(bytes),
+                3 => ScriptRef::PlutusV3(bytes),
+                _ => ScriptRef::PlutusV4(bytes),
+            }
+        }
         other => {
             return Err(SerializationError::CborDecode(format!(
                 "script_ref: unknown script type {other}"
