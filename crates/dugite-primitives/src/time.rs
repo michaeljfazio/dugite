@@ -158,7 +158,7 @@ impl GenesisSlotLength {
         if micros == 0 {
             return Err("slotLength must be positive".to_string());
         }
-        if micros % 1_000 != 0 {
+        if !micros.is_multiple_of(1_000) {
             return Err(format!(
                 "slotLength {} s is not a whole number of milliseconds, which dugite cannot \
                  represent exactly",
