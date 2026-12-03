@@ -1466,9 +1466,21 @@ fn encode_gov_state(
 /// (`(0, _) < (1, _)`) puts the two groups in the wrong order. `encodeSet`
 /// writes a `Set (Credential _)` in this order (`foldMap'` over the set).
 pub(crate) fn cmp_ledger_credential(a: &(u8, Vec<u8>), b: &(u8, Vec<u8>)) -> std::cmp::Ordering {
+    cmp_ledger_credential_parts(a.0, &a.1, b.0, &b.1)
+}
+
+/// [`cmp_ledger_credential`] over borrowed `(tag, hash)` parts.
+fn cmp_ledger_credential_parts(
+    a_tag: u8,
+    a_hash: &[u8],
+    b_tag: u8,
+    b_hash: &[u8],
+) -> std::cmp::Ordering {
     // ScriptHashObj (tag 1) ranks 0; KeyHashObj (tag 0) ranks 1.
-    let rank = |c: &(u8, Vec<u8>)| u8::from(c.0 != 1);
-    rank(a).cmp(&rank(b)).then_with(|| a.1.cmp(&b.1))
+    let rank = |tag: u8| u8::from(tag != 1);
+    rank(a_tag)
+        .cmp(&rank(b_tag))
+        .then_with(|| a_hash.cmp(b_hash))
 }
 
 /// Encode a `Set (Credential _)` as `encodeSet` does: `tag(258)`, a definite
@@ -1497,9 +1509,11 @@ fn encode_drep_state(
     // ledger order. The snapshot is built from a hash map, so sort here.
     let mut dreps: Vec<&crate::node::n2c_query::types::DRepSnapshot> = dreps.iter().collect();
     dreps.sort_by(|a, b| {
-        cmp_ledger_credential(
-            &(a.credential_type, a.credential_hash.clone()),
-            &(b.credential_type, b.credential_hash.clone()),
+        cmp_ledger_credential_parts(
+            a.credential_type,
+            &a.credential_hash,
+            b.credential_type,
+            &b.credential_hash,
         )
     });
     enc.map(dreps.len() as u64).ok();

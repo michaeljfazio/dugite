@@ -160,7 +160,12 @@ pub(crate) fn handle_drep_state(
             let filtered = state
                 .drep_entries
                 .iter()
-                .filter(|d| creds.iter().any(|(_, h)| h == &d.credential_hash))
+                // `Map.restrictKeys` on `Credential DRepRole`: type AND hash.
+                .filter(|d| {
+                    creds
+                        .iter()
+                        .any(|(t, h)| *t == d.credential_type && h == &d.credential_hash)
+                })
                 .cloned()
                 .collect();
             QueryResult::DRepState(filtered)
@@ -611,6 +616,44 @@ mod tests {
             }
             _ => panic!("Expected DRepState"),
         }
+    }
+
+    /// `queryDRepState` is `Map.restrictKeys` on `Credential DRepRole`: a
+    /// `[0, h]` request must not return the script DRep `[1, h]`, and back.
+    fn drep_state_typed_filter(drep_type: u8, filter_type: u8) -> usize {
+        use crate::node::n2c_query::types::DRepSnapshot;
+        let state = NodeStateSnapshot {
+            drep_entries: vec![DRepSnapshot {
+                credential_hash: vec![0x6d; 28],
+                credential_type: drep_type,
+                deposit: 0,
+                anchor_url: None,
+                anchor_hash: None,
+                expiry_epoch: 0,
+                delegators: vec![],
+            }],
+            ..NodeStateSnapshot::default()
+        };
+        let mut buf = Vec::new();
+        let mut enc = minicbor::Encoder::new(&mut buf);
+        enc.tag(minicbor::data::Tag::new(258)).unwrap();
+        enc.array(1).unwrap();
+        enc.array(2).unwrap();
+        enc.u8(filter_type).unwrap();
+        enc.bytes(&[0x6d; 28]).unwrap();
+        let mut dec = minicbor::Decoder::new(&buf);
+        match handle_drep_state(&state, &mut dec) {
+            QueryResult::DRepState(dreps) => dreps.len(),
+            other => panic!("Expected DRepState, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn drep_state_filter_matches_credential_type() {
+        assert_eq!(drep_state_typed_filter(1, 0), 0);
+        assert_eq!(drep_state_typed_filter(0, 1), 0);
+        assert_eq!(drep_state_typed_filter(1, 1), 1);
+        assert_eq!(drep_state_typed_filter(0, 0), 1);
     }
 
     #[test]
