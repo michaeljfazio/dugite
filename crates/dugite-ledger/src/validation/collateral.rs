@@ -88,41 +88,40 @@ pub(crate) fn check_collateral(
     // `collateral_inputs` is a `Set TxIn` too (same `decodeSet`): a pre-PV9
     // duplicate is one collateral input, counted once.
     for col_input in tx_in_set(&body.collateral) {
-        match utxo_set.lookup(col_input) {
-            Some(output) => {
-                // ScriptsNotPaidUTxO: collateral inputs must be at VKey (non-script) addresses.
-                // Byron/bootstrap addresses are accepted. Script-locked UTxOs are rejected.
-                let is_script_locked = match &output.address {
-                    dugite_primitives::address::Address::Base(b) => {
-                        matches!(b.payment, Credential::Script(_))
-                    }
-                    dugite_primitives::address::Address::Enterprise(e) => {
-                        matches!(e.payment, Credential::Script(_))
-                    }
-                    dugite_primitives::address::Address::Pointer(p) => {
-                        matches!(p.payment, Credential::Script(_))
-                    }
-                    // Byron/Bootstrap addresses are VKey-locked — accepted as collateral
-                    _ => false,
-                };
-                if is_script_locked {
-                    script_locked_inputs.push(col_input.to_string());
+        // A missing collateral input is reported once, unconditionally, by
+        // phase-1 Rule 2b (Haskell's bad-inputs check). Haskell's `feesOK`
+        // sees `Map.restrictKeys utxo collateral`, which drops it silently,
+        // so the balance checks below run over the inputs that DO resolve.
+        if let Some(output) = utxo_set.lookup(col_input) {
+            // ScriptsNotPaidUTxO: collateral inputs must be at VKey (non-script) addresses.
+            // Byron/bootstrap addresses are accepted. Script-locked UTxOs are rejected.
+            let is_script_locked = match &output.address {
+                dugite_primitives::address::Address::Base(b) => {
+                    matches!(b.payment, Credential::Script(_))
                 }
-
-                collateral_value = collateral_value.saturating_add(output.value.coin.0);
-                // Accumulate multi-asset from collateral inputs
-                for (policy, assets) in &output.value.multi_asset {
-                    for (name, qty) in assets {
-                        *collateral_multi_asset
-                            .entry(*policy)
-                            .or_default()
-                            .entry(name.clone())
-                            .or_insert(0) += *qty as i128;
-                    }
+                dugite_primitives::address::Address::Enterprise(e) => {
+                    matches!(e.payment, Credential::Script(_))
                 }
+                dugite_primitives::address::Address::Pointer(p) => {
+                    matches!(p.payment, Credential::Script(_))
+                }
+                // Byron/Bootstrap addresses are VKey-locked — accepted as collateral
+                _ => false,
+            };
+            if is_script_locked {
+                script_locked_inputs.push(col_input.to_string());
             }
-            None => {
-                errors.push(ValidationError::CollateralNotFound(col_input.to_string()));
+
+            collateral_value = collateral_value.saturating_add(output.value.coin.0);
+            // Accumulate multi-asset from collateral inputs
+            for (policy, assets) in &output.value.multi_asset {
+                for (name, qty) in assets {
+                    *collateral_multi_asset
+                        .entry(*policy)
+                        .or_default()
+                        .entry(name.clone())
+                        .or_insert(0) += *qty as i128;
+                }
             }
         }
     }
