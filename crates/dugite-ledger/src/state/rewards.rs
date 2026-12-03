@@ -141,12 +141,19 @@ impl Rat {
 /// increment-only, so "absent" ⟺ "zero blocks". Reading the count with
 /// `unwrap_or(0)` reproduces both arms — `Left` passes a literal `0`, `Right`
 /// passes `poolBlocks info`, and both compute `t` from the same `sigma`.
+///
+/// `total_stake` is SIGNED: Haskell's `Coin` is an `Integer`, so
+/// `circulation = maxSupply <-> casReserves` is negative when reserves exceed
+/// the supply (a state no real chain reaches, but the ImpSpec corpus does:
+/// reserves `45000000001056429` against `45e15`), and `sigma` is then negative
+/// and so is the leader probability. A saturating `u64` read it as 0 and
+/// produced an all-zero likelihood (#1196).
 fn build_new_likelihoods(
     go_snapshot: Option<&StakeSnapshot>,
     bprev_blocks_by_pool: &HashMap<Hash28, u64>,
     active_slot_coeff: (u64, u64),
     prev_d: &dugite_primitives::transaction::Rational,
-    total_stake: u64,
+    total_stake: i128,
     epoch_length: u64,
 ) -> HashMap<Hash28, Likelihood> {
     let go = match go_snapshot {
@@ -357,7 +364,7 @@ pub(crate) fn pulse_rupd_member_fold(
             &bprev,
             pp.active_slot_coeff_rational(),
             prev_d,
-            monetary.total_stake,
+            i128::from(monetary.total_stake),
             epoch_length,
         );
         let mut leaders: HashMap<Hash32, Vec<RewardEntry>> = HashMap::new();
@@ -677,12 +684,20 @@ pub fn compute_reward_update(
     // `updateNonMyopic`. Every `return` below therefore has to carry a real
     // `NonMyopic`, not a default one — an empty `likelihoodsNM` is only correct
     // when the GO snapshot genuinely has no pools.
+    // The frozen value is a saturated `u64`; it is the exact circulation
+    // whenever it is positive. At zero it may stand for a negative one, so the
+    // boundary value is used (the same inputs, as reserves are immobile between
+    // the freeze and the boundary outside Shelley->Allegra).
+    let circulation: i128 = match frozen_monetary {
+        Some(m) if m.total_stake > 0 => i128::from(m.total_stake),
+        _ => i128::from(max_lovelace_supply) - i128::from(reserves.0),
+    };
     let new_likelihoods = build_new_likelihoods(
         go_snapshot,
         bprev_blocks_by_pool,
         params.active_slot_coeff_rational(),
         prev_d,
-        total_stake,
+        circulation,
         epoch_length,
     );
     // pv≤6 reward prefilter source set (`fvAddrsRew`). Haskell freezes

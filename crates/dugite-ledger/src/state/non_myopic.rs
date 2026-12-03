@@ -71,6 +71,26 @@ fn rational_to_f64(num: u64, den: u64) -> f64 {
         .unwrap_or(0.0)
 }
 
+/// [`rational_to_f64`] for a SIGNED ratio: `Coin` is an `Integer`, so
+/// `totalStake = maxSupply <-> reserves` is negative when reserves exceed the
+/// supply, and `sigma = poolTotalStake %? totalStake` follows it.
+///
+/// ```haskell
+/// -- cardano-ledger 95b369053f, Shelley/Rewards.hs:393 and PulsingReward.hs:144
+/// sigma = poolTotalStake %? totalStake       -- 0 only when totalStake == 0
+/// totalStake = circulation es maxSupply      -- supply <-> casReserves acnt
+/// ```
+///
+/// A zero denominator yields 0.0, as `%?` does.
+fn signed_rational_to_f64(num: i128, den: i128) -> f64 {
+    if den == 0 {
+        return 0.0;
+    }
+    BigRational::new(BigInt::from(num), BigInt::from(den))
+        .to_f64()
+        .unwrap_or(0.0)
+}
+
 /// ```haskell
 /// leaderProbability :: ActiveSlotCoeff -> Rational -> UnitInterval -> Double
 /// leaderProbability activeSlotCoeff relativeStake decentralizationParameter =
@@ -100,11 +120,11 @@ fn rational_to_f64(num: u64, den: u64) -> f64 {
 /// inside `mkApparentPerformance`.
 pub fn leader_probability(
     active_slot_coeff: (u64, u64),
-    relative_stake: (u64, u64),
+    relative_stake: (u64, i128),
     decentralization: (u64, u64),
 ) -> f64 {
     let asc = rational_to_f64(active_slot_coeff.0, active_slot_coeff.1);
-    let s = rational_to_f64(relative_stake.0, relative_stake.1);
+    let s = signed_rational_to_f64(i128::from(relative_stake.0), relative_stake.1);
     let d_prime = rational_to_f64(decentralization.0, decentralization.1);
 
     (1.0 - (1.0 - asc).powf(s)) * (1.0 - d_prime)
