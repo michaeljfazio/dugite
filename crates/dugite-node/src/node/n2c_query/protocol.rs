@@ -344,7 +344,7 @@ pub(crate) fn handle_genesis_config(state: &NodeStateSnapshot, n2c_version: u16)
                 epoch_length: state.epoch_length,
                 slots_per_kes_period: state.slots_per_kes_period,
                 max_kes_evolutions: state.max_kes_evolutions,
-                slot_length_micros: state.slot_length_secs * 1_000_000,
+                slot_length_micros: state.slot_length_micros,
                 update_quorum: state.update_quorum,
                 max_lovelace_supply: state.max_lovelace_supply,
                 protocol_params: ShelleyPParamsSnapshot {

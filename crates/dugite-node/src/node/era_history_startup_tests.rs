@@ -13,6 +13,11 @@ use super::era_tag_tests::try_build_node_for_magic;
 
 /// Shelley genesis with the real shape of `magic`'s network.
 fn genesis_json(epoch_length: u64, k: u64) -> String {
+    genesis_json_with_slot_length(epoch_length, k, "1")
+}
+
+/// [`genesis_json`] with `slotLength` written as `slot_length` (the JSON number's text).
+fn genesis_json_with_slot_length(epoch_length: u64, k: u64, slot_length: &str) -> String {
     format!(
         r#"{{
   "systemStart": "2022-06-01T00:00:00Z",
@@ -21,7 +26,7 @@ fn genesis_json(epoch_length: u64, k: u64) -> String {
   "activeSlotsCoeff": 0.05,
   "securityParam": {k},
   "epochLength": {epoch_length},
-  "slotLength": 1,
+  "slotLength": {slot_length},
   "maxLovelaceSupply": 45000000000000000,
   "maxKESEvolutions": 62,
   "slotsPerKESPeriod": 129600,
@@ -64,6 +69,106 @@ async fn a_fresh_start_seeds_no_era_transitions_on_any_known_network() {
         );
         assert_eq!(eh.len(), 2, "magic {magic}: Byron and Shelley only");
     }
+}
+
+// ── A sub-second Shelley slot length (#1424) ─────────────────────────────────
+//
+// cardano-ledger rev 95b369053fd3 `Shelley/Genesis.hs`: `sgSlotLength :: !NominalDiffTimeMicro`
+// (L316), parsed by `obj .: "slotLength"` (L506) through `Micro`'s `FromJSON` (L264-267), so
+// `0.2` is 200 000 microseconds. Consensus builds the Shelley era's `EraParams` with
+// `mkSlotLength (fromNominalDiffTimeMicro sgSlotLength)`, its era history converts
+// `slot ↦ eraStart + (slot - eraStartSlot) × slotLength`, and the era history's wire form is
+// `slotLengthToMillisec` (cardano-slotting `Cardano/Slotting/Time.hs` L156-165): 200.
+
+/// A node starts from a 0.2 s genesis (it refused to: the file did not parse), and every
+/// consumer of the slot length holds 200 ms exactly: the era history (slot ↔ time, its wire
+/// `slot_length_ms`), the ledger's Plutus slot configuration, the forge ticker and the
+/// `GetGenesisConfig` snapshot. The 1 s genesis is the control: unchanged.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sub_second_slot_length_reaches_every_consumer_exactly() {
+    use dugite_primitives::time::{SlotNo, SystemStart};
+    for (text, ms) in [("0.2", 200u64), ("1", 1_000)] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("shelley-genesis.json"),
+            genesis_json_with_slot_length(86_400, 432, text),
+        )
+        .expect("write genesis");
+        let node =
+            try_build_node_for_magic(dir.path(), dugite_storage::StorageConfig::default(), 2)
+                .unwrap_or_else(|e| panic!("slotLength {text}: Node::new failed: {e:#}"));
+
+        let start = SystemStart {
+            utc_time: chrono::DateTime::parse_from_rfc3339("2022-06-01T00:00:00Z")
+                .unwrap()
+                .with_timezone(&chrono::Utc),
+        };
+        let eh = node.era_history.read().await;
+        let shelley = eh
+            .entries()
+            .iter()
+            .find(|e| e.era == Era::Shelley)
+            .expect("a Shelley era");
+        assert_eq!(shelley.params.slot_length_ms, ms, "slotLength {text}");
+        let s0 = shelley.start.slot;
+        // eraStart + 7 slots.
+        let t7 = eh.slot_to_wallclock(SlotNo(s0 + 7), &start).unwrap();
+        let era_start = eh.slot_to_wallclock(SlotNo(s0), &start).unwrap();
+        assert_eq!(
+            (t7 - era_start).num_milliseconds(),
+            7 * ms as i64,
+            "slotLength {text}: slot to time"
+        );
+        // Half a slot in is still that slot; the next slot starts exactly one length later.
+        let mid = t7 + chrono::Duration::milliseconds(ms as i64 / 2);
+        assert_eq!(eh.wallclock_to_slot(mid, &start).unwrap(), SlotNo(s0 + 7));
+        let next = t7 + chrono::Duration::milliseconds(ms as i64);
+        assert_eq!(eh.wallclock_to_slot(next, &start).unwrap(), SlotNo(s0 + 8));
+        drop(eh);
+
+        assert_eq!(
+            node.ledger_state.read().await.slot_config.slot_length as u64,
+            ms,
+            "slotLength {text}: the Plutus slot configuration"
+        );
+        assert_eq!(
+            super::forge_tick_period(node.shelley_genesis.as_ref().map(|g| g.slot_length)),
+            std::time::Duration::from_millis(ms),
+            "slotLength {text}: one forge tick per slot"
+        );
+        node.update_query_state().await;
+        let qh = node.query_handler.read().await;
+        let micros = ms * 1_000;
+        assert_eq!(qh.state().slot_length_micros, micros, "slotLength {text}");
+        assert_eq!(
+            qh.state()
+                .genesis_config
+                .as_ref()
+                .expect("GetGenesisConfig snapshot")
+                .slot_length_micros,
+            micros,
+            "slotLength {text}: GetGenesisConfig's sgSlotLength"
+        );
+    }
+}
+
+/// The forge tick is one slot, capped at one second: a 0.2 s slot ticks every 0.2 s, a
+/// 1 s slot every second, and a 2 s or 20 s slot still every second, so an unaligned
+/// ticker is never more than a second late for a slot.
+#[test]
+fn the_forge_tick_is_one_slot_at_most_one_second() {
+    use dugite_primitives::time::GenesisSlotLength;
+    use std::time::Duration;
+    for (micros, tick) in [
+        (200_000u64, Duration::from_millis(200)),
+        (1_000_000, Duration::from_secs(1)),
+        (2_000_000, Duration::from_secs(1)),
+        (20_000_000, Duration::from_secs(1)),
+    ] {
+        let s = GenesisSlotLength::from_micros(micros).unwrap();
+        assert_eq!(super::forge_tick_period(Some(s)), tick, "{micros} µs");
+    }
+    assert_eq!(super::forge_tick_period(None), Duration::from_secs(1));
 }
 
 // ── The history follows the ledger (#1238 review) ───────────────────────────
