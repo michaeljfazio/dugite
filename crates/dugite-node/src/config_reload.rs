@@ -192,6 +192,7 @@ pub fn reload_partition(old: &NodeConfig, new: &NodeConfig) -> ReloadPlan {
     check_restart_required!(turn_on_log_metrics);
     check_restart_required!(diffusion_mode);
     check_restart_required!(experimental_hard_forks_enabled);
+    check_restart_required!(start_as_non_producing_node);
     check_restart_required!(consensus_mode);
 
     plan
@@ -207,6 +208,38 @@ mod tests {
 
     fn default_config() -> NodeConfig {
         NodeConfig::default()
+    }
+
+    /// `StartAsNonProducingNode` is not switched live: cardano-node toggles
+    /// forging on SIGHUP, dugite does not, so a change is reported as needing
+    /// a restart rather than silently left unapplied.
+    #[test]
+    fn test_partition_start_as_non_producing_node_requires_restart() {
+        let old = default_config();
+        let mut new = default_config();
+        new.start_as_non_producing_node = true;
+        let plan = reload_partition(&old, &new);
+        assert!(
+            plan.ignored.contains(&"start_as_non_producing_node"),
+            "ignored = {:?}",
+            plan.ignored
+        );
+    }
+
+    /// The SIGHUP handler reloads with `NodeConfig::load` and logs the error
+    /// with `{e:#}`; the alternate form must carry the refusal's reason.
+    #[test]
+    fn test_reload_refusal_reason_is_in_the_logged_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"Network": "Mainnet", "NetworkMagic": 764824073}"#,
+        )
+        .unwrap();
+        let e = NodeConfig::load(&path).unwrap_err();
+        let logged = format!("{e:#}");
+        assert!(logged.contains("ByronGenesisFile"), "{logged}");
     }
 
     // ── reload_partition: reloadable fields ──────────────────────────────────

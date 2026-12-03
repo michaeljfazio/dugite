@@ -6,6 +6,7 @@ pub mod checkpoints;
 /// integration tests need to exercise the block forging pipeline without
 /// starting a live network.
 pub mod config;
+pub mod config_envelope;
 pub mod config_reload;
 pub mod csj;
 pub mod forge;

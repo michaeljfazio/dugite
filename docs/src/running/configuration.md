@@ -2,6 +2,10 @@
 
 Dugite reads a JSON configuration file that controls network settings, genesis file paths, P2P parameters, and tracing options. The format is compatible with the cardano-node configuration format.
 
+Dugite reads both forms cardano-node 11.2 reads: the flat form shown below, and
+the versioned `cardano-config` envelope cardano-node 11.2 publishes its network
+configs in (see [cardano-node 11.2 enveloped configs](#cardano-node-112-enveloped-configs)).
+
 ## Configuration File Format
 
 The configuration file uses PascalCase keys (matching the cardano-node convention). This is `config/preview/config.json` as shipped in the repository:
@@ -48,6 +52,7 @@ The configuration file uses PascalCase keys (matching the cardano-node conventio
 | `PeerSharing` | boolean/null | `null` | Enable the peer sharing mini-protocol. When `null` (default), peer sharing is automatically disabled for block producers (when `--shelley-kes-key` is provided) and enabled for relays. Set explicitly to override |
 | `ConsensusMode` | string | `"PraosMode"` | `"PraosMode"` (default) or `"GenesisMode"` (trustless bulk sync) — the values a real cardano-node config actually uses (verified against cardano-node 11.0.1, which rejects any other spelling). `"Praos"` / `"Genesis"` are accepted as dugite-only legacy aliases. The `--consensus-mode` CLI flag, taking `praos` or `genesis`, overrides this field |
 | `ExperimentalHardForksEnabled` | boolean | `false` | Advertise readiness for the next major protocol version. `false` → the node signals `ProtVer 11 0` in forged headers and rejects headers whose on-chain protocol version exceeds 11; `true` → signals `ProtVer 12 0` (Dijkstra) and accepts up to 12. Must stay `false` on mainnet. The shipped `config/preview/config.json` sets it `true` |
+| `StartAsNonProducingNode` | boolean | `false` | When `true` the node does not forge, even with block-producer credentials. The credentials are still loaded and checked. As in cardano-node, which starts with block forging disabled when it is set. Changing it takes a restart; a SIGHUP reload logs it as restart-required |
 
 > **`EnableP2P` is not a Dugite config key.** Dugite is always P2P; there is no
 > non-P2P path to switch off. If your config file carries `EnableP2P` (from a
@@ -76,16 +81,24 @@ Genesis file paths are resolved relative to the directory containing the configu
 | `ShelleyGenesisFile` | string | none | Path to Shelley genesis JSON |
 | `AlonzoGenesisFile` | string | none | Path to Alonzo genesis JSON |
 | `ConwayGenesisFile` | string | none | Path to Conway genesis JSON |
-| `DijkstraGenesisFile` | string | none | Path to Dijkstra genesis JSON (post-Conway HFC). Parsed at startup but not yet applied to runtime ledger rules. Overridden by the `--dijkstra-genesis` CLI flag |
+| `DijkstraGenesisFile` | string | none | Path to Dijkstra genesis JSON (post-Conway HFC). Read only when `ExperimentalHardForksEnabled` is `true`, as cardano-node reads it; with the flag off the file is not opened. When it is read, a file that does not load or decode stops the node. Parsed but not yet applied to runtime ledger rules. Overridden by the `--dijkstra-genesis` CLI flag |
 | `ByronGenesisHash` | string | none | Expected Blake2b-256 of the Byron genesis file, as 64 hex characters |
 | `ShelleyGenesisHash` | string | none | Expected Blake2b-256 of the Shelley genesis file |
 | `AlonzoGenesisHash` | string | none | Expected Blake2b-256 of the Alonzo genesis file |
 | `ConwayGenesisHash` | string | none | Expected Blake2b-256 of the Conway genesis file |
 | `DijkstraGenesisHash` | string | none | Expected Blake2b-256 of the Dijkstra genesis file |
 
+**The Byron, Shelley, Alonzo and Conway genesis files are required.** A
+configuration that does not name all four is refused when it is read, as
+cardano-node's parser refuses it: without them the node has no genesis and no
+network identity. (The legacy `GenesisFile` alias cardano-node still accepts for
+Byron and Shelley is not read; name the files with their era keys.) The hashes
+are optional in the flat form and required in the envelope.
+
 At startup the node checks that every configured genesis file exists (resolved
-against the config file's directory) and that every configured hash is exactly
-64 hex characters. Either check failing is a fatal startup error naming the era.
+against the config file's directory), that every configured hash is exactly
+64 hex characters and is the hash of the file, and then loads each genesis. Any
+of these failing is a fatal startup error naming the era.
 
 > **Tip:** Genesis files for each network can be downloaded from the [Cardano Operations Book](https://book.world.dev.cardano.org/).
 
@@ -317,26 +330,97 @@ already holding it, instead of two nodes silently interleaving writes.
 
 ## Minimal Configuration
 
-The smallest viable configuration file specifies only the network:
+The smallest configuration names the four era genesis files; everything else
+takes the defaults tabulated above, and the network magic comes from the Shelley
+genesis:
 
 ```json
 {
-  "Network": "Testnet",
-  "NetworkMagic": 2
+  "ByronGenesisFile": "byron-genesis.json",
+  "ShelleyGenesisFile": "shelley-genesis.json",
+  "AlonzoGenesisFile": "alonzo-genesis.json",
+  "ConwayGenesisFile": "conway-genesis.json"
 }
 ```
 
-All other fields use the defaults tabulated above. Note that with no genesis
-files specified the node falls back to built-in default protocol parameters,
-which will not match a real network — for anything beyond a smoke test, point at
-the genesis files for the network you are joining.
+## cardano-node 11.2 enveloped configs
+
+cardano-node 11.2 reads its configuration through the `cardano-config` library,
+and the network configs it publishes are an envelope:
+
+```json
+{
+  "$schema": "https://raw.githubusercontent.com/IntersectMBO/cardano-config/v2/schemas/config.schema.json",
+  "Version": 2,
+  "MinNodeVersion": "11.2.0",
+  "Configuration": {
+    "Consensus": { "ConsensusMode": "GenesisMode" },
+    "Protocol": {
+      "ByronGenesisFile": "byron-genesis.json",
+      "ByronGenesisHash": "…",
+      "ShelleyGenesisFile": "shelley-genesis.json",
+      "ShelleyGenesisHash": "…",
+      "AlonzoGenesisFile": "alonzo-genesis.json",
+      "AlonzoGenesisHash": "…",
+      "ConwayGenesisFile": "conway-genesis.json",
+      "ConwayGenesisHash": "…",
+      "RequiresNetworkMagic": "RequiresMagic"
+    },
+    "Storage": { "LedgerDB": { … } },
+    "HermodTracing": { … }
+  }
+}
+```
+
+Dugite picks the form the way cardano-node does: a document with a top-level
+`Configuration` key is an envelope; anything else is the flat form. The
+published mainnet, preprod and preview envelopes can be used unedited.
+
+How the envelope maps onto the fields above:
+
+| Envelope | Read as |
+|----------|---------|
+| `Configuration.Protocol.*` | the genesis files and hashes, `RequiresNetworkMagic`, `StartAsNonProducingNode`, `CheckpointsFile`/`CheckpointsFileHash` |
+| `Configuration.Consensus.*` | `ConsensusMode`, `LowLevelGenesisOptions` |
+| `Configuration.Network.DeadlineTargetNumberOf*` | `TargetNumberOf*` |
+| `Configuration.Network.*` (other keys) | `SyncTargetNumberOf*`, `MinBigLedgerPeersForTrustedState`, `DiffusionMode`, `PeerSharing`, `ProtocolIdleTimeout`, `TimeWaitTimeout`, `EgressPollInterval`, `ChainSyncIdleTimeout`; `AcceptedConnectionsLimit` with `HardLimit`/`SoftLimit`/`Delay` |
+| `Configuration.Testing.*` | `ExperimentalHardForksEnabled`, `Test<Era>HardForkAtEpoch`; `DijkstraGenesisFile`/`Hash` only when `ExperimentalHardForksEnabled` is `true` |
+| `Configuration.Storage` | dugite's own `Storage` overrides may sit here beside `LedgerDB`, which dugite does not read |
+| `Configuration.MinSeverity`, `LogDirective`, `MetricsPort`, `TurnOnLogMetrics`, `Rpc`, `ChurnIntervalNormalSecs`, `ChurnIntervalSyncSecs`, `PerIpRateLimitN2n`, `MaxN2cConnections`, `BlockFetchMaxRange` | dugite-only settings, read as in the flat form (cardano-node reports them as unrecognised and ignores them) |
+
+`HermodTracing`, `LocalConnections`, `Mempool` and `Storage.LedgerDB` configure
+cardano-node subsystems dugite does not have, and are not read. `Network` and
+`NetworkMagic` cannot be given in an envelope (`Network` is a section there): the
+network identity comes from the genesis files alone. Other keys at the
+`Configuration` level are logged as unrecognised and ignored, as cardano-node
+does. Older shapes cardano-config migrates in memory (a missing or `1`
+`Version`, `…Config` section names, pre-rename keys such as
+`TargetNumberOfRootPeers`, keys left flat under `Configuration`) are migrated the
+same way, with a warning.
+
+An envelope is **refused** at startup, as cardano-node refuses it, when:
+
+- `Version` is greater than 2, below 1, or not an integer;
+- `MinNodeVersion` is present but not a string (its value is not compared with
+  the node's version, by cardano-node or by dugite);
+- a section (or its old `…Config` name) holds anything but an object, e.g. a path
+  to a separate file;
+- `Configuration.Protocol` lacks any of the four genesis files or the hash of any
+  of them, or `RequiresNetworkMagic` is not `RequiresNoMagic`/`RequiresMagic`;
+- `ConsensusMode` is not `PraosMode`/`GenesisMode`, or `LowLevelGenesisOptions`
+  is given without `GenesisMode`;
+- `ExperimentalHardForksEnabled` is `true` without a `DijkstraGenesisFile`, or a
+  `DijkstraGenesisFile` is given without its `DijkstraGenesisHash` (or the reverse).
+
+The YAML form cardano-node also publishes (`mainnet-config.yaml`) is not read;
+use the JSON one.
 
 ## Format Support
 
-The parser picks its format from the file extension: `.json` is parsed as
-cardano-node-compatible JSON, and **anything else** is parsed as TOML. If the
-path does not exist at all, the node starts on built-in defaults rather than
-failing — so a typo in `--config` produces a mainnet-default node, not an error.
+The parser picks its format from the file extension: `.json` is parsed as JSON,
+`.yaml`/`.yml` is refused, and anything else is parsed as TOML. JSON and TOML go
+through the same reader, so either can be flat or enveloped. A `--config` path
+that does not exist is a startup error.
 
 ## Editing Configuration Interactively
 

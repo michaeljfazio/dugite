@@ -26,7 +26,7 @@ Only use `--release` when running against a live network.
 
 1. **Firewall blocking outbound connections on port 3001.** Ensure outbound TCP connections to port 3001 are allowed.
 
-2. **Incorrect network magic.** Verify the `NetworkMagic` in your config matches the target network:
+2. **Incorrect network magic.** The node takes its magic from the Shelley genesis file the config names (`networkMagic`), and the startup `Network` log line shows the magic it resolved. Verify that it matches the target network:
    - Mainnet: `764824073`
    - Preview: `2`
    - Preprod: `1`

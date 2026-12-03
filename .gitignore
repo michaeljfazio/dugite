@@ -15,6 +15,8 @@ keys/
 *.vkey
 docs/book/
 checkpoints.json
+# Test fixtures are published network files and must be tracked.
+!crates/dugite-node/tests/fixtures/**/checkpoints.json
 .monitoring-data/
 .dump/
 .DS_Store
