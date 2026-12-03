@@ -140,6 +140,18 @@ impl SemanticsVariant {
         matches!(self, SemanticsVariant::D | SemanticsVariant::E)
     }
 
+    /// Whether `shiftByteString`/`rotateByteString` read their amount as a
+    /// Haskell `Int` (an amount outside `Int64` is an evaluation failure)
+    /// rather than an unbounded `Integer`. Mirrors Plutus
+    /// `ensurableByteString` (`IntersectMBO/plutus` @ `1.72.0.0`,
+    /// `PlutusCore/Default/Builtins.hs` L2255-2284 and L2813-2820): `Int` for
+    /// D and E (PV >= `VAN_ROSSEM_PV`), `IntegerCostedLiterally` for A/B/C.
+    /// Only PlutusV3 at PV 9-10 (variant C) reaches the `Integer` branch: the
+    /// two builtins are not available to V1/V2 before PV11.
+    pub fn bitwise_shift_amount_is_int(self) -> bool {
+        matches!(self, SemanticsVariant::D | SemanticsVariant::E)
+    }
+
     /// Whether `appendString`/`equalsString`/`encodeUtf8` size their `Text`
     /// argument(s) by UTF-8 byte-length ÷ 4 (`TextCostedByByteLength`).
     /// `true` for D/E (PV ≥ `VAN_ROSSEM_PV`); `false` for A/B/C
@@ -271,6 +283,17 @@ mod tests {
         assert!(!SemanticsVariant::C.bitwise_max_input_enforced());
         assert!(SemanticsVariant::D.bitwise_max_input_enforced());
         assert!(SemanticsVariant::E.bitwise_max_input_enforced());
+    }
+
+    #[test]
+    fn bitwise_shift_amount_is_int_only_for_d_and_e() {
+        // Plutus `ensurableByteString`: D/E read the shift/rotate amount as
+        // `Int`; A/B/C as an unbounded `Integer`.
+        assert!(!SemanticsVariant::A.bitwise_shift_amount_is_int());
+        assert!(!SemanticsVariant::B.bitwise_shift_amount_is_int());
+        assert!(!SemanticsVariant::C.bitwise_shift_amount_is_int());
+        assert!(SemanticsVariant::D.bitwise_shift_amount_is_int());
+        assert!(SemanticsVariant::E.bitwise_shift_amount_is_int());
     }
 
     #[test]
