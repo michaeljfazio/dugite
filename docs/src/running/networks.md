@@ -37,7 +37,13 @@ dugite-node run \
 ```
 
 The sections below show minimal hand-written equivalents if you would rather
-build your own.
+build your own. Every config must name the four era genesis files (Byron,
+Shelley, Alonzo, Conway): a config that does not is refused at startup, as
+cardano-node refuses it. The network magic is not set in the config. It comes
+from the Shelley genesis (`networkMagic`). Copy the genesis files from
+`config/<network>/`, or from the Cardano Operations Book (see below), next to
+your config, because relative paths are resolved against the config file's
+directory.
 
 ## Connecting to Mainnet
 
@@ -45,8 +51,10 @@ Create a `config-mainnet.json`:
 
 ```json
 {
-  "Network": "Mainnet",
-  "NetworkMagic": 764824073
+  "ByronGenesisFile": "byron-genesis.json",
+  "ShelleyGenesisFile": "shelley-genesis.json",
+  "AlonzoGenesisFile": "alonzo-genesis.json",
+  "ConwayGenesisFile": "conway-genesis.json"
 }
 ```
 
@@ -87,9 +95,9 @@ dugite-node run \
 
 > **Tip:** For a faster initial mainnet sync, consider using [Mithril snapshot import](./mithril.md) first.
 
-> **Note:** A config with no genesis files, like the minimal one above, starts on
-> built-in default protocol parameters rather than mainnet's. Point at the real
-> genesis files — `config/mainnet/` has them — before syncing for real.
+> **Note:** The genesis files must be mainnet's: `config/mainnet/` has them. The
+> node takes its network magic, epoch lengths and initial protocol parameters
+> from them.
 
 ## Connecting to Preview Testnet
 
@@ -104,8 +112,10 @@ and accept on-chain protocol versions up to 12, rather than the default
 
 ```json
 {
-  "Network": "Testnet",
-  "NetworkMagic": 2,
+  "ByronGenesisFile": "byron-genesis.json",
+  "ShelleyGenesisFile": "shelley-genesis.json",
+  "AlonzoGenesisFile": "alonzo-genesis.json",
+  "ConwayGenesisFile": "conway-genesis.json",
   "ExperimentalHardForksEnabled": true
 }
 ```
@@ -150,8 +160,10 @@ Create a `config-preprod.json`:
 
 ```json
 {
-  "Network": "Testnet",
-  "NetworkMagic": 1
+  "ByronGenesisFile": "byron-genesis.json",
+  "ShelleyGenesisFile": "shelley-genesis.json",
+  "AlonzoGenesisFile": "alonzo-genesis.json",
+  "ConwayGenesisFile": "conway-genesis.json"
 }
 ```
 

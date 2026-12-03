@@ -524,6 +524,17 @@ pub struct NodeConfig {
     #[serde(default)]
     pub experimental_hard_forks_enabled: bool,
 
+    /// cardano-node `StartAsNonProducingNode` (default false).
+    ///
+    /// When true the node does not forge, even with block-producer
+    /// credentials. cardano-config 2.2.3.0 `File/Protocol.hs` L156-162:
+    /// "true suppresses block production even with credentials present".
+    /// cardano-node 11.2.3 `Run.hs` L262-266 starts with
+    /// `DisabledBlockForging` when it is set. The credentials are still
+    /// loaded and checked, so a broken key file is still refused.
+    #[serde(default)]
+    pub start_as_non_producing_node: bool,
+
     /// cardano-node `TestShelleyHardForkAtEpoch` (`TriggerHardForkAtEpoch`).
     #[serde(default)]
     pub test_shelley_hard_fork_at_epoch: Option<u64>,
@@ -1045,23 +1056,106 @@ impl NodeConfig {
         self.node_protocol_version().major
     }
 
+    /// Read the configuration file at `path`, in either dialect cardano-node
+    /// 11.2.x reads: the `cardano-config` envelope or the legacy flat form.
+    ///
+    /// A path that does not exist is an error. It used to yield
+    /// `NodeConfig::default()` — a mainnet node with no genesis — which is what
+    /// cardano-node never does: its legacy parser `decodeFileThrow`s the file
+    /// (cardano-node 11.2.3 `POM.hs` L1064-1069) and its `cardano-config`
+    /// parser reads it with `BS.readFile` (`Merge.hs` L41-42).
+    ///
+    /// The dialect is decided as cardano-node decides it, see
+    /// [`crate::config_envelope::is_envelope`]. Either way, a document that
+    /// does not name the four era genesis files is refused: see
+    /// [`NodeConfig::from_document`].
     pub fn load(path: &Path) -> Result<Self> {
-        if path.exists() {
-            let content = std::fs::read_to_string(path)
-                .with_context(|| format!("Failed to read config file: {}", path.display()))?;
+        let content = std::fs::read_to_string(path)
+            .with_context(|| format!("Failed to read config file: {}", path.display()))?;
 
-            // Try JSON first (cardano-node format), then TOML
-            if path.extension().is_some_and(|e| e == "json") {
-                serde_json::from_str(&content)
-                    .with_context(|| format!("Failed to parse JSON config: {}", path.display()))
-            } else {
-                toml::from_str(&content)
-                    .with_context(|| format!("Failed to parse TOML config: {}", path.display()))
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        let doc: serde_json::Value = match ext {
+            "json" => serde_json::from_str(&content)
+                .with_context(|| format!("Failed to parse JSON config: {}", path.display()))?,
+            "yaml" | "yml" => anyhow::bail!(
+                "{}: YAML configuration files are not supported; use the JSON form \
+                 (cardano-node publishes both, e.g. mainnet-config.json)",
+                path.display()
+            ),
+            _ => {
+                let value: toml::Value = toml::from_str(&content)
+                    .with_context(|| format!("Failed to parse TOML config: {}", path.display()))?;
+                serde_json::to_value(value)
+                    .with_context(|| format!("Failed to read TOML config: {}", path.display()))?
             }
+        };
+        Self::from_document(doc)
+            .with_context(|| format!("Invalid node configuration: {}", path.display()))
+    }
+
+    /// Read a configuration document already decoded from its file.
+    ///
+    /// - A `cardano-config` envelope is read by
+    ///   [`crate::config_envelope::read_envelope`], which refuses what
+    ///   `cardano-config` 2.2.3.0 refuses (an unsupported `Version`, a section
+    ///   that is not an object, a `Protocol` section without the four genesis
+    ///   files and their hashes, …). Its warnings are logged.
+    /// - The legacy flat form is deserialised as before, and then must name
+    ///   the Byron, Shelley, Alonzo and Conway genesis files. cardano-node's
+    ///   legacy parser requires them too (cardano-node 11.2.3 `POM.hs`
+    ///   L350-360, L583-592 `ByronGenesisFile`, L613-622 `ShelleyGenesisFile`,
+    ///   L632 `AlonzoGenesisFile`, L640 `ConwayGenesisFile`, each a failure when
+    ///   absent). Without them dugite used to start on built-in mainnet
+    ///   parameters, with no error.
+    pub fn from_document(doc: serde_json::Value) -> Result<Self> {
+        if crate::config_envelope::is_envelope(&doc) {
+            let envelope = crate::config_envelope::read_envelope(&doc)?;
+            for warning in &envelope.warnings {
+                tracing::warn!("node configuration: {warning}");
+            }
+            let config: Self = serde_json::from_value(envelope.flat)
+                .context("Failed to read the enveloped configuration")?;
+            tracing::info!(
+                version = envelope.version,
+                min_node_version = envelope.min_node_version.as_deref().unwrap_or("-"),
+                "Read a cardano-config enveloped configuration"
+            );
+            Ok(config)
         } else {
-            // Use defaults
-            Ok(Self::default())
+            let config: Self = serde_json::from_value(doc)?;
+            config.require_genesis_files()?;
+            Ok(config)
         }
+    }
+
+    /// Refuse a configuration that names no genesis for one of the four eras
+    /// cardano-node requires. See [`NodeConfig::from_document`].
+    ///
+    /// The legacy `GenesisFile` alias cardano-node's legacy parser accepts for
+    /// Byron and Shelley (`POM.hs` L585, L615) is not read by dugite, so a
+    /// configuration relying on it is refused here rather than run without a
+    /// genesis.
+    fn require_genesis_files(&self) -> Result<()> {
+        let missing: Vec<&str> = [
+            ("ByronGenesisFile", &self.byron_genesis_file),
+            ("ShelleyGenesisFile", &self.shelley_genesis_file),
+            ("AlonzoGenesisFile", &self.alonzo_genesis_file),
+            ("ConwayGenesisFile", &self.conway_genesis_file),
+        ]
+        .into_iter()
+        .filter(|(_, file)| file.is_none())
+        .map(|(key, _)| key)
+        .collect();
+        if !missing.is_empty() {
+            anyhow::bail!(
+                "the configuration does not give {}. A node configuration must name the \
+                 Byron, Shelley, Alonzo and Conway genesis files; without them the node has \
+                 no genesis and no network identity. (A cardano-config enveloped \
+                 configuration keeps them under Configuration.Protocol.)",
+                missing.join(", ")
+            );
+        }
+        Ok(())
     }
 
     /// Get effective network magic (from explicit field or network default)
@@ -1301,6 +1395,7 @@ impl Default for NodeConfig {
             churn_interval_normal_secs: default_churn_interval_normal_secs(),
             churn_interval_sync_secs: default_churn_interval_sync_secs(),
             experimental_hard_forks_enabled: false,
+            start_as_non_producing_node: false,
             test_shelley_hard_fork_at_epoch: None,
             test_allegra_hard_fork_at_epoch: None,
             test_mary_hard_fork_at_epoch: None,
@@ -2328,5 +2423,172 @@ mod tests {
             err.to_string().contains("big_ledger_peers") && err.to_string().contains("1000"),
             "expected big_ledger_peers/1000 in error, got: {err}"
         );
+    }
+
+    // ── NodeConfig::load: the file `run_node` reads (#1120) ────────────────
+
+    fn repo_root() -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    fn envelope_fixture(network: &str, file: &str) -> serde_json::Value {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/cardano-config-v2")
+            .join(network)
+            .join(file);
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    /// `NodeConfig::load` on `doc` written to a temporary `name`, as `{e:#}`.
+    fn load_error(name: &str, contents: &str) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        std::fs::write(&path, contents).unwrap();
+        match NodeConfig::load(&path) {
+            Ok(c) => panic!("{name} loaded: genesis {:?}", c.shelley_genesis_file),
+            Err(e) => format!("{e:#}"),
+        }
+    }
+
+    #[test]
+    fn load_refuses_a_config_path_that_does_not_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = NodeConfig::load(&dir.path().join("config.json")).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Failed to read config file"),
+            "{err:#}"
+        );
+    }
+
+    /// Each of the four era genesis files is required in the flat form, as
+    /// cardano-node's legacy parser requires it (`POM.hs` L583-640).
+    #[test]
+    fn load_refuses_a_flat_config_without_any_one_genesis_file() {
+        let shipped: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(repo_root().join("config/preprod/config.json")).unwrap(),
+        )
+        .unwrap();
+        for key in [
+            "ByronGenesisFile",
+            "ShelleyGenesisFile",
+            "AlonzoGenesisFile",
+            "ConwayGenesisFile",
+        ] {
+            let mut doc = shipped.clone();
+            doc.as_object_mut().unwrap().remove(key);
+            let err = load_error("config.json", &doc.to_string());
+            assert!(
+                err.contains(key) && err.contains("no network identity"),
+                "{key}: {err}"
+            );
+        }
+        // An empty document is not a configuration either.
+        let err = load_error("config.json", "{}");
+        assert!(err.contains("ByronGenesisFile"), "{err}");
+    }
+
+    #[test]
+    fn load_refuses_an_envelope_of_an_unsupported_version() {
+        let mut doc = envelope_fixture("mainnet", "mainnet-config.json");
+        doc["Version"] = serde_json::json!(3);
+        let err = load_error("config.json", &doc.to_string());
+        assert!(
+            err.contains("unsupported configuration version: 3"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn load_refuses_an_envelope_without_any_one_genesis_file_or_hash() {
+        let published = envelope_fixture("preprod", "config.json");
+        for key in [
+            "ByronGenesisFile",
+            "ByronGenesisHash",
+            "ShelleyGenesisFile",
+            "ShelleyGenesisHash",
+            "AlonzoGenesisFile",
+            "AlonzoGenesisHash",
+            "ConwayGenesisFile",
+            "ConwayGenesisHash",
+        ] {
+            let mut doc = published.clone();
+            doc["Configuration"]["Protocol"]
+                .as_object_mut()
+                .unwrap()
+                .remove(key);
+            let err = load_error("config.json", &doc.to_string());
+            assert!(
+                err.contains(key) && err.contains("no network identity"),
+                "{key}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn load_reads_the_published_envelopes() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cardano-config-v2");
+        let mainnet = NodeConfig::load(&dir.join("mainnet/mainnet-config.json")).unwrap();
+        assert_eq!(
+            mainnet.byron_genesis_file.as_deref(),
+            Some("mainnet-byron-genesis.json")
+        );
+        assert_eq!(
+            mainnet.byron_genesis_hash.as_deref(),
+            Some("5f20df933584822601f9e3f8c024eb5eb252fe8cefb24d1317dc3d432e940ebb")
+        );
+        assert_eq!(mainnet.consensus_mode, ConsensusMode::GenesisMode);
+        assert_eq!(
+            mainnet.checkpoints_file.as_deref(),
+            Some("mainnet-checkpoints.json")
+        );
+        assert_eq!(
+            mainnet.requires_network_magic.as_deref(),
+            Some("RequiresNoMagic")
+        );
+        let preview = NodeConfig::load(&dir.join("preview/config.json")).unwrap();
+        assert_eq!(preview.test_shelley_hard_fork_at_epoch, Some(0));
+        assert_eq!(preview.test_mary_hard_fork_at_epoch, Some(0));
+        assert!(!preview.experimental_hard_forks_enabled);
+        assert_eq!(
+            preview.requires_network_magic.as_deref(),
+            Some("RequiresMagic")
+        );
+    }
+
+    /// The TOML form goes through the same reader.
+    #[test]
+    fn load_reads_toml_in_both_dialects_and_refuses_it_without_genesis() {
+        let flat = r#"
+ByronGenesisFile = "b.json"
+ShelleyGenesisFile = "s.json"
+AlonzoGenesisFile = "a.json"
+ConwayGenesisFile = "c.json"
+TargetNumberOfActivePeers = 7
+"#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, flat).unwrap();
+        let c = NodeConfig::load(&path).unwrap();
+        assert_eq!(c.target_number_of_active_peers, 7);
+        assert_eq!(c.conway_genesis_file.as_deref(), Some("c.json"));
+
+        let enveloped = r#"
+Version = 2
+[Configuration.Protocol]
+ByronGenesisFile = "b.json"
+ByronGenesisHash = "aa"
+ShelleyGenesisFile = "s.json"
+ShelleyGenesisHash = "bb"
+AlonzoGenesisFile = "a.json"
+AlonzoGenesisHash = "cc"
+ConwayGenesisFile = "c.json"
+ConwayGenesisHash = "dd"
+"#;
+        std::fs::write(&path, enveloped).unwrap();
+        let c = NodeConfig::load(&path).unwrap();
+        assert_eq!(c.shelley_genesis_file.as_deref(), Some("s.json"));
+
+        let err = load_error("config.toml", "TargetNumberOfActivePeers = 7\n");
+        assert!(err.contains("ByronGenesisFile"), "{err}");
     }
 }

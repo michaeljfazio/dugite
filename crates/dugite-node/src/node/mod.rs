@@ -1261,6 +1261,11 @@ pub struct Node {
     pub(crate) metrics: Arc<crate::metrics::NodeMetrics>,
     /// Block producer credentials (None = relay-only mode)
     pub(crate) block_producer: Option<crate::forge::BlockProducerCredentials>,
+    /// Block-producer credentials were supplied, whether or not the node
+    /// forges (`StartAsNonProducingNode`). The peer-sharing default keys off
+    /// this, as cardano-node's keys off `hasProtocolFile` (`POM.hs` L949-953),
+    /// so a standby producer does not start sharing peers.
+    pub(crate) has_forging_credentials: bool,
     /// Broadcast sender for announcing forged blocks to connected peers
     pub(crate) block_announcement_tx:
         Option<tokio::sync::broadcast::Sender<dugite_network::BlockAnnouncement>>,
@@ -1613,9 +1618,18 @@ impl Node {
                         byron_genesis_loaded = Some(genesis);
                         entries
                     }
+                    // A configured genesis that does not load is FATAL, as it is
+                    // for Shelley below and in cardano-node, which reads and
+                    // decodes every era genesis before it starts (cardano-config
+                    // 2.2.3.0 `File.hs` L326-343; any failure is thrown). This
+                    // used to `warn!` and carry on with no Byron genesis: no
+                    // security parameter, no epoch length, no initial UTxO.
                     Err(e) => {
-                        warn!("Failed to load Byron genesis: {e}");
-                        Vec::new()
+                        error!("Failed to load Byron genesis: {e:#}");
+                        return Err(e.context(format!(
+                            "failed to load the Byron genesis {}",
+                            genesis_path.display()
+                        )));
                     }
                 }
             } else {
@@ -1704,8 +1718,13 @@ impl Node {
                     genesis.apply_to_protocol_params(&mut protocol_params);
                     alonzo_genesis_loaded = Some(genesis);
                 }
+                // Fatal, as for Byron and Shelley above.
                 Err(e) => {
-                    warn!("Failed to load Alonzo genesis: {e}");
+                    error!("Failed to load Alonzo genesis: {e:#}");
+                    return Err(e.context(format!(
+                        "failed to load the Alonzo genesis {}",
+                        genesis_path.display()
+                    )));
                 }
             }
         }
@@ -1751,8 +1770,13 @@ impl Node {
                     conway_v3_cost_model = genesis.plutus_v3_cost_model.clone();
                     genesis.apply_to_protocol_params(&mut protocol_params);
                 }
+                // Fatal, as for Byron and Shelley above.
                 Err(e) => {
-                    warn!("Failed to load Conway genesis: {e}");
+                    error!("Failed to load Conway genesis: {e:#}");
+                    return Err(e.context(format!(
+                        "failed to load the Conway genesis {}",
+                        genesis_path.display()
+                    )));
                 }
             }
         }
@@ -1808,8 +1832,25 @@ impl Node {
         // ref_script_cost_multiplier) are wired in a separate phase. We still
         // perform full validation here so a malformed genesis is rejected at
         // startup and a configured `DijkstraGenesisHash` is honoured.
+        //
+        // cardano-node reads it ONLY when `ExperimentalHardForksEnabled` is on.
+        // cardano-config 2.2.3.0 `File.hs` L354-359:
+        //   experimentalGenesisData <-
+        //     if experimentalEnabled
+        //       then readExperimentalGenesisOrThrow root experimentalRef
+        //       else pure Nothing
+        // and for the flat form cardano-node 11.2.3 `POM.hs` L361:
+        //   (if npcExperimentalHardForksEnabled hfp then Just <$> parseDijkstraProtocol v
+        //    else pure Nothing)
+        // With the flag off a named file "is passed over in silence: the file
+        // is not opened" (`File.hs` L349-352), so it is not opened here either.
         let mut dijkstra_genesis_file_hash: Option<dugite_primitives::hash::Hash32> = None;
-        if let Some(ref genesis_path) = args.config.dijkstra_genesis_file {
+        let dijkstra_genesis_file = args
+            .config
+            .dijkstra_genesis_file
+            .as_ref()
+            .filter(|_| args.config.experimental_hard_forks_enabled);
+        if let Some(genesis_path) = dijkstra_genesis_file {
             let genesis_path = config_dir.join(genesis_path);
             match load_dijkstra_genesis_with_hash(&genesis_path) {
                 Ok((genesis, hash)) => {
@@ -1830,8 +1871,18 @@ impl Node {
                     // 34-37 wiring lands in a follow-up phase.
                     let _ = genesis;
                 }
+                // FATAL, as in cardano-node: cardano-config 2.2.3.0 `File.hs`
+                // L422-428 (`readExperimentalGenesisOrThrow` throws on any read
+                // or decode error) and, for the flat form, cardano-node 11.2.3
+                // `Protocol/Cardano.hs` L137-143 (`firstExceptT
+                // CardanoProtocolInstantiationDijkstraGenesisReadError`). This
+                // used to `warn!` and start without it.
                 Err(e) => {
-                    warn!("Failed to load Dijkstra genesis: {e}");
+                    error!("Failed to load Dijkstra genesis: {e:#}");
+                    return Err(e.context(format!(
+                        "failed to load the Dijkstra genesis {}",
+                        genesis_path.display()
+                    )));
                 }
             }
         }
@@ -1860,6 +1911,16 @@ impl Node {
                 args.config.network.magic()
             }
         });
+        info!(
+            network = match network_magic {
+                764824073 => "mainnet",
+                1 => "preprod",
+                2 => "preview",
+                _ => "other",
+            },
+            magic = network_magic,
+            "Network",
+        );
 
         // Stamp cardano-node's database marker. Without it cardano-node refuses
         // a non-empty database directory outright — "Missing protocolMagicId but
@@ -2916,6 +2977,27 @@ impl Node {
 
             Some(creds)
         };
+        // `StartAsNonProducingNode: true` suppresses block production even
+        // with credentials, as in cardano-node 11.2.3 `Run.hs` L262-266:
+        //   (BlockForgingUpdate (if isNonProducing || null blockForging
+        //                         then DisabledBlockForging
+        //                         else EnabledBlockForging))
+        // The credentials above were still loaded and checked. Dropping them
+        // here is what disables the forge ticker and the forge path, which
+        // both key off `block_producer.is_some()`. Before this the setting was
+        // ignored and a standby producer given credentials forged.
+        let has_forging_credentials = block_producer.is_some();
+        let block_producer = match block_producer {
+            Some(creds) if args.config.start_as_non_producing_node => {
+                info!(
+                    pool = %creds.pool_id,
+                    "StartAsNonProducingNode is set: block production is disabled \
+                     even though block-producer credentials were supplied",
+                );
+                None
+            }
+            other => other,
+        };
 
         // Determine expected genesis hashes for genesis block validation.
         // Config hash fields take priority (ByronGenesisHash, ShelleyGenesisHash);
@@ -3143,13 +3225,13 @@ impl Node {
             );
             // Advertise block producer mode so the TUI shows the correct role and
             // displays the abbreviated pool ID in the Node panel.
-            let is_bp = block_producer.is_some();
             if let Some(ref creds) = block_producer {
                 m.set_block_producer(&creds.pool_id.to_hex());
             }
             // Advertise P2P configuration so the TUI can display the real state
             // rather than guessing from peer counts.
-            let effective_peer_sharing = args.config.effective_peer_sharing(is_bp);
+            let effective_peer_sharing =
+                args.config.effective_peer_sharing(has_forging_credentials);
             m.set_p2p_config(&args.config.diffusion_mode, effective_peer_sharing);
             // Publish chain-shape parameters from the Shelley genesis so
             // dugite-monitor and dashboards don't have to hard-code
@@ -3168,7 +3250,7 @@ impl Node {
         // Log P2P configuration at startup for diagnostics.
         info!(
             diffusion_mode = %args.config.diffusion_mode,
-            peer_sharing = args.config.effective_peer_sharing(block_producer.is_some()),
+            peer_sharing = args.config.effective_peer_sharing(has_forging_credentials),
             "P2P networking configuration"
         );
 
@@ -3296,6 +3378,7 @@ impl Node {
             log_handle: args.log_handle,
             metrics: node_metrics,
             block_producer,
+            has_forging_credentials,
             block_announcement_tx: None,
             rollback_announcement_tx: None,
             tip_broadcaster: None,
@@ -4421,7 +4504,7 @@ impl Node {
                 },
                 peer_sharing_enabled: self
                     .config
-                    .effective_peer_sharing(self.block_producer.is_some()),
+                    .effective_peer_sharing(self.has_forging_credentials),
                 target_hot_peers: self.config.target_number_of_active_peers,
                 target_warm_peers: self
                     .config
@@ -4991,7 +5074,7 @@ impl Node {
                                 Ok(c) => c,
                                 Err(e) => {
                                     error!(
-                                        "config_reload: failed to parse '{}': {e} — live config unchanged",
+                                        "config_reload: refused '{}': {e:#} — live config unchanged",
                                         config_path.display()
                                     );
                                     metrics_for_sighup.config_reload_rejected
@@ -5220,7 +5303,7 @@ impl Node {
             let n2n_network_magic = self.network_magic;
             let n2n_peer_sharing = self
                 .config
-                .effective_peer_sharing(self.block_producer.is_some());
+                .effective_peer_sharing(self.has_forging_credentials);
             let n2n_metrics = self.metrics.clone();
 
             let diffusion_mode = self.peer_manager.read().await.diffusion_mode();
@@ -5767,7 +5850,7 @@ impl Node {
         let mut lifecycle = ConnectionLifecycleManager::new(
             self.network_magic,
             self.config
-                .effective_peer_sharing(self.block_producer.is_some()),
+                .effective_peer_sharing(self.has_forging_credentials),
             connect_timeout,
             candidate_chains.clone(),
             fetched_blocks_tx,
@@ -12656,6 +12739,8 @@ mod body_size_tick_tests;
 mod byron_body_proof_tests;
 #[cfg(test)]
 mod byron_pbft_tests;
+#[cfg(test)]
+mod config_envelope_startup_tests;
 #[cfg(test)]
 mod era_history_startup_tests;
 #[cfg(test)]
