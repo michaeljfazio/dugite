@@ -172,7 +172,7 @@ fn issue_assignment_follows_the_class() {
     // every issue issue_for returns has a pinned title (checked against GitHub by
     // scripts/node-diversity/check-expected-issues.sh)
     for n in [
-        1132u64, 1133, 1134, 1190, 1191, 1192, 1195, 1196, 1197, 1198,
+        1132u64, 1133, 1134, 1191, 1192, 1195, 1196, 1197, 1198,
     ] {
         assert!(
             ISSUE_TITLES.iter().any(|(m, _)| *m == n),

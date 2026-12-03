@@ -144,48 +144,6 @@ class = "ledger-rules: rules hidden behind the indefinite-map decode refusal tha
 issue = 1160
 
 [[entry]]
-id = "00205"
-expected = "CommitteeIsUnknown"
-observed = "pass"
-class = "ledger-rules: committee certificate and vote checks do not see earlier certificates of the same transaction"
-issue = 1149
-
-[[entry]]
-id = "00207"
-expected = "CommitteeHasPreviouslyResigned"
-observed = "pass"
-class = "ledger-rules: CommitteeColdResign is not checked against the committee state"
-issue = 1148
-
-[[entry]]
-id = "00208"
-expected = "CommitteeHasPreviouslyResigned"
-observed = "pass"
-class = "ledger-rules: committee certificate and vote checks do not see earlier certificates of the same transaction"
-issue = 1149
-
-[[entry]]
-id = "00209"
-expected = "CommitteeHasPreviouslyResigned"
-observed = "pass"
-class = "ledger-rules: committee certificate and vote checks do not see earlier certificates of the same transaction"
-issue = 1149
-
-[[entry]]
-id = "00217"
-expected = "CommitteeHasPreviouslyResigned"
-observed = "pass"
-class = "ledger-rules: CommitteeColdResign is not checked against the committee state"
-issue = 1148
-
-[[entry]]
-id = "00220"
-expected = "CommitteeIsUnknown"
-observed = "pass"
-class = "ledger-rules: CommitteeColdResign is not checked against the committee state"
-issue = 1148
-
-[[entry]]
 id = "00278"
 expected = "NoCollateralInputs"
 observed = "InsufficientCollateral"
@@ -324,13 +282,6 @@ expected = "MissingCostModel"
 observed = "PPViewHashesDontMatch"
 class = "ledger-rules: a missing Plutus cost model is reported as PPViewHashesDontMatch"
 issue = 1158
-
-[[entry]]
-id = "00343"
-expected = "CommitteeIsUnknown"
-observed = "pass"
-class = "ledger-rules: CommitteeColdResign is not checked against the committee state"
-issue = 1148
 
 [[entry]]
 id = "00350"
