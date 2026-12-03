@@ -1163,9 +1163,16 @@ fn apply_sub_transactions(
         let mut per_credential: std::collections::BTreeMap<Hash32, u64> =
             std::collections::BTreeMap::new();
         for (reward_account, amount) in &sub.withdrawals {
-            let Some(key) = reward_account_bytes_to_typed_hash32(reward_account) else {
-                continue;
-            };
+            // Unreachable: the registration test above already refused a
+            // malformed account. Fail closed regardless.
+            let key = reward_account_bytes_to_typed_hash32(reward_account).ok_or_else(|| {
+                LedgerError::InvalidTransaction(format!(
+                    "SubWithdrawalsMissingAccounts: sub-tx {} of parent {} withdraws from a \
+                     malformed account address — aborting the ENTIRE top-level tx",
+                    sub.tx_id.to_hex(),
+                    tx.hash.to_hex()
+                ))
+            })?;
             let total = per_credential.entry(key).or_insert(0);
             *total = total.checked_add(amount.0).ok_or_else(|| {
                 LedgerError::InvalidTransaction(format!(
@@ -2202,17 +2209,10 @@ fn check_account_balance_intervals(
 /// upstream rejects such bodies at the decoder stage, so this fallback is
 /// defensive only.
 fn reward_account_bytes_to_typed_hash32(bytes: &[u8]) -> Option<dugite_primitives::hash::Hash<32>> {
-    if bytes.len() != 29 {
-        return None;
-    }
-    let header = bytes[0];
-    let is_script = (header & 0x10) != 0;
-    let mut typed = [0u8; 32];
-    typed[..28].copy_from_slice(&bytes[1..29]);
-    if is_script {
-        typed[28] = 0x01;
-    }
-    Some(dugite_primitives::hash::Hash::<32>(typed))
+    // One parser for every Dijkstra account read (#1507): exactly 29 bytes,
+    // header E0/E1/F0/F1. It used to accept any header, so `0x11‖h` aliased
+    // the key-hash account `h`.
+    crate::validation::dijkstra_account_key(bytes)
 }
 
 /// Verify every `direct_deposits` entry targets a currently-registered

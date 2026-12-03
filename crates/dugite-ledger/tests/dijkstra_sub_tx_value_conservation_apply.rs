@@ -638,3 +638,74 @@ fn phase1_is_valid_false_has_no_cross_level_double_spend() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Withdrawal keys that are not account addresses
+// ---------------------------------------------------------------------------
+
+/// `0x11‖h`: 29 bytes, mainnet low nibble, but header type 1 is not an account
+/// address (only E/F are). It survives encode/decode.
+fn non_account_addr() -> Vec<u8> {
+    let mut a = vec![0x11];
+    a.extend_from_slice(lock_hash().as_bytes());
+    a
+}
+
+fn withdrawing(withdrawals: Vec<(Vec<u8>, u64)>, out: u64) -> Transaction {
+    let mut a = sub(vec![txin(A_INPUT)], vec![recipient(out)]);
+    a.withdrawals = withdrawals
+        .into_iter()
+        .map(|(k, v)| (k, Lovelace(v)))
+        .collect();
+    let tx = dijkstra(vec![recipient(8_000_000)], vec![a]);
+    assert!(
+        tx.body.sub_transactions[0]
+            .withdrawals
+            .contains_key(&non_account_addr()),
+        "the 0x11 key survives encode/decode"
+    );
+    tx
+}
+
+/// A sub-tx withdraws 1000 ADA from `0x11‖h`. Not an account, so balance 0: Phase 1
+/// (mempool admission) must refuse it, not skip it.
+#[test]
+fn phase1_refuses_a_withdrawal_from_a_non_account_address() {
+    let tx = withdrawing(vec![(non_account_addr(), 1_000_000_000)], 1_005_000_000);
+    let err = phase1_with_state(&tx).expect_err("Phase 1 must refuse");
+    eprintln!("0x11 withdrawal in Phase 1: {err}");
+    let hex: String = non_account_addr()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert!(
+        err.contains("WithdrawalsExceedAccountBalance")
+            && err.contains(&format!("{hex}\", 1000000000, 0)")),
+        "got: {err}"
+    );
+    let err = refused(Era::Dijkstra, tx, "apply must refuse it too");
+    assert!(
+        err.contains("WithdrawalsExceedAccountBalance"),
+        "got: {err}"
+    );
+}
+
+/// `f1‖h` and `0x11‖h` each withdraw the 3 ADA balance. `0x11‖h` is not an alias of
+/// the account: it is balance 0, so it alone exceeds the cap.
+#[test]
+fn phase1_refuses_an_account_paired_with_a_non_account_alias() {
+    let tx = withdrawing(
+        vec![
+            (reward_addr(), REWARD_BALANCE),
+            (non_account_addr(), REWARD_BALANCE),
+        ],
+        11_000_000,
+    );
+    let err = phase1_with_state(&tx).expect_err("Phase 1 must refuse");
+    eprintln!("f1 + 11 pair in Phase 1: {err}");
+    assert!(
+        err.contains("WithdrawalsExceedAccountBalance") && err.contains("3000000, 0)"),
+        "got: {err}"
+    );
+    refused(Era::Dijkstra, tx, "apply must refuse it too");
+}

@@ -75,6 +75,25 @@ pub(super) fn extract_reward_credential(reward_account: &[u8]) -> Option<Credent
     }
 }
 
+/// The Dijkstra parser of a reward-account (`AccountAddress`) byte string:
+/// exactly 29 bytes, header `0xE0`/`0xE1` (key hash) or `0xF0`/`0xF1` (script
+/// hash). The header's low nibble is the network, and Haskell decodes only 0
+/// and 1. Anything else is not an account address, so a Dijkstra predicate that
+/// reads an account refuses it rather than skipping it (#1507). Returns the
+/// `Hash32` key `reward_accounts` uses.
+///
+/// [`extract_reward_credential`] stays the pre-Dijkstra parser (it accepts a
+/// longer string and any network nibble), so earlier eras are unchanged.
+pub(crate) fn dijkstra_account_key(reward_account: &[u8]) -> Option<Hash32> {
+    if reward_account.len() != 29 || reward_account[0] & 0x0F > 1 {
+        return None;
+    }
+    match reward_account[0] >> 4 {
+        0b1110 | 0b1111 => extract_reward_credential(reward_account).map(|c| c.to_typed_hash32()),
+        _ => None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Helper: required VKey witnesses for a certificate (conwayWitsVKeyNeeded)
 // ---------------------------------------------------------------------------
@@ -1110,15 +1129,9 @@ fn sub_tx_network_checks(
     errors: &mut Vec<ValidationError>,
 ) {
     use dugite_primitives::network::NetworkId;
-    let header_net = |bytes: &[u8]| {
-        bytes.first().map(|h| {
-            if h & 0x01 == 0 {
-                NetworkId::Testnet
-            } else {
-                NetworkId::Mainnet
-            }
-        })
-    };
+    let expected_id: u8 = if net == NetworkId::Mainnet { 1 } else { 0 };
+    // The whole low nibble is the network; only 0 and 1 are networks.
+    let wrong_header = |bytes: &[u8]| bytes.first().is_some_and(|h| h & 0x0F != expected_id);
     let wrong_outputs: Vec<String> = sub
         .outputs
         .iter()
@@ -1128,16 +1141,15 @@ fn sub_tx_network_checks(
     let wrong_withdrawals: Vec<String> = sub
         .withdrawals
         .keys()
-        .filter(|a| header_net(a).is_some_and(|n| n != net))
+        .filter(|a| wrong_header(a))
         .map(|a| to_hex_bytes(a))
         .collect();
     let wrong_deposits: Vec<String> = sub
         .direct_deposits
         .keys()
-        .filter(|a| header_net(a).is_some_and(|n| n != net))
+        .filter(|a| wrong_header(a))
         .map(|a| to_hex_bytes(a))
         .collect();
-    let expected_id: u8 = if net == NetworkId::Mainnet { 1 } else { 0 };
     let wrong_body: Vec<String> = sub
         .network_id
         .filter(|id| *id != expected_id)
@@ -1204,16 +1216,27 @@ pub(super) fn dijkstra_batch_withdrawals(
         .chain(tx.body.sub_transactions.iter().map(|s| &s.withdrawals));
     for withdrawals in levels {
         for (addr, amount) in withdrawals {
-            let Some(cred) = extract_reward_credential(addr) else {
-                continue;
-            };
-            all.entry(cred.to_typed_hash32()).or_insert((addr, 0)).1 += amount.0 as u128;
+            // An address that is not an account address has no account: its
+            // balance is 0, so any withdrawal from it exceeds the cap. Keyed by
+            // its raw bytes (zero-padded), never skipped.
+            let key = dijkstra_account_key(addr).unwrap_or_else(|| {
+                let mut raw = [0xFFu8; 32];
+                for (slot, b) in raw.iter_mut().zip(addr.iter()) {
+                    *slot = *b;
+                }
+                Hash32::from_bytes(raw)
+            });
+            let entry = all.entry(key).or_insert((addr, 0));
+            entry.1 += amount.0 as u128;
         }
     }
     let exceeded: Vec<(String, u64, u64)> = all
         .into_iter()
         .filter_map(|(key, (addr, withdrawn))| {
-            let balance = accounts.get(&key).map(|l| l.0).unwrap_or(0);
+            let balance = dijkstra_account_key(addr)
+                .and_then(|_| accounts.get(&key))
+                .map(|l| l.0)
+                .unwrap_or(0);
             (withdrawn > balance as u128).then(|| {
                 (
                     to_hex_bytes(addr),

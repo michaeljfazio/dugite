@@ -35,6 +35,7 @@ pub(crate) use scripts::compute_script_ref_hash;
 pub(crate) use scripts::evaluate_native_script_with_guards;
 // Native-script evaluation over the provided-and-needed set, shared with the
 // Dijkstra sub-transaction rule (SUBUTXOW) in `eras::dijkstra`.
+pub(crate) use phase1::dijkstra_account_key;
 pub(crate) use phase1::{
     dijkstra_aggregate_plutus_script_hashes, dijkstra_sub_level_native_scripts_provided,
     failing_native_scripts_among, native_scripts_provided, sub_tx_script_hashes_needed,
