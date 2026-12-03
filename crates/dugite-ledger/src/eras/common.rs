@@ -583,10 +583,7 @@ pub(crate) fn apply_shelley_cert(
         }
         Certificate::StakeDeregistration(credential) => {
             let key = credential_to_hash(credential);
-            let stored_deposit = certs
-                .stake_key_deposits
-                .remove(&key)
-                .unwrap_or(epochs.protocol_params.key_deposit.0);
+            let stored_deposit = certs.stake_key_deposits.remove(&key).unwrap_or(0);
             certs.total_stake_key_deposits = certs
                 .total_stake_key_deposits
                 .saturating_sub(stored_deposit);

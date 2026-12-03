@@ -141,6 +141,48 @@ pub struct CertSubState {
     pub pending_mir_delta_treasury: i128,
 }
 
+impl CertSubState {
+    /// Registered pools that hold no `pool_deposits` entry.
+    ///
+    /// Haskell keeps the deposit INSIDE the pool's state (`StakePoolState`
+    /// field `spsDeposit`, `Cardano/Ledger/State/StakePool.hs`, cardano-ledger
+    /// 95b369053fd3), and POOLREAP refunds that stored amount
+    /// (`accountRefunds = ... spsDeposit sps | sps <- retiringPools`,
+    /// `Shelley/Rules/PoolReap.hs`), never the current `ppPoolDeposit`. A
+    /// registered pool without a deposit therefore cannot be represented there.
+    /// dugite splits the two into `pool_params` and `pool_deposits`; every
+    /// registration path (certificate, genesis injection, Haskell-snapshot
+    /// import) writes both, so a non-empty result means the state is corrupt.
+    pub fn pools_without_deposit(&self) -> Vec<Hash28> {
+        let mut missing: Vec<Hash28> = self
+            .pool_params
+            .keys()
+            .filter(|k| !self.pool_deposits.contains_key(*k))
+            .copied()
+            .collect();
+        missing.sort();
+        missing
+    }
+
+    /// Remove and return the deposit a retiring pool paid at registration.
+    ///
+    /// POOLREAP refunds exactly this stored amount. A missing entry is state
+    /// corruption, not a pool with deposit 0 (a zero deposit is stored as a
+    /// zero entry), so this fails closed: crediting `ppPoolDeposit` instead
+    /// would put a different amount in the operator's reward account (or the
+    /// treasury) than Haskell does and fork the ledger silently.
+    pub fn take_pool_deposit(&mut self, pool_id: &Hash28) -> u64 {
+        match self.pool_deposits.remove(pool_id) {
+            Some(deposit) => deposit,
+            None => panic!(
+                "pool {} is retiring but holds no stored deposit; the ledger state is corrupt \
+                 (POOLREAP refunds the deposit stored at registration)",
+                pool_id.to_hex()
+            ),
+        }
+    }
+}
+
 /// Governance state: proposals, votes, DReps, committee.
 #[derive(Debug, Clone)]
 pub struct GovSubState {

@@ -893,6 +893,30 @@ impl LedgerState {
                 LedgerError::EpochTransition(format!("Failed to deserialize ledger state: {e}"))
             })?;
         let mut state = LedgerState::from(snapshot);
+        // A registered pool must hold a deposit entry: POOLREAP refunds the
+        // stored amount and fails closed without one (see
+        // `CertSubState::take_pool_deposit`). Snapshots written after a
+        // Mithril import before the importer recorded zero deposits lack the
+        // entry for exactly the pools whose Haskell `spsDeposit` is 0 (the
+        // importer skipped only `deposit == 0`; every certificate path has
+        // always written one). Repair those to 0 rather than refusing the
+        // snapshot, which would stop every such node from starting; a
+        // snapshot format bump would force a full chunk replay for a value
+        // that is determined exactly. Preprod, preview and mainnet genesis
+        // register no pools, so no genesis pool can be among them there. A
+        // devnet snapshot taken before genesis pools recorded their deposit
+        // would also read 0 here; devnets are rebuilt from genesis.
+        let missing_pool_deposits = state.certs.pools_without_deposit();
+        if !missing_pool_deposits.is_empty() {
+            for pool_id in &missing_pool_deposits {
+                state.certs.pool_deposits.insert(*pool_id, 0);
+            }
+            warn!(
+                repaired = missing_pool_deposits.len(),
+                "Snapshot held registered pools with no deposit entry; \
+                 recorded a deposit of 0 for each"
+            );
+        }
         state.utxo.utxo_set.rebuild_address_index();
         // Re-enable indexing so subsequent insert/remove operations maintain the index.
         // The #[serde(skip)] on indexing_enabled defaults to false after deserialization.

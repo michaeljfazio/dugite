@@ -1729,9 +1729,11 @@ impl LedgerState {
         let mut pool_deposits = HashMap::new();
         for (pool_id, pool) in &hs.new_epoch_state.cert_state.pstate.stake_pools {
             pool_params_map.insert(*pool_id, convert_pool_registration(*pool_id, pool));
-            if pool.deposit > 0 {
-                pool_deposits.insert(*pool_id, pool.deposit);
-            }
+            // Every registered pool gets an entry, a zero deposit included:
+            // `spsDeposit` lives in the pool's state in Haskell, and POOLREAP
+            // refunds that stored amount. A skipped zero would leave the
+            // retirement to fall back to the CURRENT `ppPoolDeposit`.
+            pool_deposits.insert(*pool_id, pool.deposit);
         }
 
         // ── Future pool params ───────────────────────────────────────────
@@ -3364,6 +3366,16 @@ impl LedgerState {
 
         let pool_params = Arc::make_mut(&mut self.certs.pool_params);
         pool_params.insert(pool_id, registration);
+        // Haskell's `injectStakePools` builds each genesis pool with
+        // `mkStakePoolState epoch ppPoolDeposit mempty params`
+        // (`Shelley/Transition.hs` L527-545, cardano-ledger 95b369053fd3), so
+        // its `spsDeposit` is the genesis `ppPoolDeposit` and a later
+        // retirement refunds that amount. Without the entry the pool would be
+        // missing from the pool obligation and the refund would fall to
+        // whatever `pool_deposit` is current at retirement.
+        self.certs
+            .pool_deposits
+            .insert(pool_id, self.epochs.protocol_params.pool_deposit.0);
 
         debug!("Ledger: seeded genesis pool {}", pool_id.to_hex());
     }
