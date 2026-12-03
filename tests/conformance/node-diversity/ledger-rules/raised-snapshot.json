@@ -935,7 +935,8 @@
     "ledger failures: InvalidWitnessSignature"
   ],
   "00305": [
-    "ConwayUtxowFailure/UtxoFailure/ValueNotConservedUTxO [1, 0, 6] -> ValueNotConservedUTxO"
+    "ConwayUtxowFailure/UtxoFailure/ValueNotConservedUTxO [1, 0, 6] -> ValueNotConservedUTxO",
+    "ConwayCertsFailure/CertFailure/GovCertFailure/ConwayDRepIncorrectRefund [2, 1, 3, 4] -> IncorrectDepositDRep"
   ],
   "00306": [
     "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
