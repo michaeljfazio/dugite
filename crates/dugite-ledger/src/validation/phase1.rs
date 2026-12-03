@@ -878,18 +878,16 @@ pub(super) struct DijkstraBatchBalance {
 /// check of its own (`Rules/SubUtxo.hs:333`, `ValueNotConservedUTxO` is
 /// "Impossible" there).
 ///
-/// Returns `None` when a sub-transaction spends an input that is not in the
-/// original UTxO, or an input another level also spends. Haskell never reaches
-/// this check then: SUBUTXO fails first with `SubBadInputsUTxO`, or the
-/// top-level UTXO with `BadInputsUTxO` (`Rules/SubUtxo.hs:252-253`,
-/// `Rules/Utxo.hs:393-396`), and the Dijkstra apply path raises those. The
-/// caller has already required the top-level inputs to resolve.
+/// Every level's inputs are resolved in the original UTxO exactly as
+/// `txInsFilter` does: an input that is not there contributes nothing, and an
+/// input two levels spend counts at each. Such a batch is refused anyway
+/// (`dijkstra_batch_input_checks`), but the balance never depends on that.
 pub(super) fn dijkstra_batch_balance(
     tx: &Transaction,
     utxo_set: &dyn UtxoLookup,
     params: &ProtocolParameters,
     registered_pools: Option<&HashSet<Hash28>>,
-) -> Option<DijkstraBatchBalance> {
+) -> DijkstraBatchBalance {
     use dugite_primitives::transaction::{TransactionInput, TransactionOutput};
     use dugite_primitives::value::{AssetName, Lovelace};
 
@@ -929,8 +927,6 @@ pub(super) fn dijkstra_batch_balance(
     // The fee is the top level's alone.
     let mut produced: u128 = body.fee.0 as u128;
     let mut assets: BTreeMap<AssetKey, i128> = BTreeMap::new();
-    // Inputs an earlier level spent.
-    let mut spent: HashSet<&TransactionInput> = HashSet::new();
 
     for level in &levels {
         // A level's inputs are a set (`inputsTxBodyL`): each counts once.
@@ -939,10 +935,10 @@ pub(super) fn dijkstra_batch_balance(
             if !own.insert(input) {
                 continue;
             }
-            if spent.contains(input) {
-                return None;
-            }
-            let output = utxo_set.lookup(input)?;
+            // `txInsFilter utxo inputs`: an input not in the UTxO adds nothing.
+            let Some(output) = utxo_set.lookup(input) else {
+                continue;
+            };
             consumed += output.value.coin.0 as u128;
             for (policy, names) in &output.value.multi_asset {
                 for (name, qty) in names {
@@ -950,7 +946,6 @@ pub(super) fn dijkstra_batch_balance(
                 }
             }
         }
-        spent.extend(own);
 
         consumed += level
             .withdrawals
@@ -993,11 +988,158 @@ pub(super) fn dijkstra_batch_balance(
         super::conway::calculate_deposits_and_refunds(&batch_certs, params, registered_pools, None);
     produced += deposits as u128;
 
-    Some(DijkstraBatchBalance {
+    DijkstraBatchBalance {
         consumed,
         produced,
         assets,
-    })
+    }
+}
+
+/// The batch's input tests that Haskell runs before the top-level value check
+/// (#1507): each sub-transaction's in SUBUTXO, then the top level's
+/// double-spend test in UTXO. cardano-ledger a88b60bdcf32:
+///
+/// ```haskell
+/// -- Rules/SubUtxo.hs:250-253, per sub-transaction, in order
+/// runTest $ Shelley.validateBadInputsUTxO originalUtxo (inputs `Set.union` refInputs)
+/// runTest $ Shelley.validateBadInputsUTxO (utxosUtxo utxoState) inputs
+/// -- Rules/Utxo.hs:395-396, the top level after SUBLEDGERS
+/// {- SpendInputsOf txTop ⊆ dom(utxo_s) — prevents double-spend with subtxs -}
+/// runTest $ Shelley.validateBadInputsUTxO (utxosUtxo utxos) inputs
+/// ```
+///
+/// `utxoState` is the SUBLEDGERS accumulator: the original UTxO minus what
+/// earlier sub-transactions spent, plus their outputs. The Dijkstra apply path
+/// runs the same tests; Phase 1 runs them too so that mempool admission, which
+/// is Phase 1 only, refuses such a batch. The top level's own "in the original
+/// UTxO" test (`Utxo.hs:393`) is Rule 2's `InputNotFound`.
+pub(super) fn dijkstra_batch_input_checks(
+    tx: &Transaction,
+    utxo_set: &dyn UtxoLookup,
+    errors: &mut Vec<ValidationError>,
+) {
+    use dugite_primitives::transaction::TransactionInput;
+    use std::collections::BTreeSet;
+
+    let mut spent: HashSet<TransactionInput> = HashSet::new();
+    let mut created: HashSet<TransactionInput> = HashSet::new();
+    for sub in &tx.body.sub_transactions {
+        let not_original: BTreeSet<&TransactionInput> = sub
+            .inputs
+            .iter()
+            .chain(sub.reference_inputs.iter())
+            .filter(|input| utxo_set.lookup(input).is_none())
+            .collect();
+        let not_current: BTreeSet<&TransactionInput> = sub
+            .inputs
+            .iter()
+            .filter(|input| {
+                if created.contains(*input) {
+                    false
+                } else {
+                    spent.contains(*input) || utxo_set.lookup(input).is_none()
+                }
+            })
+            .collect();
+        for (set, against) in [
+            (&not_original, "the original UTxO"),
+            (&not_current, "the UTxO after earlier sub-transactions"),
+        ] {
+            if !set.is_empty() {
+                errors.push(ValidationError::DijkstraBatchBadInputs {
+                    rule: "SubBadInputsUTxO",
+                    inputs: set.iter().map(|i| i.to_string()).collect(),
+                    against,
+                });
+            }
+        }
+        for input in &sub.inputs {
+            created.remove(input);
+            spent.insert(input.clone());
+        }
+        for index in 0..sub.outputs.len() {
+            created.insert(TransactionInput {
+                transaction_id: sub.tx_id,
+                index: index as u32,
+            });
+        }
+    }
+    let double_spent: BTreeSet<&TransactionInput> = tx
+        .body
+        .inputs
+        .iter()
+        .filter(|input| spent.contains(*input))
+        .collect();
+    if !double_spent.is_empty() {
+        errors.push(ValidationError::DijkstraBatchBadInputs {
+            rule: "BadInputsUTxO",
+            inputs: double_spent.iter().map(|i| i.to_string()).collect(),
+            against: "the UTxO after the sub-transactions",
+        });
+    }
+}
+
+/// Dijkstra `validateBatchWithdrawals` (#1507). cardano-ledger a88b60bdcf32,
+/// `Rules/Utxo.hs:252-283`, run in the top-level UTXO at `Utxo.hs:404`:
+///
+/// ```haskell
+/// -- | For each account, the total withdrawals across the entire batch should not exceed the original account balance.
+/// -- Unregistered accounts are treated as having 0 balance.
+/// validateBatchWithdrawals accounts tx =
+///   let allWithdrawals =
+///         Map.unionsWith (<>) $
+///           unWithdrawals (tx ^. bodyTxL . withdrawalsTxBodyL)
+///             : [ unWithdrawals $ subTx ^. bodyTxL . withdrawalsTxBodyL
+///               | subTx <- OMap.elems $ tx ^. bodyTxL . subTransactionsTxBodyL ]
+///       badWithdrawals = Map.mapMaybeWithKey
+///           (\acctAddr withdrawn -> let balance = getAccountBalance acctAddr
+///               in if withdrawn > balance
+///                    then Just Mismatch {mismatchSupplied = withdrawn, mismatchExpected = balance}
+///                    else Nothing)
+///           allWithdrawals
+///    in failureOnNonEmptyMap badWithdrawals WithdrawalsExceedAccountBalance
+/// ```
+///
+/// `accounts` is the account state before the transaction (`Utxo.hs:373`). The
+/// map is keyed by reward address, the balance looked up by its credential. It
+/// is a UTXO predicate, so it runs for both `is_valid` tags. Skipped when the
+/// caller has no account state (`None`), the convention of every other
+/// account-reading predicate.
+pub(super) fn dijkstra_batch_withdrawals(
+    tx: &Transaction,
+    reward_accounts: Option<&imbl::HashMap<Hash32, dugite_primitives::value::Lovelace>>,
+    errors: &mut Vec<ValidationError>,
+) {
+    let Some(accounts) = reward_accounts else {
+        return;
+    };
+    let mut all: BTreeMap<&Vec<u8>, u128> = BTreeMap::new();
+    let levels = std::iter::once(&tx.body.withdrawals)
+        .chain(tx.body.sub_transactions.iter().map(|s| &s.withdrawals));
+    for withdrawals in levels {
+        for (addr, amount) in withdrawals {
+            *all.entry(addr).or_insert(0) += amount.0 as u128;
+        }
+    }
+    let exceeded: Vec<(String, u64, u64)> = all
+        .into_iter()
+        .filter_map(|(addr, withdrawn)| {
+            let balance = extract_reward_credential(addr)
+                .and_then(|cred| accounts.get(&cred.to_typed_hash32()))
+                .map(|l| l.0)
+                .unwrap_or(0);
+            (withdrawn > balance as u128).then(|| {
+                (
+                    addr.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                    withdrawn.min(u64::MAX as u128) as u64,
+                    balance,
+                )
+            })
+        })
+        .collect();
+    if !exceeded.is_empty() {
+        errors.push(ValidationError::WithdrawalsExceedAccountBalance { exceeded });
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1530,6 +1672,7 @@ pub(super) fn run_phase1_rules(
     current_epoch: Option<u64>,
     node_network: Option<dugite_primitives::network::NetworkId>,
     stake_key_deposits: Option<&imbl::HashMap<Hash32, u64>>,
+    reward_accounts: Option<&imbl::HashMap<Hash32, dugite_primitives::value::Lovelace>>,
     errors: &mut Vec<ValidationError>,
 ) {
     let body = &tx.body;
@@ -2066,8 +2209,21 @@ pub(super) fn run_phase1_rules(
     // is never balanced on its own. The reported consumed and produced are the
     // whole batch's, as `ValueNotConservedUTxO` carries them (`Utxo.hs:333-338`):
     // `outputs` is produced minus the fee, so `outputs + fee` is produced.
+    //
+    // Before it, in Haskell's order: the sub-transactions' input tests
+    // (SUBLEDGERS), the top level's double-spend test, then
+    // `validateBatchWithdrawals` (`Utxo.hs:396, 404`).
+    if tx.era >= Era::Dijkstra {
+        dijkstra_batch_input_checks(tx, utxo_set, errors);
+        dijkstra_batch_withdrawals(tx, reward_accounts, errors);
+    }
     let dijkstra_balance = if tx.era >= Era::Dijkstra && inputs_resolved(errors) {
-        dijkstra_batch_balance(tx, utxo_set, params, registered_pools)
+        Some(dijkstra_batch_balance(
+            tx,
+            utxo_set,
+            params,
+            registered_pools,
+        ))
     } else {
         None
     };

@@ -734,9 +734,10 @@ fn apply_sub_transactions(
         // script hash, prev-gov-action-id chains, bootstrap-phase gating,
         // ratification-adjacent state) and reimplementing it byte-exact
         // for a second, sub-tx-scoped call site was judged too large to
-        // land safely alongside SUBCERTS/SUBENTITIES in one issue; mint
-        // has no established sub-tx value-balance-check infrastructure at
-        // all (a sub-tx has no fee field and no Phase-1 admission path).
+        // land safely alongside SUBCERTS/SUBENTITIES in one issue. A
+        // sub-tx's mint is now part of Phase 1's batch value balance
+        // (#1507), but its minting-policy witnesses and Phase-2 redeemers
+        // are not routed for sub-txs, so it stays refused here.
         // Applying SOME of a sub-tx's declared effects while silently
         // ignoring others is exactly the "decodes fine, diverges silently"
         // shape #1010 was filed to close — reject rather than accept a
@@ -1107,7 +1108,7 @@ fn apply_sub_transactions(
         //   - `SubMissingAccountsInWithdrawals` — every withdrawal account
         //     must already be registered (checked against `working_certs`,
         //     i.e. after every EARLIER sibling sub-tx's own registrations).
-        //     Applied via `common::drain_withdrawal_accounts` (same
+        //     Applied by subtracting each amount (`applyWithdrawals`; not the
         //     drain-to-zero the parent tx's own withdrawals use).
         //   - `SubMissingAccountsInDirectDeposits` — reuses the EXISTING
         //     [`validate_direct_deposits_registration`]/
@@ -1144,8 +1145,48 @@ fn apply_sub_transactions(
                 )));
             }
         }
+        // SUBENTITIES then takes each withdrawal from its account
+        // (cardano-ledger a88b60bdcf32, `Rules/SubEntities.hs:159-171`):
+        //
+        //   case withdrawalsThatExceedAccountBalance withdrawals network accounts of ...
+        //   failOnNonEmptyMap exceededWithdrawals $
+        //     injectFailure . SubWithdrawalAmountsExceedAccountBalances
+        //   ... & certDStateL . accountsL %~ applyWithdrawals withdrawals
+        //
+        // `applyWithdrawals` subtracts the amount (`State/Account.hs:288-291`);
+        // it does not drain the account. The batch-wide total is also bounded
+        // by the ORIGINAL balance in Phase 1 (`validateBatchWithdrawals`, #1507).
+        let mut exceeded: Vec<String> = Vec::new();
+        for (reward_account, amount) in &sub.withdrawals {
+            let Some(key) = reward_account_bytes_to_typed_hash32(reward_account) else {
+                continue;
+            };
+            let balance = working_certs
+                .reward_accounts
+                .get(&key)
+                .map(|l| l.0)
+                .unwrap_or(0);
+            if amount.0 > balance {
+                exceeded.push(format!("{}: {} > {balance}", key.to_hex(), amount.0));
+            }
+        }
+        if !exceeded.is_empty() {
+            return Err(LedgerError::InvalidTransaction(format!(
+                "SubWithdrawalAmountsExceedAccountBalances {{{}}}: sub-tx {} of parent {} \
+                 — aborting the ENTIRE top-level tx",
+                exceeded.join(", "),
+                sub.tx_id.to_hex(),
+                tx.hash.to_hex()
+            )));
+        }
         validate_direct_deposits_registration(&envelope, &working_certs)?;
-        common::drain_withdrawal_accounts(&envelope, &mut working_certs);
+        for (reward_account, amount) in &sub.withdrawals {
+            if let Some(key) = reward_account_bytes_to_typed_hash32(reward_account) {
+                if let Some(balance) = working_certs.reward_accounts.get_mut(&key) {
+                    balance.0 -= amount.0;
+                }
+            }
+        }
         apply_direct_deposits(&envelope, &mut working_certs);
 
         // SUBCERTS -> SUBCERT -> SUBDELEG / SUBPOOL / SUBGOVCERT (#1011).

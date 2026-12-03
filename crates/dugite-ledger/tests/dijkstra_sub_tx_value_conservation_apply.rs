@@ -412,3 +412,128 @@ fn conway_value_conservation_is_unchanged() {
         "got: {err}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Batch withdrawals (`validateBatchWithdrawals`, `Rules/Utxo.hs:252-283, 404`)
+// ---------------------------------------------------------------------------
+
+/// The account holds 3 ADA. A sub-transaction spends 5, withdraws 1000 and outputs
+/// 1005; the top level balances alone. The batch balances, but its withdrawals exceed
+/// the account's original balance: `WithdrawalsExceedAccountBalance`. Before the fix
+/// this minted 997 ADA.
+#[test]
+fn a_sub_tx_withdrawing_more_than_the_account_holds_is_refused() {
+    let mut a = sub(vec![txin(A_INPUT)], vec![recipient(1_005_000_000)]);
+    a.withdrawals = BTreeMap::from([(reward_addr(), Lovelace(1_000_000_000))]);
+    let tx = dijkstra(vec![recipient(8_000_000)], vec![a]);
+    let err = refused(Era::Dijkstra, tx, "an over-withdrawal must be refused");
+    eprintln!("over-withdrawal refused with: {err}");
+    let addr_hex: String = reward_addr().iter().map(|b| format!("{b:02x}")).collect();
+    assert!(
+        err.contains("WithdrawalsExceedAccountBalance")
+            && err.contains(&format!("{addr_hex}\\\", 1000000000, 3000000)")),
+        "want the account, 1000 ADA withdrawn and its 3 ADA balance, got: {err}"
+    );
+}
+
+/// The batch's withdrawals are summed per account: the top level and a sub-tx each
+/// withdraw 2 ADA from the 3 ADA account. Each is within the balance, the sum is not.
+#[test]
+fn withdrawals_summed_across_levels_exceeding_the_balance_are_refused() {
+    let mut a = sub(vec![txin(A_INPUT)], vec![recipient(7_000_000)]);
+    a.withdrawals = BTreeMap::from([(reward_addr(), Lovelace(2_000_000))]);
+    let tx = build(
+        Era::Dijkstra,
+        TransactionBody {
+            inputs: vec![txin(TOP_INPUT)],
+            outputs: vec![recipient(10_000_000)],
+            fee: Lovelace(FEE),
+            withdrawals: BTreeMap::from([(reward_addr(), Lovelace(2_000_000))]),
+            sub_transactions: vec![a],
+            ..Default::default()
+        },
+    );
+    let err = refused(Era::Dijkstra, tx, "a batch over-withdrawal must be refused");
+    assert!(
+        err.contains("WithdrawalsExceedAccountBalance") && err.contains("4000000, 3000000"),
+        "got: {err}"
+    );
+}
+
+/// A sub-transaction withdraws 1 ADA of the account's 3. Haskell's SUBENTITIES
+/// subtracts the amount (`applyWithdrawals`, `State/Account.hs:288-291`): 2 ADA stay.
+#[test]
+fn a_partial_sub_tx_withdrawal_leaves_the_rest_in_the_account() {
+    let mut a = sub(vec![txin(A_INPUT)], vec![recipient(6_000_000)]);
+    a.withdrawals = BTreeMap::from([(reward_addr(), Lovelace(1_000_000))]);
+    let tx = dijkstra(vec![recipient(8_000_000)], vec![a]);
+    let ledger = apply(Era::Dijkstra, tx).unwrap_or_else(|e| panic!("must apply, got: {e}"));
+    assert_eq!(
+        ledger
+            .certs
+            .reward_accounts
+            .get(&script_cred().to_typed_hash32()),
+        Some(&Lovelace(2_000_000))
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Phase 1 alone (mempool admission is Phase 1 only)
+// ---------------------------------------------------------------------------
+
+fn phase1(tx: &Transaction) -> Result<(), String> {
+    let mut params = ProtocolParameters::mainnet_defaults();
+    params.protocol_version_major = 12;
+    params.key_deposit = Lovelace(KEY_DEPOSIT);
+    params.drep_deposit = Lovelace(DREP_DEPOSIT);
+    let mut utxo = dugite_ledger::utxo::UtxoSet::new();
+    for (input, output) in original_utxo() {
+        utxo.insert(input, output);
+    }
+    dugite_ledger::validation::validate_transaction(tx, &utxo, &params, 1, 600, None)
+        .map_err(|errors| format!("{errors:?}"))
+}
+
+/// The top level spends 10 ADA and outputs 1000; the sub-transaction's only input
+/// is not in the UTxO. Phase 1 must refuse it: the top level's imbalance is still
+/// counted, and the sub-tx input is `SubBadInputsUTxO`.
+#[test]
+fn phase1_refuses_an_unbalanced_top_level_with_a_missing_sub_tx_input() {
+    let a = sub(vec![txin([0x99; 32])], vec![recipient(1_000_000)]);
+    let tx = dijkstra(vec![recipient(1_000_000_000)], vec![a]);
+    let err = phase1(&tx).expect_err("Phase 1 must refuse");
+    eprintln!("missing sub-tx input: {err}");
+    assert!(err.contains("ValueNotConserved"), "got: {err}");
+    assert!(
+        err.contains("rule: \"SubBadInputsUTxO\"") && err.contains("the original UTxO"),
+        "got: {err}"
+    );
+}
+
+/// The sub-transaction spends the top level's own input; the top level outputs
+/// 1000 ADA from 10. Refused: the top level's input was spent by the sub-tx, and
+/// the batch does not balance.
+#[test]
+fn phase1_refuses_an_unbalanced_top_level_sharing_its_input_with_a_sub_tx() {
+    let a = sub(vec![txin(TOP_INPUT)], vec![recipient(1_000_000)]);
+    let tx = dijkstra(vec![recipient(1_000_000_000)], vec![a]);
+    let err = phase1(&tx).expect_err("Phase 1 must refuse");
+    eprintln!("shared input: {err}");
+    assert!(err.contains("ValueNotConserved"), "got: {err}");
+    assert!(err.contains("rule: \"BadInputsUTxO\""), "got: {err}");
+}
+
+/// A double spend that balances when the input is counted at both levels (as
+/// `txInsFilter` does): still refused, by the top level's double-spend test.
+#[test]
+fn phase1_refuses_a_balanced_double_spend() {
+    let a = sub(vec![txin(TOP_INPUT)], vec![recipient(10_000_000)]);
+    let tx = dijkstra(vec![recipient(8_000_000)], vec![a]);
+    let err = phase1(&tx).expect_err("Phase 1 must refuse");
+    assert!(!err.contains("ValueNotConserved"), "got: {err}");
+    assert!(
+        err.contains("rule: \"BadInputsUTxO\"")
+            && err.contains("the UTxO after the sub-transactions"),
+        "got: {err}"
+    );
+}

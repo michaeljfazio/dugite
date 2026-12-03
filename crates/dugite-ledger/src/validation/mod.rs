@@ -1901,6 +1901,35 @@ pub enum ValidationError {
         /// withdrawal.
         incomplete: Vec<(String, u64, u64)>,
     },
+    /// Dijkstra UTXO `WithdrawalsExceedAccountBalance` (tag 24): per account,
+    /// the withdrawals of the whole batch (top level and every sub-transaction)
+    /// exceed the account's balance before the transaction. An unregistered
+    /// account has balance 0.
+    ///
+    /// Reference: cardano-ledger a88b60bdcf32,
+    /// `eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/Rules/Utxo.hs:254-283`
+    /// (`validateBatchWithdrawals`), run at `Utxo.hs:404`.
+    #[error("WithdrawalsExceedAccountBalance: {exceeded:?}")]
+    WithdrawalsExceedAccountBalance {
+        /// `(reward_account_hex, withdrawn_in_batch, original_balance)` per
+        /// offending account.
+        exceeded: Vec<(String, u64, u64)>,
+    },
+    /// Dijkstra `SubBadInputsUTxO` (SUBUTXO tag 0) or `BadInputsUTxO` for an
+    /// input another level of the same batch spent: `inputs` are not in the
+    /// UTxO named by `against`.
+    ///
+    /// Reference: cardano-ledger a88b60bdcf32, `Rules/SubUtxo.hs:250-253` and
+    /// `Rules/Utxo.hs:392-396`.
+    #[error("{rule} {{{}}} (not in {against})", .inputs.join(", "))]
+    DijkstraBatchBadInputs {
+        /// `SubBadInputsUTxO` or `BadInputsUTxO`.
+        rule: &'static str,
+        /// The offending inputs, `txid#index`.
+        inputs: Vec<String>,
+        /// Which UTxO the inputs were checked against.
+        against: &'static str,
+    },
     /// Haskell `StakeKeyHasNonZeroAccountBalanceDELEG`: a stake deregistration
     /// is rejected when the reward account holds a non-zero balance.
     ///
@@ -2725,6 +2754,8 @@ impl ValidationError {
             Self::NoInputs
             | Self::InputNotFound(..)
             | Self::ValueNotConserved { .. }
+            | Self::WithdrawalsExceedAccountBalance { .. }
+            | Self::DijkstraBatchBadInputs { .. }
             | Self::FeeTooSmall { .. }
             | Self::OutputTooSmall { .. }
             | Self::TxTooLarge { .. }
@@ -3980,6 +4011,7 @@ pub fn validate_transaction_with_pools(
         current_epoch,
         node_network,
         stake_key_deposits,
+        reward_accounts,
         &mut errors,
     );
 
