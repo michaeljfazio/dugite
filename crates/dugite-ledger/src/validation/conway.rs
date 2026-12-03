@@ -325,6 +325,269 @@ pub(super) fn post_certs_context(
     Some(out)
 }
 
+/// The ledger registries as they are AFTER a Dijkstra batch's SUBLEDGERS, for
+/// every check the top-level transaction runs.
+///
+/// Dijkstra's LEDGER rule runs `SUBLEDGERS` first and hands the accumulated
+/// `LedgerState` to the top level's `ENTITIES` (which runs `CERTS`) and `GOV`:
+///
+/// ```haskell
+/// -- cardano-ledger 95b369053fd32422695a81fb7d5289d6dd35eee2 (the revision
+/// -- cardano-node 11.2.1-11.2.3 pin through cardano-ledger-dijkstra 0.5.0.0)
+/// -- eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/Rules/Ledger.hs
+/// --   dijkstraLedgerTransition
+///   LedgerState utxoStateAfterSubLedgers certStateAfterSubLedgers <-
+///     trans @(EraRule "SUBLEDGERS" era) $ TRC (SubLedgerEnv ..., ledgerState, subStAnnTxs)
+///   certStateAfterENTITIES <- trans @(EraRule "ENTITIES" era) $
+///     TRC (EntitiesEnv ..., certStateAfterSubLedgers, stAnnTx)
+///   proposalsState <- trans @(EraRule "GOV" era) $
+///     TRC (Conway.GovEnv ... certStateAfterENTITIES ..., proposals, govSignal)
+/// ```
+///
+/// So a top-level deregistration of a credential, DRep or committee member
+/// that a sub-transaction already removed fails (`StakeKeyNotRegisteredDELEG`,
+/// `ConwayDRepNotRegistered`, `ConwayCommitteeHasPreviouslyResigned`), a
+/// top-level registration of one a sub-transaction registered fails, and a
+/// vote or a proposal's return account is judged against the state the
+/// sub-transactions left. Reading the pre-batch state instead let two levels
+/// each deregister the same credential, each declaring the held deposit, and
+/// the batch's value conservation counted both refunds (#1523).
+///
+/// Each sub-transaction is `SUBENTITIES` (withdrawals subtract the amount
+/// `applyWithdrawals`, direct deposits add, then `SUBCERTS` folds the
+/// certificates left to right) and `SUBGOV`. SUBGOV is not modelled: a
+/// sub-transaction that declares votes or proposals is refused by the apply
+/// path (`SubEntitiesNotYetApplied`), so there is no GOV state to carry.
+///
+/// What this deliberately does NOT evolve, because Haskell reads the ORIGINAL
+/// state for it: the deposit side of the batch value check (`isRegPoolId` is a
+/// member test on the original `PState`, `Rules/Utxo.hs` `validateValueNotConservedUTxO
+/// pp originalUtxo originalPState`), the batch withdrawal cap (the ORIGINAL
+/// balance, `Rules/Entities.hs` `validateWithdrawalsAgainstOriginalAccounts`)
+/// and the needed witnesses (`ueOriginalCertState`). The caller keeps those on
+/// the pre-batch context.
+///
+/// Returns `None` when no sub-transaction changes anything this reads.
+pub(super) fn post_subledgers_context(
+    body: &TransactionBody,
+    ctx: &ValidationContext,
+    params: &ProtocolParameters,
+) -> Option<ValidationContext> {
+    let touches_state = body.sub_transactions.iter().any(|s| {
+        !s.certificates.is_empty() || !s.withdrawals.is_empty() || !s.direct_deposits.is_empty()
+    });
+    if !touches_state {
+        return None;
+    }
+    let mut out = ctx.clone();
+
+    let mut accounts = ctx.reward_accounts.clone();
+    let mut deposits = ctx.stake_key_deposits.clone();
+    let mut pools = ctx.registered_pools.clone();
+    let mut vrf = ctx.registered_vrf_keys.clone();
+    let mut dreps = ctx.registered_dreps.clone();
+    let mut drep_deposits = ctx.drep_deposits.clone();
+    let mut drep_registry = ctx.drep_registry.clone();
+    let mut delegations = ctx.vote_delegations.clone();
+    let mut resigned = ctx.committee_resigned.clone();
+    let mut hot_by_cold = ctx.committee_hot_key_by_cold.as_deref().cloned();
+    let mut authorized = ctx.committee_authorized_hot_keys.clone();
+    let track_vrf = params.protocol_version_major >= 11;
+
+    for sub in &body.sub_transactions {
+        // SUBENTITIES: withdrawals first (`applyWithdrawals` subtracts), then
+        // direct deposits, then SUBCERTS (`Rules/SubEntities.hs`).
+        if let Some(accounts) = accounts.as_mut() {
+            for (addr, amount) in &sub.withdrawals {
+                if let Some(key) = super::phase1::dijkstra_account_key(addr) {
+                    if let Some(balance) = accounts.get_mut(&key) {
+                        *balance = Lovelace(balance.0.saturating_sub(amount.0));
+                    }
+                }
+            }
+            for (addr, amount) in &sub.direct_deposits {
+                if let Some(key) = super::phase1::dijkstra_account_key(addr) {
+                    if let Some(balance) = accounts.get_mut(&key) {
+                        *balance = Lovelace(balance.0.saturating_add(amount.0));
+                    }
+                }
+            }
+        }
+
+        for cert in &sub.certificates {
+            // A stake registration (alone or combined with a delegation) opens
+            // the account with a zero balance, stores `ppKeyDeposit`
+            // (`registerConwayAccount`, Conway/Rules/Deleg.hs) and, for the
+            // combined vote forms, records the vote delegation.
+            let registers = match cert {
+                Certificate::StakeRegistration(c)
+                | Certificate::ConwayStakeRegistration { credential: c, .. }
+                | Certificate::RegStakeDeleg { credential: c, .. }
+                | Certificate::RegStakeVoteDeleg { credential: c, .. }
+                | Certificate::VoteRegDeleg { credential: c, .. } => Some(c),
+                _ => None,
+            };
+            if let Some(c) = registers {
+                let key = c.to_typed_hash32();
+                if let Some(accounts) = accounts.as_mut() {
+                    accounts.entry(key).or_insert(Lovelace(0));
+                }
+                if let Some(deposits) = deposits.as_mut() {
+                    deposits.insert(key, params.key_deposit.0);
+                }
+            }
+            if let Certificate::VoteDelegation { credential: c, .. }
+            | Certificate::StakeVoteDelegation { credential: c, .. }
+            | Certificate::RegStakeVoteDeleg { credential: c, .. }
+            | Certificate::VoteRegDeleg { credential: c, .. } = cert
+            {
+                if let Some(d) = delegations.as_mut() {
+                    std::sync::Arc::make_mut(d).insert(c.to_typed_hash32());
+                }
+            }
+            match cert {
+                Certificate::StakeDeregistration(c)
+                | Certificate::ConwayStakeDeregistration { credential: c, .. } => {
+                    let key = c.to_typed_hash32();
+                    if let Some(accounts) = accounts.as_mut() {
+                        accounts.remove(&key);
+                    }
+                    if let Some(deposits) = deposits.as_mut() {
+                        deposits.remove(&key);
+                    }
+                    if let Some(d) = delegations.as_mut() {
+                        std::sync::Arc::make_mut(d).remove(&key);
+                    }
+                }
+                Certificate::PoolRegistration(p) => {
+                    if let Some(vrf) = vrf.as_mut() {
+                        if track_vrf {
+                            let reg = std::sync::Arc::make_mut(vrf);
+                            // A re-registration claims the new key and keeps the
+                            // pool's CURRENT one; a first registration sets it.
+                            reg.occurrences.insert(p.vrf_keyhash, 1);
+                            reg.pool_current_vrf
+                                .entry(p.operator)
+                                .or_insert(p.vrf_keyhash);
+                        }
+                    }
+                    if let Some(pools) = pools.as_mut() {
+                        std::sync::Arc::make_mut(pools).insert(p.operator);
+                    }
+                }
+                Certificate::RegDRep {
+                    credential,
+                    deposit,
+                    anchor,
+                } => {
+                    let key = credential.to_typed_hash32();
+                    if let Some(dreps) = dreps.as_mut() {
+                        std::sync::Arc::make_mut(dreps).insert(key);
+                    }
+                    if let Some(map) = drep_deposits.as_mut() {
+                        std::sync::Arc::make_mut(map).insert(key, deposit.0);
+                    }
+                    if let Some(registry) = drep_registry.as_mut() {
+                        registry.insert(
+                            key,
+                            crate::state::DRepRegistration {
+                                credential: credential.clone(),
+                                deposit: *deposit,
+                                anchor: anchor.clone(),
+                                registered_epoch: dugite_primitives::time::EpochNo(
+                                    ctx.current_epoch.unwrap_or(0),
+                                ),
+                                drep_expiry: dugite_primitives::time::EpochNo(
+                                    ctx.current_epoch.unwrap_or(0),
+                                ),
+                                active: true,
+                                delegs: Default::default(),
+                            },
+                        );
+                    }
+                }
+                Certificate::UnregDRep { credential, .. } => {
+                    let key = credential.to_typed_hash32();
+                    if let Some(dreps) = dreps.as_mut() {
+                        std::sync::Arc::make_mut(dreps).remove(&key);
+                    }
+                    if let Some(map) = drep_deposits.as_mut() {
+                        std::sync::Arc::make_mut(map).remove(&key);
+                    }
+                    if let Some(registry) = drep_registry.as_mut() {
+                        // Deregistering a DRep orphans its delegators
+                        // (`clearDRepDelegations`, Conway/Rules/GovCert.hs).
+                        if let (Some(removed), Some(d)) =
+                            (registry.remove(&key), delegations.as_mut())
+                        {
+                            let set = std::sync::Arc::make_mut(d);
+                            for staker in removed.delegs.iter() {
+                                set.remove(staker);
+                            }
+                        }
+                    }
+                }
+                Certificate::CommitteeHotAuth {
+                    cold_credential,
+                    hot_credential,
+                } => {
+                    let cold = cold_credential.to_typed_hash32();
+                    let hot = hot_credential.to_typed_hash32();
+                    // `checkAndOverwriteCommitteeMemberState` writes the hot
+                    // credential over whatever the cold key held, a
+                    // resignation included.
+                    if let Some(r) = resigned.as_mut() {
+                        std::sync::Arc::make_mut(r).remove(&cold);
+                    }
+                    if let Some(map) = hot_by_cold.as_mut() {
+                        map.insert(cold, hot);
+                    } else if let Some(set) = authorized.as_mut() {
+                        std::sync::Arc::make_mut(set).insert(hot);
+                    }
+                }
+                Certificate::CommitteeColdResign {
+                    cold_credential, ..
+                } => {
+                    let cold = cold_credential.to_typed_hash32();
+                    if let Some(r) = resigned.as_mut() {
+                        std::sync::Arc::make_mut(r).insert(cold);
+                    }
+                    if let Some(map) = hot_by_cold.as_mut() {
+                        map.remove(&cold);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    out.reward_accounts = accounts;
+    out.stake_key_deposits = deposits;
+    out.registered_pools = pools;
+    out.registered_vrf_keys = vrf;
+    out.registered_dreps = dreps;
+    out.drep_deposits = drep_deposits;
+    out.drep_registry = drep_registry;
+    out.vote_delegations = delegations;
+    out.committee_resigned = resigned;
+    if let Some(map) = hot_by_cold {
+        out.committee_authorized_hot_keys =
+            Some(std::sync::Arc::new(map.values().copied().collect()));
+        if let Some(enacted) = ctx.committee_enacted_cold.as_deref() {
+            out.committee_authorized_elected_hot_keys = Some(std::sync::Arc::new(
+                map.iter()
+                    .filter(|(cold, _)| enacted.contains(*cold))
+                    .map(|(_, hot)| *hot)
+                    .collect(),
+            ));
+        }
+        out.committee_hot_key_by_cold = Some(std::sync::Arc::new(map));
+    } else {
+        out.committee_authorized_hot_keys = authorized;
+    }
+    Some(out)
+}
+
 /// Return the human-readable certificate type name when the certificate is
 /// Conway-only (requires protocol version >= 9). Returns `None` for
 /// pre-Conway certificates that are valid in all post-Shelley eras.

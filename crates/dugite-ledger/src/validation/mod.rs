@@ -3068,7 +3068,28 @@ pub fn validate_transaction_with_context(
     slot_config: Option<&SlotConfig>,
     context: ValidationContext,
 ) -> Result<(), Vec<ValidationError>> {
-    let pools_result = validate_transaction_with_pools(
+    // Dijkstra (#1523): the top level's certificate, withdrawal, vote and
+    // proposal rules run AFTER the sub-transactions (`dijkstraLedgerTransition`
+    // runs SUBLEDGERS, then ENTITIES and GOV on its result), so they read the
+    // registries the sub-transactions left, not the pre-batch ones. The pre-batch
+    // pool set and account balances stay available to the checks Haskell runs
+    // against the original state: the batch value check's `isRegPoolId` and the
+    // batch withdrawal cap. See [`conway::post_subledgers_context`].
+    let pre_batch = context;
+    let post_sub = if tx.era >= dugite_primitives::era::Era::Dijkstra
+        && tx.is_valid
+        && !tx.body.sub_transactions.is_empty()
+    {
+        conway::post_subledgers_context(&tx.body, &pre_batch, params)
+    } else {
+        None
+    };
+    let original = PreBatchState {
+        registered_pools: pre_batch.registered_pools.as_deref(),
+        reward_accounts: pre_batch.reward_accounts.as_ref(),
+    };
+    let context: &ValidationContext = post_sub.as_ref().unwrap_or(&pre_batch);
+    let pools_result = validate_transaction_with_pools_impl(
         tx,
         utxo_set,
         params,
@@ -3087,6 +3108,7 @@ pub fn validate_transaction_with_context(
         context.stake_key_deposits.as_ref(),
         context.constitution_script_hash,
         context.vote_delegations.as_deref(),
+        Some(&original),
     );
 
     // An `is_valid = false` transaction skips the certificate, governance and
@@ -3098,7 +3120,7 @@ pub fn validate_transaction_with_context(
     if !tx.is_valid {
         let mut utxow_errors: Vec<ValidationError> = Vec::new();
         if params.protocol_version_major < 9 {
-            mir::check_mir_genesis_quorum(tx, params, &context, &mut utxow_errors);
+            mir::check_mir_genesis_quorum(tx, params, context, &mut utxow_errors);
         }
         // UTXOW checks the MIR quorum before it calls UTXO (cardano-ledger
         // 95b369053fd3 `Alonzo/Rules/Utxow.hs` L370-371 before L386; Babbage
@@ -3253,8 +3275,8 @@ pub fn validate_transaction_with_context(
     // deregistration / `CommitteeColdResign` makes it invalid.
     // `conway::post_certs_context` folds the certificates over a clone of
     // `context`; `None` means no certificate can matter and `context` is used.
-    let post_certs_ctx = conway::post_certs_context(&tx.body, &context);
-    let gov_ctx: &ValidationContext = post_certs_ctx.as_ref().unwrap_or(&context);
+    let post_certs_ctx = conway::post_certs_context(&tx.body, context);
+    let gov_ctx: &ValidationContext = post_certs_ctx.as_ref().unwrap_or(context);
     if params.protocol_version_major >= 9 && !tx.body.voting_procedures.is_empty() {
         // -------------------------------------------------------------------
         // UnelectedCommitteeVoters (PV >= 11): every CC vote whose hot
@@ -3441,7 +3463,7 @@ pub fn validate_transaction_with_context(
                     if local_proposals.contains_key(action_id) {
                         continue;
                     }
-                    if conway::is_vote_on_expired_action(action_id, &context) {
+                    if conway::is_vote_on_expired_action(action_id, context) {
                         // SAFETY: is_vote_on_expired_action returned true, so
                         // both `active_proposals` and the action_id entry exist.
                         let expires = context
@@ -3621,7 +3643,7 @@ pub fn validate_transaction_with_context(
                     idx,
                     &tx.body.proposal_procedures,
                     tx.hash,
-                    &context,
+                    context,
                     params.protocol_version_major,
                     params.protocol_version_minor,
                 )
@@ -3857,7 +3879,7 @@ pub fn validate_transaction_with_context(
     if params.protocol_version_major >= 9 && !tx.body.proposal_procedures.is_empty() {
         for (idx, proposal) in tx.body.proposal_procedures.iter().enumerate() {
             if let Some(actual_net) =
-                conway::is_proposal_return_addr_wrong_network(proposal, &context)
+                conway::is_proposal_return_addr_wrong_network(proposal, context)
             {
                 let addr_hex = proposal.return_addr.iter().fold(
                     String::with_capacity(proposal.return_addr.len() * 2),
@@ -3901,7 +3923,7 @@ pub fn validate_transaction_with_context(
     // -------------------------------------------------------------------
     if params.protocol_version_major >= 9 && !tx.body.proposal_procedures.is_empty() {
         for (idx, proposal) in tx.body.proposal_procedures.iter().enumerate() {
-            let mismatched = conway::treasury_withdrawal_network_mismatches(proposal, &context);
+            let mismatched = conway::treasury_withdrawal_network_mismatches(proposal, context);
             if mismatched.is_empty() {
                 continue;
             }
@@ -3992,7 +4014,7 @@ pub fn validate_transaction_with_context(
     // -------------------------------------------------------------------
     if params.protocol_version_major >= 9 && !tx.body.proposal_procedures.is_empty() {
         for (idx, proposal) in tx.body.proposal_procedures.iter().enumerate() {
-            let invalid_members = conway::committee_update_invalid_expiries(proposal, &context);
+            let invalid_members = conway::committee_update_invalid_expiries(proposal, context);
             if !invalid_members.is_empty() {
                 prop_errs.push((
                     idx,
@@ -4015,7 +4037,7 @@ pub fn validate_transaction_with_context(
     // -------------------------------------------------------------------
     if params.protocol_version_major < 9 {
         for cert in &tx.body.certificates {
-            if let Err(errs) = mir::validate_mir_cert(cert, params, current_slot, &context) {
+            if let Err(errs) = mir::validate_mir_cert(cert, params, current_slot, context) {
                 extra_errors.extend(errs);
             }
         }
@@ -4027,7 +4049,7 @@ pub fn validate_transaction_with_context(
     // Guarded identically to the per-cert MIR loop above (#804).
     // -------------------------------------------------------------------
     if params.protocol_version_major < 9 {
-        mir::check_mir_genesis_quorum(tx, params, &context, &mut extra_errors);
+        mir::check_mir_genesis_quorum(tx, params, context, &mut extra_errors);
     }
 
     // -------------------------------------------------------------------
@@ -4042,7 +4064,7 @@ pub fn validate_transaction_with_context(
     // -------------------------------------------------------------------
     if params.protocol_version_major < 9 {
         if let Err(errs) =
-            ppup::validate_ppup(tx.body.update.as_ref(), params, current_slot, &context)
+            ppup::validate_ppup(tx.body.update.as_ref(), params, current_slot, context)
         {
             extra_errors.extend(errs);
         }
@@ -4135,6 +4157,58 @@ pub fn validate_transaction_with_pools(
     constitution_script_hash: Option<Option<Hash28>>,
     vote_delegations: Option<&HashSet<Hash32>>,
 ) -> Result<(), Vec<ValidationError>> {
+    validate_transaction_with_pools_impl(
+        tx,
+        utxo_set,
+        params,
+        current_slot,
+        tx_size,
+        slot_config,
+        registered_pools,
+        current_treasury,
+        reward_accounts,
+        current_epoch,
+        registered_dreps,
+        registered_vrf_keys,
+        node_network,
+        committee_members,
+        committee_resigned,
+        stake_key_deposits,
+        constitution_script_hash,
+        vote_delegations,
+        None,
+    )
+}
+
+/// The registries as they stood BEFORE a Dijkstra batch's sub-transactions, for
+/// the checks Haskell runs against the original state (#1523).
+pub(crate) struct PreBatchState<'a> {
+    pub registered_pools: Option<&'a HashSet<Hash28>>,
+    pub reward_accounts: Option<&'a ImblMap<Hash32, Lovelace>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_transaction_with_pools_impl(
+    tx: &Transaction,
+    utxo_set: &dyn UtxoLookup,
+    params: &ProtocolParameters,
+    current_slot: u64,
+    tx_size: u64,
+    slot_config: Option<&SlotConfig>,
+    registered_pools: Option<&HashSet<Hash28>>,
+    current_treasury: Option<u64>,
+    reward_accounts: Option<&ImblMap<Hash32, Lovelace>>,
+    current_epoch: Option<u64>,
+    registered_dreps: Option<&HashSet<Hash32>>,
+    registered_vrf_keys: Option<&VrfKeyRegistry>,
+    node_network: Option<dugite_primitives::network::NetworkId>,
+    committee_members: Option<&HashSet<Hash32>>,
+    committee_resigned: Option<&HashSet<Hash32>>,
+    stake_key_deposits: Option<&ImblMap<Hash32, u64>>,
+    constitution_script_hash: Option<Option<Hash28>>,
+    vote_delegations: Option<&HashSet<Hash32>>,
+    pre_batch: Option<&PreBatchState<'_>>,
+) -> Result<(), Vec<ValidationError>> {
     trace!(
         tx_hash = %tx.hash.to_hex(),
         inputs = tx.body.inputs.len(),
@@ -4156,11 +4230,13 @@ pub fn validate_transaction_with_pools(
         params,
         current_slot,
         tx_size,
-        registered_pools,
+        // The batch value check's deposit side and the batch withdrawal cap read
+        // the ORIGINAL state (#1523); everything else here reads the caller's.
+        pre_batch.map_or(registered_pools, |p| p.registered_pools),
         current_epoch,
         node_network,
         stake_key_deposits,
-        reward_accounts,
+        pre_batch.map_or(reward_accounts, |p| p.reward_accounts),
         &mut errors,
     );
 
