@@ -877,14 +877,18 @@ impl EraRules for ConwayRules {
 
         // Create the new mark snapshot.
         // Convert imbl::HashMap delegations → Arc<std::HashMap> for StakeSnapshot.
-        let mark_delegations = std::sync::Arc::new(
-            certs
-                .delegations
-                .iter()
-                .map(|(k, v)| (*k, *v))
-                .collect::<std::collections::HashMap<_, _>>(),
+        // Only credentials that carry stake belong in the mark snapshot (see
+        // `delegations_with_stake`).
+        let mark_delegations =
+            crate::state::delegations_with_stake(&certs.delegations, &snapshot_stake);
+        let (pool_num_delegators, pool_self_delegated_owners) = crate::state::pool_delegator_data(
+            certs.delegations.values(),
+            |k| certs.delegations.get(k),
+            &certs.pool_params,
         );
         epochs.snapshots.mark = Some(StakeSnapshot {
+            pool_num_delegators,
+            pool_self_delegated_owners,
             epoch: new_epoch,
             delegations: mark_delegations,
             pool_stake,
@@ -5956,6 +5960,8 @@ mod tests {
             epoch_fees: Lovelace(0),
             epoch_block_count: 0,
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
+            pool_num_delegators: Default::default(),
+            pool_self_delegated_owners: Default::default(),
         };
         epochs.snapshots.mark = Some(make_snap());
         epochs.snapshots.set = Some(make_snap());
@@ -6197,6 +6203,8 @@ mod tests {
             epoch_fees: Lovelace(0),
             epoch_block_count: 0,
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
+            pool_num_delegators: Default::default(),
+            pool_self_delegated_owners: Default::default(),
         };
         epochs.snapshots.mark = Some(make_snap());
         epochs.snapshots.set = Some(make_snap());
@@ -6431,6 +6439,8 @@ mod tests {
             epoch_fees: Lovelace(0),
             epoch_block_count: 0,
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
+            pool_num_delegators: Default::default(),
+            pool_self_delegated_owners: Default::default(),
         };
         epochs.snapshots.mark = Some(make_snap());
         epochs.snapshots.set = Some(make_snap());

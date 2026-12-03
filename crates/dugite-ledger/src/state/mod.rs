@@ -1210,6 +1210,64 @@ impl StakeDistributionState {
     }
 }
 
+/// The delegation half of a mark snapshot: only credentials that carry stake.
+///
+/// cardano-ledger rev 95b369053fd3 builds the snapshot's `ActiveStake` as a
+/// `VMap Credential StakeWithDelegation` whose `swdStake` is
+/// `NonZero (CompactForm Coin)` (`libs/cardano-ledger-core/.../State/Stake.hs`
+/// L105): stake and delegation live in ONE record, so a credential whose
+/// instant stake plus reward balance is zero has no entry at all
+/// (`resolveActiveInstantStakeCredentials`, same file L220-246: the
+/// account-only arm is `nonZero $ balance`). dugite stores the two halves in
+/// separate maps, so the delegation map must be restricted to the credentials
+/// present in `snapshot_stake`.
+pub(crate) fn delegations_with_stake(
+    delegations: &imbl::HashMap<Hash32, Hash28>,
+    snapshot_stake: &HashMap<Hash32, Lovelace>,
+) -> Arc<HashMap<Hash32, Hash28>> {
+    Arc::new(
+        delegations
+            .iter()
+            .filter(|(cred, _)| snapshot_stake.contains_key(*cred))
+            .map(|(k, v)| (*k, *v))
+            .collect(),
+    )
+}
+
+/// The per-pool delegator facts a snapshot keeps from the UNFILTERED
+/// delegation map: `(pool -> numDelegators, pool -> selfDelegatedOwners)`.
+///
+/// Only registered pools get an entry, as `StakePoolSnapShot` exists only for
+/// `psStakePools`. Owners are keyed like `rewards.rs` does
+/// (`to_hash32_padded`, key-hash credentials).
+pub(crate) fn pool_delegator_data<'a>(
+    delegated_pools: impl Iterator<Item = &'a Hash28>,
+    delegation_of: impl Fn(&Hash32) -> Option<&'a Hash28>,
+    pool_params: &HashMap<Hash28, PoolRegistration>,
+) -> (HashMap<Hash28, u64>, HashMap<Hash28, Vec<Hash28>>) {
+    let mut counts: HashMap<Hash28, u64> = HashMap::new();
+    for pool_id in delegated_pools {
+        if pool_params.contains_key(pool_id) {
+            *counts.entry(*pool_id).or_insert(0) += 1;
+        }
+    }
+    let mut owners: HashMap<Hash28, Vec<Hash28>> = HashMap::new();
+    for (pool_id, reg) in pool_params {
+        let mut here: Vec<Hash28> = reg
+            .owners
+            .iter()
+            .filter(|o| delegation_of(&o.to_hash32_padded()) == Some(pool_id))
+            .copied()
+            .collect();
+        if !here.is_empty() {
+            here.sort_unstable();
+            here.dedup();
+            owners.insert(*pool_id, here);
+        }
+    }
+    (counts, owners)
+}
+
 /// Cardano uses a "mark / set / go" snapshot model:
 /// - "mark" is the snapshot taken at the current epoch boundary
 /// - "set" is the snapshot from the previous epoch (used for leader election)
@@ -1345,6 +1403,20 @@ pub struct StakeSnapshot {
     /// Per-pool block production in the epoch this snapshot was captured.
     /// Used for apparent performance in reward calculation.
     pub epoch_blocks_by_pool: Arc<HashMap<Hash28, u64>>,
+    /// pool_id -> number of registered credentials delegated to the pool when
+    /// the snapshot was taken, INCLUDING delegators that hold no stake.
+    /// Pools with no delegator have no entry.
+    ///
+    /// Haskell's `StakePoolSnapShot` is built from the pool's unfiltered
+    /// `spsDelegators` set (cardano-ledger rev 95b369053fd3,
+    /// `State/SnapShots.hs` L241 `spssNumDelegators = Set.size spsDelegators`),
+    /// while `ActiveStake` (and so `delegations` here) holds only credentials
+    /// with non-zero stake. The two cannot be derived from each other.
+    pub pool_num_delegators: HashMap<Hash28, u64>,
+    /// pool_id -> owners that delegate to the pool (L256-257
+    /// `selfDelegatedOwners = owners ∩ spsDelegators`), zero-stake ones
+    /// included. Pools with none have no entry.
+    pub pool_self_delegated_owners: HashMap<Hash28, Vec<Hash28>>,
 }
 
 impl StakeSnapshot {
@@ -1359,6 +1431,8 @@ impl StakeSnapshot {
             epoch_fees: Lovelace(0),
             epoch_block_count: 0,
             epoch_blocks_by_pool: Arc::new(HashMap::new()),
+            pool_num_delegators: HashMap::new(),
+            pool_self_delegated_owners: HashMap::new(),
         }
     }
 }
@@ -3490,13 +3564,15 @@ impl LedgerState {
                 .copied()
                 .unwrap_or(Lovelace(0));
             let total = Lovelace(utxo_stake.0.saturating_add(reward_balance.0));
+            // Like SNAP: a zero-stake delegator still gives its pool an entry
+            // (`pool_num_delegators > 0`), but is not an `ActiveStake` entry.
+            *pool_stake.entry(*pool_id).or_insert(Lovelace(0)) += total;
             if total.0 > 0 {
                 snapshot_stake.insert(*cred_hash, total);
-                *pool_stake.entry(*pool_id).or_insert(Lovelace(0)) += total;
             }
         }
 
-        if pool_stake.is_empty() {
+        if snapshot_stake.is_empty() {
             // No pools registered or no delegated stake yet — nothing to snapshot.
             return;
         }
@@ -3512,16 +3588,17 @@ impl LedgerState {
         );
 
         // Convert imbl::HashMap delegations → Arc<std::HashMap> for StakeSnapshot.
-        let genesis_delegations = Arc::new(
-            self.certs
-                .delegations
-                .iter()
-                .map(|(k, v)| (*k, *v))
-                .collect::<HashMap<_, _>>(),
+        let genesis_delegations = delegations_with_stake(&self.certs.delegations, &snapshot_stake);
+        let (pool_num_delegators, pool_self_delegated_owners) = pool_delegator_data(
+            self.certs.delegations.values(),
+            |k| self.certs.delegations.get(k),
+            &self.certs.pool_params,
         );
         let snap = StakeSnapshot {
             epoch: self.epoch,
             delegations: genesis_delegations,
+            pool_num_delegators,
+            pool_self_delegated_owners,
             pool_stake,
             pool_params: Arc::clone(&self.certs.pool_params),
             stake_distribution: Arc::new(snapshot_stake),
@@ -3886,8 +3963,35 @@ fn convert_stake_snapshot(
         snapshot_pool_params.insert(*pool_id, reg);
     }
 
+    // `StakePoolSnapShot` carries `spssNumDelegators` and
+    // `spssSelfDelegatedOwners` (counted from the pool's unfiltered delegator
+    // set), so a cardano-node >= 11.0.1 snapshot supplies them exactly, and a
+    // pool with delegators but no stake keeps a zero `pool_stake` entry. The
+    // legacy `StakePoolParams` layout (<= 10.6.2) carries neither: for those
+    // pools only, derive them from the active (non-zero) delegators.
+    let (mut pool_num_delegators, mut pool_self_delegated_owners) = pool_delegator_data(
+        delegations.values(),
+        |k| delegations.get(k),
+        &snapshot_pool_params,
+    );
+    for (pool_id, pool) in &snap.pool_params {
+        let Some(n) = pool.num_delegators else {
+            continue;
+        };
+        pool_num_delegators.remove(pool_id);
+        pool_self_delegated_owners.remove(pool_id);
+        if n > 0 {
+            pool_num_delegators.insert(*pool_id, n);
+            pool_stake.entry(*pool_id).or_insert(Lovelace(0));
+        }
+        if !pool.self_delegated_owners.is_empty() {
+            pool_self_delegated_owners.insert(*pool_id, pool.self_delegated_owners.clone());
+        }
+    }
     StakeSnapshot {
         epoch,
+        pool_num_delegators,
+        pool_self_delegated_owners,
         delegations: Arc::new(delegations),
         pool_stake,
         pool_params: Arc::new(snapshot_pool_params),

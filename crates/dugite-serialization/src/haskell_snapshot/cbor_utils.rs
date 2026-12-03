@@ -154,6 +154,34 @@ pub fn decode_array_len(data: &[u8]) -> Result<(usize, usize), SerializationErro
     Ok((len as usize, consumed))
 }
 
+/// Read a `spsBlsKey` / `spssBlsKey :: StrictMaybe BlsKeyState` field (cardano-node
+/// 11.2.x, cardano-ledger-core 1.22.0.0) and require it to be `SNothing`.
+///
+/// `encodeStrictMaybe` writes `SNothing` as `array(0)` and `SJust x` as
+/// `array(1)[x]` (`State/StakePool.hs`, `State/SnapShots.hs` L280-294 at
+/// cardano-ledger 95b369053fd3). dugite's ledger has no field for a pool's BLS key,
+/// so a state that holds one cannot be imported without losing it: it is refused
+/// with an error naming `what`, as a Leios committee is, never skipped.
+///
+/// Returns the bytes consumed (always 1 on success).
+pub fn expect_bls_key_nothing(data: &[u8], what: &str) -> Result<usize, SerializationError> {
+    let (len, n) = decode_array_len(data).map_err(|e| {
+        SerializationError::CborDecode(format!(
+            "{what}: BLS key is not a StrictMaybe (array(0) or array(1)): {e}"
+        ))
+    })?;
+    match len {
+        0 => Ok(n),
+        1 => Err(SerializationError::CborDecode(format!(
+            "{what}: the pool has a registered BLS key (SJust BlsKeyState); a state with \
+             pool BLS keys is not supported"
+        ))),
+        _ => Err(SerializationError::CborDecode(format!(
+            "{what}: BLS key StrictMaybe has {len} elements, expected 0 or 1"
+        ))),
+    }
+}
+
 /// Decode a CBOR map header, returning `(Some(length), bytes_consumed)` for a
 /// definite-length map or `(None, 1)` for an indefinite-length map.
 pub fn decode_map_len(data: &[u8]) -> Result<(Option<usize>, usize), SerializationError> {

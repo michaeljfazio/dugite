@@ -1362,3 +1362,242 @@ fn telescope_length_names_the_snapshot_era() {
     assert!(telescope_era(9).is_err());
     assert!(telescope_era(0).is_err());
 }
+
+/// `StakePoolSnapShot` carries `spssSelfDelegatedOwners` [2] and
+/// `spssNumDelegators` [8] (cardano-ledger rev 95b369053fd3,
+/// `State/SnapShots.hs` L280-294 `EncCBOR`): they come from the pool's
+/// UNFILTERED delegator set, so a pool whose only delegator holds nothing has
+/// `numDelegators` 1 with no entry in the ActiveStake map. Both must survive
+/// the decode.
+#[test]
+fn snapshot_pool_with_delegators_but_no_stake_keeps_its_delegator_facts() {
+    let owner = [0xA3u8; 28];
+    let pool_id = [0x92u8; 28];
+    let mut pool: Vec<u8> = vec![0x8a]; // array(10)
+    pool.push(0x00); // [0] spssStake
+    pool.extend([0xd8, 0x1e, 0x82, 0x00, 0x01]); // [1] stakeRatio 0/1
+    pool.extend([0xd9, 0x01, 0x02, 0x81, 0x58, 0x1c]); // [2] set, 1 owner
+    pool.extend(owner);
+    pool.push(0x00); // [3] selfDelegatedOwnersStake
+    pool.extend([0x58, 0x20]); // [4] vrf
+    pool.extend([0x83u8; 32]);
+    pool.push(0x00); // [5] pledge
+    pool.push(0x00); // [6] cost
+    pool.extend([0xd8, 0x1e, 0x82, 0x01, 0x18, 0x64]); // [7] margin 1/100
+    pool.push(0x01); // [8] numDelegators = 1
+    pool.extend([0x82, 0x00, 0x58, 0x1c]); // [9] accountId (key credential)
+    pool.extend([0xBBu8; 28]);
+
+    let mut snap: Vec<u8> = vec![0x82, 0xa0, 0xa1, 0x58, 0x1c]; // empty ActiveStake, 1 pool
+    snap.extend(pool_id);
+    snap.extend(&pool);
+
+    let mut data: Vec<u8> = vec![0x84];
+    for _ in 0..3 {
+        data.extend(&snap);
+    }
+    data.push(0x00); // fee
+
+    let (snaps, consumed) = decode_snapshots(&data).unwrap();
+    assert_eq!(consumed, data.len());
+    for s in [&snaps.mark, &snaps.set, &snaps.go] {
+        assert!(s.stake.is_empty() && s.delegations.is_empty());
+        let p = s
+            .pool_params
+            .get(&dugite_primitives::hash::Hash28::from_bytes(pool_id))
+            .unwrap();
+        assert_eq!(p.num_delegators, Some(1));
+        assert_eq!(
+            p.self_delegated_owners,
+            vec![dugite_primitives::hash::Hash28::from_bytes(owner)]
+        );
+    }
+}
+
+/// `StakePoolSnapShot` at cardano-node 11.2.x is `array(11)`: `spssBlsKey ::
+/// StrictMaybe BlsKeyState` sits between `spssVrf` and `spssPledge`
+/// (`State/SnapShots.hs` L280-294, cardano-ledger rev 95b369053fd3; the field came
+/// in with cardano-ledger-core 1.22.0.0, which cardano-api 11.11 and 11.12 require).
+/// The same release wrapped the three snapshots (`MarkSnapShot` array(3),
+/// `SetSnapShot` array(2), `GoSnapShot` array(1)), so the 11.2.x cases here are
+/// built WRAPPED, as a real 11.2.2 state is (see the real-capture test below); the
+/// 11.0.1 case is three bare snapshots with `array(10)` pools. `SNothing` = `0x80`,
+/// `SJust x` = `0x81 <x>` (`encodeStrictMaybe`). Every field after the key must be
+/// read from the right offset. A registered key (`SJust`) is refused: dugite's
+/// ledger cannot carry it (reject over skip).
+#[test]
+fn snapshot_pool_decodes_the_11_0_1_and_11_2_x_layouts() {
+    let pool_id = [0x92u8; 28];
+    let build = |len: u8, bls: Option<Vec<u8>>, wrapped: bool| -> Vec<u8> {
+        let mut pool: Vec<u8> = vec![0x80 | len];
+        pool.extend([0x1a, 0x00, 0x0f, 0x42, 0x40]); // [0] stake 1_000_000
+        pool.extend([0xd8, 0x1e, 0x82, 0x01, 0x02]); // [1] stakeRatio 1/2
+        pool.extend([0xd9, 0x01, 0x02, 0x80]); // [2] owners {}
+        pool.push(0x00); // [3] selfDelegatedOwnersStake
+        pool.extend([0x58, 0x20]); // [4] vrf
+        pool.extend([0x83u8; 32]);
+        if let Some(b) = bls {
+            pool.extend(b); // [5] spssBlsKey (11.2.x only)
+        }
+        pool.extend([0x19, 0x03, 0xe8]); // pledge 1000
+        pool.extend([0x1a, 0x00, 0x05, 0x30, 0x20]); // cost 340000
+        pool.extend([0xd8, 0x1e, 0x82, 0x03, 0x14]); // margin 3/20
+        pool.push(0x07); // numDelegators 7
+        pool.extend([0x82, 0x00, 0x58, 0x1c]); // accountId (key)
+        pool.extend([0xBBu8; 28]);
+        let mut snap: Vec<u8> = vec![0x82, 0xa0, 0xa1, 0x58, 0x1c];
+        snap.extend(pool_id);
+        snap.extend(&pool);
+        let mut data: Vec<u8> = vec![0x84];
+        if wrapped {
+            data.push(0x83); // MarkSnapShot [snap, msEpochNo 4, msLeiosCommitteeSize 0]
+            data.extend(&snap);
+            data.extend([0x04, 0x00]);
+            data.push(0x82); // SetSnapShot [snap, LeiosCommittee {}]
+            data.extend(&snap);
+            data.push(0x80);
+            data.push(0x81); // GoSnapShot [snap]
+            data.extend(&snap);
+        } else {
+            for _ in 0..3 {
+                data.extend(&snap);
+            }
+        }
+        data.push(0x00);
+        data
+    };
+    let mut some_key = vec![0x81, 0x82, 0x82, 0x58, 0x60];
+    some_key.extend([0x11u8; 96]);
+    some_key.extend([0x58, 0x30]);
+    some_key.extend([0x22u8; 48]);
+    some_key.push(0x0a);
+
+    for (name, data) in [
+        ("11.0.1 bare, array(10)", build(10, None, false)),
+        (
+            "11.2.x wrapped, array(11), SNothing",
+            build(11, Some(vec![0x80]), true),
+        ),
+    ] {
+        let (snaps, consumed) = decode_snapshots(&data).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(consumed, data.len(), "{name}");
+        for s in [&snaps.mark, &snaps.set, &snaps.go] {
+            let p = s
+                .pool_params
+                .get(&dugite_primitives::hash::Hash28::from_bytes(pool_id))
+                .unwrap();
+            assert_eq!(p.vrf_hash.as_bytes(), &[0x83u8; 32], "{name}");
+            assert_eq!((p.pledge, p.cost), (1000, 340_000), "{name}");
+            assert_eq!((p.margin_num, p.margin_den), (3, 20), "{name}");
+            assert_eq!(p.num_delegators, Some(7), "{name}");
+            assert_eq!(&p.reward_account[1..], &[0xBBu8; 28], "{name}");
+        }
+    }
+
+    // A registered BLS key (`SJust BlsKeyState`) is REFUSED, not skipped: the ledger
+    // has nowhere to carry it, so importing it would silently drop it.
+    let e = decode_snapshots(&build(11, Some(some_key.clone()), true))
+        .expect_err("a pool with a registered BLS key must be refused");
+    assert!(
+        e.to_string().contains("StakePoolSnapShot") && e.to_string().contains("BLS key"),
+        "{e}"
+    );
+    // A StrictMaybe of length 2 is not a StrictMaybe.
+    let mut two = some_key.clone();
+    two[0] = 0x82;
+    assert!(decode_snapshots(&build(11, Some(two), true)).is_err());
+
+    // A pool array(12) is neither layout.
+    let mut bad = build(11, Some(vec![0x80]), true);
+    // `84 83 82 a0 a1 58 1c <28 bytes>` precede the first pool header.
+    let header = 1 + 1 + 1 + 1 + 1 + 2 + 28;
+    assert_eq!(bad[header], 0x8b);
+    bad[header] = 0x8c;
+    assert!(decode_snapshots(&bad).is_err());
+
+    // The wrapper lengths are fixed: Mark 3, Set 2, Go 1.
+    let mut bad = build(11, Some(vec![0x80]), true);
+    assert_eq!(bad[1], 0x83);
+    bad[1] = 0x82; // a Mark wrapper of length 2
+    assert!(decode_snapshots(&bad).is_err(), "Mark must be array(3)");
+
+    // msLeiosCommitteeSize is a Word16.
+    let mut data = build(11, Some(vec![0x80]), true);
+    let at = data.windows(2).position(|w| w == [0x04, 0x00]).unwrap();
+    data.splice(at + 1..at + 2, [0x1a, 0x00, 0x01, 0x00, 0x00]);
+    assert!(decode_snapshots(&data).is_err(), "65536 is not a Word16");
+}
+
+/// Dugite carries no Leios committee, so a state that has one must be REFUSED on
+/// import, not imported with the committee dropped (reject over skip). Before
+/// Dijkstra the mark's `msLeiosCommitteeSize` is 0 and the set's `ssLeiosCommittee` is
+/// `array(0)`, as a real cardano-node 11.2.2 writes them.
+#[test]
+fn a_leios_committee_is_refused_not_dropped() {
+    let snap: &[u8] = &[0x82, 0xa0, 0xa0]; // an empty SnapShot
+    let build = |mark_size: &[u8], committee: &[u8]| -> Vec<u8> {
+        let mut d = vec![0x84, 0x83];
+        d.extend(snap);
+        d.push(0x04); // msEpochNo
+        d.extend(mark_size); // msLeiosCommitteeSize
+        d.push(0x82);
+        d.extend(snap);
+        d.extend(committee); // ssLeiosCommittee
+        d.push(0x81);
+        d.extend(snap);
+        d.push(0x00); // fee
+        d
+    };
+    // Control: size 0 and an empty committee import.
+    let ok = build(&[0x00], &[0x80]);
+    let (_, n) = decode_snapshots(&ok).expect("the pre-Dijkstra shape imports");
+    assert_eq!(n, ok.len());
+
+    // A non-zero committee size.
+    let e = decode_snapshots(&build(&[0x05], &[0x80]))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("Leios") && e.contains("not supported"), "{e}");
+    // A non-empty committee (one element).
+    let e = decode_snapshots(&build(&[0x00], &[0x81, 0x00]))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("Leios") && e.contains("not supported"), "{e}");
+    // A committee that is not even an array.
+    assert!(decode_snapshots(&build(&[0x00], &[0xa0])).is_err());
+}
+
+/// A real cardano-node 11.2.2 `NewEpochState`, captured from its own N2C socket
+/// (`cardano-cli query ledger-state`, `tag(24)` payload of the reply, through a
+/// byte-teeing relay) on a one-pool devnet at epoch 4: 20 stake delegators, all on
+/// the one pool, so the mark, set and go snapshots each hold that pool. Nothing in
+/// it was written by hand. See `tests/fixtures/README-cardano-node-11.2.2.md`.
+const CARDANO_NODE_11_2_2_NEW_EPOCH_STATE: &[u8] =
+    include_bytes!("../../tests/fixtures/cardano_node_11_2_2_devnet_epoch4_new_epoch_state.cbor");
+
+/// At the 11.2.x pin `SnapShots` is `array(4)[Mark, Set, Go, fee]` with the three
+/// snapshots WRAPPED: `MarkSnapShot = array(3)[SnapShot, msEpochNo,
+/// msLeiosCommitteeSize]`, `SetSnapShot = array(2)[SnapShot, LeiosCommittee]`,
+/// `GoSnapShot = array(1)[SnapShot]` (cardano-ledger 95b369053fd3
+/// `State/SnapShots.hs` L397-407, L439-447, L479-483, L543-550). The importer used
+/// to read three bare `SnapShot`s and refused a real 11.2.x state.
+#[test]
+fn a_real_cardano_node_11_2_2_new_epoch_state_decodes_with_its_wrapped_snapshots() {
+    let (nes, _utxo) = super::decode_bare_new_epoch_state(CARDANO_NODE_11_2_2_NEW_EPOCH_STATE)
+        .unwrap_or_else(|e| panic!("a real 11.2.2 state must import: {e}"));
+    for (name, s) in [
+        ("mark", &nes.snapshots.mark),
+        ("set", &nes.snapshots.set),
+        ("go", &nes.snapshots.go),
+    ] {
+        assert_eq!(s.stake.len(), 20, "{name}: 20 delegators with stake");
+        assert_eq!(s.delegations.len(), 20, "{name}");
+        assert_eq!(s.pool_params.len(), 1, "{name}: one pool");
+        let p = s.pool_params.values().next().unwrap();
+        assert_eq!(p.num_delegators, Some(20), "{name}");
+        assert_eq!((p.pledge, p.cost), (0, 0), "{name}");
+        assert_eq!((p.margin_num, p.margin_den), (0, 1), "{name}");
+        assert_eq!(p.reward_account.len(), 29, "{name}");
+    }
+    assert_eq!(nes.snapshots.fee, 0);
+}

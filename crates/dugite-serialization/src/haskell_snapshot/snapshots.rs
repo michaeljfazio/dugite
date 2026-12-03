@@ -7,6 +7,11 @@
 //! SnapShots = array(4) [mark, set, go, fee: uint]
 //! ```
 //!
+//! At cardano-node 11.2.x (cardano-ledger-core 1.22.0.0) the three snapshots are
+//! wrapped: `mark = array(3)[SnapShot, msEpochNo, msLeiosCommitteeSize]`,
+//! `set = array(2)[SnapShot, LeiosCommittee]`, `go = array(1)[SnapShot]`. Both the
+//! bare (11.0.1 and earlier) and the wrapped slots are read; see [`decode_snapshots`].
+//!
 //! Each individual `SnapShot` is encoded in one of two formats depending on the
 //! version of the Haskell node that produced the snapshot file:
 //!
@@ -49,7 +54,7 @@
 use crate::error::SerializationError;
 use crate::haskell_snapshot::cbor_utils::{
     decode_array_len, decode_bytes, decode_credential, decode_hash28, decode_hash32, decode_null,
-    decode_rational, decode_text, decode_uint, skip_cbor_value, MapReader,
+    decode_rational, decode_text, decode_uint, expect_bls_key_nothing, skip_cbor_value, MapReader,
 };
 use crate::haskell_snapshot::types::{
     HaskellRelay, HaskellSnapShot, HaskellSnapShotPool, HaskellSnapShots,
@@ -66,7 +71,49 @@ const MAX_POOL_OWNERS: usize = 1024;
 /// Real pools typically advertise 1-6 relays; 1024 is generous.
 const MAX_POOL_RELAYS: usize = 1024;
 
+/// Which of the three snapshot slots of `SnapShots` is being read.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Slot {
+    Mark,
+    Set,
+    Go,
+}
+
+impl Slot {
+    fn name(self) -> &'static str {
+        match self {
+            Slot::Mark => "MarkSnapShot",
+            Slot::Set => "SetSnapShot",
+            Slot::Go => "GoSnapShot",
+        }
+    }
+
+    /// The array length of the cardano-node 11.2.x wrapper of this slot.
+    fn wrapper_len(self) -> usize {
+        match self {
+            Slot::Mark => 3,
+            Slot::Set => 2,
+            Slot::Go => 1,
+        }
+    }
+}
+
 /// Decode a complete `SnapShots = array(4) [mark, set, go, fee]`.
+///
+/// Two layouts, told apart per slot by the major type of the slot array's
+/// first element:
+///
+/// * cardano-node 11.0.1 (and earlier): each slot is a bare `SnapShot`, whose
+///   first element is a MAP.
+/// * cardano-node 11.2.x (cardano-ledger-core 1.22.0.0, rev 95b369053fd3
+///   `State/SnapShots.hs` L397-407, L439-447, L479-483, L543-550): each slot is
+///   a wrapper whose first element is the `SnapShot`, an ARRAY:
+///   `MarkSnapShot = array(3)[SnapShot, msEpochNo, msLeiosCommitteeSize::Word16]`,
+///   `SetSnapShot  = array(2)[SnapShot, LeiosCommittee]`,
+///   `GoSnapShot   = array(1)[SnapShot]`.
+///   The mark epoch, the committee size and the committee are not carried by
+///   dugite (the committee is empty and the size 0 before Dijkstra) and are
+///   skipped after being checked for their shape.
 ///
 /// Returns `(snapshots, bytes_consumed)`.
 pub fn decode_snapshots(data: &[u8]) -> Result<(HaskellSnapShots, usize), SerializationError> {
@@ -82,15 +129,15 @@ pub fn decode_snapshots(data: &[u8]) -> Result<(HaskellSnapShots, usize), Serial
     }
 
     // [0] mark
-    let (mark, n) = decode_snapshot(&data[off..])?;
+    let (mark, n) = decode_snapshot_slot(&data[off..], Slot::Mark)?;
     off += n;
 
     // [1] set
-    let (set, n) = decode_snapshot(&data[off..])?;
+    let (set, n) = decode_snapshot_slot(&data[off..], Slot::Set)?;
     off += n;
 
     // [2] go
-    let (go, n) = decode_snapshot(&data[off..])?;
+    let (go, n) = decode_snapshot_slot(&data[off..], Slot::Go)?;
     off += n;
 
     // [3] fee: uint (accumulated fees not yet included in rewards)
@@ -98,6 +145,74 @@ pub fn decode_snapshots(data: &[u8]) -> Result<(HaskellSnapShots, usize), Serial
     off += n;
 
     Ok((HaskellSnapShots { mark, set, go, fee }, off))
+}
+
+/// Decode one slot of `SnapShots`: a bare `SnapShot` (11.0.1) or the 11.2.x
+/// wrapper around one. See [`decode_snapshots`].
+fn decode_snapshot_slot(
+    data: &[u8],
+    slot: Slot,
+) -> Result<(HaskellSnapShot, usize), SerializationError> {
+    // Peek: header, then the major type of the first element.
+    let (arr_len, hdr) = decode_array_len(data)?;
+    let first_major = data.get(hdr).map(|b| b >> 5).ok_or_else(|| {
+        SerializationError::CborDecode(format!("{}: unexpected EOF", slot.name()))
+    })?;
+    if first_major == 5 {
+        // 11.0.1: the slot IS the SnapShot.
+        return decode_snapshot(data);
+    }
+    // 11.2.x: the slot is a wrapper, and its first element is the SnapShot.
+    if arr_len != slot.wrapper_len() {
+        return Err(SerializationError::CborDecode(format!(
+            "{}: expected array({}), got array({arr_len})",
+            slot.name(),
+            slot.wrapper_len()
+        )));
+    }
+    let mut off = hdr;
+    let (snap, n) = decode_snapshot(&data[off..])?;
+    off += n;
+    match slot {
+        Slot::Mark => {
+            // msEpochNo, msLeiosCommitteeSize (Word16)
+            let (_epoch, n) = decode_uint(&data[off..])?;
+            off += n;
+            let (size, n) = decode_uint(&data[off..])?;
+            off += n;
+            if size > u64::from(u16::MAX) {
+                return Err(SerializationError::CborDecode(format!(
+                    "MarkSnapShot: msLeiosCommitteeSize {size} does not fit a Word16"
+                )));
+            }
+            // Dugite carries no Leios committee. Importing a state that has one
+            // would silently drop it, so it is refused until Dijkstra is supported.
+            if size != 0 {
+                return Err(SerializationError::CborDecode(format!(
+                    "MarkSnapShot: msLeiosCommitteeSize is {size}; a state with a Leios \
+                     committee (Dijkstra) is not supported"
+                )));
+            }
+        }
+        Slot::Set => {
+            // ssLeiosCommittee: empty before Dijkstra (`array(0)`, as a real
+            // cardano-node 11.2.2 writes it). A non-empty one is refused, not dropped.
+            let (len, n) = decode_array_len(&data[off..]).map_err(|e| {
+                SerializationError::CborDecode(format!(
+                    "SetSnapShot: ssLeiosCommittee is not the empty array: {e}"
+                ))
+            })?;
+            if len != 0 {
+                return Err(SerializationError::CborDecode(format!(
+                    "SetSnapShot: ssLeiosCommittee has {len} element(s); a state with a Leios \
+                     committee (Dijkstra) is not supported"
+                )));
+            }
+            off += n;
+        }
+        Slot::Go => {}
+    }
+    Ok((snap, off))
 }
 
 /// Decode a single `SnapShot`, dispatching on old (array(3)) vs new (array(2)) format.
@@ -282,6 +397,15 @@ fn decode_snapshot_new(
 /// In the new layout, owners/relays/metadata are NOT carried in the snapshot
 /// (they live in `PState.psStakePools`).  We return empty Vecs/None for those
 /// fields — downstream stake math only uses vrf/pledge/cost/margin/reward.
+/// `spssSelfDelegatedOwners` [2] and `spssNumDelegators` [8] ARE carried and
+/// are decoded: they come from the pool's unfiltered delegator set and cannot
+/// be recovered from the non-zero `ActiveStake` half.
+///
+/// cardano-ledger rev 95b369053fd3 (`State/SnapShots.hs` L280-294) encodes
+/// `StakePoolSnapShot` as `encodeListLen 11` in the order stake, stakeRatio,
+/// selfDelegatedOwners, selfDelegatedOwnersStake, vrf, blsKey, pledge, cost,
+/// margin, numDelegators, accountId (cardano-node 11.2.x). The 10-field
+/// cardano-node 11.0.1 form has no `blsKey`. Both are decoded, by array length.
 ///
 /// Returns `(pool, bytes_consumed)`.
 fn decode_snapshot_pool(data: &[u8]) -> Result<(HaskellSnapShotPool, usize), SerializationError> {
@@ -397,20 +521,27 @@ fn decode_legacy_snapshot_pool(
             owners,
             relays,
             metadata,
+            self_delegated_owners: Vec::new(),
+            num_delegators: None,
         },
         off,
     ))
 }
 
-/// New `StakePoolSnapShot` 10-field layout (cardano-node ≥ 11.0.1).
+/// New `StakePoolSnapShot`: the 10-field cardano-node 11.0.1 layout, or the
+/// 11-field cardano-node 11.2.x layout, which adds `spssBlsKey ::
+/// StrictMaybe BlsKeyState` between `spssVrf` and `spssPledge`
+/// (cardano-ledger-core 1.22.0.0; `State/SnapShots.hs` L280-294 at rev
+/// 95b369053fd3). The array length picks the layout. The BLS key is not carried
+/// by the ledger, so only `SNothing` is accepted; a registered key is refused.
 fn decode_new_snapshot_pool(
     data: &[u8],
     mut off: usize,
     arr_len: usize,
 ) -> Result<(HaskellSnapShotPool, usize), SerializationError> {
-    if arr_len != 10 {
+    if arr_len != 10 && arr_len != 11 {
         return Err(SerializationError::CborDecode(format!(
-            "StakePoolSnapShot: expected array(10), got array({arr_len})"
+            "StakePoolSnapShot: expected array(10) or array(11), got array({arr_len})"
         )));
     }
 
@@ -418,9 +549,22 @@ fn decode_new_snapshot_pool(
     let n = skip_cbor_value(&data[off..])?;
     off += n;
 
-    // [2] spssSelfDelegatedOwners: tag(258)? array([bytes(28)]) — skip
-    let n = skip_cbor_value(&data[off..])?;
+    // [2] spssSelfDelegatedOwners: tag(258)? array([bytes(28)])
+    let n = skip_set_tag(&data[off..])?;
     off += n;
+    let (owners_len, n) = decode_array_len(&data[off..])?;
+    off += n;
+    let owners_cap = super::cbor_utils::bounded_alloc_capacity(
+        owners_len,
+        MAX_POOL_OWNERS,
+        data.len().saturating_sub(off),
+    )?;
+    let mut self_delegated_owners = Vec::with_capacity(owners_cap);
+    for _ in 0..owners_len {
+        let (hash, n) = decode_hash28(&data[off..])?;
+        off += n;
+        self_delegated_owners.push(hash);
+    }
 
     // [3] spssSelfDelegatedOwnersStake: uint — skip
     let n = skip_cbor_value(&data[off..])?;
@@ -430,11 +574,18 @@ fn decode_new_snapshot_pool(
     let (vrf_hash, n) = decode_hash32(&data[off..])?;
     off += n;
 
-    // [5] spssPledge: uint
+    // [5] (array(11) only) spssBlsKey: StrictMaybe BlsKeyState = array(0) |
+    // array(1)[BlsKeyState]. Only `SNothing` is accepted: a registered key is
+    // refused, since the ledger has nowhere to carry it.
+    if arr_len == 11 {
+        off += expect_bls_key_nothing(&data[off..], "StakePoolSnapShot")?;
+    }
+
+    // [5|6] spssPledge: uint
     let (pledge, n) = decode_uint(&data[off..])?;
     off += n;
 
-    // [6] spssCost: uint
+    // [6|7] spssCost: uint
     let (cost, n) = decode_uint(&data[off..])?;
     off += n;
 
@@ -442,8 +593,9 @@ fn decode_new_snapshot_pool(
     let ((margin_num, margin_den), n) = decode_rational(&data[off..])?;
     off += n;
 
-    // [8] spssNumDelegators: uint — skip
-    let n = skip_cbor_value(&data[off..])?;
+    // [8] spssNumDelegators: uint (count of the pool's UNFILTERED delegator set,
+    // zero-stake delegators included)
+    let (num_delegators, n) = decode_uint(&data[off..])?;
     off += n;
 
     // [9] spssAccountId: Credential = array(2)[uint(0|1), bytes(28)].  Synthesise
@@ -469,6 +621,8 @@ fn decode_new_snapshot_pool(
             owners: Vec::new(),
             relays: Vec::new(),
             metadata: None,
+            self_delegated_owners,
+            num_delegators: Some(num_delegators),
         },
         off,
     ))

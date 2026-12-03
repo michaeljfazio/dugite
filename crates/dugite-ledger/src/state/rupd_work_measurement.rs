@@ -108,6 +108,8 @@ fn synthetic(creds: usize, pools: usize) -> (StakeSnapshot, HashMap<Hash28, u64>
             epoch_fees: Lovelace(1_000_000_000),
             epoch_block_count: (pools * 7) as u64,
             epoch_blocks_by_pool: Arc::new(bprev.clone()),
+            pool_num_delegators: Default::default(),
+            pool_self_delegated_owners: Default::default(),
         },
         bprev,
     )

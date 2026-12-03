@@ -6922,6 +6922,8 @@ fn test_reward_expansion_no_i128_overflow() {
         epoch_fees: Lovelace(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
+        pool_num_delegators: Default::default(),
+        pool_self_delegated_owners: Default::default(),
     };
 
     // This should NOT panic from i128 overflow
@@ -6969,6 +6971,8 @@ fn test_reward_expansion_large_rho_numerator() {
         epoch_fees: Lovelace(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
+        pool_num_delegators: Default::default(),
+        pool_self_delegated_owners: Default::default(),
     };
 
     // Should not panic
@@ -7021,6 +7025,8 @@ fn test_treasury_cut_no_overflow() {
         epoch_fees: Lovelace(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
+        pool_num_delegators: Default::default(),
+        pool_self_delegated_owners: Default::default(),
     };
 
     // Should not panic
@@ -7386,6 +7392,8 @@ fn test_reward_zero_reserves_no_expansion() {
         epoch_fees: Lovelace(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
+        pool_num_delegators: Default::default(),
+        pool_self_delegated_owners: Default::default(),
     };
     state.calculate_and_distribute_rewards(snapshot);
 
@@ -7417,6 +7425,8 @@ fn test_reward_rho_zero_no_expansion() {
         epoch_fees: Lovelace(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
+        pool_num_delegators: Default::default(),
+        pool_self_delegated_owners: Default::default(),
     };
     state.calculate_and_distribute_rewards(snapshot);
 
@@ -7442,6 +7452,8 @@ fn test_reward_tau_zero_no_treasury_cut() {
         epoch_fees: Lovelace(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
+        pool_num_delegators: Default::default(),
+        pool_self_delegated_owners: Default::default(),
     };
     state.calculate_and_distribute_rewards(snapshot);
 
@@ -7473,6 +7485,8 @@ fn test_reward_tau_one_all_to_treasury() {
         epoch_fees: Lovelace(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
+        pool_num_delegators: Default::default(),
+        pool_self_delegated_owners: Default::default(),
     };
     state.calculate_and_distribute_rewards(snapshot);
 
@@ -7509,6 +7523,8 @@ fn test_reward_reserves_decrease_treasury_increase() {
         epoch_fees: Lovelace(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
+        pool_num_delegators: Default::default(),
+        pool_self_delegated_owners: Default::default(),
     };
     state.calculate_and_distribute_rewards(snapshot);
 
@@ -7556,6 +7572,8 @@ fn test_reward_max_reserves_no_overflow() {
         epoch_fees: Lovelace(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
+        pool_num_delegators: Default::default(),
+        pool_self_delegated_owners: Default::default(),
     };
 
     // Should not panic or overflow
@@ -7585,6 +7603,8 @@ fn test_reward_treasury_tax_correct_amount() {
         epoch_fees: Lovelace(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
+        pool_num_delegators: Default::default(),
+        pool_self_delegated_owners: Default::default(),
     };
     state.calculate_and_distribute_rewards(snapshot);
 
@@ -8699,6 +8719,8 @@ fn governance_test_state() -> LedgerState {
         epoch_fees: Lovelace(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
+        pool_num_delegators: Default::default(),
+        pool_self_delegated_owners: Default::default(),
     });
 
     // Prevent epoch transitions from triggering a full UTxO scan.
@@ -10363,6 +10385,8 @@ fn pool_distribution_for_slot_same_epoch_reads_set() {
         epoch_fees: Lovelace(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: std::sync::Arc::new(std::collections::HashMap::new()),
+        pool_num_delegators: Default::default(),
+        pool_self_delegated_owners: Default::default(),
     });
     // `mark` snapshot has DIFFERENT values — the test verifies we read
     // `set`, not `mark`, when the slot is in the current epoch.
@@ -10377,6 +10401,8 @@ fn pool_distribution_for_slot_same_epoch_reads_set() {
         epoch_fees: Lovelace(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: std::sync::Arc::new(std::collections::HashMap::new()),
+        pool_num_delegators: Default::default(),
+        pool_self_delegated_owners: Default::default(),
     });
 
     // Slot squarely inside epoch 10.
@@ -10422,6 +10448,8 @@ fn pool_distribution_for_slot_next_epoch_reads_mark() {
         epoch_fees: Lovelace(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: std::sync::Arc::new(std::collections::HashMap::new()),
+        pool_num_delegators: Default::default(),
+        pool_self_delegated_owners: Default::default(),
     });
     // `mark` snapshot — the value that becomes `nesPd` for epoch 11
     // after NEWEPOCH runs. The forecast must read this.
@@ -10436,6 +10464,8 @@ fn pool_distribution_for_slot_next_epoch_reads_mark() {
         epoch_fees: Lovelace(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: std::sync::Arc::new(std::collections::HashMap::new()),
+        pool_num_delegators: Default::default(),
+        pool_self_delegated_owners: Default::default(),
     });
 
     // Slot in epoch 11 (first slot after the boundary).
@@ -11182,6 +11212,8 @@ fn test_spo_voting_power_prefers_mark_over_set() {
         epoch_fees: Lovelace(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
+        pool_num_delegators: Default::default(),
+        pool_self_delegated_owners: Default::default(),
     });
 
     // Set set snapshot with 200 ADA stake (should NOT be used)
@@ -11196,6 +11228,8 @@ fn test_spo_voting_power_prefers_mark_over_set() {
         epoch_fees: Lovelace(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
+        pool_num_delegators: Default::default(),
+        pool_self_delegated_owners: Default::default(),
     });
 
     let power = state.compute_spo_voting_power(&pool_id);
@@ -11225,6 +11259,8 @@ fn test_spo_voting_power_no_mark_entry_falls_back_not_to_set() {
         epoch_fees: Lovelace(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
+        pool_num_delegators: Default::default(),
+        pool_self_delegated_owners: Default::default(),
     });
 
     // Set snapshot has 200 ADA for this pool (should NOT be used)
@@ -11239,6 +11275,8 @@ fn test_spo_voting_power_no_mark_entry_falls_back_not_to_set() {
         epoch_fees: Lovelace(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
+        pool_num_delegators: Default::default(),
+        pool_self_delegated_owners: Default::default(),
     });
 
     let power = state.compute_spo_voting_power(&pool_id);
@@ -12282,6 +12320,8 @@ fn synthesize_pool_stake_snapshot(
         epoch_fees: Lovelace(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
+        pool_num_delegators: Default::default(),
+        pool_self_delegated_owners: Default::default(),
     }
 }
 
@@ -13956,6 +13996,8 @@ fn test_reward_cross_validation_epoch_1239() {
         epoch_fees: Lovelace(FEES_1239),
         epoch_block_count: ACTUAL_BLOCKS,
         epoch_blocks_by_pool: Arc::new(blocks_by_pool),
+        pool_num_delegators: Default::default(),
+        pool_self_delegated_owners: Default::default(),
     };
 
     // ---- Step 1: verify eta and expansion ----
@@ -16543,6 +16585,8 @@ fn finalize_genesis_state_no_op_on_mithril_restored_state() {
         epoch_fees: Lovelace(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
+        pool_num_delegators: Default::default(),
+        pool_self_delegated_owners: Default::default(),
     };
     state.epochs.snapshots.set = Some(sentinel_snap);
 
@@ -17606,6 +17650,8 @@ fn test_from_haskell_snapshot_backfills_snapshot_pool_owners_issue_668() {
         owners: vec![],
         relays: vec![],
         metadata: None,
+        self_delegated_owners: vec![],
+        num_delegators: None,
     };
     hs.new_epoch_state
         .snapshots
@@ -18579,6 +18625,8 @@ fn over_120_credentials_keeps_the_rupd_fold_pulsing_across_the_window() {
         epoch_fees: Lovelace(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
+        pool_num_delegators: Default::default(),
+        pool_self_delegated_owners: Default::default(),
     });
 
     let mut bprev: HashMap<Hash28, u64> = HashMap::new();
@@ -18782,6 +18830,8 @@ fn first_pulse_applies_the_pv6_prefilter_to_the_queue_head() {
         epoch_fees: Lovelace(0),
         epoch_block_count: 0,
         epoch_blocks_by_pool: Arc::new(HashMap::new()),
+        pool_num_delegators: Default::default(),
+        pool_self_delegated_owners: Default::default(),
     });
 
     // eta = blocks / expected, expected = floor((1-d) * asc * epochLength) = 50.
@@ -20252,4 +20302,299 @@ fn test_advance_past_ebb_leaves_the_ebbs_own_block_no() {
         1,
         0,
     );
+}
+
+// ---------------------------------------------------------------------------
+// The mark snapshot: ActiveStake is NonZero, the per-pool delegator facts are not.
+//
+// cardano-ledger rev 95b369053fd3. SNAP (`Shelley/Rules/Snap.hs` L77-104)
+// builds `ssStakeMark` with `snapShotFromInstantStake`
+// (`cardano-ledger-core/.../State/SnapShots.hs` L619-631), which resolves the
+// instant stake into an `ActiveStake`: a `VMap` of `StakeWithDelegation`
+// whose `swdStake :: NonZero (CompactForm Coin)` (`State/Stake.hs` L105).
+// `resolveActiveInstantStakeCredentials` (L220-246) keeps an account-only
+// credential only if `nonZero $ balance` succeeds. Stake and delegation share
+// one record, so a delegated credential with zero stake appears in neither
+// the stake map nor the delegation map.
+//
+// `StakePoolSnapShot` is built from the pool's UNFILTERED `spsDelegators`
+// (`mkStakePoolSnapShot`, SnapShots.hs L217-258): `spssNumDelegators =
+// Set.size spsDelegators` (L241) and `selfDelegatedOwners = owners ∩
+// spsDelegators` (L256-257). `calculatePoolDistr'` (L650-660) keeps a pool when
+// `spssNumDelegators > 0`, so a pool whose delegators all hold zero stake is
+// in PoolDistr at stake 0.
+// ---------------------------------------------------------------------------
+
+struct ZeroStakeMark {
+    state: LedgerState,
+    pool_p: Hash28,
+    pool_q: Hash28,
+    funded: Hash32,
+    empty: Hash32,
+    /// Q's only delegator and one of Q's owners; holds nothing.
+    q_owner: Hash32,
+    q_owner28: Hash28,
+    /// Registered, delegated to P, no UTxO and no rewards: only a
+    /// pointer-addressed UTxO (pre-Conway) gives it stake.
+    ptr_cred: Hash32,
+}
+
+const ZERO_STAKE_PTR_COIN: u64 = 7_000_000;
+
+fn zero_stake_mark_state(pre_conway: bool) -> ZeroStakeMark {
+    let params = ProtocolParameters::mainnet_defaults();
+    let mut state = LedgerState::new(params);
+    state.epoch_length = 100;
+    state.shelley_transition_epoch = 0;
+    state.byron_epoch_length = 0;
+
+    let pool_p = Hash28::from_bytes([0x91; 28]);
+    let pool_q = Hash28::from_bytes([0x92; 28]);
+    let q_owner28 = Hash28::from_bytes([0xA3; 28]);
+    let funded = Credential::VerificationKey(Hash28::from_bytes([0xA1; 28]));
+    let empty = Credential::VerificationKey(Hash28::from_bytes([0xA2; 28]));
+    let q_owner = Credential::VerificationKey(q_owner28);
+    let ptr_cred = Credential::VerificationKey(Hash28::from_bytes([0xA4; 28]));
+    let funded_key = credential_to_hash(&funded);
+    let empty_key = credential_to_hash(&empty);
+    let q_owner_key = credential_to_hash(&q_owner);
+    let ptr_key = credential_to_hash(&ptr_cred);
+
+    for (pool_id, owner) in [(pool_p, pool_p), (pool_q, q_owner28)] {
+        let mut reward_addr = vec![0xe0u8];
+        reward_addr.extend_from_slice(&[0xBB; 28]);
+        Arc::make_mut(&mut state.certs.pool_params).insert(
+            pool_id,
+            PoolRegistration {
+                pool_id,
+                vrf_keyhash: Hash32::from_bytes([pool_id.as_ref()[0]; 32]),
+                pledge: Lovelace(0),
+                cost: Lovelace(340_000_000),
+                margin_numerator: 1,
+                margin_denominator: 100,
+                reward_account: reward_addr,
+                owners: vec![owner],
+                relays: vec![],
+                metadata_url: None,
+                metadata_hash: None,
+            },
+        );
+    }
+    // `funded` holds 5 ADA of UTxO stake (pool P). `empty` (P) and `q_owner`
+    // (Q) are registered and delegated and hold nothing at all.
+    add_stake_utxo(&mut state, &funded, 5_000_000);
+    let mut delegated = vec![
+        (funded_key, pool_p),
+        (empty_key, pool_p),
+        (q_owner_key, pool_q),
+    ];
+    if pre_conway {
+        delegated.push((ptr_key, pool_p));
+        let pointer = dugite_primitives::credentials::Pointer {
+            slot: 1,
+            tx_index: 0,
+            cert_index: 0,
+        };
+        state.certs.pointer_map.insert(pointer, ptr_key);
+        state.epochs.ptr_stake.insert(pointer, ZERO_STAKE_PTR_COIN);
+    }
+    for (key, pool) in delegated {
+        state.certs.reward_accounts.insert(key, Lovelace(0));
+        state.certs.delegations.insert(key, pool);
+    }
+    state.epochs.needs_stake_rebuild = false;
+    ZeroStakeMark {
+        state,
+        pool_p,
+        pool_q,
+        funded: funded_key,
+        empty: empty_key,
+        q_owner: q_owner_key,
+        q_owner28,
+        ptr_cred: ptr_key,
+    }
+}
+
+/// Run two blocks so the second crosses the epoch 0 -> 1 boundary, through
+/// `apply_block` (the production NEWEPOCH entry point).
+fn zero_stake_cross_boundary(f: &mut ZeroStakeMark, era: Era) {
+    let mut b1 = make_test_block(50, 1, Hash32::ZERO, vec![]);
+    b1.era = era;
+    f.state
+        .apply_block(&b1, BlockValidationMode::ApplyOnly)
+        .unwrap();
+    let mut b2 = make_test_block(150, 2, *b1.hash(), vec![]);
+    b2.era = era;
+    f.state
+        .apply_block(&b2, BlockValidationMode::ApplyOnly)
+        .unwrap();
+    assert_eq!(f.state.epoch, EpochNo(1), "control: crossed one boundary");
+}
+
+fn assert_zero_stake_mark(f: &ZeroStakeMark, mark: &StakeSnapshot, pre_conway: bool) {
+    // ActiveStake half: only credentials that carry stake.
+    assert_eq!(
+        mark.stake_distribution.get(&f.funded),
+        Some(&Lovelace(5_000_000)),
+        "control: the funded credential is in the snapshot"
+    );
+    assert_eq!(mark.delegations.get(&f.funded), Some(&f.pool_p));
+    for (name, key) in [("empty", f.empty), ("q_owner", f.q_owner)] {
+        assert_eq!(
+            mark.delegations.get(&key),
+            None,
+            "{name}: a zero-stake credential has no delegation in the mark snapshot"
+        );
+        assert_eq!(mark.stake_distribution.get(&key), None, "{name}");
+    }
+    assert_eq!(mark.delegations.len(), mark.stake_distribution.len());
+
+    // Pointer-only credential (pre-Conway): its pointer coins ARE stake, so it
+    // stays in the ActiveStake half.
+    let p_stake = if pre_conway {
+        assert_eq!(
+            mark.stake_distribution.get(&f.ptr_cred),
+            Some(&Lovelace(ZERO_STAKE_PTR_COIN)),
+            "a pointer-only credential keeps its pointer stake"
+        );
+        assert_eq!(mark.delegations.get(&f.ptr_cred), Some(&f.pool_p));
+        5_000_000 + ZERO_STAKE_PTR_COIN
+    } else {
+        assert_eq!(mark.delegations.get(&f.ptr_cred), None);
+        5_000_000
+    };
+    assert_eq!(mark.pool_stake.get(&f.pool_p), Some(&Lovelace(p_stake)));
+
+    // Delegator half (`StakePoolSnapShot`): from the unfiltered delegator set.
+    let p_delegators = if pre_conway { 3 } else { 2 };
+    assert_eq!(
+        mark.pool_num_delegators.get(&f.pool_p),
+        Some(&p_delegators),
+        "P: numDelegators counts the zero-stake delegator"
+    );
+    assert_eq!(
+        mark.pool_num_delegators.get(&f.pool_q),
+        Some(&1),
+        "Q: numDelegators is 1 although its only delegator holds nothing"
+    );
+    assert_eq!(
+        mark.pool_stake.get(&f.pool_q),
+        Some(&Lovelace(0)),
+        "Q stays in the per-pool stake map at stake 0 (it is in PoolDistr)"
+    );
+    assert_eq!(
+        mark.pool_self_delegated_owners.get(&f.pool_q),
+        Some(&vec![f.q_owner28]),
+        "Q: a zero-stake self-delegated owner is kept"
+    );
+    assert_eq!(
+        mark.pool_self_delegated_owners.get(&f.pool_p),
+        None,
+        "P: its owner does not delegate to it"
+    );
+}
+
+#[test]
+fn mark_snapshot_conway_apply_block_keeps_delegator_facts_but_not_zero_stake_activestake() {
+    let mut f = zero_stake_mark_state(false);
+    zero_stake_cross_boundary(&mut f, Era::Conway);
+    let mark = f.state.epochs.snapshots.mark.clone().expect("mark");
+    assert_zero_stake_mark(&f, &mark, false);
+}
+
+#[test]
+fn mark_snapshot_pre_conway_apply_block_keeps_pointer_only_credential() {
+    let mut f = zero_stake_mark_state(true);
+    zero_stake_cross_boundary(&mut f, Era::Alonzo);
+    let mark = f.state.epochs.snapshots.mark.clone().expect("mark");
+    assert_zero_stake_mark(&f, &mark, true);
+}
+
+#[test]
+fn mark_snapshot_legacy_epoch_transition_matches() {
+    let mut f = zero_stake_mark_state(true);
+    f.state.process_epoch_transition(EpochNo(1));
+    let mark = f.state.epochs.snapshots.mark.clone().expect("mark");
+    assert_zero_stake_mark(&f, &mark, true);
+}
+
+#[test]
+fn mark_snapshot_genesis_seed_matches() {
+    let mut f = zero_stake_mark_state(false);
+    f.state.finalize_genesis_state();
+    let mark = f.state.epochs.snapshots.mark.clone().expect("genesis mark");
+    assert_zero_stake_mark(&f, &mark, false);
+    assert!(f.state.epochs.snapshots.set.is_some());
+}
+
+/// `recompute_snapshot_pool_stakes` runs at every startup and rebuilds
+/// `pool_stake` from `delegations` (which holds only credentials with stake).
+/// A pool whose delegators all hold nothing must keep its `Some(0)` entry in
+/// mark, set and go, exactly as when the snapshot was first built.
+#[test]
+fn recompute_snapshot_pool_stakes_keeps_the_zero_stake_pool_entry() {
+    let mut f = zero_stake_mark_state(false);
+    zero_stake_cross_boundary(&mut f, Era::Conway);
+    // Fill set and go too, as a node that has run for two more epochs would.
+    let mark = f.state.epochs.snapshots.mark.clone().unwrap();
+    f.state.epochs.snapshots.set = Some(mark.clone());
+    f.state.epochs.snapshots.go = Some(mark);
+
+    f.state.recompute_snapshot_pool_stakes();
+
+    for (name, snap) in [
+        ("mark", &f.state.epochs.snapshots.mark),
+        ("set", &f.state.epochs.snapshots.set),
+        ("go", &f.state.epochs.snapshots.go),
+    ] {
+        let snap = snap.as_ref().unwrap();
+        assert_eq!(
+            snap.pool_stake.get(&f.pool_q),
+            Some(&Lovelace(0)),
+            "{name}: Q keeps its zero entry after the startup recompute"
+        );
+        assert_eq!(snap.pool_stake.get(&f.pool_p), Some(&Lovelace(5_000_000)));
+    }
+}
+
+/// A cardano-node >= 11.0.1 snapshot carries `spssNumDelegators` and
+/// `spssSelfDelegatedOwners`; a pool with delegators but no stake gets a zero
+/// `pool_stake` entry. A legacy-layout pool (`num_delegators: None`) is derived.
+#[test]
+fn haskell_snapshot_import_carries_delegator_facts() {
+    use dugite_serialization::haskell_snapshot::types::{HaskellSnapShot, HaskellSnapShotPool};
+    let pool_q = Hash28::from_bytes([0x92; 28]);
+    let pool_legacy = Hash28::from_bytes([0x93; 28]);
+    let owner = Hash28::from_bytes([0xA3; 28]);
+    let mk = |num: Option<u64>, owners: Vec<Hash28>| HaskellSnapShotPool {
+        vrf_hash: Hash32::from_bytes([0x83; 32]),
+        pledge: 0,
+        cost: 340_000_000,
+        margin_num: 1,
+        margin_den: 100,
+        reward_account: vec![0xe0; 29],
+        owners: vec![],
+        relays: vec![],
+        metadata: None,
+        self_delegated_owners: owners,
+        num_delegators: num,
+    };
+    let mut pool_params = std::collections::HashMap::new();
+    pool_params.insert(pool_q, mk(Some(1), vec![owner]));
+    pool_params.insert(pool_legacy, mk(None, vec![]));
+    let hs = HaskellSnapShot {
+        stake: Default::default(),
+        delegations: Default::default(),
+        pool_params,
+    };
+    let snap = convert_stake_snapshot(&hs, EpochNo(5), &HashMap::new());
+    assert_eq!(snap.pool_num_delegators.get(&pool_q), Some(&1));
+    assert_eq!(
+        snap.pool_self_delegated_owners.get(&pool_q),
+        Some(&vec![owner])
+    );
+    assert_eq!(snap.pool_stake.get(&pool_q), Some(&Lovelace(0)));
+    // Legacy pool: no wire facts and no active delegator, so nothing derived.
+    assert_eq!(snap.pool_num_delegators.get(&pool_legacy), None);
+    assert_eq!(snap.pool_stake.get(&pool_legacy), None);
 }

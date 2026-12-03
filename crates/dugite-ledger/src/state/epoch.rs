@@ -337,14 +337,18 @@ impl LedgerState {
         );
 
         // Convert imbl::HashMap delegations → Arc<std::HashMap> for StakeSnapshot.
-        let mark_delegations_epoch = std::sync::Arc::new(
-            self.certs
-                .delegations
-                .iter()
-                .map(|(k, v)| (*k, *v))
-                .collect::<std::collections::HashMap<_, _>>(),
+        // Only credentials that carry stake belong in the mark snapshot (see
+        // `delegations_with_stake`).
+        let mark_delegations_epoch =
+            crate::state::delegations_with_stake(&self.certs.delegations, &snapshot_stake);
+        let (pool_num_delegators, pool_self_delegated_owners) = crate::state::pool_delegator_data(
+            self.certs.delegations.values(),
+            |k| self.certs.delegations.get(k),
+            &self.certs.pool_params,
         );
         self.epochs.snapshots.mark = Some(StakeSnapshot {
+            pool_num_delegators,
+            pool_self_delegated_owners,
             epoch: new_epoch,
             delegations: mark_delegations_epoch,
             pool_stake,
@@ -946,6 +950,12 @@ impl LedgerState {
                 entry.0 = entry.0.saturating_add(stake.0);
             }
 
+            // A pool with delegators keeps its entry at stake 0 (it is in
+            // PoolDistr), whichever path built `pool_stake`.
+            for pool_id in snap.pool_num_delegators.keys() {
+                new_pool_stake.entry(*pool_id).or_insert(Lovelace(0));
+            }
+
             let new_total: u64 = new_pool_stake
                 .values()
                 .fold(0u64, |acc, s| acc.saturating_add(s.0));
@@ -1247,6 +1257,8 @@ mod tests {
                 m.insert(pool_id, 1u64);
                 m
             }),
+            pool_num_delegators: Default::default(),
+            pool_self_delegated_owners: Default::default(),
         };
 
         // Wire up GO snapshot and bprev block data so the RUPD fires.
@@ -1469,6 +1481,8 @@ mod tests {
                 m.insert(pool_id, 1u64);
                 m
             }),
+            pool_num_delegators: Default::default(),
+            pool_self_delegated_owners: Default::default(),
         };
 
         state.epochs.snapshots.go = Some(go_snap);
