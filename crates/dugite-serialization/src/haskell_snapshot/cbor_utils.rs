@@ -575,6 +575,65 @@ pub fn decode_array_len_or_indef(
     Ok((Some(len as usize), consumed))
 }
 
+/// Decode a `Set (KeyHash r)` of 28-byte hashes (pool owners) as Haskell's
+/// `encodeSet` writes it, returning the hashes in wire order and the bytes
+/// consumed.
+///
+/// cardano-ledger-binary rev 95b369053fd3, `Encoding/Encoder.hs` L479-490:
+/// `encodeSet` writes `tag(258)` (PV >= 9; absent at 2 <= PV < 9) then
+/// `variableListLenEncoding` (L464-467), which is a definite array up to
+/// `lengthThreshold = 23` elements (L442-443) and an indefinite `9f .. ff`
+/// array above it. A real ledger state with a pool of 24 or more owners
+/// therefore carries the indefinite form, which a definite-only reader refuses.
+///
+/// `max_len` bounds the element count in both forms: the definite form is
+/// checked up front by [`bounded_alloc_capacity`], the indefinite form as
+/// elements arrive.
+pub fn decode_hash28_set(
+    data: &[u8],
+    max_len: usize,
+) -> Result<(Vec<Hash28>, usize), SerializationError> {
+    let mut off = if data.starts_with(&[0xd9, 0x01, 0x02]) {
+        3
+    } else {
+        0
+    };
+    let (len, n) = decode_array_len_or_indef(&data[off..])?;
+    off += n;
+    let mut out = Vec::new();
+    match len {
+        Some(len) => {
+            let cap = bounded_alloc_capacity(len, max_len, data.len().saturating_sub(off))?;
+            out.reserve_exact(cap);
+            for _ in 0..len {
+                let (hash, n) = decode_hash28(&data[off..])?;
+                off += n;
+                out.push(hash);
+            }
+        }
+        None => loop {
+            match data.get(off) {
+                None => return Err(eof()),
+                Some(0xff) => {
+                    off += 1;
+                    break;
+                }
+                Some(_) => {
+                    if out.len() >= max_len {
+                        return Err(SerializationError::CborDecode(format!(
+                            "indefinite set exceeds protocol-spec max {max_len}"
+                        )));
+                    }
+                    let (hash, n) = decode_hash28(&data[off..])?;
+                    off += n;
+                    out.push(hash);
+                }
+            }
+        },
+    }
+    Ok((out, off))
+}
+
 /// State for iterating over a CBOR map, supporting both definite-length and
 /// indefinite-length encodings.
 ///

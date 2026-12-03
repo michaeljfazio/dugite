@@ -16,8 +16,9 @@
 use crate::error::SerializationError;
 use crate::haskell_snapshot::cbor_utils::bounded_alloc_capacity;
 use crate::haskell_snapshot::cbor_utils::{
-    decode_array_len, decode_bytes, decode_credential, decode_hash28, decode_hash32, decode_int,
-    decode_null, decode_rational, decode_text, decode_uint, skip_cbor_value, MapReader,
+    decode_array_len, decode_bytes, decode_credential, decode_hash28, decode_hash28_set,
+    decode_hash32, decode_int, decode_null, decode_rational, decode_text, decode_uint,
+    skip_cbor_value, MapReader,
 };
 use crate::haskell_snapshot::types::{
     HaskellAccountState, HaskellCertState, HaskellCommitteeAuth, HaskellDRep, HaskellDRepState,
@@ -365,19 +366,10 @@ fn decode_stake_pool_state(
     };
 
     // [5] owners: set (tag 258) or plain array of bytes(28)
-    let n_owners = skip_set_tag(&data[off..])?;
-    off += n_owners;
-    let (owners_len, n) = decode_array_len(&data[off..])?;
+    // Definite up to 23 owners, indefinite above (Haskell `encodeSet`).
+    // #554: the count is capped to prevent an allocation bomb via a tampered snapshot.
+    let (owners, n) = decode_hash28_set(&data[off..], MAX_POOL_OWNERS)?;
     off += n;
-    // #554: cap declared length to prevent allocation bomb via tampered snapshot.
-    let owners_cap =
-        bounded_alloc_capacity(owners_len, MAX_POOL_OWNERS, data.len().saturating_sub(off))?;
-    let mut owners = Vec::with_capacity(owners_cap);
-    for _ in 0..owners_len {
-        let (hash, n) = decode_hash28(&data[off..])?;
-        off += n;
-        owners.push(hash);
-    }
 
     // [6] relays: array of relay encodings
     let (relays_len, n) = decode_array_len(&data[off..])?;
@@ -541,19 +533,10 @@ fn decode_legacy_pool_state_array9(
         }
     };
 
-    let n_owners = skip_set_tag(&data[off..])?;
-    off += n_owners;
-    let (owners_len, n) = decode_array_len(&data[off..])?;
+    // Definite up to 23 owners, indefinite above (Haskell `encodeSet`).
+    // #554: the count is capped to prevent an allocation bomb via a tampered snapshot.
+    let (owners, n) = decode_hash28_set(&data[off..], MAX_POOL_OWNERS)?;
     off += n;
-    // #554: cap declared length to prevent allocation bomb via tampered snapshot.
-    let owners_cap =
-        bounded_alloc_capacity(owners_len, MAX_POOL_OWNERS, data.len().saturating_sub(off))?;
-    let mut owners = Vec::with_capacity(owners_cap);
-    for _ in 0..owners_len {
-        let (hash, n) = decode_hash28(&data[off..])?;
-        off += n;
-        owners.push(hash);
-    }
 
     let (relays_len, n) = decode_array_len(&data[off..])?;
     off += n;
@@ -650,19 +633,10 @@ fn decode_pool_params_array9(
     };
 
     // [6] owners: set (tag 258) or plain array of bytes(28)
-    let n_owners = skip_set_tag(&data[off..])?;
-    off += n_owners;
-    let (owners_len, n) = decode_array_len(&data[off..])?;
+    // Definite up to 23 owners, indefinite above (Haskell `encodeSet`).
+    // #554: the count is capped to prevent an allocation bomb via a tampered snapshot.
+    let (owners, n) = decode_hash28_set(&data[off..], MAX_POOL_OWNERS)?;
     off += n;
-    // #554: cap declared length to prevent allocation bomb via tampered snapshot.
-    let owners_cap =
-        bounded_alloc_capacity(owners_len, MAX_POOL_OWNERS, data.len().saturating_sub(off))?;
-    let mut owners = Vec::with_capacity(owners_cap);
-    for _ in 0..owners_len {
-        let (hash, n) = decode_hash28(&data[off..])?;
-        off += n;
-        owners.push(hash);
-    }
 
     // [7] relays: array of relay encodings
     let (relays_len, n) = decode_array_len(&data[off..])?;
@@ -1076,17 +1050,6 @@ fn decode_optional_anchor(
         _ => Err(SerializationError::CborDecode(format!(
             "Anchor: unexpected array({arr_len})"
         ))),
-    }
-}
-
-/// Skip CBOR set tag 258 (`0xd9 0x01 0x02`) if present.
-///
-/// Returns the number of bytes consumed (3 if the tag is present, 0 if not).
-fn skip_set_tag(data: &[u8]) -> Result<usize, SerializationError> {
-    if data.len() >= 3 && data[0] == 0xd9 && data[1] == 0x01 && data[2] == 0x02 {
-        Ok(3)
-    } else {
-        Ok(0)
     }
 }
 
