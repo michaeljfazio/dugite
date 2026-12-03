@@ -356,10 +356,18 @@ pub struct ValidationContext {
     /// [`Self::registered_dreps`]. Required by the
     /// `ConwayDRepIncorrectRefund` predicate (Conway GOVCERT rule): an
     /// `UnregDRep` certificate carries an inline refund amount which must
-    /// equal the deposit paid at registration time. When `None`, the
-    /// refund-mismatch predicate is silently skipped (lenient default —
-    /// matches the convention used by `stake_key_deposits`).
+    /// equal the deposit paid at registration time. An explicit per-credential
+    /// override of [`Self::drep_registry`] (tests); the production contexts
+    /// leave it `None` and supply `drep_registry`. The comparison is skipped
+    /// only when NEITHER is supplied and the DRep was not registered earlier in
+    /// the same transaction.
     pub drep_deposits: Option<Arc<HashMap<Hash32, u64>>>,
+    /// The live DRep registry (`vsDRepsL`), an O(1) structural clone of the
+    /// ledger's map. The production contexts supply THIS (not
+    /// [`Self::drep_deposits`]) so the `ConwayDRepIncorrectRefund` predicate
+    /// reads the deposit each DRep paid without an O(N) copy per transaction.
+    /// `None` skips the stored-deposit comparison.
+    pub drep_registry: Option<ImblMap<Hash32, crate::state::DRepRegistration>>,
     /// `psVRFKeyHashes` plus the pool→current-key map the re-registration
     /// exemption needs (#1085). See [`VrfKeyRegistry`].
     pub registered_vrf_keys: Option<Arc<VrfKeyRegistry>>,
@@ -675,6 +683,16 @@ impl ValidationContext {
 
     pub fn with_drep_deposits(mut self, deposits: HashMap<Hash32, u64>) -> Self {
         self.drep_deposits = Some(Arc::new(deposits));
+        self
+    }
+
+    /// Supply the live DRep registry (O(1) imbl clone) for the stored-deposit
+    /// refund check.
+    pub fn with_drep_registry(
+        mut self,
+        registry: ImblMap<Hash32, crate::state::DRepRegistration>,
+    ) -> Self {
+        self.drep_registry = Some(registry);
         self
     }
 
@@ -3137,9 +3155,12 @@ pub fn validate_transaction_with_context(
     //
     // We skip the refund check when the DRep is unknown (the
     // `ConwayDRepNotRegistered` predicate has already fired in the inner
-    // `validate_transaction_with_pools` for that case). Silently skipped
-    // when `drep_deposits` is `None` (lenient default — mirrors the
-    // `stake_key_deposits` convention).
+    // `validate_transaction_with_pools` for that case). The deposit compared
+    // is, in order: the one an earlier `RegDRep` of this tx declared, the
+    // `drep_deposits` override, then the stored deposit in `drep_registry`
+    // (what both production contexts supply). The comparison is skipped only
+    // when none of the three has the credential (a caller without ledger
+    // plumbing).
     //
     // Reference: Haskell `ConwayDRepIncorrectRefund` in
     // `cardano-ledger-conway:Cardano.Ledger.Conway.Rules.GovCert`.
@@ -3153,6 +3174,7 @@ pub fn validate_transaction_with_context(
         // compared whether or not `drep_deposits` (the stored deposits of
         // DReps registered BEFORE this tx) was supplied.
         let deposits = context.drep_deposits.as_deref();
+        let registry = context.drep_registry.as_ref();
         let mut overlay = conway::DRepRegistryOverlay::new(dreps);
         for cert in &tx.body.certificates {
             match cert {
@@ -3170,7 +3192,8 @@ pub fn validate_transaction_with_context(
                     }
                     let expected = overlay
                         .in_tx_deposit(&key)
-                        .or_else(|| deposits.and_then(|d| d.get(&key).copied()));
+                        .or_else(|| deposits.and_then(|d| d.get(&key).copied()))
+                        .or_else(|| registry.and_then(|r| r.get(&key).map(|d| d.deposit.0)));
                     if let Some(stored_deposit) = expected {
                         if refund.0 != stored_deposit {
                             extra_errors_pre.push(ValidationError::DRepIncorrectRefund {

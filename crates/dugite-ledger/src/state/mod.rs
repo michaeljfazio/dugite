@@ -1488,6 +1488,7 @@ impl LedgerState {
         let mut ctx = crate::validation::ValidationContext::new()
             .with_pools(self.certs.pool_params.keys().copied().collect())
             .with_dreps(gov.dreps.keys().copied().collect())
+            .with_drep_registry(gov.dreps.clone())
             // `psVRFKeyHashes` — the MAINTAINED registry, not a fold over the
             // live pool set (#1085). The derived version omitted pending
             // re-registrations, released a retiring pool's key early, and
