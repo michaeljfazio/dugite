@@ -84,6 +84,102 @@ impl<'a> DRepRegistryOverlay<'a> {
     }
 }
 
+/// The GOVCERT committee-certificate predicates for one transaction.
+///
+/// `ConwayAuthCommitteeHotKey` and `ConwayResignCommitteeColdKey` run the SAME
+/// check, `checkAndOverwriteCommitteeMemberState`, and differ only in the
+/// state they write afterwards:
+///
+/// ```haskell
+/// -- cardano-ledger 95b369053fd32422695a81fb7d5289d6dd35eee2 (the revision
+/// -- cardano-node 11.2.1-11.2.3 pin through cardano-ledger-conway 1.24.0.1)
+/// -- eras/conway/impl/src/Cardano/Ledger/Conway/Rules/GovCert.hs L190-208
+///       checkAndOverwriteCommitteeMemberState coldCred newMemberState = do
+///         let VState {vsCommitteeState = CommitteeState csCommitteeCreds} = certState ^. certVStateL
+///             coldCredResigned =
+///               Map.lookup coldCred csCommitteeCreds >>= \case
+///                 CommitteeMemberResigned {} -> Just coldCred
+///                 CommitteeHotCredential {} -> Nothing
+///         failOnJust coldCredResigned $ injectFailure . ConwayCommitteeHasPreviouslyResigned
+///         let isCurrentMember =
+///               strictMaybe False (Map.member coldCred . committeeMembers) cgceCurrentCommittee
+///             committeeUpdateContainsColdCred GovActionState {gasProposalProcedure} =
+///               case pProcGovAction gasProposalProcedure of
+///                 UpdateCommittee _ _ newMembers _ -> Map.member coldCred newMembers
+///                 _ -> False
+///             isPotentialFutureMember =
+///               any committeeUpdateContainsColdCred cgceCommitteeProposals
+///         isCurrentMember || isPotentialFutureMember ?! (injectFailure . ConwayCommitteeIsUnknown) coldCred
+///         pure $
+///           certState
+///             & certVStateL . vsCommitteeStateL . csCommitteeCredsL %~ Map.insert coldCred newMemberState
+/// -- L273-276
+///     ConwayAuthCommitteeHotKey coldCred hotCred ->
+///       checkAndOverwriteCommitteeMemberState coldCred $ CommitteeHotCredential hotCred
+///     ConwayResignCommitteeColdKey coldCred anchor ->
+///       checkAndOverwriteCommitteeMemberState coldCred $ CommitteeMemberResigned anchor
+/// ```
+///
+/// The certificates of one transaction are folded left to right
+/// (Conway/Rules/Certs.hs L221-225 at 95b369053f), each against the state the previous one
+/// produced, and `failOnJust` / `?!` ACCUMULATE: a failing certificate still
+/// writes its `newMemberState`. So a cold credential's status is tracked
+/// through the transaction in `status` (`true` = resigned): an `Auth` writes
+/// `false` over a resigned entry (after having reported it), a `Resign` writes
+/// `true`. The membership set is NOT evolved: `cgceCurrentCommittee` and
+/// `cgceCommitteeProposals` come from the ledger state before the
+/// transaction's own proposals (a certificate cannot change them).
+///
+/// `members` is `committee_members` (current members plus the members named by
+/// a pending `UpdateCommittee`), `resigned` is the set of cold credentials
+/// holding `CommitteeMemberResigned` before the transaction. A `None` registry
+/// skips its predicate (the lenient default of every registry-backed
+/// predicate), except that a resignation made by an earlier certificate of the
+/// SAME transaction is known from the transaction itself and is always seen.
+///
+/// Failures are returned in Haskell's order for each certificate: resigned
+/// first, then unknown.
+pub(super) fn committee_cert_failures(
+    certs: &[Certificate],
+    members: Option<&HashSet<Hash32>>,
+    resigned: Option<&HashSet<Hash32>>,
+) -> Vec<ValidationError> {
+    let mut failures = Vec::new();
+    let mut status: std::collections::HashMap<Hash32, bool> = std::collections::HashMap::new();
+    for cert in certs {
+        let (cold, writes_resigned) = match cert {
+            Certificate::CommitteeHotAuth {
+                cold_credential, ..
+            } => (cold_credential, false),
+            Certificate::CommitteeColdResign {
+                cold_credential, ..
+            } => (cold_credential, true),
+            _ => continue,
+        };
+        // Match the producer-side keying for `committee_expiration` /
+        // `committee_resigned`, which use `Credential::to_typed_hash32`.
+        let key = cold.to_typed_hash32();
+        let is_resigned = status
+            .get(&key)
+            .copied()
+            .unwrap_or_else(|| resigned.is_some_and(|r| r.contains(&key)));
+        if is_resigned {
+            failures.push(ValidationError::CommitteeHasPreviouslyResigned {
+                cold_credential_hash: key.to_hex(),
+            });
+        }
+        if let Some(members) = members {
+            if !members.contains(&key) {
+                failures.push(ValidationError::UnelectedCommitteeMember {
+                    cold_credential_hash: key.to_hex(),
+                });
+            }
+        }
+        status.insert(key, writes_resigned);
+    }
+    failures
+}
+
 /// The ledger registries as they are AFTER the transaction's certificates, for
 /// the GOV predicates.
 ///

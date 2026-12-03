@@ -645,19 +645,19 @@
     "ConwayCertsFailure/CertFailure/GovCertFailure/ConwayCommitteeIsUnknown [2, 1, 3, 5] -> CommitteeIsUnknown"
   ],
   "00205": [
-    "pass"
+    "ConwayCertsFailure/CertFailure/GovCertFailure/ConwayCommitteeIsUnknown [2, 1, 3, 5] -> CommitteeIsUnknown"
   ],
   "00206": [
     "ConwayCertsFailure/CertFailure/GovCertFailure/ConwayCommitteeHasPreviouslyResigned [2, 1, 3, 3] -> CommitteeHasPreviouslyResigned"
   ],
   "00207": [
-    "pass"
+    "ConwayCertsFailure/CertFailure/GovCertFailure/ConwayCommitteeHasPreviouslyResigned [2, 1, 3, 3] -> CommitteeHasPreviouslyResigned"
   ],
   "00208": [
-    "pass"
+    "ConwayCertsFailure/CertFailure/GovCertFailure/ConwayCommitteeHasPreviouslyResigned [2, 1, 3, 3] -> CommitteeHasPreviouslyResigned"
   ],
   "00209": [
-    "pass"
+    "ConwayCertsFailure/CertFailure/GovCertFailure/ConwayCommitteeHasPreviouslyResigned [2, 1, 3, 3] -> CommitteeHasPreviouslyResigned"
   ],
   "00210": [
     "ConwayCertsFailure/CertFailure/GovCertFailure/ConwayCommitteeHasPreviouslyResigned [2, 1, 3, 3] -> CommitteeHasPreviouslyResigned"
@@ -681,7 +681,7 @@
     "pass"
   ],
   "00217": [
-    "pass"
+    "ConwayCertsFailure/CertFailure/GovCertFailure/ConwayCommitteeHasPreviouslyResigned [2, 1, 3, 3] -> CommitteeHasPreviouslyResigned"
   ],
   "00218": [
     "pass"
@@ -690,7 +690,7 @@
     "pass"
   ],
   "00220": [
-    "pass"
+    "ConwayCertsFailure/CertFailure/GovCertFailure/ConwayCommitteeIsUnknown [2, 1, 3, 5] -> CommitteeIsUnknown"
   ],
   "00221": [
     "ConwayGovFailure/GovActionsDoNotExist [3, 0] -> GovActionsDoNotExist"
@@ -1041,7 +1041,7 @@
     "ConwayCertsFailure/CertFailure/DelegFailure/IncorrectDepositDELEG [2, 1, 1, 1] -> IncorrectDepositDELEG"
   ],
   "00343": [
-    "pass"
+    "ConwayCertsFailure/CertFailure/GovCertFailure/ConwayCommitteeIsUnknown [2, 1, 3, 5] -> CommitteeIsUnknown"
   ],
   "00344": [
     "pass"

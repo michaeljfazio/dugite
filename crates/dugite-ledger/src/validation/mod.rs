@@ -1209,23 +1209,24 @@ pub enum ValidationError {
     /// == currentTreasuryValue" predicate.
     #[error("Treasury value mismatch: tx declared {declared}, ledger has {actual}")]
     TreasuryValueMismatch { declared: u64, actual: u64 },
-    /// Conway LEDGERS rule: the `CommitteeHotAuth` certificate's cold credential
-    /// must correspond to a member currently elected to the constitutional
-    /// committee (`committee_expiration` map).  Authorising a hot key for an
-    /// unrecognised cold credential is rejected ("failOnNonEmpty unelected").
+    /// Haskell `ConwayCommitteeIsUnknown` (GOVCERT tag 5): the cold credential of
+    /// a `CommitteeHotAuth` or a `CommitteeColdResign` certificate is neither a
+    /// current committee member nor named by a pending `UpdateCommittee`
+    /// proposal.
     ///
-    /// Reference: Cardano ledger `conwayWitsVKeyNeeded` / `CERT` rule,
-    /// "ccHotKeyOK" predicate from the Haskell implementation.
+    /// Reference: `checkAndOverwriteCommitteeMemberState` in cardano-ledger
+    /// 95b369053f, `eras/conway/impl/src/Cardano/Ledger/Conway/Rules/GovCert.hs`
+    /// L197-205.
     #[error("CommitteeHotAuth cold credential is not a current CC member: {cold_credential_hash}")]
     UnelectedCommitteeMember { cold_credential_hash: String },
-    /// Conway LEDGERS rule: the `CommitteeHotAuth` certificate's cold credential
-    /// belongs to a committee member that has previously resigned via
-    /// `CommitteeColdResign`.  Resigned members may not re-authorise hot keys
-    /// until they are re-elected (the Haskell `CERT` rule predicate
-    /// "membersResigned ∩ {coldKey} = ∅").
+    /// Haskell `ConwayCommitteeHasPreviouslyResigned` (GOVCERT tag 3): the cold
+    /// credential of a `CommitteeHotAuth` or a `CommitteeColdResign` certificate
+    /// holds a `CommitteeMemberResigned` entry. A resigned member can neither
+    /// authorise a hot key nor resign again.
     ///
-    /// Reference: Haskell `ConwayCommitteeHasPreviouslyResigned` in
-    /// `cardano-ledger-conway:Cardano.Ledger.Conway.Rules.Cert`.
+    /// Reference: `checkAndOverwriteCommitteeMemberState` in cardano-ledger
+    /// 95b369053f, `eras/conway/impl/src/Cardano/Ledger/Conway/Rules/GovCert.hs`
+    /// L190-196.
     #[error(
         "CommitteeHotAuth rejected: cold credential {cold_credential_hash} has previously \
          resigned (ConwayCommitteeHasPreviouslyResigned)"
@@ -3937,13 +3938,14 @@ pub fn validate_transaction_with_context(
 /// [`ValidationError::VrfKeyHashAlreadyRegistered`] (Conway+ only).
 /// When `None`, the VRF key deduplication check is skipped.
 ///
-/// When `committee_members` is `Some`, `CommitteeHotAuth` certificates for cold
-/// credentials NOT present in the committee are rejected with
-/// [`ValidationError::UnelectedCommitteeMember`] (Conway+ only).
-/// When `None`, the committee membership check is skipped.
+/// When `committee_members` is `Some`, `CommitteeHotAuth` and
+/// `CommitteeColdResign` certificates for cold credentials NOT present in the
+/// committee are rejected with [`ValidationError::UnelectedCommitteeMember`]
+/// (Conway+ only). When `None`, the committee membership check is skipped.
 ///
-/// When `committee_resigned` is `Some`, `CommitteeHotAuth` certificates for cold
-/// credentials that have previously resigned are rejected with
+/// When `committee_resigned` is `Some`, `CommitteeHotAuth` and
+/// `CommitteeColdResign` certificates for cold credentials that have
+/// previously resigned are rejected with
 /// [`ValidationError::CommitteeHasPreviouslyResigned`] (Conway+ only).
 /// When `None`, the resigned-member check is skipped.
 ///
@@ -4749,54 +4751,26 @@ pub fn validate_transaction_with_pools(
     }
 
     // ------------------------------------------------------------------
-    // CommitteeHotAuth: elected-member and non-resigned checks (Conway+)
+    // Committee certificates: non-resigned and known-member checks (Conway+)
     //
-    // Haskell `CERT` rule predicates in
-    // `Cardano.Ledger.Conway.Rules.Cert`:
+    // `CommitteeHotAuth` (cert 14) and `CommitteeColdResign` (cert 15) share
+    // ONE check in the GOVCERT rule, `checkAndOverwriteCommitteeMemberState`
+    // (cardano-ledger 95b369053f, Conway/Rules/GovCert.hs L190-208, L273-276):
+    // the cold credential must not hold a `CommitteeMemberResigned` entry
+    // (`ConwayCommitteeHasPreviouslyResigned`) and must be a current member or
+    // a member named by a pending `UpdateCommittee` proposal
+    // (`ConwayCommitteeIsUnknown`). The two certificates differ only in the
+    // state written afterwards. See [`conway::committee_cert_failures`].
     //
-    //   1. "failOnNonEmpty unelected": every cold credential in a
-    //      CommitteeHotAuth certificate must appear in the current
-    //      committee (committee_expiration / committee_members map).
-    //      → `ValidationError::UnelectedCommitteeMember`
-    //
-    //   2. "membersResigned ∩ {coldKey} = ∅": a cold credential that has
-    //      previously resigned via CommitteeColdResign may not re-authorize
-    //      a hot key without being re-elected.
-    //      → `ValidationError::CommitteeHasPreviouslyResigned`
-    //
-    // Both checks are only enforced in Conway (protocol >= 9) and only
-    // when the relevant state is provided (block application mode).
+    // Only enforced in Conway (protocol >= 9) and only when the relevant state
+    // is provided (block application and mempool contexts).
     // ------------------------------------------------------------------
     if params.protocol_version_major >= 9 {
-        for cert in &tx.body.certificates {
-            if let dugite_primitives::transaction::Certificate::CommitteeHotAuth {
-                cold_credential,
-                ..
-            } = cert
-            {
-                // Match the producer-side keying for `committee_expiration` /
-                // `committee_resigned`, which use `Credential::to_typed_hash32`.
-                let cold_key = cold_credential.to_typed_hash32();
-
-                // Check 1: cold credential must be a current CC member.
-                if let Some(members) = committee_members {
-                    if !members.contains(&cold_key) {
-                        errors.push(ValidationError::UnelectedCommitteeMember {
-                            cold_credential_hash: cold_key.to_hex(),
-                        });
-                    }
-                }
-
-                // Check 2: cold credential must not have previously resigned.
-                if let Some(resigned) = committee_resigned {
-                    if resigned.contains(&cold_key) {
-                        errors.push(ValidationError::CommitteeHasPreviouslyResigned {
-                            cold_credential_hash: cold_key.to_hex(),
-                        });
-                    }
-                }
-            }
-        }
+        errors.extend(conway::committee_cert_failures(
+            &tx.body.certificates,
+            committee_members,
+            committee_resigned,
+        ));
     }
 
     // ------------------------------------------------------------------
