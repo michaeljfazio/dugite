@@ -1785,11 +1785,12 @@ impl LedgerState {
             // Reward balance (include zero-balance accounts — they are registered)
             reward_accounts.insert(cred_hash, Lovelace(account.balance));
 
-            // Per-credential deposit tracking
-            if account.deposit > 0 {
-                total_stake_key_deposits += account.deposit;
-                stake_key_deposits.insert(cred_hash, account.deposit);
-            }
+            // Per-credential deposit tracking. Every registered account gets an
+            // entry, a zero deposit included: the account's deposit lives in
+            // the account in Haskell, so "registered, no deposit" is not a
+            // state, and the refund checks treat a missing entry as corrupt.
+            total_stake_key_deposits += account.deposit;
+            stake_key_deposits.insert(cred_hash, account.deposit);
 
             // DRep vote delegation
             if let Some(drep) = &account.drep_delegation {

@@ -16454,6 +16454,64 @@ fn test_snapshot_roundtrip_preserves_deposit_maps() {
     assert_eq!(loaded.certs.pool_deposits.get(&pool_id), Some(&500_000_000));
 }
 
+/// #1514. A legacy snapshot (Mithril import that skipped zero deposits) holds a
+/// registered credential with no deposit entry. Its Haskell deposit is 0, so
+/// load repairs the entry to 0 instead of refusing the snapshot.
+#[test]
+fn test_snapshot_load_repairs_a_missing_deposit_entry_to_zero() {
+    let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
+    let held = Credential::VerificationKey(Hash28::from_bytes([0xA1; 28])).to_typed_hash32();
+    let bare = Credential::VerificationKey(Hash28::from_bytes([0xA2; 28])).to_typed_hash32();
+    state.certs.reward_accounts.insert(held, Lovelace(0));
+    state.certs.stake_key_deposits.insert(held, 2_000_000);
+    state.certs.reward_accounts.insert(bare, Lovelace(0));
+    assert_eq!(state.certs.accounts_without_deposit(), vec![bare]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.snap");
+    state.save_snapshot(&path).unwrap();
+    let loaded = LedgerState::load_snapshot(&path).expect("a legacy snapshot loads");
+    assert!(loaded.certs.accounts_without_deposit().is_empty());
+    assert_eq!(loaded.certs.stake_key_deposits.get(&bare), Some(&0));
+    assert_eq!(loaded.certs.stake_key_deposits.get(&held), Some(&2_000_000));
+}
+
+/// #1514. A Mithril-imported account with a ZERO deposit (registered while
+/// `keyDeposit` was 0) must still get a `stake_key_deposits` entry: the import
+/// used to skip zero deposits, leaving a registered credential the refund
+/// checks treat as corrupt.
+#[test]
+fn test_haskell_import_records_a_zero_deposit_for_a_registered_account() {
+    use dugite_serialization::haskell_snapshot::types::HaskellAccountState;
+    let params = ProtocolParameters::mainnet_defaults();
+    let mut hs = dugite_serialization::haskell_snapshot::minimal_haskell_state_for_test(
+        params.clone(),
+        params,
+    );
+    let account = |deposit| HaskellAccountState {
+        balance: 0,
+        deposit,
+        pool_delegation: None,
+        drep_delegation: None,
+    };
+    hs.new_epoch_state
+        .cert_state
+        .dstate
+        .accounts
+        .insert((0, Hash28::from_bytes([0xB1; 28])), account(2_000_000));
+    hs.new_epoch_state
+        .cert_state
+        .dstate
+        .accounts
+        .insert((0, Hash28::from_bytes([0xB2; 28])), account(0));
+    let state = LedgerState::from_haskell_snapshot(&hs);
+    assert_eq!(state.certs.reward_accounts.len(), 2);
+    assert!(
+        state.certs.accounts_without_deposit().is_empty(),
+        "every imported account holds a deposit entry"
+    );
+    assert_eq!(state.certs.total_stake_key_deposits, 2_000_000);
+}
+
 // Removed: `test_snapshot_migration_populates_deposit_maps` exercised the
 // pre-v12 deposit-map migration shim in `load_snapshot`. That back-compat
 // path was removed along with the rest of the snapshot back-compat

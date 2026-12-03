@@ -1866,6 +1866,103 @@ fn a_second_dereg_of_a_stored_credential_raises_no_refund_mismatch() {
     );
 }
 
+/// #1514. Haskell keeps a registered account's deposit INSIDE the account
+/// (`ConwayAccountState`, `Conway/State/Account.hs`), so `ConwayUnRegCert`
+/// (`Conway/Rules/Deleg.hs` L243-268, cardano-ledger 95b369053fd3) always has
+/// a deposit to compare the declared refund with. dugite keeps it in a second
+/// map; a registered credential with no entry there used to skip the comparison,
+/// so any declared refund was accepted. It is refused now, whatever the
+/// declaration, both at block apply and by the mempool path.
+#[test]
+fn conway_dereg_of_a_registered_credential_with_no_deposit_entry_is_refused() {
+    let row = CONWAY10_V3;
+    let kd = params(row).key_deposit.0;
+    let registered_without_deposit = |l: &mut LedgerState| {
+        l.certs
+            .reward_accounts
+            .insert(witnessed_cred().to_typed_hash32(), Lovelace(0));
+    };
+    for declared in [0, kd, kd + 998_000_000] {
+        // Balanced the way Phase 1 balances it: nothing is held, so nothing is refunded.
+        let b = valid_key_tx(
+            row,
+            vec![Certificate::ConwayStakeDeregistration {
+                credential: witnessed_cred(),
+                refund: Lovelace(declared),
+            }],
+            0,
+        );
+        let (ledger, r) = apply_prepared(&b, row, registered_without_deposit);
+        let e = r.expect_err(&format!("declared {declared}: refused"));
+        assert!(
+            e.contains("deregistration refund mismatch"),
+            "declared {declared}: refused for the refund, got: {e}"
+        );
+        assert!(
+            ledger.utxo.utxo_set.contains(&txin(0x11)),
+            "declared {declared}: nothing consumed"
+        );
+
+        let mut ledger = ledger_for(&b, row);
+        registered_without_deposit(&mut ledger);
+        let errors = validate_transaction_with_context(
+            &b.tx,
+            &b.utxo_set(),
+            &b.params,
+            100,
+            600,
+            Some(&SlotConfig::preview()),
+            ledger.mempool_validation_context(),
+        )
+        .expect_err("refused");
+        assert!(
+            errors.iter().any(|e| matches!(
+                e,
+                ValidationError::StakeDeregistrationRefundMismatch { expected: 0, .. }
+            )),
+            "declared {declared}: {errors:?}"
+        );
+    }
+}
+
+/// #1514. A legacy snapshot (registered credential, no deposit entry) loads with
+/// the entry repaired to 0, Haskell's value for such an account; a dereg
+/// declaring 0 then applies and any other declaration is refused.
+#[test]
+fn legacy_snapshot_with_a_missing_deposit_entry_repairs_to_zero_and_refunds_zero() {
+    let row = CONWAY10_V3;
+    let kd = params(row).key_deposit.0;
+    let through_legacy_snapshot = |l: &mut LedgerState| {
+        l.certs
+            .reward_accounts
+            .insert(witnessed_cred().to_typed_hash32(), Lovelace(0));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.snap");
+        l.save_snapshot(&path).unwrap();
+        *l = LedgerState::load_snapshot(&path).expect("the legacy snapshot loads");
+    };
+    let dereg = |refund: u64| {
+        valid_key_tx(
+            row,
+            vec![Certificate::ConwayStakeDeregistration {
+                credential: witnessed_cred(),
+                refund: Lovelace(refund),
+            }],
+            0,
+        )
+    };
+    let (ledger, r) = apply_prepared(&dereg(0), row, through_legacy_snapshot);
+    r.unwrap_or_else(|e| panic!("refund 0 applies after the repair: {e}"));
+    assert!(!ledger
+        .certs
+        .reward_accounts
+        .contains_key(&witnessed_cred().to_typed_hash32()));
+    let (_, r) = apply_prepared(&dereg(kd), row, through_legacy_snapshot);
+    assert!(r
+        .expect_err("a non-zero refund is refused")
+        .contains("deregistration refund mismatch"));
+}
+
 // ---------------------------------------------------------------------------
 // `ValidationTagMismatch` is block-fatal (#1188)
 // ---------------------------------------------------------------------------
