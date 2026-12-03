@@ -171,7 +171,7 @@ fn issue_assignment_follows_the_class() {
     assert_eq!(i("LEDGER/test_1", "AGREED_REJECT validator=X"), None);
     // every issue issue_for returns has a pinned title (checked against GitHub by
     // scripts/node-diversity/check-expected-issues.sh)
-    for n in [1132u64, 1133, 1134, 1195, 1196, 1197, 1198] {
+    for n in [1132u64, 1133, 1134, 1195, 1196, 1197] {
         assert!(
             ISSUE_TITLES.iter().any(|(m, _)| *m == n),
             "no title for #{n}"
@@ -179,8 +179,16 @@ fn issue_assignment_follows_the_class() {
     }
     assert_eq!(
         i("NEWEPOCH/test_1", "STATE_MISMATCH post=gov:proposal/*,vstate:dormant_epochs pre=inputs:drep_pulsing_state #a").as_deref(),
-        Some("#1132,#1198")
+        Some("#1132")
     );
+    // `dormant_epochs` has no issue of its own: it is covered by the pulser's dropped
+    // proposal removals (#1132) only alongside a `gov:proposal/` difference, and a
+    // stand-alone one fits no issue
+    assert!(issue_for(
+        "NEWEPOCH/test_1",
+        "STATE_MISMATCH post=vstate:dormant_epochs pre=none #a"
+    )
+    .is_err());
     assert_eq!(
         i(
             "NEWEPOCH/test_1",
@@ -212,6 +220,45 @@ fn issue_assignment_follows_the_class() {
     .is_err());
     // a result that fits no issue is an error, never a placeholder
     assert!(issue_for("LEDGER/test_1", "STATE_MISMATCH post=pots:fees pre=none #a").is_err());
+}
+
+#[test]
+fn dormant_epochs_without_a_proposal_difference_is_never_absorbed() {
+    // `vstate:dormant_epochs` is covered by #1132 only alongside a `gov:proposal/`
+    // difference. Without one it is unexplained, even when the same result carries a
+    // class that maps to another issue: that issue must not absorb it.
+    for (id, observed) in [
+        (
+            "NEWEPOCH/test_1",
+            "STATE_MISMATCH post=non_myopic:likelihood/*,vstate:dormant_epochs pre=none #a",
+        ),
+        (
+            "NEWEPOCH/test_1",
+            "STATE_MISMATCH post=gov:future_pparams/tag,vstate:dormant_epochs pre=none #a",
+        ),
+        (
+            "LEDGER/test_1",
+            "STATE_MISMATCH post=instant_stake:*,vstate:dormant_epochs pre=none #a",
+        ),
+        (
+            "NEWEPOCH/test_1",
+            "STATE_MISMATCH post=snapshots:mark/deleg/*,vstate:dormant_epochs pre=inputs:drep_pulsing_state #a",
+        ),
+    ] {
+        let r = issue_for(id, observed);
+        assert!(r.is_err(), "absorbed as {r:?}: {observed}");
+    }
+    // ...and the recorded shape (alongside a proposal difference and the dropped
+    // pulser) still maps to #1132 together with any other class it carries
+    assert_eq!(
+        issue_for(
+            "NEWEPOCH/test_1",
+            "STATE_MISMATCH post=gov:proposal/*,non_myopic:likelihood/*,vstate:dormant_epochs pre=inputs:drep_pulsing_state #a"
+        )
+        .unwrap()
+        .as_deref(),
+        Some("#1132,#1196")
+    );
 }
 
 #[test]

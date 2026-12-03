@@ -995,6 +995,21 @@ impl LedgerState {
 
 /// Update dormant epoch counter per Haskell Conway.Rules.Epoch `updateNumDormantEpochs`.
 /// Only applicable during Conway era (PV >= 9).
+///
+/// ```haskell
+/// -- Conway/Rules/Epoch.hs (cardano-ledger 95b369053f)
+/// updateNumDormantEpochs currentEpoch ps vState =
+///   if null $ OMap.filter ((currentEpoch <=) . gasExpiresAfter) $ ps ^. pPropsL
+///     then vState & vsNumDormantEpochsL %~ succ
+///     else vState
+/// ```
+///
+/// called as `updateNumDormantEpochs eNo newProposals vState`, where `eNo` is the
+/// epoch being ENTERED and `newProposals` the proposals after the enacted and
+/// expired ones are removed. A proposal in its last epoch (`gasExpiresAfter =
+/// eNo - 1`) is still in the map (it is removed one boundary later) but does not
+/// count, so the test is "no proposal with `expires_epoch >= new_epoch`", not
+/// "no proposals" (#1198).
 pub(crate) fn update_dormant_epochs(
     new_epoch: EpochNo,
     epochs: &EpochSubState,
@@ -1002,7 +1017,11 @@ pub(crate) fn update_dormant_epochs(
 ) {
     if epochs.protocol_params.protocol_version_major >= 9 {
         let gov_state = Arc::make_mut(&mut gov.governance);
-        if gov_state.proposals.is_empty() {
+        if gov_state
+            .proposals
+            .values()
+            .all(|p| p.expires_epoch.0 < new_epoch.0)
+        {
             gov_state.num_dormant_epochs = gov_state.num_dormant_epochs.saturating_add(1);
             debug!(
                 epoch = new_epoch.0,

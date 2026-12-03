@@ -78,7 +78,6 @@ pub const ISSUE_TITLES: &[(u64, &str)] = &[
     (1195, "ledger: DRep unregistration keeps the DRep's votes on proposals"),
     (1196, "ledger: non-myopic pool likelihoods differ from Haskell at NEWEPOCH"),
     (1197, "ledger: mark snapshot keeps delegations of zero-stake credentials"),
-    (1198, "ledger: dormant_epochs differs from Haskell at NEWEPOCH"),
 ];
 
 /// The number of LEDGER and NEWEPOCH vectors each pinned corpus holds. A corpus
@@ -260,7 +259,8 @@ impl Expected {
 ///   `#1134`: `cgsCommittee = SNothing` ignored.
 /// * `#1195`: a DRep deregistration keeps its votes (LEDGER); `#1196`:
 ///   non-myopic likelihoods; `#1197`: mark-snapshot delegations of zero-stake
-///   credentials; `#1198`: `dormant_epochs`.
+///   credentials. A `dormant_epochs` difference is covered by `#1132` (see the
+///   arm below).
 /// * No `ACCEPTED_BY_DUGITE_REJECTED_BY_HASKELL` result has an issue: the last
 ///   ones (#1190, #1191, and `LEDGER/test_5672`, which was attributed to #1192
 ///   but was a cross-purpose proposal parent, #1223) are fixed. A new one is
@@ -293,8 +293,20 @@ pub fn issue_for(id: &str, observed: &str) -> Result<Option<String>, String> {
     if has("snapshots:mark/deleg/") {
         issues.push("#1197");
     }
-    if has("vstate:dormant_epochs") {
-        issues.push("#1198");
+    // `vstate:dormant_epochs` has no issue of its own (#1198 is fixed). Haskell's
+    // `updateNumDormantEpochs` reads the proposals AFTER the pulser's enacted and expired
+    // actions are removed, and the import drops that result (#1132): every remaining
+    // `dormant_epochs` difference co-occurs with a `gov:proposal/` difference (81 of 81 vector
+    // rows in the contract regenerated on `conformance-corpus-v20261128-084556`; in each,
+    // Haskell has removed the proposal that dugite still holds, so its count has the extra
+    // dormant epoch). It is covered by #1132 only then. A `dormant_epochs` difference WITHOUT a
+    // `gov:proposal/` difference is unexplained, even when another class in the same result
+    // maps to an issue: it fails here instead of being absorbed by that issue.
+    if has("vstate:dormant_epochs") && !has("gov:proposal/") {
+        return Err(format!(
+            "{id}: `vstate:dormant_epochs` differs without a `gov:proposal/` difference, \
+             which no issue covers: `{observed}`"
+        ));
     }
     if issues.is_empty() {
         return Err(format!("{id}: no issue covers `{observed}`"));
