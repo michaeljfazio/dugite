@@ -2132,6 +2132,145 @@ fn survey_switch_child() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The per-redeemer budget is the redeemer's declared ExUnits, whatever the environment
+// ---------------------------------------------------------------------------
+//
+// cardano-ledger rev 95b369053fd3:
+// * `Alonzo/Plutus/Evaluate.hs` L148-166: `scriptsWithContextFromLedgerTxInfoWithResult` takes
+//   `(d, exUnits)` from the transaction's redeemer map and builds the `PlutusWithContext` with
+//   THAT `exUnits` (`pwcExUnits`).
+// * `Alonzo/Plutus/Evaluate.hs` L187-206: `evalPlutusScripts` runs `runPlutusScriptWithLogs` on
+//   each one.
+// * `libs/cardano-ledger-core/.../Plutus/Evaluate.hs` L383-393: `evaluatePlutusWithContext`
+//   passes `transExUnits pwcExUnits` as the budget to `evaluatePlutusRunnable`.
+// * `libs/cardano-ledger-core/.../Plutus/Language.hs` L568-569 (PlutusV3; L528-529 V1, L548-549
+//   V2): `evaluatePlutusRunnable ... = PV3.evaluateScriptRestricting ... exBudget rs`, so a
+//   script that needs more than its redeemer declares is halted and `Fails`.
+// * `Alonzo/Rules/Utxos.hs` L175-183 and L210-215: for `is_valid = true`, `Fails` is
+//   `ValidationTagMismatch ... FailedUnexpectedly`, which refuses the block.
+//
+// No switch lifts that budget. dugite's `DUGITE_PHASE2_UNCAPPED`, merely set in the process
+// environment, raised it to the transaction-level maximum, so an over-budget script PASSED
+// and the block was applied (#1220).
+
+/// `b` with its one redeemer declaring `mem`/`steps`, and the `script_data_hash` recomputed.
+fn with_declared_budget(mut b: Built, row: Row, mem: u64, steps: u64) -> Built {
+    b.tx.witness_set.redeemers[0].ex_units = ExUnits { mem, steps };
+    b.tx.body.script_data_hash = Some(dugite_serialization::compute_script_data_hash(
+        &b.tx.witness_set.redeemers,
+        &[],
+        &b.params.cost_models,
+        false,
+        row.lang == 2,
+        row.lang == 3,
+        None,
+        None,
+        row.pv >= 9,
+    ));
+    b
+}
+
+/// The checks shared by the in-process test and the child process with the old switch set: a
+/// passing script whose redeemer declares one CPU step and one memory unit runs out of budget,
+/// so its `is_valid = true` block is refused as `FailedUnexpectedly` with the script-locked UTxO
+/// intact, and its `is_valid = false` twin applies and consumes the collateral. The same
+/// transaction with an ample declaration applies (control).
+fn assert_the_declared_budget_decides() {
+    for row in [BABBAGE_V2, CONWAY10_V3] {
+        let label = format!("{row:?}");
+
+        let ample = tagged(row, Purpose::Spend, Provision::Witness, true, false);
+        let (ledger, r) = apply_one(&ample, row);
+        r.unwrap_or_else(|e| panic!("{label}: control, an ample budget applies: {e}"));
+        assert!(!ledger.utxo.utxo_set.contains(&ample.spent), "{label}");
+
+        let short = with_declared_budget(
+            tagged(row, Purpose::Spend, Provision::Witness, true, false),
+            row,
+            1,
+            1,
+        );
+        let (ledger, r) = apply_one(&short, row);
+        let e = r.expect_err(&format!(
+            "{label}: a script over its declared budget fails, so is_valid = true is refused"
+        ));
+        assert!(
+            e.contains("ValidationTagMismatch") && e.contains("FailedUnexpectedly"),
+            "{label}: {e}"
+        );
+        assert!(ledger.utxo.utxo_set.contains(&short.spent), "{label}");
+
+        let mut short_invalid = with_declared_budget(
+            tagged(row, Purpose::Spend, Provision::Witness, false, false),
+            row,
+            1,
+            1,
+        );
+        short_invalid.tx.is_valid = false;
+        let (ledger, r) = apply_one(&short_invalid, row);
+        r.unwrap_or_else(|e| {
+            panic!("{label}: is_valid = false agrees with the over-budget failure: {e}")
+        });
+        assert!(
+            ledger.utxo.utxo_set.contains(&short_invalid.spent),
+            "{label}: the script input is not spent"
+        );
+        assert!(
+            !ledger
+                .utxo
+                .utxo_set
+                .contains(&short_invalid.tx.body.collateral[0]),
+            "{label}: the collateral is consumed"
+        );
+    }
+}
+
+/// `apply_block(ValidateAll)` evaluates each script within its redeemer's declared ExUnits.
+#[test]
+fn a_script_over_its_declared_budget_fails_at_block_apply() {
+    assert_the_declared_budget_decides();
+}
+
+/// The same verdicts with `DUGITE_PHASE2_UNCAPPED` set, in a child process (the environment is
+/// process-global and other tests in this binary run concurrently).
+#[test]
+fn the_declared_budget_decides_with_the_old_uncapped_switch_set() {
+    let exe = std::env::current_exe().expect("test binary path");
+    let out = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "uncapped_switch_child",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("DUGITE_PHASE2_UNCAPPED", "1")
+        .output()
+        .expect("run the child test");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.status.success() && text.contains("1 passed"),
+        "the child test must run and pass:\n{text}"
+    );
+}
+
+/// Run by [`the_declared_budget_decides_with_the_old_uncapped_switch_set`] only.
+#[test]
+#[ignore = "runs in a child process with DUGITE_PHASE2_UNCAPPED=1"]
+fn uncapped_switch_child() {
+    assert_eq!(
+        std::env::var("DUGITE_PHASE2_UNCAPPED").as_deref(),
+        Ok("1"),
+        "the child is started with the old switch set"
+    );
+    assert_the_declared_budget_decides();
+}
+
 /// The bulk-sync path the node uses (`apply_block_defer_phase2`, then a pooled Plutus
 /// evaluation, then `apply_phase2_outcomes`) reaches the same verdict as the inline path:
 /// the state is applied first and the drain refuses the block, which the node then rolls back

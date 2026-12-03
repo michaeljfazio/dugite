@@ -115,6 +115,30 @@ const APPLY_STALL_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 /// ahead-of-storage snapshot.
 const APPLY_STALL_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// `DUGITE_TRUSTED_CATCHUP=1`: apply blocks fetched from peers, fork blocks
+/// included, with `ApplyOnly` instead of `ValidateAll`, for dev/profiling
+/// throughput runs only. cardano-node validates every block it receives, so this
+/// accepts blocks cardano-node would refuse. Read once per process, and a WARN
+/// is logged when it is on: a verdict that differs from cardano-node's must never
+/// be silent (#1220).
+fn trusted_catchup_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let on = std::env::var("DUGITE_TRUSTED_CATCHUP")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        if on {
+            warn!(
+                "DUGITE_TRUSTED_CATCHUP is set: blocks fetched from peers are applied \
+                 WITHOUT validation (no Phase-1, Phase-2 or witness checks). cardano-node \
+                 validates every such block; this ledger may diverge from the chain. Unset \
+                 it for a node that judges or produces blocks."
+            );
+        }
+        on
+    })
+}
+
 /// The start-up rule for the Phase-1 survey switch
 /// (`DUGITE_PHASE1_COUNT_AND_CONTINUE`, see
 /// `dugite_ledger::state::phase1_count_and_continue_enabled`).
@@ -1938,6 +1962,10 @@ impl Node {
                 dugite_ledger::state::set_phase1_survey_database(&args.database_path);
             }
         }
+        // The other switches that change a verdict are read, and announced with a
+        // WARN when on, at start-up as well, not first at the block they affect.
+        let _ = dugite_ledger::state::phase2_collect_fatal_enabled();
+        let _ = trusted_catchup_enabled();
         let lsm = matches!(
             args.storage_config.utxo.backend,
             dugite_storage::UtxoBackend::Lsm
@@ -7967,10 +7995,7 @@ impl Node {
         // before chain selection switched the tip).
         // Fork blocks come from peers too — full-validate by default
         // (cardano-node parity); DUGITE_TRUSTED_CATCHUP=1 opts out.
-        let validation_mode = if std::env::var("DUGITE_TRUSTED_CATCHUP")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false)
-        {
+        let validation_mode = if trusted_catchup_enabled() {
             BlockValidationMode::ApplyOnly
         } else {
             BlockValidationMode::ValidateAll
@@ -8934,9 +8959,7 @@ impl Node {
         // `DUGITE_TRUSTED_CATCHUP=1` opts OUT into the old fast (UNSAFE) reapply
         // behaviour for dev/profiling throughput runs only — it trusts peers and
         // skips Plutus, ~25x faster at Babbage+ but NOT cardano-node-equivalent.
-        let trusted_catchup = std::env::var("DUGITE_TRUSTED_CATCHUP")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
+        let trusted_catchup = trusted_catchup_enabled();
         let validation_mode = if trusted_catchup {
             BlockValidationMode::ApplyOnly
         } else {
@@ -12332,10 +12355,7 @@ impl Node {
                                 // last element, so we must not double-apply it here.
                                 // Full-validate by default (cardano-node parity);
                                 // DUGITE_TRUSTED_CATCHUP=1 opts out.
-                                let validation_mode = if std::env::var("DUGITE_TRUSTED_CATCHUP")
-                                    .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                                    .unwrap_or(false)
-                                {
+                                let validation_mode = if trusted_catchup_enabled() {
                                     BlockValidationMode::ApplyOnly
                                 } else {
                                     BlockValidationMode::ValidateAll

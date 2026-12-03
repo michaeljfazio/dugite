@@ -30,8 +30,9 @@ pub mod test_fixtures;
 #[cfg(feature = "parallel-verification")]
 pub use apply::apply_phase2_outcomes;
 pub use apply::{
-    parse_count_and_continue_switch, phase1_count_and_continue_enabled, set_phase1_survey_database,
-    PHASE1_DIVERGENCES_COUNTED, PHASE1_SURVEY_TAINT_FILE, PHASE2_TAG_MISMATCHES_COUNTED,
+    parse_count_and_continue_switch, phase1_count_and_continue_enabled,
+    phase2_collect_fatal_enabled, set_phase1_survey_database, PHASE1_DIVERGENCES_COUNTED,
+    PHASE1_SURVEY_TAINT_FILE, PHASE2_TAG_MISMATCHES_COUNTED,
 };
 
 // Re-export governance free functions and types for use by tests
