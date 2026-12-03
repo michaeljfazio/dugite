@@ -365,12 +365,9 @@ pub fn eval_phase_two_raw_for_era<O: RedeemerObserver>(
         mem: initial_budget.1 as i64,
     };
 
-    // Read once, outside the loop (#838/#841): this env var is an offline
-    // debug/repro aid (see the two call sites below), never toggled mid-run
-    // on a live node, so polling it on every redeemer was pure per-call
-    // overhead — including on the adversarial-input path (every redeemer in
-    // every tx a peer submits).
-    let phase2_uncapped = std::env::var("DUGITE_PHASE2_UNCAPPED").is_ok();
+    // The per-redeemer cap below is part of the verdict (cardano-node's
+    // `evaluateScriptRestricting`), so no switch, in the environment or elsewhere, lifts it.
+    // `DUGITE_PHASE2_UNCAPPED` once did, #1220.
     // Amortizes the per-language `TxInfo` build across every redeemer of
     // this tx that shares a language (#838) — see
     // `crate::eval_redeemer::TxInfoCache`'s doc comment. Without this, a
@@ -448,17 +445,6 @@ pub fn eval_phase_two_raw_for_era<O: RedeemerObserver>(
                 .unwrap_or(i64::MAX)
                 .min(initial_ex_budget.mem),
         };
-        // Debug aid (offline repro only — see DUGITE_DUMP_APPLIED_DIR): lift
-        // the per-redeemer restricting cap to the tx-level budget so a
-        // divergence repro can measure the FULL consumption a script would
-        // need, instead of halting at the declared exUnits. Never set on a
-        // running node.
-        let redeemer_budget = if phase2_uncapped {
-            initial_ex_budget
-        } else {
-            redeemer_budget
-        };
-
         let outcome = crate::eval_redeemer::eval_resolved_redeemer(
             &decoded.tx,
             &resolved_triples,
@@ -473,21 +459,7 @@ pub fn eval_phase_two_raw_for_era<O: RedeemerObserver>(
         // The restricting cap above already guarantees `consumed <= declared`
         // on success; this post-hoc check is retained as defense-in-depth and
         // to surface a precise error if a future change loosens the cap.
-        // Under DUGITE_PHASE2_UNCAPPED (offline repro only) report the
-        // overage to stderr but keep evaluating the remaining redeemers so a
-        // repro can compare EVERY redeemer's full consumption vs declared.
-        if phase2_uncapped {
-            if outcome.consumed.cpu > declared_cpu || outcome.consumed.mem > declared_mem {
-                eprintln!(
-                    "DUGITE_PHASE2_UNCAPPED: redeemer {tag:?}@{idx} consumed \
-                     (cpu={}, mem={}) EXCEEDS declared (cpu={declared_cpu}, mem={declared_mem})",
-                    outcome.consumed.cpu,
-                    outcome.consumed.mem,
-                    tag = resolved_r.tag,
-                    idx = resolved_r.index,
-                );
-            }
-        } else if outcome.consumed.cpu > declared_cpu || outcome.consumed.mem > declared_mem {
+        if outcome.consumed.cpu > declared_cpu || outcome.consumed.mem > declared_mem {
             // Running past the declared budget is a SCRIPT failure
             // (Haskell `CekOutOfExError` under `evaluateScriptRestricting`),
             // not a context error — it legitimises is_valid=false (#734).
