@@ -45,7 +45,7 @@ dugite-rpc = { path = "../crates/dugite-rpc" }
 # genesis.rs and topology.rs have no `crate::` references at all and
 # n2c_query/encoding.rs references only its sibling `types`. Same technique
 # dugite-node's own lib.rs uses. See fuzz_targets/genesis_parse.rs.
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 anyhow = "1"
 tracing = "0.1"
 serde = { version = "1", features = ["derive"] }
