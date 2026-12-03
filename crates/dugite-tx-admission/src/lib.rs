@@ -829,6 +829,27 @@ pub fn convert_validation_error(
                 missing: missing.clone(),
             }
         }
+        VE::WithdrawalsExceedAccountBalance { exceeded } => TxValidationError::ScriptFailed {
+            reason: format!("WithdrawalsExceedAccountBalance: {exceeded:?}"),
+        },
+        VE::WithdrawalKeyNotAnAccount { key } => TxValidationError::ScriptFailed {
+            reason: format!("WithdrawalKeyNotAnAccount: {key}"),
+        },
+        VE::DijkstraSubWrongNetwork {
+            rule,
+            sub_tx,
+            expected,
+            items,
+        } => TxValidationError::ScriptFailed {
+            reason: format!("{rule} {expected:?} {items:?} (sub-tx {sub_tx})"),
+        },
+        VE::DijkstraBatchBadInputs {
+            rule,
+            inputs,
+            against,
+        } => TxValidationError::ScriptFailed {
+            reason: format!("{rule} {{{}}} (not in {against})", inputs.join(", ")),
+        },
         VE::ConwayIncompleteWithdrawals { incomplete } => {
             TxValidationError::IncompleteWithdrawals {
                 mismatches: incomplete.clone(),
@@ -1592,6 +1613,25 @@ mod tests {
                 "dugite parse guard; no Conway constructor",
             ),
             ("ZeroWithdrawal", "no Conway constructor"),
+            // ── Dijkstra-only: no typed arm yet ──
+            (
+                "WithdrawalsExceedAccountBalance",
+                "Dijkstra UTXO tag 24 (#1507); Dijkstra-only, no TxValidationError arm yet",
+            ),
+            (
+                "WithdrawalKeyNotAnAccount",
+                "Dijkstra withdrawal key that is not an account address (#1507); Haskell \
+                 fails it at decode, no typed predicate failure exists",
+            ),
+            (
+                "DijkstraSubWrongNetwork",
+                "Dijkstra SubWrongNetwork* (#1507); Dijkstra-only, no TxValidationError arm yet",
+            ),
+            (
+                "DijkstraBatchBadInputs",
+                "Dijkstra SubBadInputsUTxO / batch BadInputsUTxO (#1507); Dijkstra-only, \
+                 no TxValidationError arm yet",
+            ),
             // `ScriptFailed` was here as "the generic failure itself" until
             // #1053. It is now the ONLY ledger error meaning "phase-2 evaluation
             // ran and disagreed with a Phase2Valid tag", and it maps to
