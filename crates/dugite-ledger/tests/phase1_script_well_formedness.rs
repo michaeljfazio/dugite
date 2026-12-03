@@ -1321,3 +1321,43 @@ mod real_scripts {
         );
     }
 }
+
+/// The well-formedness predicate runs whatever the `is_valid` tag says: Haskell's
+/// LEDGER rule runs UTXOW for both tags (`Conway/Rules/Ledger.hs`
+/// `runTestOnSignal`), and `validateScriptsWellFormedTxOuts` is part of it. A
+/// block producer must not be able to park a malformed reference script in the
+/// UTxO by tagging the carrying tx `is_valid = false`. (The tag disagrees with
+/// the tx's empty script set, so the block is refused either way; what matters
+/// is that the malformed-script predicate itself reports.)
+#[test]
+fn malformed_reference_script_is_reported_for_an_is_valid_false_tx() {
+    let pv = 10;
+    // `constr` in a 1.0.0 program: refused by `decodeTerm` at every PV.
+    let bad = cbor_of((1, 0, 0), validator(constr_with_fields(1)));
+    let good = cbor_of((1, 0, 0), validator(unit_body()));
+    for (script, malformed) in [(bad, true), (good, false)] {
+        let cbor = build_ref_script_tx_cbor(Some((2, &script)), Place::Output, false, 700);
+        let mut tx = decode_spending_byron(era_id_for(pv), &cbor);
+        tx.is_valid = false;
+
+        let (ledger, utxo) = ref_script_ledger(pv);
+        let errors = mempool_errors(&ledger, &utxo, &tx);
+        let got_mempool = errors
+            .iter()
+            .any(|e| matches!(e, ValidationError::MalformedReferenceScripts { .. }));
+        let (ledger, _utxo) = ref_script_ledger(pv);
+        let block = apply_single_tx_block(ledger, tx, pv);
+        let got_block = block
+            .as_ref()
+            .err()
+            .is_some_and(|e| e.contains("(MalformedReferenceScripts)"));
+        assert_eq!(
+            got_mempool, malformed,
+            "[mempool] malformed={malformed}: got {errors:?}"
+        );
+        assert_eq!(
+            got_block, malformed,
+            "[block] malformed={malformed}: got {block:?}"
+        );
+    }
+}
