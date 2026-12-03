@@ -476,7 +476,8 @@ fn load_proposal_file(path: &PathBuf) -> Result<Vec<u8>> {
     let env: serde_json::Value = serde_json::from_str(&content)
         .map_err(|e| anyhow::anyhow!("Invalid JSON in proposal file '{}': {e}", path.display()))?;
     let type_str = env["type"].as_str().unwrap_or("");
-    if !type_str.contains("Proposal") {
+    // cardano-cli 11.7 writes proposal files as "Governance proposal".
+    if !type_str.to_ascii_lowercase().contains("proposal") {
         bail!(
             "Expected a proposal file but got type '{}' in '{}'",
             type_str,
@@ -518,7 +519,163 @@ fn encode_multiasset_tokens(
     Ok(())
 }
 
-/// Build a CBOR transaction body
+// ─── Haskell Set / OSet encoding ────────────────────────────────────────────
+//
+// cardano-cli 11.7 hands the transaction to the ledger encoder, so every
+// Set-typed field is written by cardano-ledger rev 95b369053fd3:
+//
+// `libs/cardano-ledger-binary/src/Cardano/Ledger/Binary/Encoding/Encoder.hs`
+//   L442-443  lengthThreshold = 23
+//   L464-467  variableListLenEncoding len contents =
+//               if len <= lengthThreshold
+//                 then exactListLenEncoding len contents
+//                 else encodeListLenIndef <> contents <> encodeBreak
+//   L479-490  encodeSet: at PV >= 9 `encodeTag setTag <> varLenSetEncoding`,
+//             folding the `Set` in ascending `Ord` order (`foldMap'`).
+//   L499-507  encodeList: definite up to 23 elements, indefinite above.
+//
+// `libs/cardano-data/src/Data/OSet/Strict.hs`
+//   L112-113  encCBOR (OSet seq _set) = encodeTag setTag <> encodeStrictSeq encCBOR seq
+//             (`encodeStrictSeq` is `encodeSeq`, Encoder.hs L513-517, the same
+//             `variableListLenEncoding`), tagged at every version.
+//   L198-199  fromFoldable = F.foldl' snoc empty, and `snoc` (L170-175) skips an
+//             element already present: insertion order, first occurrence wins.
+
+/// Write `tag(258)` and a `variableListLenEncoding` list of pre-encoded
+/// elements: a definite array up to 23 elements, `9f .. ff` above.
+fn write_tagged_set(buf: &mut Vec<u8>, elems: &[Vec<u8>]) {
+    buf.extend_from_slice(&[0xd9, 0x01, 0x02]);
+    write_var_len_list(buf, elems);
+}
+
+/// `variableListLenEncoding` of pre-encoded elements (no tag).
+fn write_var_len_list(buf: &mut Vec<u8>, elems: &[Vec<u8>]) {
+    const LENGTH_THRESHOLD: usize = 23;
+    if elems.len() <= LENGTH_THRESHOLD {
+        buf.extend(dugite_serialization::encode_array_header(elems.len()));
+    } else {
+        buf.push(0x9f);
+    }
+    for e in elems {
+        buf.extend_from_slice(e);
+    }
+    if elems.len() > LENGTH_THRESHOLD {
+        buf.push(0xff);
+    }
+}
+
+/// A Haskell `Set` built from command-line values: ascending, duplicates
+/// dropped.
+fn ledger_set<T: Ord + Clone>(items: &[T]) -> Vec<T> {
+    items
+        .iter()
+        .cloned()
+        .collect::<std::collections::BTreeSet<T>>()
+        .into_iter()
+        .collect()
+}
+
+/// A Haskell `OSet` built with `fromFoldable`: insertion order, the first
+/// occurrence of a duplicate kept.
+fn ordered_set(items: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    let mut seen = std::collections::HashSet::new();
+    items
+        .iter()
+        .filter(|i| seen.insert(i.as_slice()))
+        .cloned()
+        .collect()
+}
+
+/// A CBOR byte string.
+fn cbor_bytes(b: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(b.len() + 9);
+    minicbor::Encoder::new(&mut out)
+        .bytes(b)
+        .expect("infallible");
+    out
+}
+
+/// `TxIn` as the ledger encodes it: `[txid, index]`.
+fn encode_tx_in((hash, index): &(Hash32, u32)) -> Vec<u8> {
+    let mut b = Vec::with_capacity(38);
+    let mut e = minicbor::Encoder::new(&mut b);
+    e.array(2).expect("infallible");
+    e.bytes(hash.as_bytes()).expect("infallible");
+    e.u32(*index).expect("infallible");
+    b
+}
+
+/// A `Set TxIn` (body keys 0, 13, 18). `TxIn`'s derived `Ord` compares the
+/// transaction id, then the index, as the tuple order here does.
+fn write_tx_in_set(buf: &mut Vec<u8>, inputs: &[(Hash32, u32)]) {
+    let elems: Vec<Vec<u8>> = ledger_set(inputs).iter().map(encode_tx_in).collect();
+    write_tagged_set(buf, &elems);
+}
+
+/// The vkey witness set (witness-set key 0) as the ledger writes it.
+///
+/// cardano-ledger rev 95b369053fd3,
+/// `libs/cardano-ledger-core/src/Cardano/Ledger/Keys/WitVKey.hs` L71-81:
+/// `compare` orders by `wvkKeyHash` (the Blake2b-224 of the verification
+/// key), then by the signature's hash. Two witnesses by one key on one body
+/// are the same witness (Ed25519 signing is deterministic), so the second is
+/// a duplicate and the `Set` drops it.
+fn write_vkey_witness_set(buf: &mut Vec<u8>, witnesses: &[(Vec<u8>, Vec<u8>)]) {
+    let mut keyed: Vec<(Hash28, &[u8], Vec<u8>)> = witnesses
+        .iter()
+        .map(|(vk, sig)| {
+            let mut b = Vec::with_capacity(102);
+            let mut e = minicbor::Encoder::new(&mut b);
+            e.array(2).expect("infallible");
+            e.bytes(vk).expect("infallible");
+            e.bytes(sig).expect("infallible");
+            (dugite_primitives::hash::blake2b_224(vk), sig.as_slice(), b)
+        })
+        .collect();
+    keyed.sort_by(|a, b| {
+        a.0.cmp(&b.0).then_with(|| {
+            dugite_primitives::hash::blake2b_256(a.1)
+                .cmp(&dugite_primitives::hash::blake2b_256(b.1))
+        })
+    });
+    keyed.dedup_by(|a, b| a.2 == b.2);
+    let elems: Vec<Vec<u8>> = keyed.into_iter().map(|(_, _, b)| b).collect();
+    write_tagged_set(buf, &elems);
+}
+
+/// The signed transaction's witness set: vkey witnesses (key 0) followed by
+/// the Plutus entries `build-raw` stored, already in ledger key order.
+///
+/// cardano-ledger rev 95b369053fd3,
+/// `eras/alonzo/impl/src/Cardano/Ledger/Alonzo/TxWits.hs` L535-549 writes the
+/// keys in the order 0, 2, 1, 3, 6, 7, 8, 4, 5.
+fn build_witness_set_cbor(
+    vkey_witnesses: &[(Vec<u8>, Vec<u8>)],
+    plutus_entries: &[(u32, Vec<u8>)],
+) -> Vec<u8> {
+    let mut buf = Vec::new();
+    {
+        let mut enc = minicbor::Encoder::new(&mut buf);
+        enc.map(1 + plutus_entries.len() as u64)
+            .expect("infallible");
+        enc.u32(0).expect("infallible");
+    }
+    write_vkey_witness_set(&mut buf, vkey_witnesses);
+    for (_, entry) in plutus_entries {
+        buf.extend_from_slice(entry);
+    }
+    buf
+}
+
+/// Build a CBOR transaction body, byte for byte as cardano-cli 11.7 does.
+///
+/// Keys are written in the ledger encoder's order, not numerically:
+/// cardano-ledger rev 95b369053fd3,
+/// `eras/conway/impl/src/Cardano/Ledger/Conway/TxBody.hs` L598-617
+/// (`encodeTxBodyRaw`): 0, 13, 18, 1, 16, 17, 2, 3, 4, 5, 8, 14, 9, 11, 7, 15,
+/// 19, 20, 21, 22. Inputs (0), collateral (13), reference inputs (18) and
+/// required signers (14) are `Set`s; certificates (4) and proposal
+/// procedures (20) are `OSet`s.
 #[allow(clippy::too_many_arguments)]
 fn build_tx_body_cbor(
     inputs: &[(Hash32, u32)],
@@ -579,13 +736,20 @@ fn build_tx_body_cbor(
     }
     enc.map(field_count)?;
 
-    // Field 0: inputs
+    // Field 0: inputs — `Set TxIn`
     enc.u32(0)?;
-    enc.array(inputs.len() as u64)?;
-    for (hash, index) in inputs {
-        enc.array(2)?;
-        enc.bytes(hash.as_bytes())?;
-        enc.u32(*index)?;
+    write_tx_in_set(enc.writer_mut(), inputs);
+
+    // Field 13: collateral inputs (optional) — `Set TxIn`
+    if !collateral_inputs.is_empty() {
+        enc.u32(13)?;
+        write_tx_in_set(enc.writer_mut(), collateral_inputs);
+    }
+
+    // Field 18: reference inputs (CIP-31, optional) — `Set TxIn`
+    if !reference_inputs.is_empty() {
+        enc.u32(18)?;
+        write_tx_in_set(enc.writer_mut(), reference_inputs);
     }
 
     // Field 1: outputs (post-Alonzo format)
@@ -678,15 +842,10 @@ fn build_tx_body_cbor(
         enc.u64(ttl_val)?;
     }
 
-    // Field 4: certificates (optional)
+    // Field 4: certificates (optional) — `OSet TxCert`
     if !certificates.is_empty() {
         enc.u32(4)?;
-        enc.array(certificates.len() as u64)?;
-        for cert_cbor in certificates {
-            // Re-encode each cert byte-by-byte through the encoder's writer
-            // by writing raw CBOR via the underlying writer
-            enc.writer_mut().extend_from_slice(cert_cbor);
-        }
+        write_tagged_set(enc.writer_mut(), &ordered_set(certificates));
     }
 
     // Field 5: withdrawals (optional)
@@ -699,11 +858,14 @@ fn build_tx_body_cbor(
         }
     }
 
-    // Field 7: auxiliary data hash (optional)
-    if let Some(aux_data) = auxiliary_data {
-        let aux_hash = dugite_primitives::hash::blake2b_256(aux_data);
-        enc.u32(7)?;
-        enc.bytes(aux_hash.as_bytes())?;
+    // Field 14: required signers (optional) — `Set (KeyHash Guard)`
+    if !required_signers.is_empty() {
+        enc.u32(14)?;
+        let signers: Vec<Vec<u8>> = ledger_set(required_signers)
+            .iter()
+            .map(|h| cbor_bytes(h))
+            .collect();
+        write_tagged_set(enc.writer_mut(), &signers);
     }
 
     // Field 9: mint (optional) — map { policy_id: { asset_name: quantity } }
@@ -738,36 +900,11 @@ fn build_tx_body_cbor(
         enc.bytes(hash.as_bytes())?;
     }
 
-    // Field 13: collateral inputs (optional)
-    if !collateral_inputs.is_empty() {
-        enc.u32(13)?;
-        enc.array(collateral_inputs.len() as u64)?;
-        for (hash, index) in collateral_inputs {
-            enc.array(2)?;
-            enc.bytes(hash.as_bytes())?;
-            enc.u32(*index)?;
-        }
-    }
-
-    // Field 14: required signers (optional)
-    if !required_signers.is_empty() {
-        enc.u32(14)?;
-        enc.array(required_signers.len() as u64)?;
-        for signer_hash in required_signers {
-            enc.bytes(signer_hash)?;
-        }
-    }
-
-    // Field 18: reference inputs (CIP-31) — Conway tag 258 set
-    if !reference_inputs.is_empty() {
-        enc.u32(18)?;
-        enc.tag(minicbor::data::Tag::new(258))?;
-        enc.array(reference_inputs.len() as u64)?;
-        for (hash, index) in reference_inputs {
-            enc.array(2)?;
-            enc.bytes(hash.as_bytes())?;
-            enc.u32(*index)?;
-        }
+    // Field 7: auxiliary data hash (optional)
+    if let Some(aux_data) = auxiliary_data {
+        let aux_hash = dugite_primitives::hash::blake2b_256(aux_data);
+        enc.u32(7)?;
+        enc.bytes(aux_hash.as_bytes())?;
     }
 
     // Field 19: voting procedures (Conway governance) — raw CBOR passthrough
@@ -788,13 +925,10 @@ fn build_tx_body_cbor(
         }
     }
 
-    // Field 20: proposal procedures (Conway governance) — array of raw CBOR proposals
+    // Field 20: proposal procedures (optional) — `OSet ProposalProcedure`
     if !proposals.is_empty() {
         enc.u32(20)?;
-        enc.array(proposals.len() as u64)?;
-        for proposal_cbor in proposals {
-            enc.writer_mut().extend_from_slice(proposal_cbor);
-        }
+        write_tagged_set(enc.writer_mut(), &ordered_set(proposals));
     }
 
     Ok(buf)
@@ -964,6 +1098,10 @@ pub(crate) struct ScriptWitness {
     pub(crate) redeemer_data_cbor: Vec<u8>,
     /// Execution units budget.
     pub(crate) ex_units: ExUnits,
+    /// The spend redeemer's index: the position of this witness's input in
+    /// the body's input `Set` (ascending, duplicates dropped), not its
+    /// command-line position.
+    pub(crate) redeemer_index: u32,
 }
 
 /// Load a Plutus script from a cardano-cli text-envelope file.
@@ -1277,13 +1415,12 @@ fn encode_plutus_data_level(data: &PlutusData) -> Vec<u8> {
 fn conway_redeemers(witnesses: &[ScriptWitness]) -> Vec<Redeemer> {
     witnesses
         .iter()
-        .enumerate()
-        .map(|(idx, w)| {
+        .map(|w| {
             let data =
                 decode_plutus_data_cbor(&w.redeemer_data_cbor).unwrap_or(PlutusData::Bytes(vec![]));
             Redeemer {
                 tag: RedeemerTag::Spend,
-                index: idx as u32,
+                index: w.redeemer_index,
                 data,
                 ex_units: w.ex_units,
             }
@@ -1291,19 +1428,28 @@ fn conway_redeemers(witnesses: &[ScriptWitness]) -> Vec<Redeemer> {
         .collect()
 }
 
-/// Encode the datums witness term (key 4) as a bare `array(n)` of the
-/// pre-encoded per-witness datum CBOR, matching what the witness-set builder
-/// emits so the script-integrity hash preimage is byte-identical to the wire
-/// witness set (the ledger recomputes the hash from those bytes).
+/// Encode the datums witness term (key 4) as the ledger writes `TxDats`.
+///
+/// cardano-ledger rev 95b369053fd3,
+/// `eras/alonzo/impl/src/Cardano/Ledger/Alonzo/TxWits.hs` L313-314:
+/// `encCBOR = encodeWithSetTag . Map.elems . unTxDatsRaw`, a `Map` keyed by
+/// the datum hash, so the datums are ascending by Blake2b-256 of their bytes,
+/// a datum given twice appears once, and `encodeWithSetTag` (L793-798) puts
+/// `tag(258)` before the list at PV >= 9. The script-integrity hash is taken
+/// over these same bytes.
 fn conway_datums_term(witnesses: &[ScriptWitness]) -> Vec<u8> {
+    let datums: std::collections::BTreeMap<Hash32, &[u8]> = witnesses
+        .iter()
+        .map(|w| {
+            (
+                dugite_primitives::hash::blake2b_256(&w.datum_cbor),
+                w.datum_cbor.as_slice(),
+            )
+        })
+        .collect();
+    let elems: Vec<Vec<u8>> = datums.values().map(|d| d.to_vec()).collect();
     let mut buf = Vec::new();
-    {
-        let mut enc = minicbor::Encoder::new(&mut buf);
-        enc.array(witnesses.len() as u64).unwrap();
-    }
-    for w in witnesses {
-        buf.extend_from_slice(&w.datum_cbor);
-    }
+    write_tagged_set(&mut buf, &elems);
     buf
 }
 
@@ -1367,105 +1513,63 @@ pub(crate) fn build_plutus_witness_set_cbor(witnesses: &[ScriptWitness]) -> Vec<
         return vec![0xa0];
     }
 
-    // Collect scripts by version (maintaining declaration order for consistent hashing)
-    let v1_scripts: Vec<&[u8]> = witnesses
-        .iter()
-        .filter(|w| w.version == PlutusVersion::V1)
-        .map(|w| w.script_bytes.as_slice())
-        .collect();
-    let v2_scripts: Vec<&[u8]> = witnesses
-        .iter()
-        .filter(|w| w.version == PlutusVersion::V2)
-        .map(|w| w.script_bytes.as_slice())
-        .collect();
-    let v3_scripts: Vec<&[u8]> = witnesses
-        .iter()
-        .filter(|w| w.version == PlutusVersion::V3)
-        .map(|w| w.script_bytes.as_slice())
-        .collect();
+    // Scripts of one language, as `encodePlutus` writes them
+    // (`TxWits.hs` L553-558): `encodeWithSetTag . encCBOR . map plutusBinary
+    // . Map.elems` over the witness `Map ScriptHash`, so ascending by script
+    // hash (Blake2b-224 of the language tag and the script bytes), a script
+    // given twice appears once.
+    let scripts = |version: PlutusVersion, tag: u8| -> Vec<Vec<u8>> {
+        let by_hash: std::collections::BTreeMap<Hash28, &[u8]> = witnesses
+            .iter()
+            .filter(|w| w.version == version)
+            .map(|w| {
+                (
+                    dugite_primitives::hash::blake2b_224_tagged(tag, &w.script_bytes),
+                    w.script_bytes.as_slice(),
+                )
+            })
+            .collect();
+        by_hash.values().map(|s| cbor_bytes(s)).collect()
+    };
+    let v1_scripts = scripts(PlutusVersion::V1, 1);
+    let v2_scripts = scripts(PlutusVersion::V2, 2);
+    let v3_scripts = scripts(PlutusVersion::V3, 3);
 
-    let datum_count = witnesses.len();
-    let redeemer_count = witnesses.len();
-
-    // Count witness-set map keys (in wire-format order: 3, 4, 5, 6, 7)
-    let mut key_count = 0usize;
-    if !v1_scripts.is_empty() {
-        key_count += 1;
-    }
-    if datum_count > 0 {
-        key_count += 1;
-    }
-    if redeemer_count > 0 {
-        key_count += 1;
-    }
-    if !v2_scripts.is_empty() {
-        key_count += 1;
-    }
-    if !v3_scripts.is_empty() {
-        key_count += 1;
-    }
+    // Keys in the ledger's order (`TxWits.hs` L535-549): 3, 6, 7, then
+    // datums 4 and redeemers 5.
+    let key_count = 2
+        + usize::from(!v1_scripts.is_empty())
+        + usize::from(!v2_scripts.is_empty())
+        + usize::from(!v3_scripts.is_empty());
 
     let mut buf = Vec::new();
     {
         let mut enc = minicbor::Encoder::new(&mut buf);
-        enc.map(key_count as u64).unwrap();
+        enc.map(key_count as u64).expect("infallible");
     }
-
-    // Key 3: PlutusV1 scripts — each script is bytes(flat_encoded_script)
-    if !v1_scripts.is_empty() {
-        let mut enc = minicbor::Encoder::new(&mut buf);
-        enc.u32(3).unwrap();
-        enc.array(v1_scripts.len() as u64).unwrap();
-        for s in &v1_scripts {
-            enc.bytes(s).unwrap();
+    for (key, list) in [(3u32, &v1_scripts), (6, &v2_scripts), (7, &v3_scripts)] {
+        if !list.is_empty() {
+            minicbor::Encoder::new(&mut buf)
+                .u32(key)
+                .expect("infallible");
+            write_tagged_set(&mut buf, list);
         }
     }
 
-    // Key 4: datums — bare `array(n)` of the pre-encoded per-witness datum CBOR.
-    // Shares `conway_datums_term` with the script_data_hash preimage so the two
-    // are byte-identical.
-    if datum_count > 0 {
-        {
-            let mut enc = minicbor::Encoder::new(&mut buf);
-            enc.u32(4).unwrap();
-        }
-        buf.extend_from_slice(&conway_datums_term(witnesses));
-    }
+    // Key 4: datums — shared with the script_data_hash preimage.
+    minicbor::Encoder::new(&mut buf).u32(4).expect("infallible");
+    buf.extend_from_slice(&conway_datums_term(witnesses));
 
     // Key 5: redeemers — Conway **map** form `{ [tag, index] => [data, ex_units] }`
     // (era-correct; the legacy array form is hard-rejected from PV12, #885).
-    // Encoded via the canonical `dugite_serialization::encode_redeemers`, shared
-    // byte-for-byte with the script_data_hash preimage (#884).
-    if redeemer_count > 0 {
-        {
-            let mut enc = minicbor::Encoder::new(&mut buf);
-            enc.u32(5).unwrap();
-        }
-        let redeemers = conway_redeemers(witnesses);
-        buf.extend_from_slice(&dugite_serialization::encode_redeemers(
-            &redeemers, /*map_form=*/ true,
-        ));
-    }
-
-    // Key 6: PlutusV2 scripts
-    if !v2_scripts.is_empty() {
-        let mut enc = minicbor::Encoder::new(&mut buf);
-        enc.u32(6).unwrap();
-        enc.array(v2_scripts.len() as u64).unwrap();
-        for s in &v2_scripts {
-            enc.bytes(s).unwrap();
-        }
-    }
-
-    // Key 7: PlutusV3 scripts
-    if !v3_scripts.is_empty() {
-        let mut enc = minicbor::Encoder::new(&mut buf);
-        enc.u32(7).unwrap();
-        enc.array(v3_scripts.len() as u64).unwrap();
-        for s in &v3_scripts {
-            enc.bytes(s).unwrap();
-        }
-    }
+    // Encoded via the canonical `dugite_serialization::encode_redeemers`
+    // (ascending `(tag, index)`), shared byte-for-byte with the
+    // script_data_hash preimage (#884).
+    minicbor::Encoder::new(&mut buf).u32(5).expect("infallible");
+    let redeemers = conway_redeemers(witnesses);
+    buf.extend_from_slice(&dugite_serialization::encode_redeemers(
+        &redeemers, /*map_form=*/ true,
+    ));
 
     buf
 }
@@ -2146,12 +2250,22 @@ async fn cmd_build(args: BuildArgs) -> Result<()> {
         let datum_cbor = encode_plutus_data_to_cbor(&datum_data);
         let redeemer_data_cbor = encode_plutus_data_to_cbor(&redeemer_data);
 
+        // The i-th script witness spends the i-th `--tx-in`; its redeemer
+        // points at that input's position in the body's input `Set`.
+        let Some(spent) = inputs.get(i) else {
+            bail!("--tx-in-script-file at position {i} has no matching --tx-in");
+        };
+        let redeemer_index = ledger_set(&inputs)
+            .binary_search(spent)
+            .expect("input is in its own set") as u32;
+
         script_witnesses.push(ScriptWitness {
             version,
             script_bytes,
             datum_cbor,
             redeemer_data_cbor,
             ex_units,
+            redeemer_index,
         });
     }
 
@@ -2532,24 +2646,7 @@ impl TransactionCmd {
                 let plutus_entries = collect_plutus_witness_entries(plutus_ws_hex)?;
 
                 // Witness set map: key 0 = vkey witnesses + any Plutus keys
-                let ws_key_count = 1 + plutus_entries.len();
-                let mut witness_buf = Vec::new();
-                {
-                    let mut wenc = minicbor::Encoder::new(&mut witness_buf);
-                    wenc.map(ws_key_count as u64)?;
-                    // Key 0: vkey witnesses
-                    wenc.u32(0)?;
-                    wenc.array(witnesses.len() as u64)?;
-                    for (vkey, sig) in &witnesses {
-                        wenc.array(2)?;
-                        wenc.bytes(vkey)?;
-                        wenc.bytes(sig)?;
-                    }
-                }
-                // Append raw Plutus witness entries (each is pre-encoded key+value CBOR)
-                for (_, entry_cbor) in &plutus_entries {
-                    witness_buf.extend_from_slice(entry_cbor);
-                }
+                let witness_buf = build_witness_set_cbor(&witnesses, &plutus_entries);
 
                 // Build complete signed tx: [body, witness_set, true, null]
                 let mut final_buf = Vec::new();
@@ -3002,24 +3099,8 @@ impl TransactionCmd {
                 enc.array(4)?;
                 // Write body as raw CBOR
                 tx_cbor.extend_from_slice(&body_cbor);
-                // Witness set: {0: [[vkey, sig], ...], <plutus keys...>}
-                let ws_key_count = 1 + plutus_entries.len();
-                let mut ws_buf = Vec::new();
-                {
-                    let mut ws_enc = minicbor::Encoder::new(&mut ws_buf);
-                    ws_enc.map(ws_key_count as u64)?;
-                    ws_enc.u32(0)?; // vkey witnesses
-                    ws_enc.array(vkey_witnesses.len() as u64)?;
-                    for (vkey, sig) in &vkey_witnesses {
-                        ws_enc.array(2)?;
-                        ws_enc.bytes(vkey)?;
-                        ws_enc.bytes(sig)?;
-                    }
-                }
-                // Append raw Plutus witness entries
-                for (_, entry_cbor) in &plutus_entries {
-                    ws_buf.extend_from_slice(entry_cbor);
-                }
+                // Witness set: {0: set of [vkey, sig], <plutus keys...>}
+                let ws_buf = build_witness_set_cbor(&vkey_witnesses, &plutus_entries);
                 tx_cbor.extend_from_slice(&ws_buf);
                 // is_valid: true
                 let mut valid_buf = Vec::new();
@@ -4592,6 +4673,7 @@ mod tests {
                 mem: 1_000_000,
                 steps: 500_000_000,
             },
+            redeemer_index: 0,
         };
         let hash = compute_script_data_hash_offline(&[w]);
         assert!(
@@ -4615,6 +4697,7 @@ mod tests {
                 mem: 100,
                 steps: 200,
             },
+            redeemer_index: 0,
         };
         let h1 = compute_script_data_hash_offline(std::slice::from_ref(&w));
         let h2 = compute_script_data_hash_offline(std::slice::from_ref(&w));
@@ -4631,7 +4714,7 @@ mod tests {
     fn test_offline_hash_matches_witness_set_bytes() {
         let datum = PlutusData::Constr(0, vec![PlutusData::Integer(7i64.into())]);
         let redeemer = PlutusData::Integer(num_bigint::BigInt::from(1i64));
-        let mk = |v| ScriptWitness {
+        let mk = |v, i| ScriptWitness {
             version: v,
             script_bytes: vec![0xaa, 0xbb],
             datum_cbor: encode_plutus_data_to_cbor(&datum),
@@ -4640,8 +4723,9 @@ mod tests {
                 mem: 1234,
                 steps: 5678,
             },
+            redeemer_index: i,
         };
-        let witnesses = vec![mk(PlutusVersion::V3), mk(PlutusVersion::V2)];
+        let witnesses = vec![mk(PlutusVersion::V3, 0), mk(PlutusVersion::V2, 1)];
 
         // Redeemers term (key 5) must be Conway map form: `a2` (map(2)) header.
         let redeemers = conway_redeemers(&witnesses);
@@ -4719,6 +4803,7 @@ mod tests {
                 mem: 1000,
                 steps: 2000,
             },
+            redeemer_index: 0,
         };
         let cbor = build_plutus_witness_set_cbor(&[w]);
 
