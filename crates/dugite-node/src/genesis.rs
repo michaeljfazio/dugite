@@ -3,6 +3,7 @@ use dugite_ledger::SlotConfig;
 use dugite_primitives::protocol_params::ProtocolParameters;
 use dugite_primitives::transaction::Rational;
 use dugite_primitives::value::Lovelace;
+use num_bigint::{BigInt, BigUint};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::Path;
@@ -1138,33 +1139,249 @@ pub struct AlonzoExPrices {
     pub pr_mem: AlonzoRational,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(untagged)]
-pub enum AlonzoRational {
-    Struct { numerator: u64, denominator: u64 },
-    Float(f64),
+/// An Alonzo genesis execution price: Haskell `NonNegativeInterval`, i.e.
+/// `BoundedRatio NonNegativeInterval Word64` in `[0, maxBound :: Word64]`,
+/// held as the exact reduced fraction.
+///
+/// The JSON value is read as its exact text (`RawValue`), never through
+/// `f64`, and parsed by Haskell's rules (cardano-ledger 95b369053fd3,
+/// `libs/cardano-ledger-core/src/Cardano/Ledger/BaseTypes.hs` lines 438-463):
+///
+/// ```haskell
+/// instance Bounded (BoundedRatio b Word64) => FromJSON (BoundedRatio b Word64) where
+///   parseJSON = \case
+///     rational@(Object _) -> parseWith fromRationalEither rational
+///     sci -> parseWith fromScientificBoundedRatioWord64 sci
+/// ```
+///
+/// A refused price is a refused genesis. The node must not start on a price
+/// that differs from the one Haskell would load, nor on one Haskell would not
+/// load at all. Reading through `f64` did both: `0.10000000000000000000001`
+/// loaded as 1/10 (Haskell: too precise), `18446744073709551615` was refused
+/// (Haskell: accepted), and `33333333333333334000000000000000` loaded as
+/// `3689348814741910323/200000`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "Box<serde_json::value::RawValue>")]
+pub struct AlonzoRational {
+    numerator: u64,
+    denominator: u64,
+}
+
+impl TryFrom<Box<serde_json::value::RawValue>> for AlonzoRational {
+    type Error = String;
+
+    fn try_from(raw: Box<serde_json::value::RawValue>) -> std::result::Result<Self, Self::Error> {
+        parse_bounded_ratio_word64(raw.get())
+    }
+}
+
+/// Haskell `FromJSON (BoundedRatio b Word64)` for `NonNegativeInterval`, on
+/// the exact JSON text of the value.
+fn parse_bounded_ratio_word64(text: &str) -> std::result::Result<AlonzoRational, String> {
+    let text = text.trim();
+    if text.starts_with('{') {
+        return parse_bounded_ratio_object(text);
+    }
+    let n = ExactDecimal::parse(text)
+        .ok_or_else(|| format!("Value is not a number: {text}"))?
+        .normalize();
+    // `fromScientificBoundedRatioWord64 (normalize -> sci)`:
+    //   | coeff < 0 = failWith "negative" sci
+    //   | exp10 <= 0 = do
+    //       when (exp10 < -maxDecimalsWord64) $ failWith "too precise" sci
+    //       fromRationalEither (coeff % (10 ^ negate exp10))
+    //   | otherwise = do
+    //       when (maxDecimalsWord64 < exp10) $ failWith "too big" sci
+    //       fromRationalEither (coeff * 10 ^ exp10 % 1)
+    // with `maxDecimalsWord64 = 19` (BaseTypes.hs 209-210). A zero coefficient
+    // normalises to 0e0, so -0 is 0.
+    if n.coeff == BigUint::ZERO {
+        return bounded_ratio(BigInt::ZERO, BigInt::from(1u8), text);
+    }
+    if n.negative {
+        return Err(format!("Value is negative: {text}"));
+    }
+    let coeff = BigInt::from(n.coeff);
+    if n.exp10 <= 0 {
+        if n.exp10 < -19 {
+            return Err(format!("Value is too precise: {text}"));
+        }
+        bounded_ratio(
+            coeff,
+            BigInt::from(10u8).pow(n.exp10.unsigned_abs() as u32),
+            text,
+        )
+    } else {
+        if n.exp10 > 19 {
+            return Err(format!("Value is too big: {text}"));
+        }
+        bounded_ratio(
+            coeff * BigInt::from(10u8).pow(n.exp10 as u32),
+            BigInt::from(1u8),
+            text,
+        )
+    }
+}
+
+/// The object spelling: aeson's `FromJSON (Ratio Integer)`
+///
+/// ```haskell
+/// objParser = withObject "Rational" $ \obj -> do
+///     numerator <- obj .: "numerator"
+///     denominator <- obj .: "denominator"
+///     if denominator == 0
+///     then fail "Ratio denominator was 0"
+///     else pure $ numerator % denominator
+/// ```
+///
+/// then `fromRationalEither` on the reduced fraction. Each field is an aeson
+/// `Integer` (`parseIntegral`): any JSON number whose value is integral
+/// (`1e3`, `1.0`, negatives), with the parsed exponent bounded to +-1024.
+fn parse_bounded_ratio_object(text: &str) -> std::result::Result<AlonzoRational, String> {
+    let fields: HashMap<String, Box<serde_json::value::RawValue>> =
+        serde_json::from_str(text).map_err(|e| format!("Rational object: {e}"))?;
+    let field = |name: &str| -> std::result::Result<BigInt, String> {
+        let raw = fields
+            .get(name)
+            .ok_or_else(|| format!("Rational object: key \"{name}\" not found"))?;
+        let raw = raw.get().trim();
+        let d = ExactDecimal::parse(raw)
+            .ok_or_else(|| format!("Rational {name}: expected Number, got {raw}"))?;
+        // `withBoundedScientific_`: the exponent as parsed, before normalising.
+        if d.exp10.abs() > 1024 {
+            return Err(format!(
+                "Rational {name}: found a number with exponent {}, but it must not be \
+                 greater than 1024 or less than -1024",
+                d.exp10
+            ));
+        }
+        // `floatingOrInteger`: integral after normalising, or refused.
+        let n = d.normalize();
+        if n.exp10 < 0 {
+            return Err(format!("Rational {name}: unexpected floating number {raw}"));
+        }
+        let magnitude = BigInt::from(n.coeff) * BigInt::from(10u8).pow(n.exp10 as u32);
+        Ok(if n.negative { -magnitude } else { magnitude })
+    };
+    let numerator = field("numerator")?;
+    let denominator = field("denominator")?;
+    if denominator == BigInt::ZERO {
+        return Err(format!("Ratio denominator was 0: {text}"));
+    }
+    bounded_ratio(numerator, denominator, text)
+}
+
+/// `n % d` (reduced, denominator positive), then Haskell `fromRationalEither`:
+/// `fromRationalBoundedRatio` refuses a numerator or denominator outside
+/// `Word64` (BaseTypes.hs 353-364), and `fromRatioBoundedRatio` a value outside
+/// `[0, maxBound % 1]`, which a `Word64` numerator over a positive `Word64`
+/// denominator already satisfies.
+fn bounded_ratio(n: BigInt, d: BigInt, text: &str) -> std::result::Result<AlonzoRational, String> {
+    let (mut n, mut d) = (n, d);
+    if d < BigInt::ZERO {
+        n = -n;
+        d = -d;
+    }
+    let g = gcd_bigint(n.magnitude().clone(), d.magnitude().clone());
+    if g > BigUint::from(1u8) {
+        let g = BigInt::from(g);
+        n /= &g;
+        d /= &g;
+    }
+    let out_of_bounds = || format!("Value is outside of bounds: {text}");
+    let numerator = u64::try_from(&n).map_err(|_| out_of_bounds())?;
+    let denominator = u64::try_from(&d).map_err(|_| out_of_bounds())?;
+    Ok(AlonzoRational {
+        numerator,
+        denominator,
+    })
+}
+
+fn gcd_bigint(mut a: BigUint, mut b: BigUint) -> BigUint {
+    while b != BigUint::ZERO {
+        let t = &a % &b;
+        a = b;
+        b = t;
+    }
+    a
+}
+
+/// A JSON number read exactly: `(-1)^negative * coeff * 10^exp10`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExactDecimal {
+    negative: bool,
+    coeff: BigUint,
+    exp10: i64,
+}
+
+impl ExactDecimal {
+    /// Parse JSON number text (`-? int (. frac)? ([eE] [+-]? digits)?`). The
+    /// exponent is `exp - len(frac)`, as aeson's parser builds the
+    /// `Scientific`. `None` for anything else, or an exponent beyond `i64`.
+    fn parse(s: &str) -> Option<Self> {
+        let (negative, rest) = match s.strip_prefix('-') {
+            Some(r) => (true, r),
+            None => (false, s),
+        };
+        let (mantissa, exp) = match rest.split_once(['e', 'E']) {
+            Some((m, e)) => {
+                let e = e.strip_prefix('+').unwrap_or(e);
+                (m, e.parse::<i64>().ok()?)
+            }
+            None => (rest, 0),
+        };
+        let (int_part, frac_part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+        if int_part.is_empty()
+            || !int_part.bytes().all(|c| c.is_ascii_digit())
+            || !frac_part.bytes().all(|c| c.is_ascii_digit())
+            || (mantissa.contains('.') && frac_part.is_empty())
+        {
+            return None;
+        }
+        let digits = format!("{int_part}{frac_part}");
+        let coeff = BigUint::parse_bytes(digits.as_bytes(), 10)?;
+        let exp10 = exp.checked_sub(i64::try_from(frac_part.len()).ok()?)?;
+        Some(ExactDecimal {
+            negative,
+            coeff,
+            exp10,
+        })
+    }
+
+    /// `Data.Scientific.normalize`: trailing zeros of the coefficient move into
+    /// the exponent; zero is `0e0`.
+    fn normalize(mut self) -> Self {
+        if self.coeff == BigUint::ZERO {
+            self.exp10 = 0;
+            self.negative = false;
+            return self;
+        }
+        let ten = BigUint::from(10u8);
+        while (&self.coeff % &ten) == BigUint::ZERO {
+            self.coeff /= &ten;
+            self.exp10 = self.exp10.saturating_add(1);
+        }
+        self
+    }
 }
 
 impl AlonzoRational {
+    // Read by the unit tests and by the genesis fuzz target, which compiles
+    // this file in directly; the node itself reads the two accessors below.
+    #[allow(dead_code)]
     pub fn to_rational(&self) -> Rational {
-        match self {
-            AlonzoRational::Struct {
-                numerator,
-                denominator,
-            } => Rational {
-                numerator: *numerator,
-                denominator: *denominator,
-            },
-            AlonzoRational::Float(f) => float_to_rational(*f),
+        Rational {
+            numerator: self.numerator,
+            denominator: self.denominator,
         }
     }
 
     pub fn numerator(&self) -> u64 {
-        self.to_rational().numerator
+        self.numerator
     }
 
     pub fn denominator(&self) -> u64 {
-        self.to_rational().denominator
+        self.denominator
     }
 }
 
@@ -1968,6 +2185,240 @@ mod float_to_rational_tests {
         assert_eq!(decimal_str_to_rational("-0.5"), None);
         assert_eq!(decimal_str_to_rational("abc"), None);
         assert_eq!(decimal_str_to_rational("0.1.2"), None);
+    }
+}
+
+#[cfg(test)]
+mod alonzo_price_bounds_tests {
+    use super::*;
+
+    /// An Alonzo genesis with the given JSON for both execution prices, loaded
+    /// through `AlonzoGenesis::load`, the entry point node startup uses.
+    fn load_with_prices(price_steps: &str, price_memory: &str) -> Result<AlonzoGenesis> {
+        let json = format!(
+            r#"{{
+                "lovelacePerUTxOWord": 34482,
+                "executionPrices": {{ "priceSteps": {price_steps}, "priceMemory": {price_memory} }},
+                "maxTxExUnits": {{ "exUnitsMem": 10000000, "exUnitsSteps": 10000000000 }},
+                "maxBlockExUnits": {{ "exUnitsMem": 50000000, "exUnitsSteps": 40000000000 }},
+                "maxValueSize": 5000,
+                "collateralPercentage": 150,
+                "maxCollateralInputs": 3,
+                "costModels": {{}}
+            }}"#
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("alonzo-genesis.json");
+        std::fs::write(&path, json).expect("write genesis");
+        AlonzoGenesis::load(&path)
+    }
+
+    fn refusal(price_memory: &str) -> String {
+        match load_with_prices("0.0000721", price_memory) {
+            Ok(g) => panic!(
+                "priceMemory {price_memory} must refuse the genesis, as Haskell's \
+                 FromJSON NonNegativeInterval does; it loaded as {}/{}",
+                g.execution_prices.pr_mem.numerator(),
+                g.execution_prices.pr_mem.denominator()
+            ),
+            Err(e) => format!("{e:#}"),
+        }
+    }
+
+    /// The nightly fuzz crash: an out-of-range float price loaded as a
+    /// DIFFERENT price (`3689348814741910323/200000`, about 1.8e13) instead of
+    /// being refused. Haskell: coefficient 33333333333333334 * 10^15 reduces to
+    /// a numerator above `maxBound :: Word64`, so `fromRationalEither` fails
+    /// with "outside of bounds".
+    #[test]
+    fn out_of_range_float_price_refuses_the_genesis() {
+        let err = refusal("33333333333333334000000000000000");
+        assert!(err.contains("outside of bounds"), "{err}");
+        assert!(err.contains("Failed to parse Alonzo genesis"), "{err}");
+    }
+
+    /// The fuzz artifact itself, verbatim: it must now fail to parse rather
+    /// than reach the conversion.
+    #[test]
+    fn fuzz_crash_artifact_no_longer_parses() {
+        let artifact = "[1\n, \t [5\n,33333333333333333333333333333339], \t [1\n,9], \t [1\n,9]\n,[1\n,9],9\n,0\n,9]\n";
+        let err = serde_json::from_str::<AlonzoGenesis>(artifact)
+            .expect_err("the crash artifact must be refused");
+        assert!(err.to_string().contains("outside of bounds"), "{err}");
+    }
+
+    /// `exp10 < -maxDecimalsWord64` is "too precise" in Haskell even when the
+    /// reduced fraction fits: 1.048576e-14 = 2^20 / 10^20 = 1/5^20. dugite
+    /// used to load it as 1/95367431640625.
+    #[test]
+    fn too_precise_float_price_refuses_the_genesis() {
+        let err = refusal("1.048576e-14");
+        assert!(err.contains("too precise"), "{err}");
+    }
+
+    /// `coeff < 0` is "negative"; dugite used to load -0.5 as 0/1.
+    #[test]
+    fn negative_float_price_refuses_the_genesis() {
+        let err = refusal("-0.5");
+        assert!(err.contains("negative"), "{err}");
+    }
+
+    /// aeson's `FromJSON (Ratio a)`: "Ratio denominator was 0".
+    #[test]
+    fn zero_denominator_price_refuses_the_genesis() {
+        let err = refusal(r#"{ "numerator": 577, "denominator": 0 }"#);
+        assert!(err.contains("denominator was 0"), "{err}");
+    }
+
+    /// The bounds check must not move an accepted price: mainnet's prices in
+    /// float spelling convert exactly as before, and the struct spelling is
+    /// untouched.
+    #[test]
+    fn mainnet_prices_still_load_exactly() {
+        for (steps, mem) in [
+            ("0.0000721", "0.0577"),
+            ("7.21e-5", "5.77e-2"),
+            (
+                r#"{ "numerator": 721, "denominator": 10000000 }"#,
+                r#"{ "numerator": 577, "denominator": 10000 }"#,
+            ),
+        ] {
+            let g = load_with_prices(steps, mem).expect("mainnet prices must load");
+            let s = g.execution_prices.pr_steps.to_rational();
+            let m = g.execution_prices.pr_mem.to_rational();
+            assert_eq!((s.numerator, s.denominator), (721, 10_000_000), "{steps}");
+            assert_eq!((m.numerator, m.denominator), (577, 10_000), "{mem}");
+        }
+        // Zero and the largest exactly-representable integer are in bounds.
+        let g = load_with_prices("0", "9007199254740992").expect("in bounds");
+        assert_eq!(g.execution_prices.pr_steps.to_rational().numerator, 0);
+        assert_eq!(
+            g.execution_prices.pr_mem.to_rational().numerator,
+            9_007_199_254_740_992
+        );
+    }
+
+    fn price(json: &str) -> std::result::Result<(u64, u64), String> {
+        serde_json::from_str::<AlonzoRational>(json)
+            .map(|r| (r.numerator(), r.denominator()))
+            .map_err(|e| e.to_string())
+    }
+
+    /// Haskell reads the price as an exact `Scientific`; reading it through
+    /// `f64` diverged in both directions. Each row is Haskell's verdict.
+    #[test]
+    fn number_prices_follow_haskell_exactly() {
+        let refused: &[(&str, &str)] = &[
+            // f64 rounded this to 0.1 and accepted 1/10.
+            ("0.10000000000000000000001", "too precise"),
+            // f64 underflowed to 0 and accepted 0/1.
+            ("1e-400", "too precise"),
+            // f64 rounded it into u64 range and accepted it.
+            ("1844674407370955161.7", "outside of bounds"),
+            ("33333333333333334000000000000000", "outside of bounds"),
+            ("1.048576e-14", "too precise"),
+            ("-0.5", "negative"),
+            ("1e20", "too big"),
+            ("\"0.5\"", "not a number"),
+        ];
+        for (json, why) in refused {
+            let err = price(json).expect_err(json);
+            assert!(err.contains(why), "{json}: {err}");
+        }
+        let accepted: &[(&str, (u64, u64))] = &[
+            // f64 could not hold it and refused.
+            ("18446744073709551615", (u64::MAX, 1)),
+            // f64 kept 17 significant digits of it.
+            (
+                "0.1234567890123456789",
+                (1_234_567_890_123_456_789, 10_000_000_000_000_000_000),
+            ),
+            ("0.0000721", (721, 10_000_000)),
+            ("0.0577", (577, 10_000)),
+            ("7.21e-5", (721, 10_000_000)),
+            ("5.77E-2", (577, 10_000)),
+            ("0", (0, 1)),
+            ("-0", (0, 1)),
+            ("0.0e5", (0, 1)),
+            ("1.8446744073709551615e19", (u64::MAX, 1)),
+            ("1e-19", (1, 10_000_000_000_000_000_000)),
+            ("1000000000000000000000e-20", (10, 1)),
+        ];
+        for (json, want) in accepted {
+            assert_eq!(
+                price(json).unwrap_or_else(|e| panic!("{json}: {e}")),
+                *want,
+                "{json}"
+            );
+        }
+    }
+
+    /// aeson's `FromJSON (Ratio Integer)` reads each field as an `Integer`,
+    /// reduces, then bounds-checks: wider than `u64/u64` on input.
+    #[test]
+    fn object_prices_follow_haskell_exactly() {
+        let accepted: &[(&str, (u64, u64))] = &[
+            (
+                r#"{"numerator":36893488147419103230,"denominator":10}"#,
+                (3689348814741910323, 1),
+            ),
+            (r#"{"numerator":-1,"denominator":-2}"#, (1, 2)),
+            (r#"{"numerator":1e3,"denominator":1}"#, (1000, 1)),
+            (r#"{"numerator":1.0,"denominator":2}"#, (1, 2)),
+            (r#"{"numerator":2,"denominator":4}"#, (1, 2)),
+            (
+                r#"{"numerator":721,"denominator":10000000}"#,
+                (721, 10_000_000),
+            ),
+            (
+                r#"{"denominator":10000,"numerator":577,"extra":true}"#,
+                (577, 10_000),
+            ),
+        ];
+        for (json, want) in accepted {
+            assert_eq!(
+                price(json).unwrap_or_else(|e| panic!("{json}: {e}")),
+                *want,
+                "{json}"
+            );
+        }
+        let refused: &[(&str, &str)] = &[
+            (r#"{"numerator":1,"denominator":0}"#, "denominator was 0"),
+            (r#"{"numerator":1,"denominator":-2}"#, "outside of bounds"),
+            (
+                r#"{"numerator":18446744073709551616,"denominator":1}"#,
+                "outside of bounds",
+            ),
+            (
+                r#"{"numerator":1.5,"denominator":2}"#,
+                "unexpected floating number",
+            ),
+            (
+                r#"{"numerator":1e1025,"denominator":1}"#,
+                "greater than 1024",
+            ),
+            (r#"{"numerator":"1","denominator":2}"#, "expected Number"),
+            (r#"{"numerator":1}"#, "\"denominator\" not found"),
+        ];
+        for (json, why) in refused {
+            let err = price(json).expect_err(json);
+            assert!(err.contains(why), "{json}: {err}");
+        }
+    }
+
+    /// Every network genesis shipped in `config/` still loads, with its prices.
+    #[test]
+    fn shipped_network_alonzo_genesis_files_still_load() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config");
+        for net in ["mainnet", "preprod", "preview"] {
+            let path = root.join(net).join("alonzo-genesis.json");
+            let g = AlonzoGenesis::load(&path)
+                .unwrap_or_else(|e| panic!("{net} alonzo genesis must load: {e:#}"));
+            let s = g.execution_prices.pr_steps.to_rational();
+            let m = g.execution_prices.pr_mem.to_rational();
+            assert_eq!((s.numerator, s.denominator), (721, 10_000_000), "{net}");
+            assert_eq!((m.numerator, m.denominator), (577, 10_000), "{net}");
+        }
     }
 }
 

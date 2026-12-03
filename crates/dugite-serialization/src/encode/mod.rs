@@ -41,8 +41,9 @@ pub use script::{
 };
 pub use transaction::{
     compute_transaction_hash, compute_transaction_hash_from_tx, encode_auxiliary_data,
-    encode_datums, encode_dijkstra_transaction, encode_ledger_transaction_output, encode_redeemers,
-    encode_transaction, encode_transaction_body, encode_transaction_output, encode_witness_set,
+    encode_auxiliary_data_for_era, encode_datums, encode_dijkstra_transaction,
+    encode_ledger_transaction_output, encode_redeemers, encode_transaction,
+    encode_transaction_body, encode_transaction_output, encode_witness_set,
 };
 pub use value::encode_value;
 
