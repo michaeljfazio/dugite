@@ -4755,7 +4755,8 @@ mod tests {
     }
 
     /// The header bounds recorded in the secondary index are those of the whole header, also when
-    /// the header or its body is an indefinite-length record (`9f <fields> ff`).
+    /// the header or its body is an indefinite-length record (`9f <fields> ff`, or the Praos
+    /// `RecD` header `9f ff <body> <sig>`, which ends a structural walk at the `9f ff`).
     #[test]
     fn header_bounds_cover_the_whole_header_in_every_indefinite_form() {
         fn unhex(s: &str) -> Vec<u8> {
@@ -4778,8 +4779,13 @@ mod tests {
                     .unwrap();
             let body = &header[1..1 + body_len];
             let sig = &header[1 + body_len..];
+            let tpraos = body[0] == 0x8f;
             let fields = &body[1..];
-            let (open, close): (&[u8], &[u8]) = (&[0x9f], &[0xff]);
+            let (open, close): (&[u8], &[u8]) = if tpraos {
+                (&[0x9f], &[0xff])
+            } else {
+                (&[0x9f, 0xff], &[])
+            };
             let indef_body = [&[0x9f][..], fields, &[0xff]].concat();
             let headers = [
                 header.to_vec(),

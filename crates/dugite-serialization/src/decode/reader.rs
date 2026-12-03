@@ -375,9 +375,10 @@ impl<'b> Reader<'b> {
     /// `9f ff <fields>` does not.
     ///
     /// Types: the Mary value pair, `ExUnits`, `Prices`, `GovActionId`, `VotingProcedure`,
-    /// `ProposalProcedure`, `Constitution`, `Anchor` (all version-gated at 12), and the
-    /// pre-Conway `Update` and `ShelleyTx` plus the Praos `HeaderBody` and `HeaderRaw`
-    /// (`RecD` at every version).
+    /// `ProposalProcedure`, `Constitution`, `Anchor` and the Praos `HeaderRaw` (cardano-protocol
+    /// 0.2.0.2, node 11.2.3), all version-gated at 12, and the pre-Conway `Update` and
+    /// `ShelleyTx` (`RecD` at every version). The Praos `HeaderBody` is NOT `RecD`: it is a
+    /// field-reading `decodeRecordNamed` at every version.
     pub fn read_recd_header(&mut self, name: &str, n: u64) -> Result<bool, SerializationError> {
         self.read_recd_header_at(name, n, self.decoder_version)
     }
