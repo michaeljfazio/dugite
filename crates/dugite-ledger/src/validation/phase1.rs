@@ -483,7 +483,7 @@ pub(crate) fn native_scripts_provided(
 ///   rejects with MissingScriptWitnesses; a re-encode finds hash(S) and would
 ///   accept. Leaving these scripts out turns a canonical sub-tx witness script
 ///   into a false rejection until #1289 keeps the original bytes.
-/// - Sub-transaction PLUTUS scripts (#1286). The top-level Plutus pipeline
+/// - Sub-transaction PLUTUS scripts, for a TOP-level need. The top-level Plutus pipeline
 ///   (script versions, redeemer purposes, the has-Plutus gate) reads only
 ///   top-level scripts. Counting them would accept a Plutus-locked input with
 ///   no redeemer and no execution.
@@ -564,6 +564,204 @@ pub(crate) fn failed_native_script_hashes(
     } else {
         None
     };
+    failing_native_scripts_among(tx, &provided, needed.as_ref())
+}
+
+/// The script hashes one Dijkstra sub-transaction NEEDS: Haskell's
+/// `getDijkstraScriptsNeeded utxo (subTx ^. bodyTxL)` (`eras/dijkstra/impl/src/
+/// Cardano/Ledger/Dijkstra/UTxO.hs:171-181`, cardano-ledger a88b60bd), the same
+/// purposes [`script_hashes_needed`] computes for a top-level body, over the
+/// sub-transaction's OWN fields. `mkDijkstraStAnnSubTx` computes it against the
+/// ledger's UTxO before the transaction (`Dijkstra.hs:177`), so an input
+/// produced by a sibling sub-transaction resolves to nothing and needs nothing.
+pub(crate) fn sub_tx_script_hashes_needed(
+    sub: &dugite_primitives::transaction::SubTransaction,
+    utxo_set: &dyn UtxoLookup,
+) -> HashSet<Hash28> {
+    let envelope = Transaction {
+        hash: sub.tx_id,
+        era: Era::Dijkstra,
+        body: dugite_primitives::transaction::TransactionBody {
+            inputs: sub.inputs.clone(),
+            withdrawals: sub.withdrawals.clone(),
+            certificates: sub.certificates.clone(),
+            mint: sub.mint.clone(),
+            voting_procedures: sub.voting_procedures.clone(),
+            proposal_procedures: sub.proposal_procedures.clone(),
+            guards: sub.guards.clone(),
+            ..Default::default()
+        },
+        witness_set: Default::default(),
+        is_valid: true,
+        auxiliary_data: None,
+        raw_cbor: None,
+        raw_body_cbor: None,
+        raw_witness_cbor: None,
+    };
+    script_hashes_needed(&envelope, utxo_set)
+}
+
+/// Every script hash needed by any of a Dijkstra transaction's
+/// sub-transactions: the `scriptsNeededStAnnTx <$> subStAnnTxs` half of
+/// `allScriptHashesNeeded` (`Dijkstra/Rules/Utxow.hs:242-246`). Empty before
+/// Dijkstra.
+pub(crate) fn sub_txs_script_hashes_needed(
+    tx: &Transaction,
+    utxo_set: &dyn UtxoLookup,
+) -> HashSet<Hash28> {
+    let mut needed = HashSet::new();
+    if tx.era < Era::Dijkstra {
+        return needed;
+    }
+    for sub in &tx.body.sub_transactions {
+        needed.extend(sub_tx_script_hashes_needed(sub, utxo_set));
+    }
+    needed
+}
+
+/// The hashes of the scripts in the sub-transactions' WITNESS sets: the
+/// `foldMap (Map.keysSet . (^. witsTxL . scriptTxWitsL)) subTxs` half of
+/// `witnessScripts` (`Dijkstra/Rules/Utxow.hs:253-255`). Empty before Dijkstra.
+///
+/// A native script is hashed over a RE-ENCODE: a sub-transaction keeps no raw
+/// witness CBOR (#1289), whereas Haskell hashes `originalBytes`. The two agree
+/// for every canonically encoded script.
+pub(crate) fn sub_txs_witness_script_hashes(tx: &Transaction) -> HashSet<Hash28> {
+    let mut hashes = HashSet::new();
+    if tx.era < Era::Dijkstra {
+        return hashes;
+    }
+    for sub in &tx.body.sub_transactions {
+        let ws = &sub.witness_set;
+        for ns in &ws.native_scripts {
+            hashes.insert(super::scripts::native_script_hash(ns, None));
+        }
+        for s in &ws.plutus_v1_scripts {
+            hashes.insert(dugite_primitives::hash::blake2b_224_tagged(1, s));
+        }
+        for s in &ws.plutus_v2_scripts {
+            hashes.insert(dugite_primitives::hash::blake2b_224_tagged(2, s));
+        }
+        for s in &ws.plutus_v3_scripts {
+            hashes.insert(dugite_primitives::hash::blake2b_224_tagged(3, s));
+        }
+    }
+    hashes
+}
+
+/// The hashes of the reference scripts (every language) on the
+/// sub-transactions' spending and reference inputs, looked up in the original
+/// UTxO: the sub-transaction half of `allRefScriptInputs`
+/// (`Dijkstra/Rules/Utxow.hs:256-265`). Empty before Dijkstra.
+pub(crate) fn sub_txs_reference_script_hashes(
+    tx: &Transaction,
+    utxo_set: &dyn UtxoLookup,
+) -> HashSet<Hash28> {
+    let mut hashes = HashSet::new();
+    if tx.era < Era::Dijkstra {
+        return hashes;
+    }
+    for sub in &tx.body.sub_transactions {
+        for input in sub.reference_inputs.iter().chain(sub.inputs.iter()) {
+            if let Some(utxo) = utxo_set.lookup(input) {
+                if let Some(script_ref) = &utxo.script_ref {
+                    hashes.insert(super::scripts::compute_script_ref_hash(script_ref));
+                }
+            }
+        }
+    }
+    hashes
+}
+
+/// The native scripts a Dijkstra SUB-transaction's own UTXOW evaluates from.
+///
+/// `mkDijkstraStAnnSubTx` is handed the TOP-level `scriptsProvided`
+/// (`eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra.hs:123, 130, 174, 194`,
+/// cardano-ledger a88b60bd), which `getDijkstraScriptsProvided`
+/// (`Dijkstra/UTxO.hs:150-169`) aggregates over the parent and EVERY
+/// sub-transaction. `dijkstraSubUtxowTransition` runs
+/// `validateFailedBabbageScripts tx scriptsProvided scriptHashesNeeded` with it
+/// (`Dijkstra/Rules/SubUtxow.hs:230-234`). So a native script the PARENT (or a
+/// sibling) supplies for a sub-transaction's need is evaluated at the sub
+/// level, against the sub-transaction's own signers, interval and guards.
+///
+/// This is [`native_scripts_provided`] for the parent (its witness set over the
+/// original bytes, its reference scripts, every sub-transaction's native
+/// reference scripts) plus every sub-transaction's witness native scripts,
+/// hashed over a re-encode (#1289).
+pub(crate) fn dijkstra_sub_level_native_scripts_provided(
+    tx: &Transaction,
+    utxo_set: &dyn UtxoLookup,
+) -> BTreeMap<Hash28, NativeScript> {
+    let mut provided = native_scripts_provided(tx, utxo_set);
+    for sub in &tx.body.sub_transactions {
+        for ns in &sub.witness_set.native_scripts {
+            provided
+                .entry(super::scripts::native_script_hash(ns, None))
+                .or_insert_with(|| ns.clone());
+        }
+    }
+    provided
+}
+
+/// The hashes of every PLUTUS script a Dijkstra transaction provides at any
+/// level: the parent's and every sub-transaction's witness Plutus scripts, and
+/// the Plutus reference scripts on the parent's and every sub-transaction's
+/// spending and reference inputs (the Plutus part of
+/// `getDijkstraScriptsProvided`, `Dijkstra/UTxO.hs:150-169`).
+pub(crate) fn dijkstra_aggregate_plutus_script_hashes(
+    tx: &Transaction,
+    utxo_set: &dyn UtxoLookup,
+) -> HashSet<Hash28> {
+    let mut hashes = HashSet::new();
+    let mut add_wits = |ws: &dugite_primitives::transaction::TransactionWitnessSet| {
+        for s in &ws.plutus_v1_scripts {
+            hashes.insert(dugite_primitives::hash::blake2b_224_tagged(1, s));
+        }
+        for s in &ws.plutus_v2_scripts {
+            hashes.insert(dugite_primitives::hash::blake2b_224_tagged(2, s));
+        }
+        for s in &ws.plutus_v3_scripts {
+            hashes.insert(dugite_primitives::hash::blake2b_224_tagged(3, s));
+        }
+    };
+    add_wits(&tx.witness_set);
+    for sub in &tx.body.sub_transactions {
+        add_wits(&sub.witness_set);
+    }
+    let inputs = tx
+        .body
+        .inputs
+        .iter()
+        .chain(tx.body.reference_inputs.iter())
+        .chain(
+            tx.body
+                .sub_transactions
+                .iter()
+                .flat_map(|s| s.inputs.iter().chain(s.reference_inputs.iter())),
+        );
+    for input in inputs {
+        if let Some(utxo) = utxo_set.lookup(input) {
+            if let Some(script_ref) = &utxo.script_ref {
+                if !matches!(script_ref, ScriptRef::NativeScript { .. }) {
+                    hashes.insert(super::scripts::compute_script_ref_hash(script_ref));
+                }
+            }
+        }
+    }
+    hashes
+}
+
+/// The hashes, in ascending order, of the native scripts in `provided` that
+/// are NEEDED (`needed`, or every provided script when `None`) and fail when
+/// evaluated against `tx`'s vkey witnesses, validity interval and guards. The
+/// core of [`failed_native_script_hashes`], shared with the Dijkstra
+/// sub-transaction rule, whose provided set is the aggregate one.
+pub(crate) fn failing_native_scripts_among(
+    tx: &Transaction,
+    provided: &BTreeMap<Hash28, NativeScript>,
+    needed: Option<&HashSet<Hash28>>,
+) -> Vec<Hash28> {
     let signers: HashSet<Hash32> = tx
         .witness_set
         .vkey_witnesses
@@ -580,7 +778,7 @@ pub(crate) fn failed_native_script_hashes(
     // order: the order of Haskell's `Set ScriptHash`.
     provided
         .iter()
-        .filter(|(hash, _)| needed.as_ref().is_none_or(|n| n.contains(hash)))
+        .filter(|(hash, _)| needed.is_none_or(|n| n.contains(hash)))
         .filter(|(_, script)| {
             !evaluate_native_script_with_guards(
                 script,
@@ -2489,6 +2687,48 @@ pub(super) fn run_phase1_rules(
                 if !available_script_hashes.contains(h) {
                     errors.push(ValidationError::MissingScriptWitness(h.to_hex()));
                 }
+            }
+        }
+
+        // The SUB-TRANSACTIONS' needed scripts (#1286). Dijkstra's UTXOW checks
+        // missing scripts ONCE, over every level (`dijkstraUtxowTransition`,
+        // `eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/Rules/Utxow.hs:241-266`,
+        // cardano-ledger a88b60bd, identical in f649f975 and 95b369053fd3 but for
+        // the helper's name):
+        //
+        //   allScriptHashesNeeded = Set.unions $ topScriptHashesNeeded
+        //       : (getScriptsHashesNeeded . scriptsNeededStAnnTx <$> subStAnnTxs)
+        //   witnessScripts = Map.keysSet (tx ^. witsTxL . scriptTxWitsL)
+        //       <> foldMap (Map.keysSet . (^. witsTxL . scriptTxWitsL)) subTxs
+        //   allRefScriptInputs = <top ref inputs> <> <top inputs>
+        //       <> foldMap (<sub ref inputs> <> <sub inputs>) subTxs
+        //   refScripts = Map.keysSet $ getReferenceScripts originalUtxo allRefScriptInputs
+        //   runTest $ Babbage.babbageMissingScripts pp allScriptHashesNeeded refScripts witnessScripts
+        //
+        // `dijkstraSubUtxowTransition` (`Rules/SubUtxow.hs:219-259`) has NO
+        // missing-script test: the sub-transactions' needs are reported here, by
+        // the top-level UTXOW, as `MissingScriptWitnessesUTXOW`, and any level's
+        // script satisfies any level's need. The top-level needs are checked
+        // per purpose above; this adds every hash only a sub-transaction needs.
+        //
+        // Provided here is everything Haskell's `refScripts ∪ witnessScripts`
+        // holds, with a sub-transaction's witness NATIVE script hashed over a
+        // re-encode (#1289). A sub-transaction's PLUTUS script satisfies the
+        // need here as in Haskell; `apply_sub_transactions` then refuses the
+        // sub-transaction, because dugite does not run sub-transaction Plutus.
+        if tx.era >= Era::Dijkstra && !body.sub_transactions.is_empty() {
+            let top_needed = script_hashes_needed(tx, utxo_set);
+            let mut provided = available_script_hashes.clone();
+            provided.extend(sub_txs_reference_script_hashes(tx, utxo_set));
+            provided.extend(sub_txs_witness_script_hashes(tx));
+            let mut missing: Vec<Hash28> = sub_txs_script_hashes_needed(tx, utxo_set)
+                .into_iter()
+                .filter(|h| !top_needed.contains(h) && !provided.contains(h))
+                .collect();
+            // Ascending: the order of Haskell's `Set ScriptHash`.
+            missing.sort();
+            for h in missing {
+                errors.push(ValidationError::MissingScriptWitness(h.to_hex()));
             }
         }
     }

@@ -695,6 +695,14 @@ fn apply_sub_transactions(
     let mut working_certs = certs.clone();
     let mut working_gov = gov.clone();
 
+    // Every script any level provides, from the original UTxO (#1286): the
+    // native ones each sub-tx evaluates from (SubScriptWitnessNotValidatingUTXOW
+    // below), and the Plutus ones a sub-tx may not need (the guard below).
+    let aggregate_native_provided =
+        crate::validation::dijkstra_sub_level_native_scripts_provided(tx, &utxo.utxo_set);
+    let aggregate_plutus_provided =
+        crate::validation::dijkstra_aggregate_plutus_script_hashes(tx, &utxo.utxo_set);
+
     // ---- Pass 1: validate (no mutation of the REAL `certs`/`gov`/`utxo` —
     // only `working_certs`/`working_gov` and the small UTXO `overlay`
     // below change) --------------------------------------------------------
@@ -736,6 +744,40 @@ fn apply_sub_transactions(
                 sub.tx_id.to_hex(),
                 tx.hash.to_hex()
             )));
+        }
+
+        // Fail-closed guard (#1286): a sub-tx that needs a script which some
+        // level provides only as PLUTUS. Haskell's top-level missing-script
+        // test counts it (`Dijkstra/Rules/Utxow.hs:241-266`), then the sub-tx's
+        // own UTXOW requires a redeemer for it (`hasExactSetOfRedeemers`,
+        // `Rules/SubUtxow.hs:248`) and phase 2 runs it. dugite models neither
+        // sub-tx redeemers nor sub-tx phase 2, so accepting it would authorise
+        // the purpose on the script's presence alone. Refuse it instead; this
+        // is a deliberate rejection of a tx Haskell may accept, never the
+        // reverse.
+        {
+            let sub_needed = crate::validation::sub_tx_script_hashes_needed(sub, &utxo.utxo_set);
+            let mut plutus_needed: Vec<Hash28> = sub_needed
+                .iter()
+                .filter(|h| {
+                    aggregate_plutus_provided.contains(*h)
+                        && !aggregate_native_provided.contains_key(*h)
+                })
+                .copied()
+                .collect();
+            if !plutus_needed.is_empty() {
+                plutus_needed.sort();
+                let hex: Vec<String> = plutus_needed.iter().map(|h| h.to_hex()).collect();
+                return Err(LedgerError::InvalidTransaction(format!(
+                    "SubPlutusScriptsNotYetSupported: sub-tx {} of parent {} needs Plutus \
+                     scripts {:?}; dugite does not check sub-tx redeemers or run sub-tx \
+                     Plutus scripts, so it refuses the sub-tx rather than accept it \
+                     unexecuted — aborting the ENTIRE top-level tx",
+                    sub.tx_id.to_hex(),
+                    tx.hash.to_hex(),
+                    hex
+                )));
+            }
         }
 
         // SubInputSetEmptyUTxO (SubUtxo.hs tag 3).
@@ -961,14 +1003,24 @@ fn apply_sub_transactions(
         // tx's own effects. A sub-tx cannot mint, vote or propose in dugite
         // (rejected above), so spending, withdrawing, certifying and guarding
         // are its only purposes.
+        //
+        // The PROVIDED set is the aggregate one (#1286): `mkDijkstraStAnnSubTx`
+        // receives the top-level `scriptsProvided` (`eras/dijkstra/impl/src/
+        // Cardano/Ledger/Dijkstra.hs:123, 130, 194`, cardano-ledger a88b60bd),
+        // so a native script the parent or a sibling supplies for this
+        // sub-tx's need is evaluated here, against this sub-tx's signers.
         {
             let mut native_envelope = envelope.clone();
             native_envelope.body.reference_inputs = sub.reference_inputs.clone();
             native_envelope.body.guards = sub.guards.clone();
             native_envelope.body.ttl = sub.ttl;
             native_envelope.body.validity_interval_start = sub.validity_interval_start;
-            let failed =
-                crate::validation::failed_native_script_hashes(&native_envelope, &utxo.utxo_set);
+            let sub_needed = crate::validation::sub_tx_script_hashes_needed(sub, &utxo.utxo_set);
+            let failed = crate::validation::failing_native_scripts_among(
+                &native_envelope,
+                &aggregate_native_provided,
+                Some(&sub_needed),
+            );
             if !failed.is_empty() {
                 let failed_hex: Vec<String> = failed.iter().map(|h| h.to_hex()).collect();
                 return Err(LedgerError::InvalidTransaction(format!(
