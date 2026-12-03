@@ -398,13 +398,19 @@ impl Node {
             )
         };
         for candidate in candidates.into_iter().filter(|c| c.slot <= target_slot) {
-            let snapshot = match dugite_ledger::LedgerState::load_snapshot(&candidate.path) {
+            let mut snapshot = match dugite_ledger::LedgerState::load_snapshot(&candidate.path) {
                 Ok(snapshot) => snapshot,
                 Err(e) => {
                     warn!(snapshot = %candidate.path.display(), "Failed to load ledger snapshot: {e}");
                     continue;
                 }
             };
+            // The loader leaves a missing pool deposit missing (only the
+            // genesis tells a genesis pool from an imported zero); a snapshot
+            // written before every pool recorded one must be repaired here as
+            // it is at startup, or the next retirement of that pool fails
+            // closed in the middle of a fork switch.
+            Self::repair_missing_pool_deposits(&mut snapshot, self.shelley_genesis.as_ref());
             if !candidate.matches(&snapshot.tip.point) {
                 warn!(
                     snapshot = %candidate.path.display(),
