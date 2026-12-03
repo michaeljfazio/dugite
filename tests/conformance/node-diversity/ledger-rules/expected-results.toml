@@ -116,13 +116,6 @@ class = "ledger-rules: MultiAssetNotConserved degrades to the generic ConwayMemp
 issue = 1142
 
 [[entry]]
-id = "00127"
-expected = "WrongNetworkInTxBody"
-observed = "unmapped:ConwayMempoolFailure (generic fallback, text: \"transaction validation failed\"; ledger: NetworkMismatch)"
-class = "ledger-rules: NetworkMismatch and RedeemerIndexOutOfRange become the generic fallback on the wire"
-issue = 1180
-
-[[entry]]
 id = "00202"
 expected = "ProposalCantFollow"
 observed = "unmapped:ConwayMempoolFailure (generic fallback, text: \"transaction validation failed\"; ledger: ProposalCantFollow)"

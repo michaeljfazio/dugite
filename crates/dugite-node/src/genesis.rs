@@ -513,11 +513,50 @@ impl ByronGenesis {
 // Shelley genesis
 // ──────────────────────────────────────────────────────────────────────────
 
+/// The ledger's network (Haskell `Globals.networkId`): the Shelley genesis
+/// `networkId` (cardano-node's `sgNetworkId`) when there is a genesis, else
+/// derived from the magic (only mainnet's magic is Mainnet). Block apply and
+/// the mempool validators all take the network from here.
+pub fn ledger_network_id(
+    shelley_genesis: Option<&ShelleyGenesis>,
+    network_magic: u64,
+) -> dugite_primitives::network::NetworkId {
+    use dugite_primitives::network::NetworkId;
+    match shelley_genesis {
+        // Loading admits only "Mainnet" and "Testnet" (`deserialize_network_id`).
+        Some(g) if g.network_id == "Mainnet" => NetworkId::Mainnet,
+        Some(_) => NetworkId::Testnet,
+        None if network_magic == NetworkId::Mainnet.magic() => NetworkId::Mainnet,
+        None => NetworkId::Testnet,
+    }
+}
+
+/// The Shelley genesis `networkId` is Haskell's `Network`, whose JSON instance
+/// is the generic one for two nullary constructors: exactly `"Testnet"` or
+/// `"Mainnet"` (cardano-ledger 95b369053fd3,
+/// `libs/cardano-ledger-core/src/Cardano/Ledger/BaseTypes.hs` L885-888:
+/// `data Network = Testnet | Mainnet deriving (..., ToJSON, FromJSON, ...)`).
+/// cardano-node refuses any other value at genesis load, so dugite does too
+/// rather than guess a network from the magic.
+fn deserialize_network_id<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let s = String::deserialize(deserializer)?;
+    match s.as_str() {
+        "Mainnet" | "Testnet" => Ok(s),
+        other => Err(serde::de::Error::custom(format!(
+            "networkId must be \"Mainnet\" or \"Testnet\", got {other:?}"
+        ))),
+    }
+}
+
 /// Shelley genesis configuration (compatible with cardano-node shelley-genesis.json)
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShelleyGenesis {
     pub network_magic: u64,
+    #[serde(deserialize_with = "deserialize_network_id")]
     pub network_id: String,
     pub system_start: String,
     pub active_slots_coeff: f64,
@@ -2873,6 +2912,40 @@ mod tests {
         assert_eq!(pp.n_opt, 150);
         assert_eq!(pp.min_pool_cost, Lovelace(340000000));
         assert_eq!(pp.max_block_body_size, 65536);
+
+        // The ledger's network is the genesis `networkId`, whatever the magic.
+        use dugite_primitives::network::NetworkId;
+        assert_eq!(ledger_network_id(Some(&genesis), 2), NetworkId::Testnet);
+        let mut private_mainnet = genesis.clone();
+        private_mainnet.network_id = "Mainnet".to_string();
+        assert_eq!(
+            ledger_network_id(Some(&private_mainnet), 42),
+            NetworkId::Mainnet,
+            "a private network whose genesis says Mainnet is a Mainnet ledger"
+        );
+        let mut testnet_on_mainnet_magic = genesis.clone();
+        testnet_on_mainnet_magic.network_id = "Testnet".to_string();
+        assert_eq!(
+            ledger_network_id(Some(&testnet_on_mainnet_magic), 764_824_073),
+            NetworkId::Testnet
+        );
+        // No genesis: the magic decides (only mainnet's is Mainnet).
+        assert_eq!(ledger_network_id(None, 764_824_073), NetworkId::Mainnet);
+        assert_eq!(ledger_network_id(None, 1), NetworkId::Testnet);
+
+        // Any other `networkId` is a genesis-load error, as in cardano-node.
+        for bad in ["Preprod", "mainnet", "testnet", ""] {
+            let json = json.replace(
+                r#""networkId": "Testnet""#,
+                &format!(r#""networkId": "{bad}""#),
+            );
+            let err = serde_json::from_str::<ShelleyGenesis>(&json)
+                .expect_err(&format!("networkId {bad:?} must be refused"));
+            assert!(
+                err.to_string().contains("networkId must be"),
+                "{bad:?}: {err}"
+            );
+        }
     }
 
     #[test]

@@ -1953,4 +1953,94 @@ mod tests {
         let (measured, _) = submit_collateral_return_of_policies(policies, u64::MAX);
         measured - 1
     }
+
+    /// A mempool submission of a body tagged network_id=1 (Mainnet) to a node
+    /// started from the preprod Shelley genesis (`networkId: "Testnet"`) is
+    /// refused with `WrongNetworkInTxBody`. The validator's network is built
+    /// with the same `ledger_network_id(genesis, magic)` call the node uses for
+    /// its N2C and N2N validators.
+    ///
+    /// cardano-ledger Alonzo/Rules/Utxo.hs `validateWrongNetworkInTxBody`:
+    /// `failureUnless (maybe True (== netId) bodyNetId) $ WrongNetworkInTxBody`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn validate_tx_refuses_a_mainnet_body_on_a_preprod_genesis_node() {
+        use dugite_primitives::network::NetworkId;
+
+        let genesis_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../config/preprod/shelley-genesis.json");
+        let (preprod, _) =
+            crate::genesis::ShelleyGenesis::load_with_hash(&genesis_path).expect("preprod genesis");
+        let network = crate::genesis::ledger_network_id(Some(&preprod), 1);
+        assert_eq!(network, NetworkId::Testnet);
+
+        let mut params = ProtocolParameters::mainnet_defaults();
+        params.protocol_version_major = 10;
+        let mut ledger_state = LedgerState::new(params.clone());
+        ledger_state.epochs.protocol_params = params;
+        let input = txin(0x41);
+        ledger_state
+            .utxo
+            .utxo_set
+            .insert(input.clone(), txout(10_000_000));
+        let ledger = Arc::new(RwLock::new(ledger_state));
+        let validator = LedgerTxValidator {
+            ledger,
+            slot_config: dugite_ledger::plutus::SlotConfig {
+                zero_time: 0,
+                zero_slot: 0,
+                slot_length: 1000,
+                safe_zone_horizon_slot: None,
+            },
+            metrics: Arc::new(crate::metrics::NodeMetrics::new()),
+            mempool: None,
+            network,
+            era_history: Arc::new(RwLock::new(conway_era_history_for_test())),
+        };
+
+        let tx_with_network_id = |network_id: Option<u8>| {
+            let mut tx =
+                dugite_serialization::decode_transaction(6, &minimal_decodable_conway_tx_bytes())
+                    .expect("decode");
+            tx.body.inputs = vec![input.clone()];
+            tx.body.outputs = vec![dugite_primitives::transaction::TransactionOutput {
+                address: dugite_primitives::address::Address::from_bytes(&[0x60u8; 29])
+                    .expect("testnet enterprise address"),
+                ..txout(9_800_000)
+            }];
+            tx.body.fee = Lovelace(200_000);
+            tx.body.network_id = network_id;
+            dugite_serialization::encode_transaction(&tx)
+        };
+
+        // The body also lacks a witness, so the verdict is a `Multiple`; the
+        // check is that this rule is among the failures, as Haskell reports it.
+        let wrong_network_in_body = |r: &Result<(), TxValidationError>| match r {
+            Err(TxValidationError::Multiple(errs)) => errs.iter().any(|e| {
+                matches!(
+                    e,
+                    TxValidationError::WrongNetworkInTxBody {
+                        expected: 0,
+                        supplied: 1
+                    }
+                )
+            }),
+            Err(TxValidationError::WrongNetworkInTxBody {
+                expected: 0,
+                supplied: 1,
+            }) => true,
+            _ => false,
+        };
+        let mainnet = validator.validate_tx(6, &tx_with_network_id(Some(1)));
+        assert!(
+            wrong_network_in_body(&mainnet),
+            "a network_id=1 body on a preprod node must be refused, got {mainnet:?}"
+        );
+        // Control: the same body tagged for the node's own network does not
+        // fail this rule.
+        let testnet = validator.validate_tx(6, &tx_with_network_id(Some(0)));
+        assert!(
+            !wrong_network_in_body(&testnet),
+            "a network_id=0 body must not fail WrongNetworkInTxBody, got {testnet:?}"
+        );
+    }
 }

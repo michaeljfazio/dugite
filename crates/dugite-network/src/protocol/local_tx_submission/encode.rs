@@ -260,6 +260,19 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
             });
         }
 
+        // Tag 16: WrongNetworkInTxBody — [expected, supplied] (flattened, swapped).
+        //
+        // cardano-ledger 95b369053fd3 `Conway/Rules/Utxo.hs` L342:
+        //   `WrongNetworkInTxBody mm -> Sum (WrongNetworkInTxBody . unswapMismatch) 16
+        //      !> ToGroup (swapMismatch mm)`
+        // `Network` encodes as its word8 (0 = Testnet, 1 = Mainnet).
+        TxValidationError::WrongNetworkInTxBody { expected, supplied } => {
+            encode_utxo_failure(enc, 16, |enc| {
+                enc.u8(*expected).expect("infallible");
+                enc.u8(*supplied).expect("infallible");
+            });
+        }
+
         // Tag 18: TooManyCollateralInputs — [max_allowed, actual_count] (swapped)
         TxValidationError::TooManyCollateralInputs { max, actual } => {
             encode_utxo_failure(enc, 18, |enc| {
@@ -3040,6 +3053,23 @@ mod tests {
             },
             &want,
             "WrongNetwork",
+        );
+    }
+
+    /// `WrongNetworkInTxBody` is Conway UTXO tag 16, `ToGroup (swapMismatch
+    /// mm)`: flattened, arity 3, the ledger's (expected) network FIRST and the
+    /// body's (supplied) network second.
+    #[test]
+    fn golden_wrong_network_in_tx_body_is_utxo_tag_16_expected_first() {
+        // Preprod ledger (0), body declares mainnet (1):
+        // [1, [0, [16, 0, 1]]]
+        assert_ledger_bytes(
+            &TxValidationError::WrongNetworkInTxBody {
+                expected: 0,
+                supplied: 1,
+            },
+            &[0x82, 0x01, 0x82, 0x00, 0x83, 0x10, 0x00, 0x01],
+            "WrongNetworkInTxBody",
         );
     }
 

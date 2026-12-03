@@ -12375,13 +12375,15 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Pool registration: reward account network (`WrongNetworkInTxBody`)
+    // Pool registration: reward account network. Haskell compares it with
+    // the LEDGER's network (`WrongNetworkPOOL`), never with the body's
+    // network id, which is compared with the ledger's (`WrongNetworkInTxBody`).
     // -----------------------------------------------------------------------
 
     #[test]
     fn test_pool_reward_account_wrong_network_rejected() {
-        // A pool registration with a testnet reward account in a mainnet tx
-        // (tx.body.network_id = 1) must be rejected.
+        // A pool registration with a testnet reward account, in a mainnet tx
+        // on a mainnet ledger, is rejected with `WrongNetworkPOOL`.
         let pool_id = Hash28::from_bytes([0xD0u8; 28]);
         let params = ProtocolParameters::mainnet_defaults();
 
@@ -12430,14 +12432,14 @@ mod tests {
             None,
             None,
             None,
-            None, // registered_dreps
-            None, // registered_vrf_keys
-            None, // node_network
-            None, // committee_members
-            None, // committee_resigned
-            None, // stake_key_deposits
-            None, // constitution_script_hash
-            None, // vote_delegations
+            None,                                                 // registered_dreps
+            None,                                                 // registered_vrf_keys
+            Some(dugite_primitives::network::NetworkId::Mainnet), // node_network
+            None,                                                 // committee_members
+            None,                                                 // committee_resigned
+            None,                                                 // stake_key_deposits
+            None,                                                 // constitution_script_hash
+            None,                                                 // vote_delegations
         );
 
         assert!(
@@ -12448,8 +12450,8 @@ mod tests {
         assert!(
             errors
                 .iter()
-                .any(|e| matches!(e, ValidationError::PoolRewardAccountWrongNetwork { .. })),
-            "Expected PoolRewardAccountWrongNetwork; got: {errors:?}"
+                .any(|e| matches!(e, ValidationError::WrongNetworkPool { .. })),
+            "Expected WrongNetworkPool; got: {errors:?}"
         );
     }
 
@@ -12510,14 +12512,14 @@ mod tests {
             None,
             None,
             None,
-            None, // registered_dreps
-            None, // registered_vrf_keys
-            None, // node_network
-            None, // committee_members
-            None, // committee_resigned
-            None, // stake_key_deposits
-            None, // constitution_script_hash
-            None, // vote_delegations
+            None,                                                 // registered_dreps
+            None,                                                 // registered_vrf_keys
+            Some(dugite_primitives::network::NetworkId::Mainnet), // node_network
+            None,                                                 // committee_members
+            None,                                                 // committee_resigned
+            None,                                                 // stake_key_deposits
+            None,                                                 // constitution_script_hash
+            None,                                                 // vote_delegations
         );
 
         assert!(
@@ -12555,8 +12557,8 @@ mod tests {
         let output = 1_000_000_000 - fee - pool_deposit;
         let mut tx = make_simple_tx(input, output, fee);
 
-        // No network_id in tx body → check skipped.
-        // Pool uses testnet header which would fail if the check fired.
+        // No network_id in the tx body, and the testnet reward account is on
+        // the (testnet) ledger's network: no network failure of any kind.
         let mut pool_params = make_pool_params_with_vrf(pool_id, Hash32::from_bytes([0x00u8; 32]));
         pool_params.reward_account = vec![0xe0u8; 29]; // testnet — would fail if checked
         tx.body
@@ -12576,24 +12578,24 @@ mod tests {
             None,
             None,
             None,
-            None, // registered_dreps
-            None, // registered_vrf_keys
-            None, // node_network
-            None, // committee_members
-            None, // committee_resigned
-            None, // stake_key_deposits
-            None, // constitution_script_hash
-            None, // vote_delegations
+            None,                                                 // registered_dreps
+            None,                                                 // registered_vrf_keys
+            Some(dugite_primitives::network::NetworkId::Testnet), // node_network
+            None,                                                 // committee_members
+            None,                                                 // committee_resigned
+            None,                                                 // stake_key_deposits
+            None,                                                 // constitution_script_hash
+            None,                                                 // vote_delegations
         );
 
         let has_net_err = matches!(&result, Err(errors) if errors.iter().any(|e| {
-            matches!(e, ValidationError::PoolRewardAccountWrongNetwork { .. })
+            matches!(
+                e,
+                ValidationError::WrongNetworkPool { .. }
+                    | ValidationError::WrongNetworkInTxBody { .. }
+            )
         }));
-        assert!(
-            !has_net_err,
-            "Pool reward account network check must be skipped when tx.body.network_id is None; \
-             got: {result:?}"
-        );
+        assert!(!has_net_err, "No network failure expected; got: {result:?}");
     }
 
     // ---------------------------------------------------------------------------
