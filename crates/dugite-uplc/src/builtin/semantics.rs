@@ -15,7 +15,7 @@
 //!   builtin raises a `BuiltinFailure`.
 //!
 //! IntersectMBO/plutus encodes this with the `BuiltinSemanticsVariant`
-//! associated type of `DefaultFun` (variants A, B, C, D, E). The mapping from
+//! associated type of `DefaultFun` (variants A through G). The mapping from
 //! `(LedgerPlutusVersion, MajorProtocolVersion)` to a variant is given by
 //! `PlutusLedgerApi.Common.Versions`
 //! (Note [Mapping of protocol versions and ledger languages to semantics
@@ -24,10 +24,17 @@
 //! ```text
 //!   PlutusV1, PlutusV2:  pv < changPV (9)      -> A   (lenient consByteString)
 //!                        changPV <= pv < vanRossemPV (11) -> B   (lenient)
-//!                        pv >= vanRossemPV      -> D   (lenient)
-//!   PlutusV3:            pv < vanRossemPV       -> C   (strict consByteString)
-//!                        pv >= vanRossemPV      -> E   (strict)
+//!                        vanRossemPV <= pv < dijkstraPV (12) -> D (lenient)
+//!                        pv >= dijkstraPV       -> F   (lenient)
+//!   PlutusV3, PlutusV4:  pv < vanRossemPV       -> C   (strict consByteString)
+//!                        vanRossemPV <= pv < dijkstraPV -> E (strict)
+//!                        pv >= dijkstraPV       -> G   (strict)
 //! ```
+//!
+//! Source for the A-G mapping: plutus-core 1.71.0.0 (the version
+//! cardano-node 11.2.x resolves, via `cardano-api ^>=11.12`'s
+//! `plutus-core ^>=1.71`), `PlutusLedgerApi/MachineParameters.hs`
+//! (`machineParametersFor`, `builtinSemVar`).
 //!
 //! Net load-bearing rule: **`consByteString` is strict iff the script language
 //! is PlutusV3** — V1/V2 are lenient at every protocol version.
@@ -54,6 +61,10 @@ pub const CHANG_PV: u32 = 9;
 /// (PlutusV1/V2 move B → D, PlutusV3 moves C → E). Mirrors `vanRossemPV`.
 pub const VAN_ROSSEM_PV: u32 = 11;
 
+/// First protocol version at which the Dijkstra hard fork is active
+/// (PlutusV1/V2 move D → F, PlutusV3/V4 move E → G). Mirrors `dijkstraPV`.
+pub const DIJKSTRA_PV: u32 = 12;
+
 /// The Plutus `BuiltinSemanticsVariant DefaultFun` selected for a script.
 ///
 /// Derived once from `(ScriptLanguage, major_pv)` via
@@ -67,10 +78,16 @@ pub enum SemanticsVariant {
     B,
     /// PlutusV3, `pv < vanRossemPV`. Strict `consByteString`.
     C,
-    /// PlutusV1/V2, `pv >= vanRossemPV`. Lenient `consByteString`.
+    /// PlutusV1/V2, `vanRossemPV <= pv < dijkstraPV`. Lenient `consByteString`.
     D,
-    /// PlutusV3, `pv >= vanRossemPV`. Strict `consByteString`.
+    /// PlutusV3, `vanRossemPV <= pv < dijkstraPV`. Strict `consByteString`.
     E,
+    /// PlutusV1/V2, `pv >= dijkstraPV`. Lenient `consByteString`. Differs from
+    /// `D` only in that `CInteger` argument bounds no longer apply.
+    F,
+    /// PlutusV3/V4, `pv >= dijkstraPV`. Strict `consByteString`. Differs from
+    /// `E` only in that `CInteger` argument bounds no longer apply.
+    G,
 }
 
 /// The latest / most-conservative variant. Standalone callers — the UPLC
@@ -91,20 +108,16 @@ impl SemanticsVariant {
     pub const LATEST: SemanticsVariant = LATEST;
 
     /// Map `(language, major_pv)` to the Plutus `BuiltinSemanticsVariant`,
-    /// mirroring IntersectMBO/plutus EXACTLY:
+    /// mirroring IntersectMBO/plutus EXACTLY (`machineParametersFor`,
+    /// plutus-ledger-api 1.71.0.0):
     ///
-    /// * PlutusV1 | PlutusV2 → `A` (pv < 9), `B` (9 ≤ pv < 11), `D` (pv ≥ 11)
-    /// * PlutusV3 | PlutusV4 → `C` (pv < 11), `E` (pv ≥ 11)
+    /// * PlutusV1 | PlutusV2 → `A` (pv < 9), `B` (9 ≤ pv < 11),
+    ///   `D` (11 ≤ pv < 12), `F` (pv ≥ 12)
+    /// * PlutusV3 | PlutusV4 → `C` (pv < 11), `E` (11 ≤ pv < 12), `G` (pv ≥ 12)
     ///
-    /// PlutusV4 (Dijkstra): `IntersectMBO/plutus`'s own `PlutusLedgerLanguage`
-    /// sum type has NO `PlutusV4` constructor at all (still-open
-    /// `plutus#7342`), so there is no V4-specific `BuiltinSemanticsVariant` —
-    /// `BuiltinSemanticsVariant DefaultFun` has exactly 5 constructors (A-E),
-    /// no F. cardano-ledger's `PlutusV4` wraps V3's evaluation context
-    /// verbatim, so V4 gets the V3 branch. In practice this is always `E`:
-    /// V4 only exists at PV ≥ 12 (`guardPlutus: PlutusV4 -> natVersion @12`),
-    /// which is always ≥ `VAN_ROSSEM_PV` (11). See `ScriptLanguage`'s doc
-    /// comment (`dugite-uplc/src/redeemer_resolve.rs`) for the full citation.
+    /// PlutusV4 (Dijkstra) has no variant of its own: Haskell maps it to the
+    /// same variant as PlutusV3 at every protocol version (`PlutusV4 -> E`
+    /// below van Rossem, which is vacuous because V4 only exists from PV 12).
     pub fn for_script(language: ScriptLanguage, major_pv: u32) -> Self {
         match language {
             ScriptLanguage::PlutusV1 | ScriptLanguage::PlutusV2 => {
@@ -112,64 +125,91 @@ impl SemanticsVariant {
                     SemanticsVariant::A
                 } else if major_pv < VAN_ROSSEM_PV {
                     SemanticsVariant::B
-                } else {
+                } else if major_pv < DIJKSTRA_PV {
                     SemanticsVariant::D
+                } else {
+                    SemanticsVariant::F
                 }
             }
             ScriptLanguage::PlutusV3 | ScriptLanguage::PlutusV4 => {
                 if major_pv < VAN_ROSSEM_PV {
                     SemanticsVariant::C
-                } else {
+                } else if major_pv < DIJKSTRA_PV {
                     SemanticsVariant::E
+                } else {
+                    SemanticsVariant::G
                 }
             }
         }
     }
 
     /// Whether `consByteString` uses the STRICT (Word8, range-checked)
-    /// denotation. `true` for the PlutusV3 variants (`C`, `E`); `false` for
-    /// the lenient PlutusV1/V2 variants (`A`, `B`, `D`).
+    /// denotation. `true` for the PlutusV3 variants (`C`, `E`, `G`); `false` for
+    /// the lenient PlutusV1/V2 variants (`A`, `B`, `D`, `F`).
     pub fn cons_byte_string_strict(self) -> bool {
-        matches!(self, SemanticsVariant::C | SemanticsVariant::E)
+        matches!(
+            self,
+            SemanticsVariant::C | SemanticsVariant::E | SemanticsVariant::G
+        )
+    }
+
+    /// Plutus `ensurableByteString` (`PlutusCore/Default/Builtins.hs`): `true`
+    /// for D, E, F and G (PV ≥ `VAN_ROSSEM_PV`). Under these variants the
+    /// `ByteString` arguments of the bounded builtins are unlifted as
+    /// `CByteString` (at most 65536 bytes), and the other D-onward semantic
+    /// changes (`writeBits` input cap, `constrData` `Word64` tag, ...) apply.
+    pub fn ensurable_byte_string(self) -> bool {
+        matches!(
+            self,
+            SemanticsVariant::D | SemanticsVariant::E | SemanticsVariant::F | SemanticsVariant::G
+        )
+    }
+
+    /// Plutus `ensurableInteger`: `true` for D and E only. Under these
+    /// variants the `Integer` arguments of the bounded builtins are unlifted as
+    /// `CInteger` (within `-2^262143 ..= 2^262143 - 1`). F and G (PV ≥
+    /// `DIJKSTRA_PV`) drop the integer bound but keep the bytestring one.
+    pub fn ensurable_integer(self) -> bool {
+        matches!(self, SemanticsVariant::D | SemanticsVariant::E)
     }
 
     /// Whether the bitwise builtins enforce the `maximumInputLength` (4096-byte
-    /// input) cap on `writeBits`. Mirrors Plutus `ensurable` (Builtins.hs): true
-    /// for D and E.
+    /// input) cap on `writeBits`. Mirrors Plutus `ensurableByteString`
+    /// (Builtins.hs): true for D, E, F and G.
     pub fn bitwise_max_input_enforced(self) -> bool {
-        matches!(self, SemanticsVariant::D | SemanticsVariant::E)
+        self.ensurable_byte_string()
     }
 
     /// Whether `appendString`/`equalsString`/`encodeUtf8` size their `Text`
     /// argument(s) by UTF-8 byte-length ÷ 4 (`TextCostedByByteLength`).
-    /// `true` for D/E (PV ≥ `VAN_ROSSEM_PV`); `false` for A/B/C
+    /// `true` for D-G (PV ≥ `VAN_ROSSEM_PV`); `false` for A/B/C
     /// (PV < `VAN_ROSSEM_PV`), which use plain `ExMemoryUsage Text` =
     /// character count. See issue #819 and
     /// `PlutusCore/Default/Builtins.hs:1499-1579`
     /// (`*_V1` char-count vs `*_V2` byte/4).
     pub fn text_costed_by_byte_length(self) -> bool {
-        matches!(self, SemanticsVariant::D | SemanticsVariant::E)
+        self.ensurable_byte_string()
     }
 
     /// Whether the PLC 1.1.0 `case`-on-Constant ("caser builtin") feature is
-    /// available. `true` for D/E (PV ≥ `VAN_ROSSEM_PV`); `false` for A/B/C,
+    /// available. `true` for D-G (PV ≥ `VAN_ROSSEM_PV`); `false` for A/B/C,
     /// where Haskell's `unCaserBuiltin` is `unavailableCaserBuiltin` and a
     /// `case` whose scrutinee reduces to a plain constant fails with
     /// `CekCaseBuiltinError`. `case` on a `Constr` scrutinee is unaffected
     /// by this gate. See issue #824.
     pub fn case_on_constant_available(self) -> bool {
-        matches!(self, SemanticsVariant::D | SemanticsVariant::E)
+        self.ensurable_byte_string()
     }
 
     /// Whether `constrData`'s tag argument is unlifted as `Word64` (range
     /// `0..=2^64-1`, a genuine evaluation failure outside that range).
-    /// `true` for D/E (PV ≥ `VAN_ROSSEM_PV`); `false` for A/B/C, where the
+    /// `true` for D-G (PV ≥ `VAN_ROSSEM_PV`); `false` for A/B/C, where the
     /// argument type is plain `Integer` (no bound). See issues #828.5/#859
     /// — `Data::Constr`'s tag field is an arbitrary-precision `BigInt`
     /// (matching Haskell's `Integer` exactly), so the A/B/C branch holds
     /// precisely the same domain as Haskell with no representational gap.
     pub fn constr_data_requires_word64(self) -> bool {
-        matches!(self, SemanticsVariant::D | SemanticsVariant::E)
+        self.ensurable_byte_string()
     }
 }
 
@@ -201,8 +241,17 @@ mod tests {
             SemanticsVariant::D
         );
         assert_eq!(
-            SemanticsVariant::for_script(ScriptLanguage::PlutusV2, 12),
+            SemanticsVariant::for_script(ScriptLanguage::PlutusV2, 11),
             SemanticsVariant::D
+        );
+        // From the Dijkstra PV the V1/V2 variant is F.
+        assert_eq!(
+            SemanticsVariant::for_script(ScriptLanguage::PlutusV1, 12),
+            SemanticsVariant::F
+        );
+        assert_eq!(
+            SemanticsVariant::for_script(ScriptLanguage::PlutusV2, 12),
+            SemanticsVariant::F
         );
     }
 
@@ -223,11 +272,11 @@ mod tests {
                 "V3 and V4 must select the identical variant at pv={pv}"
             );
         }
-        // V4's real range (PV >= 12) always resolves to E.
+        // V4's real range (PV >= 12) always resolves to G.
         for pv in 12u32..=15 {
             assert_eq!(
                 SemanticsVariant::for_script(ScriptLanguage::PlutusV4, pv),
-                SemanticsVariant::E
+                SemanticsVariant::G
             );
         }
     }
@@ -249,7 +298,7 @@ mod tests {
         );
         assert_eq!(
             SemanticsVariant::for_script(ScriptLanguage::PlutusV3, 12),
-            SemanticsVariant::E
+            SemanticsVariant::G
         );
     }
 
@@ -260,10 +309,31 @@ mod tests {
         assert!(!SemanticsVariant::D.cons_byte_string_strict());
         assert!(SemanticsVariant::C.cons_byte_string_strict());
         assert!(SemanticsVariant::E.cons_byte_string_strict());
+        assert!(SemanticsVariant::G.cons_byte_string_strict());
+        assert!(!SemanticsVariant::F.cons_byte_string_strict());
+    }
+
+    /// `ensurableInteger` is D/E only; `ensurableByteString` is D/E/F/G
+    /// (`PlutusCore/Default/Builtins.hs` L2806-2820, plutus-core 1.71.0.0).
+    #[test]
+    fn ensurable_predicates_match_the_haskell_tables() {
+        use SemanticsVariant::*;
+        for (v, int, bs) in [
+            (A, false, false),
+            (B, false, false),
+            (C, false, false),
+            (D, true, true),
+            (E, true, true),
+            (F, false, true),
+            (G, false, true),
+        ] {
+            assert_eq!(v.ensurable_integer(), int, "ensurableInteger {v:?}");
+            assert_eq!(v.ensurable_byte_string(), bs, "ensurableByteString {v:?}");
+        }
     }
 
     #[test]
-    fn bitwise_max_input_enforced_only_for_d_and_e() {
+    fn bitwise_max_input_enforced_only_for_d_through_g() {
         // `writeBits` enforces the 4096-byte maximumInputLength cap only under
         // variants D and E (Plutus `ensurable`). A/B/C impose no cap.
         assert!(!SemanticsVariant::A.bitwise_max_input_enforced());
@@ -271,6 +341,8 @@ mod tests {
         assert!(!SemanticsVariant::C.bitwise_max_input_enforced());
         assert!(SemanticsVariant::D.bitwise_max_input_enforced());
         assert!(SemanticsVariant::E.bitwise_max_input_enforced());
+        assert!(SemanticsVariant::F.bitwise_max_input_enforced());
+        assert!(SemanticsVariant::G.bitwise_max_input_enforced());
     }
 
     #[test]
