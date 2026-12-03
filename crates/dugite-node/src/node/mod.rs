@@ -1548,6 +1548,44 @@ pub(crate) fn should_build_overlay_context(
 // ─── Node impl: new() ────────────────────────────────────────────────────────
 
 impl Node {
+    /// Give a restored snapshot's registered pools that hold no deposit entry
+    /// their true deposit, from the Shelley genesis (staking pools after the
+    /// `extraConfig` fold, and `protocolParams.poolDeposit`).
+    ///
+    /// A pool seeded from genesis gets the genesis `poolDeposit`; any other
+    /// pool with no entry is a Mithril-imported pool whose Haskell deposit is
+    /// 0. `LedgerState::load_snapshot` cannot tell them apart and leaves the
+    /// entry missing, so this is where the distinction is made.
+    pub(crate) fn repair_missing_pool_deposits(
+        state: &mut LedgerState,
+        shelley_genesis: Option<&ShelleyGenesis>,
+    ) {
+        let genesis_pools: std::collections::HashSet<dugite_primitives::hash::Hash28> =
+            shelley_genesis
+                .and_then(|g| g.staking.as_ref())
+                .map(|s| {
+                    s.pools
+                        .keys()
+                        .filter_map(|id| dugite_primitives::hash::Hash28::from_hex(id).ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+        let genesis_pool_deposit = shelley_genesis
+            .map(|g| g.protocol_params.pool_deposit)
+            .unwrap_or_default();
+        let (from_genesis, zero) = state
+            .certs
+            .repair_missing_pool_deposits(&genesis_pools, genesis_pool_deposit);
+        if from_genesis + zero > 0 {
+            warn!(
+                genesis_pools = from_genesis,
+                zero_deposit_pools = zero,
+                "Snapshot held registered pools with no deposit entry; recorded the genesis pool \
+                 deposit for the genesis pools and 0 for the rest"
+            );
+        }
+    }
+
     /// Load a ledger snapshot and enforce the backend-tag guard before the
     /// node commits to it. Mirrors Haskell's `MetadataBackendMismatch`: a
     /// snapshot written with a *different* UTxO backend is rejected (→ `Err`)
@@ -2224,6 +2262,7 @@ impl Node {
                 shelley_genesis.as_ref(),
                 network_magic,
             ));
+            Self::repair_missing_pool_deposits(state, shelley_genesis.as_ref());
             if let Some(hash) = shelley_genesis_hash {
                 state.genesis_hash = hash;
             }
@@ -12944,6 +12983,76 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::sync::RwLock;
+
+    /// Startup repair of a restored snapshot's missing pool deposits: a pool
+    /// the Shelley genesis registers gets the genesis `poolDeposit`; any other
+    /// pool gets 0 (a Mithril-imported pool whose Haskell deposit is 0).
+    #[test]
+    fn startup_repairs_missing_pool_deposits_from_the_shelley_genesis() {
+        use dugite_ledger::state::PoolRegistration;
+        use dugite_ledger::LedgerState;
+        use dugite_primitives::hash::Hash28;
+        use dugite_primitives::protocol_params::ProtocolParameters;
+        use dugite_primitives::value::Lovelace;
+
+        let genesis_pool = Hash28::from_bytes([0x11; 28]);
+        let other_pool = Hash28::from_bytes([0x22; 28]);
+        let json = format!(
+            r#"{{
+            "networkMagic": 42, "networkId": "Testnet",
+            "systemStart": "2024-01-01T00:00:00Z", "activeSlotsCoeff": 0.05,
+            "securityParam": 10, "epochLength": 500, "slotLength": 1,
+            "maxLovelaceSupply": 45000000000000000, "maxKESEvolutions": 62,
+            "slotsPerKESPeriod": 129600, "updateQuorum": 5,
+            "protocolParams": {{
+                "minFeeA": 44, "minFeeB": 155381, "maxBlockBodySize": 65536,
+                "maxTxSize": 16384, "maxBlockHeaderSize": 1100, "keyDeposit": 2000000,
+                "poolDeposit": 777000000, "eMax": 18, "nOpt": 150, "a0": 0.3,
+                "rho": 0.003, "tau": 0.2, "minPoolCost": 340000000,
+                "protocolVersion": {{ "major": 6, "minor": 0 }}
+            }},
+            "staking": {{ "pools": {{ "{}": {{
+                "cost": 340000000, "margin": 0.02, "metadata": null, "owners": [],
+                "pledge": 1, "publicKey": "62d546a35e1be66a2b06e29558ef33f4222f1c466adbb59b52d800964d4e60ec",
+                "relays": [],
+                "rewardAccount": {{ "credential": {{ "keyHash": "00000000000000000000000000000099" }}, "network": "Testnet" }}
+            }} }}, "stake": {{}} }}
+        }}"#,
+            genesis_pool.to_hex()
+        );
+        let genesis: crate::genesis::ShelleyGenesis = serde_json::from_str(&json).unwrap();
+
+        let reg = |pool_id| PoolRegistration {
+            pool_id,
+            vrf_keyhash: Hash32::ZERO,
+            pledge: Lovelace(0),
+            cost: Lovelace(340_000_000),
+            margin_numerator: 0,
+            margin_denominator: 1,
+            reward_account: vec![0xe0; 29],
+            owners: vec![],
+            relays: vec![],
+            metadata_url: None,
+            metadata_hash: None,
+        };
+        let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
+        let pool_params = Arc::make_mut(&mut state.certs.pool_params);
+        pool_params.insert(genesis_pool, reg(genesis_pool));
+        pool_params.insert(other_pool, reg(other_pool));
+        super::Node::repair_missing_pool_deposits(&mut state, Some(&genesis));
+        assert_eq!(
+            state.certs.pool_deposits.get(&genesis_pool),
+            Some(&777_000_000)
+        );
+        assert_eq!(state.certs.pool_deposits.get(&other_pool), Some(&0));
+        assert!(state.certs.pools_without_deposit().is_empty());
+
+        // No genesis (a chain with none): everything missing is a zero.
+        let mut bare = LedgerState::new(ProtocolParameters::mainnet_defaults());
+        Arc::make_mut(&mut bare.certs.pool_params).insert(genesis_pool, reg(genesis_pool));
+        super::Node::repair_missing_pool_deposits(&mut bare, None);
+        assert_eq!(bare.certs.pool_deposits.get(&genesis_pool), Some(&0));
+    }
 
     use dugite_primitives::block::{
         Block, BlockHeader, OperationalCert, ProtocolVersion, VrfOutput,

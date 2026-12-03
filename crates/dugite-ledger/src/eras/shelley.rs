@@ -2016,6 +2016,76 @@ mod tests {
         assert!(certs.pending_retirements.is_empty());
     }
 
+    /// Run one retirement of a pool through `ShelleyRules.process_epoch_transition`
+    /// with `stored` as its deposit entry (`None` = no entry) and a current
+    /// `poolDeposit` that differs from it. Returns the operator's balance.
+    fn shelley_retire_with_stored_deposit(stored: Option<u64>) -> Lovelace {
+        let rules = ShelleyRules::new();
+        let params = ProtocolParameters::mainnet_defaults();
+        assert_ne!(params.pool_deposit.0, 123_000_000);
+        let ctx = make_shelley_ctx(&params);
+        let mut utxo = make_utxo_sub(vec![]);
+        let mut certs = make_cert_sub();
+        let mut gov = make_gov_sub();
+        let mut epochs = make_epoch_sub();
+        let mut consensus = make_consensus_sub();
+        let pool_id = Hash28::from_bytes([0xAB; 28]);
+        let reward_addr = vec![0xe0u8; 29];
+        Arc::make_mut(&mut certs.pool_params).insert(
+            pool_id,
+            PoolRegistration {
+                pool_id,
+                vrf_keyhash: Hash32::ZERO,
+                pledge: Lovelace(0),
+                cost: Lovelace(340_000_000),
+                margin_numerator: 0,
+                margin_denominator: 1,
+                reward_account: reward_addr.clone(),
+                owners: vec![],
+                relays: vec![],
+                metadata_url: None,
+                metadata_hash: None,
+            },
+        );
+        if let Some(deposit) = stored {
+            certs.pool_deposits.insert(pool_id, deposit);
+        }
+        certs.pending_retirements.insert(pool_id, EpochNo(6));
+        let op_key = reward_account_to_hash(&reward_addr);
+        certs.reward_accounts.insert(op_key, Lovelace(0));
+        rules
+            .process_epoch_transition(
+                EpochNo(6),
+                &ctx,
+                &mut utxo,
+                &mut certs,
+                &mut gov,
+                &mut epochs,
+                &mut consensus,
+            )
+            .unwrap();
+        *certs.reward_accounts.get(&op_key).unwrap()
+    }
+
+    /// POOLREAP refunds the deposit STORED at registration, not the current
+    /// `poolDeposit` (`PoolReap.hs`: `spsDeposit sps`).
+    #[test]
+    fn test_shelley_pool_reap_refunds_the_stored_deposit_not_the_current_one() {
+        assert_eq!(
+            shelley_retire_with_stored_deposit(Some(123_000_000)),
+            Lovelace(123_000_000)
+        );
+        assert_eq!(shelley_retire_with_stored_deposit(Some(0)), Lovelace(0));
+    }
+
+    /// A retiring pool with no stored deposit is corrupt state: fail closed
+    /// instead of crediting the current `poolDeposit`.
+    #[test]
+    #[should_panic(expected = "holds no stored deposit")]
+    fn test_shelley_pool_reap_without_a_stored_deposit_fails_closed() {
+        shelley_retire_with_stored_deposit(None);
+    }
+
     /// Evolve nonce with VRF output updates evolving_nonce, lab_nonce, block count.
     #[test]
     fn test_evolve_nonce_with_vrf_output() {

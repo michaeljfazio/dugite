@@ -187,6 +187,33 @@ impl CertSubState {
         missing
     }
 
+    /// Give every registered pool that holds no deposit entry its true value.
+    ///
+    /// Only two things have ever left an entry missing: the Haskell-snapshot
+    /// importer skipped a pool whose `spsDeposit` is 0 (true value 0), and
+    /// genesis seeding recorded none for a genesis pool (true value: the
+    /// genesis `ppPoolDeposit`, `injectStakePools`, `Shelley/Transition.hs`
+    /// L534-545, cardano-ledger 95b369053fd3). A pool in `genesis_pools` gets
+    /// `genesis_pool_deposit`; any other gets 0. Returns
+    /// `(genesis_pools_repaired, zero_deposits_repaired)`.
+    pub fn repair_missing_pool_deposits(
+        &mut self,
+        genesis_pools: &HashSet<Hash28>,
+        genesis_pool_deposit: u64,
+    ) -> (usize, usize) {
+        let (mut from_genesis, mut zero) = (0, 0);
+        for pool_id in self.pools_without_deposit() {
+            if genesis_pools.contains(&pool_id) {
+                self.pool_deposits.insert(pool_id, genesis_pool_deposit);
+                from_genesis += 1;
+            } else {
+                self.pool_deposits.insert(pool_id, 0);
+                zero += 1;
+            }
+        }
+        (from_genesis, zero)
+    }
+
     /// Remove and return the deposit a retiring pool paid at registration.
     ///
     /// POOLREAP refunds exactly this stored amount. A missing entry is state

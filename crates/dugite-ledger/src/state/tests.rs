@@ -16729,39 +16729,123 @@ fn test_pool_reap_without_a_stored_deposit_fails_closed() {
     retire_and_cross(&mut state, *b0.hash(), pool_id, 1, 500_000_000);
 }
 
-/// A legacy snapshot (Mithril import that skipped zero deposits) holds a pool
-/// with no deposit entry. Its Haskell deposit is 0, so load repairs the entry
-/// to 0 instead of refusing the snapshot.
+/// `LedgerState::process_epoch_transition` (the in-state reap path) also fails
+/// closed on a retiring pool with no stored deposit, and refunds a stored one
+/// that differs from the current parameter.
 #[test]
-fn test_snapshot_load_repairs_a_missing_pool_deposit_entry_to_zero() {
+fn test_state_epoch_transition_pool_reap_uses_the_stored_deposit_only() {
+    let run = |stored: Option<u64>| {
+        let mut state = pool_reap_test_state();
+        let pool_id = Hash28::from_bytes([0x68u8; 28]);
+        Arc::make_mut(&mut state.certs.pool_params).insert(
+            pool_id,
+            PoolRegistration {
+                pool_id,
+                vrf_keyhash: Hash32::ZERO,
+                pledge: Lovelace(0),
+                cost: Lovelace(340_000_000),
+                margin_numerator: 0,
+                margin_denominator: 1,
+                reward_account: pool_reap_test_reward_account(),
+                owners: vec![],
+                relays: vec![],
+                metadata_url: None,
+                metadata_hash: None,
+            },
+        );
+        if let Some(d) = stored {
+            state.certs.pool_deposits.insert(pool_id, d);
+        }
+        state.certs.pending_retirements.insert(pool_id, EpochNo(1));
+        let key = LedgerState::reward_account_to_hash(&pool_reap_test_reward_account());
+        state.certs.reward_accounts.insert(key, Lovelace(0));
+        state.epochs.rupd_pulser_started = true;
+        state.process_epoch_transition(EpochNo(1));
+        pool_reap_test_refund(&state)
+    };
+    assert_eq!(run(Some(123_000_000)), Lovelace(123_000_000));
+    let missing = std::panic::catch_unwind(|| run(None));
+    assert!(
+        missing.is_err(),
+        "a retiring pool with no stored deposit must fail closed"
+    );
+}
+
+/// A snapshot with a registered pool and no deposit entry loads UNCHANGED: the
+/// loader has no genesis, so it cannot tell a genesis pool (true deposit: the
+/// genesis `poolDeposit`) from a Mithril-imported zero (true deposit: 0).
+#[test]
+fn test_snapshot_load_does_not_guess_a_missing_pool_deposit() {
     let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
-    let held = Hash28::from_bytes([0x66u8; 28]);
     let bare = Hash28::from_bytes([0x67u8; 28]);
-    let reg = |pool_id| PoolRegistration {
+    Arc::make_mut(&mut state.certs.pool_params).insert(bare, test_pool_registration(bare, 0xe0));
+    assert_eq!(state.certs.pools_without_deposit(), vec![bare]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy-pool.snap");
+    state.save_snapshot(&path).unwrap();
+    let loaded = LedgerState::load_snapshot(&path).expect("a legacy snapshot loads");
+    assert_eq!(loaded.certs.pools_without_deposit(), vec![bare]);
+    assert!(!loaded.certs.pool_deposits.contains_key(&bare));
+}
+
+fn test_pool_registration(pool_id: Hash28, reward_byte: u8) -> PoolRegistration {
+    PoolRegistration {
         pool_id,
         vrf_keyhash: Hash32::ZERO,
         pledge: Lovelace(0),
         cost: Lovelace(340_000_000),
         margin_numerator: 0,
         margin_denominator: 1,
-        reward_account: pool_reap_test_reward_account(),
+        reward_account: vec![reward_byte; 29],
         owners: vec![],
         relays: vec![],
         metadata_url: None,
         metadata_hash: None,
-    };
+    }
+}
+
+/// The repair gives a genesis pool the genesis `poolDeposit` and any other
+/// pool 0, and the retirement boundary then refunds exactly those amounts even
+/// though the current parameter differs from both.
+#[test]
+fn test_repair_missing_pool_deposits_genesis_pool_vs_imported_zero() {
+    let mut state = pool_reap_test_state();
+    state.epochs.protocol_params.pool_deposit = Lovelace(900_000_000);
+    let genesis_pool = Hash28::from_bytes([0x69u8; 28]);
+    let imported_pool = Hash28::from_bytes([0x6au8; 28]);
     let pool_params = Arc::make_mut(&mut state.certs.pool_params);
-    pool_params.insert(held, reg(held));
-    pool_params.insert(bare, reg(bare));
-    state.certs.pool_deposits.insert(held, 500_000_000);
-    assert_eq!(state.certs.pools_without_deposit(), vec![bare]);
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("legacy-pool.snap");
-    state.save_snapshot(&path).unwrap();
-    let loaded = LedgerState::load_snapshot(&path).expect("a legacy snapshot loads");
-    assert!(loaded.certs.pools_without_deposit().is_empty());
-    assert_eq!(loaded.certs.pool_deposits.get(&bare), Some(&0));
-    assert_eq!(loaded.certs.pool_deposits.get(&held), Some(&500_000_000));
+    pool_params.insert(genesis_pool, test_pool_registration(genesis_pool, 0xe0));
+    pool_params.insert(imported_pool, test_pool_registration(imported_pool, 0xe1));
+    for (pool, byte) in [(genesis_pool, 0xe0u8), (imported_pool, 0xe1)] {
+        state.certs.pending_retirements.insert(pool, EpochNo(1));
+        let key = LedgerState::reward_account_to_hash(&[byte; 29]);
+        state.certs.reward_accounts.insert(key, Lovelace(0));
+    }
+    let genesis_pools: std::collections::HashSet<Hash28> = [genesis_pool].into_iter().collect();
+    let repaired = state
+        .certs
+        .repair_missing_pool_deposits(&genesis_pools, 500_000_000);
+    assert_eq!(repaired, (1, 1));
+    assert!(state.certs.pools_without_deposit().is_empty());
+    assert_eq!(
+        state.certs.pool_deposits.get(&genesis_pool),
+        Some(&500_000_000)
+    );
+    assert_eq!(state.certs.pool_deposits.get(&imported_pool), Some(&0));
+
+    let cross = make_empty_block(1001, 1, Hash32::ZERO);
+    state
+        .apply_block(&cross, BlockValidationMode::ApplyOnly)
+        .unwrap();
+    let balance = |byte: u8| {
+        *state
+            .certs
+            .reward_accounts
+            .get(&LedgerState::reward_account_to_hash(&[byte; 29]))
+            .unwrap()
+    };
+    assert_eq!(balance(0xe0), Lovelace(500_000_000));
+    assert_eq!(balance(0xe1), Lovelace(0));
 }
 
 // Removed: `test_snapshot_migration_populates_deposit_maps` exercised the
