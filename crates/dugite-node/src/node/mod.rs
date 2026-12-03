@@ -11710,7 +11710,7 @@ impl Node {
                             );
                         }
                     }
-                    let _ = self.handle_ledger_rollback(&rollback_point).await;
+                    self.rollback_ledger_logged(&rollback_point, "caller").await;
                 } else {
                     warn!(
                         slot = fork_slot.0,
