@@ -268,7 +268,7 @@ fn mempool_errors(ledger: &LedgerState, utxo: &UtxoSet, tx: &Transaction) -> Vec
         &ledger.epochs.protocol_params,
         100,
         300,
-        None,
+        Some(&ledger.slot_config),
         ledger.mempool_validation_context(),
     )
     .err()
@@ -623,18 +623,185 @@ fn a_potential_members_resignation_is_pruned_at_a_boundary_without_enactment() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// An `is_valid = false` transaction skips CERTS (`Ledger.hs`: the CERTS and GOV
+// sub-rules run only `when (tx ^. isValidTxL == IsValid True)`)
+// ---------------------------------------------------------------------------
+
+const PLUTUS_FEE: u64 = 2_000_000;
+const SCRIPT_VALUE: u64 = 50_000_000;
+const COLLATERAL_VALUE: u64 = 10_000_000;
+
+/// A PlutusV3 script: `\_ -> ()` succeeds, `error` fails.
+fn v3_script(fails: bool) -> Vec<u8> {
+    use dugite_uplc::term::{Constant, Term};
+    use std::rc::Rc;
+    let term = if fails {
+        Term::Error
+    } else {
+        Term::Lam(Rc::new(Term::Const(Constant::Unit)))
+    };
+    dugite_uplc::Program {
+        version: dugite_uplc::Program::version_triple(1, 1, 0),
+        term,
+    }
+    .to_cbor()
+    .expect("encode script")
+}
+
+fn shelley_out(payment: Credential, lovelace: u64) -> TransactionOutput {
+    use dugite_primitives::address::{Address, EnterpriseAddress};
+    use dugite_primitives::network::NetworkId;
+    TransactionOutput {
+        address: Address::Enterprise(EnterpriseAddress {
+            network: NetworkId::Mainnet,
+            payment,
+        }),
+        value: Value::lovelace(lovelace),
+        datum: OutputDatum::None,
+        script_ref: None,
+        is_legacy: false,
+        raw_cbor: None,
+    }
+}
+
+fn script_input() -> TransactionInput {
+    TransactionInput {
+        transaction_id: Hash32::from_bytes([0xB1; 32]),
+        index: 0,
+    }
+}
+
+fn collateral_input() -> TransactionInput {
+    TransactionInput {
+        transaction_id: Hash32::from_bytes([0xB2; 32]),
+        index: 0,
+    }
+}
+
+/// A well-formed Plutus transaction carrying `certs`: it spends a PlutusV3
+/// script-locked input (the script, its Spend redeemer and a `script_data_hash`
+/// in the witness set), posts a key-locked collateral input worth more than
+/// 150% of the fee, and balances: script input = output + fee. `fails` selects
+/// an always-failing script; `is_valid` is the producer's tag. Returns the
+/// ledger (Conway, protocol 10, with PlutusV3 cost model) holding both inputs,
+/// the mempool's UTxO, and the transaction.
+fn plutus_tx(
+    tag: u8,
+    is_valid: bool,
+    fails: bool,
+    certs: Vec<Certificate>,
+    signers: &[&Signer],
+) -> (LedgerState, UtxoSet, Transaction) {
+    use dugite_primitives::hash::blake2b_224_tagged;
+    use dugite_primitives::transaction::{CostModels, ExUnits, PlutusData, Redeemer, RedeemerTag};
+
+    let payer = Signer::new(0x77);
+    let script = v3_script(fails);
+    let script_hash = blake2b_224_tagged(3, &script);
+
+    let mut params = ProtocolParameters::mainnet_defaults();
+    params.protocol_version_major = 10;
+    params.cost_models = CostModels {
+        plutus_v3: Some(vec![100; 251]),
+        ..Default::default()
+    };
+
+    let mut locked = shelley_out(Credential::Script(script_hash), SCRIPT_VALUE);
+    locked.datum = OutputDatum::InlineDatum {
+        data: PlutusData::Integer(0.into()),
+        raw_cbor: None,
+    };
+    let utxos = [
+        (script_input(), locked),
+        (
+            collateral_input(),
+            shelley_out(payer.cred(), COLLATERAL_VALUE),
+        ),
+    ];
+
+    let mut ledger = LedgerState::new(params.clone());
+    ledger.epochs.protocol_params = params.clone();
+    ledger.epoch_length = 100;
+    let mut utxo_set = UtxoSet::new();
+    for (i, o) in &utxos {
+        ledger.utxo.utxo_set.insert(i.clone(), o.clone());
+        utxo_set.insert(i.clone(), o.clone());
+    }
+
+    let redeemers = vec![Redeemer {
+        tag: RedeemerTag::Spend,
+        index: 0,
+        data: PlutusData::Integer(0.into()),
+        ex_units: ExUnits {
+            mem: 1_000_000,
+            steps: 500_000_000,
+        },
+    }];
+    let script_data_hash = dugite_serialization::compute_script_data_hash(
+        &redeemers,
+        &[],
+        &params.cost_models,
+        false,
+        false,
+        true,
+        None,
+        None,
+        true,
+    );
+
+    let hash = Hash32::from_bytes([tag; 32]);
+    let tx = Transaction {
+        era: Era::Conway,
+        hash,
+        body: TransactionBody {
+            inputs: vec![script_input()],
+            outputs: vec![shelley_out(payer.cred(), SCRIPT_VALUE - PLUTUS_FEE)],
+            fee: Lovelace(PLUTUS_FEE),
+            certificates: certs,
+            collateral: vec![collateral_input()],
+            script_data_hash: Some(script_data_hash),
+            ..Default::default()
+        },
+        witness_set: TransactionWitnessSet {
+            // The payer owns the collateral; every certificate signer signs too.
+            vkey_witnesses: std::iter::once(&payer)
+                .chain(signers.iter().copied())
+                .map(|s| s.witness(&hash))
+                .collect(),
+            native_scripts: Vec::new(),
+            bootstrap_witnesses: Vec::new(),
+            plutus_v1_scripts: Vec::new(),
+            plutus_v2_scripts: Vec::new(),
+            plutus_v3_scripts: vec![script],
+            plutus_data: Vec::new(),
+            redeemers,
+            raw_redeemers_cbor: None,
+            raw_plutus_data_cbor: None,
+            original_script_data_hash: None,
+        },
+        is_valid,
+        auxiliary_data: None,
+        raw_cbor: None,
+        raw_body_cbor: None,
+        raw_witness_cbor: None,
+    };
+    (ledger, utxo_set, tx)
+}
+
 /// A transaction the producer marks `is_valid = false` skips CERTS and GOV in
 /// Haskell's LEDGER rule, so an unknown-member resignation in it is not a
 /// failure: the block is accepted, the collateral is consumed and the
 /// certificate has no effect.
+///
+/// The transaction is a GENUINE `is_valid = false` transaction: balanced, with
+/// a PlutusV3 script that really fails, its redeemer and witnessed collateral.
+/// Haskell's UTXO rules (value conservation, collateral) and the Phase-2 tag
+/// check all pass for it, so the only thing under test is the CERTS skip.
 #[test]
 fn an_invalid_tx_carrying_an_unknown_member_resignation_is_accepted() {
     let cold = Signer::new(0x44);
-    let (mut ledger, _) = ledger();
-    let mut tx = tx_with(0x19, 0, vec![resign(&cold)], &[&cold]);
-    tx.is_valid = false;
-    tx.body.collateral = vec![seed_input(0)];
-    tx.body.outputs.clear();
+    let (mut ledger, _, tx) = plutus_tx(0x19, false, true, vec![resign(&cold)], &[&cold]);
     let result = ledger.apply_block(&block_of(vec![tx]), BlockValidationMode::ValidateAll);
     assert!(result.is_ok(), "{result:?}");
     assert!(
@@ -645,4 +812,30 @@ fn an_invalid_tx_carrying_an_unknown_member_resignation_is_accepted() {
             .contains_key(&cold.key()),
         "an invalid tx must not apply its certificates"
     );
+    // The collateral is consumed and the script input is not: the block
+    // applied the transaction as `is_valid = false`.
+    assert!(
+        !ledger.utxo.utxo_set.contains(&collateral_input()),
+        "the collateral is consumed"
+    );
+    assert!(
+        ledger.utxo.utxo_set.contains(&script_input()),
+        "the script input is not spent"
+    );
+}
+
+/// Controls for the test above. The same fixture tagged `is_valid = true` with
+/// a script that succeeds and NO certificate is accepted (the fixture is a
+/// valid transaction); add the unknown-member resignation and it is REJECTED,
+/// by the mempool and by `apply_block(ValidateAll)`. So the acceptance above is
+/// the `is_valid = false` tag's doing.
+#[test]
+fn a_valid_tx_carrying_an_unknown_member_resignation_is_rejected() {
+    let cold = Signer::new(0x44);
+
+    let (ledger, utxo, tx) = plutus_tx(0x1A, true, false, vec![], &[]);
+    assert_accepted(ledger, &utxo, tx);
+
+    let (ledger, utxo, tx) = plutus_tx(0x1B, true, false, vec![resign(&cold)], &[&cold]);
+    assert_rejected(ledger, &utxo, tx, &[is_unknown], "not a current CC member");
 }
