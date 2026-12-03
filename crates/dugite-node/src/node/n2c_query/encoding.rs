@@ -1127,16 +1127,22 @@ fn encode_stake_snapshots(
     enc.u64(snapshots.total_go_stake.max(1)).ok();
 }
 
+/// `GetStakePools` reply: `Set (KeyHash StakePool)` through cardano-binary's
+/// plain `ToCBOR`, NOT the ledger's `encodeSet`. ouroboros-consensus
+/// `Shelley/Ledger/Query.hs` `encodeShelleyResult` has `GetStakePools -> toCBOR`
+/// (every other Set-bearing reply uses `LC.toEraCBOR @era`), and cardano-binary
+/// `ToCBOR (Set a) = encodeSetSkel` writes `encodeSetTag <> encodeListLen size`:
+/// tag 258 and a DEFINITE length at every size, with no 23 threshold. So this
+/// one site deliberately does not use [`open_tagged_set`].
 fn encode_stake_pools(enc: &mut minicbor::Encoder<&mut Vec<u8>>, pool_ids: &[Vec<u8>]) {
-    // Wire format: tag(258) Set<KeyHash StakePool>
     // CBOR canonical Set requires elements in sorted order
     let mut sorted_ids = pool_ids.to_owned();
     sorted_ids.sort();
-    let set_indef = open_tagged_set(enc, sorted_ids.len());
+    enc.tag(minicbor::data::Tag::new(258)).ok();
+    enc.array(sorted_ids.len() as u64).ok();
     for pid in &sorted_ids {
         enc.bytes(pid).ok();
     }
-    close_if_indefinite(enc, set_indef);
 }
 
 fn encode_drep_stake_distr(
@@ -2704,11 +2710,19 @@ fn close_if_indefinite(enc: &mut minicbor::Encoder<&mut Vec<u8>>, was_indefinite
 /// encodes is a Conway-era reply (PV >= 9), so the tag is unconditional here.
 ///
 /// The return value goes to [`close_if_indefinite`] after the elements. Before
-/// this helper six `Set` sites wrote `tag(258)` + an always-definite
+/// this helper five `Set` sites wrote `tag(258)` + an always-definite
 /// `array(n)`, which differs from cardano-node's bytes for any Set of 24 or
-/// more elements (e.g. `GetStakePools` on any public network). The one `Set`
-/// not routed here yet is `spssSelfDelegatedOwners` in [`encode_snap_shot`],
-/// which the `StakePoolSnapShot` 11.2.x change rewrites.
+/// more elements (e.g. a DRep with 24 delegators). The one ledger `Set` not
+/// routed here yet is `spssSelfDelegatedOwners` in [`encode_snap_shot`], which
+/// the `StakePoolSnapShot` 11.2.x change rewrites.
+///
+/// Use this ONLY for a Set reached through `LC.toEraCBOR @era` (ledger
+/// `EncCBOR`). A reply that ouroboros-consensus encodes with plain `toCBOR` on
+/// a bare `Set` uses cardano-binary's `encodeSetSkel` instead: definite at
+/// every size. `GetStakePools` is that exception ([`encode_stake_pools`]).
+/// `GetGovState`, `GetConstitution` and `DebugNewEpochState` also say `toCBOR`,
+/// but their ledger `ToCBOR` instances are `toEraCBOR @era`, so their Sets are
+/// `encodeSet` ones.
 fn open_tagged_set(enc: &mut minicbor::Encoder<&mut Vec<u8>>, len: usize) -> bool {
     enc.tag(minicbor::data::Tag::new(258)).ok();
     open_variable_array(enc, len)
@@ -7067,10 +7081,13 @@ mod tests {
     }
 }
 
-/// Every `Set` in an LSQ reply must carry Haskell `encodeSet`'s bytes at
-/// PV >= 9: `tag(258)`, then a definite array up to `lengthThreshold = 23`
-/// elements and an indefinite `9f .. ff` array above (cardano-ledger-binary
-/// rev 95b369053fd3, `Encoding/Encoder.hs` L442-443, L458-490).
+/// Every ledger `Set` in an LSQ reply (one reached through `LC.toEraCBOR`)
+/// must carry Haskell `encodeSet`'s bytes at PV >= 9: `tag(258)`, then a
+/// definite array up to `lengthThreshold = 23` elements and an indefinite
+/// `9f .. ff` array above (cardano-ledger-binary rev 95b369053fd3,
+/// `Encoding/Encoder.hs` L442-443, L458-490). The exception is
+/// `GetStakePools`, encoded with cardano-binary's plain `toCBOR`: definite at
+/// every size.
 ///
 /// Each test drives the REAL reply encoder (`encode_query_result`) and looks
 /// for the Set's exact expected bytes, built here byte by byte without the
@@ -7144,6 +7161,31 @@ mod set_encoding_threshold_tests {
         assert_eq!(dec.position(), reply.len(), "{what}: trailing bytes");
     }
 
+    /// cardano-binary `ToCBOR (Set a)` = `encodeSetSkel`: `encodeSetTag` then
+    /// a DEFINITE `encodeListLen size` at every size (cardano-binary
+    /// `ToCBOR.hs` L779-808, via `encodeContainerSkel` L758-759). No
+    /// threshold, no PV gate.
+    fn cardano_binary_set(elems: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = vec![0xd9, 0x01, 0x02]; // encodeSetTag
+        let n = elems.len();
+        if n <= 23 {
+            out.push(0x80 | n as u8);
+        } else if n <= 0xff {
+            out.extend_from_slice(&[0x98, n as u8]);
+        } else {
+            out.extend_from_slice(&[0x99, (n >> 8) as u8, n as u8]);
+        }
+        for e in elems {
+            out.extend_from_slice(e);
+        }
+        out
+    }
+
+    /// `GetStakePools` is NOT an `encodeSet` site. ouroboros-consensus
+    /// `Shelley/Ledger/Query.hs` `encodeShelleyResult` has
+    /// `GetStakePools -> toCBOR` (L930): cardano-binary's `ToCBOR (Set a)`,
+    /// which is definite at every size. Every other Set-bearing reply goes
+    /// through `LC.toEraCBOR @era` (ledger `EncCBOR`, threshold 23).
     #[test]
     fn get_stake_pools_reply_is_byte_exact_at_the_threshold() {
         for n in SIZES {
@@ -7152,7 +7194,7 @@ mod set_encoding_threshold_tests {
             let elems: Vec<Vec<u8>> = ids.iter().map(|h| bstr28(h)).collect();
             // MsgResult [4, [Set]]: the whole reply, byte for byte.
             let mut expected = vec![0x82, 0x04, 0x81];
-            expected.extend(haskell_set(&elems));
+            expected.extend(cardano_binary_set(&elems));
             assert_eq!(reply, expected, "GetStakePools with {n} pools");
         }
     }

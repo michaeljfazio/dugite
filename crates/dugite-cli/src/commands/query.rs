@@ -850,12 +850,14 @@ fn parse_stake_pools_set(raw: &[u8]) -> Result<Vec<Vec<u8>>> {
     Ok(decode_bytes_set(&mut decoder))
 }
 
-/// Read a Haskell `Set` of byte strings: an optional `tag(258)`, then an array
-/// that is definite up to 23 elements and indefinite (`9f .. ff`) above, as
-/// cardano-ledger-binary's `encodeSet` / `variableListLenEncoding` write it
-/// (rev 95b369053fd3, `Encoding/Encoder.hs` L458-490). A definite-only reader
-/// returned an empty set for any reply of 24 or more elements, e.g.
-/// `GetStakePools` on a public network.
+/// Read a Haskell `Set` of byte strings: an optional `tag(258)`, then a
+/// definite or an indefinite (`9f .. ff`) array. Both forms occur in replies:
+/// cardano-ledger-binary's `encodeSet` (rev 95b369053fd3, `Encoding/Encoder.hs`
+/// L458-490) goes indefinite above 23 elements, e.g. pool owners in
+/// `GetStakePoolParams`; cardano-binary's plain `ToCBOR (Set a)`
+/// (`encodeSetSkel`), used for the `GetStakePools` reply, stays definite at
+/// every size. A definite-only reader returned an empty owner set for 24 or
+/// more owners.
 fn decode_bytes_set(decoder: &mut minicbor::Decoder<'_>) -> Vec<Vec<u8>> {
     let pos = decoder.position();
     match decoder.tag() {
@@ -4809,11 +4811,12 @@ mod tests {
         assert_eq!(pools, vec![vec![0x01; 28], vec![0x02; 28]]);
     }
 
-    /// cardano-node's `GetStakePools` reply is Haskell `encodeSet`: `tag(258)`
-    /// then a definite array up to 23 pools and an indefinite `9f .. ff` array
-    /// above. A definite-only reader returned NO pools for 24 or more.
+    /// The pool-set reader accepts both length forms. cardano-node writes the
+    /// `GetStakePools` reply DEFINITE at every size (cardano-binary `toCBOR`,
+    /// `encodeSetSkel`), but the same reader serves ledger `encodeSet` Sets,
+    /// which are indefinite above 23. Both must decode to the same pools.
     #[test]
-    fn test_parse_stake_pools_reads_the_indefinite_form_above_23() {
+    fn test_parse_stake_pools_reads_both_length_forms() {
         for n in [0usize, 23, 24, 300] {
             let pools: Vec<Vec<u8>> = (0..n)
                 .map(|i| {
@@ -4823,16 +4826,39 @@ mod tests {
                     h
                 })
                 .collect();
-            let mut raw = vec![0x82, 0x04, 0x81, 0xd9, 0x01, 0x02];
-            raw.push(if n <= 23 { 0x80 | n as u8 } else { 0x9f });
+            let mut elems = Vec::new();
             for p in &pools {
-                raw.extend_from_slice(&[0x58, 0x1c]);
-                raw.extend_from_slice(p);
+                elems.extend_from_slice(&[0x58, 0x1c]);
+                elems.extend_from_slice(p);
             }
+            let prefix = [0x82, 0x04, 0x81, 0xd9, 0x01, 0x02];
+            // cardano-binary `encodeSetSkel`: definite at every size.
+            let mut definite = prefix.to_vec();
+            if n <= 23 {
+                definite.push(0x80 | n as u8);
+            } else if n <= 0xff {
+                definite.extend_from_slice(&[0x98, n as u8]);
+            } else {
+                definite.extend_from_slice(&[0x99, (n >> 8) as u8, n as u8]);
+            }
+            definite.extend_from_slice(&elems);
+            assert_eq!(
+                parse_stake_pools_set(&definite).unwrap(),
+                pools,
+                "{n} pools, definite"
+            );
+            // ledger `encodeSet`: indefinite above 23.
             if n > 23 {
-                raw.push(0xff);
+                let mut indefinite = prefix.to_vec();
+                indefinite.push(0x9f);
+                indefinite.extend_from_slice(&elems);
+                indefinite.push(0xff);
+                assert_eq!(
+                    parse_stake_pools_set(&indefinite).unwrap(),
+                    pools,
+                    "{n} pools, indefinite"
+                );
             }
-            assert_eq!(parse_stake_pools_set(&raw).unwrap(), pools, "{n} pools");
         }
     }
 
