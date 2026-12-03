@@ -19491,7 +19491,7 @@ mod tests {
         /// Dugite's Plutus pipeline (script versions, redeemer purposes, the
         /// has-Plutus gate) reads top-level scripts only. Counting the
         /// sub-tx's script would accept a Plutus-locked input with no redeemer
-        /// and no execution. Until #1286 this is a false rejection,
+        /// and no execution. This is a false rejection,
         /// MissingScriptWitness, never a false accept. Both the witness-set
         /// source and the reference-input source are covered.
         #[test]
@@ -19527,6 +19527,145 @@ mod tests {
                     "via_reference={via_reference}: must not be accepted: {errors:?}"
                 );
             }
+        }
+
+        /// #1286: every purpose a SUB-transaction can need a script for is
+        /// checked against what the whole transaction provides. Haskell's
+        /// `dijkstraUtxowTransition` unions every level's needs and every
+        /// level's witness and reference scripts into one
+        /// `babbageMissingScripts` call (`eras/dijkstra/impl/src/Cardano/
+        /// Ledger/Dijkstra/Rules/Utxow.hs:241-266`, cardano-ledger a88b60bd);
+        /// the purposes are `getDijkstraScriptsNeeded` (`Dijkstra/UTxO.hs:
+        /// 171-181`): spending, rewarding, certifying, minting, voting,
+        /// proposing and guarding. Unsupplied: one MissingScriptWitness naming
+        /// the hash. Supplied by the sub-tx's witness set: none.
+        #[test]
+        fn dijkstra_sub_transaction_needs_are_checked_for_every_purpose() {
+            #[derive(Clone, Copy, Debug)]
+            enum Purpose {
+                Spend,
+                Withdraw,
+                Certify,
+                Mint,
+                DRepVote,
+                Guardrail,
+                Guard,
+            }
+            let script = NativeScript::ScriptAll(vec![]);
+            let h = hash_of(&script);
+            let hex = h.to_hex();
+            for purpose in [
+                Purpose::Spend,
+                Purpose::Withdraw,
+                Purpose::Certify,
+                Purpose::Mint,
+                Purpose::DRepVote,
+                Purpose::Guardrail,
+                Purpose::Guard,
+            ] {
+                for supplied in [false, true] {
+                    let mut utxo = utxo_with_ref(&pubkey_script());
+                    let locked = txin([0x09; 32]);
+                    utxo.insert(locked.clone(), script_locked_out(h, 5_000_000));
+                    let mut tx = make_simple_tx(txin(FUND_ID), 9_800_000, 200_000);
+                    tx.era = dugite_primitives::era::Era::Dijkstra;
+                    let mut sub = SubTransaction {
+                        tx_id: Hash32::from_bytes([0x6E; 32]),
+                        ..Default::default()
+                    };
+                    match purpose {
+                        Purpose::Spend => sub.inputs.push(locked),
+                        Purpose::Withdraw => {
+                            sub.withdrawals
+                                .insert(make_reward_account_script(h), Lovelace(0));
+                        }
+                        Purpose::Certify => sub
+                            .certificates
+                            .push(Certificate::StakeDeregistration(Credential::Script(h))),
+                        Purpose::Mint => {
+                            sub.mint
+                                .entry(h)
+                                .or_default()
+                                .insert(AssetName(b"T".to_vec()), 1);
+                        }
+                        Purpose::DRepVote => {
+                            sub.voting_procedures.insert(
+                                Voter::DRep(Credential::Script(h)),
+                                BTreeMap::from([(
+                                    GovActionId {
+                                        transaction_id: Hash32::from_bytes([0xB3; 32]),
+                                        action_index: 0,
+                                    },
+                                    VotingProcedure {
+                                        vote: Vote::Yes,
+                                        anchor: None,
+                                    },
+                                )]),
+                            );
+                        }
+                        Purpose::Guardrail => sub.proposal_procedures.push(ProposalProcedure {
+                            deposit: ProtocolParameters::mainnet_defaults().gov_action_deposit,
+                            return_addr: make_reward_account_vkey(Hash28::from_bytes([0x11; 28])),
+                            gov_action: GovAction::ParameterChange {
+                                prev_action_id: None,
+                                protocol_param_update: Box::new(ProtocolParamUpdate::default()),
+                                policy_hash: Some(h),
+                            },
+                            anchor: Anchor {
+                                url: "https://example.com".to_string(),
+                                data_hash: Hash32::from_bytes([0xD0; 32]),
+                            },
+                        }),
+                        Purpose::Guard => sub.guards.push(Credential::Script(h)),
+                    }
+                    if supplied {
+                        sub.witness_set.native_scripts.push(script.clone());
+                    }
+                    tx.body.sub_transactions.push(sub);
+                    let errors = validate(&tx, &utxo);
+                    let missing = errors
+                        .iter()
+                        .filter(
+                            |e| matches!(e, ValidationError::MissingScriptWitness(x) if *x == hex),
+                        )
+                        .count();
+                    let extraneous = errors
+                        .iter()
+                        .any(|e| matches!(e, ValidationError::ExtraneousScriptWitness { .. }));
+                    let ctx = format!("{purpose:?} supplied={supplied}: {errors:?}");
+                    assert_eq!(missing, usize::from(!supplied), "{ctx}");
+                    assert!(
+                        !extraneous,
+                        "a needed sub-tx script is not extraneous: {ctx}"
+                    );
+                }
+            }
+        }
+
+        /// #1286 control: before Dijkstra a hand-built transaction's
+        /// sub-transactions need nothing and provide nothing, so an
+        /// unsupplied sub-tx need raises no error.
+        #[test]
+        fn sub_transaction_needs_are_not_checked_before_dijkstra() {
+            let h = hash_of(&NativeScript::ScriptAll(vec![]));
+            let mut utxo = utxo_with_ref(&pubkey_script());
+            let locked = txin([0x09; 32]);
+            utxo.insert(locked.clone(), script_locked_out(h, 5_000_000));
+            let mut tx = make_simple_tx(txin(FUND_ID), 9_800_000, 200_000);
+            tx.era = dugite_primitives::era::Era::Conway;
+            tx.body.sub_transactions.push(SubTransaction {
+                tx_id: Hash32::from_bytes([0x6F; 32]),
+                inputs: vec![locked],
+                ..Default::default()
+            });
+            let errors = validate(&tx, &utxo);
+            assert!(
+                !errors.iter().any(|e| matches!(
+                    e,
+                    ValidationError::MissingScriptWitness(x) if *x == h.to_hex()
+                )),
+                "{errors:?}"
+            );
         }
 
         /// Sub-tx scripts count at the top level only from Dijkstra on. A
