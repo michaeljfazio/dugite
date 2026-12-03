@@ -23,12 +23,26 @@ fn hex_file(rel: &str) -> Vec<u8> {
     hex::decode(std::fs::read_to_string(path).unwrap().trim()).unwrap()
 }
 
+/// A Shelley-family fixture block by name; "allegra" is the Mary block re-tagged as Allegra.
+fn vector(name: &str) -> Vec<u8> {
+    if name == "allegra" {
+        let mut b = hex_file("test_vectors/mary.hex");
+        assert_eq!(&b[..2], &[0x82, 0x04], "the Mary fixture's storage era tag");
+        b[1] = 0x03;
+        return b;
+    }
+    hex_file(&format!("test_vectors/{name}.hex"))
+}
+
 /// A stray uint, a stray break, a stray null and a complete trailing item.
 const TRAILING: [&[u8]; 4] = [&[0x00], &[0xff], &[0xf6], &[0x82, 0x00, 0x00]];
 
-/// (fixture, wire HFC era index of the block's transactions)
-const SHELLEY_FAMILY: [(&str, u16); 5] = [
+/// (fixture, wire HFC era index of the block's transactions). "allegra" is the Mary
+/// fixture with its storage era tag set to 3: the repository has no real Allegra block, and
+/// this one's transactions carry no multi-asset value, so it decodes as Allegra.
+const SHELLEY_FAMILY: [(&str, u16); 6] = [
     ("shelley", 1),
+    ("allegra", 2),
     ("mary", 3),
     ("alonzo", 4),
     ("babbage", 5),
@@ -45,7 +59,7 @@ fn assert_leftover<T: std::fmt::Debug>(r: Result<T, SerializationError>, what: &
 fn block_fixtures() -> Vec<(String, Vec<u8>)> {
     let mut v: Vec<(String, Vec<u8>)> = SHELLEY_FAMILY
         .iter()
-        .map(|(n, _)| (n.to_string(), hex_file(&format!("test_vectors/{n}.hex"))))
+        .map(|(n, _)| (n.to_string(), vector(n)))
         .collect();
     for i in 1..=8 {
         let name = format!("pallas_byron{i}");
@@ -79,7 +93,7 @@ fn a_block_with_trailing_bytes_is_refused_in_every_era() {
 fn a_transaction_with_trailing_bytes_is_refused_in_every_era() {
     let mut checked = 0;
     for (name, era_id) in SHELLEY_FAMILY {
-        let block = decode_block(&hex_file(&format!("test_vectors/{name}.hex"))).unwrap();
+        let block = decode_block(&vector(name)).unwrap();
         for (i, tx) in block.transactions.iter().enumerate() {
             let raw = tx.raw_cbor.as_deref().expect("a block tx keeps its bytes");
             let exact = decode_transaction(era_id, raw)
@@ -124,23 +138,27 @@ fn wrap(era: u8, header: &[u8]) -> Vec<u8> {
     v
 }
 
+/// (fixture, storage era tag, wire HFC index)
+const HEADERS: [(&str, u8, u8); 6] = [
+    ("shelley", 2, 1),
+    ("allegra", 3, 2),
+    ("mary", 4, 3),
+    ("alonzo", 5, 4),
+    ("babbage", 6, 5),
+    ("conway", 7, 6),
+];
+
+/// Bytes after the `[era, #6.24(bytes)]` wrapper (the check in `decode_wrapped_block_header`
+/// and `decode_wire_wrapped_block_header` themselves, not the era decoder's).
 #[test]
-fn a_wrapped_header_with_trailing_bytes_is_refused() {
-    // (fixture, storage era tag, wire HFC index)
-    for (name, storage, wire) in [
-        ("shelley", 2u8, 1u8),
-        ("mary", 4, 3),
-        ("alonzo", 5, 4),
-        ("babbage", 6, 5),
-        ("conway", 7, 6),
-    ] {
-        let header = header_of(&hex_file(&format!("test_vectors/{name}.hex")));
+fn bytes_after_the_header_wrapper_are_refused() {
+    for (name, storage, wire) in HEADERS {
+        let header = header_of(&vector(name));
         decode_wrapped_block_header(&wrap(storage, &header))
             .unwrap_or_else(|e| panic!("{name}: exact storage-wrapped header: {e}"));
         decode_wire_wrapped_block_header(&wrap(wire, &header))
             .unwrap_or_else(|e| panic!("{name}: exact wire-wrapped header: {e}"));
         for t in TRAILING {
-            // After the wrapper.
             let mut outer = wrap(storage, &header);
             outer.extend_from_slice(t);
             assert_leftover(
@@ -153,7 +171,16 @@ fn a_wrapped_header_with_trailing_bytes_is_refused() {
                 decode_wire_wrapped_block_header(&outer),
                 &format!("{name} wire wrapper + {t:02x?}"),
             );
-            // Inside the tag-24 payload.
+        }
+    }
+}
+
+/// Bytes after the header INSIDE the tag-24 payload (the era header decoder's check).
+#[test]
+fn a_header_payload_with_trailing_bytes_is_refused() {
+    for (name, storage, wire) in HEADERS {
+        let header = header_of(&vector(name));
+        for t in TRAILING {
             let mut h = header.clone();
             h.extend_from_slice(t);
             assert_leftover(

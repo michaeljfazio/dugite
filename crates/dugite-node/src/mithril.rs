@@ -1913,6 +1913,43 @@ mod tests {
         assert_eq!(n, 3);
     }
 
+    /// Bytes after the LAST indexed block of a chunk: the index reads that block as
+    /// `offset..chunk_len`, so the junk is inside its slice. Haskell reads the same slice and
+    /// `parseBlock` throws `TrailingDataError` (ouroboros-consensus 5.4.0.1
+    /// `Storage/ImmutableDB/Impl/Iterator.hs` L741-754). Replay must stop with the corruption
+    /// error at that block, not replay it with the junk kept as its bytes.
+    #[test]
+    fn indexed_chunk_refuses_junk_after_its_last_block() {
+        let chain = linked_vector_chain();
+        let last_offset: u64 = chain[..2].iter().map(|(_, b)| b.len() as u64).sum();
+        for junk in [&[0x00u8][..], &[0xf6], &[0x82, 0x00, 0x00]] {
+            let dir = tempfile::tempdir().unwrap();
+            write_test_chunk(dir.path(), 0, &chain, true);
+            let path = dir.path().join("00000.chunk");
+            let mut bytes = fs::read(&path).unwrap();
+            bytes.extend_from_slice(junk);
+            fs::write(&path, bytes).unwrap();
+
+            let mut seen = Vec::new();
+            let err = replay_from_chunk_files(dir.path(), 0, 0, decode_like_the_node(&mut seen))
+                .expect_err("a last block followed by junk must stop replay");
+            match corruption(&err) {
+                ChunkCorruption::UndecodableIndexedBlock {
+                    offset,
+                    len,
+                    detail,
+                    ..
+                } => {
+                    assert_eq!(*offset, last_offset, "junk {junk:02x?}");
+                    assert_eq!(*len, chain[2].1.len() + junk.len(), "junk {junk:02x?}");
+                    assert!(detail.contains("DecoderErrorLeftover"), "{detail}");
+                }
+                other => panic!("junk {junk:02x?}: wrong corruption: {other}"),
+            }
+            assert_eq!(seen.len(), 2, "the blocks before it replayed");
+        }
+    }
+
     /// The secondary index lists a block, the block does not decode: replay
     /// stops at it and never reaches the block after it.
     #[test]

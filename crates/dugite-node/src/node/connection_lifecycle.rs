@@ -184,6 +184,115 @@ pub(crate) const GENESIS_PARKED_DYNAMO_MARGIN_SLOTS: u64 = 2_000;
 // silent one on ANY network.
 const _: () = assert!(GENESIS_PARKED_DYNAMO_MARGIN_SLOTS < 25_920);
 
+/// Admit one transaction a TxSubmission2 (N2N) peer delivered: the body of the server's
+/// `on_tx` callback.
+///
+/// The tx bytes are the GenTx tag-24 payload. Haskell decodes them with `fromCBOR`
+/// (ouroboros-consensus 5.4.0.1 `Shelley/Node/Serialisation.hs` L224-225), which is
+/// `unwrapCBORinCBOR` (`Shelley/Ledger/Mempool.hs` L285-290) and fails on "trailing bytes
+/// in CBOR-in-CBOR": a tx followed by any byte decodes in no era and is rejected.
+pub(crate) fn admit_n2n_tx(
+    addr: SocketAddr,
+    tx_hash: [u8; 32],
+    tx_bytes: &[u8],
+    tx_mempool: &Mempool,
+    tx_metrics: &NodeMetrics,
+    validator: &dyn TxValidator,
+) -> dugite_network::TxAdmission {
+    use dugite_network::TxAdmission;
+    // Track every transaction received from peers in real-time.
+    tx_metrics
+        .transactions_received
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+    // B7: Hard cap on tx body size before any decoding or
+    // Plutus evaluation.  A malicious peer can send a tx at
+    // the maximum protocol size (16,384 bytes) that passes
+    // Phase-1 but triggers worst-case Plutus V3 execution.
+    // Without this pre-flight check, 100 such txs in rapid
+    // succession can saturate the tokio runtime for seconds.
+    // The Cardano protocol max tx size is 16,384 bytes per
+    // protocol parameter `maxTxSize` (Conway value).
+    const MAX_TX_BODY_BYTES: usize = 16_384;
+    if tx_bytes.len() > MAX_TX_BODY_BYTES {
+        tx_metrics
+            .transactions_rejected
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return TxAdmission::Rejected;
+    }
+
+    // Run full Phase-1 + Phase-2 validation (including IsValid
+    // tag check) before mempool admission.  This mirrors
+    // Haskell cardano-node's `applyTx` (mempool admission path)
+    // and prevents DoS via is_valid=false / script-passes txs
+    // (#522).  Try all supported eras for decoding.
+    let size_bytes = tx_bytes.len();
+    for era_id in [6u16, 5, 4, 3, 2] {
+        if let Ok(tx) = dugite_serialization::decode_transaction(era_id, tx_bytes) {
+            // #864: reconcile the CANONICAL txid — the decoder
+            // computes `tx.hash = blake2b_256(raw_body_cbor)`
+            // over the body span — against the txid the peer
+            // ATTESTED in MsgReplyTxIds. A mismatch means the
+            // peer delivered a valid body under a key that is
+            // NOT its hash, breaking the mempool invariant
+            // `key == blake2b(body)` (a censorship /
+            // propagation-poisoning lever). This is a protocol
+            // integrity violation, not a validation failure:
+            // convict the peer and drop the connection.
+            // `tx.hash` is era-independent (the body-span bytes
+            // are the same regardless of which era schema
+            // interprets them), so a first-decode mismatch is
+            // authoritative.
+            if tx.hash.as_bytes() != &tx_hash {
+                debug!(
+                    %addr,
+                    attested = %dugite_primitives::hash::Hash32::from_bytes(tx_hash).to_hex(),
+                    computed = %tx.hash.to_hex(),
+                    "N2N peer attested a txid != blake2b(body) — convicting"
+                );
+                tx_metrics
+                    .transactions_rejected
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return TxAdmission::Convict;
+            }
+
+            // Phase-1 + Phase-2 validation via LedgerTxValidator.
+            if let Err(e) = validator.validate_tx(era_id, tx_bytes) {
+                debug!(
+                    %addr,
+                    tx_hash = %tx.hash.to_hex(),
+                    reason = ?e,
+                    "N2N tx rejected by validator"
+                );
+                tx_metrics
+                    .transactions_rejected
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return TxAdmission::Rejected;
+            }
+
+            // Key the mempool on the verified canonical hash
+            // (== attested txid) rather than trusting the wire.
+            let hash = tx.hash;
+            if tx_mempool.add_tx(hash, tx, size_bytes).is_ok() {
+                tx_metrics
+                    .transactions_validated
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return TxAdmission::Accepted;
+            } else {
+                tx_metrics
+                    .transactions_rejected
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return TxAdmission::Rejected;
+            }
+        }
+    }
+    // Failed to decode in any era — count as rejected.
+    tx_metrics
+        .transactions_rejected
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    TxAdmission::Rejected
+}
+
 /// Decode one BlockFetch `MsgBlock` payload: the bytes inside its `#6.24` wrapper.
 ///
 /// Haskell decodes the payload with `unwrapCBORinCBOR (decodeDiskHfcBlock ccfg)`
@@ -4197,100 +4306,14 @@ impl ConnectionLifecycleManager {
                     let tx_metrics = metrics;
                     let validator = tx_validator;
                     move |tx_hash: [u8; 32], tx_bytes: Vec<u8>| -> dugite_network::TxAdmission {
-                        use dugite_network::TxAdmission;
-                        // Track every transaction received from peers in real-time.
-                        tx_metrics
-                            .transactions_received
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
-                        // B7: Hard cap on tx body size before any decoding or
-                        // Plutus evaluation.  A malicious peer can send a tx at
-                        // the maximum protocol size (16,384 bytes) that passes
-                        // Phase-1 but triggers worst-case Plutus V3 execution.
-                        // Without this pre-flight check, 100 such txs in rapid
-                        // succession can saturate the tokio runtime for seconds.
-                        // The Cardano protocol max tx size is 16,384 bytes per
-                        // protocol parameter `maxTxSize` (Conway value).
-                        const MAX_TX_BODY_BYTES: usize = 16_384;
-                        if tx_bytes.len() > MAX_TX_BODY_BYTES {
-                            tx_metrics
-                                .transactions_rejected
-                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            return TxAdmission::Rejected;
-                        }
-
-                        // Run full Phase-1 + Phase-2 validation (including IsValid
-                        // tag check) before mempool admission.  This mirrors
-                        // Haskell cardano-node's `applyTx` (mempool admission path)
-                        // and prevents DoS via is_valid=false / script-passes txs
-                        // (#522).  Try all supported eras for decoding.
-                        let size_bytes = tx_bytes.len();
-                        for era_id in [6u16, 5, 4, 3, 2] {
-                            if let Ok(tx) =
-                                dugite_serialization::decode_transaction(era_id, &tx_bytes)
-                            {
-                                // #864: reconcile the CANONICAL txid — the decoder
-                                // computes `tx.hash = blake2b_256(raw_body_cbor)`
-                                // over the body span — against the txid the peer
-                                // ATTESTED in MsgReplyTxIds. A mismatch means the
-                                // peer delivered a valid body under a key that is
-                                // NOT its hash, breaking the mempool invariant
-                                // `key == blake2b(body)` (a censorship /
-                                // propagation-poisoning lever). This is a protocol
-                                // integrity violation, not a validation failure:
-                                // convict the peer and drop the connection.
-                                // `tx.hash` is era-independent (the body-span bytes
-                                // are the same regardless of which era schema
-                                // interprets them), so a first-decode mismatch is
-                                // authoritative.
-                                if tx.hash.as_bytes() != &tx_hash {
-                                    debug!(
-                                        %addr,
-                                        attested = %dugite_primitives::hash::Hash32::from_bytes(tx_hash).to_hex(),
-                                        computed = %tx.hash.to_hex(),
-                                        "N2N peer attested a txid != blake2b(body) — convicting"
-                                    );
-                                    tx_metrics
-                                        .transactions_rejected
-                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    return TxAdmission::Convict;
-                                }
-
-                                // Phase-1 + Phase-2 validation via LedgerTxValidator.
-                                if let Err(e) = validator.validate_tx(era_id, &tx_bytes) {
-                                    debug!(
-                                        %addr,
-                                        tx_hash = %tx.hash.to_hex(),
-                                        reason = ?e,
-                                        "N2N tx rejected by validator"
-                                    );
-                                    tx_metrics
-                                        .transactions_rejected
-                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    return TxAdmission::Rejected;
-                                }
-
-                                // Key the mempool on the verified canonical hash
-                                // (== attested txid) rather than trusting the wire.
-                                let hash = tx.hash;
-                                if tx_mempool.add_tx(hash, tx, size_bytes).is_ok() {
-                                    tx_metrics
-                                        .transactions_validated
-                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    return TxAdmission::Accepted;
-                                } else {
-                                    tx_metrics
-                                        .transactions_rejected
-                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    return TxAdmission::Rejected;
-                                }
-                            }
-                        }
-                        // Failed to decode in any era — count as rejected.
-                        tx_metrics
-                            .transactions_rejected
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        TxAdmission::Rejected
+                        admit_n2n_tx(
+                            addr,
+                            tx_hash,
+                            &tx_bytes,
+                            &tx_mempool,
+                            &tx_metrics,
+                            validator.as_ref(),
+                        )
                     }
                 };
 
@@ -8390,6 +8413,15 @@ mod blockfetch_leftover_tests {
         hex::decode(std::fs::read_to_string(path).expect("fixture").trim()).expect("hex")
     }
 
+    /// The repository has no real Allegra block: the Mary fixture with its storage era tag
+    /// set to 3 (its transactions carry no multi-asset value, so it decodes as Allegra).
+    fn allegra_block() -> Vec<u8> {
+        let mut b = fixture("test_vectors/mary.hex");
+        assert_eq!(&b[..2], &[0x82, 0x04]);
+        b[1] = 0x03;
+        b
+    }
+
     /// `MsgBlock` as Haskell puts it on the wire: `[4, #6.24(bstr(payload))]`.
     fn msg_block(payload: &[u8]) -> Vec<u8> {
         let mut buf = Vec::new();
@@ -8416,6 +8448,7 @@ mod blockfetch_leftover_tests {
             .iter()
             .map(|n| fixture(&format!("test_vectors/{n}.hex")))
             .collect();
+        blocks.push(allegra_block());
         blocks.push(fixture("fixtures/byron_blocks/pallas_byron1.hex"));
         for block in blocks {
             let honest = intake(&msg_block(&block)).expect("the honest block decodes");
@@ -8440,5 +8473,73 @@ mod blockfetch_leftover_tests {
                 }
             }
         }
+    }
+
+    struct AcceptAll;
+    impl TxValidator for AcceptAll {
+        fn validate_tx(
+            &self,
+            _era_id: u16,
+            _tx_bytes: &[u8],
+        ) -> Result<(), dugite_network::TxValidationError> {
+            Ok(())
+        }
+    }
+
+    /// TxSubmission2 (N2N): a transaction followed by any byte is refused through the server's
+    /// `on_tx` path (`admit_n2n_tx`) and never reaches the mempool. The validator accepts
+    /// everything, so only the decode can refuse it.
+    #[test]
+    fn an_n2n_tx_with_trailing_bytes_is_refused() {
+        use dugite_network::TxAdmission;
+        let addr: SocketAddr = "127.0.0.1:3001".parse().unwrap();
+        // (fixture, wire era of its transactions) for the eras `admit_n2n_tx` tries.
+        let cases: Vec<(Vec<u8>, &str)> = vec![
+            (fixture("test_vectors/conway.hex"), "conway"),
+            (fixture("test_vectors/babbage.hex"), "babbage"),
+            (fixture("test_vectors/alonzo.hex"), "alonzo"),
+            (fixture("test_vectors/mary.hex"), "mary"),
+            (allegra_block(), "allegra"),
+        ];
+        let mut exercised = Vec::new();
+        for (block, name) in cases {
+            let block = dugite_serialization::decode_block(&block).expect("fixture");
+            // Not every fixture block carries a transaction.
+            let Some(tx) = block.transactions.first() else {
+                continue;
+            };
+            exercised.push(name);
+            let exact = tx.raw_cbor.clone().expect("tx bytes");
+            let hash = *tx.hash.as_bytes();
+
+            let mempool = Mempool::new(dugite_mempool::MempoolConfig::default());
+            let metrics = NodeMetrics::new();
+            assert_eq!(
+                admit_n2n_tx(addr, hash, &exact, &mempool, &metrics, &AcceptAll),
+                TxAdmission::Accepted,
+                "{name}: the exact tx is admitted"
+            );
+
+            for junk in [&[0x00u8][..], &[0xf6], &[0x80]] {
+                let mempool = Mempool::new(dugite_mempool::MempoolConfig::default());
+                let mut padded = exact.clone();
+                padded.extend_from_slice(junk);
+                let got = admit_n2n_tx(addr, hash, &padded, &mempool, &metrics, &AcceptAll);
+                assert_eq!(
+                    got,
+                    TxAdmission::Rejected,
+                    "{name}: a tx followed by {junk:02x?} must be rejected"
+                );
+                assert!(
+                    !mempool.contains(&tx.hash),
+                    "{name}: a tx followed by {junk:02x?} reached the mempool"
+                );
+            }
+        }
+        eprintln!("N2N leftover cases exercised: {exercised:?}");
+        assert!(
+            exercised.len() >= 3,
+            "fixtures with transactions: {exercised:?}"
+        );
     }
 }
