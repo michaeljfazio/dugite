@@ -9738,6 +9738,170 @@ fn test_block_does_not_connect_without_ebb_advance() {
 }
 
 // ============================================================================
+// Block-number continuity — Haskell `validateEnvelope` (`UnexpectedBlockNo`)
+// ============================================================================
+
+/// A Byron MAIN block (it carries the Byron aux data an EBB lacks).
+fn make_byron_main_block_test(slot: u64, block_no: u64, prev_hash: Hash32) -> Block {
+    let mut b = make_byron_block_ebb_test(slot, block_no, prev_hash);
+    b.byron = Some(Box::new(dugite_primitives::block::ByronBlockAux {
+        protocol_version: (1, 0, 0),
+        issuer_pubkey: vec![],
+        delegate_pubkey: vec![],
+        block_signature: vec![],
+        block_signed_bytes: vec![],
+        dlg_certs: vec![],
+        upd_proposal: None,
+        upd_votes: vec![],
+        claimed_body_proof: Some(dugite_primitives::block::ByronBodyProof {
+            tx_count: 0,
+            tx_root: Hash32::ZERO,
+            witnesses_hash: Hash32::ZERO,
+            dlg_hash: Hash32::ZERO,
+            upd_hash: Hash32::ZERO,
+        }),
+        recovered_body_proof: dugite_primitives::block::ByronBodyProof {
+            tx_count: 0,
+            tx_root: Hash32::ZERO,
+            witnesses_hash: Hash32::ZERO,
+            dlg_hash: Hash32::ZERO,
+            upd_hash: Hash32::ZERO,
+        },
+    }));
+    b
+}
+
+fn assert_unexpected_block_no(r: Result<(), LedgerError>, expected: u64, actual: u64) {
+    match r {
+        Err(LedgerError::UnexpectedBlockNo {
+            expected: e,
+            actual: a,
+        }) => assert_eq!((e, a), (expected, actual)),
+        other => panic!("expected UnexpectedBlockNo({expected}, {actual}), got {other:?}"),
+    }
+}
+
+#[test]
+fn test_block_no_must_be_the_tips_plus_one() {
+    let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
+    state.tip = Tip {
+        point: Point::Specific(SlotNo(10), Hash32::from_bytes([0xA0; 32])),
+        block_number: BlockNo(7),
+    };
+    let at = |n| make_empty_block(11, n, Hash32::from_bytes([0xA0; 32]));
+    state.check_block_no(&at(8), false).expect("successor");
+    assert_unexpected_block_no(state.check_block_no(&at(9), false), 8, 9);
+    assert_unexpected_block_no(state.check_block_no(&at(7), false), 8, 7);
+    assert_unexpected_block_no(state.check_block_no(&at(6), false), 8, 6);
+    assert_unexpected_block_no(state.check_block_no(&at(u64::MAX), false), 8, u64::MAX);
+}
+
+/// A block that does not extend the ledger tip is not judged against it: a
+/// replay can leave the tip elsewhere than the block's parent, and judging an
+/// honest block against the wrong predecessor would blame it.
+#[test]
+fn test_block_no_is_not_judged_for_a_block_that_does_not_extend_the_tip() {
+    let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
+    state.tip = Tip {
+        point: Point::Specific(SlotNo(10), Hash32::from_bytes([0xA0; 32])),
+        block_number: BlockNo(7),
+    };
+    // Wrong number AND a parent that is not the tip: not this check's block.
+    let elsewhere = make_empty_block(11, 99, Hash32::from_bytes([0xB0; 32]));
+    state.check_block_no(&elsewhere, false).expect("not judged");
+    // The same wrong number on a block that does extend the tip is refused.
+    let extends = make_empty_block(11, 99, Hash32::from_bytes([0xA0; 32]));
+    assert_unexpected_block_no(state.check_block_no(&extends, false), 8, 99);
+}
+
+/// `Origin`: the first block is number 0 (`expectedFirstBlockNo`), Byron
+/// included: the genesis EBB is the first block and is number 0.
+#[test]
+fn test_first_block_no_is_zero() {
+    let state = LedgerState::new(ProtocolParameters::mainnet_defaults());
+    assert_eq!(state.tip.point, Point::Origin);
+    state
+        .check_block_no(&make_empty_block(1, 0, Hash32::ZERO), false)
+        .expect("number 0");
+    assert_unexpected_block_no(
+        state.check_block_no(&make_empty_block(1, 1, Hash32::ZERO), false),
+        0,
+        1,
+    );
+    state
+        .check_block_no(&make_byron_block_ebb_test(0, 0, Hash32::ZERO), false)
+        .expect("the genesis EBB is number 0");
+    assert_unexpected_block_no(
+        state.check_block_no(&make_byron_main_block_test(1, 1, Hash32::ZERO), false),
+        0,
+        1,
+    );
+}
+
+/// A Byron EBB shares its predecessor's number; the main block after it (the
+/// EBB itself is the tip, applied as a block) is the EBB's number plus one;
+/// an EBB after an EBB is the successor (`(IsEBB, IsEBB) -> succ b`).
+#[test]
+fn test_byron_ebb_shares_its_predecessors_block_no() {
+    let mut state = make_byron_ledger_state();
+    let tip_hash = Hash32::from_bytes([0xA0; 32]);
+    state.tip = Tip {
+        point: Point::Specific(SlotNo(21_500), tip_hash),
+        block_number: BlockNo(50),
+    };
+    let ebb = |n| make_byron_block_ebb_test(21_600, n, tip_hash);
+    assert!(ebb(50).is_byron_ebb());
+    state
+        .check_block_no(&ebb(50), false)
+        .expect("EBB repeats the number");
+    assert_unexpected_block_no(state.check_block_no(&ebb(51), false), 50, 51);
+
+    // A main block directly after a main block is the successor, not a repeat.
+    let main = |n| make_byron_main_block_test(21_601, n, tip_hash);
+    assert!(!main(51).is_byron_ebb());
+    state
+        .check_block_no(&main(51), false)
+        .expect("main successor");
+    assert_unexpected_block_no(state.check_block_no(&main(50), false), 51, 50);
+
+    // The EBB is applied and is the tip, with its own number (50). The main
+    // block after it is 51, and a second EBB would be 51 as well.
+    let ebb_hash = test_ebb_hash(1);
+    state.tip = Tip {
+        point: Point::Specific(SlotNo(21_600), ebb_hash),
+        block_number: BlockNo(50),
+    };
+    state
+        .check_block_no(&make_byron_main_block_test(21_601, 51, ebb_hash), true)
+        .expect("main block after the EBB");
+    let second_ebb = make_byron_block_ebb_test(21_602, 51, ebb_hash);
+    state
+        .check_block_no(&second_ebb, true)
+        .expect("EBB after an EBB is the successor");
+    assert_unexpected_block_no(
+        state.check_block_no(&make_byron_block_ebb_test(21_602, 50, ebb_hash), true),
+        51,
+        50,
+    );
+}
+
+/// The Byron-to-Shelley transition: the first Shelley block is the last Byron
+/// block's number plus one (the HFC answers `succ` when the eras differ).
+#[test]
+fn test_first_shelley_block_after_byron_is_the_successor() {
+    let mut state = make_byron_ledger_state();
+    state.tip = Tip {
+        point: Point::Specific(SlotNo(4_492_799), Hash32::from_bytes([0xA0; 32])),
+        block_number: BlockNo(4_490_510),
+    };
+    let mut shelley = make_empty_block(4_492_800, 4_490_511, Hash32::from_bytes([0xA0; 32]));
+    shelley.era = Era::Shelley;
+    state.check_block_no(&shelley, false).expect("successor");
+    shelley.header.block_number = BlockNo(4_490_510);
+    assert_unexpected_block_no(state.check_block_no(&shelley, false), 4_490_511, 4_490_510);
+}
+
+// ============================================================================
 // Issue #439 — hash-mismatch bypass is mode-gated
 // ============================================================================
 //
@@ -20045,4 +20209,47 @@ fn instant_stake_rebuild_holds_no_zero_entry() {
         "rebuilt instant stake holds a zero entry: {stake:?}"
     );
     assert_eq!(stake.len(), 1);
+}
+
+/// The bulk-sync path does not apply an EBB as a block: it moves the ledger
+/// tip onto it with `advance_past_ebb`. The block-number check of the next
+/// block reads that tip, so its number must be the EBB's own, which Haskell
+/// makes the predecessor's (`expectedNextBlockNo`: `(IsNotEBB, IsEBB) -> b`).
+/// Otherwise the first main block of every Byron epoch synced this way would
+/// be refused as `UnexpectedBlockNo`.
+#[test]
+fn test_advance_past_ebb_leaves_the_ebbs_own_block_no() {
+    // Mid-chain: tip a main block numbered 50.
+    let mut state = make_byron_ledger_state();
+    state.tip = Tip {
+        point: Point::Specific(SlotNo(21_599), Hash32::from_bytes([0xA0; 32])),
+        block_number: BlockNo(50),
+    };
+    let ebb_hash = test_ebb_hash(1);
+    state.advance_past_ebb(ebb_hash).expect("Byron ledger");
+    assert_eq!(state.tip.point.hash(), Some(&ebb_hash));
+    assert_eq!(state.tip.block_number, BlockNo(50), "the EBB's number");
+    state
+        .check_block_no(&make_byron_main_block_test(21_601, 51, ebb_hash), true)
+        .expect("the first main block of the epoch");
+    assert_unexpected_block_no(
+        state.check_block_no(&make_byron_main_block_test(21_601, 52, ebb_hash), true),
+        51,
+        52,
+    );
+
+    // Genesis: the genesis EBB is number 0 and the first main block 1.
+    let mut state = make_byron_ledger_state();
+    assert_eq!(state.tip.point, Point::Origin);
+    let genesis_ebb = test_ebb_hash(0);
+    state.advance_past_ebb(genesis_ebb).expect("Byron ledger");
+    assert_eq!(state.tip.block_number, BlockNo(0));
+    state
+        .check_block_no(&make_byron_main_block_test(1, 1, genesis_ebb), true)
+        .expect("the first main block after the genesis EBB");
+    assert_unexpected_block_no(
+        state.check_block_no(&make_byron_main_block_test(1, 0, genesis_ebb), true),
+        1,
+        0,
+    );
 }
