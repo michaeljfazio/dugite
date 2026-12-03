@@ -1738,6 +1738,48 @@ mod tests {
     // `Alonzo/Rules/Utxow.hs:239-262` (`hasExactSetOfRedeemers`, run
     // unconditionally by `babbageUtxowTransition`).
 
+    /// LocalTxSubmission: a transaction followed by any byte is refused before validation.
+    ///
+    /// Haskell decodes the GenTx with `unwrapCBORinCBOR` (ouroboros-consensus 5.4.0.1
+    /// `Shelley/Ledger/Mempool.hs` L285-290), whose `fromSerialised` fails with "trailing
+    /// bytes in CBOR-in-CBOR" (ouroboros-network 2.0.0.0 `Ouroboros/Network/Block.hs` L483).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn validate_tx_refuses_a_transaction_with_trailing_bytes() {
+        let mut params = ProtocolParameters::mainnet_defaults();
+        params.protocol_version_major = 10;
+        let mut ledger_state = LedgerState::new(params.clone());
+        ledger_state.epochs.protocol_params = params;
+        let validator = LedgerTxValidator {
+            ledger: Arc::new(RwLock::new(ledger_state)),
+            slot_config: dugite_ledger::plutus::SlotConfig {
+                zero_time: 0,
+                zero_slot: 0,
+                slot_length: 1000,
+                safe_zone_horizon_slot: None,
+            },
+            metrics: Arc::new(crate::metrics::NodeMetrics::new()),
+            mempool: None,
+            network: dugite_primitives::network::NetworkId::Testnet,
+            era_history: Arc::new(RwLock::new(conway_era_history_for_test())),
+        };
+
+        let exact = minimal_decodable_conway_tx_bytes();
+        let honest = validator.validate_tx(6, &exact);
+        assert!(
+            !matches!(honest, Err(TxValidationError::DecodeFailed { .. })),
+            "the exact transaction decodes (it may fail validation later): {honest:?}"
+        );
+        for junk in [&[0x00u8][..], &[0xf6], &[0x80]] {
+            let mut padded = exact.clone();
+            padded.extend_from_slice(junk);
+            let result = validator.validate_tx(6, &padded);
+            assert!(
+                matches!(&result, Err(TxValidationError::DecodeFailed { reason }) if reason.contains("DecoderErrorLeftover")),
+                "a transaction followed by {junk:02x?} must be refused as a leftover, got {result:?}"
+            );
+        }
+    }
+
     /// The attack: spend a UTxO locked by a PlutusV3 script that exists only as
     /// the reference script of a bystander reference input, with no witness,
     /// no redeemer and no collateral. Before the fix `validate_tx` returned `Ok`.

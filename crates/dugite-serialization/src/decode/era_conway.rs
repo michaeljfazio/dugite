@@ -124,7 +124,7 @@ pub fn decode_conway_block_header(
     let mut r = Reader::for_era(inner_cbor, era);
     let raw = KeepRaw::parse_with(&mut r, |r| decode_conway_header_inner(r, era))?;
     // `decodeFullAnnotator`: a byte after the header is a decode failure (leftover).
-    r.expect_end("block header")?;
+    r.expect_full("block header")?;
     let header_hash = blake2b_256(raw.raw);
     let mut h = raw.value;
     h.header_hash = header_hash;
@@ -266,6 +266,10 @@ pub(crate) fn decode_conway_block_spans(
     let invalid_set: std::collections::HashSet<usize> =
         invalid_tx_indices.into_iter().map(|i| i as usize).collect();
     r.close_record(block_indef)?;
+    // The block is decoded from an exact byte string (a BlockFetch tag-24 payload via
+    // `unwrapCBORinCBOR`, or a ChainDB slice via `parseBlock`), so a byte after it is a
+    // leftover: "trailing bytes in CBOR-in-CBOR" / `TrailingDataError` in Haskell.
+    r.expect_full("block")?;
 
     // -------------------------------------------------------------------------
     // Build transactions
@@ -3167,6 +3171,9 @@ pub(crate) fn decode_conway_tx_standalone(
         }
     };
     r.close_sum_record(tx_len, if flag_supplied { 4 } else { 3 })?;
+    // A standalone transaction is a GenTx payload: Haskell decodes it with
+    // `unwrapCBORinCBOR` (Shelley `FromCBOR (GenTx ...)`), which refuses leftover bytes.
+    r.expect_full("transaction")?;
 
     Ok(Transaction {
         hash: tx_hash,
@@ -3261,6 +3268,9 @@ pub(crate) fn decode_dijkstra_tx_standalone(
         }
     };
     r.close_sum_record(tx_len, if flag_supplied { 4 } else { 3 })?;
+    // A standalone transaction is a GenTx payload: Haskell decodes it with
+    // `unwrapCBORinCBOR` (Shelley `FromCBOR (GenTx ...)`), which refuses leftover bytes.
+    r.expect_full("transaction")?;
 
     Ok(Transaction {
         hash: tx_hash,

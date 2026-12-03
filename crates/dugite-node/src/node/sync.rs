@@ -2413,6 +2413,20 @@ pub(crate) fn eager_validate_header(
         None => return Ok(false), // malformed envelope — let body apply catch it
     };
     if era_tag < WIRE_HFC_CONWAY {
+        // Not eagerly validated, but a header that does not fill its payload is still
+        // refused here: Haskell's ChainSync codec decodes every header with
+        // `unwrapCBORinCBOR` (`Shelley/Node/Serialisation.hs`), and `fromSerialised` fails
+        // with "trailing bytes in CBOR-in-CBOR", so the peer is disconnected. Accepting it
+        // would key the header by a hash taken over the junk too. Only the leftover is
+        // refused; any other decode failure of a pre-Conway header keeps its existing path.
+        if let Err(e) = dugite_serialization::decode_wire_wrapped_block_header(header_cbor) {
+            if e.is_leftover() {
+                tracing::warn!(%peer_addr, slot = header_slot, "ChainSync: header has trailing bytes: {e}");
+                return Err(dugite_consensus::ConsensusError::InvalidBlock(format!(
+                    "header decode: {e}"
+                )));
+            }
+        }
         return Ok(false);
     }
 
@@ -6128,6 +6142,101 @@ mod forecast_park_tests {
                 "era_tag {tag} should skip eager validation (got {result:?})"
             );
             assert!(counters.is_empty(), "skip must not mutate peer counters");
+        }
+    }
+
+    /// ChainSync intake: a header that does not fill its `#6.24` payload, or bytes after the
+    /// `[era, #6.24(bytes)]` wrapper, disconnect the peer in every Shelley-family era.
+    ///
+    /// Haskell decodes every ChainSync header with
+    /// `decodeNodeToNode _ _ = unwrapCBORinCBOR ((Right .) <$> decodeShelleyHeader)`
+    /// (ouroboros-consensus 5.4.0.1 `Shelley/Node/Serialisation.hs` L212); `fromSerialised`
+    /// fails with "trailing bytes in CBOR-in-CBOR". Pre-Conway headers are not eagerly
+    /// validated, so before the fix they were accepted and keyed by a hash over the junk.
+    #[test]
+    fn eager_intake_refuses_a_header_with_trailing_bytes() {
+        use std::collections::HashMap;
+
+        let consensus = dugite_consensus::praos::OuroborosPraos::new(11);
+        let state = dugite_ledger::LedgerState::new(
+            dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults(),
+        );
+        let view = crate::node::ledger_view::LedgerView::from_state(&state);
+        let peer: SocketAddr = "127.0.0.1:3001".parse().unwrap();
+
+        let header_of = |name: &str| -> Vec<u8> {
+            let path = format!(
+                "{}/../dugite-serialization/tests/test_vectors/{name}.hex",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            let full = hex::decode(std::fs::read_to_string(path).unwrap().trim()).unwrap();
+            let mut d = minicbor::Decoder::new(&full);
+            d.array().unwrap();
+            d.u64().unwrap();
+            d.array().unwrap();
+            let s = d.position();
+            d.skip().unwrap();
+            full[s..d.position()].to_vec()
+        };
+        let wrap = |wire: u64, header: &[u8]| -> Vec<u8> {
+            let mut buf = Vec::new();
+            let mut enc = minicbor::Encoder::new(&mut buf);
+            enc.array(2).unwrap();
+            enc.u64(wire).unwrap();
+            enc.tag(minicbor::data::Tag::new(24)).unwrap();
+            enc.bytes(header).unwrap();
+            buf
+        };
+
+        // Wire HFC indices: 1 Shelley, 3 Mary, 4 Alonzo, 5 Babbage, 6 Conway.
+        for (name, wire) in [
+            ("shelley", 1u64),
+            ("mary", 3),
+            ("alonzo", 4),
+            ("babbage", 5),
+            ("conway", 6),
+        ] {
+            let header = header_of(name);
+            let exact = eager_validate_header(
+                &peer,
+                &wrap(wire, &header),
+                0,
+                &consensus,
+                &view,
+                &mut HashMap::new(),
+            );
+            if wire < 6 {
+                assert!(
+                    matches!(exact, Ok(false)),
+                    "{name}: the exact header passes intake (got {exact:?})"
+                );
+            }
+            for junk in [&[0x00u8][..], &[0xf6], &[0x82, 0x00, 0x00]] {
+                let mut padded = header.clone();
+                padded.extend_from_slice(junk);
+                let inside = eager_validate_header(
+                    &peer,
+                    &wrap(wire, &padded),
+                    0,
+                    &consensus,
+                    &view,
+                    &mut HashMap::new(),
+                );
+                assert!(
+                    matches!(&inside, Err(e) if e.to_string().contains("DecoderErrorLeftover")),
+                    "{name}: a header followed by {junk:02x?} inside tag 24 must be refused, \
+                     got {inside:?}"
+                );
+                let mut outer = wrap(wire, &header);
+                outer.extend_from_slice(junk);
+                let after =
+                    eager_validate_header(&peer, &outer, 0, &consensus, &view, &mut HashMap::new());
+                assert!(
+                    matches!(&after, Err(e) if e.to_string().contains("DecoderErrorLeftover")),
+                    "{name}: bytes {junk:02x?} after the header wrapper must be refused, \
+                     got {after:?}"
+                );
+            }
         }
     }
 

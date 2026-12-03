@@ -92,7 +92,7 @@ pub fn decode_babbage_block_header(inner_cbor: &[u8]) -> Result<BlockHeader, Ser
     let mut r = Reader::new(inner_cbor);
     let raw = KeepRaw::parse_with(&mut r, decode_babbage_header_inner)?;
     // `decodeFullAnnotator`: a byte after the header is a decode failure (leftover).
-    r.expect_end("block header")?;
+    r.expect_full("block header")?;
     let header_hash = blake2b_256(raw.raw);
     let mut h = raw.value;
     h.header_hash = header_hash;
@@ -196,6 +196,10 @@ pub(crate) fn decode_babbage_block_spans(
         spans.push((invalid_start, r.position()));
     }
     r.close_record(block_indef)?;
+    // The block is decoded from an exact byte string (a BlockFetch tag-24 payload via
+    // `unwrapCBORinCBOR`, or a ChainDB slice via `parseBlock`), so a byte after it is a
+    // leftover: "trailing bytes in CBOR-in-CBOR" / `TrailingDataError` in Haskell.
+    r.expect_full("block")?;
 
     // -------------------------------------------------------------------------
     // Build transactions
@@ -1029,6 +1033,9 @@ pub(crate) fn decode_babbage_tx_standalone(cbor: &[u8]) -> Result<Transaction, S
         }
     };
     r.close_sum_record(tx_len, if flag_supplied { 4 } else { 3 })?;
+    // A standalone transaction is a GenTx payload: Haskell decodes it with
+    // `unwrapCBORinCBOR` (Shelley `FromCBOR (GenTx ...)`), which refuses leftover bytes.
+    r.expect_full("transaction")?;
 
     Ok(Transaction {
         hash: tx_hash,

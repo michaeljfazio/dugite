@@ -1213,6 +1213,8 @@ pub(crate) fn decode_byron_tx_standalone(cbor: &[u8]) -> Result<Transaction, Ser
         .read_bytes()
         .map_err(|e| SerializationError::CborDecode(format!("byron tx bstr: {e}")))?
         .to_vec();
+    // Nothing may follow the outer item (the whole payload is decoded with `decodeFull`).
+    r.expect_full("byron transaction")?;
 
     // Decode the inner [tx, witnesses] 2-element array.
     let mut inner_r = Reader::new(&inner_bytes);
