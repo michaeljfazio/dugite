@@ -3868,6 +3868,43 @@ mod tests {
         );
     }
 
+    /// Below decoder version 9 (Alonzo 5, Babbage 7) Haskell's branch is a plain
+    /// `decodeList` (cardano-ledger 95b369053fd3, `Alonzo/TxWits.hs` L566-597), so an
+    /// empty redeemers LIST is legal there. dugite reaches this reader with those eras in
+    /// production through `witness_native_script_original_bytes`, so this pins the `>= 9`
+    /// literal in `read_redeemers_raw`. Only the list form is asserted: below version 9
+    /// Haskell has no map branch at all.
+    #[test]
+    fn empty_redeemers_list_accepted_below_decoder_version_9() {
+        for era in [Era::Alonzo, Era::Babbage] {
+            for bytes in [&[0x80][..], &[0x9f, 0xff][..]] {
+                let mut r = Reader::new(bytes);
+                assert_eq!(
+                    read_redeemers(&mut r, era).unwrap_or_else(|e| panic!(
+                        "{era:?} must accept the empty redeemers list {}: {e:?}",
+                        hex::encode(bytes)
+                    )),
+                    vec![],
+                    "{era:?} {}",
+                    hex::encode(bytes)
+                );
+            }
+        }
+
+        // The production consumer: a witness set with one native script `[1, []]` and an
+        // empty redeemers list. Pre-Conway it yields the script's original bytes; in Conway
+        // the empty field is a decode failure, so there are none.
+        let ws = [0xa2, 0x01, 0x81, 0x82, 0x01, 0x80, 0x05, 0x80];
+        for era in [Era::Alonzo, Era::Babbage] {
+            assert_eq!(
+                witness_native_script_original_bytes(&ws, era),
+                Some(vec![vec![0x82, 0x01, 0x80]]),
+                "{era:?}: an empty redeemers list must not hide the native script"
+            );
+        }
+        assert_eq!(witness_native_script_original_bytes(&ws, Era::Conway), None);
+    }
+
     /// #885: the legacy list/array redeemers encoding is accepted through
     /// Conway (PV9/10/11) but hard-rejected from Dijkstra (PV12) on, mirroring
     /// cardano-ledger's `ifDecoderVersionAtLeast (natVersion @12) (fail …)`.
