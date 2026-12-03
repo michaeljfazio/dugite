@@ -870,6 +870,44 @@ impl<'b> Reader<'b> {
         Ok(map)
     }
 
+    /// [`Reader::read_decode_map`] for a map the public types hold as an ordered `Vec` of pairs
+    /// (MIR credentials, the pre-Conway proposed updates): the same duplicate rule, and below
+    /// version 9 the repeated key keeps its LAST value (`Map.fromList`), at the position of the
+    /// last occurrence, so a consumer that walks the pairs sees each key once.
+    pub fn read_decode_pairs<K, V, FK, FV>(
+        &mut self,
+        k: FK,
+        v: FV,
+    ) -> Result<Vec<(K, V)>, SerializationError>
+    where
+        K: Ord + Clone,
+        FK: FnMut(&mut Reader<'b>) -> Result<K, SerializationError>,
+        FV: FnMut(&mut Reader<'b>) -> Result<V, SerializationError>,
+    {
+        let pairs = self.read_map(k, v)?;
+        let count = pairs.len();
+        let mut last = std::collections::BTreeMap::new();
+        for (i, (key, _)) in pairs.iter().enumerate() {
+            last.insert(key.clone(), i);
+        }
+        if last.len() == count {
+            return Ok(pairs);
+        }
+        if self.decoder_version >= 9 {
+            return Err(SerializationError::CborDecode(format!(
+                "Final number of elements: {} does not match the total count that was \
+                 decoded: {count}",
+                last.len()
+            )));
+        }
+        Ok(pairs
+            .into_iter()
+            .enumerate()
+            .filter(|(i, (key, _))| last.get(key) == Some(i))
+            .map(|(_, pair)| pair)
+            .collect())
+    }
+
     // -------------------------------------------------------------------------
     // Primitive readers
     // -------------------------------------------------------------------------

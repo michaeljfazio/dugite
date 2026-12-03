@@ -219,6 +219,8 @@ fn body_bytes(era: &EraCase, extra: &[(u8, Vec<u8>)]) -> Vec<u8> {
     if era.needs_ttl {
         entries.push((3, uint(20)));
     }
+    // An `extra` entry with a required key replaces it (an output with a multi-asset value).
+    entries.retain(|(k, _)| !extra.iter().any(|(ek, _)| ek == k));
     entries.extend(extra.iter().cloned());
     entries.sort_by_key(|(k, _)| *k);
     let mut body = vec![0xa0 + entries.len() as u8];
@@ -400,6 +402,11 @@ fn input() -> TransactionInput {
 
 /// Decode with `decode_block` and apply with `ValidateAll`, as the sync pipeline does.
 fn assert_block_applies(era: &EraCase, block: &[u8], body_start: usize) {
+    apply_block_to_ledger(era, block, body_start);
+}
+
+/// As [`assert_block_applies`], returning the ledger after the block.
+fn apply_block_to_ledger(era: &EraCase, block: &[u8], body_start: usize) -> LedgerState {
     let mut b = decode_block(block).unwrap_or_else(|e| panic!("{}: decode_block: {e}", era.name));
     b.header.slot = dugite_primitives::time::SlotNo(1);
     let tx_hash = b.transactions[0].hash;
@@ -422,6 +429,7 @@ fn assert_block_applies(era: &EraCase, block: &[u8], body_start: usize) {
         "{}: the tx was applied, so its input is spent",
         era.name
     );
+    ledger
 }
 
 fn body_start(era: &EraCase) -> usize {
@@ -833,4 +841,809 @@ fn voting_procedures_repeat_is_refused() {
             );
         }
     });
+}
+
+// ---------------------------------------------------------------------------------------------
+// The remaining `decodeMap` users (#1410)
+//
+// cardano-ledger rev 95b369053fd3. Every map below is a plain `Map`/`decodeMap` or
+// `decodeMapByKey`, so it follows the version-gated rule of `Decoder.hs` L770-868: a repeated
+// key is refused from decoder version 9 and the LAST value wins below it.
+//
+// | map | Haskell decoder | where |
+// |---|---|---|
+// | mint, output value (policy map and asset map) | `decodeMultiAsset`: `decodeMap decCBOR (decodeMap ..)` below 9, `decodeMap decCBOR (decodeNonEmptyMap ..)` at 9, both levels non-empty at 12 (`Mary/Value.hs` L335-352) | body key 9, outputs |
+// | treasury withdrawals | `decCBOR` of `Map RewardAccount Coin` (`Procedures.hs` L967-969) | proposals |
+// | committee members to add | `decCBOR` of `Map ColdCredential EpochNo` (`Procedures.hs` L951) | proposals |
+// | cost models | `decodeMapByKey` below 9, `decCBOR` of `Map Word8 [Int64]` from 9 (`CostModels.hs` L380-392) | pparams update |
+// | MIR credentials | `StakeAddressesMIR <$> decCBOR` (`Shelley/TxCert.hs` L360-375) | pre-Conway certs |
+// | proposed updates | `Map (KeyHash GenesisRole) (PParamsUpdate)` (`Shelley/PParams.hs` L312) | pre-Conway body key 6 |
+// | per-voter votes | `decodeMapByKey` with `when (null subMap) (fail "VotingProcedures require votes ...")` (`Procedures.hs` L447-455) | Conway+ voting |
+// ---------------------------------------------------------------------------------------------
+
+fn ma_assets(pairs: &[(&[u8], u64)]) -> Vec<u8> {
+    let mut m = vec![0xa0 + pairs.len() as u8];
+    for (name, amount) in pairs {
+        m.extend(bstr(name));
+        m.extend(uint(*amount));
+    }
+    m
+}
+
+fn ma_policies(entries: &[(u8, Vec<u8>)]) -> Vec<u8> {
+    let mut m = vec![0xa0 + entries.len() as u8];
+    for (fill, assets) in entries {
+        m.extend(bstr(&[*fill; 28]));
+        m.extend_from_slice(assets);
+    }
+    m
+}
+
+/// An output `[address, [coin, multiasset]]` as body key 1.
+fn output_with_assets(multiasset: &[u8]) -> (u8, Vec<u8>) {
+    let mut out = vec![0x81, 0x82];
+    let mut addr = vec![0x61];
+    addr.extend([0xbb; 28]);
+    out.extend(bstr(&addr));
+    out.push(0x82);
+    out.extend(uint(INPUT_VALUE - FEE));
+    out.extend_from_slice(multiasset);
+    (1, out)
+}
+
+fn policy_of(fill: u8) -> dugite_primitives::hash::Hash28 {
+    dugite_primitives::hash::Hash28::from_bytes([fill; 28])
+}
+
+fn asset(name: &[u8]) -> dugite_primitives::value::AssetName {
+    dugite_primitives::value::AssetName::new(name.to_vec()).unwrap()
+}
+
+/// Mint and output values: policy repeated, asset repeated, from Mary (the first era with
+/// multi-assets).
+#[test]
+fn multiasset_repeats_are_refused_from_version_9_and_last_wins_below() {
+    each_era(ERAS.iter().filter(|e| e.tag >= 4), |era| {
+        let wits = empty_witness();
+        let repeated_policy = ma_policies(&[
+            (0x10, ma_assets(&[(b"a", 5)])),
+            (0x10, ma_assets(&[(b"b", 7)])),
+        ]);
+        let repeated_asset = ma_policies(&[(0x10, ma_assets(&[(b"a", 5), (b"a", 9)]))]);
+        let distinct = ma_policies(&[
+            (0x10, ma_assets(&[(b"a", 5)])),
+            (0x11, ma_assets(&[(b"b", 7)])),
+        ]);
+        for (label, ma) in [
+            ("policy twice", &repeated_policy),
+            ("asset twice", &repeated_asset),
+        ] {
+            // The mint field (body key 9) and an output value share `decodeMultiAsset`.
+            let bodies = [
+                ("mint", body_bytes(era, &[(9, ma.clone())])),
+                ("output", body_bytes(era, &[output_with_assets(ma)])),
+            ];
+            for (field, body) in bodies {
+                let block = block_bytes(era, &body, &wits, None);
+                let tx = tx_bytes(era, &body, &wits, None);
+                let what = format!("{field}: {label}");
+                if era.decoder_version >= 9 {
+                    assert_block_and_tx_refused(era, &block, &tx, &what);
+                } else {
+                    assert_block_and_tx_decode(era, &block, &tx, &what, |t, ctx| {
+                        let got = if field == "mint" {
+                            t.body
+                                .mint
+                                .get(&policy_of(0x10))
+                                .map(|m| m.iter().map(|(k, v)| (k.clone(), *v as u64)).collect())
+                        } else {
+                            t.body.outputs[0]
+                                .value
+                                .multi_asset
+                                .get(&policy_of(0x10))
+                                .cloned()
+                                .map(|m| m.into_iter().collect::<Vec<_>>())
+                        };
+                        let got: Vec<_> = got.unwrap_or_else(|| panic!("{ctx}: policy kept"));
+                        let want = if label == "policy twice" {
+                            vec![(asset(b"b"), 7u64)]
+                        } else {
+                            vec![(asset(b"a"), 9u64)]
+                        };
+                        assert_eq!(got, want, "{ctx}: the last value wins");
+                    });
+                }
+            }
+        }
+        // Control: distinct keys decode everywhere.
+        for (field, body) in [
+            ("mint", body_bytes(era, &[(9, distinct.clone())])),
+            ("output", body_bytes(era, &[output_with_assets(&distinct)])),
+        ] {
+            assert_block_and_tx_decode(
+                era,
+                &block_bytes(era, &body, &wits, None),
+                &tx_bytes(era, &body, &wits, None),
+                &format!("{field}: distinct policies"),
+                |t, ctx| {
+                    let n = if field == "mint" {
+                        t.body.mint.len()
+                    } else {
+                        t.body.outputs[0].value.multi_asset.len()
+                    };
+                    assert_eq!(n, 2, "{ctx}");
+                },
+            );
+        }
+    });
+}
+
+/// `decodeMultiAsset` (`Mary/Value.hs` L330-354): from decoder version 12 (`decodeDijkstra`) the
+/// OUTER map is non-empty too; at 9 through 11 (`decodeConway`) an empty outer map decodes. This
+/// is a property of the multi-asset decoder, shown on an output value `[coin, {}]`, where
+/// Haskell accepts the empty map at 9-11. The mint FIELD is stricter than the decoder: Conway's
+/// body guards key 9 with `fieldGuarded (emptyFailure "Mint" "non-empty") (== mempty)`
+/// (`Conway/TxBody.hs` L216-221), so an empty mint is refused from 9; that predates this change
+/// and is tracked separately, so nothing is asserted about a Conway empty mint here.
+#[test]
+fn an_empty_outer_multiasset_map_is_refused_from_version_12_only() {
+    each_era(ERAS.iter().filter(|e| e.tag >= 7), |era| {
+        let wits = empty_witness();
+        let body = body_bytes(era, &[output_with_assets(&[0xa0])]);
+        let block = block_bytes(era, &body, &wits, None);
+        let tx = tx_bytes(era, &body, &wits, None);
+        if era.decoder_version >= 12 {
+            for (mode, r) in [
+                ("decode_block", decode_block(&block).map(|_| ())),
+                (
+                    "decode_transaction",
+                    decode_transaction(era.era_id, &tx).map(|_| ()),
+                ),
+            ] {
+                let e = r.expect_err(&format!("{}: {mode}: empty value map refused", era.name));
+                assert!(
+                    e.to_string().contains("Empty Assets"),
+                    "{}: {mode}: {e}",
+                    era.name
+                );
+            }
+        } else {
+            assert_block_and_tx_decode(era, &block, &tx, "output value [coin, {}]", |t, ctx| {
+                assert_eq!(t.body.outputs.len(), 1, "{ctx}");
+                assert!(t.body.outputs[0].value.multi_asset.is_empty(), "{ctx}");
+            });
+        }
+    });
+}
+
+/// The same outer-map rule on the mint field at version 12: refused (the multi-asset decoder
+/// and, independently, the Dijkstra body field guard), by every entry point, for that reason.
+#[test]
+fn an_empty_mint_map_is_refused_in_dijkstra() {
+    each_era(ERAS.iter().filter(|e| e.decoder_version >= 12), |era| {
+        let wits = empty_witness();
+        let body = body_bytes(era, &[(9, vec![0xa0])]);
+        let block = block_bytes(era, &body, &wits, None);
+        let tx = tx_bytes(era, &body, &wits, None);
+        for (mode, r) in [
+            ("decode_block", decode_block(&block).map(|_| ())),
+            (
+                "decode_block_minimal",
+                decode_block_minimal(&block).map(|_| ()),
+            ),
+            (
+                "decode_transaction",
+                decode_transaction(era.era_id, &tx).map(|_| ()),
+            ),
+        ] {
+            let e = r
+                .expect_err(&format!("{}: {mode}: empty mint refused", era.name))
+                .to_string();
+            assert!(
+                e.contains("mint: Empty Assets are not allowed"),
+                "{}: {mode}: refused for another reason: {e}",
+                era.name
+            );
+        }
+    });
+}
+
+/// A repeated policy whose LAST entry prunes to nothing: `{P: {a: 5}, P: {a: 0}}` and
+/// `{P: {a: 5}, P: {}}`. Below version 9 `decodeMultiAsset` is `pruneZeroMultiAsset .
+/// MultiAsset <$> decodeMap ..` (cardano-ledger 95b369053fd3 `Mary/Value.hs` L345-346): the
+/// map is built first, last entry wins, THEN zeros and empty policies are pruned, so P is
+/// gone. Pruning each entry before the last-wins insert kept `{P: {a: 5}}`. Mint and output
+/// value, Mary through Babbage, every decode entry point.
+#[test]
+fn a_repeated_policy_whose_last_entry_prunes_away_is_dropped_below_version_9() {
+    each_era(
+        ERAS.iter().filter(|e| e.tag >= 4 && e.decoder_version < 9),
+        |era| {
+            let wits = empty_witness();
+            for (label, ma) in [
+                (
+                    "{P:{a:5}, P:{a:0}}",
+                    ma_policies(&[
+                        (0x10, ma_assets(&[(b"a", 5)])),
+                        (0x10, ma_assets(&[(b"a", 0)])),
+                    ]),
+                ),
+                (
+                    "{P:{a:5}, P:{}}",
+                    ma_policies(&[(0x10, ma_assets(&[(b"a", 5)])), (0x10, ma_assets(&[]))]),
+                ),
+            ] {
+                for (field, body) in [
+                    ("mint", body_bytes(era, &[(9, ma.clone())])),
+                    ("output", body_bytes(era, &[output_with_assets(&ma)])),
+                ] {
+                    assert_block_and_tx_decode(
+                        era,
+                        &block_bytes(era, &body, &wits, None),
+                        &tx_bytes(era, &body, &wits, None),
+                        &format!("{field}: {label}"),
+                        |t, ctx| {
+                            if field == "mint" {
+                                assert!(t.body.mint.is_empty(), "{ctx}: mint {:?}", t.body.mint);
+                            } else {
+                                assert!(
+                                    t.body.outputs[0].value.multi_asset.is_empty(),
+                                    "{ctx}: output value {:?}",
+                                    t.body.outputs[0].value.multi_asset
+                                );
+                            }
+                        },
+                    );
+                }
+            }
+        },
+    );
+}
+
+/// The same, through block APPLY: a block whose mint AND output both carry `{P:{a:5}, P:{a:0}}`
+/// applies with no minting script (nothing is minted) and leaves an ada-only output in the UTxO
+/// set. With the per-entry prune the mint kept `P:a:5`, which needs P's script: refused.
+#[test]
+fn a_repeated_policy_whose_last_entry_prunes_away_applies_as_ada_only() {
+    each_era(
+        ERAS.iter().filter(|e| e.tag >= 4 && e.decoder_version < 9),
+        |era| {
+            let ma = ma_policies(&[
+                (0x10, ma_assets(&[(b"a", 5)])),
+                (0x10, ma_assets(&[(b"a", 0)])),
+            ]);
+            let body = body_bytes(era, &[(9, ma.clone()), output_with_assets(&ma)]);
+            let block = block_bytes(era, &body, &empty_witness(), None);
+            let ledger = apply_block_to_ledger(era, &block, body_start(era));
+            let outs: Vec<Value> = ledger
+                .utxo
+                .utxo_set
+                .iter()
+                .into_iter()
+                .map(|(_, o)| o.value)
+                .collect();
+            assert_eq!(outs.len(), 1, "{}: one output, the new one", era.name);
+            assert!(
+                outs[0].multi_asset.is_empty(),
+                "{}: the stored output is ada-only: {:?}",
+                era.name,
+                outs[0].multi_asset
+            );
+            assert_eq!(outs[0].coin, Lovelace(INPUT_VALUE - FEE), "{}", era.name);
+        },
+    );
+}
+
+fn proposal(gov_action: &[u8]) -> Vec<u8> {
+    // [deposit, reward_account, gov_action, anchor]
+    let mut p = vec![0x84];
+    p.extend(uint(1_000_000));
+    p.extend(bstr(&reward_account(0xcc)));
+    p.extend_from_slice(gov_action);
+    p.push(0x82);
+    p.extend([0x61, b'u']);
+    p.extend(bstr(&[0x55; 32]));
+    p
+}
+
+fn proposals(p: Vec<u8>) -> (u8, Vec<u8>) {
+    let mut v = vec![0x81];
+    v.extend(p);
+    (20, v)
+}
+
+fn cred(fill: u8) -> Vec<u8> {
+    let mut c = vec![0x82, 0x00];
+    c.extend(bstr(&[fill; 28]));
+    c
+}
+
+/// `[2, { account => coin }, null]`
+fn treasury_action(pairs: &[(u8, u64)]) -> Vec<u8> {
+    let mut a = vec![0x83, 0x02];
+    a.extend(withdrawals_map(pairs));
+    a.push(0xf6);
+    a
+}
+
+/// `[4, null, #6.258([]), { cred => epoch }, 30([1, 2])]`
+fn committee_action(adds: &[(u8, u64)]) -> Vec<u8> {
+    let mut a = vec![0x85, 0x04, 0xf6, 0xd9, 0x01, 0x02, 0x80];
+    a.push(0xa0 + adds.len() as u8);
+    for (fill, epoch) in adds {
+        a.extend(cred(*fill));
+        a.extend(uint(*epoch));
+    }
+    a.extend([0xd8, 0x1e, 0x82, 0x01, 0x02]);
+    a
+}
+
+/// `[0, null, { 18: { language => [..] } }, null]`
+fn param_change_with_cost_models(models: &[(u64, &[u64])]) -> Vec<u8> {
+    let mut a = vec![0x84, 0x00, 0xf6, 0xa1, 0x12];
+    a.push(0xa0 + models.len() as u8);
+    for (lang, costs) in models {
+        a.extend(uint(*lang));
+        a.push(0x80 + costs.len() as u8);
+        for c in *costs {
+            a.extend(uint(*c));
+        }
+    }
+    a.push(0xf6);
+    a
+}
+
+/// Treasury withdrawals, committee members to add and cost models in a governance action: a
+/// repeated key is refused (Conway and Dijkstra decode at version >= 9); each control decodes.
+#[test]
+fn governance_action_maps_refuse_a_repeated_key() {
+    each_era(ERAS.iter().filter(|e| e.tag >= 7), |era| {
+        let wits = empty_witness();
+        let cases: [(&str, Vec<u8>, Vec<u8>); 3] = [
+            (
+                "treasury withdrawals",
+                treasury_action(&[(0xaa, 100), (0xaa, 250)]),
+                treasury_action(&[(0xaa, 100), (0xab, 250)]),
+            ),
+            (
+                "committee members to add",
+                committee_action(&[(0x31, 10), (0x31, 11)]),
+                committee_action(&[(0x31, 10), (0x32, 11)]),
+            ),
+            (
+                "cost models",
+                param_change_with_cost_models(&[(0, &[1, 2]), (0, &[3])]),
+                param_change_with_cost_models(&[(0, &[1, 2]), (1, &[3])]),
+            ),
+        ];
+        for (label, repeated, control) in cases {
+            let body = body_bytes(era, &[proposals(proposal(&control))]);
+            assert_block_and_tx_decode(
+                era,
+                &block_bytes(era, &body, &wits, None),
+                &tx_bytes(era, &body, &wits, None),
+                &format!("{label}: distinct keys"),
+                |t, ctx| assert_eq!(t.body.proposal_procedures.len(), 1, "{ctx}"),
+            );
+            let body = body_bytes(era, &[proposals(proposal(&repeated))]);
+            assert_block_and_tx_refused(
+                era,
+                &block_bytes(era, &body, &wits, None),
+                &tx_bytes(era, &body, &wits, None),
+                label,
+            );
+        }
+    });
+}
+
+/// A voter with no votes is refused at decode, in every era that has voting procedures, and
+/// the same voters with votes decode.
+#[test]
+fn a_voter_with_no_votes_is_refused() {
+    each_era(ERAS.iter().filter(|e| e.tag >= 7), |era| {
+        let wits = empty_witness();
+        let mut empty = voter(0x11);
+        empty.push(0xa0);
+        for (label, map) in [
+            ("only voter has no votes", voting_map(&[empty.clone()])),
+            (
+                "second voter has no votes",
+                voting_map(&[votes_for(0x12, &[(0, 1)]), empty.clone()]),
+            ),
+        ] {
+            let body = body_bytes(era, &[(19, map)]);
+            let block = block_bytes(era, &body, &wits, None);
+            let tx = tx_bytes(era, &body, &wits, None);
+            for (mode, r) in [
+                ("decode_block", decode_block(&block).map(|_| ())),
+                (
+                    "decode_block_minimal",
+                    decode_block_minimal(&block).map(|_| ()),
+                ),
+                (
+                    "decode_transaction",
+                    decode_transaction(era.era_id, &tx).map(|_| ()),
+                ),
+            ] {
+                let e = r.expect_err(&format!("{}: {mode}: {label}", era.name));
+                assert!(
+                    e.to_string().contains("VotingProcedures require votes"),
+                    "{}: {mode}: {label}: {e}",
+                    era.name
+                );
+            }
+        }
+        let body = body_bytes(era, &[(19, voting_map(&[votes_for(0x11, &[(0, 1)])]))]);
+        assert_block_and_tx_decode(
+            era,
+            &block_bytes(era, &body, &wits, None),
+            &tx_bytes(era, &body, &wits, None),
+            "a voter with a vote",
+            |t, ctx| assert_eq!(t.body.voting_procedures.len(), 1, "{ctx}"),
+        );
+    });
+}
+
+/// MIR credentials (pre-Conway only): the repeated credential keeps its last amount, ONCE.
+#[test]
+fn mir_credentials_repeat_keeps_the_last_amount_once() {
+    each_era(ERAS.iter().filter(|e| e.decoder_version < 9), |era| {
+        let wits = empty_witness();
+        // certificates: [[6, [0, { cred => delta, cred => delta }]]]
+        let mut cert = vec![0x81, 0x82, 0x06, 0x82, 0x00, 0xa2];
+        for delta in [100u64, 250] {
+            cert.extend(cred(0x61));
+            cert.extend(uint(delta));
+        }
+        let body = body_bytes(era, &[(4, cert)]);
+        assert_block_and_tx_decode(
+            era,
+            &block_bytes(era, &body, &wits, None),
+            &tx_bytes(era, &body, &wits, None),
+            "MIR credential twice",
+            |t, ctx| match &t.body.certificates[0] {
+                dugite_primitives::transaction::Certificate::MoveInstantaneousRewards {
+                    target: dugite_primitives::transaction::MIRTarget::StakeCredentials(c),
+                    ..
+                } => {
+                    assert_eq!(c.len(), 1, "{ctx}: one entry");
+                    assert_eq!(c[0].1, 250, "{ctx}: the last amount survives");
+                }
+                other => panic!("{ctx}: {other:?}"),
+            },
+        );
+    });
+}
+
+/// Pre-Conway proposed updates: a repeated genesis key keeps the last update, once. (A repeated
+/// cost-model language inside one is `proposed_update_cost_model_language_repeat_keeps_the_last`.)
+#[test]
+fn proposed_updates_repeat_keeps_the_last_update_once() {
+    each_era(ERAS.iter().filter(|e| e.decoder_version < 9), |era| {
+        let wits = empty_witness();
+        // update = [ { genesis_key => { 0: min_fee_a } , genesis_key => { 0: min_fee_a } }, epoch ]
+        let mut update = vec![0x82, 0xa2];
+        for fee in [44u64, 55] {
+            update.extend(bstr(&[0x77; 28]));
+            update.push(0xa1);
+            update.push(0x00);
+            update.extend(uint(fee));
+        }
+        update.extend(uint(9));
+        let body = body_bytes(era, &[(6, update)]);
+        assert_block_and_tx_decode(
+            era,
+            &block_bytes(era, &body, &wits, None),
+            &tx_bytes(era, &body, &wits, None),
+            "proposed update genesis key twice",
+            |t, ctx| {
+                let u = t
+                    .body
+                    .update
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("{ctx}: update"));
+                assert_eq!(u.proposed_updates.len(), 1, "{ctx}: one entry, the last");
+                assert_eq!(u.proposed_updates[0].1.min_fee_a, Some(55), "{ctx}");
+            },
+        );
+    });
+}
+
+/// A CBOR array of `n` small uints, the last one `last`.
+fn cost_array(n: usize, last: u64) -> Vec<u8> {
+    let mut a = vec![0x98, n as u8];
+    a.extend(std::iter::repeat_n(0x01, n - 1));
+    a.extend(uint(last));
+    a
+}
+
+/// `update = [ { genesis_key => { 18: { (language, model).. } } }, epoch ]`, body key 6.
+fn update_with_cost_models(models: &[(u8, Vec<u8>)]) -> (u8, Vec<u8>) {
+    let mut update = vec![0x82, 0xa1];
+    update.extend(bstr(&[0x77; 28]));
+    update.extend([0xa1, 0x12, 0xa0 + models.len() as u8]);
+    for (lang, model) in models {
+        update.push(*lang);
+        update.extend_from_slice(model);
+    }
+    update.extend(uint(9));
+    (6, update)
+}
+
+/// A cost-model language repeated inside a proposed update (Alonzo and Babbage, the pre-Conway
+/// eras with Plutus parameters, key 18) keeps the LAST model: `decodeCostModelsFailing` is
+/// `decodeMapByKey`, last-wins below version 9 (`CostModels.hs` L380-392). Both models have the
+/// length `decodeCostModelLegacy` requires below version 9 (`costModelInitParamCount`, L299-307:
+/// PlutusV1 166, PlutusV2 175) and differ only in their last value.
+#[test]
+fn proposed_update_cost_model_language_repeat_keeps_the_last() {
+    each_era(
+        ERAS.iter()
+            .filter(|e| e.decoder_version >= 5 && e.decoder_version < 9),
+        |era| {
+            let wits = empty_witness();
+            for (lang, n) in [(0u8, 166usize), (1, 175)] {
+                let body = body_bytes(
+                    era,
+                    &[update_with_cost_models(&[
+                        (lang, cost_array(n, 2)),
+                        (lang, cost_array(n, 3)),
+                    ])],
+                );
+                assert_block_and_tx_decode(
+                    era,
+                    &block_bytes(era, &body, &wits, None),
+                    &tx_bytes(era, &body, &wits, None),
+                    &format!("cost-model language {lang} twice"),
+                    |t, ctx| {
+                        let u = t
+                            .body
+                            .update
+                            .as_ref()
+                            .unwrap_or_else(|| panic!("{ctx}: update"));
+                        let cm = u.proposed_updates[0]
+                            .1
+                            .cost_models
+                            .as_ref()
+                            .unwrap_or_else(|| panic!("{ctx}: cost models"));
+                        let model = if lang == 0 {
+                            cm.plutus_v1.as_ref()
+                        } else {
+                            cm.plutus_v2.as_ref()
+                        };
+                        let model = model.unwrap_or_else(|| panic!("{ctx}: model"));
+                        assert_eq!(model.len(), n, "{ctx}");
+                        assert_eq!(model.last(), Some(&3), "{ctx}: the last model wins");
+                    },
+                );
+            }
+        },
+    );
+}
+
+/// Below version 9 `decodeMapByKey` runs `decodeCostModelLegacy` on EVERY entry as it reads it
+/// (`CostModels.hs` L391-408), so a wrong-length model is refused even when a later entry for the
+/// same language would replace it, and so is a model for a language above PlutusV2 or an unknown
+/// language (`decodeEnumBounded`, `Language.hs` L332-333).
+#[test]
+fn proposed_update_cost_model_of_the_wrong_length_is_refused_below_version_9() {
+    each_era(
+        ERAS.iter()
+            .filter(|e| e.decoder_version >= 5 && e.decoder_version < 9),
+        |era| {
+            let wits = empty_witness();
+            for (what, models, reason) in [
+                (
+                    "dropped V1 entry of the wrong length",
+                    vec![(0u8, cost_array(2, 1)), (0, cost_array(166, 3))],
+                    "Expected array with 166 entries, but encoded array has 2 entries",
+                ),
+                (
+                    "kept V1 entry of the wrong length",
+                    vec![(0u8, cost_array(166, 1)), (0, cost_array(165, 3))],
+                    "Expected array with 166 entries, but encoded array has 165 entries",
+                ),
+                (
+                    "V2 of the V1 length",
+                    vec![(1u8, cost_array(166, 1))],
+                    "Expected array with 175 entries, but encoded array has 166 entries",
+                ),
+                (
+                    "PlutusV3",
+                    vec![(2u8, cost_array(175, 1))],
+                    "Legacy CostModel decoding is not supported",
+                ),
+                (
+                    "unknown language",
+                    vec![(4u8, cost_array(175, 1))],
+                    "is not a known language",
+                ),
+            ] {
+                let body = body_bytes(era, &[update_with_cost_models(&models)]);
+                let block = block_bytes(era, &body, &wits, None);
+                let tx = tx_bytes(era, &body, &wits, None);
+                for (mode, r) in [
+                    ("decode_block", decode_block(&block).map(|_| ())),
+                    (
+                        "decode_block_minimal",
+                        decode_block_minimal(&block).map(|_| ()),
+                    ),
+                    (
+                        "decode_transaction",
+                        decode_transaction(era.era_id, &tx).map(|_| ()),
+                    ),
+                ] {
+                    let e = r
+                        .err()
+                        .unwrap_or_else(|| panic!("{}: {mode}: {what} must be refused", era.name))
+                        .to_string();
+                    assert!(
+                        e.contains(reason),
+                        "{}: {mode}: {what}: refused for another reason: {e}",
+                        era.name
+                    );
+                }
+            }
+        },
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Legacy cost-model lengths on real preview transactions
+// ---------------------------------------------------------------------------------------------
+
+/// Real preview Babbage transactions whose update proposals carry PlutusV1 (166 values) and
+/// PlutusV2 (175 values) cost models. See `fixtures/legacy_cost_model_lengths/README.md`.
+const LEGACY_COST_MODEL_TXS: [(&str, usize); 2] = [("tx_edb991bb.hex", 3), ("tx_4f5be2c3.hex", 7)];
+
+fn legacy_cost_model_fixture(name: &str) -> Vec<u8> {
+    let path = format!(
+        "{}/tests/fixtures/legacy_cost_model_lengths/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    hex::decode(std::fs::read_to_string(path).unwrap().trim()).unwrap()
+}
+
+/// The body, witness set and auxiliary data (`None` for null) of a 4-element transaction.
+fn tx_parts(tx: &[u8]) -> (Vec<u8>, Vec<u8>, Option<Vec<u8>>) {
+    let mut d = minicbor::Decoder::new(tx);
+    assert_eq!(d.array().unwrap(), Some(4));
+    let slice = |d: &mut minicbor::Decoder<'_>| {
+        let s = d.position();
+        d.skip().unwrap();
+        tx[s..d.position()].to_vec()
+    };
+    let body = slice(&mut d);
+    let wits = slice(&mut d);
+    assert!(d.bool().unwrap(), "isValid");
+    let aux = if d.datatype().unwrap() == minicbor::data::Type::Null {
+        None
+    } else {
+        Some(slice(&mut d))
+    };
+    (body, wits, aux)
+}
+
+/// Byte offset and length of the `lang` cost-model array in the FIRST proposal of body key 6.
+fn first_proposal_cost_model(tx: &[u8], lang: u64) -> (usize, u64) {
+    let mut d = minicbor::Decoder::new(tx);
+    d.array().unwrap();
+    for _ in 0..d.map().unwrap().unwrap() {
+        if d.u64().unwrap() != 6 {
+            d.skip().unwrap();
+            continue;
+        }
+        assert_eq!(d.array().unwrap(), Some(2), "update = [proposals, epoch]");
+        d.map().unwrap();
+        d.skip().unwrap(); // genesis key hash
+        for _ in 0..d.map().unwrap().unwrap() {
+            if d.u64().unwrap() != 18 {
+                d.skip().unwrap();
+                continue;
+            }
+            for _ in 0..d.map().unwrap().unwrap() {
+                let l = d.u64().unwrap();
+                let at = d.position();
+                let len = d.array().unwrap().unwrap();
+                if l == lang {
+                    return (at, len);
+                }
+                for _ in 0..len {
+                    d.skip().unwrap();
+                }
+            }
+        }
+        panic!("no cost model for language {lang} in the first proposal");
+    }
+    panic!("no update (body key 6)");
+}
+
+/// `tx` with the last value of the first proposal's `lang` cost model removed. The array header
+/// is rewritten; nothing else changes (the body hash does, which decoding does not check).
+fn drop_last_cost_value(tx: &[u8], lang: u64) -> Vec<u8> {
+    let (at, len) = first_proposal_cost_model(tx, lang);
+    assert_eq!(tx[at], 0x98, "a one-byte-length array header");
+    let mut d = minicbor::Decoder::new(tx);
+    d.set_position(at);
+    d.array().unwrap();
+    for _ in 0..len - 1 {
+        d.skip().unwrap();
+    }
+    let last = d.position();
+    d.skip().unwrap();
+    let mut out = tx[..at].to_vec();
+    out.extend([0x98, (len - 1) as u8]);
+    out.extend_from_slice(&tx[at + 2..last]);
+    out.extend_from_slice(&tx[d.position()..]);
+    out
+}
+
+/// Below decoder version 9 `decodeCostModelsFailing` runs `decodeCostModelLegacy` on every entry,
+/// which requires exactly `costModelInitParamCount` values: PlutusV1 166, PlutusV2 175
+/// (cardano-ledger 95b369053fd3 `CostModels.hs` L299-307, L378, L391-408). Two real preview
+/// Babbage update proposals (decoder version 7) carry exactly those lengths and must decode,
+/// as cardano-node accepted them; the same transactions with one value dropped from one model
+/// (165 / 174) must be refused, through block decode and the mempool's `decode_transaction`.
+#[test]
+fn legacy_cost_models_of_real_preview_txs_decode_and_one_value_short_is_refused() {
+    let era = ERAS.iter().find(|e| e.name == "Babbage").unwrap();
+    for (name, proposals) in LEGACY_COST_MODEL_TXS {
+        let tx = legacy_cost_model_fixture(name);
+        let block_of = |tx: &[u8]| {
+            let (body, wits, aux) = tx_parts(tx);
+            let aux_map = aux.map(|a| aux_set(&[&a], false));
+            block_bytes(era, &body, &wits, aux_map.as_deref())
+        };
+        assert_block_and_tx_decode(era, &block_of(&tx), &tx, name, |t, ctx| {
+            let u = t
+                .body
+                .update
+                .as_ref()
+                .unwrap_or_else(|| panic!("{ctx}: update"));
+            assert_eq!(u.proposed_updates.len(), proposals, "{ctx}");
+            for (_, p) in &u.proposed_updates {
+                let cm = p
+                    .cost_models
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("{ctx}: cost models"));
+                assert_eq!(cm.plutus_v1.as_ref().map(Vec::len), Some(166), "{ctx}");
+                assert_eq!(cm.plutus_v2.as_ref().map(Vec::len), Some(175), "{ctx}");
+            }
+        });
+        for (lang, expected) in [(0u64, 166usize), (1, 175)] {
+            assert_eq!(first_proposal_cost_model(&tx, lang).1, expected as u64);
+            let short = drop_last_cost_value(&tx, lang);
+            assert_eq!(
+                first_proposal_cost_model(&short, lang).1,
+                expected as u64 - 1
+            );
+            let reason = format!(
+                "Expected array with {expected} entries, but encoded array has {} entries",
+                expected - 1
+            );
+            let block = block_of(&short);
+            for (mode, r) in [
+                ("decode_block", decode_block(&block).map(|_| ())),
+                (
+                    "decode_block_minimal",
+                    decode_block_minimal(&block).map(|_| ()),
+                ),
+                (
+                    "decode_transaction",
+                    decode_transaction(era.era_id, &short).map(|_| ()),
+                ),
+            ] {
+                let e = r
+                    .err()
+                    .unwrap_or_else(|| {
+                        panic!("{name}: {mode}: language {lang} one value short must be refused")
+                    })
+                    .to_string();
+                assert!(
+                    e.contains(&reason),
+                    "{name}: {mode}: language {lang}: refused for another reason: {e}"
+                );
+            }
+        }
+    }
 }

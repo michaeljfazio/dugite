@@ -1109,8 +1109,10 @@ mod tests {
             min_pool_cost: Some(Lovelace(170_000_000)),
             ada_per_utxo_byte: Some(Lovelace(4_310)),
             cost_models: Some(CostModels {
-                plutus_v1: Some(vec![100, 200]),
-                plutus_v2: Some(vec![300]),
+                // The lengths `decodeCostModelLegacy` requires below version 9 (`CostModels.hs`
+                // L391-408, `costModelInitParamCount`: PlutusV1 166, PlutusV2 175).
+                plutus_v1: Some((0..166).collect()),
+                plutus_v2: Some((300..475).collect()),
                 plutus_v3: None,
                 plutus_v4: None,
                 ..Default::default()
@@ -1173,8 +1175,9 @@ mod tests {
             min_pool_cost: Some(Lovelace(170_000_000)),
             ada_per_utxo_byte: Some(Lovelace(4_310)),
             cost_models: Some(CostModels {
-                plutus_v1: Some(vec![100, 200]),
-                plutus_v2: Some(vec![300]),
+                // Legacy lengths, as above.
+                plutus_v1: Some((0..166).collect()),
+                plutus_v2: Some((300..475).collect()),
                 plutus_v3: None,
                 plutus_v4: None,
                 ..Default::default()

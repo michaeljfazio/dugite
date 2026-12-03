@@ -517,14 +517,14 @@ fn read_babbage_mint_map(
     )?;
     // Pre-v9 pruning: drop zero-quantity assets and empty policies.
     // Mirrors era_alonzo::read_mint_map and Haskell `decodeWithPrunning`.
-    let mut result = BTreeMap::new();
-    for (k, mut v) in entries {
-        v.retain(|_, amount| *amount != 0);
-        if !v.is_empty() {
-            result.insert(k, v);
-        }
-    }
-    Ok(result)
+    // `pruneZeroMultiAsset . MultiAsset <$> decodeMap ..` (cardano-ledger 95b369053fd3
+    // `eras/mary/impl/src/Cardano/Ledger/Mary/Value.hs` L345-346): the policy map is built
+    // FIRST (a repeated policy keeps its LAST entry), THEN pruned. Pruning each entry before
+    // the last-wins insert kept `{P:{a:5}}` from `{P:{a:5}, P:{a:0}}` or `{P:{a:5}, P:{}}`,
+    // where Haskell drops P.
+    Ok(crate::decode::era_alonzo::prune_zero_multi_asset(
+        entries.into_iter().collect(),
+    ))
 }
 
 // ============================================================================
