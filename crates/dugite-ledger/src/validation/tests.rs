@@ -19462,6 +19462,13 @@ mod tests {
                 };
                 if via_spend {
                     sub.inputs.push(txin(REF_ID));
+                    // Dijkstra balances the whole batch (`Dijkstra/Rules/Utxo.hs:
+                    // 321-341`): the spent reference-script output's lovelace
+                    // must be produced again somewhere in it (#1507).
+                    let mut back = utxo.lookup(&txin(REF_ID)).expect("ref utxo").clone();
+                    back.script_ref = None;
+                    back.raw_cbor = None;
+                    sub.outputs.push(back);
                 } else {
                     sub.reference_inputs.push(txin(REF_ID));
                 }

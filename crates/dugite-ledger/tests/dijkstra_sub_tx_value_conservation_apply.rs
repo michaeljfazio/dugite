@@ -1,0 +1,414 @@
+//! #1507: Dijkstra value conservation is checked over the whole batch (the top-level
+//! transaction and every sub-transaction), through `apply_block(ValidateAll)`.
+//!
+//! cardano-ledger a88b60bdcf32 (the conformance pin), `eras/dijkstra/impl/src/Cardano/
+//! Ledger/Dijkstra/Rules/Utxo.hs:321-341, 406-407`:
+//!
+//! ```haskell
+//! -- | Ensure that value consumed and produced matches up exactly,  aggregated across the entire batch
+//! -- (top-level transaction and all its sub-transactions).
+//! validateValueNotConservedUTxO pp utxo pState txBody =
+//!   failureUnless (consumedValue == producedValue) $
+//!     Shelley.ValueNotConservedUTxO
+//!       Mismatch { mismatchSupplied = consumedValue, mismatchExpected = producedValue }
+//!   where
+//!     consumedValue = dijkstraConsumed pp utxo txBody
+//!     producedValue = produced pp pState txBody
+//! ...
+//!   {- consumed pp utxo₀ txb = produced pp certState txb -}
+//!   runTest $ validateValueNotConservedUTxO pp originalUtxo originalPState txBody
+//! ```
+//!
+//! `dijkstraConsumed` and `produced` sum every level (`UTxO.hs:88-129`); only the top
+//! level has a fee. SUBUTXO has no balance check of its own (`Rules/SubUtxo.hs:333`).
+//!
+//! Every transaction is built in memory, encoded with the production encoder and
+//! decoded with the production decoder, then applied as a one-transaction block.
+
+use dugite_ledger::state::{BlockValidationMode, LedgerState};
+use dugite_primitives::address::{Address, EnterpriseAddress};
+use dugite_primitives::block::{Block, BlockHeader, OperationalCert, ProtocolVersion, VrfOutput};
+use dugite_primitives::credentials::Credential;
+use dugite_primitives::era::Era;
+use dugite_primitives::hash::{blake2b_224, Hash28, Hash32};
+use dugite_primitives::network::NetworkId;
+use dugite_primitives::protocol_params::ProtocolParameters;
+use dugite_primitives::time::{BlockNo, SlotNo};
+use dugite_primitives::transaction::{
+    Certificate, NativeScript, OutputDatum, SubTransaction, Transaction, TransactionBody,
+    TransactionInput, TransactionOutput, TransactionWitnessSet,
+};
+use dugite_primitives::value::{AssetName, Lovelace, Value};
+use dugite_serialization::{decode_transaction, encode_native_script, encode_transaction};
+use std::collections::BTreeMap;
+
+const DIJKSTRA_ERA_ID: u16 = 7;
+const CONWAY_ERA_ID: u16 = 6;
+const TOP_INPUT: [u8; 32] = [0x91; 32];
+const A_INPUT: [u8; 32] = [0x92; 32];
+const B_INPUT: [u8; 32] = [0x93; 32];
+const FEE: u64 = 2_000_000;
+const KEY_DEPOSIT: u64 = 2_000_000;
+const DREP_DEPOSIT: u64 = 3_000_000;
+const REWARD_BALANCE: u64 = 3_000_000;
+
+fn txin(id: [u8; 32]) -> TransactionInput {
+    TransactionInput {
+        transaction_id: Hash32::from_bytes(id),
+        index: 0,
+    }
+}
+
+/// Always true; supplied in the top level's witness set. It locks every original
+/// input, is the minting policy, and is the stake and DRep credential.
+fn lock() -> NativeScript {
+    NativeScript::ScriptAll(vec![])
+}
+
+fn lock_hash() -> Hash28 {
+    let mut tagged = vec![0x00u8];
+    tagged.extend_from_slice(&encode_native_script(&lock()));
+    blake2b_224(&tagged)
+}
+
+fn script_cred() -> Credential {
+    Credential::Script(lock_hash())
+}
+
+/// Mainnet script reward address of `script_cred()`.
+fn reward_addr() -> Vec<u8> {
+    let mut a = vec![0xf1];
+    a.extend_from_slice(lock_hash().as_bytes());
+    a
+}
+
+fn out_to(payment: Credential, lovelace: u64) -> TransactionOutput {
+    TransactionOutput {
+        address: Address::Enterprise(EnterpriseAddress {
+            network: NetworkId::Mainnet,
+            payment,
+        }),
+        value: Value::lovelace(lovelace),
+        datum: OutputDatum::None,
+        script_ref: None,
+        is_legacy: false,
+        raw_cbor: None,
+    }
+}
+
+fn locked(lovelace: u64) -> TransactionOutput {
+    out_to(script_cred(), lovelace)
+}
+
+fn recipient(lovelace: u64) -> TransactionOutput {
+    out_to(
+        Credential::VerificationKey(Hash28::from_bytes([0xBB; 28])),
+        lovelace,
+    )
+}
+
+fn token() -> AssetName {
+    AssetName::new(b"batch".to_vec()).unwrap()
+}
+
+fn original_utxo() -> Vec<(TransactionInput, TransactionOutput)> {
+    vec![
+        (txin(TOP_INPUT), locked(10_000_000)),
+        (txin(A_INPUT), locked(5_000_000)),
+        (txin(B_INPUT), locked(4_000_000)),
+    ]
+}
+
+fn sub(inputs: Vec<TransactionInput>, outputs: Vec<TransactionOutput>) -> SubTransaction {
+    SubTransaction {
+        tx_id: Hash32::ZERO,
+        inputs,
+        outputs,
+        ..Default::default()
+    }
+}
+
+fn build(era: Era, body: TransactionBody) -> Transaction {
+    let era_id = if era == Era::Dijkstra {
+        DIJKSTRA_ERA_ID
+    } else {
+        CONWAY_ERA_ID
+    };
+    let n = body.sub_transactions.len();
+    let tx = Transaction {
+        hash: Hash32::ZERO,
+        era,
+        body,
+        witness_set: TransactionWitnessSet {
+            native_scripts: vec![lock()],
+            ..Default::default()
+        },
+        is_valid: true,
+        auxiliary_data: None,
+        raw_cbor: None,
+        raw_body_cbor: None,
+        raw_witness_cbor: None,
+    };
+    let bytes = encode_transaction(&tx);
+    let decoded = decode_transaction(era_id, &bytes).expect("the transaction decodes");
+    assert_eq!(decoded.era, era);
+    assert_eq!(decoded.body.sub_transactions.len(), n);
+    decoded
+}
+
+/// A Dijkstra transaction: the top level spends TOP_INPUT into `top_out`, pays FEE.
+fn dijkstra(top_out: Vec<TransactionOutput>, subs: Vec<SubTransaction>) -> Transaction {
+    build(
+        Era::Dijkstra,
+        TransactionBody {
+            inputs: vec![txin(TOP_INPUT)],
+            outputs: top_out,
+            fee: Lovelace(FEE),
+            sub_transactions: subs,
+            ..Default::default()
+        },
+    )
+}
+
+fn block_of(era: Era, pv: u64, tx: Transaction) -> Block {
+    Block {
+        header: BlockHeader {
+            header_hash: Hash32::from_bytes([1u8; 32]),
+            prev_hash: Hash32::ZERO,
+            issuer_vkey: vec![],
+            vrf_vkey: vec![],
+            vrf_result: VrfOutput {
+                output: vec![],
+                proof: vec![],
+            },
+            nonce_vrf_output: vec![],
+            nonce_vrf_proof: vec![],
+            header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
+            prev_nonce: None,
+            block_number: BlockNo(1),
+            slot: SlotNo(1),
+            epoch_nonce: Hash32::ZERO,
+            body_size: 0,
+            body_hash: Hash32::ZERO,
+            operational_cert: OperationalCert {
+                hot_vkey: vec![],
+                sequence_number: 0,
+                kes_period: 0,
+                sigma: vec![],
+            },
+            protocol_version: ProtocolVersion {
+                major: pv,
+                minor: 0,
+            },
+            kes_signature: vec![],
+        },
+        transactions: vec![tx],
+        era,
+        raw_cbor: None,
+        byron: None,
+    }
+}
+
+/// Apply `tx` as a one-tx block over the original UTxO, with `script_cred()`
+/// registered as a stake account holding REWARD_BALANCE. A refused block must
+/// leave every original input unspent.
+fn apply(era: Era, tx: Transaction) -> Result<LedgerState, String> {
+    let pv = if era == Era::Dijkstra { 12 } else { 10 };
+    let mut params = ProtocolParameters::mainnet_defaults();
+    params.protocol_version_major = pv;
+    params.key_deposit = Lovelace(KEY_DEPOSIT);
+    params.drep_deposit = Lovelace(DREP_DEPOSIT);
+    let mut ledger = LedgerState::new(params.clone());
+    ledger.epochs.protocol_params = params;
+    ledger.epoch_length = 100;
+    for (input, output) in original_utxo() {
+        ledger.utxo.utxo_set.insert(input, output);
+    }
+    let key = script_cred().to_typed_hash32();
+    ledger
+        .certs
+        .reward_accounts
+        .insert(key, Lovelace(REWARD_BALANCE));
+    ledger.certs.stake_key_deposits.insert(key, KEY_DEPOSIT);
+    match ledger.apply_block(&block_of(era, pv, tx), BlockValidationMode::ValidateAll) {
+        Ok(_) => Ok(ledger),
+        Err(e) => {
+            for (input, _) in original_utxo() {
+                assert!(
+                    ledger.utxo.utxo_set.contains(&input),
+                    "a refused block must leave {input} unspent"
+                );
+            }
+            Err(format!("{e:?}"))
+        }
+    }
+}
+
+/// The refusal `apply` returns, without printing the whole ledger on an accept.
+fn refused(era: Era, tx: Transaction, why: &str) -> String {
+    match apply(era, tx) {
+        Ok(_) => panic!("{why}, but the block applied"),
+        Err(e) => e,
+    }
+}
+
+fn total_lovelace(ledger: &LedgerState) -> u128 {
+    ledger
+        .utxo
+        .utxo_set
+        .iter()
+        .into_iter()
+        .map(|(_, o)| o.value.coin.0 as u128)
+        .sum()
+}
+
+/// A sub-transaction spends 5 ADA and outputs 500 ADA; the top level balances on its
+/// own. The batch consumes 15 ADA and produces 510 ADA: `ValueNotConservedUTxO`,
+/// reporting the whole batch's consumed and produced.
+#[test]
+fn a_sub_tx_creating_ada_is_refused() {
+    let a = sub(vec![txin(A_INPUT)], vec![recipient(500_000_000)]);
+    let tx = dijkstra(vec![recipient(8_000_000)], vec![a]);
+    let err = refused(
+        Era::Dijkstra,
+        tx,
+        "a batch that creates ADA must be refused",
+    );
+    eprintln!("ADA-creating sub-tx refused with: {err}");
+    // consumed 10 + 5 ADA; produced 8 + 500 + 2 (fee) ADA, reported as outputs + fee.
+    assert!(
+        err.contains("Value not conserved: inputs=15000000, outputs=508000000, fee=2000000"),
+        "want the batch's consumed and produced, got: {err}"
+    );
+}
+
+/// The top level spends 10 and outputs 4 plus a 2 fee; the sub-transaction spends 5
+/// and outputs 9. Neither level balances alone, the batch does (15 = 4 + 2 + 9), and
+/// Haskell checks only the batch: it applies.
+#[test]
+fn a_batch_balanced_only_in_aggregate_applies() {
+    let a = sub(vec![txin(A_INPUT)], vec![recipient(9_000_000)]);
+    let tx = dijkstra(vec![recipient(4_000_000)], vec![a]);
+    let ledger = apply(Era::Dijkstra, tx).unwrap_or_else(|e| panic!("must apply, got: {e}"));
+    assert!(!ledger.utxo.utxo_set.contains(&txin(TOP_INPUT)));
+    assert!(!ledger.utxo.utxo_set.contains(&txin(A_INPUT)));
+    // 19 ADA before; 15 spent, 13 created (the fee leaves the UTxO).
+    assert_eq!(total_lovelace(&ledger), 17_000_000);
+}
+
+/// A token batch: the top level mints `minted` tokens and a sub-transaction's output
+/// holds `held` of them. A sub-transaction's own mint is still refused by the Dijkstra
+/// apply path (`SubEntitiesNotYetApplied`), so the mint here is the top level's.
+fn top_level_mint(
+    top_out: Vec<TransactionOutput>,
+    subs: Vec<SubTransaction>,
+    minted: i64,
+) -> Transaction {
+    build(
+        Era::Dijkstra,
+        TransactionBody {
+            inputs: vec![txin(TOP_INPUT)],
+            outputs: top_out,
+            fee: Lovelace(FEE),
+            mint: BTreeMap::from([(lock_hash(), BTreeMap::from([(token(), minted)]))]),
+            sub_transactions: subs,
+            ..Default::default()
+        },
+    )
+}
+
+fn holding(lovelace: u64, tokens: u64) -> TransactionOutput {
+    let mut out = recipient(lovelace);
+    out.value.multi_asset = BTreeMap::from([(lock_hash(), BTreeMap::from([(token(), tokens)]))]);
+    out
+}
+
+/// Two sub-transactions with a DRep deposit, a withdrawal and a mint, none of which
+/// balances on its own level:
+///   sub A: spends 5, registers a DRep (3 deposit), outputs 1.5     (+0.5 ADA)
+///   sub B: spends 4, withdraws 3, outputs 7.5 + 100 tokens         (-0.5 ADA, -100)
+///   top:   spends 10, mints 100 tokens, outputs 8, fee 2           (+100)
+/// consumed 10 + 5 + 4 + 3 = 22 ADA + 100 minted;
+/// produced 8 + 1.5 + 7.5 + 2 + 3 = 22 ADA + 100 in sub B's output.
+#[test]
+fn a_balanced_multi_sub_tx_batch_with_withdrawal_deposit_and_mint_applies() {
+    let mut a = sub(vec![txin(A_INPUT)], vec![recipient(1_500_000)]);
+    a.certificates = vec![Certificate::RegDRep {
+        credential: script_cred(),
+        deposit: Lovelace(DREP_DEPOSIT),
+        anchor: None,
+    }];
+    let mut b = sub(vec![txin(B_INPUT)], vec![holding(7_500_000, 100)]);
+    b.withdrawals = BTreeMap::from([(reward_addr(), Lovelace(REWARD_BALANCE))]);
+    let tx = top_level_mint(vec![recipient(8_000_000)], vec![a, b], 100);
+    let ledger = apply(Era::Dijkstra, tx).unwrap_or_else(|e| panic!("must apply, got: {e}"));
+    for spent in [TOP_INPUT, A_INPUT, B_INPUT] {
+        assert!(!ledger.utxo.utxo_set.contains(&txin(spent)));
+    }
+    let tokens: u64 = ledger
+        .utxo
+        .utxo_set
+        .iter()
+        .into_iter()
+        .filter_map(|(_, o)| o.value.multi_asset.get(&lock_hash()).cloned())
+        .filter_map(|names| names.get(&token()).copied())
+        .sum();
+    assert_eq!(tokens, 100, "the minted tokens sit in sub B's output");
+    // 19 ADA before; 19 spent; 17 created (fee 2 leaves; the DRep deposit's 3 is
+    // paid for by the 3 withdrawn).
+    assert_eq!(total_lovelace(&ledger), 17_000_000);
+    assert_eq!(
+        ledger
+            .certs
+            .reward_accounts
+            .get(&script_cred().to_typed_hash32()),
+        Some(&Lovelace(0)),
+        "the withdrawal drained the account"
+    );
+}
+
+/// The top level mints 101 tokens and a sub-transaction outputs 100: the batch's
+/// multi-asset side does not balance.
+#[test]
+fn a_batch_minting_more_tokens_than_it_outputs_is_refused() {
+    let a = sub(vec![txin(A_INPUT)], vec![holding(5_000_000, 100)]);
+    let tx = top_level_mint(vec![recipient(8_000_000)], vec![a], 101);
+    let err = refused(
+        Era::Dijkstra,
+        tx,
+        "an unbalanced token batch must be refused",
+    );
+    eprintln!("unbalanced token batch refused with: {err}");
+    assert!(
+        err.contains("Multi-asset not conserved") && err.contains("inputs+mint=1, outputs=0"),
+        "got: {err}"
+    );
+}
+
+fn conway(out: u64) -> Transaction {
+    build(
+        Era::Conway,
+        TransactionBody {
+            inputs: vec![txin(TOP_INPUT)],
+            outputs: vec![recipient(out)],
+            fee: Lovelace(FEE),
+            ..Default::default()
+        },
+    )
+}
+
+/// Conway control: a balanced transaction applies, and one short by a lovelace is
+/// refused with the same payload as before the Dijkstra change.
+#[test]
+fn conway_value_conservation_is_unchanged() {
+    apply(Era::Conway, conway(8_000_000)).unwrap_or_else(|e| panic!("must apply, got: {e}"));
+    let err = refused(
+        Era::Conway,
+        conway(7_999_999),
+        "an unbalanced tx is refused",
+    );
+    assert!(
+        err.contains("Value not conserved: inputs=10000000, outputs=7999999, fee=2000000"),
+        "got: {err}"
+    );
+}
