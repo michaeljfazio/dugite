@@ -477,11 +477,15 @@ async fn the_deferred_phase_2_flush_rejects_a_block_with_a_fatal_collect_error()
         era: Era::Conway,
         utxo_complete: true,
     };
-    h.node.pending_phase2 = vec![(Box::new(block.clone()), vec![item])];
+    h.node.pending_phase2 = vec![super::PendingPhase2 {
+        block: Box::new(block.clone()),
+        items: vec![item],
+        parent: parent.clone(),
+    }];
     h.node.pending_phase2_anchor = Some(parent.clone());
     h.node.defer_phase2_window = 4;
 
-    h.node.flush_pending_phase2(false).await;
+    h.node.flush_pending_phase2(false, None).await;
 
     assert_eq!(
         h.node.defer_phase2_window, 0,
