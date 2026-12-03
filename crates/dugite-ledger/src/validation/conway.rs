@@ -353,17 +353,19 @@ pub(super) fn post_certs_context(
 /// each deregister the same credential, each declaring the held deposit, and
 /// the batch's value conservation counted both refunds (#1523).
 ///
-/// Each sub-transaction is `SUBENTITIES` (withdrawals subtract the amount
-/// `applyWithdrawals`, direct deposits add, then `SUBCERTS` folds the
-/// certificates left to right) and `SUBGOV`. SUBGOV is not modelled: a
+/// Each sub-transaction is `SUBENTITIES` (withdrawals subtract the amount,
+/// `applyWithdrawals`, then `SUBCERTS` folds the certificates left to right,
+/// then direct deposits add on the post-certs accounts, `Rules/SubEntities.hs:
+/// 264-278`) and `SUBGOV`. SUBGOV is not modelled: a
 /// sub-transaction that declares votes or proposals is refused by the apply
 /// path (`SubEntitiesNotYetApplied`), so there is no GOV state to carry.
 ///
 /// What this deliberately does NOT evolve, because Haskell reads the ORIGINAL
 /// state for it: the deposit side of the batch value check (`isRegPoolId` is a
 /// member test on the original `PState`, `Rules/Utxo.hs` `validateValueNotConservedUTxO
-/// pp originalUtxo originalPState`), the batch withdrawal cap (the ORIGINAL
-/// balance, `Rules/Entities.hs` `validateWithdrawalsAgainstOriginalAccounts`)
+/// pp originalUtxo originalPState`), the batch withdrawal cap and the top level's
+/// withdrawal-account existence (the ORIGINAL accounts, `Rules/Entities.hs:291,
+/// 368` `validateWithdrawalsAgainstOriginalAccounts`)
 /// and the needed witnesses (`ueOriginalCertState`). The caller keeps those on
 /// the pre-batch context.
 ///
@@ -395,20 +397,14 @@ pub(super) fn post_subledgers_context(
     let track_vrf = params.protocol_version_major >= 11;
 
     for sub in &body.sub_transactions {
-        // SUBENTITIES: withdrawals first (`applyWithdrawals` subtracts), then
-        // direct deposits, then SUBCERTS (`Rules/SubEntities.hs`).
+        // SUBENTITIES (`Rules/SubEntities.hs:264-278`): `applyWithdrawals`
+        // (subtract), then SUBCERTS, then `applyDirectDeposits` on the post-certs
+        // accounts (below the certificate loop).
         if let Some(accounts) = accounts.as_mut() {
             for (addr, amount) in &sub.withdrawals {
                 if let Some(key) = super::phase1::dijkstra_account_key(addr) {
                     if let Some(balance) = accounts.get_mut(&key) {
                         *balance = Lovelace(balance.0.saturating_sub(amount.0));
-                    }
-                }
-            }
-            for (addr, amount) in &sub.direct_deposits {
-                if let Some(key) = super::phase1::dijkstra_account_key(addr) {
-                    if let Some(balance) = accounts.get_mut(&key) {
-                        *balance = Lovelace(balance.0.saturating_add(amount.0));
                     }
                 }
             }
@@ -557,6 +553,18 @@ pub(super) fn post_subledgers_context(
                     }
                 }
                 _ => {}
+            }
+        }
+
+        // `applyDirectDeposits`, after SUBCERTS: an account the certificates
+        // removed gets nothing, one they registered receives the deposit.
+        if let Some(accounts) = accounts.as_mut() {
+            for (addr, amount) in &sub.direct_deposits {
+                if let Some(key) = super::phase1::dijkstra_account_key(addr) {
+                    if let Some(balance) = accounts.get_mut(&key) {
+                        *balance = Lovelace(balance.0.saturating_add(amount.0));
+                    }
+                }
             }
         }
     }

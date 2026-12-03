@@ -433,10 +433,8 @@ fn a_stake_credential_deregistered_at_two_batch_levels_is_refused_by_apply() {
         "the same credential deregistered twice must be refused",
     );
     eprintln!("double stake dereg refused with: {err}");
-    assert!(
-        err.contains("StakeKeyNotRegisteredForDeregistration") || err.contains("not registered"),
-        "got: {err}"
-    );
+    // apply_block renders the failure as text, ending in the Haskell constructor.
+    assert!(err.contains("StakeKeyNotRegisteredDELEG"), "got: {err}");
 }
 
 #[test]
@@ -795,5 +793,122 @@ fn phase1_refuses_a_top_level_proposal_returning_to_an_account_a_sub_tx_removed(
     assert!(
         !control.contains("ProposalReturnAccountDoesNotExist"),
         "got: {control}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Withdrawals are checked against the ORIGINAL accounts too (review of #1529)
+// ---------------------------------------------------------------------------
+
+/// A sub-transaction registers the credential; the top level withdraws ZERO from it.
+/// `validateWithdrawalsAgainstOriginalAccounts` (`Rules/Entities.hs:291`, normal mode
+/// `checkNonLegacy` L364-374) refuses any top-level withdrawal whose account is absent
+/// from the ORIGINAL accounts, a zero one included, before the current-accounts check.
+/// Consumed 10 + 5, produced 3 + 8 + 2 (fee) + 2 (deposit).
+fn withdraw_from_sub_registered() -> Transaction {
+    let a = sub(
+        A_INPUT,
+        vec![recipient(5 * ADA - KEY_DEPOSIT)],
+        vec![reg(KEY_DEPOSIT)],
+    );
+    build(TransactionBody {
+        inputs: vec![txin(TOP_INPUT)],
+        outputs: vec![recipient(8 * ADA)],
+        fee: Lovelace(FEE),
+        withdrawals: BTreeMap::from([(reward_addr(), Lovelace(0))]),
+        sub_transactions: vec![a],
+        ..Default::default()
+    })
+}
+
+#[test]
+fn phase1_refuses_a_top_level_withdrawal_from_an_account_a_sub_tx_registered() {
+    let err = phase1(NOTHING, &withdraw_from_sub_registered()).expect_err("Phase 1 must refuse");
+    eprintln!("withdrawal from a sub-registered account in Phase 1: {err}");
+    assert!(
+        err.contains("ConwayWithdrawalsMissingAccounts"),
+        "got: {err}"
+    );
+}
+
+#[test]
+fn a_top_level_withdrawal_from_an_account_a_sub_tx_registered_is_refused_by_apply() {
+    let err = refused_by_apply(
+        NOTHING,
+        withdraw_from_sub_registered(),
+        "the account is not in the original accounts",
+    );
+    eprintln!("withdrawal from a sub-registered account refused with: {err}");
+    assert!(
+        err.contains("ConwayWithdrawalsMissingAccounts"),
+        "got: {err}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// SUBENTITIES order: withdrawals, SUBCERTS, THEN direct deposits (`SubEntities.hs:264-278`)
+// ---------------------------------------------------------------------------
+
+fn with_direct_deposit(mut s: SubTransaction, lovelace: u64) -> SubTransaction {
+    s.direct_deposits = BTreeMap::from([(reward_addr(), Lovelace(lovelace))]);
+    s
+}
+
+/// A sub-transaction registers the credential and direct-deposits to it in the same
+/// body: valid, the deposit lands on the post-certs accounts. Before the reorder
+/// `apply_sub_transactions` checked the deposit before the registration and refused it.
+#[test]
+fn a_sub_tx_may_direct_deposit_to_an_account_its_own_certs_registered() {
+    let a = with_direct_deposit(
+        sub(
+            A_INPUT,
+            vec![recipient(5 * ADA - KEY_DEPOSIT)],
+            vec![reg(KEY_DEPOSIT)],
+        ),
+        0,
+    );
+    let tx = batch(TOP_INPUT, vec![recipient(8 * ADA)], vec![], vec![a]);
+    let ledger = apply(NOTHING, tx).unwrap_or_else(|e| panic!("must apply, got: {e}"));
+    assert!(ledger.certs.reward_accounts.contains_key(&cred_key()));
+}
+
+/// A sub-transaction registers the credential and direct-deposits 1 ADA to it; the top
+/// level deregisters it. The account holds the deposit by the time CERTS runs:
+/// `StakeKeyHasNonZeroAccountBalanceDELEG`.
+fn deposit_then_dereg() -> Transaction {
+    let a = with_direct_deposit(
+        sub(
+            A_INPUT,
+            vec![recipient(5 * ADA - KEY_DEPOSIT)],
+            vec![reg(KEY_DEPOSIT)],
+        ),
+        ADA,
+    );
+    batch(
+        TOP_INPUT,
+        vec![recipient(10 * ADA)],
+        vec![dereg(KEY_DEPOSIT)],
+        vec![a],
+    )
+}
+
+#[test]
+fn phase1_refuses_deregistering_an_account_a_sub_tx_direct_deposited_to() {
+    let err = phase1(NOTHING, &deposit_then_dereg()).expect_err("Phase 1 must refuse");
+    eprintln!("dereg of a funded account in Phase 1: {err}");
+    assert!(err.contains("StakeKeyHasNonZeroBalance"), "got: {err}");
+}
+
+#[test]
+fn deregistering_an_account_a_sub_tx_direct_deposited_to_is_refused_by_apply() {
+    let err = refused_by_apply(
+        NOTHING,
+        deposit_then_dereg(),
+        "the account holds the direct deposit",
+    );
+    eprintln!("dereg of a funded account refused with: {err}");
+    assert!(
+        err.contains("has non-zero balance (1000000 lovelace)"),
+        "got: {err}"
     );
 }

@@ -1937,7 +1937,8 @@ pub enum ValidationError {
     ///
     /// Reference: cardano-ledger a88b60bdcf32,
     /// `eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/Rules/Utxo.hs:254-283`
-    /// (`validateBatchWithdrawals`), run at `Utxo.hs:404`.
+    /// (`validateBatchWithdrawals`), run at `Utxo.hs:404`. At the 95b369053fd3 pin it is
+    /// `validateWithdrawalsAgainstOriginalAccounts`, `Rules/Entities.hs:368`.
     #[error("WithdrawalsExceedAccountBalance: {exceeded:?}")]
     WithdrawalsExceedAccountBalance {
         /// `(reward_account_hex, withdrawn_in_batch, original_balance)` per
