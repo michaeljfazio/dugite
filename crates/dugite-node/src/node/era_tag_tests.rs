@@ -135,6 +135,22 @@ pub(super) fn try_build_node_with_config(
     storage: dugite_storage::StorageConfig,
     config: NodeConfig,
 ) -> anyhow::Result<Node> {
+    try_build_node_with_credentials(dir, storage, config, None)
+}
+
+/// As [`try_build_node_with_config`], passing `--shelley-vrf-key`,
+/// `--shelley-kes-key` and `--shelley-operational-certificate` (in that order)
+/// when `credentials` is given.
+pub(super) fn try_build_node_with_credentials(
+    dir: &std::path::Path,
+    storage: dugite_storage::StorageConfig,
+    config: NodeConfig,
+    credentials: Option<[std::path::PathBuf; 3]>,
+) -> anyhow::Result<Node> {
+    let [vrf, kes, opcert] = match credentials {
+        Some([vrf, kes, opcert]) => [Some(vrf), Some(kes), Some(opcert)],
+        None => [None, None, None],
+    };
     Node::new(NodeArgs {
         config,
         topology: Topology::default(),
@@ -145,9 +161,9 @@ pub(super) fn try_build_node_with_config(
         host_addr: "127.0.0.1".into(),
         port: 0,
         config_dir: dir.to_path_buf(),
-        shelley_kes_key: None,
-        shelley_vrf_key: None,
-        shelley_operational_certificate: None,
+        shelley_kes_key: kes,
+        shelley_vrf_key: vrf,
+        shelley_operational_certificate: opcert,
         _shelley_cold_key: None,
         rpc_config: None,
         metrics_port: 0,

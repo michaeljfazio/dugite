@@ -2691,11 +2691,10 @@ async fn run_node(args: RunArgs, log_handle: Option<logging::LogHandle>) -> Resu
     info!(config = %args.config.display(), "Configuration");
     info!(path = %args.database_path.display(), "Database");
     info!(path = %args.socket_path.display(), "Socket");
-    info!(
-        network = ?node_config.network,
-        magic = node_config.network_magic.unwrap_or_else(|| node_config.network.magic()),
-        "Network",
-    );
+    // The "Network" line is logged by `Node::new` once the magic is resolved
+    // from the Shelley genesis. Logged here, from the config alone, it read
+    // `Mainnet` for every cardano-node 11.2 enveloped config, which carries no
+    // `Network` key.
     info!(host = %args.host_addr, port = args.port, "Listen");
     if effective_metrics_port > 0 {
         info!(port = effective_metrics_port, "Metrics");

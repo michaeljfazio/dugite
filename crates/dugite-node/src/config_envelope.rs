@@ -690,7 +690,8 @@ fn read_protocol(configuration: &Map<String, Value>, flat: &mut Map<String, Valu
         .iter()
         .flat_map(|(f, h)| [*f, *h])
         .collect();
-    keys.push("RequiresNetworkMagic");
+    // L156-162: `StartAsNonProducingNode` lives in the Protocol section.
+    keys.extend(["RequiresNetworkMagic", "StartAsNonProducingNode"]);
     // L81-93, L120-122: the checkpoints file is optional and so is its hash; a
     // hash without a file is ignored.
     if protocol.contains_key("CheckpointsFile") {

@@ -52,6 +52,7 @@ The configuration file uses PascalCase keys (matching the cardano-node conventio
 | `PeerSharing` | boolean/null | `null` | Enable the peer sharing mini-protocol. When `null` (default), peer sharing is automatically disabled for block producers (when `--shelley-kes-key` is provided) and enabled for relays. Set explicitly to override |
 | `ConsensusMode` | string | `"PraosMode"` | `"PraosMode"` (default) or `"GenesisMode"` (trustless bulk sync) — the values a real cardano-node config actually uses (verified against cardano-node 11.0.1, which rejects any other spelling). `"Praos"` / `"Genesis"` are accepted as dugite-only legacy aliases. The `--consensus-mode` CLI flag, taking `praos` or `genesis`, overrides this field |
 | `ExperimentalHardForksEnabled` | boolean | `false` | Advertise readiness for the next major protocol version. `false` → the node signals `ProtVer 11 0` in forged headers and rejects headers whose on-chain protocol version exceeds 11; `true` → signals `ProtVer 12 0` (Dijkstra) and accepts up to 12. Must stay `false` on mainnet. The shipped `config/preview/config.json` sets it `true` |
+| `StartAsNonProducingNode` | boolean | `false` | When `true` the node does not forge, even with block-producer credentials. The credentials are still loaded and checked. As in cardano-node, which starts with block forging disabled when it is set. Changing it takes a restart; a SIGHUP reload logs it as restart-required |
 
 > **`EnableP2P` is not a Dugite config key.** Dugite is always P2P; there is no
 > non-P2P path to switch off. If your config file carries `EnableP2P` (from a
@@ -80,7 +81,7 @@ Genesis file paths are resolved relative to the directory containing the configu
 | `ShelleyGenesisFile` | string | none | Path to Shelley genesis JSON |
 | `AlonzoGenesisFile` | string | none | Path to Alonzo genesis JSON |
 | `ConwayGenesisFile` | string | none | Path to Conway genesis JSON |
-| `DijkstraGenesisFile` | string | none | Path to Dijkstra genesis JSON (post-Conway HFC). Parsed at startup but not yet applied to runtime ledger rules. Overridden by the `--dijkstra-genesis` CLI flag |
+| `DijkstraGenesisFile` | string | none | Path to Dijkstra genesis JSON (post-Conway HFC). Read only when `ExperimentalHardForksEnabled` is `true`, as cardano-node reads it; with the flag off the file is not opened. When it is read, a file that does not load or decode stops the node. Parsed but not yet applied to runtime ledger rules. Overridden by the `--dijkstra-genesis` CLI flag |
 | `ByronGenesisHash` | string | none | Expected Blake2b-256 of the Byron genesis file, as 64 hex characters |
 | `ShelleyGenesisHash` | string | none | Expected Blake2b-256 of the Shelley genesis file |
 | `AlonzoGenesisHash` | string | none | Expected Blake2b-256 of the Alonzo genesis file |
@@ -379,7 +380,7 @@ How the envelope maps onto the fields above:
 
 | Envelope | Read as |
 |----------|---------|
-| `Configuration.Protocol.*` | the genesis files and hashes, `RequiresNetworkMagic`, `CheckpointsFile`/`CheckpointsFileHash` |
+| `Configuration.Protocol.*` | the genesis files and hashes, `RequiresNetworkMagic`, `StartAsNonProducingNode`, `CheckpointsFile`/`CheckpointsFileHash` |
 | `Configuration.Consensus.*` | `ConsensusMode`, `LowLevelGenesisOptions` |
 | `Configuration.Network.DeadlineTargetNumberOf*` | `TargetNumberOf*` |
 | `Configuration.Network.*` (other keys) | `SyncTargetNumberOf*`, `MinBigLedgerPeersForTrustedState`, `DiffusionMode`, `PeerSharing`, `ProtocolIdleTimeout`, `TimeWaitTimeout`, `EgressPollInterval`, `ChainSyncIdleTimeout`; `AcceptedConnectionsLimit` with `HardLimit`/`SoftLimit`/`Delay` |

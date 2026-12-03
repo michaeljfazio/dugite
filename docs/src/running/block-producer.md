@@ -118,6 +118,8 @@ dugite-node run \
 
 When all three arguments are provided, the node enters block production mode. Without them, it operates as a relay-only node.
 
+`StartAsNonProducingNode: true` in the config keeps the node from forging even when all three are given. This is cardano-node's setting for a standby producer. The credentials are still loaded and checked at startup, so a broken key file is still refused. Unlike cardano-node, dugite does not switch forging on or off on SIGHUP: changing the setting takes a restart.
+
 An optional fourth flag, `--shelley-cold-key <FILE>`, points at the cold *signing* key and is used only to derive the pool ID for logging and the `dugite_pool_id_info` metric. It is not required for forging — and on a properly secured setup the cold key lives on an air-gapped machine, so most operators leave it unset.
 
 ## Block Producer Topology

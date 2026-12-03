@@ -14,6 +14,7 @@
 //! file described.
 
 use super::era_tag_tests::try_build_node_with_config;
+use super::Node;
 use crate::config::NodeConfig;
 use std::path::{Path, PathBuf};
 
@@ -245,4 +246,219 @@ async fn startup_refuses_a_conway_genesis_it_cannot_load() {
         c.conway_genesis_file = Some("conway.json".into())
     });
     assert!(e.contains("failed to load the Conway genesis"), "{e}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_refuses_a_dijkstra_genesis_it_cannot_load() {
+    // cardano-config 2.2.3.0 `File.hs` L422-428 `readExperimentalGenesisOrThrow`;
+    // flat form: cardano-node 11.2.3 `Protocol/Cardano.hs` L137-143.
+    let e = startup_error_with("dijkstra.json", |c| {
+        c.experimental_hard_forks_enabled = true;
+        c.dijkstra_genesis_file = Some("dijkstra.json".into());
+    });
+    assert!(e.contains("failed to load the Dijkstra genesis"), "{e}");
+}
+
+// ── The Dijkstra genesis, on the shipped preview config ───────────────────────
+//
+// `config/preview/config.json` sets `ExperimentalHardForksEnabled: true` and
+// names no Dijkstra genesis. It must keep starting (covered by
+// `the_shipped_flat_configs_start_the_same_networks`); the tests below add a
+// `DijkstraGenesisFile` to it.
+
+const DIJKSTRA_GENESIS: &str = r#"{
+    "maxRefScriptSizePerBlock": 1048576,
+    "maxRefScriptSizePerTx": 204800,
+    "refScriptCostStride": 25600,
+    "refScriptCostMultiplier": 1.2
+}"#;
+
+/// Start a node on the shipped preview flat config with a `DijkstraGenesisFile`
+/// holding `dijkstra`, and `ExperimentalHardForksEnabled` set to `experimental`.
+fn start_preview_with_dijkstra(dijkstra: &str, experimental: bool) -> anyhow::Result<Node> {
+    let (dir, config_path, mut config) =
+        stage("preview", &repo_root().join("config/preview/config.json"));
+    assert!(
+        config.experimental_hard_forks_enabled,
+        "the shipped preview config sets ExperimentalHardForksEnabled"
+    );
+    std::fs::write(dir.path().join("dijkstra-genesis.json"), dijkstra).expect("write");
+    config.dijkstra_genesis_file = Some("dijkstra-genesis.json".into());
+    config.experimental_hard_forks_enabled = experimental;
+    config
+        .validate(config_path.parent().unwrap())
+        .expect("the config validates");
+    let node =
+        try_build_node_with_config(dir.path(), dugite_storage::StorageConfig::default(), config);
+    drop(dir);
+    node
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_preview_config_starts_with_a_dijkstra_genesis_that_loads() {
+    let node = start_preview_with_dijkstra(DIJKSTRA_GENESIS, true)
+        .unwrap_or_else(|e| panic!("preview with a valid Dijkstra genesis: {e:#}"));
+    assert_eq!(node.network_magic, 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_preview_config_refuses_a_dijkstra_genesis_that_does_not_decode() {
+    let Err(e) = start_preview_with_dijkstra(r#"{ "maxRefScriptSizePerBlock": "#, true) else {
+        panic!("Node::new started on a Dijkstra genesis it cannot decode");
+    };
+    let e = format!("{e:#}");
+    assert!(e.contains("failed to load the Dijkstra genesis"), "{e}");
+}
+
+/// With `ExperimentalHardForksEnabled` off cardano-node does not open a named
+/// Dijkstra genesis (cardano-config `File.hs` L349-359; cardano-node `POM.hs`
+/// L361), so a broken one does not stop it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dijkstra_genesis_is_not_read_with_experimental_hard_forks_off() {
+    let node = start_preview_with_dijkstra("{ not json", false)
+        .unwrap_or_else(|e| panic!("the Dijkstra genesis was read with the flag off: {e:#}"));
+    assert_eq!(node.network_magic, 2);
+}
+
+// ── StartAsNonProducingNode ───────────────────────────────────────────────────
+//
+// cardano-config 2.2.3.0 `File/Protocol.hs` L156-162: "true suppresses block
+// production even with credentials present"; cardano-node 11.2.3 `Run.hs`
+// L262-266 starts with `DisabledBlockForging`. dugite used to ignore the key, so
+// a standby producer given credentials forged.
+//
+// What is asserted is `Node::block_producer`, the one field both forge gates
+// read: the forge ticker in the run loop (`if has_block_producer`, where
+// `has_block_producer = self.block_producer.is_some()`) and
+// `try_forge_block_at`, which returns at once without credentials.
+
+/// CBOR byte string holding `data` (all lengths here are under 65536).
+fn cbor_bytes(data: &[u8]) -> Vec<u8> {
+    let mut out = match data.len() {
+        n @ 0..=23 => vec![0x40 | n as u8],
+        n @ 24..=255 => vec![0x58, n as u8],
+        n => {
+            let n = n as u16;
+            vec![0x59, (n >> 8) as u8, n as u8]
+        }
+    };
+    out.extend_from_slice(data);
+    out
+}
+
+fn text_envelope(dir: &Path, name: &str, type_: &str, cbor: &[u8]) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::write(
+        &path,
+        format!(
+            r#"{{"type":"{type_}","description":"","cborHex":"{}"}}"#,
+            hex::encode(cbor)
+        ),
+    )
+    .expect("write key file");
+    path
+}
+
+/// VRF signing key, KES signing key and operational certificate files, in the
+/// order `try_build_node_with_credentials` takes them.
+fn credential_files(dir: &Path) -> [PathBuf; 3] {
+    let vrf = text_envelope(
+        dir,
+        "vrf.skey",
+        "VrfSigningKey_PraosVRF",
+        &cbor_bytes(&[7u8; 32]),
+    );
+    let (kes_sk, kes_pk) = dugite_crypto::kes::kes_keygen(&[0xAB; 32]).expect("kes keygen");
+    let kes = text_envelope(
+        dir,
+        "kes.skey",
+        "KesSigningKey_ed25519_kes_2^6",
+        &cbor_bytes(&kes_sk),
+    );
+    let cold_vk = dugite_crypto::keys::PaymentSigningKey::generate()
+        .verification_key()
+        .to_bytes();
+    // [[kes_vkey, sequence 0, kes period 0, sigma], cold_vkey]
+    let mut opcert = vec![0x82, 0x84];
+    opcert.extend(cbor_bytes(&kes_pk[..32]));
+    opcert.extend([0x00, 0x00]);
+    opcert.extend(cbor_bytes(&[0u8; 64]));
+    opcert.extend(cbor_bytes(&cold_vk));
+    let opcert = text_envelope(dir, "opcert.cert", "NodeOperationalCertificate", &opcert);
+    [vrf, kes, opcert]
+}
+
+/// Start a node with block-producer credentials on `config_file` after setting
+/// `StartAsNonProducingNode` to `non_producing` in the file itself, under
+/// `section` (`None` for the flat form, `Some("Protocol")` in an envelope).
+/// Returns whether the started node will forge.
+fn forges(network: &str, config_file: &Path, section: Option<&str>, non_producing: bool) -> bool {
+    let staging = tempfile::tempdir().expect("tempdir");
+    let mut doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(config_file).unwrap()).unwrap();
+    let target = match section {
+        None => &mut doc,
+        Some(s) => &mut doc["Configuration"][s],
+    };
+    target["StartAsNonProducingNode"] = serde_json::Value::Bool(non_producing);
+    let edited = staging.path().join(config_file.file_name().unwrap());
+    std::fs::write(&edited, serde_json::to_vec(&doc).unwrap()).unwrap();
+    // Checkpoints are looked up beside the original file.
+    if let Some(cp) = NodeConfig::load(&edited).unwrap().checkpoints_file {
+        std::fs::copy(
+            config_file.parent().unwrap().join(&cp),
+            staging.path().join(&cp),
+        )
+        .unwrap();
+    }
+
+    let (dir, config_path, config) = stage(network, &edited);
+    config
+        .validate(config_path.parent().unwrap())
+        .expect("the config validates");
+    let credentials = credential_files(dir.path());
+    let node = super::era_tag_tests::try_build_node_with_credentials(
+        dir.path(),
+        dugite_storage::StorageConfig::default(),
+        config,
+        Some(credentials),
+    )
+    .unwrap_or_else(|e| panic!("Node::new with credentials on {network}: {e:#}"));
+    // The peer-sharing default still sees a node holding credentials, as
+    // cardano-node's `hasProtocolFile` does (`POM.hs` L949-953): a standby
+    // producer must not start sharing peers.
+    assert!(node.has_forging_credentials, "{network}");
+    assert!(
+        !node
+            .config
+            .effective_peer_sharing(node.has_forging_credentials),
+        "{network}: peer sharing stays off by default for a producer"
+    );
+    node.block_producer.is_some()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flat_config_with_start_as_non_producing_node_does_not_forge() {
+    let flat = repo_root().join("config/preview/config.json");
+    assert!(
+        forges("preview", &flat, None, false),
+        "control: the credentials load and the node forges without the setting"
+    );
+    assert!(
+        !forges("preview", &flat, None, true),
+        "StartAsNonProducingNode: true must disable forging despite credentials"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_envelope_with_start_as_non_producing_node_does_not_forge() {
+    let envelope = fixture_dir("preview").join("config.json");
+    assert!(
+        forges("preview", &envelope, Some("Protocol"), false),
+        "control: the credentials load and the node forges without the setting"
+    );
+    assert!(
+        !forges("preview", &envelope, Some("Protocol"), true),
+        "Configuration.Protocol.StartAsNonProducingNode: true must disable forging"
+    );
 }

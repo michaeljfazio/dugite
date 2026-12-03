@@ -524,6 +524,17 @@ pub struct NodeConfig {
     #[serde(default)]
     pub experimental_hard_forks_enabled: bool,
 
+    /// cardano-node `StartAsNonProducingNode` (default false).
+    ///
+    /// When true the node does not forge, even with block-producer
+    /// credentials. cardano-config 2.2.3.0 `File/Protocol.hs` L156-162:
+    /// "true suppresses block production even with credentials present".
+    /// cardano-node 11.2.3 `Run.hs` L262-266 starts with
+    /// `DisabledBlockForging` when it is set. The credentials are still
+    /// loaded and checked, so a broken key file is still refused.
+    #[serde(default)]
+    pub start_as_non_producing_node: bool,
+
     /// cardano-node `TestShelleyHardForkAtEpoch` (`TriggerHardForkAtEpoch`).
     #[serde(default)]
     pub test_shelley_hard_fork_at_epoch: Option<u64>,
@@ -1384,6 +1395,7 @@ impl Default for NodeConfig {
             churn_interval_normal_secs: default_churn_interval_normal_secs(),
             churn_interval_sync_secs: default_churn_interval_sync_secs(),
             experimental_hard_forks_enabled: false,
+            start_as_non_producing_node: false,
             test_shelley_hard_fork_at_epoch: None,
             test_allegra_hard_fork_at_epoch: None,
             test_mary_hard_fork_at_epoch: None,
