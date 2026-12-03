@@ -28,7 +28,10 @@ transaction build-raw` work unchanged.
 | `--ttl` | Time-to-live slot number (optional) |
 | `--certificate-file` | Path to a certificate file to include (can be repeated) |
 | `--withdrawal` | Withdrawal in `stake_address+lovelace` format (can be repeated) |
-| `--metadata-json-file` | Path to a JSON metadata file (optional) |
+| `--metadata-json-file` | Path to a JSON metadata file (optional, repeatable). Each top-level key is a metadata label (an unsigned 64-bit integer) |
+| `--metadata-cbor-file` | Path to a raw CBOR metadata file: a map from label to metadatum (optional, repeatable) |
+| `--json-metadata-no-schema` | Convert JSON metadata with cardano-cli's "no schema" mapping (the default): `0x`-prefixed lowercase hex strings become bytes, numeric object keys become integers |
+| `--json-metadata-detailed-schema` | Convert JSON metadata with cardano-cli's "detailed schema" mapping (`{"int": ...}`, `{"bytes": ...}`, `{"string": ...}`, `{"list": [...]}`, `{"map": [{"k": ..., "v": ...}]}`) |
 | `--out-file` | Output file for the transaction body |
 
 #### Plutus and Conway flags
@@ -146,6 +149,14 @@ dugite-cli transaction build \
   --metadata-json-file metadata.json \
   --out-file tx.body
 ```
+
+The metadata is attached exactly as cardano-cli attaches it: label `674` sits
+at the top level of the transaction metadata, inside Alonzo-era auxiliary data
+(`#6.259({0: metadata})`), and the body's auxiliary data hash is its
+Blake2b-256. Text and byte strings are limited to 64 bytes and integers to
+`-(2^64-1) .. 2^64-1`; out-of-range values are refused with cardano-cli's
+error messages. When several metadata files give the same label, the file
+given first on the command line wins.
 
 ## Signing a Transaction
 

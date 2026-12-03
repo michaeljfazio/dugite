@@ -1,0 +1,2 @@
+Error: JSON schema error within the metadata item 1: true
+JSON bool values are not supported.

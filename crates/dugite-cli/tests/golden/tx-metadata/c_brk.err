@@ -1,0 +1,1 @@
+Error: DecoderErrorDeserialiseFailure "TxMetadata" (DeserialiseFailure 2 "An error occured while decoding metadata.\nError: Unsupported token type TypeBreak")

@@ -18,6 +18,7 @@ pub mod stake_pool;
 pub mod sub_transaction;
 pub mod text_view;
 pub mod transaction;
+pub mod tx_metadata;
 pub(crate) mod utxo_reply;
 
 pub mod envelope;
