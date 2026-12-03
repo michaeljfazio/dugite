@@ -770,6 +770,28 @@ impl LedgerState {
         // `check_block_era` for the rule and the Haskell reference.
         self.check_block_era_for_mode(block, mode)?;
 
+        // A chain whose FIRST block is already Conway (or later) never runs the
+        // Babbage->Conway `on_era_transition`: `LedgerState::new` boots in
+        // Conway, so `block.era > self.era` is false below and the flag that
+        // transition sets stayed false (#1416). A genesis-at-Conway ledger in
+        // Haskell holds a `ConwayInstantStake`, which has no pointer map, so
+        // pointer-addressed outputs must never be counted. The flag reaches
+        // `LedgerSeq` through `BlockFieldsDelta::ptr_stake_excluded`.
+        //
+        // This is the backstop: `init_fresh_ledger` sets the flag before the
+        // genesis funds are seeded. It is edge-triggered and clears
+        // `ptr_stake`, as `on_era_transition` and `apply_delta_to_state` do,
+        // so a state that reaches here with the flag false and pointer stake
+        // already counted cannot keep it. Same Origin spelling as the era-check
+        // exemption in `check_block_era_inner`.
+        if self.tip.point == Point::Origin
+            && block.era >= Era::Conway
+            && !self.epochs.ptr_stake_excluded
+        {
+            self.epochs.ptr_stake_excluded = true;
+            self.epochs.ptr_stake.clear();
+        }
+
         // ── Step 2: HFC era boundary transformation ─────────────────────
         //
         // When the block era exceeds the current ledger era, dispatch
@@ -2946,6 +2968,7 @@ impl LedgerState {
             } else {
                 None
             },
+            ptr_stake_excluded: self.epochs.ptr_stake_excluded,
             opcert_counter_update,
         };
 
