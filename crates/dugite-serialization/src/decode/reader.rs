@@ -78,11 +78,17 @@ pub struct Reader<'b> {
     origin: &'b [u8],
     /// The Haskell decoder version this run decodes at (`getDecoderVersion`).
     ///
-    /// Only [`Reader::read_recd_header`] reads it: from version
-    /// [`RECD_FIELD_READING_VERSION`] the `RecD` record types switch to a field-reading
-    /// `decodeRecordNamed`. Every era before Dijkstra decodes below it, so the default
-    /// ([`PRE_DIJKSTRA_DECODER_VERSION`]) is the right one unless a Dijkstra entry point
-    /// says otherwise through [`Reader::with_decoder_version`].
+    /// Three consumers read it:
+    /// - [`Reader::read_recd_header`]: from version [`RECD_FIELD_READING_VERSION`] the `RecD`
+    ///   record types switch to a field-reading `decodeRecordNamed`.
+    /// - [`Reader::read_decode_map`]: a repeated map key is refused from version 9 and keeps
+    ///   the last value below it.
+    /// - `header_fields::read_header_bytes`: an indefinite byte string is accepted only from
+    ///   version 12.
+    ///
+    /// The default ([`PRE_DIJKSTRA_DECODER_VERSION`], 9) is Conway's; pre-Conway data MUST be
+    /// read through [`Reader::for_era`], and Dijkstra through its own entry point
+    /// ([`Reader::with_decoder_version`]).
     decoder_version: u8,
 }
 
@@ -94,7 +100,8 @@ pub const RECD_FIELD_READING_VERSION: u8 = 12;
 pub fn decoder_version_for_era(era: dugite_primitives::era::Era) -> u8 {
     use dugite_primitives::era::Era;
     match era {
-        Era::Byron | Era::Shelley => 2,
+        Era::Byron => 0,
+        Era::Shelley => 2,
         Era::Allegra => 3,
         Era::Mary => 4,
         Era::Alonzo => 5,
@@ -730,10 +737,11 @@ impl<'b> Reader<'b> {
     /// preserved and the first duplicate aborts the decode.
     ///
     /// Only the *field* maps of SparseKeyed structures (tx body, witness set,
-    /// map-form TxOut, aux-data tag-259 inner map) get this strictness. The
-    /// canonical last-wins-lenient maps (transaction metadata label maps,
-    /// `Metadatum::Map`, the block aux-data IntMap) must keep using
-    /// [`for_each_map_entry`](Self::for_each_map_entry).
+    /// map-form TxOut, aux-data tag-259 inner map) get this strictness. The plain
+    /// `Map` decoders (transaction metadata label maps, withdrawals, voting
+    /// procedures, the block aux-data `IntMap`) follow `decodeMap`'s
+    /// version-dependent rule instead, see [`read_decode_map`](Self::read_decode_map);
+    /// `Metadatum::Map` is a list of pairs and keeps every repeat.
     pub fn for_each_field_entry<F>(&mut self, mut entry: F) -> Result<(), SerializationError>
     where
         F: FnMut(&mut Reader<'b>, u64) -> Result<(), SerializationError>,
@@ -811,6 +819,55 @@ impl<'b> Reader<'b> {
                 Ok(out)
             }
         }
+    }
+
+    /// Read a CBOR map the way Haskell's `decodeMap` / `decodeMapByKey` / `decodeIntMap`
+    /// do, and collect it into a `BTreeMap`. The duplicate-key rule follows the reader's
+    /// decoder version ([`Reader::decoder_version`], the era's `eraProtVerLow`).
+    ///
+    /// cardano-ledger-binary `Decoding/Decoder.hs` L770-820 (rev 95b369053fd3), the
+    /// doc comment and body of `decodeMapByKey`:
+    ///
+    /// - version >= 9: `decodeMapLikeEnforceNoDuplicates` (L824-846). The map is read as a
+    ///   list of pairs and `Map.size` is compared with the count of pairs read; a mismatch
+    ///   fails with "Final number of elements: <n> does not match the total count that was
+    ///   decoded: <m>" (`decodeListLikeEnforceNoDuplicates`, L1033-1047).
+    /// - 2 <= version < 9: `Map.fromList <$> decodeCollection ...`, a repeated key keeps
+    ///   the LAST value.
+    /// - version < 2: the canonical-order `decodeMapSkel`. Not modelled: only Byron
+    ///   (`ProtVerLow ByronEra = 0`) decodes below 2, and Byron data never reaches this
+    ///   function (it has its own decoder).
+    ///
+    /// **Pre-Conway data must be read through [`Reader::for_era`].** [`Reader::new`] means
+    /// decoder version 9, so a plain reader refuses a repeat Haskell accepts below version 9.
+    ///
+    /// The rule is the same for definite and indefinite maps. The repeat is reported
+    /// after the whole map is read, like Haskell; the refusal itself is what matters.
+    pub fn read_decode_map<K, V, FK, FV>(
+        &mut self,
+        k: FK,
+        v: FV,
+    ) -> Result<std::collections::BTreeMap<K, V>, SerializationError>
+    where
+        K: Ord,
+        FK: FnMut(&mut Reader<'b>) -> Result<K, SerializationError>,
+        FV: FnMut(&mut Reader<'b>) -> Result<V, SerializationError>,
+    {
+        let pairs = self.read_map(k, v)?;
+        let count = pairs.len();
+        // Explicit insert loop: the last value for a repeated key wins (`Map.fromList`).
+        let mut map = std::collections::BTreeMap::new();
+        for (key, value) in pairs {
+            map.insert(key, value);
+        }
+        if self.decoder_version >= 9 && map.len() != count {
+            return Err(SerializationError::CborDecode(format!(
+                "Final number of elements: {} does not match the total count that was \
+                 decoded: {count}",
+                map.len()
+            )));
+        }
+        Ok(map)
     }
 
     // -------------------------------------------------------------------------
@@ -1398,7 +1455,8 @@ mod tests {
             PRE_DIJKSTRA_DECODER_VERSION
         );
         for (era, v) in [
-            (Era::Shelley, 2u8),
+            (Era::Byron, 0u8),
+            (Era::Shelley, 2),
             (Era::Allegra, 3),
             (Era::Mary, 4),
             (Era::Alonzo, 5),
@@ -2262,6 +2320,78 @@ mod tests {
             Ok(())
         });
         assert!(matches!(res, Err(SerializationError::CborDecode(_))));
+    }
+
+    /// `{ 7 => 10, 7 => 11 }`, definite or indefinite.
+    fn repeated_key_map(indefinite: bool) -> Vec<u8> {
+        let mut data = if indefinite {
+            vec![0xbf]
+        } else {
+            cbor_map_hdr(2)
+        };
+        for v in [10, 11] {
+            data.extend(cbor_uint(7));
+            data.extend(cbor_uint(v));
+        }
+        if indefinite {
+            data.push(0xff);
+        }
+        data
+    }
+
+    /// `decodeMapByKey` (`Decoder.hs` L799-820): decoder version 9 is the exact boundary. Below
+    /// it a repeated key keeps the last value (`Map.fromList`), at and above it the map is
+    /// refused ("Final number of elements ... does not match the total count").
+    #[test]
+    fn read_decode_map_duplicate_key_boundary_is_decoder_version_9() {
+        for indefinite in [false, true] {
+            let data = repeated_key_map(indefinite);
+            for version in [2u8, 3, 4, 5, 7, 8] {
+                let mut r = Reader::new(&data).with_decoder_version(version);
+                let m = r
+                    .read_decode_map(|r| r.read_uint(), |r| r.read_uint())
+                    .unwrap_or_else(|e| panic!("version {version} indef={indefinite}: {e}"));
+                assert_eq!(
+                    m.get(&7),
+                    Some(&11),
+                    "version {version}: the last value wins"
+                );
+                assert_eq!(m.len(), 1);
+            }
+            for version in [9u8, 10, 11, 12, 13] {
+                let mut r = Reader::new(&data).with_decoder_version(version);
+                let err = r
+                    .read_decode_map(|r| r.read_uint(), |r| r.read_uint())
+                    .expect_err("a repeated key is refused from decoder version 9")
+                    .to_string();
+                assert!(
+                    err.contains("Final number of elements: 1 does not match the total count that was decoded: 2"),
+                    "version {version}: {err}"
+                );
+            }
+        }
+    }
+
+    /// Distinct keys decode at every version, and an empty map is fine.
+    #[test]
+    fn read_decode_map_distinct_keys_and_empty_map_decode() {
+        let mut data = cbor_map_hdr(2);
+        for k in [1, 2] {
+            data.extend(cbor_uint(k));
+            data.extend(cbor_uint(k * 10));
+        }
+        for version in [2u8, 8, 9, 12] {
+            let mut r = Reader::new(&data).with_decoder_version(version);
+            let m = r
+                .read_decode_map(|r| r.read_uint(), |r| r.read_uint())
+                .unwrap();
+            assert_eq!(m.len(), 2, "version {version}");
+            let mut r = Reader::new(&[0xa0]).with_decoder_version(version);
+            assert!(r
+                .read_decode_map(|r| r.read_uint(), |r| r.read_uint())
+                .unwrap()
+                .is_empty());
+        }
     }
 
     #[test]

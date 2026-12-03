@@ -750,14 +750,9 @@ fn read_mint_map(
 }
 
 fn read_withdrawals(r: &mut Reader<'_>) -> Result<BTreeMap<Vec<u8>, Lovelace>, SerializationError> {
-    // Withdrawals: { reward_account_bytes => coin }
-    // Map may be definite or indefinite length.
-    let entries = r.read_map(|r| r.read_bytes_owned(), |r| Ok(Lovelace(r.read_uint()?)))?;
-    let mut result = BTreeMap::new();
-    for (k, v) in entries {
-        result.insert(k, v);
-    }
-    Ok(result)
+    // Withdrawals: { reward_account_bytes => coin }, definite or indefinite. The duplicate
+    // rule is `decodeMap`'s (see `era_shelley::read_withdrawals`).
+    crate::decode::era_shelley::read_withdrawals(r)
 }
 
 // ============================================================================
@@ -825,6 +820,7 @@ pub(crate) fn decode_alonzo_witness_set(
     };
 
     let mut i = 0i64;
+    let mut seen_keys = 0u64;
     loop {
         if n_entries >= 0 && i >= n_entries {
             break;
@@ -839,6 +835,7 @@ pub(crate) fn decode_alonzo_witness_set(
         i += 1;
 
         let key = r.read_uint()?;
+        crate::decode::helpers::mark_witness_set_key(&mut seen_keys, key, era)?;
         match key {
             0 => {
                 vkey_witnesses = r.read_array(|r| {
@@ -976,14 +973,9 @@ pub(crate) fn skip_witness_set_with<F>(
 where
     F: FnMut(&mut Reader<'_>) -> Result<(), SerializationError>,
 {
-    r.for_each_map_entry(|r| {
-        let key = r.read_uint()?;
-        if key == 5 {
-            redeemers(r)
-        } else {
-            r.skip()
-        }
-    })
+    // `for_each_field_entry` also refuses a repeated key (`SparseKeyed` / `decodeSparseKeyed`,
+    // no decoder-version gate), the same refusal the full decode makes.
+    r.for_each_field_entry(|r, key| if key == 5 { redeemers(r) } else { r.skip() })
 }
 
 /// Read a single Plutus redeemer: `[tag, index, plutus_data, ex_units]`.
@@ -1251,14 +1243,12 @@ pub(crate) fn decode_alonzo_aux_data_map(
     r: &mut Reader<'_>,
     era: Era,
 ) -> Result<BTreeMap<u32, AuxiliaryData>, SerializationError> {
-    let mut result = BTreeMap::new();
-    r.for_each_map_entry(|r| {
-        let tx_idx = r.read_uint()? as u32;
-        let aux = decode_alonzo_auxiliary_data(r, era)?;
-        result.insert(tx_idx, aux);
-        Ok(())
-    })?;
-    Ok(result)
+    // `IntMap` (`decodeIntMap`): a repeated transaction index is refused from decoder version 9
+    // and keeps the last entry below it, see `Reader::read_decode_map`.
+    r.read_decode_map(
+        |r| Ok(r.read_uint()? as u32),
+        |r| decode_alonzo_auxiliary_data(r, era),
+    )
 }
 
 /// Highest PostAlonzo (tag-259) auxiliary-data key valid for `era`.
@@ -2039,12 +2029,11 @@ mod tests {
         assert_eq!(aux.raw_cbor.as_deref(), Some(&data[..]));
     }
 
-    /// Metadata LABEL maps stay LENIENT (last-wins) — metadata is the canonical
-    /// lenient class. A duplicate label key must NOT error here, mirroring the
-    /// Haskell `Map.fromList`/last-wins behaviour. This pins that the #31-D
-    /// switch to strict touched ONLY the SparseKeyed field maps.
+    /// Metadata LABEL maps are `Map Word64 Metadatum` (`decodeMap`): below decoder version 9 a
+    /// repeated label keeps the LAST value (`Map.fromList`), from version 9 it is refused
+    /// (`Decoder.hs` L800-820). This pins the version below 9 (Shelley..Babbage).
     #[test]
-    fn alonzo_metadata_label_map_accepts_duplicate_lenient() {
+    fn alonzo_metadata_label_map_last_wins_below_decoder_version_9() {
         // map(2) { 5 => 7, 5 => 9 } — the SAME label twice.
         let mut data = vec![0xa2]; // map(2)
         data.extend(cbor_uint(5));
@@ -2052,11 +2041,14 @@ mod tests {
         data.extend(cbor_uint(5));
         data.extend(cbor_uint(9));
 
-        let mut r = Reader::new(&data);
+        let mut r = Reader::new(&data).with_decoder_version(8);
         let md = crate::decode::helpers::read_metadata_map(&mut r)
-            .expect("metadata label map must accept duplicate label (lenient last-wins)");
-        // Last-wins: BTreeMap keeps the final value, no fail.
+            .expect("a repeated label decodes below decoder version 9 (last wins)");
         assert_eq!(md.get(&5), Some(&TransactionMetadatum::Int(9i128)));
+
+        // From decoder version 9 (the default `Reader::new`, Conway) the same bytes are refused.
+        let mut r = Reader::new(&data);
+        assert!(crate::decode::helpers::read_metadata_map(&mut r).is_err());
     }
 
     // -----------------------------------------------------------------------

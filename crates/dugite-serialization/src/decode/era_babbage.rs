@@ -357,11 +357,8 @@ fn decode_babbage_tx_body(r: &mut Reader<'_>) -> Result<TransactionBody, Seriali
             5 => {
                 // withdrawals: { reward_account_bytes => coin }
                 // Map may be definite or indefinite length.
-                let entries =
-                    r.read_map(|r| r.read_bytes_owned(), |r| Ok(Lovelace(r.read_uint()?)))?;
-                for (account, coin) in entries {
-                    withdrawals.insert(account, coin);
-                }
+                // The duplicate rule is `decodeMap`'s (see `era_shelley::read_withdrawals`).
+                withdrawals = crate::decode::era_shelley::read_withdrawals(r)?;
             }
             6 => {
                 // update = [proposed_protocol_parameter_updates, epoch]
@@ -803,6 +800,7 @@ fn decode_babbage_witness_set(
     };
 
     let mut i = 0i64;
+    let mut seen_keys = 0u64;
     loop {
         if n_entries >= 0 && i >= n_entries {
             break;
@@ -817,6 +815,7 @@ fn decode_babbage_witness_set(
         i += 1;
 
         let key = r.read_uint()?;
+        crate::decode::helpers::mark_witness_set_key(&mut seen_keys, key, Era::Babbage)?;
         match key {
             0 => {
                 vkey_witnesses = r.read_array(|r| {
