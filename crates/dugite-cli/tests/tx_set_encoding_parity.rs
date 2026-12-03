@@ -348,10 +348,8 @@ fn certificates_and_proposals_above_23() {
 /// input Set, and the witness-set keys come in the ledger's order 0, 3, 6,
 /// 7, 4, 5.
 ///
-/// Body key 11 (script integrity hash) is excluded: cardano-cli hashes the
-/// cost models from `--protocol-params-file`, which dugite-cli's build-raw
-/// does not take. The vkey witness (key 0) signs that body, so it is
-/// excluded too.
+/// The whole body is compared, key 11 (script integrity hash) included: it
+/// covers the V1, V2 and V3 language views of `pp.json`.
 #[test]
 fn plutus_witnesses_match_cardano_cli() {
     let dir = scratch("plutus");
@@ -378,26 +376,15 @@ fn plutus_witnesses_match_cardano_cli() {
             units,
         ]));
     }
-    a.extend(args(&["--tx-in-collateral", &format!("{}#0", h(9))]));
+    a.extend(args(&[
+        "--tx-in-collateral",
+        &format!("{}#0", h(9)),
+        "--protocol-params-file",
+        "pp.json",
+    ]));
     let raw = dir.join("tx.raw");
     let body = build_raw(&["conway"], &a, &raw);
-    let strip = |entries: Vec<(u32, String)>, skip: u32| -> Vec<(u32, String)> {
-        entries
-            .into_iter()
-            .map(|(k, v)| {
-                if k == skip {
-                    (k, String::new())
-                } else {
-                    (k, v)
-                }
-            })
-            .collect()
-    };
-    assert_eq!(
-        strip(map_entries(&body), 11),
-        strip(map_entries(&golden("plutus.body")), 11),
-        "plutus body (key 11 aside) differs from cardano-cli 11.7.0.0"
-    );
+    assert_hex_eq("plutus body", &body, &golden("plutus.body"));
 
     let signed = dir.join("tx.signed");
     dugite(&[
@@ -426,4 +413,80 @@ fn plutus_witnesses_match_cardano_cli() {
         &want[..],
         "Plutus witnesses differ from cardano-cli 11.7.0.0"
     );
+}
+
+/// One Plutus spend per language: key 11 hashes that language's view alone.
+/// PlutusV1 uses the legacy form (double-serialised key, the cost model an
+/// indefinite list inside a byte string), V2 and V3 the plain tag with a
+/// definite list (`Alonzo/PParams.hs` `getLanguageView`, L554-571).
+fn single_language_spend(n: u32) -> Vec<String> {
+    args(&[
+        "--tx-in",
+        &format!("{}#0", h(5)),
+        "--tx-in-script-file",
+        &format!("s{n}.plutus"),
+        "--tx-in-datum-file",
+        "d1.json",
+        "--tx-in-redeemer-file",
+        "r1.json",
+        "--tx-in-execution-units",
+        // cardano-cli's `(steps,mem)` (100,200), as dugite-cli's `mem,steps`.
+        "200,100",
+        "--tx-in-collateral",
+        &format!("{}#0", h(9)),
+    ])
+}
+
+#[test]
+fn plutus_v1_script_integrity_hash_matches_cardano_cli() {
+    let dir = scratch("plutus-v1");
+    let mut a = single_language_spend(1);
+    a.extend(args(&["--protocol-params-file", "pp.json"]));
+    let got = build_raw(&["conway"], &a, &dir.join("tx.raw"));
+    assert_hex_eq("PlutusV1 spend", &got, &golden("plutus-v1.body"));
+}
+
+#[test]
+fn plutus_v2_script_integrity_hash_matches_cardano_cli() {
+    let dir = scratch("plutus-v2");
+    let mut a = single_language_spend(2);
+    a.extend(args(&["--protocol-params-file", "pp.json"]));
+    let got = build_raw(&["conway"], &a, &dir.join("tx.raw"));
+    assert_hex_eq("PlutusV2 spend", &got, &golden("plutus-v2.body"));
+}
+
+#[test]
+fn plutus_v3_script_integrity_hash_matches_cardano_cli() {
+    let dir = scratch("plutus-v3");
+    let mut a = single_language_spend(3);
+    a.extend(args(&["--protocol-params-file", "pp.json"]));
+    let got = build_raw(&["conway"], &a, &dir.join("tx.raw"));
+    assert_hex_eq("PlutusV3 spend", &got, &golden("plutus-v3.body"));
+}
+
+/// cardano-cli 11.7 refuses a Plutus transaction without protocol
+/// parameters ("Transaction uses Plutus scripts but no protocol parameters
+/// were provided"); an empty language view would hash to a value no node
+/// accepts. dugite-cli must refuse too, not write a body.
+#[test]
+fn plutus_spend_without_protocol_params_is_refused() {
+    let dir = scratch("plutus-no-pp");
+    let out = dir.join("tx.raw");
+    let mut a: Vec<&str> = vec!["conway", "transaction", "build-raw"];
+    let spend = single_language_spend(2);
+    a.extend(spend.iter().map(String::as_str));
+    a.extend(["--tx-out", TX_OUT, "--fee", "200000"]);
+    a.extend(["--out-file", out.to_str().unwrap()]);
+    let o = Command::new(env!("CARGO_BIN_EXE_dugite-cli"))
+        .current_dir(golden_dir())
+        .args(&a)
+        .output()
+        .expect("run dugite-cli");
+    assert!(!o.status.success(), "must fail without protocol parameters");
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("no protocol parameters were provided"),
+        "stderr: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(!out.exists(), "no body may be written");
 }
