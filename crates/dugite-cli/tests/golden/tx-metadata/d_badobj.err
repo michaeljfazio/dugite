@@ -1,0 +1,4 @@
+Error: JSON schema error within the metadata item 1: {"bytes":"00","int":5}
+JSON object does not match the schema.
+Expected a single field named "int", "bytes", "string", "list" or "map".
+Unexpected object field(s): {"bytes":"00","int":5}

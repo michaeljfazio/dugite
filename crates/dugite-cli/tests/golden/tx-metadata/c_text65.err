@@ -1,0 +1,4 @@
+Error: Error validating transaction metadata at: 
+key 1:Text string metadata value must consist of at most 64 UTF8 bytes, but it consists of 65 bytes.
+key 2:Numeric metadata value -18446744073709551616 is outside the range -(2^64-1) .. 2^64-1.
+key 2:Byte string metadata value must consist of at most 64 bytes, but it consists of 65 bytes.

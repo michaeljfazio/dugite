@@ -5,6 +5,8 @@ use dugite_primitives::transaction::{ExUnits, PlutusData, Redeemer, RedeemerTag}
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use super::tx_metadata;
+
 /// Multi-asset token map: `(policy_id_bytes, asset_name_bytes) → quantity`.
 ///
 /// Used throughout the auto-balance pipeline to accumulate and subtract token
@@ -59,9 +61,30 @@ struct BuildArgs {
     /// Withdrawal (format: stake_address+amount)
     #[arg(long)]
     withdrawal: Vec<String>,
-    /// Metadata JSON file
+    /// Use the "no schema" conversion from JSON to tx metadata (default).
+    #[arg(long, conflicts_with = "json_metadata_detailed_schema")]
+    json_metadata_no_schema: bool,
+    /// Use the "detailed schema" conversion from JSON to tx metadata.
     #[arg(long)]
-    metadata_json_file: Option<PathBuf>,
+    json_metadata_detailed_schema: bool,
+    /// Filepath of the metadata file, in JSON format. May be repeated.
+    ///
+    /// Each top-level key is a metadata label. When several metadata files
+    /// give the same label, the file given first wins, as in cardano-cli.
+    #[arg(
+        long,
+        value_name = "FILEPATH",
+        alias = "metadata-file",
+        value_parser = tx_metadata::parse_metadata_json_file_arg
+    )]
+    metadata_json_file: Vec<tx_metadata::MetadataFileArg>,
+    /// Filepath of the metadata, in raw CBOR format. May be repeated.
+    #[arg(
+        long,
+        value_name = "FILEPATH",
+        value_parser = tx_metadata::parse_metadata_cbor_file_arg
+    )]
+    metadata_cbor_file: Vec<tx_metadata::MetadataFileArg>,
     /// Plutus script file to attach to the most recently specified --tx-in.
     ///
     /// Must be a text-envelope file whose `type` begins with "PlutusScriptV1",
@@ -1626,73 +1649,6 @@ fn parse_withdrawal(s: &str) -> Result<(Vec<u8>, u64)> {
     Ok((addr_bytes, amount))
 }
 
-/// Build auxiliary data CBOR from a JSON metadata file
-fn build_auxiliary_data(metadata_json: &serde_json::Value) -> Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    let mut enc = minicbor::Encoder::new(&mut buf);
-
-    // Auxiliary data is: map { 0: metadata_map }
-    // where metadata_map is: { label => value }
-    enc.map(1)?;
-    enc.u32(0)?;
-
-    if let Some(obj) = metadata_json.as_object() {
-        enc.map(obj.len() as u64)?;
-        for (key, value) in obj {
-            let label: u64 = key
-                .parse()
-                .map_err(|_| anyhow::anyhow!("Metadata label must be an integer, got '{key}'"))?;
-            enc.u64(label)?;
-            encode_metadata_value(&mut enc, value)?;
-        }
-    } else {
-        anyhow::bail!("Metadata JSON must be an object with integer keys");
-    }
-
-    Ok(buf)
-}
-
-/// Recursively encode a JSON metadata value as CBOR
-fn encode_metadata_value(
-    enc: &mut minicbor::Encoder<&mut Vec<u8>>,
-    value: &serde_json::Value,
-) -> Result<()> {
-    match value {
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                if i >= 0 {
-                    enc.u64(i as u64)?;
-                } else {
-                    enc.i64(i)?;
-                }
-            }
-        }
-        serde_json::Value::String(s) => {
-            enc.str(s)?;
-        }
-        serde_json::Value::Array(arr) => {
-            enc.array(arr.len() as u64)?;
-            for item in arr {
-                encode_metadata_value(enc, item)?;
-            }
-        }
-        serde_json::Value::Object(obj) => {
-            enc.map(obj.len() as u64)?;
-            for (k, v) in obj {
-                enc.str(k)?;
-                encode_metadata_value(enc, v)?;
-            }
-        }
-        serde_json::Value::Bool(b) => {
-            enc.bool(*b)?;
-        }
-        serde_json::Value::Null => {
-            enc.null()?;
-        }
-    }
-    Ok(())
-}
-
 // ─── Fee estimation ────────────────────────────────────────────────────────
 
 /// Estimate the fee for a transaction using the linear fee formula.
@@ -2048,7 +2004,10 @@ async fn cmd_build(args: BuildArgs) -> Result<()> {
         ttl,
         certificate_file,
         withdrawal,
+        json_metadata_no_schema: _,
+        json_metadata_detailed_schema,
         metadata_json_file,
+        metadata_cbor_file,
         tx_in_script_file,
         tx_in_datum_file,
         tx_in_redeemer_file,
@@ -2210,13 +2169,21 @@ async fn cmd_build(args: BuildArgs) -> Result<()> {
         .map(|s| parse_withdrawal(s))
         .collect::<Result<_>>()?;
 
-    let auxiliary_data = if let Some(ref meta_file) = metadata_json_file {
-        let meta_content = std::fs::read_to_string(meta_file)?;
-        let meta_json: serde_json::Value = serde_json::from_str(&meta_content)?;
-        Some(build_auxiliary_data(&meta_json)?)
+    // Metadata files, read and merged as cardano-cli's `readTxMetadata`
+    // does, then wrapped as Alonzo-era auxiliary data (`#6.259({0: md})`).
+    let metadata_schema = if json_metadata_detailed_schema {
+        tx_metadata::JsonSchema::Detailed
     } else {
-        None
+        tx_metadata::JsonSchema::NoSchema
     };
+    let metadata_files: Vec<tx_metadata::MetadataFileArg> = metadata_json_file
+        .into_iter()
+        .chain(metadata_cbor_file)
+        .collect();
+    let auxiliary_data = tx_metadata::auxiliary_data_cbor(&tx_metadata::read_tx_metadata(
+        metadata_schema,
+        &metadata_files,
+    )?);
 
     // ── Load Conway governance files ────────────────────────────────────────
     let votes: Vec<Vec<u8>> = vote_file
@@ -3397,15 +3364,6 @@ mod tests {
     #[test]
     fn test_parse_withdrawal_invalid() {
         assert!(parse_withdrawal("no_plus").is_err());
-    }
-
-    #[test]
-    fn test_encode_metadata_value() {
-        let json: serde_json::Value = serde_json::json!({
-            "674": { "msg": ["Hello, Cardano!"] }
-        });
-        let result = build_auxiliary_data(&json);
-        assert!(result.is_ok());
     }
 
     #[test]

@@ -1,0 +1,3 @@
+Error: JSON schema error within the metadata item 1: {"int":"5"}
+The value in the field int does not have the type required by the schema.
+Unexpected value: "5"
