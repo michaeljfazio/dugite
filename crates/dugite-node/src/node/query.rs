@@ -74,6 +74,22 @@ fn hash32_padded_to_28_bytes(h: &dugite_primitives::hash::Hash32) -> Vec<u8> {
     h.as_ref()[..28].to_vec()
 }
 
+/// Split a credential key written by `Credential::to_typed_hash32` (or by
+/// `haskell_credential_to_hash32` / `reward_account_to_hash`, which match it)
+/// into the wire `Credential`'s `(tag, hash28)`: `0` = KeyHashObj,
+/// `1` = ScriptHashObj.
+///
+/// Byte 28 IS the credential type. Every ledger map keyed by a stake
+/// credential (`reward_accounts`, `delegations`, `vote_delegations`, each
+/// DRep's `delegs`, the mark/set/go snapshots) is keyed this way, so the type
+/// is read from the key itself. It used to be dropped (`drepDelegs` wrote every
+/// delegator as `[0, hash]`), or looked up in `certs.script_stake_credentials`,
+/// which forgets a credential the moment it deregisters — a frozen snapshot
+/// still holding it then reported a script credential as a key.
+fn typed_hash32_to_credential(h: &dugite_primitives::hash::Hash32) -> (u8, Vec<u8>) {
+    (u8::from(h.as_ref()[28] == 0x01), h.as_ref()[..28].to_vec())
+}
+
 /// Order one credential's `rs` entries (#1071) the way Haskell's `Set Reward`
 /// does: leader before member, then ascending pool id.
 ///
@@ -178,16 +194,14 @@ pub(crate) fn query_drep_expiry(
 
 /// Build a `SnapshotStakeData` from a single `StakeSnapshot`.
 ///
-/// The `script_creds` set distinguishes script-hash credentials (type=1) from
-/// verification-key credentials (type=0).  We use the live ledger's
-/// `script_stake_credentials` set as an approximation — credential types are
-/// stable once registered, so this is accurate.
-///
-/// Each credential hash is truncated to 28 bytes (the snapshot stores Hash32
-/// where the upper 4 bytes are zero-padding used for HashMap keying).
+/// Each credential is split by [`typed_hash32_to_credential`]: bytes `0..28`
+/// are the hash and byte 28 is the credential type. The type used to come from
+/// the live ledger's `script_stake_credentials` set, on the assumption that
+/// types are stable once registered. They are, but membership is not: a
+/// credential that deregistered after the snapshot was taken left the set and
+/// was then reported as a key credential.
 fn build_snapshot_stake_data(
     snap: &dugite_ledger::state::StakeSnapshot,
-    script_creds: &std::collections::HashSet<dugite_primitives::hash::Hash32>,
 ) -> super::n2c_query::SnapshotStakeData {
     use super::n2c_query::{PoolSnapshotEntry, SnapshotStakeData};
 
@@ -217,9 +231,10 @@ fn build_snapshot_stake_data(
         let Some(pool_id) = snap.delegations.get(cred_hash) else {
             continue;
         };
-        let cred_type = script_creds.contains(cred_hash) as u8;
-        // Lower 28 bytes: the snapshot keys credentials as Hash32 with zero padding.
-        let hash28 = cred_hash.as_ref()[..28].to_vec();
+        // The type is byte 28 of the snapshot's own key. The live
+        // `script_stake_credentials` set is NOT a substitute: it drops a
+        // credential on deregistration, while the frozen snapshot keeps it.
+        let (cred_type, hash28) = typed_hash32_to_credential(cred_hash);
         stake_entries.push((cred_type, hash28, lovelace.0, pool_id.as_ref().to_vec()));
     }
 
@@ -302,6 +317,238 @@ fn build_snapshot_stake_data(
         stake_entries,
         pool_entries,
     }
+}
+
+/// Build the `GetDRepState` (tag 25) entries from the ledger.
+///
+/// Each delegator keeps its credential TYPE, read from byte 28 of its
+/// `vote_delegations` key ([`typed_hash32_to_credential`]); the encoder puts
+/// the set in `Credential`'s ledger order.
+pub(crate) fn build_drep_snapshots(
+    ls: &dugite_ledger::LedgerState,
+) -> Vec<crate::node::n2c_query::DRepSnapshot> {
+    use crate::node::n2c_query::DRepSnapshot;
+    // Build DRep snapshots with delegator lookup.
+    //
+    // Previously this was an O(N_dreps × N_delegations) scan — for each
+    // DRep we filtered the entire `vote_delegations` map.  At preview
+    // epoch 29 (~200 DReps × ~10 000 delegations) that was ~2 M ops per
+    // snapshot rebuild, blocking `post_block_apply_updates` at 1 Hz.
+    // Issue #702.
+    //
+    // Invert the iteration: a single O(N_delegations) pass over the
+    // delegations map groups stake credentials by DRep hash; then the
+    // per-DRep lookup is O(1).  Total: O(N_dreps + N_delegations).
+    let mut delegators_by_drep: std::collections::HashMap<
+        dugite_primitives::hash::Hash32,
+        Vec<(u8, Vec<u8>)>,
+    > = std::collections::HashMap::with_capacity(ls.gov.governance.dreps.len());
+    for (stake_cred, drep_target) in &ls.gov.governance.vote_delegations {
+        // `DRep::credential_hash32` covers both Key and Script credentials
+        // and matches the form used to key `dreps` (script-DRep delegators
+        // would be silently mis-matched by `Hash28::to_hash32_padded`).
+        if let Some(target_hash) = drep_target.credential_hash32() {
+            delegators_by_drep
+                .entry(target_hash)
+                .or_default()
+                .push(typed_hash32_to_credential(stake_cred));
+        }
+    }
+
+    ls.gov
+        .governance
+        .dreps
+        .iter()
+        .map(|(hash, drep)| {
+            let expiry = query_drep_expiry(drep, ls.gov.governance.num_dormant_epochs, ls.epoch);
+            let delegators = delegators_by_drep.remove(hash).unwrap_or_default();
+            DRepSnapshot {
+                // DRep hash keys are Hash32 padded from 28-byte credential hashes.
+                credential_hash: hash32_padded_to_28_bytes(hash),
+                // DRepRegistration stores the full Credential enum, so we can derive the type
+                // directly: 0 = VerificationKey (KeyHashObj), 1 = Script (ScriptHashObj).
+                credential_type: drep.credential.is_script() as u8,
+                deposit: drep.deposit.0,
+                anchor_url: drep.anchor.as_ref().map(|a| a.url.clone()),
+                anchor_hash: drep.anchor.as_ref().map(|a| a.data_hash.as_ref().to_vec()),
+                expiry_epoch: expiry,
+                delegators,
+            }
+        })
+        .collect()
+}
+
+/// `GetFilteredDelegationsAndRewardAccounts` rows: one per registered account,
+/// each with its credential type from the typed key.
+pub(crate) fn build_stake_addresses(
+    ls: &dugite_ledger::LedgerState,
+) -> Vec<crate::node::n2c_query::StakeAddressSnapshot> {
+    use crate::node::n2c_query::StakeAddressSnapshot;
+    ls.certs
+        .reward_accounts
+        .iter()
+        .map(|(cred_hash, rewards)| {
+            let delegated_pool = ls
+                .certs
+                .delegations
+                .get(cred_hash)
+                .map(|pool_id| pool_id.as_ref().to_vec());
+            let (credential_type, credential_hash) = typed_hash32_to_credential(cred_hash);
+            StakeAddressSnapshot {
+                credential_hash,
+                credential_type,
+                delegated_pool,
+                reward_balance: rewards.0,
+            }
+        })
+        .collect()
+}
+
+/// `GetStakeDelegDeposits` rows, credential type from the typed key.
+pub(crate) fn build_stake_deleg_deposits(
+    ls: &dugite_ledger::LedgerState,
+) -> Vec<crate::node::n2c_query::StakeDelegDepositEntry> {
+    use crate::node::n2c_query::StakeDelegDepositEntry;
+    let fallback_deposit = ls.epochs.protocol_params.key_deposit.0;
+    ls.certs
+        .reward_accounts
+        .keys()
+        .map(|cred_hash| {
+            let (credential_type, credential_hash) = typed_hash32_to_credential(cred_hash);
+            StakeDelegDepositEntry {
+                credential_hash,
+                credential_type,
+                deposit: ls
+                    .certs
+                    .stake_key_deposits
+                    .get(cred_hash)
+                    .copied()
+                    .unwrap_or(fallback_deposit),
+            }
+        })
+        .collect()
+}
+
+/// `GetDRepStakeDistr` rows from the FROZEN pulser's `psDRepDistr` (#950).
+/// A script DRep's key has byte 28 = `0x01` and is reported as `DRepScriptHash`.
+pub(crate) fn build_drep_stake_distr(
+    ls: &dugite_ledger::LedgerState,
+) -> Vec<crate::node::n2c_query::DRepStakeEntry> {
+    use crate::node::n2c_query::DRepStakeEntry;
+    let pulser = ls.gov.governance.pulsing_snapshot();
+    let mut entries: Vec<DRepStakeEntry> = pulser
+        .map(|s| &s.drep_distr)
+        .into_iter()
+        .flatten()
+        .map(|(hash32, stake)| {
+            // The key is `DRep::credential_hash32`: byte 28 is `0x01`
+            // for `DRepScriptHash`, so a script DRep is `[1, hash]` on
+            // the wire. This was hard-coded to `0` (`DRepKeyHash`).
+            let (drep_type, drep_hash) = typed_hash32_to_credential(hash32);
+            DRepStakeEntry {
+                drep_type,
+                drep_hash: Some(drep_hash),
+                stake: *stake,
+            }
+        })
+        .collect();
+    // Haskell keeps both predefined DReps in the SAME `psDRepDistr` map
+    // and does not special-case them (`addToDRepDistr` takes
+    // `updatedDistr` unconditionally for both), so emit them alongside.
+    // Emitted only when something actually delegates to them.
+    // `psDRepDistr` is one map whose keys are created by
+    // `Map.insertWith` per delegating account, so an undelegated
+    // predefined DRep is ABSENT — not present with zero. dugite used to
+    // pad both in unconditionally, so every reply carried
+    // `drep-alwaysAbstain: 0` / `drep-alwaysNoConfidence: 0` where
+    // cardano-node returned `{}` (#994).
+    if pulser.is_some_and(|s| s.drep_abstain_delegated) {
+        entries.push(DRepStakeEntry {
+            drep_type: 2,
+            drep_hash: None,
+            stake: pulser.map_or(0, |s| s.drep_abstain),
+        });
+    }
+    if pulser.is_some_and(|s| s.drep_no_confidence_delegated) {
+        entries.push(DRepStakeEntry {
+            drep_type: 3,
+            drep_hash: None,
+            stake: pulser.map_or(0, |s| s.drep_no_confidence),
+        });
+    }
+    entries
+}
+
+/// `GetFilteredVoteDelegatees` rows, stake credential type from the typed key.
+pub(crate) fn build_vote_delegatees(
+    ls: &dugite_ledger::LedgerState,
+) -> Vec<crate::node::n2c_query::VoteDelegateeEntry> {
+    use crate::node::n2c_query::VoteDelegateeEntry;
+    use dugite_primitives::transaction::DRep;
+    ls.gov
+        .governance
+        .vote_delegations
+        .iter()
+        .map(|(stake_cred, drep)| {
+            let (drep_type, drep_hash) = match drep {
+                // DRep::KeyHash stores the DRep key as Hash32 (padded from 28 bytes).
+                DRep::KeyHash(h) => (0u8, Some(h.as_ref()[..28].to_vec())),
+                // DRep::ScriptHash stores the script hash as Hash28 (correct size).
+                DRep::ScriptHash(h) => (1u8, Some(h.as_ref().to_vec())),
+                DRep::Abstain => (2u8, None),
+                DRep::NoConfidence => (3u8, None),
+            };
+            let (credential_type, credential_hash) = typed_hash32_to_credential(stake_cred);
+            VoteDelegateeEntry {
+                credential_hash,
+                credential_type,
+                drep_type,
+                drep_hash,
+            }
+        })
+        .collect()
+}
+
+/// `GetDRepDelegations` groups. The value sets are put in `Credential`'s ledger
+/// order by the encoder.
+pub(crate) fn build_drep_delegations(
+    ls: &dugite_ledger::LedgerState,
+) -> Vec<crate::node::n2c_query::DRepDelegationGroup> {
+    use crate::node::n2c_query::{DRepDelegationGroup, DRepKey};
+    use dugite_primitives::transaction::DRep;
+    use std::collections::BTreeMap;
+    // Key DRepKey by (drep_type, drep_hash) so all four DRep variants
+    // share one ordering and BTreeMap iteration is deterministic.
+    // Key = (drep_type, optional 28-byte drep hash); Value = Vec<(cred_type, cred_hash)>
+    type DRepKeyTuple = (u8, Option<Vec<u8>>);
+    type CredEntry = (u8, Vec<u8>);
+    let mut by_drep: BTreeMap<DRepKeyTuple, Vec<CredEntry>> = BTreeMap::new();
+    for (stake_cred, drep) in &ls.gov.governance.vote_delegations {
+        let (drep_type, drep_hash) = match drep {
+            DRep::KeyHash(h) => (0u8, Some(h.as_ref()[..28].to_vec())),
+            DRep::ScriptHash(h) => (1u8, Some(h.as_ref().to_vec())),
+            DRep::Abstain => (2u8, None),
+            DRep::NoConfidence => (3u8, None),
+        };
+        by_drep
+            .entry((drep_type, drep_hash))
+            .or_default()
+            .push(typed_hash32_to_credential(stake_cred));
+    }
+    by_drep
+        .into_iter()
+        .map(|((drep_type, drep_hash), creds)| {
+            // Set order is applied by the encoder
+            // (`cmp_ledger_credential`), not here.
+            DRepDelegationGroup {
+                drep: DRepKey {
+                    drep_type,
+                    drep_hash,
+                },
+                credentials: creds,
+            }
+        })
+        .collect()
 }
 
 /// Build the committee snapshot served by `GetCommitteeState`.
@@ -398,10 +645,8 @@ impl Node {
     /// on-chain state.
     pub async fn update_query_state(&self) {
         use super::n2c_query::{
-            DRepDelegationGroup, DRepKey, DRepSnapshot, DRepStakeEntry, GenesisConfigSnapshot,
-            PoolParamsSnapshot, PoolStakeSnapshotEntry, ProposalSnapshot, ShelleyPParamsSnapshot,
-            StakeAddressSnapshot, StakeDelegDepositEntry, StakePoolSnapshot, StakeSnapshotsResult,
-            VoteDelegateeEntry,
+            GenesisConfigSnapshot, PoolParamsSnapshot, PoolStakeSnapshotEntry, ProposalSnapshot,
+            ShelleyPParamsSnapshot, StakePoolSnapshot, StakeSnapshotsResult,
         };
 
         let ls = self.ledger_state.read().await;
@@ -518,56 +763,7 @@ impl Node {
             }
         };
 
-        // Build DRep snapshots with delegator lookup.
-        //
-        // Previously this was an O(N_dreps × N_delegations) scan — for each
-        // DRep we filtered the entire `vote_delegations` map.  At preview
-        // epoch 29 (~200 DReps × ~10 000 delegations) that was ~2 M ops per
-        // snapshot rebuild, blocking `post_block_apply_updates` at 1 Hz.
-        // Issue #702.
-        //
-        // Invert the iteration: a single O(N_delegations) pass over the
-        // delegations map groups stake credentials by DRep hash; then the
-        // per-DRep lookup is O(1).  Total: O(N_dreps + N_delegations).
-        let mut delegators_by_drep: std::collections::HashMap<
-            dugite_primitives::hash::Hash32,
-            Vec<Vec<u8>>,
-        > = std::collections::HashMap::with_capacity(ls.gov.governance.dreps.len());
-        for (stake_cred, drep_target) in &ls.gov.governance.vote_delegations {
-            // `DRep::credential_hash32` covers both Key and Script credentials
-            // and matches the form used to key `dreps` (script-DRep delegators
-            // would be silently mis-matched by `Hash28::to_hash32_padded`).
-            if let Some(target_hash) = drep_target.credential_hash32() {
-                delegators_by_drep
-                    .entry(target_hash)
-                    .or_default()
-                    .push(hash32_padded_to_28_bytes(stake_cred));
-            }
-        }
-
-        let drep_entries: Vec<DRepSnapshot> = ls
-            .gov
-            .governance
-            .dreps
-            .iter()
-            .map(|(hash, drep)| {
-                let expiry =
-                    query_drep_expiry(drep, ls.gov.governance.num_dormant_epochs, ls.epoch);
-                let delegator_hashes = delegators_by_drep.remove(hash).unwrap_or_default();
-                DRepSnapshot {
-                    // DRep hash keys are Hash32 padded from 28-byte credential hashes.
-                    credential_hash: hash32_padded_to_28_bytes(hash),
-                    // DRepRegistration stores the full Credential enum, so we can derive the type
-                    // directly: 0 = VerificationKey (KeyHashObj), 1 = Script (ScriptHashObj).
-                    credential_type: drep.credential.is_script() as u8,
-                    deposit: drep.deposit.0,
-                    anchor_url: drep.anchor.as_ref().map(|a| a.url.clone()),
-                    anchor_hash: drep.anchor.as_ref().map(|a| a.data_hash.as_ref().to_vec()),
-                    expiry_epoch: expiry,
-                    delegator_hashes,
-                }
-            })
-            .collect();
+        let drep_entries = build_drep_snapshots(&ls);
 
         // Build governance proposal snapshots — LIVE view (`GetGovState`'s
         // embedded `ConwayGovState.cgsProposals`, tag 24).
@@ -636,24 +832,7 @@ impl Node {
         // Build stake address snapshots (delegations + rewards).
         // `cred_hash` is a Hash32 padded from a 28-byte stake key hash; truncate to 28 bytes.
         // `pool_id` from `delegations` is a Hash28, already the right size.
-        let stake_addresses: Vec<StakeAddressSnapshot> = ls
-            .certs
-            .reward_accounts
-            .iter()
-            .map(|(cred_hash, rewards)| {
-                let delegated_pool = ls
-                    .certs
-                    .delegations
-                    .get(cred_hash)
-                    .map(|pool_id| pool_id.as_ref().to_vec());
-                StakeAddressSnapshot {
-                    // reward_accounts keys are Hash32 padded from 28-byte credential hashes.
-                    credential_hash: hash32_padded_to_28_bytes(cred_hash),
-                    delegated_pool,
-                    reward_balance: rewards.0,
-                }
-            })
-            .collect();
+        let stake_addresses = build_stake_addresses(&ls);
 
         // Build stake snapshots (mark/set/go)
         let stake_snapshots = {
@@ -713,27 +892,27 @@ impl Node {
         };
 
         // Build full per-credential snapshot data for DebugNewEpochState (cncli snapshot).
-        // We use the live script_stake_credentials set to determine credential types.
+        // Credential types come from the snapshot's own typed keys.
         let snap_mark = ls
             .epochs
             .snapshots
             .mark
             .as_ref()
-            .map(|s| build_snapshot_stake_data(s, &ls.certs.script_stake_credentials))
+            .map(build_snapshot_stake_data)
             .unwrap_or_default();
         let snap_set = ls
             .epochs
             .snapshots
             .set
             .as_ref()
-            .map(|s| build_snapshot_stake_data(s, &ls.certs.script_stake_credentials))
+            .map(build_snapshot_stake_data)
             .unwrap_or_default();
         let snap_go = ls
             .epochs
             .snapshots
             .go
             .as_ref()
-            .map(|s| build_snapshot_stake_data(s, &ls.certs.script_stake_credentials))
+            .map(build_snapshot_stake_data)
             .unwrap_or_default();
 
         // Per-pool BlocksMade for NewEpochState [1] (nesBprev) and [2] (nesBcur).
@@ -841,23 +1020,7 @@ impl Node {
         // Uses the stored deposit paid at registration time for correct values when
         // key_deposit changes via governance. Falls back to current key_deposit for
         // credentials registered before per-credential tracking was added.
-        let fallback_deposit = ls.epochs.protocol_params.key_deposit.0;
-        let stake_deleg_deposits: Vec<StakeDelegDepositEntry> = ls
-            .certs
-            .reward_accounts
-            .keys()
-            .map(|cred_hash| StakeDelegDepositEntry {
-                credential_hash: cred_hash.as_ref()[..28].to_vec(),
-                // Use the script_stake_credentials set to distinguish key (0) from script (1).
-                credential_type: ls.certs.script_stake_credentials.contains(cred_hash) as u8,
-                deposit: ls
-                    .certs
-                    .stake_key_deposits
-                    .get(cred_hash)
-                    .copied()
-                    .unwrap_or(fallback_deposit),
-            })
-            .collect();
+        let stake_deleg_deposits = build_stake_deleg_deposits(&ls);
 
         // Build DRep stake distribution (DRep -> total delegated stake).
         //
@@ -885,78 +1048,13 @@ impl Node {
         // dugite's `psDRepDistr`; they already sum
         // `InstantStake + ProposalDeposits + AccountBalance` per credential
         // (the deposit term was added in #949).
-        let drep_stake_distr: Vec<DRepStakeEntry> = {
-            let pulser = ls.gov.governance.pulsing_snapshot();
-            let mut entries: Vec<DRepStakeEntry> = pulser
-                .map(|s| &s.drep_distr)
-                .into_iter()
-                .flatten()
-                .map(|(hash32, stake)| DRepStakeEntry {
-                    drep_type: 0,
-                    // The snapshot key is a Hash32 padded from a 28-byte DRep
-                    // key hash; the wire form is the bare 28 bytes.
-                    drep_hash: Some(hash32.as_ref()[..28].to_vec()),
-                    stake: *stake,
-                })
-                .collect();
-            // Haskell keeps both predefined DReps in the SAME `psDRepDistr` map
-            // and does not special-case them (`addToDRepDistr` takes
-            // `updatedDistr` unconditionally for both), so emit them alongside.
-            // Emitted only when something actually delegates to them.
-            // `psDRepDistr` is one map whose keys are created by
-            // `Map.insertWith` per delegating account, so an undelegated
-            // predefined DRep is ABSENT — not present with zero. dugite used to
-            // pad both in unconditionally, so every reply carried
-            // `drep-alwaysAbstain: 0` / `drep-alwaysNoConfidence: 0` where
-            // cardano-node returned `{}` (#994).
-            if pulser.is_some_and(|s| s.drep_abstain_delegated) {
-                entries.push(DRepStakeEntry {
-                    drep_type: 2,
-                    drep_hash: None,
-                    stake: pulser.map_or(0, |s| s.drep_abstain),
-                });
-            }
-            if pulser.is_some_and(|s| s.drep_no_confidence_delegated) {
-                entries.push(DRepStakeEntry {
-                    drep_type: 3,
-                    drep_hash: None,
-                    stake: pulser.map_or(0, |s| s.drep_no_confidence),
-                });
-            }
-            entries
-        };
+        let drep_stake_distr = build_drep_stake_distr(&ls);
 
         // Build vote delegatee entries.
         // `stake_cred` is a Hash32 padded from a 28-byte stake key hash; truncate to 28 bytes.
         // DRep::KeyHash contains a Hash32 padded from a 28-byte DRep key hash; also truncate.
         // DRep::ScriptHash contains a Hash28 (ScriptHash); already correct size.
-        let vote_delegatees: Vec<VoteDelegateeEntry> = {
-            use dugite_primitives::transaction::DRep;
-            ls.gov
-                .governance
-                .vote_delegations
-                .iter()
-                .map(|(stake_cred, drep)| {
-                    let (drep_type, drep_hash) = match drep {
-                        // DRep::KeyHash stores the DRep key as Hash32 (padded from 28 bytes).
-                        DRep::KeyHash(h) => (0u8, Some(h.as_ref()[..28].to_vec())),
-                        // DRep::ScriptHash stores the script hash as Hash28 (correct size).
-                        DRep::ScriptHash(h) => (1u8, Some(h.as_ref().to_vec())),
-                        DRep::Abstain => (2u8, None),
-                        DRep::NoConfidence => (3u8, None),
-                    };
-                    VoteDelegateeEntry {
-                        // vote_delegations keys are Hash32 padded from 28-byte stake key hashes.
-                        credential_hash: hash32_padded_to_28_bytes(stake_cred),
-                        // Use the script_stake_credentials set to distinguish key (0) from script (1).
-                        credential_type: ls.certs.script_stake_credentials.contains(stake_cred)
-                            as u8,
-                        drep_type,
-                        drep_hash,
-                    }
-                })
-                .collect()
-        };
+        let vote_delegatees = build_vote_delegatees(&ls);
 
         // Build DRep delegation groups for GetDRepDelegations (tag 39, V23+).
         //
@@ -966,44 +1064,7 @@ impl Node {
         // and produce one DRepDelegationGroup per DRep that has at least one
         // delegator.  Per-DRep credential lists are deterministically sorted
         // (type, hash) for canonical CBOR.
-        let drep_delegations: Vec<DRepDelegationGroup> = {
-            use dugite_primitives::transaction::DRep;
-            use std::collections::BTreeMap;
-            // Key DRepKey by (drep_type, drep_hash) so all four DRep variants
-            // share one ordering and BTreeMap iteration is deterministic.
-            // Key = (drep_type, optional 28-byte drep hash); Value = Vec<(cred_type, cred_hash)>
-            type DRepKeyTuple = (u8, Option<Vec<u8>>);
-            type CredEntry = (u8, Vec<u8>);
-            let mut by_drep: BTreeMap<DRepKeyTuple, Vec<CredEntry>> = BTreeMap::new();
-            for (stake_cred, drep) in &ls.gov.governance.vote_delegations {
-                let (drep_type, drep_hash) = match drep {
-                    DRep::KeyHash(h) => (0u8, Some(h.as_ref()[..28].to_vec())),
-                    DRep::ScriptHash(h) => (1u8, Some(h.as_ref().to_vec())),
-                    DRep::Abstain => (2u8, None),
-                    DRep::NoConfidence => (3u8, None),
-                };
-                let cred_type = ls.certs.script_stake_credentials.contains(stake_cred) as u8;
-                let cred_hash = hash32_padded_to_28_bytes(stake_cred);
-                by_drep
-                    .entry((drep_type, drep_hash))
-                    .or_default()
-                    .push((cred_type, cred_hash));
-            }
-            by_drep
-                .into_iter()
-                .map(|((drep_type, drep_hash), mut creds)| {
-                    // Sort credentials deterministically by (type, hash).
-                    creds.sort();
-                    DRepDelegationGroup {
-                        drep: DRepKey {
-                            drep_type,
-                            drep_hash,
-                        },
-                        credentials: creds,
-                    }
-                })
-                .collect()
-        };
+        let drep_delegations = build_drep_delegations(&ls);
 
         // `GetRatifyState` (tag 32) answers with the FROZEN PULSER RESULT — the
         // ratification that WILL be applied at the next boundary — not with
@@ -2316,6 +2377,185 @@ mod tests {
             active: true,
             delegs: Default::default(),
         }
+    }
+
+    /// `GetDRepStakeDistr` from LEDGER STATE to wire bytes: a script DRep in
+    /// the frozen `psDRepDistr` is `[1, hash]`. The call site hard-coded
+    /// `drep_type: 0`, so it came out as `DRepKeyHash`.
+    #[test]
+    fn drep_stake_distr_from_ledger_reports_script_drep_as_script_hash() {
+        use dugite_primitives::transaction::DRep;
+        let mut ls = LedgerState::new(ProtocolParameters::mainnet_defaults());
+        let script_drep = Hash28::from_bytes([0x3d; 28]);
+        let staker = Credential::VerificationKey(Hash28::from_bytes([0x01; 28]));
+        ls.certs
+            .reward_accounts
+            .insert(staker.to_typed_hash32(), Lovelace(7));
+        {
+            let gov = Arc::make_mut(&mut ls.gov.governance);
+            let mut reg = drep_with(0, 200);
+            reg.credential = Credential::Script(script_drep);
+            let target = DRep::ScriptHash(script_drep);
+            gov.dreps.insert(target.credential_hash32().unwrap(), reg);
+            gov.vote_delegations
+                .insert(staker.to_typed_hash32(), target);
+        }
+        ls.freeze_prior_boundary_pulser();
+
+        let entries = build_drep_stake_distr(&ls);
+        let reply = crate::node::n2c_query::encode_query_result(
+            &crate::node::n2c_query::QueryResult::DRepStakeDistr(entries),
+        );
+        let mut want = vec![0xa1, 0x82, 0x01, 0x58, 0x1c]; // map(1) [1, bytes(28)
+        want.extend([0x3d; 28]);
+        want.push(0x07); // Coin 7
+        assert_eq!(
+            hex::encode(crate::node::n2c_query::encoding::strip_wrappers_for_test(
+                &reply
+            )),
+            hex::encode(want)
+        );
+    }
+
+    /// A credential that deregistered AFTER a snapshot was taken is still in
+    /// that snapshot, and it is still a script credential. The live
+    /// `script_stake_credentials` set no longer holds it, so the old lookup
+    /// reported it as `KeyHashObj`.
+    #[test]
+    fn snapshot_stake_data_keeps_script_type_of_a_deregistered_credential() {
+        let ls = LedgerState::new(ProtocolParameters::mainnet_defaults());
+        let script = Credential::Script(Hash28::from_bytes([0x5e; 28])).to_typed_hash32();
+        assert!(!ls.certs.script_stake_credentials.contains(&script));
+        let pool = Hash28::from_bytes([0x90; 28]);
+        let mut snap = dugite_ledger::state::StakeSnapshot::empty(EpochNo(3));
+        snap.delegations = Arc::new([(script, pool)].into_iter().collect());
+        snap.stake_distribution = Arc::new([(script, Lovelace(11))].into_iter().collect());
+
+        let data = build_snapshot_stake_data(&snap);
+        assert_eq!(
+            data.stake_entries,
+            vec![(1u8, vec![0x5e; 28], 11u64, vec![0x90; 28])]
+        );
+    }
+
+    /// The other live-state call sites: a script stake credential keeps its
+    /// type in the account, deposit and vote-delegatee rows.
+    #[test]
+    fn account_rows_from_ledger_keep_the_credential_type() {
+        use dugite_primitives::transaction::DRep;
+        let mut ls = LedgerState::new(ProtocolParameters::mainnet_defaults());
+        let script = Credential::Script(Hash28::from_bytes([0x5e; 28])).to_typed_hash32();
+        let key = Credential::VerificationKey(Hash28::from_bytes([0x4b; 28])).to_typed_hash32();
+        for c in [script, key] {
+            ls.certs.reward_accounts.insert(c, Lovelace(0));
+            ls.certs.stake_key_deposits.insert(c, 2_000_000);
+            Arc::make_mut(&mut ls.gov.governance)
+                .vote_delegations
+                .insert(c, DRep::Abstain);
+        }
+        let type_of = |hash: &[u8]| u8::from(hash == [0x5e; 28]);
+
+        let addrs = build_stake_addresses(&ls);
+        assert_eq!(addrs.len(), 2);
+        for a in &addrs {
+            assert_eq!(a.credential_type, type_of(&a.credential_hash));
+        }
+        let deposits = build_stake_deleg_deposits(&ls);
+        assert_eq!(deposits.len(), 2);
+        for d in &deposits {
+            assert_eq!(d.credential_type, type_of(&d.credential_hash));
+        }
+        let delegatees = build_vote_delegatees(&ls);
+        assert_eq!(delegatees.len(), 2);
+        for v in &delegatees {
+            assert_eq!(v.credential_type, type_of(&v.credential_hash));
+        }
+        let groups = build_drep_delegations(&ls);
+        assert_eq!(groups.len(), 1);
+        let mut creds = groups[0].credentials.clone();
+        creds.sort();
+        assert_eq!(creds, vec![(0, vec![0x4b; 28]), (1, vec![0x5e; 28])]);
+    }
+
+    /// `GetDRepState` from LEDGER STATE to wire bytes: a script stake
+    /// credential delegating its vote must come out as `[1, hash]`, and the
+    /// set must be in `Credential`'s ledger order (script first).
+    ///
+    /// The delegators are put in `vote_delegations` under the key the ledger
+    /// itself writes (`Credential::to_typed_hash32`), so byte 28 is exactly
+    /// what block apply and snapshot import leave there.
+    #[test]
+    fn drep_state_from_ledger_keeps_each_delegator_credential_type() {
+        use dugite_primitives::transaction::DRep;
+        let mut ls = LedgerState::new(ProtocolParameters::mainnet_defaults());
+        let drep_cred = Credential::VerificationKey(Hash28::from_bytes([0x11; 28]));
+        let script_staker = Credential::Script(Hash28::from_bytes([0xf0; 28]));
+        let key_staker = Credential::VerificationKey(Hash28::from_bytes([0x01; 28]));
+        {
+            let gov = Arc::make_mut(&mut ls.gov.governance);
+            gov.dreps
+                .insert(drep_cred.to_typed_hash32(), drep_with(0, 200));
+            let target = DRep::KeyHash(Hash28::from_bytes([0x11; 28]).to_hash32_padded());
+            gov.vote_delegations
+                .insert(key_staker.to_typed_hash32(), target.clone());
+            gov.vote_delegations
+                .insert(script_staker.to_typed_hash32(), target);
+        }
+
+        let dreps = build_drep_snapshots(&ls);
+        let reply = crate::node::n2c_query::encode_query_result(
+            &crate::node::n2c_query::QueryResult::DRepState(dreps),
+        );
+
+        let cred = |tag: u8, fill: u8| {
+            let mut v = vec![0x82, tag, 0x58, 0x1c];
+            v.extend([fill; 28]);
+            v
+        };
+        let mut want = vec![0xa1]; // map(1)
+        want.extend(cred(0, 0x11)); // DRep: KeyHashObj
+        want.push(0x84); // DRepState array(4)
+        want.extend([0x18, 0xc8]); // drepExpiry 200
+        want.push(0x80); // SNothing anchor
+        want.extend([0x1a, 0x1d, 0xcd, 0x65, 0x00]); // deposit 500 ADA
+        want.extend([0xd9, 0x01, 0x02, 0x82]); // tag(258) array(2)
+        want.extend(cred(1, 0xf0)); // ScriptHashObj first
+        want.extend(cred(0, 0x01)); // then KeyHashObj
+        assert_eq!(
+            hex::encode(crate::node::n2c_query::encoding::strip_wrappers_for_test(
+                &reply
+            )),
+            hex::encode(want)
+        );
+    }
+
+    /// The key forms the ledger writes split back into the wire `Credential`
+    /// tag: `to_typed_hash32` for stake credentials, `DRep::credential_hash32`
+    /// for the `psDRepDistr` keys `GetDRepStakeDistr` reads.
+    #[test]
+    fn typed_hash32_to_credential_reads_the_ledger_type_byte() {
+        use dugite_primitives::transaction::DRep;
+        let h = Hash28::from_bytes([0x42; 28]);
+        assert_eq!(
+            typed_hash32_to_credential(&Credential::Script(h).to_typed_hash32()),
+            (1, vec![0x42; 28])
+        );
+        assert_eq!(
+            typed_hash32_to_credential(&Credential::VerificationKey(h).to_typed_hash32()),
+            (0, vec![0x42; 28])
+        );
+        assert_eq!(
+            typed_hash32_to_credential(&DRep::ScriptHash(h).credential_hash32().unwrap()),
+            (1, vec![0x42; 28])
+        );
+        assert_eq!(
+            typed_hash32_to_credential(
+                &DRep::KeyHash(h.to_hash32_padded())
+                    .credential_hash32()
+                    .unwrap()
+            ),
+            (0, vec![0x42; 28])
+        );
     }
 
     #[test]

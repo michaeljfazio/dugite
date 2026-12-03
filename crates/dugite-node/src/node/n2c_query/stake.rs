@@ -31,16 +31,17 @@ pub(crate) fn handle_filtered_delegations(
     match filter_creds {
         None => QueryResult::StakeAddressInfo(state.stake_addresses.clone()),
         Some(creds) => {
-            // `StakeAddressSnapshot` does not carry the credential
-            // discriminator, so the match is on the hash alone. Distinguishing
-            // them would need a blake2b-224 collision between a key hash and a
-            // script hash, which is a cryptographic break rather than a wire
-            // case, but the discriminator is still *parsed* and validated so a
-            // malformed credential cannot slip through as a bare hash.
+            // `Map.restrictKeys` over `Credential`: the match is on the
+            // discriminator AND the hash, so asking for a key credential does
+            // not return the script account with the same 28 bytes.
             let filtered = state
                 .stake_addresses
                 .iter()
-                .filter(|s| creds.iter().any(|(_, h)| h == &s.credential_hash))
+                .filter(|s| {
+                    creds
+                        .iter()
+                        .any(|(t, h)| *t == s.credential_type && h == &s.credential_hash)
+                })
                 .cloned()
                 .collect();
             QueryResult::StakeAddressInfo(filtered)
@@ -975,11 +976,13 @@ mod tests {
             stake_addresses: vec![
                 StakeAddressSnapshot {
                     credential_hash: vec![0xAA; 28],
+                    credential_type: 0,
                     delegated_pool: Some(vec![1u8; 28]),
                     reward_balance: 1_000_000,
                 },
                 StakeAddressSnapshot {
                     credential_hash: vec![0xBB; 28],
+                    credential_type: 0,
                     delegated_pool: None,
                     reward_balance: 0,
                 },
@@ -1020,11 +1023,13 @@ mod tests {
             stake_addresses: vec![
                 StakeAddressSnapshot {
                     credential_hash: vec![0xAA; 28],
+                    credential_type: 0,
                     delegated_pool: Some(vec![1u8; 28]),
                     reward_balance: 1_000_000,
                 },
                 StakeAddressSnapshot {
                     credential_hash: vec![0xBB; 28],
+                    credential_type: 0,
                     delegated_pool: None,
                     reward_balance: 0,
                 },
@@ -1042,6 +1047,48 @@ mod tests {
             }
             _ => panic!("Expected StakeAddressInfo"),
         }
+    }
+
+    /// `Map.restrictKeys` over `Credential Staking`: the filter compares the
+    /// discriminator as well as the hash, in both directions.
+    fn typed_filter(
+        account_type: u8,
+        filter_type: u8,
+    ) -> Vec<crate::node::n2c_query::types::StakeAddressSnapshot> {
+        use crate::node::n2c_query::types::StakeAddressSnapshot;
+        let state = NodeStateSnapshot {
+            stake_addresses: vec![StakeAddressSnapshot {
+                credential_hash: vec![0x5c; 28],
+                credential_type: account_type,
+                delegated_pool: Some(vec![1u8; 28]),
+                reward_balance: 9,
+            }],
+            ..NodeStateSnapshot::default()
+        };
+        let mut buf = Vec::new();
+        let mut enc = minicbor::Encoder::new(&mut buf);
+        enc.tag(minicbor::data::Tag::new(258)).unwrap();
+        enc.array(1).unwrap();
+        enc.array(2).unwrap();
+        enc.u8(filter_type).unwrap();
+        enc.bytes(&[0x5c; 28]).unwrap();
+        let mut dec = minicbor::Decoder::new(&buf);
+        match handle_filtered_delegations(&state, &mut dec) {
+            QueryResult::StakeAddressInfo(addrs) => addrs,
+            other => panic!("Expected StakeAddressInfo, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn filtered_delegations_key_filter_does_not_select_script_account() {
+        assert!(typed_filter(1, 0).is_empty());
+        assert_eq!(typed_filter(1, 1).len(), 1);
+    }
+
+    #[test]
+    fn filtered_delegations_script_filter_does_not_select_key_account() {
+        assert!(typed_filter(0, 1).is_empty());
+        assert_eq!(typed_filter(0, 0).len(), 1);
     }
 
     // ─── GetStakePools (tag 16) ────────────────────────────────────────

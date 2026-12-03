@@ -1122,7 +1122,7 @@ mod tests {
                 anchor_url: Some("https://example.com/drep".to_string()),
                 anchor_hash: Some(vec![0xee; 32]),
                 expiry_epoch: 62,
-                delegator_hashes: Vec::new(),
+                delegators: Vec::new(),
             }],
             ..Default::default()
         });
@@ -1191,11 +1191,13 @@ mod tests {
             stake_addresses: vec![
                 StakeAddressSnapshot {
                     credential_hash: vec![0xaa; 28],
+                    credential_type: 0,
                     delegated_pool: Some(vec![0xbb; 28]),
                     reward_balance: 5_000_000,
                 },
                 StakeAddressSnapshot {
                     credential_hash: vec![0xcc; 28],
+                    credential_type: 0,
                     delegated_pool: None,
                     reward_balance: 0,
                 },
