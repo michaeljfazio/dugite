@@ -1964,10 +1964,10 @@ pub(crate) fn calculate_change(
 ///
 /// Returns `(total_lovelace, token_map)` where `token_map` is keyed by
 /// `(policy_id_bytes, asset_name_bytes)`.
-fn sum_utxo_value(raw: &[u8]) -> Result<(u64, MultiAssetMap)> {
+fn sum_utxo_value(raw: &[u8], output_era: u16) -> Result<(u64, MultiAssetMap)> {
     let mut total_lovelace: u64 = 0;
     let mut tokens: MultiAssetMap = HashMap::new();
-    for entry in super::utxo_reply::decode_utxo_reply(raw)? {
+    for entry in super::utxo_reply::decode_utxo_reply(raw, output_era)? {
         let value = &entry.output.value;
         total_lovelace = total_lovelace
             .checked_add(value.coin.0)
@@ -2260,6 +2260,8 @@ async fn cmd_build(args: BuildArgs) -> Result<()> {
             .await
             .map_err(|e| anyhow::anyhow!("Failed to acquire ledger state: {e}"))?;
 
+        // The reply is `UTxO era` of the node's current era, as cardano-cli reads it.
+        let output_era = super::utxo_reply::query_reply_output_era(&mut client).await?;
         // Query UTxO values for all inputs.
         let utxo_inputs: Vec<(Vec<u8>, u32)> = inputs
             .iter()
@@ -2272,7 +2274,7 @@ async fn cmd_build(args: BuildArgs) -> Result<()> {
         // Decode both the total lovelace and the full native-token bundle from
         // the UTxO query response.  Tokens present in the inputs but absent
         // from the explicit outputs must appear in the change output.
-        let (total_inputs, input_tokens) = sum_utxo_value(&utxo_raw)
+        let (total_inputs, input_tokens) = sum_utxo_value(&utxo_raw, output_era)
             .map_err(|e| anyhow::anyhow!("Failed to decode UTxO response: {e}"))?;
 
         if total_inputs == 0 {
@@ -4334,7 +4336,7 @@ mod tests {
     fn test_sum_utxo_value_every_output_form() {
         // Shelley [addr, coin], Alonzo [addr, value, datum_hash] with 24 policies, and the
         // real preprod Babbage map 8ec13824#0 (40 ADA and a native reference script).
-        let (total, tokens) = sum_utxo_value(&reply_fixture("output_forms")).unwrap();
+        let (total, tokens) = sum_utxo_value(&reply_fixture("output_forms"), 6).unwrap();
         assert_eq!(total, 2_000_000 + 3_000_000 + 40_000_000);
         // 24 assets under the first policy, one under each of the other 23.
         assert_eq!(tokens.len(), 24 + 23);
@@ -4350,7 +4352,7 @@ mod tests {
     fn test_sum_utxo_value_indefinite_outer_map() {
         // 26 UTxOs: the outer map is in the indefinite form.
         let raw = reply_fixture("many_utxos");
-        let (total, tokens) = sum_utxo_value(&raw).unwrap();
+        let (total, tokens) = sum_utxo_value(&raw, 6).unwrap();
         assert_eq!(total, (1..=26u64).map(|i| i * 1_000_000).sum::<u64>());
         assert!(tokens.is_empty());
     }
@@ -4359,7 +4361,7 @@ mod tests {
     /// both quantities, not the last one seen.
     #[test]
     fn test_sum_utxo_value_tokens_aggregated_across_utxos() {
-        let (total, tokens) = sum_utxo_value(&reply_fixture("same_txid")).unwrap();
+        let (total, tokens) = sum_utxo_value(&reply_fixture("same_txid"), 6).unwrap();
         assert_eq!(total, 1_000_000 + 2_000_000);
         let policy = [0x10u8; 28].to_vec();
         assert_eq!(tokens.len(), 2);
@@ -4373,7 +4375,7 @@ mod tests {
 
     #[test]
     fn test_sum_utxo_value_empty_reply() {
-        let (total, tokens) = sum_utxo_value(&reply_fixture("empty")).unwrap();
+        let (total, tokens) = sum_utxo_value(&reply_fixture("empty"), 6).unwrap();
         assert_eq!(total, 0);
         assert!(tokens.is_empty());
     }

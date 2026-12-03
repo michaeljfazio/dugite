@@ -741,7 +741,7 @@ fn read_datum_option(r: &mut Reader<'_>) -> Result<OutputDatum, SerializationErr
 /// - type 0 = NativeScript
 /// - type 1 = PlutusV1
 /// - type 2 = PlutusV2
-/// - type 3 = PlutusV3
+/// - type 3 / 4 = PlutusV3 / PlutusV4: refused, Babbage has neither language
 fn read_script_ref(r: &mut Reader<'_>) -> Result<ScriptRef, SerializationError> {
     let inner_bytes = r.read_embedded_cbor_bytes()?.to_vec();
     let mut inner_r = Reader::new(&inner_bytes);
@@ -763,7 +763,24 @@ fn read_script_ref(r: &mut Reader<'_>) -> Result<ScriptRef, SerializationError> 
         }
         1 => ScriptRef::PlutusV1(inner_r.read_bytes_owned()?),
         2 => ScriptRef::PlutusV2(inner_r.read_bytes_owned()?),
-        3 => ScriptRef::PlutusV3(inner_r.read_bytes_owned()?),
+        // Babbage has no PlutusV3 or PlutusV4: a DECODE failure, at every Babbage protocol
+        // version. cardano-ledger 95b369053fd3: `decodeScript` maps tags 3 and 4 to
+        // `decodePlutusScript SPlutusV3`/`SPlutusV4` (`Alonzo/Scripts.hs:737-743`), which
+        // reads the bytes and then calls the era's `mkPlutusScript` (`:695-702`). Babbage's
+        // accepts V1 and V2 only (`Babbage/Scripts.hs:63-69`, `eraMaxLanguage = PlutusV2`,
+        // `slang -> eraUnsupportedLanguage @BabbageEra slang`), which is `fail "<lang> isn't
+        // supported in the Babbage era"` (`Alonzo/Scripts.hs:775-778`).
+        3 | 4 => {
+            inner_r.read_bytes_owned()?;
+            let name = if script_type == 3 {
+                "PlutusV3"
+            } else {
+                "PlutusV4"
+            };
+            return Err(SerializationError::CborDecode(format!(
+                "script_ref: {name} isn't supported in the Babbage era"
+            )));
+        }
         other => {
             return Err(SerializationError::CborDecode(format!(
                 "script_ref: unknown type {other}"
@@ -1676,12 +1693,22 @@ mod tests {
         assert!(matches!(sr, ScriptRef::PlutusV2(_)));
     }
 
+    /// Babbage's `mkPlutusScript` accepts V1 and V2 only (cardano-ledger 95b369053fd3
+    /// `eras/babbage/impl/src/Cardano/Ledger/Babbage/Scripts.hs:63-69`), so a V3 or V4
+    /// reference script fails to decode with `eraUnsupportedLanguage`'s text
+    /// (`eras/alonzo/impl/src/Cardano/Ledger/Alonzo/Scripts.hs:775-778`).
     #[test]
-    fn script_ref_plutus_v3() {
-        let cbor = build_script_ref_cbor(3, &[0xBE, 0xEF]);
-        let mut r = Reader::new(&cbor);
-        let sr = read_script_ref(&mut r).unwrap();
-        assert!(matches!(sr, ScriptRef::PlutusV3(_)));
+    fn script_ref_plutus_v3_and_v4_are_refused() {
+        for (lang, name) in [(3, "PlutusV3"), (4, "PlutusV4")] {
+            let cbor = build_script_ref_cbor(lang, &[0xBE, 0xEF]);
+            let mut r = Reader::new(&cbor);
+            let err = read_script_ref(&mut r).expect_err("Babbage has no V3/V4");
+            assert!(
+                err.to_string()
+                    .contains(&format!("{name} isn't supported in the Babbage era")),
+                "{err}"
+            );
+        }
     }
 
     #[test]
