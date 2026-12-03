@@ -470,15 +470,15 @@
     "pass"
   ],
   "00148": [
-    "ConwayGovFailure/InvalidPrevGovActionId [3, 8] -> InvalidPrevGovActionId",
-    "ConwayGovFailure/ProposalReturnAccountDoesNotExist [3, 16] -> ProposalReturnAccountDoesNotExist"
+    "ConwayGovFailure/ProposalReturnAccountDoesNotExist [3, 16] -> ProposalReturnAccountDoesNotExist",
+    "ConwayGovFailure/InvalidPrevGovActionId [3, 8] -> InvalidPrevGovActionId"
   ],
   "00149": [
     "ConwayGovFailure/InvalidPrevGovActionId [3, 8] -> InvalidPrevGovActionId"
   ],
   "00150": [
-    "ConwayGovFailure/InvalidPrevGovActionId [3, 8] -> InvalidPrevGovActionId",
-    "ConwayGovFailure/ProposalReturnAccountDoesNotExist [3, 16] -> ProposalReturnAccountDoesNotExist"
+    "ConwayGovFailure/ProposalReturnAccountDoesNotExist [3, 16] -> ProposalReturnAccountDoesNotExist",
+    "ConwayGovFailure/InvalidPrevGovActionId [3, 8] -> InvalidPrevGovActionId"
   ],
   "00151": [
     "ConwayUtxowFailure/MalformedReferenceScripts [1, 17] -> MalformedReferenceScripts"
