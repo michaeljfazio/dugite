@@ -2180,10 +2180,7 @@ async fn cmd_build(args: BuildArgs) -> Result<()> {
         .into_iter()
         .chain(metadata_cbor_file)
         .collect();
-    let auxiliary_data = tx_metadata::auxiliary_data_cbor(&tx_metadata::read_tx_metadata(
-        metadata_schema,
-        &metadata_files,
-    )?);
+    let auxiliary_data = tx_metadata::build_auxiliary_data(metadata_schema, &metadata_files)?;
 
     // ── Load Conway governance files ────────────────────────────────────────
     let votes: Vec<Vec<u8>> = vote_file

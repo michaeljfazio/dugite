@@ -34,11 +34,31 @@ const MAX_MAGNITUDE: u128 = u64::MAX as u128;
 /// `txMetadataTextStringMaxByteLength` and `txMetadataByteStringMaxLength`.
 const MAX_STRING_BYTES: usize = 64;
 
-/// Nesting bound for the recursive JSON and CBOR readers. cardano-cli has no
-/// such bound. Every nesting level costs at least one byte, so this refuses
-/// only metadata far larger than any transaction can carry, and it keeps the
-/// recursion well inside the stack.
-const MAX_DEPTH: usize = 2048;
+/// Nesting bound for the recursive readers, converters and encoders.
+///
+/// cardano-cli has no bound of its own. In CBOR every nesting level costs at
+/// least one byte (a one-element array head), so metadata nested deeper than
+/// the transaction size limit cannot be submitted at all. `maxTxSize` is
+/// 16384 bytes on mainnet today; this bound is four times that, so it refuses
+/// nothing a transaction of up to 64 KiB could carry.
+pub const MAX_DEPTH: usize = 65_536;
+
+/// The same bound for JSON input. The detailed schema spends two JSON levels
+/// (an object and its `list`/`map` array) on each metadata level, plus one
+/// for the top-level object, so a JSON document may nest twice as deep.
+pub const MAX_JSON_DEPTH: usize = 2 * MAX_DEPTH + 1;
+
+/// Stack for the thread that reads, converts and encodes metadata. Every step
+/// recurses once per nesting level (dropping the parsed values does too), so
+/// the stack must hold `MAX_JSON_DEPTH` frames of the deepest of them in an
+/// unoptimised build. The reservation is virtual: only the pages a deep input
+/// actually touches are committed.
+const METADATA_STACK_BYTES: usize = 1 << 30;
+
+/// The JSON decoding failure cardano-cli reports for input that is not valid
+/// UTF-8 once JSON escapes are applied (a lone UTF-16 surrogate, say).
+const INVALID_UTF8: &str =
+    "Cannot decode input: Data.Text.Internal.Encoding.decodeUtf8: Invalid UTF-8 stream";
 
 // ─── Command-line arguments ────────────────────────────────────────────────
 
@@ -100,9 +120,14 @@ pub enum Metadatum {
     /// and for the first out-of-range JSON values). Values outside
     /// `-(2^64-1) .. 2^64-1` are refused by validation.
     Int(i128),
-    /// An integer from JSON too large for `Int`, kept as its decimal text so
-    /// that the range error can print it. Never survives validation.
-    BigInt(String),
+    /// An integer from JSON too large for `Int`: `digits` followed by
+    /// `zeros` zeros, rendered only if the range error needs it. Never
+    /// survives validation.
+    BigInt {
+        negative: bool,
+        digits: String,
+        zeros: u64,
+    },
     Bytes(Vec<u8>),
     Text(String),
     List(Vec<Metadatum>),
@@ -114,6 +139,29 @@ pub enum Metadatum {
 pub type TxMetadata = BTreeMap<u64, Metadatum>;
 
 // ─── Reading metadata files (cardano-cli `readTxMetadata`) ────────────────
+
+/// Read and merge the metadata files and build the auxiliary data, as
+/// [`read_tx_metadata`] and [`auxiliary_data_cbor`] do, on a thread whose
+/// stack holds [`MAX_DEPTH`] levels of nesting. cardano-cli accepts metadata
+/// nested far deeper than the default stack allows a recursive reader.
+pub fn build_auxiliary_data(
+    schema: JsonSchema,
+    files: &[MetadataFileArg],
+) -> anyhow::Result<Option<Vec<u8>>> {
+    let files = files.to_vec();
+    let worker = std::thread::Builder::new()
+        .name("tx-metadata".into())
+        .stack_size(METADATA_STACK_BYTES)
+        .spawn(move || {
+            read_tx_metadata(schema, &files)
+                .map(|md| auxiliary_data_cbor(&md))
+                .map_err(|e| format!("{e:#}"))
+        })?;
+    match worker.join() {
+        Ok(result) => result.map_err(anyhow::Error::msg),
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
 
 /// Read every metadata file in command-line order and merge them like
 /// cardano-cli's `mconcat`: for a label given in more than one file, the
@@ -143,11 +191,13 @@ fn read_metadata_file(
         .map_err(|e| anyhow::anyhow!("Error reading metadata file {}: {e}", path.display()))?;
     match kind {
         MetadataFileKind::Json => {
-            let text = std::str::from_utf8(&bytes).map_err(|e| {
-                anyhow::anyhow!("Error reading metadata file {}: {e}", path.display())
-            })?;
+            let text = std::str::from_utf8(&bytes).map_err(|_| anyhow::anyhow!(INVALID_UTF8))?;
             let json = parse_json(text).map_err(|e| {
-                anyhow::anyhow!("Error decoding JSON metadata file {}: {e}", path.display())
+                if e == INVALID_UTF8 {
+                    anyhow::anyhow!(INVALID_UTF8)
+                } else {
+                    anyhow::anyhow!("Error decoding JSON metadata file {}: {e}", path.display())
+                }
             })?;
             metadata_from_json(schema, &json).map_err(anyhow::Error::msg)
         }
@@ -192,10 +242,14 @@ fn encode_metadatum(out: &mut Vec<u8>, value: &Metadatum) {
         Metadatum::Int(n) => encode_int(out, *n),
         // Validation refuses these before anything is encoded; they are only
         // encoded as map keys while sorting, where a placeholder suffices.
-        Metadatum::BigInt(s) => {
-            head(out, 6, if s.starts_with('-') { 3 } else { 2 });
-            head(out, 2, s.len() as u64);
-            out.extend_from_slice(s.as_bytes());
+        Metadatum::BigInt {
+            negative,
+            digits,
+            zeros,
+        } => {
+            head(out, 6, if *negative { 3 } else { 2 });
+            head(out, 2, digits.len() as u64 + zeros);
+            out.extend_from_slice(digits.as_bytes());
         }
         Metadatum::Bytes(b) => {
             head(out, 2, b.len() as u64);
@@ -272,14 +326,31 @@ fn head(out: &mut Vec<u8>, major: u8, val: u64) {
 
 // ─── Validation (`validateTxMetadataValue`) ────────────────────────────────
 
-fn range_errors(value: &Metadatum, errs: &mut Vec<String>) {
+/// `validateTxMetadataValue`, in its fold order. With `first_only` the walk
+/// stops at the first error, which is all `metadataFromJson` reports.
+fn range_errors(value: &Metadatum, errs: &mut Vec<String>, first_only: bool) {
+    if first_only && !errs.is_empty() {
+        return;
+    }
     match value {
         Metadatum::Int(n) => {
             if n.unsigned_abs() > MAX_MAGNITUDE {
                 errs.push(number_out_of_range(&n.to_string()));
             }
         }
-        Metadatum::BigInt(s) => errs.push(number_out_of_range(s)),
+        Metadatum::BigInt {
+            negative,
+            digits,
+            zeros,
+        } => {
+            let mut s = String::new();
+            if *negative {
+                s.push('-');
+            }
+            s.push_str(digits);
+            s.extend(std::iter::repeat_n('0', *zeros as usize));
+            errs.push(number_out_of_range(&s));
+        }
         Metadatum::Bytes(b) => {
             if b.len() > MAX_STRING_BYTES {
                 errs.push(format!(
@@ -298,10 +369,10 @@ fn range_errors(value: &Metadatum, errs: &mut Vec<String>) {
                 ));
             }
         }
-        Metadatum::List(xs) => xs.iter().for_each(|x| range_errors(x, errs)),
+        Metadatum::List(xs) => xs.iter().for_each(|x| range_errors(x, errs, first_only)),
         Metadatum::Map(kvs) => kvs.iter().for_each(|(k, v)| {
-            range_errors(k, errs);
-            range_errors(v, errs);
+            range_errors(k, errs, first_only);
+            range_errors(v, errs, first_only);
         }),
     }
 }
@@ -316,7 +387,7 @@ pub fn validate_tx_metadata(md: &TxMetadata) -> Result<(), String> {
     let mut lines = Vec::new();
     for (label, value) in md {
         let mut errs = Vec::new();
-        range_errors(value, &mut errs);
+        range_errors(value, &mut errs, false);
         lines.extend(errs.into_iter().map(|e| format!("key {label}:{e}")));
     }
     if lines.is_empty() {
@@ -374,7 +445,7 @@ pub fn metadata_from_json(schema: JsonSchema, json: &Json) -> Result<TxMetadata,
             )
         })?;
         let mut errs = Vec::new();
-        range_errors(&converted, &mut errs);
+        range_errors(&converted, &mut errs, true);
         if let Some(first) = errs.into_iter().next() {
             return Err(format!(
                 "Value out of range within the metadata item {label}: {}\n{first}",
@@ -588,18 +659,24 @@ fn json_integer(lit: &str) -> Result<Metadatum, String> {
     // More than 20 digits is out of range whatever they are; keep the text
     // for the error message.
     if d.digits.len() as i64 + d.exp10 > 20 {
-        return Ok(Metadatum::BigInt(big_integer_text(&d)));
+        return Ok(Metadatum::BigInt {
+            negative: d.negative,
+            digits: d.digits,
+            zeros: d.exp10.clamp(0, MAX_BIG_ZEROS) as u64,
+        });
     }
     let mut magnitude = d.digits.clone();
     magnitude.extend(std::iter::repeat_n('0', d.exp10 as usize));
     Ok(integer_from_digits(d.negative, &magnitude))
 }
 
+/// Cap on the zeros an out-of-range integer is printed with. cardano-cli
+/// prints every digit of, say, `1e999999999`; that takes it unbounded time and
+/// memory, so the text is cut off here instead.
+const MAX_BIG_ZEROS: i64 = 1 << 20;
+
 fn big_integer_text(d: &Decimal) -> String {
-    // A huge decimal exponent would take cardano-cli an unbounded time to
-    // print; cap the text rather than allocate it.
-    const MAX_ZEROS: i64 = 1 << 20;
-    let zeros = d.exp10.clamp(0, MAX_ZEROS) as usize;
+    let zeros = d.exp10.clamp(0, MAX_BIG_ZEROS) as usize;
     let mut s = String::with_capacity(d.digits.len() + zeros + 1);
     if d.negative {
         s.push('-');
@@ -619,22 +696,25 @@ fn integer_from_digits(negative: bool, magnitude: &str) -> Metadatum {
             let m = m as i128;
             Metadatum::Int(if negative { -m } else { m })
         }
-        _ => Metadatum::BigInt(if negative {
-            format!("-{magnitude}")
-        } else {
-            magnitude.to_string()
-        }),
+        _ => Metadatum::BigInt {
+            negative,
+            digits: magnitude.to_string(),
+            zeros: 0,
+        },
     }
 }
 
 // ─── Haskell renderings used in error messages ─────────────────────────────
 
-/// `Aeson.encode` of a parsed value: compact, keys in order, numbers per
-/// aeson's `scientific` encoder.
+/// `Aeson.encode` of a parsed value as cardano-cli prints it in an error:
+/// compact, keys in order, numbers per aeson's `scientific` encoder. The
+/// message uses `pretty (LBS.unpack (Aeson.encode v))`, which reads each
+/// UTF-8 byte as one character, so non-ASCII text comes out as the Latin-1
+/// reading of its bytes, re-encoded as UTF-8.
 pub fn aeson_encode(v: &Json) -> String {
     let mut out = String::new();
     aeson_encode_into(&mut out, v);
-    out
+    out.bytes().map(char::from).collect()
 }
 
 fn aeson_encode_into(out: &mut String, v: &Json) {
@@ -823,7 +903,7 @@ impl JsonParser<'_> {
     }
 
     fn value(&mut self, depth: usize) -> Result<Json, String> {
-        if depth > MAX_DEPTH {
+        if depth > MAX_JSON_DEPTH {
             return self.err("JSON nested too deeply");
         }
         match self.s.get(self.pos) {
@@ -998,8 +1078,12 @@ impl JsonParser<'_> {
                             } else {
                                 char::from_u32(hi)
                             };
-                            // A lone surrogate becomes U+FFFD.
-                            out.push(c.unwrap_or('\u{FFFD}'));
+                            // aeson refuses the whole document when an
+                            // escape leaves a lone surrogate.
+                            match c {
+                                Some(c) => out.push(c),
+                                None => return Err(INVALID_UTF8.to_string()),
+                            }
                         }
                         _ => return self.err("invalid escape"),
                     }
@@ -1186,7 +1270,16 @@ impl CborReader<'_> {
             let at = self.pos;
             let h = self.head()?;
             match (h.major == major, h.arg) {
-                (true, Some(n)) => out.extend(self.string_payload(major, Some(n))?),
+                (true, Some(n)) => {
+                    let chunk = self.string_payload(major, Some(n))?;
+                    // cborg decodes each chunk of an indefinite text string
+                    // on its own, so a character split across two chunks is
+                    // invalid even when the joined bytes are not.
+                    if major == 3 && std::str::from_utf8(&chunk).is_err() {
+                        return Err((at, "invalid UTF8".into()));
+                    }
+                    out.extend(chunk)
+                }
                 _ => {
                     let what = if major == 2 {
                         "expected bytes"
@@ -1203,7 +1296,7 @@ impl CborReader<'_> {
     fn metadatum(&mut self, depth: usize) -> Result<Metadatum, CborErr> {
         let at = self.pos;
         let &b = self.s.get(at).ok_or_else(|| self.eof())?;
-        if depth > MAX_DEPTH {
+        if depth >= MAX_DEPTH {
             return Err((at, "metadata nested too deeply".into()));
         }
         let (major, info) = (b >> 5, b & 0x1f);

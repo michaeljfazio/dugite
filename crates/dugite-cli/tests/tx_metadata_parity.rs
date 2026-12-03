@@ -334,3 +334,120 @@ fn malformed_json_metadata_is_refused() {
         assert!(!out.exists(), "{name}: output written");
     }
 }
+
+/// dugite's nesting bound (`tx_metadata::MAX_DEPTH`).
+const MAX_DEPTH: usize = 65_536;
+
+/// Inputs nested `MAX_DEPTH` deep, in JSON under both schemas and in CBOR.
+/// cardano-cli 11.7.0.0 accepts all three, and for each it attaches
+/// `d90103a100a101` + `81` x 65535 + `80` (captured and compared in full).
+fn deep_inputs(dir: &Path, depth: usize) -> Vec<(Vec<String>, String)> {
+    let plain = dir.join("deep.json");
+    std::fs::write(
+        &plain,
+        format!("{{\"1\": {}{}}}", "[".repeat(depth), "]".repeat(depth)),
+    )
+    .unwrap();
+    let detailed = dir.join("deep-detailed.json");
+    std::fs::write(
+        &detailed,
+        format!(
+            "{{\"1\": {{\"list\": [{}{}]}}}}",
+            "{\"list\": [".repeat(depth - 1),
+            "]}".repeat(depth - 1)
+        ),
+    )
+    .unwrap();
+    let cbor = dir.join("deep.cbor");
+    let mut bytes = vec![0xa1, 0x01];
+    bytes.extend(std::iter::repeat_n(0x81, depth - 1));
+    bytes.push(0x80);
+    std::fs::write(&cbor, bytes).unwrap();
+    let p = |f: &PathBuf| f.to_str().unwrap().to_string();
+    vec![
+        (
+            vec!["--metadata-json-file".into(), p(&plain)],
+            "plain".into(),
+        ),
+        (
+            vec![
+                "--json-metadata-detailed-schema".into(),
+                "--metadata-json-file".into(),
+                p(&detailed),
+            ],
+            "detailed".into(),
+        ),
+        (vec!["--metadata-cbor-file".into(), p(&cbor)], "cbor".into()),
+    ]
+}
+
+/// Metadata nested `MAX_DEPTH` deep is accepted and attached exactly as
+/// cardano-cli attaches it. The work runs on a thread with its own stack, so
+/// a small main-thread stack must not matter: the test runs the binary under
+/// `ulimit -s 2048` (2 MiB, the smallest an unoptimised dugite-cli starts
+/// with at all).
+#[test]
+fn metadata_nested_to_the_bound_matches_cardano_cli() {
+    let dir = scratch("deep");
+    let want = format!("d90103a100a101{}80", "81".repeat(MAX_DEPTH - 1));
+    for (meta, what) in deep_inputs(&dir, MAX_DEPTH) {
+        let out = dir.join(format!("{what}.raw"));
+        let mut cmd = format!(
+            "ulimit -s 2048 && exec '{}' conway transaction build-raw --tx-in {TX_IN} \
+             --tx-out {TX_OUT} --fee 200000",
+            env!("CARGO_BIN_EXE_dugite-cli")
+        );
+        for a in &meta {
+            cmd.push_str(&format!(" '{a}'"));
+        }
+        cmd.push_str(&format!(" --out-file '{}'", out.display()));
+        let o = Command::new("sh").arg("-c").arg(&cmd).output().unwrap();
+        assert!(
+            o.status.success(),
+            "{what}: {:?} {}",
+            o.status,
+            String::from_utf8_lossy(&o.stderr)
+        );
+        assert!(
+            hex::encode(built_aux_data(&out).unwrap()) == want,
+            "{what}: auxiliary data differs from cardano-cli"
+        );
+    }
+}
+
+/// One level past the bound is refused, with nothing written: CBOR nested
+/// `MAX_DEPTH + 1` deep, and JSON nested past `2 * MAX_DEPTH + 1` (the JSON
+/// bound, which leaves room for the detailed schema's two JSON levels per
+/// metadata level). cardano-cli has no bound; this is the one place dugite
+/// refuses what it accepts, and only for metadata deeper than four
+/// maximum-size transactions could hold.
+#[test]
+fn metadata_nested_past_the_bound_is_refused() {
+    let dir = scratch("too-deep");
+    let json = dir.join("deep.json");
+    let depth = 2 * MAX_DEPTH + 2;
+    std::fs::write(
+        &json,
+        format!("{{\"1\": {}{}}}", "[".repeat(depth), "]".repeat(depth)),
+    )
+    .unwrap();
+    let cbor = dir.join("deep.cbor");
+    let mut bytes = vec![0xa1, 0x01];
+    bytes.extend(std::iter::repeat_n(0x81, MAX_DEPTH));
+    bytes.push(0x80);
+    std::fs::write(&cbor, bytes).unwrap();
+    for (flag, file) in [
+        ("--metadata-json-file", &json),
+        ("--metadata-cbor-file", &cbor),
+    ] {
+        let out = dir.join("tx.raw");
+        let o = build_raw(&[flag, file.to_str().unwrap()], &out);
+        assert!(!o.status.success(), "{flag}: accepted");
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains("nested too deeply"),
+            "{flag}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        assert!(!out.exists(), "{flag}: output written");
+    }
+}
