@@ -1,9 +1,9 @@
 //! The header ChainSync serves for a block is the block's exact original header bytes, in every
 //! indefinite form the decoder accepts.
 //!
-//! A structural skip stops at the `9f ff` of a break-first `RecD` (a Praos header or header body
-//! in that form), so serving the result would hand a peer a truncated header (`8206d818429fff`)
-//! that does not decode. The header is measured by the same version-aware logic as the decoder.
+//! A structural skip stops at the `9f ff` of a break-first `RecD` record, so serving the result
+//! would hand a peer a truncated header (`8206d818429fff`) that does not decode. The header is
+//! measured by the same version-aware logic as the decoder.
 
 use dugite_network::protocol::chainsync::server::extract_header_for_chainsync;
 use dugite_primitives::hash::blake2b_256;
@@ -18,7 +18,8 @@ fn vector(name: &str) -> Vec<u8> {
 }
 
 /// Rewrite the header of `full` to indefinite form `form`, returning the new block and its
-/// header bytes. TPraos (15-field body): `9f <fields> ff`; Praos (10 fields): `9f ff <fields>`.
+/// header bytes. Both header families (TPraos 15 fields, Praos 10 fields) are field-reading:
+/// `9f <fields> ff`.
 /// Form 0 rewrites the body, 1 the header record around a definite body, 2 both.
 fn rewrite(full: &[u8], form: usize) -> (Vec<u8>, Vec<u8>) {
     let (hs, he) = block_header_span(full).expect("the fixture's header");
@@ -28,19 +29,10 @@ fn rewrite(full: &[u8], form: usize) -> (Vec<u8>, Vec<u8>) {
         dugite_serialization::haskell_snapshot::cbor_utils::skip_cbor_value(&header[1..]).unwrap();
     let body = &header[1..1 + body_len];
     let sig = &header[1 + body_len..];
-    let tpraos = body[0] == 0x8f;
-    assert!(tpraos || body[0] == 0x8a);
+    assert!(body[0] == 0x8f || body[0] == 0x8a);
     let fields = &body[1..];
-    let indef_body = if tpraos {
-        [&[0x9f][..], fields, &[0xff]].concat()
-    } else {
-        [&[0x9f, 0xff][..], fields].concat()
-    };
-    let (open, close): (&[u8], &[u8]) = if tpraos {
-        (&[0x9f], &[0xff])
-    } else {
-        (&[0x9f, 0xff], &[])
-    };
+    let indef_body = [&[0x9f][..], fields, &[0xff]].concat();
+    let (open, close): (&[u8], &[u8]) = (&[0x9f], &[0xff]);
     let new_header = match form {
         0 => [&[0x82][..], &indef_body, sig].concat(),
         1 => [open, body, sig, close].concat(),

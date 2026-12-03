@@ -2,7 +2,7 @@
 //!
 //! The KES signature covers `serialize' (pvMajor ..) headerBody`, the canonical re-encoding of
 //! the decoded body (`TPraos/BlockHeader.hs:170-171`, `Praos/BlockHeader.hs:117`), not the wire
-//! bytes. A body in `9f <15 fields> ff` (TPraos) or `9f ff <10 fields>` (Praos) therefore
+//! bytes. A body in `9f <15 fields> ff` (TPraos) or `9f <10 fields> ff` (Praos) therefore
 //! carries no wire bytes, and verification re-encodes: the 15-field TPraos array for a header
 //! with a nonce VRF proof, the 10-field Praos array otherwise. Each real fixture header is
 //! rewritten to every such form and the same signature must verify.
@@ -47,7 +47,7 @@ fn locate(full: &[u8]) -> (usize, usize, usize, usize, u64) {
 
 /// Splice `[header' ]` into the block: `header_forms` returns the new header bytes.
 fn rewrite(full: &[u8], form: usize) -> Vec<u8> {
-    let (hs, he, bs, be, n) = locate(full);
+    let (hs, he, bs, be, _) = locate(full);
     let body = &full[bs..be];
     let sig = &full[be..he];
     let fields = {
@@ -55,31 +55,17 @@ fn rewrite(full: &[u8], form: usize) -> Vec<u8> {
         assert!(body[0] == 0x8f || body[0] == 0x8a, "body head");
         &body[1..]
     };
-    let tpraos = n == 15;
-    let indef_body: Vec<u8> = if tpraos {
-        [&[0x9f][..], fields, &[0xff]].concat()
-    } else {
-        [&[0x9f, 0xff][..], fields].concat()
-    };
+    // Both header families are field-reading `decodeRecordNamed` records (TPraos
+    // `BHBody`/`BHeaderRaw`, and the Praos `HeaderBody`/`HeaderRaw` of cardano-protocol 0.2,
+    // node 11.2.x): the indefinite form is `9f <fields> ff`.
+    let indef_body: Vec<u8> = [&[0x9f][..], fields, &[0xff]].concat();
     let header = match form {
         // body in the new indefinite form
         0 => [&[0x82][..], &indef_body, sig].concat(),
         // header record in its indefinite form around a definite body
-        1 => {
-            if tpraos {
-                [&[0x9f][..], body, sig, &[0xff]].concat()
-            } else {
-                [&[0x9f, 0xff][..], body, sig].concat()
-            }
-        }
+        1 => [&[0x9f][..], body, sig, &[0xff]].concat(),
         // both
-        _ => {
-            if tpraos {
-                [&[0x9f][..], &indef_body, sig, &[0xff]].concat()
-            } else {
-                [&[0x9f, 0xff][..], &indef_body, sig].concat()
-            }
-        }
+        _ => [&[0x9f][..], &indef_body, sig, &[0xff]].concat(),
     };
     [&full[..hs], &header, &full[he..]].concat()
 }

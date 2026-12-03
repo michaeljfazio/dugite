@@ -388,3 +388,34 @@ fn decode_and_encode_failures_carry_their_stage() {
     }
     assert_eq!((codec.reencode)(&[0x18, 0x05]).unwrap(), vec![0x05]);
 }
+
+// ── the registry decodes at the era's Haskell decoder version ───────────────────────────────
+
+/// `ex_units` is `RecD` below decoder version 12 (`9f ff <fields>`) and field-reading from 12
+/// (`9f <fields> ff`): the codec of each era must read at that era's version, even though the
+/// rule-level `ex_units` decoder takes no era.  Without the era scope both eras read at
+/// Conway's version and Dijkstra refused every `9f <fields> ff` sample of the rule.
+#[test]
+fn each_eras_codecs_read_at_that_eras_decoder_version() {
+    let after = [0x9f, 0x01, 0x02, 0xff];
+    let break_first = [0x9f, 0xff, 0x01, 0x02];
+    for (era, after_ok, break_first_ok) in [
+        (CborEra::Conway, false, true),
+        (CborEra::Dijkstra, true, false),
+    ] {
+        let codec = &registry(era)["ex_units"];
+        assert_eq!(
+            (codec.decode)(&after).is_ok(),
+            after_ok,
+            "{era:?}: 9f <fields> ff"
+        );
+        assert_eq!(
+            (codec.decode)(&break_first).is_ok(),
+            break_first_ok,
+            "{era:?}: 9f ff <fields>"
+        );
+    }
+    // the scope is restored: a rule decoder called outside a codec reads at Conway's version
+    assert!(dec::ex_units(&after).is_err());
+    assert!(dec::ex_units(&break_first).is_ok());
+}
