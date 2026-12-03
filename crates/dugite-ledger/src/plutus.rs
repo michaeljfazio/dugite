@@ -2692,6 +2692,135 @@ pub(crate) mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // shiftByteString / rotateByteString amount type by PV, both is_valid
+    // polarities (#1129).
+    //
+    // plutus 1.72.0.0 `Builtins.hs` L2255-2284: the amount is an `Int` under
+    // `ensurableByteString` (variants D/E) and an unbounded `Integer`
+    // otherwise; `V3/EvaluationContext.hs` gives PlutusV3 variant C below
+    // `vanRossemPV` (11). So at PV10 an amount of 2^128 + 1 is valid (shift:
+    // all zeroes, rotate: mod the bit length); at PV11 it fails.
+    // -----------------------------------------------------------------------
+    fn eval_v3_script_at(
+        script_cbor: Vec<u8>,
+        tx_input_hash: [u8; 32],
+        pv: u32,
+    ) -> Result<(), PlutusError> {
+        let script_hash = script_hash_v3(&script_cbor);
+        let tx_cbor = build_conway_tx_cbor_v3(&tx_input_hash, &script_cbor, 14_000_000, 2_000_000);
+        let (utxo_set, input) = build_script_utxo_set(&tx_input_hash, &script_hash);
+        let mut tx = Transaction::empty_with_hash(Hash32::ZERO);
+        tx.raw_cbor = Some(tx_cbor);
+        tx.body.inputs = vec![input];
+        tx.witness_set.plutus_v3_scripts = vec![script_cbor];
+        evaluate_plutus_scripts(
+            &tx,
+            &utxo_set,
+            None,
+            (14_000_000, 2_000_000),
+            &SlotConfig::preview(),
+            pv,
+        )
+    }
+
+    /// A PlutusV3 validator (program 1.0.0) that returns unit iff
+    /// `builtin #0102 amount` equals `expected`, and fails otherwise:
+    /// `\_ -> force (ifThenElse (equalsByteString (builtin #0102 amount)
+    /// expected) (delay ()) (delay error))`.
+    fn v3_bitwise_amount_validator(
+        builtin: dugite_uplc::term::BuiltinId,
+        amount: num_bigint::BigInt,
+        expected: &[u8],
+    ) -> Vec<u8> {
+        use dugite_uplc::term::{BuiltinId, Constant, Term};
+        use dugite_uplc::Program;
+        use std::rc::Rc;
+        let app = |f: Term, x: Term| Term::App(Rc::new(f), Rc::new(x));
+        let result = app(
+            app(
+                Term::Builtin(builtin),
+                Term::Const(Constant::ByteString(vec![0x01, 0x02])),
+            ),
+            Term::Const(Constant::Integer(amount)),
+        );
+        let equal = app(
+            app(Term::Builtin(BuiltinId::EqualsByteString), result),
+            Term::Const(Constant::ByteString(expected.to_vec())),
+        );
+        let choose = app(
+            app(
+                app(
+                    Term::Force(Rc::new(Term::Builtin(BuiltinId::IfThenElse))),
+                    equal,
+                ),
+                Term::Delay(Rc::new(Term::Const(Constant::Unit))),
+            ),
+            Term::Delay(Rc::new(Term::Error)),
+        );
+        let program = Program {
+            version: dugite_uplc::program::Program::version_triple(1, 0, 0),
+            term: Term::Lam(Rc::new(Term::Force(Rc::new(choose)))),
+        };
+        program.to_cbor().expect("CBOR encode failed")
+    }
+
+    #[test]
+    fn shift_rotate_amount_beyond_int64_is_valid_before_pv11_both_polarities() {
+        use crate::validation::{phase2_admission_error, ValidationError};
+        use dugite_uplc::term::BuiltinId::{RotateByteString, ShiftByteString};
+
+        // The four node-diversity vectors: 2^128 + 1, positive and negative.
+        let big = (num_bigint::BigInt::from(1u8) << 128u32) + 1u8;
+        let cases = [
+            (ShiftByteString, big.clone(), [0x00u8, 0x00], [0x61u8; 32]),
+            (ShiftByteString, -big.clone(), [0x00, 0x00], [0x62u8; 32]),
+            (RotateByteString, big.clone(), [0x02, 0x04], [0x63u8; 32]),
+            (RotateByteString, -big, [0x00, 0x81], [0x64u8; 32]),
+        ];
+        for (builtin, amount, expected, input) in cases {
+            let script = v3_bitwise_amount_validator(builtin, amount.clone(), &expected);
+
+            // PV10 (variant C): the amount is an Integer; the script passes.
+            let pv10 = eval_v3_script_at(script.clone(), input, 10);
+            assert!(
+                pv10.is_ok(),
+                "{builtin:?} {amount} as PlutusV3 at PV10 must pass: {pv10:?}"
+            );
+            assert!(phase2_admission_error(true, &pv10).is_none());
+            assert!(matches!(
+                phase2_admission_error(false, &pv10),
+                Some(ValidationError::IsValidTagMismatch {
+                    declared: false,
+                    evaluated: true
+                })
+            ));
+
+            // Control: the validator checks the RESULT, not just that the
+            // builtin returned — a wrong expected value fails at PV10.
+            let wrong = v3_bitwise_amount_validator(builtin, amount.clone(), &[0xFF, 0xFF]);
+            assert!(
+                matches!(
+                    eval_v3_script_at(wrong, input, 10),
+                    Err(PlutusError::EvalFailed(_))
+                ),
+                "{builtin:?} {amount}: a wrong expected result must fail at PV10"
+            );
+
+            // PV11 (variant E): the amount is an Int; outside Int64 fails.
+            let pv11 = eval_v3_script_at(script, input, 11);
+            assert!(
+                matches!(pv11, Err(PlutusError::EvalFailed(_))),
+                "{builtin:?} {amount} as PlutusV3 at PV11 must fail: {pv11:?}"
+            );
+            assert!(matches!(
+                phase2_admission_error(true, &pv11),
+                Some(ValidationError::ScriptFailed(_))
+            ));
+            assert!(phase2_admission_error(false, &pv11).is_none());
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // Test: CostModels CBOR encoding roundtrip
     //
     // Verifies that CostModels::to_cbor() produces valid CBOR that can be
