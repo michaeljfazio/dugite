@@ -1156,18 +1156,39 @@ fn apply_sub_transactions(
         // `applyWithdrawals` subtracts the amount (`State/Account.hs:288-291`);
         // it does not drain the account. The batch-wide total is also bounded
         // by the ORIGINAL balance in Phase 1 (`validateBatchWithdrawals`, #1507).
-        let mut exceeded: Vec<String> = Vec::new();
+        // Summed per CREDENTIAL: two reward addresses of one credential
+        // (differing only in the network nibble) draw on one balance. Phase 1
+        // refuses the wrong-network one (`SubWrongNetworkWithdrawal`), but this
+        // path must not depend on that.
+        let mut per_credential: std::collections::BTreeMap<Hash32, u64> =
+            std::collections::BTreeMap::new();
         for (reward_account, amount) in &sub.withdrawals {
             let Some(key) = reward_account_bytes_to_typed_hash32(reward_account) else {
                 continue;
             };
+            let total = per_credential.entry(key).or_insert(0);
+            *total = total.checked_add(amount.0).ok_or_else(|| {
+                LedgerError::InvalidTransaction(format!(
+                    "SubWithdrawalAmountsExceedAccountBalances: sub-tx {} of parent {} \
+                     withdraws more than 2^64 lovelace from {} — aborting the ENTIRE \
+                     top-level tx",
+                    sub.tx_id.to_hex(),
+                    tx.hash.to_hex(),
+                    key.to_hex()
+                ))
+            })?;
+        }
+        let mut exceeded: Vec<String> = Vec::new();
+        let mut new_balances: Vec<(Hash32, u64)> = Vec::new();
+        for (key, withdrawn) in &per_credential {
             let balance = working_certs
                 .reward_accounts
-                .get(&key)
+                .get(key)
                 .map(|l| l.0)
                 .unwrap_or(0);
-            if amount.0 > balance {
-                exceeded.push(format!("{}: {} > {balance}", key.to_hex(), amount.0));
+            match balance.checked_sub(*withdrawn) {
+                Some(rest) => new_balances.push((*key, rest)),
+                None => exceeded.push(format!("{}: {withdrawn} > {balance}", key.to_hex())),
             }
         }
         if !exceeded.is_empty() {
@@ -1180,11 +1201,9 @@ fn apply_sub_transactions(
             )));
         }
         validate_direct_deposits_registration(&envelope, &working_certs)?;
-        for (reward_account, amount) in &sub.withdrawals {
-            if let Some(key) = reward_account_bytes_to_typed_hash32(reward_account) {
-                if let Some(balance) = working_certs.reward_accounts.get_mut(&key) {
-                    balance.0 -= amount.0;
-                }
+        for (key, rest) in new_balances {
+            if let Some(balance) = working_certs.reward_accounts.get_mut(&key) {
+                balance.0 = rest;
             }
         }
         apply_direct_deposits(&envelope, &mut working_certs);

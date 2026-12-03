@@ -537,3 +537,104 @@ fn phase1_refuses_a_balanced_double_spend() {
         "got: {err}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Two reward addresses of one credential (network nibble aliasing)
+// ---------------------------------------------------------------------------
+
+/// The testnet reward address of `script_cred()`: same credential, other network.
+fn reward_addr_testnet() -> Vec<u8> {
+    let mut a = vec![0xf0];
+    a.extend_from_slice(lock_hash().as_bytes());
+    a
+}
+
+/// The account holds 3 ADA. One sub-transaction withdraws 3 ADA from `f1‖h` and 3
+/// from `f0‖h` (the same credential) and outputs the 6 plus its 5 ADA input. Haskell
+/// refuses the testnet address (`SubWrongNetworkWithdrawal`, `Rules/SubUtxo.hs:261`);
+/// with no network configured here, the per-credential batch cap refuses it. Before
+/// the fix the apply path subtracted 6 from 3 (a debug-build panic, a wrap to ~2^64
+/// lovelace in release).
+fn aliased_withdrawals() -> Transaction {
+    let mut a = sub(vec![txin(A_INPUT)], vec![recipient(11_000_000)]);
+    a.withdrawals = BTreeMap::from([
+        (reward_addr(), Lovelace(REWARD_BALANCE)),
+        (reward_addr_testnet(), Lovelace(REWARD_BALANCE)),
+    ]);
+    dijkstra(vec![recipient(8_000_000)], vec![a])
+}
+
+#[test]
+fn aliased_reward_addresses_cannot_withdraw_a_balance_twice_through_apply() {
+    let err = refused(
+        Era::Dijkstra,
+        aliased_withdrawals(),
+        "an aliased double withdrawal must be refused",
+    );
+    eprintln!("aliased withdrawals refused with: {err}");
+    assert!(
+        err.contains("WithdrawalsExceedAccountBalance") && err.contains("6000000, 3000000"),
+        "got: {err}"
+    );
+}
+
+fn phase1_with_state(tx: &Transaction) -> Result<(), String> {
+    let mut params = ProtocolParameters::mainnet_defaults();
+    params.protocol_version_major = 12;
+    params.key_deposit = Lovelace(KEY_DEPOSIT);
+    params.drep_deposit = Lovelace(DREP_DEPOSIT);
+    let mut utxo = dugite_ledger::utxo::UtxoSet::new();
+    for (input, output) in original_utxo() {
+        utxo.insert(input, output);
+    }
+    let accounts = std::collections::HashMap::from([(
+        script_cred().to_typed_hash32(),
+        Lovelace(REWARD_BALANCE),
+    )]);
+    let ctx = dugite_ledger::validation::ValidationContext::new()
+        .with_reward_accounts(accounts)
+        .with_network(NetworkId::Mainnet);
+    dugite_ledger::validation::validate_transaction_with_context(
+        tx, &utxo, &params, 1, 600, None, ctx,
+    )
+    .map_err(|errors| format!("{errors:?}"))
+}
+
+/// The same probe through Phase 1 alone (mempool admission), with the node's
+/// network and the account state: `SubWrongNetworkWithdrawal` naming the testnet
+/// address, and the per-credential batch cap.
+#[test]
+fn phase1_refuses_aliased_reward_addresses() {
+    let err = phase1_with_state(&aliased_withdrawals()).expect_err("Phase 1 must refuse");
+    eprintln!("aliased withdrawals in Phase 1: {err}");
+    let testnet_hex: String = reward_addr_testnet()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert!(
+        err.contains("rule: \"SubWrongNetworkWithdrawal\"") && err.contains(&testnet_hex),
+        "got: {err}"
+    );
+    assert!(
+        err.contains("WithdrawalsExceedAccountBalance"),
+        "got: {err}"
+    );
+}
+
+/// Under `is_valid = false`, SUBUTXO leaves the UTxO untouched
+/// (`Rules/SubUtxo.hs:266-279`), so a sub-tx spending the top level's input is not
+/// a double spend: no `BadInputsUTxO` / `SubBadInputsUTxO`.
+#[test]
+fn phase1_is_valid_false_has_no_cross_level_double_spend() {
+    let a = sub(vec![txin(TOP_INPUT)], vec![recipient(10_000_000)]);
+    let mut tx = dijkstra(vec![recipient(8_000_000)], vec![a]);
+    let valid = phase1(&tx).expect_err("is_valid = true: the top level double-spends");
+    assert!(valid.contains("rule: \"BadInputsUTxO\""), "got: {valid}");
+    tx.is_valid = false;
+    if let Err(err) = phase1(&tx) {
+        assert!(
+            !err.contains("BadInputsUTxO"),
+            "is_valid = false spends nothing: {err}"
+        );
+    }
+}

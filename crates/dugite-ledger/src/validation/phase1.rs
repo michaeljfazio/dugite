@@ -1016,6 +1016,7 @@ pub(super) fn dijkstra_batch_balance(
 pub(super) fn dijkstra_batch_input_checks(
     tx: &Transaction,
     utxo_set: &dyn UtxoLookup,
+    node_network: Option<dugite_primitives::network::NetworkId>,
     errors: &mut Vec<ValidationError>,
 ) {
     use dugite_primitives::transaction::TransactionInput;
@@ -1053,6 +1054,16 @@ pub(super) fn dijkstra_batch_input_checks(
                 });
             }
         }
+        if let Some(net) = node_network {
+            sub_tx_network_checks(sub, net, errors);
+        }
+        // SUBUTXO changes the accumulator only for an `is_valid = true`
+        // transaction (`Rules/SubUtxo.hs:266-279`: `if isValid then ...
+        // updateUTxOStateNoFees ... else pure utxoState`). Under `false` no
+        // level spends anything, so no level can double-spend.
+        if !tx.is_valid {
+            continue;
+        }
         for input in &sub.inputs {
             created.remove(input);
             spent.insert(input.clone());
@@ -1076,6 +1087,76 @@ pub(super) fn dijkstra_batch_input_checks(
             inputs: double_spent.iter().map(|i| i.to_string()).collect(),
             against: "the UTxO after the sub-transactions",
         });
+    }
+}
+
+/// A sub-transaction's network tests in SUBUTXO, in Haskell's order.
+/// cardano-ledger a88b60bdcf32, `Rules/SubUtxo.hs:259-263`:
+///
+/// ```haskell
+/// netId <- liftSTS $ asks networkId
+/// runTestOnSignal $ Shelley.validateWrongNetwork netId allOutputs
+/// runTestOnSignal $ Shelley.validateWrongNetworkWithdrawal netId txBody
+/// runTestOnSignal $ validateWrongNetworkInDirectDeposit netId txBody
+/// runTestOnSignal $ Alonzo.validateWrongNetworkInTxBody netId txBody
+/// ```
+///
+/// The withdrawal test is what keeps two reward addresses of one credential
+/// (`f0‖h` and `f1‖h`) out of a batch: `validateBatchWithdrawals` keys by
+/// address. Each failure carries the offending set, as Haskell's do.
+fn sub_tx_network_checks(
+    sub: &dugite_primitives::transaction::SubTransaction,
+    net: dugite_primitives::network::NetworkId,
+    errors: &mut Vec<ValidationError>,
+) {
+    use dugite_primitives::network::NetworkId;
+    let header_net = |bytes: &[u8]| {
+        bytes.first().map(|h| {
+            if h & 0x01 == 0 {
+                NetworkId::Testnet
+            } else {
+                NetworkId::Mainnet
+            }
+        })
+    };
+    let wrong_outputs: Vec<String> = sub
+        .outputs
+        .iter()
+        .filter(|o| o.address.network_id().is_some_and(|n| n != net))
+        .map(|o| to_hex_bytes(&o.address.to_bytes()))
+        .collect();
+    let wrong_withdrawals: Vec<String> = sub
+        .withdrawals
+        .keys()
+        .filter(|a| header_net(a).is_some_and(|n| n != net))
+        .map(|a| to_hex_bytes(a))
+        .collect();
+    let wrong_deposits: Vec<String> = sub
+        .direct_deposits
+        .keys()
+        .filter(|a| header_net(a).is_some_and(|n| n != net))
+        .map(|a| to_hex_bytes(a))
+        .collect();
+    let expected_id: u8 = if net == NetworkId::Mainnet { 1 } else { 0 };
+    let wrong_body: Vec<String> = sub
+        .network_id
+        .filter(|id| *id != expected_id)
+        .map(|id| vec![id.to_string()])
+        .unwrap_or_default();
+    for (rule, items) in [
+        ("SubWrongNetwork", wrong_outputs),
+        ("SubWrongNetworkWithdrawal", wrong_withdrawals),
+        ("SubWrongNetworkInDirectDeposit", wrong_deposits),
+        ("SubWrongNetworkInTxBody", wrong_body),
+    ] {
+        if !items.is_empty() {
+            errors.push(ValidationError::DijkstraSubWrongNetwork {
+                rule,
+                sub_tx: sub.tx_id.to_hex(),
+                expected: net,
+                items,
+            });
+        }
     }
 }
 
@@ -1113,24 +1194,29 @@ pub(super) fn dijkstra_batch_withdrawals(
     let Some(accounts) = reward_accounts else {
         return;
     };
-    let mut all: BTreeMap<&Vec<u8>, u128> = BTreeMap::new();
+    // Summed per CREDENTIAL, not per address. Haskell keys by address, and
+    // two addresses of one credential differ only in the network nibble, so
+    // one of them always fails the network test. Keying by credential means
+    // such aliasing can never sum past the balance even where that test does
+    // not run (a caller with no configured network).
+    let mut all: BTreeMap<Hash32, (&Vec<u8>, u128)> = BTreeMap::new();
     let levels = std::iter::once(&tx.body.withdrawals)
         .chain(tx.body.sub_transactions.iter().map(|s| &s.withdrawals));
     for withdrawals in levels {
         for (addr, amount) in withdrawals {
-            *all.entry(addr).or_insert(0) += amount.0 as u128;
+            let Some(cred) = extract_reward_credential(addr) else {
+                continue;
+            };
+            all.entry(cred.to_typed_hash32()).or_insert((addr, 0)).1 += amount.0 as u128;
         }
     }
     let exceeded: Vec<(String, u64, u64)> = all
         .into_iter()
-        .filter_map(|(addr, withdrawn)| {
-            let balance = extract_reward_credential(addr)
-                .and_then(|cred| accounts.get(&cred.to_typed_hash32()))
-                .map(|l| l.0)
-                .unwrap_or(0);
+        .filter_map(|(key, (addr, withdrawn))| {
+            let balance = accounts.get(&key).map(|l| l.0).unwrap_or(0);
             (withdrawn > balance as u128).then(|| {
                 (
-                    addr.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                    to_hex_bytes(addr),
                     withdrawn.min(u64::MAX as u128) as u64,
                     balance,
                 )
@@ -2214,7 +2300,7 @@ pub(super) fn run_phase1_rules(
     // (SUBLEDGERS), the top level's double-spend test, then
     // `validateBatchWithdrawals` (`Utxo.hs:396, 404`).
     if tx.era >= Era::Dijkstra {
-        dijkstra_batch_input_checks(tx, utxo_set, errors);
+        dijkstra_batch_input_checks(tx, utxo_set, node_network, errors);
         dijkstra_batch_withdrawals(tx, reward_accounts, errors);
     }
     let dijkstra_balance = if tx.era >= Era::Dijkstra && inputs_resolved(errors) {

@@ -1915,6 +1915,23 @@ pub enum ValidationError {
         /// offending account.
         exceeded: Vec<(String, u64, u64)>,
     },
+    /// Dijkstra SUBUTXO network failures (`SubWrongNetwork`,
+    /// `SubWrongNetworkWithdrawal`, `SubWrongNetworkInDirectDeposit`,
+    /// `SubWrongNetworkInTxBody`): the offending addresses, reward accounts or
+    /// body network id of one sub-transaction.
+    ///
+    /// Reference: cardano-ledger a88b60bdcf32, `Rules/SubUtxo.hs:259-263`.
+    #[error("{rule} {expected:?} {items:?} (sub-tx {sub_tx})")]
+    DijkstraSubWrongNetwork {
+        /// The SUBUTXO constructor.
+        rule: &'static str,
+        /// The sub-transaction's id, hex.
+        sub_tx: String,
+        /// The node's network.
+        expected: dugite_primitives::network::NetworkId,
+        /// Offending items, hex (or the body network id).
+        items: Vec<String>,
+    },
     /// Dijkstra `SubBadInputsUTxO` (SUBUTXO tag 0) or `BadInputsUTxO` for an
     /// input another level of the same batch spent: `inputs` are not in the
     /// UTxO named by `against`.
@@ -2756,6 +2773,7 @@ impl ValidationError {
             | Self::ValueNotConserved { .. }
             | Self::WithdrawalsExceedAccountBalance { .. }
             | Self::DijkstraBatchBadInputs { .. }
+            | Self::DijkstraSubWrongNetwork { .. }
             | Self::FeeTooSmall { .. }
             | Self::OutputTooSmall { .. }
             | Self::TxTooLarge { .. }

@@ -832,6 +832,14 @@ pub fn convert_validation_error(
         VE::WithdrawalsExceedAccountBalance { exceeded } => TxValidationError::ScriptFailed {
             reason: format!("WithdrawalsExceedAccountBalance: {exceeded:?}"),
         },
+        VE::DijkstraSubWrongNetwork {
+            rule,
+            sub_tx,
+            expected,
+            items,
+        } => TxValidationError::ScriptFailed {
+            reason: format!("{rule} {expected:?} {items:?} (sub-tx {sub_tx})"),
+        },
         VE::DijkstraBatchBadInputs {
             rule,
             inputs,
@@ -1606,6 +1614,10 @@ mod tests {
             (
                 "WithdrawalsExceedAccountBalance",
                 "Dijkstra UTXO tag 24 (#1507); Dijkstra-only, no TxValidationError arm yet",
+            ),
+            (
+                "DijkstraSubWrongNetwork",
+                "Dijkstra SubWrongNetwork* (#1507); Dijkstra-only, no TxValidationError arm yet",
             ),
             (
                 "DijkstraBatchBadInputs",
