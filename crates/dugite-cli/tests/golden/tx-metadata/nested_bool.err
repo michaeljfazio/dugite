@@ -1,0 +1,2 @@
+Error: JSON schema error within the metadata item 1: {"2":[true],"a":1}
+JSON bool values are not supported.

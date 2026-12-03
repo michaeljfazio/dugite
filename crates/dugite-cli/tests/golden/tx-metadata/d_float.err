@@ -1,0 +1,2 @@
+Error: JSON schema error within the metadata item 1: {"int":2.5}
+JSON numbers must be integers. Unexpected value: 2.5

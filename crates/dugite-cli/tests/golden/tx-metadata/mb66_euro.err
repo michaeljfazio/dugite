@@ -1,0 +1,2 @@
+Error: Value out of range within the metadata item 1: "â¬â¬â¬â¬â¬â¬â¬â¬â¬â¬â¬â¬â¬â¬â¬â¬â¬â¬â¬â¬â¬â¬"
+Text string metadata value must consist of at most 64 UTF8 bytes, but it consists of 66 bytes.
