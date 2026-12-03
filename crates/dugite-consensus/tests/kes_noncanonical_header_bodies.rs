@@ -350,11 +350,12 @@ impl Fixture {
             // `decodeRecordNamed "BHeaderRaw"` and `"BHBody"`: field-reading
             vec![(vec![], Form::Indef), (vec![0], Form::Indef)]
         } else {
-            // `RecD HeaderRaw`, `RecD HeaderBody` (ungated); the operational certificate and
-            // protocol version are `CBORGroup` (`decodeRecordNamed`)
+            // `decodeRecordNamed "HeaderRaw"` and `"HeaderBody"` (cardano-protocol 0.2, node
+            // 11.2.x); the operational certificate and protocol version are `CBORGroup`
+            // (`decodeRecordNamed`) as well
             vec![
-                (vec![], Form::IndefRecD),
-                (vec![0], Form::IndefRecD),
+                (vec![], Form::Indef),
+                (vec![0], Form::Indef),
                 (vec![0, 8], Form::Indef),
                 (vec![0, 9], Form::Indef),
             ]
@@ -654,17 +655,12 @@ fn an_indefinite_vrf_certificate_is_refused() {
     }
 }
 
-/// The record forms the other decoder family uses are refused: a TPraos record is
-/// field-reading (`9f ff <fields>` fails), a Praos `RecD` record is break-first
-/// (`9f <fields> ff` fails).
+/// The break-first `RecD` form is refused in both header families: their records are
+/// field-reading (`9f ff <fields>` fails with "Excess terms in array").
 #[test]
 fn the_wrong_indefinite_record_form_is_refused() {
     for fx in all() {
-        let wrong = if fx.tpraos {
-            Form::IndefRecD
-        } else {
-            Form::Indef
-        };
+        let wrong = Form::IndefRecD;
         for p in [vec![], vec![0]] {
             let h = fx.rewrite(&fx.header, &vec![(p.clone(), wrong)]);
             decode_err(&fx, &h, &format!("{wrong:?} at {p:?}"));
@@ -741,7 +737,7 @@ fn wrap(hfc: u8, header: &[u8]) -> Vec<u8> {
 
 /// The pinned Praos `HeaderBody` has exactly ten fields in every era, Dijkstra included
 /// (`ShelleyBlock (Praos c) DijkstraEra`, ouroboros-consensus 82ecba32 `Cardano/Block.hs:256`;
-/// `RecD HeaderBody`, `Praos/BlockHeader.hs:203-216`). An 11th element (a `prevNonce`, null
+/// `decodeRecordNamed "HeaderBody" (const 10)`, `Praos/BlockHeader.hs:204-218`). An 11th element (a `prevNonce`, null
 /// or a hash) appended to an honest header would sit outside the ten-field KES message, so it
 /// must be refused at decode, under the Conway and the Dijkstra tag alike.
 #[test]

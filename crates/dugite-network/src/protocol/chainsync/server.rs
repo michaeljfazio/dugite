@@ -82,8 +82,7 @@ pub fn extract_header_for_chainsync(block_cbor: &[u8]) -> Result<Vec<u8>, String
     })?;
 
     // The exact original header bytes. A structural skip stops at the `9f ff` of a break-first
-    // `RecD` (the Praos header body in that form), so the span comes from the same
-    // version-aware measure the decoder uses.
+    // `RecD`, so the span comes from the same version-aware measure the decoder uses.
     let (header_start, header_end) = dugite_serialization::block_header_span(block_cbor)
         .ok_or_else(|| {
             format!("block CBOR (storage_era={storage_era_tag}): could not measure header")

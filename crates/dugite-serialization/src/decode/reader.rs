@@ -273,6 +273,44 @@ impl<'b> Reader<'b> {
         }
     }
 
+    /// Open a fixed-arity array that Haskell decodes with a DEFINITE size check below decoder
+    /// version 12 and as a field-reading record from 12 (`cardano-ledger-binary`):
+    ///
+    /// ```haskell
+    /// -- Decoding/DecCBOR.hs: every `DecCBOR (a, b)` / `(a, b, c)` instance
+    /// decodeTuple n body =
+    ///   ifDecoderVersionAtLeast
+    ///     (natVersion @12)
+    ///     (decodeRecordNamed "Tuple" (const n) body)
+    ///     (decodeListLenOf n *> body)
+    ///
+    /// -- Decoding/DecCBOR.hs: `DecCBOR (CertifiedVRF v a)`
+    /// (ifDecoderVersionAtLeast $ natVersion @12)
+    ///   (decodeRecordNamed "CertifiedVRF" (const 2) ..)
+    ///   (CertifiedVRF <$ enforceSize "CertifiedVRF" 2 <*> ..)
+    /// ```
+    ///
+    /// Below version 12 the array must be definite with exactly `n` elements (`decodeListLenOf`
+    /// and `enforceSize` both refuse an indefinite head); from 12 it behaves like
+    /// [`read_record_header`](Self::read_record_header) and also takes `9f <n fields> ff`.
+    /// Returns `true` when the array is indefinite, so the caller closes it with
+    /// [`close_record`](Self::close_record).
+    pub fn read_v12_record_header(
+        &mut self,
+        name: &str,
+        n: u64,
+    ) -> Result<bool, SerializationError> {
+        if self.decoder_version >= RECD_FIELD_READING_VERSION {
+            return self.read_record_header(name, n);
+        }
+        match self.read_array_header()? {
+            Some(len) if len == n => Ok(false),
+            other => Err(SerializationError::CborDecode(format!(
+                "{name}: expected array({n}), got {other:?}"
+            ))),
+        }
+    }
+
     /// Open a fixed-arity record that Haskell decodes with `RecD`. Returns `true` when the
     /// array is indefinite AND its break is still owed after the fields, so the caller
     /// closes it with [`close_record`](Self::close_record) exactly as for

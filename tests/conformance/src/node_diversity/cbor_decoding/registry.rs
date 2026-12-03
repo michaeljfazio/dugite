@@ -359,5 +359,20 @@ pub fn registry(era: CborEra) -> BTreeMap<&'static str, Codec> {
             );
         }
     }
-    m
+    // Every decoder reads at the Haskell decoder version of the era under test, as the production
+    // block and transaction decoders do (`Reader::for_era`).  The rule wrappers that take no `era`
+    // argument would otherwise read at Conway's version and refuse a Dijkstra sample for a form
+    // that version 12 accepts.
+    m.into_iter()
+        .map(|(rule, codec)| (rule, at_era(e, codec)))
+        .collect()
+}
+
+/// `codec`, with its decode and re-encode run under [`dec::with_era`] for `era`.
+fn at_era(era: Era, codec: Codec) -> Codec {
+    let Codec { decode, reencode } = codec;
+    Codec {
+        decode: Box::new(move |b| dec::with_era(era, || decode(b))),
+        reencode: Box::new(move |b| dec::with_era(era, || reencode(b))),
+    }
 }

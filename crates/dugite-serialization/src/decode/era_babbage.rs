@@ -274,8 +274,8 @@ pub(crate) fn decode_babbage_header_inner(
     r: &mut Reader<'_>,
 ) -> Result<BlockHeader, SerializationError> {
     // Babbage and Conway share the Praos header (`Cardano.Protocol.Praos.BlockHeader`:
-    // `RecD HeaderRaw`, `RecD HeaderBody`, ten fields, `CBORGroup` operational cert and
-    // protocol version), so one decoder covers both.
+    // `decodeRecordNamed "HeaderRaw"`, `decodeRecordNamed "HeaderBody"`, ten fields,
+    // `CBORGroup` operational cert and protocol version), so one decoder covers both.
     crate::decode::era_conway::decode_conway_header_inner(r, Era::Babbage)
 }
 

@@ -38,9 +38,38 @@ use crate::error::SerializationError;
 
 type Res<T> = Result<T, SerializationError>;
 
+std::thread_local! {
+    /// The era a rule-level decode is made under (see [`with_era`]).
+    static RULE_ERA: std::cell::Cell<Option<Era>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` with every rule-level decoder that takes no `era` argument reading at `era`'s Haskell
+/// decoder version, exactly as the production block and transaction decoders do for that era
+/// (`Reader::for_era`).  Several Haskell decoders change with the decoder version (the `RecD`
+/// records, the `Tuple` instance and the byte-string chunk rule all change at 12), so a bare
+/// `ex_units` decoded for a Dijkstra sample must read at version 12, not at Conway's version.
+/// Without this scope a decoder reads at the Conway version, as before.
+pub fn with_era<R>(era: Era, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Era>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RULE_ERA.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(RULE_ERA.with(|c| c.replace(Some(era))));
+    f()
+}
+
+fn rule_reader(bytes: &[u8]) -> Reader<'_> {
+    match RULE_ERA.with(std::cell::Cell::get) {
+        Some(era) => Reader::for_era(bytes, era),
+        None => Reader::new(bytes),
+    }
+}
+
 /// Run `f` on a reader over `bytes` and require that it consumes every byte.
 fn whole<T>(bytes: &[u8], f: impl FnOnce(&mut Reader<'_>) -> Res<T>) -> Res<T> {
-    let mut r = Reader::new(bytes);
+    let mut r = rule_reader(bytes);
     let value = f(&mut r)?;
     if r.position() != bytes.len() {
         return Err(SerializationError::CborDecode(format!(
@@ -317,7 +346,7 @@ pub fn redeemers(bytes: &[u8], era: Era) -> Res<Vec<Redeemer>> {
 pub fn data(bytes: &[u8]) -> Res<PlutusData> {
     whole(bytes, |r| {
         let inner = r.read_embedded_cbor_bytes()?.to_vec();
-        let mut inner_r = Reader::new(&inner);
+        let mut inner_r = rule_reader(&inner);
         conway::read_plutus_data(&mut inner_r)
     })
 }

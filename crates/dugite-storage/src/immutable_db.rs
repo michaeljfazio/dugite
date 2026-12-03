@@ -176,8 +176,8 @@ impl SecondaryEntry {
 /// Returns `(header_offset, header_size)` or `(0, 0)` if the header cannot be measured.
 fn extract_header_bounds(cbor: &[u8]) -> (u16, u16) {
     // The header is measured by `block_header_span`, not by a structural walk: a break-first
-    // `RecD` (`9f ff <fields>`, the Praos header body in that form) ends a structural walk
-    // early, which would record a truncated header size in the index.
+    // `RecD` (`9f ff <fields>`) ends a structural walk early, which would record a truncated
+    // header size in the index.
     dugite_serialization::block_header_span(cbor)
         .and_then(|(start, end)| {
             let offset = u16::try_from(start).ok()?;
@@ -4755,8 +4755,7 @@ mod tests {
     }
 
     /// The header bounds recorded in the secondary index are those of the whole header, also when
-    /// the header or its body is a break-first `RecD` (`9f ff <fields>`), which ends a structural
-    /// walk at the `9f ff`.
+    /// the header or its body is an indefinite-length record (`9f <fields> ff`).
     #[test]
     fn header_bounds_cover_the_whole_header_in_every_indefinite_form() {
         fn unhex(s: &str) -> Vec<u8> {
@@ -4779,18 +4778,9 @@ mod tests {
                     .unwrap();
             let body = &header[1..1 + body_len];
             let sig = &header[1 + body_len..];
-            let tpraos = body[0] == 0x8f;
             let fields = &body[1..];
-            let (open, close): (&[u8], &[u8]) = if tpraos {
-                (&[0x9f], &[0xff])
-            } else {
-                (&[0x9f, 0xff], &[])
-            };
-            let indef_body = if tpraos {
-                [&[0x9f][..], fields, &[0xff]].concat()
-            } else {
-                [&[0x9f, 0xff][..], fields].concat()
-            };
+            let (open, close): (&[u8], &[u8]) = (&[0x9f], &[0xff]);
+            let indef_body = [&[0x9f][..], fields, &[0xff]].concat();
             let headers = [
                 header.to_vec(),
                 [&[0x82][..], &indef_body, sig].concat(),

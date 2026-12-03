@@ -128,18 +128,16 @@ pub(crate) const OCERT_SIGMA_SIZE: usize = 64;
 /// `Sum6KES` signature.
 pub(crate) const KES_SIGNATURE_SIZE: usize = 448;
 
-/// `CertifiedVRF` (`DecCBOR.hs:568-573`): `enforceSize "CertifiedVRF" 2`, a DEFINITE
-/// array of exactly two elements, then the output (`decCBOR`, any length) and the proof
+/// `CertifiedVRF` (`DecCBOR.hs:640-653` @95b369053fd3): below decoder version 12 `enforceSize
+/// "CertifiedVRF" 2`, a DEFINITE array of exactly two elements; from 12 a field-reading
+/// `decodeRecordNamed "CertifiedVRF" (const 2)`, which also takes `9f <2 fields> ff`
+/// ([`Reader::read_v12_record_header`]). Then the output (`decCBOR`, any length) and the proof
 /// (`decodeFixedSized`, exactly [`VRF_PROOF_SIZE`] bytes).
 pub(crate) fn read_vrf_cert(r: &mut Reader<'_>) -> Result<(Vec<u8>, Vec<u8>), SerializationError> {
-    let arr_len = r.read_array_header()?;
-    if !matches!(arr_len, Some(2)) {
-        return Err(SerializationError::CborDecode(format!(
-            "vrf_cert: expected array(2), got {arr_len:?}"
-        )));
-    }
+    let indef = r.read_v12_record_header("vrf_cert", 2)?;
     let output = read_header_bytes(r)?;
     let proof = read_fixed_bytes(r, VRF_PROOF_SIZE, "vrf proof")?;
+    r.close_record(indef)?;
     Ok((output, proof))
 }
 

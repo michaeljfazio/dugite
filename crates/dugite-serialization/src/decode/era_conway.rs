@@ -346,15 +346,29 @@ pub(crate) fn decode_conway_header_inner(
     _era: Era,
 ) -> Result<BlockHeader, SerializationError> {
     // header = [header_body, kes_signature]
-    // Praos `HeaderRaw` is `RecD HeaderRaw` (cardano-protocol `Praos/BlockHeader.hs:229`) and
-    // NOT version-gated: `9f ff <header_body> <kes_signature>` is the indefinite form at every
-    // decoder version, and `9f <body> <sig> ff` is refused.
-    r.read_ungated_recd_header("conway header", 2)?;
-
-    // Haskell's Praos `HeaderBody` is `RecD HeaderBody` (`Praos/BlockHeader.hs:203-216`), also
-    // ungated: a definite array(10) (`decodeCount (RecD cn) n = decodeRecordNamed "RecD"
-    // (const n)`, `matchSize` to exactly ten), or `9f ff` with the ten fields as siblings.
     //
+    // cardano-protocol 0.2 (the package cardano-node 11.2.x requires, `cardano-node.cabal`
+    // `cardano-protocol ^>= 0.2`; `Praos/BlockHeader.hs` @95b369053fd3, lines 204-226) decodes
+    // both records as field-reading `decodeRecordNamed`, definite or indefinite, NOT `RecD`:
+    //
+    // ```haskell
+    // instance Crypto crypto => DecCBOR (HeaderBody crypto) where
+    //   decCBOR =
+    //     decodeRecordNamed "HeaderBody" (const 10) $
+    //       HeaderBody <$> decCBOR <*> ... <*> (unCBORGroup <$> decCBOR) <*> decCBOR
+    //
+    // instance Crypto crypto => DecCBOR (HeaderRaw crypto) where
+    //   decCBOR =
+    //     decodeRecordNamed "HeaderRaw" (const 2) $
+    //       HeaderRaw <$> decCBOR <*> decodeFixedSized
+    // ```
+    //
+    // So `9f <header_body> <kes_signature> ff` and a body of `9f <10 fields> ff` are accepted at
+    // every decoder version, a definite array must have exactly 2 / 10 elements, and the
+    // break-first form `9f ff <fields>` is refused (`decodeListLikeT`: "Excess terms in array").
+    // (cardano-protocol 0.1, which cardano-node 11.1.3 used, had `RecD` here.)
+    let hdr_indef = r.read_record_header("conway header", 2)?;
+
     // Dijkstra uses the same header: `ShelleyBlock (Praos c) DijkstraEra`
     // (ouroboros-consensus 82ecba32 `Cardano/Block.hs:256`) with `ShelleyProtocolHeader
     // (Praos c) = Header c` from `Cardano.Protocol.Praos.BlockHeader` (`Shelley/Protocol/
@@ -362,16 +376,7 @@ pub(crate) fn decode_conway_header_inner(
     // element is refused in every era. Accepting it would also be unsafe: the KES signature
     // covers the ten-field re-encoding, so an 11th element would be unauthenticated and anyone
     // could add, change or remove it on an honest header.
-    let body_arr = r.read_array_header()?;
-    match body_arr {
-        Some(10) => {}
-        None => r.expect_recd_break("header_body")?,
-        _ => {
-            return Err(SerializationError::CborDecode(format!(
-                "header_body: expected array(10), got {body_arr:?}"
-            )));
-        }
-    };
+    let body_indef = r.read_record_header("header_body", 10)?;
 
     // 0: block_number
     let block_number = r.read_uint()?;
@@ -393,6 +398,7 @@ pub(crate) fn decode_conway_header_inner(
     let op_cert = read_operational_cert(r)?;
     // 9: protocol_version = [major, minor]
     let protocol_version = read_protocol_version(r)?;
+    r.close_record(body_indef)?;
 
     // The header body carries no `prevNonce`: `prevNonceBlockHeaderL`
     // (`Cardano.Ledger.Dijkstra.Era`, `Era.hs:74-75`) is a lens a header type may provide, not a
@@ -405,6 +411,7 @@ pub(crate) fn decode_conway_header_inner(
 
     // KES signature (`SignedKES`, decodeFixedSized; second element of the outer array)
     let kes_signature = read_fixed_bytes(r, KES_SIGNATURE_SIZE, "kes signature")?;
+    r.close_record(hdr_indef)?;
 
     Ok(BlockHeader {
         header_hash: Hash32::ZERO, // filled in by caller after blake2b_256(raw)
@@ -2774,8 +2781,8 @@ fn read_redeemers_raw(r: &mut Reader<'_>, era: Era) -> Result<Vec<Redeemer>, Ser
             let pairs = r.read_map(
                 |r| {
                     // The map key is `decCBOR @PlutusPurposeAsIx` (`Summands`/record: definite
-                    // or indefinite). The map VALUE below is the opposite: a plain tuple
-                    // `decCBOR` = `decodeListLenOf 2`, definite-only.
+                    // or indefinite). The map VALUE below is a plain tuple `decCBOR`, which is
+                    // `decodeListLenOf 2` (definite-only) below decoder version 12.
                     let key_indef = r.read_record_header("redeemer key", 2)?;
                     let tag = read_redeemer_tag(r)?;
                     let index = r.read_uint()? as u32;
@@ -2783,14 +2790,13 @@ fn read_redeemers_raw(r: &mut Reader<'_>, era: Era) -> Result<Vec<Redeemer>, Ser
                     Ok((tag, index))
                 },
                 |r| {
-                    let val_arr = r.read_array_header()?;
-                    if !matches!(val_arr, Some(2)) {
-                        return Err(SerializationError::CborDecode(format!(
-                            "redeemer value: expected array(2), got {val_arr:?}"
-                        )));
-                    }
+                    // `(annData, exUnits) <- decCBOR` (`Alonzo/TxWits.hs`, `decodeMapRedeemers`):
+                    // a tuple, so definite-only below decoder version 12 and also `9f <2 fields>
+                    // ff` from 12 (`decodeTuple`, see `Reader::read_v12_record_header`).
+                    let indef = r.read_v12_record_header("redeemer value", 2)?;
                     let data = read_plutus_data(r)?;
                     let ex_units = read_ex_units(r)?;
+                    r.close_record(indef)?;
                     Ok((data, ex_units))
                 },
             )?;
