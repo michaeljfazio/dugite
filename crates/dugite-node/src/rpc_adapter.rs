@@ -456,7 +456,10 @@ impl LedgerContext for NodeRpcAdapter {
             system_start_unix: system_start_unix_seconds(&sg.system_start),
             security_param: sg.security_param as u32,
             epoch_length: sg.epoch_length as u32,
-            slot_length: sg.slot_length as u32,
+            // utxorpc's `slot_length` is whole seconds, as the genesis file writes it on every
+            // public network; a sub-second length truncates (its exact value is in the era
+            // summaries' `slot_length_ms`).
+            slot_length: (sg.slot_length.as_micros() / 1_000_000) as u32,
             max_lovelace_supply: sg.max_lovelace_supply,
             max_kes_evolutions: sg.max_k_e_s_evolutions as u32,
             slots_per_kes_period: sg.slots_per_k_e_s_period as u32,

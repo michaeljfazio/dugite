@@ -75,7 +75,7 @@ crossterm = "0.29"
 
 # Serialization
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 minicbor = { version = "0.26", features = ["std", "derive"] }
 hex = "0.4"
 base64 = "0.22"

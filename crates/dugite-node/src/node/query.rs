@@ -1300,7 +1300,10 @@ impl Node {
                 .collect(),
             pool_deposit: ls.epochs.protocol_params.pool_deposit.0,
             epoch_length: ls.epoch_length,
-            slot_length_secs: self.shelley_genesis.as_ref().map_or(1, |g| g.slot_length),
+            slot_length_micros: self
+                .shelley_genesis
+                .as_ref()
+                .map_or(1_000_000, |g| g.slot_length.as_micros()),
             network_magic: self.network_magic as u32,
             security_param: self.consensus.security_param,
             stake_deleg_deposits,
@@ -1408,7 +1411,7 @@ impl Node {
                     epoch_length: g.epoch_length,
                     slots_per_kes_period: g.slots_per_k_e_s_period,
                     max_kes_evolutions: g.max_k_e_s_evolutions,
-                    slot_length_micros: g.slot_length * 1_000_000,
+                    slot_length_micros: g.slot_length.as_micros(),
                     update_quorum: g.update_quorum,
                     max_lovelace_supply: g.max_lovelace_supply,
                     protocol_params: ShelleyPParamsSnapshot {

@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use dugite_ledger::SlotConfig;
 use dugite_primitives::protocol_params::ProtocolParameters;
+use dugite_primitives::time::GenesisSlotLength;
 use dugite_primitives::transaction::Rational;
 use dugite_primitives::value::Lovelace;
 use serde::Deserialize;
@@ -522,7 +523,8 @@ pub struct ShelleyGenesis {
     pub active_slots_coeff: f64,
     pub security_param: u64,
     pub epoch_length: u64,
-    pub slot_length: u64,
+    /// Exact, in microseconds; see [`GenesisSlotLength`] for the Haskell parse it reproduces.
+    pub slot_length: GenesisSlotLength,
     pub max_lovelace_supply: u64,
     pub max_k_e_s_evolutions: u64,
     pub slots_per_k_e_s_period: u64,
@@ -907,8 +909,10 @@ impl ShelleyGenesis {
         let zero_time =
             network_start_ms.saturating_add(zero_slot.saturating_mul(byron_slot_duration_ms));
 
-        // slot_length in genesis is in seconds; SlotConfig needs milliseconds.
-        let slot_length_ms = (self.slot_length * 1000) as u32;
+        // SlotConfig counts milliseconds; a genesis slot length is a whole number of them, and
+        // at most `GenesisSlotLength::MAX_MICROS`, so this conversion cannot fail.
+        let slot_length_ms = u32::try_from(self.slot_length.as_millis())
+            .expect("GenesisSlotLength is at most u32::MAX milliseconds");
 
         SlotConfig {
             zero_time,
@@ -2424,6 +2428,46 @@ mod tests {
         assert_eq!(pp.max_block_body_size, 65536);
     }
 
+    /// `slotLength` is `NominalDiffTimeMicro` in cardano-ledger (rev 95b369053fd3
+    /// `Shelley/Genesis.hs` L316, read at L506): a sub-second value loads, exactly, and the
+    /// Plutus slot configuration counts it in milliseconds. A string, the value `0`, and a length
+    /// that is not a whole millisecond are refused at load.
+    #[test]
+    fn test_parse_shelley_genesis_sub_second_slot_length() {
+        let with = |slot_length: &str| {
+            let json = format!(
+                r#"{{"networkMagic": 42, "networkId": "Testnet",
+                    "systemStart": "2022-10-25T00:00:00Z", "activeSlotsCoeff": 0.05,
+                    "securityParam": 10, "epochLength": 500, "slotLength": {slot_length},
+                    "maxLovelaceSupply": 45000000000000000, "maxKESEvolutions": 62,
+                    "slotsPerKESPeriod": 129600, "updateQuorum": 5,
+                    "protocolParams": {{"minFeeA": 44, "minFeeB": 155381,
+                        "maxBlockBodySize": 65536, "maxTxSize": 16384,
+                        "maxBlockHeaderSize": 1100, "keyDeposit": 2000000,
+                        "poolDeposit": 500000000, "eMax": 18, "nOpt": 150, "a0": 0.3,
+                        "rho": 0.003, "tau": 0.2, "minPoolCost": 340000000,
+                        "minUTxOValue": 1000000,
+                        "protocolVersion": {{"major": 6, "minor": 0}}}}}}"#
+            );
+            serde_json::from_str::<ShelleyGenesis>(&json)
+        };
+        for (text, micros, ms) in [
+            ("0.2", 200_000u64, 200u32),
+            ("0.1", 100_000, 100),
+            ("0.29", 290_000, 290),
+            // 1.001 through an f64 is 1 000 999 µs.
+            ("1.001", 1_001_000, 1_001),
+            ("1", 1_000_000, 1_000),
+        ] {
+            let g = with(text).unwrap_or_else(|e| panic!("slotLength {text}: {e}"));
+            assert_eq!(g.slot_length.as_micros(), micros, "{text}");
+            assert_eq!(g.slot_config(0, 21_600, 20_000).slot_length, ms, "{text}");
+        }
+        for text in ["\"0.2\"", "0", "-1", "0.0005", "1e1025"] {
+            assert!(with(text).is_err(), "slotLength {text} is refused");
+        }
+    }
+
     #[test]
     fn test_byron_genesis_load_with_hash() {
         // Write a temporary Byron genesis JSON file and verify load_with_hash
@@ -2936,7 +2980,7 @@ mod tests {
             active_slots_coeff: 0.05,
             security_param: 2160,
             epoch_length: 432000,
-            slot_length: 1,
+            slot_length: GenesisSlotLength::from_secs(1),
             max_lovelace_supply: 45_000_000_000_000_000,
             max_k_e_s_evolutions: 62,
             slots_per_k_e_s_period: 129600,
@@ -3050,7 +3094,7 @@ mod tests {
             active_slots_coeff: 0.05,
             security_param: 2160,
             epoch_length: 432000,
-            slot_length: slot_length_s,
+            slot_length: GenesisSlotLength::from_secs(slot_length_s),
             max_lovelace_supply: 45_000_000_000_000_000,
             max_k_e_s_evolutions: 62,
             slots_per_k_e_s_period: 129600,
