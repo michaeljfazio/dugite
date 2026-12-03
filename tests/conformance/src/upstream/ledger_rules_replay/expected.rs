@@ -75,7 +75,6 @@ pub const ISSUE_TITLES: &[(u64, &str)] = &[
     (1132, "ledger: Haskell snapshot import drops cgsDRepPulsingState, so nothing ratifies at the first Conway boundary after import"),
     (1133, "ledger: Haskell snapshot import drops cgsFuturePParams"),
     (1134, "ledger: Haskell snapshot import ignores cgsCommittee = SNothing (no-confidence)"),
-    (1192, "ledger: validator accepts a proposal whose deposit differs from ppGovActionDeposit"),
     (1194, "ledger: instant_stake keeps zero-stake entries (Haskell invariant: never zero)"),
     (1195, "ledger: DRep unregistration keeps the DRep's votes on proposals"),
     (1196, "ledger: non-myopic pool likelihoods differ from Haskell at NEWEPOCH"),
@@ -264,9 +263,11 @@ impl Expected {
 ///   keeps its votes (LEDGER); `#1196`: non-myopic likelihoods; `#1197`:
 ///   mark-snapshot delegations of zero-stake credentials; `#1198`:
 ///   `dormant_epochs`.
-/// * `#1190` / `#1191` / `#1192`: the validator accepts what Haskell rejected
-///   (resign-committee-cold cert / DRep refund / proposal deposit); keyed by
-///   vector id, because the observed result does not carry the transaction.
+/// * No `ACCEPTED_BY_DUGITE_REJECTED_BY_HASKELL` result has an issue: the last
+///   ones (#1190, #1191, and `LEDGER/test_5672`, which was attributed to #1192
+///   but was a cross-purpose proposal parent, #1223) are fixed. A new one is
+///   an error until an issue is filed for it and a rule keyed by vector id is
+///   added here (the observed result does not carry the transaction).
 ///
 /// `Ok(None)` for an `AGREED_REJECT` (no issue). `Err` for a result that fits
 /// none of these: regeneration then fails instead of inventing an issue.
@@ -276,12 +277,6 @@ pub fn issue_for(id: &str, observed: &str) -> Result<Option<String>, String> {
     }
     let has = |needle: &str| observed.contains(needle);
     let mut issues: Vec<&str> = Vec::new();
-    if observed.starts_with("ACCEPTED_BY_DUGITE_REJECTED_BY_HASKELL") {
-        match id {
-            "LEDGER/test_5672" => issues.push("#1192"),
-            _ => {}
-        }
-    }
     if has("gov:future_pparams/") {
         issues.push("#1133");
     }

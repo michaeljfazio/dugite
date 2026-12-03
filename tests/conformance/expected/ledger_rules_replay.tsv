@@ -6,7 +6,6 @@
 # issue #1132: ledger: Haskell snapshot import drops cgsDRepPulsingState, so nothing ratifies at the first Conway boundary after import
 # issue #1133: ledger: Haskell snapshot import drops cgsFuturePParams
 # issue #1134: ledger: Haskell snapshot import ignores cgsCommittee = SNothing (no-confidence)
-# issue #1192: ledger: validator accepts a proposal whose deposit differs from ppGovActionDeposit
 # issue #1194: ledger: instant_stake keeps zero-stake entries (Haskell invariant: never zero)
 # issue #1195: ledger: DRep unregistration keeps the DRep's votes on proposals
 # issue #1196: ledger: non-myopic pool likelihoods differ from Haskell at NEWEPOCH
