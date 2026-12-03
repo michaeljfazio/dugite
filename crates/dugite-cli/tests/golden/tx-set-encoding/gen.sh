@@ -130,3 +130,14 @@ build --tx-in "$(h 5)#0" --tx-in-script-file s2.plutus --tx-in-datum-file d1.jso
   --protocol-params-file pp.json --out-file "$tmp/plutus"
 part "$tmp/plutus" 0 > plutus.body
 part "$tmp/plutus" 1 > plutus.ws
+
+# One Plutus spend per language, so that key 11 (the script integrity hash)
+# covers each language view alone: V1 (legacy double-bagged key, value an
+# indefinite list inside a byte string), V2 and V3 (plain key, definite list).
+for n in 1 2 3; do
+  build --tx-in "$(h 5)#0" --tx-in-script-file "s$n.plutus" --tx-in-datum-file d1.json \
+      --tx-in-redeemer-file r1.json --tx-in-execution-units "(100,200)" \
+    --tx-in-collateral "$(h 9)#0" --tx-out "$out" --fee 200000 \
+    --protocol-params-file pp.json --out-file "$tmp/plutus-v$n"
+  part "$tmp/plutus-v$n" 0 > "plutus-v$n.body"
+done
