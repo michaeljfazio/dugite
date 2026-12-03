@@ -20,9 +20,32 @@
 use anyhow::{anyhow, bail, Result};
 use dugite_primitives::transaction::{ScriptRef, TransactionInput, TransactionOutput};
 
-/// The era whose output decoder reads a reply.  The Conway decoder accepts all three
-/// output forms, and every era a node can answer in (Babbage onwards) writes one of them.
-const REPLY_OUTPUT_ERA: u16 = 6;
+/// The output-decoder era (`decode_transaction_output`'s era id) for a reply from a node whose
+/// current era has hard-fork index `hfc_era_index` (`GetCurrentEra`).
+///
+/// cardano-cli asks the node for its current era first and decodes the UTxO reply as
+/// `UTxO era`, so each output goes through that era's own `TxOut` decoder. The decoders
+/// differ: a Dijkstra output may carry a PlutusV4 reference script, which the Conway decoder
+/// refuses (cardano-ledger 95b369053fd3 `eras/conway/impl/src/Cardano/Ledger/Conway/Scripts.hs:100-105`),
+/// and a Babbage output cannot carry PlutusV3. The ids line up with the hard-fork indices from
+/// Babbage (5) on. An era before Babbage writes only the array forms, which the Conway decoder
+/// reads as it always has.
+pub(crate) fn reply_output_era(hfc_era_index: u32) -> u16 {
+    match hfc_era_index {
+        5 => 5,
+        i if i >= 7 => 7,
+        _ => 6,
+    }
+}
+
+/// Ask the node for its current era and return the output-decoder era for its UTxO replies.
+pub(crate) async fn query_reply_output_era(client: &mut dugite_network::N2CClient) -> Result<u16> {
+    let era = client
+        .query_era()
+        .await
+        .map_err(|e| anyhow!("Failed to query the current era: {e}"))?;
+    Ok(reply_output_era(era))
+}
 
 /// One entry of a UTxO reply.
 #[derive(Debug, Clone)]
@@ -31,8 +54,9 @@ pub(crate) struct UtxoEntry {
     pub output: TransactionOutput,
 }
 
-/// Decode a full `MsgResult` UTxO reply as the N2C client returns it.
-pub(crate) fn decode_utxo_reply(raw: &[u8]) -> Result<Vec<UtxoEntry>> {
+/// Decode a full `MsgResult` UTxO reply as the N2C client returns it, reading each output
+/// with the decoder of `output_era` (see [`reply_output_era`]).
+pub(crate) fn decode_utxo_reply(raw: &[u8], output_era: u16) -> Result<Vec<UtxoEntry>> {
     let mut d = minicbor::Decoder::new(raw);
     match d.array() {
         Ok(Some(2)) => {}
@@ -84,7 +108,7 @@ pub(crate) fn decode_utxo_reply(raw: &[u8]) -> Result<Vec<UtxoEntry>> {
         let input = dugite_serialization::decode_transaction_input(key)
             .map_err(|e| anyhow!("UTxO reply: bad transaction input: {e}"))?;
         let value = item_span(&mut d, raw, "transaction output")?;
-        let output = dugite_serialization::decode_transaction_output(REPLY_OUTPUT_ERA, value)
+        let output = dugite_serialization::decode_transaction_output(output_era, value)
             .map_err(|e| anyhow!("UTxO reply: bad output for {input}: {e}"))?;
         entries.push(UtxoEntry { input, output });
     }
@@ -112,5 +136,51 @@ pub(crate) fn script_ref_size(script_ref: &ScriptRef) -> u64 {
         | ScriptRef::PlutusV2(bytes)
         | ScriptRef::PlutusV3(bytes)
         | ScriptRef::PlutusV4(bytes) => bytes.len() as u64,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `[4, [{txin: output}]]` with one output carrying `#6.24(bytes [lang, bytes(de ad be ef)])`.
+    fn reply_with_reference_script(lang: u8) -> Vec<u8> {
+        let mut v = vec![0x82, 0x04, 0x81, 0xa1, 0x82, 0x58, 0x20];
+        v.extend_from_slice(&[0xa1; 32]);
+        v.push(0x00);
+        v.extend_from_slice(&[0xa3, 0x00, 0x58, 0x1d, 0x61]);
+        v.extend_from_slice(&[0xbb; 28]);
+        v.extend_from_slice(&[0x01, 0x00, 0x03, 0xd8, 0x18, 0x47, 0x82, lang]);
+        v.extend_from_slice(&[0x44, 0xde, 0xad, 0xbe, 0xef]);
+        v
+    }
+
+    #[test]
+    fn the_reply_era_follows_the_nodes_current_era() {
+        assert_eq!(reply_output_era(5), 5);
+        assert_eq!(reply_output_era(6), 6);
+        assert_eq!(reply_output_era(7), 7);
+        // Before Babbage a node writes only the array forms.
+        assert_eq!(reply_output_era(4), 6);
+    }
+
+    /// A Dijkstra node's reply may hold a PlutusV4 reference script: it decodes under the
+    /// Dijkstra decoder and is refused by the Conway one (cardano-ledger 95b369053fd3
+    /// `eras/conway/impl/src/Cardano/Ledger/Conway/Scripts.hs:100-105`).
+    #[test]
+    fn a_dijkstra_reply_with_a_plutus_v4_reference_script_decodes_in_its_era() {
+        let raw = reply_with_reference_script(4);
+        let entries = decode_utxo_reply(&raw, reply_output_era(7)).expect("Dijkstra reply");
+        assert!(matches!(
+            entries[0].output.script_ref,
+            Some(ScriptRef::PlutusV4(_))
+        ));
+        assert_eq!(
+            script_ref_size(entries[0].output.script_ref.as_ref().unwrap()),
+            4
+        );
+        assert!(decode_utxo_reply(&raw, reply_output_era(6)).is_err());
+        // A Conway reply with a V3 script reads as before.
+        assert!(decode_utxo_reply(&reply_with_reference_script(3), reply_output_era(6)).is_ok());
     }
 }

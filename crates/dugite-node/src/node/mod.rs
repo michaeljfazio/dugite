@@ -10782,11 +10782,11 @@ impl Node {
                 // reference scripts at the live tip (without this, every imported
                 // UTxO dropped its script bytes — see #10/#495 follow-up).
                 //
-                // The Plutus language tag is era-relative in MemPack but the
-                // mapping is monotonic across all eras (Babbage/Conway/Dijkstra:
-                // 0→V1, 1→V2, 2→V3, 3→V4 — see `PlutusScript` MemPack instances in
-                // cardano-ledger), so the same mapping is byte-exact regardless of
-                // the snapshot era.
+                // The Plutus language tag maps the same way in every era (0→V1,
+                // 1→V2, 2→V3, 3→V4), but each era's `PlutusScript` MemPack instance
+                // unpacks only its own languages (Babbage 0-1, Conway 0-2, Dijkstra
+                // 0-3) and fails on any other tag, so `decode_imported_script_ref`
+                // checks the tag against the snapshot era.
                 //
                 // OPAQUE-STORE vs HARD-ERROR (#10 commit-B re-fix, path 2): the
                 // Plutus body is `PlutusBinary` (a `newtype … ShortByteString

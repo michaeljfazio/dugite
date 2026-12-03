@@ -1398,26 +1398,26 @@ fn decode_pool_params_json(decoder: &mut minicbor::Decoder) -> serde_json::Value
 /// The total reference-script size of the outputs in a UTxO reply, as the ledger counts it
 /// (`originalBytesSize` for a native script, the program bytes for a Plutus script).  Used by
 /// `query ref-script-size`.
-fn ref_scripts_size(raw: &[u8]) -> Result<u64> {
-    Ok(super::utxo_reply::decode_utxo_reply(raw)?
+fn ref_scripts_size(raw: &[u8], output_era: u16) -> Result<u64> {
+    Ok(super::utxo_reply::decode_utxo_reply(raw, output_era)?
         .iter()
         .filter_map(|entry| entry.output.script_ref.as_ref())
         .map(super::utxo_reply::script_ref_size)
         .sum())
 }
 
-fn print_utxo_result(raw: &[u8]) -> Result<()> {
-    print!("{}", format_utxo_result(raw)?);
+fn print_utxo_result(raw: &[u8], output_era: u16) -> Result<()> {
+    print!("{}", format_utxo_result(raw, output_era)?);
     Ok(())
 }
 
 /// Render a UTxO reply as `query utxo` prints it.  The reply is decoded by the shared
 /// [`super::utxo_reply::decode_utxo_reply`], which reads every output form a node sends.
-fn format_utxo_result(raw: &[u8]) -> Result<String> {
+fn format_utxo_result(raw: &[u8], output_era: u16) -> Result<String> {
     use dugite_primitives::transaction::OutputDatum;
     use std::fmt::Write as _;
 
-    let entries = super::utxo_reply::decode_utxo_reply(raw)?;
+    let entries = super::utxo_reply::decode_utxo_reply(raw, output_era)?;
     let mut out = String::new();
     // cardano-cli header: TxHash is 64 chars wide, TxIx 4 chars, Amount fills the rest
     writeln!(
@@ -1561,6 +1561,8 @@ impl QueryCmd {
                 }
 
                 let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
+                // The reply is `UTxO era` of the node's current era, as cardano-cli reads it.
+                let output_era = super::utxo_reply::query_reply_output_era(&mut client).await?;
 
                 // Collect all UTxO responses into a single raw CBOR payload.
                 // For --tx-in queries we issue a single GetUTxOByTxIn (tag 15) with all inputs;
@@ -1609,7 +1611,7 @@ impl QueryCmd {
 
                 release_and_done(&mut client).await;
 
-                print_utxo_result(&raw)?;
+                print_utxo_result(&raw, output_era)?;
                 Ok(())
             }
             QuerySubcommand::ProtocolParameters {
@@ -4030,13 +4032,14 @@ impl QueryCmd {
                 }
 
                 let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
+                let output_era = super::utxo_reply::query_reply_output_era(&mut client).await?;
                 let raw = client
                     .query_utxo_by_txin(&inputs)
                     .await
                     .map_err(|e| anyhow::anyhow!("Failed to query UTxO: {e}"))?;
                 release_and_done(&mut client).await;
 
-                let total_size = ref_scripts_size(&raw)?;
+                let total_size = ref_scripts_size(&raw, output_era)?;
 
                 if output_text {
                     let rendered = total_size.to_string();
@@ -5190,7 +5193,7 @@ mod tests {
         enc.array(2).unwrap();
         enc.u32(3).unwrap(); // not MsgResult
         enc.map(0).unwrap();
-        let err = print_utxo_result(&buf).unwrap_err();
+        let err = print_utxo_result(&buf, 6).unwrap_err();
         assert!(
             err.to_string().contains("Expected MsgResult tag 4"),
             "unexpected error: {err}"
@@ -5214,7 +5217,7 @@ mod tests {
     /// Alonzo `[address, value, datum_hash]` whose 24-entry multi-asset maps are indefinite.
     #[test]
     fn test_format_utxo_result_reads_every_output_form() {
-        let text = format_utxo_result(&reply_fixture("output_forms")).unwrap();
+        let text = format_utxo_result(&reply_fixture("output_forms"), 6).unwrap();
         let rows: Vec<&str> = text.lines().skip(2).collect();
         assert_eq!(
             rows,
@@ -5245,7 +5248,7 @@ mod tests {
     /// More than 23 UTxOs: the node writes the UTxO map in the indefinite form.
     #[test]
     fn test_format_utxo_result_reads_an_indefinite_utxo_map() {
-        let text = format_utxo_result(&reply_fixture("many_utxos")).unwrap();
+        let text = format_utxo_result(&reply_fixture("many_utxos"), 6).unwrap();
         let rows: Vec<&str> = text.lines().skip(2).collect();
         assert_eq!(rows.len(), 26);
         for (i, row) in (1..=26u64).zip(&rows) {
@@ -5266,10 +5269,10 @@ mod tests {
     #[test]
     fn test_format_utxo_result_reads_both_sides_of_the_map_threshold() {
         for (name, n) in [("utxos_23", 23usize), ("utxos_24", 24)] {
-            let text = format_utxo_result(&reply_fixture(name)).unwrap();
+            let text = format_utxo_result(&reply_fixture(name), 6).unwrap();
             assert_eq!(text.lines().skip(2).count(), n, "{name}");
         }
-        let text = format_utxo_result(&reply_fixture("same_txid")).unwrap();
+        let text = format_utxo_result(&reply_fixture("same_txid"), 6).unwrap();
         let ixs: Vec<&str> = text
             .lines()
             .skip(2)
@@ -5280,7 +5283,7 @@ mod tests {
 
     #[test]
     fn test_format_utxo_result_empty_reply_prints_only_the_header() {
-        let text = format_utxo_result(&reply_fixture("empty")).unwrap();
+        let text = format_utxo_result(&reply_fixture("empty"), 6).unwrap();
         assert_eq!(text.lines().count(), 2);
     }
 
@@ -5289,9 +5292,12 @@ mod tests {
     #[test]
     fn test_ref_scripts_size_reads_every_output_form() {
         assert_eq!(
-            ref_scripts_size(&reply_fixture("output_forms")).unwrap(),
+            ref_scripts_size(&reply_fixture("output_forms"), 6).unwrap(),
             5126
         );
-        assert_eq!(ref_scripts_size(&reply_fixture("many_utxos")).unwrap(), 0);
+        assert_eq!(
+            ref_scripts_size(&reply_fixture("many_utxos"), 6).unwrap(),
+            0
+        );
     }
 }

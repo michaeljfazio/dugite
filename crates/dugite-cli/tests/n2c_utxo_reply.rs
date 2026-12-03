@@ -33,9 +33,13 @@ fn fixture(name: &str) -> Vec<u8> {
     hex::decode(text.trim()).expect("fixture is hex")
 }
 
-/// Accept one N2C connection, run the handshake, and answer the single LocalStateQuery
-/// MsgQuery with `reply` (a full `MsgResult`).  Returns the number of queries answered.
-async fn serve_reply(listener: tokio::net::UnixListener, reply: Vec<u8>) -> usize {
+/// `MsgQuery [3, [0, [2, [1]]]]`: BlockQuery, QueryHardFork `GetCurrentEra`.
+const GET_CURRENT_ERA: [u8; 8] = [0x82, 0x03, 0x82, 0x00, 0x82, 0x02, 0x81, 0x01];
+
+/// Accept one N2C connection, run the handshake, answer `GetCurrentEra` with `era` (a
+/// hard-fork index) and the single UTxO MsgQuery with `reply` (a full `MsgResult`).  Returns
+/// the number of UTxO queries answered.
+async fn serve_reply(listener: tokio::net::UnixListener, reply: Vec<u8>, era: u8) -> usize {
     use dugite_network::protocol;
     let (stream, _) = listener.accept().await.unwrap();
     let mut mux = dugite_network::Mux::new(dugite_network::UnixBearer::new(stream), false);
@@ -70,6 +74,10 @@ async fn serve_reply(listener: tokio::net::UnixListener, reply: Vec<u8>) -> usiz
                     .unwrap();
                 sq.send(out).await.unwrap();
             }
+            TAG_QUERY if msg[..] == GET_CURRENT_ERA => {
+                // `MsgResult [4, era]`
+                sq.send(vec![0x82, 0x04, era]).await.unwrap();
+            }
             TAG_QUERY => {
                 sq.send(reply.clone()).await.unwrap();
                 answered += 1;
@@ -83,8 +91,13 @@ async fn serve_reply(listener: tokio::net::UnixListener, reply: Vec<u8>) -> usiz
     answered
 }
 
-/// Run `dugite-cli query <args>` against a server replaying `reply`; return stdout.
+/// Run `dugite-cli query <args>` against a Conway server replaying `reply`; return stdout.
 fn run_cli(reply: Vec<u8>, args: &[&str]) -> String {
+    run_cli_in_era(reply, 6, args)
+}
+
+/// As [`run_cli`], against a node whose current era has hard-fork index `era`.
+fn run_cli_in_era(reply: Vec<u8>, era: u8, args: &[&str]) -> String {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("node.socket");
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -93,7 +106,7 @@ fn run_cli(reply: Vec<u8>, args: &[&str]) -> String {
         .build()
         .unwrap();
     let listener = rt.block_on(async { tokio::net::UnixListener::bind(&socket).unwrap() });
-    let server = rt.spawn(serve_reply(listener, reply));
+    let server = rt.spawn(serve_reply(listener, reply, era));
     let output = Command::new(BIN)
         .arg("query")
         .args(args)
@@ -107,7 +120,7 @@ fn run_cli(reply: Vec<u8>, args: &[&str]) -> String {
         .block_on(async { tokio::time::timeout(std::time::Duration::from_secs(10), server).await })
         .expect("server finished")
         .expect("server task");
-    assert_eq!(answered, 1, "the CLI sent exactly one query");
+    assert_eq!(answered, 1, "the CLI sent exactly one UTxO query");
     assert!(
         output.status.success(),
         "dugite-cli query {args:?} failed: {}",
@@ -181,4 +194,35 @@ fn query_ref_script_size_counts_the_native_scripts_original_bytes() {
     );
     // The real script a5dd2449… is 5126 bytes as written on chain.
     assert_eq!(stdout.trim(), "5126");
+}
+
+/// A UTxO reply `[4, [{txin: output}]]` with one output carrying a PlutusV4 reference script
+/// (`#6.24(bytes [4, bytes(de ad be ef)])`).
+fn v4_reference_script_reply() -> Vec<u8> {
+    let mut v = vec![0x82, 0x04, 0x81, 0xa1, 0x82, 0x58, 0x20];
+    v.extend_from_slice(&[0xa1; 32]);
+    v.push(0x00);
+    v.extend_from_slice(&[0xa3, 0x00, 0x58, 0x1d, 0x61]);
+    v.extend_from_slice(&[0xbb; 28]);
+    v.extend_from_slice(&[0x01, 0x1a, 0x00, 0x1e, 0x84, 0x80]); // 2_000_000
+    v.extend_from_slice(&[
+        0x03, 0xd8, 0x18, 0x47, 0x82, 0x04, 0x44, 0xde, 0xad, 0xbe, 0xef,
+    ]);
+    v
+}
+
+/// A Dijkstra node's reply is read as `UTxO DijkstraEra`, as cardano-cli reads it: its outputs
+/// may carry a PlutusV4 reference script, which the Conway output decoder refuses
+/// (cardano-ledger 95b369053fd3 `eras/conway/impl/src/Cardano/Ledger/Conway/Scripts.hs:100-105`).
+#[test]
+fn query_against_a_dijkstra_node_reads_a_plutus_v4_reference_script() {
+    let a = format!("{}#0", "a1".repeat(32));
+    let stdout = run_cli_in_era(
+        v4_reference_script_reply(),
+        7,
+        &["ref-script-size", "--tx-in", &a, "--output-text"],
+    );
+    assert_eq!(stdout.trim(), "4");
+    let stdout = run_cli_in_era(v4_reference_script_reply(), 7, &["utxo", "--tx-in", &a]);
+    assert_eq!(stdout.lines().skip(2).count(), 1, "{stdout}");
 }

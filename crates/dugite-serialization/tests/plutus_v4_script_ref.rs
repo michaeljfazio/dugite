@@ -13,6 +13,9 @@
 //!   `eraUnsupportedLanguage` (`eras/conway/impl/src/Cardano/Ledger/Conway/Scripts.hs:100-105`),
 //!   a `fail "PlutusV4 isn't supported in the Conway era"` (`Alonzo/Scripts.hs:775-778`).
 //!   Neither branch looks at the protocol version, so the failure holds at every Conway PV.
+//! - Babbage's `mkPlutusScript` takes V1 and V2 only
+//!   (`eras/babbage/impl/src/Cardano/Ledger/Babbage/Scripts.hs:63-69`, `eraMaxLanguage =
+//!   PlutusV2`), so a Babbage output with a V3 (or V4) reference script fails the same way.
 //! - Dijkstra's `mkPlutusScript` admits V4
 //!   (`eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/Scripts.hs:492`).
 //!
@@ -29,6 +32,7 @@ const CONWAY: u16 = 6;
 const DIJKSTRA: u16 = 7;
 
 const V4_REFUSAL: &str = "PlutusV4 isn't supported in the Conway era";
+const BABBAGE_V3_REFUSAL: &str = "PlutusV3 isn't supported in the Babbage era";
 
 /// An output `{0: addr, 1: 0, 3: #6.24(bytes [lang, bytes(script)])}`.
 fn ref_script_output(lang: u8) -> Vec<u8> {
@@ -81,7 +85,7 @@ fn tx_bytes(era_id: u16, lang: u8, site: Site) -> Vec<u8> {
     v
 }
 
-/// A one-transaction block of `era_tag` (7 Conway, 8 Dijkstra), under the header of the
+/// A one-transaction block of `era_tag` (6 Babbage, 7 Conway, 8 Dijkstra), under the header of the
 /// Conway test vector.
 fn block_bytes(era_tag: u8, lang: u8, site: Site) -> Vec<u8> {
     let path = format!(
@@ -204,4 +208,48 @@ fn a_conway_witness_set_with_a_plutus_v4_key_does_not_decode() {
     tx.extend_from_slice(&[0xa1, 0x08, 0x81, 0x44, 0xde, 0xad, 0xbe, 0xef]);
     tx.extend_from_slice(&[0xf5, 0xf6]);
     assert!(decode_transaction(CONWAY, &tx).is_err());
+}
+
+/// A Babbage block whose transaction carries a V3 reference script does not decode; the same
+/// block with a V2 script does.
+#[test]
+fn a_babbage_block_with_a_plutus_v3_reference_script_does_not_decode() {
+    for site in SITES {
+        let msg = describe(decode_block(&block_bytes(6, 3, site)));
+        assert!(
+            msg.contains(BABBAGE_V3_REFUSAL),
+            "Babbage block {site:?}: expected Haskell's `eraUnsupportedLanguage` decode failure, got: {msg}"
+        );
+        let blk = decode_block(&block_bytes(6, 2, site))
+            .unwrap_or_else(|e| panic!("Babbage block {site:?} with a V2 script: {e}"));
+        assert!(matches!(
+            the_ref_script(&blk.transactions[0], site),
+            ScriptRef::PlutusV2(_)
+        ));
+    }
+}
+
+/// The Babbage transaction and standalone output decoders refuse V3 too; V1 and V2 decode.
+#[test]
+fn a_babbage_transaction_or_output_with_a_plutus_v3_reference_script_does_not_decode() {
+    for site in SITES {
+        let msg = describe(decode_transaction(BABBAGE, &tx_bytes(BABBAGE, 3, site)));
+        assert!(
+            msg.contains(BABBAGE_V3_REFUSAL),
+            "Babbage tx {site:?}: {msg}"
+        );
+        for lang in 1..=2 {
+            let r = decode_transaction(BABBAGE, &tx_bytes(BABBAGE, lang, site));
+            assert!(r.is_ok(), "Babbage tx {site:?} V{lang}: {}", describe(r));
+        }
+    }
+    let msg = describe(decode_transaction_output(BABBAGE, &ref_script_output(3)));
+    assert!(msg.contains(BABBAGE_V3_REFUSAL), "{msg}");
+    // The Conway decoder still reads V3.
+    assert!(matches!(
+        decode_transaction_output(CONWAY, &ref_script_output(3))
+            .expect("Conway output")
+            .script_ref,
+        Some(ScriptRef::PlutusV3(_))
+    ));
 }
