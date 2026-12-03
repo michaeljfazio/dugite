@@ -172,7 +172,7 @@ fn issue_assignment_follows_the_class() {
     // every issue issue_for returns has a pinned title (checked against GitHub by
     // scripts/node-diversity/check-expected-issues.sh)
     for n in [
-        1132u64, 1133, 1134, 1191, 1192, 1195, 1196, 1197, 1198,
+        1132u64, 1133, 1134, 1192, 1195, 1196, 1197, 1198,
     ] {
         assert!(
             ISSUE_TITLES.iter().any(|(m, _)| *m == n),
@@ -208,11 +208,11 @@ fn issue_assignment_follows_the_class() {
     .is_err());
     assert_eq!(
         i(
-            "LEDGER/test_6121",
+            "LEDGER/test_5672",
             "ACCEPTED_BY_DUGITE_REJECTED_BY_HASKELL validator=ok applied pre=none #a"
         )
         .as_deref(),
-        Some("#1191")
+        Some("#1192")
     );
     // a result that fits no issue is an error, never a placeholder
     assert!(issue_for("LEDGER/test_1", "STATE_MISMATCH post=pots:fees pre=none #a").is_err());

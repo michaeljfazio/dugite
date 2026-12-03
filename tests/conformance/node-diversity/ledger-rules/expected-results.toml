@@ -186,13 +186,6 @@ class = "ledger-rules: InvalidWitnessSignature degrades to the generic ConwayMem
 issue = 1140
 
 [[entry]]
-id = "00305"
-expected = "IncorrectDepositDRep"
-observed = "ValueNotConservedUTxO"
-class = "ledger-rules: ConwayDRepIncorrectRefund is not raised on the admission path"
-issue = 1156
-
-[[entry]]
 id = "00306"
 expected = "ProposalProceduresFieldNotSupported"
 observed = "unmapped:ConwayMempoolFailure (generic fallback, text: \"transaction validation failed\"; ledger: Phase2CollectError)"
