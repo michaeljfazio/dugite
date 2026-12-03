@@ -78,6 +78,6 @@
   },
   "expected_output": {
     "type": "failure",
-    "errors": ["CollateralNotFound"]
+    "errors": ["BadInputsUTxO"]
   }
 }
