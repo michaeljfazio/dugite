@@ -18,13 +18,6 @@
 # Do not edit an entry to make a number match: fix the ledger, then delete the entry.
 
 [[entry]]
-id = "00051"
-expected = "BadInputsUTxO"
-observed = "unmapped:ConwayMempoolFailure (generic fallback, text: \"transaction validation failed\"; ledger: ReferenceInputNotFound)"
-class = "ledger-rules: rules hidden behind the indefinite-map decode refusal that would still diverge (shadow run)"
-issue = 1160
-
-[[entry]]
 id = "00055"
 expected = "ConwayTxRefScriptsSizeTooBig"
 observed = "unmapped:ConwayMempoolFailure (generic fallback, text: \"transaction validation failed\"; ledger: RefScriptsSizeTooBig)"

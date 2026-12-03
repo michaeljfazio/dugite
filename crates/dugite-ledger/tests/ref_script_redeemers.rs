@@ -2280,7 +2280,7 @@ fn nothing_to_evaluate_after_a_phase1_failure_raises_only_it_in_the_mempool() {
             format!("{errors:?}"),
             format!(
                 "{:?}",
-                vec![ValidationError::InputNotFound(txin(0x77).to_string())]
+                vec![ValidationError::BadInputsUTxO(vec![txin(0x77)])]
             ),
             "{row:?}: only the Phase-1 failure, no PassedUnexpectedly"
         );
@@ -2295,7 +2295,7 @@ fn nothing_to_evaluate_after_a_phase1_failure_raises_only_it_in_apply_block() {
         let b = nothing_to_evaluate_with_unknown_input(row);
         let (ledger, r) = apply_one(&b, row);
         let e = r.expect_err(&format!("{row:?}: the block is refused"));
-        let phase1 = ValidationError::InputNotFound(txin(0x77).to_string()).to_string();
+        let phase1 = ValidationError::BadInputsUTxO(vec![txin(0x77)]).to_string();
         assert!(
             e.contains(&format!("errors: {phase1:?}")),
             "{row:?}: the block error carries exactly the Phase-1 failure: {e}"

@@ -1168,13 +1168,17 @@ pub(super) fn run_phase1_rules(
     // Deliberately NARROW: only the variants that mean a UTxO lookup did not
     // produce an entry. `ValueNotConserved` is not here — it is a RESULT of this
     // check, not a precondition for it.
-    fn inputs_resolved(errors: &[ValidationError]) -> bool {
-        !errors.iter().any(|e| {
-            matches!(
-                e,
-                ValidationError::NoInputs | ValidationError::InputNotFound(_)
-            )
-        })
+    //
+    // `spend_input_missing` is reported SEPARATELY from the error list because the
+    // bad-inputs failure is one `BadInputsUTxO` over spend ∪ collateral ∪ reference
+    // (see Rule 2): the list entry alone cannot say whether a SPEND input was among
+    // the missing ones, and only a missing spend input blocks Rules 3 / 9b. A
+    // missing collateral or reference input never did, and still does not.
+    fn inputs_resolved(errors: &[ValidationError], spend_input_missing: bool) -> bool {
+        !spend_input_missing
+            && !errors
+                .iter()
+                .any(|e| matches!(e, ValidationError::NoInputs))
     }
 
     // ------------------------------------------------------------------
@@ -1621,50 +1625,85 @@ pub(super) fn run_phase1_rules(
             body.inputs.iter().collect()
         };
 
+    // Rule 2 / 2b / 9 (missing part): ONE `BadInputsUTxO` over every input the
+    // transaction names that is absent from the UTxO.
+    //
+    // Haskell reports a single failure carrying the SET of all missing inputs
+    // (cardano-ledger-conway 1.24.0.1, rev 95b369053fd3):
+    //
+    //   Shelley/Rules/Utxo.hs:468-476
+    //     validateBadInputsUTxO utxo inputs =
+    //       failureOnNonEmptySet badInputs BadInputsUTxO
+    //       where badInputs = Set.filter (`Map.notMember` unUTxO utxo) inputs
+    //   Alonzo  (Alonzo/Rules/Utxo.hs:523-526, 544-546)
+    //     inputsAndCollateral = txins txb ∪ collateral txb
+    //     runTest $ Shelley.validateBadInputsUTxO utxo inputsAndCollateral
+    //   Babbage (Babbage/Rules/Utxo.hs:364, 388-390; Conway reuses it through
+    //            `babbageUtxoValidation`, Conway/Rules/Utxo.hs:250-254)
+    //     allInputs = txBody ^. allInputsTxBodyF
+    //       -- inputs ∪ collateral ∪ reference (Babbage/TxBody.hs:230-235)
+    //     runTest $ Shelley.validateBadInputsUTxO utxo allInputs
+    //
+    // Shelley / Allegra / Mary check the spend inputs only: their bodies carry no
+    // collateral or reference field, so the union below degenerates to the spend
+    // set for them (the decoders never populate the other two).
+    //
+    // A bare `runTest`: not gated on scripts, redeemers or `isValid`. The
+    // collateral-specific predicates (`feesOK`) ARE gated on a non-empty redeemer
+    // map and see `Map.restrictKeys utxo collateral`, which silently drops a
+    // missing input, so they can never be what reports it. dugite used to look
+    // collateral up only inside `check_collateral`, which runs for Plutus
+    // transactions, so a native-script (or script-free) transaction naming an
+    // absent collateral input was accepted.
+    //
+    // The failure is a `Set TxIn`, so an input that is both spent and named as
+    // collateral (or reference) appears ONCE, and the members are ordered by
+    // `(TxId bytes, index)`. Emitting one failure per missing input, as dugite
+    // did, put several `BadInputsUTxO` items in the reply where cardano-node
+    // sends one.
+    //
+    // The verdict is unchanged (any missing input rejects the transaction). What
+    // still differs by input KIND is the effect on the OTHER rules: only a missing
+    // SPEND input blocks Rules 3 / 9b through `inputs_resolved`; a missing
+    // collateral or reference input never did. `spend_input_missing` carries that
+    // distinction now that the list entry no longer does.
     let mut input_value: u128 = 0;
+    let mut spend_input_missing = false;
+    let mut missing_inputs: std::collections::BTreeSet<
+        &dugite_primitives::transaction::TransactionInput,
+    > = std::collections::BTreeSet::new();
     for input in distinct_inputs.iter().copied() {
         match utxo_set.lookup(input) {
             Some(output) => {
                 input_value += output.value.coin.0 as u128;
             }
             None => {
-                errors.push(ValidationError::InputNotFound(input.to_string()));
+                spend_input_missing = true;
+                missing_inputs.insert(input);
             }
         }
     }
-
-    // Rule 2b: every COLLATERAL input must exist in the UTxO, UNCONDITIONALLY.
-    //
-    // Haskell folds the collateral set into the same bad-inputs check as the
-    // spending inputs (cardano-ledger-conway 1.24.0.1, rev 95b369053fd3):
-    //
-    //   Alonzo  (Alonzo/Rules/Utxo.hs:523-526, 544-546)
-    //     inputsAndCollateral = Set.union (txBody ^. inputsTxBodyL)
-    //                                     (txBody ^. collateralInputsTxBodyL)
-    //     {- inputsAndCollateral = txins txb ∪ collateral txb -}
-    //     runTest $ Shelley.validateBadInputsUTxO utxo inputsAndCollateral
-    //   Babbage (Babbage/Rules/Utxo.hs:364, 388-390; Conway reuses it through
-    //            `babbageUtxoValidation`, Conway/Rules/Utxo.hs:250-254)
-    //     allInputs = txBody ^. allInputsTxBodyF   -- inputs ∪ collateral ∪ reference
-    //     {- allInputs = spendInputs txb ∪ collInputs txb ∪ refInputs txb -}
-    //     runTest $ Shelley.validateBadInputsUTxO utxo allInputs
-    //
-    // A bare `runTest`: not gated on scripts, redeemers or `isValid`. The
-    // collateral-specific predicates (`feesOK`) ARE gated on a non-empty
-    // redeemer map and see `Map.restrictKeys utxo collateral`, which silently
-    // drops a missing input — so they can never be the thing that reports it.
-    // dugite used to look collateral up only inside `check_collateral`, which
-    // runs for Plutus transactions, so a native-script (or script-free)
-    // transaction naming an absent collateral input was accepted.
-    //
-    // Deliberately NOT an `InputNotFound`: that variant gates the value
-    // conservation and witness checks through `inputs_resolved`, and Haskell
-    // still evaluates those when only a collateral input is missing (the
-    // collateral value is not part of `consumed`).
-    for col_input in super::input_set::tx_in_set(&body.collateral) {
-        if utxo_set.lookup(col_input).is_none() {
-            errors.push(ValidationError::CollateralNotFound(col_input.to_string()));
+    for input in body.collateral.iter() {
+        if utxo_set.lookup(input).is_none() {
+            missing_inputs.insert(input);
         }
+    }
+    // Rule 3b below used to run with a missing REFERENCE input pending, because that
+    // failure was raised later (Rule 9). It must stay reachable when the ONLY failure
+    // so far is a bad-inputs set made solely of reference inputs.
+    let only_reference_inputs_missing = {
+        let before = missing_inputs.len();
+        for input in body.reference_inputs.iter() {
+            if utxo_set.lookup(input).is_none() {
+                missing_inputs.insert(input);
+            }
+        }
+        before == 0 && !missing_inputs.is_empty()
+    };
+    if !missing_inputs.is_empty() {
+        errors.push(ValidationError::BadInputsUTxO(
+            missing_inputs.into_iter().cloned().collect(),
+        ));
     }
 
     // ------------------------------------------------------------------
@@ -1706,7 +1745,7 @@ pub(super) fn run_phase1_rules(
     // What this check genuinely CANNOT be computed without is resolved inputs,
     // so that — and only that — is the precondition now.
     // ------------------------------------------------------------------
-    if inputs_resolved(errors) {
+    if inputs_resolved(errors, spend_input_missing) {
         let output_value: u128 = body.outputs.iter().map(|o| o.value.coin.0 as u128).sum();
         let withdrawal_value: u128 = body.withdrawals.values().map(|l| l.0 as u128).sum();
 
@@ -1743,7 +1782,9 @@ pub(super) fn run_phase1_rules(
     // ------------------------------------------------------------------
     // Rule 3b: Multi-asset conservation
     // ------------------------------------------------------------------
-    if errors.is_empty() && (!body.mint.is_empty() || has_multi_assets_in_tx(tx, utxo_set)) {
+    if (errors.is_empty() || (only_reference_inputs_missing && errors.len() == 1))
+        && (!body.mint.is_empty() || has_multi_assets_in_tx(tx, utxo_set))
+    {
         use dugite_primitives::hash::PolicyId;
         use dugite_primitives::value::AssetName;
         use std::collections::BTreeMap;
@@ -2252,17 +2293,13 @@ pub(super) fn run_phase1_rules(
     //   `ConwayContextError::ReferenceInputsNotDisjointFromInputs` (tag 15),
     //   surfaced as a phase-2 `BadTranslation`. See dugite issue #470.
     //
-    // The `ReferenceInputNotFound` check is stable across all PVs.
+    // A MISSING reference input is reported with the other missing inputs as one
+    // `BadInputsUTxO` in Rule 2 above; only the overlap check lives here.
     // ------------------------------------------------------------------
     if !body.reference_inputs.is_empty() {
         let pv_major = params.protocol_version_major;
         let input_set: HashSet<_> = body.inputs.iter().collect();
         for ref_input in &body.reference_inputs {
-            if utxo_set.lookup(ref_input).is_none() {
-                errors.push(ValidationError::ReferenceInputNotFound(
-                    ref_input.to_string(),
-                ));
-            }
             if pv_major > 8 && pv_major < 11 && input_set.contains(ref_input) {
                 errors.push(ValidationError::ReferenceInputOverlapsInput(
                     ref_input.to_string(),
@@ -2337,7 +2374,7 @@ pub(super) fn run_phase1_rules(
     // which key or script must have signed, so unresolved inputs genuinely make
     // it uncomputable; an unrelated earlier failure does not.
     // ------------------------------------------------------------------
-    if inputs_resolved(errors) {
+    if inputs_resolved(errors, spend_input_missing) {
         // The PROVIDED witness key-hash set: `keyHashWitnessesTxWits`, the
         // union of the vkey witnesses' and the bootstrap witnesses' key hashes
         // (see `provided_witness_key_hashes`). Every requirement below is
@@ -2840,8 +2877,8 @@ mod tests {
         assert!(
             errors
                 .iter()
-                .any(|e| matches!(e, ValidationError::InputNotFound(_))),
-            "expected InputNotFound, got {errors:?}"
+                .any(|e| matches!(e, ValidationError::BadInputsUTxO(_))),
+            "expected BadInputsUTxO, got {errors:?}"
         );
     }
 
@@ -3391,7 +3428,7 @@ mod tests {
 
     // -----------------------------------------------------------------------
     // Test 14c — PV 11 with reference input NOT in UTxO: still
-    // `ReferenceInputNotFound` (this rule is stable across all PVs).
+    // `BadInputsUTxO` (this rule is stable across all PVs).
     // -----------------------------------------------------------------------
     #[test]
     fn test_ref_inputs_not_found_at_pv11() {
@@ -3406,8 +3443,8 @@ mod tests {
         assert!(
             errors
                 .iter()
-                .any(|e| matches!(e, ValidationError::ReferenceInputNotFound(_))),
-            "PV 11: expected ReferenceInputNotFound, got {errors:?}"
+                .any(|e| matches!(e, ValidationError::BadInputsUTxO(_))),
+            "PV 11: expected BadInputsUTxO, got {errors:?}"
         );
     }
 
@@ -3634,8 +3671,8 @@ mod tests {
         assert!(
             errors
                 .iter()
-                .any(|e| matches!(e, ValidationError::ReferenceInputNotFound(_))),
-            "expected ReferenceInputNotFound, got {errors:?}"
+                .any(|e| matches!(e, ValidationError::BadInputsUTxO(_))),
+            "expected BadInputsUTxO, got {errors:?}"
         );
     }
 
@@ -5073,8 +5110,8 @@ mod tests {
         assert!(
             errors
                 .iter()
-                .any(|e| matches!(e, ValidationError::ReferenceInputNotFound(_))),
-            "missing reference input must produce ReferenceInputNotFound, got {errors:?}"
+                .any(|e| matches!(e, ValidationError::BadInputsUTxO(_))),
+            "missing reference input must produce BadInputsUTxO, got {errors:?}"
         );
     }
 

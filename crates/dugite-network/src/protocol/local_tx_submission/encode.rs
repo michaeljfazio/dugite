@@ -113,29 +113,30 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
     match err {
         // ── UTxO-level failures: Ledger(1) → Utxow(0) → Utxo(tag) ──
 
-        // Tag 1: BadInputsUTxO — set of missing/bad inputs
+        // Tag 1: BadInputsUTxO — ONE failure carrying the SET of every missing input
         //
-        // A missing COLLATERAL input is the same predicate: Haskell's bad-inputs
-        // check covers `spendInputs ∪ collInputs ∪ refInputs` in one failure set
-        // (Babbage/Conway `Rules/Utxo.hs` `validateBadInputsUTxO utxo allInputs`).
-        TxValidationError::InputNotFound { input }
-        | TxValidationError::CollateralNotFound { input }
-        | TxValidationError::DuplicateInput { input } => {
-            if let Some((tx_hash, tx_ix)) = parse_tx_input(input) {
-                encode_utxo_failure(enc, 1, |enc| {
-                    // tag(258) array(1)[ [tx_hash_bytes, tx_ix] ]
-                    enc.tag(minicbor::data::Tag::new(CBOR_TAG_SET))
-                        .expect("infallible");
-                    enc.array(1).expect("infallible");
-                    enc.array(2).expect("infallible");
-                    enc.bytes(&tx_hash).expect("infallible");
-                    enc.u32(tx_ix).expect("infallible");
-                });
+        // Haskell's bad-inputs check covers `spendInputs ∪ collInputs ∪ refInputs` and
+        // reports a single `failureOnNonEmptySet` (Shelley `Rules/Utxo.hs:468-476`;
+        // Babbage/Conway `validateBadInputsUTxO utxo allInputs`). The payload is a
+        // `NonEmptySet TxIn`: `encodeSet` at PV >= 9 is tag 258 over a
+        // `variableListLenEncoding` list (definite up to 23 members, indefinite
+        // above), members in `Set TxIn` order = `(TxId bytes, index)`.
+        TxValidationError::BadInputsUTxO { inputs } => {
+            if let Some(set) = parse_tx_input_set(inputs) {
+                encode_utxo_failure(enc, 1, |enc| encode_tx_in_set(enc, &set));
             } else {
-                {
-                    tracing::debug!(err = ?err, "LocalTxSubmission: partial encode fallback");
-                    encode_mempool_fallback(enc, "transaction validation failed");
-                }
+                tracing::debug!(err = ?err, "LocalTxSubmission: partial encode fallback");
+                encode_mempool_fallback(enc, "transaction validation failed");
+            }
+        }
+
+        // Tag 1: a duplicated spend input at PV >= 9 (single-input set).
+        TxValidationError::DuplicateInput { input } => {
+            if let Some(set) = parse_tx_input_set(std::slice::from_ref(input)) {
+                encode_utxo_failure(enc, 1, |enc| encode_tx_in_set(enc, &set));
+            } else {
+                tracing::debug!(err = ?err, "LocalTxSubmission: partial encode fallback");
+                encode_mempool_fallback(enc, "transaction validation failed");
             }
         }
 
@@ -2028,6 +2029,34 @@ fn encode_gov_failure(
 /// a 32-byte hash and output index.
 ///
 /// Returns `None` if the format is invalid.
+/// Parse every `"<txid hex>#<ix>"` string into `Set TxIn` order: ascending by
+/// `(TxId bytes, index)`, each input once. `None` if any member does not parse or
+/// the set is empty (a `NonEmptySet` cannot be empty).
+fn parse_tx_input_set(inputs: &[String]) -> Option<Vec<([u8; 32], u32)>> {
+    let mut set = inputs
+        .iter()
+        .map(|i| parse_tx_input(i))
+        .collect::<Option<Vec<_>>>()?;
+    set.sort_unstable();
+    set.dedup();
+    if set.is_empty() {
+        None
+    } else {
+        Some(set)
+    }
+}
+
+/// Encode a `NonEmptySet TxIn` (already in set order) as `encodeSet` does at PV >= 9.
+fn encode_tx_in_set(enc: &mut Encoder<&mut Vec<u8>>, set: &[([u8; 32], u32)]) {
+    set_open(enc, set.len());
+    for (tx_hash, tx_ix) in set {
+        enc.array(2).expect("infallible");
+        enc.bytes(tx_hash).expect("infallible");
+        enc.u32(*tx_ix).expect("infallible");
+    }
+    set_close(enc, set.len());
+}
+
 fn parse_tx_input(s: &str) -> Option<([u8; 32], u32)> {
     let (hash_hex, idx_str) = s.rsplit_once('#')?;
     let idx: u32 = idx_str.parse().ok()?;
@@ -3398,7 +3427,9 @@ mod tests {
     fn test_encode_bad_inputs() {
         let hash_hex = "ab".repeat(32); // 32 bytes
         let input = format!("{hash_hex}#7");
-        let err = TxValidationError::InputNotFound { input };
+        let err = TxValidationError::BadInputsUTxO {
+            inputs: vec![input],
+        };
         let bytes = encode_apply_tx_err(&err, 6);
 
         let mut dec = Decoder::new(&bytes);
@@ -3427,28 +3458,124 @@ mod tests {
         assert_eq!(tx_ix, 7);
     }
 
-    /// A collateral input absent from the UTxO is Haskell's `BadInputsUTxO`
-    /// (UTXO tag 1) with the same `Set TxIn` payload as a missing spending input.
+    // ── BadInputsUTxO golden wire bytes ──────────────────────────────────────
+    //
+    // The expected bytes below are DERIVED from the encoder rules, not captured from
+    // a Haskell node (no cardano-node was run for this test):
+    //
+    //   ApplyTxErr  = array(1) [ array(2) [ era_id, array(n) [ failure.. ] ] ]
+    //   failure     = ConwayLedgerPredFailure ConwayUtxowFailure (tag 1)
+    //                   -> ConwayUtxowPredFailure UtxoFailure (tag 0)
+    //                   -> ConwayUtxoPredFailure BadInputsUTxO (tag 1) set
+    //                 i.e. 82 01 | 82 00 | 82 01 | set
+    //   set         = `encodeSet` at PV >= 9 (Binary/Encoding/Encoder.hs:479-489):
+    //                 tag(258) = d9 0102, then `variableListLenEncoding`
+    //                 (definite array up to 23 members, indefinite 9f..ff above)
+    //   TxIn        = array(2) [ bytes(32) (58 20 ..), index ]; `Set TxIn` order is
+    //                 TxId bytes, then index.
+    // The failure constructor tag 1 is Conway/Rules/Utxo.hs:327.
+
+    /// `81 82 <era 06> 81` + `82 01 82 00 82 01` (UTXOW -> UTXO -> BadInputsUTxO).
+    const BAD_INPUTS_PREFIX: &str = "81820681820182008201";
+
+    fn txin_str(byte: u8, ix: u32) -> String {
+        format!("{}#{ix}", hex::encode([byte; 32]))
+    }
+
+    /// One `TxIn` as the wire carries it: `82 5820 <32 bytes> <ix as 1-byte uint>`.
+    fn txin_wire(byte: u8, ix: u8) -> String {
+        assert!(ix < 24, "single-byte uint form only");
+        format!("825820{}{:02x}", hex::encode([byte; 32]), ix)
+    }
+
+    /// Several missing spend inputs: ONE failure, members in `(TxId, index)` order
+    /// whatever order the producer listed them in.
     #[test]
-    fn test_encode_missing_collateral_is_bad_inputs() {
-        let input = format!("{}#3", "cd".repeat(32));
-        let as_collateral = encode_apply_tx_err(
-            &TxValidationError::CollateralNotFound {
-                input: input.clone(),
+    fn golden_bad_inputs_several_missing_inputs_one_sorted_set() {
+        let bytes = encode_apply_tx_err(
+            &TxValidationError::BadInputsUTxO {
+                inputs: vec![txin_str(0x90, 1), txin_str(0x20, 7), txin_str(0x90, 0)],
             },
             6,
         );
-        let as_spend = encode_apply_tx_err(&TxValidationError::InputNotFound { input }, 6);
-        assert_eq!(as_collateral, as_spend, "same BadInputsUTxO bytes");
-        let mut dec = Decoder::new(&as_collateral);
-        dec.array().unwrap();
-        dec.array().unwrap();
-        dec.u16().unwrap();
-        dec.array().unwrap();
-        assert_eq!(decode_ledger_tag(&mut dec), 1);
-        assert_eq!(decode_utxow_tag(&mut dec), 0);
-        dec.array().unwrap();
-        assert_eq!(dec.u8().unwrap(), 1, "BadInputsUTxO");
+        let expected = format!(
+            "{BAD_INPUTS_PREFIX}d9010283{}{}{}",
+            txin_wire(0x20, 7),
+            txin_wire(0x90, 0),
+            txin_wire(0x90, 1)
+        );
+        assert_eq!(hex::encode(&bytes), expected);
+    }
+
+    /// A missing REFERENCE input rides the same failure (a one-member set).
+    #[test]
+    fn golden_bad_inputs_missing_reference_input() {
+        let bytes = encode_apply_tx_err(
+            &TxValidationError::BadInputsUTxO {
+                inputs: vec![txin_str(0x66, 2)],
+            },
+            6,
+        );
+        let expected = format!("{BAD_INPUTS_PREFIX}d9010281{}", txin_wire(0x66, 2));
+        assert_eq!(hex::encode(&bytes), expected);
+    }
+
+    /// An input that is both spent and collateral reaches the encoder twice; a
+    /// `Set` holds it once.
+    #[test]
+    fn golden_bad_inputs_spend_and_collateral_input_listed_once() {
+        let bytes = encode_apply_tx_err(
+            &TxValidationError::BadInputsUTxO {
+                inputs: vec![txin_str(0x50, 0), txin_str(0x50, 0)],
+            },
+            6,
+        );
+        let expected = format!("{BAD_INPUTS_PREFIX}d9010281{}", txin_wire(0x50, 0));
+        assert_eq!(hex::encode(&bytes), expected);
+    }
+
+    /// `variableListLenEncoding`: a set of 24 members is an INDEFINITE array
+    /// (`9f .. ff`), 23 is still definite (`97`).
+    #[test]
+    fn golden_bad_inputs_set_length_threshold() {
+        let members = |n: u8| -> Vec<String> { (0..n).map(|i| txin_str(i, 0)).collect() };
+        let wire = |n: u8| -> String { (0..n).map(|i| txin_wire(i, 0)).collect() };
+
+        let bytes = encode_apply_tx_err(
+            &TxValidationError::BadInputsUTxO {
+                inputs: members(23),
+            },
+            6,
+        );
+        assert_eq!(
+            hex::encode(&bytes),
+            format!("{BAD_INPUTS_PREFIX}d9010297{}", wire(23))
+        );
+
+        let bytes = encode_apply_tx_err(
+            &TxValidationError::BadInputsUTxO {
+                inputs: members(24),
+            },
+            6,
+        );
+        assert_eq!(
+            hex::encode(&bytes),
+            format!("{BAD_INPUTS_PREFIX}d901029f{}ff", wire(24))
+        );
+    }
+
+    /// A set that cannot be encoded faithfully degrades to the generic failure
+    /// rather than a malformed `BadInputsUTxO`.
+    #[test]
+    fn bad_inputs_unparseable_or_empty_falls_back() {
+        for inputs in [vec![], vec!["not-an-input".to_string()]] {
+            let bytes = encode_apply_tx_err(&TxValidationError::BadInputsUTxO { inputs }, 6);
+            assert!(
+                !hex::encode(&bytes).starts_with(&format!("{BAD_INPUTS_PREFIX}d90102")),
+                "must fall back, got {}",
+                hex::encode(&bytes)
+            );
+        }
     }
 
     #[test]
