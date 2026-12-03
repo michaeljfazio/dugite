@@ -220,6 +220,21 @@ async fn bridge_reapplies_immutable_blocks_without_validation() {
 async fn ledger_behind_by_seven() -> (Harness, u64) {
     let mut h = Harness::new_with(PV, 2, dugite_storage::StorageConfig::default()).await;
     h.node.volatile_retain_override = Some(2);
+    // The harness opens its ChainDB with the default k (no Byron genesis), so a
+    // k-deep flush from the ChainDB tip would move nothing on this 12-block
+    // chain and an ungated flush would pass these tests vacuously. Reopen it
+    // with k = 2, the consensus k, as a node does from its Byron genesis.
+    {
+        let path = h.dir.path().join("chain-db-k2");
+        let db = dugite_storage::ChainDB::open_with_config(
+            &path,
+            &dugite_storage::StorageConfig::default().immutable,
+            2,
+        )
+        .expect("open ChainDB with k = 2");
+        *h.node.chain_db.write().await = db;
+    }
+    assert_eq!(h.node.chain_db.read().await.security_param_k(), 2);
     let mut tip = h.bootstrap(Era::Conway, PV).await;
     let mut b3_slot = 0;
     for n in 2..=5u64 {
@@ -263,9 +278,12 @@ async fn flush_keeps_k_blocks_under_the_ledger_tip() {
     let (mut h, b3_slot) = ledger_behind_by_seven().await;
     h.node.run_background_maintenance().await;
     let imm = immutable_slot(&h).await;
-    assert!(
-        imm.is_none_or(|s| s <= b3_slot),
-        "the runtime flush went past ledger tip - k: {imm:?} (B3 is {b3_slot})"
+    // Ledger tip B5, ChainDB tip B12, k = 2: lag 7 + k = 9 blocks retained,
+    // so the ImmutableDB ends exactly at B3 (ledger tip - k).
+    assert_eq!(
+        imm,
+        Some(b3_slot),
+        "the runtime flush must end exactly at ledger tip - k (B3 is {b3_slot})"
     );
 }
 
@@ -275,9 +293,12 @@ async fn shutdown_flush_keeps_k_blocks_under_the_ledger_tip() {
     let (h, b3_slot) = ledger_behind_by_seven().await;
     h.node.flush_chain_db_for_shutdown().await;
     let imm = immutable_slot(&h).await;
-    assert!(
-        imm.is_none_or(|s| s <= b3_slot),
-        "the shutdown flush went past ledger tip - k: {imm:?} (B3 is {b3_slot})"
+    // Ledger tip B5, ChainDB tip B12, k = 2: lag 7 + k = 9 blocks retained,
+    // so the ImmutableDB ends exactly at B3 (ledger tip - k).
+    assert_eq!(
+        imm,
+        Some(b3_slot),
+        "the shutdown flush must end exactly at ledger tip - k (B3 is {b3_slot})"
     );
 }
 
