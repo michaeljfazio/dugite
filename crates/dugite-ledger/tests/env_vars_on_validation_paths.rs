@@ -1,29 +1,34 @@
 //! Every environment variable read by the crates that decide a verdict is on a reviewed list.
 //!
-//! A verdict (block validity, `is_valid` agreement, collateral, a decode refusal) must be a pure
-//! function of the chain and the node's configured protocol parameters: cardano-node has no
-//! environment switch on that path, so a stray variable must not be able to make this node
-//! diverge. `DUGITE_PHASE2_UNCAPPED` once lifted the per-redeemer budget cap that way.
+//! A verdict (block validity, `is_valid` agreement, collateral, a decode refusal, mempool
+//! admission) must be a pure function of the chain and the node's configured protocol
+//! parameters: cardano-node has no environment switch on that path, so a stray variable must
+//! not be able to make this node diverge. `DUGITE_PHASE2_UNCAPPED` once lifted the
+//! per-redeemer budget cap that way, silently (#1220).
 //!
 //! This scans the non-test source of the verdict-bearing crates for `env::var("NAME")` /
 //! `env::var_os("NAME")` and compares the names with `REVIEWED` in both directions: a new read
 //! fails the test until someone classifies it here, and a removed read fails it until it is
-//! dropped. A file is scanned up to its first `#[cfg(test)] mod`, and `tests.rs` files are skipped.
+//! dropped. A file is scanned up to its first `#[cfg(test)] mod`, and `tests.rs` /
+//! `*_tests.rs` files are skipped.
 //!
 //! Categories:
-//! * `Diagnostic`: output only (dump directories, timing, traces); no effect on a result.
-//! * `Performance`: sizes or thread counts; the result is the same for every value.
-//! * `VerdictEscapeHatch`: CAN change a verdict. Each is an operator-only recovery switch for a
-//!   suspected false rejection, read once per process; it must stay documented, and must never be
-//!   extended to a new variable without a review of its halt/divergence risk. Do not add one for
-//!   convenience: remove the need instead.
-
+//! * `Diagnostic`: output only (dump directories, timing, traces, logging); no effect on a
+//!   result.
+//! * `Performance`: sizes, thread counts, batching; the result is the same for every value.
+//! * `Operational`: storage, networking or shutdown behaviour that does not decide whether a
+//!   block or transaction is accepted.
+//! * `VerdictEscapeHatch`: CAN change a verdict. Each is an operator-only switch, default off,
+//!   that is read once per process and logs a WARN naming itself when it is on, so a node
+//!   running one is never silently divergent. Do not add one for convenience: remove the need
+//!   instead.
 use std::path::PathBuf;
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum Kind {
     Diagnostic,
     Performance,
+    Operational,
     VerdictEscapeHatch,
 }
 
@@ -44,6 +49,25 @@ const REVIEWED: &[(&str, Kind)] = &[
     ("DUGITE_DUMP_CTX", Kind::Diagnostic),
     ("DUGITE_DUMP_APPLIED_DIR", Kind::Diagnostic),
     ("DUGITE_DUMP_FAILED_ONLY", Kind::Diagnostic),
+    // dugite-node: the switches that change a verdict.
+    ("DUGITE_TRUSTED_CATCHUP", Kind::VerdictEscapeHatch),
+    ("DUGITE_REPLAY_LIMIT", Kind::VerdictEscapeHatch),
+    // dugite-node: everything else.
+    ("DUGITE_DEFER_PHASE2_WINDOW", Kind::Performance),
+    ("DUGITE_DEFER_PHASE2_MAX_ITEMS", Kind::Performance),
+    ("DUGITE_BLOCKFETCH_MAX_RANGE", Kind::Performance),
+    ("DUGITE_FETCHED_BLOCKS_CAP", Kind::Performance),
+    ("DUGITE_PIPELINE_DEPTH", Kind::Performance),
+    ("DUGITE_MITHRIL_DOWNLOAD_PARALLELISM", Kind::Performance),
+    ("DUGITE_LSM_WAL_DURING_SYNC", Kind::Operational),
+    ("DUGITE_NO_MAINT", Kind::Operational),
+    ("DUGITE_VOLATILE_RETAIN", Kind::Operational),
+    ("DUGITE_SHUTDOWN_DEADLINE_SECS", Kind::Operational),
+    ("DUGITE_DECODE_FAIL_DUMP", Kind::Diagnostic),
+    ("DUGITE_DUMP_DIGEST", Kind::Diagnostic),
+    ("DUGITE_DUMP_LEDGER_PROBE", Kind::Diagnostic),
+    ("DUGITE_POST_APPLY_TIMING", Kind::Diagnostic),
+    ("RUST_LOG", Kind::Diagnostic),
 ];
 
 /// Names read through a constant (`env::var(ENV_OUTPUT_DIR)`), which the textual scan cannot see.
@@ -57,6 +81,8 @@ const CRATES: &[&str] = &[
     "dugite-consensus",
     "dugite-primitives",
     "dugite-crypto",
+    "dugite-mempool",
+    "dugite-node",
 ];
 
 fn rust_files(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
@@ -104,6 +130,7 @@ fn names_in(src: &str) -> Vec<String> {
 fn every_env_var_read_on_a_validation_path_is_reviewed() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut found = std::collections::BTreeSet::new();
+    let mut production_source = String::new();
     for c in CRATES {
         let mut files = Vec::new();
         rust_files(&root.join(c).join("src"), &mut files);
@@ -116,6 +143,7 @@ fn every_env_var_read_on_a_validation_path_is_reviewed() {
             for n in names_in(&src) {
                 found.insert(n);
             }
+            production_source.push_str(&src);
         }
     }
     let reviewed: std::collections::BTreeSet<String> =
@@ -134,6 +162,25 @@ fn every_env_var_read_on_a_validation_path_is_reviewed() {
     );
     // The switch this guard was written for stays gone.
     assert!(!found.contains("DUGITE_PHASE2_UNCAPPED"));
+    // Every switch that can change a verdict announces itself: some `warn!` names it.
+    let warns: Vec<&str> = production_source
+        .match_indices("warn!(")
+        .map(|(i, _)| {
+            let mut end = (i + 600).min(production_source.len());
+            while !production_source.is_char_boundary(end) {
+                end -= 1;
+            }
+            &production_source[i..end]
+        })
+        .collect();
+    for (name, kind) in REVIEWED {
+        if *kind == Kind::VerdictEscapeHatch {
+            assert!(
+                warns.iter().any(|w| w.contains(name)),
+                "{name} can change a verdict, so it must log a WARN naming itself when it is on"
+            );
+        }
+    }
     // The constant-named reads are in files that only write dump files.
     for f in CONST_NAMED_DIAGNOSTICS {
         let hit = std::fs::read_dir(root.join("dugite-ledger/src/state"))

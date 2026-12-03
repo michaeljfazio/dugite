@@ -5,7 +5,7 @@
 //! FAIL: `PlutusLedgerApi.Common.Eval.evaluateScriptRestricting`, reached through
 //! `Cardano.Ledger.Plutus.Evaluate.evaluatePlutusRunnable`, whose `Fails` is what makes UTXOS
 //! raise `ValidationTagMismatch` for an `is_valid = true` transaction
-//! (`Alonzo/Rules/Utxos.hs` L189-221, cardano-ledger rev 95b369053fd3).
+//! (`Alonzo/Rules/Utxos.hs` L175-183 and L210-215, cardano-ledger rev 95b369053fd3).
 //!
 //! `DUGITE_PHASE2_UNCAPPED` used to lift that cap to the transaction-level budget when it was
 //! merely SET in the process environment (read in `eval_phase_two_raw_for_era`), turning the

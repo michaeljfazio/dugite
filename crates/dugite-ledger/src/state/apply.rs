@@ -49,13 +49,24 @@ const MAX_REF_SCRIPT_SIZE_PER_TX: u64 = 200 * 1024; // 200 KiB
 /// behaviour for Babbage+ blocks. `DUGITE_PHASE2_APPLY_FATAL=0` reverts to
 /// warn-and-trust as an operational escape hatch (e.g. to keep syncing past
 /// a suspected false fatality while it is reported). Read once per process
-/// for determinism.
-fn phase2_collect_fatal_enabled() -> bool {
+/// for determinism. cardano-node has no such switch, so turning it off logs a
+/// WARN the first time it is read: a verdict that differs from cardano-node's
+/// must never be silent (#1220).
+pub fn phase2_collect_fatal_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        std::env::var("DUGITE_PHASE2_APPLY_FATAL")
+        let enabled = std::env::var("DUGITE_PHASE2_APPLY_FATAL")
             .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-            .unwrap_or(true)
+            .unwrap_or(true);
+        if !enabled {
+            warn!(
+                "DUGITE_PHASE2_APPLY_FATAL is off: a fetched Babbage-or-later block whose \
+                 transaction fails Phase-2 script collection is APPLIED instead of refused. \
+                 cardano-node refuses such a block; this ledger may diverge from the chain. \
+                 Unset it for a node that judges or produces blocks."
+            );
+        }
+        enabled
     })
 }
 
