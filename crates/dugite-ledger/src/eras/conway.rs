@@ -1754,7 +1754,13 @@ pub(crate) fn apply_conway_cert(
         // Conway stake deregistration with explicit refund (cert tag 8).
         Certificate::ConwayStakeDeregistration { credential, refund } => {
             let key = credential.to_typed_hash32();
-            let stored_deposit = certs.stake_key_deposits.remove(&key).unwrap_or(refund.0);
+            // The deposit released is the one held for this credential. The
+            // declared `refund` is NOT a fallback: it is transaction input, and
+            // Phase 1 has already required it to equal the stored deposit. With
+            // none held (an unregistered credential; a registered one is refused
+            // upstream) nothing is released.
+            let _ = refund;
+            let stored_deposit = certs.stake_key_deposits.remove(&key).unwrap_or(0);
             certs.total_stake_key_deposits = certs
                 .total_stake_key_deposits
                 .saturating_sub(stored_deposit);

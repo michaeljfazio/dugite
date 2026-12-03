@@ -893,6 +893,27 @@ impl LedgerState {
                 LedgerError::EpochTransition(format!("Failed to deserialize ledger state: {e}"))
             })?;
         let mut state = LedgerState::from(snapshot);
+        // A registered stake credential must hold a deposit entry; the refund
+        // checks fail closed without one (see
+        // `CertSubState::accounts_without_deposit`). Snapshots written after a
+        // Mithril import before the importer recorded zero deposits lack the
+        // entry for exactly the accounts whose Haskell deposit is 0 (the
+        // importer skipped only `deposit == 0`; genesis staking and every
+        // certificate path have always written one). Repair those to 0 rather
+        // than refusing the snapshot, which would stop every such node from
+        // starting. A snapshot format bump would force a full chunk replay for
+        // a value that is determined exactly.
+        let missing = state.certs.accounts_without_deposit();
+        if !missing.is_empty() {
+            for key in &missing {
+                state.certs.stake_key_deposits.insert(*key, 0);
+            }
+            warn!(
+                repaired = missing.len(),
+                "Snapshot held registered stake credentials with no deposit entry; \
+                 recorded a deposit of 0 for each"
+            );
+        }
         state.utxo.utxo_set.rebuild_address_index();
         // Re-enable indexing so subsequent insert/remove operations maintain the index.
         // The #[serde(skip)] on indexing_enabled defaults to false after deserialization.

@@ -1485,19 +1485,24 @@ fn validate_sub_certificate(
                     ))
                 }
                 Some(balance) => {
-                    if let Some(stored) = certs.stake_key_deposits.get(&key) {
-                        if refund.0 != *stored {
-                            return Err(err(
-                                "SubDeleg",
-                                "RefundIncorrectDELEG",
-                                format!(
-                                    "declared refund {} != stored deposit {} for {}",
-                                    refund.0,
-                                    stored,
-                                    key.to_hex()
-                                ),
-                            ));
-                        }
+                    // `checkInvalidRefund` compares against the deposit held IN the
+                    // account (`depositAccountStateL`, `Deleg.hs` L250-251), which a
+                    // registered account always has. dugite keeps it in a second
+                    // map, so a registered credential with no entry there is a
+                    // corrupt state, and the check fails closed: expected 0, as if
+                    // nothing was deposited (#1514).
+                    let stored = certs.stake_key_deposits.get(&key).copied();
+                    if stored != Some(refund.0) {
+                        return Err(err(
+                            "SubDeleg",
+                            "RefundIncorrectDELEG",
+                            format!(
+                                "declared refund {} != stored deposit {} for {}",
+                                refund.0,
+                                stored.map_or_else(|| "(none held)".to_string(), |d| d.to_string()),
+                                key.to_hex()
+                            ),
+                        ));
                     }
                     if balance.0 > 0 {
                         return Err(err(
