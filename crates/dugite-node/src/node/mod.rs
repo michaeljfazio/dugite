@@ -1613,9 +1613,18 @@ impl Node {
                         byron_genesis_loaded = Some(genesis);
                         entries
                     }
+                    // A configured genesis that does not load is FATAL, as it is
+                    // for Shelley below and in cardano-node, which reads and
+                    // decodes every era genesis before it starts (cardano-config
+                    // 2.2.3.0 `File.hs` L326-343; any failure is thrown). This
+                    // used to `warn!` and carry on with no Byron genesis: no
+                    // security parameter, no epoch length, no initial UTxO.
                     Err(e) => {
-                        warn!("Failed to load Byron genesis: {e}");
-                        Vec::new()
+                        error!("Failed to load Byron genesis: {e:#}");
+                        return Err(e.context(format!(
+                            "failed to load the Byron genesis {}",
+                            genesis_path.display()
+                        )));
                     }
                 }
             } else {
@@ -1704,8 +1713,13 @@ impl Node {
                     genesis.apply_to_protocol_params(&mut protocol_params);
                     alonzo_genesis_loaded = Some(genesis);
                 }
+                // Fatal, as for Byron and Shelley above.
                 Err(e) => {
-                    warn!("Failed to load Alonzo genesis: {e}");
+                    error!("Failed to load Alonzo genesis: {e:#}");
+                    return Err(e.context(format!(
+                        "failed to load the Alonzo genesis {}",
+                        genesis_path.display()
+                    )));
                 }
             }
         }
@@ -1751,8 +1765,13 @@ impl Node {
                     conway_v3_cost_model = genesis.plutus_v3_cost_model.clone();
                     genesis.apply_to_protocol_params(&mut protocol_params);
                 }
+                // Fatal, as for Byron and Shelley above.
                 Err(e) => {
-                    warn!("Failed to load Conway genesis: {e}");
+                    error!("Failed to load Conway genesis: {e:#}");
+                    return Err(e.context(format!(
+                        "failed to load the Conway genesis {}",
+                        genesis_path.display()
+                    )));
                 }
             }
         }
@@ -12656,6 +12675,8 @@ mod body_size_tick_tests;
 mod byron_body_proof_tests;
 #[cfg(test)]
 mod byron_pbft_tests;
+#[cfg(test)]
+mod config_envelope_startup_tests;
 #[cfg(test)]
 mod era_history_startup_tests;
 #[cfg(test)]

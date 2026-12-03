@@ -126,6 +126,11 @@ The `--config` file follows the same JSON format as cardano-node. Key fields:
 ```
 
 Genesis file paths are resolved relative to the directory containing the config file.
+The four genesis files are required: a configuration that does not name them,
+or a `--config` path that does not exist, stops the node at startup. The
+cardano-node 11.2 `cardano-config` enveloped form (`{ "Version": 2,
+"Configuration": { "Protocol": {…}, … } }`) is read as well; see
+[Configuration](../running/configuration.md#cardano-node-112-enveloped-configs).
 
 ### Metrics
 

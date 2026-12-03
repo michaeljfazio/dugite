@@ -125,6 +125,16 @@ pub(super) fn try_build_node_for_magic(
         network_magic: Some(magic),
         ..NodeConfig::default()
     };
+    try_build_node_with_config(dir, storage, config)
+}
+
+/// `Node::new` on the database in `dir` for `config`, whose files resolve
+/// against `dir` (where `config.json` is taken to live), as `run_node` does.
+pub(super) fn try_build_node_with_config(
+    dir: &std::path::Path,
+    storage: dugite_storage::StorageConfig,
+    config: NodeConfig,
+) -> anyhow::Result<Node> {
     Node::new(NodeArgs {
         config,
         topology: Topology::default(),
