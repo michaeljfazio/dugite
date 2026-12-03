@@ -641,6 +641,44 @@ pub fn encode_auxiliary_data(aux: &AuxiliaryData) -> Vec<u8> {
     buf
 }
 
+/// Encode auxiliary data in the wire form `era` can carry.
+///
+/// Allegra and Mary carry native scripts in auxiliary data as the 2-element
+/// record `[metadata, [* native_script]]`, NOT the Alonzo `tag(259)` map:
+/// Haskell `AllegraTxAuxDataRaw` encodes as `Rec AllegraTxAuxDataRaw !> To
+/// blob !> To sp` and its decoder accepts only a map or a list, failing on
+/// anything else ("Failed to decode AuxiliaryDataRaw"), cardano-ledger
+/// 95b369053fd3 `eras/allegra/impl/src/Cardano/Ledger/Allegra/TxAuxData.hs`
+/// lines 178-210. [`encode_auxiliary_data`] is era-blind and emitted
+/// `tag(259)` for any aux carrying a script, which neither Haskell's nor
+/// dugite's Allegra/Mary decoder accepts.
+///
+/// Metadata-only auxiliary data keeps the plain metadata map in every era
+/// (both Allegra decoders accept it), and Alonzo onward is unchanged, so the
+/// bytes of every auxiliary data an era can already decode are unchanged.
+pub fn encode_auxiliary_data_for_era(aux: &AuxiliaryData, era: Era) -> Vec<u8> {
+    let allegra_family = matches!(era, Era::Allegra | Era::Mary);
+    let has_plutus = !aux.plutus_v1_scripts.is_empty()
+        || !aux.plutus_v2_scripts.is_empty()
+        || !aux.plutus_v3_scripts.is_empty();
+    if allegra_family && !aux.native_scripts.is_empty() && !has_plutus {
+        let mut buf = encode_array_header(2);
+        buf.extend(encode_metadata_map(&aux.metadata));
+        buf.extend(encode_array_open(aux.native_scripts.len()));
+        // A re-encode, allowed by `native_script_no_reencode_scan`: the scripts here have no
+        // original bytes to use. `AuxiliaryData::native_scripts` keeps no per-script bytes;
+        // a DECODED aux keeps its whole wire form in `raw_cbor`, which the block aux segment
+        // writes verbatim instead of calling this, so this only writes a locally built aux
+        // (the CLI, the fuzz round trip), as `encode_auxiliary_data`'s `tag(259)` writer does.
+        for s in &aux.native_scripts {
+            buf.extend(encode_native_script(s));
+        }
+        encode_array_close(&mut buf, aux.native_scripts.len());
+        return buf;
+    }
+    encode_auxiliary_data(aux)
+}
+
 /// Encode a transaction body as CBOR map (Conway format by default).
 ///
 /// This is a compatibility wrapper that always uses Conway-era encoding
@@ -1318,7 +1356,7 @@ fn encode_pre_dijkstra_transaction(tx: &Transaction) -> Vec<u8> {
     buf.extend(encode_witness_set_for_era(&tx.witness_set, tx.era));
     buf.extend(encode_bool(tx.is_valid));
     match &tx.auxiliary_data {
-        Some(aux) => buf.extend(encode_auxiliary_data(aux)),
+        Some(aux) => buf.extend(encode_auxiliary_data_for_era(aux, tx.era)),
         None => buf.extend(encode_null()),
     }
     buf
@@ -2111,6 +2149,127 @@ mod tests {
         assert_eq!(
             encoded[2], 0x03,
             "aux with scripts: tag byte 3 (0x03 = 259)"
+        );
+    }
+
+    /// Auxiliary data carrying a native script (and one metadata entry).
+    fn aux_with_native_script() -> AuxiliaryData {
+        let mut metadata = BTreeMap::new();
+        metadata.insert(674_u64, TransactionMetadatum::Text("msg".to_string()));
+        AuxiliaryData {
+            metadata,
+            native_scripts: vec![NativeScript::InvalidBefore(SlotNo(100))],
+            plutus_v1_scripts: vec![],
+            plutus_v2_scripts: vec![],
+            plutus_v3_scripts: vec![],
+            raw_cbor: None,
+        }
+    }
+
+    fn tx_with_aux(era: Era, aux: AuxiliaryData) -> Transaction {
+        let mut body = minimal_body();
+        // Shelley-family outputs are the legacy `[address, amount]` array.
+        body.outputs[0].is_legacy = era < Era::Alonzo;
+        Transaction {
+            hash: Hash32::ZERO,
+            era,
+            body,
+            witness_set: empty_witness_set(),
+            is_valid: true,
+            auxiliary_data: Some(aux),
+            raw_cbor: None,
+            raw_body_cbor: None,
+            raw_witness_cbor: None,
+        }
+    }
+
+    /// Allegra and Mary carry aux native scripts as `[metadata, [* script]]`
+    /// (Haskell `AllegraTxAuxDataRaw`, `Rec AllegraTxAuxDataRaw !> To blob !>
+    /// To sp`); `tag(259)` is Alonzo's form and their decoders refuse it. The
+    /// nightly fuzz crash: `encode_transaction` emitted `tag(259)` for a Mary
+    /// (and an Allegra) transaction and its own decoder rejected the bytes.
+    #[test]
+    fn allegra_and_mary_aux_scripts_encode_as_the_allegra_record() {
+        for (era, era_id) in [(Era::Allegra, 2u16), (Era::Mary, 3u16)] {
+            let tx = tx_with_aux(era, aux_with_native_script());
+            let encoded = encode_transaction(&tx);
+            let decoded = crate::decode::decode_transaction(era_id, &encoded).unwrap_or_else(|e| {
+                panic!("{era:?}: encode_transaction emitted bytes its own decoder rejects: {e}")
+            });
+            let got = decoded.auxiliary_data.expect("aux data must survive");
+            assert_eq!(got.metadata, tx.auxiliary_data.as_ref().unwrap().metadata);
+            assert_eq!(
+                got.native_scripts,
+                vec![NativeScript::InvalidBefore(SlotNo(100))],
+                "{era:?}"
+            );
+
+            // Byte-exact against Haskell's `Rec` encoding of the record:
+            // array(2) [ {674: "msg"}, [ [4, 100] ] ].
+            let expected: Vec<u8> = vec![
+                0x82, // array(2): AllegraTxAuxDataRaw
+                0xa1, 0x19, 0x02, 0xa2, 0x63, b'm', b's', b'g', // {674: "msg"}
+                0x81, 0x82, 0x04, 0x18, 0x64, // [[4, 100]]
+            ];
+            assert_eq!(
+                encode_auxiliary_data_for_era(tx.auxiliary_data.as_ref().unwrap(), era),
+                expected,
+                "{era:?}"
+            );
+            assert!(
+                encoded.ends_with(&expected),
+                "{era:?}: the standalone tx must carry the Allegra-form aux data"
+            );
+        }
+    }
+
+    /// The era-aware encoder changes nothing an era could already decode:
+    /// metadata-only aux is the plain map in every era, and Alonzo onward keeps
+    /// `tag(259)`.
+    #[test]
+    fn era_aware_aux_encoding_keeps_every_already_decodable_form() {
+        let mut metadata_only = aux_with_native_script();
+        metadata_only.native_scripts.clear();
+        for era in [
+            Era::Shelley,
+            Era::Allegra,
+            Era::Mary,
+            Era::Alonzo,
+            Era::Babbage,
+            Era::Conway,
+            Era::Dijkstra,
+        ] {
+            assert_eq!(
+                encode_auxiliary_data_for_era(&metadata_only, era),
+                encode_auxiliary_data(&metadata_only),
+                "{era:?}: metadata-only aux must stay the plain map"
+            );
+        }
+        let scripted = aux_with_native_script();
+        for era in [Era::Alonzo, Era::Babbage, Era::Conway, Era::Dijkstra] {
+            assert_eq!(
+                encode_auxiliary_data_for_era(&scripted, era),
+                encode_auxiliary_data(&scripted),
+                "{era:?}: Alonzo-onward aux must stay tag(259)"
+            );
+        }
+    }
+
+    /// The block body's aux segment (h3 preimage) re-encodes a raw-less aux in
+    /// the era of the transaction carrying it, as the standalone encoder does.
+    #[test]
+    fn block_aux_segment_uses_the_transactions_era() {
+        let mary = tx_with_aux(Era::Mary, aux_with_native_script());
+        let segment = crate::encode::encode_aux_data_segment(std::slice::from_ref(&mary));
+        let mut expected = vec![0xa1, 0x00]; // {0: ...}
+        expected.extend(encode_auxiliary_data_for_era(
+            mary.auxiliary_data.as_ref().unwrap(),
+            Era::Mary,
+        ));
+        assert_eq!(segment, expected);
+        assert_eq!(
+            segment[2], 0x82,
+            "Mary aux in a block is the Allegra record"
         );
     }
 

@@ -955,6 +955,20 @@ impl Gen<'_> {
     }
 
     pub fn native_script(&mut self, depth: u8) -> NativeScript {
+        self.native_script_for(Era::Allegra, depth)
+    }
+
+    /// A native script `era` can carry.
+    ///
+    /// Shelley's `MultiSig` has only constructors 0-3 (signature, all-of,
+    /// any-of, m-of-n): cardano-ledger 95b369053fd3
+    /// `eras/shelley/impl/src/Cardano/Ledger/Shelley/Scripts.hs` `data
+    /// MultiSigRaw`, whose decoder fails on any other key. The timelocks 4
+    /// (`InvalidBefore`) and 5 (`InvalidHereafter`) arrive with Allegra's
+    /// `Timelock`. A Shelley transaction holding one is not a Shelley
+    /// transaction at all, so no encoding of it can be right; generating one
+    /// only re-finds that the decoder refuses it.
+    pub fn native_script_for(&mut self, era: Era, depth: u8) -> NativeScript {
         if depth == 0 {
             // `script_pubkey = (0, addr_keyhash)` — bstr(28), zero-padded in
             // memory like every other 28-byte hash field.
@@ -963,10 +977,11 @@ impl Gen<'_> {
         let children = |g: &mut Self| {
             let n = g.collection_len(4);
             (0..n)
-                .map(|_| g.native_script(depth - 1))
+                .map(|_| g.native_script_for(era, depth - 1))
                 .collect::<Vec<_>>()
         };
-        match self.choice(6) {
+        let constructors = if era == Era::Shelley { 4 } else { 6 };
+        match self.choice(constructors) {
             0 => NativeScript::ScriptPubkey(self.hash28().to_hash32_padded()),
             1 => NativeScript::ScriptAll(children(self)),
             2 => NativeScript::ScriptAny(children(self)),
@@ -1178,7 +1193,9 @@ impl Gen<'_> {
                     .collect(),
             ),
             native_scripts: dedup_preserving_order(
-                (0..natives).map(|_| self.native_script(2)).collect(),
+                (0..natives)
+                    .map(|_| self.native_script_for(era, 2))
+                    .collect(),
             ),
             bootstrap_witnesses: dedup_preserving_order(
                 (0..boots)
@@ -1227,21 +1244,25 @@ impl Gen<'_> {
 
     /// Auxiliary data for `era`.
     ///
-    /// Scripts are generated for every era: #984 consolidated the three
-    /// auxiliary-data decoders, which each populated a different subset (one
-    /// had no `tag(259)` arm at all, so dugite's own encoder output decoded to
-    /// entirely empty auxiliary data). Before that fix this generator had to
-    /// exclude them from pre-Conway eras to avoid a permanent false positive.
-    pub fn auxiliary_data_for(&mut self, _era: Era) -> AuxiliaryData {
+    /// Native scripts are generated for every era that can carry them in
+    /// auxiliary data: Allegra and Mary as `[metadata, [* native_script]]`,
+    /// Alonzo onward under `tag(259)`. Shelley auxiliary data is a metadata map
+    /// and nothing else (`ShelleyTxAuxDataRaw` has one field, cardano-ledger
+    /// 95b369053fd3 `eras/shelley/impl/src/Cardano/Ledger/Shelley/TxAuxData.hs`),
+    /// so a Shelley aux carrying a script has no encoding to test.
+    pub fn auxiliary_data_for(&mut self, era: Era) -> AuxiliaryData {
         let labels = self.collection_len(8);
         let natives = self.collection_len(4);
+        let natives = if era == Era::Shelley { 0 } else { natives };
         let mut metadata = BTreeMap::new();
         for _ in 0..labels {
             metadata.insert(self.u64(), self.metadatum(2));
         }
         AuxiliaryData {
             metadata,
-            native_scripts: (0..natives).map(|_| self.native_script(2)).collect(),
+            native_scripts: (0..natives)
+                .map(|_| self.native_script_for(era, 2))
+                .collect(),
             plutus_v1_scripts: Vec::new(),
             plutus_v2_scripts: Vec::new(),
             plutus_v3_scripts: Vec::new(),

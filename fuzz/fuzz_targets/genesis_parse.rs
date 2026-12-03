@@ -20,10 +20,11 @@
 //! - `ShelleyGenesis::validate` never panics on a value that deserialised —
 //!   it exists to reject degenerate genesis files at startup rather than
 //!   dividing by zero later in consensus (#545 E8/E9, #546)
-//! - **every float→rational conversion is exact** whenever the value's decimal
-//!   form fits in `u64/u64`. This is the v2.2.0 property stated directly: a
+//! - **every Alonzo price is the exact value of its JSON text**, reduced, with
+//!   a non-zero denominator. This is the v2.2.0 property stated directly: a
 //!   conversion that silently rounds is the defect, and a conversion that is
-//!   merely *a* rational is not enough.
+//!   merely *a* rational is not enough. Prices are read from the exact text,
+//!   never through `f64`, and a value Haskell refuses must fail to parse.
 //!
 //! Seeded from every network's real genesis JSON, so the mutator works from a
 //! document that parses rather than from random bytes.
@@ -49,8 +50,10 @@
 #[path = "../../crates/dugite-node/src/genesis.rs"]
 mod genesis;
 
-use genesis::{AlonzoGenesis, AlonzoRational, ByronGenesis, ConwayGenesis, ShelleyGenesis};
+use genesis::{AlonzoGenesis, ByronGenesis, ConwayGenesis, ShelleyGenesis};
 use libfuzzer_sys::fuzz_target;
+use serde_json::value::RawValue;
+use std::collections::HashMap;
 
 fuzz_target!(|data: &[u8]| {
     let Ok(text) = std::str::from_utf8(data) else {
@@ -72,65 +75,79 @@ fuzz_target!(|data: &[u8]| {
             ("priceSteps", &alonzo.execution_prices.pr_steps),
         ] {
             let rational = price.to_rational();
-
             assert!(
                 rational.denominator != 0,
                 "{name}: zero denominator would divide by zero in fee calculation",
             );
-
-            // Only assert exactness where exactness is achievable: the
-            // conversion documents a bounded fallback for decimals that cannot
-            // be represented in u64/u64 at all.
-            let Some(value) = price_as_f64(price) else {
-                continue;
-            };
-            if !decimal_fits_u64(value) {
-                continue;
-            }
-
-            let reconstructed = rational.numerator as f64 / rational.denominator as f64;
-            assert!(
-                reconstructed == value,
-                "{name}: float->rational conversion LOST PRECISION.\n\
-                 This is the v2.2.0 defect: a 1e6-denominator conversion turns \
-                 mainnet's priceSteps 0.0000721 into 9/125000 = 0.000072, a \
-                 0.14% error in every script fee.\n\
-                 input        = {value}\n\
-                 rational     = {}/{}\n\
-                 reconstructed= {reconstructed}",
+            // Haskell holds a `NonNegativeInterval` as a reduced `Ratio Word64`.
+            assert_eq!(
+                gcd(rational.numerator, rational.denominator),
+                1,
+                "{name}: price {}/{} is not reduced",
                 rational.numerator,
                 rational.denominator,
             );
         }
+        // Exactness: every price that parsed must be the exact value of its
+        // JSON text, re-read here independently of the parser under test.
+        check_exact(text, &alonzo);
     }
 });
 
-/// The f64 behind an Alonzo price, for the struct and float spellings alike.
-fn price_as_f64(price: &AlonzoRational) -> Option<f64> {
-    match price {
-        AlonzoRational::Float(f) => Some(*f),
-        // The struct spelling is already exact; there is nothing to lose.
-        AlonzoRational::Struct { .. } => None,
+fn gcd(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
     }
+    a
 }
 
-/// Whether the shortest decimal form of `f` is representable as `u64/u64`.
-///
-/// Deliberately conservative and independent of the parser under test: it
-/// decides only WHETHER exactness is required, never what the answer is.
-fn decimal_fits_u64(f: f64) -> bool {
-    if !f.is_finite() || f <= 0.0 {
-        return false;
-    }
-    let s = format!("{f}");
-    // Exponential forms and anything with a sign are left to the fallback.
-    if s.contains(['e', 'E', '-']) {
-        return false;
-    }
-    let Some((int_part, frac_part)) = s.split_once('.') else {
-        return true;
+/// For the plain-decimal spelling (the one the v2.2.0 defect lived in), the
+/// loaded price must equal the decimal TEXT exactly, compared by
+/// cross-multiplication. Only the object-map document shape is checked, and
+/// only literals small enough for `u128` arithmetic.
+fn check_exact(text: &str, alonzo: &AlonzoGenesis) {
+    type RawMap = HashMap<String, Box<RawValue>>;
+    let Ok(top) = serde_json::from_str::<RawMap>(text) else {
+        return;
     };
-    // numerator = all digits; denominator = 10^frac_len. Both must fit u64.
-    let digits = int_part.len() + frac_part.len();
-    digits <= 19 && 10u64.checked_pow(frac_part.len() as u32).is_some()
+    let Some(prices) = top.get("executionPrices") else {
+        return;
+    };
+    let Ok(prices) = serde_json::from_str::<RawMap>(prices.get()) else {
+        return;
+    };
+    for (keys, price) in [
+        (["prMem", "priceMemory"], &alonzo.execution_prices.pr_mem),
+        (["prSteps", "priceSteps"], &alonzo.execution_prices.pr_steps),
+    ] {
+        let Some(raw) = keys.iter().find_map(|k| prices.get(*k)) else {
+            continue;
+        };
+        let lit = raw.get().trim();
+        if !lit.bytes().all(|c| c.is_ascii_digit() || c == b'.') {
+            continue;
+        }
+        let (int_part, frac_part) = lit.split_once('.').unwrap_or((lit, ""));
+        let digits = format!("{int_part}{frac_part}");
+        if digits.trim_start_matches('0').len() > 30 || frac_part.len() > 30 {
+            continue;
+        }
+        let (Ok(num), Some(den)) = (
+            digits.parse::<u128>(),
+            10u128.checked_pow(frac_part.len() as u32),
+        ) else {
+            continue;
+        };
+        let r = price.to_rational();
+        assert!(
+            num.checked_mul(r.denominator as u128) == (r.numerator as u128).checked_mul(den),
+            "price {lit} loaded as {}/{}: the conversion is not exact.\n\
+             This is the v2.2.0 defect: a 1e6-denominator conversion turns \
+             mainnet's priceSteps 0.0000721 into 9/125000.",
+            r.numerator,
+            r.denominator,
+        );
+    }
 }

@@ -36,7 +36,7 @@ const SLOTS_PER_KES_PERIOD: u64 = 129_600;
 
 /// A devnet-shaped Shelley genesis. `systemStart` is far in the past so every
 /// slot the tests use is behind the wall clock (no FutureBlock).
-fn shelley_genesis_json(pv_major: u64, security_param: u64) -> String {
+pub(super) fn shelley_genesis_json(pv_major: u64, security_param: u64) -> String {
     format!(
         r#"{{
   "systemStart": "2020-01-01T00:00:00Z",

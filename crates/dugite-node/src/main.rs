@@ -704,10 +704,16 @@ async fn run_dump_snapshot(args: DumpSnapshotArgs) -> Result<()> {
 
     if let Some(ref genesis_path) = node_config.alonzo_genesis_file {
         let genesis_path = config_dir.join(genesis_path);
-        if let Ok(genesis) = genesis::AlonzoGenesis::load(&genesis_path) {
-            genesis.apply_to_protocol_params(&mut protocol_params);
-            info!("Alonzo genesis loaded");
-        }
+        // Fatal, as at node startup: a genesis that does not load must not be
+        // replaced by built-in defaults.
+        let genesis = genesis::AlonzoGenesis::load(&genesis_path).with_context(|| {
+            format!(
+                "failed to load the Alonzo genesis {}",
+                genesis_path.display()
+            )
+        })?;
+        genesis.apply_to_protocol_params(&mut protocol_params);
+        info!("Alonzo genesis loaded");
     }
 
     let mut conway_committee_threshold: Option<(u64, u64)> = None;
@@ -717,7 +723,13 @@ async fn run_dump_snapshot(args: DumpSnapshotArgs) -> Result<()> {
     let mut conway_v3_cost_model: Option<Vec<i64>> = None;
     if let Some(ref genesis_path) = node_config.conway_genesis_file {
         let genesis_path = config_dir.join(genesis_path);
-        if let Ok(genesis) = genesis::ConwayGenesis::load(&genesis_path) {
+        {
+            let genesis = genesis::ConwayGenesis::load(&genesis_path).with_context(|| {
+                format!(
+                    "failed to load the Conway genesis {}",
+                    genesis_path.display()
+                )
+            })?;
             genesis.apply_to_protocol_params(&mut protocol_params);
             conway_committee_threshold = genesis.committee_threshold();
             conway_committee_members = genesis.committee_members();
