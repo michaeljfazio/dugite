@@ -148,6 +148,14 @@ pub fn build_auxiliary_data(
     schema: JsonSchema,
     files: &[MetadataFileArg],
 ) -> anyhow::Result<Option<Vec<u8>>> {
+    // No metadata, no auxiliary data, and no worker: reserving the big stack
+    // can itself fail (`ulimit -v` below it, or strict overcommit), and that
+    // must never break a build that carries no metadata.
+    if files.is_empty() {
+        return Ok(None);
+    }
+    #[cfg(test)]
+    WORKER_SPAWNS.with(|n| n.set(n.get() + 1));
     let files = files.to_vec();
     let worker = std::thread::Builder::new()
         .name("tx-metadata".into())
@@ -161,6 +169,14 @@ pub fn build_auxiliary_data(
         Ok(result) => result.map_err(anyhow::Error::msg),
         Err(panic) => std::panic::resume_unwind(panic),
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many metadata workers [`build_auxiliary_data`] has started from
+    /// this thread. Per thread, so concurrently running tests cannot see
+    /// each other's spawns.
+    static WORKER_SPAWNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Read every metadata file in command-line order and merge them like
@@ -1363,6 +1379,32 @@ mod tests {
             ),
             "d90103a100a11902a2a1636d7367816f48656c6c6f2c2043617264616e6f21"
         );
+    }
+
+    /// A build without metadata files must not start the big-stack worker.
+    #[test]
+    fn no_metadata_files_start_no_worker() {
+        let before = WORKER_SPAWNS.with(|n| n.get());
+        assert!(build_auxiliary_data(JsonSchema::NoSchema, &[])
+            .unwrap()
+            .is_none());
+        assert_eq!(WORKER_SPAWNS.with(|n| n.get()), before);
+    }
+
+    /// The counter does see a spawn, so the test above can fail.
+    #[test]
+    fn metadata_files_start_the_worker() {
+        let dir = std::env::temp_dir().join(format!("tx-metadata-spawn-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("m.json");
+        std::fs::write(&f, r#"{"1": 1}"#).unwrap();
+        let before = WORKER_SPAWNS.with(|n| n.get());
+        let arg = parse_metadata_json_file_arg(f.to_str().unwrap()).unwrap();
+        assert!(build_auxiliary_data(JsonSchema::NoSchema, &[arg])
+            .unwrap()
+            .is_some());
+        assert_eq!(WORKER_SPAWNS.with(|n| n.get()), before + 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
