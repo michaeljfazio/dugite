@@ -152,6 +152,25 @@ async fn a_sub_second_slot_length_reaches_every_consumer_exactly() {
     }
 }
 
+/// The forge tick is one slot, capped at one second: a 0.2 s slot ticks every 0.2 s, a
+/// 1 s slot every second, and a 2 s or 20 s slot still every second, so an unaligned
+/// ticker is never more than a second late for a slot.
+#[test]
+fn the_forge_tick_is_one_slot_at_most_one_second() {
+    use dugite_primitives::time::GenesisSlotLength;
+    use std::time::Duration;
+    for (micros, tick) in [
+        (200_000u64, Duration::from_millis(200)),
+        (1_000_000, Duration::from_secs(1)),
+        (2_000_000, Duration::from_secs(1)),
+        (20_000_000, Duration::from_secs(1)),
+    ] {
+        let s = GenesisSlotLength::from_micros(micros).unwrap();
+        assert_eq!(super::forge_tick_period(Some(s)), tick, "{micros} µs");
+    }
+    assert_eq!(super::forge_tick_period(None), Duration::from_secs(1));
+}
+
 // ── The history follows the ledger (#1238 review) ───────────────────────────
 
 use dugite_network::{TxValidationError, TxValidator};

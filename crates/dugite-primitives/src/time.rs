@@ -152,11 +152,23 @@ impl GenesisSlotLength {
         }
     }
 
-    /// A length in microseconds, refused unless it is positive and a whole number of
-    /// milliseconds.
+    /// The longest slot length dugite holds: `u32::MAX` milliseconds (about 49.7 days), so
+    /// that every millisecond consumer, the Plutus `SlotConfig.slot_length: u32` among them,
+    /// holds it without wrapping.
+    pub const MAX_MICROS: u64 = u32::MAX as u64 * 1_000;
+
+    /// A length in microseconds, refused unless it is positive, a whole number of
+    /// milliseconds, and at most [`Self::MAX_MICROS`].
     pub fn from_micros(micros: u64) -> Result<Self, String> {
         if micros == 0 {
             return Err("slotLength must be positive".to_string());
+        }
+        if micros > Self::MAX_MICROS {
+            return Err(format!(
+                "slotLength {} s is too large: dugite holds at most {} s",
+                Self::fmt_secs(micros),
+                Self::fmt_secs(Self::MAX_MICROS)
+            ));
         }
         if !micros.is_multiple_of(1_000) {
             return Err(format!(
@@ -336,6 +348,18 @@ mod tests {
                 "{t}: {e}"
             );
         }
+        // Too large for a u32 of milliseconds: refused, the bound itself is held.
+        let max = GenesisSlotLength::MAX_MICROS;
+        assert_eq!(ok("4294967.295"), Ok(max));
+        assert_eq!(
+            GenesisSlotLength::from_micros(max).unwrap().as_millis(),
+            u32::MAX as u64
+        );
+        for t in ["4294967.296", "4294968", "18446744073709.551615", "1e30"] {
+            let e = ok(t).unwrap_err();
+            assert!(e.contains("too large"), "{t}: {e}");
+        }
+        assert!(GenesisSlotLength::from_micros(max + 1_000).is_err());
         assert_eq!(GenesisSlotLength::from_secs(1).as_millis(), 1_000);
         assert_eq!(
             GenesisSlotLength::from_micros(200_000).unwrap().as_millis(),

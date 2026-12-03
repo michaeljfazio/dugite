@@ -909,8 +909,10 @@ impl ShelleyGenesis {
         let zero_time =
             network_start_ms.saturating_add(zero_slot.saturating_mul(byron_slot_duration_ms));
 
-        // SlotConfig counts milliseconds; a genesis slot length is a whole number of them.
-        let slot_length_ms = self.slot_length.as_millis() as u32;
+        // SlotConfig counts milliseconds; a genesis slot length is a whole number of them, and
+        // at most `GenesisSlotLength::MAX_MICROS`, so this conversion cannot fail.
+        let slot_length_ms = u32::try_from(self.slot_length.as_millis())
+            .expect("GenesisSlotLength is at most u32::MAX milliseconds");
 
         SlotConfig {
             zero_time,

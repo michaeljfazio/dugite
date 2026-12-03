@@ -115,12 +115,14 @@ const APPLY_STALL_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 /// ahead-of-storage snapshot.
 const APPLY_STALL_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// The forge ticker's period: one Shelley slot, so that every slot is checked for
-/// leadership (Haskell's `BlockchainTime` ticks once per slot, from the era's
-/// `SlotLength`). It was a fixed second, which with a sub-second genesis
-/// `slotLength` checked only one slot in several.
+/// The forge ticker's period: one Shelley slot, at most one second. Haskell's
+/// `BlockchainTime` ticks once per slot, from the era's `SlotLength`. It was a
+/// fixed second, which with a sub-second genesis `slotLength` checked only one
+/// slot in several. The ticker is not aligned to slot boundaries, so for a slot
+/// longer than a second a once-per-slot tick could fire up to a whole slot late;
+/// the one-second cap bounds that delay as before.
 fn forge_tick_period(slot_length: Option<dugite_primitives::time::GenesisSlotLength>) -> Duration {
-    Duration::from_micros(slot_length.map_or(1_000_000, |s| s.as_micros()))
+    Duration::from_micros(slot_length.map_or(1_000_000, |s| s.as_micros().min(1_000_000)))
 }
 
 /// The start-up rule for the Phase-1 survey switch

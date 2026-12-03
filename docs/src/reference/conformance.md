@@ -179,6 +179,17 @@ just download-upstream-fixtures
 just test-conformance-mithril
 ```
 
+## Known divergences outside the corpora
+
+These are deliberate differences from cardano-node that no corpus covers. Each is a refusal of local configuration at start-up, never of chain data.
+
+| Input | cardano-node 11.2.x | dugite | Why |
+|---|---|---|---|
+| Shelley genesis `slotLength` that is not a whole number of milliseconds (e.g. `0.0015`), zero, or negative | Loads it: `sgSlotLength :: NominalDiffTimeMicro` (cardano-ledger `Shelley/Genesis.hs`), read through aeson's `FromJSON Micro`, and `validateGenesis` does not check it | Refuses the genesis at load with an error naming the value | The era history, the Plutus `SlotConfig` and the forge clock count whole milliseconds. A sub-millisecond length would make their slot-to-time conversions, and so the validity interval a Plutus script sees in its context, silently differ from cardano-node's. A zero or negative length is a division by zero in every consumer. |
+| Shelley genesis `slotLength` over `u32::MAX` ms (about 49.7 days) | Loads it (`Micro` is unbounded) | Refuses it at load | The Plutus `SlotConfig` holds the length as a `u32` of milliseconds. |
+
+Every sub-second length a testnet uses (0.1 s, 0.2 s, 0.25 s, ...) loads exactly. The parse reads the JSON number's own text, with aeson's refusals (a non-number, or a base-10 exponent over 1024) and its flooring below a microsecond (`GenesisSlotLength`, `crates/dugite-primitives/src/time.rs`).
+
 ## CI integration
 
 The `upstream-conformance` job in `.github/workflows/ci.yml` runs both the UPLC suite and the upstream tests with the `DUGITE_REQUIRE_UPSTREAM=1` environment variable set. This variable makes a missing fixture a hard failure rather than a silent skip — the gate exists specifically to stop the suite from quietly degrading to a no-op when something is wrong with the fixture cache or download.
