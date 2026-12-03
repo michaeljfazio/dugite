@@ -115,6 +115,14 @@ const APPLY_STALL_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 /// ahead-of-storage snapshot.
 const APPLY_STALL_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// The forge ticker's period: one Shelley slot, so that every slot is checked for
+/// leadership (Haskell's `BlockchainTime` ticks once per slot, from the era's
+/// `SlotLength`). It was a fixed second, which with a sub-second genesis
+/// `slotLength` checked only one slot in several.
+fn forge_tick_period(slot_length: Option<dugite_primitives::time::GenesisSlotLength>) -> Duration {
+    Duration::from_micros(slot_length.map_or(1_000_000, |s| s.as_micros()))
+}
+
 /// The start-up rule for the Phase-1 survey switch
 /// (`DUGITE_PHASE1_COUNT_AND_CONTINUE`, see
 /// `dugite_ledger::state::phase1_count_and_continue_enabled`).
@@ -2687,7 +2695,7 @@ impl Node {
                 .unwrap_or(432000);
             let shelley_slot_length_ms = shelley_genesis
                 .as_ref()
-                .map(|g| g.slot_length * 1000)
+                .map(|g| g.slot_length.as_millis())
                 .unwrap_or(1000);
             // Haskell `shelleyEraParams`: both the safe zone and the genesis
             // window are the stability window `ceil(3k/f)`
@@ -2918,8 +2926,8 @@ impl Node {
             consensus.active_slot_coeff,
             shelley_genesis
                 .as_ref()
-                .map(|g| g.slot_length as f64)
-                .unwrap_or(1.0),
+                .map(|g| g.slot_length)
+                .unwrap_or(dugite_primitives::time::GenesisSlotLength::from_secs(1)),
             args.config.min_big_ledger_peers_for_trusted_state,
             args.config
                 .low_level_genesis_options
@@ -2931,8 +2939,9 @@ impl Node {
         // PreSyncing and start directly in Syncing (issue #757: Mithril
         // snapshot bootstrap stalls k blocks short of live tip because
         // PreSyncing LoE caps selection at k and BLPs never arrive in time).
-        let syncing_startup_threshold_secs =
-            (genesis_params.sgen_slots as f64 * genesis_params.slot_length_secs) as u64;
+        let syncing_startup_threshold_secs = (genesis_params.sgen_slots as u128
+            * genesis_params.slot_length.as_micros() as u128
+            / 1_000_000) as u64;
         let gsm_config = crate::gsm::GsmConfig {
             min_active_blp: genesis_params.min_big_ledger_peers,
             gdd_rate_limit_ms: (genesis_params.options.effective_gdd_rate_limit_secs() * 1000.0)
@@ -3041,7 +3050,7 @@ impl Node {
                         .ok()
                         .map(|t| {
                             let tip_wallclock_ms = t.timestamp_millis().max(0) as u64
-                                + initial_tip_slot * sg.slot_length.saturating_mul(1000);
+                                + initial_tip_slot * sg.slot_length.as_millis();
                             let now_ms = std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
                                 .unwrap_or_default()
@@ -3119,7 +3128,7 @@ impl Node {
             if let Some(ref sg) = shelley_genesis {
                 m.set_shelley_chain_params(
                     sg.epoch_length,
-                    sg.slot_length.saturating_mul(1000), // genesis is seconds; metric wants ms
+                    sg.slot_length.as_millis(),
                     sg.active_slots_coeff,
                 );
             }
@@ -6081,11 +6090,13 @@ impl Node {
             .take()
             .expect("keepalive_rtt_rx was just set");
 
-        // Forge ticker — fires every second (slot granularity) to check
-        // for block production opportunities.  Only active when the node
-        // is configured as a block producer.
+        // Forge ticker — fires once per Shelley slot (slot granularity) to
+        // check for block production opportunities.  Only active when the
+        // node is configured as a block producer.
         let has_block_producer = self.block_producer.is_some();
-        let mut forge_ticker = tokio::time::interval(Duration::from_secs(1));
+        let mut forge_ticker = tokio::time::interval(forge_tick_period(
+            self.shelley_genesis.as_ref().map(|g| g.slot_length),
+        ));
         forge_ticker.tick().await; // skip first immediate tick
 
         // ChainDB maintenance ticker — drives the volatile→immutable copy and

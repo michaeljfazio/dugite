@@ -1324,8 +1324,8 @@ pub struct NodeStateSnapshot {
     pub pool_deposit: u64,
     /// Epoch length in slots (for era history query)
     pub epoch_length: u64,
-    /// Slot length in seconds (for era history query)
-    pub slot_length_secs: u64,
+    /// Shelley genesis slot length in microseconds (`GetGenesisConfig`'s `sgSlotLength`)
+    pub slot_length_micros: u64,
     /// Network magic number
     pub network_magic: u32,
     /// Security parameter (k)
@@ -1440,10 +1440,10 @@ impl Default for NodeStateSnapshot {
             pool_params_entries: Vec::new(),
             pending_retirements: Vec::new(),
             pool_deposit: 500_000_000,
-            epoch_length: 432000,     // Mainnet default
-            slot_length_secs: 1,      // Shelley slot length
-            network_magic: 764824073, // Mainnet magic
-            security_param: 2160,     // Mainnet security parameter
+            epoch_length: 432000,          // Mainnet default
+            slot_length_micros: 1_000_000, // Shelley slot length
+            network_magic: 764824073,      // Mainnet magic
+            security_param: 2160,          // Mainnet security parameter
             genesis_config: None,
             stake_deleg_deposits: Vec::new(),
             drep_stake_distr: Vec::new(),
