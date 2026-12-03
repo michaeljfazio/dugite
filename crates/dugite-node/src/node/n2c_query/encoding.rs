@@ -1074,7 +1074,7 @@ fn encode_stake_address_info(
     // Wire format: array(2) [delegations_map, rewards_map]
     // delegations_map: Map<Credential, pool_hash(28)>
     // rewards_map: Map<Credential, Coin>
-    // Credential: [0, hash(28)] for KeyHash
+    // Credential: [0|1, hash(28)] — the account's own type, not always KeyHashObj
     let delegated: Vec<_> = addrs
         .iter()
         .filter(|a| a.delegated_pool.is_some())
@@ -1085,7 +1085,7 @@ fn encode_stake_address_info(
     for addr in &delegated {
         // Credential key
         enc.array(2).ok();
-        enc.u32(0).ok(); // KeyHashObj
+        enc.u8(addr.credential_type).ok();
         enc.bytes(&addr.credential_hash).ok();
         // Pool hash value
         if let Some(pool) = addr.delegated_pool.as_ref() {
@@ -1099,7 +1099,7 @@ fn encode_stake_address_info(
     for addr in addrs {
         // Credential key
         enc.array(2).ok();
-        enc.u32(0).ok(); // KeyHashObj
+        enc.u8(addr.credential_type).ok();
         enc.bytes(&addr.credential_hash).ok();
         // Reward balance value
         enc.u64(addr.reward_balance).ok();
@@ -1223,14 +1223,9 @@ fn encode_drep_delegations(
     for group in groups {
         // Key: DRep
         encode_drep_key(enc, &group.drep);
-        // Value: Set<Credential> = tag(258) array(n) [array(2) [type, hash], ...]
-        let set_indef = open_tagged_set(enc, group.credentials.len());
-        for (cred_type, cred_hash) in &group.credentials {
-            enc.array(2).ok();
-            enc.u8(*cred_type).ok();
-            enc.bytes(cred_hash).ok();
-        }
-        close_if_indefinite(enc, set_indef);
+        // Value: Set (Credential Staking), in `Credential`'s ledger order
+        // (script credentials first), not the numeric (type, hash) order.
+        encode_credential_set(enc, &group.credentials);
     }
 }
 
@@ -1455,6 +1450,54 @@ fn encode_gov_state(
     );
 }
 
+/// `Ord (Credential kr)` as cardano-ledger derives it, over the wire pair
+/// `(tag, hash28)` (`0` = KeyHashObj, `1` = ScriptHashObj).
+///
+/// ```haskell
+/// data Credential (kr :: KeyRole)
+///   = ScriptHashObj !ScriptHash
+///   | KeyHashObj !(KeyHash kr)
+///   deriving (Show, Eq, Generic, Ord)
+/// ```
+///
+/// `ScriptHashObj` is declared FIRST, so every script credential sorts before
+/// every key credential, and the hash only breaks ties within a constructor.
+/// That is the opposite of the numeric wire tag, so a plain tuple sort
+/// (`(0, _) < (1, _)`) puts the two groups in the wrong order. `encodeSet`
+/// writes a `Set (Credential _)` in this order (`foldMap'` over the set).
+pub(crate) fn cmp_ledger_credential(a: &(u8, Vec<u8>), b: &(u8, Vec<u8>)) -> std::cmp::Ordering {
+    cmp_ledger_credential_parts(a.0, &a.1, b.0, &b.1)
+}
+
+/// [`cmp_ledger_credential`] over borrowed `(tag, hash)` parts.
+fn cmp_ledger_credential_parts(
+    a_tag: u8,
+    a_hash: &[u8],
+    b_tag: u8,
+    b_hash: &[u8],
+) -> std::cmp::Ordering {
+    // ScriptHashObj (tag 1) ranks 0; KeyHashObj (tag 0) ranks 1.
+    let rank = |tag: u8| u8::from(tag != 1);
+    rank(a_tag)
+        .cmp(&rank(b_tag))
+        .then_with(|| a_hash.cmp(b_hash))
+}
+
+/// Encode a `Set (Credential _)` as `encodeSet` does: `tag(258)`, a definite
+/// array up to 23 elements and an indefinite one above, elements in
+/// [`cmp_ledger_credential`] order, each `[tag, hash28]`.
+fn encode_credential_set(enc: &mut minicbor::Encoder<&mut Vec<u8>>, creds: &[(u8, Vec<u8>)]) {
+    let mut sorted: Vec<&(u8, Vec<u8>)> = creds.iter().collect();
+    sorted.sort_by(|a, b| cmp_ledger_credential(a, b));
+    let indef = open_tagged_set(enc, sorted.len());
+    for (cred_type, cred_hash) in sorted {
+        enc.array(2).ok();
+        enc.u8(*cred_type).ok();
+        enc.bytes(cred_hash).ok();
+    }
+    close_if_indefinite(enc, indef);
+}
+
 fn encode_drep_state(
     enc: &mut minicbor::Encoder<&mut Vec<u8>>,
     dreps: &[crate::node::n2c_query::types::DRepSnapshot],
@@ -1462,6 +1505,17 @@ fn encode_drep_state(
     // Wire format: Map<Credential, DRepState>
     //   Credential: [0|1, hash(28)]
     //   DRepState: array(4) [expiry, maybe_anchor, deposit, tag(258)[delegators]]
+    // `Map (Credential DRepRole) DRepState`: keys ascend in `Credential`'s
+    // ledger order. The snapshot is built from a hash map, so sort here.
+    let mut dreps: Vec<&crate::node::n2c_query::types::DRepSnapshot> = dreps.iter().collect();
+    dreps.sort_by(|a, b| {
+        cmp_ledger_credential_parts(
+            a.credential_type,
+            &a.credential_hash,
+            b.credential_type,
+            &b.credential_hash,
+        )
+    });
     enc.map(dreps.len() as u64).ok();
     for drep in dreps {
         // Key: Credential
@@ -1483,16 +1537,11 @@ fn encode_drep_state(
         }
         // [2] drepDeposit (Coin)
         enc.u64(drep.deposit).ok();
-        // [3] drepDelegs: tag(258) Set of Credential — sorted for canonical CBOR
-        let mut sorted_delegators = drep.delegator_hashes.clone();
-        sorted_delegators.sort();
-        let delegs_indef = open_tagged_set(enc, sorted_delegators.len());
-        for dh in &sorted_delegators {
-            enc.array(2).ok();
-            enc.u8(0).ok(); // KeyHashObj
-            enc.bytes(dh).ok();
-        }
-        close_if_indefinite(enc, delegs_indef);
+        // [3] drepDelegs :: Set (Credential Staking). Each delegator keeps
+        // its own type: a script stake credential is `[1, hash]` and sorts
+        // before every key credential. Every delegator used to be written
+        // as `[0, hash]` in raw-hash order.
+        encode_credential_set(enc, &drep.delegators);
     }
 }
 
@@ -3713,7 +3762,7 @@ mod tests {
             anchor_url: None,
             anchor_hash: None,
             expiry_epoch: 20,
-            delegator_hashes: vec![],
+            delegators: vec![],
         }];
         let retiring = vec![(vec![0xDDu8; 28], 30u64)];
         // nesPd carries the FROZEN `set`-snapshot distribution, so this is a
@@ -5362,7 +5411,7 @@ mod tests {
             anchor_url: None,
             anchor_hash: None,
             expiry_epoch: 200,
-            delegator_hashes: vec![],
+            delegators: vec![],
         }]);
         let encoded = encode_query_result(&result);
         let inner = strip_wrappers(&encoded);
@@ -5391,7 +5440,7 @@ mod tests {
             anchor_url: None,
             anchor_hash: None,
             expiry_epoch: 200,
-            delegator_hashes: vec![vec![0x33; 28]],
+            delegators: vec![(0, vec![0x33; 28])],
         }]);
         let encoded = encode_query_result(&result);
         let inner = strip_wrappers(&encoded);
@@ -5717,6 +5766,7 @@ mod tests {
     fn test_stake_address_info_credential_is_28_bytes() {
         let result = QueryResult::StakeAddressInfo(vec![StakeAddressSnapshot {
             credential_hash: vec![0x88; 28],
+            credential_type: 0,
             delegated_pool: Some(vec![0x99; 28]),
             reward_balance: 1_000_000,
         }]);
@@ -6169,8 +6219,10 @@ mod tests {
 
         let creds = decode_credential_set(&mut dec);
         assert_eq!(creds.len(), 2);
-        assert_eq!(creds[0], (0u8, vec![0x11; 28]));
-        assert_eq!(creds[1], (1u8, vec![0x22; 28]));
+        // `Credential`'s derived Ord: ScriptHashObj is declared first, so the
+        // script credential precedes the key one on the wire.
+        assert_eq!(creds[0], (1u8, vec![0x22; 28]));
+        assert_eq!(creds[1], (0u8, vec![0x11; 28]));
     }
 
     /// AlwaysAbstain (type 2) DRep — `array(1) [2]` key with one delegator.
@@ -6358,7 +6410,10 @@ mod tests {
         assert_eq!(decoded.len(), original.len());
         for (a, b) in decoded.iter().zip(original.iter()) {
             assert_eq!(a.drep, b.drep);
-            assert_eq!(a.credentials, b.credentials);
+            // The set comes back in `Credential`'s ledger order (script first).
+            let mut want = b.credentials.clone();
+            want.sort_by(cmp_ledger_credential);
+            assert_eq!(a.credentials, want);
         }
 
         // Re-encode and confirm byte-identical CBOR (canonical roundtrip).
@@ -7241,7 +7296,7 @@ mod set_encoding_threshold_tests {
     #[test]
     fn drep_state_delegs_set_is_byte_exact_at_the_threshold() {
         for n in SIZES {
-            let delegators: Vec<Vec<u8>> = (0..n).map(h28).collect();
+            let delegators: Vec<(u8, Vec<u8>)> = (0..n).map(|i| (0u8, h28(i))).collect();
             let reply = encode_query_result(&QueryResult::DRepState(vec![DRepSnapshot {
                 credential_hash: vec![0x11; 28],
                 credential_type: 0,
@@ -7249,9 +7304,9 @@ mod set_encoding_threshold_tests {
                 anchor_url: None,
                 anchor_hash: None,
                 expiry_epoch: 200,
-                delegator_hashes: delegators.clone(),
+                delegators: delegators.clone(),
             }]));
-            let elems: Vec<Vec<u8>> = delegators.iter().map(|h| key_cred(h)).collect();
+            let elems: Vec<Vec<u8>> = delegators.iter().map(|(_, h)| key_cred(h)).collect();
             assert_set_in_reply(&reply, &haskell_set(&elems), "DRepState drepDelegs", n);
         }
     }
@@ -7337,5 +7392,167 @@ mod set_encoding_threshold_tests {
                 .collect();
             assert_set_in_reply(&reply, &haskell_set(&elems), "RatifyState rsExpired", n);
         }
+    }
+}
+
+/// A stake credential is `Credential Staking`, and the TYPE travels with it.
+///
+/// cardano-ledger 95b369053fd3, `libs/cardano-ledger-core/src/Cardano/Ledger/Credential.hs`:
+///
+/// ```haskell
+/// data Credential (kr :: KeyRole)
+///   = ScriptHashObj !ScriptHash
+///   | KeyHashObj !(KeyHash kr)
+///   deriving (Show, Eq, Generic, Ord)
+///
+/// instance EncCBOR (Credential kr) where
+///   encCBOR = \case
+///     KeyHashObj kh -> encodeListLen 2 <> encCBOR (0 :: Word8) <> encCBOR kh
+///     ScriptHashObj hs -> encodeListLen 2 <> encCBOR (1 :: Word8) <> encCBOR hs
+/// ```
+///
+/// Every expected reply below is written out byte by byte, not produced by
+/// the encoder under test.
+#[cfg(test)]
+mod credential_type_tests {
+    use super::*;
+    use crate::node::n2c_query::types::{
+        DRepDelegationGroup, DRepKey, DRepSnapshot, StakeAddressSnapshot,
+    };
+
+    /// `[tag, bytes(28)]` = `82 tt 58 1c <28 bytes>`.
+    fn cred(tag: u8, fill: u8) -> Vec<u8> {
+        let mut v = vec![0x82, tag, 0x58, 0x1c];
+        v.extend(std::iter::repeat_n(fill, 28));
+        v
+    }
+
+    /// One DRep (key credential `0x11..`), expiry 200, no anchor, deposit
+    /// 500 ADA, and the given `drepDelegs` set bytes.
+    fn drep_state_reply(delegs: &[u8]) -> Vec<u8> {
+        let mut v = vec![0xa1]; // map(1)
+        v.extend(cred(0, 0x11)); // key: KeyHashObj DRep credential
+        v.push(0x84); // DRepState = array(4)
+        v.extend([0x18, 0xc8]); // drepExpiry = 200
+        v.push(0x80); // drepAnchor = SNothing
+        v.extend([0x1a, 0x1d, 0xcd, 0x65, 0x00]); // drepDeposit = 500_000_000
+        v.extend_from_slice(delegs);
+        v
+    }
+
+    fn drep(delegators: Vec<(u8, Vec<u8>)>) -> QueryResult {
+        QueryResult::DRepState(vec![DRepSnapshot {
+            credential_hash: vec![0x11; 28],
+            credential_type: 0,
+            deposit: 500_000_000,
+            anchor_url: None,
+            anchor_hash: None,
+            expiry_epoch: 200,
+            delegators,
+        }])
+    }
+
+    #[test]
+    fn drep_state_script_delegator_is_script_hash_obj() {
+        let reply = encode_query_result(&drep(vec![(1, vec![0x22; 28])]));
+        let mut delegs = vec![0xd9, 0x01, 0x02, 0x81]; // tag(258) array(1)
+        delegs.extend(cred(1, 0x22)); // ScriptHashObj, NOT [0, hash]
+        assert_eq!(
+            hex::encode(strip_wrappers_for_test(&reply)),
+            hex::encode(drep_state_reply(&delegs))
+        );
+    }
+
+    /// Script credentials first (constructor order), each group by hash. A raw
+    /// hash sort interleaves them as 00, 01, 10, ff.
+    #[test]
+    fn drep_state_mixed_delegators_follow_credential_ord() {
+        let reply = encode_query_result(&drep(vec![
+            (0, vec![0x01; 28]),
+            (1, vec![0xff; 28]),
+            (0, vec![0x00; 28]),
+            (1, vec![0x10; 28]),
+        ]));
+        let mut delegs = vec![0xd9, 0x01, 0x02, 0x84]; // tag(258) array(4)
+        delegs.extend(cred(1, 0x10));
+        delegs.extend(cred(1, 0xff));
+        delegs.extend(cred(0, 0x00));
+        delegs.extend(cred(0, 0x01));
+        assert_eq!(
+            hex::encode(strip_wrappers_for_test(&reply)),
+            hex::encode(drep_state_reply(&delegs))
+        );
+    }
+
+    /// The outer `Map (Credential DRepRole) DRepState` is in the same order:
+    /// a script DRep before a key DRep whatever the hashes.
+    #[test]
+    fn drep_state_map_keys_follow_credential_ord() {
+        let one = |t: u8, fill: u8| DRepSnapshot {
+            credential_hash: vec![fill; 28],
+            credential_type: t,
+            deposit: 0,
+            anchor_url: None,
+            anchor_hash: None,
+            expiry_epoch: 0,
+            delegators: vec![],
+        };
+        let reply = encode_query_result(&QueryResult::DRepState(vec![one(0, 0x00), one(1, 0xee)]));
+        // value: [0, SNothing, 0, tag(258) []]
+        let value = [0x84, 0x00, 0x80, 0x00, 0xd9, 0x01, 0x02, 0x80];
+        let mut want = vec![0xa2]; // map(2)
+        want.extend(cred(1, 0xee));
+        want.extend(value);
+        want.extend(cred(0, 0x00));
+        want.extend(value);
+        assert_eq!(
+            hex::encode(strip_wrappers_for_test(&reply)),
+            hex::encode(want)
+        );
+    }
+
+    /// `GetDRepDelegations` carries the same `Set (Credential Staking)`.
+    #[test]
+    fn drep_delegations_set_follows_credential_ord() {
+        let reply = encode_query_result(&QueryResult::DRepDelegations(vec![DRepDelegationGroup {
+            drep: DRepKey {
+                drep_type: 0,
+                drep_hash: Some(vec![0xbb; 28]),
+            },
+            credentials: vec![(0, vec![0x01; 28]), (1, vec![0xf0; 28])],
+        }]));
+        let mut want = vec![0xa1]; // map(1)
+        want.extend(cred(0, 0xbb)); // DRepKeyHash
+        want.extend([0xd9, 0x01, 0x02, 0x82]); // tag(258) array(2)
+        want.extend(cred(1, 0xf0)); // script first, despite the larger hash
+        want.extend(cred(0, 0x01));
+        assert_eq!(
+            hex::encode(strip_wrappers_for_test(&reply)),
+            hex::encode(want)
+        );
+    }
+
+    /// `GetFilteredDelegationsAndRewardAccounts`: a script stake account is
+    /// `[1, hash]` in both maps.
+    #[test]
+    fn stake_address_info_script_account_is_script_hash_obj() {
+        let reply =
+            encode_query_result(&QueryResult::StakeAddressInfo(vec![StakeAddressSnapshot {
+                credential_hash: vec![0x88; 28],
+                credential_type: 1,
+                delegated_pool: Some(vec![0x99; 28]),
+                reward_balance: 7,
+            }]));
+        let mut want = vec![0x82, 0xa1]; // array(2) [ map(1)
+        want.extend(cred(1, 0x88));
+        want.extend([0x58, 0x1c]);
+        want.extend([0x99; 28]); // pool id
+        want.push(0xa1); // map(1)
+        want.extend(cred(1, 0x88));
+        want.push(0x07); // reward balance
+        assert_eq!(
+            hex::encode(strip_wrappers_for_test(&reply)),
+            hex::encode(want)
+        );
     }
 }
