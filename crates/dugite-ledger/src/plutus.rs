@@ -4047,4 +4047,661 @@ pub(crate) mod tests {
             outcomes[0].result
         );
     }
+
+    // -----------------------------------------------------------------------
+    // Bounded builtin arguments (CByteString / CInteger), driven through the
+    // real Phase-2 consumer `evaluate_plutus_scripts` for PlutusV1, V2 and V3.
+    //
+    // plutus-core 1.71.0.0 (the version cardano-node 11.2.x resolves) unlifts
+    // the arguments of ~36 builtins as `CByteString` (at most 65536 bytes) and
+    // `CInteger` (within -2^262143 ..= 2^262143 - 1) under semantics variants
+    // D/E (PV11) and, for byte strings only, F/G (PV12). Below PV11 nothing is
+    // bounded. The failure happens while the argument is read, so the builtin
+    // is not charged.
+    // -----------------------------------------------------------------------
+
+    /// A one-builtin probe: apply `builtin` to constant arguments, discard the
+    /// result and return Unit, so that the script's verdict depends only on
+    /// whether the builtin application evaluated. PlutusV1/V2 take three
+    /// arguments (datum, redeemer, context), PlutusV3 one.
+    fn bounds_probe_script(
+        lang: u8,
+        builtin: dugite_uplc::term::BuiltinId,
+        args: Vec<dugite_uplc::term::Constant>,
+    ) -> Vec<u8> {
+        use dugite_uplc::term::Term;
+        use dugite_uplc::Program;
+        use std::rc::Rc;
+        let mut app = Term::Builtin(builtin);
+        for c in args {
+            app = Term::App(Rc::new(app), Rc::new(Term::Const(c)));
+        }
+        let unit = Rc::new(Term::Const(dugite_uplc::term::Constant::Unit));
+        // `(lam _ ()) app`: the CEK machine is call-by-value, so `app` is
+        // evaluated (and may fail) before the lambda body returns Unit.
+        let mut body = Term::App(Rc::new(Term::Lam(unit)), Rc::new(app));
+        let (version, lams) = if lang == 3 {
+            ((1, 1, 0), 1)
+        } else {
+            ((1, 0, 0), 3)
+        };
+        for _ in 0..lams {
+            body = Term::Lam(Rc::new(body));
+        }
+        Program {
+            version: dugite_uplc::program::Program::version_triple(version.0, version.1, version.2),
+            term: body,
+        }
+        .to_cbor()
+        .expect("CBOR encode failed")
+    }
+
+    /// Evaluate a spending script of the given Plutus language (1, 2 or 3)
+    /// through `evaluate_plutus_scripts` at protocol major `pv`.
+    fn eval_bounds_script_at(lang: u8, script_cbor: Vec<u8>, pv: u32) -> Result<(), PlutusError> {
+        use dugite_primitives::address::{Address, EnterpriseAddress};
+        use dugite_primitives::credentials::Credential;
+        use dugite_primitives::hash::Hash28;
+        use dugite_primitives::network::NetworkId;
+        use dugite_primitives::transaction::{
+            OutputDatum, PlutusData, TransactionInput, TransactionOutput,
+        };
+        use dugite_primitives::value::Value;
+
+        let tx_input_hash = [0x5Au8 + lang; 32];
+        let budget = (10_000_000_000u64, 10_000_000_000u64);
+        let mut tx = Transaction::empty_with_hash(Hash32::ZERO);
+        let utxo_set;
+        let input;
+        match lang {
+            2 => {
+                let hash = script_hash_v2(&script_cbor);
+                tx.raw_cbor = Some(build_conway_tx_cbor(
+                    &tx_input_hash,
+                    &script_cbor,
+                    budget.0,
+                    budget.1,
+                ));
+                (utxo_set, input) = build_script_utxo_set(&tx_input_hash, &hash);
+                tx.witness_set.plutus_v2_scripts = vec![script_cbor];
+            }
+            3 => {
+                let hash = script_hash_v3(&script_cbor);
+                tx.raw_cbor = Some(build_conway_tx_cbor_v3(
+                    &tx_input_hash,
+                    &script_cbor,
+                    budget.0,
+                    budget.1,
+                ));
+                (utxo_set, input) = build_script_utxo_set(&tx_input_hash, &hash);
+                tx.witness_set.plutus_v3_scripts = vec![script_cbor];
+            }
+            1 => {
+                // PlutusV1 has no inline datums: the output carries a datum
+                // hash and the datum travels in the witness set.
+                let mut tagged = vec![0x01u8];
+                tagged.extend_from_slice(&script_cbor);
+                let hash: [u8; 28] = *dugite_primitives::hash::blake2b_224(&tagged).as_bytes();
+                let datum_cbor = vec![0xd8, 0x79, 0x80];
+                let datum_hash = *dugite_primitives::hash::blake2b_256(&datum_cbor).as_bytes();
+                let mut set = UtxoSet::new();
+                let tx_in = TransactionInput {
+                    transaction_id: Hash32::from_bytes(tx_input_hash),
+                    index: 0,
+                };
+                set.insert(
+                    tx_in.clone(),
+                    TransactionOutput {
+                        address: Address::Enterprise(EnterpriseAddress {
+                            network: NetworkId::Mainnet,
+                            payment: Credential::Script(Hash28::from_bytes(hash)),
+                        }),
+                        value: Value::lovelace(10_000_000),
+                        datum: OutputDatum::DatumHash(Hash32::from_bytes(datum_hash)),
+                        script_ref: None,
+                        is_legacy: false,
+                        raw_cbor: None,
+                    },
+                );
+                use minicbor::Encoder;
+                let mut buf = Vec::new();
+                let mut enc = Encoder::new(&mut buf);
+                enc.array(4).expect("infallible");
+                enc.map(3).expect("infallible");
+                enc.u8(0).expect("infallible");
+                enc.array(1).expect("infallible");
+                enc.array(2).expect("infallible");
+                enc.bytes(&tx_input_hash).expect("infallible");
+                enc.u8(0).expect("infallible");
+                enc.u8(1).expect("infallible");
+                enc.array(1).expect("infallible");
+                enc.map(2).expect("infallible");
+                enc.u8(0).expect("infallible");
+                enc.bytes(&{
+                    let mut a = vec![0x61u8];
+                    a.extend_from_slice(&[0xBBu8; 28]);
+                    a
+                })
+                .expect("infallible");
+                enc.u8(1).expect("infallible");
+                enc.u32(9_000_000).expect("infallible");
+                enc.u8(2).expect("infallible");
+                enc.u32(1_000_000).expect("infallible");
+                enc.map(3).expect("infallible");
+                enc.u8(3).expect("infallible");
+                enc.array(1).expect("infallible");
+                enc.bytes(&script_cbor).expect("infallible");
+                enc.u8(4).expect("infallible");
+                enc.array(1).expect("infallible");
+                enc.tag(minicbor::data::Tag::new(121)).expect("infallible");
+                enc.array(0).expect("infallible");
+                enc.u8(5).expect("infallible");
+                enc.array(1).expect("infallible");
+                enc.array(4).expect("infallible");
+                enc.u8(0).expect("infallible");
+                enc.u8(0).expect("infallible");
+                enc.tag(minicbor::data::Tag::new(121)).expect("infallible");
+                enc.array(0).expect("infallible");
+                enc.array(2).expect("infallible");
+                enc.u64(budget.1).expect("infallible");
+                enc.u64(budget.0).expect("infallible");
+                enc.bool(true).expect("infallible");
+                enc.null().expect("infallible");
+                tx.raw_cbor = Some(buf);
+                utxo_set = set;
+                input = tx_in;
+                tx.witness_set.plutus_v1_scripts = vec![script_cbor];
+                tx.witness_set.plutus_data = vec![PlutusData::Constr(0, vec![])];
+            }
+            other => panic!("unsupported Plutus language {other}"),
+        }
+        tx.body.inputs = vec![input];
+        evaluate_plutus_scripts(&tx, &utxo_set, None, budget, &SlotConfig::preview(), pv)
+    }
+
+    /// `(language, pv)` pairs of the matrix: every ledger language at PV10
+    /// (variants A/B/C: nothing bounded), PV11 (D/E) and PV12 (F/G).
+    fn bounds_matrix() -> Vec<(u8, u32)> {
+        let mut v = Vec::new();
+        for lang in [1u8, 2, 3] {
+            for pv in [10u32, 11, 12] {
+                v.push((lang, pv));
+            }
+        }
+        v
+    }
+
+    /// The failure is the unlift bound, not some other evaluation error: the
+    /// message is Haskell's `operationalUnliftingError` text.
+    fn is_bounds_failure(msg: &str) -> bool {
+        msg.contains("ByteString overflow") || msg.contains("Integer out of bounds")
+    }
+
+    fn bs_const(len: usize) -> dugite_uplc::term::Constant {
+        dugite_uplc::term::Constant::ByteString(vec![0x41; len])
+    }
+
+    fn int_const(n: num_bigint::BigInt) -> dugite_uplc::term::Constant {
+        dugite_uplc::term::Constant::Integer(n)
+    }
+
+    fn pow2_big(e: u64) -> num_bigint::BigInt {
+        num_bigint::BigInt::from(1) << e
+    }
+
+    /// Run one probe over the whole matrix and check the verdict at each
+    /// `(language, pv)`. `rejected_from_pv11` and `rejected_at_pv12` say
+    /// whether the probe must fail at PV11 (variants D/E) and PV12 (F/G);
+    /// PV10 must always accept.
+    fn assert_probe(
+        label: &str,
+        builtin: dugite_uplc::term::BuiltinId,
+        args: &dyn Fn() -> Vec<dugite_uplc::term::Constant>,
+        rejected_at_pv11: bool,
+        rejected_at_pv12: bool,
+    ) {
+        for (lang, pv) in bounds_matrix() {
+            let script = bounds_probe_script(lang, builtin, args());
+            let r = eval_bounds_script_at(lang, script, pv);
+            let should_fail = match pv {
+                11 => rejected_at_pv11,
+                12 => rejected_at_pv12,
+                _ => false,
+            };
+            if should_fail {
+                assert!(
+                    matches!(&r, Err(PlutusError::EvalFailed(m)) if is_bounds_failure(m)),
+                    "{label}: PlutusV{lang} at PV{pv} must fail on the argument bound, got {r:?}"
+                );
+            } else {
+                assert!(
+                    r.is_ok(),
+                    "{label}: PlutusV{lang} at PV{pv} must evaluate, got {r:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_bytestring_equals_byte_string_over_65536_fails_from_pv11() {
+        use dugite_uplc::term::BuiltinId;
+        assert_probe(
+            "equalsByteString 65537/65537",
+            BuiltinId::EqualsByteString,
+            &|| vec![bs_const(65_537), bs_const(65_537)],
+            true,
+            true,
+        );
+        // One byte over the bound in a single argument is enough.
+        assert_probe(
+            "equalsByteString 0/65537",
+            BuiltinId::EqualsByteString,
+            &|| vec![bs_const(0), bs_const(65_537)],
+            true,
+            true,
+        );
+    }
+
+    #[test]
+    fn bounded_bytestring_index_byte_string_over_65536_fails_from_pv11() {
+        use dugite_uplc::term::BuiltinId;
+        assert_probe(
+            "indexByteString 65537 0",
+            BuiltinId::IndexByteString,
+            &|| vec![bs_const(65_537), int_const(0.into())],
+            true,
+            true,
+        );
+    }
+
+    #[test]
+    fn bounded_bytestring_exactly_65536_is_accepted_everywhere() {
+        use dugite_uplc::term::BuiltinId;
+        assert_probe(
+            "equalsByteString 65536/65536",
+            BuiltinId::EqualsByteString,
+            &|| vec![bs_const(65_536), bs_const(65_536)],
+            false,
+            false,
+        );
+        assert_probe(
+            "indexByteString 65536 65535",
+            BuiltinId::IndexByteString,
+            &|| vec![bs_const(65_536), int_const(65_535.into())],
+            false,
+            false,
+        );
+    }
+
+    /// `lengthOfByteString` keeps a plain `ByteString` argument in Haskell:
+    /// a 65537-byte constant is fine there, so the script is not rejected for
+    /// merely carrying one.
+    #[test]
+    fn bounded_bytestring_length_of_byte_string_is_unbounded() {
+        use dugite_uplc::term::BuiltinId;
+        assert_probe(
+            "lengthOfByteString 65537",
+            BuiltinId::LengthOfByteString,
+            &|| vec![bs_const(65_537)],
+            false,
+            false,
+        );
+    }
+
+    #[test]
+    fn bounded_integer_add_integer_at_2_pow_262143_fails_at_pv11_only() {
+        use dugite_uplc::term::BuiltinId;
+        // CInteger applies to variants D/E (PV11), not to F/G (PV12).
+        assert_probe(
+            "addInteger 2^262143 0",
+            BuiltinId::AddInteger,
+            &|| vec![int_const(pow2_big(262_143)), int_const(0.into())],
+            true,
+            false,
+        );
+        // The second argument is bounded too.
+        assert_probe(
+            "addInteger 0 2^262143",
+            BuiltinId::AddInteger,
+            &|| vec![int_const(0.into()), int_const(pow2_big(262_143))],
+            true,
+            false,
+        );
+    }
+
+    #[test]
+    fn bounded_integer_boundaries_are_inclusive() {
+        use dugite_uplc::term::BuiltinId;
+        // Largest and smallest in-range integers: accepted everywhere.
+        assert_probe(
+            "addInteger (2^262143 - 1) 0",
+            BuiltinId::AddInteger,
+            &|| vec![int_const(pow2_big(262_143) - 1), int_const(0.into())],
+            false,
+            false,
+        );
+        assert_probe(
+            "addInteger (-2^262143) 0",
+            BuiltinId::AddInteger,
+            &|| vec![int_const(-pow2_big(262_143)), int_const(0.into())],
+            false,
+            false,
+        );
+        // One below the minimum: out of bounds at PV11 only.
+        assert_probe(
+            "addInteger (-2^262143 - 1) 0",
+            BuiltinId::AddInteger,
+            &|| {
+                vec![
+                    int_const(-pow2_big(262_143) - num_bigint::BigInt::from(1)),
+                    int_const(0.into()),
+                ]
+            },
+            true,
+            false,
+        );
+    }
+
+    /// `equalsInteger` keeps plain `Integer` arguments in Haskell, so even a
+    /// 2^262143 argument evaluates at every PV.
+    #[test]
+    fn bounded_integer_equals_integer_is_unbounded() {
+        use dugite_uplc::term::BuiltinId;
+        assert_probe(
+            "equalsInteger 2^262143 2^262143",
+            BuiltinId::EqualsInteger,
+            &|| vec![int_const(pow2_big(262_143)), int_const(pow2_big(262_143))],
+            false,
+            false,
+        );
+    }
+
+    /// Results are not bounded: `appendByteString` of two in-bounds 65536-byte
+    /// strings yields 131072 bytes, which is fine; it only fails when such a
+    /// result is passed to a bounded builtin. `multiplyInteger` likewise.
+    #[test]
+    fn bounded_results_are_not_bounded_but_reuse_as_an_argument_is() {
+        use dugite_uplc::term::{BuiltinId, Constant, Term};
+        use dugite_uplc::Program;
+        use std::rc::Rc;
+        let app2 = |b: BuiltinId, x: Term, y: Term| {
+            Term::App(
+                Rc::new(Term::App(Rc::new(Term::Builtin(b)), Rc::new(x))),
+                Rc::new(y),
+            )
+        };
+        let big = || Term::Const(bs_const(65_536));
+        let appended = || app2(BuiltinId::AppendByteString, big(), big());
+        let unit_after = |t: Term| {
+            Term::App(
+                Rc::new(Term::Lam(Rc::new(Term::Const(Constant::Unit)))),
+                Rc::new(t),
+            )
+        };
+        for (label, term, fails_at_pv11) in [
+            // The 131072-byte result is produced and discarded: fine.
+            ("append result discarded", unit_after(appended()), false),
+            // ... but handing it to equalsByteString unlifts it as CByteString.
+            (
+                "append result reused as an argument",
+                unit_after(app2(BuiltinId::EqualsByteString, appended(), big())),
+                true,
+            ),
+            // `lengthOfByteString` takes a plain ByteString.
+            (
+                "append result measured by lengthOfByteString",
+                unit_after(Term::App(
+                    Rc::new(Term::Builtin(BuiltinId::LengthOfByteString)),
+                    Rc::new(appended()),
+                )),
+                false,
+            ),
+        ] {
+            for (lang, pv) in bounds_matrix() {
+                let (version, lams) = if lang == 3 {
+                    ((1, 1, 0), 1)
+                } else {
+                    ((1, 0, 0), 3)
+                };
+                let mut body = term.clone();
+                for _ in 0..lams {
+                    body = Term::Lam(Rc::new(body));
+                }
+                let script = Program {
+                    version: dugite_uplc::program::Program::version_triple(
+                        version.0, version.1, version.2,
+                    ),
+                    term: body,
+                }
+                .to_cbor()
+                .expect("CBOR encode failed");
+                let r = eval_bounds_script_at(lang, script, pv);
+                if fails_at_pv11 && pv >= 11 {
+                    assert!(
+                        matches!(&r, Err(PlutusError::EvalFailed(m)) if is_bounds_failure(m)),
+                        "{label}: PlutusV{lang} at PV{pv}: {r:?}"
+                    );
+                } else {
+                    assert!(r.is_ok(), "{label}: PlutusV{lang} at PV{pv}: {r:?}");
+                }
+            }
+        }
+    }
+
+    /// Builtin positions that Haskell unlifts as `CInteger` / `CByteString`,
+    /// at PV11 (variants D/E) for PlutusV2 and PlutusV3. Each row is checked
+    /// twice through the real Phase-2 path: with every argument in bounds the
+    /// script evaluates (the control, which proves the builtin call itself
+    /// is valid), and with one argument over the bound it fails. The rows
+    /// are the builtins whose valid in-bounds call returns without a builtin
+    /// error; the full position list, including the signature verifiers, is
+    /// pinned in `dugite_uplc::builtin::unlift_bounds` (the Schnorr verifier is
+    /// only there, since a valid in-bounds call needs a real curve point).
+    #[test]
+    fn bounded_builtin_positions_fail_only_when_over_the_bound() {
+        use dugite_uplc::term::BuiltinId::*;
+        use dugite_uplc::term::{BuiltinId, Constant};
+        let one = || int_const(1.into());
+        let flag = || Constant::Bool(false);
+        let bs = bs_const;
+        let big = || bs_const(65_537);
+        let ok = || bs_const(65_536);
+        let big_int = || int_const(pow2_big(262_143));
+        let ok_int = || int_const(pow2_big(262_143) - 1);
+        // (builtin, in-bounds arguments, over-bound arguments, integer bound?)
+        let cases: Vec<(BuiltinId, Vec<Constant>, Vec<Constant>, bool)> = vec![
+            (
+                AddInteger,
+                vec![ok_int(), one()],
+                vec![big_int(), one()],
+                true,
+            ),
+            (
+                SubtractInteger,
+                vec![one(), ok_int()],
+                vec![one(), big_int()],
+                true,
+            ),
+            (
+                MultiplyInteger,
+                vec![ok_int(), one()],
+                vec![big_int(), one()],
+                true,
+            ),
+            (
+                DivideInteger,
+                vec![ok_int(), one()],
+                vec![big_int(), one()],
+                true,
+            ),
+            (
+                QuotientInteger,
+                vec![one(), ok_int()],
+                vec![one(), big_int()],
+                true,
+            ),
+            (
+                RemainderInteger,
+                vec![ok_int(), one()],
+                vec![big_int(), one()],
+                true,
+            ),
+            (
+                ModInteger,
+                vec![one(), ok_int()],
+                vec![one(), big_int()],
+                true,
+            ),
+            (
+                LessThanInteger,
+                vec![ok_int(), one()],
+                vec![big_int(), one()],
+                true,
+            ),
+            (
+                LessThanEqualsInteger,
+                vec![one(), ok_int()],
+                vec![one(), big_int()],
+                true,
+            ),
+            (
+                AppendByteString,
+                vec![ok(), bs(1)],
+                vec![big(), bs(1)],
+                false,
+            ),
+            (ConsByteString, vec![one(), ok()], vec![one(), big()], false),
+            (
+                SliceByteString,
+                vec![one(), one(), ok()],
+                vec![one(), one(), big()],
+                false,
+            ),
+            (
+                IndexByteString,
+                vec![ok(), one()],
+                vec![big(), one()],
+                false,
+            ),
+            (
+                EqualsByteString,
+                vec![bs(1), ok()],
+                vec![bs(1), big()],
+                false,
+            ),
+            (
+                LessThanByteString,
+                vec![ok(), bs(1)],
+                vec![big(), bs(1)],
+                false,
+            ),
+            (
+                LessThanEqualsByteString,
+                vec![bs(1), ok()],
+                vec![bs(1), big()],
+                false,
+            ),
+            (Sha2_256, vec![ok()], vec![big()], false),
+            (Sha3_256, vec![ok()], vec![big()], false),
+            (Blake2b_256, vec![ok()], vec![big()], false),
+            (Blake2b_224, vec![ok()], vec![big()], false),
+            (Keccak_256, vec![ok()], vec![big()], false),
+            (Ripemd_160, vec![ok()], vec![big()], false),
+            (
+                VerifyEd25519Signature,
+                vec![bs(32), ok(), bs(64)],
+                vec![bs(32), big(), bs(64)],
+                false,
+            ),
+            (DecodeUtf8, vec![ok()], vec![big()], false),
+            (
+                ByteStringToInteger,
+                vec![flag(), bs(1_000)],
+                vec![flag(), big()],
+                false,
+            ),
+            (
+                AndByteString,
+                vec![flag(), ok(), bs(1)],
+                vec![flag(), big(), bs(1)],
+                false,
+            ),
+            (
+                OrByteString,
+                vec![flag(), bs(1), ok()],
+                vec![flag(), bs(1), big()],
+                false,
+            ),
+            (
+                XorByteString,
+                vec![flag(), ok(), bs(1)],
+                vec![flag(), big(), bs(1)],
+                false,
+            ),
+            (ComplementByteString, vec![ok()], vec![big()], false),
+            (ReadBit, vec![ok(), one()], vec![big(), one()], false),
+            (CountSetBits, vec![ok()], vec![big()], false),
+            (FindFirstSetBit, vec![ok()], vec![big()], false),
+            (
+                Bls12_381_G1_HashToGroup,
+                vec![ok(), bs(1)],
+                vec![big(), bs(1)],
+                false,
+            ),
+            (
+                Bls12_381_G2_HashToGroup,
+                vec![ok(), bs(1)],
+                vec![big(), bs(1)],
+                false,
+            ),
+        ];
+        for (builtin, in_bounds, over, integer_bound) in cases {
+            for lang in [2u8, 3] {
+                let control = eval_bounds_script_at(
+                    lang,
+                    bounds_probe_script(lang, builtin, in_bounds.clone()),
+                    11,
+                );
+                assert!(
+                    control.is_ok(),
+                    "{builtin:?} PlutusV{lang} control with in-bounds arguments: {control:?}"
+                );
+                let r = eval_bounds_script_at(
+                    lang,
+                    bounds_probe_script(lang, builtin, over.clone()),
+                    11,
+                );
+                assert!(
+                    matches!(&r, Err(PlutusError::EvalFailed(m)) if is_bounds_failure(m)),
+                    "{builtin:?} PlutusV{lang} at PV11 must fail on the argument bound: {r:?}"
+                );
+                // PV10 (variants B/C): the same arguments are accepted.
+                let r10 = eval_bounds_script_at(
+                    lang,
+                    bounds_probe_script(lang, builtin, over.clone()),
+                    10,
+                );
+                // Below PV11 the argument bound does not exist: the call may
+                // still fail for another reason (the builtin is not yet
+                // available to the language, or its own cost exhausts the
+                // budget), but never on the bound.
+                assert!(
+                    !matches!(&r10, Err(PlutusError::EvalFailed(m)) if is_bounds_failure(m)),
+                    "{builtin:?} PlutusV{lang} at PV10 must not be bounded: {r10:?}"
+                );
+                // PV12 (variants F/G): bytestrings stay bounded, integers do not.
+                let r12 = eval_bounds_script_at(
+                    lang,
+                    bounds_probe_script(lang, builtin, over.clone()),
+                    12,
+                );
+                // Only the byte-string bound survives into PV12.
+                assert_eq!(
+                    matches!(&r12, Err(PlutusError::EvalFailed(m)) if is_bounds_failure(m)),
+                    !integer_bound,
+                    "{builtin:?} PlutusV{lang} at PV12: {r12:?}"
+                );
+            }
+        }
+    }
 }

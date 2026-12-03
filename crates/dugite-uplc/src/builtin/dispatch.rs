@@ -130,9 +130,13 @@ pub fn apply_builtin(
             ),
         });
     }
-    // Saturated: charge the per-builtin cost first (Haskell mirrors
-    // this order: chargeAndRun fires cost BEFORE the denotation), then
-    // invoke the denotation.
+    // Saturated. Haskell reads (unlifts) every argument before it costs the
+    // builtin, so an argument outside the `CInteger` / `CByteString` bounds
+    // fails the evaluation without charging anything for this call.
+    crate::builtin::unlift_bounds::check_unlift_bounds(id, &args, variant)?;
+    // Charge the per-builtin cost first (Haskell mirrors this order:
+    // chargeAndRun fires cost BEFORE the denotation), then invoke the
+    // denotation.
     if let Some(t) = tracker {
         let cost = t.builtin_costs.charge_for_args(id, &args, variant);
         record_builtin_charge(id, cost);
@@ -298,6 +302,105 @@ mod tests {
                 assert_eq!(args.len(), 1);
             }
             _ => panic!("expected Builtin"),
+        }
+    }
+
+    fn bs_val(len: usize) -> Value {
+        Value::Const(Constant::ByteString(vec![0u8; len]))
+    }
+
+    /// Saturate `id` with `args` against a fresh tracker; return the result
+    /// and the budget the tracker consumed in the call.
+    fn saturate(
+        id: BuiltinId,
+        args: Vec<Value>,
+        variant: SemanticsVariant,
+    ) -> (Result<Value, UplcError>, crate::machine::cost::ExBudget) {
+        use crate::machine::cost::{BudgetTracker, ExBudget};
+        let mut tracker = BudgetTracker::new(ExBudget {
+            cpu: 10_000_000_000,
+            mem: 10_000_000_000,
+        });
+        let before = tracker.consumed();
+        let mut partial = Value::Builtin {
+            id,
+            forces: 0,
+            args: vec![],
+        };
+        let mut last = Ok(int_val(0));
+        for arg in args {
+            let Value::Builtin { id, forces, args } = partial else {
+                unreachable!("only the last application saturates")
+            };
+            match apply_builtin(id, forces, args, arg, Some(&mut tracker), None, variant) {
+                Ok(v) => {
+                    partial = v.clone();
+                    last = Ok(v);
+                }
+                Err(e) => {
+                    last = Err(e);
+                    break;
+                }
+            }
+        }
+        let after = tracker.consumed();
+        (
+            last,
+            ExBudget {
+                cpu: after.cpu - before.cpu,
+                mem: after.mem - before.mem,
+            },
+        )
+    }
+
+    /// An argument outside the `CByteString` / `CInteger` bounds fails the
+    /// evaluation and charges nothing for the call (the Haskell unlift runs
+    /// before the cost is charged); the same call with in-bounds arguments is
+    /// charged.
+    #[test]
+    fn an_unlift_bound_failure_charges_nothing() {
+        use SemanticsVariant::{D, E, F, G};
+        for v in [D, E, F, G] {
+            let (ok, ok_cost) = saturate(
+                BuiltinId::EqualsByteString,
+                vec![bs_val(65_536), bs_val(65_536)],
+                v,
+            );
+            assert!(ok.is_ok(), "{v:?}: 65536 bytes is in bounds: {ok:?}");
+            assert!(
+                ok_cost.cpu > 0 && ok_cost.mem > 0,
+                "{v:?}: in-bounds is charged"
+            );
+
+            let (bad, bad_cost) = saturate(
+                BuiltinId::EqualsByteString,
+                vec![bs_val(65_537), bs_val(65_537)],
+                v,
+            );
+            assert!(
+                matches!(bad, Err(UplcError::BuiltinTypeError { .. })),
+                "{v:?}: {bad:?}"
+            );
+            assert_eq!(
+                bad_cost.cpu, 0,
+                "{v:?}: no cpu charged on an unlift failure"
+            );
+            assert_eq!(
+                bad_cost.mem, 0,
+                "{v:?}: no mem charged on an unlift failure"
+            );
+        }
+        let huge = Value::Const(Constant::Integer(BigInt::from(1) << 262_143u64));
+        for v in [D, E] {
+            let (bad, cost) = saturate(BuiltinId::AddInteger, vec![huge.clone(), int_val(0)], v);
+            assert!(bad.is_err(), "{v:?}");
+            assert_eq!((cost.cpu, cost.mem), (0, 0), "{v:?}");
+        }
+        // F and G have no CInteger bound: the same call is accepted and charged.
+        for v in [F, G] {
+            let (ok, cost) = saturate(BuiltinId::AddInteger, vec![huge.clone(), int_val(0)], v);
+            assert!(ok.is_ok(), "{v:?}: {ok:?}");
+            assert!(cost.cpu > 0, "{v:?}");
         }
     }
 }
