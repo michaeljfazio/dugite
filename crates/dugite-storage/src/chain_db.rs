@@ -17,7 +17,7 @@ use tracing::{debug, trace, warn};
 
 use crate::config::ImmutableConfig;
 use crate::immutable_db::ImmutableDB;
-use crate::volatile_db::VolatileDB;
+use crate::volatile_db::{UnreachablePrune, VolatileDB};
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -161,6 +161,8 @@ pub struct ChainDB {
     /// Cached index over the currently-published LoE (invalidated by Arc
     /// pointer identity when the governor republishes).
     loe_view: Option<crate::loe_trim::LoeView>,
+    /// What the open-time crash-recovery prune removed from the VolatileDB.
+    open_prune: UnreachablePrune,
     /// Exclusive advisory lock on the database directory (issue #929).
     /// Held for the lifetime of this ChainDB; released on drop / process
     /// death. Prevents a second dugite process from interleaving writes.
@@ -228,6 +230,7 @@ impl ChainDB {
             security_param_k: DEFAULT_SECURITY_PARAM_K,
             loe_handle: None,
             loe_view: None,
+            open_prune: UnreachablePrune::default(),
             _dir_lock: dir_lock,
         })
     }
@@ -295,12 +298,31 @@ impl ChainDB {
         // simply re-fetched from the network. Skipped when the ImmutableDB
         // is empty (fresh node: the volatile chain is anchored at genesis,
         // not at an immutable tip).
-        if let Some((_, anchor_hash, _)) = immutable_tip {
-            let pruned = volatile.prune_unreachable_from(&anchor_hash);
-            if pruned > 0 {
+        //
+        // The prune also removes the stale persisted copies of blocks that
+        // are already in the ImmutableDB: the volatile→immutable flush defers
+        // WAL reclamation (`remove_flushed_blocks`), so every restart — a
+        // clean one included — replays the flushed ancestors. Those, and dead
+        // forks at or below the immutable tip, are garbage (Haskell's
+        // VolatileDB GCs them by slot) and are logged at debug only. The WARN
+        // is reserved for blocks above the immutable tip that do not connect
+        // to it: those really were dropped and must be re-fetched.
+        let mut open_prune = UnreachablePrune::default();
+        if let Some((anchor_slot, anchor_hash, _)) = immutable_tip {
+            open_prune = volatile.prune_unreachable_from(&anchor_hash, anchor_slot.0);
+            if open_prune.at_or_below_anchor > 0 {
+                debug!(
+                    removed = open_prune.at_or_below_anchor,
+                    anchor_slot = anchor_slot.0,
+                    "VolatileDB: dropped persisted blocks at or below the immutable tip \
+                     (already immutable or unadoptable forks)"
+                );
+            }
+            if open_prune.above_anchor > 0 {
                 warn!(
-                    pruned,
+                    pruned = open_prune.above_anchor,
                     anchor = %anchor_hash.to_hex(),
+                    anchor_slot = anchor_slot.0,
                     "VolatileDB: pruned blocks unreachable from the immutable tip \
                      (crash-recovery validation); they will be re-fetched from peers"
                 );
@@ -326,8 +348,16 @@ impl ChainDB {
             security_param_k: k,
             loe_handle: None,
             loe_view: None,
+            open_prune,
             _dir_lock: dir_lock,
         })
+    }
+
+    /// What the open-time crash-recovery prune removed from the persisted
+    /// VolatileDB: blocks at or below the immutable tip (garbage) versus
+    /// blocks above it that did not connect (dropped, re-fetched).
+    pub fn open_prune(&self) -> UnreachablePrune {
+        self.open_prune
     }
 
     /// Open with settings for bulk import (e.g. Mithril snapshot).
@@ -3101,6 +3131,153 @@ mod tests {
         // All blocks still accessible
         for i in 1..=6u8 {
             assert!(db.has_block(&make_hash(i)));
+        }
+    }
+
+    // -- Open-time prune: garbage vs disconnected ---------------------------
+
+    /// Collects the message of every WARN event emitted while installed.
+    #[derive(Clone, Default)]
+    struct WarnCapture(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WarnCapture {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if *event.metadata().level() != tracing::Level::WARN {
+                return;
+            }
+            struct Msg(String);
+            impl tracing::field::Visit for Msg {
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    use std::fmt::Write as _;
+                    let _ = write!(self.0, "{}={:?} ", field.name(), value);
+                }
+            }
+            let mut msg = Msg(String::new());
+            event.record(&mut msg);
+            self.0.lock().unwrap().push(msg.0);
+        }
+    }
+
+    /// Reopen a ChainDB under a WARN-capturing subscriber; returns the DB and
+    /// the WARN lines that mention unreachable blocks.
+    fn reopen_capturing_unreachable_warns(dir: &Path, k: usize) -> (ChainDB, Vec<String>) {
+        use tracing_subscriber::layer::SubscriberExt;
+        let capture = WarnCapture::default();
+        let subscriber = tracing_subscriber::registry().with(capture.clone());
+        let db = tracing::subscriber::with_default(subscriber, || {
+            ChainDB::open_with_config(dir, &ImmutableConfig::default(), k).unwrap()
+        });
+        let warns = capture
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|m| m.contains("unreachable"))
+            .cloned()
+            .collect();
+        (db, warns)
+    }
+
+    /// A clean shutdown flushes the k-deep prefix of the volatile chain to
+    /// the ImmutableDB but defers WAL reclamation, so the restart replays
+    /// those flushed blocks into the VolatileDB and the open-time prune
+    /// removes them again. They are already immutable: no block is lost and
+    /// nothing will be re-fetched, so the restart must NOT warn that pruned
+    /// blocks are unreachable. Every block must still be served.
+    #[test]
+    fn clean_restart_after_shutdown_flush_does_not_warn_unreachable() {
+        let dir = tempfile::tempdir().unwrap();
+        let k = 3;
+        {
+            let mut db =
+                ChainDB::open_with_config(dir.path(), &ImmutableConfig::default(), k).unwrap();
+            build_chain(&mut db, 10);
+            // Exactly what the node's SIGTERM path does.
+            let flushed = db.flush_all_to_immutable().unwrap();
+            assert_eq!(flushed, 7, "blocks 1..=7 are k-deep and flushed");
+            db.persist().unwrap();
+        }
+
+        let (db, warns) = reopen_capturing_unreachable_warns(dir.path(), k);
+        assert!(
+            warns.is_empty(),
+            "a clean restart must not report flushed blocks as unreachable: {warns:?}"
+        );
+        assert_eq!(
+            db.open_prune(),
+            UnreachablePrune {
+                at_or_below_anchor: 7,
+                above_anchor: 0
+            },
+            "the replayed flushed blocks are dropped as already immutable"
+        );
+
+        // Every block is still served: 1..=7 from the ImmutableDB, 8..=10
+        // from the VolatileDB, and the tip is unchanged.
+        assert_eq!(db.volatile_block_count(), 3);
+        for i in 1..=10u8 {
+            assert_eq!(
+                db.get_block(&make_hash(i)).unwrap(),
+                Some(format!("block{i}").into_bytes()),
+                "block {i} must still be served after restart"
+            );
+        }
+        assert_eq!(
+            db.get_tip_info(),
+            Some((SlotNo(10), make_hash(10), BlockNo(10)))
+        );
+    }
+
+    /// Control: a persisted volatile block ABOVE the immutable tip whose
+    /// parent is missing really is disconnected. It is still dropped and
+    /// still reported with the WARN, alongside the silent drop of the
+    /// already-immutable replayed blocks; the connected window survives.
+    #[test]
+    fn restart_warns_and_drops_disconnected_volatile_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let k = 3;
+        let orphan = make_hash(50);
+        {
+            let mut db =
+                ChainDB::open_with_config(dir.path(), &ImmutableConfig::default(), k).unwrap();
+            build_chain(&mut db, 10);
+            // Parent make_hash(49) was never stored: a crash-left gap.
+            db.add_block(
+                orphan,
+                SlotNo(50),
+                BlockNo(50),
+                make_hash(49),
+                b"orphan".to_vec(),
+            )
+            .unwrap();
+            db.flush_all_to_immutable().unwrap();
+            db.persist().unwrap();
+        }
+
+        let (db, warns) = reopen_capturing_unreachable_warns(dir.path(), k);
+        assert_eq!(warns.len(), 1, "exactly one unreachable WARN: {warns:?}");
+        assert!(
+            warns[0].contains("pruned=1"),
+            "the WARN counts only the disconnected block: {warns:?}"
+        );
+        assert_eq!(
+            db.open_prune(),
+            UnreachablePrune {
+                at_or_below_anchor: 7,
+                above_anchor: 1
+            }
+        );
+        assert!(!db.has_block(&orphan), "the disconnected block is dropped");
+        for i in 1..=10u8 {
+            assert!(db.has_block(&make_hash(i)), "block {i} must survive");
         }
     }
 }
