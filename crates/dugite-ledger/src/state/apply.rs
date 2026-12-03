@@ -1962,6 +1962,10 @@ impl LedgerState {
                         )
                         .with_pools_arc(std::sync::Arc::clone(&block_registered_pool_ids))
                         .with_dreps_arc(std::sync::Arc::clone(&block_registered_drep_ids))
+                        // O(1) imbl clone of the LIVE registry at THIS tx's
+                        // apply point: the refund of an UnRegDRep is compared
+                        // with the deposit stored by an earlier tx of the block.
+                        .with_drep_registry(self.gov.governance.dreps.clone())
                         .with_vrf_key_registry_arc(std::sync::Arc::clone(
                             &block_registered_vrf_keys,
                         ))
