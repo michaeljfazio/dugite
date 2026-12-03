@@ -2761,9 +2761,29 @@ pub(crate) fn read_redeemers(
 /// Dijkstra hard fork, so `era == Dijkstra` is the exact proxy for the gate.
 /// The whole list branch fails (empty `0x80` included) — only the Conway map
 /// form is accepted at PV12+.
+///
+/// The map branch is taken for cborg's `TypeMapLenIndef` and `TypeMapLen` only:
+///
+/// ```haskell
+/// peekTokenType >>= \case
+///   TypeMapLenIndef -> decodeMapRedeemers
+///   TypeMapLen -> decodeMapRedeemers
+///   _ -> ifDecoderVersionAtLeast (natVersion @12) (fail ...) decodeListRedeemers
+/// ```
+///
+/// `0xbb` (a map with an 8-byte length) is `TypeMapLen64`, so Haskell sends it down the list
+/// branch, where `decodeListLenOrIndef` refuses a map head. minicbor reports it as
+/// `Type::Map`, so the head byte is checked explicitly (as `read_babbage_tx_output` does).
 fn read_redeemers_raw(r: &mut Reader<'_>, era: Era) -> Result<Vec<Redeemer>, SerializationError> {
     let ty = r.peek_major()?;
     match ty {
+        Type::Map | Type::MapIndef if r.peek_byte() == Some(0xbb) => {
+            Err(SerializationError::CborDecode(
+                "redeemers: an 8-byte map head (0xbb) is cborg's TypeMapLen64, which \
+                 the redeemers decoder routes to the list decoder, not the map decoder"
+                    .to_string(),
+            ))
+        }
         Type::Map | Type::MapIndef => {
             // Conway map form: { [tag, index] => [data, ex_units] }
             // Use read_map to handle both definite- and indefinite-length maps.
@@ -2989,6 +3009,13 @@ fn open_plutus_data(r: &mut Reader<'_>) -> Result<Open<PlutusData, PdKind>, Seri
             let tag_val = r.probe_tag()?;
             match tag_val {
                 2 | 3 => {
+                    // Only the one-byte heads 0xc2 / 0xc3 are a bignum: plutus-core's
+                    // `decodeData` dispatches on cborg's `peekTokenType`, which reports
+                    // `TypeInteger` for those two bytes alone. A wide head (`d8 02`,
+                    // `d9 0002`, ...) is `TypeTag` -> `decodeConstr` -> "Unrecognized tag 2",
+                    // so `read_bounded_plutus_bigint` refuses it (as the Alonzo-family
+                    // decoder and dugite-uplc's `decode_tagged` already do).
+                    //
                     // bignum: the mantissa is a PlutusData ByteString leaf, so
                     // it must obey the plutus 64-byte-per-chunk bound (Note
                     // [The 64-byte limit], #28). Route through the bounded

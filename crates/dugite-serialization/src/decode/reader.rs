@@ -55,8 +55,12 @@ pub const TAG_EMBEDDED_CBOR: u64 = 24;
 /// callers do not need era-specific dispatch.
 const TAG_SET: u64 = 258;
 
-/// Tag 258 encoded as two bytes: `0xd9 0x01 0x02` (major 6, info 25, value 258).
-/// This is the only legal CBOR encoding for tag 258 (canonical form).
+/// Tag 258 in its minimal head, `0xd9 0x01 0x02` (major 6, info 25, value 258).
+///
+/// It is NOT the only form the reference accepts: cborg's `decodeTag` / `decodeTag64`
+/// read the tag value from any head width (`da 00000102`, `db 0000000000000102`), so the
+/// set readers compare the decoded VALUE, never these bytes. Kept for the tests.
+#[cfg(test)]
 const TAG_258_HEADER: [u8; 3] = [0xd9, 0x01, 0x02];
 
 /// A CBOR reader wrapping [`minicbor::Decoder`] with offset-tracking capability.
@@ -1061,6 +1065,27 @@ impl<'b> Reader<'b> {
         }
     }
 
+    /// Refuse a bignum whose tag head is not the one-byte `0xc2` / `0xc3`.
+    ///
+    /// cborg's `decodeInteger` (`tryConsumeInteger`, cborg 0.2.10 `Codec/CBOR/Read.hs`) reads a
+    /// bignum only from the heads `0xc2` (`readBigUInt`) and `0xc3` (`readBigNInt`); every other
+    /// first byte is `DecodeFailure`. Its `peekTokenType` agrees: `decodeTokenTypeTable` maps
+    /// `encodeHeader 6 2` and `encodeHeader 6 3` to `TypeInteger` and every other tag head,
+    /// including a wide `d8 02` / `d9 0002` / `da 00000002` / `db 00..02`, to `TypeTag` /
+    /// `TypeTag64`, so plutus-core's `decodeData` routes a wide head to `decodeConstr`, which
+    /// fails with "Unrecognized tag 2". Unlike every other tag in the ledger (read by VALUE,
+    /// whatever its head width), a bignum tag is therefore recognised by its head BYTE.
+    fn expect_inline_bignum_head(&self, what: &str) -> Result<(), SerializationError> {
+        match self.peek_byte() {
+            Some(0xc2) | Some(0xc3) => Ok(()),
+            other => Err(SerializationError::CborDecode(format!(
+                "{what}: a bignum tag must be the one-byte head 0xc2 or 0xc3, got head {other:02x?} \
+                 at position {} (cborg decodeInteger reads no wider form)",
+                self.inner.position()
+            ))),
+        }
+    }
+
     /// Read a CBOR integer or bignum, returning an arbitrary-precision `BigInt`.
     ///
     /// Handles four CBOR shapes:
@@ -1075,6 +1100,7 @@ impl<'b> Reader<'b> {
         let ty = self.peek_major()?;
         match ty {
             Type::Tag => {
+                self.expect_inline_bignum_head("read_bigint")?;
                 let tag_val = self
                     .inner
                     .tag()
@@ -1134,6 +1160,7 @@ impl<'b> Reader<'b> {
         let ty = self.peek_major()?;
         match ty {
             Type::Tag => {
+                self.expect_inline_bignum_head("read_bounded_plutus_bigint")?;
                 let tag_val = self
                     .inner
                     .tag()
@@ -1887,6 +1914,89 @@ mod tests {
         let mut r = Reader::new(&data);
         let set = r.read_set(|rr| rr.read_uint()).unwrap();
         assert_eq!(set, vec![10, 20]);
+    }
+
+    /// cborg's `decodeTag` / `decodeTag64` read tag 258 from any head width
+    /// (`tryConsumeTag`: `d9` 2 bytes, `da` 4 bytes, `db` 8 bytes, no canonicity check), and
+    /// `allowTag setTag` compares the VALUE. Both set readers accept every width.
+    #[test]
+    fn read_set_accepts_tag_258_at_every_head_width() {
+        let heads: [&[u8]; 3] = [
+            &[0xd9, 0x01, 0x02],
+            &[0xda, 0x00, 0x00, 0x01, 0x02],
+            &[0xdb, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02],
+        ];
+        for head in heads {
+            let mut data = head.to_vec();
+            data.extend(cbor_array_hdr(2));
+            data.extend(cbor_uint(10));
+            data.extend(cbor_uint(20));
+            let mut r = Reader::new(&data);
+            assert_eq!(r.read_set(|rr| rr.read_uint()).unwrap(), vec![10, 20]);
+            assert_eq!(r.position(), data.len());
+            let mut r = Reader::new(&data);
+            assert_eq!(
+                r.read_set_strict(|rr| rr.read_uint()).unwrap(),
+                vec![10, 20]
+            );
+            assert_eq!(r.position(), data.len());
+        }
+        // A wide head of any OTHER tag value is still not a set tag.
+        let mut data = vec![0xda, 0x00, 0x00, 0x01, 0x03];
+        data.extend(cbor_array_hdr(0));
+        assert!(Reader::new(&data).read_set(|rr| rr.read_uint()).is_err());
+        assert!(Reader::new(&data)
+            .read_set_strict(|rr| rr.read_uint())
+            .is_err());
+    }
+
+    /// cborg's `decodeInteger` reads a bignum from the one-byte heads `c2` / `c3` only
+    /// (`tryConsumeInteger`); any wider head of tag 2 or 3 is refused by both bignum readers.
+    #[test]
+    fn bignum_readers_refuse_a_wide_tag_head() {
+        for head in [
+            &[0xd8, 0x02][..],
+            &[0xd9, 0x00, 0x02],
+            &[0xda, 0x00, 0x00, 0x00, 0x02],
+            &[0xdb, 0, 0, 0, 0, 0, 0, 0, 0x02],
+            &[0xd8, 0x03],
+        ] {
+            let mut data = head.to_vec();
+            data.extend(cbor_bytes(&[0x05]));
+            assert!(Reader::new(&data).read_bigint().is_err(), "{head:02x?}");
+            assert!(
+                Reader::new(&data).read_bounded_plutus_bigint().is_err(),
+                "{head:02x?}"
+            );
+        }
+        for (head, value) in [(0xc2u8, 5), (0xc3, -6)] {
+            let data = [head, 0x41, 0x05];
+            assert_eq!(
+                Reader::new(&data).read_bigint().unwrap(),
+                BigInt::from(value)
+            );
+            assert_eq!(
+                Reader::new(&data).read_bounded_plutus_bigint().unwrap(),
+                BigInt::from(value)
+            );
+        }
+    }
+
+    /// `decodeRationalWithTag` = `assertTag 30` = `decodeTagMaybe` (any head width).
+    #[test]
+    fn read_rational_accepts_a_wide_tag_30_head() {
+        for head in [
+            &[0xd8, 0x1e][..],
+            &[0xd9, 0x00, 0x1e],
+            &[0xda, 0, 0, 0, 0x1e],
+        ] {
+            let mut data = head.to_vec();
+            data.extend(cbor_array_hdr(2));
+            data.extend(cbor_uint(1));
+            data.extend(cbor_uint(2));
+            let r = Reader::new(&data).read_rational().unwrap();
+            assert_eq!((r.numerator, r.denominator), (1, 2), "{head:02x?}");
+        }
     }
 
     #[test]
