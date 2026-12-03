@@ -63,7 +63,7 @@ Find the version you are upgrading **from**:
 **Full replay, no re-import.** Native reference scripts now keep their original
 bytes in the UTxO store and the ledger snapshot (issue #1275), and the threshold
 of a native `n of k` script is stored as a signed 64-bit integer (issue #1163,
-`SNAPSHOT_VERSION` 41, UTxO store schema 3). Older stores lack the bytes and
+`SNAPSHOT_VERSION` 44, UTxO store schema 3). Older stores lack the bytes and
 cannot be repaired in place, so on first start the node quarantines
 `ledger-snapshot.bin`, wipes `utxo-store/`, and rebuilds both by replaying the
 ImmutableDB from genesis. A node restored with `mithril-import` instead gets the
