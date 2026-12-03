@@ -1167,8 +1167,7 @@ pub struct ProposalState {
     ///
     /// Assigned from the monotonic `GovernanceState::proposal_count` counter
     /// (read BEFORE it is incremented) at every ingest site: `eras/conway.rs`
-    /// (live block-apply GOV rule), `state/governance.rs` `process_proposal` /
-    /// `process_proposal_with_delta` (test/dead-path), and reconstructed by
+    /// (live block-apply GOV rule), `state/governance.rs` `process_proposal` (test-only path), and reconstructed by
     /// enumeration order when loading a Haskell ledger-state dump
     /// (`state/mod.rs::from_haskell_snapshot`, which decodes proposals from an
     /// on-wire `StrictSeq` that preserves the OMap's insertion order).

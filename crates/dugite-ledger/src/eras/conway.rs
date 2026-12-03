@@ -2183,7 +2183,12 @@ fn process_governance_votes_and_proposals(
                 // purpose OR an active (in-flight) proposal.
                 let valid_root =
                     prev_action_matches_enacted_root(&proposal.gov_action, prev, governance);
-                let in_flight = governance.proposals.contains_key(prev);
+                // The parent must be a node of THIS purpose's graph
+                // (Proposals.hs L326-327), so it must have the same purpose.
+                let in_flight = governance.proposals.get(prev).is_some_and(|p| {
+                    gov_action_purpose_tag(&p.procedure.gov_action)
+                        == gov_action_purpose_tag(&proposal.gov_action)
+                });
                 valid_root || in_flight
             }
         };

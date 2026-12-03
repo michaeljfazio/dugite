@@ -123,13 +123,6 @@ class = "ledger-rules: NetworkMismatch and RedeemerIndexOutOfRange become the ge
 issue = 1180
 
 [[entry]]
-id = "00149"
-expected = "InvalidPrevGovActionId"
-observed = "pass"
-class = "ledger: InvalidPrevGovActionId accepts a parent of a different governance purpose (in-flight or earlier in the same tx)"
-issue = 1223
-
-[[entry]]
 id = "00202"
 expected = "ProposalCantFollow"
 observed = "unmapped:ConwayMempoolFailure (generic fallback, text: \"transaction validation failed\"; ledger: ProposalCantFollow)"
