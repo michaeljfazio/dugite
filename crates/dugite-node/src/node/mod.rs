@@ -4134,14 +4134,10 @@ impl Node {
                 }
             } else {
                 // #1055: do NOT claim leader election is disabled — it is not.
-                // On a Conway-from-genesis chain the `set` pre-fill is cleared
-                // deliberately (see `finalize_genesis_state`'s
-                // `conway_from_genesis` branch) for Haskell-faithful RUPD
-                // timing, so this branch is the NORMAL boot state there, and
-                // `EpochSnapshots::issuer_snapshot` reads the `mark` pre-fill
-                // (the genesis distribution), and only when no `mark` exists
-                // does `LedgerState::pool_distribution_for_slot` compute the
-                // distribution from live delegations + stake and
+                // With no seeded genesis snapshot (a genesis without staking)
+                // this branch is the NORMAL boot state, and
+                // `LedgerState::pool_distribution_for_slot` falls back to
+                // computing the distribution from live delegations + stake and
                 // reward balances (mirroring Haskell's genesis `nesPd`, which
                 // is a separate field from `esSnapshots` and drives epoch-0
                 // leader election even though ssStakeGo/Set/Mark are `mempty`).
@@ -4153,7 +4149,7 @@ impl Node {
                 info!(
                     pool_id = %creds.pool_id,
                     "Block producer: no 'set' snapshot yet — leader election uses the \
-                     genesis distribution in `mark` (normal on a Conway-from-genesis chain) \
+                     live-delegation fallback (normal when genesis has no staking) \
                      until the first SNAP rotation populates it"
                 );
             }
@@ -11117,55 +11113,28 @@ impl Node {
         // === Conway-from-genesis correction ===
         //
         // For chains that boot directly in Conway (e.g. local devnet at
-        // PV10+), the historical genesis init is wrong in two ways and
+        // PV10+), the default genesis init has the wrong `prev_d`, which
         // would otherwise compound into a ~3.6T-lovelace per-boundary
         // ledger divergence vs the Haskell reference (see
         // .claude/skills/devnet-validate/audit-findings/
         // 2026-05-28-round2-rupd-divergence.md):
         //
-        // 1. `LedgerState::new` defaults `prev_d = 1/1` (Shelley overlay
-        //    convention). Conway always has `d = 0`, so at boundary 0→1
-        //    `compute_reward_update` would take the overlay branch and
-        //    drain `floor(rho * reserves)` from reserves to treasury
-        //    immediately. Haskell with the correct `prev_d = 0/1` enters
-        //    the non-overlay branch and sees `bprev_total_blocks = 0`
-        //    (no preceding epoch), producing `expansion = 0`. Override
-        //    `prev_d` to Conway's invariant.
+        // `LedgerState::new` defaults `prev_d = 1/1` (Shelley overlay
+        // convention). Conway always has `d = 0`, so at boundary 0→1
+        // `compute_reward_update` would take the overlay branch and
+        // drain `floor(rho * reserves)` from reserves to treasury
+        // immediately. Haskell with the correct `prev_d = 0/1` enters
+        // the non-overlay branch and sees `bprev_total_blocks = 0`
+        // (no preceding epoch), producing `expansion = 0`. Override
+        // `prev_d` to Conway's invariant.
         //
-        // 2. `finalize_genesis_state` pre-fills both `snapshots.mark`
-        //    AND `snapshots.set` with the genesis stake distribution so
-        //    the forge can find pool stake in epoch 0. The CORRECT
-        //    Haskell-matching shape (verified empirically against a
-        //    cardano-cli ledger-state dump at boundary 2→3) is:
+        // The genesis stake snapshots are NOT touched here: they are seeded
+        // separately, below, by whether the genesis ledger is Shelley-based,
+        // not by protocol version.
         //
-        //        mark = pre-fill (Haskell's instant stake at end of epoch 0)
-        //        set  = mempty
-        //        go   = mempty
-        //
-        //    With that, the SNAP rotations produce:
-        //        After NEWEPOCH 1: mark=new, set=pre-fill, go=mempty
-        //        After NEWEPOCH 2: mark=new2, set=end-of-0, go=pre-fill
-        //        After NEWEPOCH 3: mark=new3, set=end-of-1, go=end-of-0
-        //
-        //    The pulser in epoch 1 sees go=mempty (no distribution at
-        //    boundary 1→2). The pulser in epoch 2 sees go=pre-fill
-        //    (first non-empty: distributes ~22 ADA per delegator at
-        //    boundary 2→3 — matches Haskell byte-exact).
-        //
-        //    The Conway-from-genesis correction below CLEARS the SET
-        //    snapshot pre-fill but KEEPS the MARK pre-fill, which is
-        //    the minimal change from `finalize_genesis_state`'s default
-        //    (pre-fill both) to the Haskell-matching shape (pre-fill
-        //    mark only). Cleared the SET pre-fill: addresses the
-        //    boundary-1→2 over-distribution. Kept the MARK pre-fill:
-        //    addresses the boundary-2→3 under-distribution (the 22.14B
-        //    reserves diff observed in the 2026-05-28 session).
-        //
-        // Both Byron-genesis chains (mainnet/preview/preprod) and the
-        // Mithril-restore path are unaffected: they either never reach
-        // Conway during the harmful boundary 0→1 window, or load
-        // snapshots from the Haskell snapshot file which is already
-        // correct for the chain's current state.
+        // Byron-genesis chains (mainnet/preprod) and the Mithril-restore path
+        // are unaffected: they never reach Conway during the harmful
+        // boundary 0→1 window, or they load their state from a file.
         let conway_from_genesis = ledger.epochs.protocol_params.protocol_version_major >= 9;
         if conway_from_genesis {
             ledger.epochs.prev_d = dugite_primitives::transaction::Rational {
@@ -11174,15 +11143,29 @@ impl Node {
             };
             ledger.epochs.prev_protocol_version_major =
                 ledger.epochs.protocol_params.protocol_version_major;
-            // Clear ONLY the `set` snapshot pre-fill; keep `mark` so the
-            // SNAP rotation produces the Haskell-matching pattern of
-            // first non-empty `go` at boundary 2→3 (not 1→2).
-            ledger.epochs.snapshots.set = None;
             info!(
                 pv = ledger.epochs.protocol_params.protocol_version_major,
-                "Conway-from-genesis: cleared genesis snapshot pre-fill and \
-                 set prev_d=0/1 for Haskell-faithful RUPD timing"
+                "Conway-from-genesis: set prev_d=0/1 for Haskell-faithful RUPD timing"
             );
+        }
+
+        // === Genesis stake snapshots on an epoch-0 Shelley trigger ===
+        //
+        // cardano-node 11.2.x (ouroboros-consensus-cardano 5.4.0.1,
+        // `Ouroboros/Consensus/Cardano/Node.hs:398-408` `seedInitialStakeSnapshots`,
+        // applied in `shelleyInjection` at `:936-946`) sets go = set = mark
+        // from the genesis stake when the era current at slot 0 is
+        // Shelley-based, which is exactly when the Shelley hard fork is
+        // triggered at epoch 0. The first rewards are then paid at the 1→2
+        // boundary for epoch-0 blocks. Real networks with a Byron era
+        // (mainnet, preprod) start in Byron and are never seeded; preview
+        // starts in a Shelley-based era but its genesis has no staking, so
+        // `mark` is empty and the seed is a no-op.
+        //
+        // (cardano-node 11.0.1's consensus has no such seeding: only mark was
+        // seeded and the first rewards came at 2→3. The owner's bar is 11.2.x.)
+        if shelley_transition_epoch == 0 {
+            ledger.seed_initial_stake_snapshots();
         }
 
         ledger
@@ -12783,6 +12766,8 @@ mod ledger_anchor_tests;
 mod ledger_behind_watchdog_tests;
 #[cfg(test)]
 mod ledger_seq_undo_tests;
+#[cfg(test)]
+mod genesis_stake_seed_tests;
 #[cfg(test)]
 mod rollback_window_tests;
 #[cfg(test)]
