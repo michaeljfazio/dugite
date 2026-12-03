@@ -890,11 +890,11 @@ pub(crate) fn encode_pool_params_map(
         // owners as tag(258) set — sorted for canonical CBOR
         let mut sorted_owners = pool.owners.clone();
         sorted_owners.sort();
-        enc.tag(minicbor::data::Tag::new(258)).ok();
-        enc.array(sorted_owners.len() as u64).ok();
+        let owners_indef = open_tagged_set(enc, sorted_owners.len());
         for owner in &sorted_owners {
             enc.bytes(owner).ok();
         }
+        close_if_indefinite(enc, owners_indef);
         // relays
         enc.array(pool.relays.len() as u64).ok();
         for relay in &pool.relays {
@@ -1132,11 +1132,11 @@ fn encode_stake_pools(enc: &mut minicbor::Encoder<&mut Vec<u8>>, pool_ids: &[Vec
     // CBOR canonical Set requires elements in sorted order
     let mut sorted_ids = pool_ids.to_owned();
     sorted_ids.sort();
-    enc.tag(minicbor::data::Tag::new(258)).ok();
-    enc.array(sorted_ids.len() as u64).ok();
+    let set_indef = open_tagged_set(enc, sorted_ids.len());
     for pid in &sorted_ids {
         enc.bytes(pid).ok();
     }
+    close_if_indefinite(enc, set_indef);
 }
 
 fn encode_drep_stake_distr(
@@ -1218,13 +1218,13 @@ fn encode_drep_delegations(
         // Key: DRep
         encode_drep_key(enc, &group.drep);
         // Value: Set<Credential> = tag(258) array(n) [array(2) [type, hash], ...]
-        enc.tag(minicbor::data::Tag::new(258)).ok();
-        enc.array(group.credentials.len() as u64).ok();
+        let set_indef = open_tagged_set(enc, group.credentials.len());
         for (cred_type, cred_hash) in &group.credentials {
             enc.array(2).ok();
             enc.u8(*cred_type).ok();
             enc.bytes(cred_hash).ok();
         }
+        close_if_indefinite(enc, set_indef);
     }
 }
 
@@ -1480,13 +1480,13 @@ fn encode_drep_state(
         // [3] drepDelegs: tag(258) Set of Credential — sorted for canonical CBOR
         let mut sorted_delegators = drep.delegator_hashes.clone();
         sorted_delegators.sort();
-        enc.tag(minicbor::data::Tag::new(258)).ok();
-        enc.array(sorted_delegators.len() as u64).ok();
+        let delegs_indef = open_tagged_set(enc, sorted_delegators.len());
         for dh in &sorted_delegators {
             enc.array(2).ok();
             enc.u8(0).ok(); // KeyHashObj
             enc.bytes(dh).ok();
         }
+        close_if_indefinite(enc, delegs_indef);
     }
 }
 
@@ -1804,11 +1804,11 @@ fn encode_gov_action(enc: &mut minicbor::Encoder<&mut Vec<u8>>, action: &GovActi
             enc.u32(4).ok();
             encode_opt_gov_action_id(enc, prev_action_id.as_ref());
             // Set (Credential ColdCommitteeRole) — tag 258 wrapped array.
-            enc.tag(minicbor::data::Tag::new(258)).ok();
-            enc.array(members_to_remove.len() as u64).ok();
+            let remove_indef = open_tagged_set(enc, members_to_remove.len());
             for cred in members_to_remove {
                 encode_credential(enc, cred);
             }
+            close_if_indefinite(enc, remove_indef);
             // Map (Credential ColdCommitteeRole) EpochNo
             enc.map(members_to_add.len() as u64).ok();
             for (cred, epoch) in members_to_add {
@@ -2134,13 +2134,13 @@ fn encode_ratify_state(
         encode_gov_action_state(enc, proposal);
     }
     // [2] rsExpired: Set of GovActionId (tag(258) + array per Haskell Set encoding)
-    enc.tag(minicbor::data::Tag::new(258)).ok();
-    enc.array(expired.len() as u64).ok();
+    let expired_indef = open_tagged_set(enc, expired.len());
     for action_id in expired {
         enc.array(2).ok();
         enc.bytes(&action_id.tx_id).ok();
         enc.u32(action_id.action_index).ok();
     }
+    close_if_indefinite(enc, expired_indef);
     // [3] rsDelayed
     enc.bool(delayed).ok();
 }
@@ -2684,6 +2684,36 @@ fn close_if_indefinite(enc: &mut minicbor::Encoder<&mut Vec<u8>>, was_indefinite
     }
 }
 
+/// Open a Haskell `Set` the way `encodeSet` writes it at protocol version >= 9
+/// (cardano-ledger-binary rev 95b369053fd3, `Encoding/Encoder.hs` L479-490):
+///
+/// ```haskell
+/// encodeSet encodeValue f =
+///   let foldableEncoding = foldMap' encodeValue f
+///       varLenSetEncoding = variableListLenEncoding (Set.size f) foldableEncoding
+///    in ifEncodingVersionAtLeast (natVersion @2)
+///         ( ifEncodingVersionAtLeast (natVersion @9)
+///             (encodeTag setTag <> varLenSetEncoding)
+///             varLenSetEncoding )
+///         (encodeTag setTag <> exactListLenEncoding (Set.size f) foldableEncoding)
+/// ```
+///
+/// `variableListLenEncoding` (L464-467) writes a definite array up to
+/// `lengthThreshold = 23` elements (L442-443) and `9f .. ff` above it. So
+/// tag 258 comes first, then the length rule. Every LSQ reply this module
+/// encodes is a Conway-era reply (PV >= 9), so the tag is unconditional here.
+///
+/// The return value goes to [`close_if_indefinite`] after the elements. Before
+/// this helper six `Set` sites wrote `tag(258)` + an always-definite
+/// `array(n)`, which differs from cardano-node's bytes for any Set of 24 or
+/// more elements (e.g. `GetStakePools` on any public network). The one `Set`
+/// not routed here yet is `spssSelfDelegatedOwners` in [`encode_snap_shot`],
+/// which the `StakePoolSnapShot` 11.2.x change rewrites.
+fn open_tagged_set(enc: &mut minicbor::Encoder<&mut Vec<u8>>, len: usize) -> bool {
+    enc.tag(minicbor::data::Tag::new(258)).ok();
+    open_variable_array(enc, len)
+}
+
 /// `NewEpochState[4]` — `StrictMaybe PulsingRewUpdate` (#1071).
 ///
 /// ```haskell
@@ -2750,8 +2780,7 @@ fn encode_possible_reward_update(
                 enc.array(2).ok();
                 enc.u8(cred[28]).ok();
                 enc.bytes(&cred[..28]).ok();
-                enc.tag(minicbor::data::Tag::new(258)).ok();
-                let set_indef = open_variable_array(enc, entries.len());
+                let set_indef = open_tagged_set(enc, entries.len());
                 for entry in entries {
                     // Reward = array(3)[rewardType (0=Member,1=Leader), pool(28B), amount]
                     enc.array(3).ok();
@@ -7035,5 +7064,236 @@ mod tests {
             })
             .collect();
         assert_eq!(keys, [0, 1, 2, 3], "Keys must appear in order 0,1,2,3");
+    }
+}
+
+/// Every `Set` in an LSQ reply must carry Haskell `encodeSet`'s bytes at
+/// PV >= 9: `tag(258)`, then a definite array up to `lengthThreshold = 23`
+/// elements and an indefinite `9f .. ff` array above (cardano-ledger-binary
+/// rev 95b369053fd3, `Encoding/Encoder.hs` L442-443, L458-490).
+///
+/// Each test drives the REAL reply encoder (`encode_query_result`) and looks
+/// for the Set's exact expected bytes, built here byte by byte without the
+/// production helpers, at sizes 0, 23, 24 and 300.
+#[cfg(test)]
+mod set_encoding_threshold_tests {
+    use super::encode_query_result;
+    use crate::node::n2c_query::types::{
+        DRepDelegationGroup, DRepKey, DRepSnapshot, GovActionId, GovStateSnapshot,
+        PoolParamsSnapshot, ProposalSnapshot, QueryResult,
+    };
+    use dugite_primitives::credentials::Credential;
+    use dugite_primitives::hash::Hash28;
+    use dugite_primitives::transaction::{GovAction, Rational};
+
+    const SIZES: [usize; 4] = [0, 23, 24, 300];
+
+    /// Haskell `encodeSet` at PV >= 9, over already-encoded elements.
+    fn haskell_set(elems: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = vec![0xd9, 0x01, 0x02]; // tag(258)
+        if elems.len() <= 23 {
+            out.push(0x80 | elems.len() as u8); // encodeListLen n
+        } else {
+            out.push(0x9f); // encodeListLenIndef
+        }
+        for e in elems {
+            out.extend_from_slice(e);
+        }
+        if elems.len() > 23 {
+            out.push(0xff); // encodeBreak
+        }
+        out
+    }
+
+    /// The i-th 28-byte hash; ascending in `i`, so already in Set order.
+    fn h28(i: usize) -> Vec<u8> {
+        let mut h = vec![0x5a; 28];
+        h[0] = (i >> 8) as u8;
+        h[1] = i as u8;
+        h
+    }
+
+    fn bstr28(h: &[u8]) -> Vec<u8> {
+        let mut v = vec![0x58, 0x1c];
+        v.extend_from_slice(h);
+        v
+    }
+
+    /// `Credential` = `[0, keyhash]`.
+    fn key_cred(h: &[u8]) -> Vec<u8> {
+        let mut v = vec![0x82, 0x00];
+        v.extend(bstr28(h));
+        v
+    }
+
+    /// The expected Set must appear exactly once in the reply, and the reply
+    /// must be one well-formed CBOR item.
+    fn assert_set_in_reply(reply: &[u8], expected_set: &[u8], what: &str, n: usize) {
+        let hits = reply
+            .windows(expected_set.len())
+            .filter(|w| *w == expected_set)
+            .count();
+        assert_eq!(
+            hits, 1,
+            "{what} with {n} elements: reply does not carry Haskell encodeSet's bytes \
+             (header {:#04x})",
+            expected_set[3]
+        );
+        let mut dec = minicbor::Decoder::new(reply);
+        dec.skip().expect("reply is well-formed CBOR");
+        assert_eq!(dec.position(), reply.len(), "{what}: trailing bytes");
+    }
+
+    #[test]
+    fn get_stake_pools_reply_is_byte_exact_at_the_threshold() {
+        for n in SIZES {
+            let ids: Vec<Vec<u8>> = (0..n).map(h28).collect();
+            let reply = encode_query_result(&QueryResult::StakePools(ids.clone()));
+            let elems: Vec<Vec<u8>> = ids.iter().map(|h| bstr28(h)).collect();
+            // MsgResult [4, [Set]]: the whole reply, byte for byte.
+            let mut expected = vec![0x82, 0x04, 0x81];
+            expected.extend(haskell_set(&elems));
+            assert_eq!(reply, expected, "GetStakePools with {n} pools");
+        }
+    }
+
+    #[test]
+    fn pool_params_owners_set_is_byte_exact_at_the_threshold() {
+        for n in SIZES {
+            let owners: Vec<Vec<u8>> = (0..n).map(h28).collect();
+            let reply = encode_query_result(&QueryResult::PoolParams(vec![PoolParamsSnapshot {
+                pool_id: vec![0x34; 28],
+                vrf_keyhash: vec![0u8; 32],
+                pledge: 1,
+                cost: 2,
+                margin_num: 1,
+                margin_den: 10,
+                reward_account: vec![0xe0; 29],
+                owners: owners.clone(),
+                relays: vec![],
+                metadata_url: None,
+                metadata_hash: None,
+            }]));
+            let elems: Vec<Vec<u8>> = owners.iter().map(|h| bstr28(h)).collect();
+            assert_set_in_reply(&reply, &haskell_set(&elems), "PoolParams owners", n);
+        }
+    }
+
+    #[test]
+    fn drep_delegations_value_set_is_byte_exact_at_the_threshold() {
+        for n in SIZES {
+            let creds: Vec<(u8, Vec<u8>)> = (0..n).map(|i| (0u8, h28(i))).collect();
+            let reply =
+                encode_query_result(&QueryResult::DRepDelegations(vec![DRepDelegationGroup {
+                    drep: DRepKey {
+                        drep_type: 0,
+                        drep_hash: Some(vec![0xbb; 28]),
+                    },
+                    credentials: creds.clone(),
+                }]));
+            let elems: Vec<Vec<u8>> = creds.iter().map(|(_, h)| key_cred(h)).collect();
+            assert_set_in_reply(&reply, &haskell_set(&elems), "DRepDelegations value", n);
+        }
+    }
+
+    #[test]
+    fn drep_state_delegs_set_is_byte_exact_at_the_threshold() {
+        for n in SIZES {
+            let delegators: Vec<Vec<u8>> = (0..n).map(h28).collect();
+            let reply = encode_query_result(&QueryResult::DRepState(vec![DRepSnapshot {
+                credential_hash: vec![0x11; 28],
+                credential_type: 0,
+                deposit: 500_000_000,
+                anchor_url: None,
+                anchor_hash: None,
+                expiry_epoch: 200,
+                delegator_hashes: delegators.clone(),
+            }]));
+            let elems: Vec<Vec<u8>> = delegators.iter().map(|h| key_cred(h)).collect();
+            assert_set_in_reply(&reply, &haskell_set(&elems), "DRepState drepDelegs", n);
+        }
+    }
+
+    fn proposal_with(action: GovAction) -> ProposalSnapshot {
+        ProposalSnapshot {
+            tx_id: vec![0xaa; 32],
+            action_index: 0,
+            action_type: "UpdateCommittee".to_string(),
+            proposed_epoch: 40,
+            expires_epoch: 46,
+            yes_votes: 0,
+            no_votes: 0,
+            abstain_votes: 0,
+            deposit: 100_000_000_000,
+            return_addr: vec![0xe0; 29],
+            anchor_url: "https://example.invalid/a.json".to_string(),
+            anchor_hash: vec![0x11; 32],
+            gov_action: action,
+            committee_votes: Vec::new(),
+            drep_votes: Vec::new(),
+            spo_votes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn update_committee_members_to_remove_is_byte_exact_at_the_threshold() {
+        for n in SIZES {
+            let hashes: Vec<Vec<u8>> = (0..n).map(h28).collect();
+            let remove: Vec<Credential> = hashes
+                .iter()
+                .map(|h| Credential::VerificationKey(Hash28::from_bytes(h[..].try_into().unwrap())))
+                .collect();
+            let action = GovAction::UpdateCommittee {
+                prev_action_id: None,
+                members_to_remove: remove,
+                members_to_add: Default::default(),
+                threshold: Rational {
+                    numerator: 2,
+                    denominator: 3,
+                },
+            };
+            let reply = encode_query_result(&QueryResult::Proposals(vec![proposal_with(action)]));
+            let elems: Vec<Vec<u8>> = hashes.iter().map(|h| key_cred(h)).collect();
+            assert_set_in_reply(
+                &reply,
+                &haskell_set(&elems),
+                "UpdateCommittee members to remove",
+                n,
+            );
+        }
+    }
+
+    #[test]
+    fn ratify_state_rs_expired_is_byte_exact_at_the_threshold() {
+        for n in SIZES {
+            let expired: Vec<GovActionId> = (0..n)
+                .map(|i| {
+                    let mut tx_id = vec![0x77; 32];
+                    tx_id[0] = (i >> 8) as u8;
+                    tx_id[1] = i as u8;
+                    GovActionId {
+                        tx_id,
+                        action_index: 0,
+                    }
+                })
+                .collect();
+            let reply = encode_query_result(&QueryResult::RatifyState {
+                gov: Box::new(GovStateSnapshot::default()),
+                enacted: vec![],
+                expired: expired.clone(),
+                delayed: false,
+            });
+            // GovActionId = [bstr(32) txId, uint index].
+            let elems: Vec<Vec<u8>> = expired
+                .iter()
+                .map(|g| {
+                    let mut v = vec![0x82, 0x58, 0x20];
+                    v.extend_from_slice(&g.tx_id);
+                    v.push(0x00);
+                    v
+                })
+                .collect();
+            assert_set_in_reply(&reply, &haskell_set(&elems), "RatifyState rsExpired", n);
+        }
     }
 }

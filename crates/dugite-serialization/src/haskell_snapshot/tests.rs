@@ -1362,3 +1362,118 @@ fn telescope_length_names_the_snapshot_era() {
     assert!(telescope_era(9).is_err());
     assert!(telescope_era(0).is_err());
 }
+
+// ── Pool-owner Sets above lengthThreshold ─────────────────────────────────────
+//
+// Haskell `encodeSet` (cardano-ledger-binary rev 95b369053fd3,
+// `Encoding/Encoder.hs` L479-490) writes `tag(258)` then
+// `variableListLenEncoding` (L464-467): a definite array up to
+// `lengthThreshold = 23` elements (L442-443), an indefinite `9f .. ff` array
+// above. A pool with 24 or more owners is therefore written in the indefinite
+// form, and the importer must read it.
+
+/// The i-th synthetic owner hash.
+fn owner_1441(i: usize) -> [u8; 28] {
+    let mut h = [0x3c; 28];
+    h[0] = (i >> 8) as u8;
+    h[1] = i as u8;
+    h
+}
+
+/// Haskell `encodeSet` (PV >= 9) over `owners`, built byte by byte.
+fn haskell_owner_set_1441(owners: &[[u8; 28]]) -> Vec<u8> {
+    let mut out = vec![0xd9, 0x01, 0x02];
+    if owners.len() <= 23 {
+        out.push(0x80 | owners.len() as u8);
+    } else {
+        out.push(0x9f);
+    }
+    for o in owners {
+        out.extend_from_slice(&[0x58, 0x1c]);
+        out.extend_from_slice(o);
+    }
+    if owners.len() > 23 {
+        out.push(0xff);
+    }
+    out
+}
+
+/// Replace the FIRST one-owner Set (`d9 01 02 81 58 1c <h28>`) in a real
+/// fixture with a Set of `n` owners, the original owner first. Returns the new
+/// bytes and the expected owner list.
+fn splice_owner_set_1441(fixture: &[u8], n: usize) -> (Vec<u8>, Vec<[u8; 28]>) {
+    let pat = [0xd9, 0x01, 0x02, 0x81, 0x58, 0x1c];
+    let at = fixture
+        .windows(pat.len())
+        .position(|w| w == pat)
+        .expect("fixture has a one-owner Set");
+    let original: [u8; 28] = fixture[at + 6..at + 34].try_into().unwrap();
+    let mut owners = vec![original];
+    owners.extend((1..n).map(owner_1441));
+    let mut out = fixture[..at].to_vec();
+    out.extend(haskell_owner_set_1441(&owners));
+    out.extend_from_slice(&fixture[at + 34..]);
+    (out, owners)
+}
+
+#[test]
+fn certstate_pool_owner_set_of_any_size_imports() {
+    let fixture = include_bytes!("../../test_fixtures/preview_certstate_e1259.cbor");
+    for n in [1usize, 23, 24, 300] {
+        let (data, owners) = splice_owner_set_1441(fixture, n);
+        let (cert, consumed) = decode_certstate(&data)
+            .unwrap_or_else(|e| panic!("CertState with a {n}-owner pool: {e}"));
+        assert_eq!(consumed, data.len(), "{n} owners: not all bytes consumed");
+        let got: Vec<_> = cert
+            .pstate
+            .stake_pools
+            .values()
+            .filter(|p| p.owners.len() == n && p.owners[0].as_bytes() == &owners[0])
+            .map(|p| p.owners.iter().map(|h| *h.as_bytes()).collect::<Vec<_>>())
+            .collect();
+        assert!(
+            got.contains(&owners),
+            "{n} owners: no pool carries the spliced owner set"
+        );
+    }
+}
+
+#[test]
+fn snapshots_pool_owner_set_of_any_size_imports() {
+    let fixture = include_bytes!("../../test_fixtures/preview_snapshots_e1259.cbor");
+    for n in [1usize, 23, 24, 300] {
+        let (data, owners) = splice_owner_set_1441(fixture, n);
+        let (snaps, consumed) = decode_snapshots(&data)
+            .unwrap_or_else(|e| panic!("SnapShots with a {n}-owner pool: {e}"));
+        assert_eq!(consumed, data.len(), "{n} owners: not all bytes consumed");
+        let found = [&snaps.mark, &snaps.set, &snaps.go].iter().any(|s| {
+            s.pool_params
+                .values()
+                .any(|p| p.owners.iter().map(|h| *h.as_bytes()).collect::<Vec<_>>() == owners)
+        });
+        assert!(found, "{n} owners: no pool carries the spliced owner set");
+    }
+}
+
+#[test]
+fn decode_hash28_set_reads_both_length_forms_and_bounds_them() {
+    for n in [0usize, 23, 24, 300] {
+        let owners: Vec<[u8; 28]> = (0..n).map(owner_1441).collect();
+        let tagged = haskell_owner_set_1441(&owners);
+        // Pre-Conway `encodeSet` (2 <= PV < 9) has no tag; same length rule.
+        let untagged = tagged[3..].to_vec();
+        for bytes in [tagged, untagged] {
+            let (got, consumed) = decode_hash28_set(&bytes, 1024).unwrap();
+            assert_eq!(consumed, bytes.len(), "{n}: consumed");
+            let got: Vec<[u8; 28]> = got.iter().map(|h| *h.as_bytes()).collect();
+            assert_eq!(got, owners, "{n}: owners");
+        }
+    }
+    // The cap holds for the indefinite form too.
+    let owners: Vec<[u8; 28]> = (0..30).map(owner_1441).collect();
+    let bytes = haskell_owner_set_1441(&owners);
+    assert!(decode_hash28_set(&bytes, 29).is_err(), "30 > cap 29");
+    assert!(decode_hash28_set(&bytes, 30).is_ok(), "30 == cap 30");
+    // A missing break is an error, not a silent truncation.
+    assert!(decode_hash28_set(&bytes[..bytes.len() - 1], 1024).is_err());
+}

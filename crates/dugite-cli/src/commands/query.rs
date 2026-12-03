@@ -847,21 +847,44 @@ fn parse_drep_stake_distr(raw: &[u8]) -> Result<std::collections::BTreeMap<(u8, 
 /// may or may not be present depending on era encoding; both shapes are accepted.
 fn parse_stake_pools_set(raw: &[u8]) -> Result<Vec<Vec<u8>>> {
     let mut decoder = enter_msg_result(raw)?;
-    // Optional set-tag (258) — peek and consume if present.
+    Ok(decode_bytes_set(&mut decoder))
+}
+
+/// Read a Haskell `Set` of byte strings: an optional `tag(258)`, then an array
+/// that is definite up to 23 elements and indefinite (`9f .. ff`) above, as
+/// cardano-ledger-binary's `encodeSet` / `variableListLenEncoding` write it
+/// (rev 95b369053fd3, `Encoding/Encoder.hs` L458-490). A definite-only reader
+/// returned an empty set for any reply of 24 or more elements, e.g.
+/// `GetStakePools` on a public network.
+fn decode_bytes_set(decoder: &mut minicbor::Decoder<'_>) -> Vec<Vec<u8>> {
     let pos = decoder.position();
-    if let Ok(tag) = decoder.tag() {
-        if tag.as_u64() != 258 {
-            decoder.set_position(pos);
+    match decoder.tag() {
+        Ok(tag) if tag.as_u64() == 258 => {}
+        _ => decoder.set_position(pos),
+    }
+    let mut out = Vec::new();
+    match decoder.array() {
+        Ok(Some(len)) => {
+            for _ in 0..len {
+                out.push(decoder.bytes().unwrap_or(&[]).to_vec());
+            }
         }
-    } else {
-        decoder.set_position(pos);
+        Ok(None) => loop {
+            match decoder.datatype() {
+                Ok(minicbor::data::Type::Break) => {
+                    decoder.set_position(decoder.position() + 1);
+                    break;
+                }
+                Ok(_) => match decoder.bytes() {
+                    Ok(b) => out.push(b.to_vec()),
+                    Err(_) => break,
+                },
+                Err(_) => break,
+            }
+        },
+        Err(_) => {}
     }
-    let arr_len = decoder.array().unwrap_or(Some(0)).unwrap_or(0);
-    let mut out = Vec::with_capacity(arr_len as usize);
-    for _ in 0..arr_len {
-        out.push(decoder.bytes().unwrap_or(&[]).to_vec());
-    }
-    Ok(out)
+    out
 }
 
 /// Load a 28-byte DRep key hash from a `DRepVerificationKey_ed25519` text-envelope
@@ -1281,12 +1304,8 @@ fn decode_pool_params_json(decoder: &mut minicbor::Decoder) -> serde_json::Value
         (n, d)
     };
     let reward_account = hex::encode(decoder.bytes().unwrap_or(&[]));
-    let _ = decoder.tag(); // tag(258) owners set
-    let owner_len = decoder.array().unwrap_or(Some(0)).unwrap_or(0);
-    let mut owners = Vec::new();
-    for _ in 0..owner_len {
-        owners.push(hex::encode(decoder.bytes().unwrap_or(&[])));
-    }
+    // owners: tag(258) Set, indefinite above 23 elements
+    let owners: Vec<String> = decode_bytes_set(decoder).iter().map(hex::encode).collect();
     let relay_len = decoder.array().unwrap_or(Some(0)).unwrap_or(0);
     let mut relays: Vec<serde_json::Value> = Vec::new();
     for _ in 0..relay_len {
@@ -2689,13 +2708,11 @@ impl QueryCmd {
                         (n, d)
                     };
                     let reward_account = hex::encode(decoder.bytes().unwrap_or(&[]));
-                    // owners: tag(258) set
-                    let _ = decoder.tag(); // tag(258)
-                    let owner_len = decoder.array().unwrap_or(Some(0)).unwrap_or(0);
-                    let mut owners = Vec::new();
-                    for _ in 0..owner_len {
-                        owners.push(hex::encode(decoder.bytes().unwrap_or(&[])));
-                    }
+                    // owners: tag(258) Set, indefinite above 23 elements
+                    let owners: Vec<String> = decode_bytes_set(&mut decoder)
+                        .iter()
+                        .map(hex::encode)
+                        .collect();
                     // relays: array of relay structures
                     let relay_len = decoder.array().unwrap_or(Some(0)).unwrap_or(0);
                     let mut relays = Vec::new();
@@ -4790,6 +4807,33 @@ mod tests {
         let tagged: Vec<u8> = [prefix, vec![0xd9, 0x01, 0x02], payload].concat();
         let pools = parse_stake_pools_set(&tagged).unwrap();
         assert_eq!(pools, vec![vec![0x01; 28], vec![0x02; 28]]);
+    }
+
+    /// cardano-node's `GetStakePools` reply is Haskell `encodeSet`: `tag(258)`
+    /// then a definite array up to 23 pools and an indefinite `9f .. ff` array
+    /// above. A definite-only reader returned NO pools for 24 or more.
+    #[test]
+    fn test_parse_stake_pools_reads_the_indefinite_form_above_23() {
+        for n in [0usize, 23, 24, 300] {
+            let pools: Vec<Vec<u8>> = (0..n)
+                .map(|i| {
+                    let mut h = vec![0x4d; 28];
+                    h[0] = (i >> 8) as u8;
+                    h[1] = i as u8;
+                    h
+                })
+                .collect();
+            let mut raw = vec![0x82, 0x04, 0x81, 0xd9, 0x01, 0x02];
+            raw.push(if n <= 23 { 0x80 | n as u8 } else { 0x9f });
+            for p in &pools {
+                raw.extend_from_slice(&[0x58, 0x1c]);
+                raw.extend_from_slice(p);
+            }
+            if n > 23 {
+                raw.push(0xff);
+            }
+            assert_eq!(parse_stake_pools_set(&raw).unwrap(), pools, "{n} pools");
+        }
     }
 
     // ── parse_cbor_nonce ─────────────────────────────────────────────────────
