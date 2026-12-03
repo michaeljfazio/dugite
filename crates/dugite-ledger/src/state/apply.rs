@@ -5270,7 +5270,8 @@ mod tests {
             .apply_block(&block, BlockValidationMode::ValidateAll)
             .expect_err("a missing collateral input must reject the block");
         assert!(
-            err.to_string().contains("Collateral"),
+            err.to_string().contains("BadInputsUTxO")
+                && err.to_string().contains(&txin(0x72).to_string()),
             "the rejection names the collateral input: {err}"
         );
 
@@ -5278,6 +5279,56 @@ mod tests {
         state
             .apply_block(&block, BlockValidationMode::ValidateAll)
             .expect("the same tx with the collateral input present applies");
+    }
+
+    /// Block apply: every missing input of `spend ∪ collateral ∪ reference` is
+    /// ONE `BadInputsUTxO` carrying the whole set (Haskell
+    /// `validateBadInputsUTxO utxo allInputs`), and the block is rejected
+    /// exactly as it was when each missing input was its own failure. An input
+    /// that is both spent and named as collateral is listed once.
+    #[test]
+    fn test_validate_all_reports_every_missing_input_as_one_bad_inputs_set() {
+        let sk = spender_key();
+        let mut state = conway_state();
+        seed_utxo(&mut state, txin(0x71), output_to_key(&sk, 10_000_000));
+        // spend: 0x71 (present), 0x92 and 0x81 (absent); collateral: 0x92 again
+        // (also spent) and 0x85 (absent); reference: 0x83 (absent).
+        let mut tx = make_simple_tx(
+            0x73,
+            vec![txin(0x92), txin(0x71), txin(0x81)],
+            vec![make_output(9_800_000)],
+            200_000,
+        );
+        tx.body.collateral = vec![txin(0x92), txin(0x85)];
+        tx.body.reference_inputs = vec![txin(0x83)];
+        sign_tx(&mut tx, &sk);
+        let block = make_test_block(Era::Conway, 1_000, 1, 9, 0, vec![tx]);
+
+        let err = state
+            .apply_block(&block, BlockValidationMode::ValidateAll)
+            .expect_err("missing inputs must reject the block");
+        let msg = err.to_string();
+        assert_eq!(
+            msg.matches("BadInputsUTxO").count(),
+            1,
+            "exactly one BadInputsUTxO, got: {msg}"
+        );
+        let listed: Vec<usize> = [0x81u8, 0x83, 0x85, 0x92]
+            .iter()
+            .map(|b| {
+                msg.find(&txin(*b).to_string())
+                    .unwrap_or_else(|| panic!("{b:#x} missing: {msg}"))
+            })
+            .collect();
+        assert!(
+            listed.windows(2).all(|w| w[0] < w[1]),
+            "inputs listed in Set TxIn order, each once: {msg}"
+        );
+        assert_eq!(
+            msg.matches(&txin(0x92).to_string()).count(),
+            1,
+            "spent+collateral input listed once: {msg}"
+        );
     }
 
     /// GOVCERT's `isPotentialFutureMember` reads the proposals threaded
@@ -5380,7 +5431,12 @@ mod tests {
     fn test_confirmed_tx_errors_phase1_is_fatal_even_with_script_failure() {
         let block = make_test_block(Era::Conway, 1_000, 1, 9, 0, vec![]);
         let tx = make_simple_tx(0x67, vec![], vec![], 0);
-        let phase1 = || ValidationError::InputNotFound("x#0".to_string());
+        let phase1 = || {
+            ValidationError::BadInputsUTxO(vec![dugite_primitives::transaction::TransactionInput {
+                transaction_id: dugite_primitives::hash::Hash32::from_bytes([0x78; 32]),
+                index: 0,
+            }])
+        };
         let script = || ValidationError::ScriptFailed("budget".to_string());
 
         assert!(matches!(
@@ -5518,7 +5574,12 @@ mod tests {
         }
         let block = make_test_block(Era::Conway, 1_000, 1, 9, 0, vec![]);
         let tx = make_simple_tx(0x68, vec![], vec![], 0);
-        let phase1 = || ValidationError::InputNotFound("x#0".to_string());
+        let phase1 = || {
+            ValidationError::BadInputsUTxO(vec![dugite_primitives::transaction::TransactionInput {
+                transaction_id: dugite_primitives::hash::Hash32::from_bytes([0x78; 32]),
+                index: 0,
+            }])
+        };
         let collect = || ValidationError::Phase2CollectError("c".to_string());
         let counted = || PHASE1_DIVERGENCES_COUNTED.load(Ordering::Relaxed);
 

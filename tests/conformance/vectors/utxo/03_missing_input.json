@@ -61,6 +61,6 @@
   },
   "expected_output": {
     "type": "failure",
-    "errors": ["InputNotFound"]
+    "errors": ["BadInputsUTxO"]
   }
 }

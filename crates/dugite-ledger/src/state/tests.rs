@@ -12814,14 +12814,14 @@ fn test_within_block_ref_script_minting_policy_visible() {
         "script-ref output must remain in UTxO after being used as reference input"
     );
 
-    // ---- ValidateAll: within-block reference input must not raise ReferenceInputNotFound ----
+    // ---- ValidateAll: within-block reference input must not raise BadInputsUTxO ----
     // The block may fail for other reasons (no proper witnesses, fee edge cases, etc.)
     // but it must NOT fail because tx2's reference input is "not found" — that output
     // WAS created by tx1 earlier in the same block.
     let result = state.apply_block(&block, BlockValidationMode::ValidateAll);
     if let Err(LedgerError::BlockTxValidationFailed { ref errors, .. }) = result {
         assert!(
-            !errors.contains("ReferenceInputNotFound"),
+            !errors.contains("BadInputsUTxO"),
             "within-block reference input must be found during ValidateAll; got: {errors}"
         );
         assert!(
