@@ -951,8 +951,12 @@ pub use dugite_uplc::phase_two::TxOutSource;
 pub enum ValidationError {
     #[error("No inputs in transaction")]
     NoInputs,
-    #[error("Input not found in UTxO set: {0}")]
-    InputNotFound(String),
+    /// Haskell `BadInputsUTxO (NonEmptySet TxIn)` (Conway `ConwayUtxoPredFailure`
+    /// tag 1): ONE failure carrying EVERY input of `spend ∪ collateral ∪ reference`
+    /// that is absent from the UTxO, ordered as Haskell orders a `Set TxIn`
+    /// (`TxId` bytes, then index) with each input once. Never empty.
+    #[error("BadInputsUTxO: inputs not found in UTxO set: {}",.0.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", "))]
+    BadInputsUTxO(Vec<dugite_primitives::transaction::TransactionInput>),
     #[error("Value not conserved: inputs={inputs}, outputs={outputs}, fee={fee}")]
     ValueNotConserved { inputs: u64, outputs: u64, fee: u64 },
     #[error("Fee too small: minimum={minimum}, actual={actual}")]
@@ -1001,8 +1005,6 @@ pub enum ValidationError {
     InsufficientCollateral { balance: i128, required: u64 },
     #[error("Too many collateral inputs: max={max}, actual={actual}")]
     TooManyCollateralInputs { max: u64, actual: u64 },
-    #[error("Collateral input not found in UTxO set: {0}")]
-    CollateralNotFound(String),
     /// Haskell `CollateralContainsNonADA (Value era)` (Conway
     /// `ConwayUtxoPredFailure` tag 15) — the FULL multi-asset `Value`
     /// Haskell's `validateCollateralContainsNonADA` reports: either the raw
@@ -1016,8 +1018,6 @@ pub enum ValidationError {
     CollateralHasTokens(dugite_primitives::value::Value),
     #[error("Collateral mismatch: total_collateral={declared}, effective={computed}")]
     CollateralMismatch { declared: u64, computed: u64 },
-    #[error("Reference input not found in UTxO set: {0}")]
-    ReferenceInputNotFound(String),
     #[error("Reference input overlaps with regular input: {0}")]
     ReferenceInputOverlapsInput(String),
     /// Conway LEDGER rule: the total non-distinct reference-script size
@@ -2778,7 +2778,7 @@ impl ValidationError {
             | Self::PPUpdateWrongEpoch { .. }
             | Self::PVCannotFollowPPUP { .. } => true,
             Self::NoInputs
-            | Self::InputNotFound(..)
+            | Self::BadInputsUTxO(..)
             | Self::ValueNotConserved { .. }
             | Self::WithdrawalsExceedAccountBalance { .. }
             | Self::DijkstraBatchBadInputs { .. }
@@ -2795,10 +2795,8 @@ impl ValidationError {
             | Self::ScriptFailed(..)
             | Self::InsufficientCollateral { .. }
             | Self::TooManyCollateralInputs { .. }
-            | Self::CollateralNotFound(..)
             | Self::CollateralHasTokens(..)
             | Self::CollateralMismatch { .. }
-            | Self::ReferenceInputNotFound(..)
             | Self::ReferenceInputOverlapsInput(..)
             | Self::ReferenceInputsNotDisjointFromInputs(..)
             | Self::MultiAssetNotConserved { .. }
