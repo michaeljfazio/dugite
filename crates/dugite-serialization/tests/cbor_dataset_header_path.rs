@@ -7,17 +7,16 @@
 //! keys, opcert sigma or KES signature has the wrong length is refused at decode. The VRF
 //! OUTPUT is a plain `ByteString` (`DecCBOR.hs:564-565`) and is not length-checked.
 //!
-//! The dataset pins cardano-ledger `6176e413`, which agrees with cardano-node 11.2.x (cardano-protocol
-//! 0.2) on the Praos header records (`decodeRecordNamed`, field-reading: `9f <fields> ff`), so every
-//! Conway sample it marks valid decodes. Its verdicts differ from the node in one known place,
-//! pinned below by name:
+//! The dataset pins cardano-ledger `6176e413`, whose Praos `HeaderRaw` is a field-reading
+//! `decodeRecordNamed` at every version. cardano-node 11.2.3 (cardano-protocol 0.2.0.2,
+//! `Praos/BlockHeader.hs:226-233` @97ec473d) gates it: `RecD` below decoder version 12,
+//! field-reading from it. Its verdicts therefore differ from the node's in two known places,
+//! both pinned below by name:
 //!
+//! * Conway `header`: the indefinite `9f <body> <sig> ff` samples it marks valid are invalid for
+//!   11.2.3 (#1224); `header_body` is field-reading in both, so all its Conway samples decode;
 //! * its Dijkstra headers carry the 12-field Leios header body, not the 10-field Praos
-//!   `HeaderBody` that `ShelleyBlock (Praos c) DijkstraEra` uses at the 11.2.x pin (#1274).
-//!
-//! (Before the node target moved to 11.2.x, 34 `header` and 23 `header_body` indefinite Conway
-//! samples were valid for the dataset and refused here, because cardano-protocol 0.1, node
-//! 11.1.3, had `RecD` for the Praos header: #1224.)
+//!   `HeaderBody` that `ShelleyBlock (Praos c) DijkstraEra` uses at 11.2.3 (#1274).
 //!
 //! When the corpus is missing the tests skip, unless `DUGITE_CBOR_DATASET_REQUIRE=1`.
 
@@ -163,10 +162,10 @@ fn the_fixed_size_manual_invalid_samples_are_refused() {
 /// fixed-size field.
 #[test]
 fn header_verdicts_differ_from_the_dataset_only_where_pinned() {
-    // (era, rule) -> samples the dataset marks valid that 11.2.x refuses: only the 12-field
-    // Leios body of Dijkstra
+    // (era, rule) -> samples the dataset marks valid that 11.2.3 refuses: the `RecD` header
+    // record of Conway, and the 12-field Leios body of Dijkstra
     let expected_under = [
-        (("conway", "header"), 0usize),
+        (("conway", "header"), 25usize),
         (("conway", "header_body"), 0),
         (("dijkstra", "header"), 104),
         (("dijkstra", "header_body"), 103),
@@ -187,12 +186,16 @@ fn header_verdicts_differ_from_the_dataset_only_where_pinned() {
                     !e.contains("decodeFixedSized"),
                     "{era}/{rule}/{name}: a valid sample refused for a field size: {e}"
                 );
-                // for Dijkstra only: #1274 (the 12-field Leios header body)
+                // #1224 (the Conway header record is `RecD` below version 12) or, for Dijkstra
+                // only, #1274 (the 12-field Leios header body)
+                let recd = era == "conway"
+                    && rule == "header"
+                    && e.contains("an indefinite RecD record must be 9f ff");
                 let leios = era == "dijkstra"
                     && (e.contains("expected array(10), got array(12)")
                         || e.contains("\"Excess terms in array\""));
                 assert!(
-                    leios,
+                    recd || leios,
                     "{era}/{rule}/{name}: refused outside the pinned deltas: {e}"
                 );
                 *reasons.entry(e.as_str()).or_default() += 1;

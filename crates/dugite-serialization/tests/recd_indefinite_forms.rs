@@ -16,11 +16,11 @@
 //! The types covered here, with the form each one takes:
 //!
 //! * gated at 12: the Mary value pair, `ExUnits`, `Prices`, `GovActionId`, `VotingProcedure`,
-//!   `ProposalProcedure`, `Constitution`, `Anchor`, and the allegra/alonzo aux data record;
+//!   `ProposalProcedure`, `Constitution`, `Anchor`, the Praos `HeaderRaw` (cardano-protocol
+//!   0.2.0.2, node 11.2.3), and the allegra/alonzo aux data record;
 //! * not gated: the pre-Conway `Update` and `ShelleyTx`.
 //!
-//! The Praos `HeaderBody` and `HeaderRaw` are NOT `RecD` any more: cardano-protocol 0.2 (node
-//! 11.2.x) decodes them field-reading, see `praos_header_and_body_are_field_reading_at_every_version`.
+//! The Praos `HeaderBody` is NOT `RecD`: it is field-reading at every version.
 //!
 //! The model-versus-decoder differential over every type lives in `recd_model_differential.rs`;
 //! these tests pin the named cases the issue lists, each through the production entry points
@@ -555,13 +555,14 @@ fn wrap_header(era: u8, header: &[u8]) -> Vec<u8> {
     cat(&[&[0x82, era], &inner])
 }
 
-/// `HeaderRaw` and `HeaderBody` are field-reading `decodeRecordNamed` at EVERY version in
-/// cardano-protocol 0.2, the package cardano-node 11.2.x requires (`Praos/BlockHeader.hs:204-226`
-/// @95b369053fd3): `9f <fields> ff` decodes and the break-first `9f ff <fields>` does not.
-/// (cardano-protocol 0.1, node 11.1.3, had `RecD` here and took the opposite forms.)
+/// cardano-protocol 0.2.0.2, the package of cardano-node 11.2.3 (`Praos/BlockHeader.hs:204-233`
+/// @97ec473d): `HeaderBody` is `decodeRecordNamed "HeaderBody" (const 10)` at every version, and
+/// `HeaderRaw` is `RecD` below decoder version 12 and `decodeRecordNamed "HeaderRaw" (const 2)`
+/// from it. So below 12 the header takes `9f ff <body> <sig>` and refuses `9f <body> <sig> ff`;
+/// from 12 (Dijkstra) the reverse; and the body takes `9f <10 fields> ff` in both.
 #[test]
-fn praos_header_and_body_are_field_reading_at_every_version() {
-    let (era, header) = fixture_header("conway");
+fn praos_header_is_recd_below_v12_and_its_body_is_field_reading_at_every_version() {
+    let (_, header) = fixture_header("conway");
     let (body, sig) = split_header(&header);
     assert_eq!(body[0], 0x8a);
     let body_fields = &body[1..];
@@ -569,29 +570,52 @@ fn praos_header_and_body_are_field_reading_at_every_version() {
     let break_first_body = cat(&[&[0x9f, 0xff], body_fields]);
     let h_def = cat(&[&[0x82], &body, &sig]);
     let h_after_body = cat(&[&[0x82], &after_body, &sig]);
+    // header record in the field-reading form (`9f B S ff`) and in the break-first form
     let h_after_header = cat(&[&[0x9f], &body, &sig, &[0xff]]);
-    let h_after_both = cat(&[&[0x9f], &after_body, &sig, &[0xff]]);
-    let h_bf_body = cat(&[&[0x82], &break_first_body, &sig]);
     let h_bf_header = cat(&[&[0x9f, 0xff], &body, &sig]);
+    let h_after_both = cat(&[&[0x9f], &after_body, &sig, &[0xff]]);
+    let h_bf_after_body = cat(&[&[0x9f, 0xff], &after_body, &sig]);
+    let h_bf_body = cat(&[&[0x82], &break_first_body, &sig]);
+    let h_bf_both = cat(&[&[0x9f, 0xff], &break_first_body, &sig]);
     // a body of nine fields and of eleven (`matchSize` / "Excess terms in array")
     let nine = cat(&[&[0x9f], &body_fields[..body_fields.len() - 3], &[0xff]]);
     let eleven = cat(&[&[0x9f], body_fields, &[0x00, 0xff]]);
     let h_nine = cat(&[&[0x82], &nine, &sig]);
     let h_eleven = cat(&[&[0x82], &eleven, &sig]);
-    // an indefinite header with a third element, and one whose break is missing
+    // a field-reading indefinite header with a third element, and one without its break
     let h_extra = cat(&[&[0x9f], &body, &sig, &[0x00, 0xff]]);
     let h_no_break = cat(&[&[0x9f], &body, &sig]);
 
-    // wire index: Conway 6, Dijkstra 7 (the storage tags are one higher)
-    for wire in [6u8, 7] {
+    // wire index: Conway 6 (decoder version < 12), Dijkstra 7 (12); the storage tags are one higher
+    for (wire, v12) in [(6u8, false), (7u8, true)] {
         let ok = |h: &[u8]| decode_wrapped_block_header(&wrap_header(wire + 1, h));
         ok(&h_def).unwrap();
         ok(&h_after_body).expect("`9f .. ff` header body");
-        ok(&h_after_header).expect("`9f .. ff` header");
-        ok(&h_after_both).expect("`9f .. ff` header and body");
+        // the header record: RecD below 12, field-reading from 12
+        for (what, bytes, accepted) in [
+            ("`9f B S ff` header", &h_after_header, v12),
+            (
+                "`9f B S ff` header with a `9f .. ff` body",
+                &h_after_both,
+                v12,
+            ),
+            ("`9f ff B S` header", &h_bf_header, !v12),
+            (
+                "`9f ff B S` header with a `9f .. ff` body",
+                &h_bf_after_body,
+                !v12,
+            ),
+        ] {
+            assert_eq!(
+                ok(bytes).is_ok(),
+                accepted,
+                "wire {wire}: {what} (decoder version >= 12: {v12})"
+            );
+        }
+        // never accepted: a break-first body, wrong field counts, a bad indefinite record
         for (what, bytes) in [
             ("`9f ff` header body", &h_bf_body),
-            ("`9f ff` header", &h_bf_header),
+            ("`9f ff` header body in a `9f ff` header", &h_bf_both),
             ("nine-field indefinite body", &h_nine),
             ("eleven-field indefinite body", &h_eleven),
             ("indefinite header with a third element", &h_extra),
@@ -603,23 +627,28 @@ fn praos_header_and_body_are_field_reading_at_every_version() {
 
     // The KES signature covers the CANONICAL re-encoding of the body (`serialize'`), never
     // the wire bytes, so every accepted form decodes to the same header and the same KES message.
-    let canonical = decode_wrapped_block_header(&wrap_header(era, &h_def)).unwrap();
-    for h in [&h_after_body, &h_after_header, &h_after_both] {
-        let odd = decode_wrapped_block_header(&wrap_header(era, h)).unwrap();
-        assert_eq!(
-            dugite_serialization::encode_header_body_for_kes(&canonical),
-            dugite_serialization::encode_header_body_for_kes(&odd),
-        );
-        assert_eq!(canonical.slot, odd.slot);
-        assert_eq!(canonical.body_hash, odd.body_hash);
-        assert_eq!(canonical.operational_cert, odd.operational_cert);
-        // and the block hash covers the wire bytes the header really had, not a re-encoding
-        assert_eq!(odd.header_hash, blake2b_256(h));
-        assert_ne!(odd.header_hash, canonical.header_hash);
+    // Conway (wire 6, storage tag 7) accepts the break-first header; Dijkstra the other.
+    for (tag, forms) in [
+        (7u8, [&h_after_body, &h_bf_header, &h_bf_after_body]),
+        (8u8, [&h_after_body, &h_after_header, &h_after_both]),
+    ] {
+        let canonical = decode_wrapped_block_header(&wrap_header(tag, &h_def)).unwrap();
+        for h in forms {
+            let odd = decode_wrapped_block_header(&wrap_header(tag, h)).unwrap();
+            assert_eq!(
+                dugite_serialization::encode_header_body_for_kes(&canonical),
+                dugite_serialization::encode_header_body_for_kes(&odd),
+            );
+            assert_eq!(canonical.slot, odd.slot);
+            assert_eq!(canonical.body_hash, odd.body_hash);
+            assert_eq!(canonical.operational_cert, odd.operational_cert);
+            // the block hash covers the wire bytes the header really had, not a re-encoding
+            assert_eq!(odd.header_hash, blake2b_256(h));
+        }
     }
 
-    // inside a whole block, both modes
-    let mk = |h: &[u8]| {
+    // inside a whole block, both modes (Conway: break-first header; Dijkstra: field-reading)
+    let mk = |era: u8, h: &[u8]| {
         cat(&[
             &[0x82, era, 0x85],
             h,
@@ -628,12 +657,17 @@ fn praos_header_and_body_are_field_reading_at_every_version() {
             &[0x81, 0xa0, 0xa0, 0x80],
         ])
     };
-    for h in [&h_after_body, &h_after_header, &h_after_both] {
-        decode_block(&mk(h)).expect("block with an indefinite header");
-        decode_block_minimal(&mk(h)).expect("minimal block with an indefinite header");
+    for h in [&h_after_body, &h_bf_header, &h_bf_after_body] {
+        decode_block(&mk(7, h)).expect("Conway block with an indefinite header");
+        decode_block_minimal(&mk(7, h)).expect("minimal Conway block with an indefinite header");
     }
-    assert!(decode_block(&mk(&h_bf_header)).is_err());
-    assert!(decode_block_minimal(&mk(&h_bf_body)).is_err());
+    for h in [&h_after_body, &h_after_header, &h_after_both] {
+        decode_block(&mk(8, h)).expect("Dijkstra block with an indefinite header");
+        decode_block_minimal(&mk(8, h)).expect("minimal Dijkstra block with an indefinite header");
+    }
+    assert!(decode_block(&mk(7, &h_after_header)).is_err());
+    assert!(decode_block_minimal(&mk(7, &h_bf_body)).is_err());
+    assert!(decode_block(&mk(8, &h_bf_header)).is_err());
 }
 
 fn body_of(extra: &[(u8, Vec<u8>)]) -> Vec<u8> {

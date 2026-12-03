@@ -18,8 +18,9 @@ fn vector(name: &str) -> Vec<u8> {
 }
 
 /// Rewrite the header of `full` to indefinite form `form`, returning the new block and its
-/// header bytes. Both header families (TPraos 15 fields, Praos 10 fields) are field-reading:
-/// `9f <fields> ff`.
+/// header bytes. Both bodies (TPraos 15 fields, Praos 10 fields) are field-reading: `9f <fields>
+/// ff`. The TPraos header record is too (`9f <body> <sig> ff`); the Praos one is `RecD` below
+/// decoder version 12 (`9f ff <body> <sig>`).
 /// Form 0 rewrites the body, 1 the header record around a definite body, 2 both.
 fn rewrite(full: &[u8], form: usize) -> (Vec<u8>, Vec<u8>) {
     let (hs, he) = block_header_span(full).expect("the fixture's header");
@@ -29,10 +30,15 @@ fn rewrite(full: &[u8], form: usize) -> (Vec<u8>, Vec<u8>) {
         dugite_serialization::haskell_snapshot::cbor_utils::skip_cbor_value(&header[1..]).unwrap();
     let body = &header[1..1 + body_len];
     let sig = &header[1 + body_len..];
-    assert!(body[0] == 0x8f || body[0] == 0x8a);
+    let tpraos = body[0] == 0x8f;
+    assert!(tpraos || body[0] == 0x8a);
     let fields = &body[1..];
     let indef_body = [&[0x9f][..], fields, &[0xff]].concat();
-    let (open, close): (&[u8], &[u8]) = (&[0x9f], &[0xff]);
+    let (open, close): (&[u8], &[u8]) = if tpraos {
+        (&[0x9f], &[0xff])
+    } else {
+        (&[0x9f, 0xff], &[])
+    };
     let new_header = match form {
         0 => [&[0x82][..], &indef_body, sig].concat(),
         1 => [open, body, sig, close].concat(),

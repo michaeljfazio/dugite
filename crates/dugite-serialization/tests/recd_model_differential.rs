@@ -842,7 +842,7 @@ fn load_vector(name: &str) -> Vec<u8> {
     hex::decode(std::fs::read_to_string(path).unwrap().trim()).unwrap()
 }
 
-/// The Conway fixture's Praos header, as a schema: `Named [Named [10 fields], sig]`.
+/// The Conway fixture's Praos header, as a schema: `RecDGated [Named [10 fields], sig]`.
 fn fixture_header() -> (u8, Ty) {
     let full = load_vector("conway");
     let mut d = minicbor::Decoder::new(&full);
@@ -904,9 +904,13 @@ fn fixture_header() -> (u8, Ty) {
     fields[5] = vrf;
     fields[8] = ocert;
     fields[9] = protver;
-    // `HeaderBody` and `HeaderRaw` are `decodeRecordNamed` at every version from cardano-protocol
-    // 0.2 (`Praos/BlockHeader.hs:206,225` @95b369053fd3), which cardano-node 11.2.x requires
-    (era, rec(K::Named, vec![rec(K::Named, fields), leaf(sig)]))
+    // `HeaderBody` is `decodeRecordNamed` at every version; `HeaderRaw` is `RecD` below 12 and
+    // `decodeRecordNamed` from it (cardano-protocol 0.2.0.2, `Praos/BlockHeader.hs:204-233`
+    // @97ec473d, cardano-node 11.2.3)
+    (
+        era,
+        rec(K::RecDGated, vec![rec(K::Named, fields), leaf(sig)]),
+    )
 }
 
 fn conway_block(era: u8, header: Ty, body: Ty, ws: Ty) -> Ty {
@@ -1052,7 +1056,7 @@ fn praos_header_forms_match_the_model() {
 ///
 /// TPraos (Shelley to Alonzo): `decodeRecordNamed "BHeaderRaw" (const 2)` over
 /// `decodeRecordNamed "BHBody" bhBodySize`, fifteen inline fields (`TPraos/BlockHeader.hs`).
-/// Praos (Babbage on): `decodeRecordNamed` over `decodeRecordNamed` (cardano-protocol 0.2).
+/// Praos (Babbage on): `HeaderRaw` gated `RecD` over a field-reading `HeaderBody` (11.2.3).
 fn fixture_header_for(name: &str) -> (u8, Ty) {
     let full = load_vector(name);
     let mut d = minicbor::Decoder::new(&full);
@@ -1104,7 +1108,10 @@ fn fixture_header_for(name: &str) -> (u8, Ty) {
         fields[5] = exact2(&items[5]);
         fields[8] = group(&items[8]);
         fields[9] = group(&items[9]);
-        (era, rec(K::Named, vec![rec(K::Named, fields), leaf(sig)]))
+        (
+            era,
+            rec(K::RecDGated, vec![rec(K::Named, fields), leaf(sig)]),
+        )
     }
 }
 
