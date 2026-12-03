@@ -339,7 +339,7 @@ fn missing_input_rejected() {
     assert!(result.is_err());
     let errors = result.unwrap_err();
     assert!(has_error(&errors, |e| {
-        matches!(e, ValidationError::InputNotFound(..))
+        matches!(e, ValidationError::BadInputsUTxO(..))
     }));
 }
 
@@ -531,11 +531,8 @@ fn reference_input_not_found_rejected() {
     assert!(result.is_err());
     let errors = result.unwrap_err();
     assert!(
-        has_error(&errors, |e| matches!(
-            e,
-            ValidationError::ReferenceInputNotFound(..)
-        )),
-        "Should contain ReferenceInputNotFound, got: {:?}",
+        has_error(&errors, |e| matches!(e, ValidationError::BadInputsUTxO(..))),
+        "Should contain BadInputsUTxO, got: {:?}",
         errors
     );
 }

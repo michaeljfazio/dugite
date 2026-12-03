@@ -855,7 +855,6 @@ mod tests {
                     e,
                     ValidationError::InsufficientCollateral { .. }
                         | ValidationError::TooManyCollateralInputs { .. }
-                        | ValidationError::CollateralNotFound(_)
                         | ValidationError::CollateralHasTokens(_)
                         | ValidationError::CollateralMismatch { .. }
                 )),
@@ -878,7 +877,7 @@ mod tests {
         let errors = result.unwrap_err();
         assert!(errors
             .iter()
-            .any(|e| matches!(e, ValidationError::CollateralNotFound(_))));
+            .any(|e| matches!(e, ValidationError::BadInputsUTxO(_))));
     }
 
     /// Haskell's bad-inputs check covers `spendInputs ∪ collInputs ∪ refInputs`
@@ -897,16 +896,158 @@ mod tests {
         tx.body.collateral = vec![missing_col];
         let errors = validate_transaction(&tx, &utxo_set, &params, 100, 300, None)
             .expect_err("a missing collateral input must be rejected");
-        let reported = errors
-            .iter()
-            .filter(|e| matches!(e, ValidationError::CollateralNotFound(_)))
-            .count();
-        assert_eq!(reported, 1, "reported exactly once, got {errors:?}");
+        assert_eq!(
+            bad_inputs(&errors),
+            vec![vec![tx.body.collateral[0].clone()]],
+            "exactly one BadInputsUTxO naming the collateral input, got {errors:?}"
+        );
         assert!(
             !errors
                 .iter()
-                .any(|e| matches!(e, ValidationError::InputNotFound(_))),
-            "must not be a missing SPEND input (that gates value conservation)"
+                .any(|e| matches!(e, ValidationError::ValueNotConserved { .. })),
+            "a missing COLLATERAL input is not a missing spend input: the conserved value still balances"
+        );
+    }
+
+    /// Every `BadInputsUTxO` in `errors`, each as its member list.
+    fn bad_inputs(errors: &[ValidationError]) -> Vec<Vec<TransactionInput>> {
+        errors
+            .iter()
+            .filter_map(|e| match e {
+                ValidationError::BadInputsUTxO(inputs) => Some(inputs.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn txin_at(byte: u8, index: u32) -> TransactionInput {
+        TransactionInput {
+            transaction_id: Hash32::from_bytes([byte; 32]),
+            index,
+        }
+    }
+
+    /// Haskell reports ONE `BadInputsUTxO` holding the whole `Set TxIn`
+    /// (`Shelley/Rules/Utxo.hs:468-476` `failureOnNonEmptySet`), not one failure
+    /// per missing input. The members come out in `Set TxIn` order (TxId bytes,
+    /// then index) whatever order the body listed them in.
+    #[test]
+    fn test_several_missing_spend_inputs_are_one_sorted_bad_inputs_set() {
+        let (utxo_set, present) = make_simple_utxo_set();
+        let params = ProtocolParameters::mainnet_defaults();
+        let mut tx = make_simple_tx(present, 9_800_000, 200_000);
+        tx.body.inputs = vec![
+            txin_at(0x90, 1),
+            tx.body.inputs[0].clone(),
+            txin_at(0x20, 7),
+            txin_at(0x90, 0),
+        ];
+        let errors = validate_transaction(&tx, &utxo_set, &params, 100, 300, None).unwrap_err();
+        assert_eq!(
+            bad_inputs(&errors),
+            vec![vec![txin_at(0x20, 7), txin_at(0x90, 0), txin_at(0x90, 1)]],
+            "one failure carrying every missing spend input, sorted: {errors:?}"
+        );
+    }
+
+    /// A missing REFERENCE input is part of the same `Set TxIn`
+    /// (`Babbage/TxBody.hs:230-235` `allInputsTxBodyF`), not a separate generic
+    /// failure.
+    #[test]
+    fn test_missing_reference_input_is_bad_inputs() {
+        let (utxo_set, present) = make_simple_utxo_set();
+        let params = ProtocolParameters::mainnet_defaults();
+        let mut tx = make_simple_tx(present, 9_800_000, 200_000);
+        tx.body.reference_inputs = vec![txin_at(0x66, 2)];
+        let errors = validate_transaction(&tx, &utxo_set, &params, 100, 300, None).unwrap_err();
+        assert_eq!(
+            bad_inputs(&errors),
+            vec![vec![txin_at(0x66, 2)]],
+            "got {errors:?}"
+        );
+        assert_eq!(errors.len(), 1, "nothing else is reported: {errors:?}");
+    }
+
+    /// A missing reference input must not hide the multi-asset conservation
+    /// failure: Haskell reports `BadInputsUTxO` AND `ValueNotConserved` together
+    /// (neither short-circuits), and dugite raised the reference-input failure
+    /// AFTER Rule 3b before it joined the shared bad-inputs set.
+    #[test]
+    fn test_missing_reference_input_does_not_hide_multi_asset_imbalance() {
+        let (utxo_set, present) = make_simple_utxo_set();
+        let params = ProtocolParameters::mainnet_defaults();
+        let mut tx = make_simple_tx(present, 9_800_000, 200_000);
+        tx.body.reference_inputs = vec![txin_at(0x66, 0)];
+        tx.body.mint.insert(
+            Hash28::from_bytes([10u8; 28]),
+            BTreeMap::from([(AssetName::new(b"Token".to_vec()).unwrap(), 5i64)]),
+        );
+        let errors = validate_transaction(&tx, &utxo_set, &params, 100, 300, None).unwrap_err();
+        assert_eq!(bad_inputs(&errors).len(), 1, "{errors:?}");
+        assert!(
+            errors
+                .iter()
+                .any(|e| matches!(e, ValidationError::MultiAssetNotConserved { .. })),
+            "MultiAssetNotConserved must still be reported: {errors:?}"
+        );
+    }
+
+    /// An input that is both spent and named as collateral is ONE member of the
+    /// set, not two failures; spend, collateral and reference members merge into
+    /// the one failure.
+    #[test]
+    fn test_input_both_spent_and_collateral_is_listed_once() {
+        let (utxo_set, present) = make_simple_utxo_set();
+        let params = ProtocolParameters::mainnet_defaults();
+        let both = txin_at(0x50, 0);
+        let mut tx = make_simple_tx(present, 9_800_000, 200_000);
+        tx.body.inputs.push(both.clone());
+        tx.body.collateral = vec![both.clone(), txin_at(0x30, 0)];
+        tx.body.reference_inputs = vec![txin_at(0x40, 0)];
+        let errors = validate_transaction(&tx, &utxo_set, &params, 100, 300, None).unwrap_err();
+        assert_eq!(
+            bad_inputs(&errors),
+            vec![vec![txin_at(0x30, 0), txin_at(0x40, 0), both]],
+            "got {errors:?}"
+        );
+    }
+
+    /// The verdict side effects are unchanged: a missing SPEND input still
+    /// suppresses the value-conservation check (its inputs did not resolve), while
+    /// a missing collateral or reference input does not, and `BadInputsUTxO`
+    /// precedes `ValueNotConserved` in the accumulated list.
+    #[test]
+    fn test_bad_inputs_gating_and_position_unchanged() {
+        let (utxo_set, present) = make_simple_utxo_set();
+        let params = ProtocolParameters::mainnet_defaults();
+
+        // Unbalanced (outputs + fee < input) and a missing REFERENCE input: both fire.
+        let mut tx = make_simple_tx(present.clone(), 1_000_000, 200_000);
+        tx.body.reference_inputs = vec![txin_at(0x66, 0)];
+        let errors = validate_transaction(&tx, &utxo_set, &params, 100, 300, None).unwrap_err();
+        let bad = errors
+            .iter()
+            .position(|e| matches!(e, ValidationError::BadInputsUTxO(_)))
+            .expect("BadInputsUTxO");
+        let cons = errors
+            .iter()
+            .position(|e| matches!(e, ValidationError::ValueNotConserved { .. }))
+            .expect("a missing reference input does not suppress ValueNotConserved");
+        assert!(
+            bad < cons,
+            "BadInputsUTxO precedes ValueNotConserved: {errors:?}"
+        );
+
+        // Unbalanced and a missing SPEND input: conservation cannot be computed.
+        let mut tx = make_simple_tx(present, 1_000_000, 200_000);
+        tx.body.inputs.push(txin_at(0x66, 0));
+        let errors = validate_transaction(&tx, &utxo_set, &params, 100, 300, None).unwrap_err();
+        assert_eq!(bad_inputs(&errors).len(), 1, "{errors:?}");
+        assert!(
+            !errors
+                .iter()
+                .any(|e| matches!(e, ValidationError::ValueNotConserved { .. })),
+            "a missing spend input suppresses ValueNotConserved: {errors:?}"
         );
     }
 
@@ -927,7 +1068,7 @@ mod tests {
             assert!(
                 !errors
                     .iter()
-                    .any(|e| matches!(e, ValidationError::CollateralNotFound(_))),
+                    .any(|e| matches!(e, ValidationError::BadInputsUTxO(_))),
                 "present collateral must not be flagged: {errors:?}"
             );
         }
@@ -1137,7 +1278,7 @@ mod tests {
         let errors = result.unwrap_err();
         assert!(errors
             .iter()
-            .any(|e| matches!(e, ValidationError::ReferenceInputNotFound(_))));
+            .any(|e| matches!(e, ValidationError::BadInputsUTxO(_))));
     }
 
     #[test]
@@ -1375,7 +1516,6 @@ mod tests {
                     e,
                     ValidationError::InsufficientCollateral { .. }
                         | ValidationError::TooManyCollateralInputs { .. }
-                        | ValidationError::CollateralNotFound(_)
                         | ValidationError::CollateralHasTokens(_)
                         | ValidationError::CollateralMismatch { .. }
                 )),
