@@ -1197,6 +1197,12 @@ pub struct Node {
     /// settle, so the real startup sequence can be driven without the network.
     #[cfg(test)]
     pub(crate) stop_run_after_replay_for_test: bool,
+    /// Test hook: skip the block-number continuity check against the ledger
+    /// tip. A test probing for a leader slot of a block that extends some
+    /// OTHER parent than the tip (a competing fork) needs the rest of the
+    /// header validation only.
+    #[cfg(test)]
+    skip_block_no_check_for_test: bool,
     /// Receiver for KeepAlive RTT measurements from connected peers.
     /// The main run loop uses these to update PeerManager EWMA and RTT gauges.
     keepalive_rtt_rx: Option<mpsc::Receiver<(SocketAddr, f64)>>,
@@ -3224,6 +3230,8 @@ impl Node {
             skip_era_checks_for_test: false,
             #[cfg(test)]
             stop_run_after_replay_for_test: false,
+            #[cfg(test)]
+            skip_block_no_check_for_test: false,
             keepalive_rtt_rx: None,
             query_handler,
             peer_manager: Arc::new(RwLock::new({
@@ -7620,6 +7628,9 @@ impl Node {
         &mut self,
         block: &dugite_primitives::block::Block,
     ) -> Result<(), dugite_consensus::ConsensusError> {
+        // Whether the tip block is a Byron EBB, needed only when `block` is one
+        // too; looked up before the ledger lock is taken (never ChainDB under it).
+        let tip_is_byron_ebb = self.tip_is_byron_ebb_for(block).await;
         // Haskell `getCurrentSlot` (wall clock) for the future-block guard.
         let wall_clock_slot = self.current_wall_clock_slot().await;
         let ls = self.ledger_state.read().await;
@@ -7637,6 +7648,32 @@ impl Node {
                 return Err(dugite_consensus::ConsensusError::WrongEra(format!(
                     "era tag check: {e}"
                 )));
+            }
+        }
+
+        // Envelope continuity (Haskell `validateEnvelope`, `UnexpectedBlockNo`):
+        // the block's number must be the ledger tip's plus one (an EBB shares
+        // its predecessor's, the first block is 0), judged only for a block that
+        // extends the ledger tip (`LedgerState::check_block_no`). The ChainSync
+        // client already checks each header against the peer's OWN previous
+        // header, as Haskell does; this is the second line, for a block that
+        // reached storage without that (a startup-replayed or fork-replayed
+        // copy, a header whose predecessor the client never saw).
+        //
+        // This runs BEFORE the Byron early return below: the rule is
+        // era-independent (Byron's EBB exception is in `expected_next_block_no`).
+        #[cfg(test)]
+        let check_continuity = !self.skip_block_no_check_for_test;
+        #[cfg(not(test))]
+        let check_continuity = true;
+        if check_continuity {
+            if let Err(dugite_ledger::state::LedgerError::UnexpectedBlockNo { expected, actual }) =
+                ls.check_block_no(block, tip_is_byron_ebb)
+            {
+                return Err(dugite_consensus::ConsensusError::UnexpectedBlockNo {
+                    expected,
+                    actual,
+                });
             }
         }
 
@@ -7789,6 +7826,29 @@ impl Node {
                 Ok(())
             }
             Err(e) => Err(e),
+        }
+    }
+
+    /// Whether the ledger tip's block is a Byron EBB. Only asked when `block`
+    /// is itself an EBB (an EBB after an EBB is `succ`, not a repeat); any
+    /// other case answers `false` without a lookup. A block that cannot be
+    /// read back answers `false` (the lenient answer: a repeated number is
+    /// accepted).
+    async fn tip_is_byron_ebb_for(&self, block: &dugite_primitives::block::Block) -> bool {
+        if !block.is_byron_ebb() {
+            return false;
+        }
+        let Some(tip_hash) = self.ledger_state.read().await.tip.point.hash().copied() else {
+            return false;
+        };
+        let cbor = self.chain_db.read().await.get_block(&tip_hash);
+        match cbor {
+            Ok(Some(cbor)) => dugite_serialization::decode_block_minimal_with_byron_epoch_length(
+                &cbor,
+                self.byron_epoch_length,
+            )
+            .is_ok_and(|b| b.is_byron_ebb()),
+            _ => false,
         }
     }
 
@@ -12615,6 +12675,8 @@ impl Node {
 
 // ─── Tests ───────────────────────────────────────────────────────────────────
 
+#[cfg(test)]
+mod block_no_tests;
 #[cfg(test)]
 mod body_binding_tests;
 #[cfg(test)]

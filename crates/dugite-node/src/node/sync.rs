@@ -1726,6 +1726,8 @@ impl Node {
                                 .await;
                                 break;
                             }
+                            // Looked up before the ledger lock is taken.
+                            let tip_is_ebb = validate && self.tip_is_byron_ebb_for(&block).await;
                             let mut ls = self.ledger_state.write().await;
                             if validate {
                                 self.ensure_failed_apply_is_undoable(&ls).await;
@@ -1733,6 +1735,32 @@ impl Node {
                             let block_no = ls.tip.block_number.0 + 1;
                             let mut delta_opt = None;
                             if validate {
+                                // Envelope continuity, as for a peer block on the
+                                // live path: a stored block is untrusted until
+                                // validated, and one stored before the check
+                                // existed (or kept after a rejection, which the
+                                // invalid-block cache does not survive) must not
+                                // take the chain by an inflated number. Nothing
+                                // has been applied yet, so there is nothing to undo.
+                                if let Err(e) = ls.check_block_no(&block, tip_is_ebb) {
+                                    let parent_point = ls.tip.point.clone();
+                                    drop(ls);
+                                    error!(
+                                        slot = next_slot.0,
+                                        hash = %next_hash.to_hex(),
+                                        "Replay: VolatileDB block has the wrong block number: \
+                                         {e} — chain kept at its parent"
+                                    );
+                                    self.reject_stored_block(
+                                        &block,
+                                        &cbor,
+                                        &e,
+                                        &parent_point,
+                                        "startup replay: block number check failed",
+                                    )
+                                    .await;
+                                    break;
+                                }
                                 ls.phase2_apply_horizon =
                                     if block.era >= dugite_primitives::era::Era::Babbage {
                                         let pre_tip = ls.tip.point.slot().map(|s| s.0).unwrap_or(0);
@@ -2073,6 +2101,205 @@ fn extract_header_fetch_info(header_cbor: &[u8]) -> (Option<u64>, Option<[u8; 32
             (Some(h.body_size), Some(prev))
         }
         Err(_) => (None, None),
+    }
+}
+
+/// What the ChainSync client's block-number continuity check needs from a wrapped
+/// header, read without a full decode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HeaderFacts {
+    pub hash: [u8; 32],
+    pub prev_hash: [u8; 32],
+    pub block_no: u64,
+    /// A Byron header (era 0): the only era with epoch boundary blocks.
+    pub byron: bool,
+    /// A Byron epoch boundary block header.
+    pub byron_ebb: bool,
+}
+
+/// `prev_hash` of a Byron header: field 1 of `[magic, prev_hash, ...]`.
+fn byron_header_prev_hash(byron_header: &[u8]) -> Option<[u8; 32]> {
+    let mut dec = minicbor::Decoder::new(byron_header);
+    dec.array().ok()?;
+    dec.u64().ok()?; // protocol magic
+    dec.bytes().ok()?.try_into().ok()
+}
+
+/// `prev_hash` of a Shelley+ inner header: element 2 of the header body
+/// `[block_number, slot, prev_hash, ...]`; `null` (the first block) is the zero hash.
+fn shelley_header_prev_hash(inner_header: &[u8]) -> Option<[u8; 32]> {
+    let mut dec = minicbor::Decoder::new(inner_header);
+    dec.array().ok()?; // [header_body, signature]
+    dec.array().ok()?; // header_body
+    dec.u64().ok()?; // block_number
+    dec.u64().ok()?; // slot
+    match dec.datatype().ok()? {
+        minicbor::data::Type::Null => Some([0u8; 32]),
+        _ => dec.bytes().ok()?.try_into().ok(),
+    }
+}
+
+/// The facts of a wrapped ChainSync header, given its already computed `hash` and
+/// `block_no`. `None` for a header that cannot be read (the loop rejects those
+/// elsewhere).
+pub(crate) fn header_facts(
+    header_cbor: &[u8],
+    hash: [u8; 32],
+    block_no: u64,
+) -> Option<HeaderFacts> {
+    if let Some((is_ebb, byron_header)) = unwrap_byron_n2n_header(header_cbor) {
+        return Some(HeaderFacts {
+            hash,
+            prev_hash: byron_header_prev_hash(byron_header)?,
+            block_no,
+            byron: true,
+            byron_ebb: is_ebb == 0,
+        });
+    }
+    let inner = unwrap_hfc_header(header_cbor).unwrap_or(header_cbor);
+    Some(HeaderFacts {
+        hash,
+        prev_hash: shelley_header_prev_hash(inner)?,
+        block_no,
+        byron: false,
+        byron_ebb: false,
+    })
+}
+
+/// The ChainSync client's view of the headers one peer has sent: enough of their
+/// recent history to check each new header against its predecessor, as Haskell's
+/// ChainSync client does (`validateHeader` -> `validateEnvelope`, `UnexpectedBlockNo`)
+/// against the candidate fragment's head, which needs no ledger tip.
+///
+/// A header is checked against the entry its `prev_hash` names, wherever the peer
+/// has rolled back to, so a fork needs no special handling. The first header after
+/// the intersection names a predecessor this client never saw and is not judged
+/// here: the apply-time check judges it against the ledger tip.
+pub(crate) struct PeerHeaderChain {
+    /// hash -> (block number, byron, byron EBB)
+    known: HashMap<[u8; 32], (u64, bool, bool)>,
+    order: std::collections::VecDeque<[u8; 32]>,
+    /// The peer's chain was just anchored at `Origin`: the next header is the
+    /// first block of the chain and must be number 0.
+    origin_pending: bool,
+}
+
+impl PeerHeaderChain {
+    /// Comfortably above a rollback window (k = 2160 on mainnet).
+    const CAPACITY: usize = 8192;
+
+    pub(crate) fn new() -> Self {
+        Self {
+            known: HashMap::new(),
+            order: std::collections::VecDeque::new(),
+            origin_pending: false,
+        }
+    }
+
+    /// Whether the header with `hash` is already known to this client.
+    pub(crate) fn knows(&self, hash: &[u8; 32]) -> bool {
+        self.known.contains_key(hash)
+    }
+
+    /// Anchor the peer's chain at one of OUR OWN stored blocks (the intersection, or
+    /// the point of a rollback), as Haskell's ChainSync client seeds
+    /// `theirHeaderStateHistory` from our chain at the intersection.
+    pub(crate) fn seed(&mut self, hash: [u8; 32], block_no: u64, byron: bool, byron_ebb: bool) {
+        self.remember(hash, (block_no, byron, byron_ebb));
+    }
+
+    /// Anchor the peer's chain at `Origin`: its first header must be number 0.
+    pub(crate) fn seed_origin(&mut self) {
+        self.origin_pending = true;
+    }
+
+    fn remember(&mut self, hash: [u8; 32], entry: (u64, bool, bool)) {
+        if self.known.insert(hash, entry).is_none() {
+            self.order.push_back(hash);
+            if self.order.len() > Self::CAPACITY {
+                if let Some(old) = self.order.pop_front() {
+                    self.known.remove(&old);
+                }
+            }
+        }
+    }
+
+    /// Record `header`, after checking its block number against its predecessor's.
+    pub(crate) fn roll_forward(
+        &mut self,
+        header: &HeaderFacts,
+    ) -> Result<(), dugite_consensus::ConsensusError> {
+        if std::mem::take(&mut self.origin_pending) {
+            let expected =
+                dugite_primitives::block::expected_next_block_no(None, false, header.byron_ebb);
+            if expected.map(|e| e.0) != Some(header.block_no) {
+                return Err(dugite_consensus::ConsensusError::UnexpectedBlockNo {
+                    expected: expected.map_or(u64::MAX, |e| e.0),
+                    actual: header.block_no,
+                });
+            }
+        } else if let Some(&(prev_no, prev_byron, prev_ebb)) = self.known.get(&header.prev_hash) {
+            // A Byron EBB after a non-Byron header is an era change, which is
+            // `succ` like an EBB after an EBB.
+            let tip_is_ebb = prev_ebb || (header.byron_ebb && !prev_byron);
+            let expected = dugite_primitives::block::expected_next_block_no(
+                Some(dugite_primitives::time::BlockNo(prev_no)),
+                tip_is_ebb,
+                header.byron_ebb,
+            );
+            if expected.map(|e| e.0) != Some(header.block_no) {
+                return Err(dugite_consensus::ConsensusError::UnexpectedBlockNo {
+                    expected: expected.map_or(u64::MAX, |e| e.0),
+                    actual: header.block_no,
+                });
+            }
+        }
+        self.remember(
+            header.hash,
+            (header.block_no, header.byron, header.byron_ebb),
+        );
+        Ok(())
+    }
+}
+
+/// Anchor `peer_headers` at `point`, a point on OUR chain (the negotiated
+/// intersection, or the target of a `MsgRollBackward`), with the block number and
+/// EBB flag of our own stored block, as Haskell seeds `theirHeaderStateHistory`
+/// from our chain (`Client.hs`, the intersection state). A point already known to
+/// the client is left alone; a point whose block cannot be read is left unseeded,
+/// and the next header is then unjudged here (the apply-time check covers it).
+pub(crate) async fn seed_peer_headers(
+    peer_headers: &mut PeerHeaderChain,
+    chain_db: &tokio::sync::RwLock<dugite_storage::ChainDB>,
+    point: &CodecPoint,
+    byron_epoch_length: u64,
+) {
+    match point {
+        CodecPoint::Origin => peer_headers.seed_origin(),
+        CodecPoint::Specific(_, hash) => {
+            if peer_headers.knows(hash) {
+                return;
+            }
+            let cbor = chain_db
+                .read()
+                .await
+                .get_block(&dugite_primitives::hash::Hash32::from_bytes(*hash));
+            if let Ok(Some(cbor)) = cbor {
+                if let Ok(block) =
+                    dugite_serialization::decode_block_minimal_with_byron_epoch_length(
+                        &cbor,
+                        byron_epoch_length,
+                    )
+                {
+                    peer_headers.seed(
+                        *hash,
+                        block.block_number().0,
+                        block.era == dugite_primitives::era::Era::Byron,
+                        block.is_byron_ebb(),
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -4450,6 +4677,11 @@ pub async fn chainsync_client_task(
     let mut outstanding: usize = 0;
     let mut at_tip = false;
     let mut headers_received: u64 = 0;
+    // Recent headers this peer sent, for the block-number continuity check.
+    let mut peer_headers = PeerHeaderChain::new();
+    if let Some(point) = intersection.as_ref() {
+        seed_peer_headers(&mut peer_headers, &chain_db, point, byron_epoch_length).await;
+    }
     // The first MsgRollBackward after intersection is expected protocol
     // behavior — the server rolls the client back to the agreed intersection
     // point before sending new headers. Skip the depth check for it.
@@ -4784,6 +5016,21 @@ pub async fn chainsync_client_task(
                         // local-tip seed on the very first header of the session.
                         client_block_no = header_block_no;
 
+                        // Header-level envelope check, against the peer's OWN
+                        // previous header (Haskell: the ChainSync client's
+                        // `validateHeader`, `UnexpectedBlockNo`): a header that
+                        // inflates or repeats its block number is a protocol
+                        // violation, and is refused before it can be fetched,
+                        // stored or counted by chain selection.
+                        if let Some(facts) = header_facts(&header, hash, header_block_no) {
+                            if let Err(e) = peer_headers.roll_forward(&facts) {
+                                return Err(anyhow::anyhow!(
+                                    "ChainSync: {peer_addr} sent a header with the wrong block \
+                                     number at slot {slot}: {e}; disconnecting"
+                                ));
+                            }
+                        }
+
                         // Issue #654 — eager forecast-horizon check (Phase 1 of #652).
                         // If the header's slot lies beyond the ledger's current
                         // forecast window (`tip + 1 + stability_window`), park on
@@ -5116,6 +5363,12 @@ pub async fn chainsync_client_task(
                         // no MsgRequestNext is ever sent again — the peer has
                         // nothing to respond to and the connection stalls forever.
                         at_tip = false;
+
+                        // Anchor the peer's chain at the rollback point (the first
+                        // one is the intersection itself): the next header is
+                        // judged against OUR block there, not left unjudged.
+                        seed_peer_headers(&mut peer_headers, &chain_db, &point, byron_epoch_length)
+                            .await;
 
                         let rollback_slot = match &point {
                             CodecPoint::Origin => 0,
@@ -7945,7 +8198,8 @@ mod additional_sync_tests {
     /// (Babbage shape == Conway shape) re-wrapped with the WIRE Conway index,
     /// plus the header's own decoded slot / pool id / VRF key hash.
     #[cfg(test)]
-    fn eager_fixture_header() -> (Vec<u8>, u64, dugite_primitives::hash::Hash28, Hash32) {
+    pub(super) fn eager_fixture_header() -> (Vec<u8>, u64, dugite_primitives::hash::Hash28, Hash32)
+    {
         let wrapped_block = std::fs::read(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../dugite-serialization/tests/fixtures/babbage_indef_tx_bodies_block33760.cbor"
@@ -9405,5 +9659,348 @@ mod bug_b_ledger_seq_regression {
             2,
             "two deltas (slots 40 and 45) should be rolled back"
         );
+    }
+}
+
+/// The ChainSync client's block-number continuity check, on REAL chain headers: the
+/// whole preprod Byron era (genesis EBB, 45 main blocks) and a real Babbage header.
+///
+/// Fixture provenance: `tests/fixtures/preprod_byron_era/README.md`.
+#[cfg(test)]
+mod header_continuity_tests {
+    use super::*;
+
+    const BYRON_EPOCH_LENGTH: u64 = 21_600;
+
+    pub(crate) fn preprod_byron_era() -> Vec<Vec<u8>> {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/preprod_byron_era/preprod_byron_era.hex");
+        std::fs::read_to_string(&p)
+            .unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| hex::decode(l.trim()).expect("hex"))
+            .collect()
+    }
+
+    /// The N2N wrapped header of a stored Byron block `[tag, [header, body, extra]]`
+    /// (tag 0 EBB, 1 main): `[0, [[tag, size], tag24(header)]]`.
+    fn wrap_byron_header(block: &[u8]) -> Vec<u8> {
+        let mut dec = minicbor::Decoder::new(block);
+        dec.array().unwrap();
+        let tag = dec.u64().unwrap();
+        dec.array().unwrap();
+        let start = dec.position();
+        dec.skip().unwrap();
+        let header = &block[start..dec.position()];
+        let mut buf = Vec::new();
+        let mut enc = minicbor::Encoder::new(&mut buf);
+        enc.array(2).unwrap();
+        enc.u64(0).unwrap();
+        enc.array(2).unwrap();
+        enc.array(2).unwrap();
+        enc.u64(tag).unwrap();
+        enc.u64(header.len() as u64).unwrap();
+        enc.tag(minicbor::data::Tag::new(24)).unwrap();
+        enc.bytes(header).unwrap();
+        buf
+    }
+
+    fn facts_of(wrapped: &[u8]) -> HeaderFacts {
+        let hash = extract_hash_from_header(wrapped);
+        let (_, block_no) =
+            extract_slot_block_no_from_wrapped_header(wrapped, BYRON_EPOCH_LENGTH).expect("slot");
+        header_facts(wrapped, hash, block_no).expect("facts")
+    }
+
+    fn real_facts() -> Vec<HeaderFacts> {
+        preprod_byron_era()
+            .iter()
+            .map(|b| facts_of(&wrap_byron_header(b)))
+            .collect()
+    }
+
+    /// The facts read from the wire header equal what the full block decoder says,
+    /// and the whole real era passes the check in chain order.
+    #[test]
+    fn the_whole_preprod_byron_era_passes_the_client_check() {
+        let raw = preprod_byron_era();
+        assert_eq!(raw.len(), 46);
+        let mut chain = PeerHeaderChain::new();
+        for (i, cbor) in raw.iter().enumerate() {
+            let block = dugite_serialization::decode_block_with_byron_epoch_length(
+                cbor,
+                BYRON_EPOCH_LENGTH,
+            )
+            .expect("decodes");
+            let f = facts_of(&wrap_byron_header(cbor));
+            assert_eq!(f.hash, *block.hash().as_bytes(), "block {i}: hash");
+            assert_eq!(
+                f.prev_hash,
+                *block.prev_hash().as_bytes(),
+                "block {i}: prev"
+            );
+            assert_eq!(f.block_no, block.block_number().0, "block {i}: number");
+            assert_eq!(f.byron_ebb, block.is_byron_ebb(), "block {i}: EBB flag");
+            assert_eq!(f.block_no, i as u64, "preprod: EBB 0, main blocks 1..=45");
+            chain
+                .roll_forward(&f)
+                .unwrap_or_else(|e| panic!("honest header {i} refused: {e}"));
+        }
+    }
+
+    fn unexpected(r: Result<(), dugite_consensus::ConsensusError>) -> (u64, u64) {
+        match r {
+            Err(dugite_consensus::ConsensusError::UnexpectedBlockNo { expected, actual }) => {
+                (expected, actual)
+            }
+            other => panic!("expected UnexpectedBlockNo, got {other:?}"),
+        }
+    }
+
+    /// Real headers with their numbers changed: the genesis EBB's successor
+    /// (main block 1) repeating, skipping, and inflating; each refused, and the
+    /// honest header is accepted afterwards.
+    #[test]
+    fn a_real_header_with_the_wrong_number_is_refused() {
+        let facts = real_facts();
+        for wrong in [0u64, 2, 9, u64::MAX] {
+            let mut chain = PeerHeaderChain::new();
+            chain.roll_forward(&facts[0]).expect("genesis EBB");
+            let mut bad = facts[1];
+            bad.block_no = wrong;
+            assert_eq!(unexpected(chain.roll_forward(&bad)), (1, wrong));
+            chain.roll_forward(&facts[1]).expect("honest block 1");
+            chain.roll_forward(&facts[2]).expect("honest block 2");
+        }
+    }
+
+    /// A header whose predecessor this client never saw (the first after the
+    /// intersection) is not judged here.
+    #[test]
+    fn a_header_with_an_unseen_predecessor_is_not_judged() {
+        let facts = real_facts();
+        let mut chain = PeerHeaderChain::new();
+        let mut far = facts[5];
+        far.block_no = 1_000_000;
+        chain.roll_forward(&far).expect("predecessor unseen");
+    }
+
+    /// After a rollback the peer's next header names an earlier header: it is
+    /// judged against THAT one, so a fork of the same height is fine.
+    #[test]
+    fn a_fork_header_is_judged_against_its_own_predecessor() {
+        let facts = real_facts();
+        let mut chain = PeerHeaderChain::new();
+        for f in &facts[..5] {
+            chain.roll_forward(f).unwrap();
+        }
+        let mut sibling = facts[4];
+        sibling.hash = [0xEE; 32]; // same parent (block 3), same number: a fork
+        chain.roll_forward(&sibling).expect("sibling of block 4");
+        let mut child = facts[5];
+        child.prev_hash = sibling.hash;
+        chain.roll_forward(&child).expect("child of the sibling");
+        child.block_no += 1;
+        child.hash = [0xEF; 32];
+        assert_eq!(unexpected(chain.roll_forward(&child)), (5, 6));
+    }
+
+    /// `(IsEBB, IsEBB) -> succ b`, `(IsNotEBB, IsEBB) -> b`, and an EBB after a
+    /// non-Byron header is an era change (`succ`).
+    #[test]
+    fn ebb_rules_in_the_client_check() {
+        let h = |n: u8, prev: u8, no: u64, byron: bool, ebb: bool| HeaderFacts {
+            hash: [n; 32],
+            prev_hash: [prev; 32],
+            block_no: no,
+            byron,
+            byron_ebb: ebb,
+        };
+        let mut chain = PeerHeaderChain::new();
+        chain.roll_forward(&h(1, 0, 10, true, false)).unwrap();
+        chain
+            .roll_forward(&h(2, 1, 10, true, true))
+            .expect("EBB repeats");
+        assert_eq!(
+            unexpected(chain.roll_forward(&h(3, 2, 10, true, true))),
+            (11, 10)
+        );
+        chain
+            .roll_forward(&h(3, 2, 11, true, true))
+            .expect("EBB after EBB: succ");
+        chain
+            .roll_forward(&h(4, 3, 12, true, false))
+            .expect("main after EBB");
+
+        let mut chain = PeerHeaderChain::new();
+        chain.roll_forward(&h(1, 0, 10, false, false)).unwrap();
+        assert_eq!(
+            unexpected(chain.roll_forward(&h(2, 1, 10, true, true))),
+            (11, 10)
+        );
+    }
+
+    /// A real Shelley+ header: the cheap prev-hash / number readers agree with
+    /// the full decoder.
+    #[test]
+    fn a_real_babbage_header_facts_match_the_decoder() {
+        let (buf, _, _, _) = additional_sync_tests::eager_fixture_header();
+        let hdr = dugite_serialization::decode_wire_wrapped_block_header(&buf).expect("decode");
+        let hash = extract_hash_from_header(&buf);
+        let f = header_facts(&buf, hash, hdr.block_number.0).expect("facts");
+        assert_eq!(f.prev_hash, *hdr.prev_hash.as_bytes());
+        assert_eq!(f.hash, *hdr.header_hash.as_bytes());
+        assert!(!f.byron && !f.byron_ebb);
+    }
+
+    // ── Mainnet epoch 0 / epoch 1 boundary: the first mid-chain EBB ─────────────
+
+    fn mainnet_boundary() -> Vec<Vec<u8>> {
+        let d = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/mainnet_byron_epoch_boundary");
+        [
+            "1_last_main_block_of_epoch0.cbor",
+            "2_epoch1_ebb.cbor",
+            "3_first_main_block_of_epoch1.cbor",
+        ]
+        .iter()
+        .map(|n| std::fs::read(d.join(n)).unwrap_or_else(|e| panic!("{n}: {e}")))
+        .collect()
+    }
+
+    fn mainnet_facts() -> Vec<HeaderFacts> {
+        mainnet_boundary()
+            .iter()
+            .map(|b| facts_of(&wrap_byron_header(b)))
+            .collect()
+    }
+
+    /// The real boundary: block 21586, the epoch-1 EBB (21586, shared), block 21587.
+    #[test]
+    fn the_mainnet_epoch_boundary_passes_the_client_check() {
+        let raw = mainnet_boundary();
+        let facts = mainnet_facts();
+        let blocks: Vec<_> = raw
+            .iter()
+            .map(|b| {
+                dugite_serialization::decode_block_with_byron_epoch_length(b, BYRON_EPOCH_LENGTH)
+                    .expect("decodes")
+            })
+            .collect();
+        assert_eq!(
+            blocks
+                .iter()
+                .map(|b| b.block_number().0)
+                .collect::<Vec<_>>(),
+            [21_586, 21_586, 21_587]
+        );
+        assert_eq!(
+            blocks.iter().map(|b| b.slot().0).collect::<Vec<_>>(),
+            [21_599, 21_600, 21_600]
+        );
+        assert_eq!(
+            blocks.iter().map(|b| b.is_byron_ebb()).collect::<Vec<_>>(),
+            [false, true, false]
+        );
+        // The three are one chain, and the wire facts agree with the decoder.
+        assert_eq!(blocks[1].prev_hash(), blocks[0].hash());
+        assert_eq!(blocks[2].prev_hash(), blocks[1].hash());
+        for (f, b) in facts.iter().zip(&blocks) {
+            assert_eq!(f.hash, *b.hash().as_bytes());
+            assert_eq!(f.prev_hash, *b.prev_hash().as_bytes());
+            assert_eq!(f.block_no, b.block_number().0);
+            assert_eq!(f.byron_ebb, b.is_byron_ebb());
+        }
+        let mut chain = PeerHeaderChain::new();
+        for f in &facts {
+            chain.roll_forward(f).expect("an honest mainnet header");
+        }
+    }
+
+    /// Wrong numbers around the mid-chain EBB: the EBB must repeat 21586; the main
+    /// block after it must be 21587, not a repeat of the EBB's number.
+    #[test]
+    fn wrong_numbers_around_the_mainnet_ebb_are_refused() {
+        let facts = mainnet_facts();
+        for wrong in [21_585u64, 21_587, 21_590] {
+            let mut chain = PeerHeaderChain::new();
+            chain.roll_forward(&facts[0]).unwrap();
+            let mut ebb = facts[1];
+            ebb.block_no = wrong;
+            assert_eq!(unexpected(chain.roll_forward(&ebb)), (21_586, wrong));
+        }
+        for wrong in [21_586u64, 21_588] {
+            let mut chain = PeerHeaderChain::new();
+            chain.roll_forward(&facts[0]).unwrap();
+            chain.roll_forward(&facts[1]).unwrap();
+            let mut main = facts[2];
+            main.block_no = wrong;
+            assert_eq!(unexpected(chain.roll_forward(&main)), (21_587, wrong));
+        }
+    }
+
+    // ── The intersection gap: our own block seeds the peer's chain ──────────────
+
+    /// Seeded at an intersection (our own block 3), an inflated or repeated FIRST
+    /// header is refused; unseeded it would be unjudged (the gap this closes).
+    #[test]
+    fn an_inflated_first_header_after_the_intersection_is_refused() {
+        let facts = real_facts();
+        let at = &facts[3];
+        let mut first = facts[4];
+        first.block_no = 40;
+
+        let mut unseeded = PeerHeaderChain::new();
+        unseeded
+            .roll_forward(&first)
+            .expect("without the seed the first header is unjudged");
+
+        for wrong in [3u64, 5, 40] {
+            let mut chain = PeerHeaderChain::new();
+            chain.seed(at.hash, at.block_no, at.byron, at.byron_ebb);
+            let mut bad = facts[4];
+            bad.block_no = wrong;
+            assert_eq!(unexpected(chain.roll_forward(&bad)), (4, wrong));
+            chain
+                .roll_forward(&facts[4])
+                .expect("the honest first header");
+        }
+    }
+
+    /// The seeded EBB flag matters: an EBB header after our own EBB is `succ`.
+    #[test]
+    fn the_seed_carries_the_ebb_flag() {
+        let facts = mainnet_facts();
+        let mut chain = PeerHeaderChain::new();
+        let ebb = &facts[1];
+        chain.seed(ebb.hash, ebb.block_no, true, true);
+        let mut second_ebb = facts[1];
+        second_ebb.hash = [0xAA; 32];
+        second_ebb.prev_hash = ebb.hash;
+        second_ebb.block_no = 21_586; // a repeat: wrong after an EBB
+        assert_eq!(
+            unexpected(chain.roll_forward(&second_ebb)),
+            (21_587, 21_586)
+        );
+        second_ebb.block_no = 21_587;
+        chain
+            .roll_forward(&second_ebb)
+            .expect("EBB after EBB: succ");
+    }
+
+    /// An intersection or rollback at `Origin`: the first header must be 0.
+    #[test]
+    fn a_chain_anchored_at_origin_starts_at_zero() {
+        let facts = real_facts();
+        let mut chain = PeerHeaderChain::new();
+        chain.seed_origin();
+        let mut bad = facts[0];
+        bad.block_no = 1;
+        assert_eq!(unexpected(chain.roll_forward(&bad)), (0, 1));
+        let mut chain = PeerHeaderChain::new();
+        chain.seed_origin();
+        chain.roll_forward(&facts[0]).expect("block 0");
+        chain.roll_forward(&facts[1]).expect("block 1");
     }
 }
