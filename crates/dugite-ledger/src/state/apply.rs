@@ -2341,7 +2341,18 @@ impl LedgerState {
                 // `block_committee_member_keys` is refreshed with the proposal
                 // registry above: it changes via ratification (epoch boundary)
                 // and `UpdateCommittee` proposals, not certificates.
-                if mode == BlockValidationMode::ValidateAll && !tx.body.certificates.is_empty() {
+                //
+                // A Dijkstra sub-transaction's certificates mutate the same live
+                // maps (SUBLEDGERS runs inside this tx's Step 8b), so they count
+                // too (#1523): without them the next tx of the block validates
+                // against registries a sub-transaction has already changed.
+                let certs_touched = !tx.body.certificates.is_empty()
+                    || tx
+                        .body
+                        .sub_transactions
+                        .iter()
+                        .any(|sub| !sub.certificates.is_empty());
+                if mode == BlockValidationMode::ValidateAll && certs_touched {
                     block_registered_pool_ids =
                         std::sync::Arc::new(self.certs.pool_params.keys().copied().collect());
                     block_registered_vrf_keys =
