@@ -1555,6 +1555,19 @@ mod tests {
         assert_eq!(block.header.block_number.0, 12345);
     }
 
+    /// `Block::is_byron_ebb` is what the envelope block-number rule keys on
+    /// (an EBB shares its predecessor's number): the REAL decoders must tell
+    /// the two Byron block kinds apart.
+    #[test]
+    fn the_decoders_tell_an_ebb_from_a_main_block() {
+        let prev = [0xab; 32];
+        let ebb = decode_byron_ebb_block(&make_ebb_inner(764824073, &prev, 5, 7), 0).unwrap();
+        let main =
+            decode_byron_main_block(&make_main_inner(764824073, &prev, 5, 10, 7), 0).unwrap();
+        assert!(ebb.is_byron_ebb(), "an EBB is recognised");
+        assert!(!main.is_byron_ebb(), "a main block is not an EBB");
+    }
+
     #[test]
     fn ebb_slot_mainnet_formula() {
         // epoch=5, rel_slot=0 → absolute_slot = 5 * 21600 + 0 = 108000
