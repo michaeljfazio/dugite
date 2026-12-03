@@ -1148,7 +1148,7 @@ fn sub_tx_network_checks(
     let wrong_outputs: Vec<String> = sub
         .outputs
         .iter()
-        .filter(|o| o.address.network_id().is_some_and(|n| n != net))
+        .filter(|o| o.address.ledger_network().is_some_and(|n| n != net))
         .map(|o| to_hex_bytes(&o.address.to_bytes()))
         .collect();
     let wrong_withdrawals: Vec<String> = sub
@@ -2764,21 +2764,37 @@ pub(super) fn run_phase1_rules(
     // (Haskell's `Globals.networkId`).  Every output address with a parseable
     // network tag must be on the node's network.
     //
-    // Only enforced when `node_network` is provided. Addresses that return
-    // `None` from `network_id()` (e.g. Byron addresses) are accepted without
-    // a network check (they carry no explicit network tag).
+    // Only enforced when `node_network` is provided.
     //
-    // Reference: Haskell `WrongNetwork` predicate in
-    // `cardano-ledger-shelley:Cardano.Ledger.Shelley.Rules.Utxo`.
+    // Reference: Haskell `validateWrongNetwork netId outputs`
+    // (`Shelley/Rules/Utxo.hs` L481-495, cardano-ledger 95b369053fd3).
+    //
+    // * Shelley..Alonzo run it over `outputs`. From Babbage (PV >= 7) it runs
+    //   over `allOutputs`, which appends the collateral return
+    //   (`Babbage/Rules/Utxo.hs` `babbageUtxoValidation`, via
+    //   `allSizedOutputsTxBodyF`; Conway reuses it). It is a UTXO rule and does
+    //   not look at `is_valid`.
+    // * `getNetwork` of a bootstrap address is not "none"
+    //   (`Cardano/Ledger/Address.hs` L173-178): `Mainnet` unless the address's
+    //   attributes carry a network magic (key 2), then `Testnet`
+    //   (`Address::ledger_network`). A Byron output on a testnet therefore
+    //   passes only when it carries the magic. One whose payload does not
+    //   decode has no network here and is skipped (Haskell refuses it earlier,
+    //   at transaction decode).
     // ------------------------------------------------------------------
     if let Some(expected_net) = node_network {
         // Haskell's `WrongNetwork Network (Set Addr)` carries the WHOLE set of
         // offending addresses, so collect them all rather than reporting the
         // first: a one-element answer is not the same predicate failure (#979).
+        let collateral_return = if params.protocol_version_major >= 7 {
+            body.collateral_return.as_ref()
+        } else {
+            None
+        };
         let mut wrong_outputs: Vec<String> = Vec::new();
         let mut wrong_output_net = None;
-        for output in &body.outputs {
-            if let Some(addr_network) = output.address.network_id() {
+        for output in body.outputs.iter().chain(collateral_return) {
+            if let Some(addr_network) = output.address.ledger_network() {
                 if addr_network != expected_net {
                     wrong_output_net = Some(addr_network);
                     wrong_outputs.push(to_hex_bytes(&output.address.to_bytes()));

@@ -116,6 +116,37 @@ impl ByronAddress {
         self.decode()?.bootstrap_attrs_size()
     }
 
+    /// The network a Byron/bootstrap address is on, as cardano-ledger's `getNetwork`
+    /// derives it (`Cardano/Ledger/Address.hs`):
+    ///
+    /// ```haskell
+    /// getNetwork (AddrBootstrap (BootstrapAddress byronAddr)) =
+    ///   case Byron.aaNetworkMagic . Byron.attrData . Byron.addrAttributes $ byronAddr of
+    ///     Byron.NetworkMainOrStage -> Mainnet
+    ///     Byron.NetworkTestnet _ -> Testnet
+    /// ```
+    ///
+    /// `NetworkTestnet` is what an attribute map holding key 2 (the network magic)
+    /// decodes to, whatever the magic's value; no key 2 is `NetworkMainOrStage`.
+    /// `None` when the payload does not decode as a Byron address, which cardano-ledger
+    /// would already have refused at transaction decode.
+    pub fn bootstrap_network(&self) -> Option<NetworkId> {
+        let payload = self.decode()?;
+        // `decode` admitted only a definite map of `Word8` keys to byte strings.
+        let mut d = minicbor::Decoder::new(&payload.attributes);
+        let n = d.map().ok()??;
+        let mut has_magic = false;
+        for _ in 0..n {
+            has_magic |= d.u8().ok()? == 2;
+            d.bytes().ok()?;
+        }
+        Some(if has_magic {
+            NetworkId::Testnet
+        } else {
+            NetworkId::Mainnet
+        })
+    }
+
     /// Whether this is a Byron Redeem (AVVM) address — `addr_type == 2` in the
     /// inner `[ root, attrs, addr_type ]` payload.
     ///
@@ -255,6 +286,17 @@ impl Address {
             Address::Pointer(a) => Some(a.network),
             Address::Reward(a) => Some(a.network),
             Address::Byron(_) => None,
+        }
+    }
+
+    /// cardano-ledger's `getNetwork`: the network every address kind is on,
+    /// Byron/bootstrap addresses included (see [`ByronAddress::bootstrap_network`]).
+    /// Unlike [`Self::network_id`] this is `Some` for a Byron address, and `None`
+    /// only for one whose payload cannot be read.
+    pub fn ledger_network(&self) -> Option<NetworkId> {
+        match self {
+            Address::Byron(b) => b.bootstrap_network(),
+            other => other.network_id(),
         }
     }
 
@@ -1170,5 +1212,55 @@ mod tests {
             payload: byron_payload(2, false)
         }
         .is_redeem());
+    }
+
+    /// `getNetwork` of a bootstrap address (`Cardano/Ledger/Address.hs` L173-178):
+    /// key 2 in the attribute map is `NetworkTestnet _` whatever it holds, no key 2
+    /// is `NetworkMainOrStage`; a payload that is not `[root, attrs, type]` has none.
+    #[test]
+    fn bootstrap_network_follows_the_network_magic_attribute() {
+        use byron::{ByronAddrType, ByronAddressPayload};
+        let addr = |attributes: &[u8]| {
+            let payload = ByronAddressPayload {
+                addr_type: ByronAddrType::PubKey,
+                root: [0x5A; 28],
+                attributes: attributes.to_vec(),
+            }
+            .to_wire_bytes();
+            // The address must be one the strict decoder admits.
+            assert!(ByronAddress {
+                payload: payload.clone()
+            }
+            .decode()
+            .is_some());
+            Address::Byron(ByronAddress { payload })
+        };
+        // {} ; {2: h'01'} ; {1: h'41aa', 2: h'02'} ; {1: h'41aa'} ; {2: h'1a2d964a09'}
+        assert_eq!(addr(&[0xa0]).ledger_network(), Some(NetworkId::Mainnet));
+        assert_eq!(
+            addr(&[0xa1, 0x02, 0x41, 0x01]).ledger_network(),
+            Some(NetworkId::Testnet)
+        );
+        assert_eq!(
+            addr(&[0xa2, 0x01, 0x42, 0x41, 0xaa, 0x02, 0x41, 0x02]).ledger_network(),
+            Some(NetworkId::Testnet)
+        );
+        assert_eq!(
+            addr(&[0xa1, 0x01, 0x42, 0x41, 0xaa]).ledger_network(),
+            Some(NetworkId::Mainnet)
+        );
+        // The value is not read: the mainnet magic under key 2 is still `NetworkTestnet _`.
+        assert_eq!(
+            addr(&[0xa1, 0x02, 0x45, 0x1a, 0x2d, 0x96, 0x4a, 0x09]).ledger_network(),
+            Some(NetworkId::Testnet)
+        );
+        // A payload the strict decoder refuses has no network (skipped, not refused).
+        assert_eq!(
+            Address::Byron(ByronAddress {
+                payload: vec![0xff]
+            })
+            .ledger_network(),
+            None
+        );
     }
 }
