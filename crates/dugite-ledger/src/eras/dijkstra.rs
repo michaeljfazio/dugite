@@ -252,12 +252,25 @@ impl EraRules for DijkstraRules {
         //    `SUBLEDGERS` runs FIRST, against the *original* ledger state
         //    (before the parent tx's own effects); the parent's own
         //    ENTITIES/GOV/UTXOW steps run AFTER, consuming
-        //    `certStateAfterSubLedgers` / `utxoStateAfterSubLedgers`. So a
-        //    sub-tx can spend an output an EARLIER sibling sub-tx created,
-        //    but never anything the PARENT tx itself produces or consumes —
-        //    the reverse of dugite's pre-#1001 ordering (parent-then-subs),
-        //    which was silently backwards relative to upstream in addition
-        //    to the isolated-snapshot divergence #1001 was filed for.
+        //    `certStateAfterSubLedgers` / `utxoStateAfterSubLedgers` — the
+        //    reverse of dugite's pre-#1001 ordering (parent-then-subs).
+        //
+        //    No level can spend or reference an output another level of the
+        //    same transaction creates (#1497). cardano-ledger a88b60bdcf32,
+        //    `Rules/Ledger.hs:366` captures `originalUtxo = utxosUtxo
+        //    (ledgerState ^. lsUTxOStateL)` before SUBLEDGERS, and
+        //    `Rules/SubUtxo.hs:250-253` checks each sub-tx against it:
+        //
+        //      runTest $ Shelley.validateBadInputsUTxO originalUtxo
+        //                  (inputs `Set.union` refInputs)
+        //      runTest $ Shelley.validateBadInputsUTxO (utxosUtxo utxoState) inputs
+        //
+        //    So a sub-tx's spending and reference inputs must be ORIGINAL
+        //    outputs, and its spending inputs must also not have been spent
+        //    by an earlier sibling. The parent's UTXO does the same
+        //    (`Rules/Utxo.hs:392-396`): its spending, reference and
+        //    collateral inputs must be original, and its spending inputs
+        //    must not have been spent by any sub-tx.
         //
         //    `SUBLEDGERS` folds via `foldM` over the full `LedgerState`
         //    accumulator (`Rules/SubLedgers.hs`); ANY sub-tx failure fails
@@ -521,15 +534,17 @@ impl EraRules for DijkstraRules {
 ///
 /// Implemented as two passes so a mid-fold failure needs no unwind/rollback:
 ///
-///   - **Pass 1 (validate).** Walks `sub_transactions` in order, resolving
-///     every spend input against a small in-memory `overlay` layered over
-///     the real `utxo.utxo_set` — `overlay[input] == Some(output)` means an
-///     EARLIER sibling in this same fold materialised it,
-///     `overlay[input] == None` means an earlier sibling already consumed
-///     it, and a miss in the overlay falls through to the real, on-chain
-///     UTxO set. This reproduces `foldM`'s live-accumulator semantics (a
-///     later sub-tx CAN spend an earlier sibling's own output) while never
-///     touching `utxo`/`certs`/`epochs` — real mutation is deferred to pass
+///   - **Pass 1 (validate).** Walks `sub_transactions` in order. Every
+///     spending and reference input must be in the ORIGINAL UTxO
+///     (`utxo.utxo_set`, which pass 1 never mutates), and every spending
+///     input must also be in the fold's live accumulator: the original UTxO
+///     seen through a small in-memory `overlay`, where
+///     `overlay[input] == Some(output)` means an EARLIER sibling created it
+///     and `overlay[input] == None` means an earlier sibling spent it
+///     (`SubUtxo.hs:252-253`, cardano-ledger a88b60bdcf32; #1497). So a
+///     sub-tx can neither spend nor reference a sibling's output, and two
+///     siblings cannot spend the same input. Pass 1 never touches
+///     `utxo`/`certs`/`epochs` — real mutation is deferred to pass
 ///     2. The **first** sub-tx whose preconditions fail returns `Err`
 ///     immediately, with zero mutation having occurred; `DijkstraRules::
 ///     apply_valid_tx` propagates that `Err` before EVER calling
@@ -574,7 +589,8 @@ impl EraRules for DijkstraRules {
 /// [`SubTransaction`](dugite_primitives::transaction::SubTransaction)
 /// currently models:
 ///
-///   - `SubBadInputsUTxO` — every input must resolve (above).
+///   - `SubBadInputsUTxO` — spending and reference inputs in the original
+///     UTxO, spending inputs not spent by an earlier sibling (above).
 ///   - `SubInputSetEmptyUTxO` — a sub-tx must declare at least one input.
 ///   - `SubOutsideValidityIntervalUTxO` — `sub.ttl` / `sub.validity_interval_start`
 ///     checked against `ctx.current_slot` with the SAME `>=` / `<` bounds as
@@ -620,15 +636,9 @@ impl EraRules for DijkstraRules {
 /// suggested approach). NOT modelled: the remaining 15 `SUBUTXOW`
 /// constructors (redeemers, datums, metadata hash, script integrity hash,
 /// well-formed scripts, guard datums) — a sub-tx has no Plutus fields at
-/// all in dugite's current `SubTransaction`. Known limitation: the
-/// envelope's witness computation resolves inputs via
-/// `utxo.utxo_set.lookup`, which does not see this fold's own UTXO
-/// `overlay` — an input created by an earlier sibling sub-tx (not yet
-/// committed; the UTXO pass 2 commit hasn't run) contributes no witness
-/// requirement rather than the correct one. This under-reports, never
-/// over-reports, so it cannot cause a false reject — only a (currently
-/// unreachable, since sub_transactions is empty on every live network)
-/// false accept for that specific chained-input case.
+/// all in dugite's current `SubTransaction`. The witness computation
+/// resolves inputs in the original UTxO, as Haskell's does; every
+/// sub-tx input is original (`SubBadInputsUTxO`).
 ///
 /// **SUBCERTS / SUBDELEG / SUBPOOL / SUBGOVCERT: validated AND applied
 /// (#1011).** `sub.certificates` are routed through
@@ -670,7 +680,7 @@ fn apply_sub_transactions(
 ) -> Result<UtxoDiff, LedgerError> {
     use crate::state::{stake_routing, StakeRouting};
     use dugite_primitives::transaction::{SubTransaction, TransactionInput, TransactionOutput};
-    use std::collections::HashMap;
+    use std::collections::{BTreeSet, HashMap};
 
     let ptr_stake_excluded = epochs.ptr_stake_excluded;
 
@@ -819,31 +829,62 @@ fn apply_sub_transactions(
             }
         }
 
-        // SubBadInputsUTxO (SubUtxo.hs tag 0). Resolve against the overlay
-        // (this fold's own live accumulator) first, then the real,
-        // on-chain UTxO set.
-        let mut spent = Vec::with_capacity(sub.inputs.len());
-        for input in &sub.inputs {
-            let resolved = match overlay.get(input) {
-                Some(Some(output)) => Some(output.clone()),
-                Some(None) => None,
-                None => utxo.utxo_set.lookup(input),
-            };
-            match resolved {
-                Some(output) => spent.push((input.clone(), output)),
-                None => {
-                    return Err(LedgerError::InvalidTransaction(format!(
-                        "SubBadInputsUTxO: sub-tx {} of parent {} input {} not found \
-                         — aborting the ENTIRE top-level tx (Dijkstra SUBLEDGERS \
-                         foldM: any sub-tx failure fails the whole tx, no partial \
-                         sibling effects)",
-                        sub.tx_id.to_hex(),
-                        tx.hash.to_hex(),
-                        input
-                    )));
+        // SubBadInputsUTxO (SubUtxo.hs tag 0), two tests (#1497).
+        // cardano-ledger a88b60bdcf32, `Rules/SubUtxo.hs:250-253`:
+        //
+        //   runTest $ Shelley.validateBadInputsUTxO originalUtxo (inputs `Set.union` refInputs)
+        //   runTest $ Shelley.validateBadInputsUTxO (utxosUtxo utxoState) inputs
+        //
+        // `originalUtxo` is the UTxO before the whole transaction
+        // (`Rules/Ledger.hs:366`): `utxo.utxo_set`, untouched in pass 1.
+        // `utxoState` is the SUBLEDGERS accumulator: the original UTxO seen
+        // through `overlay`. Each test reports the set of offending inputs
+        // (`inputs ➖ dom utxo`, `Shelley/Rules/Utxo.hs:465-469`), and
+        // `runTest` keeps both failures, so both sets are named. A sibling's
+        // output fails the first test only; an input a sibling already spent
+        // fails the second only.
+        let not_original: BTreeSet<&TransactionInput> = sub
+            .inputs
+            .iter()
+            .chain(sub.reference_inputs.iter())
+            .filter(|input| !utxo.utxo_set.contains(input))
+            .collect();
+        let not_current: BTreeSet<&TransactionInput> = sub
+            .inputs
+            .iter()
+            .filter(|input| match overlay.get(*input) {
+                Some(entry) => entry.is_none(),
+                None => !utxo.utxo_set.contains(input),
+            })
+            .collect();
+        if !not_original.is_empty() || !not_current.is_empty() {
+            let mut failures = Vec::new();
+            for (set, against) in [
+                (&not_original, "the original UTxO"),
+                (&not_current, "the UTxO after earlier sub-transactions"),
+            ] {
+                if !set.is_empty() {
+                    let ins: Vec<String> = set.iter().map(|i| i.to_string()).collect();
+                    failures.push(format!(
+                        "SubBadInputsUTxO {{{}}} (not in {against})",
+                        ins.join(", ")
+                    ));
                 }
             }
+            return Err(LedgerError::InvalidTransaction(format!(
+                "{}: sub-tx {} of parent {} — aborting the ENTIRE top-level tx",
+                failures.join("; "),
+                sub.tx_id.to_hex(),
+                tx.hash.to_hex()
+            )));
         }
+        // Every spending input is original and unspent, so it resolves
+        // against the original UTxO.
+        let spent: Vec<(TransactionInput, TransactionOutput)> = sub
+            .inputs
+            .iter()
+            .filter_map(|input| utxo.utxo_set.lookup(input).map(|o| (input.clone(), o)))
+            .collect();
 
         // Minimum-UTxO-value floor on this sub-tx's own outputs.
         for output in &sub.outputs {
@@ -914,15 +955,9 @@ fn apply_sub_transactions(
         // `collateral`/`redeemers` routing exists for sub-txs), so those
         // are out of scope until Plutus-in-sub-tx support lands.
         //
-        // KNOWN LIMITATION (carried over from #1010): `required_witnesses`
-        // resolves each input via `utxo.utxo_set.lookup`, which does NOT
-        // see this fold's own UTXO `overlay` — an input created by an
-        // EARLIER sibling sub-tx (not yet committed to the real UTxO set;
-        // the UTXO pass 2 commit hasn't run) silently contributes no
-        // witness requirement, rather than the correct one. This
-        // under-reports, never over-reports: it can only make the check
-        // MORE permissive for a chained sub-tx's own input, never wrongly
-        // reject a legitimate one.
+        // `required_witnesses` resolves each input in `utxo.utxo_set`, the
+        // original UTxO, exactly as `validateNeededWitnesses ... originalUtxo`
+        // does (`Rules/SubUtxow.hs:237`); every input is original (above).
         let envelope = Transaction {
             era: dugite_primitives::era::Era::Dijkstra,
             hash: sub.tx_id,
@@ -1155,8 +1190,10 @@ fn apply_sub_transactions(
         }
 
         // Thread the live accumulator forward: tombstone consumed inputs so
-        // a LATER sibling cannot double-spend them, and materialise this
-        // sub-tx's own outputs so a LATER sibling CAN spend them.
+        // a LATER sibling (or the parent) cannot spend them again, and
+        // record this sub-tx's outputs. Those are in the accumulator but
+        // not in the original UTxO, so no later level can spend them: the
+        // original-UTxO test above refuses them first.
         for (input, _) in &spent {
             overlay.insert(input.clone(), None);
         }
@@ -1169,6 +1206,33 @@ fn apply_sub_transactions(
         }
 
         planned.push((sub, spent));
+    }
+
+    // The parent's own UTXO runs after SUBLEDGERS, against the accumulator
+    // (#1497). cardano-ledger a88b60bdcf32, `Rules/Utxo.hs:395-396`:
+    //
+    //   {- SpendInputsOf txTop ⊆ dom(utxo_s) — prevents double-spend with subtxs -}
+    //   runTest $ Shelley.validateBadInputsUTxO (utxosUtxo utxos) inputs
+    //
+    // Phase 1 already required every parent input to be in the original
+    // UTxO (`Utxo.hs:393`), and the parent cannot spend a sub-tx output for
+    // the same reason, so what this test adds is an input a sub-tx spent.
+    // Checked here, before pass 2 commits anything, so the refusal leaves
+    // no trace.
+    let parent_double_spent: BTreeSet<&TransactionInput> = tx
+        .body
+        .inputs
+        .iter()
+        .filter(|input| matches!(overlay.get(*input), Some(None)))
+        .collect();
+    if !parent_double_spent.is_empty() {
+        let ins: Vec<String> = parent_double_spent.iter().map(|i| i.to_string()).collect();
+        return Err(LedgerError::InvalidTransaction(format!(
+            "BadInputsUTxO {{{}}} (not in the UTxO after the sub-transactions): \
+             parent {} spends inputs a sub-transaction already spent",
+            ins.join(", "),
+            tx.hash.to_hex()
+        )));
     }
 
     // ---- Pass 2: commit (cannot fail — pass 1 already proved every input
