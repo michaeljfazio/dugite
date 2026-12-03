@@ -250,6 +250,14 @@ pub fn decode_block(
 ) -> Result<Block, SerializationError> {
     let mut r = Reader::new(cbor);
     let (era_tag, inner_cbor) = decode_block_envelope(&mut r)?;
+    // The block is ONE item decoded from an exact byte string; nothing may follow it
+    // (`unwrapCBORinCBOR` "trailing bytes in CBOR-in-CBOR" on the wire, `TrailingDataError`
+    // on a ChainDB read). A Shelley-or-later inner block runs to the end of the buffer and
+    // its era decoder checks the leftover itself; a Byron one is measured by the walk above,
+    // so the leftover is checked here.
+    if era_tag.is_byron() {
+        r.expect_full("block")?;
+    }
 
     match era_tag {
         EraTag::ByronMain => era_byron::decode_byron_main_block(inner_cbor, byron_epoch_length),

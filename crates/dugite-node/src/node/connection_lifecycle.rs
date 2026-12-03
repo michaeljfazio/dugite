@@ -184,6 +184,20 @@ pub(crate) const GENESIS_PARKED_DYNAMO_MARGIN_SLOTS: u64 = 2_000;
 // silent one on ANY network.
 const _: () = assert!(GENESIS_PARKED_DYNAMO_MARGIN_SLOTS < 25_920);
 
+/// Decode one BlockFetch `MsgBlock` payload: the bytes inside its `#6.24` wrapper.
+///
+/// Haskell decodes the payload with `unwrapCBORinCBOR (decodeDiskHfcBlock ccfg)`
+/// (`HardFork/Combinator/Serialisation/SerialiseNodeToNode.hs`), and `fromSerialised`
+/// fails with "trailing bytes in CBOR-in-CBOR" when the block does not fill the payload.
+/// The decoder refuses such a leftover, so the bytes kept as the block's `raw_cbor`
+/// (stored in the ChainDB and served to other peers) are exactly the block.
+pub(crate) fn decode_fetched_block(
+    block_cbor: &[u8],
+    byron_epoch_length: u64,
+) -> Result<Block, dugite_serialization::SerializationError> {
+    dugite_serialization::decode_block_with_byron_epoch_length(block_cbor, byron_epoch_length)
+}
+
 /// #735 gross-request invariant, lock-free half: does this fetch range
 /// connect WITHOUT consulting the ChainDB?
 ///
@@ -3631,9 +3645,7 @@ impl ConnectionLifecycleManager {
                                         // overrun to the peer instead of dying
                                         // generically at the mux ingress backstop.
                                         range_abort.on_block(block_cbor.len())?;
-                                        match dugite_serialization::decode_block_with_byron_epoch_length(
-                                            &block_cbor, bel,
-                                        ) {
+                                        match decode_fetched_block(&block_cbor, bel) {
                                             Ok(block) => {
                                                 let slot = block.slot().0;
                                                 // #875: reject blocks outside the
@@ -8355,5 +8367,78 @@ mod byron_intake_tests {
             all.len(),
             "every header of the era is accepted when the ledger keeps up"
         );
+    }
+}
+
+/// A BlockFetch block that does not fill its `#6.24` payload is refused.
+///
+/// Haskell: `decodeNodeToNode ccfg _ = unwrapCBORinCBOR (decodeDiskHfcBlock ccfg)`
+/// (ouroboros-consensus 5.4.0.1 `HardFork/Combinator/Serialisation/SerialiseNodeToNode.hs`
+/// L123), and `fromSerialised` (ouroboros-network 2.0.0.0 `Ouroboros/Network/Block.hs`
+/// L479-483) fails with "trailing bytes in CBOR-in-CBOR". Before the fix the junk decoded,
+/// passed the body-hash check, and became the block's stored and served `raw_cbor`.
+#[cfg(test)]
+mod blockfetch_leftover_tests {
+    use super::*;
+    use dugite_network::protocol::blockfetch::{decode_message, BlockFetchMessage};
+
+    fn fixture(rel: &str) -> Vec<u8> {
+        let path = format!(
+            "{}/../dugite-serialization/tests/{rel}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        hex::decode(std::fs::read_to_string(path).expect("fixture").trim()).expect("hex")
+    }
+
+    /// `MsgBlock` as Haskell puts it on the wire: `[4, #6.24(bstr(payload))]`.
+    fn msg_block(payload: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut enc = minicbor::Encoder::new(&mut buf);
+        enc.array(2).unwrap();
+        enc.u64(4).unwrap();
+        enc.tag(minicbor::data::Tag::new(24)).unwrap();
+        enc.bytes(payload).unwrap();
+        buf
+    }
+
+    /// The BlockFetch intake: wire message → payload → the node's decode step.
+    fn intake(wire: &[u8]) -> Result<Block, dugite_serialization::SerializationError> {
+        let BlockFetchMessage::MsgBlock(payload) = decode_message(wire).expect("wire message")
+        else {
+            panic!("not a MsgBlock");
+        };
+        decode_fetched_block(&payload, 21_600)
+    }
+
+    #[test]
+    fn a_fetched_block_with_trailing_bytes_is_refused() {
+        let mut blocks: Vec<Vec<u8>> = ["shelley", "mary", "alonzo", "babbage", "conway"]
+            .iter()
+            .map(|n| fixture(&format!("test_vectors/{n}.hex")))
+            .collect();
+        blocks.push(fixture("fixtures/byron_blocks/pallas_byron1.hex"));
+        for block in blocks {
+            let honest = intake(&msg_block(&block)).expect("the honest block decodes");
+            assert_eq!(
+                honest.raw_cbor.as_deref(),
+                Some(&block[..]),
+                "the stored bytes are exactly the block"
+            );
+            if honest.era.is_shelley_based() {
+                assert!(crate::node::body_bound_to_header(&honest));
+            }
+            for junk in [&[0x00u8][..], &[0xf6], &[0x82, 0x00, 0x00]] {
+                let mut padded = block.clone();
+                padded.extend_from_slice(junk);
+                match intake(&msg_block(&padded)) {
+                    Err(e) => assert!(e.is_leftover(), "{e}"),
+                    Ok(b) => panic!(
+                        "{} block + {junk:02x?} was accepted; it would be stored and served as {} bytes",
+                        b.era,
+                        b.raw_cbor.map(|r| r.len()).unwrap_or(0)
+                    ),
+                }
+            }
+        }
     }
 }

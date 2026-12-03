@@ -217,6 +217,14 @@ pub fn decode_wrapped_block_header(
     let inner = dec
         .bytes()
         .map_err(|e| SerializationError::CborDecode(format!("wrapped header inner bytes: {e}")))?;
+    // Nothing may follow the `[era, #6.24(bytes)]` wrapper: the header is one item.
+    // (A byte after the header INSIDE the tag-24 payload is refused by the era decoder.)
+    if dec.position() != wrapped_cbor.len() {
+        return Err(SerializationError::Leftover {
+            what: "wrapped header".into(),
+            bytes: wrapped_cbor.len() - dec.position(),
+        });
+    }
 
     // Dispatch by era tag. Mapping matches `decode_block` (the STORAGE
     // wrap, where Byron splits into EBB=0 / main=1):
@@ -302,6 +310,14 @@ pub fn decode_wire_wrapped_block_header(
     let inner = dec.bytes().map_err(|e| {
         SerializationError::CborDecode(format!("wire wrapped header inner bytes: {e}"))
     })?;
+    // Nothing may follow the `[era, #6.24(bytes)]` wrapper: the header is one item.
+    // (A byte after the header INSIDE the tag-24 payload is refused by the era decoder.)
+    if dec.position() != wrapped_cbor.len() {
+        return Err(SerializationError::Leftover {
+            what: "wire wrapped header".into(),
+            bytes: wrapped_cbor.len() - dec.position(),
+        });
+    }
 
     match hfc_index {
         1 => era_shelley::decode_shelley_block_header(inner),

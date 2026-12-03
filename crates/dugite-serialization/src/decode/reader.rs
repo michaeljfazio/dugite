@@ -197,6 +197,22 @@ impl<'b> Reader<'b> {
         }
     }
 
+    /// Require that a TOP-LEVEL item (a block, a header, a transaction) consumed the whole
+    /// input: [`Self::expect_end`] for the item Haskell decodes with `decodeFull*` from an
+    /// exact byte string, reported as [`SerializationError::Leftover`] so a caller can tell
+    /// a leftover from any other decode failure.
+    pub fn expect_full(&self, what: &str) -> Result<(), SerializationError> {
+        let pos = self.inner.position();
+        if pos == self.origin.len() {
+            Ok(())
+        } else {
+            Err(SerializationError::Leftover {
+                what: what.to_string(),
+                bytes: self.origin.len() - pos,
+            })
+        }
+    }
+
     /// Peek at the CBOR major type at the current position without advancing.
     ///
     /// Returns an error if the buffer is exhausted.
