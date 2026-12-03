@@ -16,4 +16,4 @@ pub use config::{
     UtxoConfig,
 };
 pub use immutable_db::ImmutableDB;
-pub use volatile_db::{SwitchPlan, VolatileDB};
+pub use volatile_db::{SwitchPlan, UnreachablePrune, VolatileDB};
