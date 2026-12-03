@@ -1,0 +1,5 @@
+{
+    "type": "PaymentSigningKeyShelley_ed25519",
+    "description": "Payment Signing Key",
+    "cborHex": "5820af33cc12b3bb445a5a0caa9d5cd2ff1262ef74c0921c5e271984480cb0f293d0"
+}
