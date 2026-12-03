@@ -734,9 +734,10 @@ fn apply_sub_transactions(
         // script hash, prev-gov-action-id chains, bootstrap-phase gating,
         // ratification-adjacent state) and reimplementing it byte-exact
         // for a second, sub-tx-scoped call site was judged too large to
-        // land safely alongside SUBCERTS/SUBENTITIES in one issue; mint
-        // has no established sub-tx value-balance-check infrastructure at
-        // all (a sub-tx has no fee field and no Phase-1 admission path).
+        // land safely alongside SUBCERTS/SUBENTITIES in one issue. A
+        // sub-tx's mint is now part of Phase 1's batch value balance
+        // (#1507), but its minting-policy witnesses and Phase-2 redeemers
+        // are not routed for sub-txs, so it stays refused here.
         // Applying SOME of a sub-tx's declared effects while silently
         // ignoring others is exactly the "decodes fine, diverges silently"
         // shape #1010 was filed to close — reject rather than accept a
@@ -1107,7 +1108,7 @@ fn apply_sub_transactions(
         //   - `SubMissingAccountsInWithdrawals` — every withdrawal account
         //     must already be registered (checked against `working_certs`,
         //     i.e. after every EARLIER sibling sub-tx's own registrations).
-        //     Applied via `common::drain_withdrawal_accounts` (same
+        //     Applied by subtracting each amount (`applyWithdrawals`; not the
         //     drain-to-zero the parent tx's own withdrawals use).
         //   - `SubMissingAccountsInDirectDeposits` — reuses the EXISTING
         //     [`validate_direct_deposits_registration`]/
@@ -1127,11 +1128,12 @@ fn apply_sub_transactions(
             let key = reward_account_bytes_to_typed_hash32(reward_account).ok_or_else(|| {
                 LedgerError::InvalidTransaction(format!(
                     "SubMissingAccountsInWithdrawals: sub-tx {} of parent {} has a malformed \
-                     withdrawal reward_account (expected 29 bytes, got {}) — aborting the \
-                     ENTIRE top-level tx",
+                     withdrawal reward_account (expected 29 bytes with header E0/E1/F0/F1, \
+                     got {} bytes with header {:02x}) — aborting the ENTIRE top-level tx",
                     sub.tx_id.to_hex(),
                     tx.hash.to_hex(),
-                    reward_account.len()
+                    reward_account.len(),
+                    reward_account.first().copied().unwrap_or(0)
                 ))
             })?;
             if !working_certs.reward_accounts.contains_key(&key) {
@@ -1144,8 +1146,74 @@ fn apply_sub_transactions(
                 )));
             }
         }
+        // SUBENTITIES then takes each withdrawal from its account
+        // (cardano-ledger a88b60bdcf32, `Rules/SubEntities.hs:159-171`):
+        //
+        //   case withdrawalsThatExceedAccountBalance withdrawals network accounts of ...
+        //   failOnNonEmptyMap exceededWithdrawals $
+        //     injectFailure . SubWithdrawalAmountsExceedAccountBalances
+        //   ... & certDStateL . accountsL %~ applyWithdrawals withdrawals
+        //
+        // `applyWithdrawals` subtracts the amount (`State/Account.hs:288-291`);
+        // it does not drain the account. The batch-wide total is also bounded
+        // by the ORIGINAL balance in Phase 1 (`validateBatchWithdrawals`, #1507).
+        // Summed per CREDENTIAL: two reward addresses of one credential
+        // (differing only in the network nibble) draw on one balance. Phase 1
+        // refuses the wrong-network one (`SubWrongNetworkWithdrawal`), but this
+        // path must not depend on that.
+        let mut per_credential: std::collections::BTreeMap<Hash32, u64> =
+            std::collections::BTreeMap::new();
+        for (reward_account, amount) in &sub.withdrawals {
+            // Unreachable: the registration test above already refused a
+            // malformed account. Fail closed regardless.
+            let key = reward_account_bytes_to_typed_hash32(reward_account).ok_or_else(|| {
+                LedgerError::InvalidTransaction(format!(
+                    "SubWithdrawalsMissingAccounts: sub-tx {} of parent {} withdraws from a \
+                     malformed account address — aborting the ENTIRE top-level tx",
+                    sub.tx_id.to_hex(),
+                    tx.hash.to_hex()
+                ))
+            })?;
+            let total = per_credential.entry(key).or_insert(0);
+            *total = total.checked_add(amount.0).ok_or_else(|| {
+                LedgerError::InvalidTransaction(format!(
+                    "SubWithdrawalAmountsExceedAccountBalances: sub-tx {} of parent {} \
+                     withdraws more than 2^64 lovelace from {} — aborting the ENTIRE \
+                     top-level tx",
+                    sub.tx_id.to_hex(),
+                    tx.hash.to_hex(),
+                    key.to_hex()
+                ))
+            })?;
+        }
+        let mut exceeded: Vec<String> = Vec::new();
+        let mut new_balances: Vec<(Hash32, u64)> = Vec::new();
+        for (key, withdrawn) in &per_credential {
+            let balance = working_certs
+                .reward_accounts
+                .get(key)
+                .map(|l| l.0)
+                .unwrap_or(0);
+            match balance.checked_sub(*withdrawn) {
+                Some(rest) => new_balances.push((*key, rest)),
+                None => exceeded.push(format!("{}: {withdrawn} > {balance}", key.to_hex())),
+            }
+        }
+        if !exceeded.is_empty() {
+            return Err(LedgerError::InvalidTransaction(format!(
+                "SubWithdrawalAmountsExceedAccountBalances {{{}}}: sub-tx {} of parent {} \
+                 — aborting the ENTIRE top-level tx",
+                exceeded.join(", "),
+                sub.tx_id.to_hex(),
+                tx.hash.to_hex()
+            )));
+        }
         validate_direct_deposits_registration(&envelope, &working_certs)?;
-        common::drain_withdrawal_accounts(&envelope, &mut working_certs);
+        for (key, rest) in new_balances {
+            if let Some(balance) = working_certs.reward_accounts.get_mut(&key) {
+                balance.0 = rest;
+            }
+        }
         apply_direct_deposits(&envelope, &mut working_certs);
 
         // SUBCERTS -> SUBCERT -> SUBDELEG / SUBPOOL / SUBGOVCERT (#1011).
@@ -2142,17 +2210,10 @@ fn check_account_balance_intervals(
 /// upstream rejects such bodies at the decoder stage, so this fallback is
 /// defensive only.
 fn reward_account_bytes_to_typed_hash32(bytes: &[u8]) -> Option<dugite_primitives::hash::Hash<32>> {
-    if bytes.len() != 29 {
-        return None;
-    }
-    let header = bytes[0];
-    let is_script = (header & 0x10) != 0;
-    let mut typed = [0u8; 32];
-    typed[..28].copy_from_slice(&bytes[1..29]);
-    if is_script {
-        typed[28] = 0x01;
-    }
-    Some(dugite_primitives::hash::Hash::<32>(typed))
+    // One parser for every Dijkstra account read (#1507): exactly 29 bytes,
+    // header E0/E1/F0/F1. It used to accept any header, so `0x11‖h` aliased
+    // the key-hash account `h`.
+    crate::validation::dijkstra_account_key(bytes)
 }
 
 /// Verify every `direct_deposits` entry targets a currently-registered

@@ -75,6 +75,25 @@ pub(super) fn extract_reward_credential(reward_account: &[u8]) -> Option<Credent
     }
 }
 
+/// The Dijkstra parser of a reward-account (`AccountAddress`) byte string:
+/// exactly 29 bytes, header `0xE0`/`0xE1` (key hash) or `0xF0`/`0xF1` (script
+/// hash). The header's low nibble is the network, and Haskell decodes only 0
+/// and 1. Anything else is not an account address, so a Dijkstra predicate that
+/// reads an account refuses it rather than skipping it (#1507). Returns the
+/// `Hash32` key `reward_accounts` uses.
+///
+/// [`extract_reward_credential`] stays the pre-Dijkstra parser (it accepts a
+/// longer string and any network nibble), so earlier eras are unchanged.
+pub(crate) fn dijkstra_account_key(reward_account: &[u8]) -> Option<Hash32> {
+    if reward_account.len() != 29 || reward_account[0] & 0x0F > 1 {
+        return None;
+    }
+    match reward_account[0] >> 4 {
+        0b1110 | 0b1111 => extract_reward_credential(reward_account).map(|c| c.to_typed_hash32()),
+        _ => None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Helper: required VKey witnesses for a certificate (conwayWitsVKeyNeeded)
 // ---------------------------------------------------------------------------
@@ -812,6 +831,434 @@ pub(super) fn has_multi_assets_in_tx(tx: &Transaction, utxo_set: &dyn UtxoLookup
 }
 
 // ---------------------------------------------------------------------------
+// Helper: Dijkstra batch value conservation (consumed / produced over every level)
+// ---------------------------------------------------------------------------
+
+/// Asset key of the multi-asset balance below.
+type AssetKey = (
+    dugite_primitives::hash::PolicyId,
+    dugite_primitives::value::AssetName,
+);
+
+/// Consumed and produced value of a Dijkstra transaction, summed over the
+/// top-level transaction and every sub-transaction (#1507).
+pub(super) struct DijkstraBatchBalance {
+    /// Lovelace consumed: inputs, withdrawals and refunds of every level.
+    pub(super) consumed: u128,
+    /// Lovelace produced: outputs, donation and proposal deposits of every
+    /// level, the top-level fee, and the deposits of the batch's certificates.
+    pub(super) produced: u128,
+    /// Per asset, `inputs + mint - outputs` over every level. Every entry is
+    /// zero exactly when the multi-asset parts of consumed and produced agree.
+    pub(super) assets: BTreeMap<AssetKey, i128>,
+}
+
+/// Value conservation over a whole Dijkstra batch, as cardano-ledger
+/// a88b60bdcf32 (the conformance pin) computes it (#1507).
+///
+/// `Rules/Utxo.hs:406-407` checks it once, in the top-level UTXO, against the
+/// ORIGINAL UTxO; `Rules/Utxo.hs:325-341` compares
+/// `dijkstraConsumed pp utxo txBody` with `produced pp pState txBody`. Both are
+/// the Dijkstra `EraUTxO` methods, `UTxO.hs:88-129`:
+///
+/// ```haskell
+/// getConsumedDijkstraValue pp lookupStakingDeposit utxo txBody =
+///   withBothTxLevels txBody
+///     (\topTxBody -> txBodyConsumedValue topTxBody <> subTransactionsConsumedValue topTxBody)
+///     txBodyConsumedValue
+///   where
+///     txBodyConsumedValue = getConsumedMaryValue pp lookupStakingDeposit utxo
+///     subTransactionsConsumedValue topTxBody =
+///       foldMap' (getConsumedValue pp lookupStakingDeposit utxo . view bodyTxL)
+///                (topTxBody ^. subTransactionsTxBodyL)
+///
+/// dijkstraProducedValue pp isRegPoolId topTxBody =
+///   commonProduced topTxBody
+///     <> foldMap' (commonProduced . (^. bodyTxL)) subTxs
+///     <> inject (topTxBody ^. feeTxBodyL)
+///     <> inject (getTotalDepositsTxCerts pp isRegPoolId batchTxCerts)
+///   where
+///     commonProduced txBody =
+///       sumAllValue (txBody ^. outputsTxBodyL)
+///         <> inject (txBody ^. treasuryDonationTxBodyL)
+///         <> inject (conwayProposalsDeposits pp txBody)
+///         <> burnedMultiAssets txBody
+///     batchTxCerts = foldMap' (^. bodyTxL . certsTxBodyL) subTxs <> (topTxBody ^. certsTxBodyL)
+/// ```
+///
+/// Per level, `getConsumedMaryValue` (`Mary/UTxO.hs:72-81`) is the level's
+/// inputs resolved in the original UTxO, its refunds and withdrawals, and its
+/// positive mint; `burnedMultiAssets` puts its negative mint on the produced
+/// side. Only the top level has a fee. Deposits are taken over the batch's
+/// certificates together, so a pool registered at two levels pays one deposit
+/// (`shelleyTotalDepositsTxCerts`, `Shelley/TxCert.hs:618-630`). Refunds are
+/// `dijkstraTotalRefundsTxCerts` (`Dijkstra/TxCert.hs:236-239`): the amount an
+/// `UnRegDepositTxCert` or `UnRegDRepTxCert` declares. SUBUTXO has no balance
+/// check of its own (`Rules/SubUtxo.hs:333`, `ValueNotConservedUTxO` is
+/// "Impossible" there).
+///
+/// Every level's inputs are resolved in the original UTxO exactly as
+/// `txInsFilter` does: an input that is not there contributes nothing, and an
+/// input two levels spend counts at each. Such a batch is refused anyway
+/// (`dijkstra_batch_input_checks`), but the balance never depends on that.
+pub(super) fn dijkstra_batch_balance(
+    tx: &Transaction,
+    utxo_set: &dyn UtxoLookup,
+    params: &ProtocolParameters,
+    registered_pools: Option<&HashSet<Hash28>>,
+) -> DijkstraBatchBalance {
+    use dugite_primitives::transaction::{TransactionInput, TransactionOutput};
+    use dugite_primitives::value::{AssetName, Lovelace};
+
+    struct Level<'a> {
+        inputs: &'a [TransactionInput],
+        outputs: &'a [TransactionOutput],
+        withdrawals: &'a BTreeMap<Vec<u8>, Lovelace>,
+        certificates: &'a [Certificate],
+        mint: &'a BTreeMap<dugite_primitives::hash::PolicyId, BTreeMap<AssetName, i64>>,
+        donation: Option<Lovelace>,
+        proposals: usize,
+    }
+
+    let body = &tx.body;
+    let mut levels = vec![Level {
+        inputs: &body.inputs,
+        outputs: &body.outputs,
+        withdrawals: &body.withdrawals,
+        certificates: &body.certificates,
+        mint: &body.mint,
+        donation: body.donation,
+        proposals: body.proposal_procedures.len(),
+    }];
+    for sub in &body.sub_transactions {
+        levels.push(Level {
+            inputs: &sub.inputs,
+            outputs: &sub.outputs,
+            withdrawals: &sub.withdrawals,
+            certificates: &sub.certificates,
+            mint: &sub.mint,
+            donation: sub.donation,
+            proposals: sub.proposal_procedures.len(),
+        });
+    }
+
+    let mut consumed: u128 = 0;
+    // The fee is the top level's alone.
+    let mut produced: u128 = body.fee.0 as u128;
+    let mut assets: BTreeMap<AssetKey, i128> = BTreeMap::new();
+
+    for level in &levels {
+        // A level's inputs are a set (`inputsTxBodyL`): each counts once.
+        let mut own: HashSet<&TransactionInput> = HashSet::new();
+        for input in level.inputs {
+            if !own.insert(input) {
+                continue;
+            }
+            // `txInsFilter utxo inputs`: an input not in the UTxO adds nothing.
+            let Some(output) = utxo_set.lookup(input) else {
+                continue;
+            };
+            consumed += output.value.coin.0 as u128;
+            for (policy, names) in &output.value.multi_asset {
+                for (name, qty) in names {
+                    *assets.entry((*policy, name.clone())).or_insert(0) += *qty as i128;
+                }
+            }
+        }
+
+        consumed += level
+            .withdrawals
+            .values()
+            .map(|l| l.0 as u128)
+            .sum::<u128>();
+        for cert in level.certificates {
+            if let Certificate::ConwayStakeDeregistration { refund, .. }
+            | Certificate::UnregDRep { refund, .. } = cert
+            {
+                consumed += refund.0 as u128;
+            }
+        }
+        for (policy, names) in level.mint {
+            for (name, qty) in names {
+                *assets.entry((*policy, name.clone())).or_insert(0) += *qty as i128;
+            }
+        }
+
+        for output in level.outputs {
+            produced += output.value.coin.0 as u128;
+            for (policy, names) in &output.value.multi_asset {
+                for (name, qty) in names {
+                    *assets.entry((*policy, name.clone())).or_insert(0) -= *qty as i128;
+                }
+            }
+        }
+        produced += level.donation.map(|d| d.0 as u128).unwrap_or(0);
+        produced += level.proposals as u128 * params.gov_action_deposit.0 as u128;
+    }
+
+    // `batchTxCerts`: every sub-transaction's certificates, then the top level's.
+    let batch_certs: Vec<Certificate> = body
+        .sub_transactions
+        .iter()
+        .flat_map(|s| s.certificates.iter().cloned())
+        .chain(body.certificates.iter().cloned())
+        .collect();
+    let (deposits, _) =
+        super::conway::calculate_deposits_and_refunds(&batch_certs, params, registered_pools, None);
+    produced += deposits as u128;
+
+    DijkstraBatchBalance {
+        consumed,
+        produced,
+        assets,
+    }
+}
+
+/// The batch's input tests that Haskell runs before the top-level value check
+/// (#1507): each sub-transaction's in SUBUTXO, then the top level's
+/// double-spend test in UTXO. cardano-ledger a88b60bdcf32:
+///
+/// ```haskell
+/// -- Rules/SubUtxo.hs:250-253, per sub-transaction, in order
+/// runTest $ Shelley.validateBadInputsUTxO originalUtxo (inputs `Set.union` refInputs)
+/// runTest $ Shelley.validateBadInputsUTxO (utxosUtxo utxoState) inputs
+/// -- Rules/Utxo.hs:395-396, the top level after SUBLEDGERS
+/// {- SpendInputsOf txTop ⊆ dom(utxo_s) — prevents double-spend with subtxs -}
+/// runTest $ Shelley.validateBadInputsUTxO (utxosUtxo utxos) inputs
+/// ```
+///
+/// `utxoState` is the SUBLEDGERS accumulator: the original UTxO minus what
+/// earlier sub-transactions spent, plus their outputs. The Dijkstra apply path
+/// runs the same tests; Phase 1 runs them too so that mempool admission, which
+/// is Phase 1 only, refuses such a batch. The top level's own "in the original
+/// UTxO" test (`Utxo.hs:393`) is Rule 2's `InputNotFound`.
+pub(super) fn dijkstra_batch_input_checks(
+    tx: &Transaction,
+    utxo_set: &dyn UtxoLookup,
+    node_network: Option<dugite_primitives::network::NetworkId>,
+    errors: &mut Vec<ValidationError>,
+) {
+    use dugite_primitives::transaction::TransactionInput;
+    use std::collections::BTreeSet;
+
+    let mut spent: HashSet<TransactionInput> = HashSet::new();
+    let mut created: HashSet<TransactionInput> = HashSet::new();
+    for sub in &tx.body.sub_transactions {
+        let not_original: BTreeSet<&TransactionInput> = sub
+            .inputs
+            .iter()
+            .chain(sub.reference_inputs.iter())
+            .filter(|input| utxo_set.lookup(input).is_none())
+            .collect();
+        let not_current: BTreeSet<&TransactionInput> = sub
+            .inputs
+            .iter()
+            .filter(|input| {
+                if created.contains(*input) {
+                    false
+                } else {
+                    spent.contains(*input) || utxo_set.lookup(input).is_none()
+                }
+            })
+            .collect();
+        for (set, against) in [
+            (&not_original, "the original UTxO"),
+            (&not_current, "the UTxO after earlier sub-transactions"),
+        ] {
+            if !set.is_empty() {
+                errors.push(ValidationError::DijkstraBatchBadInputs {
+                    rule: "SubBadInputsUTxO",
+                    inputs: set.iter().map(|i| i.to_string()).collect(),
+                    against,
+                });
+            }
+        }
+        if let Some(net) = node_network {
+            sub_tx_network_checks(sub, net, errors);
+        }
+        // SUBUTXO changes the accumulator only for an `is_valid = true`
+        // transaction (`Rules/SubUtxo.hs:266-279`: `if isValid then ...
+        // updateUTxOStateNoFees ... else pure utxoState`). Under `false` no
+        // level spends anything, so no level can double-spend.
+        if !tx.is_valid {
+            continue;
+        }
+        for input in &sub.inputs {
+            created.remove(input);
+            spent.insert(input.clone());
+        }
+        for index in 0..sub.outputs.len() {
+            created.insert(TransactionInput {
+                transaction_id: sub.tx_id,
+                index: index as u32,
+            });
+        }
+    }
+    let double_spent: BTreeSet<&TransactionInput> = tx
+        .body
+        .inputs
+        .iter()
+        .filter(|input| spent.contains(*input))
+        .collect();
+    if !double_spent.is_empty() {
+        errors.push(ValidationError::DijkstraBatchBadInputs {
+            rule: "BadInputsUTxO",
+            inputs: double_spent.iter().map(|i| i.to_string()).collect(),
+            against: "the UTxO after the sub-transactions",
+        });
+    }
+}
+
+/// A sub-transaction's network tests in SUBUTXO, in Haskell's order.
+/// cardano-ledger a88b60bdcf32, `Rules/SubUtxo.hs:259-263`:
+///
+/// ```haskell
+/// netId <- liftSTS $ asks networkId
+/// runTestOnSignal $ Shelley.validateWrongNetwork netId allOutputs
+/// runTestOnSignal $ Shelley.validateWrongNetworkWithdrawal netId txBody
+/// runTestOnSignal $ validateWrongNetworkInDirectDeposit netId txBody
+/// runTestOnSignal $ Alonzo.validateWrongNetworkInTxBody netId txBody
+/// ```
+///
+/// The withdrawal test is what keeps two reward addresses of one credential
+/// (`f0‖h` and `f1‖h`) out of a batch: `validateBatchWithdrawals` keys by
+/// address. Each failure carries the offending set, as Haskell's do.
+fn sub_tx_network_checks(
+    sub: &dugite_primitives::transaction::SubTransaction,
+    net: dugite_primitives::network::NetworkId,
+    errors: &mut Vec<ValidationError>,
+) {
+    use dugite_primitives::network::NetworkId;
+    let expected_id: u8 = if net == NetworkId::Mainnet { 1 } else { 0 };
+    // The whole low nibble is the network; only 0 and 1 are networks.
+    let wrong_header = |bytes: &[u8]| bytes.first().is_some_and(|h| h & 0x0F != expected_id);
+    let wrong_outputs: Vec<String> = sub
+        .outputs
+        .iter()
+        .filter(|o| o.address.network_id().is_some_and(|n| n != net))
+        .map(|o| to_hex_bytes(&o.address.to_bytes()))
+        .collect();
+    let wrong_withdrawals: Vec<String> = sub
+        .withdrawals
+        .keys()
+        .filter(|a| wrong_header(a))
+        .map(|a| to_hex_bytes(a))
+        .collect();
+    let wrong_deposits: Vec<String> = sub
+        .direct_deposits
+        .keys()
+        .filter(|a| wrong_header(a))
+        .map(|a| to_hex_bytes(a))
+        .collect();
+    let wrong_body: Vec<String> = sub
+        .network_id
+        .filter(|id| *id != expected_id)
+        .map(|id| vec![id.to_string()])
+        .unwrap_or_default();
+    for (rule, items) in [
+        ("SubWrongNetwork", wrong_outputs),
+        ("SubWrongNetworkWithdrawal", wrong_withdrawals),
+        ("SubWrongNetworkInDirectDeposit", wrong_deposits),
+        ("SubWrongNetworkInTxBody", wrong_body),
+    ] {
+        if !items.is_empty() {
+            errors.push(ValidationError::DijkstraSubWrongNetwork {
+                rule,
+                sub_tx: sub.tx_id.to_hex(),
+                expected: net,
+                items,
+            });
+        }
+    }
+}
+
+/// Dijkstra `validateBatchWithdrawals` (#1507). cardano-ledger a88b60bdcf32,
+/// `Rules/Utxo.hs:252-283`, run in the top-level UTXO at `Utxo.hs:404`:
+///
+/// ```haskell
+/// -- | For each account, the total withdrawals across the entire batch should not exceed the original account balance.
+/// -- Unregistered accounts are treated as having 0 balance.
+/// validateBatchWithdrawals accounts tx =
+///   let allWithdrawals =
+///         Map.unionsWith (<>) $
+///           unWithdrawals (tx ^. bodyTxL . withdrawalsTxBodyL)
+///             : [ unWithdrawals $ subTx ^. bodyTxL . withdrawalsTxBodyL
+///               | subTx <- OMap.elems $ tx ^. bodyTxL . subTransactionsTxBodyL ]
+///       badWithdrawals = Map.mapMaybeWithKey
+///           (\acctAddr withdrawn -> let balance = getAccountBalance acctAddr
+///               in if withdrawn > balance
+///                    then Just Mismatch {mismatchSupplied = withdrawn, mismatchExpected = balance}
+///                    else Nothing)
+///           allWithdrawals
+///    in failureOnNonEmptyMap badWithdrawals WithdrawalsExceedAccountBalance
+/// ```
+///
+/// `accounts` is the account state before the transaction (`Utxo.hs:373`). The
+/// map is keyed by reward address, the balance looked up by its credential. It
+/// is a UTXO predicate, so it runs for both `is_valid` tags. Skipped when the
+/// caller has no account state (`None`), the convention of every other
+/// account-reading predicate.
+pub(super) fn dijkstra_batch_withdrawals(
+    tx: &Transaction,
+    reward_accounts: Option<&imbl::HashMap<Hash32, dugite_primitives::value::Lovelace>>,
+    errors: &mut Vec<ValidationError>,
+) {
+    // A withdrawal key that is not an account address (not 29 bytes with
+    // header E0/E1/F0/F1) is refused outright, at any level and any amount,
+    // zero included: Haskell cannot even decode it. It never gets an entry in
+    // the per-credential map below, so it can neither pass as a zero
+    // withdrawal nor collide with a real account's key. This runs whether or
+    // not the caller has account state.
+    let levels = || {
+        std::iter::once(&tx.body.withdrawals)
+            .chain(tx.body.sub_transactions.iter().map(|s| &s.withdrawals))
+    };
+    for withdrawals in levels() {
+        for addr in withdrawals.keys() {
+            if dijkstra_account_key(addr).is_none() {
+                errors.push(ValidationError::WithdrawalKeyNotAnAccount {
+                    key: to_hex_bytes(addr),
+                });
+            }
+        }
+    }
+    let Some(accounts) = reward_accounts else {
+        return;
+    };
+    // Summed per CREDENTIAL, not per address. Haskell keys by address, and
+    // two addresses of one credential differ only in the network nibble, so
+    // one of them always fails the network test. Keying by credential means
+    // such aliasing can never sum past the balance even where that test does
+    // not run (a caller with no configured network).
+    let mut all: BTreeMap<Hash32, (&Vec<u8>, u128)> = BTreeMap::new();
+    for withdrawals in levels() {
+        for (addr, amount) in withdrawals {
+            let Some(key) = dijkstra_account_key(addr) else {
+                continue; // refused above
+            };
+            let entry = all.entry(key).or_insert((addr, 0));
+            entry.1 += amount.0 as u128;
+        }
+    }
+    let exceeded: Vec<(String, u64, u64)> = all
+        .into_iter()
+        .filter_map(|(key, (addr, withdrawn))| {
+            let balance = accounts.get(&key).map(|l| l.0).unwrap_or(0);
+            (withdrawn > balance as u128).then(|| {
+                (
+                    to_hex_bytes(addr),
+                    withdrawn.min(u64::MAX as u128) as u64,
+                    balance,
+                )
+            })
+        })
+        .collect();
+    if !exceeded.is_empty() {
+        errors.push(ValidationError::WithdrawalsExceedAccountBalance { exceeded });
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Helper: pool metadata hash size cap (Haskell `PoolMedataHashTooBig`)
 // ---------------------------------------------------------------------------
 
@@ -1341,6 +1788,7 @@ pub(super) fn run_phase1_rules(
     current_epoch: Option<u64>,
     node_network: Option<dugite_primitives::network::NetworkId>,
     stake_key_deposits: Option<&imbl::HashMap<Hash32, u64>>,
+    reward_accounts: Option<&imbl::HashMap<Hash32, dugite_primitives::value::Lovelace>>,
     errors: &mut Vec<ValidationError>,
 ) {
     let body = &tx.body;
@@ -1870,7 +2318,43 @@ pub(super) fn run_phase1_rules(
     // What this check genuinely CANNOT be computed without is resolved inputs,
     // so that — and only that — is the precondition now.
     // ------------------------------------------------------------------
-    if inputs_resolved(errors) {
+    //
+    // Dijkstra (#1507): consumed and produced are summed over the top-level
+    // transaction and every sub-transaction, against the original UTxO
+    // (`Rules/Utxo.hs:406-407`); see `dijkstra_batch_balance`. A sub-transaction
+    // is never balanced on its own. The reported consumed and produced are the
+    // whole batch's, as `ValueNotConservedUTxO` carries them (`Utxo.hs:333-338`):
+    // `outputs` is produced minus the fee, so `outputs + fee` is produced.
+    //
+    // Before it, in Haskell's order: the sub-transactions' input tests
+    // (SUBLEDGERS), the top level's double-spend test, then
+    // `validateBatchWithdrawals` (`Utxo.hs:396, 404`).
+    if tx.era >= Era::Dijkstra {
+        dijkstra_batch_input_checks(tx, utxo_set, node_network, errors);
+        dijkstra_batch_withdrawals(tx, reward_accounts, errors);
+    }
+    let dijkstra_balance = if tx.era >= Era::Dijkstra && inputs_resolved(errors) {
+        Some(dijkstra_batch_balance(
+            tx,
+            utxo_set,
+            params,
+            registered_pools,
+        ))
+    } else {
+        None
+    };
+    if tx.era >= Era::Dijkstra {
+        if let Some(balance) = &dijkstra_balance {
+            if balance.consumed != balance.produced {
+                let fee = body.fee.0 as u128;
+                errors.push(ValidationError::ValueNotConserved {
+                    inputs: balance.consumed.min(u64::MAX as u128) as u64,
+                    outputs: balance.produced.saturating_sub(fee).min(u64::MAX as u128) as u64,
+                    fee: body.fee.0,
+                });
+            }
+        }
+    } else if inputs_resolved(errors) {
         let output_value: u128 = body.outputs.iter().map(|o| o.value.coin.0 as u128).sum();
         let withdrawal_value: u128 = body.withdrawals.values().map(|l| l.0 as u128).sum();
 
@@ -1907,7 +2391,25 @@ pub(super) fn run_phase1_rules(
     // ------------------------------------------------------------------
     // Rule 3b: Multi-asset conservation
     // ------------------------------------------------------------------
-    if errors.is_empty() && (!body.mint.is_empty() || has_multi_assets_in_tx(tx, utxo_set)) {
+    //
+    // Dijkstra (#1507): over every level, from the same batch balance as Rule 3.
+    if tx.era >= Era::Dijkstra {
+        if let (true, Some(balance)) = (errors.is_empty(), &dijkstra_balance) {
+            if let Some(((policy, _asset), balance)) =
+                balance.assets.iter().find(|(_, qty)| **qty != 0)
+            {
+                errors.push(ValidationError::MultiAssetNotConserved {
+                    policy: policy.to_hex(),
+                    input_side: if *balance > 0 { *balance } else { 0 },
+                    output_side: if *balance < 0 {
+                        balance.unsigned_abs() as i128
+                    } else {
+                        0
+                    },
+                });
+            }
+        }
+    } else if errors.is_empty() && (!body.mint.is_empty() || has_multi_assets_in_tx(tx, utxo_set)) {
         use dugite_primitives::hash::PolicyId;
         use dugite_primitives::value::AssetName;
         use std::collections::BTreeMap;
