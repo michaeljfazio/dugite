@@ -665,6 +665,11 @@ pub fn encode_auxiliary_data_for_era(aux: &AuxiliaryData, era: Era) -> Vec<u8> {
         let mut buf = encode_array_header(2);
         buf.extend(encode_metadata_map(&aux.metadata));
         buf.extend(encode_array_open(aux.native_scripts.len()));
+        // A re-encode, allowed by `native_script_no_reencode_scan`: the scripts here have no
+        // original bytes to use. `AuxiliaryData::native_scripts` keeps no per-script bytes;
+        // a DECODED aux keeps its whole wire form in `raw_cbor`, which the block aux segment
+        // writes verbatim instead of calling this, so this only writes a locally built aux
+        // (the CLI, the fuzz round trip), as `encode_auxiliary_data`'s `tag(259)` writer does.
         for s in &aux.native_scripts {
             buf.extend(encode_native_script(s));
         }
