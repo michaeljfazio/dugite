@@ -50,6 +50,7 @@ const PV: u64 = 12;
 const TOP_INPUT: [u8; 32] = [0x71; 32];
 const SUB_INPUT: [u8; 32] = [0x72; 32];
 const REF_INPUT: [u8; 32] = [0x73; 32];
+const SIBLING_INPUT: [u8; 32] = [0x74; 32];
 
 fn txin(id: [u8; 32]) -> TransactionInput {
     TransactionInput {
@@ -126,6 +127,10 @@ enum At {
     SubWitness,
     ParentWitness,
     SubReference,
+    /// A reference input of the PARENT.
+    ParentReference,
+    /// The witness set of a SIBLING sub-transaction (which spends its own input).
+    SiblingWitness,
 }
 
 struct Case {
@@ -185,6 +190,8 @@ fn build(case: &Case) -> (Transaction, Vec<(TransactionInput, TransactionOutput)
         outputs: vec![recipient(5_000_000)],
         ..Default::default()
     };
+    let mut parent_reference_inputs: Vec<TransactionInput> = vec![];
+    let mut siblings: Vec<SubTransaction> = vec![];
     let mut parent_ws = TransactionWitnessSet {
         native_scripts: vec![top_script()],
         ..Default::default()
@@ -198,6 +205,28 @@ fn build(case: &Case) -> (Transaction, Vec<(TransactionInput, TransactionOutput)
             holder.script_ref = Some(script_ref(case.lock));
             utxos.push((txin(REF_INPUT), holder));
             sub.reference_inputs.push(txin(REF_INPUT));
+        }
+        Some(At::ParentReference) => {
+            let mut holder = recipient(3_000_000);
+            holder.script_ref = Some(script_ref(case.lock));
+            utxos.push((txin(REF_INPUT), holder));
+            parent_reference_inputs.push(txin(REF_INPUT));
+        }
+        Some(At::SiblingWitness) => {
+            // The sibling spends an output locked by the parent's own (always-true)
+            // script, which the parent's witness set already provides.
+            utxos.push((
+                txin(SIBLING_INPUT),
+                out_to(Credential::Script(native_hash(&top_script())), 4_000_000),
+            ));
+            let mut sibling = SubTransaction {
+                tx_id: Hash32::ZERO,
+                inputs: vec![txin(SIBLING_INPUT)],
+                outputs: vec![recipient(4_000_000)],
+                ..Default::default()
+            };
+            add_script(&mut sibling.witness_set, case.lock);
+            siblings.push(sibling);
         }
     }
     match case.extra_in_sub {
@@ -213,7 +242,8 @@ fn build(case: &Case) -> (Transaction, Vec<(TransactionInput, TransactionOutput)
             inputs: vec![txin(TOP_INPUT)],
             outputs: vec![recipient(8_000_000)],
             fee: Lovelace(2_000_000),
-            sub_transactions: vec![sub],
+            reference_inputs: parent_reference_inputs,
+            sub_transactions: std::iter::once(sub).chain(siblings).collect(),
             ..Default::default()
         },
         witness_set: parent_ws,
@@ -227,7 +257,10 @@ fn build(case: &Case) -> (Transaction, Vec<(TransactionInput, TransactionOutput)
     let bytes = encode_transaction(&tx);
     let decoded = decode_transaction(DIJKSTRA_ERA_ID, &bytes).expect("the transaction decodes");
     assert_eq!(decoded.era, Era::Dijkstra);
-    assert_eq!(decoded.body.sub_transactions.len(), 1);
+    assert_eq!(
+        decoded.body.sub_transactions.len(),
+        1 + usize::from(case.supplied == Some(At::SiblingWitness))
+    );
     (decoded, utxos)
 }
 
@@ -416,7 +449,13 @@ fn native_script_in_the_parent_witness_set_satisfies_the_sub_tx() {
 
 #[test]
 fn a_failing_native_script_fails_the_sub_tx_wherever_it_is_supplied() {
-    for at in [At::SubWitness, At::SubReference, At::ParentWitness] {
+    for at in [
+        At::SubWitness,
+        At::SubReference,
+        At::ParentWitness,
+        At::ParentReference,
+        At::SiblingWitness,
+    ] {
         let case = Case {
             lock: Lock::Failing,
             supplied: Some(at),
@@ -439,7 +478,12 @@ fn a_failing_native_script_fails_the_sub_tx_wherever_it_is_supplied() {
 fn plutus_locked_sub_tx_spend_with_the_script_is_refused_not_run() {
     // (A Plutus script in the PARENT's witness set is refused by the top-level Plutus
     // checks first, so only the sub-tx sources reach the sub-tx guard.)
-    for at in [At::SubWitness, At::SubReference] {
+    for at in [
+        At::SubWitness,
+        At::SubReference,
+        At::ParentReference,
+        At::SiblingWitness,
+    ] {
         let case = Case {
             lock: Lock::Plutus,
             supplied: Some(at),
@@ -447,4 +491,32 @@ fn plutus_locked_sub_tx_spend_with_the_script_is_refused_not_run() {
         };
         rejected_with(&case, "SubPlutusScriptsNotYetSupported", &plutus_hash());
     }
+}
+
+/// A native script supplied by the parent's reference input, or by a SIBLING
+/// sub-transaction's witness set, satisfies the sub-tx's need (Haskell aggregates
+/// `witnessScripts` and `allRefScriptInputs` over every level).
+#[test]
+fn native_script_from_a_parent_reference_or_a_sibling_satisfies_the_sub_tx() {
+    for at in [At::ParentReference, At::SiblingWitness] {
+        accepted(&Case {
+            lock: Lock::Native,
+            supplied: Some(at),
+            extra_in_sub: None,
+        });
+    }
+}
+
+/// A Plutus script in the PARENT's witness set for a sub-tx's need is refused. The
+/// top-level Plutus checks see it first; whichever rule fires, the block must not apply
+/// and the sub-tx input must stay unspent.
+#[test]
+fn plutus_script_in_the_parent_witness_set_for_a_sub_tx_need_is_refused() {
+    let case = Case {
+        lock: Lock::Plutus,
+        supplied: Some(At::ParentWitness),
+        extra_in_sub: None,
+    };
+    let err = apply(&case).expect_err("the block must be refused");
+    eprintln!("parent-witness Plutus refused with: {err}");
 }
