@@ -3235,6 +3235,15 @@ pub fn validate_transaction_with_context(
     // unknown voters first into a `HashSet` and skipping them when the
     // `DisallowedVoters` loop iterates.
     let mut extra_errors: Vec<ValidationError> = Vec::new();
+    // The GOV failures of the transaction's PROPOSALS, as `(proposal index,
+    // rank, failure)`. Haskell's `foldlM' processProposal` runs every check of
+    // proposal 0, then every check of proposal 1, and so on, and only then the
+    // vote checks (cardano-ledger 95b369053fd32422695a81fb7d5289d6dd35eee2,
+    // Conway/Rules/Gov.hs L568-570, L604-608). `rank` is the position of the
+    // check inside `processProposal` (L483-566). They are sorted by
+    // `(index, rank)` and spliced in after `UnelectedCommitteeVoters`
+    // (L478-481), which precedes the fold.
+    let mut prop_errs: Vec<(usize, u8, ValidationError)> = Vec::new();
 
     // The GOV predicates below read the registries AFTER the transaction's own
     // certificates, not before. Haskell's LEDGER rule runs CERTS first and
@@ -3590,11 +3599,15 @@ pub fn validate_transaction_with_context(
         if params.protocol_version_major == 9 {
             for (idx, proposal) in tx.body.proposal_procedures.iter().enumerate() {
                 if conway::is_bootstrap_proposal_disallowed(&proposal.gov_action) {
-                    extra_errors.push(ValidationError::DisallowedProposalDuringBootstrap {
-                        action_index: idx as u32,
-                        action_type: gov_action_type_name(&proposal.gov_action),
-                        proposal: Box::new(proposal.clone()),
-                    });
+                    prop_errs.push((
+                        idx,
+                        0,
+                        ValidationError::DisallowedProposalDuringBootstrap {
+                            action_index: idx as u32,
+                            action_type: gov_action_type_name(&proposal.gov_action),
+                            proposal: Box::new(proposal.clone()),
+                        },
+                    ));
                 }
             }
         }
@@ -3621,14 +3634,18 @@ pub fn validate_transaction_with_context(
                     GovAction::HardForkInitiation { prev_action_id, .. } => prev_action_id.clone(),
                     _ => None,
                 };
-                extra_errors.push(ValidationError::ProposalCantFollow {
-                    action_index: idx as u32,
-                    prev_action_id,
-                    target_major,
-                    target_minor,
-                    base_major,
-                    base_minor,
-                });
+                prop_errs.push((
+                    idx,
+                    1,
+                    ValidationError::ProposalCantFollow {
+                        action_index: idx as u32,
+                        prev_action_id,
+                        target_major,
+                        target_minor,
+                        base_major,
+                        base_minor,
+                    },
+                ));
             }
         }
 
@@ -3693,20 +3710,25 @@ pub fn validate_transaction_with_context(
                     }
                 };
                 if !valid {
-                    extra_errors.push(ValidationError::InvalidPrevGovActionId {
-                        action_index: idx as u32,
-                        action_type: gov_action_type_name(action),
-                        prev_action_id: prev_id.cloned(),
-                        proposal: Box::new(proposal.clone()),
-                    });
+                    prop_errs.push((
+                        idx,
+                        9,
+                        ValidationError::InvalidPrevGovActionId {
+                            action_index: idx as u32,
+                            action_type: gov_action_type_name(action),
+                            prev_action_id: prev_id.cloned(),
+                            proposal: Box::new(proposal.clone()),
+                        },
+                    ));
                 }
             }
         }
     }
 
     if params.protocol_version_major >= 9 && !tx.body.proposal_procedures.is_empty() {
-        let mut bad_addrs: Vec<String> = Vec::new();
-        for proposal in &tx.body.proposal_procedures {
+        // One failure PER proposal, each with its own return account
+        // (Gov.hs L507-508: `?! ProposalReturnAccountDoesNotExist refundAddress`).
+        for (idx, proposal) in tx.body.proposal_procedures.iter().enumerate() {
             if conway::is_proposal_return_account_unregistered(proposal, params, gov_ctx) {
                 // Hex-encode the raw return_addr bytes for the diagnostic.
                 // Matches the fold-based encoding used for withdrawal account
@@ -3720,11 +3742,14 @@ pub fn validate_transaction_with_context(
                         s
                     },
                 );
-                bad_addrs.push(addr_hex);
+                prop_errs.push((
+                    idx,
+                    3,
+                    ValidationError::ProposalReturnAccountDoesNotExist {
+                        bad_addrs: vec![addr_hex],
+                    },
+                ));
             }
-        }
-        if !bad_addrs.is_empty() {
-            extra_errors.push(ValidationError::ProposalReturnAccountDoesNotExist { bad_addrs });
         }
 
         // -------------------------------------------------------------------
@@ -3774,8 +3799,10 @@ pub fn validate_transaction_with_context(
             .as_ref()
             .filter(|_| params.protocol_version_major != 9)
         {
-            let mut bad_withdrawal_addrs: Vec<String> = Vec::new();
-            for proposal in &tx.body.proposal_procedures {
+            // One failure PER proposal, carrying that proposal's accounts
+            // (Gov.hs L509-520 runs inside `processProposal`).
+            for (idx, proposal) in tx.body.proposal_procedures.iter().enumerate() {
+                let mut bad_withdrawal_addrs: Vec<String> = Vec::new();
                 if let GovAction::TreasuryWithdrawals { withdrawals, .. } = &proposal.gov_action {
                     for withdrawal_addr in withdrawals.keys() {
                         // Reward addresses are 29 bytes: 1-byte header +
@@ -3807,13 +3834,15 @@ pub fn validate_transaction_with_context(
                         }
                     }
                 }
-            }
-            if !bad_withdrawal_addrs.is_empty() {
-                extra_errors.push(
-                    ValidationError::TreasuryWithdrawalReturnAccountsDoNotExist {
-                        bad_addrs: bad_withdrawal_addrs,
-                    },
-                );
+                if !bad_withdrawal_addrs.is_empty() {
+                    prop_errs.push((
+                        idx,
+                        4,
+                        ValidationError::TreasuryWithdrawalReturnAccountsDoNotExist {
+                            bad_addrs: bad_withdrawal_addrs,
+                        },
+                    ));
+                }
             }
         }
     }
@@ -3830,8 +3859,7 @@ pub fn validate_transaction_with_context(
     // mirroring `processProposal`'s per-proposal invocation.
     // -------------------------------------------------------------------
     if params.protocol_version_major >= 9 && !tx.body.proposal_procedures.is_empty() {
-        let mut mismatched: Vec<(String, u8)> = Vec::new();
-        for proposal in &tx.body.proposal_procedures {
+        for (idx, proposal) in tx.body.proposal_procedures.iter().enumerate() {
             if let Some(actual_net) =
                 conway::is_proposal_return_addr_wrong_network(proposal, &context)
             {
@@ -3843,20 +3871,21 @@ pub fn validate_transaction_with_context(
                         s
                     },
                 );
-                mismatched.push((addr_hex, actual_net));
+                // SAFETY: predicate fired -> ctx.node_network must be Some
+                // (the predicate returns None when node_network is None).
+                let expected = context
+                    .node_network
+                    .expect("predicate fired implies node_network is Some")
+                    .to_u8();
+                prop_errs.push((
+                    idx,
+                    5,
+                    ValidationError::ProposalProcedureNetworkIdMismatch {
+                        expected,
+                        mismatched: vec![(addr_hex, actual_net)],
+                    },
+                ));
             }
-        }
-        if !mismatched.is_empty() {
-            // SAFETY: predicate fired -> ctx.node_network must be Some
-            // (the predicate returns None when node_network is None).
-            let expected = context
-                .node_network
-                .expect("predicate fired implies node_network is Some")
-                .to_u8();
-            extra_errors.push(ValidationError::ProposalProcedureNetworkIdMismatch {
-                expected,
-                mismatched,
-            });
         }
     }
 
@@ -3875,23 +3904,25 @@ pub fn validate_transaction_with_context(
     // mirroring `processProposal`'s per-proposal invocation.
     // -------------------------------------------------------------------
     if params.protocol_version_major >= 9 && !tx.body.proposal_procedures.is_empty() {
-        let mut mismatched: Vec<(String, u8)> = Vec::new();
-        for proposal in &tx.body.proposal_procedures {
-            mismatched.extend(conway::treasury_withdrawal_network_mismatches(
-                proposal, &context,
-            ));
-        }
-        if !mismatched.is_empty() {
+        for (idx, proposal) in tx.body.proposal_procedures.iter().enumerate() {
+            let mismatched = conway::treasury_withdrawal_network_mismatches(proposal, &context);
+            if mismatched.is_empty() {
+                continue;
+            }
             // SAFETY: predicate fired -> ctx.node_network must be Some
             // (the predicate returns an empty vec when node_network is None).
             let expected = context
                 .node_network
                 .expect("predicate fired implies node_network is Some")
                 .to_u8();
-            extra_errors.push(ValidationError::TreasuryWithdrawalsNetworkIdMismatch {
-                expected,
-                mismatched,
-            });
+            prop_errs.push((
+                idx,
+                6,
+                ValidationError::TreasuryWithdrawalsNetworkIdMismatch {
+                    expected,
+                    mismatched,
+                },
+            ));
         }
     }
 
@@ -3939,12 +3970,15 @@ pub fn validate_transaction_with_context(
     // mirroring `processProposal`'s per-proposal invocation.
     // -------------------------------------------------------------------
     if params.protocol_version_major >= 9 && !tx.body.proposal_procedures.is_empty() {
-        let mut conflicts: Vec<String> = Vec::new();
-        for proposal in &tx.body.proposal_procedures {
-            conflicts.extend(conway::committee_update_conflicts(proposal));
-        }
-        if !conflicts.is_empty() {
-            extra_errors.push(ValidationError::ConflictingCommitteeUpdate { conflicts });
+        for (idx, proposal) in tx.body.proposal_procedures.iter().enumerate() {
+            let conflicts = conway::committee_update_conflicts(proposal);
+            if !conflicts.is_empty() {
+                prop_errs.push((
+                    idx,
+                    7,
+                    ValidationError::ConflictingCommitteeUpdate { conflicts },
+                ));
+            }
         }
     }
 
@@ -3961,14 +3995,15 @@ pub fn validate_transaction_with_context(
     // mirroring `processProposal`'s per-proposal invocation.
     // -------------------------------------------------------------------
     if params.protocol_version_major >= 9 && !tx.body.proposal_procedures.is_empty() {
-        let mut invalid_members: Vec<(String, u64)> = Vec::new();
-        for proposal in &tx.body.proposal_procedures {
-            invalid_members.extend(conway::committee_update_invalid_expiries(
-                proposal, &context,
-            ));
-        }
-        if !invalid_members.is_empty() {
-            extra_errors.push(ValidationError::ExpirationEpochTooSmall { invalid_members });
+        for (idx, proposal) in tx.body.proposal_procedures.iter().enumerate() {
+            let invalid_members = conway::committee_update_invalid_expiries(proposal, &context);
+            if !invalid_members.is_empty() {
+                prop_errs.push((
+                    idx,
+                    8,
+                    ValidationError::ExpirationEpochTooSmall { invalid_members },
+                ));
+            }
         }
     }
 
@@ -4016,6 +4051,20 @@ pub fn validate_transaction_with_context(
             extra_errors.extend(errs);
         }
     }
+
+    // Proposal failures, in `foldlM' processProposal` order: by proposal, then
+    // by the position of the check in `processProposal`. They follow
+    // `UnelectedCommitteeVoters` (a vote check that runs before the fold) and
+    // precede the remaining vote checks.
+    prop_errs.sort_by_key(|(idx, rank, _)| (*idx, *rank));
+    let splice_at = usize::from(matches!(
+        extra_errors.first(),
+        Some(ValidationError::UnelectedCommitteeVoters { .. })
+    ));
+    extra_errors.splice(
+        splice_at..splice_at,
+        prop_errs.into_iter().map(|(_, _, e)| e),
+    );
 
     // Fold extra_errors_pre into extra_errors so the final match handles
     // all three error sources uniformly.
