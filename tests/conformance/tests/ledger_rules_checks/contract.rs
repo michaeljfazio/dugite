@@ -171,7 +171,7 @@ fn issue_assignment_follows_the_class() {
     assert_eq!(i("LEDGER/test_1", "AGREED_REJECT validator=X"), None);
     // every issue issue_for returns has a pinned title (checked against GitHub by
     // scripts/node-diversity/check-expected-issues.sh)
-    for n in [1132u64, 1133, 1134, 1195, 1197] {
+    for n in [1132u64, 1133, 1134, 1197] {
         assert!(
             ISSUE_TITLES.iter().any(|(m, _)| *m == n),
             "no title for #{n}"
@@ -263,7 +263,7 @@ fn dormant_epochs_without_a_proposal_difference_is_never_absorbed() {
         )
         .unwrap()
         .as_deref(),
-        Some("#1132,#1196")
+        Some("#1132")
     );
 }
 
@@ -291,11 +291,11 @@ fn an_unrecognised_class_fails_instead_of_getting_an_issue() {
     assert_eq!(entry_for("LEDGER/test_1", &Verdict::Match), Ok(None));
     let e = entry_for(
         "LEDGER/test_1",
-        &Verdict::Diverges("STATE_MISMATCH post=vstate:dormant_epochs pre=none #a".into()),
+        &Verdict::Diverges("STATE_MISMATCH post=snapshots:mark/deleg/* pre=none #a".into()),
     )
     .unwrap()
     .unwrap();
-    assert_eq!(e.issue, "#1198");
+    assert_eq!(e.issue, "#1197");
 }
 
 #[test]
