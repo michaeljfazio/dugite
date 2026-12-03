@@ -8023,8 +8023,10 @@ mod forecast_horizon_intake_tests {
                 },
                 Ok(ChainSyncMessage::MsgRequestNext) => {
                     let n = served.fetch_add(1, std::sync::atomic::Ordering::SeqCst) as u64 + 1;
+                    // The chain is anchored at Origin, so its first header is
+                    // block number 0 (Haskell `expectedFirstBlockNo`).
                     ChainSyncMessage::MsgRollForward {
-                        header: header_at(n, n * SLOT_STEP),
+                        header: header_at(n - 1, n * SLOT_STEP),
                         tip_slot: 100_000_000,
                         tip_hash: [9u8; 32],
                         tip_block_number: 5_000_000,

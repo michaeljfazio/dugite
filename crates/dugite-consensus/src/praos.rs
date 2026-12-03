@@ -40,6 +40,12 @@ pub enum ConsensusError {
     /// blacklist or keep that hash.
     #[error("Wrong era: {0}")]
     WrongEra(String),
+    /// The header's block number is not the one its predecessor dictates
+    /// (`UnexpectedBlockNo`, `Ouroboros.Consensus.HeaderValidation`). Block
+    /// numbers are part of the header hash, so unlike `WrongEra` the hash names
+    /// exactly this violation and may be blacklisted.
+    #[error("Unexpected block number: expected {expected}, got {actual}")]
+    UnexpectedBlockNo { expected: u64, actual: u64 },
     #[error("Block from future slot: current={current}, block={block}")]
     FutureBlock { current: u64, block: u64 },
     #[error("Not a slot leader")]
