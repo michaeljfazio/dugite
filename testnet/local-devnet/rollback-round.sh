@@ -155,6 +155,8 @@ bad()  { printf '\033[0;31m[FAIL]\033[0m %s\n' "$*"; FAILURES=$((FAILURES + 1));
 note() { printf '\033[0;36m[NOTE]\033[0m %s\n' "$*"; }
 
 . ./lib/common.sh
+# Refuse an oracle outside the LD_ORACLE line before doing anything.
+require_oracle
 set +e
 
 # Predefine EVIDENCE_DIR before sourcing chaos/lib.sh so its own

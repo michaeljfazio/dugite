@@ -6,6 +6,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$SCRIPT_DIR/lib/common.sh"
+# Refuse an oracle outside the LD_ORACLE line before doing anything.
+require_oracle
 
 SOCKET="${1:?socket path required}"
 COUNT="${2:?count required}"

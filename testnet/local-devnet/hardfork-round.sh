@@ -146,6 +146,8 @@ if [ "$SKIP_SETUP" -eq 0 ]; then
     ./setup.sh >/dev/null 2>&1 || { echo "SETUP FAILED"; exit 2; }
 fi
 . ./lib/common.sh
+# Refuse an oracle outside the LD_ORACLE line before doing anything.
+require_oracle
 set +e
 
 TS="$(date -u +%Y%m%dT%H%M%SZ)"

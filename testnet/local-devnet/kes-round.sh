@@ -116,6 +116,8 @@ if [ "$SKIP_SETUP" -eq 0 ]; then
 fi
 
 . ./lib/common.sh
+# Refuse an oracle outside the LD_ORACLE line before doing anything.
+require_oracle
 . ./lib/expect-log-errors.sh
 set +e
 

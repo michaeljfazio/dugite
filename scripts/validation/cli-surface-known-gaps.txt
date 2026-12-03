@@ -118,12 +118,12 @@ genesis key-gen-utxo	1008	WONTFIX	Genesis ceremony initial-UTxO key generation
 # ── Governance: Byron-adjacent genesis delegation (1) — WONTFIX ────────────
 governance create-genesis-key-delegation-certificate	1008	WONTFIX	Byron/Shelley-genesis-delegate ceremony cert, same class as the genesis group above
 
-# ── node / BLS (3) — WONTFIX ────────────────────────────────────────────────
+# ── node / BLS (1) — WONTFIX ────────────────────────────────────────────────
 # Peras-related BLS key material. Peras is Dijkstra-era and unreleased; this
 # repo's current directive is to skip Dijkstra work entirely until it ships.
-node issue-pop-BLS	1008	WONTFIX	Peras BLS proof-of-possession, Dijkstra-era and unreleased
+# cardano-cli 11.7.0.0 (the CI pin) removed `node issue-pop-BLS` and
+# `node key-hash-BLS`; their entries were dropped as stale.
 node key-gen-BLS	1008	WONTFIX	Peras BLS key generation, Dijkstra-era and unreleased
-node key-hash-BLS	1008	WONTFIX	Peras BLS key hashing, Dijkstra-era and unreleased
 
 # ── debug (1) — DEFERRED ────────────────────────────────────────────────────
 # `check-node-configuration` and `transaction view` closed in #1091

@@ -149,6 +149,8 @@
 
 cd "$(dirname "${BASH_SOURCE[0]}")" || exit 2
 . ./lib/common.sh
+# Refuse an oracle outside the LD_ORACLE line before doing anything.
+require_oracle
 # The shared expected-error/allowlist oracle (#1041), same as kes-round and
 # rollback-round. Sourced BEFORE the errexit relaxation below for the same
 # order-is-load-bearing reason: anything it pulls in may `set -e`.

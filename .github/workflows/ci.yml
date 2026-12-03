@@ -344,7 +344,7 @@ jobs:
       - name: Download cardano-cli release (pinned to the version this project targets for parity)
         run: |
           set -euo pipefail
-          ver="11.0.0.0"
+          ver="11.7.0.0"
           base="https://github.com/IntersectMBO/cardano-cli/releases/download/cardano-cli-${ver}"
           # Download under the asset's REAL name: sha256sums.txt lists the
           # original filename, and `sha256sum -c -` resolves that name on

@@ -4,6 +4,8 @@ keys/
 state/
 logs/
 evidence/
+# Symlinks to the chosen Haskell oracle binaries (lib/common.sh)
+.oracle-bin/
 
 # Rendered (templated) configs — committed templates only
 config/dugite-bp.config.json
