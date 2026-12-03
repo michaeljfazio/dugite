@@ -937,21 +937,27 @@ pub fn denote(
             let bs = unwrap_byte_string(it.next().ok_or_else(|| builtin_arity_mismatch(id))?, id)?;
             let shift_int =
                 unwrap_integer(it.next().ok_or_else(|| builtin_arity_mismatch(id))?, id)?;
-            let len_bits = bs.len().saturating_mul(8);
-            if len_bits == 0 {
-                return Ok(Value::Const(Constant::ByteString(bs)));
-            }
             // From variant D/E (PV >= 11) the reference reads `shift` as
             // Haskell `Int` (= Int64); values outside that range are an
             // evaluation failure before the shift even runs (#603). Under
             // A/B/C (PlutusV3 at PV 9-10) it is an unbounded `Integer`
             // (`IntegerCostedLiterally`) and `Bitwise.shiftByteString`
             // answers all zeroes for `abs bitMove >= bitLen` (#1129).
+            //
+            // The range check MUST precede the empty-string early return
+            // (#1490): `readKnownAsInteger` (plutus 1.72.0.0
+            // `Default/Universe.hs` L586-607) runs while the arguments are
+            // unlifted, before `Bitwise.shiftByteString`'s `BS.null bs = bs`
+            // guard, so `shiftByteString #"" (2^63)` fails at PV >= 11.
             let shift = if variant.bitwise_shift_amount_is_int() {
                 BigInt::from(bigint_to_i64_or_failure(&shift_int, id, "shift amount")?)
             } else {
                 shift_int
             };
+            let len_bits = bs.len().saturating_mul(8);
+            if len_bits == 0 {
+                return Ok(Value::Const(Constant::ByteString(bs)));
+            }
             let abs_shift_int = if shift.sign() == num_bigint::Sign::Minus {
                 -shift.clone()
             } else {
@@ -1003,19 +1009,20 @@ pub fn denote(
             let mut it = args.into_iter();
             let bs = unwrap_byte_string(it.next().ok_or_else(|| builtin_arity_mismatch(id))?, id)?;
             let rot_int = unwrap_integer(it.next().ok_or_else(|| builtin_arity_mismatch(id))?, id)?;
-            let len_bits = bs.len().saturating_mul(8);
-            if len_bits == 0 {
-                return Ok(Value::Const(Constant::ByteString(bs)));
-            }
             // From variant D/E the reference reads `rotate` as Haskell
             // `Int` (= Int64); under A/B/C as an unbounded `Integer`,
             // reduced `mod bitLen` by `Bitwise.rotateByteString`. See
-            // ShiftByteString above (#603, #1129).
+            // ShiftByteString above (#603, #1129). As there, the range
+            // check precedes the empty-string early return (#1490).
             let rot = if variant.bitwise_shift_amount_is_int() {
                 BigInt::from(bigint_to_i64_or_failure(&rot_int, id, "rotate amount")?)
             } else {
                 rot_int
             };
+            let len_bits = bs.len().saturating_mul(8);
+            if len_bits == 0 {
+                return Ok(Value::Const(Constant::ByteString(bs)));
+            }
             // Normalise rotate amount mod len_bits (Haskell `mod`: the
             // result is non-negative).
             let len_bi = BigInt::from(len_bits);
@@ -3625,6 +3632,113 @@ mod tests {
                         "{id:?} under {v:?} must fail on an amount outside Int64"
                     );
                 }
+            }
+        }
+    }
+
+    // ── The Int amount is unlifted before the body runs ──────────────
+    //
+    // Under D/E the amount's type is `Int`, read by `readKnownAsInteger`
+    // (plutus 1.72.0.0 `PlutusCore/Default/Universe.hs` L586-607), which
+    // raises `operationalUnliftingError` outside `Int64`. That runs while
+    // the builtin's arguments are unlifted, before `Bitwise.shiftByteString`
+    // / `rotateByteString` reach their `BS.null bs = bs` guard
+    // (`Bitwise.hs` L596-630). So the empty byte string fails too.
+
+    fn int128(v: i128) -> Value {
+        Value::Const(Constant::Integer(BigInt::from(v)))
+    }
+
+    #[test]
+    fn shift_rotate_empty_byte_string_amount_outside_int64_fails_under_d_and_e() {
+        let outside = [
+            i128::from(i64::MAX) + 1,
+            i128::from(i64::MIN) - 1,
+            i128::MAX,
+            i128::MIN,
+        ];
+        for v in [SemanticsVariant::D, SemanticsVariant::E] {
+            for id in [BuiltinId::ShiftByteString, BuiltinId::RotateByteString] {
+                for n in outside {
+                    assert!(
+                        run_variant(id, vec![bs(&[]), int128(n)], v).is_err(),
+                        "{id:?} #\"\" {n} under {v:?} must fail: the amount is not an Int64"
+                    );
+                }
+                for neg in [false, true] {
+                    assert!(
+                        run_variant(id, vec![bs(&[]), beyond_int64(neg)], v).is_err(),
+                        "{id:?} #\"\" ±(2^128+1) under {v:?} must fail"
+                    );
+                }
+                // Control: the Int64 bounds themselves unlift, and the empty
+                // byte string comes back unchanged.
+                for n in [i128::from(i64::MAX), i128::from(i64::MIN), 0] {
+                    assert_eq!(
+                        run_variant(id, vec![bs(&[]), int128(n)], v).unwrap(),
+                        bs(&[]),
+                        "{id:?} #\"\" {n} under {v:?} must return #\"\""
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shift_rotate_empty_byte_string_any_amount_is_empty_under_variant_c() {
+        // Under C the amount is `IntegerCostedLiterally`: no bound, and the
+        // body's `BS.null bs = bs` guard answers the empty string.
+        for id in [BuiltinId::ShiftByteString, BuiltinId::RotateByteString] {
+            for neg in [false, true] {
+                assert_eq!(
+                    run_variant(id, vec![bs(&[]), beyond_int64(neg)], SemanticsVariant::C).unwrap(),
+                    bs(&[])
+                );
+            }
+        }
+    }
+
+    /// The other builtins whose arguments plutus 1.72.0.0 unlifts into a
+    /// bounded type (`Int`, `Word8`, `Word64`) must fail on an out-of-range
+    /// argument even when the rest of the input is empty, because unlifting
+    /// precedes the body. (`constrData`'s Word64 tag with an empty field list
+    /// is pinned by `constr_data_tag_range_is_pv_gated`.)
+    #[test]
+    fn bounded_argument_out_of_range_fails_on_empty_input() {
+        let all = [
+            SemanticsVariant::A,
+            SemanticsVariant::B,
+            SemanticsVariant::C,
+            SemanticsVariant::D,
+            SemanticsVariant::E,
+        ];
+        let beyond = int128(i128::from(i64::MAX) + 1);
+        for v in all {
+            // sliceByteString :: Int -> Int -> ByteString (every variant).
+            for args in [
+                vec![beyond.clone(), int(0), bs(&[])],
+                vec![int(0), beyond.clone(), bs(&[])],
+            ] {
+                assert!(run_variant(BuiltinId::SliceByteString, args, v).is_err());
+            }
+            // indexByteString / readBit :: ByteString -> Int (every variant).
+            assert!(
+                run_variant(BuiltinId::IndexByteString, vec![bs(&[]), beyond.clone()], v).is_err()
+            );
+            assert!(run_variant(BuiltinId::ReadBit, vec![bs(&[]), beyond.clone()], v).is_err());
+            // replicateByte :: Integer -> Word8: a zero length does not
+            // excuse a byte outside 0..=255.
+            for byte in [256, -1] {
+                assert!(run_variant(BuiltinId::ReplicateByte, vec![int(0), int(byte)], v).is_err());
+            }
+        }
+        // consByteString :: Word8 -> ByteString under C/E: an empty byte
+        // string does not excuse a byte outside 0..=255.
+        for v in [SemanticsVariant::C, SemanticsVariant::E] {
+            for byte in [256, -1] {
+                assert!(
+                    run_variant(BuiltinId::ConsByteString, vec![int(byte), bs(&[])], v).is_err()
+                );
             }
         }
     }

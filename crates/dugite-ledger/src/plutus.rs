@@ -2732,6 +2732,19 @@ pub(crate) mod tests {
         amount: num_bigint::BigInt,
         expected: &[u8],
     ) -> Vec<u8> {
+        bitwise_amount_validator(builtin, &[0x01, 0x02], amount, expected, 1)
+    }
+
+    /// A validator taking `arity` arguments (1 for PlutusV3, 3 for a
+    /// PlutusV1/V2 spending script) that returns unit iff
+    /// `builtin input amount` equals `expected`, and fails otherwise.
+    fn bitwise_amount_validator(
+        builtin: dugite_uplc::term::BuiltinId,
+        input: &[u8],
+        amount: num_bigint::BigInt,
+        expected: &[u8],
+        arity: usize,
+    ) -> Vec<u8> {
         use dugite_uplc::term::{BuiltinId, Constant, Term};
         use dugite_uplc::Program;
         use std::rc::Rc;
@@ -2739,7 +2752,7 @@ pub(crate) mod tests {
         let result = app(
             app(
                 Term::Builtin(builtin),
-                Term::Const(Constant::ByteString(vec![0x01, 0x02])),
+                Term::Const(Constant::ByteString(input.to_vec())),
             ),
             Term::Const(Constant::Integer(amount)),
         );
@@ -2757,9 +2770,13 @@ pub(crate) mod tests {
             ),
             Term::Delay(Rc::new(Term::Error)),
         );
+        let mut term = Term::Force(Rc::new(choose));
+        for _ in 0..arity {
+            term = Term::Lam(Rc::new(term));
+        }
         let program = Program {
             version: dugite_uplc::program::Program::version_triple(1, 0, 0),
-            term: Term::Lam(Rc::new(Term::Force(Rc::new(choose)))),
+            term,
         };
         program.to_cbor().expect("CBOR encode failed")
     }
@@ -2818,6 +2835,85 @@ pub(crate) mod tests {
             ));
             assert!(phase2_admission_error(false, &pv11).is_none());
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // shiftByteString / rotateByteString on an EMPTY byte string at PV >= 11:
+    // the Int amount is unlifted before the builtin body runs.
+    //
+    // plutus 1.72.0.0: under variants D/E (`Builtins.hs` L2255-2284) the
+    // amount is an `Int`, read by `readKnownAsInteger` (`Default/Universe.hs`
+    // L586-607), which throws `operationalUnliftingError` outside `Int64`.
+    // Unlifting happens before the denotation, so `Bitwise.hs`'s
+    // `BS.null bs = bs` guard (L598, L621) never sees an out-of-range amount.
+    // PlutusV2 at PV >= 11 is variant D, PlutusV3 is variant E.
+    // -----------------------------------------------------------------------
+    #[test]
+    fn shift_rotate_empty_byte_string_amount_outside_int64_fails_pv11_pv12_both_polarities() {
+        use crate::validation::{phase2_admission_error, ValidationError};
+        use dugite_uplc::term::BuiltinId::{RotateByteString, ShiftByteString};
+        use num_bigint::BigInt;
+
+        let outside = [
+            BigInt::from(i64::MAX) + 1u8,
+            BigInt::from(i64::MIN) - 1u8,
+            (BigInt::from(1u8) << 128u32) + 1u8,
+        ];
+        let inside = [BigInt::from(i64::MAX), BigInt::from(i64::MIN)];
+        let mut n = 0u8;
+        let mut misses = Vec::new();
+        for (lang, arity) in [("PlutusV2", 3usize), ("PlutusV3", 1)] {
+            for pv in [11u32, 12] {
+                for builtin in [ShiftByteString, RotateByteString] {
+                    let mut eval = |amount: &BigInt| {
+                        n = n.wrapping_add(1);
+                        let input = [0x70u8.wrapping_add(n); 32];
+                        let script =
+                            bitwise_amount_validator(builtin, &[], amount.clone(), &[], arity);
+                        if arity == 3 {
+                            eval_v2_script_at(&script, input, pv)
+                        } else {
+                            eval_v3_script_at(script, input, pv)
+                        }
+                    };
+                    for amount in &outside {
+                        let r = eval(amount);
+                        // Collect every miss so a regression shows each
+                        // (language, PV, builtin, amount) it affects.
+                        let ok = matches!(r, Err(PlutusError::EvalFailed(_)))
+                            && matches!(
+                                phase2_admission_error(true, &r),
+                                Some(ValidationError::ScriptFailed(_))
+                            )
+                            && phase2_admission_error(false, &r).is_none();
+                        if !ok {
+                            misses.push(format!(
+                                "{builtin:?} #\"\" {amount} as {lang} at PV{pv} must fail \
+                                 (is_valid=true rejected, is_valid=false admitted): {r:?}"
+                            ));
+                        }
+                    }
+                    // Control: the Int64 bounds unlift, and `#""` comes back
+                    // unchanged, so the validator passes.
+                    for amount in &inside {
+                        let r = eval(amount);
+                        assert!(
+                            r.is_ok(),
+                            "{builtin:?} #\"\" {amount} as {lang} at PV{pv} must pass: {r:?}"
+                        );
+                        assert!(phase2_admission_error(true, &r).is_none());
+                        assert!(matches!(
+                            phase2_admission_error(false, &r),
+                            Some(ValidationError::IsValidTagMismatch {
+                                declared: false,
+                                evaluated: true
+                            })
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(misses.is_empty(), "{}", misses.join("\n"));
     }
 
     // -----------------------------------------------------------------------
