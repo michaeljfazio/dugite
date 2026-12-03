@@ -143,6 +143,14 @@ struct BuildArgs {
     /// Text-envelope file with type containing "Proposal".
     #[arg(long)]
     proposal_file: Vec<PathBuf>,
+    /// Filepath of the JSON-encoded protocol parameters file.
+    ///
+    /// Required when the transaction uses Plutus scripts (as in
+    /// cardano-cli): the script integrity hash covers the cost models of the
+    /// languages used. With `--socket-path` and no file, the parameters are
+    /// taken from the node instead.
+    #[arg(long, value_name = "FILEPATH")]
+    protocol_params_file: Option<PathBuf>,
     /// Output file for the transaction body
     #[arg(long)]
     out_file: PathBuf,
@@ -1392,20 +1400,6 @@ fn encode_plutus_data_level(data: &PlutusData) -> Vec<u8> {
     }
 }
 
-/// Compute the `script_data_hash` field (tx body key 11).
-///
-/// Per the Cardano spec (Alonzo+), this is:
-/// ```text
-/// script_data_hash = blake2b_256(
-///     redeemers_cbor         -- array of redeemer; empty array if no redeemers
-///     || datums_cbor          -- array of PlutusData; empty array if no datums
-///     || language_views_cbor  -- map of language → cost model; empty map offline
-/// )
-/// ```
-/// We use an empty language views map (`a0`) when building offline.  The node
-/// re-validates this hash during submission using the actual cost models.
-///
-/// Returns `None` when no Plutus scripts are attached to the transaction.
 /// Build the `Redeemer` list for a set of script witnesses.
 ///
 /// One `Spend` redeemer per witness, indexed by witness position (= sorted
@@ -1453,21 +1447,93 @@ fn conway_datums_term(witnesses: &[ScriptWitness]) -> Vec<u8> {
     buf
 }
 
+/// The cost models of a protocol-parameters JSON document, as written by
+/// `query protocol-parameters` (`"costModels": {"PlutusV1": [..], ..}`).
+///
+/// A language that is absent stays `None`. Anything that is not a list of
+/// integers is an error rather than a silently empty model.
+pub(crate) fn cost_models_from_params_json(
+    params: &serde_json::Value,
+) -> Result<dugite_primitives::transaction::CostModels> {
+    let mut cm = dugite_primitives::transaction::CostModels::default();
+    let Some(models) = params.get("costModels") else {
+        return Ok(cm);
+    };
+    let models = models
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("protocol parameters: costModels must be a JSON object"))?;
+    for (name, slot) in [
+        ("PlutusV1", &mut cm.plutus_v1),
+        ("PlutusV2", &mut cm.plutus_v2),
+        ("PlutusV3", &mut cm.plutus_v3),
+    ] {
+        let Some(v) = models.get(name) else { continue };
+        let list = v.as_array().ok_or_else(|| {
+            anyhow::anyhow!("protocol parameters: costModels.{name} must be a list of integers")
+        })?;
+        *slot = Some(
+            list.iter()
+                .map(|n| {
+                    n.as_i64().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "protocol parameters: costModels.{name} holds a non-integer entry"
+                        )
+                    })
+                })
+                .collect::<Result<Vec<i64>>>()?,
+        );
+    }
+    Ok(cm)
+}
+
 /// Compute the `script_data_hash` (tx body field 11) for a set of Plutus
-/// witnesses, offline (no ledger state).
+/// witnesses, from the cost models of the protocol parameters.
 ///
 /// Delegates the preimage assembly to the canonical
 /// [`dugite_serialization::compute_script_data_hash`] rather than hand-rolling
 /// it, so byte-exact fixes (era-gated empty-redeemers sentinel, empty-datums
-/// omission, language-views layout) stay in one place (#884). The redeemers
-/// term is Conway **map** form (era-correct; the legacy array form is
-/// hard-rejected from PV12 — #885) and byte-matches key 5 of the witness set
-/// built by [`build_plutus_witness_set_cbor`]. Language views are empty
-/// (`0xa0`): the offline builder carries no cost models, so it hashes as though
-/// none apply — the same behavior as before.
-pub(crate) fn compute_script_data_hash_offline(witnesses: &[ScriptWitness]) -> Option<Hash32> {
+/// omission, language-views layout) stay in one place (#884); the node's
+/// Phase-1 check calls the same function. The redeemers term is Conway **map**
+/// form (era-correct; the legacy array form is hard-rejected from PV12 —
+/// #885) and byte-matches key 5 of the witness set built by
+/// [`build_plutus_witness_set_cbor`].
+///
+/// The language views cover exactly the languages the witnesses use, as
+/// cardano-ledger rev 95b369053fd3 does: `mkScriptIntegrity`
+/// (`Alonzo/Tx.hs` L466-476) maps `getLanguageView pp` over the languages
+/// used, and `getLanguageView` (`Alonzo/PParams.hs` L554-571) writes PlutusV1
+/// under the double-serialised key with the cost model as an indefinite list
+/// inside a byte string, PlutusV2 and V3 under the plain language tag with a
+/// definite list. A used language with no cost model in the parameters is an
+/// error here: the ledger would hash a null for it, and the node could not
+/// run the script.
+///
+/// Returns `Ok(None)` when no Plutus scripts are attached.
+pub(crate) fn compute_script_data_hash_offline(
+    witnesses: &[ScriptWitness],
+    cost_models: &dugite_primitives::transaction::CostModels,
+) -> Result<Option<Hash32>> {
     if witnesses.is_empty() {
-        return None;
+        return Ok(None);
+    }
+
+    let used = |v: PlutusVersion| witnesses.iter().any(|w| w.version == v);
+    let (has_v1, has_v2, has_v3) = (
+        used(PlutusVersion::V1),
+        used(PlutusVersion::V2),
+        used(PlutusVersion::V3),
+    );
+    for (has, name, model) in [
+        (has_v1, "PlutusV1", &cost_models.plutus_v1),
+        (has_v2, "PlutusV2", &cost_models.plutus_v2),
+        (has_v3, "PlutusV3", &cost_models.plutus_v3),
+    ] {
+        if has && model.is_none() {
+            bail!(
+                "The transaction uses a {name} script but the protocol parameters have no \
+                 {name} cost model"
+            );
+        }
     }
 
     // Redeemers: Conway map form, shared byte-for-byte with witness-set key 5.
@@ -1485,20 +1551,39 @@ pub(crate) fn compute_script_data_hash_offline(witnesses: &[ScriptWitness]) -> O
         .map(|w| decode_plutus_data_cbor(&w.datum_cbor).unwrap_or(PlutusData::Bytes(vec![])))
         .collect();
 
-    // No cost models offline → empty language views (`0xa0`).
-    let cost_models = dugite_primitives::transaction::CostModels::default();
-
-    Some(dugite_serialization::compute_script_data_hash(
+    Ok(Some(dugite_serialization::compute_script_data_hash(
         &[],
         &plutus_data,
-        &cost_models,
-        false,
-        false,
-        false,
+        cost_models,
+        has_v1,
+        has_v2,
+        has_v3,
         Some(&redeemers_term),
         Some(&datums_term),
         /*redeemers_map_form=*/ true,
-    ))
+    )))
+}
+
+/// Fetch the node's current protocol parameters (JSON) over N2C.
+async fn fetch_protocol_params_json(
+    sock: &std::path::Path,
+    magic: u64,
+) -> Result<serde_json::Value> {
+    let mut client = dugite_network::N2CClient::connect(sock, magic)
+        .await
+        .map_err(|e| anyhow::anyhow!("Cannot connect to node socket '{}': {e}", sock.display()))?;
+    client
+        .acquire()
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to acquire ledger state: {e}"))?;
+    let params = client
+        .query_protocol_params()
+        .await
+        .map_err(|e| anyhow::anyhow!("Protocol params query failed: {e}"))?;
+    client.release().await.ok();
+    client.done().await.ok();
+    serde_json::from_str(&params)
+        .map_err(|e| anyhow::anyhow!("Node returned unparseable protocol parameters: {e}"))
 }
 
 /// Build the Plutus witness set CBOR for inclusion in the signed transaction.
@@ -2125,6 +2210,7 @@ async fn cmd_build(args: BuildArgs) -> Result<()> {
         tx_out_reference_script_file,
         vote_file,
         proposal_file,
+        protocol_params_file,
         out_file,
         socket_path,
         mainnet,
@@ -2270,8 +2356,42 @@ async fn cmd_build(args: BuildArgs) -> Result<()> {
     }
 
     // Compute the script_data_hash (tx body field 11) for all Plutus witnesses.
-    // This is None when no script witnesses are present.
-    let script_data_hash = compute_script_data_hash_offline(&script_witnesses);
+    // This is None when no script witnesses are present. The cost models come
+    // from `--protocol-params-file`, else from the node; cardano-cli refuses
+    // to build a Plutus transaction with neither.
+    let magic = if mainnet {
+        764824073u64
+    } else {
+        testnet_magic.unwrap_or(764824073)
+    };
+    let script_data_hash = if script_witnesses.is_empty() {
+        None
+    } else {
+        let params: serde_json::Value = if let Some(file) = &protocol_params_file {
+            let text = std::fs::read_to_string(file).map_err(|e| {
+                anyhow::anyhow!(
+                    "Cannot read --protocol-params-file '{}': {e}",
+                    file.display()
+                )
+            })?;
+            serde_json::from_str(&text).map_err(|e| {
+                anyhow::anyhow!("Invalid --protocol-params-file '{}': {e}", file.display())
+            })?
+        } else if let Some(sock) = &socket_path {
+            fetch_protocol_params_json(sock, magic).await?
+        } else {
+            bail!(
+                "Transaction uses Plutus scripts but no protocol parameters were provided. \
+                 Protocol parameters are required to compute the script integrity hash \
+                 (script_data_hash) from the cost models: pass --protocol-params-file, or \
+                 --socket-path to take them from the node."
+            );
+        };
+        compute_script_data_hash_offline(
+            &script_witnesses,
+            &cost_models_from_params_json(&params)?,
+        )?
+    };
 
     let certificates: Vec<Vec<u8>> = certificate_file
         .iter()
@@ -2320,12 +2440,6 @@ async fn cmd_build(args: BuildArgs) -> Result<()> {
                 "--change-address is required for auto-balance mode (when --fee is not set)"
             )
         })?;
-
-        let magic = if mainnet {
-            764824073u64
-        } else {
-            testnet_magic.unwrap_or(764824073)
-        };
 
         // Connect to the node.
         let mut client = dugite_network::N2CClient::connect(sock, magic)
@@ -4653,10 +4767,65 @@ mod tests {
 
     // ── Script data hash computation tests ──────────────────────────────────
 
+    fn test_cost_models() -> dugite_primitives::transaction::CostModels {
+        dugite_primitives::transaction::CostModels {
+            plutus_v1: Some(vec![7, 8]),
+            plutus_v2: Some(vec![1, 2, 3]),
+            plutus_v3: Some(vec![4, 5, 6]),
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn test_script_data_hash_none_for_empty_witnesses() {
-        let hash = compute_script_data_hash_offline(&[]);
+        let hash = compute_script_data_hash_offline(&[], &test_cost_models()).unwrap();
         assert!(hash.is_none(), "No witnesses → no script data hash");
+    }
+
+    fn spend_witness(version: PlutusVersion) -> ScriptWitness {
+        ScriptWitness {
+            version,
+            script_bytes: vec![0x01],
+            datum_cbor: encode_plutus_data_to_cbor(&PlutusData::Integer(1i64.into())),
+            redeemer_data_cbor: encode_plutus_data_to_cbor(&PlutusData::Integer(0i64.into())),
+            ex_units: ExUnits { mem: 1, steps: 2 },
+            redeemer_index: 0,
+        }
+    }
+
+    /// Only the languages the transaction uses enter the hash, and V1 takes
+    /// its legacy form: `{ h'00': h'9f0708ff' }` (double-serialised key, the
+    /// cost model an indefinite list inside a byte string).
+    #[test]
+    fn test_script_data_hash_language_views_follow_languages_used() {
+        let w = spend_witness(PlutusVersion::V1);
+        let hash = compute_script_data_hash_offline(std::slice::from_ref(&w), &test_cost_models())
+            .unwrap()
+            .unwrap();
+        let mut preimage = dugite_serialization::encode_redeemers(&conway_redeemers(&[w]), true);
+        preimage.extend(conway_datums_term(&[spend_witness(PlutusVersion::V1)]));
+        preimage.extend_from_slice(&[0xa1, 0x41, 0x00, 0x44, 0x9f, 0x07, 0x08, 0xff]);
+        assert_eq!(hash, dugite_primitives::hash::blake2b_256(&preimage));
+    }
+
+    #[test]
+    fn test_script_data_hash_refuses_a_used_language_without_a_cost_model() {
+        let w = spend_witness(PlutusVersion::V2);
+        let mut cm = test_cost_models();
+        cm.plutus_v2 = None;
+        let err = compute_script_data_hash_offline(&[w], &cm).unwrap_err();
+        assert!(err.to_string().contains("PlutusV2 cost model"), "{err}");
+    }
+
+    #[test]
+    fn test_cost_models_from_params_json() {
+        let params = serde_json::json!({"costModels": {"PlutusV1": [1, -2], "PlutusV3": [3]}});
+        let cm = cost_models_from_params_json(&params).unwrap();
+        assert_eq!(cm.plutus_v1, Some(vec![1, -2]));
+        assert_eq!(cm.plutus_v2, None);
+        assert_eq!(cm.plutus_v3, Some(vec![3]));
+        let bad = serde_json::json!({"costModels": {"PlutusV1": {"a": 1}}});
+        assert!(cost_models_from_params_json(&bad).is_err());
     }
 
     #[test]
@@ -4675,7 +4844,7 @@ mod tests {
             },
             redeemer_index: 0,
         };
-        let hash = compute_script_data_hash_offline(&[w]);
+        let hash = compute_script_data_hash_offline(&[w], &test_cost_models()).unwrap();
         assert!(
             hash.is_some(),
             "One witness → script data hash must be Some"
@@ -4699,8 +4868,10 @@ mod tests {
             },
             redeemer_index: 0,
         };
-        let h1 = compute_script_data_hash_offline(std::slice::from_ref(&w));
-        let h2 = compute_script_data_hash_offline(std::slice::from_ref(&w));
+        let h1 = compute_script_data_hash_offline(std::slice::from_ref(&w), &test_cost_models())
+            .unwrap();
+        let h2 = compute_script_data_hash_offline(std::slice::from_ref(&w), &test_cost_models())
+            .unwrap();
         assert_eq!(h1, h2, "Hash must be deterministic");
     }
 
@@ -4738,7 +4909,7 @@ mod tests {
 
         // Rebuild the preimage the ledger would hash: extract key 4 and key 5
         // values straight out of the witness-set CBOR the CLI emits, then append
-        // the empty language views (`0xa0`), and confirm the hash matches.
+        // the language views, and confirm the hash matches.
         let ws_cbor = build_plutus_witness_set_cbor(&witnesses);
         let entries = collect_plutus_witness_entries(Some(&hex::encode(&ws_cbor)))
             .expect("witness set must parse");
@@ -4770,14 +4941,19 @@ mod tests {
         let mut preimage = Vec::new();
         preimage.extend_from_slice(&redeemers_from_ws);
         preimage.extend_from_slice(&datums_from_ws);
-        preimage.push(0xa0); // empty language views
+        // Language views of the V2 and V3 scripts used: {1: [1,2,3], 2: [4,5,6]}.
+        preimage.extend_from_slice(&[
+            0xa2, 0x01, 0x83, 0x01, 0x02, 0x03, 0x02, 0x83, 0x04, 0x05, 0x06,
+        ]);
         let expected = dugite_primitives::hash::blake2b_256(&preimage);
 
-        let actual = compute_script_data_hash_offline(&witnesses).expect("hash present");
+        let actual = compute_script_data_hash_offline(&witnesses, &test_cost_models())
+            .unwrap()
+            .expect("hash present");
         assert_eq!(
             actual.as_bytes(),
             expected.as_bytes(),
-            "offline hash must equal blake2b(key5 || key4 || 0xa0)"
+            "offline hash must equal blake2b(key5 || key4 || language views)"
         );
     }
 
