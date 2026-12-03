@@ -347,27 +347,27 @@ pub(crate) fn decode_conway_header_inner(
 ) -> Result<BlockHeader, SerializationError> {
     // header = [header_body, kes_signature]
     //
-    // cardano-protocol 0.2 (the package cardano-node 11.2.x requires, `cardano-node.cabal`
-    // `cardano-protocol ^>= 0.2`; `Praos/BlockHeader.hs` @95b369053fd3, lines 204-226) decodes
-    // both records as field-reading `decodeRecordNamed`, definite or indefinite, NOT `RecD`:
+    // cardano-protocol 0.2.0.2 (`Praos/BlockHeader.hs` @97ec473d, the package of cardano-node
+    // 11.2.3, the latest 11.2.x; 11.2.0 to 11.2.2 had 0.2.0.0/0.2.0.1, where `HeaderRaw` was
+    // `decodeRecordNamed` at every version, @95b369053fd3):
     //
     // ```haskell
     // instance Crypto crypto => DecCBOR (HeaderBody crypto) where
-    //   decCBOR =
-    //     decodeRecordNamed "HeaderBody" (const 10) $
-    //       HeaderBody <$> decCBOR <*> ... <*> (unCBORGroup <$> decCBOR) <*> decCBOR
+    //   decCBOR = decodeRecordNamed "HeaderBody" (const 10) $ HeaderBody <$> decCBOR <*> ...
     //
     // instance Crypto crypto => DecCBOR (HeaderRaw crypto) where
     //   decCBOR =
-    //     decodeRecordNamed "HeaderRaw" (const 2) $
-    //       HeaderRaw <$> decCBOR <*> decodeFixedSized
+    //     ifDecoderVersionAtLeast
+    //       (natVersion @12)
+    //       (decodeRecordNamed "HeaderRaw" (const 2) $ HeaderRaw <$> decCBOR <*> decodeFixedSized)
+    //       (decode $ RecD HeaderRaw <! From <! D decodeFixedSized)
     // ```
     //
-    // So `9f <header_body> <kes_signature> ff` and a body of `9f <10 fields> ff` are accepted at
-    // every decoder version, a definite array must have exactly 2 / 10 elements, and the
-    // break-first form `9f ff <fields>` is refused (`decodeListLikeT`: "Excess terms in array").
-    // (cardano-protocol 0.1, which cardano-node 11.1.3 used, had `RecD` here.)
-    let hdr_indef = r.read_record_header("conway header", 2)?;
+    // So `HeaderRaw` is `RecD` below decoder version 12 (`9f ff <body> <sig>` decodes,
+    // `9f <body> <sig> ff` does not) and field-reading from 12 (the reverse), while
+    // `HeaderBody` is field-reading at every version (`9f <10 fields> ff` decodes, `9f ff
+    // <fields>` does not). dugite follows 11.2.3.
+    let hdr_indef = r.read_recd_header("conway header", 2)?;
 
     // Dijkstra uses the same header: `ShelleyBlock (Praos c) DijkstraEra`
     // (ouroboros-consensus 82ecba32 `Cardano/Block.hs:256`) with `ShelleyProtocolHeader

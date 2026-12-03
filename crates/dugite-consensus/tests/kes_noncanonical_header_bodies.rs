@@ -350,11 +350,11 @@ impl Fixture {
             // `decodeRecordNamed "BHeaderRaw"` and `"BHBody"`: field-reading
             vec![(vec![], Form::Indef), (vec![0], Form::Indef)]
         } else {
-            // `decodeRecordNamed "HeaderRaw"` and `"HeaderBody"` (cardano-protocol 0.2, node
-            // 11.2.x); the operational certificate and protocol version are `CBORGroup`
-            // (`decodeRecordNamed`) as well
+            // `RecD HeaderRaw` below decoder version 12 (cardano-protocol 0.2.0.2, node 11.2.3)
+            // and a field-reading `decodeRecordNamed "HeaderBody"`; the operational certificate
+            // and protocol version are `CBORGroup` (`decodeRecordNamed`)
             vec![
-                (vec![], Form::Indef),
+                (vec![], Form::IndefRecD),
                 (vec![0], Form::Indef),
                 (vec![0, 8], Form::Indef),
                 (vec![0, 9], Form::Indef),
@@ -655,13 +655,18 @@ fn an_indefinite_vrf_certificate_is_refused() {
     }
 }
 
-/// The break-first `RecD` form is refused in both header families: their records are
-/// field-reading (`9f ff <fields>` fails with "Excess terms in array").
+/// The record forms the other decoder uses are refused: a TPraos header, and every header BODY,
+/// is field-reading (`9f ff <fields>` fails), the Praos header record is `RecD` below decoder
+/// version 12 (`9f <body> <sig> ff` fails).
 #[test]
 fn the_wrong_indefinite_record_form_is_refused() {
     for fx in all() {
-        let wrong = Form::IndefRecD;
         for p in [vec![], vec![0]] {
+            let wrong = if !fx.tpraos && p.is_empty() {
+                Form::Indef
+            } else {
+                Form::IndefRecD
+            };
             let h = fx.rewrite(&fx.header, &vec![(p.clone(), wrong)]);
             decode_err(&fx, &h, &format!("{wrong:?} at {p:?}"));
         }
