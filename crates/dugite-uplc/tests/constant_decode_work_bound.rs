@@ -10,13 +10,14 @@
 //! `decodeValue`, `UntypedPlutusCore/Core/Instance/Flat.hs` L148-155). dugite
 //! must not cost more than the script's own size for either.
 //!
-//! One test binary, a counting allocator, one process per test under nextest,
-//! so the peak is that of the test's own work.
+//! One test binary and a counting allocator that counts per thread, so each
+//! peak is that of the measured thread's own work whether the tests run one
+//! per process (nextest) or as threads of one process (`cargo test`).
 
 #![allow(unsafe_code)] // a counting allocator: measuring heap use needs one
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use dugite_uplc::eval_redeemer::validate_script_well_formed;
@@ -25,30 +26,50 @@ use dugite_uplc::redeemer_resolve::ScriptLanguage;
 
 struct Counting;
 
-static CURRENT: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
+// Heap accounting is PER THREAD. Under plain `cargo test` (the coverage job)
+// every test in this binary runs on a thread of one process, so a
+// process-wide peak would include the neighbouring tests' allocations (the PV10
+// test peaks near 16 MiB) and read them as this test's own. Each measured
+// region runs on the thread `phase_1` spawns, and only that thread's
+// allocations are counted. Signed: a block allocated on another thread and
+// freed on this one subtracts, it must not wrap. Const-initialised cells with
+// no destructor, so the allocator never allocates on first use.
+thread_local! {
+    static CURRENT: Cell<isize> = const { Cell::new(0) };
+    static PEAK: Cell<isize> = const { Cell::new(0) };
+}
+
+fn grow(by: usize) {
+    let now = CURRENT.get() + by as isize;
+    CURRENT.set(now);
+    if now > PEAK.get() {
+        PEAK.set(now);
+    }
+}
+
+fn shrink(by: usize) {
+    CURRENT.set(CURRENT.get() - by as isize);
+}
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         let p = System.alloc(l);
         if !p.is_null() {
-            let now = CURRENT.fetch_add(l.size(), Ordering::Relaxed) + l.size();
-            PEAK.fetch_max(now, Ordering::Relaxed);
+            grow(l.size());
         }
         p
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         System.dealloc(p, l);
-        CURRENT.fetch_sub(l.size(), Ordering::Relaxed);
+        shrink(l.size());
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
         let q = System.realloc(p, l, new);
         if !q.is_null() {
             if new >= l.size() {
-                let now = CURRENT.fetch_add(new - l.size(), Ordering::Relaxed) + new - l.size();
-                PEAK.fetch_max(now, Ordering::Relaxed);
+                grow(new - l.size());
             } else {
-                CURRENT.fetch_sub(l.size() - new, Ordering::Relaxed);
+                shrink(l.size() - new);
             }
         }
         q
@@ -126,15 +147,16 @@ fn phase_1(bytes: Vec<u8>, major_pv: u32) -> Measured {
     std::thread::Builder::new()
         .stack_size(NODE_STACK)
         .spawn(move || {
-            let before = CURRENT.load(Ordering::Relaxed);
-            PEAK.store(before, Ordering::Relaxed);
+            // A fresh thread starts at zero; the peak is this thread's alone.
+            CURRENT.set(0);
+            PEAK.set(0);
             let start = Instant::now();
             let ok =
                 validate_script_well_formed(&bytes, ScriptLanguage::PlutusV2, major_pv).is_ok();
             Measured {
                 ok,
                 time: start.elapsed(),
-                peak: PEAK.load(Ordering::Relaxed).saturating_sub(before),
+                peak: PEAK.get().max(0) as usize,
             }
         })
         .expect("spawn")
