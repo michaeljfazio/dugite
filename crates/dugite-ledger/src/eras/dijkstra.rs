@@ -1128,11 +1128,12 @@ fn apply_sub_transactions(
             let key = reward_account_bytes_to_typed_hash32(reward_account).ok_or_else(|| {
                 LedgerError::InvalidTransaction(format!(
                     "SubMissingAccountsInWithdrawals: sub-tx {} of parent {} has a malformed \
-                     withdrawal reward_account (expected 29 bytes, got {}) — aborting the \
-                     ENTIRE top-level tx",
+                     withdrawal reward_account (expected 29 bytes with header E0/E1/F0/F1, \
+                     got {} bytes with header {:02x}) — aborting the ENTIRE top-level tx",
                     sub.tx_id.to_hex(),
                     tx.hash.to_hex(),
-                    reward_account.len()
+                    reward_account.len(),
+                    reward_account.first().copied().unwrap_or(0)
                 ))
             })?;
             if !working_certs.reward_accounts.contains_key(&key) {

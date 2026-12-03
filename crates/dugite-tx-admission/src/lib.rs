@@ -832,6 +832,9 @@ pub fn convert_validation_error(
         VE::WithdrawalsExceedAccountBalance { exceeded } => TxValidationError::ScriptFailed {
             reason: format!("WithdrawalsExceedAccountBalance: {exceeded:?}"),
         },
+        VE::WithdrawalKeyNotAnAccount { key } => TxValidationError::ScriptFailed {
+            reason: format!("WithdrawalKeyNotAnAccount: {key}"),
+        },
         VE::DijkstraSubWrongNetwork {
             rule,
             sub_tx,
@@ -1614,6 +1617,11 @@ mod tests {
             (
                 "WithdrawalsExceedAccountBalance",
                 "Dijkstra UTXO tag 24 (#1507); Dijkstra-only, no TxValidationError arm yet",
+            ),
+            (
+                "WithdrawalKeyNotAnAccount",
+                "Dijkstra withdrawal key that is not an account address (#1507); Haskell \
+                 fails it at decode, no typed predicate failure exists",
             ),
             (
                 "DijkstraSubWrongNetwork",

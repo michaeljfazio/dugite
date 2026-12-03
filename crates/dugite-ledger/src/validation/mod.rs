@@ -1916,6 +1916,14 @@ pub enum ValidationError {
         /// offending account.
         exceeded: Vec<(String, u64, u64)>,
     },
+    /// A Dijkstra withdrawal key (at any level) that is not an account
+    /// address: not 29 bytes with header E0/E1/F0/F1. Haskell fails such a key
+    /// when it decodes the transaction (`AccountAddress` accepts only those).
+    #[error("WithdrawalKeyNotAnAccount: withdrawal key {key} is not an account address (29 bytes, header E0/E1/F0/F1)")]
+    WithdrawalKeyNotAnAccount {
+        /// The key, hex.
+        key: String,
+    },
     /// Dijkstra SUBUTXO network failures (`SubWrongNetwork`,
     /// `SubWrongNetworkWithdrawal`, `SubWrongNetworkInDirectDeposit`,
     /// `SubWrongNetworkInTxBody`): the offending addresses, reward accounts or
@@ -2775,6 +2783,7 @@ impl ValidationError {
             | Self::WithdrawalsExceedAccountBalance { .. }
             | Self::DijkstraBatchBadInputs { .. }
             | Self::DijkstraSubWrongNetwork { .. }
+            | Self::WithdrawalKeyNotAnAccount { .. }
             | Self::FeeTooSmall { .. }
             | Self::OutputTooSmall { .. }
             | Self::TxTooLarge { .. }

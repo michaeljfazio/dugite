@@ -667,31 +667,23 @@ fn withdrawing(withdrawals: Vec<(Vec<u8>, u64)>, out: u64) -> Transaction {
     tx
 }
 
-/// A sub-tx withdraws 1000 ADA from `0x11‖h`. Not an account, so balance 0: Phase 1
-/// (mempool admission) must refuse it, not skip it.
+/// A sub-tx withdraws 1000 ADA from `0x11‖h`. Not an account address: Phase 1
+/// (mempool admission) must refuse the key, not skip it.
 #[test]
 fn phase1_refuses_a_withdrawal_from_a_non_account_address() {
     let tx = withdrawing(vec![(non_account_addr(), 1_000_000_000)], 1_005_000_000);
     let err = phase1_with_state(&tx).expect_err("Phase 1 must refuse");
     eprintln!("0x11 withdrawal in Phase 1: {err}");
-    let hex: String = non_account_addr()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
     assert!(
-        err.contains("WithdrawalsExceedAccountBalance")
-            && err.contains(&format!("{hex}\", 1000000000, 0)")),
-        "got: {err}"
+        err.contains("WithdrawalKeyNotAnAccount") && err.contains("11d441227553"),
+        "the key itself is refused: {err}"
     );
     let err = refused(Era::Dijkstra, tx, "apply must refuse it too");
-    assert!(
-        err.contains("WithdrawalsExceedAccountBalance"),
-        "got: {err}"
-    );
+    assert!(err.contains("is not an account address"), "got: {err}");
 }
 
 /// `f1‖h` and `0x11‖h` each withdraw the 3 ADA balance. `0x11‖h` is not an alias of
-/// the account: it is balance 0, so it alone exceeds the cap.
+/// the account: the key itself is refused.
 #[test]
 fn phase1_refuses_an_account_paired_with_a_non_account_alias() {
     let tx = withdrawing(
@@ -703,9 +695,54 @@ fn phase1_refuses_an_account_paired_with_a_non_account_alias() {
     );
     let err = phase1_with_state(&tx).expect_err("Phase 1 must refuse");
     eprintln!("f1 + 11 pair in Phase 1: {err}");
-    assert!(
-        err.contains("WithdrawalsExceedAccountBalance") && err.contains("3000000, 0)"),
-        "got: {err}"
-    );
+    assert!(err.contains("WithdrawalKeyNotAnAccount"), "got: {err}");
     refused(Era::Dijkstra, tx, "apply must refuse it too");
+}
+
+/// A ZERO withdrawal from a key that is not an account address (`0x11‖h`, `0x31‖h`):
+/// no cap can catch it, so the key itself is refused.
+#[test]
+fn phase1_refuses_a_zero_withdrawal_from_a_non_account_address() {
+    for header in [0x11u8, 0x31] {
+        let mut key = vec![header];
+        key.extend_from_slice(lock_hash().as_bytes());
+        let mut a = sub(vec![txin(A_INPUT)], vec![recipient(5_000_000)]);
+        a.withdrawals = BTreeMap::from([(key.clone(), Lovelace(0))]);
+        let tx = dijkstra(vec![recipient(8_000_000)], vec![a]);
+        assert!(tx.body.sub_transactions[0].withdrawals.contains_key(&key));
+        let err = phase1_with_state(&tx).expect_err("Phase 1 must refuse");
+        eprintln!("zero withdrawal from {header:02x}‖h: {err}");
+        assert!(
+            err.contains("WithdrawalKeyNotAnAccount"),
+            "header {header:02x}: {err}"
+        );
+    }
+}
+
+/// The 32-byte key `h‖01000000` is byte-identical to the script credential's
+/// `reward_accounts` map key. The top level withdraws 1 ADA from `f1‖h`, a sub-tx 2
+/// ADA from that 32-byte key, against the 3 ADA account. It must be refused as a
+/// non-account key, not merged into the real account's entry.
+#[test]
+fn phase1_refuses_a_withdrawal_key_shaped_like_a_map_key() {
+    let mut key = lock_hash().as_bytes().to_vec();
+    key.extend_from_slice(&[0x01, 0, 0, 0]);
+    assert_eq!(key.len(), 32);
+    let mut a = sub(vec![txin(A_INPUT)], vec![recipient(7_000_000)]);
+    a.withdrawals = BTreeMap::from([(key.clone(), Lovelace(2_000_000))]);
+    let tx = build(
+        Era::Dijkstra,
+        TransactionBody {
+            inputs: vec![txin(TOP_INPUT)],
+            outputs: vec![recipient(9_000_000)],
+            fee: Lovelace(FEE),
+            withdrawals: BTreeMap::from([(reward_addr(), Lovelace(1_000_000))]),
+            sub_transactions: vec![a],
+            ..Default::default()
+        },
+    );
+    assert!(tx.body.sub_transactions[0].withdrawals.contains_key(&key));
+    let err = phase1_with_state(&tx).expect_err("Phase 1 must refuse");
+    eprintln!("map-key-shaped withdrawal: {err}");
+    assert!(err.contains("WithdrawalKeyNotAnAccount"), "got: {err}");
 }

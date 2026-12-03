@@ -1203,6 +1203,25 @@ pub(super) fn dijkstra_batch_withdrawals(
     reward_accounts: Option<&imbl::HashMap<Hash32, dugite_primitives::value::Lovelace>>,
     errors: &mut Vec<ValidationError>,
 ) {
+    // A withdrawal key that is not an account address (not 29 bytes with
+    // header E0/E1/F0/F1) is refused outright, at any level and any amount,
+    // zero included: Haskell cannot even decode it. It never gets an entry in
+    // the per-credential map below, so it can neither pass as a zero
+    // withdrawal nor collide with a real account's key. This runs whether or
+    // not the caller has account state.
+    let levels = || {
+        std::iter::once(&tx.body.withdrawals)
+            .chain(tx.body.sub_transactions.iter().map(|s| &s.withdrawals))
+    };
+    for withdrawals in levels() {
+        for addr in withdrawals.keys() {
+            if dijkstra_account_key(addr).is_none() {
+                errors.push(ValidationError::WithdrawalKeyNotAnAccount {
+                    key: to_hex_bytes(addr),
+                });
+            }
+        }
+    }
     let Some(accounts) = reward_accounts else {
         return;
     };
@@ -1212,20 +1231,11 @@ pub(super) fn dijkstra_batch_withdrawals(
     // such aliasing can never sum past the balance even where that test does
     // not run (a caller with no configured network).
     let mut all: BTreeMap<Hash32, (&Vec<u8>, u128)> = BTreeMap::new();
-    let levels = std::iter::once(&tx.body.withdrawals)
-        .chain(tx.body.sub_transactions.iter().map(|s| &s.withdrawals));
-    for withdrawals in levels {
+    for withdrawals in levels() {
         for (addr, amount) in withdrawals {
-            // An address that is not an account address has no account: its
-            // balance is 0, so any withdrawal from it exceeds the cap. Keyed by
-            // its raw bytes (zero-padded), never skipped.
-            let key = dijkstra_account_key(addr).unwrap_or_else(|| {
-                let mut raw = [0xFFu8; 32];
-                for (slot, b) in raw.iter_mut().zip(addr.iter()) {
-                    *slot = *b;
-                }
-                Hash32::from_bytes(raw)
-            });
+            let Some(key) = dijkstra_account_key(addr) else {
+                continue; // refused above
+            };
             let entry = all.entry(key).or_insert((addr, 0));
             entry.1 += amount.0 as u128;
         }
@@ -1233,10 +1243,7 @@ pub(super) fn dijkstra_batch_withdrawals(
     let exceeded: Vec<(String, u64, u64)> = all
         .into_iter()
         .filter_map(|(key, (addr, withdrawn))| {
-            let balance = dijkstra_account_key(addr)
-                .and_then(|_| accounts.get(&key))
-                .map(|l| l.0)
-                .unwrap_or(0);
+            let balance = accounts.get(&key).map(|l| l.0).unwrap_or(0);
             (withdrawn > balance as u128).then(|| {
                 (
                     to_hex_bytes(addr),
