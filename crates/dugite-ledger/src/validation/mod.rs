@@ -3011,6 +3011,34 @@ pub fn validate_transaction_with_context(
         if params.protocol_version_major < 9 {
             mir::check_mir_genesis_quorum(tx, params, &context, &mut utxow_errors);
         }
+        // UTXOW checks the MIR quorum before it calls UTXO (cardano-ledger
+        // 95b369053fd3 `Alonzo/Rules/Utxow.hs` L370-371 before L386; Babbage
+        // `babbageUtxowMirTransition` L310-320 runs before
+        // `babbageUtxowTransition`, L439, whose UTXO call is L406). UTXOS's
+        // `is_valid = false` branch is `whenFailureFree`
+        // (`Babbage/Rules/Utxos.hs` L208-215), so after a quorum failure it
+        // evaluates nothing and raises no tag mismatch. The inner validator
+        // raises those outcomes only when it recorded no failure itself, so
+        // drop them here. A collection error stays: Haskell raises
+        // `CollectErrors` outside `whenFailureFree` (L206).
+        let pools_result = match pools_result {
+            Err(mut errs) if !utxow_errors.is_empty() => {
+                errs.retain(|e| {
+                    !matches!(
+                        e,
+                        ValidationError::InvalidTxHasNothingToEvaluate
+                            | ValidationError::IsValidTagMismatch { .. }
+                            | ValidationError::Phase2EvalPanic(_)
+                    )
+                });
+                if errs.is_empty() {
+                    Ok(())
+                } else {
+                    Err(errs)
+                }
+            }
+            other => other,
+        };
         return match (pools_result, utxow_errors.is_empty()) {
             (Ok(()), true) => Ok(()),
             (Ok(()), false) => Err(utxow_errors),
@@ -5232,7 +5260,17 @@ pub fn validate_transaction_with_pools(
     // L194-196), so without this a transaction with no redeemers is also a free
     // `collateral_return` of any size. A transaction with no redeemers needs no
     // evaluator to decide this.
-    if !tx.is_valid && tx.witness_set.redeemers.is_empty() {
+    //
+    // Like the Plutus path above, it runs only on a failure-free transaction:
+    // the `is_valid = false` branch of UTXOS is wrapped in `whenFailureFree`
+    // (cardano-ledger 95b369053fd3 `Babbage/Rules/Utxos.hs` L208-215), and
+    // small-steps skips an `IfFailureFree` clause once any failure is recorded,
+    // a sub-rule inheriting the failing state of the rule that calls it
+    // (`Extended.hs` L711-714, L725-727). A transaction that already failed
+    // Phase-1, e.g. `BadInputsUTxO` (`Babbage/Rules/Utxo.hs` L388-390), raises
+    // only that failure. The UTXOW failure recorded outside this function is
+    // handled by `validate_transaction_with_context`.
+    if errors.is_empty() && !tx.is_valid && tx.witness_set.redeemers.is_empty() {
         errors.push(ValidationError::InvalidTxHasNothingToEvaluate);
     }
 
