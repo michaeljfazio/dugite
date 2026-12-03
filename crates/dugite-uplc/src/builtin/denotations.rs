@@ -941,11 +941,17 @@ pub fn denote(
             if len_bits == 0 {
                 return Ok(Value::Const(Constant::ByteString(bs)));
             }
-            // The reference reads `shift` as Haskell `Int` (= Int64);
-            // values outside that range are an evaluation failure
-            // before the shift even runs (#603).
-            let shift_i64 = bigint_to_i64_or_failure(&shift_int, id, "shift amount")?;
-            let shift = BigInt::from(shift_i64);
+            // From variant D/E (PV >= 11) the reference reads `shift` as
+            // Haskell `Int` (= Int64); values outside that range are an
+            // evaluation failure before the shift even runs (#603). Under
+            // A/B/C (PlutusV3 at PV 9-10) it is an unbounded `Integer`
+            // (`IntegerCostedLiterally`) and `Bitwise.shiftByteString`
+            // answers all zeroes for `abs bitMove >= bitLen` (#1129).
+            let shift = if variant.bitwise_shift_amount_is_int() {
+                BigInt::from(bigint_to_i64_or_failure(&shift_int, id, "shift amount")?)
+            } else {
+                shift_int
+            };
             let abs_shift_int = if shift.sign() == num_bigint::Sign::Minus {
                 -shift.clone()
             } else {
@@ -1001,12 +1007,19 @@ pub fn denote(
             if len_bits == 0 {
                 return Ok(Value::Const(Constant::ByteString(bs)));
             }
-            // The reference reads `rotate` as Haskell `Int` (= Int64);
-            // see ShiftByteString above (#603).
-            let rot_i64 = bigint_to_i64_or_failure(&rot_int, id, "rotate amount")?;
-            // Normalise rotate amount mod len_bits.
+            // From variant D/E the reference reads `rotate` as Haskell
+            // `Int` (= Int64); under A/B/C as an unbounded `Integer`,
+            // reduced `mod bitLen` by `Bitwise.rotateByteString`. See
+            // ShiftByteString above (#603, #1129).
+            let rot = if variant.bitwise_shift_amount_is_int() {
+                BigInt::from(bigint_to_i64_or_failure(&rot_int, id, "rotate amount")?)
+            } else {
+                rot_int
+            };
+            // Normalise rotate amount mod len_bits (Haskell `mod`: the
+            // result is non-negative).
             let len_bi = BigInt::from(len_bits);
-            let r = ((BigInt::from(rot_i64) % &len_bi) + &len_bi) % &len_bi;
+            let r = ((rot % &len_bi) + &len_bi) % &len_bi;
             let r_u = bigint_to_usize_or_failure(&r, id, "rotate amount")?;
             let mut out = vec![0u8; bs.len()];
             for target_idx in 0..len_bits {
@@ -3564,6 +3577,56 @@ mod tests {
             run(BuiltinId::ShiftByteString, vec![input, huge_shift]).unwrap(),
             bs(&[0x00, 0x00])
         );
+    }
+
+    // ── #1129: the shift/rotate amount is an Integer under variant C ─
+    //
+    // `toBuiltinMeaning semvar ShiftByteString` (plutus 1.72.0.0
+    // Builtins.hs L2255-2284): `Int` under `ensurableByteString` (D/E),
+    // `IntegerCostedLiterally` otherwise. PlutusV3 at PV < 11 is variant C.
+    // The amounts are the corpus vectors' 2^128 + 1.
+
+    fn beyond_int64(negative: bool) -> Value {
+        let n = (BigInt::from(1u8) << 128u32) + 1u8;
+        Value::Const(Constant::Integer(if negative { -n } else { n }))
+    }
+
+    #[test]
+    fn shift_rotate_amount_beyond_int64_is_an_integer_under_variant_c() {
+        let c = SemanticsVariant::C;
+        let shift = |neg| {
+            run_variant(
+                BuiltinId::ShiftByteString,
+                vec![bs(&[0x01, 0x02]), beyond_int64(neg)],
+                c,
+            )
+        };
+        let rotate = |neg| {
+            run_variant(
+                BuiltinId::RotateByteString,
+                vec![bs(&[0x01, 0x02]), beyond_int64(neg)],
+                c,
+            )
+        };
+        assert_eq!(shift(false).unwrap(), bs(&[0x00, 0x00]));
+        assert_eq!(shift(true).unwrap(), bs(&[0x00, 0x00]));
+        // (2^128 + 1) mod 16 = 1; (-(2^128 + 1)) mod 16 = 15.
+        assert_eq!(rotate(false).unwrap(), bs(&[0x02, 0x04]));
+        assert_eq!(rotate(true).unwrap(), bs(&[0x00, 0x81]));
+    }
+
+    #[test]
+    fn shift_rotate_amount_beyond_int64_fails_under_variants_d_and_e() {
+        for v in [SemanticsVariant::D, SemanticsVariant::E] {
+            for id in [BuiltinId::ShiftByteString, BuiltinId::RotateByteString] {
+                for neg in [false, true] {
+                    assert!(
+                        run_variant(id, vec![bs(&[0x01, 0x02]), beyond_int64(neg)], v).is_err(),
+                        "{id:?} under {v:?} must fail on an amount outside Int64"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
