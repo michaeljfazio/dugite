@@ -178,7 +178,7 @@ async fn crash_after_a_spend_replays_the_volatile_block() {
             &h.creds,
             &cfg,
             SlotNo(slot),
-            dugite_primitives::time::BlockNo(block_no),
+            super::era_tag_tests::wire_block_no(block_no),
             tip.1,
             &nonce,
             vec![tx.clone()],

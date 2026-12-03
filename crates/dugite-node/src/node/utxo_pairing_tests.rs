@@ -9,7 +9,7 @@ use dugite_primitives::credentials::Credential;
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::{blake2b_256, Hash32};
 use dugite_primitives::network::NetworkId;
-use dugite_primitives::time::{BlockNo, SlotNo};
+use dugite_primitives::time::SlotNo;
 use dugite_primitives::transaction::{
     OutputDatum, Transaction, TransactionInput, TransactionOutput, VKeyWitness,
 };
@@ -110,7 +110,7 @@ async fn deliver_tx(
             &h.creds,
             &cfg,
             SlotNo(slot),
-            dugite_primitives::time::BlockNo(block_no),
+            super::era_tag_tests::wire_block_no(block_no),
             tip.1,
             &nonce,
             vec![tx.clone()],
@@ -584,7 +584,7 @@ async fn forge_with(
         &h.creds,
         &cfg,
         SlotNo(slot),
-        BlockNo(block_no),
+        super::era_tag_tests::wire_block_no(block_no),
         prev,
         &nonce,
         txs,
@@ -1456,11 +1456,14 @@ async fn a_clean_drain_leaves_the_store_paired_and_the_volatile_replay_validated
     let Point::Specific(tip_slot, tip_hash) = s.final_tip.clone() else {
         panic!("control: a specific tip");
     };
+    // `honest_and_substituted` takes a harness POSITION (wire number + 1,
+    // `era_tag_tests::wire_block_no`); the tip's stored number is a WIRE number,
+    // so the block after it is at position `wire + 2` (wire number `wire + 1`).
     let tip_block_no = h.node.chain_db.read().await.get_tip().block_number.0;
     let (_, honest, bad) = super::body_binding_tests::honest_and_substituted(
         &mut h,
         (tip_slot.0, tip_hash),
-        tip_block_no + 1,
+        tip_block_no + 2,
     )
     .await;
     let bad_block = h.decode(&bad).expect("decodes");

@@ -93,6 +93,17 @@ pub(super) fn pool_credentials() -> (BlockProducerCredentials, Hash32) {
     )
 }
 
+/// The wire block number of the block at `position` in a harness chain.
+///
+/// Harness chains are numbered from 1: the bootstrap block is "block 1" and
+/// every test's literals count on from it. Haskell numbers the FIRST block of a
+/// chain 0 (`expectedFirstBlockNo`) and the node enforces that, so the number
+/// forged into the header is one less than the position.
+pub(super) fn wire_block_no(position: u64) -> BlockNo {
+    assert!(position >= 1, "harness positions start at 1");
+    BlockNo(position - 1)
+}
+
 pub(super) struct Harness {
     pub(super) node: Node,
     pub(super) creds: BlockProducerCredentials,
@@ -368,7 +379,7 @@ impl Harness {
             &self.creds,
             &cfg,
             SlotNo(slot),
-            BlockNo(block_no),
+            wire_block_no(block_no),
             prev_hash,
             &nonce,
             vec![],
@@ -388,8 +399,10 @@ impl Harness {
     }
 
     /// First slot at or after `from` where the pool is elected AND the honest
-    /// block passes the node's full header validation. Returns the honest
-    /// bytes (era `era`).
+    /// block passes the node's full header validation, except the block-number
+    /// continuity check against the ledger tip: the block may extend another
+    /// parent (a competing fork), and delivery runs that check anyway. Returns
+    /// the honest bytes (era `era`).
     pub(super) async fn honest_leader_block(
         &mut self,
         era: Era,
@@ -406,7 +419,10 @@ impl Harness {
                 .await;
             let block = self.decode(&cbor).expect("honest block decodes");
             assert_eq!(block.era, era);
-            match self.node.validate_peer_header_full(&block).await {
+            self.node.skip_block_no_check_for_test = true;
+            let checked = self.node.validate_peer_header_full(&block).await;
+            self.node.skip_block_no_check_for_test = false;
+            match checked {
                 Ok(()) => return (slot, cbor),
                 Err(e) => last_err = e.to_string(),
             }

@@ -447,6 +447,12 @@ async fn a_tpraos_header_is_judged_by_its_own_declared_major() {
     .expect("the Mary vector");
     let cbor = hex::decode(hex_str.trim()).expect("hex");
     let mut h = Harness::new(PV).await;
+    // A real mid-chain Mary block offered to a fresh node (ledger at `Origin`)
+    // fails the envelope's block-number check first (`validateEnvelope` runs
+    // `UnexpectedBlockNo` before anything else, so the order is Haskell's).
+    // This test is about the protocol-version operand, so it steps past that
+    // check, as `era_tag_tests` does.
+    h.node.skip_block_no_check_for_test = true;
     let block = h.decode(&cbor).expect("decodes");
     assert_eq!(
         block.header.header_protocol,

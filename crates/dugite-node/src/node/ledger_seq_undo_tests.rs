@@ -178,7 +178,25 @@ async fn fork_replay_with_an_unusable_ledger_seq_rejects_the_bad_block_and_keeps
         tip.slot().map(|s| s.0).unwrap(),
         *tip.hash().expect("a block tip"),
     );
-    let next = extend(&mut h, tip_pair.0 + 50, block_no + 1, tip_pair.1).await;
+    // The recovered ledger tip carries the number its block's header declares
+    // (Haskell's `annTipBlockNo` is `blockNo hdr`): the block-number check of
+    // the next block reads it.
+    let stored = h
+        .node
+        .chain_db
+        .read()
+        .await
+        .get_block(&tip_pair.1)
+        .unwrap()
+        .expect("the tip block is stored");
+    assert_eq!(
+        h.decode(&stored).unwrap().block_number().0,
+        block_no,
+        "the ledger tip's block number is its block's own"
+    );
+    // `extend` takes a harness position, one more than the wire number: the
+    // successor's wire number is `block_no + 1`, its position `block_no + 2`.
+    let next = extend(&mut h, tip_pair.0 + 50, block_no + 2, tip_pair.1).await;
     assert_eq!(h.ledger_tip_point().await, point(next));
 }
 
