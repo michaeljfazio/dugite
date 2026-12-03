@@ -17,7 +17,10 @@
 //!
 //! * gated at 12: the Mary value pair, `ExUnits`, `Prices`, `GovActionId`, `VotingProcedure`,
 //!   `ProposalProcedure`, `Constitution`, `Anchor`, and the allegra/alonzo aux data record;
-//! * not gated: the Praos `HeaderBody` and `HeaderRaw`, the pre-Conway `Update`, `ShelleyTx`.
+//! * not gated: the pre-Conway `Update` and `ShelleyTx`.
+//!
+//! The Praos `HeaderBody` and `HeaderRaw` are NOT `RecD` any more: cardano-protocol 0.2 (node
+//! 11.2.x) decodes them field-reading, see `praos_header_and_body_are_field_reading_at_every_version`.
 //!
 //! The model-versus-decoder differential over every type lives in `recd_model_differential.rs`;
 //! these tests pin the named cases the issue lists, each through the production entry points
@@ -533,7 +536,7 @@ fn body_hash_spans_cover_break_first_records_in_bodies_and_witnesses() {
 }
 
 // ---------------------------------------------------------------------------
-// The Praos header (ungated `RecD`), the TPraos header (field-reading)
+// The Praos header and the TPraos header (both field-reading `decodeRecordNamed`)
 // ---------------------------------------------------------------------------
 
 fn split_header(header: &[u8]) -> (Vec<u8>, Vec<u8>) {
@@ -552,53 +555,68 @@ fn wrap_header(era: u8, header: &[u8]) -> Vec<u8> {
     cat(&[&[0x82, era], &inner])
 }
 
-/// `HeaderRaw` and `HeaderBody` are `RecD` at EVERY version (`Praos/BlockHeader.hs:206,229`).
+/// `HeaderRaw` and `HeaderBody` are field-reading `decodeRecordNamed` at EVERY version in
+/// cardano-protocol 0.2, the package cardano-node 11.2.x requires (`Praos/BlockHeader.hs:204-226`
+/// @95b369053fd3): `9f <fields> ff` decodes and the break-first `9f ff <fields>` does not.
+/// (cardano-protocol 0.1, node 11.1.3, had `RecD` here and took the opposite forms.)
 #[test]
-fn praos_header_and_body_take_the_break_first_form_at_every_version() {
+fn praos_header_and_body_are_field_reading_at_every_version() {
     let (era, header) = fixture_header("conway");
     let (body, sig) = split_header(&header);
     assert_eq!(body[0], 0x8a);
     let body_fields = &body[1..];
-    let break_first_body = cat(&[&[0x9f, 0xff], body_fields]);
     let after_body = cat(&[&[0x9f], body_fields, &[0xff]]);
+    let break_first_body = cat(&[&[0x9f, 0xff], body_fields]);
     let h_def = cat(&[&[0x82], &body, &sig]);
+    let h_after_body = cat(&[&[0x82], &after_body, &sig]);
+    let h_after_header = cat(&[&[0x9f], &body, &sig, &[0xff]]);
+    let h_after_both = cat(&[&[0x9f], &after_body, &sig, &[0xff]]);
     let h_bf_body = cat(&[&[0x82], &break_first_body, &sig]);
     let h_bf_header = cat(&[&[0x9f, 0xff], &body, &sig]);
-    let h_bf_both = cat(&[&[0x9f, 0xff], &break_first_body, &sig]);
-    let h_after_header = cat(&[&[0x9f], &body, &sig, &[0xff]]);
-    let h_after_body = cat(&[&[0x82], &after_body, &sig]);
+    // a body of nine fields and of eleven (`matchSize` / "Excess terms in array")
+    let nine = cat(&[&[0x9f], &body_fields[..body_fields.len() - 3], &[0xff]]);
+    let eleven = cat(&[&[0x9f], body_fields, &[0x00, 0xff]]);
+    let h_nine = cat(&[&[0x82], &nine, &sig]);
+    let h_eleven = cat(&[&[0x82], &eleven, &sig]);
+    // an indefinite header with a third element, and one whose break is missing
+    let h_extra = cat(&[&[0x9f], &body, &sig, &[0x00, 0xff]]);
+    let h_no_break = cat(&[&[0x9f], &body, &sig]);
 
     // wire index: Conway 6, Dijkstra 7 (the storage tags are one higher)
     for wire in [6u8, 7] {
         let ok = |h: &[u8]| decode_wrapped_block_header(&wrap_header(wire + 1, h));
         ok(&h_def).unwrap();
-        ok(&h_bf_body).expect("`9f ff` header body");
-        ok(&h_bf_header).expect("`9f ff` header");
-        ok(&h_bf_both).expect("`9f ff` header and body");
-        assert!(
-            ok(&h_after_header).is_err(),
-            "wire {wire}: `9f .. ff` header"
-        );
-        assert!(
-            ok(&h_after_body).is_err(),
-            "wire {wire}: `9f .. ff` header body"
-        );
+        ok(&h_after_body).expect("`9f .. ff` header body");
+        ok(&h_after_header).expect("`9f .. ff` header");
+        ok(&h_after_both).expect("`9f .. ff` header and body");
+        for (what, bytes) in [
+            ("`9f ff` header body", &h_bf_body),
+            ("`9f ff` header", &h_bf_header),
+            ("nine-field indefinite body", &h_nine),
+            ("eleven-field indefinite body", &h_eleven),
+            ("indefinite header with a third element", &h_extra),
+            ("indefinite header without its break", &h_no_break),
+        ] {
+            assert!(ok(bytes).is_err(), "wire {wire}: {what} must be refused");
+        }
     }
 
     // The KES signature covers the CANONICAL re-encoding of the body (`serialize'`), never
-    // the wire bytes, so both forms decode to the same header and the same KES message.
+    // the wire bytes, so every accepted form decodes to the same header and the same KES message.
     let canonical = decode_wrapped_block_header(&wrap_header(era, &h_def)).unwrap();
-    let odd = decode_wrapped_block_header(&wrap_header(era, &h_bf_body)).unwrap();
-    assert_eq!(
-        dugite_serialization::encode_header_body_for_kes(&canonical),
-        dugite_serialization::encode_header_body_for_kes(&odd),
-    );
-    // the same header, so the same fields
-    assert_eq!(canonical.slot, odd.slot);
-    assert_eq!(canonical.body_hash, odd.body_hash);
-    assert_eq!(canonical.operational_cert, odd.operational_cert);
-    // and the block hash covers the wire bytes the header really had
-    assert_eq!(odd.header_hash, blake2b_256(&h_bf_body));
+    for h in [&h_after_body, &h_after_header, &h_after_both] {
+        let odd = decode_wrapped_block_header(&wrap_header(era, h)).unwrap();
+        assert_eq!(
+            dugite_serialization::encode_header_body_for_kes(&canonical),
+            dugite_serialization::encode_header_body_for_kes(&odd),
+        );
+        assert_eq!(canonical.slot, odd.slot);
+        assert_eq!(canonical.body_hash, odd.body_hash);
+        assert_eq!(canonical.operational_cert, odd.operational_cert);
+        // and the block hash covers the wire bytes the header really had, not a re-encoding
+        assert_eq!(odd.header_hash, blake2b_256(h));
+        assert_ne!(odd.header_hash, canonical.header_hash);
+    }
 
     // inside a whole block, both modes
     let mk = |h: &[u8]| {
@@ -610,12 +628,12 @@ fn praos_header_and_body_take_the_break_first_form_at_every_version() {
             &[0x81, 0xa0, 0xa0, 0x80],
         ])
     };
-    for h in [&h_bf_body, &h_bf_header, &h_bf_both] {
-        decode_block(&mk(h)).expect("block with a `9f ff` header");
-        decode_block_minimal(&mk(h)).expect("minimal block with a `9f ff` header");
+    for h in [&h_after_body, &h_after_header, &h_after_both] {
+        decode_block(&mk(h)).expect("block with an indefinite header");
+        decode_block_minimal(&mk(h)).expect("minimal block with an indefinite header");
     }
-    assert!(decode_block(&mk(&h_after_header)).is_err());
-    assert!(decode_block_minimal(&mk(&h_after_body)).is_err());
+    assert!(decode_block(&mk(&h_bf_header)).is_err());
+    assert!(decode_block_minimal(&mk(&h_bf_body)).is_err());
 }
 
 fn body_of(extra: &[(u8, Vec<u8>)]) -> Vec<u8> {
@@ -842,4 +860,146 @@ fn break_first_header_body_does_not_take_a_prev_nonce() {
         assert!(decode_wrapped_block_header(&wrap_header(8, &h)).is_err());
         assert!(decode_wrapped_block_header(&wrap_header(7, &h)).is_err());
     }
+}
+
+// ---------------------------------------------------------------------------
+// Decoder-version-12 arrays: the `(a, b)` tuple and `CertifiedVRF`
+// ---------------------------------------------------------------------------
+
+/// A tx body whose output is an indefinite-length map `bf 00 <addr> 01 <coin> ff` and whose
+/// certificate list is an indefinite array: the whole body is `bf .. ff`.
+fn indefinite_body() -> Vec<u8> {
+    let output = cat(&[
+        &[0xbf, 0x00],
+        &addr(),
+        &[0x01, 0x1a, 0x00, 0x0f, 0x42, 0x40, 0xff],
+    ]);
+    // key 4: certificates `9f [7, stake_credential, coin] ff` (a registration with a deposit)
+    let cred = cat(&[&[0x9f, 0x00], &bstr(&[0x22; 28]), &[0xff]]);
+    let cert = cat(&[&[0x9f, 0x07], &cred, &[0x1a, 0x00, 0x1e, 0x84, 0x80, 0xff]]);
+    cat(&[
+        &[0xbf, 0x00, 0x9f, 0xff, 0x01, 0x9f],
+        &output,
+        &[0xff, 0x02, 0x1a, 0x00, 0x02, 0x00, 0x00, 0x04, 0x9f],
+        &cert,
+        &[0xff, 0xff],
+    ])
+}
+
+/// An indefinite-length output map and certificate array are accepted by the transaction
+/// decoder, and the transaction id is the hash of the ORIGINAL body bytes: re-encoding the
+/// decoded body would give the definite form and a different id.
+#[test]
+fn an_indefinite_form_body_is_hashed_over_its_original_bytes() {
+    let b = indefinite_body();
+    for era in [CONWAY, DIJKSTRA] {
+        let bytes = if era == DIJKSTRA {
+            dijkstra_tx(&b, &[0xa0])
+        } else {
+            tx(&b, &[0xa0])
+        };
+        let t = decode_transaction(era, &bytes).unwrap_or_else(|e| panic!("era {era}: {e}"));
+        assert_eq!(t.body.outputs.len(), 1, "era {era}");
+        assert_eq!(t.body.certificates.len(), 1, "era {era}");
+        assert_eq!(t.hash, blake2b_256(&b), "era {era}: tx id");
+        assert_eq!(t.raw_body_cbor.as_deref(), Some(&b[..]), "era {era}");
+    }
+}
+
+/// The redeemers map `{[0, 0] => value}` with `value` as given.
+fn redeemers_with_value(value: &[u8]) -> Vec<u8> {
+    cat(&[&[0xa1, 0x05, 0xa1, 0x82, 0x00, 0x00], value])
+}
+
+/// `decCBOR @(Data, ExUnits)` is `decodeTuple 2`: a definite `array(2)` below decoder version 12
+/// (Conway), and from 12 (Dijkstra) a record that also takes `9f <2 fields> ff`
+/// (`DecCBOR.hs:297-303` @95b369053fd3). The break-first `9f ff <fields>` is no tuple form in
+/// either, and a tuple with the wrong number of elements is refused.
+#[test]
+fn the_redeemer_value_tuple_is_indefinite_only_from_decoder_version_12() {
+    let ex_units = arr(&[vec![0x01], vec![0x01]]);
+    let definite = cat(&[&[0x82, 0x01], &ex_units]);
+    let after = cat(&[&[0x9f, 0x01], &ex_units, &[0xff]]);
+    let break_first = cat(&[&[0x9f, 0xff, 0x01], &ex_units]);
+    let one = cat(&[&[0x9f, 0x01, 0xff]]);
+    let three = cat(&[&[0x9f, 0x01], &ex_units, &[0x00, 0xff]]);
+    let no_break = cat(&[&[0x9f, 0x01], &ex_units]);
+
+    for (era, indefinite_ok) in [(CONWAY, false), (DIJKSTRA, true)] {
+        let ok = |v: &[u8]| ok_tx(era, &body(&[]), &redeemers_with_value(v));
+        ok(&definite).unwrap_or_else(|e| panic!("era {era}: definite: {e}"));
+        assert_eq!(ok(&after).is_ok(), indefinite_ok, "era {era}: `9f .. ff`");
+        for (what, v) in [
+            ("break-first", &break_first),
+            ("one element", &one),
+            ("three elements", &three),
+            ("no break", &no_break),
+        ] {
+            assert!(ok(v).is_err(), "era {era}: {what}");
+        }
+    }
+
+    // Through the block decoders (the real consumers), both modes.
+    for (block_era, indefinite_ok) in [(7u8, false), (8u8, true)] {
+        let w = redeemers_with_value(&after);
+        assert_eq!(
+            ok_block(block_era, false, &body(&[]), &w).is_ok(),
+            indefinite_ok,
+            "block era {block_era}"
+        );
+        assert_eq!(
+            ok_block(block_era, true, &body(&[]), &w).is_ok(),
+            indefinite_ok,
+            "minimal block era {block_era}"
+        );
+    }
+
+    // The witness set keeps its original bytes (they are what the script-data hash and the
+    // block body hash cover), not a definite re-encoding of the redeemers.
+    let w = redeemers_with_value(&after);
+    let wits = cat(&[&w[..1], &w[1..]]);
+    let t = decode_transaction(DIJKSTRA, &dijkstra_tx(&body(&[]), &wits)).unwrap();
+    assert_eq!(t.raw_witness_cbor.as_deref(), Some(&wits[..]));
+    assert_eq!(
+        t.witness_set.raw_redeemers_cbor.as_deref(),
+        Some(&w[2..]),
+        "redeemers keep their original bytes"
+    );
+}
+
+/// The header with its VRF certificate (`CertifiedVRF`, body field 5) in the indefinite form
+/// `9f <output> <proof> ff`. Returns `(era, header)`.
+fn header_with_indefinite_vrf_cert() -> (u8, Vec<u8>) {
+    let (era, header) = fixture_header("conway");
+    let (body, sig) = split_header(&header);
+    let mut d = minicbor::Decoder::new(&body);
+    assert_eq!(d.array().unwrap(), Some(10));
+    let mut spans = Vec::new();
+    for _ in 0..10 {
+        let s = d.position();
+        d.skip().unwrap();
+        spans.push((s, d.position()));
+    }
+    let (s, e) = spans[5];
+    assert_eq!(body[s], 0x82, "the fixture's vrf cert is array(2)");
+    let patched = cat(&[&body[..s], &[0x9f], &body[s + 1..e], &[0xff], &body[e..]]);
+    (era, cat(&[&[0x82], &patched, &sig]))
+}
+
+/// `CertifiedVRF` is `enforceSize 2` (definite only) below decoder version 12 and a field-reading
+/// `decodeRecordNamed` from 12 (`DecCBOR.hs:640-653` @95b369053fd3): the Dijkstra header takes an
+/// indefinite certificate, the Conway header does not.
+#[test]
+fn the_vrf_certificate_is_indefinite_only_from_decoder_version_12() {
+    let (_, header) = header_with_indefinite_vrf_cert();
+    // wire index 6 = Conway, 7 = Dijkstra (the storage tags are one higher)
+    let conway = decode_wrapped_block_header(&wrap_header(7, &header));
+    assert!(conway.is_err(), "Conway: {conway:?}");
+    let dijkstra = decode_wrapped_block_header(&wrap_header(8, &header))
+        .unwrap_or_else(|e| panic!("Dijkstra: {e}"));
+    assert_eq!(
+        dijkstra.header_hash,
+        blake2b_256(&header),
+        "hash over the wire bytes"
+    );
 }
