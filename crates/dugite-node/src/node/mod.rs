@@ -614,16 +614,35 @@ fn decode_imported_script_ref(
                 raw_cbor: Some(cbor),
             })
         }
-        ScriptRefKind::Plutus { lang_tag, body } => match lang_tag {
-            0 => Ok(ScriptRef::PlutusV1(body)),
-            1 => Ok(ScriptRef::PlutusV2(body)),
-            2 => Ok(ScriptRef::PlutusV3(body)),
-            3 => Ok(ScriptRef::PlutusV4(body)),
-            other => Err(anyhow::anyhow!(
-                "import: unknown Plutus language tag {other} in tag-5 MemPack reference script; \
-                 refusing to import a silently-dropped script_ref"
-            )),
-        },
+        ScriptRefKind::Plutus { lang_tag, body } => {
+            // The MemPack language tag is read by the snapshot era's own
+            // `MemPack (PlutusScript era)` instance, which knows only that era's
+            // languages and sends every other tag to `unknownTagM` (cardano-ledger
+            // 95b369053fd3): Alonzo 0 (`Alonzo/Scripts.hs:685-688`), Babbage 0-1
+            // (`Babbage/Scripts.hs:142-146`), Conway 0-2 (`Conway/Scripts.hs:194-199`),
+            // Dijkstra 0-3 (`Dijkstra/Scripts.hs:458-464`). So a PlutusV4 script in a
+            // Conway snapshot does not load.
+            let supported = match lang_tag {
+                0 => era.supports_plutus(),
+                1 => era.supports_plutus_v2(),
+                2 => era.supports_plutus_v3(),
+                3 => era.supports_plutus_v4(),
+                _ => false,
+            };
+            if !supported {
+                return Err(anyhow::anyhow!(
+                    "import: Plutus language tag {lang_tag} in a tag-5 MemPack reference \
+                     script is not a language of the {era:?} era; refusing to import a \
+                     silently-dropped script_ref"
+                ));
+            }
+            Ok(match lang_tag {
+                0 => ScriptRef::PlutusV1(body),
+                1 => ScriptRef::PlutusV2(body),
+                2 => ScriptRef::PlutusV3(body),
+                _ => ScriptRef::PlutusV4(body),
+            })
+        }
     }
 }
 
@@ -13195,11 +13214,16 @@ mod tests {
             .unwrap(),
             ScriptRef::PlutusV3(body.clone())
         );
+        // Tag 3 (PlutusV4) is a Dijkstra language only: Conway's
+        // `MemPack (PlutusScript ConwayEra)` sends it to `unknownTagM`.
         assert_eq!(
-            conway_script_ref(ScriptRefKind::Plutus {
-                lang_tag: 3,
-                body: body.clone()
-            })
+            super::decode_imported_script_ref(
+                ScriptRefKind::Plutus {
+                    lang_tag: 3,
+                    body: body.clone()
+                },
+                dugite_primitives::era::Era::Dijkstra
+            )
             .unwrap(),
             ScriptRef::PlutusV4(body.clone())
         );
@@ -13208,6 +13232,46 @@ mod tests {
         assert!(
             conway_script_ref(ScriptRefKind::Plutus { lang_tag: 9, body }).is_err(),
             "unknown Plutus language tag must hard-error, not silently drop"
+        );
+    }
+
+    /// A snapshot's Plutus reference script is read by the snapshot era's own
+    /// `MemPack (PlutusScript era)`, which knows only that era's languages
+    /// (cardano-ledger 95b369053fd3: Babbage tags 0-1 `Babbage/Scripts.hs:142-146`,
+    /// Conway 0-2 `Conway/Scripts.hs:194-199`, Dijkstra 0-3
+    /// `Dijkstra/Scripts.hs:458-464`; any other tag is `unknownTagM`). A language the
+    /// era lacks must refuse the import, not load as a script Haskell never holds.
+    #[test]
+    fn imported_plutus_reference_script_language_follows_the_snapshot_era() {
+        use dugite_primitives::era::Era;
+        let body = vec![0xAB, 0xCD, 0xEF];
+        let import = |lang_tag: u8, era: Era| {
+            super::decode_imported_script_ref(
+                ScriptRefKind::Plutus {
+                    lang_tag,
+                    body: body.clone(),
+                },
+                era,
+            )
+        };
+        // (era, highest MemPack language tag the era's PlutusScript unpacks)
+        for (era, max_tag) in [(Era::Babbage, 1u8), (Era::Conway, 2), (Era::Dijkstra, 3)] {
+            for tag in 0..=3u8 {
+                let r = import(tag, era);
+                if tag <= max_tag {
+                    assert!(r.is_ok(), "{era:?} tag {tag}: {r:?}");
+                } else {
+                    let err = r.expect_err("a language the era lacks must refuse the import");
+                    assert!(
+                        format!("{err:#}").contains("not a language of the"),
+                        "{era:?} tag {tag}: refused for the language, got: {err:#}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            import(3, Era::Dijkstra).unwrap(),
+            ScriptRef::PlutusV4(body.clone())
         );
     }
 
