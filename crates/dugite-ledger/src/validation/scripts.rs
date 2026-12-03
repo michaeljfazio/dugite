@@ -385,7 +385,7 @@ pub(crate) fn collect_available_script_hashes(
     // cardano-ledger f649f975). Only the native REFERENCE scripts on
     // sub-transaction inputs are counted, and each is hashed over its original
     // bytes. Two kinds of script are left out, so both fail closed:
-    // - Sub-tx Plutus scripts (#1286). Haskell requires a redeemer for, and runs,
+    // - Sub-tx Plutus scripts, for a top-level need. Haskell requires a redeemer for, and runs,
     //   every needed Plutus script (`hasExactSetOfRedeemers`, `Rules/Utxow.hs:275`),
     //   but Dugite's Plutus pipeline reads top-level scripts only. Counting one
     //   would let a Plutus-locked input through with no redeemer and no execution.
@@ -1027,10 +1027,13 @@ pub(super) fn check_extraneous_script_witnesses(
     // scripts count too (issue #791); a native-only witness set must not
     // early-return, or an unneeded `ScriptPubkey` witness would never be
     // flagged.
+    // A Dijkstra sub-transaction's witness scripts are `received` too (#1286).
+    let sub_witness_hashes = super::phase1::sub_txs_witness_script_hashes(tx);
     let has_witness_scripts = !tx.witness_set.plutus_v1_scripts.is_empty()
         || !tx.witness_set.plutus_v2_scripts.is_empty()
         || !tx.witness_set.plutus_v3_scripts.is_empty()
-        || !tx.witness_set.native_scripts.is_empty();
+        || !tx.witness_set.native_scripts.is_empty()
+        || !sub_witness_hashes.is_empty();
     if !has_witness_scripts {
         return;
     }
@@ -1154,6 +1157,27 @@ pub(super) fn check_extraneous_script_witnesses(
                 ref_script_hashes.insert(compute_script_ref_hash(script_ref));
             }
         }
+    }
+
+    // Dijkstra (#1286): `ExtraneousScriptWitnessesUTXOW` is checked ONCE, by the
+    // top-level UTXOW, over every level (`dijkstraUtxowTransition`,
+    // `eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/Rules/Utxow.hs:241-266`,
+    // cardano-ledger a88b60bd): `received` takes every sub-transaction's witness
+    // scripts, `needed` every sub-transaction's needs (and, from Dijkstra on, the
+    // guarding purpose, `getDijkstraScriptsNeeded`, `Dijkstra/UTxO.hs:171-181`),
+    // and the reference scripts every sub-transaction's inputs carry. So a
+    // script the parent supplies for a sub-transaction's need is not
+    // extraneous, and a sub-transaction's unneeded witness script is. All
+    // three additions are empty before Dijkstra.
+    if tx.era >= dugite_primitives::era::Era::Dijkstra {
+        witness_hashes.extend(sub_witness_hashes);
+        for guard in &body.guards {
+            if let Cred::Script(h) = guard {
+                scripts_needed.insert(*h);
+            }
+        }
+        scripts_needed.extend(super::phase1::sub_txs_script_hashes_needed(tx, utxo_set));
+        ref_script_hashes.extend(super::phase1::sub_txs_reference_script_hashes(tx, utxo_set));
     }
 
     // 4. extra = witness_hashes \ (scripts_needed \ ref_script_hashes)
