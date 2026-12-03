@@ -91,14 +91,19 @@ impl Ord for Point {
 /// family here at decode for the same reason: the KES message
 /// (`dugite_serialization::encode_header_body_for_kes`) and the consensus protocol
 /// ([`BlockHeader::is_tpraos`]) follow it, so no wire-controlled field picks either.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+///
+/// There is deliberately NO `Default`: a header whose family was never recorded must not be
+/// read back as Praos, because the family picks the VRF seed, the nonce and the KES message, so
+/// a TPraos header silently decoded as Praos would verify (or fail) against the wrong inputs.
+/// Every constructor states its family, and a serialized header without the field is a decode
+/// error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum HeaderProtocol {
     /// A Byron (OBFT) header: no VRF and no KES signature.
     Byron,
     /// A TPraos header (Shelley, Allegra, Mary, Alonzo): leader and nonce VRF certificates.
     TPraos,
     /// A Praos header (Babbage onward): a single VRF certificate.
-    #[default]
     Praos,
 }
 
@@ -165,7 +170,6 @@ pub struct BlockHeader {
     pub prev_nonce: Option<Hash32>,
 
     /// The decoder family this header was decoded with; see [`HeaderProtocol`].
-    #[serde(default)]
     pub header_protocol: HeaderProtocol,
 }
 
@@ -715,6 +719,33 @@ mod tests {
             header_protocol: HeaderProtocol::Praos,
             prev_nonce: None,
         }
+    }
+
+    /// The family picks the VRF seed, the nonce and the KES message, so a
+    /// header serialized without it must not be read back as Praos: the field
+    /// is required, and a TPraos header keeps its family across a round trip.
+    #[test]
+    fn a_header_without_its_protocol_family_does_not_decode() {
+        let mut header = test_header(10, 5);
+        header.header_protocol = HeaderProtocol::TPraos;
+
+        let mut json = serde_json::to_value(&header).expect("serialize");
+        let back: BlockHeader = serde_json::from_value(json.clone()).expect("round trip");
+        assert_eq!(back.header_protocol, HeaderProtocol::TPraos);
+        assert_eq!(
+            bincode::deserialize::<BlockHeader>(&bincode::serialize(&header).unwrap())
+                .unwrap()
+                .header_protocol,
+            HeaderProtocol::TPraos
+        );
+
+        json.as_object_mut()
+            .unwrap()
+            .remove("header_protocol")
+            .expect("the field is serialized");
+        let err = serde_json::from_value::<BlockHeader>(json)
+            .expect_err("a missing family must be a decode error, not Praos");
+        assert!(err.to_string().contains("header_protocol"), "{err}");
     }
 
     fn test_block(slot: u64, block_number: u64, num_txs: usize) -> Block {
