@@ -392,7 +392,6 @@ mod full_validation {
     use dugite_ledger::ledger_seq::LedgerSeq;
     use dugite_ledger::utxo::UtxoSet;
     use dugite_ledger::validation::{validate_transaction_with_context, ValidationError};
-    use dugite_primitives::address::ByronAddress;
     use dugite_primitives::transaction::VKeyWitness;
 
     const GOV_DEPOSIT: u64 = 1_000_000;
@@ -426,11 +425,17 @@ mod full_validation {
         }
     }
 
-    fn byron_out(lovelace: u64) -> TransactionOutput {
+    /// The key that owns every seed input and every change output. Each transaction carries
+    /// its witness (see [`build`]), so the seed inputs are spent by a real key-hash address.
+    fn funder() -> Signer {
+        Signer::new(0x64)
+    }
+
+    fn funded_out(lovelace: u64) -> TransactionOutput {
         TransactionOutput {
-            // Byron payload: no witness is required to spend it.
-            address: Address::Byron(ByronAddress {
-                payload: vec![0x82, 0x00, 0x01],
+            address: Address::Enterprise(EnterpriseAddress {
+                network: NetworkId::Mainnet,
+                payment: funder().cred(),
             }),
             value: Value::lovelace(lovelace),
             datum: OutputDatum::None,
@@ -473,7 +478,9 @@ mod full_validation {
             hash,
             body: TransactionBody {
                 inputs: vec![seed(spec.tag)],
-                outputs: vec![byron_out((INPUT_AMOUNT as i64 - FEE as i64 - total) as u64)],
+                outputs: vec![funded_out(
+                    (INPUT_AMOUNT as i64 - FEE as i64 - total) as u64,
+                )],
                 fee: Lovelace(FEE),
                 certificates: spec.certs,
                 proposal_procedures: spec.proposals,
@@ -481,7 +488,9 @@ mod full_validation {
                 ..Default::default()
             },
             witness_set: TransactionWitnessSet {
-                vkey_witnesses: spec.signers.iter().map(|s| s.witness(&hash)).collect(),
+                vkey_witnesses: std::iter::once(funder().witness(&hash))
+                    .chain(spec.signers.iter().map(|s| s.witness(&hash)))
+                    .collect(),
                 native_scripts: vec![],
                 bootstrap_witnesses: vec![],
                 plutus_v1_scripts: vec![],
@@ -550,7 +559,7 @@ mod full_validation {
                 ledger
                     .utxo
                     .utxo_set
-                    .insert(seed(tag), byron_out(INPUT_AMOUNT));
+                    .insert(seed(tag), funded_out(INPUT_AMOUNT));
             }
             let (a, b, r) = (Signer::new(0x61), Signer::new(0x62), Signer::new(0x63));
             // The proposal's return account must be registered (PV >= 10).
