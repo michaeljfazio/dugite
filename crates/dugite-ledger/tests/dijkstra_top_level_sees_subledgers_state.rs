@@ -876,10 +876,12 @@ fn a_sub_tx_may_direct_deposit_to_an_account_its_own_certs_registered() {
 /// level deregisters it. The account holds the deposit by the time CERTS runs:
 /// `StakeKeyHasNonZeroAccountBalanceDELEG`.
 fn deposit_then_dereg() -> Transaction {
+    // Haskell-balanced: the sub-tx spends 5, pays the 2 deposit and funds the 1 ADA
+    // direct deposit, so its output is 2.
     let a = with_direct_deposit(
         sub(
             A_INPUT,
-            vec![recipient(5 * ADA - KEY_DEPOSIT)],
+            vec![recipient(5 * ADA - KEY_DEPOSIT - ADA)],
             vec![reg(KEY_DEPOSIT)],
         ),
         ADA,
@@ -911,4 +913,66 @@ fn deregistering_an_account_a_sub_tx_direct_deposited_to_is_refused_by_apply() {
         err.contains("has non-zero balance (1000000 lovelace)"),
         "got: {err}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Direct deposits are produced value (`Dijkstra/UTxO.hs:115-117, 140-145`)
+// ---------------------------------------------------------------------------
+
+/// The sub-tx registers the credential and direct-deposits `deposit` to it, spending 5
+/// and outputting `out`. Funded when out + 2 (key deposit) + deposit = 5.
+fn deposit_batch(out: u64, deposit: u64) -> Transaction {
+    let a = with_direct_deposit(
+        sub(A_INPUT, vec![recipient(out)], vec![reg(KEY_DEPOSIT)]),
+        deposit,
+    );
+    batch(TOP_INPUT, vec![recipient(8 * ADA)], vec![], vec![a])
+}
+
+/// Creates 1 ADA from nothing: the account gains 1 ADA, the batch gives nothing up.
+#[test]
+fn an_unfunded_direct_deposit_is_refused() {
+    let tx = deposit_batch(5 * ADA - KEY_DEPOSIT, ADA);
+    let err = phase1(NOTHING, &tx).expect_err("Phase 1 must refuse");
+    eprintln!("unfunded direct deposit in Phase 1: {err}");
+    assert!(err.contains("ValueNotConserved"), "got: {err}");
+    let err = refused_by_apply(NOTHING, tx, "an unfunded direct deposit creates ADA");
+    assert!(err.contains("Value not conserved"), "got: {err}");
+}
+
+#[test]
+fn a_funded_direct_deposit_is_accepted() {
+    let tx = deposit_batch(5 * ADA - KEY_DEPOSIT - ADA, ADA);
+    phase1(NOTHING, &tx).unwrap_or_else(|e| panic!("Phase 1 must accept, got: {e}"));
+    let ledger = apply(NOTHING, tx).unwrap_or_else(|e| panic!("must apply, got: {e}"));
+    assert_eq!(
+        ledger.certs.reward_accounts.get(&cred_key()),
+        Some(&Lovelace(ADA))
+    );
+}
+
+// ---------------------------------------------------------------------------
+// A phase-2-invalid top level runs no ENTITIES (`Rules/Ledger.hs:423, 466`)
+// ---------------------------------------------------------------------------
+
+/// A zero withdrawal from an account that is not registered anywhere, `is_valid = false`:
+/// Haskell runs only UTXOW for it, so the withdrawal is never examined.
+#[test]
+fn phase1_accepts_a_zero_withdrawal_of_a_phase2_invalid_tx() {
+    let mut tx = build(TransactionBody {
+        inputs: vec![txin(TOP_INPUT)],
+        outputs: vec![recipient(8 * ADA)],
+        fee: Lovelace(FEE),
+        withdrawals: BTreeMap::from([(reward_addr(), Lovelace(0))]),
+        sub_transactions: vec![sub(A_INPUT, vec![recipient(5 * ADA)], vec![])],
+        ..Default::default()
+    });
+    tx.is_valid = false;
+    if let Err(err) = phase1(NOTHING, &tx) {
+        assert!(
+            !err.contains("WithdrawalsMissingAccounts")
+                && !err.contains("WithdrawalsExceedAccountBalance"),
+            "ENTITIES does not run for an is_valid = false tx: {err}"
+        );
+    }
 }

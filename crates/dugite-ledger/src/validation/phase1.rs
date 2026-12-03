@@ -919,6 +919,7 @@ pub(super) fn dijkstra_batch_balance(
         certificates: &'a [Certificate],
         mint: &'a BTreeMap<dugite_primitives::hash::PolicyId, BTreeMap<AssetName, i64>>,
         donation: Option<Lovelace>,
+        direct_deposits: &'a BTreeMap<Vec<u8>, Lovelace>,
         proposals: usize,
     }
 
@@ -930,6 +931,7 @@ pub(super) fn dijkstra_batch_balance(
         certificates: &body.certificates,
         mint: &body.mint,
         donation: body.donation,
+        direct_deposits: &body.direct_deposits,
         proposals: body.proposal_procedures.len(),
     }];
     for sub in &body.sub_transactions {
@@ -940,6 +942,7 @@ pub(super) fn dijkstra_batch_balance(
             certificates: &sub.certificates,
             mint: &sub.mint,
             donation: sub.donation,
+            direct_deposits: &sub.direct_deposits,
             proposals: sub.proposal_procedures.len(),
         });
     }
@@ -995,6 +998,14 @@ pub(super) fn dijkstra_batch_balance(
             }
         }
         produced += level.donation.map(|d| d.0 as u128).unwrap_or(0);
+        // `localProducedValue` adds `fold directDeposits` (cardano-ledger 95b369053fd3,
+        // `Dijkstra/UTxO.hs:140-145`), summed over every level by `dijkstraProducedValue`
+        // (L115-117): a direct deposit moves lovelace from the batch into an account.
+        produced += level
+            .direct_deposits
+            .values()
+            .map(|l| l.0 as u128)
+            .sum::<u128>();
         produced += level.proposals as u128 * params.gov_action_deposit.0 as u128;
     }
 
@@ -1228,6 +1239,12 @@ pub(super) fn dijkstra_batch_withdrawals(
     let Some(accounts) = reward_accounts else {
         return;
     };
+    // The account checks below are ENTITIES', which runs only for a `Phase2Valid`
+    // top level (cardano-ledger 95b369053fd3, `Rules/Ledger.hs:423`, else branch
+    // L466). An `is_valid = false` transaction withdraws nothing.
+    if !tx.is_valid {
+        return;
+    }
     // `validateWithdrawalsAgainstOriginalAccounts` (cardano-ledger 95b369053fd3,
     // `Rules/Entities.hs:291`; normal mode `checkNonLegacy`, L364-374, via
     // `categorizeWithdrawals`, `State/Account.hs:236-262`): a TOP-LEVEL withdrawal
