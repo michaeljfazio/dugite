@@ -31,16 +31,17 @@ pub(crate) fn handle_filtered_delegations(
     match filter_creds {
         None => QueryResult::StakeAddressInfo(state.stake_addresses.clone()),
         Some(creds) => {
-            // `StakeAddressSnapshot` does not carry the credential
-            // discriminator, so the match is on the hash alone. Distinguishing
-            // them would need a blake2b-224 collision between a key hash and a
-            // script hash, which is a cryptographic break rather than a wire
-            // case, but the discriminator is still *parsed* and validated so a
-            // malformed credential cannot slip through as a bare hash.
+            // `Map.restrictKeys` over `Credential`: the match is on the
+            // discriminator AND the hash, so asking for a key credential does
+            // not return the script account with the same 28 bytes.
             let filtered = state
                 .stake_addresses
                 .iter()
-                .filter(|s| creds.iter().any(|(_, h)| h == &s.credential_hash))
+                .filter(|s| {
+                    creds
+                        .iter()
+                        .any(|(t, h)| *t == s.credential_type && h == &s.credential_hash)
+                })
                 .cloned()
                 .collect();
             QueryResult::StakeAddressInfo(filtered)
@@ -975,11 +976,13 @@ mod tests {
             stake_addresses: vec![
                 StakeAddressSnapshot {
                     credential_hash: vec![0xAA; 28],
+                    credential_type: 0,
                     delegated_pool: Some(vec![1u8; 28]),
                     reward_balance: 1_000_000,
                 },
                 StakeAddressSnapshot {
                     credential_hash: vec![0xBB; 28],
+                    credential_type: 0,
                     delegated_pool: None,
                     reward_balance: 0,
                 },
@@ -1020,11 +1023,13 @@ mod tests {
             stake_addresses: vec![
                 StakeAddressSnapshot {
                     credential_hash: vec![0xAA; 28],
+                    credential_type: 0,
                     delegated_pool: Some(vec![1u8; 28]),
                     reward_balance: 1_000_000,
                 },
                 StakeAddressSnapshot {
                     credential_hash: vec![0xBB; 28],
+                    credential_type: 0,
                     delegated_pool: None,
                     reward_balance: 0,
                 },

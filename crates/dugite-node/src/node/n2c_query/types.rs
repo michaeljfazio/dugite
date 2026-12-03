@@ -993,8 +993,11 @@ pub struct DRepSnapshot {
     pub anchor_hash: Option<Vec<u8>>,
     /// Epoch when this DRep expires (drepExpiry)
     pub expiry_epoch: u64,
-    /// Delegator credential hashes
-    pub delegator_hashes: Vec<Vec<u8>>,
+    /// `drepDelegs :: Set (Credential Staking)` — each delegator as
+    /// `(credential_type, hash28)`, `0` = KeyHashObj, `1` = ScriptHashObj.
+    /// The TYPE is carried, not just the hash: a script stake credential is
+    /// `[1, hash]` on the wire and sorts BEFORE every key credential.
+    pub delegators: Vec<(u8, Vec<u8>)>,
 }
 
 /// Snapshot of Conway governance state for array(7) CBOR encoding.
@@ -1139,6 +1142,8 @@ pub struct GovActionId {
 #[derive(Debug, Clone)]
 pub struct StakeAddressSnapshot {
     pub credential_hash: Vec<u8>,
+    /// Credential type: 0 = KeyHashObj, 1 = ScriptHashObj.
+    pub credential_type: u8,
     pub delegated_pool: Option<Vec<u8>>,
     pub reward_balance: u64,
 }

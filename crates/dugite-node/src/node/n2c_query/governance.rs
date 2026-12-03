@@ -581,7 +581,7 @@ mod tests {
                     anchor_url: Some("https://example.com".to_string()),
                     anchor_hash: Some(vec![0xBB; 32]),
                     expiry_epoch: 200,
-                    delegator_hashes: vec![],
+                    delegators: vec![],
                 },
                 DRepSnapshot {
                     credential_hash: vec![0xCC; 28],
@@ -590,7 +590,7 @@ mod tests {
                     anchor_url: None,
                     anchor_hash: None,
                     expiry_epoch: 300,
-                    delegator_hashes: vec![vec![0xDD; 28]],
+                    delegators: vec![(0, vec![0xDD; 28])],
                 },
             ],
             ..NodeStateSnapshot::default()
@@ -625,7 +625,7 @@ mod tests {
                     anchor_url: None,
                     anchor_hash: None,
                     expiry_epoch: 200,
-                    delegator_hashes: vec![],
+                    delegators: vec![],
                 },
                 DRepSnapshot {
                     credential_hash: vec![0xCC; 28],
@@ -634,7 +634,7 @@ mod tests {
                     anchor_url: None,
                     anchor_hash: None,
                     expiry_epoch: 300,
-                    delegator_hashes: vec![],
+                    delegators: vec![],
                 },
             ],
             ..NodeStateSnapshot::default()
