@@ -9,8 +9,11 @@
 //! This scans the non-test source of the verdict-bearing crates for `env::var("NAME")` /
 //! `env::var_os("NAME")` and compares the names with `REVIEWED` in both directions: a new read
 //! fails the test until someone classifies it here, and a removed read fails it until it is
-//! dropped. A file is scanned up to its first `#[cfg(test)] mod`, and `tests.rs` /
-//! `*_tests.rs` files are skipped.
+//! dropped. Comments and the bodies of inline `#[cfg(test)] mod { ... }` blocks are not scanned
+//! (production code AFTER an inline test module still is), and `tests.rs` / `*_tests.rs` files
+//! are skipped. A read whose argument is not a string literal (`env::var(SOME_CONST)`) cannot
+//! be classified by name, so it fails the test unless its file is in
+//! `CONST_NAMED_DIAGNOSTICS`.
 //!
 //! Categories:
 //! * `Diagnostic`: output only (dump directories, timing, traces, logging); no effect on a
@@ -96,34 +99,189 @@ fn rust_files(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn names_in(src: &str) -> Vec<String> {
-    let mut names = Vec::new();
-    // Non-test part of the file only: up to the first `#[cfg(test)] mod ...` (a lone
-    // `#[cfg(test)] use ...` near the top of a file does not end the production code).
-    let mut end = src.len();
-    for (i, _) in src.match_indices("#[cfg(test)]") {
-        if src[i + "#[cfg(test)]".len()..]
-            .trim_start()
-            .starts_with("mod ")
-        {
-            end = i;
-            break;
+/// `src` with comments blanked and every inline `#[cfg(test)] mod NAME { ... }` body removed.
+/// String, raw-string and char literals are kept and skipped over, so a brace or `//` inside
+/// one does not confuse the scan.
+fn production_code(src: &str) -> String {
+    let b = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    // Copy one literal starting at `i` (b[i] is its opening quote or `r`), returning its end.
+    let literal_end = |i: usize| -> usize {
+        if b[i] == b'r' {
+            let mut j = i + 1;
+            let mut hashes = 0;
+            while b[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            j += 1; // opening quote
+            loop {
+                if b[j] == b'"'
+                    && b[j + 1..]
+                        .iter()
+                        .take(hashes)
+                        .filter(|c| **c == b'#')
+                        .count()
+                        == hashes
+                {
+                    return j + 1 + hashes;
+                }
+                j += 1;
+            }
+        }
+        let quote = b[i];
+        let mut j = i + 1;
+        while b[j] != quote {
+            if b[j] == b'\\' {
+                j += 1;
+            }
+            j += 1;
+        }
+        j + 1
+    };
+    // Is b[i..] the start of a char literal (and not a lifetime)?
+    let is_char = |i: usize| -> bool {
+        if b.get(i + 1) == Some(&b'\\') {
+            return true;
+        }
+        let rest = &src[i + 1..];
+        let mut cs = rest.char_indices();
+        matches!((cs.next(), cs.next()), (Some(_), Some((_, '\''))))
+    };
+    let is_raw = |i: usize| -> bool {
+        b[i] == b'r'
+            && {
+                let ident = |k: usize| b[k].is_ascii_alphanumeric() || b[k] == b'_';
+                // `r"`, or the byte form `br"`.
+                i == 0 || !ident(i - 1) || (b[i - 1] == b'b' && (i == 1 || !ident(i - 2)))
+            }
+            && matches!(b.get(i + 1), Some(b'"') | Some(b'#'))
+            && {
+                let mut j = i + 1;
+                while b.get(j) == Some(&b'#') {
+                    j += 1;
+                }
+                b.get(j) == Some(&b'"')
+            }
+    };
+    while i < b.len() {
+        if src[i..].starts_with("//") {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+        } else if src[i..].starts_with("/*") {
+            let mut depth = 0;
+            while i < b.len() {
+                if src[i..].starts_with("/*") {
+                    depth += 1;
+                    i += 2;
+                } else if src[i..].starts_with("*/") {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            out.push(' ');
+        } else if b[i] == b'"' || is_raw(i) || (b[i] == b'\'' && is_char(i)) {
+            let end = literal_end(i);
+            out.push_str(&src[i..end]);
+            i = end;
+        } else if src[i..].starts_with("#[cfg(test)]") && {
+            let after = src[i + "#[cfg(test)]".len()..].trim_start();
+            after.starts_with("mod ") && {
+                let semi = after.find(';');
+                let brace = after.find('{');
+                matches!((brace, semi), (Some(br), Some(se)) if br < se)
+                    || (brace.is_some() && semi.is_none())
+            }
+        } {
+            // Skip the attribute, `mod NAME`, and the balanced `{ ... }` body.
+            while b[i] != b'{' {
+                i += 1;
+            }
+            let mut depth = 0;
+            while i < b.len() {
+                if src[i..].starts_with("//") {
+                    while i < b.len() && b[i] != b'\n' {
+                        i += 1;
+                    }
+                    continue;
+                }
+                if b[i] == b'"' || is_raw(i) || (b[i] == b'\'' && is_char(i)) {
+                    i = literal_end(i);
+                    continue;
+                }
+                if b[i] == b'{' {
+                    depth += 1;
+                } else if b[i] == b'}' {
+                    depth -= 1;
+                    if depth == 0 {
+                        i += 1;
+                        break;
+                    }
+                }
+                i += 1;
+            }
+        } else {
+            let ch = src[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
         }
     }
-    let body = &src[..end];
+    out
+}
+
+/// The `env::var` / `env::var_os` reads in `code`: the literal names, and the text of every
+/// argument that is not a string literal.
+fn reads_in(code: &str) -> (Vec<String>, Vec<String>) {
+    let mut names = Vec::new();
+    let mut non_literal = Vec::new();
     for call in ["env::var(", "env::var_os("] {
-        let mut rest = body;
+        let mut rest = code;
         while let Some(i) = rest.find(call) {
             rest = &rest[i + call.len()..];
             let arg = rest.trim_start();
-            if let Some(lit) = arg.strip_prefix('"') {
-                if let Some(end) = lit.find('"') {
-                    names.push(lit[..end].to_string());
+            match arg.strip_prefix('"') {
+                Some(lit) => {
+                    if let Some(end) = lit.find('"') {
+                        names.push(lit[..end].to_string());
+                    }
+                }
+                None => {
+                    let end = arg.find(')').unwrap_or(arg.len()).min(60);
+                    non_literal.push(arg[..end].to_string());
                 }
             }
         }
     }
-    names
+    (names, non_literal)
+}
+
+/// The scanner itself: a read after an inline test module is seen, reads inside one (and in
+/// comments and strings) are not, and a non-literal argument is reported.
+#[test]
+fn the_scanner_sees_production_code_after_an_inline_test_module() {
+    let src = r##"
+fn a() { std::env::var("BEFORE"); }
+// std::env::var("IN_A_COMMENT");
+/* std::env::var("IN_A_BLOCK_COMMENT") */
+#[cfg(test)]
+mod tests {
+    fn t() { let _ = '{'; let s = "}"; let r = r#"}"#; std::env::var("IN_TESTS"); }
+}
+fn b<'a>(x: &'a str) { std::env::var("AFTER"); std::env::var_os(SOME_CONST); }
+#[cfg(test)]
+mod other_tests;
+fn c() { std::env::var("AFTER_FILE_MODULE"); }
+"##;
+    let (names, non_literal) = reads_in(&production_code(src));
+    assert_eq!(names, vec!["BEFORE", "AFTER", "AFTER_FILE_MODULE"]);
+    assert_eq!(non_literal, vec!["SOME_CONST"]);
 }
 
 #[test]
@@ -131,6 +289,7 @@ fn every_env_var_read_on_a_validation_path_is_reviewed() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut found = std::collections::BTreeSet::new();
     let mut production_source = String::new();
+    let mut unclassifiable = Vec::new();
     for c in CRATES {
         let mut files = Vec::new();
         rust_files(&root.join(c).join("src"), &mut files);
@@ -139,13 +298,23 @@ fn every_env_var_read_on_a_validation_path_is_reviewed() {
             if name == "tests.rs" || name.ends_with("_tests.rs") {
                 continue;
             }
-            let src = std::fs::read_to_string(&f).unwrap();
-            for n in names_in(&src) {
-                found.insert(n);
+            let code = production_code(&std::fs::read_to_string(&f).unwrap());
+            let (names, non_literal) = reads_in(&code);
+            found.extend(names);
+            if !CONST_NAMED_DIAGNOSTICS.contains(&name.as_str()) {
+                for arg in non_literal {
+                    unclassifiable.push(format!("{}: env::var({arg})", f.display()));
+                }
             }
-            production_source.push_str(&src);
+            production_source.push_str(&code);
         }
     }
+    assert!(
+        unclassifiable.is_empty(),
+        "environment read(s) whose name is not a string literal, so this scan cannot classify \
+         them: {unclassifiable:#?}. Read the variable by its literal name, or (for a dump-only \
+         module) add the file to CONST_NAMED_DIAGNOSTICS"
+    );
     let reviewed: std::collections::BTreeSet<String> =
         REVIEWED.iter().map(|(n, _)| n.to_string()).collect();
     let unreviewed: Vec<_> = found.difference(&reviewed).collect();
