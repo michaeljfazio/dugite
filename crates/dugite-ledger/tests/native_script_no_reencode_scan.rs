@@ -23,9 +23,12 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ),
     (
         "dugite-serialization/src/encode/transaction.rs",
-        3,
-        "the import, and witness-set / auxiliary-data writers for locally built values; a \
-         decoded transaction keeps its wire bytes (raw_cbor, raw_witness_cbor)",
+        4,
+        "the import, and witness-set / auxiliary-data writers for locally built values (the \
+         Alonzo tag(259) aux map, and the Allegra/Mary [metadata, [* script]] aux record); a \
+         decoded transaction keeps its wire bytes (raw_cbor, raw_witness_cbor), and a decoded \
+         aux keeps its own (AuxiliaryData::raw_cbor), which the block aux segment writes \
+         verbatim",
     ),
     (
         "dugite-serialization/src/encode/rules.rs",
