@@ -6164,7 +6164,10 @@ mod forecast_park_tests {
         let view = crate::node::ledger_view::LedgerView::from_state(&state);
         let peer: SocketAddr = "127.0.0.1:3001".parse().unwrap();
 
+        // "allegra" is the Mary fixture: the repository has no real Allegra block, and the
+        // header formats are the same.
         let header_of = |name: &str| -> Vec<u8> {
+            let name = if name == "allegra" { "mary" } else { name };
             let path = format!(
                 "{}/../dugite-serialization/tests/test_vectors/{name}.hex",
                 env!("CARGO_MANIFEST_DIR")
@@ -6188,9 +6191,10 @@ mod forecast_park_tests {
             buf
         };
 
-        // Wire HFC indices: 1 Shelley, 3 Mary, 4 Alonzo, 5 Babbage, 6 Conway.
+        // Wire HFC indices: 1 Shelley, 2 Allegra, 3 Mary, 4 Alonzo, 5 Babbage, 6 Conway.
         for (name, wire) in [
             ("shelley", 1u64),
+            ("allegra", 2),
             ("mary", 3),
             ("alonzo", 4),
             ("babbage", 5),
