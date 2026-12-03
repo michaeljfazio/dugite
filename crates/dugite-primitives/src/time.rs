@@ -302,8 +302,10 @@ mod tests {
         assert_eq!(ok("0.1"), Ok(100_000));
         assert_eq!(ok("2E-1"), Ok(200_000));
         assert_eq!(ok("0.25"), Ok(250_000));
-        // 0.29 is 0.28999999999999998 as an f64: exact parsing keeps 290 ms.
         assert_eq!(ok("0.29"), Ok(290_000));
+        // 1.001 is 1.00099999999999988987 as an f64, so `(f * 1e6) as u64` is 1 000 999 µs;
+        // exact parsing keeps 1001 ms.
+        assert_eq!(ok("1.001"), Ok(1_001_000));
         assert_eq!(ok("0.001"), Ok(1_000));
         // Digits below a microsecond are floored (`Fixed`'s fromRational), not rounded.
         assert_eq!(ok("0.2000009"), Ok(200_000));
