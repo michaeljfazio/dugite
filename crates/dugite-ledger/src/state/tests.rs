@@ -8454,6 +8454,9 @@ fn test_pool_retirement_at_scheduled_epoch() {
         metadata_hash: None,
     };
     Arc::make_mut(&mut state.certs.pool_params).insert(pool_id, pool_reg);
+    // The deposit the pool paid at registration; POOLREAP refunds this stored
+    // amount, and a pool without one is corrupt state.
+    state.certs.pool_deposits.insert(pool_id, 500_000_000);
 
     // Register the operator's reward account so pool deposit refund goes there
     // (unregistered accounts have their refund sent to treasury per Haskell POOLREAP).
@@ -16510,6 +16513,255 @@ fn test_haskell_import_records_a_zero_deposit_for_a_registered_account() {
         "every imported account holds a deposit entry"
     );
     assert_eq!(state.certs.total_stake_key_deposits, 2_000_000);
+}
+
+// ── Pool deposit: stored at registration, refunded at retirement ─────────────
+//
+// Haskell keeps the pool deposit in the pool's own state (`spsDeposit`) and
+// POOLREAP refunds that stored amount (`Shelley/Rules/PoolReap.hs`,
+// cardano-ledger 95b369053fd3), never the current `ppPoolDeposit`.
+
+/// The reward address `make_pool_registration_block` gives its pools.
+fn pool_reap_test_reward_account() -> Vec<u8> {
+    vec![0xe0u8; 29]
+}
+
+/// A chain state with 1000-slot epochs, ready for `apply_block` to cross a
+/// boundary without the stake-rebuild or RUPD machinery interfering.
+fn pool_reap_test_state() -> LedgerState {
+    let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
+    state.epoch_length = 1000;
+    state.shelley_transition_epoch = 0;
+    state.byron_epoch_length = 0;
+    state.epochs.needs_stake_rebuild = false;
+    state.epochs.reserves = Lovelace(0);
+    state
+}
+
+/// A Haskell snapshot holding one pool that retires at epoch 1, with the given
+/// stored `spsDeposit`.
+fn haskell_state_with_retiring_pool(
+    pool_id: Hash28,
+    deposit: u64,
+) -> dugite_serialization::haskell_snapshot::types::HaskellLedgerState {
+    use dugite_serialization::haskell_snapshot::types::HaskellStakePoolState;
+    let params = ProtocolParameters::mainnet_defaults();
+    let mut hs = dugite_serialization::haskell_snapshot::minimal_haskell_state_for_test(
+        params.clone(),
+        params,
+    );
+    let pstate = &mut hs.new_epoch_state.cert_state.pstate;
+    pstate.stake_pools.insert(
+        pool_id,
+        HaskellStakePoolState {
+            vrf_hash: Hash32::ZERO,
+            pledge: 0,
+            cost: 340_000_000,
+            margin_num: 0,
+            margin_den: 1,
+            reward_account: pool_reap_test_reward_account(),
+            owners: vec![],
+            relays: vec![],
+            metadata: None,
+            deposit,
+        },
+    );
+    pstate.retirements.insert(pool_id, EpochNo(1));
+    hs
+}
+
+/// The reward balance of the pool's operator account.
+fn pool_reap_test_refund(state: &LedgerState) -> Lovelace {
+    let key = LedgerState::reward_account_to_hash(&pool_reap_test_reward_account());
+    state
+        .certs
+        .reward_accounts
+        .get(&key)
+        .copied()
+        .expect("the operator's reward account is registered")
+}
+
+/// Register the pool, schedule its retirement for epoch 1, then cross the
+/// epoch-1 boundary through `apply_block`.
+fn register_retire_and_cross(state: &mut LedgerState, pool_id: Hash28, change_param_to: u64) {
+    let b0 = make_pool_registration_block(1, 1, Hash32::ZERO, pool_id);
+    state
+        .apply_block(&b0, BlockValidationMode::ApplyOnly)
+        .unwrap();
+    retire_and_cross(state, *b0.hash(), pool_id, 1, change_param_to);
+}
+
+/// Schedule the pool's retirement for epoch 1 and cross the boundary.
+fn retire_and_cross(
+    state: &mut LedgerState,
+    prev: Hash32,
+    pool_id: Hash28,
+    block_no: u64,
+    change_param_to: u64,
+) {
+    let retire = make_certs_block(
+        2,
+        block_no + 1,
+        prev,
+        vec![Certificate::PoolRetirement {
+            pool_hash: pool_id,
+            epoch: 1,
+        }],
+    );
+    state
+        .apply_block(&retire, BlockValidationMode::ApplyOnly)
+        .unwrap();
+    // The governance-set parameter moves after the pool paid its deposit.
+    state.epochs.protocol_params.pool_deposit = Lovelace(change_param_to);
+    let key = LedgerState::reward_account_to_hash(&pool_reap_test_reward_account());
+    state.certs.reward_accounts.insert(key, Lovelace(0));
+    let cross = make_empty_block(1001, block_no + 2, *retire.hash());
+    state
+        .apply_block(&cross, BlockValidationMode::ApplyOnly)
+        .unwrap();
+}
+
+/// A pool refunds the deposit it PAID, not the `poolDeposit` current at
+/// retirement. Guards the existing certificate path through the real boundary.
+#[test]
+fn test_pool_reap_refunds_the_deposit_stored_at_registration() {
+    let mut state = pool_reap_test_state();
+    let pool_id = Hash28::from_bytes([0x61u8; 28]);
+    register_retire_and_cross(&mut state, pool_id, 1_000_000_000);
+    assert!(!state.certs.pool_params.contains_key(&pool_id));
+    assert_eq!(pool_reap_test_refund(&state), Lovelace(500_000_000));
+}
+
+/// A genesis pool is registered with the genesis `ppPoolDeposit`
+/// (`injectStakePools`, `Shelley/Transition.hs` L527-545) and so refunds that
+/// amount at retirement even after the parameter moves. dugite wrote no
+/// deposit for genesis pools, so the refund followed the current parameter.
+#[test]
+fn test_genesis_pool_records_the_genesis_pool_deposit_and_refunds_it() {
+    let mut state = pool_reap_test_state();
+    let pool_id = Hash28::from_bytes([0x62u8; 28]);
+    state.seed_genesis_pool(PoolRegistration {
+        pool_id,
+        vrf_keyhash: Hash32::ZERO,
+        pledge: Lovelace(0),
+        cost: Lovelace(340_000_000),
+        margin_numerator: 0,
+        margin_denominator: 1,
+        reward_account: pool_reap_test_reward_account(),
+        owners: vec![],
+        relays: vec![],
+        metadata_url: None,
+        metadata_hash: None,
+    });
+    assert_eq!(
+        state.certs.pool_deposits.get(&pool_id),
+        Some(&state.epochs.protocol_params.pool_deposit.0),
+        "a genesis pool holds the genesis pool deposit"
+    );
+    retire_and_cross(&mut state, Hash32::ZERO, pool_id, 0, 1_000_000_000);
+    assert!(!state.certs.pool_params.contains_key(&pool_id));
+    assert_eq!(pool_reap_test_refund(&state), Lovelace(500_000_000));
+}
+
+/// A Mithril-imported pool whose Haskell `spsDeposit` is 0 must keep that
+/// zero: the importer skipped it, so retirement refunded the current
+/// `ppPoolDeposit` (500 ADA) where Haskell refunds nothing.
+#[test]
+fn test_haskell_import_zero_deposit_pool_refunds_zero_at_retirement() {
+    let pool_id = Hash28::from_bytes([0x63u8; 28]);
+    let hs = haskell_state_with_retiring_pool(pool_id, 0);
+    let mut state = LedgerState::from_haskell_snapshot(&hs);
+    assert_eq!(
+        state.certs.pool_deposits.get(&pool_id),
+        Some(&0),
+        "an imported pool holds an entry for its zero deposit"
+    );
+    assert!(state.certs.pools_without_deposit().is_empty());
+    state.epoch_length = 1000;
+    state.shelley_transition_epoch = 0;
+    state.byron_epoch_length = 0;
+    state.epochs.needs_stake_rebuild = false;
+    state.epochs.reserves = Lovelace(0);
+    let key = LedgerState::reward_account_to_hash(&pool_reap_test_reward_account());
+    state.certs.reward_accounts.insert(key, Lovelace(0));
+    assert_eq!(state.epoch, EpochNo(0));
+    let cross = make_empty_block(1001, 1, Hash32::ZERO);
+    state
+        .apply_block(&cross, BlockValidationMode::ApplyOnly)
+        .unwrap();
+    assert!(!state.certs.pool_params.contains_key(&pool_id));
+    assert_eq!(pool_reap_test_refund(&state), Lovelace(0));
+}
+
+/// The import keeps a non-zero stored deposit that differs from the current
+/// parameter, and the pool refunds it.
+#[test]
+fn test_haskell_import_pool_refunds_its_stored_deposit() {
+    let pool_id = Hash28::from_bytes([0x64u8; 28]);
+    let hs = haskell_state_with_retiring_pool(pool_id, 123_000_000);
+    let mut state = LedgerState::from_haskell_snapshot(&hs);
+    state.epoch_length = 1000;
+    state.shelley_transition_epoch = 0;
+    state.byron_epoch_length = 0;
+    state.epochs.needs_stake_rebuild = false;
+    state.epochs.reserves = Lovelace(0);
+    let key = LedgerState::reward_account_to_hash(&pool_reap_test_reward_account());
+    state.certs.reward_accounts.insert(key, Lovelace(0));
+    let cross = make_empty_block(1001, 1, Hash32::ZERO);
+    state
+        .apply_block(&cross, BlockValidationMode::ApplyOnly)
+        .unwrap();
+    assert_eq!(pool_reap_test_refund(&state), Lovelace(123_000_000));
+}
+
+/// A retiring pool with no stored deposit is corrupt state. The boundary
+/// refuses it instead of crediting the current `ppPoolDeposit`.
+#[test]
+#[should_panic(expected = "holds no stored deposit")]
+fn test_pool_reap_without_a_stored_deposit_fails_closed() {
+    let mut state = pool_reap_test_state();
+    let pool_id = Hash28::from_bytes([0x65u8; 28]);
+    let b0 = make_pool_registration_block(1, 1, Hash32::ZERO, pool_id);
+    state
+        .apply_block(&b0, BlockValidationMode::ApplyOnly)
+        .unwrap();
+    state.certs.pool_deposits.remove(&pool_id);
+    retire_and_cross(&mut state, *b0.hash(), pool_id, 1, 500_000_000);
+}
+
+/// A legacy snapshot (Mithril import that skipped zero deposits) holds a pool
+/// with no deposit entry. Its Haskell deposit is 0, so load repairs the entry
+/// to 0 instead of refusing the snapshot.
+#[test]
+fn test_snapshot_load_repairs_a_missing_pool_deposit_entry_to_zero() {
+    let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
+    let held = Hash28::from_bytes([0x66u8; 28]);
+    let bare = Hash28::from_bytes([0x67u8; 28]);
+    let reg = |pool_id| PoolRegistration {
+        pool_id,
+        vrf_keyhash: Hash32::ZERO,
+        pledge: Lovelace(0),
+        cost: Lovelace(340_000_000),
+        margin_numerator: 0,
+        margin_denominator: 1,
+        reward_account: pool_reap_test_reward_account(),
+        owners: vec![],
+        relays: vec![],
+        metadata_url: None,
+        metadata_hash: None,
+    };
+    let pool_params = Arc::make_mut(&mut state.certs.pool_params);
+    pool_params.insert(held, reg(held));
+    pool_params.insert(bare, reg(bare));
+    state.certs.pool_deposits.insert(held, 500_000_000);
+    assert_eq!(state.certs.pools_without_deposit(), vec![bare]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy-pool.snap");
+    state.save_snapshot(&path).unwrap();
+    let loaded = LedgerState::load_snapshot(&path).expect("a legacy snapshot loads");
+    assert!(loaded.certs.pools_without_deposit().is_empty());
+    assert_eq!(loaded.certs.pool_deposits.get(&bare), Some(&0));
+    assert_eq!(loaded.certs.pool_deposits.get(&held), Some(&500_000_000));
 }
 
 // Removed: `test_snapshot_migration_populates_deposit_maps` exercised the

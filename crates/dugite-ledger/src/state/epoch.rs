@@ -433,12 +433,7 @@ impl LedgerState {
                 // Haskell's POOLREAP which filters delegations to retired pools:
                 //   adjustedDelegs = Map.filter (\pid -> pid `Set.notMember` retired) delegs
                 if let Some(pool_reg) = Arc::make_mut(&mut self.certs.pool_params).remove(pool_id) {
-                    let pool_deposit = self
-                        .certs
-                        .pool_deposits
-                        .remove(pool_id)
-                        .map(Lovelace)
-                        .unwrap_or(self.epochs.protocol_params.pool_deposit);
+                    let pool_deposit = Lovelace(self.certs.take_pool_deposit(pool_id));
                     let op_key = Self::reward_account_to_hash(&pool_reg.reward_account);
                     // Refund deposit: if the reward account is registered, refund to it.
                     // If unregistered, refund goes to treasury (matching Haskell's POOLREAP

@@ -823,11 +823,7 @@ impl EraRules for ShelleyRules {
             }
             for pool_id in &retiring_pools {
                 if let Some(pool_reg) = Arc::make_mut(&mut certs.pool_params).remove(pool_id) {
-                    let pool_deposit = certs
-                        .pool_deposits
-                        .remove(pool_id)
-                        .map(Lovelace)
-                        .unwrap_or(epochs.protocol_params.pool_deposit);
+                    let pool_deposit = Lovelace(certs.take_pool_deposit(pool_id));
                     let op_key = reward_account_to_hash(&pool_reg.reward_account);
                     if certs.reward_accounts.contains_key(&op_key) {
                         *certs.reward_accounts.entry(op_key).or_insert(Lovelace(0)) += pool_deposit;
