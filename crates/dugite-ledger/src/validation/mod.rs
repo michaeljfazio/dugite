@@ -4332,6 +4332,33 @@ pub fn validate_transaction_with_pools(
                     errors.push(ValidationError::StakeKeyNotRegisteredForDeregistration {
                         credential_hash: key.to_hex(),
                     });
+                } else if let (
+                    dugite_primitives::transaction::Certificate::ConwayStakeDeregistration {
+                        refund,
+                        ..
+                    },
+                    Some(deposits),
+                    false,
+                ) = (
+                    cert,
+                    stake_key_deposits,
+                    // Registered EARLIER IN THIS TX: stored with `ppKeyDeposit`
+                    // and checked by Rule 1g.
+                    in_tx_registered.contains(&key),
+                ) {
+                    // `ConwayUnRegCert` compares the declared refund with the
+                    // deposit held IN the registered account
+                    // (`Deleg.hs` L245-251, cardano-ledger 95b369053fd3), which
+                    // every registered account has. dugite keeps deposits in a
+                    // second map, so a registered credential with no entry has no
+                    // refund to compare with; failing open there let any declared
+                    // refund through. Fail closed (#1514).
+                    if params.protocol_version_major >= 9 && !deposits.contains_key(&key) {
+                        errors.push(ValidationError::StakeDeregistrationRefundMismatch {
+                            declared: refund.0,
+                            expected: 0,
+                        });
+                    }
                 }
                 in_tx_deregistered.insert(key);
                 in_tx_registered.remove(&key);

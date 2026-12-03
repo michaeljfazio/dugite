@@ -141,6 +141,31 @@ pub struct CertSubState {
     pub pending_mir_delta_treasury: i128,
 }
 
+impl CertSubState {
+    /// Registered stake credentials that hold no `stake_key_deposits` entry.
+    ///
+    /// Haskell keeps the deposit INSIDE the account entry
+    /// (`ConwayAccountState`: every constructor carries "Deposit amount that
+    /// was left when staking credential was registered",
+    /// `Cardano/Ledger/Conway/State/Account.hs`, cardano-ledger 95b369053fd3),
+    /// so a registered account without one cannot be represented. dugite
+    /// splits the two into `reward_accounts` and `stake_key_deposits`, and
+    /// every refund check reads the deposit from the second; an account
+    /// missing from it would let a declared refund go unchecked. Every
+    /// registration path writes both, so a non-empty result means the state is
+    /// corrupt.
+    pub fn accounts_without_deposit(&self) -> Vec<Hash32> {
+        let mut missing: Vec<Hash32> = self
+            .reward_accounts
+            .keys()
+            .filter(|k| !self.stake_key_deposits.contains_key(*k))
+            .copied()
+            .collect();
+        missing.sort();
+        missing
+    }
+}
+
 /// Governance state: proposals, votes, DReps, committee.
 #[derive(Debug, Clone)]
 pub struct GovSubState {
