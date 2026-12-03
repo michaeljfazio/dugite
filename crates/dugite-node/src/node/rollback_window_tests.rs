@@ -512,6 +512,123 @@ async fn c3_same_epoch_snapshot_order() {
     assert_eq!(s, format!("Adopted slot={}", slots[1]));
 }
 
+/// A snapshot written before every pool recorded its deposit comes back
+/// through the rollback slow path (`adopt_paired_snapshot`), which installs it
+/// into the live ledger without going through startup. The missing deposits
+/// must be repaired there too (a genesis pool: the genesis `poolDeposit`; any
+/// other pool: 0), or the next retirement of such a pool fails closed in the
+/// middle of a fork switch.
+#[tokio::test(flavor = "multi_thread")]
+async fn adopt_paired_snapshot_repairs_missing_pool_deposits() {
+    use dugite_ledger::state::PoolRegistration;
+    use dugite_primitives::hash::Hash28;
+    use dugite_primitives::time::EpochNo;
+    use dugite_primitives::value::Lovelace;
+    use std::sync::Arc;
+
+    let storage = lsm_storage();
+    std::env::set_var("DUGITE_VOLATILE_RETAIN", "2");
+    let mut h = Harness::new_with(PV, 2, storage.clone()).await;
+    let mut tip = h.bootstrap(Era::Conway, PV).await;
+    let mut block_no = 1;
+    while h
+        .node
+        .chain_db
+        .read()
+        .await
+        .get_immutable_tip_point()
+        .is_none()
+    {
+        block_no += 1;
+        tip = extend(&mut h, tip.0 + 1, block_no, tip.1).await;
+        h.node.run_background_maintenance().await;
+    }
+
+    // The genesis registers one pool; the ledger holds that pool and an
+    // imported one, neither with a deposit entry, and a current
+    // `poolDeposit` that matches neither true value.
+    let genesis_pool = Hash28::from_bytes([0x71; 28]);
+    let imported_pool = Hash28::from_bytes([0x72; 28]);
+    let genesis_deposit = {
+        let genesis = h.node.shelley_genesis.as_mut().expect("a Shelley genesis");
+        genesis.staking = Some(
+            serde_json::from_value(serde_json::json!({
+                "pools": { genesis_pool.to_hex(): {
+                    "cost": 340000000, "margin": 0.0, "metadata": null, "owners": [],
+                    "pledge": 0,
+                    "publicKey": "62d546a35e1be66a2b06e29558ef33f4222f1c466adbb59b52d800964d4e60ec",
+                    "relays": [],
+                    "rewardAccount": {
+                        "credential": { "keyHash": "00000000000000000000000000000099" },
+                        "network": "Testnet"
+                    }
+                } },
+                "stake": {}
+            }))
+            .unwrap(),
+        );
+        genesis.protocol_params.pool_deposit
+    };
+    assert_ne!(genesis_deposit, 0);
+    let reg = |pool_id, byte: u8| PoolRegistration {
+        pool_id,
+        vrf_keyhash: Hash32::from_bytes([byte; 32]),
+        pledge: Lovelace(0),
+        cost: Lovelace(340_000_000),
+        margin_numerator: 0,
+        margin_denominator: 1,
+        reward_account: vec![byte; 29],
+        owners: vec![],
+        relays: vec![],
+        metadata_url: None,
+        metadata_hash: None,
+    };
+    {
+        let mut ls = h.node.ledger_state.write().await;
+        ls.epochs.protocol_params.pool_deposit = Lovelace(genesis_deposit + 400_000_000);
+        let pool_params = Arc::make_mut(&mut ls.certs.pool_params);
+        pool_params.insert(genesis_pool, reg(genesis_pool, 0xe0));
+        pool_params.insert(imported_pool, reg(imported_pool, 0xe1));
+        ls.certs.pool_deposits.remove(&genesis_pool);
+        ls.certs.pool_deposits.remove(&imported_pool);
+    }
+    h.node.save_ledger_snapshot().await;
+    block_no += 1;
+    tip = extend(&mut h, tip.0 + 1, block_no, tip.1).await;
+
+    let s = adopted(h.node.adopt_paired_snapshot(tip.0).await);
+    assert!(
+        s.starts_with("Adopted"),
+        "the legacy snapshot is adopted: {s}"
+    );
+
+    let mut ls = h.node.ledger_state.write().await;
+    assert!(ls.certs.pools_without_deposit().is_empty());
+    assert_eq!(
+        ls.certs.pool_deposits.get(&genesis_pool),
+        Some(&genesis_deposit)
+    );
+    assert_eq!(ls.certs.pool_deposits.get(&imported_pool), Some(&0));
+    // Retire both across a real boundary: each refunds its true deposit.
+    let boundary = EpochNo(ls.epoch.0 + 1);
+    for (pool, byte) in [(genesis_pool, 0xe0u8), (imported_pool, 0xe1)] {
+        ls.certs.pending_retirements.insert(pool, boundary);
+        let key = dugite_ledger::LedgerState::reward_account_to_hash(&[byte; 29]);
+        ls.certs.reward_accounts.insert(key, Lovelace(0));
+    }
+    ls.process_epoch_transition(boundary);
+    let balance = |byte: u8| {
+        *ls.certs
+            .reward_accounts
+            .get(&dugite_ledger::LedgerState::reward_account_to_hash(
+                &[byte; 29],
+            ))
+            .unwrap()
+    };
+    assert_eq!(balance(0xe0), Lovelace(genesis_deposit));
+    assert_eq!(balance(0xe1), Lovelace(0));
+}
+
 /// The newest snapshot on the selected chain at or before `target`, as the
 /// rollback slow path tries them (with its UTxO store snapshot on LSM).
 async fn newest_candidate_at_or_before(h: &Harness, target: u64) -> Option<std::path::PathBuf> {
