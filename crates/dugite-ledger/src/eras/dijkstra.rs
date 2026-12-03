@@ -1208,13 +1208,16 @@ fn apply_sub_transactions(
                 tx.hash.to_hex()
             )));
         }
-        validate_direct_deposits_registration(&envelope, &working_certs)?;
         for (key, rest) in new_balances {
             if let Some(balance) = working_certs.reward_accounts.get_mut(&key) {
                 balance.0 = rest;
             }
         }
-        apply_direct_deposits(&envelope, &mut working_certs);
+        // Direct deposits are NOT applied here: upstream runs them AFTER SUBCERTS,
+        // against the accounts the sub-tx's own certificates left
+        // (cardano-ledger 95b369053fd3, `Rules/SubEntities.hs:264-278`:
+        // `applyWithdrawals`, then SUBCERTS, then `validateMissingAccountsInDirectDeposits`
+        // and `applyDirectDeposits` on the post-certs accounts). See below the cert loop.
 
         // SUBCERTS -> SUBCERT -> SUBDELEG / SUBPOOL / SUBGOVCERT (#1011).
         // Sequential fold over `sub.certificates`, matching upstream's
@@ -1256,6 +1259,13 @@ fn apply_sub_transactions(
                 epochs,
             );
         }
+
+        // SUBENTITIES' last step (`Rules/SubEntities.hs:264-278`): direct deposits
+        // are validated and applied on the post-SUBCERTS accounts, so a deposit to
+        // an account this sub-tx's own certificates registered is valid, and one to
+        // an account they removed is `DirectDepositToUnregisteredAccount`.
+        validate_direct_deposits_registration(&envelope, &working_certs)?;
+        apply_direct_deposits(&envelope, &mut working_certs);
 
         // Thread the live accumulator forward: tombstone consumed inputs so
         // a LATER sibling (or the parent) cannot spend them again, and

@@ -1173,7 +1173,8 @@ fn sub_tx_network_checks(
 }
 
 /// Dijkstra `validateBatchWithdrawals` (#1507). cardano-ledger a88b60bdcf32,
-/// `Rules/Utxo.hs:252-283`, run in the top-level UTXO at `Utxo.hs:404`:
+/// `Rules/Utxo.hs:252-283`, run in the top-level UTXO at `Utxo.hs:404` (a88b60bdcf32; at the 95b369053fd3 pin it is
+/// `Rules/Entities.hs:368`):
 ///
 /// ```haskell
 /// -- | For each account, the total withdrawals across the entire batch should not exceed the original account balance.
@@ -1225,6 +1226,27 @@ pub(super) fn dijkstra_batch_withdrawals(
     let Some(accounts) = reward_accounts else {
         return;
     };
+    // `validateWithdrawalsAgainstOriginalAccounts` (cardano-ledger 95b369053fd3,
+    // `Rules/Entities.hs:291`; normal mode `checkNonLegacy`, L364-374, via
+    // `categorizeWithdrawals`, `State/Account.hs:236-262`): a TOP-LEVEL withdrawal
+    // whose account is absent from the ORIGINAL accounts fails with
+    // `WithdrawalAccountsMissingFromOriginal`, a zero withdrawal included. An
+    // account a sub-transaction registered is not in the original accounts, so the
+    // top level cannot withdraw from it (#1523). Fail closed in both modes.
+    let missing_from_original: Vec<(String, u64)> = tx
+        .body
+        .withdrawals
+        .iter()
+        .filter(|(addr, _)| {
+            dijkstra_account_key(addr).is_some_and(|key| !accounts.contains_key(&key))
+        })
+        .map(|(addr, amount)| (to_hex_bytes(addr), amount.0))
+        .collect();
+    if !missing_from_original.is_empty() {
+        errors.push(ValidationError::ConwayWithdrawalsMissingAccounts {
+            missing: missing_from_original,
+        });
+    }
     // Summed per CREDENTIAL, not per address. Haskell keys by address, and
     // two addresses of one credential differ only in the network nibble, so
     // one of them always fails the network test. Keying by credential means
