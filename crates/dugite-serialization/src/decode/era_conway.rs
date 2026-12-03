@@ -2761,7 +2761,48 @@ pub(crate) fn read_redeemers(
 /// Dijkstra hard fork, so `era == Dijkstra` is the exact proxy for the gate.
 /// The whole list branch fails (empty `0x80` included) — only the Conway map
 /// form is accepted at PV12+.
+///
+/// From decoder version 9 (Conway) an EMPTY redeemers field is a decode
+/// failure in both wire forms (cardano-ledger 95b369053fd3,
+/// `eras/alonzo/impl/src/Cardano/Ledger/Alonzo/TxWits.hs` L566-597):
+///
+/// ```haskell
+/// ifDecoderVersionAtLeast (natVersion @9)
+///   ( peekTokenType >>= \case
+///       TypeMapLenIndef -> decodeMapRedeemers
+///       TypeMapLen -> decodeMapRedeemers
+///       _ -> ifDecoderVersionAtLeast (natVersion @12)
+///              (fail "List encoding of redeemers not supported starting with PV 12")
+///              decodeListRedeemers )
+///   ( mapTraverseableDecoderA (decodeList decodeAnnElement) (RedeemersRaw . Map.fromList) )
+/// ...
+/// decodeMapRedeemers = ... case NE.nonEmpty xs of
+///     Nothing -> fail "Expected redeemers map to be non-empty"
+/// decodeListRedeemers = decodeRedeemersWith (decodeNonEmptyList decodeAnnElement)
+/// ```
+///
+/// The check is on the wire entries, before the `Map.fromList` dedup, as in
+/// Haskell; definite (`a0`/`80`) and indefinite (`bf ff`/`9f ff`) empties
+/// are both refused. Below version 9 (`decodeList`) an empty list stays legal.
 fn read_redeemers_raw(r: &mut Reader<'_>, era: Era) -> Result<Vec<Redeemer>, SerializationError> {
+    let is_map = matches!(r.peek_major()?, Type::Map | Type::MapIndef);
+    let out = read_redeemers_wire(r, era)?;
+    if out.is_empty() && decoder_version_for_era(era) >= 9 {
+        // Haskell's own texts: the map branch's `fail`, and the list branch's
+        // `decodeNonEmptyList` (`Cardano/Ledger/Binary/Decoding/Decoder.hs` L545-550).
+        let msg = if is_map {
+            "Expected redeemers map to be non-empty"
+        } else {
+            "Empty list found, expected non-empty"
+        };
+        return Err(SerializationError::CborDecode(msg.to_string()));
+    }
+    Ok(out)
+}
+
+/// The wire-form reader behind [`read_redeemers_raw`]: decodes either form and
+/// applies the PV12 list refusal, but not the version-9 non-empty rule.
+fn read_redeemers_wire(r: &mut Reader<'_>, era: Era) -> Result<Vec<Redeemer>, SerializationError> {
     let ty = r.peek_major()?;
     match ty {
         Type::Map | Type::MapIndef => {
@@ -3704,6 +3745,38 @@ mod tests {
         assert_eq!(redeemers[0].ex_units.mem, 50);
     }
 
+    #[test]
+    fn empty_redeemers_rejected_from_decoder_version_9() {
+        // cardano-ledger 95b369053fd3 `eras/alonzo/impl/src/Cardano/Ledger/Alonzo/TxWits.hs`
+        // L566-597: from decoder version 9 the map branch fails "Expected redeemers map to
+        // be non-empty", and the list branch is `decodeNonEmptyList` ("Empty list found,
+        // expected non-empty") at PV 9-11 and refused outright from PV 12. Definite and
+        // indefinite empties are both refused.
+        for (bytes, what) in [
+            (vec![0xa0], "definite empty map"),
+            (vec![0xbf, 0xff], "indefinite empty map"),
+            (vec![0x80], "definite empty list"),
+            (vec![0x9f, 0xff], "indefinite empty list"),
+        ] {
+            for era in [Era::Conway, Era::Dijkstra] {
+                let mut r = Reader::new(&bytes);
+                let err = read_redeemers(&mut r, era).expect_err(&format!(
+                    "{era:?} must reject a redeemers field that is a {what}"
+                ));
+                assert!(
+                    matches!(&err, SerializationError::CborDecode(_)),
+                    "{era:?} {what}: unexpected error {err:?}"
+                );
+            }
+        }
+        let mut r = Reader::new(&[0xa0]);
+        let err = read_redeemers(&mut r, Era::Conway).unwrap_err();
+        assert!(
+            matches!(&err, SerializationError::CborDecode(m) if m == "Expected redeemers map to be non-empty"),
+            "{err:?}"
+        );
+    }
+
     /// #885: the legacy list/array redeemers encoding is accepted through
     /// Conway (PV9/10/11) but hard-rejected from Dijkstra (PV12) on, mirroring
     /// cardano-ledger's `ifDecoderVersionAtLeast (natVersion @12) (fail …)`.
@@ -3739,9 +3812,16 @@ mod tests {
         let empty_list = vec![0x80];
         let mut r = Reader::new(&empty_list);
         assert!(read_redeemers(&mut r, Era::Dijkstra).is_err());
-        // …but Conway still accepts an empty list as zero redeemers.
+        // …and Conway refuses it too: from decoder version 9 the list branch is
+        // `decodeNonEmptyList` (cardano-ledger 95b369053fd3,
+        // `eras/alonzo/impl/src/Cardano/Ledger/Alonzo/TxWits.hs` L566-597).
         let mut r = Reader::new(&empty_list);
-        assert_eq!(read_redeemers(&mut r, Era::Conway).unwrap().len(), 0);
+        let err = read_redeemers(&mut r, Era::Conway)
+            .expect_err("Conway (decoder version 9) must reject an empty redeemers list");
+        assert!(
+            matches!(&err, SerializationError::CborDecode(m) if m.contains("non-empty")),
+            "unexpected error for empty Conway list redeemers: {err:?}"
+        );
 
         // The Conway MAP form is accepted in BOTH eras (only the list form is
         // gated). { [0,0] => [#6.121([]), [50,100]] }
