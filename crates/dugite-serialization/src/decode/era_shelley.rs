@@ -670,8 +670,8 @@ fn read_multiasset_map_u64(
 ) -> Result<BTreeMap<Hash28, BTreeMap<AssetName, u64>>, SerializationError> {
     let policy_pairs = r.read_map(
         |r| {
-            let policy_bytes = r.read_bytes()?;
-            Hash28::try_from(policy_bytes).map_err(|_| SerializationError::InvalidLength {
+            let policy_bytes = r.read_bytes_cow()?;
+            Hash28::try_from(&*policy_bytes).map_err(|_| SerializationError::InvalidLength {
                 expected: 28,
                 got: policy_bytes.len(),
             })
@@ -831,8 +831,8 @@ pub(crate) fn read_stake_credential(r: &mut Reader<'_>) -> Result<Credential, Se
 
 /// Read a 28-byte hash used in certificates (pool hash, credential hash).
 fn read_hash28_cert(r: &mut Reader<'_>) -> Result<Hash28, SerializationError> {
-    let bytes = r.read_bytes()?;
-    Hash28::try_from(bytes).map_err(|_| SerializationError::InvalidLength {
+    let bytes = r.read_bytes_cow()?;
+    Hash28::try_from(&*bytes).map_err(|_| SerializationError::InvalidLength {
         expected: 28,
         got: bytes.len(),
     })
@@ -968,13 +968,13 @@ pub(crate) fn read_relay(r: &mut Reader<'_>) -> Result<Relay, SerializationError
         1 => {
             // single_host_name: [1, port?, dns_name]
             let port = read_opt_port(r)?;
-            let dns_name = r.read_str()?.to_string();
+            let dns_name = r.read_str_cow()?.into_owned();
             r.close_sum_record(arr_len, 3)?;
             Ok(Relay::SingleHostName { port, dns_name })
         }
         2 => {
             // multi_host_name: [2, dns_name]
-            let dns_name = r.read_str()?.to_string();
+            let dns_name = r.read_str_cow()?.into_owned();
             r.close_sum_record(arr_len, 2)?;
             Ok(Relay::MultiHostName { dns_name })
         }
@@ -998,7 +998,7 @@ pub(crate) fn read_opt_ipv4(r: &mut Reader<'_>) -> Result<Option<[u8; 4]>, Seria
         r.read_null()?;
         return Ok(None);
     }
-    let bytes = r.read_bytes()?;
+    let bytes = r.read_bytes_cow()?;
     if bytes.len() != 4 {
         return Err(SerializationError::CborDecode(format!(
             "ipv4: expected 4 bytes, got {}",
@@ -1006,7 +1006,7 @@ pub(crate) fn read_opt_ipv4(r: &mut Reader<'_>) -> Result<Option<[u8; 4]>, Seria
         )));
     }
     let mut a = [0u8; 4];
-    a.copy_from_slice(bytes);
+    a.copy_from_slice(&bytes);
     Ok(Some(a))
 }
 
@@ -1015,7 +1015,7 @@ pub(crate) fn read_opt_ipv6(r: &mut Reader<'_>) -> Result<Option<[u8; 16]>, Seri
         r.read_null()?;
         return Ok(None);
     }
-    let bytes = r.read_bytes()?;
+    let bytes = r.read_bytes_cow()?;
     if bytes.len() != 16 {
         return Err(SerializationError::CborDecode(format!(
             "ipv6: expected 16 bytes, got {}",
@@ -1023,7 +1023,7 @@ pub(crate) fn read_opt_ipv6(r: &mut Reader<'_>) -> Result<Option<[u8; 16]>, Seri
         )));
     }
     let mut a = [0u8; 16];
-    a.copy_from_slice(bytes);
+    a.copy_from_slice(&bytes);
     Ok(Some(a))
 }
 
@@ -1043,16 +1043,16 @@ pub(crate) fn read_pool_metadata(
     // Handle both text and bytes for robustness against non-canonical encodings.
     let ty = r.peek_major()?;
     let url = match ty {
-        Type::String => r.read_str()?.to_string(),
+        Type::String | Type::StringIndef => r.read_str_cow()?.into_owned(),
         _ => {
-            let url_bytes = r.read_bytes()?;
+            let url_bytes = r.read_bytes_cow()?;
             String::from_utf8(url_bytes.to_vec()).map_err(|_| {
                 SerializationError::CborDecode("pool_metadata url: invalid UTF-8".into())
             })?
         }
     };
     let hash = {
-        let bytes = r.read_bytes()?;
+        let bytes = r.read_bytes_cow()?;
         // Pool metadata hash can be 32 bytes
         let mut buf = [0u8; 32];
         let len = bytes.len().min(32);

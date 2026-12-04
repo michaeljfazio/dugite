@@ -1346,12 +1346,13 @@ pub(crate) fn read_multiasset_map_u64(
     // the OUTER map is non-empty too.
     let policy_map = r.read_decode_map(
         |r| {
-            let policy_bytes = r.read_bytes()?;
-            let policy =
-                Hash28::try_from(policy_bytes).map_err(|_| SerializationError::InvalidLength {
+            let policy_bytes = r.read_bytes_cow()?;
+            let policy = Hash28::try_from(&*policy_bytes).map_err(|_| {
+                SerializationError::InvalidLength {
                     expected: 28,
                     got: policy_bytes.len(),
-                })?;
+                }
+            })?;
             Ok(policy)
         },
         |r| {
@@ -1396,12 +1397,13 @@ pub(crate) fn read_mint_map(
     // non-empty outer map.
     let policy_map = r.read_decode_map(
         |r| {
-            let policy_bytes = r.read_bytes()?;
-            let policy =
-                Hash28::try_from(policy_bytes).map_err(|_| SerializationError::InvalidLength {
+            let policy_bytes = r.read_bytes_cow()?;
+            let policy = Hash28::try_from(&*policy_bytes).map_err(|_| {
+                SerializationError::InvalidLength {
                     expected: 28,
                     got: policy_bytes.len(),
-                })?;
+                }
+            })?;
             Ok(policy)
         },
         |r| {
@@ -1460,7 +1462,7 @@ pub(crate) fn read_datum_option(r: &mut Reader<'_>) -> Result<OutputDatum, Seria
         1 => {
             // Inline datum: tag(24) bytes containing serialized PlutusData
             let inner_bytes = r.read_embedded_cbor_bytes()?.to_vec();
-            let mut inner_r = Reader::new(&inner_bytes);
+            let mut inner_r = nested_reader(r, &inner_bytes);
             let pd = read_plutus_data(&mut inner_r)?;
             // Haskell `decodeBinaryData` -> `decodeFull'`: the bytes must hold exactly
             // one PlutusData value.
@@ -1500,7 +1502,7 @@ pub(crate) fn read_script_ref(
     use dugite_primitives::transaction::ScriptRef;
     // script_ref = #6.24(bytes .cbor script)
     let inner = r.read_embedded_cbor_bytes()?.to_vec();
-    let mut sr = Reader::new(&inner);
+    let mut sr = nested_reader(r, &inner);
     // Haskell `Script` is `Summands "AlonzoScript"` (`decodeRecordSum`): the inner
     // `[type, script]` array may be definite or indefinite.
     let indef = sr.read_record_header("script_ref", 2)?;
@@ -1649,7 +1651,7 @@ pub fn reference_native_script_original_bytes(output_cbor: &[u8], era: Era) -> O
         } else if key == 3 && found.is_none() {
             // script_ref = #6.24(bytes .cbor [type, script])
             let inner = r.read_embedded_cbor_bytes()?.to_vec();
-            let mut sr = Reader::new(&inner);
+            let mut sr = nested_reader(r, &inner);
             // Indefinite `[type, script]` arrays are valid (`decodeRecordSum`), and the
             // native script's hash is over its ORIGINAL bytes, so accept both forms.
             if sr.read_record_header("script_ref", 2).is_ok() && sr.read_uint()? == 0 {
@@ -1959,9 +1961,23 @@ pub(crate) fn read_stake_credential(r: &mut Reader<'_>) -> Result<Credential, Se
     Ok(cred)
 }
 
+/// A reader over the CBOR embedded in a `#6.24(bytes .cbor ...)` of the item `outer` is reading.
+///
+/// Haskell decodes the embedded item at the SAME decoder version as the item that holds it
+/// (`decodeNestedCbor` runs the inner decoder in the outer `Decoder`'s version), so a chunked
+/// string inside a Dijkstra script reference or inline datum decodes at version 12.  The
+/// version never goes below the Conway default this reader always used for embedded items.
+fn nested_reader<'a>(outer: &Reader<'_>, inner: &'a [u8]) -> Reader<'a> {
+    Reader::new(inner).with_decoder_version(
+        outer
+            .decoder_version()
+            .max(crate::decode::reader::PRE_DIJKSTRA_DECODER_VERSION),
+    )
+}
+
 fn read_hash28_cert(r: &mut Reader<'_>) -> Result<Hash28, SerializationError> {
-    let bytes = r.read_bytes()?;
-    Hash28::try_from(bytes).map_err(|_| SerializationError::InvalidLength {
+    let bytes = r.read_bytes_cow()?;
+    Hash28::try_from(&*bytes).map_err(|_| SerializationError::InvalidLength {
         expected: 28,
         got: bytes.len(),
     })
@@ -2018,10 +2034,12 @@ pub(crate) fn read_anchor(r: &mut Reader<'_>) -> Result<Anchor, SerializationErr
     let indef = r.read_recd_header("anchor", 2)?;
     let ty = r.peek_major()?;
     let url = match ty {
-        minicbor::data::Type::String => r.read_str()?.to_string(),
+        minicbor::data::Type::String | minicbor::data::Type::StringIndef => {
+            r.read_str_cow()?.into_owned()
+        }
         _ => {
             // Fallback: treat as bytes and convert UTF-8.
-            let url_bytes = r.read_bytes()?;
+            let url_bytes = r.read_bytes_cow()?;
             String::from_utf8(url_bytes.to_vec()).map_err(|_| {
                 SerializationError::CborDecode("anchor: URL bytes are not valid UTF-8".into())
             })?
@@ -3065,7 +3083,14 @@ pub fn decode_native_script_cbor_for_era(
     cbor: &[u8],
     era: Era,
 ) -> Result<NativeScript, SerializationError> {
-    let mut r = Reader::new(cbor);
+    // Dijkstra reads at its own decoder version (`eraProtVerLow` 12): the version that
+    // accepts a chunked key hash (`decodeBytes`) and the tag-6 guard.  Every other era keeps
+    // the Conway-version reader this entry point always used.
+    let mut r = if era == Era::Dijkstra {
+        Reader::for_era(cbor, era)
+    } else {
+        Reader::new(cbor)
+    };
     read_native_script(&mut r, era)
 }
 

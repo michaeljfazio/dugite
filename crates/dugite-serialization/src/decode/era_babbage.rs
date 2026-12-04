@@ -496,8 +496,8 @@ fn read_babbage_mint_map(
     // indefinite-length. Use read_map() which handles both transparently.
     let entries = r.read_map(
         |r| {
-            let policy_bytes = r.read_bytes()?;
-            Hash28::try_from(policy_bytes).map_err(|_| SerializationError::InvalidLength {
+            let policy_bytes = r.read_bytes_cow()?;
+            Hash28::try_from(&*policy_bytes).map_err(|_| SerializationError::InvalidLength {
                 expected: 28,
                 got: policy_bytes.len(),
             })
