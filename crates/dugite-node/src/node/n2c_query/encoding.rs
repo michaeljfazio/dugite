@@ -57,6 +57,8 @@ pub fn encode_query_result(result: &QueryResult) -> Vec<u8> {
             // BlockQuery > QueryHardFork results (no wrapping)
             | QueryResult::HardForkCurrentEra(_)
             | QueryResult::EraHistory(_)
+            // The `Left` branch of the HFC `Either`: array(2), not array(1)
+            | QueryResult::EraMismatch { .. }
     );
 
     if needs_either_mismatch {
@@ -72,6 +74,50 @@ pub fn encode_query_result(result: &QueryResult) -> Vec<u8> {
     encode_query_result_value(&mut enc, result);
 
     buf
+}
+
+/// The HFC era name, as `singleEraName` reports it: `"Byron"` for the Byron
+/// block (`ByronHFC.hs` L257) and `L.eraName @era` for every Shelley-based era
+/// (`ShelleyHFC.hs` L255, cardano-ledger `Internal/Definition/Era.hs` L71-75).
+pub(crate) fn hfc_era_name(era_index: u32) -> &'static str {
+    match era_index {
+        0 => "Byron",
+        1 => "Shelley",
+        2 => "Allegra",
+        3 => "Mary",
+        4 => "Alonzo",
+        5 => "Babbage",
+        6 => "Conway",
+        7 => "Dijkstra",
+        _ => "Unknown",
+    }
+}
+
+/// Highest HFC era index this node knows (Dijkstra).
+pub(crate) const MAX_HFC_ERA_INDEX: u32 = 7;
+
+/// Encode `Left (MismatchEraInfo ..)` the way `encodeEitherMismatch` does
+/// (ouroboros-consensus release-5.4.0.1
+/// `HardFork/Combinator/Serialisation/Common.hs` L551-556):
+///
+/// ```haskell
+/// (HardForkNodeToClientEnabled{}, Left (MismatchEraInfo err)) ->
+///   mconcat [ Enc.encodeListLen 2
+///           , encodeNS (hpure (fn encodeName)) era1
+///           , encodeNS (hpure (fn (encodeName . getLedgerEraInfo))) era2 ]
+/// ```
+///
+/// `encodeNS` is `array(2) [era index, payload]` and the payload is the era
+/// name as a CBOR text string (`Serialise.encode . singleEraName`, L562-563).
+/// `era1` is the QUERY's era, `era2` the LEDGER's (`mismatchToNS`). The same
+/// shape carries an era-mismatched transaction in `encode_apply_tx_err`.
+fn encode_era_mismatch(enc: &mut minicbor::Encoder<&mut Vec<u8>>, query_era: u32, ledger_era: u32) {
+    enc.array(2).ok();
+    for era in [query_era, ledger_era] {
+        enc.array(2).ok();
+        enc.u32(era).ok();
+        enc.str(hfc_era_name(era)).ok();
+    }
 }
 
 /// Encode a `QueryResult` as the MsgResult payload (no `[4, ...]` envelope).
@@ -91,6 +137,7 @@ pub fn encode_query_result_payload(result: &QueryResult) -> Vec<u8> {
             | QueryResult::CurrentEra(_)
             | QueryResult::HardForkCurrentEra(_)
             | QueryResult::EraHistory(_)
+            | QueryResult::EraMismatch { .. }
     );
 
     if needs_either_mismatch {
@@ -402,6 +449,12 @@ pub(crate) fn encode_query_result_value(
         // returns an explicit error instead.
         QueryResult::RewardInfoPools(pools) => {
             encode_reward_info_pools(enc, pools);
+        }
+        QueryResult::EraMismatch {
+            query_era,
+            ledger_era,
+        } => {
+            encode_era_mismatch(enc, *query_era, *ledger_era);
         }
         QueryResult::HardForkCurrentEra(era) => {
             // QueryHardFork GetCurrentEra result: EraIndex as raw word8

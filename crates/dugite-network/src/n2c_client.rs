@@ -59,6 +59,9 @@ pub struct N2CClient {
     pub chain_sync_channel: MuxChannel,
     /// Mux task handle -- kept alive to sustain the connection.
     _mux_handle: tokio::task::JoinHandle<Result<(), crate::error::MuxError>>,
+    /// The node's current era index, as `GetCurrentEra` last reported it.
+    /// Every `QueryIfCurrent` is built in this era (see [`Self::block_query`]).
+    block_query_era: Option<u8>,
 }
 
 impl N2CClient {
@@ -112,6 +115,7 @@ impl N2CClient {
             tx_monitor_channel,
             chain_sync_channel,
             _mux_handle: mux_handle,
+            block_query_era: None,
         })
     }
 
@@ -215,8 +219,42 @@ impl N2CClient {
     /// Callers that need the block number should call
     /// [`query_block_no`](Self::query_block_no).
     pub async fn query_tip(&mut self) -> Result<TipResult, NetworkError> {
+        self.query_chain_point().await
+    }
+
+    /// Query the ledger tip (`GetLedgerTip` -- Shelley query tag 0).
+    ///
+    /// A `QueryIfCurrent`, so it needs a Shelley-family ledger: a node still in
+    /// Byron refuses it. [`query_tip`](Self::query_tip) works in every era.
+    pub async fn query_ledger_tip(&mut self) -> Result<TipResult, NetworkError> {
         let result = self.send_shelley_query(0).await?;
         parse_ledger_tip_result(&result)
+    }
+
+    /// Query the chain's tip point (`GetChainPoint` -- top-level query tag 3).
+    ///
+    /// Wire format: `MsgQuery [3, [3]]`, no `QueryIfCurrent` wrapper and no era, so it is
+    /// answered in every era, Byron included. This is the query cardano-cli's
+    /// `query tip` builds the tip from (`queryChainPoint`), with `GetChainBlockNo` and
+    /// `GetCurrentEra`. The reply is `MsgResult [4, Point]`: `[]` for Origin, otherwise
+    /// `[slot, hash]`; at Origin the slot and hash are 0 and empty.
+    pub async fn query_chain_point(&mut self) -> Result<TipResult, NetworkError> {
+        let mut buf = Vec::new();
+        let mut enc = minicbor::Encoder::new(&mut buf);
+        enc.array(2).map_err(cbor_err)?;
+        enc.u32(3).map_err(cbor_err)?; // MsgQuery
+        enc.array(1).map_err(cbor_err)?;
+        enc.u32(3).map_err(cbor_err)?; // GetChainPoint (top-level tag 3)
+        self.send_query(buf).await?;
+        let result = self.recv_query().await?;
+        let (slot, hash) = parse_chain_point_result(&result)?.unwrap_or((0, Vec::new()));
+        Ok(TipResult {
+            slot,
+            hash,
+            block_no: None,
+            epoch: 0,
+            era: 0,
+        })
     }
 
     /// Query the current epoch number (`GetEpochNo` -- Shelley query tag 1).
@@ -332,7 +370,9 @@ impl N2CClient {
     ///
     /// Returns raw MsgResult CBOR payload for the CLI to parse.
     pub async fn query_stake_distribution(&mut self) -> Result<Vec<u8>, NetworkError> {
-        self.send_shelley_query(5).await
+        // `GetStakeDistribution` (tag 5) is no longer in `decodeShelleyQuery`; its
+        // replacement is `GetStakeDistribution2` (tag 37).
+        self.send_shelley_query(37).await
     }
 
     /// Query the set of registered stake pool IDs
@@ -366,9 +406,7 @@ impl N2CClient {
         for amount in stake_amounts {
             enc.u64(*amount).map_err(cbor_err)?;
         }
-        let buf = encode_conway_block_query(&inner)?;
-        self.send_query(buf).await?;
-        self.recv_query().await
+        self.block_query(&inner).await
     }
 
     /// Query UTxOs by specific transaction inputs (`GetUTxOByTxIn` -- Shelley query tag 15).
@@ -392,9 +430,7 @@ impl N2CClient {
             enc.bytes(tx_hash).map_err(cbor_err)?;
             enc.u32(*index).map_err(cbor_err)?;
         }
-        let buf = encode_conway_block_query(&inner)?;
-        self.send_query(buf).await?;
-        self.recv_query().await
+        self.block_query(&inner).await
     }
 
     /// Query UTxOs at a specific address (`GetUTxOByAddress` -- Shelley query tag 6).
@@ -411,9 +447,7 @@ impl N2CClient {
         enc.array(2).map_err(cbor_err)?;
         enc.u32(6).map_err(cbor_err)?; // GetUTxOByAddress
         enc.bytes(addr_bytes).map_err(cbor_err)?;
-        let buf = encode_conway_block_query(&inner)?;
-        self.send_query(buf).await?;
-        self.recv_query().await
+        self.block_query(&inner).await
     }
 
     /// Query the entire UTxO set (`GetUTxOWhole` -- Shelley query tag 7).
@@ -427,15 +461,69 @@ impl N2CClient {
     /// Query stake pool parameters (`GetStakePoolParams` -- Shelley query tag 17).
     ///
     /// Returns raw MsgResult CBOR payload.
+    ///
+    /// `GetStakePoolParams` takes a `Set (KeyHash StakePool)` (`(2, 17)` in
+    /// `decodeShelleyQuery`) and an empty set selects nothing, so this asks
+    /// `GetStakePools` first and queries every pool it names.
     pub async fn query_pool_params(&mut self) -> Result<Vec<u8>, NetworkError> {
-        self.send_shelley_query(17).await
+        let pools = self.query_stake_pools().await?;
+        let mut dec = minicbor::Decoder::new(&pools);
+        strip_msg_result(&mut dec)?;
+        strip_hfc_wrapper(&mut dec)?;
+        let pos = dec.position();
+        if dec.tag().is_err() {
+            dec.set_position(pos);
+        }
+        let mut ids: Vec<Vec<u8>> = Vec::new();
+        match dec
+            .array()
+            .map_err(|e| protocol_err(format!("bad pool set: {e}")))?
+        {
+            Some(n) => {
+                for _ in 0..n {
+                    ids.push(
+                        dec.bytes()
+                            .map_err(|e| protocol_err(format!("bad pool id: {e}")))?
+                            .to_vec(),
+                    );
+                }
+            }
+            None => {
+                while dec.datatype().ok() != Some(minicbor::data::Type::Break) {
+                    ids.push(
+                        dec.bytes()
+                            .map_err(|e| protocol_err(format!("bad pool id: {e}")))?
+                            .to_vec(),
+                    );
+                }
+            }
+        }
+        let mut inner = Vec::new();
+        let mut enc = minicbor::Encoder::new(&mut inner);
+        enc.array(2).map_err(cbor_err)?;
+        enc.u32(17).map_err(cbor_err)?; // GetStakePoolParams
+        enc.tag(minicbor::data::Tag::new(258)).map_err(cbor_err)?;
+        enc.array(ids.len() as u64).map_err(cbor_err)?;
+        for id in &ids {
+            enc.bytes(id).map_err(cbor_err)?;
+        }
+        self.block_query(&inner).await
     }
 
     /// Query DRep state (`GetDRepState` -- Shelley query tag 25).
     ///
     /// Returns raw MsgResult CBOR payload.
+    ///
+    /// `(2, 25)`: the argument is a `Set (Credential DRepRole)`; an empty set means every
+    /// DRep (`queryDRepState nes creds | null creds = <every DRep>`).
     pub async fn query_drep_state(&mut self) -> Result<Vec<u8>, NetworkError> {
-        self.send_shelley_query(25).await
+        let mut inner = Vec::new();
+        let mut enc = minicbor::Encoder::new(&mut inner);
+        enc.array(2).map_err(cbor_err)?;
+        enc.u32(25).map_err(cbor_err)?; // GetDRepState
+        enc.tag(minicbor::data::Tag::new(258)).map_err(cbor_err)?;
+        enc.array(0).map_err(cbor_err)?;
+        self.block_query(&inner).await
     }
 
     /// Query DRep stake distribution (`GetDRepStakeDistr` -- Shelley query tag 26).
@@ -484,9 +572,7 @@ impl N2CClient {
                 }
             }
         }
-        let buf = encode_conway_block_query(&inner)?;
-        self.send_query(buf).await?;
-        self.recv_query().await
+        self.block_query(&inner).await
     }
 
     /// Query constitution (`GetConstitution` -- Shelley query tag 23).
@@ -499,8 +585,19 @@ impl N2CClient {
     /// Query committee members state (`GetCommitteeMembersState` -- Shelley query tag 27).
     ///
     /// Returns raw MsgResult CBOR payload.
+    ///
+    /// `(4, 27)`: cold credentials, hot credentials and member statuses, each a `Set`;
+    /// three empty sets select every member.
     pub async fn query_committee_state(&mut self) -> Result<Vec<u8>, NetworkError> {
-        self.send_shelley_query(27).await
+        let mut inner = Vec::new();
+        let mut enc = minicbor::Encoder::new(&mut inner);
+        enc.array(4).map_err(cbor_err)?;
+        enc.u32(27).map_err(cbor_err)?; // GetCommitteeMembersState
+        for _ in 0..3 {
+            enc.tag(minicbor::data::Tag::new(258)).map_err(cbor_err)?;
+            enc.array(0).map_err(cbor_err)?;
+        }
+        self.block_query(&inner).await
     }
 
     /// Query governance state (`GetGovState` -- Shelley query tag 24).
@@ -533,9 +630,7 @@ impl N2CClient {
             enc.u32(0).map_err(cbor_err)?;
             enc.bytes(credential_hash).map_err(cbor_err)?;
         }
-        let buf = encode_conway_block_query(&inner)?;
-        self.send_query(buf).await?;
-        self.recv_query().await
+        self.block_query(&inner).await
     }
 
     /// Query stake snapshots (`GetStakeSnapshots` -- Shelley query tag 20).
@@ -564,9 +659,7 @@ impl N2CClient {
         pool_ids: &[Vec<u8>],
     ) -> Result<Vec<u8>, NetworkError> {
         let inner = encode_get_stake_snapshots_query(pool_ids)?;
-        let buf = encode_conway_block_query(&inner)?;
-        self.send_query(buf).await?;
-        self.recv_query().await
+        self.block_query(&inner).await
     }
 
     /// Query account state (`GetAccountState` -- Shelley query tag 29).
@@ -574,25 +667,6 @@ impl N2CClient {
     /// Returns raw MsgResult CBOR payload (treasury and reserves).
     pub async fn query_account_state(&mut self) -> Result<Vec<u8>, NetworkError> {
         self.send_shelley_query(29).await
-    }
-
-    /// Query the proposed protocol-parameter updates
-    /// (`GetProposedPParamsUpdates` -- Shelley query tag 4).
-    ///
-    /// Returns raw MsgResult CBOR payload. Deprecated at N2C V20+ (Conway
-    /// governance replaces it); a real cardano-node 11.0.1 answers it with
-    /// `82 04 81 a0` — an empty proposed-update map, four bytes.
-    ///
-    /// This method used to be called `query_ledger_state`, and
-    /// `dugite-cli query ledger-state` called it — so that command returned
-    /// four bytes of the wrong record from every node, dugite's and
-    /// cardano-node's alike. The name is now the tag's real meaning so the
-    /// mix-up cannot be written again: nothing here is called
-    /// "ledger_state", and the query that actually carries `NewEpochState` is
-    /// [`Self::query_debug_new_epoch_state`] (tag 12).
-    pub async fn query_proposed_pparams_updates(&mut self) -> Result<Vec<u8>, NetworkError> {
-        self.send_shelley_query(SHELLEY_TAG_PROPOSED_PPARAMS_UPDATES)
-            .await
     }
 
     /// Query the full `NewEpochState` (`DebugNewEpochState` -- Shelley query
@@ -669,9 +743,7 @@ impl N2CClient {
                 }
             }
         }
-        let buf = encode_conway_block_query(&inner)?;
-        self.send_query(buf).await?;
-        self.recv_query().await
+        self.block_query(&inner).await
     }
 
     /// Query SPO (stake pool operator) stake distribution (`GetSPOStakeDistr`
@@ -694,9 +766,7 @@ impl N2CClient {
         for id in pool_ids {
             enc.bytes(id).map_err(cbor_err)?;
         }
-        let buf = encode_conway_block_query(&inner)?;
-        self.send_query(buf).await?;
-        self.recv_query().await
+        self.block_query(&inner).await
     }
 
     /// Query the future protocol parameters (`GetFuturePParams` -- Shelley
@@ -749,9 +819,12 @@ impl N2CClient {
         let mut inner = Vec::new();
         let mut enc = minicbor::Encoder::new(&mut inner);
         match big_only {
+            // `(1, 34)` is a decoding failure: `GetLedgerPeerSnapshot` always takes a peer
+            // kind, 0 for all peers.
             None => {
-                enc.array(1).map_err(cbor_err)?;
+                enc.array(2).map_err(cbor_err)?;
                 enc.u32(34).map_err(cbor_err)?;
+                enc.u8(0).map_err(cbor_err)?;
             }
             Some(big) => {
                 enc.array(2).map_err(cbor_err)?;
@@ -759,9 +832,7 @@ impl N2CClient {
                 enc.u8(if big { 1 } else { 0 }).map_err(cbor_err)?;
             }
         }
-        let buf = encode_conway_block_query(&inner)?;
-        self.send_query(buf).await?;
-        self.recv_query().await
+        self.block_query(&inner).await
     }
 
     /// Query a stake pool's default governance vote
@@ -779,9 +850,7 @@ impl N2CClient {
         enc.array(2).map_err(cbor_err)?;
         enc.u32(35).map_err(cbor_err)?; // QueryStakePoolDefaultVote
         enc.bytes(pool_id).map_err(cbor_err)?;
-        let buf = encode_conway_block_query(&inner)?;
-        self.send_query(buf).await?;
-        self.recv_query().await
+        self.block_query(&inner).await
     }
 
     /// Evaluate a transaction and return script execution costs (`EvaluateTx` -- Shelley query tag 36).
@@ -798,9 +867,7 @@ impl N2CClient {
         enc.array(2).map_err(cbor_err)?;
         enc.u32(36).map_err(cbor_err)?; // EvaluateTx
         enc.bytes(tx_body_cbor).map_err(cbor_err)?;
-        let buf = encode_conway_block_query(&inner)?;
-        self.send_query(buf).await?;
-        self.recv_query().await
+        self.block_query(&inner).await
     }
 
     // ── LocalTxMonitor ───────────────────────────────────────────────────
@@ -1048,13 +1115,25 @@ impl N2CClient {
     /// Returns `Ok(())` if accepted, or an error with the rejection reason.
     pub async fn submit_tx(&mut self, tx_cbor: &[u8]) -> Result<(), NetworkError> {
         // MsgSubmitTx: [0, [era_id, tag(24, tx_bytes)]]
-        // era_id 6 = Conway; tx wrapped in CBOR tag 24 (wrapCBORinCBOR)
+        // era_id is the node's current era (HFC index, `GetCurrentEra`); the tx is
+        // wrapped in CBOR tag 24 (wrapCBORinCBOR)
+        // `GetCurrentEra` is a LocalStateQuery query, so it needs an acquired state;
+        // a connection that has not asked anything yet acquires just for it.
+        let era = match self.block_query_era {
+            Some(era) => era,
+            None => {
+                self.acquire().await?;
+                let era = self.current_block_query_era().await;
+                self.release().await.ok();
+                era?
+            }
+        };
         let mut buf = Vec::new();
         let mut enc = minicbor::Encoder::new(&mut buf);
         enc.array(2).map_err(cbor_err)?;
         enc.u32(0).map_err(cbor_err)?;
         enc.array(2).map_err(cbor_err)?;
-        enc.u32(6).map_err(cbor_err)?;
+        enc.u8(era).map_err(cbor_err)?;
         enc.tag(minicbor::data::Tag::new(24)).map_err(cbor_err)?;
         enc.bytes(tx_cbor).map_err(cbor_err)?;
 
@@ -1087,18 +1166,62 @@ impl N2CClient {
 
     // ── Internal helpers ─────────────────────────────────────────────────
 
-    /// Send a Conway-era BlockQuery and return the raw MsgResult payload bytes.
+    /// Send a BlockQuery in the node's current era and return the raw MsgResult payload bytes.
     ///
-    /// Wire format: `MsgQuery [3, [0, [0, [6, [shelley_tag]]]]]`
+    /// Wire format: `MsgQuery [3, [0, [0, [era, [shelley_tag]]]]]`
     /// - Layer 0: MsgQuery(3)
     /// - Layer 1: BlockQuery constructor (0)
     /// - Layer 2: QueryIfCurrent (0)
-    /// - Layer 3: era NS index 6 (Conway)
+    /// - Layer 3: era NS index, from `GetCurrentEra`
     /// - Layer 4: `[shelley_tag]`
     async fn send_shelley_query(&mut self, shelley_tag: u32) -> Result<Vec<u8>, NetworkError> {
-        let buf = encode_shelley_query(shelley_tag)?;
+        let inner = shelley_query_inner(shelley_tag)?;
+        self.block_query(&inner).await
+    }
+
+    /// The era to name in a `QueryIfCurrent`: the node's current one.
+    ///
+    /// cardano-cli asks `GetCurrentEra` first and then queries in that era
+    /// (`QueryIfCurrent` for any other era is answered with an era mismatch, so
+    /// a client that names a fixed era works only while the node is in it). The
+    /// answer is cached for the life of the connection and dropped when a reply
+    /// reports a mismatch.
+    ///
+    /// Byron has no Shelley-family queries, so a node still in Byron is refused
+    /// here rather than sent a query it cannot answer.
+    async fn current_block_query_era(&mut self) -> Result<u8, NetworkError> {
+        if let Some(era) = self.block_query_era {
+            return Ok(era);
+        }
+        let era = self.query_era().await?;
+        if era == 0 {
+            return Err(protocol_err(
+                "the node is in the Byron era, which has no Shelley-family ledger queries".into(),
+            ));
+        }
+        let era = u8::try_from(era)
+            .map_err(|_| protocol_err(format!("the node reported era index {era}")))?;
+        self.block_query_era = Some(era);
+        Ok(era)
+    }
+
+    /// Send a `QueryIfCurrent` (era-specific) `BlockQuery` in the node's current
+    /// era and return the raw `MsgResult` payload.
+    ///
+    /// `inner` is the era's own query, `array(n) [tag, args..]`. A reply that is
+    /// the `Left (MismatchEraInfo ..)` branch is an error, not a payload: the
+    /// success branch is `array(1)` and the mismatch `array(2)` (see
+    /// [`era_mismatch_error`]).
+    async fn block_query(&mut self, inner: &[u8]) -> Result<Vec<u8>, NetworkError> {
+        let era = self.current_block_query_era().await?;
+        let buf = encode_block_query(era, inner)?;
         self.send_query(buf).await?;
-        self.recv_query().await
+        let reply = self.recv_query().await?;
+        if let Some(err) = era_mismatch_error(&reply) {
+            self.block_query_era = None;
+            return Err(err);
+        }
+        Ok(reply)
     }
 }
 
@@ -1106,8 +1229,9 @@ impl N2CClient {
 
 /// `GetProposedPParamsUpdates` — Shelley LocalStateQuery tag 4.
 ///
-/// Deprecated at N2C V20+. Emphatically NOT the ledger state; see
-/// [`N2CClient::query_proposed_pparams_updates`].
+/// Deprecated at N2C V20+ and gone from `decodeShelleyQuery`, so the client no longer
+/// sends it (its method, once mistaken for the ledger-state query, is removed). Kept
+/// as the constant a wire-bytes test pins against tag 12 (`DebugNewEpochState`).
 pub const SHELLEY_TAG_PROPOSED_PPARAMS_UPDATES: u32 = 4;
 
 /// `DebugNewEpochState` — Shelley LocalStateQuery tag 12.
@@ -1119,16 +1243,24 @@ pub const SHELLEY_TAG_DEBUG_NEW_EPOCH_STATE: u32 = 12;
 /// Build the `MsgQuery` body for a Shelley-era `BlockQuery`, without sending
 /// it.
 ///
-/// Split out of [`N2CClient::send_shelley_query`] so the bytes a named query
-/// puts on the wire can be pinned by a test with no socket — the defect this
+/// The same composition [`N2CClient::send_shelley_query`] and
+/// [`N2CClient::block_query`] put on the wire (`shelley_query_inner`, then
+/// `encode_block_query`), so the bytes a named query sends can be pinned by a
+/// test with no socket — the defect this
 /// guards (#1070) was a call site wired to the wrong tag, which is invisible
 /// to any test that only inspects the reply.
-fn encode_shelley_query(shelley_tag: u32) -> Result<Vec<u8>, NetworkError> {
+#[cfg(test)]
+fn encode_shelley_query(era: u8, shelley_tag: u32) -> Result<Vec<u8>, NetworkError> {
+    encode_block_query(era, &shelley_query_inner(shelley_tag)?)
+}
+
+/// A Shelley-family query with no arguments: `array(1) [tag]`.
+fn shelley_query_inner(shelley_tag: u32) -> Result<Vec<u8>, NetworkError> {
     let mut inner = Vec::new();
     let mut enc = minicbor::Encoder::new(&mut inner);
     enc.array(1).map_err(cbor_err)?;
     enc.u32(shelley_tag).map_err(cbor_err)?;
-    encode_conway_block_query(&inner)
+    Ok(inner)
 }
 
 /// Convert a minicbor encode error into a `NetworkError`.
@@ -1207,15 +1339,15 @@ pub(crate) fn encode_get_stake_snapshots_query(
     Ok(inner)
 }
 
-/// Encode a Conway-era BlockQuery (QueryIfCurrent) with full HFC telescope.
+/// Encode a BlockQuery (QueryIfCurrent) in `era` with the full HFC telescope.
 ///
-/// Wire format: `MsgQuery [3, [0, [0, [6, <inner>]]]]`
+/// Wire format: `MsgQuery [3, [0, [0, [era, <inner>]]]]`
 /// - Layer 0: MsgQuery(3)
 /// - Layer 1: BlockQuery constructor (0)
 /// - Layer 2: QueryIfCurrent (0)
-/// - Layer 3: era NS index 6 (Conway)
+/// - Layer 3: era NS index (Shelley 1 .. Conway 6, Dijkstra 7)
 /// - Layer 4: `inner` — pre-encoded era-specific query bytes
-fn encode_conway_block_query(inner: &[u8]) -> Result<Vec<u8>, NetworkError> {
+fn encode_block_query(era: u8, inner: &[u8]) -> Result<Vec<u8>, NetworkError> {
     let mut buf = Vec::new();
     let mut enc = minicbor::Encoder::new(&mut buf);
     enc.array(2).map_err(cbor_err)?;
@@ -1225,9 +1357,64 @@ fn encode_conway_block_query(inner: &[u8]) -> Result<Vec<u8>, NetworkError> {
     enc.array(2).map_err(cbor_err)?;
     enc.u32(0).map_err(cbor_err)?; // QueryIfCurrent
     enc.array(2).map_err(cbor_err)?;
-    enc.u32(6).map_err(cbor_err)?; // era 6 = Conway
+    enc.u8(era).map_err(cbor_err)?; // era NS index
     enc.writer_mut().extend_from_slice(inner);
     Ok(buf)
+}
+
+/// The HFC era name, as `singleEraName` reports it.
+fn hfc_era_name(index: u64) -> &'static str {
+    match index {
+        0 => "Byron",
+        1 => "Shelley",
+        2 => "Allegra",
+        3 => "Mary",
+        4 => "Alonzo",
+        5 => "Babbage",
+        6 => "Conway",
+        7 => "Dijkstra",
+        _ => "an unknown era",
+    }
+}
+
+/// If `reply` is `MsgResult [4, Left (MismatchEraInfo ..)]`, the error it stands for.
+///
+/// `encodeEitherMismatch` (ouroboros-consensus release-5.4.0.1
+/// `HardFork/Combinator/Serialisation/Common.hs` L546-556) writes the success
+/// branch as `array(1) [result]` and the mismatch as
+/// `array(2) [[query era, name], [ledger era, name]]`. A `BlockQuery`'s reply
+/// always carries one of the two, so an `array(2)` here is a mismatch.
+fn era_mismatch_error(reply: &[u8]) -> Option<NetworkError> {
+    let mut dec = minicbor::Decoder::new(reply);
+    if dec.array().ok()? != Some(2) || dec.u32().ok()? != 4 {
+        return None;
+    }
+    if dec.array().ok()? != Some(2) {
+        return None;
+    }
+    let mut era = || -> Option<(u64, String)> {
+        if dec.array().ok()? != Some(2) {
+            return None;
+        }
+        let index = dec.u64().ok()?;
+        let name = dec.str().map(str::to_string).unwrap_or_default();
+        Some((index, name))
+    };
+    let (query_era, query_name) = era()?;
+    let (ledger_era, ledger_name) = era()?;
+    let name = |index: u64, reported: &str| {
+        if reported.is_empty() {
+            hfc_era_name(index).to_string()
+        } else {
+            reported.to_string()
+        }
+    };
+    Some(protocol_err(format!(
+        "era mismatch: the query was sent for era {query_era} ({}) but the node's ledger is in \
+         era {ledger_era} ({})",
+        name(query_era, &query_name),
+        name(ledger_era, &ledger_name),
+    )))
 }
 
 /// Strip the `MsgResult [4, ...]` envelope from a response payload.
@@ -1327,7 +1514,6 @@ fn parse_ledger_tip_result(payload: &[u8]) -> Result<TipResult, NetworkError> {
 /// ```
 ///
 /// Returns `None` for `Point::Origin`.
-#[allow(dead_code)] // exposed for future GetChainPoint callers and unit tests
 fn parse_chain_point_result(payload: &[u8]) -> Result<Option<(u64, Vec<u8>)>, NetworkError> {
     let mut dec = minicbor::Decoder::new(payload);
     strip_msg_result(&mut dec)?;
@@ -2289,13 +2475,13 @@ mod tests {
         // MsgQuery [3, [0, [0, [6, [tag]]]]]
         //   82 03  82 00  82 00  82 06  81 <tag>
         assert_eq!(
-            encode_shelley_query(SHELLEY_TAG_DEBUG_NEW_EPOCH_STATE).unwrap(),
+            encode_shelley_query(6, SHELLEY_TAG_DEBUG_NEW_EPOCH_STATE).unwrap(),
             vec![0x82, 0x03, 0x82, 0x00, 0x82, 0x00, 0x82, 0x06, 0x81, 0x0c],
             "DebugNewEpochState must go out as tag 12 — this is the query that \
              carries NewEpochState"
         );
         assert_eq!(
-            encode_shelley_query(SHELLEY_TAG_PROPOSED_PPARAMS_UPDATES).unwrap(),
+            encode_shelley_query(6, SHELLEY_TAG_PROPOSED_PPARAMS_UPDATES).unwrap(),
             vec![0x82, 0x03, 0x82, 0x00, 0x82, 0x00, 0x82, 0x06, 0x81, 0x04],
             "GetProposedPParamsUpdates must go out as tag 4"
         );
@@ -2303,6 +2489,46 @@ mod tests {
             SHELLEY_TAG_DEBUG_NEW_EPOCH_STATE, SHELLEY_TAG_PROPOSED_PPARAMS_UPDATES,
             "the two tags #1070 confused must stay distinct"
         );
+    }
+
+    /// #1484: the era in a `QueryIfCurrent` is a parameter, not a constant. cardano-cli
+    /// asks `GetCurrentEra` and names that era; naming Conway (6) against a Dijkstra (7)
+    /// node is an era mismatch.
+    #[test]
+    fn query_if_current_names_the_era_it_is_given() {
+        // MsgQuery [3, [0, [0, [era, [tag]]]]]
+        //   82 03  82 00  82 00  82 <era>  81 <tag>
+        for era in [1u8, 5, 6, 7] {
+            assert_eq!(
+                encode_shelley_query(era, 1).unwrap(),
+                vec![0x82, 0x03, 0x82, 0x00, 0x82, 0x00, 0x82, era, 0x81, 0x01],
+                "era {era}"
+            );
+        }
+    }
+
+    /// `Left (MismatchEraInfo ..)` is `array(2) [[query era, name], [ledger era, name]]`
+    /// (`encodeEitherMismatch`), the success branch `array(1)`.
+    #[test]
+    fn an_era_mismatch_reply_is_an_error_and_a_success_is_not() {
+        let mut mismatch = vec![0x82, 0x04, 0x82];
+        mismatch.extend([0x82, 0x06, 0x66]);
+        mismatch.extend(b"Conway");
+        mismatch.extend([0x82, 0x07, 0x68]);
+        mismatch.extend(b"Dijkstra");
+        let err = era_mismatch_error(&mismatch).expect("a mismatch is an error");
+        let text = err.to_string();
+        assert!(
+            text.contains("era 6 (Conway)") && text.contains("era 7 (Dijkstra)"),
+            "{text}"
+        );
+
+        // `[4, [result]]` for a result that is itself an array(2): not a mismatch.
+        assert!(era_mismatch_error(&[0x82, 0x04, 0x81, 0x82, 0x01, 0x02]).is_none());
+        // An unwrapped `[4, [slot, hash]]` (QueryHardFork / chain point): not a mismatch.
+        assert!(era_mismatch_error(&[0x82, 0x04, 0x82, 0x01, 0x02]).is_none());
+        // `[4, 6]` (GetCurrentEra): not a mismatch.
+        assert!(era_mismatch_error(&[0x82, 0x04, 0x06]).is_none());
     }
 
     /// #873: a declared CBOR length must be clamped to the bytes actually

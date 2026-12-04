@@ -360,31 +360,90 @@ impl QueryHandler {
         }
     }
 
-    /// Parse a QueryIfCurrent query: NS-encoded `[era_idx, [shelley_tag, ...]]`
+    /// Answer a `QueryIfCurrent`: the NS-encoded `[era_idx, [shelley_tag, ...]]`.
+    ///
+    /// ouroboros-consensus release-5.4.0.1:
+    /// - `HardFork/Combinator/Serialisation/SerialiseNodeToClient.hs` L433-439 and
+    ///   L465 decode it with `dispatchDecoder`, i.e. `decodeNS`: `array(2)`, a
+    ///   `Word8` index that must name a known era, then that era's query codec
+    ///   (`enforceSize`, a `Word8` tag, the arguments). Anything else is a
+    ///   decoding failure, which ends the mini-protocol.
+    /// - `HardFork/Combinator/Ledger/Query.hs` `interpretQueryIfCurrent` answers
+    ///   `Left (MismatchEraInfo ..)` when the named era is not the ledger's
+    ///   current era, whether earlier or later.
+    ///
+    /// So a wrong-era query is answered with [`QueryResult::EraMismatch`], not
+    /// with the current ledger's answer; a malformed one is refused. The shapes
+    /// this used to accept (no NS wrapper, `unwrap_or(0)` / `unwrap_or(999)` on a
+    /// non-integer era or tag) do not exist on the wire.
     fn dispatch_query_if_current(&self, decoder: &mut minicbor::Decoder<'_>) -> QueryResult {
         match decoder.array() {
-            Ok(Some(2)) => {
-                let era_idx = decoder.u32().unwrap_or(0);
-                // Parse the inner Shelley query
-                match decoder.array() {
-                    Ok(_) => {
-                        let query_tag = decoder.u32().unwrap_or(999);
-                        debug!(era_idx, query_tag, "QueryIfCurrent: NS Shelley query");
-                        self.handle_shelley_query(query_tag, decoder)
-                    }
-                    Err(_) => {
-                        let query_tag = decoder.u32().unwrap_or(999);
-                        self.handle_shelley_query(query_tag, decoder)
-                    }
-                }
+            Ok(Some(2)) => {}
+            Ok(other) => {
+                return QueryResult::Error(format!(
+                    "QueryIfCurrent: expected an NS array(2) [era, query], got array({other:?})"
+                ))
             }
-            Ok(_) => {
-                // Non-standard: might be direct [shelley_tag] from dugite-cli
-                let query_tag = decoder.u32().unwrap_or(999);
-                self.handle_shelley_query(query_tag, decoder)
-            }
-            Err(_) => QueryResult::Error("Invalid QueryIfCurrent encoding".into()),
+            Err(e) => return QueryResult::Error(format!("QueryIfCurrent: not an array: {e}")),
         }
+        let era_idx = match decoder.u8() {
+            Ok(idx) => u32::from(idx),
+            Err(e) => {
+                return QueryResult::Error(format!("QueryIfCurrent: era index is not a word8: {e}"))
+            }
+        };
+        if era_idx > encoding::MAX_HFC_ERA_INDEX {
+            return QueryResult::Error(format!("QueryIfCurrent: invalid era index {era_idx}"));
+        }
+        // The body is decoded with the NAMED era's codec whatever the ledger's era is
+        // (`dispatchDecoder`, then `interpretQueryIfCurrent` on the decoded query): a
+        // body that era does not have (wrong arity, `[34]` without a peer kind, the
+        // removed tags 4/5/21, governance queries before Conway) is a decoding
+        // failure in the SAME era as in any other.
+        if let Err(reason) = validate_era_query(era_idx, &mut decoder.clone()) {
+            return QueryResult::Error(format!(
+                "QueryIfCurrent: undecodable era-{era_idx} query: {reason}"
+            ));
+        }
+        if era_idx != self.state.era {
+            debug!(
+                query_era = era_idx,
+                ledger_era = self.state.era,
+                "QueryIfCurrent: era mismatch"
+            );
+            return QueryResult::EraMismatch {
+                query_era: era_idx,
+                ledger_era: self.state.era,
+            };
+        }
+        if era_idx == 0 {
+            // A well-formed Byron query (the bare word8 `0`, `GetUpdateInterfaceState`)
+            // against a Byron ledger: decodable, but the node has no encoder for
+            // Byron's `UPI.State` result, so it is refused, not answered.
+            return QueryResult::Error(
+                "QueryIfCurrent: Byron GetUpdateInterfaceState is not supported".into(),
+            );
+        }
+        // The era's own query: `array(n) [tag, args...]`, a definite array whose
+        // head is the `Word8` query tag (`encodeShelleyQuery`).
+        match decoder.array() {
+            Ok(Some(n)) if n >= 1 => {}
+            other => {
+                return QueryResult::Error(format!(
+                    "QueryIfCurrent: expected a non-empty definite query array, got {other:?}"
+                ))
+            }
+        }
+        let query_tag = match decoder.u32() {
+            Ok(tag) => tag,
+            Err(e) => {
+                return QueryResult::Error(format!(
+                    "QueryIfCurrent: query tag is not an integer: {e}"
+                ))
+            }
+        };
+        debug!(era_idx, query_tag, "QueryIfCurrent: NS Shelley query");
+        self.handle_shelley_query(query_tag, decoder)
     }
 
     /// Handle QueryAnytime queries (embedded in BlockQuery).
@@ -647,6 +706,72 @@ fn encode_result_value(result: &QueryResult) -> Vec<u8> {
     let mut enc = minicbor::Encoder::new(&mut buf);
     encoding::encode_query_result_value(&mut enc, result);
     buf
+}
+
+/// Decode the body of a `QueryIfCurrent` for era `era_idx` the way that era's
+/// query decoder does, consuming it, without answering it.
+///
+/// ouroboros-consensus release-5.4.0.1: `decodeByronQuery`
+/// (`Byron/Ledger/Ledger.hs` L560-565) takes a bare `Word8` that must be `0`;
+/// `decodeShelleyQuery` (`Shelley/Ledger/Query.hs` L809-889) takes
+/// `array(len) [Word8 tag, ..]` and accepts only the `(len, tag)` pairs listed
+/// there, with the governance queries (`requireCG`) only from Conway on. A
+/// `QueryIfCurrent` that names an era other than the ledger's must still decode
+/// as that era's query before it is answered with a mismatch
+/// (`interpretQueryIfCurrent` takes an already-decoded query).
+fn validate_era_query(era_idx: u32, decoder: &mut minicbor::Decoder<'_>) -> Result<(), String> {
+    if era_idx == 0 {
+        return match decoder.u8() {
+            Ok(0) => Ok(()),
+            Ok(tag) => Err(format!("invalid Byron query tag {tag}")),
+            Err(e) => Err(format!("Byron query is not a word8: {e}")),
+        };
+    }
+    let conway = era_idx >= 6;
+    let len = match decoder.array() {
+        Ok(Some(len)) if len >= 1 => len,
+        other => {
+            return Err(format!(
+                "expected a non-empty definite array, got {other:?}"
+            ))
+        }
+    };
+    let tag = decoder
+        .u8()
+        .map_err(|e| format!("query tag is not a word8: {e}"))?;
+    // `(len, tag)` pairs of `decodeShelleyQuery`.
+    let arity_ok = match tag {
+        0 | 1 | 3 | 7 | 8 | 11 | 12 | 13 | 14 | 16 | 18 | 24 | 29 | 37 | 38 => len == 1,
+        2 | 6 | 10 | 15 | 17 | 19 | 20 | 22 | 36 => len == 2,
+        9 => len == 2,
+        34 => len == 2,
+        23 | 32 | 33 => conway && len == 1,
+        25 | 26 | 28 | 30 | 31 | 35 | 39 => conway && len == 2,
+        27 => conway && len == 4,
+        _ => false,
+    };
+    if !arity_ok {
+        return Err(format!(
+            "no such query in this era: (len, tag) = ({len}, {tag})"
+        ));
+    }
+    match tag {
+        // GetCBOR wraps another query of the same era.
+        9 => validate_era_query(era_idx, decoder),
+        // GetLedgerPeerSnapshot takes a peer kind, 0 or 1.
+        34 => match decoder.u8() {
+            Ok(0 | 1) => Ok(()),
+            other => Err(format!("invalid peer kind {other:?}")),
+        },
+        _ => {
+            for _ in 1..len {
+                decoder
+                    .skip()
+                    .map_err(|e| format!("query argument is not CBOR: {e}"))?;
+            }
+            Ok(())
+        }
+    }
 }
 
 impl dugite_network::QueryHandler for QueryHandler {
@@ -1971,5 +2096,43 @@ mod tests {
                                                               // Also verify PointTooOld has a distinct value
         let too_old = AcquireFailure::PointTooOld;
         assert_ne!(failure, too_old);
+    }
+}
+
+#[cfg(test)]
+mod validate_era_query_tests {
+    use super::validate_era_query;
+
+    fn check(era: u32, body: &[u8]) -> Result<(), String> {
+        validate_era_query(era, &mut minicbor::Decoder::new(body))
+    }
+
+    /// Arguments the array promises but the body lacks are a decoding failure. (Over a
+    /// socket a truncated message is never delivered, so this is pinned directly.)
+    #[test]
+    fn a_body_missing_its_arguments_does_not_decode() {
+        assert!(
+            check(6, &[0x82, 0x06]).is_err(),
+            "(2, 6) without its address"
+        );
+        assert!(check(6, &[0x82, 0x06, 0x40]).is_ok(), "(2, 6) with one");
+        assert!(
+            check(6, &[0x84, 0x1b, 0x00, 0x00]).is_err(),
+            "(4, 27) short"
+        );
+        assert!(
+            check(6, &[0x82, 0x09]).is_err(),
+            "GetCBOR without its query"
+        );
+        assert!(
+            check(6, &[0x82, 0x09, 0x81, 0x01]).is_ok(),
+            "GetCBOR [GetEpochNo]"
+        );
+        assert!(
+            check(5, &[0x81, 0x17]).is_err(),
+            "governance query before Conway"
+        );
+        assert!(check(6, &[0x81, 0x17]).is_ok());
+        assert!(check(0, &[0x00]).is_ok() && check(0, &[]).is_err());
     }
 }

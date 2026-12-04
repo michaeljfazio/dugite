@@ -15378,6 +15378,522 @@ mod tests {
         mux_task.abort();
     }
 
+    /// A node in `ledger_era`, a client acquired against it, and the server task.
+    async fn connect_to_lsq_node(
+        dir: &std::path::Path,
+        name: &str,
+        ledger_era: u32,
+    ) -> (dugite_network::N2CClient, tokio::task::JoinHandle<()>) {
+        const MAGIC: u64 = 1;
+        let socket = dir.join(format!("{name}.socket"));
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let mut handler = super::QueryHandler::new(11);
+        handler.update_state(crate::node::n2c_query::types::NodeStateSnapshot {
+            era: ledger_era,
+            epoch: dugite_primitives::time::EpochNo(42),
+            tip: dugite_primitives::block::Tip {
+                point: dugite_primitives::block::Point::Specific(
+                    dugite_primitives::time::SlotNo(777),
+                    Hash32::from_bytes([0xab; 32]),
+                ),
+                block_number: dugite_primitives::time::BlockNo(99),
+            },
+            block_number: dugite_primitives::time::BlockNo(99),
+            ..Default::default()
+        });
+        let server = tokio::spawn(serve_one_lsq_connection(listener, handler, MAGIC));
+        let mut client = dugite_network::N2CClient::connect(&socket, MAGIC)
+            .await
+            .unwrap();
+        client.acquire().await.unwrap();
+        (client, server)
+    }
+
+    /// The next LocalStateQuery message, or `Err(Elapsed)` if none arrives in 5 s.
+    async fn recv_within(
+        client: &mut dugite_network::N2CClient,
+    ) -> Result<Result<Vec<u8>, dugite_network::NetworkError>, tokio::time::error::Elapsed> {
+        tokio::time::timeout(std::time::Duration::from_secs(5), client.recv_query()).await
+    }
+
+    /// `MsgQuery [3, [0, [0, <ns>]]]` around an arbitrary NS body.
+    fn query_if_current(ns_body: &[u8]) -> Vec<u8> {
+        let mut buf = vec![0x82, 0x03, 0x82, 0x00, 0x82, 0x00];
+        buf.extend_from_slice(ns_body);
+        buf
+    }
+
+    /// #1484: `QueryIfCurrent` is answered in the era the CLIENT names, and only if that is the
+    /// ledger's current era. Driven over a Unix socket through the node's real handshake,
+    /// LocalStateQuery server and `QueryHandler`, with `dugite_network::N2CClient` (the client
+    /// the CLI uses) as the other end.
+    ///
+    /// ouroboros-consensus release-5.4.0.1:
+    /// * `HardFork/Combinator/Ledger/Query.hs` `interpretQueryIfCurrent`: a query for another
+    ///   era is `Left (MismatchEraInfo ..)`, never answered from the current ledger;
+    /// * `Serialisation/Common.hs` L546-556 `encodeEitherMismatch`: that is
+    ///   `array(2) [[query era, name], [ledger era, name]]`, the success branch `array(1)`;
+    /// * `SerialiseNodeToClient.hs` L433-439, L465: the NS is decoded strictly (`decodeNS`), so
+    ///   a malformed one is a decoding failure that ends the mini-protocol.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn query_if_current_follows_the_named_era_over_the_real_server() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // The client asks GetCurrentEra first and names the node's era (7 = Dijkstra): the
+        // answer is the node's, not a mismatch. A client that named Conway would get one.
+        let (mut client, server) = connect_to_lsq_node(dir.path(), "dijkstra", 7).await;
+        assert_eq!(
+            client
+                .query_epoch()
+                .await
+                .expect("a current-era query is answered"),
+            42
+        );
+
+        // The same node, a query that names Conway (6): a mismatch, byte for byte.
+        //   82 04            MsgResult [4, ..]
+        //   82               Left: array(2)
+        //   82 06 66 Conway    era1 = the QUERY's era
+        //   82 07 68 Dijkstra  era2 = the LEDGER's era
+        client
+            .send_query(query_if_current(&[0x82, 0x06, 0x81, 0x01]))
+            .await
+            .unwrap();
+        let reply = recv_within(&mut client).await.expect("answered").unwrap();
+        let mut expected = vec![0x82, 0x04, 0x82, 0x82, 0x06, 0x66];
+        expected.extend(b"Conway");
+        expected.extend([0x82, 0x07, 0x68]);
+        expected.extend(b"Dijkstra");
+        assert_eq!(reply, expected, "wrong-era query must be an era mismatch");
+
+        // An EARLIER era than the ledger's (Babbage, 5): also a mismatch, naming 5 and 7.
+        client
+            .send_query(query_if_current(&[0x82, 0x05, 0x81, 0x01]))
+            .await
+            .unwrap();
+        let reply = recv_within(&mut client).await.expect("answered").unwrap();
+        let mut expected = vec![0x82, 0x04, 0x82, 0x82, 0x05, 0x67];
+        expected.extend(b"Babbage");
+        expected.extend([0x82, 0x07, 0x68]);
+        expected.extend(b"Dijkstra");
+        assert_eq!(reply, expected);
+
+        // The ledger's own era, sent raw: `MsgResult [4, [42]]`, the success branch.
+        client
+            .send_query(query_if_current(&[0x82, 0x07, 0x81, 0x01]))
+            .await
+            .unwrap();
+        let reply = recv_within(&mut client).await.expect("answered").unwrap();
+        assert_eq!(reply, vec![0x82, 0x04, 0x81, 0x18, 0x2a]);
+        client.release().await.ok();
+        client.done().await.ok();
+        drop(client);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+    }
+
+    /// Every query `N2CClient` sends decodes under `decodeShelleyQuery`'s `(len, tag)` table
+    /// (the node refuses what Haskell's decoder refuses, in the ledger's own era too): a
+    /// client that sent `[17]`, `[25]`, `[27]`, `[34]`, tag 4 or tag 5 would be cut off.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_query_the_client_sends_is_decodable() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut client, server) = connect_to_lsq_node(dir.path(), "senders", 6).await;
+        macro_rules! sent {
+            ($call:expr) => {
+                $call
+                    .await
+                    .unwrap_or_else(|e| panic!("{}: {e}", stringify!($call)))
+            };
+        }
+        sent!(client.query_stake_distribution());
+        sent!(client.query_stake_pools());
+        sent!(client.query_pool_params());
+        sent!(client.query_drep_state());
+        sent!(client.query_committee_state());
+        sent!(client.query_constitution());
+        sent!(client.query_gov_state());
+        sent!(client.query_account_state());
+        sent!(client.query_ratify_state());
+        sent!(client.query_pool_state(None));
+        sent!(client.query_ledger_peer_snapshot(None));
+        sent!(client.query_ledger_peer_snapshot(Some(true)));
+        sent!(client.query_epoch());
+        sent!(client.query_ledger_tip());
+        sent!(client.query_protocol_params());
+        client.release().await.ok();
+        client.done().await.ok();
+        drop(client);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+    }
+
+    /// The replies `dugite-cli query tip` reads are this node's own encoder output, so a
+    /// layout drift between the node and the CLI fails here.
+    ///
+    /// `query tip` asks `GetCurrentEra`, `GetInterpreter`, `GetChainBlockNo`,
+    /// `GetChainPoint` and `GetSystemStart` (cardano-cli `runQueryTipCmd`). Each reply is the
+    /// real `QueryHandler`'s answer through `encode_query_result`, pinned to
+    /// `crates/dugite-cli/tests/fixtures/n2c_tip_replies/<scenario>/<query>.hex`
+    /// (`DUGITE_REGENERATE_N2C_TIP_REPLIES=1` rewrites them) for a Byron ledger whose k is
+    /// 40 (epochs of 400 slots, not 21,600) and for a Shelley-era ledger.
+    #[test]
+    fn n2c_tip_reply_fixtures_are_the_node_encoders_output() {
+        use crate::node::n2c_query::types::{EraBound, EraSummary, NodeStateSnapshot};
+        const FIXTURE_DIR: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../dugite-cli/tests/fixtures/n2c_tip_replies"
+        );
+        let summary = |start_slot,
+                       start_epoch,
+                       start_time_pico,
+                       end: Option<(u64, u64, u128)>,
+                       size,
+                       len_ms| {
+            EraSummary {
+                start_slot,
+                start_epoch,
+                start_time_pico,
+                end: end.map(|(slot, epoch, time_pico)| EraBound {
+                    slot,
+                    epoch,
+                    time_pico,
+                }),
+                epoch_size: size,
+                slot_length_ms: len_ms,
+                safe_zone: 80,
+                genesis_window: 80,
+            }
+        };
+        let scenarios = [
+            // Byron, k = 40: 400-slot epochs of 20 s slots.
+            (
+                "byron_k40",
+                0u32,
+                vec![summary(0, 0, 0, None, 400, 20_000)],
+                1_234u64,
+            ),
+            // Two Byron epochs, then 1,000-slot Shelley epochs of 1 s slots.
+            (
+                "shelley",
+                6,
+                vec![
+                    summary(0, 0, 0, Some((800, 2, 16_000_000_000_000_000)), 400, 20_000),
+                    summary(800, 2, 16_000_000_000_000_000, None, 1_000, 1_000),
+                ],
+                5_500,
+            ),
+        ];
+        let regenerate = std::env::var_os("DUGITE_REGENERATE_N2C_TIP_REPLIES").is_some();
+        for (name, era, era_summaries, slot) in scenarios {
+            let mut handler = super::QueryHandler::new(11);
+            handler.update_state(NodeStateSnapshot {
+                era,
+                tip: dugite_primitives::block::Tip {
+                    point: dugite_primitives::block::Point::Specific(
+                        dugite_primitives::time::SlotNo(slot),
+                        Hash32::from_bytes([0xcd; 32]),
+                    ),
+                    block_number: dugite_primitives::time::BlockNo(321),
+                },
+                block_number: dugite_primitives::time::BlockNo(321),
+                system_start: "2022-10-25T00:00:00Z".to_string(),
+                era_summaries,
+                ..Default::default()
+            });
+            // MsgQuery [3, ..] exactly as `N2CClient` writes each.
+            let queries: [(&str, &[u8]); 5] = [
+                ("era", &[0x82, 0x03, 0x82, 0x00, 0x82, 0x02, 0x81, 0x01]),
+                ("history", &[0x82, 0x03, 0x82, 0x00, 0x82, 0x02, 0x81, 0x00]),
+                ("block_no", &[0x82, 0x03, 0x81, 0x02]),
+                ("point", &[0x82, 0x03, 0x81, 0x03]),
+                ("system_start", &[0x82, 0x03, 0x81, 0x01]),
+            ];
+            for (query, bytes) in queries {
+                let reply =
+                    crate::node::n2c_query::encode_query_result(&handler.handle_query_cbor(bytes));
+                let dir = std::path::Path::new(FIXTURE_DIR).join(name);
+                let path = dir.join(format!("{query}.hex"));
+                if regenerate {
+                    std::fs::create_dir_all(&dir).unwrap();
+                    std::fs::write(&path, format!("{}\n", hex::encode(&reply))).unwrap();
+                }
+                let committed = std::fs::read_to_string(&path)
+                    .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+                assert_eq!(
+                    committed.trim(),
+                    hex::encode(&reply),
+                    "{name}/{query}: the committed fixture is not the node's reply"
+                );
+            }
+        }
+    }
+
+    /// `[era, body]`: an NS with `body` the era's already-encoded query.
+    fn ns(era: u8, body: &[u8]) -> Vec<u8> {
+        let mut v = vec![0x82, era];
+        v.extend_from_slice(body);
+        v
+    }
+
+    /// `MsgResult [4, [[query era, name], [ledger era, name]]]`.
+    fn mismatch_reply(query: (u8, &str), ledger: (u8, &str)) -> Vec<u8> {
+        let mut v = vec![0x82, 0x04, 0x82];
+        for (era, name) in [query, ledger] {
+            v.extend([0x82, era, 0x60 | name.len() as u8]);
+            v.extend(name.as_bytes());
+        }
+        v
+    }
+
+    /// `interpretQueryIfCurrent` takes an already-DECODED query, so a wrong-era query is
+    /// answered with a mismatch only if its body decodes as a query of the NAMED era
+    /// (`decodeByronQuery`, Byron/Ledger/Ledger.hs L560-565; `decodeShelleyQuery`,
+    /// Shelley/Ledger/Query.hs L809-889, whose governance queries need Conway). Anything
+    /// else is a decoding failure that ends the mini-protocol.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn query_if_current_decodes_the_body_before_it_reports_a_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        // (name, ledger era, NS, expected mismatch reply or None = connection ends)
+        type Case = (&'static str, u8, Vec<u8>, Option<Vec<u8>>);
+        let cases: Vec<Case> = vec![
+            // A well-formed query of another era: a mismatch.
+            (
+                "shelley_ok",
+                7,
+                ns(6, &[0x81, 0x01]),
+                Some(mismatch_reply((6, "Conway"), (7, "Dijkstra"))),
+            ),
+            // GetCBOR wrapping a real query, and GetLedgerPeerSnapshot with a kind.
+            (
+                "getcbor_ok",
+                7,
+                ns(6, &[0x82, 0x09, 0x81, 0x01]),
+                Some(mismatch_reply((6, "Conway"), (7, "Dijkstra"))),
+            ),
+            (
+                "peers_ok",
+                7,
+                ns(6, &[0x82, 0x18, 0x22, 0x01]),
+                Some(mismatch_reply((6, "Conway"), (7, "Dijkstra"))),
+            ),
+            // A tag no era has.
+            ("no_such_tag", 7, ns(6, &[0x81, 0x18, 0x63]), None),
+            // A tag the NAMED era does not have: governance queries are Conway-only.
+            ("cg_before_conway", 7, ns(5, &[0x81, 0x17]), None),
+            (
+                "pre_conway_ok",
+                7,
+                ns(5, &[0x81, 0x01]),
+                Some(mismatch_reply((5, "Babbage"), (7, "Dijkstra"))),
+            ),
+            // Wrong arity for the tag.
+            ("wrong_arity", 7, ns(6, &[0x82, 0x01, 0x00]), None),
+            // A tag that is not an integer.
+            ("tag_text", 7, ns(6, &[0x81, 0x61, 0x78]), None),
+            // An invalid peer kind; `[34]` without one.
+            ("peer_kind_5", 7, ns(6, &[0x82, 0x18, 0x22, 0x05]), None),
+            ("peer_kind_missing", 7, ns(6, &[0x81, 0x18, 0x22]), None),
+            // Byron's query is the bare word8 0.
+            (
+                "byron_ok",
+                7,
+                ns(0, &[0x00]),
+                Some(mismatch_reply((0, "Byron"), (7, "Dijkstra"))),
+            ),
+            ("byron_bad_tag", 7, ns(0, &[0x01]), None),
+            ("byron_array", 7, ns(0, &[0x81, 0x00]), None),
+            // A Shelley query against a Byron ledger: a mismatch naming both.
+            (
+                "shelley_vs_byron",
+                0,
+                ns(1, &[0x81, 0x01]),
+                Some(mismatch_reply((1, "Shelley"), (0, "Byron"))),
+            ),
+            // The SAME era as the ledger decodes with that era's codec too: wrong arity,
+            // `[34]` without a peer kind, the removed tags 4 / 5 / 21, tag 27 at any
+            // other length, governance queries before Conway.
+            ("same_era_wrong_arity", 6, ns(6, &[0x82, 0x01, 0x00]), None),
+            (
+                "same_era_peer_kind_missing",
+                6,
+                ns(6, &[0x81, 0x18, 0x22]),
+                None,
+            ),
+            ("same_era_tag_4", 6, ns(6, &[0x81, 0x04]), None),
+            ("same_era_tag_5", 6, ns(6, &[0x81, 0x05]), None),
+            ("same_era_tag_21", 6, ns(6, &[0x82, 0x15, 0x80]), None),
+            (
+                "same_era_tag_27_len_2",
+                6,
+                ns(6, &[0x82, 0x18, 0x1b, 0x80]),
+                None,
+            ),
+            (
+                "same_era_governance_before_conway",
+                5,
+                ns(5, &[0x81, 0x17]),
+                None,
+            ),
+            ("same_era_no_such_tag", 6, ns(6, &[0x81, 0x18, 0x63]), None),
+            // A well-formed Byron query against a Byron ledger: decodable, but the node
+            // has no encoder for Byron's `UPI.State`, so it is refused, not answered.
+            ("byron_on_byron", 0, ns(0, &[0x00]), None),
+        ];
+        for (name, ledger_era, ns, expected) in cases {
+            let (mut client, server) =
+                connect_to_lsq_node(dir.path(), name, u32::from(ledger_era)).await;
+            client.send_query(query_if_current(&ns)).await.unwrap();
+            match (recv_within(&mut client).await, expected) {
+                (Ok(Ok(reply)), Some(want)) => assert_eq!(reply, want, "{name}"),
+                (Ok(Err(_)), None) => {}
+                (Ok(Ok(reply)), None) => panic!("{name}: answered {reply:02x?}"),
+                (Ok(Err(e)), Some(_)) => panic!("{name}: the connection ended: {e}"),
+                (Err(_), _) => panic!("{name}: no answer and no close"),
+            }
+            drop(client);
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+        }
+    }
+
+    /// #1484 follow-up: `query tip` is built from `GetChainPoint`, `GetChainBlockNo` and
+    /// `GetCurrentEra` (cardano-cli `runQueryTipCmd`), none of which is era-specific, so it
+    /// works in every era, Byron included; `GetEpochNo`, a Shelley-family `QueryIfCurrent`,
+    /// is what a Byron node cannot answer. Driven over the real server.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_tip_queries_work_in_every_era_over_the_real_server() {
+        let dir = tempfile::tempdir().unwrap();
+        for era in [0u32, 1, 5, 6, 7] {
+            let (mut client, server) =
+                connect_to_lsq_node(dir.path(), &format!("tip{era}"), era).await;
+            let tip = client
+                .query_tip()
+                .await
+                .unwrap_or_else(|e| panic!("era {era}: {e}"));
+            assert_eq!(tip.slot, 777, "era {era}");
+            assert_eq!(tip.hash, vec![0xab; 32], "era {era}");
+            assert_eq!(client.query_block_no().await.unwrap(), 99, "era {era}");
+            assert_eq!(client.query_era().await.unwrap(), era);
+            if era == 0 {
+                assert!(
+                    client.query_epoch().await.is_err(),
+                    "a Byron ledger has no Shelley-family queries"
+                );
+            } else {
+                assert_eq!(client.query_epoch().await.unwrap(), 42, "era {era}");
+            }
+            client.release().await.ok();
+            client.done().await.ok();
+            drop(client);
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+        }
+    }
+
+    /// A transaction is submitted in the node's current era, not a fixed one: the client asks
+    /// `GetCurrentEra` and writes that era into `MsgSubmitTx [0, [era, tag24(tx)]]`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tx_submission_names_the_nodes_current_era() {
+        use dugite_network::protocol;
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("tx.socket");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let mut handler = super::QueryHandler::new(11);
+        handler.update_state(crate::node::n2c_query::types::NodeStateSnapshot {
+            era: 7,
+            ..Default::default()
+        });
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut mux = dugite_network::Mux::new(dugite_network::UnixBearer::new(stream), false);
+            let mut hs = mux.subscribe(
+                protocol::PROTOCOL_HANDSHAKE,
+                dugite_network::Direction::ResponderDir,
+                65536,
+            );
+            let mut sq = mux.subscribe(
+                protocol::PROTOCOL_N2C_STATEQUERY,
+                dugite_network::Direction::ResponderDir,
+                1_048_576,
+            );
+            let mut tx = mux.subscribe(
+                protocol::PROTOCOL_N2C_TXSUBMISSION,
+                dugite_network::Direction::ResponderDir,
+                65536,
+            );
+            let mux_task = tokio::spawn(async move { mux.run().await });
+            let version = dugite_network::handshake::run_n2c_handshake_server(
+                &mut hs,
+                &dugite_network::N2CVersionData::new(1),
+            )
+            .await
+            .unwrap()
+            .version;
+            let lsq = tokio::spawn(async move {
+                let _ = protocol::local_state_query::server::LocalStateQueryServer::run(
+                    &mut sq, &handler, version,
+                )
+                .await;
+            });
+            let submitted = tx.recv().await.unwrap();
+            tx.send(vec![0x81, 0x01]).await.unwrap(); // MsgAcceptTx
+                                                      // Keep the connection up until the client has read the reply.
+            let _ = done_rx.await;
+            lsq.abort();
+            mux_task.abort();
+            submitted
+        });
+        let mut client = dugite_network::N2CClient::connect(&socket, 1)
+            .await
+            .unwrap();
+        client.submit_tx(&[0x80]).await.expect("accepted");
+        done_tx.send(()).ok();
+        let submitted = tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .expect("server finished")
+            .unwrap();
+        // [0, [era, tag24 bytes]]
+        let mut d = minicbor::Decoder::new(&submitted);
+        assert_eq!(d.array().unwrap(), Some(2));
+        assert_eq!(d.u32().unwrap(), 0, "MsgSubmitTx");
+        assert_eq!(d.array().unwrap(), Some(2));
+        assert_eq!(d.u8().unwrap(), 7, "the node's current era, not a fixed 6");
+    }
+
+    /// #1484: a malformed `QueryIfCurrent` is refused as Haskell's decoder refuses it
+    /// (`decodeNS`, `enforceSize`, `Word8` tags): the mini-protocol ends and no answer is
+    /// produced. The node used to default the era to 0 and the tag to 999 and answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn query_if_current_refuses_a_malformed_ns_over_the_real_server() {
+        let dir = tempfile::tempdir().unwrap();
+        // One connection per probe.
+        let malformed: [(&str, &[u8]); 6] = [
+            // No NS wrapper: `[0, [1]]` with the shelley query where the NS should be.
+            ("no_ns", &[0x81, 0x01]),
+            // An era index that is not a Word8.
+            ("era_text", &[0x82, 0x61, 0x36, 0x81, 0x01]),
+            // An era index no era has.
+            ("era_200", &[0x82, 0x18, 0xc8, 0x81, 0x01]),
+            // The query is not an array.
+            ("query_int", &[0x82, 0x06, 0x01]),
+            // An empty query array.
+            ("query_empty", &[0x82, 0x06, 0x80]),
+            // The query tag is not an integer.
+            ("tag_text", &[0x82, 0x06, 0x81, 0x61, 0x78]),
+        ];
+        for (name, ns_body) in malformed {
+            let (mut client, server) = connect_to_lsq_node(dir.path(), name, 6).await;
+            client.send_query(query_if_current(ns_body)).await.unwrap();
+            match recv_within(&mut client).await {
+                Ok(Err(_)) => {} // the connection ended
+                Ok(Ok(reply)) => {
+                    panic!("{name}: a malformed QueryIfCurrent was answered: {reply:02x?}")
+                }
+                Err(_) => panic!("{name}: the node neither answered nor closed"),
+            }
+            drop(client);
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+        }
+    }
+
     /// The UTxO replies `dugite-cli`'s tests decode are this node's own N2C output.
     ///
     /// Each reply is produced end to end: real `TransactionOutput`s, decoded from wire bytes,
