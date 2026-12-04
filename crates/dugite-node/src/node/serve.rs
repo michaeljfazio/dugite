@@ -1780,6 +1780,83 @@ mod tests {
         }
     }
 
+    /// A Conway standalone tx `[{0: [[txid, 0]], 1: [[address, 1_000_000]], 2: fee}, {}, true, null]`
+    /// paying `address` (raw address bytes).
+    fn conway_tx_paying(address: &[u8]) -> Vec<u8> {
+        let mut tx = vec![0x84, 0xa3, 0x00, 0x81, 0x82, 0x58, 0x20];
+        tx.extend_from_slice(&[0x11; 32]);
+        tx.push(0x00);
+        tx.extend_from_slice(&[0x01, 0x81, 0x82]);
+        // address as a byte string (all test addresses are under 256 bytes)
+        tx.extend_from_slice(&[0x58, address.len() as u8]);
+        tx.extend_from_slice(address);
+        tx.extend_from_slice(&[0x1a, 0x00, 0x0f, 0x42, 0x40]);
+        tx.extend_from_slice(&[0x02, 0x1a, 0x00, 0x03, 0x0d, 0x40]);
+        tx.extend_from_slice(&[0xa0, 0xf5, 0xf6]);
+        tx
+    }
+
+    /// Real mainnet Byron address `Ae2tdPwUPEZFRbyhz3cpfC2CumGzNkFBN2L42rcUc2yjQpEkxDbkPodpMAi`.
+    const REAL_BYRON_ADDRESS: &str =
+        "82d818582183581cba970ad36654d8dd8f74274b733452ddeab9a62a397746be3c42ccdda0001a9026da5b";
+
+    /// Byron-headed junk: too short, an unreadable body, a flipped CRC, a trailing byte.
+    fn junk_byron_addresses() -> Vec<(&'static str, Vec<u8>)> {
+        let real = hex::decode(REAL_BYRON_ADDRESS).unwrap();
+        let mut flipped = real.clone();
+        *flipped.last_mut().unwrap() ^= 1;
+        let mut trailing = real;
+        trailing.push(0);
+        vec![
+            ("82 00 01", vec![0x82, 0x00, 0x01]),
+            ("flipped CRC", flipped),
+            ("trailing byte", trailing),
+        ]
+    }
+
+    /// LocalTxSubmission: an output at a Byron-headed address that `decodeBootstrapAddress`
+    /// refuses fails the transaction DECODE, before any ledger rule runs.
+    ///
+    /// cardano-ledger `95b369053fd3`, `Cardano/Ledger/Address.hs` L655-663 and L700-703: header
+    /// `0x82` goes to `decodeBootstrapAddress`, a `decodeFull'` of the whole buffer through
+    /// `decodeCrcProtected` (array(2), tag 24, CRC check, no trailing byte). A real Byron address
+    /// still decodes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn validate_tx_refuses_an_output_at_a_junk_byron_address() {
+        let mut params = ProtocolParameters::mainnet_defaults();
+        params.protocol_version_major = 10;
+        let mut ledger_state = LedgerState::new(params.clone());
+        ledger_state.epochs.protocol_params = params;
+        let validator = LedgerTxValidator {
+            ledger: Arc::new(RwLock::new(ledger_state)),
+            slot_config: dugite_ledger::plutus::SlotConfig {
+                zero_time: 0,
+                zero_slot: 0,
+                slot_length: 1000,
+                safe_zone_horizon_slot: None,
+            },
+            metrics: Arc::new(crate::metrics::NodeMetrics::new()),
+            mempool: None,
+            network: dugite_primitives::network::NetworkId::Mainnet,
+            era_history: Arc::new(RwLock::new(conway_era_history_for_test())),
+        };
+        let real = validator.validate_tx(
+            6,
+            &conway_tx_paying(&hex::decode(REAL_BYRON_ADDRESS).unwrap()),
+        );
+        assert!(
+            !matches!(real, Err(TxValidationError::DecodeFailed { .. })),
+            "a real Byron address decodes (it may fail validation later): {real:?}"
+        );
+        for (label, junk) in junk_byron_addresses() {
+            let result = validator.validate_tx(6, &conway_tx_paying(&junk));
+            assert!(
+                matches!(&result, Err(TxValidationError::DecodeFailed { reason }) if reason.contains("output address")),
+                "an output at {label} must fail the decode, got {result:?}"
+            );
+        }
+    }
+
     /// The attack: spend a UTxO locked by a PlutusV3 script that exists only as
     /// the reference script of a bystander reference input, with no witness,
     /// no redeemer and no collateral. Before the fix `validate_tx` returned `Ok`.
