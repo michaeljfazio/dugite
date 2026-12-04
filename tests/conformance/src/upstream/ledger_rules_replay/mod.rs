@@ -270,6 +270,7 @@ struct Tally {
     matched: usize,
     diverged: usize,
     agreed_reject: usize,
+    decode_reject: usize,
     harness_errors: usize,
 }
 
@@ -560,6 +561,15 @@ fn run_checks(dir: &Path, selection: Selection) {
                 match &verdict {
                     Verdict::Match => t.matched += 1,
                     Verdict::AgreedReject(_) => t.agreed_reject += 1,
+                    // An unlisted (or unreviewed) decode rejection is a harness error.
+                    Verdict::DecodeReject(o) => {
+                        let tag = expected::manifest_tag().unwrap_or_default();
+                        if expected::decode_reject_check(&id, &tag, o).is_ok() {
+                            t.decode_reject += 1
+                        } else {
+                            t.harness_errors += 1
+                        }
+                    }
                     Verdict::Diverges(o) => {
                         t.diverged += 1;
                         *classes
@@ -632,8 +642,8 @@ fn run_checks(dir: &Path, selection: Selection) {
         );
         for (rule, t) in &tallies {
             eprintln!(
-                "[ledger-rules]   {rule}: applied {} · matched {} · agreed-reject {} · diverged {} · harness errors {}",
-                t.applied, t.matched, t.agreed_reject, t.diverged, t.harness_errors
+                "[ledger-rules]   {rule}: applied {} · matched {} · agreed-reject {} · decode-reject {} · diverged {} · harness errors {}",
+                t.applied, t.matched, t.agreed_reject, t.decode_reject, t.diverged, t.harness_errors
             );
         }
         for (class, n) in &classes {

@@ -8,7 +8,11 @@
 //!   it (`#NNNN`); and
 //! * an **agreed rejection** (`AGREED_REJECT ...`): Haskell rejected the signal
 //!   and dugite's validator rejects it too. The dump does not carry Haskell's
-//!   predicate, so the entry pins dugite's reason; its issue column is `-`.
+//!   predicate, so the entry pins dugite's reason; its issue column is `-`; and
+//! * a **decode rejection** (`DECODE_REJECT ...`): Haskell rejected the signal and
+//!   dugite's WIRE decoder refuses the transaction before any rule runs, as the Haskell
+//!   node's wire decoder does. See [`DECODE_REJECT_VECTORS`]. The entry pins dugite's
+//!   decode error text (and a digest of it); its issue column is `-`.
 //!
 //! The gate fails on:
 //!
@@ -22,6 +26,13 @@
 //!   changes it);
 //! * a **stale id** — an entry whose vector is not in the corpus;
 //! * an entry **without an issue** (or an `AGREED_REJECT` with one).
+//!
+//! A decode failure is a harness error, never a verdict, with ONE exception: a vector
+//! named in [`DECODE_REJECT_VECTORS`] whose Haskell verdict is a rejection (no `st_out`)
+//! and which is recorded here with the decode error it produces. Any other decode
+//! failure, a decode failure on a vector Haskell ACCEPTED (a dugite false reject) and a
+//! listed vector that is not recorded all fail the gate; a recorded entry whose vector
+//! now decodes fails it too (the verdict then differs).
 //!
 //! This is NOT the `conformance_skip.txt` contract, which only notices a path
 //! that stopped existing. Nothing here skips a vector: every entry is a vector
@@ -77,6 +88,85 @@ pub const ISSUE_TITLES: &[(u64, &str)] = &[
     (1134, "ledger: Haskell snapshot import ignores cgsCommittee = SNothing (no-confidence)"),
     (1197, "ledger: mark snapshot keeps delegations of zero-stake credentials"),
 ];
+
+/// The vectors whose signal the Haskell WIRE decoder refuses, and why. The only vectors
+/// that may be recorded as `DECODE_REJECT`; regeneration refuses any other decode
+/// failure, and the gate reports it as a harness error.
+///
+/// `LEDGER/test_6004`, `LEDGER/test_6008`: Conway transactions proposing a
+/// `HardForkInitiation` to protocol version 13. Upstream ImpSpec builds the transaction
+/// in memory and never decodes it, so Haskell's LEDGER rule rejects it with
+/// `ProposalCantFollow`. A node receiving those bytes refuses them at decode:
+/// cardano-ledger rev 95b369053fd32422695a81fb7d5289d6dd35eee2,
+/// `libs/cardano-ledger-core/src/Cardano/Ledger/BaseTypes.hs` L247-264, `decodeProtVer`
+/// fails with "Protocol version N exceeds the maximum expected version of M" where
+/// M = succ (ProtVerHigh era) (12 in Conway), and
+/// `eras/conway/impl/src/Cardano/Ledger/Conway/Governance/Procedures.hs` L946-965,
+/// the `HardForkInitiation` decoder, uses it. dugite rejects at decode too.
+///
+/// Each entry is bound to what it was reviewed against: the vector id is positional, so a
+/// corpus bump can renumber vectors, and a regression can make the same vector fail to
+/// decode earlier on another field. An entry therefore also pins the corpus tag it was
+/// reviewed on and the EXACT decode error text. The gate and regeneration treat a decode
+/// rejection as a harness error unless the id, the file's `# corpus:` tag and the error
+/// text all match the entry ([`decode_reject_check`]).
+pub const DECODE_REJECT_VECTORS: &[DecodeRejectVector] = &[
+    DecodeRejectVector {
+        id: "LEDGER/test_6004",
+        corpus_tag: "conformance-corpus-v20261128-084556",
+        error: DECODE_REJECT_PV13_ERROR,
+    },
+    DecodeRejectVector {
+        id: "LEDGER/test_6008",
+        corpus_tag: "conformance-corpus-v20261128-084556",
+        error: DECODE_REJECT_PV13_ERROR,
+    },
+];
+
+const DECODE_REJECT_PV13_ERROR: &str =
+    "CBOR decoding error: Protocol version 13 exceeds the maximum expected version of 12";
+
+/// One reviewed decode rejection; see [`DECODE_REJECT_VECTORS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodeRejectVector {
+    pub id: &'static str,
+    /// The corpus release tag the id was reviewed against.
+    pub corpus_tag: &'static str,
+    /// dugite's decode error, exactly (`Display` of the decode error).
+    pub error: &'static str,
+}
+
+/// Whether `observed` (a `DECODE_REJECT` result for `id`) is exactly the reviewed one for
+/// the corpus `tag`: the id is listed, its pinned corpus is `tag`, and the observed result
+/// is the one the pinned error text produces. `Err` names what differs.
+pub fn decode_reject_check(id: &str, tag: &str, observed: &str) -> Result<(), String> {
+    let Some(v) = DECODE_REJECT_VECTORS.iter().find(|v| v.id == id) else {
+        return Err(format!(
+            "the transaction does not decode and the vector is not one of the \
+             DECODE_REJECT_VECTORS: {observed}"
+        ));
+    };
+    if v.corpus_tag != tag {
+        return Err(format!(
+            "DECODE_REJECT_VECTORS reviewed {id} on corpus `{}` but the corpus is `{tag}`: \
+             re-review the vector (ids are positional) and update the entry: {observed}",
+            v.corpus_tag
+        ));
+    }
+    let want = crate::upstream::ledger_rules_replay::replay::decode_reject_observed(v.error);
+    if observed != want {
+        return Err(format!(
+            "{id}: the decode error is not the reviewed one `{}`: {observed}",
+            v.error
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `observed` is a decode-rejection result.
+pub fn is_decode_reject(observed: &str) -> bool {
+    observed.starts_with("DECODE_REJECT")
+}
 
 /// The number of LEDGER and NEWEPOCH vectors each pinned corpus holds. A corpus
 /// with fewer (a truncated download) fails instead of passing on what is left; a
@@ -149,7 +239,7 @@ impl Expected {
                     n + 1
                 ));
             };
-            let agreed = obs.starts_with("AGREED_REJECT");
+            let agreed = obs.starts_with("AGREED_REJECT") || is_decode_reject(obs);
             if agreed && issue != "-" {
                 return Err(format!(
                     "line {}: {id}: an agreed rejection has no issue",
@@ -198,7 +288,11 @@ impl Expected {
             "# Vectors on which dugite does not simply match Haskell, among the replayed ImpSpec rules.\n\
              # One `<vector id><TAB><observed result><TAB><issue>` per line. The gate fails on an unknown id,\n\
              # on an entry that now matches (delete it), on a changed observed result, on a stale id and on\n\
-             # an entry without an issue. Regenerate only to RECORD a reviewed change (see expected.rs).\n",
+             # an entry without an issue. A DECODE_REJECT is the Haskell wire decoder's refusal, which dugite\n\
+             # shares; only the vectors named in expected.rs may carry one (cardano-ledger rev\n\
+             # 95b369053fd32422695a81fb7d5289d6dd35eee2: Cardano/Ledger/BaseTypes.hs L247-264 decodeProtVer,\n\
+             # used by the HardForkInitiation decoder, Conway/Governance/Procedures.hs L946-965).\n\
+             # Regenerate only to RECORD a reviewed change (see expected.rs).\n",
         );
         s.push_str(&format!("# corpus: {}\n", self.corpus_tag));
         for (n, title) in &self.issue_titles {
@@ -264,10 +358,10 @@ impl Expected {
 ///   an error until an issue is filed for it and a rule keyed by vector id is
 ///   added here (the observed result does not carry the transaction).
 ///
-/// `Ok(None)` for an `AGREED_REJECT` (no issue). `Err` for a result that fits
+/// `Ok(None)` for an `AGREED_REJECT` or `DECODE_REJECT` (no issue). `Err` for a result that fits
 /// none of these: regeneration then fails instead of inventing an issue.
 pub fn issue_for(id: &str, observed: &str) -> Result<Option<String>, String> {
-    if observed.starts_with("AGREED_REJECT") {
+    if observed.starts_with("AGREED_REJECT") || is_decode_reject(observed) {
         return Ok(None);
     }
     let has = |needle: &str| observed.contains(needle);
@@ -312,6 +406,14 @@ pub fn entry_for(id: &str, verdict: &Verdict) -> Result<Option<Entry>, String> {
     match verdict {
         Verdict::Match => Ok(None),
         Verdict::HarnessError(e) => Err(format!("{id}: harness error: {e}")),
+        Verdict::DecodeReject(o) => {
+            decode_reject_check(id, &manifest_tag()?, o)
+                .map_err(|e| format!("{id}: a harness error, never recorded: {e}"))?;
+            Ok(Some(Entry {
+                observed: o.clone(),
+                issue: "-".into(),
+            }))
+        }
         Verdict::AgreedReject(o) | Verdict::Diverges(o) => Ok(Some(Entry {
             observed: o.clone(),
             issue: issue_for(id, o)?.unwrap_or_else(|| "-".into()),
@@ -347,7 +449,8 @@ pub enum Gate {
         recorded: String,
         observed: String,
     },
-    /// The harness failed to run the vector.
+    /// The harness failed to run the vector, or it did not decode and is not a
+    /// listed, recorded `DECODE_REJECT`.
     HarnessError(String),
 }
 
@@ -374,17 +477,36 @@ pub fn gate(expected: &Expected, id: &str, verdict: &Verdict) -> Gate {
     let recorded = expected.entries.get(id).map(|e| &e.observed);
     match (verdict, recorded) {
         (Verdict::HarnessError(e), _) => Gate::HarnessError(e.clone()),
+        // A decode rejection is judged only for a listed vector on the corpus and with the
+        // decode error it was reviewed for (`decode_reject_check`), and only against its
+        // recorded entry: otherwise it is a harness error; listed but unrecorded it is
+        // unknown (the entry is the reviewed record); recorded it must reproduce.
+        (Verdict::DecodeReject(o), _)
+            if decode_reject_check(id, &expected.corpus_tag, o).is_err() =>
+        {
+            Gate::HarnessError(
+                decode_reject_check(id, &expected.corpus_tag, o).expect_err("checked above"),
+            )
+        }
         (Verdict::Match, None) => Gate::Ok,
         (Verdict::Match, Some(r)) => Gate::NowMatches {
             recorded: r.clone(),
         },
-        (Verdict::Diverges(o) | Verdict::AgreedReject(o), None) => Gate::Unknown {
-            observed: o.clone(),
-        },
-        (Verdict::Diverges(o) | Verdict::AgreedReject(o), Some(r)) if o == r => Gate::Ok,
-        (Verdict::Diverges(o) | Verdict::AgreedReject(o), Some(r)) => Gate::Changed {
-            recorded: r.clone(),
-            observed: o.clone(),
-        },
+        (Verdict::Diverges(o) | Verdict::AgreedReject(o) | Verdict::DecodeReject(o), None) => {
+            Gate::Unknown {
+                observed: o.clone(),
+            }
+        }
+        (Verdict::Diverges(o) | Verdict::AgreedReject(o) | Verdict::DecodeReject(o), Some(r))
+            if o == r =>
+        {
+            Gate::Ok
+        }
+        (Verdict::Diverges(o) | Verdict::AgreedReject(o) | Verdict::DecodeReject(o), Some(r)) => {
+            Gate::Changed {
+                recorded: r.clone(),
+                observed: o.clone(),
+            }
+        }
     }
 }
