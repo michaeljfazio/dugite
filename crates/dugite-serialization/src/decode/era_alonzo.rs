@@ -1548,7 +1548,9 @@ pub(crate) fn decode_alonzo_auxiliary_data(
 /// Decode a standalone Alonzo-family transaction from raw CBOR bytes.
 ///
 /// Covers Allegra (era_id=2), Mary (era_id=3), and Alonzo (era_id=4).
-/// The standalone tx format is `[body_map, witness_set_map, is_valid_bool, aux_data]`.
+/// Alonzo's standalone tx format is `[body_map, witness_set_map, ?is_valid_bool, aux_data]`
+/// (the flag may be omitted); Allegra and Mary are `ShelleyTx`, exactly
+/// `[body_map, witness_set_map, aux_data]`.
 ///
 /// The `era` argument is stamped onto the returned [`Transaction`] and controls
 /// which body fields are decoded (Allegra adds validity_start, Mary adds mint,
@@ -1565,9 +1567,9 @@ pub(crate) fn decode_alonzo_family_tx_standalone(
     // Alonzo decodes an `AlonzoTx` (`decodeRecordNamed "AlonzoTx" fst`: definite 3 or 4,
     // or indefinite with the break after the last field, the `isValid` flag optional).
     let pre_alonzo = matches!(era, Era::Allegra | Era::Mary);
-    let (alonzo_tx_len, has_flag_slot) = if pre_alonzo {
-        let slot = crate::decode::era_shelley::open_pre_alonzo_tx_envelope(&mut r, "tx")?;
-        (None, slot)
+    let alonzo_tx_len = if pre_alonzo {
+        crate::decode::era_shelley::open_pre_alonzo_tx_envelope(&mut r, "tx")?;
+        None
     } else {
         let len = r.read_array_header()?;
         if !matches!(len, Some(3) | Some(4) | None) {
@@ -1575,7 +1577,7 @@ pub(crate) fn decode_alonzo_family_tx_standalone(
                 "{era:?} tx: expected array(3) or array(4), got {len:?}"
             )));
         }
-        (Some(len), false)
+        Some(len)
     };
 
     // 1. Body — capture raw bytes for hash computation
@@ -1590,17 +1592,9 @@ pub(crate) fn decode_alonzo_family_tx_standalone(
     let witness_set = ws_raw.value;
 
     // 3. is_valid bool. Alonzo peeks the token type (a bool is the flag, anything else means
-    // it was omitted); the legacy pre-Alonzo 4-element shape always has the slot.
+    // it was omitted). Allegra and Mary have no flag at all (`ShelleyTx`).
     let mut flag_supplied = false;
-    let is_valid = if has_flag_slot {
-        let ty = r.peek_major()?;
-        if ty == Type::Bool {
-            r.read_bool()?
-        } else {
-            r.skip()?;
-            true
-        }
-    } else if !pre_alonzo && r.peek_major()? == Type::Bool {
+    let is_valid = if !pre_alonzo && r.peek_major()? == Type::Bool {
         flag_supplied = true;
         r.read_bool()?
     } else {
@@ -2832,7 +2826,9 @@ mod tests {
     // ── Standalone tx decoder (Alonzo family) ──────────────────────────────
 
     fn build_alonzo_standalone_tx(era: Era) -> Vec<u8> {
-        let mut tx = vec![0x84];
+        // Allegra and Mary are `ShelleyTx`, `[body, witnesses, aux]`; Alonzo carries `isValid`.
+        let has_is_valid = era == Era::Alonzo;
+        let mut tx = vec![if has_is_valid { 0x84 } else { 0x83 }];
         // body
         tx.push(0xa3);
         tx.extend(cbor_uint(0));
@@ -2843,11 +2839,12 @@ mod tests {
         tx.extend(cbor_uint(500_000));
         // ws
         tx.push(0xa0);
-        // is_valid
-        tx.push(0xf5);
+        if has_is_valid {
+            // is_valid
+            tx.push(0xf5);
+        }
         // aux
         tx.push(0xf6);
-        let _ = era;
         tx
     }
 

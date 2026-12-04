@@ -63,13 +63,16 @@ fn nested_declared_scripts(variant: usize) -> Vec<u8> {
 
 /// Tx `[body, witness_set{1: [script]}, ..]` for the era's wire shape.
 fn tx(era_id: u16, script: &[u8]) -> Vec<u8> {
-    // Shelley .. Conway standalone txs are `[body, witness_set, is_valid, aux]`.
-    let _ = era_id;
-    let mut v = vec![0x84];
+    // Alonzo .. Conway standalone txs are `[body, witness_set, is_valid, aux]`; Shelley..Mary
+    // have no `isValid` (`ShelleyTx`).
+    let has_is_valid = (4..=6).contains(&era_id);
+    let mut v = vec![if has_is_valid { 0x84 } else { 0x83 }];
     v.extend_from_slice(&[0xa4, 0x00, 0x80, 0x01, 0x80, 0x02, 0x00, 0x03, 0x00]);
     v.extend_from_slice(&[0xa1, 0x01, 0x81]);
     v.extend_from_slice(script);
-    v.push(0xf5);
+    if has_is_valid {
+        v.push(0xf5);
+    }
     v.push(0xf6);
     v
 }

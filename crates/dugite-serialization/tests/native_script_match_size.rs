@@ -285,7 +285,8 @@ fn parts(script: &[u8], site: Site) -> (Vec<u8>, Vec<u8>, Option<Vec<u8>>) {
 
 fn tx_bytes(era_id: u16, script: &[u8], site: Site) -> Vec<u8> {
     let (body, wits, aux) = parts(script, site);
-    let has_is_valid = era_id != DIJKSTRA;
+    // `isValid` exists from Alonzo to Conway; Shelley..Mary (`ShelleyTx`) and Dijkstra have none.
+    let has_is_valid = (4..=6).contains(&era_id);
     let mut v = vec![if has_is_valid { 0x84 } else { 0x83 }];
     v.extend(body);
     v.extend(wits);
