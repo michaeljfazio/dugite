@@ -1708,7 +1708,7 @@ pub(crate) fn provided_witness_key_hashes(tx: &Transaction) -> HashSet<Hash28> {
 /// the previous wrong-direction check falsely rejected two confirmed mainnet
 /// txs during the v2.0.4 soak (432b916e…/e1f29011…, blocks 9,074,761/
 /// 9,075,213 — all-Shelley inputs + a redundant bootstrap witness).
-fn check_byron_input_witnesses(
+pub(crate) fn check_byron_input_witnesses(
     tx: &Transaction,
     utxo_set: &dyn UtxoLookup,
 ) -> Vec<ValidationError> {
@@ -1763,6 +1763,22 @@ fn check_byron_input_witnesses(
     errors
 }
 
+/// Verify the Ed25519 signature of every bootstrap witness over `tx_hash_bytes`:
+/// the bootstrap half of `Shelley.validateVerifiedWits`. A Dijkstra
+/// sub-transaction's own UTXOW runs it over the sub-transaction's id
+/// (`Dijkstra/Rules/SubUtxow.hs:240`, cardano-ledger 95b369053fd3).
+pub(crate) fn verify_bootstrap_witness_signatures(
+    tx: &Transaction,
+    tx_hash_bytes: &[u8],
+    pv_major: u64,
+) -> Vec<ValidationError> {
+    tx.witness_set
+        .bootstrap_witnesses
+        .iter()
+        .filter_map(|bw| verify_single_bootstrap_witness(bw, tx_hash_bytes, pv_major))
+        .collect()
+}
+
 /// Verify all bootstrap witnesses in a transaction (signature) and the
 /// Byron-input witness coverage.
 fn verify_bootstrap_witnesses(
@@ -1771,12 +1787,7 @@ fn verify_bootstrap_witnesses(
     tx_hash_bytes: &[u8],
     pv_major: u64,
 ) -> Vec<ValidationError> {
-    let mut errors: Vec<ValidationError> = tx
-        .witness_set
-        .bootstrap_witnesses
-        .iter()
-        .filter_map(|bw| verify_single_bootstrap_witness(bw, tx_hash_bytes, pv_major))
-        .collect();
+    let mut errors = verify_bootstrap_witness_signatures(tx, tx_hash_bytes, pv_major);
     errors.extend(check_byron_input_witnesses(tx, utxo_set));
     errors
 }

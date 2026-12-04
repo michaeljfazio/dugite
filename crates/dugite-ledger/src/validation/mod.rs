@@ -37,6 +37,9 @@ pub(crate) use scripts::evaluate_native_script_with_guards;
 // Dijkstra sub-transaction rule (SUBUTXOW) in `eras::dijkstra`.
 pub(crate) use phase1::dijkstra_account_key;
 pub(crate) use phase1::{
+    check_byron_input_witnesses, provided_witness_key_hashes, verify_bootstrap_witness_signatures,
+};
+pub(crate) use phase1::{
     dijkstra_aggregate_plutus_script_hashes, dijkstra_sub_level_native_scripts_provided,
     failing_native_scripts_among, native_scripts_provided, sub_tx_script_hashes_needed,
 };

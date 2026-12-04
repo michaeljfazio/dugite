@@ -202,8 +202,9 @@ impl EraRules for DijkstraRules {
         //     TxBody key 14 — `guards` — declares a set of stake
         //     credentials each of which must be additionally authorised
         //     by the tx. Authorisation is satisfied either:
-        //       - VerificationKey credential: a matching vkey signature
-        //         (key-hash present in the tx's vkey witness set).
+        //       - VerificationKey credential: a matching vkey or bootstrap
+        //         witness (key-hash present in `keyHashWitnessesTxWits`, the
+        //         union of both).
         //       - Script credential: a script in the witness set (native
         //         or Plutus) whose hash matches the credential AND which
         //         itself successfully evaluates.
@@ -940,11 +941,13 @@ fn apply_sub_transactions(
         //     (mirrors `Shelley.validateVerifiedWits`, and the parent tx's
         //     own Rule 14 in `validation/phase1.rs`). A presence-only check
         //     accepts a witness that does not actually sign — this closes
-        //     that gap for sub-txs.
+        //     that gap for sub-txs. Bootstrap witnesses are verified the same
+        //     way (#1271).
         //   - `SubMissingVKeyWitnessesUTXOW` (SubUtxow.hs tag 2) — every
         //     key hash the sub-tx's OWN inputs/withdrawals/certificates
-        //     require must be COVERED by one of those (now verified)
-        //     witnesses. Reuses `ConwayRules::required_witnesses`
+        //     require, plus the root of each Byron spending input (#1271),
+        //     must be COVERED by the vkey OR bootstrap witnesses' key hashes
+        //     (`keyHashWitnessesTxWits`). Reuses `ConwayRules::required_witnesses`
         //     (byte-identical logic to the parent tx's own witness
         //     sufficiency check), evaluated against `working_certs`/
         //     `working_gov` for the same fold-threading reason as above.
@@ -1026,6 +1029,29 @@ fn apply_sub_transactions(
             }
         }
 
+        // SubInvalidWitnessesUTXOW, bootstrap half: `validateVerifiedWits`
+        // checks every vkey AND every bootstrap witness against the sub-tx's own
+        // id (`Dijkstra/Rules/SubUtxow.hs:240`, cardano-ledger 95b369053fd3;
+        // `Shelley.validateVerifiedWits` covers `addrTxWitsL` and
+        // `bootAddrTxWitsL`). A bootstrap witness whose signature does not
+        // verify, or that is structurally malformed, rejects the sub-tx.
+        {
+            let bad = crate::validation::verify_bootstrap_witness_signatures(
+                &envelope,
+                sub.tx_id.as_bytes(),
+                ctx.params.protocol_version_major,
+            );
+            if !bad.is_empty() {
+                return Err(LedgerError::InvalidTransaction(format!(
+                    "SubInvalidWitnessesUTXOW: sub-tx {} of parent {} has invalid bootstrap \
+                     witnesses {:?} — aborting the ENTIRE top-level tx",
+                    sub.tx_id.to_hex(),
+                    tx.hash.to_hex(),
+                    bad
+                )));
+            }
+        }
+
         // SubScriptWitnessNotValidatingUTXOW (SubUtxow.hs tag 3). Every native
         // script the sub-tx PROVIDES (its own witness set, plus the reference
         // scripts on its own spending and reference inputs) whose hash the
@@ -1078,17 +1104,30 @@ fn apply_sub_transactions(
                 &working_certs,
                 &working_gov,
             );
-            let signed: HashSet<Hash28> = sub
-                .witness_set
-                .vkey_witnesses
-                .iter()
-                .filter(|w| w.vkey.len() == 32)
-                .map(|w| dugite_primitives::hash::blake2b_224(&w.vkey))
-                .collect();
+            // The PROVIDED set is `keyHashWitnessesTxWits`: the vkey witnesses'
+            // key hashes UNION the bootstrap witnesses' (`SubUtxow.hs:236`,
+            // `Core.hs:548-555`, cardano-ledger 95b369053fd3).
+            let signed: HashSet<Hash28> = crate::validation::provided_witness_key_hashes(&envelope);
             let missing: Vec<Hash28> = required.difference(&signed).copied().collect();
-            if !missing.is_empty() {
+            // The NEEDED set also holds every Byron spending input's root
+            // (`getShelleyWitsVKeyNeededNoGov`'s `inputAuthors`,
+            // `Shelley/UTxO.hs:216-227`: `AddrBootstrap bootAddr -> Set.insert
+            // (asWitness (bootstrapKeyHash bootAddr))`), which
+            // `required_witnesses` does not model. It is met by a vkey witness
+            // hashing to the root or by a bootstrap witness rebuilding it.
+            let byron_missing: Vec<String> =
+                crate::validation::check_byron_input_witnesses(&envelope, &utxo.utxo_set)
+                    .into_iter()
+                    .filter_map(|e| match e {
+                        crate::validation::ValidationError::MissingInputWitness(root) => Some(root),
+                        _ => None,
+                    })
+                    .collect();
+            if !missing.is_empty() || !byron_missing.is_empty() {
                 let mut missing_hex: Vec<String> = missing.iter().map(|h| h.to_hex()).collect();
+                missing_hex.extend(byron_missing);
                 missing_hex.sort();
+                missing_hex.dedup();
                 return Err(LedgerError::InvalidTransaction(format!(
                     "SubMissingVKeyWitnessesUTXOW: sub-tx {} of parent {} is missing vkey \
                      witnesses for {:?} — aborting the ENTIRE top-level tx",
@@ -2020,10 +2059,13 @@ fn validate_sub_certificate(
 /// authorised by one of:
 ///
 /// - **Key-hash guard** (`Credential::VerificationKey`): a matching vkey
-///   signature in `witness_set.vkey_witnesses`. The witness's vkey is
-///   blake2b-224 hashed to derive the key-hash and compared against the
-///   guard hash. Bootstrap witnesses are NOT eligible — guards admit
-///   only the Shelley-style Ed25519 key witnesses.
+///   signature in `witness_set.vkey_witnesses`, or a bootstrap witness whose
+///   key hash equals the guard. A key-hash guard is a required signer
+///   (`reqSignerHashesTxBodyG = guardsTxBodyL . to (foldr' insertKeyHash
+///   mempty ...)`, `Dijkstra/TxBody.hs:1420`, cardano-ledger 95b369053fd3)
+///   and is checked against `keyHashWitnessesTxWits`, the union of the vkey
+///   and bootstrap witness key hashes (`Core.hs:548-555`). Only the NATIVE
+///   SCRIPT evaluation below is vkey-only (`validateNativeScript`).
 ///
 /// - **Script-hash guard** (`Credential::Script`): a script in the
 ///   witness set (native or Plutus V1-V4) whose hash matches the guard.
@@ -2063,16 +2105,20 @@ fn check_guard_witnesses(
     // malformed entries (non-32-byte vkeys) so they cannot satisfy a
     // guard by accident; the witness-malformedness predicate elsewhere
     // is the one that rejects such txs at the appropriate phase.
-    let signed: HashSet<Hash28> = ws
+    let signed_vkey: HashSet<Hash28> = ws
         .vkey_witnesses
         .iter()
         .filter(|w| w.vkey.len() == 32)
         .map(|w| dugite_primitives::hash::blake2b_224(&w.vkey))
         .collect();
+    // A key-hash guard is satisfied by the vkey OR bootstrap witness key hashes
+    // (`keyHashWitnessesTxWits`), the same shared union the rest of Phase-1 uses.
+    let signed: HashSet<Hash28> = crate::validation::provided_witness_key_hashes(tx);
     // For native-script evaluation we use the padded `Hash32` form the
-    // existing evaluator expects.
+    // existing evaluator expects, over the VKEY witnesses only: Haskell's
+    // `validateNativeScript` signs with `witVKeyHash` of `addrTxWitsL` alone.
     let signed_h32: HashSet<dugite_primitives::hash::Hash<32>> =
-        signed.iter().map(|h| h.to_hash32_padded()).collect();
+        signed_vkey.iter().map(|h| h.to_hash32_padded()).collect();
 
     // ── Script-hash satisfaction map ───────────────────────────────────
     // Every script the tx PROVIDES: its witness set plus the reference
@@ -2137,8 +2183,8 @@ fn check_guard_witnesses(
         if !ok {
             return Err(LedgerError::InvalidTransaction(format!(
                 "MissingGuardWitness: guard credential {cred:?} not satisfied \
-                 (key-hash guards need a matching vkey signature; script-hash \
-                 guards need a matching native or Plutus script in the witness set)"
+                 (key-hash guards need a matching vkey or bootstrap witness; \
+                 script-hash guards need a matching native or Plutus script in the witness set)"
             )));
         }
     }
@@ -3703,6 +3749,173 @@ mod tests {
             result.expect(
                 "the SAME sub-tx WITH a matching vkey witness must be accepted \
                  (control for SubMissingVKeyWitnessesUTXOW)",
+            );
+
+            // ---- #1271: bootstrap witnesses at the sub-tx level -------------
+            // `SubUtxow` takes `keyHashWitnessesTxWits` (vkey UNION bootstrap key
+            // hashes) as the provided set, verifies the bootstrap signatures
+            // (`validateVerifiedWits`) and adds each Byron spending input's
+            // `bootstrapKeyHash` to the needed set
+            // (`Dijkstra/Rules/SubUtxow.hs:236-249`; `Shelley/UTxO.hs:216-227`,
+            // cardano-ledger 95b369053fd3).
+            let boot_sk = dugite_crypto::keys::PaymentSigningKey::generate();
+            let boot_vk = boot_sk.verification_key().to_bytes().to_vec();
+            let make_bootstrap =
+                |sk: &dugite_crypto::keys::PaymentSigningKey, vk: &[u8], signed_over: Hash32| {
+                    dugite_primitives::transaction::BootstrapWitness {
+                        vkey: vk.to_vec(),
+                        signature: sk.sign(signed_over.as_bytes()),
+                        chain_code: vec![0x42; 32],
+                        attributes: vec![0xa0],
+                    }
+                };
+            let byron_sub_id = Hash32::from_bytes([0x20; 32]);
+            let boot_root = make_bootstrap(&boot_sk, &boot_vk, byron_sub_id).key_hash();
+            let boot_addr = dugite_primitives::address::Address::Byron(
+                crate::byron_fixture::address_with_root(*boot_root.as_bytes()),
+            );
+            let byron_in = make_input(0x20, 0);
+            let byron_out = make_output(boot_addr, 10_000_000);
+            let byron_sub = |wits: TransactionWitnessSet| SubTransaction {
+                tx_id: byron_sub_id,
+                inputs: vec![byron_in.clone()],
+                outputs: vec![make_output(addr.clone(), 5_000_000)],
+                witness_set: wits,
+                ..Default::default()
+            };
+            let byron_seed = vec![(byron_in.clone(), byron_out.clone())];
+
+            // (a) A Byron input and NO witness: rejected, naming the root.
+            let (result, utxo_after) = run_one_sub(
+                byron_sub(TransactionWitnessSet::default()),
+                byron_seed.clone(),
+            );
+            let err = result.expect_err("a sub-tx spending a Byron input with no witness");
+            assert!(
+                format!("{err:?}").contains("SubMissingVKeyWitnessesUTXOW")
+                    && format!("{err:?}").contains(&boot_root.to_hex()),
+                "must name SubMissingVKeyWitnessesUTXOW and the Byron root, got: {err:?}"
+            );
+            assert_eq!(
+                utxo_after.utxo_set.lookup(&byron_in),
+                Some(byron_out.clone()),
+                "a rejected sub-tx must not mutate the UTxO set"
+            );
+
+            // (b) The SAME sub-tx with a bootstrap witness that rebuilds the root.
+            let boot_wits = TransactionWitnessSet {
+                bootstrap_witnesses: vec![make_bootstrap(&boot_sk, &boot_vk, byron_sub_id)],
+                ..Default::default()
+            };
+            let (result, _) = run_one_sub(byron_sub(boot_wits), byron_seed.clone());
+            result.expect("a bootstrap witness covering the Byron root must be accepted");
+
+            // (c) A bootstrap witness for the right root whose signature does not
+            // verify (signed over another id): `validateVerifiedWits`.
+            let bad_sig_wits = TransactionWitnessSet {
+                bootstrap_witnesses: vec![make_bootstrap(
+                    &boot_sk,
+                    &boot_vk,
+                    Hash32::from_bytes([0x99; 32]),
+                )],
+                ..Default::default()
+            };
+            let (result, _) = run_one_sub(byron_sub(bad_sig_wits), byron_seed.clone());
+            let err = result.expect_err("a bootstrap witness with a bad signature");
+            assert!(
+                format!("{err:?}").contains("SubInvalidWitnessesUTXOW")
+                    && format!("{err:?}").contains("bootstrap"),
+                "must name SubInvalidWitnessesUTXOW, got: {err:?}"
+            );
+
+            // (d) A valid bootstrap witness for ANOTHER root does not cover it.
+            let other_sk = dugite_crypto::keys::PaymentSigningKey::generate();
+            let other_vk = other_sk.verification_key().to_bytes().to_vec();
+            let other_wits = TransactionWitnessSet {
+                bootstrap_witnesses: vec![make_bootstrap(&other_sk, &other_vk, byron_sub_id)],
+                ..Default::default()
+            };
+            let (result, _) = run_one_sub(byron_sub(other_wits), byron_seed.clone());
+            let err = result.expect_err("a bootstrap witness for a different root");
+            assert!(
+                format!("{err:?}").contains("SubMissingVKeyWitnessesUTXOW"),
+                "must name SubMissingVKeyWitnessesUTXOW, got: {err:?}"
+            );
+
+            // (e) A vkey witness whose key hash IS the root covers it too (the
+            // preprod synthetic-Byron-address shape, `check_byron_input_witnesses`).
+            let fixture_in = make_input(0x21, 0);
+            let fixture_out = make_output(crate::byron_fixture::address(), 10_000_000);
+            let fixture_sub = SubTransaction {
+                tx_id: Hash32::from_bytes([0x21; 32]),
+                inputs: vec![fixture_in.clone()],
+                outputs: vec![make_output(addr.clone(), 5_000_000)],
+                witness_set: TransactionWitnessSet {
+                    vkey_witnesses: vec![crate::byron_fixture::witness(&Hash32::from_bytes(
+                        [0x21; 32],
+                    ))],
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let fixture_seed = vec![(fixture_in, fixture_out)];
+            let (result, _) = run_one_sub(fixture_sub.clone(), fixture_seed.clone());
+            result.expect("a vkey witness hashing to the Byron root must be accepted");
+
+            // (e2) The provided set is the UNION: a bootstrap witness whose key
+            // hash equals a SHELLEY input's payment key hash covers that input
+            // (`keyHashWitnessesTxWits`), though it signs no vkey witness.
+            let shelley_in = make_input(0x22, 0);
+            let shelley_out = make_output(make_enterprise_address(boot_root), 10_000_000);
+            let shelley_sub_id = Hash32::from_bytes([0x22; 32]);
+            let shelley_sub = |wits: TransactionWitnessSet| SubTransaction {
+                tx_id: shelley_sub_id,
+                inputs: vec![shelley_in.clone()],
+                outputs: vec![make_output(addr.clone(), 5_000_000)],
+                witness_set: wits,
+                ..Default::default()
+            };
+            let shelley_seed = vec![(shelley_in.clone(), shelley_out)];
+            let (result, _) = run_one_sub(
+                shelley_sub(TransactionWitnessSet::default()),
+                shelley_seed.clone(),
+            );
+            result.expect_err("a Shelley input with no witness at all stays rejected");
+            let (result, _) = run_one_sub(
+                shelley_sub(TransactionWitnessSet {
+                    bootstrap_witnesses: vec![make_bootstrap(&boot_sk, &boot_vk, shelley_sub_id)],
+                    ..Default::default()
+                }),
+                shelley_seed,
+            );
+            result.expect("a bootstrap witness whose hash is the payment key hash must cover it");
+
+            // (f) A key-hash GUARD is a required signer, met by the vkey OR
+            // bootstrap witness key hashes (`keyHashWitnessesTxWits`). The parent
+            // declares a guard on the bootstrap key hash: with its bootstrap
+            // witness it is accepted, with none it is `MissingGuardWitness`.
+            let parent_id = Hash32::from_bytes([0xDE; 32]);
+            let guard = dugite_primitives::credentials::Credential::VerificationKey(
+                make_bootstrap(&boot_sk, &boot_vk, parent_id).key_hash(),
+            );
+            let (result, _) = run_one_sub_with(
+                fixture_sub.clone(),
+                fixture_seed.clone(),
+                &|parent: &mut Transaction| {
+                    parent.body.guards = vec![guard.clone()];
+                    parent.witness_set.bootstrap_witnesses =
+                        vec![make_bootstrap(&boot_sk, &boot_vk, parent_id)];
+                },
+            );
+            result.expect("a key-hash guard met by a bootstrap witness must be accepted");
+            let (result, _) =
+                run_one_sub_with(fixture_sub, fixture_seed, &|parent: &mut Transaction| {
+                    parent.body.guards = vec![guard.clone()];
+                });
+            let err = result.expect_err("a key-hash guard with no witness at all");
+            assert!(
+                format!("{err:?}").contains("MissingGuardWitness"),
+                "must name MissingGuardWitness, got: {err:?}"
             );
 
             // ---- #1011: SUBCERTS now routes + applies a plain StakeRegistration ----
