@@ -14,6 +14,7 @@
 mod block;
 mod certificate;
 mod governance;
+mod ledger_order;
 mod protocol_params;
 #[cfg(feature = "conformance-rules")]
 #[doc(hidden)]

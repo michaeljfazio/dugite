@@ -82,7 +82,7 @@ pub(super) fn encode_withdrawals(
     withdrawals: &std::collections::BTreeMap<Vec<u8>, dugite_primitives::value::Lovelace>,
 ) -> Vec<u8> {
     let mut buf = encode_map_open(withdrawals.len());
-    for (addr, amount) in withdrawals {
+    for (addr, amount) in super::ledger_order::accounts_in_ledger_order(withdrawals) {
         buf.extend(encode_bytes(addr));
         buf.extend(encode_uint(amount.0));
     }
@@ -1063,7 +1063,7 @@ pub(super) fn encode_transaction_body_for_era(body: &TransactionBody, era: Era) 
     if emit_direct_deposits {
         buf.extend(encode_uint(25));
         buf.extend(encode_map_open(body.direct_deposits.len()));
-        for (addr, amount) in &body.direct_deposits {
+        for (addr, amount) in super::ledger_order::accounts_in_ledger_order(&body.direct_deposits) {
             buf.extend(encode_bytes(addr));
             buf.extend(encode_uint(amount.0));
         }
@@ -1085,7 +1085,11 @@ pub(super) fn encode_transaction_body_for_era(body: &TransactionBody, era: Era) 
     if emit_account_balance_intervals {
         buf.extend(encode_uint(26));
         buf.extend(encode_map_open(body.account_balance_intervals.len()));
-        for (cred, iv) in &body.account_balance_intervals {
+        for (cred, iv) in
+            super::ledger_order::credential_pairs_in_ledger_order(&body.account_balance_intervals)
+                .into_iter()
+                .map(|p| (&p.0, &p.1))
+        {
             buf.extend(encode_credential(cred));
             buf.extend(encode_account_balance_interval(iv));
         }
@@ -1285,7 +1289,7 @@ pub(crate) fn encode_sub_tx_body(sub: &dugite_primitives::transaction::SubTransa
     if !sub.direct_deposits.is_empty() {
         buf.extend(encode_uint(25));
         buf.extend(encode_map_open(sub.direct_deposits.len()));
-        for (addr, amount) in &sub.direct_deposits {
+        for (addr, amount) in super::ledger_order::accounts_in_ledger_order(&sub.direct_deposits) {
             buf.extend(encode_bytes(addr));
             buf.extend(encode_uint(amount.0));
         }
@@ -1295,7 +1299,11 @@ pub(crate) fn encode_sub_tx_body(sub: &dugite_primitives::transaction::SubTransa
     if !sub.account_balance_intervals.is_empty() {
         buf.extend(encode_uint(26));
         buf.extend(encode_map_open(sub.account_balance_intervals.len()));
-        for (cred, iv) in &sub.account_balance_intervals {
+        for (cred, iv) in
+            super::ledger_order::credential_pairs_in_ledger_order(&sub.account_balance_intervals)
+                .into_iter()
+                .map(|p| (&p.0, &p.1))
+        {
             buf.extend(super::certificate::encode_credential(cred));
             buf.extend(encode_account_balance_interval(iv));
         }
@@ -2602,14 +2610,18 @@ mod tests {
         //  - both bounds: [100, 200)
         //  - lower only:  >= 1_000_000
         //  - upper only:  < 5
+        //
+        // Listed in `Map AccountId` order (script credentials first, then by
+        // hash): the encoder writes a `Map` in that order whatever order the
+        // list was built in, so the decoded list comes back in it.
         let intervals = vec![
-            (
-                key_cred.clone(),
-                AccountBalanceInterval::closed_open(Lovelace(100), Lovelace(200)),
-            ),
             (
                 script_cred.clone(),
                 AccountBalanceInterval::at_least(Lovelace(1_000_000)),
+            ),
+            (
+                key_cred.clone(),
+                AccountBalanceInterval::closed_open(Lovelace(100), Lovelace(200)),
             ),
             (
                 Credential::VerificationKey(Hash28::from_bytes([0xCC; 28])),

@@ -54,7 +54,7 @@ pub(crate) fn encode_voting_procedures(
     procedures: &BTreeMap<Voter, BTreeMap<GovActionId, VotingProcedure>>,
 ) -> Vec<u8> {
     let mut buf = encode_map_open(procedures.len());
-    for (voter, actions) in procedures {
+    for (voter, actions) in super::ledger_order::voters_in_ledger_order(procedures) {
         buf.extend(encode_voter(voter));
         buf.extend(encode_map_open(actions.len()));
         for (action_id, procedure) in actions {
@@ -193,7 +193,7 @@ pub fn encode_gov_action(action: &GovAction) -> Vec<u8> {
             // Haskell: `To ws` on `Map AccountAddress Coin` — generic Map
             // instance — `encodeMap` semantics (#932).
             buf.extend(encode_map_open(withdrawals.len()));
-            for (addr, amount) in withdrawals {
+            for (addr, amount) in super::ledger_order::accounts_in_ledger_order(withdrawals) {
                 buf.extend(encode_bytes(addr));
                 buf.extend(encode_uint(amount.0));
             }
@@ -219,14 +219,22 @@ pub fn encode_gov_action(action: &GovAction) -> Vec<u8> {
             let mut buf = encode_array_header(5);
             buf.extend(encode_uint(4));
             buf.extend(encode_optional_gov_action_id(prev_action_id));
-            buf.extend(encode_array_header(members_to_remove.len()));
-            for cred in members_to_remove {
+            // Haskell: `Set (Credential ColdCommitteeRole)` through
+            // `encodeSet`: tag 258 (a `GovAction` exists only from PV 9, so
+            // the PV >= 9 gate always holds), elements in `Credential`'s
+            // ledger order (script credentials first), each once.
+            let remove = super::ledger_order::credential_set_in_ledger_order(members_to_remove);
+            buf.extend(encode_tag(258));
+            buf.extend(encode_array_open(remove.len()));
+            for cred in &remove {
                 buf.extend(encode_credential(cred));
             }
+            encode_array_close(&mut buf, remove.len());
             // Haskell: `To new` on `Map (Credential ColdCommitteeRole)
             // EpochNo` — generic Map instance — `encodeMap` semantics (#932).
             buf.extend(encode_map_open(members_to_add.len()));
-            for (cred, epoch) in members_to_add {
+            for (cred, epoch) in super::ledger_order::credential_map_in_ledger_order(members_to_add)
+            {
                 buf.extend(encode_credential(cred));
                 buf.extend(encode_uint(*epoch));
             }
@@ -651,15 +659,16 @@ mod tests {
         assert_eq!(encoded[0], 0x85); // array(5)
         assert_eq!(encoded[1], 0x04); // tag 4
         assert_eq!(encoded[2], 0xf6); // null (no prev_action_id)
-        assert_eq!(encoded[3], 0x80); // array(0) — no members removed
-        assert_eq!(encoded[4], 0xa0); // map(0) — no members added
+                                      // `Set` removal list: tag 258 over array(0) — no members removed
+        assert_eq!(&encoded[3..7], &[0xd9, 0x01, 0x02, 0x80]);
+        assert_eq!(encoded[7], 0xa0); // map(0) — no members added
                                       // Rational: CBOR tag 30 = 0xd8 0x1e, then array(2) [2, 3]
-        assert_eq!(encoded[5], 0xd8);
-        assert_eq!(encoded[6], 0x1e);
-        assert_eq!(encoded[7], 0x82);
-        assert_eq!(encoded[8], 0x02);
-        assert_eq!(encoded[9], 0x03);
-        assert_eq!(encoded.len(), 10);
+        assert_eq!(encoded[8], 0xd8);
+        assert_eq!(encoded[9], 0x1e);
+        assert_eq!(encoded[10], 0x82);
+        assert_eq!(encoded[11], 0x02);
+        assert_eq!(encoded[12], 0x03);
+        assert_eq!(encoded.len(), 13);
     }
 
     /// GovAction::NewConstitution (tag 5) encodes as array(3) with nested constitution
@@ -896,7 +905,7 @@ mod tests {
     }
 
     /// UpdateCommittee members-to-add map follows `encodeMap`. Prefix is
-    /// array(5)[4, null, [], map, threshold]: header byte sits at offset 4;
+    /// array(5)[4, null, #6.258([]), map, threshold]: header byte sits at offset 7;
     /// threshold 1/2 encodes as the 5-byte tail 0xd8 0x1e 0x82 0x01 0x02.
     #[test]
     fn committee_members_map_23_vs_24_entries_header_switch() {
@@ -924,11 +933,15 @@ mod tests {
         }
 
         let enc23 = encode_gov_action(&committee_action(23));
-        assert_eq!(&enc23[..4], &[0x85, 0x04, 0xf6, 0x80], "sanity: prefix");
-        assert_eq!(enc23[4], 0xb7, "23-member map must stay definite");
+        assert_eq!(
+            &enc23[..7],
+            &[0x85, 0x04, 0xf6, 0xd9, 0x01, 0x02, 0x80],
+            "sanity: prefix (the removal set is tag 258)"
+        );
+        assert_eq!(enc23[7], 0xb7, "23-member map must stay definite");
 
         let enc24 = encode_gov_action(&committee_action(24));
-        assert_eq!(enc24[4], 0xbf, "24-member map must open indefinite");
+        assert_eq!(enc24[7], 0xbf, "24-member map must open indefinite");
         // Break byte immediately precedes the 5-byte rational tail.
         assert_eq!(
             enc24[enc24.len() - 6],

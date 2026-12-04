@@ -859,8 +859,14 @@ fn build_tx_body_cbor(
     // Field 5: withdrawals (optional)
     if !withdrawals.is_empty() {
         enc.u32(5)?;
-        enc.map(withdrawals.len() as u64)?;
-        for (reward_addr, amount) in withdrawals {
+        // `Map AccountAddress Coin`: keys ascend in `AccountAddress` order
+        // (network, then script before key credentials), not raw-byte order.
+        let mut ordered: Vec<&(Vec<u8>, u64)> = withdrawals.iter().collect();
+        ordered.sort_by(|a, b| {
+            dugite_primitives::redeemer_order::cmp_reward_account_ledger(&a.0, &b.0)
+        });
+        enc.map(ordered.len() as u64)?;
+        for (reward_addr, amount) in ordered {
             enc.bytes(reward_addr)?;
             enc.u64(*amount)?;
         }
@@ -3446,6 +3452,62 @@ mod tests {
     #[test]
     fn test_parse_tx_output_invalid() {
         assert!(parse_tx_output("no_plus_sign").is_err());
+    }
+
+    /// `withdrawals` is a `Map AccountAddress Coin`: its keys go out in the
+    /// ledger's order (network first, then script before key credential), not
+    /// in the order the user listed them or in raw-byte order.
+    #[test]
+    fn withdrawals_are_written_in_account_address_order() {
+        let acct = |header: u8, fill: u8| {
+            let mut v = vec![header];
+            v.extend_from_slice(&[fill; 28]);
+            v
+        };
+        let given: Vec<(Vec<u8>, u64)> = vec![
+            (acct(0xe1, 1), 1),
+            (acct(0xf1, 2), 2),
+            (acct(0xe0, 3), 3),
+            (acct(0xf0, 4), 4),
+        ];
+        let body = build_tx_body_cbor(
+            &[(Hash32::from_bytes([0xab; 32]), 0)],
+            &[],
+            200000,
+            None,
+            &[],
+            &given,
+            None,
+            &[],
+            &[],
+            &[],
+            None,
+            &[],
+            &[],
+            &[],
+        )
+        .unwrap();
+        let mut dec = minicbor::Decoder::new(&body);
+        let n = dec.map().unwrap().unwrap();
+        for _ in 0..n {
+            if dec.u32().unwrap() == 5 {
+                let m = dec.map().unwrap().unwrap();
+                let keys: Vec<Vec<u8>> = (0..m)
+                    .map(|_| {
+                        let k = dec.bytes().unwrap().to_vec();
+                        dec.u64().unwrap();
+                        k
+                    })
+                    .collect();
+                assert_eq!(
+                    keys,
+                    vec![acct(0xf0, 4), acct(0xe0, 3), acct(0xf1, 2), acct(0xe1, 1)]
+                );
+                return;
+            }
+            dec.skip().unwrap();
+        }
+        panic!("no withdrawals field");
     }
 
     #[test]
