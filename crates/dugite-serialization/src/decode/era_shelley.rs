@@ -263,6 +263,11 @@ pub(crate) fn decode_shelley_block_spans(
     // -------------------------------------------------------------------------
     let aux_start = r.position();
     let aux_map = decode_aux_data_map(&mut r)?;
+    crate::decode::helpers::check_block_indices_in_range(
+        "Auxiliarydata",
+        aux_map.keys().map(|k| u64::from(*k)),
+        parsed_bodies.len(),
+    )?;
     if let Some(spans) = spans.as_mut() {
         spans.push((aux_start, r.position()));
     }

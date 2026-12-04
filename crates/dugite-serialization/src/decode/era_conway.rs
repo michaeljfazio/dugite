@@ -243,6 +243,11 @@ pub(crate) fn decode_conway_block_spans(
     // -------------------------------------------------------------------------
     let aux_start = r.position();
     let aux_map = decode_aux_data_map(&mut r, era)?;
+    crate::decode::helpers::check_block_indices_in_range(
+        "Auxiliarydata",
+        aux_map.keys().map(|k| u64::from(*k)),
+        parsed_bodies.len(),
+    )?;
     if let Some(spans) = spans.as_mut() {
         spans.push((aux_start, r.position()));
     }
@@ -263,6 +268,11 @@ pub(crate) fn decode_conway_block_spans(
     if let Some(spans) = spans.as_mut() {
         spans.push((invalid_start, r.position()));
     }
+    crate::decode::helpers::check_block_indices_in_range(
+        "IsValid",
+        invalid_tx_indices.iter().copied(),
+        parsed_bodies.len(),
+    )?;
     let invalid_set: std::collections::HashSet<usize> =
         invalid_tx_indices.into_iter().map(|i| i as usize).collect();
     r.close_record(block_indef)?;
@@ -1376,7 +1386,9 @@ pub(crate) fn read_map_tx_output(
     })?;
     let address = Address::from_bytes(&addr_bytes)
         .map_err(|e| SerializationError::InvalidData(format!("map output address: {e}")))?;
-    let value = value.unwrap_or_else(|| Value::lovelace(0));
+    // `requiredFields = [(0, "addr"), (1, "val")]` (`Babbage/TxOut.hs:672-675`).
+    let value = value
+        .ok_or_else(|| SerializationError::CborDecode("tx_output: missing value (key 1)".into()))?;
 
     Ok(TransactionOutput {
         address,
@@ -2680,7 +2692,15 @@ pub(crate) fn read_cost_models(r: &mut Reader<'_>) -> Result<CostModels, Seriali
             Ok(key)
         },
         |r| {
-            let costs = r.read_array(|r| Ok(r.read_int()? as i64))?;
+            // `[Int64]`: `decodeInt64` is range-checked, a value outside Int64 is a decode error.
+            let costs = r.read_array(|r| {
+                let v = r.read_int()?;
+                i64::try_from(v).map_err(|_| {
+                    SerializationError::CborDecode(format!(
+                        "cost model value {v} does not fit an Int64"
+                    ))
+                })
+            })?;
             if legacy {
                 let expected = if current_key.get() == 0 { 166 } else { 175 };
                 if costs.len() != expected {
@@ -2742,10 +2762,31 @@ pub(crate) fn read_ex_unit_prices(r: &mut Reader<'_>) -> Result<ExUnitPrices, Se
     })
 }
 
+fn read_ex_unit_field(r: &mut Reader<'_>) -> Result<u64, SerializationError> {
+    crate::decode::helpers::read_uint_max(r, i64::MAX as u64, "ExUnits field (Int64)")
+}
+
+/// `scriptDecoderV9` (`Alonzo/TxWits.hs:759-768`): from decoder version 9 a witness set's Plutus
+/// script set of any language fails the decode when it is empty ("Empty list of scripts is not
+/// allowed"); below 9 the plain `scriptDecoder` takes an empty list.
+fn require_plutus_scripts_non_empty(
+    r: &Reader<'_>,
+    scripts: &[Vec<u8>],
+) -> Result<(), SerializationError> {
+    if r.decoder_version() >= 9 && scripts.is_empty() {
+        return Err(SerializationError::CborDecode(
+            "Empty list of scripts is not allowed".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn read_ex_units(r: &mut Reader<'_>) -> Result<ExUnits, SerializationError> {
     let indef = r.read_recd_header("ex_units", 2)?;
-    let mem = r.read_uint()?;
-    let steps = r.read_uint()?;
+    // `DecCBOR ExUnits` (`Plutus/ExUnits.hs:208-228`): each field a `Word64` that must not
+    // exceed `maxBound :: Int64` ("values must not exceed maxBound :: Int64").
+    let mem = read_ex_unit_field(r)?;
+    let steps = read_ex_unit_field(r)?;
     r.close_record(indef)?;
     Ok(ExUnits { mem, steps })
 }
@@ -2908,6 +2949,7 @@ pub(crate) fn decode_conway_witness_set(
             3 => {
                 // plutus_v1_scripts: nonempty_set<plutus_v1_script> — tag(258) in Conway
                 plutus_v1_scripts = r.read_set_strict(|r| r.read_bytes_vec())?;
+                require_plutus_scripts_non_empty(r, &plutus_v1_scripts)?;
             }
             4 => {
                 // plutus_data: nonempty_set<plutus_data> — may be tag(258) on mainnet.
@@ -2940,10 +2982,12 @@ pub(crate) fn decode_conway_witness_set(
             6 => {
                 // plutus_v2_scripts: nonempty_set<plutus_v2_script> — tag(258) in Conway
                 plutus_v2_scripts = r.read_set_strict(|r| r.read_bytes_vec())?;
+                require_plutus_scripts_non_empty(r, &plutus_v2_scripts)?;
             }
             7 => {
                 // plutus_v3_scripts: nonempty_set<plutus_v3_script> — tag(258) in Conway
                 plutus_v3_scripts = r.read_set_strict(|r| r.read_bytes_vec())?;
+                require_plutus_scripts_non_empty(r, &plutus_v3_scripts)?;
             }
             _ => {
                 // Haskell cardano-ledger decodes the witness set via SparseKeyed
@@ -3087,7 +3131,7 @@ fn read_redeemers_wire(r: &mut Reader<'_>, era: Era) -> Result<Vec<Redeemer>, Se
                     // `decodeListLenOf 2` (definite-only) below decoder version 12.
                     let key_indef = r.read_record_header("redeemer key", 2)?;
                     let tag = read_redeemer_tag(r)?;
-                    let index = r.read_uint()? as u32;
+                    let index = crate::decode::helpers::read_word32(r)? as u32;
                     r.close_record(key_indef)?;
                     Ok((tag, index))
                 },
@@ -3127,7 +3171,7 @@ fn read_redeemers_wire(r: &mut Reader<'_>, era: Era) -> Result<Vec<Redeemer>, Se
                 // Haskell `decodeRecordNamed "Redeemer" (const 4)`.
                 let indef = r.read_record_header("redeemer", 4)?;
                 let tag = read_redeemer_tag(r)?;
-                let index = r.read_uint()? as u32;
+                let index = crate::decode::helpers::read_word32(r)? as u32;
                 let data = read_plutus_data(r)?;
                 let ex_units = read_ex_units(r)?;
                 r.close_record(indef)?;

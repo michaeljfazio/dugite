@@ -1,0 +1,390 @@
+//! Bounds and required parts of other decoders, driven through `decode_transaction` and
+//! `decode_block`: `ExUnits` (each field at most `Int64`), cost-model values (`Int64`), the
+//! redeemer index (`Word32`), the empty Plutus script set (refused from decoder version 9), the
+//! mandatory value of a map-form output, and the block body's auxiliary-data and `IsValid`
+//! index ranges.
+//!
+//! Haskell (cardano-ledger `95b369053fd3`): `Plutus/ExUnits.hs:208-228`; `DecCBOR Int64`
+//! (cborg `decodeInt64`); `Alonzo/TxWits.hs:759-768` (`scriptDecoderV9`);
+//! `Babbage/TxOut.hs:672-675` (`requiredFields`); `Shelley/BlockBody/Internal.hs:232-245`
+//! (`auxDataSeqDecoder`) and `Alonzo/BlockBody/Internal.hs:241-247` (`all inRange isValIdxs`).
+
+use dugite_serialization::{decode_block, decode_transaction};
+
+const ALONZO: u16 = 4;
+const CONWAY: u16 = 6;
+const DIJKSTRA: u16 = 7;
+
+fn head(major: u8, n: usize) -> Vec<u8> {
+    if n < 24 {
+        vec![major << 5 | n as u8]
+    } else if n < 256 {
+        vec![major << 5 | 24, n as u8]
+    } else {
+        vec![major << 5 | 25, (n >> 8) as u8, n as u8]
+    }
+}
+
+fn bytes(content: &[u8]) -> Vec<u8> {
+    let mut v = head(2, content.len());
+    v.extend_from_slice(content);
+    v
+}
+
+fn uint(n: u64) -> Vec<u8> {
+    if n < 24 {
+        vec![n as u8]
+    } else if n < 256 {
+        vec![0x18, n as u8]
+    } else if n < 65536 {
+        vec![0x19, (n >> 8) as u8, n as u8]
+    } else if n <= u64::from(u32::MAX) {
+        let mut v = vec![0x1a];
+        v.extend((n as u32).to_be_bytes());
+        v
+    } else {
+        let mut v = vec![0x1b];
+        v.extend(n.to_be_bytes());
+        v
+    }
+}
+
+/// What a case varies.
+struct Case {
+    era: u16,
+    tx_index: u64,
+    /// The raw CBOR of the certificate array (key 4), or none.
+    certs: Option<Vec<u8>>,
+    vkey: Vec<u8>,
+    signature: Vec<u8>,
+    bootstrap: Option<[Vec<u8>; 4]>,
+    /// Extra body entries: (key, raw CBOR value).
+    extra: Vec<(u8, Vec<u8>)>,
+    /// Extra witness-set entries: (key, raw CBOR value).
+    ws_extra: Vec<(u8, Vec<u8>)>,
+    /// A replacement for the single output (`[address, coin]`), raw CBOR.
+    output: Option<Vec<u8>>,
+}
+
+impl Case {
+    fn new(era: u16) -> Self {
+        Case {
+            era,
+            tx_index: 0,
+            certs: None,
+            vkey: vec![0x41; 32],
+            signature: vec![0x42; 64],
+            bootstrap: None,
+            extra: Vec::new(),
+            ws_extra: Vec::new(),
+            output: None,
+        }
+    }
+
+    fn cbor(&self) -> Vec<u8> {
+        let mut body = vec![0u8];
+        let mut entries = 0u8;
+        // 0: inputs [[txid, index]]
+        body.extend([0x00, 0x81, 0x82]);
+        body.extend(bytes(&[0x01; 32]));
+        body.extend(uint(self.tx_index));
+        entries += 1;
+        // 1: outputs [[address, coin]]
+        let mut addr = vec![0x61];
+        addr.extend([0x11u8; 28]);
+        body.push(0x01);
+        if let Some(o) = &self.output {
+            body.push(0x81);
+            body.extend(o);
+        } else {
+            body.extend([0x81, 0x82]);
+            body.extend(bytes(&addr));
+            body.extend(uint(3_000_000));
+        }
+        entries += 1;
+        // 2: fee
+        body.push(0x02);
+        body.extend(uint(200_000));
+        entries += 1;
+        if self.era <= 3 {
+            body.push(0x03);
+            body.extend(uint(1_000_000));
+            entries += 1;
+        }
+        if let Some(c) = &self.certs {
+            body.push(0x04);
+            body.extend(c);
+            entries += 1;
+        }
+        for (k, v) in &self.extra {
+            body.extend(uint(u64::from(*k)));
+            body.extend(v);
+            entries += 1;
+        }
+        body[0] = 0xa0 | entries;
+
+        let mut ws = vec![0xa1, 0x00, 0x81, 0x82];
+        ws.extend(bytes(&self.vkey));
+        ws.extend(bytes(&self.signature));
+        if let Some([vk, sig, cc, attrs]) = &self.bootstrap {
+            ws[0] = 0xa2;
+            ws.extend([0x02, 0x81, 0x84]);
+            ws.extend(bytes(vk));
+            ws.extend(bytes(sig));
+            ws.extend(bytes(cc));
+            ws.extend(bytes(attrs));
+        }
+
+        for (k, v) in &self.ws_extra {
+            ws[0] += 1;
+            ws.extend(uint(u64::from(*k)));
+            ws.extend(v);
+        }
+
+        let mut tx = Vec::new();
+        if self.era == DIJKSTRA {
+            tx.push(0x83);
+            tx.extend(body);
+            tx.extend(ws);
+        } else if self.era >= ALONZO {
+            tx.push(0x84);
+            tx.extend(body);
+            tx.extend(ws);
+            tx.push(0xf5);
+        } else {
+            tx.push(0x83);
+            tx.extend(body);
+            tx.extend(ws);
+        }
+        tx.push(0xf6);
+        tx
+    }
+
+    fn decode(&self) -> Result<(), String> {
+        decode_transaction(self.era, &self.cbor())
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// `Case` with a proposal procedure (body key 20) carrying `action`.
+fn with_proposal(era: u16, action: Vec<u8>) -> Case {
+    let mut reward = vec![0xe1];
+    reward.extend([0x77u8; 28]);
+    let mut p = vec![0x81, 0x84];
+    p.extend(uint(500_000_000));
+    p.extend(bytes(&reward));
+    p.extend(action);
+    p.extend([0x82, 0x61, b'u']);
+    p.extend(bytes(&[0x99; 32]));
+    let mut c = Case::new(era);
+    c.extra.push((20, p));
+    c
+}
+
+fn parameter_change(key: u8, value: Vec<u8>) -> Vec<u8> {
+    let mut a = vec![0x84, 0x00, 0xf6, 0xa1];
+    a.extend(uint(u64::from(key)));
+    a.extend(value);
+    a.push(0xf6);
+    a
+}
+
+const I64_MAX: u64 = i64::MAX as u64;
+
+#[test]
+fn ex_units_above_int64_are_refused() {
+    let ex = |mem: u64, steps: u64| {
+        let mut v = vec![0x82];
+        v.extend(uint(mem));
+        v.extend(uint(steps));
+        v
+    };
+    for era in [CONWAY, DIJKSTRA] {
+        for key in [20u8, 21] {
+            with_proposal(era, parameter_change(key, ex(I64_MAX, I64_MAX)))
+                .decode()
+                .unwrap_or_else(|e| panic!("era {era} key {key}: Int64 max: {e}"));
+            for (m, s) in [(I64_MAX + 1, 0), (0, I64_MAX + 1), (u64::MAX, 1)] {
+                let err = with_proposal(era, parameter_change(key, ex(m, s)))
+                    .decode()
+                    .expect_err(&format!("era {era} key {key}: {m}/{s}"));
+                assert!(err.contains("Int64"), "era {era}: {err}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_cost_model_value_outside_int64_is_refused_never_wrapped() {
+    let model = |v: Vec<u8>| {
+        let mut m = vec![0xa1, 0x00, 0x81];
+        m.extend(v);
+        m
+    };
+    let max = vec![0x1b, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+    let min = vec![0x3b, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+    let over = vec![0x1b, 0x80, 0, 0, 0, 0, 0, 0, 0];
+    let under = vec![0x3b, 0x80, 0, 0, 0, 0, 0, 0, 0];
+    for era in [CONWAY, DIJKSTRA] {
+        for ok in [&max, &min] {
+            with_proposal(era, parameter_change(18, model(ok.clone())))
+                .decode()
+                .unwrap_or_else(|e| panic!("era {era}: {ok:?}: {e}"));
+        }
+        for bad in [&over, &under] {
+            let err = with_proposal(era, parameter_change(18, model(bad.clone())))
+                .decode()
+                .expect_err(&format!("era {era}: {bad:?}"));
+            assert!(err.contains("Int64"), "era {era}: {err}");
+        }
+    }
+}
+
+/// `{[tag, index]: [data, [mem, steps]]}`, the Conway redeemers map.
+fn redeemers_with_index(index: u64) -> Vec<u8> {
+    let mut r = vec![0xa1, 0x82, 0x00];
+    r.extend(uint(index));
+    r.extend([0x82, 0x01, 0x82, 0x01, 0x01]);
+    r
+}
+
+#[test]
+fn a_redeemer_index_above_word32_is_refused_never_truncated() {
+    for era in [CONWAY, DIJKSTRA] {
+        let mut ok = Case::new(era);
+        ok.ws_extra
+            .push((5, redeemers_with_index(u64::from(u32::MAX))));
+        ok.decode()
+            .unwrap_or_else(|e| panic!("era {era}: index 2^32-1: {e}"));
+        let mut bad = Case::new(era);
+        bad.ws_extra.push((5, redeemers_with_index(0x1_0000_0000)));
+        let err = bad.decode().expect_err(&format!("era {era}: index 2^32"));
+        assert!(err.contains("Word32"), "era {era}: {err}");
+    }
+}
+
+/// `scriptDecoderV9`: from decoder version 9 an empty Plutus script set fails; below it the
+/// plain list decoder takes an empty list.
+#[test]
+fn an_empty_plutus_script_set_is_refused_from_decoder_version_9() {
+    let empty_set = vec![0xd9, 0x01, 0x02, 0x80];
+    for (era, key) in [
+        (CONWAY, 3u8),
+        (CONWAY, 6),
+        (CONWAY, 7),
+        (DIJKSTRA, 3),
+        (DIJKSTRA, 6),
+        (DIJKSTRA, 7),
+    ] {
+        let mut c = Case::new(era);
+        c.ws_extra.push((key, empty_set.clone()));
+        let err = c.decode().expect_err(&format!("era {era} key {key}"));
+        assert!(
+            err.contains("Empty list of scripts"),
+            "era {era} key {key}: {err}"
+        );
+    }
+    for (era, key) in [(ALONZO, 3u8), (5, 3), (5, 6)] {
+        let mut c = Case::new(era);
+        c.ws_extra.push((key, vec![0x80]));
+        c.decode().unwrap_or_else(|e| {
+            panic!("era {era} key {key}: an empty list is accepted below 9: {e}")
+        });
+    }
+}
+
+#[test]
+fn a_map_form_output_without_a_value_is_refused() {
+    let output_without_value = {
+        let mut o = vec![0xa1, 0x00];
+        let mut addr = vec![0x61];
+        addr.extend([0x11u8; 28]);
+        o.extend(bytes(&addr));
+        o
+    };
+    let output_with_value = {
+        let mut o = output_without_value.clone();
+        o[0] = 0xa2;
+        o.extend([0x01, 0x1a, 0x00, 0x2d, 0xc6, 0xc0]);
+        o
+    };
+    for era in [5u16, CONWAY, DIJKSTRA] {
+        let mut ok = Case::new(era);
+        ok.output = Some(output_with_value.clone());
+        ok.decode()
+            .unwrap_or_else(|e| panic!("era {era}: output with a value: {e}"));
+        let mut bad = Case::new(era);
+        bad.output = Some(output_without_value.clone());
+        let err = bad.decode().expect_err(&format!("era {era}: no value"));
+        assert!(err.contains("missing value"), "era {era}: {err}");
+    }
+}
+
+// ── block body index ranges ─────────────────────────────────────────────────────────────────
+
+/// A Conway block with one transaction; `aux` and `invalid` are the raw CBOR of the
+/// auxiliary-data map and the invalid-transaction list.
+fn conway_block(aux: &[u8], invalid: &[u8]) -> Vec<u8> {
+    let mut addr = vec![0x61];
+    addr.extend([0x11u8; 28]);
+    // transaction body {0: [[txid, 0]], 1: [[addr, coin]], 2: fee}
+    let mut body = vec![0xa3, 0x00, 0x81, 0x82];
+    body.extend(bytes(&[0x01; 32]));
+    body.push(0x00);
+    body.extend([0x01, 0x81, 0x82]);
+    body.extend(bytes(&addr));
+    body.extend(uint(3_000_000));
+    body.push(0x02);
+    body.extend(uint(200_000));
+
+    let mut hb = vec![0x8a];
+    hb.extend(uint(1)); // block number
+    hb.extend(uint(10)); // slot
+    hb.push(0xf6); // prev hash: genesis
+    hb.extend(bytes(&[0x21; 32])); // issuer vkey
+    hb.extend(bytes(&[0x22; 32])); // vrf vkey
+    hb.push(0x82); // vrf cert
+    hb.extend(bytes(&[0x23; 64]));
+    hb.extend(bytes(&[0x24; 80]));
+    hb.extend(uint(100)); // body size
+    hb.extend(bytes(&[0x25; 32])); // body hash
+    hb.push(0x84); // operational cert
+    hb.extend(bytes(&[0x26; 32]));
+    hb.extend(uint(0));
+    hb.extend(uint(0));
+    hb.extend(bytes(&[0x27; 64]));
+    hb.extend([0x82, 0x09, 0x00]); // protocol version
+
+    let mut block = vec![0x85, 0x82];
+    block.extend(hb);
+    block.extend(bytes(&[0x28; 448])); // KES signature
+    block.extend([0x81]);
+    block.extend(body);
+    block.extend([0x81, 0xa0]); // one empty witness set
+    block.extend(aux);
+    block.extend(invalid);
+
+    let mut env = vec![0x82, 0x07];
+    env.extend(block);
+    env
+}
+
+#[test]
+fn a_block_with_an_auxiliary_data_or_is_valid_index_past_its_transactions_is_refused() {
+    let aux_at = |ix: u8| vec![0xa1, ix, 0xa1, 0x00, 0x01];
+    let invalid_at = |ix: u8| vec![0x81, ix];
+    decode_block(&conway_block(&[0xa0], &[0x80])).expect("a block with no extras");
+    decode_block(&conway_block(&aux_at(0), &invalid_at(0))).expect("indices inside the block");
+    let err = decode_block(&conway_block(&aux_at(1), &[0x80]))
+        .expect_err("auxiliary data past the last transaction")
+        .to_string();
+    assert!(
+        err.contains("Auxiliarydata index is not in the range"),
+        "{err}"
+    );
+    let err = decode_block(&conway_block(&[0xa0], &invalid_at(1)))
+        .expect_err("an IsValid index past the last transaction")
+        .to_string();
+    assert!(err.contains("IsValid index is not in the range"), "{err}");
+}

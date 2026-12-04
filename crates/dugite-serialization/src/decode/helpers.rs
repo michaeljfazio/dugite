@@ -59,6 +59,26 @@ pub(crate) fn mint_amount(r: &mut Reader<'_>) -> Result<i64, SerializationError>
     })
 }
 
+/// The block-body index checks of `AlonzoBlockBody` / `ShelleyBlockBody` (`BlockBody/Internal.hs`):
+/// every auxiliary-data key (`auxDataSeqDecoder`, "Some Auxiliarydata index is not in the
+/// range") and every `IsValid` index (`unless (all inRange isValIdxs)`, Alonzo and later) must be
+/// in `0 .. bodies - 1`.
+pub(crate) fn check_block_indices_in_range(
+    what: &str,
+    indices: impl IntoIterator<Item = u64>,
+    bodies: usize,
+) -> Result<(), SerializationError> {
+    for i in indices {
+        if i >= bodies as u64 {
+            return Err(SerializationError::CborDecode(format!(
+                "Some {what} index is not in the range: 0 .. {} (got {i})",
+                bodies as i64 - 1
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// A `uint` that must fit `max`: cborg's range-checked `decodeWord8` / `decodeWord16` /
 /// `decodeWord32` (`DecCBOR.hs:166-179`), which fail on an out-of-range value rather than wrap.
 pub(crate) fn read_uint_max(
