@@ -510,7 +510,7 @@ fn read_babbage_mint_map(
                         SerializationError::CborDecode("mint: asset name too long".into())
                     })
                 },
-                |r| Ok(r.read_int()? as i64),
+                |r| crate::decode::helpers::mint_amount(r),
             )?;
             let mut assets = BTreeMap::new();
             for (k, v) in asset_entries {
@@ -526,9 +526,9 @@ fn read_babbage_mint_map(
     // FIRST (a repeated policy keeps its LAST entry), THEN pruned. Pruning each entry before
     // the last-wins insert kept `{P:{a:5}}` from `{P:{a:5}, P:{a:0}}` or `{P:{a:5}, P:{}}`,
     // where Haskell drops P.
-    Ok(crate::decode::era_alonzo::prune_zero_multi_asset(
-        entries.into_iter().collect(),
-    ))
+    let pruned = crate::decode::era_alonzo::prune_zero_multi_asset(entries.into_iter().collect());
+    crate::decode::helpers::check_multiasset_small_enough(&pruned)?;
+    Ok(pruned)
 }
 
 // ============================================================================

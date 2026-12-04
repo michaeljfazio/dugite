@@ -220,16 +220,28 @@ pub fn value(bytes: &[u8]) -> Res<Value> {
     whole(bytes, conway::read_value)
 }
 
+/// The mint of a transaction body: the multi-asset map, which the body refuses when it is
+/// supplied empty (`fieldGuarded`, `Conway/TxBody.hs:215-220`). The dataset records the rule's
+/// empty sample as refused through its parent, which a decoder for the rule must also do.
 pub fn mint(bytes: &[u8]) -> Res<BTreeMap<Hash28, BTreeMap<AssetName, i64>>> {
-    whole(bytes, conway::read_mint_map)
+    whole(bytes, |r| {
+        let m = conway::read_mint_map(r)?;
+        helpers::require_non_empty(m.is_empty(), "Mint")?;
+        Ok(m)
+    })
 }
 
 pub fn multiasset(bytes: &[u8]) -> Res<BTreeMap<Hash28, BTreeMap<AssetName, u64>>> {
     whole(bytes, conway::read_multiasset_map_u64)
 }
 
+/// Withdrawals as the body reads them: refused when supplied empty (`Conway/TxBody.hs:205-210`).
 pub fn withdrawals(bytes: &[u8]) -> Res<BTreeMap<Vec<u8>, Lovelace>> {
-    whole(bytes, conway::read_withdrawals)
+    whole(bytes, |r| {
+        let m = conway::read_withdrawals(r)?;
+        helpers::require_non_empty(m.is_empty(), "Withdrawals")?;
+        Ok(m)
+    })
 }
 
 pub fn datum_option(bytes: &[u8]) -> Res<OutputDatum> {
@@ -269,7 +281,9 @@ pub fn certificate(bytes: &[u8]) -> Res<Certificate> {
 /// An ordered set of certificates, as the transaction body reads them.
 pub fn certificates(bytes: &[u8]) -> Res<Vec<Certificate>> {
     whole(bytes, |r| {
-        r.read_set_strict(|r| conway::read_conway_certificate(r))
+        let v = r.read_set_strict(|r| conway::read_conway_certificate(r))?;
+        helpers::require_non_empty(v.is_empty(), "Certificates")?;
+        Ok(v)
     })
 }
 
@@ -300,7 +314,11 @@ pub fn voting_procedure(bytes: &[u8]) -> Res<VotingProcedure> {
 pub fn voting_procedures(
     bytes: &[u8],
 ) -> Res<BTreeMap<Voter, BTreeMap<GovActionId, VotingProcedure>>> {
-    whole(bytes, conway::read_voting_procedures)
+    whole(bytes, |r| {
+        let m = conway::read_voting_procedures(r)?;
+        helpers::require_non_empty(m.is_empty(), "VotingProcedures")?;
+        Ok(m)
+    })
 }
 
 pub fn proposal_procedure(bytes: &[u8], era: Era) -> Res<ProposalProcedure> {
@@ -309,7 +327,9 @@ pub fn proposal_procedure(bytes: &[u8], era: Era) -> Res<ProposalProcedure> {
 
 pub fn proposal_procedures(bytes: &[u8], era: Era) -> Res<Vec<ProposalProcedure>> {
     whole(bytes, |r| {
-        r.read_set_strict(|r| conway::read_proposal_procedure(r, era))
+        let v = r.read_set_strict(|r| conway::read_proposal_procedure(r, era))?;
+        helpers::require_non_empty(v.is_empty(), "ProposalProcedures")?;
+        Ok(v)
     })
 }
 
@@ -334,7 +354,11 @@ pub fn account_balance_interval(bytes: &[u8]) -> Res<AccountBalanceInterval> {
 }
 
 pub fn account_balance_intervals(bytes: &[u8]) -> Res<Vec<(Credential, AccountBalanceInterval)>> {
-    whole(bytes, conway::decode_account_balance_intervals)
+    whole(bytes, |r| {
+        let v = conway::decode_account_balance_intervals(r)?;
+        helpers::require_non_empty(v.is_empty(), "AccountBalanceIntervals")?;
+        Ok(v)
+    })
 }
 
 // ── scripts, data, redeemers, auxiliary data ────────────────────────────────────────────────

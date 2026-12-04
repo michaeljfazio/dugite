@@ -697,7 +697,9 @@ fn read_multiasset_map_u64(
         .into_iter()
         .map(|(policy, asset_pairs)| (policy, asset_pairs.into_iter().collect()))
         .collect();
-    Ok(crate::decode::era_alonzo::prune_zero_multi_asset(policies))
+    let pruned = crate::decode::era_alonzo::prune_zero_multi_asset(policies);
+    crate::decode::helpers::check_multiasset_small_enough(&pruned)?;
+    Ok(pruned)
 }
 
 /// Read `withdrawals = { reward_account_bytes => coin }`.
