@@ -95,8 +95,8 @@ pub(crate) struct Kind {
 }
 
 fn read_keyhash(r: &mut Reader<'_>) -> Result<NativeScript, SerializationError> {
-    let bytes = r.read_bytes()?;
-    let h28 = Hash28::try_from(bytes).map_err(|_| SerializationError::InvalidLength {
+    let bytes = r.read_bytes_cow()?;
+    let h28 = Hash28::try_from(&*bytes).map_err(|_| SerializationError::InvalidLength {
         expected: 28,
         got: bytes.len(),
     })?;

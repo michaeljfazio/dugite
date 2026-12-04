@@ -656,8 +656,8 @@ fn read_multiasset_map_u64(
     // indefinite-length. Use read_map() which handles both transparently.
     let entries = r.read_map(
         |r| {
-            let policy_bytes = r.read_bytes()?;
-            Hash28::try_from(policy_bytes).map_err(|_| SerializationError::InvalidLength {
+            let policy_bytes = r.read_bytes_cow()?;
+            Hash28::try_from(&*policy_bytes).map_err(|_| SerializationError::InvalidLength {
                 expected: 28,
                 got: policy_bytes.len(),
             })
@@ -729,8 +729,8 @@ fn read_mint_map(
     let entries = r.read_map(
         |r| {
             // key: policy_id bytes(28)
-            let policy_bytes = r.read_bytes()?;
-            Hash28::try_from(policy_bytes).map_err(|_| SerializationError::InvalidLength {
+            let policy_bytes = r.read_bytes_cow()?;
+            Hash28::try_from(&*policy_bytes).map_err(|_| SerializationError::InvalidLength {
                 expected: 28,
                 got: policy_bytes.len(),
             })
@@ -795,8 +795,8 @@ fn read_alonzo_certificate(r: &mut Reader<'_>) -> Result<Certificate, Serializat
 /// certificate path is `era_shelley::read_shelley_certificate`).
 #[cfg(test)]
 fn read_hash28_cert(r: &mut Reader<'_>) -> Result<Hash28, SerializationError> {
-    let bytes = r.read_bytes()?;
-    Hash28::try_from(bytes).map_err(|_| SerializationError::InvalidLength {
+    let bytes = r.read_bytes_cow()?;
+    Hash28::try_from(&*bytes).map_err(|_| SerializationError::InvalidLength {
         expected: 28,
         got: bytes.len(),
     })
