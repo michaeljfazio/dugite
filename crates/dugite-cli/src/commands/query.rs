@@ -850,9 +850,9 @@ fn parse_ratify_state(raw: &[u8]) -> Result<(Vec<String>, Vec<String>, bool)> {
 /// - `maybe_anchor = array(0) | array(1)[Anchor]` and `Anchor = array(2)[url, hash(32)]`
 fn parse_drep_state(raw: &[u8]) -> Result<Vec<DRepEntry>> {
     let mut decoder = enter_msg_result(raw)?;
-    let map_len = decoder.map().unwrap_or(Some(0)).unwrap_or(0);
-    let mut out = Vec::with_capacity(map_len as usize);
-    for _ in 0..map_len {
+    let mut out = Vec::new();
+    // `encodeMap`: indefinite above 23 entries.
+    read_map_items(&mut decoder, |decoder| {
         let _ = decoder.array(); // Credential array(2)
         let cred_type = decoder.u8().unwrap_or(0);
         let hash = decoder.bytes().unwrap_or(&[]).to_vec();
@@ -878,7 +878,7 @@ fn parse_drep_state(raw: &[u8]) -> Result<Vec<DRepEntry>> {
             expiry_epoch,
             anchor,
         });
-    }
+    });
     Ok(out)
 }
 
@@ -890,9 +890,8 @@ fn parse_drep_state(raw: &[u8]) -> Result<Vec<DRepEntry>> {
 /// - `DRep = array(1)[2|3]` for alwaysAbstain / alwaysNoConfidence
 fn parse_drep_stake_distr(raw: &[u8]) -> Result<std::collections::BTreeMap<(u8, Vec<u8>), u64>> {
     let mut decoder = enter_msg_result(raw)?;
-    let map_len = decoder.map().unwrap_or(Some(0)).unwrap_or(0);
     let mut out = std::collections::BTreeMap::new();
-    for _ in 0..map_len {
+    read_map_items(&mut decoder, |decoder| {
         let arr_len = decoder.array().unwrap_or(Some(0)).unwrap_or(0);
         let drep_type = decoder.u8().unwrap_or(0);
         if arr_len == 2 {
@@ -904,7 +903,7 @@ fn parse_drep_stake_distr(raw: &[u8]) -> Result<std::collections::BTreeMap<(u8, 
             let stake = decoder.u64().unwrap_or(0);
             out.insert((drep_type, Vec::new()), stake);
         }
-    }
+    });
     Ok(out)
 }
 
@@ -970,10 +969,39 @@ fn decode_bytes_set(decoder: &mut minicbor::Decoder<'_>) -> Vec<Vec<u8>> {
 /// array.
 fn read_seq<'b>(
     decoder: &mut minicbor::Decoder<'b>,
+    item: impl FnMut(&mut minicbor::Decoder<'b>),
+) -> bool {
+    read_container(decoder, false, item)
+}
+
+/// Read a Haskell `Map` and hand each ENTRY (key and value) to `item`, which
+/// must consume exactly one key and one value.
+///
+/// `encodeMap` (`Encoder.hs` L397-407, L430-444) writes a definite header up to
+/// 23 entries and `bf .. ff` above, and the ledger answers every
+/// `LC.toEraCBOR` query that way, so a reader that takes only
+/// `decoder.map()`'s `Some(n)` sees an empty map for 24 or more entries.
+///
+/// Returns `false`, with the position restored, when the next value is not a map.
+fn read_map_items<'b>(
+    decoder: &mut minicbor::Decoder<'b>,
+    item: impl FnMut(&mut minicbor::Decoder<'b>),
+) -> bool {
+    read_container(decoder, true, item)
+}
+
+fn read_container<'b>(
+    decoder: &mut minicbor::Decoder<'b>,
+    is_map: bool,
     mut item: impl FnMut(&mut minicbor::Decoder<'b>),
 ) -> bool {
     let start = decoder.position();
-    match decoder.array() {
+    let header = if is_map {
+        decoder.map()
+    } else {
+        decoder.array()
+    };
+    match header {
         Ok(Some(n)) => {
             for _ in 0..n {
                 // A declared length larger than the input cannot be honest.
@@ -1122,11 +1150,11 @@ fn parse_protocol_state_nonces(raw: &[u8]) -> Result<PraosNonces> {
     }
 
     // [1] ocertCounters (Map) — skip
-    let map_len = d.map()?.unwrap_or(0);
-    for _ in 0..map_len {
+    // `toCBOR` Map: definite, but accept either framing.
+    read_map_items(&mut d, |d| {
         let _ = d.bytes();
         let _ = d.u64();
-    }
+    });
 
     // [2] evolvingNonce — skip
     let _ = parse_cbor_nonce(&mut d)?;
@@ -1182,11 +1210,12 @@ fn parse_stake_for_pool(raw: &[u8], pool_id_hex: &str, use_mark: bool) -> Result
     let _ = d.array();
 
     // pool_map: Map<pool_hash(28B), array(3)[mark, set, go]>
-    let pool_count = d.map()?.unwrap_or(0);
     let mut pool_stake: Option<u64> = None;
     let pool_id_lower = pool_id_hex.to_lowercase();
 
-    for _ in 0..pool_count {
+    // `encodeMap`: indefinite above 23 pools. A definite-only reader saw no
+    // pools at all and reported the pool as missing.
+    if !read_map_items(&mut d, |d| {
         let pool_hash = hex::encode(d.bytes().unwrap_or(&[]));
         let _ = d.array();
         let mark = d.u64().unwrap_or(0);
@@ -1196,6 +1225,8 @@ fn parse_stake_for_pool(raw: &[u8], pool_id_hex: &str, use_mark: bool) -> Result
         if pool_hash == pool_id_lower {
             pool_stake = Some(if use_mark { mark } else { set });
         }
+    }) {
+        anyhow::bail!("Stake snapshot: expected the pool map");
     }
 
     let total_mark = d.u64().unwrap_or(0);
@@ -1796,16 +1827,15 @@ impl QueryCmd {
                     decoder.set_position(pos);
                 }
 
-                let map_len = decoder.map().unwrap_or(Some(0)).unwrap_or(0);
-
                 // Collect pool entries for output
                 struct PoolEntry {
                     pool_hex: String,
                     num: u64,
                     den: u64,
                 }
-                let mut entries = Vec::with_capacity(map_len as usize);
-                for _ in 0..map_len {
+                let mut entries = Vec::new();
+                // `encodeMap`: indefinite above 23 pools.
+                read_map_items(&mut decoder, |decoder| {
                     let pool_id = decoder.bytes().unwrap_or(&[]);
                     let pool_hex = hex::encode(pool_id);
                     let _ = decoder.array(); // IndividualPoolStake array(2)
@@ -1816,7 +1846,7 @@ impl QueryCmd {
                     let den = decoder.u64().unwrap_or(1);
                     decoder.skip().ok(); // vrf_hash
                     entries.push(PoolEntry { pool_hex, num, den });
-                }
+                });
 
                 let output = if output_text {
                     // Human-readable text table
@@ -1909,32 +1939,30 @@ impl QueryCmd {
                 let _ = decoder.array(); // array(2)
 
                 // Parse delegations map: Map<Credential, pool_hash>
-                let deleg_len = decoder.map().unwrap_or(Some(0)).unwrap_or(0);
                 let mut delegations: std::collections::HashMap<String, String> =
                     std::collections::HashMap::new();
-                for _ in 0..deleg_len {
+                // `encodeMap`: indefinite above 23 entries.
+                read_map_items(&mut decoder, |decoder| {
                     // Credential: [0|1, hash(28)]
                     let _ = decoder.array();
                     let _ = decoder.u32(); // credential type (0=key, 1=script)
                     let cred = hex::encode(decoder.bytes().unwrap_or(&[]));
                     let pool = hex::encode(decoder.bytes().unwrap_or(&[]));
                     delegations.insert(cred, pool);
-                }
+                });
 
                 // Parse rewards map: Map<Credential, Coin>
                 // Since we filtered server-side the result should contain only the queried address,
                 // but we iterate all entries for robustness.
-                let rewards_len = decoder.map().unwrap_or(Some(0)).unwrap_or(0);
-
                 // Collect entries so we can emit well-formed JSON (correct trailing comma)
                 let mut entries: Vec<(String, u64)> = Vec::new();
-                for _ in 0..rewards_len {
+                read_map_items(&mut decoder, |decoder| {
                     let _ = decoder.array();
                     let _ = decoder.u32(); // credential type
                     let cred = hex::encode(decoder.bytes().unwrap_or(&[]));
                     let reward_balance = decoder.u64().unwrap_or(0);
                     entries.push((cred, reward_balance));
-                }
+                });
 
                 // Output JSON array matching cardano-cli 10.x format:
                 // [{"address": "stake1...", "delegation": "pool1...", "rewardAccountBalance": N}]
@@ -2081,12 +2109,11 @@ impl QueryCmd {
                         if len == 1 {
                             // StrictMaybe Just — array(2) [Map<Cred,Epoch>, threshold]
                             if let Ok(Some(2)) = decoder.array() {
-                                let members = decoder.map().unwrap_or(Some(0)).unwrap_or(0);
-                                committee_count = members as usize;
-                                for _ in 0..members {
+                                read_map_items(&mut decoder, |decoder| {
+                                    committee_count += 1;
                                     decoder.skip().ok(); // credential
                                     decoder.skip().ok(); // epoch
-                                }
+                                });
                                 decoder.skip().ok(); // threshold
                             }
                         }
@@ -2372,12 +2399,12 @@ impl QueryCmd {
                 let _ = decoder.array();
 
                 // [0] Map<ColdCredential, CommitteeMemberState>
-                let map_len = decoder.map().unwrap_or(Some(0)).unwrap_or(0);
                 // Each entry: (cold_cip0129, hot_cip0129, status_tag)
                 let mut members: Vec<(String, String, u32)> = Vec::new();
                 let mut resigned_count = 0u64;
 
-                for _ in 0..map_len {
+                // `encodeMap`: indefinite above 23 members.
+                read_map_items(&mut decoder, |decoder| {
                     // Key: ColdCredential array(2) [type, hash]
                     let _ = decoder.array();
                     let cold_type = decoder.u8().unwrap_or(0);
@@ -2415,7 +2442,7 @@ impl QueryCmd {
                     decoder.skip().ok();
 
                     members.push((cold, hot, status_tag));
-                }
+                });
 
                 // [1] Maybe threshold
                 decoder.skip().ok();
@@ -2730,16 +2757,16 @@ impl QueryCmd {
                 let _ = decoder.array(); // array(4)
 
                 // pool_map: Map<pool_hash(28), array(3) [mark, set, go]>
-                let pool_count = decoder.map().unwrap_or(Some(0)).unwrap_or(0);
                 let mut pools: Vec<(String, u64, u64, u64)> = Vec::new();
-                for _ in 0..pool_count {
+                // `encodeMap`: indefinite above 23 pools.
+                read_map_items(&mut decoder, |decoder| {
                     let pool_id = hex::encode(decoder.bytes().unwrap_or(&[]));
                     let _ = decoder.array(); // array(3)
                     let mark = decoder.u64().unwrap_or(0);
                     let set = decoder.u64().unwrap_or(0);
                     let go = decoder.u64().unwrap_or(0);
                     pools.push((pool_id, mark, set, go));
-                }
+                });
 
                 let total_mark = decoder.u64().unwrap_or(0);
                 let total_set = decoder.u64().unwrap_or(0);
@@ -2813,8 +2840,6 @@ impl QueryCmd {
                     decoder.set_position(pos);
                 }
 
-                let map_len = decoder.map().unwrap_or(Some(0)).unwrap_or(0);
-
                 struct PoolInfo {
                     pool_id: String,
                     vrf_keyhash: String,
@@ -2831,7 +2856,8 @@ impl QueryCmd {
 
                 let mut pools: Vec<PoolInfo> = Vec::new();
 
-                for _ in 0..map_len {
+                // `encodeMap`: indefinite above 23 pools.
+                read_map_items(&mut decoder, |decoder| {
                     // Key: pool hash
                     let pool_id = hex::encode(decoder.bytes().unwrap_or(&[]));
                     // Value: array(9) PoolParams
@@ -2851,13 +2877,11 @@ impl QueryCmd {
                     };
                     let reward_account = hex::encode(decoder.bytes().unwrap_or(&[]));
                     // owners: tag(258) Set, indefinite above 23 elements
-                    let owners: Vec<String> = decode_bytes_set(&mut decoder)
-                        .iter()
-                        .map(hex::encode)
-                        .collect();
+                    let owners: Vec<String> =
+                        decode_bytes_set(decoder).iter().map(hex::encode).collect();
                     // relays: `StrictSeq StakePoolRelay`, indefinite above 23 elements
                     let mut relays = Vec::new();
-                    read_seq(&mut decoder, |decoder| {
+                    read_seq(decoder, |decoder| {
                         let _ = decoder.array(); // relay array
                         let relay_tag = decoder.u32().unwrap_or(99);
                         match relay_tag {
@@ -2927,7 +2951,7 @@ impl QueryCmd {
                         metadata_url,
                         metadata_hash,
                     });
-                }
+                });
 
                 // Filter by pool ID if provided
                 let filtered: Vec<_> = if let Some(ref pid) = stake_pool_id {
@@ -4866,6 +4890,140 @@ mod tests {
             seen += 1;
         });
         assert_eq!(seen, 1);
+    }
+
+    // ── Map readers above lengthThreshold ────────────────────────────────────
+    //
+    // `encodeMap` (cardano-ledger-binary rev 95b369053fd3, `Encoder.hs`
+    // L397-407, L430-444) writes a definite header up to 23 entries and
+    // `bf .. ff` above. A reader that takes only `decoder.map()`'s `Some(n)`
+    // sees an empty map for 24 or more entries.
+
+    /// Frame already-encoded `key value` pairs the way `variableMapLenEncoding` does.
+    fn framed_map(entries: &[Vec<u8>]) -> Vec<u8> {
+        let n = entries.len();
+        let mut out = if n <= 23 {
+            vec![0xa0 | n as u8]
+        } else {
+            vec![0xbf]
+        };
+        for e in entries {
+            out.extend_from_slice(e);
+        }
+        if n > 23 {
+            out.push(0xff);
+        }
+        out
+    }
+
+    const MAP_SIZES: [usize; 4] = [1, 23, 24, 100];
+
+    fn pool_hash_n(i: usize) -> Vec<u8> {
+        let mut h = vec![0x31u8; 28];
+        h[0] = (i >> 8) as u8;
+        h[1] = i as u8;
+        h
+    }
+
+    /// A CBOR unsigned integer in the 2-byte form (`19 hh ll`).
+    fn uint16(v: u64) -> Vec<u8> {
+        vec![0x19, (v >> 8) as u8, v as u8]
+    }
+
+    #[test]
+    fn stake_snapshot_pool_lookup_reads_every_pool_at_every_size() {
+        for n in MAP_SIZES {
+            // `StakeSnapshots` = array(4) [Map pool [mark, set, go], mark, set, go]
+            let entries: Vec<Vec<u8>> = (0..n)
+                .map(|i| {
+                    let mut e = vec![0x58, 0x1c];
+                    e.extend(pool_hash_n(i));
+                    e.push(0x83);
+                    e.extend(uint16(500 + i as u64)); // mark
+                    e.extend(uint16(1000 + i as u64)); // set
+                    e.push(0x00); // go
+                    e
+                })
+                .collect();
+            let mut reply = vec![0x82, 0x04, 0x81, 0x84];
+            reply.extend(framed_map(&entries));
+            reply.extend([0x01, 0x02, 0x03]);
+            // The LAST pool is the one a truncated read loses.
+            let last = hex::encode(pool_hash_n(n - 1));
+            let info = parse_stake_for_pool(&reply, &last, false)
+                .unwrap_or_else(|e| panic!("{n} pools: {e}"));
+            assert_eq!(
+                info.pool_stake,
+                1000 + (n as u64 - 1),
+                "{n} pools: set stake"
+            );
+            let info = parse_stake_for_pool(&reply, &last, true).unwrap();
+            assert_eq!(
+                info.pool_stake,
+                500 + (n as u64 - 1),
+                "{n} pools: mark stake"
+            );
+        }
+    }
+
+    #[test]
+    fn drep_state_and_drep_stake_distr_parse_at_every_size() {
+        for n in MAP_SIZES {
+            // GetDRepState: Map Credential [expiry, maybe_anchor, deposit, delegators]
+            let states: Vec<Vec<u8>> = (0..n)
+                .map(|i| {
+                    let mut e = vec![0x82, 0x00, 0x58, 0x1c];
+                    e.extend(pool_hash_n(i));
+                    e.extend([
+                        0x84, 0x18, 0xc8, 0x80, 0x1a, 0x1d, 0xcd, 0x65, 0x00, 0xd9, 0x01, 0x02,
+                        0x80,
+                    ]);
+                    e
+                })
+                .collect();
+            let mut reply = vec![0x82, 0x04, 0x81];
+            reply.extend(framed_map(&states));
+            let parsed = parse_drep_state(&reply).unwrap();
+            assert_eq!(parsed.len(), n, "{n} dreps");
+
+            // GetDRepStakeDistr: Map DRep Coin
+            let dists: Vec<Vec<u8>> = (0..n)
+                .map(|i| {
+                    let mut e = vec![0x82, 0x00, 0x58, 0x1c];
+                    e.extend(pool_hash_n(i));
+                    e.push(0x07);
+                    e
+                })
+                .collect();
+            let mut reply = vec![0x82, 0x04, 0x81];
+            reply.extend(framed_map(&dists));
+            assert_eq!(
+                parse_drep_stake_distr(&reply).unwrap().len(),
+                n,
+                "{n} dreps"
+            );
+        }
+    }
+
+    #[test]
+    fn read_map_items_reads_both_forms_and_restores_on_a_non_map() {
+        for n in [0usize, 1, 23, 24, 300] {
+            let entries: Vec<Vec<u8>> = (0..n).map(|_| vec![0x07, 0x08]).collect();
+            // 300 entries do not fit the 1-byte definite header, only the indefinite one.
+            let bytes = framed_map(&entries);
+            let mut dec = minicbor::Decoder::new(&bytes);
+            let mut seen = 0usize;
+            assert!(read_map_items(&mut dec, |d| {
+                assert_eq!((d.u8().unwrap(), d.u8().unwrap()), (7, 8));
+                seen += 1;
+            }));
+            assert_eq!(seen, n);
+            assert_eq!(dec.position(), bytes.len(), "{n}: break consumed");
+        }
+        let not_map = [0x80u8];
+        let mut dec = minicbor::Decoder::new(&not_map);
+        assert!(!read_map_items(&mut dec, |_| unreachable!()));
+        assert_eq!(dec.position(), 0);
     }
 
     // ── gcd_u64 / f64_to_rational_approx fallback ────────────────────────────
