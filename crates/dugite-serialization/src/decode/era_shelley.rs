@@ -1255,7 +1255,10 @@ fn decode_aux_data_map(
 ) -> Result<BTreeMap<u32, AuxiliaryData>, SerializationError> {
     // `auxDataMap <- decCBOR` is an `IntMap`: `decodeIntMap` (`Decoder.hs` L848-868), the same
     // duplicate rule as `decodeMap` (refused from decoder version 9, last wins below).
-    r.read_decode_map(|r| r.read_uint().map(|n| n as u32), decode_auxiliary_data)
+    r.read_decode_map(
+        crate::decode::helpers::read_aux_data_key,
+        decode_auxiliary_data,
+    )
 }
 
 /// Shelley-era auxiliary data: a metadata map and nothing else.

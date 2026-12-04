@@ -383,6 +383,15 @@ fn a_block_with_an_auxiliary_data_or_is_valid_index_past_its_transactions_is_ref
         err.contains("Auxiliarydata index is not in the range"),
         "{err}"
     );
+    // 2^32 must not wrap to transaction 0 (a truncating cast attached it to the first one).
+    let wrapped = vec![0xa1, 0x1b, 0, 0, 0, 1, 0, 0, 0, 0, 0xa1, 0x00, 0x01];
+    let err = decode_block(&conway_block(&wrapped, &[0x80]))
+        .expect_err("an auxiliary-data key of 2^32")
+        .to_string();
+    assert!(
+        err.contains("Auxiliarydata index is not in the range"),
+        "{err}"
+    );
     let err = decode_block(&conway_block(&[0xa0], &invalid_at(1)))
         .expect_err("an IsValid index past the last transaction")
         .to_string();
