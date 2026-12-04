@@ -599,7 +599,7 @@ fn read_shelley_tx_output(r: &mut Reader<'_>) -> Result<TransactionOutput, Seria
     }
 
     // Address bytes
-    let addr_bytes = r.read_bytes_owned()?;
+    let addr_bytes = r.read_bytes_vec()?;
     let address = Address::from_bytes(&addr_bytes)
         .map_err(|e| SerializationError::InvalidData(format!("shelley output address: {e}")))?;
 
@@ -679,7 +679,7 @@ fn read_multiasset_map_u64(
         |r| {
             r.read_map(
                 |r| {
-                    let name_bytes = r.read_bytes_owned()?;
+                    let name_bytes = r.read_bytes_vec()?;
                     AssetName::new(name_bytes).map_err(|_| {
                         SerializationError::CborDecode("multiasset: asset name too long".into())
                     })
@@ -722,7 +722,7 @@ fn read_multiasset_map_u64(
 pub(crate) fn read_withdrawals(
     r: &mut Reader<'_>,
 ) -> Result<BTreeMap<Vec<u8>, Lovelace>, SerializationError> {
-    r.read_decode_map(|r| r.read_bytes_owned(), |r| r.read_uint().map(Lovelace))
+    r.read_decode_map(|r| r.read_bytes_vec(), |r| r.read_uint().map(Lovelace))
 }
 
 // ============================================================================
@@ -884,7 +884,7 @@ pub(crate) fn read_pool_params_inner(
     let cost = read_lovelace(r)?;
     // margin: unit_interval = tag(30)[numerator, denominator]
     let margin = r.read_rational()?;
-    let reward_account = r.read_bytes_owned()?;
+    let reward_account = r.read_bytes_vec()?;
     // pool_owners: set of addr_keyhash (28 bytes each)
     let pool_owners: Vec<Hash28> = if strict_owners {
         r.read_set_strict(|r| read_hash28_cert(r))?
@@ -1148,8 +1148,8 @@ fn decode_shelley_witness_set(
                 vkey_witnesses = r.read_array(|r| {
                     // Haskell `WitVKey`: `decodeRecordNamed "WitVKey" (const 2)`.
                     let indef = r.read_record_header("vkeywitness", 2)?;
-                    let vkey = r.read_bytes_owned()?;
-                    let signature = r.read_bytes_owned()?;
+                    let vkey = r.read_bytes_vec()?;
+                    let signature = r.read_bytes_vec()?;
                     r.close_record(indef)?;
                     Ok(VKeyWitness { vkey, signature })
                 })?;
@@ -1163,10 +1163,10 @@ fn decode_shelley_witness_set(
                 bootstrap_witnesses = r.read_array(|r| {
                     // Haskell `BootstrapWitness`: `decodeRecordNamed ... (const 4)`.
                     let indef = r.read_record_header("bootstrap_witness", 4)?;
-                    let vkey = r.read_bytes_owned()?;
-                    let sig = r.read_bytes_owned()?;
-                    let chain_code = r.read_bytes_owned()?;
-                    let attrs = r.read_bytes_owned()?;
+                    let vkey = r.read_bytes_vec()?;
+                    let sig = r.read_bytes_vec()?;
+                    let chain_code = r.read_bytes_vec()?;
+                    let attrs = r.read_bytes_vec()?;
                     r.close_record(indef)?;
                     Ok(BootstrapWitness {
                         vkey,

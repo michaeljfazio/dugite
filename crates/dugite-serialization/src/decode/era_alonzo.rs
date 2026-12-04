@@ -575,7 +575,7 @@ fn read_alonzo_tx_output(
         )));
     }
 
-    let addr_bytes = r.read_bytes_owned()?;
+    let addr_bytes = r.read_bytes_vec()?;
     let address = Address::from_bytes(&addr_bytes)
         .map_err(|e| SerializationError::InvalidData(format!("alonzo output address: {e}")))?;
 
@@ -665,7 +665,7 @@ fn read_multiasset_map_u64(
         |r| {
             let asset_entries = r.read_map(
                 |r| {
-                    let name_bytes = r.read_bytes_owned()?;
+                    let name_bytes = r.read_bytes_vec()?;
                     AssetName::new(name_bytes).map_err(|_| {
                         SerializationError::CborDecode("multiasset: asset name too long".into())
                     })
@@ -739,7 +739,7 @@ fn read_mint_map(
             // value: { asset_name => signed_int }
             let asset_entries = r.read_map(
                 |r| {
-                    let name_bytes = r.read_bytes_owned()?;
+                    let name_bytes = r.read_bytes_vec()?;
                     AssetName::new(name_bytes).map_err(|_| {
                         SerializationError::CborDecode("mint: asset name too long".into())
                     })
@@ -859,8 +859,8 @@ pub(crate) fn decode_alonzo_witness_set(
                 vkey_witnesses = r.read_array(|r| {
                     // Haskell `WitVKey`: `decodeRecordNamed "WitVKey" (const 2)`.
                     let indef = r.read_record_header("vkeywitness", 2)?;
-                    let vkey = r.read_bytes_owned()?;
-                    let signature = r.read_bytes_owned()?;
+                    let vkey = r.read_bytes_vec()?;
+                    let signature = r.read_bytes_vec()?;
                     r.close_record(indef)?;
                     Ok(VKeyWitness { vkey, signature })
                 })?;
@@ -872,10 +872,10 @@ pub(crate) fn decode_alonzo_witness_set(
                 bootstrap_witnesses = r.read_array(|r| {
                     // Haskell `BootstrapWitness`: `decodeRecordNamed ... (const 4)`.
                     let indef = r.read_record_header("bootstrap_witness", 4)?;
-                    let vkey = r.read_bytes_owned()?;
-                    let sig = r.read_bytes_owned()?;
-                    let chain_code = r.read_bytes_owned()?;
-                    let attrs = r.read_bytes_owned()?;
+                    let vkey = r.read_bytes_vec()?;
+                    let sig = r.read_bytes_vec()?;
+                    let chain_code = r.read_bytes_vec()?;
+                    let attrs = r.read_bytes_vec()?;
                     r.close_record(indef)?;
                     Ok(BootstrapWitness {
                         vkey,
@@ -887,7 +887,7 @@ pub(crate) fn decode_alonzo_witness_set(
             }
             3 => {
                 // plutus_v1_scripts: [* bytes]
-                plutus_v1_scripts = r.read_array(|r| r.read_bytes_owned())?;
+                plutus_v1_scripts = r.read_array(|r| r.read_bytes_vec())?;
             }
             4 => {
                 // plutus_data: [* plutus_data]

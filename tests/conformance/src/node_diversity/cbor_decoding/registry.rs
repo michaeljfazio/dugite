@@ -159,7 +159,7 @@ pub fn registry(era: CborEra) -> BTreeMap<&'static str, Codec> {
         m.insert(rule, plain(dec::hash32, enc::hash32));
     }
     // Keys and signatures are read by the production header, operational-certificate and witness
-    // readers with `read_bytes_owned`, which checks no length (`read_hash::<32>` / `<64>` are
+    // readers with `read_bytes_vec`, which checks no length (`read_hash::<32>` / `<64>` are
     // length-checked but are not what production uses for these fields).
     for rule in ["vkey", "vrf_vkey", "kes_vkey", "signature"] {
         m.insert(rule, plain(dec::bytes_owned, |b| enc::bytes(b)));
