@@ -205,13 +205,16 @@ pub struct MonetaryStep {
 /// -- Val.hs: x <-> y = x <+> ((-1) <x> y);  Coin is `newtype Coin = Coin Integer`
 /// ```
 ///
-/// Computed in `i128` and narrowed to `i64`. The narrowing only clamps when
-/// reserves exceed the supply by more than `i64::MAX` lovelace (about 9.2e18,
-/// 205 times the mainnet supply) — a value no conserved ledger holds, and one
-/// the Haskell node could not write to a snapshot either.
+/// Computed in `i128` and narrowed to `i64`. The narrowing panics (it never
+/// clamps) when reserves exceed the supply by more than `i64::MAX` lovelace
+/// (about 9.2e18, 205 times the mainnet supply) — a value no conserved ledger
+/// holds, and one the Haskell node could not write to a snapshot either.
 pub fn circulation(max_lovelace_supply: u64, reserves: u64) -> i64 {
     let c = i128::from(max_lovelace_supply) - i128::from(reserves);
-    i64::try_from(c).unwrap_or(if c < 0 { i64::MIN } else { i64::MAX })
+    i64::try_from(c).expect(
+        "circulation outside i64 lovelace — reserves exceed the supply by more than any \
+         snapshot can carry",
+    )
 }
 
 /// Compute [`MonetaryStep`] from the inputs `startStep` freezes.
@@ -1789,5 +1792,30 @@ mod pulse_advances {
         f.fold.as_mut().unwrap().complete(&ctx);
         assert_eq!(f.remaining(), 0);
         assert!(f.is_complete());
+    }
+}
+
+#[cfg(test)]
+mod circulation_range {
+    use super::circulation;
+
+    #[test]
+    fn in_range_values_are_exact_and_signed() {
+        assert_eq!(
+            circulation(45_000_000_000_000_000, 44_000_000_000_000_000),
+            1_000_000_000_000_000
+        );
+        assert_eq!(
+            circulation(45_000_000_000_000_000, 45_000_000_001_000_000),
+            -1_000_000
+        );
+    }
+
+    /// Reserves 1.8e19 above a zero supply is below `i64::MIN`: a panic, not a
+    /// clamp to `i64::MIN` (which would be a different, wrong, circulation).
+    #[test]
+    #[should_panic(expected = "circulation outside i64 lovelace")]
+    fn out_of_range_panics_instead_of_clamping() {
+        let _ = circulation(0, u64::MAX);
     }
 }

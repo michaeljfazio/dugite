@@ -779,6 +779,7 @@ impl EraRules for ConwayRules {
             // aggregated reward (reserves above the max supply).
             crate::state::apply_negative_rewards(
                 &rupd.negative_rewards,
+                &rupd.negative_entries,
                 |c| certs.reward_accounts.contains_key(c),
                 &mut epochs.treasury.0,
             );

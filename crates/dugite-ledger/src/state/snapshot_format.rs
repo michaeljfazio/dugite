@@ -711,6 +711,7 @@ impl From<PendingRewardUpdateWire> for PendingRewardUpdate {
             rewards: p.rewards.into_iter().collect(),
             // Never persisted (`#[serde(skip)]`), so nothing to restore.
             negative_rewards: std::collections::HashMap::new(),
+            negative_entries: std::collections::HashMap::new(),
             delta_treasury: p.delta_treasury,
             delta_reserves: p.delta_reserves,
             non_myopic: p.non_myopic.into(),

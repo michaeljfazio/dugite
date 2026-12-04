@@ -331,6 +331,12 @@ pub struct PendingRewardUpdate {
     /// byte-identical.
     #[serde(skip)]
     pub negative_rewards: HashMap<Hash32, u64>,
+    /// Credentials with any NEGATIVE delivered reward entry (magnitude of the
+    /// most negative), even when their sum is not negative: Haskell's
+    /// `aggregateCompactRewards` runs `compactCoinOrError` per entry, so a
+    /// registered one is fatal. Not persisted, for the same reason as above.
+    #[serde(skip)]
+    pub negative_entries: HashMap<Hash32, u64>,
     /// Total treasury increase (tau cut + undistributed rewards).
     pub delta_treasury: u64,
     /// Signed reserves adjustment (Haskell `RewardUpdate.deltaR`, a signed

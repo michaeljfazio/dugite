@@ -441,6 +441,100 @@ pub(crate) fn pulse_rupd_member_fold(
     // this function exists to avoid.
 }
 
+/// `filterRewards` + `aggregateRewards` over the per-credential entries.
+///
+/// Returns `(credited, negative aggregates, negative entries, sumRewards)`:
+///
+/// * `credited` — positive per-credential totals (`u64` pots);
+/// * `negative aggregates` — credentials whose delivered SUM is negative, as
+///   magnitudes (an unregistered one joins `frTotalUnregistered`);
+/// * `negative entries` — credentials with ANY negative delivered entry, as the
+///   magnitude of the most negative: `aggregateCompactRewards` is
+///   `Map.map (foldMap' (compactCoinOrError . rewardAmount))`, a check per
+///   entry, so a registered credential errors on a negative entry even when
+///   its sum is not negative. At pv <= 2 `filterRewards` keeps only the
+///   minimum entry (`Set.deleteFindMin`), so only that one is checked;
+/// * `sumRewards` — the SIGNED sum over every delivered reward.
+#[allow(clippy::type_complexity)]
+fn aggregate_delivered_rewards(
+    reward_entries: HashMap<Hash32, Vec<(bool, Hash28, i128)>>,
+    aggregate_rewards: bool,
+) -> (
+    HashMap<Hash32, Lovelace>,
+    HashMap<Hash32, u64>,
+    HashMap<Hash32, u64>,
+    i128,
+) {
+    let mut reward_map: HashMap<Hash32, Lovelace> = HashMap::with_capacity(reward_entries.len());
+    // Credentials whose aggregated reward is NEGATIVE (a leader reward under a
+    // negative `totalStake`), as magnitudes; see
+    // `PendingRewardUpdate::negative_rewards`.
+    let mut negative_rewards: HashMap<Hash32, u64> = HashMap::new();
+    // Credentials with ANY negative delivered ENTRY (magnitude of the most
+    // negative one). `aggregateCompactRewards` applies `compactCoinOrError` to
+    // each delivered entry (`foldMap' (compactCoinOrError . rewardAmount)`), so
+    // a registered credential errors on a negative entry even when its SUM is
+    // not negative.
+    let mut negative_entries: HashMap<Hash32, u64> = HashMap::new();
+    // `sumRewards pv rs''` — a SIGNED sum over every delivered reward, whether
+    // or not its account is still registered.
+    let mut total_distributed: i128 = 0;
+    for (cred, mut entries) in reward_entries {
+        let delivered: i128 = if aggregate_rewards {
+            if let Some(worst) = entries
+                .iter()
+                .map(|(_, _, amt)| *amt)
+                .filter(|a| *a < 0)
+                .min()
+            {
+                negative_entries.insert(
+                    cred,
+                    u64::try_from(-worst).expect("negative reward magnitude exceeds u64"),
+                );
+            }
+            entries.iter().map(|(_, _, amt)| *amt).sum::<i128>()
+        } else {
+            // Set.deleteFindMin: leader (is_member=false) sorts before member, then
+            // ascending pool-id; the minimum entry is the single delivered reward.
+            entries.sort_unstable_by_key(|e| (e.0, e.1));
+            let single = entries.first().map(|(_, _, amt)| *amt).unwrap_or(0);
+            // pv <= 2: `filterRewards` keeps only the minimum reward
+            // (`Set.deleteFindMin`), so only that entry meets `compactCoinOrError`.
+            if single < 0 {
+                negative_entries.insert(
+                    cred,
+                    u64::try_from(-single).expect("negative reward magnitude exceeds u64"),
+                );
+            }
+            single
+        };
+        if delivered > 0 {
+            reward_map.insert(
+                cred,
+                Lovelace(
+                    u64::try_from(delivered).expect(
+                        "aggregated reward exceeds u64 — no Word64 reward account holds it",
+                    ),
+                ),
+            );
+        } else if delivered < 0 {
+            negative_rewards.insert(
+                cred,
+                u64::try_from(-delivered)
+                    .expect("negative aggregated reward magnitude exceeds u64"),
+            );
+        }
+        total_distributed += delivered;
+    }
+
+    (
+        reward_map,
+        negative_rewards,
+        negative_entries,
+        total_distributed,
+    )
+}
+
 /// Narrow a signed reward `Coin` to the wire/snapshot entry width.
 ///
 /// `RewardEntry.amount` is an 8-byte signed integer (byte-identical to the
@@ -1180,42 +1274,8 @@ pub fn compute_reward_update(
     // DELIVERED rewards so the dropped amounts flow back to reserves via `undistributed`
     // below — mirrors `sumRewards = fold (aggregateRewards pv rs)`, which sums only
     // the selected reward per credential (cardano-ledger master, verified).
-    let aggregate_rewards = prev_protocol_version_major > 2;
-    let mut reward_map: HashMap<Hash32, Lovelace> = HashMap::with_capacity(reward_entries.len());
-    // Credentials whose aggregated reward is NEGATIVE (a leader reward under a
-    // negative `totalStake`), as magnitudes; see
-    // `PendingRewardUpdate::negative_rewards`.
-    let mut negative_rewards: HashMap<Hash32, u64> = HashMap::new();
-    // `sumRewards pv rs''` — a SIGNED sum over every delivered reward, whether
-    // or not its account is still registered.
-    let mut total_distributed: i128 = 0;
-    for (cred, mut entries) in reward_entries {
-        let delivered: i128 = if aggregate_rewards {
-            entries.iter().map(|(_, _, amt)| *amt).sum::<i128>()
-        } else {
-            // Set.deleteFindMin: leader (is_member=false) sorts before member, then
-            // ascending pool-id; the minimum entry is the single delivered reward.
-            entries.sort_unstable_by_key(|e| (e.0, e.1));
-            entries.first().map(|(_, _, amt)| *amt).unwrap_or(0)
-        };
-        if delivered > 0 {
-            reward_map.insert(
-                cred,
-                Lovelace(
-                    u64::try_from(delivered).expect(
-                        "aggregated reward exceeds u64 — no Word64 reward account holds it",
-                    ),
-                ),
-            );
-        } else if delivered < 0 {
-            negative_rewards.insert(
-                cred,
-                u64::try_from(-delivered)
-                    .expect("negative aggregated reward magnitude exceeds u64"),
-            );
-        }
-        total_distributed += delivered;
-    }
+    let (reward_map, negative_rewards, negative_entries, total_distributed) =
+        aggregate_delivered_rewards(reward_entries, prev_protocol_version_major > 2);
 
     let undistributed = i128::from(reward_pot) - total_distributed;
 
@@ -1281,6 +1341,7 @@ pub fn compute_reward_update(
     PendingRewardUpdate {
         rewards: reward_map,
         negative_rewards,
+        negative_entries,
         delta_treasury,
         delta_reserves,
         // `nonMyopic = updateNonMyopic nm oldr newLikelihoods`, where `oldr` is
@@ -1343,18 +1404,23 @@ pub(crate) fn apply_reserves_delta(reserves: u64, delta_reserves: i128) -> u64 {
 /// which no conserved ledger is.
 pub(crate) fn apply_negative_rewards(
     negative_rewards: &HashMap<Hash32, u64>,
+    negative_entries: &HashMap<Hash32, u64>,
     is_registered: impl Fn(&Hash32) -> bool,
     treasury: &mut u64,
 ) {
-    let mut unregistered_total: u64 = 0;
-    for (cred, magnitude) in negative_rewards {
+    // `aggregateCompactRewards` checks EACH delivered entry, so a registered
+    // credential with any negative entry is the error, whatever its sum is.
+    for (cred, magnitude) in negative_entries {
         if is_registered(cred) {
             panic!(
-                "Invalid ADA value: Coin (-{magnitude}) — a negative aggregated reward for a \
+                "Invalid ADA value: Coin (-{magnitude}) — a negative reward entry for a \
                  registered credential (Haskell `compactCoinOrError` in \
                  `aggregateCompactRewards`); reserves exceed the max supply"
             );
         }
+    }
+    let mut unregistered_total: u64 = 0;
+    for magnitude in negative_rewards.values() {
         unregistered_total = unregistered_total
             .checked_add(*magnitude)
             .expect("negative unregistered rewards overflow u64");
@@ -1413,6 +1479,7 @@ impl LedgerState {
 
             apply_negative_rewards(
                 &rupd.negative_rewards,
+                &rupd.negative_entries,
                 |c| self.certs.reward_accounts.contains_key(c),
                 &mut self.epochs.treasury.0,
             );
@@ -3655,5 +3722,85 @@ mod tests {
              — which is exactly the AVVM divergence pending_avvm_return used \
              to patch"
         );
+    }
+
+    /// `aggregateCompactRewards` applies `compactCoinOrError` to EACH delivered
+    /// entry, not to the per-credential sum. A registered credential that is
+    /// pool A's reward account (leader -100) and a delegator of pool B (member
+    /// +150) has a POSITIVE sum (+50) and still errors in Haskell.
+    fn per_entry_fixture() -> std::collections::HashMap<
+        dugite_primitives::hash::Hash32,
+        Vec<(bool, dugite_primitives::hash::Hash28, i128)>,
+    > {
+        use dugite_primitives::hash::{Hash28, Hash32};
+        let x = Hash32::from_bytes([9u8; 32]);
+        let a = Hash28::from_bytes([1u8; 28]);
+        let b = Hash28::from_bytes([2u8; 28]);
+        [(x, vec![(false, a, -100), (true, b, 150)])].into()
+    }
+
+    #[test]
+    fn a_negative_entry_is_recorded_even_when_the_credential_sum_is_positive() {
+        use dugite_primitives::hash::Hash32;
+        let x = Hash32::from_bytes([9u8; 32]);
+        let (credited, neg_sum, neg_entries, total) =
+            super::aggregate_delivered_rewards(per_entry_fixture(), true);
+        assert_eq!(credited[&x].0, 50, "the sum is +50");
+        assert!(neg_sum.is_empty(), "so no negative AGGREGATE");
+        assert_eq!(
+            neg_entries.get(&x),
+            Some(&100),
+            "but a negative ENTRY of -100"
+        );
+        assert_eq!(total, 50);
+    }
+
+    #[test]
+    #[should_panic(expected = "Invalid ADA value: Coin (-100)")]
+    fn a_registered_credential_with_a_negative_entry_is_haskells_compact_coin_error() {
+        use dugite_primitives::hash::Hash32;
+        let x = Hash32::from_bytes([9u8; 32]);
+        let (_, neg_sum, neg_entries, _) =
+            super::aggregate_delivered_rewards(per_entry_fixture(), true);
+        let mut treasury = 1_000u64;
+        super::apply_negative_rewards(&neg_sum, &neg_entries, |c| *c == x, &mut treasury);
+    }
+
+    #[test]
+    fn an_unregistered_credential_with_a_negative_entry_does_not_error() {
+        let (_, neg_sum, neg_entries, _) =
+            super::aggregate_delivered_rewards(per_entry_fixture(), true);
+        let mut treasury = 1_000u64;
+        // Unregistered: only `frTotalUnregistered` (the signed sum, positive
+        // here and credited to the treasury through `rewards`) applies.
+        super::apply_negative_rewards(&neg_sum, &neg_entries, |_| false, &mut treasury);
+        assert_eq!(treasury, 1_000);
+    }
+
+    /// pv <= 2: `filterRewards` keeps only the minimum reward (the leader
+    /// before the member), and only that entry meets `compactCoinOrError`.
+    #[test]
+    fn at_pv2_only_the_selected_entry_is_checked() {
+        use dugite_primitives::hash::{Hash28, Hash32};
+        let x = Hash32::from_bytes([9u8; 32]);
+        let a = Hash28::from_bytes([1u8; 28]);
+        let b = Hash28::from_bytes([2u8; 28]);
+        // Selected (leader) entry is negative: checked.
+        let (_, neg_sum, neg_entries, total) = super::aggregate_delivered_rewards(
+            [(x, vec![(true, b, 150), (false, a, -100)])].into(),
+            false,
+        );
+        assert_eq!(neg_entries.get(&x), Some(&100));
+        assert_eq!(neg_sum.get(&x), Some(&100));
+        assert_eq!(total, -100);
+        // Selected (leader) entry is positive; the negative member entry is
+        // dropped by `filterRewards`, never checked.
+        let (credited, _, neg_entries, total) = super::aggregate_delivered_rewards(
+            [(x, vec![(false, a, 100), (true, b, -50)])].into(),
+            false,
+        );
+        assert!(neg_entries.is_empty());
+        assert_eq!(credited[&x].0, 100);
+        assert_eq!(total, 100);
     }
 }
