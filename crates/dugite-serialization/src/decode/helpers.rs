@@ -59,6 +59,32 @@ pub(crate) fn mint_amount(r: &mut Reader<'_>) -> Result<i64, SerializationError>
     })
 }
 
+/// A `uint` that must fit `max`: cborg's range-checked `decodeWord8` / `decodeWord16` /
+/// `decodeWord32` (`DecCBOR.hs:166-179`), which fail on an out-of-range value rather than wrap.
+pub(crate) fn read_uint_max(
+    r: &mut Reader<'_>,
+    max: u64,
+    ty: &str,
+) -> Result<u64, SerializationError> {
+    let v = r.read_uint()?;
+    if v > max {
+        return Err(SerializationError::CborDecode(format!(
+            "{v} does not fit a {ty}"
+        )));
+    }
+    Ok(v)
+}
+
+/// A `Word16` (`decodeWord16`).
+pub(crate) fn read_word16(r: &mut Reader<'_>) -> Result<u64, SerializationError> {
+    read_uint_max(r, u64::from(u16::MAX), "Word16")
+}
+
+/// A `Word32` (`decodeWord32`); also an `EpochInterval` (`DecCBOR.hs:679`).
+pub(crate) fn read_word32(r: &mut Reader<'_>) -> Result<u64, SerializationError> {
+    read_uint_max(r, u64::from(u32::MAX), "Word32")
+}
+
 /// A Conway-or-later transaction-body field that Haskell's `fieldGuarded` refuses when it is
 /// supplied empty (`Conway/TxBody.hs:196-252`, `Dijkstra/TxBody.hs:340-480`):
 /// `TxBody: '<field>' must be non-empty when supplied`.
