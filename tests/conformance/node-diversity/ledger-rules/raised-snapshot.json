@@ -1021,7 +1021,8 @@
     "ledger failures: RedeemerIndexOutOfRange, ExtraRedeemer"
   ],
   "00330": [
-    "ConwayUtxowFailure/PPViewHashesDontMatch [1, 13] -> PPViewHashesDontMatch"
+    "ConwayUtxowFailure/PPViewHashesDontMatch [1, 13] -> PPViewHashesDontMatch",
+    "ConwayUtxowFailure/UtxoFailure/UtxosFailure/CollectErrors/CollectErrors/NoCostModel [2] -> MissingCostModel"
   ],
   "00332": [
     "ConwayGovFailure/MalformedProposal [3, 1] -> MalformedProposal"

@@ -1190,6 +1190,14 @@ pub enum ValidationError {
     /// a PlutusV1 script. Same classification as [`Self::Phase2CollectError`].
     #[error("phase-2 collection error (UtxosFailure CollectErrors): ByronTxOutInContext: a Byron-address output ({0}) cannot be translated into a Plutus V1 script context")]
     Phase2ByronTxOutInContext(dugite_uplc::phase_two::TxOutSource),
+    /// The typed `CollectErrors [NoCostModel lang]`: AT MOST ONE entry, for the
+    /// first failing purpose in ledger purpose order, when that purpose has a
+    /// redeemer and its language has no cost model in the protocol parameters
+    /// (see [`no_cost_model_entries`]). `languages` is a `Vec` only to mirror the
+    /// wire list; it holds the dugite tag 1..=4 (V1..V4). Same classification as
+    /// [`Self::Phase2CollectError`] (the message keeps its `NoCostModel:` prefix).
+    #[error("NoCostModel: executed Plutus language(s) {languages:?} have no cost model in the protocol parameters (if this chain reached Alonzo, the likely cause is a missing or unloadable Alonzo genesis, whose costModels supply the PlutusV1 model)")]
+    Phase2NoCostModel { languages: Vec<u8> },
     /// The dugite CEK panicked (caught by `catch_unwind`). Rejects at
     /// ADMISSION (reject-by-default on adversarial input) but is NOT a
     /// Haskell CollectError: at block apply it must stay warn-and-trust —
@@ -2848,6 +2856,7 @@ impl ValidationError {
             | Self::IsValidTagMismatch { .. }
             | Self::Phase2CollectError(..)
             | Self::Phase2ByronTxOutInContext(..)
+            | Self::Phase2NoCostModel { .. }
             | Self::Phase2EvalPanic(..)
             | Self::MissingSpendRedeemer { .. }
             | Self::MissingRedeemer { .. }
@@ -2976,14 +2985,81 @@ pub(crate) fn phase2_admission_error(
     }
 }
 
-/// Leading text of the [`ValidationError::Phase2CollectError`] message raised for
-/// Haskell `NoCostModel`. The one place that builds it and the one place that
-/// recognises it ([`is_no_cost_model_collect_error`]) share this constant.
-pub(crate) const NO_COST_MODEL_PREFIX: &str = "NoCostModel:";
-
-/// Whether a [`ValidationError::Phase2CollectError`] message is `NoCostModel`.
-pub(crate) fn is_no_cost_model_collect_error(message: &str) -> bool {
-    message.starts_with(NO_COST_MODEL_PREFIX)
+/// The `NoCostModel` failure of Haskell's `collectPlutusScriptsWithContext` for
+/// `tx`: at most ONE entry, and only if the FIRST failing purpose, in
+/// `getConwayScriptsNeeded` order (spending, rewarding, certifying, minting,
+/// voting, proposing; by index within a purpose), has a redeemer and lacks a cost
+/// model.
+///
+/// ```haskell
+/// -- cardano-ledger 95b369053fd32422695a81fb7d5289d6dd35eee2
+/// -- Alonzo/Plutus/Evaluate.hs L141-183 (scriptsWithContextFromLedgerTxInfoWithResult)
+/// --   getScriptWithRedeemer: no redeemer -> Left (NoRedeemer ..)
+/// --   apply (L158):          costModel <- maybe (Left (NoCostModel lang)) Right $ Map.lookup ..
+/// --   merge/gg (L168-183):   gg (Right t) (Right cs) = case f t of Left e -> Left [e]   -- f = apply
+/// --                          gg (Right _) (Left cs)  = Left cs                          -- apply NOT run
+/// --                          gg (Left a)  (Left cs)  = Left (cons a cs)                 -- only NoRedeemer
+/// -- Conway/UTxO.hs L67-73: spending <> withdrawing <> certifying <> minting <> voting <> proposing
+/// ```
+///
+/// `apply` (the only source of `NoCostModel`) runs while the accumulator is still
+/// `Right`, so after the first failure of any kind only `NoRedeemer` entries are
+/// added. The list is walked in ledger order and stops at the first purpose that
+/// lacks a redeemer (`NoRedeemer`, which dugite's Phase-1 reports as
+/// `MissingRedeemers` instead and which is not modelled here: no `NoCostModel`
+/// then) or lacks a model (emit it). `BadTranslation` is not modelled either.
+pub(crate) fn no_cost_model_entries(
+    tx: &Transaction,
+    executed: &std::collections::HashMap<(u8, u32), u8>,
+    cost_models: &dugite_primitives::transaction::CostModels,
+    pv_major: u64,
+) -> Vec<u8> {
+    use dugite_primitives::transaction::RedeemerTag;
+    let has_redeemer = |tag: u8, idx: u32| {
+        tx.witness_set.redeemers.iter().any(|r| {
+            r.index == idx
+                && match r.tag {
+                    RedeemerTag::Spend => tag == 0,
+                    RedeemerTag::Mint => tag == 1,
+                    RedeemerTag::Cert => tag == 2,
+                    RedeemerTag::Reward => tag == 3,
+                    RedeemerTag::Vote => tag == 4,
+                    RedeemerTag::Propose => tag == 5,
+                    RedeemerTag::Guarding => false,
+                }
+        })
+    };
+    // dugite tags: Spend 0, Mint 1, Cert 2, Reward 3, Vote 4, Propose 5.
+    let rank = |tag: u8| match tag {
+        0 => 0u8,
+        3 => 1,
+        2 => 2,
+        1 => 3,
+        t => t,
+    };
+    // `executed` keys a certificate by its raw list position. Before Conway a
+    // REPEATED script certificate is needed once, under its FIRST occurrence's
+    // index (`addUniqueTxCertPurpose`, Alonzo/UTxO.hs L351-361), so a repeat has no
+    // purpose of its own: drop it, or its (redeemer-less) raw index would read as
+    // `NoRedeemer` and hide a later `NoCostModel`.
+    let cert_ixs = collateral::cert_redeemer_indices(&tx.body.certificates, pv_major);
+    let mut keys: Vec<(u8, u32)> = executed
+        .keys()
+        .copied()
+        .filter(|&(t, i)| t != 2 || cert_ixs.get(i as usize).is_none_or(|&first| first == i))
+        .collect();
+    keys.sort_by_key(|&(t, i)| (rank(t), i));
+    for (tag, idx) in keys {
+        if !has_redeemer(tag, idx) {
+            // `NoRedeemer`: the accumulator is now `Left`, `apply` never runs again.
+            return Vec::new();
+        }
+        let lang = executed[&(tag, idx)];
+        if !missing_cost_model_languages([lang], cost_models).is_empty() {
+            return vec![lang];
+        }
+    }
+    Vec::new()
 }
 
 /// The sorted set of executed Plutus language tags (1=V1, 2=V2, 3=V3, 4=V4) that
@@ -5382,33 +5458,37 @@ fn validate_transaction_with_pools_impl(
             }
         }
 
-        if errors.is_empty() && has_redeemers {
-            // ── #826 / #860.3: NoCostModel collection check ───────────────
-            //
-            // Haskell `collectPlutusScriptsWithContext` fails with
-            // `CollectErrors [NoCostModel lang]` — rejecting the transaction
-            // REGARDLESS of `isValid`, before any script is evaluated — when a
-            // Plutus script that is actually EXECUTED (has a matching redeemer)
-            // uses a language that has no cost model in the protocol parameters.
-            // dugite previously fell back silently to the uplc-side reference
-            // cost model, accepting a transaction cardano-node rejects. This is a
-            // *collection* error, so it runs before the (possibly-skipped) eval.
-            {
-                let version_map = crate::validation::plutus_script_version_map(tx, utxo_set);
-                let executed =
-                    crate::validation::redeemer_script_version_map(tx, utxo_set, &version_map);
-                let missing =
-                    missing_cost_model_languages(executed.values().copied(), &params.cost_models);
-                if !missing.is_empty() {
-                    errors.push(ValidationError::Phase2CollectError(format!(
-                        "{NO_COST_MODEL_PREFIX} executed Plutus language(s) {missing:?} have no \
-                         cost model in the protocol parameters (if this chain reached Alonzo, \
-                         the likely cause is a missing or unloadable Alonzo genesis, whose \
-                         costModels supply the PlutusV1 model)"
-                    )));
-                }
+        // ── #826 / #860.3: NoCostModel collection check ───────────────
+        //
+        // Haskell `collectPlutusScriptsWithContext` fails with
+        // `CollectErrors [NoCostModel lang]` — rejecting the transaction
+        // REGARDLESS of `isValid`, before any script is evaluated — when a
+        // Plutus script that is actually EXECUTED (has a matching redeemer)
+        // uses a language that has no cost model in the protocol parameters.
+        // `scriptsTransition` raises it with a plain `failOnNonEmpty` (not under
+        // `whenFailureFree`; Alonzo/Rules/Utxos.hs L176-181), so it is reported
+        // ALONGSIDE the UTXOW failures, e.g. the script-integrity mismatch that a
+        // missing model also causes: it runs before, and outside, the
+        // `errors.is_empty()` gate that guards the evaluator.
+        // Whether Phase-1 was clean BEFORE this check: the evaluator gate below
+        // keeps its old meaning (the check used to sit inside it).
+        let phase1_clean = errors.is_empty();
+        if has_redeemers {
+            let version_map = crate::validation::plutus_script_version_map(tx, utxo_set);
+            let executed =
+                crate::validation::redeemer_script_version_map(tx, utxo_set, &version_map);
+            let missing = no_cost_model_entries(
+                tx,
+                &executed,
+                &params.cost_models,
+                params.protocol_version_major,
+            );
+            if !missing.is_empty() {
+                errors.push(ValidationError::Phase2NoCostModel { languages: missing });
             }
+        }
 
+        if phase1_clean && has_redeemers {
             // ── Parallel-phase-2 gate ─────────────────────────────────────
             //
             // When the block-apply path uses deferred-parallel Phase-2

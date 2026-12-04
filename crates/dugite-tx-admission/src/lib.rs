@@ -750,6 +750,9 @@ pub fn convert_validation_error(
         // (CollectErrors …)` — e.g. TimeTranslationPastHorizon, strict UTxO
         // decode) ride the ScriptFailed wire variant so the N2C reject
         // reason carries the full message without a wire-format change.
+        VE::Phase2NoCostModel { languages } => {
+            TxValidationError::CollectErrorsNoCostModel { languages }
+        }
         VE::Phase2CollectError(reason) => TxValidationError::ScriptFailed { reason },
         // CEK panic: rejected at admission (reject-by-default), surfaced to
         // the client as a script failure (#733 correction 3).

@@ -228,13 +228,6 @@ class = "ledger-rules: MissingSpendRedeemer degrades to the generic ConwayMempoo
 issue = 1145
 
 [[entry]]
-id = "00330"
-expected = "MissingCostModel"
-observed = "PPViewHashesDontMatch"
-class = "ledger-rules: a missing Plutus cost model is reported as PPViewHashesDontMatch"
-issue = 1158
-
-[[entry]]
 id = "00350"
 expected = "ExUnitsTooBigUTxO"
 observed = "unmapped:ConwayMempoolFailure (generic fallback, text: \"transaction validation failed\"; ledger: ExUnitsExceeded)"

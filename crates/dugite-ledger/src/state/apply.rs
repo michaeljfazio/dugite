@@ -44,22 +44,20 @@ use tracing::{debug, error, trace, warn};
 /// limit is rejected with [`LedgerError::BlockTxValidationFailed`].
 const MAX_REF_SCRIPT_SIZE_PER_TX: u64 = 200 * 1024; // 200 KiB
 
-/// Whether the validator's Phase-2 collection error `message` refuses a block of
-/// `era`.
+/// Whether a string-carried Phase-2 collection error (`Phase2CollectError`)
+/// refuses a block of `era`.
 ///
 /// Babbage and Conway raise every `CollectErrors` member
 /// (`Babbage/Rules/Utxos.hs` L139-155 `expectScriptsToPass`, L201-215
 /// `babbageEvalScriptsTxInvalid`). Alonzo's `scriptsTransition`
-/// (`Alonzo/Rules/Utxos.hs` L168-187) filters out only `BadTranslation`, so a
-/// `NoCostModel` (and a `NoRedeemer`/`NoWitness`, which dugite's Phase-1 already
-/// refuses first) refuses the block there too, for either `is_valid` tag.
-///
-/// What stays tolerated in Alonzo is the rest of the collection errors this
-/// path can carry: the time translation that Alonzo never arms, and dugite's own
-/// decode and context failures, which no Haskell `CollectError` corresponds to.
-fn collect_error_is_block_fatal(era: Era, message: &str) -> bool {
-    phase2_collect_fatal_enabled()
-        && (era >= Era::Babbage || crate::validation::is_no_cost_model_collect_error(message))
+/// (`Alonzo/Rules/Utxos.hs` L168-187) filters out only `BadTranslation`, so the
+/// one Alonzo-fatal member, `NoCostModel`, is carried by the typed
+/// [`ValidationError::Phase2NoCostModel`] and handled separately (fatal in every
+/// era). What stays tolerated in Alonzo among the string-carried errors is the
+/// time translation that Alonzo never arms, and dugite's own decode and context
+/// failures, which no Haskell `CollectError` corresponds to.
+fn collect_error_is_block_fatal(era: Era) -> bool {
+    phase2_collect_fatal_enabled() && era >= Era::Babbage
 }
 
 /// Whether a phase-2 collection error (Haskell `UtxosFailure CollectErrors`)
@@ -219,6 +217,7 @@ fn is_phase2_outcome_error(e: &ValidationError) -> bool {
             | ValidationError::IsValidTagMismatch { .. }
             | ValidationError::Phase2CollectError(_)
             | ValidationError::Phase2ByronTxOutInContext(_)
+            | ValidationError::Phase2NoCostModel { .. }
             | ValidationError::Phase2EvalPanic(_)
     )
 }
@@ -383,16 +382,23 @@ fn reject_or_tolerate_confirmed_tx_errors_with(
     }
     for e in &errors {
         match e {
-            ValidationError::Phase2CollectError(msg)
-                if collect_error_is_block_fatal(block.era, msg) =>
-            {
+            ValidationError::Phase2CollectError(msg) if collect_error_is_block_fatal(block.era) => {
                 return Err(LedgerError::Phase2CollectErrors {
                     slot: block.slot().0,
                     tx_hash: tx.hash.to_hex(),
                     error: msg.clone(),
                 });
             }
-            // The typed twin of `Phase2CollectError`: identical fatality.
+            // The typed twin of `Phase2CollectError`: identical fatality
+            // (`NoCostModel` is fatal in every era that has Plutus, like its
+            // string-carried predecessor).
+            ValidationError::Phase2NoCostModel { .. } if phase2_collect_fatal_enabled() => {
+                return Err(LedgerError::Phase2CollectErrors {
+                    slot: block.slot().0,
+                    tx_hash: tx.hash.to_hex(),
+                    error: e.to_string(),
+                });
+            }
             ValidationError::Phase2ByronTxOutInContext(_)
                 if block.era >= Era::Babbage && phase2_collect_fatal_enabled() =>
             {
@@ -2103,7 +2109,11 @@ impl LedgerState {
                             // exactly as for a valid transaction.
                             errors.retain(|e| {
                                 !is_phase2_outcome_error(e)
-                                    || matches!(e, ValidationError::Phase2CollectError(_))
+                                    || matches!(
+                                        e,
+                                        ValidationError::Phase2CollectError(_)
+                                            | ValidationError::Phase2NoCostModel { .. }
+                                    )
                             });
                         }
                         reject_or_tolerate_confirmed_tx_errors(block, tx, errors)?;
@@ -5495,13 +5505,8 @@ mod tests {
     /// only member of that set the validator raises is `NoCostModel`.
     #[test]
     fn test_collect_errors_refuse_a_block_by_era() {
-        use crate::validation::NO_COST_MODEL_PREFIX;
         let tx = make_simple_tx(0x69, vec![], vec![], 0);
-        let no_cost_model = || {
-            ValidationError::Phase2CollectError(format!(
-                "{NO_COST_MODEL_PREFIX} executed Plutus language(s) [1] have no cost model"
-            ))
-        };
+        let no_cost_model = || ValidationError::Phase2NoCostModel { languages: vec![1] };
         let translation = || {
             ValidationError::Phase2CollectError(
                 "time translation past horizon: slot=728 horizon=400".to_string(),
@@ -5524,6 +5529,46 @@ mod tests {
                 reject_or_tolerate_confirmed_tx_errors(&block, &tx, vec![translation()]).is_err(),
                 fatal_translation,
                 "{era:?}: a translation failure refuses the block only from Babbage"
+            );
+        }
+    }
+
+    /// A confirmed transaction with BOTH a (tolerated, counted) Phase-1 divergence
+    /// and a missing cost model: the divergence is counted and the block carries
+    /// on only when no Phase-2 collection error is present; `NoCostModel` is
+    /// raised by Haskell whatever else failed (`Alonzo/Rules/Utxos.hs` L176-181),
+    /// so the block is refused. Without count-and-continue the Phase-1 failure
+    /// refuses it anyway.
+    #[test]
+    fn test_count_and_continue_phase1_divergence_plus_no_cost_model_is_fatal() {
+        let tx = make_simple_tx(0x6a, vec![], vec![], 0);
+        let phase1 = || {
+            ValidationError::BadInputsUTxO(vec![dugite_primitives::transaction::TransactionInput {
+                transaction_id: dugite_primitives::hash::Hash32::from_bytes([0x79; 32]),
+                index: 0,
+            }])
+        };
+        let no_cost_model = || ValidationError::Phase2NoCostModel { languages: vec![3] };
+        for era in [Era::Alonzo, Era::Babbage, Era::Conway] {
+            let block = make_test_block(era, 1_000, 1, 10, 0, vec![]);
+            // The divergence alone is counted and tolerated ...
+            assert!(
+                reject_or_tolerate_confirmed_tx_errors_with(&block, &tx, vec![phase1()], true)
+                    .is_ok(),
+                "{era:?}: a counted Phase-1 divergence alone is tolerated"
+            );
+            // ... but with a missing cost model the block is refused.
+            assert!(
+                matches!(
+                    reject_or_tolerate_confirmed_tx_errors_with(
+                        &block,
+                        &tx,
+                        vec![phase1(), no_cost_model()],
+                        true
+                    ),
+                    Err(LedgerError::Phase2CollectErrors { .. })
+                ),
+                "{era:?}: divergence + NoCostModel refuses the block"
             );
         }
     }

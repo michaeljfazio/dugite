@@ -1603,6 +1603,29 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
         // ── Fallback for all unmapped variants ──
         // ConwayMempoolFailure (Ledger tag 7): [7, "descriptive text"]
         //
+        // `CollectErrors [NoCostModel lang, ..]`:
+        //   Ledger(1) -> Utxow(0) -> Utxo(0) -> UtxosFailure -> [1, NonEmpty CollectError]
+        // `NoCostModel x -> Sum NoCostModel 2 !> To x` (Alonzo/Plutus/Context.hs
+        // L415, cardano-ledger 95b369053f); `Language` is `encodeEnum`
+        // (Plutus/Language.hs L329-330): PlutusV1..V4 = 0..3.
+        TxValidationError::CollectErrorsNoCostModel { languages } => {
+            if languages.is_empty() || languages.iter().any(|l| !(1..=4).contains(l)) {
+                partial_fallback(enc, err);
+            } else {
+                encode_utxo_failure(enc, 0, |enc| {
+                    enc.array(2).expect("infallible");
+                    enc.u8(1).expect("infallible");
+                    list_open(enc, languages.len());
+                    for lang in languages {
+                        enc.array(2).expect("infallible");
+                        enc.u8(2).expect("infallible");
+                        enc.u8(lang - 1).expect("infallible");
+                    }
+                    list_close(enc, languages.len());
+                });
+            }
+        }
+
         // C8 fix: do NOT send internal Rust debug formatting (struct names,
         // field values, hashes) to the client — that leaks pool IDs, stake
         // credential hashes, and other ledger internals. Log the full detail
@@ -3883,6 +3906,25 @@ mod tests {
         assert_eq!(delta, -200_000);
         let declared = dec.u64().unwrap();
         assert_eq!(declared, 5_000_000);
+    }
+
+    /// CBOR golden: `CollectErrors [NoCostModel PlutusV3]`
+    /// = `[1,[0,[0,[1,[[2,2]]]]]]` (Utxow 0 / Utxo 0 / Utxos 1): inner list
+    /// `81 82 02 02`.
+    #[test]
+    fn test_encode_collect_errors_no_cost_model_golden() {
+        let want = vec![
+            0x82, 0x01, 0x82, 0x00, // Ledger 1 / Utxow 0
+            0x82, 0x00, // Utxo: [0 UtxosFailure, ...]
+            0x82, 0x01, // Utxos: [1 CollectErrors, list]
+            0x81, // list of 1
+            0x82, 0x02, 0x02, // NoCostModel PlutusV3
+        ];
+        assert_ledger_bytes(
+            &TxValidationError::CollectErrorsNoCostModel { languages: vec![3] },
+            &want,
+            "CollectErrors NoCostModel",
+        );
     }
 
     // ── #1050: `InsufficientCollateral` (Ledger tag 1, UTXOW tag 0, UTXO tag 12) ──
