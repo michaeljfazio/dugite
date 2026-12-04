@@ -175,6 +175,48 @@ impl BlockProducerCredentials {
             );
         }
 
+        // cardano-node 11.2.3 `Cardano.Node.Protocol.Shelley.opCertKesKeyCheck`
+        // (cardano-node/src/Cardano/Node/Protocol/Shelley.hs L210-227): the KES
+        // key handed to the node must be the one the certificate names, else
+        // the node refuses to start:
+        //
+        //   let opCertSpecifiedKesKeyhash = verificationKeyHash $ getHotKey opCert
+        //       suppliedKesKeyHash = verificationKeyHash $ getVerificationKey kesSKey
+        //   if suppliedKesKeyHash /= opCertSpecifiedKesKeyhash
+        //   then left $ MismatchedKesKey (unFile kesFile) (unFile certFile)
+        //
+        //   -- same file, `prettyError`:
+        //   prettyError (MismatchedKesKey kesFp certFp) =
+        //        "The KES key provided at: " <> pshow kesFp
+        //     <> " does not match the KES key specified in the operational "
+        //     <> "certificate at: " <> pshow certFp
+        //
+        // That is the ONLY check cardano-node makes on the certificate when it
+        // loads the forging credentials (`readLeaderCredentialsSingleton`; the
+        // bulk-credentials path makes none). It neither verifies the cold-key
+        // signature over the certificate (`cardano-keys` 11.0.0.0
+        // `Cardano.Keys.OperationalCertificate`: the `FromCBOR` instance only
+        // decodes) nor looks at the KES period: that is judged at forge time
+        // by consensus (`praosCheckCanForge`, ouroboros-consensus-protocol
+        // 5.4.0.1 `Protocol/Praos.hs` L697-717, `PraosCannotForgeKeyNotUsableYet`;
+        // `HotKey.evolve` per slot). The root verification key of a Sum6Kes key
+        // is the same at every evolution, so the period stored in the key file
+        // does not matter here.
+        let supplied_kes_vkey = dugite_crypto::kes::kes_sk_to_pk(&kes_key_bytes).map_err(|e| {
+            anyhow::anyhow!(
+                "KES signing key at {} cannot be read: {e}",
+                kes_skey_path.display()
+            )
+        })?;
+        if supplied_kes_vkey.as_slice() != kes_vkey_bytes.as_slice() {
+            anyhow::bail!(
+                "The KES key provided at: {:?} does not match the KES key specified in the \
+                 operational certificate at: {:?}",
+                kes_skey_path.display().to_string(),
+                opcert_path.display().to_string(),
+            );
+        }
+
         // Pool ID = blake2b-224 of the cold verification key
         let pool_id = dugite_primitives::hash::blake2b_224(&cold_vkey);
 
@@ -906,11 +948,15 @@ mod tests {
         let cold_sk = dugite_crypto::keys::PaymentSigningKey::generate();
         let cold_vk = cold_sk.verification_key().to_bytes();
 
-        // Derive the KES public key from a fresh keypair so the opcert can
-        // reference a legitimate 32-byte hot key.
-        let seed = [0x11u8; 32];
-        let (_kes_sk, kes_pk_bytes) = dugite_crypto::kes::kes_keygen(&seed).unwrap();
-        let kes_vkey: [u8; 32] = kes_pk_bytes[..32].try_into().unwrap();
+        // The opcert must name the KES key it is loaded with (cardano-node's
+        // `MismatchedKesKey` check), so derive the hot key from `raw_kes`
+        // as the loader will see it: 608 bytes get a zero period counter.
+        let mut kes_sk_612 = raw_kes.to_vec();
+        if kes_sk_612.len() == dugite_crypto::kes::KES_SECRET_KEY_SIZE {
+            kes_sk_612.extend_from_slice(&[0u8; 4]);
+        }
+        let kes_vkey: [u8; 32] =
+            dugite_crypto::kes::kes_sk_to_pk(&kes_sk_612).unwrap_or([0x11u8; 32]);
 
         let (vrf_file, _) = make_vrf_skey_json(vrf_kp.secret_key());
         let kes_file = make_kes_skey_json(raw_kes);
