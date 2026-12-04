@@ -79,9 +79,10 @@ fn tx_bytes(era_id: u16, script: &[u8]) -> Vec<u8> {
     // witness set `{1: [script]}`
     let mut ws = vec![0xa1, 0x01, 0x81];
     ws.extend_from_slice(script);
-    // Shelley .. Conway standalone txs are `[body, witness_set, is_valid, aux / null]`;
-    // Dijkstra dropped the `isValid` flag (CIP-0167): `[body, witness_set, aux / null]`.
-    let has_is_valid = era_id != 7;
+    // Alonzo .. Conway standalone txs are `[body, witness_set, is_valid, aux / null]`; Shelley,
+    // Allegra and Mary are `ShelleyTx` and Dijkstra dropped the flag (CIP-0167): both are
+    // `[body, witness_set, aux / null]`.
+    let has_is_valid = (4..=6).contains(&era_id);
     let mut v = vec![if has_is_valid { 0x84 } else { 0x83 }];
     v.extend_from_slice(&body);
     v.extend_from_slice(&ws);

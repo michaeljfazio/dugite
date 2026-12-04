@@ -187,12 +187,20 @@ const _: () = assert!(GENESIS_PARKED_DYNAMO_MARGIN_SLOTS < 25_920);
 /// Admit one transaction a TxSubmission2 (N2N) peer delivered: the body of the server's
 /// `on_tx` callback.
 ///
+/// `era_id` is the HFC era index of the `[era_id, tag24(tx)]` envelope the peer sent. The
+/// `GenTx` is decoded by that era's decoder alone (`SerialiseNodeToNode (GenTx (HardForkBlock
+/// xs))` is `dispatchDecoder`, ouroboros-consensus `HardFork/Combinator/Serialisation/
+/// SerialiseNodeToNode.hs`), never by a trial of the eras: a tx tagged for an era whose decoder
+/// refuses it is refused, and one for an era other than the ledger's is refused by the
+/// validator (`HardForkApplyTxErrWrongEra`).
+///
 /// The tx bytes are the GenTx tag-24 payload. Haskell decodes them with `fromCBOR`
 /// (ouroboros-consensus 5.4.0.1 `Shelley/Node/Serialisation.hs` L224-225), which is
 /// `unwrapCBORinCBOR` (`Shelley/Ledger/Mempool.hs` L285-290) and fails on "trailing bytes
 /// in CBOR-in-CBOR": a tx followed by any byte decodes in no era and is rejected.
 pub(crate) fn admit_n2n_tx(
     addr: SocketAddr,
+    era_id: u8,
     tx_hash: [u8; 32],
     tx_bytes: &[u8],
     tx_mempool: &Mempool,
@@ -225,68 +233,67 @@ pub(crate) fn admit_n2n_tx(
     // tag check) before mempool admission.  This mirrors
     // Haskell cardano-node's `applyTx` (mempool admission path)
     // and prevents DoS via is_valid=false / script-passes txs
-    // (#522).  Try all supported eras for decoding.
+    // (#522).  Decode with the era the peer tagged the tx with.
     let size_bytes = tx_bytes.len();
-    for era_id in [6u16, 5, 4, 3, 2] {
-        if let Ok(tx) = dugite_serialization::decode_transaction(era_id, tx_bytes) {
-            // #864: reconcile the CANONICAL txid — the decoder
-            // computes `tx.hash = blake2b_256(raw_body_cbor)`
-            // over the body span — against the txid the peer
-            // ATTESTED in MsgReplyTxIds. A mismatch means the
-            // peer delivered a valid body under a key that is
-            // NOT its hash, breaking the mempool invariant
-            // `key == blake2b(body)` (a censorship /
-            // propagation-poisoning lever). This is a protocol
-            // integrity violation, not a validation failure:
-            // convict the peer and drop the connection.
-            // `tx.hash` is era-independent (the body-span bytes
-            // are the same regardless of which era schema
-            // interprets them), so a first-decode mismatch is
-            // authoritative.
-            if tx.hash.as_bytes() != &tx_hash {
-                debug!(
-                    %addr,
-                    attested = %dugite_primitives::hash::Hash32::from_bytes(tx_hash).to_hex(),
-                    computed = %tx.hash.to_hex(),
-                    "N2N peer attested a txid != blake2b(body) — convicting"
-                );
-                tx_metrics
-                    .transactions_rejected
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return TxAdmission::Convict;
-            }
+    let era_id = u16::from(era_id);
+    if let Ok(tx) = dugite_serialization::decode_transaction(era_id, tx_bytes) {
+        // #864: reconcile the CANONICAL txid — the decoder
+        // computes `tx.hash = blake2b_256(raw_body_cbor)`
+        // over the body span — against the txid the peer
+        // ATTESTED in MsgReplyTxIds. A mismatch means the
+        // peer delivered a valid body under a key that is
+        // NOT its hash, breaking the mempool invariant
+        // `key == blake2b(body)` (a censorship /
+        // propagation-poisoning lever). This is a protocol
+        // integrity violation, not a validation failure:
+        // convict the peer and drop the connection.
+        // `tx.hash` is era-independent (the body-span bytes
+        // are the same regardless of which era schema
+        // interprets them), so a first-decode mismatch is
+        // authoritative.
+        if tx.hash.as_bytes() != &tx_hash {
+            debug!(
+                %addr,
+                attested = %dugite_primitives::hash::Hash32::from_bytes(tx_hash).to_hex(),
+                computed = %tx.hash.to_hex(),
+                "N2N peer attested a txid != blake2b(body) — convicting"
+            );
+            tx_metrics
+                .transactions_rejected
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return TxAdmission::Convict;
+        }
 
-            // Phase-1 + Phase-2 validation via LedgerTxValidator.
-            if let Err(e) = validator.validate_tx(era_id, tx_bytes) {
-                debug!(
-                    %addr,
-                    tx_hash = %tx.hash.to_hex(),
-                    reason = ?e,
-                    "N2N tx rejected by validator"
-                );
-                tx_metrics
-                    .transactions_rejected
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return TxAdmission::Rejected;
-            }
+        // Phase-1 + Phase-2 validation via LedgerTxValidator.
+        if let Err(e) = validator.validate_tx(era_id, tx_bytes) {
+            debug!(
+                %addr,
+                tx_hash = %tx.hash.to_hex(),
+                reason = ?e,
+                "N2N tx rejected by validator"
+            );
+            tx_metrics
+                .transactions_rejected
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return TxAdmission::Rejected;
+        }
 
-            // Key the mempool on the verified canonical hash
-            // (== attested txid) rather than trusting the wire.
-            let hash = tx.hash;
-            if tx_mempool.add_tx(hash, tx, size_bytes).is_ok() {
-                tx_metrics
-                    .transactions_validated
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return TxAdmission::Accepted;
-            } else {
-                tx_metrics
-                    .transactions_rejected
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return TxAdmission::Rejected;
-            }
+        // Key the mempool on the verified canonical hash
+        // (== attested txid) rather than trusting the wire.
+        let hash = tx.hash;
+        if tx_mempool.add_tx(hash, tx, size_bytes).is_ok() {
+            tx_metrics
+                .transactions_validated
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return TxAdmission::Accepted;
+        } else {
+            tx_metrics
+                .transactions_rejected
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return TxAdmission::Rejected;
         }
     }
-    // Failed to decode in any era — count as rejected.
+    // Failed to decode in the tagged era — count as rejected.
     tx_metrics
         .transactions_rejected
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4305,9 +4312,13 @@ impl ConnectionLifecycleManager {
                     let tx_mempool = mempool;
                     let tx_metrics = metrics;
                     let validator = tx_validator;
-                    move |tx_hash: [u8; 32], tx_bytes: Vec<u8>| -> dugite_network::TxAdmission {
+                    move |era_id: u8,
+                          tx_hash: [u8; 32],
+                          tx_bytes: Vec<u8>|
+                          -> dugite_network::TxAdmission {
                         admit_n2n_tx(
                             addr,
+                            era_id,
                             tx_hash,
                             &tx_bytes,
                             &tx_mempool,
@@ -8493,16 +8504,17 @@ mod blockfetch_leftover_tests {
     fn an_n2n_tx_with_trailing_bytes_is_refused() {
         use dugite_network::TxAdmission;
         let addr: SocketAddr = "127.0.0.1:3001".parse().unwrap();
-        // (fixture, wire era of its transactions) for the eras `admit_n2n_tx` tries.
-        let cases: Vec<(Vec<u8>, &str)> = vec![
-            (fixture("test_vectors/conway.hex"), "conway"),
-            (fixture("test_vectors/babbage.hex"), "babbage"),
-            (fixture("test_vectors/alonzo.hex"), "alonzo"),
-            (fixture("test_vectors/mary.hex"), "mary"),
-            (allegra_block(), "allegra"),
+        // (fixture, name, wire era of its transactions: the `[era_id, tag24(tx)]` tag).
+        let cases: Vec<(Vec<u8>, &str, u8)> = vec![
+            (fixture("test_vectors/conway.hex"), "conway", 6),
+            (fixture("test_vectors/babbage.hex"), "babbage", 5),
+            (fixture("test_vectors/alonzo.hex"), "alonzo", 4),
+            (fixture("test_vectors/mary.hex"), "mary", 3),
+            (allegra_block(), "allegra", 2),
+            (fixture("test_vectors/shelley.hex"), "shelley", 1),
         ];
         let mut exercised = Vec::new();
-        for (block, name) in cases {
+        for (block, name, era_id) in cases {
             let block = dugite_serialization::decode_block(&block).expect("fixture");
             // Not every fixture block carries a transaction.
             let Some(tx) = block.transactions.first() else {
@@ -8515,7 +8527,7 @@ mod blockfetch_leftover_tests {
             let mempool = Mempool::new(dugite_mempool::MempoolConfig::default());
             let metrics = NodeMetrics::new();
             assert_eq!(
-                admit_n2n_tx(addr, hash, &exact, &mempool, &metrics, &AcceptAll),
+                admit_n2n_tx(addr, era_id, hash, &exact, &mempool, &metrics, &AcceptAll),
                 TxAdmission::Accepted,
                 "{name}: the exact tx is admitted"
             );
@@ -8524,7 +8536,7 @@ mod blockfetch_leftover_tests {
                 let mempool = Mempool::new(dugite_mempool::MempoolConfig::default());
                 let mut padded = exact.clone();
                 padded.extend_from_slice(junk);
-                let got = admit_n2n_tx(addr, hash, &padded, &mempool, &metrics, &AcceptAll);
+                let got = admit_n2n_tx(addr, era_id, hash, &padded, &mempool, &metrics, &AcceptAll);
                 assert_eq!(
                     got,
                     TxAdmission::Rejected,
@@ -8541,5 +8553,86 @@ mod blockfetch_leftover_tests {
             exercised.len() >= 3,
             "fixtures with transactions: {exercised:?}"
         );
+    }
+
+    /// Records the era the validator was asked about.
+    struct RecordEra(std::sync::Mutex<Vec<u16>>);
+    impl TxValidator for RecordEra {
+        fn validate_tx(
+            &self,
+            era_id: u16,
+            _tx_bytes: &[u8],
+        ) -> Result<(), dugite_network::TxValidationError> {
+            self.0.lock().unwrap().push(era_id);
+            Ok(())
+        }
+    }
+
+    /// TxSubmission2 (N2N): the `GenTx` is read by the decoder of the era it is tagged with
+    /// (`dispatchDecoder`), and that era is what the validator is asked about. A trial of
+    /// `[6, 5, 4, 3, 2]` decoded a Shelley tx as Allegra and a Babbage tx as Conway, and never
+    /// reached Shelley or Dijkstra at all.
+    #[test]
+    fn an_n2n_tx_is_decoded_and_validated_in_its_tagged_era() {
+        use dugite_network::TxAdmission;
+        let addr: SocketAddr = "127.0.0.1:3001".parse().unwrap();
+        for (vector, era_id) in [
+            ("test_vectors/shelley.hex", 1u8),
+            ("test_vectors/babbage.hex", 5),
+            ("test_vectors/conway.hex", 6),
+        ] {
+            let block = dugite_serialization::decode_block(&fixture(vector)).expect("fixture");
+            let Some(tx) = block.transactions.first() else {
+                continue;
+            };
+            let exact = tx.raw_cbor.clone().expect("tx bytes");
+            let hash = *tx.hash.as_bytes();
+            let mempool = Mempool::new(dugite_mempool::MempoolConfig::default());
+            let metrics = NodeMetrics::new();
+            let validator = RecordEra(Default::default());
+            assert_eq!(
+                admit_n2n_tx(addr, era_id, hash, &exact, &mempool, &metrics, &validator),
+                TxAdmission::Accepted,
+                "{vector}: admitted in its own era"
+            );
+            assert_eq!(
+                *validator.0.lock().unwrap(),
+                vec![u16::from(era_id)],
+                "{vector}: the validator is asked about the wire era"
+            );
+        }
+    }
+
+    /// A tx whose era tag selects a decoder that refuses it is refused, not retried as another
+    /// era (before, a Conway tx tagged era 0 or 200 was admitted by the trial loop).
+    #[test]
+    fn an_n2n_tx_tagged_for_the_wrong_era_is_refused() {
+        use dugite_network::TxAdmission;
+        let addr: SocketAddr = "127.0.0.1:3001".parse().unwrap();
+        let conway = dugite_serialization::decode_block(&fixture("test_vectors/conway.hex"))
+            .expect("fixture");
+        let tx = conway.transactions.first().expect("a Conway fixture tx");
+        let exact = tx.raw_cbor.clone().unwrap();
+        let hash = *tx.hash.as_bytes();
+        // Era 0 (Byron) and an era beyond Dijkstra decode no Conway tx.
+        for wrong in [0u8, 8, 200] {
+            let mempool = Mempool::new(dugite_mempool::MempoolConfig::default());
+            let validator = RecordEra(Default::default());
+            assert_eq!(
+                admit_n2n_tx(
+                    addr,
+                    wrong,
+                    hash,
+                    &exact,
+                    &mempool,
+                    &NodeMetrics::new(),
+                    &validator
+                ),
+                TxAdmission::Rejected,
+                "a Conway tx tagged era {wrong}"
+            );
+            assert!(validator.0.lock().unwrap().is_empty());
+            assert!(!mempool.contains(&tx.hash));
+        }
     }
 }

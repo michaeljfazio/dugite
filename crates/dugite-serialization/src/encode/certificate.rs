@@ -1008,11 +1008,10 @@ mod tests {
         };
         let body_cbor =
             super::super::transaction::encode_transaction_body_for_era(&body, Era::Shelley);
-        // Shelley standalone tx wire shape: [body, witness_set, is_valid, aux].
-        let mut tx_cbor = vec![0x84];
+        // Shelley standalone tx wire shape: [body, witness_set, aux] (`ShelleyTx`).
+        let mut tx_cbor = vec![0x83];
         tx_cbor.extend(body_cbor);
         tx_cbor.push(0xa0); // empty witness set
-        tx_cbor.push(0xf5); // is_valid (ignored by the Shelley decoder)
         tx_cbor.push(0xf6); // no auxiliary data
         let decoded =
             crate::decode::decode_transaction(1, &tx_cbor).expect("Shelley tx must decode");

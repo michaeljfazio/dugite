@@ -48,8 +48,9 @@ fn cbor_bytes(b: &[u8]) -> Vec<u8> {
 
 /// A one-input, one-output transaction paying `address` (raw address bytes):
 /// `[ {0: [[txid, 0]], 1: [[address, 1_000_000]], 2: 200_000, 3: 0}, {}, true, null ]`.
-fn tx_paying(address: &[u8]) -> Vec<u8> {
-    let mut tx = vec![0x84, 0xa4];
+fn tx_paying(era: u16, address: &[u8]) -> Vec<u8> {
+    // Shelley, Allegra and Mary (HFC era ids 1-3) are `ShelleyTx`: `[body, witnesses, aux]`.
+    let mut tx = vec![if era <= 3 { 0x83 } else { 0x84 }, 0xa4];
     // 0: inputs
     tx.extend_from_slice(&[0x00, 0x81, 0x82, 0x58, 0x20]);
     tx.extend_from_slice(&[0x11; 32]);
@@ -63,8 +64,12 @@ fn tx_paying(address: &[u8]) -> Vec<u8> {
     // 3: ttl (REQUIRED in a Shelley body, optional later, so one body serves every era;
     // without it the Shelley case would be refused for the missing field, not the address)
     tx.extend_from_slice(&[0x03, 0x00]);
-    // witness set, is_valid, aux data
-    tx.extend_from_slice(&[0xa0, 0xf5, 0xf6]);
+    // witness set, is_valid (Alonzo and later), aux data
+    tx.push(0xa0);
+    if era > 3 {
+        tx.push(0xf5);
+    }
+    tx.push(0xf6);
     tx
 }
 
@@ -77,7 +82,7 @@ fn real_byron_addresses_decode_in_every_era() {
             ("preview", PREVIEW),
         ] {
             let raw = hex::decode(hex_addr).unwrap();
-            let tx = decode_transaction(era, &tx_paying(&raw))
+            let tx = decode_transaction(era, &tx_paying(era, &raw))
                 .unwrap_or_else(|e| panic!("{name}: real {net} Byron output must decode: {e}"));
             match &tx.body.outputs[0].address {
                 Address::Byron(b) => assert_eq!(b.payload, raw, "{name}/{net}: kept verbatim"),
@@ -110,7 +115,7 @@ fn malformed_byron_output_is_rejected_at_decode_in_every_era() {
     ];
     for (name, era) in ERAS {
         for (label, addr) in &cases {
-            let err = decode_transaction(era, &tx_paying(addr)).expect_err(&format!(
+            let err = decode_transaction(era, &tx_paying(era, addr)).expect_err(&format!(
                 "{name}: an output at {label} ({}) must fail at decode",
                 hex::encode(addr)
             ));

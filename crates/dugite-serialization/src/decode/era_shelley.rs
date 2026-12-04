@@ -1297,24 +1297,21 @@ pub(crate) fn reconstruct_pre_alonzo_tx_raw_cbor(
     out
 }
 
-/// Open the envelope of a Shelley, Allegra or Mary standalone transaction. Returns whether
-/// the array carries dugite's legacy `is_valid` slot (`[body, wits, is_valid, aux]`).
+/// Open the envelope of a Shelley, Allegra or Mary standalone transaction.
 ///
-/// Haskell `ShelleyTx` is `RecD ShelleyTx <! From <! From <! aux` (`Shelley/Tx.hs:188`), NOT
-/// version-gated: a definite `array(3)` `[body, wits, aux]`, or `9f ff <body> <wits> <aux>`.
-/// dugite has always also accepted the 4-element `[body, wits, is_valid, aux]` shape Pallas
-/// emits; that stays accepted as a definite array only.
+/// Haskell `ShelleyTx` is `RecD ShelleyTx <! From <! From <! D (sequence <$>
+/// decodeNullStrictMaybe decCBOR)` (cardano-ledger `95b369053fd3`, `Shelley/Tx.hs` L185-194; Allegra
+/// and Mary reuse it, `Allegra/Tx.hs` L97, `Mary/Tx.hs` L94): exactly THREE fields, `[body,
+/// witnesses, aux / null]`, a definite `array(3)` or `9f ff <body> <wits> <aux>`. There is no
+/// `isValid` flag before Alonzo, so the 4-element `[body, wits, is_valid, aux]` shape is a decode
+/// failure (an `RecD` of 3 fields reads a definite array header and `matchSize`s it against 3).
 pub(crate) fn open_pre_alonzo_tx_envelope(
     r: &mut Reader<'_>,
     name: &str,
-) -> Result<bool, SerializationError> {
+) -> Result<(), SerializationError> {
     match r.read_array_header()? {
-        Some(3) => Ok(false),
-        Some(4) => Ok(true),
-        None => {
-            r.expect_recd_break(name)?;
-            Ok(false)
-        }
+        Some(3) => Ok(()),
+        None => r.expect_recd_break(name),
         Some(n) => Err(SerializationError::CborDecode(format!(
             "{name}: expected array(3), got array({n})"
         ))),
@@ -1323,16 +1320,15 @@ pub(crate) fn open_pre_alonzo_tx_envelope(
 
 /// Decode a standalone Shelley-era transaction from raw CBOR bytes.
 ///
-/// The Haskell wire format is `[body_map, witness_set_map, aux_data]`; the legacy
-/// `[body_map, witness_set_map, is_valid_bool, aux_data]` shape (always `true` for Shelley
-/// since invalid txs weren't introduced until Alonzo) is accepted too. See
-/// [`open_pre_alonzo_tx_envelope`].
+/// The Haskell wire format is `[body_map, witness_set_map, aux_data]` and only that: the
+/// 4-element `[body, wits, is_valid, aux]` shape has no `isValid` flag to carry before Alonzo
+/// and is refused. See [`open_pre_alonzo_tx_envelope`].
 ///
 /// The transaction hash is `blake2b_256(raw_body_cbor)`.
 pub(crate) fn decode_shelley_tx_standalone(cbor: &[u8]) -> Result<Transaction, SerializationError> {
     let mut r = Reader::for_era(cbor, Era::Shelley);
 
-    let has_flag_slot = open_pre_alonzo_tx_envelope(&mut r, "shelley tx")?;
+    open_pre_alonzo_tx_envelope(&mut r, "shelley tx")?;
 
     // 1. Body — capture raw bytes for hash computation
     let body_raw = KeepRaw::parse_with(&mut r, |r| decode_shelley_tx_body(r))?;
@@ -1345,17 +1341,7 @@ pub(crate) fn decode_shelley_tx_standalone(cbor: &[u8]) -> Result<Transaction, S
     let raw_witness_cbor = ws_raw.raw.to_vec();
     let witness_set = ws_raw.value;
 
-    // 3. is_valid — Shelley always true; read but ignore (legacy 4-element shape only)
-    if has_flag_slot {
-        let ty = r.peek_major()?;
-        if ty == minicbor::data::Type::Bool {
-            let _is_valid = r.read_bool()?;
-        } else {
-            r.skip()?;
-        }
-    }
-
-    // 4. Auxiliary data (null or a map)
+    // 3. Auxiliary data (null or a map)
     let auxiliary_data = {
         let ty = r.peek_major()?;
         if ty == minicbor::data::Type::Null {
@@ -3157,8 +3143,8 @@ mod tests {
     // ── Standalone tx decoder ──────────────────────────────────────────────
 
     fn build_shelley_standalone_tx(aux: Option<Vec<u8>>) -> Vec<u8> {
-        // [body, ws, is_valid_bool, aux_or_null]
-        let mut tx = vec![0x84];
+        // [body, ws, aux_or_null]: `ShelleyTx` has no `isValid`
+        let mut tx = vec![0x83];
         // body = {0: [], 1: [], 2: 1_000_000}
         tx.push(0xa4);
         tx.extend(cbor_uint(0));
@@ -3171,8 +3157,6 @@ mod tests {
         tx.extend(cbor_uint(1000));
         // ws = {}
         tx.push(0xa0);
-        // is_valid = true
-        tx.push(0xf5);
         // aux
         match aux {
             Some(a) => tx.extend(&a),
@@ -3205,10 +3189,11 @@ mod tests {
 
     #[test]
     fn shelley_standalone_tx_rejects_wrong_arity() {
-        // Haskell `ShelleyTx` is array(3); dugite also keeps the legacy array(4). Anything
-        // else is wrong.
+        // Haskell `ShelleyTx` is exactly array(3): a 4-element `[body, ws, is_valid, aux]` has
+        // no `isValid` slot to fill, so it is wrong too.
         for cbor in [
             &[0x82, 0xa0, 0xa0][..],
+            &[0x84, 0xa0, 0xa0, 0xf5, 0xf6][..],
             &[0x85, 0xa0, 0xa0, 0xf5, 0xf6, 0xf6][..],
         ] {
             assert!(decode_shelley_tx_standalone(cbor).is_err());
@@ -3222,23 +3207,26 @@ mod tests {
     }
 
     #[test]
-    fn shelley_standalone_tx_is_valid_non_bool_skipped() {
-        // Replace is_valid with uint(0) — decoder must skip and treat as valid.
-        let mut tx = vec![0x84];
-        tx.push(0xa4);
-        tx.extend(cbor_uint(0));
-        tx.push(0x80);
-        tx.extend(cbor_uint(1));
-        tx.push(0x80);
-        tx.extend(cbor_uint(2));
-        tx.extend(cbor_uint(0));
-        tx.extend(cbor_uint(3)); // ttl: required in Shelley (#1219)
-        tx.extend(cbor_uint(1000));
-        tx.push(0xa0); // ws
-        tx.extend(cbor_uint(0)); // is_valid as uint instead of bool
-        tx.push(0xf6); // null aux
-        let tx = decode_shelley_tx_standalone(&tx).unwrap();
-        assert!(tx.is_valid);
+    fn shelley_standalone_tx_refuses_a_fourth_element_of_any_kind() {
+        // A 4-element envelope is refused whatever its third element is (a bool, as Pallas
+        // emits, or anything else): `ShelleyTx` is `RecD` of three fields.
+        for third in [vec![0xf5], vec![0xf4], cbor_uint(0)] {
+            let mut tx = vec![0x84];
+            tx.push(0xa4);
+            tx.extend(cbor_uint(0));
+            tx.push(0x80);
+            tx.extend(cbor_uint(1));
+            tx.push(0x80);
+            tx.extend(cbor_uint(2));
+            tx.extend(cbor_uint(0));
+            tx.extend(cbor_uint(3)); // ttl: required in Shelley (#1219)
+            tx.extend(cbor_uint(1000));
+            tx.push(0xa0); // ws
+            tx.extend(third);
+            tx.push(0xf6); // null aux
+            let err = decode_shelley_tx_standalone(&tx).unwrap_err();
+            assert!(err.to_string().contains("expected array(3)"), "{err}");
+        }
     }
 }
 

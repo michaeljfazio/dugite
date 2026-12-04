@@ -1326,9 +1326,11 @@ fn encode_sub_tx_entry(sub: &dugite_primitives::transaction::SubTransaction) -> 
 /// Encode a complete transaction.
 ///
 /// The wire shape depends on `tx.era`:
-/// - **Pre-Dijkstra (Byron … Conway):** `[body, witness_set, is_valid, auxiliary_data]`
+/// - **Alonzo … Conway:** `[body, witness_set, is_valid, auxiliary_data]`
 ///   — a 4-element array, where `is_valid` is the explicit author-signaled
 ///   Phase-2 outcome.
+/// - **Shelley, Allegra, Mary:** `[body, witness_set, auxiliary_data]` — a
+///   3-element array (`ShelleyTx` has no `isValid`; the Haskell decoder refuses a 4th element).
 /// - **Dijkstra and later (CIP-0167):** `[body, witness_set, auxiliary_data]`
 ///   — a 3-element array. The author no longer signals validity; the ledger
 ///   determines it dynamically from the Phase-2 script outcome and applies
@@ -1349,12 +1351,19 @@ pub fn encode_transaction(tx: &Transaction) -> Vec<u8> {
 
 /// Encode a pre-Dijkstra (Byron … Conway) standalone transaction.
 ///
-/// Wire shape: `[body, witness_set, is_valid, auxiliary_data]` — 4 elements.
+/// Wire shape: Alonzo and later `[body, witness_set, is_valid, auxiliary_data]`, 4 elements;
+/// before Alonzo (Shelley, Allegra, Mary) `[body, witness_set, auxiliary_data]`, 3 elements. The
+/// Haskell `ShelleyTx` decoder is `RecD ShelleyTx <! From <! From <! aux` (cardano-ledger
+/// `95b369053fd3`, `Shelley/Tx.hs` L185-194): it has no `isValid` slot, and refuses a 4-element
+/// array.
 fn encode_pre_dijkstra_transaction(tx: &Transaction) -> Vec<u8> {
-    let mut buf = encode_array_header(4);
+    let has_is_valid = tx.era >= Era::Alonzo;
+    let mut buf = encode_array_header(if has_is_valid { 4 } else { 3 });
     buf.extend(encode_transaction_body_for_era(&tx.body, tx.era));
     buf.extend(encode_witness_set_for_era(&tx.witness_set, tx.era));
-    buf.extend(encode_bool(tx.is_valid));
+    if has_is_valid {
+        buf.extend(encode_bool(tx.is_valid));
+    }
     match &tx.auxiliary_data {
         Some(aux) => buf.extend(encode_auxiliary_data_for_era(aux, tx.era)),
         None => buf.extend(encode_null()),
