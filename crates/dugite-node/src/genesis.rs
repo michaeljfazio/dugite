@@ -3030,6 +3030,46 @@ mod tests {
         assert_ne!(hash, dugite_primitives::hash::Hash32::ZERO);
     }
 
+    /// Every Byron address in the three REAL genesis files still decodes as Haskell does.
+    ///
+    /// `Address::from_bytes` sends header `0x82` to `decodeBootstrapAddress` (cardano-ledger
+    /// `95b369053fd3`, `Cardano/Ledger/Address.hs` L655-663 and L700-703): the whole buffer is a
+    /// CRC-protected `[tag24 payload, crc32]` with a well-formed payload. The genesis UTxO is what
+    /// `seed_byron_genesis` puts at those addresses, and every Shelley-or-later output that spends
+    /// toward one goes through the same decoder, so a real address refused here would be a false
+    /// reject on a live network. mainnet is 14,505 AVVM (redeem) addresses, preprod and preview
+    /// are each 8 `nonAvvmBalances` addresses (network magic 1 and 2).
+    #[test]
+    fn every_real_byron_genesis_address_decodes_under_the_strict_decoder() {
+        use dugite_primitives::address::Address;
+        use dugite_primitives::network::NetworkId;
+        for (net, count, network) in [
+            ("mainnet", 14_505usize, NetworkId::Mainnet),
+            ("preprod", 8, NetworkId::Testnet),
+            ("preview", 8, NetworkId::Testnet),
+        ] {
+            let path = std::path::PathBuf::from(format!("../../config/{net}/byron-genesis.json"));
+            assert!(path.exists(), "{}", path.display());
+            let (genesis, _hash) = ByronGenesis::load_with_hash(&path).unwrap();
+            let utxos = genesis.initial_utxos();
+            assert_eq!(utxos.len(), count, "{net}: genesis outputs");
+            for (i, entry) in utxos.iter().enumerate() {
+                let decoded = Address::from_bytes(&entry.address)
+                    .unwrap_or_else(|e| panic!("{net} #{i}: {e}"));
+                let Address::Byron(byron) = &decoded else {
+                    panic!("{net} #{i}: expected a Byron address, got {decoded:?}");
+                };
+                assert_eq!(byron.payload, entry.address, "{net} #{i}: kept verbatim");
+                assert_eq!(decoded.to_bytes(), entry.address, "{net} #{i}: round trip");
+                assert_eq!(
+                    decoded.ledger_network(),
+                    Some(network),
+                    "{net} #{i}: the address names its network"
+                );
+            }
+        }
+    }
+
     /// Issue #1092: `heavy_delegation_certs()` must expose the raw
     /// issuer/delegate keys and signature — not just the resolved
     /// `Hash28`s `heavy_delegation_pairs()` (its pre-#1092 name) used to —
