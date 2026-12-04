@@ -51,8 +51,8 @@ pub const TAG_EMBEDDED_CBOR: u64 = 24;
 /// CBOR tag 258: mathematical finite set.
 ///
 /// Conway-era CDDL uses `set<a> = #6.258([* a])`. Pre-Conway eras use plain
-/// arrays. The [`Reader::read_set`] method handles both transparently so that
-/// callers do not need era-specific dispatch.
+/// arrays and refuse the tag; [`Reader::read_set`] accepts it from decoder
+/// version [`SET_TAG_VERSION`] only.
 const TAG_SET: u64 = 258;
 
 /// Tag 258 in its minimal head, `0xd9 0x01 0x02` (major 6, info 25, value 258).
@@ -118,6 +118,10 @@ pub fn decoder_version_for_era(era: dugite_primitives::era::Era) -> u8 {
 /// The decoder version [`Reader::new`] starts at: Conway's `eraProtVerLow`, the last
 /// version below [`RECD_FIELD_READING_VERSION`] any dugite era decodes at.
 pub const PRE_DIJKSTRA_DECODER_VERSION: u8 = 9;
+
+/// The decoder version from which a set may be written behind tag 258 (`decodeSet`'s
+/// `ifDecoderVersionAtLeast (natVersion @9)`, Conway's `eraProtVerLow`).
+pub const SET_TAG_VERSION: u8 = 9;
 
 impl<'b> Reader<'b> {
     /// Create a new `Reader` backed by the given byte slice.
@@ -557,8 +561,9 @@ impl<'b> Reader<'b> {
     /// - Then a definite- or indefinite-length array is read and each item decoded
     ///   with `item`.
     ///
-    /// Both tagged and untagged inputs decode correctly; callers do not need to
-    /// know which era they are in.
+    /// The tag is accepted only at decoder version 9 and above (see
+    /// [`Reader::strip_optional_set_tag`]): a reader made with [`Reader::for_era`] for a
+    /// pre-Conway era refuses it.
     pub fn read_set<T, F>(&mut self, item: F) -> Result<Vec<T>, SerializationError>
     where
         F: FnMut(&mut Reader<'b>) -> Result<T, SerializationError>,
@@ -575,8 +580,23 @@ impl<'b> Reader<'b> {
     /// the tag value, e.g. `d9 0102`, `da 00000102`, `db 0000000000000102`) and then
     /// `when (t /= setTag) $ cborError $ DecoderErrorUnknownTag "Set" t`. So the tag must
     /// have the VALUE 258 however it is encoded, and any other tag is a decode failure.
+    ///
+    /// The tag is only permitted from decoder version [`SET_TAG_VERSION`] (9): `decodeSet`
+    /// below it is `Set.fromList <$> decodeCollection decodeListLenOrIndef valueDecoder`,
+    /// which fails on a tag token (`Decoder.hs` L931-952, "Set tag 258 is not permitted" for
+    /// `[>= 2, < 9]`); `decodeAnnSet` guards `allowTag setTag` with `whenDecoderVersionAtLeast
+    /// (natVersion @9)` (`Annotated.hs` L236-239). A reader below 9 is a pre-Conway era's
+    /// ([`Reader::for_era`]), so a historical block that wrote a set behind the tag is refused,
+    /// as cardano-node refuses it.
     fn strip_optional_set_tag(&mut self) -> Result<(), SerializationError> {
         if self.peek_major()? == Type::Tag {
+            if self.decoder_version < SET_TAG_VERSION {
+                return Err(SerializationError::CborDecode(format!(
+                    "set: tag {TAG_SET} is not permitted below decoder version {SET_TAG_VERSION} \
+                     (decoding at version {})",
+                    self.decoder_version
+                )));
+            }
             let tag = self.read_tag()?;
             if tag != TAG_SET {
                 return Err(SerializationError::CborDecode(format!(
@@ -2250,6 +2270,41 @@ mod tests {
             data.extend(cbor_uint(2));
             let r = Reader::new(&data).read_rational().unwrap();
             assert_eq!((r.numerator, r.denominator), (1, 2), "{head:02x?}");
+        }
+    }
+
+    /// `decodeSet` permits the set tag only from decoder version 9 (`Decoder.hs` L931-952).
+    #[test]
+    fn read_set_refuses_tag_258_below_decoder_version_9() {
+        let mut data = TAG_258_HEADER.to_vec();
+        data.extend([0x81, 0x0a]);
+        for version in 2..9u8 {
+            let lenient = Reader::new(&data)
+                .with_decoder_version(version)
+                .read_set(|rr| rr.read_uint());
+            assert!(lenient.is_err(), "read_set at version {version}");
+            let strict = Reader::new(&data)
+                .with_decoder_version(version)
+                .read_set_strict(|rr| rr.read_uint());
+            assert!(strict.is_err(), "read_set_strict at version {version}");
+            // the untagged twin decodes
+            let plain = [0x81, 0x0a];
+            assert_eq!(
+                Reader::new(&plain)
+                    .with_decoder_version(version)
+                    .read_set(|rr| rr.read_uint())
+                    .unwrap(),
+                vec![10]
+            );
+        }
+        for version in [9u8, 12] {
+            assert_eq!(
+                Reader::new(&data)
+                    .with_decoder_version(version)
+                    .read_set(|rr| rr.read_uint())
+                    .unwrap(),
+                vec![10]
+            );
         }
     }
 
