@@ -53,32 +53,11 @@ class = "ledger-rules: InvalidWitnessSignature degrades to the generic ConwayMem
 issue = 1140
 
 [[entry]]
-id = "00077"
-expected = "DecodingFailure"
-observed = "unmapped:ConwayMempoolFailure (generic fallback, text: \"transaction validation failed\"; ledger: InvalidWitnessSignature)"
-class = "ledger-rules: witness vkey and signature lengths are not enforced at decode"
-issue = 1139
-
-[[entry]]
-id = "00078"
-expected = "DecodingFailure"
-observed = "unmapped:ConwayMempoolFailure (generic fallback, text: \"transaction validation failed\"; ledger: InvalidWitnessSignature)"
-class = "ledger-rules: witness vkey and signature lengths are not enforced at decode"
-issue = 1139
-
-[[entry]]
 id = "00079"
 expected = "InvalidWitnessesUTXOW"
 observed = "unmapped:ConwayMempoolFailure (generic fallback, text: \"transaction validation failed\"; ledger: InvalidWitnessSignature)"
 class = "ledger-rules: InvalidWitnessSignature degrades to the generic ConwayMempoolFailure instead of InvalidWitnessesUTXOW"
 issue = 1140
-
-[[entry]]
-id = "00080"
-expected = "DecodingFailure"
-observed = "MissingVerificationKeyWitnessesUTXOW"
-class = "ledger-rules: witness vkey and signature lengths are not enforced at decode"
-issue = 1139
 
 [[entry]]
 id = "00082"

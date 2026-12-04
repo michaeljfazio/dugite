@@ -1034,6 +1034,46 @@ impl<'b> Reader<'b> {
         Ok(self.read_bytes_cow()?.into_owned())
     }
 
+    /// The decoder version from which a bootstrap `ChainCode` must be 32 bytes.
+    const CHAIN_CODE_SIZE_VERSION: u8 = 12;
+    /// An Ed25519 verification key (`VKey`, `decodeFixedSized`): 32 bytes.
+    pub(crate) const WITNESS_VKEY_SIZE: usize = 32;
+    /// An Ed25519 signature (`SignedDSIGN`, `decodeFixedSized`): 64 bytes.
+    pub(crate) const WITNESS_SIGNATURE_SIZE: usize = 64;
+
+    /// Haskell's `decodeFixedSized` (`FSC.rawDecodeFixedSized =<< decodeBytes`,
+    /// `Decoder.hs:365-366`): [`read_bytes_vec`](Self::read_bytes_vec), then the length must equal
+    /// the type's fixed size or decoding fails. The length is checked AFTER chunks are
+    /// concatenated.
+    pub(crate) fn read_bytes_exact(
+        &mut self,
+        size: usize,
+        what: &str,
+    ) -> Result<Vec<u8>, SerializationError> {
+        let bytes = self.read_bytes_vec()?;
+        if bytes.len() != size {
+            return Err(SerializationError::CborDecode(format!(
+                "{what}: {} bytes, decodeFixedSized needs exactly {size}",
+                bytes.len()
+            )));
+        }
+        Ok(bytes)
+    }
+
+    /// A bootstrap witness `ChainCode` (`Keys/Bootstrap.hs:79-86`): a `ByteArray` of any length
+    /// below decoder version 12, exactly 32 bytes from it (`whenDecoderVersionAtLeast (natVersion
+    /// @12)`).
+    pub(crate) fn read_chain_code(&mut self) -> Result<Vec<u8>, SerializationError> {
+        let bytes = self.read_bytes_vec()?;
+        if self.decoder_version >= Self::CHAIN_CODE_SIZE_VERSION && bytes.len() != 32 {
+            return Err(SerializationError::CborDecode(format!(
+                "ChainCode is expected to be 32 bytes in size, got {}",
+                bytes.len()
+            )));
+        }
+        Ok(bytes)
+    }
+
     /// Read a CBOR byte string (definite or indefinite) and return an owned `Vec<u8>`, at EVERY
     /// decoder version.
     ///
