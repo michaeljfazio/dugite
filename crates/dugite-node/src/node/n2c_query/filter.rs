@@ -202,10 +202,10 @@ fn read_set<T>(
 /// operations. The scan this replaces (`items.filter(|i| wanted.any(..))`) was
 /// O(items x wanted): seconds of work under the query handler's read guard for thousands of
 /// requested credentials over millions of accounts.
-pub fn restrict_keys<T: Clone, K: Eq + std::hash::Hash>(
-    items: &[T],
+pub fn restrict_keys<'a, T: Clone, K: Eq + std::hash::Hash>(
+    items: &'a [T],
     wanted: impl IntoIterator<Item = K>,
-    key_of: impl Fn(&T) -> K,
+    key_of: impl Fn(&'a T) -> K,
 ) -> Vec<T> {
     let wanted: std::collections::HashSet<K> = wanted.into_iter().collect();
     items

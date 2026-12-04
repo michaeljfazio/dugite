@@ -107,8 +107,8 @@ pub(crate) fn handle_proposals(
         Some(ids) => {
             let filtered = restrict_keys(
                 &state.governance_proposals_frozen,
-                ids.iter().cloned(),
-                |p| (p.tx_id.clone(), p.action_index),
+                ids.iter().map(|(t, i)| (t.as_slice(), *i)),
+                |p| (p.tx_id.as_slice(), p.action_index),
             );
             QueryResult::Proposals(filtered)
         }
@@ -155,9 +155,11 @@ pub(crate) fn handle_drep_state(
         None => QueryResult::DRepState(state.drep_entries.clone()),
         Some(creds) => {
             // `Map.restrictKeys` on `Credential DRepRole`: type AND hash.
-            let filtered = restrict_keys(&state.drep_entries, creds.iter().cloned(), |d| {
-                (d.credential_type, d.credential_hash.clone())
-            });
+            let filtered = restrict_keys(
+                &state.drep_entries,
+                creds.iter().map(|(t, h)| (*t, h.as_slice())),
+                |d| (d.credential_type, d.credential_hash.as_slice()),
+            );
             QueryResult::DRepState(filtered)
         }
     }
@@ -190,9 +192,11 @@ pub(crate) fn handle_drep_stake_distr(
     match filter_dreps {
         None => QueryResult::DRepStakeDistr(state.drep_stake_distr.clone()),
         Some(dreps) => {
-            let filtered = restrict_keys(&state.drep_stake_distr, dreps.iter().cloned(), |d| {
-                (d.drep_type, d.drep_hash.clone())
-            });
+            let filtered = restrict_keys(
+                &state.drep_stake_distr,
+                dreps.iter().map(|(k, h)| (*k, h.as_deref())),
+                |d| (d.drep_type, d.drep_hash.as_deref()),
+            );
             QueryResult::DRepStakeDistr(filtered)
         }
     }
@@ -233,9 +237,11 @@ pub(crate) fn handle_filtered_vote_delegatees(
     match filter_creds {
         None => QueryResult::FilteredVoteDelegatees(state.vote_delegatees.clone()),
         Some(creds) => {
-            let filtered = restrict_keys(&state.vote_delegatees, creds.iter().cloned(), |v| {
-                (v.credential_type, v.credential_hash.clone())
-            });
+            let filtered = restrict_keys(
+                &state.vote_delegatees,
+                creds.iter().map(|(t, h)| (*t, h.as_slice())),
+                |v| (v.credential_type, v.credential_hash.as_slice()),
+            );
             QueryResult::FilteredVoteDelegatees(filtered)
         }
     }

@@ -38,8 +38,8 @@ pub(crate) fn handle_filtered_delegations(
             // not return the script account with the same 28 bytes.
             let filtered = restrict_keys(
                 &state.stake_addresses,
-                creds.iter().map(|(t, h)| (*t, h.clone())),
-                |s| (s.credential_type, s.credential_hash.clone()),
+                creds.iter().map(|(t, h)| (*t, h.as_slice())),
+                |s| (s.credential_type, s.credential_hash.as_slice()),
             );
             QueryResult::StakeAddressInfo(filtered)
         }
@@ -82,9 +82,11 @@ pub(crate) fn handle_stake_pool_params(
     match filter_pools {
         None => QueryResult::PoolParams(state.pool_params_entries.clone()),
         Some(ids) => {
-            let filtered = restrict_keys(&state.pool_params_entries, ids.iter().cloned(), |p| {
-                p.pool_id.clone()
-            });
+            let filtered = restrict_keys(
+                &state.pool_params_entries,
+                ids.iter().map(|id| id.as_slice()),
+                |p| p.pool_id.as_slice(),
+            );
             QueryResult::PoolParams(filtered)
         }
     }
@@ -119,9 +121,11 @@ pub(crate) fn handle_pool_state(
 
     let pool_params = match &filter_pools {
         None => state.pool_params_entries.clone(),
-        Some(ids) => restrict_keys(&state.pool_params_entries, ids.iter().cloned(), |p| {
-            p.pool_id.clone()
-        }),
+        Some(ids) => restrict_keys(
+            &state.pool_params_entries,
+            ids.iter().map(|id| id.as_slice()),
+            |p| p.pool_id.as_slice(),
+        ),
     };
 
     // `mkQueryPoolStateResult` applies the same restriction to `psRetiring`.
@@ -129,8 +133,8 @@ pub(crate) fn handle_pool_state(
         None => state.pending_retirements.clone(),
         Some(ids) => restrict_keys(
             &state.pending_retirements,
-            ids.iter().cloned(),
-            |(id, _)| id.clone(),
+            ids.iter().map(|id| id.as_slice()),
+            |(id, _)| id.as_slice(),
         ),
     };
 
@@ -199,9 +203,10 @@ pub(crate) fn handle_pool_distr2(
             total_active_stake,
         },
         Some(ids) => {
-            let filtered = restrict_keys(&state.pool_distr, ids.iter().cloned(), |p| {
-                p.pool_id.clone()
-            });
+            let filtered =
+                restrict_keys(&state.pool_distr, ids.iter().map(|id| id.as_slice()), |p| {
+                    p.pool_id.as_slice()
+                });
             QueryResult::PoolDistr2 {
                 pools: filtered,
                 total_active_stake,
@@ -243,9 +248,11 @@ pub(crate) fn handle_spo_stake_distr(
             .iter()
             .map(|p| (p.pool_id.clone(), p.stake))
             .collect(),
-        Some(ids) => restrict_keys(&state.stake_pools, ids.iter().cloned(), |p| {
-            p.pool_id.clone()
-        })
+        Some(ids) => restrict_keys(
+            &state.stake_pools,
+            ids.iter().map(|id| id.as_slice()),
+            |p| p.pool_id.as_slice(),
+        )
         .into_iter()
         .map(|p| (p.pool_id, p.stake))
         .collect(),
@@ -288,7 +295,9 @@ pub(crate) fn handle_stake_snapshots(
         None => QueryResult::StakeSnapshots(snapshots.clone()),
         Some(ids) => {
             let filtered_pools =
-                restrict_keys(&snapshots.pools, ids.iter().cloned(), |p| p.pool_id.clone());
+                restrict_keys(&snapshots.pools, ids.iter().map(|id| id.as_slice()), |p| {
+                    p.pool_id.as_slice()
+                });
             // Totals are global — matching Haskell's `StakeSnapshots` record, where
             // `ssMarkTotal` / `ssSetTotal` / `ssGoTotal` are the total active stake
             // across the whole epoch snapshot regardless of any pool filter.
@@ -333,9 +342,10 @@ pub(crate) fn handle_pool_distr(
             total_active_stake,
         },
         Some(ids) => {
-            let filtered = restrict_keys(&state.pool_distr, ids.iter().cloned(), |p| {
-                p.pool_id.clone()
-            });
+            let filtered =
+                restrict_keys(&state.pool_distr, ids.iter().map(|id| id.as_slice()), |p| {
+                    p.pool_id.as_slice()
+                });
             QueryResult::PoolDistr {
                 pools: filtered,
                 total_active_stake,
@@ -371,8 +381,8 @@ pub(crate) fn handle_stake_deleg_deposits(
         Some(creds) => {
             let filtered = restrict_keys(
                 &state.stake_deleg_deposits,
-                creds.iter().map(|(t, h)| (*t, h.clone())),
-                |d| (d.credential_type, d.credential_hash.clone()),
+                creds.iter().map(|(t, h)| (*t, h.as_slice())),
+                |d| (d.credential_type, d.credential_hash.as_slice()),
             );
             QueryResult::StakeDelegDeposits(filtered)
         }

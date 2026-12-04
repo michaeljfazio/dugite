@@ -388,6 +388,57 @@ fn undo_steps(
     })
 }
 
+/// An undo plan's net effects indexed for the by-address query: the inputs to REMOVE, and the
+/// outputs to RESTORE grouped by the address they sit at. Built once per query, so each
+/// requested address costs a probe of the restores at that address plus one pass over its own
+/// UTxOs, not a pass over the whole plan (O(addresses x plan) while an acquisition is stale).
+pub(crate) struct UndoIndex<A, K, V> {
+    removes: std::collections::HashSet<K>,
+    restores_by_address: std::collections::HashMap<A, Vec<(K, V)>>,
+}
+
+impl<A: Eq + std::hash::Hash, K: Eq + std::hash::Hash + Clone, V> UndoIndex<A, K, V> {
+    pub(crate) fn build(
+        plan: std::collections::HashMap<K, UndoEffect<V>>,
+        address_of: impl Fn(&V) -> A,
+    ) -> Self {
+        let mut removes = std::collections::HashSet::new();
+        let mut restores_by_address: std::collections::HashMap<A, Vec<(K, V)>> =
+            std::collections::HashMap::new();
+        for (key, effect) in plan {
+            match effect {
+                UndoEffect::Remove => {
+                    removes.insert(key);
+                }
+                UndoEffect::Restore(value) => {
+                    restores_by_address
+                        .entry(address_of(&value))
+                        .or_default()
+                        .push((key, value));
+                }
+            }
+        }
+        UndoIndex {
+            removes,
+            restores_by_address,
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.removes.is_empty() && self.restores_by_address.is_empty()
+    }
+
+    pub(crate) fn is_removed(&self, key: &K) -> bool {
+        self.removes.contains(key)
+    }
+
+    pub(crate) fn restores_at(&self, address: &A) -> &[(K, V)] {
+        self.restores_by_address
+            .get(address)
+            .map_or(&[], Vec::as_slice)
+    }
+}
+
 impl UtxoQueryProvider for LedgerUtxoProvider {
     fn utxos_at_address_bytes(
         &self,
@@ -407,7 +458,7 @@ impl UtxoQueryProvider for LedgerUtxoProvider {
         // block_in_place + blocking_read so this works when called from within
         // a tokio async runtime (avoids the "cannot block" panic).
         self.with_pinned(at, |ledger, undo| {
-            let plan = net_effects(undo_steps(undo));
+            let index = UndoIndex::build(net_effects(undo_steps(undo)), |o| o.address.clone());
             let mut results = Vec::new();
             for addr_bytes in addrs {
                 let addr = match dugite_primitives::address::Address::from_bytes(addr_bytes) {
@@ -431,14 +482,10 @@ impl UtxoQueryProvider for LedgerUtxoProvider {
                 // effect on an input is the same whichever address it is scoped to. A
                 // removal for another address's input is simply absent from `set`; a
                 // restore whose output sits at another address must not appear here.
-                if !plan.is_empty() {
-                    set.retain(|input, _| !matches!(plan.get(input), Some(UndoEffect::Remove)));
-                    for (input, effect) in &plan {
-                        if let UndoEffect::Restore(output) = effect {
-                            if output.address == addr {
-                                set.insert(input.clone(), output.clone());
-                            }
-                        }
+                if !index.is_empty() {
+                    set.retain(|input, _| !index.is_removed(input));
+                    for (input, output) in index.restores_at(&addr) {
+                        set.insert(input.clone(), output.clone());
                     }
                 }
                 tracing::debug!(
@@ -802,11 +849,11 @@ pub(crate) fn utxo_to_snapshot(
 
 #[cfg(test)]
 mod tests {
-    /// The undo plan is reduced to its net effect once per query, so a lookup is one hash
-    /// probe, not a scan of every diff per input. No clock: the key counts its own `Eq` and
-    /// `Hash` calls, which a per-input scan of the plan would multiply by the plan's size.
+    /// The by-address query indexes the plan's restores by address ONCE, so an address costs a
+    /// probe, not a pass over the plan. No clock: the address and input types count their own
+    /// `Eq` and `Hash` calls, which a per-address scan of the plan would multiply.
     #[test]
-    fn the_undo_plan_is_built_once_and_looked_up_in_constant_time() {
+    fn the_by_address_undo_index_costs_a_probe_per_address() {
         use std::cell::Cell;
         use std::hash::{Hash, Hasher};
         thread_local! { static CALLS: Cell<u64> = const { Cell::new(0) }; }
@@ -826,17 +873,22 @@ mod tests {
             }
         }
         let plan_size = 20_000u32;
-        let lookups = 5_000u32;
+        let addresses = 5_000u32;
         CALLS.with(|c| c.set(0));
-        let plan = net_effects((0..plan_size).map(|i| (Counted(i), UndoEffect::Restore(i))));
-        for i in 0..lookups {
-            assert!(plan.contains_key(&Counted(plan_size - 1 - i)));
+        // Every plan entry restores an output at one of `addresses` addresses.
+        let plan =
+            net_effects((0..plan_size).map(|i| (Counted(i), UndoEffect::Restore(i % addresses))));
+        let index = UndoIndex::build(plan, |v| Counted(*v));
+        let mut restored = 0usize;
+        for a in 0..addresses {
+            restored += index.restores_at(&Counted(a)).len();
         }
+        assert_eq!(restored, plan_size as usize);
         let calls = CALLS.with(|c| c.get());
-        let linear = 8 * u64::from(plan_size + lookups);
+        let linear = 16 * u64::from(plan_size + addresses);
         assert!(
             calls <= linear,
-            "{calls} Eq/Hash calls (> {linear}): not constant time per lookup"
+            "{calls} Eq/Hash calls for a {plan_size}-entry plan and {addresses} addresses (> {linear})"
         );
     }
 
@@ -1043,6 +1095,154 @@ mod tests {
             LedgerUtxoProvider::undo_diffs(&seq, &unknown).is_none(),
             "an unreachable pinned point must refuse, not fall back to live"
         );
+    }
+
+    /// The REAL provider over a REAL `LedgerSeq` of three blocks, pinned at the anchor and at
+    /// block 1, through both UTxO queries. `undo_steps` and the provider's lookups were only
+    /// ever checked by hand-built plans, so reversing `undo` or swapping the chain order of
+    /// deletes and inserts left every test green (the same "bounds the function, not the
+    /// system" gap as `undo_diffs_are_emitted_newest_first`).
+    ///
+    /// ```text
+    /// X  created b1, spent b3        live: absent   anchor: absent   b1: PRESENT
+    /// Y  created b2, spent b2        live: absent   anchor: absent   b1: absent
+    /// Z  in the anchor, spent b2     live: absent   anchor: PRESENT  b1: PRESENT
+    /// W  created b3, still live      live: present  anchor: absent   b1: absent
+    /// V  other address, spent b2     live: absent   anchor: PRESENT  b1: PRESENT
+    /// ```
+    /// X, Y, Z, W are at address A; V is at address B.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_real_provider_reconstructs_the_pinned_view_for_both_queries() {
+        use dugite_ledger::ledger_seq::{LedgerDelta, LedgerSeq};
+        use dugite_primitives::address::Address;
+        use dugite_primitives::time::{BlockNo, SlotNo};
+        use dugite_primitives::transaction::{TransactionInput, TransactionOutput};
+
+        let addr = |b: u8| {
+            let mut a = vec![0x61u8];
+            a.extend([b; 28]);
+            a
+        };
+        let (a_bytes, b_bytes) = (addr(0xaa), addr(0xbb));
+        let out_at = |a: &[u8], coin: u64| TransactionOutput {
+            address: Address::from_bytes(a).unwrap(),
+            ..txout(coin)
+        };
+        let (x, y, z, w, v) = (txin(1), txin(2), txin(3), txin(4), txin(5));
+        let mk = |ins: Vec<(&TransactionInput, &[u8], u64)>| -> Vec<_> {
+            ins.into_iter()
+                .map(|(i, a, c)| (i.clone(), out_at(a, c)))
+                .collect()
+        };
+        let delta = |slot: u64, inserts, deletes| {
+            let mut d = LedgerDelta::new(
+                SlotNo(slot),
+                Hash32::from_bytes([slot as u8; 32]),
+                BlockNo(slot / 10),
+            );
+            d.utxo_diff = dugite_ledger::UtxoDiff { inserts, deletes };
+            d
+        };
+        let mut seq = LedgerSeq::with_defaults(
+            dugite_ledger::LedgerState::new(ProtocolParameters::mainnet_defaults()),
+            2160,
+        );
+        // b1 creates X. b2 creates and spends Y, spends Z and V. b3 spends X, creates W.
+        seq.push(delta(10, mk(vec![(&x, &a_bytes, 100)]), vec![]));
+        seq.push(delta(
+            20,
+            mk(vec![(&y, &a_bytes, 200)]),
+            mk(vec![
+                (&y, &a_bytes, 200),
+                (&z, &a_bytes, 300),
+                (&v, &b_bytes, 500),
+            ]),
+        ));
+        seq.push(delta(
+            30,
+            mk(vec![(&w, &a_bytes, 400)]),
+            mk(vec![(&x, &a_bytes, 100)]),
+        ));
+        // The live ledger is the state after block 3: only W.
+        let mut ledger = dugite_ledger::LedgerState::new(ProtocolParameters::mainnet_defaults());
+        ledger
+            .utxo
+            .utxo_set
+            .insert(w.clone(), out_at(&a_bytes, 400));
+        let provider = LedgerUtxoProvider {
+            ledger: Arc::new(RwLock::new(ledger)),
+            ledger_seq: Arc::new(RwLock::new(seq)),
+        };
+
+        let names = |found: Vec<UtxoSnapshot>| -> std::collections::BTreeSet<u8> {
+            found.iter().map(|u| u.tx_hash[0]).collect()
+        };
+        let inputs: Vec<(Vec<u8>, u32)> = [&x, &y, &z, &w, &v]
+            .iter()
+            .map(|i| (i.transaction_id.as_ref().to_vec(), i.index))
+            .collect();
+        let at_b1 = UtxoViewPoint::Specific {
+            slot: 10,
+            hash: [10u8; 32],
+        };
+
+        for (label, at, present_a, present_b) in [
+            ("anchor", UtxoViewPoint::Origin, vec![3u8], vec![5u8]),
+            ("block 1", at_b1, vec![1u8, 3], vec![5u8]),
+        ] {
+            // By input.
+            let by_input = names(provider.utxos_by_tx_inputs(&inputs, &at).unwrap());
+            let want: std::collections::BTreeSet<u8> =
+                present_a.iter().chain(&present_b).copied().collect();
+            assert_eq!(by_input, want, "{label}: GetUTxOByTxIn");
+            // By address, A and B in one query.
+            let found = provider
+                .utxos_at_addresses_bytes(&[a_bytes.clone(), b_bytes.clone()], &at, usize::MAX)
+                .unwrap();
+            let at_a = names(
+                found
+                    .iter()
+                    .filter(|u| u.address_bytes == a_bytes)
+                    .cloned()
+                    .collect(),
+            );
+            let at_b = names(
+                found
+                    .iter()
+                    .filter(|u| u.address_bytes == b_bytes)
+                    .cloned()
+                    .collect(),
+            );
+            assert_eq!(at_a, present_a.iter().copied().collect(), "{label}: A");
+            assert_eq!(at_b, present_b.iter().copied().collect(), "{label}: B");
+            // V is at B: it is never in A's answer.
+            assert!(!at_a.contains(&5), "{label}: V leaked into address A");
+
+            // Both equal `undo_into` over the same live set and the same plan.
+            let plan = {
+                let seq = provider.ledger_seq.read().await;
+                LedgerUtxoProvider::undo_diffs(&seq, &at).unwrap()
+            };
+            let mut reference: std::collections::HashMap<_, _> =
+                [(w.clone(), out_at(&a_bytes, 400))].into_iter().collect();
+            undo_into(&mut reference, &plan);
+            let reference: std::collections::BTreeSet<u8> = reference
+                .keys()
+                .map(|i| i.transaction_id.as_ref()[0])
+                .collect();
+            assert_eq!(by_input, reference, "{label}: undo_into disagrees");
+        }
+
+        // The batch stops once the reply would exceed `limit`: with a limit of 0 the first
+        // address that has anything ends the loop, and the second is never read.
+        let found = provider
+            .utxos_at_addresses_bytes(
+                &[a_bytes.clone(), b_bytes.clone()],
+                &UtxoViewPoint::Origin,
+                0,
+            )
+            .unwrap();
+        assert_eq!(names(found), [3u8].into_iter().collect(), "stopped after A");
     }
 
     /// An empty undo plan must be the identity — the overwhelmingly common
