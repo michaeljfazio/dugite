@@ -1142,8 +1142,16 @@ pub(crate) fn decode_account_balance_interval(
 pub(crate) fn read_tx_input(r: &mut Reader<'_>) -> Result<TransactionInput, SerializationError> {
     let indef = r.read_record_header("tx_input", 2)?;
     let tx_hash = read_hash32(r)?;
-    let index = r.read_uint()? as u32;
+    // `TxIx` is a `Word16` (`BaseTypes.hs:925-928`, `deriving newtype DecCBOR`), read with cborg's
+    // range-checked `decodeWord16`: an index above 65535 is a decode error, never a truncation.
+    let index = r.read_uint()?;
+    let index = u16::try_from(index).map_err(|_| {
+        SerializationError::CborDecode(format!(
+            "tx_input: index {index} does not fit a Word16 (TxIx)"
+        ))
+    })?;
     r.close_record(indef)?;
+    let index = u32::from(index);
     Ok(TransactionInput {
         transaction_id: tx_hash,
         index,
@@ -2028,23 +2036,11 @@ fn read_optional_anchor(r: &mut Reader<'_>) -> Result<Option<Anchor>, Serializat
 
 pub(crate) fn read_anchor(r: &mut Reader<'_>) -> Result<Anchor, SerializationError> {
     // anchor = [url : text, anchor_data_hash : $hash32]
-    // Conway CDDL: url = text (CBOR major type 3).
-    // Some implementations may encode the URL as bytes (major type 2); handle both
-    // to stay robust against non-canonical encodings.
+    // `Anchor` is `decodeRecordNamed "Anchor"` over `Url`, which is TEXT only
+    // (`BaseTypes.hs:679-686`: `textDecCBOR`, `decCBOR :: Text` = `decodeString`), never a byte
+    // string, with the `Url` length bound.
     let indef = r.read_recd_header("anchor", 2)?;
-    let ty = r.peek_major()?;
-    let url = match ty {
-        minicbor::data::Type::String | minicbor::data::Type::StringIndef => {
-            r.read_str_cow()?.into_owned()
-        }
-        _ => {
-            // Fallback: treat as bytes and convert UTF-8.
-            let url_bytes = r.read_bytes_cow()?;
-            String::from_utf8(url_bytes.to_vec()).map_err(|_| {
-                SerializationError::CborDecode("anchor: URL bytes are not valid UTF-8".into())
-            })?
-        }
-    };
+    let url = crate::decode::helpers::read_url_text(r, "anchor url")?;
     let data_hash = read_hash32(r)?;
     r.close_record(indef)?;
     Ok(Anchor { url, data_hash })
@@ -2745,8 +2741,9 @@ pub(crate) fn decode_conway_witness_set(
                 vkey_witnesses = r.read_set(|r| {
                     // Haskell `WitVKey`: `decodeRecordNamed "WitVKey" (const 2)`.
                     let indef = r.read_record_header("vkeywitness", 2)?;
-                    let vkey = r.read_bytes_vec()?;
-                    let signature = r.read_bytes_vec()?;
+                    let vkey = r.read_bytes_exact(Reader::WITNESS_VKEY_SIZE, "vkey")?;
+                    let signature =
+                        r.read_bytes_exact(Reader::WITNESS_SIGNATURE_SIZE, "signature")?;
                     r.close_record(indef)?;
                     Ok(VKeyWitness { vkey, signature })
                 })?;
@@ -2785,9 +2782,9 @@ pub(crate) fn decode_conway_witness_set(
                 bootstrap_witnesses = r.read_set(|r| {
                     // Haskell `BootstrapWitness`: `decodeRecordNamed ... (const 4)`.
                     let indef = r.read_record_header("bootstrap_witness", 4)?;
-                    let vkey = r.read_bytes_vec()?;
-                    let sig = r.read_bytes_vec()?;
-                    let chain_code = r.read_bytes_vec()?;
+                    let vkey = r.read_bytes_exact(Reader::WITNESS_VKEY_SIZE, "vkey")?;
+                    let sig = r.read_bytes_exact(Reader::WITNESS_SIGNATURE_SIZE, "signature")?;
+                    let chain_code = r.read_chain_code()?;
                     let attrs = r.read_bytes_vec()?;
                     r.close_record(indef)?;
                     Ok(BootstrapWitness {
@@ -3820,14 +3817,25 @@ mod tests {
         assert!(matches!(voter, Voter::StakePool(_)));
     }
 
+    /// A definite CBOR text string (major type 3), under 24 bytes or with a one-byte length.
+    fn cbor_text_str(s: &str) -> Vec<u8> {
+        let mut v = if s.len() < 24 {
+            vec![0x60 | s.len() as u8]
+        } else {
+            vec![0x78, s.len() as u8]
+        };
+        v.extend_from_slice(s.as_bytes());
+        v
+    }
+
     // ── Anchor ────────────────────────────────────────────────────────────────
 
     #[test]
     fn test_read_anchor() {
-        let url = b"https://example.com";
+        let url = "https://example.com";
         let hash = [0xfe; 32];
         let mut data = vec![0x82];
-        data.extend(cbor_bytes(url));
+        data.extend(cbor_text_str(url));
         data.extend(cbor_bytes(&hash));
 
         let mut r = Reader::new(&data);
@@ -4514,9 +4522,8 @@ mod tests {
         assert_eq!(ws.vkey_witnesses.len(), 2);
     }
 
-    /// A bootstrap witness whose key is not 32 bytes is not a Haskell set
-    /// element (it fails the decode there), so it is never merged into another
-    /// entry: validation still rejects it.
+    /// A bootstrap witness whose key or signature has the wrong size fails the decode in Haskell
+    /// (`decodeFixedSized`), so it is never decoded, let alone merged into another entry.
     #[test]
     fn witness_set_malformed_bootstrap_witness_is_never_merged() {
         let good = bootstrap_with_signature(0xAA);
@@ -4527,8 +4534,7 @@ mod tests {
             &cbor_bytes(&[0x77; 8]),
         ]);
         let data = witness_set_with(2, &[&good, &short_sig]);
-        let ws = decode_conway_witness_set(&mut Reader::new(&data), Era::Conway).unwrap();
-        assert_eq!(ws.bootstrap_witnesses.len(), 2);
+        assert!(decode_conway_witness_set(&mut Reader::new(&data), Era::Conway).is_err());
     }
 
     /// From decoder version 12 (`eraProtVerLow @DijkstraEra`) every witness set
@@ -4652,9 +4658,9 @@ mod tests {
     #[test]
     fn test_voting_procedure_with_anchor() {
         // voting_procedure = [vote=1, [url_bytes, hash(32)]]
-        let url = b"https://example.com/vote.json";
+        let url = "https://example.com/vote.json";
         let hash = [0xcc; 32];
-        let anchor = cbor_arr(&[&cbor_bytes(url), &cbor_bytes(&hash)]);
+        let anchor = cbor_arr(&[&cbor_text_str(url), &cbor_bytes(&hash)]);
         let data = cbor_arr(&[&cbor_uint(1), &anchor]); // vote=Yes
 
         let mut r = Reader::new(&data);
@@ -4681,9 +4687,9 @@ mod tests {
         let deposit = cbor_uint(500_000_000);
         let reward_acct = cbor_bytes(&[0x01u8; 29]);
         let info_action = cbor_arr(&[&cbor_uint(6)]); // InfoAction
-        let url = b"https://info.example.com";
+        let url = "https://info.example.com";
         let hash = [0xab; 32];
-        let anchor = cbor_arr(&[&cbor_bytes(url), &cbor_bytes(&hash)]);
+        let anchor = cbor_arr(&[&cbor_text_str(url), &cbor_bytes(&hash)]);
 
         let data = cbor_arr(&[&deposit, &reward_acct, &info_action, &anchor]);
         let mut r = Reader::new(&data);
@@ -5722,14 +5728,14 @@ mod tests {
         assert_eq!(a.data_hash.as_bytes(), &[0x42; 32]);
     }
 
+    /// `Url` is text only (`BaseTypes.hs:679-686`): a byte string is refused in every era.
     #[test]
-    fn anchor_with_bytes_url_fallback() {
+    fn anchor_url_as_a_byte_string_is_rejected() {
         let mut data = vec![0x82];
         data.extend(cbor_bytes(b"bar"));
         data.extend(cbor_bytes(&[0x42; 32]));
         let mut r = Reader::new(&data);
-        let a = read_anchor(&mut r).unwrap();
-        assert_eq!(a.url, "bar");
+        assert!(read_anchor(&mut r).is_err());
     }
 
     #[test]

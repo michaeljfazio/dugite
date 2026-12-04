@@ -29,6 +29,32 @@ use dugite_primitives::value::Lovelace;
 use minicbor::data::Type;
 use std::collections::BTreeMap;
 
+/// The longest `Url` / `DnsName` in bytes from decoder version 9 (`BaseTypes.hs:679-697`).
+const URL_MAX_BYTES: usize = 128;
+/// The longest `Url` / `DnsName` in bytes below decoder version 9.
+const URL_MAX_BYTES_BEFORE_V9: usize = 64;
+
+/// Haskell's `Url` and `DnsName` decoder: TEXT only (`decodeString`, so a byte string is an
+/// error in every era, and a chunked text string only from decoder version 12), at most 128
+/// UTF-8 bytes from decoder version 9 and 64 below it
+/// (`ifDecoderVersionAtLeast (natVersion @9) (textDecCBOR 128) (textDecCBOR 64)`,
+/// `BaseTypes.hs:679-697`; `textSizeN` counts `lengthWord8`, `:645-655`).
+pub(crate) fn read_url_text(r: &mut Reader<'_>, what: &str) -> Result<String, SerializationError> {
+    let max = if r.decoder_version() >= 9 {
+        URL_MAX_BYTES
+    } else {
+        URL_MAX_BYTES_BEFORE_V9
+    };
+    let text = r.read_str_cow()?;
+    if text.len() > max {
+        return Err(SerializationError::CborDecode(format!(
+            "{what}: {} bytes exceed the {max}-byte limit (textSizeN)",
+            text.len()
+        )));
+    }
+    Ok(text.into_owned())
+}
+
 /// Read a CBOR byte string and interpret it as a `Hash<N>`.
 ///
 /// Returns `SerializationError::InvalidLength` if the byte string is not exactly
