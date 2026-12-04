@@ -1,0 +1,310 @@
+//! Empty and repeated-key maps and sets in a transaction body, and the compact-size bound of a
+//! multi-asset value, driven through `decode_transaction`.
+//!
+//! Haskell (cardano-ledger `95b369053fd3`): the Conway transaction body refuses an empty
+//! certificate set, withdrawals map, mint, collateral-input set, required-signer set,
+//! reference-input set, voting-procedures map and proposal-procedures set
+//! (`Conway/TxBody.hs:196-252`, `fieldGuarded (emptyFailure ..) null`).
+
+use dugite_serialization::decode_transaction;
+
+const ALONZO: u16 = 4;
+const CONWAY: u16 = 6;
+const DIJKSTRA: u16 = 7;
+
+fn head(major: u8, n: usize) -> Vec<u8> {
+    if n < 24 {
+        vec![major << 5 | n as u8]
+    } else if n < 256 {
+        vec![major << 5 | 24, n as u8]
+    } else {
+        vec![major << 5 | 25, (n >> 8) as u8, n as u8]
+    }
+}
+
+fn bytes(content: &[u8]) -> Vec<u8> {
+    let mut v = head(2, content.len());
+    v.extend_from_slice(content);
+    v
+}
+
+fn uint(n: u64) -> Vec<u8> {
+    if n < 24 {
+        vec![n as u8]
+    } else if n < 256 {
+        vec![0x18, n as u8]
+    } else if n < 65536 {
+        vec![0x19, (n >> 8) as u8, n as u8]
+    } else {
+        let mut v = vec![0x1a];
+        v.extend((n as u32).to_be_bytes());
+        v
+    }
+}
+
+/// What a case varies.
+struct Case {
+    era: u16,
+    tx_index: u64,
+    /// The raw CBOR of the certificate array (key 4), or none.
+    certs: Option<Vec<u8>>,
+    vkey: Vec<u8>,
+    signature: Vec<u8>,
+    bootstrap: Option<[Vec<u8>; 4]>,
+    /// Extra body entries: (key, raw CBOR value).
+    extra: Vec<(u8, Vec<u8>)>,
+}
+
+impl Case {
+    fn new(era: u16) -> Self {
+        Case {
+            era,
+            tx_index: 0,
+            certs: None,
+            vkey: vec![0x41; 32],
+            signature: vec![0x42; 64],
+            bootstrap: None,
+            extra: Vec::new(),
+        }
+    }
+
+    fn cbor(&self) -> Vec<u8> {
+        let mut body = vec![0u8];
+        let mut entries = 0u8;
+        // 0: inputs [[txid, index]]
+        body.extend([0x00, 0x81, 0x82]);
+        body.extend(bytes(&[0x01; 32]));
+        body.extend(uint(self.tx_index));
+        entries += 1;
+        // 1: outputs [[address, coin]]
+        let mut addr = vec![0x61];
+        addr.extend([0x11u8; 28]);
+        body.push(0x01);
+        body.extend([0x81, 0x82]);
+        body.extend(bytes(&addr));
+        body.extend(uint(3_000_000));
+        entries += 1;
+        // 2: fee
+        body.push(0x02);
+        body.extend(uint(200_000));
+        entries += 1;
+        if self.era <= 3 {
+            body.push(0x03);
+            body.extend(uint(1_000_000));
+            entries += 1;
+        }
+        if let Some(c) = &self.certs {
+            body.push(0x04);
+            body.extend(c);
+            entries += 1;
+        }
+        for (k, v) in &self.extra {
+            body.extend(uint(u64::from(*k)));
+            body.extend(v);
+            entries += 1;
+        }
+        body[0] = 0xa0 | entries;
+
+        let mut ws = vec![0xa1, 0x00, 0x81, 0x82];
+        ws.extend(bytes(&self.vkey));
+        ws.extend(bytes(&self.signature));
+        if let Some([vk, sig, cc, attrs]) = &self.bootstrap {
+            ws[0] = 0xa2;
+            ws.extend([0x02, 0x81, 0x84]);
+            ws.extend(bytes(vk));
+            ws.extend(bytes(sig));
+            ws.extend(bytes(cc));
+            ws.extend(bytes(attrs));
+        }
+
+        let mut tx = Vec::new();
+        if self.era == DIJKSTRA {
+            tx.push(0x83);
+            tx.extend(body);
+            tx.extend(ws);
+        } else if self.era >= ALONZO {
+            tx.push(0x84);
+            tx.extend(body);
+            tx.extend(ws);
+            tx.push(0xf5);
+        } else {
+            tx.push(0x83);
+            tx.extend(body);
+            tx.extend(ws);
+        }
+        tx.push(0xf6);
+        tx
+    }
+
+    fn decode(&self) -> Result<(), String> {
+        decode_transaction(self.era, &self.cbor())
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+}
+
+fn with(era: u16, key: u8, value: Vec<u8>) -> Case {
+    let mut c = Case::new(era);
+    c.extra.push((key, value));
+    c
+}
+
+/// (key, name, empty value, non-empty value, guarded at Dijkstra too).
+type GuardedField = (u8, &'static str, Vec<u8>, Vec<u8>, bool);
+
+/// The body fields Conway and Dijkstra refuse when supplied empty, with an empty and a
+/// one-element value: (key, name, empty, non-empty, also guarded at Dijkstra).
+fn guarded_fields() -> Vec<GuardedField> {
+    let txin = |b: u8| {
+        let mut v = vec![0x82];
+        v.extend(bytes(&[b; 32]));
+        v.push(0x00);
+        v
+    };
+    let mut one_input = vec![0x81];
+    one_input.extend(txin(0x05));
+    let mut reward = vec![0xe1];
+    reward.extend([0x77u8; 28]);
+    let mut withdrawals = vec![0xa1];
+    withdrawals.extend(bytes(&reward));
+    withdrawals.push(0x05);
+    let mut mint = vec![0xa1];
+    mint.extend(bytes(&[0x33; 28]));
+    mint.extend([0xa1, 0x41, 0x61, 0x01]);
+    let mut signers = vec![0x81];
+    signers.extend(bytes(&[0x66; 28]));
+    let mut cert = vec![0x81, 0x82, 0x00, 0x82, 0x00];
+    cert.extend(bytes(&[0x11; 28]));
+    vec![
+        (4, "Certificates", vec![0x80], cert, true),
+        (5, "Withdrawals", vec![0xa0], withdrawals, true),
+        (9, "Mint", vec![0xa0], mint, true),
+        (13, "Collateral Inputs", vec![0x80], one_input.clone(), true),
+        (14, "Required Signer Hashes", vec![0x80], signers, false),
+        (18, "Reference Inputs", vec![0x80], one_input, true),
+    ]
+}
+
+/// Haskell (`Conway/TxBody.hs:196-252`, `Dijkstra/TxBody.hs:340-480`): a body field that is
+/// supplied empty fails the decode, in every Conway-family era.
+#[test]
+fn an_empty_body_field_is_refused_at_conway_and_dijkstra() {
+    for (key, name, empty, full, dijkstra) in guarded_fields() {
+        for era in [CONWAY, DIJKSTRA] {
+            with(era, key, full.clone())
+                .decode()
+                .unwrap_or_else(|e| panic!("era {era}: non-empty {name}: {e}"));
+            let r = with(era, key, empty.clone()).decode();
+            if era == DIJKSTRA && !dijkstra {
+                // Dijkstra's key 14 is `guards`, a plain field.
+                r.unwrap_or_else(|e| panic!("era {era}: empty guards are accepted: {e}"));
+                continue;
+            }
+            let err = r.expect_err(&format!("era {era}: empty {name} must be refused"));
+            // Dijkstra's own multi-asset decoder refuses an empty outer map first.
+            assert!(
+                err.contains(&format!("'{name}' must be non-empty"))
+                    || (name == "Mint" && err.contains("Empty Assets are not allowed")),
+                "era {era} {name}: {err}"
+            );
+        }
+    }
+}
+
+/// The guard belongs to the Conway-family body decoders only: earlier eras accept the same
+/// empty fields (an empty certificate list or withdrawals map in a Babbage body is valid).
+#[test]
+fn an_empty_certificate_list_or_withdrawals_map_is_still_accepted_before_conway() {
+    for era in [3u16, 4, 5] {
+        for (key, empty) in [(4u8, vec![0x80u8]), (5, vec![0xa0])] {
+            with(era, key, empty)
+                .decode()
+                .unwrap_or_else(|e| panic!("era {era} key {key}: {e}"));
+        }
+    }
+    // An empty mint is accepted at Mary through Babbage (the multi-asset map may be empty).
+    for era in [3u16, 4, 5] {
+        with(era, 9, vec![0xa0])
+            .decode()
+            .unwrap_or_else(|e| panic!("era {era}: empty mint: {e}"));
+    }
+}
+
+/// `{policy: {name_i: amount}}` with `n` distinct two-byte names.
+fn mint_of(n: usize, amount: &[u8]) -> Vec<u8> {
+    let mut m = vec![0xa1];
+    m.extend(bytes(&[0x33; 28]));
+    m.extend(if n < 24 {
+        vec![0xa0 | n as u8]
+    } else if n < 256 {
+        vec![0xb8, n as u8]
+    } else {
+        vec![0xb9, (n >> 8) as u8, n as u8]
+    });
+    for i in 0..n {
+        m.extend(bytes(&[(i >> 8) as u8, i as u8]));
+        m.extend(amount);
+    }
+    m
+}
+
+/// `isMultiAssetSmallEnough` (`Mary/Value.hs:743-745`): `44 * assets + 28 * policies <= 65535`,
+/// at every decoder version. One policy: 1488 assets fit, 1489 do not.
+#[test]
+fn a_multi_asset_too_big_to_compact_is_refused_in_every_era_with_a_mint() {
+    for era in [3u16, 4, 5, CONWAY, DIJKSTRA] {
+        with(era, 9, mint_of(1488, &[0x01]))
+            .decode()
+            .unwrap_or_else(|e| panic!("era {era}: 1488 assets: {e}"));
+        let err = with(era, 9, mint_of(1489, &[0x01]))
+            .decode()
+            .expect_err(&format!("era {era}: 1489 assets"));
+        assert!(err.contains("too big to compact"), "era {era}: {err}");
+    }
+}
+
+/// `decodeIntegerBounded64` (`Mary/Value.hs:367-393`): a mint amount outside `Int64` is a decode
+/// error, never a wrapped value.
+#[test]
+fn a_mint_amount_outside_int64_is_refused_never_wrapped() {
+    let max = [0x1b, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+    let min = [0x3b, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+    let over = [0x1b, 0x80, 0, 0, 0, 0, 0, 0, 0];
+    let word_max = [0x1b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+    let under = [0x3b, 0x80, 0, 0, 0, 0, 0, 0, 0];
+    for era in [3u16, 4, 5, CONWAY, DIJKSTRA] {
+        for ok in [&max[..], &min[..]] {
+            with(era, 9, mint_of(1, ok))
+                .decode()
+                .unwrap_or_else(|e| panic!("era {era}: {ok:?}: {e}"));
+        }
+        for bad in [&over[..], &word_max[..], &under[..]] {
+            let err = with(era, 9, mint_of(1, bad))
+                .decode()
+                .expect_err(&format!("era {era}: {bad:?}"));
+            assert!(
+                err.contains("overflow when decoding mint"),
+                "era {era}: {err}"
+            );
+        }
+    }
+}
+
+#[test]
+fn empty_voting_and_proposal_procedures_are_refused_at_conway_and_dijkstra() {
+    for era in [CONWAY, DIJKSTRA] {
+        for (key, empty, name) in [
+            (19u8, vec![0xa0u8], "VotingProcedures"),
+            (20, vec![0x80], "ProposalProcedures"),
+            (20, vec![0xd9, 0x01, 0x02, 0x80], "ProposalProcedures"),
+        ] {
+            let err = with(era, key, empty)
+                .decode()
+                .expect_err(&format!("era {era}: empty {name}"));
+            assert!(
+                err.contains(&format!("'{name}' must be non-empty")),
+                "era {era} {name}: {err}"
+            );
+        }
+    }
+}
