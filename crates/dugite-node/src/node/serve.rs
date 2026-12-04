@@ -342,66 +342,119 @@ fn undo_into(
     }
 }
 
+/// What the undo plan does to one input at the pinned point.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum UndoEffect<V> {
+    /// The output existed at the pinned point (a block after it spent it).
+    Restore(V),
+    /// The output did not exist at the pinned point (a block after it created it).
+    Remove,
+}
+
+/// The NET effect of an undo plan on each input it mentions: the LAST effect wins.
+///
+/// `steps` is the plan flattened in application order (newest block first; within a block the
+/// restores BEFORE the removals), so the last step on an input is exactly what `undo_into`
+/// leaves behind. Building this once per query makes each lookup O(1), where the per-input
+/// scan of every diff made a query O(inputs x plan size).
+pub(crate) fn net_effects<K: Eq + std::hash::Hash, V>(
+    steps: impl IntoIterator<Item = (K, UndoEffect<V>)>,
+) -> std::collections::HashMap<K, UndoEffect<V>> {
+    let mut plan = std::collections::HashMap::new();
+    for (key, effect) in steps {
+        plan.insert(key, effect);
+    }
+    plan
+}
+
+/// Flatten an undo plan into `net_effects` steps, in `undo_into`'s order.
+fn undo_steps(
+    undo: &[dugite_ledger::UtxoDiff],
+) -> impl Iterator<
+    Item = (
+        dugite_primitives::transaction::TransactionInput,
+        UndoEffect<dugite_primitives::transaction::TransactionOutput>,
+    ),
+> + '_ {
+    undo.iter().flat_map(|diff| {
+        diff.deletes
+            .iter()
+            .map(|(i, o)| (i.clone(), UndoEffect::Restore(o.clone())))
+            .chain(
+                diff.inserts
+                    .iter()
+                    .map(|(i, _)| (i.clone(), UndoEffect::Remove)),
+            )
+    })
+}
+
 impl UtxoQueryProvider for LedgerUtxoProvider {
     fn utxos_at_address_bytes(
         &self,
         addr_bytes: &[u8],
         at: &UtxoViewPoint,
     ) -> Option<Vec<UtxoSnapshot>> {
-        let addr = match dugite_primitives::address::Address::from_bytes(addr_bytes) {
-            Ok(a) => a,
-            Err(e) => {
-                // The query handler logs one warning per query; this is per address.
-                tracing::debug!(
-                    "UTxO query: address decode failed: {e} (bytes len={})",
-                    addr_bytes.len()
-                );
-                return Some(vec![]);
-            }
-        };
+        self.utxos_at_addresses_bytes(&[addr_bytes.to_vec()], at, usize::MAX)
+    }
+
+    /// One lock and one undo plan for the whole set of addresses.
+    fn utxos_at_addresses_bytes(
+        &self,
+        addrs: &[Vec<u8>],
+        at: &UtxoViewPoint,
+        limit: usize,
+    ) -> Option<Vec<UtxoSnapshot>> {
         // block_in_place + blocking_read so this works when called from within
         // a tokio async runtime (avoids the "cannot block" panic).
         self.with_pinned(at, |ledger, undo| {
-            let mut set: std::collections::HashMap<_, _> = ledger
-                .utxo
-                .utxo_set
-                .utxos_at_address(&addr)
-                .into_iter()
-                .collect();
-            if !undo.is_empty() {
-                // The undo plan is chain-wide, so it is filtered to this
-                // address here. A restore whose output sits at another address
-                // must not appear in this answer, and a removal for another
-                // address is simply absent from `set`.
-                let mut scoped: Vec<dugite_ledger::UtxoDiff> = Vec::with_capacity(undo.len());
-                for d in undo {
-                    scoped.push(dugite_ledger::UtxoDiff {
-                        inserts: d
-                            .inserts
-                            .iter()
-                            .filter(|(_, o)| o.address == addr)
-                            .cloned()
-                            .collect(),
-                        deletes: d
-                            .deletes
-                            .iter()
-                            .filter(|(_, o)| o.address == addr)
-                            .cloned()
-                            .collect(),
-                    });
+            let plan = net_effects(undo_steps(undo));
+            let mut results = Vec::new();
+            for addr_bytes in addrs {
+                let addr = match dugite_primitives::address::Address::from_bytes(addr_bytes) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        // The query handler logs one warning per query.
+                        tracing::debug!(
+                            "UTxO query: address decode failed: {e} (bytes len={})",
+                            addr_bytes.len()
+                        );
+                        continue;
+                    }
+                };
+                let mut set: std::collections::HashMap<_, _> = ledger
+                    .utxo
+                    .utxo_set
+                    .utxos_at_address(&addr)
+                    .into_iter()
+                    .collect();
+                // The plan is chain-wide: an input's output has one address, so the last
+                // effect on an input is the same whichever address it is scoped to. A
+                // removal for another address's input is simply absent from `set`; a
+                // restore whose output sits at another address must not appear here.
+                if !plan.is_empty() {
+                    set.retain(|input, _| !matches!(plan.get(input), Some(UndoEffect::Remove)));
+                    for (input, effect) in &plan {
+                        if let UndoEffect::Restore(output) = effect {
+                            if output.address == addr {
+                                set.insert(input.clone(), output.clone());
+                            }
+                        }
+                    }
                 }
-                undo_into(&mut set, &scoped);
+                tracing::debug!(
+                    addr_type = ?std::mem::discriminant(&addr),
+                    index_size = ledger.utxo.utxo_set.address_index_size(),
+                    utxos_found = set.len(),
+                    "UTxO query by address"
+                );
+                results.extend(
+                    set.into_iter()
+                        .map(|(input, output)| utxo_to_snapshot(&input, &output)),
+                );
+                if results.len() > limit {
+                    break;
+                }
             }
-            let results: Vec<_> = set
-                .into_iter()
-                .map(|(input, output)| utxo_to_snapshot(&input, &output))
-                .collect();
-            tracing::debug!(
-                addr_type = ?std::mem::discriminant(&addr),
-                index_size = ledger.utxo.utxo_set.address_index_size(),
-                utxos_found = results.len(),
-                "UTxO query by address"
-            );
             results
         })
     }
@@ -412,9 +465,16 @@ impl UtxoQueryProvider for LedgerUtxoProvider {
         at: &UtxoViewPoint,
     ) -> Option<Vec<UtxoSnapshot>> {
         self.with_pinned(at, |ledger, undo| {
+            // Resolve every input against the pinned view with `undo_into`'s semantics: the
+            // last effect on an input over EVERY delta decides (an output created in one
+            // block and spent in a later one appears in both; stopping at the newest delta
+            // would see only the spend and report a UTxO that did not exist at the pinned
+            // point). The plan is built ONCE per query; each input is then one lookup.
+            let plan = net_effects(undo_steps(undo));
             let mut results = Vec::new();
+            let mut seen = std::collections::HashSet::new();
             for (tx_hash_bytes, idx) in inputs {
-                if tx_hash_bytes.len() != 32 {
+                if tx_hash_bytes.len() != 32 || !seen.insert((tx_hash_bytes.clone(), *idx)) {
                     continue;
                 }
                 let mut hash_arr = [0u8; 32];
@@ -423,22 +483,11 @@ impl UtxoQueryProvider for LedgerUtxoProvider {
                     transaction_id: dugite_primitives::hash::Hash32::from_bytes(hash_arr),
                     index: *idx,
                 };
-                // Resolve this ONE input against the pinned view — exactly
-                // `undo_into`'s semantics restricted to a single key, and it
-                // must run over EVERY delta rather than stopping at the first
-                // that mentions the input. An output created in one block and
-                // spent in a later one appears in both; stopping at the newest
-                // delta would see only the spend, restore it, and report a
-                // UTxO that did not exist at the pinned point.
-                let mut output = ledger.utxo.utxo_set.lookup(&tx_input);
-                for diff in undo {
-                    if let Some((_, o)) = diff.deletes.iter().find(|(i, _)| *i == tx_input) {
-                        output = Some(o.clone());
-                    }
-                    if diff.inserts.iter().any(|(i, _)| *i == tx_input) {
-                        output = None;
-                    }
-                }
+                let output = match plan.get(&tx_input) {
+                    Some(UndoEffect::Restore(o)) => Some(o.clone()),
+                    Some(UndoEffect::Remove) => None,
+                    None => ledger.utxo.utxo_set.lookup(&tx_input),
+                };
                 if let Some(output) = output {
                     results.push(utxo_to_snapshot(&tx_input, &output));
                 }
@@ -753,6 +802,62 @@ pub(crate) fn utxo_to_snapshot(
 
 #[cfg(test)]
 mod tests {
+    /// The undo plan is reduced to its net effect once per query, so a lookup is one hash
+    /// probe, not a scan of every diff per input. No clock: the key counts its own `Eq` and
+    /// `Hash` calls, which a per-input scan of the plan would multiply by the plan's size.
+    #[test]
+    fn the_undo_plan_is_built_once_and_looked_up_in_constant_time() {
+        use std::cell::Cell;
+        use std::hash::{Hash, Hasher};
+        thread_local! { static CALLS: Cell<u64> = const { Cell::new(0) }; }
+        #[derive(Clone, Debug)]
+        struct Counted(u32);
+        impl PartialEq for Counted {
+            fn eq(&self, other: &Self) -> bool {
+                CALLS.with(|c| c.set(c.get() + 1));
+                self.0 == other.0
+            }
+        }
+        impl Eq for Counted {}
+        impl Hash for Counted {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                CALLS.with(|c| c.set(c.get() + 1));
+                self.0.hash(state);
+            }
+        }
+        let plan_size = 20_000u32;
+        let lookups = 5_000u32;
+        CALLS.with(|c| c.set(0));
+        let plan = net_effects((0..plan_size).map(|i| (Counted(i), UndoEffect::Restore(i))));
+        for i in 0..lookups {
+            assert!(plan.contains_key(&Counted(plan_size - 1 - i)));
+        }
+        let calls = CALLS.with(|c| c.get());
+        let linear = 8 * u64::from(plan_size + lookups);
+        assert!(
+            calls <= linear,
+            "{calls} Eq/Hash calls (> {linear}): not constant time per lookup"
+        );
+    }
+
+    /// The net effect is the LAST step on an input, in `undo_into`'s order: an output
+    /// created by one block and spent by a later one is absent at the pinned point, and a
+    /// restore within a block comes before its removals.
+    #[test]
+    fn net_effects_keep_the_last_step_on_each_input() {
+        let plan = net_effects(vec![
+            ("spent_later", UndoEffect::Restore(1)), // newest block spent it: restore
+            ("spent_later", UndoEffect::Remove),     // an older block created it: remove
+            ("restored", UndoEffect::Remove),
+            ("restored", UndoEffect::Restore(2)),
+            ("only_removed", UndoEffect::<u8>::Remove),
+        ]);
+        assert_eq!(plan["spent_later"], UndoEffect::Remove);
+        assert_eq!(plan["restored"], UndoEffect::Restore(2));
+        assert_eq!(plan["only_removed"], UndoEffect::Remove);
+        assert_eq!(plan.len(), 3);
+    }
+
     use super::*;
     use dugite_ledger::state::ProposalState;
     use dugite_primitives::hash::Hash32;

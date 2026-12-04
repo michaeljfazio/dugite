@@ -2,7 +2,9 @@
 
 use tracing::debug;
 
-use super::filter::{filter_arg, read_credential, read_pool_id, OnEmptySet, SetArgShape};
+use super::filter::{
+    filter_arg, read_credential, read_pool_id, restrict_keys, OnEmptySet, SetArgShape,
+};
 use crate::node::n2c_query::types::{
     LedgerPeerEntry, NodeStateSnapshot, PoolRewardInfo, QueryResult,
 };
@@ -34,18 +36,11 @@ pub(crate) fn handle_filtered_delegations(
             // `Map.restrictKeys` over `Credential`: the match is on the
             // discriminator AND the hash, so asking for a key credential does
             // not return the script account with the same 28 bytes.
-            //
-            // A set lookup, not a scan of the credentials per account (the scan was
-            // O(accounts x credentials): seconds for thousands of credentials over
-            // millions of accounts, under the query handler's read guard).
-            let wanted: std::collections::HashSet<(u8, &[u8])> =
-                creds.iter().map(|(t, h)| (*t, h.as_slice())).collect();
-            let filtered = state
-                .stake_addresses
-                .iter()
-                .filter(|s| wanted.contains(&(s.credential_type, s.credential_hash.as_slice())))
-                .cloned()
-                .collect();
+            let filtered = restrict_keys(
+                &state.stake_addresses,
+                creds.iter().map(|(t, h)| (*t, h.clone())),
+                |s| (s.credential_type, s.credential_hash.clone()),
+            );
             QueryResult::StakeAddressInfo(filtered)
         }
     }
@@ -87,12 +82,9 @@ pub(crate) fn handle_stake_pool_params(
     match filter_pools {
         None => QueryResult::PoolParams(state.pool_params_entries.clone()),
         Some(ids) => {
-            let filtered = state
-                .pool_params_entries
-                .iter()
-                .filter(|p| ids.iter().any(|h| h == &p.pool_id))
-                .cloned()
-                .collect();
+            let filtered = restrict_keys(&state.pool_params_entries, ids.iter().cloned(), |p| {
+                p.pool_id.clone()
+            });
             QueryResult::PoolParams(filtered)
         }
     }
@@ -127,24 +119,20 @@ pub(crate) fn handle_pool_state(
 
     let pool_params = match &filter_pools {
         None => state.pool_params_entries.clone(),
-        Some(ids) => state
-            .pool_params_entries
-            .iter()
-            .filter(|p| ids.iter().any(|h| h == &p.pool_id))
-            .cloned()
-            .collect(),
+        Some(ids) => restrict_keys(&state.pool_params_entries, ids.iter().cloned(), |p| {
+            p.pool_id.clone()
+        }),
     };
 
     // `mkQueryPoolStateResult` applies the same restriction to `psRetiring`.
-    let retiring: Vec<(Vec<u8>, u64)> = state
-        .pending_retirements
-        .iter()
-        .filter(|(pool_id, _)| match &filter_pools {
-            None => true,
-            Some(ids) => ids.iter().any(|h| h == pool_id),
-        })
-        .cloned()
-        .collect();
+    let retiring: Vec<(Vec<u8>, u64)> = match &filter_pools {
+        None => state.pending_retirements.clone(),
+        Some(ids) => restrict_keys(
+            &state.pending_retirements,
+            ids.iter().cloned(),
+            |(id, _)| id.clone(),
+        ),
+    };
 
     // Build deposits map: each registered pool has pool_deposit
     let deposits: Vec<(Vec<u8>, u64)> = pool_params
@@ -211,12 +199,9 @@ pub(crate) fn handle_pool_distr2(
             total_active_stake,
         },
         Some(ids) => {
-            let filtered: Vec<_> = state
-                .pool_distr
-                .iter()
-                .filter(|p| ids.iter().any(|h| h == &p.pool_id))
-                .cloned()
-                .collect();
+            let filtered = restrict_keys(&state.pool_distr, ids.iter().cloned(), |p| {
+                p.pool_id.clone()
+            });
             QueryResult::PoolDistr2 {
                 pools: filtered,
                 total_active_stake,
@@ -258,12 +243,12 @@ pub(crate) fn handle_spo_stake_distr(
             .iter()
             .map(|p| (p.pool_id.clone(), p.stake))
             .collect(),
-        Some(ids) => state
-            .stake_pools
-            .iter()
-            .filter(|p| ids.iter().any(|h| h == &p.pool_id))
-            .map(|p| (p.pool_id.clone(), p.stake))
-            .collect(),
+        Some(ids) => restrict_keys(&state.stake_pools, ids.iter().cloned(), |p| {
+            p.pool_id.clone()
+        })
+        .into_iter()
+        .map(|p| (p.pool_id, p.stake))
+        .collect(),
     };
     QueryResult::SPOStakeDistr(entries)
 }
@@ -302,12 +287,8 @@ pub(crate) fn handle_stake_snapshots(
     match filter_pools {
         None => QueryResult::StakeSnapshots(snapshots.clone()),
         Some(ids) => {
-            let filtered_pools = snapshots
-                .pools
-                .iter()
-                .filter(|p| ids.iter().any(|h| h == &p.pool_id))
-                .cloned()
-                .collect();
+            let filtered_pools =
+                restrict_keys(&snapshots.pools, ids.iter().cloned(), |p| p.pool_id.clone());
             // Totals are global — matching Haskell's `StakeSnapshots` record, where
             // `ssMarkTotal` / `ssSetTotal` / `ssGoTotal` are the total active stake
             // across the whole epoch snapshot regardless of any pool filter.
@@ -352,12 +333,9 @@ pub(crate) fn handle_pool_distr(
             total_active_stake,
         },
         Some(ids) => {
-            let filtered = state
-                .pool_distr
-                .iter()
-                .filter(|p| ids.iter().any(|h| h == &p.pool_id))
-                .cloned()
-                .collect();
+            let filtered = restrict_keys(&state.pool_distr, ids.iter().cloned(), |p| {
+                p.pool_id.clone()
+            });
             QueryResult::PoolDistr {
                 pools: filtered,
                 total_active_stake,
@@ -391,15 +369,11 @@ pub(crate) fn handle_stake_deleg_deposits(
     match filter_creds {
         None => QueryResult::StakeDelegDeposits(state.stake_deleg_deposits.clone()),
         Some(creds) => {
-            // A set lookup, not a scan of the credentials per account.
-            let wanted: std::collections::HashSet<(u8, &[u8])> =
-                creds.iter().map(|(k, h)| (*k, h.as_slice())).collect();
-            let filtered = state
-                .stake_deleg_deposits
-                .iter()
-                .filter(|d| wanted.contains(&(d.credential_type, d.credential_hash.as_slice())))
-                .cloned()
-                .collect();
+            let filtered = restrict_keys(
+                &state.stake_deleg_deposits,
+                creds.iter().map(|(t, h)| (*t, h.clone())),
+                |d| (d.credential_type, d.credential_hash.clone()),
+            );
             QueryResult::StakeDelegDeposits(filtered)
         }
     }
@@ -955,62 +929,6 @@ mod tests {
             enc.bytes(id).ok();
         }
         buf
-    }
-
-    /// The credential filters are `Map.restrictKeys`: a lookup per account, not a scan of
-    /// every requested credential per account. With the query size cap at 256 KiB a client
-    /// may send 5,000 credentials; against a mainnet-sized account map the old
-    /// `accounts x credentials` scan was seconds of work under the query handler's read
-    /// guard, which the apply task's state update waits on.
-    #[test]
-    fn credential_filters_are_not_quadratic() {
-        use crate::node::n2c_query::types::{StakeAddressSnapshot, StakeDelegDepositEntry};
-        let hash = |i: u32| {
-            let mut h = vec![0x11u8; 28];
-            h[..4].copy_from_slice(&i.to_be_bytes());
-            h
-        };
-        let accounts = 300_000u32;
-        let wanted = 5_000u32;
-        let state = NodeStateSnapshot {
-            stake_addresses: (0..accounts)
-                .map(|i| StakeAddressSnapshot {
-                    credential_hash: hash(i),
-                    credential_type: 0,
-                    delegated_pool: None,
-                    reward_balance: 1,
-                })
-                .collect(),
-            stake_deleg_deposits: (0..accounts)
-                .map(|i| StakeDelegDepositEntry {
-                    credential_hash: hash(i),
-                    credential_type: 0,
-                    deposit: 2_000_000,
-                })
-                .collect(),
-            ..Default::default()
-        };
-        // The LAST credentials of the map: a scan pays its full length for each.
-        let mut cbor = vec![0xd9, 0x01, 0x02, 0x99, (wanted >> 8) as u8, wanted as u8];
-        for i in (accounts - wanted)..accounts {
-            cbor.extend([0x82, 0x00, 0x58, 0x1c]);
-            cbor.extend(hash(i));
-        }
-        let started = std::time::Instant::now();
-        match handle_filtered_delegations(&state, &mut minicbor::Decoder::new(&cbor)) {
-            QueryResult::StakeAddressInfo(found) => assert_eq!(found.len(), wanted as usize),
-            other => panic!("unexpected {other:?}"),
-        }
-        match handle_stake_deleg_deposits(&state, &mut minicbor::Decoder::new(&cbor)) {
-            QueryResult::StakeDelegDeposits(found) => assert_eq!(found.len(), wanted as usize),
-            other => panic!("unexpected {other:?}"),
-        }
-        // Linear is well under a second even unoptimised; the scan is 1.5e9 comparisons each.
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(5),
-            "credential filters took {:?}",
-            started.elapsed()
-        );
     }
 
     fn make_credential_filter_cbor(cred_hash: &[u8]) -> Vec<u8> {

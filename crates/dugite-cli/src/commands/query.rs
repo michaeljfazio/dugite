@@ -1653,37 +1653,44 @@ impl QueryCmd {
                 // block, epoch, era, hash, slot, slotInEpoch, slotsToEpochEnd, syncProgress
                 // NOTE: cardano-cli does NOT include a "network" field.
                 //
-                // A slot past the era history's horizon cannot be turned into an epoch or
-                // a time: like cardano-cli, warn and omit those fields, then print the rest.
+                // cardano-cli 11.7.0.0 `runQueryTipCmd` (Run.hs L265-277): a slot past the era
+                // history's horizon has no epoch. It warns "Epoch unavailable: Past horizon:"
+                // and prints only the chain tip (block, hash, slot), with no era, epoch,
+                // slotInEpoch, slotsToEpochEnd or syncProgress. (cardano-cli appends
+                // `show PastHorizonException` to the line, a Haskell record this client
+                // cannot reproduce; the slot stands in for it.)
                 let mut fields: Vec<String> = vec![format!("\"block\": {block_no}")];
-                let epoch_fields = slot_to_epoch(&history, tip.slot);
-                if let Some((epoch, _, _)) = epoch_fields {
-                    fields.push(format!("\"epoch\": {epoch}"));
-                }
-                fields.push(format!("\"era\": \"{era_str}\""));
-                fields.push(format!("\"hash\": \"{hash_hex}\""));
-                fields.push(format!("\"slot\": {}", tip.slot));
-                match epoch_fields {
-                    Some((_, slot_in_epoch, slots_to_epoch_end)) => {
+                match slot_to_epoch(&history, tip.slot) {
+                    Some((epoch, slot_in_epoch, slots_to_epoch_end)) => {
+                        fields.push(format!("\"epoch\": {epoch}"));
+                        fields.push(format!("\"era\": \"{era_str}\""));
+                        fields.push(format!("\"hash\": \"{hash_hex}\""));
+                        fields.push(format!("\"slot\": {}", tip.slot));
                         fields.push(format!("\"slotInEpoch\": {slot_in_epoch}"));
                         fields.push(format!("\"slotsToEpochEnd\": {slots_to_epoch_end}"));
+                        // Any failure of the sync progress only warns (Run.hs L291-294);
+                        // the rest is still printed. `sb <= 0` (the clock at or before the
+                        // system start) has no percentage here (cardano-cli prints 100.00
+                        // for sb < 0 and NaN for sb == 0), so it is omitted with the warning.
+                        let progress = tip_relative_secs(&history, tip.slot)
+                            .ok_or_else(|| anyhow::anyhow!("Past horizon"))
+                            .and_then(|tip_rel| sync_progress(tip_rel, now_rel));
+                        match progress {
+                            Ok(progress) => {
+                                fields.push(format!("\"syncProgress\": \"{progress:.2}\""));
+                            }
+                            Err(e) => eprintln!("Warning: Sync progress unavailable: {e}"),
+                        }
                     }
-                    None => eprintln!(
-                        "Warning: slot {} is past the era history's horizon; \
-                         epoch, slotInEpoch and slotsToEpochEnd are omitted",
-                        tip.slot
-                    ),
-                }
-                match tip_relative_secs(&history, tip.slot) {
-                    Some(tip_rel) => {
-                        let progress = sync_progress(tip_rel, now_rel)?;
-                        fields.push(format!("\"syncProgress\": \"{progress:.2}\""));
+                    None => {
+                        eprintln!(
+                            "Warning: Epoch unavailable: Past horizon: slot {} is past the \
+                             end of the era history",
+                            tip.slot
+                        );
+                        fields.push(format!("\"hash\": \"{hash_hex}\""));
+                        fields.push(format!("\"slot\": {}", tip.slot));
                     }
-                    None => eprintln!(
-                        "Warning: slot {} is past the era history's horizon; \
-                         syncProgress is omitted",
-                        tip.slot
-                    ),
                 }
                 println!("{{");
                 println!("    {}", fields.join(",\n    "));

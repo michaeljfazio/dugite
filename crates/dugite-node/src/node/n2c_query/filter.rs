@@ -196,6 +196,25 @@ fn read_set<T>(
     Ok(out)
 }
 
+/// `Map.restrictKeys`: the items whose key is in `wanted`, in item order.
+///
+/// The wanted keys go into a hash set once, so the cost is O(items + wanted) hash
+/// operations. The scan this replaces (`items.filter(|i| wanted.any(..))`) was
+/// O(items x wanted): seconds of work under the query handler's read guard for thousands of
+/// requested credentials over millions of accounts.
+pub fn restrict_keys<T: Clone, K: Eq + std::hash::Hash>(
+    items: &[T],
+    wanted: impl IntoIterator<Item = K>,
+    key_of: impl Fn(&T) -> K,
+) -> Vec<T> {
+    let wanted: std::collections::HashSet<K> = wanted.into_iter().collect();
+    items
+        .iter()
+        .filter(|item| wanted.contains(&key_of(item)))
+        .cloned()
+        .collect()
+}
+
 /// Decode a filter argument, mapping a parse failure to an explicit query error
 /// and an empty set to the query's own rule.
 ///
@@ -335,6 +354,49 @@ fn read_hash(
 
 #[cfg(test)]
 mod tests {
+    /// `restrict_keys` must be O(items + wanted), not O(items x wanted). No clock: the key
+    /// type counts its own `Eq` and `Hash` calls, which a scan multiplies and a hash lookup
+    /// does not.
+    #[test]
+    fn restrict_keys_work_is_linear_in_items_plus_wanted() {
+        use std::cell::Cell;
+        use std::hash::{Hash, Hasher};
+        thread_local! { static CALLS: Cell<u64> = const { Cell::new(0) }; }
+        #[derive(Clone, Debug)]
+        struct Counted(u32);
+        impl PartialEq for Counted {
+            fn eq(&self, other: &Self) -> bool {
+                CALLS.with(|c| c.set(c.get() + 1));
+                self.0 == other.0
+            }
+        }
+        impl Eq for Counted {}
+        impl Hash for Counted {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                CALLS.with(|c| c.set(c.get() + 1));
+                self.0.hash(state);
+            }
+        }
+        let n = 20_000u32;
+        let m = 5_000u32;
+        let items: Vec<u32> = (0..n).collect();
+        CALLS.with(|c| c.set(0));
+        let found = restrict_keys(&items, (n - m..n).map(Counted), |i| Counted(*i));
+        let calls = CALLS.with(|c| c.get());
+        assert_eq!(
+            found,
+            (n - m..n).collect::<Vec<_>>(),
+            "restricts, in item order"
+        );
+        // A hash set costs a few hashes per element and a few comparisons per hit; a scan of
+        // the wanted keys per item would be about n * m / 2 = 50,000,000 comparisons.
+        let linear = 8 * u64::from(n + m);
+        assert!(
+            calls <= linear,
+            "{calls} Eq/Hash calls for {n} items and {m} keys (> {linear})"
+        );
+    }
+
     use super::*;
 
     fn enc(f: impl FnOnce(&mut minicbor::Encoder<&mut Vec<u8>>)) -> Vec<u8> {

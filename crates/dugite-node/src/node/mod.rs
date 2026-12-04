@@ -15424,28 +15424,44 @@ mod tests {
         (client, server)
     }
 
-    /// A query just under the 256 KiB cap is accepted and answered through the real server:
-    /// 8,000 pool ids is about 240,000 bytes of `GetStakePoolParams` argument. (One over the
-    /// cap is refused: `c11_oversized_query_blob_rejected`.)
+    /// The query size cap is exact: a query of precisely `MAX_QUERY_CBOR_BYTES` = 262,144
+    /// bytes is accepted and answered, one byte more is refused (the connection is torn
+    /// down), through the real server. The blob is `GetUTxOByAddress` over one address of a
+    /// chosen length (an address that does not decode selects nothing), so its size can be set
+    /// to the byte: `[0, [0, [6, [6, bytes(L)]]]]` is 8 + 5 + L bytes after `MsgQuery [3, ..]`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_query_just_under_the_size_cap_is_answered() {
+    async fn the_query_size_cap_is_exact_through_the_real_server() {
+        const CAP: usize = 262_144;
+        let query_of_size = |size: usize| {
+            let l = size - 13;
+            let mut msg = vec![
+                0x82, 0x03, 0x82, 0x00, 0x82, 0x00, 0x82, 0x06, 0x82, 0x06, 0x5a,
+            ];
+            msg.extend((l as u32).to_be_bytes());
+            msg.extend(std::iter::repeat_n(0x61u8, l));
+            // The query CBOR is everything after `MsgQuery [3,`: the 2 bytes `82 03`.
+            assert_eq!(msg.len() - 2, size);
+            msg
+        };
         let dir = tempfile::tempdir().unwrap();
-        let (mut client, server) = connect_to_lsq_node(dir.path(), "under_cap", 6).await;
-        let ids: Vec<Vec<u8>> = (0..8_000u32)
-            .map(|i| {
-                let mut h = vec![0x77u8; 28];
-                h[..4].copy_from_slice(&i.to_be_bytes());
-                h
-            })
-            .collect();
-        let reply = client
-            .query_pool_params(Some(&ids))
-            .await
-            .expect("a ~240 KB query is answered");
-        // `MsgResult [4, [ {} ]]`: no pool is registered, so the map is empty.
-        assert_eq!(reply, vec![0x82, 0x04, 0x81, 0xa0]);
-        client.release().await.ok();
-        client.done().await.ok();
+        let (mut client, server) = connect_to_lsq_node(dir.path(), "cap_exact", 6).await;
+        client.send_query(query_of_size(CAP)).await.unwrap();
+        // `MsgResult [4, [ {} ]]`: answered, no UTxOs.
+        assert_eq!(
+            recv_within(&mut client).await.expect("answered").unwrap(),
+            vec![0x82, 0x04, 0x81, 0xa0],
+            "a query of exactly the cap is accepted"
+        );
+        drop(client);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+
+        let (mut client, server) = connect_to_lsq_node(dir.path(), "cap_plus_one", 6).await;
+        client.send_query(query_of_size(CAP + 1)).await.unwrap();
+        match recv_within(&mut client).await {
+            Ok(Err(_)) => {} // the connection was torn down
+            Ok(Ok(reply)) => panic!("a query one byte over the cap was answered: {reply:02x?}"),
+            Err(_) => panic!("neither answered nor closed"),
+        }
         drop(client);
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
     }
@@ -15679,6 +15695,20 @@ mod tests {
                 0u32,
                 vec![summary(0, 0, 0, None, 400, 20_000)],
                 1_234u64,
+            ),
+            // A history that ends at slot 1,000 with a tip at 5,000: past the horizon.
+            (
+                "past_horizon",
+                6,
+                vec![summary(
+                    0,
+                    0,
+                    0,
+                    Some((1_000, 2, 20_000_000_000_000)),
+                    400,
+                    20_000,
+                )],
+                5_000,
             ),
             // Two Byron epochs, then 1,000-slot Shelley epochs of 1 s slots.
             (

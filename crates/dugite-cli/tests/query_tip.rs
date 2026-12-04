@@ -133,20 +133,64 @@ fn query_tip(scenario: &'static str, now_unix: u64) -> (serde_json::Value, Vec<S
     (serde_json::from_slice(&output.stdout).expect("JSON"), asked)
 }
 
-/// A clock before the system start has `sb <= 0`: an error, never inf or NaN. A clock value
-/// that is not a number is an error too, not a fallback to the system clock.
+/// A clock at or before the system start has `sb <= 0`: no percentage. That only WARNS
+/// ("Sync progress unavailable", Run.hs L291-294) and the rest of the tip is still printed,
+/// exit 0, with no `syncProgress`. A clock value that is not a number is an error.
 #[test]
-fn query_tip_refuses_a_clock_before_system_start_and_a_bad_clock_value() {
+fn query_tip_warns_and_omits_sync_progress_for_a_clock_before_system_start() {
     let (output, _) = run_tip("byron_k40", "1666655000");
-    assert!(!output.status.success());
     assert!(
-        String::from_utf8_lossy(&output.stderr).contains("before the system start"),
+        output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("Warning: Sync progress unavailable"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(json.get("syncProgress").is_none());
+    assert_eq!(json["epoch"], 3);
+    assert_eq!(json["slot"], 1234);
     let (output, _) = run_tip("byron_k40", "not-a-number");
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("DUGITE_CLI_NOW_UNIX_SECS"));
+}
+
+/// A tip slot past the era history's horizon (Run.hs L265-277): one stderr warning
+/// "Epoch unavailable: Past horizon: ..." and only block, hash and slot on stdout.
+#[test]
+fn query_tip_past_the_horizon_prints_only_the_chain_tip() {
+    let (output, asked) = run_tip("past_horizon", "1666700000");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        asked.iter().all(|q| !q.starts_with("UNEXPECTED")),
+        "{asked:?}"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        stderr
+            .lines()
+            .filter(|l| l.starts_with("Warning: Epoch unavailable: Past horizon:"))
+            .count(),
+        1,
+        "{stderr}"
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let mut keys: Vec<&str> = json
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["block", "hash", "slot"]);
+    assert_eq!(json["slot"], 5000);
 }
 
 /// A Byron ledger with k = 40: 400-slot epochs, not the mainnet 21,600. Tip slot 1,234 is
