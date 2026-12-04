@@ -2408,6 +2408,9 @@ fn encode_ratify_state(
     }
     close_if_indefinite(enc, enacted_indef);
     // [2] rsExpired: Set of GovActionId (tag(258) + array per Haskell Set encoding)
+    // `Set GovActionId`: ascending by (TxId, GovActionIx) — `Ord GovActionId`.
+    let mut expired: Vec<&GovActionId> = expired.iter().collect();
+    expired.sort_by(|a, b| (&a.tx_id, a.action_index).cmp(&(&b.tx_id, b.action_index)));
     let expired_indef = open_tagged_set(enc, expired.len());
     for action_id in expired {
         enc.array(2).ok();
@@ -2632,17 +2635,23 @@ pub(crate) fn encode_non_myopic(
 ) {
     enc.array(2).ok();
 
-    // [0] likelihoodsNM — definite map, keys already sorted by the builder.
-    enc.map(nm.likelihoods.len() as u64).ok();
-    for (pool_id, weights) in &nm.likelihoods {
-        enc.bytes(pool_id).ok();
-        // Indefinite array of float32 — NOT definite. See the doc comment.
-        enc.begin_array().ok();
-        for w in weights {
-            enc.f32(*w).ok();
-        }
-        enc.end().ok();
-    }
+    // [0] likelihoodsNM — a `VMap`, written by `encodeVMap` =
+    // `variableMapLenEncoding` (`Encoder.hs` L430-444, `EncCBOR.hs` L330-334;
+    // `Shelley/PoolRank.hs` L231-250): definite up to 23 pools, `bf .. ff` above.
+    write_ledger_map(
+        enc,
+        &nm.likelihoods,
+        |a, b| cmp_key_hash(&a.0, &b.0),
+        |enc, (pool_id, weights)| {
+            enc.bytes(pool_id).ok();
+            // Indefinite array of float32 — NOT definite. See the doc comment.
+            enc.begin_array().ok();
+            for w in weights {
+                enc.f32(*w).ok();
+            }
+            enc.end().ok();
+        },
+    );
 
     // [1] rewardPotNM
     enc.u64(nm.reward_pot).ok();
@@ -9073,6 +9082,87 @@ mod map_encoding_threshold_tests {
             assert!(!view.indefinite, "toCBOR Map is definite at {n}");
             assert_ascending(&view, n, "praosStateOCertCounters", key_hash_of);
         }
+    }
+
+    /// `likelihoodsNM` is a `VMap`: `encodeVMap` = `variableMapLenEncoding`
+    /// (`Encoder.hs` L430-444, `EncCBOR.hs` L330-334). Driven through
+    /// `DebugEpochState`, the path `query ledger-state` reaches; the expected
+    /// bytes are built here without the production writer, and must appear in
+    /// the reply exactly once.
+    #[test]
+    fn non_myopic_likelihoods_switch_to_indefinite_above_23_pools() {
+        use crate::node::n2c_query::types::NonMyopicSnapshot;
+        for n in SIZES {
+            let likelihoods: Vec<(Vec<u8>, Vec<f32>)> =
+                descending(n).map(|i| (h28(i), vec![0.0f32, 0.0])).collect();
+            // NonMyopic = array(2) [likelihoodsNM, rewardPotNM = 0]
+            let mut expected = vec![0x82];
+            expected.push(if n <= 23 { 0xa0 | n as u8 } else { 0xbf });
+            for i in 0..n {
+                expected.extend([0x58, 0x1c]);
+                expected.extend(h28(i));
+                // indefinite array of two float32 zeros
+                expected.extend([0x9f, 0xfa, 0, 0, 0, 0, 0xfa, 0, 0, 0, 0, 0xff]);
+            }
+            if n > 23 {
+                expected.push(0xff);
+            }
+            expected.push(0x00);
+            let reply = encode_query_result(&QueryResult::DebugEpochState {
+                epoch: 7,
+                treasury: 0,
+                reserves: 0,
+                snap_mark: Box::default(),
+                snap_set: Box::default(),
+                snap_go: Box::default(),
+                snap_fee: 0,
+                gov: Box::default(),
+                retiring: vec![],
+                dreps: vec![],
+                committee: Box::default(),
+                gen_delegs: vec![],
+                non_myopic: Box::new(NonMyopicSnapshot {
+                    likelihoods,
+                    reward_pot: 0,
+                }),
+            });
+            let hits = reply
+                .windows(expected.len())
+                .filter(|w| *w == &expected[..])
+                .count();
+            assert_eq!(
+                hits, 1,
+                "likelihoodsNM with {n} pools (header {:#04x})",
+                expected[1]
+            );
+        }
+    }
+
+    /// `rsExpired :: Set GovActionId`: ascending by `(TxId, GovActionIx)`.
+    #[test]
+    fn ratify_state_rs_expired_is_ascending() {
+        let id = |b: u8, ix: u32| GovActionId {
+            tx_id: vec![b; 32],
+            action_index: ix,
+        };
+        let reply = encode_query_result(&QueryResult::RatifyState {
+            gov: Box::new(GovStateSnapshot::default()),
+            enacted: vec![],
+            expired: vec![id(9, 0), id(2, 5), id(2, 1), id(7, 0)],
+            delayed: false,
+        });
+        let mut dec = result_of(&reply);
+        assert_eq!(dec.array().unwrap(), Some(4));
+        dec.skip().unwrap(); // EnactState
+        dec.skip().unwrap(); // rsEnacted
+        assert_eq!(dec.tag().unwrap().as_u64(), 258);
+        assert_eq!(dec.array().unwrap(), Some(4));
+        let mut got = Vec::new();
+        for _ in 0..4 {
+            assert_eq!(dec.array().unwrap(), Some(2));
+            got.push((dec.bytes().unwrap()[0], dec.u32().unwrap()));
+        }
+        assert_eq!(got, vec![(2, 1), (2, 5), (7, 0), (9, 0)]);
     }
 
     #[test]

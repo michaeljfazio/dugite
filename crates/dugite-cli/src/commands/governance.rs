@@ -869,9 +869,9 @@ impl GovernanceCmd {
                     // GovActionId = array(2)[tx_hash(32), index].
                     // VotingProcedure = array(2)[vote(0=No/1=Yes/2=Abstain), anchor|null].
                     let mut decoder = minicbor::Decoder::new(&cbor);
-                    let voter_count = decoder.map().unwrap_or(Some(0)).unwrap_or(0);
                     let mut out = serde_json::Map::new();
-                    for _ in 0..voter_count {
+                    // `encodeMap`: indefinite above 23 entries.
+                    super::query::read_map_items(&mut decoder, |decoder| {
                         let _ = decoder.array(); // Voter [type, hash]
                         let voter_type = decoder.u32().unwrap_or(0);
                         let hash = hex::encode(decoder.bytes().unwrap_or(&[]));
@@ -884,9 +884,8 @@ impl GovernanceCmd {
                         };
                         let voter_label = format!("{role}-{kind}-{hash}");
 
-                        let action_count = decoder.map().unwrap_or(Some(0)).unwrap_or(0);
                         let mut actions = serde_json::Map::new();
-                        for _ in 0..action_count {
+                        super::query::read_map_items(decoder, |decoder| {
                             let _ = decoder.array(); // GovActionId [tx_hash, index]
                             let tx_id = hex::encode(decoder.bytes().unwrap_or(&[]));
                             let index = decoder.u32().unwrap_or(0);
@@ -914,9 +913,9 @@ impl GovernanceCmd {
                                 action_label,
                                 serde_json::json!({"anchor": anchor, "decision": decision}),
                             );
-                        }
+                        });
                         out.insert(voter_label, serde_json::Value::Object(actions));
-                    }
+                    });
 
                     let rendered = serde_json::to_string_pretty(&serde_json::Value::Object(out))?;
                     match out_file {
@@ -1484,18 +1483,17 @@ impl GovernanceCmd {
                             // `added`'s per-credential array and the
                             // threshold's `tag(30)`.
                             let _ = decoder.tag();
-                            let removed_len = decoder.array().unwrap_or(Some(0)).unwrap_or(0);
                             let mut removed = Vec::new();
-                            for _ in 0..removed_len {
+                            // `encodeSet`: indefinite above 23 elements.
+                            super::query::read_seq(&mut decoder, |decoder| {
                                 let _ = decoder.array(); // credential [type, hash]
                                 let ctype = decoder.u32().unwrap_or(0);
                                 let hash = hex::encode(decoder.bytes().unwrap_or(&[]));
                                 let key = if ctype == 1 { "scriptHash" } else { "keyHash" };
                                 removed.push(serde_json::json!({key: hash}));
-                            }
-                            let added_len = decoder.map().unwrap_or(Some(0)).unwrap_or(0);
+                            });
                             let mut added = serde_json::Map::new();
-                            for _ in 0..added_len {
+                            super::query::read_map_items(&mut decoder, |decoder| {
                                 let _ = decoder.array(); // credential
                                 let ctype = decoder.u32().unwrap_or(0);
                                 let hash = hex::encode(decoder.bytes().unwrap_or(&[]));
@@ -1506,7 +1504,7 @@ impl GovernanceCmd {
                                     format!("keyHash-{hash}")
                                 };
                                 added.insert(label, serde_json::json!(epoch));
-                            }
+                            });
                             let _ = decoder.tag(); // tag(30) rational
                             let _ = decoder.array();
                             let num = decoder.u64().unwrap_or(0);
@@ -1522,9 +1520,8 @@ impl GovernanceCmd {
                             )
                         }
                         2 => {
-                            let wd_len = decoder.map().unwrap_or(Some(0)).unwrap_or(0);
                             let mut withdrawals = Vec::new();
-                            for _ in 0..wd_len {
+                            super::query::read_map_items(&mut decoder, |decoder| {
                                 let addr = decoder.bytes().unwrap_or(&[]).to_vec();
                                 let amount = decoder.u64().unwrap_or(0);
                                 let (net, kind) = if !addr.is_empty() && addr[0] & 0x10 != 0 {
@@ -1557,7 +1554,7 @@ impl GovernanceCmd {
                                     {"credential": {kind: hash}, "network": net},
                                     amount,
                                 ]));
-                            }
+                            });
                             let policy_pos = decoder.position();
                             let policy = if let Ok(bytes) = decoder.bytes() {
                                 serde_json::json!(hex::encode(bytes))

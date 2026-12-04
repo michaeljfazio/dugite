@@ -967,7 +967,7 @@ fn decode_bytes_set(decoder: &mut minicbor::Decoder<'_>) -> Vec<Vec<u8>> {
 ///
 /// Returns `false`, with the position restored, when the next value is not an
 /// array.
-fn read_seq<'b>(
+pub(crate) fn read_seq<'b>(
     decoder: &mut minicbor::Decoder<'b>,
     item: impl FnMut(&mut minicbor::Decoder<'b>),
 ) -> bool {
@@ -983,7 +983,7 @@ fn read_seq<'b>(
 /// `decoder.map()`'s `Some(n)` sees an empty map for 24 or more entries.
 ///
 /// Returns `false`, with the position restored, when the next value is not a map.
-fn read_map_items<'b>(
+pub(crate) fn read_map_items<'b>(
     decoder: &mut minicbor::Decoder<'b>,
     item: impl FnMut(&mut minicbor::Decoder<'b>),
 ) -> bool {

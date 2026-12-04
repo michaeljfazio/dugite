@@ -25,8 +25,13 @@ const BIN: &str = env!("CARGO_BIN_EXE_dugite-cli");
 const MAGIC: u64 = 1;
 
 fn fixture(name: &str) -> Vec<u8> {
+    fixture_in("n2c_utxo_replies", name)
+}
+
+fn fixture_in(dir: &str, name: &str) -> Vec<u8> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/n2c_utxo_replies")
+        .join("tests/fixtures")
+        .join(dir)
         .join(format!("{name}.hex"));
     let text =
         std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
@@ -225,4 +230,28 @@ fn query_against_a_dijkstra_node_reads_a_plutus_v4_reference_script() {
     assert_eq!(stdout.trim(), "4");
     let stdout = run_cli_in_era(v4_reference_script_reply(), 7, &["utxo", "--tx-in", &a]);
     assert_eq!(stdout.lines().skip(2).count(), 1, "{stdout}");
+}
+
+/// `dugite-cli query ratify-state` against the node's own `GetRatifyState` reply. The
+/// fixtures under `tests/fixtures/n2c_ratify_replies/` are pinned byte for byte to
+/// `dugite-node`'s encoder by `n2c_ratify_reply_fixtures_are_the_node_encoders_output`, so a
+/// layout drift between the node and this reader fails one of the two tests. `rsEnacted` and
+/// `rsExpired` are written by `encodeSeq` / `encodeSet`: indefinite above 23 elements.
+#[test]
+fn query_ratify_state_reads_the_nodes_reply_at_every_size() {
+    for (name, enacted, expired) in [("small", 2u8, 3u8), ("indefinite", 24, 24)] {
+        let stdout = run_cli(fixture_in("n2c_ratify_replies", name), &["ratify-state"]);
+        let lines: Vec<&str> = stdout.lines().collect();
+        let mut want = vec![
+            "Ratification State".to_string(),
+            "==================".to_string(),
+            format!("Enacted proposals: {enacted}"),
+        ];
+        want.extend((1..=enacted).map(|i| format!("  {}#0", hex::encode([i; 32]))));
+        want.push(format!("Expired proposals: {expired}"));
+        // Written ascending by (TxId, ix), whatever order the node held them in.
+        want.extend((1..=expired).map(|i| format!("  {}#{i}", hex::encode([0x80 + i; 32]))));
+        want.push("Delayed:           true".to_string());
+        assert_eq!(lines, want, "{name}");
+    }
 }
