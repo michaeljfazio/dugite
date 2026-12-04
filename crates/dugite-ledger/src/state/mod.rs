@@ -47,9 +47,9 @@ pub use rewards::{compute_reward_update, forced_reward_update, ForcedRewardUpdat
 // Re-export for the RUPD-apply sites in `eras::shelley` / `eras::conway`,
 // which are not descendants of `state` and cannot otherwise reach the
 // private `rewards` submodule. See issue #796.
-pub(crate) use rewards::apply_reserves_delta;
 #[doc(hidden)]
 pub use rewards::Rat;
+pub(crate) use rewards::{apply_negative_rewards, apply_reserves_delta};
 pub use snapshot::{
     check_snapshot_backend_match, infer_backend_from_snapshot, BackendCheckResult, SnapshotBackend,
     SnapshotMeta,
@@ -311,6 +311,32 @@ pub struct LedgerState {
 pub struct PendingRewardUpdate {
     /// Rewards to add to each registered stake credential's reward account.
     pub rewards: HashMap<Hash32, Lovelace>,
+    /// Credentials whose aggregated reward is NEGATIVE, as magnitudes.
+    ///
+    /// Haskell's `Reward` amount is a `Coin` (an `Integer`). A pool's leader
+    /// reward goes negative when `totalStake = maxSupply <-> casReserves` does
+    /// (reserves above the supply — a state no conserved ledger reaches, but
+    /// the ImpSpec corpus does). `applyRUpdFiltered` then either
+    ///
+    /// * hits `compactCoinOrError` on a REGISTERED credential's negative
+    ///   aggregate (`aggregateCompactRewards`) — an `error`, i.e. a fatal
+    ///   exception; or
+    /// * adds an UNREGISTERED credential's negative aggregate to the treasury
+    ///   through `frTotalUnregistered`.
+    ///
+    /// Not persisted (`#[serde(skip)]`): the update is computed and applied
+    /// within one epoch boundary, so a persisted snapshot never carries one
+    /// (the persisted `pending_reward_update` path exists only for snapshots
+    /// older than that change), and leaving it out keeps the snapshot format
+    /// byte-identical.
+    #[serde(skip)]
+    pub negative_rewards: HashMap<Hash32, u64>,
+    /// Credentials with any NEGATIVE delivered reward entry (magnitude of the
+    /// most negative), even when their sum is not negative: Haskell's
+    /// `aggregateCompactRewards` runs `compactCoinOrError` per entry, so a
+    /// registered one is fatal. Not persisted, for the same reason as above.
+    #[serde(skip)]
+    pub negative_entries: HashMap<Hash32, u64>,
     /// Total treasury increase (tau cut + undistributed rewards).
     pub delta_treasury: u64,
     /// Signed reserves adjustment (Haskell `RewardUpdate.deltaR`, a signed

@@ -328,6 +328,9 @@ pub fn populated_ledger_state() -> LedgerState {
         non_myopic: sample_non_myopic(0x30, 7_777_777),
         // `#[serde(skip)]` — wire-only (#1071), not part of the layout hash.
         raw_rewards: HashMap::new(),
+        // `#[serde(skip)]` — never persisted, not part of the layout hash.
+        negative_rewards: HashMap::new(),
+        negative_entries: HashMap::new(),
     });
     // `esNonMyopic` itself, distinct from the copy riding on the pending reward
     // update — different pool id and pot so a From impl that wires one field to
