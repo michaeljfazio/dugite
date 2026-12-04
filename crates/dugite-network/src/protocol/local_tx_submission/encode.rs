@@ -282,8 +282,14 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
         }
 
         // Tag 19: NoCollateralInputs — no fields
-        // (A collateral input absent from the UTxO is NOT this predicate: it is
-        // `BadInputsUTxO`, tag 1, encoded above.)
+        // (A collateral input absent from the UTxO is NOT this predicate on its
+        // own: it is `BadInputsUTxO`, tag 1, encoded above; Haskell's
+        // `null utxoCollateral` is over the inputs that RESOLVE, so a transaction
+        // whose every collateral input is missing reports both.)
+        // Conway/Rules/Utxo.hs `NoCollateralInputs -> Sum NoCollateralInputs 19`.
+        TxValidationError::NoCollateralInputs => {
+            encode_utxo_failure(enc, 19, |_enc| {});
+        }
 
         // Conway phase-2 V3 TxInfo translation failure:
         //   Ledger(1) → Utxow(0) → Utxo(0) → Utxos(1) → CollectErrors
@@ -3900,6 +3906,23 @@ mod tests {
             0x1a, 0x00, 0x16, 0xe3, 0x60, // required = 1_500_000 (CBOR uint)
         ];
         assert_ledger_bytes(&err, &want, "InsufficientCollateral");
+    }
+
+    /// CBOR golden: `NoCollateralInputs` has no fields, so it is `array(1)[19]`
+    /// under Ledger 1 / Utxow 0 (Conway/Rules/Utxo.hs `NoCollateralInputs ->
+    /// Sum NoCollateralInputs 19`; cardano-ledger 95b369053f).
+    #[test]
+    fn test_encode_no_collateral_inputs_golden() {
+        let want = vec![
+            0x82, 0x01, // Ledger: [1, ...]
+            0x82, 0x00, // Utxow: [0, ...]
+            0x81, 0x13, // Utxo: [19]
+        ];
+        assert_ledger_bytes(
+            &TxValidationError::NoCollateralInputs,
+            &want,
+            "NoCollateralInputs",
+        );
     }
 
     /// A positive balance (sufficient-looking collateral that still fails

@@ -656,6 +656,7 @@ pub fn convert_validation_error(
         VE::InsufficientCollateral { balance, required } => {
             TxValidationError::InsufficientCollateral { balance, required }
         }
+        VE::NoCollateralInputs => TxValidationError::NoCollateralInputs,
         VE::TooManyCollateralInputs { max, actual } => {
             TxValidationError::TooManyCollateralInputs { max, actual }
         }
@@ -1399,6 +1400,11 @@ mod tests {
                 balance: -500,
                 required: 1_500_000,
             }
+        ));
+
+        assert!(matches!(
+            convert_validation_error(VE::NoCollateralInputs),
+            TxValidationError::NoCollateralInputs
         ));
 
         // `VE::CollateralHasTokens` must carry the offending `Value` straight
