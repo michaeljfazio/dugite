@@ -90,16 +90,10 @@ pub fn lovelace(bytes: &[u8]) -> Res<Lovelace> {
     whole(bytes, helpers::read_lovelace)
 }
 
-/// The transaction body's `network_id` (key 15): a `uint`, where any value other than 0 and 1
-/// decodes to `None` (see the key-15 arm of `decode_conway_tx_body`), so that is what is returned.
+/// The transaction body's `network_id` (key 15): `Network`'s `DecCBOR` is `decodeWord8` then
+/// `word8ToNetwork`, which fails for anything but 0 and 1 (the production body reader).
 pub fn network_id(bytes: &[u8]) -> Res<Option<u8>> {
-    whole(bytes, |r| {
-        let raw = r.read_uint()?;
-        Ok(match raw {
-            0 | 1 => Some(raw as u8),
-            _ => None,
-        })
-    })
+    whole(bytes, |r| helpers::read_network_id(r).map(Some))
 }
 
 pub fn hash28(bytes: &[u8]) -> Res<Hash28> {
@@ -399,7 +393,10 @@ pub fn data(bytes: &[u8]) -> Res<PlutusData> {
     whole(bytes, |r| {
         let inner = r.read_embedded_cbor_bytes()?.to_vec();
         let mut inner_r = rule_reader(&inner);
-        conway::read_plutus_data(&mut inner_r)
+        let data = conway::read_plutus_data(&mut inner_r)?;
+        // `decodeCIC` runs `decodeFullAnnotator`: the nested item is exactly one value.
+        inner_r.expect_end("data")?;
+        Ok(data)
     })
 }
 

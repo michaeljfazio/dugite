@@ -248,6 +248,11 @@ pub(crate) fn decode_alonzo_family_block_spans(
     // -------------------------------------------------------------------------
     let aux_start = r.position();
     let aux_map = decode_alonzo_aux_data_map(&mut r, era)?;
+    crate::decode::helpers::check_block_indices_in_range(
+        "Auxiliarydata",
+        aux_map.keys().map(|k| u64::from(*k)),
+        parsed_bodies.len(),
+    )?;
     if let Some(spans) = spans.as_mut() {
         spans.push((aux_start, r.position()));
     }
@@ -270,7 +275,13 @@ pub(crate) fn decode_alonzo_family_block_spans(
                 }
                 _ => {}
             }
-            let idx = r.read_uint()? as usize;
+            let idx = r.read_uint()?;
+            crate::decode::helpers::check_block_indices_in_range(
+                "IsValid",
+                [idx],
+                parsed_bodies.len(),
+            )?;
+            let idx = idx as usize;
             invalid_tx_set.insert(idx);
             ii += 1;
         }
@@ -1015,7 +1026,8 @@ pub(crate) fn read_redeemer(r: &mut Reader<'_>) -> Result<Redeemer, Serializatio
             )));
         }
     };
-    let index = r.read_uint()? as u32;
+    // `AsIx` is a `Word32` (`decodeWord32`, range-checked).
+    let index = crate::decode::helpers::read_word32(r)? as u32;
     let data = read_plutus_data(r)?;
     let ex_units = crate::decode::era_conway::read_ex_units(r)?;
     r.close_record(indef)?;
