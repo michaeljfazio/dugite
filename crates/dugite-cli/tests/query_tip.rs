@@ -93,9 +93,9 @@ async fn serve(listener: tokio::net::UnixListener, scenario: &'static str) -> Ve
     asked
 }
 
-/// Run `dugite-cli query tip` against a node replaying `scenario`; returns the JSON it printed
-/// and the queries it sent.
-fn query_tip(scenario: &'static str, now_unix: u64) -> (serde_json::Value, Vec<String>) {
+/// Run `dugite-cli query tip` against a node replaying `scenario`, the clock pinned to `now`
+/// (the raw value of `DUGITE_CLI_NOW_UNIX_SECS`); returns the process output and the queries sent.
+fn run_tip(scenario: &'static str, now: &str) -> (std::process::Output, Vec<String>) {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("node.socket");
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -106,24 +106,47 @@ fn query_tip(scenario: &'static str, now_unix: u64) -> (serde_json::Value, Vec<S
     let listener = rt.block_on(async { tokio::net::UnixListener::bind(&socket).unwrap() });
     let server = rt.spawn(serve(listener, scenario));
     let output = Command::new(BIN)
-        .env("DUGITE_CLI_NOW_UNIX_SECS", now_unix.to_string())
+        .env("DUGITE_CLI_NOW_UNIX_SECS", now)
         .args(["query", "tip", "--socket-path"])
         .arg(&socket)
         .arg("--testnet-magic")
         .arg(MAGIC.to_string())
         .output()
         .expect("run dugite-cli");
-    let asked = rt
+    // The CLI may fail before it ever connects (a bad clock value); the server then waits.
+    let asked = match rt
         .block_on(async { tokio::time::timeout(std::time::Duration::from_secs(10), server).await })
-        .expect("server finished")
-        .expect("server task");
+    {
+        Ok(joined) => joined.expect("server task"),
+        Err(_) => Vec::new(),
+    };
+    (output, asked)
+}
+
+fn query_tip(scenario: &'static str, now_unix: u64) -> (serde_json::Value, Vec<String>) {
+    let (output, asked) = run_tip(scenario, &now_unix.to_string());
     assert!(
         output.status.success(),
         "query tip failed in {scenario}: {} (asked {asked:?})",
         String::from_utf8_lossy(&output.stderr)
     );
-    let json = serde_json::from_slice(&output.stdout).expect("JSON");
-    (json, asked)
+    (serde_json::from_slice(&output.stdout).expect("JSON"), asked)
+}
+
+/// A clock before the system start has `sb <= 0`: an error, never inf or NaN. A clock value
+/// that is not a number is an error too, not a fallback to the system clock.
+#[test]
+fn query_tip_refuses_a_clock_before_system_start_and_a_bad_clock_value() {
+    let (output, _) = run_tip("byron_k40", "1666655000");
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("before the system start"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let (output, _) = run_tip("byron_k40", "not-a-number");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("DUGITE_CLI_NOW_UNIX_SECS"));
 }
 
 /// A Byron ledger with k = 40: 400-slot epochs, not the mainnet 21,600. Tip slot 1,234 is
@@ -131,9 +154,10 @@ fn query_tip(scenario: &'static str, now_unix: u64) -> (serde_json::Value, Vec<S
 #[test]
 fn query_tip_works_in_a_byron_era_with_a_small_k() {
     // System start 2022-10-25T00:00:00Z = 1,666,656,000; slot 1,234 at 20 s is +24,680 s.
-    const TIP: u64 = 1_666_656_000 + 24_680;
+    const START: u64 = 1_666_656_000;
+    const TIP_REL: u64 = 24_680;
     // The tip lags the clock by 2 s: within cardano-cli's 600 s tolerance, so 100.00.
-    let (json, asked) = query_tip("byron_k40", TIP + 2);
+    let (json, asked) = query_tip("byron_k40", START + TIP_REL + 2);
     assert!(
         asked.iter().all(|q| !q.starts_with("UNEXPECTED")),
         "an era-specific query was sent to a Byron ledger: {asked:?}"
@@ -146,9 +170,11 @@ fn query_tip_works_in_a_byron_era_with_a_small_k() {
     assert_eq!(json["slotInEpoch"], 34);
     assert_eq!(json["slotsToEpochEnd"], 366);
     assert_eq!(json["syncProgress"], "100.00");
-    // A lag of 1,000,000 s: `(tip + 1 + 600) / (now + 1) * 100`, exactly cardano-cli's value.
-    let (json, _) = query_tip("byron_k40", TIP + 1_000_000);
-    assert_eq!(json["syncProgress"], "99.94");
+    // Times are RELATIVE TO SYSTEM START (`Run.hs` L283-289). Clock at +1,024,680 s:
+    //   sa = 24,680 + 1 = 24,681;  sb = 1,024,680 + 1 = 1,024,681;  ua = min (sa + 600) sb = 25,281
+    //   pc = 25,281 / 1,024,681 * 100 = 2.4672  ->  "2.47"
+    let (json, _) = query_tip("byron_k40", START + 1_024_680);
+    assert_eq!(json["syncProgress"], "2.47");
 }
 
 /// Two 400-slot Byron epochs, then 1,000-slot Shelley epochs from slot 800: tip slot 5,500 is
@@ -156,8 +182,9 @@ fn query_tip_works_in_a_byron_era_with_a_small_k() {
 #[test]
 fn query_tip_derives_the_epoch_from_the_era_history_after_byron() {
     // 800 Byron slots at 20 s = 16,000 s, then 4,700 Shelley slots at 1 s.
-    const TIP: u64 = 1_666_656_000 + 16_000 + 4_700;
-    let (json, asked) = query_tip("shelley", TIP);
+    const START: u64 = 1_666_656_000;
+    const TIP_REL: u64 = 16_000 + 4_700;
+    let (json, asked) = query_tip("shelley", START + TIP_REL);
     assert!(
         asked.iter().all(|q| !q.starts_with("UNEXPECTED")),
         "unexpected query: {asked:?}"
@@ -168,6 +195,8 @@ fn query_tip_derives_the_epoch_from_the_era_history_after_byron() {
     assert_eq!(json["slotInEpoch"], 700);
     assert_eq!(json["slotsToEpochEnd"], 300);
     assert_eq!(json["syncProgress"], "100.00");
-    let (json, _) = query_tip("shelley", TIP + 1_000_000);
-    assert_eq!(json["syncProgress"], "99.94");
+    // Clock at +1,020,700 s: sa = 20,701, sb = 1,020,701, ua = 21,301;
+    // pc = 21,301 / 1,020,701 * 100 = 2.0869  ->  "2.09"
+    let (json, _) = query_tip("shelley", START + 1_020_700);
+    assert_eq!(json["syncProgress"], "2.09");
 }

@@ -104,13 +104,13 @@ pub(crate) fn handle_proposals(
     match filter_ids {
         None => QueryResult::Proposals(state.governance_proposals_frozen.clone()),
         Some(ids) => {
+            // A set lookup, not a scan of the ids per proposal: O(proposals + ids).
+            let wanted: std::collections::HashSet<(&[u8], u32)> =
+                ids.iter().map(|(t, i)| (t.as_slice(), *i)).collect();
             let filtered = state
                 .governance_proposals_frozen
                 .iter()
-                .filter(|p| {
-                    ids.iter()
-                        .any(|(tx_id, idx)| tx_id == &p.tx_id && *idx == p.action_index)
-                })
+                .filter(|p| wanted.contains(&(p.tx_id.as_slice(), p.action_index)))
                 .cloned()
                 .collect();
             QueryResult::Proposals(filtered)
@@ -157,15 +157,14 @@ pub(crate) fn handle_drep_state(
     match filter_creds {
         None => QueryResult::DRepState(state.drep_entries.clone()),
         Some(creds) => {
+            // A set lookup, not a scan of the credentials per DRep.
+            let wanted: std::collections::HashSet<(u8, &[u8])> =
+                creds.iter().map(|(t, h)| (*t, h.as_slice())).collect();
             let filtered = state
                 .drep_entries
                 .iter()
                 // `Map.restrictKeys` on `Credential DRepRole`: type AND hash.
-                .filter(|d| {
-                    creds
-                        .iter()
-                        .any(|(t, h)| *t == d.credential_type && h == &d.credential_hash)
-                })
+                .filter(|d| wanted.contains(&(d.credential_type, d.credential_hash.as_slice())))
                 .cloned()
                 .collect();
             QueryResult::DRepState(filtered)
@@ -200,14 +199,12 @@ pub(crate) fn handle_drep_stake_distr(
     match filter_dreps {
         None => QueryResult::DRepStakeDistr(state.drep_stake_distr.clone()),
         Some(dreps) => {
+            let wanted: std::collections::HashSet<(u8, Option<&[u8]>)> =
+                dreps.iter().map(|(k, h)| (*k, h.as_deref())).collect();
             let filtered = state
                 .drep_stake_distr
                 .iter()
-                .filter(|d| {
-                    dreps
-                        .iter()
-                        .any(|(kind, hash)| *kind == d.drep_type && hash == &d.drep_hash)
-                })
+                .filter(|d| wanted.contains(&(d.drep_type, d.drep_hash.as_deref())))
                 .cloned()
                 .collect();
             QueryResult::DRepStakeDistr(filtered)
@@ -250,14 +247,12 @@ pub(crate) fn handle_filtered_vote_delegatees(
     match filter_creds {
         None => QueryResult::FilteredVoteDelegatees(state.vote_delegatees.clone()),
         Some(creds) => {
+            let wanted: std::collections::HashSet<(u8, &[u8])> =
+                creds.iter().map(|(k, h)| (*k, h.as_slice())).collect();
             let filtered = state
                 .vote_delegatees
                 .iter()
-                .filter(|v| {
-                    creds
-                        .iter()
-                        .any(|(k, h)| *k == v.credential_type && h == &v.credential_hash)
-                })
+                .filter(|v| wanted.contains(&(v.credential_type, v.credential_hash.as_slice())))
                 .cloned()
                 .collect();
             QueryResult::FilteredVoteDelegatees(filtered)

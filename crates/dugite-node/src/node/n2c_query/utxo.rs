@@ -40,13 +40,42 @@ pub(crate) fn handle_utxo_by_address(
             addresses.push(remaining.to_vec());
         }
     }
+    // The argument is a `Set Addr` (`GetUTxOByAddress :: Set Addr -> ..`): a repeated address
+    // is one element, not a request to return its UTxOs again. Without this a client could
+    // name one busy address 8,000 times and be handed 8,000 copies of its UTxO set.
+    {
+        let mut seen = std::collections::HashSet::new();
+        addresses.retain(|a| seen.insert(a.clone()));
+    }
     if let Some(provider) = utxo_provider {
         let at = acquired_point(state);
+        // One warning per query, not one per address: an address that does not decode
+        // selects nothing (as in Haskell, where no output carries it).
+        let undecodable = addresses
+            .iter()
+            .filter(|a| dugite_primitives::address::Address::from_bytes(a).is_err())
+            .count();
+        if undecodable > 0 {
+            tracing::warn!(
+                undecodable,
+                total = addresses.len(),
+                "GetUTxOByAddress: some addresses do not decode and select nothing"
+            );
+        }
         let mut all_utxos = Vec::new();
         for addr in &addresses {
             match provider.utxos_at_address_bytes(addr, &at) {
                 Some(found) => all_utxos.extend(found),
                 None => return unpinnable("GetUTxOByAddress", &at),
+            }
+            // The same bound as `GetUTxOWhole`: a reply is not allowed to materialise
+            // more than `MAX_UTXO_QUERY_ENTRIES` entries. Hitting it is an error result,
+            // which ends the query with a clear message instead of a gigabyte reply.
+            if all_utxos.len() > MAX_UTXO_QUERY_ENTRIES {
+                return QueryResult::Error(format!(
+                    "GetUTxOByAddress: result too large (more than {MAX_UTXO_QUERY_ENTRIES} \
+                     entries); narrow the set of addresses"
+                ));
             }
         }
         QueryResult::UtxoByAddress(all_utxos)
@@ -378,6 +407,30 @@ mod tests {
                 assert_eq!(utxos.len(), 1);
                 assert_eq!(utxos[0].lovelace, 5_000_000);
             }
+            _ => panic!("Expected UtxoByAddress"),
+        }
+    }
+
+    /// `GetUTxOByAddress` takes a `Set Addr`: naming one address 8,000 times is one
+    /// element, not 8,000 copies of its UTxO set.
+    #[test]
+    fn a_repeated_address_is_one_element_of_the_set() {
+        let addr = vec![0x61; 29];
+        let provider = make_provider(vec![
+            make_utxo(vec![1u8; 32], 0, addr.clone(), 5_000_000),
+            make_utxo(vec![2u8; 32], 1, addr.clone(), 6_000_000),
+        ]);
+        let mut buf = Vec::new();
+        let mut enc = minicbor::Encoder::new(&mut buf);
+        enc.tag(minicbor::data::Tag::new(258)).ok();
+        enc.array(8_000).ok();
+        for _ in 0..8_000 {
+            enc.bytes(&addr).ok();
+        }
+        let state = super::super::types::NodeStateSnapshot::default();
+        let result = handle_utxo_by_address(&state, &provider, &mut minicbor::Decoder::new(&buf));
+        match result {
+            QueryResult::UtxoByAddress(utxos) => assert_eq!(utxos.len(), 2),
             _ => panic!("Expected UtxoByAddress"),
         }
     }

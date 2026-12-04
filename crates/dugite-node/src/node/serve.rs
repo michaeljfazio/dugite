@@ -351,7 +351,8 @@ impl UtxoQueryProvider for LedgerUtxoProvider {
         let addr = match dugite_primitives::address::Address::from_bytes(addr_bytes) {
             Ok(a) => a,
             Err(e) => {
-                tracing::warn!(
+                // The query handler logs one warning per query; this is per address.
+                tracing::debug!(
                     "UTxO query: address decode failed: {e} (bytes len={})",
                     addr_bytes.len()
                 );

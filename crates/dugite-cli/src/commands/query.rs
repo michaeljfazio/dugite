@@ -732,35 +732,61 @@ fn slot_to_epoch(history: &[EraSummaryView], slot: u64) -> Option<(u64, u64, u64
     ))
 }
 
-/// The tip's wall-clock time in whole seconds (`slotToWallclock`, floored): the system
-/// start plus the era-history time of the slot, so a 20-second Byron slot counts as 20 s.
-fn tip_wallclock_secs(
-    history: &[EraSummaryView],
-    tip_slot: u64,
-    system_start_unix: u64,
-) -> Option<u64> {
+/// The tip's time in whole seconds SINCE SYSTEM START (`RelativeTime`, floored by
+/// `relativeTimeSeconds`): the era's start time plus the slots since it, summed in
+/// picoseconds and floored once.
+fn tip_relative_secs(history: &[EraSummaryView], tip_slot: u64) -> Option<u128> {
     let e = summary_for_slot(history, tip_slot)?;
-    let rel_ms = e.start_time_pico / 1_000_000_000
-        + u128::from(tip_slot - e.start_slot) * u128::from(e.slot_length_ms);
-    Some(system_start_unix + (rel_ms / 1000) as u64)
+    let pico = e.start_time_pico
+        + u128::from(tip_slot - e.start_slot) * u128::from(e.slot_length_ms) * 1_000_000_000;
+    Some(pico / 1_000_000_000_000)
 }
 
 /// `query tip`'s `syncProgress`, ported from cardano-cli 11.7.0.0's `percentage`
 /// (`Cardano/CLI/EraBased/Query/Run.hs` L179-202, called at L283-289 with a tolerance of
-/// 600 s):
+/// 600 s). Both times are RELATIVE TO SYSTEM START there (`nowSeconds = toRelativeTime
+/// systemStart <$> getCurrentTime`; the tip's is `getProgress tipSlotNo eraHistory`):
 ///
 /// ```text
-/// sa = floor(tipTime) + 1;  sb = floor(now) + 1;  ua = min (sa + 600) sb
+/// sa = floor(tipRel) + 1;  sb = floor(nowRel) + 1;  ua = min (sa + 600) sb
 /// pc = ua / sb * 100
 /// ```
 ///
-/// so a tip within ten minutes of `now` reads exactly 100.00.
-fn sync_progress(tip_unix_secs: u64, now_unix_secs: u64) -> f64 {
-    const TOLERANCE: u64 = 600;
-    let sa = tip_unix_secs + 1;
-    let sb = now_unix_secs + 1;
+/// so a tip within ten minutes of `now` reads exactly 100.00, and a chain that is a
+/// fraction of the way through its life reads that fraction: a 24,680 s tip a million
+/// seconds after system start reads `(24680 + 1 + 600) / (1,024,680 + 1) * 100 = 2.47`.
+///
+/// `now_rel_secs` is the integer floor of `now - systemStart`, negative if the clock is
+/// before system start (an integer floor of a negative time is the time itself). `sb <= 0`
+/// has no percentage (Haskell would divide by zero or go negative); it is an error here.
+fn sync_progress(tip_rel_secs: u128, now_rel_secs: i128) -> Result<f64> {
+    const TOLERANCE: i128 = 600;
+    let sa = tip_rel_secs as i128 + 1;
+    let sb = now_rel_secs + 1;
+    if sb <= 0 {
+        anyhow::bail!(
+            "cannot compute syncProgress: the clock is {} s before the system start",
+            -now_rel_secs
+        );
+    }
     let ua = (sa + TOLERANCE).min(sb);
-    ua as f64 / sb as f64 * 100.0
+    Ok(ua as f64 / sb as f64 * 100.0)
+}
+
+/// The clock `query tip` reads: seconds since the Unix epoch. In a debug build (the one the
+/// integration tests spawn) `DUGITE_CLI_NOW_UNIX_SECS` pins it; the variable does not exist
+/// in a release build. An unparsable value is an error, not a fallback.
+fn now_unix_secs() -> Result<u64> {
+    #[cfg(debug_assertions)]
+    if let Ok(v) = std::env::var("DUGITE_CLI_NOW_UNIX_SECS") {
+        return v
+            .parse::<u64>()
+            .map_err(|e| anyhow::anyhow!("DUGITE_CLI_NOW_UNIX_SECS={v:?} is not a number: {e}"));
+    }
+    Ok(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs())
 }
 
 /// Map era index to era name
@@ -1614,46 +1640,53 @@ impl QueryCmd {
 
                 release_and_done(&mut client).await;
 
-                let (epoch, slot_in_epoch, slots_to_epoch_end) = slot_to_epoch(&history, tip.slot)
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("slot {} is outside the node's era history", tip.slot)
-                    })?;
-
                 let hash_hex = hex::encode(&tip.hash);
                 let era_str = era_name(era);
 
-                // `DUGITE_CLI_NOW_UNIX_SECS` pins the clock for the tests that assert
-                // `syncProgress`; unset, it is the system clock.
-                let now_secs = std::env::var("DUGITE_CLI_NOW_UNIX_SECS")
-                    .ok()
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .unwrap_or_else(|| {
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_secs()
-                    });
+                let now_secs = now_unix_secs()?;
                 let genesis_unix = parse_iso8601_to_unix(&system_start_str).ok_or_else(|| {
                     anyhow::anyhow!("Cannot parse system start: {system_start_str}")
                 })?;
-                let tip_unix =
-                    tip_wallclock_secs(&history, tip.slot, genesis_unix).ok_or_else(|| {
-                        anyhow::anyhow!("slot {} is outside the era history", tip.slot)
-                    })?;
-                let sync_progress = sync_progress(tip_unix, now_secs);
+                let now_rel = i128::from(now_secs) - i128::from(genesis_unix);
 
                 // cardano-cli 10.x JSON output format (fields in alphabetical order):
                 // block, epoch, era, hash, slot, slotInEpoch, slotsToEpochEnd, syncProgress
                 // NOTE: cardano-cli does NOT include a "network" field.
+                //
+                // A slot past the era history's horizon cannot be turned into an epoch or
+                // a time: like cardano-cli, warn and omit those fields, then print the rest.
+                let mut fields: Vec<String> = vec![format!("\"block\": {block_no}")];
+                let epoch_fields = slot_to_epoch(&history, tip.slot);
+                if let Some((epoch, _, _)) = epoch_fields {
+                    fields.push(format!("\"epoch\": {epoch}"));
+                }
+                fields.push(format!("\"era\": \"{era_str}\""));
+                fields.push(format!("\"hash\": \"{hash_hex}\""));
+                fields.push(format!("\"slot\": {}", tip.slot));
+                match epoch_fields {
+                    Some((_, slot_in_epoch, slots_to_epoch_end)) => {
+                        fields.push(format!("\"slotInEpoch\": {slot_in_epoch}"));
+                        fields.push(format!("\"slotsToEpochEnd\": {slots_to_epoch_end}"));
+                    }
+                    None => eprintln!(
+                        "Warning: slot {} is past the era history's horizon; \
+                         epoch, slotInEpoch and slotsToEpochEnd are omitted",
+                        tip.slot
+                    ),
+                }
+                match tip_relative_secs(&history, tip.slot) {
+                    Some(tip_rel) => {
+                        let progress = sync_progress(tip_rel, now_rel)?;
+                        fields.push(format!("\"syncProgress\": \"{progress:.2}\""));
+                    }
+                    None => eprintln!(
+                        "Warning: slot {} is past the era history's horizon; \
+                         syncProgress is omitted",
+                        tip.slot
+                    ),
+                }
                 println!("{{");
-                println!("    \"block\": {block_no},");
-                println!("    \"epoch\": {epoch},");
-                println!("    \"era\": \"{era_str}\",");
-                println!("    \"hash\": \"{hash_hex}\",");
-                println!("    \"slot\": {},", tip.slot);
-                println!("    \"slotInEpoch\": {slot_in_epoch},");
-                println!("    \"slotsToEpochEnd\": {slots_to_epoch_end},");
-                println!("    \"syncProgress\": \"{sync_progress:.2}\"");
+                println!("    {}", fields.join(",\n    "));
                 println!("}}");
                 Ok(())
             }
@@ -2781,15 +2814,26 @@ impl QueryCmd {
                 testnet_magic,
                 stake_pool_id,
             } => {
+                // `--stake-pool-id` is bech32 `pool1...` or hex, as cardano-cli reads it
+                // (`Common/Option.hs` L2636-2644). An id that is neither is an error, never a
+                // query for every pool. With one, ask for that pool only (a request for every
+                // pool is a set of every pool id, ~30 bytes each).
+                let wanted: Option<Vec<Vec<u8>>> = match stake_pool_id.as_deref() {
+                    None => None,
+                    Some(id) => {
+                        let bytes = crate::commands::credential::decode_hex_or_bech32(id)?;
+                        if bytes.len() != 28 {
+                            anyhow::bail!(
+                                "--stake-pool-id: a pool id is 28 bytes, '{id}' is {}",
+                                bytes.len()
+                            );
+                        }
+                        Some(vec![bytes])
+                    }
+                };
+                let wanted_hex = wanted.as_ref().map(|w| hex::encode(&w[0]));
                 let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
 
-                // With a full 28-byte hex `--stake-pool-id`, ask for that pool only (a
-                // request for every pool is a set of every pool id, ~30 bytes each).
-                let wanted: Option<Vec<Vec<u8>>> = stake_pool_id
-                    .as_deref()
-                    .and_then(|p| hex::decode(p).ok())
-                    .filter(|id| id.len() == 28)
-                    .map(|id| vec![id]);
                 let result = client
                     .query_pool_params(wanted.as_deref())
                     .await
@@ -2935,8 +2979,8 @@ impl QueryCmd {
                 }
 
                 // Filter by pool ID if provided
-                let filtered: Vec<_> = if let Some(ref pid) = stake_pool_id {
-                    pools.iter().filter(|p| p.pool_id.contains(pid)).collect()
+                let filtered: Vec<_> = if let Some(ref pid) = wanted_hex {
+                    pools.iter().filter(|p| &p.pool_id == pid).collect()
                 } else {
                     pools.iter().collect()
                 };
@@ -4341,43 +4385,64 @@ mod tests {
         ]
     }
 
-    /// cardano-cli's `percentage` with its 600 s tolerance:
-    /// `sa = tip + 1; sb = now + 1; ua = min (sa + 600) sb; ua / sb * 100`.
+    /// cardano-cli's `percentage` with its 600 s tolerance, on times RELATIVE TO SYSTEM
+    /// START: `sa = tipRel + 1; sb = nowRel + 1; ua = min (sa + 600) sb; ua / sb * 100`.
     #[test]
     fn sync_progress_is_clis_percentage_with_a_600_second_tolerance() {
-        let tip = 1_666_680_680u64;
+        let tip = 24_680u128;
         // No lag, a 2 s lag, and a lag exactly at the tolerance: 100.00.
-        for lag in [0u64, 2, 300, 599, 600] {
+        for lag in [0i128, 2, 300, 599, 600] {
             assert_eq!(
-                format!("{:.2}", sync_progress(tip, tip + lag)),
+                format!("{:.2}", sync_progress(tip, tip as i128 + lag).unwrap()),
                 "100.00",
                 "lag {lag}"
             );
         }
-        // Past the tolerance the value is the exact ratio, not capped at 100.
-        let lag = 1_000_000u64;
-        let want = (tip + 1 + 600) as f64 / (tip + lag + 1) as f64 * 100.0;
-        assert_eq!(sync_progress(tip, tip + lag), want);
-        assert_eq!(format!("{:.2}", sync_progress(tip, tip + lag)), "99.94");
-        // Just over the tolerance by one second is strictly below 100.
-        assert!(sync_progress(tip, tip + 601) < 100.0);
-        assert!(sync_progress(tip, tip + 10_000_000) < 100.0);
+        // A million seconds after system start, by hand from the Haskell formula:
+        //   sa = 24,680 + 1 = 24,681;  sb = 1,024,680 + 1 = 1,024,681
+        //   ua = min (24,681 + 600) 1,024,681 = 25,281
+        //   pc = 25,281 / 1,024,681 * 100 = 2.4672...  ->  "2.47"
+        let progress = sync_progress(tip, 1_024_680).unwrap();
+        assert_eq!(progress, 25_281.0 / 1_024_681.0 * 100.0);
+        assert_eq!(format!("{progress:.2}"), "2.47");
+        // 601 s of lag is below 100.
+        assert!(sync_progress(tip, tip as i128 + 601).unwrap() < 100.0);
     }
 
-    /// The tip's time goes through the era history: a Byron slot is 20 s, so preprod's
-    /// 86,400 Byron slots take 1,728,000 s and Shelley slots follow at 1 s.
+    /// A clock before the system start: the relative time is a negative integer. While
+    /// `sb = now + 1` is positive there is a percentage; at `sb <= 0` there is none, and
+    /// that is an error, never inf or NaN.
     #[test]
-    fn the_tips_wallclock_time_uses_each_eras_slot_length() {
+    fn sync_progress_refuses_a_clock_before_the_system_start() {
+        assert!(sync_progress(0, -1).is_err(), "sb = 0");
+        assert!(sync_progress(0, -50).is_err(), "sb < 0");
+        assert!(sync_progress(0, 0).unwrap().is_finite());
+    }
+
+    /// The tip's time is the era's start time plus the slots since it, summed in picoseconds
+    /// and floored once: a 20-second Byron slot is 20 s, and sub-second parts are not
+    /// truncated early.
+    #[test]
+    fn the_tips_relative_time_uses_each_eras_slot_length_and_floors_once() {
         let h = preprod_history();
-        let start = 1_654_041_600u64;
+        assert_eq!(tip_relative_secs(&h, 43_200), Some(43_200 * 20));
         assert_eq!(
-            tip_wallclock_secs(&h, 43_200, start),
-            Some(start + 43_200 * 20)
+            tip_relative_secs(&h, 131_546_547),
+            Some(86_400 * 20 + (131_546_547 - 86_400))
         );
-        assert_eq!(
-            tip_wallclock_secs(&h, 131_546_547, start),
-            Some(start + 86_400 * 20 + (131_546_547 - 86_400))
-        );
+        // 1.5 s slots, start 0.9999999 s: floor once over the full sum.
+        let odd = vec![EraSummaryView {
+            start_time_pico: 999_999_900_000,
+            start_slot: 0,
+            start_epoch: 0,
+            end_slot: None,
+            epoch_size: 10,
+            slot_length_ms: 1_500,
+        }];
+        // 0.9999999 + 3 * 1.5 = 5.4999999 -> 5; + 1 * 1.5 = 2.4999999 -> 2.
+        assert_eq!(tip_relative_secs(&odd, 3), Some(5));
+        assert_eq!(tip_relative_secs(&odd, 1), Some(2));
+        assert_eq!(tip_relative_secs(&odd, 0), Some(0));
     }
 
     /// `slotToEpoch` through the history, in Byron, at the boundary and after it.

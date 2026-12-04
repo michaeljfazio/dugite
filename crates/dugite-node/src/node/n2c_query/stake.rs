@@ -34,14 +34,16 @@ pub(crate) fn handle_filtered_delegations(
             // `Map.restrictKeys` over `Credential`: the match is on the
             // discriminator AND the hash, so asking for a key credential does
             // not return the script account with the same 28 bytes.
+            //
+            // A set lookup, not a scan of the credentials per account (the scan was
+            // O(accounts x credentials): seconds for thousands of credentials over
+            // millions of accounts, under the query handler's read guard).
+            let wanted: std::collections::HashSet<(u8, &[u8])> =
+                creds.iter().map(|(t, h)| (*t, h.as_slice())).collect();
             let filtered = state
                 .stake_addresses
                 .iter()
-                .filter(|s| {
-                    creds
-                        .iter()
-                        .any(|(t, h)| *t == s.credential_type && h == &s.credential_hash)
-                })
+                .filter(|s| wanted.contains(&(s.credential_type, s.credential_hash.as_slice())))
                 .cloned()
                 .collect();
             QueryResult::StakeAddressInfo(filtered)
@@ -389,14 +391,13 @@ pub(crate) fn handle_stake_deleg_deposits(
     match filter_creds {
         None => QueryResult::StakeDelegDeposits(state.stake_deleg_deposits.clone()),
         Some(creds) => {
+            // A set lookup, not a scan of the credentials per account.
+            let wanted: std::collections::HashSet<(u8, &[u8])> =
+                creds.iter().map(|(k, h)| (*k, h.as_slice())).collect();
             let filtered = state
                 .stake_deleg_deposits
                 .iter()
-                .filter(|d| {
-                    creds
-                        .iter()
-                        .any(|(k, h)| *k == d.credential_type && h == &d.credential_hash)
-                })
+                .filter(|d| wanted.contains(&(d.credential_type, d.credential_hash.as_slice())))
                 .cloned()
                 .collect();
             QueryResult::StakeDelegDeposits(filtered)
@@ -954,6 +955,62 @@ mod tests {
             enc.bytes(id).ok();
         }
         buf
+    }
+
+    /// The credential filters are `Map.restrictKeys`: a lookup per account, not a scan of
+    /// every requested credential per account. With the query size cap at 256 KiB a client
+    /// may send 5,000 credentials; against a mainnet-sized account map the old
+    /// `accounts x credentials` scan was seconds of work under the query handler's read
+    /// guard, which the apply task's state update waits on.
+    #[test]
+    fn credential_filters_are_not_quadratic() {
+        use crate::node::n2c_query::types::{StakeAddressSnapshot, StakeDelegDepositEntry};
+        let hash = |i: u32| {
+            let mut h = vec![0x11u8; 28];
+            h[..4].copy_from_slice(&i.to_be_bytes());
+            h
+        };
+        let accounts = 300_000u32;
+        let wanted = 5_000u32;
+        let state = NodeStateSnapshot {
+            stake_addresses: (0..accounts)
+                .map(|i| StakeAddressSnapshot {
+                    credential_hash: hash(i),
+                    credential_type: 0,
+                    delegated_pool: None,
+                    reward_balance: 1,
+                })
+                .collect(),
+            stake_deleg_deposits: (0..accounts)
+                .map(|i| StakeDelegDepositEntry {
+                    credential_hash: hash(i),
+                    credential_type: 0,
+                    deposit: 2_000_000,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        // The LAST credentials of the map: a scan pays its full length for each.
+        let mut cbor = vec![0xd9, 0x01, 0x02, 0x99, (wanted >> 8) as u8, wanted as u8];
+        for i in (accounts - wanted)..accounts {
+            cbor.extend([0x82, 0x00, 0x58, 0x1c]);
+            cbor.extend(hash(i));
+        }
+        let started = std::time::Instant::now();
+        match handle_filtered_delegations(&state, &mut minicbor::Decoder::new(&cbor)) {
+            QueryResult::StakeAddressInfo(found) => assert_eq!(found.len(), wanted as usize),
+            other => panic!("unexpected {other:?}"),
+        }
+        match handle_stake_deleg_deposits(&state, &mut minicbor::Decoder::new(&cbor)) {
+            QueryResult::StakeDelegDeposits(found) => assert_eq!(found.len(), wanted as usize),
+            other => panic!("unexpected {other:?}"),
+        }
+        // Linear is well under a second even unoptimised; the scan is 1.5e9 comparisons each.
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "credential filters took {:?}",
+            started.elapsed()
+        );
     }
 
     fn make_credential_filter_cbor(cred_hash: &[u8]) -> Vec<u8> {

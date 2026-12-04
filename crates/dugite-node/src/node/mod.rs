@@ -15424,6 +15424,32 @@ mod tests {
         (client, server)
     }
 
+    /// A query just under the 256 KiB cap is accepted and answered through the real server:
+    /// 8,000 pool ids is about 240,000 bytes of `GetStakePoolParams` argument. (One over the
+    /// cap is refused: `c11_oversized_query_blob_rejected`.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_query_just_under_the_size_cap_is_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut client, server) = connect_to_lsq_node(dir.path(), "under_cap", 6).await;
+        let ids: Vec<Vec<u8>> = (0..8_000u32)
+            .map(|i| {
+                let mut h = vec![0x77u8; 28];
+                h[..4].copy_from_slice(&i.to_be_bytes());
+                h
+            })
+            .collect();
+        let reply = client
+            .query_pool_params(Some(&ids))
+            .await
+            .expect("a ~240 KB query is answered");
+        // `MsgResult [4, [ {} ]]`: no pool is registered, so the map is empty.
+        assert_eq!(reply, vec![0x82, 0x04, 0x81, 0xa0]);
+        client.release().await.ok();
+        client.done().await.ok();
+        drop(client);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+    }
+
     /// A query that names every pool of a large registry is a legitimate request (Haskell
     /// puts no limit on `GetStakePoolParams`' set): 300 pools are a 9 KB request, over the
     /// 4 KB the server used to cap queries at, which dropped the connection.
