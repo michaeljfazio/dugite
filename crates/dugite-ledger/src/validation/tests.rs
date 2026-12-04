@@ -19264,7 +19264,7 @@ mod tests {
         /// script is `MissingScriptWitnessesUTXOW` only, and a provided failing
         /// one is `ScriptWitnessNotValidatingUTXOW` only. Both rules must use the
         /// SAME provided set, including the Dijkstra sub-tx rules: a sub-tx
-        /// native reference script counts, and a sub-tx witness script does not
+        /// native reference script counts, and so does a sub-tx witness script
         /// (#1289).
         #[test]
         fn vote_and_proposal_scripts_are_missing_xor_failing() {
@@ -19353,7 +19353,7 @@ mod tests {
                             });
                         }
                     }
-                    let counts = !matches!(source, Source::NotProvided | Source::SubTxWitness);
+                    let counts = !matches!(source, Source::NotProvided);
                     for signed in [false, true] {
                         let mut tx = tx.clone();
                         if signed {
@@ -19554,18 +19554,235 @@ mod tests {
             );
         }
 
-        /// Dijkstra: a script the TOP-LEVEL tx needs, supplied only by a
-        /// sub-transaction's WITNESS set. Haskell's `getDijkstraScriptsProvided`
-        /// (`eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/UTxO.hs:153-172`)
-        /// counts it, so Haskell evaluates it against the top-level witnesses and
-        /// accepts once K signs.
-        ///
-        /// dugite DELIBERATELY rejects it with MissingScriptWitness. This is a
-        /// known false rejection, tracked by #1289. A sub-tx keeps no raw witness
-        /// CBOR, so dugite could hash the script only over a re-encode, whereas
-        /// Haskell hashes `originalBytes`. Counting a re-encoded hash would accept
-        /// a non-canonical script that Haskell rejects. When #1289 keeps the
-        /// original bytes, this test flips back to acceptance.
+        /// CBOR for a Dijkstra top-level tx spending `locked` (output `coin_out`,
+        /// fee `fee`) with ONE sub-transaction (no outputs; it spends
+        /// `sub_input` if given) whose witness set carries the native script
+        /// given as raw bytes in `script_cbor`, as a plain array or, with
+        /// `tagged`, as a tag-258 set.
+        fn dijkstra_tx_with_sub_witness_script(
+            locked: [u8; 32],
+            sub_input: Option<[u8; 32]>,
+            coin_out: u32,
+            fee: u32,
+            script_cbor: &[u8],
+            tagged: bool,
+        ) -> Vec<u8> {
+            let mut c = vec![0x83]; // [body, wits, aux]
+            c.extend([0xa4, 0x00, 0xd9, 0x01, 0x02, 0x81, 0x82, 0x58, 0x20]);
+            c.extend(locked);
+            c.push(0x00);
+            c.extend([0x01, 0x81, 0xa2, 0x00, 0x58, 0x1d, 0x61]);
+            c.extend([0x11; 28]);
+            c.push(0x01);
+            c.push(0x1a);
+            c.extend(coin_out.to_be_bytes());
+            c.push(0x02);
+            c.push(0x1a);
+            c.extend(fee.to_be_bytes());
+            c.push(0x17); // key 23: [sub]
+                          // sub-tx = [ {0: inputs, 1: []}, {1: [script]}, null ]
+            c.extend([0x81, 0x83, 0xa2, 0x00]);
+            match sub_input {
+                Some(id) => {
+                    c.extend([0x81, 0x82, 0x58, 0x20]);
+                    c.extend(id);
+                    c.push(0x00);
+                }
+                None => c.push(0x80),
+            }
+            c.extend([0x01, 0x80]);
+            c.extend([0xa1, 0x01]);
+            if tagged {
+                c.extend([0xd9, 0x01, 0x02]);
+            }
+            c.push(0x81);
+            c.extend(script_cbor);
+            c.push(0xf6);
+            c.push(0xa0); // top-level witness set: {}
+            c.push(0xf6); // aux: null
+            c
+        }
+
+        /// #1289, the real consumer: a Dijkstra transaction DECODED from wire bytes
+        /// and run through `validate_transaction`. A sub-tx witness native script
+        /// provides the hash of its ORIGINAL bytes, as Haskell's `hashScript`
+        /// (`Core.hs:615-619`, cardano-ledger 95b369053fd3) does over the
+        /// `MemoBytes`. The canonical `[1, []]` (`82 01 80`) provides the hash
+        /// that locks the input; the same script as an indefinite list
+        /// (`9f 01 80 ff`) provides a different hash and does not. Before the
+        /// fix the second case was hashed over a re-encode, found the canonical
+        /// hash, and was accepted.
+        #[test]
+        fn dijkstra_sub_tx_witness_native_script_hashes_over_original_bytes() {
+            let script = NativeScript::ScriptAll(vec![]);
+            let h = hash_of(&script);
+            let locked = [0x05; 32];
+            let mut utxo = UtxoSet::new();
+            utxo.insert(txin(locked), script_locked_out(h, 10_000_000));
+            let decode = |script_cbor: &[u8]| {
+                dugite_serialization::decode_transaction_for_era(
+                    dugite_primitives::era::Era::Dijkstra,
+                    &dijkstra_tx_with_sub_witness_script(
+                        locked,
+                        None,
+                        9_000_000,
+                        1_000_000,
+                        script_cbor,
+                        false,
+                    ),
+                )
+                .expect("a well-formed Dijkstra tx must decode")
+            };
+            let missing = |errors: &[ValidationError]| {
+                errors.iter().any(
+                    |e| matches!(e, ValidationError::MissingScriptWitness(x) if *x == h.to_hex()),
+                )
+            };
+
+            // Canonical encoding: provides H, evaluates (always true), accepted.
+            let canonical = decode(&[0x82, 0x01, 0x80]);
+            assert!(canonical.body.sub_transactions[0]
+                .raw_witness_cbor
+                .is_some());
+            let errors = validate(&canonical, &utxo);
+            assert!(
+                !missing(&errors) && native_failures(&errors).is_empty(),
+                "the canonical sub-tx witness script must provide its hash: {errors:?}"
+            );
+
+            // Indefinite encoding of the SAME script: a different original-bytes
+            // hash, so H is not provided.
+            let indefinite = decode(&[0x9f, 0x01, 0x80, 0xff]);
+            assert_eq!(
+                indefinite.body.sub_transactions[0]
+                    .witness_set
+                    .native_scripts,
+                vec![script.clone()],
+                "both encodings decode to the same script"
+            );
+            let errors = validate(&indefinite, &utxo);
+            assert!(
+                missing(&errors),
+                "a non-canonical sub-tx witness script must NOT provide the canonical hash: {errors:?}"
+            );
+            // The non-canonical script is also unneeded, hence extraneous.
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| matches!(e, ValidationError::ExtraneousScriptWitness { .. })),
+                "{errors:?}"
+            );
+
+            // Its OWN original-bytes hash is what it provides: lock an input by
+            // that hash and the indefinite script satisfies it.
+            let h_indef = crate::validation::scripts::native_script_hash(
+                &script,
+                Some(&[0x9f, 0x01, 0x80, 0xff]),
+            );
+            assert_ne!(h_indef, h);
+            let mut utxo2 = UtxoSet::new();
+            utxo2.insert(txin(locked), script_locked_out(h_indef, 10_000_000));
+            let errors = validate(&indefinite, &utxo2);
+            assert!(
+                !errors.iter().any(|e| matches!(
+                    e,
+                    ValidationError::MissingScriptWitness(x) if *x == h_indef.to_hex()
+                )),
+                "the script provides the hash of its own original bytes: {errors:?}"
+            );
+        }
+
+        /// #1289, wire level: a need ONLY a sub-transaction has (it spends the
+        /// script-locked input) is met by a canonical sub-tx witness script, and
+        /// NOT by the same script in a non-canonical form. Both with the witness
+        /// key 1 as a plain array and as a tag-258 set.
+        #[test]
+        fn dijkstra_sub_tx_only_need_requires_canonical_witness_script() {
+            let script = NativeScript::ScriptAll(vec![]);
+            let h = hash_of(&script);
+            let sub_locked = [0x09; 32];
+            let mut utxo = utxo_with_ref(&pubkey_script());
+            utxo.insert(txin(sub_locked), script_locked_out(h, 5_000_000));
+            let missing = |errors: &[ValidationError]| {
+                errors.iter().any(
+                    |e| matches!(e, ValidationError::MissingScriptWitness(x) if *x == h.to_hex()),
+                )
+            };
+            for tagged in [false, true] {
+                for (cbor, canonical) in [
+                    (&[0x82, 0x01, 0x80][..], true),
+                    (&[0x9f, 0x01, 0x80, 0xff][..], false),
+                ] {
+                    let tx = dugite_serialization::decode_transaction_for_era(
+                        dugite_primitives::era::Era::Dijkstra,
+                        &dijkstra_tx_with_sub_witness_script(
+                            FUND_ID,
+                            Some(sub_locked),
+                            9_000_000,
+                            1_000_000,
+                            cbor,
+                            tagged,
+                        ),
+                    )
+                    .expect("a well-formed Dijkstra tx must decode");
+                    let errors = validate(&tx, &utxo);
+                    assert_eq!(
+                        missing(&errors),
+                        !canonical,
+                        "tagged={tagged} canonical={canonical}: {errors:?}"
+                    );
+                }
+            }
+        }
+
+        /// #1289: a sub-tx whose kept raw witness CBOR disagrees with its
+        /// decoded native scripts is rejected, never hashed over a re-encode.
+        #[test]
+        fn dijkstra_sub_tx_inconsistent_raw_witness_cbor_is_rejected() {
+            let script = NativeScript::ScriptAll(vec![]);
+            let h = hash_of(&script);
+            let locked = [0x05; 32];
+            let mut utxo = UtxoSet::new();
+            utxo.insert(txin(locked), script_locked_out(h, 10_000_000));
+            let mut tx = dugite_serialization::decode_transaction_for_era(
+                dugite_primitives::era::Era::Dijkstra,
+                &dijkstra_tx_with_sub_witness_script(
+                    locked,
+                    None,
+                    9_000_000,
+                    1_000_000,
+                    &[0x82, 0x01, 0x80],
+                    false,
+                ),
+            )
+            .expect("decodes");
+            let errors = validate(&tx, &utxo);
+            assert!(
+                !errors
+                    .iter()
+                    .any(|e| matches!(e, ValidationError::MissingScriptWitness(_))),
+                "control: {errors:?}"
+            );
+            tx.body.sub_transactions[0].raw_witness_cbor = Some(vec![0xa0]);
+            let errors = validate(&tx, &utxo);
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| matches!(e, ValidationError::ScriptFailed(m) if m.contains("raw witness set"))),
+                "{errors:?}"
+            );
+            assert!(
+                errors.iter().any(
+                    |e| matches!(e, ValidationError::MissingScriptWitness(x) if *x == h.to_hex())
+                ),
+                "no re-encode fallback: {errors:?}"
+            );
+        }
+
+        /// A sub-tx witness native script counts at the top level again (#1289,
+        /// with #1286), evaluated against the TOP-level signers: unsigned it
+        /// fails `NativeScriptFailed`, signed by K it is accepted. An in-memory
+        /// sub-tx (no raw witness CBOR) hashes over a re-encode.
         #[test]
         fn dijkstra_top_level_script_provided_by_a_sub_transaction() {
             let script = pubkey_script();
@@ -19583,55 +19800,21 @@ mod tests {
                 },
                 ..Default::default()
             });
-            for signed in [false, true] {
-                let mut tx = tx.clone();
-                if signed {
-                    sign_with_native_key(&mut tx);
-                }
-                let errors = validate(&tx, &utxo);
-                assert!(
-                    errors.iter().any(|e| matches!(
-                        e,
-                        ValidationError::MissingScriptWitness(x) if *x == h.to_hex()
-                    )),
-                    "signed={signed}: a sub-tx witness script must not count (#1289): {errors:?}"
-                );
-                assert!(native_failures(&errors).is_empty(), "{errors:?}");
-            }
-        }
-
-        /// The fail-closed rule of #1289, pinned. A sub-tx witness native
-        /// script whose re-encoded hash equals the needed hash is NOT accepted
-        /// at the top level. The script is always true (`ScriptAll []`), so the
-        /// only thing that could accept the tx is counting the re-encoded
-        /// hash. The test asserts that MissingScriptWitness is the ONLY error:
-        /// remove that one rule and the tx is fully accepted.
-        #[test]
-        fn sub_transaction_witness_native_script_does_not_count_at_top_level() {
-            let script = NativeScript::ScriptAll(vec![]);
-            let h = hash_of(&script);
-            let mut utxo = UtxoSet::new();
-            let locked = txin([0x05; 32]);
-            utxo.insert(locked.clone(), script_locked_out(h, 10_000_000));
-            let mut tx = make_simple_tx(locked, 9_800_000, 200_000);
-            tx.era = dugite_primitives::era::Era::Dijkstra;
-            tx.body.sub_transactions.push(SubTransaction {
-                tx_id: Hash32::from_bytes([0x5F; 32]),
-                witness_set: TransactionWitnessSet {
-                    native_scripts: vec![script],
-                    ..Default::default()
-                },
-                ..Default::default()
-            });
             let errors = validate(&tx, &utxo);
-            assert!(
-                errors.len() == 1
-                    && matches!(
-                        &errors[0],
-                        ValidationError::MissingScriptWitness(x) if *x == h.to_hex()
-                    ),
-                "MissingScriptWitness must be the only error: {errors:?}"
+            assert_eq!(
+                native_failures(&errors),
+                vec![vec![h.to_hex()]],
+                "{errors:?}"
             );
+            assert!(
+                !errors
+                    .iter()
+                    .any(|e| matches!(e, ValidationError::MissingScriptWitness(_))),
+                "a sub-tx witness script must count: {errors:?}"
+            );
+            sign_with_native_key(&mut tx);
+            let errors = validate(&tx, &utxo);
+            assert!(errors.is_empty(), "{errors:?}");
         }
 
         /// The two other sub-tx sources of a native script: a reference script
