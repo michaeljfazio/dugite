@@ -315,7 +315,7 @@ fn before_dijkstra_every_chunked_site_is_refused() {
 }
 
 fn err_of(spec: Spec) -> String {
-    decode(DIJKSTRA, &spec).err().expect("must be refused")
+    decode(DIJKSTRA, &spec).expect_err("must be refused")
 }
 
 #[test]
