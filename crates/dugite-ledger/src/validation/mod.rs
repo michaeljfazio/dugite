@@ -1184,10 +1184,11 @@ pub enum ValidationError {
     /// a PlutusV1 script. Same classification as [`Self::Phase2CollectError`].
     #[error("phase-2 collection error (UtxosFailure CollectErrors): ByronTxOutInContext: a Byron-address output ({0}) cannot be translated into a Plutus V1 script context")]
     Phase2ByronTxOutInContext(dugite_uplc::phase_two::TxOutSource),
-    /// The typed `CollectErrors [NoCostModel lang, ..]`: one entry per executed
-    /// Plutus script (a purpose with a redeemer) whose language has no cost model
-    /// in the protocol parameters, in ledger purpose order. Languages are the
-    /// dugite tags 1..=4 (V1..V4). Same classification as
+    /// The typed `CollectErrors [NoCostModel lang]`: AT MOST ONE entry, for the
+    /// first failing purpose in ledger purpose order, when that purpose has a
+    /// redeemer and its language has no cost model in the protocol parameters
+    /// (see [`no_cost_model_entries`]). `languages` is a `Vec` only to mirror the
+    /// wire list; it holds the dugite tag 1..=4 (V1..V4). Same classification as
     /// [`Self::Phase2CollectError`] (the message keeps its `NoCostModel:` prefix).
     #[error("NoCostModel: executed Plutus language(s) {languages:?} have no cost model in the protocol parameters (if this chain reached Alonzo, the likely cause is a missing or unloadable Alonzo genesis, whose costModels supply the PlutusV1 model)")]
     Phase2NoCostModel { languages: Vec<u8> },
@@ -3004,6 +3005,7 @@ pub(crate) fn no_cost_model_entries(
     tx: &Transaction,
     executed: &std::collections::HashMap<(u8, u32), u8>,
     cost_models: &dugite_primitives::transaction::CostModels,
+    pv_major: u64,
 ) -> Vec<u8> {
     use dugite_primitives::transaction::RedeemerTag;
     let has_redeemer = |tag: u8, idx: u32| {
@@ -3028,7 +3030,17 @@ pub(crate) fn no_cost_model_entries(
         1 => 3,
         t => t,
     };
-    let mut keys: Vec<(u8, u32)> = executed.keys().copied().collect();
+    // `executed` keys a certificate by its raw list position. Before Conway a
+    // REPEATED script certificate is needed once, under its FIRST occurrence's
+    // index (`addUniqueTxCertPurpose`, Alonzo/UTxO.hs L351-361), so a repeat has no
+    // purpose of its own: drop it, or its (redeemer-less) raw index would read as
+    // `NoRedeemer` and hide a later `NoCostModel`.
+    let cert_ixs = collateral::cert_redeemer_indices(&tx.body.certificates, pv_major);
+    let mut keys: Vec<(u8, u32)> = executed
+        .keys()
+        .copied()
+        .filter(|&(t, i)| t != 2 || cert_ixs.get(i as usize).is_none_or(|&first| first == i))
+        .collect();
     keys.sort_by_key(|&(t, i)| (rank(t), i));
     for (tag, idx) in keys {
         if !has_redeemer(tag, idx) {
@@ -5458,7 +5470,12 @@ fn validate_transaction_with_pools_impl(
             let version_map = crate::validation::plutus_script_version_map(tx, utxo_set);
             let executed =
                 crate::validation::redeemer_script_version_map(tx, utxo_set, &version_map);
-            let missing = no_cost_model_entries(tx, &executed, &params.cost_models);
+            let missing = no_cost_model_entries(
+                tx,
+                &executed,
+                &params.cost_models,
+                params.protocol_version_major,
+            );
             if !missing.is_empty() {
                 errors.push(ValidationError::Phase2NoCostModel { languages: missing });
             }

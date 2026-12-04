@@ -346,7 +346,7 @@ const CONWAY_PV_MAJOR: u64 = 9;
 /// seenTxCerts`) to one already seen takes the FIRST occurrence's index. So for
 /// `[c0, c1, c2, c1]` the needed Cert indices are `{0, 1, 2}` and a redeemer at
 /// index 3 is an `ExtraRedeemer`.
-fn cert_redeemer_indices(certs: &[Certificate], pv_major: u64) -> Vec<u32> {
+pub(super) fn cert_redeemer_indices(certs: &[Certificate], pv_major: u64) -> Vec<u32> {
     if pv_major >= CONWAY_PV_MAJOR {
         return (0..certs.len() as u32).collect();
     }

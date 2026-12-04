@@ -311,9 +311,10 @@ pub enum TxValidationError {
         messages: Vec<String>,
     },
     /// `UtxosFailure (CollectErrors [NoCostModel lang, ..])` (Conway UTXO tag 0,
-    /// UTXOS tag 1, `CollectError` tag 2): one entry per executed script whose
-    /// language has no cost model, in ledger order. Languages are dugite's tags
-    /// 1..=4 (V1..V4); the wire carries `fromEnum` (0..=3).
+    /// UTXOS tag 1, `CollectError` tag 2): Haskell reports at most one, for the
+    /// first failing purpose in ledger order. The `Vec` mirrors the wire list;
+    /// languages are dugite's tags 1..=4 (V1..V4) and the wire carries `fromEnum`
+    /// (0..=3).
     CollectErrorsNoCostModel {
         languages: Vec<u8>,
     },

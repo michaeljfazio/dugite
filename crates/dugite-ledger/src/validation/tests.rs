@@ -17776,15 +17776,15 @@ mod tests {
         // Two scripts of the SAME missing language: exactly one entry.
         let tx = mk(&[(RedeemerTag::Spend, 0), (RedeemerTag::Mint, 0)]);
         let same: std::collections::HashMap<(u8, u32), u8> = [((0, 0), 3u8), ((1, 0), 3)].into();
-        assert_eq!(no_cost_model_entries(&tx, &same, &none), vec![3]);
+        assert_eq!(no_cost_model_entries(&tx, &same, &none, 10), vec![3]);
 
         // The FIRST failing purpose in ledger order is reported, not the others:
         // reward(V3) precedes mint(V2) even though the mint has the lower tag.
         let tx = mk(&[(RedeemerTag::Mint, 0), (RedeemerTag::Reward, 0)]);
         let order: std::collections::HashMap<(u8, u32), u8> = [((1, 0), 2u8), ((3, 0), 3)].into();
-        assert_eq!(no_cost_model_entries(&tx, &order, &none), vec![3]);
+        assert_eq!(no_cost_model_entries(&tx, &order, &none, 10), vec![3]);
         // A purpose that has its model is skipped; the next failing one is reported.
-        assert_eq!(no_cost_model_entries(&tx, &order, &v3_only), vec![2]);
+        assert_eq!(no_cost_model_entries(&tx, &order, &v3_only, 10), vec![2]);
 
         // An EARLIER purpose without a redeemer (Haskell `NoRedeemer`, cert before
         // mint) turns the accumulator `Left` before `apply` reaches the mint:
@@ -17793,9 +17793,106 @@ mod tests {
         let earlier: std::collections::HashMap<(u8, u32), u8> =
             [((0, 0), 3u8), ((2, 0), 1), ((1, 0), 2)].into();
         // spend(V3) has its model; cert has no redeemer -> stop, nothing for mint.
-        assert!(no_cost_model_entries(&tx, &earlier, &v3_only).is_empty());
+        assert!(no_cost_model_entries(&tx, &earlier, &v3_only, 10).is_empty());
         // A missing model on a purpose BEFORE the redeemer-less one is still reported.
-        assert_eq!(no_cost_model_entries(&tx, &earlier, &none), vec![3]);
+        assert_eq!(no_cost_model_entries(&tx, &earlier, &none, 10), vec![3]);
+    }
+
+    /// A real transaction through `validate_transaction`, with Plutus witness
+    /// scripts of the given (language, bytes) and redeemers at the given
+    /// (tag, index), against `cost_models` at protocol version `pv`.
+    fn no_cost_model_probe(
+        pv: u64,
+        cost_models: CostModels,
+        certs: Vec<Certificate>,
+        v1: Vec<Vec<u8>>,
+        v2: Vec<Vec<u8>>,
+        mint_policies: Vec<Hash28>,
+        redeemers: &[(RedeemerTag, u32)],
+    ) -> Vec<ValidationError> {
+        let (utxo_set, input) = make_simple_utxo_set();
+        let mut tx = make_simple_tx(input, 9_800_000, 200_000);
+        tx.body.certificates = certs;
+        for p in mint_policies {
+            tx.body
+                .mint
+                .insert(p, BTreeMap::from([(AssetName(b"t".to_vec()), 1i64)]));
+        }
+        tx.witness_set.plutus_v1_scripts = v1;
+        tx.witness_set.plutus_v2_scripts = v2;
+        for (tag, index) in redeemers {
+            tx.witness_set.redeemers.push(Redeemer {
+                tag: tag.clone(),
+                index: *index,
+                data: PlutusData::Integer(num_bigint::BigInt::from(0i64)),
+                ex_units: ExUnits { mem: 1, steps: 1 },
+            });
+        }
+        let mut params = ProtocolParameters::mainnet_defaults();
+        params.protocol_version_major = pv;
+        params.cost_models = cost_models;
+        validate_transaction(&tx, &utxo_set, &params, 100, 300, None)
+            .expect_err("a Plutus tx with these defects is rejected")
+    }
+
+    /// Babbage (pv 8) repeats a script certificate: Haskell keys the repeat by its
+    /// FIRST occurrence (`addUniqueTxCertPurpose`, Alonzo/UTxO.hs L351-361), so the
+    /// repeat's raw index 1 has no redeemer and is NOT a `NoRedeemer`. The V2 mint
+    /// after it still reports `NoCostModel V2` (V1 has a model, V2 has none).
+    #[test]
+    fn no_cost_model_is_reported_past_a_repeated_pre_conway_certificate() {
+        let s1 = vec![1u8, 2, 3];
+        let s2 = vec![4u8, 5, 6];
+        let h1 = dugite_primitives::hash::blake2b_224_tagged(1, &s1);
+        let h2 = dugite_primitives::hash::blake2b_224_tagged(2, &s2);
+        let cert = Certificate::StakeDeregistration(
+            dugite_primitives::credentials::Credential::Script(h1),
+        );
+        let errors = no_cost_model_probe(
+            8,
+            CostModels {
+                plutus_v1: Some(vec![1]),
+                ..Default::default()
+            },
+            vec![cert.clone(), cert],
+            vec![s1],
+            vec![s2],
+            vec![h2],
+            &[(RedeemerTag::Cert, 0), (RedeemerTag::Mint, 0)],
+        );
+        assert!(
+            errors.iter().any(|e| matches!(
+                e,
+                ValidationError::Phase2NoCostModel { languages } if languages == &vec![2u8]
+            )),
+            "got: {errors:?}"
+        );
+    }
+
+    /// Two same-language scripts without a cost model: exactly ONE `NoCostModel`.
+    #[test]
+    fn two_same_language_scripts_yield_one_no_cost_model() {
+        let s1 = vec![1u8, 2, 3];
+        let s2 = vec![4u8, 5, 6];
+        let h1 = dugite_primitives::hash::blake2b_224_tagged(2, &s1);
+        let h2 = dugite_primitives::hash::blake2b_224_tagged(2, &s2);
+        let errors = no_cost_model_probe(
+            8,
+            CostModels::default(),
+            vec![],
+            vec![],
+            vec![s1, s2],
+            vec![h1, h2],
+            &[(RedeemerTag::Mint, 0), (RedeemerTag::Mint, 1)],
+        );
+        let found: Vec<&Vec<u8>> = errors
+            .iter()
+            .filter_map(|e| match e {
+                ValidationError::Phase2NoCostModel { languages } => Some(languages),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(found, vec![&vec![2u8]], "got: {errors:?}");
     }
 
     /// `IsValidTagMismatch` is a proper `ValidationError` variant and can be
