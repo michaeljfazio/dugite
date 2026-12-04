@@ -188,11 +188,19 @@ const _: () = assert!(GENESIS_PARKED_DYNAMO_MARGIN_SLOTS < 25_920);
 /// `on_tx` callback.
 ///
 /// `era_id` is the HFC era index of the `[era_id, tag24(tx)]` envelope the peer sent. The
-/// `GenTx` is decoded by that era's decoder alone (`SerialiseNodeToNode (GenTx (HardForkBlock
-/// xs))` is `dispatchDecoder`, ouroboros-consensus `HardFork/Combinator/Serialisation/
-/// SerialiseNodeToNode.hs`), never by a trial of the eras: a tx tagged for an era whose decoder
-/// refuses it is refused, and one for an era other than the ledger's is refused by the
-/// validator (`HardForkApplyTxErrWrongEra`).
+/// `GenTx` is first decoded by that era's decoder alone (`SerialiseNodeToNode (GenTx
+/// (HardForkBlock xs))` is `dispatchDecoder`, ouroboros-consensus `HardFork/Combinator/
+/// Serialisation/SerialiseNodeToNode.hs`), never by a trial of the eras: a tx tagged for an era
+/// whose decoder refuses it is refused.
+///
+/// A tx tagged for an era other than the ledger's is then matched against the ledger era the
+/// way consensus's `matchTx` does (`HardFork/Combinator/Mempool.hs` `applyHelper`, with
+/// `InjectTxs.hs`): the same bytes are decoded with the LEDGER era's decoder, and if that
+/// succeeds the tx is validated and admitted in the ledger era (a Conway-decodable tx tagged
+/// `[5, ..]` on a Conway ledger is applied as a Conway tx). Only when that decode fails is the
+/// tx refused (`HardForkApplyTxErrWrongEra`). The re-decode uses the original bytes; consensus
+/// decodes a re-serialisation of the tagged-era value, which is the same bytes for any tx a
+/// canonical encoder wrote.
 ///
 /// The tx bytes are the GenTx tag-24 payload. Haskell decodes them with `fromCBOR`
 /// (ouroboros-consensus 5.4.0.1 `Shelley/Node/Serialisation.hs` L224-225), which is
@@ -263,6 +271,30 @@ pub(crate) fn admit_n2n_tx(
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return TxAdmission::Convict;
         }
+
+        // `matchTx`: a tx tagged for another era is applied in the LEDGER era when the ledger
+        // era's decoder reads the same bytes; refused only when it does not.
+        let (era_id, tx) = match validator.ledger_era_id() {
+            Some(ledger_era) if ledger_era != era_id => {
+                match dugite_serialization::decode_transaction(ledger_era, tx_bytes) {
+                    Ok(ledger_tx) => (ledger_era, ledger_tx),
+                    Err(e) => {
+                        debug!(
+                            %addr,
+                            tagged_era = era_id,
+                            ledger_era,
+                            reason = %e,
+                            "N2N tx rejected: wrong era (HardForkApplyTxErrWrongEra)"
+                        );
+                        tx_metrics
+                            .transactions_rejected
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return TxAdmission::Rejected;
+                    }
+                }
+            }
+            _ => (era_id, tx),
+        };
 
         // Phase-1 + Phase-2 validation via LedgerTxValidator.
         if let Err(e) = validator.validate_tx(era_id, tx_bytes) {
@@ -8556,8 +8588,12 @@ mod blockfetch_leftover_tests {
     }
 
     /// Records the era the validator was asked about.
-    struct RecordEra(std::sync::Mutex<Vec<u16>>);
+    struct RecordEra(std::sync::Mutex<Vec<u16>>, Option<u16>);
     impl TxValidator for RecordEra {
+        fn ledger_era_id(&self) -> Option<u16> {
+            self.1
+        }
+
         fn validate_tx(
             &self,
             era_id: u16,
@@ -8589,7 +8625,7 @@ mod blockfetch_leftover_tests {
             let hash = *tx.hash.as_bytes();
             let mempool = Mempool::new(dugite_mempool::MempoolConfig::default());
             let metrics = NodeMetrics::new();
-            let validator = RecordEra(Default::default());
+            let validator = RecordEra(Default::default(), None);
             assert_eq!(
                 admit_n2n_tx(addr, era_id, hash, &exact, &mempool, &metrics, &validator),
                 TxAdmission::Accepted,
@@ -8617,7 +8653,7 @@ mod blockfetch_leftover_tests {
         // Era 0 (Byron) and an era beyond Dijkstra decode no Conway tx.
         for wrong in [0u8, 8, 200] {
             let mempool = Mempool::new(dugite_mempool::MempoolConfig::default());
-            let validator = RecordEra(Default::default());
+            let validator = RecordEra(Default::default(), None);
             assert_eq!(
                 admit_n2n_tx(
                     addr,
@@ -8634,5 +8670,92 @@ mod blockfetch_leftover_tests {
             assert!(validator.0.lock().unwrap().is_empty());
             assert!(!mempool.contains(&tx.hash));
         }
+    }
+
+    /// `[ {0: [[txid, 0]], 1: [[address, 1_000_000]], 2: fee [, 6: update]}, {}, true, null ]`.
+    /// Babbage reads `update` (key 6); Conway has no such key and refuses the body.
+    fn alonzo_family_tx(with_update: bool) -> Vec<u8> {
+        let mut tx = vec![
+            0x84,
+            if with_update { 0xa4 } else { 0xa3 },
+            0x00,
+            0x81,
+            0x82,
+            0x58,
+            0x20,
+        ];
+        tx.extend_from_slice(&[0x11; 32]);
+        tx.push(0x00);
+        tx.extend_from_slice(&[0x01, 0x81, 0x82, 0x58, 0x1d, 0x61]);
+        tx.extend_from_slice(&[0x22; 28]);
+        tx.extend_from_slice(&[0x1a, 0x00, 0x0f, 0x42, 0x40]);
+        tx.extend_from_slice(&[0x02, 0x1a, 0x00, 0x03, 0x0d, 0x40]);
+        if with_update {
+            tx.extend_from_slice(&[0x06, 0x82, 0xa0, 0x00]);
+        }
+        tx.extend_from_slice(&[0xa0, 0xf5, 0xf6]);
+        tx
+    }
+
+    /// Consensus `matchTx` (`HardFork/Combinator/Mempool.hs` `applyHelper`, `InjectTxs.hs`): a tx
+    /// tagged `[5, ..]` on a Conway ledger is decoded with the Conway decoder, and applied in
+    /// Conway when that succeeds; `WrongEra` only when it does not.
+    #[test]
+    fn an_n2n_tx_tagged_for_another_era_is_applied_in_the_ledger_era_when_it_re_decodes() {
+        use dugite_network::TxAdmission;
+        let addr: SocketAddr = "127.0.0.1:3001".parse().unwrap();
+        let babbage = 5u8;
+        let conway = 6u16;
+
+        // Re-matchable: both decoders read it.
+        let bytes = alonzo_family_tx(false);
+        let tx = dugite_serialization::decode_transaction(conway, &bytes).expect("Conway reads it");
+        dugite_serialization::decode_transaction(u16::from(babbage), &bytes)
+            .expect("Babbage reads it");
+        let mempool = Mempool::new(dugite_mempool::MempoolConfig::default());
+        let validator = RecordEra(Default::default(), Some(conway));
+        assert_eq!(
+            admit_n2n_tx(
+                addr,
+                babbage,
+                *tx.hash.as_bytes(),
+                &bytes,
+                &mempool,
+                &NodeMetrics::new(),
+                &validator
+            ),
+            TxAdmission::Accepted,
+            "a tx Conway can read is applied in Conway whatever era it was tagged with"
+        );
+        assert_eq!(
+            *validator.0.lock().unwrap(),
+            vec![conway],
+            "validated in the LEDGER era"
+        );
+        assert!(mempool.contains(&tx.hash));
+
+        // Not re-matchable: Babbage reads it, Conway refuses it.
+        let bytes = alonzo_family_tx(true);
+        let tx = dugite_serialization::decode_transaction(u16::from(babbage), &bytes)
+            .expect("Babbage reads the update field");
+        dugite_serialization::decode_transaction(conway, &bytes)
+            .expect_err("Conway has no update field");
+        let mempool = Mempool::new(dugite_mempool::MempoolConfig::default());
+        let validator = RecordEra(Default::default(), Some(conway));
+        assert_eq!(
+            admit_n2n_tx(
+                addr,
+                babbage,
+                *tx.hash.as_bytes(),
+                &bytes,
+                &mempool,
+                &NodeMetrics::new(),
+                &validator
+            ),
+            TxAdmission::Rejected,
+            "WrongEra: the ledger era cannot read it"
+        );
+        assert!(validator.0.lock().unwrap().is_empty(), "never validated");
+        assert!(!mempool.contains(&tx.hash));
     }
 }
