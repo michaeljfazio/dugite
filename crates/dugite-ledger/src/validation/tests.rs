@@ -17810,8 +17810,36 @@ mod tests {
         mint_policies: Vec<Hash28>,
         redeemers: &[(RedeemerTag, u32)],
     ) -> Vec<ValidationError> {
-        let (utxo_set, input) = make_simple_utxo_set();
+        // Shelley key-address input and output, NOT Byron: a Byron output makes the
+        // Babbage V1 TxInfo translation fail (`ByronTxOutInContext`,
+        // Babbage/TxInfo.hs L112-128), which in Haskell comes BEFORE a later
+        // purpose's `NoCostModel` and would turn the expected result into
+        // `CollectErrors [BadTranslation ..]`.
+        let key_address = Address::Enterprise(dugite_primitives::address::EnterpriseAddress {
+            network: dugite_primitives::network::NetworkId::Mainnet,
+            payment: dugite_primitives::credentials::Credential::VerificationKey(
+                Hash28::from_bytes([0x11; 28]),
+            ),
+        });
+        let input = TransactionInput {
+            transaction_id: Hash32::from_bytes([1u8; 32]),
+            index: 0,
+        };
+        let mut utxo_set = UtxoSet::new();
+        utxo_set.insert(
+            input.clone(),
+            TransactionOutput {
+                address: key_address.clone(),
+                value: Value::lovelace(10_000_000),
+                datum: OutputDatum::None,
+                script_ref: None,
+                is_legacy: false,
+                raw_cbor: None,
+            },
+        );
         let mut tx = make_simple_tx(input, 9_800_000, 200_000);
+        tx.era = dugite_primitives::era::Era::Babbage;
+        tx.body.outputs[0].address = key_address;
         tx.body.certificates = certs;
         for p in mint_policies {
             tx.body
@@ -17831,8 +17859,21 @@ mod tests {
         let mut params = ProtocolParameters::mainnet_defaults();
         params.protocol_version_major = pv;
         params.cost_models = cost_models;
-        validate_transaction(&tx, &utxo_set, &params, 100, 300, None)
-            .expect_err("a Plutus tx with these defects is rejected")
+        let errors = validate_transaction(&tx, &utxo_set, &params, 100, 300, None)
+            .expect_err("a Plutus tx with these defects is rejected");
+        // Every purpose has a redeemer and every redeemer a purpose, so Haskell
+        // would not report `NoRedeemer` before reaching the cost-model lookup.
+        assert!(
+            !errors.iter().any(|e| matches!(
+                e,
+                ValidationError::MissingRedeemer { .. }
+                    | ValidationError::MissingSpendRedeemer { .. }
+                    | ValidationError::ExtraRedeemer { .. }
+                    | ValidationError::RedeemerIndexOutOfRange { .. }
+            )),
+            "the probe must not have missing or extra redeemers: {errors:?}"
+        );
+        errors
     }
 
     /// Babbage (pv 8) repeats a script certificate: Haskell keys the repeat by its
