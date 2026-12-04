@@ -1430,6 +1430,7 @@ impl Gen<'_> {
                 body_only.witness_set = TransactionWitnessSet::default();
                 body_only.auxiliary_data = None;
                 body_only.raw_body_cbor = None;
+                body_only.raw_witness_cbor = None;
                 body_only
             });
 
@@ -1604,6 +1605,7 @@ pub fn normalise_for_comparison(tx: &mut Transaction) {
     }
     for sub in &mut tx.body.sub_transactions {
         sub.raw_body_cbor = None;
+        sub.raw_witness_cbor = None;
         // `tx_id` is `blake2b_256(raw_sub_body_cbor)`, recomputed by the
         // decoder from the sub-body's own bytes — the same derived-from-wire
         // family as `Transaction.hash`, and equally not something the encoder
@@ -2012,6 +2014,7 @@ impl Gen<'_> {
                 .chance(160)
                 .then(|| self.auxiliary_data_for(Era::Dijkstra)),
             raw_body_cbor: None,
+            raw_witness_cbor: None,
         }
     }
 }
