@@ -240,7 +240,10 @@ pub fn account_balance_interval(i: &AccountBalanceInterval) -> Vec<u8> {
 
 pub fn account_balance_intervals(m: &[(Credential, AccountBalanceInterval)]) -> Vec<u8> {
     let mut buf = encode_map_header(m.len());
-    for (c, i) in m {
+    for (c, i) in super::ledger_order::credential_pairs_in_ledger_order(m)
+        .into_iter()
+        .map(|p| (&p.0, &p.1))
+    {
         buf.extend(certificate::encode_credential(c));
         buf.extend(account_balance_interval(i));
     }

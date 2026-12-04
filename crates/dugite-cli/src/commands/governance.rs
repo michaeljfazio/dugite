@@ -1229,16 +1229,27 @@ impl GovernanceCmd {
                     // encoder previously omitted the tag; found while
                     // building `action view`'s UpdateCommittee decoder
                     // against that same capture (#1008).
+                    //
+                    // Every credential here is a key credential, so the set's
+                    // ledger order is plain hash order (`Set` also holds each
+                    // element once).
+                    let mut removals: Vec<Vec<u8>> = remove_cc_cold_verification_key_hash
+                        .iter()
+                        .map(hex::decode)
+                        .collect::<Result<_, _>>()?;
+                    removals.sort();
+                    removals.dedup();
                     enc.tag(minicbor::data::Tag::new(258))?;
-                    enc.array(remove_cc_cold_verification_key_hash.len() as u64)?;
-                    for hash_hex in &remove_cc_cold_verification_key_hash {
-                        let hash_bytes = hex::decode(hash_hex)?;
+                    enc.array(removals.len() as u64)?;
+                    for hash_bytes in &removals {
                         enc.array(2)?;
                         enc.u32(0)?; // key credential
-                        enc.bytes(&hash_bytes)?;
+                        enc.bytes(hash_bytes)?;
                     }
                     // Members to add: { credential => expiry_epoch }
-                    enc.map(add_cc_cold_verification_key_hash.len() as u64)?;
+                    // A `Map`: keys ascend (all key credentials, so by hash).
+                    let mut additions: std::collections::BTreeMap<Vec<u8>, u64> =
+                        std::collections::BTreeMap::new();
                     for entry in &add_cc_cold_verification_key_hash {
                         // Format: "key_hash,expiry_epoch"
                         let parts: Vec<&str> = entry.split(',').collect();
@@ -1247,12 +1258,14 @@ impl GovernanceCmd {
                                 "Invalid add member format: '{entry}'. Expected key_hash,expiry_epoch"
                             );
                         }
-                        let hash_bytes = hex::decode(parts[0])?;
-                        let expiry: u64 = parts[1].parse()?;
+                        additions.insert(hex::decode(parts[0])?, parts[1].parse()?);
+                    }
+                    enc.map(additions.len() as u64)?;
+                    for (hash_bytes, expiry) in &additions {
                         enc.array(2)?;
                         enc.u32(0)?;
-                        enc.bytes(&hash_bytes)?;
-                        enc.u64(expiry)?;
+                        enc.bytes(hash_bytes)?;
+                        enc.u64(*expiry)?;
                     }
                     // Threshold: `tag(30) unit_interval` (`d81e 82 <num> <den>`),
                     // not a bare array — same #1008 finding as the removal set.

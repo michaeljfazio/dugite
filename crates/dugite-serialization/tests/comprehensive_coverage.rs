@@ -1643,6 +1643,8 @@ fn test_encode_gov_action_update_committee() {
             assert_eq!(prev_arr, 2); // prev_id is array(2)
             dec.skip().unwrap(); // tx_id
             dec.u64().unwrap(); // action_index
+                                // `Set (Credential ColdCommitteeRole)`: tag 258 over the array.
+            assert_eq!(dec.tag().unwrap(), minicbor::data::Tag::new(258));
             let remove_len = dec.array().unwrap().unwrap();
             assert_eq!(remove_len, 1); // one credential to remove
             dec.skip().unwrap(); // skip the credential

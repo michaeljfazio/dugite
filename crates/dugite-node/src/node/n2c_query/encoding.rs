@@ -267,6 +267,19 @@ pub(crate) fn encode_query_result_value(
         QueryResult::StakeDelegDeposits(deposits) => {
             // Wire format: Map<Credential, Coin>
             // Credential: [0|1, hash(28)]
+            //
+            // `Map (Credential Staking) Coin`: keys ascend in `Credential`'s
+            // ledger order (script credentials first). The rows come from a
+            // hash map, so order them here.
+            let mut deposits: Vec<_> = deposits.iter().collect();
+            deposits.sort_by(|a, b| {
+                cmp_ledger_credential_parts(
+                    a.credential_type,
+                    &a.credential_hash,
+                    b.credential_type,
+                    &b.credential_hash,
+                )
+            });
             enc.map(deposits.len() as u64).ok();
             for entry in deposits {
                 enc.array(2).ok();
@@ -1076,6 +1089,19 @@ fn encode_stake_address_info(
     // delegations_map: Map<Credential, pool_hash(28)>
     // rewards_map: Map<Credential, Coin>
     // Credential: [0|1, hash(28)] — the account's own type, not always KeyHashObj
+    // Both are `Map (Credential Staking) _`: keys ascend in `Credential`'s
+    // ledger order (script credentials first). The rows come from a hash map,
+    // so order them here.
+    let mut addrs: Vec<&crate::node::n2c_query::types::StakeAddressSnapshot> =
+        addrs.iter().collect();
+    addrs.sort_by(|a, b| {
+        cmp_ledger_credential_parts(
+            a.credential_type,
+            &a.credential_hash,
+            b.credential_type,
+            &b.credential_hash,
+        )
+    });
     let delegated: Vec<_> = addrs
         .iter()
         .filter(|a| a.delegated_pool.is_some())
@@ -1097,7 +1123,7 @@ fn encode_stake_address_info(
     }
     // Rewards map
     enc.map(addrs.len() as u64).ok();
-    for addr in addrs {
+    for addr in &addrs {
         // Credential key
         enc.array(2).ok();
         enc.u8(addr.credential_type).ok();
@@ -1152,6 +1178,14 @@ fn encode_drep_stake_distr(
 ) {
     // Wire format: Map<DRep, Coin>
     // DRep: [0, keyhash(28)] | [1, scripthash(28)] | [2] | [3]
+    //
+    // `Map DRep Coin`: `DRep` derives `Ord` over
+    // `DRepKeyHash | DRepScriptHash | DRepAlwaysAbstain |
+    // DRepAlwaysNoConfidence`, which IS the numeric wire-tag order, then the
+    // hash. (Unlike `Credential`, a DRep's key hashes sort BEFORE its script
+    // hashes.)
+    let mut entries: Vec<_> = entries.iter().collect();
+    entries.sort_by(|a, b| (a.drep_type, &a.drep_hash).cmp(&(b.drep_type, &b.drep_hash)));
     enc.map(entries.len() as u64).ok();
     for entry in entries {
         match entry.drep_type {
@@ -1178,6 +1212,18 @@ fn encode_filtered_vote_delegatees(
     // Wire format: Map<Credential, DRep>
     // Credential: [0|1, hash(28)]
     // DRep: [0, keyhash(28)] | [1, scripthash(28)] | [2] | [3]
+    //
+    // `Map (Credential Staking) DRep`: keys ascend in `Credential`'s ledger
+    // order (script credentials first). The rows come from a hash map.
+    let mut delegatees: Vec<_> = delegatees.iter().collect();
+    delegatees.sort_by(|a, b| {
+        cmp_ledger_credential_parts(
+            a.credential_type,
+            &a.credential_hash,
+            b.credential_type,
+            &b.credential_hash,
+        )
+    });
     enc.map(delegatees.len() as u64).ok();
     for entry in delegatees {
         // Key: Credential
@@ -1300,8 +1346,18 @@ fn encode_gov_state(
         enc.array(1).ok(); // StrictMaybe Just
         enc.array(2).ok();
         // Map<ColdCredential, EpochNo>
-        enc.map(gov.committee.members.len() as u64).ok();
-        for m in &gov.committee.members {
+        // Keys ascend in `Credential`'s ledger order (script credentials first).
+        let mut members: Vec<_> = gov.committee.members.iter().collect();
+        members.sort_by(|a, b| {
+            cmp_ledger_credential_parts(
+                a.cold_credential_type,
+                &a.cold_credential,
+                b.cold_credential_type,
+                &b.cold_credential,
+            )
+        });
+        enc.map(members.len() as u64).ok();
+        for m in members {
             // Key: Credential [type, hash]
             enc.array(2).ok();
             enc.u8(m.cold_credential_type).ok();
@@ -1592,105 +1648,125 @@ fn encode_committee_state(
     // [0] Map<ColdCredential, CommitteeMemberState>
     enc.map((committee.members.len() + incoming.len()) as u64)
         .ok();
-    for member in &committee.members {
-        // Key: Credential [type, hash(28)]
-        enc.array(2).ok();
-        enc.u8(member.cold_credential_type).ok();
-        enc.bytes(&member.cold_credential).ok();
-        // Value: CommitteeMemberState array(4)
-        enc.array(4).ok();
-        // [0] HotCredAuthStatus (Sum type)
-        match member.hot_status {
-            0 => {
-                // MemberAuthorized: [0, credential]
-                enc.array(2).ok();
-                enc.u32(0).ok();
-                if let Some(hot) = &member.hot_credential {
+    // One `Map`, so one order: live and incoming members interleave by
+    // `Credential`'s ledger order (script credentials first), not live-then-new.
+    let mut rows: Vec<(
+        u8,
+        &[u8],
+        Option<&crate::node::n2c_query::types::CommitteeMemberSnapshot>,
+    )> = committee
+        .members
+        .iter()
+        .map(|m| {
+            (
+                m.cold_credential_type,
+                m.cold_credential.as_slice(),
+                Some(m),
+            )
+        })
+        .chain(incoming.iter().map(|k| (k.0, k.1.as_slice(), None)))
+        .collect();
+    rows.sort_by(|a, b| cmp_ledger_credential_parts(a.0, a.1, b.0, b.1));
+    for (inc_type, inc_hash, row_member) in rows {
+        if let Some(member) = row_member {
+            // Key: Credential [type, hash(28)]
+            enc.array(2).ok();
+            enc.u8(member.cold_credential_type).ok();
+            enc.bytes(&member.cold_credential).ok();
+            // Value: CommitteeMemberState array(4)
+            enc.array(4).ok();
+            // [0] HotCredAuthStatus (Sum type)
+            match member.hot_status {
+                0 => {
+                    // MemberAuthorized: [0, credential]
                     enc.array(2).ok();
-                    enc.u8(member.hot_credential_type).ok(); // 0=KeyHashObj, 1=ScriptHashObj
-                    enc.bytes(hot).ok();
+                    enc.u32(0).ok();
+                    if let Some(hot) = &member.hot_credential {
+                        enc.array(2).ok();
+                        enc.u8(member.hot_credential_type).ok(); // 0=KeyHashObj, 1=ScriptHashObj
+                        enc.bytes(hot).ok();
+                    }
                 }
-            }
-            1 => {
-                // MemberNotAuthorized: [1]
-                enc.array(1).ok();
-                enc.u32(1).ok();
-            }
-            _ => {
-                // MemberResigned: [2, maybe_anchor]
-                enc.array(2).ok();
-                enc.u32(2).ok();
-                enc.array(0).ok(); // SNothing anchor
-            }
-        }
-        // [1] MemberStatus enum (0=Active, 1=Expired, 2=Unrecognized)
-        enc.u8(member.member_status).ok();
-        // [2] Maybe EpochNo (expiration)
-        if let Some(exp) = member.expiry_epoch {
-            enc.array(1).ok();
-            enc.u64(exp).ok();
-        } else {
-            enc.array(0).ok();
-        }
-        // [3] NextEpochChange — a pure comparison of the live committee
-        // against the post-ratification one:
-        //
-        //   nextEpochChange ck
-        //     | not inCurrent && inNext = ToBeEnacted
-        //     | not inNext              = ToBeRemoved
-        //     | Just curTerm <- lookupCurrent, Just nextTerm <- lookupNext
-        //     , curTerm /= nextTerm, not expiringNext = TermAdjusted nextTerm
-        //     | expiringCurrent || expiringNext = ToBeExpired
-        //     | otherwise = NoChangeExpected
-        //     where expiringCurrent = lookupCurrent == Just currentEpoch
-        //           expiringNext    = lookupNext    == Just currentEpoch
-        //
-        // (cardano-ledger `Api/State/Query.hs`.) Encoded as a Sum:
-        // 0 ToBeEnacted, 1 ToBeRemoved, 2 NoChangeExpected, 3 ToBeExpired,
-        // 4 TermAdjusted EpochNo. This was unconditionally `NoChangeExpected`.
-        {
-            let key = (member.cold_credential_type, member.cold_credential.clone());
-            let lookup_current = member.expiry_epoch;
-            let lookup_next = next_members.and_then(|nm| nm.get(&key).copied());
-            let expiring_current = lookup_current == Some(current_epoch);
-            let expiring_next = lookup_next == Some(current_epoch);
-            match (lookup_current, lookup_next) {
-                // `not inNext` — includes the SNothing case (NoConfidence),
-                // where every sitting member is on its way out.
-                (_, None) => {
+                1 => {
+                    // MemberNotAuthorized: [1]
                     enc.array(1).ok();
-                    enc.u32(1).ok(); // ToBeRemoved
-                }
-                (Some(cur), Some(nxt)) if cur != nxt && !expiring_next => {
-                    enc.array(2).ok();
-                    enc.u32(4).ok(); // TermAdjusted
-                    enc.u64(nxt).ok();
-                }
-                _ if expiring_current || expiring_next => {
-                    enc.array(1).ok();
-                    enc.u32(3).ok(); // ToBeExpired
+                    enc.u32(1).ok();
                 }
                 _ => {
-                    enc.array(1).ok();
-                    enc.u32(2).ok(); // NoChangeExpected
+                    // MemberResigned: [2, maybe_anchor]
+                    enc.array(2).ok();
+                    enc.u32(2).ok();
+                    enc.array(0).ok(); // SNothing anchor
                 }
             }
+            // [1] MemberStatus enum (0=Active, 1=Expired, 2=Unrecognized)
+            enc.u8(member.member_status).ok();
+            // [2] Maybe EpochNo (expiration)
+            if let Some(exp) = member.expiry_epoch {
+                enc.array(1).ok();
+                enc.u64(exp).ok();
+            } else {
+                enc.array(0).ok();
+            }
+            // [3] NextEpochChange — a pure comparison of the live committee
+            // against the post-ratification one:
+            //
+            //   nextEpochChange ck
+            //     | not inCurrent && inNext = ToBeEnacted
+            //     | not inNext              = ToBeRemoved
+            //     | Just curTerm <- lookupCurrent, Just nextTerm <- lookupNext
+            //     , curTerm /= nextTerm, not expiringNext = TermAdjusted nextTerm
+            //     | expiringCurrent || expiringNext = ToBeExpired
+            //     | otherwise = NoChangeExpected
+            //     where expiringCurrent = lookupCurrent == Just currentEpoch
+            //           expiringNext    = lookupNext    == Just currentEpoch
+            //
+            // (cardano-ledger `Api/State/Query.hs`.) Encoded as a Sum:
+            // 0 ToBeEnacted, 1 ToBeRemoved, 2 NoChangeExpected, 3 ToBeExpired,
+            // 4 TermAdjusted EpochNo. This was unconditionally `NoChangeExpected`.
+            {
+                let key = (member.cold_credential_type, member.cold_credential.clone());
+                let lookup_current = member.expiry_epoch;
+                let lookup_next = next_members.and_then(|nm| nm.get(&key).copied());
+                let expiring_current = lookup_current == Some(current_epoch);
+                let expiring_next = lookup_next == Some(current_epoch);
+                match (lookup_current, lookup_next) {
+                    // `not inNext` — includes the SNothing case (NoConfidence),
+                    // where every sitting member is on its way out.
+                    (_, None) => {
+                        enc.array(1).ok();
+                        enc.u32(1).ok(); // ToBeRemoved
+                    }
+                    (Some(cur), Some(nxt)) if cur != nxt && !expiring_next => {
+                        enc.array(2).ok();
+                        enc.u32(4).ok(); // TermAdjusted
+                        enc.u64(nxt).ok();
+                    }
+                    _ if expiring_current || expiring_next => {
+                        enc.array(1).ok();
+                        enc.u32(3).ok(); // ToBeExpired
+                    }
+                    _ => {
+                        enc.array(1).ok();
+                        enc.u32(2).ok(); // NoChangeExpected
+                    }
+                }
+            }
+        } else {
+            // Incoming members: in the next committee only. `ToBeEnacted`, status
+            // Unrecognized, no expiration (upstream reads `cmsExpiration` from the
+            // CURRENT committee, which does not contain them).
+            enc.array(2).ok();
+            enc.u8(inc_type).ok();
+            enc.bytes(inc_hash).ok();
+            enc.array(4).ok();
+            enc.array(1).ok();
+            enc.u32(1).ok(); // HotCredAuthStatus: MemberNotAuthorized
+            enc.u8(2).ok(); // MemberStatus: Unrecognized
+            enc.array(0).ok(); // cmsExpiration: SNothing
+            enc.array(1).ok();
+            enc.u32(0).ok(); // NextEpochChange: ToBeEnacted
         }
-    }
-    // Incoming members: in the next committee only. `ToBeEnacted`, status
-    // Unrecognized, no expiration (upstream reads `cmsExpiration` from the
-    // CURRENT committee, which does not contain them).
-    for key in &incoming {
-        enc.array(2).ok();
-        enc.u8(key.0).ok();
-        enc.bytes(&key.1).ok();
-        enc.array(4).ok();
-        enc.array(1).ok();
-        enc.u32(1).ok(); // HotCredAuthStatus: MemberNotAuthorized
-        enc.u8(2).ok(); // MemberStatus: Unrecognized
-        enc.array(0).ok(); // cmsExpiration: SNothing
-        enc.array(1).ok();
-        enc.u32(0).ok(); // NextEpochChange: ToBeEnacted
     }
     // [1] Maybe UnitInterval (threshold)
     if let Some((num, den)) = committee.threshold {
@@ -1738,16 +1814,21 @@ pub(crate) fn encode_gov_action_state(
     enc.u32(p.action_index).ok();
     // [1] committeeVotes = Map<Credential, Vote>
     // Credential = [cred_type, hash(28)], Vote = uint (0=No, 1=Yes, 2=Abstain)
-    enc.map(p.committee_votes.len() as u64).ok();
-    for (hash, cred_type, vote) in &p.committee_votes {
+    // Keys ascend in `Credential`'s ledger order (script credentials first).
+    let mut committee_votes: Vec<_> = p.committee_votes.iter().collect();
+    committee_votes.sort_by(|a, b| cmp_ledger_credential_parts(a.1, &a.0, b.1, &b.0));
+    enc.map(committee_votes.len() as u64).ok();
+    for (hash, cred_type, vote) in committee_votes {
         enc.array(2).ok();
         enc.u8(*cred_type).ok();
         enc.bytes(hash).ok();
         enc.u8(*vote).ok();
     }
     // [2] drepVotes = Map<Credential, Vote>
-    enc.map(p.drep_votes.len() as u64).ok();
-    for (hash, cred_type, vote) in &p.drep_votes {
+    let mut drep_votes: Vec<_> = p.drep_votes.iter().collect();
+    drep_votes.sort_by(|a, b| cmp_ledger_credential_parts(a.1, &a.0, b.1, &b.0));
+    enc.map(drep_votes.len() as u64).ok();
+    for (hash, cred_type, vote) in drep_votes {
         enc.array(2).ok();
         enc.u8(*cred_type).ok();
         enc.bytes(hash).ok();
@@ -1755,8 +1836,11 @@ pub(crate) fn encode_gov_action_state(
     }
     // [3] spoVotes = Map<KeyHash, Vote>
     // SPO uses bare KeyHash (28 bytes), not wrapped Credential
-    enc.map(p.spo_votes.len() as u64).ok();
-    for (pool_hash, vote) in &p.spo_votes {
+    // `Map (KeyHash StakePool) Vote`: keys ascend by hash bytes.
+    let mut spo_votes: Vec<_> = p.spo_votes.iter().collect();
+    spo_votes.sort_by(|a, b| a.0.cmp(&b.0));
+    enc.map(spo_votes.len() as u64).ok();
+    for (pool_hash, vote) in spo_votes {
         enc.bytes(pool_hash).ok();
         enc.u8(*vote).ok();
     }
@@ -1838,8 +1922,15 @@ fn encode_gov_action(enc: &mut minicbor::Encoder<&mut Vec<u8>>, action: &GovActi
             enc.u32(2).ok();
             // Map AccountAddress -> Coin. The key is the raw 29-byte reward
             // account (header byte + 28-byte credential) as one bytestring.
-            enc.map(withdrawals.len() as u64).ok();
-            for (acct, coin) in withdrawals {
+            //
+            // Keys ascend in `AccountAddress` order (network, then script
+            // credentials before key credentials), not raw-byte order.
+            let mut accounts: Vec<_> = withdrawals.iter().collect();
+            accounts.sort_by(|a, b| {
+                dugite_primitives::redeemer_order::cmp_reward_account_ledger(a.0, b.0)
+            });
+            enc.map(accounts.len() as u64).ok();
+            for (acct, coin) in accounts {
                 enc.bytes(acct).ok();
                 enc.u64(coin.0).ok();
             }
@@ -1860,14 +1951,21 @@ fn encode_gov_action(enc: &mut minicbor::Encoder<&mut Vec<u8>>, action: &GovActi
             enc.u32(4).ok();
             encode_opt_gov_action_id(enc, prev_action_id.as_ref());
             // Set (Credential ColdCommitteeRole) — tag 258 wrapped array.
-            let remove_indef = open_tagged_set(enc, members_to_remove.len());
-            for cred in members_to_remove {
+            // Elements ascend in `Credential`'s ledger order (script first).
+            let mut remove: Vec<&dugite_primitives::credentials::Credential> =
+                members_to_remove.iter().collect();
+            remove.sort_by(|a, b| a.cmp_ledger(b));
+            remove.dedup();
+            let remove_indef = open_tagged_set(enc, remove.len());
+            for cred in remove {
                 encode_credential(enc, cred);
             }
             close_if_indefinite(enc, remove_indef);
-            // Map (Credential ColdCommitteeRole) EpochNo
-            enc.map(members_to_add.len() as u64).ok();
-            for (cred, epoch) in members_to_add {
+            // Map (Credential ColdCommitteeRole) EpochNo, same key order.
+            let mut add: Vec<_> = members_to_add.iter().collect();
+            add.sort_by(|a, b| a.0.cmp_ledger(b.0));
+            enc.map(add.len() as u64).ok();
+            for (cred, epoch) in add {
                 encode_credential(enc, cred);
                 enc.u64(*epoch).ok();
             }
@@ -2079,8 +2177,12 @@ fn encode_ratify_state(
         Some(next) => {
             enc.array(1).ok(); // SJust
             enc.array(2).ok();
-            enc.map(next.members.len() as u64).ok();
-            for ((cred_type, hash), expiry) in &next.members {
+            // Keys ascend in `Credential`'s ledger order (script credentials first).
+            let mut next_members: Vec<_> = next.members.iter().collect();
+            next_members
+                .sort_by(|a, b| cmp_ledger_credential_parts((a.0).0, &(a.0).1, (b.0).0, &(b.0).1));
+            enc.map(next_members.len() as u64).ok();
+            for ((cred_type, hash), expiry) in next_members {
                 enc.array(2).ok();
                 enc.u8(*cred_type).ok();
                 enc.bytes(hash).ok();
@@ -2141,8 +2243,13 @@ fn encode_ratify_state(
             }
         }
     }
+    // Keys ascend in `Credential`'s ledger order (script credentials first),
+    // which the `(type, hash)` key of the accumulating map does not give.
+    let mut ens_withdrawals: Vec<_> = ens_withdrawals.iter().collect();
+    ens_withdrawals
+        .sort_by(|a, b| cmp_ledger_credential_parts((a.0).0, &(a.0).1, (b.0).0, &(b.0).1));
     enc.map(ens_withdrawals.len() as u64).ok();
-    for ((cred_type, hash), coin) in &ens_withdrawals {
+    for ((cred_type, hash), coin) in ens_withdrawals {
         enc.array(2).ok();
         enc.u8(*cred_type).ok();
         enc.bytes(hash).ok();
@@ -2708,11 +2815,21 @@ fn encode_vstate_committee_state(
     enc: &mut minicbor::Encoder<&mut Vec<u8>>,
     committee: &crate::node::n2c_query::types::CommitteeSnapshot,
 ) {
-    let entries: Vec<_> = committee
+    let mut entries: Vec<_> = committee
         .members
         .iter()
         .filter(|m| m.hot_status == 0 || m.hot_status == 2)
         .collect();
+    // `Map (Credential ColdCommitteeRole) CommitteeAuthorization`: keys ascend
+    // in `Credential`'s ledger order (script credentials first).
+    entries.sort_by(|a, b| {
+        cmp_ledger_credential_parts(
+            a.cold_credential_type,
+            &a.cold_credential,
+            b.cold_credential_type,
+            &b.cold_credential,
+        )
+    });
     enc.map(entries.len() as u64).ok();
     for m in entries {
         enc.array(2).ok();
@@ -7977,6 +8094,286 @@ mod credential_type_tests {
         assert_eq!(
             hex::encode(strip_wrappers_for_test(&reply)),
             hex::encode(want)
+        );
+    }
+}
+
+/// Every `Map`/`Set` keyed by a credential comes out in `Credential`'s LEDGER
+/// order (script credentials before key credentials), whatever order the
+/// snapshot rows arrive in. cardano-ledger `95b369053fd3`,
+/// `Credential.hs:98-101`.
+#[cfg(test)]
+mod ledger_order_tests {
+    use super::*;
+    use crate::node::n2c_query::types::*;
+    use dugite_primitives::credentials::Credential;
+    use dugite_primitives::hash::Hash28;
+    use dugite_primitives::transaction::Rational;
+    use minicbor::Decoder;
+
+    /// The `(type, hash byte)` of each credential key of a map, in wire order.
+    fn cred_keys(dec: &mut Decoder<'_>, value_items: usize) -> Vec<(u8, u8)> {
+        let n = dec.map().unwrap().unwrap();
+        (0..n)
+            .map(|_| {
+                dec.array().unwrap();
+                let t = dec.u8().unwrap();
+                let h = dec.bytes().unwrap()[0];
+                for _ in 0..value_items {
+                    dec.skip().unwrap();
+                }
+                (t, h)
+            })
+            .collect()
+    }
+
+    // Arrival order mixes key and script credentials, hash-sorted ascending the
+    // way a hash-keyed snapshot would present them.
+    const ARRIVAL: [(u8, u8); 4] = [(0, 0x01), (1, 0x02), (0, 0x03), (1, 0x04)];
+    // Ledger order: scripts first, then keys, each by hash.
+    const LEDGER: [(u8, u8); 4] = [(1, 0x02), (1, 0x04), (0, 0x01), (0, 0x03)];
+
+    fn payload(r: &QueryResult) -> Vec<u8> {
+        strip_wrappers_for_test(&encode_query_result(r))
+    }
+
+    #[test]
+    fn stake_deleg_deposits_in_ledger_order() {
+        let rows = ARRIVAL
+            .iter()
+            .map(|&(t, h)| StakeDelegDepositEntry {
+                credential_hash: vec![h; 28],
+                credential_type: t,
+                deposit: 2_000_000,
+            })
+            .collect();
+        let p = payload(&QueryResult::StakeDelegDeposits(rows));
+        assert_eq!(cred_keys(&mut Decoder::new(&p), 1), LEDGER);
+    }
+
+    #[test]
+    fn stake_address_info_both_maps_in_ledger_order() {
+        let rows = ARRIVAL
+            .iter()
+            .map(|&(t, h)| StakeAddressSnapshot {
+                credential_hash: vec![h; 28],
+                credential_type: t,
+                delegated_pool: Some(vec![0xaa; 28]),
+                reward_balance: 5,
+            })
+            .collect();
+        let p = payload(&QueryResult::StakeAddressInfo(rows));
+        let mut dec = Decoder::new(&p);
+        dec.array().unwrap();
+        assert_eq!(cred_keys(&mut dec, 1), LEDGER, "delegations map");
+        assert_eq!(cred_keys(&mut dec, 1), LEDGER, "rewards map");
+    }
+
+    #[test]
+    fn filtered_vote_delegatees_in_ledger_order() {
+        let rows = ARRIVAL
+            .iter()
+            .map(|&(t, h)| VoteDelegateeEntry {
+                credential_hash: vec![h; 28],
+                credential_type: t,
+                drep_type: 2,
+                drep_hash: None,
+            })
+            .collect();
+        let p = payload(&QueryResult::FilteredVoteDelegatees(rows));
+        assert_eq!(cred_keys(&mut Decoder::new(&p), 1), LEDGER);
+    }
+
+    /// `DRep` is the exception: `DRepKeyHash | DRepScriptHash |
+    /// DRepAlwaysAbstain | DRepAlwaysNoConfidence` (`DRep.hs:67-72`) is the
+    /// numeric tag order, so a key DRep sorts BEFORE a script DRep.
+    #[test]
+    fn drep_stake_distr_in_drep_order() {
+        let e = |t: u8, h: Option<u8>| DRepStakeEntry {
+            drep_type: t,
+            drep_hash: h.map(|h| vec![h; 28]),
+            stake: 1,
+        };
+        let rows = vec![
+            e(3, None),
+            e(1, Some(0x01)),
+            e(0, Some(0x09)),
+            e(2, None),
+            e(0, Some(0x02)),
+        ];
+        let p = payload(&QueryResult::DRepStakeDistr(rows));
+        let mut dec = Decoder::new(&p);
+        let n = dec.map().unwrap().unwrap();
+        let mut got = vec![];
+        for _ in 0..n {
+            let len = dec.array().unwrap().unwrap();
+            let t = dec.u8().unwrap();
+            let h = if len == 2 { dec.bytes().unwrap()[0] } else { 0 };
+            dec.u64().unwrap();
+            got.push((t, h));
+        }
+        assert_eq!(got, vec![(0, 0x02), (0, 0x09), (1, 0x01), (2, 0), (3, 0)]);
+    }
+
+    fn proposal(action: GovAction) -> ProposalSnapshot {
+        ProposalSnapshot {
+            tx_id: vec![0xaa; 32],
+            action_index: 0,
+            action_type: "x".to_string(),
+            proposed_epoch: 40,
+            expires_epoch: 46,
+            yes_votes: 0,
+            no_votes: 0,
+            abstain_votes: 0,
+            deposit: 1,
+            return_addr: vec![0xe0; 29],
+            anchor_url: "u".to_string(),
+            anchor_hash: vec![0x11; 32],
+            gov_action: action,
+            committee_votes: ARRIVAL.iter().map(|&(t, h)| (vec![h; 28], t, 1)).collect(),
+            drep_votes: ARRIVAL.iter().map(|&(t, h)| (vec![h; 28], t, 0)).collect(),
+            spo_votes: vec![(vec![0x09; 28], 1), (vec![0x03; 28], 1)],
+        }
+    }
+
+    /// `GovActionState`'s two credential-keyed vote maps, its SPO map, and the
+    /// embedded `GovAction`'s withdrawals and committee maps/sets.
+    #[test]
+    fn gov_action_state_maps_in_ledger_order() {
+        let acct = |h: u8, f: u8| {
+            let mut v = vec![h];
+            v.extend_from_slice(&[f; 28]);
+            v
+        };
+        let mut wd = std::collections::BTreeMap::new();
+        for a in [acct(0xe1, 1), acct(0xf1, 2), acct(0xe0, 3), acct(0xf0, 4)] {
+            wd.insert(a, dugite_primitives::value::Lovelace(1));
+        }
+        let p = proposal(GovAction::TreasuryWithdrawals {
+            withdrawals: wd,
+            policy_hash: None,
+        });
+        let mut buf = Vec::new();
+        encode_gov_action_state(&mut minicbor::Encoder::new(&mut buf), &p);
+        let mut dec = Decoder::new(&buf);
+        dec.array().unwrap();
+        dec.skip().unwrap(); // gasId
+        assert_eq!(cred_keys(&mut dec, 1), LEDGER, "committee votes");
+        assert_eq!(cred_keys(&mut dec, 1), LEDGER, "drep votes");
+        let n = dec.map().unwrap().unwrap();
+        let spo: Vec<u8> = (0..n)
+            .map(|_| {
+                let h = dec.bytes().unwrap()[0];
+                dec.skip().unwrap();
+                h
+            })
+            .collect();
+        assert_eq!(spo, vec![0x03, 0x09]);
+        // ProposalProcedure: [deposit, return, gov_action, anchor]
+        dec.array().unwrap();
+        dec.skip().unwrap();
+        dec.skip().unwrap();
+        dec.array().unwrap();
+        assert_eq!(dec.u32().unwrap(), 2);
+        let n = dec.map().unwrap().unwrap();
+        let got: Vec<Vec<u8>> = (0..n)
+            .map(|_| {
+                let k = dec.bytes().unwrap().to_vec();
+                dec.skip().unwrap();
+                k
+            })
+            .collect();
+        // Network first (testnet 0 before mainnet 1), script before key.
+        assert_eq!(
+            got,
+            vec![acct(0xf0, 4), acct(0xe0, 3), acct(0xf1, 2), acct(0xe1, 1)]
+        );
+    }
+
+    #[test]
+    fn update_committee_action_in_ledger_order() {
+        let cr = |t: u8, h: u8| {
+            let b = Hash28::from_bytes([h; 28]);
+            if t == 1 {
+                Credential::Script(b)
+            } else {
+                Credential::VerificationKey(b)
+            }
+        };
+        let add: std::collections::BTreeMap<Credential, u64> =
+            ARRIVAL.iter().map(|&(t, h)| (cr(t, h), 9)).collect();
+        let p = proposal(GovAction::UpdateCommittee {
+            prev_action_id: None,
+            members_to_remove: ARRIVAL.iter().map(|&(t, h)| cr(t, h)).collect(),
+            members_to_add: add,
+            threshold: Rational {
+                numerator: 1,
+                denominator: 2,
+            },
+        });
+        let mut buf = Vec::new();
+        encode_gov_action_state(&mut minicbor::Encoder::new(&mut buf), &p);
+        let mut dec = Decoder::new(&buf);
+        dec.array().unwrap();
+        for _ in 0..4 {
+            dec.skip().unwrap();
+        }
+        dec.array().unwrap();
+        dec.skip().unwrap();
+        dec.skip().unwrap();
+        dec.array().unwrap();
+        assert_eq!(dec.u32().unwrap(), 4);
+        dec.skip().unwrap();
+        assert_eq!(dec.tag().unwrap().as_u64(), 258);
+        let n = dec.array().unwrap().unwrap();
+        let removed: Vec<(u8, u8)> = (0..n)
+            .map(|_| {
+                dec.array().unwrap();
+                (dec.u8().unwrap(), dec.bytes().unwrap()[0])
+            })
+            .collect();
+        assert_eq!(removed, LEDGER, "members to remove");
+        assert_eq!(cred_keys(&mut dec, 1), LEDGER, "members to add");
+    }
+
+    /// One committee map: live and to-be-enacted members interleave by ledger
+    /// order, not live-then-new.
+    #[test]
+    fn committee_state_interleaves_incoming_members_in_ledger_order() {
+        let member = |t: u8, h: u8| CommitteeMemberSnapshot {
+            cold_credential: vec![h; 28],
+            cold_credential_type: t,
+            hot_status: 1,
+            hot_credential: None,
+            hot_credential_type: 0,
+            member_status: 0,
+            expiry_epoch: Some(500),
+        };
+        // Live: key 0x01, key 0x03. Incoming: script 0x02, key 0x02.
+        let committee = CommitteeSnapshot {
+            members: vec![member(0, 0x01), member(0, 0x03)],
+            threshold: Some((2, 3)),
+            current_epoch: 100,
+        };
+        let mut next = NextCommitteeData {
+            threshold: (2, 3),
+            ..Default::default()
+        };
+        for (k, e) in [
+            ((0u8, vec![0x01; 28]), 500),
+            ((0, vec![0x03; 28]), 500),
+            ((1, vec![0x02; 28]), 500),
+            ((0, vec![0x02; 28]), 500),
+        ] {
+            next.members.insert(k, e);
+        }
+        let p = payload(&QueryResult::CommitteeState(committee, Some(next)));
+        let mut dec = Decoder::new(&p);
+        dec.array().unwrap();
+        // Each value is array(4): skip as one item.
+        assert_eq!(
+            cred_keys(&mut dec, 1),
+            vec![(1, 0x02), (0, 0x01), (0, 0x02), (0, 0x03)]
         );
     }
 }
