@@ -7,8 +7,8 @@
 //! be bound to the manifest's corpus tag, and contain no harness-error entry.
 
 use dugite_conformance::upstream::ledger_rules_replay::expected::{
-    entry_for, gate, issue_for, manifest_tag, pinned_counts, Entry, Expected, Gate,
-    DECODE_REJECT_VECTORS, ISSUE_TITLES,
+    decode_reject_check, entry_for, gate, issue_for, manifest_tag, pinned_counts,
+    DecodeRejectVector, Entry, Expected, Gate, DECODE_REJECT_VECTORS, ISSUE_TITLES,
 };
 use dugite_conformance::upstream::ledger_rules_replay::replay::{decode_reject_observed, Verdict};
 
@@ -324,27 +324,49 @@ fn a_corpus_count_is_pinned_for_the_manifest_tag() {
 
 const LISTED: &str = "LEDGER/test_6004";
 
+fn listed() -> DecodeRejectVector {
+    *DECODE_REJECT_VECTORS
+        .iter()
+        .find(|v| v.id == LISTED)
+        .unwrap()
+}
+
+/// The result for a decode error text.
 fn decode_obs(msg: &str) -> String {
     decode_reject_observed(msg)
 }
 
+/// The reviewed result of the listed vector.
+fn reviewed_obs() -> String {
+    decode_obs(listed().error)
+}
+
+/// A contract file for the corpus the listed vector was reviewed on.
+fn exp_on_listed_corpus(entries: &[(&str, &str, &str)]) -> Expected {
+    let mut e = exp(entries);
+    e.corpus_tag = listed().corpus_tag.to_string();
+    e
+}
+
 #[test]
 fn a_decode_rejection_is_judged_only_for_a_listed_and_recorded_vector() {
-    assert!(DECODE_REJECT_VECTORS.contains(&LISTED));
-    let o = decode_obs("Protocol version 13 exceeds the maximum expected version of 12");
+    let o = reviewed_obs();
     let v = Verdict::DecodeReject(o.clone());
     // listed and recorded: ok
-    assert_eq!(gate(&exp(&[(LISTED, &o, "-")]), LISTED, &v), Gate::Ok);
+    assert_eq!(
+        gate(&exp_on_listed_corpus(&[(LISTED, &o, "-")]), LISTED, &v),
+        Gate::Ok
+    );
     // listed, not recorded: unknown (the file is the reviewed record)
-    assert!(matches!(gate(&exp(&[]), LISTED, &v), Gate::Unknown { .. }));
-    // a changed decode error: changed
-    let changed = Verdict::DecodeReject(decode_obs("some other decode error"));
     assert!(matches!(
-        gate(&exp(&[(LISTED, &o, "-")]), LISTED, &changed),
-        Gate::Changed { .. }
+        gate(&exp_on_listed_corpus(&[]), LISTED, &v),
+        Gate::Unknown { .. }
     ));
     // not listed: a harness error, whether or not the file has an entry for it
-    for e in [exp(&[]), exp(&[("LEDGER/test_1", &o, "-")])] {
+    for e in [
+        exp_on_listed_corpus(&[]),
+        exp_on_listed_corpus(&[("LEDGER/test_1", &o, "-")]),
+    ] {
         assert!(matches!(
             gate(&e, "LEDGER/test_1", &v),
             Gate::HarnessError(_)
@@ -353,9 +375,49 @@ fn a_decode_rejection_is_judged_only_for_a_listed_and_recorded_vector() {
 }
 
 #[test]
+fn a_different_decode_error_under_a_listed_id_is_a_harness_error() {
+    // The id is positional: a regression can make the same vector fail to decode earlier,
+    // on another field. That is not the reviewed rejection, whatever the file records.
+    let other = decode_obs("CBOR decoding error: unexpected type at position 12");
+    let v = Verdict::DecodeReject(other.clone());
+    for e in [
+        exp_on_listed_corpus(&[]),
+        exp_on_listed_corpus(&[(LISTED, &other, "-")]),
+        exp_on_listed_corpus(&[(LISTED, &reviewed_obs(), "-")]),
+    ] {
+        match gate(&e, LISTED, &v) {
+            Gate::HarnessError(m) => assert!(m.contains("not the reviewed one"), "{m}"),
+            g => panic!("a different decode error was not a harness error: {g:?}"),
+        }
+    }
+    // ...and regeneration cannot record it.
+    let r = entry_for(LISTED, &v);
+    assert!(
+        r.as_ref()
+            .is_err_and(|m| m.contains("not the reviewed one")),
+        "{r:?}"
+    );
+}
+
+#[test]
+fn a_listed_id_on_another_corpus_is_a_harness_error() {
+    // After a corpus bump the id may name a different vector: the entry must be re-reviewed.
+    let o = reviewed_obs();
+    let v = Verdict::DecodeReject(o.clone());
+    let mut e = exp(&[(LISTED, &o, "-")]);
+    e.corpus_tag = "conformance-corpus-v29990101-000000".into();
+    match gate(&e, LISTED, &v) {
+        Gate::HarnessError(m) => assert!(m.contains("re-review"), "{m}"),
+        g => panic!("another corpus was not a harness error: {g:?}"),
+    }
+    assert!(decode_reject_check(LISTED, "other", &o).is_err());
+    assert!(decode_reject_check(LISTED, listed().corpus_tag, &o).is_ok());
+}
+
+#[test]
 fn a_recorded_decode_rejection_that_now_decodes_fails_the_gate() {
-    let o = decode_obs("x");
-    let e = exp(&[(LISTED, &o, "-")]);
+    let o = reviewed_obs();
+    let e = exp_on_listed_corpus(&[(LISTED, &o, "-")]);
     assert!(matches!(
         gate(&e, LISTED, &Verdict::Match),
         Gate::NowMatches { .. }
@@ -378,11 +440,13 @@ fn a_recorded_decode_rejection_that_now_decodes_fails_the_gate() {
 
 #[test]
 fn regeneration_records_a_decode_rejection_only_for_a_listed_vector() {
-    let v = Verdict::DecodeReject(decode_obs("x"));
+    // The corpus the repository pins is the one the entries were reviewed on.
+    assert_eq!(listed().corpus_tag, manifest_tag().unwrap());
+    let v = Verdict::DecodeReject(reviewed_obs());
     assert!(entry_for("LEDGER/test_1", &v).is_err());
     let e = entry_for(LISTED, &v).unwrap().unwrap();
     assert_eq!(e.issue, "-");
-    assert!(e.observed.starts_with("DECODE_REJECT tx-decode=x #"));
+    assert_eq!(e.observed, reviewed_obs());
     assert_eq!(issue_for(LISTED, &e.observed), Ok(None));
 }
 
@@ -413,17 +477,23 @@ fn the_committed_file_records_exactly_the_listed_decode_rejections() {
     for (id, ent) in &e.entries {
         if ent.observed.starts_with("DECODE_REJECT") {
             assert!(
-                DECODE_REJECT_VECTORS.contains(&id.as_str()),
+                DECODE_REJECT_VECTORS.iter().any(|v| v.id == id),
                 "{id}: a DECODE_REJECT entry for a vector that is not listed"
             );
         }
     }
-    for id in DECODE_REJECT_VECTORS {
+    for v in DECODE_REJECT_VECTORS {
         let ent = e
             .entries
-            .get(*id)
-            .unwrap_or_else(|| panic!("{id}: listed in DECODE_REJECT_VECTORS but not recorded"));
-        assert!(ent.observed.starts_with("DECODE_REJECT tx-decode="), "{id}");
+            .get(v.id)
+            .unwrap_or_else(|| panic!("{}: listed but not recorded", v.id));
+        // the FULL reviewed result, error text and digest, not a prefix
+        assert_eq!(ent.observed, decode_obs(v.error), "{}", v.id);
+        assert_eq!(ent.issue, "-", "{}", v.id);
+        // the entry was reviewed on the corpus the file is bound to
+        assert_eq!(v.corpus_tag, e.corpus_tag, "{}", v.id);
+        // and the gate agrees
+        assert!(decode_reject_check(v.id, &e.corpus_tag, &ent.observed).is_ok());
     }
 }
 

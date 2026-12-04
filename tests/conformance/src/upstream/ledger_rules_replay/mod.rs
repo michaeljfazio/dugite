@@ -561,7 +561,15 @@ fn run_checks(dir: &Path, selection: Selection) {
                 match &verdict {
                     Verdict::Match => t.matched += 1,
                     Verdict::AgreedReject(_) => t.agreed_reject += 1,
-                    Verdict::DecodeReject(_) => t.decode_reject += 1,
+                    // An unlisted (or unreviewed) decode rejection is a harness error.
+                    Verdict::DecodeReject(o) => {
+                        let tag = expected::manifest_tag().unwrap_or_default();
+                        if expected::decode_reject_check(&id, &tag, o).is_ok() {
+                            t.decode_reject += 1
+                        } else {
+                            t.harness_errors += 1
+                        }
+                    }
                     Verdict::Diverges(o) => {
                         t.diverged += 1;
                         *classes

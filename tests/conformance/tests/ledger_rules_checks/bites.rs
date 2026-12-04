@@ -33,6 +33,7 @@ use dugite_conformance::upstream::ledger_rules_replay::expected::{
 };
 use dugite_conformance::upstream::ledger_rules_replay::imp_state::RuleKind;
 use dugite_conformance::upstream::ledger_rules_replay::project::{from_dugite, Scope};
+use dugite_conformance::upstream::ledger_rules_replay::replay::decode_reject_observed;
 use dugite_conformance::upstream::ledger_rules_replay::replay::{
     replay_vector, rule_kind, Replay, Verdict,
 };
@@ -567,7 +568,8 @@ fn decode_reject_is_an_explicit_recorded_exception_only() {
     let Some(dir) = fixtures_dir() else { return };
     let accepted = matching_ledger_vector(&dir);
     let agreed = agreed_reject_vector(&dir);
-    let listed = DECODE_REJECT_VECTORS[0];
+    let listed_v = DECODE_REJECT_VECTORS[0];
+    let listed = listed_v.id;
 
     // The undecodable signal, on a vector Haskell rejected.
     let mut undecodable_rejected = copy(&agreed);
@@ -583,44 +585,43 @@ fn decode_reject_is_an_explicit_recorded_exception_only() {
         observed.starts_with("DECODE_REJECT tx-decode="),
         "{observed}"
     );
-    let rec = |id: &str, o: &str| Expected::parse(&format!("# corpus: t\n{id}\t{o}\t-\n")).unwrap();
+    // The reviewed result of the listed vector, and a file on the corpus it was reviewed on.
+    let reviewed = decode_reject_observed(listed_v.error);
+    let rec = |id: &str, o: &str| {
+        Expected::parse(&format!(
+            "# corpus: {}\n{id}\t{o}\t-\n",
+            listed_v.corpus_tag
+        ))
+        .unwrap()
+    };
+    // A different decode error under the listed id (the real decoder failing earlier, on
+    // another field) is a harness error, recorded or not, and regeneration refuses it.
+    let v = Verdict::DecodeReject(observed.clone());
+    for e in [Expected::default(), rec(listed, &observed)] {
+        let mut e = e;
+        e.corpus_tag = listed_v.corpus_tag.to_string();
+        assert!(matches!(gate(&e, listed, &v), Gate::HarnessError(_)));
+    }
+    assert!(entry_for(listed, &v).is_err());
 
     // (a) listed but unrecorded: fails (unknown). Unlisted: a harness error, recorded or not.
+    let reviewed_v = Verdict::DecodeReject(reviewed.clone());
+    let empty = Expected {
+        corpus_tag: listed_v.corpus_tag.to_string(),
+        ..Default::default()
+    };
     assert!(matches!(
-        gate(
-            &Expected::default(),
-            listed,
-            &Verdict::DecodeReject(observed.clone())
-        ),
+        gate(&empty, listed, &reviewed_v),
         Gate::Unknown { .. }
     ));
     assert!(matches!(
-        gate(
-            &Expected::default(),
-            "LEDGER/test_1",
-            &Verdict::DecodeReject(observed.clone())
-        ),
+        gate(&empty, "LEDGER/test_1", &reviewed_v),
         Gate::HarnessError(_)
     ));
     // ...and the regeneration path refuses to record it.
-    assert!(entry_for("LEDGER/test_1", &Verdict::DecodeReject(observed.clone())).is_err());
-    // Recorded for the listed vector: passes, and a changed decode error fails.
-    assert_eq!(
-        gate(
-            &rec(listed, &observed),
-            listed,
-            &Verdict::DecodeReject(observed.clone())
-        ),
-        Gate::Ok
-    );
-    assert!(matches!(
-        gate(
-            &rec(listed, &observed),
-            listed,
-            &Verdict::DecodeReject(format!("{observed}x"))
-        ),
-        Gate::Changed { .. }
-    ));
+    assert!(entry_for("LEDGER/test_1", &reviewed_v).is_err());
+    // Recorded for the listed vector with the reviewed error: passes.
+    assert_eq!(gate(&rec(listed, &reviewed), listed, &reviewed_v), Gate::Ok);
 
     // (b) the same undecodable signal on a vector Haskell ACCEPTED: a harness error from
     // the replay itself, which no entry (listed id, matching text) turns into a pass.
@@ -636,7 +637,7 @@ fn decode_reject_is_an_explicit_recorded_exception_only() {
     };
     assert!(msg.contains("Haskell accepted"), "{msg}");
     assert!(matches!(
-        gate(&rec(listed, &observed), listed, &verdict),
+        gate(&rec(listed, &reviewed), listed, &verdict),
         Gate::HarnessError(_)
     ));
     assert!(entry_for(listed, &verdict).is_err());
@@ -646,11 +647,11 @@ fn decode_reject_is_an_explicit_recorded_exception_only() {
     let now_decodes = replay_vector(&agreed).expect("replayed").verdict;
     assert!(matches!(now_decodes, Verdict::AgreedReject(_)));
     assert!(matches!(
-        gate(&rec(listed, &observed), listed, &now_decodes),
+        gate(&rec(listed, &reviewed), listed, &now_decodes),
         Gate::Changed { .. }
     ));
     assert!(matches!(
-        gate(&rec(listed, &observed), listed, &Verdict::Match),
+        gate(&rec(listed, &reviewed), listed, &Verdict::Match),
         Gate::NowMatches { .. }
     ));
 }
