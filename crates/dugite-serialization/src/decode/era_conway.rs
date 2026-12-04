@@ -255,11 +255,14 @@ pub(crate) fn decode_conway_block_spans(
     // Conway reuses `AlonzoBlockBody` (Alonzo BlockBody/Internal.hs), which
     // decodes `isValIdxs :: [Int]` via plain `decodeList` and applies ONLY a
     // range-check (`unless (all inRange isValIdxs) $ fail …`) — there is NO
-    // no-duplicate enforcement at any protocol version. Use lenient `read_set`
-    // so duplicate indices (e.g. `[0, 0]`) decode the same as Haskell.
+    // no-duplicate enforcement at any protocol version, so duplicate indices
+    // (e.g. `[0, 0]`) decode the same as Haskell.
+    //
+    // `decodeList` also fails on a tag-258 head at every version
+    // (BlockBody/Internal.hs L232), so this uses `read_array`, never `read_set`.
     // -------------------------------------------------------------------------
     let invalid_start = r.position();
-    let invalid_tx_indices: Vec<u64> = r.read_set(|r| r.read_uint())?;
+    let invalid_tx_indices: Vec<u64> = r.read_array(|r| r.read_uint())?;
     if let Some(spans) = spans.as_mut() {
         spans.push((invalid_start, r.position()));
     }
