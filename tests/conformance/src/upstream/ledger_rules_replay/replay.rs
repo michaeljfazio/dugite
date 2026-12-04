@@ -26,7 +26,15 @@
 //!   failed, so a validator rejection is recorded as `AgreedReject` with dugite's
 //!   reason, not as a proof that the two reasons agree. A validator that accepts is
 //!   a divergence.
-//! * A panic or a decode failure is a harness error, never a verdict.
+//! * A panic is a harness error, never a verdict.
+//! * A transaction dugite's WIRE decoder refuses (a LEDGER signal that does not
+//!   decode) is, where `st_out` is absent (Haskell rejected the signal),
+//!   [`Verdict::DecodeReject`]: dugite rejects at decode as the Haskell node's wire
+//!   decoder does, which the ImpSpec dump cannot show because ImpSpec builds the
+//!   transaction in memory and never decodes it. The gate accepts that only for a
+//!   vector named in `expected::DECODE_REJECT_VECTORS` AND recorded with the decode
+//!   error. Where `st_out` is present (Haskell accepted) a decode failure is a dugite
+//!   false reject, so it is a harness error.
 //! * NEWEPOCH has no validator; `apply_block` returning an error is the verdict.
 
 use sha2::{Digest, Sha256};
@@ -51,9 +59,15 @@ pub enum Verdict {
     AgreedReject(String),
     /// A divergence, as the observed-result string the contract records.
     Diverges(String),
-    /// The harness could not run the vector (decode failure, panic and the
-    /// like). Never recordable: the gate fails on it.
+    /// The harness could not run the vector (a decode failure of anything but a
+    /// rejected-by-Haskell signal, a panic and the like). Never recordable: the
+    /// gate fails on it.
     HarnessError(String),
+    /// Haskell rejected the signal and dugite's wire decoder refuses it too, so
+    /// no validator ran. Carries the observed-result string (`DECODE_REJECT
+    /// tx-decode=<error> #<digest of the error>`). Recordable only for a vector in
+    /// `expected::DECODE_REJECT_VECTORS`; see the gate.
+    DecodeReject(String),
 }
 
 /// A replayed vector with the evidence behind its verdict.
@@ -137,6 +151,26 @@ fn digest_of(parts: &[String]) -> String {
     h.iter().take(6).map(|b| format!("{b:02x}")).collect()
 }
 
+/// The observed result for a transaction dugite's wire decoder refuses: the decode
+/// error's text, flattened to one line (it is a TSV column) with `#` replaced so it
+/// cannot be read as the digest separator, then a digest of the UNflattened text. A
+/// changed decode error changes both.
+pub fn decode_reject_observed(msg: &str) -> String {
+    let text: String = msg
+        .chars()
+        .map(|c| match c {
+            '\t' | '\n' | '\r' => ' ',
+            '#' => '?',
+            c => c,
+        })
+        .collect();
+    format!(
+        "DECODE_REJECT tx-decode={} #{}",
+        text.trim(),
+        digest_of(&[msg.to_string()])
+    )
+}
+
 fn kinds_or(c: &CompareResult, empty: &str) -> String {
     let k = c.kinds();
     if k.is_empty() {
@@ -187,6 +221,25 @@ fn replay_inner(vec: &ImpVector, kind: RuleKind, hook: Option<PostHook<'_>>) -> 
     if let Applied::Harness(msg) = &applied {
         return harness_error(kind, msg.clone());
     }
+    if let Applied::TxDecodeRejected(msg) = &applied {
+        // Haskell accepted (`st_out` present): dugite refusing to decode the
+        // transaction is a false reject, never an agreement.
+        if vec.st_out_cbor.is_some() {
+            return harness_error(
+                kind,
+                format!("TxDecodeFailed on a vector Haskell accepted: {msg}"),
+            );
+        }
+        return Replay {
+            kind,
+            verdict: Verdict::DecodeReject(decode_reject_observed(msg)),
+            post: None,
+            pre,
+            validator: None,
+            dugite_state: None,
+            haskell_post: None,
+        };
+    }
 
     let mk = |verdict, post, state, haskell_post| Replay {
         kind,
@@ -209,7 +262,7 @@ fn replay_inner(vec: &ImpVector, kind: RuleKind, hook: Option<PostHook<'_>>) -> 
         .unwrap_or_default();
 
     match (&vec.st_out_cbor, applied) {
-        (_, Applied::Harness(_)) => unreachable!("handled above"),
+        (_, Applied::Harness(_) | Applied::TxDecodeRejected(_)) => unreachable!("handled above"),
 
         // ── Haskell rejected ────────────────────────────────────────────────
         (None, applied) => {
@@ -239,7 +292,7 @@ fn replay_inner(vec: &ImpVector, kind: RuleKind, hook: Option<PostHook<'_>>) -> 
                         projection_digest(&from_dugite(s, kind, Scope::Post)),
                     ),
                     Applied::Rejected(c) => (format!("apply_rejected={c}"), String::new()),
-                    Applied::Harness(_) => unreachable!(),
+                    Applied::Harness(_) | Applied::TxDecodeRejected(_) => unreachable!(),
                 };
                 let mut parts = vec![v_class.clone(), apply_note.clone(), state_digest];
                 parts.extend(pre.digest_lines());
