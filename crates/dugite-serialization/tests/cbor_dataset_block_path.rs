@@ -170,8 +170,12 @@ fn run(rule: &str, known_over_acceptance: &[&str], decode: &dyn Fn(&[u8]) -> Res
 /// string, and `decodeBytes` refuses one below decoder version 12 (`Decoder.hs:355-372` at
 /// cardano-ledger-binary 1.9.0.0). A Conway header decodes at version 9, so Haskell refuses
 /// those bytes there and dugite now does as well.
+///
+/// `manual-invalid/auxiliary-data-key-past-transaction-index` left this list when the block
+/// decoder started to range-check the auxiliary-data key against the transaction count
+/// (index 65536 against a one-transaction block: "Auxiliarydata index is not in the range:
+/// 0 .. 0 (got 65536)"), the in-range block indices of the Haskell block decoder.
 const BLOCK_OVER_ACCEPTED: &[&str] = &[
-    "manual-invalid/auxiliary-data-key-past-transaction-index.input.cbor",
     "manual-invalid/invalid-transactions-repeated.input.cbor",
     "manual-invalid/invalid-transactions-unsorted.input.cbor",
 ];
@@ -311,7 +315,10 @@ fn dataset_network_id_in_tx_body() {
 fn dataset_babbage_transaction_output() {
     run(
         "babbage_transaction_output",
-        &["manual-invalid/arity-few-1-entries.input.cbor"],
+        // `manual-invalid/arity-few-1-entries` left this list when a map-form output started to
+        // require its value (key 1): the sample is `{0: address}` and now fails with
+        // "tx_output: missing value (key 1)", as the Haskell decoder does.
+        &[],
         &|b| {
             decode_transaction_output(6, b)
                 .map(|_| ())
