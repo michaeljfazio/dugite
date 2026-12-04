@@ -129,9 +129,15 @@ pub enum Applied {
     /// `apply_block` returned an error; its class. This is dugite refusing the
     /// block, which is a verdict.
     Rejected(String),
-    /// The harness could not run the signal (decode failure, panic). Never a
-    /// verdict: it is neither a match nor a recordable divergence.
+    /// The harness could not run the signal (panic). Never a verdict: it is
+    /// neither a match nor a recordable divergence.
     Harness(String),
+    /// dugite's WIRE decoder refused the transaction. This is not a harness
+    /// fault by itself, but it is not a verdict either: `replay` turns it into
+    /// [`Verdict::DecodeReject`](super::replay::Verdict::DecodeReject) only where
+    /// Haskell rejected the signal, and into a harness error where Haskell
+    /// accepted it (a dugite false reject). The decode error's text.
+    TxDecodeRejected(String),
 }
 
 /// dugite's validator verdict for a transaction, with its error list.
@@ -182,7 +188,7 @@ pub fn apply_ledger(mut state: LedgerState, vec: &ImpVector, env_slot: Option<u6
         Err(e) => {
             return LedgerRun {
                 validator: None,
-                applied: Applied::Harness(format!("TxDecodeFailed: {e}")),
+                applied: Applied::TxDecodeRejected(e.to_string()),
             }
         }
     };

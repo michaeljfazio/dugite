@@ -28,7 +28,9 @@ use std::sync::Arc;
 
 use dugite_conformance::upstream::fixtures;
 use dugite_conformance::upstream::ledger_rules_replay::compare::compare_projections;
-use dugite_conformance::upstream::ledger_rules_replay::expected::{gate, Expected, Gate};
+use dugite_conformance::upstream::ledger_rules_replay::expected::{
+    entry_for, gate, Expected, Gate, DECODE_REJECT_VECTORS,
+};
 use dugite_conformance::upstream::ledger_rules_replay::imp_state::RuleKind;
 use dugite_conformance::upstream::ledger_rules_replay::project::{from_dugite, Scope};
 use dugite_conformance::upstream::ledger_rules_replay::replay::{
@@ -493,12 +495,36 @@ fn accept_reject_axis_goes_red() {
         other => panic!("agreed rejection given a st_out was not a divergence: {other:?}"),
     }
 
-    // 4. An undecodable signal is a harness error, never a "both reject" match.
+    // 4. An undecodable signal is never a "both reject" match, and is never recordable
+    //    in general: where Haskell rejected, the replay says `DecodeReject` and the gate
+    //    turns it into a harness error for any vector not named in
+    //    `DECODE_REJECT_VECTORS`, even if the file carries an entry for it; where Haskell
+    //    accepted, the replay itself says harness error.
     let mut v = copy(&agreed);
+    v.sig_cbor = vec![0xff, 0x00];
+    let observed = match replay_vector(&v).expect("replayed").verdict {
+        Verdict::DecodeReject(o) => o,
+        other => panic!(
+            "undecodable signal on a Haskell-rejected vector was not a DecodeReject: {other:?}"
+        ),
+    };
+    let recorded_anyway =
+        Expected::parse(&format!("# corpus: t\nLEDGER/test_1\t{observed}\t-\n")).unwrap();
+    assert!(matches!(
+        gate(
+            &recorded_anyway,
+            "LEDGER/test_1",
+            &Verdict::DecodeReject(observed.clone())
+        ),
+        Gate::HarnessError(_)
+    ));
+    let mut v = copy(&accepted);
     v.sig_cbor = vec![0xff, 0x00];
     match replay_vector(&v).expect("replayed").verdict {
         Verdict::HarnessError(_) => {}
-        other => panic!("undecodable signal was not a harness error: {other:?}"),
+        other => panic!(
+            "undecodable signal on a Haskell-accepted vector was not a harness error: {other:?}"
+        ),
     }
 
     // 5. The gate rejects a recorded agreed-rejection that now matches, and a
@@ -525,6 +551,106 @@ fn accept_reject_axis_goes_red() {
     ));
     assert!(matches!(
         gate(&exp, "LEDGER/test_1", &Verdict::Match),
+        Gate::NowMatches { .. }
+    ));
+}
+
+/// The recordable decode rejection (`expected.rs`, `DECODE_REJECT_VECTORS`) is an
+/// explicit, per-vector exception and nothing more:
+///
+/// * (a) an unrecorded decode failure is a harness error, never a verdict;
+/// * (b) a decode failure on a vector Haskell ACCEPTED is a dugite false reject: a
+///   harness error that no entry can record, listed id or not;
+/// * (c) a recorded `DECODE_REJECT` whose vector now decodes fails the gate.
+#[test]
+fn decode_reject_is_an_explicit_recorded_exception_only() {
+    let Some(dir) = fixtures_dir() else { return };
+    let accepted = matching_ledger_vector(&dir);
+    let agreed = agreed_reject_vector(&dir);
+    let listed = DECODE_REJECT_VECTORS[0];
+
+    // The undecodable signal, on a vector Haskell rejected.
+    let mut undecodable_rejected = copy(&agreed);
+    undecodable_rejected.sig_cbor = vec![0xff, 0x00];
+    let observed = match replay_vector(&undecodable_rejected)
+        .expect("replayed")
+        .verdict
+    {
+        Verdict::DecodeReject(o) => o,
+        other => panic!("not a DecodeReject: {other:?}"),
+    };
+    assert!(
+        observed.starts_with("DECODE_REJECT tx-decode="),
+        "{observed}"
+    );
+    let rec = |id: &str, o: &str| Expected::parse(&format!("# corpus: t\n{id}\t{o}\t-\n")).unwrap();
+
+    // (a) listed but unrecorded: fails (unknown). Unlisted: a harness error, recorded or not.
+    assert!(matches!(
+        gate(
+            &Expected::default(),
+            listed,
+            &Verdict::DecodeReject(observed.clone())
+        ),
+        Gate::Unknown { .. }
+    ));
+    assert!(matches!(
+        gate(
+            &Expected::default(),
+            "LEDGER/test_1",
+            &Verdict::DecodeReject(observed.clone())
+        ),
+        Gate::HarnessError(_)
+    ));
+    // ...and the regeneration path refuses to record it.
+    assert!(entry_for("LEDGER/test_1", &Verdict::DecodeReject(observed.clone())).is_err());
+    // Recorded for the listed vector: passes, and a changed decode error fails.
+    assert_eq!(
+        gate(
+            &rec(listed, &observed),
+            listed,
+            &Verdict::DecodeReject(observed.clone())
+        ),
+        Gate::Ok
+    );
+    assert!(matches!(
+        gate(
+            &rec(listed, &observed),
+            listed,
+            &Verdict::DecodeReject(format!("{observed}x"))
+        ),
+        Gate::Changed { .. }
+    ));
+
+    // (b) the same undecodable signal on a vector Haskell ACCEPTED: a harness error from
+    // the replay itself, which no entry (listed id, matching text) turns into a pass.
+    let mut undecodable_accepted = copy(&accepted);
+    undecodable_accepted.sig_cbor = vec![0xff, 0x00];
+    let verdict = replay_vector(&undecodable_accepted)
+        .expect("replayed")
+        .verdict;
+    let Verdict::HarnessError(msg) = &verdict else {
+        panic!(
+            "a decode failure on a Haskell-accepted vector was not a harness error: {verdict:?}"
+        );
+    };
+    assert!(msg.contains("Haskell accepted"), "{msg}");
+    assert!(matches!(
+        gate(&rec(listed, &observed), listed, &verdict),
+        Gate::HarnessError(_)
+    ));
+    assert!(entry_for(listed, &verdict).is_err());
+
+    // (c) a recorded DECODE_REJECT whose vector now decodes: the replay no longer says
+    // DecodeReject, so the entry differs (or the vector now matches) and the gate fails.
+    let now_decodes = replay_vector(&agreed).expect("replayed").verdict;
+    assert!(matches!(now_decodes, Verdict::AgreedReject(_)));
+    assert!(matches!(
+        gate(&rec(listed, &observed), listed, &now_decodes),
+        Gate::Changed { .. }
+    ));
+    assert!(matches!(
+        gate(&rec(listed, &observed), listed, &Verdict::Match),
         Gate::NowMatches { .. }
     ));
 }

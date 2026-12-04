@@ -7,9 +7,10 @@
 //! be bound to the manifest's corpus tag, and contain no harness-error entry.
 
 use dugite_conformance::upstream::ledger_rules_replay::expected::{
-    entry_for, gate, issue_for, manifest_tag, pinned_counts, Entry, Expected, Gate, ISSUE_TITLES,
+    entry_for, gate, issue_for, manifest_tag, pinned_counts, Entry, Expected, Gate,
+    DECODE_REJECT_VECTORS, ISSUE_TITLES,
 };
-use dugite_conformance::upstream::ledger_rules_replay::replay::Verdict;
+use dugite_conformance::upstream::ledger_rules_replay::replay::{decode_reject_observed, Verdict};
 
 fn exp(entries: &[(&str, &str, &str)]) -> Expected {
     Expected {
@@ -317,4 +318,121 @@ fn a_corpus_count_is_pinned_for_the_manifest_tag() {
     let (ledger, newepoch) = pinned_counts(&manifest_tag().unwrap())
         .expect("vector counts must be pinned for the corpus manifest.toml names");
     assert!(ledger > 0 && newepoch > 0);
+}
+
+// ── DECODE_REJECT: the Haskell wire decoder's refusal, an explicit per-vector exception ──
+
+const LISTED: &str = "LEDGER/test_6004";
+
+fn decode_obs(msg: &str) -> String {
+    decode_reject_observed(msg)
+}
+
+#[test]
+fn a_decode_rejection_is_judged_only_for_a_listed_and_recorded_vector() {
+    assert!(DECODE_REJECT_VECTORS.contains(&LISTED));
+    let o = decode_obs("Protocol version 13 exceeds the maximum expected version of 12");
+    let v = Verdict::DecodeReject(o.clone());
+    // listed and recorded: ok
+    assert_eq!(gate(&exp(&[(LISTED, &o, "-")]), LISTED, &v), Gate::Ok);
+    // listed, not recorded: unknown (the file is the reviewed record)
+    assert!(matches!(gate(&exp(&[]), LISTED, &v), Gate::Unknown { .. }));
+    // a changed decode error: changed
+    let changed = Verdict::DecodeReject(decode_obs("some other decode error"));
+    assert!(matches!(
+        gate(&exp(&[(LISTED, &o, "-")]), LISTED, &changed),
+        Gate::Changed { .. }
+    ));
+    // not listed: a harness error, whether or not the file has an entry for it
+    for e in [exp(&[]), exp(&[("LEDGER/test_1", &o, "-")])] {
+        assert!(matches!(
+            gate(&e, "LEDGER/test_1", &v),
+            Gate::HarnessError(_)
+        ));
+    }
+}
+
+#[test]
+fn a_recorded_decode_rejection_that_now_decodes_fails_the_gate() {
+    let o = decode_obs("x");
+    let e = exp(&[(LISTED, &o, "-")]);
+    assert!(matches!(
+        gate(&e, LISTED, &Verdict::Match),
+        Gate::NowMatches { .. }
+    ));
+    for v in [
+        Verdict::AgreedReject("AGREED_REJECT validator=A".into()),
+        Verdict::Diverges("STATE_MISMATCH post=x pre=none #a".into()),
+    ] {
+        assert!(
+            matches!(gate(&e, LISTED, &v), Gate::Changed { .. }),
+            "{v:?}"
+        );
+    }
+    // ...and the harness error stays one
+    assert!(matches!(
+        gate(&e, LISTED, &Verdict::HarnessError("boom".into())),
+        Gate::HarnessError(_)
+    ));
+}
+
+#[test]
+fn regeneration_records_a_decode_rejection_only_for_a_listed_vector() {
+    let v = Verdict::DecodeReject(decode_obs("x"));
+    assert!(entry_for("LEDGER/test_1", &v).is_err());
+    let e = entry_for(LISTED, &v).unwrap().unwrap();
+    assert_eq!(e.issue, "-");
+    assert!(e.observed.starts_with("DECODE_REJECT tx-decode=x #"));
+    assert_eq!(issue_for(LISTED, &e.observed), Ok(None));
+}
+
+#[test]
+fn a_decode_rejection_entry_has_no_issue_and_round_trips() {
+    let o = decode_obs("x");
+    assert!(Expected::parse(&format!("A/test_1\t{o}\t-\n")).is_ok());
+    assert!(Expected::parse(&format!("# issue #1: t1\nA/test_1\t{o}\t#1\n")).is_err());
+    let e = exp(&[(LISTED, &o, "-")]);
+    assert_eq!(Expected::parse(&e.render()).unwrap().entries, e.entries);
+}
+
+#[test]
+fn the_decode_error_text_is_one_line_and_digested() {
+    let a = decode_obs("line one\n\tline #two");
+    assert!(!a.contains('\n') && !a.contains('\t'), "{a}");
+    // exactly one `#`: the digest separator
+    assert_eq!(a.matches('#').count(), 1, "{a}");
+    assert_ne!(decode_obs("a"), decode_obs("b"));
+    assert_eq!(decode_obs("a"), decode_obs("a"));
+    // text that differs only in a character the flattening changes still differs
+    assert_ne!(decode_obs("a#b"), decode_obs("a?b"));
+}
+
+#[test]
+fn the_committed_file_records_exactly_the_listed_decode_rejections() {
+    let e = Expected::load().unwrap();
+    for (id, ent) in &e.entries {
+        if ent.observed.starts_with("DECODE_REJECT") {
+            assert!(
+                DECODE_REJECT_VECTORS.contains(&id.as_str()),
+                "{id}: a DECODE_REJECT entry for a vector that is not listed"
+            );
+        }
+    }
+    for id in DECODE_REJECT_VECTORS {
+        let ent = e
+            .entries
+            .get(*id)
+            .unwrap_or_else(|| panic!("{id}: listed in DECODE_REJECT_VECTORS but not recorded"));
+        assert!(ent.observed.starts_with("DECODE_REJECT tx-decode="), "{id}");
+    }
+}
+
+#[test]
+fn the_committed_file_is_exactly_what_the_suite_renders() {
+    // A hand edit (or a stale header) would otherwise only surface at the next regeneration.
+    let text = std::fs::read_to_string(
+        dugite_conformance::upstream::ledger_rules_replay::expected::expected_path(),
+    )
+    .unwrap();
+    assert_eq!(Expected::parse(&text).unwrap().render(), text);
 }

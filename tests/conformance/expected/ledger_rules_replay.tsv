@@ -1,7 +1,11 @@
 # Vectors on which dugite does not simply match Haskell, among the replayed ImpSpec rules.
 # One `<vector id><TAB><observed result><TAB><issue>` per line. The gate fails on an unknown id,
 # on an entry that now matches (delete it), on a changed observed result, on a stale id and on
-# an entry without an issue. Regenerate only to RECORD a reviewed change (see expected.rs).
+# an entry without an issue. A DECODE_REJECT is the Haskell wire decoder's refusal, which dugite
+# shares; only the vectors named in expected.rs may carry one (cardano-ledger rev
+# 95b369053fd32422695a81fb7d5289d6dd35eee2: Cardano/Ledger/BaseTypes.hs L247-264 decodeProtVer,
+# used by the HardForkInitiation decoder, Conway/Governance/Procedures.hs L946-965).
+# Regenerate only to RECORD a reviewed change (see expected.rs).
 # corpus: conformance-corpus-v20261128-084556
 # issue #1132: ledger: Haskell snapshot import drops cgsDRepPulsingState, so nothing ratifies at the first Conway boundary after import
 # issue #1133: ledger: Haskell snapshot import drops cgsFuturePParams
@@ -125,12 +129,6 @@ LEDGER/test_5666	AGREED_REJECT validator=InvalidPrevGovActionId pre=none #e719ef
 LEDGER/test_5672	AGREED_REJECT validator=InvalidPrevGovActionId pre=none #8aa379ffd015	-
 LEDGER/test_5681	AGREED_REJECT validator=InvalidPrevGovActionId pre=none #e6a3e3de339c	-
 
-# 4 vector(s), issue -: AGREED_REJECT validator=ProposalCantFollow pre=none
-LEDGER/test_5990	AGREED_REJECT validator=ProposalCantFollow pre=none #3c6228790dd6	-
-LEDGER/test_6002	AGREED_REJECT validator=ProposalCantFollow pre=none #7771aa8bbb9c	-
-LEDGER/test_6004	AGREED_REJECT validator=ProposalCantFollow pre=none #5f717f320533	-
-LEDGER/test_6008	AGREED_REJECT validator=ProposalCantFollow pre=none #5f717f320533	-
-
 # 4 vector(s), issue #1132: STATE_MISMATCH post=dstate:acct/*,gov:committee/member/*,gov:committee/threshold,gov:proposal/*,gov:proposal/order/*,gov:root/committee,gov:vote/*/drep/*,gov:vote/*/pool/* pre=inputs:drep_pulsing_state,inputs:nes_ru
 NEWEPOCH/test_7300	STATE_MISMATCH post=dstate:acct/*,gov:committee/member/*,gov:committee/threshold,gov:proposal/*,gov:proposal/order/*,gov:root/committee,gov:vote/*/drep/*,gov:vote/*/pool/* pre=inputs:drep_pulsing_state,inputs:nes_ru #9d5ff59ed76b	#1132
 NEWEPOCH/test_7382	STATE_MISMATCH post=dstate:acct/*,gov:committee/member/*,gov:committee/threshold,gov:proposal/*,gov:proposal/order/*,gov:root/committee,gov:vote/*/drep/*,gov:vote/*/pool/* pre=inputs:drep_pulsing_state,inputs:nes_ru #db7b27dd56a0	#1132
@@ -205,6 +203,10 @@ LEDGER/test_5941	AGREED_REJECT validator=InvalidGuardrailsScriptHash pre=none #7
 LEDGER/test_7808	AGREED_REJECT validator=NativeScriptFailed pre=none #8b6a3af4e119	-
 LEDGER/test_7811	AGREED_REJECT validator=NativeScriptFailed pre=none #8b6a3af4e119	-
 
+# 2 vector(s), issue -: AGREED_REJECT validator=ProposalCantFollow pre=none
+LEDGER/test_5990	AGREED_REJECT validator=ProposalCantFollow pre=none #3c6228790dd6	-
+LEDGER/test_6002	AGREED_REJECT validator=ProposalCantFollow pre=none #7771aa8bbb9c	-
+
 # 2 vector(s), issue -: AGREED_REJECT validator=UnelectedCommitteeVoters pre=none
 LEDGER/test_6145	AGREED_REJECT validator=UnelectedCommitteeVoters pre=none #14743a65fe25	-
 LEDGER/test_6573	AGREED_REJECT validator=UnelectedCommitteeVoters pre=none #92aefad5cfc4	-
@@ -224,6 +226,10 @@ LEDGER/test_5884	AGREED_REJECT validator=VotersDoNotExist pre=none #05bd0bb29ca1
 # 2 vector(s), issue -: AGREED_REJECT validator=WdrlNotDelegatedToDRep pre=none
 LEDGER/test_6508	AGREED_REJECT validator=WdrlNotDelegatedToDRep pre=none #366d20e3947c	-
 LEDGER/test_6521	AGREED_REJECT validator=WdrlNotDelegatedToDRep pre=none #366d20e3947c	-
+
+# 2 vector(s), issue -: DECODE_REJECT tx-decode=CBOR decoding error: Protocol version 13 exceeds the maximum expected version of 12
+LEDGER/test_6004	DECODE_REJECT tx-decode=CBOR decoding error: Protocol version 13 exceeds the maximum expected version of 12 #ebfa9a2b2968	-
+LEDGER/test_6008	DECODE_REJECT tx-decode=CBOR decoding error: Protocol version 13 exceeds the maximum expected version of 12 #ebfa9a2b2968	-
 
 # 2 vector(s), issue #1132,#1134: STATE_MISMATCH post=dstate:acct/*,gov:committee/member/*,gov:committee/present,gov:committee/threshold,gov:proposal/*,gov:proposal/order/*,gov:root/committee,gov:vote/*/drep/*,gov:vote/*/pool/*,vstate:cc/*,vstate:dormant_epochs pre=inputs:drep_pulsing_state,inputs:nes_ru
 NEWEPOCH/test_6743	STATE_MISMATCH post=dstate:acct/*,gov:committee/member/*,gov:committee/present,gov:committee/threshold,gov:proposal/*,gov:proposal/order/*,gov:root/committee,gov:vote/*/drep/*,gov:vote/*/pool/*,vstate:cc/*,vstate:dormant_epochs pre=inputs:drep_pulsing_state,inputs:nes_ru #3d803dc64a23	#1132,#1134
