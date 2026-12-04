@@ -837,7 +837,11 @@ fn decode_sub_transactions(
         }
 
         // 2. Witness set — the sub-tx's OWN, independent of the parent's.
-        sub.witness_set = decode_conway_witness_set(r, Era::Dijkstra)?;
+        // Keep the witness set's raw bytes: Haskell hashes a native script over
+        // its original bytes, which a re-encode need not reproduce.
+        let wits_raw = KeepRaw::parse_with(r, |r| decode_conway_witness_set(r, Era::Dijkstra))?;
+        sub.raw_witness_cbor = Some(wits_raw.raw.to_vec());
+        sub.witness_set = wits_raw.value;
 
         // 3. Auxiliary data — StrictMaybe: null, or a value.
         sub.auxiliary_data = {

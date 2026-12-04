@@ -486,28 +486,31 @@ pub(crate) fn native_scripts_provided(
 }
 
 /// The native scripts a Dijkstra transaction's sub-transactions provide to the
-/// top level. These are ONLY the native reference scripts on each
-/// sub-transaction's spending and reference inputs. Each one is hashed over its
-/// original bytes, the memo bytes the script itself carries (#1275). Empty before Dijkstra,
-/// even when a hand-built transaction carries sub-transactions.
+/// top level: the native reference scripts on each sub-transaction's spending
+/// and reference inputs, and the native scripts in each sub-transaction's
+/// witness set. A reference script is hashed over the original bytes it
+/// carries (#1275); a witness script over the original span of the
+/// sub-transaction's raw witness-set CBOR (#1289). Empty before Dijkstra, even
+/// when a hand-built transaction carries sub-transactions.
 ///
 /// Haskell's `getDijkstraScriptsProvided`
 /// (`eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/UTxO.hs:153-172`) provides
 /// more than this. The rest is left out on purpose, failing closed:
 ///
-/// - Sub-transaction WITNESS scripts (#1289). A sub-transaction keeps no raw
-///   witness CBOR, so dugite could hash its witness native scripts only over a
-///   re-encode, whereas Haskell hashes `originalBytes`. Both decoders accept a
-///   non-canonical (e.g. indefinite-length) native script, and its re-encode
-///   differs from the original. So a spender could supply a non-canonical S'
-///   for an input locked by hash(canonical S). Haskell finds hash(S') and
-///   rejects with MissingScriptWitnesses; a re-encode finds hash(S) and would
-///   accept. Leaving these scripts out turns a canonical sub-tx witness script
-///   into a false rejection until #1289 keeps the original bytes.
 /// - Sub-transaction PLUTUS scripts, for a TOP-level need. The top-level Plutus pipeline
 ///   (script versions, redeemer purposes, the has-Plutus gate) reads only
 ///   top-level scripts. Counting them would accept a Plutus-locked input with
 ///   no redeemer and no execution.
+///
+/// A witness script must be hashed over its ORIGINAL bytes because Haskell's
+/// `hashScript` is `hashWith (\x -> scriptPrefixTag x <> originalBytes x)`
+/// (`libs/cardano-ledger-core/src/Cardano/Ledger/Core.hs:615-619`,
+/// cardano-ledger 95b369053fd3) and `DijkstraNativeScript` is a `MemoBytes`
+/// (`Dijkstra/Scripts.hs:327`). Both decoders accept a non-canonical (e.g.
+/// indefinite-length) native script, and its re-encode differs from the
+/// original. A spender who supplies a non-canonical S' for an input locked by
+/// hash(canonical S) gets `hash(S')` in Haskell, which does not satisfy the
+/// lock; a re-encode would find hash(S) and accept.
 pub(crate) fn sub_tx_native_scripts_provided(
     tx: &Transaction,
     utxo_set: &dyn UtxoLookup,
@@ -530,6 +533,9 @@ pub(crate) fn sub_tx_native_scripts_provided(
                     provided.entry(hash).or_insert_with(|| ns.clone());
                 }
             }
+        }
+        for (hash, ns) in super::scripts::sub_tx_witness_native_hashes(sub) {
+            provided.entry(hash).or_insert_with(|| ns.clone());
         }
     }
     provided
@@ -644,9 +650,10 @@ pub(crate) fn sub_txs_script_hashes_needed(
 /// `foldMap (Map.keysSet . (^. witsTxL . scriptTxWitsL)) subTxs` half of
 /// `witnessScripts` (`Dijkstra/Rules/Utxow.hs:253-255`). Empty before Dijkstra.
 ///
-/// A native script is hashed over a RE-ENCODE: a sub-transaction keeps no raw
-/// witness CBOR (#1289), whereas Haskell hashes `originalBytes`. The two agree
-/// for every canonically encoded script.
+/// A native script is hashed over its ORIGINAL bytes, recovered from the raw
+/// witness-set CBOR the decoder kept on the sub-transaction (#1289), as Haskell
+/// hashes `originalBytes`; an in-memory sub-transaction falls back to a
+/// re-encode.
 pub(crate) fn sub_txs_witness_script_hashes(tx: &Transaction) -> HashSet<Hash28> {
     let mut hashes = HashSet::new();
     if tx.era < Era::Dijkstra {
@@ -654,8 +661,8 @@ pub(crate) fn sub_txs_witness_script_hashes(tx: &Transaction) -> HashSet<Hash28>
     }
     for sub in &tx.body.sub_transactions {
         let ws = &sub.witness_set;
-        for ns in &ws.native_scripts {
-            hashes.insert(super::scripts::native_script_hash(ns, None));
+        for (hash, _) in super::scripts::sub_tx_witness_native_hashes(sub) {
+            hashes.insert(hash);
         }
         for s in &ws.plutus_v1_scripts {
             hashes.insert(dugite_primitives::hash::blake2b_224_tagged(1, s));
@@ -706,23 +713,15 @@ pub(crate) fn sub_txs_reference_script_hashes(
 /// sibling) supplies for a sub-transaction's need is evaluated at the sub
 /// level, against the sub-transaction's own signers, interval and guards.
 ///
-/// This is [`native_scripts_provided`] for the parent (its witness set over the
-/// original bytes, its reference scripts, every sub-transaction's native
-/// reference scripts) plus every sub-transaction's witness native scripts,
-/// hashed over a re-encode (#1289).
+/// This is [`native_scripts_provided`]: the parent's witness set over its
+/// original bytes, its reference scripts, and every sub-transaction's native
+/// reference and witness scripts, the latter over their original bytes too
+/// (#1289).
 pub(crate) fn dijkstra_sub_level_native_scripts_provided(
     tx: &Transaction,
     utxo_set: &dyn UtxoLookup,
 ) -> BTreeMap<Hash28, NativeScript> {
-    let mut provided = native_scripts_provided(tx, utxo_set);
-    for sub in &tx.body.sub_transactions {
-        for ns in &sub.witness_set.native_scripts {
-            provided
-                .entry(super::scripts::native_script_hash(ns, None))
-                .or_insert_with(|| ns.clone());
-        }
-    }
-    provided
+    native_scripts_provided(tx, utxo_set)
 }
 
 /// The hashes of every PLUTUS script a Dijkstra transaction provides at any
@@ -3319,8 +3318,8 @@ pub(super) fn run_phase1_rules(
         // per purpose above; this adds every hash only a sub-transaction needs.
         //
         // Provided here is everything Haskell's `refScripts ∪ witnessScripts`
-        // holds, with a sub-transaction's witness NATIVE script hashed over a
-        // re-encode (#1289). A sub-transaction's PLUTUS script satisfies the
+        // holds, with a sub-transaction's witness NATIVE script hashed over its
+        // original bytes (#1289). A sub-transaction's PLUTUS script satisfies the
         // need here as in Haskell; `apply_sub_transactions` then refuses the
         // sub-transaction, because dugite does not run sub-transaction Plutus.
         if tx.era >= Era::Dijkstra && !body.sub_transactions.is_empty() {

@@ -250,6 +250,47 @@ pub(crate) fn witness_native_original_bytes(tx: &Transaction) -> Option<Vec<Vec<
         .and_then(|raw| dugite_serialization::witness_native_script_original_bytes(raw, tx.era))
 }
 
+/// [`witness_native_original_bytes`] for a Dijkstra sub-transaction's own
+/// witness set, from the raw witness-set CBOR the decoder kept on it. `None`
+/// for an in-memory sub-transaction (no raw bytes), which falls back to a
+/// re-encode.
+pub(crate) fn sub_tx_witness_native_original_bytes(
+    sub: &dugite_primitives::transaction::SubTransaction,
+) -> Option<Vec<Vec<u8>>> {
+    if sub.witness_set.native_scripts.is_empty() {
+        return None;
+    }
+    sub.raw_witness_cbor.as_deref().and_then(|raw| {
+        dugite_serialization::witness_native_script_original_bytes(
+            raw,
+            dugite_primitives::era::Era::Dijkstra,
+        )
+    })
+}
+
+/// The hash of each native script in a sub-transaction's witness set, each over
+/// its ORIGINAL bytes (`hashScript`, `Core.hs`, cardano-ledger 95b369053fd3),
+/// paired with the script, in witness-set order.
+///
+/// A raw span count that disagrees with the decoded script count means the raw
+/// bytes do not describe this witness set; fall back to re-encodes for ALL of
+/// them rather than mis-pair a span with a script.
+pub(crate) fn sub_tx_witness_native_hashes(
+    sub: &dugite_primitives::transaction::SubTransaction,
+) -> Vec<(Hash28, &NativeScript)> {
+    let raws = sub_tx_witness_native_original_bytes(sub)
+        .filter(|v| v.len() == sub.witness_set.native_scripts.len());
+    sub.witness_set
+        .native_scripts
+        .iter()
+        .enumerate()
+        .map(|(i, ns)| {
+            let original = raws.as_ref().map(|v| v[i].as_slice());
+            (native_script_hash(ns, original), ns)
+        })
+        .collect()
+}
+
 pub(crate) fn native_script_hash(ns: &NativeScript, original: Option<&[u8]>) -> Hash28 {
     let reencoded;
     let script_cbor: &[u8] = match original {
@@ -382,15 +423,17 @@ pub(crate) fn collect_available_script_hashes(
     // because the missing-scripts check is aggregated across levels
     // (`witnessScripts` and `allRefScriptInputs`,
     // `eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/Rules/Utxow.hs:251-266`,
-    // cardano-ledger f649f975). Only the native REFERENCE scripts on
-    // sub-transaction inputs are counted, and each is hashed over its original
-    // bytes. Two kinds of script are left out, so both fail closed:
+    // cardano-ledger f649f975). The native REFERENCE scripts on sub-transaction
+    // inputs and the native WITNESS scripts of each sub-transaction are
+    // counted, each hashed over its original bytes. One kind of script is left
+    // out, so it fails closed:
     // - Sub-tx Plutus scripts, for a top-level need. Haskell requires a redeemer for, and runs,
     //   every needed Plutus script (`hasExactSetOfRedeemers`, `Rules/Utxow.hs:275`),
     //   but Dugite's Plutus pipeline reads top-level scripts only. Counting one
     //   would let a Plutus-locked input through with no redeemer and no execution.
-    // - Sub-tx witness scripts (#1289). They could be hashed only over a re-encode,
-    //   so a non-canonical script would be accepted where Haskell rejects it.
+    // Sub-tx witness NATIVE scripts count too (#1289), each hashed over the
+    // original bytes the decoder kept for the sub-tx's witness set, so a
+    // non-canonical script provides its own hash and not the canonical one.
     // The helper is empty before Dijkstra.
     hashes.extend(super::phase1::sub_tx_native_scripts_provided(tx, utxo_set).into_keys());
 

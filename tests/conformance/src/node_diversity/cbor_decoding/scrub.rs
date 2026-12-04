@@ -35,6 +35,7 @@ pub const PRESERVED_BYTES_FIELDS: &[(&str, &str)] = &[
     ("Transaction", "raw_body_cbor"),
     ("Transaction", "raw_witness_cbor"),
     ("SubTransaction", "raw_body_cbor"),
+    ("SubTransaction", "raw_witness_cbor"),
     ("TransactionWitnessSet", "raw_redeemers_cbor"),
     ("TransactionWitnessSet", "raw_plutus_data_cbor"),
     ("TransactionWitnessSet", "original_script_data_hash"),
@@ -309,6 +310,9 @@ impl Scrub for SubTransaction {
         if self.raw_body_cbor.take().is_some() {
             found.push("SubTransaction.raw_body_cbor");
         }
+        if self.raw_witness_cbor.take().is_some() {
+            found.push("SubTransaction.raw_witness_cbor");
+        }
         for o in &mut self.outputs {
             found.extend(o.scrub());
         }
@@ -322,6 +326,9 @@ impl Scrub for SubTransaction {
         let mut found = Vec::new();
         if self.raw_body_cbor.is_some() {
             found.push("SubTransaction.raw_body_cbor");
+        }
+        if self.raw_witness_cbor.is_some() {
+            found.push("SubTransaction.raw_witness_cbor");
         }
         for o in &self.outputs {
             found.extend(o.populated());
