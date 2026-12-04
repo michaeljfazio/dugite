@@ -212,7 +212,8 @@ pub fn datum_option(bytes: &[u8]) -> Res<OutputDatum> {
 
 /// `script_ref = #6.24(bytes .cbor script)`.
 pub fn script_ref(bytes: &[u8]) -> Res<ScriptRef> {
-    whole(bytes, |r| conway::read_script_ref(r, Era::Conway))
+    let era = RULE_ERA.with(std::cell::Cell::get).unwrap_or(Era::Conway);
+    whole(bytes, |r| conway::read_script_ref(r, era))
 }
 
 /// A `script` (`[script_type, script]`).  The production decoder reads it inside the
@@ -313,7 +314,8 @@ pub fn account_balance_intervals(bytes: &[u8]) -> Res<Vec<(Credential, AccountBa
 // ── scripts, data, redeemers, auxiliary data ────────────────────────────────────────────────
 
 pub fn native_script(bytes: &[u8]) -> Res<NativeScript> {
-    conway::decode_native_script_cbor(bytes)
+    let era = RULE_ERA.with(std::cell::Cell::get).unwrap_or(Era::Conway);
+    conway::decode_native_script_cbor_for_era(bytes, era)
 }
 
 pub fn plutus_data(bytes: &[u8]) -> Res<PlutusData> {

@@ -982,6 +982,44 @@ impl<'b> Reader<'b> {
             .map_err(|e| SerializationError::CborDecode(format!("bytes: {e}")))
     }
 
+    /// The decoder version from which Haskell's `decodeBytes` / `decodeString` also accept an
+    /// indefinite-length (chunked) string:
+    /// `ifDecoderVersionAtLeast (natVersion @12) decodeBytesDefOrIndef decodeBytesDefinite`
+    /// (`Cardano.Ledger.Binary.Decoding.Decoder`, `decodeBytes`, and the same shape for
+    /// `decodeString`).  Below it a chunked string is refused, exactly as cborg's plain
+    /// `decodeBytes` does.
+    pub(crate) const CHUNKED_STRING_VERSION: u8 = 12;
+
+    /// Haskell's `decodeBytes`: a definite byte string as a zero-copy slice of the buffer, or,
+    /// from decoder version [`Self::CHUNKED_STRING_VERSION`], an indefinite one with its chunks
+    /// concatenated in wire order (`decodeBytesIndefLen`; each chunk must itself be a definite
+    /// byte string).  Below that version an indefinite string is refused.
+    ///
+    /// The indefinite arm is an owned copy, NOT a slice of the original bytes.  Anything that
+    /// must be hashed over wire bytes (a transaction id, a script hash) hashes the enclosing
+    /// item's original bytes, never this value.
+    pub fn read_bytes_cow(&mut self) -> Result<std::borrow::Cow<'b, [u8]>, SerializationError> {
+        if self.decoder_version >= Self::CHUNKED_STRING_VERSION
+            && self.peek_major()? == Type::BytesIndef
+        {
+            return Ok(std::borrow::Cow::Owned(self.read_indef_bytes()?));
+        }
+        Ok(std::borrow::Cow::Borrowed(self.read_bytes()?))
+    }
+
+    /// Haskell's `decodeString`: a definite text string as a zero-copy `&str`, or, from decoder
+    /// version [`Self::CHUNKED_STRING_VERSION`], an indefinite one with its chunks concatenated
+    /// (`decodeStringIndefLen`; each chunk a definite text string).  Below that version an
+    /// indefinite string is refused.
+    pub fn read_str_cow(&mut self) -> Result<std::borrow::Cow<'b, str>, SerializationError> {
+        if self.decoder_version >= Self::CHUNKED_STRING_VERSION
+            && self.peek_major()? == Type::StringIndef
+        {
+            return Ok(std::borrow::Cow::Owned(self.read_str_owned()?));
+        }
+        Ok(std::borrow::Cow::Borrowed(self.read_str()?))
+    }
+
     /// Read a CBOR byte string (definite or indefinite) and return an owned `Vec<u8>`.
     ///
     /// For definite-length strings this copies the bytes once.
@@ -1469,9 +1507,11 @@ impl<'b> Reader<'b> {
     ///
     /// Tag 24 wraps a byte string whose content is itself valid CBOR. Used in
     /// Cardano for `InlineDatum` and some governance fields.
-    pub fn read_embedded_cbor_bytes(&mut self) -> Result<&'b [u8], SerializationError> {
+    pub fn read_embedded_cbor_bytes(
+        &mut self,
+    ) -> Result<std::borrow::Cow<'b, [u8]>, SerializationError> {
         self.expect_tag(TAG_EMBEDDED_CBOR)?;
-        self.read_bytes()
+        self.read_bytes_cow()
     }
 }
 
@@ -2391,7 +2431,7 @@ mod tests {
         data.extend(cbor_bytes(&inner_cbor));
         let mut r = Reader::new(&data);
         let result = r.read_embedded_cbor_bytes().unwrap();
-        assert_eq!(result, &inner_cbor);
+        assert_eq!(&*result, &inner_cbor[..]);
     }
 
     // -----------------------------------------------------------------------

@@ -38,7 +38,7 @@ use std::collections::BTreeMap;
 /// `N` is the expected byte count, e.g. 28 or 32. Prefer the named aliases
 /// [`read_hash28`] and [`read_hash32`] for clarity.
 pub fn read_hash<'b, const N: usize>(r: &mut Reader<'b>) -> Result<Hash<N>, SerializationError> {
-    let bytes = r.read_bytes()?;
+    let bytes = r.read_bytes_cow()?;
     if bytes.len() != N {
         return Err(SerializationError::InvalidLength {
             expected: N,
@@ -46,12 +46,14 @@ pub fn read_hash<'b, const N: usize>(r: &mut Reader<'b>) -> Result<Hash<N>, Seri
         });
     }
     // SAFETY: we just verified bytes.len() == N.
-    let arr: [u8; N] = bytes
-        .try_into()
-        .map_err(|_| SerializationError::InvalidLength {
-            expected: N,
-            got: bytes.len(),
-        })?;
+    let arr: [u8; N] =
+        bytes
+            .as_ref()
+            .try_into()
+            .map_err(|_| SerializationError::InvalidLength {
+                expected: N,
+                got: bytes.len(),
+            })?;
     Ok(Hash::from_bytes(arr))
 }
 
