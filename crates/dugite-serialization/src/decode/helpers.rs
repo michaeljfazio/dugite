@@ -29,6 +29,48 @@ use dugite_primitives::value::Lovelace;
 use minicbor::data::Type;
 use std::collections::BTreeMap;
 
+/// `isMultiAssetSmallEnough` (`Mary/Value.hs:735-745`), checked by `decodeMultiAsset` at EVERY
+/// decoder version, on the map as decoded (after the pre-Conway zero pruning):
+/// `44 * (number of assets) + 28 * (number of policies) <= 65535`, so a value or a mint the
+/// compact representation cannot hold fails the decode ("MultiAsset is too big to compact").
+pub(crate) fn check_multiasset_small_enough<A, Q>(
+    policies: &BTreeMap<Hash28, BTreeMap<A, Q>>,
+) -> Result<(), SerializationError> {
+    let assets: usize = policies.values().map(BTreeMap::len).sum();
+    if 44 * assets + 28 * policies.len() > 65535 {
+        return Err(SerializationError::CborDecode(
+            "MultiAsset is too big to compact".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// `decodeIntegerBounded64` (`Mary/Value.hs:367-393`), the amount decoder of the mint field:
+/// an integer of major type 0 or 1 within `Int64`; anything else, including a value above
+/// `2^63 - 1` that fits `Word64`, is a decode error rather than a wrapped value.
+pub(crate) fn mint_amount(r: &mut Reader<'_>) -> Result<i64, SerializationError> {
+    let v = r.read_int()?;
+    i64::try_from(v).map_err(|_| {
+        SerializationError::CborDecode(format!(
+            "overflow when decoding mint field. min value: {} max value: {} got: {v}",
+            i64::MIN,
+            i64::MAX
+        ))
+    })
+}
+
+/// A Conway-or-later transaction-body field that Haskell's `fieldGuarded` refuses when it is
+/// supplied empty (`Conway/TxBody.hs:196-252`, `Dijkstra/TxBody.hs:340-480`):
+/// `TxBody: '<field>' must be non-empty when supplied`.
+pub(crate) fn require_non_empty(is_empty: bool, field: &str) -> Result<(), SerializationError> {
+    if is_empty {
+        return Err(SerializationError::CborDecode(format!(
+            "TxBody: '{field}' must be non-empty when supplied"
+        )));
+    }
+    Ok(())
+}
+
 /// The longest `Url` / `DnsName` in bytes from decoder version 9 (`BaseTypes.hs:679-697`).
 const URL_MAX_BYTES: usize = 128;
 /// The longest `Url` / `DnsName` in bytes below decoder version 9.

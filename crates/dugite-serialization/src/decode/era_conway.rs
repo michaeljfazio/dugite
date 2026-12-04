@@ -595,10 +595,12 @@ pub(crate) fn decode_conway_tx_body(
             4 => {
                 // certificates: set<certificate>
                 certificates = r.read_set_strict(|r| read_conway_certificate(r))?;
+                crate::decode::helpers::require_non_empty(certificates.is_empty(), "Certificates")?;
             }
             5 => {
                 // withdrawals: { reward_account => coin }
                 withdrawals = read_withdrawals(r)?;
+                crate::decode::helpers::require_non_empty(withdrawals.is_empty(), "Withdrawals")?;
             }
             7 => {
                 // auxiliary_data_hash
@@ -611,6 +613,7 @@ pub(crate) fn decode_conway_tx_body(
             9 => {
                 // mint: { policy_id => { asset_name => i64 } }
                 mint = read_mint_map(r)?;
+                crate::decode::helpers::require_non_empty(mint.is_empty(), "Mint")?;
             }
             11 => {
                 // script_data_hash
@@ -619,6 +622,10 @@ pub(crate) fn decode_conway_tx_body(
             13 => {
                 // collateral inputs: set<transaction_input>
                 collateral = r.read_set_strict(read_tx_input)?;
+                crate::decode::helpers::require_non_empty(
+                    collateral.is_empty(),
+                    "Collateral Inputs",
+                )?;
             }
             14 => {
                 // Conway:  required_signers : set<addr_keyhash>
@@ -646,6 +653,14 @@ pub(crate) fn decode_conway_tx_body(
                         ))),
                     }
                 })?;
+                // Conway's key 14 is `fieldGuarded` non-empty; Dijkstra's `decodeGuards` is a
+                // plain field (`Dijkstra/TxBody.hs:392-394`).
+                if era != Era::Dijkstra {
+                    crate::decode::helpers::require_non_empty(
+                        parsed.is_empty(),
+                        "Required Signer Hashes",
+                    )?;
+                }
                 for cred in &parsed {
                     if let Credential::VerificationKey(h28) = cred {
                         required_signers.push(h28.to_hash32_padded());
@@ -673,10 +688,18 @@ pub(crate) fn decode_conway_tx_body(
             18 => {
                 // reference_inputs: set<transaction_input>
                 reference_inputs = r.read_set_strict(read_tx_input)?;
+                crate::decode::helpers::require_non_empty(
+                    reference_inputs.is_empty(),
+                    "Reference Inputs",
+                )?;
             }
             19 => {
                 // voting_procedures: { voter => { gov_action_id => voting_procedure } }
                 voting_procedures = read_voting_procedures(r)?;
+                crate::decode::helpers::require_non_empty(
+                    voting_procedures.is_empty(),
+                    "VotingProcedures",
+                )?;
             }
             20 => {
                 // proposal_procedures: OSet<proposal_procedure>
@@ -686,6 +709,10 @@ pub(crate) fn decode_conway_tx_body(
                 // preserves wire order (it only rejects duplicates, never
                 // reorders), so the OSet ordering is unchanged.
                 proposal_procedures = r.read_set_strict(|r| read_proposal_procedure(r, era))?;
+                crate::decode::helpers::require_non_empty(
+                    proposal_procedures.is_empty(),
+                    "ProposalProcedures",
+                )?;
             }
             21 => {
                 // current_treasury_value
@@ -715,6 +742,10 @@ pub(crate) fn decode_conway_tx_body(
                 // `eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/TxBody.hs`
                 // (key 25 emitter) and `Rules.hs` (UTXOS rule integration).
                 direct_deposits = read_withdrawals(r)?;
+                crate::decode::helpers::require_non_empty(
+                    direct_deposits.is_empty(),
+                    "DirectDeposits",
+                )?;
             }
             26 if era == Era::Dijkstra => {
                 // Dijkstra account_balance_intervals (issue #475 Phase 3.3):
@@ -725,6 +756,10 @@ pub(crate) fn decode_conway_tx_body(
                 // entries — `[lower, upper]` — with at least one non-null.
                 // Conway rejects key 26 (falls through to the default).
                 account_balance_intervals = decode_account_balance_intervals(r)?;
+                crate::decode::helpers::require_non_empty(
+                    account_balance_intervals.is_empty(),
+                    "AccountBalanceIntervals",
+                )?;
             }
             _ => {
                 // Unknown/invalid tx-body key — HARD REJECT, per upstream
@@ -936,10 +971,18 @@ pub(crate) fn decode_sub_tx_body(
                 // certificates: set<certificate> — same shape/key as the
                 // top-level body's own key 4.
                 sub.certificates = r.read_set_strict(|r| read_conway_certificate(r))?;
+                crate::decode::helpers::require_non_empty(
+                    sub.certificates.is_empty(),
+                    "Certificates",
+                )?;
             }
             5 => {
                 // withdrawals: { reward_account => coin }
                 sub.withdrawals = read_withdrawals(r)?;
+                crate::decode::helpers::require_non_empty(
+                    sub.withdrawals.is_empty(),
+                    "Withdrawals",
+                )?;
             }
             7 => {
                 sub.auxiliary_data_hash = Some(read_hash32(r)?);
@@ -950,6 +993,7 @@ pub(crate) fn decode_sub_tx_body(
             9 => {
                 // mint: { policy_id => { asset_name => i64 } }
                 sub.mint = read_mint_map(r)?;
+                crate::decode::helpers::require_non_empty(sub.mint.is_empty(), "Mint")?;
             }
             11 => {
                 // script_integrity_hash
@@ -983,10 +1027,18 @@ pub(crate) fn decode_sub_tx_body(
             }
             18 => {
                 sub.reference_inputs = r.read_set_strict(read_tx_input)?;
+                crate::decode::helpers::require_non_empty(
+                    sub.reference_inputs.is_empty(),
+                    "Reference Inputs",
+                )?;
             }
             19 => {
                 // voting_procedures: { voter => { gov_action_id => voting_procedure } }
                 sub.voting_procedures = read_voting_procedures(r)?;
+                crate::decode::helpers::require_non_empty(
+                    sub.voting_procedures.is_empty(),
+                    "VotingProcedures",
+                )?;
             }
             20 => {
                 // proposal_procedures: OSet<proposal_procedure>
@@ -998,6 +1050,10 @@ pub(crate) fn decode_sub_tx_body(
                 // behavior change, just naming what was already implicit.
                 sub.proposal_procedures =
                     r.read_set_strict(|r| read_proposal_procedure(r, Era::Dijkstra))?;
+                crate::decode::helpers::require_non_empty(
+                    sub.proposal_procedures.is_empty(),
+                    "ProposalProcedures",
+                )?;
             }
             21 => {
                 // current_treasury_value
@@ -1010,10 +1066,18 @@ pub(crate) fn decode_sub_tx_body(
             25 => {
                 // direct_deposits — wire-symmetric with withdrawals (key 5).
                 sub.direct_deposits = read_withdrawals(r)?;
+                crate::decode::helpers::require_non_empty(
+                    sub.direct_deposits.is_empty(),
+                    "DirectDeposits",
+                )?;
             }
             26 => {
                 // account_balance_intervals
                 sub.account_balance_intervals = decode_account_balance_intervals(r)?;
+                crate::decode::helpers::require_non_empty(
+                    sub.account_balance_intervals.is_empty(),
+                    "AccountBalanceIntervals",
+                )?;
             }
             // Key 24 (required_top_level_guards) and every GADT-excluded
             // TopTx-only key (2 fee, 13 collateral, 16 collateral_return,
@@ -1394,6 +1458,7 @@ pub(crate) fn read_multiasset_map_u64(
             "multiasset: Empty Assets are not allowed".into(),
         ));
     }
+    crate::decode::helpers::check_multiasset_small_enough(&policy_map)?;
     Ok(policy_map)
 }
 
@@ -1423,7 +1488,7 @@ pub(crate) fn read_mint_map(
                     })
                 },
                 |r| {
-                    let amount = r.read_int()? as i64;
+                    let amount = crate::decode::helpers::mint_amount(r)?;
                     if amount == 0 {
                         return Err(SerializationError::CborDecode(
                             "mint: MultiAsset cannot contain zeros".into(),
@@ -1445,6 +1510,7 @@ pub(crate) fn read_mint_map(
             "mint: Empty Assets are not allowed".into(),
         ));
     }
+    crate::decode::helpers::check_multiasset_small_enough(&policy_map)?;
     Ok(policy_map)
 }
 
@@ -5386,18 +5452,27 @@ mod tests {
         data.extend(cbor_uint(7)); // fee
         data.extend(cbor_uint(23));
         data.extend(vec![0x80]); // sub_transactions: empty OMap == empty array
+                                 // Keys 25 and 26 are `fieldGuarded`-style non-empty in Haskell
+                                 // (`Dijkstra/TxBody.hs:456-470`): one entry each.
         data.extend(cbor_uint(25));
-        data.extend(vec![0xa0]); // direct_deposits: empty map
+        data.push(0xa1); // direct_deposits: { reward account => coin }
+        let mut account = vec![0xe1];
+        account.extend([0x77u8; 28]);
+        data.extend(cbor_bytes(&account));
+        data.extend(cbor_uint(5));
         data.extend(cbor_uint(26));
-        data.extend(vec![0xa0]); // account_balance_intervals: empty map
+        data.push(0xa1); // account_balance_intervals: { credential => [lower, upper] }
+        data.extend([0x82, 0x00]);
+        data.extend(cbor_bytes(&[0x11; 28]));
+        data.extend([0x82, 0x01, 0xf6]);
 
         let mut r = Reader::new(&data);
         let body = decode_conway_tx_body(&mut r, Era::Dijkstra)
             .expect("Dijkstra body with keys 23/25/26 must decode");
         assert_eq!(body.fee, Lovelace(7));
         assert!(body.sub_transactions.is_empty());
-        assert!(body.direct_deposits.is_empty());
-        assert!(body.account_balance_intervals.is_empty());
+        assert_eq!(body.direct_deposits.len(), 1);
+        assert_eq!(body.account_balance_intervals.len(), 1);
     }
 
     // ── #1010: unmodelled Dijkstra SubTx body keys must hard-reject ────────────
