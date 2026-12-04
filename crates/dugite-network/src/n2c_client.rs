@@ -464,8 +464,30 @@ impl N2CClient {
     ///
     /// `GetStakePoolParams` takes a `Set (KeyHash StakePool)` (`(2, 17)` in
     /// `decodeShelleyQuery`) and an empty set selects nothing, so this asks
-    /// `GetStakePools` first and queries every pool it names.
-    pub async fn query_pool_params(&mut self) -> Result<Vec<u8>, NetworkError> {
+    /// `GetStakePools` first and queries every pool it names when `pool_ids` is `None`;
+    /// with `Some(ids)` only those pools are sent (cardano-cli's `--stake-pool-id`).
+    pub async fn query_pool_params(
+        &mut self,
+        pool_ids: Option<&[Vec<u8>]>,
+    ) -> Result<Vec<u8>, NetworkError> {
+        let ids: Vec<Vec<u8>> = match pool_ids {
+            Some(ids) => ids.to_vec(),
+            None => self.all_pool_ids().await?,
+        };
+        let mut inner = Vec::new();
+        let mut enc = minicbor::Encoder::new(&mut inner);
+        enc.array(2).map_err(cbor_err)?;
+        enc.u32(17).map_err(cbor_err)?; // GetStakePoolParams
+        enc.tag(minicbor::data::Tag::new(258)).map_err(cbor_err)?;
+        enc.array(ids.len() as u64).map_err(cbor_err)?;
+        for id in &ids {
+            enc.bytes(id).map_err(cbor_err)?;
+        }
+        self.block_query(&inner).await
+    }
+
+    /// Every registered pool id (`GetStakePools`).
+    async fn all_pool_ids(&mut self) -> Result<Vec<Vec<u8>>, NetworkError> {
         let pools = self.query_stake_pools().await?;
         let mut dec = minicbor::Decoder::new(&pools);
         strip_msg_result(&mut dec)?;
@@ -498,16 +520,7 @@ impl N2CClient {
                 }
             }
         }
-        let mut inner = Vec::new();
-        let mut enc = minicbor::Encoder::new(&mut inner);
-        enc.array(2).map_err(cbor_err)?;
-        enc.u32(17).map_err(cbor_err)?; // GetStakePoolParams
-        enc.tag(minicbor::data::Tag::new(258)).map_err(cbor_err)?;
-        enc.array(ids.len() as u64).map_err(cbor_err)?;
-        for id in &ids {
-            enc.bytes(id).map_err(cbor_err)?;
-        }
-        self.block_query(&inner).await
+        Ok(ids)
     }
 
     /// Query DRep state (`GetDRepState` -- Shelley query tag 25).

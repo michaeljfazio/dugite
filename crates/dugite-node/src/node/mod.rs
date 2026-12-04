@@ -15384,29 +15384,112 @@ mod tests {
         name: &str,
         ledger_era: u32,
     ) -> (dugite_network::N2CClient, tokio::task::JoinHandle<()>) {
+        connect_to_lsq_state(
+            dir,
+            name,
+            crate::node::n2c_query::types::NodeStateSnapshot {
+                era: ledger_era,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// As [`connect_to_lsq_node`], for a node holding `state` (the tip, epoch and block
+    /// number are filled in when the state leaves them at their defaults).
+    async fn connect_to_lsq_state(
+        dir: &std::path::Path,
+        name: &str,
+        mut state: crate::node::n2c_query::types::NodeStateSnapshot,
+    ) -> (dugite_network::N2CClient, tokio::task::JoinHandle<()>) {
         const MAGIC: u64 = 1;
         let socket = dir.join(format!("{name}.socket"));
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let mut handler = super::QueryHandler::new(11);
-        handler.update_state(crate::node::n2c_query::types::NodeStateSnapshot {
-            era: ledger_era,
-            epoch: dugite_primitives::time::EpochNo(42),
-            tip: dugite_primitives::block::Tip {
-                point: dugite_primitives::block::Point::Specific(
-                    dugite_primitives::time::SlotNo(777),
-                    Hash32::from_bytes([0xab; 32]),
-                ),
-                block_number: dugite_primitives::time::BlockNo(99),
-            },
+        state.epoch = dugite_primitives::time::EpochNo(42);
+        state.tip = dugite_primitives::block::Tip {
+            point: dugite_primitives::block::Point::Specific(
+                dugite_primitives::time::SlotNo(777),
+                Hash32::from_bytes([0xab; 32]),
+            ),
             block_number: dugite_primitives::time::BlockNo(99),
-            ..Default::default()
-        });
+        };
+        state.block_number = dugite_primitives::time::BlockNo(99);
+        handler.update_state(state);
         let server = tokio::spawn(serve_one_lsq_connection(listener, handler, MAGIC));
         let mut client = dugite_network::N2CClient::connect(&socket, MAGIC)
             .await
             .unwrap();
         client.acquire().await.unwrap();
         (client, server)
+    }
+
+    /// A query that names every pool of a large registry is a legitimate request (Haskell
+    /// puts no limit on `GetStakePoolParams`' set): 300 pools are a 9 KB request, over the
+    /// 4 KB the server used to cap queries at, which dropped the connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_query_naming_hundreds_of_pools_is_answered() {
+        use crate::node::n2c_query::types::{PoolParamsSnapshot, StakePoolSnapshot};
+        let id = |i: usize| {
+            let mut h = vec![0x5a; 28];
+            h[0] = (i >> 8) as u8;
+            h[1] = i as u8;
+            h
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::node::n2c_query::types::NodeStateSnapshot {
+            era: 6,
+            stake_pools: (0..300)
+                .map(|i| StakePoolSnapshot {
+                    pool_id: id(i),
+                    stake: 1,
+                    vrf_keyhash: vec![0; 32],
+                    total_circulation: 10,
+                })
+                .collect(),
+            pool_params_entries: (0..300)
+                .map(|i| PoolParamsSnapshot {
+                    pool_id: id(i),
+                    vrf_keyhash: vec![0; 32],
+                    pledge: 1,
+                    cost: 2,
+                    margin_num: 1,
+                    margin_den: 10,
+                    reward_account: vec![0xe0; 29],
+                    owners: vec![],
+                    relays: vec![],
+                    metadata_url: None,
+                    metadata_hash: None,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let (mut client, server) = connect_to_lsq_state(dir.path(), "many_pools", state).await;
+        let reply = client
+            .query_pool_params(None)
+            .await
+            .expect("a 9 KB request is answered");
+        let mut d = minicbor::Decoder::new(&reply);
+        d.array().unwrap();
+        d.u32().unwrap();
+        assert_eq!(d.array().unwrap(), Some(1));
+        let pools = match d.map().unwrap() {
+            Some(n) => n,
+            None => {
+                let mut n = 0;
+                while d.datatype().unwrap() != minicbor::data::Type::Break {
+                    d.skip().unwrap();
+                    d.skip().unwrap();
+                    n += 1;
+                }
+                n
+            }
+        };
+        assert_eq!(pools, 300);
+        client.release().await.ok();
+        client.done().await.ok();
+        drop(client);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
     }
 
     /// The next LocalStateQuery message, or `Err(Elapsed)` if none arrives in 5 s.
@@ -15507,7 +15590,7 @@ mod tests {
         }
         sent!(client.query_stake_distribution());
         sent!(client.query_stake_pools());
-        sent!(client.query_pool_params());
+        sent!(client.query_pool_params(None));
         sent!(client.query_drep_state());
         sent!(client.query_committee_state());
         sent!(client.query_constitution());

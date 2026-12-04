@@ -95,7 +95,7 @@ async fn serve(listener: tokio::net::UnixListener, scenario: &'static str) -> Ve
 
 /// Run `dugite-cli query tip` against a node replaying `scenario`; returns the JSON it printed
 /// and the queries it sent.
-fn query_tip(scenario: &'static str) -> (serde_json::Value, Vec<String>) {
+fn query_tip(scenario: &'static str, now_unix: u64) -> (serde_json::Value, Vec<String>) {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("node.socket");
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -106,6 +106,7 @@ fn query_tip(scenario: &'static str) -> (serde_json::Value, Vec<String>) {
     let listener = rt.block_on(async { tokio::net::UnixListener::bind(&socket).unwrap() });
     let server = rt.spawn(serve(listener, scenario));
     let output = Command::new(BIN)
+        .env("DUGITE_CLI_NOW_UNIX_SECS", now_unix.to_string())
         .args(["query", "tip", "--socket-path"])
         .arg(&socket)
         .arg("--testnet-magic")
@@ -129,7 +130,10 @@ fn query_tip(scenario: &'static str) -> (serde_json::Value, Vec<String>) {
 /// epoch 3, slot 34 of it, 366 to go.
 #[test]
 fn query_tip_works_in_a_byron_era_with_a_small_k() {
-    let (json, asked) = query_tip("byron_k40");
+    // System start 2022-10-25T00:00:00Z = 1,666,656,000; slot 1,234 at 20 s is +24,680 s.
+    const TIP: u64 = 1_666_656_000 + 24_680;
+    // The tip lags the clock by 2 s: within cardano-cli's 600 s tolerance, so 100.00.
+    let (json, asked) = query_tip("byron_k40", TIP + 2);
     assert!(
         asked.iter().all(|q| !q.starts_with("UNEXPECTED")),
         "an era-specific query was sent to a Byron ledger: {asked:?}"
@@ -141,13 +145,19 @@ fn query_tip_works_in_a_byron_era_with_a_small_k() {
     assert_eq!(json["epoch"], 3);
     assert_eq!(json["slotInEpoch"], 34);
     assert_eq!(json["slotsToEpochEnd"], 366);
+    assert_eq!(json["syncProgress"], "100.00");
+    // A lag of 1,000,000 s: `(tip + 1 + 600) / (now + 1) * 100`, exactly cardano-cli's value.
+    let (json, _) = query_tip("byron_k40", TIP + 1_000_000);
+    assert_eq!(json["syncProgress"], "99.94");
 }
 
 /// Two 400-slot Byron epochs, then 1,000-slot Shelley epochs from slot 800: tip slot 5,500 is
 /// epoch 2 + 4 = 6, slot 700 of it. No `GetEpochNo` is asked: the era history answers.
 #[test]
 fn query_tip_derives_the_epoch_from_the_era_history_after_byron() {
-    let (json, asked) = query_tip("shelley");
+    // 800 Byron slots at 20 s = 16,000 s, then 4,700 Shelley slots at 1 s.
+    const TIP: u64 = 1_666_656_000 + 16_000 + 4_700;
+    let (json, asked) = query_tip("shelley", TIP);
     assert!(
         asked.iter().all(|q| !q.starts_with("UNEXPECTED")),
         "unexpected query: {asked:?}"
@@ -157,4 +167,7 @@ fn query_tip_derives_the_epoch_from_the_era_history_after_byron() {
     assert_eq!(json["epoch"], 6);
     assert_eq!(json["slotInEpoch"], 700);
     assert_eq!(json["slotsToEpochEnd"], 300);
+    assert_eq!(json["syncProgress"], "100.00");
+    let (json, _) = query_tip("shelley", TIP + 1_000_000);
+    assert_eq!(json["syncProgress"], "99.94");
 }

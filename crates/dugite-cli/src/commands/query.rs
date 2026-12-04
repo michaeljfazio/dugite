@@ -732,19 +732,35 @@ fn slot_to_epoch(history: &[EraSummaryView], slot: u64) -> Option<(u64, u64, u64
     ))
 }
 
-/// `query tip`'s `syncProgress`: the tip's time since system start over the time elapsed
-/// since system start, capped at 100. The tip's time is `slotToWallclock`, through the
-/// era history, so a 20-second Byron slot counts as 20 seconds.
-fn sync_progress(history: &[EraSummaryView], tip_slot: u64, elapsed_secs: u64) -> f64 {
-    let Some(e) = summary_for_slot(history, tip_slot) else {
-        return 0.0;
-    };
-    let tip_secs = e.start_time_pico as f64 / 1e12
-        + (tip_slot - e.start_slot) as f64 * e.slot_length_ms as f64 / 1000.0;
-    if elapsed_secs == 0 {
-        return 100.0;
-    }
-    (tip_secs / elapsed_secs as f64 * 100.0).min(100.0)
+/// The tip's wall-clock time in whole seconds (`slotToWallclock`, floored): the system
+/// start plus the era-history time of the slot, so a 20-second Byron slot counts as 20 s.
+fn tip_wallclock_secs(
+    history: &[EraSummaryView],
+    tip_slot: u64,
+    system_start_unix: u64,
+) -> Option<u64> {
+    let e = summary_for_slot(history, tip_slot)?;
+    let rel_ms = e.start_time_pico / 1_000_000_000
+        + u128::from(tip_slot - e.start_slot) * u128::from(e.slot_length_ms);
+    Some(system_start_unix + (rel_ms / 1000) as u64)
+}
+
+/// `query tip`'s `syncProgress`, ported from cardano-cli 11.7.0.0's `percentage`
+/// (`Cardano/CLI/EraBased/Query/Run.hs` L179-202, called at L283-289 with a tolerance of
+/// 600 s):
+///
+/// ```text
+/// sa = floor(tipTime) + 1;  sb = floor(now) + 1;  ua = min (sa + 600) sb
+/// pc = ua / sb * 100
+/// ```
+///
+/// so a tip within ten minutes of `now` reads exactly 100.00.
+fn sync_progress(tip_unix_secs: u64, now_unix_secs: u64) -> f64 {
+    const TOLERANCE: u64 = 600;
+    let sa = tip_unix_secs + 1;
+    let sb = now_unix_secs + 1;
+    let ua = (sa + TOLERANCE).min(sb);
+    ua as f64 / sb as f64 * 100.0
 }
 
 /// Map era index to era name
@@ -1606,15 +1622,25 @@ impl QueryCmd {
                 let hash_hex = hex::encode(&tip.hash);
                 let era_str = era_name(era);
 
-                let now_secs = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
+                // `DUGITE_CLI_NOW_UNIX_SECS` pins the clock for the tests that assert
+                // `syncProgress`; unset, it is the system clock.
+                let now_secs = std::env::var("DUGITE_CLI_NOW_UNIX_SECS")
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or_else(|| {
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs()
+                    });
                 let genesis_unix = parse_iso8601_to_unix(&system_start_str).ok_or_else(|| {
                     anyhow::anyhow!("Cannot parse system start: {system_start_str}")
                 })?;
-                let elapsed_secs = now_secs.saturating_sub(genesis_unix);
-                let sync_progress = sync_progress(&history, tip.slot, elapsed_secs);
+                let tip_unix =
+                    tip_wallclock_secs(&history, tip.slot, genesis_unix).ok_or_else(|| {
+                        anyhow::anyhow!("slot {} is outside the era history", tip.slot)
+                    })?;
+                let sync_progress = sync_progress(tip_unix, now_secs);
 
                 // cardano-cli 10.x JSON output format (fields in alphabetical order):
                 // block, epoch, era, hash, slot, slotInEpoch, slotsToEpochEnd, syncProgress
@@ -2757,8 +2783,15 @@ impl QueryCmd {
             } => {
                 let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
 
+                // With a full 28-byte hex `--stake-pool-id`, ask for that pool only (a
+                // request for every pool is a set of every pool id, ~30 bytes each).
+                let wanted: Option<Vec<Vec<u8>>> = stake_pool_id
+                    .as_deref()
+                    .and_then(|p| hex::decode(p).ok())
+                    .filter(|id| id.len() == 28)
+                    .map(|id| vec![id]);
                 let result = client
-                    .query_pool_params()
+                    .query_pool_params(wanted.as_deref())
                     .await
                     .map_err(|e| anyhow::anyhow!("Failed to query pool params: {e}"))?;
 
@@ -4308,18 +4341,43 @@ mod tests {
         ]
     }
 
-    /// A node exactly at tip reports 100%: Byron slots are 20 s each, so the tip's time is
-    /// taken through the era history, not as one second per slot (the old formula reported
-    /// 98.77% for this preprod scenario).
+    /// cardano-cli's `percentage` with its 600 s tolerance:
+    /// `sa = tip + 1; sb = now + 1; ua = min (sa + 600) sb; ua / sb * 100`.
     #[test]
-    fn sync_progress_reports_100_at_true_tip_on_preprod() {
-        let tip_slot = 131_546_547u64;
-        let elapsed = 86_400u64 * 20 + (tip_slot - 86_400);
-        let progress = sync_progress(&preprod_history(), tip_slot, elapsed);
-        assert!((progress - 100.0).abs() < 0.01, "{progress}");
-        // Mid-Byron: 43,200 slots at 20 s need 864,000 s.
-        let progress = sync_progress(&preprod_history(), 43_200, 43_200 * 20);
-        assert!((progress - 100.0).abs() < 0.01, "{progress}");
+    fn sync_progress_is_clis_percentage_with_a_600_second_tolerance() {
+        let tip = 1_666_680_680u64;
+        // No lag, a 2 s lag, and a lag exactly at the tolerance: 100.00.
+        for lag in [0u64, 2, 300, 599, 600] {
+            assert_eq!(
+                format!("{:.2}", sync_progress(tip, tip + lag)),
+                "100.00",
+                "lag {lag}"
+            );
+        }
+        // Past the tolerance the value is the exact ratio, not capped at 100.
+        let lag = 1_000_000u64;
+        let want = (tip + 1 + 600) as f64 / (tip + lag + 1) as f64 * 100.0;
+        assert_eq!(sync_progress(tip, tip + lag), want);
+        assert_eq!(format!("{:.2}", sync_progress(tip, tip + lag)), "99.94");
+        // Just over the tolerance by one second is strictly below 100.
+        assert!(sync_progress(tip, tip + 601) < 100.0);
+        assert!(sync_progress(tip, tip + 10_000_000) < 100.0);
+    }
+
+    /// The tip's time goes through the era history: a Byron slot is 20 s, so preprod's
+    /// 86,400 Byron slots take 1,728,000 s and Shelley slots follow at 1 s.
+    #[test]
+    fn the_tips_wallclock_time_uses_each_eras_slot_length() {
+        let h = preprod_history();
+        let start = 1_654_041_600u64;
+        assert_eq!(
+            tip_wallclock_secs(&h, 43_200, start),
+            Some(start + 43_200 * 20)
+        );
+        assert_eq!(
+            tip_wallclock_secs(&h, 131_546_547, start),
+            Some(start + 86_400 * 20 + (131_546_547 - 86_400))
+        );
     }
 
     /// `slotToEpoch` through the history, in Byron, at the boundary and after it.
