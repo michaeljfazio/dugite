@@ -559,7 +559,11 @@ pub struct CompletedRewardUpdateSnapshot {
 pub struct RewardWireEntry {
     pub is_member: bool,
     pub pool_id: Vec<u8>,
-    pub amount: u64,
+    /// `rewardAmount` — a `Coin` (an `Integer`), so signed: a leader reward is
+    /// negative when reserves exceed the max supply. Encoded as CBOR
+    /// major 0 for `>= 0` (byte-identical to the former `u64`) and major 1
+    /// otherwise.
+    pub amount: i64,
 }
 
 /// One `stakePoolsSnapShot` entry — the per-pool aggregate a snapshot carries.

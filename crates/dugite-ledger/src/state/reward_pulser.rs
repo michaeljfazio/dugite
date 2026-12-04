@@ -189,7 +189,29 @@ pub struct MonetaryStep {
     /// version of this change that froze only the monetary terms would have
     /// left the reward DISTRIBUTION reading post-AVVM reserves while the pot
     /// read pre-AVVM — worse than the patch it removed.
-    pub total_stake: u64,
+    ///
+    /// SIGNED: Haskell's `circulation es maxSupply = maxSupply <-> casReserves`
+    /// is a `Coin` (an `Integer`), negative whenever reserves exceed the
+    /// supply. A saturating `u64` read that as 0 and so skipped the whole
+    /// distribution. See [`circulation`] for the (unreachable) bound.
+    pub total_stake: i64,
+}
+
+/// `circulation es maxSupply = maxSupply <-> casReserves` as a signed value.
+///
+/// ```haskell
+/// -- PulsingReward.hs
+/// circulation (EpochState acnt _ _ _) supply = supply <-> casReserves acnt
+/// -- Val.hs: x <-> y = x <+> ((-1) <x> y);  Coin is `newtype Coin = Coin Integer`
+/// ```
+///
+/// Computed in `i128` and narrowed to `i64`. The narrowing only clamps when
+/// reserves exceed the supply by more than `i64::MAX` lovelace (about 9.2e18,
+/// 205 times the mainnet supply) — a value no conserved ledger holds, and one
+/// the Haskell node could not write to a snapshot either.
+pub fn circulation(max_lovelace_supply: u64, reserves: u64) -> i64 {
+    let c = i128::from(max_lovelace_supply) - i128::from(reserves);
+    i64::try_from(c).unwrap_or(if c < 0 { i64::MIN } else { i64::MAX })
 }
 
 /// Compute [`MonetaryStep`] from the inputs `startStep` freezes.
@@ -250,7 +272,7 @@ pub fn start_step_monetary(
         expected_blocks,
         // `fvTotalStake` — frozen here rather than recomputed at the boundary,
         // which is what makes `pending_avvm_return` unnecessary.
-        total_stake: max_lovelace_supply.saturating_sub(reserves),
+        total_stake: circulation(max_lovelace_supply, reserves),
     }
 }
 
@@ -973,7 +995,11 @@ pub struct RewardEntry {
     /// `false` = LeaderReward, `true` = MemberReward. Named for the Ord.
     pub is_member: bool,
     pub pool_id: Hash28,
-    pub amount: u64,
+    /// `rewardAmount` — a `Coin`, so SIGNED: a leader reward is negative when
+    /// the pool pot is (reserves above the max supply). Persisted as a
+    /// fixed-width 8-byte integer, byte-identical to the former `u64` for
+    /// every value `>= 0`.
+    pub amount: i64,
 }
 
 impl RewardEntry {
@@ -1004,7 +1030,13 @@ pub struct FreeVars {
     pub addrs_rew: Option<std::collections::HashSet<Hash32>>,
     /// `fvTotalStake` = `circulation es maxSupply` = `maxSupply - reserves`,
     /// read at the FREEZE instant, not at the boundary.
-    pub total_stake: u64,
+    ///
+    /// SIGNED, like Haskell's `Coin` (an `Integer`): reserves above the max
+    /// supply make this negative. Persisted as a fixed-width little-endian
+    /// 8-byte integer, byte-identical to the `u64` it replaces for every
+    /// value `>= 0`, so no snapshot written before the change decodes
+    /// differently.
+    pub total_stake: i64,
     /// `fvProtVer` — `(major, minor)`, matching the wire's `array(2)`.
     pub prot_ver: (u64, u64),
 }
@@ -1087,8 +1119,9 @@ pub struct PoolRewardInfo {
     pub pool_id: Hash28,
     /// `ssPoolStake` — the denominator of every member's share.
     pub pool_active_stake: u64,
-    /// `poolPot` — the pool's whole reward before the operator's cut.
-    pub pool_reward: u64,
+    /// `poolPot` — the pool's whole reward before the operator's cut. A
+    /// `Coin`, so SIGNED (negative when `totalStake` is).
+    pub pool_reward: i128,
     /// `ppCost`, and the margin as an exact fraction.
     pub cost: u64,
     pub margin_num: i128,
@@ -1102,7 +1135,7 @@ pub struct PoolRewardInfo {
     /// the prefilter passes regardless of the computed amount (confirmed
     /// against a real cardano-node 11.0.1 capture,
     /// `tests/fixtures/nesru/{pulsing,complete-nonzero}.hex`).
-    pub leader: Option<(Hash32, u64)>,
+    pub leader: Option<(Hash32, i128)>,
 }
 
 impl PoolRewardInfo {
@@ -1121,13 +1154,16 @@ impl PoolRewardInfo {
     /// a negative remainder to zero: it must be tested before the subtraction.
     pub fn member_reward(&self, member_stake: u64) -> u64 {
         use super::Rat;
-        if member_stake == 0 || self.pool_active_stake == 0 || self.pool_reward <= self.cost {
+        if member_stake == 0
+            || self.pool_active_stake == 0
+            || self.pool_reward <= i128::from(self.cost)
+        {
             return 0;
         }
-        let remainder = self.pool_reward - self.cost;
+        let remainder = self.pool_reward - i128::from(self.cost);
         let one_minus_margin = Rat::from_i128(self.margin_den - self.margin_num, self.margin_den);
         let member_frac = Rat::from_i128(member_stake as i128, self.pool_active_stake as i128);
-        Rat::from_i128(remainder as i128, 1)
+        Rat::from_i128(remainder, 1)
             .mul(&one_minus_margin)
             .mul(&member_frac)
             .floor_u64()
@@ -1154,7 +1190,7 @@ pub struct MemberFoldCtx<'a, F: Fn(&Hash32) -> bool> {
 }
 
 /// A reward entry: `(is_member, producing_pool, amount)`.
-pub type RewardEntryTriple = (bool, Hash28, u64);
+pub type RewardEntryTriple = (bool, Hash28, i128);
 
 /// Haskell's `RewardPulser` — a work queue of credentials plus the answer so far.
 ///
@@ -1238,7 +1274,7 @@ impl RewardFold {
                 self.acc
                     .entry(cred)
                     .or_default()
-                    .push((true, *pool_id, share));
+                    .push((true, *pool_id, i128::from(share)));
             }
         }
         self.cursor = end;
@@ -1310,7 +1346,7 @@ mod fold_differential {
                 PoolRewardInfo {
                     pool_id: id,
                     pool_active_stake: 1_000_000_000_000,
-                    pool_reward: 500_000_000 + p as u64 * 7,
+                    pool_reward: 500_000_000 + p as i128 * 7,
                     cost: 170_000_000,
                     margin_num: 1,
                     margin_den: 50,
@@ -1538,7 +1574,7 @@ mod frozen_total_stake {
         );
         assert_eq!(
             m.total_stake,
-            MAX_SUPPLY - pre_avvm_reserves,
+            (MAX_SUPPLY - pre_avvm_reserves) as i64,
             "fvTotalStake is maxSupply - casReserves at the FREEZE instant"
         );
     }
@@ -1568,7 +1604,7 @@ mod frozen_total_stake {
             432_000,
             MAX_SUPPLY,
         );
-        let recomputed_at_boundary = MAX_SUPPLY - post_avvm_reserves;
+        let recomputed_at_boundary = (MAX_SUPPLY - post_avvm_reserves) as i64;
 
         assert_ne!(
             m.total_stake, recomputed_at_boundary,
@@ -1578,7 +1614,7 @@ mod frozen_total_stake {
         );
         assert_eq!(
             m.total_stake - recomputed_at_boundary,
-            avvm_returned,
+            avvm_returned as i64,
             "the gap between frozen and recomputed IS the returned AVVM coin — \
              which is precisely what pending_avvm_return used to subtract back \
              off by hand"

@@ -775,6 +775,14 @@ impl EraRules for ConwayRules {
                 }
             }
 
+            // `frTotalUnregistered` / `compactCoinOrError` for a NEGATIVE
+            // aggregated reward (reserves above the max supply).
+            crate::state::apply_negative_rewards(
+                &rupd.negative_rewards,
+                |c| certs.reward_accounts.contains_key(c),
+                &mut epochs.treasury.0,
+            );
+
             // `applyRUpd` installs the reward update's `nonMyopic` as the new
             // `esNonMyopic`. It is a wholesale replacement, not a merge — the
             // decay-and-combine already happened in `updateNonMyopic`.

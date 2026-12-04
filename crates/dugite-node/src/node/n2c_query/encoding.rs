@@ -2955,7 +2955,7 @@ fn encode_possible_reward_update(
                     enc.array(3).ok();
                     enc.u8(if entry.is_member { 0 } else { 1 }).ok();
                     enc.bytes(&entry.pool_id).ok();
-                    enc.u64(entry.amount).ok();
+                    enc.i64(entry.amount).ok();
                 }
                 close_if_indefinite(enc, set_indef);
             }
@@ -4161,6 +4161,56 @@ mod tests {
     /// below RED-proves against the real capture; this test additionally
     /// covers a SCRIPT credential (disc=1), which the fixture happens not to
     /// contain any of.
+    /// A `Reward`'s amount is a `Coin` (an `Integer`). A leader reward is
+    /// negative when reserves exceed the max supply, and must go on the wire
+    /// as a CBOR negative integer (major type 1), while every non-negative
+    /// amount stays major type 0 exactly as before.
+    #[test]
+    fn reward_amount_is_a_signed_coin_on_the_wire() {
+        use crate::node::n2c_query::types::{
+            CompletedRewardUpdateSnapshot, NonMyopicSnapshot, PossibleRewardUpdateSnapshot,
+            RewardWireEntry,
+        };
+        let mut key = vec![0u8; 32];
+        key[..28].copy_from_slice(&[0x10u8; 28]);
+        let ru = PossibleRewardUpdateSnapshot::Complete(Box::new(CompletedRewardUpdateSnapshot {
+            delta_treasury: 0,
+            delta_reserves: 0,
+            delta_fee: 0,
+            rs: vec![(
+                key,
+                vec![
+                    RewardWireEntry {
+                        is_member: false,
+                        pool_id: vec![0x40u8; 28],
+                        amount: -83_076_923_078_770,
+                    },
+                    RewardWireEntry {
+                        is_member: true,
+                        pool_id: vec![0x41u8; 28],
+                        amount: 12_345,
+                    },
+                ],
+            )],
+            non_myopic: NonMyopicSnapshot {
+                likelihoods: vec![],
+                reward_pot: 0,
+            },
+        }));
+        let mut buf = Vec::new();
+        super::encode_possible_reward_update(&mut minicbor::Encoder::new(&mut buf), &ru);
+
+        // -83_076_923_078_770 = -(n + 1) with n = 83_076_923_078_769
+        let mut neg = vec![0x3bu8];
+        neg.extend_from_slice(&83_076_923_078_769u64.to_be_bytes());
+        assert!(
+            buf.windows(neg.len()).any(|w| w == neg.as_slice()),
+            "a negative Coin must encode as CBOR major type 1: {buf:02x?}"
+        );
+        // 12_345 stays the unsigned 0x19 0x30 0x39.
+        assert!(buf.windows(3).any(|w| w == [0x19, 0x30, 0x39]));
+    }
+
     #[test]
     fn complete_reward_update_matches_the_pinned_outer_shape() {
         use crate::node::n2c_query::types::{
@@ -4508,7 +4558,7 @@ mod tests {
                     .map(|(rtype, pool_hex, amount)| RewardWireEntry {
                         is_member: *rtype == 0,
                         pool_id: hex::decode(pool_hex).unwrap(),
-                        amount: *amount,
+                        amount: i64::try_from(*amount).expect("fixture amount fits i64"),
                     })
                     .collect();
                 (key, wire_entries)
