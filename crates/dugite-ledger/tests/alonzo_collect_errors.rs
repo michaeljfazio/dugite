@@ -391,10 +391,9 @@ fn a_missing_cost_model_is_refused_by_mempool_admission_in_every_era() {
             let b = build(row, false, true, is_valid);
             let errors = admit(&b).expect_err(&format!("{row:?} is_valid={is_valid}: refused"));
             assert!(
-                errors.iter().any(|e| matches!(
-                    e,
-                    ValidationError::Phase2CollectError(m) if m.contains("NoCostModel")
-                )),
+                errors
+                    .iter()
+                    .any(|e| matches!(e, ValidationError::Phase2NoCostModel { .. })),
                 "{row:?} is_valid={is_valid}: {errors:?}"
             );
         }

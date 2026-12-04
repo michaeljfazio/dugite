@@ -310,6 +310,13 @@ pub enum TxValidationError {
         /// future evaluator reports per-script failures.
         messages: Vec<String>,
     },
+    /// `UtxosFailure (CollectErrors [NoCostModel lang, ..])` (Conway UTXO tag 0,
+    /// UTXOS tag 1, `CollectError` tag 2): one entry per executed script whose
+    /// language has no cost model, in ledger order. Languages are dugite's tags
+    /// 1..=4 (V1..V4); the wire carries `fromEnum` (0..=3).
+    CollectErrorsNoCostModel {
+        languages: Vec<u8>,
+    },
     /// `InsufficientCollateral DeltaCoin Coin` (Conway `ConwayUtxoPredFailure`
     /// tag 12) — `balance` is the collateral balance actually present (may be
     /// NEGATIVE if `collateral_return` over-declares), `required` is

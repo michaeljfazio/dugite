@@ -17740,6 +17740,64 @@ mod tests {
         assert!(missing_cost_model_languages([0u8], &none).is_empty());
     }
 
+    /// Haskell reports at most ONE `NoCostModel`: the walk over the purposes in
+    /// `getConwayScriptsNeeded` order (spend, reward, cert, mint, vote, propose)
+    /// stops at the first failing purpose (`Alonzo/Plutus/Evaluate.hs` L141-183).
+    #[test]
+    fn no_cost_model_entries_follow_ledger_purpose_order() {
+        use crate::validation::no_cost_model_entries;
+        use dugite_primitives::transaction::CostModels;
+        let mk = |purposes: &[(RedeemerTag, u32)]| {
+            let mut tx = make_simple_tx(
+                TransactionInput {
+                    transaction_id: Hash32::ZERO,
+                    index: 0,
+                },
+                1,
+                1,
+            );
+            for (tag, index) in purposes {
+                tx.witness_set.redeemers.push(Redeemer {
+                    tag: tag.clone(),
+                    index: *index,
+                    data: PlutusData::Integer(num_bigint::BigInt::from(0i64)),
+                    ex_units: ExUnits { mem: 1, steps: 1 },
+                });
+            }
+            tx
+        };
+        // dugite tags: Spend 0, Mint 1, Cert 2, Reward 3.
+        let none = CostModels::default();
+        let v3_only = CostModels {
+            plutus_v3: Some(vec![3]),
+            ..Default::default()
+        };
+
+        // Two scripts of the SAME missing language: exactly one entry.
+        let tx = mk(&[(RedeemerTag::Spend, 0), (RedeemerTag::Mint, 0)]);
+        let same: std::collections::HashMap<(u8, u32), u8> = [((0, 0), 3u8), ((1, 0), 3)].into();
+        assert_eq!(no_cost_model_entries(&tx, &same, &none), vec![3]);
+
+        // The FIRST failing purpose in ledger order is reported, not the others:
+        // reward(V3) precedes mint(V2) even though the mint has the lower tag.
+        let tx = mk(&[(RedeemerTag::Mint, 0), (RedeemerTag::Reward, 0)]);
+        let order: std::collections::HashMap<(u8, u32), u8> = [((1, 0), 2u8), ((3, 0), 3)].into();
+        assert_eq!(no_cost_model_entries(&tx, &order, &none), vec![3]);
+        // A purpose that has its model is skipped; the next failing one is reported.
+        assert_eq!(no_cost_model_entries(&tx, &order, &v3_only), vec![2]);
+
+        // An EARLIER purpose without a redeemer (Haskell `NoRedeemer`, cert before
+        // mint) turns the accumulator `Left` before `apply` reaches the mint:
+        // no `NoCostModel` at all (the tx's `NoRedeemer` is not modelled here).
+        let tx = mk(&[(RedeemerTag::Spend, 0), (RedeemerTag::Mint, 0)]);
+        let earlier: std::collections::HashMap<(u8, u32), u8> =
+            [((0, 0), 3u8), ((2, 0), 1), ((1, 0), 2)].into();
+        // spend(V3) has its model; cert has no redeemer -> stop, nothing for mint.
+        assert!(no_cost_model_entries(&tx, &earlier, &v3_only).is_empty());
+        // A missing model on a purpose BEFORE the redeemer-less one is still reported.
+        assert_eq!(no_cost_model_entries(&tx, &earlier, &none), vec![3]);
+    }
+
     /// `IsValidTagMismatch` is a proper `ValidationError` variant and can be
     /// constructed and matched as expected.  This guards the variant definition
     /// against refactoring that accidentally removes it or changes its fields.
