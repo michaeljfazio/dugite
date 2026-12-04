@@ -159,21 +159,20 @@ pub fn registry(era: CborEra) -> BTreeMap<&'static str, Codec> {
         m.insert(rule, plain(dec::hash32, enc::hash32));
     }
     // Keys and signatures are read by the production header, operational-certificate and witness
-    // readers with `read_bytes_vec`, which checks no length (`read_hash::<32>` / `<64>` are
-    // length-checked but are not what production uses for these fields).
-    for rule in ["vkey", "vrf_vkey", "kes_vkey", "signature"] {
-        m.insert(rule, plain(dec::bytes_owned, |b| enc::bytes(b)));
-    }
+    // readers with `read_bytes_vec` / `read_bytes_exact` (`decodeFixedSized`: the exact size of
+    // the key or signature).
+    m.insert("vkey", plain(dec::vkey, |b| enc::bytes(b)));
+    m.insert("vrf_vkey", plain(dec::vrf_vkey, |b| enc::bytes(b)));
+    m.insert("kes_vkey", plain(dec::kes_vkey, |b| enc::bytes(b)));
+    m.insert("signature", plain(dec::signature, |b| enc::bytes(b)));
     m.insert("coin", plain(dec::lovelace, enc::lovelace));
-    for rule in [
-        "epoch",
-        "slot",
-        "block_number",
-        "kes_period",
-        "major_protocol_version",
-    ] {
+    for rule in ["epoch", "slot", "block_number", "kes_period"] {
         m.insert(rule, plain(dec::uint, |v| encode_uint(*v)));
     }
+    m.insert(
+        "major_protocol_version",
+        plain(dec::major_protocol_version, |v| encode_uint(*v)),
+    );
     m.insert("network_id", plain(dec::network_id, enc::network_id));
     for rule in ["unit_interval", "nonnegative_interval"] {
         m.insert(rule, plain(dec::rational, enc::rational));

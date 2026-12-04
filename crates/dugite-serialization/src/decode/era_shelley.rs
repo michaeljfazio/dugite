@@ -968,13 +968,13 @@ pub(crate) fn read_relay(r: &mut Reader<'_>) -> Result<Relay, SerializationError
         1 => {
             // single_host_name: [1, port?, dns_name]
             let port = read_opt_port(r)?;
-            let dns_name = r.read_str_cow()?.into_owned();
+            let dns_name = crate::decode::helpers::read_url_text(r, "relay dns name")?;
             r.close_sum_record(arr_len, 3)?;
             Ok(Relay::SingleHostName { port, dns_name })
         }
         2 => {
             // multi_host_name: [2, dns_name]
-            let dns_name = r.read_str_cow()?.into_owned();
+            let dns_name = crate::decode::helpers::read_url_text(r, "relay dns name")?;
             r.close_sum_record(arr_len, 2)?;
             Ok(Relay::MultiHostName { dns_name })
         }
@@ -989,8 +989,12 @@ pub(crate) fn read_opt_port(r: &mut Reader<'_>) -> Result<Option<u16>, Serializa
         r.read_null()?;
         return Ok(None);
     }
+    // `Port` is a `Word16` (`BaseTypes.hs:700-702`): cborg's range-checked `decodeWord16`.
     let v = r.read_uint()?;
-    Ok(Some(v as u16))
+    let port = u16::try_from(v).map_err(|_| {
+        SerializationError::CborDecode(format!("relay port {v} does not fit a Word16 (Port)"))
+    })?;
+    Ok(Some(port))
 }
 
 pub(crate) fn read_opt_ipv4(r: &mut Reader<'_>) -> Result<Option<[u8; 4]>, SerializationError> {
@@ -1039,18 +1043,8 @@ pub(crate) fn read_pool_metadata(
     // Haskell `PoolMetadata`: `decodeRecordNamed "PoolMetadata" (const 2)` (definite or
     // indefinite).
     let indef = r.read_record_header("pool_metadata", 2)?;
-    // pool_metadata_url = text (CDDL). Mainnet uses CBOR major type 3 (text string).
-    // Handle both text and bytes for robustness against non-canonical encodings.
-    let ty = r.peek_major()?;
-    let url = match ty {
-        Type::String | Type::StringIndef => r.read_str_cow()?.into_owned(),
-        _ => {
-            let url_bytes = r.read_bytes_cow()?;
-            String::from_utf8(url_bytes.to_vec()).map_err(|_| {
-                SerializationError::CborDecode("pool_metadata url: invalid UTF-8".into())
-            })?
-        }
-    };
+    // `Url` is text only (`BaseTypes.hs:679-686`), with the `Url` length bound.
+    let url = crate::decode::helpers::read_url_text(r, "pool_metadata url")?;
     let hash = {
         let bytes = r.read_bytes_cow()?;
         // Pool metadata hash can be 32 bytes
@@ -1148,8 +1142,9 @@ fn decode_shelley_witness_set(
                 vkey_witnesses = r.read_array(|r| {
                     // Haskell `WitVKey`: `decodeRecordNamed "WitVKey" (const 2)`.
                     let indef = r.read_record_header("vkeywitness", 2)?;
-                    let vkey = r.read_bytes_vec()?;
-                    let signature = r.read_bytes_vec()?;
+                    let vkey = r.read_bytes_exact(Reader::WITNESS_VKEY_SIZE, "vkey")?;
+                    let signature =
+                        r.read_bytes_exact(Reader::WITNESS_SIGNATURE_SIZE, "signature")?;
                     r.close_record(indef)?;
                     Ok(VKeyWitness { vkey, signature })
                 })?;
@@ -1163,9 +1158,9 @@ fn decode_shelley_witness_set(
                 bootstrap_witnesses = r.read_array(|r| {
                     // Haskell `BootstrapWitness`: `decodeRecordNamed ... (const 4)`.
                     let indef = r.read_record_header("bootstrap_witness", 4)?;
-                    let vkey = r.read_bytes_vec()?;
-                    let sig = r.read_bytes_vec()?;
-                    let chain_code = r.read_bytes_vec()?;
+                    let vkey = r.read_bytes_exact(Reader::WITNESS_VKEY_SIZE, "vkey")?;
+                    let sig = r.read_bytes_exact(Reader::WITNESS_SIGNATURE_SIZE, "signature")?;
+                    let chain_code = r.read_chain_code()?;
                     let attrs = r.read_bytes_vec()?;
                     r.close_record(indef)?;
                     Ok(BootstrapWitness {

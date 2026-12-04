@@ -842,8 +842,9 @@ fn decode_babbage_witness_set(
                 vkey_witnesses = r.read_array(|r| {
                     // Haskell `WitVKey`: `decodeRecordNamed "WitVKey" (const 2)`.
                     let indef = r.read_record_header("vkeywitness", 2)?;
-                    let vkey = r.read_bytes_vec()?;
-                    let signature = r.read_bytes_vec()?;
+                    let vkey = r.read_bytes_exact(Reader::WITNESS_VKEY_SIZE, "vkey")?;
+                    let signature =
+                        r.read_bytes_exact(Reader::WITNESS_SIGNATURE_SIZE, "signature")?;
                     r.close_record(indef)?;
                     Ok(VKeyWitness { vkey, signature })
                 })?;
@@ -857,9 +858,9 @@ fn decode_babbage_witness_set(
                 bootstrap_witnesses = r.read_array(|r| {
                     // Haskell `BootstrapWitness`: `decodeRecordNamed ... (const 4)`.
                     let indef = r.read_record_header("bootstrap_witness", 4)?;
-                    let vkey = r.read_bytes_vec()?;
-                    let sig = r.read_bytes_vec()?;
-                    let chain_code = r.read_bytes_vec()?;
+                    let vkey = r.read_bytes_exact(Reader::WITNESS_VKEY_SIZE, "vkey")?;
+                    let sig = r.read_bytes_exact(Reader::WITNESS_SIGNATURE_SIZE, "signature")?;
+                    let chain_code = r.read_chain_code()?;
                     let attrs = r.read_bytes_vec()?;
                     r.close_record(indef)?;
                     Ok(BootstrapWitness {

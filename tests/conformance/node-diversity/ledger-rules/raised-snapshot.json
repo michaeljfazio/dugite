@@ -234,21 +234,17 @@
     "ledger failures: InvalidWitnessSignature"
   ],
   "00077": [
-    "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
-    "ledger failures: InvalidWitnessSignature"
+    "decoding-failure: CBOR decoding error: signature: 63 bytes, decodeFixedSized needs exactly 64"
   ],
   "00078": [
-    "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
-    "ledger failures: InvalidWitnessSignature"
+    "decoding-failure: CBOR decoding error: vkey: 31 bytes, decodeFixedSized needs exactly 32"
   ],
   "00079": [
     "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
     "ledger failures: InvalidWitnessSignature"
   ],
   "00080": [
-    "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
-    "ConwayUtxowFailure/MissingVKeyWitnessesUTXOW [1, 2] -> MissingVerificationKeyWitnessesUTXOW",
-    "ledger failures: InvalidWitnessSignature, MissingInputWitness"
+    "decoding-failure: CBOR decoding error: signature: 63 bytes, decodeFixedSized needs exactly 64"
   ],
   "00081": [
     "ConwayUtxowFailure/UtxoFailure/MaxTxSizeUTxO [1, 0, 3] -> MaxTxSizeUTxO"

@@ -110,12 +110,37 @@ pub fn hash32(bytes: &[u8]) -> Res<Hash32> {
     whole(bytes, helpers::read_hash32)
 }
 
-/// A byte string as the Conway/Dijkstra header, operational certificate and witness readers
-/// read keys and signatures (`vkey`, `vrf_vkey`, `kes_vkey`, `signature`): `read_bytes_vec`
-/// (`decodeBytes`), which accepts a definite string of any length and an indefinite one only
-/// from decoder version 12.
-pub fn bytes_owned(bytes: &[u8]) -> Res<Vec<u8>> {
-    whole(bytes, |r| r.read_bytes_vec())
+/// `vkey = bytes .size 32`: the witness `VKey`, `decodeFixedSized` (an Ed25519 key, 32 bytes).
+pub fn vkey(bytes: &[u8]) -> Res<Vec<u8>> {
+    whole(bytes, |r| {
+        r.read_bytes_exact(Reader::WITNESS_VKEY_SIZE, "vkey")
+    })
+}
+
+/// `vrf_vkey = bytes .size 32`: `VerKeyVRF`, `decodeFixedSized`.
+pub fn vrf_vkey(bytes: &[u8]) -> Res<Vec<u8>> {
+    whole(bytes, |r| {
+        r.read_bytes_exact(super::header_fields::VRF_VKEY_SIZE, "vrf_vkey")
+    })
+}
+
+/// `kes_vkey = bytes .size 32`: `VerKeyKES`, `decodeFixedSized`.
+pub fn kes_vkey(bytes: &[u8]) -> Res<Vec<u8>> {
+    whole(bytes, |r| {
+        r.read_bytes_exact(super::header_fields::KES_VKEY_SIZE, "kes_vkey")
+    })
+}
+
+/// `signature = bytes .size 64`: `SignedDSIGN`, `decodeFixedSized`.
+pub fn signature(bytes: &[u8]) -> Res<Vec<u8>> {
+    whole(bytes, |r| {
+        r.read_bytes_exact(Reader::WITNESS_SIGNATURE_SIZE, "signature")
+    })
+}
+
+/// `major_protocol_version`: `decodeVersion = decodeWord32 >>= mkVersion32`, at most 13.
+pub fn major_protocol_version(bytes: &[u8]) -> Res<u64> {
+    whole(bytes, super::header_fields::read_protocol_major)
 }
 
 pub fn rational(bytes: &[u8]) -> Res<Rational> {
