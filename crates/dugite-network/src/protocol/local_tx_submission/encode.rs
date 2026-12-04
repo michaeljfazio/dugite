@@ -1793,8 +1793,6 @@ fn map_close(enc: &mut Encoder<&mut Vec<u8>>, len: usize) {
     }
 }
 
-/// Encode a Haskell `Credential` — `array(2)[disc, bstr(28)]`, `disc` 0 for
-/// `KeyHashObj` and 1 for `ScriptHashObj`.
 /// Order reward-account blobs (raw bytes, or the hex the validator reports)
 /// the way a ledger `Map AccountAddress _` / `Set AccountAddress` orders them:
 /// network first, then script credentials before key credentials, then the
@@ -1847,6 +1845,8 @@ fn voter_rank(disc: u8) -> (u8, u8) {
     }
 }
 
+/// Encode a Haskell `Credential` — `array(2)[disc, bstr(28)]`, `disc` 0 for
+/// `KeyHashObj` and 1 for `ScriptHashObj`.
 fn encode_credential(enc: &mut Encoder<&mut Vec<u8>>, disc: u8, hash28: &[u8; 28]) {
     enc.array(2).expect("infallible");
     enc.u8(disc).expect("infallible");
