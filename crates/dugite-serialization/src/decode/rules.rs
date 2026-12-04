@@ -111,10 +111,11 @@ pub fn hash32(bytes: &[u8]) -> Res<Hash32> {
 }
 
 /// A byte string as the Conway/Dijkstra header, operational certificate and witness readers
-/// read keys and signatures (`vkey`, `vrf_vkey`, `kes_vkey`, `signature`): `read_bytes_owned`,
-/// which accepts definite and indefinite strings of any length.
+/// read keys and signatures (`vkey`, `vrf_vkey`, `kes_vkey`, `signature`): `read_bytes_vec`
+/// (`decodeBytes`), which accepts a definite string of any length and an indefinite one only
+/// from decoder version 12.
 pub fn bytes_owned(bytes: &[u8]) -> Res<Vec<u8>> {
-    whole(bytes, |r| r.read_bytes_owned())
+    whole(bytes, |r| r.read_bytes_vec())
 }
 
 pub fn rational(bytes: &[u8]) -> Res<Rational> {
@@ -228,7 +229,7 @@ pub fn script(bytes: &[u8]) -> Res<ScriptRef> {
 /// `address`: a byte string holding the binary address.
 pub fn address(bytes: &[u8]) -> Res<dugite_primitives::address::Address> {
     whole(bytes, |r| {
-        let raw = r.read_bytes_owned()?;
+        let raw = r.read_bytes_vec()?;
         dugite_primitives::address::Address::from_bytes(&raw)
             .map_err(|e| SerializationError::CborDecode(format!("address: {e}")))
     })

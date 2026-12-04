@@ -1020,7 +1020,30 @@ impl<'b> Reader<'b> {
         Ok(std::borrow::Cow::Borrowed(self.read_str()?))
     }
 
-    /// Read a CBOR byte string (definite or indefinite) and return an owned `Vec<u8>`.
+    /// Haskell's `decodeBytes` as an owned `Vec<u8>`: [`read_bytes_cow`](Self::read_bytes_cow)
+    /// copied out. A definite byte string at any version; an indefinite (chunked) one, with its
+    /// chunks concatenated, ONLY from decoder version [`Self::CHUNKED_STRING_VERSION`]. Below it
+    /// a chunked string is a decode error.
+    ///
+    /// This is the reader for every `ByteString` / `ShortByteString` / `ByteArray` field of the
+    /// Shelley-family grammar (keys, signatures, chain codes, address and reward-account bytes,
+    /// asset names, script bytes): each is `decodeBytes` or `decodeByteArray`, both gated at 12.
+    /// Use it, never [`read_bytes_owned`](Self::read_bytes_owned), for a field read at a
+    /// decoder version.
+    pub fn read_bytes_vec(&mut self) -> Result<Vec<u8>, SerializationError> {
+        Ok(self.read_bytes_cow()?.into_owned())
+    }
+
+    /// Read a CBOR byte string (definite or indefinite) and return an owned `Vec<u8>`, at EVERY
+    /// decoder version.
+    ///
+    /// **Not version-gated.** Haskell refuses a chunked byte string below decoder version 12, so
+    /// a Shelley-family field read through this accepts what the reference refuses. Use
+    /// [`read_bytes_vec`](Self::read_bytes_vec) for those. The only legitimate callers are the
+    /// ones whose Haskell decoder is NOT `decodeBytes`: Byron (cborg's plain decoder, own
+    /// rules), the transaction metadatum (`decodeMetadatum` accepts both forms at every
+    /// version) and the bignum mantissa of `read_bigint`. The set is pinned by the
+    /// `read_bytes_owned_is_not_used_for_a_gated_field` test.
     ///
     /// For definite-length strings this copies the bytes once.
     /// For indefinite-length strings the chunks are concatenated.
@@ -2657,5 +2680,73 @@ mod tests {
         })
         .unwrap();
         assert_eq!(last, 11);
+    }
+
+    /// `decodeBytes` (`Decoder.hs:358-363`): a chunked byte string is read only from decoder
+    /// version 12, and the chunks are concatenated in wire order.
+    #[test]
+    fn read_bytes_vec_is_gated_at_version_12() {
+        let chunked = [0x5f, 0x42, 0x01, 0x02, 0x41, 0x03, 0xff];
+        for version in [2u8, 5, 7, 9, 11] {
+            let mut r = Reader::new(&chunked).with_decoder_version(version);
+            assert!(
+                r.read_bytes_vec().is_err(),
+                "a chunked byte string must be refused at decoder version {version}"
+            );
+        }
+        for version in [12u8, 13] {
+            let mut r = Reader::new(&chunked).with_decoder_version(version);
+            assert_eq!(r.read_bytes_vec().unwrap(), vec![1, 2, 3]);
+        }
+        // A definite string is read at every version, `read_bytes_owned` included.
+        let definite = [0x43, 0x01, 0x02, 0x03];
+        for version in [2u8, 9, 12] {
+            let mut r = Reader::new(&definite).with_decoder_version(version);
+            assert_eq!(r.read_bytes_vec().unwrap(), vec![1, 2, 3]);
+        }
+    }
+
+    /// The ungated `read_bytes_owned` is for the fields whose Haskell decoder is NOT
+    /// `decodeBytes` (Byron, the metadatum, the bignum mantissa). Every other caller of the
+    /// production decoders must use the version-gated `read_bytes_vec`, so a new caller of the
+    /// ungated one fails here and has to be justified.
+    #[test]
+    fn read_bytes_owned_is_not_used_for_a_gated_field() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/decode");
+        // (file, production uses allowed). Byron: cborg's plain decoder with its own rules.
+        // helpers.rs: `decodeMetadatum` takes a chunked byte string at every version.
+        // era_alonzo.rs: the auxiliary-data Plutus list, gated by its own era check.
+        // reader.rs: `read_bigint`'s bignum mantissa (a tag-2/3 payload, not a `ByteString`).
+        let allowed: &[(&str, usize)] = &[
+            ("era_byron.rs", usize::MAX),
+            ("helpers.rs", 1),
+            ("era_alonzo.rs", 1),
+        ];
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                continue;
+            }
+            let name = path.file_name().unwrap().to_str().unwrap().to_string();
+            if name == "reader.rs" {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            let production = text.split("#[cfg(test)]").next().unwrap();
+            let uses = production
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .filter(|l| l.contains(".read_bytes_owned("))
+                .count();
+            let limit = allowed
+                .iter()
+                .find(|(f, _)| *f == name)
+                .map_or(0, |(_, n)| *n);
+            assert!(
+                uses <= limit,
+                "{name}: {uses} production use(s) of the ungated `read_bytes_owned`, {limit} allowed; \
+                 a field read at a decoder version must use `read_bytes_vec`"
+            );
+        }
     }
 }

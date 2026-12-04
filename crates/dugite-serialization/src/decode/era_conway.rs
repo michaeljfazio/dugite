@@ -1214,7 +1214,7 @@ pub(crate) fn read_legacy_tx_output(
             "legacy tx_out: expected array(2) or array(3), got {arr_len:?}"
         )));
     }
-    let addr_bytes = r.read_bytes_owned()?;
+    let addr_bytes = r.read_bytes_vec()?;
     let address = Address::from_bytes(&addr_bytes)
         .map_err(|e| SerializationError::InvalidData(format!("output address: {e}")))?;
     let value = read_value(r)?;
@@ -1257,7 +1257,7 @@ pub(crate) fn read_map_tx_output(
     r.for_each_field_entry(|r, key| {
         match key {
             0 => {
-                address_bytes = Some(r.read_bytes_owned()?);
+                address_bytes = Some(r.read_bytes_vec()?);
             }
             1 => {
                 value = Some(read_value(r)?);
@@ -1358,7 +1358,7 @@ pub(crate) fn read_multiasset_map_u64(
         |r| {
             let assets = r.read_decode_map(
                 |r| {
-                    let name_bytes = r.read_bytes_owned()?;
+                    let name_bytes = r.read_bytes_vec()?;
                     AssetName::new(name_bytes).map_err(|_| {
                         SerializationError::CborDecode("multiasset: asset name too long".into())
                     })
@@ -1409,7 +1409,7 @@ pub(crate) fn read_mint_map(
         |r| {
             let assets = r.read_decode_map(
                 |r| {
-                    let name_bytes = r.read_bytes_owned()?;
+                    let name_bytes = r.read_bytes_vec()?;
                     AssetName::new(name_bytes).map_err(|_| {
                         SerializationError::CborDecode("mint: asset name too long".into())
                     })
@@ -1539,7 +1539,7 @@ pub(crate) fn read_script_ref(
                 _ => (era.supports_plutus_v4(), "PlutusV4"),
             };
             // `decodePlutusScript` reads the bytes (`decCBOR`) before `mkPlutusScript`.
-            let bytes = sr.read_bytes_owned()?;
+            let bytes = sr.read_bytes_vec()?;
             if !supported {
                 return Err(SerializationError::CborDecode(format!(
                     "script_ref: {name} isn't supported in the {era:?} era"
@@ -2173,7 +2173,7 @@ pub(crate) fn read_proposal_procedure(
     // proposal_procedure = [deposit, reward_account, gov_action, anchor]
     let indef = r.read_recd_header("proposal_procedure", 4)?;
     let deposit = read_lovelace(r)?;
-    let return_addr = r.read_bytes_owned()?;
+    let return_addr = r.read_bytes_vec()?;
     let gov_action = read_gov_action(r, era)?;
     let anchor = read_anchor(r)?;
     r.close_record(indef)?;
@@ -2253,7 +2253,7 @@ pub(crate) fn read_gov_action(
             // `decodeMap` (`Procedures.hs` L967-969, cardano-ledger rev 95b369053fd3): a repeated
             // account is refused from decoder version 9.
             let withdrawals: BTreeMap<Vec<u8>, Lovelace> =
-                r.read_decode_map(|r| r.read_bytes_owned(), |r| read_lovelace(r))?;
+                r.read_decode_map(|r| r.read_bytes_vec(), |r| read_lovelace(r))?;
             let policy_hash = read_optional_hash28_gov(r)?;
             Ok(GovAction::TreasuryWithdrawals {
                 withdrawals,
@@ -2745,8 +2745,8 @@ pub(crate) fn decode_conway_witness_set(
                 vkey_witnesses = r.read_set(|r| {
                     // Haskell `WitVKey`: `decodeRecordNamed "WitVKey" (const 2)`.
                     let indef = r.read_record_header("vkeywitness", 2)?;
-                    let vkey = r.read_bytes_owned()?;
-                    let signature = r.read_bytes_owned()?;
+                    let vkey = r.read_bytes_vec()?;
+                    let signature = r.read_bytes_vec()?;
                     r.close_record(indef)?;
                     Ok(VKeyWitness { vkey, signature })
                 })?;
@@ -2785,10 +2785,10 @@ pub(crate) fn decode_conway_witness_set(
                 bootstrap_witnesses = r.read_set(|r| {
                     // Haskell `BootstrapWitness`: `decodeRecordNamed ... (const 4)`.
                     let indef = r.read_record_header("bootstrap_witness", 4)?;
-                    let vkey = r.read_bytes_owned()?;
-                    let sig = r.read_bytes_owned()?;
-                    let chain_code = r.read_bytes_owned()?;
-                    let attrs = r.read_bytes_owned()?;
+                    let vkey = r.read_bytes_vec()?;
+                    let sig = r.read_bytes_vec()?;
+                    let chain_code = r.read_bytes_vec()?;
+                    let attrs = r.read_bytes_vec()?;
                     r.close_record(indef)?;
                     Ok(BootstrapWitness {
                         vkey,
@@ -2800,7 +2800,7 @@ pub(crate) fn decode_conway_witness_set(
             }
             3 => {
                 // plutus_v1_scripts: nonempty_set<plutus_v1_script> — tag(258) in Conway
-                plutus_v1_scripts = r.read_set_strict(|r| r.read_bytes_owned())?;
+                plutus_v1_scripts = r.read_set_strict(|r| r.read_bytes_vec())?;
             }
             4 => {
                 // plutus_data: nonempty_set<plutus_data> — may be tag(258) on mainnet.
@@ -2832,11 +2832,11 @@ pub(crate) fn decode_conway_witness_set(
             }
             6 => {
                 // plutus_v2_scripts: nonempty_set<plutus_v2_script> — tag(258) in Conway
-                plutus_v2_scripts = r.read_set_strict(|r| r.read_bytes_owned())?;
+                plutus_v2_scripts = r.read_set_strict(|r| r.read_bytes_vec())?;
             }
             7 => {
                 // plutus_v3_scripts: nonempty_set<plutus_v3_script> — tag(258) in Conway
-                plutus_v3_scripts = r.read_set_strict(|r| r.read_bytes_owned())?;
+                plutus_v3_scripts = r.read_set_strict(|r| r.read_bytes_vec())?;
             }
             _ => {
                 // Haskell cardano-ledger decodes the witness set via SparseKeyed
