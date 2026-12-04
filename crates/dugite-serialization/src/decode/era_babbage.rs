@@ -178,6 +178,11 @@ pub(crate) fn decode_babbage_block_spans(
     // -------------------------------------------------------------------------
     let aux_start = r.position();
     let aux_map = decode_alonzo_aux_data_map(&mut r, Era::Babbage)?;
+    crate::decode::helpers::check_block_indices_in_range(
+        "Auxiliarydata",
+        aux_map.keys().map(|k| u64::from(*k)),
+        parsed_bodies.len(),
+    )?;
     if let Some(spans) = spans.as_mut() {
         spans.push((aux_start, r.position()));
     }
@@ -188,8 +193,13 @@ pub(crate) fn decode_babbage_block_spans(
     let mut invalid_tx_set: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let invalid_start = r.position();
     r.for_each_array_item(|r| {
-        let idx = r.read_uint()? as usize;
-        invalid_tx_set.insert(idx);
+        let idx = r.read_uint()?;
+        crate::decode::helpers::check_block_indices_in_range(
+            "IsValid",
+            [idx],
+            parsed_bodies.len(),
+        )?;
+        invalid_tx_set.insert(idx as usize);
         Ok(())
     })?;
     if let Some(spans) = spans.as_mut() {
@@ -655,7 +665,7 @@ fn read_babbage_legacy_output(r: &mut Reader<'_>) -> Result<TransactionOutput, S
 /// too, un-gated by protocol version).
 fn read_babbage_map_output(r: &mut Reader<'_>) -> Result<TransactionOutput, SerializationError> {
     let mut address: Option<Address> = None;
-    let mut value = dugite_primitives::value::Value::lovelace(0);
+    let mut value: Option<dugite_primitives::value::Value> = None;
     let mut datum = OutputDatum::None;
     let mut script_ref: Option<ScriptRef> = None;
 
@@ -668,7 +678,7 @@ fn read_babbage_map_output(r: &mut Reader<'_>) -> Result<TransactionOutput, Seri
                 })?);
             }
             1 => {
-                value = read_value(r)?;
+                value = Some(read_value(r)?);
             }
             2 => {
                 // datum_option = [0, bytes(32)]  ; DatumHash
@@ -691,6 +701,11 @@ fn read_babbage_map_output(r: &mut Reader<'_>) -> Result<TransactionOutput, Seri
 
     let address = address.ok_or_else(|| {
         SerializationError::CborDecode("babbage map output: missing address (key 0)".into())
+    })?;
+
+    // `requiredFields = [(0, "addr"), (1, "val")]` (`Babbage/TxOut.hs:672-675`).
+    let value = value.ok_or_else(|| {
+        SerializationError::CborDecode("babbage map output: missing value (key 1)".into())
     })?;
 
     Ok(TransactionOutput {
@@ -945,7 +960,8 @@ fn read_babbage_redeemer(r: &mut Reader<'_>) -> Result<Redeemer, SerializationEr
             )));
         }
     };
-    let index = r.read_uint()? as u32;
+    // `AsIx` is a `Word32` (`decodeWord32`, range-checked).
+    let index = crate::decode::helpers::read_word32(r)? as u32;
     let data = read_plutus_data(r)?;
     // `ExUnits` is `RecD` (the immediate-break form below decoder version 12).
     let ex_units = crate::decode::era_conway::read_ex_units(r)?;
