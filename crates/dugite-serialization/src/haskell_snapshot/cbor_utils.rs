@@ -662,6 +662,59 @@ pub fn decode_hash28_set(
     Ok((out, off))
 }
 
+/// Decode a Haskell `StrictSeq`/`Seq` (no set tag) as `encodeSeq` writes it,
+/// returning the decoded elements in wire order and the bytes consumed.
+///
+/// cardano-ledger-binary rev 95b369053fd3, `Encoding/Encoder.hs` L512-518:
+/// `encodeSeq` is `variableListLenEncoding` (L464-467), a definite array up to
+/// `lengthThreshold = 23` elements (L442-443) and an indefinite `9f .. ff`
+/// array above it. `StakePoolParams`'s `ppRelays` (`State/StakePool.hs` L470,
+/// written at L724) is one, so a pool with 24 or more relays carries the
+/// indefinite form, which a definite-only reader refuses.
+///
+/// `max_len` bounds the element count in both forms: the definite form is
+/// checked up front by [`bounded_alloc_capacity`], the indefinite form as
+/// elements arrive.
+pub fn decode_seq<T>(
+    data: &[u8],
+    max_len: usize,
+    mut decode_elem: impl FnMut(&[u8]) -> Result<(T, usize), SerializationError>,
+) -> Result<(Vec<T>, usize), SerializationError> {
+    let (len, mut off) = decode_array_len_or_indef(data)?;
+    let mut out = Vec::new();
+    match len {
+        Some(len) => {
+            let cap = bounded_alloc_capacity(len, max_len, data.len().saturating_sub(off))?;
+            out.reserve_exact(cap);
+            for _ in 0..len {
+                let (elem, n) = decode_elem(&data[off..])?;
+                off += n;
+                out.push(elem);
+            }
+        }
+        None => loop {
+            match data.get(off) {
+                None => return Err(eof()),
+                Some(0xff) => {
+                    off += 1;
+                    break;
+                }
+                Some(_) => {
+                    if out.len() >= max_len {
+                        return Err(SerializationError::CborDecode(format!(
+                            "indefinite sequence exceeds protocol-spec max {max_len}"
+                        )));
+                    }
+                    let (elem, n) = decode_elem(&data[off..])?;
+                    off += n;
+                    out.push(elem);
+                }
+            }
+        },
+    }
+    Ok((out, off))
+}
+
 /// State for iterating over a CBOR map, supporting both definite-length and
 /// indefinite-length encodings.
 ///
