@@ -472,6 +472,24 @@ pub(crate) fn read_operational_cert(
     })
 }
 
+/// `decodeProtVer @era` (`BaseTypes.hs:254-264`): a `ProtVer` whose major is at most
+/// `succ (ProtVerHigh era)`, i.e. 12 in a Conway body (`ProtVerHigh ConwayEra = 11`) and 13 in a
+/// Dijkstra body (`ProtVerHigh DijkstraEra = 12`, `Definition/Era.hs:133,141`).
+fn read_hard_fork_protocol_version(
+    r: &mut Reader<'_>,
+    era: Era,
+) -> Result<ProtocolVersion, SerializationError> {
+    let max_major: u64 = if era == Era::Dijkstra { 13 } else { 12 };
+    let pv = read_protocol_version(r)?;
+    if pv.major > max_major {
+        return Err(SerializationError::CborDecode(format!(
+            "Protocol version {} exceeds the maximum expected version of {max_major}",
+            pv.major
+        )));
+    }
+    Ok(pv)
+}
+
 pub(crate) fn read_protocol_version(
     r: &mut Reader<'_>,
 ) -> Result<ProtocolVersion, SerializationError> {
@@ -2301,10 +2319,10 @@ pub(crate) fn read_gov_action(
         1 => {
             // HardForkInitiation
             let prev_action_id = read_optional_gov_action_id(r)?;
-            // `HardForkInitiation (StrictMaybe ..) ProtVer`: `ProtVer` is `Version` (`decodeWord32`
-            // then `mkVersion32`, at most 13) and a `Word32` minor (`BaseTypes.hs:211-244`), the
-            // same reader the block header uses.
-            let ProtocolVersion { major, minor } = read_protocol_version(r)?;
+            // `HardForkInitiation (StrictMaybe ..) ProtVer`, decoded with `decodeProtVer @era`
+            // (`Governance/Procedures.hs:948,964`): `Version` (at most 13) and a `Word32` minor,
+            // and the major may not exceed `succ (ProtVerHigh era)` (`BaseTypes.hs:254-264`).
+            let ProtocolVersion { major, minor } = read_hard_fork_protocol_version(r, era)?;
             Ok(GovAction::HardForkInitiation {
                 prev_action_id,
                 protocol_version: (major, minor),
@@ -2571,11 +2589,16 @@ pub(crate) fn read_protocol_param_update(
                 // refScriptCostMultiplier: PositiveInterval — CBOR rational (tag 30
                 // wrapping [numerator, denominator]) or bare [uint, uint].
                 let rat = r.read_rational()?;
-                // `PositiveInterval`: a bounded rational in (0, 1]-style positive range, so a
-                // zero numerator fails the decode.
-                if rat.numerator == 0 {
+                // `PositiveInterval` is `BoundedRatio PositiveInterval Word64` with
+                // `minBound = 1 % 10^19` (`positiveIntervalEpsilon`) and `maxBound = maxBound %
+                // 1` (`BaseTypes.hs:504-510`): a value below `10^-19` (zero included) or above
+                // `2^64 - 1` fails the decode.
+                let (n, d) = (u128::from(rat.numerator), u128::from(rat.denominator));
+                if n * 10_000_000_000_000_000_000u128 < d || n > u128::from(u64::MAX) * d {
                     return Err(SerializationError::CborDecode(
-                        "refScriptCostMultiplier: PositiveInterval cannot be zero".into(),
+                        "refScriptCostMultiplier: PositiveInterval out of bounds \
+                         (below 1 % 10^19 or above maxBound)"
+                            .into(),
                     ));
                 }
                 ppu.ref_script_cost_multiplier = Some(Rational {

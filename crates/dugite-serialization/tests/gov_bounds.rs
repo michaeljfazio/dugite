@@ -269,19 +269,59 @@ fn a_governance_action_index_above_word16_is_refused() {
     }
 }
 
-/// `HardForkInitiation`'s `ProtVer`: major at most 13 (`mkVersion32`), minor a `Word32`.
+/// `HardForkInitiation`'s `ProtVer`: decoded with `decodeProtVer @era` (`Procedures.hs:948,964`),
+/// so the major may not exceed `succ (ProtVerHigh era)`: 12 in a Conway body, 13 in a Dijkstra
+/// body (`BaseTypes.hs:254-264`, `Definition/Era.hs:133,141`); the minor is a `Word32`.
 #[test]
-fn a_hard_fork_initiation_protocol_version_is_range_checked() {
-    for era in [CONWAY, DIJKSTRA] {
-        for (major, minor) in [(10u64, 0u64), (11, 0), (13, u64::from(u32::MAX))] {
+fn a_hard_fork_initiation_protocol_version_is_range_checked_per_era() {
+    // (era, highest accepted major)
+    for (era, cap) in [(CONWAY, 12u64), (DIJKSTRA, 13)] {
+        for (major, minor) in [(10u64, 0u64), (11, 0), (cap, u64::from(u32::MAX))] {
             with_proposal(era, hard_fork(major, minor))
                 .decode()
                 .unwrap_or_else(|e| panic!("era {era}: {major}.{minor}: {e}"));
         }
-        for (major, minor) in [(14u64, 0u64), (17, 5), (0x1_0000_0000, 0), (10, TOO_BIG_32)] {
+        for (major, minor) in [
+            (cap + 1, 0u64),
+            (17, 5),
+            (0x1_0000_0000, 0),
+            (10, TOO_BIG_32),
+        ] {
             with_proposal(era, hard_fork(major, minor))
                 .decode()
                 .expect_err(&format!("era {era}: {major}.{minor} must be refused"));
         }
+    }
+    // 13.x is the line between the two eras.
+    with_proposal(DIJKSTRA, hard_fork(13, 4_000_000_000))
+        .decode()
+        .expect("Dijkstra accepts 13.x");
+    let err = with_proposal(CONWAY, hard_fork(13, 4_000_000_000))
+        .decode()
+        .expect_err("Conway refuses 13.x");
+    assert!(
+        err.contains("exceeds the maximum expected version of 12"),
+        "{err}"
+    );
+}
+
+/// `PositiveInterval` (`BaseTypes.hs:504-510`): at least `1 % 10^19`, at most `maxBound % 1`.
+#[test]
+fn a_ref_script_cost_multiplier_below_one_over_ten_to_the_19_is_refused() {
+    let rat = |n: u64, d: u64| {
+        let mut v = vec![0xd8, 0x1e, 0x82];
+        v.extend(uint(n));
+        v.extend(uint(d));
+        v
+    };
+    for (n, d) in [(1u64, 10_000_000_000_000_000_000u64), (1, 2), (u64::MAX, 1)] {
+        with_proposal(DIJKSTRA, parameter_change(37, rat(n, d)))
+            .decode()
+            .unwrap_or_else(|e| panic!("{n}/{d} is inside the bounds: {e}"));
+    }
+    for (n, d) in [(0u64, 1u64), (1, u64::MAX), (1, 10_000_000_000_000_000_001)] {
+        with_proposal(DIJKSTRA, parameter_change(37, rat(n, d)))
+            .decode()
+            .expect_err(&format!("{n}/{d} is below 1 % 10^19"));
     }
 }
