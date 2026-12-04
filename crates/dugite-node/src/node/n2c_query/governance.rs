@@ -3,7 +3,8 @@
 use tracing::debug;
 
 use super::filter::{
-    filter_arg, read_credential, read_drep, read_gov_action_id, OnEmptySet, SetArgShape,
+    filter_arg, read_credential, read_drep, read_gov_action_id, restrict_keys, OnEmptySet,
+    SetArgShape,
 };
 use crate::node::n2c_query::types::{
     DRepDelegationGroup, DRepKey, GovStateSnapshot, NodeStateSnapshot, QueryResult,
@@ -104,15 +105,11 @@ pub(crate) fn handle_proposals(
     match filter_ids {
         None => QueryResult::Proposals(state.governance_proposals_frozen.clone()),
         Some(ids) => {
-            let filtered = state
-                .governance_proposals_frozen
-                .iter()
-                .filter(|p| {
-                    ids.iter()
-                        .any(|(tx_id, idx)| tx_id == &p.tx_id && *idx == p.action_index)
-                })
-                .cloned()
-                .collect();
+            let filtered = restrict_keys(
+                &state.governance_proposals_frozen,
+                ids.iter().map(|(t, i)| (t.as_slice(), *i)),
+                |p| (p.tx_id.as_slice(), p.action_index),
+            );
             QueryResult::Proposals(filtered)
         }
     }
@@ -157,17 +154,12 @@ pub(crate) fn handle_drep_state(
     match filter_creds {
         None => QueryResult::DRepState(state.drep_entries.clone()),
         Some(creds) => {
-            let filtered = state
-                .drep_entries
-                .iter()
-                // `Map.restrictKeys` on `Credential DRepRole`: type AND hash.
-                .filter(|d| {
-                    creds
-                        .iter()
-                        .any(|(t, h)| *t == d.credential_type && h == &d.credential_hash)
-                })
-                .cloned()
-                .collect();
+            // `Map.restrictKeys` on `Credential DRepRole`: type AND hash.
+            let filtered = restrict_keys(
+                &state.drep_entries,
+                creds.iter().map(|(t, h)| (*t, h.as_slice())),
+                |d| (d.credential_type, d.credential_hash.as_slice()),
+            );
             QueryResult::DRepState(filtered)
         }
     }
@@ -200,16 +192,11 @@ pub(crate) fn handle_drep_stake_distr(
     match filter_dreps {
         None => QueryResult::DRepStakeDistr(state.drep_stake_distr.clone()),
         Some(dreps) => {
-            let filtered = state
-                .drep_stake_distr
-                .iter()
-                .filter(|d| {
-                    dreps
-                        .iter()
-                        .any(|(kind, hash)| *kind == d.drep_type && hash == &d.drep_hash)
-                })
-                .cloned()
-                .collect();
+            let filtered = restrict_keys(
+                &state.drep_stake_distr,
+                dreps.iter().map(|(k, h)| (*k, h.as_deref())),
+                |d| (d.drep_type, d.drep_hash.as_deref()),
+            );
             QueryResult::DRepStakeDistr(filtered)
         }
     }
@@ -250,16 +237,11 @@ pub(crate) fn handle_filtered_vote_delegatees(
     match filter_creds {
         None => QueryResult::FilteredVoteDelegatees(state.vote_delegatees.clone()),
         Some(creds) => {
-            let filtered = state
-                .vote_delegatees
-                .iter()
-                .filter(|v| {
-                    creds
-                        .iter()
-                        .any(|(k, h)| *k == v.credential_type && h == &v.credential_hash)
-                })
-                .cloned()
-                .collect();
+            let filtered = restrict_keys(
+                &state.vote_delegatees,
+                creds.iter().map(|(t, h)| (*t, h.as_slice())),
+                |v| (v.credential_type, v.credential_hash.as_slice()),
+            );
             QueryResult::FilteredVoteDelegatees(filtered)
         }
     }

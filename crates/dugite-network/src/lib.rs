@@ -1240,6 +1240,27 @@ pub trait UtxoQueryProvider: Send + Sync {
         at: &UtxoViewPoint,
     ) -> Option<Vec<UtxoSnapshot>>;
 
+    /// Look up the UTxOs at every address of a set, as of `at`, stopping once more than
+    /// `limit` entries have been gathered (the caller treats `len > limit` as too large).
+    ///
+    /// The default asks `utxos_at_address_bytes` per address; an implementation that has to
+    /// take a lock or build an undo plan per query should override it to do that once.
+    fn utxos_at_addresses_bytes(
+        &self,
+        addrs: &[Vec<u8>],
+        at: &UtxoViewPoint,
+        limit: usize,
+    ) -> Option<Vec<UtxoSnapshot>> {
+        let mut all = Vec::new();
+        for addr in addrs {
+            all.extend(self.utxos_at_address_bytes(addr, at)?);
+            if all.len() > limit {
+                break;
+            }
+        }
+        Some(all)
+    }
+
     /// Look up UTxOs by specific transaction inputs (tx_hash, output_index),
     /// as of `at`. Default returns empty — override if the store supports it.
     fn utxos_by_tx_inputs(

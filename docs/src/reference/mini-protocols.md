@@ -1165,8 +1165,13 @@ hfc_query = [2, tag=0, era_query]   ; QueryIfCurrent — query current era
           / [2, tag=2, hf_specific]            ; QueryHardFork
 ```
 
-For `QueryIfCurrent`, the era index is determined by dispatch; there is no
-explicit era tag in the message. The `era_query` is the era-level query:
+For `QueryIfCurrent`, the `era_query` is wrapped in an `NS` (`encodeNS`):
+`array(2) [era_index, era_query]`, where `era_index` is a `Word8` (Byron 0,
+Shelley 1, Allegra 2, Mary 3, Alonzo 4, Babbage 5, Conway 6, Dijkstra 7). The
+query is answered only if `era_index` is the ledger's current era (clients such
+as cardano-cli ask `QueryHardFork GetCurrentEra` first and name that era); any
+other era is answered with an era mismatch (see below), and a malformed NS ends
+the mini-protocol. The `era_query` is the era-level query:
 
 ```
 ; Era-level query (Shelley BlockQuery tags)
@@ -1243,10 +1248,14 @@ For `QueryIfCurrent` queries, the result is wrapped in an `EitherMismatch`
 type to indicate whether the query was applied to the correct era:
 
 ```
-; QueryIfCurrent result encoding
-result = [result_value]          ; Success: definite-length array(1) wrapping the value
-       / [era_mismatch_info]     ; Era mismatch: see EraEraMismatch encoding
+; QueryIfCurrent result encoding (encodeEitherMismatch)
+result = [result_value]                         ; Success: array(1) wrapping the value
+       / [[query_era, name], [ledger_era, name]] ; Era mismatch: array(2) of two NS values
 ```
+
+In the mismatch form `query_era` is the era the client named and `ledger_era`
+the era the ledger is in, each as `[era_index, era_name_text]` (for example
+`[6, "Conway"]`). The two forms are told apart by the array length, 1 or 2.
 
 A successful `QueryIfCurrent` result is wrapped in a **1-element definite-length
 array**. This is easy to miss and causes decoding failures if omitted.
