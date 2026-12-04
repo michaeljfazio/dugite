@@ -65,7 +65,9 @@ fn junk_variants() -> Vec<(&'static str, Vec<u8>)> {
     ]
 }
 
-/// `[body, {}, true, null]` with the given body entries (already encoded).
+/// `[body, {}, true, null]` with the given body entries (already encoded). `ttl` selects the
+/// pre-Alonzo shape: Shelley's required ttl, and the 3-element `ShelleyTx` envelope
+/// `[body, {}, null]` (no `isValid`).
 fn tx_with(body_entries: &[Vec<u8>], ttl: bool) -> Vec<u8> {
     let mut body = vec![0xa0 | (body_entries.len() as u8 + 2 + u8::from(ttl))];
     // 0: inputs
@@ -80,9 +82,13 @@ fn tx_with(body_entries: &[Vec<u8>], ttl: bool) -> Vec<u8> {
     for e in body_entries {
         body.extend_from_slice(e);
     }
-    let mut tx = vec![0x84];
+    let mut tx = vec![if ttl { 0x83 } else { 0x84 }];
     tx.extend(body);
-    tx.extend_from_slice(&[0xa0, 0xf5, 0xf6]);
+    tx.push(0xa0);
+    if !ttl {
+        tx.push(0xf5);
+    }
+    tx.push(0xf6);
     tx
 }
 

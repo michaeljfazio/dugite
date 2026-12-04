@@ -485,6 +485,12 @@ pub(crate) struct LedgerTxValidator {
 }
 
 impl TxValidator for LedgerTxValidator {
+    /// The era of the node's ledger (`EraHistory::current_era`), as an HFC era index.
+    fn ledger_era_id(&self) -> Option<u16> {
+        let era = tokio::task::block_in_place(|| self.era_history.blocking_read().current_era());
+        u16::try_from(era.to_era_index()).ok()
+    }
+
     fn validate_tx(&self, era_id: u16, tx_bytes: &[u8]) -> Result<(), TxValidationError> {
         // #1047: WIRE-ERA CHECK, before decoding.
         //

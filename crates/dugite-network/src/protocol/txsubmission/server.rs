@@ -37,8 +37,10 @@ impl TxSubmissionServer {
     ///
     /// Drives the protocol by requesting tx IDs and bodies from the remote peer.
     /// Each received transaction is passed to `on_tx` for validation and mempool
-    /// admission. `on_tx` receives the **attested** txid the peer advertised and
-    /// the raw tx body, and returns a [`TxAdmission`]: `Accepted`/`Rejected` keep
+    /// admission. `on_tx` receives the HFC era index the peer tagged the `GenTx` with
+    /// (`[era_id, tag24(tx)]`, which consensus decodes with `dispatchDecoder`: the tx is read
+    /// by THAT era's decoder, never by a trial of several), the **attested** txid the peer
+    /// advertised and the raw tx body, and returns a [`TxAdmission`]: `Accepted`/`Rejected` keep
     /// the connection open, while `Convict` (e.g. the delivered body's canonical
     /// id does not match the attested txid, #864) is a fatal integrity violation
     /// that disconnects the peer.
@@ -47,7 +49,7 @@ impl TxSubmissionServer {
         mut on_tx: F,
     ) -> Result<TxSubmissionStats, ProtocolError>
     where
-        F: FnMut([u8; 32], Vec<u8>) -> TxAdmission + Send,
+        F: FnMut(u8, [u8; 32], Vec<u8>) -> TxAdmission + Send,
     {
         let mut stats = TxSubmissionStats::default();
 
@@ -204,7 +206,7 @@ impl TxSubmissionServer {
                     // MAX_INFLIGHT_TX_IDS cap and permanently stalling the pipeline.
                     match txs_reply {
                         TxSubmissionMessage::MsgReplyTxs(txs) => {
-                            for (i, (_era_id, tx_bytes)) in txs.into_iter().enumerate() {
+                            for (i, (era_id, tx_bytes)) in txs.into_iter().enumerate() {
                                 stats.txs_received += 1;
 
                                 // tx_id is the hash portion of the (era_id, hash) pair.
@@ -237,7 +239,7 @@ impl TxSubmissionServer {
                                 // callback along with the txid the PEER ATTESTED.
                                 // The callback recomputes blake2b_256(body) and
                                 // convicts the peer on mismatch (#864).
-                                match on_tx(tx_id, tx_bytes) {
+                                match on_tx(era_id, tx_id, tx_bytes) {
                                     TxAdmission::Accepted => stats.txs_accepted += 1,
                                     TxAdmission::Rejected => stats.txs_rejected += 1,
                                     TxAdmission::Convict => {
@@ -325,7 +327,10 @@ mod tests {
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
 
         let handle = tokio::spawn(async move {
-            TxSubmissionServer::run(&mut channel, |_tx_id, _tx_bytes| TxAdmission::Accepted).await
+            TxSubmissionServer::run(&mut channel, |_era, _tx_id, _tx_bytes| {
+                TxAdmission::Accepted
+            })
+            .await
         });
 
         // Send MsgInit
@@ -382,8 +387,8 @@ mod tests {
         let accepted_clone = accepted.clone();
 
         let handle = tokio::spawn(async move {
-            TxSubmissionServer::run(&mut channel, move |tx_id, tx_bytes| {
-                accepted_clone.lock().unwrap().push((tx_id, tx_bytes));
+            TxSubmissionServer::run(&mut channel, move |era, tx_id, tx_bytes| {
+                accepted_clone.lock().unwrap().push((tx_id, tx_bytes, era));
                 TxAdmission::Accepted // accept all
             })
             .await
@@ -443,6 +448,8 @@ mod tests {
         assert_eq!(accepted.len(), 1);
         assert_eq!(accepted[0].0, [0xAA; 32]);
         assert_eq!(accepted[0].1, vec![0x01, 0x02]);
+        // the era the peer tagged the GenTx with reaches the callback
+        assert_eq!(accepted[0].2, 6);
     }
 
     /// Helper: generate N unique TxIdAndSize entries with distinct tx_id bytes.
@@ -469,7 +476,10 @@ mod tests {
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
 
         let handle = tokio::spawn(async move {
-            TxSubmissionServer::run(&mut channel, |_tx_id, _tx_bytes| TxAdmission::Accepted).await
+            TxSubmissionServer::run(&mut channel, |_era, _tx_id, _tx_bytes| {
+                TxAdmission::Accepted
+            })
+            .await
         });
 
         // MsgInit
@@ -506,7 +516,10 @@ mod tests {
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
 
         let handle = tokio::spawn(async move {
-            TxSubmissionServer::run(&mut channel, |_tx_id, _tx_bytes| TxAdmission::Accepted).await
+            TxSubmissionServer::run(&mut channel, |_era, _tx_id, _tx_bytes| {
+                TxAdmission::Accepted
+            })
+            .await
         });
 
         // MsgInit
@@ -567,7 +580,8 @@ mod tests {
 
         let handle = tokio::spawn(async move {
             // Callback simulates the node's blake2b(body) check failing.
-            TxSubmissionServer::run(&mut channel, |_tx_id, _tx_bytes| TxAdmission::Convict).await
+            TxSubmissionServer::run(&mut channel, |_era, _tx_id, _tx_bytes| TxAdmission::Convict)
+                .await
         });
 
         ingress_tx
@@ -617,7 +631,10 @@ mod tests {
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
 
         let handle = tokio::spawn(async move {
-            TxSubmissionServer::run(&mut channel, |_tx_id, _tx_bytes| TxAdmission::Accepted).await
+            TxSubmissionServer::run(&mut channel, |_era, _tx_id, _tx_bytes| {
+                TxAdmission::Accepted
+            })
+            .await
         });
 
         // MsgInit

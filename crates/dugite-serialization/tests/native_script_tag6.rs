@@ -114,7 +114,8 @@ fn parts(script: &[u8], site: Site) -> (Vec<u8>, Vec<u8>, Option<Vec<u8>>) {
 /// A standalone transaction for `era_id` (Dijkstra drops the `isValid` flag).
 fn tx_bytes(era_id: u16, script: &[u8], site: Site) -> Vec<u8> {
     let (body, wits, aux) = parts(script, site);
-    let has_is_valid = era_id != DIJKSTRA;
+    // `isValid` exists from Alonzo to Conway; Shelley..Mary (`ShelleyTx`) and Dijkstra have none.
+    let has_is_valid = (4..=6).contains(&era_id);
     let mut v = vec![if has_is_valid { 0x84 } else { 0x83 }];
     v.extend(body);
     v.extend(wits);
@@ -313,7 +314,8 @@ fn tx_with_collateral_return(era_id: u16, script: &[u8]) -> Vec<u8> {
     // body `{0: [], 1: [], 2: 0, 16: output}`
     let mut body = vec![0xa4, 0x00, 0x80, 0x01, 0x80, 0x02, 0x00, 0x10];
     body.extend(ref_script_output(script));
-    let has_is_valid = era_id != DIJKSTRA;
+    // `isValid` exists from Alonzo to Conway; Shelley..Mary (`ShelleyTx`) and Dijkstra have none.
+    let has_is_valid = (4..=6).contains(&era_id);
     let mut v = vec![if has_is_valid { 0x84 } else { 0x83 }];
     v.extend(body);
     v.push(0xa0);

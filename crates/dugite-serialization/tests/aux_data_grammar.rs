@@ -47,12 +47,14 @@ const SCRIPT: &str = "82 05 19 07d0";
 /// `[5, 2000, 0]`: the same constructor declared as an array of three.
 const BAD_SCRIPT: &str = "83 05 19 07d0 00";
 
-/// A standalone transaction carrying `aux` (Dijkstra drops the `isValid` flag).
+/// A standalone transaction carrying `aux`. `isValid` exists from Alonzo to Conway; Shelley,
+/// Allegra and Mary (`ShelleyTx`) and Dijkstra (CIP-0167) have none.
 fn tx(era: u16, aux: &[u8]) -> Vec<u8> {
-    let mut v = vec![if era == DIJKSTRA { 0x83 } else { 0x84 }];
+    let has_is_valid = (4..=6).contains(&era);
+    let mut v = vec![if has_is_valid { 0x84 } else { 0x83 }];
     v.extend_from_slice(&[0xa4, 0x00, 0x80, 0x01, 0x80, 0x02, 0x00, 0x03, 0x00]);
     v.push(0xa0);
-    if era != DIJKSTRA {
+    if has_is_valid {
         v.push(0xf5);
     }
     v.extend_from_slice(aux);

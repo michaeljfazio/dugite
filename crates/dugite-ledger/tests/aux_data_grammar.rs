@@ -78,10 +78,15 @@ fn tx_cbor(era_id: u16, aux: &[u8]) -> Vec<u8> {
     body.extend_from_slice(blake2b_256(aux).as_bytes());
     let mut ws = vec![0xa1, 0x01, 0x81];
     ws.extend_from_slice(&LOCK_SCRIPT);
-    let mut t = vec![0x84];
+    // Shelley, Allegra and Mary are `ShelleyTx` (`[body, witnesses, aux]`, no `isValid`);
+    // Alonzo and later carry the flag.
+    let has_is_valid = era_id >= 4;
+    let mut t = vec![if has_is_valid { 0x84 } else { 0x83 }];
     t.extend(body);
     t.extend(ws);
-    t.push(0xf5);
+    if has_is_valid {
+        t.push(0xf5);
+    }
     t.extend_from_slice(aux);
     t
 }

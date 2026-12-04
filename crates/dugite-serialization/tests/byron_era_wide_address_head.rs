@@ -68,9 +68,10 @@ fn byron_tx_paying(address: &[u8]) -> Vec<u8> {
     out
 }
 
-/// A Shelley-family tx `[ {0: [[txid, 0]], 1: [[address, 1_000_000]], 2: fee, 3: 0}, {}, true, null ]`.
-fn later_era_tx_paying(address: &[u8]) -> Vec<u8> {
-    let mut tx = vec![0x84, 0xa4];
+/// A Shelley-family tx `[ {0: [[txid, 0]], 1: [[address, 1_000_000]], 2: fee, 3: 0}, {}, true, null ]`
+/// (Shelley, Allegra and Mary, HFC era ids 1-3, are `ShelleyTx`: no `true`).
+fn later_era_tx_paying(era: u16, address: &[u8]) -> Vec<u8> {
+    let mut tx = vec![if era <= 3 { 0x83 } else { 0x84 }, 0xa4];
     tx.extend_from_slice(&[0x00, 0x81, 0x82, 0x58, 0x20]);
     tx.extend_from_slice(&[0x11; 32]);
     tx.push(0x00);
@@ -81,7 +82,11 @@ fn later_era_tx_paying(address: &[u8]) -> Vec<u8> {
     // 3: ttl (REQUIRED in a Shelley body, optional later, so one body serves every era;
     // without it the Shelley case would be refused for the missing field, not the address)
     tx.extend_from_slice(&[0x03, 0x00]);
-    tx.extend_from_slice(&[0xa0, 0xf5, 0xf6]);
+    tx.push(0xa0);
+    if era > 3 {
+        tx.push(0xf5);
+    }
+    tx.push(0xf6);
     tx
 }
 
@@ -104,12 +109,16 @@ fn wide_outer_head_is_refused_in_every_later_era() {
     let wide = wide_outer_head();
     for (name, era) in ERAS {
         assert!(
-            decode_transaction(era, &later_era_tx_paying(&wide)).is_err(),
+            decode_transaction(era, &later_era_tx_paying(era, &wide)).is_err(),
             "{name}: an output at 98 02 .. must fail at decode"
         );
         // Control: the canonical form of the same address decodes.
         assert!(
-            decode_transaction(era, &later_era_tx_paying(&hex::decode(MAINNET).unwrap())).is_ok(),
+            decode_transaction(
+                era,
+                &later_era_tx_paying(era, &hex::decode(MAINNET).unwrap())
+            )
+            .is_ok(),
             "{name}: the canonical form must decode"
         );
     }

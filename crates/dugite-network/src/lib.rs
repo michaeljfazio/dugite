@@ -197,6 +197,15 @@ pub struct TipInfo {
 pub trait TxValidator: Send + Sync + 'static {
     /// Validate a transaction given its era identifier and raw CBOR bytes.
     fn validate_tx(&self, era_id: u16, tx_bytes: &[u8]) -> Result<(), TxValidationError>;
+
+    /// The HFC era index of the era the ledger is in, when the validator knows it.
+    ///
+    /// N2N TxSubmission2 uses it to apply consensus's `matchTx`: a `GenTx` tagged for another
+    /// era is re-decoded with the LEDGER era's decoder and applied there if that succeeds. A
+    /// validator with no ledger returns `None` and the tagged era is used as is.
+    fn ledger_era_id(&self) -> Option<u16> {
+        None
+    }
 }
 
 /// Transaction validation errors returned to N2C/N2N clients.
