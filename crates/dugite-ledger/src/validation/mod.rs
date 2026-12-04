@@ -1038,6 +1038,12 @@ pub enum ValidationError {
     /// degraded to the generic `ConwayMempoolFailure` fallback (#1050).
     #[error("Insufficient collateral: balance={balance}, required={required}")]
     InsufficientCollateral { balance: i128, required: u64 },
+    /// Haskell `NoCollateralInputs` (Conway `ConwayUtxoPredFailure` tag 19, no
+    /// fields): the collateral inputs that resolve against the UTxO are empty.
+    /// Raised IN ADDITION to `InsufficientCollateral` (balance 0), not instead
+    /// of it: both are parts of one accumulating `sequenceA_`.
+    #[error("No collateral inputs")]
+    NoCollateralInputs,
     #[error("Too many collateral inputs: max={max}, actual={actual}")]
     TooManyCollateralInputs { max: u64, actual: u64 },
     /// Haskell `CollateralContainsNonADA (Value era)` (Conway
@@ -2817,6 +2823,7 @@ impl ValidationError {
             | Self::InvalidTxHasNothingToEvaluate
             | Self::ScriptFailed(..)
             | Self::InsufficientCollateral { .. }
+            | Self::NoCollateralInputs
             | Self::TooManyCollateralInputs { .. }
             | Self::CollateralHasTokens(..)
             | Self::CollateralMismatch { .. }

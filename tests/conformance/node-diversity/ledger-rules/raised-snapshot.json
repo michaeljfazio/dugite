@@ -840,7 +840,8 @@
     "pass"
   ],
   "00278": [
-    "ConwayUtxowFailure/UtxoFailure/InsufficientCollateral [1, 0, 12] -> InsufficientCollateral"
+    "ConwayUtxowFailure/UtxoFailure/InsufficientCollateral [1, 0, 12] -> InsufficientCollateral",
+    "ConwayUtxowFailure/UtxoFailure/NoCollateralInputs [1, 0, 19] -> NoCollateralInputs"
   ],
   "00279": [
     "pass"
