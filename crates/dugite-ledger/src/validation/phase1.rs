@@ -3323,6 +3323,16 @@ pub(super) fn run_phase1_rules(
         // need here as in Haskell; `apply_sub_transactions` then refuses the
         // sub-transaction, because dugite does not run sub-transaction Plutus.
         if tx.era >= Era::Dijkstra && !body.sub_transactions.is_empty() {
+            // A sub-tx whose kept raw witness CBOR disagrees with its decoded
+            // native scripts is rejected outright, not hashed over a re-encode.
+            for sub in &body.sub_transactions {
+                if super::scripts::sub_tx_witness_native_original_bytes(sub).is_err() {
+                    errors.push(ValidationError::ScriptFailed(format!(
+                        "sub-transaction {}: raw witness set does not match its decoded native scripts",
+                        sub.tx_id.to_hex()
+                    )));
+                }
+            }
             let top_needed = script_hashes_needed(tx, utxo_set);
             let mut provided = available_script_hashes.clone();
             provided.extend(sub_txs_reference_script_hashes(tx, utxo_set));

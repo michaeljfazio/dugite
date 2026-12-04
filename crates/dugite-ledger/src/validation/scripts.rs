@@ -250,36 +250,47 @@ pub(crate) fn witness_native_original_bytes(tx: &Transaction) -> Option<Vec<Vec<
         .and_then(|raw| dugite_serialization::witness_native_script_original_bytes(raw, tx.era))
 }
 
-/// [`witness_native_original_bytes`] for a Dijkstra sub-transaction's own
-/// witness set, from the raw witness-set CBOR the decoder kept on it. `None`
-/// for an in-memory sub-transaction (no raw bytes), which falls back to a
-/// re-encode.
+/// The original span of each native script in a Dijkstra sub-transaction's own
+/// witness set, from the raw witness-set CBOR the decoder kept on it.
+///
+/// * `Ok(None)`: no raw CBOR (an in-memory sub-transaction), or no native
+///   scripts. Callers fall back to a re-encode, as for a locally built tx.
+/// * `Ok(Some(spans))`: one span per decoded native script, in order.
+/// * `Err(())`: raw CBOR is present but its spans cannot be recovered or do not
+///   match the decoded scripts. The decoder produced both from the same bytes,
+///   so this is a corrupt value; it is never papered over with re-encode hashes.
 pub(crate) fn sub_tx_witness_native_original_bytes(
     sub: &dugite_primitives::transaction::SubTransaction,
-) -> Option<Vec<Vec<u8>>> {
+) -> Result<Option<Vec<Vec<u8>>>, ()> {
     if sub.witness_set.native_scripts.is_empty() {
-        return None;
+        return Ok(None);
     }
-    sub.raw_witness_cbor.as_deref().and_then(|raw| {
-        dugite_serialization::witness_native_script_original_bytes(
-            raw,
-            dugite_primitives::era::Era::Dijkstra,
-        )
-    })
+    let Some(raw) = sub.raw_witness_cbor.as_deref() else {
+        return Ok(None);
+    };
+    match dugite_serialization::witness_native_script_original_bytes(
+        raw,
+        dugite_primitives::era::Era::Dijkstra,
+    ) {
+        Some(spans) if spans.len() == sub.witness_set.native_scripts.len() => Ok(Some(spans)),
+        _ => Err(()),
+    }
 }
 
 /// The hash of each native script in a sub-transaction's witness set, each over
 /// its ORIGINAL bytes (`hashScript`, `Core.hs`, cardano-ledger 95b369053fd3),
 /// paired with the script, in witness-set order.
 ///
-/// A raw span count that disagrees with the decoded script count means the raw
-/// bytes do not describe this witness set; fall back to re-encodes for ALL of
-/// them rather than mis-pair a span with a script.
+/// When the kept raw CBOR is inconsistent with the decoded scripts (see
+/// [`sub_tx_witness_native_original_bytes`]) NO hash is produced: the scripts
+/// provide nothing, so a need they would meet is reported missing. Hashing a
+/// re-encode instead could accept what Haskell rejects.
 pub(crate) fn sub_tx_witness_native_hashes(
     sub: &dugite_primitives::transaction::SubTransaction,
 ) -> Vec<(Hash28, &NativeScript)> {
-    let raws = sub_tx_witness_native_original_bytes(sub)
-        .filter(|v| v.len() == sub.witness_set.native_scripts.len());
+    let Ok(raws) = sub_tx_witness_native_original_bytes(sub) else {
+        return Vec::new();
+    };
     sub.witness_set
         .native_scripts
         .iter()

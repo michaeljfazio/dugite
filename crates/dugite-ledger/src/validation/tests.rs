@@ -19555,16 +19555,19 @@ mod tests {
         }
 
         /// CBOR for a Dijkstra top-level tx spending `locked` (output `coin_out`,
-        /// fee `fee`) with ONE sub-transaction (empty body) whose witness set
-        /// carries the native script given as raw bytes in `script_cbor`.
+        /// fee `fee`) with ONE sub-transaction (no outputs; it spends
+        /// `sub_input` if given) whose witness set carries the native script
+        /// given as raw bytes in `script_cbor`, as a plain array or, with
+        /// `tagged`, as a tag-258 set.
         fn dijkstra_tx_with_sub_witness_script(
             locked: [u8; 32],
+            sub_input: Option<[u8; 32]>,
             coin_out: u32,
             fee: u32,
             script_cbor: &[u8],
+            tagged: bool,
         ) -> Vec<u8> {
             let mut c = vec![0x83]; // [body, wits, aux]
-                                    // body: { 0: #6.258([[txid, 0]]), 1: [{0: addr, 1: coin}], 2: fee, 23: [sub] }
             c.extend([0xa4, 0x00, 0xd9, 0x01, 0x02, 0x81, 0x82, 0x58, 0x20]);
             c.extend(locked);
             c.push(0x00);
@@ -19576,10 +19579,23 @@ mod tests {
             c.push(0x02);
             c.push(0x1a);
             c.extend(fee.to_be_bytes());
-            c.push(0x17); // key 23
-                          // sub-tx = [ {0: [], 1: []}, {1: [script]}, null ]
-            c.extend([0x81, 0x83, 0xa2, 0x00, 0x80, 0x01, 0x80]);
-            c.extend([0xa1, 0x01, 0x81]);
+            c.push(0x17); // key 23: [sub]
+                          // sub-tx = [ {0: inputs, 1: []}, {1: [script]}, null ]
+            c.extend([0x81, 0x83, 0xa2, 0x00]);
+            match sub_input {
+                Some(id) => {
+                    c.extend([0x81, 0x82, 0x58, 0x20]);
+                    c.extend(id);
+                    c.push(0x00);
+                }
+                None => c.push(0x80),
+            }
+            c.extend([0x01, 0x80]);
+            c.extend([0xa1, 0x01]);
+            if tagged {
+                c.extend([0xd9, 0x01, 0x02]);
+            }
+            c.push(0x81);
             c.extend(script_cbor);
             c.push(0xf6);
             c.push(0xa0); // top-level witness set: {}
@@ -19606,7 +19622,14 @@ mod tests {
             let decode = |script_cbor: &[u8]| {
                 dugite_serialization::decode_transaction_for_era(
                     dugite_primitives::era::Era::Dijkstra,
-                    &dijkstra_tx_with_sub_witness_script(locked, 9_000_000, 1_000_000, script_cbor),
+                    &dijkstra_tx_with_sub_witness_script(
+                        locked,
+                        None,
+                        9_000_000,
+                        1_000_000,
+                        script_cbor,
+                        false,
+                    ),
                 )
                 .expect("a well-formed Dijkstra tx must decode")
             };
@@ -19666,6 +19689,93 @@ mod tests {
                     ValidationError::MissingScriptWitness(x) if *x == h_indef.to_hex()
                 )),
                 "the script provides the hash of its own original bytes: {errors:?}"
+            );
+        }
+
+        /// #1289, wire level: a need ONLY a sub-transaction has (it spends the
+        /// script-locked input) is met by a canonical sub-tx witness script, and
+        /// NOT by the same script in a non-canonical form. Both with the witness
+        /// key 1 as a plain array and as a tag-258 set.
+        #[test]
+        fn dijkstra_sub_tx_only_need_requires_canonical_witness_script() {
+            let script = NativeScript::ScriptAll(vec![]);
+            let h = hash_of(&script);
+            let sub_locked = [0x09; 32];
+            let mut utxo = utxo_with_ref(&pubkey_script());
+            utxo.insert(txin(sub_locked), script_locked_out(h, 5_000_000));
+            let missing = |errors: &[ValidationError]| {
+                errors.iter().any(
+                    |e| matches!(e, ValidationError::MissingScriptWitness(x) if *x == h.to_hex()),
+                )
+            };
+            for tagged in [false, true] {
+                for (cbor, canonical) in [
+                    (&[0x82, 0x01, 0x80][..], true),
+                    (&[0x9f, 0x01, 0x80, 0xff][..], false),
+                ] {
+                    let tx = dugite_serialization::decode_transaction_for_era(
+                        dugite_primitives::era::Era::Dijkstra,
+                        &dijkstra_tx_with_sub_witness_script(
+                            FUND_ID,
+                            Some(sub_locked),
+                            9_000_000,
+                            1_000_000,
+                            cbor,
+                            tagged,
+                        ),
+                    )
+                    .expect("a well-formed Dijkstra tx must decode");
+                    let errors = validate(&tx, &utxo);
+                    assert_eq!(
+                        missing(&errors),
+                        !canonical,
+                        "tagged={tagged} canonical={canonical}: {errors:?}"
+                    );
+                }
+            }
+        }
+
+        /// #1289: a sub-tx whose kept raw witness CBOR disagrees with its
+        /// decoded native scripts is rejected, never hashed over a re-encode.
+        #[test]
+        fn dijkstra_sub_tx_inconsistent_raw_witness_cbor_is_rejected() {
+            let script = NativeScript::ScriptAll(vec![]);
+            let h = hash_of(&script);
+            let locked = [0x05; 32];
+            let mut utxo = UtxoSet::new();
+            utxo.insert(txin(locked), script_locked_out(h, 10_000_000));
+            let mut tx = dugite_serialization::decode_transaction_for_era(
+                dugite_primitives::era::Era::Dijkstra,
+                &dijkstra_tx_with_sub_witness_script(
+                    locked,
+                    None,
+                    9_000_000,
+                    1_000_000,
+                    &[0x82, 0x01, 0x80],
+                    false,
+                ),
+            )
+            .expect("decodes");
+            let errors = validate(&tx, &utxo);
+            assert!(
+                !errors
+                    .iter()
+                    .any(|e| matches!(e, ValidationError::MissingScriptWitness(_))),
+                "control: {errors:?}"
+            );
+            tx.body.sub_transactions[0].raw_witness_cbor = Some(vec![0xa0]);
+            let errors = validate(&tx, &utxo);
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| matches!(e, ValidationError::ScriptFailed(m) if m.contains("raw witness set"))),
+                "{errors:?}"
+            );
+            assert!(
+                errors.iter().any(
+                    |e| matches!(e, ValidationError::MissingScriptWitness(x) if *x == h.to_hex())
+                ),
+                "no re-encode fallback: {errors:?}"
             );
         }
 
