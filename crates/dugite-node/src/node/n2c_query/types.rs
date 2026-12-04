@@ -353,6 +353,20 @@ pub enum QueryResult {
     /// orientation of `FilteredVoteDelegatees` (tag 28), per Haskell
     /// `ouroboros-consensus-cardano` `Shelley/Ledger/Query.hs`.
     DRepDelegations(Vec<DRepDelegationGroup>),
+    /// `QueryIfCurrent` for an era other than the ledger's current one: the
+    /// `Left (MismatchEraInfo ..)` branch of the HFC `Either`
+    /// (`HardForkQueryResult`, ouroboros-consensus release-5.4.0.1
+    /// `HardFork/Combinator/Ledger/Query.hs` `interpretQueryIfCurrent`).
+    ///
+    /// Both fields are HFC era indices (Byron 0 .. Dijkstra 7). The wire form is
+    /// `array(2) [[query_era, name], [ledger_era, name]]` with NO `array(1)`
+    /// success wrapper (`encodeEitherMismatch`).
+    EraMismatch {
+        /// The era the client named in its `QueryIfCurrent`.
+        query_era: u32,
+        /// The era the ledger is actually in.
+        ledger_era: u32,
+    },
     Error(String),
 }
 

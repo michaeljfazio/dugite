@@ -613,29 +613,180 @@ fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
     a
 }
 
-/// Estimate `query tip`'s `syncProgress` as `tip_slot / expected_tip_slot * 100`,
-/// capped at 100.
+/// One era of the node's `EraHistory` (`GetInterpreter`): the part `query tip` needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EraSummaryView {
+    start_time_pico: u128,
+    start_slot: u64,
+    start_epoch: u64,
+    /// `None` for the current, unbounded era.
+    end_slot: Option<u64>,
+    epoch_size: u64,
+    slot_length_ms: u64,
+}
+
+/// Parse a `GetInterpreter` reply `MsgResult [4, EraHistory]`.
 ///
-/// Byron slots are 20s each on every real network (Shelley+ slots are 1s) —
-/// so `expected_tip_slot` cannot be `elapsed_secs` uniformly, or it
-/// overshoots by `byron_slot_count * 19` seconds' worth of phantom slots,
-/// permanently capping the reported percentage below 100% even exactly at
-/// tip (confirmed live against preprod: tip slot/hash byte-identical to a
-/// real cardano-node oracle while the old formula reported 98.77%).
-/// `byron_slot_count` is 0 on preview (pure Shelley from genesis), so this
-/// is a no-op there.
-fn compute_sync_progress(tip_slot: u64, elapsed_secs: u64, byron_slot_count: u64) -> f64 {
-    let byron_wall_seconds = byron_slot_count.saturating_mul(20);
-    let expected_tip_slot = if elapsed_secs <= byron_wall_seconds {
-        elapsed_secs / 20
-    } else {
-        byron_slot_count + (elapsed_secs - byron_wall_seconds)
-    };
-    if expected_tip_slot > 0 {
-        (tip_slot as f64 / expected_tip_slot as f64 * 100.0).min(100.0)
-    } else {
-        100.0
+/// `EraHistory` is an array of `EraSummary = [start Bound, EraEnd, EraParams]` (the
+/// node writes it as an indefinite array, `ouroboros-consensus` `HardFork/History`):
+/// `Bound = [relative time (picoseconds), slot, epoch]`, `EraEnd` a `Bound` or `null`,
+/// `EraParams = [epoch size, slot length (ms), safe zone, genesis window]`. The time may
+/// be a CBOR bignum (mainnet's Byron end time exceeds `u64`).
+fn parse_era_history(raw: &[u8]) -> Result<Vec<EraSummaryView>> {
+    let mut d = minicbor::Decoder::new(raw);
+    let _ = d.array();
+    let tag = d.u32().unwrap_or(999);
+    if tag != 4 {
+        anyhow::bail!("Expected MsgResult tag 4, got {tag}");
     }
+    let bad = |what: &str| anyhow::anyhow!("malformed era history: {what}");
+    let pico = |d: &mut minicbor::Decoder<'_>| -> Result<u128> {
+        if d.datatype().map_err(|_| bad("time"))? == minicbor::data::Type::Tag {
+            d.tag().map_err(|_| bad("bignum tag"))?;
+            let bytes = d.bytes().map_err(|_| bad("bignum"))?;
+            if bytes.len() > 16 {
+                return Err(bad("bignum too large"));
+            }
+            Ok(bytes
+                .iter()
+                .fold(0u128, |acc, b| (acc << 8) | u128::from(*b)))
+        } else {
+            Ok(u128::from(d.u64().map_err(|_| bad("time"))?))
+        }
+    };
+    let mut out = Vec::new();
+    let mut read_one = |d: &mut minicbor::Decoder<'_>| -> Result<()> {
+        if d.array().map_err(|_| bad("summary"))? != Some(3) {
+            return Err(bad("summary is not array(3)"));
+        }
+        if d.array().map_err(|_| bad("bound"))? != Some(3) {
+            return Err(bad("start bound is not array(3)"));
+        }
+        let start_time_pico = pico(d)?;
+        let start_slot = d.u64().map_err(|_| bad("start slot"))?;
+        let start_epoch = d.u64().map_err(|_| bad("start epoch"))?;
+        let end_slot = if d.datatype().map_err(|_| bad("end"))? == minicbor::data::Type::Null {
+            d.null().map_err(|_| bad("null"))?;
+            None
+        } else {
+            if d.array().map_err(|_| bad("end bound"))? != Some(3) {
+                return Err(bad("end bound is not array(3)"));
+            }
+            pico(d)?;
+            let slot = d.u64().map_err(|_| bad("end slot"))?;
+            d.skip().map_err(|_| bad("end epoch"))?;
+            Some(slot)
+        };
+        let params = d.array().map_err(|_| bad("params"))?;
+        let epoch_size = d.u64().map_err(|_| bad("epoch size"))?;
+        let slot_length_ms = d.u64().map_err(|_| bad("slot length"))?;
+        for _ in 2..params.unwrap_or(2) {
+            d.skip().map_err(|_| bad("params"))?;
+        }
+        out.push(EraSummaryView {
+            start_time_pico,
+            start_slot,
+            start_epoch,
+            end_slot,
+            epoch_size,
+            slot_length_ms,
+        });
+        Ok(())
+    };
+    match d.array().map_err(|_| bad("history"))? {
+        Some(n) => {
+            for _ in 0..n {
+                read_one(&mut d)?;
+            }
+        }
+        None => {
+            while d.datatype().map_err(|_| bad("history"))? != minicbor::data::Type::Break {
+                read_one(&mut d)?;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The era summary a slot falls in (`Interpreter`'s search: the era whose
+/// `[start, end)` holds the slot).
+fn summary_for_slot(history: &[EraSummaryView], slot: u64) -> Option<&EraSummaryView> {
+    history
+        .iter()
+        .find(|e| slot >= e.start_slot && e.end_slot.is_none_or(|end| slot < end))
+}
+
+/// `slotToEpoch`: `(epoch, slot in epoch, slots to epoch end)` for `slot`, from the era
+/// history, in every era (cardano-cli's `query tip` derives all three this way).
+fn slot_to_epoch(history: &[EraSummaryView], slot: u64) -> Option<(u64, u64, u64)> {
+    let e = summary_for_slot(history, slot)?;
+    if e.epoch_size == 0 {
+        return None;
+    }
+    let rel = slot - e.start_slot;
+    let in_epoch = rel % e.epoch_size;
+    Some((
+        e.start_epoch + rel / e.epoch_size,
+        in_epoch,
+        e.epoch_size - in_epoch,
+    ))
+}
+
+/// The tip's time in whole seconds SINCE SYSTEM START (`RelativeTime`, floored by
+/// `relativeTimeSeconds`): the era's start time plus the slots since it, summed in
+/// picoseconds and floored once.
+fn tip_relative_secs(history: &[EraSummaryView], tip_slot: u64) -> Option<u128> {
+    let e = summary_for_slot(history, tip_slot)?;
+    let pico = e.start_time_pico
+        + u128::from(tip_slot - e.start_slot) * u128::from(e.slot_length_ms) * 1_000_000_000;
+    Some(pico / 1_000_000_000_000)
+}
+
+/// `query tip`'s `syncProgress`, ported from cardano-cli 11.7.0.0's `percentage`
+/// (`Cardano/CLI/EraBased/Query/Run.hs` L179-202, called at L283-289 with a tolerance of
+/// 600 s). Both times are RELATIVE TO SYSTEM START there (`nowSeconds = toRelativeTime
+/// systemStart <$> getCurrentTime`; the tip's is `getProgress tipSlotNo eraHistory`):
+///
+/// ```text
+/// sa = floor(tipRel) + 1;  sb = floor(nowRel) + 1;  ua = min (sa + 600) sb
+/// pc = ua / sb * 100
+/// ```
+///
+/// so a tip within ten minutes of `now` reads exactly 100.00, and a chain that is a
+/// fraction of the way through its life reads that fraction: a 24,680 s tip a million
+/// seconds after system start reads `(24680 + 1 + 600) / (1,024,680 + 1) * 100 = 2.47`.
+///
+/// `now_rel_secs` is the integer floor of `now - systemStart`, negative if the clock is
+/// before system start (an integer floor of a negative time is the time itself). `sb <= 0`
+/// has no percentage (Haskell would divide by zero or go negative); it is an error here.
+fn sync_progress(tip_rel_secs: u128, now_rel_secs: i128) -> Result<f64> {
+    const TOLERANCE: i128 = 600;
+    let sa = tip_rel_secs as i128 + 1;
+    let sb = now_rel_secs + 1;
+    if sb <= 0 {
+        anyhow::bail!(
+            "cannot compute syncProgress: the clock is {} s before the system start",
+            -now_rel_secs
+        );
+    }
+    let ua = (sa + TOLERANCE).min(sb);
+    Ok(ua as f64 / sb as f64 * 100.0)
+}
+
+/// The clock `query tip` reads: seconds since the Unix epoch. In a debug build (the one the
+/// integration tests spawn) `DUGITE_CLI_NOW_UNIX_SECS` pins it; the variable does not exist
+/// in a release build. An unparsable value is an error, not a fallback.
+fn now_unix_secs() -> Result<u64> {
+    #[cfg(debug_assertions)]
+    if let Ok(v) = std::env::var("DUGITE_CLI_NOW_UNIX_SECS") {
+        return v
+            .parse::<u64>()
+            .map_err(|e| anyhow::anyhow!("DUGITE_CLI_NOW_UNIX_SECS={v:?} is not a number: {e}"));
+    }
+    Ok(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs())
 }
 
 /// Map era index to era name
@@ -1616,83 +1767,86 @@ impl QueryCmd {
                     .await
                     .map_err(|e| anyhow::anyhow!("Failed to query tip: {e}"))?;
 
-                let epoch = client.query_epoch().await.unwrap_or(0);
-                let era = client.query_era().await.unwrap_or(6);
-                // `GetLedgerTip` does not carry a block number, so `tip.block_no`
-                // is always `None` here (see TipResult docs, issue #407). Fall
-                // back to 0 if `GetChainBlockNo` also fails.
+                // cardano-cli 11.x `runQueryTipCmd` builds the tip from `GetCurrentEra`,
+                // `GetInterpreter` (the era history), `GetChainBlockNo`, `GetChainPoint`
+                // and `GetSystemStart` and never asks `GetEpochNo`: epoch, slotInEpoch
+                // and slotsToEpochEnd are `slotToEpoch tipSlot eraHistory`. None of them
+                // is an era-specific query, so `query tip` works in every era, Byron
+                // included.
+                let era = client
+                    .query_era()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Failed to query the current era: {e}"))?;
+                let history_raw = client
+                    .query_era_history()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Failed to query the era history: {e}"))?;
+                let history = parse_era_history(&history_raw)?;
                 let block_no = client
                     .query_block_no()
                     .await
-                    .ok()
-                    .or(tip.block_no)
-                    .unwrap_or(0);
-
-                // Query system start time from the node for accurate sync progress
-                let system_start_str = client.query_system_start().await.ok();
+                    .map_err(|e| anyhow::anyhow!("Failed to query the block number: {e}"))?;
+                let system_start_str = client
+                    .query_system_start()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Failed to query the system start: {e}"))?;
 
                 release_and_done(&mut client).await;
 
                 let hash_hex = hex::encode(&tip.hash);
                 let era_str = era_name(era);
 
-                // Calculate sync progress using the node's system start time
-                let now_secs = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                let genesis_unix = system_start_str
-                    .as_deref()
-                    .and_then(parse_iso8601_to_unix)
-                    .unwrap_or(match testnet_magic {
-                        Some(2) => 1_666_656_000u64, // Preview
-                        Some(1) => 1_654_041_600u64, // Preprod
-                        _ => 1_596_059_091u64,       // Mainnet Shelley
-                    });
-                let elapsed_secs = now_secs.saturating_sub(genesis_unix);
-
-                // Epoch slot position, and the Byron→Shelley boundary slot
-                // `sync_progress` below also needs.
-                //
-                // Shelley+ slots elapsed since the Byron→Shelley boundary go
-                // through `(slot - byron_slots) % shelley_epoch_length`. Byron
-                // ran 21,600 slots per epoch for `byron_epochs` epochs, so the
-                // boundary slot is `byron_epochs × 21_600`.
-                //
-                // - mainnet:  208 Byron epochs → 4,492,800 slot offset; Shelley
-                //             epoch length 432,000 (5 days @ 1s).
-                // - preprod:    4 Byron epochs →    86,400 slot offset; Shelley
-                //             epoch length 432,000.
-                // - preview:    0 Byron epochs (pure Shelley from genesis);
-                //             Shelley epoch length  86,400 (1 day).
-                let (byron_offset, epoch_length): (u64, u64) = match testnet_magic {
-                    Some(2) => (0, 86400),        // Preview
-                    Some(1) => (86_400, 432_000), // Preprod
-                    _ => (4_492_800, 432_000),    // Mainnet (and other 432k networks)
-                };
-
-                let sync_progress = compute_sync_progress(tip.slot, elapsed_secs, byron_offset);
-
-                let shelley_relative = tip.slot.saturating_sub(byron_offset);
-                let slot_in_epoch = if epoch_length > 0 {
-                    shelley_relative % epoch_length
-                } else {
-                    0
-                };
-                let slots_to_epoch_end = epoch_length.saturating_sub(slot_in_epoch);
+                let now_secs = now_unix_secs()?;
+                let genesis_unix = parse_iso8601_to_unix(&system_start_str).ok_or_else(|| {
+                    anyhow::anyhow!("Cannot parse system start: {system_start_str}")
+                })?;
+                let now_rel = i128::from(now_secs) - i128::from(genesis_unix);
 
                 // cardano-cli 10.x JSON output format (fields in alphabetical order):
                 // block, epoch, era, hash, slot, slotInEpoch, slotsToEpochEnd, syncProgress
                 // NOTE: cardano-cli does NOT include a "network" field.
+                //
+                // cardano-cli 11.7.0.0 `runQueryTipCmd` (Run.hs L265-277): a slot past the era
+                // history's horizon has no epoch. It warns "Epoch unavailable: Past horizon:"
+                // and prints only the chain tip (block, hash, slot), with no era, epoch,
+                // slotInEpoch, slotsToEpochEnd or syncProgress. (cardano-cli appends
+                // `show PastHorizonException` to the line, a Haskell record this client
+                // cannot reproduce; the slot stands in for it.)
+                let mut fields: Vec<String> = vec![format!("\"block\": {block_no}")];
+                match slot_to_epoch(&history, tip.slot) {
+                    Some((epoch, slot_in_epoch, slots_to_epoch_end)) => {
+                        fields.push(format!("\"epoch\": {epoch}"));
+                        fields.push(format!("\"era\": \"{era_str}\""));
+                        fields.push(format!("\"hash\": \"{hash_hex}\""));
+                        fields.push(format!("\"slot\": {}", tip.slot));
+                        fields.push(format!("\"slotInEpoch\": {slot_in_epoch}"));
+                        fields.push(format!("\"slotsToEpochEnd\": {slots_to_epoch_end}"));
+                        // Any failure of the sync progress only warns (Run.hs L291-294);
+                        // the rest is still printed. `sb <= 0` (the clock at or before the
+                        // system start) has no percentage here (cardano-cli prints 100.00
+                        // for sb < 0 and NaN for sb == 0), so it is omitted with the warning.
+                        let progress = tip_relative_secs(&history, tip.slot)
+                            .ok_or_else(|| anyhow::anyhow!("Past horizon"))
+                            .and_then(|tip_rel| sync_progress(tip_rel, now_rel));
+                        match progress {
+                            Ok(progress) => {
+                                fields.push(format!("\"syncProgress\": \"{progress:.2}\""));
+                            }
+                            Err(e) => eprintln!("Warning: Sync progress unavailable: {e}"),
+                        }
+                    }
+                    None => {
+                        eprintln!(
+                            "Warning: Epoch unavailable: Past horizon: slot {} is past the \
+                             end of the era history",
+                            tip.slot
+                        );
+                        fields.push(format!("\"hash\": \"{hash_hex}\""));
+                        fields.push(format!("\"slot\": {}", tip.slot));
+                    }
+                }
                 println!("{{");
-                println!("    \"block\": {block_no},");
-                println!("    \"epoch\": {epoch},");
-                println!("    \"era\": \"{era_str}\",");
-                println!("    \"hash\": \"{hash_hex}\",");
-                println!("    \"slot\": {},", tip.slot);
-                println!("    \"slotInEpoch\": {slot_in_epoch},");
-                println!("    \"slotsToEpochEnd\": {slots_to_epoch_end},");
-                println!("    \"syncProgress\": \"{sync_progress:.2}\"");
+                println!("    {}", fields.join(",\n    "));
                 println!("}}");
                 Ok(())
             }
@@ -1827,6 +1981,10 @@ impl QueryCmd {
                     decoder.set_position(pos);
                 }
 
+                // `GetStakeDistribution2` (tag 37): `PoolDistr` = `array(2) [Map pool
+                // IndividualPoolStake, total active stake]`.
+                let _ = decoder.array();
+
                 // Collect pool entries for output
                 struct PoolEntry {
                     pool_hex: String,
@@ -1838,12 +1996,13 @@ impl QueryCmd {
                 read_map_items(&mut decoder, |decoder| {
                     let pool_id = decoder.bytes().unwrap_or(&[]);
                     let pool_hex = hex::encode(pool_id);
-                    let _ = decoder.array(); // IndividualPoolStake array(2)
-                                             // tag(30) rational
+                    // IndividualPoolStake = array(3) [tag(30) rational, stake, vrf_hash]
+                    let _ = decoder.array();
                     let _ = decoder.tag();
                     let _ = decoder.array();
                     let num = decoder.u64().unwrap_or(0);
                     let den = decoder.u64().unwrap_or(1);
+                    decoder.skip().ok(); // individualTotalPoolStake
                     decoder.skip().ok(); // vrf_hash
                     entries.push(PoolEntry { pool_hex, num, den });
                 });
@@ -2811,10 +2970,28 @@ impl QueryCmd {
                 testnet_magic,
                 stake_pool_id,
             } => {
+                // `--stake-pool-id` is bech32 `pool1...` or hex, as cardano-cli reads it
+                // (`Common/Option.hs` L2636-2644). An id that is neither is an error, never a
+                // query for every pool. With one, ask for that pool only (a request for every
+                // pool is a set of every pool id, ~30 bytes each).
+                let wanted: Option<Vec<Vec<u8>>> = match stake_pool_id.as_deref() {
+                    None => None,
+                    Some(id) => {
+                        let bytes = crate::commands::credential::decode_hex_or_bech32(id)?;
+                        if bytes.len() != 28 {
+                            anyhow::bail!(
+                                "--stake-pool-id: a pool id is 28 bytes, '{id}' is {}",
+                                bytes.len()
+                            );
+                        }
+                        Some(vec![bytes])
+                    }
+                };
+                let wanted_hex = wanted.as_ref().map(|w| hex::encode(&w[0]));
                 let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
 
                 let result = client
-                    .query_pool_params()
+                    .query_pool_params(wanted.as_deref())
                     .await
                     .map_err(|e| anyhow::anyhow!("Failed to query pool params: {e}"))?;
 
@@ -2954,8 +3131,8 @@ impl QueryCmd {
                 });
 
                 // Filter by pool ID if provided
-                let filtered: Vec<_> = if let Some(ref pid) = stake_pool_id {
-                    pools.iter().filter(|p| p.pool_id.contains(pid)).collect()
+                let filtered: Vec<_> = if let Some(ref pid) = wanted_hex {
+                    pools.iter().filter(|p| &p.pool_id == pid).collect()
                 } else {
                     pools.iter().collect()
                 };
@@ -4273,81 +4450,115 @@ mod tests {
         assert_eq!(ts, 1669248000);
     }
 
-    /// Reproduces the exact scenario found live against real preprod: a node
-    /// byte-exact at tip (confirmed against a real cardano-node 11.0.1
-    /// oracle) still reported `syncProgress: "98.77"` under the old
-    /// uniform-1s/slot formula. Byron slots are 20s each, not 1s, so
-    /// `elapsed_secs` computed from wall-clock genesis time overshoots the
-    /// expected slot count by 19x the Byron slot count's worth of seconds.
-    #[test]
-    fn compute_sync_progress_reports_100_at_true_tip_on_preprod() {
-        let preprod_byron_slots = 86_400u64; // 4 Byron epochs x 21,600
-        let tip_slot = 131_546_547u64; // real preprod tip observed live this session
-                                       // elapsed_secs consistent with `tip_slot` being the TRUE tip: Byron's
-                                       // 86,400 slots each took 20s, then 1s/slot for the rest.
-        let elapsed_secs = preprod_byron_slots * 20 + (tip_slot - preprod_byron_slots);
-
-        let progress = compute_sync_progress(tip_slot, elapsed_secs, preprod_byron_slots);
-        assert!(
-            (progress - 100.0).abs() < 0.01,
-            "a node exactly at tip must report ~100%, got {progress} \
-             (the old uniform-1s/slot formula reported 98.77% for this exact \
-             scenario, confirmed live against a real cardano-node oracle)"
-        );
+    /// preprod-shaped history: 4 Byron epochs of 21,600 20-second slots, then Shelley
+    /// epochs of 432,000 one-second slots.
+    fn preprod_history() -> Vec<EraSummaryView> {
+        vec![
+            EraSummaryView {
+                start_time_pico: 0,
+                start_slot: 0,
+                start_epoch: 0,
+                end_slot: Some(86_400),
+                epoch_size: 21_600,
+                slot_length_ms: 20_000,
+            },
+            EraSummaryView {
+                start_time_pico: 86_400u128 * 20 * 1_000_000_000_000,
+                start_slot: 86_400,
+                start_epoch: 4,
+                end_slot: None,
+                epoch_size: 432_000,
+                slot_length_ms: 1_000,
+            },
+        ]
     }
 
+    /// cardano-cli's `percentage` with its 600 s tolerance, on times RELATIVE TO SYSTEM
+    /// START: `sa = tipRel + 1; sb = nowRel + 1; ua = min (sa + 600) sb; ua / sb * 100`.
     #[test]
-    fn compute_sync_progress_old_formula_would_have_undercounted() {
-        // Same inputs as above, but computed with the OLD (buggy) formula —
-        // pins the exact regression this fix corrects, so a future revert
-        // is caught even if the "at true tip" test above is weakened.
-        let preprod_byron_slots = 86_400u64;
-        let tip_slot = 131_546_547u64;
-        let elapsed_secs = preprod_byron_slots * 20 + (tip_slot - preprod_byron_slots);
-
-        let old_buggy_progress = (tip_slot as f64 / elapsed_secs as f64 * 100.0).min(100.0);
-        assert!(
-            (old_buggy_progress - 98.77).abs() < 0.01,
-            "sanity check on the test's own construction: expected the old \
-             formula to reproduce ~98.77%, got {old_buggy_progress}"
-        );
-
-        let fixed_progress = compute_sync_progress(tip_slot, elapsed_secs, preprod_byron_slots);
-        assert!(
-            fixed_progress > old_buggy_progress + 1.0,
-            "the fix must materially change the reported value for this \
-             scenario, not coincidentally match it"
-        );
+    fn sync_progress_is_clis_percentage_with_a_600_second_tolerance() {
+        let tip = 24_680u128;
+        // No lag, a 2 s lag, and a lag exactly at the tolerance: 100.00.
+        for lag in [0i128, 2, 300, 599, 600] {
+            assert_eq!(
+                format!("{:.2}", sync_progress(tip, tip as i128 + lag).unwrap()),
+                "100.00",
+                "lag {lag}"
+            );
+        }
+        // A million seconds after system start, by hand from the Haskell formula:
+        //   sa = 24,680 + 1 = 24,681;  sb = 1,024,680 + 1 = 1,024,681
+        //   ua = min (24,681 + 600) 1,024,681 = 25,281
+        //   pc = 25,281 / 1,024,681 * 100 = 2.4672...  ->  "2.47"
+        let progress = sync_progress(tip, 1_024_680).unwrap();
+        assert_eq!(progress, 25_281.0 / 1_024_681.0 * 100.0);
+        assert_eq!(format!("{progress:.2}"), "2.47");
+        // 601 s of lag is below 100.
+        assert!(sync_progress(tip, tip as i128 + 601).unwrap() < 100.0);
     }
 
+    /// A clock before the system start: the relative time is a negative integer. While
+    /// `sb = now + 1` is positive there is a percentage; at `sb <= 0` there is none, and
+    /// that is an error, never inf or NaN.
     #[test]
-    fn compute_sync_progress_mid_byron_era_uses_20s_per_slot() {
-        // Halfway through Byron's 86,400 preprod slots: 43,200 slots should
-        // need 43,200 * 20 = 864,000 elapsed seconds, not 43,200.
-        let preprod_byron_slots = 86_400u64;
-        let tip_slot = 43_200u64;
-        let elapsed_secs = 43_200 * 20;
-
-        let progress = compute_sync_progress(tip_slot, elapsed_secs, preprod_byron_slots);
-        assert!(
-            (progress - 100.0).abs() < 0.01,
-            "mid-Byron-era tip must still report ~100% when wall-clock time \
-             matches the 20s/slot Byron rate, got {progress}"
-        );
+    fn sync_progress_refuses_a_clock_before_the_system_start() {
+        assert!(sync_progress(0, -1).is_err(), "sb = 0");
+        assert!(sync_progress(0, -50).is_err(), "sb < 0");
+        assert!(sync_progress(0, 0).unwrap().is_finite());
     }
 
+    /// The tip's time is the era's start time plus the slots since it, summed in picoseconds
+    /// and floored once: a 20-second Byron slot is 20 s, and sub-second parts are not
+    /// truncated early.
     #[test]
-    fn compute_sync_progress_preview_unaffected_zero_byron_slots() {
-        // Preview is pure Shelley from genesis (byron_slot_count = 0) — the
-        // fix must be a no-op there, matching the pre-fix behavior exactly
-        // for the one network it was already correct for.
-        let tip_slot = 1000u64;
-        let elapsed_secs = 1000u64;
-        let progress = compute_sync_progress(tip_slot, elapsed_secs, 0);
-        assert!(
-            (progress - 100.0).abs() < 0.01,
-            "preview (byron_slot_count=0) must behave as plain 1s/slot, got {progress}"
+    fn the_tips_relative_time_uses_each_eras_slot_length_and_floors_once() {
+        let h = preprod_history();
+        assert_eq!(tip_relative_secs(&h, 43_200), Some(43_200 * 20));
+        assert_eq!(
+            tip_relative_secs(&h, 131_546_547),
+            Some(86_400 * 20 + (131_546_547 - 86_400))
         );
+        // 1.5 s slots, start 0.9999999 s: floor once over the full sum.
+        let odd = vec![EraSummaryView {
+            start_time_pico: 999_999_900_000,
+            start_slot: 0,
+            start_epoch: 0,
+            end_slot: None,
+            epoch_size: 10,
+            slot_length_ms: 1_500,
+        }];
+        // 0.9999999 + 3 * 1.5 = 5.4999999 -> 5; + 1 * 1.5 = 2.4999999 -> 2.
+        assert_eq!(tip_relative_secs(&odd, 3), Some(5));
+        assert_eq!(tip_relative_secs(&odd, 1), Some(2));
+        assert_eq!(tip_relative_secs(&odd, 0), Some(0));
+    }
+
+    /// `slotToEpoch` through the history, in Byron, at the boundary and after it.
+    #[test]
+    fn slot_to_epoch_uses_each_eras_own_epoch_size() {
+        let h = preprod_history();
+        assert_eq!(slot_to_epoch(&h, 0), Some((0, 0, 21_600)));
+        assert_eq!(slot_to_epoch(&h, 21_601), Some((1, 1, 21_599)));
+        assert_eq!(slot_to_epoch(&h, 86_399), Some((3, 21_599, 1)));
+        assert_eq!(slot_to_epoch(&h, 86_400), Some((4, 0, 432_000)));
+        assert_eq!(
+            slot_to_epoch(&h, 131_546_547),
+            Some((
+                4 + (131_546_547 - 86_400) / 432_000,
+                (131_546_547 - 86_400) % 432_000,
+                432_000 - (131_546_547 - 86_400) % 432_000
+            ))
+        );
+        // A Byron history with another k: epochs of 10 * 40 = 400 slots.
+        let devnet = vec![EraSummaryView {
+            start_time_pico: 0,
+            start_slot: 0,
+            start_epoch: 0,
+            end_slot: None,
+            epoch_size: 400,
+            slot_length_ms: 20_000,
+        }];
+        assert_eq!(slot_to_epoch(&devnet, 1_234), Some((3, 34, 366)));
     }
 
     #[test]

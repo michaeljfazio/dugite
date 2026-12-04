@@ -233,9 +233,17 @@ impl LocalStateQueryServer {
                     // C11 fix: cap the query blob size before attempting parse.
                     // A 1 MB blob of malformed deeply-nested CBOR (e.g. 0x81 bytes) can
                     // consume O(N) CPU time in minicbor's skip/array traversal before
-                    // returning an error. The outer channel ingress limit is 1 MB;
-                    // legitimate queries are tiny (< 1 KB). Cap at 4 KB.
-                    const MAX_QUERY_CBOR_BYTES: usize = 4096;
+                    // returning an error. The cap bounds that work, and must still admit
+                    // what Haskell accepts without a limit for the set-argument queries:
+                    // `GetStakePoolParams` / `GetPoolState` / `GetStakeSnapshots` /
+                    // `GetSPOStakeDistr` over every pool (~30 bytes per pool id),
+                    // `GetFilteredDelegationsAndRewardAccounts` over many credentials and
+                    // `GetUTxOByTxIn` over thousands of inputs (~40 bytes each). 256 KiB
+                    // fits about 8,000 pool ids or 6,000 TxIns (mainnet has ~3,200
+                    // registered pools), is a quarter of the 1 MiB per-message ingress
+                    // limit the mux already enforces on this protocol, and keeps the
+                    // linear validation and decode passes cheap.
+                    const MAX_QUERY_CBOR_BYTES: usize = 256 * 1024;
                     if query_cbor.len() > MAX_QUERY_CBOR_BYTES {
                         return Err(ProtocolError::InvalidMessage {
                             protocol: "LocalStateQuery",
@@ -955,7 +963,8 @@ mod tests {
 
     // ── C11 test: oversized MsgQuery blob is rejected ─────────────────────────
 
-    /// C11: a MsgQuery with > 4096 bytes of query CBOR must disconnect the client.
+    /// C11: a MsgQuery with more than `MAX_QUERY_CBOR_BYTES` (256 KiB) of query CBOR must
+    /// disconnect the client.
     #[tokio::test]
     async fn c11_oversized_query_blob_rejected() {
         let (mut channel, _egress_rx, ingress_tx) = make_test_channel();
@@ -972,14 +981,14 @@ mod tests {
             .await
             .unwrap();
 
-        // Build MsgQuery with a 5000-byte query blob (exceeds MAX_QUERY_CBOR_BYTES=4096).
+        // Build MsgQuery with a 300,000-byte query blob (exceeds MAX_QUERY_CBOR_BYTES).
         let mut buf = Vec::new();
         {
             let mut enc = Encoder::new(&mut buf);
             enc.array(2).expect("infallible");
             enc.u64(TAG_QUERY).expect("infallible");
-            // Write 5000 bytes of padding as a CBOR byte-string.
-            enc.bytes(&[0x00u8; 5000]).expect("infallible");
+            // Write the padding as a CBOR byte-string.
+            enc.bytes(&vec![0x00u8; 300_000]).expect("infallible");
         }
         ingress_tx.send(Bytes::from(buf)).await.unwrap();
 
