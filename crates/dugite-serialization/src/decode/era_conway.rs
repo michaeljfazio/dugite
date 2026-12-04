@@ -472,6 +472,24 @@ pub(crate) fn read_operational_cert(
     })
 }
 
+/// `decodeProtVer @era` (`BaseTypes.hs:254-264`): a `ProtVer` whose major is at most
+/// `succ (ProtVerHigh era)`, i.e. 12 in a Conway body (`ProtVerHigh ConwayEra = 11`) and 13 in a
+/// Dijkstra body (`ProtVerHigh DijkstraEra = 12`, `Definition/Era.hs:133,141`).
+fn read_hard_fork_protocol_version(
+    r: &mut Reader<'_>,
+    era: Era,
+) -> Result<ProtocolVersion, SerializationError> {
+    let max_major: u64 = if era == Era::Dijkstra { 13 } else { 12 };
+    let pv = read_protocol_version(r)?;
+    if pv.major > max_major {
+        return Err(SerializationError::CborDecode(format!(
+            "Protocol version {} exceeds the maximum expected version of {max_major}",
+            pv.major
+        )));
+    }
+    Ok(pv)
+}
+
 pub(crate) fn read_protocol_version(
     r: &mut Reader<'_>,
 ) -> Result<ProtocolVersion, SerializationError> {
@@ -2192,7 +2210,8 @@ pub(crate) fn read_gov_action_id(r: &mut Reader<'_>) -> Result<GovActionId, Seri
     // gov_action_id = [transaction_id, gov_action_index]
     let indef = r.read_recd_header("gov_action_id", 2)?;
     let transaction_id = read_hash32(r)?;
-    let action_index = r.read_uint()? as u32;
+    // `GovActionIx` is a `Word16` (`Governance/Procedures.hs:160-171`, derived `DecCBOR`).
+    let action_index = crate::decode::helpers::read_word16(r)? as u32;
     r.close_record(indef)?;
     Ok(GovActionId {
         transaction_id,
@@ -2304,10 +2323,10 @@ pub(crate) fn read_gov_action(
         1 => {
             // HardForkInitiation
             let prev_action_id = read_optional_gov_action_id(r)?;
-            let ver_indef = r.read_record_header("HardForkInitiation protocol version", 2)?;
-            let major = r.read_uint()?;
-            let minor = r.read_uint()?;
-            r.close_record(ver_indef)?;
+            // `HardForkInitiation (StrictMaybe ..) ProtVer`, decoded with `decodeProtVer @era`
+            // (`Governance/Procedures.hs:948,964`): `Version` (at most 13) and a `Word32` minor,
+            // and the major may not exceed `succ (ProtVerHigh era)` (`BaseTypes.hs:254-264`).
+            let ProtocolVersion { major, minor } = read_hard_fork_protocol_version(r, era)?;
             Ok(GovAction::HardForkInitiation {
                 prev_action_id,
                 protocol_version: (major, minor),
@@ -2486,13 +2505,13 @@ pub(crate) fn read_protocol_param_update(
         match key {
             0 => ppu.min_fee_a = Some(r.read_uint()?),
             1 => ppu.min_fee_b = Some(r.read_uint()?),
-            2 => ppu.max_block_body_size = Some(r.read_uint()?),
-            3 => ppu.max_tx_size = Some(r.read_uint()?),
-            4 => ppu.max_block_header_size = Some(r.read_uint()?),
+            2 => ppu.max_block_body_size = Some(crate::decode::helpers::read_word32(r)?),
+            3 => ppu.max_tx_size = Some(crate::decode::helpers::read_word32(r)?),
+            4 => ppu.max_block_header_size = Some(crate::decode::helpers::read_word16(r)?),
             5 => ppu.key_deposit = Some(read_lovelace(r)?),
             6 => ppu.pool_deposit = Some(read_lovelace(r)?),
-            7 => ppu.e_max = Some(r.read_uint()?),
-            8 => ppu.n_opt = Some(r.read_uint()?),
+            7 => ppu.e_max = Some(crate::decode::helpers::read_word32(r)?),
+            8 => ppu.n_opt = Some(crate::decode::helpers::read_word16(r)?),
             9 => {
                 let rat = r.read_rational()?;
                 ppu.a0 = Some(Rational {
@@ -2520,9 +2539,9 @@ pub(crate) fn read_protocol_param_update(
             19 => ppu.execution_costs = Some(read_ex_unit_prices(r)?),
             20 => ppu.max_tx_ex_units = Some(read_ex_units(r)?),
             21 => ppu.max_block_ex_units = Some(read_ex_units(r)?),
-            22 => ppu.max_val_size = Some(r.read_uint()?),
-            23 => ppu.collateral_percentage = Some(r.read_uint()?),
-            24 => ppu.max_collateral_inputs = Some(r.read_uint()?),
+            22 => ppu.max_val_size = Some(crate::decode::helpers::read_word32(r)?),
+            23 => ppu.collateral_percentage = Some(crate::decode::helpers::read_word16(r)?),
+            24 => ppu.max_collateral_inputs = Some(crate::decode::helpers::read_word16(r)?),
             25 => {
                 // pool_voting_thresholds
                 read_pool_voting_thresholds(r, &mut ppu)?;
@@ -2531,12 +2550,12 @@ pub(crate) fn read_protocol_param_update(
                 // drep_voting_thresholds
                 read_drep_voting_thresholds(r, &mut ppu)?;
             }
-            27 => ppu.min_committee_size = Some(r.read_uint()?),
-            28 => ppu.committee_term_limit = Some(r.read_uint()?),
-            29 => ppu.gov_action_lifetime = Some(r.read_uint()?),
+            27 => ppu.min_committee_size = Some(crate::decode::helpers::read_word16(r)?),
+            28 => ppu.committee_term_limit = Some(crate::decode::helpers::read_word32(r)?),
+            29 => ppu.gov_action_lifetime = Some(crate::decode::helpers::read_word32(r)?),
             30 => ppu.gov_action_deposit = Some(read_lovelace(r)?),
             31 => ppu.drep_deposit = Some(read_lovelace(r)?),
-            32 => ppu.drep_activity = Some(r.read_uint()?),
+            32 => ppu.drep_activity = Some(crate::decode::helpers::read_word32(r)?),
             33 => {
                 // min_fee_ref_script_cost_per_byte: NonNegativeInterval (rational).
                 // Preserve the full num/den — Haskell carries this rational through
@@ -2550,21 +2569,42 @@ pub(crate) fn read_protocol_param_update(
             // only Dijkstra's `eraPParams` list includes them.
             34 if era == Era::Dijkstra => {
                 // maxRefScriptSizePerBlock: Word32 encoded as uint
-                ppu.max_ref_script_size_per_block = Some(r.read_uint()? as u32);
+                ppu.max_ref_script_size_per_block =
+                    Some(crate::decode::helpers::read_word32(r)? as u32);
             }
             35 if era == Era::Dijkstra => {
                 // maxRefScriptSizePerTx: Word32 encoded as uint
-                ppu.max_ref_script_size_per_tx = Some(r.read_uint()? as u32);
+                ppu.max_ref_script_size_per_tx =
+                    Some(crate::decode::helpers::read_word32(r)? as u32);
             }
             36 if era == Era::Dijkstra => {
                 // refScriptCostStride: NonZero Word32 encoded as uint
                 // Must be >= 1 on the wire; we store as u32 (caller enforces > 0).
-                ppu.ref_script_cost_stride = Some(r.read_uint()? as u32);
+                // `NonZero Word32`: `decCBOR >>= nonZeroM` (`BaseTypes/NonZero.hs:102-103`).
+                let stride = crate::decode::helpers::read_word32(r)? as u32;
+                if stride == 0 {
+                    return Err(SerializationError::CborDecode(
+                        "refScriptCostStride: NonZero cannot be zero".into(),
+                    ));
+                }
+                ppu.ref_script_cost_stride = Some(stride);
             }
             37 if era == Era::Dijkstra => {
                 // refScriptCostMultiplier: PositiveInterval — CBOR rational (tag 30
                 // wrapping [numerator, denominator]) or bare [uint, uint].
                 let rat = r.read_rational()?;
+                // `PositiveInterval` is `BoundedRatio PositiveInterval Word64` with
+                // `minBound = 1 % 10^19` (`positiveIntervalEpsilon`) and `maxBound = maxBound %
+                // 1` (`BaseTypes.hs:504-510`): a value below `10^-19` (zero included) or above
+                // `2^64 - 1` fails the decode.
+                let (n, d) = (u128::from(rat.numerator), u128::from(rat.denominator));
+                if n * 10_000_000_000_000_000_000u128 < d || n > u128::from(u64::MAX) * d {
+                    return Err(SerializationError::CborDecode(
+                        "refScriptCostMultiplier: PositiveInterval out of bounds \
+                         (below 1 % 10^19 or above maxBound)"
+                            .into(),
+                    ));
+                }
                 ppu.ref_script_cost_multiplier = Some(Rational {
                     numerator: rat.numerator,
                     denominator: rat.denominator,
