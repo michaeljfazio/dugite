@@ -2747,46 +2747,87 @@ mod tests {
     }
 
     /// The ungated `read_bytes_owned` is for the fields whose Haskell decoder is NOT
-    /// `decodeBytes` (Byron, the metadatum, the bignum mantissa). Every other caller of the
-    /// production decoders must use the version-gated `read_bytes_vec`, so a new caller of the
-    /// ungated one fails here and has to be justified.
+    /// `decodeBytes` (Byron, the metadatum, the bignum mantissa). Every other caller in `src/`
+    /// must use the version-gated `read_bytes_vec`, so a new production call site fails here and
+    /// has to be justified. The allowlist is EXACT call sites (file plus enclosing function), so
+    /// a second use inside an allowed file is caught too.
     #[test]
     fn read_bytes_owned_is_not_used_for_a_gated_field() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/decode");
-        // (file, production uses allowed). Byron: cborg's plain decoder with its own rules.
-        // helpers.rs: `decodeMetadatum` takes a chunked byte string at every version.
-        // era_alonzo.rs: the auxiliary-data Plutus list, gated by its own era check.
-        // reader.rs: `read_bigint`'s bignum mantissa (a tag-2/3 payload, not a `ByteString`).
-        let allowed: &[(&str, usize)] = &[
-            ("era_byron.rs", usize::MAX),
-            ("helpers.rs", 1),
-            ("era_alonzo.rs", 1),
+        // (file under src/, enclosing fn): why the ungated reader is right there.
+        let allowed: &[(&str, &str)] = &[
+            // Byron: cborg's plain decoder with its own rules (definite only, untouched here).
+            ("decode/era_byron.rs", "read_byron_dlg_cert"),
+            ("decode/era_byron.rs", "read_byron_block_sig"),
+            ("decode/era_byron.rs", "read_byron_upprop"),
+            ("decode/era_byron.rs", "read_byron_upvote"),
+            ("decode/era_byron.rs", "decode_byron_main_block"),
+            // `decodeMetadatum` takes a chunked byte string at every version.
+            ("decode/helpers.rs", "read_metadatum"),
+            // The auxiliary-data Plutus list, gated by its own era check.
+            ("decode/era_alonzo.rs", "read_aux_plutus_list"),
+            // `read_bigint`'s bignum mantissa: a tag-2/3 payload, not a `ByteString`.
+            ("decode/reader.rs", "read_bigint"),
         ];
-        for entry in std::fs::read_dir(&dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-                continue;
+
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    out.push(path);
+                }
             }
-            let name = path.file_name().unwrap().to_str().unwrap().to_string();
-            if name == "reader.rs" {
-                continue;
-            }
-            let text = std::fs::read_to_string(&path).unwrap();
-            let production = text.split("#[cfg(test)]").next().unwrap();
-            let uses = production
-                .lines()
-                .filter(|l| !l.trim_start().starts_with("//"))
-                .filter(|l| l.contains(".read_bytes_owned("))
-                .count();
-            let limit = allowed
-                .iter()
-                .find(|(f, _)| *f == name)
-                .map_or(0, |(_, n)| *n);
-            assert!(
-                uses <= limit,
-                "{name}: {uses} production use(s) of the ungated `read_bytes_owned`, {limit} allowed; \
-                 a field read at a decoder version must use `read_bytes_vec`"
-            );
         }
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        walk(&src, &mut files);
+
+        let mut found: std::collections::BTreeSet<(String, String)> = Default::default();
+        for path in files {
+            let rel = path
+                .strip_prefix(&src)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            let text = std::fs::read_to_string(&path).unwrap();
+            // Production code is everything before the file's `#[cfg(test)] mod`.
+            let production = match text.find("#[cfg(test)]\nmod ") {
+                Some(i) => &text[..i],
+                None => &text[..],
+            };
+            let mut current = String::new();
+            for line in production.lines() {
+                let t = line.trim_start();
+                if let Some(pos) = t.find("fn ") {
+                    let head = &t[..pos];
+                    if head.is_empty()
+                        || head.ends_with("pub ")
+                        || head.contains("pub(")
+                        || head.ends_with("async ")
+                    {
+                        let name: String = t[pos + 3..]
+                            .chars()
+                            .take_while(|c| c.is_alphanumeric() || *c == '_')
+                            .collect();
+                        if !name.is_empty() {
+                            current = name;
+                        }
+                    }
+                }
+                if !t.starts_with("//") && line.contains(".read_bytes_owned(") {
+                    found.insert((rel.clone(), current.clone()));
+                }
+            }
+        }
+        let expected: std::collections::BTreeSet<(String, String)> = allowed
+            .iter()
+            .map(|(f, n)| (f.to_string(), n.to_string()))
+            .collect();
+        assert_eq!(
+            found, expected,
+            "production call sites of the ungated `read_bytes_owned` differ from the allowlist; \
+             a field read at a decoder version must use `read_bytes_vec`"
+        );
     }
 }

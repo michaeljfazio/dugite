@@ -57,6 +57,14 @@ enum Field {
     ChainCode,
     Attributes,
     PlutusV1Script,
+    PlutusV2Script,
+    PlutusV3Script,
+    MapOutputAddress,
+    ScriptRefPlutusBytes,
+    ScriptRefPlutusV2Bytes,
+    PoolRewardAccount,
+    ProposalReturnAddress,
+    TreasuryWithdrawalAccount,
 }
 
 /// `[body, witness set, ...]` of `era`, with `chunk` written as a chunked byte string.
@@ -72,7 +80,7 @@ fn tx(era: u16, chunk: Field) -> Vec<u8> {
     body.extend([0x01u8; 32]);
     body.push(0x00);
     // 1: outputs [[address, value]]
-    body.extend([0x01, 0x81, 0x82]);
+    body.extend([0x01, if era >= BABBAGE { 0x83 } else { 0x81 }, 0x82]);
     body.extend(bytes(&addr, c(Field::OutputAddress)));
     if era >= MARY {
         // value [coin, {policy: {name: 1}}]
@@ -83,6 +91,24 @@ fn tx(era: u16, chunk: Field) -> Vec<u8> {
         body.push(0x01);
     } else {
         body.extend([0x1a, 0x00, 0x2d, 0xc6, 0xc0]);
+    }
+    if era >= BABBAGE {
+        // A map-form output: {0: address, 1: coin, 3: #6.24(bytes .cbor [1, plutus script])}.
+        let mut inner = vec![0x82, 0x01];
+        inner.extend(bytes(&[0x4f; 40], c(Field::ScriptRefPlutusBytes)));
+        body.push(0xa3);
+        body.extend([0x00]);
+        body.extend(bytes(&addr, c(Field::MapOutputAddress)));
+        body.extend([0x01, 0x1a, 0x00, 0x2d, 0xc6, 0xc0, 0x03, 0xd8, 0x18]);
+        body.extend(bytes(&inner, false));
+        // The same with a PlutusV2 script (tag 2).
+        let mut inner = vec![0x82, 0x02];
+        inner.extend(bytes(&[0x4e; 40], c(Field::ScriptRefPlutusV2Bytes)));
+        body.push(0xa3);
+        body.extend([0x00]);
+        body.extend(bytes(&addr, false));
+        body.extend([0x01, 0x1a, 0x00, 0x2d, 0xc6, 0xc0, 0x03, 0xd8, 0x18]);
+        body.extend(bytes(&inner, false));
     }
     // 2: fee
     body.extend([0x02, 0x1a, 0x00, 0x03, 0x0d, 0x40]);
@@ -97,6 +123,26 @@ fn tx(era: u16, chunk: Field) -> Vec<u8> {
     body.extend([0x05, 0xa1]);
     body.extend(bytes(&reward, c(Field::RewardAccount)));
     body.push(0x05);
+    // 4: certificates, one pool registration whose reward account may be chunked.
+    body.extend([0x04, 0x81, 0x8a, 0x03]);
+    body.extend(bytes(&[0x55; 28], false));
+    body.extend(bytes(&[0x66; 32], false));
+    body.extend([0x00, 0x00, 0xd8, 0x1e, 0x82, 0x01, 0x0a]);
+    body.extend(bytes(&reward, c(Field::PoolRewardAccount)));
+    body.push(0x81);
+    body.extend(bytes(&[0x88; 28], false));
+    body.extend([0x80, 0xf6]);
+    entries += 1;
+    if era >= CONWAY {
+        // 20: one proposal `[deposit, return address, treasury withdrawals, anchor]`.
+        body.extend([0x14, 0x81, 0x84, 0x1a, 0x1d, 0xcd, 0x65, 0x00]);
+        body.extend(bytes(&reward, c(Field::ProposalReturnAddress)));
+        body.extend([0x83, 0x02, 0xa1]);
+        body.extend(bytes(&reward, c(Field::TreasuryWithdrawalAccount)));
+        body.extend([0x05, 0xf6, 0x82, 0x61, b'u']);
+        body.extend(bytes(&[0x99; 32], false));
+        entries += 1;
+    }
     if era >= MARY {
         // 9: mint {policy: {name: 1}}
         body.extend([0x09, 0xa1, 0x58, 28]);
@@ -126,6 +172,18 @@ fn tx(era: u16, chunk: Field) -> Vec<u8> {
         ws.extend(bytes(&[0x4e; 40], c(Field::PlutusV1Script)));
         ws_entries += 1;
     }
+    if era >= BABBAGE {
+        // 6: plutus v2 scripts
+        ws.extend([0x06, 0x81]);
+        ws.extend(bytes(&[0x4d; 40], c(Field::PlutusV2Script)));
+        ws_entries += 1;
+    }
+    if era >= CONWAY {
+        // 7: plutus v3 scripts
+        ws.extend([0x07, 0x81]);
+        ws.extend(bytes(&[0x4c; 40], c(Field::PlutusV3Script)));
+        ws_entries += 1;
+    }
     let mut w = vec![0xa0 | ws_entries];
     w.extend(ws);
 
@@ -152,8 +210,13 @@ fn tx(era: u16, chunk: Field) -> Vec<u8> {
 fn decoded(era: u16, chunk: Field) -> Result<String, String> {
     let t = decode_transaction(era, &tx(era, chunk)).map_err(|e| e.to_string())?;
     let all = format!(
-        "{:?}|{:?}|{:?}|{:?}",
-        t.body.outputs, t.body.withdrawals, t.body.mint, t.witness_set
+        "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+        t.body.outputs,
+        t.body.withdrawals,
+        t.body.mint,
+        t.witness_set,
+        t.body.certificates,
+        t.body.proposal_procedures
     );
     Ok(without_raw_cbor(&all))
 }
@@ -189,6 +252,22 @@ fn fields_for(era: u16) -> Vec<Field> {
     }
     if era >= ALONZO {
         f.push(Field::PlutusV1Script);
+    }
+    f.push(Field::PoolRewardAccount);
+    if era >= BABBAGE {
+        f.extend([
+            Field::MapOutputAddress,
+            Field::ScriptRefPlutusBytes,
+            Field::ScriptRefPlutusV2Bytes,
+            Field::PlutusV2Script,
+        ]);
+    }
+    if era >= CONWAY {
+        f.extend([
+            Field::PlutusV3Script,
+            Field::ProposalReturnAddress,
+            Field::TreasuryWithdrawalAccount,
+        ]);
     }
     f
 }

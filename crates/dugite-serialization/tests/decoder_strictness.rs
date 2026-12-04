@@ -345,8 +345,9 @@ fn a_url_or_dns_name_is_text_with_a_length_bound() {
         .expect_err("a byte-string url");
         assert!(err.contains("str"), "era {era}: {err}");
     }
-    // Below version 9 the bound is 64 (Shelley and Alonzo decode at 2 and 5).
-    for era in [SHELLEY, ALONZO] {
+    // Below version 9 the bound is 64: Shelley (2), Allegra (3), Mary (4), Alonzo (5) and Babbage
+    // (7, the last version below the split) all decode below it.
+    for era in [SHELLEY, 2, 3, ALONZO, 5] {
         let ok = "a".repeat(64);
         with_cert(era, pool_cert(&host_name_relay(None, &ok), &[0xf6]))
             .decode()
