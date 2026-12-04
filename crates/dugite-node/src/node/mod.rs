@@ -15752,6 +15752,86 @@ mod tests {
         }
     }
 
+    /// The `GetRatifyState` replies `dugite-cli query ratify-state`'s test decodes are this
+    /// node's own encoder output, so a layout drift between the two goes red here.
+    ///
+    /// Each reply is `encode_query_result` of a real `QueryResult::RatifyState`, pinned byte
+    /// for byte to `crates/dugite-cli/tests/fixtures/n2c_ratify_replies/<name>.hex`
+    /// (`DUGITE_REGENERATE_N2C_RATIFY_REPLIES=1` rewrites them). `rsEnacted` is a `Seq`
+    /// (`encodeSeq`) and `rsExpired` a `Set` (`encodeSet`), both indefinite above 23
+    /// elements, the set in ascending `(TxId, ix)` order.
+    #[test]
+    fn n2c_ratify_reply_fixtures_are_the_node_encoders_output() {
+        use crate::node::n2c_query::types::{
+            GovActionId, GovStateSnapshot, ProposalSnapshot, QueryResult,
+        };
+        use dugite_primitives::transaction::GovAction;
+        const FIXTURE_DIR: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../dugite-cli/tests/fixtures/n2c_ratify_replies"
+        );
+        let proposal = |i: u8| ProposalSnapshot {
+            tx_id: vec![i; 32],
+            action_index: 0,
+            action_type: "InfoAction".to_string(),
+            proposed_epoch: 40,
+            expires_epoch: 46,
+            yes_votes: 0,
+            no_votes: 0,
+            abstain_votes: 0,
+            deposit: 100_000_000_000,
+            return_addr: vec![0xe0; 29],
+            anchor_url: "https://example.invalid/a.json".to_string(),
+            anchor_hash: vec![0x11; 32],
+            gov_action: GovAction::InfoAction,
+            committee_votes: Vec::new(),
+            drep_votes: Vec::new(),
+            spo_votes: Vec::new(),
+        };
+        let reply = |enacted: u8, expired: u8| {
+            let enacted: Vec<_> = (1..=enacted)
+                .map(|i| {
+                    (
+                        proposal(i),
+                        GovActionId {
+                            tx_id: vec![i; 32],
+                            action_index: 0,
+                        },
+                    )
+                })
+                .collect();
+            // Pushed in DESCENDING order; the node must write them ascending.
+            let expired: Vec<_> = (1..=expired)
+                .rev()
+                .map(|i| GovActionId {
+                    tx_id: vec![0x80 + i; 32],
+                    action_index: u32::from(i),
+                })
+                .collect();
+            crate::node::n2c_query::encode_query_result(&QueryResult::RatifyState {
+                gov: Box::new(GovStateSnapshot::default()),
+                enacted,
+                expired,
+                delayed: true,
+            })
+        };
+        let regenerate = std::env::var_os("DUGITE_REGENERATE_N2C_RATIFY_REPLIES").is_some();
+        for (name, reply) in [("small", reply(2, 3)), ("indefinite", reply(24, 24))] {
+            let path = std::path::Path::new(FIXTURE_DIR).join(format!("{name}.hex"));
+            if regenerate {
+                std::fs::create_dir_all(FIXTURE_DIR).unwrap();
+                std::fs::write(&path, format!("{}\n", hex::encode(&reply))).unwrap();
+            }
+            let committed = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+            assert_eq!(
+                committed.trim(),
+                hex::encode(&reply),
+                "{name}: the committed fixture is not the node's reply"
+            );
+        }
+    }
+
     /// A genesis `staking` section registers only the `staking.stake`
     /// credentials as accounts, never a pool's reward credential or owners.
     ///

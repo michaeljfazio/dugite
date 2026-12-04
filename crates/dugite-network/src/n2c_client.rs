@@ -1770,6 +1770,31 @@ pub(crate) fn decode_reject_reason(decoder: &mut minicbor::Decoder<'_>) -> Optio
     Some(reasons.join("; "))
 }
 
+/// Read every entry of a CBOR map, definite or indefinite (`encodeMap` goes
+/// indefinite above 23 entries, `Encoder.hs` L430-444). `entry` reads one
+/// key and value and returns `None` on a decode error, which fails the map.
+fn read_map_entries<'b, T>(
+    decoder: &mut minicbor::Decoder<'b>,
+    mut entry: impl FnMut(&mut minicbor::Decoder<'b>) -> Option<T>,
+) -> Option<Vec<T>> {
+    let mut out = Vec::new();
+    match decoder.map().ok()? {
+        Some(n) => {
+            for _ in 0..n {
+                out.push(entry(decoder)?);
+            }
+        }
+        None => loop {
+            if decoder.datatype().ok()? == minicbor::data::Type::Break {
+                decoder.skip().ok()?;
+                break;
+            }
+            out.push(entry(decoder)?);
+        },
+    }
+    Some(out)
+}
+
 /// Decode a single `ConwayLedgerPredFailure` from the CBOR stream.
 fn decode_conway_pred_failure(decoder: &mut minicbor::Decoder<'_>) -> Option<String> {
     let _ = decoder.array().ok()?;
@@ -1784,13 +1809,11 @@ fn decode_conway_pred_failure(decoder: &mut minicbor::Decoder<'_>) -> Option<Str
         8 => {
             // ConwayWithdrawalsMissingAccounts(Withdrawals)
             // Wire: { reward_account_bytes => coin, ... }
-            let len = decoder.map().ok()?.unwrap_or(0);
-            let mut entries: Vec<String> = Vec::new();
-            for _ in 0..len {
+            let entries = read_map_entries(decoder, |decoder| {
                 let addr = decoder.bytes().ok()?;
                 let coin = decoder.u64().ok()?;
-                entries.push(format!("{}=>{coin}", hex::encode(addr)));
-            }
+                Some(format!("{}=>{coin}", hex::encode(addr)))
+            })?;
             Some(format!(
                 "ConwayWithdrawalsMissingAccounts({})",
                 entries.join(",")
@@ -1799,18 +1822,16 @@ fn decode_conway_pred_failure(decoder: &mut minicbor::Decoder<'_>) -> Option<Str
         9 => {
             // ConwayIncompleteWithdrawals(NonEmptyMap RewardAccount (Mismatch 'RelEQ Coin))
             // Wire: { reward_account_bytes => [supplied, expected], ... }
-            let len = decoder.map().ok()?.unwrap_or(0);
-            let mut entries: Vec<String> = Vec::new();
-            for _ in 0..len {
+            let entries = read_map_entries(decoder, |decoder| {
                 let addr = decoder.bytes().ok()?;
                 let _ = decoder.array().ok()?;
                 let supplied = decoder.u64().ok()?;
                 let expected = decoder.u64().ok()?;
-                entries.push(format!(
+                Some(format!(
                     "{}=>supplied={supplied},expected={expected}",
                     hex::encode(addr)
-                ));
-            }
+                ))
+            })?;
             Some(format!(
                 "ConwayIncompleteWithdrawals({})",
                 entries.join(",")
@@ -2303,6 +2324,32 @@ mod tests {
             SHELLEY_TAG_DEBUG_NEW_EPOCH_STATE, SHELLEY_TAG_PROPOSED_PPARAMS_UPDATES,
             "the two tags #1070 confused must stay distinct"
         );
+    }
+
+    /// `ConwayWithdrawalsMissingAccounts` carries a `Withdrawals` map, which
+    /// `encodeMap` writes indefinite above 23 entries.
+    #[test]
+    fn reject_reason_reads_withdrawal_maps_at_every_size() {
+        for n in [1usize, 23, 24, 100] {
+            // [ [ era, [ [8, Map account coin] ] ] ] as `decode_reject_reason` reads it
+            let mut cbor = vec![0x82, 0x82, 0x06, 0x81, 0x82, 0x08];
+            if n <= 23 {
+                cbor.push(0xa0 | n as u8);
+            } else {
+                cbor.push(0xbf);
+            }
+            for i in 0..n {
+                cbor.extend([0x58, 0x1d, 0xe0]);
+                cbor.extend([i as u8; 28]);
+                cbor.push(0x01);
+            }
+            if n > 23 {
+                cbor.push(0xff);
+            }
+            let mut dec = minicbor::Decoder::new(&cbor);
+            let text = decode_reject_reason(&mut dec).expect("decodes");
+            assert_eq!(text.matches("=>1").count(), n, "{n} withdrawals: {text}");
+        }
     }
 
     /// #873: a declared CBOR length must be clamped to the bytes actually
