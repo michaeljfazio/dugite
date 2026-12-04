@@ -474,20 +474,10 @@ fn decode_legacy_snapshot_pool(
     off += n;
 
     // [7] relays: array([relay])
-    let (relays_len, n) = decode_array_len(&data[off..])?;
+    // `StrictSeq StakePoolRelay`: definite up to 23 relays, indefinite above
+    // (Haskell `encodeSeq`). #554: same cap rationale as owners.
+    let (relays, n) = super::cbor_utils::decode_seq(&data[off..], MAX_POOL_RELAYS, decode_relay)?;
     off += n;
-    // #554: same cap rationale as owners.
-    let relays_cap = super::cbor_utils::bounded_alloc_capacity(
-        relays_len,
-        MAX_POOL_RELAYS,
-        data.len().saturating_sub(off),
-    )?;
-    let mut relays = Vec::with_capacity(relays_cap);
-    for _ in 0..relays_len {
-        let (relay, n) = decode_relay(&data[off..])?;
-        off += n;
-        relays.push(relay);
-    }
 
     // [8] metadata: null | array(2)[url, hash32]
     let (metadata, n) = decode_optional_pool_metadata(&data[off..])?;

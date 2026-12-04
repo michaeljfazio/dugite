@@ -14,10 +14,9 @@
 //! [`HaskellCertState`].
 
 use crate::error::SerializationError;
-use crate::haskell_snapshot::cbor_utils::bounded_alloc_capacity;
 use crate::haskell_snapshot::cbor_utils::{
     decode_array_len, decode_bytes, decode_credential, decode_hash28, decode_hash28_set,
-    decode_hash32, decode_int, decode_null, decode_rational, decode_text, decode_uint,
+    decode_hash32, decode_int, decode_null, decode_rational, decode_seq, decode_text, decode_uint,
     expect_bls_key_nothing, skip_cbor_value, MapReader,
 };
 use crate::haskell_snapshot::types::{
@@ -383,17 +382,11 @@ fn decode_stake_pool_state(
     off += n;
 
     // [6] relays: array of relay encodings
-    let (relays_len, n) = decode_array_len(&data[off..])?;
+    // `StrictSeq StakePoolRelay`: definite up to 23 relays, indefinite above
+    // (Haskell `encodeSeq`). #554: the count is capped to prevent an allocation
+    // bomb via a tampered snapshot.
+    let (relays, n) = decode_seq(&data[off..], MAX_POOL_RELAYS, decode_relay)?;
     off += n;
-    // #554: cap declared length to prevent allocation bomb via tampered snapshot.
-    let relays_cap =
-        bounded_alloc_capacity(relays_len, MAX_POOL_RELAYS, data.len().saturating_sub(off))?;
-    let mut relays = Vec::with_capacity(relays_cap);
-    for _ in 0..relays_len {
-        let (relay, n) = decode_relay(&data[off..])?;
-        off += n;
-        relays.push(relay);
-    }
 
     // [7] metadata: null | array(2) [url, hash32]
     let (metadata, n) = decode_optional_anchor(&data[off..])?;
@@ -549,17 +542,11 @@ fn decode_legacy_pool_state_array9(
     let (owners, n) = decode_hash28_set(&data[off..], MAX_POOL_OWNERS)?;
     off += n;
 
-    let (relays_len, n) = decode_array_len(&data[off..])?;
+    // `StrictSeq StakePoolRelay`: definite up to 23 relays, indefinite above
+    // (Haskell `encodeSeq`). #554: the count is capped to prevent an allocation
+    // bomb via a tampered snapshot.
+    let (relays, n) = decode_seq(&data[off..], MAX_POOL_RELAYS, decode_relay)?;
     off += n;
-    // #554: cap declared length to prevent allocation bomb via tampered snapshot.
-    let relays_cap =
-        bounded_alloc_capacity(relays_len, MAX_POOL_RELAYS, data.len().saturating_sub(off))?;
-    let mut relays = Vec::with_capacity(relays_cap);
-    for _ in 0..relays_len {
-        let (relay, n) = decode_relay(&data[off..])?;
-        off += n;
-        relays.push(relay);
-    }
 
     let (metadata, n) = decode_optional_anchor(&data[off..])?;
     off += n;
@@ -650,17 +637,11 @@ fn decode_pool_params_array9(
     off += n;
 
     // [7] relays: array of relay encodings
-    let (relays_len, n) = decode_array_len(&data[off..])?;
+    // `StrictSeq StakePoolRelay`: definite up to 23 relays, indefinite above
+    // (Haskell `encodeSeq`). #554: the count is capped to prevent an allocation
+    // bomb via a tampered snapshot.
+    let (relays, n) = decode_seq(&data[off..], MAX_POOL_RELAYS, decode_relay)?;
     off += n;
-    // #554: cap declared length to prevent allocation bomb via tampered snapshot.
-    let relays_cap =
-        bounded_alloc_capacity(relays_len, MAX_POOL_RELAYS, data.len().saturating_sub(off))?;
-    let mut relays = Vec::with_capacity(relays_cap);
-    for _ in 0..relays_len {
-        let (relay, n) = decode_relay(&data[off..])?;
-        off += n;
-        relays.push(relay);
-    }
 
     // [8] metadata: null | array(2) [url, hash32]
     let (metadata, n) = decode_optional_anchor(&data[off..])?;

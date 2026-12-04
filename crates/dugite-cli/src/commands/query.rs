@@ -775,6 +775,73 @@ fn enter_msg_result<'a>(raw: &'a [u8]) -> Result<minicbor::Decoder<'a>> {
     Ok(decoder)
 }
 
+/// Parse the `GetRatifyState` (tag 32) response into the ids of the enacted and
+/// expired proposals and the delayed flag.
+///
+/// Wire format (`RatifyState`, `Conway/Governance/Internal.hs`): `array(4)`
+/// `[EnactState, rsEnacted, rsExpired, rsDelayed]`.
+/// - `rsEnacted :: Seq (GovActionState era)` is written by `encodeSeq`
+///   (cardano-ledger-binary rev 95b369053fd3, `Encoding/Encoder.hs` L512-514):
+///   definite up to 23 elements, indefinite above. Each element is a
+///   `GovActionState` whose first field `gasId` is the id.
+/// - `rsExpired :: Set GovActionId` is written by `encodeSet` (L479-490):
+///   `tag(258)` then the same length rule.
+fn parse_ratify_state(raw: &[u8]) -> Result<(Vec<String>, Vec<String>, bool)> {
+    let mut decoder = enter_msg_result(raw)?;
+    match decoder.array() {
+        Ok(Some(4)) => {}
+        other => anyhow::bail!("RatifyState: expected array(4), got {other:?}"),
+    }
+    // [0] EnactState: not displayed.
+    decoder
+        .skip()
+        .map_err(|e| anyhow::anyhow!("RatifyState: EnactState: {e}"))?;
+
+    // [1] rsEnacted
+    let mut enacted = Vec::new();
+    if !read_seq(&mut decoder, |decoder| {
+        let start = decoder.position();
+        if decoder.skip().is_err() {
+            return;
+        }
+        let end = decoder.position();
+        decoder.set_position(start);
+        // GovActionState = array(7) [gasId, ..]; gasId = array(2) [txId, index]
+        if let (Ok(Some(7)), Ok(Some(2))) = (decoder.array(), decoder.array()) {
+            let tx_hash = hex::encode(decoder.bytes().unwrap_or(&[]));
+            let index = decoder.u32().unwrap_or(0);
+            enacted.push(format!("{tx_hash}#{index}"));
+        }
+        decoder.set_position(end);
+    }) {
+        anyhow::bail!("RatifyState: rsEnacted is not an array");
+    }
+
+    // [2] rsExpired
+    let pos = decoder.position();
+    match decoder.tag() {
+        Ok(tag) if tag.as_u64() == 258 => {}
+        _ => decoder.set_position(pos),
+    }
+    let mut expired = Vec::new();
+    if !read_seq(&mut decoder, |decoder| {
+        // GovActionId = array(2) [txId, index]
+        if let Ok(Some(2)) = decoder.array() {
+            let tx_hash = hex::encode(decoder.bytes().unwrap_or(&[]));
+            let index = decoder.u32().unwrap_or(0);
+            expired.push(format!("{tx_hash}#{index}"));
+        }
+    }) {
+        anyhow::bail!("RatifyState: rsExpired is not an array");
+    }
+
+    // [3] rsDelayed
+    let delayed = decoder
+        .bool()
+        .map_err(|e| anyhow::anyhow!("RatifyState: rsDelayed: {e}"))?;
+    Ok((enacted, expired, delayed))
+}
+
 /// Parse the `GetDRepState` (tag 25) response into a vec of [`DRepEntry`].
 ///
 /// Wire format: `Map<Credential, DRepState>` where:
@@ -887,6 +954,61 @@ fn decode_bytes_set(decoder: &mut minicbor::Decoder<'_>) -> Vec<Vec<u8>> {
         Err(_) => {}
     }
     out
+}
+
+/// Read a Haskell `Seq` / `StrictSeq` / `OMap` (no set tag) and hand each element
+/// to `item`, which must consume exactly one CBOR value.
+///
+/// These are written by `encodeSeq` = `variableListLenEncoding`
+/// (cardano-ledger-binary rev 95b369053fd3, `Encoding/Encoder.hs` L512-518,
+/// L464-467): a definite array up to 23 elements and an indefinite `9f .. ff`
+/// array above. Pool relays, `GovState` proposals and `rsEnacted` all use it, so
+/// a reader that calls `decoder.array()` and takes only `Some(n)` silently reads
+/// nothing from a real mainnet reply with 24 or more of them.
+///
+/// Returns `false`, with the position restored, when the next value is not an
+/// array.
+fn read_seq<'b>(
+    decoder: &mut minicbor::Decoder<'b>,
+    mut item: impl FnMut(&mut minicbor::Decoder<'b>),
+) -> bool {
+    let start = decoder.position();
+    match decoder.array() {
+        Ok(Some(n)) => {
+            for _ in 0..n {
+                // A declared length larger than the input cannot be honest.
+                if decoder.position() >= decoder.input().len() {
+                    break;
+                }
+                item(decoder);
+            }
+            true
+        }
+        Ok(None) => {
+            loop {
+                match decoder.datatype() {
+                    Ok(minicbor::data::Type::Break) => {
+                        decoder.set_position(decoder.position() + 1);
+                        break;
+                    }
+                    Ok(_) => {
+                        let before = decoder.position();
+                        item(decoder);
+                        // An element that consumed nothing would loop forever.
+                        if decoder.position() == before && decoder.skip().is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            true
+        }
+        Err(_) => {
+            decoder.set_position(start);
+            false
+        }
+    }
 }
 
 /// Load a 28-byte DRep key hash from a `DRepVerificationKey_ed25519` text-envelope
@@ -1325,9 +1447,9 @@ fn decode_pool_params_json(decoder: &mut minicbor::Decoder) -> serde_json::Value
     let reward_account = hex::encode(decoder.bytes().unwrap_or(&[]));
     // owners: tag(258) Set, indefinite above 23 elements
     let owners: Vec<String> = decode_bytes_set(decoder).iter().map(hex::encode).collect();
-    let relay_len = decoder.array().unwrap_or(Some(0)).unwrap_or(0);
+    // relays: `StrictSeq StakePoolRelay`, indefinite above 23 elements
     let mut relays: Vec<serde_json::Value> = Vec::new();
-    for _ in 0..relay_len {
+    read_seq(decoder, |decoder| {
         let _ = decoder.array();
         let relay_tag = decoder.u32().unwrap_or(99);
         match relay_tag {
@@ -1369,7 +1491,7 @@ fn decode_pool_params_json(decoder: &mut minicbor::Decoder) -> serde_json::Value
                 decoder.skip().ok();
             }
         }
-    }
+    });
     let metadata = {
         let pos = decoder.position();
         if let Ok(Some(2)) = decoder.array() {
@@ -1886,71 +2008,70 @@ impl QueryCmd {
                         // roots: array(4) of StrictMaybe
                         decoder.skip().ok(); // skip roots
 
-                        // values: array(n) of GovActionState
-                        if let Ok(Some(n)) = decoder.array() {
-                            for _ in 0..n {
-                                // GovActionState = array(7)
-                                if let Ok(Some(7)) = decoder.array() {
-                                    // [0] GovActionId = array(2) [tx_hash, index]
-                                    let _ = decoder.array();
-                                    let tx_id = hex::encode(decoder.bytes().unwrap_or(&[]));
-                                    let action_idx = decoder.u32().unwrap_or(0);
-                                    // [1] committeeVotes, [2] drepVotes, [3] spoVotes
-                                    decoder.skip().ok();
-                                    decoder.skip().ok();
-                                    decoder.skip().ok();
-                                    // [4] ProposalProcedure = array(4)
-                                    let mut action_type = String::new();
-                                    let mut deposit = 0u64;
-                                    if let Ok(Some(4)) = decoder.array() {
-                                        deposit = decoder.u64().unwrap_or(0);
-                                        decoder.skip().ok(); // return_addr
-                                                             // gov_action = sum type
-                                        if let Ok(Some(_)) = decoder.array() {
-                                            let gov_tag = decoder.u32().unwrap_or(6);
-                                            action_type = match gov_tag {
-                                                0 => "ParameterChange",
-                                                1 => "HardForkInitiation",
-                                                2 => "TreasuryWithdrawals",
-                                                3 => "NoConfidence",
-                                                4 => "UpdateCommittee",
-                                                5 => "NewConstitution",
-                                                _ => "InfoAction",
-                                            }
-                                            .to_string();
-                                            // Skip remaining gov_action fields based on tag
-                                            let skip_count = match gov_tag {
-                                                0 => 3, // ParameterChange: prev, params, policy
-                                                1 => 2, // HardFork: prev, version
-                                                2 => 2, // Treasury: map, policy
-                                                3 => 1, // NoConfidence: prev
-                                                4 => 4, // UpdateCommittee: prev, remove, add, quorum
-                                                5 => 2, // NewConstitution: prev, constitution
-                                                _ => 0, // InfoAction: no fields
-                                            };
-                                            for _ in 0..skip_count {
-                                                decoder.skip().ok();
-                                            }
+                        // values: `OMap` = `encodeStrictSeq`, an array of
+                        // GovActionState that is indefinite above 23 elements
+                        read_seq(&mut decoder, |decoder| {
+                            // GovActionState = array(7)
+                            if let Ok(Some(7)) = decoder.array() {
+                                // [0] GovActionId = array(2) [tx_hash, index]
+                                let _ = decoder.array();
+                                let tx_id = hex::encode(decoder.bytes().unwrap_or(&[]));
+                                let action_idx = decoder.u32().unwrap_or(0);
+                                // [1] committeeVotes, [2] drepVotes, [3] spoVotes
+                                decoder.skip().ok();
+                                decoder.skip().ok();
+                                decoder.skip().ok();
+                                // [4] ProposalProcedure = array(4)
+                                let mut action_type = String::new();
+                                let mut deposit = 0u64;
+                                if let Ok(Some(4)) = decoder.array() {
+                                    deposit = decoder.u64().unwrap_or(0);
+                                    decoder.skip().ok(); // return_addr
+                                                         // gov_action = sum type
+                                    if let Ok(Some(_)) = decoder.array() {
+                                        let gov_tag = decoder.u32().unwrap_or(6);
+                                        action_type = match gov_tag {
+                                            0 => "ParameterChange",
+                                            1 => "HardForkInitiation",
+                                            2 => "TreasuryWithdrawals",
+                                            3 => "NoConfidence",
+                                            4 => "UpdateCommittee",
+                                            5 => "NewConstitution",
+                                            _ => "InfoAction",
                                         }
-                                        // anchor = array(2) [url, hash]
-                                        decoder.skip().ok();
+                                        .to_string();
+                                        // Skip remaining gov_action fields based on tag
+                                        let skip_count = match gov_tag {
+                                            0 => 3, // ParameterChange: prev, params, policy
+                                            1 => 2, // HardFork: prev, version
+                                            2 => 2, // Treasury: map, policy
+                                            3 => 1, // NoConfidence: prev
+                                            4 => 4, // UpdateCommittee: prev, remove, add, quorum
+                                            5 => 2, // NewConstitution: prev, constitution
+                                            _ => 0, // InfoAction: no fields
+                                        };
+                                        for _ in 0..skip_count {
+                                            decoder.skip().ok();
+                                        }
                                     }
-                                    // [5] proposedIn, [6] expiresAfter
-                                    let proposed = decoder.u64().unwrap_or(0);
-                                    let expires = decoder.u64().unwrap_or(0);
-                                    proposals.push((
-                                        tx_id,
-                                        action_idx,
-                                        action_type,
-                                        deposit,
-                                        proposed,
-                                        expires,
-                                    ));
-                                } else {
+                                    // anchor = array(2) [url, hash]
                                     decoder.skip().ok();
                                 }
+                                // [5] proposedIn, [6] expiresAfter
+                                let proposed = decoder.u64().unwrap_or(0);
+                                let expires = decoder.u64().unwrap_or(0);
+                                proposals.push((
+                                    tx_id,
+                                    action_idx,
+                                    action_type,
+                                    deposit,
+                                    proposed,
+                                    expires,
+                                ));
+                            } else {
+                                decoder.skip().ok();
                             }
-                        }
+                        });
                     } else {
                         decoder.skip().ok();
                     }
@@ -2734,10 +2855,9 @@ impl QueryCmd {
                         .iter()
                         .map(hex::encode)
                         .collect();
-                    // relays: array of relay structures
-                    let relay_len = decoder.array().unwrap_or(Some(0)).unwrap_or(0);
+                    // relays: `StrictSeq StakePoolRelay`, indefinite above 23 elements
                     let mut relays = Vec::new();
-                    for _ in 0..relay_len {
+                    read_seq(&mut decoder, |decoder| {
                         let _ = decoder.array(); // relay array
                         let relay_tag = decoder.u32().unwrap_or(99);
                         match relay_tag {
@@ -2779,7 +2899,7 @@ impl QueryCmd {
                                 decoder.skip().ok();
                             }
                         }
-                    }
+                    });
                     // metadata: nullable [url, hash]
                     let (metadata_url, metadata_hash) = {
                         let pos = decoder.position();
@@ -2982,72 +3102,9 @@ impl QueryCmd {
 
                 release_and_done(&mut client).await;
 
-                // Parse MsgResult [4, ratify_state]
-                let mut decoder = minicbor::Decoder::new(&raw);
-                let _ = decoder.array();
-                let tag = decoder.u32().unwrap_or(999);
-                if tag != 4 {
-                    anyhow::bail!("Expected MsgResult tag 4, got {tag}");
-                }
-
-                // Strip HFC wrapper array(1)
-                let pos = decoder.position();
-                if let Ok(Some(2)) = decoder.array() {
-                    let _ = decoder.u64(); // consume HFC success tag (1)
-                } else if let Ok(Some(1)) = {
-                    decoder.set_position(pos);
-                    decoder.array()
-                } {
-                    // HFC wrapper stripped
-                } else {
-                    decoder.set_position(pos);
-                }
-
-                // RatifyState = array(4) [enacted_seq, expired_seq, delayed_bool, future_pparam_update]
-                let mut enacted_count = 0u64;
-                let mut expired_count = 0u64;
-                let mut delayed = false;
-                let mut enacted_ids = Vec::new();
-                let mut expired_ids = Vec::new();
-
-                if let Ok(Some(4)) = decoder.array() {
-                    // enacted: array(n) of (GovActionState, GovActionId)
-                    if let Ok(Some(n)) = decoder.array() {
-                        enacted_count = n;
-                        for _ in 0..n {
-                            // array(2) [GovActionState, GovActionId]
-                            if let Ok(Some(2)) = decoder.array() {
-                                // Skip GovActionState (complex structure)
-                                decoder.skip().ok();
-                                // GovActionId = array(2) [tx_hash, index]
-                                if let Ok(Some(2)) = decoder.array() {
-                                    let tx_hash = hex::encode(decoder.bytes().unwrap_or(&[]));
-                                    let index = decoder.u32().unwrap_or(0);
-                                    enacted_ids.push(format!("{}#{}", tx_hash, index));
-                                }
-                            }
-                        }
-                    }
-
-                    // expired: array(n) of GovActionId
-                    if let Ok(Some(n)) = decoder.array() {
-                        expired_count = n;
-                        for _ in 0..n {
-                            // GovActionId = array(2) [tx_hash, index]
-                            if let Ok(Some(2)) = decoder.array() {
-                                let tx_hash = hex::encode(decoder.bytes().unwrap_or(&[]));
-                                let index = decoder.u32().unwrap_or(0);
-                                expired_ids.push(format!("{}#{}", tx_hash, index));
-                            }
-                        }
-                    }
-
-                    // delayed flag
-                    delayed = decoder.bool().unwrap_or(false);
-
-                    // future_pparam_update: skip
-                    decoder.skip().ok();
-                }
+                let (enacted_ids, expired_ids, delayed) = parse_ratify_state(&raw)?;
+                let enacted_count = enacted_ids.len();
+                let expired_count = expired_ids.len();
 
                 println!("Ratification State");
                 println!("==================");
@@ -3605,83 +3662,82 @@ impl QueryCmd {
                 if let Ok(Some(7)) = decoder.array() {
                     if let Ok(Some(2)) = decoder.array() {
                         decoder.skip().ok(); // skip roots
-                        if let Ok(Some(n)) = decoder.array() {
-                            for _ in 0..n {
-                                if let Ok(Some(7)) = decoder.array() {
-                                    // [0] GovActionId
-                                    let _ = decoder.array();
-                                    let tx_id = hex::encode(decoder.bytes().unwrap_or(&[]));
-                                    let action_idx = decoder.u32().unwrap_or(0);
-                                    // [1] committeeVotes, [2] drepVotes, [3] spoVotes
-                                    decoder.skip().ok();
-                                    decoder.skip().ok();
-                                    decoder.skip().ok();
-                                    // [4] ProposalProcedure
-                                    let mut action_type = "InfoAction".to_string();
-                                    let mut deposit = 0u64;
-                                    let mut return_addr = String::new();
-                                    let mut anchor_url = String::new();
-                                    let mut anchor_data_hash = String::new();
-                                    if let Ok(Some(4)) = decoder.array() {
-                                        deposit = decoder.u64().unwrap_or(0);
-                                        // return addr (bytes)
-                                        return_addr = hex::encode(decoder.bytes().unwrap_or(&[]));
-                                        // gov_action
-                                        if let Ok(Some(_)) = decoder.array() {
-                                            let gov_tag = decoder.u32().unwrap_or(6);
-                                            action_type = match gov_tag {
-                                                0 => "ParameterChange",
-                                                1 => "HardForkInitiation",
-                                                2 => "TreasuryWithdrawals",
-                                                3 => "NoConfidence",
-                                                4 => "UpdateCommittee",
-                                                5 => "NewConstitution",
-                                                _ => "InfoAction",
-                                            }
-                                            .to_string();
-                                            let skip_count = match gov_tag {
-                                                0 => 3,
-                                                1 => 2,
-                                                2 => 2,
-                                                3 => 1,
-                                                4 => 4,
-                                                5 => 2,
-                                                _ => 0,
-                                            };
-                                            for _ in 0..skip_count {
-                                                decoder.skip().ok();
-                                            }
+                                             // values: `OMap` = `encodeStrictSeq`, indefinite above 23 elements
+                        read_seq(&mut decoder, |decoder| {
+                            if let Ok(Some(7)) = decoder.array() {
+                                // [0] GovActionId
+                                let _ = decoder.array();
+                                let tx_id = hex::encode(decoder.bytes().unwrap_or(&[]));
+                                let action_idx = decoder.u32().unwrap_or(0);
+                                // [1] committeeVotes, [2] drepVotes, [3] spoVotes
+                                decoder.skip().ok();
+                                decoder.skip().ok();
+                                decoder.skip().ok();
+                                // [4] ProposalProcedure
+                                let mut action_type = "InfoAction".to_string();
+                                let mut deposit = 0u64;
+                                let mut return_addr = String::new();
+                                let mut anchor_url = String::new();
+                                let mut anchor_data_hash = String::new();
+                                if let Ok(Some(4)) = decoder.array() {
+                                    deposit = decoder.u64().unwrap_or(0);
+                                    // return addr (bytes)
+                                    return_addr = hex::encode(decoder.bytes().unwrap_or(&[]));
+                                    // gov_action
+                                    if let Ok(Some(_)) = decoder.array() {
+                                        let gov_tag = decoder.u32().unwrap_or(6);
+                                        action_type = match gov_tag {
+                                            0 => "ParameterChange",
+                                            1 => "HardForkInitiation",
+                                            2 => "TreasuryWithdrawals",
+                                            3 => "NoConfidence",
+                                            4 => "UpdateCommittee",
+                                            5 => "NewConstitution",
+                                            _ => "InfoAction",
                                         }
-                                        // anchor
-                                        if let Ok(Some(2)) = decoder.array() {
-                                            anchor_url = decoder.str().unwrap_or("").to_string();
-                                            anchor_data_hash =
-                                                hex::encode(decoder.bytes().unwrap_or(&[]));
+                                        .to_string();
+                                        let skip_count = match gov_tag {
+                                            0 => 3,
+                                            1 => 2,
+                                            2 => 2,
+                                            3 => 1,
+                                            4 => 4,
+                                            5 => 2,
+                                            _ => 0,
+                                        };
+                                        for _ in 0..skip_count {
+                                            decoder.skip().ok();
                                         }
                                     }
-                                    let proposed = decoder.u64().unwrap_or(0);
-                                    let expires = decoder.u64().unwrap_or(0);
-
-                                    proposals.push(serde_json::json!({
-                                        "actionId": {
-                                            "txId": tx_id,
-                                            "govActionIx": action_idx,
-                                        },
-                                        "actionType": action_type,
-                                        "deposit": deposit,
-                                        "returnAddress": return_addr,
-                                        "anchor": {
-                                            "url": anchor_url,
-                                            "dataHash": anchor_data_hash,
-                                        },
-                                        "proposedIn": proposed,
-                                        "expiresAfter": expires,
-                                    }));
-                                } else {
-                                    decoder.skip().ok();
+                                    // anchor
+                                    if let Ok(Some(2)) = decoder.array() {
+                                        anchor_url = decoder.str().unwrap_or("").to_string();
+                                        anchor_data_hash =
+                                            hex::encode(decoder.bytes().unwrap_or(&[]));
+                                    }
                                 }
+                                let proposed = decoder.u64().unwrap_or(0);
+                                let expires = decoder.u64().unwrap_or(0);
+
+                                proposals.push(serde_json::json!({
+                                    "actionId": {
+                                        "txId": tx_id,
+                                        "govActionIx": action_idx,
+                                    },
+                                    "actionType": action_type,
+                                    "deposit": deposit,
+                                    "returnAddress": return_addr,
+                                    "anchor": {
+                                        "url": anchor_url,
+                                        "dataHash": anchor_data_hash,
+                                    },
+                                    "proposedIn": proposed,
+                                    "expiresAfter": expires,
+                                }));
+                            } else {
+                                decoder.skip().ok();
                             }
-                        }
+                        });
                     }
                 }
 
@@ -4645,6 +4701,171 @@ mod tests {
         })
         .unwrap();
         assert_eq!(entries, vec![(1, 10), (2, 20)]);
+    }
+
+    // ── Seq / Set readers above lengthThreshold ──────────────────────────────
+    //
+    // `encodeSeq` / `encodeSet` (cardano-ledger-binary rev 95b369053fd3,
+    // `Encoding/Encoder.hs` L512-518, L479-490) write a definite array up to 23
+    // elements and `9f .. ff` above.
+
+    /// Frame already-encoded elements the way `variableListLenEncoding` does.
+    fn framed(elems: &[Vec<u8>]) -> Vec<u8> {
+        let n = elems.len();
+        let mut out = if n <= 23 {
+            vec![0x80 | n as u8]
+        } else {
+            vec![0x9f]
+        };
+        for e in elems {
+            out.extend_from_slice(e);
+        }
+        if n > 23 {
+            out.push(0xff);
+        }
+        out
+    }
+
+    const SEQ_SIZES: [usize; 5] = [0, 1, 23, 24, 300];
+
+    fn tx_hash_n(i: usize) -> Vec<u8> {
+        let mut h = vec![0x42u8; 32];
+        h[0] = (i >> 8) as u8;
+        h[1] = i as u8;
+        h
+    }
+
+    /// `GovActionId` = `[bstr(32), uint]`.
+    fn gov_action_id_cbor(i: usize) -> Vec<u8> {
+        let mut v = vec![0x82, 0x58, 0x20];
+        v.extend(tx_hash_n(i));
+        v.push(0x00);
+        v
+    }
+
+    /// `GovActionState` = `array(7)` with the id first; the other six fields
+    /// are opaque to `query ratify-state`.
+    fn gov_action_state_cbor(i: usize) -> Vec<u8> {
+        let mut v = vec![0x87];
+        v.extend(gov_action_id_cbor(i));
+        v.extend([0xa0, 0xa0, 0xa0, 0x80, 0x00, 0x00]);
+        v
+    }
+
+    /// `MsgResult [4, [RatifyState]]` with `rsExpired` as `encodeSet` writes it.
+    fn ratify_reply(enacted: usize, expired: usize, delayed: bool) -> Vec<u8> {
+        let mut out = vec![0x82, 0x04, 0x81, 0x84];
+        out.push(0x80); // EnactState: opaque to the CLI
+        out.extend(framed(
+            &(0..enacted).map(gov_action_state_cbor).collect::<Vec<_>>(),
+        ));
+        out.extend([0xd9, 0x01, 0x02]);
+        out.extend(framed(
+            &(0..expired).map(gov_action_id_cbor).collect::<Vec<_>>(),
+        ));
+        out.push(if delayed { 0xf5 } else { 0xf4 });
+        out
+    }
+
+    #[test]
+    fn ratify_state_reply_parses_at_every_size() {
+        for n in SEQ_SIZES {
+            let reply = ratify_reply(n, n, true);
+            let (enacted, expired, delayed) = parse_ratify_state(&reply)
+                .unwrap_or_else(|e| panic!("RatifyState with {n} enacted/expired: {e}"));
+            let want = |i: usize| format!("{}#0", hex::encode(tx_hash_n(i)));
+            assert_eq!(enacted, (0..n).map(want).collect::<Vec<_>>(), "{n} enacted");
+            assert_eq!(expired, (0..n).map(want).collect::<Vec<_>>(), "{n} expired");
+            assert!(delayed, "{n}: delayed flag");
+        }
+    }
+
+    #[test]
+    fn ratify_state_without_set_tag_and_with_delayed_false_parses() {
+        // `encodeSet` at 2 <= PV < 9 omits tag 258; keep reading it.
+        let mut reply = vec![0x82, 0x04, 0x81, 0x84, 0x80, 0x80];
+        reply.extend(framed(&[gov_action_id_cbor(7)]));
+        reply.push(0xf4);
+        let (enacted, expired, delayed) = parse_ratify_state(&reply).unwrap();
+        assert!(enacted.is_empty());
+        assert_eq!(expired.len(), 1);
+        assert!(!delayed);
+    }
+
+    #[test]
+    fn ratify_state_refuses_a_wrong_shape() {
+        // array(3), not array(4): an error, not an empty "Ratification State".
+        let reply = [0x82, 0x04, 0x81, 0x83, 0x80, 0x80, 0x80];
+        assert!(parse_ratify_state(&reply).is_err());
+    }
+
+    /// `PoolParams` = `array(9)`, relays being a `StrictSeq` of `MultiHostName`.
+    fn pool_params_cbor(relays: usize) -> Vec<u8> {
+        let mut v = vec![0x89];
+        v.extend([0x58, 0x1c]);
+        v.extend([0x11; 28]); // operator
+        v.extend([0x58, 0x20]);
+        v.extend([0x22; 32]); // vrf
+        v.extend([0x01, 0x02]); // pledge, cost
+        v.extend([0xd8, 0x1e, 0x82, 0x01, 0x0a]); // margin 1/10
+        v.extend([0x58, 0x1d]);
+        v.extend([0xe0; 29]); // reward account
+        v.extend([0xd9, 0x01, 0x02, 0x80]); // owners: empty Set
+        let elems: Vec<Vec<u8>> = (0..relays)
+            .map(|i| {
+                let name = format!("r{i}.example.invalid");
+                let mut r = vec![0x82, 0x02, 0x60 | name.len() as u8];
+                r.extend_from_slice(name.as_bytes());
+                r
+            })
+            .collect();
+        v.extend(framed(&elems));
+        v.push(0xf6); // no metadata
+        v
+    }
+
+    #[test]
+    fn pool_params_relays_decode_at_every_size() {
+        for n in SEQ_SIZES {
+            let cbor = pool_params_cbor(n);
+            let mut dec = minicbor::Decoder::new(&cbor);
+            let json = decode_pool_params_json(&mut dec);
+            assert_eq!(
+                json["relays"].as_array().map(Vec::len),
+                Some(n),
+                "{n} relays"
+            );
+            assert_eq!(dec.position(), cbor.len(), "{n} relays: fully consumed");
+            assert_eq!(json["metadata"], serde_json::Value::Null, "{n} relays");
+        }
+    }
+
+    #[test]
+    fn read_seq_reads_both_forms_and_restores_on_a_non_array() {
+        for n in SEQ_SIZES {
+            let bytes = framed(&vec![vec![0x07u8]; n]);
+            let mut dec = minicbor::Decoder::new(&bytes);
+            let mut seen = 0usize;
+            assert!(read_seq(&mut dec, |d| {
+                assert_eq!(d.u8().unwrap(), 7);
+                seen += 1;
+            }));
+            assert_eq!(seen, n);
+            assert_eq!(dec.position(), bytes.len(), "{n}: break consumed");
+        }
+        let not_array = [0xa0u8];
+        let mut dec = minicbor::Decoder::new(&not_array);
+        assert!(!read_seq(&mut dec, |_| unreachable!()));
+        assert_eq!(dec.position(), 0);
+        // A lying definite length does not spin.
+        let lying = [0x9b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x07];
+        let mut dec = minicbor::Decoder::new(&lying);
+        let mut seen = 0;
+        read_seq(&mut dec, |d| {
+            let _ = d.u8();
+            seen += 1;
+        });
+        assert_eq!(seen, 1);
     }
 
     // ── gcd_u64 / f64_to_rational_approx fallback ────────────────────────────

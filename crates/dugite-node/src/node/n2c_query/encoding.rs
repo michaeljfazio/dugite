@@ -408,11 +408,15 @@ pub(crate) fn encode_query_result_value(
             enc.u8(*era as u8).ok();
         }
         QueryResult::Proposals(proposals) => {
-            // GetProposals result: Seq (GovActionState) = OSet of GovActionState
-            enc.array(proposals.len() as u64).ok();
+            // GetProposals result: `Seq (GovActionState era)`, encoded by
+            // `encodeSeq` = `variableListLenEncoding` (cardano-ledger-binary
+            // rev 95b369053fd3, `Encoding/Encoder.hs` L512-514, L464-467):
+            // definite up to 23 elements, `9f .. ff` above. No set tag.
+            let indef = open_variable_array(enc, proposals.len());
             for p in proposals {
                 encode_gov_action_state(enc, p);
             }
+            close_if_indefinite(enc, indef);
         }
         QueryResult::RatifyState {
             gov,
@@ -909,11 +913,14 @@ pub(crate) fn encode_pool_params_map(
             enc.bytes(owner).ok();
         }
         close_if_indefinite(enc, owners_indef);
-        // relays
-        enc.array(pool.relays.len() as u64).ok();
+        // relays: `StrictSeq StakePoolRelay`, written by `encCBOR (sppRelays ..)`
+        // (`State/StakePool.hs` L724) = `encodeStrictSeq` = `encodeSeq`
+        // (`Encoder.hs` L512-518): definite up to 23 relays, indefinite above.
+        let relays_indef = open_variable_array(enc, pool.relays.len());
         for relay in &pool.relays {
             encode_relay_cbor(enc, relay);
         }
+        close_if_indefinite(enc, relays_indef);
         // metadata
         if let Some(url) = &pool.metadata_url {
             enc.array(2).ok();
@@ -1333,11 +1340,15 @@ fn encode_gov_state(
             }
         }
     }
-    // values = array(n) of GovActionState
-    enc.array(gov.proposals.len() as u64).ok();
+    // values = `OMap GovActionId GovActionState`, written as
+    // `encodeStrictSeq encCBOR (toStrictSeq omap)` (cardano-data
+    // `Data/OMap/Strict.hs` L423-424): no tag, definite up to 23 elements and
+    // indefinite above.
+    let proposals_indef = open_variable_array(enc, gov.proposals.len());
     for p in &gov.proposals {
         encode_gov_action_state(enc, p);
     }
+    close_if_indefinite(enc, proposals_indef);
 
     // [1] Committee = StrictMaybe(array(2) [Map<ColdCred,EpochNo>, UnitInterval])
     if gov.committee.members.is_empty() && gov.committee.threshold.is_none() {
@@ -1464,10 +1475,13 @@ fn encode_gov_state(
     //   [2] psDRepState:  Map (Credential DRepRole) DRepState
     //   [3] psPoolDistr:  Map (KeyHash StakePool) (CompactForm Coin)
     enc.array(4).ok();
-    enc.array(gov.pulser_proposals.len() as u64).ok();
+    // `psProposals :: StrictSeq GovActionState` goes through `encodeStrictSeq`
+    // like every other Seq: indefinite above 23 elements.
+    let ps_proposals_indef = open_variable_array(enc, gov.pulser_proposals.len());
     for p in &gov.pulser_proposals {
         encode_gov_action_state(enc, p);
     }
+    close_if_indefinite(enc, ps_proposals_indef);
     encode_drep_stake_distr(enc, &gov.pulser_drep_distr);
     encode_drep_state(enc, &gov.pulser_drep_state);
     // `psPoolDistr` is `Map.map individualTotalPoolStake $ unPoolDistr
@@ -2290,12 +2304,16 @@ fn encode_ratify_state(
     // epoch BEFORE something enacts — so every test and every preview sample
     // took the empty path and the arm was dead. `GetRatifyState` was therefore
     // undecodable exactly when it has something to say.
-    enc.array(enacted.len() as u64).ok();
+    //
+    // `Seq` is written by `encodeSeq` (`Encoder.hs` L512-514): definite up to
+    // 23 elements, indefinite above.
+    let enacted_indef = open_variable_array(enc, enacted.len());
     for (proposal, _gas_id) in enacted {
         // `gasId` is encoded from the proposal itself, so the separate id is
         // not read here; it stays in the tuple because callers key on it.
         encode_gov_action_state(enc, proposal);
     }
+    close_if_indefinite(enc, enacted_indef);
     // [2] rsExpired: Set of GovActionId (tag(258) + array per Haskell Set encoding)
     let expired_indef = open_tagged_set(enc, expired.len());
     for action_id in expired {
@@ -7690,10 +7708,10 @@ mod tests {
 /// production helpers, at sizes 0, 23, 24 and 300.
 #[cfg(test)]
 mod set_encoding_threshold_tests {
-    use super::encode_query_result;
+    use super::{encode_gov_action_state, encode_query_result, encode_relay_cbor};
     use crate::node::n2c_query::types::{
         DRepDelegationGroup, DRepKey, DRepSnapshot, GovActionId, GovStateSnapshot,
-        PoolParamsSnapshot, ProposalSnapshot, QueryResult,
+        PoolParamsSnapshot, ProposalSnapshot, QueryResult, RelaySnapshot,
     };
     use dugite_primitives::credentials::Credential;
     use dugite_primitives::hash::Hash28;
@@ -7932,6 +7950,191 @@ mod set_encoding_threshold_tests {
                 })
                 .collect();
             assert_set_in_reply(&reply, &haskell_set(&elems), "RatifyState rsExpired", n);
+        }
+    }
+
+    // ── Seq / list fields: `encodeSeq` = `variableListLenEncoding` ───────────
+    //
+    // cardano-ledger-binary rev 95b369053fd3, `Encoding/Encoder.hs`:
+    //   L512-518  encodeSeq f = variableListLenEncoding (Seq.length f) (foldMap' ..)
+    //             encodeStrictSeq enc = encodeSeq enc . SSeq.fromStrict
+    //   L464-467  variableListLenEncoding: <= lengthThreshold (23) -> exact
+    //             length, else encodeListLenIndef <> .. <> encodeBreak
+    // and `EncCBOR.hs` L324-328 route `Seq`/`StrictSeq` through them; `OMap`
+    // (cardano-data `Data/OMap/Strict.hs` L423-424) is `encodeStrictSeq`.
+
+    /// A Seq (no tag) over already-encoded elements.
+    fn haskell_seq(elems: &[Vec<u8>]) -> Vec<u8> {
+        let n = elems.len();
+        let mut out = Vec::new();
+        if n <= 23 {
+            out.push(0x80 | n as u8);
+        } else {
+            out.push(0x9f);
+        }
+        for e in elems {
+            out.extend_from_slice(e);
+        }
+        if n > 23 {
+            out.push(0xff);
+        }
+        out
+    }
+
+    /// The bytes `encode_gov_action_state` writes for the `i`-th proposal.
+    fn gas_bytes(p: &ProposalSnapshot) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut enc = minicbor::Encoder::new(&mut buf);
+        encode_gov_action_state(&mut enc, p);
+        buf
+    }
+
+    fn numbered_proposals(n: usize) -> Vec<ProposalSnapshot> {
+        (0..n)
+            .map(|i| {
+                let mut p = proposal_with(GovAction::InfoAction);
+                p.tx_id[0] = (i >> 8) as u8;
+                p.tx_id[1] = i as u8;
+                p
+            })
+            .collect()
+    }
+
+    /// Elements of the Seq must show up framed exactly once; n = 0 is
+    /// excluded because `0x80` is everywhere in a gov-state reply.
+    fn assert_seq_in_reply(reply: &[u8], proposals: &[ProposalSnapshot], what: &str) {
+        let elems: Vec<Vec<u8>> = proposals.iter().map(gas_bytes).collect();
+        let expected = haskell_seq(&elems);
+        let n = proposals.len();
+        let hits = reply
+            .windows(expected.len())
+            .filter(|w| *w == &expected[..])
+            .count();
+        assert_eq!(
+            hits, 1,
+            "{what} with {n} elements: reply does not carry encodeSeq's bytes (header {:#04x})",
+            expected[0]
+        );
+        let mut dec = minicbor::Decoder::new(reply);
+        dec.skip().expect("reply is well-formed CBOR");
+        assert_eq!(dec.position(), reply.len(), "{what}: trailing bytes");
+    }
+
+    const SEQ_SIZES: [usize; 4] = [1, 23, 24, 300];
+
+    #[test]
+    fn get_proposals_reply_is_byte_exact_at_the_threshold() {
+        for n in [0usize, 1, 23, 24, 300] {
+            let proposals = numbered_proposals(n);
+            let reply = encode_query_result(&QueryResult::Proposals(proposals.clone()));
+            let elems: Vec<Vec<u8>> = proposals.iter().map(gas_bytes).collect();
+            // MsgResult [4, [Seq]]: the whole reply, byte for byte.
+            let mut expected = vec![0x82, 0x04, 0x81];
+            expected.extend(haskell_seq(&elems));
+            assert_eq!(reply, expected, "GetProposals with {n} proposals");
+        }
+    }
+
+    #[test]
+    fn gov_state_proposals_are_byte_exact_at_the_threshold() {
+        for n in SEQ_SIZES {
+            let proposals = numbered_proposals(n);
+            let reply = encode_query_result(&QueryResult::GovState(Box::new(GovStateSnapshot {
+                proposals: proposals.clone(),
+                ..GovStateSnapshot::default()
+            })));
+            assert_seq_in_reply(&reply, &proposals, "ConwayGovState proposals (OMap)");
+        }
+    }
+
+    #[test]
+    fn gov_state_ps_proposals_are_byte_exact_at_the_threshold() {
+        for n in SEQ_SIZES {
+            let proposals = numbered_proposals(n);
+            let reply = encode_query_result(&QueryResult::GovState(Box::new(GovStateSnapshot {
+                pulser_proposals: proposals.clone(),
+                ..GovStateSnapshot::default()
+            })));
+            assert_seq_in_reply(&reply, &proposals, "PulsingSnapshot psProposals");
+        }
+    }
+
+    #[test]
+    fn ratify_state_rs_enacted_is_byte_exact_at_the_threshold() {
+        for n in SEQ_SIZES {
+            let proposals = numbered_proposals(n);
+            let enacted: Vec<(ProposalSnapshot, GovActionId)> = proposals
+                .iter()
+                .map(|p| {
+                    (
+                        p.clone(),
+                        GovActionId {
+                            tx_id: p.tx_id.clone(),
+                            action_index: 0,
+                        },
+                    )
+                })
+                .collect();
+            let reply = encode_query_result(&QueryResult::RatifyState {
+                gov: Box::new(GovStateSnapshot::default()),
+                enacted,
+                expired: vec![],
+                delayed: false,
+            });
+            assert_seq_in_reply(&reply, &proposals, "RatifyState rsEnacted");
+        }
+    }
+
+    #[test]
+    fn pool_params_relays_are_byte_exact_at_the_threshold() {
+        for n in [0usize, 1, 23, 24, 300] {
+            let relays: Vec<RelaySnapshot> = (0..n)
+                .map(|i| RelaySnapshot::SingleHostName {
+                    port: Some(3001),
+                    dns_name: format!("relay{i}.example.invalid"),
+                })
+                .collect();
+            let reply = encode_query_result(&QueryResult::PoolParams(vec![PoolParamsSnapshot {
+                pool_id: vec![0x34; 28],
+                vrf_keyhash: vec![0u8; 32],
+                pledge: 1,
+                cost: 2,
+                margin_num: 1,
+                margin_den: 10,
+                reward_account: vec![0xe0; 29],
+                owners: vec![],
+                relays: relays.clone(),
+                metadata_url: None,
+                metadata_hash: None,
+            }]));
+            let elems: Vec<Vec<u8>> = relays
+                .iter()
+                .map(|r| {
+                    let mut buf = Vec::new();
+                    let mut enc = minicbor::Encoder::new(&mut buf);
+                    encode_relay_cbor(&mut enc, r);
+                    buf
+                })
+                .collect();
+            let expected = haskell_seq(&elems);
+            // Owners (empty set) end with `d9 0102 80`; relays follow, then the
+            // null metadata. Anchor on both neighbours so an `n = 0` Seq is
+            // not confused with the empty set.
+            let mut anchored = vec![0xd9, 0x01, 0x02, 0x80];
+            anchored.extend_from_slice(&expected);
+            anchored.push(0xf6);
+            let hits = reply
+                .windows(anchored.len())
+                .filter(|w| *w == &anchored[..])
+                .count();
+            assert_eq!(
+                hits, 1,
+                "PoolParams relays with {n} entries: not encodeStrictSeq's bytes (header {:#04x})",
+                expected[0]
+            );
+            let mut dec = minicbor::Decoder::new(&reply);
+            dec.skip().expect("reply is well-formed CBOR");
+            assert_eq!(dec.position(), reply.len());
         }
     }
 }

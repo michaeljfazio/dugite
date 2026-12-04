@@ -1478,6 +1478,122 @@ fn decode_hash28_set_reads_both_length_forms_and_bounds_them() {
     assert!(decode_hash28_set(&bytes[..bytes.len() - 1], 1024).is_err());
 }
 
+// ── Pool-relay Seqs above lengthThreshold ────────────────────────────────────
+//
+// `ppRelays` is a `StrictSeq StakePoolRelay` written by `encodeStrictSeq` =
+// `encodeSeq` (cardano-ledger-binary rev 95b369053fd3, `Encoding/Encoder.hs`
+// L512-518; `State/StakePool.hs` L470, L724): `variableListLenEncoding`, so a
+// definite array up to 23 relays and `9f .. ff` above.
+
+/// `MultiHostName`: `[2, dns]`.
+fn relay_bytes_1486(i: usize) -> Vec<u8> {
+    let name = format!("r{i}.example.invalid");
+    let mut out = vec![0x82, 0x02, 0x60 | name.len() as u8];
+    out.extend_from_slice(name.as_bytes());
+    out
+}
+
+fn haskell_relay_seq_1486(n: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    if n <= 23 {
+        out.push(0x80 | n as u8);
+    } else {
+        out.push(0x9f);
+    }
+    for i in 0..n {
+        out.extend(relay_bytes_1486(i));
+    }
+    if n > 23 {
+        out.push(0xff);
+    }
+    out
+}
+
+/// Replace the relay Seq that follows the FIRST one-owner Set in a real
+/// fixture with `n` relays. Returns the new bytes and the owner it follows.
+fn splice_relay_seq_1486(fixture: &[u8], n: usize) -> (Vec<u8>, [u8; 28]) {
+    let pat = [0xd9, 0x01, 0x02, 0x81, 0x58, 0x1c];
+    let at = fixture
+        .windows(pat.len())
+        .position(|w| w == pat)
+        .expect("fixture has a one-owner Set");
+    let owner: [u8; 28] = fixture[at + 6..at + 34].try_into().unwrap();
+    let relays_at = at + 34;
+    let old_len = skip_cbor_value(&fixture[relays_at..]).expect("relay Seq is well-formed");
+    let mut out = fixture[..relays_at].to_vec();
+    out.extend(haskell_relay_seq_1486(n));
+    out.extend_from_slice(&fixture[relays_at + old_len..]);
+    (out, owner)
+}
+
+#[test]
+fn certstate_pool_relay_seq_of_any_size_imports() {
+    let fixture = include_bytes!("../../test_fixtures/preview_certstate_e1259.cbor");
+    for n in [0usize, 1, 23, 24, 300] {
+        let (data, owner) = splice_relay_seq_1486(fixture, n);
+        let (cert, consumed) = decode_certstate(&data)
+            .unwrap_or_else(|e| panic!("CertState with a {n}-relay pool: {e}"));
+        assert_eq!(consumed, data.len(), "{n} relays: not all bytes consumed");
+        assert!(
+            cert.pstate.stake_pools.values().any(|p| p.owners.len() == 1
+                && *p.owners[0].as_bytes() == owner
+                && p.relays.len() == n),
+            "{n} relays: no pool carries the spliced relay Seq"
+        );
+    }
+}
+
+#[test]
+fn snapshots_pool_relay_seq_of_any_size_imports() {
+    let fixture = include_bytes!("../../test_fixtures/preview_snapshots_e1259.cbor");
+    for n in [0usize, 1, 23, 24, 300] {
+        let (data, owner) = splice_relay_seq_1486(fixture, n);
+        let (snaps, consumed) = decode_snapshots(&data)
+            .unwrap_or_else(|e| panic!("SnapShots with a {n}-relay pool: {e}"));
+        assert_eq!(consumed, data.len(), "{n} relays: not all bytes consumed");
+        let found = [&snaps.mark, &snaps.set, &snaps.go].iter().any(|s| {
+            s.pool_params.values().any(|p| {
+                p.owners.len() == 1 && *p.owners[0].as_bytes() == owner && p.relays.len() == n
+            })
+        });
+        assert!(found, "{n} relays: no pool carries the spliced relay Seq");
+    }
+}
+
+#[test]
+fn decode_seq_reads_both_length_forms_and_bounds_them() {
+    let one = |d: &[u8]| -> Result<(u8, usize), crate::error::SerializationError> {
+        let (v, n) = decode_uint(d)?;
+        Ok((v as u8, n))
+    };
+    for n in [0usize, 23, 24, 300] {
+        let mut bytes = Vec::new();
+        if n <= 23 {
+            bytes.push(0x80 | n as u8);
+        } else {
+            bytes.push(0x9f);
+        }
+        bytes.extend(std::iter::repeat_n(0x07u8, n));
+        if n > 23 {
+            bytes.push(0xff);
+        }
+        let (got, consumed) = decode_seq(&bytes, 1024, one).unwrap();
+        assert_eq!(consumed, bytes.len(), "{n}: consumed");
+        assert_eq!(got, vec![7u8; n], "{n}: elements");
+    }
+    // The cap holds for both forms.
+    let mut bytes = vec![0x9f];
+    bytes.extend(std::iter::repeat_n(0x07u8, 30));
+    bytes.push(0xff);
+    assert!(decode_seq(&bytes, 29, one).is_err(), "30 > cap 29");
+    assert!(decode_seq(&bytes, 30, one).is_ok(), "30 == cap 30");
+    let mut definite = vec![0x98, 30];
+    definite.extend(std::iter::repeat_n(0x07u8, 30));
+    assert!(decode_seq(&definite, 29, one).is_err());
+    // A missing break is an error, not a silent truncation.
+    assert!(decode_seq(&bytes[..bytes.len() - 1], 1024, one).is_err());
+}
+
 /// `StakePoolSnapShot` carries `spssSelfDelegatedOwners` [2] and
 /// `spssNumDelegators` [8] (cardano-ledger rev 95b369053fd3,
 /// `State/SnapShots.hs` L280-294 `EncCBOR`): they come from the pool's
