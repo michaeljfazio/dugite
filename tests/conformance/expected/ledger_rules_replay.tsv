@@ -308,6 +308,9 @@ LEDGER/test_5895	AGREED_REJECT validator=GovActionsDoNotExist pre=none #0e3da85f
 # 1 vector(s), issue -: AGREED_REJECT validator=MissingCertificateWitness pre=none
 LEDGER/test_7795	AGREED_REJECT validator=MissingCertificateWitness pre=none #b04162314352	-
 
+# 1 vector(s), issue -: AGREED_REJECT validator=Phase2NoCostModel+ScriptDataHashMismatch pre=none
+LEDGER/test_7843	AGREED_REJECT validator=Phase2NoCostModel+ScriptDataHashMismatch pre=none #8b442a50cdba	-
+
 # 1 vector(s), issue -: AGREED_REJECT validator=ProposalDepositIncorrect pre=none
 LEDGER/test_5949	AGREED_REJECT validator=ProposalDepositIncorrect pre=none #e83e5908115a	-
 
@@ -322,9 +325,6 @@ LEDGER/test_6501	AGREED_REJECT validator=RefScriptsSizeTooBig pre=none #b1f1c59e
 
 # 1 vector(s), issue -: AGREED_REJECT validator=ReferenceInputsNotDisjointFromInputs pre=none
 LEDGER/test_7872	AGREED_REJECT validator=ReferenceInputsNotDisjointFromInputs pre=none #bd0b865df9ca	-
-
-# 1 vector(s), issue -: AGREED_REJECT validator=ScriptDataHashMismatch pre=none
-LEDGER/test_7843	AGREED_REJECT validator=ScriptDataHashMismatch pre=none #b1838e99a9d8	-
 
 # 1 vector(s), issue -: AGREED_REJECT validator=StakeDeregistrationRefundMismatch pre=none
 LEDGER/test_5025	AGREED_REJECT validator=StakeDeregistrationRefundMismatch pre=none #179b43029ab5	-
