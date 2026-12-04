@@ -611,7 +611,7 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
             enc.array(2).expect("infallible");
             enc.u8(0).expect("infallible"); // CERTS tag 0
             enc.map(bad.len() as u64).expect("infallible");
-            for (addr_hex, coin) in bad {
+            for (addr_hex, coin) in sorted_by_account(bad, |(a, _)| a) {
                 match parse_hex_bytes(addr_hex) {
                     Some(bytes) => enc.bytes(&bytes).expect("infallible"),
                     None => enc.bytes(addr_hex.as_bytes()).expect("infallible"),
@@ -628,7 +628,7 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
             enc.array(2).expect("infallible");
             enc.u8(8).expect("infallible");
             enc.map(missing.len() as u64).expect("infallible");
-            for (addr_hex, coin) in missing {
+            for (addr_hex, coin) in sorted_by_account(missing, |(a, _)| a) {
                 match parse_hex_bytes(addr_hex) {
                     Some(bytes) => enc.bytes(&bytes).expect("infallible"),
                     None => enc.bytes(addr_hex.as_bytes()).expect("infallible"),
@@ -646,7 +646,7 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
             enc.array(2).expect("infallible");
             enc.u8(9).expect("infallible");
             enc.map(mismatches.len() as u64).expect("infallible");
-            for (addr_hex, supplied, expected) in mismatches {
+            for (addr_hex, supplied, expected) in sorted_by_account(mismatches, |(a, _, _)| a) {
                 match parse_hex_bytes(addr_hex) {
                     Some(bytes) => enc.bytes(&bytes).expect("infallible"),
                     None => enc.bytes(addr_hex.as_bytes()).expect("infallible"),
@@ -697,7 +697,7 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
         TxValidationError::DisallowedVoters { violations } => {
             encode_gov_failure(enc, 5, |enc| {
                 enc.array(violations.len() as u64).expect("infallible");
-                for (voter_disc, cred_hex, action_id) in violations {
+                for (voter_disc, cred_hex, action_id) in sorted_vote_pairs(violations) {
                     if let (Some(cred_bytes), Some((hash, idx))) =
                         (parse_hex_28(cred_hex), parse_tx_input(action_id))
                     {
@@ -720,7 +720,7 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
         TxValidationError::VotingOnExpiredGovAction { expired_votes } => {
             encode_gov_failure(enc, 9, |enc| {
                 enc.array(expired_votes.len() as u64).expect("infallible");
-                for (voter_disc, cred_hex, action_id) in expired_votes {
+                for (voter_disc, cred_hex, action_id) in sorted_vote_pairs(expired_votes) {
                     if let (Some(cred_bytes), Some((hash, idx))) =
                         (parse_hex_28(cred_hex), parse_tx_input(action_id))
                     {
@@ -740,6 +740,12 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
         TxValidationError::VotersDoNotExist { voters } => {
             encode_gov_failure(enc, 14, |enc| {
                 enc.array(voters.len() as u64).expect("infallible");
+                // `Set Voter`, listed in ledger order.
+                let mut voters: Vec<&(u8, String)> = voters.iter().collect();
+                voters.sort_by(|a, b| {
+                    (voter_rank(a.0), parse_hex_28(&a.1))
+                        .cmp(&(voter_rank(b.0), parse_hex_28(&b.1)))
+                });
                 for (voter_disc, cred_hex) in voters {
                     if let Some(cred_bytes) = parse_hex_28(cred_hex) {
                         enc.array(2).expect("infallible");
@@ -772,7 +778,13 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
         TxValidationError::UnelectedCommitteeVoters { hot_credentials } => {
             encode_gov_failure(enc, 18, |enc| {
                 enc.array(hot_credentials.len() as u64).expect("infallible");
-                for (disc, cred_hex) in hot_credentials {
+                // `Set (Credential HotCommitteeRole)`, listed in ledger order.
+                let mut hot: Vec<&(u8, String)> = hot_credentials.iter().collect();
+                hot.sort_by(|a, b| {
+                    (credential_rank(a.0), parse_hex_28(&a.1))
+                        .cmp(&(credential_rank(b.0), parse_hex_28(&b.1)))
+                });
+                for (disc, cred_hex) in hot {
                     if let Some(cred_bytes) = parse_hex_28(cred_hex) {
                         enc.array(2).expect("infallible");
                         enc.u8(*disc).expect("infallible");
@@ -1340,8 +1352,8 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
             }
         }
         TxValidationError::TreasuryWithdrawalsNetworkIdMismatch { accounts, network } => {
-            let parsed: Vec<Vec<u8>> = accounts
-                .iter()
+            let parsed: Vec<Vec<u8>> = sorted_by_account(accounts, |a| a)
+                .into_iter()
                 .filter_map(|a| hex::decode(a).ok())
                 .collect();
             if parsed.len() != accounts.len() || parsed.is_empty() {
@@ -1358,11 +1370,14 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
             }
         }
         TxValidationError::ConflictingCommitteeUpdate { credentials } => {
-            let parsed: Vec<(u8, [u8; 28])> = credentials
+            let mut parsed: Vec<(u8, [u8; 28])> = credentials
                 .iter()
                 .filter_map(|c| parse_typed_credential(c))
                 .collect();
-            if parsed.len() != credentials.len() || parsed.is_empty() {
+            let all_parsed = parsed.len() == credentials.len();
+            // `Set (Credential ColdCommitteeRole)`: ledger order.
+            parsed.sort_by_key(|a| (credential_rank(a.0), a.1));
+            if !all_parsed || parsed.is_empty() {
                 partial_fallback(enc, err);
             } else {
                 encode_gov_failure(enc, 6, |e| {
@@ -1375,10 +1390,14 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
             }
         }
         TxValidationError::ExpirationEpochTooSmall { members } => {
-            let parsed: Vec<((u8, [u8; 28]), u64)> = members
+            let mut parsed: Vec<((u8, [u8; 28]), u64)> = members
                 .iter()
                 .filter_map(|(c, ep)| parse_typed_credential(c).map(|p| (p, *ep)))
                 .collect();
+            // `Map (Credential ColdCommitteeRole) EpochNo`: ledger order.
+            parsed.sort_by(|a, b| {
+                (credential_rank((a.0).0), (a.0).1).cmp(&(credential_rank((b.0).0), (b.0).1))
+            });
             if parsed.len() != members.len() || parsed.is_empty() {
                 partial_fallback(enc, err);
             } else {
@@ -1395,8 +1414,8 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
             }
         }
         TxValidationError::DisallowedVotesDuringBootstrap { violations } => {
-            let parsed: Vec<(u8, [u8; 28], [u8; 32], u32)> = violations
-                .iter()
+            let parsed: Vec<(u8, [u8; 28], [u8; 32], u32)> = sorted_vote_pairs(violations)
+                .into_iter()
                 .filter_map(|(d, c, a)| {
                     let cred = parse_hex_28(c)?;
                     let (h, i) = parse_tx_input(a)?;
@@ -1422,8 +1441,9 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
             }
         }
         TxValidationError::TreasuryWithdrawalReturnAccountsDoNotExist { accounts } => {
-            let parsed: Vec<Vec<u8>> = accounts
-                .iter()
+            // Built from `Map.keys` of the proposal's withdrawals: ledger order.
+            let parsed: Vec<Vec<u8>> = sorted_by_account(accounts, |a| a)
+                .into_iter()
                 .filter_map(|a| hex::decode(a).ok())
                 .collect();
             if parsed.len() != accounts.len() || parsed.is_empty() {
@@ -1466,8 +1486,8 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
             withdrawals,
             policy_hash,
         } => {
-            let parsed: Vec<(Vec<u8>, u64)> = withdrawals
-                .iter()
+            let parsed: Vec<(Vec<u8>, u64)> = sorted_by_account(withdrawals, |(a, _)| a)
+                .into_iter()
                 .filter_map(|(a, c)| hex::decode(a).ok().map(|b| (b, *c)))
                 .collect();
             let policy = policy_hash.as_ref().map(|h| parse_hex_28(h));
@@ -1531,8 +1551,8 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
             }
         }
         TxValidationError::WrongNetworkWithdrawal { expected, accounts } => {
-            let parsed: Vec<Vec<u8>> = accounts
-                .iter()
+            let parsed: Vec<Vec<u8>> = sorted_by_account(accounts, |a| a)
+                .into_iter()
                 .filter_map(|a| hex::decode(a).ok())
                 .collect();
             if parsed.len() != accounts.len() || parsed.is_empty() {
@@ -1770,6 +1790,58 @@ fn map_open(enc: &mut Encoder<&mut Vec<u8>>, len: usize) {
 fn map_close(enc: &mut Encoder<&mut Vec<u8>>, len: usize) {
     if len > LIST_DEFINITE_MAX {
         enc.end().expect("infallible");
+    }
+}
+
+/// Order reward-account blobs (raw bytes, or the hex the validator reports)
+/// the way a ledger `Map AccountAddress _` / `Set AccountAddress` orders them:
+/// network first, then script credentials before key credentials, then the
+/// hash (`Address.hs:183-187`, `Credential.hs:98-101`). Raw-byte order puts key
+/// accounts first and the network last.
+fn sorted_by_account<T>(items: &[T], account_hex: impl Fn(&T) -> &str) -> Vec<&T> {
+    let bytes = |s: &str| parse_hex_bytes(s).unwrap_or_else(|| s.as_bytes().to_vec());
+    let mut v: Vec<&T> = items.iter().collect();
+    v.sort_by(|a, b| {
+        dugite_primitives::redeemer_order::cmp_reward_account_ledger(
+            &bytes(account_hex(a)),
+            &bytes(account_hex(b)),
+        )
+    });
+    v
+}
+
+/// `(Voter, GovActionId)` pairs in the order the ledger lists them: it builds
+/// the list by folding the `Map Voter (Map GovActionId _)` of the transaction,
+/// so voters ascend in ledger `Voter` order and each voter's actions ascend.
+fn sorted_vote_pairs(pairs: &[(u8, String, String)]) -> Vec<&(u8, String, String)> {
+    let mut v: Vec<&(u8, String, String)> = pairs.iter().collect();
+    v.sort_by(|a, b| {
+        (voter_rank(a.0), parse_hex_28(&a.1), parse_tx_input(&a.2)).cmp(&(
+            voter_rank(b.0),
+            parse_hex_28(&b.1),
+            parse_tx_input(&b.2),
+        ))
+    });
+    v
+}
+
+/// A credential discriminator (`0` key, `1` script) as the rank
+/// `Credential`'s derived `Ord` gives it: `ScriptHashObj` is declared first,
+/// so scripts sort BEFORE keys.
+fn credential_rank(disc: u8) -> u8 {
+    u8::from(disc != 1)
+}
+
+/// A `Voter` wire discriminator (`0` CC key, `1` CC script, `2` DRep key, `3`
+/// DRep script, `4` pool) as its ledger `Ord` rank: `CommitteeVoter <
+/// DRepVoter < StakePoolVoter`, and inside a voter script before key.
+fn voter_rank(disc: u8) -> (u8, u8) {
+    match disc {
+        0 => (0, 1),
+        1 => (0, 0),
+        2 => (1, 1),
+        3 => (1, 0),
+        _ => (2, 0),
     }
 }
 
@@ -5480,5 +5552,212 @@ mod tests {
             reason.contains("tag=8"),
             "must name GOV tag 8, got: {reason}"
         );
+    }
+}
+
+/// Reject-reason payloads that carry a ledger `Map`/`Set` list their elements
+/// in the ledger's key order: `AccountAddress` = (network, credential) and
+/// `Credential` = script before key (cardano-ledger `95b369053fd3`,
+/// `Address.hs:183-187`, `Credential.hs:98-101`, `Procedures.hs:351-355`),
+/// whatever order the validator found them in.
+#[cfg(test)]
+mod ledger_order_tests {
+    use super::*;
+    use minicbor::Decoder;
+
+    /// The Conway ledger failure's bytes, past the HFC and era wrappers.
+    fn ledger_failure_bytes(err: &TxValidationError) -> Vec<u8> {
+        let bytes = encode_apply_tx_err(err, 6);
+        let mut dec = Decoder::new(&bytes);
+        assert_eq!(dec.array().unwrap(), Some(1), "HFC wrapper");
+        assert_eq!(dec.array().unwrap(), Some(2), "[era_id, failures]");
+        assert_eq!(dec.u16().unwrap(), 6, "Conway era id");
+        assert_eq!(dec.array().unwrap(), Some(1), "exactly one failure");
+        bytes[dec.position()..].to_vec()
+    }
+
+    fn acct(header: u8, fill: u8) -> Vec<u8> {
+        let mut v = vec![header];
+        v.extend_from_slice(&[fill; 28]);
+        v
+    }
+
+    /// Where each needle first occurs in `bytes`.
+    fn positions(bytes: &[u8], needles: &[Vec<u8>]) -> Vec<usize> {
+        needles
+            .iter()
+            .map(|n| {
+                bytes
+                    .windows(n.len())
+                    .position(|w| w == n.as_slice())
+                    .unwrap_or_else(|| panic!("{} not in the payload", hex::encode(n)))
+            })
+            .collect()
+    }
+
+    fn assert_ascending(bytes: &[u8], in_order: &[Vec<u8>], what: &str) {
+        let p = positions(bytes, in_order);
+        assert!(
+            p.windows(2).all(|w| w[0] < w[1]),
+            "{what}: elements are not in ledger order: positions {p:?}"
+        );
+    }
+
+    /// Raw-byte (validator) order, which is NOT the ledger's.
+    fn byte_order() -> Vec<Vec<u8>> {
+        vec![acct(0xe0, 3), acct(0xe1, 1), acct(0xf0, 4), acct(0xf1, 2)]
+    }
+
+    /// network first, then script before key.
+    fn ledger_order() -> Vec<Vec<u8>> {
+        vec![acct(0xf0, 4), acct(0xe0, 3), acct(0xf1, 2), acct(0xe1, 1)]
+    }
+
+    fn hexes(v: &[Vec<u8>]) -> Vec<String> {
+        v.iter().map(hex::encode).collect()
+    }
+
+    #[test]
+    fn withdrawal_maps_and_sets_list_accounts_in_ledger_order() {
+        let accts = hexes(&byte_order());
+        let want = ledger_order();
+        let wd: Vec<(String, u64)> = accts.iter().map(|a| (a.clone(), 7)).collect();
+
+        assert_ascending(
+            &ledger_failure_bytes(&TxValidationError::WithdrawalsNotInRewardsCERTS {
+                bad: wd.clone(),
+            }),
+            &want,
+            "WithdrawalsNotInRewardsCERTS",
+        );
+        assert_ascending(
+            &ledger_failure_bytes(&TxValidationError::WithdrawalsMissingAccounts {
+                missing: wd.clone(),
+            }),
+            &want,
+            "WithdrawalsMissingAccounts",
+        );
+        assert_ascending(
+            &ledger_failure_bytes(&TxValidationError::IncompleteWithdrawals {
+                mismatches: accts.iter().map(|a| (a.clone(), 1, 2)).collect(),
+            }),
+            &want,
+            "IncompleteWithdrawals",
+        );
+        assert_ascending(
+            &ledger_failure_bytes(&TxValidationError::WrongNetworkWithdrawal {
+                expected: 0,
+                accounts: accts.clone(),
+            }),
+            &want,
+            "WrongNetworkWithdrawal",
+        );
+        assert_ascending(
+            &ledger_failure_bytes(&TxValidationError::TreasuryWithdrawalsNetworkIdMismatch {
+                accounts: accts.clone(),
+                network: 0,
+            }),
+            &want,
+            "TreasuryWithdrawalsNetworkIdMismatch",
+        );
+        assert_ascending(
+            &ledger_failure_bytes(
+                &TxValidationError::TreasuryWithdrawalReturnAccountsDoNotExist {
+                    accounts: accts.clone(),
+                },
+            ),
+            &want,
+            "TreasuryWithdrawalReturnAccountsDoNotExist",
+        );
+        assert_ascending(
+            &ledger_failure_bytes(&TxValidationError::ZeroTreasuryWithdrawalsGOV {
+                withdrawals: wd,
+                policy_hash: None,
+            }),
+            &want,
+            "ZeroTreasuryWithdrawalsGOV",
+        );
+    }
+
+    /// `(disc, hash byte)` voters in validator order; ledger order is
+    /// CC script, CC key, DRep script, DRep key, pool.
+    #[test]
+    fn voter_lists_are_in_ledger_voter_order() {
+        let h = |b: u8| hex::encode([b; 28]);
+        let voters = vec![
+            (2u8, h(0x02)),
+            (4u8, h(0x05)),
+            (0u8, h(0x00)),
+            (3u8, h(0x03)),
+            (1u8, h(0x01)),
+        ];
+        let want: Vec<Vec<u8>> = [0x01u8, 0x00, 0x03, 0x02, 0x05]
+            .iter()
+            .map(|b| vec![*b; 28])
+            .collect();
+        assert_ascending(
+            &ledger_failure_bytes(&TxValidationError::VotersDoNotExist {
+                voters: voters.clone(),
+            }),
+            &want,
+            "VotersDoNotExist",
+        );
+        let action = format!("{}#0", hex::encode([0x77u8; 32]));
+        let pairs: Vec<(u8, String, String)> = voters
+            .iter()
+            .map(|(d, c)| (*d, c.clone(), action.clone()))
+            .collect();
+        assert_ascending(
+            &ledger_failure_bytes(&TxValidationError::DisallowedVoters {
+                violations: pairs.clone(),
+            }),
+            &want,
+            "DisallowedVoters",
+        );
+        assert_ascending(
+            &ledger_failure_bytes(&TxValidationError::DisallowedVotesDuringBootstrap {
+                violations: pairs,
+            }),
+            &want,
+            "DisallowedVotesDuringBootstrap",
+        );
+    }
+
+    #[test]
+    fn credential_collections_are_script_first() {
+        let key = typed_hex(0x01, false);
+        let script = typed_hex(0x02, true);
+        let want = vec![vec![0x02u8; 28], vec![0x01u8; 28]];
+        assert_ascending(
+            &ledger_failure_bytes(&TxValidationError::ConflictingCommitteeUpdate {
+                credentials: vec![key.clone(), script.clone()],
+            }),
+            &want,
+            "ConflictingCommitteeUpdate",
+        );
+        assert_ascending(
+            &ledger_failure_bytes(&TxValidationError::ExpirationEpochTooSmall {
+                members: vec![(key, 1), (script, 2)],
+            }),
+            &want,
+            "ExpirationEpochTooSmall",
+        );
+        assert_ascending(
+            &ledger_failure_bytes(&TxValidationError::UnelectedCommitteeVoters {
+                hot_credentials: vec![
+                    (0, hex::encode([0x01u8; 28])),
+                    (1, hex::encode([0x02u8; 28])),
+                ],
+            }),
+            &want,
+            "UnelectedCommitteeVoters",
+        );
+    }
+
+    fn typed_hex(byte: u8, script: bool) -> String {
+        let mut v = vec![byte; 28];
+        v.push(u8::from(script));
+        v.extend_from_slice(&[0u8; 3]);
+        hex::encode(v)
     }
 }
