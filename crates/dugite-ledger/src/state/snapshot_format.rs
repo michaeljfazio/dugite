@@ -709,6 +709,9 @@ impl From<PendingRewardUpdateWire> for PendingRewardUpdate {
     fn from(p: PendingRewardUpdateWire) -> Self {
         PendingRewardUpdate {
             rewards: p.rewards.into_iter().collect(),
+            // Never persisted (`#[serde(skip)]`), so nothing to restore.
+            negative_rewards: std::collections::HashMap::new(),
+            negative_entries: std::collections::HashMap::new(),
             delta_treasury: p.delta_treasury,
             delta_reserves: p.delta_reserves,
             non_myopic: p.non_myopic.into(),
@@ -726,7 +729,7 @@ impl From<PendingRewardUpdateWire> for PendingRewardUpdate {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FreeVarsWire {
     pub addrs_rew: Option<BTreeSet<Hash32>>,
-    pub total_stake: u64,
+    pub total_stake: i64,
     pub prot_ver: (u64, u64),
 }
 

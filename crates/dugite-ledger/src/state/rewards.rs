@@ -103,6 +103,24 @@ impl Rat {
         })
     }
 
+    /// `floor` toward negative infinity, as Haskell's `floor :: Rational ->
+    /// Integer` (`rationalToCoinViaFloor`) rounds a negative ratio DOWN, not
+    /// toward zero. `BigInt` division truncates toward zero, so a negative
+    /// ratio with a remainder is stepped down by one.
+    ///
+    /// Panics if the result leaves `i128`; the caller's quantity is a `Coin`
+    /// that no `u64` pot can hold at that size.
+    pub fn floor_i128(&self) -> i128 {
+        if self.d.is_zero() {
+            return 0;
+        }
+        let mut q = &self.n / &self.d;
+        if self.n.is_negative() && &q * &self.d != self.n {
+            q -= BigInt::from(1);
+        }
+        i128::try_from(q).expect("reward quantity outside i128 — beyond any representable Coin pot")
+    }
+
     /// Helper: create from i128 values (convenience for the common case)
     pub fn from_i128(n: i128, d: i128) -> Self {
         Rat::new(BigInt::from(n), BigInt::from(d))
@@ -343,7 +361,7 @@ pub(crate) fn pulse_rupd_member_fold(
             &pp,
             pp.n_opt.max(1),
             monetary.r,
-            monetary.total_stake,
+            i128::from(monetary.total_stake),
             total_active_stake,
             total_blocks_in_epoch,
             5 * d_num >= 4 * d_den,
@@ -373,7 +391,7 @@ pub(crate) fn pulse_rupd_member_fold(
                 leaders.entry(op_key).or_default().push(RewardEntry {
                     is_member: false,
                     pool_id: info.pool_id,
-                    amount,
+                    amount: reward_entry_amount(amount),
                 });
             }
         }
@@ -423,6 +441,112 @@ pub(crate) fn pulse_rupd_member_fold(
     // this function exists to avoid.
 }
 
+/// `filterRewards` + `aggregateRewards` over the per-credential entries.
+///
+/// Returns `(credited, negative aggregates, negative entries, sumRewards)`:
+///
+/// * `credited` — positive per-credential totals (`u64` pots);
+/// * `negative aggregates` — credentials whose delivered SUM is negative, as
+///   magnitudes (an unregistered one joins `frTotalUnregistered`);
+/// * `negative entries` — credentials with ANY negative delivered entry, as the
+///   magnitude of the most negative: `aggregateCompactRewards` is
+///   `Map.map (foldMap' (compactCoinOrError . rewardAmount))`, a check per
+///   entry, so a registered credential errors on a negative entry even when
+///   its sum is not negative. At pv <= 2 `filterRewards` keeps only the
+///   minimum entry (`Set.deleteFindMin`), so only that one is checked;
+/// * `sumRewards` — the SIGNED sum over every delivered reward.
+#[allow(clippy::type_complexity)]
+fn aggregate_delivered_rewards(
+    reward_entries: HashMap<Hash32, Vec<(bool, Hash28, i128)>>,
+    aggregate_rewards: bool,
+) -> (
+    HashMap<Hash32, Lovelace>,
+    HashMap<Hash32, u64>,
+    HashMap<Hash32, u64>,
+    i128,
+) {
+    let mut reward_map: HashMap<Hash32, Lovelace> = HashMap::with_capacity(reward_entries.len());
+    // Credentials whose aggregated reward is NEGATIVE (a leader reward under a
+    // negative `totalStake`), as magnitudes; see
+    // `PendingRewardUpdate::negative_rewards`.
+    let mut negative_rewards: HashMap<Hash32, u64> = HashMap::new();
+    // Credentials with ANY negative delivered ENTRY (magnitude of the most
+    // negative one). `aggregateCompactRewards` applies `compactCoinOrError` to
+    // each delivered entry (`foldMap' (compactCoinOrError . rewardAmount)`), so
+    // a registered credential errors on a negative entry even when its SUM is
+    // not negative.
+    let mut negative_entries: HashMap<Hash32, u64> = HashMap::new();
+    // `sumRewards pv rs''` — a SIGNED sum over every delivered reward, whether
+    // or not its account is still registered.
+    let mut total_distributed: i128 = 0;
+    for (cred, mut entries) in reward_entries {
+        let delivered: i128 = if aggregate_rewards {
+            if let Some(worst) = entries
+                .iter()
+                .map(|(_, _, amt)| *amt)
+                .filter(|a| *a < 0)
+                .min()
+            {
+                negative_entries.insert(
+                    cred,
+                    u64::try_from(-worst).expect("negative reward magnitude exceeds u64"),
+                );
+            }
+            entries.iter().map(|(_, _, amt)| *amt).sum::<i128>()
+        } else {
+            // Set.deleteFindMin: leader (is_member=false) sorts before member, then
+            // ascending pool-id; the minimum entry is the single delivered reward.
+            entries.sort_unstable_by_key(|e| (e.0, e.1));
+            let single = entries.first().map(|(_, _, amt)| *amt).unwrap_or(0);
+            // pv <= 2: `filterRewards` keeps only the minimum reward
+            // (`Set.deleteFindMin`), so only that entry meets `compactCoinOrError`.
+            if single < 0 {
+                negative_entries.insert(
+                    cred,
+                    u64::try_from(-single).expect("negative reward magnitude exceeds u64"),
+                );
+            }
+            single
+        };
+        if delivered > 0 {
+            reward_map.insert(
+                cred,
+                Lovelace(
+                    u64::try_from(delivered).expect(
+                        "aggregated reward exceeds u64 — no Word64 reward account holds it",
+                    ),
+                ),
+            );
+        } else if delivered < 0 {
+            negative_rewards.insert(
+                cred,
+                u64::try_from(-delivered)
+                    .expect("negative aggregated reward magnitude exceeds u64"),
+            );
+        }
+        total_distributed += delivered;
+    }
+
+    (
+        reward_map,
+        negative_rewards,
+        negative_entries,
+        total_distributed,
+    )
+}
+
+/// Narrow a signed reward `Coin` to the wire/snapshot entry width.
+///
+/// `RewardEntry.amount` is an 8-byte signed integer (byte-identical to the
+/// former `u64` for every value `>= 0`). A reward outside `i64` would need a
+/// pot of more than 9.2e18 lovelace — over 200 times the mainnet supply — and
+/// is rejected loudly rather than clamped.
+fn reward_entry_amount(amount: i128) -> i64 {
+    i64::try_from(amount).expect(
+        "reward amount outside i64 lovelace — a Coin no u64 pot (and no snapshot) can carry",
+    )
+}
+
 /// Haskell `mkPoolRewardInfo` over every pool in the GO snapshot.
 ///
 /// Split out of `compute_reward_update` so it can run at the 4k/f MARK
@@ -442,7 +566,8 @@ fn build_pool_reward_table(
     pp: &ProtocolParameters,
     n_opt: u64,
     reward_pot: u64,
-    total_stake: u64,
+    // `totalStake` — SIGNED (`Coin` is an `Integer`; see `compute_reward_update`).
+    total_stake: i128,
     total_active_stake: u64,
     total_blocks_in_epoch: u64,
     d_ge_4_5: bool,
@@ -503,8 +628,11 @@ fn build_pool_reward_table(
 
         let a0_r = Rat::from_i128(pp.a0.numerator as i128, pp.a0.denominator.max(1) as i128);
         let z0 = Rat::from_i128(1, n_opt as i128);
-        let sigma_raw = Rat::from_i128(pool_active_stake.0 as i128, total_stake as i128);
-        let p_raw = Rat::from_i128(pool_reg.pledge.0 as i128, total_stake as i128);
+        // `sigma = poolTotalStake %? totalStake`, `poolRelativePledge = pledge %
+        // totalStake`: both carry the sign of `totalStake`, and `Rat::new`
+        // normalises a negative denominator exactly as Haskell's `%` does.
+        let sigma_raw = Rat::from_i128(pool_active_stake.0 as i128, total_stake);
+        let p_raw = Rat::from_i128(pool_reg.pledge.0 as i128, total_stake);
         let sigma = sigma_raw.min_rat(&z0);
         let p = p_raw.min_rat(&z0);
 
@@ -512,7 +640,9 @@ fn build_pool_reward_table(
         let f3 = sigma.sub(&p.mul(&f4)).div(&z0);
         let f2 = sigma.add(&p.mul(&a0_r).mul(&f3));
         let f1 = Rat::from_i128(reward_pot as i128, 1).div(&Rat::from_i128(1, 1).add(&a0_r));
-        let max_pool = f1.mul(&f2).floor_u64();
+        // `maxPool'`: `rationalToCoinViaFloor $ factor1 * factor2` — a signed
+        // `Coin`, negative when sigma is.
+        let max_pool: i128 = f1.mul(&f2).floor_i128();
 
         let blocks_made = bprev_blocks_by_pool.get(pool_id).copied().unwrap_or(0);
         debug!(
@@ -532,17 +662,17 @@ fn build_pool_reward_table(
             "Per-pool reward input"
         );
 
-        let pool_reward = if pool_active_stake.0 == 0 {
-            0u64
+        let pool_reward: i128 = if pool_active_stake.0 == 0 {
+            0
         } else if d_ge_4_5 {
             max_pool
         } else if blocks_made == 0 {
-            0u64
+            0
         } else {
             let perf = Rat::from_i128(blocks_made as i128, total_blocks_in_epoch as i128).mul(
                 &Rat::from_i128(total_active_stake as i128, pool_active_stake.0 as i128),
             );
-            perf.mul(&Rat::from_i128(max_pool as i128, 1)).floor_u64()
+            perf.mul(&Rat::from_i128(max_pool, 1)).floor_i128()
         };
 
         if pool_reward == 0 {
@@ -553,16 +683,18 @@ fn build_pool_reward_table(
         let margin_num = pool_reg.margin_numerator as i128;
         let margin_den = pool_reg.margin_denominator.max(1) as i128;
 
-        let operator_reward = if pool_reward <= cost {
+        // `calcStakePoolOperatorReward`: `f <= cost = f` — with a negative pool
+        // pot this hands the (negative) pot to the operator unchanged.
+        let operator_reward: i128 = if pool_reward <= i128::from(cost) {
             pool_reward
         } else {
-            let remainder = pool_reward - cost;
+            let remainder = pool_reward - i128::from(cost);
             let margin = Rat::from_i128(margin_num, margin_den);
             let one_minus_margin = Rat::from_i128(margin_den - margin_num, margin_den);
             let s_over_sigma = Rat::from_i128(self_delegated as i128, pool_active_stake.0 as i128);
             let share = margin.add(&one_minus_margin.mul(&s_over_sigma));
-            let op_extra = share.mul(&Rat::from_i128(remainder as i128, 1)).floor_u64();
-            cost + op_extra
+            let op_extra = share.mul(&Rat::from_i128(remainder, 1)).floor_i128();
+            i128::from(cost) + op_extra
         };
 
         let owner_set: std::collections::HashSet<Hash32> = pool_reg
@@ -674,9 +806,13 @@ pub fn compute_reward_update(
     // so freezing only the monetary terms would have left the reward
     // DISTRIBUTION reading post-AVVM reserves while the pot read pre-AVVM —
     // strictly worse than the patch.
-    let total_stake = match frozen_monetary {
-        Some(m) => m.total_stake,
-        None => max_lovelace_supply.saturating_sub(reserves.0),
+    //
+    // SIGNED, as Haskell's `Coin` is an `Integer`: `maxSupply <-> casReserves`
+    // is negative when reserves exceed the supply. The frozen value is signed
+    // too, so it is read as-is — there is no saturated zero to second-guess.
+    let total_stake: i128 = match frozen_monetary {
+        Some(m) => i128::from(m.total_stake),
+        None => i128::from(max_lovelace_supply) - i128::from(reserves.0),
     };
 
     // Haskell has no early return here: `startStep` always computes
@@ -684,20 +820,12 @@ pub fn compute_reward_update(
     // `updateNonMyopic`. Every `return` below therefore has to carry a real
     // `NonMyopic`, not a default one — an empty `likelihoodsNM` is only correct
     // when the GO snapshot genuinely has no pools.
-    // The frozen value is a saturated `u64`; it is the exact circulation
-    // whenever it is positive. At zero it may stand for a negative one, so the
-    // boundary value is used (the same inputs, as reserves are immobile between
-    // the freeze and the boundary outside Shelley->Allegra).
-    let circulation: i128 = match frozen_monetary {
-        Some(m) if m.total_stake > 0 => i128::from(m.total_stake),
-        _ => i128::from(max_lovelace_supply) - i128::from(reserves.0),
-    };
     let new_likelihoods = build_new_likelihoods(
         go_snapshot,
         bprev_blocks_by_pool,
         params.active_slot_coeff_rational(),
         prev_d,
-        circulation,
+        total_stake,
         epoch_length,
     );
     // pv≤6 reward prefilter source set (`fvAddrsRew`). Haskell freezes
@@ -999,7 +1127,7 @@ pub fn compute_reward_update(
     // eras/shelley/impl/src/Cardano/Ledger/Shelley/Rewards.hs `filterRewards` +
     // `hardforkAllegraAggregatedRewards pv = pvMajor pv > natVersion @2`.
     // Entry = (is_member, producing_pool_id, amount).
-    let mut reward_entries: HashMap<Hash32, Vec<(bool, Hash28, u64)>> = HashMap::new();
+    let mut reward_entries: HashMap<Hash32, Vec<(bool, Hash28, i128)>> = HashMap::new();
 
     // Haskell `PoolRewardInfo`, keyed by pool: every per-pool term the
     // credential fold reads. Built pool-major, consumed credential-major.
@@ -1104,7 +1232,10 @@ pub fn compute_reward_update(
             // validated consensus path (mainnet epochs 208-236 run pv<=2) that
             // is explicitly OUT OF SCOPE for this wire-shape fix. Excluding it
             // here reproduces today's pre-#1071-followup aggregation exactly.
-            if amount > 0 {
+            // A NEGATIVE leader reward (reserves above the max supply) is a
+            // real `Coin` and does enter it: `sumRewards` folds it into
+            // `deltaR2` and `applyRUpdFiltered` routes it.
+            if amount != 0 {
                 reward_entries
                     .entry(op_key)
                     .or_default()
@@ -1129,7 +1260,7 @@ pub fn compute_reward_update(
                     .map(|(is_member, pool_id, amount)| RewardEntry {
                         is_member: *is_member,
                         pool_id: *pool_id,
-                        amount: *amount,
+                        amount: reward_entry_amount(*amount),
                     })
                     .collect(),
             )
@@ -1143,25 +1274,10 @@ pub fn compute_reward_update(
     // DELIVERED rewards so the dropped amounts flow back to reserves via `undistributed`
     // below — mirrors `sumRewards = fold (aggregateRewards pv rs)`, which sums only
     // the selected reward per credential (cardano-ledger master, verified).
-    let aggregate_rewards = prev_protocol_version_major > 2;
-    let mut reward_map: HashMap<Hash32, Lovelace> = HashMap::with_capacity(reward_entries.len());
-    let mut total_distributed: u64 = 0;
-    for (cred, mut entries) in reward_entries {
-        let delivered = if aggregate_rewards {
-            entries.iter().map(|(_, _, amt)| *amt).sum::<u64>()
-        } else {
-            // Set.deleteFindMin: leader (is_member=false) sorts before member, then
-            // ascending pool-id; the minimum entry is the single delivered reward.
-            entries.sort_unstable_by_key(|e| (e.0, e.1));
-            entries.first().map(|(_, _, amt)| *amt).unwrap_or(0)
-        };
-        if delivered > 0 {
-            reward_map.insert(cred, Lovelace(delivered));
-            total_distributed += delivered;
-        }
-    }
+    let (reward_map, negative_rewards, negative_entries, total_distributed) =
+        aggregate_delivered_rewards(reward_entries, prev_protocol_version_major > 2);
 
-    let undistributed = reward_pot.saturating_sub(total_distributed);
+    let undistributed = i128::from(reward_pot) - total_distributed;
 
     // #615b: Haskell's `RewardUpdate` carries `deltaT = treasury_cut` only.
     // The undistributed portion of `reward_pot` (rewards never computed because
@@ -1200,7 +1316,7 @@ pub fn compute_reward_update(
     //                     = -expansion + treasury_cut + reward_pot - epoch_fees
     //                     = 0 ✓  (since expansion = treasury_cut + reward_pot - epoch_fees)
     let delta_treasury = treasury_cut;
-    let delta_reserves = treasury_cut as i128 + total_distributed as i128 - epoch_fees as i128;
+    let delta_reserves = treasury_cut as i128 + total_distributed - epoch_fees as i128;
 
     debug!(
         "Rewards calculated: {} lovelace to {} accounts, \
@@ -1224,6 +1340,8 @@ pub fn compute_reward_update(
     }
     PendingRewardUpdate {
         rewards: reward_map,
+        negative_rewards,
+        negative_entries,
         delta_treasury,
         delta_reserves,
         // `nonMyopic = updateNonMyopic nm oldr newLikelihoods`, where `oldr` is
@@ -1256,6 +1374,60 @@ pub(crate) fn apply_reserves_delta(reserves: u64, delta_reserves: i128) -> u64 {
             .checked_add((-delta_reserves) as u64)
             .expect("RUPD delta_reserves credit overflows reserves u64 — ledger invariant broken")
     }
+}
+
+/// `applyRUpdFiltered` for a credential whose aggregated reward is NEGATIVE.
+///
+/// ```haskell
+/// -- IncrementalStake.hs (cardano-ledger 95b369053fd3)
+/// filterAllRewards' rewards protVer dState = FilteredRewards registered ... totalUnregistered
+///   totalUnregistered = fold $ aggregateRewards protVer unregisteredRewardsUpdate
+/// applyRUpdFiltered ru es = ...
+///   registeredAggregated = aggregateCompactRewards prevProVer frRegistered
+///   as' = as { casTreasury = addDeltaCoin (casTreasury as) (deltaT ru) <> frTotalUnregistered
+///            , casReserves = addDeltaCoin (casReserves as) (deltaR ru) }
+/// -- Rewards.hs
+/// aggregateCompactRewards pv rewards =
+///   Map.map (foldMap' (compactCoinOrError . rewardAmount)) $ fst $ filterRewards pv rewards
+/// -- Coin.hs
+/// compactCoinOrError c = case toCompact c of
+///   Nothing -> error $ "Invalid ADA value: " <> show c
+/// ```
+///
+/// * REGISTERED credential: `compactCoinOrError` of a negative `Coin` is an
+///   `error` — a fatal exception, not a value. dugite halts too, rather than
+///   credit a different amount.
+/// * UNREGISTERED credential: the (negative) aggregate joins
+///   `frTotalUnregistered`, so the treasury DECREASES by its magnitude.
+///
+/// Reachable only when `circulation` is negative (reserves above the supply),
+/// which no conserved ledger is.
+pub(crate) fn apply_negative_rewards(
+    negative_rewards: &HashMap<Hash32, u64>,
+    negative_entries: &HashMap<Hash32, u64>,
+    is_registered: impl Fn(&Hash32) -> bool,
+    treasury: &mut u64,
+) {
+    // `aggregateCompactRewards` checks EACH delivered entry, so a registered
+    // credential with any negative entry is the error, whatever its sum is.
+    for (cred, magnitude) in negative_entries {
+        if is_registered(cred) {
+            panic!(
+                "Invalid ADA value: Coin (-{magnitude}) — a negative reward entry for a \
+                 registered credential (Haskell `compactCoinOrError` in \
+                 `aggregateCompactRewards`); reserves exceed the max supply"
+            );
+        }
+    }
+    let mut unregistered_total: u64 = 0;
+    for magnitude in negative_rewards.values() {
+        unregistered_total = unregistered_total
+            .checked_add(*magnitude)
+            .expect("negative unregistered rewards overflow u64");
+    }
+    *treasury = treasury
+        .checked_sub(unregistered_total)
+        .expect("negative unregistered rewards (frTotalUnregistered) exceed the treasury");
 }
 
 impl LedgerState {
@@ -1304,6 +1476,13 @@ impl LedgerState {
                     }
                 }
             }
+
+            apply_negative_rewards(
+                &rupd.negative_rewards,
+                &rupd.negative_entries,
+                |c| self.certs.reward_accounts.contains_key(c),
+                &mut self.epochs.treasury.0,
+            );
 
             debug!(
                 "Applied pending reward update: {} lovelace to {} accounts \
@@ -3543,5 +3722,85 @@ mod tests {
              — which is exactly the AVVM divergence pending_avvm_return used \
              to patch"
         );
+    }
+
+    /// `aggregateCompactRewards` applies `compactCoinOrError` to EACH delivered
+    /// entry, not to the per-credential sum. A registered credential that is
+    /// pool A's reward account (leader -100) and a delegator of pool B (member
+    /// +150) has a POSITIVE sum (+50) and still errors in Haskell.
+    fn per_entry_fixture() -> std::collections::HashMap<
+        dugite_primitives::hash::Hash32,
+        Vec<(bool, dugite_primitives::hash::Hash28, i128)>,
+    > {
+        use dugite_primitives::hash::{Hash28, Hash32};
+        let x = Hash32::from_bytes([9u8; 32]);
+        let a = Hash28::from_bytes([1u8; 28]);
+        let b = Hash28::from_bytes([2u8; 28]);
+        [(x, vec![(false, a, -100), (true, b, 150)])].into()
+    }
+
+    #[test]
+    fn a_negative_entry_is_recorded_even_when_the_credential_sum_is_positive() {
+        use dugite_primitives::hash::Hash32;
+        let x = Hash32::from_bytes([9u8; 32]);
+        let (credited, neg_sum, neg_entries, total) =
+            super::aggregate_delivered_rewards(per_entry_fixture(), true);
+        assert_eq!(credited[&x].0, 50, "the sum is +50");
+        assert!(neg_sum.is_empty(), "so no negative AGGREGATE");
+        assert_eq!(
+            neg_entries.get(&x),
+            Some(&100),
+            "but a negative ENTRY of -100"
+        );
+        assert_eq!(total, 50);
+    }
+
+    #[test]
+    #[should_panic(expected = "Invalid ADA value: Coin (-100)")]
+    fn a_registered_credential_with_a_negative_entry_is_haskells_compact_coin_error() {
+        use dugite_primitives::hash::Hash32;
+        let x = Hash32::from_bytes([9u8; 32]);
+        let (_, neg_sum, neg_entries, _) =
+            super::aggregate_delivered_rewards(per_entry_fixture(), true);
+        let mut treasury = 1_000u64;
+        super::apply_negative_rewards(&neg_sum, &neg_entries, |c| *c == x, &mut treasury);
+    }
+
+    #[test]
+    fn an_unregistered_credential_with_a_negative_entry_does_not_error() {
+        let (_, neg_sum, neg_entries, _) =
+            super::aggregate_delivered_rewards(per_entry_fixture(), true);
+        let mut treasury = 1_000u64;
+        // Unregistered: only `frTotalUnregistered` (the signed sum, positive
+        // here and credited to the treasury through `rewards`) applies.
+        super::apply_negative_rewards(&neg_sum, &neg_entries, |_| false, &mut treasury);
+        assert_eq!(treasury, 1_000);
+    }
+
+    /// pv <= 2: `filterRewards` keeps only the minimum reward (the leader
+    /// before the member), and only that entry meets `compactCoinOrError`.
+    #[test]
+    fn at_pv2_only_the_selected_entry_is_checked() {
+        use dugite_primitives::hash::{Hash28, Hash32};
+        let x = Hash32::from_bytes([9u8; 32]);
+        let a = Hash28::from_bytes([1u8; 28]);
+        let b = Hash28::from_bytes([2u8; 28]);
+        // Selected (leader) entry is negative: checked.
+        let (_, neg_sum, neg_entries, total) = super::aggregate_delivered_rewards(
+            [(x, vec![(true, b, 150), (false, a, -100)])].into(),
+            false,
+        );
+        assert_eq!(neg_entries.get(&x), Some(&100));
+        assert_eq!(neg_sum.get(&x), Some(&100));
+        assert_eq!(total, -100);
+        // Selected (leader) entry is positive; the negative member entry is
+        // dropped by `filterRewards`, never checked.
+        let (credited, _, neg_entries, total) = super::aggregate_delivered_rewards(
+            [(x, vec![(false, a, 100), (true, b, -50)])].into(),
+            false,
+        );
+        assert!(neg_entries.is_empty());
+        assert_eq!(credited[&x].0, 100);
+        assert_eq!(total, 100);
     }
 }

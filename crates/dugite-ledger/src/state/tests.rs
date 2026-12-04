@@ -19303,7 +19303,7 @@ fn first_pulse_applies_the_pv6_prefilter_to_the_queue_head() {
 
     // NON-VACUITY: the fold must actually have paid somebody. Without this a
     // zero-reward configuration satisfies the real assertion below trivially.
-    let registered_amount: u64 = entries
+    let registered_amount: i128 = entries
         .get(&cred32(REGISTERED))
         .map(|v| v.iter().map(|(_, _, a)| *a).sum())
         .unwrap_or(0);
@@ -22261,4 +22261,217 @@ fn rollback_across_shelley_to_allegra_restores_avvm_utxos_and_reserves() {
 #[test]
 fn rollback_across_shelley_to_allegra_restores_avvm_utxos_and_reserves_lsm_store() {
     shelley_to_allegra_rollback_case(true);
+}
+
+// ── Signed circulation (reserves above the max supply) ──────────────────────
+//
+// Haskell's `Coin` is an `Integer`, so `circulation = maxSupply <-> casReserves`
+// is NEGATIVE when reserves exceed the supply, and `sigma = poolTotalStake %?
+// totalStake` is negative with it. No real chain reaches that state (the ADA
+// total is conserved, so reserves <= maxSupply), but the ImpSpec NEWEPOCH corpus
+// does: reserves `45000000001056429` against `45e15`.
+//
+// Driven through `apply_block` so the PRODUCTION era path runs: the 4k/f freeze
+// (`start_step_monetary`), the per-block pulses, the boundary
+// `compute_reward_update` and the era's `applyRUpdFiltered`. The test-only
+// `process_epoch_transition` is a separate copy of that apply and proves nothing
+// about it.
+//
+// The expected values come from a line-by-line mirror of cardano-ledger
+// 95b369053fd3 (`startStep`, `mkPoolRewardInfo`, `maxPool'`,
+// `calcStakePoolOperatorReward`, `calcStakePoolMemberReward`, `completeRupd`,
+// `applyRUpdFiltered`) evaluated in exact rational arithmetic (script in the
+// PR body):
+//
+//   maxSupply = 45e15, reserves = maxSupply + 1_000_000  =>  totalStake = -1_000_000
+//   pool stake 1_000_000 (owner 400_000 + member 600_000), pledge 0, d = 0,
+//   eta = 1 (50 of 50 expected blocks)
+//   deltaR1 = floor(rho * reserves)        = 135_000_000_003_000
+//   deltaT1 = floor(tau * rPot)            =  27_000_000_000_600
+//   R       = rPot - deltaT1               = 108_000_000_002_400
+//   sigma   = 1_000_000 %? -1_000_000      = -1
+//   maxPool' = floor(R / 1.3 * sigma)      = -83_076_923_078_770   (floor of a negative)
+//   poolR   = floor(appPerf * maxPool')    = -83_076_923_078_770   (appPerf = 1)
+//   operator reward = poolR  (`f <= cost = f`), member reward = 0 (`f <= cost = mempty`)
+//   deltaR  = -deltaR1 + (R - sumRewards)  = +56_076_923_078_170
+//   unregistered operator => frTotalUnregistered = poolR joins the treasury
+//   registered operator   => `compactCoinOrError` of a negative Coin: `error`
+const SC_POOL: u8 = 0x4b;
+const SC_OPERATOR: u8 = 0x90;
+const SC_OWNER: u8 = 0x91;
+const SC_MEMBER: u8 = 0x92;
+
+/// Build the corpus-shaped state, freeze the pulser, and cross epoch 0 -> 1
+/// through `apply_block`. Returns the state just before the boundary block and
+/// just after it.
+fn signed_circulation_boundary(
+    reserves: u64,
+    operator_registered: bool,
+) -> (LedgerState, LedgerState) {
+    let h28 = |b: u8| Hash28::from_bytes([b; 28]);
+    let cred32 = |b: u8| h28(b).to_hash32_padded();
+    let rat = |n: u64, d: u64| dugite_primitives::transaction::Rational {
+        numerator: n,
+        denominator: d,
+    };
+
+    let mut params = ProtocolParameters::mainnet_defaults();
+    params.rho = rat(3, 1000);
+    params.tau = rat(1, 5);
+    params.a0 = rat(3, 10);
+    params.n_opt = 500;
+    params.active_slots_coeff = 0.05;
+
+    let mut state = LedgerState::new(params.clone());
+    state.epoch_length = 1000;
+    state.randomness_stabilisation_window = 100;
+    state.security_param = 10;
+    state.shelley_transition_epoch = 0;
+    state.byron_epoch_length = 0;
+    assert_eq!(state.max_lovelace_supply, 45_000_000_000_000_000);
+
+    let mut delegations: HashMap<Hash32, Hash28> = HashMap::new();
+    let mut stake_distribution: HashMap<Hash32, Lovelace> = HashMap::new();
+    delegations.insert(cred32(SC_OWNER), h28(SC_POOL));
+    stake_distribution.insert(cred32(SC_OWNER), Lovelace(400_000));
+    delegations.insert(cred32(SC_MEMBER), h28(SC_POOL));
+    stake_distribution.insert(cred32(SC_MEMBER), Lovelace(600_000));
+    let mut pool_stake: HashMap<Hash28, Lovelace> = HashMap::new();
+    pool_stake.insert(h28(SC_POOL), Lovelace(1_000_000));
+
+    let mut reward_account = vec![0xe0u8];
+    reward_account.extend_from_slice(&[SC_OPERATOR; 28]);
+    let mut pool_params: HashMap<Hash28, PoolRegistration> = HashMap::new();
+    pool_params.insert(
+        h28(SC_POOL),
+        PoolRegistration {
+            pool_id: h28(SC_POOL),
+            vrf_keyhash: cred32(0xff),
+            pledge: Lovelace(0),
+            cost: Lovelace(340_000_000),
+            margin_numerator: 7,
+            margin_denominator: 100,
+            reward_account,
+            owners: vec![h28(SC_OWNER)],
+            relays: vec![],
+            metadata_url: None,
+            metadata_hash: None,
+        },
+    );
+    state.epochs.snapshots.go = Some(StakeSnapshot {
+        epoch: EpochNo(0),
+        delegations: Arc::new(delegations),
+        pool_stake,
+        pool_params: Arc::new(pool_params),
+        stake_distribution: Arc::new(stake_distribution),
+        epoch_fees: Lovelace(0),
+        epoch_block_count: 0,
+        epoch_blocks_by_pool: Arc::new(HashMap::new()),
+        pool_num_delegators: Default::default(),
+        pool_self_delegated_owners: Default::default(),
+    });
+    // The pool minted every block of the previous epoch: 50 = floor((1-d) *
+    // asc * epochLength) expected blocks, so eta = 1.
+    let mut bprev: HashMap<Hash28, u64> = HashMap::new();
+    bprev.insert(h28(SC_POOL), 50);
+    state.epochs.snapshots.bprev_blocks_by_pool = Arc::new(bprev);
+    state.epochs.snapshots.ss_fee = Lovelace(0);
+
+    state.epochs.reserves = Lovelace(reserves);
+    state.epochs.treasury = Lovelace(1_000_000_000_000_000);
+    state.epochs.prev_protocol_params = params;
+    state.epochs.prev_d = rat(0, 1);
+    state.epochs.prev_protocol_version_major = 9;
+
+    state
+        .certs
+        .reward_accounts
+        .insert(cred32(SC_MEMBER), Lovelace(0));
+    state
+        .certs
+        .reward_accounts
+        .insert(cred32(SC_OWNER), Lovelace(0));
+    if operator_registered {
+        state
+            .certs
+            .reward_accounts
+            .insert(cred32(SC_OPERATOR), Lovelace(0));
+    }
+
+    // Slot 101 is past the 4k/f mark (first + 100): it freezes the monetary
+    // step, so the SIGNED `fvTotalStake` is captured from the live reserves.
+    let b1 = make_test_block(101, 1, Hash32::ZERO, vec![]);
+    state
+        .apply_block(&b1, BlockValidationMode::ApplyOnly)
+        .expect("trigger block must apply");
+    let b2 = make_test_block(102, 2, *b1.hash(), vec![]);
+    state
+        .apply_block(&b2, BlockValidationMode::ApplyOnly)
+        .expect("pulse block must apply");
+    let frozen = state
+        .epochs
+        .rupd_monetary
+        .expect("slot 101 is past the 4k/f mark — the monetary step must be frozen");
+    assert_eq!(
+        i128::from(frozen.total_stake),
+        45_000_000_000_000_000i128 - i128::from(reserves),
+        "the freeze must carry the signed circulation, not a saturated 0"
+    );
+
+    let before = state.clone();
+    // Slot 1001 is epoch 1: the era's NEWEPOCH completes and applies the RUPD.
+    let b3 = make_test_block(1001, 3, *b2.hash(), vec![]);
+    state
+        .apply_block(&b3, BlockValidationMode::ApplyOnly)
+        .expect("the boundary block must apply");
+    assert_eq!(state.epoch, EpochNo(1), "the block must cross the boundary");
+    (before, state)
+}
+
+/// ImpSpec-shaped state, pool minted blocks, UNREGISTERED operator account:
+/// Haskell pays no member, credits the operator's negative reward to the
+/// treasury via `frTotalUnregistered`, and GROWS reserves by `deltaR`.
+#[test]
+fn signed_circulation_pays_haskell_rewards_across_a_real_boundary() {
+    let (before, after) = signed_circulation_boundary(45_000_000_001_000_000, false);
+    let cred32 = |b: u8| Hash28::from_bytes([b; 28]).to_hash32_padded();
+    // `calcStakePoolMemberReward` returns `mempty` when the pot does not exceed
+    // the cost, so neither the member nor the owner earns.
+    assert_eq!(after.certs.reward_accounts[&cred32(SC_MEMBER)], Lovelace(0));
+    assert_eq!(after.certs.reward_accounts[&cred32(SC_OWNER)], Lovelace(0));
+    // deltaR = -deltaR1 + (R - sumRewards) = +56_076_923_078_170: reserves GROW.
+    let reserves_delta = after.epochs.reserves.0 as i128 - before.epochs.reserves.0 as i128;
+    assert_eq!(reserves_delta, 56_076_923_078_170);
+    // treasury' = treasury + deltaT + frTotalUnregistered
+    //           = treasury + 27_000_000_000_600 - 83_076_923_078_770
+    let treasury_delta = after.epochs.treasury.0 as i128 - before.epochs.treasury.0 as i128;
+    assert_eq!(treasury_delta, 27_000_000_000_600 - 83_076_923_078_770);
+    // The ADA the pool "owes" leaves the treasury and enters reserves: nothing
+    // is created or destroyed.
+    assert_eq!(reserves_delta + treasury_delta, 0);
+}
+
+/// Registered operator: Haskell's `applyRUpdFiltered` evaluates
+/// `compactCoinOrError` on a negative `Coin`, which is an `error`. dugite halts
+/// instead of crediting some other amount.
+#[test]
+#[should_panic(expected = "Invalid ADA value: Coin (-83076923078770)")]
+fn signed_circulation_registered_operator_is_haskells_compact_coin_error() {
+    let _ = signed_circulation_boundary(45_000_000_001_000_000, true);
+}
+
+/// Control: the same fixture with reserves BELOW the supply (positive
+/// circulation, `1_000_000_000_000`). Every value from the same Haskell mirror;
+/// this is the path every real chain takes, and it must not move.
+///   sigma = 1_000_000 / 1e12, maxPool' = 83_075_076 = poolR (< cost, so the
+///   operator takes all of it), deltaR = -26_999_483_075_076.
+#[test]
+fn positive_circulation_is_unchanged_by_signed_circulation() {
+    let reserves = 45_000_000_000_000_000 - 1_000_000_000_000;
+    let (before, after) = signed_circulation_boundary(reserves, false);
+    let reserves_delta = after.epochs.reserves.0 as i128 - before.epochs.reserves.0 as i128;
+    assert_eq!(reserves_delta, -26_999_483_075_076);
+    // Unregistered operator: its (positive) reward joins the treasury.
+    let treasury_delta = after.epochs.treasury.0 as i128 - before.epochs.treasury.0 as i128;
+    assert_eq!(treasury_delta, 26_999_400_000_000 + 83_075_076);
 }
