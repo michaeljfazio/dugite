@@ -958,7 +958,8 @@ mod model {
             for (era, t) in tallies.iter_mut() {
                 t.cases += 1;
                 let model = model_aux(*era, &bytes);
-                let mut r = Reader::new(&bytes);
+                // The era's own decoder version: the leaf-size check is `version > 2`.
+                let mut r = Reader::for_era(&bytes, *era);
                 let branch = decode_alonzo_auxiliary_data(&mut r, *era).map(|_| r.position());
                 match (model, branch) {
                     (Ok(a), Ok(b)) => {
@@ -1088,7 +1089,7 @@ mod model {
                 other => panic!("era {other}"),
             };
             let bytes = hex::decode(hex_str).unwrap();
-            let mut r = Reader::new(&bytes);
+            let mut r = Reader::for_era(&bytes, era);
             let aux = decode_alonzo_auxiliary_data(&mut r, era)
                 .unwrap_or_else(|e| panic!("{era:?} real aux data rejected ({e}): {hex_str}"));
             assert_eq!(r.position(), bytes.len(), "{era:?}: {hex_str}");
