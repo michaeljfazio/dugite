@@ -40,7 +40,7 @@ pub(crate) fn read_header_bytes(r: &mut Reader<'_>) -> Result<Vec<u8>, Serializa
             r.decoder_version()
         )));
     }
-    r.read_bytes_owned()
+    r.read_bytes_vec()
 }
 
 /// A 32-byte hash (`Hash` via `PackedBytes`, `decodeBytes`).

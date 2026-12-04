@@ -505,7 +505,7 @@ fn read_babbage_mint_map(
         |r| {
             let asset_entries = r.read_map(
                 |r| {
-                    let name_bytes = r.read_bytes_owned()?;
+                    let name_bytes = r.read_bytes_vec()?;
                     AssetName::new(name_bytes).map_err(|_| {
                         SerializationError::CborDecode("mint: asset name too long".into())
                     })
@@ -590,7 +590,7 @@ fn read_babbage_legacy_output(r: &mut Reader<'_>) -> Result<TransactionOutput, S
         )));
     }
 
-    let addr_bytes = r.read_bytes_owned()?;
+    let addr_bytes = r.read_bytes_vec()?;
     let address = Address::from_bytes(&addr_bytes)
         .map_err(|e| SerializationError::InvalidData(format!("babbage output address: {e}")))?;
 
@@ -662,7 +662,7 @@ fn read_babbage_map_output(r: &mut Reader<'_>) -> Result<TransactionOutput, Seri
     r.for_each_field_entry(|r, key| {
         match key {
             0 => {
-                let addr_bytes = r.read_bytes_owned()?;
+                let addr_bytes = r.read_bytes_vec()?;
                 address = Some(Address::from_bytes(&addr_bytes).map_err(|e| {
                     SerializationError::InvalidData(format!("babbage map output address: {e}"))
                 })?);
@@ -762,8 +762,8 @@ fn read_script_ref(r: &mut Reader<'_>) -> Result<ScriptRef, SerializationError> 
                 script: kept.value,
             }
         }
-        1 => ScriptRef::PlutusV1(inner_r.read_bytes_owned()?),
-        2 => ScriptRef::PlutusV2(inner_r.read_bytes_owned()?),
+        1 => ScriptRef::PlutusV1(inner_r.read_bytes_vec()?),
+        2 => ScriptRef::PlutusV2(inner_r.read_bytes_vec()?),
         // Babbage has no PlutusV3 or PlutusV4: a DECODE failure, at every Babbage protocol
         // version. cardano-ledger 95b369053fd3: `decodeScript` maps tags 3 and 4 to
         // `decodePlutusScript SPlutusV3`/`SPlutusV4` (`Alonzo/Scripts.hs:737-743`), which
@@ -772,7 +772,7 @@ fn read_script_ref(r: &mut Reader<'_>) -> Result<ScriptRef, SerializationError> 
         // `slang -> eraUnsupportedLanguage @BabbageEra slang`), which is `fail "<lang> isn't
         // supported in the Babbage era"` (`Alonzo/Scripts.hs:775-778`).
         3 | 4 => {
-            inner_r.read_bytes_owned()?;
+            inner_r.read_bytes_vec()?;
             let name = if script_type == 3 {
                 "PlutusV3"
             } else {
@@ -842,8 +842,8 @@ fn decode_babbage_witness_set(
                 vkey_witnesses = r.read_array(|r| {
                     // Haskell `WitVKey`: `decodeRecordNamed "WitVKey" (const 2)`.
                     let indef = r.read_record_header("vkeywitness", 2)?;
-                    let vkey = r.read_bytes_owned()?;
-                    let signature = r.read_bytes_owned()?;
+                    let vkey = r.read_bytes_vec()?;
+                    let signature = r.read_bytes_vec()?;
                     r.close_record(indef)?;
                     Ok(VKeyWitness { vkey, signature })
                 })?;
@@ -857,10 +857,10 @@ fn decode_babbage_witness_set(
                 bootstrap_witnesses = r.read_array(|r| {
                     // Haskell `BootstrapWitness`: `decodeRecordNamed ... (const 4)`.
                     let indef = r.read_record_header("bootstrap_witness", 4)?;
-                    let vkey = r.read_bytes_owned()?;
-                    let sig = r.read_bytes_owned()?;
-                    let chain_code = r.read_bytes_owned()?;
-                    let attrs = r.read_bytes_owned()?;
+                    let vkey = r.read_bytes_vec()?;
+                    let sig = r.read_bytes_vec()?;
+                    let chain_code = r.read_bytes_vec()?;
+                    let attrs = r.read_bytes_vec()?;
                     r.close_record(indef)?;
                     Ok(BootstrapWitness {
                         vkey,
@@ -871,7 +871,7 @@ fn decode_babbage_witness_set(
                 })?;
             }
             3 => {
-                plutus_v1_scripts = r.read_array(|r| r.read_bytes_owned())?;
+                plutus_v1_scripts = r.read_array(|r| r.read_bytes_vec())?;
             }
             4 => {
                 let pd_start = r.position();
@@ -890,7 +890,7 @@ fn decode_babbage_witness_set(
             }
             6 => {
                 // plutus_v2_scripts (Babbage+)
-                plutus_v2_scripts = r.read_array(|r| r.read_bytes_owned())?;
+                plutus_v2_scripts = r.read_array(|r| r.read_bytes_vec())?;
             }
             _ => {
                 // Haskell cardano-ledger decodes the witness set via SparseKeyed
