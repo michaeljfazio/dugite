@@ -130,13 +130,6 @@ class = "ledger-rules: rules hidden behind the indefinite-map decode refusal tha
 issue = 1160
 
 [[entry]]
-id = "00278"
-expected = "NoCollateralInputs"
-observed = "InsufficientCollateral"
-class = "ledger-rules: a script transaction with no collateral inputs reports InsufficientCollateral instead of NoCollateralInputs"
-issue = 1152
-
-[[entry]]
 id = "00280"
 expected = "OutputTooBigUTxO"
 observed = "unmapped:OutputBootAddrAttrsTooBig"

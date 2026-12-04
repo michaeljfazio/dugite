@@ -46,25 +46,6 @@ pub(crate) fn check_collateral(
 ) {
     let body = &tx.body;
 
-    // Rule 11 – collateral inputs must be present
-    if body.collateral.is_empty() {
-        // No collateral inputs ⇒ balance is trivially 0. Haskell's own
-        // `NoCollateralInputs` (tag 19) is a distinct, fieldless predicate
-        // for this exact case (see the note on tag 19 in
-        // `dugite-network`'s `encode.rs`); dugite has historically raised
-        // `InsufficientCollateral` here instead and this fix does not widen
-        // scope to add the separate tag — only makes the payload
-        // wire-correct for the predicate dugite already raises.
-        errors.push(ValidationError::InsufficientCollateral {
-            balance: 0,
-            required: required_collateral(body.fee.0, params.collateral_percentage),
-        });
-        // Cannot proceed with further collateral checks without inputs
-        check_ex_units(tx, params, errors);
-        check_redeemer_indices(tx, errors);
-        return;
-    }
-
     // NOTE: `TooManyCollateralInputs` (max collateral inputs count) is
     // deliberately NOT checked here — see [`check_max_collateral_inputs`],
     // called unconditionally (not gated on `has_plutus_scripts`) from
@@ -84,6 +65,10 @@ pub(crate) fn check_collateral(
     let mut collateral_value = 0u64;
     let mut collateral_multi_asset: BTreeMap<PolicyId, BTreeMap<AssetName, i128>> = BTreeMap::new();
     let mut script_locked_inputs: Vec<String> = Vec::new();
+    // Haskell's `utxoCollateral = Map.restrictKeys utxo collateral`: only the
+    // collateral inputs that RESOLVE count, for the balance and for
+    // `NoCollateralInputs` alike.
+    let mut resolved_collateral_inputs = 0usize;
 
     // `collateral_inputs` is a `Set TxIn` too (same `decodeSet`): a pre-PV9
     // duplicate is one collateral input, counted once.
@@ -93,6 +78,7 @@ pub(crate) fn check_collateral(
         // sees `Map.restrictKeys utxo collateral`, which drops it silently,
         // so the balance checks below run over the inputs that DO resolve.
         if let Some(output) = utxo_set.lookup(col_input) {
+            resolved_collateral_inputs += 1;
             // ScriptsNotPaidUTxO: collateral inputs must be at VKey (non-script) addresses.
             // Byron/bootstrap addresses are accepted. Script-locked UTxOs are rejected.
             let is_script_locked = match &output.address {
@@ -200,6 +186,24 @@ pub(crate) fn check_collateral(
         errors.push(ValidationError::CollateralHasTokens(value_with_non_ada));
     }
 
+    // Effective collateral must be >= ceil(fee * collateral_percentage / 100),
+    // checked as `100 * effective_collateral >= collateral_percentage * fee`
+    // (Haskell `Integer` arithmetic: `100*bal >= collPerc*txfee`). This is the
+    // exact integer equivalent of the ceiling-division form (for integers
+    // a,b,c>0: `a >= ceil(b/c)` iff `a*c >= b`) but avoids an unchecked u64
+    // `fee * collateral_percentage` multiply that could wrap in a release
+    // build (no overflow-checks profile) on an attacker-controlled fee
+    // (#801), and naturally rejects any negative `effective_collateral`
+    // (over-declared collateral_return) regardless of fee, matching Haskell.
+    if 100i128 * effective_collateral
+        < (params.collateral_percentage as i128) * (body.fee.0 as i128)
+    {
+        errors.push(ValidationError::InsufficientCollateral {
+            balance: effective_collateral,
+            required: required_collateral(body.fee.0, params.collateral_percentage),
+        });
+    }
+
     // If total_collateral is declared, it must match the effective collateral.
     // Compared in i128 so a negative effective balance can never spuriously
     // match a non-negative declared `total_collateral` (#801).
@@ -217,22 +221,21 @@ pub(crate) fn check_collateral(
         }
     }
 
-    // Effective collateral must be >= ceil(fee * collateral_percentage / 100),
-    // checked as `100 * effective_collateral >= collateral_percentage * fee`
-    // (Haskell `Integer` arithmetic: `100*bal >= collPerc*txfee`). This is the
-    // exact integer equivalent of the ceiling-division form (for integers
-    // a,b,c>0: `a >= ceil(b/c)` iff `a*c >= b`) but avoids an unchecked u64
-    // `fee * collateral_percentage` multiply that could wrap in a release
-    // build (no overflow-checks profile) on an attacker-controlled fee
-    // (#801), and naturally rejects any negative `effective_collateral`
-    // (over-declared collateral_return) regardless of fee, matching Haskell.
-    if 100i128 * effective_collateral
-        < (params.collateral_percentage as i128) * (body.fee.0 as i128)
-    {
-        errors.push(ValidationError::InsufficientCollateral {
-            balance: effective_collateral,
-            required: required_collateral(body.fee.0, params.collateral_percentage),
-        });
+    // Part 7 of `validateTotalCollateral`: `collInputs tx /= {}`, i.e. the
+    // RESOLVED collateral map is non-empty. It runs LAST, after the balance
+    // checks above, which accumulate (`sequenceA_`) rather than short-circuit:
+    // a transaction with no collateral inputs also has balance 0 (less any
+    // `collateral_return`), so it reports `InsufficientCollateral` and then
+    // `NoCollateralInputs`.
+    //
+    // ```haskell
+    // -- cardano-ledger 95b369053fd32422695a81fb7d5289d6dd35eee2
+    // -- eras/babbage/impl/src/Cardano/Ledger/Babbage/Rules/Utxo.hs L244-253
+    //     , -- Part 7: collInputs tx /= {}
+    //       fromAlonzoValidation $ failureIf (null utxoCollateral) (Alonzo.NoCollateralInputs @era)
+    // ```
+    if resolved_collateral_inputs == 0 {
+        errors.push(ValidationError::NoCollateralInputs);
     }
 
     // Rule 11 – execution unit limits
@@ -1614,8 +1617,11 @@ mod tests {
     // Test 2: no collateral inputs — must error
     // -----------------------------------------------------------------------
 
-    /// A Plutus transaction with an empty collateral list must produce
-    /// `InsufficientCollateral`.
+    /// A Plutus transaction with an empty collateral list reports BOTH
+    /// `InsufficientCollateral` (balance 0 against `ceil(fee * pct / 100)`) and
+    /// `NoCollateralInputs`, in that order: Haskell's `validateTotalCollateral`
+    /// is one accumulating `sequenceA_` (Babbage/Rules/Utxo.hs L244-253), Part 5
+    /// then Part 7.
     #[test]
     fn test_no_collateral_inputs() {
         let utxo = UtxoSet::new();
@@ -1624,11 +1630,63 @@ mod tests {
         let mut errors: Vec<ValidationError> = Vec::new();
         check_collateral(&tx, &utxo, &params, &mut errors);
 
+        let collateral_errors: Vec<&ValidationError> = errors
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    ValidationError::InsufficientCollateral { .. }
+                        | ValidationError::NoCollateralInputs
+                )
+            })
+            .collect();
+        assert!(
+            matches!(
+                collateral_errors.as_slice(),
+                [
+                    ValidationError::InsufficientCollateral { balance: 0, .. },
+                    ValidationError::NoCollateralInputs
+                ]
+            ),
+            "expected [InsufficientCollateral{{0}}, NoCollateralInputs], got: {errors:?}"
+        );
+    }
+
+    /// `null utxoCollateral` is over the inputs that RESOLVE
+    /// (`Map.restrictKeys utxo collateral`): a collateral input naming an absent
+    /// UTxO is dropped, so a transaction whose only collateral input is absent
+    /// also has no collateral inputs.
+    #[test]
+    fn test_unresolved_collateral_input_is_no_collateral_inputs() {
+        let utxo = UtxoSet::new();
+        let absent = input(0xAB);
+        let tx = make_plutus_tx(200_000, vec![absent]);
+        let params = default_params();
+        let mut errors: Vec<ValidationError> = Vec::new();
+        check_collateral(&tx, &utxo, &params, &mut errors);
         assert!(
             errors
                 .iter()
-                .any(|e| matches!(e, ValidationError::InsufficientCollateral { .. })),
-            "expected InsufficientCollateral, got: {errors:?}"
+                .any(|e| matches!(e, ValidationError::NoCollateralInputs)),
+            "got: {errors:?}"
+        );
+    }
+
+    /// With collateral inputs that resolve, `NoCollateralInputs` is never raised.
+    #[test]
+    fn test_resolved_collateral_input_is_not_no_collateral_inputs() {
+        let mut utxo = UtxoSet::new();
+        let col = input(0xCD);
+        utxo.insert(col.clone(), ada_output(10_000_000));
+        let tx = make_plutus_tx(200_000, vec![col]);
+        let params = default_params();
+        let mut errors: Vec<ValidationError> = Vec::new();
+        check_collateral(&tx, &utxo, &params, &mut errors);
+        assert!(
+            !errors
+                .iter()
+                .any(|e| matches!(e, ValidationError::NoCollateralInputs)),
+            "got: {errors:?}"
         );
     }
 

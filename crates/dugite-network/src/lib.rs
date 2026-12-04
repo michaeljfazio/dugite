@@ -325,6 +325,8 @@ pub enum TxValidationError {
         balance: i128,
         required: u64,
     },
+    /// `NoCollateralInputs` (Conway `ConwayUtxoPredFailure` tag 19, no fields).
+    NoCollateralInputs,
     TooManyCollateralInputs {
         max: u64,
         actual: u64,
