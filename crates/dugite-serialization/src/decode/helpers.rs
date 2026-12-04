@@ -117,6 +117,11 @@ pub(crate) fn require_non_empty(is_empty: bool, field: &str) -> Result<(), Seria
     Ok(())
 }
 
+/// `decodeMetadatum` checks leaf sizes only when `getDecoderVersion > natVersion @2`.
+const METADATUM_UNCHECKED_VERSION: u8 = 2;
+/// The longest metadatum `bytes` / `text` leaf.
+const METADATUM_LEAF_MAX: usize = 64;
+
 /// The longest `Url` / `DnsName` in bytes from decoder version 9 (`BaseTypes.hs:679-697`).
 const URL_MAX_BYTES: usize = 128;
 /// The longest `Url` / `DnsName` in bytes below decoder version 9.
@@ -511,10 +516,10 @@ pub(crate) fn collapse_address_witnesses(
 /// original wire bytes captured in `AuxiliaryData::raw_cbor`.
 ///
 /// The 64-byte `bytes`/`text` leaf bound that Haskell applies here (gated on
-/// `getDecoderVersion > natVersion @2`) is enforced in dugite by Phase-1 rule
-/// 1c.iii (`InvalidMetadata`, Allegra+) rather than at decode time. Both
-/// implementations reject the same transactions; only the reported error
-/// differs. See `dugite-ledger` `metadatum_has_oversize_leaf`.
+/// `getDecoderVersion > natVersion @2`, `Metadata.hs:154-185`) is applied at decode time too:
+/// a leaf above 64 bytes fails the decode from decoder version 3 (Allegra) on, so the block or
+/// transaction carrying it is refused at decode, as in Haskell. A Shelley reader (version 2)
+/// does not check. Phase-1 rule 1c.iii (`InvalidMetadata`) stays as the ledger-level rule.
 ///
 /// Shared by every era decoder (Shelley, Alonzo-family, Conway/Dijkstra) so the
 /// three copies cannot drift apart again (#937).
@@ -541,10 +546,30 @@ pub fn read_metadatum(r: &mut Reader<'_>) -> Result<TransactionMetadatum, Serial
                     Open::Leaf(TransactionMetadatum::Int(r.read_int()?))
                 }
                 Type::Bytes | Type::BytesIndef => {
-                    Open::Leaf(TransactionMetadatum::Bytes(r.read_bytes_owned()?))
+                    let bytes = r.read_bytes_owned()?;
+                    // `checkSizes && sizeofByteArray ba > 64`, on the concatenated length
+                    // (`Metadata.hs:166-175`).
+                    if r.decoder_version() > METADATUM_UNCHECKED_VERSION
+                        && bytes.len() > METADATUM_LEAF_MAX
+                    {
+                        return Err(SerializationError::CborDecode(
+                            "bytes .size (0..64): bytestring exceeds 64 bytes".into(),
+                        ));
+                    }
+                    Open::Leaf(TransactionMetadatum::Bytes(bytes))
                 }
                 Type::String | Type::StringIndef => {
-                    Open::Leaf(TransactionMetadatum::Text(r.read_str_owned()?))
+                    let text = r.read_str_owned()?;
+                    // `checkSizes && lengthWord8 x > 64`, on the UTF-8 byte length
+                    // (`Metadata.hs:176-185`).
+                    if r.decoder_version() > METADATUM_UNCHECKED_VERSION
+                        && text.len() > METADATUM_LEAF_MAX
+                    {
+                        return Err(SerializationError::CborDecode(
+                            "text .size (0..64): text exceeds 64 bytes".into(),
+                        ));
+                    }
+                    Open::Leaf(TransactionMetadatum::Text(text))
                 }
                 other => {
                     return Err(SerializationError::CborDecode(format!(
