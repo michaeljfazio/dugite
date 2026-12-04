@@ -3455,10 +3455,9 @@ pub(crate) fn decode_aux_data_map(
     era: Era,
 ) -> Result<BTreeMap<u32, AuxiliaryData>, SerializationError> {
     // `IntMap` (`decodeIntMap`): a repeated transaction index is refused from decoder version 9.
-    r.read_decode_map(
-        |r| Ok(r.read_uint()? as u32),
-        |r| decode_auxiliary_data(r, era),
-    )
+    r.read_decode_map(crate::decode::helpers::read_aux_data_key, |r| {
+        decode_auxiliary_data(r, era)
+    })
 }
 
 /// Conway/Dijkstra auxiliary data.

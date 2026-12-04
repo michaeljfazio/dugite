@@ -1276,10 +1276,9 @@ pub(crate) fn decode_alonzo_aux_data_map(
 ) -> Result<BTreeMap<u32, AuxiliaryData>, SerializationError> {
     // `IntMap` (`decodeIntMap`): a repeated transaction index is refused from decoder version 9
     // and keeps the last entry below it, see `Reader::read_decode_map`.
-    r.read_decode_map(
-        |r| Ok(r.read_uint()? as u32),
-        |r| decode_alonzo_auxiliary_data(r, era),
-    )
+    r.read_decode_map(crate::decode::helpers::read_aux_data_key, |r| {
+        decode_alonzo_auxiliary_data(r, era)
+    })
 }
 
 /// Highest PostAlonzo (tag-259) auxiliary-data key valid for `era`.

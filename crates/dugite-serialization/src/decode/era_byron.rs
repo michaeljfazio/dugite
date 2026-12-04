@@ -190,7 +190,9 @@ fn read_byron_tx_input(r: &mut Reader<'_>) -> Result<TransactionInput, Serializa
         }
     }
     let tx_hash = read_hash32(&mut inner_r)?;
-    let index = inner_r.read_uint()? as u32;
+    // `TxInUtxo TxId Word16` (cardano-ledger-byron `Chain/UTxO/Tx.hs:143`): a `Word16`, read
+    // with the range-checked `decodeWord16`, never narrowed from a wider integer.
+    let index = crate::decode::helpers::read_word16(&mut inner_r)? as u32;
     Ok(TransactionInput {
         transaction_id: tx_hash,
         index,
@@ -1831,6 +1833,33 @@ mod tests {
         let input = read_byron_tx_input(&mut r).unwrap();
         assert_eq!(input.transaction_id.as_bytes(), &[0xAB; 32]);
         assert_eq!(input.index, 7);
+    }
+
+    /// `TxInUtxo TxId Word16`: an index above 65535 is refused, not truncated to a `u32`.
+    #[test]
+    fn read_byron_tx_input_index_above_word16_is_refused() {
+        let input_with = |ix: u64| {
+            let mut inner = vec![0x82];
+            inner.extend(cbor_bytes(&[0xAB; 32]));
+            inner.extend(cbor_uint(ix));
+            let mut data = vec![0x82];
+            data.extend(cbor_uint(0));
+            data.extend([0xd8, 0x18]);
+            data.extend(cbor_bytes(&inner));
+            data
+        };
+        let data = input_with(65535);
+        assert_eq!(
+            read_byron_tx_input(&mut Reader::new(&data)).unwrap().index,
+            65535
+        );
+        for bad in [65536u64, 0x1_0000_0000] {
+            let data = input_with(bad);
+            assert!(
+                read_byron_tx_input(&mut Reader::new(&data)).is_err(),
+                "index {bad} must be refused"
+            );
+        }
     }
 
     #[test]

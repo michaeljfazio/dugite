@@ -79,6 +79,19 @@ pub(crate) fn check_block_indices_in_range(
     Ok(())
 }
 
+/// The key of a block's auxiliary-data map: an `IntMap` key (`decodeInt`) that must index one of
+/// the block's transactions (`auxDataSeqDecoder`, "Some Auxiliarydata index is not in the
+/// range"). A transaction count is far below 2^32, so any key above `u32::MAX` is out of range
+/// whatever the block holds; it is refused here instead of being narrowed to another index.
+pub(crate) fn read_aux_data_key(r: &mut Reader<'_>) -> Result<u32, SerializationError> {
+    let key = r.read_uint()?;
+    u32::try_from(key).map_err(|_| {
+        SerializationError::CborDecode(format!(
+            "Some Auxiliarydata index is not in the range of the block's transactions (got {key})"
+        ))
+    })
+}
+
 /// A `uint` that must fit `max`: cborg's range-checked `decodeWord8` / `decodeWord16` /
 /// `decodeWord32` (`DecCBOR.hs:166-179`), which fail on an out-of-range value rather than wrap.
 pub(crate) fn read_uint_max(
