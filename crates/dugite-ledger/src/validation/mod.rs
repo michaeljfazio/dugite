@@ -5193,7 +5193,7 @@ fn validate_transaction_with_pools_impl(
     // the balance), at every protocol version.
     //
     // Reference: Haskell `Shelley.testIncompleteAndMissingWithdrawals`
-    // (`Shelley/Rules/Ledger.hs:356-374`), run by `Conway/Rules/Ledger.hs:393-394`.
+    // (`Shelley/Rules/Ledger.hs:356-374`), run by `Conway/Rules/Ledger.hs:397-398`.
     //
     // Only enforced when both `node_network` and `reward_accounts` are
     // available (block-application context).
@@ -5205,7 +5205,7 @@ fn validate_transaction_with_pools_impl(
             accounts,
         ) {
             // The LEDGER rule reports these at EVERY protocol version at the node's
-            // pinned ledger (cardano-ledger 95b369053f, `Conway/Rules/Ledger.hs:393-395`:
+            // pinned ledger (cardano-ledger 95b369053f, `Conway/Rules/Ledger.hs:397-398`:
             // `Shelley.testIncompleteAndMissingWithdrawals`, no protocol-version gate;
             // `Certs.hs` has no withdrawal predicate any more). The PV <= 10 bundled
             // cardano-cli 11.7 cannot decode a CERTS-tag-0 withdrawal failure.

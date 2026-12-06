@@ -467,7 +467,7 @@ fn withdrawal_tx(era: Era, amount: u64, is_valid: bool) -> Transaction {
 // * `Alonzo/Rules/Ledger.hs` L123-126 and `Conway/Rules/Ledger.hs` L376-398:
 //   from Alonzo, only `if tx ^. isPhase2ValidTxL == Phase2Valid`.
 
-/// The pinned ledger (cardano-ledger 95b369053f, `Conway/Rules/Ledger.hs:393-394`) reports the
+/// The pinned ledger (cardano-ledger 95b369053f, `Conway/Rules/Ledger.hs:397-398`) reports the
 /// withdrawal failures through `testIncompleteAndMissingWithdrawals` at every protocol
 /// version: a missing account is `ConwayWithdrawalsMissingAccounts` (LEDGER tag 8) and a wrong
 /// amount `ConwayIncompleteWithdrawals` (tag 9), two different failures.

@@ -10,7 +10,7 @@
 //! predicates: missing accounts (`ConwayWithdrawalsMissingAccounts`, tag 8) and incomplete
 //! withdrawals (`ConwayIncompleteWithdrawals`, tag 9). Reference: cardano-ledger
 //! 95b369053f, `Shelley/Rules/Ledger.hs:356-374` (`testIncompleteAndMissingWithdrawals`),
-//! called from `Conway/Rules/Ledger.hs:393-394` with no protocol-version gate;
+//! called from `Conway/Rules/Ledger.hs:397-398` with no protocol-version gate;
 //! `Conway/Rules/Certs.hs` has no withdrawal predicate.
 
 use std::collections::BTreeMap;

@@ -3499,7 +3499,7 @@ mod tests {
     /// `ConwayCertsFailure` / `WithdrawalsNotInRewardsCERTS` (CERTS tag 0), which
     /// cardano-cli 11.7 cannot decode ("not a valid key: 0"). At cardano-ledger
     /// 95b369053f `Conway/Rules/Certs.hs` has no withdrawal predicate and
-    /// `Conway/Rules/Ledger.hs:393-395` runs `testIncompleteAndMissingWithdrawals`
+    /// `Conway/Rules/Ledger.hs:397-398` runs `testIncompleteAndMissingWithdrawals`
     /// with no protocol-version gate.
     #[test]
     fn withdrawal_failures_are_ledger_tags_8_and_9_not_certs_tag_0() {
