@@ -175,10 +175,11 @@ fn run(rule: &str, known_over_acceptance: &[&str], decode: &dyn Fn(&[u8]) -> Res
 /// decoder started to range-check the auxiliary-data key against the transaction count
 /// (index 65536 against a one-transaction block: "Auxiliarydata index is not in the range:
 /// 0 .. 0 (got 65536)"), the in-range block indices of the Haskell block decoder.
-const BLOCK_OVER_ACCEPTED: &[&str] = &[
-    "manual-invalid/invalid-transactions-repeated.input.cbor",
-    "manual-invalid/invalid-transactions-unsorted.input.cbor",
-];
+///
+/// `manual-invalid/invalid-transactions-repeated` and `invalid-transactions-unsorted` left
+/// this list when the block decoder started to refuse an `invalid_transactions` list that is
+/// not strictly ascending, as Haskell does.
+const BLOCK_OVER_ACCEPTED: &[&str] = &[];
 
 /// Additional samples only `decode_block_minimal` accepts: it skips the witness sets.
 ///
