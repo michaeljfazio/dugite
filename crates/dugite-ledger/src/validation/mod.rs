@@ -198,7 +198,8 @@ pub fn reapply_tx_for_mempool(
 ///
 /// The mempool keeps the basis it last validated under; when the ledger's changes (an epoch
 /// boundary that enacts a hard fork or a cost-model update), every remaining transaction's
-/// Phase-2 result is stale and [`reapply_tx_for_mempool_with_phase2`] must re-run it.
+/// Phase-2 result is stale and [`reapply_tx_for_mempool_with_phase2`] must re-run it. An
+/// unknown previous basis counts as changed (see [`Phase2Basis::invalidates`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Phase2Basis {
     pub protocol_version_major: u64,
@@ -215,10 +216,15 @@ impl Phase2Basis {
     }
 
     /// Whether Phase-2 results computed under `previous` must be recomputed under `self`.
-    /// With no recorded basis there is nothing to compare: the first revalidation records
-    /// one and trusts the admission-time evaluations.
+    ///
+    /// FAIL CLOSED: with no recorded basis (a fresh process, before its first revalidation) the
+    /// answer is "recompute". A transaction admitted before any basis was recorded may have
+    /// been evaluated under a protocol version or cost models that have since changed, and
+    /// there is nothing to prove otherwise; Haskell revalidates the whole mempool against the
+    /// new ledger state on every sync. The price is one extra Phase-2 pass at the first
+    /// revalidation after start.
     pub fn invalidates(&self, previous: Option<&Phase2Basis>) -> bool {
-        previous.is_some_and(|p| p != self)
+        previous != Some(self)
     }
 }
 

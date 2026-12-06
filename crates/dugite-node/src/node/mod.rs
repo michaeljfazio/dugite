@@ -1413,7 +1413,9 @@ pub struct Node {
     /// unchanged basis, a deterministic re-pass), but when the basis changes at a block
     /// (an epoch boundary enacting a hard fork or a cost-model update) every remaining
     /// transaction's Phase-2 result is stale and is re-run once. `None` until the first
-    /// revalidation.
+    /// revalidation, and `None` counts as changed (fail closed): the first revalidation of a
+    /// process re-runs Phase-2 once, since transactions admitted before any basis was recorded
+    /// carry no proof of what they were evaluated under.
     mempool_phase2_basis: Option<dugite_ledger::validation::Phase2Basis>,
 
     /// Wall-clock of the last `sync_volatile_wal()` call.  Used by

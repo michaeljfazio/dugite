@@ -819,8 +819,8 @@ mod tests {
         let params = ProtocolParameters::mainnet_defaults();
         let basis = Phase2Basis::of(&params);
         assert!(
-            !basis.invalidates(None),
-            "first revalidation records, trusts admission"
+            basis.invalidates(None),
+            "no recorded basis fails CLOSED: the admission-time evaluation cannot be trusted"
         );
         assert!(!basis.invalidates(Some(&basis.clone())), "unchanged");
 

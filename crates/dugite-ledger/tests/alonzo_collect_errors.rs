@@ -449,7 +449,16 @@ fn mempool_revalidation_reruns_phase2_only_when_the_basis_changed() {
             )
         };
         run(false).unwrap_or_else(|e| panic!("{row:?}: skipped Phase-2 passes: {e:?}"));
-        let errors = run(true).expect_err(&format!("{row:?}: Phase-2 runs again"));
+        // A transaction admitted before the node recorded any basis (a fresh process whose
+        // first block changes the protocol version or cost models): `None` must re-run it.
+        let rerun_for_unknown_basis =
+            dugite_ledger::validation::Phase2Basis::of(&b.params).invalidates(None);
+        assert!(
+            rerun_for_unknown_basis,
+            "{row:?}: unknown basis fails closed"
+        );
+        let errors = run(rerun_for_unknown_basis)
+            .expect_err(&format!("{row:?}: Phase-2 runs again for an unknown basis"));
         assert!(
             errors
                 .iter()
