@@ -1377,16 +1377,25 @@ impl Node {
                 if let Some(net) = node_network {
                     ctx = ctx.with_network(net);
                 }
-                if dugite_ledger::validation::validate_transaction_with_context(
+                // The MEMPOOL rule's own refusals, as on submission and on revalidation.
+                let refused = dugite_tx_admission::mempool_only_refusal(
                     &tx,
+                    &ctx,
+                    ledger.epochs.protocol_params.protocol_version_major,
                     &ledger.utxo.utxo_set,
-                    &ledger.epochs.protocol_params,
-                    current_slot,
-                    tx_size,
-                    Some(&slot_config),
-                    ctx,
                 )
-                .is_ok()
+                .is_some();
+                if !refused
+                    && dugite_ledger::validation::validate_transaction_with_context(
+                        &tx,
+                        &ledger.utxo.utxo_set,
+                        &ledger.epochs.protocol_params,
+                        current_slot,
+                        tx_size,
+                        Some(&slot_config),
+                        ctx,
+                    )
+                    .is_ok()
                 {
                     let hash = tx.hash;
                     let size = tx.raw_cbor.as_ref().map(|b| b.len()).unwrap_or(0);
