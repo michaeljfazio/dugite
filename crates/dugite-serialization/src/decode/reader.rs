@@ -148,6 +148,28 @@ impl<'b> Reader<'b> {
         self
     }
 
+    /// Read a reward account (`AccountAddress`): the 29 bytes `header ‖ 28-byte credential`.
+    ///
+    /// cardano-ledger `95b369053fd3`, `Cardano/Ledger/Address.hs` `fromCborAccountAddress`
+    /// (L913-916) reads the byte string and `decodeAccountAddressT` (L938-955) requires
+    /// `header .&. 0b11101110 == 0b11100000` (`0xE0`/`0xE1`/`0xF0`/`0xF1`, "Invalid header for the
+    /// account address"), a 28-byte credential, and `ensureBufIsConsumed "AccountAddress"` (no
+    /// byte after it). No decoder version gates any of it. Withdrawals, direct deposits, a pool's
+    /// reward account, a proposal's return account and a treasury withdrawal's key are all this
+    /// type, so a malformed one is a decode failure, not a key the ledger later looks up by its
+    /// first 29 bytes.
+    pub fn read_reward_account(&mut self) -> Result<Vec<u8>, SerializationError> {
+        let bytes = self.read_bytes_vec()?;
+        if bytes.len() != 29 || bytes[0] & 0b1110_1110 != 0b1110_0000 {
+            return Err(SerializationError::InvalidData(format!(
+                "AccountAddress: invalid reward account (length {}, header {:#04x})",
+                bytes.len(),
+                bytes.first().copied().unwrap_or(0)
+            )));
+        }
+        Ok(bytes)
+    }
+
     /// The Haskell decoder version this reader decodes at.
     #[inline]
     pub fn decoder_version(&self) -> u8 {

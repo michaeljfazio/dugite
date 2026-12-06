@@ -1018,8 +1018,6 @@ pub(crate) fn read_redeemer(r: &mut Reader<'_>) -> Result<Redeemer, Serializatio
         1 => RedeemerTag::Mint,
         2 => RedeemerTag::Cert,
         3 => RedeemerTag::Reward,
-        4 => RedeemerTag::Vote,
-        5 => RedeemerTag::Propose,
         other => {
             return Err(SerializationError::CborDecode(format!(
                 "redeemer tag: unknown {other}"
@@ -2701,8 +2699,6 @@ mod tests {
             (1, RedeemerTag::Mint),
             (2, RedeemerTag::Cert),
             (3, RedeemerTag::Reward),
-            (4, RedeemerTag::Vote),
-            (5, RedeemerTag::Propose),
         ] {
             let mut data = vec![0x84]; // array(4)
             data.extend(cbor_uint(tag_u));
@@ -2716,6 +2712,21 @@ mod tests {
             assert_eq!(red.tag, expected_tag);
             assert_eq!(red.ex_units.mem, 1);
             assert_eq!(red.ex_units.steps, 2);
+        }
+    }
+
+    /// `AlonzoPlutusPurpose` has tags 0-3 only (`Alonzo/Scripts.hs` L405-413): Vote and
+    /// Propose are Conway purposes.
+    #[test]
+    fn read_redeemer_refuses_conway_purposes() {
+        for tag_u in [4u64, 5] {
+            let mut data = vec![0x84];
+            data.extend(cbor_uint(tag_u));
+            data.extend(cbor_uint(0));
+            data.push(0x00);
+            data.extend([0x82, 0x01, 0x02]);
+            let mut r = Reader::new(&data);
+            assert!(read_redeemer(&mut r).is_err(), "tag {tag_u}");
         }
     }
 

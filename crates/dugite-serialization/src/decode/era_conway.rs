@@ -2273,7 +2273,7 @@ pub(crate) fn read_proposal_procedure(
     // proposal_procedure = [deposit, reward_account, gov_action, anchor]
     let indef = r.read_recd_header("proposal_procedure", 4)?;
     let deposit = read_lovelace(r)?;
-    let return_addr = r.read_bytes_vec()?;
+    let return_addr = r.read_reward_account()?;
     let gov_action = read_gov_action(r, era)?;
     let anchor = read_anchor(r)?;
     r.close_record(indef)?;
@@ -2353,7 +2353,7 @@ pub(crate) fn read_gov_action(
             // `decodeMap` (`Procedures.hs` L967-969, cardano-ledger rev 95b369053fd3): a repeated
             // account is refused from decoder version 9.
             let withdrawals: BTreeMap<Vec<u8>, Lovelace> =
-                r.read_decode_map(|r| r.read_bytes_vec(), |r| read_lovelace(r))?;
+                r.read_decode_map(|r| r.read_reward_account(), |r| read_lovelace(r))?;
             let policy_hash = read_optional_hash28_gov(r)?;
             Ok(GovAction::TreasuryWithdrawals {
                 withdrawals,
@@ -4884,7 +4884,7 @@ mod tests {
     fn test_proposal_procedure_info_action() {
         // [deposit, reward_account(29 bytes), [6], [url, hash]]
         let deposit = cbor_uint(500_000_000);
-        let reward_acct = cbor_bytes(&[0x01u8; 29]);
+        let reward_acct = cbor_bytes(&[0xe1u8; 29]);
         let info_action = cbor_arr(&[&cbor_uint(6)]); // InfoAction
         let url = "https://info.example.com";
         let hash = [0xab; 32];

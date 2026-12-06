@@ -952,8 +952,6 @@ fn read_babbage_redeemer(r: &mut Reader<'_>) -> Result<Redeemer, SerializationEr
         1 => RedeemerTag::Mint,
         2 => RedeemerTag::Cert,
         3 => RedeemerTag::Reward,
-        4 => RedeemerTag::Vote,
-        5 => RedeemerTag::Propose,
         other => {
             return Err(SerializationError::CborDecode(format!(
                 "babbage redeemer tag: unknown {other}"
