@@ -567,9 +567,19 @@ pub(super) fn encode_witness_set_for_era(ws: &TransactionWitnessSet, era: Era) -
 
 /// Encode auxiliary data.
 ///
-/// If only metadata and no scripts: metadata map directly.
+/// A DECODED auxiliary data (`raw_cbor` set) is written back byte for byte: the
+/// `auxiliary_data_hash` is the hash of the original bytes (cardano-ledger keeps them as the
+/// `MemoBytes`), and the wire form can be one the field-by-field writer below would change (an
+/// indefinite-length map, keys out of order, the Allegra/Mary array form). Like every other
+/// encoder here, the bytes are used as they are: a caller that edits the fields of a decoded
+/// value must clear `raw_cbor`.
+///
+/// Otherwise, if only metadata and no scripts: metadata map directly.
 /// Otherwise: tag 259 with map {0: metadata, 1: native_scripts, 2: plutus_v1, 3: plutus_v2, 4: plutus_v3}
 pub fn encode_auxiliary_data(aux: &AuxiliaryData) -> Vec<u8> {
+    if let Some(raw) = &aux.raw_cbor {
+        return raw.clone();
+    }
     let has_scripts = !aux.native_scripts.is_empty()
         || !aux.plutus_v1_scripts.is_empty()
         || !aux.plutus_v2_scripts.is_empty()
@@ -657,6 +667,9 @@ pub fn encode_auxiliary_data(aux: &AuxiliaryData) -> Vec<u8> {
 /// (both Allegra decoders accept it), and Alonzo onward is unchanged, so the
 /// bytes of every auxiliary data an era can already decode are unchanged.
 pub fn encode_auxiliary_data_for_era(aux: &AuxiliaryData, era: Era) -> Vec<u8> {
+    if let Some(raw) = &aux.raw_cbor {
+        return raw.clone();
+    }
     let allegra_family = matches!(era, Era::Allegra | Era::Mary);
     let has_plutus = !aux.plutus_v1_scripts.is_empty()
         || !aux.plutus_v2_scripts.is_empty()
