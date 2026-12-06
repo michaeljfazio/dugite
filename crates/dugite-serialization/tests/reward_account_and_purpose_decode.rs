@@ -226,3 +226,41 @@ fn redeemer_purposes_vote_and_propose_are_conway_only() {
         }
     }
 }
+
+/// `ConwayPlutusPurpose` has tags 0-5 (`Conway/Scripts.hs` L292-300); tag 6 (`Guarding`) is
+/// Dijkstra's. Both wire forms in Conway, only the map form (the sole form from PV12) in Dijkstra.
+#[test]
+fn the_guarding_purpose_is_dijkstra_only() {
+    let list = redeemer_witness(6); // {5: [[6, 0, 0, [1, 2]]]}
+    let map = vec![
+        0xa1, 0x05, 0xa1, 0x82, 0x06, 0x00, 0x82, 0x00, 0x82, 0x01, 0x02,
+    ];
+    let mut tx_list = vec![0x84];
+    tx_list.extend(body_plain());
+    tx_list.extend(&list);
+    tx_list.extend([0xf5, 0xf6]);
+    let mut tx_map = vec![0x84];
+    tx_map.extend(body_plain());
+    tx_map.extend(&map);
+    tx_map.extend([0xf5, 0xf6]);
+    assert!(decode_transaction(6, &tx_list).is_err(), "conway list form");
+    assert!(decode_transaction(6, &tx_map).is_err(), "conway map form");
+    let blk_list = block("conway", &body_plain(), &list);
+    let blk_map = block("conway", &body_plain(), &map);
+    assert!(decode_block(&blk_list).is_err() && decode_block_minimal(&blk_list).is_err());
+    assert!(decode_block(&blk_map).is_err() && decode_block_minimal(&blk_map).is_err());
+    // Dijkstra: tx = [body, witnesses, aux], map form only
+    let mut dj = vec![0x83];
+    dj.extend(body_plain());
+    dj.extend(&map);
+    dj.push(0xf6);
+    assert!(decode_transaction(7, &dj).is_ok(), "dijkstra map form");
+    // tags 4 and 5 stay valid in Conway
+    for tag in [4u8, 5] {
+        let mut t = vec![0x84];
+        t.extend(body_plain());
+        t.extend(redeemer_witness(tag));
+        t.extend([0xf5, 0xf6]);
+        assert!(decode_transaction(6, &t).is_ok(), "conway tag {tag}");
+    }
+}

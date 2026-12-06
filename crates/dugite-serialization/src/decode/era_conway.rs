@@ -59,7 +59,7 @@ use crate::decode::header_fields::{
 };
 use crate::decode::helpers::{read_hash28, read_hash32, read_lovelace};
 use crate::decode::raw::KeepRaw;
-use crate::decode::reader::{decoder_version_for_era, Reader};
+use crate::decode::reader::{decoder_version_for_era, Reader, RECD_FIELD_READING_VERSION};
 use crate::decode::tree::{read_tree, Frame, Open};
 use crate::error::SerializationError;
 use dugite_primitives::address::Address;
@@ -3211,8 +3211,10 @@ pub(crate) fn read_redeemer_tag(r: &mut Reader<'_>) -> Result<RedeemerTag, Seria
         5 => Ok(RedeemerTag::Propose),
         // Dijkstra (PV12+): tag 6 = `Guarding` per
         // `Cardano.Ledger.Dijkstra.Scripts.DijkstraPlutusPurpose`
-        // (`DijkstraGuarding`, Sum 6). Issue #475 Phase 3.5.
-        6 => Ok(RedeemerTag::Guarding),
+        // (`DijkstraGuarding`, Sum 6). Conway's `ConwayPlutusPurpose` knows 0-5 only
+        // (`Conway/Scripts.hs` L292-300: `n -> fail "Unexpected tag for ConwayPlutusPurpose"`),
+        // so tag 6 is gated on decoder version 12 like the other Dijkstra-only forms.
+        6 if r.decoder_version() >= RECD_FIELD_READING_VERSION => Ok(RedeemerTag::Guarding),
         other => Err(SerializationError::CborDecode(format!(
             "redeemer_tag: unknown value {other}"
         ))),
