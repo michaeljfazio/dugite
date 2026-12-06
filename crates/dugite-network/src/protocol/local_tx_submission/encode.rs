@@ -1158,6 +1158,7 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
             // validate it separately so a malformed one falls back rather than
             // being silently dropped from the list.
             let accounts_ok = entries.iter().all(|(p, _)| match p {
+                PlutusPurposeItem::Spending { tx_in } => parse_tx_input(tx_in).is_some(),
                 PlutusPurposeItem::Withdrawing { account } => {
                     hex::decode(account).map(|b| b.len() == 29).unwrap_or(false)
                 }
@@ -1174,6 +1175,13 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
                         // PlutusPurpose AsItem = array(2)[tag, item]
                         e.array(2).expect("infallible");
                         match purpose {
+                            PlutusPurposeItem::Spending { tx_in } => {
+                                e.u8(0).expect("infallible");
+                                let (txid, ix) = parse_tx_input(tx_in).expect("validated above");
+                                e.array(2).expect("infallible");
+                                e.bytes(&txid).expect("infallible");
+                                e.u32(ix).expect("infallible");
+                            }
                             PlutusPurposeItem::Minting { policy_id } => {
                                 e.u8(1).expect("infallible");
                                 let h = parse_hex_28(policy_id).expect("validated above");
@@ -1600,6 +1608,65 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
             enc.u64(*supplied).expect("infallible");
         }
 
+        // UTXOW tag 1: InvalidWitnessesUTXOW (NonEmpty (VKey Witness))
+        //
+        // `Sum InvalidWitnessesUTXOW 1 !> To xs`
+        // (`Conway/Rules/Utxow.hs:239`, cardano-ledger 95b369053f). `NonEmpty` is
+        // `encCBOR . toList`, a `variableListLenEncoding` list (NOT a set), and a
+        // `VKey` is its 32 raw bytes. ONE failure carries every failing key
+        // (`Shelley/Rules/Utxow.hs:404`, `failureOnNonEmpty (failed <> failedBootstrap)`).
+        TxValidationError::InvalidWitnessesUTXOW { vkeys } => {
+            let parsed: Vec<[u8; 32]> = vkeys.iter().filter_map(|k| parse_hex_32(k)).collect();
+            if parsed.len() != vkeys.len() || parsed.is_empty() {
+                partial_fallback(enc, err);
+            } else {
+                encode_utxow_failure(enc, 1, |e| {
+                    list_open(e, parsed.len());
+                    for k in &parsed {
+                        e.bytes(k).expect("infallible");
+                    }
+                    list_close(e, parsed.len());
+                });
+            }
+        }
+
+        // UTXOW tag 2: MissingVKeyWitnessesUTXOW (NonEmptySet (KeyHash Witness))
+        // UTXOW tag 3: MissingScriptWitnessesUTXOW (NonEmptySet ScriptHash)
+        //
+        // `Sum MissingVKeyWitnessesUTXOW 2 !> To xs` /
+        // `Sum MissingScriptWitnessesUTXOW 3 !> To xs`
+        // (`Conway/Rules/Utxow.hs:240-241`). A `NonEmptySet` is `encodeSet`:
+        // tag 258 over a variable-length list, members ascending. Haskell raises ONE
+        // failure over `Set.difference needed provided`
+        // (`Shelley/Rules/Utxow.hs:434`, `failureOnNonEmptySet`).
+        TxValidationError::MissingVKeyWitnessesUTXOW { key_hashes } => {
+            encode_sorted_hash28_set_utxow(enc, err, 2, key_hashes);
+        }
+        TxValidationError::MissingScriptWitnessesUTXOW { script_hashes } => {
+            encode_sorted_hash28_set_utxow(enc, err, 3, script_hashes);
+        }
+
+        // UTXOW tags 5 and 6: MissingTxBodyMetadataHash / MissingTxMetadata
+        // (`TxAuxDataHash`, a 32-byte hash): `Sum .. 5 !> To xs` / `Sum .. 6 !> To xs`
+        // (`Conway/Rules/Utxow.hs:243-244`).
+        TxValidationError::MissingTxBodyMetadataHashUTXOW { hash }
+        | TxValidationError::MissingTxMetadataUTXOW { hash } => {
+            let tag = if matches!(
+                err,
+                TxValidationError::MissingTxBodyMetadataHashUTXOW { .. }
+            ) {
+                5
+            } else {
+                6
+            };
+            match parse_hex_32(hash) {
+                Some(h) => encode_utxow_failure(enc, tag, |e| {
+                    e.bytes(&h).expect("infallible");
+                }),
+                None => partial_fallback(enc, err),
+            }
+        }
+
         // ── Fallback for all unmapped variants ──
         // ConwayMempoolFailure (Ledger tag 7): [7, "descriptive text"]
         //
@@ -1745,6 +1812,31 @@ fn encode_script_hash_set_utxow(
         partial_fallback(enc, err);
         return;
     }
+    encode_utxow_failure(enc, utxow_tag, |e| {
+        set_open(e, parsed.len());
+        for h in &parsed {
+            e.bytes(h).expect("infallible");
+        }
+        set_close(e, parsed.len());
+    });
+}
+
+/// Like [`encode_script_hash_set_utxow`] for a set the caller collected in no
+/// particular order: sorted ascending and deduplicated, as a `Set` of 28-byte
+/// hashes is.
+fn encode_sorted_hash28_set_utxow(
+    enc: &mut Encoder<&mut Vec<u8>>,
+    err: &TxValidationError,
+    utxow_tag: u8,
+    hashes: &[String],
+) {
+    let mut parsed: Vec<[u8; 28]> = hashes.iter().filter_map(|h| parse_hex_28(h)).collect();
+    if parsed.len() != hashes.len() || parsed.is_empty() {
+        partial_fallback(enc, err);
+        return;
+    }
+    parsed.sort_unstable();
+    parsed.dedup();
     encode_utxow_failure(enc, utxow_tag, |e| {
         set_open(e, parsed.len());
         for h in &parsed {
@@ -5824,5 +5916,114 @@ mod ledger_order_tests {
         v.push(u8::from(script));
         v.extend_from_slice(&[0u8; 3]);
         hex::encode(v)
+    }
+}
+
+/// Byte-exact checks for the typed UTXOW failures that used to leave the node as
+/// the generic `ConwayMempoolFailure`. Every expected frame is written out by
+/// hand from the `EncCBOR (ConwayUtxowPredFailure era)` instance at cardano-ledger
+/// 95b369053f (`Conway/Rules/Utxow.hs:236-256`), never produced by the encoder.
+#[cfg(test)]
+mod typed_utxow_failures {
+    use super::*;
+    use minicbor::Decoder;
+
+    fn ledger_failure_bytes(err: &TxValidationError) -> Vec<u8> {
+        let bytes = encode_apply_tx_err(err, 6);
+        let mut dec = Decoder::new(&bytes);
+        assert_eq!(dec.array().unwrap(), Some(1), "HFC wrapper");
+        assert_eq!(dec.array().unwrap(), Some(2), "[era_id, failures]");
+        assert_eq!(dec.u16().unwrap(), 6, "Conway era id");
+        assert_eq!(dec.array().unwrap(), Some(1), "exactly one failure");
+        bytes[dec.position()..].to_vec()
+    }
+
+    fn check(err: &TxValidationError, want: &str) {
+        assert_eq!(hex::encode(ledger_failure_bytes(err)), want);
+    }
+
+    fn h(byte: u8, len: usize) -> String {
+        hex::encode(vec![byte; len])
+    }
+
+    /// `InvalidWitnessesUTXOW (NonEmpty (VKey Witness))`: `[1, [1, [vkey, ..]]]`,
+    /// a plain list (not a set) of raw 32-byte keys, in the order given.
+    #[test]
+    fn invalid_witnesses_is_a_list_of_raw_vkeys_in_report_order() {
+        let err = TxValidationError::InvalidWitnessesUTXOW {
+            vkeys: vec![h(0x22, 32), h(0x11, 32)],
+        };
+        check(
+            &err,
+            &format!("82018201825820{}5820{}", h(0x22, 32), h(0x11, 32)),
+        );
+    }
+
+    /// `MissingVKeyWitnessesUTXOW (NonEmptySet (KeyHash Witness))`: tag 258 over a
+    /// list, members ascending and each once, whatever order they were gathered in.
+    #[test]
+    fn missing_vkey_witnesses_is_one_sorted_deduplicated_set() {
+        let err = TxValidationError::MissingVKeyWitnessesUTXOW {
+            key_hashes: vec![h(0x33, 28), h(0x11, 28), h(0x33, 28)],
+        };
+        // [1, [2, 258([h11, h33])]]
+        check(
+            &err,
+            &format!("82018202d9010282581c{}581c{}", h(0x11, 28), h(0x33, 28)),
+        );
+    }
+
+    #[test]
+    fn missing_script_witnesses_is_one_sorted_deduplicated_set() {
+        let err = TxValidationError::MissingScriptWitnessesUTXOW {
+            script_hashes: vec![h(0x22, 28), h(0x22, 28)],
+        };
+        check(&err, &format!("82018203d9010281581c{}", h(0x22, 28)));
+    }
+
+    /// An unparseable hash must never be shipped as a typed set with a member
+    /// missing: it falls back to the generic failure.
+    #[test]
+    fn a_malformed_hash_in_a_witness_set_falls_back_to_generic() {
+        let err = TxValidationError::MissingVKeyWitnessesUTXOW {
+            key_hashes: vec![h(0x11, 28), "zz".into()],
+        };
+        let got = ledger_failure_bytes(&err);
+        let mut d = Decoder::new(&got);
+        assert_eq!(d.array().unwrap(), Some(2));
+        assert_eq!(d.u8().unwrap(), 7, "ConwayMempoolFailure");
+    }
+
+    /// `MissingTxBodyMetadataHash TxAuxDataHash` is `[1, [5, bstr32]]` and
+    /// `MissingTxMetadata TxAuxDataHash` is `[1, [6, bstr32]]`.
+    #[test]
+    fn metadata_hash_failures_carry_the_32_byte_hash() {
+        check(
+            &TxValidationError::MissingTxBodyMetadataHashUTXOW { hash: h(0xaa, 32) },
+            &format!("820182055820{}", h(0xaa, 32)),
+        );
+        check(
+            &TxValidationError::MissingTxMetadataUTXOW { hash: h(0xbb, 32) },
+            &format!("820182065820{}", h(0xbb, 32)),
+        );
+    }
+
+    /// `MissingRedeemers (NonEmpty (PlutusPurpose AsItem, ScriptHash))`: a spending
+    /// purpose is `[0, TxIn]` and the element is `[purpose, scriptHash]`.
+    #[test]
+    fn missing_redeemers_names_a_spent_input() {
+        let err = TxValidationError::MissingRedeemersUTXOW {
+            entries: vec![(
+                PlutusPurposeItem::Spending {
+                    tx_in: format!("{}#1", h(0x44, 32)),
+                },
+                h(0x55, 28),
+            )],
+        };
+        check(
+            &err,
+            // [1, [10, [ [[0, [txid, 1]], scriptHash] ]]]
+            &format!("8201820a81828200825820{}01581c{}", h(0x44, 32), h(0x55, 28)),
+        );
     }
 }

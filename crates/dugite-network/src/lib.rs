@@ -1147,6 +1147,39 @@ pub enum TxValidationError {
         hot_credentials: Vec<(u8, String)>,
     },
 
+    /// `InvalidWitnessesUTXOW (NonEmpty (VKey Witness))` (Conway UTXOW tag 1):
+    /// ONE failure holding every verification key whose witness signature does
+    /// not verify, as 64-hex-digit raw Ed25519 keys in Haskell's report order
+    /// (the vkey witnesses by key hash, then the bootstrap witnesses by their
+    /// address-root hash). Never empty.
+    InvalidWitnessesUTXOW {
+        vkeys: Vec<String>,
+    },
+    /// `MissingVKeyWitnessesUTXOW (NonEmptySet (KeyHash Witness))` (Conway UTXOW
+    /// tag 2): ONE failure holding every key hash needed (inputs, collateral,
+    /// withdrawals, certificates, votes, required signers) and not provided, as
+    /// 56-hex-digit hashes. The encoder sorts and deduplicates.
+    MissingVKeyWitnessesUTXOW {
+        key_hashes: Vec<String>,
+    },
+    /// `MissingScriptWitnessesUTXOW (NonEmptySet ScriptHash)` (Conway UTXOW tag
+    /// 3): ONE failure holding every needed script hash that is not provided.
+    MissingScriptWitnessesUTXOW {
+        script_hashes: Vec<String>,
+    },
+    /// `MissingTxBodyMetadataHash TxAuxDataHash` (UTXOW tag 5): the transaction
+    /// carries auxiliary data and its body names no hash. The payload is the
+    /// hash of the auxiliary data (`hashTxAuxData`), as 64 hex digits.
+    MissingTxBodyMetadataHashUTXOW {
+        hash: String,
+    },
+    /// `MissingTxMetadata TxAuxDataHash` (UTXOW tag 6): the body names an
+    /// auxiliary-data hash and the transaction carries no auxiliary data. The
+    /// payload is the hash the body declares, as 64 hex digits.
+    MissingTxMetadataUTXOW {
+        hash: String,
+    },
+
     /// Multiple validation errors collected.
     Multiple(Vec<TxValidationError>),
     /// Catch-all for other validation failures.
@@ -1169,13 +1202,12 @@ pub enum TxValidationError {
 /// | `ConwayVoting`     | 4   | `Voter`             |
 /// | `ConwayProposing`  | 5   | `ProposalProcedure` |
 ///
-/// Spending is absent here on purpose: dugite's missing-redeemer check raises
-/// only the five non-spend purposes (see
-/// `dugite_ledger::validation::collateral`), so a `Spending` arm would be
-/// dead code that could not be exercised — and therefore could not be
-/// verified.
+/// `Spending` is raised by the spend half of the missing-redeemer check
+/// (`MissingSpendRedeemer`): the item is the `TxIn` the script input spends.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlutusPurposeItem {
+    /// Tag 0 — the spent `TxIn`, `"<txid hex>#<index>"`.
+    Spending { tx_in: String },
     /// Tag 1 — the `PolicyID`, which for a minting purpose IS the script hash.
     Minting { policy_id: String },
     /// Tag 2 — the whole certificate.

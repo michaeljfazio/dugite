@@ -46,41 +46,6 @@ class = "ledger-rules: rules hidden behind the indefinite-map decode refusal tha
 issue = 1160
 
 [[entry]]
-id = "00076"
-expected = "InvalidWitnessesUTXOW"
-observed = "unmapped:ConwayMempoolFailure (generic fallback, text: \"transaction validation failed\"; ledger: InvalidWitnessSignature)"
-class = "ledger-rules: InvalidWitnessSignature degrades to the generic ConwayMempoolFailure instead of InvalidWitnessesUTXOW"
-issue = 1140
-
-[[entry]]
-id = "00079"
-expected = "InvalidWitnessesUTXOW"
-observed = "unmapped:ConwayMempoolFailure (generic fallback, text: \"transaction validation failed\"; ledger: InvalidWitnessSignature)"
-class = "ledger-rules: InvalidWitnessSignature degrades to the generic ConwayMempoolFailure instead of InvalidWitnessesUTXOW"
-issue = 1140
-
-[[entry]]
-id = "00082"
-expected = "MissingTxBodyMetadataHash"
-observed = "unmapped:ConwayMempoolFailure (generic fallback, text: \"AuxiliaryDataWithoutHash: auxiliary data present but no hash in tx body\"; ledger: AuxiliaryDataWithoutHash)"
-class = "ledger-rules: rules hidden behind the indefinite-map decode refusal that would still diverge (shadow run)"
-issue = 1160
-
-[[entry]]
-id = "00083"
-expected = "MissingTxMetadata"
-observed = "unmapped:ConwayMempoolFailure (generic fallback, text: \"AuxiliaryDataHashWithoutData: metadata hash declared but no auxiliary data\"; ledger: AuxiliaryDataHashWithoutData)"
-class = "ledger-rules: rules hidden behind the indefinite-map decode refusal that would still diverge (shadow run)"
-issue = 1160
-
-[[entry]]
-id = "00085"
-expected = "MissingVerificationKeyWitnessesUTXOW"
-observed = "unmapped:ConwayMempoolFailure (generic fallback, text: \"transaction validation failed\"; ledger: MissingRequiredSigner)"
-class = "ledger-rules: MissingRequiredSigner degrades to the generic ConwayMempoolFailure instead of MissingVKeyWitnessesUTXOW"
-issue = 1141
-
-[[entry]]
 id = "00088"
 expected = "OutsideForecast"
 observed = "unmapped:ConwayMempoolFailure (generic fallback, text: \"transaction validation failed\"; ledger: Phase2CollectError)"
@@ -128,20 +93,6 @@ expected = "ValueNotConservedUTxO"
 observed = "unmapped:ConwayMempoolFailure (generic fallback, text: \"transaction validation failed\"; ledger: MultiAssetNotConserved)"
 class = "ledger-rules: MultiAssetNotConserved degrades to the generic ConwayMempoolFailure instead of ValueNotConservedUTxO"
 issue = 1142
-
-[[entry]]
-id = "00303"
-expected = "InvalidWitnessesUTXOW"
-observed = "unmapped:ConwayMempoolFailure (generic fallback, text: \"transaction validation failed\"; ledger: InvalidWitnessSignature)"
-class = "ledger-rules: InvalidWitnessSignature degrades to the generic ConwayMempoolFailure instead of InvalidWitnessesUTXOW"
-issue = 1140
-
-[[entry]]
-id = "00304"
-expected = "InvalidWitnessesUTXOW"
-observed = "unmapped:ConwayMempoolFailure (generic fallback, text: \"transaction validation failed\"; ledger: InvalidWitnessSignature)"
-class = "ledger-rules: InvalidWitnessSignature degrades to the generic ConwayMempoolFailure instead of InvalidWitnessesUTXOW"
-issue = 1140
 
 [[entry]]
 id = "00306"
@@ -207,27 +158,6 @@ class = "ledger-rules: Phase2CollectError degrades to the generic ConwayMempoolF
 issue = 1144
 
 [[entry]]
-id = "00319"
-expected = "MissingRedeemers"
-observed = "unmapped:ConwayMempoolFailure (generic fallback, text: \"transaction validation failed\"; ledger: MissingSpendRedeemer)"
-class = "ledger-rules: MissingSpendRedeemer degrades to the generic ConwayMempoolFailure instead of MissingRedeemers"
-issue = 1145
-
-[[entry]]
-id = "00320"
-expected = "MissingRequiredDatums"
-observed = "unmapped:ConwayMempoolFailure (generic fallback, text: \"transaction validation failed\"; ledger: MissingDatumWitness)"
-class = "ledger-rules: MissingDatumWitness degrades to the generic ConwayMempoolFailure instead of MissingRequiredDatums"
-issue = 1146
-
-[[entry]]
-id = "00322"
-expected = "MissingRedeemers"
-observed = "ExtraRedeemers"
-class = "ledger-rules: MissingSpendRedeemer degrades to the generic ConwayMempoolFailure instead of MissingRedeemers"
-issue = 1145
-
-[[entry]]
 id = "00350"
 expected = "ExUnitsTooBigUTxO"
 observed = "unmapped:ConwayMempoolFailure (generic fallback, text: \"transaction validation failed\"; ledger: ExUnitsExceeded)"
@@ -248,9 +178,3 @@ observed = "unmapped:ConwayMempoolFailure (generic fallback, text: \"transaction
 class = "ledger-rules: Phase2CollectError degrades to the generic ConwayMempoolFailure instead of the CollectErrors payload"
 issue = 1144
 
-[[entry]]
-id = "00380"
-expected = "MissingRequiredDatums"
-observed = "unmapped:ConwayMempoolFailure (generic fallback, text: \"transaction validation failed\"; ledger: MissingDatumWitness)"
-class = "ledger-rules: MissingDatumWitness degrades to the generic ConwayMempoolFailure instead of MissingRequiredDatums"
-issue = 1146

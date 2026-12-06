@@ -1460,9 +1460,10 @@ mod tests {
         let result = validate_transaction(&tx, &utxo_set, &params, 100, 300, None);
         assert!(result.is_err());
         let errors = result.unwrap_err();
-        assert!(errors
-            .iter()
-            .any(|e| matches!(e, ValidationError::InvalidWitnessSignature(_))));
+        assert!(errors.iter().any(|e| matches!(
+            e,
+            ValidationError::InvalidWitnessSignature(_) | ValidationError::InvalidWitnessKey { .. }
+        )));
     }
 
     #[test]
@@ -5676,7 +5677,7 @@ mod tests {
         assert!(
             errors
                 .iter()
-                .any(|e| matches!(e, ValidationError::MissingSpendRedeemer { index: 0 })),
+                .any(|e| matches!(e, ValidationError::MissingSpendRedeemer { index: 0, .. })),
             "Expected MissingSpendRedeemer {{ index: 0 }} for ref-script-locked input, got: {errors:?}"
         );
     }
@@ -8338,7 +8339,7 @@ mod tests {
         // Must produce NO MissingSpendRedeemer at index 1 (native script).
         let missing_at_1 = errors
             .iter()
-            .any(|e| matches!(e, ValidationError::MissingSpendRedeemer { index: 1 }));
+            .any(|e| matches!(e, ValidationError::MissingSpendRedeemer { index: 1, .. }));
         assert!(
             !missing_at_1,
             "Native-script-locked input at sorted index 1 must NOT require a Spend redeemer, \
@@ -8349,7 +8350,7 @@ mod tests {
         // the redeemer at index 0 — redeemer is present, so no error).
         let missing_at_0 = errors
             .iter()
-            .any(|e| matches!(e, ValidationError::MissingSpendRedeemer { index: 0 }));
+            .any(|e| matches!(e, ValidationError::MissingSpendRedeemer { index: 0, .. }));
         assert!(
             !missing_at_0,
             "Plutus-script-locked input at sorted index 0 has a Spend redeemer; must not error: \
@@ -8447,7 +8448,7 @@ mod tests {
         assert!(
             errors
                 .iter()
-                .any(|e| matches!(e, ValidationError::MissingSpendRedeemer { index: 0 })),
+                .any(|e| matches!(e, ValidationError::MissingSpendRedeemer { index: 0, .. })),
             "Plutus-script-locked input without a Spend redeemer must produce \
              MissingSpendRedeemer{{index:0}}, got: {errors:?}"
         );
@@ -8648,7 +8649,7 @@ mod tests {
         // Primary assertion: no false-positive MissingSpendRedeemer at index 1.
         let false_positive = errors
             .iter()
-            .any(|e| matches!(e, ValidationError::MissingSpendRedeemer { index: 1 }));
+            .any(|e| matches!(e, ValidationError::MissingSpendRedeemer { index: 1, .. }));
         assert!(
             !false_positive,
             "Issue #758 regression: native-script-locked input at sorted index 1 must NOT \
@@ -8658,7 +8659,7 @@ mod tests {
         // Secondary: the Plutus input at index 0 has its redeemer — no error there.
         let plutus_missing = errors
             .iter()
-            .any(|e| matches!(e, ValidationError::MissingSpendRedeemer { index: 0 }));
+            .any(|e| matches!(e, ValidationError::MissingSpendRedeemer { index: 0, .. }));
         assert!(
             !plutus_missing,
             "Plutus-script-locked input at sorted index 0 has Spend redeemer; must not error: \
