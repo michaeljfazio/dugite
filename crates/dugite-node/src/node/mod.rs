@@ -52,7 +52,6 @@ use crate::node::peer_connection::PeerConnection;
 use dugite_consensus::chain_fragment::ChainFragment;
 use dugite_consensus::praos::BlockIssuerInfo;
 use dugite_consensus::OuroborosPraos;
-use dugite_consensus::ValidationMode;
 use dugite_ledger::{BlockValidationMode, LedgerState};
 use dugite_mempool::{Mempool, MempoolConfig};
 use dugite_network::{Governor, GovernorConfig, PeerTargets, RollbackAnnouncement};
@@ -897,6 +896,19 @@ fn restore_utxo_store_at_open(ledger: &mut LedgerState) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// What a Praos header check needs from the ledger state at the block's parent
+/// (`Node::header_check_inputs`).
+pub(crate) struct HeaderCheckInputs {
+    /// The block header with the epoch nonce injected (the wire header has none).
+    header: dugite_primitives::block::BlockHeader,
+    issuer_info: Option<BlockIssuerInfo>,
+    overlay_ctx: Option<dugite_consensus::overlay::OverlayContext>,
+    /// The protocol major `ObsoleteNode` is judged against.
+    pv_major: u64,
+    /// The ledger tip's slot, the forecast base for the live path.
+    tip_slot: Option<dugite_primitives::time::SlotNo>,
 }
 
 /// Flatten a `LedgerState` into the primitive [`GovernanceSnapshot`] consumed
@@ -4204,28 +4216,20 @@ impl Node {
             return Ok(());
         }
 
-        // Reseed the consensus validator's opcert counters from the post-replay
+        // Reseed the consensus engine's opcert counters from the post-replay
         // ledger state.
         //
-        // During replay (both chunk-file and LSM paths) every block is applied
-        // with `BlockValidationMode::ApplyOnly`, which skips
-        // `validate_header_full` and therefore does NOT call
-        // `check_opcert_counter`. As a result `self.consensus.opcert_counters`
-        // stays frozen at the snapshot values while `ls.consensus.opcert_counters`
-        // is updated on every applied block via `compute_shelley_nonce`.
-        //
-        // Without this reseed, the live-block validation that follows uses the
-        // stale snapshot counters: a pool that rotated its opcert during the
-        // replayed range (counter M→N, N>M+1) appears to "over-increment" even
-        // though the intermediate block with counter M+1 was applied and accepted.
-        // The false-positive `CounterOverIncrementedOCERT` then marks the block
-        // invalid, poisons the entire downstream chain in the InvalidBlockCache,
-        // and stalls the node permanently (observed at preprod block 718744,
-        // slot 22975227: got=31, last_seen=29).
-        //
-        // Fix: take the per-pool max of (snapshot value, ledger post-replay value)
-        // for every pool, mirroring the `merge_opcert_counters_from_praos` logic
-        // already used in `replay_from_lsm`.
+        // Block validation does NOT read the engine's map: the live, fork-replay
+        // and stored-block header checks all judge a header against the parent
+        // state's counters (`ls.consensus.opcert_counters`, Haskell's
+        // `csCounters`; see `validate_header_with_chain_counters`). The engine's
+        // map is only the baseline the eager per-peer header path seeds its
+        // counters from (`seed_peer_counter_from_global`), and that path would
+        // otherwise start from the startup snapshot's values: a pool that rotated
+        // its opcert during the replayed range would look over-incremented (the
+        // preprod block 718744 case, got=31 last_seen=29), which the eager layer
+        // defers rather than rejects, but needlessly. So take the per-pool max of
+        // (engine value, ledger post-replay value).
         {
             let ls = self.ledger_state.read().await;
             let ledger_counters = &ls.consensus.opcert_counters;
@@ -7749,11 +7753,50 @@ impl Node {
         parent: &dugite_primitives::block::Point,
         reason: &str,
     ) {
-        let hash = block.header.header_hash;
-        if matches!(
+        let wrong_era = matches!(
             error,
             dugite_ledger::state::LedgerError::WrongBlockEra { .. }
-        ) {
+        );
+        self.reject_stored(block, cbor, wrong_era, parent, reason)
+            .await;
+    }
+
+    /// [`Self::reject_stored_block`] for a block whose HEADER failed validation
+    /// (`validate_stored_header`): same three-way split. A wrong era tag is
+    /// outside the header hash, so the copy is discarded and the hash never
+    /// cached; any other header failure (VRF, KES, opcert, leader, block
+    /// number) is a property of the block the hash names when the body is bound
+    /// to it, and the hash goes in the invalid cache, as Haskell's
+    /// `validateCandidate` does for `ExtValidationErrorHeader`.
+    pub(crate) async fn reject_stored_block_header(
+        &self,
+        block: &dugite_primitives::block::Block,
+        cbor: &[u8],
+        error: &dugite_consensus::ConsensusError,
+        parent: &dugite_primitives::block::Point,
+        reason: &str,
+    ) {
+        let wrong_era = matches!(error, dugite_consensus::ConsensusError::WrongEra(_));
+        // `reject_stored` counts a wrong era itself.
+        if !wrong_era {
+            self.metrics
+                .header_validation_failures_total
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.reject_stored(block, cbor, wrong_era, parent, reason)
+            .await;
+    }
+
+    async fn reject_stored(
+        &self,
+        block: &dugite_primitives::block::Block,
+        cbor: &[u8],
+        wrong_era: bool,
+        parent: &dugite_primitives::block::Point,
+        reason: &str,
+    ) {
+        let hash = block.header.header_hash;
+        if wrong_era {
             self.metrics
                 .header_validation_failures_total
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -7903,7 +7946,86 @@ impl Node {
         // Haskell `getCurrentSlot` (wall clock) for the future-block guard.
         let wall_clock_slot = self.current_wall_clock_slot().await;
         let ls = self.ledger_state.read().await;
+        let Some(inputs) = self.header_check_inputs(&ls, block, tip_is_byron_ebb)? else {
+            return Ok(());
+        };
+        let current_slot_for_check = wall_clock_slot
+            .or_else(|| ls.tip.point.slot())
+            .unwrap_or(block.slot());
+        // The opcert counters are the PARENT STATE's, as in Haskell (`csCounters`
+        // is in the chain-dependent state that is rolled back with the ledger,
+        // `Protocol/Praos.hs` L272, L489, L522-523): the engine's own map misses
+        // this node's forged and bridged blocks and keeps counters of abandoned
+        // forks. The ledger apply records the counter of an accepted block.
+        match self.consensus.validate_header_with_chain_counters(
+            &ls.consensus.opcert_counters,
+            &inputs.header,
+            current_slot_for_check,
+            inputs.issuer_info.as_ref(),
+            inputs.overlay_ctx.as_ref(),
+            self.consensus.strict_verification(),
+            Some(inputs.pv_major),
+            inputs.tip_slot,
+        ) {
+            Ok(()) => {
+                self.metrics
+                    .header_full_validations_total
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
 
+    /// Full header validation of a block read back from the VolatileDB (the
+    /// startup replay, the ledger gap bridge), against `ls`, which MUST be the
+    /// ledger state at the block's parent.
+    ///
+    /// Haskell validates the header of every block it applies for the first
+    /// time (`ApplyVal` runs `validateHeader` in `applyHelper`,
+    /// ouroboros-consensus 5.4.0.1 `Ledger/Extended.hs` L296-302), and
+    /// `initialChainSelection` applies the VolatileDB blocks that way
+    /// (`ChainSel.hs` L115-258, `validateCandidate` L1292-1350). The checks are
+    /// the live path's, from [`Self::header_check_inputs`]; the opcert counters
+    /// are the parent state's, and there is no clock or forecast check (see
+    /// `OuroborosPraos::validate_stored_header_full`). Nothing is written to the
+    /// consensus engine: the ledger apply that follows records the counter.
+    ///
+    /// `tip_is_byron_ebb` is [`Self::tip_is_byron_ebb_for`], looked up before
+    /// the ledger lock the caller holds was taken.
+    pub(crate) fn validate_stored_header(
+        &self,
+        ls: &LedgerState,
+        block: &dugite_primitives::block::Block,
+        tip_is_byron_ebb: bool,
+    ) -> Result<(), dugite_consensus::ConsensusError> {
+        let Some(inputs) = self.header_check_inputs(ls, block, tip_is_byron_ebb)? else {
+            return Ok(());
+        };
+        self.consensus.validate_stored_header_full(
+            &ls.consensus.opcert_counters,
+            &inputs.header,
+            inputs.issuer_info.as_ref(),
+            inputs.overlay_ctx.as_ref(),
+            Some(inputs.pv_major),
+        )?;
+        self.metrics
+            .header_full_validations_total
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Everything a header check needs from the ledger state at the block's
+    /// parent, and the checks that need no cryptography: era tag, block-number
+    /// continuity, envelope sizes. `Ok(None)` is a Byron block on a Byron
+    /// ledger, which has no Praos header crypto. Shared by the live path and the
+    /// stored-block path so the two cannot drift.
+    fn header_check_inputs(
+        &self,
+        ls: &LedgerState,
+        block: &dugite_primitives::block::Block,
+        tip_is_byron_ebb: bool,
+    ) -> Result<Option<HeaderCheckInputs>, dugite_consensus::ConsensusError> {
         // The block's era tag is attacker-controlled; the era comes from the
         // LEDGER (Haskell `HardForkEnvelopeErrWrongEra`). This runs BEFORE the
         // Byron early return: a peer-supplied `[0, ebb]` block on a Conway
@@ -7954,7 +8076,7 @@ impl Node {
         if !block.era.is_shelley_based()
             && (ls.tip.point == Point::Origin || !ls.era.is_shelley_based())
         {
-            return Ok(());
+            return Ok(None);
         }
 
         // Diagnostic: the block era against the era of the protocol version the
@@ -8070,32 +8192,18 @@ impl Node {
             )));
         }
 
-        let current_slot_for_check = wall_clock_slot
-            .or_else(|| ls.tip.point.slot())
-            .unwrap_or(block.slot());
         // `ObsoleteNode`'s protocol version is the header's own in TPraos eras
         // and the ticked ledger view's in Praos eras; see
         // `LedgerState::envelope_protocol_major` (#1331).
         let pv_major = ls.envelope_protocol_major(&block.header);
         let tip_slot = ls.tip.point.slot();
-
-        match self.consensus.validate_header_full(
-            &header_with_nonce,
-            current_slot_for_check,
-            issuer_info.as_ref(),
-            overlay_ctx.as_ref(),
-            ValidationMode::Full,
-            Some(pv_major),
+        Ok(Some(HeaderCheckInputs {
+            header: header_with_nonce,
+            issuer_info,
+            overlay_ctx,
+            pv_major,
             tip_slot,
-        ) {
-            Ok(()) => {
-                self.metrics
-                    .header_full_validations_total
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Ok(())
-            }
-            Err(e) => Err(e),
-        }
+        }))
     }
 
     /// Whether the ledger tip's block is a Byron EBB. Only asked when `block`
@@ -13091,6 +13199,8 @@ mod rollback_window_tests;
 mod start_point_tests;
 #[cfg(test)]
 mod startup_replay_tests;
+#[cfg(test)]
+mod stored_header_tests;
 #[cfg(test)]
 mod utxo_pairing_tests;
 

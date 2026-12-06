@@ -185,7 +185,7 @@ async fn crash_after_a_spend_replays_the_volatile_block() {
         )
         .expect("forge");
         let block = h.decode(&cbor).expect("decodes");
-        if h.node.validate_peer_header_full(&block).await.is_ok() {
+        if h.validate_strict(&block).await.is_ok() {
             spend_cbor = Some((slot, cbor));
             break;
         }

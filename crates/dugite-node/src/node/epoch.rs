@@ -512,10 +512,12 @@ impl Node {
             let mut ls = self.ledger_state.write().await;
             let epoch = ls.epoch.0;
 
-            // Copy opcert counters from consensus into ledger state for
-            // snapshot persistence. Consensus is the runtime owner; ledger
-            // state is the persistence vehicle.
-            ls.consensus.opcert_counters = self.consensus.opcert_counters().clone();
+            // The opcert counters in `ls.consensus` are the chain-dependent
+            // state, written by the ledger apply for every block and rolled
+            // back with the ledger; they are persisted as they are. They were
+            // once overwritten here from the consensus engine's map, which
+            // misses forged and bridged blocks and keeps counters of
+            // abandoned forks.
 
             // Do NOT clear DiffSeq here. `diff_seq` is the k-bounded UTxO
             // rollback window (bounded via `push_bounded(security_param)` in
@@ -657,7 +659,8 @@ impl Node {
         // mainnet, everything else Arc::clone).
         let req = {
             let mut ls = self.ledger_state.write().await;
-            ls.consensus.opcert_counters = self.consensus.opcert_counters().clone();
+            // (`ls.consensus.opcert_counters` is persisted as it is: see
+            // `save_ledger_snapshot`.)
             // Intentionally NOT clearing `ls.utxo.diff_seq` — it is the
             // k-bounded rollback window and must survive snapshot writes (see
             // `save_ledger_snapshot` for the full rationale). Clearing it here

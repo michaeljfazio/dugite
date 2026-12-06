@@ -64,6 +64,12 @@ pub(super) fn shelley_genesis_json(pv_major: u64, security_param: u64) -> String
 /// Real keys for one pool: Ed25519 cold key, VRF, Sum6Kes, and an opcert signed
 /// by the cold key.
 pub(super) fn pool_credentials() -> (BlockProducerCredentials, Hash32) {
+    pool_credentials_with_counter(0)
+}
+
+/// [`pool_credentials`] with the operational certificate's issue number
+/// `opcert_seq`: the same pool, VRF and KES keys, a differently signed opcert.
+pub(super) fn pool_credentials_with_counter(opcert_seq: u64) -> (BlockProducerCredentials, Hash32) {
     let cold_sk = PaymentSigningKey::from_bytes(&[0x11; 32]).expect("cold key");
     let cold_vkey = cold_sk.verification_key().to_bytes().to_vec();
     let pool_id = blake2b_224(&cold_vkey);
@@ -71,7 +77,7 @@ pub(super) fn pool_credentials() -> (BlockProducerCredentials, Hash32) {
     let vrf_kp = vrf::generate_vrf_keypair_from_secret(&[0x22; 32]);
     let (kes_sk, kes_pk) = kes::kes_keygen(&[0x33; 32]).expect("kes keygen");
 
-    let (opcert_seq, opcert_kes_period) = (0u64, 0u64);
+    let opcert_kes_period = 0u64;
     let signable =
         dugite_crypto::ocert::ocert_signable_bytes(&kes_pk, opcert_seq, opcert_kes_period);
     let sigma = cold_sk.sign(&signable);
@@ -277,7 +283,18 @@ impl Harness {
             };
             let mut snap = StakeSnapshot::empty(EpochNo(0));
             snap.pool_stake.insert(creds.pool_id, Lovelace(1_000_000));
+            // Back that stake with a delegation, as a real snapshot's is: a
+            // restarted node rebuilds `pool_stake` from `delegations` and
+            // `stake_distribution` (`recompute_snapshot_pool_stakes`), which
+            // would otherwise wipe the pool and leave it "unregistered" for
+            // the header check of the startup replay.
+            let backing = Hash32::from_bytes([0x77; 32]);
+            Arc::make_mut(&mut snap.delegations).insert(backing, creds.pool_id);
+            Arc::make_mut(&mut snap.stake_distribution).insert(backing, Lovelace(1_000_000));
             snap.pool_params = Arc::new(HashMap::from([(creds.pool_id, reg)]));
+            // Also `mark`, which a block of the NEXT epoch is judged by (the
+            // pre-rotation distribution, `issuer_view_for_slot`).
+            ls.epochs.snapshots.mark = Some(snap.clone());
             ls.epochs.snapshots.set = Some(snap);
         }
 
@@ -320,6 +337,10 @@ impl Harness {
         );
     }
 
+    pub(super) async fn ledger_epoch(&self) -> u64 {
+        self.node.ledger_state.read().await.epoch.0
+    }
+
     pub(super) async fn ledger_era(&self) -> Era {
         self.node.ledger_state.read().await.era
     }
@@ -332,7 +353,7 @@ impl Harness {
         self.node.chain_db.read().await.get_tip().point
     }
 
-    fn header_failures(&self) -> u64 {
+    pub(super) fn header_failures(&self) -> u64 {
         self.node
             .metrics
             .header_validation_failures_total
@@ -398,6 +419,21 @@ impl Harness {
         )
     }
 
+    /// `validate_peer_header_full` as a STRICT node runs it. The harness engine
+    /// is non-strict, which tolerates a failed leader proof or signature, so a
+    /// slot chosen with it may be one the pool did not lead; a block that is
+    /// going to be stored and replayed must be chosen with this.
+    pub(super) async fn validate_strict(
+        &mut self,
+        block: &Block,
+    ) -> Result<(), dugite_consensus::ConsensusError> {
+        let was_strict = self.node.consensus.strict_verification();
+        self.node.consensus.set_strict_verification(true);
+        let checked = self.node.validate_peer_header_full(block).await;
+        self.node.consensus.set_strict_verification(was_strict);
+        checked
+    }
+
     /// First slot at or after `from` where the pool is elected AND the honest
     /// block passes the node's full header validation, except the block-number
     /// continuity check against the ledger tip: the block may extend another
@@ -413,19 +449,37 @@ impl Harness {
         prev_hash: Hash32,
     ) -> (u64, Vec<u8>) {
         let mut last_err = String::new();
+        // The first slot a NON-strict engine accepts, kept as the answer when no
+        // slot passes a strict one (a fork whose parent the ledger is not on).
+        let mut lenient: Option<(u64, Vec<u8>)> = None;
         for slot in from..to {
             let cbor = self
                 .forge_at(era, pv_major, slot, block_no, prev_hash)
                 .await;
             let block = self.decode(&cbor).expect("honest block decodes");
             assert_eq!(block.era, era);
+            // A non-strict engine tolerates a failed leader proof or signature,
+            // so every slot would pass it. Prefer a slot a STRICT node accepts:
+            // the startup replay and the gap bridge judge stored blocks that
+            // way.
+            let was_strict = self.node.consensus.strict_verification();
             self.node.skip_block_no_check_for_test = true;
-            let checked = self.node.validate_peer_header_full(&block).await;
+            self.node.consensus.set_strict_verification(true);
+            let strict = self.node.validate_peer_header_full(&block).await;
+            self.node.consensus.set_strict_verification(false);
+            let loose = self.node.validate_peer_header_full(&block).await;
+            self.node.consensus.set_strict_verification(was_strict);
             self.node.skip_block_no_check_for_test = false;
-            match checked {
-                Ok(()) => return (slot, cbor),
-                Err(e) => last_err = e.to_string(),
+            match (strict, loose) {
+                (Ok(()), _) => return (slot, cbor),
+                (Err(_), Ok(())) => {
+                    lenient.get_or_insert((slot, cbor));
+                }
+                (Err(e), Err(_)) => last_err = e.to_string(),
             }
+        }
+        if let Some(found) = lenient {
+            return found;
         }
         panic!("pool was never elected in slots {from}..{to}; last error: {last_err}");
     }
