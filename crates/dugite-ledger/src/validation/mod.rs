@@ -1125,6 +1125,27 @@ pub enum ValidationError {
     NativeScriptFailed { hashes: Vec<String> },
     #[error("Witness signature verification failed for vkey: {0}")]
     InvalidWitnessSignature(String),
+    /// One witness whose Ed25519 signature does not verify against the body
+    /// hash: an element of Haskell's `InvalidWitnessesUTXOW (NonEmpty (VKey
+    /// Witness))` (Conway UTXOW tag 1). Haskell reports every failing key in ONE
+    /// failure, so the admission layer aggregates these; the three sort fields
+    /// carry what it needs to put them in Haskell's order without re-deriving
+    /// anything (`Shelley/Rules/Utxow.hs:404-418`, cardano-ledger 95b369053f):
+    /// the vkey witnesses first, by `Ord (WitVKey)` = (key hash, signature
+    /// hash), then the bootstrap witnesses, by `Ord BootstrapWitness` =
+    /// `bootstrapWitKeyHash`.
+    #[error("Witness signature verification failed (bootstrap={bootstrap}) for vkey {vkey:02x?}")]
+    InvalidWitnessKey {
+        /// The raw 32-byte Ed25519 key (`bwKey` for a bootstrap witness).
+        vkey: [u8; 32],
+        /// `witVKeyHash` (blake2b-224 of the key), or `bootstrapWitKeyHash`.
+        sort_key: [u8; 28],
+        /// blake2b-256 of the signature (the `Ord WitVKey` tie-break; zero for a
+        /// bootstrap witness, whose order has none).
+        tiebreak: [u8; 32],
+        /// `true` for a bootstrap (Byron) witness.
+        bootstrap: bool,
+    },
     #[error("Auxiliary data hash declared but no auxiliary data present")]
     AuxiliaryDataHashWithoutData,
     #[error("Auxiliary data present but no auxiliary data hash in tx body")]
@@ -1206,7 +1227,14 @@ pub enum ValidationError {
     #[error("phase-2 evaluator panic: {0}")]
     Phase2EvalPanic(String),
     #[error("Script-locked input at index {index} has no matching Spend redeemer")]
-    MissingSpendRedeemer { index: u32 },
+    MissingSpendRedeemer {
+        index: u32,
+        /// The script hash the input's payment credential names (the second half
+        /// of `MissingRedeemers`' element).
+        script_hash: String,
+        /// The spent input, `"<txid hex>#<index>"`: the `AsItem` half.
+        input: String,
+    },
     /// A script-locked withdrawal or Plutus minting policy has no matching
     /// redeemer of the required tag/index.
     ///
@@ -2846,6 +2874,7 @@ impl ValidationError {
             | Self::DuplicateInput(..)
             | Self::NativeScriptFailed { .. }
             | Self::InvalidWitnessSignature(..)
+            | Self::InvalidWitnessKey { .. }
             | Self::WrongNetworkInTxBody { .. }
             | Self::AuxiliaryDataHashWithoutData
             | Self::AuxiliaryDataWithoutHash

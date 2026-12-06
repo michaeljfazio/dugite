@@ -312,17 +312,200 @@ pub fn enrich_validation_errors(
         }
     }
 
+    // ── InvalidWitnessesUTXOW (UTXOW tag 1) ──
+    //
+    // `validateVerifiedWits` raises ONE `InvalidWitnessesUTXOW (NonEmpty (VKey))`
+    // over `failed <> failedBootstrap` (`Shelley/Rules/Utxow.hs:404-418`,
+    // cardano-ledger 95b369053f): the vkey witnesses in `Set WitVKey` order
+    // (key hash, then signature hash), then the bootstrap witnesses in
+    // `Set BootstrapWitness` order (`bootstrapWitKeyHash`). dugite raises one
+    // `InvalidWitnessKey` per failing witness, carrying those sort keys.
+    {
+        // (bootstrap, sort key, tie-break, vkey)
+        type BadWitness = (bool, [u8; 28], [u8; 32], [u8; 32]);
+        let mut bad: Vec<BadWitness> = Vec::new();
+        let mut idx: Vec<usize> = Vec::new();
+        for (i, e) in errors.iter().enumerate() {
+            if let VE::InvalidWitnessKey {
+                vkey,
+                sort_key,
+                tiebreak,
+                bootstrap,
+            } = e
+            {
+                bad.push((*bootstrap, *sort_key, *tiebreak, *vkey));
+                idx.push(i);
+            }
+        }
+        if !bad.is_empty() {
+            bad.sort();
+            // A `Set` holds one of two witnesses that compare equal.
+            bad.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1 && a.2 == b.2);
+            mapped.push(TxValidationError::InvalidWitnessesUTXOW {
+                vkeys: bad.iter().map(|(_, _, _, k)| hex::encode(k)).collect(),
+            });
+            for i in idx {
+                consumed[i] = true;
+            }
+        }
+    }
+
+    // ── MissingVKeyWitnessesUTXOW (UTXOW tag 2) / MissingScriptWitnessesUTXOW (tag 3) ──
+    //
+    // `validateNeededWitnesses` raises ONE `MissingVKeyWitnessesUTXOW` over
+    // `Set.difference needed provided` (`Shelley/Rules/Utxow.hs:431-434`), and
+    // `babbageMissingScripts` ONE `MissingScriptWitnessesUTXOW`
+    // (`Babbage/Rules/Utxow.hs:200-208`). dugite finds each missing hash while
+    // walking one source of need at a time (inputs, collateral, withdrawals,
+    // certificates, votes, required signers; for scripts also proposals), so the
+    // hashes are gathered back into the one set here. If ANY hash does not parse
+    // as 28 bytes (the Byron-root "unparseable" marker), the whole group is left
+    // to the per-error arm: a set missing a member would be a wrong report.
+    {
+        let mut vkey_idx: Vec<usize> = Vec::new();
+        let mut vkey_hashes: Vec<String> = Vec::new();
+        let mut vkey_ok = true;
+        let mut script_idx: Vec<usize> = Vec::new();
+        let mut script_hashes: Vec<String> = Vec::new();
+        let mut script_ok = true;
+        for (i, e) in errors.iter().enumerate() {
+            match e {
+                // `reqSignerHashes` is a 32-byte-wide padding of a 28-byte hash.
+                VE::MissingRequiredSigner(h) => {
+                    vkey_idx.push(i);
+                    match h.get(..56).filter(|_| h.len() == 56 || h.len() == 64) {
+                        Some(h28) if hex::decode(h28).is_ok() => vkey_hashes.push(h28.to_string()),
+                        _ => vkey_ok = false,
+                    }
+                }
+                VE::MissingInputWitness(h)
+                | VE::MissingCertificateWitness(h)
+                | VE::MissingWithdrawalWitness(h) => {
+                    vkey_idx.push(i);
+                    if h.len() == 56 && hex::decode(h).is_ok() {
+                        vkey_hashes.push(h.clone());
+                    } else {
+                        vkey_ok = false;
+                    }
+                }
+                VE::MissingScriptWitness(h)
+                | VE::MissingCertificateScriptWitness(h)
+                | VE::MissingWithdrawalScriptWitness(h) => {
+                    script_idx.push(i);
+                    if h.len() == 56 && hex::decode(h).is_ok() {
+                        script_hashes.push(h.clone());
+                    } else {
+                        script_ok = false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !vkey_idx.is_empty() && vkey_ok {
+            mapped.push(TxValidationError::MissingVKeyWitnessesUTXOW {
+                key_hashes: vkey_hashes,
+            });
+            for i in vkey_idx {
+                consumed[i] = true;
+            }
+        }
+        if !script_idx.is_empty() && script_ok {
+            mapped.push(TxValidationError::MissingScriptWitnessesUTXOW { script_hashes });
+            for i in script_idx {
+                consumed[i] = true;
+            }
+        }
+    }
+
+    // ── MissingTxBodyMetadataHash (UTXOW tag 5) / MissingTxMetadata (tag 6) ──
+    //
+    // `validateMetadata` (`Shelley/Rules/Utxow.hs:438-451`): auxiliary data with
+    // no body hash fails `MissingTxBodyMetadataHash (hashTxAuxData md)`, a body
+    // hash with no auxiliary data fails `MissingTxMetadata mdh`. The first needs
+    // the hash of the auxiliary data's ORIGINAL bytes; with none kept (a locally
+    // built transaction) it is left generic rather than hashed over a re-encode.
+    for (i, e) in errors.iter().enumerate() {
+        match e {
+            VE::AuxiliaryDataWithoutHash => {
+                if let Some(raw) = tx
+                    .auxiliary_data
+                    .as_ref()
+                    .and_then(|a| a.raw_cbor.as_deref())
+                {
+                    mapped.push(TxValidationError::MissingTxBodyMetadataHashUTXOW {
+                        hash: dugite_primitives::hash::blake2b_256(raw).to_hex(),
+                    });
+                    consumed[i] = true;
+                }
+            }
+            VE::AuxiliaryDataHashWithoutData => {
+                if let Some(declared) = tx.body.auxiliary_data_hash.as_ref() {
+                    mapped.push(TxValidationError::MissingTxMetadataUTXOW {
+                        hash: declared.to_hex(),
+                    });
+                    consumed[i] = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ── ExtraRedeemersUTXOW (UTXOW tag 15) ──
+    //
+    // `hasExactSetOfRedeemers` raises ONE `ExtraRedeemers (NonEmpty (PlutusPurpose
+    // AsIx))` over every supplied redeemer that no needed script answers, in
+    // `Map.keys` order of the redeemers (`Alonzo/Rules/Utxow.hs:251-274`,
+    // cardano-ledger 95b369053f): `Ord (ConwayPlutusPurpose AsIx)`, i.e. spending,
+    // minting, certifying, rewarding, voting, proposing, each by index. A redeemer
+    // that points at nothing at all (index past the end) is just an extra redeemer:
+    // Haskell has no separate predicate for it, so dugite's out-of-range check and
+    // its extra-redeemer check describe the SAME redeemer and are merged here.
+    // An unknown purpose name (Dijkstra's guarding) abandons the aggregate.
+    {
+        let mut purposes: Vec<(u8, u32)> = Vec::new();
+        let mut idx: Vec<usize> = Vec::new();
+        let mut ok = true;
+        for (i, e) in errors.iter().enumerate() {
+            let (tag, index) = match e {
+                VE::ExtraRedeemer { tag, index } => (tag, *index),
+                VE::RedeemerIndexOutOfRange { tag, index, .. } => (tag, *index),
+                _ => continue,
+            };
+            idx.push(i);
+            match redeemer_tag_to_wire(tag) {
+                Some(t) => purposes.push((t, index)),
+                None => ok = false,
+            }
+        }
+        if !idx.is_empty() && ok {
+            purposes.sort_unstable();
+            purposes.dedup();
+            mapped.push(TxValidationError::ExtraRedeemersUTXOW { purposes });
+            for i in idx {
+                consumed[i] = true;
+            }
+        }
+    }
+
     // ── MissingRedeemersUTXOW (UTXOW tag 10) ──
     //
     // Haskell raises ONE `MissingRedeemers (NonEmpty (PlutusPurpose AsItem era,
-    // ScriptHash))` carrying every missing purpose; dugite raises one
-    // `MissingRedeemer` per purpose, so they aggregate into a single frame.
+    // ScriptHash))` carrying every missing purpose; dugite raises one error per
+    // purpose, so they aggregate into a single frame.
     //
-    // The ScriptHash now travels on the ValidationError itself (#1025) — every
-    // raise site already had it. The ITEM is re-derived here by (tag, index)
-    // using the SAME ordering the raise site indexed by, which is documented at
-    // each site in `dugite_ledger::validation::collateral`:
+    // ORDER: `hasExactSetOfRedeemers` (`Alonzo/Rules/Utxow.hs:251-274`,
+    // cardano-ledger 95b369053f) keeps `scriptsNeeded`'s own order, and
+    // `getConwayScriptsNeeded` (`Conway/UTxO.hs:62-73`) is spending, withdrawing,
+    // certifying, minting, voting, proposing, each by its index. dugite raises
+    // them in a different order (minting before certifying), so the entries are
+    // sorted by (purpose rank, index) here.
     //
+    // The ScriptHash travels on the ValidationError itself — every raise site
+    // already had it. The ITEM is re-derived here by (tag, index) using the SAME
+    // ordering the raise site indexed by, which is documented at each site in
+    // `dugite_ledger::validation::collateral`:
+    //
+    //   Spend   the spent input, carried on the error
     //   Mint    `body.mint.keys().enumerate()`                 (BTreeMap order)
     //   Cert    raw positional index into `body.certificates`
     //   Reward  `ledger_ordered_withdrawal_accounts(&body.withdrawals)` (AccountAddress order)
@@ -338,56 +521,96 @@ pub fn enrich_validation_errors(
         let missing_redeemer_idx: Vec<usize> = errors
             .iter()
             .enumerate()
-            .filter_map(|(i, e)| matches!(e, VE::MissingRedeemer { .. }).then_some(i))
+            .filter_map(|(i, e)| {
+                matches!(
+                    e,
+                    VE::MissingRedeemer { .. } | VE::MissingSpendRedeemer { .. }
+                )
+                .then_some(i)
+            })
             .collect();
         if !missing_redeemer_idx.is_empty() {
-            let mut entries: Vec<(dugite_network::PlutusPurposeItem, String)> = Vec::new();
+            type Entry = (u8, u32, dugite_network::PlutusPurposeItem, String);
+            let mut entries: Vec<Entry> = Vec::new();
             let mut all_resolved = true;
             for &i in &missing_redeemer_idx {
-                let VE::MissingRedeemer {
-                    tag,
-                    index,
-                    script_hash,
-                } = &errors[i]
-                else {
-                    unreachable!("filtered above")
-                };
-                let ix = *index as usize;
-                let item =
-                    match tag.as_str() {
-                        "Mint" => tx.body.mint.keys().nth(ix).map(|p| {
-                            dugite_network::PlutusPurposeItem::Minting {
-                                policy_id: p.to_hex(),
-                            }
-                        }),
-                        "Cert" => tx.body.certificates.get(ix).map(|c| {
-                            dugite_network::PlutusPurposeItem::Certifying(Box::new(c.clone()))
-                        }),
-                        "Reward" => {
-                            dugite_primitives::redeemer_order::ledger_ordered_withdrawal_accounts(
+                let resolved = match &errors[i] {
+                    VE::MissingSpendRedeemer {
+                        index,
+                        script_hash,
+                        input,
+                    } => Some((
+                        0u8,
+                        *index,
+                        dugite_network::PlutusPurposeItem::Spending {
+                            tx_in: input.clone(),
+                        },
+                        script_hash.clone(),
+                    )),
+                    VE::MissingRedeemer {
+                        tag,
+                        index,
+                        script_hash,
+                    } => {
+                        let ix = *index as usize;
+                        let rank_item = match tag.as_str() {
+                            "Reward" => dugite_primitives::redeemer_order::ledger_ordered_withdrawal_accounts(
                                 &tx.body.withdrawals,
                             )
                             .get(ix)
                             .map(|a| {
-                                dugite_network::PlutusPurposeItem::Withdrawing {
-                                    account: hex::encode(a.as_slice()),
-                                }
-                            })
-                        }
-                        "Vote" => dugite_primitives::redeemer_order::ledger_ordered_voters(
-                            &tx.body.voting_procedures,
-                        )
-                        .get(ix)
-                        .map(|v| dugite_network::PlutusPurposeItem::Voting(Box::new((*v).clone()))),
-                        "Propose" => tx.body.proposal_procedures.get(ix).map(|p| {
-                            dugite_network::PlutusPurposeItem::Proposing(Box::new(p.clone()))
-                        }),
-                        // No `Spend` arm: the missing-redeemer check never raises
-                        // one. An unrecognised tag must NOT be guessed at.
-                        _ => None,
-                    };
-                match item {
-                    Some(item) => entries.push((item, script_hash.clone())),
+                                (
+                                    1u8,
+                                    dugite_network::PlutusPurposeItem::Withdrawing {
+                                        account: hex::encode(a.as_slice()),
+                                    },
+                                )
+                            }),
+                            "Cert" => tx.body.certificates.get(ix).map(|c| {
+                                (
+                                    2u8,
+                                    dugite_network::PlutusPurposeItem::Certifying(Box::new(
+                                        c.clone(),
+                                    )),
+                                )
+                            }),
+                            "Mint" => tx.body.mint.keys().nth(ix).map(|p| {
+                                (
+                                    3u8,
+                                    dugite_network::PlutusPurposeItem::Minting {
+                                        policy_id: p.to_hex(),
+                                    },
+                                )
+                            }),
+                            "Vote" => dugite_primitives::redeemer_order::ledger_ordered_voters(
+                                &tx.body.voting_procedures,
+                            )
+                            .get(ix)
+                            .map(|v| {
+                                (
+                                    4u8,
+                                    dugite_network::PlutusPurposeItem::Voting(Box::new(
+                                        (*v).clone(),
+                                    )),
+                                )
+                            }),
+                            "Propose" => tx.body.proposal_procedures.get(ix).map(|p| {
+                                (
+                                    5u8,
+                                    dugite_network::PlutusPurposeItem::Proposing(Box::new(
+                                        p.clone(),
+                                    )),
+                                )
+                            }),
+                            // An unrecognised tag must NOT be guessed at.
+                            _ => None,
+                        };
+                        rank_item.map(|(rank, item)| (rank, *index, item, script_hash.clone()))
+                    }
+                    _ => unreachable!("filtered above"),
+                };
+                match resolved {
+                    Some(entry) => entries.push(entry),
                     None => {
                         all_resolved = false;
                         break;
@@ -395,7 +618,13 @@ pub fn enrich_validation_errors(
                 }
             }
             if all_resolved && !entries.is_empty() {
-                mapped.push(TxValidationError::MissingRedeemersUTXOW { entries });
+                entries.sort_by_key(|(rank, index, _, _)| (*rank, *index));
+                mapped.push(TxValidationError::MissingRedeemersUTXOW {
+                    entries: entries
+                        .into_iter()
+                        .map(|(_, _, item, sh)| (item, sh))
+                        .collect(),
+                });
                 for &i in &missing_redeemer_idx {
                     consumed[i] = true;
                 }
@@ -493,6 +722,10 @@ pub fn enrich_validation_errors(
 /// available, so the caller can fall back to leaving the occurrence
 /// generic instead of shipping a wrong set.
 fn supplied_datum_hashes(tx: &dugite_primitives::transaction::Transaction) -> Option<Vec<String>> {
+    // No datums supplied: the set is empty, whatever raw bytes were kept.
+    if tx.witness_set.plutus_data.is_empty() {
+        return Some(Vec::new());
+    }
     let spans = tx
         .witness_set
         .raw_plutus_data_cbor
@@ -713,6 +946,11 @@ pub fn convert_validation_error(
             script_hashes: hashes,
         },
         VE::InvalidWitnessSignature(vkey) => TxValidationError::InvalidWitnessSignature { vkey },
+        // Always aggregated into one failure by `enrich_validation_errors`; this is
+        // the standalone mapping for a caller that converts one error at a time.
+        VE::InvalidWitnessKey { vkey, .. } => TxValidationError::InvalidWitnessesUTXOW {
+            vkeys: vec![hex::encode(vkey)],
+        },
         VE::WrongNetworkInTxBody { expected, supplied } => {
             TxValidationError::WrongNetworkInTxBody {
                 expected: network_id_to_wire(expected),
@@ -757,7 +995,7 @@ pub fn convert_validation_error(
         // CEK panic: rejected at admission (reject-by-default), surfaced to
         // the client as a script failure (#733 correction 3).
         VE::Phase2EvalPanic(reason) => TxValidationError::ScriptFailed { reason },
-        VE::MissingSpendRedeemer { index } => TxValidationError::MissingSpendRedeemer { index },
+        VE::MissingSpendRedeemer { index, .. } => TxValidationError::MissingSpendRedeemer { index },
         VE::RedeemerIndexOutOfRange { tag, index, max } => {
             TxValidationError::RedeemerIndexOutOfRange { tag, index, max: max as u32 }
         }
@@ -2417,11 +2655,34 @@ mod tests {
     /// occurrence falls through to the generic arm.
     #[test]
     fn enrich_missing_datum_witness_falls_back_without_raw_spans() {
-        let tx = minimal_tx(dugite_primitives::transaction::TransactionBody::default());
+        let mut tx = minimal_tx(dugite_primitives::transaction::TransactionBody::default());
+        // A datum IS supplied, but its original bytes were not kept.
+        tx.witness_set
+            .plutus_data
+            .push(dugite_primitives::transaction::PlutusData::Integer(
+                1.into(),
+            ));
         let errors = vec![VE::MissingDatumWitness("11".repeat(32))];
         let mapped = enrich_validation_errors(errors, &tx, &EmptyUtxo, 10);
         assert_eq!(mapped.len(), 1);
         assert!(matches!(&mapped[0], TxValidationError::ScriptFailed { .. }));
+    }
+
+    /// No datum at all in the witness set is a fact, not a missing derivation: the
+    /// "received data hashes" half of `MissingRequiredDatums` is the EMPTY set.
+    /// (Left generic before, so a transaction that supplied no datums — the common
+    /// way to omit a needed one — never got the typed failure.)
+    #[test]
+    fn enrich_missing_datum_witness_with_no_datums_has_an_empty_provided_set() {
+        let tx = minimal_tx(dugite_primitives::transaction::TransactionBody::default());
+        let errors = vec![VE::MissingDatumWitness("11".repeat(32))];
+        let mapped = enrich_validation_errors(errors, &tx, &EmptyUtxo, 10);
+        assert_eq!(mapped.len(), 1);
+        let TxValidationError::MissingRequiredDatumsUTXOW { missing, provided } = &mapped[0] else {
+            panic!("expected MissingRequiredDatumsUTXOW, got {:?}", mapped[0]);
+        };
+        assert_eq!(missing, &vec!["11".repeat(32)]);
+        assert!(provided.is_empty());
     }
 
     /// `NotAllowedSupplementalDatumsUTXOW`'s second field never needs a raw
@@ -2914,5 +3175,248 @@ mod tests {
             "Vote index 1 is the second script DRep, got {:?}",
             entries[1].0
         );
+    }
+
+    // ══ UTXOW aggregation: one Haskell failure per predicate ═══════════════
+
+    fn aux_data(raw_cbor: Option<Vec<u8>>) -> dugite_primitives::transaction::AuxiliaryData {
+        dugite_primitives::transaction::AuxiliaryData {
+            metadata: Default::default(),
+            native_scripts: vec![],
+            plutus_v1_scripts: vec![],
+            plutus_v2_scripts: vec![],
+            plutus_v3_scripts: vec![],
+            raw_cbor,
+        }
+    }
+
+    fn bad_witness(vkey: u8, sort_key: u8, tiebreak: u8, bootstrap: bool) -> VE {
+        VE::InvalidWitnessKey {
+            vkey: [vkey; 32],
+            sort_key: [sort_key; 28],
+            tiebreak: [tiebreak; 32],
+            bootstrap,
+        }
+    }
+
+    /// `validateVerifiedWits` reports `failed <> failedBootstrap`: the vkey witnesses by
+    /// `Ord WitVKey` (key hash, then signature hash), then the bootstrap witnesses by
+    /// `bootstrapWitKeyHash` — ONE failure, whatever order dugite found them in.
+    /// (cardano-ledger 95b369053f, `Shelley/Rules/Utxow.hs:404-418`.)
+    #[test]
+    fn enrich_invalid_witnesses_is_one_failure_vkeys_then_bootstrap_each_sorted() {
+        let tx = minimal_tx(dugite_primitives::transaction::TransactionBody::default());
+        let errors = vec![
+            bad_witness(0xb0, 0x01, 0, true),
+            bad_witness(0xa2, 0x09, 0, false),
+            bad_witness(0xa1, 0x02, 0, false),
+            // same key hash as 0xa1: ordered by the signature hash
+            bad_witness(0xa1, 0x02, 0, false),
+        ];
+        let mapped = enrich_validation_errors(errors, &tx, &EmptyUtxo, 10);
+        assert_eq!(mapped.len(), 1, "one InvalidWitnessesUTXOW: {mapped:?}");
+        let TxValidationError::InvalidWitnessesUTXOW { vkeys } = &mapped[0] else {
+            panic!("expected InvalidWitnessesUTXOW, got {:?}", mapped[0]);
+        };
+        assert_eq!(
+            vkeys,
+            &vec![
+                hex::encode([0xa1u8; 32]),
+                hex::encode([0xa2u8; 32]),
+                hex::encode([0xb0u8; 32])
+            ],
+            "vkey witnesses by key hash (a duplicate once), then bootstrap"
+        );
+    }
+
+    /// One `MissingVKeyWitnessesUTXOW` over inputs, certificates, withdrawals and required
+    /// signers together (`Set.difference needed provided`,
+    /// `Shelley/Rules/Utxow.hs:431-434`); a required signer's 32-byte padded hash is cut to
+    /// its 28 bytes.
+    #[test]
+    fn enrich_missing_vkey_witnesses_merges_every_source_of_need() {
+        let tx = minimal_tx(dugite_primitives::transaction::TransactionBody::default());
+        let errors = vec![
+            VE::MissingInputWitness("22".repeat(28)),
+            VE::MissingRequiredSigner(format!("{}{}", "11".repeat(28), "00".repeat(4))),
+            VE::MissingCertificateWitness("22".repeat(28)),
+            VE::MissingWithdrawalWitness("33".repeat(28)),
+        ];
+        let mapped = enrich_validation_errors(errors, &tx, &EmptyUtxo, 10);
+        assert_eq!(mapped.len(), 1, "{mapped:?}");
+        let TxValidationError::MissingVKeyWitnessesUTXOW { key_hashes } = &mapped[0] else {
+            panic!("expected MissingVKeyWitnessesUTXOW, got {:?}", mapped[0]);
+        };
+        let mut got = key_hashes.clone();
+        got.sort();
+        got.dedup();
+        assert_eq!(got, vec!["11".repeat(28), "22".repeat(28), "33".repeat(28)]);
+    }
+
+    /// A Byron-root "unparseable" marker is not a 28-byte hash: the set would be a member
+    /// short, so every member stays on its own typed arm instead.
+    #[test]
+    fn enrich_missing_vkey_witnesses_is_abandoned_when_a_member_is_unparseable() {
+        let tx = minimal_tx(dugite_primitives::transaction::TransactionBody::default());
+        let errors = vec![
+            VE::MissingInputWitness("22".repeat(28)),
+            VE::MissingInputWitness("unparseable-byron-address:00".to_string()),
+        ];
+        let mapped = enrich_validation_errors(errors, &tx, &EmptyUtxo, 10);
+        assert_eq!(mapped.len(), 2);
+        assert!(mapped
+            .iter()
+            .all(|m| matches!(m, TxValidationError::MissingInputWitness { .. })));
+    }
+
+    #[test]
+    fn enrich_missing_script_witnesses_merges_inputs_certificates_and_withdrawals() {
+        let tx = minimal_tx(dugite_primitives::transaction::TransactionBody::default());
+        let errors = vec![
+            VE::MissingScriptWitness("aa".repeat(28)),
+            VE::MissingCertificateScriptWitness("bb".repeat(28)),
+            VE::MissingWithdrawalScriptWitness("aa".repeat(28)),
+        ];
+        let mapped = enrich_validation_errors(errors, &tx, &EmptyUtxo, 10);
+        assert_eq!(mapped.len(), 1, "{mapped:?}");
+        assert!(matches!(
+            &mapped[0],
+            TxValidationError::MissingScriptWitnessesUTXOW { script_hashes } if script_hashes.len() == 3
+        ));
+    }
+
+    /// `getConwayScriptsNeeded` lists spending, withdrawing, certifying, minting, voting,
+    /// proposing (`Conway/UTxO.hs:62-73`), and `hasExactSetOfRedeemers` keeps that order for
+    /// `MissingRedeemers` (`Alonzo/Rules/Utxow.hs:258-274`). dugite raises minting BEFORE
+    /// certifying and the spend half as its own error; the one frame must follow Haskell.
+    #[test]
+    fn enrich_missing_redeemers_puts_the_spend_first_and_certifying_before_minting() {
+        use dugite_network::PlutusPurposeItem;
+        use dugite_primitives::transaction::{Certificate, TransactionInput};
+
+        let mut body = dugite_primitives::transaction::TransactionBody::default();
+        body.certificates.push(Certificate::StakeRegistration(
+            dugite_primitives::credentials::Credential::Script(
+                dugite_primitives::hash::Hash28::from_bytes([0xc1; 28]),
+            ),
+        ));
+        body.mint.insert(
+            dugite_primitives::hash::Hash28::from_bytes([0xa7; 28]),
+            Default::default(),
+        );
+        body.inputs.push(TransactionInput {
+            transaction_id: Hash32::from_bytes([0x44; 32]),
+            index: 1,
+        });
+        let tx = minimal_tx(body);
+        let errors = vec![
+            VE::MissingRedeemer {
+                tag: "Mint".into(),
+                index: 0,
+                script_hash: "a7".repeat(28),
+            },
+            VE::MissingRedeemer {
+                tag: "Cert".into(),
+                index: 0,
+                script_hash: "c1".repeat(28),
+            },
+            VE::MissingSpendRedeemer {
+                index: 0,
+                script_hash: "99".repeat(28),
+                input: format!("{}#1", "44".repeat(32)),
+            },
+        ];
+        let mapped = enrich_validation_errors(errors, &tx, &EmptyUtxo, 10);
+        assert_eq!(mapped.len(), 1, "{mapped:?}");
+        let TxValidationError::MissingRedeemersUTXOW { entries } = &mapped[0] else {
+            panic!("expected MissingRedeemersUTXOW, got {:?}", mapped[0]);
+        };
+        let kinds: Vec<&str> = entries
+            .iter()
+            .map(|(p, _)| match p {
+                PlutusPurposeItem::Spending { .. } => "spend",
+                PlutusPurposeItem::Certifying(_) => "cert",
+                PlutusPurposeItem::Minting { .. } => "mint",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(kinds, ["spend", "cert", "mint"]);
+        assert!(
+            matches!(&entries[0].0, PlutusPurposeItem::Spending { tx_in }
+            if *tx_in == format!("{}#1", "44".repeat(32)))
+        );
+        assert_eq!(entries[0].1, "99".repeat(28));
+    }
+
+    /// An out-of-range redeemer is just an extra redeemer in Haskell: no separate
+    /// predicate exists, so dugite's two checks about the SAME redeemer become ONE
+    /// `ExtraRedeemers` list in `Map.keys` order (`Alonzo/Rules/Utxow.hs:251-274`).
+    #[test]
+    fn enrich_extra_redeemers_merges_out_of_range_and_extra_into_one_ordered_list() {
+        let tx = minimal_tx(dugite_primitives::transaction::TransactionBody::default());
+        let errors = vec![
+            VE::ExtraRedeemer {
+                tag: "Mint".into(),
+                index: 0,
+            },
+            VE::RedeemerIndexOutOfRange {
+                tag: "Spend".into(),
+                index: 5,
+                max: 1,
+            },
+            VE::ExtraRedeemer {
+                tag: "Spend".into(),
+                index: 5,
+            },
+            VE::ExtraRedeemer {
+                tag: "Spend".into(),
+                index: 2,
+            },
+        ];
+        let mapped = enrich_validation_errors(errors, &tx, &EmptyUtxo, 10);
+        assert_eq!(mapped.len(), 1, "{mapped:?}");
+        let TxValidationError::ExtraRedeemersUTXOW { purposes } = &mapped[0] else {
+            panic!("expected ExtraRedeemersUTXOW, got {:?}", mapped[0]);
+        };
+        // spending (0) by index, then minting (1)
+        assert_eq!(purposes, &vec![(0u8, 2u32), (0, 5), (1, 0)]);
+    }
+
+    /// `validateMetadata` (`Shelley/Rules/Utxow.hs:438-451`): auxiliary data with no body
+    /// hash is `MissingTxBodyMetadataHash (hashTxAuxData md)`; a body hash with no data is
+    /// `MissingTxMetadata mdh`.
+    #[test]
+    fn enrich_metadata_failures_carry_their_hashes() {
+        let body = dugite_primitives::transaction::TransactionBody {
+            auxiliary_data_hash: Some(Hash32::from_bytes([0x77; 32])),
+            ..Default::default()
+        };
+        let tx = minimal_tx(body);
+        let mapped =
+            enrich_validation_errors(vec![VE::AuxiliaryDataHashWithoutData], &tx, &EmptyUtxo, 10);
+        assert!(matches!(
+            &mapped[..],
+            [TxValidationError::MissingTxMetadataUTXOW { hash }] if *hash == "77".repeat(32)
+        ));
+
+        let mut tx = minimal_tx(dugite_primitives::transaction::TransactionBody::default());
+        tx.auxiliary_data = Some(aux_data(Some(vec![0xa0])));
+        let mapped =
+            enrich_validation_errors(vec![VE::AuxiliaryDataWithoutHash], &tx, &EmptyUtxo, 10);
+        let want = dugite_primitives::hash::blake2b_256(&[0xa0]).to_hex();
+        assert!(matches!(
+            &mapped[..],
+            [TxValidationError::MissingTxBodyMetadataHashUTXOW { hash }] if *hash == want
+        ));
+
+        // No kept bytes: never hash a re-encoding.
+        let mut tx = minimal_tx(dugite_primitives::transaction::TransactionBody::default());
+        tx.auxiliary_data = Some(aux_data(None));
+        let mapped =
+            enrich_validation_errors(vec![VE::AuxiliaryDataWithoutHash], &tx, &EmptyUtxo, 10);
+        assert!(matches!(
+            &mapped[..],
+            [TxValidationError::AuxiliaryDataWithoutHash]
+        ));
     }
 }

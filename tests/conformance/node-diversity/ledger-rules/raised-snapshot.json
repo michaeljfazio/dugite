@@ -230,8 +230,7 @@
     "ConwayUtxowFailure/UtxoFailure/InsufficientCollateral [1, 0, 12] -> InsufficientCollateral"
   ],
   "00076": [
-    "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
-    "ledger failures: InvalidWitnessSignature"
+    "ConwayUtxowFailure/InvalidWitnessesUTXOW [1, 1] -> InvalidWitnessesUTXOW"
   ],
   "00077": [
     "decoding-failure: CBOR decoding error: signature: 63 bytes, decodeFixedSized needs exactly 64"
@@ -240,8 +239,7 @@
     "decoding-failure: CBOR decoding error: vkey: 31 bytes, decodeFixedSized needs exactly 32"
   ],
   "00079": [
-    "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
-    "ledger failures: InvalidWitnessSignature"
+    "ConwayUtxowFailure/InvalidWitnessesUTXOW [1, 1] -> InvalidWitnessesUTXOW"
   ],
   "00080": [
     "decoding-failure: CBOR decoding error: signature: 63 bytes, decodeFixedSized needs exactly 64"
@@ -250,19 +248,16 @@
     "ConwayUtxowFailure/UtxoFailure/MaxTxSizeUTxO [1, 0, 3] -> MaxTxSizeUTxO"
   ],
   "00082": [
-    "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"AuxiliaryDataWithoutHash: auxiliary data present but no hash in tx body\")",
-    "ledger failures: AuxiliaryDataWithoutHash"
+    "ConwayUtxowFailure/MissingTxBodyMetadataHash [1, 5] -> MissingTxBodyMetadataHash"
   ],
   "00083": [
-    "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"AuxiliaryDataHashWithoutData: metadata hash declared but no auxiliary data\")",
-    "ledger failures: AuxiliaryDataHashWithoutData"
+    "ConwayUtxowFailure/MissingTxMetadata [1, 6] -> MissingTxMetadata"
   ],
   "00084": [
     "ConwayUtxowFailure/MissingVKeyWitnessesUTXOW [1, 2] -> MissingVerificationKeyWitnessesUTXOW"
   ],
   "00085": [
-    "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
-    "ledger failures: MissingRequiredSigner"
+    "ConwayUtxowFailure/MissingVKeyWitnessesUTXOW [1, 2] -> MissingVerificationKeyWitnessesUTXOW"
   ],
   "00086": [
     "ConwayUtxowFailure/MissingVKeyWitnessesUTXOW [1, 2] -> MissingVerificationKeyWitnessesUTXOW"
@@ -315,11 +310,9 @@
   ],
   "00102": [
     "ConwayUtxowFailure/MissingScriptWitnessesUTXOW [1, 3] -> MissingScriptWitnessesUTXOW",
-    "ConwayUtxowFailure/MissingScriptWitnessesUTXOW [1, 3] -> MissingScriptWitnessesUTXOW",
     "ConwayCertsFailure/CertFailure/DelegFailure/StakeKeyNotRegisteredDELEG [2, 1, 1, 3] -> StakeKeyNotRegistered|StakeCredentialInvalidPoolDelegation"
   ],
   "00103": [
-    "ConwayUtxowFailure/MissingScriptWitnessesUTXOW [1, 3] -> MissingScriptWitnessesUTXOW",
     "ConwayUtxowFailure/MissingScriptWitnessesUTXOW [1, 3] -> MissingScriptWitnessesUTXOW",
     "ConwayCertsFailure/CertFailure/DelegFailure/StakeKeyNotRegisteredDELEG [2, 1, 1, 3] -> StakeKeyNotRegistered|StakeCredentialInvalidPoolDelegation"
   ],
@@ -921,12 +914,10 @@
     "ledger failures: MultiAssetNotConserved"
   ],
   "00303": [
-    "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
-    "ledger failures: InvalidWitnessSignature"
+    "ConwayUtxowFailure/InvalidWitnessesUTXOW [1, 1] -> InvalidWitnessesUTXOW"
   ],
   "00304": [
-    "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
-    "ledger failures: InvalidWitnessSignature"
+    "ConwayUtxowFailure/InvalidWitnessesUTXOW [1, 1] -> InvalidWitnessesUTXOW"
   ],
   "00305": [
     "ConwayUtxowFailure/UtxoFailure/ValueNotConservedUTxO [1, 0, 6] -> ValueNotConservedUTxO",
@@ -981,21 +972,17 @@
     "ConwayUtxowFailure/MissingVKeyWitnessesUTXOW [1, 2] -> MissingVerificationKeyWitnessesUTXOW"
   ],
   "00319": [
-    "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
-    "ledger failures: MissingSpendRedeemer"
+    "ConwayUtxowFailure/MissingRedeemers [1, 10] -> MissingRedeemers"
   ],
   "00320": [
-    "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
-    "ledger failures: MissingDatumWitness"
+    "ConwayUtxowFailure/MissingRequiredDatums [1, 11] -> MissingRequiredDatums"
   ],
   "00321": [
     "ConwayUtxowFailure/NotAllowedSupplementalDatums [1, 12] -> NotAllowedSupplementalDatums"
   ],
   "00322": [
-    "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
-    "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
     "ConwayUtxowFailure/ExtraRedeemers [1, 15] -> ExtraRedeemers",
-    "ledger failures: RedeemerIndexOutOfRange, MissingSpendRedeemer, ExtraRedeemer"
+    "ConwayUtxowFailure/MissingRedeemers [1, 10] -> MissingRedeemers"
   ],
   "00323": [
     "ConwayUtxowFailure/UnspendableUTxONoDatumHash [1, 14] -> UnspendableUTxONoDatumHash"
@@ -1016,9 +1003,7 @@
     "ConwayUtxowFailure/ScriptWitnessNotValidatingUTXOW [1, 4] -> ScriptWitnessNotValidatingUTXOW"
   ],
   "00329": [
-    "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
-    "ConwayUtxowFailure/ExtraRedeemers [1, 15] -> ExtraRedeemers",
-    "ledger failures: RedeemerIndexOutOfRange, ExtraRedeemer"
+    "ConwayUtxowFailure/ExtraRedeemers [1, 15] -> ExtraRedeemers"
   ],
   "00330": [
     "ConwayUtxowFailure/PPViewHashesDontMatch [1, 13] -> PPViewHashesDontMatch",
@@ -1151,8 +1136,7 @@
     "ConwayGovFailure/MalformedProposal [3, 1] -> MalformedProposal"
   ],
   "00380": [
-    "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
-    "ledger failures: MissingDatumWitness"
+    "ConwayUtxowFailure/MissingRequiredDatums [1, 11] -> MissingRequiredDatums"
   ],
   "00381": [
     "ConwayUtxowFailure/UtxoFailure/ValueNotConservedUTxO [1, 0, 6] -> ValueNotConservedUTxO",

@@ -504,7 +504,11 @@ pub(crate) fn check_script_redeemers(
             if let Some(sh) = script_hash {
                 let version = script_versions.get(sh).copied().unwrap_or(0);
                 if version > 0 && !spend_indices.contains(&(idx as u32)) {
-                    errors.push(ValidationError::MissingSpendRedeemer { index: idx as u32 });
+                    errors.push(ValidationError::MissingSpendRedeemer {
+                        index: idx as u32,
+                        script_hash: sh.to_hex(),
+                        input: input.to_string(),
+                    });
                 }
             }
         }
