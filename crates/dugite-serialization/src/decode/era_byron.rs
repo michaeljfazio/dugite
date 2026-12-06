@@ -1349,6 +1349,9 @@ pub(crate) fn decode_byron_tx_standalone(cbor: &[u8]) -> Result<Transaction, Ser
     let witness_start = inner_r.position();
     inner_r.skip()?;
     let raw_witness = inner_r.slice_from(witness_start).to_vec();
+    // The nested payload is decoded with `decodeFull`: nothing may follow the
+    // `[tx, witnesses]` array inside the byte string.
+    inner_r.expect_full("byron transaction payload")?;
 
     decode_byron_tx(&raw_tx, &raw_witness)
 }
