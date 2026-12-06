@@ -890,7 +890,7 @@ pub(crate) fn read_pool_params_inner(
     let pledge = read_lovelace(r)?;
     let cost = read_lovelace(r)?;
     // margin: unit_interval = tag(30)[numerator, denominator]
-    let margin = r.read_rational()?;
+    let margin = r.read_unit_interval()?;
     let reward_account = r.read_bytes_vec()?;
     // pool_owners: set of addr_keyhash (28 bytes each)
     let pool_owners: Vec<Hash28> = if strict_owners {
@@ -1532,28 +1532,28 @@ pub(crate) fn read_pre_conway_protocol_param_update(
             7 => ppu.e_max = Some(r.read_uint()?),
             8 => ppu.n_opt = Some(r.read_uint()?),
             9 => {
-                let rat = r.read_rational()?;
+                let rat = r.read_non_negative_interval()?;
                 ppu.a0 = Some(Rational {
                     numerator: rat.numerator,
                     denominator: rat.denominator,
                 });
             }
             10 => {
-                let rat = r.read_rational()?;
+                let rat = r.read_unit_interval()?;
                 ppu.rho = Some(Rational {
                     numerator: rat.numerator,
                     denominator: rat.denominator,
                 });
             }
             11 => {
-                let rat = r.read_rational()?;
+                let rat = r.read_unit_interval()?;
                 ppu.tau = Some(Rational {
                     numerator: rat.numerator,
                     denominator: rat.denominator,
                 });
             }
             12 if has_d_and_entropy => {
-                let rat = r.read_rational()?;
+                let rat = r.read_unit_interval()?;
                 ppu.d = Some(Rational {
                     numerator: rat.numerator,
                     denominator: rat.denominator,

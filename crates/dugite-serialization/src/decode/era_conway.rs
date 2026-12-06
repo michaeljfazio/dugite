@@ -2375,8 +2375,8 @@ pub(crate) fn read_gov_action(
             // refused from decoder version 9.
             let members_to_add: BTreeMap<Credential, u64> =
                 r.read_decode_map(|r| read_stake_credential(r), |r| r.read_uint())?;
-            // threshold: unit_interval (rational)
-            let threshold_rat = r.read_rational()?;
+            // threshold: UnitInterval
+            let threshold_rat = r.read_unit_interval()?;
             let threshold = Rational {
                 numerator: threshold_rat.numerator,
                 denominator: threshold_rat.denominator,
@@ -2528,21 +2528,21 @@ pub(crate) fn read_protocol_param_update(
             7 => ppu.e_max = Some(crate::decode::helpers::read_word32(r)?),
             8 => ppu.n_opt = Some(crate::decode::helpers::read_word16(r)?),
             9 => {
-                let rat = r.read_rational()?;
+                let rat = r.read_non_negative_interval()?;
                 ppu.a0 = Some(Rational {
                     numerator: rat.numerator,
                     denominator: rat.denominator,
                 });
             }
             10 => {
-                let rat = r.read_rational()?;
+                let rat = r.read_unit_interval()?;
                 ppu.rho = Some(Rational {
                     numerator: rat.numerator,
                     denominator: rat.denominator,
                 });
             }
             11 => {
-                let rat = r.read_rational()?;
+                let rat = r.read_unit_interval()?;
                 ppu.tau = Some(Rational {
                     numerator: rat.numerator,
                     denominator: rat.denominator,
@@ -2576,7 +2576,7 @@ pub(crate) fn read_protocol_param_update(
                 // Preserve the full num/den — Haskell carries this rational through
                 // the tiered ref-script fee and the ChangedParameters Plutus Data,
                 // so truncating the denominator would diverge for a fractional value.
-                ppu.min_fee_ref_script_cost_per_byte = Some(r.read_rational()?);
+                ppu.min_fee_ref_script_cost_per_byte = Some(r.read_non_negative_interval()?);
             }
             // Dijkstra-era PParams (keys 34-37). Conway's `eraPParams` list has
             // NO entries for these tags (verified — see the function doc
@@ -2605,21 +2605,11 @@ pub(crate) fn read_protocol_param_update(
                 ppu.ref_script_cost_stride = Some(stride);
             }
             37 if era == Era::Dijkstra => {
-                // refScriptCostMultiplier: PositiveInterval — CBOR rational (tag 30
-                // wrapping [numerator, denominator]) or bare [uint, uint].
-                let rat = r.read_rational()?;
-                // `PositiveInterval` is `BoundedRatio PositiveInterval Word64` with
-                // `minBound = 1 % 10^19` (`positiveIntervalEpsilon`) and `maxBound = maxBound %
-                // 1` (`BaseTypes.hs:504-510`): a value below `10^-19` (zero included) or above
-                // `2^64 - 1` fails the decode.
-                let (n, d) = (u128::from(rat.numerator), u128::from(rat.denominator));
-                if n * 10_000_000_000_000_000_000u128 < d || n > u128::from(u64::MAX) * d {
-                    return Err(SerializationError::CborDecode(
-                        "refScriptCostMultiplier: PositiveInterval out of bounds \
-                         (below 1 % 10^19 or above maxBound)"
-                            .into(),
-                    ));
-                }
+                // refScriptCostMultiplier: PositiveInterval — a tag 30 rational; the
+                // tag is required (`assertTag 30`), there is no bare `[uint, uint]` form.
+                // `PositiveInterval` (`BaseTypes.hs:504-510`): `minBound = 1 % 10^19`,
+                // `maxBound = maxBound % 1`; a value outside fails the decode.
+                let rat = r.read_positive_interval()?;
                 ppu.ref_script_cost_multiplier = Some(Rational {
                     numerator: rat.numerator,
                     denominator: rat.denominator,
@@ -2750,8 +2740,8 @@ pub(crate) fn read_cost_models(r: &mut Reader<'_>) -> Result<CostModels, Seriali
 pub(crate) fn read_ex_unit_prices(r: &mut Reader<'_>) -> Result<ExUnitPrices, SerializationError> {
     // ex_unit_prices = [mem_price, step_price] — both are rationals
     let indef = r.read_recd_header("ex_unit_prices", 2)?;
-    let mem = r.read_rational()?;
-    let step = r.read_rational()?;
+    let mem = r.read_non_negative_interval()?;
+    let step = r.read_non_negative_interval()?;
     r.close_record(indef)?;
     Ok(ExUnitPrices {
         mem_price: Rational {
@@ -2800,11 +2790,11 @@ pub(crate) fn read_pool_voting_thresholds(
 ) -> Result<(), SerializationError> {
     // pool_voting_thresholds = [5 rationals]
     let indef = r.read_record_header("pool_voting_thresholds", 5)?;
-    let motion_no_confidence = r.read_rational()?;
-    let committee_normal = r.read_rational()?;
-    let committee_no_confidence = r.read_rational()?;
-    let hard_fork = r.read_rational()?;
-    let security = r.read_rational()?;
+    let motion_no_confidence = r.read_unit_interval()?;
+    let committee_normal = r.read_unit_interval()?;
+    let committee_no_confidence = r.read_unit_interval()?;
+    let hard_fork = r.read_unit_interval()?;
+    let security = r.read_unit_interval()?;
     r.close_record(indef)?;
     let cvt = |rat: Rational| Rational {
         numerator: rat.numerator,
@@ -2824,16 +2814,16 @@ pub(crate) fn read_drep_voting_thresholds(
 ) -> Result<(), SerializationError> {
     // drep_voting_thresholds = [10 rationals]
     let indef = r.read_record_header("drep_voting_thresholds", 10)?;
-    let motion_no_confidence = r.read_rational()?;
-    let committee_normal = r.read_rational()?;
-    let committee_no_confidence = r.read_rational()?;
-    let update_constitution = r.read_rational()?;
-    let hard_fork = r.read_rational()?;
-    let pp_network = r.read_rational()?;
-    let pp_economic = r.read_rational()?;
-    let pp_technical = r.read_rational()?;
-    let pp_governance = r.read_rational()?;
-    let treasury = r.read_rational()?;
+    let motion_no_confidence = r.read_unit_interval()?;
+    let committee_normal = r.read_unit_interval()?;
+    let committee_no_confidence = r.read_unit_interval()?;
+    let update_constitution = r.read_unit_interval()?;
+    let hard_fork = r.read_unit_interval()?;
+    let pp_network = r.read_unit_interval()?;
+    let pp_economic = r.read_unit_interval()?;
+    let pp_technical = r.read_unit_interval()?;
+    let pp_governance = r.read_unit_interval()?;
+    let treasury = r.read_unit_interval()?;
     r.close_record(indef)?;
     let cvt = |rat: Rational| Rational {
         numerator: rat.numerator,
