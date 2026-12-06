@@ -174,9 +174,11 @@ pub fn registry(era: CborEra) -> BTreeMap<&'static str, Codec> {
         plain(dec::major_protocol_version, |v| encode_uint(*v)),
     );
     m.insert("network_id", plain(dec::network_id, enc::network_id));
-    for rule in ["unit_interval", "nonnegative_interval"] {
-        m.insert(rule, plain(dec::rational, enc::rational));
-    }
+    m.insert("unit_interval", plain(dec::unit_interval, enc::rational));
+    m.insert(
+        "nonnegative_interval",
+        plain(dec::nonnegative_interval, enc::rational),
+    );
     m.insert("vote", plain(dec::vote, enc::vote));
     m.insert("ex_units", plain(dec::ex_units, enc::ex_units));
     m.insert(

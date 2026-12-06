@@ -31,12 +31,16 @@ const TAG_RATIONAL: u64 = 30;
 /// terms, matching Haskell's `%` smart constructor (#860.4). Callers guarantee at
 /// least one argument is non-zero (the denominator is rejected when zero), so the
 /// result is `>= 1` and division by it is safe.
-fn gcd_u64(a: u64, b: u64) -> u64 {
-    if b == 0 {
-        a.max(1)
-    } else {
-        gcd_u64(b, a % b)
+fn num_integer_gcd(a: &BigInt, b: &BigInt) -> BigInt {
+    use num_traits::Zero;
+    let (mut a, mut b) = (a.magnitude().clone(), b.magnitude().clone());
+    while !b.is_zero() {
+        let t = &a % &b;
+        a = b;
+        b = t;
     }
+    // `0 % d`: gcd(0, d) = d, so a zero numerator reduces to 0/1
+    BigInt::from(a)
 }
 
 /// CBOR tag 2: positive bignum (big-endian byte string).
@@ -1472,15 +1476,70 @@ impl<'b> Reader<'b> {
         }
     }
 
-    /// Read a CBOR rational number encoded as tag 30 + `[numerator, denominator]`.
+    /// The decoder version from which a `BoundedRatio` reads its two terms as `Word64`
+    /// instead of `Integer` (Dijkstra, `eraProtVerLow = 12`).
+    pub(crate) const WORD64_RATIONAL_VERSION: u8 = 12;
+
+    /// cborg's `decodeInteger` (`tryConsumeInteger`, cborg `Codec/CBOR/Read.hs`): any
+    /// head width of a plain integer, or a bignum behind the ONE-byte head `0xc2` / `0xc3`
+    /// whose mantissa is a DEFINITE byte string (`tryConsumeBytes`; an indefinite one fails).
+    /// Unlike [`read_bigint`](Self::read_bigint), whose mantissa is the Plutus `bounded_bytes`
+    /// and may be chunked.
+    fn read_cbor_integer(&mut self) -> Result<BigInt, SerializationError> {
+        match self.peek_byte() {
+            Some(0xc2) | Some(0xc3) => {
+                let negative = self.peek_byte() == Some(0xc3);
+                self.inner
+                    .tag()
+                    .map_err(|e| SerializationError::CborDecode(format!("bignum tag: {e}")))?;
+                let bytes = self.read_bytes()?;
+                let magnitude = BigInt::from_bytes_be(num_bigint::Sign::Plus, bytes);
+                Ok(if negative {
+                    -BigInt::from(1) - magnitude
+                } else {
+                    magnitude
+                })
+            }
+            _ => match self.peek_major()? {
+                Type::U8
+                | Type::U16
+                | Type::U32
+                | Type::U64
+                | Type::I8
+                | Type::I16
+                | Type::I32
+                | Type::I64
+                | Type::Int => self.read_bigint(),
+                other => Err(SerializationError::CborDecode(format!(
+                    "integer: expected an integer or a bignum, got {other}"
+                ))),
+            },
+        }
+    }
+
+    /// Read the `BoundedRatio b Word64` of the ledger (`UnitInterval`, `NonNegativeInterval`,
+    /// `PositiveInterval`): a tag 30 behind a two-element list, reduced to lowest terms.
     ///
-    /// Both the numerator and denominator are decoded with [`read_uint`] (they are
-    /// always non-negative in Cardano protocol parameters). Returns a
-    /// [`dugite_primitives::transaction::Rational`].
+    /// cardano-ledger `95b369053fd3`, `Cardano/Ledger/BaseTypes.hs` `DecCBOR (BoundedRatio b a)`:
     ///
-    /// # Wire format
-    /// Tag 30 is defined in IANA CBOR Tag Registry for "Rational Numbers". The
-    /// Cardano ledger uses it for protocol parameters like `a0`, `rho`, and `tau`.
+    /// ```haskell
+    /// ifDecoderVersionAtLeast (natVersion @12)
+    ///   ( do r <- decodeIntegralRational @a      -- tag 30, decodeList (decCBOR @Word64)
+    ///        case boundRational r of ... )
+    ///   (fromPlainDecoder fromCBOR)              -- decodeRationalWithTag, decodeInteger
+    /// ```
+    ///
+    /// Below decoder version 12 the terms are `Integer`s (`Binary/Plain.hs`
+    /// `decodeRationalWithTag`: `decodeCollectionWithLen decodeListLenOrIndef decodeInteger`),
+    /// so `[-1, -2]` and a bignum pair such as `[2^65, 2^66]` are both 1/2; from 12 they are
+    /// `Word64`s. Either way a zero denominator fails, GHC's `%` reduces to lowest terms with a
+    /// positive denominator, and `boundRational` (`fromRationalBoundedRatio`) then refuses a
+    /// value whose reduced numerator or denominator is outside `Word64` (a negative value
+    /// included). The per-type range is checked by [`read_unit_interval`](Self::read_unit_interval)
+    /// and its siblings.
+    ///
+    /// Tag 30 is read by value, whatever its head width (`assertTag`); a definite or an
+    /// indefinite list is accepted, but exactly two terms (`DecoderErrorSizeMismatch`).
     pub fn read_rational(&mut self) -> Result<Rational, SerializationError> {
         let pos = self.inner.position();
         // Consume tag 30.
@@ -1494,40 +1553,81 @@ impl<'b> Reader<'b> {
                 tag.as_u64()
             )));
         }
-        // Haskell `decodeRationalWithTag` (`Binary/Plain.hs`) reads the pair with
-        // `decodeCollectionWithLen decodeListLenOrIndef decodeInteger` and requires EXACTLY two
-        // elements (`DecoderErrorSizeMismatch "Rational" 2`): a definite array(2) or an
-        // indefinite array holding two integers followed by the break.
         let arr_len = self.read_array_header()?;
         if !matches!(arr_len, Some(2) | None) {
             return Err(SerializationError::CborDecode(format!(
                 "read_rational: expected array(2), got {arr_len:?} at position {pos}"
             )));
         }
-        let numerator = self.read_uint()?;
-        let denominator = self.read_uint()?;
+        let (mut numerator, mut denominator) =
+            if self.decoder_version >= Self::WORD64_RATIONAL_VERSION {
+                (
+                    BigInt::from(self.read_uint()?),
+                    BigInt::from(self.read_uint()?),
+                )
+            } else {
+                (self.read_cbor_integer()?, self.read_cbor_integer()?)
+            };
         if arr_len.is_none() {
             self.expect_break()?;
         }
-        if denominator == 0 {
+        if denominator == BigInt::from(0) {
             return Err(SerializationError::CborDecode(
                 "read_rational: denominator is zero".into(),
             ));
         }
-        // Reduce to lowest terms at decode time, matching Haskell's on-chain
-        // `Rational`/`BoundedRatio`, which is ALWAYS built via GHC's `%` smart
-        // constructor (dividing both sides by `gcd`) — see
-        // `cardano-ledger-binary` `decodeIntegralRational` = `toInteger n % toInteger d`.
-        // A non-reduced on-wire pair (e.g. 9/18) would otherwise be stored raw and
-        // re-emitted byte-differently from Haskell's 1/2 in ledger-state dumps,
-        // PParams/pool-margin query encoding, and the ScriptContext `Data` boundary.
-        // Real chain data is already reduced, so this is a no-op there. See #860.4 /
-        // #837.2 (the ScriptContext-side `reduce_rational` this subsumes at the root).
-        let g = gcd_u64(numerator, denominator);
-        Ok(Rational {
-            numerator: numerator / g,
-            denominator: denominator / g,
-        })
+        // GHC's `%`: divide by the gcd and keep the denominator positive. The on-chain
+        // `Rational` is always built this way, so a non-reduced pair (9/18) is stored as 1/2
+        // (it would otherwise re-encode byte-differently in state dumps and PParams queries).
+        if denominator < BigInt::from(0) {
+            numerator = -numerator;
+            denominator = -denominator;
+        }
+        let g = num_integer_gcd(&numerator, &denominator);
+        numerator /= &g;
+        denominator /= &g;
+        // `boundRational`: n and d must fit a Word64 (a negative numerator never does).
+        match (u64::try_from(&numerator), u64::try_from(&denominator)) {
+            (Ok(numerator), Ok(denominator)) => Ok(Rational {
+                numerator,
+                denominator,
+            }),
+            _ => Err(SerializationError::CborDecode(format!(
+                "BoundedRatio: {numerator}/{denominator} is outside Word64 (position {pos})"
+            ))),
+        }
+    }
+
+    /// `UnitInterval`: `[0, 1]` (`Bounded` instance in `BaseTypes.hs`).
+    pub fn read_unit_interval(&mut self) -> Result<Rational, SerializationError> {
+        let r = self.read_rational()?;
+        if r.numerator > r.denominator {
+            return Err(SerializationError::CborDecode(format!(
+                "BoundedRatio: {}/{} is above 1 (UnitInterval)",
+                r.numerator, r.denominator
+            )));
+        }
+        Ok(r)
+    }
+
+    /// `NonNegativeInterval`: `[0, maxBound]`. Every reduced `Word64` pair already lies in it
+    /// (`maxBound = maxBound % 1`), so the `Word64` bound of [`read_rational`](Self::read_rational)
+    /// is the whole check.
+    pub fn read_non_negative_interval(&mut self) -> Result<Rational, SerializationError> {
+        self.read_rational()
+    }
+
+    /// `PositiveInterval`: `[1 % 10^19, maxBound]` (`positiveIntervalEpsilon`, `BaseTypes.hs`):
+    /// a value below `10^-19`, zero included, fails the decode.
+    pub fn read_positive_interval(&mut self) -> Result<Rational, SerializationError> {
+        let r = self.read_rational()?;
+        let (n, d) = (u128::from(r.numerator), u128::from(r.denominator));
+        if n * 10_000_000_000_000_000_000u128 < d {
+            return Err(SerializationError::CborDecode(
+                "BoundedRatio: PositiveInterval below 1 % 10^19".into(),
+            ));
+        }
+        Ok(r)
     }
 
     /// Read a CBOR boolean value (`true` / `false`).

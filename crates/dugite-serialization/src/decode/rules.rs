@@ -141,6 +141,17 @@ pub fn rational(bytes: &[u8]) -> Res<Rational> {
     whole(bytes, |r| r.read_rational())
 }
 
+/// `unit_interval`: a `UnitInterval`, `[0, 1]`, read as every unit-interval field of the block and
+/// transaction decoders reads it.
+pub fn unit_interval(bytes: &[u8]) -> Res<Rational> {
+    whole(bytes, |r| r.read_unit_interval())
+}
+
+/// `nonnegative_interval`: a `NonNegativeInterval`, `[0, maxBound]`.
+pub fn nonnegative_interval(bytes: &[u8]) -> Res<Rational> {
+    whole(bytes, |r| r.read_non_negative_interval())
+}
+
 pub fn vote(bytes: &[u8]) -> Res<Vote> {
     whole(bytes, conway::read_vote)
 }
