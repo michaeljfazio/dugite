@@ -387,23 +387,28 @@ impl N2CClient {
     /// (`GetNonMyopicMemberRewards` -- Shelley query tag 2).
     ///
     /// `stake_amounts` is the list of hypothetical delegator stakes (lovelace)
-    /// to evaluate against every registered pool.  The server returns a map
-    /// `stake_amount -> map<pool_id, expected_reward_lovelace>` matching
-    /// Haskell's `getNonMyopicMemberRewards` from
-    /// cardano-ledger-shelley/Rules/NewEpoch.hs.
+    /// to evaluate against every registered pool. Each is sent as `Left coin` of
+    /// the request's `Set (Either Coin (Credential Staking))`: ouroboros-consensus
+    /// release-5.4.0.1 `Shelley/Ledger/Query.hs` L730-731 writes it with
+    /// `toCBOR`, i.e. `tag(258) [[0, coin], ..]` (cardano-binary `ToCBOR (Set a)`
+    /// and `ToCBOR (Either a b)`, `ToCBOR.hs` L688-690, L807-808). The reply is
+    /// keyed by the same `Either`.
     ///
     /// Returns raw MsgResult CBOR payload for the CLI to parse.
     pub async fn query_non_myopic_member_rewards(
         &mut self,
         stake_amounts: &[u64],
     ) -> Result<Vec<u8>, NetworkError> {
-        // Inner: array(2)[2, array(N) [amount...]]
+        // Inner: array(2)[2, tag(258) [ [0, amount] ... ]]
         let mut inner = Vec::new();
         let mut enc = minicbor::Encoder::new(&mut inner);
         enc.array(2).map_err(cbor_err)?;
         enc.u32(2).map_err(cbor_err)?; // GetNonMyopicMemberRewards
+        enc.tag(minicbor::data::Tag::new(258)).map_err(cbor_err)?;
         enc.array(stake_amounts.len() as u64).map_err(cbor_err)?;
         for amount in stake_amounts {
+            enc.array(2).map_err(cbor_err)?;
+            enc.u8(0).map_err(cbor_err)?; // Left
             enc.u64(*amount).map_err(cbor_err)?;
         }
         self.block_query(&inner).await

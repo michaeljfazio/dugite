@@ -3,11 +3,11 @@
 use tracing::debug;
 
 use super::filter::{
-    filter_arg, read_credential, read_drep, read_gov_action_id, restrict_keys, OnEmptySet,
-    SetArgShape,
+    self, filter_arg, read_credential, read_drep, read_gov_action_id, restrict_keys,
+    FilterArgError, OnEmptySet, SetArgShape,
 };
 use crate::node::n2c_query::types::{
-    DRepDelegationGroup, DRepKey, GovStateSnapshot, NodeStateSnapshot, QueryResult,
+    CommitteeFilter, DRepDelegationGroup, DRepKey, GovStateSnapshot, NodeStateSnapshot, QueryResult,
 };
 
 /// Handle GetConstitution (tag 23).
@@ -203,15 +203,75 @@ pub(crate) fn handle_drep_stake_distr(
 }
 
 /// Handle GetCommitteeMembersState (tag 27).
-pub(crate) fn handle_committee_state(state: &NodeStateSnapshot) -> QueryResult {
+///
+/// `array(4) [27, coldCreds, hotCreds, statuses]` (ouroboros-consensus
+/// release-5.4.0.1 `Shelley/Ledger/Query.hs` L774-779 encode, L864-867 decode):
+/// `Set (Credential ColdCommitteeRole)` and `Set (Credential HotCommitteeRole)`
+/// via `toCBOR`, `Set MemberStatus` via `toEraCBOR` (a `Word8` enum, 0 = Active,
+/// 1 = Expired, 2 = Unrecognized). Each filter is applied as
+/// `queryCommitteeMembersState` does (cardano-ledger 95b369053fd3
+/// `Api/State/Query.hs` L303-368); an empty set means no filter.
+pub(crate) fn handle_committee_state(
+    state: &NodeStateSnapshot,
+    decoder: &mut minicbor::Decoder<'_>,
+) -> QueryResult {
     debug!("Query: GetCommitteeMembersState");
+    let mut set_of_credentials = |name: &str| {
+        filter_arg(
+            decoder,
+            name,
+            SetArgShape::Required,
+            OnEmptySet::AllItems,
+            read_credential,
+        )
+    };
+    let cold = match set_of_credentials("GetCommitteeMembersState cold credentials") {
+        Ok(f) => f.unwrap_or_default(),
+        Err(e) => return *e,
+    };
+    let hot = match set_of_credentials("GetCommitteeMembersState hot credentials") {
+        Ok(f) => f.unwrap_or_default(),
+        Err(e) => return *e,
+    };
+    let statuses = match filter_arg(
+        decoder,
+        "GetCommitteeMembersState statuses",
+        SetArgShape::Required,
+        OnEmptySet::AllItems,
+        read_member_status,
+    ) {
+        Ok(f) => f.unwrap_or_default(),
+        Err(e) => return *e,
+    };
     // The second element is what makes `NextEpochChange` computable at all:
     // it is defined as a comparison of the live committee against the one this
     // epoch's ratification pass will install (#1020). `ratify_enacted` is the
     // frozen `rsEnacted` — the same source `GetRatifyState` answers from, so
     // the two queries cannot disagree about the incoming committee.
     let next = super::encoding::committee_after_enacted(&state.committee, &state.ratify_enacted);
-    QueryResult::CommitteeState(state.committee.clone(), next)
+    QueryResult::CommitteeState(
+        state.committee.clone(),
+        next,
+        CommitteeFilter {
+            cold,
+            hot,
+            statuses,
+        },
+    )
+}
+
+/// `MemberStatus` — `decodeEnumBounded`: a `Word` that must be 0, 1 or 2.
+fn read_member_status(
+    decoder: &mut minicbor::Decoder<'_>,
+    index: usize,
+) -> Result<u8, FilterArgError> {
+    match decoder.u64() {
+        Ok(n @ 0..=2) => Ok(n as u8),
+        Ok(n) => Err(filter::err(format!(
+            "element {index}: MemberStatus must be 0, 1 or 2, got {n}"
+        ))),
+        Err(e) => Err(filter::err(format!("element {index}: MemberStatus: {e}"))),
+    }
 }
 
 /// Handle GetFilteredVoteDelegatees (tag 28).
@@ -705,9 +765,9 @@ mod tests {
             },
             ..NodeStateSnapshot::default()
         };
-        let result = handle_committee_state(&state);
+        let result = handle_committee_state(&state, &mut minicbor::Decoder::new(&[]));
         match result {
-            QueryResult::CommitteeState(committee, _) => {
+            QueryResult::CommitteeState(committee, _, _) => {
                 assert_eq!(committee.members.len(), 1);
                 assert_eq!(committee.threshold, Some((2, 3)));
                 assert_eq!(committee.current_epoch, 42);
@@ -758,9 +818,9 @@ mod tests {
             ..NodeStateSnapshot::default()
         };
 
-        let result = handle_committee_state(&state);
+        let result = handle_committee_state(&state, &mut minicbor::Decoder::new(&[]));
         match result {
-            QueryResult::CommitteeState(committee, _) => {
+            QueryResult::CommitteeState(committee, _, _) => {
                 assert_eq!(committee.members.len(), 2);
 
                 // First member: script hot key — hot_credential_type must be 1
@@ -807,9 +867,9 @@ mod tests {
             ..NodeStateSnapshot::default()
         };
 
-        let result = handle_committee_state(&state);
+        let result = handle_committee_state(&state, &mut minicbor::Decoder::new(&[]));
         match result {
-            QueryResult::CommitteeState(committee, _) => {
+            QueryResult::CommitteeState(committee, _, _) => {
                 let m = &committee.members[0];
                 assert_eq!(m.hot_status, 2, "resigned member must have hot_status = 2");
                 assert!(m.hot_credential.is_none());

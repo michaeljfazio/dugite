@@ -3,8 +3,9 @@
 use num_bigint::BigInt;
 use tracing::{debug, warn};
 
+use super::filter::{err, filter_arg, FilterArgError, OnEmptySet, SetArgShape};
 use crate::node::n2c_query::types::{
-    GenesisConfigSnapshot, NodeStateSnapshot, NonMyopicRewardEntry, QueryResult,
+    GenesisConfigSnapshot, NodeStateSnapshot, NonMyopicKey, NonMyopicRewardEntry, QueryResult,
     ShelleyPParamsSnapshot,
 };
 
@@ -146,6 +147,46 @@ fn max_pool_prime(a0_num: u64, a0_den: u64, n_opt: u64, r: u64, sigma: &Rat, p_r
     f1.mul(&f2).floor_u64()
 }
 
+/// `Either Coin (Credential Staking)`: `[0, coin]` or `[1, [0|1, bstr(28)]]`.
+fn read_non_myopic_key(
+    decoder: &mut minicbor::Decoder<'_>,
+    index: usize,
+) -> Result<NonMyopicKey, FilterArgError> {
+    match decoder.array() {
+        Ok(Some(2)) => {}
+        other => {
+            return Err(err(format!(
+                "element {index}: expected Either array(2), got {other:?}"
+            )))
+        }
+    }
+    match decoder.u8() {
+        Ok(0) => decoder
+            .u64()
+            .map(NonMyopicKey::Coin)
+            .map_err(|e| err(format!("element {index}: Left coin: {e}"))),
+        Ok(1) => super::filter::read_credential(decoder, index)
+            .map(|(kind, hash)| NonMyopicKey::Credential(kind, hash)),
+        Ok(tag) => Err(err(format!(
+            "element {index}: Either tag {tag}, expected 0 or 1"
+        ))),
+        Err(e) => Err(err(format!("element {index}: Either tag: {e}"))),
+    }
+}
+
+/// `Either`'s derived `Ord` over `Coin` and `Credential` (script credentials sort first).
+pub(crate) fn cmp_non_myopic_key(a: &NonMyopicKey, b: &NonMyopicKey) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (NonMyopicKey::Coin(x), NonMyopicKey::Coin(y)) => x.cmp(y),
+        (NonMyopicKey::Coin(_), NonMyopicKey::Credential(..)) => Ordering::Less,
+        (NonMyopicKey::Credential(..), NonMyopicKey::Coin(_)) => Ordering::Greater,
+        (NonMyopicKey::Credential(ka, ha), NonMyopicKey::Credential(kb, hb)) => {
+            super::encoding::cmp_ledger_credential_parts(*ka, ha, *kb, hb)
+        }
+    }
+}
+
 /// Handle GetNonMyopicMemberRewards (tag 2).
 ///
 /// Implements the Haskell `getNonMyopicMemberRewards` formula from
@@ -175,24 +216,63 @@ pub fn handle_non_myopic_rewards(
 ) -> QueryResult {
     debug!("Query: GetNonMyopicMemberRewards");
 
-    // --- decode the requested stake amounts ---
-    let mut amounts = Vec::new();
-    if let Ok(Some(n)) = decoder.array() {
-        for _ in 0..n {
-            if let Ok(amt) = decoder.u64() {
-                amounts.push(amt);
-            } else {
-                decoder.skip().ok();
+    // --- decode the request: `Set (Either Coin (Credential Staking))` ---
+    //
+    // `GetNonMyopicMemberRewards creds -> toCBOR creds` (ouroboros-consensus
+    // release-5.4.0.1 `Shelley/Ledger/Query.hs` L730-731, L841): cardano-binary's
+    // `ToCBOR (Set a)` (tag 258, definite array) of `ToCBOR (Either a b)`
+    // (`array(2) [0, coin]` / `array(2) [1, credential]`, cardano-binary
+    // `ToCBOR.hs` L688-690). The result is a `Map` keyed by the same type, so a
+    // client reads each answer back under the key it asked with. A request that
+    // is not that shape is a decoding failure; the empty set is an empty answer
+    // (`Map.fromSet` of nothing), not a default amount.
+    let keys = match filter_arg(
+        decoder,
+        "GetNonMyopicMemberRewards",
+        SetArgShape::Required,
+        OnEmptySet::NoItems,
+        read_non_myopic_key,
+    ) {
+        Ok(keys) => keys.unwrap_or_default(),
+        Err(e) => return *e,
+    };
+    // A `Set`: ascending and without duplicates (`Either`'s derived order).
+    let mut keys = keys;
+    keys.sort_by(cmp_non_myopic_key);
+    keys.dedup();
+    // The requested stake `t` per key: a `Left` amount as given, a `Right`
+    // credential its stake in the current snapshot (0 when it is not delegated to a
+    // registered pool). One pass over the accounts serves every requested credential.
+    let wanted: std::collections::HashSet<(u8, &[u8])> = keys
+        .iter()
+        .filter_map(|k| match k {
+            NonMyopicKey::Credential(kind, hash) => Some((*kind, hash.as_slice())),
+            NonMyopicKey::Coin(_) => None,
+        })
+        .collect();
+    let mut credential_stake: std::collections::HashMap<(u8, &[u8]), u64> =
+        std::collections::HashMap::new();
+    if !wanted.is_empty() {
+        for account in &state.stake_addresses {
+            let key = (account.credential_type, account.credential_hash.as_slice());
+            if wanted.contains(&key) {
+                credential_stake.insert(key, account.active_stake);
             }
         }
     }
-    let stake_amounts = if amounts.is_empty() {
-        // Default: 1 ADA (1,000,000 lovelace) is an arbitrary small stake used
-        // when the caller wants pool rankings without a specific amount.
-        vec![1_000_000_000_000]
-    } else {
-        amounts
-    };
+    let stake_amounts: Vec<(NonMyopicKey, u64)> = keys
+        .iter()
+        .map(|key| {
+            let t = match key {
+                NonMyopicKey::Coin(c) => *c,
+                NonMyopicKey::Credential(kind, hash) => credential_stake
+                    .get(&(*kind, hash.as_slice()))
+                    .copied()
+                    .unwrap_or(0),
+            };
+            (key.clone(), t)
+        })
+        .collect();
 
     // --- reward pot (eta = 1: non-myopic ideal-performance assumption) ---
     //
@@ -219,9 +299,9 @@ pub fn handle_non_myopic_rewards(
     if total_stake == 0 || reward_pot == 0 {
         // No rewards computable — return empty maps for each requested amount.
         let result = stake_amounts
-            .iter()
-            .map(|&amount| NonMyopicRewardEntry {
-                stake_amount: amount,
+            .into_iter()
+            .map(|(key, _)| NonMyopicRewardEntry {
+                key,
                 pool_rewards: Vec::new(),
             })
             .collect();
@@ -246,7 +326,7 @@ pub fn handle_non_myopic_rewards(
     // --- compute per-amount results ---
     let mut result = Vec::new();
 
-    for &myopic_stake in &stake_amounts {
+    for (key, myopic_stake) in stake_amounts {
         let mut pool_rewards: Vec<(Vec<u8>, u64)> = Vec::new();
 
         for pool in &state.stake_pools {
@@ -295,10 +375,7 @@ pub fn handle_non_myopic_rewards(
             pool_rewards.push((pool.pool_id.clone(), member_reward));
         }
 
-        result.push(NonMyopicRewardEntry {
-            stake_amount: myopic_stake,
-            pool_rewards,
-        });
+        result.push(NonMyopicRewardEntry { key, pool_rewards });
     }
 
     QueryResult::NonMyopicMemberRewards(result)
@@ -898,6 +975,20 @@ mod tests {
     /// R_gross = floor(3/1000 * 900B) = 2_700_000_000
     /// treasury = floor(2/10 * 2_700_000_000) = 540_000_000
     /// reward_pot = 2_700_000_000 - 540_000_000 = 2_160_000_000
+    /// `toCBOR (Set (Either Coin ..))` of `Left` amounts.
+    fn coin_request(amounts: &[u64]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut enc = minicbor::Encoder::new(&mut buf);
+        enc.tag(minicbor::data::Tag::new(258)).ok();
+        enc.array(amounts.len() as u64).ok();
+        for amount in amounts {
+            enc.array(2).ok();
+            enc.u8(0).ok();
+            enc.u64(*amount).ok();
+        }
+        buf
+    }
+
     fn make_nm_state() -> NodeStateSnapshot {
         use crate::node::n2c_query::types::PoolParamsSnapshot;
         NodeStateSnapshot {
@@ -967,10 +1058,7 @@ mod tests {
 
         // Request 1B lovelace hypothetical stake
         let myopic = 1_000_000_000u64;
-        let mut buf = Vec::new();
-        let mut enc = minicbor::Encoder::new(&mut buf);
-        enc.array(1).ok();
-        enc.u64(myopic).ok();
+        let buf = coin_request(&[myopic]);
         let mut dec = minicbor::Decoder::new(&buf);
 
         let result = handle_non_myopic_rewards(&state, &mut dec);
@@ -980,7 +1068,7 @@ mod tests {
         };
 
         assert_eq!(entries.len(), 1, "one entry per requested amount");
-        assert_eq!(entries[0].stake_amount, myopic);
+        assert_eq!(entries[0].key, NonMyopicKey::Coin(myopic));
 
         // Both pools have registered params — both should appear.
         assert_eq!(
@@ -1113,10 +1201,7 @@ mod tests {
         };
 
         let myopic = 10_000u64;
-        let mut buf = Vec::new();
-        let mut enc = minicbor::Encoder::new(&mut buf);
-        enc.array(1).ok();
-        enc.u64(myopic).ok();
+        let buf = coin_request(&[myopic]);
         let mut dec = minicbor::Decoder::new(&buf);
 
         let result = handle_non_myopic_rewards(&state, &mut dec);
@@ -1131,23 +1216,100 @@ mod tests {
         assert_eq!(*reward, 9_952, "member reward should be 9_952 lovelace");
     }
 
+    /// `Map.fromSet` over an empty set is an empty map: there is no default amount.
     #[test]
-    fn test_non_myopic_rewards_empty_amounts_uses_default() {
+    fn test_non_myopic_rewards_empty_request_is_an_empty_answer() {
         let state = make_nm_state();
-
-        // Empty amounts array — should fall back to 1 trillion lovelace default.
-        let mut buf = Vec::new();
-        minicbor::Encoder::new(&mut buf).array(0).ok();
+        let buf = coin_request(&[]);
         let mut dec = minicbor::Decoder::new(&buf);
-
-        let result = handle_non_myopic_rewards(&state, &mut dec);
-        match result {
-            QueryResult::NonMyopicMemberRewards(entries) => {
-                assert_eq!(entries.len(), 1);
-                assert_eq!(entries[0].stake_amount, 1_000_000_000_000);
-            }
+        match handle_non_myopic_rewards(&state, &mut dec) {
+            QueryResult::NonMyopicMemberRewards(entries) => assert!(entries.is_empty()),
             _ => panic!("Expected NonMyopicMemberRewards"),
         }
+    }
+
+    /// The request is `Set (Either Coin (Credential Staking))`: a bare integer element (the
+    /// shape this handler used to read) and a malformed `Either` are decoding failures.
+    #[test]
+    fn test_non_myopic_rewards_refuses_what_is_not_an_either_set() {
+        let state = make_nm_state();
+        // tag(258) [1_000_000]: a bare integer is not an `Either`.
+        let mut buf = Vec::new();
+        let mut enc = minicbor::Encoder::new(&mut buf);
+        enc.tag(minicbor::data::Tag::new(258)).ok();
+        enc.array(1).ok();
+        enc.u64(1_000_000).ok();
+        let mut dec = minicbor::Decoder::new(&buf);
+        assert!(matches!(
+            handle_non_myopic_rewards(&state, &mut dec),
+            QueryResult::Error(_)
+        ));
+        // [2, 5]: an `Either` tag that is neither Left (0) nor Right (1).
+        let mut buf = Vec::new();
+        let mut enc = minicbor::Encoder::new(&mut buf);
+        enc.tag(minicbor::data::Tag::new(258)).ok();
+        enc.array(1).ok();
+        enc.array(2).ok();
+        enc.u8(2).ok();
+        enc.u64(5).ok();
+        let mut dec = minicbor::Decoder::new(&buf);
+        assert!(matches!(
+            handle_non_myopic_rewards(&state, &mut dec),
+            QueryResult::Error(_)
+        ));
+    }
+
+    /// A `Right credential` is answered under that credential, with the stake the credential
+    /// holds in the current snapshot as `t` (`memShare (Right cred)`): the same pool rewards
+    /// as a `Left` of that amount, and a credential that is not delegated has stake 0.
+    #[test]
+    fn test_non_myopic_rewards_right_credential_uses_its_active_stake() {
+        let mut state = make_nm_state();
+        // No fixed cost, so the small reward pot still pays something.
+        for pool in &mut state.pool_params_entries {
+            pool.cost = 0;
+        }
+        state
+            .stake_addresses
+            .push(crate::node::n2c_query::types::StakeAddressSnapshot {
+                credential_hash: vec![0x77; 28],
+                credential_type: 1,
+                delegated_pool: Some(vec![0xAA; 28]),
+                reward_balance: 0,
+                active_stake: 30_000_000_000,
+            });
+        let mut buf = Vec::new();
+        let mut enc = minicbor::Encoder::new(&mut buf);
+        enc.tag(minicbor::data::Tag::new(258)).ok();
+        enc.array(3).ok();
+        for hash in [[0x77u8; 28], [0x88u8; 28]] {
+            enc.array(2).ok();
+            enc.u8(1).ok();
+            enc.array(2).ok();
+            enc.u8(if hash[0] == 0x77 { 1 } else { 0 }).ok();
+            enc.bytes(&hash).ok();
+        }
+        enc.array(2).ok();
+        enc.u8(0).ok();
+        enc.u64(30_000_000_000).ok();
+        let mut dec = minicbor::Decoder::new(&buf);
+        let entries = match handle_non_myopic_rewards(&state, &mut dec) {
+            QueryResult::NonMyopicMemberRewards(e) => e,
+            _ => panic!("Expected NonMyopicMemberRewards"),
+        };
+        // `Either`'s order: the Left first, then the credentials, script before key.
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].key, NonMyopicKey::Coin(30_000_000_000));
+        assert_eq!(entries[1].key, NonMyopicKey::Credential(1, vec![0x77; 28]));
+        assert_eq!(entries[2].key, NonMyopicKey::Credential(0, vec![0x88; 28]));
+        // The delegated credential holds the same 30B as the `Left`.
+        assert_eq!(entries[0].pool_rewards, entries[1].pool_rewards);
+        assert!(
+            entries[0].pool_rewards.iter().any(|(_, r)| *r > 0),
+            "a non-trivial answer, so the comparisons below mean something"
+        );
+        // The undelegated one has stake 0: not the same answer.
+        assert_ne!(entries[0].pool_rewards, entries[2].pool_rewards);
     }
 
     #[test]
@@ -1199,10 +1361,7 @@ mod tests {
             ..NodeStateSnapshot::default()
         };
 
-        let mut buf = Vec::new();
-        let mut enc = minicbor::Encoder::new(&mut buf);
-        enc.array(1).ok();
-        enc.u64(10_000u64).ok();
+        let buf = coin_request(&[10_000u64]);
         let mut dec = minicbor::Decoder::new(&buf);
 
         let result = handle_non_myopic_rewards(&state, &mut dec);
@@ -1227,10 +1386,7 @@ mod tests {
         let mut state = make_nm_state();
         state.reserves = 0; // No reserves => reward_pot = 0
 
-        let mut buf = Vec::new();
-        let mut enc = minicbor::Encoder::new(&mut buf);
-        enc.array(1).ok();
-        enc.u64(1_000_000u64).ok();
+        let buf = coin_request(&[1_000_000u64]);
         let mut dec = minicbor::Decoder::new(&buf);
 
         let result = handle_non_myopic_rewards(&state, &mut dec);

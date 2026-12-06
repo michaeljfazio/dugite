@@ -2835,11 +2835,27 @@ impl QueryCmd {
                     let _ = decoder.array();
                 }
 
-                // Result layout: map<stake_amount, map<pool_id_bytes, reward>>.
+                // Result layout: `Map (Either Coin (Credential Staking)) (Map pool reward)`.
+                // A key is `[0, coin]` (a requested stake amount) or `[1, [kind, hash]]`.
                 let mut json_entries = Vec::new();
                 let outer_len = decoder.map().unwrap_or(Some(0)).unwrap_or(0);
                 for _ in 0..outer_len {
-                    let stake_amount = decoder.u64().unwrap_or(0);
+                    let stake_amount = {
+                        if decoder.array().ok().flatten() != Some(2) {
+                            anyhow::bail!("non-myopic reward key is not an Either");
+                        }
+                        match decoder.u8() {
+                            Ok(0) => decoder.u64().map(|c| c.to_string()),
+                            Ok(1) => {
+                                let _ = decoder.array();
+                                let kind = decoder.u8().unwrap_or(0);
+                                let hash = hex::encode(decoder.bytes().unwrap_or(&[]));
+                                Ok(format!("{}{hash}", if kind == 1 { "script-" } else { "" }))
+                            }
+                            other => anyhow::bail!("non-myopic reward key tag {other:?}"),
+                        }
+                        .map_err(|e| anyhow::anyhow!("non-myopic reward key: {e}"))?
+                    };
                     let mut pool_rewards: Vec<(String, u64)> = Vec::new();
                     let inner_len = decoder.map().unwrap_or(Some(0)).unwrap_or(0);
                     for _ in 0..inner_len {

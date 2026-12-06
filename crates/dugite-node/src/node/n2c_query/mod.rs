@@ -24,7 +24,7 @@ use dugite_primitives::block::Point;
 use dugite_storage::ChainDB;
 use std::sync::Arc;
 use tokio::sync::RwLock;
-use tracing::{debug, warn};
+use tracing::debug;
 
 // Re-export all public types for backwards compatibility.
 // Some re-exports may not be used yet within this crate, but are needed by
@@ -33,11 +33,11 @@ use tracing::{debug, warn};
 pub use types::{
     CommitteeMemberSnapshot, CommitteeSnapshot, DRepDelegationGroup, DRepKey, DRepSnapshot,
     DRepStakeEntry, EraBound, EraSummary, GenesisConfigSnapshot, GovActionId, GovStateSnapshot,
-    LedgerPeerEntry, MultiAssetSnapshot, NodeStateSnapshot, NonMyopicRewardEntry,
+    LedgerPeerEntry, MultiAssetSnapshot, NodeStateSnapshot, NonMyopicKey, NonMyopicRewardEntry,
     PoolParamsSnapshot, PoolRewardInfo, PoolSnapshotEntry, PoolStakeSnapshotEntry,
-    ProposalSnapshot, ProtocolParamsSnapshot, QueryResult, RelaySnapshot, ShelleyPParamsSnapshot,
-    SnapshotStakeData, StakeAddressSnapshot, StakeDelegDepositEntry, StakePoolSnapshot,
-    StakeSnapshotsResult, UtxoQueryProvider, UtxoSnapshot, VoteDelegateeEntry,
+    ProposalSnapshot, ProtocolParamsSnapshot, QueryResult, RelaySnapshot, RewardParamsSnapshot,
+    ShelleyPParamsSnapshot, SnapshotStakeData, StakeAddressSnapshot, StakeDelegDepositEntry,
+    StakePoolSnapshot, StakeSnapshotsResult, UtxoQueryProvider, UtxoSnapshot, VoteDelegateeEntry,
 };
 
 #[allow(unused_imports)]
@@ -195,168 +195,117 @@ impl QueryHandler {
         self.dispatch_query_inner(decoder, negotiated_version)
     }
 
+    /// The top-level `Query` decoder.
+    ///
+    /// ouroboros-consensus release-5.4.0.1, `Ledger/Query.hs` L478-489
+    /// (`queryDecodeNodeToClient`): `decodeListLen`, then `decodeWord8`, and only
+    /// these `(size, tag)` pairs decode, anything else is `fail "Query: invalid
+    /// size and tag"`:
+    ///
+    /// ```text
+    /// (2, 0) BlockQuery   (1, 1) GetSystemStart   (1, 2) GetChainBlockNo
+    /// (1, 3) GetChainPoint (1, 4) DebugLedgerConfig
+    /// ```
+    ///
+    /// A decoding failure ends the mini-protocol, so the shapes dugite used to
+    /// accept beyond these (`[0]` as `GetCurrentEra`, a bare `[tag]`, a bare
+    /// integer, an indefinite array, a Shelley query without its `BlockQuery`
+    /// wrapper) are refused.
     fn dispatch_query_inner(
         &self,
         decoder: &mut minicbor::Decoder<'_>,
         _negotiated_version: u16,
     ) -> QueryResult {
-        // The query structure varies. Try to detect common patterns.
-        // GetSystemStart has no era wrapping: just the tag 2
-        // GetCurrentEra has tag 0 at the top level
-        // Shelley-based queries are nested: [era, [query_tag, ...]]
-
-        let pos = decoder.position();
-
-        // Try to decode as an array first
-        match decoder.array() {
-            Ok(Some(len)) => {
-                let tag = match decoder.u32() {
-                    Ok(t) => t,
-                    Err(_) => {
-                        decoder.set_position(pos);
-                        return self.handle_simple_query(decoder);
-                    }
-                };
-
-                match tag {
-                    0 => {
-                        // Outer tag 0 = BlockQuery (era-wrapped) or GetCurrentEra
-                        if len == 1 {
-                            debug!("Query: GetCurrentEra");
-                            return QueryResult::CurrentEra(self.state.era);
-                        }
-                        // Era-wrapped query: [0, [era_id, [query_tag, ...]]]
-                        self.dispatch_era_query(decoder)
-                    }
-                    1 => {
-                        // Outer tag 1 = GetSystemStart
-                        debug!("Query: GetSystemStart");
-                        QueryResult::SystemStart(self.state.system_start.clone())
-                    }
-                    2 => {
-                        // Outer tag 2 = GetChainBlockNo (QueryVersion2, N2C v16+)
-                        debug!("Query: GetChainBlockNo");
-                        QueryResult::ChainBlockNo(self.state.block_number.0)
-                    }
-                    3 => {
-                        // Outer tag 3 = GetChainPoint (QueryVersion2, N2C v16+)
-                        // Returns Point: [] for Origin, [slot, hash] for Specific
-                        debug!("Query: GetChainPoint");
-                        match &self.state.tip.point {
-                            Point::Origin => QueryResult::ChainPoint {
-                                slot: 0,
-                                hash: vec![],
-                            },
-                            Point::Specific(s, h) => QueryResult::ChainPoint {
-                                slot: s.0,
-                                hash: h.to_vec(),
-                            },
-                        }
-                    }
-                    _ => {
-                        // May be era-wrapped
-                        self.dispatch_era_query(decoder)
-                    }
-                }
-            }
+        let len = match decoder.array() {
+            Ok(Some(len)) => len,
             Ok(None) => {
-                // Indefinite array
-                let tag = decoder.u32().unwrap_or(999);
-                match tag {
-                    0 => {
-                        // Try era-wrapped first, fall back to GetCurrentEra
-                        self.dispatch_era_query(decoder)
-                    }
-                    1 => QueryResult::SystemStart(self.state.system_start.clone()),
-                    2 => QueryResult::ChainBlockNo(self.state.block_number.0),
-                    3 => match &self.state.tip.point {
-                        Point::Origin => QueryResult::ChainPoint {
-                            slot: 0,
-                            hash: vec![],
-                        },
-                        Point::Specific(s, h) => QueryResult::ChainPoint {
-                            slot: s.0,
-                            hash: h.to_vec(),
-                        },
+                return QueryResult::Error(
+                    "Query: indefinite-length array (decodeListLen needs a definite one)".into(),
+                )
+            }
+            Err(e) => return QueryResult::Error(format!("Query: not an array: {e}")),
+        };
+        let tag = match decoder.u8() {
+            Ok(tag) => tag,
+            Err(e) => return QueryResult::Error(format!("Query: tag is not a word8: {e}")),
+        };
+        match (len, tag) {
+            (2, 0) => self.dispatch_era_query(decoder),
+            (1, 1) => {
+                debug!("Query: GetSystemStart");
+                QueryResult::SystemStart(self.state.system_start.clone())
+            }
+            (1, 2) => {
+                debug!("Query: GetChainBlockNo");
+                QueryResult::ChainBlockNo(self.state.block_number.0)
+            }
+            (1, 3) => {
+                // Returns Point: [] for Origin, [slot, hash] for Specific
+                debug!("Query: GetChainPoint");
+                match &self.state.tip.point {
+                    Point::Origin => QueryResult::ChainPoint {
+                        slot: 0,
+                        hash: vec![],
                     },
-                    _ => self.dispatch_era_query(decoder),
+                    Point::Specific(s, h) => QueryResult::ChainPoint {
+                        slot: s.0,
+                        hash: h.to_vec(),
+                    },
                 }
             }
-            Err(_) => {
-                decoder.set_position(pos);
-                self.handle_simple_query(decoder)
-            }
+            (1, 4) => QueryResult::Error("Query: DebugLedgerConfig is not supported".into()),
+            _ => QueryResult::Error(format!("Query: invalid size and tag {:?}", (len, tag))),
         }
     }
 
-    /// Handle a simple (non-array) query
-    fn handle_simple_query(&self, decoder: &mut minicbor::Decoder<'_>) -> QueryResult {
-        match decoder.u32() {
-            Ok(0) => QueryResult::CurrentEra(self.state.era),
-            Ok(1) => QueryResult::SystemStart(self.state.system_start.clone()),
-            Ok(2) => QueryResult::ChainBlockNo(self.state.block_number.0),
-            _ => QueryResult::Error("Unknown simple query".into()),
-        }
-    }
-
-    /// Dispatch a BlockQuery (the inner encoding after outer tag 0 in QueryVersion2).
+    /// Dispatch a `BlockQuery` (the inner encoding after top-level `[2, 0]`).
     ///
-    /// The HFC `BlockQuery (HardForkBlock xs)` has three constructors:
-    ///   `[0, ns_query]`    = QueryIfCurrent — NS-encoded era-specific Shelley query
-    ///   `[1, anytime_q]`   = QueryAnytime   — GetEraStart, GetCurrentEra
-    ///   `[2, hf_query]`    = QueryHardFork   — GetInterpreter (EraHistory), GetCurrentEra
+    /// ouroboros-consensus release-5.4.0.1,
+    /// `HardFork/Combinator/Serialisation/SerialiseNodeToClient.hs` L460-480
+    /// (`decodeNodeToClient`, `HardForkNodeToClientEnabled`): `decodeListLen`,
+    /// `decodeWord8`, and exactly three pairs decode,
+    /// `_ -> fail "HardForkQuery: invalid size and tag"`:
     ///
-    /// QueryIfCurrent inner encoding (NS): `[era_idx, [shelley_tag, ...]]`
-    /// QueryAnytime inner encoding: `[sub_tag]` (0=GetEraStart, 2=GetCurrentEra)
-    /// QueryHardFork inner encoding: `[sub_tag]` (0=GetInterpreter, 1=GetCurrentEra)
+    /// ```text
+    /// (2, 0) QueryIfCurrent  `[0, ns_query]`   NS-encoded `[era_idx, [shelley_tag, ..]]`
+    /// (3, 1) QueryAnytime    `[1, [0], era]`   `GetEraStart` for the era index `era`
+    /// (2, 2) QueryHardFork   `[2, [sub]]`      0 = GetInterpreter, 1 = GetCurrentEra
+    /// ```
     ///
-    /// We also accept a simplified (non-standard) format from dugite-cli
-    /// where the Shelley query is sent directly without BlockQuery/NS wrapping.
+    /// Every other shape, a Shelley query sent without the `QueryIfCurrent`
+    /// wrapper included, is refused: it skips the era check and the body
+    /// validation that `QueryIfCurrent` performs.
     fn dispatch_era_query(&self, decoder: &mut minicbor::Decoder<'_>) -> QueryResult {
-        let pos = decoder.position();
-
-        match decoder.array() {
-            Ok(Some(2)) => {
-                let block_query_tag = decoder.u32().unwrap_or(999);
-                match block_query_tag {
-                    0 => {
-                        // QueryIfCurrent: NS-encoded [era_idx, [shelley_tag, ...]]
-                        debug!("dispatch_era_query: QueryIfCurrent");
-                        self.dispatch_query_if_current(decoder)
-                    }
-                    1 => {
-                        // QueryAnytime: [sub_tag]
-                        debug!("dispatch_era_query: QueryAnytime");
-                        self.handle_query_anytime_inner(decoder)
-                    }
-                    2 => {
-                        // QueryHardFork: [sub_tag]
-                        debug!("dispatch_era_query: QueryHardFork");
-                        self.handle_hard_fork_query(decoder)
-                    }
-                    other => {
-                        // Might be a direct Shelley query [tag, args] from dugite-cli
-                        debug!(query_tag = other, "dispatch_era_query: direct [tag, args]");
-                        self.handle_shelley_query(other, decoder)
-                    }
-                }
+        let len =
+            match decoder.array() {
+                Ok(Some(len)) => len,
+                Ok(None) => return QueryResult::Error(
+                    "HardForkQuery: indefinite-length array (decodeListLen needs a definite one)"
+                        .into(),
+                ),
+                Err(e) => return QueryResult::Error(format!("HardForkQuery: not an array: {e}")),
+            };
+        let tag = match decoder.u8() {
+            Ok(tag) => tag,
+            Err(e) => return QueryResult::Error(format!("HardForkQuery: tag is not a word8: {e}")),
+        };
+        match (len, tag) {
+            (2, 0) => {
+                debug!("dispatch_era_query: QueryIfCurrent");
+                self.dispatch_query_if_current(decoder)
             }
-            Ok(Some(len)) => {
-                // Length != 2: direct Shelley query [tag] or [tag, arg1, ...]
-                let query_tag = decoder.u32().unwrap_or(999);
-                debug!(query_tag, len, "dispatch_era_query: direct Shelley query");
-                self.handle_shelley_query(query_tag, decoder)
+            (3, 1) => {
+                debug!("dispatch_era_query: QueryAnytime");
+                self.handle_query_anytime_inner(decoder)
             }
-            Ok(None) => {
-                let query_tag = decoder.u32().unwrap_or(999);
-                self.handle_shelley_query(query_tag, decoder)
+            (2, 2) => {
+                debug!("dispatch_era_query: QueryHardFork");
+                self.handle_hard_fork_query(decoder)
             }
-            Err(e) => {
-                decoder.set_position(pos);
-                warn!("dispatch_era_query: array decode failed: {e}");
-                let query_tag = decoder.u32().unwrap_or(999);
-                self.handle_shelley_query(query_tag, decoder)
-            }
+            _ => QueryResult::Error(format!(
+                "HardForkQuery: invalid size and tag {:?}",
+                (len, tag)
+            )),
         }
     }
 
@@ -446,28 +395,51 @@ impl QueryHandler {
         self.handle_shelley_query(query_tag, decoder)
     }
 
-    /// Handle QueryAnytime queries (embedded in BlockQuery).
-    /// Sub-tags: 0=GetEraStart, 2=GetCurrentEra
+    /// Answer a `QueryAnytime`: `[1, [0], era]` after the `array(3)` header.
+    ///
+    /// ouroboros-consensus release-5.4.0.1: `Serialise (Some QueryAnytime)`
+    /// (`HardFork/Combinator/Ledger/Query.hs` L557-569) is `enforceSize 1` and a
+    /// `Word8` that must be `0` (`GetEraStart`); `Serialise (EraIndex xs)`
+    /// (`HardFork/Combinator/Abstract/SingleEraBlock.hs` L177-183) is the era's
+    /// NS index as a `Word8`, and an index past the last era is a decoding
+    /// failure. The answer (`answerQueryAnytime`, same file L496-515) is the
+    /// era's start `Bound` when it is the current or a past era, the bound its
+    /// predecessor ends at when it is the next era and that transition is known
+    /// (`SituatedNext`), and `Nothing` for any later era.
     fn handle_query_anytime_inner(&self, decoder: &mut minicbor::Decoder<'_>) -> QueryResult {
-        let sub_tag = match decoder.array() {
-            Ok(_) => decoder.u32().unwrap_or(999),
-            Err(_) => decoder.u32().unwrap_or(999),
-        };
-        match sub_tag {
-            0 => {
-                debug!("QueryAnytime: GetEraStart");
-                // Return era start info — for now return system start
-                QueryResult::SystemStart(self.state.system_start.clone())
-            }
-            2 => {
-                debug!("QueryAnytime: GetCurrentEra");
-                QueryResult::CurrentEra(self.state.era)
-            }
+        match decoder.array() {
+            Ok(Some(1)) => {}
             other => {
-                warn!("Unknown QueryAnytime sub-tag: {other}");
-                QueryResult::Error(format!("Unknown QueryAnytime sub-tag: {other}"))
+                return QueryResult::Error(format!(
+                    "QueryAnytime: expected array(1) [tag], got {other:?}"
+                ))
             }
         }
+        match decoder.u8() {
+            Ok(0) => {}
+            Ok(tag) => return QueryResult::Error(format!("QueryAnytime: invalid tag {tag}")),
+            Err(e) => return QueryResult::Error(format!("QueryAnytime: tag is not a word8: {e}")),
+        }
+        let era = match decoder.u8() {
+            Ok(era) if u32::from(era) <= encoding::MAX_HFC_ERA_INDEX => u32::from(era),
+            Ok(era) => return QueryResult::Error(format!("EraIndex: invalid index {era}")),
+            Err(e) => return QueryResult::Error(format!("EraIndex: not a word8: {e}")),
+        };
+        debug!(era, "QueryAnytime: GetEraStart");
+        let summaries = &self.state.era_summaries;
+        let current = self.state.era;
+        let start = if era <= current {
+            summaries.get(era as usize).map(|s| EraBound {
+                slot: s.start_slot,
+                epoch: s.start_epoch,
+                time_pico: s.start_time_pico,
+            })
+        } else if era == current + 1 {
+            summaries.get(current as usize).and_then(|s| s.end.clone())
+        } else {
+            None
+        };
+        QueryResult::EraStart(start)
     }
 
     /// Handle GetCBOR (tag 9) — wraps an inner query and returns its result as raw CBOR bytes.
@@ -490,26 +462,32 @@ impl QueryHandler {
         QueryResult::WrappedCbor(Box::new(inner_result))
     }
 
-    /// Handle QueryHardFork queries (embedded in BlockQuery tag 2).
-    /// Sub-tags: 0=GetInterpreter (EraHistory), 1=GetCurrentEra
+    /// Answer a `QueryHardFork`: `[2, [sub]]` after the `array(2)` header.
+    ///
+    /// ouroboros-consensus release-5.4.0.1 `decodeQueryHardFork`
+    /// (`HardFork/Combinator/Serialisation/SerialiseNodeToClient.hs` L410-417):
+    /// `enforceSize "QueryHardFork" 1`, a `Word8` that is `0` (`GetInterpreter`)
+    /// or `1` (`GetCurrentEra`); anything else is a decoding failure.
     fn handle_hard_fork_query(&self, decoder: &mut minicbor::Decoder<'_>) -> QueryResult {
-        let sub_tag = match decoder.array() {
-            Ok(_) => decoder.u32().unwrap_or(999),
-            Err(_) => decoder.u32().unwrap_or(999),
-        };
-        match sub_tag {
-            0 => {
+        match decoder.array() {
+            Ok(Some(1)) => {}
+            other => {
+                return QueryResult::Error(format!(
+                    "QueryHardFork: expected array(1) [tag], got {other:?}"
+                ))
+            }
+        }
+        match decoder.u8() {
+            Ok(0) => {
                 debug!("QueryHardFork: GetInterpreter (EraHistory)");
                 QueryResult::EraHistory(self.state.era_summaries.clone())
             }
-            1 => {
+            Ok(1) => {
                 debug!("QueryHardFork: GetCurrentEra");
                 QueryResult::HardForkCurrentEra(self.state.era)
             }
-            other => {
-                warn!("Unknown QueryHardFork sub-tag: {other}");
-                QueryResult::Error(format!("Unknown QueryHardFork sub-tag: {other}"))
-            }
+            Ok(other) => QueryResult::Error(format!("QueryHardFork: invalid tag {other}")),
+            Err(e) => QueryResult::Error(format!("QueryHardFork: tag is not a word8: {e}")),
         }
     }
 
@@ -608,7 +586,7 @@ impl QueryHandler {
             24 => governance::handle_gov_state(&self.state),
             25 => governance::handle_drep_state(&self.state, decoder),
             26 => governance::handle_drep_stake_distr(&self.state, decoder),
-            27 => governance::handle_committee_state(&self.state),
+            27 => governance::handle_committee_state(&self.state, decoder),
             28 => governance::handle_filtered_vote_delegatees(&self.state, decoder),
             29 => protocol::handle_account_state(&self.state),
             30 => {
@@ -1114,14 +1092,18 @@ mod tests {
 
     #[test]
     fn test_query_result_cbor_roundtrip() {
-        // Build a MsgQuery CBOR: [3, [0, [1]]]
-        // Outer tag 0 = BlockQuery, inner tag 1 = GetEpochNo
+        // Build a MsgQuery CBOR: [3, [0, [0, [era, [1]]]]]
+        // Outer tag 0 = BlockQuery, QueryIfCurrent in the ledger's era, tag 1 = GetEpochNo
         let mut buf = Vec::new();
         let mut enc = minicbor::Encoder::new(&mut buf);
         enc.array(2).unwrap();
         enc.u32(3).unwrap(); // MsgQuery
         enc.array(2).unwrap();
         enc.u32(0).unwrap(); // outer: BlockQuery
+        enc.array(2).unwrap();
+        enc.u32(0).unwrap(); // QueryIfCurrent
+        enc.array(2).unwrap();
+        enc.u32(NodeStateSnapshot::default().era).unwrap();
         enc.array(1).unwrap();
         enc.u32(1).unwrap(); // inner: GetEpochNo
 
@@ -1299,7 +1281,7 @@ mod tests {
         });
 
         match query(&handler, 27) {
-            QueryResult::CommitteeState(committee, _) => {
+            QueryResult::CommitteeState(committee, _, _) => {
                 assert_eq!(committee.members.len(), 2);
                 assert_eq!(committee.members[0].cold_credential, vec![0x01; 28]);
                 assert_eq!(committee.members[0].hot_status, 0); // Authorized
@@ -1319,12 +1301,14 @@ mod tests {
                     credential_type: 0,
                     delegated_pool: Some(vec![0xbb; 28]),
                     reward_balance: 5_000_000,
+                    active_stake: 0,
                 },
                 StakeAddressSnapshot {
                     credential_hash: vec![0xcc; 28],
                     credential_type: 0,
                     delegated_pool: None,
                     reward_balance: 0,
+                    active_stake: 0,
                 },
             ],
             ..Default::default()
@@ -1788,7 +1772,7 @@ mod tests {
         let handler = QueryHandler::new(11);
         // Default state has no pools, should return empty
         match query(&handler, 18) {
-            QueryResult::RewardInfoPools(pools) => {
+            QueryResult::RewardInfoPools(_, pools) => {
                 assert!(pools.is_empty());
             }
             other => panic!("Expected RewardInfoPools, got {other:?}"),
@@ -1814,7 +1798,11 @@ mod tests {
         enc.u32(3).unwrap(); // tag 3 = MsgQuery
         enc.array(2).unwrap(); // BlockQuery outer [0, Y]
         enc.u32(0).unwrap(); // outer tag 0 = BlockQuery
-        enc.array(1).unwrap(); // Y = [query_tag]
+        enc.array(2).unwrap(); // QueryIfCurrent [0, ns]
+        enc.u32(0).unwrap();
+        enc.array(2).unwrap(); // NS [era, query]
+        enc.u32(NodeStateSnapshot::default().era).unwrap();
+        enc.array(1).unwrap(); // query = [query_tag]
         enc.u32(11).unwrap(); // tag 11 = GetGenesisConfig
         buf
     }

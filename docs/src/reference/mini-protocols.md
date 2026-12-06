@@ -1235,9 +1235,17 @@ shapes. The three version-gated rejections (tag 4 from V20; tags 5 and 21 from
 V21) are enforced explicitly rather than silently answered.
 
 Beyond the Shelley `BlockQuery` tags, Dugite also serves the top-level queries
-`GetCurrentEra`, `GetSystemStart`, `GetChainBlockNo`, `GetChainPoint`; the
-`QueryAnytime` queries `GetEraStart` and `GetCurrentEra`; and the `QueryHardFork`
-queries `GetInterpreter` (era history) and `GetCurrentEra`.
+`GetSystemStart`, `GetChainBlockNo`, `GetChainPoint`; the `QueryAnytime` query
+`GetEraStart` (`[1, [0], era_index]`, answering `Maybe Bound`); and the
+`QueryHardFork` queries `GetInterpreter` (era history) and `GetCurrentEra`.
+
+The decoders are as strict as Haskell's: the top-level `Query` accepts only
+`(2,0)` `BlockQuery`, `(1,1)`, `(1,2)`, `(1,3)` and `(1,4)`, and the HFC
+`BlockQuery` only `(2,0)` `QueryIfCurrent`, `(3,1)` `QueryAnytime` and `(2,2)`
+`QueryHardFork` (ouroboros-consensus 5.4.0.1 `Ledger/Query.hs` and
+`HardFork/Combinator/Serialisation/SerialiseNodeToClient.hs`). Any other shape,
+including a Shelley query sent without its `QueryIfCurrent` wrapper, is a decoding
+failure and ends the LocalStateQuery session.
 
 Source: `cardano-diffusion/api/lib/Cardano/Network/NodeToClient/Version.hs` and
 `ouroboros-consensus/ouroboros-consensus-cardano/src/unstable-cardano-tools/Cardano/Tools/DBAnalyser/Block/Cardano.hs`
