@@ -36,9 +36,10 @@
 //! * the committee, the constitution and the four enacted roots at freeze time
 //!   are the live ones: all of them change only at a boundary, and a boundary is
 //!   where the pulser was frozen.
-//! * the pre-enactment treasury is `ensTreasury` plus the withdrawals the plan
-//!   enacts (`Conway/Rules/Enact.hs` L97-103 subtracts exactly their sum from
-//!   `ensTreasury`, and the seed `ensWithdrawals` is `mempty`).
+//! * the frozen treasury is the live epoch treasury: `setFreshDRepPulsingState`
+//!   seals it into `dpEnactState` (`Conway/Governance.hs` L513), it moves only
+//!   at a boundary, and the wire value of `ensTreasury` is always 0 because
+//!   RATIFY's last step resets it (`Conway/Rules/Ratify.hs` L361).
 //! * hot-key authorisations, resignations and vote delegations are taken from
 //!   live state. They can differ from their freeze-time values only if the
 //!   chain moved them mid-epoch; the boundary applies the plan's decision and
@@ -184,6 +185,7 @@ fn has_changes_to_pparams(gas: &HaskellGovActionState) -> bool {
 pub(super) fn convert_drep_pulsing_state(
     p: &HaskellDRepPulsingState,
     epoch: EpochNo,
+    treasury: u64,
     live: &GovernanceState,
 ) -> DRepPulsingState {
     let ens = &p.rs_enact_state;
@@ -238,16 +240,6 @@ pub(super) fn convert_drep_pulsing_state(
         .map(|((tag, h), s)| (typed_credential_key(*tag, h), s.expiry))
         .collect();
 
-    // `Conway/Rules/Enact.hs` L97-103: the plan's treasury withdrawals came out
-    // of `ensTreasury`, and the seed `ensWithdrawals` was empty, so the
-    // pre-enactment treasury `setFreshDRepPulsingState` sealed is their sum
-    // added back.
-    let enacted_withdrawals: u64 = ens
-        .withdrawals
-        .iter()
-        .fold(0u64, |acc, (_, c)| acc.saturating_add(*c));
-    let treasury = ens.treasury.saturating_add(enacted_withdrawals);
-
     let snapshot = PulsingSnapshot {
         proposals,
         votes_by_action,
@@ -261,6 +253,9 @@ pub(super) fn convert_drep_pulsing_state(
         enacted_committee: live.enacted_committee.clone(),
         enacted_constitution: live.enacted_constitution.clone(),
         snapshot_epoch: epoch,
+        // `ensTreasury` is not on the wire: RATIFY's last step zeroes it
+        // (`Ratify.hs` L361). The sealed value is the epoch treasury at the
+        // freeze, which moves only at a boundary, so it is the live one.
         treasury,
         vote_delegations: live.vote_delegations.clone(),
         drep_distr,

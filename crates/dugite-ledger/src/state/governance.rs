@@ -1311,6 +1311,14 @@ pub(crate) fn ratify_at_boundary(
 
     apply_ratify_decision(&plan, epoch, epochs, certs, gov);
 
+    // A pulser that came from a Haskell snapshot was decided by cardano-node,
+    // not by this code: check once, at the first boundary that applies it,
+    // that replaying its enactments here reached the enact state it carries.
+    if gov.governance.imported_plan_unverified {
+        verify_imported_plan_outcome(&plan, epochs, gov);
+        Arc::make_mut(&mut gov.governance).imported_plan_unverified = false;
+    }
+
     // Positive evidence, at INFO deliberately: a run that logs nothing here is
     // indistinguishable from a run where the boundary never reached this code,
     // and that ambiguity is what made the original #988 evidence worthless.
@@ -1322,6 +1330,64 @@ pub(crate) fn ratify_at_boundary(
         expired = gov.governance.last_expired.len(),
         delayed = gov.governance.last_ratify_delayed,
         "Applied the frozen DRep pulser result at the epoch boundary"
+    );
+}
+
+/// Compare the governance state a boundary produced with the enact state of
+/// the imported plan it applied (Haskell `Epoch.hs` L321-329 copies exactly
+/// these terms from `rsEnactState`). A difference means this node would carry a
+/// ledger cardano-node does not, so it stops rather than carry on.
+///
+/// Panics on a mismatch, as the other consistency checks of the boundary do.
+fn verify_imported_plan_outcome(
+    plan: &PulsedRatifyState,
+    epochs: &EpochSubState,
+    gov: &GovSubState,
+) {
+    let g = &gov.governance;
+    let ens = &plan.enact_state;
+    let mut problems: Vec<String> = Vec::new();
+    if g.committee_expiration != ens.committee_expiration {
+        problems.push("committee members".into());
+    }
+    if g.committee_threshold != ens.committee_threshold {
+        problems.push("committee threshold".into());
+    }
+    // `ensCommittee = SNothing` is no-confidence.
+    if g.no_confidence != ens.committee_threshold.is_none() {
+        problems.push("no-confidence state".into());
+    }
+    if g.constitution != ens.constitution {
+        problems.push("constitution".into());
+    }
+    let roots = &ens.prev_gov_action_ids;
+    if g.enacted_pparam_update != roots.pparam
+        || g.enacted_hard_fork != roots.hard_fork
+        || g.enacted_committee != roots.committee
+        || g.enacted_constitution != roots.constitution
+    {
+        problems.push("enacted governance roots".into());
+    }
+    // `f` is not on the wire; the importer patches it from genesis.
+    let mut expected = plan.cur_pparams.clone();
+    expected.active_slots_coeff = epochs.protocol_params.active_slots_coeff;
+    if epochs.protocol_params != expected {
+        // Name the fields that differ, so a failure is actionable.
+        let live = format!("{:?}", epochs.protocol_params);
+        let want = format!("{expected:?}");
+        let differing: Vec<String> = live
+            .split(", ")
+            .zip(want.split(", "))
+            .filter(|(a, b)| a != b)
+            .map(|(a, b)| format!("{a} vs {b}"))
+            .collect();
+        problems.push(format!("protocol parameters ({})", differing.join("; ")));
+    }
+    assert!(
+        problems.is_empty(),
+        "the first boundary after a Haskell snapshot import produced a governance state that \
+         differs from the imported pulser's enact state in: {}",
+        problems.join(", ")
     );
 }
 
@@ -4222,10 +4288,18 @@ pub(crate) fn forest_add_proposal(
             )),
             prev_action_id.map(|id| format!("{}#{}", id.transaction_id.to_hex(), id.action_index)),
         );
-        // Create PEdges for the new node.
+        // Create PEdges for the new node. A node may already have an entry:
+        // a child added before it left a placeholder carrying that child, and
+        // overwriting it would drop the child from the forest. Keep what is
+        // there and set the parent.
+        let existing_children = g
+            .nodes
+            .get(action_id)
+            .map(|e| e.children.clone())
+            .unwrap_or_default();
         let edges = super::PEdges {
             parent: prev_action_id.cloned(),
-            children: ImblOrdSet::new(),
+            children: existing_children,
         };
         g.nodes.insert(action_id.clone(), edges);
 
@@ -4427,8 +4501,12 @@ pub(crate) fn rebuild_forest_from_flat(
     roots.committee.root = enacted_committee.clone();
     roots.constitution.root = enacted_constitution.clone();
 
-    // Insert each proposal into the forest.
-    for (action_id, state) in proposals {
+    // Insert each proposal into the forest in SUBMISSION order, which is the
+    // order of Haskell's `Proposals` OMap (`proposalsAddAction` appends). The
+    // map iterates by id, under which a child can precede its parent.
+    let mut in_order: Vec<(&GovActionId, &ProposalState)> = proposals.iter().collect();
+    in_order.sort_by_key(|(id, s)| (s.submission_index, (*id).clone()));
+    for (action_id, state) in in_order {
         let purpose = gov_action_purpose_tag(&state.procedure.gov_action);
         if let Some(tag) = purpose {
             let prev = gov_action_raw_prev_id(&state.procedure.gov_action);
@@ -11489,9 +11567,11 @@ mod future_pparams_tests {
                 .min_fee_a,
             2
         );
+        // Only a Definite update is known (`knownFuturePParams`): a Potential
+        // one, even with parameters, yields the current ones.
         assert_eq!(
             potential(Some(queued)).next_epoch_pparams(&cur).min_fee_a,
-            2
+            1
         );
         assert_eq!(potential(None).next_epoch_pparams(&cur).min_fee_a, 1);
     }

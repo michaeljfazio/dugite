@@ -583,6 +583,11 @@ pub struct GovernanceState {
     /// Haskell `cgsFuturePParams` (#977). See [`FuturePParams`] — this feeds
     /// the ledger-view FORECAST, not only the `GetGovState` query.
     pub future_pparams: FuturePParams,
+    /// Set by a Haskell snapshot import that carried a pulser, cleared by the
+    /// first boundary that applies it, which first checks its outcome against
+    /// the enact state the pulser carries. Never serialised.
+    #[serde(skip)]
+    pub imported_plan_unverified: bool,
 }
 
 /// Haskell `FuturePParams` — the protocol parameters that will be in force at
@@ -674,6 +679,13 @@ impl FuturePParams {
     /// Haskell `nextEpochPParams govState` — the parameters that will be in
     /// force after the next boundary, falling back to the current ones.
     ///
+    /// Only a DEFINITE update counts (cardano-ledger
+    /// `95b369053fd32422695a81fb7d5289d6dd35eee2`, `State/Governance.hs`
+    /// L121-134: `nextEpochPParams = fromSMaybe cur . nextEpochUpdatedPParams`,
+    /// `nextEpochUpdatedPParams = maybeToStrictMaybe . knownFuturePParams`,
+    /// and `knownFuturePParams` is `Just` for `DefinitePParamsUpdate` alone).
+    /// A `PotentialPParamsUpdate`, `Just` or not, yields the current ones.
+    ///
     /// This is the term the ledger-view FORECAST reads.
     pub fn next_epoch_pparams<'a>(
         &'a self,
@@ -681,7 +693,6 @@ impl FuturePParams {
     ) -> &'a ProtocolParameters {
         match self {
             FuturePParams::DefinitePParamsUpdate(pp) => pp,
-            FuturePParams::PotentialPParamsUpdate(Some(pp)) => pp,
             _ => current,
         }
     }
@@ -1766,9 +1777,23 @@ impl LedgerState {
     ///
     /// The UTxO set is NOT populated here — the caller must load UTxOs from the
     /// tvar file separately (they are too large to carry in the state struct).
+    ///
+    /// Panics if the snapshot's governance terms do not decode; production
+    /// callers use [`Self::try_from_haskell_snapshot`] and refuse the import.
     pub fn from_haskell_snapshot(
         hs: &dugite_serialization::haskell_snapshot::types::HaskellLedgerState,
     ) -> Self {
+        Self::try_from_haskell_snapshot(hs)
+            .unwrap_or_else(|e| panic!("Haskell snapshot import refused: {e}"))
+    }
+
+    /// [`Self::from_haskell_snapshot`], refusing the import with an error when
+    /// the committee or the proposals do not decode. There is no partial state:
+    /// a node that carried on without them would ratify against the wrong
+    /// committee or an empty proposal set.
+    pub fn try_from_haskell_snapshot(
+        hs: &dugite_serialization::haskell_snapshot::types::HaskellLedgerState,
+    ) -> Result<Self, String> {
         use dugite_serialization::haskell_snapshot::types::*;
 
         // ── Tip ──────────────────────────────────────────────────────────
@@ -2022,13 +2047,10 @@ impl LedgerState {
                     });
                 }
                 Err(e) => {
-                    tracing::warn!(
-                        error = %e,
-                        "Failed to decode committee_raw from Haskell snapshot; \
-                         committee_expiration left empty (governance queries \
-                         and CC quorum checks will be incorrect until next \
-                         from-genesis sync)"
-                    );
+                    return Err(format!(
+                        "cgsCommittee does not decode: {e}; refusing to import a state \
+                         with the wrong committee"
+                    ));
                 }
             }
         }
@@ -2123,18 +2145,32 @@ impl LedgerState {
                 // colliding with `submission_index: 0` assigned above to the
                 // first reconstructed proposal.
                 gov.proposal_count = gov.proposal_count.max(proposal_count as u64);
+
+                // The proposal forest (`pRoots`, `pGraph`). Enactment and
+                // expiry remove an action WITH its descendants and an enacted
+                // action's siblings WITH theirs (Haskell `Proposals.hs`
+                // `proposalsApplyEnactment`, `Epoch.hs` L318-333), and read it
+                // from the live state. Built here, in submission order, from
+                // the roots just loaded.
+                let (roots, graph) = governance::rebuild_forest_from_flat(
+                    &gov.proposals,
+                    &gov.enacted_pparam_update,
+                    &gov.enacted_hard_fork,
+                    &gov.enacted_committee,
+                    &gov.enacted_constitution,
+                );
+                gov.proposal_roots = roots;
+                gov.proposal_graph = graph;
                 info!(
                     proposal_count,
                     "Loaded active governance proposals from Haskell snapshot"
                 );
             }
             Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "Failed to decode proposals_raw from Haskell snapshot; \
-                     gov.proposals left empty (ratification/enactment will be \
-                     incorrect until the next from-genesis sync)"
-                );
+                return Err(format!(
+                    "cgsProposals does not decode: {e}; refusing to import a state \
+                     with the wrong proposal set"
+                ));
             }
         }
 
@@ -2166,7 +2202,12 @@ impl LedgerState {
         // Built last: it reads the committee, enacted roots, vote delegations
         // and live proposals assembled above (see `haskell_gov_import`).
         if let Some(pulser) = &hs.new_epoch_state.gov_state.drep_pulsing {
-            let converted = haskell_gov_import::convert_drep_pulsing_state(pulser, hs.epoch, &gov);
+            let converted = haskell_gov_import::convert_drep_pulsing_state(
+                pulser,
+                hs.epoch,
+                hs.new_epoch_state.treasury,
+                &gov,
+            );
             info!(
                 enacted = converted.ratify_state.enacted.len(),
                 expired = converted.ratify_state.expired.len(),
@@ -2176,6 +2217,7 @@ impl LedgerState {
                 "Loaded the frozen DRep pulser from Haskell snapshot"
             );
             gov.drep_pulsing_state = Some(converted);
+            gov.imported_plan_unverified = true;
         }
 
         // ── Build stake distribution from mark snapshot ──────────────────
@@ -2200,7 +2242,7 @@ impl LedgerState {
             "Building LedgerState from Haskell snapshot"
         );
 
-        LedgerState {
+        Ok(LedgerState {
             utxo: UtxoSubState {
                 utxo_set: UtxoSet::new(),
                 diff_seq: DiffSeq::new(),
@@ -2329,7 +2371,7 @@ impl LedgerState {
             max_lovelace_supply: MAX_LOVELACE_SUPPLY,
             phase2_apply_horizon: None,
             cached_validation_registry: None,
-        }
+        })
     }
 
     /// Set `f` (the active-slot coefficient) on every protocol-parameter value

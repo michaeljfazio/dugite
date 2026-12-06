@@ -839,7 +839,8 @@ pub fn minimal_haskell_state_for_test(
         fee: 0,
     };
     let gov_state = HaskellGovState {
-        proposals_raw: Vec::new(),
+        // `Proposals` with no roots and no actions: array(2)[array(4)[[],[],[],[]], []].
+        proposals_raw: vec![0x82, 0x84, 0x80, 0x80, 0x80, 0x80, 0x80],
         committee_raw: None,
         constitution: None,
         cur_pparams: cur_pparams.clone(),

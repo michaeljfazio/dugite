@@ -1359,6 +1359,7 @@ impl From<GovernanceStateWire> for GovernanceState {
             num_dormant_epochs: g.num_dormant_epochs,
             drep_pulsing_state: g.drep_pulsing_state.map(Into::into),
             future_pparams: g.future_pparams,
+            imported_plan_unverified: false,
         }
     }
 }

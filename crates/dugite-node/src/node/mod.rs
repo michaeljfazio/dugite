@@ -10700,7 +10700,9 @@ impl Node {
         );
 
         // ── Build LedgerState ─────────────────────────────────────────��──
-        let mut state = LedgerState::from_haskell_snapshot(&hs);
+        let mut state = LedgerState::try_from_haskell_snapshot(&hs)
+            .map_err(|e| anyhow::anyhow!(e))
+            .context("Failed to build the ledger state from the Haskell snapshot")?;
 
         // Apply genesis-derived configuration (epoch length, slot config, etc.)
         let shelley_transition = epoch::shelley_transition_epoch_for_magic(network_magic);
