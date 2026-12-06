@@ -424,3 +424,107 @@ fn a_script_without_a_redeemer_refuses_the_block_in_every_era() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// The script-integrity hash of a used language with no cost model (#1518).
+// ---------------------------------------------------------------------------
+//
+// cardano-ledger 95b369053fd3 `Alonzo/PParams.hs` L571-572:
+// `costModelEncoding = serialize' version $ maybe encodeNull encodeCostModel
+// costModel`, and L561-564 for PlutusV1:
+// `LangDepView (serialize' version (serialize' version lang))
+// (serialize' version costModelEncoding)`. `mkScriptIntegrity`
+// (`Alonzo/Tx.hs` L473) builds the view for EVERY used language, and
+// `encodeLangViews` (`PParams.hs` L575-583) writes each one. So for a used
+// PlutusV1 script with no V1 cost model, the language views are the bytes
+// `a1 41 00 41 f6`: map(1), key bstr(0x00), value bstr(0xf6).
+//
+// UTXOW (`Alonzo/Rules/Utxow.hs` L382-384) checks that hash BEFORE collection
+// (L378-381 note that `NoCostModel` is raised later, from
+// `collectTwoPhaseScriptInputs`), so a transaction that declares the Haskell
+// hash passes the integrity check and is then refused as `NoCostModel`, while
+// one that declares the hash with the view left out fails the integrity check.
+
+/// The hash Haskell computes, assembled byte by byte so the test does not
+/// route through the function under test: `blake2b_256(redeemers ||
+/// languageViews)` with no datums term.
+fn haskell_hash_for_missing_v1_model(b: &Built, row: Row) -> Hash32 {
+    let mut preimage =
+        dugite_serialization::encode_redeemers(&b.tx.witness_set.redeemers, row.pv >= 9);
+    preimage.extend_from_slice(&[0xa1, 0x41, 0x00, 0x41, 0xf6]);
+    dugite_primitives::hash::blake2b_256(&preimage)
+}
+
+/// The hash dugite computed before: the used language skipped, empty map.
+fn hash_with_the_view_left_out(b: &Built, row: Row) -> Hash32 {
+    let mut preimage =
+        dugite_serialization::encode_redeemers(&b.tx.witness_set.redeemers, row.pv >= 9);
+    preimage.push(0xa0);
+    dugite_primitives::hash::blake2b_256(&preimage)
+}
+
+/// The Haskell hash passes the integrity check and the transaction is then
+/// refused for the missing cost model, in every era, through both the
+/// mempool path and block apply.
+#[test]
+fn the_haskell_hash_for_a_missing_cost_model_passes_the_integrity_check() {
+    for row in ROWS {
+        let mut b = build(row, false, true, true);
+        b.tx.body.script_data_hash = Some(haskell_hash_for_missing_v1_model(&b, row));
+
+        let errors = admit(&b).expect_err(&format!("{row:?}: refused"));
+        assert!(
+            !errors
+                .iter()
+                .any(|e| matches!(e, ValidationError::ScriptDataHashMismatch { .. })),
+            "{row:?}: the Haskell hash must satisfy the integrity check: {errors:?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|e| matches!(e, ValidationError::Phase2NoCostModel { .. })),
+            "{row:?}: refused for the cost model: {errors:?}"
+        );
+
+        let (_, r) = apply_one(&b, row);
+        let e = r.expect_err(&format!("{row:?}: the block is refused"));
+        assert!(
+            e.contains("Phase2CollectErrors") && e.contains("NoCostModel"),
+            "{row:?}: block refused for the collection error, not the hash: {e}"
+        );
+    }
+}
+
+/// The hash with the view left out (what dugite used to expect) is the
+/// integrity failure, and the failure carries the Haskell value as expected.
+#[test]
+fn the_hash_with_the_view_left_out_fails_the_integrity_check() {
+    for row in ROWS {
+        let mut b = build(row, false, true, true);
+        let wrong = hash_with_the_view_left_out(&b, row);
+        let right = haskell_hash_for_missing_v1_model(&b, row);
+        assert_ne!(wrong, right);
+        b.tx.body.script_data_hash = Some(wrong);
+
+        let errors = admit(&b).expect_err(&format!("{row:?}: refused"));
+        let mismatch = errors
+            .iter()
+            .find_map(|e| match e {
+                ValidationError::ScriptDataHashMismatch { actual, .. } => Some(actual.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{row:?}: integrity failure expected: {errors:?}"));
+        assert_eq!(
+            mismatch,
+            right.to_hex(),
+            "{row:?}: the computed hash carries the null view"
+        );
+
+        let (_, r) = apply_one(&b, row);
+        let e = r.expect_err(&format!("{row:?}: the block is refused"));
+        assert!(
+            e.contains("Script data hash mismatch"),
+            "{row:?}: block refused by the integrity check: {e}"
+        );
+    }
+}
