@@ -1238,7 +1238,11 @@ impl RewardFold {
         // LAST, so a script credential would be folded after key credentials
         // with a larger hash. Which credentials a pulse covers is unobservable
         // in the result but is what the `Pulsing` arm of `nesRu` reports.
-        queue.sort_unstable_by_key(|c| (c.as_ref()[28] != 1, c.as_ref()[..28].to_vec()));
+        // Compared in place: a key function would allocate a `Vec` per comparison key.
+        queue.sort_unstable_by(|a, b| {
+            let (a, b) = (a.as_ref(), b.as_ref());
+            (a[28] != 1, &a[..28]).cmp(&(b[28] != 1, &b[..28]))
+        });
         RewardFold {
             queue,
             cursor: 0,
@@ -1566,6 +1570,29 @@ mod fold_differential {
         assert_eq!(RewardFold::pulse_size(161, 40), 2, "just past 4k");
         // Mainnet: 1.3M credentials, k = 2160 => 4k = 8640.
         assert_eq!(RewardFold::pulse_size(1_300_000, 2160), 151);
+    }
+    /// The work queue is in `Ord (Credential Staking)` order: every script credential before
+    /// every key credential, then by hash. The sort compares in place (no per-key allocation),
+    /// and its order is identical to the allocating key function it replaced.
+    #[test]
+    fn fold_queue_order_is_script_first_then_hash() {
+        let mut delegations: HashMap<Hash32, Hash28> = HashMap::new();
+        let pool = Hash28::from_bytes([1; 28]);
+        let mut expected_keys = Vec::new();
+        for i in 0..200u32 {
+            let mut bytes = [0u8; 32];
+            let h = i.wrapping_mul(2_654_435_761);
+            bytes[..4].copy_from_slice(&h.to_be_bytes());
+            bytes[4] = (i % 7) as u8;
+            bytes[28] = u8::from(i % 3 == 0);
+            delegations.insert(Hash32::from_bytes(bytes), pool);
+            expected_keys.push(bytes);
+        }
+        expected_keys.sort_unstable_by_key(|c| (c[28] != 1, c[..28].to_vec()));
+        let fold = RewardFold::new(&delegations);
+        let got: Vec<[u8; 32]> = fold.remaining().iter().map(|c| *c.as_bytes()).collect();
+        assert_eq!(got, expected_keys);
+        assert!(got.iter().take_while(|c| c[28] == 1).count() > 0);
     }
 }
 
