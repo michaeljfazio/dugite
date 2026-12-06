@@ -79,6 +79,52 @@ pub(crate) fn check_block_indices_in_range(
     Ok(())
 }
 
+/// The `IsValid` flag of each of a block's `bodies` transactions, from its `invalid_transactions`
+/// list, exactly as cardano-ledger computes it (`alignedValidFlags`, `Alonzo/BlockBody/Internal.hs`
+/// `95b369053fd3` L282-290):
+///
+/// ```haskell
+/// alignedValidFlags = alignedValidFlags' (-1)
+///   where
+///     alignedValidFlags' _ n [] = Seq.replicate n Phase2Valid
+///     alignedValidFlags' prev n (x : xs) =
+///       Seq.replicate (x - prev - 1) Phase2Valid
+///         Seq.>< Phase2Invalid
+///         Seq.<| alignedValidFlags' x (n - (x - prev)) xs
+/// ```
+///
+/// then `Seq.zipWith4` pairs them with the bodies (truncating to the shorter). For a strictly
+/// ascending list this is "invalid exactly at the listed indices". The list is a plain
+/// `decodeList` with only a range check, so a repeated or unsorted index decodes, and the
+/// flags then come out of this recursion (`[0, 0]` over two transactions flags both, `[1, 0]`
+/// flags only the second), NOT out of set membership. `replicate` of a negative count is empty.
+pub(crate) fn aligned_valid_flags(bodies: usize, invalid_indices: &[u64]) -> Vec<bool> {
+    let mut flags: Vec<bool> = Vec::with_capacity(bodies);
+    let mut prev: i128 = -1;
+    let mut n: i128 = bodies as i128;
+    for &x in invalid_indices {
+        if flags.len() >= bodies {
+            break;
+        }
+        let x = i128::from(x);
+        let valid_run = (x - prev - 1).max(0) as usize;
+        flags.extend(std::iter::repeat_n(
+            true,
+            valid_run.min(bodies - flags.len()),
+        ));
+        flags.push(false);
+        n -= x - prev;
+        prev = x;
+    }
+    let tail = n.max(0) as usize;
+    flags.extend(std::iter::repeat_n(
+        true,
+        tail.min(bodies.saturating_sub(flags.len())),
+    ));
+    flags.truncate(bodies);
+    flags
+}
+
 /// The key of a block's auxiliary-data map: an `IntMap` key (`decodeInt`) that must index one of
 /// the block's transactions (`auxDataSeqDecoder`, "Some Auxiliarydata index is not in the
 /// range"). A transaction count is far below 2^32, so any key above `u32::MAX` is out of range
@@ -991,5 +1037,74 @@ mod tests {
             b.get(&674),
             Some(&M::Map(vec![(M::Text("msg".into()), M::Text("hi".into()))]))
         );
+    }
+}
+
+#[cfg(test)]
+mod aligned_flags_tests {
+    use super::aligned_valid_flags;
+
+    /// A direct transliteration of Haskell's `alignedValidFlags'` (with `Seq.replicate` of a
+    /// negative count empty), then the `zipWith4` truncation to `bodies`.
+    fn haskell(bodies: usize, xs: &[i64]) -> Vec<bool> {
+        fn go(prev: i64, n: i64, xs: &[i64]) -> Vec<bool> {
+            match xs {
+                [] => vec![true; n.max(0) as usize],
+                [x, rest @ ..] => {
+                    let mut v = vec![true; (x - prev - 1).max(0) as usize];
+                    v.push(false);
+                    v.extend(go(*x, n - (x - prev), rest));
+                    v
+                }
+            }
+        }
+        let mut v = go(-1, bodies as i64, xs);
+        v.truncate(bodies);
+        v
+    }
+
+    #[test]
+    fn matches_the_haskell_recursion_on_every_list_of_small_indices() {
+        for bodies in 1usize..=5 {
+            let max = bodies as i64;
+            // every list of length 0..=4 over 0..bodies
+            let mut lists: Vec<Vec<i64>> = vec![vec![]];
+            for _ in 0..4 {
+                let mut next = lists.clone();
+                for l in &lists {
+                    for x in 0..max {
+                        let mut m = l.clone();
+                        m.push(x);
+                        next.push(m);
+                    }
+                }
+                next.sort();
+                next.dedup();
+                lists = next;
+            }
+            for l in lists {
+                let idx: Vec<u64> = l.iter().map(|x| *x as u64).collect();
+                assert_eq!(
+                    aligned_valid_flags(bodies, &idx),
+                    haskell(bodies, &l),
+                    "bodies {bodies}, invalid {l:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_sorted_unique_list_flags_exactly_the_listed_indices() {
+        assert_eq!(
+            aligned_valid_flags(4, &[1, 3]),
+            vec![true, false, true, false]
+        );
+        assert_eq!(aligned_valid_flags(3, &[]), vec![true; 3]);
+    }
+
+    #[test]
+    fn repeated_and_unsorted_lists_follow_the_recursion_not_set_membership() {
+        assert_eq!(aligned_valid_flags(2, &[0, 0]), vec![false, false]);
+        assert_eq!(aligned_valid_flags(2, &[1, 0]), vec![true, false]);
     }
 }

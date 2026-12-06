@@ -225,6 +225,11 @@ impl<'a> Gen<'a> {
     }
 
     /// The same, as the `Lovelace` newtype.
+    /// A non-zero amount (`decodePositiveCoin`).
+    pub fn positive_lovelace(&mut self) -> Lovelace {
+        Lovelace(self.coin().max(1))
+    }
+
     pub fn lovelace(&mut self) -> Lovelace {
         Lovelace(self.coin())
     }
@@ -1518,7 +1523,8 @@ impl Gen<'_> {
                 Vec::new()
             },
             treasury_value: (has_conway_gov && self.chance(128)).then(|| self.lovelace()),
-            donation: (has_conway_gov && self.chance(128)).then(|| self.lovelace()),
+            // `decodePositiveCoin`: a zero donation is a decode failure.
+            donation: (has_conway_gov && self.chance(128)).then(|| self.positive_lovelace()),
             sub_transactions: if dijkstra { sub_txs } else { Vec::new() },
             account_balance_intervals: if dijkstra {
                 balance_intervals
@@ -2005,7 +2011,7 @@ impl Gen<'_> {
             voting_procedures,
             proposal_procedures: proposal_set,
             treasury_value: self.chance(128).then(|| self.lovelace()),
-            donation: self.chance(128).then(|| self.lovelace()),
+            donation: self.chance(128).then(|| self.positive_lovelace()),
             direct_deposits,
             account_balance_intervals: balance_intervals,
             auxiliary_data_hash: self.chance(160).then(|| self.hash32()),
