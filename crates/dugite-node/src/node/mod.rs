@@ -52,7 +52,6 @@ use crate::node::peer_connection::PeerConnection;
 use dugite_consensus::chain_fragment::ChainFragment;
 use dugite_consensus::praos::BlockIssuerInfo;
 use dugite_consensus::OuroborosPraos;
-use dugite_consensus::ValidationMode;
 use dugite_ledger::{BlockValidationMode, LedgerState};
 use dugite_mempool::{Mempool, MempoolConfig};
 use dugite_network::{Governor, GovernorConfig, PeerTargets, RollbackAnnouncement};
@@ -7961,12 +7960,18 @@ impl Node {
         let current_slot_for_check = wall_clock_slot
             .or_else(|| ls.tip.point.slot())
             .unwrap_or(block.slot());
-        match self.consensus.validate_header_full(
+        // The opcert counters are the PARENT STATE's, as in Haskell (`csCounters`
+        // is in the chain-dependent state that is rolled back with the ledger,
+        // `Protocol/Praos.hs` L272, L489, L522-523): the engine's own map misses
+        // this node's forged and bridged blocks and keeps counters of abandoned
+        // forks. The ledger apply records the counter of an accepted block.
+        match self.consensus.validate_header_with_chain_counters(
+            &ls.consensus.opcert_counters,
             &inputs.header,
             current_slot_for_check,
             inputs.issuer_info.as_ref(),
             inputs.overlay_ctx.as_ref(),
-            ValidationMode::Full,
+            self.consensus.strict_verification(),
             Some(inputs.pv_major),
             inputs.tip_slot,
         ) {

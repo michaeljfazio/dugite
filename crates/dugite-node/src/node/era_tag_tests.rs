@@ -64,6 +64,12 @@ pub(super) fn shelley_genesis_json(pv_major: u64, security_param: u64) -> String
 /// Real keys for one pool: Ed25519 cold key, VRF, Sum6Kes, and an opcert signed
 /// by the cold key.
 pub(super) fn pool_credentials() -> (BlockProducerCredentials, Hash32) {
+    pool_credentials_with_counter(0)
+}
+
+/// [`pool_credentials`] with the operational certificate's issue number
+/// `opcert_seq`: the same pool, VRF and KES keys, a differently signed opcert.
+pub(super) fn pool_credentials_with_counter(opcert_seq: u64) -> (BlockProducerCredentials, Hash32) {
     let cold_sk = PaymentSigningKey::from_bytes(&[0x11; 32]).expect("cold key");
     let cold_vkey = cold_sk.verification_key().to_bytes().to_vec();
     let pool_id = blake2b_224(&cold_vkey);
@@ -71,7 +77,7 @@ pub(super) fn pool_credentials() -> (BlockProducerCredentials, Hash32) {
     let vrf_kp = vrf::generate_vrf_keypair_from_secret(&[0x22; 32]);
     let (kes_sk, kes_pk) = kes::kes_keygen(&[0x33; 32]).expect("kes keygen");
 
-    let (opcert_seq, opcert_kes_period) = (0u64, 0u64);
+    let opcert_kes_period = 0u64;
     let signable =
         dugite_crypto::ocert::ocert_signable_bytes(&kes_pk, opcert_seq, opcert_kes_period);
     let sigma = cold_sk.sign(&signable);
@@ -331,6 +337,10 @@ impl Harness {
         );
     }
 
+    pub(super) async fn ledger_epoch(&self) -> u64 {
+        self.node.ledger_state.read().await.epoch.0
+    }
+
     pub(super) async fn ledger_era(&self) -> Era {
         self.node.ledger_state.read().await.era
     }
@@ -343,7 +353,7 @@ impl Harness {
         self.node.chain_db.read().await.get_tip().point
     }
 
-    fn header_failures(&self) -> u64 {
+    pub(super) fn header_failures(&self) -> u64 {
         self.node
             .metrics
             .header_validation_failures_total

@@ -51,15 +51,23 @@ fn bad_vrf(honest: &[u8], h: &Harness) -> Vec<u8> {
 }
 
 /// Bytes of a block at the first slot after `after` where the pool is NOT
-/// elected: its VRF leader value is over the threshold.
+/// elected: a STRICT node refuses its VRF leader value as over the threshold.
+/// (The harness engine is non-strict and tolerates that failure at every slot,
+/// so the slot is chosen with `validate_strict`, and the failure must be the
+/// leader-threshold check itself, not for example a forecast-range error.)
 async fn not_elected(h: &mut Harness, after: u64, block_no: u64, prev: Hash32) -> Vec<u8> {
     for slot in after + 1..after + 400 {
         let cbor = h.forge_at(Era::Conway, PV, slot, block_no, prev).await;
         let block = h.decode(&cbor).unwrap();
         h.node.skip_block_no_check_for_test = true;
-        let failed = h.node.validate_peer_header_full(&block).await.is_err();
+        let checked = h.validate_strict(&block).await;
         h.node.skip_block_no_check_for_test = false;
-        if failed {
+        if let Err(e) = checked {
+            let text = e.to_string();
+            assert!(
+                text.contains("VRF leader eligibility"),
+                "slot {slot}: the failure must be the leader threshold, got: {text}"
+            );
             return cbor;
         }
     }
@@ -303,28 +311,282 @@ async fn startup_replay_keeps_an_honest_stored_chain() {
     assert!(!h.is_marked_invalid(stored.hash()).await);
 }
 
-/// The counter comes from the ledger state at the parent: a snapshot that holds
-/// a higher counter for the pool than the stored block carries refuses it.
+/// The counter comes from the ledger state at the parent: a ledger that holds
+/// a higher counter for the pool than the stored blocks carry refuses the FIRST
+/// stored block, the chain is cut back to the ledger tip, that block is cached
+/// invalid, and the refusal is a header failure.
 #[tokio::test(flavor = "multi_thread")]
 async fn startup_replay_takes_the_opcert_counter_from_the_ledger_state() {
-    let (h, tip, honest, stored) =
+    let (mut h, tip, _honest, stored) =
         restarted_with_stored_copy(false, |honest, _| honest.to_vec()).await;
     let pool = dugite_primitives::hash::blake2b_224(&stored.header.issuer_vkey);
+    let (ledger_tip, first) = {
+        let mut ls = h.node.ledger_state.write().await;
+        ls.consensus
+            .opcert_counters
+            .insert(pool, stored.header.operational_cert.sequence_number + 5);
+        let tip = ls.tip.point.clone();
+        let db = h.node.chain_db.read().await;
+        let (slot, hash, _) = db
+            .get_next_block_after_point(tip.slot().unwrap(), tip.hash().unwrap())
+            .expect("read")
+            .expect("a stored successor");
+        (tip, (slot.0, hash))
+    };
+    assert_ne!(point(first), point((stored.slot().0, *stored.hash())));
+    let failures = h.header_failures();
+
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    h.node.replay_ledger_from_storage(shutdown_rx).await;
+
+    assert_eq!(h.ledger_tip_point().await, ledger_tip, "nothing applied");
+    assert_eq!(h.chain_db_tip_point().await, ledger_tip, "chain cut back");
+    assert!(
+        h.is_marked_invalid(&first.1).await,
+        "the first stored block is the one refused"
+    );
+    assert_eq!(h.header_failures(), failures + 1, "a header failure");
+    let _ = tip;
+}
+
+/// Unpaired UTxO store (after an unclean crash the store may be ahead of the
+/// snapshot): the LEDGER rules cannot be used, the header check still runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_replay_checks_headers_when_the_store_is_unpaired() {
+    let probe = Harness::new(PV).await;
+    let (h, tip, honest, bad) =
+        restarted_with_stored_copy(false, |honest, _| bad_kes(honest, &probe)).await;
+    h.node
+        .ledger_state
+        .write()
+        .await
+        .utxo
+        .utxo_set
+        .set_store_paired(false);
+    assert_replay_rejected(h, tip, honest, bad).await;
+}
+
+// ---------------------------------------------------------------------------
+// The counters are the chain's, not the engine's
+// ---------------------------------------------------------------------------
+
+/// A snapshot persists the ledger's counters as they are: they were once
+/// overwritten from the engine's map, which is stale.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ledger_snapshot_keeps_the_chains_opcert_counters() {
+    let (h, tip) = harness().await;
+    let _ = tip;
+    let pool = h.creds.pool_id;
     h.node
         .ledger_state
         .write()
         .await
         .consensus
         .opcert_counters
-        .insert(pool, stored.header.operational_cert.sequence_number + 5);
-    let mut h = h;
-    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    h.node.replay_ledger_from_storage(shutdown_rx).await;
-    let _ = (tip, honest);
-    // The earlier volatile blocks of the image carry the same stale counter, so
-    // the replay stops before the stored block: the chain is cut back to the
-    // ledger, and the block it stopped on is invalid.
-    let stored_point = point((stored.slot().0, *stored.hash()));
-    assert_ne!(h.ledger_tip_point().await, stored_point);
-    assert_eq!(h.chain_db_tip_point().await, h.ledger_tip_point().await);
+        .insert(pool, 7);
+    h.node.save_ledger_snapshot().await;
+    assert_eq!(
+        h.node
+            .ledger_state
+            .read()
+            .await
+            .consensus
+            .opcert_counters
+            .get(&pool),
+        Some(&7)
+    );
+}
+
+/// A pool rotates its opcert twice. The first rotation reaches the ledger by
+/// the gap bridge (which never touches the engine), a snapshot is saved, and
+/// the pool's next block carries the second rotation. The counter that block is
+/// judged against is the chain's (1), so n = 2 is `m + 1` and the block applies.
+/// With the engine's map (empty here) as the counter, 2 > 0 + 1 is an
+/// over-increment and the honest block is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_rotation_after_a_bridged_first_is_accepted() {
+    let (mut h, tip) = harness().await;
+    // A live node is strict (set once the startup replay is over).
+    h.node.consensus.set_strict_verification(true);
+    h.creds = super::era_tag_tests::pool_credentials_with_counter(1).0;
+    let honest2 = honest_on(&mut h, tip, 2).await;
+    let b2 = store_unapplied_bytes(&mut h, honest2).await;
+    assert!(h.node.handle_ledger_rollback(&point(b2)).await);
+    h.node.save_ledger_snapshot().await;
+
+    h.creds = super::era_tag_tests::pool_credentials_with_counter(2).0;
+    let honest3 = honest_on(&mut h, b2, 3).await;
+    let b3 = h.deliver(&honest3).await;
+
+    assert_eq!(
+        h.ledger_tip_point().await,
+        point((b3.slot().0, *b3.hash())),
+        "the honest block applies"
+    );
+    assert!(!h.is_marked_invalid(b3.hash()).await);
+}
+
+/// Counters of an abandoned fork do not survive the switch: a block whose
+/// opcert carries the counter the pool had before the abandoned fork's rotation
+/// is accepted on the new chain. With the engine's map, which is never rolled
+/// back, the abandoned block's counter 1 makes the honest counter 0 a
+/// regression.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fork_switch_forgets_the_abandoned_forks_opcert_counter() {
+    let (mut h, tip) = harness().await;
+    // A live node is strict (set once the startup replay is over).
+    h.node.consensus.set_strict_verification(true);
+    // The harness seeds its stake snapshot after `Node::new`, so the LedgerSeq's
+    // anchor lacks it and a rollback would rebuild a ledger without the pool.
+    // Re-anchor on the seeded state at the bootstrap tip.
+    {
+        let ls = h.node.ledger_state.read().await;
+        h.node
+            .ledger_seq
+            .write()
+            .await
+            .reset_anchor(ls.clone_without_utxos());
+    }
+    // The abandoned fork: one block carrying counter 1, applied live.
+    h.creds = super::era_tag_tests::pool_credentials_with_counter(1).0;
+    let x = honest_on(&mut h, tip, 2).await;
+    let x = h.deliver(&x).await;
+    let pool = h.creds.pool_id;
+    assert_eq!(
+        h.node
+            .ledger_state
+            .read()
+            .await
+            .consensus
+            .opcert_counters
+            .get(&pool),
+        Some(&1)
+    );
+    // The winning fork: two blocks with counter 0 on the same parent. The
+    // harness picks their slots against the ledger it has, whose tip is X
+    // (counter 1), so the counter is put back to the parent's 0 while it
+    // searches and restored for the delivery.
+    let set_counter = |h: &Harness, n: u64| {
+        let ls = h.node.ledger_state.clone();
+        async move {
+            ls.write().await.consensus.opcert_counters.insert(pool, n);
+        }
+    };
+    h.creds = super::era_tag_tests::pool_credentials_with_counter(0).0;
+    set_counter(&h, 0).await;
+    let (_, y_bytes) = h
+        .honest_leader_block(Era::Conway, PV, x.slot().0 + 1, x.slot().0 + 200, 2, tip.1)
+        .await;
+    let y_block = h.decode(&y_bytes).unwrap();
+    let y = (y_block.slot().0, *y_block.hash());
+    let y2_bytes = honest_on(&mut h, y, 3).await;
+    set_counter(&h, 1).await;
+    h.deliver(&y_bytes).await;
+    let y2 = h.deliver(&y2_bytes).await;
+
+    assert_eq!(
+        h.ledger_tip_point().await,
+        point((y2.slot().0, *y2.hash())),
+        "the longer fork is adopted"
+    );
+    assert_eq!(
+        h.node
+            .ledger_state
+            .read()
+            .await
+            .consensus
+            .opcert_counters
+            .get(&pool),
+        Some(&0),
+        "the abandoned fork's counter is gone with its block"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Counter bounds, an epoch boundary, an unpaired store, in the bridge
+// ---------------------------------------------------------------------------
+
+/// Praos' upper bound (`CounterOverIncrementedOCERT`, `Protocol/Praos.hs`
+/// L653): n = m + 1 is accepted, n = m + 2 is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn bridge_refuses_an_opcert_over_increment_and_accepts_the_next_counter() {
+    let (mut h, tip) = harness().await;
+    let pool = h.creds.pool_id;
+    h.node
+        .ledger_state
+        .write()
+        .await
+        .consensus
+        .opcert_counters
+        .insert(pool, 4);
+
+    h.creds = super::era_tag_tests::pool_credentials_with_counter(6).0;
+    let over = honest_on(&mut h, tip, 2).await;
+    let over = store_unapplied_bytes(&mut h, over).await;
+    assert_bridge_rejected(&mut h, tip, over).await;
+
+    h.creds = super::era_tag_tests::pool_credentials_with_counter(5).0;
+    let next = h
+        .honest_leader_block(Era::Conway, PV, over.0 + 1, over.0 + 200, 2, tip.1)
+        .await
+        .1;
+    let next = store_unapplied_bytes(&mut h, next).await;
+    assert!(h.node.handle_ledger_rollback(&point(next)).await);
+    assert_eq!(h.ledger_tip_point().await, point(next));
+}
+
+/// The bridged span crosses an epoch boundary: the first block is in epoch 1,
+/// judged by the pre-rotation `mark` distribution, the second by the rotated
+/// `set`.
+#[tokio::test(flavor = "multi_thread")]
+async fn bridge_validates_headers_across_an_epoch_boundary() {
+    let (mut h, tip) = harness().await;
+    let epoch_start = super::era_tag_tests::EPOCH_LENGTH;
+    assert!(tip.0 < epoch_start);
+    let (slot, cbor) = h
+        .honest_leader_block(Era::Conway, PV, epoch_start, epoch_start + 50, 2, tip.1)
+        .await;
+    assert!(slot >= epoch_start);
+    let b2 = store_unapplied_bytes(&mut h, cbor).await;
+    let honest3 = honest_on(&mut h, b2, 3).await;
+    let b3 = store_unapplied_bytes(&mut h, honest3).await;
+
+    assert!(h.node.handle_ledger_rollback(&point(b3)).await);
+    assert_eq!(h.ledger_tip_point().await, point(b3));
+    assert_eq!(h.ledger_epoch().await, 1, "the span crossed the boundary");
+    assert!(!h.is_marked_invalid(&b3.1).await);
+}
+
+async fn unpaired_harness() -> (Harness, (u64, Hash32)) {
+    let mut h = Harness::new_with(PV, 40, super::startup_replay_tests::lsm_storage()).await;
+    let tip = h.bootstrap(Era::Conway, PV).await;
+    h.node
+        .ledger_state
+        .write()
+        .await
+        .utxo
+        .utxo_set
+        .set_store_paired(false);
+    (h, tip)
+}
+
+/// An unpaired store rules out the ledger rules, not the header check.
+#[tokio::test(flavor = "multi_thread")]
+async fn bridge_checks_headers_when_the_store_is_unpaired() {
+    let (mut h, tip) = unpaired_harness().await;
+    let honest = honest_on(&mut h, tip, 2).await;
+    let bad = bad_kes(&honest, &h);
+    let bad = store_unapplied_bytes(&mut h, bad).await;
+    assert_bridge_rejected(&mut h, tip, bad).await;
+}
+
+/// Control: with the store unpaired an honest stored block is still bridged.
+#[tokio::test(flavor = "multi_thread")]
+async fn bridge_applies_an_honest_block_when_the_store_is_unpaired() {
+    let (mut h, tip) = unpaired_harness().await;
+    let honest = honest_on(&mut h, tip, 2).await;
+    let b2 = store_unapplied_bytes(&mut h, honest).await;
+    assert!(h.node.handle_ledger_rollback(&point(b2)).await);
+    assert_eq!(h.ledger_tip_point().await, point(b2));
+    assert!(!h.is_marked_invalid(&b2.1).await);
 }

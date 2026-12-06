@@ -1043,40 +1043,36 @@ impl OuroborosPraos {
         result
     }
 
-    /// Full header validation of a block read back from our OWN storage (a
-    /// VolatileDB block in the startup replay or the ledger gap bridge), against
-    /// the chain-dependent state of ITS parent.
+    /// Full header validation against the CHAIN-DERIVED opcert counters of the
+    /// block's parent state, not this engine's own map.
     ///
-    /// Haskell applies a block it has not applied before with `ApplyVal`, which
-    /// runs `validateHeader` (VRF, KES, opcert, leader) inside `applyHelper`
-    /// (ouroboros-consensus 5.4.0.1 `Ledger/Extended.hs` L296-302); this is the
-    /// same check for a block that did not come through the live path. It
-    /// differs from [`Self::validate_header_full`] in four ways, each because the
-    /// block is judged where Haskell judges it, not where it arrived:
+    /// Haskell keeps the counters in the `PraosState` of the chain-dependent
+    /// state (`praosStateOCertCounters`, `Protocol/Praos.hs` L272), reads them in
+    /// `validateKESSignature cfg lv (praosStateOCertCounters cs) b` (L489) and
+    /// writes them in `updateChainDepState` (`Map.insert hk n`, L522-523). That
+    /// state is part of the `ExtLedgerState` (`headerState`), so it is rolled
+    /// back with the ledger and never carries a counter of an abandoned fork or
+    /// misses one of a block applied by another path. The ledger state's
+    /// `consensus.opcert_counters` is dugite's copy of it, written by the ledger
+    /// apply for every block. This engine's own map is written only by the live
+    /// header path, so it misses this node's own forged blocks and bridged
+    /// blocks, and is never rolled back.
     ///
-    /// * The opcert counters `m` are the ones of the PARENT STATE
-    ///   (`chain_dep_counters`, the ledger's `consensus.opcert_counters` at the
-    ///   block's parent, Haskell's `csCounters`), not this engine's own map,
-    ///   which describes the chain the live path last saw. The ledger apply that
-    ///   follows records the block's counter, so nothing is written back here.
-    /// * The check is STRICT whatever the engine's own mode says: the engine is
-    ///   non-strict during the startup replay (initial sync), but a block that is
-    ///   being re-applied for the first time has no such excuse.
-    /// * There is no wall-clock check: Haskell's `initialChainSelection` does
-    ///   not trim or refuse VolatileDB blocks from the future (its own TODO,
-    ///   `ChainSel.hs` L139-157), and a clock set back must not reject honest
-    ///   stored blocks.
-    /// * There is no forecast-range check: the ledger is ticked from the parent
-    ///   to the block's slot, not forecast from a tip.
-    ///
-    /// Read-only against `self`.
-    pub fn validate_stored_header_full(
+    /// `strict` selects whether a VRF/KES/opcert failure is fatal; `current_slot`
+    /// and `ledger_tip_slot` are the clock and forecast arguments of
+    /// [`Self::validate_header_full`]. Read-only against `self`: the ledger apply
+    /// that follows records the counter.
+    #[allow(clippy::too_many_arguments)]
+    pub fn validate_header_with_chain_counters(
         &self,
         chain_dep_counters: &HashMap<Hash28, u64>,
         header: &BlockHeader,
+        current_slot: SlotNo,
         issuer_info: Option<&BlockIssuerInfo>,
         overlay_ctx: Option<&OverlayContext>,
+        strict: bool,
         envelope_pv_major: Option<u64>,
+        ledger_tip_slot: Option<SlotNo>,
     ) -> Result<(), ConsensusError> {
         // Every field is named so a field added to the struct is a compile
         // error here, not a silently defaulted one.
@@ -1088,7 +1084,7 @@ impl OuroborosPraos {
             slots_per_kes_period: self.slots_per_kes_period,
             max_kes_evolutions: self.max_kes_evolutions,
             tip: self.tip.clone(),
-            strict_verification: true,
+            strict_verification: strict,
             checkpoints: self.checkpoints.clone(),
             max_major_prot_ver: self.max_major_prot_ver,
             opcert_counters: chain_dep_counters.clone(),
@@ -1096,10 +1092,48 @@ impl OuroborosPraos {
         };
         temp.validate_header_full(
             header,
-            header.slot,
+            current_slot,
             issuer_info,
             overlay_ctx,
             ValidationMode::Full,
+            envelope_pv_major,
+            ledger_tip_slot,
+        )
+    }
+
+    /// [`Self::validate_header_with_chain_counters`] for a block read back from
+    /// our OWN storage (a VolatileDB block in the startup replay or the ledger
+    /// gap bridge).
+    ///
+    /// Haskell applies a block it has not applied before with `ApplyVal`, which
+    /// runs `validateHeader` (VRF, KES, opcert, leader) inside `applyHelper`
+    /// (ouroboros-consensus 5.4.0.1 `Ledger/Extended.hs` L296-302). Differences
+    /// from the live check, each because the block is judged where Haskell
+    /// judges it, not where it arrived:
+    ///
+    /// * STRICT whatever the engine's own mode says: the engine is non-strict
+    ///   during the startup replay (initial sync), but a block being applied for
+    ///   the first time has no such excuse.
+    /// * No wall-clock check: Haskell's `initialChainSelection` does not trim or
+    ///   refuse VolatileDB blocks from the future (its own TODO, `ChainSel.hs`
+    ///   L139-157), and a clock set back must not reject honest stored blocks.
+    /// * No forecast-range check: the ledger is ticked from the parent to the
+    ///   block's slot, not forecast from a tip.
+    pub fn validate_stored_header_full(
+        &self,
+        chain_dep_counters: &HashMap<Hash28, u64>,
+        header: &BlockHeader,
+        issuer_info: Option<&BlockIssuerInfo>,
+        overlay_ctx: Option<&OverlayContext>,
+        envelope_pv_major: Option<u64>,
+    ) -> Result<(), ConsensusError> {
+        self.validate_header_with_chain_counters(
+            chain_dep_counters,
+            header,
+            header.slot,
+            issuer_info,
+            overlay_ctx,
+            true,
             envelope_pv_major,
             None,
         )
