@@ -235,6 +235,55 @@ async fn a_fresh_devnet_admits_a_conway_transaction_after_its_first_block() {
     }
 }
 
+/// The two era-history views a node serves must not be confused: `GetInterpreter` ends the
+/// FINAL era at its safe-zone horizon (`with_final_era_horizon`), but `GetEraStart` for the next
+/// era is `Nothing` unless a hard fork is KNOWN (consensus `SituatedNext`), and a horizon is not
+/// a transition. Driven through the node's own builders and the real query handler.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn get_era_start_for_the_next_era_is_not_the_safe_zone_horizon() {
+    use crate::node::n2c_query::{NodeStateSnapshot, QueryHandler, QueryResult};
+    let mut h = Harness::new_with(10, 40, dugite_storage::StorageConfig::default()).await;
+    let _ = h.bootstrap(Era::Conway, 10).await;
+    let (summaries, known) = {
+        let ls = h.node.ledger_state.read().await;
+        let eh = h.node.era_history.read().await;
+        (
+            h.node.build_era_summaries(&ls, &eh),
+            crate::node::query::known_era_transition(&eh),
+        )
+    };
+    let conway = Era::Conway.to_era_index();
+    assert!(
+        summaries.last().and_then(|s| s.end.as_ref()).is_some(),
+        "GetInterpreter ends the final era at the horizon"
+    );
+    assert!(known.is_none(), "no hard fork is known on this chain");
+
+    let mut handler = QueryHandler::new(11);
+    handler.update_state(NodeStateSnapshot {
+        era: conway,
+        era_summaries: summaries,
+        known_era_transition: known,
+        ..Default::default()
+    });
+    // `[3, [0, [1, [0], era]]]`: `QueryAnytime GetEraStart` for the era after Conway.
+    let query = [
+        0x82,
+        0x03,
+        0x82,
+        0x00,
+        0x83,
+        0x01,
+        0x81,
+        0x00,
+        (conway + 1) as u8,
+    ];
+    match handler.handle_query_cbor(&query) {
+        QueryResult::EraStart(None) => {}
+        other => panic!("the next era has no known start, got {other:?}"),
+    }
+}
+
 /// B2: a ledger replayed from Origin crosses Babbage and Conway with no
 /// consumer of the transitions. The history must end up as the full list, with
 /// the live transition at its own epoch.
