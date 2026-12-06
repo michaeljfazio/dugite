@@ -59,7 +59,7 @@ use crate::decode::header_fields::{
 };
 use crate::decode::helpers::{read_hash28, read_hash32, read_lovelace};
 use crate::decode::raw::KeepRaw;
-use crate::decode::reader::{decoder_version_for_era, Reader};
+use crate::decode::reader::{decoder_version_for_era, Reader, RECD_FIELD_READING_VERSION};
 use crate::decode::tree::{read_tree, Frame, Open};
 use crate::error::SerializationError;
 use dugite_primitives::block::{Block, BlockHeader, OperationalCert, ProtocolVersion, VrfOutput};
@@ -2274,7 +2274,7 @@ pub(crate) fn read_proposal_procedure(
     // proposal_procedure = [deposit, reward_account, gov_action, anchor]
     let indef = r.read_recd_header("proposal_procedure", 4)?;
     let deposit = read_lovelace(r)?;
-    let return_addr = r.read_bytes_vec()?;
+    let return_addr = r.read_reward_account()?;
     let gov_action = read_gov_action(r, era)?;
     let anchor = read_anchor(r)?;
     r.close_record(indef)?;
@@ -2354,7 +2354,7 @@ pub(crate) fn read_gov_action(
             // `decodeMap` (`Procedures.hs` L967-969, cardano-ledger rev 95b369053fd3): a repeated
             // account is refused from decoder version 9.
             let withdrawals: BTreeMap<Vec<u8>, Lovelace> =
-                r.read_decode_map(|r| r.read_bytes_vec(), |r| read_lovelace(r))?;
+                r.read_decode_map(|r| r.read_reward_account(), |r| read_lovelace(r))?;
             let policy_hash = read_optional_hash28_gov(r)?;
             Ok(GovAction::TreasuryWithdrawals {
                 withdrawals,
@@ -3202,8 +3202,10 @@ pub(crate) fn read_redeemer_tag(r: &mut Reader<'_>) -> Result<RedeemerTag, Seria
         5 => Ok(RedeemerTag::Propose),
         // Dijkstra (PV12+): tag 6 = `Guarding` per
         // `Cardano.Ledger.Dijkstra.Scripts.DijkstraPlutusPurpose`
-        // (`DijkstraGuarding`, Sum 6). Issue #475 Phase 3.5.
-        6 => Ok(RedeemerTag::Guarding),
+        // (`DijkstraGuarding`, Sum 6). Conway's `ConwayPlutusPurpose` knows 0-5 only
+        // (`Conway/Scripts.hs` L292-300: `n -> fail "Unexpected tag for ConwayPlutusPurpose"`),
+        // so tag 6 is gated on decoder version 12 like the other Dijkstra-only forms.
+        6 if r.decoder_version() >= RECD_FIELD_READING_VERSION => Ok(RedeemerTag::Guarding),
         other => Err(SerializationError::CborDecode(format!(
             "redeemer_tag: unknown value {other}"
         ))),
@@ -4877,7 +4879,7 @@ mod tests {
     fn test_proposal_procedure_info_action() {
         // [deposit, reward_account(29 bytes), [6], [url, hash]]
         let deposit = cbor_uint(500_000_000);
-        let reward_acct = cbor_bytes(&[0x01u8; 29]);
+        let reward_acct = cbor_bytes(&[0xe1u8; 29]);
         let info_action = cbor_arr(&[&cbor_uint(6)]); // InfoAction
         let url = "https://info.example.com";
         let hash = [0xab; 32];

@@ -150,6 +150,29 @@ fn build(era: Era, body: TransactionBody) -> Transaction {
         raw_witness_cbor: None,
     };
     let bytes = encode_transaction(&tx);
+    // A withdrawal key that is not an account address is a DECODE failure in cardano-ledger
+    // (`decodeAccountAddressT`), and dugite's decoder now refuses it too. These tests exercise
+    // the ledger's own refusal of such a key for a transaction that never went through the
+    // decoder (one built locally), so the transaction is handed over undecoded.
+    let is_account = |k: &Vec<u8>| k.len() == 29 && k[0] & 0b1110_1110 == 0b1110_0000;
+    let malformed_key = tx
+        .body
+        .withdrawals
+        .keys()
+        .chain(
+            tx.body
+                .sub_transactions
+                .iter()
+                .flat_map(|s| s.withdrawals.keys()),
+        )
+        .any(|k| !is_account(k));
+    if malformed_key {
+        assert!(
+            decode_transaction(era_id, &bytes).is_err(),
+            "the decoder refuses a withdrawal key that is not an account address"
+        );
+        return tx;
+    }
     let decoded = decode_transaction(era_id, &bytes).expect("the transaction decodes");
     assert_eq!(decoded.era, era);
     assert_eq!(decoded.body.sub_transactions.len(), n);
