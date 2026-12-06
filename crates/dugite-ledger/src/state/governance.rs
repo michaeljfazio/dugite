@@ -1311,14 +1311,6 @@ pub(crate) fn ratify_at_boundary(
 
     apply_ratify_decision(&plan, epoch, epochs, certs, gov);
 
-    // A pulser that came from a Haskell snapshot was decided by cardano-node,
-    // not by this code: check once, at the first boundary that applies it,
-    // that replaying its enactments here reached the enact state it carries.
-    if gov.governance.imported_plan_unverified {
-        verify_imported_plan_outcome(&plan, epochs, gov);
-        Arc::make_mut(&mut gov.governance).imported_plan_unverified = false;
-    }
-
     // Positive evidence, at INFO deliberately: a run that logs nothing here is
     // indistinguishable from a run where the boundary never reached this code,
     // and that ambiguity is what made the original #988 evidence worthless.
@@ -1333,17 +1325,30 @@ pub(crate) fn ratify_at_boundary(
     );
 }
 
-/// Compare the governance state a boundary produced with the enact state of
-/// the imported plan it applied (Haskell `Epoch.hs` L321-329 copies exactly
-/// these terms from `rsEnactState`). A difference means this node would carry a
-/// ledger cardano-node does not, so it stops rather than carry on.
+/// Apply the imported pulser's plan to a CLONE of an imported ledger through the
+/// boundary's own code ([`apply_ratify_decision`]) and compare the governance
+/// state it produces with the enact state the pulser carries.
 ///
-/// Panics on a mismatch, as the other consistency checks of the boundary do.
-fn verify_imported_plan_outcome(
+/// Haskell's EPOCH rule copies `ensCommittee`, `ensConstitution` and
+/// `ensPrevGovActionIds` from `rsEnactState` (`Epoch.hs` L321-326) and sets
+/// `cgsCurPParams` from `nextEpochPParams govState0` (L327), which is the
+/// pulser's `ensCurPParams` whenever `futurePParams` is `Definite` — the case
+/// at every boundary that enacts a parameter change, since the future
+/// parameters solidify two stability windows before it. A difference means this
+/// node would carry a ledger cardano-node does not, so the import is refused.
+///
+/// Run at import time: an imported ledger is saved to a native snapshot and the
+/// node starts from that file, so a check armed on the first boundary would be
+/// gone before it could run.
+pub(crate) fn check_imported_plan_outcome(
     plan: &PulsedRatifyState,
+    epoch: EpochNo,
     epochs: &EpochSubState,
+    certs: &CertSubState,
     gov: &GovSubState,
-) {
+) -> Result<(), String> {
+    let (mut epochs, mut certs, mut gov) = (epochs.clone(), certs.clone(), gov.clone());
+    apply_ratify_decision(plan, epoch, &mut epochs, &mut certs, &mut gov);
     let g = &gov.governance;
     let ens = &plan.enact_state;
     let mut problems: Vec<String> = Vec::new();
@@ -1383,12 +1388,15 @@ fn verify_imported_plan_outcome(
             .collect();
         problems.push(format!("protocol parameters ({})", differing.join("; ")));
     }
-    assert!(
-        problems.is_empty(),
-        "the first boundary after a Haskell snapshot import produced a governance state that \
-         differs from the imported pulser's enact state in: {}",
-        problems.join(", ")
-    );
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "applying the imported DRep pulser's plan produces a governance state that differs \
+             from the enact state it carries in: {}",
+            problems.join(", ")
+        ))
+    }
 }
 
 /// Apply a completed pulser's `RatifyState`, as Haskell's EPOCH rule does.

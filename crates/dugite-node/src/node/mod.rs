@@ -961,6 +961,68 @@ pub(crate) fn refresh_heavy_at_tip_gauges(metrics: &crate::metrics::NodeMetrics,
 
 // ─── NodeArgs ────────────────────────────────────────────────────────────────
 
+/// Seed the Conway genesis committee into a ledger that starts from genesis or
+/// has not yet reached Conway.
+///
+/// Haskell takes the committee from Conway genesis only at the hard fork into
+/// Conway (`translateEra`); from then on it changes only by enactment, and
+/// `SNothing` (no-confidence) is a real state. A ledger restored at a chain point
+/// already in Conway,
+/// whether imported from a Haskell snapshot or restored from a native one, holds
+/// its committee as the chain left it, so seeding it would bring back a
+/// committee the chain dissolved.
+fn seed_conway_genesis_committee(
+    ledger: &mut LedgerState,
+    conway_committee_threshold: Option<(u64, u64)>,
+    conway_committee_members: &[([u8; 32], u64)],
+) {
+    if ledger.tip.point != Point::Origin && ledger.era >= dugite_primitives::era::Era::Conway {
+        return;
+    }
+    // Apply Conway genesis committee threshold and members if not already set
+    if let Some((num, den)) = conway_committee_threshold {
+        if ledger.gov.governance.committee_threshold.is_none() {
+            use dugite_primitives::transaction::Rational;
+            std::sync::Arc::make_mut(&mut ledger.gov.governance).committee_threshold =
+                Some(Rational {
+                    numerator: num,
+                    denominator: den,
+                });
+            debug!("Applied Conway genesis committee quorum threshold ({num}/{den})");
+        }
+    }
+    // Seed initial committee members from Conway genesis if committee is empty
+    if ledger.gov.governance.committee_expiration.is_empty() && !conway_committee_members.is_empty()
+    {
+        use dugite_primitives::hash::Hash32;
+        for (hash_bytes, expiration) in conway_committee_members {
+            let cold_key = Hash32::from_bytes(*hash_bytes);
+            std::sync::Arc::make_mut(&mut ledger.gov.governance)
+                .committee_expiration
+                .insert(cold_key, dugite_primitives::EpochNo(*expiration));
+            // `ConwayGenesis::committee_members` encodes the credential KIND
+            // in byte 28 (0x01 = script), but every consumer reads it from
+            // `script_committee_credentials` instead — two representations
+            // of one fact. Seeding only the first left `committee-state`,
+            // `gov-state` and `ledger-state` reporting a genesis script
+            // member as `keyHash-…` where cardano-node says `scriptHash-…`
+            // (preview's sole genesis CC member is a script hash).
+            //
+            // `main.rs`'s fresh-ledger path already did this; `Node::new` —
+            // the path a real node takes — did not.
+            if hash_bytes[28] == 0x01 {
+                std::sync::Arc::make_mut(&mut ledger.gov.governance)
+                    .script_committee_credentials
+                    .insert(cold_key);
+            }
+        }
+        debug!(
+            "Seeded {} initial committee members from Conway genesis",
+            conway_committee_members.len()
+        );
+    }
+}
+
 pub struct NodeArgs {
     pub config: NodeConfig,
     pub topology: Topology,
@@ -2423,49 +2485,11 @@ impl Node {
                 )
             }
         };
-        // Apply Conway genesis committee threshold and members if not already set
-        if let Some((num, den)) = conway_committee_threshold {
-            if ledger.gov.governance.committee_threshold.is_none() {
-                use dugite_primitives::transaction::Rational;
-                std::sync::Arc::make_mut(&mut ledger.gov.governance).committee_threshold =
-                    Some(Rational {
-                        numerator: num,
-                        denominator: den,
-                    });
-                debug!("Applied Conway genesis committee quorum threshold ({num}/{den})");
-            }
-        }
-        // Seed initial committee members from Conway genesis if committee is empty
-        if ledger.gov.governance.committee_expiration.is_empty()
-            && !conway_committee_members.is_empty()
-        {
-            use dugite_primitives::hash::Hash32;
-            for (hash_bytes, expiration) in &conway_committee_members {
-                let cold_key = Hash32::from_bytes(*hash_bytes);
-                std::sync::Arc::make_mut(&mut ledger.gov.governance)
-                    .committee_expiration
-                    .insert(cold_key, dugite_primitives::EpochNo(*expiration));
-                // `ConwayGenesis::committee_members` encodes the credential KIND
-                // in byte 28 (0x01 = script), but every consumer reads it from
-                // `script_committee_credentials` instead — two representations
-                // of one fact. Seeding only the first left `committee-state`,
-                // `gov-state` and `ledger-state` reporting a genesis script
-                // member as `keyHash-…` where cardano-node says `scriptHash-…`
-                // (preview's sole genesis CC member is a script hash).
-                //
-                // `main.rs`'s fresh-ledger path already did this; `Node::new` —
-                // the path a real node takes — did not.
-                if hash_bytes[28] == 0x01 {
-                    std::sync::Arc::make_mut(&mut ledger.gov.governance)
-                        .script_committee_credentials
-                        .insert(cold_key);
-                }
-            }
-            debug!(
-                "Seeded {} initial committee members from Conway genesis",
-                conway_committee_members.len()
-            );
-        }
+        seed_conway_genesis_committee(
+            &mut ledger,
+            conway_committee_threshold,
+            &conway_committee_members,
+        );
 
         // Seed constitution from Conway genesis (CIP-1694 proposal guardrail).
         // Only applied when the ledger has no constitution yet, so that chains
@@ -13097,6 +13121,34 @@ mod utxo_pairing_tests;
 
 #[cfg(test)]
 mod tests {
+
+    /// A ledger restored at a Conway chain point keeps the committee the chain
+    /// left it with: a Haskell import in no-confidence state (`SNothing`) must
+    /// not get the genesis committee and threshold back, and an elected but
+    /// empty committee must not get the genesis members. A ledger that starts
+    /// from genesis is still seeded.
+    #[test]
+    fn genesis_committee_is_not_seeded_into_an_imported_conway_ledger() {
+        let params = dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults();
+        let hs = dugite_serialization::haskell_snapshot::minimal_haskell_state_for_test(
+            params.clone(),
+            params,
+        );
+        let members = [([0x42u8; 32], 100u64)];
+        let mut imported = dugite_ledger::LedgerState::from_haskell_snapshot(&hs);
+        assert!(imported.gov.governance.no_confidence);
+        super::seed_conway_genesis_committee(&mut imported, Some((2, 3)), &members);
+        assert!(imported.gov.governance.committee_threshold.is_none());
+        assert!(imported.gov.governance.committee_expiration.is_empty());
+        assert!(imported.gov.governance.no_confidence);
+
+        let mut fresh = dugite_ledger::LedgerState::new(
+            dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults(),
+        );
+        super::seed_conway_genesis_committee(&mut fresh, Some((2, 3)), &members);
+        assert!(fresh.gov.governance.committee_threshold.is_some());
+        assert_eq!(fresh.gov.governance.committee_expiration.len(), 1);
+    }
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::sync::RwLock;

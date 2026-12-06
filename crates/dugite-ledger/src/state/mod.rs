@@ -583,11 +583,6 @@ pub struct GovernanceState {
     /// Haskell `cgsFuturePParams` (#977). See [`FuturePParams`] — this feeds
     /// the ledger-view FORECAST, not only the `GetGovState` query.
     pub future_pparams: FuturePParams,
-    /// Set by a Haskell snapshot import that carried a pulser, cleared by the
-    /// first boundary that applies it, which first checks its outcome against
-    /// the enact state the pulser carries. Never serialised.
-    #[serde(skip)]
-    pub imported_plan_unverified: bool,
 }
 
 /// Haskell `FuturePParams` — the protocol parameters that will be in force at
@@ -2217,7 +2212,6 @@ impl LedgerState {
                 "Loaded the frozen DRep pulser from Haskell snapshot"
             );
             gov.drep_pulsing_state = Some(converted);
-            gov.imported_plan_unverified = true;
         }
 
         // ── Build stake distribution from mark snapshot ──────────────────
@@ -2242,7 +2236,7 @@ impl LedgerState {
             "Building LedgerState from Haskell snapshot"
         );
 
-        Ok(LedgerState {
+        let state = LedgerState {
             utxo: UtxoSubState {
                 utxo_set: UtxoSet::new(),
                 diff_seq: DiffSeq::new(),
@@ -2371,7 +2365,20 @@ impl LedgerState {
             max_lovelace_supply: MAX_LOVELACE_SUPPLY,
             phase2_apply_horizon: None,
             cached_validation_registry: None,
-        })
+        };
+
+        // The imported pulser's plan must reproduce, through this node's own
+        // boundary code, the enact state cardano-node wrote next to it.
+        if let Some(plan) = state.gov.governance.ratify_plan() {
+            governance::check_imported_plan_outcome(
+                plan,
+                state.epoch,
+                &state.epochs,
+                &state.certs,
+                &state.gov,
+            )?;
+        }
+        Ok(state)
     }
 
     /// Set `f` (the active-slot coefficient) on every protocol-parameter value

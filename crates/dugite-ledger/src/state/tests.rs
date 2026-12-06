@@ -23025,20 +23025,59 @@ mod gov_import {
         assert!(LedgerState::try_from_haskell_snapshot(&base_hs()).is_ok());
     }
 
-    /// The first boundary after an import checks the governance state it
-    /// produced against the enact state the pulser carries, and stops when they
-    /// differ: here the pulser's `ensCurPParams` is not what its own enacted
-    /// `ParameterChange` yields.
+    /// The import itself checks the pulser: applying its plan through the
+    /// boundary's code must reproduce the enact state it carries, and an import
+    /// whose plan does not is refused. Here the pulser's `ensCurPParams` is not
+    /// what its own enacted `ParameterChange` yields. The check lives in the
+    /// import, not at the first boundary, because the imported ledger is saved
+    /// to a native snapshot and the node starts from that file.
     #[test]
-    #[should_panic(
-        expected = "differs from the imported pulser's enact state in: protocol parameters"
-    )]
-    fn a_boundary_that_disagrees_with_the_imported_enact_state_stops() {
+    fn an_import_whose_plan_disagrees_with_its_enact_state_is_refused() {
         let mut p = pulser_enacting_param_change(4321);
         p.rs_enact_state.cur_pparams.min_fee_a = 1;
         let mut hs = base_hs();
         hs.new_epoch_state.gov_state.drep_pulsing = Some(p);
-        import_and_cross_boundary(&hs);
+        let e = LedgerState::try_from_haskell_snapshot(&hs).unwrap_err();
+        assert!(
+            e.contains("differs from the enact state it carries in: protocol parameters"),
+            "{e}"
+        );
+
+        // A wrong committee is caught too: the plan says elected, the state
+        // says SNothing.
+        let mut p = pulser_enacting_param_change(4321);
+        p.rs_enact_state.committee = Some(HaskellCommittee {
+            members: vec![],
+            threshold: (1, 2),
+        });
+        let mut hs = base_hs();
+        hs.new_epoch_state.gov_state.drep_pulsing = Some(p);
+        let e = LedgerState::try_from_haskell_snapshot(&hs).unwrap_err();
+        assert!(e.contains("committee threshold"), "{e}");
+    }
+
+    /// The path a node takes: import, save the native snapshot, start from it,
+    /// cross the boundary. The enactment is still applied after the round trip,
+    /// and an inconsistent pulser never reaches the file.
+    #[test]
+    fn an_imported_plan_survives_save_load_and_is_applied_at_the_boundary() {
+        let mut hs = base_hs();
+        hs.new_epoch_state.gov_state.drep_pulsing = Some(pulser_enacting_param_change(4321));
+        let imported = LedgerState::try_from_haskell_snapshot(&hs).expect("consistent plan");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger-snapshot.bin");
+        imported.save_snapshot(&path).unwrap();
+        let mut loaded = LedgerState::load_snapshot(&path).unwrap();
+        loaded.epoch_length = 1000;
+        loaded.shelley_transition_epoch = 0;
+        loaded.byron_epoch_length = 0;
+        loaded.epochs.needs_stake_rebuild = false;
+        loaded.epochs.reserves = Lovelace(0);
+        let cross = make_empty_block((E + 1) * 1000 + 1, 1, Hash32::ZERO);
+        loaded
+            .apply_block(&cross, BlockValidationMode::ApplyOnly)
+            .unwrap();
+        assert_eq!(loaded.epochs.protocol_params.min_fee_a, 4321);
     }
 
     /// The pulser's terms land where their consumers read them.
