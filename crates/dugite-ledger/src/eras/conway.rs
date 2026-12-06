@@ -1468,8 +1468,8 @@ impl EraRules for ConwayRules {
         // (cardano-ledger eras/conway/impl/src/Cardano/Ledger/Conway/PParams.hs.)
         //
         // Without this, `cost_models.plutus_v3` stays `None` for the whole
-        // session: `encode_language_views(has_v3=true)` emits an empty map and
-        // every PlutusV3 tx gets a wrong `script_data_hash` (ScriptDataHashMismatch)
+        // session: `encode_language_views(has_v3=true)` hashes a null V3 view (`f6`)
+        // instead of the model, and every PlutusV3 tx gets a wrong `script_data_hash` (ScriptDataHashMismatch)
         // plus default-cost-model budgets (spurious "budget exhausted"). The
         // `is_none()` guard keeps a governance-updated V3 (e.g. the Plomin 297-entry
         // expansion) from being overwritten on a re-entry, and leaves V1/V2 alone.
@@ -4813,7 +4813,7 @@ mod tests {
     ///
     /// Regression for the Conway ScriptDataHashMismatch + budget-exhausted
     /// divergence cluster (mainnet epoch 507+, e.g. tx 31b6732d…): when V3 is
-    /// `None`, `encode_language_views` emits an empty map and every PlutusV3 tx
+    /// `None`, `encode_language_views` hashes a null V3 view (`f6`) and every PlutusV3 tx
     /// gets the wrong script_data_hash and default-cost-model budgets.
     #[test]
     fn test_on_era_transition_seeds_plutus_v3_cost_model() {
