@@ -10389,31 +10389,24 @@ impl Node {
             // after successful Phase-1/Phase-2 validation. This prevents the
             // protocol violation of sending MsgAcceptTx for an un-admitted tx.
             let on_accepted = |era_id: u16, tx_bytes: Vec<u8>| -> Result<(), String> {
-                // Decode the transaction and add it to the mempool.
-                let size_bytes = tx_bytes.len();
-                match dugite_serialization::decode_transaction(era_id, &tx_bytes) {
-                    Ok(tx) => {
-                        let tx_hash = tx.hash;
-                        debug!("N2C tx accepted, adding to mempool: {}", tx_hash);
-                        match lts_mempool.add_tx(tx_hash, tx, size_bytes) {
-                            Ok(_) => {
-                                // Update mempool metrics immediately
-                                lts_metrics.set_mempool_count(lts_mempool.len() as u64);
-                                lts_metrics.mempool_bytes.store(
-                                    lts_mempool.total_bytes() as u64,
-                                    std::sync::atomic::Ordering::Relaxed,
-                                );
-                                Ok(())
-                            }
-                            Err(e) => {
-                                debug!("N2C tx accepted but mempool add failed: {e}");
-                                Err(e.to_string())
-                            }
-                        }
+                // Admit EXACTLY the object the validator judged: the tx decoded in the era
+                // `matchTx` applies it in (see `serve::admit_n2c_tx`).
+                let admitted =
+                    serve::admit_n2c_tx(lts_validator.as_ref(), &lts_mempool, era_id, &tx_bytes);
+                match admitted {
+                    Ok(tx_hash) => {
+                        debug!("N2C tx accepted, added to mempool: {}", tx_hash);
+                        // Update mempool metrics immediately
+                        lts_metrics.set_mempool_count(lts_mempool.len() as u64);
+                        lts_metrics.mempool_bytes.store(
+                            lts_mempool.total_bytes() as u64,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                        Ok(())
                     }
                     Err(e) => {
-                        debug!("N2C tx decode for mempool failed: {e}");
-                        Err(e.to_string())
+                        debug!("N2C tx accepted but mempool admission failed: {e}");
+                        Err(e)
                     }
                 }
             };

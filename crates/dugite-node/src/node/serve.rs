@@ -615,6 +615,29 @@ pub(crate) fn match_tx(
         .map_err(|_| MatchTxError::WrongEra)
 }
 
+/// Add a tx `validate_tx` accepted to the mempool, as the object the validator judged.
+///
+/// `validate_tx` decodes the tx in the era `matchTx` applies it in (the ledger's, when the
+/// tagged era differs). The mempool must hold THAT object, not a second decode under the
+/// tagged era's rules, which can differ (the `era` it records, which drives how it is
+/// re-encoded, and every field only one of the two decoders reads): it is what is relayed and
+/// forged. The tx id and the size both come from the same `tx_bytes` and the matched decode.
+/// Returns the tx id.
+pub(crate) fn admit_n2c_tx(
+    validator: &dyn TxValidator,
+    mempool: &dugite_mempool::Mempool,
+    tagged_era: u16,
+    tx_bytes: &[u8],
+) -> Result<dugite_primitives::hash::Hash32, String> {
+    let ledger_era = validator.ledger_era_id().unwrap_or(tagged_era);
+    let (_, tx) = match_tx(tagged_era, ledger_era, tx_bytes).map_err(|e| format!("{e:?}"))?;
+    let tx_hash = tx.hash;
+    mempool
+        .add_tx(tx_hash, tx, tx_bytes.len())
+        .map(|_| tx_hash)
+        .map_err(|e| e.to_string())
+}
+
 impl TxValidator for LedgerTxValidator {
     /// The era of the node's ledger (`EraHistory::current_era`), as an HFC era index.
     fn ledger_era_id(&self) -> Option<u16> {
