@@ -961,14 +961,19 @@ pub fn from_dugite(st: &LedgerState, kind: RuleKind, scope: Scope) -> Projection
             e.0.to_string(),
         );
     }
-    put(
-        "gov",
-        "committee/threshold".into(),
-        gov.committee_threshold
-            .as_ref()
-            .map(|t| format!("{}/{}", t.numerator, t.denominator))
-            .unwrap_or_else(|| "-".into()),
-    );
+    // The Haskell side carries a threshold only with a committee
+    // (`ensCommittee = SNothing` has none), so a no-confidence state projects
+    // no key rather than a placeholder the other side never has.
+    if !gov.no_confidence {
+        put(
+            "gov",
+            "committee/threshold".into(),
+            gov.committee_threshold
+                .as_ref()
+                .map(|t| format!("{}/{}", t.numerator, t.denominator))
+                .unwrap_or_else(|| "-".into()),
+        );
+    }
     put(
         "gov",
         "constitution".into(),
