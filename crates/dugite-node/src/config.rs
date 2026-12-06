@@ -2524,6 +2524,42 @@ mod tests {
         }
     }
 
+    /// The Byron output-address network check (`validateTxOutNM`) infers
+    /// `RequiresNetworkMagic` from the protocol magic: `RequiresNoMagic` for
+    /// mainnet, `RequiresMagic` for every other network. That is cardano-node's
+    /// own configuration of the networks this node ships: pin it against the
+    /// shipped configs so the two cannot drift apart.
+    #[test]
+    fn the_shipped_configs_agree_with_the_inferred_requires_network_magic() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config");
+        for (file, magic, expected) in [
+            ("mainnet/config.json", 764_824_073u64, "RequiresNoMagic"),
+            ("mainnet/config-csj.json", 764_824_073, "RequiresNoMagic"),
+            ("preprod/config.json", 1, "RequiresMagic"),
+            ("preview/config.json", 2, "RequiresMagic"),
+        ] {
+            let path = root.join(file);
+            if !path.exists() {
+                continue;
+            }
+            // The setting lives under `Protocol` (or at the top level).
+            let json: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            let configured = json["Protocol"]["RequiresNetworkMagic"]
+                .as_str()
+                .or_else(|| json["RequiresNetworkMagic"].as_str())
+                // absent: the node's default (`default_requires_network_magic`)
+                .or(Some("RequiresMagic"));
+            let inferred = if magic == 764_824_073 {
+                "RequiresNoMagic"
+            } else {
+                "RequiresMagic"
+            };
+            assert_eq!(inferred, expected, "{file}");
+            assert_eq!(configured, Some(expected), "{file}");
+        }
+    }
+
     #[test]
     fn load_reads_the_published_envelopes() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cardano-config-v2");

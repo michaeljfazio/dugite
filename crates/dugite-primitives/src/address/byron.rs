@@ -146,6 +146,57 @@ impl ByronAddressPayload {
         (d.position() == self.attributes.len()).then_some(size)
     }
 
+    /// `unknownAttributesLength (addrAttributes addr)`, the quantity Byron's
+    /// `validateTxOutNM` caps below 128.
+    ///
+    /// cardano-ledger rev 95b369053fd3, `Cardano/Chain/Common/Attributes.hs`
+    /// L140-142 sums the lengths of `attrRemain`, the entries that
+    /// `decCBORAttributes` did not hand to an interpreter. For an address
+    /// (`AddrAttributes.hs` L121-143) keys 1 (the HD payload) and 2 (the
+    /// network magic) are interpreted and removed from `attrRemain`; every
+    /// other key stays, and its value counts by its byte-string CONTENT length.
+    /// Unlike [`Self::bootstrap_attrs_size`] the HD payload does not count.
+    ///
+    /// `None` if the stored attribute map is not the well-formed shape
+    /// `decode_inner` admits.
+    pub fn unknown_attributes_length(&self) -> Option<usize> {
+        let mut d = minicbor::Decoder::new(&self.attributes);
+        let n = d.map().ok()??;
+        let mut size = 0usize;
+        for _ in 0..n {
+            let key = d.u8().ok()?;
+            let value = d.bytes().ok()?;
+            if !matches!(key, 1 | 2) {
+                size += value.len();
+            }
+        }
+        (d.position() == self.attributes.len()).then_some(size)
+    }
+
+    /// `addrNetworkMagic` (`Cardano/Chain/Common/Address.hs` L331-333): the
+    /// `aaNetworkMagic` of the address attributes. `Some(None)` is
+    /// `NetworkMainOrStage` (no key 2), `Some(Some(m))` is `NetworkTestnet m`
+    /// (`AddrAttributes.hs` L139-142: key 2 holds a canonical `Word32`).
+    /// The outer `None` means the attribute map is not well formed.
+    pub fn network_magic(&self) -> Option<Option<u32>> {
+        let mut d = minicbor::Decoder::new(&self.attributes);
+        let n = d.map().ok()??;
+        let mut magic = None;
+        for _ in 0..n {
+            let key = d.u8().ok()?;
+            let value = d.bytes().ok()?;
+            if key == 2 {
+                // `decodeFullDecoder .. decodeWord32Canonical` (`AddrAttributes.hs`
+                // L141-142): one canonical `Word32`, nothing after it.
+                if !is_canonical_u32_item(value) {
+                    return None;
+                }
+                magic = Some(minicbor::Decoder::new(value).u32().ok()?);
+            }
+        }
+        (d.position() == self.attributes.len()).then_some(magic)
+    }
+
     /// The bytes Haskell's `serialize' byronProtVer addr` produces for this
     /// address: every container head and byte-string head minimal, attributes
     /// as a definite map in ascending key order, the CRC recomputed over the
@@ -491,6 +542,44 @@ fn encode_uint_into(buf: &mut Vec<u8>, v: u64) {
 
 #[cfg(test)]
 mod tests {
+    fn with_attrs(attributes: &[u8]) -> ByronAddressPayload {
+        ByronAddressPayload {
+            addr_type: ByronAddrType::PubKey,
+            root: [0x44; 28],
+            attributes: attributes.to_vec(),
+        }
+    }
+
+    /// `unknownAttributesLength` skips keys 1 and 2, and counts the content of
+    /// every other value; `addrNetworkMagic` reads key 2.
+    #[test]
+    fn unknown_attribute_length_and_network_magic() {
+        // {}
+        assert_eq!(with_attrs(&[0xa0]).unknown_attributes_length(), Some(0));
+        assert_eq!(with_attrs(&[0xa0]).network_magic(), Some(None));
+        // {1: h'41aa', 2: h'01', 3: h'aabb'}
+        let a = [
+            0xa3, 1, 0x42, 0x41, 0xaa, 2, 0x41, 0x01, 3, 0x42, 0xaa, 0xbb,
+        ];
+        assert_eq!(with_attrs(&a).unknown_attributes_length(), Some(2));
+        assert_eq!(with_attrs(&a).network_magic(), Some(Some(1)));
+        // {2: h'1a2d964a09'}: the mainnet magic as a Word32 under key 2
+        let m = [0xa1, 2, 0x45, 0x1a, 0x2d, 0x96, 0x4a, 0x09];
+        assert_eq!(with_attrs(&m).network_magic(), Some(Some(764_824_073)));
+        // a wide or trailing-byte Word32 is not `decodeWord32Canonical`
+        assert_eq!(
+            with_attrs(&[0xa1, 2, 0x42, 0x18, 0x01]).network_magic(),
+            None
+        );
+        assert_eq!(
+            with_attrs(&[0xa1, 2, 0x42, 0x01, 0x01]).network_magic(),
+            None
+        );
+        // not a map of byte strings
+        assert_eq!(with_attrs(&[0x80]).unknown_attributes_length(), None);
+        assert_eq!(with_attrs(&[0x80]).network_magic(), None);
+    }
+
     use super::*;
     use proptest::prelude::*;
 

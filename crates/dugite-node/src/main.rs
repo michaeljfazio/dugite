@@ -664,7 +664,15 @@ async fn run_dump_snapshot(args: DumpSnapshotArgs) -> Result<()> {
     let mut byron_genesis_loaded: Option<genesis::ByronGenesis> = None;
     if let Some(ref genesis_path) = node_config.byron_genesis_file {
         let genesis_path = config_dir.join(genesis_path);
-        if let Ok((genesis, _hash)) = genesis::ByronGenesis::load_with_hash(&genesis_path) {
+        // Fatal, as in `Node::new` and as for the Shelley genesis below.
+        {
+            let (genesis, _hash) = genesis::ByronGenesis::load_with_hash(&genesis_path)
+                .with_context(|| {
+                    format!(
+                        "failed to load the Byron genesis {}",
+                        genesis_path.display()
+                    )
+                })?;
             let k = genesis.security_param();
             byron_epoch_length = 10 * k;
             byron_slot_duration_ms = genesis.slot_duration_ms();
@@ -906,10 +914,7 @@ async fn run_dump_snapshot(args: DumpSnapshotArgs) -> Result<()> {
                 );
             }
             None => {
-                tracing::warn!(
-                    "Byron genesis blockVersionData could not be parsed into protocol \
-                     parameters (issue #1084) — Byron UPI/DI state will start empty"
-                );
+                panic!("Byron genesis blockVersionData does not convert to protocol parameters")
             }
         }
     }

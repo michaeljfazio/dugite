@@ -243,6 +243,20 @@ impl ByronGenesis {
             .with_context(|| format!("Failed to read Byron genesis: {}", path.display()))?;
         let genesis: Self = serde_json::from_str(&content)
             .with_context(|| format!("Failed to parse Byron genesis: {}", path.display()))?;
+        // Byron block application takes its fee policy and `maxTxSize` from the
+        // state this genesis seeds. A `blockVersionData` that does not convert
+        // would leave `ByronSubState::default()` (a zero fee policy, 4096 bytes):
+        // refuse to start rather than validate Byron transactions against it.
+        genesis
+            .block_version_data
+            .to_protocol_parameters()
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Byron genesis {}: blockVersionData does not convert to protocol parameters \
+                     (a field is unparseable, or the txFeePolicy summand is not whole lovelace)",
+                    path.display()
+                )
+            })?;
         let hash = dugite_primitives::hash::blake2b_256(content.as_bytes());
         debug!(
             genesis_hash = %hash.to_hex(),
@@ -3011,8 +3025,22 @@ mod tests {
             "blockVersionData": {
                 "slotDuration": "20000",
                 "maxBlockSize": "2000000",
+                "maxHeaderSize": "2000000",
                 "maxTxSize": "4096",
-                "txFeePolicy": { "summand": "155381000000000", "multiplier": "43946000000" }
+                "maxProposalSize": "700",
+                "scriptVersion": 0,
+                "mpcThd": "20000000000000",
+                "heavyDelThd": "300000000000",
+                "updateVoteThd": "1000000000000",
+                "updateProposalThd": "100000000000000",
+                "updateImplicit": "10000",
+                "softforkRule": {
+                    "initThd": "900000000000000",
+                    "minThd": "600000000000000",
+                    "thdDecrement": "50000000000000"
+                },
+                "txFeePolicy": { "summand": "155381000000000", "multiplier": "43946000000" },
+                "unlockStakeEpoch": "18446744073709551615"
             },
             "protocolConsts": { "k": 2160, "protocolMagic": 764824073 }
         }"#;
@@ -3028,6 +3056,34 @@ mod tests {
 
         // Hash should be non-zero
         assert_ne!(hash, dugite_primitives::hash::Hash32::ZERO);
+    }
+
+    /// A Byron genesis whose `blockVersionData` does not convert is refused at load:
+    /// the ledger would otherwise keep `ByronSubState::default()` (a zero fee policy
+    /// and a 4096-byte `maxTxSize`) and validate Byron transactions against it.
+    #[test]
+    fn a_byron_genesis_with_unconvertible_block_version_data_is_refused() {
+        let real = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/mainnet/byron-genesis.json"),
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let good = dir.path().join("good.json");
+        std::fs::write(&good, &real).unwrap();
+        ByronGenesis::load_with_hash(&good).expect("the real genesis loads");
+        for (from, to) in [
+            ("\"maxTxSize\": \"4096\"", "\"maxTxSize\": \"four\""),
+            (
+                "\"summand\": \"155381000000000\"",
+                "\"summand\": \"155381000000001\"",
+            ),
+        ] {
+            assert!(real.contains(from), "{from}");
+            let bad = dir.path().join("bad.json");
+            std::fs::write(&bad, real.replacen(from, to, 1)).unwrap();
+            let err = ByronGenesis::load_with_hash(&bad).unwrap_err().to_string();
+            assert!(err.contains("does not convert"), "{err}");
+        }
     }
 
     /// Every Byron address in the three REAL genesis files still decodes as Haskell does.
@@ -3167,8 +3223,22 @@ mod tests {
             "blockVersionData": {
                 "slotDuration": "20000",
                 "maxBlockSize": "2000000",
+                "maxHeaderSize": "2000000",
                 "maxTxSize": "4096",
-                "txFeePolicy": { "summand": "155381000000000", "multiplier": "43946000000" }
+                "maxProposalSize": "700",
+                "scriptVersion": 0,
+                "mpcThd": "20000000000000",
+                "heavyDelThd": "300000000000",
+                "updateVoteThd": "1000000000000",
+                "updateProposalThd": "100000000000000",
+                "updateImplicit": "10000",
+                "softforkRule": {
+                    "initThd": "900000000000000",
+                    "minThd": "600000000000000",
+                    "thdDecrement": "50000000000000"
+                },
+                "txFeePolicy": { "summand": "155381000000000", "multiplier": "43946000000" },
+                "unlockStakeEpoch": "18446744073709551615"
             },
             "protocolConsts": { "k": 2160, "protocolMagic": 764824073 }
         }"#;
@@ -3184,8 +3254,22 @@ mod tests {
             "blockVersionData": {
                 "slotDuration": "20000",
                 "maxBlockSize": "2000000",
+                "maxHeaderSize": "2000000",
                 "maxTxSize": "4096",
-                "txFeePolicy": { "summand": "155381000000000", "multiplier": "43946000000" }
+                "maxProposalSize": "700",
+                "scriptVersion": 0,
+                "mpcThd": "20000000000000",
+                "heavyDelThd": "300000000000",
+                "updateVoteThd": "1000000000000",
+                "updateProposalThd": "100000000000000",
+                "updateImplicit": "10000",
+                "softforkRule": {
+                    "initThd": "900000000000000",
+                    "minThd": "600000000000000",
+                    "thdDecrement": "50000000000000"
+                },
+                "txFeePolicy": { "summand": "155381000000000", "multiplier": "43946000000" },
+                "unlockStakeEpoch": "18446744073709551615"
             },
             "protocolConsts": { "k": 2160, "protocolMagic": 1 }
         }"#;
