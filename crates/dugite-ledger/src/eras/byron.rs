@@ -382,20 +382,7 @@ where
 {
     let mut effect = ByronBlockEffect::default();
 
-    // Duplicate-tx guard (defensive; Byron blocks should not have them, but we
-    // match the behaviour of the Shelley+ path).
-    let mut seen = std::collections::HashSet::with_capacity(transactions.len());
-
     for tx in transactions {
-        if !seen.insert(tx.hash) {
-            tracing::warn!(
-                tx_hash = %tx.hash.to_hex(),
-                slot,
-                "Byron: duplicate transaction hash in block, skipping"
-            );
-            continue;
-        }
-
         // Derive serialized transaction size for fee calculation.
         // We use raw_cbor bytes when available (exact on-wire size).
         // Fall back to 0 when absent, making the minimum-fee check lenient —

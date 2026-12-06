@@ -65,12 +65,12 @@ fn byron_tx_paying(address: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let mut input_inner = vec![0x82];
     input_inner.extend(cbor_bytes(&[0x11; 32]));
     input_inner.push(0x00);
-    let mut tx = vec![0x83, 0x81, 0x82, 0x00, 0xd8, 0x18];
+    let mut tx = vec![0x83, 0x9f, 0x82, 0x00, 0xd8, 0x18];
     tx.extend(cbor_bytes(&input_inner));
-    tx.extend_from_slice(&[0x81, 0x82]);
+    tx.extend_from_slice(&[0xff, 0x9f, 0x82]);
     tx.extend_from_slice(address);
     tx.extend_from_slice(&[0x1a, 0x00, 0x98, 0x96, 0x80]); // 10_000_000
-    tx.push(0xa0);
+    tx.extend_from_slice(&[0xff, 0xa0]);
     let mut payload = vec![0x82];
     payload.extend_from_slice(&tx);
     payload.push(0x80);
@@ -225,4 +225,69 @@ fn wide_head_output_is_stored_canonical_under_the_canonical_id_and_is_spendable_
             BlockValidationMode::ValidateAll,
         )
         .expect("the entry is an ordinary bootstrap UTxO and spends with its witness");
+}
+
+/// A Byron tx whose lovelace is written `1b 00 00 00 00 ..` (a `Word64` any width
+/// of which `decodeWord64` takes) has the id of its CANONICAL re-encoding
+/// (`UTxO/UTxO.hs` L176-188), so a spend naming that id finds the output.
+#[test]
+fn wide_lovelace_output_is_created_under_the_canonical_id() {
+    let canonical = byron_fixture::address_with_root(byron_fixture::root()).payload;
+    let (canonical_standalone, bare) = byron_tx_paying(&canonical);
+    let canonical_id = decode_transaction(0, &canonical_standalone).unwrap().hash;
+    assert_eq!(
+        canonical_id,
+        blake2b_256(&bare),
+        "canonical: unchanged rule"
+    );
+
+    let narrow = [0x1a, 0x00, 0x98, 0x96, 0x80];
+    let at = bare
+        .windows(narrow.len())
+        .rposition(|w| w == narrow)
+        .expect("the lovelace");
+    let mut wide_tx = bare[..at].to_vec();
+    wide_tx.extend_from_slice(&[0x1b, 0, 0, 0, 0, 0x00, 0x98, 0x96, 0x80]);
+    wide_tx.extend_from_slice(&bare[at + narrow.len()..]);
+    let mut payload = vec![0x82];
+    payload.extend_from_slice(&wide_tx);
+    payload.push(0x80);
+    let mut standalone = vec![0xd8, 0x1e];
+    standalone.extend(cbor_bytes(&payload));
+
+    let t = decode_transaction(0, &standalone).expect("decodes");
+    assert_eq!(t.hash, canonical_id, "id = hash of the re-encoding");
+    assert_ne!(t.hash, blake2b_256(&wide_tx), "not the hash of the bytes");
+
+    let mut ledger = LedgerState::new(ProtocolParameters::mainnet_defaults());
+    ledger.era = Era::Byron;
+    ledger.utxo.utxo_set.insert(
+        TransactionInput {
+            transaction_id: Hash32::from_bytes([0x11; 32]),
+            index: 0,
+        },
+        output(
+            Address::Byron(ByronAddress {
+                payload: canonical.clone(),
+            }),
+            INPUT_VALUE,
+        ),
+    );
+    ledger
+        .apply_block(
+            &block(Era::Byron, 1, 100, vec![t]),
+            BlockValidationMode::ApplyOnly,
+        )
+        .expect("applies");
+    assert!(
+        ledger
+            .utxo
+            .utxo_set
+            .lookup(&TransactionInput {
+                transaction_id: canonical_id,
+                index: 0
+            })
+            .is_some(),
+        "the output exists under the canonical transaction id"
+    );
 }

@@ -1344,25 +1344,11 @@ impl LedgerState {
             // created by an earlier transaction in the block are immediately
             // visible to later transactions (within-block spending chains).
             let mut total_byron_fees = Lovelace(0);
-            let mut seen_hashes =
-                std::collections::HashSet::with_capacity(block.transactions.len());
+            // No duplicate-id skip: Haskell folds `updateUTxOTxWitness` over the
+            // block's transactions in order (`UTxO/Validation.hs` L406-413). A second
+            // transaction with the same id has the same inputs, which the first one
+            // spent, so it fails as `TxValidationMissingInput` like any double spend.
             for tx in &block.transactions {
-                if !seen_hashes.insert(tx.hash) {
-                    if mode == BlockValidationMode::ValidateAll {
-                        return Err(LedgerError::BlockTxValidationFailed {
-                            slot: block.slot().0,
-                            tx_hash: tx.hash.to_hex(),
-                            errors: "BadInputsUTxO: duplicate transaction hash in block"
-                                .to_string(),
-                        });
-                    }
-                    warn!(
-                        tx_hash = %tx.hash.to_hex(),
-                        slot = block.slot().0,
-                        "Byron: duplicate tx hash in block, skipping"
-                    );
-                    continue;
-                }
                 let effect = apply_byron_block(
                     std::slice::from_ref(tx),
                     fee_policy,
@@ -5982,8 +5968,9 @@ mod tests {
         );
         if let Err(LedgerError::BlockTxValidationFailed { errors, .. }) = result {
             assert!(
-                errors.contains("BadInputsUTxO") && errors.contains("duplicate"),
-                "expected a BadInputsUTxO/duplicate error, got: {errors}"
+                errors.contains("Input not found"),
+                "the second copy spends inputs the first spent (TxValidationMissingInput), \
+                 got: {errors}"
             );
         }
     }
