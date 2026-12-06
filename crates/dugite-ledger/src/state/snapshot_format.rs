@@ -746,7 +746,9 @@ impl From<&super::reward_pulser::FreeVars> for FreeVarsWire {
 impl From<FreeVarsWire> for super::reward_pulser::FreeVars {
     fn from(f: FreeVarsWire) -> Self {
         super::reward_pulser::FreeVars {
-            addrs_rew: f.addrs_rew.map(|s| s.into_iter().collect()),
+            addrs_rew: f
+                .addrs_rew
+                .map(|s| std::sync::Arc::new(s.into_iter().collect())),
             total_stake: f.total_stake,
             prot_ver: f.prot_ver,
         }

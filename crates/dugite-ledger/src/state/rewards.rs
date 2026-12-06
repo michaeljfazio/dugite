@@ -369,6 +369,7 @@ pub(crate) fn pulse_rupd_member_fold(
             d_den,
             prev_protocol_version_major,
             &registered,
+            false,
         );
 
         // #1071: `rewLikelihoods`/`rewLeaders` — the two `RewardSnapShot`
@@ -439,6 +440,183 @@ pub(crate) fn pulse_rupd_member_fold(
     // starting the tick AFTER this one, via the `is_complete()` check at the
     // top of this function. Promoting here would be the one-tick-early bug
     // this function exists to avoid.
+}
+
+/// One pool of `fvPoolRewardInfo`, as the `Pulsing` arm of `nesRu` reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WirePoolRewardInfo {
+    pub pool_id: Hash28,
+    /// `poolRelativeStake` = `poolTotalStake %? totalStake`, in lowest terms.
+    pub relative_stake: (i128, i128),
+    /// `poolPot`.
+    pub pot: i128,
+    /// `poolBlocks`.
+    pub blocks: u64,
+    /// `lRewardAmount` of `poolLeaderReward`.
+    pub leader_amount: i128,
+}
+
+/// What the `Pulsing` arm of `nesRu` needs from the pulser, read off the live
+/// fold. See [`pulsing_wire_view`].
+#[derive(Debug, Clone, Default)]
+pub struct PulsingWireView {
+    /// `RSLP`'s pulse size.
+    pub pulse_size: u64,
+    /// `fvPoolRewardInfo`, ascending pool id.
+    pub pools: Vec<WirePoolRewardInfo>,
+    /// `rewLeaders`, keyed by the pool's reward credential (typed hash).
+    pub leaders: HashMap<Hash32, Vec<RewardEntry>>,
+    /// The pulser's `balance`: `(credential, stake, pool)` still to fold, in
+    /// `Ord Credential` order.
+    pub balance: Vec<(Hash32, u64, Hash28)>,
+    /// `accumRewardAns`: the member reward of every credential folded so far.
+    pub accum: Vec<(Hash32, RewardEntry)>,
+    /// `recentRewardAns`: those of the last pulse alone.
+    pub recent: Vec<(Hash32, RewardEntry)>,
+}
+
+/// The pulser as cardano-node would hold it right now, for `nesRu`'s `Pulsing`
+/// arm; `None` when this node cannot say.
+///
+/// `startStep` (`PulsingReward.hs`) fixes the whole pulser at the mark, so
+/// every term below is read from inputs frozen then: the go snapshot, `bprev`,
+/// `prevPParams`, the monetary step and `fvAddrsRew`. What moves is the fold's
+/// cursor, and the answer is only as good as that cursor: `None` is returned
+/// unless this process froze the pulser and has pulsed it ever since
+/// (`InFlightFold::exact_from_mark`), because a fold rebuilt after a restart or
+/// a rollback sits at a position cardano-node does not.
+///
+/// The per-pool table is built with `include_unrewarded`, since
+/// `fvPoolRewardInfo` is `blockProducingPoolInfo`: every pool that made a
+/// block, whatever it earns.
+pub fn pulsing_wire_view(
+    epochs: &super::substates::EpochSubState,
+    prev_d: &dugite_primitives::transaction::Rational,
+    security_param_k: u64,
+) -> Option<PulsingWireView> {
+    use super::reward_pulser::PulsingRewUpdate;
+    let Some(PulsingRewUpdate::Pulsing(snap)) = epochs.rupd_snapshot.as_ref() else {
+        return None;
+    };
+    if !epochs.rupd_fold.exact_from_mark {
+        return None;
+    }
+    let fold = epochs.rupd_fold.fold.as_ref()?;
+    // `fvAddrsRew` is both a wire field and, up to pv6, the prefilter.
+    let addrs = snap.free_vars.addrs_rew.clone()?;
+    let pv = epochs.prev_protocol_version_major;
+    let go = epochs
+        .snapshots
+        .go
+        .clone()
+        .unwrap_or_else(|| StakeSnapshot::empty(dugite_primitives::time::EpochNo(0)));
+    let bprev = &epochs.snapshots.bprev_blocks_by_pool;
+    let pp = &epochs.prev_protocol_params;
+    let monetary = snap.monetary_step();
+
+    let (d_num, d_den) = (prev_d.numerator as i128, prev_d.denominator.max(1) as i128);
+    let total_active_stake: u64 = go
+        .pool_stake
+        .values()
+        .fold(0u64, |acc, s| acc.saturating_add(s.0));
+    let total_blocks_in_epoch: u64 = bprev.values().sum::<u64>().max(1);
+    let registered = |c: &Hash32| addrs.contains(c);
+    let table = build_pool_reward_table(
+        &go,
+        bprev,
+        pp,
+        pp.n_opt.max(1),
+        monetary.r,
+        i128::from(monetary.total_stake),
+        total_active_stake,
+        total_blocks_in_epoch,
+        5 * d_num >= 4 * d_den,
+        d_num,
+        d_den,
+        pv,
+        &registered,
+        true,
+    );
+
+    let total_stake = i128::from(monetary.total_stake);
+    let mut pools: Vec<WirePoolRewardInfo> = Vec::with_capacity(table.len());
+    let mut leaders: HashMap<Hash32, Vec<RewardEntry>> = HashMap::new();
+    for info in table.values() {
+        let sigma = Rat::from_i128(i128::from(info.pool_active_stake), total_stake);
+        let (n, d) = (
+            i128::try_from(&sigma.n).ok()?,
+            i128::try_from(&sigma.d).ok()?,
+        );
+        // `poolLeaderReward` is always present on the wire; the pv<=6
+        // prefilter only decides whether it is also paid, and a leader the
+        // prefilter dropped has no amount to report.
+        let (op_key, leader_amount) = info.leader?;
+        pools.push(WirePoolRewardInfo {
+            pool_id: info.pool_id,
+            relative_stake: (n, d),
+            pot: info.pool_reward,
+            blocks: bprev.get(&info.pool_id).copied().unwrap_or(0),
+            leader_amount,
+        });
+        leaders.entry(op_key).or_default().push(RewardEntry {
+            is_member: false,
+            pool_id: info.pool_id,
+            amount: reward_entry_amount(leader_amount),
+        });
+    }
+    pools.sort_by_key(|p| p.pool_id);
+    for entries in leaders.values_mut() {
+        entries.sort_unstable_by_key(|e| e.pool_id);
+    }
+
+    let balance: Vec<(Hash32, u64, Hash28)> = fold
+        .remaining()
+        .iter()
+        .filter_map(|cred| {
+            let pool = go.delegations.get(cred)?;
+            let stake = go.stake_distribution.get(cred).map_or(0, |l| l.0);
+            Some((*cred, stake, *pool))
+        })
+        .collect();
+
+    // `pulseM` clears `recentRewardAns` and folds one chunk of `pulseSize`
+    // credentials into it, so `recent` is the last chunk and `accum` all of
+    // them. A credential with no member reward (an owner, a zero reward) has
+    // no entry in either.
+    let n = RewardFold::pulse_size(go.delegations.len(), security_param_k);
+    let processed = fold.processed();
+    let last_chunk_start = if processed.is_empty() {
+        0
+    } else {
+        ((processed.len() - 1) / n) * n
+    };
+    let mut accum = Vec::new();
+    let mut recent = Vec::new();
+    for (i, cred) in processed.iter().enumerate() {
+        let Some(entries) = fold.entries_of(cred) else {
+            continue;
+        };
+        for (is_member, pool_id, amount) in entries {
+            let entry = RewardEntry {
+                is_member: *is_member,
+                pool_id: *pool_id,
+                amount: reward_entry_amount(*amount),
+            };
+            if i >= last_chunk_start {
+                recent.push((*cred, entry.clone()));
+            }
+            accum.push((*cred, entry));
+        }
+    }
+
+    Some(PulsingWireView {
+        pulse_size: n as u64,
+        pools,
+        leaders,
+        balance,
+        accum,
+        recent,
+    })
 }
 
 /// `filterRewards` + `aggregateRewards` over the per-credential entries.
@@ -575,6 +753,14 @@ fn build_pool_reward_table(
     d_den: i128,
     prev_protocol_version_major: u64,
     registered_at_startstep: &dyn Fn(&Hash32) -> bool,
+    // `false`: the table the reward computation folds over, from which a pool
+    // that earns nothing is absent (its delegators have no member reward to
+    // find). `true`: Haskell's `blockProducingPoolInfo`, which keeps EVERY pool
+    // that made a block — one whose pledge is unmet or whose pot floors to zero
+    // included, with a zero pot and a zero leader reward. Only the `Pulsing`
+    // arm of `nesRu` reports the latter, so the two callers that compute
+    // rewards pass `false` and their behaviour is unchanged.
+    include_unrewarded: bool,
 ) -> HashMap<Hash28, PoolRewardInfo> {
     let mut pool_reward_table: HashMap<Hash28, PoolRewardInfo> =
         HashMap::with_capacity(go.pool_stake.len());
@@ -616,14 +802,17 @@ fn build_pool_reward_table(
         // reserves divergence, cross-checked byte-exact vs Koios). The leader gate
         // now lives at the operator-credit site below.
         let self_delegated = owner_stake_by_pool.get(pool_id).copied().unwrap_or(0);
-        if self_delegated < pool_reg.pledge.0 {
+        let pledge_met = self_delegated >= pool_reg.pledge.0;
+        if !pledge_met {
             debug!(
                 "Pool {} pledge not met: {} < {}",
                 pool_id.to_hex(),
                 self_delegated,
                 pool_reg.pledge.0
             );
-            continue;
+            if !include_unrewarded {
+                continue;
+            }
         }
 
         let a0_r = Rat::from_i128(pp.a0.numerator as i128, pp.a0.denominator.max(1) as i128);
@@ -662,7 +851,9 @@ fn build_pool_reward_table(
             "Per-pool reward input"
         );
 
-        let pool_reward: i128 = if pool_active_stake.0 == 0 {
+        // `maxP = if pledge <= selfDelegatedOwnersStake then maxPool' .. else mempty`:
+        // an unmet pledge makes the pot zero, not the pool absent.
+        let pool_reward: i128 = if pool_active_stake.0 == 0 || !pledge_met {
             0
         } else if d_ge_4_5 {
             max_pool
@@ -675,7 +866,7 @@ fn build_pool_reward_table(
             perf.mul(&Rat::from_i128(max_pool, 1)).floor_i128()
         };
 
-        if pool_reward == 0 {
+        if pool_reward == 0 && !include_unrewarded {
             continue;
         }
 
@@ -1146,6 +1337,7 @@ pub fn compute_reward_update(
         d_den,
         prev_protocol_version_major,
         &registered_at_startstep,
+        false,
     );
 
     // ---- the CREDENTIAL-MAJOR member fold ---------------------------------
@@ -2869,6 +3061,7 @@ mod tests {
             1,
             11, // prev_protocol_version_major
             &registered,
+            false,
         );
 
         let info = table.get(&pool_id).expect(
@@ -3151,6 +3344,202 @@ mod tests {
             is_complete(&state),
             "one tick after the draining pulse, the wire must show Complete"
         );
+    }
+
+    /// A three-credential pulser, frozen the way `apply.rs` freezes one and then
+    /// pulsed one credential per tick, for the `Pulsing` arm of `nesRu`.
+    fn pulsing_fixture() -> crate::state::LedgerState {
+        use crate::state::reward_pulser::{
+            FreeVars, MonetaryStep, PulsingRewUpdate, RewardSnapShot,
+        };
+        use crate::state::LedgerState;
+
+        let pool_id = h28(0x60);
+        let mut delegations: HashMap<Hash32, Hash28> = HashMap::new();
+        let mut stake_distribution: HashMap<Hash32, Lovelace> = HashMap::new();
+        for i in 0..3u8 {
+            let cred = cred32(0x61 + i);
+            delegations.insert(cred, pool_id);
+            stake_distribution.insert(cred, Lovelace(1_000_000_000));
+        }
+        let mut pool_stake: HashMap<Hash28, Lovelace> = HashMap::new();
+        pool_stake.insert(pool_id, Lovelace(3_000_000_000));
+        let mut pool_params: HashMap<Hash28, PoolRegistration> = HashMap::new();
+        // No cost and no margin, so every member earns a positive reward.
+        pool_params.insert(pool_id, pool_reg(pool_id, 0, 0, (0, 1), vec![], 0x70));
+        let go = StakeSnapshot {
+            epoch: EpochNo(10),
+            delegations: Arc::new(delegations),
+            pool_stake,
+            pool_params: Arc::new(pool_params),
+            stake_distribution: Arc::new(stake_distribution),
+            epoch_fees: Lovelace(0),
+            epoch_block_count: 0,
+            epoch_blocks_by_pool: Arc::new(HashMap::new()),
+            pool_num_delegators: Default::default(),
+            pool_self_delegated_owners: Default::default(),
+        };
+
+        let params = dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults();
+        let mut state = LedgerState::new(params.clone());
+        state.epochs.snapshots.go = Some(go);
+        state.epochs.snapshots.bprev_blocks_by_pool =
+            Arc::new([(pool_id, 10u64)].into_iter().collect());
+        state.epochs.prev_protocol_params = params;
+        state.epochs.prev_protocol_version_major = 11;
+        state.epochs.prev_d = rat(0, 1);
+        let monetary = MonetaryStep {
+            delta_r1: 0,
+            delta_t1: 0,
+            r: 1_000_000_000,
+            expected_blocks: 0,
+            total_stake: 10_000_000_000_000,
+        };
+        state.epochs.rupd_monetary = Some(monetary);
+        state.epochs.rupd_pulser_started = true;
+        state.epochs.rupd_fold = crate::state::reward_pulser::InFlightFold {
+            exact_from_mark: true,
+            ..Default::default()
+        };
+        state.epochs.rupd_snapshot = Some(PulsingRewUpdate::Pulsing(Box::new(RewardSnapShot {
+            fees: Lovelace(0),
+            protocol_version: (11, 0),
+            non_myopic: Default::default(),
+            delta_r1: Lovelace(0),
+            r: Lovelace(1_000_000_000),
+            delta_t1: Lovelace(0),
+            likelihoods: HashMap::new(),
+            leaders: HashMap::new(),
+            free_vars: FreeVars {
+                addrs_rew: Some(Arc::new((0..3u8).map(|i| cred32(0x61 + i)).collect())),
+                total_stake: 10_000_000_000_000,
+                prot_ver: (11, 0),
+            },
+        })));
+        state
+    }
+
+    fn tick(state: &mut crate::state::LedgerState, k: u64) {
+        let prev_d = state.epochs.prev_d.clone();
+        let pv = state.epochs.prev_protocol_version_major;
+        let epoch_length = state.epoch_length;
+        super::pulse_rupd_member_fold(&mut state.epochs, &prev_d, pv, k, epoch_length);
+    }
+
+    /// `nesRu`'s `Pulsing` arm reports the pulser where `pulseM` leaves it: the credentials
+    /// still to fold in `balance`, every member reward so far in `accumRewardAns`, and the
+    /// last pulse's alone in `recentRewardAns`
+    /// (`PulsingReward.hs`, `pulseM`: `(clearRecent -> ans)` then one `splitAt n` chunk).
+    #[test]
+    fn pulsing_wire_view_follows_the_fold_like_cardano_nodes_pulser() {
+        let mut state = pulsing_fixture();
+        let k = 1; // pulse_size = max 1 (ceil (3 / 4)) = 1
+        let view = |s: &crate::state::LedgerState| {
+            super::pulsing_wire_view(&s.epochs, &s.epochs.prev_d, k)
+        };
+
+        // The creation tick builds the fold and pulses nothing.
+        tick(&mut state, k);
+        let v = view(&state).expect("a Pulsing pulser");
+        assert_eq!(v.pulse_size, 1);
+        let creds: Vec<Hash32> = (0..3u8).map(|i| cred32(0x61 + i)).collect();
+        assert_eq!(
+            v.balance.iter().map(|b| b.0).collect::<Vec<_>>(),
+            creds,
+            "the whole balance, in credential order"
+        );
+        assert!(v
+            .balance
+            .iter()
+            .all(|b| b.1 == 1_000_000_000 && b.2 == h28(0x60)));
+        assert!(
+            v.accum.is_empty() && v.recent.is_empty(),
+            "nothing folded yet"
+        );
+        // `fvPoolRewardInfo`: the pool made blocks, so it is there with its pot and blocks.
+        assert_eq!(v.pools.len(), 1);
+        assert_eq!(v.pools[0].pool_id, h28(0x60));
+        assert_eq!(v.pools[0].blocks, 10);
+        assert!(v.pools[0].pot > 0);
+        // sigma = 3e9 / 1e13 in lowest terms.
+        assert_eq!(v.pools[0].relative_stake, (3, 10_000));
+
+        // Tick 1: the first real pulse folds one credential.
+        tick(&mut state, k);
+        let v = view(&state).unwrap();
+        assert_eq!(v.balance.len(), 2);
+        assert_eq!(v.accum.len(), 1);
+        assert_eq!(v.accum, v.recent, "the first pulse is also the last one");
+        assert_eq!(v.accum[0].0, creds[0]);
+        assert!(v.accum[0].1.is_member && v.accum[0].1.amount > 0);
+
+        // Tick 2: `accum` keeps the first, `recent` is the second alone.
+        tick(&mut state, k);
+        let v = view(&state).unwrap();
+        assert_eq!(v.balance.len(), 1);
+        assert_eq!(v.accum.iter().map(|a| a.0).collect::<Vec<_>>(), creds[..2]);
+        assert_eq!(
+            v.recent.iter().map(|a| a.0).collect::<Vec<_>>(),
+            creds[1..2]
+        );
+
+        // Tick 3 drains the queue; the wire is still Pulsing, with an empty balance.
+        tick(&mut state, k);
+        let v = view(&state).unwrap();
+        assert!(v.balance.is_empty());
+        assert_eq!(v.accum.len(), 3);
+        assert_eq!(v.recent.iter().map(|a| a.0).collect::<Vec<_>>(), creds[2..]);
+
+        // Tick 4 promotes it to Complete, which this view does not describe.
+        tick(&mut state, k);
+        assert!(view(&state).is_none());
+    }
+
+    /// A fold this process did not freeze and pulse itself — rebuilt after a restart or a
+    /// rollback, or whose account set was never kept — is not cardano-node's pulser, and the
+    /// arm is withheld rather than reported from a position cardano-node is not at.
+    #[test]
+    fn pulsing_wire_view_is_withheld_when_the_fold_is_not_the_one_froze_at_the_mark() {
+        let view = |s: &crate::state::LedgerState| {
+            super::pulsing_wire_view(&s.epochs, &s.epochs.prev_d, 1)
+        };
+        let mut state = pulsing_fixture();
+        tick(&mut state, 1);
+        assert!(view(&state).is_some(), "control: reported while exact");
+
+        state.epochs.rupd_fold.exact_from_mark = false;
+        assert!(view(&state).is_none(), "a rebuilt fold");
+
+        state.epochs.rupd_fold.exact_from_mark = true;
+        if let Some(crate::state::reward_pulser::PulsingRewUpdate::Pulsing(s)) =
+            state.epochs.rupd_snapshot.as_mut()
+        {
+            s.free_vars.addrs_rew = None;
+        }
+        assert!(view(&state).is_none(), "no frozen account set");
+    }
+
+    /// `fvPoolRewardInfo` is `blockProducingPoolInfo`: a pool that made blocks is in it even
+    /// when its pledge is unmet and it earns nothing, with a zero pot and a zero leader
+    /// reward (`mkPoolRewardInfo`: `maxP = if pledge <= selfDelegatedOwnersStake .. else
+    /// mempty`). The table the reward fold uses omits it, which is right for rewards.
+    #[test]
+    fn a_block_producing_pool_with_unmet_pledge_stays_in_the_pulsing_pool_info() {
+        let mut state = pulsing_fixture();
+        let pool_id = h28(0x60);
+        // A pledge no owner can meet.
+        let go = state.epochs.snapshots.go.as_mut().unwrap();
+        Arc::make_mut(&mut go.pool_params).insert(
+            pool_id,
+            pool_reg(pool_id, 5_000_000_000, 0, (0, 1), vec![], 0x70),
+        );
+        tick(&mut state, 1);
+        let v = super::pulsing_wire_view(&state.epochs, &state.epochs.prev_d, 1).unwrap();
+        assert_eq!(v.pools.len(), 1, "the pool made blocks");
+        assert_eq!((v.pools[0].pot, v.pools[0].leader_amount), (0, 0));
+        assert_eq!(v.leaders.values().map(Vec::len).sum::<usize>(), 1);
+        // The reward computation's own table still leaves it out.
+        assert!(state.epochs.rupd_fold.table.is_empty());
     }
 
     /// #1103 — RED-proven: before the fix, a missing GO snapshot (the
