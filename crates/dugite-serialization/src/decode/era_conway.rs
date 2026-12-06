@@ -3113,6 +3113,14 @@ fn read_redeemers_raw(r: &mut Reader<'_>, era: Era) -> Result<Vec<Redeemer>, Ser
 fn read_redeemers_wire(r: &mut Reader<'_>, era: Era) -> Result<Vec<Redeemer>, SerializationError> {
     let ty = r.peek_major()?;
     match ty {
+        // cardano-ledger 95b369053fd3, `Alonzo/TxWits.hs` L566-597: the map branch sits
+        // under `ifDecoderVersionAtLeast (natVersion @9)`; below it (Alonzo 5, Babbage 7)
+        // the field is `decodeList decodeAnnElement`, which refuses a map head.
+        Type::Map | Type::MapIndef if decoder_version_for_era(era) < 9 => {
+            Err(SerializationError::CborDecode(format!(
+                "redeemers: a map is not a redeemers encoding below decoder version 9 ({era:?})"
+            )))
+        }
         Type::Map | Type::MapIndef if r.peek_byte() == Some(0xbb) => {
             Err(SerializationError::CborDecode(
                 "redeemers: an 8-byte map head (0xbb) is cborg's TypeMapLen64, which \
@@ -4215,6 +4223,41 @@ mod tests {
             let rs = read_redeemers(&mut r, era).expect("map form accepted in every era");
             assert_eq!(rs.len(), 1);
             assert_eq!(rs[0].ex_units.mem, 50);
+        }
+    }
+
+    /// Below decoder version 9 there is no map branch (`Alonzo/TxWits.hs` L566-597), so the
+    /// map form is a decode failure in Alonzo and Babbage, definite or indefinite.
+    #[test]
+    fn redeemers_map_form_refused_below_decoder_version_9() {
+        let constr_data = {
+            let mut v = cbor_tag(121);
+            v.extend(vec![0x80]);
+            v
+        };
+        let ex_units = cbor_arr(&[&cbor_uint(50), &cbor_uint(100)]);
+        let value_arr = cbor_arr(&[&constr_data, &ex_units]);
+        let key_arr = cbor_arr(&[&cbor_uint(0), &cbor_uint(0)]);
+        let mut definite = vec![0xa1];
+        definite.extend(&key_arr);
+        definite.extend(&value_arr);
+        let mut indefinite = vec![0xbf];
+        indefinite.extend(&key_arr);
+        indefinite.extend(&value_arr);
+        indefinite.push(0xff);
+        for era in [Era::Alonzo, Era::Babbage] {
+            for bytes in [&definite, &indefinite] {
+                let mut r = Reader::for_era(bytes, era);
+                assert!(
+                    read_redeemers(&mut r, era).is_err(),
+                    "{era:?} must refuse map-form redeemers {}",
+                    hex::encode(bytes)
+                );
+            }
+        }
+        for era in [Era::Conway, Era::Dijkstra] {
+            let mut r = Reader::new(&definite);
+            assert_eq!(read_redeemers(&mut r, era).unwrap().len(), 1, "{era:?}");
         }
     }
 
