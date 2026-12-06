@@ -25,6 +25,12 @@ pub enum Error {
     #[error("database is locked by another process: {0}")]
     DatabaseLocked(String),
 
+    /// The session lock could not be taken or read for a reason that is not
+    /// another session holding it (EACCES, EIO, ENOLCK, a file system without
+    /// flock). Whether anyone holds the database is unknown.
+    #[error("cannot take the session lock: {0}")]
+    LockFailed(String),
+
     /// Snapshot not found.
     #[error("snapshot not found: {0}")]
     SnapshotNotFound(String),

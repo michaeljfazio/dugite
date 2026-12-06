@@ -1516,3 +1516,409 @@ async fn a_clean_drain_leaves_the_store_paired_and_the_volatile_replay_validated
         "the honest copy then applies"
     );
 }
+
+// ── A UTxO store that cannot be opened ──────────────────────────────────────
+//
+// A store another process holds is neither quarantined nor wiped: the node
+// refuses to start. A store whose tree is damaged (a run its manifest names is
+// gone or cut short, or a snapshot restore never finished) is put back to the
+// store snapshot paired with the ledger snapshot when there is one; without
+// one it is never read as it is: the node replays from genesis over a wiped
+// store, or refuses to start, and never serves the part of the UTxO set that
+// survived.
+
+/// The run data files of the live store in `image`, sorted.
+fn live_run_files(image: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let active = image.join("db").join("utxo-store").join("active");
+    let mut runs: Vec<_> = std::fs::read_dir(&active)
+        .expect("active dir")
+        .map(|e| e.expect("entry").path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("run-") && n.ends_with(".data"))
+        })
+        .collect();
+    runs.sort();
+    assert!(!runs.is_empty(), "control: the live store has runs");
+    runs
+}
+
+/// Damage the live store in `image` the two ways a run is lost, and check
+/// that the store no longer opens.
+///
+/// A run file is a hard link shared with the store snapshots in a real store
+/// (the image copy breaks the link): it is replaced, never written through, so
+/// the snapshot stays whole either way.
+fn damage_live_run(image: &std::path::Path, truncate: bool) {
+    let run = live_run_files(image).remove(0);
+    if truncate {
+        let bytes = std::fs::read(&run).expect("read run");
+        std::fs::remove_file(&run).expect("unlink run");
+        std::fs::write(&run, &bytes[..bytes.len() / 2]).expect("write half a run");
+    } else {
+        std::fs::remove_file(&run).expect("delete run");
+    }
+    let err = dugite_ledger::utxo_store::UtxoStore::open(image.join("db").join("utxo-store"))
+        .expect_err("control: the damaged store must not open");
+    assert!(
+        err.is_damaged(),
+        "control: damage, not something else: {err}"
+    );
+}
+
+/// Every file under `dir` with its length, sorted.
+fn tree_listing(dir: &std::path::Path) -> Vec<(std::path::PathBuf, u64)> {
+    fn walk(dir: &std::path::Path, out: &mut Vec<(std::path::PathBuf, u64)>) {
+        for entry in std::fs::read_dir(dir).expect("read dir") {
+            let entry = entry.expect("entry");
+            if entry.file_type().expect("type").is_dir() {
+                walk(&entry.path(), out);
+            } else {
+                out.push((entry.path(), entry.metadata().expect("meta").len()));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, &mut out);
+    out.sort();
+    out
+}
+
+/// The store and the ledger snapshots of the database at `db`.
+fn store_and_snapshots(db: &std::path::Path) -> Vec<(std::path::PathBuf, u64)> {
+    let mut all = tree_listing(&db.join("utxo-store"));
+    all.extend(
+        tree_listing(db)
+            .into_iter()
+            .filter(|(p, _)| p.parent() == Some(db))
+            .filter(|(p, _)| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("ledger-snapshot"))
+            }),
+    );
+    all
+}
+
+/// Everything in `before` is still there, unchanged. What a holder's own open
+/// adds (its `lock` file and an empty WAL segment) is allowed.
+fn assert_untouched(
+    before: &[(std::path::PathBuf, u64)],
+    after: &[(std::path::PathBuf, u64)],
+    what: &str,
+) {
+    for entry in before {
+        assert!(
+            after.contains(entry),
+            "{what}: {entry:?} changed or is gone"
+        );
+    }
+    for (p, len) in after.iter().filter(|e| !before.contains(e)) {
+        let own = p.file_name().is_some_and(|n| n == "lock")
+            || (*len == 0
+                && p.parent()
+                    .and_then(|d| d.file_name())
+                    .is_some_and(|d| d == "wal"));
+        assert!(own, "{what}: {p:?} ({len} bytes) was added");
+    }
+}
+
+/// A manifest that names a deleted run, with the paired store snapshot on
+/// disk: the node restores the snapshot, replays the blocks after it, and ends
+/// at the pre-damage tip with the pre-damage UTxO set.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_with_a_deleted_run_is_restored_from_its_paired_snapshot() {
+    let c = crash_n_ahead(lsm(), 3, Variant::Paired).await;
+    damage_live_run(c.image.path(), false);
+    let o = restart_and_replay(&c).await;
+    assert_recovered(&c, &o);
+    assert!(
+        o.paired,
+        "the replay after a repair is validated (store paired)"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_with_a_truncated_run_is_restored_from_its_paired_snapshot() {
+    let c = crash_n_ahead(lsm(), 3, Variant::Paired).await;
+    damage_live_run(c.image.path(), true);
+    let o = restart_and_replay(&c).await;
+    assert_recovered(&c, &o);
+    assert!(
+        o.paired,
+        "the replay after a repair is validated (store paired)"
+    );
+}
+
+/// A restore that began and never finished leaves a marker and a store in
+/// neither state; restoring the paired snapshot again completes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_interrupted_store_restore_is_completed_from_the_paired_snapshot() {
+    let c = crash_n_ahead(lsm(), 3, Variant::Paired).await;
+    // The marker `LsmTree::open_snapshot` writes before it wipes anything.
+    let store = c.image.path().join("db").join("utxo-store");
+    std::fs::write(store.join("RESTORE-IN-PROGRESS"), b"").expect("marker");
+    let err = dugite_ledger::utxo_store::UtxoStore::open(&store)
+        .expect_err("control: a marked store must not open");
+    assert!(
+        err.is_damaged() && err.to_string().contains("restore was interrupted"),
+        "control: {err}"
+    );
+    let o = restart_and_replay(&c).await;
+    assert_recovered(&c, &o);
+    assert!(
+        o.paired,
+        "the replay after a repair is validated (store paired)"
+    );
+    assert!(
+        !store.join("RESTORE-IN-PROGRESS").exists(),
+        "marker cleared"
+    );
+}
+
+/// With no store snapshot to restore, a damaged store under an LSM-form
+/// ledger snapshot is not read as it is. Here the probe is not reached (the
+/// store is under the size-check slot), so the node refuses to start and says
+/// why.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_store_with_no_paired_snapshot_refuses_to_start() {
+    let c = crash_n_ahead(lsm(), 3, Variant::NoLsmSnapshot).await;
+    damage_live_run(c.image.path(), false);
+    let err = super::era_tag_tests::try_build_node(c.image.path(), c.storage.clone())
+        .err()
+        .expect("Node::new must refuse a store it cannot read");
+    let msg = err.to_string();
+    assert!(msg.contains("no paired store snapshot"), "{msg}");
+    assert!(msg.contains("utxo-store"), "{msg}");
+}
+
+/// The same damage where the size probe does run: the ledger replays from
+/// genesis over a wiped store, and the set that survived is never served.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_store_with_no_paired_snapshot_replays_from_genesis_when_probed() {
+    let c = crash_n_ahead(lsm(), 3, Variant::NoLsmSnapshot).await;
+    damage_live_run(c.image.path(), false);
+    let _probe = super::tests_store_probe::LoweredProbe::to(0);
+    let dir = tempfile::tempdir().expect("tempdir");
+    copy_image(c.image.path(), dir.path());
+    let node = build_node(dir.path(), c.storage.clone());
+    assert_eq!(
+        node.ledger_state.read().await.tip.point,
+        Point::Origin,
+        "genesis, not a snapshot over a store that cannot be read"
+    );
+    let live = sorted_utxo(&node).await;
+    assert!(
+        c.live_utxo
+            .iter()
+            .filter(|(i, _)| *i != key_input())
+            .all(|(i, _)| !live.iter().any(|(j, _)| i == j)),
+        "no output of the damaged store is served"
+    );
+    assert!(
+        lsm_form_snapshots(&dir.path().join("db")).is_empty(),
+        "the snapshots that read it are set aside"
+    );
+}
+
+/// A live session holds the store: the size probe must not read that as
+/// "unusable", set the snapshots aside and wipe the store out from under it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_held_by_a_live_session_is_refused_at_start_and_not_wiped() {
+    let c = crash_n_ahead(lsm(), 3, Variant::NoLsmSnapshot).await;
+    let db = c.image.path().join("db");
+    let before = store_and_snapshots(&db);
+    let holder = dugite_ledger::utxo_store::UtxoStore::open(db.join("utxo-store")).expect("hold");
+    let _probe = super::tests_store_probe::LoweredProbe::to(0);
+    let err = super::era_tag_tests::try_build_node(c.image.path(), c.storage.clone())
+        .err()
+        .expect("Node::new must refuse a held store");
+    let msg = err.to_string();
+    assert!(msg.contains("locked by another process"), "{msg}");
+    assert!(msg.contains("utxo-store"), "{msg}");
+    drop(holder);
+    assert_untouched(&before, &store_and_snapshots(&db), "store and snapshots");
+    assert!(
+        !db.join(super::start_point::WIPE_TOMBSTONE).exists(),
+        "nothing was moved aside"
+    );
+}
+
+/// A held store under a ledger that starts from genesis is not wiped for the
+/// replay either.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_held_by_a_live_session_is_not_wiped_for_a_genesis_replay() {
+    let c = crash_n_ahead(lsm(), 3, Variant::Paired).await;
+    let db = c.image.path().join("db");
+    // No ledger snapshot at all: the ledger starts from genesis and the store
+    // would be wiped for the replay.
+    for entry in std::fs::read_dir(&db).expect("read dir") {
+        let entry = entry.expect("entry");
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("ledger-snapshot") {
+            std::fs::remove_file(entry.path()).expect("remove snapshot file");
+        }
+    }
+    assert!(
+        super::start_point::ledger_snapshot_files(&db).is_empty(),
+        "control: no ledger snapshot"
+    );
+    let before = store_and_snapshots(&db);
+    let holder = dugite_ledger::utxo_store::UtxoStore::open(db.join("utxo-store")).expect("hold");
+    let err = super::era_tag_tests::try_build_node(c.image.path(), c.storage.clone())
+        .err()
+        .expect("Node::new must refuse a held store");
+    assert!(
+        err.to_string().contains("locked by another process"),
+        "{err}"
+    );
+    drop(holder);
+    assert_untouched(&before, &store_and_snapshots(&db), "the held store");
+}
+
+/// A held store under a paired LSM-form snapshot: refused, snapshots intact.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_held_by_a_live_session_under_a_paired_snapshot_is_refused() {
+    let c = crash_n_ahead(lsm(), 3, Variant::Paired).await;
+    let db = c.image.path().join("db");
+    let snapshots_before = lsm_form_snapshots(&db);
+    assert!(!snapshots_before.is_empty(), "control");
+    let _holder = dugite_ledger::utxo_store::UtxoStore::open(db.join("utxo-store")).expect("hold");
+    let err = super::era_tag_tests::try_build_node(c.image.path(), c.storage.clone())
+        .err()
+        .expect("Node::new must refuse a held store");
+    assert!(
+        err.to_string().contains("locked by another process"),
+        "{err}"
+    );
+    assert_eq!(
+        lsm_form_snapshots(&db),
+        snapshots_before,
+        "snapshots intact"
+    );
+}
+
+/// The run is damaged in the live store AND in the pair snapshot: in a real
+/// store they are one hard link, so truncating in place hurts both. (The test
+/// image is a copy, which breaks the link, so both files are truncated here.)
+/// There is nothing to restore: the node refuses to start, and the store is
+/// left byte-identical.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_pair_snapshot_refuses_to_start_and_leaves_the_store_as_it_was() {
+    let c = crash_n_ahead(lsm(), 3, Variant::Paired).await;
+    let db = c.image.path().join("db");
+    let mut runs = live_run_files(c.image.path());
+    let snap_dir = db.join("utxo-store").join("snapshots");
+    for entry in std::fs::read_dir(&snap_dir).expect("snapshots") {
+        let dir = entry.expect("entry").path();
+        for f in std::fs::read_dir(&dir).expect("snapshot dir") {
+            let f = f.expect("entry").path();
+            if f.extension().is_some_and(|e| e == "data") {
+                runs.push(f);
+            }
+        }
+    }
+    for run in &runs {
+        let len = std::fs::metadata(run).expect("meta").len();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(run)
+            .expect("open run")
+            .set_len(len / 2)
+            .expect("truncate in place");
+    }
+    let err = dugite_ledger::utxo_store::UtxoStore::open(db.join("utxo-store"))
+        .expect_err("control: the damaged store must not open");
+    assert!(err.is_damaged(), "control: {err}");
+    let before = store_and_snapshots(&db);
+    let err = super::era_tag_tests::try_build_node(c.image.path(), c.storage.clone())
+        .err()
+        .expect("Node::new must refuse");
+    let msg = err.to_string();
+    assert!(msg.contains("no paired store snapshot"), "{msg}");
+    assert!(
+        msg.contains("older"),
+        "the message says how to go on: {msg}"
+    );
+    assert_untouched(&before, &store_and_snapshots(&db), "the damaged store");
+}
+
+/// A holder that takes the store AFTER the start-up check and before the
+/// ledger starts from genesis: the wipe re-checks and refuses.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_taken_after_the_start_up_check_is_not_wiped_for_a_genesis_replay() {
+    let c = crash_n_ahead(lsm(), 3, Variant::Paired).await;
+    let db = c.image.path().join("db");
+    for entry in std::fs::read_dir(&db).expect("read dir") {
+        let entry = entry.expect("entry");
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("ledger-snapshot")
+        {
+            std::fs::remove_file(entry.path()).expect("remove snapshot file");
+        }
+    }
+    let before = store_and_snapshots(&db);
+    let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot = holder.clone();
+    let store = db.join("utxo-store");
+    super::tests_store_probe::AFTER_PREFLIGHT.with(|c| {
+        *c.borrow_mut() = Some(Box::new(move || {
+            *slot.borrow_mut() =
+                Some(dugite_ledger::utxo_store::UtxoStore::open(&store).expect("hold"));
+        }));
+    });
+    let err = super::era_tag_tests::try_build_node(c.image.path(), c.storage.clone())
+        .err()
+        .expect("Node::new must refuse a store taken after the check");
+    assert!(holder.borrow().is_some(), "control: the hook ran");
+    let msg = err.to_string();
+    assert!(msg.contains("locked by another process"), "{msg}");
+    // The wipe's own refusal is a lock refusal, not a disk failure: it must
+    // not tell the operator to delete a store a live process holds.
+    assert!(
+        !msg.contains("Failed to wipe") && !msg.contains("by hand"),
+        "{msg}"
+    );
+    assert!(
+        !msg.contains("Nothing was changed"),
+        "the start-up check did not refuse this one: {msg}"
+    );
+    holder.borrow_mut().take();
+    assert_untouched(&before, &store_and_snapshots(&db), "the held store");
+}
+
+/// The same holder, taken after the start-up check, reaches the size probe:
+/// the snapshots are not set aside and the store is not wiped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_taken_after_the_start_up_check_is_refused_by_the_probe() {
+    let c = crash_n_ahead(lsm(), 3, Variant::NoLsmSnapshot).await;
+    let db = c.image.path().join("db");
+    let before = store_and_snapshots(&db);
+    let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot = holder.clone();
+    let store = db.join("utxo-store");
+    super::tests_store_probe::AFTER_PREFLIGHT.with(|c| {
+        *c.borrow_mut() = Some(Box::new(move || {
+            *slot.borrow_mut() =
+                Some(dugite_ledger::utxo_store::UtxoStore::open(&store).expect("hold"));
+        }));
+    });
+    let _probe = super::tests_store_probe::LoweredProbe::to(0);
+    let err = super::era_tag_tests::try_build_node(c.image.path(), c.storage.clone())
+        .err()
+        .expect("Node::new must refuse");
+    assert!(holder.borrow().is_some(), "control: the hook ran");
+    assert!(
+        err.to_string().contains("locked by another process"),
+        "{err}"
+    );
+    holder.borrow_mut().take();
+    assert_untouched(&before, &store_and_snapshots(&db), "the held store");
+    assert!(
+        !lsm_form_snapshots(&db).is_empty(),
+        "snapshots not set aside"
+    );
+}
