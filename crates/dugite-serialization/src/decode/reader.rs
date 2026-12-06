@@ -176,12 +176,11 @@ impl<'b> Reader<'b> {
         bytes: &[u8],
     ) -> Result<dugite_primitives::address::Address, dugite_primitives::address::AddressError> {
         use dugite_primitives::address::{Address, AddressError};
-        let addr =
-            if self.lenient_addresses || self.decoder_version < Self::RIGOROUS_ADDRESS_VERSION {
-                Address::from_bytes(bytes)?
-            } else {
-                Address::from_bytes_rigorous(bytes)?
-            };
+        let addr = if self.lenient_addresses {
+            Address::from_bytes(bytes)?
+        } else {
+            Address::from_bytes_at_decoder_version(bytes, self.decoder_version)?
+        };
         // `decodeAddrStateLenientT` (`Address.hs` L655-663) refuses any non-Byron header with
         // `header .&. headerNonShelleyBits /= 0` (`0x8E`), in the lenient and the rigorous form
         // alike, so a reward-account header (`0xE_` / `0xF_`, bit 7 set) is never an `Addr`.
