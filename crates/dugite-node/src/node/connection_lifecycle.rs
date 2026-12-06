@@ -244,6 +244,16 @@ pub(crate) fn admit_n2n_tx(
     // (#522).  Decode with the era the peer tagged the tx with.
     let size_bytes = tx_bytes.len();
     let era_id = u16::from(era_id);
+    // A Byron `GenTx` over N2N is decoded by `decodeByronGenTx` with no CBOR-in-CBOR
+    // (`Byron/Node/Serialisation.hs` L144-146): the `[0, #6.24(bstr)]` envelope is a codec
+    // failure whatever the bytes hold, so it never reaches `matchTx`.
+    if era_id == 0 {
+        debug!(%addr, "N2N Byron GenTx in a tag-24 envelope (codec failure) — convicting");
+        tx_metrics
+            .transactions_rejected
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return TxAdmission::ConvictUndecodable;
+    }
     // `dispatchDecoder`, then `matchTx` (see [`super::serve::match_tx`]). A tx its tagged era's
     // decoder refuses, or tagged for no era, is a codec failure: the TxSubmission2 codec fails
     // and the connection to the peer ends, so the peer is convicted.
@@ -8865,6 +8875,40 @@ mod blockfetch_leftover_tests {
             );
             assert!(validator.0.lock().unwrap().is_empty());
             assert!(!mempool.contains(&tx.hash));
+        }
+    }
+
+    /// A Byron `GenTx` over N2N is a codec failure whatever it holds: `decodeByronGenTx` takes
+    /// no CBOR-in-CBOR (ouroboros-consensus 5.4.0.1 `Byron/Node/Serialisation.hs` L144-146),
+    /// so a `[0, #6.24(bstr)]` envelope fails to decode. A well-shaped Byron payload (the
+    /// N2C-only WrongEra verdict) must not turn that into a plain rejection.
+    #[test]
+    fn an_n2n_byron_gentx_is_a_codec_failure_even_when_well_shaped() {
+        use dugite_network::TxAdmission;
+        let addr: SocketAddr = "127.0.0.1:3001".parse().unwrap();
+        let golden = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../dugite-network/tests/fixtures/consensus-golden-n2n/GenTx_Byron"
+        ))
+        .unwrap();
+        // `[u8, any]` payloads: a tag-0 payload exactly as the golden carries it, and a bare one.
+        for payload in [golden[2..].to_vec(), vec![0x82, 0x00, 0xf6]] {
+            let mempool = Mempool::new(dugite_mempool::MempoolConfig::default());
+            let validator = RecordEra(Default::default(), Some(6));
+            assert_eq!(
+                admit_n2n_tx(
+                    addr,
+                    0,
+                    [0u8; 32],
+                    &payload,
+                    &mempool,
+                    &NodeMetrics::new(),
+                    &validator
+                ),
+                TxAdmission::ConvictUndecodable
+            );
+            assert!(validator.0.lock().unwrap().is_empty());
+            assert!(mempool.is_empty());
         }
     }
 

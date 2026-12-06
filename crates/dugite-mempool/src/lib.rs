@@ -992,6 +992,15 @@ impl Mempool {
         self.txs.get(tx_hash).map(|r| r.tx.clone())
     }
 
+    /// The hashes, oldest first, of the pooled txs whose stored era is not `era`: reads the era
+    /// in place, without cloning any transaction.
+    pub fn tx_hashes_not_of_era(&self, era: dugite_primitives::era::Era) -> Vec<TransactionHash> {
+        self.tx_hashes_ordered()
+            .into_iter()
+            .filter(|h| self.txs.get(h).is_some_and(|e| e.tx.era != era))
+            .collect()
+    }
+
     /// Replace the stored object of a pooled tx by `tx`, the same transaction decoded again
     /// (a hard fork re-decodes the mempool in the new era's decoder). Refused, returning
     /// `false`, unless `tx` has the same id and the same inputs, so the fee index, the claimed

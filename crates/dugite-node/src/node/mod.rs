@@ -10146,19 +10146,31 @@ impl Node {
                 }
                 sc
             };
-            // After a hard fork the pooled txs are re-decoded in the new era (a tx its decoder
-            // refuses is evicted), so the era every `GenTxId` is announced under is one each
-            // tx reads in.
-            {
-                let ledger_era = self.era_history.read().await.current_era().to_era_index();
-                if let Ok(ledger_era) = u16::try_from(ledger_era) {
-                    serve::rematch_mempool_to_ledger_era(&self.mempool, ledger_era);
-                }
-            }
             let virtual_utxos = self.mempool.virtual_utxo_snapshot();
             let utxo_view =
                 dugite_ledger::utxo::CompositeUtxoView::new(&ls.utxo.utxo_set, virtual_utxos);
             let ctx = ls.mempool_validation_context();
+            // After a hard fork the pooled txs are re-decoded in the new era (a tx its decoder
+            // refuses is evicted), so the era every `GenTxId` is announced under is one each tx
+            // reads in. A re-decoded tx is judged by the FULL validation, Phase-2 included
+            // (consensus sends it through `applyTx`), not the cheap reapply below.
+            if let Ok(ledger_era) =
+                u16::try_from(self.era_history.read().await.current_era().to_era_index())
+            {
+                serve::rematch_mempool_to_ledger_era(&self.mempool, ledger_era, |tx| {
+                    let tx_size = tx.raw_cbor.as_ref().map(|b| b.len() as u64).unwrap_or(0);
+                    dugite_ledger::validation::validate_transaction_with_context(
+                        tx,
+                        &utxo_view,
+                        &ls.epochs.protocol_params,
+                        tip_slot.0,
+                        tx_size,
+                        Some(&slot_config),
+                        ctx.clone(),
+                    )
+                    .is_ok()
+                });
+            }
             self.mempool.revalidate_all(|tx| {
                 // Cheap first pass: an input consumed by the block just applied
                 // is gone even though the virtual-UTxO overlay may still list

@@ -591,6 +591,41 @@ pub(crate) enum MatchTxError {
     WrongEra,
 }
 
+/// The verdict for a Byron `GenTx` submitted over N2C to a ledger past Byron.
+///
+/// N2C's Byron `GenTx` is `[0, [tag, payload]]` with no tag-24 wrapper (ouroboros-consensus
+/// 5.4.0.1 `Byron/Node/Serialisation.hs` L177-179). `payload` here is the `[tag, body]` value.
+/// `decodeByronGenTx` takes tag 0 (tx), 1 (delegation certificate), 2 (update proposal) or 3
+/// (update vote) and anything else is a codec failure (`Byron/Ledger/Mempool.hs` L379-383).
+/// `matchTx` then fails to re-read it with any later era's decoder: `WrongEra`. The tag-0 body
+/// (a `[tx, witnesses]`) is decoded in full; the other three bodies are not modelled and are
+/// accepted on their tag alone (the one place this stops short of consensus).
+///
+/// Over N2N a Byron `GenTx` is a codec failure whatever it holds (no CBOR-in-CBOR for Byron,
+/// `Byron/Node/Serialisation.hs` L144-146), so this is N2C-only.
+pub(crate) fn byron_gentx_verdict(payload: &[u8]) -> MatchTxError {
+    let mut d = minicbor::Decoder::new(payload);
+    let tag = match (d.array(), d.u8()) {
+        (Ok(Some(2)), Ok(tag)) if tag <= 3 => tag,
+        _ => return MatchTxError::Codec("Byron GenTx is not [0..=3, payload]".into()),
+    };
+    let body_start = d.position();
+    if d.skip().is_err() || d.position() != payload.len() {
+        return MatchTxError::Codec("Byron GenTx payload is malformed".into());
+    }
+    if tag == 0 {
+        // Reuse the standalone Byron tx decoder, whose form is `tag(30, bstr([tx, witnesses]))`.
+        let body = &payload[body_start..];
+        let mut wrapped = vec![0xd8, 0x1e];
+        let mut enc = minicbor::Encoder::new(&mut wrapped);
+        let _ = enc.bytes(body);
+        if let Err(e) = dugite_serialization::decode_transaction(0, &wrapped) {
+            return MatchTxError::Codec(format!("Byron tx: {e}"));
+        }
+    }
+    MatchTxError::WrongEra
+}
+
 /// Consensus's `matchTx` for a submitted `GenTx` (ouroboros-consensus release-5.4.0.1
 /// `HardFork/Combinator/InjectTxs.hs` L215-247, called from `Mempool.hs` `applyHelper`).
 ///
@@ -605,22 +640,6 @@ pub(crate) fn match_tx(
     ledger_era: u16,
     tx_bytes: &[u8],
 ) -> Result<(u16, dugite_primitives::transaction::Transaction), MatchTxError> {
-    if tagged_era == 0 && ledger_era != 0 {
-        // A Byron `GenTx` (`[0, [tag, payload]]`, no tag 24) is well formed to cardano-node, and
-        // `matchTx` then fails to read its serialisation with any later era's decoder:
-        // `HardForkApplyTxErrWrongEra`. dugite does not decode Byron txs of that wire form; the
-        // shape is checked and the verdict is the one consensus gives.
-        let mut d = minicbor::Decoder::new(tx_bytes);
-        let shaped = d.array().ok() == Some(Some(2))
-            && d.u8().is_ok()
-            && d.skip().is_ok()
-            && d.position() == tx_bytes.len();
-        return Err(if shaped {
-            MatchTxError::WrongEra
-        } else {
-            MatchTxError::Codec("Byron GenTx is not [tag, payload]".into())
-        });
-    }
     let tx = dugite_serialization::decode_transaction(tagged_era, tx_bytes)
         .map_err(|e| MatchTxError::Codec(e.to_string()))?;
     if tagged_era == ledger_era {
@@ -636,33 +655,46 @@ pub(crate) fn match_tx(
 /// The mempool holds txs of the ledger era, and every announced `GenTxId` names that era; a tx
 /// the new era's decoder refuses would be announced as a tx of an era it cannot be read in,
 /// which is a codec failure on a Haskell peer. Haskell reapplies the mempool at the new era
-/// through the new era's `GenTx` (`InjectTxs.hs` `rematchValidatedTxs`: a past-era tx is kept
-/// when it decodes in the tip era, reported untranslatable otherwise). A tx that does not
-/// decode is evicted (with its dependents); one that does has its stored object replaced by the
-/// new-era decode. Txs already of the ledger era are untouched. Returns the number evicted.
+/// through the new era's `GenTx` (`InjectTxs.hs` `rematchValidatedTxs`), and a re-decoded tx
+/// goes through `ApplyTxs`, i.e. the FULL `applyTx` (`HardFork/Combinator/Mempool.hs`
+/// L198-221), not the cheap reapply. So `validate` (the full admission validation, Phase-2
+/// included) judges each re-decoded tx before its stored object is replaced.
+///
+/// Evicted (with dependents): a tx with no raw bytes to re-decode, one the new era's decoder
+/// refuses, and one `validate` refuses. Txs already of the ledger era are never read; when none
+/// differs this is one pass over the era tags. Returns the number evicted.
 pub(crate) fn rematch_mempool_to_ledger_era(
     mempool: &dugite_mempool::Mempool,
     ledger_era: u16,
+    mut validate: impl FnMut(&dugite_primitives::transaction::Transaction) -> bool,
 ) -> usize {
+    let Some(era) = dugite_primitives::era::Era::from_era_index(ledger_era) else {
+        return 0;
+    };
+    let stale = mempool.tx_hashes_not_of_era(era);
+    if stale.is_empty() {
+        return 0;
+    }
     let mut evicted = 0;
-    for hash in mempool.tx_hashes_ordered() {
-        let Some(tx) = mempool.get_tx(&hash) else {
+    for hash in &stale {
+        if !mempool.contains(hash) {
             continue; // removed as a dependent of an earlier eviction
-        };
-        if u16::try_from(tx.era.to_era_index()).ok() == Some(ledger_era) {
-            continue;
         }
-        let Some(bytes) = mempool.get_tx_cbor(&hash) else {
-            continue;
-        };
-        let replaced = dugite_serialization::decode_transaction(ledger_era, &bytes)
-            .map(|new| mempool.replace_tx_object(new))
-            .unwrap_or(false);
+        let replaced = mempool
+            .get_tx_cbor(hash)
+            .and_then(|bytes| dugite_serialization::decode_transaction(ledger_era, &bytes).ok())
+            .is_some_and(|new| validate(&new) && mempool.replace_tx_object(new));
         if !replaced {
-            mempool.remove_tx_with_reason(&hash, dugite_mempool::MempoolRemoveReason::Evicted);
+            mempool.remove_tx_with_reason(hash, dugite_mempool::MempoolRemoveReason::Evicted);
             evicted += 1;
         }
     }
+    tracing::info!(
+        ledger_era,
+        re_decoded = stale.len(),
+        evicted,
+        "Mempool: re-decoded the pooled transactions in the new ledger era"
+    );
     evicted
 }
 
@@ -718,7 +750,12 @@ impl TxValidator for LedgerTxValidator {
         // real AB-BA deadlock against the apply path. See the design doc for #1090.
         let ledger_era =
             tokio::task::block_in_place(|| self.era_history.blocking_read().current_era());
-        let (_, tx) = match match_tx(era_id, ledger_era.to_era_index() as u16, tx_bytes) {
+        let matched = if era_id == 0 && ledger_era.to_era_index() != 0 {
+            Err(byron_gentx_verdict(tx_bytes))
+        } else {
+            match_tx(era_id, ledger_era.to_era_index() as u16, tx_bytes)
+        };
+        let (_, tx) = match matched {
             Ok(matched) => matched,
             Err(MatchTxError::Codec(reason)) => {
                 return Err(TxValidationError::DecodeFailed { reason });

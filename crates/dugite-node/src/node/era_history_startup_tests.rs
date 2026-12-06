@@ -334,69 +334,103 @@ async fn n2c_re_matches_an_era_mismatched_tx_into_the_ledger_era() {
     }
 }
 
-/// At a hard fork the mempool is re-decoded in the new era (consensus `rematchValidatedTxs`),
-/// so every `GenTxId` announced under the new era names a tx that era reads: a pooled Babbage tx
-/// Conway also decodes is kept as a Conway object, one only Babbage's decoder reads is evicted
-/// (announced as a Conway tx it would be a codec failure on a Haskell peer).
+/// At a hard fork the mempool is re-decoded in the new era (consensus `rematchValidatedTxs`)
+/// and every re-decoded tx is judged by the FULL validation (`ApplyTxs` -> `applyTx`, Phase-2
+/// included), so every `GenTxId` announced under the new era names a tx that era reads and
+/// accepts. A pooled Babbage tx Conway also decodes and validates is kept as a Conway object;
+/// one only Babbage's decoder reads, one validation refuses, and one with no raw bytes to
+/// re-decode are evicted.
 #[test]
-fn a_hard_fork_re_decodes_the_mempool_in_the_new_era() {
+fn a_hard_fork_re_decodes_and_fully_validates_the_mempool_in_the_new_era() {
     let (babbage, conway) = (
         Era::Babbage.to_era_index() as u16,
         Era::Conway.to_era_index() as u16,
     );
     let mempool = dugite_mempool::Mempool::new(dugite_mempool::MempoolConfig::default());
-    let admit = |bytes: &[u8]| {
-        let tx = dugite_serialization::decode_transaction(babbage, bytes).unwrap();
+    // Distinct inputs, so the txs do not conflict in the pool.
+    let tx_bytes = |update: bool, input: u8| {
+        let mut b = alonzo_family_tx(update);
+        b[7] = input;
+        b
+    };
+    let admit = |bytes: &[u8], strip_raw: bool| {
+        let mut tx = dugite_serialization::decode_transaction(babbage, bytes).unwrap();
+        if strip_raw {
+            tx.raw_cbor = None;
+        }
         let hash = tx.hash;
         mempool
             .add_tx(hash, tx, bytes.len())
             .expect("admitted as a Babbage tx");
         hash
     };
-    let readable = admit(&alonzo_family_tx(false));
-    // A different input, so the two txs do not conflict in the pool.
-    let mut other = alonzo_family_tx(true);
-    other[7] = 0x12;
-    let babbage_only = admit(&other);
+    let readable = admit(&tx_bytes(false, 0x11), false);
+    let babbage_only = admit(&tx_bytes(true, 0x12), false);
+    let fails_validation = admit(&tx_bytes(false, 0x13), false);
+    let no_raw_bytes = admit(&tx_bytes(false, 0x14), true);
     assert_eq!(mempool.get_tx(&readable).unwrap().era, Era::Babbage);
-    assert!(mempool.contains(&babbage_only));
 
-    // Nothing changes while the ledger is still in Babbage.
+    let validated = std::cell::RefCell::new(Vec::new());
+    let validate = |tx: &dugite_primitives::transaction::Transaction| {
+        validated.borrow_mut().push(tx.hash);
+        tx.hash != fails_validation
+    };
+
+    // Nothing changes while the ledger is still in Babbage (and nothing is validated).
     assert_eq!(
-        crate::node::serve::rematch_mempool_to_ledger_era(&mempool, babbage),
+        crate::node::serve::rematch_mempool_to_ledger_era(&mempool, babbage, validate),
         0
     );
-    assert_eq!(mempool.len(), 2);
+    assert_eq!(mempool.len(), 4);
+    assert!(validated.borrow().is_empty());
 
     assert_eq!(
-        crate::node::serve::rematch_mempool_to_ledger_era(&mempool, conway),
-        1
+        crate::node::serve::rematch_mempool_to_ledger_era(&mempool, conway, validate),
+        3
     );
     assert!(!mempool.contains(&babbage_only), "Conway cannot read it");
-    let kept = mempool.get_tx(&readable).expect("Conway reads it");
+    assert!(
+        !mempool.contains(&fails_validation),
+        "full validation refuses it"
+    );
+    assert!(!mempool.contains(&no_raw_bytes), "nothing to re-decode");
+    let kept = mempool
+        .get_tx(&readable)
+        .expect("Conway reads and accepts it");
     assert_eq!(kept.era, Era::Conway, "stored as the new era's decode");
     assert_eq!(
         mempool.get_tx_size(&readable),
         Some(alonzo_family_tx(false).len())
     );
+    // Only txs the new era decoded reached the validation.
+    let validated = validated.borrow();
+    assert_eq!(validated.len(), 2);
+    assert!(validated.contains(&readable) && validated.contains(&fails_validation));
+    drop(validated);
     // And a second pass is a no-op.
     assert_eq!(
-        crate::node::serve::rematch_mempool_to_ledger_era(&mempool, conway),
+        crate::node::serve::rematch_mempool_to_ledger_era(&mempool, conway, validate),
         0
     );
 }
 
 /// A Byron `GenTx` over N2C (`[0, [tag, payload]]`, golden `GenTx_Byron` in ouroboros-consensus
-/// 5.4.0.1) on a Conway ledger is `HardForkApplyTxErrWrongEra`, as consensus answers after
-/// `matchTx` fails to re-read it; a Byron value that is not `[tag, payload]` is a codec failure.
+/// 5.4.0.1) on a Conway ledger is `HardForkApplyTxErrWrongEra` after `decodeByronGenTx` reads it
+/// in full (`Byron/Ledger/Mempool.hs` L379-383: tag 0..=3); a bad tag or a tag-0 body that is not
+/// a Byron tx is a codec failure.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn n2c_answers_wrong_era_to_a_byron_gentx_on_a_conway_ledger() {
     let mut h = Harness::new_with(10, 40, dugite_storage::StorageConfig::default()).await;
     let _ = h.bootstrap(Era::Conway, 10).await;
     let v = node_validator(&h);
-    // `[0, h'..']` inside the envelope: the payload value as the server hands it over.
-    let byron_payload = [0x82, 0x00, 0x82, 0x01, 0x02];
-    match v.validate_tx(0, &byron_payload) {
+    // The golden is `[0, [tag, payload]]`; the server hands the validator `[tag, payload]`.
+    let golden = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../dugite-network/tests/fixtures/consensus-golden-n2n/GenTx_Byron"
+    ))
+    .unwrap();
+    assert_eq!(&golden[..2], &[0x82, 0x00]);
+    match v.validate_tx(0, &golden[2..]) {
         Err(TxValidationError::HardForkApplyTxErrWrongEra {
             tx_era_index,
             ledger_era_index,
@@ -404,9 +438,18 @@ async fn n2c_answers_wrong_era_to_a_byron_gentx_on_a_conway_ledger() {
         }) => assert_eq!((tx_era_index, ledger_era_index), (0, 6)),
         other => panic!("expected WrongEra, got {other:?}"),
     }
-    match v.validate_tx(0, &[0x01]) {
-        Err(TxValidationError::DecodeFailed { .. }) => {}
-        other => panic!("expected a codec failure, got {other:?}"),
+    for (name, bytes) in [
+        ("a tag past 3", vec![0x82, 0x04, 0x80]),
+        (
+            "a tag-0 body that is no Byron tx",
+            vec![0x82, 0x00, 0x82, 0x01, 0x02],
+        ),
+        ("not [tag, payload]", vec![0x01]),
+    ] {
+        match v.validate_tx(0, &bytes) {
+            Err(TxValidationError::DecodeFailed { .. }) => {}
+            other => panic!("{name}: expected a codec failure, got {other:?}"),
+        }
     }
 }
 
