@@ -22,9 +22,7 @@
 use libfuzzer_sys::fuzz_target;
 use minicbor::Decoder;
 
-use dugite_network::protocol::local_state_query::encoding::{
-    encode_cbor_tag24, wrap_hfc_success,
-};
+use dugite_network::protocol::local_state_query::encoding::{encode_cbor_tag24, wrap_hfc_success};
 
 fuzz_target!(|data: &[u8]| {
     // Exercise the LocalStateQuery outer message parser path:

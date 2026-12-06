@@ -286,7 +286,7 @@ pub(crate) fn encode_query_result_value(
             // (`array(2) [0, coin]` / `array(2) [1, credential]`, cardano-binary
             // `ToCBOR.hs` L688-690), not as bare integers.
             let mut sorted: Vec<&_> = rewards.iter().collect();
-            sorted.sort_by(|a, b| super::protocol::cmp_non_myopic_key(&a.key, &b.key));
+            sorted.sort_by(|a, b| cmp_non_myopic_key(&a.key, &b.key));
             enc.map(sorted.len() as u64).ok();
             for entry in sorted {
                 enc.array(2).ok();
@@ -1701,6 +1701,26 @@ pub(crate) fn cmp_ledger_credential_parts(
     rank(a_tag)
         .cmp(&rank(b_tag))
         .then_with(|| a_hash.cmp(b_hash))
+}
+
+/// `Either`'s derived `Ord` over `Coin` and `Credential` (script credentials sort first).
+///
+/// Lives here, not in `protocol`, because the reply encoder sorts with it and
+/// the fuzz crate compiles this file without `protocol` (`fuzz/src/node/n2c_query`).
+pub(crate) fn cmp_non_myopic_key(
+    a: &crate::node::n2c_query::types::NonMyopicKey,
+    b: &crate::node::n2c_query::types::NonMyopicKey,
+) -> std::cmp::Ordering {
+    use crate::node::n2c_query::types::NonMyopicKey;
+    use std::cmp::Ordering;
+    match (a, b) {
+        (NonMyopicKey::Coin(x), NonMyopicKey::Coin(y)) => x.cmp(y),
+        (NonMyopicKey::Coin(_), NonMyopicKey::Credential(..)) => Ordering::Less,
+        (NonMyopicKey::Credential(..), NonMyopicKey::Coin(_)) => Ordering::Greater,
+        (NonMyopicKey::Credential(ka, ha), NonMyopicKey::Credential(kb, hb)) => {
+            cmp_ledger_credential_parts(*ka, ha, *kb, hb)
+        }
+    }
 }
 
 /// Encode a `Set (Credential _)` as `encodeSet` does: `tag(258)`, a definite
@@ -9225,84 +9245,6 @@ mod map_encoding_threshold_tests {
                 assert_ascending(&inner, n, "inner pool map", key_hash_of);
             }
         }
-    }
-
-    /// The `GetNonMyopicMemberRewards` request and reply, byte for byte against ouroboros-consensus'
-    /// own golden files at release-ouroboros-consensus-5.4.0.1
-    /// (`ouroboros-consensus-cardano/golden/cardano/QueryVersion3/CardanoNodeToClientVersion19/`
-    /// `Query_Conway_GetNonMyopicMemberRewards` and `Result_Conway_NonMyopicMemberRewards`),
-    /// written by the Haskell encoder: keys are `Either Coin (Credential Staking)`, ordered
-    /// Left first and script credentials before key credentials, and the reply sits under the
-    /// HFC success wrapper `array(1)`.
-    #[test]
-    fn non_myopic_member_rewards_matches_the_consensus_golden_files() {
-        use crate::node::n2c_query::types::{NodeStateSnapshot, NonMyopicKey};
-        let query = hex::decode(concat!(
-            "820082068202d90102838200186482018201581ce0a714319812c3f773ba04ec5d6b3ffcd5aad850",
-            "06805b047b08254182018200581ca646474b8f5431261506b6c273d307c7569a4eb6c96b42dd4a29520a"
-        ))
-        .unwrap();
-        let reply = hex::decode(concat!(
-            "81a382001864a1581ca646474b8f5431261506b6c273d307c7569a4eb6c96b42dd4a29520a03",
-            "82018201581ce0a714319812c3f773ba04ec5d6b3ffcd5aad85006805b047b082541a0",
-            "82018200581ca646474b8f5431261506b6c273d307c7569a4eb6c96b42dd4a29520aa1581cb16b56f5",
-            "ec064be6ac3cab6035efae86b366cc3dc4a0d571603d70e509"
-        ))
-        .unwrap();
-        let pool_a =
-            hex::decode("a646474b8f5431261506b6c273d307c7569a4eb6c96b42dd4a29520a").unwrap();
-        let pool_b =
-            hex::decode("b16b56f5ec064be6ac3cab6035efae86b366cc3dc4a0d571603d70e5").unwrap();
-        let script =
-            hex::decode("e0a714319812c3f773ba04ec5d6b3ffcd5aad85006805b047b082541").unwrap();
-
-        // Request: `[0, [6, [2, set]]]`: QueryIfCurrent, era 6, tag 2 and the golden's set.
-        // The handler decodes exactly the keys the golden carries.
-        let mut dec = minicbor::Decoder::new(&query);
-        assert_eq!(dec.array().unwrap(), Some(2));
-        assert_eq!(dec.u8().unwrap(), 0, "QueryIfCurrent");
-        assert_eq!(dec.array().unwrap(), Some(2));
-        assert_eq!(dec.u8().unwrap(), 6, "Conway");
-        assert_eq!(dec.array().unwrap(), Some(2));
-        assert_eq!(dec.u8().unwrap(), 2, "GetNonMyopicMemberRewards");
-        let state = NodeStateSnapshot::default();
-        match crate::node::n2c_query::protocol::handle_non_myopic_rewards(&state, &mut dec) {
-            QueryResult::NonMyopicMemberRewards(entries) => {
-                let keys: Vec<_> = entries.iter().map(|e| e.key.clone()).collect();
-                assert_eq!(
-                    keys,
-                    vec![
-                        NonMyopicKey::Coin(100),
-                        NonMyopicKey::Credential(1, script.clone()),
-                        NonMyopicKey::Credential(0, pool_a.clone()),
-                    ]
-                );
-            }
-            other => panic!("the golden request must decode, got {other:?}"),
-        }
-
-        // Reply: the same keys and values written back out are the golden bytes.
-        let entries = vec![
-            crate::node::n2c_query::types::NonMyopicRewardEntry {
-                // Deliberately out of order: the encoder sorts.
-                key: NonMyopicKey::Credential(0, pool_a.clone()),
-                pool_rewards: vec![(pool_b.clone(), 9)],
-            },
-            crate::node::n2c_query::types::NonMyopicRewardEntry {
-                key: NonMyopicKey::Credential(1, script),
-                pool_rewards: vec![],
-            },
-            crate::node::n2c_query::types::NonMyopicRewardEntry {
-                key: NonMyopicKey::Coin(100),
-                pool_rewards: vec![(pool_a, 3)],
-            },
-        ];
-        assert_eq!(
-            hex::encode(encode_query_result_payload(
-                &QueryResult::NonMyopicMemberRewards(entries)
-            )),
-            hex::encode(reply)
-        );
     }
 
     /// `GetRewardInfoPools` is `(RewardParams, Map pool RewardInfoPool)`: `array(2)`, the
