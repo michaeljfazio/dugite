@@ -10732,8 +10732,7 @@ impl Node {
 
         // Apply active_slots_coeff from genesis protocol params (not in
         // the CBOR PParams array(31) but needed for VRF leader check).
-        state.epochs.protocol_params.active_slots_coeff = protocol_params.active_slots_coeff;
-        state.epochs.prev_protocol_params.active_slots_coeff = protocol_params.active_slots_coeff;
+        state.set_imported_active_slots_coeff(protocol_params.active_slots_coeff);
 
         // #1072: `set_epoch_length` above ran BEFORE `active_slots_coeff` was
         // known (the decoded array(31) PParams carry no `f`, so it used the

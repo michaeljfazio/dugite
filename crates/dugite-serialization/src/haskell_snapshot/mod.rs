@@ -847,6 +847,7 @@ pub fn minimal_haskell_state_for_test(
         future_pparams_tag: 0,
         future_pparams: None,
         drep_pulsing_raw: Vec::new(),
+        drep_pulsing: None,
     };
     let cert_state = HaskellCertState {
         vstate: HaskellVState {

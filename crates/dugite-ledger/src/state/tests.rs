@@ -22475,3 +22475,488 @@ fn positive_circulation_is_unchanged_by_signed_circulation() {
     let treasury_delta = after.epochs.treasury.0 as i128 - before.epochs.treasury.0 as i128;
     assert_eq!(treasury_delta, 26_999_400_000_000 + 83_075_076);
 }
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Haskell snapshot import: cgsDRepPulsingState, cgsFuturePParams, cgsCommittee
+//
+// Each test imports through `LedgerState::from_haskell_snapshot` and then runs
+// the consumer the term exists for: the production epoch boundary
+// (`apply_block` across an epoch edge), `next_epoch_protocol_major`, or the
+// ratification threshold check. cardano-ledger
+// `95b369053fd32422695a81fb7d5289d6dd35eee2`.
+// ═══════════════════════════════════════════════════════════════════════════
+
+mod gov_import {
+    use super::*;
+    use dugite_serialization::haskell_snapshot::govstate::{HaskellCommittee, HaskellGovRoots};
+    use dugite_serialization::haskell_snapshot::types::{
+        HaskellDRep, HaskellDRepPulsingState, HaskellDRepState, HaskellEnactState,
+        HaskellGovActionId, HaskellGovActionState, HaskellLedgerState,
+    };
+
+    /// The epoch the imported snapshot is in. `epoch_length` is 1000 and the
+    /// Shelley transition is epoch 0, so slot `s` is in epoch `s / 1000`.
+    const E: u64 = 7;
+
+    pub(super) fn pv10() -> ProtocolParameters {
+        let mut p = ProtocolParameters::mainnet_defaults();
+        p.protocol_version_major = 10;
+        p.committee_min_size = 0;
+        p
+    }
+
+    pub(super) fn base_hs() -> HaskellLedgerState {
+        let mut hs =
+            dugite_serialization::haskell_snapshot::minimal_haskell_state_for_test(pv10(), pv10());
+        hs.epoch = EpochNo(E);
+        hs.new_epoch_state.epoch = EpochNo(E);
+        hs
+    }
+
+    fn gid(byte: u8) -> HaskellGovActionId {
+        HaskellGovActionId {
+            tx_hash: Hash32::from_bytes([byte; 32]),
+            index: 0,
+        }
+    }
+
+    fn param_change_gas(byte: u8, min_fee_a: u64) -> HaskellGovActionState {
+        HaskellGovActionState {
+            gas_id: gid(byte),
+            committee_votes: vec![],
+            drep_votes: vec![],
+            pool_votes: vec![],
+            procedure: ProposalProcedure {
+                deposit: Lovelace(100_000_000_000),
+                return_addr: vec![0xe0; 29],
+                gov_action: GovAction::ParameterChange {
+                    prev_action_id: None,
+                    protocol_param_update: Box::new(ProtocolParamUpdate {
+                        min_fee_a: Some(min_fee_a),
+                        ..Default::default()
+                    }),
+                    policy_hash: None,
+                },
+                anchor: Anchor {
+                    url: "https://example.com".to_string(),
+                    data_hash: Hash32::ZERO,
+                },
+            },
+            proposed_in: EpochNo(E - 2),
+            expires_after: EpochNo(E + 4),
+        }
+    }
+
+    fn enact_state(
+        cur: ProtocolParameters,
+        committee: Option<HaskellCommittee>,
+        roots: HaskellGovRoots,
+    ) -> HaskellEnactState {
+        HaskellEnactState {
+            committee,
+            constitution: None,
+            cur_pparams: cur,
+            prev_pparams: pv10(),
+            treasury: 0,
+            withdrawals: vec![],
+            prev_gov_action_ids: roots,
+        }
+    }
+
+    /// A pulser whose plan enacts one `ParameterChange` (`min_fee_a` -> `new`).
+    pub(super) fn pulser_enacting_param_change(new: u64) -> HaskellDRepPulsingState {
+        let mut post = pv10();
+        post.min_fee_a = new;
+        HaskellDRepPulsingState {
+            ps_proposals: vec![param_change_gas(0xA1, new)],
+            ps_drep_distr: vec![],
+            ps_drep_state: vec![],
+            ps_pool_distr: vec![],
+            rs_enact_state: enact_state(
+                post,
+                Some(HaskellCommittee {
+                    members: vec![],
+                    threshold: (1, 2),
+                }),
+                HaskellGovRoots {
+                    pparam_update: Some(gid(0xA1)),
+                    ..Default::default()
+                },
+            ),
+            rs_enacted: vec![param_change_gas(0xA1, new)],
+            rs_expired: vec![],
+            rs_delayed: false,
+        }
+    }
+
+    /// Import `hs`, then cross the epoch boundary through `apply_block`.
+    pub(super) fn import_and_cross_boundary(hs: &HaskellLedgerState) -> (LedgerState, LedgerState) {
+        let mut state = LedgerState::from_haskell_snapshot(hs);
+        state.epoch_length = 1000;
+        state.shelley_transition_epoch = 0;
+        state.byron_epoch_length = 0;
+        state.epochs.needs_stake_rebuild = false;
+        state.epochs.reserves = Lovelace(0);
+        let imported = state.clone();
+        let cross = make_empty_block((E + 1) * 1000 + 1, 1, Hash32::ZERO);
+        state
+            .apply_block(&cross, BlockValidationMode::ApplyOnly)
+            .unwrap();
+        (imported, state)
+    }
+
+    /// #1132: the imported pulser's plan is what the first boundary applies.
+    /// With the pulser dropped the boundary has no plan, so nothing enacts.
+    #[test]
+    fn the_imported_pulser_plan_is_applied_at_the_first_boundary() {
+        let mut hs = base_hs();
+        hs.new_epoch_state.gov_state.drep_pulsing = Some(pulser_enacting_param_change(4321));
+        let (imported, after) = import_and_cross_boundary(&hs);
+        assert_eq!(imported.epochs.protocol_params.min_fee_a, 44);
+        assert_eq!(
+            after.epochs.protocol_params.min_fee_a, 4321,
+            "the ParameterChange the pulser planned must enact at the first boundary"
+        );
+        assert_eq!(
+            after.gov.governance.enacted_pparam_update,
+            Some(GovActionId {
+                transaction_id: Hash32::from_bytes([0xA1; 32]),
+                action_index: 0
+            })
+        );
+        let plan = imported
+            .gov
+            .governance
+            .ratify_plan()
+            .expect("the import carries the pulser");
+        assert_eq!(plan.enacted.len(), 1);
+        assert_eq!(plan.computed_at_epoch, EpochNo(E));
+        assert!(plan.has_pparams_changes);
+    }
+
+    /// #1132, on real bytes: the pulser of a real preview epoch-1259 ledger
+    /// state, imported and run through the first boundary. Its `rsExpired`
+    /// names a proposal that is in the live set; the boundary must remove it.
+    #[test]
+    fn a_real_preview_pulser_expires_its_proposal_at_the_first_boundary() {
+        let data = include_bytes!(
+            "../../../dugite-serialization/test_fixtures/preview_govstate_e1259.cbor"
+        );
+        let (gov, _) = dugite_serialization::haskell_snapshot::decode_govstate(data).unwrap();
+        let pulser = gov.drep_pulsing.as_ref().unwrap();
+        let expired: Vec<GovActionId> = pulser
+            .rs_expired
+            .iter()
+            .map(|id| GovActionId {
+                transaction_id: id.tx_hash,
+                action_index: id.index as u32,
+            })
+            .collect();
+        assert_eq!(expired.len(), 1, "the fixture's pulser expires one action");
+        let mut hs = base_hs();
+        hs.epoch = EpochNo(1259);
+        hs.new_epoch_state.epoch = EpochNo(1259);
+        hs.new_epoch_state.cur_pparams = gov.cur_pparams.clone();
+        hs.new_epoch_state.prev_pparams = gov.prev_pparams.clone();
+        hs.new_epoch_state.gov_state = gov;
+        let mut state = LedgerState::from_haskell_snapshot(&hs);
+        state.epoch_length = 1000;
+        state.shelley_transition_epoch = 0;
+        state.byron_epoch_length = 0;
+        state.epochs.needs_stake_rebuild = false;
+        state.epochs.reserves = Lovelace(0);
+        assert!(
+            state.gov.governance.proposals.contains_key(&expired[0]),
+            "the expiring proposal is live before the boundary"
+        );
+        let cross = make_empty_block(1260 * 1000 + 1, 1, Hash32::ZERO);
+        state
+            .apply_block(&cross, BlockValidationMode::ApplyOnly)
+            .unwrap();
+        assert!(
+            !state.gov.governance.proposals.contains_key(&expired[0]),
+            "the proposal the pulser expired must be gone after the boundary"
+        );
+        assert!(
+            state.gov.governance.last_expired.contains(&expired[0]),
+            "the boundary reports it as expired"
+        );
+    }
+
+    /// #1133: each `FuturePParams` arm survives the import, and the consumer
+    /// that reads it (`next_epoch_protocol_major`, the ledger-view forecast's
+    /// term) sees a pending change that is already known.
+    #[test]
+    fn the_three_future_pparams_arms_survive_the_import() {
+        let mut next = pv10();
+        next.protocol_version_major = 11;
+        next.max_block_body_size = 99_999;
+
+        let import = |tag: u8, pp: Option<ProtocolParameters>| {
+            let mut hs = base_hs();
+            hs.new_epoch_state.gov_state.future_pparams_tag = tag;
+            hs.new_epoch_state.gov_state.future_pparams = pp;
+            LedgerState::from_haskell_snapshot(&hs)
+        };
+
+        let none = import(0, None);
+        assert_eq!(
+            none.gov.governance.future_pparams,
+            FuturePParams::NoPParamsUpdate
+        );
+        assert_eq!(none.next_epoch_protocol_major(), 10);
+
+        let definite = import(1, Some(next.clone()));
+        assert_eq!(
+            definite.next_epoch_protocol_major(),
+            11,
+            "a Definite update is the protocol version the next boundary adopts"
+        );
+        assert_eq!(
+            definite.gov.governance.future_pparams,
+            FuturePParams::DefinitePParamsUpdate(Box::new(next.clone()))
+        );
+
+        let potential_none = import(2, None);
+        assert_eq!(
+            potential_none.gov.governance.future_pparams,
+            FuturePParams::PotentialPParamsUpdate(None)
+        );
+        assert_eq!(potential_none.next_epoch_protocol_major(), 10);
+
+        let potential_some = import(2, Some(next.clone()));
+        assert_eq!(
+            potential_some.gov.governance.future_pparams,
+            FuturePParams::PotentialPParamsUpdate(Some(Box::new(next.clone())))
+        );
+        assert_eq!(potential_some.next_epoch_protocol_major(), 11);
+    }
+
+    /// The wire has no `f`, so the node patches it onto every copy a snapshot
+    /// decoded, the future parameters and the pulser's included.
+    #[test]
+    fn the_active_slot_coefficient_reaches_the_future_and_pulser_parameters() {
+        let mut hs = base_hs();
+        hs.new_epoch_state.gov_state.future_pparams_tag = 1;
+        hs.new_epoch_state.gov_state.future_pparams = Some(pv10());
+        hs.new_epoch_state.gov_state.drep_pulsing = Some(pulser_enacting_param_change(5));
+        let mut state = LedgerState::from_haskell_snapshot(&hs);
+        state.set_imported_active_slots_coeff(0.25);
+        assert_eq!(state.epochs.protocol_params.active_slots_coeff, 0.25);
+        assert_eq!(state.epochs.prev_protocol_params.active_slots_coeff, 0.25);
+        assert_eq!(
+            state
+                .gov
+                .governance
+                .future_pparams
+                .known()
+                .unwrap()
+                .active_slots_coeff,
+            0.25
+        );
+        assert_eq!(
+            state
+                .gov
+                .governance
+                .ratify_plan()
+                .unwrap()
+                .cur_pparams
+                .active_slots_coeff,
+            0.25
+        );
+    }
+
+    /// An UpdateCommittee proposal with a 63% DRep and 100% SPO yes vote, in a
+    /// frozen pulser. The DRep bar is 60% with no committee and 67% with one.
+    fn hs_with_committee_vote(committee: Option<HaskellCommittee>) -> HaskellLedgerState {
+        use dugite_serialization::haskell_snapshot::types::HaskellVote;
+        let pool = Hash28::from_bytes([0x51; 28]);
+        let mut gas = param_change_gas(0xB1, 0);
+        gas.procedure.gov_action = GovAction::UpdateCommittee {
+            prev_action_id: None,
+            members_to_remove: vec![],
+            members_to_add: BTreeMap::new(),
+            threshold: Rational {
+                numerator: 2,
+                denominator: 3,
+            },
+        };
+        // 100 DReps of power 1, 63 of whom vote Yes.
+        let dreps: Vec<Hash28> = (0..100u8).map(|i| Hash28::from_bytes([i; 28])).collect();
+        gas.drep_votes = dreps
+            .iter()
+            .take(63)
+            .map(|h| ((0u8, *h), HaskellVote::Yes))
+            .collect();
+        gas.pool_votes = vec![(pool, HaskellVote::Yes)];
+        let mut hs = base_hs();
+        hs.new_epoch_state.gov_state.committee_raw = committee.as_ref().map(|c| {
+            // Committee = array(2) [map{cred => epoch}, tag(30) [num, den]]
+            let mut b = vec![0x82, 0xa0 + c.members.len() as u8];
+            for ((tag, h), exp) in &c.members {
+                b.extend([0x82, *tag, 0x58, 28]);
+                b.extend(h.as_bytes());
+                b.push(*exp as u8);
+            }
+            b.extend([0xd8, 0x1e, 0x82, c.threshold.0 as u8, c.threshold.1 as u8]);
+            b
+        });
+        hs.new_epoch_state.gov_state.drep_pulsing = Some(HaskellDRepPulsingState {
+            ps_proposals: vec![gas],
+            ps_drep_distr: dreps
+                .iter()
+                .map(|h| (HaskellDRep::KeyHash(*h), 1))
+                .collect(),
+            ps_drep_state: dreps
+                .iter()
+                .map(|h| {
+                    (
+                        (0u8, *h),
+                        HaskellDRepState {
+                            expiry: EpochNo(E + 50),
+                            deposit: 500_000_000,
+                            anchor: None,
+                        },
+                    )
+                })
+                .collect(),
+            ps_pool_distr: vec![(pool, 100)],
+            rs_enact_state: enact_state(pv10(), committee, HaskellGovRoots::default()),
+            rs_enacted: vec![],
+            rs_expired: vec![],
+            rs_delayed: false,
+        });
+        hs
+    }
+
+    /// Run the ratification the pulser's dry run performs, on an imported
+    /// state, and report whether the UpdateCommittee action enacts.
+    fn update_committee_enacts(hs: &HaskellLedgerState) -> bool {
+        let mut state = LedgerState::from_haskell_snapshot(hs);
+        let pool = Hash28::from_bytes([0x51; 28]);
+        state
+            .epochs
+            .snapshots
+            .set
+            .as_mut()
+            .expect("the import builds a set snapshot")
+            .pool_stake
+            .insert(pool, Lovelace(100));
+        let plan = crate::state::governance::ratify_proposals_impl(
+            EpochNo(E + 1),
+            &mut state.epochs,
+            &mut state.certs,
+            &mut state.gov,
+        );
+        plan.enacted
+            .iter()
+            .any(|id| id.transaction_id == Hash32::from_bytes([0xB1; 32]))
+    }
+
+    /// #1134: `cgsCommittee = SNothing` is the no-confidence state. Its DRep bar
+    /// for an `UpdateCommittee` is the lower committee-no-confidence one, so the
+    /// same 63% enacts there and does not under an elected committee.
+    #[test]
+    fn a_snothing_committee_imports_as_no_confidence_and_ratifies_as_such() {
+        assert!(
+            update_committee_enacts(&hs_with_committee_vote(None)),
+            "63% clears the committee-no-confidence bar (60%)"
+        );
+        let imported = LedgerState::from_haskell_snapshot(&hs_with_committee_vote(None));
+        assert!(imported.gov.governance.no_confidence);
+        assert!(imported.gov.governance.committee_threshold.is_none());
+        assert!(imported.gov.governance.committee_expiration.is_empty());
+
+        let member = Hash28::from_bytes([0x61; 28]);
+        let elected = Some(HaskellCommittee {
+            members: vec![((0, member), 20)],
+            threshold: (1, 2),
+        });
+        let imported = LedgerState::from_haskell_snapshot(&hs_with_committee_vote(elected.clone()));
+        assert!(!imported.gov.governance.no_confidence);
+        assert!(imported.gov.governance.committee_threshold.is_some());
+        assert!(
+            !update_committee_enacts(&hs_with_committee_vote(elected)),
+            "63% does not clear the elected-committee bar (67%)"
+        );
+    }
+
+    /// An empty `SJust` committee is NOT no-confidence: the two are distinct on
+    /// the wire and in RATIFY (`isElectedCommittee`).
+    #[test]
+    fn an_empty_but_present_committee_is_not_no_confidence() {
+        let empty = Some(HaskellCommittee {
+            members: vec![],
+            threshold: (1, 2),
+        });
+        let imported = LedgerState::from_haskell_snapshot(&hs_with_committee_vote(empty));
+        assert!(!imported.gov.governance.no_confidence);
+        assert!(imported.gov.governance.committee_threshold.is_some());
+    }
+
+    /// The pulser's terms land where their consumers read them.
+    #[test]
+    fn the_imported_pulser_maps_every_term() {
+        use dugite_serialization::haskell_snapshot::types::HaskellDRep as D;
+        let key = Hash28::from_bytes([0x11; 28]);
+        let script = Hash28::from_bytes([0x22; 28]);
+        let mut p = pulser_enacting_param_change(77);
+        p.ps_drep_distr = vec![
+            (D::KeyHash(key), 5),
+            (D::ScriptHash(script), 7),
+            (D::AlwaysAbstain, 11),
+        ];
+        p.ps_drep_state = vec![(
+            (1, script),
+            HaskellDRepState {
+                expiry: EpochNo(E + 3),
+                deposit: 1,
+                anchor: None,
+            },
+        )];
+        p.rs_expired = vec![gid(0xC1)];
+        p.rs_delayed = true;
+        p.rs_enact_state.treasury = 100;
+        p.rs_enact_state.withdrawals = vec![((0, key), 3), ((1, script), 4)];
+        let mut hs = base_hs();
+        hs.new_epoch_state.gov_state.drep_pulsing = Some(p);
+        let state = LedgerState::from_haskell_snapshot(&hs);
+        let g = &state.gov.governance;
+        let snap = g.pulsing_snapshot().unwrap();
+        let typed = |h: Hash28, script: bool| {
+            let mut b = [0u8; 32];
+            b[..28].copy_from_slice(h.as_bytes());
+            b[28] = script as u8;
+            Hash32::from_bytes(b)
+        };
+        assert_eq!(snap.drep_distr.get(&typed(key, false)), Some(&5));
+        assert_eq!(snap.drep_distr.get(&typed(script, true)), Some(&7));
+        assert_eq!(snap.drep_distr.get(&typed(script, false)), None);
+        assert_eq!((snap.drep_abstain, snap.drep_abstain_delegated), (11, true));
+        assert_eq!(
+            (snap.drep_no_confidence, snap.drep_no_confidence_delegated),
+            (0, false),
+            "an absent AlwaysNoConfidence key is absent, not zero"
+        );
+        assert_eq!(
+            snap.drep_expiry.get(&typed(script, true)),
+            Some(&EpochNo(E + 3))
+        );
+        assert_eq!(snap.snapshot_epoch, EpochNo(E));
+        assert_eq!(
+            snap.treasury, 107,
+            "ensTreasury plus the enacted withdrawals"
+        );
+        let plan = g.ratify_plan().unwrap();
+        assert_eq!(plan.expired.len(), 1);
+        assert!(plan.delayed);
+        assert_eq!(plan.cur_pparams.min_fee_a, 77);
+        assert_eq!(
+            plan.enact_state.prev_gov_action_ids.pparam,
+            Some(GovActionId {
+                transaction_id: Hash32::from_bytes([0xA1; 32]),
+                action_index: 0
+            })
+        );
+    }
+}

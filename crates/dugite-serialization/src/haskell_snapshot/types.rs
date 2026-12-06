@@ -300,6 +300,55 @@ pub struct HaskellGovState {
     pub future_pparams: Option<ProtocolParameters>,
     /// DRep pulsing state raw CBOR.
     pub drep_pulsing_raw: Vec<u8>,
+    /// `cgsDRepPulsingState`, decoded. Always `Some` from [`decode_govstate`]
+    /// (a pulser that does not decode fails the whole import); `None` only in
+    /// hand-built test states, which then carry no pulser.
+    ///
+    /// [`decode_govstate`]: super::govstate::decode_govstate
+    pub drep_pulsing: Option<HaskellDRepPulsingState>,
+}
+
+/// `DRepPulsingState` as it is on the wire: always the `DRComplete` form.
+///
+/// cardano-ledger `95b369053fd32422695a81fb7d5289d6dd35eee2`,
+/// `Conway/Governance/DRepPulser.hs` L468-472: `encCBOR (DRComplete x y)` is
+/// `Rec DRComplete !> To x !> To y`, and the `DRPulsing` arm encodes through
+/// `finishDRepPulser` into the same `DRComplete`, so a snapshot never carries
+/// a half-pulsed state and the decoder (L488-489) has the single constructor.
+#[derive(Debug)]
+pub struct HaskellDRepPulsingState {
+    // ── `PulsingSnapshot` (DRepPulser.hs L98-103) ───────────────────────────
+    /// `psProposals`: the candidate set RATIFY ran over, in OMap order.
+    pub ps_proposals: Vec<HaskellGovActionState>,
+    /// `psDRepDistr`: DRep voting power, `AlwaysAbstain` and
+    /// `AlwaysNoConfidence` included as ordinary keys.
+    pub ps_drep_distr: Vec<(HaskellDRep, u64)>,
+    /// `psDRepState`: the DRep registry frozen with the pulser.
+    pub ps_drep_state: Vec<((u8, Hash28), HaskellDRepState)>,
+    /// `psPoolDistr`: pool voting stake.
+    pub ps_pool_distr: Vec<(Hash28, u64)>,
+    // ── `RatifyState` (Governance/Internal.hs L255-278) ─────────────────────
+    /// `rsEnactState`: the enact state AFTER the plan's own enactments.
+    pub rs_enact_state: HaskellEnactState,
+    /// `rsEnacted`: what enacts at the next boundary, in enactment order.
+    pub rs_enacted: Vec<HaskellGovActionState>,
+    /// `rsExpired`.
+    pub rs_expired: Vec<HaskellGovActionId>,
+    /// `rsDelayed`.
+    pub rs_delayed: bool,
+}
+
+/// `EnactState` (`Governance/Internal.hs` L135-146), seven positional fields.
+#[derive(Debug)]
+pub struct HaskellEnactState {
+    /// `ensCommittee`; `None` is `SNothing`, the no-confidence state.
+    pub committee: Option<super::govstate::HaskellCommittee>,
+    pub constitution: Option<HaskellConstitution>,
+    pub cur_pparams: ProtocolParameters,
+    pub prev_pparams: ProtocolParameters,
+    pub treasury: u64,
+    pub withdrawals: Vec<((u8, Hash28), u64)>,
+    pub prev_gov_action_ids: super::govstate::HaskellGovRoots,
 }
 
 /// Constitution anchor.
@@ -325,7 +374,7 @@ pub struct HaskellConstitution {
 /// `VotingProcedure { vote, anchor: None }` when imported from a Haskell
 /// snapshot; the from-genesis path retains anchors so this field still
 /// diverges by anchor presence. Tracked separately under #670 follow-up.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct HaskellGovActionState {
     pub gas_id: HaskellGovActionId,
     pub committee_votes: Vec<((u8, Hash28), HaskellVote)>,

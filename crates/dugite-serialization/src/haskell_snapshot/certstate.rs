@@ -126,7 +126,9 @@ fn decode_vstate(data: &[u8]) -> Result<(HaskellVState, usize), SerializationErr
 /// Decode `DRepState = array(4) [expiry, anchor, deposit, delegators_set]`.
 ///
 /// The delegators set (field 3) is skipped — it is reconstructed from DState.
-fn decode_drep_state(data: &[u8]) -> Result<(HaskellDRepState, usize), SerializationError> {
+pub(super) fn decode_drep_state(
+    data: &[u8],
+) -> Result<(HaskellDRepState, usize), SerializationError> {
     let mut off = 0;
 
     let (arr_len, n) = decode_array_len(&data[off..])?;
@@ -937,7 +939,7 @@ fn decode_account_state(data: &[u8]) -> Result<(HaskellAccountState, usize), Ser
 /// - `[1, bytes(28)]` → ScriptHash
 /// - `[2]`            → AlwaysAbstain
 /// - `[3]`            → AlwaysNoConfidence
-fn decode_drep(data: &[u8]) -> Result<(HaskellDRep, usize), SerializationError> {
+pub(super) fn decode_drep(data: &[u8]) -> Result<(HaskellDRep, usize), SerializationError> {
     let mut off = 0;
 
     let (arr_len, n) = decode_array_len(&data[off..])?;

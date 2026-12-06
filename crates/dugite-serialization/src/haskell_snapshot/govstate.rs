@@ -35,12 +35,15 @@ use dugite_primitives::protocol_params::ProtocolParameters;
 use dugite_primitives::time::EpochNo;
 
 use super::cbor_utils::{
-    bounded_alloc_capacity, decode_array_len, decode_bytes, decode_credential, decode_hash32,
-    decode_map_len, decode_rational, decode_text, decode_uint, skip_cbor_value,
+    bounded_alloc_capacity, decode_array_len, decode_bytes, decode_credential, decode_hash28,
+    decode_hash32, decode_map_len, decode_rational, decode_seq, decode_text, decode_uint,
+    skip_cbor_value, MapReader,
 };
+use super::certstate::{decode_drep, decode_drep_state};
 use super::pparams::decode_pparams;
 use super::types::{
-    HaskellConstitution, HaskellGovActionId, HaskellGovActionState, HaskellGovState, HaskellVote,
+    HaskellConstitution, HaskellDRepPulsingState, HaskellEnactState, HaskellGovActionId,
+    HaskellGovActionState, HaskellGovState, HaskellVote,
 };
 
 /// Maximum constitutional committee members we accept on snapshot decode.
@@ -112,6 +115,17 @@ pub fn decode_govstate(data: &[u8]) -> Result<(HaskellGovState, usize), Serializ
     let drep_start = off;
     let drep_size = skip_cbor_value(&data[off..])?;
     let drep_pulsing_raw = data[drep_start..drep_start + drep_size].to_vec();
+    // The typed decode runs over the same bytes. A pulser that does not decode,
+    // or that leaves bytes unread, is a defect in this decoder or a corrupt
+    // snapshot: either way the import must fail, not carry on without the
+    // pulser (a node that does would ratify nothing at its first boundary).
+    let (drep_pulsing, consumed) = decode_drep_pulsing_state(&data[drep_start..])
+        .map_err(|e| SerializationError::CborDecode(format!("cgsDRepPulsingState: {e}")))?;
+    if consumed != drep_size {
+        return Err(SerializationError::CborDecode(format!(
+            "cgsDRepPulsingState: typed decode consumed {consumed} of {drep_size} bytes"
+        )));
+    }
     off += drep_size;
 
     Ok((
@@ -124,6 +138,7 @@ pub fn decode_govstate(data: &[u8]) -> Result<(HaskellGovState, usize), Serializ
             future_pparams_tag,
             future_pparams,
             drep_pulsing_raw,
+            drep_pulsing: Some(drep_pulsing),
         },
         off,
     ))
@@ -472,22 +487,7 @@ pub fn decode_proposals_with_roots(data: &[u8]) -> Result<HaskellProposals, Seri
     // on the wire exactly as a bare `GovActionId` (`array(2) [hash32, uint]`).
     // `StrictMaybe` encodes as `array(0)` for `SNothing` and `array(1) [x]`
     // for `SJust x`.
-    let roots_len = r.read_array_header()?;
-    if roots_len != Some(4) {
-        return Err(SerializationError::CborDecode(format!(
-            "Proposals.roots: expected array(4), got {roots_len:?}"
-        )));
-    }
-    let pparam_update = decode_strict_maybe_gov_action_id(&mut r, "grPParamUpdate")?;
-    let hard_fork = decode_strict_maybe_gov_action_id(&mut r, "grHardFork")?;
-    let committee = decode_strict_maybe_gov_action_id(&mut r, "grCommittee")?;
-    let constitution = decode_strict_maybe_gov_action_id(&mut r, "grConstitution")?;
-    let roots = HaskellGovRoots {
-        pparam_update,
-        hard_fork,
-        committee,
-        constitution,
-    };
+    let roots = decode_gov_roots(&mut r)?;
 
     // ── Element [1]: omap — `StrictSeq<GovActionState>` ─────────────────
     //
@@ -507,6 +507,30 @@ pub fn decode_proposals_with_roots(data: &[u8]) -> Result<HaskellProposals, Seri
         Ok(())
     })?;
     Ok(HaskellProposals { roots, actions })
+}
+
+/// Decode a `GovRelation StrictMaybe`: `array(4)` of
+/// `StrictMaybe GovActionId`, in field order PParamUpdate, HardFork, Committee,
+/// Constitution. Shared by `Proposals` roots and `EnactState.ensPrevGovActionIds`.
+fn decode_gov_roots(
+    r: &mut crate::decode::reader::Reader<'_>,
+) -> Result<HaskellGovRoots, SerializationError> {
+    let roots_len = r.read_array_header()?;
+    if roots_len != Some(4) {
+        return Err(SerializationError::CborDecode(format!(
+            "GovRelation: expected array(4), got {roots_len:?}"
+        )));
+    }
+    let pparam_update = decode_strict_maybe_gov_action_id(r, "grPParamUpdate")?;
+    let hard_fork = decode_strict_maybe_gov_action_id(r, "grHardFork")?;
+    let committee = decode_strict_maybe_gov_action_id(r, "grCommittee")?;
+    let constitution = decode_strict_maybe_gov_action_id(r, "grConstitution")?;
+    Ok(HaskellGovRoots {
+        pparam_update,
+        hard_fork,
+        committee,
+        constitution,
+    })
 }
 
 /// Decode a `StrictMaybe (GovPurposeId p)`: `array(0)` = `SNothing`,
@@ -724,6 +748,231 @@ pub fn decode_committee(data: &[u8]) -> Result<(HaskellCommittee, usize), Serial
     off += n;
 
     Ok((HaskellCommittee { members, threshold }, off))
+}
+
+// ── DRepPulsingState (cgsDRepPulsingState) ──────────────────────────────────
+
+/// Upper bound on entries in any single pulser collection. Mainnet's DRep
+/// distribution and pool distribution are in the low tens of thousands; this is
+/// generous headroom against a tampered snapshot, not a protocol limit.
+const MAX_PULSER_ENTRIES: usize = 4_000_000;
+
+/// Decode `DRepPulsingState`, always the `DRComplete` form:
+///
+/// ```text
+/// DRComplete = array(2) [PulsingSnapshot, RatifyState]
+/// ```
+///
+/// cardano-ledger `95b369053fd32422695a81fb7d5289d6dd35eee2`,
+/// `Conway/Governance/DRepPulser.hs` L468-489. Returns the value and the bytes
+/// consumed.
+pub fn decode_drep_pulsing_state(
+    data: &[u8],
+) -> Result<(HaskellDRepPulsingState, usize), SerializationError> {
+    let mut off = 0;
+    let (len, n) = decode_array_len(&data[off..])?;
+    off += n;
+    if len != 2 {
+        return Err(SerializationError::CborDecode(format!(
+            "DRepPulsingState: expected array(2) [PulsingSnapshot, RatifyState], got array({len})"
+        )));
+    }
+
+    // ── PulsingSnapshot = array(4) (DRepPulser.hs L147-154) ────────────────
+    let (len, n) = decode_array_len(&data[off..])?;
+    off += n;
+    if len != 4 {
+        return Err(SerializationError::CborDecode(format!(
+            "PulsingSnapshot: expected array(4), got array({len})"
+        )));
+    }
+    let (ps_proposals, n) = decode_gov_action_state_seq(&data[off..])?;
+    off += n;
+
+    let mut ps_drep_distr = Vec::new();
+    let (mut map, n) = MapReader::new(&data[off..])?;
+    off += n;
+    while map.has_next(&data[off..])? {
+        if ps_drep_distr.len() >= MAX_PULSER_ENTRIES {
+            return Err(SerializationError::CborDecode(
+                "psDRepDistr: too many entries".into(),
+            ));
+        }
+        let (drep, n) = decode_drep(&data[off..])?;
+        off += n;
+        let (stake, n) = decode_uint(&data[off..])?;
+        off += n;
+        ps_drep_distr.push((drep, stake));
+    }
+    off += map.finish(&data[off..])?;
+
+    let mut ps_drep_state = Vec::new();
+    let (mut map, n) = MapReader::new(&data[off..])?;
+    off += n;
+    while map.has_next(&data[off..])? {
+        if ps_drep_state.len() >= MAX_PULSER_ENTRIES {
+            return Err(SerializationError::CborDecode(
+                "psDRepState: too many entries".into(),
+            ));
+        }
+        let (cred, n) = decode_credential(&data[off..])?;
+        off += n;
+        let (state, n) = decode_drep_state(&data[off..])?;
+        off += n;
+        ps_drep_state.push((cred, state));
+    }
+    off += map.finish(&data[off..])?;
+
+    let mut ps_pool_distr = Vec::new();
+    let (mut map, n) = MapReader::new(&data[off..])?;
+    off += n;
+    while map.has_next(&data[off..])? {
+        if ps_pool_distr.len() >= MAX_PULSER_ENTRIES {
+            return Err(SerializationError::CborDecode(
+                "psPoolDistr: too many entries".into(),
+            ));
+        }
+        let (pool, n) = decode_hash28(&data[off..])?;
+        off += n;
+        let (stake, n) = decode_uint(&data[off..])?;
+        off += n;
+        ps_pool_distr.push((pool, stake));
+    }
+    off += map.finish(&data[off..])?;
+
+    // ── RatifyState = array(4) (Governance/Internal.hs L670-678) ───────────
+    let (len, n) = decode_array_len(&data[off..])?;
+    off += n;
+    if len != 4 {
+        return Err(SerializationError::CborDecode(format!(
+            "RatifyState: expected array(4), got array({len})"
+        )));
+    }
+    let (rs_enact_state, n) = decode_enact_state(&data[off..])?;
+    off += n;
+    let (rs_enacted, n) = decode_gov_action_state_seq(&data[off..])?;
+    off += n;
+
+    // rsExpired :: Set GovActionId — `encodeSet`: tag 258 at PV >= 9, then a
+    // definite or indefinite array. Tolerate the untagged form too.
+    let mut p = off;
+    if data[p..].starts_with(&[0xd9, 0x01, 0x02]) {
+        p += 3;
+    }
+    let (rs_expired, n) = decode_seq(&data[p..], MAX_PROPOSALS, |d| {
+        let mut r = crate::decode::reader::Reader::new(d);
+        let id = decode_gov_action_id(&mut r)?;
+        Ok((id, r.position()))
+    })?;
+    off = p + n;
+
+    let rs_delayed = match data.get(off) {
+        Some(0xf4) => false,
+        Some(0xf5) => true,
+        other => {
+            return Err(SerializationError::CborDecode(format!(
+                "rsDelayed: expected bool, got {other:?}"
+            )))
+        }
+    };
+    off += 1;
+
+    Ok((
+        HaskellDRepPulsingState {
+            ps_proposals,
+            ps_drep_distr,
+            ps_drep_state,
+            ps_pool_distr,
+            rs_enact_state,
+            rs_enacted,
+            rs_expired,
+            rs_delayed,
+        },
+        off,
+    ))
+}
+
+/// A `Seq`/`StrictSeq` of `GovActionState`, definite or indefinite.
+fn decode_gov_action_state_seq(
+    data: &[u8],
+) -> Result<(Vec<HaskellGovActionState>, usize), SerializationError> {
+    decode_seq(data, MAX_PROPOSALS, |d| {
+        let mut r = crate::decode::reader::Reader::new(d);
+        let gas = decode_gov_action_state(&mut r)?;
+        Ok((gas, r.position()))
+    })
+}
+
+/// `EnactState = array(7)` (Governance/Internal.hs L235-245):
+/// `[ensCommittee, ensConstitution, ensCurPParams, ensPrevPParams, ensTreasury,
+///   ensWithdrawals, ensPrevGovActionIds]`.
+fn decode_enact_state(data: &[u8]) -> Result<(HaskellEnactState, usize), SerializationError> {
+    let mut off = 0;
+    let (len, n) = decode_array_len(&data[off..])?;
+    off += n;
+    if len != 7 {
+        return Err(SerializationError::CborDecode(format!(
+            "EnactState: expected array(7), got array({len})"
+        )));
+    }
+
+    // [0] ensCommittee :: StrictMaybe (Committee era)
+    let committee_raw = decode_strict_maybe_raw(&data[off..])?;
+    off += skip_cbor_value(&data[off..])?;
+    let committee = match committee_raw {
+        Some(raw) => Some(decode_committee(&raw)?.0),
+        None => None,
+    };
+
+    // [1] ensConstitution
+    let (constitution, n) = decode_constitution(&data[off..])?;
+    off += n;
+
+    // [2], [3] ensCurPParams, ensPrevPParams
+    let (cur_pparams, n) = decode_pparams(&data[off..])?;
+    off += n;
+    let (prev_pparams, n) = decode_pparams(&data[off..])?;
+    off += n;
+
+    // [4] ensTreasury :: Coin
+    let (treasury, n) = decode_uint(&data[off..])?;
+    off += n;
+
+    // [5] ensWithdrawals :: Map (Credential Staking) Coin
+    let mut withdrawals = Vec::new();
+    let (mut map, n) = MapReader::new(&data[off..])?;
+    off += n;
+    while map.has_next(&data[off..])? {
+        if withdrawals.len() >= MAX_PULSER_ENTRIES {
+            return Err(SerializationError::CborDecode(
+                "ensWithdrawals: too many entries".into(),
+            ));
+        }
+        let (cred, n) = decode_credential(&data[off..])?;
+        off += n;
+        let (coin, n) = decode_uint(&data[off..])?;
+        off += n;
+        withdrawals.push((cred, coin));
+    }
+    off += map.finish(&data[off..])?;
+
+    // [6] ensPrevGovActionIds :: GovRelation StrictMaybe
+    let mut r = crate::decode::reader::Reader::new(&data[off..]);
+    let prev_gov_action_ids = decode_gov_roots(&mut r)?;
+    off += r.position();
+
+    Ok((
+        HaskellEnactState {
+            committee,
+            constitution,
+            cur_pparams,
+            prev_pparams,
+            treasury,
+            withdrawals,
+            prev_gov_action_ids,
+        },
+        off,
+    ))
 }
 
 #[cfg(test)]

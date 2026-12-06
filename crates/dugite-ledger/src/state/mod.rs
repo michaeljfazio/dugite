@@ -4,6 +4,7 @@ mod epoch;
 #[cfg(feature = "epoch-state-debug")]
 pub mod epoch_state_debug;
 pub(crate) mod governance;
+mod haskell_gov_import;
 pub mod non_myopic;
 mod protocol_params;
 #[cfg(feature = "reward-debug-dump")]
@@ -1992,6 +1993,17 @@ impl LedgerState {
         // enacted at epoch 1011 adding 7 of 8 current members) would be
         // invisible to `query committee-state` and to CC quorum logic.
         // See issue #485 (P0).
+        //
+        // `cgsCommittee = SNothing` is the NO-CONFIDENCE state, which is not
+        // the same thing as a committee with no members (`SJust` of an empty
+        // `Committee`). RATIFY reads the difference at
+        // `Conway/Governance/Internal.hs` L377 and L508
+        // (`isElectedCommittee = isSJust ... ensCommitteeL`) and picks the
+        // committee-no-confidence thresholds for `UpdateCommittee` when it is
+        // `SNothing`; ENACT sets it for a `NoConfidence` action
+        // (`Conway/Rules/Enact.hs` L104-107) and clears it for an
+        // `UpdateCommittee` (L108-111). dugite's `no_confidence` is that bit.
+        gov.no_confidence = hs.new_epoch_state.gov_state.committee_raw.is_none();
         if let Some(raw) = &hs.new_epoch_state.gov_state.committee_raw {
             match dugite_serialization::haskell_snapshot::govstate::decode_committee(raw) {
                 Ok((committee, _consumed)) => {
@@ -2026,13 +2038,7 @@ impl LedgerState {
 
         // Constitution
         if let Some(ref c) = hs.new_epoch_state.gov_state.constitution {
-            gov.constitution = Some(Constitution {
-                anchor: Anchor {
-                    url: c.anchor_url.clone(),
-                    data_hash: c.anchor_hash,
-                },
-                script_hash: c.script_hash,
-            });
+            gov.constitution = Some(haskell_gov_import::convert_constitution(c));
         }
 
         // ── Proposals (issue #670) ──────────────────────────────────────
@@ -2056,9 +2062,6 @@ impl LedgerState {
             &hs.new_epoch_state.gov_state.proposals_raw,
         ) {
             Ok(decoded) => {
-                use dugite_primitives::transaction::{Vote, Voter, VotingProcedure};
-                use dugite_serialization::haskell_snapshot::types::HaskellVote;
-
                 // ── Enacted roots (`pRoots` / `toPrevGovActionIds`) ──────
                 //
                 // #898: these MUST come from the snapshot. They record the
@@ -2099,84 +2102,13 @@ impl LedgerState {
                 let haskell_proposals = decoded.actions;
                 let proposal_count = haskell_proposals.len();
                 for (submission_index, gas) in haskell_proposals.into_iter().enumerate() {
-                    let action_id = GovActionId {
-                        transaction_id: gas.gas_id.tx_hash,
-                        action_index: gas.gas_id.index as u32,
-                    };
-
-                    // Tally votes + build votes_by_action.
-                    let mut yes: u64 = 0;
-                    let mut no: u64 = 0;
-                    let mut abstain: u64 = 0;
-                    let mut votes: ImblOrdMap<Voter, VotingProcedure> = ImblOrdMap::new();
-                    let to_vote = |v: HaskellVote| match v {
-                        HaskellVote::No => Vote::No,
-                        HaskellVote::Yes => Vote::Yes,
-                        HaskellVote::Abstain => Vote::Abstain,
-                    };
-                    let tally =
-                        |v: HaskellVote, yes: &mut u64, no: &mut u64, abstain: &mut u64| match v {
-                            HaskellVote::Yes => *yes += 1,
-                            HaskellVote::No => *no += 1,
-                            HaskellVote::Abstain => *abstain += 1,
-                        };
-                    let to_credential = |tag: u8, h: Hash28| -> Credential {
-                        if tag == 0 {
-                            Credential::VerificationKey(h)
-                        } else {
-                            Credential::Script(h)
-                        }
-                    };
-                    for ((tag, hash28), v) in &gas.committee_votes {
-                        tally(*v, &mut yes, &mut no, &mut abstain);
-                        votes.insert(
-                            Voter::ConstitutionalCommittee(to_credential(*tag, *hash28)),
-                            VotingProcedure {
-                                vote: to_vote(*v),
-                                anchor: None,
-                            },
-                        );
-                    }
-                    for ((tag, hash28), v) in &gas.drep_votes {
-                        tally(*v, &mut yes, &mut no, &mut abstain);
-                        votes.insert(
-                            Voter::DRep(to_credential(*tag, *hash28)),
-                            VotingProcedure {
-                                vote: to_vote(*v),
-                                anchor: None,
-                            },
-                        );
-                    }
-                    for (pool_id, v) in &gas.pool_votes {
-                        tally(*v, &mut yes, &mut no, &mut abstain);
-                        // Voter::StakePool key is the 32-byte typed credential
-                        // (28-byte key hash zero-padded to 32 with type-byte 0
-                        // at position 28). Pool keys are key credentials, so
-                        // the type-byte stays 0 and `to_hash32_padded` suffices.
-                        votes.insert(
-                            Voter::StakePool(pool_id.to_hash32_padded()),
-                            VotingProcedure {
-                                vote: to_vote(*v),
-                                anchor: None,
-                            },
-                        );
-                    }
-
-                    let state = ProposalState {
-                        procedure: gas.procedure,
-                        proposed_epoch: gas.proposed_in,
-                        expires_epoch: gas.expires_after,
-                        yes_votes: yes,
-                        no_votes: no,
-                        abstain_votes: abstain,
-                        // #799: `decode_proposals_with_roots` returns entries in the order
-                        // they appear on the wire, which is a `StrictSeq` that
-                        // preserves the Haskell `Proposals` OMap's insertion
-                        // (on-chain submission) order — see the doc comment on
-                        // `decode_proposals_with_roots`. Enumeration index is therefore a
-                        // faithful reconstruction of `submission_index`.
-                        submission_index: submission_index as u64,
-                    };
+                    // `decode_proposals_with_roots` returns entries in the order
+                    // they appear on the wire, which is a `StrictSeq` that
+                    // preserves the Haskell `Proposals` OMap's insertion
+                    // (on-chain submission) order, so the enumeration index is a
+                    // faithful reconstruction of `submission_index` (#799).
+                    let (action_id, state, votes) =
+                        haskell_gov_import::convert_gov_action_state(&gas, submission_index as u64);
                     gov.proposals.insert(action_id.clone(), state);
                     if !votes.is_empty() {
                         gov.votes_by_action.insert(action_id, votes);
@@ -2204,6 +2136,46 @@ impl LedgerState {
                      incorrect until the next from-genesis sync)"
                 );
             }
+        }
+
+        // ── cgsFuturePParams ────────────────────────────────────────────
+        //
+        // `Cardano.Ledger.State.Governance` L90-102 (`FuturePParams`) and its
+        // codec L150-162: `Sum _ 0` / `Sum _ 1 !> pp` / `Sum _ 2 !> maybe pp`.
+        // The three arms are carried verbatim; `Potential Nothing` and
+        // `Potential (Just pp)` stay distinct because `predictFuturePParams`
+        // (`Conway/Governance.hs` L303-327) reopens only `Potential`, and
+        // `solidifyFuturePParams` collapses them differently.
+        gov.future_pparams = {
+            let g = &hs.new_epoch_state.gov_state;
+            match (g.future_pparams_tag, g.future_pparams.as_ref()) {
+                (0, None) => FuturePParams::NoPParamsUpdate,
+                (1, Some(pp)) => FuturePParams::DefinitePParamsUpdate(Box::new(pp.clone())),
+                (2, None) => FuturePParams::PotentialPParamsUpdate(None),
+                (2, Some(pp)) => FuturePParams::PotentialPParamsUpdate(Some(Box::new(pp.clone()))),
+                // The decoder produces only the four combinations above.
+                (tag, payload) => unreachable!(
+                    "decode_future_pparams yields no (tag {tag}, payload {}) combination",
+                    payload.is_some()
+                ),
+            }
+        };
+
+        // ── cgsDRepPulsingState ─────────────────────────────────────────
+        //
+        // Built last: it reads the committee, enacted roots, vote delegations
+        // and live proposals assembled above (see `haskell_gov_import`).
+        if let Some(pulser) = &hs.new_epoch_state.gov_state.drep_pulsing {
+            let converted = haskell_gov_import::convert_drep_pulsing_state(pulser, hs.epoch, &gov);
+            info!(
+                enacted = converted.ratify_state.enacted.len(),
+                expired = converted.ratify_state.expired.len(),
+                delayed = converted.ratify_state.delayed,
+                pulser_proposals = converted.snapshot.proposals.len(),
+                drep_distr = converted.snapshot.drep_distr.len(),
+                "Loaded the frozen DRep pulser from Haskell snapshot"
+            );
+            gov.drep_pulsing_state = Some(converted);
         }
 
         // ── Build stake distribution from mark snapshot ──────────────────
@@ -2357,6 +2329,28 @@ impl LedgerState {
             max_lovelace_supply: MAX_LOVELACE_SUPPLY,
             phase2_apply_horizon: None,
             cached_validation_registry: None,
+        }
+    }
+
+    /// Set `f` (the active-slot coefficient) on every protocol-parameter value
+    /// an import decoded from a CBOR `PParams`, which carries no `f`.
+    ///
+    /// Beyond the live and previous parameters this covers the two copies the
+    /// governance state holds from the same wire: `cgsFuturePParams` and the
+    /// frozen pulser's `ensCurPParams`. Leaving them at the decoder's default
+    /// would make them differ from the live parameters in one field the moment
+    /// `predictFuturePParams` copies the pulser's value into `futurePParams`.
+    pub fn set_imported_active_slots_coeff(&mut self, f: f64) {
+        self.epochs.protocol_params.active_slots_coeff = f;
+        self.epochs.prev_protocol_params.active_slots_coeff = f;
+        let g = Arc::make_mut(&mut self.gov.governance);
+        match &mut g.future_pparams {
+            FuturePParams::DefinitePParamsUpdate(pp)
+            | FuturePParams::PotentialPParamsUpdate(Some(pp)) => pp.active_slots_coeff = f,
+            _ => {}
+        }
+        if let Some(p) = g.drep_pulsing_state.as_mut() {
+            p.ratify_state.cur_pparams.active_slots_coeff = f;
         }
     }
 
