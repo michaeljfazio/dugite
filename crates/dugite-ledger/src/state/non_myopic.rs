@@ -272,6 +272,67 @@ impl Likelihood {
     }
 }
 
+/// `percentile' :: Likelihood -> PerformanceEstimate` (cardano-ledger 95b369053fd3
+/// `Shelley/PoolRank.hs` L101-123 `LogWeight`, L192-216 `normalize`, `percentile`,
+/// `percentile'`): the median of the pool's posterior performance, given the prior
+/// `Beta(40, 1)` and the pool's stored likelihood. The answer is one of the 100 sample
+/// positions (0.005 ... 0.995), or 1 when the cdf never passes 0.5.
+///
+/// The precision split is the one the module documents: log-weights are `Float`
+/// (`+`, `-` and `maximum` in f32); `fromLogWeight` widens to `Double` and exponentiates
+/// there; `toLogWeight` takes the `Double` logarithm and narrows once.
+///
+/// `likelihood` is the pool's `SAMPLE_SIZE` stored log-weights; `GetRewardInfoPools` passes
+/// `mempty` (all zeros) for a pool with no history.
+pub fn performance_estimate(likelihood: &[f32]) -> f64 {
+    let positions: Vec<f64> = sample_positions().collect();
+    // fromLogWeight (LogWeight l) = exp (realToFrac l)
+    let from_log_weight = |l: f32| f64::from(l).exp();
+    // normalize (Histogram values) = Histogram $ (\x -> x - logArea) <$> values'
+    //   m = maximum values; values' = (\x -> x - m) <$> values
+    //   logArea = toLogWeight area; area = reimannSum 0.01 (fromLogWeight <$> values')
+    let normalize = |values: Vec<f32>| -> Vec<f32> {
+        let max = values
+            .iter()
+            .copied()
+            .fold(f32::NEG_INFINITY, |acc, x| if x > acc { x } else { acc });
+        let shifted: Vec<f32> = values.iter().map(|x| x - max).collect();
+        // reimannSum width heights = sum $ fmap (width *) heights, summed left to right.
+        let area = shifted
+            .iter()
+            .fold(0.0f64, |acc, h| acc + 0.01 * from_log_weight(*h));
+        let log_area = area.ln() as f32;
+        shifted.into_iter().map(|x| x - log_area).collect()
+    };
+    // h = normalize . Histogram $ logBeta 40 1 <$> samplePositions
+    //   logBeta n m x = LogWeight . realToFrac $ (n - 1) * log x + (m - 1) * log (1 - x)
+    let prior = normalize(
+        positions
+            .iter()
+            .map(|x| (39.0 * x.ln() + 0.0 * (1.0 - x).ln()) as f32)
+            .collect(),
+    );
+    // posteriorDistribution (Histogram points) (Likelihood ls)
+    //   = normalize $ Histogram $ StrictSeq.zipWith (+) points ls
+    let posterior = normalize(
+        prior
+            .iter()
+            .zip(likelihood.iter())
+            .map(|(a, b)| a + b)
+            .collect(),
+    );
+    // cdf = zip samplePositions (scanl (+) 0 (fromLogWeight <$> values)); find ((> 0.5) . snd)
+    let mut running = 0.0f64;
+    for (position, value) in positions.iter().zip(posterior.iter()) {
+        if running > 0.5 {
+            return *position;
+        }
+        running += from_log_weight(*value);
+    }
+    // `fromMaybe (1, 1)`
+    1.0
+}
+
 /// Haskell `NonMyopic`, the fourth field of `EpochState`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NonMyopic {
@@ -599,6 +660,24 @@ mod tests {
     }
 
     /// `emptyNonMyopic = NonMyopic Map.empty (Coin 0)`.
+    /// `percentile'` against an independent port of the Haskell definition (f32 log-weights,
+    /// f64 `exp`/`log`, the prior `Beta(40, 1)`), cross-checked outside this crate:
+    /// the median of the prior alone sits at sample position 0.885, a pool that made no block
+    /// in a full epoch is estimated near 0.035, and a pool that made more blocks than expected
+    /// near 0.895. The estimate is always one of the 100 sample positions.
+    #[test]
+    fn performance_estimate_is_the_posterior_median_over_the_sample_positions() {
+        assert_eq!(performance_estimate(&[0.0f32; SAMPLE_SIZE]), 0.885);
+        let normalised = |blocks: u64| {
+            Likelihood::new(blocks, 0.05, 21_600)
+                .combine(&Likelihood::empty())
+                .0
+        };
+        assert_eq!(performance_estimate(&normalised(0)), 0.035);
+        assert_eq!(performance_estimate(&normalised(300)), 0.285);
+        assert_eq!(performance_estimate(&normalised(1000)), 0.895);
+    }
+
     #[test]
     fn default_is_empty_non_myopic() {
         let d = NonMyopic::default();

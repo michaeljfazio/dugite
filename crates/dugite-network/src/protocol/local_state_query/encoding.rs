@@ -23,17 +23,6 @@ pub fn wrap_hfc_success(result_cbor: &[u8]) -> Vec<u8> {
     buf
 }
 
-/// Encode an HFC failure (era mismatch): `[0, [era_index, era_start, era_end]]`.
-pub fn encode_hfc_era_mismatch(era_index: u64) -> Vec<u8> {
-    let mut buf = Vec::new();
-    let mut enc = Encoder::new(&mut buf);
-    enc.array(2).expect("infallible");
-    enc.u64(0).expect("infallible"); // failure tag
-    enc.array(1).expect("infallible");
-    enc.u64(era_index).expect("infallible");
-    buf
-}
-
 /// Encode a CBOR tag 24 (embedded CBOR) wrapper around raw bytes.
 /// Used by GetCBOR (tag 9) which wraps the inner query result in tag 24.
 pub fn encode_cbor_tag24(inner: &[u8]) -> Vec<u8> {

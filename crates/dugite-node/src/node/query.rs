@@ -424,11 +424,27 @@ pub(crate) fn build_stake_addresses(
                 .get(cred_hash)
                 .map(|pool_id| pool_id.as_ref().to_vec());
             let (credential_type, credential_hash) = typed_hash32_to_credential(cred_hash);
+            // `ssActiveStake` holds only accounts delegated to a REGISTERED pool: UTxO stake
+            // plus the reward balance.
+            let active_stake = ls
+                .certs
+                .delegations
+                .get(cred_hash)
+                .filter(|pool_id| ls.certs.pool_params.contains_key(*pool_id))
+                .map_or(0, |_| {
+                    ls.certs
+                        .stake_distribution
+                        .stake_map
+                        .get(cred_hash)
+                        .map_or(0, |l| l.0)
+                        + rewards.0
+                });
             StakeAddressSnapshot {
                 credential_hash,
                 credential_type,
                 delegated_pool,
                 reward_balance: rewards.0,
+                active_stake,
             }
         })
         .collect()
@@ -1368,6 +1384,13 @@ impl Node {
             vote_delegatees,
             drep_delegations,
             era_summaries: self.build_era_summaries(&ls, &eh),
+            known_era_transition: eh.to_era_summary_exports().last().and_then(|e| {
+                e.end.as_ref().map(|b| super::n2c_query::EraBound {
+                    slot: b.slot,
+                    epoch: b.epoch,
+                    time_pico: b.time_pico,
+                })
+            }),
             active_slots_coeff_num: self.shelley_genesis.as_ref().map_or(1, |g| {
                 let (n, _) = float_to_rational(g.active_slots_coeff);
                 n
@@ -1965,7 +1988,11 @@ mod tests {
 
         let snapshot = build_committee_snapshot(ls);
         let next = committee_after_enacted(&snapshot, &[]);
-        let encoded = encode_query_result(&QueryResult::CommitteeState(snapshot, next));
+        let encoded = encode_query_result(&QueryResult::CommitteeState(
+            snapshot,
+            next,
+            Default::default(),
+        ));
         let inner = strip_wrappers_for_test(&encoded);
         let mut dec = minicbor::Decoder::new(&inner);
         dec.array().unwrap(); // CommitteeMembersState array(3)
@@ -2124,7 +2151,11 @@ mod tests {
         );
         let snapshot = build_committee_snapshot(&ls);
         let next = committee_after_enacted(&snapshot, &[]);
-        let encoded = encode_query_result(&QueryResult::CommitteeState(snapshot, next));
+        let encoded = encode_query_result(&QueryResult::CommitteeState(
+            snapshot,
+            next,
+            Default::default(),
+        ));
         let ours = strip_wrappers_for_test(&encoded);
         let mut od = minicbor::Decoder::new(&ours);
         od.array().unwrap();

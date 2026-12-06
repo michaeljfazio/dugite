@@ -240,6 +240,63 @@ pub fn filter_arg<T>(
     }
 }
 
+/// Decode a `cardano-binary` `FromCBOR (Set a)` argument (`decodeSetSkel`, cardano-base
+/// `Cardano/Binary/FromCBOR.hs` L555-575), which is stricter than the era-aware sets
+/// [`filter_arg`] reads: the tag 258 is REQUIRED, the list is DEFINITE, and the elements must
+/// be strictly ascending (`DecoderErrorCanonicityViolation "Set"` otherwise). A query whose
+/// argument ouroboros-consensus writes with `toCBOR` (not `toEraCBOR`) is decoded by this.
+///
+/// `cmp` is the element type's `Ord`. Same `Ok(None)` / `Err` contract as [`filter_arg`].
+pub fn filter_arg_binary<T>(
+    decoder: &mut minicbor::Decoder<'_>,
+    query: &str,
+    on_empty: OnEmptySet,
+    read_elem: impl Fn(&mut minicbor::Decoder<'_>, usize) -> Result<T, FilterArgError>,
+    cmp: impl Fn(&T, &T) -> std::cmp::Ordering,
+) -> Result<Option<Vec<T>>, Box<QueryResult>> {
+    let fail = |e: FilterArgError| {
+        tracing::debug!("{query}: {e}");
+        Box::new(QueryResult::Error(format!("{query}: {e}")))
+    };
+    if decoder.position() >= decoder.input().len() {
+        return Ok(None);
+    }
+    let items = (|| -> Result<Vec<T>, FilterArgError> {
+        match decoder.datatype().map_err(|e| err(e.to_string()))? {
+            Type::Tag => {
+                let tag = decoder.tag().map_err(|e| err(format!("set tag: {e}")))?;
+                if u64::from(tag) != 258 {
+                    return Err(err(format!("expected set tag 258, got tag {}", u64::from(tag))));
+                }
+            }
+            other => return Err(err(format!("expected set tag 258, got {other:?}"))),
+        }
+        let len = decoder
+            .array()
+            .map_err(|e| err(format!("expected set array: {e}")))?
+            .ok_or_else(|| err("indefinite-length set (decodeListLen needs a definite one)"))?;
+        let mut out: Vec<T> = Vec::new();
+        for i in 0..len {
+            let item = read_elem(decoder, i as usize)?;
+            if let Some(prev) = out.last() {
+                if cmp(&item, prev) != std::cmp::Ordering::Greater {
+                    return Err(err(format!(
+                        "element {i}: set elements must be strictly ascending (canonicity violation)"
+                    )));
+                }
+            }
+            out.push(item);
+        }
+        Ok(out)
+    })()
+    .map_err(fail)?;
+    if items.is_empty() && on_empty == OnEmptySet::AllItems {
+        Ok(None)
+    } else {
+        Ok(Some(items))
+    }
+}
+
 // ─── element readers ────────────────────────────────────────────────────
 //
 // Widths are enforced rather than tolerated. A filter that silently keeps a
