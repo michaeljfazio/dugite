@@ -980,7 +980,7 @@ pub const COLLATERAL_RETURN_OUTPUT_INDEX: usize = usize::MAX;
 
 /// Which output a phase-2 script-context translation error names (re-exported so
 /// the admission layer need not depend on the evaluator crate).
-pub use dugite_uplc::phase_two::TxOutSource;
+pub use dugite_uplc::phase_two::{ContextError, TxOutSource};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ValidationError {
@@ -992,8 +992,18 @@ pub enum ValidationError {
     /// (`TxId` bytes, then index) with each input once. Never empty.
     #[error("BadInputsUTxO: inputs not found in UTxO set: {}",.0.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", "))]
     BadInputsUTxO(Vec<dugite_primitives::transaction::TransactionInput>),
+    /// Haskell `ValueNotConservedUTxO (Mismatch RelEQ (Value era))` (Conway UTXO
+    /// tag 6): the whole consumed and produced `Value`s, tokens included.
+    /// `consumed` = inputs + refunds + withdrawals + the minted part of `mint`;
+    /// `produced` = outputs + fee + deposits + donation + the burned part.
     #[error("Value not conserved: inputs={inputs}, outputs={outputs}, fee={fee}")]
-    ValueNotConserved { inputs: u64, outputs: u64, fee: u64 },
+    ValueNotConserved {
+        inputs: u64,
+        outputs: u64,
+        fee: u64,
+        consumed: dugite_primitives::value::WideValue,
+        produced: dugite_primitives::value::WideValue,
+    },
     #[error("Fee too small: minimum={minimum}, actual={actual}")]
     FeeTooSmall { minimum: u64, actual: u64 },
     /// One transaction output below the era's minimum UTxO value. Haskell's
@@ -1058,7 +1068,10 @@ pub enum ValidationError {
     #[error("Collateral input contains tokens (must be pure ADA): {0:?}")]
     CollateralHasTokens(dugite_primitives::value::Value),
     #[error("Collateral mismatch: total_collateral={declared}, effective={computed}")]
-    CollateralMismatch { declared: u64, computed: u64 },
+    /// Haskell `IncorrectTotalCollateralField bal tc` (Conway UTXO tag 20): `computed`
+    /// is the collateral BALANCE itself (a `DeltaCoin`, negative when
+    /// `collateral_return` over-declares), `declared` the body's `total_collateral`.
+    CollateralMismatch { declared: u64, computed: i128 },
     #[error("Reference input overlaps with regular input: {0}")]
     ReferenceInputOverlapsInput(String),
     /// Conway LEDGER rule: the total non-distinct reference-script size
@@ -1108,8 +1121,15 @@ pub enum ValidationError {
     },
     #[error("Negative minting without policy script")]
     InvalidMint,
-    #[error("Max execution units exceeded")]
-    ExUnitsExceeded,
+    /// Haskell `ExUnitsTooBigUTxO (Mismatch RelLTEQ OrdExUnits)`: the transaction's
+    /// summed redeemer budget is above `maxTxExUnits` in memory or in steps.
+    #[error("Max execution units exceeded: total ({total_mem}, {total_steps}) > max ({max_mem}, {max_steps})")]
+    ExUnitsExceeded {
+        total_mem: u64,
+        total_steps: u64,
+        max_mem: u64,
+        max_steps: u64,
+    },
     #[error("Script data hash mismatch: expected {expected}, got {actual}")]
     ScriptDataHashMismatch { expected: String, actual: String },
     #[error("Script data hash present but no scripts or redeemers")]
@@ -1211,6 +1231,11 @@ pub enum ValidationError {
     /// a PlutusV1 script. Same classification as [`Self::Phase2CollectError`].
     #[error("phase-2 collection error (UtxosFailure CollectErrors): ByronTxOutInContext: a Byron-address output ({0}) cannot be translated into a Plutus V1 script context")]
     Phase2ByronTxOutInContext(dugite_uplc::phase_two::TxOutSource),
+    /// The typed form of the other Conway context refusals (see
+    /// [`dugite_uplc::phase_two::ContextError`]): `CollectErrors [BadTranslation ..]`.
+    /// Rejects whatever `is_valid` says, exactly like [`Self::Phase2CollectError`].
+    #[error("Phase-2 collection error (UtxosFailure CollectErrors): {0}")]
+    Phase2ContextError(dugite_uplc::phase_two::ContextError),
     /// The typed `CollectErrors [NoCostModel lang]`: AT MOST ONE entry, for the
     /// first failing purpose in ledger purpose order, when that purpose has a
     /// redeemer and its language has no cost model in the protocol parameters
@@ -2867,7 +2892,7 @@ impl ValidationError {
             | Self::ReferenceInputsNotDisjointFromInputs(..)
             | Self::MultiAssetNotConserved { .. }
             | Self::InvalidMint
-            | Self::ExUnitsExceeded
+            | Self::ExUnitsExceeded { .. }
             | Self::ScriptDataHashMismatch { .. }
             | Self::UnexpectedScriptDataHash
             | Self::MissingScriptDataHash
@@ -2885,6 +2910,7 @@ impl ValidationError {
             | Self::IsValidTagMismatch { .. }
             | Self::Phase2CollectError(..)
             | Self::Phase2ByronTxOutInContext(..)
+            | Self::Phase2ContextError(..)
             | Self::Phase2NoCostModel { .. }
             | Self::Phase2EvalPanic(..)
             | Self::MissingSpendRedeemer { .. }
@@ -2982,6 +3008,7 @@ pub(crate) fn phase2_admission_error(
         Err(PlutusError::ByronTxOutInContext(source)) => {
             Some(ValidationError::Phase2ByronTxOutInContext(source.clone()))
         }
+        Err(PlutusError::ContextError(c)) => Some(ValidationError::Phase2ContextError(c.clone())),
         // A dugite-CEK panic rejects at admission for BOTH polarities
         // (reject-by-default on adversarial input) but is deliberately NOT
         // a Haskell CollectError: at block apply it stays warn-and-trust —

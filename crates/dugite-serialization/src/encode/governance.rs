@@ -50,7 +50,7 @@ pub(crate) fn encode_drep(drep: &DRep) -> Vec<u8> {
 /// at BOTH nesting levels — so `encodeMap` semantics apply independently at
 /// each level (#932): definite header <= 23 entries, indefinite
 /// (`0xbf` ... `0xff`) above.
-pub(crate) fn encode_voting_procedures(
+pub fn encode_voting_procedures(
     procedures: &BTreeMap<Voter, BTreeMap<GovActionId, VotingProcedure>>,
 ) -> Vec<u8> {
     let mut buf = encode_map_open(procedures.len());

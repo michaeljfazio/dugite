@@ -312,6 +312,48 @@ pub fn enrich_validation_errors(
         }
     }
 
+    // ── CollectErrors [BadTranslation ctx] (UTXOS tag 1) ──
+    //
+    // A V1/V2 context cannot hold votes or proposals, and Haskell's error carries the
+    // transaction's OWN `VotingProcedures` / `OSet ProposalProcedure`: they are re-read
+    // from the transaction here rather than copied into every ledger error.
+    for (i, e) in errors.iter().enumerate() {
+        if let VE::Phase2ContextError(c) = e {
+            use dugite_ledger::validation::ContextError as K;
+            use dugite_network::ContextTranslationError as C;
+            let error = match c {
+                K::InlineDatumsNotSupported(src) => C::InlineDatumsNotSupported(match src {
+                    dugite_ledger::validation::TxOutSource::FromInput { tx_id, index } => {
+                        dugite_network::ContextTxOutSource::FromInput {
+                            tx_id: *tx_id,
+                            index: *index,
+                        }
+                    }
+                    dugite_ledger::validation::TxOutSource::FromOutput { index } => {
+                        dugite_network::ContextTxOutSource::FromOutput { index: *index }
+                    }
+                }),
+                K::VotingProceduresFieldNotSupported => C::VotingProceduresFieldNotSupported {
+                    cbor: dugite_serialization::encode_voting_procedures(
+                        &tx.body.voting_procedures,
+                    ),
+                },
+                K::ProposalProceduresFieldNotSupported => C::ProposalProceduresFieldNotSupported {
+                    cbor: dugite_serialization::encode_proposal_procedures(
+                        &tx.body.proposal_procedures,
+                    ),
+                },
+                K::TreasuryDonationFieldNotSupported(c) => C::TreasuryDonationFieldNotSupported(*c),
+                K::CurrentTreasuryFieldNotSupported(c) => C::CurrentTreasuryFieldNotSupported(*c),
+                K::TimeTranslationPastHorizon { slot, horizon } => C::TimeTranslationPastHorizon(
+                    format!("PastHorizon: slot {slot} is at or past the horizon {horizon}"),
+                ),
+            };
+            mapped.push(TxValidationError::BadTranslation { error });
+            consumed[i] = true;
+        }
+    }
+
     // ── InvalidWitnessesUTXOW (UTXOW tag 1) ──
     //
     // `validateVerifiedWits` raises ONE `InvalidWitnessesUTXOW (NonEmpty (VKey))`
@@ -854,10 +896,14 @@ pub fn convert_validation_error(
             inputs,
             outputs,
             fee,
+            consumed,
+            produced,
         } => TxValidationError::ValueNotConserved {
             inputs,
             outputs,
             fee,
+            consumed,
+            produced,
         },
         VE::FeeTooSmall { minimum, actual } => TxValidationError::FeeTooSmall { minimum, actual },
         VE::OutputTooSmall {
@@ -935,7 +981,17 @@ pub fn convert_validation_error(
             output_side,
         },
         VE::InvalidMint => TxValidationError::InvalidMint,
-        VE::ExUnitsExceeded => TxValidationError::ExUnitsExceeded,
+        VE::ExUnitsExceeded {
+            total_mem,
+            total_steps,
+            max_mem,
+            max_steps,
+        } => TxValidationError::ExUnitsExceeded {
+            total_mem,
+            total_steps,
+            max_mem,
+            max_steps,
+        },
         VE::ScriptDataHashMismatch { expected, actual } => {
             TxValidationError::ScriptDataHashMismatch { expected, actual }
         }
@@ -992,6 +1048,12 @@ pub fn convert_validation_error(
             TxValidationError::CollectErrorsNoCostModel { languages }
         }
         VE::Phase2CollectError(reason) => TxValidationError::ScriptFailed { reason },
+        // Needs the transaction's own votes/proposals for two constructors, so the typed
+        // frame is built in `enrich_validation_errors`; a caller converting one error at
+        // a time gets the free-text carrier.
+        e @ VE::Phase2ContextError(_) => TxValidationError::ScriptFailed {
+            reason: e.to_string(),
+        },
         // CEK panic: rejected at admission (reject-by-default), surfaced to
         // the client as a script failure (#733 correction 3).
         VE::Phase2EvalPanic(reason) => TxValidationError::ScriptFailed { reason },
@@ -1621,13 +1683,22 @@ mod tests {
             inputs: 10,
             outputs: 9,
             fee: 0,
+            consumed: dugite_primitives::value::WideValue {
+                coin: 10,
+                multi_asset: Default::default(),
+            },
+            produced: dugite_primitives::value::WideValue {
+                coin: 9,
+                multi_asset: Default::default(),
+            },
         });
         assert!(matches!(
             e,
             TxValidationError::ValueNotConserved {
                 inputs: 10,
                 outputs: 9,
-                fee: 0
+                fee: 0,
+                ..
             }
         ));
 

@@ -684,3 +684,23 @@ fn a_different_generic_failure_changes_observed_and_snapshot() {
         );
     }
 }
+
+/// Fixture 00302 mints/spends token quantities whose PRODUCED sum is `2^65 - 2`, above `u64::MAX`.
+/// Haskell's `ValueNotConservedUTxO` carries the true `Integer` sum: a CBOR tag-2 bignum
+/// (`c2 49 01ff..fe`), not a clamp to `u64::MAX`. The gate scores names only, so it scored the
+/// clamped bytes as a match; this pins the payload byte for byte:
+/// `[1,[0,[6, consumed = 5_000_000, produced = [5_000_000, {policy: {"toko"..: bignum}}]]]]`.
+#[test]
+fn value_not_conserved_of_00302_carries_the_unclamped_bignum_sum() {
+    if !have_corpus("value_not_conserved_of_00302_carries_the_unclamped_bignum_sum") {
+        return;
+    }
+    let (_, runs, _) = live();
+    let r = runs.iter().find(|r| r.id == "00302").unwrap();
+    assert_eq!(
+        r.wire_hex.as_deref(),
+        Some(
+            "818206818201820083061a004c4b40821a004c4b40a1581ccde2f65b42f8e81cea3baea55a39485a0b29607e34da517ab9bb4464a143746f6bc24901fffffffffffffffe"
+        )
+    );
+}

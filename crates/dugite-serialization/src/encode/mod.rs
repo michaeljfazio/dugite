@@ -31,7 +31,9 @@ pub use block::{
     encode_tx_bodies_segment, encode_vrf_result, encode_witness_sets_segment,
 };
 pub use certificate::encode_certificate;
-pub use governance::{encode_gov_action, encode_proposal_procedure, encode_voter};
+pub use governance::{
+    encode_gov_action, encode_proposal_procedure, encode_voter, encode_voting_procedures,
+};
 pub use protocol_params::{
     encode_cost_models, encode_pre_conway_protocol_param_update, encode_protocol_param_update,
     encode_update_proposal,
@@ -43,10 +45,10 @@ pub use script::{
 pub use transaction::{
     compute_transaction_hash, compute_transaction_hash_from_tx, encode_auxiliary_data,
     encode_auxiliary_data_for_era, encode_datums, encode_dijkstra_transaction,
-    encode_ledger_transaction_output, encode_redeemers, encode_transaction,
-    encode_transaction_body, encode_transaction_output, encode_witness_set,
+    encode_ledger_transaction_output, encode_proposal_procedures, encode_redeemers,
+    encode_transaction, encode_transaction_body, encode_transaction_output, encode_witness_set,
 };
-pub use value::encode_value;
+pub use value::{encode_value, encode_wide_value};
 
 #[cfg(test)]
 mod tests {

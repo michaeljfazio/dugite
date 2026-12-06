@@ -836,7 +836,7 @@ proptest! {
                     "ADA conservation should hold: fee={fee}, out={output_coin}\nerrors: {errors:?}"
                 );
                 prop_assert!(
-                    !has_error(&errors, |e| matches!(e, ValidationError::MultiAssetNotConserved { .. })),
+                    !has_error(&errors, |e| matches!(e, ValidationError::ValueNotConserved { .. })),
                     "Multi-asset conservation should hold: mint_qty={mint_qty}\nerrors: {errors:?}"
                 );
             }
@@ -882,7 +882,7 @@ proptest! {
         prop_assert!(result.is_err(), "Should reject: minted tokens not placed in output");
         let errors = result.unwrap_err();
         prop_assert!(
-            has_error(&errors, |e| matches!(e, ValidationError::MultiAssetNotConserved { .. })),
+            has_error(&errors, |e| matches!(e, ValidationError::ValueNotConserved { .. })),
             "Should contain MultiAssetNotConserved, got: {errors:?}"
         );
     }
@@ -1025,7 +1025,7 @@ proptest! {
                     "ADA conservation should hold: fee={fee}, out={output_coin}\nerrors: {errors:?}"
                 );
                 prop_assert!(
-                    !has_error(&errors, |e| matches!(e, ValidationError::MultiAssetNotConserved { .. })),
+                    !has_error(&errors, |e| matches!(e, ValidationError::ValueNotConserved { .. })),
                     "Token conservation should hold: initial={initial_qty}, burn={burn_qty}, remaining={remaining_qty}\nerrors: {errors:?}"
                 );
             }
@@ -1149,7 +1149,7 @@ proptest! {
         prop_assert!(result.is_err(), "Should reject: burning more tokens than held");
         let errors = result.unwrap_err();
         prop_assert!(
-            has_error(&errors, |e| matches!(e, ValidationError::MultiAssetNotConserved { .. })),
+            has_error(&errors, |e| matches!(e, ValidationError::ValueNotConserved { .. })),
             "Should contain MultiAssetNotConserved, got: {errors:?}"
         );
     }
@@ -1308,7 +1308,7 @@ proptest! {
                     "ADA conservation should hold\nerrors: {errors:?}"
                 );
                 prop_assert!(
-                    !has_error(&errors, |e| matches!(e, ValidationError::MultiAssetNotConserved { .. })),
+                    !has_error(&errors, |e| matches!(e, ValidationError::ValueNotConserved { .. })),
                     "Multi-asset conservation should hold: mint_qty={mint_qty}, held_b={held_qty}, burn_b={burn_qty}\nerrors: {errors:?}"
                 );
             }
@@ -1448,7 +1448,7 @@ proptest! {
         prop_assert!(result.is_err(), "Should reject: output token-A quantity exceeds minted amount");
         let errors = result.unwrap_err();
         prop_assert!(
-            has_error(&errors, |e| matches!(e, ValidationError::MultiAssetNotConserved { .. })),
+            has_error(&errors, |e| matches!(e, ValidationError::ValueNotConserved { .. })),
             "Should contain MultiAssetNotConserved, got: {errors:?}"
         );
     }

@@ -211,12 +211,9 @@ pub(crate) fn check_collateral(
         if total_col.0 as i128 != effective_collateral {
             errors.push(ValidationError::CollateralMismatch {
                 declared: total_col.0,
-                // `ValidationError::CollateralMismatch.computed` is u64 (also
-                // used as the wire-encoded Coin in the N2C LocalTxSubmission
-                // IncorrectTotalCollateralField payload); clamp for display
-                // only — the signed comparison above already used the exact
-                // i128 value.
-                computed: effective_collateral.max(0) as u64,
+                // The balance itself, sign included: `validateCollateralEqBalance`
+                // (`Babbage/Rules/Utxo.hs:310-315`) reports `IncorrectTotalCollateralField bal tc`.
+                computed: effective_collateral,
             });
         }
     }
@@ -329,7 +326,12 @@ fn check_ex_units(
         .iter()
         .fold(0u64, |acc, r| acc.saturating_add(r.ex_units.steps));
     if total_mem > params.max_tx_ex_units.mem || total_steps > params.max_tx_ex_units.steps {
-        errors.push(ValidationError::ExUnitsExceeded);
+        errors.push(ValidationError::ExUnitsExceeded {
+            total_mem,
+            total_steps,
+            max_mem: params.max_tx_ex_units.mem,
+            max_steps: params.max_tx_ex_units.steps,
+        });
     }
 }
 
@@ -1973,7 +1975,7 @@ mod tests {
         assert!(
             errors
                 .iter()
-                .any(|e| matches!(e, ValidationError::ExUnitsExceeded)),
+                .any(|e| matches!(e, ValidationError::ExUnitsExceeded { .. })),
             "expected ExUnitsExceeded (mem), got: {errors:?}"
         );
     }
@@ -2013,7 +2015,7 @@ mod tests {
         assert!(
             errors
                 .iter()
-                .any(|e| matches!(e, ValidationError::ExUnitsExceeded)),
+                .any(|e| matches!(e, ValidationError::ExUnitsExceeded { .. })),
             "expected ExUnitsExceeded (steps), got: {errors:?}"
         );
     }

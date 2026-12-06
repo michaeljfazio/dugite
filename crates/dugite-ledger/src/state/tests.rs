@@ -13468,7 +13468,7 @@ fn test_validate_transaction_ex_units_exceeded() {
     assert!(
         errors
             .iter()
-            .any(|e| matches!(e, ValidationError::ExUnitsExceeded)),
+            .any(|e| matches!(e, ValidationError::ExUnitsExceeded { .. })),
         "must produce ExUnitsExceeded error; got: {:?}",
         errors
     );
@@ -13530,9 +13530,10 @@ fn test_validate_transaction_ex_units_within_limit() {
     let result = validate_transaction(&tx, &utxo_set, &params, 100, 300, None);
     if let Err(errors) = result {
         assert!(
-            !errors
-                .iter()
-                .any(|e| matches!(e, crate::validation::ValidationError::ExUnitsExceeded)),
+            !errors.iter().any(|e| matches!(
+                e,
+                crate::validation::ValidationError::ExUnitsExceeded { .. }
+            )),
             "ExUnitsExceeded must NOT appear when budget is within limit; got: {:?}",
             errors
         );

@@ -62,6 +62,15 @@ where
 /// Used for Conway/Dijkstra `certificates` (key 4) and `proposal_procedures`
 /// (key 20). Pre-Conway certificates are `StrictSeq`, not `OSet` — those take
 /// [`encode_plain_array`].
+/// The `OSet (ProposalProcedure)` of a body's `proposal_procedures` (key 20): tag 258
+/// over the proposals in order. The payload of the Conway context error
+/// `ProposalProceduresFieldNotSupported`.
+pub fn encode_proposal_procedures(
+    proposals: &[dugite_primitives::transaction::ProposalProcedure],
+) -> Vec<u8> {
+    encode_ordered_set(proposals, encode_proposal_procedure)
+}
+
 pub(super) fn encode_ordered_set<T, F>(items: &[T], encode_item: F) -> Vec<u8>
 where
     F: Fn(&T) -> Vec<u8>,

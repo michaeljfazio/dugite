@@ -364,7 +364,7 @@ fn categorize_validation_error(error: &dugite_ledger::ValidationError) -> String
         ValidationError::ReferenceInputOverlapsInput(_) => {
             "ReferenceInputOverlapsInput".to_string()
         }
-        ValidationError::ExUnitsExceeded => "ExUnitsExceeded".to_string(),
+        ValidationError::ExUnitsExceeded { .. } => "ExUnitsExceeded".to_string(),
         ValidationError::MissingSpendRedeemer { .. } => "MissingSpendRedeemer".to_string(),
         ValidationError::RedeemerIndexOutOfRange { .. } => "RedeemerIndexOutOfRange".to_string(),
         ValidationError::MissingWithdrawalScriptWitness(_) => {
