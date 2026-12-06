@@ -247,6 +247,32 @@ fn read_byron_tx_output_spanned(
     })
 }
 
+/// `decodeListWith` (cardano-ledger-binary rev 95b369053fd3,
+/// `Decoding/Decoder.hs` L553-557): `decodeListLenIndef`, then items to the
+/// break. At Byron's decoder version (< 2) `decodeList` is this
+/// (L537-543), so a transaction's inputs and outputs (`NonEmpty`,
+/// `decodeNonEmptyList` L545-551 also refuses an empty list) and the block's
+/// tx payload (`DecCBOR [a]`) are INDEFINITE-length lists; a definite one
+/// (`8N ..`) is a decode failure. (The witness vector is the opposite:
+/// `decodeVector` is `decodeListLen`, definite only; see `byron_witness`.)
+fn read_byron_list<T>(
+    r: &mut Reader<'_>,
+    what: &str,
+    mut item: impl FnMut(&mut Reader<'_>) -> Result<T, SerializationError>,
+) -> Result<Vec<T>, SerializationError> {
+    if let Some(n) = r.read_array_header()? {
+        return Err(SerializationError::CborDecode(format!(
+            "byron {what}: decodeListWith requires an indefinite-length list, got a definite list of {n}"
+        )));
+    }
+    let mut out = Vec::new();
+    while r.peek_byte() != Some(0xff) {
+        out.push(item(r)?);
+    }
+    r.expect_break()?;
+    Ok(out)
+}
+
 /// A CBOR head of `major` for `n`, in the shortest form (what `cborg` writes).
 fn cbor_head(major: u8, n: u64) -> Vec<u8> {
     let m = major << 5;
@@ -391,10 +417,21 @@ fn decode_byron_tx(
     }
 
     // Inputs: definite or indefinite array of tx_in
-    let inputs = r.read_array(read_byron_tx_input)?;
+    let inputs = read_byron_list(&mut r, "tx inputs", read_byron_tx_input)?;
+    if inputs.is_empty() {
+        return Err(SerializationError::CborDecode(
+            "byron tx inputs: decodeNonEmptyList: empty list found, expected non-empty".into(),
+        ));
+    }
 
     // Outputs: definite or indefinite array of tx_out
-    let outputs: Vec<TransactionOutput> = r.read_array(read_byron_tx_output_spanned)?;
+    let outputs: Vec<TransactionOutput> =
+        read_byron_list(&mut r, "tx outputs", read_byron_tx_output_spanned)?;
+    if outputs.is_empty() {
+        return Err(SerializationError::CborDecode(
+            "byron tx outputs: decodeNonEmptyList: empty list found, expected non-empty".into(),
+        ));
+    }
 
     // Attributes: a map (usually empty)
     let attributes = read_byron_tx_attributes(&mut r)?;
@@ -1003,7 +1040,7 @@ pub fn decode_byron_main_block(
     // and the witnesses' raw spans for the `0x9f .. 0xff` hash.
     let mut merkle_leaves: Vec<Hash32> = Vec::new();
     let mut witnesses_buf: Vec<u8> = vec![0x9f];
-    let transactions = r.read_array(|r| {
+    let transactions = read_byron_list(&mut r, "tx payload", |r| {
         // TxPayload = [tx, witness]
         let tp_arr = r.read_array_header()?;
         if !matches!(tp_arr, Some(2)) {
@@ -1853,15 +1890,51 @@ mod tests {
         assert!(decode_byron_tx(&tx_cbor, &[]).is_err());
     }
 
+    /// `decodeNonEmptyList`: `txInputs` and `txOutputs` are `NonEmpty`.
     #[test]
-    fn decode_byron_tx_empty_inputs_outputs_decodes() {
-        // [[], [], {}]
+    fn decode_byron_tx_empty_inputs_or_outputs_is_refused() {
+        // [[], [], {}] with indefinite empties
         let tx_cbor = cbor_arr3(&cbor_indef_arr0(), &cbor_indef_arr0(), &cbor_map0());
-        let tx = decode_byron_tx(&tx_cbor, &[]).unwrap();
-        assert_eq!(tx.era, Era::Byron);
-        assert_eq!(tx.body.inputs.len(), 0);
-        assert_eq!(tx.body.outputs.len(), 0);
-        assert!(tx.is_valid);
+        let err = decode_byron_tx(&tx_cbor, &[]).unwrap_err().to_string();
+        assert!(err.contains("decodeNonEmptyList"), "{err}");
+    }
+
+    /// `decodeListWith`: a DEFINITE input or output list is a decode failure.
+    #[test]
+    fn decode_byron_tx_refuses_definite_input_and_output_lists() {
+        let canon = byron_tx_paying(&hex::decode(REAL_ADDR_HEX).unwrap());
+        decode_byron_tx(&canon, &[]).expect("indefinite lists decode");
+        // `83 9f <input> ff 9f <output> ff a0`  ->  definite `81` heads.
+        let definite_inputs = {
+            let mut t = canon.clone();
+            let end = t.iter().position(|b| *b == 0xff).unwrap();
+            t.remove(end);
+            t[1] = 0x81;
+            t
+        };
+        let err = decode_byron_tx(&definite_inputs, &[])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("decodeListWith") && err.contains("tx inputs"),
+            "{err}"
+        );
+        let definite_outputs = {
+            let mut t = canon.clone();
+            let end = t.iter().rposition(|b| *b == 0xff).unwrap();
+            t.remove(end);
+            let start = t.iter().position(|b| *b == 0x9f).unwrap();
+            let outs = t[start + 1..].iter().position(|b| *b == 0x9f).unwrap() + start + 1;
+            t[outs] = 0x81;
+            t
+        };
+        let err = decode_byron_tx(&definite_outputs, &[])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("decodeListWith") && err.contains("tx outputs"),
+            "{err}"
+        );
     }
 
     // ── read_byron_tx_input error paths ───────────────────────────────────
@@ -2106,9 +2179,9 @@ mod tests {
 
     #[test]
     fn decode_byron_tx_standalone_minimal_tx_decodes() {
-        // tag(30) bstr( [ tx=[[],[],{}], witnesses=[] ] )
-        let tx_body = cbor_arr3(&cbor_indef_arr0(), &cbor_indef_arr0(), &cbor_map0());
-        let inner = cbor_arr2(&tx_body, &cbor_indef_arr0());
+        // tag(30) bstr( [ tx, witnesses=[] ] ); the witness vector is a DEFINITE list
+        let tx_body = byron_tx_paying(&hex::decode(REAL_ADDR_HEX).unwrap());
+        let inner = cbor_arr2(&tx_body, &cbor_arr0());
         let mut data = vec![0xd8, 0x1e];
         data.extend(cbor_bytes(&inner));
         let tx = decode_byron_tx_standalone(&data).unwrap();
