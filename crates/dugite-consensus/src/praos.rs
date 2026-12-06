@@ -1087,7 +1087,16 @@ impl OuroborosPraos {
             strict_verification: strict,
             checkpoints: self.checkpoints.clone(),
             max_major_prot_ver: self.max_major_prot_ver,
-            opcert_counters: chain_dep_counters.clone(),
+            // Only the issuer's entry is read by the opcert check (and the one
+            // written back is discarded), so copy that one instead of the whole
+            // map, which the caller holds the ledger lock for.
+            opcert_counters: {
+                let pool_id = blake2b_224(&header.issuer_vkey);
+                chain_dep_counters
+                    .get(&pool_id)
+                    .map(|n| HashMap::from([(pool_id, *n)]))
+                    .unwrap_or_default()
+            },
             opcert_upper_bound_advisory: false,
         };
         temp.validate_header_full(

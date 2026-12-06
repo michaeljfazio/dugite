@@ -671,7 +671,7 @@ impl Node {
                 }
             };
             // Looked up before the ledger lock is taken.
-            let tip_is_ebb = check_header && self.tip_is_byron_ebb_for(&block).await;
+            let tip_is_ebb = volatile && self.tip_is_byron_ebb_for(&block).await;
             let mut ls = self.ledger_state.write().await;
             if validate {
                 // The locks are released between blocks so the apply path is not
@@ -778,7 +778,7 @@ impl Node {
                     }
                 }
             } else {
-                if check_header {
+                if volatile {
                     // The ledger rules cannot be used here (the UTxO store is not
                     // known to be at the ledger tip), but the header check is
                     // independent of the store. Same preconditions as above: the
@@ -794,9 +794,23 @@ impl Node {
                         );
                         break;
                     }
-                    if let Err(error) = self.validate_stored_header(&ls, &block, tip_is_ebb) {
+                    if check_header {
+                        if let Err(error) = self.validate_stored_header(&ls, &block, tip_is_ebb) {
+                            let parent = ls.tip.point.clone();
+                            rejected = Some(Rejected::Header {
+                                block: Box::new(block),
+                                cbor,
+                                error,
+                                parent,
+                            });
+                            break;
+                        }
+                    } else if let Err(error) = ls.check_block_no(&block, tip_is_ebb) {
+                        // `DUGITE_TRUSTED_CATCHUP` opts out of the header crypto,
+                        // never of block-number continuity (as in the startup
+                        // replay).
                         let parent = ls.tip.point.clone();
-                        rejected = Some(Rejected::Header {
+                        rejected = Some(Rejected::Ledger {
                             block: Box::new(block),
                             cbor,
                             error,
@@ -2093,7 +2107,7 @@ impl Node {
                             // Looked up before the ledger lock is taken.
                             let check_header = volatile_reached && !trusted;
                             let tip_is_ebb =
-                                check_header && self.tip_is_byron_ebb_for(&block).await;
+                                volatile_reached && self.tip_is_byron_ebb_for(&block).await;
                             let mut ls = self.ledger_state.write().await;
                             if validate {
                                 self.ensure_failed_apply_is_undoable(&ls).await;
@@ -2104,6 +2118,24 @@ impl Node {
                             // for every VolatileDB block whether or not the store is
                             // paired (an unpaired store only rules out the LEDGER
                             // rules); only `DUGITE_TRUSTED_CATCHUP` opts out.
+                            // A block that does not extend the ledger tip is judged
+                            // against the wrong parent state (the nonce across an
+                            // epoch, the counters, the stake): an earlier ApplyOnly
+                            // failure only warns, so the ledger can trail the walk.
+                            // That is not the block's fault: stop, reject nothing.
+                            // (Origin: the first block extends genesis.)
+                            if volatile_reached
+                                && ls.tip.point != Point::Origin
+                                && ls.tip.point.hash() != Some(block.prev_hash())
+                            {
+                                warn!(
+                                    slot = next_slot.0,
+                                    hash = %next_hash.to_hex(),
+                                    "Replay: stored block does not extend the ledger tip — \
+                                     stopping, nothing rejected"
+                                );
+                                break;
+                            }
                             if check_header {
                                 // Full header validation, as for a peer block on the
                                 // live path and as Haskell's `initialChainSelection`
@@ -2133,6 +2165,30 @@ impl Node {
                                         &e,
                                         &parent_point,
                                         "startup replay: header validation failed",
+                                    )
+                                    .await;
+                                    break;
+                                }
+                            } else if volatile_reached {
+                                // `DUGITE_TRUSTED_CATCHUP` opts out of the header
+                                // crypto, never of the envelope's block-number
+                                // continuity: a stored block must not take the chain
+                                // by an inflated number.
+                                if let Err(e) = ls.check_block_no(&block, tip_is_ebb) {
+                                    let parent_point = ls.tip.point.clone();
+                                    drop(ls);
+                                    error!(
+                                        slot = next_slot.0,
+                                        hash = %next_hash.to_hex(),
+                                        "Replay: VolatileDB block has the wrong block number: \
+                                         {e} — chain kept at its parent"
+                                    );
+                                    self.reject_stored_block(
+                                        &block,
+                                        &cbor,
+                                        &e,
+                                        &parent_point,
+                                        "startup replay: block number check failed",
                                     )
                                     .await;
                                     break;
@@ -3154,9 +3210,9 @@ pub(crate) fn eager_validate_header(
 /// on-chain).
 ///
 /// So an over-increment is mapped to `Ok(false)` (deliberate skip): the
-/// body-apply path (`validate_header_full` against the LIVE global counters,
-/// which advance on every applied block) IS authoritative and re-checks the
-/// upper bound, so deferring it here loses no safety — a genuine
+/// body-apply path (`validate_peer_header_full`, judged against the PARENT
+/// STATE's counters, `ls.consensus.opcert_counters`, which the ledger advances
+/// on every applied block) IS authoritative and re-checks the upper bound, so deferring it here loses no safety — a genuine
 /// over-increment attack is still rejected at apply with the peer attributed
 /// there. EVERY OTHER check (VRF, KES, and crucially the opcert LOWER bound
 /// `CounterTooSmallOCERT` replay-regression guard, which a stale baseline can

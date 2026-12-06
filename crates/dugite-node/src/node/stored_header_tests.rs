@@ -104,6 +104,25 @@ async fn store_unapplied_bytes(h: &mut Harness, cbor: Vec<u8>) -> (u64, Hash32) 
     (block.slot().0, *block.hash())
 }
 
+/// The error the stored-block check gives `cbor` against the CURRENT ledger
+/// state, which must be the block's parent (the bridge and replay call the same
+/// function against that state). Lets a negative test say WHY a block is
+/// refused, not only that it is.
+async fn stored_header_error(h: &Harness, cbor: &[u8]) -> String {
+    let block = h.decode(cbor).expect("decodes");
+    let ls = h.node.ledger_state.read().await;
+    match h.node.validate_stored_header(&ls, &block, false) {
+        Ok(()) => panic!("the block's header must be refused"),
+        Err(e) => e.to_string(),
+    }
+}
+
+/// [`stored_header_error`] contains `fragment`.
+async fn assert_refused_because(h: &Harness, cbor: &[u8], fragment: &str) {
+    let e = stored_header_error(h, cbor).await;
+    assert!(e.contains(fragment), "expected `{fragment}`, got: {e}");
+}
+
 async fn harness() -> (Harness, (u64, Hash32)) {
     let mut h = Harness::new_with(PV, 40, dugite_storage::StorageConfig::default()).await;
     let tip = h.bootstrap(Era::Conway, PV).await;
@@ -147,6 +166,7 @@ async fn bridge_rejects_a_stored_block_with_a_bad_kes_signature() {
     let (mut h, tip) = harness().await;
     let honest = honest_on(&mut h, tip, 2).await;
     let bad = bad_kes(&honest, &h);
+    assert_refused_because(&h, &bad, "KES").await;
     let bad = store_unapplied_bytes(&mut h, bad).await;
     assert_bridge_rejected(&mut h, tip, bad).await;
 }
@@ -156,6 +176,7 @@ async fn bridge_rejects_a_stored_block_with_a_bad_vrf_proof() {
     let (mut h, tip) = harness().await;
     let honest = honest_on(&mut h, tip, 2).await;
     let bad = bad_vrf(&honest, &h);
+    assert_refused_because(&h, &bad, "VRF").await;
     let bad = store_unapplied_bytes(&mut h, bad).await;
     assert_bridge_rejected(&mut h, tip, bad).await;
 }
@@ -164,6 +185,7 @@ async fn bridge_rejects_a_stored_block_with_a_bad_vrf_proof() {
 async fn bridge_rejects_a_stored_block_from_a_slot_the_pool_did_not_lead() {
     let (mut h, tip) = harness().await;
     let bad = not_elected(&mut h, tip.0, 2, tip.1).await;
+    assert_refused_because(&h, &bad, "VRF leader eligibility").await;
     let bad = store_unapplied_bytes(&mut h, bad).await;
     assert_bridge_rejected(&mut h, tip, bad).await;
 }
@@ -185,6 +207,7 @@ async fn bridge_takes_the_opcert_counter_from_the_parent_ledger_state() {
         .consensus
         .opcert_counters
         .insert(pool, block.header.operational_cert.sequence_number + 5);
+    assert_refused_because(&h, &honest, "sequence number regression").await;
     let bad = store_unapplied_bytes(&mut h, honest).await;
     assert_bridge_rejected(&mut h, tip, bad).await;
 }
@@ -416,6 +439,10 @@ async fn a_second_rotation_after_a_bridged_first_is_accepted() {
 
     h.creds = super::era_tag_tests::pool_credentials_with_counter(2).0;
     let honest3 = honest_on(&mut h, b2, 3).await;
+    // `honest_on` ran the live check, which in the old engine-recording form warms
+    // the engine's map with this very counter. A forged or bridged block never
+    // does, so drop what the search left.
+    h.node.consensus.set_opcert_counters(Default::default());
     let b3 = h.deliver(&honest3).await;
 
     assert_eq!(
@@ -481,6 +508,11 @@ async fn a_fork_switch_forgets_the_abandoned_forks_opcert_counter() {
     let y = (y_block.slot().0, *y_block.hash());
     let y2_bytes = honest_on(&mut h, y, 3).await;
     set_counter(&h, 1).await;
+    // The engine, which is never rolled back, has seen the abandoned fork's
+    // counter 1 (the old live check recorded it there); the chain has not.
+    h.node
+        .consensus
+        .set_opcert_counters(std::collections::HashMap::from([(pool, 1)]));
     h.deliver(&y_bytes).await;
     let y2 = h.deliver(&y2_bytes).await;
 
@@ -522,6 +554,7 @@ async fn bridge_refuses_an_opcert_over_increment_and_accepts_the_next_counter() 
 
     h.creds = super::era_tag_tests::pool_credentials_with_counter(6).0;
     let over = honest_on(&mut h, tip, 2).await;
+    assert_refused_because(&h, &over, "over-incremented").await;
     let over = store_unapplied_bytes(&mut h, over).await;
     assert_bridge_rejected(&mut h, tip, over).await;
 
@@ -576,6 +609,7 @@ async fn bridge_checks_headers_when_the_store_is_unpaired() {
     let (mut h, tip) = unpaired_harness().await;
     let honest = honest_on(&mut h, tip, 2).await;
     let bad = bad_kes(&honest, &h);
+    assert_refused_because(&h, &bad, "KES").await;
     let bad = store_unapplied_bytes(&mut h, bad).await;
     assert_bridge_rejected(&mut h, tip, bad).await;
 }
@@ -589,4 +623,155 @@ async fn bridge_applies_an_honest_block_when_the_store_is_unpaired() {
     assert!(h.node.handle_ledger_rollback(&point(b2)).await);
     assert_eq!(h.ledger_tip_point().await, point(b2));
     assert!(!h.is_marked_invalid(&b2.1).await);
+}
+
+// ---------------------------------------------------------------------------
+// The background snapshot path persists the chain's counters
+// ---------------------------------------------------------------------------
+
+/// `try_snapshot_async` (the apply path's snapshot) hands the state to the
+/// snapshot worker; read the file back from disk: the counters are the
+/// ledger's, not the engine's (here empty).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_background_snapshot_persists_the_chains_opcert_counters() {
+    let (mut h, _tip) = harness().await;
+    let pool = h.creds.pool_id;
+    h.node
+        .ledger_state
+        .write()
+        .await
+        .consensus
+        .opcert_counters
+        .insert(pool, 7);
+    let (tx, worker) = super::snapshot_worker::spawn_snapshot_worker(
+        h.node.database_path.clone(),
+        2,
+        h.node.metrics.clone(),
+    );
+    h.node.snapshot_tx = Some(tx);
+    assert_eq!(
+        h.node.try_snapshot_async().await,
+        super::snapshot_worker::SnapshotEnqueue::Enqueued
+    );
+    // Dropping the only sender lets the worker drain and exit.
+    h.node.snapshot_tx = None;
+    tokio::time::timeout(std::time::Duration::from_secs(30), worker)
+        .await
+        .expect("worker exits")
+        .expect("worker ran");
+
+    let on_disk = dugite_ledger::LedgerState::load_snapshot(
+        &h.node.database_path.join("ledger-snapshot.bin"),
+    )
+    .expect("the snapshot reloads from disk");
+    assert_eq!(on_disk.consensus.opcert_counters.get(&pool), Some(&7));
+}
+
+// ---------------------------------------------------------------------------
+// The startup replay's tip guard and its trusted-catchup block-number check
+// ---------------------------------------------------------------------------
+
+/// Under `DUGITE_TRUSTED_CATCHUP` the header crypto is skipped but a stored
+/// block with an inflated number is still refused (the envelope's continuity).
+#[tokio::test(flavor = "multi_thread")]
+async fn trusted_catchup_replay_still_refuses_an_inflated_block_number() {
+    std::env::set_var("DUGITE_TRUSTED_CATCHUP", "1");
+    let (mut h, tip, _honest, stored) =
+        restarted_with_stored_copy(false, |honest, _| honest.to_vec()).await;
+    let inflated_position = stored.block_number().0 + 1 + 5;
+    let bad_cbor = h
+        .forge_at(
+            Era::Conway,
+            PV,
+            stored.slot().0,
+            inflated_position,
+            *stored.prev_hash(),
+        )
+        .await;
+    let bad = h.decode(&bad_cbor).expect("decodes");
+    {
+        let mut db = h.node.chain_db.write().await;
+        db.remove_volatile_blocks_durable(&[*stored.hash()]);
+        db.add_block(
+            *bad.hash(),
+            bad.slot(),
+            bad.block_number(),
+            *bad.prev_hash(),
+            bad_cbor,
+        )
+        .expect("store the inflated block");
+    }
+    let failures = h.header_failures();
+
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    h.node.replay_ledger_from_storage(shutdown_rx).await;
+
+    assert!(h.is_marked_invalid(bad.hash()).await, "refused");
+    assert_ne!(
+        h.ledger_tip_point().await,
+        point((bad.slot().0, *bad.hash())),
+        "not applied"
+    );
+    assert_eq!(
+        h.header_failures(),
+        failures,
+        "by the number check, not the header"
+    );
+    let _ = tip;
+}
+
+/// An earlier block's ApplyOnly failure only warns, so the ledger can trail the
+/// walk. The next block does not extend the ledger tip and must stop the walk
+/// WITHOUT being refused: judged against the wrong parent state its honest hash
+/// would be blacklisted. (Trusted catchup, so the era-retagged block passes the
+/// envelope and fails the ApplyOnly apply; its honest child then follows it.)
+#[tokio::test(flavor = "multi_thread")]
+async fn replay_stops_without_refusing_a_block_that_does_not_extend_the_ledger_tip() {
+    std::env::set_var("DUGITE_TRUSTED_CATCHUP", "1");
+    let (mut h, _tip, _honest, retagged) =
+        restarted_with_stored_copy(false, |honest, _| super::era_tag_tests::retag(honest, 6)).await;
+    // An unpaired store: the volatile blocks go through ApplyOnly, whose failure
+    // only warns.
+    h.node
+        .ledger_state
+        .write()
+        .await
+        .utxo
+        .utxo_set
+        .set_store_paired(false);
+    // An honest child of the retagged copy, stored after it.
+    let child_cbor = h
+        .forge_at(
+            Era::Conway,
+            PV,
+            retagged.slot().0 + 1,
+            retagged.block_number().0 + 2,
+            *retagged.hash(),
+        )
+        .await;
+    let child = h.decode(&child_cbor).expect("decodes");
+    h.node
+        .chain_db
+        .write()
+        .await
+        .add_block(
+            *child.hash(),
+            child.slot(),
+            child.block_number(),
+            *child.prev_hash(),
+            child_cbor,
+        )
+        .expect("store the child");
+
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    h.node.replay_ledger_from_storage(shutdown_rx).await;
+
+    assert!(
+        !h.is_marked_invalid(child.hash()).await,
+        "a block judged against the wrong parent must not be blacklisted"
+    );
+    assert!(
+        h.node.chain_db.read().await.has_block(child.hash()),
+        "and its copy stays"
+    );
 }

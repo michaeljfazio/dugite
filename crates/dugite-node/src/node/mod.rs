@@ -4216,28 +4216,20 @@ impl Node {
             return Ok(());
         }
 
-        // Reseed the consensus validator's opcert counters from the post-replay
+        // Reseed the consensus engine's opcert counters from the post-replay
         // ledger state.
         //
-        // During replay (both chunk-file and LSM paths) every block is applied
-        // with `BlockValidationMode::ApplyOnly`, which skips
-        // `validate_header_full` and therefore does NOT call
-        // `check_opcert_counter`. As a result `self.consensus.opcert_counters`
-        // stays frozen at the snapshot values while `ls.consensus.opcert_counters`
-        // is updated on every applied block via `compute_shelley_nonce`.
-        //
-        // Without this reseed, the live-block validation that follows uses the
-        // stale snapshot counters: a pool that rotated its opcert during the
-        // replayed range (counter M→N, N>M+1) appears to "over-increment" even
-        // though the intermediate block with counter M+1 was applied and accepted.
-        // The false-positive `CounterOverIncrementedOCERT` then marks the block
-        // invalid, poisons the entire downstream chain in the InvalidBlockCache,
-        // and stalls the node permanently (observed at preprod block 718744,
-        // slot 22975227: got=31, last_seen=29).
-        //
-        // Fix: take the per-pool max of (snapshot value, ledger post-replay value)
-        // for every pool, mirroring the `merge_opcert_counters_from_praos` logic
-        // already used in `replay_from_lsm`.
+        // Block validation does NOT read the engine's map: the live, fork-replay
+        // and stored-block header checks all judge a header against the parent
+        // state's counters (`ls.consensus.opcert_counters`, Haskell's
+        // `csCounters`; see `validate_header_with_chain_counters`). The engine's
+        // map is only the baseline the eager per-peer header path seeds its
+        // counters from (`seed_peer_counter_from_global`), and that path would
+        // otherwise start from the startup snapshot's values: a pool that rotated
+        // its opcert during the replayed range would look over-incremented (the
+        // preprod block 718744 case, got=31 last_seen=29), which the eager layer
+        // defers rather than rejects, but needlessly. So take the per-pool max of
+        // (engine value, ledger post-replay value).
         {
             let ls = self.ledger_state.read().await;
             let ledger_counters = &ls.consensus.opcert_counters;
