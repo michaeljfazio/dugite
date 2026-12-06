@@ -225,6 +225,12 @@ impl UtxoStore {
         Ok(())
     }
 
+    /// Fail with a lock error when a live session holds the store at `path`,
+    /// without opening, creating or changing anything.
+    pub fn check_not_locked(path: impl AsRef<Path>) -> Result<(), UtxoStoreError> {
+        Ok(dugite_lsm::check_unlocked(path.as_ref())?)
+    }
+
     /// Open or create a UTxO store at the given path.
     ///
     /// Fails with [`UtxoStoreError::SchemaMismatch`] for a store written in an
@@ -1002,6 +1008,33 @@ pub enum UtxoStoreError {
         found: String,
         expected: u32,
     },
+}
+
+impl UtxoStoreError {
+    /// Another live session holds the store.
+    pub fn is_locked(&self) -> bool {
+        matches!(
+            self,
+            UtxoStoreError::Lsm(dugite_lsm::Error::DatabaseLocked(_))
+        )
+    }
+
+    /// The tree on disk is damaged or half-restored: a run its manifest
+    /// names cannot be opened, the manifest or a checksum is bad, or a
+    /// snapshot restore was interrupted. A snapshot of the store can repair
+    /// it; the store as it is cannot be read.
+    pub fn is_damaged(&self) -> bool {
+        matches!(
+            self,
+            UtxoStoreError::Lsm(
+                dugite_lsm::Error::RunUnavailable { .. }
+                    | dugite_lsm::Error::RestoreInProgress
+                    | dugite_lsm::Error::Manifest(_)
+                    | dugite_lsm::Error::ChecksumMismatch { .. }
+                    | dugite_lsm::Error::WalCorruption { .. }
+            )
+        )
+    }
 }
 
 #[cfg(test)]

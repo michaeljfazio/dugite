@@ -43,6 +43,23 @@ impl SessionLock {
         })
     }
 
+    /// Whether a live session holds the database at `db_path`, without
+    /// taking it: `Ok(())` when nothing does (including when no lock file
+    /// exists, which this never creates), `Err(DatabaseLocked)` when another
+    /// session does. The lock is released again before this returns.
+    pub fn check_free(db_path: &Path) -> Result<()> {
+        let lock_path = db_path.join("lock");
+        let file = match OpenOptions::new().read(true).write(true).open(&lock_path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        file.try_lock_exclusive()
+            .map_err(|e| Error::DatabaseLocked(format!("{}: {e}", lock_path.display())))?;
+        // Dropping `file` releases the flock.
+        Ok(())
+    }
+
     /// Get the path to the lock file.
     pub fn path(&self) -> &Path {
         &self.path
@@ -78,5 +95,25 @@ mod tests {
         }
         // After drop, a new lock should succeed
         let _lock2 = SessionLock::acquire(dir.path()).unwrap();
+    }
+
+    #[test]
+    fn test_check_free_sees_a_live_session_and_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        // No lock file: free, and none is created.
+        SessionLock::check_free(dir.path()).unwrap();
+        assert!(!dir.path().join("lock").exists());
+        {
+            let _held = SessionLock::acquire(dir.path()).unwrap();
+            assert!(matches!(
+                SessionLock::check_free(dir.path()),
+                Err(Error::DatabaseLocked(_))
+            ));
+            // The check did not release the holder's lock.
+            assert!(SessionLock::acquire(dir.path()).is_err());
+        }
+        // Released: free again, and the check did not keep the lock.
+        SessionLock::check_free(dir.path()).unwrap();
+        SessionLock::acquire(dir.path()).unwrap();
     }
 }

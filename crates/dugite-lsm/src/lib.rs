@@ -55,6 +55,14 @@ pub use key::Key;
 pub use tree::{LsmTree, RangeIter};
 pub use value::Value;
 
+/// Fail with [`Error::DatabaseLocked`] when a live session holds the tree at
+/// `db_path`; otherwise leave it exactly as it was (no lock file is created,
+/// nothing is opened). For a caller that must not move or delete a tree
+/// another process is using.
+pub fn check_unlocked(db_path: &std::path::Path) -> Result<(), Error> {
+    session_lock::SessionLock::check_free(db_path)
+}
+
 /// The label of the named snapshot of the tree at `db_path`, read from the
 /// snapshot's metadata without opening the tree.
 pub fn read_snapshot_label(db_path: &std::path::Path, name: &str) -> Result<String, Error> {

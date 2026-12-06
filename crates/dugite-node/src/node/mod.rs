@@ -2164,6 +2164,21 @@ impl Node {
         start_point::adopt_standalone_latest(&args.database_path);
         // Before the store is read: a wipe that crashed leaves its tombstone.
         start_point::remove_wipe_leftovers(&args.database_path);
+        // A store a live process holds is not touched at all: not renamed,
+        // not quarantined against, not wiped, not restored. Every decision
+        // below that moves or deletes it comes after this. (ouroboros-consensus
+        // 5.4.0.1, `LedgerDB/V2/LSM.hs` `mkResources` calls `LSM.openSession`,
+        // which fails on a held session directory, before `initialize` runs
+        // its snapshot search; no fallback is reachable from there.)
+        if lsm && store_dir.exists() {
+            // Only a held lock refuses here; any other trouble reading the
+            // directory is the open's to report, below.
+            if let Err(e) = dugite_ledger::utxo_store::UtxoStore::check_not_locked(&store_dir) {
+                if e.is_locked() {
+                    return Err(Self::utxo_store_locked_error(&store_dir, &e));
+                }
+            }
+        }
         if lsm && store_dir.exists() {
             match dugite_ledger::state::migrate_legacy_utxo_store_snapshots(&store_dir) {
                 Ok(0) => {}
@@ -2328,29 +2343,71 @@ impl Node {
         let mut store_unusable = false;
         for candidate in &ordered {
             if unlabelled_store && !Self::snapshot_carries_inline_utxos(&candidate.path) {
-                if !store_unusable
-                    && !Self::utxo_store_is_usable(
+                if !store_unusable {
+                    let mut probe = Self::utxo_store_is_usable(
                         &store_dir,
                         &args.storage_config.utxo,
                         candidate.slot,
-                    )
-                {
-                    store_unusable = true;
-                    // The same reason as for a missing store: left in place,
-                    // an LSM snapshot is paired with whatever store the next
-                    // rebuild grows.
-                    let (kept, quarantined) =
-                        Self::quarantine_snapshots_that_read_the_store(&args.database_path);
-                    warn!(
-                        path = %store_dir.display(),
-                        slot = candidate.slot,
-                        quarantined,
-                        kept,
-                        "The UTxO store failed the size probe for a ledger snapshot that keeps \
-                         its UTxOs in it: the snapshots that read it are quarantined; one that \
-                         carries its own UTxOs is kept and the store is rebuilt from it, else \
-                         the ledger replays from genesis."
                     );
+                    if let StoreProbe::Damaged(e) = &probe {
+                        // A damaged tree is repaired from the store snapshot
+                        // paired with this ledger snapshot before it is given
+                        // up. (A store with no labelled snapshot, the only
+                        // kind this loop probes, has none to offer, so today
+                        // this falls through to the replay below.)
+                        let tip = dugite_primitives::block::Point::Specific(
+                            dugite_primitives::time::SlotNo(candidate.slot),
+                            candidate.hash,
+                        );
+                        match Self::restore_store_from_paired_snapshot(&store_dir, &tip) {
+                            Ok(name) => {
+                                warn!(
+                                    path = %store_dir.display(),
+                                    snapshot = %name,
+                                    "The UTxO store could not be opened ({e}); it was restored \
+                                     from the store snapshot paired with the ledger snapshot."
+                                );
+                                probe = Self::utxo_store_is_usable(
+                                    &store_dir,
+                                    &args.storage_config.utxo,
+                                    candidate.slot,
+                                );
+                            }
+                            Err(PairedRestoreFailure::Locked(e)) => {
+                                return Err(Self::utxo_store_locked_error(&store_dir, &e))
+                            }
+                            Err(PairedRestoreFailure::NoPair(why)) => warn!(
+                                path = %store_dir.display(),
+                                slot = candidate.slot,
+                                "The UTxO store could not be opened ({e}) and no paired store \
+                                 snapshot can repair it ({why}) — replaying from genesis."
+                            ),
+                        }
+                    }
+                    match probe {
+                        StoreProbe::Usable => {}
+                        StoreProbe::Locked(e) => {
+                            return Err(Self::utxo_store_locked_error(&store_dir, &e))
+                        }
+                        StoreProbe::Unusable | StoreProbe::Damaged(_) => {
+                            store_unusable = true;
+                            // The same reason as for a missing store: left in place,
+                            // an LSM snapshot is paired with whatever store the next
+                            // rebuild grows.
+                            let (kept, quarantined) =
+                                Self::quarantine_snapshots_that_read_the_store(&args.database_path);
+                            warn!(
+                                path = %store_dir.display(),
+                                slot = candidate.slot,
+                                quarantined,
+                                kept,
+                                "The UTxO store failed the size probe for a ledger snapshot that keeps \
+                                 its UTxOs in it: the snapshots that read it are quarantined; one that \
+                                 carries its own UTxOs is kept and the store is rebuilt from it, else \
+                                 the ledger replays from genesis."
+                            );
+                        }
+                    }
                 }
                 if store_unusable {
                     continue;
@@ -2639,12 +2696,58 @@ impl Node {
                 }
             }
 
-            match dugite_ledger::utxo_store::UtxoStore::open_with_config(
-                &utxo_path,
-                utxo_cfg.memtable_size_mb,
-                utxo_cfg.block_cache_size_mb,
-                utxo_cfg.bloom_filter_bits_per_key,
-            ) {
+            let open_store = || {
+                dugite_ledger::utxo_store::UtxoStore::open_with_config(
+                    &utxo_path,
+                    utxo_cfg.memtable_size_mb,
+                    utxo_cfg.block_cache_size_mb,
+                    utxo_cfg.bloom_filter_bits_per_key,
+                )
+            };
+            let mut opened = open_store();
+            // Why a damaged store was not repaired, for the refusal below.
+            let mut unrepaired: Option<String> = None;
+            if let Err(e) = &opened {
+                match classify_store_open_failure(e) {
+                    // Whoever holds it keeps it. Never carried on without it
+                    // either: that would leave this node and the holder both
+                    // believing they own the UTxO set.
+                    StoreOpenFailure::Locked => {
+                        return Err(Self::utxo_store_locked_error(&utxo_path, e));
+                    }
+                    // An LSM-form ledger snapshot reads its UTxOs from this
+                    // store, which cannot be opened as it is: its tree names a
+                    // run that is gone, or a restore never finished. The
+                    // store snapshot paired with the ledger tip is the same
+                    // set the node would restore at open anyway, so restore it
+                    // now and open the result.
+                    StoreOpenFailure::Damaged
+                        if ledger.tip.point != Point::Origin && ledger.utxo.utxo_set.is_empty() =>
+                    {
+                        match Self::restore_store_from_paired_snapshot(
+                            &utxo_path,
+                            &ledger.tip.point,
+                        ) {
+                            Ok(name) => {
+                                warn!(
+                                    path = %utxo_path.display(),
+                                    snapshot = %name,
+                                    "The UTxO store could not be opened ({e}); it was restored \
+                                     from the store snapshot paired with the ledger snapshot. \
+                                     The blocks after it are replayed from the ChainDB."
+                                );
+                                opened = open_store();
+                            }
+                            Err(PairedRestoreFailure::Locked(e)) => {
+                                return Err(Self::utxo_store_locked_error(&utxo_path, &e));
+                            }
+                            Err(PairedRestoreFailure::NoPair(why)) => unrepaired = Some(why),
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            match opened {
                 Ok(mut store) => {
                     info!(
                         path = %utxo_path.display(),
@@ -2714,10 +2817,14 @@ impl Node {
                         return Err(anyhow::anyhow!(
                             "Failed to open the UTxO store at {}: {e}. The ledger snapshot \
                              holds no UTxOs (they are in the store), so the UTxO set is \
-                             unknown. If another dugite-node holds the store, stop it. \
-                             Otherwise check the disk and permissions and restart, or delete \
-                             the database and re-import via `dugite-node mithril-import`.",
-                            utxo_path.display()
+                             unknown. Otherwise check the disk and permissions and restart, \
+                             or delete the database and re-import via `dugite-node \
+                             mithril-import`.{}",
+                            utxo_path.display(),
+                            unrepaired.map_or(String::new(), |why| format!(
+                                " The store's tree is damaged and no paired store snapshot \
+                                 can repair it ({why})."
+                            ))
                         ));
                     }
                     warn!(
@@ -11072,7 +11179,7 @@ impl Node {
         utxo_path: &std::path::Path,
         utxo_cfg: &dugite_storage::UtxoConfig,
         snapshot_slot: u64,
-    ) -> bool {
+    ) -> StoreProbe {
         // A synced preview testnet has ~3M UTxOs, mainnet ~15M. Below slot 10M
         // a small store is legitimate, so nothing is required of it.
         let min_expected = if snapshot_slot > Self::store_size_check_from_slot() {
@@ -11081,7 +11188,7 @@ impl Node {
             0
         };
         if snapshot_slot == 0 || min_expected == 0 {
-            return true;
+            return StoreProbe::Usable;
         }
         if !utxo_path.exists() {
             warn!(
@@ -11090,7 +11197,7 @@ impl Node {
                 "Ledger snapshot is for a synced chain but no UTxO store exists — \
                  ignoring the snapshot and replaying from genesis."
             );
-            return false;
+            return StoreProbe::Unusable;
         }
         match dugite_ledger::utxo_store::UtxoStore::open_with_config(
             utxo_path,
@@ -11109,20 +11216,87 @@ impl Node {
                          slot {snapshot_slot}) — ignoring the snapshot and replaying from \
                          genesis. The store will be wiped so the replay rebuilds it."
                     );
-                    false
+                    StoreProbe::Unusable
                 } else {
-                    true
+                    StoreProbe::Usable
                 }
             }
-            Err(e) => {
-                warn!(
-                    path = %utxo_path.display(),
-                    "Cannot open the UTxO store to validate it against the ledger snapshot: \
-                     {e} — ignoring the snapshot and replaying from genesis."
-                );
-                false
+            // A store another process holds is not ours to judge, move or
+            // wipe: say so and let the caller refuse to start.
+            Err(e) => match classify_store_open_failure(&e) {
+                StoreOpenFailure::Locked => StoreProbe::Locked(e),
+                StoreOpenFailure::Damaged => StoreProbe::Damaged(e),
+                StoreOpenFailure::Other => {
+                    warn!(
+                        path = %utxo_path.display(),
+                        "Cannot open the UTxO store to validate it against the ledger snapshot: \
+                         {e} — ignoring the snapshot and replaying from genesis."
+                    );
+                    StoreProbe::Unusable
+                }
+            },
+        }
+    }
+
+    /// Put the UTxO store at `store_dir` back to the store snapshot paired
+    /// with the ledger snapshot whose tip is `tip` (the snapshot named for
+    /// the tip's slot AND labelled with the tip itself), and report its name.
+    ///
+    /// For a store whose open failed because the tree is damaged: a run file
+    /// its manifest names is gone, truncated or corrupt, or a snapshot restore
+    /// was interrupted. `UtxoStore::open_from_snapshot` validates the snapshot
+    /// before it wipes anything, completes an interrupted restore, and leaves
+    /// the restored state durable, so a plain open then works and the blocks
+    /// after the snapshot are replayed from the ChainDB as on any start.
+    ///
+    /// ouroboros-consensus 5.4.0.1, `Storage/LedgerDB/API.hs`, `initialize`:
+    /// `listSnapshots snapManager >>= tryNewestFirst id` (line 559), and in
+    /// `tryNewestFirst` a snapshot that cannot be used "for any other reason"
+    /// is passed over for an older one (lines 635-639), ending at genesis
+    /// (line 590). A damaged live store is never read as it is.
+    fn restore_store_from_paired_snapshot(
+        store_dir: &std::path::Path,
+        tip: &Point,
+    ) -> std::result::Result<String, PairedRestoreFailure> {
+        let name =
+            dugite_ledger::state::utxo_store_snapshot_name(tip.slot().map(|s| s.0).unwrap_or(0));
+        let want = dugite_ledger::state::utxo_snapshot_label(tip);
+        match dugite_ledger::state::utxo_store_snapshot_label(store_dir, &name) {
+            Some(label) if label == want => {}
+            found => {
+                return Err(PairedRestoreFailure::NoPair(format!(
+                    "no store snapshot `{name}` is labelled `{want}` (found {})",
+                    found.as_deref().unwrap_or("none")
+                )))
             }
         }
+        match dugite_ledger::utxo_store::UtxoStore::open_from_snapshot(store_dir, &name) {
+            // Dropped at once: the restore is durable and the caller opens the
+            // store with the configured sizes.
+            Ok(store) => {
+                drop(store);
+                Ok(name)
+            }
+            Err(e) if classify_store_open_failure(&e) == StoreOpenFailure::Locked => {
+                Err(PairedRestoreFailure::Locked(e))
+            }
+            Err(e) => Err(PairedRestoreFailure::NoPair(format!(
+                "restoring the store snapshot `{name}` failed: {e}"
+            ))),
+        }
+    }
+
+    /// The error that refuses to start on a UTxO store another process holds.
+    fn utxo_store_locked_error(
+        store_dir: &std::path::Path,
+        e: &dugite_ledger::utxo_store::UtxoStoreError,
+    ) -> anyhow::Error {
+        anyhow::anyhow!(
+            "The UTxO store at {} is locked by another process: {e}. A store a live process \
+             holds is neither opened, moved, restored nor wiped. Stop the other dugite-node \
+             that uses this database, then restart. Nothing was changed.",
+            store_dir.display()
+        )
     }
 
     /// Whether the LSM UTxO store at `store_dir` is in this binary's value
@@ -16591,6 +16765,56 @@ mod tests {
         );
         assert_eq!(ledger.certs.reward_accounts.len(), 1);
     }
+}
+
+/// What [`Node::utxo_store_is_usable`] found.
+#[derive(Debug)]
+pub(crate) enum StoreProbe {
+    /// Complete enough for the ledger snapshot.
+    Usable,
+    /// Absent or too small (or its open failed for a reason that says nothing
+    /// about the tree): the snapshots that read it are set aside and the
+    /// ledger replays, as for any store that cannot be trusted.
+    Unusable,
+    /// Another process holds the store. The node must refuse to start: the
+    /// store is neither quarantined nor wiped.
+    Locked(dugite_ledger::utxo_store::UtxoStoreError),
+    /// The tree is damaged: a run its manifest names cannot be opened, or a
+    /// snapshot restore was interrupted. A paired store snapshot can repair
+    /// it ([`Node::restore_store_from_paired_snapshot`]).
+    Damaged(dugite_ledger::utxo_store::UtxoStoreError),
+}
+
+/// How a UTxO store open failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StoreOpenFailure {
+    /// A live session holds the store.
+    Locked,
+    /// The tree on disk is damaged or half-restored.
+    Damaged,
+    /// Anything else (schema, permissions, disk).
+    Other,
+}
+
+pub(crate) fn classify_store_open_failure(
+    e: &dugite_ledger::utxo_store::UtxoStoreError,
+) -> StoreOpenFailure {
+    if e.is_locked() {
+        StoreOpenFailure::Locked
+    } else if e.is_damaged() {
+        StoreOpenFailure::Damaged
+    } else {
+        StoreOpenFailure::Other
+    }
+}
+
+/// Why no paired store snapshot could repair a damaged store.
+#[derive(Debug)]
+pub(crate) enum PairedRestoreFailure {
+    /// Another process holds the store.
+    Locked(dugite_ledger::utxo_store::UtxoStoreError),
+    /// There is no snapshot paired with the tip, or it cannot be restored.
+    NoPair(String),
 }
 
 /// Test seam for [`Node::utxo_store_is_usable`]: the real threshold is a slot
