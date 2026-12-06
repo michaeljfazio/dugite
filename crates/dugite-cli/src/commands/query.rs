@@ -953,7 +953,8 @@ fn ratio_to_f64(n: u64, d: u64) -> f64 {
 }
 
 /// Haskell's `showEFloat (Just 3)`: the shortest decimal digits of the double, rounded
-/// half-up to 4 significant digits, as `d.ddde<exp>` (`0.000e0` for zero).
+/// to 4 significant digits as GHC's `roundTo` does (half to even on an EXACT tie, otherwise
+/// half up), as `d.ddde<exp>` (`0.000e0` for zero).
 fn show_e_float_3(x: f64) -> String {
     if x == 0.0 {
         return "0.000e0".to_string();
@@ -967,9 +968,12 @@ fn show_e_float_3(x: f64) -> String {
         .filter(u8::is_ascii_digit)
         .map(|b| b - b'0')
         .collect();
-    // `roundTo base (dec' + 1)`: keep 4 digits, round half up on the 5th.
+    // `roundTo base (dec' + 1)` (GHC.Float): keep 4 digits. The 5th digit rounds up when it is
+    // above 5, or 5 with more non-zero digits after it; an EXACT tie (a 5 and nothing after,
+    // `floatToDigits` has no trailing zeros) rounds to even: up only if the last kept digit is
+    // odd (`x == b2 && e && all (== 0) xs = (0, [])`).
     if digits.len() > 4 {
-        let up = digits[4] >= 5;
+        let up = digits[4] > 5 || (digits[4] == 5 && (digits.len() > 5 || digits[3] % 2 == 1));
         digits.truncate(4);
         if up {
             let mut i = 3;
@@ -5239,9 +5243,58 @@ mod tests {
             ((0, 1), "0.000e0"),
             ((1, 1_000_000), "1.000e-6"),
             ((123_456_789_012_345, 45_000_000_000_000_000), "2.743e-3"),
+            // EXACT ties round to even (GHC `roundTo`): 1.2345 -> 1.234, 1.0005 -> 1.000,
+            // but 1.2355 -> 1.236 (the last kept digit is odd).
+            ((2469, 20000), "1.234e-1"),
+            ((2001, 2000), "1.000e0"),
+            ((2471, 20000), "1.236e-1"),
         ] {
             assert_eq!(show_e_float_3(ratio_to_f64(n, d)), want, "{n}/{d}");
         }
+    }
+
+    /// `parse_era_history` reads ouroboros-consensus's own `Result_HardFork` golden
+    /// (`golden/cardano/QueryVersion3/CardanoNodeToClientVersion19/`, tag
+    /// `release-ouroboros-consensus-5.4.0.1`), in which every `Bound` is array(4) with a trailing
+    /// `boundNextPerasRound`, and the legacy array(3) form the Haskell decoder also accepts.
+    #[test]
+    fn era_history_parses_four_field_bounds_and_legacy_three_field_bounds() {
+        let golden = hex::decode(concat!(
+            "9f838400000000841b0018de76816d80001903e80a00841864191b5883001481001483841b0018de76",
+            "816d80001903e80a00841b0019945ca262000019044c0b008418641907d08300182281001822ff"
+        ))
+        .unwrap();
+        let mut raw = vec![0x82, 0x04];
+        raw.extend_from_slice(&golden);
+        let h = parse_era_history(&raw).expect("the golden parses");
+        assert_eq!(h.len(), 2);
+        assert_eq!((h[0].start_slot, h[0].end_slot), (0, Some(1000)));
+        assert_eq!((h[1].start_slot, h[1].end_slot), (1000, Some(1100)));
+        assert_eq!((h[0].epoch_size, h[0].slot_length_ms), (100, 7000));
+        assert_eq!(h[1].start_time_pico, 0x0018_de76_816d_8000);
+
+        // The legacy array(3) bounds (no trailing field), one era.
+        let mut legacy = vec![0x82, 0x04];
+        {
+            let mut e = minicbor::Encoder::new(&mut legacy);
+            e.begin_array().unwrap();
+            e.array(3).unwrap();
+            for (time, slot, epoch) in [(0u64, 0u64, 0u64), (5, 50, 2)] {
+                e.array(3).unwrap();
+                e.u64(time).unwrap();
+                e.u64(slot).unwrap();
+                e.u64(epoch).unwrap();
+            }
+            e.array(4).unwrap();
+            e.u64(100).unwrap();
+            e.u64(1000).unwrap();
+            e.array(1).unwrap();
+            e.u8(1).unwrap();
+            e.u64(0).unwrap();
+            e.end().unwrap();
+        }
+        let h = parse_era_history(&legacy).expect("array(3) bounds still parse");
+        assert_eq!((h[0].start_slot, h[0].end_slot), (0, Some(50)));
     }
 
     #[test]
