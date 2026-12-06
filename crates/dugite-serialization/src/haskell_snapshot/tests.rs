@@ -1832,3 +1832,71 @@ fn a_real_cardano_node_11_2_2_new_epoch_state_decodes_with_its_wrapped_snapshots
     }
     assert_eq!(nes.snapshots.fee, 0);
 }
+
+// ── cgsDRepPulsingState: typed decode of a real `DRComplete` ────────────────
+
+/// The pulser of real preview epoch-1259 bytes decodes whole: every byte of
+/// the raw blob is consumed by the typed decoder, and the structure it yields
+/// agrees with the rest of the same snapshot.
+#[test]
+fn drep_pulsing_state_decodes_real_preview_bytes() {
+    let data = include_bytes!("../../test_fixtures/preview_govstate_e1259.cbor");
+    let (gov, _) = decode_govstate(data).unwrap();
+    let p = gov
+        .drep_pulsing
+        .as_ref()
+        .expect("decode_govstate always decodes the pulser");
+    // The raw capture and the typed decode describe the same bytes.
+    let (again, consumed) =
+        super::govstate::decode_drep_pulsing_state(&gov.drep_pulsing_raw).unwrap();
+    assert_eq!(consumed, gov.drep_pulsing_raw.len());
+    assert_eq!(again.ps_proposals.len(), p.ps_proposals.len());
+    // A live testnet has registered DReps and pools in the frozen registries.
+    assert!(!p.ps_drep_state.is_empty(), "psDRepState is empty");
+    assert!(!p.ps_pool_distr.is_empty(), "psPoolDistr is empty");
+    // The pulser's RatifyState carries the same committee the GovState does:
+    // both are the committee at the last boundary.
+    let top = decode_committee(gov.committee_raw.as_ref().unwrap())
+        .unwrap()
+        .0;
+    let ens = p
+        .rs_enact_state
+        .committee
+        .as_ref()
+        .expect("preview has an elected committee");
+    assert_eq!(ens.members.len(), top.members.len());
+    assert_eq!(p.rs_enact_state.cur_pparams.min_fee_a, 44);
+    eprintln!(
+        "pulser: proposals={} drep_distr={} drep_state={} pool_distr={} enacted={} expired={} delayed={} treasury={} withdrawals={}",
+        p.ps_proposals.len(),
+        p.ps_drep_distr.len(),
+        p.ps_drep_state.len(),
+        p.ps_pool_distr.len(),
+        p.rs_enacted.len(),
+        p.rs_expired.len(),
+        p.rs_delayed,
+        p.rs_enact_state.treasury,
+        p.rs_enact_state.withdrawals.len()
+    );
+}
+
+/// The pulser of a real cardano-node 11.2.2 `NewEpochState` decodes too, and
+/// its frozen enact state is the one the pulser was seeded with.
+#[test]
+fn drep_pulsing_state_decodes_a_real_cardano_node_11_2_2_state() {
+    let (nes, _utxo) =
+        super::decode_bare_new_epoch_state(CARDANO_NODE_11_2_2_NEW_EPOCH_STATE).unwrap();
+    let p = nes.gov_state.drep_pulsing.as_ref().expect("pulser decoded");
+    eprintln!(
+        "11.2.2 pulser: treasury(ens)={} treasury(nes)={} proposals={} enacted={} committee={}",
+        p.rs_enact_state.treasury,
+        nes.treasury,
+        p.ps_proposals.len(),
+        p.rs_enacted.len(),
+        p.rs_enact_state.committee.is_some()
+    );
+    assert_eq!(
+        p.rs_enact_state.cur_pparams.min_fee_a,
+        nes.cur_pparams.min_fee_a
+    );
+}

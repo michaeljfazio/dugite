@@ -14,10 +14,11 @@
 //!     predicate) is an `AGREED_REJECT` carrying dugite's reason when the validator
 //!     rejects, and a divergence when it accepts. A panic or decode failure is a
 //!     harness error.
-//!   * NEWEPOCH has NO positive coverage of ratification, enactment or proposal
-//!     expiry: the import never maps `cgsDRepPulsingState` (#1132; also #1133
-//!     futurePParams, #1134 committee `SNothing`), so every vector runs with
-//!     nothing to ratify. The `pre=inputs:*` kinds in every NEWEPOCH entry record it.
+//!   * NEWEPOCH exercises ratification, enactment and proposal expiry through the
+//!     DRep pulser the import maps (`cgsDRepPulsingState`), the future parameters and
+//!     the committee's `SNothing` state. The reward update `nesRu` is still not
+//!     mapped, which no recorded entry shows any more; a vector whose `nesRu`
+//!     matters would differ as `pre=inputs:nes_ru`.
 //!   * Each vector is gated by its own generated test; the umbrella
 //!     `ledger_rules_apply_and_compare` checks the contract as a whole, and the
 //!     ignored `ledger_rules_replay_report` (`just ledger-rules-replay-report`)

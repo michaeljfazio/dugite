@@ -82,12 +82,10 @@ pub fn manifest_tag() -> Result<String, String> {
 /// checked against GitHub by `scripts/node-diversity/check-expected-issues.sh`
 /// (open, in this repository, titled as here), so a closed, missing or retitled
 /// issue fails the CI gate. Every issue [`issue_for`] can return is listed.
-pub const ISSUE_TITLES: &[(u64, &str)] = &[
-    (1132, "ledger: Haskell snapshot import drops cgsDRepPulsingState, so nothing ratifies at the first Conway boundary after import"),
-    (1133, "ledger: Haskell snapshot import drops cgsFuturePParams"),
-    (1134, "ledger: Haskell snapshot import ignores cgsCommittee = SNothing (no-confidence)"),
-    (1197, "ledger: mark snapshot keeps delegations of zero-stake credentials"),
-];
+pub const ISSUE_TITLES: &[(u64, &str)] = &[(
+    1197,
+    "ledger: mark snapshot keeps delegations of zero-stake credentials",
+)];
 
 /// The vectors whose signal the Haskell WIRE decoder refuses, and why. The only vectors
 /// that may be recorded as `DECODE_REJECT`; regeneration refuses any other decode
@@ -346,12 +344,9 @@ impl Expected {
 ///
 /// Mapped from what differs, so an entry that shows several classes lists each:
 ///
-/// * `#1132`: NEWEPOCH proposals not ratified / enacted / expired (the import
-///   never maps `cgsDRepPulsingState`); `#1133`: `cgsFuturePParams` dropped;
-///   `#1134`: `cgsCommittee = SNothing` ignored.
 /// * `#1197`: mark-snapshot delegations of zero-stake credentials. A
-///   `dormant_epochs` difference is covered by `#1132` (see the arm below). A
-///   `non_myopic:likelihood/` difference has no issue (#1196 is fixed).
+///   `dormant_epochs` or `non_myopic:likelihood/` difference has no issue (#1198
+///   and #1196 are fixed).
 /// * No `ACCEPTED_BY_DUGITE_REJECTED_BY_HASKELL` result has an issue: the last
 ///   ones (#1190, #1191, and `LEDGER/test_5672`, which was attributed to #1192
 ///   but was a cross-purpose proposal parent, #1223) are fixed. A new one is
@@ -364,40 +359,23 @@ pub fn issue_for(id: &str, observed: &str) -> Result<Option<String>, String> {
     if observed.starts_with("AGREED_REJECT") || is_decode_reject(observed) {
         return Ok(None);
     }
-    let has = |needle: &str| observed.contains(needle);
-    let mut issues: Vec<&str> = Vec::new();
-    if has("gov:future_pparams/") {
-        issues.push("#1133");
+    // `#1197` covers a result only when EVERY class it differs in is one it
+    // explains: a mark-snapshot delegation difference. Another class alongside
+    // it (a `dormant_epochs` or `gov:` difference, say) is unexplained and must
+    // fail here instead of being absorbed by that issue.
+    let keys_of = |tag: &str| -> Vec<&str> {
+        observed
+            .split_whitespace()
+            .find_map(|w| w.strip_prefix(tag))
+            .map(|v| v.split(',').filter(|k| *k != "none").collect())
+            .unwrap_or_default()
+    };
+    let (post, pre) = (keys_of("post="), keys_of("pre="));
+    let explained = |k: &&str| k.starts_with("snapshots:mark/deleg/");
+    if !post.is_empty() && post.iter().chain(pre.iter()).all(explained) {
+        return Ok(Some("#1197".into()));
     }
-    if has("gov:committee/present") {
-        issues.push("#1134");
-    }
-    if has("gov:proposal/") && has("inputs:drep_pulsing_state") {
-        issues.push("#1132");
-    }
-    if has("snapshots:mark/deleg/") {
-        issues.push("#1197");
-    }
-    // `vstate:dormant_epochs` has no issue of its own (#1198 is fixed). Haskell's
-    // `updateNumDormantEpochs` reads the proposals AFTER the pulser's enacted and expired
-    // actions are removed, and the import drops that result (#1132): every remaining
-    // `dormant_epochs` difference co-occurs with a `gov:proposal/` difference (81 of 81 vector
-    // rows in the contract regenerated on `conformance-corpus-v20261128-084556`; in each,
-    // Haskell has removed the proposal that dugite still holds, so its count has the extra
-    // dormant epoch). It is covered by #1132 only then. A `dormant_epochs` difference WITHOUT a
-    // `gov:proposal/` difference is unexplained, even when another class in the same result
-    // maps to an issue: it fails here instead of being absorbed by that issue.
-    if has("vstate:dormant_epochs") && !has("gov:proposal/") {
-        return Err(format!(
-            "{id}: `vstate:dormant_epochs` differs without a `gov:proposal/` difference, \
-             which no issue covers: `{observed}`"
-        ));
-    }
-    if issues.is_empty() {
-        return Err(format!("{id}: no issue covers `{observed}`"));
-    }
-    issues.sort();
-    Ok(Some(issues.join(",")))
+    Err(format!("{id}: no issue covers `{observed}`"))
 }
 
 /// The entry to record for a vector's verdict, or `None` for a plain match. `Err`

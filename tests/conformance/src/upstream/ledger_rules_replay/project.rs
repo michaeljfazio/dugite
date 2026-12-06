@@ -120,14 +120,6 @@ impl Projection {
 /// (`"both"`, `"ledger"`, `"newepoch"`).
 pub const NOT_COMPARED: &[(&str, &str, &str)] = &[
     (
-        "NEWEPOCH ratification (RATIFY / ENACT / proposal expiry)",
-        "newepoch",
-        "NOT EXERCISED: the import never maps `cgsDRepPulsingState`, so every NEWEPOCH vector \
-         runs with nothing to ratify (#1132; also #1133 futurePParams, #1134 committee SNothing). \
-         The `pre=inputs:*` kinds record it on every vector; there is no positive coverage of \
-         ratification, enactment or expiry until #1132 is fixed",
-    ),
-    (
         "spsDelegators, dsFutureGenDelegs",
         "both",
         "the production decoder skips both; dugite has no field for either on import",
@@ -766,9 +758,10 @@ pub fn from_haskell(imp: &ImpState, scope: Scope) -> Projection {
         }
     }
     if scope == Scope::Pre && imp.carried.nes_level {
-        // What NEWEPOCH reads that the import must supply. dugite's import maps
-        // neither (see `from_haskell_snapshot`), so these differ whenever Haskell
-        // holds them: the transition then runs without them.
+        // What NEWEPOCH reads that the import must supply: the DRep pulser
+        // (mapped; `present` on both sides) and the reward update `nesRu`
+        // (not mapped, see `from_haskell_snapshot`), which differs whenever
+        // Haskell holds one: the transition then runs without it.
         set_input(
             &mut p,
             "drep_pulsing_state",
@@ -961,14 +954,17 @@ pub fn from_dugite(st: &LedgerState, kind: RuleKind, scope: Scope) -> Projection
             e.0.to_string(),
         );
     }
-    put(
-        "gov",
-        "committee/threshold".into(),
-        gov.committee_threshold
-            .as_ref()
-            .map(|t| format!("{}/{}", t.numerator, t.denominator))
-            .unwrap_or_else(|| "-".into()),
-    );
+    // The Haskell side carries a threshold only with a committee
+    // (`ensCommittee = SNothing` has none), so the key is emitted exactly when
+    // dugite holds one: a stale threshold under no-confidence shows as an extra
+    // key instead of being hidden.
+    if let Some(t) = gov.committee_threshold.as_ref() {
+        put(
+            "gov",
+            "committee/threshold".into(),
+            format!("{}/{}", t.numerator, t.denominator),
+        );
+    }
     put(
         "gov",
         "constitution".into(),

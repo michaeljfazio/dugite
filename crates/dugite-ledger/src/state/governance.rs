@@ -1325,6 +1325,104 @@ pub(crate) fn ratify_at_boundary(
     );
 }
 
+/// Apply the imported pulser's plan to a CLONE of an imported ledger through the
+/// boundary's own code ([`apply_ratify_decision`]) and compare the governance
+/// state it produces with the enact state the pulser carries.
+///
+/// Haskell's EPOCH rule installs `ensCommittee` and `ensConstitution` from
+/// `rsEnactState` (`Epoch.hs` L325-326), takes the enacted roots from
+/// `proposalsApplyEnactment rsEnacted rsExpired` over the live proposals
+/// (L318-319, installed at L324) and sets `cgsCurPParams` from
+/// `nextEpochPParams govState0` (L327), which is the pulser's `ensCurPParams`
+/// whenever `futurePParams` is `Definite` — the case at every boundary that
+/// enacts a parameter change, since the future parameters solidify two
+/// stability windows before it. The roots in `ensPrevGovActionIds` agree with
+/// the ones `proposalsApplyEnactment` installs because `mkEnactState` seeds
+/// them from the same roots (`Conway/Governance.hs` L338), so comparing them is
+/// a consistency check, not a copy. A difference means this node would carry a
+/// ledger cardano-node does not, so the import is refused.
+///
+/// Every id in `rsEnacted` must also resolve to an action in the frozen or the
+/// live proposal set: `rsEnacted` carries whole `GovActionState`s (`Ratify.hs`
+/// L352), so a valid snapshot cannot name an action it does not hold.
+///
+/// Run at import time: an imported ledger is saved to a native snapshot and the
+/// node starts from that file, so a check armed on the first boundary would be
+/// gone before it could run.
+pub(crate) fn check_imported_plan_outcome(
+    plan: &PulsedRatifyState,
+    epoch: EpochNo,
+    epochs: &EpochSubState,
+    certs: &CertSubState,
+    gov: &GovSubState,
+) -> Result<(), String> {
+    for id in &plan.enacted {
+        let known = gov
+            .governance
+            .pulsing_snapshot()
+            .is_some_and(|snap| snap.proposals.contains_key(id))
+            || gov.governance.proposals.contains_key(id);
+        if !known {
+            return Err(format!(
+                "the imported DRep pulser enacts {}#{}, which is in neither its proposal set \
+                 nor the live one",
+                id.transaction_id.to_hex(),
+                id.action_index
+            ));
+        }
+    }
+    let (mut epochs, mut certs, mut gov) = (epochs.clone(), certs.clone(), gov.clone());
+    apply_ratify_decision(plan, epoch, &mut epochs, &mut certs, &mut gov);
+    let g = &gov.governance;
+    let ens = &plan.enact_state;
+    let mut problems: Vec<String> = Vec::new();
+    if g.committee_expiration != ens.committee_expiration {
+        problems.push("committee members".into());
+    }
+    if g.committee_threshold != ens.committee_threshold {
+        problems.push("committee threshold".into());
+    }
+    // `ensCommittee = SNothing` is no-confidence.
+    if g.no_confidence != ens.committee_threshold.is_none() {
+        problems.push("no-confidence state".into());
+    }
+    if g.constitution != ens.constitution {
+        problems.push("constitution".into());
+    }
+    let roots = &ens.prev_gov_action_ids;
+    if g.enacted_pparam_update != roots.pparam
+        || g.enacted_hard_fork != roots.hard_fork
+        || g.enacted_committee != roots.committee
+        || g.enacted_constitution != roots.constitution
+    {
+        problems.push("enacted governance roots".into());
+    }
+    // `f` is not on the wire; the importer patches it from genesis.
+    let mut expected = plan.cur_pparams.clone();
+    expected.active_slots_coeff = epochs.protocol_params.active_slots_coeff;
+    if epochs.protocol_params != expected {
+        // Name the fields that differ, so a failure is actionable.
+        let live = format!("{:?}", epochs.protocol_params);
+        let want = format!("{expected:?}");
+        let differing: Vec<String> = live
+            .split(", ")
+            .zip(want.split(", "))
+            .filter(|(a, b)| a != b)
+            .map(|(a, b)| format!("{a} vs {b}"))
+            .collect();
+        problems.push(format!("protocol parameters ({})", differing.join("; ")));
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "applying the imported DRep pulser's plan produces a governance state that differs \
+             from the enact state it carries in: {}",
+            problems.join(", ")
+        ))
+    }
+}
+
 /// Apply a completed pulser's `RatifyState`, as Haskell's EPOCH rule does.
 ///
 /// Upstream this is not a separate function — it is the body of
@@ -4222,10 +4320,18 @@ pub(crate) fn forest_add_proposal(
             )),
             prev_action_id.map(|id| format!("{}#{}", id.transaction_id.to_hex(), id.action_index)),
         );
-        // Create PEdges for the new node.
+        // Create PEdges for the new node. A node may already have an entry:
+        // a child added before it left a placeholder carrying that child, and
+        // overwriting it would drop the child from the forest. Keep what is
+        // there and set the parent.
+        let existing_children = g
+            .nodes
+            .get(action_id)
+            .map(|e| e.children.clone())
+            .unwrap_or_default();
         let edges = super::PEdges {
             parent: prev_action_id.cloned(),
-            children: ImblOrdSet::new(),
+            children: existing_children,
         };
         g.nodes.insert(action_id.clone(), edges);
 
@@ -4427,8 +4533,12 @@ pub(crate) fn rebuild_forest_from_flat(
     roots.committee.root = enacted_committee.clone();
     roots.constitution.root = enacted_constitution.clone();
 
-    // Insert each proposal into the forest.
-    for (action_id, state) in proposals {
+    // Insert each proposal into the forest in SUBMISSION order, which is the
+    // order of Haskell's `Proposals` OMap (`proposalsAddAction` appends). The
+    // map iterates by id, under which a child can precede its parent.
+    let mut in_order: Vec<(&GovActionId, &ProposalState)> = proposals.iter().collect();
+    in_order.sort_by_key(|(id, s)| (s.submission_index, (*id).clone()));
+    for (action_id, state) in in_order {
         let purpose = gov_action_purpose_tag(&state.procedure.gov_action);
         if let Some(tag) = purpose {
             let prev = gov_action_raw_prev_id(&state.procedure.gov_action);
@@ -11489,9 +11599,11 @@ mod future_pparams_tests {
                 .min_fee_a,
             2
         );
+        // Only a Definite update is known (`knownFuturePParams`): a Potential
+        // one, even with parameters, yields the current ones.
         assert_eq!(
             potential(Some(queued)).next_epoch_pparams(&cur).min_fee_a,
-            2
+            1
         );
         assert_eq!(potential(None).next_epoch_pparams(&cur).min_fee_a, 1);
     }
