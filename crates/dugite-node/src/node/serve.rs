@@ -581,6 +581,40 @@ pub(crate) struct LedgerTxValidator {
     pub era_history: Arc<RwLock<dugite_consensus::EraHistory>>,
 }
 
+/// Why [`match_tx`] could not produce a transaction.
+#[derive(Debug)]
+pub(crate) enum MatchTxError {
+    /// The tx does not decode in the era its envelope names (or names no era): a codec failure,
+    /// which ends the mini-protocol in cardano-node.
+    Codec(String),
+    /// The tx decodes in its tagged era but not in the ledger's: `HardForkApplyTxErrWrongEra`.
+    WrongEra,
+}
+
+/// Consensus's `matchTx` for a submitted `GenTx` (ouroboros-consensus release-5.4.0.1
+/// `HardFork/Combinator/InjectTxs.hs` L215-247, called from `Mempool.hs` `applyHelper`).
+///
+/// `tagged_era` is the HFC era index of the `[era, tag24(tx)]` envelope. The tx is decoded by
+/// that era's decoder alone; when it is not the ledger's era the same bytes are decoded with
+/// the ledger era's decoder, and that is the tx that is applied (a Babbage-tagged tx a Conway
+/// ledger can read is applied as a Conway tx). The re-decode uses the original bytes where
+/// consensus decodes a re-serialisation of the tagged-era value, which is the same bytes for any
+/// tx a canonical encoder wrote. Returns the era the tx is applied in with the decoded tx.
+pub(crate) fn match_tx(
+    tagged_era: u16,
+    ledger_era: u16,
+    tx_bytes: &[u8],
+) -> Result<(u16, dugite_primitives::transaction::Transaction), MatchTxError> {
+    let tx = dugite_serialization::decode_transaction(tagged_era, tx_bytes)
+        .map_err(|e| MatchTxError::Codec(e.to_string()))?;
+    if tagged_era == ledger_era {
+        return Ok((tagged_era, tx));
+    }
+    dugite_serialization::decode_transaction(ledger_era, tx_bytes)
+        .map(|ledger_tx| (ledger_era, ledger_tx))
+        .map_err(|_| MatchTxError::WrongEra)
+}
+
 impl TxValidator for LedgerTxValidator {
     /// The era of the node's ledger (`EraHistory::current_era`), as an HFC era index.
     fn ledger_era_id(&self) -> Option<u16> {
@@ -589,68 +623,49 @@ impl TxValidator for LedgerTxValidator {
     }
 
     fn validate_tx(&self, era_id: u16, tx_bytes: &[u8]) -> Result<(), TxValidationError> {
-        // #1047: WIRE-ERA CHECK, before decoding.
+        // `matchTx` (ouroboros-consensus release-5.4.0.1 `HardFork/Combinator/Mempool.hs`
+        // L497 `applyHelper`, `InjectTxs.hs` L215-247): the `GenTx` is first decoded by the era
+        // its `[era, tag24(tx)]` envelope names (`dispatchDecoder`; a failure there, an unknown
+        // era index included, is a CODEC failure that ends the mini-protocol, reported here as
+        // `DecodeFailed`). A tx tagged for another era than the ledger's is then re-decoded with
+        // the LEDGER era's decoder and applied there when that succeeds;
+        // `HardForkApplyTxErrWrongEra` is raised only when it does not. (#1047's original check
+        // refused every era mismatch, which refuses a Babbage-tagged tx that Conway reads.)
         //
-        // Upstream cannot even represent applying a tx from era X to a ledger in
-        // era Y: `ApplyTxErr` for the HFC is
-        // `Either (MismatchEraInfo xs) (OneEraApplyTxErr xs)`, and the HFC's
-        // mempool returns `HardForkApplyTxErrWrongEra` before any era's rules
-        // run. dugite had no such check — a legacy-era submission was rejected
-        // only as an ACCIDENTAL CBOR decode error (the standalone Shelley decoder
-        // expects a different array length than a real Shelley tx has).
-        //
-        // That accident is load-bearing today and must not be relied on: correct
-        // any one of those decoders without adding this check, and MIR /
-        // GenesisKeyDelegation / other legacy-era artifacts become ACCEPTABLE on a
-        // Conway chain where cardano-node answers
-        // `HardForkApplyTxErrWrongEra` — the accept-where-Haskell-rejects wedge
-        // class (#996/#997/#985/#1023). MIR Phase-1 validation is a documented
-        // no-op at PV>=9 and GenesisKeyDelegation has era-unconditional
-        // apply-time support, so the ledger layer would NOT catch it.
-        //
-        // The ledger's era comes from `EraHistory::current_era()`, not from
-        // ledger pparams: #985's lesson is that a stale/corrupt protocol version
-        // must never drive an era decision.
+        // The ledger's era comes from `EraHistory::current_era()`, not from ledger pparams:
+        // #985's lesson is that a stale/corrupt protocol version must never drive an era
+        // decision.
         // #1090: WAIT for era_history rather than skipping the check on
-        // contention. A `try_read()` failure here used to fall through to
-        // the decoder silently, which meant #1047's wire-era protection did
-        // not run in exactly the window a block was being applied. This
-        // acquisition MUST stay scoped to this expression — only the owned
-        // `Era` escapes, so the read guard is dropped right here, BEFORE
-        // the `ledger` acquire a few lines down. That ordering is
-        // load-bearing now that the reads can actually block: sync.rs
-        // holds `ledger` write across an `era_history` read/write
-        // (sync.rs:1629, "Lock order ls->era_history"), so holding this
-        // guard across a blocking `ledger` acquire would invert that order
-        // and create a real AB-BA deadlock against the apply path, not
-        // merely a benign try-lock failure. See the design doc for #1090.
+        // contention. This acquisition MUST stay scoped to this expression — only the owned
+        // `Era` escapes, so the read guard is dropped right here, BEFORE the `ledger` acquire
+        // a few lines down. That ordering is load-bearing: sync.rs holds `ledger` write across
+        // an `era_history` read/write (sync.rs:1629, "Lock order ls->era_history"), so holding
+        // this guard across a blocking `ledger` acquire would invert that order and create a
+        // real AB-BA deadlock against the apply path. See the design doc for #1090.
         let ledger_era =
             tokio::task::block_in_place(|| self.era_history.blocking_read().current_era());
-        {
-            let ledger_era_index = ledger_era.to_era_index();
-            if u32::from(era_id) != ledger_era_index {
+        let (_, tx) = match match_tx(era_id, ledger_era.to_era_index() as u16, tx_bytes) {
+            Ok(matched) => matched,
+            Err(MatchTxError::Codec(reason)) => {
+                return Err(TxValidationError::DecodeFailed { reason });
+            }
+            Err(MatchTxError::WrongEra) => {
                 let tx_era = dugite_primitives::era::Era::from_era_index(era_id);
                 tracing::warn!(
                     era_id,
                     ledger_era = %ledger_era,
-                    "N2C tx rejected: wrong era (HardForkApplyTxErrWrongEra)"
+                    "tx rejected: wrong era (HardForkApplyTxErrWrongEra)"
                 );
                 return Err(TxValidationError::HardForkApplyTxErrWrongEra {
                     tx_era_index: era_id as u8,
                     tx_era_name: tx_era
                         .map(|e| e.to_string())
                         .unwrap_or_else(|| format!("UnknownEra{era_id}")),
-                    ledger_era_index: ledger_era_index as u8,
+                    ledger_era_index: ledger_era.to_era_index() as u8,
                     ledger_era_name: ledger_era.to_string(),
                 });
             }
-        }
-
-        let tx = dugite_serialization::decode_transaction(era_id, tx_bytes).map_err(|e| {
-            TxValidationError::DecodeFailed {
-                reason: e.to_string(),
-            }
-        })?;
+        };
 
         // #1090: WAIT for the ledger rather than rejecting on contention.
         // `try_read()` used to fail whenever a block-apply writer held —

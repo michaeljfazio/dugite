@@ -95,8 +95,10 @@ pub fn encode_message(msg: &BlockFetchMessage) -> Vec<u8> {
             enc.u64(TAG_NO_BLOCKS).expect("infallible");
         }
         BlockFetchMessage::MsgBlock(block) => {
+            // `encode (Serialised bs) = encodeTag 24 <> encodeBytes bs`
             enc.array(2).expect("infallible");
             enc.u64(TAG_BLOCK).expect("infallible");
+            enc.tag(minicbor::data::Tag::new(24)).expect("infallible");
             enc.bytes(block).expect("infallible");
         }
         BlockFetchMessage::MsgBatchDone => {
@@ -123,18 +125,15 @@ pub fn decode_message(data: &[u8]) -> Result<BlockFetchMessage, String> {
         TAG_START_BATCH => Ok(BlockFetchMessage::MsgStartBatch),
         TAG_NO_BLOCKS => Ok(BlockFetchMessage::MsgNoBlocks),
         TAG_BLOCK => {
-            // Haskell always sends: tag(24) bstr(stored_block_cbor)
+            // `#6.24(bstr(stored_block_cbor))`, and nothing else.
             //
-            // The `Serialise` instance for `Serialised a` in ouroboros-network:
-            //   encode (Serialised bs) = encodeTag 24 <> encodeBytes bs
-            //   decode = decodeTag (must be 24) <> Serialised <$> decodeBytes
+            // The block is `Serialised`: ouroboros-network `Block.hs` `unwrapCBORinCBOR`
+            // (L465-485) requires the tag, `decodeTag` then `decodeBytes`, and fails on anything
+            // else, which ends the connection. A bare byte string used to be accepted as a
+            // fallback "for older Dugite peers or test harnesses"; this encoder wrote it too.
             //
             // We unwrap tag(24) and return the raw stored-CBOR bytes
             // [era_word, block_body] as the MsgBlock payload.
-            //
-            // For robustness we also handle the legacy raw-bytes case
-            // (direct bstr without tag), which may appear from older Dugite
-            // peers or test harnesses.
             let block = match dec.datatype().map_err(|e| e.to_string())? {
                 minicbor::data::Type::Tag => {
                     let tag = dec.tag().map_err(|e| e.to_string())?;
@@ -146,13 +145,9 @@ pub fn decode_message(data: &[u8]) -> Result<BlockFetchMessage, String> {
                     }
                     dec.bytes().map_err(|e| e.to_string())?.to_vec()
                 }
-                // Fallback: raw bytes without tag (legacy / test peers).
-                minicbor::data::Type::Bytes | minicbor::data::Type::BytesIndef => {
-                    dec.bytes().map_err(|e| e.to_string())?.to_vec()
-                }
                 other => {
                     return Err(format!(
-                        "BlockFetch MsgBlock: expected tag(24) or bstr, got {other:?}"
+                        "BlockFetch MsgBlock: expected tag(24) (CBOR-in-CBOR), got {other:?}"
                     ));
                 }
             };

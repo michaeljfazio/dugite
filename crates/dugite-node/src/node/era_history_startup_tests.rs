@@ -235,6 +235,84 @@ async fn a_fresh_devnet_admits_a_conway_transaction_after_its_first_block() {
     }
 }
 
+/// `[ {0: [[txid, 0]], 1: [[address, 1_000_000]], 2: fee [, 6: update]}, {}, true, null ]`.
+/// Babbage reads `update` (key 6); Conway has no such key and refuses the body.
+fn alonzo_family_tx(with_update: bool) -> Vec<u8> {
+    let mut tx = vec![
+        0x84,
+        if with_update { 0xa4 } else { 0xa3 },
+        0x00,
+        0x81,
+        0x82,
+        0x58,
+        0x20,
+    ];
+    tx.extend_from_slice(&[0x11; 32]);
+    tx.push(0x00);
+    tx.extend_from_slice(&[0x01, 0x81, 0x82, 0x58, 0x1d, 0x61]);
+    tx.extend_from_slice(&[0x22; 28]);
+    tx.extend_from_slice(&[0x1a, 0x00, 0x0f, 0x42, 0x40]);
+    tx.extend_from_slice(&[0x02, 0x1a, 0x00, 0x03, 0x0d, 0x40]);
+    if with_update {
+        tx.extend_from_slice(&[0x06, 0x82, 0xa0, 0x00]);
+    }
+    tx.extend_from_slice(&[0xa0, 0xf5, 0xf6]);
+    tx
+}
+
+/// N2C LocalTxSubmission applies consensus's `matchTx` (ouroboros-consensus
+/// release-5.4.0.1 `HardFork/Combinator/Mempool.hs` L497, `InjectTxs.hs` L215-247) through the
+/// node's real validator on a Conway ledger:
+///
+/// * a Babbage-tagged tx that Conway's decoder also reads is applied as a Conway tx (the
+///   verdict is the ledger's, here a missing input, NOT `HardForkApplyTxErrWrongEra`);
+/// * a Babbage-tagged tx Conway's decoder refuses is `HardForkApplyTxErrWrongEra`;
+/// * a tx its own tagged era's decoder refuses, or tagged for no era, is a codec failure
+///   (`DecodeFailed`), which the server turns into the end of the session.
+///
+/// The validator used to refuse EVERY tx whose tag differed from the ledger era.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn n2c_re_matches_an_era_mismatched_tx_into_the_ledger_era() {
+    let mut h = Harness::new_with(10, 40, dugite_storage::StorageConfig::default()).await;
+    let _ = h.bootstrap(Era::Conway, 10).await;
+    let v = node_validator(&h);
+    let (babbage, conway) = (
+        Era::Babbage.to_era_index() as u16,
+        Era::Conway.to_era_index() as u16,
+    );
+
+    let readable = alonzo_family_tx(false);
+    dugite_serialization::decode_transaction(conway, &readable).expect("Conway reads it");
+    match v.validate_tx(babbage, &readable) {
+        Err(TxValidationError::HardForkApplyTxErrWrongEra { .. }) => {
+            panic!("a Babbage-tagged tx a Conway ledger can read must be applied, not refused")
+        }
+        Err(TxValidationError::DecodeFailed { reason }) => panic!("decode failed: {reason}"),
+        // The ledger's own verdict (the input does not exist), or an admission.
+        Err(_) | Ok(()) => {}
+    }
+
+    let unreadable = alonzo_family_tx(true);
+    dugite_serialization::decode_transaction(babbage, &unreadable).expect("Babbage reads it");
+    dugite_serialization::decode_transaction(conway, &unreadable).expect_err("Conway does not");
+    match v.validate_tx(babbage, &unreadable) {
+        Err(TxValidationError::HardForkApplyTxErrWrongEra {
+            tx_era_index,
+            ledger_era_index,
+            ..
+        }) => assert_eq!((tx_era_index, ledger_era_index), (5, 6)),
+        other => panic!("expected WrongEra, got {other:?}"),
+    }
+
+    // Tagged era 3 (Mary): its decoder refuses a Babbage-shaped tx with an update field.
+    for era in [3u16, 8, 200] {
+        match v.validate_tx(era, &unreadable) {
+            Err(TxValidationError::DecodeFailed { .. }) => {}
+            other => panic!("tagged era {era}: expected a codec failure, got {other:?}"),
+        }
+    }
+}
+
 /// B2: a ledger replayed from Origin crosses Babbage and Conway with no
 /// consumer of the transitions. The history must end up as the full list, with
 /// the live transition at its own epoch.

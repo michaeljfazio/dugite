@@ -84,69 +84,36 @@ impl LocalTxSubmissionServer {
                         protocol: "LocalTxSubmission",
                         reason: e.to_string(),
                     })?;
-                    // The tx may be wrapped in CBOR tag 24 (wrapCBORinCBOR).
-                    // C9 fix: use `dec.datatype()` to detect the CBOR type before
-                    // consuming — this avoids the rewind bug where a non-24 tag would
-                    // leave the decoder positioned before the tag byte, causing
-                    // `dec.bytes()` to fail with a type mismatch instead of sending
-                    // a structured MsgRejectTx. Also reject any tag that is NOT 24
-                    // (including double-wrapped tag(24)(tag(24)(...))): the CDDL for
-                    // LocalTxSubmission requires exactly zero or one tag-24 wrapper.
+                    // The tx is `#6.24(bytes)`: the `GenTx` of every Shelley-based era is
+                    // `wrapCBORinCBOR` (ouroboros-consensus release-5.4.0.1
+                    // `Shelley/Ledger/Mempool.hs` L285-290, `unwrapCBORinCBOR` on decode,
+                    // reached through the HFC `dispatchDecoder`). A bare byte string, or any
+                    // other tag, is a decoding failure, which ends the mini-protocol; the node
+                    // used to read the bare form and answer a structured `MsgRejectTx` to a
+                    // wrong tag.
                     let tx_bytes = {
                         use minicbor::data::Type;
+                        let malformed = |reason: String| ProtocolError::CborDecode {
+                            protocol: "LocalTxSubmission",
+                            reason,
+                        };
                         match dec.datatype() {
                             Ok(Type::Tag) => {
-                                let tag = dec.tag().map_err(|e| ProtocolError::CborDecode {
-                                    protocol: "LocalTxSubmission",
-                                    reason: e.to_string(),
-                                })?;
+                                let tag = dec.tag().map_err(|e| malformed(e.to_string()))?;
                                 if tag.as_u64() != 24 {
-                                    // Non-24 tag — reject with structured error instead of
-                                    // dropping the connection.
-                                    tracing::warn!(
-                                        tag = tag.as_u64(),
-                                        "N2C tx rejected: unexpected CBOR tag in tx payload (expected tag(24) or raw bytes)"
-                                    );
-                                    // Build a MsgRejectTx with a decode-failure reason
-                                    let apply_tx_err = super::encode::encode_apply_tx_err(
-                                        &crate::TxValidationError::Other(
-                                            "malformed transaction encoding".to_string(),
-                                        ),
-                                        era_id,
-                                    );
-                                    let mut buf = Vec::new();
-                                    let mut enc = Encoder::new(&mut buf);
-                                    enc.array(2).expect("infallible");
-                                    enc.u64(TAG_REJECT_TX).expect("infallible");
-                                    let writer = enc.writer_mut();
-                                    writer.extend_from_slice(&apply_tx_err);
-                                    channel.send(buf).await.map_err(ProtocolError::from)?;
-                                    stats.rejected += 1;
-                                    continue;
+                                    return Err(malformed(format!(
+                                        "GenTx must be #6.24(bytes), got tag {}",
+                                        tag.as_u64()
+                                    )));
                                 }
-                                // tag 24 consumed; the inner bytes follow
-                                dec.bytes()
-                                    .map_err(|e| ProtocolError::CborDecode {
-                                        protocol: "LocalTxSubmission",
-                                        reason: e.to_string(),
-                                    })?
-                                    .to_vec()
+                                dec.bytes().map_err(|e| malformed(e.to_string()))?.to_vec()
                             }
-                            Ok(Type::Bytes) | Ok(_) => {
-                                // No tag wrapper — read raw bytes directly
-                                dec.bytes()
-                                    .map_err(|e| ProtocolError::CborDecode {
-                                        protocol: "LocalTxSubmission",
-                                        reason: e.to_string(),
-                                    })?
-                                    .to_vec()
+                            Ok(other) => {
+                                return Err(malformed(format!(
+                                    "GenTx must be #6.24(bytes), got {other:?}"
+                                )));
                             }
-                            Err(e) => {
-                                return Err(ProtocolError::CborDecode {
-                                    protocol: "LocalTxSubmission",
-                                    reason: e.to_string(),
-                                });
-                            }
+                            Err(e) => return Err(malformed(e.to_string())),
                         }
                     };
 
@@ -189,6 +156,15 @@ impl LocalTxSubmissionServer {
                                     channel.send(buf).await.map_err(ProtocolError::from)?;
                                 }
                             }
+                        }
+                        // The tx does not decode in the era its envelope names (or names
+                        // no era): a codec failure in cardano-node, which ends the
+                        // mini-protocol rather than answering `MsgRejectTx`.
+                        Err(crate::TxValidationError::DecodeFailed { reason }) => {
+                            return Err(ProtocolError::CborDecode {
+                                protocol: "LocalTxSubmission",
+                                reason: format!("GenTx of era {era_id} does not decode: {reason}"),
+                            });
                         }
                         Err(e) => {
                             stats.rejected += 1;
@@ -271,6 +247,8 @@ mod tests {
         enc.u64(TAG_SUBMIT_TX).expect("infallible");
         enc.array(2).expect("infallible");
         enc.u16(era_id).expect("infallible");
+        // `GenTx` = `[era, #6.24(bytes)]`
+        enc.tag(minicbor::data::Tag::new(24)).expect("infallible");
         enc.bytes(tx_bytes).expect("infallible");
         buf
     }
@@ -490,42 +468,72 @@ mod tests {
 
     // ── C9 test: non-24 CBOR tag in tx payload ────────────────────────────────
 
-    /// C9: tag(99)(bytes) must receive MsgRejectTx instead of dropping the connection.
+    /// A `GenTx` that is not `#6.24(bytes)` is a decoding failure in cardano-node
+    /// (`unwrapCBORinCBOR`), which ends the mini-protocol: the server answers nothing and
+    /// returns an error. Both a wrong tag and a bare byte string used to be tolerated (the
+    /// first with a structured `MsgRejectTx`, the second silently read as the tx).
     #[tokio::test]
-    async fn c9_non_24_tag_sends_reject_not_disconnect() {
+    async fn a_gentx_that_is_not_tag24_bytes_ends_the_session() {
+        for (name, wrap) in [("tag 99", Some(99u64)), ("bare bytes", None)] {
+            let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
+            let validator = AcceptAllValidator;
+            let accepted = std::sync::Arc::new(std::sync::Mutex::new(0u32));
+            let counter = accepted.clone();
+            let handle = tokio::spawn(async move {
+                LocalTxSubmissionServer::run(&mut channel, &validator, move |_, _| {
+                    *counter.lock().unwrap() += 1;
+                    Ok(())
+                })
+                .await
+            });
+
+            let mut buf = Vec::new();
+            let mut enc = Encoder::new(&mut buf);
+            enc.array(2).expect("infallible");
+            enc.u64(TAG_SUBMIT_TX).expect("infallible");
+            enc.array(2).expect("infallible");
+            enc.u16(6).expect("infallible"); // era_id
+            if let Some(tag) = wrap {
+                enc.tag(minicbor::data::Tag::new(tag)).expect("infallible");
+            }
+            enc.bytes(&[0xDE, 0xAD]).expect("infallible");
+            ingress_tx.send(Bytes::from(buf)).await.unwrap();
+
+            let result = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+                .await
+                .unwrap_or_else(|_| panic!("{name}: the session did not end"))
+                .unwrap();
+            assert!(result.is_err(), "{name}: the session must end");
+            assert!(egress_rx.try_recv().is_err(), "{name}: nothing is answered");
+            assert_eq!(*accepted.lock().unwrap(), 0, "{name}: nothing is admitted");
+        }
+    }
+
+    /// A tx the validator reports as undecodable in its tagged era (`DecodeFailed`: a decoder
+    /// refusal, or an era index no era has) is a codec failure too.
+    #[tokio::test]
+    async fn a_tx_that_does_not_decode_in_its_tagged_era_ends_the_session() {
+        struct Undecodable;
+        impl TxValidator for Undecodable {
+            fn validate_tx(&self, _era_id: u16, _tx: &[u8]) -> Result<(), TxValidationError> {
+                Err(TxValidationError::DecodeFailed {
+                    reason: "unknown era id".into(),
+                })
+            }
+        }
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
-        let validator = AcceptAllValidator;
-
         let handle = tokio::spawn(async move {
-            LocalTxSubmissionServer::run(&mut channel, &validator, |_, _| Ok(())).await
+            LocalTxSubmissionServer::run(&mut channel, &Undecodable, |_, _| Ok(())).await
         });
-
-        // Build [0, [6, tag(99)(bytes([0xDE, 0xAD]))]]
-        let mut buf = Vec::new();
-        let mut enc = Encoder::new(&mut buf);
-        enc.array(2).expect("infallible");
-        enc.u64(TAG_SUBMIT_TX).expect("infallible");
-        enc.array(2).expect("infallible");
-        enc.u16(6).expect("infallible"); // era_id
-        enc.tag(minicbor::data::Tag::new(99)).expect("infallible");
-        enc.bytes(&[0xDE, 0xAD]).expect("infallible");
-
-        ingress_tx.send(Bytes::from(buf)).await.unwrap();
-
-        // Must receive MsgRejectTx (tag 2), not a connection drop.
-        let response = egress_rx.recv().await;
-        assert!(response.is_some(), "server must respond (not disconnect)");
-        let (_, _, resp) = response.unwrap();
-        let mut dec = Decoder::new(&resp);
-        dec.array().unwrap();
-        let tag = dec.u64().unwrap();
-        assert_eq!(
-            tag, TAG_REJECT_TX,
-            "non-24 tag must produce MsgRejectTx (got tag {tag})"
-        );
-
-        // Server should still be running — send MsgDone to clean up.
-        ingress_tx.send(Bytes::from(encode_done())).await.unwrap();
-        let _ = handle.await;
+        ingress_tx
+            .send(Bytes::from(encode_submit_tx(200, &[0xDE, 0xAD])))
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("the session must end")
+            .unwrap();
+        assert!(result.is_err());
+        assert!(egress_rx.try_recv().is_err(), "no MsgRejectTx is sent");
     }
 }

@@ -2916,22 +2916,31 @@ pub(crate) fn eager_validate_header(
     const WIRE_HFC_CONWAY: u64 = 6;
     let era_tag = match extract_era_tag_from_wrapped_header(header_cbor) {
         Some(t) => t,
-        None => return Ok(false), // malformed envelope — let body apply catch it
+        // A Byron wrap has a nested array where the era index would be; Byron headers are
+        // skipped by the caller and have their own forecast horizon.
+        None if is_byron_wrapped_header(header_cbor) => return Ok(false),
+        // Anything else is not `[era, #6.24(bstr)]`: `dispatchDecoder` fails, a codec error
+        // that ends the connection.
+        None => {
+            tracing::warn!(%peer_addr, slot = header_slot, "ChainSync: header envelope is not [era, #6.24(bytes)]");
+            return Err(dugite_consensus::ConsensusError::InvalidBlock(
+                "header decode: envelope is not [era, #6.24(bytes)]".into(),
+            ));
+        }
     };
     if era_tag < WIRE_HFC_CONWAY {
-        // Not eagerly validated, but a header that does not fill its payload is still
-        // refused here: Haskell's ChainSync codec decodes every header with
-        // `unwrapCBORinCBOR` (`Shelley/Node/Serialisation.hs`), and `fromSerialised` fails
-        // with "trailing bytes in CBOR-in-CBOR", so the peer is disconnected. Accepting it
-        // would key the header by a hash taken over the junk too. Only the leftover is
-        // refused; any other decode failure of a pre-Conway header keeps its existing path.
+        // Not eagerly validated, but a header that does not decode is refused here:
+        // Haskell's ChainSync codec decodes every header with `unwrapCBORinCBOR
+        // ((Right .) <$> decodeShelleyHeader)` (`Shelley/Node/Serialisation.hs` L211-212), so a
+        // payload that does not fill the tag-24 bytes ("trailing bytes in CBOR-in-CBOR") and a
+        // payload `decodeShelleyHeader` refuses are both codec errors, which terminate the
+        // ChainSync client and disconnect the peer. Accepting one would queue an undecodable
+        // header for fetch (or key it by a hash taken over the junk too).
         if let Err(e) = dugite_serialization::decode_wire_wrapped_block_header(header_cbor) {
-            if e.is_leftover() {
-                tracing::warn!(%peer_addr, slot = header_slot, "ChainSync: header has trailing bytes: {e}");
-                return Err(dugite_consensus::ConsensusError::InvalidBlock(format!(
-                    "header decode: {e}"
-                )));
-            }
+            tracing::warn!(%peer_addr, slot = header_slot, "ChainSync: header does not decode: {e}");
+            return Err(dugite_consensus::ConsensusError::InvalidBlock(format!(
+                "header decode: {e}"
+            )));
         }
         return Ok(false);
     }
@@ -6639,10 +6648,14 @@ mod forecast_park_tests {
         assert_eq!(extract_era_tag_from_wrapped_header(&buf), None);
     }
 
-    /// Issue #654 P1.b: `eager_validate_header` returns `Ok(false)`
-    /// (skip) for pre-Conway era tags so the existing path takes over.
+    /// A pre-Conway header is not eagerly VALIDATED (it returns `Ok(false)` once it decodes; see
+    /// `eager_intake_refuses_a_header_with_trailing_bytes` for the real ones), but one whose
+    /// payload does not decode is refused: Haskell's ChainSync codec decodes every header with
+    /// `unwrapCBORinCBOR ((Right .) <$> decodeShelleyHeader)`, so a payload
+    /// `decodeShelleyHeader` refuses is a codec error that disconnects the peer. The peer used to
+    /// be kept and the undecodable header queued for fetch (only trailing bytes were refused).
     #[test]
-    fn eager_validate_header_skips_pre_conway_eras() {
+    fn eager_validate_header_refuses_an_undecodable_pre_conway_header() {
         use minicbor::Encoder;
         use std::collections::HashMap;
 
@@ -6654,12 +6667,7 @@ mod forecast_park_tests {
         let peer: SocketAddr = "127.0.0.1:3001".parse().unwrap();
 
         // WIRE HFC indices (Byron combined at 0): 1=Shelley … 5=Babbage.
-        // 6 = Conway on the wire and must NOT skip (covered by the
-        // undecodable-header test below).
         for tag in [1u64, 2, 3, 4, 5] {
-            // Use a header CBOR that would NOT validate (empty inner) — we
-            // assert the function returns Ok(false) BEFORE attempting any
-            // decode, proving the era gate fires first.
             let mut buf = Vec::new();
             let mut enc = Encoder::new(&mut buf);
             enc.array(2).unwrap();
@@ -6670,10 +6678,13 @@ mod forecast_park_tests {
             let mut counters = HashMap::new();
             let result = eager_validate_header(&peer, &buf, 0, &consensus, &view, &mut counters);
             assert!(
-                matches!(result, Ok(false)),
-                "era_tag {tag} should skip eager validation (got {result:?})"
+                result.is_err(),
+                "era_tag {tag}: an undecodable header must disconnect the peer (got {result:?})"
             );
-            assert!(counters.is_empty(), "skip must not mutate peer counters");
+            assert!(
+                counters.is_empty(),
+                "a refusal must not mutate peer counters"
+            );
         }
     }
 
@@ -6776,10 +6787,10 @@ mod forecast_park_tests {
         }
     }
 
-    /// Issue #654 P1.b: malformed envelope (non-uint where era tag goes)
-    /// returns `Ok(false)` — body apply will catch it as a decode failure.
+    /// A non-Byron header whose envelope is not `[era, #6.24(bstr)]` is a decoding failure
+    /// (`dispatchDecoder`), not something to leave for the body apply.
     #[test]
-    fn eager_validate_header_skips_malformed_envelope() {
+    fn eager_validate_header_refuses_a_malformed_envelope() {
         use std::collections::HashMap;
         let consensus = dugite_consensus::praos::OuroborosPraos::new(11);
         let state = dugite_ledger::LedgerState::new(
@@ -6791,7 +6802,7 @@ mod forecast_park_tests {
 
         let result =
             eager_validate_header(&peer, &[0xff, 0x00], 0, &consensus, &view, &mut counters);
-        assert!(matches!(result, Ok(false)));
+        assert!(result.is_err(), "got {result:?}");
     }
 
     /// Issue #654 P1.b: Conway header CBOR that fails to decode returns
@@ -7007,7 +7018,9 @@ mod chainsync_task_tests {
 
     fn stale_roll_forward() -> Vec<u8> {
         enc(&ChainSyncMessage::MsgRollForward {
-            header: vec![0x80], // any valid CBOR value; content irrelevant (discarded)
+            // `[6, #6.24(h'00')]`: a well-formed HFC header envelope; the content is irrelevant
+            // (the response is discarded), but the N2N codec checks the envelope.
+            header: vec![0x82, 0x06, 0xd8, 0x18, 0x41, 0x00],
             tip_slot: 9,
             tip_hash: [1u8; 32],
             tip_block_number: 9,
