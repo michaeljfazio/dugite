@@ -33,7 +33,7 @@ pub fn rejection_from_validation_errors(
 }
 
 /// The Conway MEMPOOL rule's refusal of a vote by an unelected committee member
-/// (`Conway/Rules/Mempool.hs:122-134`, cardano-ledger 95b369053f):
+/// (`Conway/Rules/Mempool.hs:126-140`, cardano-ledger 95b369053f):
 ///
 /// ```haskell
 /// unless (hardforkConwayDisallowUnelectedCommitteeFromVoting protVer) $
@@ -48,8 +48,15 @@ pub fn rejection_from_validation_errors(
 /// submission and mempool revalidation, never on block application, so this must NOT be
 /// called from block apply.
 ///
+/// The MEMPOOL rule runs on SUBMISSION and on every mempool REVALIDATION: Haskell's
+/// `internalReapplyValidatedTx = defaultReapplyValidatedTx @"MEMPOOL"` (`Conway.hs:57`) re-runs
+/// it, and the check is unlabelled (not `lblStatic`), so a member who stops being elected
+/// while the vote is waiting in the mempool gets the vote evicted. Use
+/// [`mempool_only_refusal`] from all three call sites (submission, post-block revalidation,
+/// post-rollback revalidation).
+///
 /// The whole MEMPOOL body (this check included) is skipped when no input of the
-/// transaction is in the UTxO ("probably a duplicate", `Mempool.hs:97-103`); `is_resolved`
+/// transaction is in the UTxO ("probably a duplicate", `Mempool.hs:117-123`); `is_resolved`
 /// stands for that test.
 ///
 /// `elected` is the set of authorised hot credentials backed by an ENACTED committee
@@ -105,6 +112,23 @@ pub fn mempool_unelected_committee_voters(
             shown.join(",")
         ),
     })
+}
+
+/// The MEMPOOL rule's own refusals for `tx` against the ledger `context` was built from, at
+/// protocol version `pv_major` (see [`mempool_unelected_committee_voters`]). The one entry
+/// point for submission, post-block revalidation and post-rollback revalidation.
+pub fn mempool_only_refusal(
+    tx: &Transaction,
+    context: &dugite_ledger::validation::ValidationContext,
+    pv_major: u64,
+    utxo_view: &impl dugite_ledger::utxo::UtxoLookup,
+) -> Option<TxValidationError> {
+    mempool_unelected_committee_voters(
+        tx,
+        context.committee_authorized_elected_hot_keys.as_deref(),
+        pv_major,
+        tx.body.inputs.iter().any(|i| utxo_view.lookup(i).is_some()),
+    )
 }
 
 /// Convert a `dugite_primitives::transaction::Voter` into the `(disc, credential_hex)`
@@ -3648,5 +3672,85 @@ mod tests {
         assert!(mapped
             .iter()
             .all(|m| !matches!(m, TxValidationError::MissingScriptWitnessesUTXOW { .. })));
+    }
+
+    fn cc_vote_tx(creds: Vec<dugite_primitives::credentials::Credential>) -> Transaction {
+        use dugite_primitives::transaction::{GovActionId, Vote, Voter, VotingProcedure};
+        let mut body = dugite_primitives::transaction::TransactionBody::default();
+        for c in creds {
+            body.voting_procedures.insert(
+                Voter::ConstitutionalCommittee(c),
+                std::collections::BTreeMap::from([(
+                    GovActionId {
+                        transaction_id: Hash32::from_bytes([0x99; 32]),
+                        action_index: 0,
+                    },
+                    VotingProcedure {
+                        vote: Vote::Yes,
+                        anchor: None,
+                    },
+                )]),
+            );
+        }
+        minimal_tx(body)
+    }
+
+    fn mempool_text(tx: &Transaction) -> String {
+        let Some(TxValidationError::ConwayMempoolFailure { text }) =
+            mempool_unelected_committee_voters(
+                tx,
+                Some(&std::collections::HashSet::new()),
+                10,
+                true,
+            )
+        else {
+            panic!("expected the mempool refusal");
+        };
+        text
+    }
+
+    /// A SCRIPT hot credential shows as `ScriptHashObj (ScriptHash "..")`
+    /// (the derived `Show`), a key credential as `KeyHashObj (KeyHash {unKeyHash = ".."})`.
+    #[test]
+    fn mempool_refusal_shows_a_script_credential_as_script_hash_obj() {
+        use dugite_primitives::credentials::Credential;
+        use dugite_primitives::hash::Hash28;
+        let tx = cc_vote_tx(vec![Credential::Script(Hash28::from_bytes([0xab; 28]))]);
+        assert_eq!(
+            mempool_text(&tx),
+            format!(
+                "Unelected committee members are not allowed to cast votes: \
+                 [ScriptHashObj (ScriptHash \"{}\")]",
+                "ab".repeat(28)
+            )
+        );
+    }
+
+    /// Several members are listed in `Set (Credential)` order: script credentials first, then key
+    /// credentials, each ascending by hash, comma-separated with no space (`show` of a list).
+    #[test]
+    fn mempool_refusal_lists_entries_in_set_order() {
+        use dugite_primitives::credentials::Credential;
+        use dugite_primitives::hash::Hash28;
+        let key = |b: u8| Credential::VerificationKey(Hash28::from_bytes([b; 28]));
+        let script = |b: u8| Credential::Script(Hash28::from_bytes([b; 28]));
+        let tx = cc_vote_tx(vec![key(0x30), script(0x50), key(0x10), script(0x20)]);
+        let k = |b: u8| {
+            format!(
+                "KeyHashObj (KeyHash {{unKeyHash = \"{}\"}})",
+                hex::encode([b; 28])
+            )
+        };
+        let s = |b: u8| format!("ScriptHashObj (ScriptHash \"{}\")", hex::encode([b; 28]));
+        assert_eq!(
+            mempool_text(&tx),
+            format!(
+                "Unelected committee members are not allowed to cast votes: [{},{},{},{}]",
+                s(0x20),
+                s(0x50),
+                k(0x10),
+                k(0x30)
+            )
+        );
     }
 }

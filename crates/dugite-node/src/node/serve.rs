@@ -725,15 +725,8 @@ impl TxValidator for LedgerTxValidator {
         let pv_major = ledger.epochs.protocol_params.protocol_version_major;
         // The MEMPOOL rule's own refusal (below PV 11): submission and mempool
         // revalidation only, never block apply, which does not go through this function.
-        let mempool_refusal = dugite_tx_admission::mempool_unelected_committee_voters(
-            &tx,
-            context.committee_authorized_elected_hot_keys.as_deref(),
-            pv_major,
-            tx.body
-                .inputs
-                .iter()
-                .any(|i| dugite_ledger::utxo::UtxoLookup::lookup(&utxo_view, i).is_some()),
-        );
+        let mempool_refusal =
+            dugite_tx_admission::mempool_only_refusal(&tx, &context, pv_major, &utxo_view);
         let verdict = dugite_ledger::validation::validate_transaction_with_context(
             &tx,
             &utxo_view,
@@ -2316,6 +2309,59 @@ mod tests {
             matches!(all[0], TxValidationError::ConwayMempoolFailure { .. }),
             "the MEMPOOL failure comes first: {all:?}"
         );
+    }
+
+    /// Revalidation (post-block and post-rollback) runs the SAME MEMPOOL refusal through
+    /// `mempool_only_refusal` (`Conway.hs:57`: `internalReapplyValidatedTx =
+    /// defaultReapplyValidatedTx @"MEMPOOL"`): a vote admitted while its member was elected
+    /// is evicted when a boundary drops the member from the enacted committee, and not before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_member_dropped_from_the_committee_takes_a_waiting_vote_with_them() {
+        use dugite_primitives::hash::Hash28;
+        let (validator, input) = unelected_vote_validator(10, true);
+        let tx = dugite_serialization::decode_transaction(6, &unelected_vote_tx_bytes(input))
+            .expect("decode");
+        let refusal = |validator: &LedgerTxValidator| {
+            let ledger = validator.ledger.blocking_read();
+            let ctx = ledger.mempool_validation_context();
+            dugite_tx_admission::mempool_only_refusal(
+                &tx,
+                &ctx,
+                ledger.epochs.protocol_params.protocol_version_major,
+                &ledger.utxo.utxo_set,
+            )
+        };
+        assert!(
+            tokio::task::block_in_place(|| refusal(&validator)).is_none(),
+            "elected: the vote waits in the mempool"
+        );
+        {
+            // The boundary: the member leaves the ENACTED committee (its hot key stays authorised).
+            let mut ledger = validator.ledger.write().await;
+            let cold32 = dugite_primitives::credentials::Credential::VerificationKey(
+                Hash28::from_bytes([0x66; 28]),
+            )
+            .to_typed_hash32();
+            std::sync::Arc::make_mut(&mut ledger.gov.governance)
+                .committee_expiration
+                .remove(&cold32);
+        }
+        let refused = tokio::task::block_in_place(|| refusal(&validator));
+        assert!(
+            matches!(
+                refused,
+                Some(TxValidationError::ConwayMempoolFailure { .. })
+            ),
+            "dropped: revalidation evicts the vote, got {refused:?}"
+        );
+    }
+
+    /// The revalidation sites really call the shared refusal (a `Node` cannot be built in a unit
+    /// test, so the two call sites are pinned at the source).
+    #[test]
+    fn revalidation_and_rollback_run_the_mempool_refusal() {
+        assert!(include_str!("mod.rs").contains("dugite_tx_admission::mempool_only_refusal("));
+        assert!(include_str!("sync.rs").contains("dugite_tx_admission::mempool_only_refusal("));
     }
 
     /// The same vote by an ELECTED member, and the same vote at PV 11 (where the GOV rule owns

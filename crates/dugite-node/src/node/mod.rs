@@ -10163,6 +10163,24 @@ impl Node {
                     }
                 }
                 let tx_size = tx.raw_cbor.as_ref().map(|b| b.len() as u64).unwrap_or(0);
+                // The MEMPOOL rule is re-run on revalidation too (`Conway.hs:57`,
+                // `defaultReapplyValidatedTx @"MEMPOOL"`; its unelected-voter check is not
+                // `lblStatic`): a member dropped from the committee takes their waiting vote
+                // with them.
+                if dugite_tx_admission::mempool_only_refusal(
+                    tx,
+                    &ctx,
+                    ls.epochs.protocol_params.protocol_version_major,
+                    &utxo_view,
+                )
+                .is_some()
+                {
+                    tracing::info!(
+                        tx_hash = %tx.hash,
+                        "Mempool: vote by an unelected committee member — evicting"
+                    );
+                    return false;
+                }
                 match dugite_ledger::validation::reapply_tx_for_mempool(
                     tx,
                     &utxo_view,

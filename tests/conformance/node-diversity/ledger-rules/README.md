@@ -41,7 +41,7 @@ the reference checker's normalisation (`Amaru validation-rules/.../Run.hs`, `nor
 
 * the PV<11 mempool-only failure `ConwayMempoolFailure "Unelected committee members are not allowed to cast
   votes: .."` is DROPPED (`Run.hs:387-401`). Fixture 00154 (PV10, vote by an unelected member) therefore
-  expects `Pass`; cardano-node's mempool would refuse it (`Conway/Rules/Mempool.hs:122-134`) and the node's
+  expects `Pass`; cardano-node's mempool would refuse it (`Conway/Rules/Mempool.hs:126-140`) and the node's
   submission path now refuses it too (`dugite_tx_admission::mempool_unelected_committee_voters`, called from
   `LedgerTxValidator::validate_tx`, #1179). This harness runs the ledger's validation and the conversion, NOT that
   mempool-only step, so it still scores `Pass` for 00154, as the scenario does.
