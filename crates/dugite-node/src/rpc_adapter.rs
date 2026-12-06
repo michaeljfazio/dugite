@@ -559,10 +559,15 @@ impl LedgerContext for NodeRpcAdapter {
                 // live set.
                 let utxo_view = &ledger.utxo.utxo_set;
                 let protocol_major = ledger.epochs.protocol_params.protocol_version_major as u32;
+                // The LEDGER's cost models, exactly as admission hands them to the
+                // evaluator (`validation/mod.rs`: `params.cost_models.to_cbor()`): `None` here
+                // made the evaluator charge default models, so the reported ExUnits could
+                // differ from what admission charges.
+                let cost_models_cbor = ledger.epochs.protocol_params.cost_models.to_cbor();
                 let report_outcome = dugite_ledger::evaluate_plutus_scripts_with_reports(
                     tx,
                     utxo_view,
-                    None, // cost models — phase-2 evaluator falls back to per-step defaults
+                    cost_models_cbor.as_deref(),
                     max_units,
                     &self.slot_config,
                     protocol_major,

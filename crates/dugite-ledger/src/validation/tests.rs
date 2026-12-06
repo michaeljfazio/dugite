@@ -814,6 +814,32 @@ mod tests {
     }
 
     #[test]
+    fn phase2_basis_invalidates_on_a_pv_or_cost_model_change_only() {
+        use super::super::Phase2Basis;
+        let params = ProtocolParameters::mainnet_defaults();
+        let basis = Phase2Basis::of(&params);
+        assert!(
+            !basis.invalidates(None),
+            "first revalidation records, trusts admission"
+        );
+        assert!(!basis.invalidates(Some(&basis.clone())), "unchanged");
+
+        let mut next = params.clone();
+        next.protocol_version_major += 1;
+        assert!(
+            Phase2Basis::of(&next).invalidates(Some(&basis)),
+            "PV change"
+        );
+
+        let mut next = params.clone();
+        next.cost_models.plutus_v3 = Some(vec![1, 2, 3]);
+        assert!(
+            Phase2Basis::of(&next).invalidates(Some(&basis)),
+            "cost-model change"
+        );
+    }
+
+    #[test]
     fn test_plutus_collateral_valid() {
         let mut utxo_set = UtxoSet::new();
         let input = TransactionInput {

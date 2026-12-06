@@ -1408,6 +1408,14 @@ pub struct Node {
     /// 38k reward accounts) stalls the apply loop for every single block.
     last_query_state_update: Instant,
 
+    /// The protocol version and cost models the mempool's Phase-2 results were last
+    /// validated under. Mempool revalidation skips Phase-2 (it is expensive and, for an
+    /// unchanged basis, a deterministic re-pass), but when the basis changes at a block
+    /// (an epoch boundary enacting a hard fork or a cost-model update) every remaining
+    /// transaction's Phase-2 result is stale and is re-run once. `None` until the first
+    /// revalidation.
+    mempool_phase2_basis: Option<dugite_ledger::validation::Phase2Basis>,
+
     /// Wall-clock of the last `sync_volatile_wal()` call.  Used by
     /// `process_forward_blocks` to bound the in-catch-up WAL loss window by
     /// fsyncing every ~1 s when `volatile_wal_sync_at_tip == false`.  When
@@ -3551,6 +3559,7 @@ impl Node {
                 sched
             },
             last_query_state_update: Instant::now(),
+            mempool_phase2_basis: None,
             last_volatile_wal_sync: Instant::now(),
             peer_intersection_established: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             ingestion_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -10150,6 +10159,18 @@ impl Node {
             let utxo_view =
                 dugite_ledger::utxo::CompositeUtxoView::new(&ls.utxo.utxo_set, virtual_utxos);
             let ctx = ls.mempool_validation_context();
+            // A protocol-version or cost-model change since the last revalidation makes the
+            // Phase-2 results of the transactions still here stale: re-run them (#1308).
+            let basis = dugite_ledger::validation::Phase2Basis::of(&ls.epochs.protocol_params);
+            let rerun_phase2 = basis.invalidates(self.mempool_phase2_basis.as_ref());
+            if rerun_phase2 {
+                tracing::info!(
+                    protocol_version = basis.protocol_version_major,
+                    "Mempool: protocol version or cost models changed — re-running Phase-2 \
+                     for the remaining transactions"
+                );
+            }
+            self.mempool_phase2_basis = Some(basis);
             self.mempool.revalidate_all(|tx| {
                 // Cheap first pass: an input consumed by the block just applied
                 // is gone even though the virtual-UTxO overlay may still list
@@ -10163,7 +10184,7 @@ impl Node {
                     }
                 }
                 let tx_size = tx.raw_cbor.as_ref().map(|b| b.len() as u64).unwrap_or(0);
-                match dugite_ledger::validation::reapply_tx_for_mempool(
+                match dugite_ledger::validation::reapply_tx_for_mempool_with_phase2(
                     tx,
                     &utxo_view,
                     &ls.epochs.protocol_params,
@@ -10171,6 +10192,7 @@ impl Node {
                     tx_size,
                     Some(&slot_config),
                     ctx.clone(),
+                    rerun_phase2,
                 ) {
                     Ok(()) => true,
                     Err(errors) => {

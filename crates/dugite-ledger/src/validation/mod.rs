@@ -180,7 +180,67 @@ pub fn reapply_tx_for_mempool(
     slot_config: Option<&SlotConfig>,
     context: ValidationContext,
 ) -> Result<(), Vec<ValidationError>> {
-    let _skip_phase2 = Phase2SkipGuard::new();
+    reapply_tx_for_mempool_with_phase2(
+        tx,
+        utxo_set,
+        params,
+        current_slot,
+        tx_size,
+        slot_config,
+        context,
+        false,
+    )
+}
+
+/// What a Phase-2 verdict depends on besides the transaction and its UTxO: the protocol
+/// version (script-context shapes, `ValidationTagMismatch` gating, language availability) and
+/// the cost models. A Phase-2 result computed under one basis says nothing under another.
+///
+/// The mempool keeps the basis it last validated under; when the ledger's changes (an epoch
+/// boundary that enacts a hard fork or a cost-model update), every remaining transaction's
+/// Phase-2 result is stale and [`reapply_tx_for_mempool_with_phase2`] must re-run it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Phase2Basis {
+    pub protocol_version_major: u64,
+    /// The cost models as the evaluator receives them (`None` when there are none).
+    pub cost_models_cbor: Option<Vec<u8>>,
+}
+
+impl Phase2Basis {
+    pub fn of(params: &ProtocolParameters) -> Self {
+        Self {
+            protocol_version_major: params.protocol_version_major,
+            cost_models_cbor: params.cost_models.to_cbor(),
+        }
+    }
+
+    /// Whether Phase-2 results computed under `previous` must be recomputed under `self`.
+    /// With no recorded basis there is nothing to compare: the first revalidation records
+    /// one and trusts the admission-time evaluations.
+    pub fn invalidates(&self, previous: Option<&Phase2Basis>) -> bool {
+        previous.is_some_and(|p| p != self)
+    }
+}
+
+/// [`reapply_tx_for_mempool`], optionally re-running Phase-2 as well.
+///
+/// `rerun_phase2` is `true` when [`Phase2Basis::invalidates`] says the protocol version or the
+/// cost models changed since the transaction was admitted: Haskell's `reapplyTx` skips only
+/// the static predicates, and a Phase-2 verdict is not static across a boundary that changes
+/// what a script is evaluated against. Without it a transaction admitted under the old basis
+/// could be forged into a block as `is_valid = true` with a script that now fails.
+#[allow(clippy::too_many_arguments)]
+pub fn reapply_tx_for_mempool_with_phase2(
+    tx: &Transaction,
+    utxo_set: &dyn UtxoLookup,
+    params: &ProtocolParameters,
+    current_slot: u64,
+    tx_size: u64,
+    slot_config: Option<&SlotConfig>,
+    context: ValidationContext,
+    rerun_phase2: bool,
+) -> Result<(), Vec<ValidationError>> {
+    let _skip_phase2 = (!rerun_phase2).then(Phase2SkipGuard::new);
     validate_transaction_with_context(
         tx,
         utxo_set,
