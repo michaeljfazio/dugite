@@ -671,11 +671,56 @@ async fn a_background_snapshot_persists_the_chains_opcert_counters() {
 // The startup replay's tip guard and its trusted-catchup block-number check
 // ---------------------------------------------------------------------------
 
+/// Set in the child process [`run_in_trusted_catchup_child`] starts.
+const TRUSTED_CATCHUP_CHILD: &str = "DUGITE_STORED_HEADER_TESTS_TRUSTED_CATCHUP_CHILD";
+
+/// `DUGITE_TRUSTED_CATCHUP` is read from the process environment (and cached in
+/// a process-wide `OnceLock` by `trusted_catchup_enabled`), so a test that sets
+/// it with `set_var` turns header checking off for every later or concurrent
+/// test in the same process. Under `cargo test` (and so `cargo llvm-cov`) all of
+/// a binary's tests share one process, and the startup-replay tests in this file
+/// then saw their bad blocks applied; nextest hid that by running each test in
+/// its own process. So a trusted-catchup test runs its body in a child process
+/// of this test binary, the only process with the variable set.
+///
+/// Returns `true` in the child, which then runs the body. In the parent it runs
+/// the child, requires that exactly this one test ran and passed there, and
+/// returns `false`.
+fn run_in_trusted_catchup_child(test: &str) -> bool {
+    if std::env::var_os(TRUSTED_CATCHUP_CHILD).is_some() {
+        assert_eq!(
+            std::env::var("DUGITE_TRUSTED_CATCHUP").as_deref(),
+            Ok("1"),
+            "the child runs with trusted catchup on"
+        );
+        return true;
+    }
+    let name = format!("node::stored_header_tests::{test}");
+    let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([name.as_str(), "--exact", "--test-threads=1"])
+        .env(TRUSTED_CATCHUP_CHILD, "1")
+        .env("DUGITE_TRUSTED_CATCHUP", "1")
+        .output()
+        .expect("start the child test process");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("test result: ok. 1 passed;"),
+        "`{name}` must run and pass in the child ({}):\n{stdout}\n{stderr}",
+        out.status
+    );
+    false
+}
+
 /// Under `DUGITE_TRUSTED_CATCHUP` the header crypto is skipped but a stored
 /// block with an inflated number is still refused (the envelope's continuity).
 #[tokio::test(flavor = "multi_thread")]
 async fn trusted_catchup_replay_still_refuses_an_inflated_block_number() {
-    std::env::set_var("DUGITE_TRUSTED_CATCHUP", "1");
+    if !run_in_trusted_catchup_child(
+        "trusted_catchup_replay_still_refuses_an_inflated_block_number",
+    ) {
+        return;
+    }
     let (mut h, tip, _honest, stored) =
         restarted_with_stored_copy(false, |honest, _| honest.to_vec()).await;
     let inflated_position = stored.block_number().0 + 1 + 5;
@@ -727,7 +772,11 @@ async fn trusted_catchup_replay_still_refuses_an_inflated_block_number() {
 /// envelope and fails the ApplyOnly apply; its honest child then follows it.)
 #[tokio::test(flavor = "multi_thread")]
 async fn replay_stops_without_refusing_a_block_that_does_not_extend_the_ledger_tip() {
-    std::env::set_var("DUGITE_TRUSTED_CATCHUP", "1");
+    if !run_in_trusted_catchup_child(
+        "replay_stops_without_refusing_a_block_that_does_not_extend_the_ledger_tip",
+    ) {
+        return;
+    }
     let (mut h, _tip, _honest, retagged) =
         restarted_with_stored_copy(false, |honest, _| super::era_tag_tests::retag(honest, 6)).await;
     // An unpaired store: the volatile blocks go through ApplyOnly, whose failure
