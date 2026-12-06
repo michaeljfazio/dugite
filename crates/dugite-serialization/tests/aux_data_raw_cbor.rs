@@ -127,6 +127,7 @@ fn real_block_auxiliary_data_round_trips() {
         }
     }
     eprintln!("real aux data seen: {seen}");
+    assert!(seen > 0, "no real auxiliary data was reached");
 }
 
 /// A locally built auxiliary data (no `raw_cbor`) still gets the era's form.
