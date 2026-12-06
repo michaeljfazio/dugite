@@ -1027,10 +1027,19 @@ impl RewardEntry {
 /// ```
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FreeVars {
-    /// `fvAddrsRew`. `None` above PV6, where the prefilter short-circuits
-    /// (`Rewards.hs:315`) — capturing ~1.3M mainnet credentials into persisted
-    /// state for a set nothing reads would be pure cost.
-    pub addrs_rew: Option<std::collections::HashSet<Hash32>>,
+    /// `fvAddrsRew` — the registered reward accounts, frozen at the mark.
+    ///
+    /// Above PV6 nothing in the reward computation reads it (the prefilter
+    /// short-circuits, `Rewards.hs:315`), but the `Pulsing` arm of `nesRu`
+    /// reports it on the wire, so it is captured at the mark in every era. An
+    /// `Arc`, because `apply_block` compares the snapshot before and after
+    /// every block and a by-value set would be cloned each time: the clone is
+    /// then a pointer copy and the comparison a pointer check.
+    ///
+    /// `None` only when a snapshot written before the set was captured above
+    /// PV6 is restored inside the pulsing window: the set cannot be rebuilt
+    /// from the live accounts, and the `Pulsing` arm is not reported for it.
+    pub addrs_rew: Option<std::sync::Arc<std::collections::HashSet<Hash32>>>,
     /// `fvTotalStake` = `circulation es maxSupply` = `maxSupply - reserves`,
     /// read at the FREEZE instant, not at the boundary.
     ///
@@ -1224,7 +1233,12 @@ impl RewardFold {
     /// Freeze the work queue from the delegation map.
     pub fn new(delegations: &HashMap<Hash32, Hash28>) -> Self {
         let mut queue: Vec<Hash32> = delegations.keys().copied().collect();
-        queue.sort_unstable();
+        // `Ord (Credential Staking)`: every `ScriptHashObj` before every
+        // `KeyHashObj`, then by hash. A plain `Hash32` sort puts the type byte
+        // LAST, so a script credential would be folded after key credentials
+        // with a larger hash. Which credentials a pulse covers is unobservable
+        // in the result but is what the `Pulsing` arm of `nesRu` reports.
+        queue.sort_unstable_by_key(|c| (c.as_ref()[28] != 1, c.as_ref()[..28].to_vec()));
         RewardFold {
             queue,
             cursor: 0,
@@ -1246,6 +1260,16 @@ impl RewardFold {
     /// `done` — the balance is exhausted.
     pub fn is_done(&self) -> bool {
         self.cursor >= self.queue.len()
+    }
+
+    /// Credentials already folded, in fold order.
+    pub fn processed(&self) -> &[Hash32] {
+        &self.queue[..self.cursor]
+    }
+
+    /// The member entries the fold has produced for `cred` so far.
+    pub fn entries_of(&self, cred: &Hash32) -> Option<&[RewardEntryTriple]> {
+        self.acc.get(cred).map(Vec::as_slice)
     }
 
     /// Fold at most `n` more credentials. Returns how many were consumed.
@@ -1674,6 +1698,15 @@ mod frozen_total_stake {
 /// here so the trade-off is revisited then, rather than rediscovered.
 #[derive(Debug, Clone, Default)]
 pub struct InFlightFold {
+    /// Whether this process froze the pulser itself, at the mark, and has
+    /// pulsed it ever since.
+    ///
+    /// The fold is not persisted, so a restart or a rollback inside the
+    /// pulsing window rebuilds it at its first credential while the persisted
+    /// `rupd_snapshot` still says `Pulsing`. From then on the fold's position
+    /// is not the one cardano-node holds, and the `Pulsing` arm of `nesRu`
+    /// must not be reported from it. Never persisted, so `false` after either.
+    pub exact_from_mark: bool,
     /// `fvPoolRewardInfo` — built once at the mark from frozen inputs.
     pub table: HashMap<Hash28, PoolRewardInfo>,
     /// The pulser. `None` until the first pulse builds it.

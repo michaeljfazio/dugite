@@ -16197,6 +16197,68 @@ mod tests {
         assert_eq!(d.u64().unwrap(), 5, "utxosDonation");
     }
 
+    /// `nesRu` reports `Pulsing` as `array(1)[array(3)[0, RewardSnapShot(8), Pulser(4)]]`, one
+    /// element longer than `Complete`'s `array(2)`, through the real server and client.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ledger_state_reply_reports_a_pulsing_reward_update_over_the_real_server() {
+        use crate::node::n2c_query::types::{
+            NodeStateSnapshot, PossibleRewardUpdateSnapshot, PulsingRewardUpdateSnapshot,
+            RewardWireEntry,
+        };
+        let model = PulsingRewardUpdateSnapshot {
+            pulse_size: 3,
+            accum: vec![(
+                {
+                    let mut c = vec![0x11u8; 28];
+                    c.resize(32, 0);
+                    c
+                },
+                RewardWireEntry {
+                    is_member: true,
+                    pool_id: vec![0x44; 28],
+                    amount: 9,
+                },
+            )],
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (mut client, server) = connect_to_lsq_state(
+            dir.path(),
+            "pulsing",
+            NodeStateSnapshot {
+                era: 6,
+                possible_reward_update: PossibleRewardUpdateSnapshot::Pulsing(Box::new(model)),
+                ..Default::default()
+            },
+        )
+        .await;
+        let reply = client.query_debug_new_epoch_state().await.unwrap();
+        drop(client);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+
+        let mut d = minicbor::Decoder::new(&reply);
+        assert_eq!(d.array().unwrap(), Some(2));
+        assert_eq!(d.u8().unwrap(), 4);
+        assert_eq!(d.array().unwrap(), Some(1));
+        assert_eq!(d.array().unwrap(), Some(7), "NewEpochState");
+        for _ in 0..4 {
+            d.skip().unwrap(); // epoch, blocksBefore, blocksCurrent, EpochState
+        }
+        assert_eq!(d.array().unwrap(), Some(1), "SJust");
+        assert_eq!(d.array().unwrap(), Some(3), "Pulsing is array(3)");
+        assert_eq!(d.u8().unwrap(), 0, "sum tag 0");
+        assert_eq!(d.array().unwrap(), Some(8), "RewardSnapShot");
+        for _ in 0..8 {
+            d.skip().unwrap();
+        }
+        assert_eq!(d.array().unwrap(), Some(4), "Pulser");
+        assert_eq!(d.u64().unwrap(), 3, "pulse size");
+        d.skip().unwrap(); // FreeVars
+        d.skip().unwrap(); // balance
+        assert_eq!(d.array().unwrap(), Some(2), "RewardAns");
+        assert_eq!(d.map().unwrap(), Some(1), "accumRewardAns");
+    }
+
     /// The UTxO replies `dugite-cli`'s tests decode are this node's own N2C output.
     ///
     /// Each reply is produced end to end: real `TransactionOutput`s, decoded from wire bytes,

@@ -565,6 +565,140 @@ pub(crate) fn build_ledger_state_detail(
     }
 }
 
+/// `NonMyopic` as the query layer carries it: likelihoods in pool-id order (a key-ordered
+/// `VMap` upstream) and the reward pot.
+fn non_myopic_snapshot(
+    nm: &dugite_ledger::state::non_myopic::NonMyopic,
+) -> crate::node::n2c_query::types::NonMyopicSnapshot {
+    let mut likelihoods: Vec<(Vec<u8>, Vec<f32>)> = nm
+        .likelihoods
+        .iter()
+        .map(|(pool_id, l)| (pool_id.as_ref().to_vec(), l.0.clone()))
+        .collect();
+    likelihoods.sort_by(|a, b| a.0.cmp(&b.0));
+    crate::node::n2c_query::types::NonMyopicSnapshot {
+        likelihoods,
+        reward_pot: nm.reward_pot.0,
+    }
+}
+
+/// The `Pulsing` arm of `nesRu`, from the ledger's own pulser; `None` when the node cannot
+/// say what cardano-node would hold, in which case the caller falls back to `SNothing`.
+///
+/// Every term of the record is frozen when the pulser starts, at the 4k/f mark, and read
+/// here from the same frozen inputs the reward computation uses (`pulsing_wire_view`).
+/// The arm is withheld rather than guessed when the fold is not the one cardano-node holds:
+/// after a restart or a rollback inside the window, or for a snapshot written before the
+/// account set was kept above protocol version 6.
+///
+/// `poolPs` is the pool's `StakePoolSnapShot` in the `go` snapshot, which is the record
+/// `snap_go` already carries for `SnapShots`.
+fn build_pulsing_reward_update(
+    ls: &dugite_ledger::LedgerState,
+    snap_go: &crate::node::n2c_query::SnapshotStakeData,
+    security_param: u64,
+) -> Option<crate::node::n2c_query::types::PossibleRewardUpdateSnapshot> {
+    use crate::node::n2c_query::types::{
+        PossibleRewardUpdateSnapshot, PulsingPoolRewardInfo, PulsingRewardUpdateSnapshot,
+        RewardWireEntry,
+    };
+    use dugite_ledger::state::reward_pulser::PulsingRewUpdate;
+
+    let Some(PulsingRewUpdate::Pulsing(snap)) = ls.epochs.rupd_snapshot.as_ref() else {
+        return None;
+    };
+    let view = dugite_ledger::pulsing_wire_view(&ls.epochs, &ls.epochs.prev_d, security_param)?;
+    let addrs = snap.free_vars.addrs_rew.as_ref()?;
+
+    let entry = |e: &dugite_ledger::state::reward_pulser::RewardEntry| RewardWireEntry {
+        is_member: e.is_member,
+        pool_id: e.pool_id.as_ref().to_vec(),
+        amount: e.amount,
+    };
+    let to_i64 = |v: i128| i64::try_from(v).ok();
+
+    let mut pool_reward_info = Vec::with_capacity(view.pools.len());
+    for p in &view.pools {
+        let pool_ps = snap_go
+            .pool_entries
+            .iter()
+            .find(|e| e.pool_id.as_slice() == p.pool_id.as_ref())?
+            .clone();
+        pool_reward_info.push(PulsingPoolRewardInfo {
+            pool_id: p.pool_id.as_ref().to_vec(),
+            relative_stake: (to_i64(p.relative_stake.0)?, to_i64(p.relative_stake.1)?),
+            pot: to_i64(p.pot)?,
+            pool_ps,
+            blocks: p.blocks,
+            leader_amount: to_i64(p.leader_amount)?,
+        });
+    }
+
+    let mut leaders: Vec<(Vec<u8>, Vec<RewardWireEntry>)> = view
+        .leaders
+        .iter()
+        .map(|(cred, entries)| {
+            let mut wire: Vec<RewardWireEntry> = entries.iter().map(entry).collect();
+            sort_reward_wire_entries(&mut wire);
+            (cred.as_ref().to_vec(), wire)
+        })
+        .collect();
+    sort_reward_wire_credentials(&mut leaders);
+
+    let mut recent: std::collections::BTreeMap<Vec<u8>, Vec<RewardWireEntry>> = Default::default();
+    for (cred, e) in &view.recent {
+        recent
+            .entry(cred.as_ref().to_vec())
+            .or_default()
+            .push(entry(e));
+    }
+    let mut recent: Vec<_> = recent.into_iter().collect();
+    for (_, entries) in &mut recent {
+        sort_reward_wire_entries(entries);
+    }
+    sort_reward_wire_credentials(&mut recent);
+
+    Some(PossibleRewardUpdateSnapshot::Pulsing(Box::new(
+        PulsingRewardUpdateSnapshot {
+            fees: snap.fees.0,
+            rew_prot_ver: snap.protocol_version,
+            rew_non_myopic: non_myopic_snapshot(&snap.non_myopic),
+            delta_r1: snap.delta_r1.0,
+            r: snap.r.0,
+            delta_t1: snap.delta_t1.0,
+            likelihoods: {
+                let mut l: Vec<(Vec<u8>, Vec<f32>)> = snap
+                    .likelihoods
+                    .iter()
+                    .map(|(pool_id, l)| (pool_id.as_ref().to_vec(), l.0.clone()))
+                    .collect();
+                l.sort_by(|a, b| a.0.cmp(&b.0));
+                l
+            },
+            leaders,
+            pulse_size: view.pulse_size,
+            addrs_rew: addrs.iter().map(typed_hash32_to_credential).collect(),
+            total_stake: snap.free_vars.total_stake,
+            fv_prot_ver: snap.free_vars.prot_ver,
+            pool_reward_info,
+            balance: view
+                .balance
+                .iter()
+                .map(|(cred, stake, pool)| {
+                    let (t, h) = typed_hash32_to_credential(cred);
+                    (t, h, *stake, pool.as_ref().to_vec())
+                })
+                .collect(),
+            accum: view
+                .accum
+                .iter()
+                .map(|(cred, e)| (cred.as_ref().to_vec(), entry(e)))
+                .collect(),
+            recent,
+        },
+    )))
+}
+
 /// `GetFilteredDelegationsAndRewardAccounts` rows: one per registered account,
 /// each with its credential type from the typed key.
 pub(crate) fn build_stake_addresses(
@@ -1430,10 +1564,14 @@ impl Node {
                         },
                     ))
                 }
-                // `None` (SNothing) and `Some(Pulsing(_))` both report
-                // `SNothing` on the wire — see `PossibleRewardUpdateSnapshot`'s
-                // doc for why `Pulsing` is not modeled.
-                _ => crate::node::n2c_query::types::PossibleRewardUpdateSnapshot::SNothing,
+                // The pulser mid-fold. `None` (no pulser yet) is `SNothing`, and
+                // so is a `Pulsing` this node cannot report faithfully
+                // (`build_pulsing_reward_update` says when).
+                Some(dugite_ledger::state::reward_pulser::PulsingRewUpdate::Pulsing(_)) => {
+                    build_pulsing_reward_update(&ls, &snap_go, self.consensus.security_param)
+                        .unwrap_or_default()
+                }
+                None => crate::node::n2c_query::types::PossibleRewardUpdateSnapshot::SNothing,
             },
             constitution_url: ls
                 .gov
@@ -2641,6 +2779,129 @@ mod tests {
             )),
             hex::encode(want)
         );
+    }
+
+    /// A ledger holding a pulser frozen at the mark, with `go` carrying one pool and three
+    /// delegators and the fold built from it.
+    fn pulsing_ledger() -> LedgerState {
+        use dugite_ledger::state::reward_pulser::{
+            FreeVars, PulsingRewUpdate, RewardFold, RewardSnapShot,
+        };
+        use dugite_ledger::state::{PoolRegistration, StakeSnapshot};
+        use std::collections::{HashMap, HashSet};
+
+        let pool_id = Hash28::from_bytes([0x60; 28]);
+        let creds: Vec<Hash32> = (0..3u8)
+            .map(|i| Hash28::from_bytes([0x61 + i; 28]).to_hash32_padded())
+            .collect();
+        let delegations: HashMap<Hash32, Hash28> = creds.iter().map(|c| (*c, pool_id)).collect();
+        let stake: HashMap<Hash32, Lovelace> = creds
+            .iter()
+            .map(|c| (*c, Lovelace(1_000_000_000)))
+            .collect();
+        let mut reward_account = vec![0xe0u8];
+        reward_account.extend_from_slice(&[0x70; 28]);
+        let reg = PoolRegistration {
+            pool_id,
+            vrf_keyhash: Hash32::from_bytes([0xee; 32]),
+            pledge: Lovelace(0),
+            cost: Lovelace(0),
+            margin_numerator: 0,
+            margin_denominator: 1,
+            reward_account,
+            owners: vec![],
+            relays: vec![],
+            metadata_url: None,
+            metadata_hash: None,
+        };
+        let go = StakeSnapshot {
+            delegations: Arc::new(delegations.clone()),
+            pool_stake: [(pool_id, Lovelace(3_000_000_000))].into_iter().collect(),
+            pool_params: Arc::new([(pool_id, reg)].into_iter().collect()),
+            stake_distribution: Arc::new(stake),
+            ..StakeSnapshot::empty(EpochNo(10))
+        };
+        let params = ProtocolParameters::mainnet_defaults();
+        let mut ls = LedgerState::new(params.clone());
+        ls.epochs.snapshots.go = Some(go);
+        ls.epochs.snapshots.bprev_blocks_by_pool =
+            Arc::new([(pool_id, 10u64)].into_iter().collect());
+        ls.epochs.prev_protocol_params = params;
+        ls.epochs.prev_protocol_version_major = 11;
+        ls.epochs.rupd_fold.exact_from_mark = true;
+        ls.epochs.rupd_fold.fold = Some(RewardFold::new(&delegations));
+        ls.epochs.rupd_snapshot = Some(PulsingRewUpdate::Pulsing(Box::new(RewardSnapShot {
+            fees: Lovelace(7),
+            protocol_version: (11, 0),
+            non_myopic: Default::default(),
+            delta_r1: Lovelace(0),
+            r: Lovelace(1_000_000_000),
+            delta_t1: Lovelace(0),
+            likelihoods: HashMap::new(),
+            leaders: HashMap::new(),
+            free_vars: FreeVars {
+                addrs_rew: Some(Arc::new(creds.iter().copied().collect::<HashSet<_>>())),
+                total_stake: 10_000_000_000_000,
+                prot_ver: (11, 0),
+            },
+        })));
+        ls
+    }
+
+    /// The `Pulsing` arm is built from the ledger's frozen pulser: the go snapshot's own
+    /// record for `poolPs`, the frozen account set and total stake, the balance still to fold.
+    #[test]
+    fn pulsing_reward_update_is_read_from_the_ledgers_pulser() {
+        use crate::node::n2c_query::types::PossibleRewardUpdateSnapshot;
+        let ls = pulsing_ledger();
+        let pool_id = vec![0x60u8; 28];
+        let snap_go = crate::node::n2c_query::SnapshotStakeData {
+            stake_entries: vec![],
+            pool_entries: vec![crate::node::n2c_query::PoolSnapshotEntry {
+                pool_id: pool_id.clone(),
+                stake: 3_000_000_000,
+                ratio_num: 1,
+                ratio_den: 1,
+                vrf_keyhash: vec![0xee; 32],
+                margin_den: 1,
+                num_delegators: 3,
+                account_hash28: vec![0x70; 28],
+                ..Default::default()
+            }],
+        };
+        let Some(PossibleRewardUpdateSnapshot::Pulsing(p)) =
+            build_pulsing_reward_update(&ls, &snap_go, 1)
+        else {
+            panic!("a pulser this process froze is reported as Pulsing");
+        };
+        assert_eq!(
+            (p.fees, p.rew_prot_ver, p.total_stake),
+            (7, (11, 0), 10_000_000_000_000)
+        );
+        assert_eq!(p.addrs_rew.len(), 3, "fvAddrsRew is the frozen account set");
+        assert_eq!(p.balance.len(), 3, "nothing folded yet");
+        assert!(p
+            .balance
+            .iter()
+            .all(|b| b.2 == 1_000_000_000 && b.3 == pool_id));
+        assert_eq!(p.pool_reward_info.len(), 1);
+        assert_eq!(p.pool_reward_info[0].pool_ps, snap_go.pool_entries[0]);
+        assert_eq!(p.pool_reward_info[0].blocks, 10);
+        assert_eq!(p.pool_reward_info[0].relative_stake, (3, 10_000));
+        assert_eq!(
+            p.leaders.len(),
+            1,
+            "the pool's operator is owed a leader reward"
+        );
+        assert!(p.accum.is_empty() && p.recent.is_empty());
+
+        // A fold this process did not freeze is not reported.
+        let mut rebuilt = pulsing_ledger();
+        rebuilt.epochs.rupd_fold.exact_from_mark = false;
+        assert_eq!(build_pulsing_reward_update(&rebuilt, &snap_go, 1), None);
+        // Nor is a pool the go snapshot does not carry: the record would have to be invented.
+        let empty_go = crate::node::n2c_query::SnapshotStakeData::default();
+        assert_eq!(build_pulsing_reward_update(&ls, &empty_go, 1), None);
     }
 
     /// `build_ledger_state_detail` reads every field from the ledger rather than a

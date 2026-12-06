@@ -51,25 +51,16 @@ QUERY_NAME="ledger-state"
 # log-weights for both pools plus `rewardPotNM`, is byte-identical to
 # cardano-node's.
 #
-# The `possibleRewardUpdate` clause below is the replacement scaffolding, for
-# #1071 — a DIFFERENT field. `nesRu` is hardcoded `SNothing` because dugite has
-# no RUPD pulser: it computes the reward update inline at the boundary, so there
-# is genuinely no pending update to report. cardano-node populates it from
-# `4k/f` into each epoch until the boundary — 80 of 400 slots on this devnet, so
-# a point sample diverges ~1 run in 5. Every previous gate sampled outside that
-# window and recorded `ledger-state` as EQUAL; this is #977's `futurePParams`
-# shape, where the interesting state is an epoch PHASE.
-#
-# DELIBERATELY NARROW, and it must stay that way:
-#   * the PARENT path is still required to exist, so dropping the field
-#     entirely still fails;
-#   * every other path in `NewEpochState` — `esNonMyopic` included — is still
-#     compared strictly;
-#   * `ledger-state` is NOT in KNOWN_DIVERGENCES, which would suppress the whole
-#     query and mask any future unrelated regression in it.
-# Remove this clause the moment #1071 lands. It is scaffolding around a known
-# gap, not a statement that the field does not matter.
-PATHS_JQ='[paths | select(length <= 4) | select(all(.[]; type == "string")) | select(.[0] != "possibleRewardUpdate" or length == 1) | join(".")] | unique'
+# `nesRu` (`possibleRewardUpdate`) is compared like every other subtree. It used
+# to be excluded below its own key because dugite reported `SNothing` for the
+# whole epoch while cardano-node populates it from `4k/f` into each epoch until
+# the boundary, so a point sample diverged about one run in five (#1071). dugite
+# now reports `SNothing`, `Pulsing` and `Complete` from its own pulser, and
+# cardano-cli renders `Pulsing` as JSON null exactly like `SNothing`, so this
+# path set sees the `Complete` window on both sides and any disagreement about
+# when it opens. What the JSON cannot show is `Pulsing` itself; that is pinned
+# byte for byte against a captured cardano-node reply in the node's own tests.
+PATHS_JQ='[paths | select(length <= 4) | select(all(.[]; type == "string")) | join(".")] | unique'
 
 if [ "${PARITY_MODE:-exact}" = "skip" ]; then
     parity_record "$QUERY_NAME" "SKIP" "skip" "skip" "skip-mode"

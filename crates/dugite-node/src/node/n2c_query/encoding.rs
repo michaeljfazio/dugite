@@ -2612,6 +2612,28 @@ fn encode_relay_cbor(enc: &mut minicbor::Encoder<&mut Vec<u8>>, relay: &RelaySna
 
 // ─── SnapShot encoding ────────────────────────────────────────────────────────
 
+/// A `VMap (KeyHash StakePool) Likelihood`: pool id to an indefinite array of float32 log-weights.
+/// Shared by `likelihoodsNM` and the `Pulsing` arm's `rewLikelihoods`, which are the same type.
+fn encode_likelihood_map(
+    enc: &mut minicbor::Encoder<&mut Vec<u8>>,
+    likelihoods: &[(Vec<u8>, Vec<f32>)],
+) {
+    write_ledger_map(
+        enc,
+        likelihoods,
+        |a, b| cmp_key_hash(&a.0, &b.0),
+        |enc, (pool_id, weights)| {
+            enc.bytes(pool_id).ok();
+            // Indefinite array of float32 — NOT definite.
+            enc.begin_array().ok();
+            for w in weights {
+                enc.f32(*w).ok();
+            }
+            enc.end().ok();
+        },
+    );
+}
+
 /// Encode a single Cardano `SnapShot`.
 ///
 /// ```text
@@ -2707,20 +2729,7 @@ pub(crate) fn encode_non_myopic(
     // [0] likelihoodsNM — a `VMap`, written by `encodeVMap` =
     // `variableMapLenEncoding` (`Encoder.hs` L430-444, `EncCBOR.hs` L330-334;
     // `Shelley/PoolRank.hs` L231-250): definite up to 23 pools, `bf .. ff` above.
-    write_ledger_map(
-        enc,
-        &nm.likelihoods,
-        |a, b| cmp_key_hash(&a.0, &b.0),
-        |enc, (pool_id, weights)| {
-            enc.bytes(pool_id).ok();
-            // Indefinite array of float32 — NOT definite. See the doc comment.
-            enc.begin_array().ok();
-            for w in weights {
-                enc.f32(*w).ok();
-            }
-            enc.end().ok();
-        },
-    );
+    encode_likelihood_map(enc, &nm.likelihoods);
 
     // [1] rewardPotNM
     enc.u64(nm.reward_pot).ok();
@@ -2828,37 +2837,47 @@ pub(crate) fn encode_snap_shot(
     }
     for pe in pool_entries {
         enc.bytes(&pe.pool_id).ok();
-        enc.array(11).ok();
-        enc.u64(pe.stake).ok();
-        encode_rational(enc, pe.ratio_num, pe.ratio_den);
-        // spssSelfDelegatedOwners :: Set (KeyHash Staking) (`SnapShots.hs` L189, L286).
-        // `EncCBOR (Set a) = encodeSet encCBOR` (`EncCBOR.hs` L321-322), which at
-        // version >= 9 is tag 258 then `variableListLenEncoding`: a definite array up
-        // to 23 elements and an indefinite one (`9f .. ff`) above (`Encoder.hs`
-        // L458-491, cardano-ledger 95b369053fd3). A `Set` is written in key order.
-        let mut owners: Vec<&Vec<u8>> = pe.self_delegated_owners.iter().collect();
-        owners.sort();
-        enc.tag(minicbor::data::Tag::new(258)).ok();
-        let owners_indefinite = open_variable_array(enc, owners.len());
-        for o in owners {
-            enc.bytes(o).ok();
-        }
-        close_if_indefinite(enc, owners_indefinite);
-        enc.u64(pe.self_delegated_owners_stake).ok();
-        enc.bytes(&pe.vrf_keyhash).ok();
-        // spssBlsKey = SNothing: `encodeStrictMaybe` writes `encodeListLen 0`.
-        enc.array(0).ok();
-        enc.u64(pe.pledge).ok();
-        enc.u64(pe.cost).ok();
-        encode_rational(enc, pe.margin_num, pe.margin_den);
-        enc.u64(pe.num_delegators).ok();
-        enc.array(2).ok();
-        enc.u8(u8::from(pe.account_is_script)).ok();
-        enc.bytes(&pe.account_hash28).ok();
+        encode_stake_pool_snap_shot(enc, pe);
     }
     if pools_indefinite {
         enc.end().ok();
     }
+}
+
+/// `StakePoolSnapShot` — `array(11)`, cardano-ledger 95b369053fd3 `State/SnapShots.hs`
+/// L280-294. Shared by the `SnapShots` encoder and the `Pulsing` arm of `nesRu`, whose
+/// `poolPs` is the same record.
+fn encode_stake_pool_snap_shot(
+    enc: &mut minicbor::Encoder<&mut Vec<u8>>,
+    pe: &crate::node::n2c_query::types::PoolSnapshotEntry,
+) {
+    enc.array(11).ok();
+    enc.u64(pe.stake).ok();
+    encode_rational(enc, pe.ratio_num, pe.ratio_den);
+    // spssSelfDelegatedOwners :: Set (KeyHash Staking) (`SnapShots.hs` L189, L286).
+    // `EncCBOR (Set a) = encodeSet encCBOR` (`EncCBOR.hs` L321-322), which at
+    // version >= 9 is tag 258 then `variableListLenEncoding`: a definite array up
+    // to 23 elements and an indefinite one (`9f .. ff`) above (`Encoder.hs`
+    // L458-491, cardano-ledger 95b369053fd3). A `Set` is written in key order.
+    let mut owners: Vec<&Vec<u8>> = pe.self_delegated_owners.iter().collect();
+    owners.sort();
+    enc.tag(minicbor::data::Tag::new(258)).ok();
+    let owners_indefinite = open_variable_array(enc, owners.len());
+    for o in owners {
+        enc.bytes(o).ok();
+    }
+    close_if_indefinite(enc, owners_indefinite);
+    enc.u64(pe.self_delegated_owners_stake).ok();
+    enc.bytes(&pe.vrf_keyhash).ok();
+    // spssBlsKey = SNothing: `encodeStrictMaybe` writes `encodeListLen 0`.
+    enc.array(0).ok();
+    enc.u64(pe.pledge).ok();
+    enc.u64(pe.cost).ok();
+    encode_rational(enc, pe.margin_num, pe.margin_den);
+    enc.u64(pe.num_delegators).ok();
+    enc.array(2).ok();
+    enc.u8(u8::from(pe.account_is_script)).ok();
+    enc.bytes(&pe.account_hash28).ok();
 }
 
 /// `Rational` / `UnitInterval` = tag(30) array(2)[numerator, denominator].
@@ -3410,6 +3429,52 @@ fn open_tagged_set(enc: &mut minicbor::Encoder<&mut Vec<u8>>, len: usize) -> boo
     open_variable_array(enc, len)
 }
 
+/// `Reward` — `array(3)[rewardType (0 member, 1 leader), pool, amount]`
+/// (`Rewards.hs` `EncCBOR Reward`; `RewardType` is `0 | 1`).
+fn encode_reward(
+    enc: &mut minicbor::Encoder<&mut Vec<u8>>,
+    entry: &crate::node::n2c_query::types::RewardWireEntry,
+) {
+    enc.array(3).ok();
+    enc.u8(if entry.is_member { 0 } else { 1 }).ok();
+    enc.bytes(&entry.pool_id).ok();
+    enc.i64(entry.amount).ok();
+}
+
+/// A `Credential Staking` from the ledger's 32-byte typed hash: byte 28 is the
+/// credential type, bytes `0..28` the hash.
+fn encode_typed_credential(enc: &mut minicbor::Encoder<&mut Vec<u8>>, cred: &[u8]) {
+    debug_assert_eq!(cred.len(), 32, "a credential key must be a typed Hash32");
+    enc.array(2).ok();
+    enc.u8(cred[28]).ok();
+    enc.bytes(&cred[..28]).ok();
+}
+
+fn cmp_typed_credential(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    cmp_ledger_credential_parts(a[28], &a[..28], b[28], &b[..28])
+}
+
+/// `Map (Credential Staking) (Set Reward)` — `rs` of a `RewardUpdate`, `rewLeaders`
+/// and `recentRewardAns`. Neither the `Map` nor the `Set` has a bespoke encoder: both
+/// take the library's threshold-23 framing, and the `Set` is tag 258 at PV >= 9.
+fn encode_reward_set_map(
+    enc: &mut minicbor::Encoder<&mut Vec<u8>>,
+    entries: &[(Vec<u8>, Vec<crate::node::n2c_query::types::RewardWireEntry>)],
+) {
+    // Written in the order given: the callers hold the keys in `Credential`'s ledger order
+    // (`sort_reward_wire_credentials`).
+    let map_indef = open_variable_map(enc, entries.len());
+    for (cred, rewards) in entries {
+        encode_typed_credential(enc, cred);
+        let set_indef = open_tagged_set(enc, rewards.len());
+        for reward in rewards {
+            encode_reward(enc, reward);
+        }
+        close_if_indefinite(enc, set_indef);
+    }
+    close_if_indefinite(enc, map_indef);
+}
+
 /// `NewEpochState[4]` — `StrictMaybe PulsingRewUpdate` (#1071).
 ///
 /// ```haskell
@@ -3423,14 +3488,12 @@ fn open_tagged_set(enc: &mut minicbor::Encoder<&mut Vec<u8>>, len: usize) -> boo
 /// ```text
 /// SNothing              80                    array(0)
 /// SJust (Complete r)    81 82 01 85 ...       array(1)[ array(2)[1, RewardUpdate(5)] ]
+/// SJust (Pulsing s p)   81 83 00 88 ...       array(1)[ array(3)[0, RewardSnapShot(8), Pulser(4)] ]
 /// ```
 ///
-/// **`Pulsing` is not modeled** — see [`crate::node::n2c_query::types::PossibleRewardUpdateSnapshot`]
-/// for why, and note it means dugite still reports `SNothing` for the narrow
-/// `Pulsing` sub-window each epoch (the fold typically completes within a few
-/// dozen blocks of the `4k/f` mark and then stays `Complete` for the rest of
-/// the epoch, so this is a small and explicitly-scoped gap, not the whole of
-/// #1071's original ~20%-of-epoch divergence).
+/// See [`encode_pulsing_reward_update`] for the `Pulsing` arm and
+/// [`crate::node::n2c_query::types::PossibleRewardUpdateSnapshot`] for when the node
+/// reports `SNothing` instead.
 fn encode_possible_reward_update(
     enc: &mut minicbor::Encoder<&mut Vec<u8>>,
     ru: &crate::node::n2c_query::types::PossibleRewardUpdateSnapshot,
@@ -3458,39 +3521,104 @@ fn encode_possible_reward_update(
                                                                    // standard threshold-23 definite/indefinite framing (#938's exact
                                                                    // rule), and the inner `Set` ALSO gets tag(258) at PV>=9 — oracle-
                                                                    // verified against `encodeMap`/`encodeSet` directly (no analogy).
-            let rs_indef = open_variable_map(enc, ru.rs.len());
-            for (cred, entries) in &ru.rs {
-                // Credential = array(2)[disc, hash(28B)] — CDDL
-                // `credential = [0, addr_keyhash // 1, scripthash]`. `cred`
-                // is a 32-byte TYPED hash (`Credential::to_typed_hash32()`'s
-                // convention: byte 28 is 0 for a key credential, 1 for a
-                // script credential — the SAME 0/1 meaning as this wire
-                // discriminator, so no inversion is needed here; only the
-                // MAP's sort order inverts it, in `sort_reward_wire_credentials`).
-                // A real cardano-node 11.0.1 capture
-                // (`tests/fixtures/nesru/complete-nonzero.hex`) shows exactly
-                // this 2-element-array shape; a bare `bstr(32)` (what this
-                // encoder emitted before) is self-undecodable — cardano-cli
-                // expects an array here, not a byte string.
-                debug_assert_eq!(cred.len(), 32, "rs credential key must be a typed Hash32");
-                enc.array(2).ok();
-                enc.u8(cred[28]).ok();
-                enc.bytes(&cred[..28]).ok();
-                let set_indef = open_tagged_set(enc, entries.len());
-                for entry in entries {
-                    // Reward = array(3)[rewardType (0=Member,1=Leader), pool(28B), amount]
-                    enc.array(3).ok();
-                    enc.u8(if entry.is_member { 0 } else { 1 }).ok();
-                    enc.bytes(&entry.pool_id).ok();
-                    enc.i64(entry.amount).ok();
-                }
-                close_if_indefinite(enc, set_indef);
-            }
-            close_if_indefinite(enc, rs_indef);
+            encode_reward_set_map(enc, &ru.rs);
             enc.i64(clamp_delta_coin_i64(ru.delta_fee)).ok(); // deltaF — signed
             encode_non_myopic(enc, &ru.non_myopic);
         }
+        PossibleRewardUpdateSnapshot::Pulsing(p) => {
+            encode_pulsing_reward_update(enc, p);
+        }
     }
+}
+
+/// `SJust (Pulsing snap pulser)` — `array(1)[array(3)[0, RewardSnapShot, Pulser]]`.
+///
+/// cardano-ledger rev 95b369053fd3: `RewardUpdate.hs` L177-188 (`RewardSnapShot`, a
+/// `Rec` of eight fields), L221-236 (`FreeVars`, four), L330-332 (`Pulser`/`RSLP`, four),
+/// L98-99 (`RewardAns`, `array(2)`), L346-348 (`Sum Pulsing 0`); `Shelley/Rewards.hs`
+/// L260-269 (`PoolRewardInfo`, five) and `Rewards.hs` `LeaderOnlyReward`.
+///
+/// Checked against the `Pulsing` capture of a real cardano-node 11.0.1
+/// (`tests/fixtures/nesru/pulsing.hex`, whose pool snapshot lacks the BLS field this
+/// node writes, see `encode_stake_pool_snap_shot`).
+fn encode_pulsing_reward_update(
+    enc: &mut minicbor::Encoder<&mut Vec<u8>>,
+    p: &crate::node::n2c_query::types::PulsingRewardUpdateSnapshot,
+) {
+    enc.array(1).ok(); // SJust
+    enc.array(3).ok();
+    enc.u8(0).ok(); // Pulsing
+
+    // RewardSnapShot
+    enc.array(8).ok();
+    enc.u64(p.fees).ok();
+    enc.array(2).ok();
+    enc.u64(p.rew_prot_ver.0).ok();
+    enc.u64(p.rew_prot_ver.1).ok();
+    encode_non_myopic(enc, &p.rew_non_myopic);
+    enc.u64(p.delta_r1).ok();
+    enc.u64(p.r).ok();
+    enc.u64(p.delta_t1).ok();
+    encode_likelihood_map(enc, &p.likelihoods);
+    encode_reward_set_map(enc, &p.leaders);
+
+    // Pulser = RSLP pulseSize freeVars balance ans
+    enc.array(4).ok();
+    enc.u64(p.pulse_size).ok();
+    // FreeVars
+    enc.array(4).ok();
+    encode_credential_set(enc, &p.addrs_rew);
+    enc.i64(p.total_stake).ok();
+    enc.array(2).ok();
+    enc.u64(p.fv_prot_ver.0).ok();
+    enc.u64(p.fv_prot_ver.1).ok();
+    write_ledger_map(
+        enc,
+        &p.pool_reward_info,
+        |a, b| cmp_key_hash(&a.pool_id, &b.pool_id),
+        |enc, info| {
+            enc.bytes(&info.pool_id).ok();
+            enc.array(5).ok();
+            // poolRelativeStake: a `StakeShare` is its `Rational`.
+            enc.tag(minicbor::data::Tag::new(30)).ok();
+            enc.array(2).ok();
+            enc.i64(info.relative_stake.0).ok();
+            enc.i64(info.relative_stake.1).ok();
+            enc.i64(info.pot).ok();
+            encode_stake_pool_snap_shot(enc, &info.pool_ps);
+            enc.u64(info.blocks).ok();
+            // LeaderOnlyReward = array(2)[pool, amount]
+            enc.array(2).ok();
+            enc.bytes(&info.pool_id).ok();
+            enc.i64(info.leader_amount).ok();
+        },
+    );
+    // balance :: VMap Credential StakeWithDelegation = array(2)[stake, pool]
+    write_ledger_map(
+        enc,
+        &p.balance,
+        |a, b| cmp_ledger_credential_parts(a.0, &a.1, b.0, &b.1),
+        |enc, (cred_type, hash, stake, pool)| {
+            enc.array(2).ok();
+            enc.u8(*cred_type).ok();
+            enc.bytes(hash).ok();
+            enc.array(2).ok();
+            enc.u64(*stake).ok();
+            enc.bytes(pool).ok();
+        },
+    );
+    // RewardAns = array(2)[accumRewardAns :: Map Credential Reward, recentRewardAns :: RewardEvent]
+    enc.array(2).ok();
+    write_ledger_map(
+        enc,
+        &p.accum,
+        |a, b| cmp_typed_credential(&a.0, &b.0),
+        |enc, (cred, reward)| {
+            encode_typed_credential(enc, cred);
+            encode_reward(enc, reward);
+        },
+    );
+    encode_reward_set_map(enc, &p.recent);
 }
 
 /// `DeltaCoin`/`Integer` fits comfortably in `i64` for any real lovelace
@@ -3540,7 +3668,8 @@ fn encode_debug_new_epoch_state(
     //   [3] EpochState — array(4) [AccountState, LedgerState, SnapShots, NonMyopic]
     //   [4] StrictMaybe PulsingRewUpdate (#1071) — array(0) for SNothing;
     //       array(1)[array(2)[1, RewardUpdate(5)]] for SJust (Complete _).
-    //       `Pulsing` is not modeled — see `encode_possible_reward_update`.
+    //       `Pulsing` is `array(1)[array(3)[0, RewardSnapShot, Pulser]]` — see
+    //       `encode_pulsing_reward_update`.
     //   [5] PoolDistr — array(2)[Map<pool_id_28B, IndividualPoolStake>, total_active_stake]
     //   [6] StashedAVVMAddresses — CBOR `null` in every post-Shelley era (`()`, `encodeNull`)
     //
@@ -9938,5 +10067,501 @@ mod ledger_order_tests {
             cred_keys(&mut dec, 1),
             vec![(1, 0x02), (0, 0x01), (0, 0x02), (0, 0x03)]
         );
+    }
+}
+
+/// The `LedgerState` parts of a real cardano-node 11.2.2 `NewEpochState` (a devnet at epoch
+/// 4, 20 registered accounts delegating to one pool), re-encoded by this node's own
+/// encoders and compared byte for byte.
+///
+/// The fixture is an oracle reply, not something this node produced: the accounts map, the
+/// eleven-field `StakePoolState`, the instant-stake map and the deposit pot are decoded
+/// into the structures `build_ledger_state_detail` fills, written back out, and must equal
+/// the bytes cardano-node sent.
+#[cfg(test)]
+mod ledger_state_golden_tests {
+    use super::*;
+    use crate::node::n2c_query::types::{
+        LedgerAccountEntry, LedgerStakePoolState, PoolParamsSnapshot,
+    };
+
+    const FIXTURE: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../dugite-serialization/tests/fixtures/",
+        "cardano_node_11_2_2_devnet_epoch4_new_epoch_state.cbor"
+    );
+
+    fn range(d: &mut minicbor::Decoder<'_>) -> std::ops::Range<usize> {
+        let start = d.position();
+        d.skip().unwrap();
+        start..d.position()
+    }
+
+    struct Slices {
+        stake_pools: std::ops::Range<usize>,
+        accounts: std::ops::Range<usize>,
+        instant_stake: std::ops::Range<usize>,
+        deposited: u64,
+    }
+
+    fn locate(bytes: &[u8]) -> Slices {
+        let mut d = minicbor::Decoder::new(bytes);
+        assert_eq!(d.array().unwrap(), Some(7));
+        for _ in 0..3 {
+            d.skip().unwrap();
+        }
+        assert_eq!(d.array().unwrap(), Some(4)); // EpochState
+        d.skip().unwrap();
+        assert_eq!(d.array().unwrap(), Some(2)); // LedgerState
+        assert_eq!(d.array().unwrap(), Some(3)); // CertState
+        d.skip().unwrap(); // VState
+        assert_eq!(d.array().unwrap(), Some(4)); // PState
+        d.skip().unwrap(); // psVRFKeyHashes
+        let stake_pools = range(&mut d);
+        d.skip().unwrap();
+        d.skip().unwrap();
+        assert_eq!(d.array().unwrap(), Some(4)); // DState
+        let accounts = range(&mut d);
+        for _ in 0..3 {
+            d.skip().unwrap();
+        }
+        assert_eq!(d.array().unwrap(), Some(6)); // UTxOState
+        d.skip().unwrap();
+        let deposited = d.u64().unwrap();
+        d.skip().unwrap();
+        d.skip().unwrap();
+        let instant_stake = range(&mut d);
+        Slices {
+            stake_pools,
+            accounts,
+            instant_stake,
+            deposited,
+        }
+    }
+
+    fn credential(d: &mut minicbor::Decoder<'_>) -> (u8, Vec<u8>) {
+        assert_eq!(d.array().unwrap(), Some(2));
+        (d.u8().unwrap(), d.bytes().unwrap().to_vec())
+    }
+
+    fn set_of<T>(
+        d: &mut minicbor::Decoder<'_>,
+        mut read: impl FnMut(&mut minicbor::Decoder<'_>) -> T,
+    ) -> Vec<T> {
+        assert_eq!(d.tag().unwrap().as_u64(), 258);
+        let n = d.array().unwrap().expect("definite set");
+        (0..n).map(|_| read(d)).collect()
+    }
+
+    fn decode_accounts(bytes: &[u8]) -> Vec<LedgerAccountEntry> {
+        let mut d = minicbor::Decoder::new(bytes);
+        let n = d.map().unwrap().unwrap();
+        (0..n)
+            .map(|_| {
+                let (credential_type, credential_hash) = credential(&mut d);
+                assert_eq!(d.array().unwrap(), Some(4));
+                let balance = d.u64().unwrap();
+                let deposit = d.u64().unwrap();
+                let pool = if d.datatype().unwrap() == minicbor::data::Type::Null {
+                    d.null().unwrap();
+                    None
+                } else {
+                    Some(d.bytes().unwrap().to_vec())
+                };
+                assert_eq!(d.datatype().unwrap(), minicbor::data::Type::Null);
+                d.null().unwrap();
+                LedgerAccountEntry {
+                    credential_type,
+                    credential_hash,
+                    balance,
+                    deposit,
+                    pool,
+                    drep: None,
+                }
+            })
+            .collect()
+    }
+
+    fn decode_stake_pools(bytes: &[u8]) -> Vec<LedgerStakePoolState> {
+        let mut d = minicbor::Decoder::new(bytes);
+        let n = d.map().unwrap().unwrap();
+        (0..n)
+            .map(|_| {
+                let pool_id = d.bytes().unwrap().to_vec();
+                assert_eq!(d.array().unwrap(), Some(11), "StakePoolState");
+                let vrf_keyhash = d.bytes().unwrap().to_vec();
+                assert_eq!(d.array().unwrap(), Some(0), "spsBlsKey");
+                let pledge = d.u64().unwrap();
+                let cost = d.u64().unwrap();
+                assert_eq!(d.tag().unwrap().as_u64(), 30);
+                assert_eq!(d.array().unwrap(), Some(2));
+                let (margin_num, margin_den) = (d.u64().unwrap(), d.u64().unwrap());
+                let (script, account) = credential(&mut d);
+                let mut reward_account = vec![if script == 1 { 0xf0 } else { 0xe0 }];
+                reward_account.extend(account);
+                let owners = set_of(&mut d, |d| d.bytes().unwrap().to_vec());
+                assert_eq!(d.array().unwrap(), Some(0), "no relays in the fixture");
+                assert_eq!(d.array().unwrap(), Some(0), "no metadata in the fixture");
+                let deposit = d.u64().unwrap();
+                let delegators = set_of(&mut d, credential);
+                LedgerStakePoolState {
+                    params: PoolParamsSnapshot {
+                        pool_id,
+                        vrf_keyhash,
+                        pledge,
+                        cost,
+                        margin_num,
+                        margin_den,
+                        reward_account,
+                        owners,
+                        relays: vec![],
+                        metadata_url: None,
+                        metadata_hash: None,
+                    },
+                    deposit,
+                    delegators,
+                }
+            })
+            .collect()
+    }
+
+    fn decode_instant_stake(bytes: &[u8]) -> Vec<(u8, Vec<u8>, u64)> {
+        let mut d = minicbor::Decoder::new(bytes);
+        let n = d.map().unwrap().unwrap();
+        (0..n)
+            .map(|_| {
+                let (t, h) = credential(&mut d);
+                (t, h, d.u64().unwrap())
+            })
+            .collect()
+    }
+
+    fn encoded(f: impl FnOnce(&mut minicbor::Encoder<&mut Vec<u8>>)) -> Vec<u8> {
+        let mut buf = Vec::new();
+        f(&mut minicbor::Encoder::new(&mut buf));
+        buf
+    }
+
+    #[test]
+    fn accounts_stake_pools_and_instant_stake_match_cardano_node_byte_for_byte() {
+        let bytes = std::fs::read(FIXTURE).unwrap();
+        let s = locate(&bytes);
+
+        let accounts = decode_accounts(&bytes[s.accounts.clone()]);
+        assert_eq!(accounts.len(), 20, "the devnet registered 20 accounts");
+        assert_eq!(
+            encoded(|e| encode_accounts(e, &accounts)),
+            &bytes[s.accounts.clone()],
+            "dsAccounts"
+        );
+
+        let pools = decode_stake_pools(&bytes[s.stake_pools.clone()]);
+        assert_eq!(pools.len(), 1);
+        assert_eq!(pools[0].delegators.len(), 20);
+        assert_eq!(
+            encoded(|e| encode_stake_pool_states(e, &pools)),
+            &bytes[s.stake_pools.clone()],
+            "psStakePools"
+        );
+
+        let stake = decode_instant_stake(&bytes[s.instant_stake.clone()]);
+        assert_eq!(stake.len(), 20);
+        assert_eq!(
+            encoded(|e| encode_instant_stake(e, &stake)),
+            &bytes[s.instant_stake.clone()],
+            "utxosInstantStake"
+        );
+
+        // `utxosDeposited` is 20 key deposits and one pool deposit.
+        let key_deposits: u64 = accounts.iter().map(|a| a.deposit).sum();
+        assert_eq!(s.deposited, key_deposits + pools[0].deposit);
+    }
+}
+
+/// The `Pulsing` arm of `nesRu`, against a capture of a real cardano-node 11.0.1
+/// (`tests/fixtures/nesru/pulsing.hex`, taken mid-fold on a devnet: 2 pools, 19 credentials
+/// still to fold, 140 registered accounts).
+///
+/// The capture is decoded into [`PulsingRewardUpdateSnapshot`], written back out by this
+/// node's encoder and compared byte for byte. One difference is expected and is the only
+/// one allowed: 11.0.1 writes a `StakePoolSnapShot` with ten fields and this node writes
+/// the eleven of the pinned ledger (`spssBlsKey`, `array(0)` after the VRF hash), so the
+/// capture's `poolPs` is widened before the comparison.
+#[cfg(test)]
+mod pulsing_golden_tests {
+    use super::*;
+    use crate::node::n2c_query::types::{
+        NonMyopicSnapshot, PoolSnapshotEntry, PossibleRewardUpdateSnapshot, PulsingPoolRewardInfo,
+        PulsingRewardUpdateSnapshot, RewardWireEntry,
+    };
+
+    const FIXTURE: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/fixtures/nesru/pulsing.hex"
+    );
+
+    /// The ledger's typed `Hash32` key: the hash, the credential type, zero padding.
+    fn typed(t: u8, h: &[u8]) -> Vec<u8> {
+        let mut v = h.to_vec();
+        v.push(t);
+        v.resize(32, 0);
+        v
+    }
+
+    fn credential(d: &mut minicbor::Decoder<'_>) -> (u8, Vec<u8>) {
+        assert_eq!(d.array().unwrap(), Some(2));
+        (d.u8().unwrap(), d.bytes().unwrap().to_vec())
+    }
+
+    fn reward(d: &mut minicbor::Decoder<'_>) -> RewardWireEntry {
+        assert_eq!(d.array().unwrap(), Some(3));
+        RewardWireEntry {
+            is_member: d.u8().unwrap() == 0,
+            pool_id: d.bytes().unwrap().to_vec(),
+            amount: d.i64().unwrap(),
+        }
+    }
+
+    fn reward_set(d: &mut minicbor::Decoder<'_>) -> Vec<RewardWireEntry> {
+        assert_eq!(d.tag().unwrap().as_u64(), 258);
+        let n = d.array().unwrap().unwrap();
+        (0..n).map(|_| reward(d)).collect()
+    }
+
+    fn map_len(d: &mut minicbor::Decoder<'_>) -> u64 {
+        d.map().unwrap().expect("definite map")
+    }
+
+    fn rational(d: &mut minicbor::Decoder<'_>) -> (i64, i64) {
+        assert_eq!(d.tag().unwrap().as_u64(), 30);
+        assert_eq!(d.array().unwrap(), Some(2));
+        (d.i64().unwrap(), d.i64().unwrap())
+    }
+
+    fn non_myopic(d: &mut minicbor::Decoder<'_>) -> NonMyopicSnapshot {
+        assert_eq!(d.array().unwrap(), Some(2));
+        let n = map_len(d);
+        assert_eq!(n, 0, "the capture's rewNonMyopic has no likelihoods");
+        NonMyopicSnapshot {
+            likelihoods: vec![],
+            reward_pot: d.u64().unwrap(),
+        }
+    }
+
+    /// `poolPs` of the 11.0.1 capture: ten fields, no `spssBlsKey`.
+    fn pool_ps(d: &mut minicbor::Decoder<'_>, pool_id: &[u8]) -> PoolSnapshotEntry {
+        assert_eq!(d.array().unwrap(), Some(10));
+        let stake = d.u64().unwrap();
+        let (ratio_num, ratio_den) = {
+            let (n, den) = rational(d);
+            (n as u64, den as u64)
+        };
+        assert_eq!(d.tag().unwrap().as_u64(), 258);
+        let n = d.array().unwrap().unwrap();
+        let self_delegated_owners = (0..n).map(|_| d.bytes().unwrap().to_vec()).collect();
+        let self_delegated_owners_stake = d.u64().unwrap();
+        let vrf_keyhash = d.bytes().unwrap().to_vec();
+        let pledge = d.u64().unwrap();
+        let cost = d.u64().unwrap();
+        let (margin_num, margin_den) = {
+            let (n, den) = rational(d);
+            (n as u64, den as u64)
+        };
+        let num_delegators = d.u64().unwrap();
+        let (t, account_hash28) = credential(d);
+        PoolSnapshotEntry {
+            pool_id: pool_id.to_vec(),
+            stake,
+            ratio_num,
+            ratio_den,
+            self_delegated_owners,
+            self_delegated_owners_stake,
+            vrf_keyhash,
+            pledge,
+            cost,
+            margin_num,
+            margin_den,
+            num_delegators,
+            account_is_script: t == 1,
+            account_hash28,
+        }
+    }
+
+    fn decode(bytes: &[u8]) -> PulsingRewardUpdateSnapshot {
+        let mut d = minicbor::Decoder::new(bytes);
+        assert_eq!(d.array().unwrap(), Some(1), "SJust");
+        assert_eq!(d.array().unwrap(), Some(3), "Pulsing is array(3)");
+        assert_eq!(d.u8().unwrap(), 0, "Pulsing is sum tag 0");
+        // RewardSnapShot
+        assert_eq!(d.array().unwrap(), Some(8));
+        let fees = d.u64().unwrap();
+        assert_eq!(d.array().unwrap(), Some(2));
+        let rew_prot_ver = (d.u64().unwrap(), d.u64().unwrap());
+        let rew_non_myopic = non_myopic(&mut d);
+        let (delta_r1, r, delta_t1) = (d.u64().unwrap(), d.u64().unwrap(), d.u64().unwrap());
+        let likelihoods = (0..map_len(&mut d))
+            .map(|_| {
+                let pool = d.bytes().unwrap().to_vec();
+                let mut w = Vec::new();
+                assert_eq!(d.array().unwrap(), None, "a Likelihood is indefinite");
+                while d.datatype().unwrap() != minicbor::data::Type::Break {
+                    w.push(d.f32().unwrap());
+                }
+                d.skip().unwrap();
+                (pool, w)
+            })
+            .collect();
+        let leaders = (0..map_len(&mut d))
+            .map(|_| {
+                let (t, h) = credential(&mut d);
+                (typed(t, &h), reward_set(&mut d))
+            })
+            .collect();
+        // Pulser
+        assert_eq!(d.array().unwrap(), Some(4));
+        let pulse_size = d.u64().unwrap();
+        assert_eq!(d.array().unwrap(), Some(4), "FreeVars");
+        assert_eq!(d.tag().unwrap().as_u64(), 258);
+        let mut addrs_rew = Vec::new();
+        assert_eq!(
+            d.array().unwrap(),
+            None,
+            "fvAddrsRew is indefinite above 23"
+        );
+        while d.datatype().unwrap() != minicbor::data::Type::Break {
+            addrs_rew.push(credential(&mut d));
+        }
+        d.skip().unwrap();
+        let total_stake = d.i64().unwrap();
+        assert_eq!(d.array().unwrap(), Some(2));
+        let fv_prot_ver = (d.u64().unwrap(), d.u64().unwrap());
+        let pool_reward_info = (0..map_len(&mut d))
+            .map(|_| {
+                let pool_id = d.bytes().unwrap().to_vec();
+                assert_eq!(d.array().unwrap(), Some(5));
+                let relative_stake = rational(&mut d);
+                let pot = d.i64().unwrap();
+                let ps = pool_ps(&mut d, &pool_id);
+                let blocks = d.u64().unwrap();
+                assert_eq!(d.array().unwrap(), Some(2));
+                assert_eq!(d.bytes().unwrap(), &pool_id[..], "LeaderOnlyReward's pool");
+                PulsingPoolRewardInfo {
+                    pool_id,
+                    relative_stake,
+                    pot,
+                    pool_ps: ps,
+                    blocks,
+                    leader_amount: d.i64().unwrap(),
+                }
+            })
+            .collect();
+        let balance = (0..map_len(&mut d))
+            .map(|_| {
+                let (t, h) = credential(&mut d);
+                assert_eq!(d.array().unwrap(), Some(2));
+                (t, h, d.u64().unwrap(), d.bytes().unwrap().to_vec())
+            })
+            .collect();
+        assert_eq!(d.array().unwrap(), Some(2), "RewardAns");
+        let accum = (0..map_len(&mut d))
+            .map(|_| {
+                let (t, h) = credential(&mut d);
+                (typed(t, &h), reward(&mut d))
+            })
+            .collect();
+        let recent = (0..map_len(&mut d))
+            .map(|_| {
+                let (t, h) = credential(&mut d);
+                (typed(t, &h), reward_set(&mut d))
+            })
+            .collect();
+        assert_eq!(d.position(), bytes.len(), "the whole capture was read");
+        PulsingRewardUpdateSnapshot {
+            fees,
+            rew_prot_ver,
+            rew_non_myopic,
+            delta_r1,
+            r,
+            delta_t1,
+            likelihoods,
+            leaders,
+            pulse_size,
+            addrs_rew,
+            total_stake,
+            fv_prot_ver,
+            pool_reward_info,
+            balance,
+            accum,
+            recent,
+        }
+    }
+
+    /// The capture with each `poolPs` widened from ten fields to the pinned eleven.
+    fn widened(bytes: &[u8]) -> Vec<u8> {
+        // `poolPs` is `8a <stake> <ratio> <owners> <ownersStake> 58 20 <vrf 32> ..`; find
+        // each by walking the capture's pool map the way `decode` does.
+        let mut d = minicbor::Decoder::new(bytes);
+        d.array().unwrap();
+        d.array().unwrap();
+        d.u8().unwrap();
+        d.skip().unwrap(); // RewardSnapShot
+        d.array().unwrap(); // Pulser
+        d.skip().unwrap(); // pulse size
+        d.array().unwrap(); // FreeVars
+        d.skip().unwrap(); // fvAddrsRew
+        d.skip().unwrap(); // fvTotalStake
+        d.skip().unwrap(); // fvProtVer
+        let mut out = Vec::new();
+        let mut copied = 0;
+        for _ in 0..map_len(&mut d) {
+            d.skip().unwrap(); // pool id
+            d.array().unwrap();
+            d.skip().unwrap(); // relative stake
+            d.skip().unwrap(); // pot
+            let start = d.position();
+            assert_eq!(d.array().unwrap(), Some(10));
+            for _ in 0..4 {
+                d.skip().unwrap(); // stake, ratio, owners, ownersStake
+            }
+            d.skip().unwrap(); // vrf
+            let after_vrf = d.position();
+            out.extend_from_slice(&bytes[copied..start]);
+            out.push(0x8b); // array(11)
+            out.extend_from_slice(&bytes[start + 1..after_vrf]);
+            out.push(0x80); // spssBlsKey = SNothing
+            copied = after_vrf;
+            for _ in 0..6 {
+                d.skip().unwrap();
+            }
+            d.skip().unwrap(); // blocks
+            d.skip().unwrap(); // leader reward
+        }
+        out.extend_from_slice(&bytes[copied..]);
+        out
+    }
+
+    fn fixture() -> Vec<u8> {
+        hex::decode(std::fs::read_to_string(FIXTURE).unwrap().trim()).unwrap()
+    }
+
+    #[test]
+    fn pulsing_arm_matches_cardano_node_byte_for_byte() {
+        let bytes = fixture();
+        let model = decode(&bytes);
+        // Guard against a vacuous pass: the capture really is mid-fold.
+        assert_eq!(model.pool_reward_info.len(), 1);
+        assert_eq!(model.likelihoods.len(), 2);
+        assert_eq!(model.balance.len(), 19);
+        assert_eq!(model.addrs_rew.len(), 140);
+        assert_eq!(model.accum.len(), 1);
+        assert_eq!(model.recent.len(), 1);
+        assert_eq!(model.pulse_size, 1);
+
+        let mut buf = Vec::new();
+        encode_possible_reward_update(
+            &mut minicbor::Encoder::new(&mut buf),
+            &PossibleRewardUpdateSnapshot::Pulsing(Box::new(model)),
+        );
+        assert_eq!(hex::encode(&buf), hex::encode(widened(&bytes)));
     }
 }

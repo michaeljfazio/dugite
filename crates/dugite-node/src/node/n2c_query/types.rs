@@ -501,25 +501,84 @@ pub struct NonMyopicSnapshot {
 /// `SNothing` -> `array(0)`; `SJust (Complete r)` -> `array(1)[array(2)[1, r]]`,
 /// pinned against `tests/fixtures/nesru/complete-nonzero.hex`.
 ///
-/// **`Pulsing` is deliberately NOT modeled.** Its payload (`Pulser =
-/// array(4)[pulseSize, FreeVars, balance, RewardAns]`) needs a per-pool
-/// `StakePoolSnapShot` (a DIFFERENT, 10-field record from `PoolParams`),
-/// `StakeWithDelegation`-keyed `balance`, and `Reward`-typed `RewardAns`
-/// entries — none of which dugite currently computes or stores anywhere,
-/// live or persisted. Fabricating plausible-looking bytes for it would be
-/// the #1057/#1067 mistake (a guessed shape reaching the wire) rather than
-/// the honest gap dugite reports today; reporting `SNothing` during the
-/// `Pulsing` sub-window is a smaller, explicit, and named simplification —
-/// see the doc on `encode_debug_new_epoch_state`'s `[4]` arm.
+/// `SJust (Pulsing s p)` -> `array(1)[array(3)[0, RewardSnapShot(8), Pulser(4)]]`, pinned
+/// against `tests/fixtures/nesru/pulsing.hex`. It is built from the ledger's own pulser
+/// (`dugite_ledger::pulsing_wire_view`), whose every term is frozen at the mark.
+///
+/// `SNothing` is also what is reported when the node cannot say what cardano-node holds:
+/// a pulser rebuilt after a restart or a rollback inside the window (the fold's position
+/// is then not cardano-node's), a snapshot restored from before the account set was kept
+/// above protocol version 6, or a pool the `go` snapshot does not carry. Emitting a
+/// guessed `Pulsing` there would be a confident wrong answer where `SNothing` is an honest
+/// one.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub enum PossibleRewardUpdateSnapshot {
-    /// `SNothing` — no pulser for the epoch in progress, OR the pulser is
-    /// still `Pulsing` (see the type doc for why that case is folded in here
-    /// rather than modeled).
+    /// `SNothing` — no pulser for the epoch in progress, or one this node cannot
+    /// report faithfully (see the type doc).
     #[default]
     SNothing,
     /// `SJust (Complete ru)` — the completed `RewardUpdate`.
     Complete(Box<CompletedRewardUpdateSnapshot>),
+    /// `SJust (Pulsing snap pulser)` — the pulser as it stands mid-fold.
+    Pulsing(Box<PulsingRewardUpdateSnapshot>),
+}
+
+/// One pool of `fvPoolRewardInfo` (cardano-ledger 95b369053fd3,
+/// `Shelley/Rewards.hs` L242-269): `array(5)[poolRelativeStake, poolPot, poolPs,
+/// poolBlocks, poolLeaderReward]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PulsingPoolRewardInfo {
+    pub pool_id: Vec<u8>,
+    /// `poolRelativeStake`, in lowest terms; the numerator is signed because
+    /// `totalStake` is.
+    pub relative_stake: (i64, i64),
+    /// `poolPot` — a `Coin`.
+    pub pot: i64,
+    /// `poolPs` — the pool's `StakePoolSnapShot` in the `go` snapshot.
+    pub pool_ps: PoolSnapshotEntry,
+    /// `poolBlocks`.
+    pub blocks: u64,
+    /// `LeaderOnlyReward`'s amount; its pool is `pool_id`.
+    pub leader_amount: i64,
+}
+
+/// The `Pulsing` arm of `nesRu`:
+/// `array(3)[0, RewardSnapShot, Pulser]` — one element more than `Complete`'s
+/// `array(2)`.
+///
+/// ```haskell
+/// RewardSnapShot = array(8)[rewFees, rewProtocolVersion, rewNonMyopic, rewDeltaR1,
+///                           rewR, rewDeltaT1, rewLikelihoods, rewLeaders]
+/// Pulser         = array(4)[pulseSize, FreeVars, balance, RewardAns]
+/// FreeVars       = array(4)[fvAddrsRew, fvTotalStake, fvProtVer, fvPoolRewardInfo]
+/// RewardAns      = array(2)[accumRewardAns, recentRewardAns]
+/// ```
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PulsingRewardUpdateSnapshot {
+    pub fees: u64,
+    pub rew_prot_ver: (u64, u64),
+    /// `rewNonMyopic` — `esNonMyopic` as it stood when the pulser started.
+    pub rew_non_myopic: NonMyopicSnapshot,
+    pub delta_r1: u64,
+    pub r: u64,
+    pub delta_t1: u64,
+    /// `rewLikelihoods`: `(pool_id, log-weights)`.
+    pub likelihoods: Vec<(Vec<u8>, Vec<f32>)>,
+    /// `rewLeaders`, keyed like [`CompletedRewardUpdateSnapshot::rs`].
+    pub leaders: Vec<(Vec<u8>, Vec<RewardWireEntry>)>,
+    pub pulse_size: u64,
+    /// `fvAddrsRew`: `(credential_type, credential_hash)`.
+    pub addrs_rew: Vec<(u8, Vec<u8>)>,
+    /// `fvTotalStake` — a `Coin`.
+    pub total_stake: i64,
+    pub fv_prot_ver: (u64, u64),
+    pub pool_reward_info: Vec<PulsingPoolRewardInfo>,
+    /// `balance`: `(credential_type, credential_hash, stake, pool_id)`.
+    pub balance: Vec<(u8, Vec<u8>, u64, Vec<u8>)>,
+    /// `accumRewardAns`: one member `Reward` per credential (typed hash key).
+    pub accum: Vec<(Vec<u8>, RewardWireEntry)>,
+    /// `recentRewardAns`: the last pulse's `Set Reward` per credential.
+    pub recent: Vec<(Vec<u8>, Vec<RewardWireEntry>)>,
 }
 
 /// Haskell `RewardUpdate` — the payload of `PossibleRewardUpdateSnapshot::Complete`.
@@ -593,7 +652,7 @@ pub struct RewardWireEntry {
 /// Field order and types were established by proxying the running cardano-node's own
 /// N2C socket and matching each CBOR position against the field NAMES in the JSON
 /// cardano-cli renders from the same reply — see `encode_snap_shot` for the table.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct PoolSnapshotEntry {
     /// Pool id (28B) — the map key.
     pub pool_id: Vec<u8>,

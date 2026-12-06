@@ -403,12 +403,12 @@ pub fn populated_ledger_state() -> LedgerState {
                 m
             },
             free_vars: crate::state::reward_pulser::FreeVars {
-                addrs_rew: Some({
+                addrs_rew: Some(std::sync::Arc::new({
                     let mut s = HashSet::new();
                     s.insert(h32(0x10));
                     s.insert(h32(0x1a));
                     s
-                }),
+                })),
                 total_stake: 31_112_484_745_368_612,
                 prot_ver: (10, 0),
             },
