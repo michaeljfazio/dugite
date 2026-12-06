@@ -1384,13 +1384,7 @@ impl Node {
             vote_delegatees,
             drep_delegations,
             era_summaries: self.build_era_summaries(&ls, &eh),
-            known_era_transition: eh.to_era_summary_exports().last().and_then(|e| {
-                e.end.as_ref().map(|b| super::n2c_query::EraBound {
-                    slot: b.slot,
-                    epoch: b.epoch,
-                    time_pico: b.time_pico,
-                })
-            }),
+            known_era_transition: known_era_transition(&eh),
             active_slots_coeff_num: self.shelley_genesis.as_ref().map_or(1, |g| {
                 let (n, _) = float_to_rational(g.active_slots_coeff);
                 n
@@ -1603,6 +1597,24 @@ pub(crate) fn with_final_era_horizon(
 }
 
 // ─── Private helpers ──────────────────────────────────────────────────────────
+
+/// The end of the CURRENT era when its transition is KNOWN, from the era history itself.
+///
+/// Read from the raw exports, NOT from [`Node::build_era_summaries`]: the `GetInterpreter`
+/// summaries give the final era a safe-zone horizon as its end (`with_final_era_horizon`),
+/// which is not a transition. `GetEraStart` for the next era answers `Nothing` unless a
+/// transition is known (consensus `SituatedNext`).
+pub(crate) fn known_era_transition(
+    eh: &dugite_consensus::era_history::EraHistory,
+) -> Option<super::n2c_query::EraBound> {
+    eh.to_era_summary_exports().last().and_then(|e| {
+        e.end.as_ref().map(|b| super::n2c_query::EraBound {
+            slot: b.slot,
+            epoch: b.epoch,
+            time_pico: b.time_pico,
+        })
+    })
+}
 
 /// Return the canonical action-type string for a `GovAction`.
 pub(crate) fn gov_action_type_str(
