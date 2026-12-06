@@ -510,10 +510,10 @@ mod tests {
             .insert(Voter::DRep(PrimCred::VerificationKey(h28(1))), inner);
         let tx = conway_tx(body);
         let err = populate_tx_info_v1(&tx, &[], &slot_cfg()).unwrap_err();
-        assert!(matches!(err, PhaseTwoError::Internal(_)));
+        assert!(matches!(err, PhaseTwoError::Context(_)));
         // V2 hits the identical gate.
         let err2 = populate_tx_info_v2(&tx, &[], &slot_cfg(), 10).unwrap_err();
-        assert!(matches!(err2, PhaseTwoError::Internal(_)));
+        assert!(matches!(err2, PhaseTwoError::Context(_)));
     }
 
     #[test]
@@ -535,7 +535,7 @@ mod tests {
         }];
         let tx = conway_tx(body);
         let err = populate_tx_info_v1(&tx, &[], &slot_cfg()).unwrap_err();
-        assert!(matches!(err, PhaseTwoError::Internal(_)));
+        assert!(matches!(err, PhaseTwoError::Context(_)));
     }
 
     /// `currentTreasuryValue` is a STRUCTURAL presence check — `SJust`
@@ -546,7 +546,7 @@ mod tests {
         body.treasury_value = Some(Lovelace(0));
         let tx = conway_tx(body);
         let err = populate_tx_info_v1(&tx, &[], &slot_cfg()).unwrap_err();
-        assert!(matches!(err, PhaseTwoError::Internal(_)));
+        assert!(matches!(err, PhaseTwoError::Context(_)));
     }
 
     /// `treasuryDonation` is a VALUE check (`== Coin 0` passes) — an
@@ -564,7 +564,7 @@ mod tests {
         body_nonzero.donation = Some(Lovelace(1));
         let tx_nonzero = conway_tx(body_nonzero);
         let err = populate_tx_info_v1(&tx_nonzero, &[], &slot_cfg()).unwrap_err();
-        assert!(matches!(err, PhaseTwoError::Internal(_)));
+        assert!(matches!(err, PhaseTwoError::Context(_)));
     }
 
     /// InlineDatumsNotSupported survives in BOTH Babbage and Conway for V1.
@@ -584,7 +584,7 @@ mod tests {
         ] {
             let err = populate_tx_info_v1(&tx, &[], &slot_cfg()).unwrap_err();
             assert!(
-                matches!(err, PhaseTwoError::Internal(_)),
+                matches!(err, PhaseTwoError::Context(_)),
                 "V1 must reject an inline datum on an output in era {:?}",
                 tx.era
             );
@@ -646,7 +646,7 @@ mod tests {
         body.reference_inputs = vec![ref_in];
         let tx = conway_tx(body);
         let err = populate_tx_info_v1(&tx, &resolved, &slot_cfg()).unwrap_err();
-        assert!(matches!(err, PhaseTwoError::Internal(_)));
+        assert!(matches!(err, PhaseTwoError::Context(_)));
     }
 
     fn byron_out(lovelace: u64) -> TransactionOutput {
@@ -755,7 +755,7 @@ mod tests {
         let mut body = minimal_body(1);
         body.reference_inputs = vec![ref_in];
         let err = populate_tx_info_v1(&conway_tx(body), &resolved, &slot_cfg()).unwrap_err();
-        assert!(matches!(err, PhaseTwoError::Internal(_)), "{err:?}");
+        assert!(matches!(err, PhaseTwoError::Context(_)), "{err:?}");
     }
 
     /// Alonzo's own V1 instance silently DROPS Byron outputs (`mapMaybe`),

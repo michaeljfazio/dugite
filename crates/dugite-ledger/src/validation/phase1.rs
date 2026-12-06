@@ -816,6 +816,38 @@ pub(crate) fn failing_native_scripts_among(
 // Helper: check if the transaction involves any multi-asset tokens
 // ---------------------------------------------------------------------------
 
+/// A token bundle summed without overflow: `(policy, asset) -> quantity`.
+type WideAssets = std::collections::BTreeMap<
+    (
+        dugite_primitives::hash::PolicyId,
+        dugite_primitives::value::AssetName,
+    ),
+    u128,
+>;
+
+/// Add `from` into `into`, quantity by quantity.
+fn add_assets(into: &mut WideAssets, from: &dugite_primitives::value::MultiAsset) {
+    for (policy, assets) in from {
+        for (name, qty) in assets {
+            *into.entry((*policy, name.clone())).or_insert(0) += *qty as u128;
+        }
+    }
+}
+
+/// The wire `Value`'s bundle: no zero entries, quantities clamped to `u64` (a clamp
+/// only matters for a bundle no ledger `Value` here can hold).
+fn narrow_assets(assets: &WideAssets) -> dugite_primitives::value::MultiAsset {
+    let mut out: dugite_primitives::value::MultiAsset = std::collections::BTreeMap::new();
+    for ((policy, name), qty) in assets {
+        if *qty != 0 {
+            out.entry(*policy)
+                .or_default()
+                .insert(name.clone(), (*qty).min(u64::MAX as u128) as u64);
+        }
+    }
+    out
+}
+
 /// Return `true` when any input UTxO or output carries non-ADA tokens.
 pub(super) fn has_multi_assets_in_tx(tx: &Transaction, utxo_set: &dyn UtxoLookup) -> bool {
     for input in &tx.body.inputs {
@@ -2431,6 +2463,12 @@ pub(super) fn run_phase1_rules(
                     inputs: balance.consumed.min(u64::MAX as u128) as u64,
                     outputs: balance.produced.saturating_sub(fee).min(u64::MAX as u128) as u64,
                     fee: body.fee.0,
+                    consumed: dugite_primitives::value::Value::lovelace(
+                        balance.consumed.min(u64::MAX as u128) as u64,
+                    ),
+                    produced: dugite_primitives::value::Value::lovelace(
+                        balance.produced.min(u64::MAX as u128) as u64,
+                    ),
                 });
             }
         }
@@ -2459,11 +2497,61 @@ pub(super) fn run_phase1_rules(
             + proposal_deposits
             + donation;
 
-        if consumed != produced {
+        // Native tokens: consumed = inputs + the minted (positive) part of `mint`;
+        // produced = outputs + the burned part. Summed in `u128`: Haskell's quantities
+        // are unbounded `Integer`s and a sum that wrapped would flip the verdict
+        // (some on-chain bundles hold near-`u64::MAX` quantities). Computed only when
+        // some token can be involved, so an ADA-only transaction costs nothing extra.
+        let (consumed_assets, produced_assets) = if !body.mint.is_empty()
+            || has_multi_assets_in_tx(tx, utxo_set)
+        {
+            let mut consumed_assets: WideAssets = BTreeMap::new();
+            let mut produced_assets: WideAssets = BTreeMap::new();
+            // Same PV<9 dedup as Rule 2 above: a duplicated spend input's
+            // bundle is counted once, matching Haskell's `Set.fromList`
+            // decode (issue #786).
+            for input in distinct_inputs.iter().copied() {
+                if let Some(output) = utxo_set.lookup(input) {
+                    add_assets(&mut consumed_assets, &output.value.multi_asset);
+                }
+            }
+            for (policy, assets) in &body.mint {
+                for (name, qty) in assets {
+                    let side = if *qty > 0 {
+                        &mut consumed_assets
+                    } else {
+                        &mut produced_assets
+                    };
+                    *side.entry((*policy, name.clone())).or_insert(0) += qty.unsigned_abs() as u128;
+                }
+            }
+            for output in &body.outputs {
+                add_assets(&mut produced_assets, &output.value.multi_asset);
+            }
+            (consumed_assets, produced_assets)
+        } else {
+            Default::default()
+        };
+        // A `Value` holds no zero quantity: two bundles are equal by what they hold.
+        let (mut consumed_assets, mut produced_assets) = (consumed_assets, produced_assets);
+        consumed_assets.retain(|_, q| *q != 0);
+        produced_assets.retain(|_, q| *q != 0);
+
+        // ONE failure for the whole imbalance, carrying both full `Value`s
+        // (Haskell `validateValueNotConservedUTxO`, `Shelley/Rules/Utxo.hs:513-526`;
+        // `getConsumedMaryValue` / `conwayProducedValue`: inputs + refunds +
+        // withdrawals + minted vs outputs + fee + deposits + donation + burned).
+        if consumed != produced || consumed_assets != produced_assets {
+            let to_value = |coin: u128, assets: &WideAssets| dugite_primitives::value::Value {
+                coin: dugite_primitives::value::Lovelace(coin.min(u64::MAX as u128) as u64),
+                multi_asset: narrow_assets(assets),
+            };
             errors.push(ValidationError::ValueNotConserved {
                 inputs: consumed.min(u64::MAX as u128) as u64,
                 outputs: output_value.min(u64::MAX as u128) as u64,
                 fee: body.fee.0,
+                consumed: to_value(consumed, &consumed_assets),
+                produced: to_value(produced, &produced_assets),
             });
         }
     }
@@ -2472,7 +2560,9 @@ pub(super) fn run_phase1_rules(
     // Rule 3b: Multi-asset conservation
     // ------------------------------------------------------------------
     //
-    // Dijkstra (#1507): over every level, from the same batch balance as Rule 3.
+    // Non-Dijkstra: folded into Rule 3 above (Haskell has ONE
+    // `ValueNotConservedUTxO` for the whole `Value`). Dijkstra (#1507): over every
+    // level, from the same batch balance as Rule 3.
     if tx.era >= Era::Dijkstra {
         if let (true, Some(balance)) = (
             errors.is_empty() || (only_reference_inputs_missing && errors.len() == 1),
@@ -2490,54 +2580,6 @@ pub(super) fn run_phase1_rules(
                         0
                     },
                 });
-            }
-        }
-    } else if (errors.is_empty() || (only_reference_inputs_missing && errors.len() == 1))
-        && (!body.mint.is_empty() || has_multi_assets_in_tx(tx, utxo_set))
-    {
-        use dugite_primitives::hash::PolicyId;
-        use dugite_primitives::value::AssetName;
-        use std::collections::BTreeMap;
-
-        let mut asset_balance: BTreeMap<(PolicyId, AssetName), i128> = BTreeMap::new();
-
-        // Same PV<9 dedup as Rule 2 above — a duplicated spend input's
-        // multi-asset bundle must be counted once, matching Haskell's
-        // `Set.fromList` decode (issue #786).
-        for input in distinct_inputs.iter().copied() {
-            if let Some(output) = utxo_set.lookup(input) {
-                for (policy, assets) in &output.value.multi_asset {
-                    for (name, qty) in assets {
-                        *asset_balance.entry((*policy, name.clone())).or_insert(0) += *qty as i128;
-                    }
-                }
-            }
-        }
-        for (policy, assets) in &body.mint {
-            for (name, qty) in assets {
-                *asset_balance.entry((*policy, name.clone())).or_insert(0) += *qty as i128;
-            }
-        }
-        for output in &body.outputs {
-            for (policy, assets) in &output.value.multi_asset {
-                for (name, qty) in assets {
-                    *asset_balance.entry((*policy, name.clone())).or_insert(0) -= *qty as i128;
-                }
-            }
-        }
-
-        for ((policy, _asset), balance) in &asset_balance {
-            if *balance != 0 {
-                errors.push(ValidationError::MultiAssetNotConserved {
-                    policy: policy.to_hex(),
-                    input_side: if *balance > 0 { *balance } else { 0 },
-                    output_side: if *balance < 0 {
-                        balance.unsigned_abs() as i128
-                    } else {
-                        0
-                    },
-                });
-                break;
             }
         }
     }
@@ -3715,7 +3757,7 @@ mod tests {
         assert!(
             errors
                 .iter()
-                .any(|e| matches!(e, ValidationError::MultiAssetNotConserved { .. })),
+                .any(|e| matches!(e, ValidationError::ValueNotConserved { .. })),
             "expected MultiAssetNotConserved, got {errors:?}"
         );
     }

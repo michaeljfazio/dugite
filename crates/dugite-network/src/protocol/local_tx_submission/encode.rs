@@ -192,19 +192,44 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
             });
         }
 
-        // Tag 6: ValueNotConservedUTxO — [consumed, produced] (no swap)
-        // consumed = sum of input values, produced = outputs + fee
+        // Tag 6: ValueNotConservedUTxO — `[consumed, produced]`, flattened, NOT swapped,
+        // each the full `Value` (a bare coin when ADA-only, else `[coin, multiasset]`).
+        //
+        // `ValueNotConservedUTxO mm -> Sum .. 6 !> ToGroup mm` with
+        // `mismatchSupplied = consumedValue`, `mismatchExpected = producedValue`
+        // (cardano-ledger 95b369053f, `Conway/Rules/Utxo.hs:332`,
+        // `Shelley/Rules/Utxo.hs:520-526`).
         TxValidationError::ValueNotConserved {
-            inputs,
-            outputs,
-            fee,
+            consumed, produced, ..
         } => {
-            let consumed = *inputs;
-            let produced = outputs.saturating_add(*fee);
             encode_utxo_failure(enc, 6, |enc| {
-                // Coin values encoded as uint (ADA-only)
-                enc.u64(consumed).expect("infallible");
-                enc.u64(produced).expect("infallible");
+                enc.writer_mut()
+                    .extend_from_slice(&dugite_serialization::encode_value(consumed));
+                enc.writer_mut()
+                    .extend_from_slice(&dugite_serialization::encode_value(produced));
+            });
+        }
+
+        // Tag 14: ExUnitsTooBigUTxO — `[expected (max), supplied (total)]`, each an
+        // `ExUnits` = `array(2)[mem, steps]`.
+        //
+        // `ExUnitsTooBigUTxO mm -> Sum (ExUnitsTooBigUTxO . unswapMismatch) 14 !>
+        // ToGroup (swapMismatch mm)` (cardano-ledger 95b369053f,
+        // `Conway/Rules/Utxo.hs:340`), with `mismatchSupplied = totalExUnits` and
+        // `mismatchExpected = maxTxExUnits` (`Alonzo/Rules/Utxo.hs:469-472`).
+        TxValidationError::ExUnitsExceeded {
+            total_mem,
+            total_steps,
+            max_mem,
+            max_steps,
+        } => {
+            encode_utxo_failure(enc, 14, |enc| {
+                enc.array(2).expect("infallible");
+                enc.u64(*max_mem).expect("infallible");
+                enc.u64(*max_steps).expect("infallible");
+                enc.array(2).expect("infallible");
+                enc.u64(*total_mem).expect("infallible");
+                enc.u64(*total_steps).expect("infallible");
             });
         }
 
@@ -248,16 +273,19 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
             });
         }
 
-        // Tag 20: IncorrectTotalCollateralField — [delta_coin_int, declared_coin_uint]
-        // DeltaCoin is a signed integer; Coin is unsigned.
+        // Tag 20: IncorrectTotalCollateralField — `[balance (DeltaCoin), declared (Coin)]`.
+        //
+        // `IncorrectTotalCollateralField bal tc` (`Babbage/Rules/Utxo.hs:315`,
+        // cardano-ledger 95b369053f): the FIRST field is the collateral balance itself,
+        // not its difference from the declared amount. `DeltaCoin` is a signed integer.
         TxValidationError::CollateralMismatch { declared, computed } => {
-            encode_utxo_failure(enc, 20, |enc| {
-                // IncorrectTotalCollateralField: [delta_coin_int, declared_coin_uint]
-                // delta = computed - declared (signed)
-                let delta = (*computed as i64) - (*declared as i64);
-                enc.i64(delta).expect("infallible");
-                enc.u64(*declared).expect("infallible");
-            });
+            match i64::try_from(*computed) {
+                Ok(balance) => encode_utxo_failure(enc, 20, |enc| {
+                    enc.i64(balance).expect("infallible");
+                    enc.u64(*declared).expect("infallible");
+                }),
+                Err(_) => partial_fallback(enc, err),
+            }
         }
 
         // Tag 16: WrongNetworkInTxBody — [expected, supplied] (flattened, swapped).
@@ -369,6 +397,63 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
                         enc.array(2).expect("infallible");
                         enc.u8(1).expect("infallible"); // TxOutFromOutput
                         enc.u32(*index).expect("infallible");
+                    }
+                }
+            });
+        }
+
+        // `CollectErrors [BadTranslation ctx]`, for the context errors that are not
+        // Byron / not-disjoint (which have their own arms above):
+        //   Ledger(1) -> Utxow(0) -> Utxo(0) -> UtxosFailure(0) -> CollectErrors(1)
+        //     [ BadTranslation(3) -> ConwayContextError ]
+        // `Conway/TxInfo.hs:252-269` (cardano-ledger 95b369053f):
+        //   BabbageContextError e (8) wraps `Babbage/TxInfo.hs:294-316`
+        //     (InlineDatumsNotSupported 4, AlonzoContextError 8 -> TimeTranslationPastHorizon 7,
+        //      the Alonzo constructors being flattened under tag 8 of Babbage's own sum),
+        //   CurrentTreasuryFieldNotSupported 11, VotingProceduresFieldNotSupported 12,
+        //   ProposalProceduresFieldNotSupported 13, TreasuryDonationFieldNotSupported 14.
+        TxValidationError::BadTranslation { error } => {
+            use crate::ContextTranslationError as C;
+            encode_utxo_failure(enc, 0, |enc| {
+                enc.array(2).expect("infallible");
+                enc.u8(1).expect("infallible"); // CollectErrors
+                enc.array(1).expect("infallible");
+                enc.array(2).expect("infallible");
+                enc.u8(3).expect("infallible"); // BadTranslation
+                match error {
+                    C::InlineDatumsNotSupported(source) => {
+                        enc.array(2).expect("infallible");
+                        enc.u8(8).expect("infallible"); // BabbageContextError
+                        enc.array(2).expect("infallible");
+                        enc.u8(4).expect("infallible"); // InlineDatumsNotSupported
+                        encode_tx_out_source(enc, source);
+                    }
+                    C::TimeTranslationPastHorizon(text) => {
+                        enc.array(2).expect("infallible");
+                        enc.u8(8).expect("infallible"); // BabbageContextError
+                        enc.array(2).expect("infallible");
+                        enc.u8(7).expect("infallible"); // TimeTranslationPastHorizon
+                        enc.str(text).expect("infallible");
+                    }
+                    C::CurrentTreasuryFieldNotSupported(coin) => {
+                        enc.array(2).expect("infallible");
+                        enc.u8(11).expect("infallible");
+                        enc.u64(*coin).expect("infallible");
+                    }
+                    C::VotingProceduresFieldNotSupported { cbor } => {
+                        enc.array(2).expect("infallible");
+                        enc.u8(12).expect("infallible");
+                        enc.writer_mut().extend_from_slice(cbor);
+                    }
+                    C::ProposalProceduresFieldNotSupported { cbor } => {
+                        enc.array(2).expect("infallible");
+                        enc.u8(13).expect("infallible");
+                        enc.writer_mut().extend_from_slice(cbor);
+                    }
+                    C::TreasuryDonationFieldNotSupported(coin) => {
+                        enc.array(2).expect("infallible");
+                        enc.u8(14).expect("infallible");
+                        enc.u64(*coin).expect("infallible");
                     }
                 }
             });
@@ -1703,6 +1788,25 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
                 "LocalTxSubmission: unmapped validation error (sending generic rejection)"
             );
             encode_mempool_fallback(enc, "transaction validation failed");
+        }
+    }
+}
+
+/// `TxOutSource`: `TxOutFromInput txIn` = `[0, txIn]`, `TxOutFromOutput txIx` = `[1, ix]`
+/// (core `Plutus/TxInfo.hs:101-102`).
+fn encode_tx_out_source(enc: &mut Encoder<&mut Vec<u8>>, source: &crate::ContextTxOutSource) {
+    match source {
+        crate::ContextTxOutSource::FromInput { tx_id, index } => {
+            enc.array(2).expect("infallible");
+            enc.u8(0).expect("infallible");
+            enc.array(2).expect("infallible");
+            enc.bytes(tx_id).expect("infallible");
+            enc.u32(*index).expect("infallible");
+        }
+        crate::ContextTxOutSource::FromOutput { index } => {
+            enc.array(2).expect("infallible");
+            enc.u8(1).expect("infallible");
+            enc.u32(*index).expect("infallible");
         }
     }
 }
@@ -3523,6 +3627,9 @@ mod tests {
             inputs: 5_000_000,
             outputs: 4_500_000,
             fee: 200_000,
+            consumed: dugite_primitives::value::Value::lovelace(5_000_000),
+            // outputs + fee + a 300_000 deposit: the deposit is part of `produced`
+            produced: dugite_primitives::value::Value::lovelace(5_000_000 - 100_000),
         };
         let bytes = encode_apply_tx_err(&err, 6);
 
@@ -3542,7 +3649,7 @@ mod tests {
         let consumed = dec.u64().unwrap();
         let produced = dec.u64().unwrap();
         assert_eq!(consumed, 5_000_000, "consumed = inputs");
-        assert_eq!(produced, 4_700_000, "produced = outputs + fee");
+        assert_eq!(produced, 4_900_000, "produced is the whole produced Value");
     }
 
     #[test]
@@ -3993,9 +4100,9 @@ mod tests {
         let tag = dec.u8().unwrap();
         assert_eq!(tag, 20, "IncorrectTotalCollateralField");
 
-        // delta = computed - declared = 4_800_000 - 5_000_000 = -200_000
-        let delta = dec.i64().unwrap();
-        assert_eq!(delta, -200_000);
+        // the balance itself, not its difference from the declared amount
+        let balance = dec.i64().unwrap();
+        assert_eq!(balance, 4_800_000);
         let declared = dec.u64().unwrap();
         assert_eq!(declared, 5_000_000);
     }
@@ -6025,5 +6132,125 @@ mod typed_utxow_failures {
             // [1, [10, [ [[0, [txid, 1]], scriptHash] ]]]
             &format!("8201820a81828200825820{}01581c{}", h(0x44, 32), h(0x55, 28)),
         );
+    }
+}
+
+/// Byte-exact checks for the typed UTXO failures of the second batch. Each expected
+/// frame is written by hand from the `EncCBOR (ConwayUtxoPredFailure era)` instance
+/// (`Conway/Rules/Utxo.hs:324-348`) and the context-error instances
+/// (`Conway/TxInfo.hs:252-269`, `Babbage/TxInfo.hs:294-316`) at cardano-ledger 95b369053f.
+#[cfg(test)]
+mod typed_utxo_failures {
+    use super::*;
+    use dugite_primitives::value::{AssetName, Lovelace, Value};
+    use minicbor::Decoder;
+    use std::collections::BTreeMap;
+
+    fn ledger_failure_hex(err: &TxValidationError) -> String {
+        let bytes = encode_apply_tx_err(err, 6);
+        let mut dec = Decoder::new(&bytes);
+        assert_eq!(dec.array().unwrap(), Some(1));
+        assert_eq!(dec.array().unwrap(), Some(2));
+        assert_eq!(dec.u16().unwrap(), 6);
+        assert_eq!(dec.array().unwrap(), Some(1), "exactly one failure");
+        hex::encode(&bytes[dec.position()..])
+    }
+
+    /// `ExUnitsTooBigUTxO`: `[14, max, total]`, each `[mem, steps]` — the maximum FIRST
+    /// (`swapMismatch`), the transaction's total second.
+    #[test]
+    fn ex_units_too_big_is_max_then_total() {
+        let err = TxValidationError::ExUnitsExceeded {
+            total_mem: 20,
+            total_steps: 30,
+            max_mem: 10,
+            max_steps: 40,
+        };
+        // [1,[0,[14,[10,40],[20,30]]]]
+        assert_eq!(
+            ledger_failure_hex(&err),
+            "8201820083 0e 820a1828 8214181e".replace(' ', "")
+        );
+    }
+
+    /// `ValueNotConservedUTxO`: `[6, consumed, produced]`; an ADA-only side is a bare
+    /// coin, a side with tokens is `[coin, {policy: {asset: qty}}]`.
+    #[test]
+    fn value_not_conserved_carries_both_full_values() {
+        let mut ma = BTreeMap::new();
+        ma.insert(
+            dugite_primitives::hash::Hash28::from_bytes([0xaa; 28]),
+            BTreeMap::from([(AssetName::new(b"T".to_vec()).unwrap(), 5u64)]),
+        );
+        let err = TxValidationError::ValueNotConserved {
+            inputs: 7,
+            outputs: 7,
+            fee: 0,
+            consumed: Value {
+                coin: Lovelace(7),
+                multi_asset: ma,
+            },
+            produced: Value::lovelace(9),
+        };
+        // [1,[0,[6, [7,{h28:{"T":5}}], 9]]]
+        assert_eq!(
+            ledger_failure_hex(&err),
+            format!("82018200830682 07a1581c{}a1415405 09", "aa".repeat(28)).replace(' ', "")
+        );
+    }
+
+    /// `IncorrectTotalCollateralField`: `[20, balance, declared]` with the BALANCE itself
+    /// (`Babbage/Rules/Utxo.hs:315`), also when it is negative.
+    #[test]
+    fn incorrect_total_collateral_carries_the_balance_not_the_difference() {
+        let err = TxValidationError::CollateralMismatch {
+            declared: 5_000_000,
+            computed: 4_800_000,
+        };
+        assert_eq!(
+            ledger_failure_hex(&err),
+            "8201820083 14 1a00493e00 1a004c4b40".replace(' ', "")
+        );
+        let err = TxValidationError::CollateralMismatch {
+            declared: 5,
+            computed: -3,
+        };
+        // -3 = 0x22
+        assert_eq!(
+            ledger_failure_hex(&err),
+            "8201820083 14 22 05".replace(' ', "")
+        );
+    }
+
+    fn bad_translation(error: crate::ContextTranslationError) -> String {
+        ledger_failure_hex(&TxValidationError::BadTranslation { error })
+    }
+
+    /// `[1,[0,[0,[1,[ [3, ctx] ]]]]]` prefix: Utxow 0 / Utxo 0 / Utxos 1 (CollectErrors),
+    /// a one-element list, `BadTranslation` = 3.
+    #[test]
+    fn collect_errors_bad_translation_constructors() {
+        use crate::ContextTranslationError as C;
+        // CurrentTreasuryFieldNotSupported 5 -> [11, 5]
+        assert!(bad_translation(C::CurrentTreasuryFieldNotSupported(5)).ends_with("8203820b05"));
+        // TreasuryDonationFieldNotSupported 5 -> [14, 5]
+        assert!(bad_translation(C::TreasuryDonationFieldNotSupported(5)).ends_with("8203820e05"));
+        // InlineDatumsNotSupported (TxOutFromOutput 2) -> [8,[4,[1,2]]]
+        assert!(bad_translation(C::InlineDatumsNotSupported(
+            crate::ContextTxOutSource::FromOutput { index: 2 }
+        ))
+        .ends_with("82038208820482 0102".replace(' ', "").as_str()));
+        // TimeTranslationPastHorizon "x" -> [8,[7,"x"]]
+        assert!(bad_translation(C::TimeTranslationPastHorizon("x".into()))
+            .ends_with("82038208820761 78".replace(' ', "").as_str()));
+        // Voting / proposals carry the transaction's own bytes verbatim.
+        assert!(
+            bad_translation(C::VotingProceduresFieldNotSupported { cbor: vec![0xa0] })
+                .ends_with("8203820cA0".to_lowercase().as_str())
+        );
+        assert!(bad_translation(C::ProposalProceduresFieldNotSupported {
+            cbor: vec![0xd9, 0x01, 0x02, 0x80]
+        })
+        .ends_with("8203820dd9010280"));
     }
 }

@@ -223,8 +223,37 @@ pub enum ContextTxOutSource {
     FromOutput { index: u32 },
 }
 
+/// The `ConwayContextError` carried by `CollectErrors [BadTranslation ..]` (UTXOS tag 1,
+/// `CollectError` tag 3), apart from `ByronTxOutInContext` and
+/// `ReferenceInputsNotDisjointFromInputs`, which have their own carriers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContextTranslationError {
+    /// `BabbageContextError (InlineDatumsNotSupported source)`.
+    InlineDatumsNotSupported(ContextTxOutSource),
+    /// `CurrentTreasuryFieldNotSupported Coin`.
+    CurrentTreasuryFieldNotSupported(u64),
+    /// `VotingProceduresFieldNotSupported (VotingProcedures era)`; `cbor` is the
+    /// transaction's own `voting_procedures` encoding.
+    VotingProceduresFieldNotSupported { cbor: Vec<u8> },
+    /// `ProposalProceduresFieldNotSupported (OSet (ProposalProcedure era))`; `cbor`
+    /// is the transaction's own `proposal_procedures` encoding.
+    ProposalProceduresFieldNotSupported { cbor: Vec<u8> },
+    /// `TreasuryDonationFieldNotSupported Coin`.
+    TreasuryDonationFieldNotSupported(u64),
+    /// `AlonzoContextError (TimeTranslationPastHorizon Text)`. The text is a
+    /// diagnostic: Haskell's wording (the rendered `PastHorizon` exception) is not
+    /// reproduced.
+    TimeTranslationPastHorizon(String),
+}
+
 #[derive(Debug, Clone)]
 pub enum TxValidationError {
+    /// `UtxosFailure (CollectErrors [BadTranslation ctxError])` for the refusals of
+    /// [`ContextTranslationError`]. Haskell reports at most one (translation stops at
+    /// the first failing script).
+    BadTranslation {
+        error: ContextTranslationError,
+    },
     DecodeFailed {
         reason: String,
     },
@@ -245,10 +274,15 @@ pub enum TxValidationError {
     BadInputsUTxO {
         inputs: Vec<String>,
     },
+    /// `ValueNotConservedUTxO` (Conway UTXO tag 6): the whole consumed and
+    /// produced `Value`s, tokens included. `inputs`/`outputs`/`fee` are the
+    /// ADA-only summary kept for logs.
     ValueNotConserved {
         inputs: u64,
         outputs: u64,
         fee: u64,
+        consumed: dugite_primitives::value::Value,
+        produced: dugite_primitives::value::Value,
     },
     FeeTooSmall {
         minimum: u64,
@@ -359,9 +393,11 @@ pub enum TxValidationError {
     CollateralHasTokens {
         value: dugite_primitives::value::Value,
     },
+    /// `IncorrectTotalCollateralField bal tc` (Conway UTXO tag 20): `computed` is the
+    /// collateral balance itself (signed), `declared` the body's `total_collateral`.
     CollateralMismatch {
         declared: u64,
-        computed: u64,
+        computed: i128,
     },
     ReferenceInputOverlapsInput {
         input: String,
@@ -386,7 +422,14 @@ pub enum TxValidationError {
         output_side: i128,
     },
     InvalidMint,
-    ExUnitsExceeded,
+    /// `ExUnitsTooBigUTxO` (Conway UTXO tag 14): the summed redeemer budget
+    /// against `maxTxExUnits`.
+    ExUnitsExceeded {
+        total_mem: u64,
+        total_steps: u64,
+        max_mem: u64,
+        max_steps: u64,
+    },
     ScriptDataHashMismatch {
         expected: String,
         actual: String,

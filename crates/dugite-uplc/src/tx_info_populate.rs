@@ -656,31 +656,27 @@ pub fn guard_conway_features_for_v1v2(
     tx: &dugite_primitives::transaction::Transaction,
 ) -> Result<(), PhaseTwoError> {
     if !tx.body.voting_procedures.is_empty() {
-        return Err(PhaseTwoError::Internal(
-            "V1/V2 ScriptContext: tx body carries voting_procedures, which Conway's V1/V2 \
-             TxInfo cannot represent (VotingProceduresFieldNotSupported)"
-                .to_string(),
+        return Err(PhaseTwoError::Context(
+            super::phase_two::ContextError::VotingProceduresFieldNotSupported,
         ));
     }
     if !tx.body.proposal_procedures.is_empty() {
-        return Err(PhaseTwoError::Internal(
-            "V1/V2 ScriptContext: tx body carries proposal_procedures, which Conway's V1/V2 \
-             TxInfo cannot represent (ProposalProceduresFieldNotSupported)"
-                .to_string(),
+        return Err(PhaseTwoError::Context(
+            super::phase_two::ContextError::ProposalProceduresFieldNotSupported,
         ));
     }
     if tx.body.donation.map(|d| d.0).unwrap_or(0) != 0 {
-        return Err(PhaseTwoError::Internal(
-            "V1/V2 ScriptContext: tx body carries a non-zero treasury donation, which \
-             Conway's V1/V2 TxInfo cannot represent (TreasuryDonationFieldNotSupported)"
-                .to_string(),
+        return Err(PhaseTwoError::Context(
+            super::phase_two::ContextError::TreasuryDonationFieldNotSupported(
+                tx.body.donation.map(|d| d.0).unwrap_or(0),
+            ),
         ));
     }
     if tx.body.treasury_value.is_some() {
-        return Err(PhaseTwoError::Internal(
-            "V1/V2 ScriptContext: tx body carries a current_treasury_value, which Conway's \
-             V1/V2 TxInfo cannot represent (CurrentTreasuryFieldNotSupported)"
-                .to_string(),
+        return Err(PhaseTwoError::Context(
+            super::phase_two::ContextError::CurrentTreasuryFieldNotSupported(
+                tx.body.treasury_value.map(|d| d.0).unwrap_or(0),
+            ),
         ));
     }
     Ok(())
@@ -774,10 +770,8 @@ pub fn check_v1_output_restrictions(
             out.datum,
             dugite_primitives::transaction::OutputDatum::InlineDatum { .. }
         ) {
-            return Err(PhaseTwoError::Internal(
-                "V1 ScriptContext: an input or output carries an inline datum, which V1 \
-                 TxInfo cannot represent (InlineDatumsNotSupported)"
-                    .to_string(),
+            return Err(PhaseTwoError::Context(
+                super::phase_two::ContextError::InlineDatumsNotSupported(source),
             ));
         }
         if tx.era != Era::Alonzo && matches!(out.address, PrimAddress::Byron(_)) {
