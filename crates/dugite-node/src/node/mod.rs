@@ -2171,13 +2171,22 @@ impl Node {
         // which fails on a held session directory, before `initialize` runs
         // its snapshot search; no fallback is reachable from there.)
         if lsm && store_dir.exists() {
-            // Only a held lock refuses here; any other trouble reading the
-            // directory is the open's to report, below.
+            // A held lock, or a lock that cannot be read at all, refuses:
+            // the open below would fail on the same error, and nothing may
+            // be moved or deleted on a guess that the store is free.
             if let Err(e) = dugite_ledger::utxo_store::UtxoStore::check_not_locked(&store_dir) {
-                if e.is_locked() {
-                    return Err(Self::utxo_store_locked_error(&store_dir, &e));
-                }
+                return Err(if e.is_locked() {
+                    Self::utxo_store_locked_error(&store_dir, &e, true)
+                } else {
+                    anyhow::anyhow!(
+                        "Cannot tell whether another process holds the UTxO store at {}: {e}. \
+                         Nothing was changed. Check the disk and permissions and restart.",
+                        store_dir.display()
+                    )
+                });
             }
+            #[cfg(test)]
+            tests_store_probe::run_after_preflight();
         }
         if lsm && store_dir.exists() {
             match dugite_ledger::state::migrate_legacy_utxo_store_snapshots(&store_dir) {
@@ -2374,7 +2383,7 @@ impl Node {
                                 );
                             }
                             Err(PairedRestoreFailure::Locked(e)) => {
-                                return Err(Self::utxo_store_locked_error(&store_dir, &e))
+                                return Err(Self::utxo_store_locked_error(&store_dir, &e, false))
                             }
                             Err(PairedRestoreFailure::NoPair(why)) => warn!(
                                 path = %store_dir.display(),
@@ -2387,7 +2396,7 @@ impl Node {
                     match probe {
                         StoreProbe::Usable => {}
                         StoreProbe::Locked(e) => {
-                            return Err(Self::utxo_store_locked_error(&store_dir, &e))
+                            return Err(Self::utxo_store_locked_error(&store_dir, &e, false))
                         }
                         StoreProbe::Unusable | StoreProbe::Damaged(_) => {
                             store_unusable = true;
@@ -2713,7 +2722,7 @@ impl Node {
                     // either: that would leave this node and the holder both
                     // believing they own the UTxO set.
                     StoreOpenFailure::Locked => {
-                        return Err(Self::utxo_store_locked_error(&utxo_path, e));
+                        return Err(Self::utxo_store_locked_error(&utxo_path, e, false));
                     }
                     // An LSM-form ledger snapshot reads its UTxOs from this
                     // store, which cannot be opened as it is: its tree names a
@@ -2739,7 +2748,7 @@ impl Node {
                                 opened = open_store();
                             }
                             Err(PairedRestoreFailure::Locked(e)) => {
-                                return Err(Self::utxo_store_locked_error(&utxo_path, &e));
+                                return Err(Self::utxo_store_locked_error(&utxo_path, &e, false));
                             }
                             Err(PairedRestoreFailure::NoPair(why)) => unrepaired = Some(why),
                         }
@@ -2817,13 +2826,16 @@ impl Node {
                         return Err(anyhow::anyhow!(
                             "Failed to open the UTxO store at {}: {e}. The ledger snapshot \
                              holds no UTxOs (they are in the store), so the UTxO set is \
-                             unknown. Otherwise check the disk and permissions and restart, \
-                             or delete the database and re-import via `dugite-node \
+                             unknown. Check the disk and permissions and restart, or delete \
+                             the database and re-import via `dugite-node \
                              mithril-import`.{}",
                             utxo_path.display(),
                             unrepaired.map_or(String::new(), |why| format!(
                                 " The store's tree is damaged and no paired store snapshot \
-                                 can repair it ({why})."
+                                 can repair it ({why}). If the newest `ledger-snapshot*` \
+                                 file's pair is the one that failed, delete that file (and \
+                                 its `.meta.json`): the next start then picks an older \
+                                 snapshot with its own pair."
                             ))
                         ));
                     }
@@ -11290,12 +11302,19 @@ impl Node {
     fn utxo_store_locked_error(
         store_dir: &std::path::Path,
         e: &dugite_ledger::utxo_store::UtxoStoreError,
+        nothing_changed: bool,
     ) -> anyhow::Error {
         anyhow::anyhow!(
             "The UTxO store at {} is locked by another process: {e}. A store a live process \
-             holds is neither opened, moved, restored nor wiped. Stop the other dugite-node \
-             that uses this database, then restart. Nothing was changed.",
-            store_dir.display()
+             holds is neither opened, moved, restored nor wiped. Stop the other process that \
+             uses this database, then restart.{}",
+            store_dir.display(),
+            // Only the start-up check runs before anything else has moved.
+            if nothing_changed {
+                " Nothing was changed."
+            } else {
+                ""
+            }
         )
     }
 
@@ -16826,6 +16845,19 @@ pub(crate) mod tests_store_probe {
     thread_local! {
         pub(crate) static FROM_SLOT: std::cell::Cell<u64> =
             const { std::cell::Cell::new(10_000_000) };
+    }
+
+    thread_local! {
+        /// Runs once, right after the start-up lock check: a holder taken here
+        /// is acquired after the preflight and before any wipe.
+        pub(crate) static AFTER_PREFLIGHT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(crate) fn run_after_preflight() {
+        if let Some(f) = AFTER_PREFLIGHT.with(|c| c.borrow_mut().take()) {
+            f();
+        }
     }
 
     /// Lowers the threshold until dropped.

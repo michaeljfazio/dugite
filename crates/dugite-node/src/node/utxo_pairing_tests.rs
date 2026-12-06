@@ -1547,8 +1547,9 @@ fn live_run_files(image: &std::path::Path) -> Vec<std::path::PathBuf> {
 /// Damage the live store in `image` the two ways a run is lost, and check
 /// that the store no longer opens.
 ///
-/// A run file is a hard link shared with the store snapshots: it is replaced,
-/// never written through, or the snapshot would be damaged with it.
+/// A run file is a hard link shared with the store snapshots in a real store
+/// (the image copy breaks the link): it is replaced, never written through, so
+/// the snapshot stays whole either way.
 fn damage_live_run(image: &std::path::Path, truncate: bool) {
     let run = live_run_files(image).remove(0);
     if truncate {
@@ -1632,6 +1633,10 @@ async fn a_store_with_a_deleted_run_is_restored_from_its_paired_snapshot() {
     damage_live_run(c.image.path(), false);
     let o = restart_and_replay(&c).await;
     assert_recovered(&c, &o);
+    assert!(
+        o.paired,
+        "the replay after a repair is validated (store paired)"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1640,6 +1645,10 @@ async fn a_store_with_a_truncated_run_is_restored_from_its_paired_snapshot() {
     damage_live_run(c.image.path(), true);
     let o = restart_and_replay(&c).await;
     assert_recovered(&c, &o);
+    assert!(
+        o.paired,
+        "the replay after a repair is validated (store paired)"
+    );
 }
 
 /// A restore that began and never finished leaves a marker and a store in
@@ -1658,6 +1667,10 @@ async fn an_interrupted_store_restore_is_completed_from_the_paired_snapshot() {
     );
     let o = restart_and_replay(&c).await;
     assert_recovered(&c, &o);
+    assert!(
+        o.paired,
+        "the replay after a repair is validated (store paired)"
+    );
     assert!(
         !store.join("RESTORE-IN-PROGRESS").exists(),
         "marker cleared"
@@ -1712,7 +1725,7 @@ async fn a_damaged_store_with_no_paired_snapshot_replays_from_genesis_when_probe
 /// A live session holds the store: the size probe must not read that as
 /// "unusable", set the snapshots aside and wipe the store out from under it.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_store_held_by_a_live_session_is_refused_not_wiped_by_the_probe() {
+async fn a_store_held_by_a_live_session_is_refused_at_start_and_not_wiped() {
     let c = crash_n_ahead(lsm(), 3, Variant::NoLsmSnapshot).await;
     let db = c.image.path().join("db");
     let before = store_and_snapshots(&db);
@@ -1783,5 +1796,121 @@ async fn a_store_held_by_a_live_session_under_a_paired_snapshot_is_refused() {
         lsm_form_snapshots(&db),
         snapshots_before,
         "snapshots intact"
+    );
+}
+
+/// The run is damaged in the live store AND in the pair snapshot: in a real
+/// store they are one hard link, so truncating in place hurts both. (The test
+/// image is a copy, which breaks the link, so both files are truncated here.)
+/// There is nothing to restore: the node refuses to start, and the store is
+/// left byte-identical.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_pair_snapshot_refuses_to_start_and_leaves_the_store_as_it_was() {
+    let c = crash_n_ahead(lsm(), 3, Variant::Paired).await;
+    let db = c.image.path().join("db");
+    let mut runs = live_run_files(c.image.path());
+    let snap_dir = db.join("utxo-store").join("snapshots");
+    for entry in std::fs::read_dir(&snap_dir).expect("snapshots") {
+        let dir = entry.expect("entry").path();
+        for f in std::fs::read_dir(&dir).expect("snapshot dir") {
+            let f = f.expect("entry").path();
+            if f.extension().is_some_and(|e| e == "data") {
+                runs.push(f);
+            }
+        }
+    }
+    for run in &runs {
+        let len = std::fs::metadata(run).expect("meta").len();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(run)
+            .expect("open run")
+            .set_len(len / 2)
+            .expect("truncate in place");
+    }
+    let err = dugite_ledger::utxo_store::UtxoStore::open(db.join("utxo-store"))
+        .expect_err("control: the damaged store must not open");
+    assert!(err.is_damaged(), "control: {err}");
+    let before = store_and_snapshots(&db);
+    let err = super::era_tag_tests::try_build_node(c.image.path(), c.storage.clone())
+        .err()
+        .expect("Node::new must refuse");
+    let msg = err.to_string();
+    assert!(msg.contains("no paired store snapshot"), "{msg}");
+    assert!(
+        msg.contains("older"),
+        "the message says how to go on: {msg}"
+    );
+    assert_untouched(&before, &store_and_snapshots(&db), "the damaged store");
+}
+
+/// A holder that takes the store AFTER the start-up check and before the
+/// ledger starts from genesis: the wipe re-checks and refuses.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_taken_after_the_start_up_check_is_not_wiped_for_a_genesis_replay() {
+    let c = crash_n_ahead(lsm(), 3, Variant::Paired).await;
+    let db = c.image.path().join("db");
+    for entry in std::fs::read_dir(&db).expect("read dir") {
+        let entry = entry.expect("entry");
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("ledger-snapshot")
+        {
+            std::fs::remove_file(entry.path()).expect("remove snapshot file");
+        }
+    }
+    let before = store_and_snapshots(&db);
+    let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot = holder.clone();
+    let store = db.join("utxo-store");
+    super::tests_store_probe::AFTER_PREFLIGHT.with(|c| {
+        *c.borrow_mut() = Some(Box::new(move || {
+            *slot.borrow_mut() =
+                Some(dugite_ledger::utxo_store::UtxoStore::open(&store).expect("hold"));
+        }));
+    });
+    let err = super::era_tag_tests::try_build_node(c.image.path(), c.storage.clone())
+        .err()
+        .expect("Node::new must refuse a store taken after the check");
+    assert!(holder.borrow().is_some(), "control: the hook ran");
+    assert!(
+        err.to_string().contains("locked by another process"),
+        "{err}"
+    );
+    holder.borrow_mut().take();
+    assert_untouched(&before, &store_and_snapshots(&db), "the held store");
+}
+
+/// The same holder, taken after the start-up check, reaches the size probe:
+/// the snapshots are not set aside and the store is not wiped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_taken_after_the_start_up_check_is_refused_by_the_probe() {
+    let c = crash_n_ahead(lsm(), 3, Variant::NoLsmSnapshot).await;
+    let db = c.image.path().join("db");
+    let before = store_and_snapshots(&db);
+    let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot = holder.clone();
+    let store = db.join("utxo-store");
+    super::tests_store_probe::AFTER_PREFLIGHT.with(|c| {
+        *c.borrow_mut() = Some(Box::new(move || {
+            *slot.borrow_mut() =
+                Some(dugite_ledger::utxo_store::UtxoStore::open(&store).expect("hold"));
+        }));
+    });
+    let _probe = super::tests_store_probe::LoweredProbe::to(0);
+    let err = super::era_tag_tests::try_build_node(c.image.path(), c.storage.clone())
+        .err()
+        .expect("Node::new must refuse");
+    assert!(holder.borrow().is_some(), "control: the hook ran");
+    assert!(
+        err.to_string().contains("locked by another process"),
+        "{err}"
+    );
+    holder.borrow_mut().take();
+    assert_untouched(&before, &store_and_snapshots(&db), "the held store");
+    assert!(
+        !lsm_form_snapshots(&db).is_empty(),
+        "snapshots not set aside"
     );
 }

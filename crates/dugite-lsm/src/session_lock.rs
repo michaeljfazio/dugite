@@ -10,6 +10,36 @@ use fs2::FileExt;
 
 use crate::error::{Error, Result};
 
+/// `NotFound`, or `NotADirectory` (a path component is a file).
+fn is_absent(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
+}
+
+/// Take the flock. Only a contended lock means another session holds the
+/// database; any other failure (EACCES, EIO, ENOLCK, a file system without
+/// flock) is reported as what it is, never as "locked by another process".
+fn lock_or_report(file: &File, lock_path: &Path) -> Result<()> {
+    match file.try_lock_exclusive() {
+        Ok(()) => Ok(()),
+        Err(e)
+            if e.kind() == fs2::lock_contended_error().kind()
+                && e.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
+        {
+            Err(Error::DatabaseLocked(format!(
+                "{}: {e}",
+                lock_path.display()
+            )))
+        }
+        Err(e) => Err(Error::Io(std::io::Error::new(
+            e.kind(),
+            format!("cannot take the session lock {}: {e}", lock_path.display()),
+        ))),
+    }
+}
+
 /// An exclusive lock on a database directory.
 ///
 /// The lock is held for the lifetime of this struct. Dropping it releases
@@ -34,8 +64,7 @@ impl SessionLock {
             .write(true)
             .open(&lock_path)?;
 
-        file.try_lock_exclusive()
-            .map_err(|e| Error::DatabaseLocked(format!("{}: {e}", lock_path.display())))?;
+        lock_or_report(&file, &lock_path)?;
 
         Ok(SessionLock {
             _file: file,
@@ -51,11 +80,11 @@ impl SessionLock {
         let lock_path = db_path.join("lock");
         let file = match OpenOptions::new().read(true).write(true).open(&lock_path) {
             Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            // No lock file, or no directory to hold one: nothing holds it.
+            Err(e) if is_absent(&e) => return Ok(()),
             Err(e) => return Err(e.into()),
         };
-        file.try_lock_exclusive()
-            .map_err(|e| Error::DatabaseLocked(format!("{}: {e}", lock_path.display())))?;
+        lock_or_report(&file, &lock_path)?;
         // Dropping `file` releases the flock.
         Ok(())
     }

@@ -427,6 +427,16 @@ pub(crate) const WIPE_TOMBSTONE: &str = "utxo-store.wiping";
 /// snapshots last. Anything else that stops the store from being gone is an
 /// error: the caller must not go on with the stale one.
 pub(crate) fn wipe_utxo_store(store: &Path) -> std::io::Result<()> {
+    // Checked here, immediately before the rename, not only at start-up: the
+    // ledger snapshot loads between the two take minutes, and a tool that
+    // takes the store in that time must not have it moved from under it.
+    // Anything but a free store fails closed.
+    dugite_ledger::utxo_store::UtxoStore::check_not_locked(store).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            format!("not wiping the UTxO store at {}: {e}", store.display()),
+        )
+    })?;
     wipe_utxo_store_with(store, |from, to| std::fs::rename(from, to))
 }
 
