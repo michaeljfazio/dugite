@@ -27,20 +27,29 @@ use num_bigint::BigInt;
 /// Encoding: `tag(30) [numerator, denominator]`.
 const TAG_RATIONAL: u64 = 30;
 
-/// Greatest common divisor (Euclid). Used to reduce decoded `Rational`s to lowest
-/// terms, matching Haskell's `%` smart constructor (#860.4). Callers guarantee at
-/// least one argument is non-zero (the denominator is rejected when zero), so the
-/// result is `>= 1` and division by it is safe.
-fn num_integer_gcd(a: &BigInt, b: &BigInt) -> BigInt {
-    use num_traits::Zero;
-    let (mut a, mut b) = (a.magnitude().clone(), b.magnitude().clone());
+/// Greatest common divisor of two non-negative integers, for reducing a decoded ratio the way
+/// GHC's `%` does (#860.4). Callers guarantee `b != 0`, so the result is `>= 1`.
+///
+/// Exact early exits first: terms that fit a machine word use a machine gcd. Larger terms use
+/// Euclid over `BigInt` remainders. Measured on two ~7 KB bignums (the most a 16 KB transaction
+/// carries), Euclid took 11 ms in a debug build while `num-integer`'s binary `Integer::gcd`
+/// took 117 ms, so the dependency was not adopted.
+fn ratio_gcd(a: &BigInt, b: &BigInt) -> BigInt {
+    use num_traits::{ToPrimitive, Zero};
+    if let (Some(x), Some(y)) = (a.to_u128(), b.to_u128()) {
+        let (mut x, mut y) = (x, y);
+        while y != 0 {
+            (x, y) = (y, x % y);
+        }
+        return BigInt::from(x);
+    }
+    let (mut a, mut b) = (a.clone(), b.clone());
     while !b.is_zero() {
         let t = &a % &b;
         a = b;
         b = t;
     }
-    // `0 % d`: gcd(0, d) = d, so a zero numerator reduces to 0/1
-    BigInt::from(a)
+    a
 }
 
 /// CBOR tag 2: positive bignum (big-endian byte string).
@@ -1583,9 +1592,17 @@ impl<'b> Reader<'b> {
             numerator = -numerator;
             denominator = -denominator;
         }
-        let g = num_integer_gcd(&numerator, &denominator);
-        numerator /= &g;
-        denominator /= &g;
+        if numerator == denominator {
+            // exact, and skips the gcd of two equal multi-kilobyte terms
+            numerator = BigInt::from(1);
+            denominator = BigInt::from(1);
+        } else if numerator == BigInt::from(0) {
+            denominator = BigInt::from(1);
+        } else {
+            let g = ratio_gcd(&numerator, &denominator);
+            numerator /= &g;
+            denominator /= &g;
+        }
         // `boundRational`: n and d must fit a Word64 (a negative numerator never does).
         match (u64::try_from(&numerator), u64::try_from(&denominator)) {
             (Ok(numerator), Ok(denominator)) => Ok(Rational {
@@ -1593,7 +1610,10 @@ impl<'b> Reader<'b> {
                 denominator,
             }),
             _ => Err(SerializationError::CborDecode(format!(
-                "BoundedRatio: {numerator}/{denominator} is outside Word64 (position {pos})"
+                "BoundedRatio: reduced numerator ({} bits, {:?}) / denominator ({} bits) is outside Word64 (position {pos})",
+                numerator.bits(),
+                numerator.sign(),
+                denominator.bits()
             ))),
         }
     }

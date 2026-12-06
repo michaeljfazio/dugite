@@ -357,3 +357,65 @@ fn the_dataset_bignum_and_negative_samples_decode_and_reduce() {
         assert!(rules::unit_interval(&hex::decode("d81e820102").unwrap()).is_ok());
     });
 }
+
+/// A tag-2 bignum over `mantissa` (big-endian, definite, up to 64 KiB).
+fn bignum(mantissa: &[u8]) -> Vec<u8> {
+    let mut o = vec![0xc2, 0x59];
+    o.extend((mantissa.len() as u16).to_be_bytes());
+    o.extend_from_slice(mantissa);
+    o
+}
+
+/// `a * k` over big-endian bytes for a small `a`.
+fn mul_small(k: &[u8], a: u8) -> Vec<u8> {
+    let mut out = vec![0u8; k.len() + 1];
+    let mut carry = 0u16;
+    for (i, b) in k.iter().enumerate().rev() {
+        let v = u16::from(*b) * u16::from(a) + carry;
+        out[i + 1] = v as u8;
+        carry = v >> 8;
+    }
+    out[0] = carry as u8;
+    out
+}
+
+/// Two multi-kilobyte bignum terms (a tx may carry ~16 KB): a pair `3K / 5K` that reduces to
+/// 3/5 (fits Word64, so Haskell accepts it), and a coprime pair `K / K+1` that does not fit
+/// (refused). Both verdicts must come back quickly: the work is bounded by the input, never a
+/// cap that would refuse what Haskell accepts.
+#[test]
+fn multi_kilobyte_bignum_terms_reduce_or_fail_quickly() {
+    // ~7 KB of non-trivial bytes
+    let k: Vec<u8> = (0..7000u32)
+        .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8 | 1)
+        .collect();
+    let accept = ratio(&bignum(&mul_small(&k, 3)), &bignum(&mul_small(&k, 5)));
+    let mut kp1 = k.clone();
+    *kp1.last_mut().unwrap() = kp1.last().unwrap().wrapping_add(1) | 1;
+    kp1[6990] ^= 0x55; // keep K and K' unrelated
+    let refuse = ratio(&bignum(&k), &bignum(&kp1));
+    // equal terms: 2^8000 / 2^8000 = 1
+    let p = {
+        let mut m = vec![0u8; 1001];
+        m[0] = 1;
+        bignum(&m)
+    };
+    let one = ratio(&p, &p);
+    let started = std::time::Instant::now();
+    for (label, term, ok) in [
+        ("3K/5K", &accept, true),
+        ("K/K'", &refuse, false),
+        ("2^8000/2^8000", &one, true),
+    ] {
+        let got = decode_transaction(6, &standalone(6, &body_with_margin(term)));
+        assert_eq!(got.is_ok(), ok, "{label}: {:?}", got.err());
+        if !ok {
+            // the error names sizes, not the multi-kilobyte values
+            let msg = format!("{}", got.unwrap_err());
+            assert!(msg.len() < 300, "{label}: error is {} bytes", msg.len());
+        }
+    }
+    let took = started.elapsed();
+    eprintln!("multi-kilobyte bignum ratios: {took:?}");
+    assert!(took < std::time::Duration::from_secs(1), "took {took:?}");
+}
