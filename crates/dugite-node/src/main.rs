@@ -858,6 +858,9 @@ async fn run_dump_snapshot(args: DumpSnapshotArgs) -> Result<()> {
     if let Some(ref sg) = shelley_genesis_opt {
         ledger.set_epoch_length(sg.epoch_length, sg.security_param);
         ledger.update_quorum = sg.update_quorum;
+        // Mirror init_fresh_ledger: the MIR genesis-signature quorum check
+        // intersects witnesses with these delegate key hashes.
+        ledger.set_genesis_delegates(&sg.gen_delegs_entries());
         // Seed Byron genesis UTxOs via seed_genesis_utxos (which deducts from reserves).
         // reserves = maxLovelaceSupply - Σ(genesis UTxO lovelace)
         //
@@ -1000,14 +1003,29 @@ async fn run_dump_snapshot(args: DumpSnapshotArgs) -> Result<()> {
     // Incremental stake tracking is accurate from genesis — no full UTxO rebuild
     // needed at epoch boundaries. needs_stake_rebuild defaults to false.
 
+    // LOCAL-ONLY: DUGITE_DUMP_VALIDATE_ALL=1 applies every block with full
+    // validation and aborts on the first failure.
+    let validate_all = std::env::var("DUGITE_DUMP_VALIDATE_ALL").as_deref() == Ok("1");
+    let apply_mode = if validate_all {
+        dugite_ledger::BlockValidationMode::ValidateAll
+    } else {
+        dugite_ledger::BlockValidationMode::ApplyOnly
+    };
+    info!(validate_all, "dump-snapshot apply mode");
+
     info!("Replaying blocks from ImmutableDB...");
 
     // Dump-snapshot replay walks from genesis (start_after_slot = 0).
     mithril::replay_from_chunk_files(&immutable_dir, 0, byron_epoch_length, |cbor| {
-        let block = dugite_serialization::decode_block_minimal_with_byron_epoch_length(
-            cbor,
-            byron_epoch_length,
-        )
+        // ValidateAll needs the witness set; the minimal decode leaves it empty.
+        let block = if validate_all {
+            dugite_serialization::decode_block_with_byron_epoch_length(cbor, byron_epoch_length)
+        } else {
+            dugite_serialization::decode_block_minimal_with_byron_epoch_length(
+                cbor,
+                byron_epoch_length,
+            )
+        }
         .map_err(|e| anyhow::anyhow!("Block decode error: {e}"))?;
 
         let block_slot = block.slot().0;
@@ -1020,7 +1038,18 @@ async fn run_dump_snapshot(args: DumpSnapshotArgs) -> Result<()> {
         // handles invalid tx collateral fees vs declared fees).
         let fees_before = ledger.utxo.epoch_fees.0;
 
-        if let Err(e) = ledger.apply_block(&block, dugite_ledger::BlockValidationMode::ApplyOnly) {
+        if let Err(e) = ledger.apply_block(&block, apply_mode) {
+            if validate_all {
+                tracing::error!(
+                    slot = block_slot,
+                    block_hash = %block.hash().to_hex(),
+                    "dump-snapshot: ValidateAll apply failed: {e:?} / {e}"
+                );
+                return Err(anyhow::anyhow!(
+                    "ValidateAll apply failed at slot {block_slot} block {}: {e}",
+                    block.hash().to_hex()
+                ));
+            }
             if !format!("{e}").contains("Block does not connect") {
                 tracing::warn!(slot = block_slot, "Block apply failed: {e}");
             }
