@@ -1420,6 +1420,24 @@ pub struct Node {
     /// 38k reward accounts) stalls the apply loop for every single block.
     last_query_state_update: Instant,
 
+    /// The protocol version and cost models the mempool's Phase-2 results were last
+    /// validated under, recorded at EVERY applied block (whatever the mempool holds) and
+    /// after every rollback revalidation (`record_phase2_basis`).
+    ///
+    /// Mempool revalidation skips Phase-2 on an unchanged basis, as Haskell does: its
+    /// `reapplyValidatedTx` (`Shelley/API/Mempool.hs:420-438`) runs a full `ValidateAll` only
+    /// when the major protocol version differs from the one the transaction was validated
+    /// under (:428), and otherwise `ValidateSuchThat (notElem lblStatic)` over the cached
+    /// `StAnnTx` — and Phase-2 is `lblStatic` (`Alonzo/Rules/Utxos.hs:417-418`). Haskell does
+    /// NOT re-run Phase-2 on every sync. A cost-model change is caught there by the NON-static
+    /// `checkScriptIntegrityHash` (`Alonzo/Rules/Utxow.hs:382-384`). dugite's basis (major
+    /// protocol version AND cost models) is a strict superset of Haskell's trigger: when it
+    /// changes, every remaining transaction's Phase-2 is re-run once. `None` counts as changed
+    /// (fail closed): the first revalidation of a process re-runs it, since transactions
+    /// admitted before any basis was recorded carry no proof of what they were evaluated
+    /// under.
+    mempool_phase2_basis: std::sync::Mutex<Option<dugite_ledger::validation::Phase2Basis>>,
+
     /// Wall-clock of the last `sync_volatile_wal()` call.  Used by
     /// `process_forward_blocks` to bound the in-catch-up WAL loss window by
     /// fsyncing every ~1 s when `volatile_wal_sync_at_tip == false`.  When
@@ -3683,6 +3701,7 @@ impl Node {
                 sched
             },
             last_query_state_update: Instant::now(),
+            mempool_phase2_basis: std::sync::Mutex::new(None),
             last_volatile_wal_sync: Instant::now(),
             peer_intersection_established: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             ingestion_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -10349,6 +10368,15 @@ impl Node {
             self.mempool
                 .remove_txs_with_reason(&confirmed, dugite_mempool::MempoolRemoveReason::Mined);
         }
+        // The Phase-2 basis is recorded at every block, mempool empty or not.
+        let rerun_phase2 = {
+            let ls = self.ledger_state.read().await;
+            let mut recorded = self
+                .mempool_phase2_basis
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            record_phase2_basis(&mut recorded, &ls.epochs.protocol_params)
+        };
         if !self.mempool.is_empty() {
             let consumed_inputs: std::collections::HashSet<_> = block
                 .transactions
@@ -10378,6 +10406,15 @@ impl Node {
             let utxo_view =
                 dugite_ledger::utxo::CompositeUtxoView::new(&ls.utxo.utxo_set, virtual_utxos);
             let ctx = ls.mempool_validation_context();
+            // A protocol-version or cost-model change since the last block makes the
+            // Phase-2 results of the transactions still here stale: re-run them (#1308).
+            if rerun_phase2 {
+                tracing::info!(
+                    protocol_version = ls.epochs.protocol_params.protocol_version_major,
+                    "Mempool: protocol version or cost models changed — re-running Phase-2 \
+                     for the remaining transactions"
+                );
+            }
             self.mempool.revalidate_all(|tx| {
                 // Cheap first pass: an input consumed by the block just applied
                 // is gone even though the virtual-UTxO overlay may still list
@@ -10409,7 +10446,7 @@ impl Node {
                     );
                     return false;
                 }
-                match dugite_ledger::validation::reapply_tx_for_mempool(
+                match dugite_ledger::validation::reapply_tx_for_mempool_with_phase2(
                     tx,
                     &utxo_view,
                     &ls.epochs.protocol_params,
@@ -10417,6 +10454,7 @@ impl Node {
                     tx_size,
                     Some(&slot_config),
                     ctx.clone(),
+                    rerun_phase2,
                 ) {
                     Ok(()) => true,
                     Err(errors) => {
@@ -11991,6 +12029,25 @@ pub(crate) fn next_forged_block_number(
 /// The snapshot therefore still LAGS while catching up — but coherently, and
 /// it converges; that is a lag, not the torn read a per-field refresh would
 /// have introduced.
+/// Record the Phase-2 basis of the ledger now in force and say whether the Phase-2 results
+/// of the transactions still in the mempool are stale (the basis differs from the recorded
+/// one, or none was recorded).
+///
+/// Called at EVERY applied block, before and independently of the mempool-emptiness check:
+/// recording only when the mempool was non-empty let a boundary pass unrecorded over an empty
+/// mempool, so that a later A -> B -> A flip (or a rollback across the boundary) left the
+/// recorded basis equal to the current one while transactions admitted under the other were
+/// still inside.
+pub(crate) fn record_phase2_basis(
+    recorded: &mut Option<dugite_ledger::validation::Phase2Basis>,
+    params: &dugite_primitives::protocol_params::ProtocolParameters,
+) -> bool {
+    let basis = dugite_ledger::validation::Phase2Basis::of(params);
+    let stale = basis.invalidates(recorded.as_ref());
+    *recorded = Some(basis);
+    stale
+}
+
 pub(crate) fn query_state_refresh_interval(at_tip: bool) -> std::time::Duration {
     if at_tip {
         std::time::Duration::ZERO
@@ -17011,5 +17068,87 @@ pub(crate) mod tests_store_probe {
         fn drop(&mut self) {
             FROM_SLOT.with(|c| c.set(10_000_000));
         }
+    }
+}
+
+#[cfg(test)]
+mod phase2_basis_tests {
+    use super::record_phase2_basis;
+    use dugite_primitives::protocol_params::ProtocolParameters;
+
+    fn params(pv: u64, v3: Option<Vec<i64>>) -> ProtocolParameters {
+        let mut p = ProtocolParameters::mainnet_defaults();
+        p.protocol_version_major = pv;
+        p.cost_models.plutus_v3 = v3;
+        p
+    }
+
+    /// The node records the basis at EVERY block and reports staleness against the previous
+    /// block's, so an A -> B -> A cost-model flip over an EMPTY mempool (nothing to revalidate
+    /// at B) is still seen at the second A: a transaction admitted at B is stale then.
+    #[test]
+    fn a_flip_there_and_back_is_seen_at_each_step() {
+        let a = params(10, Some(vec![1; 297]));
+        let b = params(10, Some(vec![2; 297]));
+        let mut recorded = None;
+        assert!(
+            record_phase2_basis(&mut recorded, &a),
+            "nothing recorded: fail closed"
+        );
+        assert!(!record_phase2_basis(&mut recorded, &a), "unchanged");
+        assert!(record_phase2_basis(&mut recorded, &b), "A -> B");
+        assert!(record_phase2_basis(&mut recorded, &a), "B -> A");
+        assert!(!record_phase2_basis(&mut recorded, &a), "settled");
+    }
+
+    /// A protocol-version change alone is enough.
+    #[test]
+    fn a_protocol_version_change_is_stale() {
+        let mut recorded = None;
+        record_phase2_basis(&mut recorded, &params(9, None));
+        assert!(record_phase2_basis(&mut recorded, &params(10, None)));
+    }
+
+    /// After a rollback revalidation the recorded basis is the ROLLED-BACK ledger's: the next
+    /// forward block that crosses the boundary again is stale, and one that does not is not.
+    #[test]
+    fn a_rollback_across_a_boundary_records_the_rolled_back_basis() {
+        let (old, new) = (params(9, None), params(10, None));
+        let mut recorded = None;
+        record_phase2_basis(&mut recorded, &new); // forward over the boundary
+        record_phase2_basis(&mut recorded, &old); // the rollback's revalidation records `old`
+        assert!(
+            record_phase2_basis(&mut recorded, &new),
+            "forward again: stale"
+        );
+        assert!(
+            !record_phase2_basis(&mut recorded, &new),
+            "and then settled"
+        );
+    }
+
+    /// The wiring, pinned at the source: the post-block revalidation records the basis BEFORE
+    /// its mempool-emptiness test (so an empty mempool still records), and the rollback
+    /// revalidation records it too. A `Node` cannot be built in a unit test, so this is a
+    /// guard on the two call sites, next to the behavioural tests above.
+    #[test]
+    fn both_revalidation_paths_record_the_basis() {
+        let apply = include_str!("mod.rs");
+        let record = apply
+            .find("record_phase2_basis(&mut recorded, &ls.epochs.protocol_params)")
+            .expect("the post-block path records the basis");
+        let sweep = apply[record..]
+            .find("if !self.mempool.is_empty() {")
+            .expect("the mempool sweep follows");
+        assert!(
+            sweep > 0,
+            "the record precedes the emptiness test that guards the sweep"
+        );
+        assert!(
+            include_str!("sync.rs").contains(
+                "super::record_phase2_basis(&mut recorded, &ledger.epochs.protocol_params)"
+            ),
+            "the rollback revalidation records the rolled-back basis"
+        );
     }
 }
