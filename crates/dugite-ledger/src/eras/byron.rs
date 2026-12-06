@@ -1438,29 +1438,42 @@ fn up_adpt_thd(num_gen_keys: u64, pp: &ByronProtocolParameters) -> u64 {
 /// Decode a `TxFeePolicy` (`Common/TxFeePolicy.hs` L93-99, `TxSizeLinear.hs`
 /// L70-75) into the adopted record's `(summand, (numerator, denominator))`.
 ///
-/// `[0, #6.24(bytes(cbor [a, b]))]` with `a` and `b` `Nano`s, i.e. integers
-/// scaled by 10^9: `a` becomes `round (a / 10^9)` lovelace (`mkLovelace .
-/// round`, at most `maxLovelaceVal`) and `b` the exact rational `b / 10^9`,
-/// reduced as Haskell's `Rational` is. `None` if it does not decode.
+/// `[0, #6.24(bytes(cbor [a, b]))]` with `a` and `b` `Nano`s, i.e. `Integer`s
+/// scaled by 10^9 (any CBOR integer, negative or a bignum included). Upstream:
+///
+/// ```haskell
+/// !a <- wrapLovelaceError . mkLovelace . round =<< decCBOR @Nano
+/// !b <- toRational <$> decCBOR @Nano
+/// ```
+///
+/// `round` is to nearest, ties to even, and its result type is `Word64`, so the
+/// rounded integer WRAPS modulo 2^64 before `mkLovelace` bounds it by 45e15.
+/// The multiplier is the exact rational `b / 10^9`, reduced.
+///
+/// The adopted record holds the multiplier as an unsigned `(u64, u64)` (its
+/// serialised layout), so a NEGATIVE multiplier, or one whose reduced numerator
+/// exceeds `u64`, which upstream accepts, cannot be represented and is refused
+/// like any undecodable policy ([`ByronUpdateError::MalformedTxFeePolicy`]).
+/// Neither can come from a genesis delegate's proposal on any real network.
 fn decode_tx_fee_policy(raw: &[u8]) -> Option<(u64, (u64, u64))> {
-    fn int(d: &mut minicbor::Decoder<'_>) -> Option<u128> {
-        // `Nano` is an `Integer`: an unsigned int, or a positive bignum.
+    fn int(d: &mut minicbor::Decoder<'_>) -> Option<i128> {
         match d.datatype().ok()? {
             minicbor::data::Type::Tag => {
-                if d.tag().ok()?.as_u64() != 2 {
-                    return None;
-                }
+                let tag = d.tag().ok()?.as_u64();
                 let bytes = d.bytes().ok()?;
-                if bytes.len() > 16 {
+                if bytes.len() > 15 {
                     return None;
                 }
-                Some(
-                    bytes
-                        .iter()
-                        .fold(0u128, |acc, b| (acc << 8) | u128::from(*b)),
-                )
+                let n = bytes
+                    .iter()
+                    .fold(0i128, |acc, b| (acc << 8) | i128::from(*b));
+                match tag {
+                    2 => Some(n),
+                    3 => Some(-1 - n), // `-1 - n`, CBOR's negative bignum
+                    _ => None,
+                }
             }
-            _ => Some(u128::from(d.u64().ok()?)),
+            _ => Some(i128::from(d.int().ok()?)),
         }
     }
     let mut d = minicbor::Decoder::new(raw);
@@ -1482,17 +1495,19 @@ fn decode_tx_fee_policy(raw: &[u8]) -> Option<(u64, (u64, u64))> {
     if i.position() != inner.len() {
         return None;
     }
-    const NANO: u128 = 1_000_000_000;
-    // `round` of a / 10^9: to nearest, ties to even.
-    let (q, r) = (a / NANO, a % NANO);
-    let summand = if 2 * r > NANO || (2 * r == NANO && q % 2 == 1) {
+    const NANO: i128 = 1_000_000_000;
+    // `round` (nearest, ties to even) to an Integer, then `fromInteger :: Word64`.
+    let (q, r) = (a.div_euclid(NANO), a.rem_euclid(NANO));
+    let rounded = if 2 * r > NANO || (2 * r == NANO && q.rem_euclid(2) == 1) {
         q + 1
     } else {
         q
     };
+    let summand = u64::try_from(rounded.rem_euclid(1i128 << 64)).ok()?;
     if summand > 45_000_000_000_000_000 {
         return None;
     }
+    let numerator = u128::try_from(b).ok()?; // a negative multiplier: see above
     fn gcd(a: u128, b: u128) -> u128 {
         if b == 0 {
             a
@@ -1500,11 +1515,13 @@ fn decode_tx_fee_policy(raw: &[u8]) -> Option<(u64, (u64, u64))> {
             gcd(b, a % b)
         }
     }
-    let g = gcd(b, NANO);
-    let (num, den) = (b / g, NANO / g);
+    let g = gcd(numerator, NANO as u128);
     Some((
-        u64::try_from(summand).ok()?,
-        (u64::try_from(num).ok()?, u64::try_from(den).ok()?),
+        summand,
+        (
+            u64::try_from(numerator / g).ok()?,
+            u64::try_from(NANO as u128 / g).ok()?,
+        ),
     ))
 }
 
@@ -1903,7 +1920,8 @@ fn register_proposal(
         }
         let can_follow = match update.app_versions.get(app_name) {
             None => app_version == 0 || app_version == 1,
-            Some((current, _)) => u64::from(app_version) == u64::from(*current) + 1,
+            // `NumSoftwareVersion` is a `Word32`: `currentAppVersion + 1` wraps.
+            Some((current, _)) => app_version == current.wrapping_add(1),
         };
         if !can_follow {
             return Err(ByronUpdateError::InvalidSoftwareVersion {
@@ -4359,6 +4377,39 @@ mod byron_update_state_tests {
         let mut bad_tag = fee_policy_cbor(1, 1);
         bad_tag[1] = 1;
         assert_eq!(decode_tx_fee_policy(&bad_tag), None);
+        // `round` yields a Word64: a summand of 2^64 + 5 lovelace wraps to 5, and a
+        // negative one wraps to a huge value that `mkLovelace` refuses.
+        let wrap = |nano: i128| {
+            let mut inner = Vec::new();
+            let mut e = minicbor::Encoder::new(&mut inner);
+            e.array(2).unwrap();
+            let neg = nano < 0;
+            let mag = if neg {
+                (-1 - nano) as u128
+            } else {
+                nano as u128
+            };
+            let bytes = mag.to_be_bytes();
+            let bytes = &bytes[bytes.iter().position(|b| *b != 0).unwrap_or(15)..];
+            e.tag(minicbor::data::Tag::new(if neg { 3 } else { 2 }))
+                .unwrap()
+                .bytes(bytes)
+                .unwrap();
+            e.u64(1_000_000_000).unwrap();
+            let mut out = Vec::new();
+            let mut e = minicbor::Encoder::new(&mut out);
+            e.array(2).unwrap().u8(0).unwrap();
+            e.tag(minicbor::data::Tag::new(24))
+                .unwrap()
+                .bytes(&inner)
+                .unwrap();
+            out
+        };
+        assert_eq!(
+            decode_tx_fee_policy(&wrap(((1i128 << 64) + 5) * 1_000_000_000)),
+            Some((5, (1, 1)))
+        );
+        assert_eq!(decode_tx_fee_policy(&wrap(-5_000_000_000)), None);
         assert_eq!(decode_tx_fee_policy(&[0x00]), None);
         let mut trailing = fee_policy_cbor(1, 1);
         trailing.push(0);
