@@ -108,6 +108,16 @@ impl LocalTxSubmissionServer {
                                 }
                                 dec.bytes().map_err(|e| malformed(e.to_string()))?.to_vec()
                             }
+                            // Byron's `GenTx` is `[0, [tag, payload]]`, with no tag-24 wrapper
+                            // (ouroboros-consensus `Byron/Node/Serialisation.hs` L177-179;
+                            // golden `GenTx_Byron`). Its raw CBOR value goes to the validator,
+                            // which answers `WrongEra` for any ledger past Byron, as consensus
+                            // does after `matchTx` fails to re-decode it.
+                            Ok(Type::Array) if era_id == 0 => {
+                                let start = dec.position();
+                                dec.skip().map_err(|e| malformed(e.to_string()))?;
+                                msg_bytes[start..dec.position()].to_vec()
+                            }
                             Ok(other) => {
                                 return Err(malformed(format!(
                                     "GenTx must be #6.24(bytes), got {other:?}"
@@ -535,5 +545,36 @@ mod tests {
             .unwrap();
         assert!(result.is_err());
         assert!(egress_rx.try_recv().is_err(), "no MsgRejectTx is sent");
+    }
+
+    /// A Byron `GenTx` is `[0, [tag, payload]]` with no tag-24 wrapper (golden `GenTx_Byron`):
+    /// the server hands its raw value to the validator and answers its verdict
+    /// (`MsgRejectTx`) instead of ending the session.
+    #[tokio::test]
+    async fn a_byron_gentx_without_tag24_reaches_the_validator() {
+        let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
+        let validator = RejectAllValidator;
+        let handle = tokio::spawn(async move {
+            LocalTxSubmissionServer::run(&mut channel, &validator, |_, _| Ok(())).await
+        });
+        // [0, [0, [0, [1, 2]]]]: MsgSubmitTx, GenTx = [era 0, [tag 0, payload]]
+        let mut buf = Vec::new();
+        let mut enc = Encoder::new(&mut buf);
+        enc.array(2).unwrap();
+        enc.u64(TAG_SUBMIT_TX).unwrap();
+        enc.array(2).unwrap();
+        enc.u16(0).unwrap();
+        enc.array(2).unwrap();
+        enc.u8(0).unwrap();
+        enc.array(2).unwrap();
+        enc.u8(1).unwrap();
+        enc.u8(2).unwrap();
+        ingress_tx.send(Bytes::from(buf)).await.unwrap();
+        let (_, _, resp) = egress_rx.recv().await.unwrap();
+        let mut dec = Decoder::new(&resp);
+        dec.array().unwrap();
+        assert_eq!(dec.u64().unwrap(), TAG_REJECT_TX);
+        ingress_tx.send(Bytes::from(encode_done())).await.unwrap();
+        let _ = handle.await;
     }
 }

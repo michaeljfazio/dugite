@@ -605,6 +605,22 @@ pub(crate) fn match_tx(
     ledger_era: u16,
     tx_bytes: &[u8],
 ) -> Result<(u16, dugite_primitives::transaction::Transaction), MatchTxError> {
+    if tagged_era == 0 && ledger_era != 0 {
+        // A Byron `GenTx` (`[0, [tag, payload]]`, no tag 24) is well formed to cardano-node, and
+        // `matchTx` then fails to read its serialisation with any later era's decoder:
+        // `HardForkApplyTxErrWrongEra`. dugite does not decode Byron txs of that wire form; the
+        // shape is checked and the verdict is the one consensus gives.
+        let mut d = minicbor::Decoder::new(tx_bytes);
+        let shaped = d.array().ok() == Some(Some(2))
+            && d.u8().is_ok()
+            && d.skip().is_ok()
+            && d.position() == tx_bytes.len();
+        return Err(if shaped {
+            MatchTxError::WrongEra
+        } else {
+            MatchTxError::Codec("Byron GenTx is not [tag, payload]".into())
+        });
+    }
     let tx = dugite_serialization::decode_transaction(tagged_era, tx_bytes)
         .map_err(|e| MatchTxError::Codec(e.to_string()))?;
     if tagged_era == ledger_era {
@@ -613,6 +629,41 @@ pub(crate) fn match_tx(
     dugite_serialization::decode_transaction(ledger_era, tx_bytes)
         .map(|ledger_tx| (ledger_era, ledger_tx))
         .map_err(|_| MatchTxError::WrongEra)
+}
+
+/// Re-decode every mempool tx with the LEDGER era's decoder after a hard fork.
+///
+/// The mempool holds txs of the ledger era, and every announced `GenTxId` names that era; a tx
+/// the new era's decoder refuses would be announced as a tx of an era it cannot be read in,
+/// which is a codec failure on a Haskell peer. Haskell reapplies the mempool at the new era
+/// through the new era's `GenTx` (`InjectTxs.hs` `rematchValidatedTxs`: a past-era tx is kept
+/// when it decodes in the tip era, reported untranslatable otherwise). A tx that does not
+/// decode is evicted (with its dependents); one that does has its stored object replaced by the
+/// new-era decode. Txs already of the ledger era are untouched. Returns the number evicted.
+pub(crate) fn rematch_mempool_to_ledger_era(
+    mempool: &dugite_mempool::Mempool,
+    ledger_era: u16,
+) -> usize {
+    let mut evicted = 0;
+    for hash in mempool.tx_hashes_ordered() {
+        let Some(tx) = mempool.get_tx(&hash) else {
+            continue; // removed as a dependent of an earlier eviction
+        };
+        if u16::try_from(tx.era.to_era_index()).ok() == Some(ledger_era) {
+            continue;
+        }
+        let Some(bytes) = mempool.get_tx_cbor(&hash) else {
+            continue;
+        };
+        let replaced = dugite_serialization::decode_transaction(ledger_era, &bytes)
+            .map(|new| mempool.replace_tx_object(new))
+            .unwrap_or(false);
+        if !replaced {
+            mempool.remove_tx_with_reason(&hash, dugite_mempool::MempoolRemoveReason::Evicted);
+            evicted += 1;
+        }
+    }
+    evicted
 }
 
 /// Add a tx `validate_tx` accepted to the mempool, as the object the validator judged.

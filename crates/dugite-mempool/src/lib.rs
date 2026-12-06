@@ -992,6 +992,20 @@ impl Mempool {
         self.txs.get(tx_hash).map(|r| r.tx.clone())
     }
 
+    /// Replace the stored object of a pooled tx by `tx`, the same transaction decoded again
+    /// (a hard fork re-decodes the mempool in the new era's decoder). Refused, returning
+    /// `false`, unless `tx` has the same id and the same inputs, so the fee index, the claimed
+    /// inputs and the virtual UTxO overlay stay valid.
+    pub fn replace_tx_object(&self, tx: Transaction) -> bool {
+        match self.txs.get_mut(&tx.hash) {
+            Some(mut entry) if entry.tx.body.inputs == tx.body.inputs => {
+                entry.tx = tx;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Get a transaction's size in bytes
     pub fn get_tx_size(&self, tx_hash: &TransactionHash) -> Option<usize> {
         self.txs.get(tx_hash).map(|r| r.size_bytes)

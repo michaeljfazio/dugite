@@ -10146,6 +10146,15 @@ impl Node {
                 }
                 sc
             };
+            // After a hard fork the pooled txs are re-decoded in the new era (a tx its decoder
+            // refuses is evicted), so the era every `GenTxId` is announced under is one each
+            // tx reads in.
+            {
+                let ledger_era = self.era_history.read().await.current_era().to_era_index();
+                if let Ok(ledger_era) = u16::try_from(ledger_era) {
+                    serve::rematch_mempool_to_ledger_era(&self.mempool, ledger_era);
+                }
+            }
             let virtual_utxos = self.mempool.virtual_utxo_snapshot();
             let utxo_view =
                 dugite_ledger::utxo::CompositeUtxoView::new(&ls.utxo.utxo_set, virtual_utxos);

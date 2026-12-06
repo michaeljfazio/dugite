@@ -148,3 +148,80 @@ fn blockfetch_refuses_a_block_without_the_tag24_wrapper() {
         "a bare byte string is not a Serialised block"
     );
 }
+
+// ── content, not just the envelope ──────────────────────────────────────────
+
+/// The HFC era index a golden's `NS` envelope names.
+fn era_index(bytes: &[u8]) -> u8 {
+    let mut d = minicbor::Decoder::new(bytes);
+    d.array().unwrap();
+    d.u8().unwrap()
+}
+
+/// Every `GenTx` cardano-node writes is `[era, #6.24(bstr(tx))]`, and the tx inside is read by
+/// the standalone transaction decoder of that era, to its last byte. The same bytes come out of
+/// the TxSubmission2 `MsgReplyTxs` codec as `(era, tx)`.
+#[test]
+fn every_gentx_cardano_node_writes_decodes_in_its_era() {
+    for era in [
+        "Shelley", "Allegra", "Mary", "Alonzo", "Babbage", "Conway", "Dijkstra",
+    ] {
+        let gentx = golden("GenTx", era).unwrap_or_else(|| panic!("fixture GenTx_{era}"));
+        let idx = era_index(&gentx);
+        let mut d = minicbor::Decoder::new(&gentx);
+        d.array().unwrap();
+        d.u8().unwrap();
+        assert_eq!(
+            d.tag().unwrap().as_u64(),
+            24,
+            "{era}: the tx is #6.24(bstr)"
+        );
+        let tx = d.bytes().unwrap().to_vec();
+        assert_eq!(
+            d.position(),
+            gentx.len(),
+            "{era}: nothing follows the GenTx"
+        );
+        dugite_serialization::decode_transaction(u16::from(idx), &tx).unwrap_or_else(|e| {
+            panic!("{era} (era index {idx}): the golden tx does not decode: {e}")
+        });
+
+        // And through the TxSubmission2 codec: `[3, [GenTx]]`.
+        let mut msg = vec![0x82, 0x03, 0x81];
+        msg.extend_from_slice(&gentx);
+        match dugite_network::protocol::txsubmission::decode_message(&msg)
+            .unwrap_or_else(|e| panic!("{era}: {e}"))
+        {
+            dugite_network::protocol::txsubmission::TxSubmissionMessage::MsgReplyTxs(txs) => {
+                assert_eq!(txs, vec![(idx, tx)], "{era}");
+            }
+            other => panic!("{era}: {other:?}"),
+        }
+    }
+}
+
+/// A Byron `GenTx` is `[0, [tag, payload]]` with no tag 24 (golden `GenTx_Byron`).
+#[test]
+fn the_byron_gentx_has_no_tag24_wrapper() {
+    let gentx = golden("GenTx", "Byron").expect("fixture GenTx_Byron");
+    let mut d = minicbor::Decoder::new(&gentx);
+    assert_eq!(d.array().unwrap(), Some(2));
+    assert_eq!(d.u8().unwrap(), 0);
+    assert_eq!(d.array().unwrap(), Some(2), "[tag, payload]");
+    assert_eq!(d.u8().unwrap(), 0);
+    d.skip().unwrap();
+    assert_eq!(d.position(), gentx.len());
+}
+
+/// Every header cardano-node writes, Shelley to Dijkstra, decodes (header body and signature)
+/// by the decoder the node runs on ChainSync intake.
+#[test]
+fn every_header_cardano_node_writes_decodes() {
+    for era in [
+        "Shelley", "Allegra", "Mary", "Alonzo", "Babbage", "Conway", "Dijkstra",
+    ] {
+        let header = golden("Header", era).unwrap_or_else(|| panic!("fixture Header_{era}"));
+        dugite_serialization::decode_wire_wrapped_block_header(&header)
+            .unwrap_or_else(|e| panic!("{era}: the golden header does not decode: {e}"));
+    }
+}

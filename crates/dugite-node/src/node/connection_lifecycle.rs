@@ -265,7 +265,7 @@ pub(crate) fn admit_n2n_tx(
             tx_metrics
                 .transactions_rejected
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return TxAdmission::Convict;
+            return TxAdmission::ConvictUndecodable;
         }
         Err(super::serve::MatchTxError::WrongEra) => {
             debug!(
@@ -8766,7 +8766,7 @@ mod blockfetch_leftover_tests {
                 // rejection.
                 assert_eq!(
                     got,
-                    TxAdmission::Convict,
+                    TxAdmission::ConvictUndecodable,
                     "{name}: a tx followed by {junk:02x?} is a codec failure"
                 );
                 assert!(
@@ -8860,7 +8860,7 @@ mod blockfetch_leftover_tests {
                     &NodeMetrics::new(),
                     &validator
                 ),
-                TxAdmission::Convict,
+                TxAdmission::ConvictUndecodable,
                 "a Conway tx tagged era {wrong}"
             );
             assert!(validator.0.lock().unwrap().is_empty());
