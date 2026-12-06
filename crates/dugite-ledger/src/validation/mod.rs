@@ -1001,8 +1001,8 @@ pub enum ValidationError {
         inputs: u64,
         outputs: u64,
         fee: u64,
-        consumed: dugite_primitives::value::Value,
-        produced: dugite_primitives::value::Value,
+        consumed: dugite_primitives::value::WideValue,
+        produced: dugite_primitives::value::WideValue,
     },
     #[error("Fee too small: minimum={minimum}, actual={actual}")]
     FeeTooSmall { minimum: u64, actual: u64 },

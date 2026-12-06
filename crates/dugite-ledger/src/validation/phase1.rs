@@ -834,18 +834,19 @@ fn add_assets(into: &mut WideAssets, from: &dugite_primitives::value::MultiAsset
     }
 }
 
-/// The wire `Value`'s bundle: no zero entries, quantities clamped to `u64` (a clamp
-/// only matters for a bundle no ledger `Value` here can hold).
-fn narrow_assets(assets: &WideAssets) -> dugite_primitives::value::MultiAsset {
-    let mut out: dugite_primitives::value::MultiAsset = std::collections::BTreeMap::new();
+/// The failure payload's `WideValue`: no zero quantities, nothing clamped.
+fn wide_value(coin: u128, assets: &WideAssets) -> dugite_primitives::value::WideValue {
+    let mut multi_asset: std::collections::BTreeMap<_, std::collections::BTreeMap<_, u128>> =
+        std::collections::BTreeMap::new();
     for ((policy, name), qty) in assets {
         if *qty != 0 {
-            out.entry(*policy)
+            multi_asset
+                .entry(*policy)
                 .or_default()
-                .insert(name.clone(), (*qty).min(u64::MAX as u128) as u64);
+                .insert(name.clone(), *qty);
         }
     }
-    out
+    dugite_primitives::value::WideValue { coin, multi_asset }
 }
 
 /// Return `true` when any input UTxO or output carries non-ADA tokens.
@@ -2463,12 +2464,14 @@ pub(super) fn run_phase1_rules(
                     inputs: balance.consumed.min(u64::MAX as u128) as u64,
                     outputs: balance.produced.saturating_sub(fee).min(u64::MAX as u128) as u64,
                     fee: body.fee.0,
-                    consumed: dugite_primitives::value::Value::lovelace(
-                        balance.consumed.min(u64::MAX as u128) as u64,
-                    ),
-                    produced: dugite_primitives::value::Value::lovelace(
-                        balance.produced.min(u64::MAX as u128) as u64,
-                    ),
+                    consumed: dugite_primitives::value::WideValue {
+                        coin: balance.consumed,
+                        multi_asset: Default::default(),
+                    },
+                    produced: dugite_primitives::value::WideValue {
+                        coin: balance.produced,
+                        multi_asset: Default::default(),
+                    },
                 });
             }
         }
@@ -2542,10 +2545,7 @@ pub(super) fn run_phase1_rules(
         // `getConsumedMaryValue` / `conwayProducedValue`: inputs + refunds +
         // withdrawals + minted vs outputs + fee + deposits + donation + burned).
         if consumed != produced || consumed_assets != produced_assets {
-            let to_value = |coin: u128, assets: &WideAssets| dugite_primitives::value::Value {
-                coin: dugite_primitives::value::Lovelace(coin.min(u64::MAX as u128) as u64),
-                multi_asset: narrow_assets(assets),
-            };
+            let to_value = |coin: u128, assets: &WideAssets| wide_value(coin, assets);
             errors.push(ValidationError::ValueNotConserved {
                 inputs: consumed.min(u64::MAX as u128) as u64,
                 outputs: output_value.min(u64::MAX as u128) as u64,

@@ -48,7 +48,7 @@ pub use transaction::{
     encode_ledger_transaction_output, encode_proposal_procedures, encode_redeemers,
     encode_transaction, encode_transaction_body, encode_transaction_output, encode_witness_set,
 };
-pub use value::encode_value;
+pub use value::{encode_value, encode_wide_value};
 
 #[cfg(test)]
 mod tests {

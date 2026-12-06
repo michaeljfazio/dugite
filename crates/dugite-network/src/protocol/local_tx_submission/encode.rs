@@ -79,10 +79,13 @@ pub fn encode_apply_tx_err(error: &TxValidationError, era_id: u16) -> Vec<u8> {
     enc.u16(era_id).expect("infallible");
 
     // Array of ConwayLedgerPredFailure items
-    enc.array(errors.len() as u64).expect("infallible");
+    // `[ConwayLedgerPredFailure]` is a plain list: definite up to 23 members, indefinite
+    // above (`variableListLenEncoding`), like every other list of failures.
+    list_open(&mut enc, errors.len());
     for err in &errors {
         encode_conway_ledger_pred_failure(&mut enc, err);
     }
+    list_close(&mut enc, errors.len());
 
     buf
 }
@@ -204,9 +207,9 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
         } => {
             encode_utxo_failure(enc, 6, |enc| {
                 enc.writer_mut()
-                    .extend_from_slice(&dugite_serialization::encode_value(consumed));
+                    .extend_from_slice(&dugite_serialization::encode_wide_value(consumed));
                 enc.writer_mut()
-                    .extend_from_slice(&dugite_serialization::encode_value(produced));
+                    .extend_from_slice(&dugite_serialization::encode_wide_value(produced));
             });
         }
 
@@ -3627,9 +3630,15 @@ mod tests {
             inputs: 5_000_000,
             outputs: 4_500_000,
             fee: 200_000,
-            consumed: dugite_primitives::value::Value::lovelace(5_000_000),
+            consumed: dugite_primitives::value::WideValue {
+                coin: 5_000_000,
+                multi_asset: Default::default(),
+            },
             // outputs + fee + a 300_000 deposit: the deposit is part of `produced`
-            produced: dugite_primitives::value::Value::lovelace(5_000_000 - 100_000),
+            produced: dugite_primitives::value::WideValue {
+                coin: 5_000_000 - 100_000,
+                multi_asset: Default::default(),
+            },
         };
         let bytes = encode_apply_tx_err(&err, 6);
 
@@ -6142,7 +6151,7 @@ mod typed_utxow_failures {
 #[cfg(test)]
 mod typed_utxo_failures {
     use super::*;
-    use dugite_primitives::value::{AssetName, Lovelace, Value};
+    use dugite_primitives::value::AssetName;
     use minicbor::Decoder;
     use std::collections::BTreeMap;
 
@@ -6177,26 +6186,84 @@ mod typed_utxo_failures {
     /// coin, a side with tokens is `[coin, {policy: {asset: qty}}]`.
     #[test]
     fn value_not_conserved_carries_both_full_values() {
-        let mut ma = BTreeMap::new();
-        ma.insert(
-            dugite_primitives::hash::Hash28::from_bytes([0xaa; 28]),
-            BTreeMap::from([(AssetName::new(b"T".to_vec()).unwrap(), 5u64)]),
-        );
+        use dugite_primitives::value::WideValue;
+        let one = |q: u128| {
+            BTreeMap::from([(
+                dugite_primitives::hash::Hash28::from_bytes([0xaa; 28]),
+                BTreeMap::from([(AssetName::new(b"T".to_vec()).unwrap(), q)]),
+            )])
+        };
         let err = TxValidationError::ValueNotConserved {
             inputs: 7,
             outputs: 7,
             fee: 0,
-            consumed: Value {
-                coin: Lovelace(7),
-                multi_asset: ma,
+            consumed: WideValue {
+                coin: 7,
+                multi_asset: one(5),
             },
-            produced: Value::lovelace(9),
+            produced: WideValue {
+                coin: 9,
+                multi_asset: BTreeMap::new(),
+            },
         };
         // [1,[0,[6, [7,{h28:{"T":5}}], 9]]]
         assert_eq!(
             ledger_failure_hex(&err),
             format!("82018200830682 07a1581c{}a1415405 09", "aa".repeat(28)).replace(' ', "")
         );
+    }
+
+    /// A sum above `u64::MAX` is Haskell's `Integer`: a CBOR tag-2 bignum, never a clamp to
+    /// `u64::MAX` (which hid a different imbalance behind the same bytes). `2^64 + 5` is
+    /// `c2 49 01 00 00 00 00 00 00 00 05`; `2^64 - 1` stays a plain unsigned.
+    #[test]
+    fn value_not_conserved_sums_above_u64_are_bignums_not_clamped() {
+        use dugite_primitives::value::WideValue;
+        let big = (u64::MAX as u128) + 6;
+        let err = TxValidationError::ValueNotConserved {
+            inputs: u64::MAX,
+            outputs: 0,
+            fee: 0,
+            consumed: WideValue {
+                coin: 3,
+                multi_asset: BTreeMap::from([(
+                    dugite_primitives::hash::Hash28::from_bytes([0xaa; 28]),
+                    BTreeMap::from([(AssetName::new(b"T".to_vec()).unwrap(), big)]),
+                )]),
+            },
+            produced: WideValue {
+                coin: u64::MAX as u128,
+                multi_asset: BTreeMap::new(),
+            },
+        };
+        assert_eq!(
+            ledger_failure_hex(&err),
+            format!(
+                "82018200830682 03a1581c{}a14154c249010000000000000005 1bffffffffffffffff",
+                "aa".repeat(28)
+            )
+            .replace(' ', "")
+        );
+    }
+
+    /// More than 23 failures: the top-level `[ConwayLedgerPredFailure]` list is
+    /// indefinite-length (`9f .. ff`), like every other `variableListLenEncoding` list.
+    #[test]
+    fn the_failure_list_goes_indefinite_above_23_entries() {
+        for (n, indefinite) in [(23usize, false), (24, true)] {
+            let errors: Vec<TxValidationError> =
+                (0..n).map(|_| TxValidationError::NoInputs).collect();
+            let bytes = encode_apply_tx_err(&TxValidationError::Multiple(errors), 6);
+            let mut dec = Decoder::new(&bytes);
+            dec.array().unwrap();
+            dec.array().unwrap();
+            dec.u16().unwrap();
+            let len = dec.array().unwrap();
+            assert_eq!(len.is_none(), indefinite, "{n} failures");
+            if indefinite {
+                assert_eq!(*bytes.last().unwrap(), 0xff, "break");
+            }
+        }
     }
 
     /// `IncorrectTotalCollateralField`: `[20, balance, declared]` with the BALANCE itself

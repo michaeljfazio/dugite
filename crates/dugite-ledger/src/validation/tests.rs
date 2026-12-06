@@ -681,10 +681,15 @@ mod tests {
             })
             .collect();
         assert_eq!(carried.len(), 1, "{errors:?}");
-        let qty = |v: &Value| v.multi_asset.values().flat_map(|a| a.values()).sum::<u64>();
+        let qty = |v: &dugite_primitives::value::WideValue| {
+            v.multi_asset
+                .values()
+                .flat_map(|a| a.values())
+                .sum::<u128>()
+        };
         assert_eq!((qty(&carried[0].0), qty(&carried[0].1)), (100, 200));
-        assert_eq!(carried[0].0.coin, Lovelace(10_000_000));
-        assert_eq!(carried[0].1.coin, Lovelace(10_000_000));
+        assert_eq!(carried[0].0.coin, 10_000_000);
+        assert_eq!(carried[0].1.coin, 10_000_000);
     }
 
     #[test]

@@ -1683,8 +1683,14 @@ mod tests {
             inputs: 10,
             outputs: 9,
             fee: 0,
-            consumed: dugite_primitives::value::Value::lovelace(10),
-            produced: dugite_primitives::value::Value::lovelace(9),
+            consumed: dugite_primitives::value::WideValue {
+                coin: 10,
+                multi_asset: Default::default(),
+            },
+            produced: dugite_primitives::value::WideValue {
+                coin: 9,
+                multi_asset: Default::default(),
+            },
         });
         assert!(matches!(
             e,
