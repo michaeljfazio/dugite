@@ -25,7 +25,8 @@
 use std::collections::HashMap;
 
 use dugite_ledger::eras::byron::{
-    apply_byron_block, ByronApplyMode, ByronBlockError, ByronError, ByronFeePolicy, ByronTxEnv,
+    apply_byron_block, ByronApplyMode, ByronBlockError, ByronError, ByronFeePolicy,
+    ByronProtocolParameters, ByronTxEnv,
 };
 use dugite_primitives::address::Address;
 use dugite_primitives::block::Block;
@@ -46,6 +47,37 @@ fn env(max_tx_size: u64) -> ByronTxEnv {
         fee_policy: ByronFeePolicy::canonical(),
         max_tx_size,
         protocol_magic: None,
+    }
+}
+
+/// Mainnet's adopted `maxTxSize` at `slot`: the genesis 4096 until the update
+/// adopted at the start of epoch 16, 65536 after it.
+fn adopted_max_tx_size(slot: u64) -> u64 {
+    if slot / 21_600 < 16 {
+        4_096
+    } else {
+        65_536
+    }
+}
+
+/// The ADOPTED Byron parameters of mainnet at `slot` (genesis values, with the
+/// `maxTxSize` of [`adopted_max_tx_size`]), as the ledger's state holds them.
+fn adopted_params(slot: u64) -> ByronProtocolParameters {
+    ByronProtocolParameters {
+        script_version: 0,
+        slot_duration: 20_000,
+        max_block_size: 2_000_000,
+        max_header_size: 2_000_000,
+        max_tx_size: adopted_max_tx_size(slot),
+        max_proposal_size: 700,
+        mpc_thd: 20_000_000_000_000,
+        heavy_del_thd: 300_000_000_000,
+        update_vote_thd: 1_000_000_000_000,
+        update_proposal_thd: 100_000_000_000_000,
+        update_implicit: 10_000,
+        soft_fork_rule: (900_000_000_000_000, 600_000_000_000_000, 50_000_000_000_000),
+        tx_fee_policy: (155_381, (21_973, 500)),
+        unlock_stake_epoch: u64::MAX,
     }
 }
 
@@ -230,11 +262,38 @@ fn every_real_mainnet_tx_satisfies_the_txaux_rules() {
     // it), which is why the ledger hands `ByronTxEnv` the adopted record. The
     // largest real TxAux is the tightest limit the corpus can hold to.
     assert_eq!(max_size, 4_525, "the largest real TxAux in the corpus");
+    // Every real block applies under the ADOPTED parameters of its slot: 4096
+    // bytes before epoch 16, 65536 after, with the fee policy from the same record.
+    let (mut early, mut late) = (0, 0);
     for (name, block) in &blocks {
+        let slot = block.slot().0;
+        let env = ByronTxEnv::from_adopted(&adopted_params(slot));
+        assert_eq!(env.max_tx_size, adopted_max_tx_size(slot));
         let mut utxo = corpus_utxo();
-        apply_txs(&block.transactions, &mut utxo, env(max_size))
-            .unwrap_or_else(|e| panic!("{name}: real block rejected: {e}"));
+        apply_txs(&block.transactions, &mut utxo, env)
+            .unwrap_or_else(|e| panic!("{name}: real block rejected at slot {slot}: {e}"));
+        for tx in &block.transactions {
+            assert!(size_of(tx) <= adopted_max_tx_size(slot), "{name}");
+            if slot / 21_600 < 16 {
+                early += tx.raw_cbor.as_ref().map_or(0, |_| 1);
+            } else {
+                late += 1;
+            }
+        }
     }
+    assert!(
+        early > 0 && late > 0,
+        "both limits exercised: {early}/{late}"
+    );
+    // The genesis limit is not enough after the update: the 4525-byte epoch-120
+    // transaction is refused under 4096 and accepted under the adopted 65536.
+    let (_, big) = blocks
+        .iter()
+        .find(|(_, b)| b.transactions.iter().any(|t| size_of(t) == max_size))
+        .unwrap();
+    let mut utxo = corpus_utxo();
+    let err = apply_txs(&big.transactions, &mut utxo, env(4_096)).expect_err("4096");
+    assert!(matches!(err.reason, ByronError::TxTooLarge { .. }), "{err}");
 }
 
 // ---------------------------------------------------------------------------

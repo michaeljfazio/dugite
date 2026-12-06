@@ -2,7 +2,7 @@
   "Network": "Mainnet",
   "NetworkMagic": 764824073,
   "Protocol": {
-    "RequiresNetworkMagic": "RequiresMagic"
+    "RequiresNetworkMagic": "RequiresNoMagic"
   },
   "DiffusionMode": "InitiatorAndResponder",
   "TargetNumberOfRootPeers": 60,

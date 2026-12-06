@@ -259,6 +259,14 @@ impl ByronTxEnv {
     /// `makeNetworkMagic` (`Cardano/Chain/Common/NetworkMagic.hs` L80-83):
     /// `NetworkMainOrStage` (`None`) for `RequiresNoMagic`, `NetworkTestnet m`
     /// (`Some(m)`) for `RequiresMagic`.
+    ///
+    /// Upstream reads `RequiresNetworkMagic` from the node configuration; this
+    /// infers it from the protocol magic. That is exact for every network the
+    /// node supports, because cardano-node's own configs are: mainnet
+    /// (764824073) `RequiresNoMagic`; preprod (1) and preview (2)
+    /// `RequiresMagic` (the shipped configs are pinned to this by
+    /// `dugite-node`'s `the_shipped_configs_agree_with_the_inferred_requires_network_magic`).
+    /// The legacy staging network (633343913, `RequiresNoMagic`) is not supported.
     fn expected_network_magic(&self) -> Option<Option<u32>> {
         let magic = self.protocol_magic?;
         if magic == MAINNET_PROTOCOL_MAGIC {
@@ -273,6 +281,12 @@ impl ByronTxEnv {
 /// no key is interpreted, so every entry of the `Map Word8 ByteString` is
 /// unparsed and counts by its byte-string content length), read from the
 /// transaction's original `[inputs, outputs, attributes]` bytes.
+///
+/// The map decodes as upstream's does at Byron's decoder version
+/// (`Attributes.hs` L129-130, L213-221; `Decoder.hs` L805-813, L726-760
+/// `decodeMapSkel`): a DEFINITE map, `Word8` keys STRICTLY increasing (so no
+/// duplicate and no out-of-order key), definite byte-string values. Anything
+/// else is `None`: the block does not decode.
 fn tx_unknown_attributes_length(raw_tx: &[u8]) -> Option<usize> {
     let mut d = minicbor::Decoder::new(raw_tx);
     if d.array().ok()? != Some(3) {
@@ -281,13 +295,17 @@ fn tx_unknown_attributes_length(raw_tx: &[u8]) -> Option<usize> {
     d.skip().ok()?;
     d.skip().ok()?;
     let n = d.map().ok()??;
-    let mut entries: BTreeMap<u8, usize> = BTreeMap::new();
+    let mut previous: Option<u8> = None;
+    let mut total = 0usize;
     for _ in 0..n {
         let key = d.u8().ok()?;
-        let value = d.bytes().ok()?;
-        entries.insert(key, value.len());
+        if previous.is_some_and(|p| p >= key) {
+            return None;
+        }
+        previous = Some(key);
+        total += d.bytes().ok()?.len();
     }
-    (d.position() == raw_tx.len()).then(|| entries.values().sum())
+    (d.position() == raw_tx.len()).then_some(total)
 }
 
 /// Validate a single Byron-era transaction against the current UTxO set.
@@ -4033,6 +4051,12 @@ mod tests {
             with_attrs(&[(1, 100), (2, 28)]).unwrap_err(),
             ByronError::TxAttributesTooLarge { len: 128 }
         ));
+        // Duplicate and descending keys (`decodeMapSkel`): the block would not decode.
+        for attrs in [[0xa2, 1, 0x40, 1, 0x40], [0xa2, 2, 0x40, 1, 0x40]] {
+            let mut raw = vec![0x83, 0x80, 0x80];
+            raw.extend(attrs);
+            assert!(tx_unknown_attributes_length(&raw).is_none(), "{attrs:02x?}");
+        }
         // Not a map of byte strings: the block would not decode.
         let mut tx = make_tx(0xBB, vec![make_input(0xAA, 0)], vec![], 0);
         tx.raw_body_cbor = Some(vec![0x83, 0x80, 0x80, 0x01]);

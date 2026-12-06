@@ -186,6 +186,11 @@ impl ByronAddressPayload {
             let key = d.u8().ok()?;
             let value = d.bytes().ok()?;
             if key == 2 {
+                // `decodeFullDecoder .. decodeWord32Canonical` (`AddrAttributes.hs`
+                // L141-142): one canonical `Word32`, nothing after it.
+                if !is_canonical_u32_item(value) {
+                    return None;
+                }
                 magic = Some(minicbor::Decoder::new(value).u32().ok()?);
             }
         }
@@ -561,6 +566,15 @@ mod tests {
         // {2: h'1a2d964a09'}: the mainnet magic as a Word32 under key 2
         let m = [0xa1, 2, 0x45, 0x1a, 0x2d, 0x96, 0x4a, 0x09];
         assert_eq!(with_attrs(&m).network_magic(), Some(Some(764_824_073)));
+        // a wide or trailing-byte Word32 is not `decodeWord32Canonical`
+        assert_eq!(
+            with_attrs(&[0xa1, 2, 0x42, 0x18, 0x01]).network_magic(),
+            None
+        );
+        assert_eq!(
+            with_attrs(&[0xa1, 2, 0x42, 0x01, 0x01]).network_magic(),
+            None
+        );
         // not a map of byte strings
         assert_eq!(with_attrs(&[0x80]).unknown_attributes_length(), None);
         assert_eq!(with_attrs(&[0x80]).network_magic(), None);

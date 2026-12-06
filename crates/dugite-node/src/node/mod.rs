@@ -11353,13 +11353,10 @@ impl Node {
                         bg.security_param(),
                     );
                 }
+                // `ByronGenesis::load_with_hash` refuses a genesis whose
+                // `blockVersionData` does not convert, so no loaded genesis gets here.
                 None => {
-                    tracing::warn!(
-                        "Byron genesis blockVersionData could not be parsed into protocol \
-                         parameters (issue #1084) — Byron UPI/DI state will start empty; \
-                         byronProtocolParams/byronDelegation dump fields will be wrong for \
-                         this run"
-                    );
+                    panic!("Byron genesis blockVersionData does not convert to protocol parameters")
                 }
             }
         }
