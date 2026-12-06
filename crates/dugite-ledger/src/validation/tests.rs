@@ -16771,7 +16771,8 @@ mod tests {
     #[test]
     fn test_validate_transaction_pv10_combined_withdrawals_error() {
         use dugite_primitives::network::NetworkId;
-        // PV = 10 → predicate uses combined `WithdrawalsNotInRewardsCERTS`.
+        // PV = 10 reports the same split LEDGER predicates as PV 11 (the pinned ledger has no
+        // PV gate and no combined CERTS predicate).
         let (utxo_set, input) = make_simple_utxo_set();
         let mut params = ProtocolParameters::mainnet_defaults();
         params.protocol_version_major = 10;
@@ -16801,29 +16802,16 @@ mod tests {
             validate_transaction_with_context(&tx, &utxo_set, &params, 100, 300, None, context);
         let errs = result.expect_err("expected withdrawal failure");
 
-        let combined = errs.iter().find_map(|e| match e {
-            ValidationError::WithdrawalsNotInRewardsCERTS { bad } => Some(bad.clone()),
-            _ => None,
-        });
-        let combined =
-            combined.unwrap_or_else(|| panic!("missing WithdrawalsNotInRewardsCERTS in {errs:?}"));
-        assert_eq!(
-            combined.len(),
-            2,
-            "expected 2 entries (1 missing + 1 incomplete) at PV ≤ 10, got {combined:?}"
+        assert!(
+            errs.iter()
+                .any(|e| matches!(e, ValidationError::ConwayWithdrawalsMissingAccounts { missing } if missing.len() == 1)),
+            "expected one missing account in {errs:?}"
         );
-
-        // No PV ≥ 11 split errors should be present at PV = 10.
-        for e in &errs {
-            assert!(
-                !matches!(
-                    e,
-                    ValidationError::ConwayWithdrawalsMissingAccounts { .. }
-                        | ValidationError::ConwayIncompleteWithdrawals { .. }
-                ),
-                "PV ≤ 10 must not emit split predicates: {e:?}"
-            );
-        }
+        assert!(
+            errs.iter()
+                .any(|e| matches!(e, ValidationError::ConwayIncompleteWithdrawals { incomplete } if incomplete.len() == 1)),
+            "expected one incomplete withdrawal in {errs:?}"
+        );
     }
 
     #[test]
@@ -16881,14 +16869,6 @@ mod tests {
             has_incomplete,
             "expected ConwayIncompleteWithdrawals in {errs:?}"
         );
-
-        // PV ≥ 11 must not also emit the combined PV ≤ 10 variant.
-        for e in &errs {
-            assert!(
-                !matches!(e, ValidationError::WithdrawalsNotInRewardsCERTS { .. }),
-                "PV ≥ 11 must not emit combined CERTS predicate: {e:?}"
-            );
-        }
     }
 
     #[test]
@@ -16924,8 +16904,7 @@ mod tests {
                 assert!(
                     !matches!(
                         e,
-                        ValidationError::WithdrawalsNotInRewardsCERTS { .. }
-                            | ValidationError::ConwayWithdrawalsMissingAccounts { .. }
+                        ValidationError::ConwayWithdrawalsMissingAccounts { .. }
                             | ValidationError::ConwayIncompleteWithdrawals { .. }
                     ),
                     "well-formed withdrawal must not trigger CERTS/LEDGER predicates: {e:?}"

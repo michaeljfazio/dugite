@@ -1964,20 +1964,6 @@ pub enum ValidationError {
     /// (`isSubmapOfUM` accepts `0 == 0`).
     #[error("Zero withdrawal amount for reward account: {account}")]
     ZeroWithdrawal { account: String },
-    /// Combined CERTS-rule withdrawal failure (PV ≤ 10).
-    ///
-    /// Reference: Haskell `WithdrawalsNotInRewardsCERTS` in
-    /// `eras/conway/impl/src/Cardano/Ledger/Conway/Rules/Certs.hs`.
-    /// Bundles missing accounts (unregistered or wrong-network) AND
-    /// incomplete withdrawals (amount ≠ balance) per the helper
-    /// `withdrawalsThatDoNotDrainAccounts`. Active in Conway prior to
-    /// the move-checks-to-LEDGER-rule hard fork (PV ≤ 10).
-    #[error("WithdrawalsNotInRewardsCERTS: {bad:?}")]
-    WithdrawalsNotInRewardsCERTS {
-        /// `(addr_hex, supplied_amount)` pairs for every withdrawal whose
-        /// reward account is missing OR whose amount mismatches the balance.
-        bad: Vec<(String, u64)>,
-    },
     /// Withdrawal references an unregistered or wrong-network reward account
     /// (PV ≥ 11).
     ///
@@ -2837,7 +2823,6 @@ impl ValidationError {
             | Self::WrongNetworkPool { .. }
             | Self::StakeRegistrationDepositMismatch { .. }
             | Self::ZeroWithdrawal { .. }
-            | Self::WithdrawalsNotInRewardsCERTS { .. }
             | Self::ConwayWithdrawalsMissingAccounts { .. }
             | Self::ConwayIncompleteWithdrawals { .. }
             | Self::StakeKeyHasNonZeroBalance { .. }
@@ -3513,19 +3498,21 @@ pub fn validate_transaction_with_context(
             });
         }
         if let Some(active) = context.active_proposals.as_ref() {
+            // Haskell's `GovActionsDoNotExist (NonEmpty GovActionId)` is a `foldr` over
+            // the KNOWN voters' votes (`Conway/Rules/Gov.hs:575-605`, cardano-ledger
+            // 95b369053f): voters in `Voter` (ledger) order, each voter's actions in
+            // `GovActionId` order, a missing id kept once PER VOTE. It is not grouped by
+            // voter and not deduplicated.
             let mut missing: Vec<GovActionId> = Vec::new();
-            let mut seen: HashSet<GovActionId> = HashSet::new();
-            for (voter, votes) in &tx.body.voting_procedures {
+            for voter in
+                dugite_primitives::redeemer_order::ledger_ordered_voters(&tx.body.voting_procedures)
+            {
                 if unknown_voter_set.contains(voter) {
                     continue;
                 }
-                for action_id in votes.keys() {
-                    if seen.contains(action_id) {
-                        continue;
-                    }
+                for action_id in tx.body.voting_procedures[voter].keys() {
                     if !local_action_ids.contains(action_id) && !active.contains_key(action_id) {
                         missing.push(action_id.clone());
-                        seen.insert(action_id.clone());
                     }
                 }
             }
@@ -5201,16 +5188,12 @@ fn validate_transaction_with_pools_impl(
     // ------------------------------------------------------------------
 
     // ------------------------------------------------------------------
-    // Conway `WithdrawalsNotInRewardsCERTS` (PV ≤ 10) — split into
-    // `ConwayWithdrawalsMissingAccounts` + `ConwayIncompleteWithdrawals`
-    // for PV ≥ 11.
+    // Reward withdrawals: `ConwayWithdrawalsMissingAccounts` (an account that is missing
+    // or on the wrong network) and `ConwayIncompleteWithdrawals` (an amount that is not
+    // the balance), at every protocol version.
     //
-    // Reference (PV ≤ 10): Haskell
-    //   `Cardano.Ledger.Conway.Rules.Certs.conwayCertsTransition` /
-    //   `withdrawalsThatDoNotDrainAccounts`.
-    // Reference (PV ≥ 11): Haskell
-    //   `Cardano.Ledger.Conway.Rules.Ledger.testIncompleteAndMissingWithdrawals`
-    //   after `hardforkConwayMoveWithdrawalsAndDRepChecksToLedgerRule`.
+    // Reference: Haskell `Shelley.testIncompleteAndMissingWithdrawals`
+    // (`Shelley/Rules/Ledger.hs:356-374`), run by `Conway/Rules/Ledger.hs:397-398`.
     //
     // Only enforced when both `node_network` and `reward_accounts` are
     // available (block-application context).
@@ -5221,21 +5204,20 @@ fn validate_transaction_with_pools_impl(
             net.to_u8(),
             accounts,
         ) {
-            if params.protocol_version_major <= 10 {
-                let mut bad = split.missing.clone();
-                bad.extend(split.incomplete.iter().map(|(a, v, _)| (a.clone(), *v)));
-                errors.push(ValidationError::WithdrawalsNotInRewardsCERTS { bad });
-            } else {
-                if !split.missing.is_empty() {
-                    errors.push(ValidationError::ConwayWithdrawalsMissingAccounts {
-                        missing: split.missing,
-                    });
-                }
-                if !split.incomplete.is_empty() {
-                    errors.push(ValidationError::ConwayIncompleteWithdrawals {
-                        incomplete: split.incomplete,
-                    });
-                }
+            // The LEDGER rule reports these at EVERY protocol version at the node's
+            // pinned ledger (cardano-ledger 95b369053f, `Conway/Rules/Ledger.hs:397-398`:
+            // `Shelley.testIncompleteAndMissingWithdrawals`, no protocol-version gate;
+            // `Certs.hs` has no withdrawal predicate any more). The PV <= 10 bundled
+            // cardano-cli 11.7 cannot decode a CERTS-tag-0 withdrawal failure.
+            if !split.missing.is_empty() {
+                errors.push(ValidationError::ConwayWithdrawalsMissingAccounts {
+                    missing: split.missing,
+                });
+            }
+            if !split.incomplete.is_empty() {
+                errors.push(ValidationError::ConwayIncompleteWithdrawals {
+                    incomplete: split.incomplete,
+                });
             }
         }
     }

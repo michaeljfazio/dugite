@@ -515,27 +515,7 @@ pub enum TxValidationError {
         credential: String,
     },
     ValueOverflow,
-    /// Conway PV <= 10 `WithdrawalsNotInRewardsCERTS` (CERTS tag 0, wrapped in
-    /// Ledger tag 2 `ConwayCertsFailure`).
-    ///
-    /// The PV <= 10 form BUNDLES both failure modes that PV >= 11 splits into
-    /// tags 8 and 9: a reward account that is missing/wrong-network, AND a
-    /// withdrawal whose amount does not equal the balance. Haskell derives it
-    /// from `withdrawalsThatDoNotDrainAccounts` with `amountAcceptable = (==)`,
-    /// and only the SUPPLIED value survives into the payload at this PV — the
-    /// expected balance is not reported.
-    ///
-    /// This is the variant that actually fires on mainnet, preprod, preview and
-    /// the devnet, all of which run PV10. dugite implemented the two PV >= 11
-    /// encodings but not this one, so the only REACHABLE withdrawal failure
-    /// degraded to a stringly-typed `ScriptFailed` and reached clients as a
-    /// generic `ConwayMempoolFailure "transaction validation failed"`.
-    WithdrawalsNotInRewardsCERTS {
-        /// `(reward_account_hex, supplied_coin)` for every withdrawal whose
-        /// account is missing OR whose amount mismatches the balance.
-        bad: Vec<(String, u64)>,
-    },
-    /// Conway PV >= 11 `ConwayWithdrawalsMissingAccounts` (Ledger tag 8).
+    /// `ConwayWithdrawalsMissingAccounts` (Ledger tag 8), at every protocol version.
     ///
     /// One or more withdrawals reference a reward account that is not
     /// registered (or is on the wrong network). Payload mirrors the Haskell
@@ -545,7 +525,7 @@ pub enum TxValidationError {
         /// `(reward_account_hex, supplied_coin)` per missing account.
         missing: Vec<(String, u64)>,
     },
-    /// Conway PV >= 11 `ConwayIncompleteWithdrawals` (Ledger tag 9).
+    /// `ConwayIncompleteWithdrawals` (Ledger tag 9), at every protocol version.
     ///
     /// Withdrawals exist but their supplied amount does not equal the
     /// registered reward-account balance. Payload mirrors the Haskell
@@ -1190,6 +1170,24 @@ pub enum TxValidationError {
         hot_credentials: Vec<(u8, String)>,
     },
 
+    /// `ConwayTxRefScriptsSizeTooBig (Mismatch RelLTEQ Int)` (Conway LEDGER tag 6): the
+    /// reference scripts of the spent and referenced inputs add up past
+    /// `maxRefScriptSizePerTx`.
+    ConwayTxRefScriptsSizeTooBig {
+        maximum: u64,
+        actual: u64,
+    },
+    /// `ProposalCantFollow (StrictMaybe GovPurposeId) (Mismatch RelGT ProtVer)` (Conway
+    /// GOV tag 10): a `HardForkInitiation` whose target version cannot follow the
+    /// version of the action it points at.
+    ProposalCantFollowGOV {
+        /// `"<txid hex>#<ix>"` of the `prev_action_id`, `None` for `SNothing`.
+        prev_action_id: Option<String>,
+        /// The proposal's target `(major, minor)` (`mismatchSupplied`).
+        supplied: (u64, u64),
+        /// The version it must follow (`mismatchExpected`).
+        expected: (u64, u64),
+    },
     /// `InvalidWitnessesUTXOW (NonEmpty (VKey Witness))` (Conway UTXOW tag 1):
     /// ONE failure holding every verification key whose witness signature does
     /// not verify, as 64-hex-digit raw Ed25519 keys in Haskell's report order

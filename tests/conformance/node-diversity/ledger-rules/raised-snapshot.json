@@ -162,20 +162,16 @@
     "ConwayTreasuryValueMismatch [5] -> ConwayTreasuryValueMismatch"
   ],
   "00055": [
-    "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
-    "ledger failures: RefScriptsSizeTooBig"
+    "ConwayTxRefScriptsSizeTooBig [6] -> ConwayTxRefScriptsSizeTooBig"
   ],
   "00056": [
-    "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
-    "ledger failures: RefScriptsSizeTooBig"
+    "ConwayTxRefScriptsSizeTooBig [6] -> ConwayTxRefScriptsSizeTooBig"
   ],
   "00057": [
-    "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
-    "ledger failures: RefScriptsSizeTooBig"
+    "ConwayTxRefScriptsSizeTooBig [6] -> ConwayTxRefScriptsSizeTooBig"
   ],
   "00058": [
-    "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
-    "ledger failures: WdrlNotDelegatedToDRep"
+    "ConwayWdrlNotDelegatedToDRep [4] -> ConwayWdrlNotDelegatedToDRep"
   ],
   "00059": [
     "ConwayCertsFailure/CertFailure/GovCertFailure/ConwayDRepAlreadyRegistered [2, 1, 3, 0] -> DRepAlreadyRegistered"
@@ -382,12 +378,11 @@
     "ConwayUtxowFailure/UtxoFailure/InsufficientCollateral [1, 0, 12] -> InsufficientCollateral"
   ],
   "00125": [
-    "ConwayCertsFailure/WithdrawalsNotInRewardsCERTS [2, 0] -> WithdrawalsNotInRewardsCERTS",
-    "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
-    "ledger failures: WithdrawalsNotInRewardsCERTS, WdrlNotDelegatedToDRep"
+    "ConwayWdrlNotDelegatedToDRep [4] -> ConwayWdrlNotDelegatedToDRep",
+    "ConwayWithdrawalsMissingAccounts [8] -> no-scenario-name"
   ],
   "00126": [
-    "ConwayCertsFailure/WithdrawalsNotInRewardsCERTS [2, 0] -> WithdrawalsNotInRewardsCERTS"
+    "ConwayIncompleteWithdrawals [9] -> no-scenario-name"
   ],
   "00127": [
     "ConwayUtxowFailure/UtxoFailure/WrongNetworkInTxBody [1, 0, 16] -> WrongNetworkInTxBody"
@@ -397,7 +392,7 @@
   ],
   "00129": [
     "ConwayUtxowFailure/UtxoFailure/WrongNetworkWithdrawal [1, 0, 8] -> WrongNetworkWithdrawal",
-    "ConwayCertsFailure/WithdrawalsNotInRewardsCERTS [2, 0] -> WithdrawalsNotInRewardsCERTS"
+    "ConwayWithdrawalsMissingAccounts [8] -> no-scenario-name"
   ],
   "00130": [
     "ConwayGovFailure/ZeroTreasuryWithdrawals [3, 15] -> TreasuryWithdrawalsAllZeros"
@@ -618,12 +613,10 @@
     "ConwayCertsFailure/CertFailure/GovCertFailure/ConwayCommitteeIsUnknown [2, 1, 3, 5] -> CommitteeIsUnknown"
   ],
   "00202": [
-    "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
-    "ledger failures: ProposalCantFollow"
+    "ConwayGovFailure/ProposalCantFollow [3, 10] -> ProposalCantFollow"
   ],
   "00203": [
-    "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
-    "ledger failures: ProposalCantFollow"
+    "ConwayGovFailure/ProposalCantFollow [3, 10] -> ProposalCantFollow"
   ],
   "00204": [
     "ConwayCertsFailure/CertFailure/GovCertFailure/ConwayCommitteeIsUnknown [2, 1, 3, 5] -> CommitteeIsUnknown"
@@ -983,7 +976,7 @@
     "ConwayUtxowFailure/UtxoFailure/UtxosFailure/ValidationTagMismatch [1, 0, 0, 0] -> ValidationTagMismatch (FailedUnexpectedly)"
   ],
   "00327": [
-    "ConwayCertsFailure/WithdrawalsNotInRewardsCERTS [2, 0] -> WithdrawalsNotInRewardsCERTS"
+    "ConwayWithdrawalsMissingAccounts [8] -> no-scenario-name"
   ],
   "00328": [
     "ConwayUtxowFailure/ScriptWitnessNotValidatingUTXOW [1, 4] -> ScriptWitnessNotValidatingUTXOW"
