@@ -366,6 +366,97 @@ fn bignum(mantissa: &[u8]) -> Vec<u8> {
     o
 }
 
+fn bignum_of(v: &num_bigint::BigUint) -> Vec<u8> {
+    bignum(&v.to_bytes_be())
+}
+
+/// `(F(n), F(n+1))` by fast doubling.
+fn fib_pair(n: u64) -> (num_bigint::BigUint, num_bigint::BigUint) {
+    use num_bigint::BigUint;
+    if n == 0 {
+        return (BigUint::from(0u8), BigUint::from(1u8));
+    }
+    let (a, b) = fib_pair(n / 2);
+    let c = &a * (&b * 2u8 - &a);
+    let d = &a * &a + &b * &b;
+    if n.is_multiple_of(2) {
+        (c, d)
+    } else {
+        (d.clone(), c + d)
+    }
+}
+
+/// Consecutive Fibonacci terms are the worst case for Euclid (every quotient is 1) and their
+/// reduced form is nowhere near Word64. With `mantissa_bytes` bytes each, an uncapped gcd does
+/// one big remainder per bit: quadratic work on attacker-sized input.
+fn fibonacci_ratio(mantissa_bytes: u64) -> Vec<u8> {
+    let n = mantissa_bytes * 8 * 1_000 / 694; // F(n) has about 0.694 n bits
+    let (a, b) = fib_pair(n);
+    assert!(b.to_bytes_be().len() as u64 >= mantissa_bytes - 8);
+    ratio(&bignum_of(&b), &bignum_of(&a))
+}
+
+/// A reduced pair that FITS Word64 and is Euclid's worst case there (`F92 / F93`, 92 steps),
+/// scaled by a multi-kilobyte common factor `g`: Haskell reduces it to `F92 / F93` and accepts.
+/// The step cap (128, `MAX_WORD64_EUCLID_STEPS`) must not refuse it.
+fn scaled_worst_word64_pair(g_bytes: usize) -> Vec<u8> {
+    use num_bigint::BigUint;
+    let g = BigUint::from_bytes_be(
+        &(0..g_bytes as u32)
+            .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8 | 1)
+            .collect::<Vec<u8>>(),
+    );
+    let f93 = BigUint::from(12_200_160_415_121_876_738u64);
+    let f92 = BigUint::from(7_540_113_804_746_346_429u64);
+    ratio(&bignum_of(&(&g * f92)), &bignum_of(&(&g * f93)))
+}
+
+#[test]
+fn multi_kilobyte_bignum_terms_reduce_or_fail_quickly() {
+    use std::time::{Duration, Instant};
+    // 3K / 5K reduces to 3/5; 2^8000 / 2^8000 to 1; g*F92 / g*F93 to F92 / F93: all fit Word64.
+    let k: Vec<u8> = (0..7000u32)
+        .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8 | 1)
+        .collect();
+    let accepted = [
+        (
+            "3K/5K",
+            ratio(&bignum(&mul_small(&k, 3)), &bignum(&mul_small(&k, 5))),
+        ),
+        ("2^8000/2^8000", {
+            let mut m = vec![0u8; 1001];
+            m[0] = 1;
+            ratio(&bignum(&m), &bignum(&m))
+        }),
+        ("7KB g * F92/F93", scaled_worst_word64_pair(7000)),
+        ("40KB g * F92/F93", scaled_worst_word64_pair(40_000)),
+    ];
+    for (label, term) in &accepted {
+        let started = Instant::now();
+        let got = decode_transaction(6, &standalone(6, &body_with_margin(term)));
+        let r = got.unwrap_or_else(|e| panic!("{label}: {e}"));
+        let _ = r;
+        assert!(started.elapsed() < Duration::from_secs(10), "{label}");
+    }
+    // Fibonacci terms: ~7 KB each at transaction scale, ~40 KB each through a block.
+    for (label, bytes, via_block) in [("7KB", 7000u64, false), ("40KB", 40_000, true)] {
+        let term = fibonacci_ratio(bytes);
+        let body = body_with_margin(&term);
+        let started = Instant::now();
+        let got = if via_block {
+            decode_block(&block("conway", &body)).map(drop)
+        } else {
+            decode_transaction(6, &standalone(6, &body)).map(drop)
+        };
+        let took = started.elapsed();
+        eprintln!("fibonacci {label}: {took:?}");
+        let err = got.expect_err("a Fibonacci pair does not reduce into Word64");
+        let msg = err.to_string();
+        assert!(msg.len() < 300, "{label}: error is {} bytes", msg.len());
+        assert!(took < Duration::from_secs(2), "{label}: took {took:?}");
+    }
+}
+
 /// `a * k` over big-endian bytes for a small `a`.
 fn mul_small(k: &[u8], a: u8) -> Vec<u8> {
     let mut out = vec![0u8; k.len() + 1];
@@ -377,45 +468,4 @@ fn mul_small(k: &[u8], a: u8) -> Vec<u8> {
     }
     out[0] = carry as u8;
     out
-}
-
-/// Two multi-kilobyte bignum terms (a tx may carry ~16 KB): a pair `3K / 5K` that reduces to
-/// 3/5 (fits Word64, so Haskell accepts it), and a coprime pair `K / K+1` that does not fit
-/// (refused). Both verdicts must come back quickly: the work is bounded by the input, never a
-/// cap that would refuse what Haskell accepts.
-#[test]
-fn multi_kilobyte_bignum_terms_reduce_or_fail_quickly() {
-    // ~7 KB of non-trivial bytes
-    let k: Vec<u8> = (0..7000u32)
-        .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8 | 1)
-        .collect();
-    let accept = ratio(&bignum(&mul_small(&k, 3)), &bignum(&mul_small(&k, 5)));
-    let mut kp1 = k.clone();
-    *kp1.last_mut().unwrap() = kp1.last().unwrap().wrapping_add(1) | 1;
-    kp1[6990] ^= 0x55; // keep K and K' unrelated
-    let refuse = ratio(&bignum(&k), &bignum(&kp1));
-    // equal terms: 2^8000 / 2^8000 = 1
-    let p = {
-        let mut m = vec![0u8; 1001];
-        m[0] = 1;
-        bignum(&m)
-    };
-    let one = ratio(&p, &p);
-    let started = std::time::Instant::now();
-    for (label, term, ok) in [
-        ("3K/5K", &accept, true),
-        ("K/K'", &refuse, false),
-        ("2^8000/2^8000", &one, true),
-    ] {
-        let got = decode_transaction(6, &standalone(6, &body_with_margin(term)));
-        assert_eq!(got.is_ok(), ok, "{label}: {:?}", got.err());
-        if !ok {
-            // the error names sizes, not the multi-kilobyte values
-            let msg = format!("{}", got.unwrap_err());
-            assert!(msg.len() < 300, "{label}: error is {} bytes", msg.len());
-        }
-    }
-    let took = started.elapsed();
-    eprintln!("multi-kilobyte bignum ratios: {took:?}");
-    assert!(took < std::time::Duration::from_secs(1), "took {took:?}");
 }

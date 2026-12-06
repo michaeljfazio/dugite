@@ -27,29 +27,47 @@ use num_bigint::BigInt;
 /// Encoding: `tag(30) [numerator, denominator]`.
 const TAG_RATIONAL: u64 = 30;
 
-/// Greatest common divisor of two non-negative integers, for reducing a decoded ratio the way
-/// GHC's `%` does (#860.4). Callers guarantee `b != 0`, so the result is `>= 1`.
+/// The most Euclid steps a ratio whose REDUCED form fits `Word64` can need.
 ///
-/// Exact early exits first: terms that fit a machine word use a machine gcd. Larger terms use
-/// Euclid over `BigInt` remainders. Measured on two ~7 KB bignums (the most a 16 KB transaction
-/// carries), Euclid took 11 ms in a debug build while `num-integer`'s binary `Integer::gcd`
-/// took 117 ms, so the dependency was not adopted.
-fn ratio_gcd(a: &BigInt, b: &BigInt) -> BigInt {
+/// Euclid's algorithm on `(g*p, g*q)` has exactly the quotient sequence of `(p, q)`: every
+/// remainder is `g` times the corresponding remainder of the reduced pair, and the loop ends
+/// when the remainder is zero, after the same number of steps. For a reduced pair with
+/// `max(p, q) < 2^64` Lame's theorem bounds that count: `k` steps need `max(p, q) >= F(k+1)`,
+/// and `F(93) = 12200160415121876738 < 2^64 < F(94)`, so at most 93 steps. `128` leaves ample
+/// room. A pair that has not finished within it has a reduced form that does NOT fit `Word64`,
+/// which `boundRational` refuses anyway, so the cap refuses nothing Haskell accepts and bounds
+/// the work on attacker-sized bignums at 128 big remainders instead of one per quotient of a
+/// Fibonacci-like pair (quadratic).
+const MAX_WORD64_EUCLID_STEPS: usize = 128;
+
+/// Euclid on the MAGNITUDES of `a` and `b`, at most `limit` remainder steps. Returns the gcd and
+/// the step count, or `None` when more than `limit` steps are needed. `b != 0`.
+fn bounded_gcd(a: &BigInt, b: &BigInt, limit: usize) -> Option<(BigInt, usize)> {
     use num_traits::{ToPrimitive, Zero};
+    let (a, b) = (a.magnitude(), b.magnitude());
+    let mut steps = 0usize;
     if let (Some(x), Some(y)) = (a.to_u128(), b.to_u128()) {
         let (mut x, mut y) = (x, y);
         while y != 0 {
+            if steps == limit {
+                return None;
+            }
             (x, y) = (y, x % y);
+            steps += 1;
         }
-        return BigInt::from(x);
+        return Some((BigInt::from(x), steps));
     }
     let (mut a, mut b) = (a.clone(), b.clone());
     while !b.is_zero() {
+        if steps == limit {
+            return None;
+        }
         let t = &a % &b;
         a = b;
         b = t;
+        steps += 1;
     }
-    a
+    Some((BigInt::from(a), steps))
 }
 
 /// CBOR tag 2: positive bignum (big-endian byte string).
@@ -1592,6 +1610,14 @@ impl<'b> Reader<'b> {
             numerator = -numerator;
             denominator = -denominator;
         }
+        if numerator.sign() == num_bigint::Sign::Minus {
+            // a negative value is outside every `BoundedRatio`: no need to reduce it
+            return Err(SerializationError::CborDecode(format!(
+                "BoundedRatio: negative value ({} / {} bit terms, position {pos})",
+                numerator.bits(),
+                denominator.bits()
+            )));
+        }
         if numerator == denominator {
             // exact, and skips the gcd of two equal multi-kilobyte terms
             numerator = BigInt::from(1);
@@ -1599,9 +1625,21 @@ impl<'b> Reader<'b> {
         } else if numerator == BigInt::from(0) {
             denominator = BigInt::from(1);
         } else {
-            let g = ratio_gcd(&numerator, &denominator);
-            numerator /= &g;
-            denominator /= &g;
+            match bounded_gcd(&numerator, &denominator, MAX_WORD64_EUCLID_STEPS) {
+                Some((g, _)) => {
+                    numerator /= &g;
+                    denominator /= &g;
+                }
+                // see `MAX_WORD64_EUCLID_STEPS`: the reduced ratio cannot fit Word64
+                None => {
+                    return Err(SerializationError::CborDecode(format!(
+                        "BoundedRatio: reduced ratio is outside Word64 ({} / {} bit terms, \
+                         position {pos})",
+                        numerator.bits(),
+                        denominator.bits()
+                    )));
+                }
+            }
         }
         // `boundRational`: n and d must fit a Word64 (a negative numerator never does).
         match (u64::try_from(&numerator), u64::try_from(&denominator)) {
@@ -2100,6 +2138,24 @@ mod tests {
     // -----------------------------------------------------------------------
     // read_rational
     // -----------------------------------------------------------------------
+
+    /// Euclid on `(g*p, g*q)` takes the steps of `(p, q)`: the worst `Word64` reduced pair
+    /// (`F93 / F92`) needs the same number of steps with a multi-kilobyte common factor, and
+    /// that count is far below `MAX_WORD64_EUCLID_STEPS`.
+    #[test]
+    fn euclid_steps_do_not_depend_on_the_common_factor() {
+        let f93 = BigInt::from(12_200_160_415_121_876_738u64);
+        let f92 = BigInt::from(7_540_113_804_746_346_429u64);
+        let (g0, steps0) = bounded_gcd(&f93, &f92, usize::MAX).unwrap();
+        assert_eq!(g0, BigInt::from(1));
+        assert!(steps0 <= 93, "{steps0}");
+        let g = (BigInt::from(1) << 56_000u32) + 12_345;
+        let (gg, steps) = bounded_gcd(&(&g * &f93), &(&g * &f92), usize::MAX).unwrap();
+        assert_eq!(gg, g);
+        assert_eq!(steps, steps0);
+        assert!(steps < MAX_WORD64_EUCLID_STEPS);
+        assert!(bounded_gcd(&(&g * &f93), &(&g * &f92), steps0 - 1).is_none());
+    }
 
     #[test]
     fn read_rational_tag30() {
