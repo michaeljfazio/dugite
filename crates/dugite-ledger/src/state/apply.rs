@@ -1322,7 +1322,7 @@ impl LedgerState {
                     &mut self.byron.update,
                     block_epoch.0,
                     self.byron_epoch_length,
-                    self.security_param,
+                    self.byron.pbft.k,
                 );
             }
             crate::eras::byron::tick_delegation(
@@ -1443,7 +1443,7 @@ impl LedgerState {
                     aux,
                     block.slot().0,
                     block_epoch.0,
-                    self.security_param,
+                    self.byron.pbft.k,
                     self.network_magic,
                     byron_mode,
                 )?;
@@ -1453,7 +1453,7 @@ impl LedgerState {
                     &delegation_map_rev_pre_payload,
                     aux,
                     block.slot().0,
-                    self.security_param,
+                    self.byron.pbft.k,
                     self.network_magic,
                     byron_mode,
                 )?;

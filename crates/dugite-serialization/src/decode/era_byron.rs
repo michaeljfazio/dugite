@@ -723,9 +723,31 @@ fn read_byron_upprop(r: &mut Reader<'_>) -> Result<ByronUpdProposal, Serializati
     let sv_number = u32::try_from(sv_number).map_err(|_| {
         SerializationError::CborDecode("byron softwareVersion number exceeds u32".into())
     })?;
-    // data: { * text => [hash,hash,hash,hash] } — opaque, feeds only the raw
-    // span the up_id hash is computed over.
-    r.skip()?;
+    // data: { * text => [hash,hash,hash,hash] } — the values feed only the raw
+    // span the up_id hash is computed over; the KEYS are the system tags
+    // `registerSoftwareUpdate` checks.
+    // `Map SystemTag Metadata` at Byron's decoder version (< 2) is
+    // `decodeMapSkel` (cardano-ledger-binary rev 95b369053fd3 `Decoder.hs`
+    // L805-813, L726-760): a DEFINITE map whose keys are STRICTLY increasing
+    // (`Text`'s `Ord`: UTF-8 bytes, i.e. code points). An indefinite map, a
+    // repeated key or an out-of-order key is a decode failure.
+    let mut software_metadata_tags: Vec<String> = Vec::new();
+    let n = r.read_map_header()?.ok_or_else(|| {
+        SerializationError::CborDecode("byron upprop data: indefinite-length map".into())
+    })?;
+    for _ in 0..n {
+        let tag = r.read_str_owned()?;
+        if software_metadata_tags
+            .last()
+            .is_some_and(|prev| prev.as_bytes() >= tag.as_bytes())
+        {
+            return Err(SerializationError::CborDecode(
+                "byron upprop data: keys are not strictly increasing".into(),
+            ));
+        }
+        software_metadata_tags.push(tag);
+        r.skip()?;
+    }
     // attributes — opaque, same reason.
     r.skip()?;
     let body_span = r.slice_from(body_start).to_vec();
@@ -744,6 +766,7 @@ fn read_byron_upprop(r: &mut Reader<'_>) -> Result<ByronUpdProposal, Serializati
         protocol_version,
         params_update,
         software_version: (sv_name, sv_number),
+        software_metadata_tags,
         proposer_vk,
         body_span,
         signature,
@@ -2409,6 +2432,44 @@ mod tests {
         let mut r = Reader::new(&upprop);
         let proposal = read_byron_upprop(&mut r).expect("must decode");
         assert!(proposal.params_update.is_empty());
+    }
+
+    /// `data` is a `Map SystemTag Metadata`: at Byron's decoder version a definite
+    /// map with strictly increasing keys. The keys are kept for the software
+    /// update's `checkSystemTag`; an indefinite, repeated or descending one is a
+    /// decode failure.
+    #[test]
+    fn upprop_data_is_a_definite_strictly_increasing_map() {
+        let bvermod = cbor_empty_bvermod();
+        let base = cbor_upprop((1, 0, 0), &bvermod, &[0x00u8; 64]);
+        let sv = cbor_arr2(&cbor_text("cardano-sl"), &cbor_uint(1));
+        let at = base.windows(sv.len()).position(|w| w == sv).unwrap() + sv.len();
+        assert_eq!(base[at], 0xa0, "the empty data map");
+        let entry = |tag: &str| {
+            let mut e = cbor_text(tag);
+            e.extend(cbor_arr0()); // the metadata value (opaque here)
+            e
+        };
+        let with_data = |head: &[u8], entries: &[&str], tail: &[u8]| {
+            let mut v = base[..at].to_vec();
+            v.extend_from_slice(head);
+            for e in entries {
+                v.extend(entry(e));
+            }
+            v.extend_from_slice(tail);
+            v.extend_from_slice(&base[at + 1..]);
+            v
+        };
+        let decode = |bytes: Vec<u8>| read_byron_upprop(&mut Reader::new(&bytes));
+        let ok = decode(with_data(&[0xa2], &["linux", "win64"], &[])).unwrap();
+        assert_eq!(ok.software_metadata_tags, ["linux", "win64"]);
+        for (what, bytes) in [
+            ("repeated", with_data(&[0xa2], &["linux", "linux"], &[])),
+            ("descending", with_data(&[0xa2], &["win64", "linux"], &[])),
+            ("indefinite", with_data(&[0xbf], &["linux"], &[0xff])),
+        ] {
+            assert!(decode(bytes).is_err(), "{what}");
+        }
     }
 
     #[test]

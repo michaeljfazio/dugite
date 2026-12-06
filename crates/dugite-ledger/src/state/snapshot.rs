@@ -647,7 +647,23 @@ impl LedgerState {
     //     bumped by it (`drepExpiry` += dormant epochs when the next proposal
     //     arrives) is too small. Neither is recomputable from the snapshot, so
     //     the version byte is what rejects those databases.
-    pub(crate) const SNAPSHOT_VERSION: u8 = 45;
+    //
+    // 46 (#1328): NO layout change, and a version-45 snapshot STILL LOADS, except
+    //     one whose tip era is Byron. Byron's `app_versions` and
+    //     `registered_software_update_proposals` were never maintained before
+    //     this version, so a Byron-era snapshot written by an older build holds
+    //     an empty `app_versions` and stale confirmed software proposals; the
+    //     software-update rules (`svCanFollow`, the null-update check) would then
+    //     refuse the next on-chain proposal. That content is not recomputable
+    //     from the snapshot, so such a snapshot is quarantined and the ledger is
+    //     rebuilt by replay (see `SNAPSHOT_VERSION_BEFORE_BYRON_APP_VERSIONS`).
+    //     Every other version-45 snapshot is byte-for-byte valid and is NOT
+    //     discarded: a global bump would have forced every database to replay.
+    pub(crate) const SNAPSHOT_VERSION: u8 = 46;
+
+    /// The last snapshot version written before Byron's application versions
+    /// were tracked. Readable, except with a Byron tip.
+    pub(crate) const SNAPSHOT_VERSION_BEFORE_BYRON_APP_VERSIONS: u8 = 45;
 
     /// The current on-disk snapshot layout version.
     ///
@@ -875,7 +891,9 @@ impl LedgerState {
             ));
         }
         let version = raw[4];
-        if version != Self::SNAPSHOT_VERSION {
+        if version != Self::SNAPSHOT_VERSION
+            && version != Self::SNAPSHOT_VERSION_BEFORE_BYRON_APP_VERSIONS
+        {
             // Quarantine the file so the same unreadable bytes do not get
             // retried on the next restart; ChainDB is untouched so the
             // ledger will be rebuilt by replaying chunks.
@@ -912,6 +930,19 @@ impl LedgerState {
                 LedgerError::EpochTransition(format!("Failed to deserialize ledger state: {e}"))
             })?;
         let mut state = LedgerState::from(snapshot);
+        // A Byron-era snapshot from before application versions were tracked
+        // cannot be continued: see `SNAPSHOT_VERSION` 46.
+        if version == Self::SNAPSHOT_VERSION_BEFORE_BYRON_APP_VERSIONS
+            && state.era == dugite_primitives::era::Era::Byron
+        {
+            quarantine_unreadable_snapshot(path, version);
+            return Err(LedgerError::EpochTransition(format!(
+                "Snapshot version {version} has a Byron tip and predates Byron application \
+                 version tracking (SNAPSHOT_VERSION {}). The snapshot has been quarantined; \
+                 the ledger will be rebuilt by replaying ImmutableDB chunks.",
+                Self::SNAPSHOT_VERSION,
+            )));
+        }
         // A registered stake credential must hold a deposit entry; the refund
         // checks fail closed without one (see
         // `CertSubState::accounts_without_deposit`). Snapshots written after a
@@ -1638,6 +1669,49 @@ mod tests {
     //     `.bin` suffix-based enumerator in `dugite_node::startup` does not
     //     pick it back up on the next restart.
 
+    /// A version-45 snapshot (written before Byron application versions were
+    /// tracked) with a Byron tip is refused and quarantined, so the ledger is
+    /// rebuilt by replay; the same bytes with a later-era tip, and a
+    /// version-46 Byron snapshot, still load. See `SNAPSHOT_VERSION` 46.
+    #[test]
+    fn a_pre_app_versions_byron_snapshot_is_replayed_but_other_v45_snapshots_load() {
+        use dugite_primitives::era::Era;
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, era: Era, version: u8| {
+            let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
+            state.era = era;
+            let path = dir.path().join(name);
+            state.save_snapshot(&path).unwrap();
+            let mut raw = std::fs::read(&path).unwrap();
+            raw[4] = version; // the checksum covers the payload only
+            std::fs::write(&path, raw).unwrap();
+            path
+        };
+        let v45 = LedgerState::SNAPSHOT_VERSION_BEFORE_BYRON_APP_VERSIONS;
+
+        let byron = write("byron-v45.bin", Era::Byron, v45);
+        let err = LedgerState::load_snapshot(&byron).unwrap_err().to_string();
+        assert!(
+            err.contains("Byron tip") && err.contains("replaying"),
+            "{err}"
+        );
+        assert!(
+            !byron.exists(),
+            "quarantined, not retried on the next start"
+        );
+        assert!(dir.path().join("byron-v45.bin.v45-unreadable").exists());
+
+        let conway = write("conway-v45.bin", Era::Conway, v45);
+        let loaded = LedgerState::load_snapshot(&conway).expect("a v45 post-Byron snapshot loads");
+        assert_eq!(loaded.era, Era::Conway);
+
+        let byron_now = write("byron-v46.bin", Era::Byron, LedgerState::SNAPSHOT_VERSION);
+        assert_eq!(
+            LedgerState::load_snapshot(&byron_now).unwrap().era,
+            Era::Byron
+        );
+    }
+
     /// Build a synthetic snapshot file whose header advertises `version`
     /// (must be ≥ 1, < `SNAPSHOT_VERSION`, and < 128 so that the versioned
     /// header branch is taken) but whose payload is empty. The blake2b
@@ -1665,7 +1739,7 @@ mod tests {
         let path = dir.path().join("old.bin");
         // Use the version one behind the current code path — that's the
         // exact case from the #609 reproduction (v15 read by v16 binary).
-        let old_version = LedgerState::SNAPSHOT_VERSION - 1;
+        let old_version = LedgerState::SNAPSHOT_VERSION - 2;
         write_versioned_snapshot_stub(&path, old_version);
 
         let result = LedgerState::load_snapshot(&path);
@@ -1700,7 +1774,7 @@ mod tests {
     fn test_version_mismatch_quarantines_original_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("quarantine.bin");
-        let old_version = LedgerState::SNAPSHOT_VERSION - 1;
+        let old_version = LedgerState::SNAPSHOT_VERSION - 2;
         write_versioned_snapshot_stub(&path, old_version);
 
         let _ = LedgerState::load_snapshot(&path);
