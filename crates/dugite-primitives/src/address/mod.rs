@@ -16,6 +16,8 @@ pub enum AddressError {
     Bech32Error(String),
     #[error("Invalid Byron address: {0}")]
     InvalidByronAddress(String),
+    #[error("Reward-account header {0:#04x} is not an output address")]
+    RewardHeaderNotAnOutputAddress(u8),
     #[error("Left over bytes after the address: {0}")]
     LeftOverBytes(usize),
 }
