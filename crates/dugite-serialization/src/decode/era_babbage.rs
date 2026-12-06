@@ -190,7 +190,7 @@ pub(crate) fn decode_babbage_block_spans(
     // -------------------------------------------------------------------------
     // 5. invalid_transactions (definite OR indefinite)
     // -------------------------------------------------------------------------
-    let mut invalid_tx_set: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut invalid_tx_indices: Vec<u64> = Vec::new();
     let invalid_start = r.position();
     r.for_each_array_item(|r| {
         let idx = r.read_uint()?;
@@ -199,7 +199,7 @@ pub(crate) fn decode_babbage_block_spans(
             [idx],
             parsed_bodies.len(),
         )?;
-        invalid_tx_set.insert(idx as usize);
+        invalid_tx_indices.push(idx);
         Ok(())
     })?;
     if let Some(spans) = spans.as_mut() {
@@ -210,6 +210,10 @@ pub(crate) fn decode_babbage_block_spans(
     // `unwrapCBORinCBOR`, or a ChainDB slice via `parseBlock`), so a byte after it is a
     // leftover: "trailing bytes in CBOR-in-CBOR" / `TrailingDataError` in Haskell.
     r.expect_full("block")?;
+    let valid_flags = crate::decode::helpers::valid_flags_from_ascending(
+        parsed_bodies.len(),
+        &invalid_tx_indices,
+    )?;
 
     // -------------------------------------------------------------------------
     // Build transactions
@@ -220,7 +224,7 @@ pub(crate) fn decode_babbage_block_spans(
         .map(|(i, body)| {
             let raw_body = raw_bodies[i].clone();
             let tx_hash = blake2b_256(&raw_body);
-            let is_valid = !invalid_tx_set.contains(&i);
+            let is_valid = valid_flags[i];
 
             let witness_set = match parsed_witnesses.get(i).and_then(|w| w.as_ref()) {
                 Some(ws) => ws.clone(),

@@ -275,8 +275,10 @@ pub(crate) fn decode_conway_block_spans(
         invalid_tx_indices.iter().copied(),
         parsed_bodies.len(),
     )?;
-    let invalid_set: std::collections::HashSet<usize> =
-        invalid_tx_indices.into_iter().map(|i| i as usize).collect();
+    let valid_flags = crate::decode::helpers::valid_flags_from_ascending(
+        parsed_bodies.len(),
+        &invalid_tx_indices,
+    )?;
     r.close_record(block_indef)?;
     // The block is decoded from an exact byte string (a BlockFetch tag-24 payload via
     // `unwrapCBORinCBOR`, or a ChainDB slice via `parseBlock`), so a byte after it is a
@@ -292,7 +294,7 @@ pub(crate) fn decode_conway_block_spans(
         .map(|(i, body)| {
             let raw_body = raw_bodies[i].clone();
             let tx_hash = blake2b_256(&raw_body);
-            let is_valid = !invalid_set.contains(&i);
+            let is_valid = valid_flags[i];
 
             let witness_set = match parsed_witnesses.get(i).and_then(|w| w.as_ref()) {
                 Some(ws) => ws.clone(),
@@ -749,8 +751,10 @@ pub(crate) fn decode_conway_tx_body(
                 treasury_value = Some(read_lovelace(r)?);
             }
             22 => {
-                // donation
-                donation = Some(read_lovelace(r)?);
+                // donation: `D (decodePositiveCoin ...)` (`Conway/TxBody.hs` L257-260, Dijkstra
+                // `TxBody.hs` L437): a zero donation is "Expected a positive Coin" (`Coin.hs`
+                // L226-231). An absent donation is the zero default.
+                donation = Some(read_positive_coin(r, "Treasury Donation")?);
             }
             23 if era == Era::Dijkstra => {
                 // Dijkstra sub_transactions:
@@ -1094,8 +1098,8 @@ pub(crate) fn decode_sub_tx_body(
                 sub.treasury_value = Some(read_lovelace(r)?);
             }
             22 => {
-                // treasury_donation
-                sub.donation = Some(read_lovelace(r)?);
+                // treasury_donation: `decodePositiveCoin` as the top level (key 22 above)
+                sub.donation = Some(read_positive_coin(r, "Treasury Donation")?);
             }
             25 => {
                 // direct_deposits — wire-symmetric with withdrawals (key 5).
@@ -1235,6 +1239,17 @@ pub(crate) fn decode_account_balance_interval(
     }
 
     Ok(AccountBalanceInterval { lower, upper })
+}
+
+/// `decodePositiveCoin` (`Coin.hs` L226-231): a `Word64` that must not be zero.
+fn read_positive_coin(r: &mut Reader<'_>, what: &str) -> Result<Lovelace, SerializationError> {
+    let coin = read_lovelace(r)?;
+    if coin.0 == 0 {
+        return Err(SerializationError::CborDecode(format!(
+            "{what}: Expected a positive Coin. Got 0 (zero)."
+        )));
+    }
+    Ok(coin)
 }
 
 pub(crate) fn read_tx_input(r: &mut Reader<'_>) -> Result<TransactionInput, SerializationError> {
