@@ -1043,6 +1043,68 @@ impl OuroborosPraos {
         result
     }
 
+    /// Full header validation of a block read back from our OWN storage (a
+    /// VolatileDB block in the startup replay or the ledger gap bridge), against
+    /// the chain-dependent state of ITS parent.
+    ///
+    /// Haskell applies a block it has not applied before with `ApplyVal`, which
+    /// runs `validateHeader` (VRF, KES, opcert, leader) inside `applyHelper`
+    /// (ouroboros-consensus 5.4.0.1 `Ledger/Extended.hs` L296-302); this is the
+    /// same check for a block that did not come through the live path. It
+    /// differs from [`Self::validate_header_full`] in four ways, each because the
+    /// block is judged where Haskell judges it, not where it arrived:
+    ///
+    /// * The opcert counters `m` are the ones of the PARENT STATE
+    ///   (`chain_dep_counters`, the ledger's `consensus.opcert_counters` at the
+    ///   block's parent, Haskell's `csCounters`), not this engine's own map,
+    ///   which describes the chain the live path last saw. The ledger apply that
+    ///   follows records the block's counter, so nothing is written back here.
+    /// * The check is STRICT whatever the engine's own mode says: the engine is
+    ///   non-strict during the startup replay (initial sync), but a block that is
+    ///   being re-applied for the first time has no such excuse.
+    /// * There is no wall-clock check: Haskell's `initialChainSelection` does
+    ///   not trim or refuse VolatileDB blocks from the future (its own TODO,
+    ///   `ChainSel.hs` L139-157), and a clock set back must not reject honest
+    ///   stored blocks.
+    /// * There is no forecast-range check: the ledger is ticked from the parent
+    ///   to the block's slot, not forecast from a tip.
+    ///
+    /// Read-only against `self`.
+    pub fn validate_stored_header_full(
+        &self,
+        chain_dep_counters: &HashMap<Hash28, u64>,
+        header: &BlockHeader,
+        issuer_info: Option<&BlockIssuerInfo>,
+        overlay_ctx: Option<&OverlayContext>,
+        envelope_pv_major: Option<u64>,
+    ) -> Result<(), ConsensusError> {
+        // Every field is named so a field added to the struct is a compile
+        // error here, not a silently defaulted one.
+        let mut temp = OuroborosPraos {
+            active_slot_coeff: self.active_slot_coeff,
+            active_slot_coeff_rational: self.active_slot_coeff_rational,
+            security_param: self.security_param,
+            epoch_length: self.epoch_length,
+            slots_per_kes_period: self.slots_per_kes_period,
+            max_kes_evolutions: self.max_kes_evolutions,
+            tip: self.tip.clone(),
+            strict_verification: true,
+            checkpoints: self.checkpoints.clone(),
+            max_major_prot_ver: self.max_major_prot_ver,
+            opcert_counters: chain_dep_counters.clone(),
+            opcert_upper_bound_advisory: false,
+        };
+        temp.validate_header_full(
+            header,
+            header.slot,
+            issuer_info,
+            overlay_ctx,
+            ValidationMode::Full,
+            envelope_pv_major,
+            None,
+        )
+    }
+
     /// Validate that the block header's `body_hash` field matches the
     /// per-component hash of the block body.
     ///

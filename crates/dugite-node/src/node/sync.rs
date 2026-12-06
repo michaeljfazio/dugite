@@ -546,9 +546,11 @@ impl Node {
     /// reject honest blocks; the startup replay makes the same exception, and
     /// `DUGITE_TRUSTED_CATCHUP` opts out as it does on the other apply paths.
     ///
-    /// NOT done here: the Praos header checks (VRF, KES, opcert) that fork replay
-    /// and the live path run through `validate_peer_header_full`. This is the
-    /// ledger half of validation only; a follow-up is needed for the header half.
+    /// The Praos header checks (VRF, KES, opcert, leader, block number, era
+    /// tag) run first, per block, against the state of its parent
+    /// (`Node::validate_stored_header`): Haskell's `ApplyVal` validates the
+    /// header inside `applyHelper` (`Ledger/Extended.hs` L296-302). A rejection
+    /// is handled like a ledger one.
     ///
     /// A block the ledger rejects is handled as `ChainSel.validateCandidate`
     /// does (ouroboros-consensus 5.4.0.1 `ChainSel.hs:1318-1337`): the chain is
@@ -573,6 +575,14 @@ impl Node {
             Unbound {
                 hash: Hash32,
                 cbor: Vec<u8>,
+                parent: Point,
+            },
+            /// The Praos header checks (VRF, KES, opcert, leader, block number,
+            /// era tag) rejected the block.
+            Header {
+                block: Box<dugite_primitives::block::Block>,
+                cbor: Vec<u8>,
+                error: dugite_consensus::ConsensusError,
                 parent: Point,
             },
             /// The ledger rules rejected the block.
@@ -656,6 +666,8 @@ impl Node {
                     break;
                 }
             };
+            // Looked up before the ledger lock is taken.
+            let tip_is_ebb = validate && self.tip_is_byron_ebb_for(&block).await;
             let mut ls = self.ledger_state.write().await;
             if validate {
                 // The locks are released between blocks so the apply path is not
@@ -697,6 +709,20 @@ impl Node {
                         hash: next_hash,
                         cbor,
                         parent: ls.tip.point.clone(),
+                    });
+                    break;
+                }
+                // Full header validation against the parent state, as Haskell's
+                // `ApplyVal` does for a block applied for the first time
+                // (`Ledger/Extended.hs` L296-302). Nothing is applied yet, so a
+                // rejection has nothing to undo.
+                if let Err(error) = self.validate_stored_header(&ls, &block, tip_is_ebb) {
+                    let parent = ls.tip.point.clone();
+                    rejected = Some(Rejected::Header {
+                        block: Box::new(block),
+                        cbor,
+                        error,
+                        parent,
                     });
                     break;
                 }
@@ -796,6 +822,35 @@ impl Node {
                     super::WrongEraCulprit::StoredBytes(&cbor),
                 )
                 .await;
+                false
+            }
+            Some(Rejected::Header {
+                block,
+                cbor,
+                error,
+                parent,
+            }) => {
+                error!(
+                    hash = %block.header.header_hash.to_hex(),
+                    "Gap-bridge: VolatileDB block failed header validation: {error} — \
+                     chain truncated at its parent"
+                );
+                self.reject_stored_block_header(
+                    &block,
+                    &cbor,
+                    &error,
+                    &parent,
+                    "gap-bridge: header validation failed",
+                )
+                .await;
+                // As for a ledger rejection below.
+                if let Some(peer) = self
+                    .stored_block_peers
+                    .lock()
+                    .take(&block.header.header_hash, &cbor)
+                {
+                    self.report_peer_fault(peer);
+                }
                 false
             }
             Some(Rejected::Ledger {
@@ -2000,28 +2055,34 @@ impl Node {
                             let block_no = ls.tip.block_number.0 + 1;
                             let mut delta_opt = None;
                             if validate {
-                                // Envelope continuity, as for a peer block on the
-                                // live path: a stored block is untrusted until
-                                // validated, and one stored before the check
-                                // existed (or kept after a rejection, which the
-                                // invalid-block cache does not survive) must not
-                                // take the chain by an inflated number. Nothing
-                                // has been applied yet, so there is nothing to undo.
-                                if let Err(e) = ls.check_block_no(&block, tip_is_ebb) {
+                                // Full header validation, as for a peer block on the
+                                // live path and as Haskell's `initialChainSelection`
+                                // does for every block it has not applied before
+                                // (`ApplyVal` runs `validateHeader`,
+                                // ouroboros-consensus 5.4.0.1 `Ledger/Extended.hs`
+                                // L296-302): era tag, block-number continuity, VRF,
+                                // leader threshold, KES and opcert, against the
+                                // state of the block's parent. A stored block is
+                                // untrusted until validated: one a previous run
+                                // rejected, or stored and never applied, must not take
+                                // the chain by a bad header. Nothing has been applied
+                                // yet, so there is nothing to undo.
+                                if let Err(e) = self.validate_stored_header(&ls, &block, tip_is_ebb)
+                                {
                                     let parent_point = ls.tip.point.clone();
                                     drop(ls);
                                     error!(
                                         slot = next_slot.0,
                                         hash = %next_hash.to_hex(),
-                                        "Replay: VolatileDB block has the wrong block number: \
+                                        "Replay: VolatileDB block failed header validation: \
                                          {e} — chain kept at its parent"
                                     );
-                                    self.reject_stored_block(
+                                    self.reject_stored_block_header(
                                         &block,
                                         &cbor,
                                         &e,
                                         &parent_point,
-                                        "startup replay: block number check failed",
+                                        "startup replay: header validation failed",
                                     )
                                     .await;
                                     break;

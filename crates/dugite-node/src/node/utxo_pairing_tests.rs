@@ -117,7 +117,7 @@ async fn deliver_tx(
         )
         .expect("forge");
         let block = h.decode(&cbor).expect("decodes");
-        if h.node.validate_peer_header_full(&block).await.is_ok() {
+        if h.validate_strict(&block).await.is_ok() {
             let b = h.deliver(&cbor).await;
             assert_eq!(
                 h.ledger_tip_point().await,
