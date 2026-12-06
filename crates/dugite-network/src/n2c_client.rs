@@ -62,6 +62,10 @@ pub struct N2CClient {
     /// The node's current era index, as `GetCurrentEra` last reported it.
     /// Every `QueryIfCurrent` is built in this era (see [`Self::block_query`]).
     block_query_era: Option<u8>,
+    /// Whether a `MsgAcquire` is outstanding. LocalStateQuery answers a `MsgQuery`
+    /// only in `StAcquired`; a query sent from `StIdle` is a protocol violation
+    /// that a node answers by closing the bearer ("mux: bearer closed").
+    acquired: bool,
 }
 
 impl N2CClient {
@@ -116,6 +120,7 @@ impl N2CClient {
             chain_sync_channel,
             _mux_handle: mux_handle,
             block_query_era: None,
+            acquired: false,
         })
     }
 
@@ -160,6 +165,20 @@ impl N2CClient {
 
     // ── LocalStateQuery: acquire / release / done ────────────────────────
 
+    /// Send a `MsgQuery`, refusing locally when no state is acquired.
+    ///
+    /// LocalStateQuery permits `MsgQuery` only in `StAcquired`. Sending one
+    /// from `StIdle` is not answered with an error: the node ends the
+    /// connection, which the caller sees as an opaque "mux: bearer closed".
+    async fn send_acquired_query(&mut self, msg: Vec<u8>) -> Result<(), NetworkError> {
+        if !self.acquired {
+            return Err(protocol_err(
+                "LocalStateQuery: a query needs an acquired state; call acquire() first".into(),
+            ));
+        }
+        self.send_query(msg).await
+    }
+
     /// Acquire the ledger state at the volatile tip for subsequent queries.
     ///
     /// Sends `MsgAcquire` (tag 8) with VolatileTip target on the
@@ -182,6 +201,7 @@ impl N2CClient {
             // tag 1 = MsgAcquired, tag 2 = MsgFailure
             return Err(protocol_err(format!("expected MsgAcquired(1), got {tag}")));
         }
+        self.acquired = true;
         debug!("State acquired");
         Ok(())
     }
@@ -194,6 +214,7 @@ impl N2CClient {
         let mut enc = minicbor::Encoder::new(&mut buf);
         enc.array(1).map_err(cbor_err)?;
         enc.u32(5).map_err(cbor_err)?; // MsgRelease
+        self.acquired = false;
         self.send_query(buf).await
     }
 
@@ -245,7 +266,7 @@ impl N2CClient {
         enc.u32(3).map_err(cbor_err)?; // MsgQuery
         enc.array(1).map_err(cbor_err)?;
         enc.u32(3).map_err(cbor_err)?; // GetChainPoint (top-level tag 3)
-        self.send_query(buf).await?;
+        self.send_acquired_query(buf).await?;
         let result = self.recv_query().await?;
         let (slot, hash) = parse_chain_point_result(&result)?.unwrap_or((0, Vec::new()));
         Ok(TipResult {
@@ -269,7 +290,7 @@ impl N2CClient {
     /// Response is unwrapped (no HFC success envelope).
     pub async fn query_era(&mut self) -> Result<u32, NetworkError> {
         let payload = encode_hard_fork_query(1)?; // sub-tag 1 = GetCurrentEra
-        self.send_query(payload).await?;
+        self.send_acquired_query(payload).await?;
         let resp = self.recv_query().await?;
 
         let mut dec = minicbor::Decoder::new(&resp);
@@ -297,7 +318,7 @@ impl N2CClient {
         enc.u32(3).map_err(cbor_err)?; // MsgQuery
         enc.array(1).map_err(cbor_err)?;
         enc.u32(1).map_err(cbor_err)?; // GetSystemStart (top-level tag 1)
-        self.send_query(payload).await?;
+        self.send_acquired_query(payload).await?;
         let resp = self.recv_query().await?;
 
         let mut dec = minicbor::Decoder::new(&resp);
@@ -334,7 +355,7 @@ impl N2CClient {
         enc.u32(3).map_err(cbor_err)?; // MsgQuery
         enc.array(1).map_err(cbor_err)?;
         enc.u32(2).map_err(cbor_err)?; // GetChainBlockNo (top-level tag 2)
-        self.send_query(buf).await?;
+        self.send_acquired_query(buf).await?;
         let result = self.recv_query().await?;
         // Response: MsgResult [4, WithOrigin BlockNo]
         // WithOrigin: Origin = word(0), At n = array(2)[1, n]
@@ -366,9 +387,12 @@ impl N2CClient {
         parse_protocol_params_cbor(&result)
     }
 
-    /// Query stake distribution (`GetStakeDistribution` -- Shelley query tag 5).
+    /// Query the stake distribution (`GetStakeDistribution2` -- Shelley query tag 37).
     ///
-    /// Returns raw MsgResult CBOR payload for the CLI to parse.
+    /// Tag 5 (`GetStakeDistribution`) is not in `decodeShelleyQuery` any more and is never
+    /// sent. The reply is a `PoolDistr`, `array(2) [Map pool IndividualPoolStake, total
+    /// active stake]`, inside the `QueryIfCurrent` success wrapper. Returns the raw
+    /// `MsgResult` payload; `parse_pool_distr` reads it strictly.
     pub async fn query_stake_distribution(&mut self) -> Result<Vec<u8>, NetworkError> {
         // `GetStakeDistribution` (tag 5) is no longer in `decodeShelleyQuery`; its
         // replacement is `GetStakeDistribution2` (tag 37).
@@ -731,10 +755,12 @@ impl N2CClient {
     /// Query era history (`GetInterpreter`) via HardFork combinator.
     ///
     /// Wire format: `MsgQuery [3, [0, [2, [0]]]]` where 0=BlockQuery, 2=QueryHardFork, 0=GetInterpreter.
+    /// A query like any other: it needs [`acquire`](Self::acquire) first, and without
+    /// one this returns an error instead of sending (the node would close the bearer).
     /// Returns raw MsgResult payload bytes.
     pub async fn query_era_history(&mut self) -> Result<Vec<u8>, NetworkError> {
         let buf = encode_hard_fork_query(0)?; // 0 = GetInterpreter
-        self.send_query(buf).await?;
+        self.send_acquired_query(buf).await?;
         self.recv_query().await
     }
 
@@ -1239,7 +1265,7 @@ impl N2CClient {
     async fn block_query(&mut self, inner: &[u8]) -> Result<Vec<u8>, NetworkError> {
         let era = self.current_block_query_era().await?;
         let buf = encode_block_query(era, inner)?;
-        self.send_query(buf).await?;
+        self.send_acquired_query(buf).await?;
         let reply = self.recv_query().await?;
         if let Some(err) = era_mismatch_error(&reply) {
             self.block_query_era = None;

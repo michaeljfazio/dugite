@@ -1535,11 +1535,16 @@ impl Node {
     /// format `EraSummary` types for the `GetInterpreter` query response.
     pub fn build_era_summaries(
         &self,
-        _ls: &dugite_ledger::LedgerState,
+        ls: &dugite_ledger::LedgerState,
         eh: &dugite_consensus::era_history::EraHistory,
     ) -> Vec<super::n2c_query::EraSummary> {
         use super::n2c_query::{EraBound, EraSummary};
-        eh.to_era_summary_exports()
+        let tip_slot = match &ls.tip.point {
+            dugite_primitives::block::Point::Origin => None,
+            dugite_primitives::block::Point::Specific(slot, _) => Some(slot.0),
+        };
+        let summaries = eh
+            .to_era_summary_exports()
             .into_iter()
             .map(|e| EraSummary {
                 start_slot: e.start_slot,
@@ -1555,8 +1560,46 @@ impl Node {
                 safe_zone: e.safe_zone,
                 genesis_window: e.genesis_window,
             })
-            .collect()
+            .collect();
+        with_final_era_horizon(summaries, tip_slot)
     }
+}
+
+/// Bound the final era of an `EraHistory` reply by its safe zone, as `summarize` does.
+///
+/// ouroboros-consensus `HardFork/History/Summary.hs` `summarize`, the case with no known
+/// transition (`AtMostNil`): for a `StandardSafeZone safeFromTip` the era ends, exclusive,
+/// at the first epoch boundary at or after `max (next ledgerTip) (start slot) +
+/// safeFromTip`, where `next Origin = 0` and `next (NotOrigin s) = s + 1`
+/// (`slotToEpochBound`, then `mkUpperBound`: whole epochs from the start, the slots and
+/// the time follow). Only an era with `UnsafeIndefiniteSafeZone` is `EraUnbounded`, and the
+/// era list cardano-node runs does not end with one: its final era, Conway, is followed by
+/// Dijkstra, so Conway's summary is bounded. A reply that leaves the final era unbounded
+/// differs from cardano-node's in that era's end, its safe zone and every `cborHex`
+/// cardano-cli derives from it.
+pub(crate) fn with_final_era_horizon(
+    mut summaries: Vec<super::n2c_query::EraSummary>,
+    tip_slot: Option<u64>,
+) -> Vec<super::n2c_query::EraSummary> {
+    use super::n2c_query::EraBound;
+    let Some(last) = summaries.last_mut() else {
+        return summaries;
+    };
+    if last.end.is_some() || last.epoch_size == 0 {
+        return summaries;
+    }
+    let next_tip = tip_slot.map_or(0, |s| s + 1);
+    let hi_slot = next_tip.max(last.start_slot).saturating_add(last.safe_zone);
+    let slots = hi_slot - last.start_slot;
+    let epochs = slots / last.epoch_size + u64::from(slots % last.epoch_size != 0);
+    let in_era_slots = epochs * last.epoch_size;
+    last.end = Some(EraBound {
+        slot: last.start_slot + in_era_slots,
+        epoch: last.start_epoch + epochs,
+        time_pico: last.start_time_pico
+            + u128::from(in_era_slots) * u128::from(last.slot_length_ms) * 1_000_000_000,
+    });
+    summaries
 }
 
 // ─── Private helpers ──────────────────────────────────────────────────────────
@@ -3124,5 +3167,61 @@ mod tests {
             .find(|e| e.pool_id == pool_q.as_ref())
             .expect("Q is still in PoolDistr after the recompute");
         assert_eq!((q.stake, q.delegator_count), (0, 1));
+    }
+
+    // ─── GetInterpreter: the final era is bounded by its safe zone ──────────────
+
+    fn final_era(start_slot: u64, start_epoch: u64) -> Vec<crate::node::n2c_query::EraSummary> {
+        vec![crate::node::n2c_query::EraSummary {
+            start_slot,
+            start_epoch,
+            start_time_pico: u128::from(start_slot) * 1_000_000_000_000,
+            end: None,
+            epoch_size: 86_400,
+            slot_length_ms: 1_000,
+            safe_zone: 25_920,
+            genesis_window: 25_920,
+        }]
+    }
+
+    /// cardano-node 11.0.1 on preview from origin (captured with cardano-cli 11.0.0.0
+    /// `query era-history`): Conway starts at `[0, 0, 0]` and ends at `[86400 s, slot 86400,
+    /// epoch 1]` with `StandardSafeZone 25920`.
+    #[test]
+    fn the_final_era_ends_at_the_first_epoch_boundary_past_the_safe_zone() {
+        let h = with_final_era_horizon(final_era(0, 0), None);
+        let end = h[0].end.as_ref().expect("bounded");
+        assert_eq!((end.slot, end.epoch), (86_400, 1));
+        assert_eq!(end.time_pico, 86_400_000_000_000_000);
+        assert_eq!(end.time_pico, 0x0132_f457_9c98_0000);
+    }
+
+    /// `max (next tip) start + safeFromTip`, rounded UP to an epoch boundary; an exact boundary
+    /// stays (`inEpoch == 0`), one slot over goes to the next epoch.
+    #[test]
+    fn the_horizon_follows_the_ledger_tip() {
+        let end = |tip: u64| {
+            with_final_era_horizon(final_era(0, 0), Some(tip))[0]
+                .end
+                .clone()
+                .unwrap()
+        };
+        // next tip 100,001 + 25,920 = 125,921: epoch 2 starts at 172,800.
+        assert_eq!((end(100_000).slot, end(100_000).epoch), (172_800, 2));
+        // next tip 60,480 + 25,920 = 86,400 exactly: epoch 1.
+        assert_eq!((end(60_479).slot, end(60_479).epoch), (86_400, 1));
+        // One slot later it is 86,401: epoch 2.
+        assert_eq!((end(60_480).slot, end(60_480).epoch), (172_800, 2));
+    }
+
+    /// An era that starts after the tip is bounded from its own start (`max .. (boundSlot lo)`),
+    /// and an era that already has an end is left alone.
+    #[test]
+    fn the_horizon_counts_from_the_era_start_when_the_tip_is_earlier() {
+        let h = with_final_era_horizon(final_era(172_800, 2), Some(10));
+        let end = h[0].end.as_ref().unwrap();
+        assert_eq!((end.slot, end.epoch), (172_800 + 86_400, 3));
+        let again = with_final_era_horizon(h.clone(), Some(10_000_000));
+        assert_eq!(again[0].end.as_ref().unwrap().slot, end.slot);
     }
 }

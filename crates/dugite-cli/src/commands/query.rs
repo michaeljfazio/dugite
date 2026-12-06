@@ -53,11 +53,14 @@ enum QuerySubcommand {
         #[arg(long)]
         testnet_magic: Option<u64>,
         /// Format output as JSON (default; matches cardano-cli)
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["output_text", "output_yaml"])]
         output_json: bool,
-        /// Format output as human-readable text table
-        #[arg(long)]
+        /// Format output as the text table
+        #[arg(long, conflicts_with = "output_yaml")]
         output_text: bool,
+        /// Format output as YAML
+        #[arg(long)]
+        output_yaml: bool,
         /// Optional output file. Default is stdout.
         #[arg(long)]
         out_file: Option<PathBuf>,
@@ -751,6 +754,278 @@ fn tip_relative_secs(history: &[EraSummaryView], tip_slot: u64) -> Option<u128> 
     let pico = e.start_time_pico
         + u128::from(tip_slot - e.start_slot) * u128::from(e.slot_length_ms) * 1_000_000_000;
     Some(pico / 1_000_000_000_000)
+}
+
+/// `textEnvelopeToJSON`: cardano-api writes the keys in the order type, description,
+/// cborHex with aeson-pretty's 4-space indent and no trailing newline.
+fn render_text_envelope(type_name: &str, description: &str, cbor: &[u8]) -> String {
+    format!(
+        "{{\n    \"type\": \"{type_name}\",\n    \"description\": \"{description}\",\n    \"cborHex\": \"{}\"\n}}",
+        hex::encode(cbor)
+    )
+}
+
+/// One pool of a `PoolDistr`: its key hash and its stake as the exact `Rational`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PoolStakeFraction {
+    pool_id: [u8; 28],
+    numerator: u64,
+    denominator: u64,
+}
+
+/// Parse a `GetStakeDistribution2` reply, `MsgResult [4, [PoolDistr]]`, strictly.
+///
+/// ouroboros-consensus `Shelley/Ledger/Query.hs` answers it with a `PoolDistr`
+/// (`cardano-ledger` `State/PoolDistr.hs`): `array(2) [Map (KeyHash StakePool)
+/// IndividualPoolStake, NonZero Coin]`, where `IndividualPoolStake` is `array(3)
+/// [Rational, CompactCoin, VRFVerKeyHash]` and a `Rational` is `tag(30) [n, d]`. A
+/// `QueryIfCurrent` success is wrapped in `array(1)`.
+///
+/// Every field is required to be what it should: a reply that is not a `PoolDistr` is
+/// an error, never an empty or zero-filled distribution. (This used to read each
+/// field with `unwrap_or`, so a reply of another shape printed a plausible
+/// distribution of zeros.)
+fn parse_pool_distr(raw: &[u8]) -> Result<Vec<PoolStakeFraction>> {
+    let bad = |what: &str| anyhow::anyhow!("malformed stake distribution reply: {what}");
+    let mut d = minicbor::Decoder::new(raw);
+    if d.array().map_err(|_| bad("MsgResult"))? != Some(2) {
+        return Err(bad("MsgResult is not array(2)"));
+    }
+    let tag = d.u32().map_err(|_| bad("MsgResult tag"))?;
+    if tag != 4 {
+        anyhow::bail!("Expected MsgResult tag 4, got {tag}");
+    }
+    if d.array().map_err(|_| bad("era wrapper"))? != Some(1) {
+        return Err(bad("the reply is not a QueryIfCurrent success, array(1)"));
+    }
+    if d.array().map_err(|_| bad("PoolDistr"))? != Some(2) {
+        return Err(bad("PoolDistr is not array(2)"));
+    }
+    let mut entries = Vec::new();
+    let mut read_entry = |d: &mut minicbor::Decoder<'_>| -> Result<()> {
+        let key = d.bytes().map_err(|_| bad("pool id"))?;
+        let pool_id: [u8; 28] = key.try_into().map_err(|_| bad("pool id is not 28 bytes"))?;
+        if d.array().map_err(|_| bad("IndividualPoolStake"))? != Some(3) {
+            return Err(bad("IndividualPoolStake is not array(3)"));
+        }
+        if d.tag().map_err(|_| bad("rational tag"))?.as_u64() != 30 {
+            return Err(bad("stake fraction is not tag 30"));
+        }
+        if d.array().map_err(|_| bad("rational"))? != Some(2) {
+            return Err(bad("rational is not array(2)"));
+        }
+        let numerator = d.u64().map_err(|_| bad("rational numerator"))?;
+        let denominator = d.u64().map_err(|_| bad("rational denominator"))?;
+        if denominator == 0 {
+            return Err(bad("rational with denominator 0"));
+        }
+        d.u64().map_err(|_| bad("pool stake"))?;
+        d.bytes().map_err(|_| bad("VRF key hash"))?;
+        entries.push(PoolStakeFraction {
+            pool_id,
+            numerator,
+            denominator,
+        });
+        Ok(())
+    };
+    match d.map().map_err(|_| bad("pool map"))? {
+        Some(n) => {
+            for _ in 0..n {
+                read_entry(&mut d)?;
+            }
+        }
+        None => {
+            while d.datatype().map_err(|_| bad("pool map"))? != minicbor::data::Type::Break {
+                read_entry(&mut d)?;
+            }
+            d.skip().map_err(|_| bad("break"))?;
+        }
+    }
+    let total = d.u64().map_err(|_| bad("total active stake"))?;
+    if total == 0 {
+        return Err(bad("total active stake is 0 (a NonZero Coin)"));
+    }
+    if d.position() != raw.len() {
+        return Err(bad("trailing bytes"));
+    }
+    Ok(entries)
+}
+
+/// `Map PoolId Rational` as cardano-cli writes it: bech32 pool ids, sorted by that text, each
+/// value aeson's `Ratio` object (`{"denominator", "numerator"}`, keys sorted).
+fn sorted_by_bech32(entries: &[PoolStakeFraction]) -> Vec<(String, &PoolStakeFraction)> {
+    let mut rows: Vec<(String, &PoolStakeFraction)> = entries
+        .iter()
+        .map(|e| (pool_id_bech32(&e.pool_id), e))
+        .collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows
+}
+
+fn pool_id_bech32(pool_id: &[u8; 28]) -> String {
+    bech32::encode::<bech32::Bech32>(bech32::Hrp::parse("pool").expect("valid hrp"), pool_id)
+        .expect("a 28-byte payload encodes")
+}
+
+/// cardano-cli 11.7.0.0 `writeStakeDistribution` (Query/Run.hs L1381-1415), JSON branch:
+/// `Json.encodeJson stakeDistrib` (aeson-pretty, 4-space indent, keys by `compare`, no
+/// trailing newline).
+fn render_stake_distribution_json(entries: &[PoolStakeFraction]) -> String {
+    if entries.is_empty() {
+        return "{}".to_string();
+    }
+    let rows: Vec<String> = sorted_by_bech32(entries)
+        .iter()
+        .map(|(id, e)| {
+            format!(
+                "    \"{id}\": {{\n        \"denominator\": {},\n        \"numerator\": {}\n    }}",
+                e.denominator, e.numerator
+            )
+        })
+        .collect();
+    format!("{{\n{}\n}}", rows.join(",\n"))
+}
+
+/// The YAML branch: `Json.encodeYaml` (keys by `compare`).
+fn render_stake_distribution_yaml(entries: &[PoolStakeFraction]) -> String {
+    if entries.is_empty() {
+        return "{}\n".to_string();
+    }
+    sorted_by_bech32(entries)
+        .iter()
+        .map(|(id, e)| {
+            format!(
+                "{id}:\n  denominator: {}\n  numerator: {}\n",
+                e.denominator, e.numerator
+            )
+        })
+        .collect()
+}
+
+/// The text branch (`stakeDistributionText`, L1396-1415): a title, a rule of `length title + 2`
+/// dashes, then one line per pool in the `Map`'s own (key hash) order, `Text.unlines` so a
+/// newline ends every line. The fraction is `showEFloat (Just 3) (fromRational r :: Double)`.
+fn render_stake_distribution_text(entries: &[PoolStakeFraction]) -> String {
+    let title = "                           PoolId                                 Stake frac";
+    let mut rows: Vec<&PoolStakeFraction> = entries.iter().collect();
+    rows.sort_by_key(|e| e.pool_id);
+    let mut out = format!("{title}\n{}\n", "-".repeat(title.len() + 2));
+    for e in rows {
+        out.push_str(&format!(
+            "{}   {}\n",
+            pool_id_bech32(&e.pool_id),
+            show_e_float_3(ratio_to_f64(e.numerator, e.denominator))
+        ));
+    }
+    out
+}
+
+/// `fromRational` at `Double`: the correctly rounded (nearest, ties to even) value of `n / d`.
+fn ratio_to_f64(n: u64, d: u64) -> f64 {
+    if n == 0 {
+        return 0.0;
+    }
+    // Scale `n` up so the integer quotient carries at least 64 significant bits, keep the
+    // remainder as a sticky bit, and round that quotient to 53 bits.
+    let shift = 64u32;
+    let num = u128::from(n) << shift;
+    let den = u128::from(d);
+    let mut q = num / den;
+    let sticky = !num.is_multiple_of(den);
+    let bits = 128 - q.leading_zeros();
+    let drop = bits.saturating_sub(53);
+    let mut sticky = sticky;
+    let mut mant = q;
+    let mut e = -(shift as i32);
+    if drop > 0 {
+        let rest = q & ((1u128 << drop) - 1);
+        let half = 1u128 << (drop - 1);
+        mant = q >> drop;
+        let round_up = rest > half || (rest == half && (sticky || mant & 1 == 1));
+        if round_up {
+            mant += 1;
+        }
+        e += drop as i32;
+        sticky = false;
+    }
+    let _ = (&mut q, sticky);
+    (mant as f64) * 2f64.powi(e)
+}
+
+/// Haskell's `showEFloat (Just 3)`: the shortest decimal digits of the double, rounded
+/// half-up to 4 significant digits, as `d.ddde<exp>` (`0.000e0` for zero).
+fn show_e_float_3(x: f64) -> String {
+    if x == 0.0 {
+        return "0.000e0".to_string();
+    }
+    // Rust's `{:e}` is the shortest representation that round-trips, like `floatToDigits`.
+    let shortest = format!("{x:e}");
+    let (mantissa, exp) = shortest.split_once('e').expect("exponent");
+    let mut exp: i32 = exp.parse().expect("exponent is an integer");
+    let mut digits: Vec<u8> = mantissa
+        .bytes()
+        .filter(u8::is_ascii_digit)
+        .map(|b| b - b'0')
+        .collect();
+    // `roundTo base (dec' + 1)`: keep 4 digits, round half up on the 5th.
+    if digits.len() > 4 {
+        let up = digits[4] >= 5;
+        digits.truncate(4);
+        if up {
+            let mut i = 3;
+            loop {
+                if digits[i] == 9 {
+                    digits[i] = 0;
+                    if i == 0 {
+                        digits.insert(0, 1);
+                        digits.truncate(4);
+                        exp += 1;
+                        break;
+                    }
+                    i -= 1;
+                } else {
+                    digits[i] += 1;
+                    break;
+                }
+            }
+        }
+    }
+    while digits.len() < 4 {
+        digits.push(0);
+    }
+    let d: Vec<String> = digits.iter().map(u8::to_string).collect();
+    format!("{}.{}e{}", d[0], d[1..].concat(), exp)
+}
+
+/// `wallclockToSlot`: the slot a time (picoseconds since system start) falls in,
+/// from the era history.
+///
+/// ouroboros-consensus `HardFork/History/Qry.hs`: the era is the one whose
+/// `[start, end)` holds the time, and `slot = start.slot + floor((t - start.time) /
+/// slotLength)`. A time at or past the last era's end is `PastHorizon`, an error.
+fn wallclock_to_slot(history: &[EraSummaryView], rel_pico: u128) -> Result<u64> {
+    for (i, e) in history.iter().enumerate() {
+        let slot_pico = u128::from(e.slot_length_ms) * 1_000_000_000;
+        if slot_pico == 0 {
+            anyhow::bail!("malformed era history: slot length 0");
+        }
+        // The era's end: the next era's start, or, for the last era, its own bound.
+        let end_pico = match (history.get(i + 1), e.end_slot) {
+            (Some(next), _) => Some(next.start_time_pico),
+            (None, Some(end_slot)) => Some(
+                e.start_time_pico + u128::from(end_slot.saturating_sub(e.start_slot)) * slot_pico,
+            ),
+            (None, None) => None,
+        };
+        if rel_pico >= e.start_time_pico && end_pico.is_none_or(|end| rel_pico < end) {
+            let slots = (rel_pico - e.start_time_pico) / slot_pico;
+            return u64::try_from(slots)
+                .ok()
+                .and_then(|s| e.start_slot.checked_add(s))
+                .ok_or_else(|| anyhow::anyhow!("slot number overflows"));
+        }
+    }
+    anyhow::bail!("the time is past the horizon of the era history")
 }
 
 /// `query tip`'s `syncProgress`, ported from cardano-cli 11.7.0.0's `percentage`
@@ -1964,6 +2239,7 @@ impl QueryCmd {
                 testnet_magic,
                 output_json: _,
                 output_text,
+                output_yaml,
                 out_file,
             } => {
                 let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
@@ -1975,86 +2251,25 @@ impl QueryCmd {
 
                 release_and_done(&mut client).await;
 
-                // Parse MsgResult [4, [map{pool_id => [tag(30)[num,den], vrf_hash]}]]
-                // Haskell: MsgResult tag=4, HFC success wrapper=array(1)[result]
-                let mut decoder = minicbor::Decoder::new(&raw);
-                let _ = decoder.array();
-                let tag = decoder.u32().unwrap_or(999);
-                if tag != 4 {
-                    anyhow::bail!("Expected MsgResult tag 4, got {tag}");
-                }
-
-                // Strip HFC EitherMismatch success wrapper: array(1)[result]
-                let pos = decoder.position();
-                if let Ok(Some(1)) = decoder.array() {
-                    // Success: array(1) consumed, result follows
-                } else {
-                    decoder.set_position(pos);
-                }
-
-                // `GetStakeDistribution2` (tag 37): `PoolDistr` = `array(2) [Map pool
-                // IndividualPoolStake, total active stake]`.
-                let _ = decoder.array();
-
-                // Collect pool entries for output
-                struct PoolEntry {
-                    pool_hex: String,
-                    num: u64,
-                    den: u64,
-                }
-                let mut entries = Vec::new();
-                // `encodeMap`: indefinite above 23 pools.
-                read_map_items(&mut decoder, |decoder| {
-                    let pool_id = decoder.bytes().unwrap_or(&[]);
-                    let pool_hex = hex::encode(pool_id);
-                    // IndividualPoolStake = array(3) [tag(30) rational, stake, vrf_hash]
-                    let _ = decoder.array();
-                    let _ = decoder.tag();
-                    let _ = decoder.array();
-                    let num = decoder.u64().unwrap_or(0);
-                    let den = decoder.u64().unwrap_or(1);
-                    decoder.skip().ok(); // individualTotalPoolStake
-                    decoder.skip().ok(); // vrf_hash
-                    entries.push(PoolEntry { pool_hex, num, den });
-                });
-
+                // A reply that is not a `PoolDistr` is an error, never an empty or
+                // zero-filled distribution.
+                let entries = parse_pool_distr(&raw)?;
                 let output = if output_text {
-                    // Human-readable text table
-                    let mut lines = Vec::new();
-                    lines.push(format!("{:<60} {:>18}", "PoolId", "Stake Fraction"));
-                    lines.push("-".repeat(80));
-                    for e in &entries {
-                        let fraction = e.num as f64 / e.den.max(1) as f64;
-                        lines.push(format!("{:<60} {:>18.10}", e.pool_hex, fraction));
-                    }
-                    lines.push(String::new());
-                    lines.push(format!("Total pools: {}", entries.len()));
-                    lines.join("\n")
+                    render_stake_distribution_text(&entries)
+                } else if output_yaml {
+                    render_stake_distribution_yaml(&entries)
                 } else {
-                    // JSON output matching cardano-cli `query stake-distribution --output-json`:
-                    // { "pool_hex": { "poolId": "pool_hex", "stakeFraction": "num/den" } }
-                    let mut obj = serde_json::Map::new();
-                    for e in &entries {
-                        let stake_frac = if e.den == 0 {
-                            "0/1".to_string()
-                        } else {
-                            format!("{}/{}", e.num, e.den)
-                        };
-                        obj.insert(
-                            e.pool_hex.clone(),
-                            serde_json::json!({
-                                "poolId": e.pool_hex,
-                                "stakeFraction": stake_frac,
-                            }),
-                        );
-                    }
-                    serde_json::to_string_pretty(&serde_json::Value::Object(obj))?
+                    render_stake_distribution_json(&entries)
                 };
 
-                if let Some(path) = out_file {
-                    std::fs::write(&path, &output)?;
-                } else {
-                    println!("{output}");
+                // `writeLazyByteStringOutput`: the bytes as rendered, to the file or to
+                // stdout, with no newline of ours.
+                match out_file {
+                    Some(path) => std::fs::write(&path, &output)?,
+                    None => {
+                        use std::io::Write;
+                        std::io::stdout().lock().write_all(output.as_bytes())?;
+                    }
                 }
                 Ok(())
             }
@@ -3536,110 +3751,39 @@ impl QueryCmd {
                     )
                 })?;
 
-                // Connect to the node (no state acquire needed: GetEraHistory is
-                // a top-level HardFork query that does not require acquired state).
-                let mut client = connect_and_handshake(&socket_path, testnet_magic).await?;
+                // cardano-cli's `runQuerySlotNumberCmd` -> `utcTimeToSlotNo` runs inside
+                // `executeLocalStateQueryExpr`: acquire, then `GetInterpreter` and
+                // `GetSystemStart`. A `MsgQuery` sent from `StIdle` is a protocol
+                // violation that a node answers by closing the bearer.
+                let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
 
                 let raw = client
                     .query_era_history()
                     .await
                     .map_err(|e| anyhow::anyhow!("Failed to query era history: {e}"))?;
-
-                // GetEraHistory response: MsgResult [4, <indefinite-array of EraSummary>]
-                // Each EraSummary = array(3)[EraParams, EraStart, SafeZone]
-                // EraStart      = array(2)[slot_offset: u64, time_offset_ms: u64]
-                //                  (time_offset is milliseconds relative to the system start)
-                // EraParams     = array(3)[epoch_length, slot_length_ms, safe_zone_k]
-                //
-                // We only need the *last* era summary since the current chain tip is
-                // guaranteed to be within it.  We iterate all summaries to land on the
-                // final one whose zero_time_ms ≤ target timestamp.
-                let mut decoder = minicbor::Decoder::new(&raw);
-                let _ = decoder.array(); // MsgResult outer array(2)
-                let tag = decoder.u32().unwrap_or(999);
-                if tag != 4 {
-                    anyhow::bail!("Expected MsgResult tag 4, got {tag}");
-                }
-
-                // EraHistory is NOT wrapped in an HFC success array(1).  Decode
-                // the indefinite-length array of summaries directly.
-                let mut best_zero_slot: u64 = 0;
-                let mut best_zero_time_ms: u64 = 0;
-                let mut best_slot_length_ms: u64 = 1_000; // 1 second default
-
-                // Consume the outer indefinite array (or definite array) of summaries.
-                // minicbor represents indefinite arrays as None from .array().
-                let _ = decoder.array(); // may be Some(n) or None (indefinite)
-                loop {
-                    // Each entry is array(3): [EraParams, EraStart, SafeZone]
-                    // Attempt to read the next EraStart; break on any parse failure
-                    // (which indicates end-of-array or break code for indefinite).
-                    let arr = decoder.array();
-                    if arr.is_err() {
-                        break;
-                    }
-
-                    // EraParams = array(3)[epoch_length, slot_length_ms, safe_zone]
-                    let params_len = decoder.array().unwrap_or(Some(0)).unwrap_or(0);
-                    let _epoch_length = decoder.u64().unwrap_or(0);
-                    let slot_length_ms = decoder.u64().unwrap_or(1_000);
-                    // Consume any remaining EraParams fields (safe_zone etc.)
-                    for _ in 2..params_len {
-                        decoder.skip().ok();
-                    }
-
-                    // EraStart = array(2)[slot_offset, time_offset_ms]
-                    if decoder.array().is_err() {
-                        break;
-                    }
-                    let zero_slot = decoder.u64().unwrap_or(0);
-                    let zero_time_ms = decoder.u64().unwrap_or(0);
-
-                    // SafeZone: skip (we only need slot/time offsets)
-                    decoder.skip().ok();
-
-                    best_zero_slot = zero_slot;
-                    best_zero_time_ms = zero_time_ms;
-                    best_slot_length_ms = slot_length_ms;
-                }
-
-                // Obtain the system start time via GetSystemStart so we can
-                // convert zero_time_ms (relative offset) to absolute Unix seconds.
-                // Re-use the same client connection (still in Idle state after
-                // the first query).
+                let history = parse_era_history(&raw)?;
                 let system_start_str = client
                     .query_system_start()
                     .await
                     .map_err(|e| anyhow::anyhow!("Failed to query system start: {e}"))?;
+                release_and_done(&mut client).await;
 
                 let system_start_unix =
                     parse_iso8601_to_unix(&system_start_str).ok_or_else(|| {
                         anyhow::anyhow!("Cannot parse system start: {}", system_start_str)
                     })?;
-
-                client.done().await.ok();
-
-                // Convert zero_time_ms (ms since system start) to an absolute
-                // Unix timestamp in whole seconds.
-                let era_start_unix = system_start_unix + best_zero_time_ms / 1_000;
-
-                if target_unix < era_start_unix {
+                if target_unix < system_start_unix {
                     anyhow::bail!(
-                        "Timestamp {} is before the era start at {} ({})",
+                        "Timestamp {} is before the system start at {}",
                         utc_time,
-                        system_start_str,
-                        era_start_unix
+                        system_start_str
                     );
                 }
+                let rel_pico = u128::from(target_unix - system_start_unix) * 1_000_000_000_000;
+                let slot = wallclock_to_slot(&history, rel_pico)?;
 
-                // slot = era_zero_slot + floor((target - era_start) * 1000 / slot_length_ms)
-                let elapsed_secs = target_unix - era_start_unix;
-                let elapsed_ms = elapsed_secs * 1_000;
-                let slot_offset = elapsed_ms / best_slot_length_ms;
-                let slot = best_zero_slot + slot_offset;
-
-                // cardano-cli outputs just the slot number as a plain integer.
-                println!("{slot}");
+                // cardano-cli prints just the slot number (`putStr $ show slotNo`): no newline.
+                print!("{slot}");
                 Ok(())
             }
             QuerySubcommand::KesPeriodInfo {
@@ -4088,59 +4232,33 @@ impl QueryCmd {
                 testnet_magic,
                 out_file,
             } => {
-                let mut client = connect_and_handshake(&socket_path, testnet_magic).await?;
+                // `executeLocalStateQueryExpr` acquires before it queries; a `MsgQuery`
+                // sent from `StIdle` makes the node close the bearer.
+                let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
                 let raw = client
                     .query_era_history()
                     .await
                     .map_err(|e| anyhow::anyhow!("Failed to query era history: {e}"))?;
-                client.done().await.ok();
+                release_and_done(&mut client).await;
 
-                // MsgResult [4, <array of EraSummary>]; EraHistory is a
-                // top-level HardFork query, not HFC-wrapped. Each
-                // EraSummary = array(3)[EraParams, EraStart, SafeZone] —
-                // the SAME wire assumption `query slot-number` above
-                // already relies on. Reused rather than re-derived so both
-                // commands agree; NOT independently re-verified against a
-                // live cardano-cli JSON capture for this specific new
-                // command (no running node/cardano-cli session was
-                // available during the #1008 implementation pass — see the
-                // session's final report).
-                let mut decoder = minicbor::Decoder::new(&raw);
-                let _ = decoder.array();
-                let tag = decoder.u32().unwrap_or(999);
-                if tag != 4 {
-                    anyhow::bail!("Expected MsgResult tag 4, got {tag}");
-                }
-
-                let mut summaries: Vec<serde_json::Value> = Vec::new();
-                let _ = decoder.array(); // outer array of summaries (definite or indefinite)
-                loop {
-                    if decoder.array().is_err() {
-                        break;
-                    }
-                    let params_len = decoder.array().unwrap_or(Some(0)).unwrap_or(0);
-                    let epoch_length = decoder.u64().unwrap_or(0);
-                    let slot_length_ms = decoder.u64().unwrap_or(1_000);
-                    for _ in 2..params_len {
-                        decoder.skip().ok();
-                    }
-                    if decoder.array().is_err() {
-                        break;
-                    }
-                    let start_slot = decoder.u64().unwrap_or(0);
-                    let start_time_ms = decoder.u64().unwrap_or(0);
-                    decoder.skip().ok(); // SafeZone
-
-                    summaries.push(serde_json::json!({
-                        "start": {"slot": start_slot, "timeMs": start_time_ms},
-                        "parameters": {"epochLength": epoch_length, "slotLengthMs": slot_length_ms},
-                    }));
-                }
-
-                let rendered = serde_json::to_string_pretty(&serde_json::Value::Array(summaries))?;
+                // cardano-cli 11.7.0.0 `runQueryEraHistoryCmd` (Query/Run.hs L1968-1989)
+                // writes `textEnvelopeToJSON Nothing eraHistory`, and cardano-api's
+                // `serialiseToCBOR (EraHistory interpreter)` is `encode interpreter`: the
+                // same indefinite list of summaries the node sent, which is what
+                // `cborHex` carries. The reply is parsed first, so a malformed one is an
+                // error and not a plausible-looking envelope.
+                parse_era_history(&raw)?;
+                let mut dec = minicbor::Decoder::new(&raw);
+                let _ = dec.array();
+                let _ = dec.u32();
+                let payload = &raw[dec.position()..];
+                let rendered = render_text_envelope("EraHistory", "", payload);
                 match out_file {
                     Some(path) => std::fs::write(&path, &rendered)?,
-                    None => println!("{rendered}"),
+                    None => {
+                        use std::io::Write;
+                        std::io::stdout().lock().write_all(rendered.as_bytes())?;
+                    }
                 }
                 Ok(())
             }
@@ -5100,6 +5218,87 @@ mod tests {
             assert_eq!(dec.position(), cbor.len(), "{n} relays: fully consumed");
             assert_eq!(json["metadata"], serde_json::Value::Null, "{n} relays");
         }
+    }
+
+    // ── stake-distribution / slot-number helpers ─────────────────────────────
+
+    /// `showEFloat (Just 3) (fromRational r :: Double)`; the expected strings are what
+    /// cardano-cli 11.0.0.0 printed for the same fractions (see `query_n2c_commands.rs`).
+    #[test]
+    fn stake_fractions_print_like_show_e_float() {
+        for ((n, d), want) in [
+            ((1u64, 3u64), "3.333e-1"),
+            ((2, 3), "6.667e-1"),
+            ((1, 1), "1.000e0"),
+            ((9999, 10000), "9.999e-1"),
+            ((9995, 10000), "9.995e-1"),
+            ((99995, 100000), "1.000e0"),
+            ((1, 16), "6.250e-2"),
+            ((7, 100000), "7.000e-5"),
+            ((1, 7), "1.429e-1"),
+            ((0, 1), "0.000e0"),
+            ((1, 1_000_000), "1.000e-6"),
+            ((123_456_789_012_345, 45_000_000_000_000_000), "2.743e-3"),
+        ] {
+            assert_eq!(show_e_float_3(ratio_to_f64(n, d)), want, "{n}/{d}");
+        }
+    }
+
+    #[test]
+    fn ratio_to_f64_is_correctly_rounded() {
+        for (n, d) in [
+            (1u64, 3u64),
+            (u64::MAX - 1, u64::MAX),
+            (3, 45_000_000_000_000_001),
+            (45_000_000_000_000_000, 45_000_000_000_000_001),
+            (1, 1),
+        ] {
+            // Both operands of the division below fit a double exactly only when they are
+            // below 2^53; where they do not, compare against exact integer rounding.
+            let got = ratio_to_f64(n, d);
+            let exact = (n as u128 * (1u128 << 64)) / d as u128;
+            let lo = (exact as f64) / 2f64.powi(64);
+            assert!((got - lo).abs() <= got * 1e-15, "{n}/{d}: {got} vs {lo}");
+        }
+    }
+
+    fn history_for_slot_number() -> Vec<EraSummaryView> {
+        vec![
+            EraSummaryView {
+                start_time_pico: 0,
+                start_slot: 0,
+                start_epoch: 0,
+                end_slot: Some(800),
+                epoch_size: 400,
+                slot_length_ms: 20_000,
+            },
+            EraSummaryView {
+                start_time_pico: 16_000_000_000_000_000,
+                start_slot: 800,
+                start_epoch: 2,
+                end_slot: None,
+                epoch_size: 1_000,
+                slot_length_ms: 1_000,
+            },
+        ]
+    }
+
+    /// `wallclockToSlot`: the era is found by TIME, and the slot is the floor within it.
+    #[test]
+    fn wallclock_to_slot_uses_the_era_the_time_falls_in() {
+        let h = history_for_slot_number();
+        let pico = |secs: u128| secs * 1_000_000_000_000;
+        assert_eq!(wallclock_to_slot(&h, pico(0)).unwrap(), 0);
+        assert_eq!(wallclock_to_slot(&h, pico(1_800)).unwrap(), 90);
+        assert_eq!(wallclock_to_slot(&h, pico(1_819)).unwrap(), 90);
+        assert_eq!(wallclock_to_slot(&h, pico(15_999)).unwrap(), 799);
+        assert_eq!(wallclock_to_slot(&h, pico(16_000)).unwrap(), 800);
+        assert_eq!(wallclock_to_slot(&h, pico(20_700)).unwrap(), 5_500);
+        // A bounded last era: the time at its end is past the horizon.
+        let mut bounded = h.clone();
+        bounded[1].end_slot = Some(1_800);
+        assert_eq!(wallclock_to_slot(&bounded, pico(16_999)).unwrap(), 1_799);
+        assert!(wallclock_to_slot(&bounded, pico(17_000)).is_err());
     }
 
     #[test]
