@@ -681,73 +681,56 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
         // Note: This variant currently maps to ScriptFailed in serve.rs, so it won't
         // reach here. But if TxValidationError is extended, this handles it.
 
-        // Ledger tag 2: ConwayCertsFailure(ConwayCertsPredFailure)
-        //   CERTS tag 0: WithdrawalsNotInRewardsCERTS(Withdrawals)
-        //
-        // Wire shape: array(2)[2, array(2)[0, { reward_account_bytes => coin }]]
-        //
-        // This is the PV <= 10 form, and therefore the ONLY withdrawal failure
-        // reachable on mainnet/preprod/preview/devnet today. It bundles both
-        // modes that PV >= 11 splits into tags 8 and 9 — missing account and
-        // wrong amount — because Haskell builds it from
-        // `unWithdrawals invalid <> fmap mismatchSupplied incomplete`, keeping
-        // only the SUPPLIED coin. There is deliberately no expected value here.
-        //
-        // Before this arm existed the error fell through to a stringly-typed
-        // `ScriptFailed`, so cardano-cli saw
-        // `ConwayMempoolFailure "transaction validation failed"` where
-        // cardano-node returns the typed failure. Same class as #925 and the
-        // ProposalDepositIncorrect arm below: dugite reached the right VERDICT
-        // with the wrong REASON, which the parity oracle scores as CLASSDIFF.
-        TxValidationError::WithdrawalsNotInRewardsCERTS { bad } => {
-            enc.array(2).expect("infallible");
-            enc.u8(2).expect("infallible"); // Ledger tag 2: ConwayCertsFailure
-            enc.array(2).expect("infallible");
-            enc.u8(0).expect("infallible"); // CERTS tag 0
-            enc.map(bad.len() as u64).expect("infallible");
-            for (addr_hex, coin) in sorted_by_account(bad, |(a, _)| a) {
-                match parse_hex_bytes(addr_hex) {
-                    Some(bytes) => enc.bytes(&bytes).expect("infallible"),
-                    None => enc.bytes(addr_hex.as_bytes()).expect("infallible"),
-                };
-                enc.u64(*coin).expect("infallible");
-            }
-        }
-
         // Ledger tag 8: ConwayWithdrawalsMissingAccounts(Withdrawals)
         // Wire shape: array(2)[8, { reward_account_bytes => coin, ... }]
-        // `Withdrawals` is a newtype around `Map RewardAccount Coin`, which
-        // EncCBOR encodes as a definite-length CBOR map.
+        // `Withdrawals` is a newtype around `Map AccountAddress Coin`, which `EncCBOR`
+        // encodes with `encodeMap`: definite up to 23 entries, indefinite above
+        // (`Sum ConwayWithdrawalsMissingAccounts 8 !> To w`, `Conway/Rules/Ledger.hs:254`,
+        // cardano-ledger 95b369053f). A key that is not hex is never shipped as text bytes:
+        // the failure falls back to the generic one instead.
         TxValidationError::WithdrawalsMissingAccounts { missing } => {
-            enc.array(2).expect("infallible");
-            enc.u8(8).expect("infallible");
-            enc.map(missing.len() as u64).expect("infallible");
-            for (addr_hex, coin) in sorted_by_account(missing, |(a, _)| a) {
-                match parse_hex_bytes(addr_hex) {
-                    Some(bytes) => enc.bytes(&bytes).expect("infallible"),
-                    None => enc.bytes(addr_hex.as_bytes()).expect("infallible"),
-                };
-                enc.u64(*coin).expect("infallible");
+            let parsed: Option<Vec<(Vec<u8>, u64)>> = sorted_by_account(missing, |(a, _)| a)
+                .into_iter()
+                .map(|(a, coin)| parse_hex_bytes(a).map(|b| (b, *coin)))
+                .collect();
+            match parsed {
+                Some(entries) if !entries.is_empty() => {
+                    enc.array(2).expect("infallible");
+                    enc.u8(8).expect("infallible");
+                    map_open(enc, entries.len());
+                    for (bytes, coin) in &entries {
+                        enc.bytes(bytes).expect("infallible");
+                        enc.u64(*coin).expect("infallible");
+                    }
+                    map_close(enc, entries.len());
+                }
+                _ => partial_fallback(enc, err),
             }
         }
 
-        // Ledger tag 9: ConwayIncompleteWithdrawals(NonEmptyMap RewardAccount (Mismatch 'RelEQ Coin))
-        // Wire shape: array(2)[9, { reward_account_bytes => [supplied_coin, expected_coin], ... }]
-        // `Mismatch` EncCBOR encodes as `array(2)[supplied, expected]` (NOT
-        // swapped — the field-swap on tag 5 ConwayTreasuryValueMismatch is a
-        // separate Haskell-level bug in how the constructor is wired).
+        // Ledger tag 9: ConwayIncompleteWithdrawals(NonEmptyMap AccountAddress (Mismatch RelEQ Coin))
+        // Wire shape: array(2)[9, { account_bytes => [supplied, expected], ... }], the same
+        // `encodeMap` threshold as tag 8. A `Mismatch` is `array(2)[supplied, expected]`.
         TxValidationError::IncompleteWithdrawals { mismatches } => {
-            enc.array(2).expect("infallible");
-            enc.u8(9).expect("infallible");
-            enc.map(mismatches.len() as u64).expect("infallible");
-            for (addr_hex, supplied, expected) in sorted_by_account(mismatches, |(a, _, _)| a) {
-                match parse_hex_bytes(addr_hex) {
-                    Some(bytes) => enc.bytes(&bytes).expect("infallible"),
-                    None => enc.bytes(addr_hex.as_bytes()).expect("infallible"),
-                };
-                enc.array(2).expect("infallible");
-                enc.u64(*supplied).expect("infallible");
-                enc.u64(*expected).expect("infallible");
+            let parsed: Option<Vec<(Vec<u8>, u64, u64)>> =
+                sorted_by_account(mismatches, |(a, _, _)| a)
+                    .into_iter()
+                    .map(|(a, s, e)| parse_hex_bytes(a).map(|b| (b, *s, *e)))
+                    .collect();
+            match parsed {
+                Some(entries) if !entries.is_empty() => {
+                    enc.array(2).expect("infallible");
+                    enc.u8(9).expect("infallible");
+                    map_open(enc, entries.len());
+                    for (bytes, supplied, expected) in &entries {
+                        enc.bytes(bytes).expect("infallible");
+                        enc.array(2).expect("infallible");
+                        enc.u64(*supplied).expect("infallible");
+                        enc.u64(*expected).expect("infallible");
+                    }
+                    map_close(enc, entries.len());
+                }
+                _ => partial_fallback(enc, err),
             }
         }
 
@@ -778,12 +761,15 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
                     .iter()
                     .filter_map(|s| parse_tx_input(s))
                     .collect();
-                enc.array(parsed.len() as u64).expect("infallible");
+                // `NonEmpty GovActionId`: a list in the order given (duplicates kept),
+                // indefinite above 23 members.
+                list_open(enc, parsed.len());
                 for (hash, idx) in &parsed {
                     enc.array(2).expect("infallible");
                     enc.bytes(hash).expect("infallible");
                     enc.u32(*idx).expect("infallible");
                 }
+                list_close(enc, parsed.len());
             });
         }
 
@@ -1668,6 +1654,55 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
                     }
                     set_close(e, parsed.len());
                 });
+            }
+        }
+
+        // Ledger tag 6: ConwayTxRefScriptsSizeTooBig — `[6, supplied (total), expected (max)]`,
+        // flattened, not swapped (`Sum ConwayTxRefScriptsSizeTooBig 6 !> ToGroup mm`,
+        // `Conway/Rules/Ledger.hs:252`; `mismatchSupplied = totalRefScriptSize`,
+        // `mismatchExpected = maxRefScriptSizePerTx`, `:473-480`; cardano-ledger 95b369053f).
+        TxValidationError::ConwayTxRefScriptsSizeTooBig { maximum, actual } => {
+            enc.array(3).expect("infallible");
+            enc.u8(6).expect("infallible");
+            enc.u64(*actual).expect("infallible");
+            enc.u64(*maximum).expect("infallible");
+        }
+
+        // GOV tag 10: ProposalCantFollow — `[10, prevGovPurposeId, supplied, expected]`.
+        //
+        // `ProposalCantFollow prevgaid mm -> Sum ProposalCantFollow 10 !> To prevgaid !>
+        // ToGroup mm` (`Conway/Rules/Gov.hs:281-282`), `mismatchSupplied = newProtVer`,
+        // `mismatchExpected = prevProtVer` (`:494-498`). A `StrictMaybe` is `[]` or `[x]`; a
+        // `GovPurposeId` is a `GovActionId` = `[txid, ix]`; a `ProtVer` is `[major, minor]`.
+        TxValidationError::ProposalCantFollowGOV {
+            prev_action_id,
+            supplied,
+            expected,
+        } => {
+            let prev = match prev_action_id {
+                None => Some(None),
+                Some(s) => parse_tx_input(s).map(Some),
+            };
+            match prev {
+                None => partial_fallback(enc, err),
+                Some(prev) => encode_gov_failure(enc, 10, |enc| {
+                    match &prev {
+                        None => {
+                            enc.array(0).expect("infallible");
+                        }
+                        Some((hash, ix)) => {
+                            enc.array(1).expect("infallible");
+                            enc.array(2).expect("infallible");
+                            enc.bytes(hash).expect("infallible");
+                            enc.u32(*ix).expect("infallible");
+                        }
+                    }
+                    for (major, minor) in [supplied, expected] {
+                        enc.array(2).expect("infallible");
+                        enc.u64(*major).expect("infallible");
+                        enc.u64(*minor).expect("infallible");
+                    }
+                }),
             }
         }
 
@@ -3458,61 +3493,35 @@ mod tests {
         }
     }
 
-    /// GOLDEN: `WithdrawalsNotInRewardsCERTS` must encode as
-    /// `[2, [0, {account => coin}]]` — Ledger tag 2 (ConwayCertsFailure)
-    /// wrapping CERTS tag 0.
-    ///
-    /// Before this arm existed the error fell through to a stringly-typed
-    /// `ScriptFailed` and reached cardano-cli as
-    /// `ConwayMempoolFailure "transaction validation failed"`. The rewards
-    /// round (#958) caught it on the first run that ever executed the
-    /// withdrawal path: dugite REJECTED the wrong-amount withdrawal — the
-    /// correct verdict — but cardano-node reported a withdrawal-class failure
-    /// and dugite reported a generic one. The parity oracle scores that
-    /// CLASSDIFF, and it is the same defect class as #925.
-    ///
-    /// Note there is deliberately NO expected-balance field: at PV<=10 Haskell
-    /// keeps only `mismatchSupplied`, so a decoder must not look for one.
+    /// GOLDEN: a withdrawal from an account that is missing or wrong-network encodes as
+    /// `[8, {account => coin}]` — Ledger tag 8 (`ConwayWithdrawalsMissingAccounts`) —
+    /// at EVERY protocol version, and a wrong amount as Ledger tag 9, never as the
+    /// `ConwayCertsFailure` / `WithdrawalsNotInRewardsCERTS` (CERTS tag 0), which
+    /// cardano-cli 11.7 cannot decode ("not a valid key: 0"). At cardano-ledger
+    /// 95b369053f `Conway/Rules/Certs.hs` has no withdrawal predicate and
+    /// `Conway/Rules/Ledger.hs:397-398` runs `testIncompleteAndMissingWithdrawals`
+    /// with no protocol-version gate.
     #[test]
-    fn withdrawals_not_in_rewards_certs_encodes_as_certs_tag_0() {
+    fn withdrawal_failures_are_ledger_tags_8_and_9_not_certs_tag_0() {
         let acct = "e0".to_string() + &"11".repeat(28);
-        let err = TxValidationError::WithdrawalsNotInRewardsCERTS {
-            bad: vec![(acct.clone(), 1_107_046_523)],
+        let err = TxValidationError::WithdrawalsMissingAccounts {
+            missing: vec![(acct.clone(), 1_107_046_523)],
         };
-        let bytes = encode_apply_tx_err(&err, 6);
+        let got = ledger_failure_bytes(&err);
+        let mut dec = Decoder::new(&got);
+        assert_eq!(dec.array().unwrap(), Some(2));
+        assert_eq!(dec.u8().unwrap(), 8, "Ledger tag 8");
+        assert_eq!(dec.map().unwrap(), Some(1));
+        assert_eq!(dec.bytes().unwrap().len(), 29);
+        assert_eq!(dec.u64().unwrap(), 1_107_046_523);
 
-        let (era_id, n) = decode_outer(&bytes);
-        assert_eq!(era_id, 6, "Conway era id");
-        assert_eq!(n, 1, "exactly one failure");
-
-        let mut dec = Decoder::new(&bytes);
-        dec.array().unwrap();
-        dec.array().unwrap();
-        let _era = dec.u16().unwrap();
-        dec.array().unwrap();
-
-        assert_eq!(
-            decode_ledger_tag(&mut dec),
-            2,
-            "Ledger tag 2 = ConwayCertsFailure"
-        );
-
-        let _certs_arr = dec.array().unwrap();
-        assert_eq!(
-            dec.u8().unwrap(),
-            0,
-            "CERTS tag 0 = WithdrawalsNotInRewardsCERTS"
-        );
-
-        let map_len = dec.map().unwrap().unwrap();
-        assert_eq!(map_len, 1, "one bad withdrawal");
-        let key = dec.bytes().unwrap();
-        assert_eq!(
-            key.len(),
-            29,
-            "reward account is 29 bytes (header + 28-byte cred)"
-        );
-        assert_eq!(dec.u64().unwrap(), 1_107_046_523, "the SUPPLIED amount");
+        let err = TxValidationError::IncompleteWithdrawals {
+            mismatches: vec![(acct, 5, 7)],
+        };
+        let got = ledger_failure_bytes(&err);
+        let mut dec = Decoder::new(&got);
+        assert_eq!(dec.array().unwrap(), Some(2));
+        assert_eq!(dec.u8().unwrap(), 9, "Ledger tag 9");
     }
 
     // ── Parsing tests ──
@@ -5897,13 +5906,6 @@ mod ledger_order_tests {
         let wd: Vec<(String, u64)> = accts.iter().map(|a| (a.clone(), 7)).collect();
 
         assert_ascending(
-            &ledger_failure_bytes(&TxValidationError::WithdrawalsNotInRewardsCERTS {
-                bad: wd.clone(),
-            }),
-            &want,
-            "WithdrawalsNotInRewardsCERTS",
-        );
-        assert_ascending(
             &ledger_failure_bytes(&TxValidationError::WithdrawalsMissingAccounts {
                 missing: wd.clone(),
             }),
@@ -6298,26 +6300,175 @@ mod typed_utxo_failures {
     #[test]
     fn collect_errors_bad_translation_constructors() {
         use crate::ContextTranslationError as C;
+        // The whole frame: Ledger 1 / Utxow 0 / Utxo 0 (UtxosFailure) / Utxos 1
+        // (CollectErrors) / a one-element list / BadTranslation 3, then the context error.
+        let frame = |ctx: &str| format!("82018200820082018182 03{ctx}").replace(' ', "");
         // CurrentTreasuryFieldNotSupported 5 -> [11, 5]
-        assert!(bad_translation(C::CurrentTreasuryFieldNotSupported(5)).ends_with("8203820b05"));
-        // TreasuryDonationFieldNotSupported 5 -> [14, 5]
-        assert!(bad_translation(C::TreasuryDonationFieldNotSupported(5)).ends_with("8203820e05"));
-        // InlineDatumsNotSupported (TxOutFromOutput 2) -> [8,[4,[1,2]]]
-        assert!(bad_translation(C::InlineDatumsNotSupported(
-            crate::ContextTxOutSource::FromOutput { index: 2 }
-        ))
-        .ends_with("82038208820482 0102".replace(' ', "").as_str()));
-        // TimeTranslationPastHorizon "x" -> [8,[7,"x"]]
-        assert!(bad_translation(C::TimeTranslationPastHorizon("x".into()))
-            .ends_with("82038208820761 78".replace(' ', "").as_str()));
-        // Voting / proposals carry the transaction's own bytes verbatim.
-        assert!(
-            bad_translation(C::VotingProceduresFieldNotSupported { cbor: vec![0xa0] })
-                .ends_with("8203820cA0".to_lowercase().as_str())
+        assert_eq!(
+            bad_translation(C::CurrentTreasuryFieldNotSupported(5)),
+            frame("820b05")
         );
-        assert!(bad_translation(C::ProposalProceduresFieldNotSupported {
-            cbor: vec![0xd9, 0x01, 0x02, 0x80]
-        })
-        .ends_with("8203820dd9010280"));
+        // TreasuryDonationFieldNotSupported 5 -> [14, 5]
+        assert_eq!(
+            bad_translation(C::TreasuryDonationFieldNotSupported(5)),
+            frame("820e05")
+        );
+        // InlineDatumsNotSupported (TxOutFromOutput 2) -> [8,[4,[1,2]]]
+        assert_eq!(
+            bad_translation(C::InlineDatumsNotSupported(
+                crate::ContextTxOutSource::FromOutput { index: 2 }
+            )),
+            frame("8208820482 0102")
+        );
+        // TimeTranslationPastHorizon "x" -> [8,[7,"x"]]
+        assert_eq!(
+            bad_translation(C::TimeTranslationPastHorizon("x".into())),
+            frame("820882076178")
+        );
+        // Voting / proposals carry the transaction's own bytes verbatim.
+        assert_eq!(
+            bad_translation(C::VotingProceduresFieldNotSupported { cbor: vec![0xa0] }),
+            frame("820ca0")
+        );
+        assert_eq!(
+            bad_translation(C::ProposalProceduresFieldNotSupported {
+                cbor: vec![0xd9, 0x01, 0x02, 0x80]
+            }),
+            frame("820dd9010280")
+        );
+    }
+}
+
+/// Byte-exact checks for the remaining typed LEDGER/GOV failures (cardano-ledger
+/// 95b369053f: `Conway/Rules/Ledger.hs:244-255`, `Conway/Rules/Gov.hs:258-292`).
+#[cfg(test)]
+mod typed_ledger_gov_failures {
+    use super::*;
+    use minicbor::Decoder;
+
+    fn hex_of(err: &TxValidationError) -> String {
+        let bytes = encode_apply_tx_err(err, 6);
+        let mut dec = Decoder::new(&bytes);
+        assert_eq!(dec.array().unwrap(), Some(1));
+        assert_eq!(dec.array().unwrap(), Some(2));
+        assert_eq!(dec.u16().unwrap(), 6);
+        assert_eq!(dec.array().unwrap(), Some(1));
+        hex::encode(&bytes[dec.position()..])
+    }
+
+    /// `ConwayTxRefScriptsSizeTooBig`: `[6, supplied (the total), expected (the maximum)]`.
+    #[test]
+    fn ref_scripts_size_too_big_is_total_then_maximum() {
+        let err = TxValidationError::ConwayTxRefScriptsSizeTooBig {
+            maximum: 204_800,
+            actual: 204_801,
+        };
+        // [6, 204801, 204800]
+        assert_eq!(hex_of(&err), "83061a00032001 1a00032000".replace(' ', ""));
+    }
+
+    /// `ProposalCantFollow (StrictMaybe GovPurposeId) (Mismatch RelGT ProtVer)`:
+    /// `[3,[10, prev, newProtVer, prevProtVer]]`; `SNothing` is `[]`, `SJust x` is `[x]`.
+    #[test]
+    fn proposal_cant_follow_carries_the_strict_maybe_then_both_versions() {
+        let err = TxValidationError::ProposalCantFollowGOV {
+            prev_action_id: Some(format!("{}#2", "ab".repeat(32))),
+            supplied: (11, 0),
+            expected: (9, 1),
+        };
+        assert_eq!(
+            hex_of(&err),
+            format!("8203840a8182 5820{}02820b00820901", "ab".repeat(32)).replace(' ', "")
+        );
+        let err = TxValidationError::ProposalCantFollowGOV {
+            prev_action_id: None,
+            supplied: (11, 0),
+            expected: (9, 1),
+        };
+        assert_eq!(hex_of(&err), "8203840a80820b00820901");
+    }
+
+    /// `GovActionsDoNotExist (NonEmpty GovActionId)`: the ids in the order given, a
+    /// repeated id kept (one per vote), not grouped and not deduplicated.
+    #[test]
+    fn gov_actions_do_not_exist_keeps_order_and_duplicates() {
+        let a = format!("{}#1", "aa".repeat(32));
+        let b = format!("{}#0", "bb".repeat(32));
+        let err = TxValidationError::GovActionsDoNotExist {
+            action_ids: vec![b.clone(), a, b],
+        };
+        let id = |h: &str, ix: u8| format!("825820{}{:02x}", h.repeat(32), ix);
+        // [3,[0,[id, id, id]]]
+        assert_eq!(
+            hex_of(&err),
+            format!("8203820083{}{}{}", id("bb", 0), id("aa", 1), id("bb", 0))
+        );
+    }
+
+    fn acct29(header: u8, fill: u8) -> String {
+        hex::encode([&[header][..], &[fill; 28][..]].concat())
+    }
+
+    /// Ledger tag 9 payload, byte for byte: `{account: [supplied, expected]}`.
+    #[test]
+    fn incomplete_withdrawals_payload_is_a_map_of_supplied_expected_pairs() {
+        let err = TxValidationError::IncompleteWithdrawals {
+            mismatches: vec![(acct29(0xe0, 0x11), 5, 7)],
+        };
+        // [9, {h29: [5, 7]}]
+        assert_eq!(
+            hex_of(&err),
+            format!("8209a1581d{}820507", "e0".to_string() + &"11".repeat(28))
+        );
+    }
+
+    /// `encodeMap`: definite up to 23 entries, indefinite (`bf .. ff`) from 24, for both
+    /// withdrawal maps.
+    #[test]
+    fn withdrawal_maps_go_indefinite_above_23_entries() {
+        for (n, indefinite) in [(23usize, false), (24, true)] {
+            let missing: Vec<(String, u64)> = (0..n).map(|i| (acct29(0xe0, i as u8), 1)).collect();
+            let incomplete: Vec<(String, u64, u64)> =
+                (0..n).map(|i| (acct29(0xe0, i as u8), 1, 2)).collect();
+            for (what, err) in [
+                (
+                    "missing",
+                    TxValidationError::WithdrawalsMissingAccounts { missing },
+                ),
+                (
+                    "incomplete",
+                    TxValidationError::IncompleteWithdrawals {
+                        mismatches: incomplete,
+                    },
+                ),
+            ] {
+                let got = hex::decode(hex_of(&err)).unwrap();
+                // [tag, map]: array header, tag byte, then the map header
+                assert_eq!(
+                    got[2] == 0xbf,
+                    indefinite,
+                    "{what} with {n} entries: header {:#x}",
+                    got[2]
+                );
+                assert_eq!(*got.last().unwrap() == 0xff, indefinite, "{what} {n} break");
+            }
+        }
+    }
+
+    /// An account key that is not hex falls back to the generic failure; it is never
+    /// shipped as the bytes of its text.
+    #[test]
+    fn a_withdrawal_key_that_is_not_hex_falls_back_to_generic() {
+        for err in [
+            TxValidationError::WithdrawalsMissingAccounts {
+                missing: vec![("not-hex".into(), 1)],
+            },
+            TxValidationError::IncompleteWithdrawals {
+                mismatches: vec![("not-hex".into(), 1, 2)],
+            },
+        ] {
+            let got = hex::decode(hex_of(&err)).unwrap();
+            assert_eq!(&got[..2], &[0x82, 0x07], "{err:?} is ConwayMempoolFailure");
+        }
     }
 }

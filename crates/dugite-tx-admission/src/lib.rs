@@ -354,6 +354,35 @@ pub fn enrich_validation_errors(
         }
     }
 
+    // ── ConwayWdrlNotDelegatedToDRep (LEDGER tag 4) ──
+    //
+    // `validateWithdrawalsDelegated` raises ONE failure over every key-credential reward
+    // account that is not DRep-delegated, in `Map` order of the withdrawals
+    // (`Conway/Rules/Ledger.hs:483-498`, cardano-ledger 95b369053f). dugite raises one per
+    // account; they are merged here into the one `NonEmpty (KeyHash Staking)`.
+    {
+        let idx: Vec<usize> = errors
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| matches!(e, VE::WdrlNotDelegatedToDRep { .. }).then_some(i))
+            .collect();
+        if !idx.is_empty() {
+            let key_hashes: Vec<String> = idx
+                .iter()
+                .map(|&i| match &errors[i] {
+                    VE::WdrlNotDelegatedToDRep { credential_hash } => {
+                        credential_hash.chars().take(56).collect()
+                    }
+                    _ => unreachable!("filtered above"),
+                })
+                .collect();
+            mapped.push(TxValidationError::WdrlNotDelegatedToDRep { key_hashes });
+            for i in idx {
+                consumed[i] = true;
+            }
+        }
+    }
+
     // ── InvalidWitnessesUTXOW (UTXOW tag 1) ──
     //
     // `validateVerifiedWits` raises ONE `InvalidWitnessesUTXOW (NonEmpty (VKey))`
@@ -945,12 +974,9 @@ pub fn convert_validation_error(
         // below. The transaction is still correctly rejected; only the
         // MsgRejectTx REASON is generic rather than a byte-exact
         // `ConwayLedgerPredFailure` tag-6 frame.
-        VE::RefScriptsSizeTooBig { maximum, actual } => TxValidationError::ScriptFailed {
-            reason: format!(
-                "ConwayTxRefScriptsSizeTooBig: total ref-script size {actual} exceeds \
-                 per-transaction maximum {maximum}"
-            ),
-        },
+        VE::RefScriptsSizeTooBig { maximum, actual } => {
+            TxValidationError::ConwayTxRefScriptsSizeTooBig { maximum, actual }
+        }
         VE::CollateralHasTokens(value) => TxValidationError::CollateralHasTokens { value },
         VE::CollateralMismatch { declared, computed } => {
             TxValidationError::CollateralMismatch { declared, computed }
@@ -1127,9 +1153,6 @@ pub fn convert_validation_error(
         VE::ZeroWithdrawal { account } => TxValidationError::ScriptFailed {
             reason: format!("Zero withdrawal amount for reward account: {account}"),
         },
-        VE::WithdrawalsNotInRewardsCERTS { bad } => {
-            TxValidationError::WithdrawalsNotInRewardsCERTS { bad: bad.clone() }
-        }
         VE::ConwayWithdrawalsMissingAccounts { missing } => {
             TxValidationError::WithdrawalsMissingAccounts {
                 missing: missing.clone(),
@@ -1329,9 +1352,11 @@ pub fn convert_validation_error(
                 inputs: vec![input],
             }
         }
+        // The ledger reports the credential as a 32-byte padded hash; the wire carries the
+        // 28-byte key hash. (Several are merged into one failure in `enrich_validation_errors`.)
         VE::WdrlNotDelegatedToDRep { credential_hash } => {
             TxValidationError::WdrlNotDelegatedToDRep {
-                key_hashes: vec![credential_hash],
+                key_hashes: vec![credential_hash.chars().take(56).collect()],
             }
         }
         VE::MalformedProposal {
@@ -1388,17 +1413,16 @@ pub fn convert_validation_error(
         // REASON is generic rather than a byte-exact `ConwayGovPredFailure`
         // tag-10 frame.
         VE::ProposalCantFollow {
-            action_index,
+            prev_action_id,
             target_major,
             target_minor,
             base_major,
             base_minor,
             ..
-        } => TxValidationError::ScriptFailed {
-            reason: format!(
-                "ProposalCantFollow: proposal index {action_index} target protocol version \
-                 {target_major}.{target_minor} cannot follow base {base_major}.{base_minor}"
-            ),
+        } => TxValidationError::ProposalCantFollowGOV {
+            prev_action_id: prev_action_id.as_ref().map(gov_action_id_to_string),
+            supplied: (target_major, target_minor),
+            expected: (base_major, base_minor),
         },
         VE::UnelectedCommitteeVoters { hot_keys } => TxValidationError::UnelectedCommitteeVoters {
             // hot_keys are Hash32 (typed: byte 28 = 0x00 key, 0x01 script).
@@ -1614,7 +1638,7 @@ mod tests {
     ///
     /// The assertion is deliberately two-sided: the phase-2 failure must become
     /// the dedicated carrier, AND a rejection that merely BORROWS the catch-all
-    /// (`RefScriptsSizeTooBig`) must NOT, because a typed phase-2 class stamped
+    /// (`GovernancePreConway`) must NOT, because a typed phase-2 class stamped
     /// on it would be a confident lie (#979).
     #[test]
     fn convert_validation_error_routes_phase2_failure_to_its_own_carrier() {
@@ -1639,13 +1663,10 @@ mod tests {
         }
 
         // The catch-all must keep its other tenants.
-        let e = convert_validation_error(VE::RefScriptsSizeTooBig {
-            maximum: 204_800,
-            actual: 300_000,
-        });
+        let e = convert_validation_error(VE::GovernancePreConway { current_version: 8 });
         assert!(
             matches!(e, TxValidationError::ScriptFailed { .. }),
-            "RefScriptsSizeTooBig is NOT a phase-2 script failure and must not \
+            "GovernancePreConway is NOT a phase-2 script failure and must not \
              acquire the phase-2 wire class; got {e:?}"
         );
     }
@@ -2021,15 +2042,6 @@ mod tests {
             (
                 "ProposalProcedureNetworkIdMismatch",
                 "typed unless the offender list is empty",
-            ),
-            // ── No wire arm yet: payload is complete, encoder isn't written ──
-            (
-                "ProposalCantFollow",
-                "GOV 10 newly implemented (#1021); payload complete, no CBOR arm yet",
-            ),
-            (
-                "RefScriptsSizeTooBig",
-                "LEDGER 6 newly implemented (#1024); payload complete, no CBOR arm yet",
             ),
         ];
 
@@ -3489,5 +3501,77 @@ mod tests {
             &mapped[..],
             [TxValidationError::AuxiliaryDataWithoutHash]
         ));
+    }
+
+    /// `validateWithdrawalsDelegated` raises ONE `ConwayWdrlNotDelegatedToDRep` over every
+    /// key account; the ledger's padded 32-byte hash becomes the 28-byte key hash.
+    #[test]
+    fn enrich_wdrl_not_delegated_is_one_failure_of_28_byte_hashes() {
+        let tx = minimal_tx(dugite_primitives::transaction::TransactionBody::default());
+        let padded = |b: &str| format!("{}{}", b.repeat(28), "00".repeat(4));
+        let mapped = enrich_validation_errors(
+            vec![
+                VE::WdrlNotDelegatedToDRep {
+                    credential_hash: padded("11"),
+                },
+                VE::WdrlNotDelegatedToDRep {
+                    credential_hash: padded("22"),
+                },
+            ],
+            &tx,
+            &EmptyUtxo,
+            10,
+        );
+        assert!(matches!(
+            &mapped[..],
+            [TxValidationError::WdrlNotDelegatedToDRep { key_hashes }]
+                if *key_hashes == vec!["11".repeat(28), "22".repeat(28)]
+        ));
+    }
+
+    /// `Ord WitVKey` is (key hash, THEN signature hash): two failing witnesses that share a
+    /// key hash are ordered by the signature-hash tie-break, whatever order they were found
+    /// in (`Keys/WitVKey.hs:71-80`, cardano-ledger 95b369053f).
+    #[test]
+    fn enrich_invalid_witnesses_orders_equal_key_hashes_by_signature_hash() {
+        let tx = minimal_tx(dugite_primitives::transaction::TransactionBody::default());
+        for order in [
+            [(0xa1u8, 0x09u8), (0xa2, 0x03)],
+            [(0xa2, 0x03), (0xa1, 0x09)],
+        ] {
+            let errors: Vec<VE> = order
+                .iter()
+                .map(|(vkey, tie)| bad_witness(*vkey, 0x05, *tie, false))
+                .collect();
+            let mapped = enrich_validation_errors(errors, &tx, &EmptyUtxo, 10);
+            let [TxValidationError::InvalidWitnessesUTXOW { vkeys }] = &mapped[..] else {
+                panic!("one InvalidWitnessesUTXOW, got {mapped:?}");
+            };
+            // tie-break 0x03 sorts before 0x09
+            assert_eq!(
+                vkeys,
+                &vec![hex::encode([0xa2u8; 32]), hex::encode([0xa1u8; 32])]
+            );
+        }
+    }
+
+    /// The script group is abandoned like the vkey group when a member does not parse as a
+    /// 28-byte hash: each member keeps its own typed arm, none is dropped.
+    #[test]
+    fn enrich_missing_script_witnesses_is_abandoned_when_a_member_is_unparseable() {
+        let tx = minimal_tx(dugite_primitives::transaction::TransactionBody::default());
+        let mapped = enrich_validation_errors(
+            vec![
+                VE::MissingScriptWitness("aa".repeat(28)),
+                VE::MissingCertificateScriptWitness("not-a-hash".to_string()),
+            ],
+            &tx,
+            &EmptyUtxo,
+            10,
+        );
+        assert_eq!(mapped.len(), 2, "{mapped:?}");
+        assert!(mapped
+            .iter()
+            .all(|m| !matches!(m, TxValidationError::MissingScriptWitnessesUTXOW { .. })));
     }
 }
