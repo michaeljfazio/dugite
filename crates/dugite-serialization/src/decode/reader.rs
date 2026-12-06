@@ -175,12 +175,22 @@ impl<'b> Reader<'b> {
         &self,
         bytes: &[u8],
     ) -> Result<dugite_primitives::address::Address, dugite_primitives::address::AddressError> {
-        use dugite_primitives::address::Address;
-        if self.lenient_addresses || self.decoder_version < Self::RIGOROUS_ADDRESS_VERSION {
-            Address::from_bytes(bytes)
-        } else {
-            Address::from_bytes_rigorous(bytes)
+        use dugite_primitives::address::{Address, AddressError};
+        let addr =
+            if self.lenient_addresses || self.decoder_version < Self::RIGOROUS_ADDRESS_VERSION {
+                Address::from_bytes(bytes)?
+            } else {
+                Address::from_bytes_rigorous(bytes)?
+            };
+        // `decodeAddrStateLenientT` (`Address.hs` L655-663) refuses any non-Byron header with
+        // `header .&. headerNonShelleyBits /= 0` (`0x8E`), in the lenient and the rigorous form
+        // alike, so a reward-account header (`0xE_` / `0xF_`, bit 7 set) is never an `Addr`.
+        // `Address::from_bytes` also reads reward accounts (withdrawals, certificates), so the
+        // refusal belongs to the output-address decode.
+        if matches!(addr, Address::Reward(_)) {
+            return Err(AddressError::RewardHeaderNotAnOutputAddress(bytes[0]));
         }
+        Ok(addr)
     }
 
     /// The Haskell decoder version this reader decodes at.

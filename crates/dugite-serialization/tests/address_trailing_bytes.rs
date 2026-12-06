@@ -39,8 +39,6 @@ fn addresses(extra: usize) -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
     base.extend(key(0xbb));
     let mut enterprise = vec![0x61];
     enterprise.extend(key(0xaa));
-    let mut reward = vec![0xe1];
-    reward.extend(key(0xcc));
     // pointer: payment key, mainnet, slot 5, tx 1, cert 2
     let mut pointer = vec![0x41];
     pointer.extend(key(0xaa));
@@ -48,7 +46,6 @@ fn addresses(extra: usize) -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
     [
         ("base", base),
         ("enterprise", enterprise),
-        ("reward", reward),
         ("pointer", pointer),
     ]
     .into_iter()
