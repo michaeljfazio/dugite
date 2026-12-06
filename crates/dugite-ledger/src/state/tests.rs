@@ -23056,9 +23056,24 @@ mod gov_import {
         assert!(e.contains("committee threshold"), "{e}");
     }
 
+    /// An enacted id that is in neither the pulser's proposal set nor the live
+    /// one cannot come from a valid snapshot (`rsEnacted` holds whole
+    /// `GovActionState`s): the import is refused instead of skipping it.
+    #[test]
+    fn an_enacted_id_with_no_proposal_refuses_the_import() {
+        let mut p = pulser_enacting_param_change(4321);
+        p.ps_proposals.clear();
+        let mut hs = base_hs();
+        hs.new_epoch_state.gov_state.drep_pulsing = Some(p);
+        let e = LedgerState::try_from_haskell_snapshot(&hs).unwrap_err();
+        assert!(
+            e.contains("in neither its proposal set nor the live one"),
+            "{e}"
+        );
+    }
+
     /// The path a node takes: import, save the native snapshot, start from it,
-    /// cross the boundary. The enactment is still applied after the round trip,
-    /// and an inconsistent pulser never reaches the file.
+    /// cross the boundary. The enactment is still applied after the round trip.
     #[test]
     fn an_imported_plan_survives_save_load_and_is_applied_at_the_boundary() {
         let mut hs = base_hs();

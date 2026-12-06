@@ -1329,13 +1329,22 @@ pub(crate) fn ratify_at_boundary(
 /// boundary's own code ([`apply_ratify_decision`]) and compare the governance
 /// state it produces with the enact state the pulser carries.
 ///
-/// Haskell's EPOCH rule copies `ensCommittee`, `ensConstitution` and
-/// `ensPrevGovActionIds` from `rsEnactState` (`Epoch.hs` L321-326) and sets
-/// `cgsCurPParams` from `nextEpochPParams govState0` (L327), which is the
-/// pulser's `ensCurPParams` whenever `futurePParams` is `Definite` — the case
-/// at every boundary that enacts a parameter change, since the future
-/// parameters solidify two stability windows before it. A difference means this
-/// node would carry a ledger cardano-node does not, so the import is refused.
+/// Haskell's EPOCH rule installs `ensCommittee` and `ensConstitution` from
+/// `rsEnactState` (`Epoch.hs` L325-326), takes the enacted roots from
+/// `proposalsApplyEnactment rsEnacted rsExpired` over the live proposals
+/// (L318-319, installed at L324) and sets `cgsCurPParams` from
+/// `nextEpochPParams govState0` (L327), which is the pulser's `ensCurPParams`
+/// whenever `futurePParams` is `Definite` — the case at every boundary that
+/// enacts a parameter change, since the future parameters solidify two
+/// stability windows before it. The roots in `ensPrevGovActionIds` agree with
+/// the ones `proposalsApplyEnactment` installs because `mkEnactState` seeds
+/// them from the same roots (`Conway/Governance.hs` L338), so comparing them is
+/// a consistency check, not a copy. A difference means this node would carry a
+/// ledger cardano-node does not, so the import is refused.
+///
+/// Every id in `rsEnacted` must also resolve to an action in the frozen or the
+/// live proposal set: `rsEnacted` carries whole `GovActionState`s (`Ratify.hs`
+/// L352), so a valid snapshot cannot name an action it does not hold.
 ///
 /// Run at import time: an imported ledger is saved to a native snapshot and the
 /// node starts from that file, so a check armed on the first boundary would be
@@ -1347,6 +1356,21 @@ pub(crate) fn check_imported_plan_outcome(
     certs: &CertSubState,
     gov: &GovSubState,
 ) -> Result<(), String> {
+    for id in &plan.enacted {
+        let known = gov
+            .governance
+            .pulsing_snapshot()
+            .is_some_and(|snap| snap.proposals.contains_key(id))
+            || gov.governance.proposals.contains_key(id);
+        if !known {
+            return Err(format!(
+                "the imported DRep pulser enacts {}#{}, which is in neither its proposal set \
+                 nor the live one",
+                id.transaction_id.to_hex(),
+                id.action_index
+            ));
+        }
+    }
     let (mut epochs, mut certs, mut gov) = (epochs.clone(), certs.clone(), gov.clone());
     apply_ratify_decision(plan, epoch, &mut epochs, &mut certs, &mut gov);
     let g = &gov.governance;

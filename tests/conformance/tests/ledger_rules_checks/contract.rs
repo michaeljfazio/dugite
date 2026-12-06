@@ -213,6 +213,32 @@ fn issue_assignment_follows_the_class() {
 }
 
 #[test]
+fn a_mark_delegation_issue_never_absorbs_another_class() {
+    // The one class #1197 explains maps to it ...
+    assert_eq!(
+        issue_for(
+            "NEWEPOCH/test_1",
+            "STATE_MISMATCH post=snapshots:mark/deleg/* pre=none #a"
+        )
+        .unwrap()
+        .as_deref(),
+        Some("#1197")
+    );
+    // ... and any other class in the same result is unexplained, so it fails
+    // instead of being absorbed.
+    for observed in [
+        "STATE_MISMATCH post=snapshots:mark/deleg/*,vstate:dormant_epochs pre=none #a",
+        "STATE_MISMATCH post=gov:proposal/*,snapshots:mark/deleg/* pre=none #a",
+        "STATE_MISMATCH post=snapshots:mark/deleg/* pre=inputs:nes_ru #a",
+        "STATE_MISMATCH post=non_myopic:likelihood/*,snapshots:mark/deleg/* pre=none #a",
+        "STATE_MISMATCH post=vstate:dormant_epochs pre=none #a",
+    ] {
+        let r = issue_for("NEWEPOCH/test_1", observed);
+        assert!(r.is_err(), "absorbed as {r:?}: {observed}");
+    }
+}
+
+#[test]
 fn committed_file_is_bound_to_the_pinned_corpus() {
     let e = Expected::load().expect("the expected-results file must be committed and well formed");
     assert_eq!(

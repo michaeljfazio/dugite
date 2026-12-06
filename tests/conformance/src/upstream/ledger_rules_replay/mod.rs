@@ -17,7 +17,8 @@
 //!   * NEWEPOCH exercises ratification, enactment and proposal expiry through the
 //!     DRep pulser the import maps (`cgsDRepPulsingState`), the future parameters and
 //!     the committee's `SNothing` state. The reward update `nesRu` is still not
-//!     mapped; `pre=inputs:nes_ru` in an entry records it.
+//!     mapped, which no recorded entry shows any more; a vector whose `nesRu`
+//!     matters would differ as `pre=inputs:nes_ru`.
 //!   * Each vector is gated by its own generated test; the umbrella
 //!     `ledger_rules_apply_and_compare` checks the contract as a whole, and the
 //!     ignored `ledger_rules_replay_report` (`just ledger-rules-replay-report`)

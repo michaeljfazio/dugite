@@ -961,6 +961,50 @@ pub(crate) fn refresh_heavy_at_tip_gauges(metrics: &crate::metrics::NodeMetrics,
 
 // ─── NodeArgs ────────────────────────────────────────────────────────────────
 
+/// Seed the Conway genesis initial DReps into a ledger that starts from genesis
+/// or has not yet reached Conway.
+///
+/// Haskell adds them only when translating into Conway
+/// (`addDefaultDRepsToState`, expiry = 0 + drep_activity, bootstrap phase with
+/// no dormant subtraction); afterwards the DRep set changes by certificates
+/// only, and may be empty. A ledger restored at a chain point already in Conway
+/// holds its DReps as the chain left them, so seeding it would bring back
+/// registrations the chain removed.
+fn seed_conway_genesis_dreps(
+    ledger: &mut LedgerState,
+    conway_initial_dreps: &[(dugite_primitives::hash::Hash28, u64)],
+) {
+    if ledger.tip.point != Point::Origin && ledger.era >= dugite_primitives::era::Era::Conway {
+        return;
+    }
+    if ledger.gov.governance.dreps.is_empty() && !conway_initial_dreps.is_empty() {
+        use dugite_ledger::state::DRepRegistration;
+        use dugite_primitives::credentials::Credential;
+        use dugite_primitives::value::Lovelace;
+        use dugite_primitives::EpochNo;
+        let count = conway_initial_dreps.len();
+        let drep_activity = ledger.epochs.protocol_params.drep_activity;
+        let gov = std::sync::Arc::make_mut(&mut ledger.gov.governance);
+        for (hash28, deposit) in conway_initial_dreps {
+            let credential = Credential::VerificationKey(*hash28);
+            let cred_hash = credential.to_typed_hash32();
+            gov.dreps.insert(
+                cred_hash,
+                DRepRegistration {
+                    credential,
+                    deposit: Lovelace(*deposit),
+                    anchor: None,
+                    registered_epoch: EpochNo(0),
+                    drep_expiry: EpochNo(drep_activity),
+                    active: true,
+                    delegs: Default::default(),
+                },
+            );
+        }
+        debug!("Seeded {} initial DReps from Conway genesis", count);
+    }
+}
+
 /// Seed the Conway genesis committee into a ledger that starts from genesis or
 /// has not yet reached Conway.
 ///
@@ -2502,35 +2546,7 @@ impl Node {
             }
         }
 
-        // Seed initial DReps from Conway genesis when the ledger DRep map is
-        // empty (fresh start). Haskell's `addDefaultDRepsToState` sets
-        // expiry = 0 + drep_activity (bootstrap phase, no dormant subtraction).
-        if ledger.gov.governance.dreps.is_empty() && !conway_initial_dreps.is_empty() {
-            use dugite_ledger::state::DRepRegistration;
-            use dugite_primitives::credentials::Credential;
-            use dugite_primitives::value::Lovelace;
-            use dugite_primitives::EpochNo;
-            let count = conway_initial_dreps.len();
-            let drep_activity = ledger.epochs.protocol_params.drep_activity;
-            let gov = std::sync::Arc::make_mut(&mut ledger.gov.governance);
-            for (hash28, deposit) in &conway_initial_dreps {
-                let credential = Credential::VerificationKey(*hash28);
-                let cred_hash = credential.to_typed_hash32();
-                gov.dreps.insert(
-                    cred_hash,
-                    DRepRegistration {
-                        credential,
-                        deposit: Lovelace(*deposit),
-                        anchor: None,
-                        registered_epoch: EpochNo(0),
-                        drep_expiry: EpochNo(drep_activity),
-                        active: true,
-                        delegs: Default::default(),
-                    },
-                );
-            }
-            debug!("Seeded {} initial DReps from Conway genesis", count);
-        }
+        seed_conway_genesis_dreps(&mut ledger, &conway_initial_dreps);
 
         // Store Conway genesis init data on ledger for era-transition rules.
         {
@@ -13142,12 +13158,86 @@ mod tests {
         assert!(imported.gov.governance.committee_expiration.is_empty());
         assert!(imported.gov.governance.no_confidence);
 
+        // A fresh ledger is seeded, including a devnet that starts in Conway:
+        // it has no chain point yet.
         let mut fresh = dugite_ledger::LedgerState::new(
             dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults(),
         );
         super::seed_conway_genesis_committee(&mut fresh, Some((2, 3)), &members);
         assert!(fresh.gov.governance.committee_threshold.is_some());
         assert_eq!(fresh.gov.governance.committee_expiration.len(), 1);
+        let mut devnet = dugite_ledger::LedgerState::new(
+            dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults(),
+        );
+        devnet.era = dugite_primitives::era::Era::Conway;
+        assert_eq!(devnet.era, dugite_primitives::era::Era::Conway);
+        assert!(devnet.tip.point == Point::Origin);
+        super::seed_conway_genesis_committee(&mut devnet, Some((2, 3)), &members);
+        assert!(devnet.gov.governance.committee_threshold.is_some());
+        assert_eq!(devnet.gov.governance.committee_expiration.len(), 1);
+
+        // An elected committee with no members keeps its threshold and gets no
+        // genesis members.
+        let mut hs = dugite_serialization::haskell_snapshot::minimal_haskell_state_for_test(
+            dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults(),
+            dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults(),
+        );
+        // Committee = array(2) [map(0), tag(30) [1, 2]]
+        hs.new_epoch_state.gov_state.committee_raw =
+            Some(vec![0x82, 0xa0, 0xd8, 0x1e, 0x82, 0x01, 0x02]);
+        let mut empty_elected = dugite_ledger::LedgerState::from_haskell_snapshot(&hs);
+        assert!(!empty_elected.gov.governance.no_confidence);
+        super::seed_conway_genesis_committee(&mut empty_elected, Some((2, 3)), &members);
+        assert!(empty_elected.gov.governance.committee_expiration.is_empty());
+        assert_eq!(
+            empty_elected
+                .gov
+                .governance
+                .committee_threshold
+                .as_ref()
+                .map(|t| (t.numerator, t.denominator)),
+            Some((1, 2))
+        );
+
+        // Restored from a native snapshot: the same.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger-snapshot.bin");
+        imported.save_snapshot(&path).unwrap();
+        let mut restored = dugite_ledger::LedgerState::load_snapshot(&path).unwrap();
+        super::seed_conway_genesis_committee(&mut restored, Some((2, 3)), &members);
+        assert!(restored.gov.governance.committee_threshold.is_none());
+        assert!(restored.gov.governance.committee_expiration.is_empty());
+        assert!(restored.gov.governance.no_confidence);
+    }
+
+    /// The same rule for the genesis initial DReps: a ledger restored in Conway
+    /// with no DReps registered must stay without them.
+    #[test]
+    fn genesis_dreps_are_not_seeded_into_a_restored_conway_ledger() {
+        let params = dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults();
+        let hs = dugite_serialization::haskell_snapshot::minimal_haskell_state_for_test(
+            params.clone(),
+            params.clone(),
+        );
+        let dreps = [(
+            dugite_primitives::hash::Hash28::from_bytes([7u8; 28]),
+            500u64,
+        )];
+        let mut imported = dugite_ledger::LedgerState::from_haskell_snapshot(&hs);
+        assert!(imported.gov.governance.dreps.is_empty());
+        super::seed_conway_genesis_dreps(&mut imported, &dreps);
+        assert!(imported.gov.governance.dreps.is_empty());
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger-snapshot.bin");
+        imported.save_snapshot(&path).unwrap();
+        let mut restored = dugite_ledger::LedgerState::load_snapshot(&path).unwrap();
+        super::seed_conway_genesis_dreps(&mut restored, &dreps);
+        assert!(restored.gov.governance.dreps.is_empty());
+
+        let mut fresh = dugite_ledger::LedgerState::new(params);
+        super::seed_conway_genesis_dreps(&mut fresh, &dreps);
+        assert_eq!(fresh.gov.governance.dreps.len(), 1);
     }
     use std::sync::Arc;
     use std::time::Duration;

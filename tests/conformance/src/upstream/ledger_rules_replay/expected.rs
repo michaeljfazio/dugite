@@ -359,16 +359,23 @@ pub fn issue_for(id: &str, observed: &str) -> Result<Option<String>, String> {
     if observed.starts_with("AGREED_REJECT") || is_decode_reject(observed) {
         return Ok(None);
     }
-    let has = |needle: &str| observed.contains(needle);
-    let mut issues: Vec<&str> = Vec::new();
-    if has("snapshots:mark/deleg/") {
-        issues.push("#1197");
+    // `#1197` covers a result only when EVERY class it differs in is one it
+    // explains: a mark-snapshot delegation difference. Another class alongside
+    // it (a `dormant_epochs` or `gov:` difference, say) is unexplained and must
+    // fail here instead of being absorbed by that issue.
+    let keys_of = |tag: &str| -> Vec<&str> {
+        observed
+            .split_whitespace()
+            .find_map(|w| w.strip_prefix(tag))
+            .map(|v| v.split(',').filter(|k| *k != "none").collect())
+            .unwrap_or_default()
+    };
+    let (post, pre) = (keys_of("post="), keys_of("pre="));
+    let explained = |k: &&str| k.starts_with("snapshots:mark/deleg/");
+    if !post.is_empty() && post.iter().chain(pre.iter()).all(explained) {
+        return Ok(Some("#1197".into()));
     }
-    if issues.is_empty() {
-        return Err(format!("{id}: no issue covers `{observed}`"));
-    }
-    issues.sort();
-    Ok(Some(issues.join(",")))
+    Err(format!("{id}: no issue covers `{observed}`"))
 }
 
 /// The entry to record for a vector's verdict, or `None` for a plain match. `Err`
