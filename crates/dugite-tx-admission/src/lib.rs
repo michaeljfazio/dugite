@@ -32,6 +32,81 @@ pub fn rejection_from_validation_errors(
     }
 }
 
+/// The Conway MEMPOOL rule's refusal of a vote by an unelected committee member
+/// (`Conway/Rules/Mempool.hs:122-134`, cardano-ledger 95b369053f):
+///
+/// ```haskell
+/// unless (hardforkConwayDisallowUnelectedCommitteeFromVoting protVer) $
+///   failOnNonEmpty (unelectedCommitteeVoters committee committeeState votes)
+///     (ConwayMempoolFailure . addPrefix . T.pack . show . NE.toList)
+/// ```
+///
+/// `hardforkConwayDisallowUnelectedCommitteeFromVoting pv = pvMajor pv > 10`
+/// (`Conway/Era.hs:261-262`), so this runs below PV 11 only; from PV 11 the SAME check
+/// is the GOV rule's `UnelectedCommitteeVoters` (`Conway/Rules/Gov.hs:478-481`), which
+/// the ledger already raises on every path. The MEMPOOL rule only ever runs on
+/// submission and mempool revalidation, never on block application, so this must NOT be
+/// called from block apply.
+///
+/// The whole MEMPOOL body (this check included) is skipped when no input of the
+/// transaction is in the UTxO ("probably a duplicate", `Mempool.hs:97-103`); `is_resolved`
+/// stands for that test.
+///
+/// `elected` is the set of authorised hot credentials backed by an ENACTED committee
+/// member (typed 32-byte hashes), `None` when the context does not carry one. The failure
+/// is reported FIRST: the MEMPOOL rule raises it before running LEDGER, whose own
+/// failures then accumulate behind it.
+///
+/// The text is `show` of the offending credentials in `Set` order (script before key,
+/// then hash): `[KeyHashObj (KeyHash {unKeyHash = "..."}),ScriptHashObj (ScriptHash "...")]`.
+pub fn mempool_unelected_committee_voters(
+    tx: &Transaction,
+    elected: Option<&std::collections::HashSet<dugite_primitives::hash::Hash32>>,
+    pv_major: u64,
+    is_resolved: bool,
+) -> Option<TxValidationError> {
+    use dugite_primitives::credentials::Credential;
+    use dugite_primitives::transaction::Voter;
+    if pv_major > 10 || !is_resolved {
+        return None;
+    }
+    let elected = elected?;
+    let mut unelected: Vec<(u8, [u8; 28])> = Vec::new();
+    for voter in tx.body.voting_procedures.keys() {
+        if let Voter::ConstitutionalCommittee(cred) = voter {
+            if !elected.contains(&cred.to_typed_hash32()) {
+                let (rank, hash) = match cred {
+                    Credential::Script(h) => (0u8, *h.as_bytes()),
+                    Credential::VerificationKey(h) => (1u8, *h.as_bytes()),
+                };
+                unelected.push((rank, hash));
+            }
+        }
+    }
+    unelected.sort();
+    unelected.dedup();
+    if unelected.is_empty() {
+        return None;
+    }
+    let shown: Vec<String> = unelected
+        .iter()
+        .map(|(rank, h)| {
+            let h = hex::encode(h);
+            if *rank == 0 {
+                format!("ScriptHashObj (ScriptHash \"{h}\")")
+            } else {
+                format!("KeyHashObj (KeyHash {{unKeyHash = \"{h}\"}})")
+            }
+        })
+        .collect();
+    Some(TxValidationError::ConwayMempoolFailure {
+        text: format!(
+            "Unelected committee members are not allowed to cast votes: [{}]",
+            shown.join(",")
+        ),
+    })
+}
+
 /// Convert a `dugite_primitives::transaction::Voter` into the `(disc, credential_hex)`
 /// wire representation used by the GOV predicate failure CBOR encoder.
 ///

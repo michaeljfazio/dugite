@@ -1790,6 +1790,12 @@ fn encode_conway_ledger_pred_failure(enc: &mut Encoder<&mut Vec<u8>>, err: &TxVa
             }
         }
 
+        // Ledger tag 7: ConwayMempoolFailure Text — a mempool-only refusal whose text is
+        // Haskell's own (`Conway/Rules/Mempool.hs`), sent as is.
+        TxValidationError::ConwayMempoolFailure { text } => {
+            encode_mempool_fallback(enc, text);
+        }
+
         // ── Fallback for all unmapped variants ──
         // ConwayMempoolFailure (Ledger tag 7): [7, "descriptive text"]
         //

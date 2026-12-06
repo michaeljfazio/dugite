@@ -723,7 +723,18 @@ impl TxValidator for LedgerTxValidator {
         });
 
         let pv_major = ledger.epochs.protocol_params.protocol_version_major;
-        dugite_ledger::validation::validate_transaction_with_context(
+        // The MEMPOOL rule's own refusal (below PV 11): submission and mempool
+        // revalidation only, never block apply, which does not go through this function.
+        let mempool_refusal = dugite_tx_admission::mempool_unelected_committee_voters(
+            &tx,
+            context.committee_authorized_elected_hot_keys.as_deref(),
+            pv_major,
+            tx.body
+                .inputs
+                .iter()
+                .any(|i| dugite_ledger::utxo::UtxoLookup::lookup(&utxo_view, i).is_some()),
+        );
+        let verdict = dugite_ledger::validation::validate_transaction_with_context(
             &tx,
             &utxo_view,
             &ledger.epochs.protocol_params,
@@ -743,7 +754,18 @@ impl TxValidator for LedgerTxValidator {
             // The conversion lives in `dugite-tx-admission` so the conformance harness runs
             // the very same code at the same protocol version.
             dugite_tx_admission::rejection_from_validation_errors(errors, &tx, &utxo_view, pv_major)
-        })
+        });
+        match (mempool_refusal, verdict) {
+            (None, verdict) => verdict,
+            // `trans LEDGER` still runs after the MEMPOOL failure, so its failures follow.
+            (Some(refusal), Ok(())) => {
+                self.metrics
+                    .transactions_rejected
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Err(refusal)
+            }
+            (Some(refusal), Err(rest)) => Err(TxValidationError::Multiple(vec![refusal, rest])),
+        }
     }
 }
 
@@ -2167,6 +2189,146 @@ mod tests {
                 "an output at {label} must fail the decode, got {result:?}"
             );
         }
+    }
+
+    // ── #1179: the MEMPOOL rule refuses a vote by an unelected committee member below PV 11 ──
+
+    /// A Conway ledger at `pv` whose `locked` input resolves, with the committee hot key `hot`
+    /// authorised (and, when `elected`, backed by an enacted member), plus the validator.
+    fn unelected_vote_validator(
+        pv: u64,
+        elected: bool,
+    ) -> (
+        LedgerTxValidator,
+        dugite_primitives::transaction::TransactionInput,
+    ) {
+        use dugite_primitives::hash::Hash28;
+        let mut params = ProtocolParameters::mainnet_defaults();
+        params.protocol_version_major = pv;
+        let mut ledger_state = LedgerState::new(params.clone());
+        ledger_state.epochs.protocol_params = params;
+        let input = txin(0x41);
+        ledger_state
+            .utxo
+            .utxo_set
+            .insert(input.clone(), txout(50_000_000));
+        let cold = Hash28::from_bytes([0x66; 28]);
+        let cold32 =
+            dugite_primitives::credentials::Credential::VerificationKey(cold).to_typed_hash32();
+        let hot32 = dugite_primitives::credentials::Credential::VerificationKey(
+            Hash28::from_bytes([0x77; 28]),
+        )
+        .to_typed_hash32();
+        let gov = std::sync::Arc::make_mut(&mut ledger_state.gov.governance);
+        gov.committee_hot_keys.insert(cold32, hot32);
+        if elected {
+            gov.committee_expiration
+                .insert(cold32, dugite_primitives::time::EpochNo(100));
+        }
+        let validator = LedgerTxValidator {
+            ledger: Arc::new(RwLock::new(ledger_state)),
+            slot_config: dugite_ledger::plutus::SlotConfig {
+                zero_time: 0,
+                zero_slot: 0,
+                slot_length: 1000,
+                safe_zone_horizon_slot: None,
+            },
+            metrics: Arc::new(crate::metrics::NodeMetrics::new()),
+            mempool: None,
+            network: dugite_primitives::network::NetworkId::Testnet,
+            era_history: Arc::new(RwLock::new(conway_era_history_for_test())),
+        };
+        (validator, input)
+    }
+
+    fn unelected_vote_tx_bytes(input: dugite_primitives::transaction::TransactionInput) -> Vec<u8> {
+        use dugite_primitives::hash::Hash28;
+        use dugite_primitives::transaction::{GovActionId, Vote, Voter, VotingProcedure};
+        let mut tx = {
+            let bytes = minimal_decodable_conway_tx_bytes();
+            dugite_serialization::decode_transaction(6, &bytes).expect("decode")
+        };
+        tx.body.inputs = vec![input];
+        tx.body.outputs = vec![txout(49_800_000)];
+        tx.body.fee = Lovelace(200_000);
+        tx.body.voting_procedures.insert(
+            Voter::ConstitutionalCommittee(
+                dugite_primitives::credentials::Credential::VerificationKey(Hash28::from_bytes(
+                    [0x77; 28],
+                )),
+            ),
+            std::collections::BTreeMap::from([(
+                GovActionId {
+                    transaction_id: Hash32::from_bytes([0x99; 32]),
+                    action_index: 0,
+                },
+                VotingProcedure {
+                    vote: Vote::Yes,
+                    anchor: None,
+                },
+            )]),
+        );
+        dugite_serialization::encode_transaction(&tx)
+    }
+
+    /// Every leaf failure of a (possibly nested) rejection.
+    fn leaves(e: &TxValidationError) -> Vec<&TxValidationError> {
+        match e {
+            TxValidationError::Multiple(v) => v.iter().flat_map(leaves).collect(),
+            other => vec![other],
+        }
+    }
+
+    fn mempool_texts(result: &Result<(), TxValidationError>) -> Vec<String> {
+        match result {
+            Ok(()) => vec![],
+            Err(e) => leaves(e)
+                .into_iter()
+                .filter_map(|l| match l {
+                    TxValidationError::ConwayMempoolFailure { text } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect(),
+        }
+    }
+
+    /// `Conway/Rules/Mempool.hs:122-134`: below PV 11 the MEMPOOL rule refuses a vote by a
+    /// committee member that holds an authorised hot key but is not in the enacted committee,
+    /// as the FIRST failure and with Haskell's text; the LEDGER failures follow.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn validate_tx_refuses_a_vote_by_an_unelected_committee_member_below_pv11() {
+        let (validator, input) = unelected_vote_validator(10, false);
+        let result = validator.validate_tx(6, &unelected_vote_tx_bytes(input));
+        let texts = mempool_texts(&result);
+        assert_eq!(texts.len(), 1, "{result:?}");
+        assert_eq!(
+            texts[0],
+            format!(
+                "Unelected committee members are not allowed to cast votes: \
+                 [KeyHashObj (KeyHash {{unKeyHash = \"{}\"}})]",
+                "77".repeat(28)
+            )
+        );
+        let Err(TxValidationError::Multiple(all)) = &result else {
+            panic!("the refusal is followed by the LEDGER failures: {result:?}");
+        };
+        assert!(
+            matches!(all[0], TxValidationError::ConwayMempoolFailure { .. }),
+            "the MEMPOOL failure comes first: {all:?}"
+        );
+    }
+
+    /// The same vote by an ELECTED member, and the same vote at PV 11 (where the GOV rule owns
+    /// the check), raise no mempool failure.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn validate_tx_has_no_mempool_refusal_for_an_elected_member_or_at_pv11() {
+        let (validator, input) = unelected_vote_validator(10, true);
+        let result = validator.validate_tx(6, &unelected_vote_tx_bytes(input));
+        assert!(mempool_texts(&result).is_empty(), "{result:?}");
+
+        let (validator, input) = unelected_vote_validator(11, false);
+        let result = validator.validate_tx(6, &unelected_vote_tx_bytes(input));
+        assert!(mempool_texts(&result).is_empty(), "{result:?}");
     }
 
     /// The attack: spend a UTxO locked by a PlutusV3 script that exists only as

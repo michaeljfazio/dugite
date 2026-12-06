@@ -1221,6 +1221,13 @@ pub enum TxValidationError {
         hash: String,
     },
 
+    /// `ConwayMempoolFailure Text` (LEDGER tag 7) with Haskell's OWN text: a
+    /// mempool-only refusal (`Conway/Rules/Mempool.hs`), as opposed to the generic
+    /// fallback dugite sends for a failure it could not type.
+    ConwayMempoolFailure {
+        text: String,
+    },
+
     /// Multiple validation errors collected.
     Multiple(Vec<TxValidationError>),
     /// Catch-all for other validation failures.
