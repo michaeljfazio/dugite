@@ -70,7 +70,6 @@ use crate::decode::raw::KeepRaw;
 use crate::decode::reader::Reader;
 use crate::decode::tree::{into_pairs, read_tree, Frame, Open};
 use crate::error::SerializationError;
-use dugite_primitives::address::Address;
 use dugite_primitives::block::{Block, BlockHeader};
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::{blake2b_256, Hash28, Hash32};
@@ -587,7 +586,8 @@ fn read_alonzo_tx_output(
     }
 
     let addr_bytes = r.read_bytes_vec()?;
-    let address = Address::from_bytes(&addr_bytes)
+    let address = r
+        .decode_address(&addr_bytes)
         .map_err(|e| SerializationError::InvalidData(format!("alonzo output address: {e}")))?;
 
     let value = read_value(r)?;
@@ -1645,7 +1645,9 @@ pub(crate) fn decode_alonzo_tx_output_standalone(
     cbor: &[u8],
     era: Era,
 ) -> Result<TransactionOutput, SerializationError> {
-    let mut r = Reader::new(cbor);
+    // Re-decoding an output the ledger already holds: lenient addresses, whatever era it
+    // was created in.
+    let mut r = Reader::new(cbor).with_lenient_addresses();
     let raw = KeepRaw::parse_with(&mut r, |r| read_alonzo_tx_output(r, era))?;
     let mut output = raw.value;
     output.raw_cbor = Some(raw.raw.to_vec());

@@ -272,7 +272,7 @@ pub fn script(bytes: &[u8]) -> Res<ScriptRef> {
 pub fn address(bytes: &[u8]) -> Res<dugite_primitives::address::Address> {
     whole(bytes, |r| {
         let raw = r.read_bytes_vec()?;
-        dugite_primitives::address::Address::from_bytes(&raw)
+        r.decode_address(&raw)
             .map_err(|e| SerializationError::CborDecode(format!("address: {e}")))
     })
 }

@@ -89,7 +89,6 @@ use crate::decode::helpers::{read_hash28, read_hash32, read_lovelace};
 use crate::decode::raw::KeepRaw;
 use crate::decode::reader::Reader;
 use crate::error::SerializationError;
-use dugite_primitives::address::Address;
 use dugite_primitives::block::{Block, BlockHeader, OperationalCert, ProtocolVersion, VrfOutput};
 use dugite_primitives::credentials::Credential;
 use dugite_primitives::era::Era;
@@ -605,7 +604,8 @@ fn read_shelley_tx_output(r: &mut Reader<'_>) -> Result<TransactionOutput, Seria
 
     // Address bytes
     let addr_bytes = r.read_bytes_vec()?;
-    let address = Address::from_bytes(&addr_bytes)
+    let address = r
+        .decode_address(&addr_bytes)
         .map_err(|e| SerializationError::InvalidData(format!("shelley output address: {e}")))?;
 
     // Value: uint (ADA-only) or [coin, multiasset_map] (Mary+)

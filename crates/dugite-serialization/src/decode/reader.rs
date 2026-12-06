@@ -125,6 +125,9 @@ pub struct Reader<'b> {
     /// read through [`Reader::for_era`], and Dijkstra through its own entry point
     /// ([`Reader::with_decoder_version`]).
     decoder_version: u8,
+    /// Decode addresses the way `fromCborBackwardsBothAddr` does whatever the decoder
+    /// version ([`Reader::with_lenient_addresses`]).
+    lenient_addresses: bool,
 }
 
 /// The decoder version from which `ifDecoderVersionAtLeast (natVersion @12)` selects the
@@ -164,6 +167,7 @@ impl<'b> Reader<'b> {
             inner: Decoder::new(buf),
             origin: buf,
             decoder_version: PRE_DIJKSTRA_DECODER_VERSION,
+            lenient_addresses: false,
         }
     }
 
@@ -177,6 +181,37 @@ impl<'b> Reader<'b> {
     pub fn with_decoder_version(mut self, version: u8) -> Self {
         self.decoder_version = version;
         self
+    }
+
+    /// Read addresses with the pre-Babbage tolerance for bytes after the address, whatever
+    /// the decoder version. For re-decoding an output the ledger already accepted (a stored
+    /// or resolved UTxO), where the era it was created in is not the era the reader is told.
+    #[must_use]
+    pub fn with_lenient_addresses(mut self) -> Self {
+        self.lenient_addresses = true;
+        self
+    }
+
+    /// First decoder version that refuses bytes after an address: Babbage's `eraProtVerLow`.
+    pub const RIGOROUS_ADDRESS_VERSION: u8 = 7;
+
+    /// Decode the byte string of an `Addr` field at this reader's decoder version.
+    ///
+    /// cardano-ledger `95b369053fd3`, `Cardano/Ledger/Address.hs` `fromCborBothAddr`
+    /// (L455-470): `ifDecoderVersionAtLeast (natVersion @7)` selects
+    /// `fromCborRigorousBothAddr` (L479-488, `isLenient = False`, so `ensureBufIsConsumed`
+    /// runs: "Left over bytes"), below it `fromCborBackwardsBothAddr` (L495-503, `isLenient
+    /// = True`, the garbage is dropped).
+    pub fn decode_address(
+        &self,
+        bytes: &[u8],
+    ) -> Result<dugite_primitives::address::Address, dugite_primitives::address::AddressError> {
+        use dugite_primitives::address::Address;
+        if self.lenient_addresses || self.decoder_version < Self::RIGOROUS_ADDRESS_VERSION {
+            Address::from_bytes(bytes)
+        } else {
+            Address::from_bytes_rigorous(bytes)
+        }
     }
 
     /// The Haskell decoder version this reader decodes at.
