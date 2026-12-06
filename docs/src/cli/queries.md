@@ -183,7 +183,8 @@ Query expected (non-myopic) member rewards for hypothetical delegator
 stakes, matching `cardano-cli query non-myopic-member-rewards`. Returns the
 expected lovelace reward for each requested stake amount against every
 registered pool, assuming ideal performance — used as input to pool-ranking
-tools:
+tools. Each stake is sent as `Left coin` of the request's
+`Set (Either Coin (Credential Staking))` and the reply is keyed the same way:
 
 ```bash
 dugite-cli query non-myopic-member-rewards \

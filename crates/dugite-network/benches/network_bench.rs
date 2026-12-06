@@ -24,9 +24,7 @@ use dugite_network::protocol::blockfetch::{
 use dugite_network::protocol::chainsync::{
     decode_message as cs_decode, encode_message as cs_encode, ChainSyncMessage,
 };
-use dugite_network::protocol::local_state_query::encoding::{
-    encode_cbor_tag24, encode_hfc_era_mismatch, wrap_hfc_success,
-};
+use dugite_network::protocol::local_state_query::encoding::{encode_cbor_tag24, wrap_hfc_success};
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -252,10 +250,6 @@ fn bench_n2c_query_encode(c: &mut Criterion) {
     });
     group.bench_function("govstate/tag24", |b| {
         b.iter(|| black_box(encode_cbor_tag24(black_box(&govstate))));
-    });
-
-    group.bench_function("era_mismatch", |b| {
-        b.iter(|| black_box(encode_hfc_era_mismatch(black_box(6))));
     });
 
     group.finish();

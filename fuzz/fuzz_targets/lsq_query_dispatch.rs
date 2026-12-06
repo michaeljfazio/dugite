@@ -33,7 +33,7 @@ fuzz_target!(|data: &[u8]| {
     //
     // N2C versions 16-22 are the negotiated range — fuzz with version 16.
     use dugite_network::protocol::local_state_query::encoding::{
-        encode_cbor_tag24, encode_hfc_era_mismatch, wrap_hfc_success,
+        encode_cbor_tag24, wrap_hfc_success,
     };
 
     // Feed into the outer tag + array decoder (same as fuzz_n2c_query baseline):
@@ -47,11 +47,6 @@ fuzz_target!(|data: &[u8]| {
     // The handler may return any QueryResult, including Error — no panics allowed.
     let _ = wrap_hfc_success(data);
     let _ = encode_cbor_tag24(data);
-
-    if data.len() >= 8 {
-        let era_index = u64::from_le_bytes(data[..8].try_into().unwrap());
-        let _ = encode_hfc_era_mismatch(era_index);
-    }
 
     // Test that the acquire-target decoder handles arbitrary CBOR without panic.
     {

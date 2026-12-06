@@ -6,7 +6,7 @@ use super::filter::{
     filter_arg, read_credential, read_pool_id, restrict_keys, OnEmptySet, SetArgShape,
 };
 use crate::node::n2c_query::types::{
-    LedgerPeerEntry, NodeStateSnapshot, PoolRewardInfo, QueryResult,
+    LedgerPeerEntry, NodeStateSnapshot, PoolRewardInfo, QueryResult, RewardParamsSnapshot,
 };
 
 /// Handle GetFilteredDelegationsAndRewardAccounts (tag 10).
@@ -389,28 +389,31 @@ pub(crate) fn handle_stake_deleg_deposits(
     }
 }
 
-/// Handle GetRewardInfoPools (tag 18) — per-pool reward provenance data.
+/// Handle GetRewardInfoPools (tag 18).
 ///
-/// Returns estimated reward breakdown for each active pool: leader/member rewards,
-/// margin, cost, and stake.
+/// `getRewardInfoPools globals nes` (cardano-ledger 95b369053fd3
+/// `Shelley/API/Wallet.hs` L327-361) reads the CURRENT snapshot (`currentSnapshot`: the live
+/// instant stake, not mark/set/go) and the non-myopic state:
 ///
-/// total_active_stake is the denominator for the per-pool stake fraction and must
-/// include orphaned delegations to retired pools, matching Haskell semantics.
+/// * `RewardParams`: `nOpt` and `a0` from the protocol parameters, `rPot` = `rewardPotNM`,
+///   `totalStake` = `getTotalStake` = `maxLovelaceSupply - reserves`;
+/// * one `RewardInfoPool` per REGISTERED pool (`resetStakePoolsSnapShot` over `psStakePools`,
+///   a pool nobody delegates to included): `stake` its delegators' stake, `ownerStake` the
+///   stake of its owners that delegate to it (`spssSelfDelegatedOwnersStake`), pledge, cost and
+///   margin from its parameters, and `performanceEstimate = percentile' (histLookup poolId)`,
+///   where a pool with no likelihood history reads `mempty`.
 pub(crate) fn handle_reward_info_pools(state: &NodeStateSnapshot) -> QueryResult {
     debug!("Query: GetRewardInfoPools");
-    // Use the pre-computed total that includes orphaned delegations to retired pools.
-    let total_active_stake = state.total_active_stake;
-    // Compute reward pot from reserves * rho
-    let rho_num = state.protocol_params.rho_num;
-    let rho_den = state.protocol_params.rho_den.max(1);
-    let total_rewards_pot = (state.reserves as u128 * rho_num as u128 / rho_den as u128) as u64;
-    // Treasury tax
-    let tau_num = state.protocol_params.tau_num;
-    let tau_den = state.protocol_params.tau_den.max(1);
-    let treasury_tax = (total_rewards_pot as u128 * tau_num as u128 / tau_den as u128) as u64;
-    let distributable = total_rewards_pot.saturating_sub(treasury_tax);
+    let params = RewardParamsSnapshot {
+        n_opt: u16::try_from(state.protocol_params.n_opt).unwrap_or(u16::MAX),
+        a0: (
+            state.protocol_params.a0_num,
+            state.protocol_params.a0_den.max(1),
+        ),
+        r_pot: state.non_myopic.reward_pot,
+        total_stake: state.max_lovelace_supply.saturating_sub(state.reserves),
+    };
 
-    // Build pool params lookup for cost/margin
     let pool_params_map: std::collections::HashMap<
         &[u8],
         &crate::node::n2c_query::types::PoolParamsSnapshot,
@@ -420,53 +423,67 @@ pub(crate) fn handle_reward_info_pools(state: &NodeStateSnapshot) -> QueryResult
         .map(|pp| (pp.pool_id.as_slice(), pp))
         .collect();
 
-    let mut entries = Vec::new();
-    for pool in &state.stake_pools {
-        if pool.stake == 0 || total_active_stake == 0 {
-            continue;
+    // The stake of each pool's owners that delegate to it, from one pass over the accounts:
+    // `selfDelegatedOwners` are the owners whose `KeyHashObj` is among the pool's delegators.
+    let mut owners_of: std::collections::HashMap<&[u8], Vec<&[u8]>> =
+        std::collections::HashMap::new();
+    for pp in state.pool_params_entries.iter() {
+        for owner in &pp.owners {
+            owners_of
+                .entry(owner.as_slice())
+                .or_default()
+                .push(pp.pool_id.as_slice());
         }
-        let pool_reward =
-            (pool.stake as u128 * distributable as u128 / total_active_stake as u128) as u64;
-        let (cost, margin_num, margin_den, owner_stake) =
-            if let Some(pp) = pool_params_map.get(pool.pool_id.as_slice()) {
-                let os: u64 = pp
-                    .owners
-                    .iter()
-                    .filter_map(|owner_hash| {
-                        state
-                            .stake_addresses
-                            .iter()
-                            .find(|sa| sa.credential_hash == *owner_hash)
-                            .and_then(|sa| {
-                                sa.delegated_pool
-                                    .as_ref()
-                                    .filter(|dp| dp.as_slice() == pool.pool_id.as_slice())
-                                    .map(|_| sa.reward_balance)
-                            })
-                    })
-                    .sum();
-                (pp.cost, pp.margin_num, pp.margin_den, os)
-            } else {
-                (340_000_000, 0u64, 1u64, 0u64)
+    }
+    let mut owner_stake: std::collections::HashMap<&[u8], u64> = std::collections::HashMap::new();
+    if !owners_of.is_empty() {
+        for account in &state.stake_addresses {
+            if account.credential_type != 0 {
+                continue;
+            }
+            let (Some(pools), Some(delegated)) = (
+                owners_of.get(account.credential_hash.as_slice()),
+                account.delegated_pool.as_deref(),
+            ) else {
+                continue;
             };
-        let after_cost = pool_reward.saturating_sub(cost);
-        let margin_take =
-            (after_cost as u128 * margin_num as u128 / margin_den.max(1) as u128) as u64;
-        // Leader gets cost + margin; cap at pool_reward to prevent overflow
-        let leader_reward = (cost + margin_take).min(pool_reward);
-        let member_reward = pool_reward.saturating_sub(leader_reward);
-        entries.push(PoolRewardInfo {
+            if let Some(pool_id) = pools.iter().find(|p| **p == delegated) {
+                *owner_stake.entry(*pool_id).or_default() += account.active_stake;
+            }
+        }
+    }
+
+    let histories: std::collections::HashMap<&[u8], &Vec<f32>> = state
+        .non_myopic
+        .likelihoods
+        .iter()
+        .map(|(pool, weights)| (pool.as_slice(), weights))
+        .collect();
+    let mempty = vec![0.0f32; dugite_ledger::state::SAMPLE_SIZE];
+
+    let mut pools = Vec::new();
+    for pool in &state.stake_pools {
+        let Some(pp) = pool_params_map.get(pool.pool_id.as_slice()) else {
+            continue;
+        };
+        let history = histories
+            .get(pool.pool_id.as_slice())
+            .copied()
+            .unwrap_or(&mempty);
+        pools.push(PoolRewardInfo {
             pool_id: pool.pool_id.clone(),
             stake: pool.stake,
-            owner_stake,
-            pool_reward,
-            leader_reward,
-            member_reward,
-            margin: (margin_num, margin_den),
-            cost,
+            owner_pledge: pp.pledge,
+            owner_stake: owner_stake
+                .get(pool.pool_id.as_slice())
+                .copied()
+                .unwrap_or(0),
+            cost: pp.cost,
+            margin: (pp.margin_num, pp.margin_den.max(1)),
+            performance: dugite_ledger::state::performance_estimate(history),
         });
     }
-    QueryResult::RewardInfoPools(entries)
+    QueryResult::RewardInfoPools(params, pools)
 }
 
 /// Handle QueryStakePoolDefaultVote (tag 35) — single pool default vote.
@@ -671,45 +688,68 @@ mod tests {
         }
     }
 
+    /// Every registered pool is reported, one `RewardInfoPool` each, with the fields of the
+    /// 6-field record (and not the 7 that dugite used to write): a pool nobody delegates to
+    /// included (`resetStakePoolsSnapShot` maps over `psStakePools`).
     #[test]
     fn test_reward_info_pools_returns_all_pools() {
-        let state = make_state_with_pools();
-        let result = handle_reward_info_pools(&state);
-        match result {
-            QueryResult::RewardInfoPools(pools) => {
-                assert_eq!(pools.len(), 2);
-                // Pool 1 has 60% stake, pool 2 has 40%
+        let mut state = make_state_with_pools();
+        state.max_lovelace_supply = 45_000_000_000_000_000;
+        state.protocol_params.n_opt = 500;
+        state.protocol_params.a0_num = 3;
+        state.protocol_params.a0_den = 10;
+        state.non_myopic.reward_pot = 7_777;
+        state.stake_pools[1].stake = 0;
+        match handle_reward_info_pools(&state) {
+            QueryResult::RewardInfoPools(params, pools) => {
+                assert_eq!(params.n_opt, 500);
+                assert_eq!(params.a0, (3, 10));
+                assert_eq!(params.r_pot, 7_777, "rewardPotNM");
+                assert_eq!(
+                    params.total_stake,
+                    45_000_000_000_000_000 - 10_000_000_000,
+                    "maxLovelaceSupply - reserves"
+                );
+                assert_eq!(pools.len(), 2, "the zero-stake pool is reported too");
                 assert_eq!(pools[0].pool_id, vec![1u8; 28]);
                 assert_eq!(pools[1].pool_id, vec![2u8; 28]);
                 assert_eq!(pools[0].stake, 600_000_000);
-                assert_eq!(pools[1].stake, 400_000_000);
+                assert_eq!(pools[1].stake, 0);
+                assert_eq!(pools[0].owner_pledge, 100_000_000);
+                assert_eq!(pools[1].owner_pledge, 50_000_000);
                 assert_eq!(pools[0].margin, (5, 100));
                 assert_eq!(pools[1].margin, (10, 100));
                 assert_eq!(pools[0].cost, 340_000_000);
                 assert_eq!(pools[1].cost, 170_000_000);
+                // No likelihood history: `percentile' mempty`, the median of the prior alone.
+                assert_eq!(pools[0].performance, 0.885);
             }
             _ => panic!("Expected RewardInfoPools"),
         }
     }
 
+    /// `ownerStake` is the stake of the owners that delegate TO THIS POOL: an owner delegated
+    /// elsewhere, or a script credential with the same hash, does not count.
     #[test]
-    fn test_reward_info_pools_reward_split() {
-        let state = make_state_with_pools();
-        let result = handle_reward_info_pools(&state);
-        match result {
-            QueryResult::RewardInfoPools(pools) => {
-                for pool in &pools {
-                    // leader_reward + member_reward = pool_reward
-                    assert_eq!(
-                        pool.leader_reward + pool.member_reward,
-                        pool.pool_reward,
-                        "leader + member should equal pool reward for pool {:?}",
-                        pool.pool_id[0]
-                    );
-                    // pool_reward should be > 0
-                    assert!(pool.pool_reward > 0);
-                }
-            }
+    fn test_reward_info_pools_owner_stake_counts_only_owners_delegating_to_the_pool() {
+        use crate::node::n2c_query::types::StakeAddressSnapshot;
+        let mut state = make_state_with_pools();
+        state.pool_params_entries[0].owners = vec![vec![0xa1; 28], vec![0xa2; 28], vec![0xa3; 28]];
+        let account = |kind: u8, hash: u8, pool: u8, stake: u64| StakeAddressSnapshot {
+            credential_hash: vec![hash; 28],
+            credential_type: kind,
+            delegated_pool: Some(vec![pool; 28]),
+            reward_balance: 0,
+            active_stake: stake,
+        };
+        state.stake_addresses = vec![
+            account(0, 0xa1, 1, 1_000), // owner, delegates to the pool: counts
+            account(0, 0xa2, 2, 5_000), // owner, delegates to another pool: does not
+            account(1, 0xa3, 1, 7_000), // same hash but a SCRIPT credential: does not
+            account(0, 0xa4, 1, 9_000), // not an owner: does not
+        ];
+        match handle_reward_info_pools(&state) {
+            QueryResult::RewardInfoPools(_, pools) => assert_eq!(pools[0].owner_stake, 1_000),
             _ => panic!("Expected RewardInfoPools"),
         }
     }
@@ -719,23 +759,8 @@ mod tests {
         let state = NodeStateSnapshot::default();
         let result = handle_reward_info_pools(&state);
         match result {
-            QueryResult::RewardInfoPools(pools) => {
+            QueryResult::RewardInfoPools(_, pools) => {
                 assert!(pools.is_empty());
-            }
-            _ => panic!("Expected RewardInfoPools"),
-        }
-    }
-
-    #[test]
-    fn test_reward_info_pools_zero_stake_pool_excluded() {
-        let mut state = make_state_with_pools();
-        // Set one pool's stake to 0
-        state.stake_pools[1].stake = 0;
-        let result = handle_reward_info_pools(&state);
-        match result {
-            QueryResult::RewardInfoPools(pools) => {
-                assert_eq!(pools.len(), 1);
-                assert_eq!(pools[0].pool_id, vec![1u8; 28]);
             }
             _ => panic!("Expected RewardInfoPools"),
         }
@@ -964,12 +989,14 @@ mod tests {
                     credential_type: 0,
                     delegated_pool: Some(vec![1u8; 28]),
                     reward_balance: 1_000_000,
+                    active_stake: 0,
                 },
                 StakeAddressSnapshot {
                     credential_hash: vec![0xBB; 28],
                     credential_type: 0,
                     delegated_pool: None,
                     reward_balance: 0,
+                    active_stake: 0,
                 },
             ],
             ..NodeStateSnapshot::default()
@@ -1011,12 +1038,14 @@ mod tests {
                     credential_type: 0,
                     delegated_pool: Some(vec![1u8; 28]),
                     reward_balance: 1_000_000,
+                    active_stake: 0,
                 },
                 StakeAddressSnapshot {
                     credential_hash: vec![0xBB; 28],
                     credential_type: 0,
                     delegated_pool: None,
                     reward_balance: 0,
+                    active_stake: 0,
                 },
             ],
             ..NodeStateSnapshot::default()
@@ -1047,6 +1076,7 @@ mod tests {
                 credential_type: account_type,
                 delegated_pool: Some(vec![1u8; 28]),
                 reward_balance: 9,
+                active_stake: 0,
             }],
             ..NodeStateSnapshot::default()
         };

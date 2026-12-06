@@ -8,7 +8,7 @@
 //!   `[tag, ...]`  where tag selects acquire/query/release/done behaviour.
 //!
 //! We exercise the same CBOR prefix decode logic (array + u64 tag) plus
-//! the HFC encoding helpers (`wrap_hfc_success`, `encode_hfc_era_mismatch`,
+//! the HFC encoding helpers (`wrap_hfc_success`,
 //! `encode_cbor_tag24`) which are hit on every query response.
 //!
 //! Cover query tags: epoch (0), tip (1), UTxO (7), pool params (6),
@@ -22,9 +22,7 @@
 use libfuzzer_sys::fuzz_target;
 use minicbor::Decoder;
 
-use dugite_network::protocol::local_state_query::encoding::{
-    encode_cbor_tag24, encode_hfc_era_mismatch, wrap_hfc_success,
-};
+use dugite_network::protocol::local_state_query::encoding::{encode_cbor_tag24, wrap_hfc_success};
 
 fuzz_target!(|data: &[u8]| {
     // Exercise the LocalStateQuery outer message parser path:
@@ -62,10 +60,4 @@ fuzz_target!(|data: &[u8]| {
     // These take &[u8] so arbitrary fuzz data is a valid input.
     let _ = wrap_hfc_success(data);
     let _ = encode_cbor_tag24(data);
-
-    // encode_hfc_era_mismatch takes a u64; derive one from the data if possible.
-    if data.len() >= 8 {
-        let era_index = u64::from_le_bytes(data[..8].try_into().unwrap());
-        let _ = encode_hfc_era_mismatch(era_index);
-    }
 });

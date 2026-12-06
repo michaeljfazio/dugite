@@ -56,6 +56,7 @@ pub fn encode_query_result(result: &QueryResult) -> Vec<u8> {
             | QueryResult::CurrentEra(_)
             // BlockQuery > QueryHardFork results (no wrapping)
             | QueryResult::HardForkCurrentEra(_)
+            | QueryResult::EraStart(_)
             | QueryResult::EraHistory(_)
             // The `Left` branch of the HFC `Either`: array(2), not array(1)
             | QueryResult::EraMismatch { .. }
@@ -136,6 +137,7 @@ pub fn encode_query_result_payload(result: &QueryResult) -> Vec<u8> {
             | QueryResult::ChainPoint { .. }
             | QueryResult::CurrentEra(_)
             | QueryResult::HardForkCurrentEra(_)
+            | QueryResult::EraStart(_)
             | QueryResult::EraHistory(_)
             | QueryResult::EraMismatch { .. }
     );
@@ -239,8 +241,8 @@ pub(crate) fn encode_query_result_value(
         QueryResult::DRepState(dreps) => {
             encode_drep_state(enc, dreps);
         }
-        QueryResult::CommitteeState(committee, next_committee) => {
-            encode_committee_state(enc, committee, next_committee);
+        QueryResult::CommitteeState(committee, next_committee, filter) => {
+            encode_committee_state(enc, committee, next_committee, filter);
         }
         QueryResult::UtxoByAddress(utxos) => {
             encode_utxo_by_address(enc, utxos);
@@ -275,20 +277,31 @@ pub(crate) fn encode_query_result_value(
             encode_genesis_config(enc, gc, *version);
         }
         QueryResult::NonMyopicMemberRewards(rewards) => {
-            // Map from stake_amount -> map from pool_id -> reward.
-            //
-            // `GetNonMyopicMemberRewards -> toCBOR` (ouroboros-consensus
-            // `Shelley/Ledger/Query.hs` L899-901): cardano-binary's
-            // `ToCBOR (Map k v)` is `encodeMapSkel`, a DEFINITE header at every
-            // size, so unlike the `toEraCBOR` replies there is no 23-entry
-            // threshold here. Keys are still ascending. (The key SHAPE differs
-            // from upstream's `Either Coin (Credential Staking)`; that is a
-            // separate defect, not touched here.)
+            // `NonMyopicMemberRewards (Map (Either Coin (Credential Staking)) (Map (KeyHash
+            // StakePool) Coin))`, `GetNonMyopicMemberRewards -> toCBOR` (ouroboros-consensus
+            // release-5.4.0.1 `Shelley/Ledger/Query.hs` L110-117, L899-901): cardano-binary's
+            // `ToCBOR (Map k v)` is `encodeMapSkel`, a DEFINITE header at every size, so
+            // unlike the `toEraCBOR` replies there is no 23-entry threshold here. Keys ascend
+            // in `Either`'s order and are written as `ToCBOR (Either a b)` does
+            // (`array(2) [0, coin]` / `array(2) [1, credential]`, cardano-binary
+            // `ToCBOR.hs` L688-690), not as bare integers.
             let mut sorted: Vec<&_> = rewards.iter().collect();
-            sorted.sort_by_key(|e| e.stake_amount);
+            sorted.sort_by(|a, b| cmp_non_myopic_key(&a.key, &b.key));
             enc.map(sorted.len() as u64).ok();
             for entry in sorted {
-                enc.u64(entry.stake_amount).ok();
+                enc.array(2).ok();
+                match &entry.key {
+                    crate::node::n2c_query::types::NonMyopicKey::Coin(coin) => {
+                        enc.u8(0).ok();
+                        enc.u64(*coin).ok();
+                    }
+                    crate::node::n2c_query::types::NonMyopicKey::Credential(kind, hash) => {
+                        enc.u8(1).ok();
+                        enc.array(2).ok();
+                        enc.u8(*kind).ok();
+                        enc.bytes(hash).ok();
+                    }
+                }
                 let mut pools: Vec<&(Vec<u8>, u64)> = entry.pool_rewards.iter().collect();
                 pools.sort_by(|a, b| cmp_key_hash(&a.0, &b.0));
                 enc.map(pools.len() as u64).ok();
@@ -356,6 +369,21 @@ pub(crate) fn encode_query_result_value(
         }
         QueryResult::EraHistory(summaries) => {
             encode_era_history(enc, summaries);
+        }
+        QueryResult::EraStart(start) => {
+            // `encodeQueryAnytimeResult GetEraStart = encode`, i.e. `Serialise (Maybe Bound)`
+            // (ouroboros-consensus release-5.4.0.1 `HardFork/Combinator/Ledger/Query.hs`
+            // L571-572): `Nothing` = `array(0)`, `Just b` = `array(1) [b]`. Pinned to the golden
+            // `Result_AnytimeShelley` (`81 84 1b.. 1903e8 0a 00`).
+            match start {
+                None => {
+                    enc.array(0).ok();
+                }
+                Some(b) => {
+                    enc.array(1).ok();
+                    encode_bound(enc, b.time_pico, b.slot, b.epoch);
+                }
+            }
         }
         QueryResult::WrappedCbor(inner) => {
             // GetCBOR (tag 9): encode the inner result value as CBOR, then wrap in tag(24).
@@ -457,8 +485,8 @@ pub(crate) fn encode_query_result_value(
         // emit `array(4)` where Haskell's `SL.RewardProvenance` is a 16-field
         // `Rec`, making the reply undecodable. `handle_reward_provenance` now
         // returns an explicit error instead.
-        QueryResult::RewardInfoPools(pools) => {
-            encode_reward_info_pools(enc, pools);
+        QueryResult::RewardInfoPools(params, pools) => {
+            encode_reward_info_pools(enc, params, pools);
         }
         QueryResult::EraMismatch {
             query_era,
@@ -1662,7 +1690,7 @@ pub(crate) fn cmp_ledger_credential(a: &(u8, Vec<u8>), b: &(u8, Vec<u8>)) -> std
 }
 
 /// [`cmp_ledger_credential`] over borrowed `(tag, hash)` parts.
-fn cmp_ledger_credential_parts(
+pub(crate) fn cmp_ledger_credential_parts(
     a_tag: u8,
     a_hash: &[u8],
     b_tag: u8,
@@ -1673,6 +1701,26 @@ fn cmp_ledger_credential_parts(
     rank(a_tag)
         .cmp(&rank(b_tag))
         .then_with(|| a_hash.cmp(b_hash))
+}
+
+/// `Either`'s derived `Ord` over `Coin` and `Credential` (script credentials sort first).
+///
+/// Lives here, not in `protocol`, because the reply encoder sorts with it and
+/// the fuzz crate compiles this file without `protocol` (`fuzz/src/node/n2c_query`).
+pub(crate) fn cmp_non_myopic_key(
+    a: &crate::node::n2c_query::types::NonMyopicKey,
+    b: &crate::node::n2c_query::types::NonMyopicKey,
+) -> std::cmp::Ordering {
+    use crate::node::n2c_query::types::NonMyopicKey;
+    use std::cmp::Ordering;
+    match (a, b) {
+        (NonMyopicKey::Coin(x), NonMyopicKey::Coin(y)) => x.cmp(y),
+        (NonMyopicKey::Coin(_), NonMyopicKey::Credential(..)) => Ordering::Less,
+        (NonMyopicKey::Credential(..), NonMyopicKey::Coin(_)) => Ordering::Greater,
+        (NonMyopicKey::Credential(ka, ha), NonMyopicKey::Credential(kb, hb)) => {
+            cmp_ledger_credential_parts(*ka, ha, *kb, hb)
+        }
+    }
 }
 
 /// Encode a `Set (Credential _)` as `encodeSet` does: `tag(258)`, a definite
@@ -1758,6 +1806,7 @@ fn encode_committee_state(
     enc: &mut minicbor::Encoder<&mut Vec<u8>>,
     committee: &crate::node::n2c_query::types::CommitteeSnapshot,
     next: &crate::node::n2c_query::types::NextCommittee,
+    filter: &crate::node::n2c_query::types::CommitteeFilter,
 ) {
     let next_members = next.as_ref().map(|n| &n.members);
     let current_epoch = committee.current_epoch;
@@ -1785,7 +1834,6 @@ fn encode_committee_state(
     // [0] Map<ColdCredential, CommitteeMemberState>
     // `Map (Credential ColdCommitteeRole) CommitteeMemberState`: `encodeMap`,
     // indefinite above 23 members.
-    let members_indef = open_variable_map(enc, committee.members.len() + incoming.len());
     // One `Map`, so one order: live and incoming members interleave by
     // `Credential`'s ledger order (script credentials first), not live-then-new.
     let mut rows: Vec<(
@@ -1805,6 +1853,26 @@ fn encode_committee_state(
         .chain(incoming.iter().map(|k| (k.0, k.1.as_slice(), None)))
         .collect();
     rows.sort_by(|a, b| cmp_ledger_credential_parts(a.0, a.1, b.0, b.1));
+    // `queryCommitteeMembersState`'s three filters (an empty set selects all).
+    rows.retain(|(row_type, row_hash, row_member)| match row_member {
+        Some(m) => filter.admits(
+            (*row_type, row_hash),
+            // Only an authorised member has a hot credential
+            // (`CommitteeHotCredential`); resigned / not-authorised do not.
+            (m.hot_status == 0)
+                .then(|| {
+                    m.hot_credential
+                        .as_deref()
+                        .map(|h| (m.hot_credential_type, h))
+                })
+                .flatten(),
+            m.member_status,
+            true,
+        ),
+        // In the post-ratification committee only: status `Unrecognized`, no hot key.
+        None => filter.admits((*row_type, row_hash), None, 2, false),
+    });
+    let members_indef = open_variable_map(enc, rows.len());
     for (inc_type, inc_hash, row_member) in rows {
         if let Some(member) = row_member {
             // Key: Credential [type, hash(28)]
@@ -3542,31 +3610,37 @@ fn encode_debug_chain_dep_state(
 
 fn encode_reward_info_pools(
     enc: &mut minicbor::Encoder<&mut Vec<u8>>,
+    params: &crate::node::n2c_query::types::RewardParamsSnapshot,
     pools: &[crate::node::n2c_query::types::PoolRewardInfo],
 ) {
-    // Map<pool_hash(28), PoolRewardInfo>
-    // PoolRewardInfo: array(7) [stake, owner_stake, pool_reward, leader_reward,
-    //                           member_reward, margin_rational, cost]
-    // `Map (KeyHash StakePool) RewardInfoPool`, `encodeMap`. (The record shape
-    // of each value is not what upstream's 6-field `RewardInfoPool` is; that is
-    // a separate defect and is left as it was.)
+    // `GetRewardInfoPools -> LC.toEraCBOR @era` of `(RewardParams, Map (KeyHash StakePool)
+    // RewardInfoPool)` (ouroboros-consensus release-5.4.0.1 `Shelley/Ledger/Query.hs` L199-206,
+    // L915): a pair is `array(2)`.
+    enc.array(2).ok();
+    // RewardParams = `Rec RewardParams !> To nOpt !> To a0 !> To rPot !> To totalStake`
+    // (cardano-ledger 95b369053fd3 `Shelley/API/Wallet.hs` L406-413): `Word16`, a
+    // `NonNegativeInterval` (`tag(30) [n, d]`), two `Coin`s.
+    enc.array(4).ok();
+    enc.u16(params.n_opt).ok();
+    encode_tagged_rational(enc, params.a0.0, params.a0.1);
+    enc.u64(params.r_pot).ok();
+    enc.u64(params.total_stake).ok();
+    // `Map (KeyHash StakePool) RewardInfoPool`, `encodeMap`. A `RewardInfoPool` is the
+    // 6-field `Rec` of `Wallet.hs` L424-433: stake, ownerPledge, ownerStake, cost, margin
+    // (`UnitInterval`) and `performanceEstimate` as `encodeDouble`, a CBOR float64.
     write_ledger_map(
         enc,
         pools,
         |a, b| cmp_key_hash(&a.pool_id, &b.pool_id),
         |enc, pool| {
             enc.bytes(&pool.pool_id).ok();
-            enc.array(7).ok();
+            enc.array(6).ok();
             enc.u64(pool.stake).ok();
+            enc.u64(pool.owner_pledge).ok();
             enc.u64(pool.owner_stake).ok();
-            enc.u64(pool.pool_reward).ok();
-            enc.u64(pool.leader_reward).ok();
-            enc.u64(pool.member_reward).ok();
-            enc.tag(minicbor::data::Tag::new(30)).ok();
-            enc.array(2).ok();
-            enc.u64(pool.margin.0).ok();
-            enc.u64(pool.margin.1).ok();
             enc.u64(pool.cost).ok();
+            encode_tagged_rational(enc, pool.margin.0, pool.margin.1);
+            enc.f64(pool.performance).ok();
         },
     );
 }
@@ -3699,6 +3773,17 @@ fn encode_pico(enc: &mut minicbor::Encoder<&mut Vec<u8>>, value: u128) {
     }
 }
 
+/// `Serialise Bound` (ouroboros-consensus release-5.4.0.1 `HardFork/History/Summary.hs`
+/// L573-581): `array(4) [boundTime, boundSlot, boundEpoch, boundNextPerasRound]`, the last
+/// written unconditionally (0 until Peras activates; the decoder accepts the legacy 3 too).
+fn encode_bound(enc: &mut minicbor::Encoder<&mut Vec<u8>>, time_pico: u128, slot: u64, epoch: u64) {
+    enc.array(4).ok();
+    encode_pico(enc, time_pico);
+    enc.u64(slot).ok();
+    enc.u64(epoch).ok();
+    enc.u64(0).ok();
+}
+
 fn encode_era_history(
     enc: &mut minicbor::Encoder<&mut Vec<u8>>,
     summaries: &[crate::node::n2c_query::types::EraSummary],
@@ -3706,34 +3791,31 @@ fn encode_era_history(
     // Wire format matching Haskell ouroboros-consensus Serialise instances:
     // Indefinite-length array of EraSummary entries.
     // Each EraSummary = array(3) [start_bound, era_end, era_params]
-    // Bound = array(3) [relative_time_pico, slot_no, epoch_no]
+    // Bound = array(4) [relative_time_pico, slot_no, epoch_no, next_peras_round = 0]
     // EraEnd: EraEnd(bound) = encode bound directly; EraUnbounded = null (0xf6)
     // EraParams = array(4) [epoch_size, slot_length_ms, safe_zone, genesis_window]
     // SafeZone: StandardSafeZone(n) = array(3) [0, n, array(1)[0]]
     //           UnsafeIndefiniteSafeZone = array(1) [1]
     //
-    // Peras (issue #459): Haskell ouroboros-consensus 1.0.0.0 extends `Bound`
-    // and the flat `EraParams` projection with an optional `peras_round` /
-    // `peras_round_length` field, encoded by varying the array length
-    // (3→4 and 4→5 respectively). dugite stays on the pre-Peras forms below
-    // until Peras activates on a network; see
-    // `dugite_consensus::peras_wire::{encode_bound, encode_era_params}` for
-    // the variable-length helpers and `decode_bound` / `decode_era_params`
-    // for the symmetric decoders.
+    // Peras: at the 5.4.0.1 pin `Bound` is ALREADY array(4), its last field written
+    // unconditionally (0 until Peras activates), as every bound of the golden
+    // `Result_HardFork` shows. The Peras extension that is still optional is `EraParams`
+    // (its flat projection grows from 4 to 5 fields), which dugite keeps in the pre-Peras
+    // form until Peras activates on a network; see
+    // `dugite_consensus::peras_wire::encode_era_params`.
     enc.begin_array().ok(); // indefinite-length array (0x9f)
     for (i, summary) in summaries.iter().enumerate() {
         enc.array(3).ok();
-        // Start bound: [time_pico, slot, epoch]
-        enc.array(3).ok();
-        encode_pico(enc, summary.start_time_pico);
-        enc.u64(summary.start_slot).ok();
-        enc.u64(summary.start_epoch).ok();
+        // Start bound: [time_pico, slot, epoch, nextPerasRound]
+        encode_bound(
+            enc,
+            summary.start_time_pico,
+            summary.start_slot,
+            summary.start_epoch,
+        );
         // Era end: EraEnd(bound) = Bound directly, EraUnbounded = null
         if let Some(end) = &summary.end {
-            enc.array(3).ok();
-            encode_pico(enc, end.time_pico);
-            enc.u64(end.slot).ok();
-            enc.u64(end.epoch).ok();
+            encode_bound(enc, end.time_pico, end.slot, end.epoch);
         } else {
             enc.null().ok();
         }
@@ -6318,7 +6400,7 @@ mod tests {
         // member reports NoChangeExpected. These two tests are about credential
         // WIDTHS; the identity case keeps them measuring exactly that.
         let next = committee_after_enacted(&snapshot, &[]);
-        let result = QueryResult::CommitteeState(snapshot, next);
+        let result = QueryResult::CommitteeState(snapshot, next, Default::default());
         let encoded = encode_query_result(&result);
         let inner = strip_wrappers(&encoded);
 
@@ -6357,7 +6439,7 @@ mod tests {
         // member reports NoChangeExpected. These two tests are about credential
         // WIDTHS; the identity case keeps them measuring exactly that.
         let next = committee_after_enacted(&snapshot, &[]);
-        let result = QueryResult::CommitteeState(snapshot, next);
+        let result = QueryResult::CommitteeState(snapshot, next, Default::default());
         let encoded = encode_query_result(&result);
         let inner = strip_wrappers(&encoded);
 
@@ -6493,7 +6575,7 @@ mod tests {
              surviving member's term"
         );
 
-        let result = QueryResult::CommitteeState(live, next);
+        let result = QueryResult::CommitteeState(live, next, Default::default());
         let encoded = encode_query_result(&result);
         let inner = strip_wrappers(&encoded);
 
@@ -6570,7 +6652,7 @@ mod tests {
         let next = committee_after_enacted(&live, &enacted);
         assert!(next.is_none(), "NoConfidence sets ensCommittee to SNothing");
 
-        let result = QueryResult::CommitteeState(live, next);
+        let result = QueryResult::CommitteeState(live, next, Default::default());
         let inner = strip_wrappers(&encode_query_result(&result));
         let mut dec = Decoder::new(&inner);
         dec.array().unwrap();
@@ -6595,6 +6677,7 @@ mod tests {
             credential_type: 0,
             delegated_pool: Some(vec![0x99; 28]),
             reward_balance: 1_000_000,
+            active_stake: 0,
         }]);
         let encoded = encode_query_result(&result);
         let inner = strip_wrappers(&encoded);
@@ -8650,6 +8733,7 @@ mod map_encoding_threshold_tests {
                     credential_type: ctype(i),
                     delegated_pool: Some(h28(i)),
                     reward_balance: 5,
+                    active_stake: 0,
                 })
                 .collect();
             let reply = encode_query_result(&QueryResult::StakeAddressInfo(addrs));
@@ -8868,6 +8952,7 @@ mod map_encoding_threshold_tests {
                     current_epoch: 100,
                 },
                 Some(next),
+                Default::default(),
             ));
             let mut dec = result_of(&reply);
             assert_eq!(dec.array().unwrap(), Some(3));
@@ -9115,21 +9200,19 @@ mod map_encoding_threshold_tests {
                 .map(|i| PoolRewardInfo {
                     pool_id: h28(i),
                     stake: 1,
+                    owner_pledge: 1,
                     owner_stake: 1,
-                    pool_reward: 1,
-                    leader_reward: 1,
-                    member_reward: 1,
-                    margin: (1, 10),
                     cost: 340_000_000,
+                    margin: (1, 10),
+                    performance: 1.0,
                 })
                 .collect();
-            let reply = encode_query_result(&QueryResult::RewardInfoPools(pools));
-            assert_map(
-                &read_map(&mut result_of(&reply)),
-                n,
-                "GetRewardInfoPools",
-                key_hash_of,
-            );
+            let reply =
+                encode_query_result(&QueryResult::RewardInfoPools(Default::default(), pools));
+            let mut dec = result_of(&reply);
+            assert_eq!(dec.array().unwrap(), Some(2), "(RewardParams, Map ..)");
+            dec.skip().unwrap(); // RewardParams
+            assert_map(&read_map(&mut dec), n, "GetRewardInfoPools", key_hash_of);
         }
     }
 
@@ -9142,7 +9225,7 @@ mod map_encoding_threshold_tests {
         for n in [1usize, 24, 100] {
             let rewards: Vec<_> = descending(n)
                 .map(|i| NonMyopicRewardEntry {
-                    stake_amount: 1_000 + i as u64,
+                    key: crate::node::n2c_query::types::NonMyopicKey::Coin(1_000 + i as u64),
                     pool_rewards: descending(n).map(|j| (h28(j), 5u64)).collect(),
                 })
                 .collect();
@@ -9152,6 +9235,8 @@ mod map_encoding_threshold_tests {
             assert_eq!(outer as usize, n);
             let mut last = None;
             for _ in 0..n {
+                assert_eq!(dec.array().unwrap(), Some(2), "Either key");
+                assert_eq!(dec.u8().unwrap(), 0, "Left coin");
                 let amount = dec.u64().unwrap();
                 assert!(last.is_none_or(|l| l < amount), "stake amounts ascend");
                 last = Some(amount);
@@ -9160,6 +9245,150 @@ mod map_encoding_threshold_tests {
                 assert_ascending(&inner, n, "inner pool map", key_hash_of);
             }
         }
+    }
+
+    /// `GetRewardInfoPools` is `(RewardParams, Map pool RewardInfoPool)`: `array(2)`, the
+    /// 4-field params, and a 6-field record per pool ending in a float64 (cardano-ledger
+    /// 95b369053fd3 `Shelley/API/Wallet.hs` L406-433). Written out field by field, since no
+    /// golden file carries this query.
+    #[test]
+    fn reward_info_pools_is_a_pair_of_params_and_six_field_records() {
+        use crate::node::n2c_query::types::RewardParamsSnapshot;
+        let reply = encode_query_result_payload(&QueryResult::RewardInfoPools(
+            RewardParamsSnapshot {
+                n_opt: 500,
+                a0: (3, 10),
+                r_pot: 1_000,
+                total_stake: 2_000,
+            },
+            vec![PoolRewardInfo {
+                pool_id: vec![0x11; 28],
+                stake: 5,
+                owner_pledge: 6,
+                owner_stake: 7,
+                cost: 8,
+                margin: (1, 20),
+                performance: 0.885,
+            }],
+        ));
+        let mut expected = Vec::new();
+        {
+            let mut e = minicbor::Encoder::new(&mut expected);
+            e.array(1).unwrap(); // HFC success
+            e.array(2).unwrap(); // (RewardParams, Map)
+            e.array(4).unwrap();
+            e.u16(500).unwrap();
+            e.tag(minicbor::data::Tag::new(30)).unwrap();
+            e.array(2).unwrap();
+            e.u64(3).unwrap();
+            e.u64(10).unwrap();
+            e.u64(1_000).unwrap();
+            e.u64(2_000).unwrap();
+            e.map(1).unwrap();
+            e.bytes(&[0x11; 28]).unwrap();
+            e.array(6).unwrap();
+            for v in [5u64, 6, 7, 8] {
+                e.u64(v).unwrap();
+            }
+            e.tag(minicbor::data::Tag::new(30)).unwrap();
+            e.array(2).unwrap();
+            e.u64(1).unwrap();
+            e.u64(20).unwrap();
+            e.f64(0.885).unwrap();
+        }
+        assert_eq!(hex::encode(reply), hex::encode(expected));
+    }
+
+    /// `Bound` is array(4) with a trailing `boundNextPerasRound = 0` at the 5.4.0.1 pin
+    /// (`HardFork/History/Summary.hs` L573-581), in `GetEraStart` and in every bound of the era
+    /// history. Byte-compared with ouroboros-consensus's own goldens
+    /// (`golden/cardano/QueryVersion3/CardanoNodeToClientVersion19/Result_AnytimeShelley` and
+    /// `Result_HardFork`, tag `release-ouroboros-consensus-5.4.0.1`).
+    #[test]
+    fn era_bounds_match_the_consensus_goldens() {
+        use crate::node::n2c_query::types::{EraBound, EraSummary};
+        // Result_AnytimeShelley: `Just (Bound 7_200_000_000_000_000 ps, slot 1000, epoch 10)`.
+        let golden_start = hex::decode("81841b0018de76816d80001903e80a00").unwrap();
+        let start = QueryResult::EraStart(Some(EraBound {
+            slot: 1000,
+            epoch: 10,
+            time_pico: 0x0018_de76_816d_8000,
+        }));
+        assert_eq!(
+            hex::encode(encode_query_result_payload(&start)),
+            hex::encode(&golden_start)
+        );
+
+        // Result_HardFork: two eras, every bound array(4).
+        let golden = hex::decode(concat!(
+            "9f838400000000841b0018de76816d80001903e80a00841864191b5883001481001483841b0018de76",
+            "816d80001903e80a00841b0019945ca262000019044c0b008418641907d08300182281001822ff"
+        ))
+        .unwrap();
+        let era =
+            |start: (u128, u64, u64), end: (u128, u64, u64), size, len, zone, window| EraSummary {
+                start_time_pico: start.0,
+                start_slot: start.1,
+                start_epoch: start.2,
+                end: Some(EraBound {
+                    time_pico: end.0,
+                    slot: end.1,
+                    epoch: end.2,
+                }),
+                epoch_size: size,
+                slot_length_ms: len,
+                safe_zone: zone,
+                genesis_window: window,
+            };
+        // Build the summaries from the golden's own bytes so the comparison cannot drift from it.
+        let mut d = minicbor::Decoder::new(&golden);
+        d.array().ok();
+        let mut rebuilt = Vec::new();
+        let read_bound = |d: &mut minicbor::Decoder<'_>| {
+            assert_eq!(
+                d.array().unwrap(),
+                Some(4),
+                "every golden bound is array(4)"
+            );
+            let time = d.u64().unwrap();
+            (
+                u128::from(time),
+                d.u64().unwrap(),
+                d.u64().unwrap(),
+                d.u64().unwrap(),
+            )
+        };
+        loop {
+            if d.datatype().unwrap() == minicbor::data::Type::Break {
+                break;
+            }
+            assert_eq!(d.array().unwrap(), Some(3));
+            let st = read_bound(&mut d);
+            let en = read_bound(&mut d);
+            assert_eq!(d.array().unwrap(), Some(4));
+            let size = d.u64().unwrap();
+            let len = d.u64().unwrap();
+            assert_eq!(d.array().unwrap(), Some(3));
+            assert_eq!(d.u8().unwrap(), 0);
+            let zone = d.u64().unwrap();
+            d.skip().unwrap();
+            let window = d.u64().unwrap();
+            rebuilt.push(era(
+                (st.0, st.1, st.2),
+                (en.0, en.1, en.2),
+                size,
+                len,
+                zone,
+                window,
+            ));
+        }
+        assert_eq!(rebuilt.len(), 2);
+        assert_eq!(
+            hex::encode(encode_query_result_payload(&QueryResult::EraHistory(
+                rebuilt
+            ))),
+            hex::encode(&golden)
+        );
     }
 
     #[test]
@@ -9457,6 +9686,7 @@ mod credential_type_tests {
                 credential_type: 1,
                 delegated_pool: Some(vec![0x99; 28]),
                 reward_balance: 7,
+                active_stake: 0,
             }]));
         let mut want = vec![0x82, 0xa1]; // array(2) [ map(1)
         want.extend(cred(1, 0x88));
@@ -9534,6 +9764,7 @@ mod ledger_order_tests {
                 credential_type: t,
                 delegated_pool: Some(vec![0xaa; 28]),
                 reward_balance: 5,
+                active_stake: 0,
             })
             .collect();
         let p = payload(&QueryResult::StakeAddressInfo(rows));
@@ -9741,7 +9972,11 @@ mod ledger_order_tests {
         ] {
             next.members.insert(k, e);
         }
-        let p = payload(&QueryResult::CommitteeState(committee, Some(next)));
+        let p = payload(&QueryResult::CommitteeState(
+            committee,
+            Some(next),
+            Default::default(),
+        ));
         let mut dec = Decoder::new(&p);
         dec.array().unwrap();
         // Each value is array(4): skip as one item.

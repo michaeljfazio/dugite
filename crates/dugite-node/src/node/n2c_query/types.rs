@@ -41,7 +41,7 @@ pub enum QueryResult {
     /// the second element is not optional context — without it the field can
     /// only ever be `NoChangeExpected`, which is what it was hardcoded to
     /// (#1020).
-    CommitteeState(CommitteeSnapshot, NextCommittee),
+    CommitteeState(CommitteeSnapshot, NextCommittee, CommitteeFilter),
     StakeAddressInfo(Vec<StakeAddressSnapshot>),
     UtxoByAddress(Vec<UtxoSnapshot>),
     StakeSnapshots(StakeSnapshotsResult),
@@ -55,7 +55,7 @@ pub enum QueryResult {
     /// Second field is N2C version for version-gated PParams encoding:
     /// V16-V20: array(18) with flat ProtVer, V21+: array(17) with array(2) ProtVer.
     GenesisConfig(Box<GenesisConfigSnapshot>, u16),
-    /// NonMyopicMemberRewards: map from stake_amount -> pool rewards
+    /// NonMyopicMemberRewards: map from `Either Coin (Credential Staking)` -> pool rewards
     NonMyopicMemberRewards(Vec<NonMyopicRewardEntry>),
     /// Empty proposed protocol parameter updates (Conway uses governance proposals)
     ProposedPParamsUpdates,
@@ -86,6 +86,9 @@ pub enum QueryResult {
     EraHistory(Vec<EraSummary>),
     /// QueryHardFork GetCurrentEra: encoded as raw word8 (EraIndex)
     HardForkCurrentEra(u32),
+    /// `QueryAnytime GetEraStart`: `Maybe Bound`, `Nothing` for an era the ledger has
+    /// not reached and whose transition is not yet known.
+    EraStart(Option<EraBound>),
     /// GetCBOR (tag 9): wraps an inner query result as CBOR-in-CBOR (tag 24)
     WrappedCbor(Box<QueryResult>),
     /// DebugEpochState (tag 8): full Haskell-compatible EpochState.
@@ -245,7 +248,7 @@ pub enum QueryResult {
     // inexpressible rather than merely unused; `handle_reward_provenance` returns
     // an explicit error and documents what a faithful answer would require.
     /// GetRewardInfoPools (tag 18): per-pool reward info
-    RewardInfoPools(Vec<PoolRewardInfo>),
+    RewardInfoPools(RewardParamsSnapshot, Vec<PoolRewardInfo>),
     /// GetPoolState (tag 19): QueryPoolStateResult
     /// array(4) [poolParams_map, futurePoolParams_map, retiring_map, deposits_map]
     PoolState {
@@ -370,17 +373,37 @@ pub enum QueryResult {
     Error(String),
 }
 
-/// Per-pool reward provenance info for GetRewardInfoPools (tag 18)
+/// `RewardParams`, the first half of the `GetRewardInfoPools` (tag 18) reply
+/// (cardano-ledger 95b369053fd3 `Shelley/API/Wallet.hs` L298-308, `EncCBOR` L406-413).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RewardParamsSnapshot {
+    /// `nOpt`: the desired number of stake pools (`Word16`).
+    pub n_opt: u16,
+    /// `a0`: the pledge influence, as `(numerator, denominator)`.
+    pub a0: (u64, u64),
+    /// `rPot`: `rewardPotNM`, the reward pot of the current epoch.
+    pub r_pot: u64,
+    /// `totalStake`: `maxLovelaceSupply - reserves` (`getTotalStake`).
+    pub total_stake: u64,
+}
+
+/// Per-pool `RewardInfoPool` for GetRewardInfoPools (tag 18): the six fields of
+/// cardano-ledger 95b369053fd3 `Shelley/API/Wallet.hs` L271-287, `EncCBOR` L424-433.
 #[derive(Debug, Clone)]
 pub struct PoolRewardInfo {
     pub pool_id: Vec<u8>,
+    /// `stake`: the absolute stake delegated to the pool in the current snapshot.
     pub stake: u64,
+    /// `ownerPledge`: the pool's pledge.
+    pub owner_pledge: u64,
+    /// `ownerStake`: the stake of the pool's owners that delegate to it.
     pub owner_stake: u64,
-    pub pool_reward: u64,
-    pub leader_reward: u64,
-    pub member_reward: u64,
-    pub margin: (u64, u64),
+    /// `cost`: the pool's fixed cost.
     pub cost: u64,
+    /// `margin` as `(numerator, denominator)`.
+    pub margin: (u64, u64),
+    /// `performanceEstimate`: `percentile'` of the pool's likelihood history, a `Double`.
+    pub performance: f64,
 }
 
 /// Summary of a single Cardano era for GetEraHistory responses
@@ -821,10 +844,24 @@ impl Default for ProtocolParamsSnapshot {
     }
 }
 
+/// `Either Coin (Credential Staking)`, the key of a `GetNonMyopicMemberRewards` request and
+/// reply (ouroboros-consensus release-5.4.0.1 `Shelley/Ledger/Query.hs` L110-117): a
+/// hypothetical stake (`Left`) or a registered stake credential (`Right`).
+///
+/// The derived order is `Either`'s: every `Coin` before every credential.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NonMyopicKey {
+    /// `Left coin`: a hypothetical delegator stake, in lovelace.
+    Coin(u64),
+    /// `Right credential`: `(discriminator, hash28)`, 0 = key hash, 1 = script hash.
+    Credential(u8, Vec<u8>),
+}
+
 /// Entry for NonMyopicMemberRewards query result
 #[derive(Debug, Clone)]
 pub struct NonMyopicRewardEntry {
-    pub stake_amount: u64,
+    /// The requested key: `Either Coin (Credential Staking)`.
+    pub key: NonMyopicKey,
     /// Pool ID -> estimated reward for this stake amount
     pub pool_rewards: Vec<(Vec<u8>, u64)>,
 }
@@ -1167,6 +1204,9 @@ pub struct StakeAddressSnapshot {
     pub credential_type: u8,
     pub delegated_pool: Option<Vec<u8>>,
     pub reward_balance: u64,
+    /// The account's stake in the CURRENT snapshot (`ssActiveStake`): UTxO stake plus reward
+    /// balance when it is delegated to a registered pool, otherwise 0.
+    pub active_stake: u64,
 }
 
 /// Snapshot of the constitutional committee.
@@ -1182,6 +1222,62 @@ pub struct CommitteeSnapshot {
     pub threshold: Option<(u64, u64)>,
     /// Current epoch
     pub current_epoch: u64,
+}
+
+/// The three filter sets of `GetCommitteeMembersState` (tag 27), already decoded.
+///
+/// An EMPTY set means "do not filter" for all three (`queryCommitteeMembersState`,
+/// cardano-ledger 95b369053fd3 `Api/State/Query.hs` L303-368: `Set.null` guards).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommitteeFilter {
+    /// `Set (Credential ColdCommitteeRole)` as `(discriminator, hash28)`.
+    pub cold: Vec<(u8, Vec<u8>)>,
+    /// `Set (Credential HotCommitteeRole)` as `(discriminator, hash28)`.
+    pub hot: Vec<(u8, Vec<u8>)>,
+    /// `Set MemberStatus`: 0 = Active, 1 = Expired, 2 = Unrecognized.
+    pub statuses: Vec<u8>,
+}
+
+impl CommitteeFilter {
+    /// Whether the member `cold` is part of the answer.
+    ///
+    /// `hot` is the member's hot credential when its committee-state entry is
+    /// `CommitteeHotCredential` (a resigned or unauthorised member has none, so
+    /// a non-empty hot filter never selects it). `status` is the member's
+    /// `MemberStatus`, `in_committee` whether it is in the CURRENT committee
+    /// (`comMembers`); a member only in the post-ratification committee has
+    /// status `Unrecognized`.
+    ///
+    /// ```haskell
+    /// relevantColdKeys
+    ///   | Set.null statusFilter || Set.member Unrecognized statusFilter = withFilteredColdCreds (unions [..])
+    ///   | otherwise = withFilteredColdCreds (Map.keysSet comMembers)
+    /// relevant | Set.null hotCredsFilter = relevantColdKeys
+    ///          | otherwise = relevantColdKeys `Set.intersection` relevantHotKeys
+    /// guard (null statusFilter || status `Set.member` statusFilter)
+    /// ```
+    pub fn admits(
+        &self,
+        cold: (u8, &[u8]),
+        hot: Option<(u8, &[u8])>,
+        status: u8,
+        in_committee: bool,
+    ) -> bool {
+        let all_sources = self.statuses.is_empty() || self.statuses.contains(&2);
+        if !all_sources && !in_committee {
+            return false;
+        }
+        if !self.cold.is_empty() && !self.cold.iter().any(|c| (c.0, c.1.as_slice()) == cold) {
+            return false;
+        }
+        if !self.hot.is_empty() {
+            match hot {
+                Some(h) if self.hot.iter().any(|f| (f.0, f.1.as_slice()) == h) => {}
+                _ => return false,
+            }
+        }
+        self.statuses.is_empty() || self.statuses.contains(&status)
+    }
 }
 
 /// The committee AFTER this epoch's ratification pass applies — Haskell's
@@ -1371,6 +1467,11 @@ pub struct NodeStateSnapshot {
     pub drep_delegations: Vec<DRepDelegationGroup>,
     /// Era summaries for GetEraHistory query
     pub era_summaries: Vec<EraSummary>,
+    /// The end of the CURRENT era when its transition is KNOWN (a hard fork confirmed in the
+    /// ledger), else `None`. `GetEraStart` for the next era answers from this alone
+    /// (`SituatedNext`: `Nothing` unless `singleEraTransition` is known); a horizon a
+    /// `GetInterpreter` summary may carry for the final era is not a transition.
+    pub known_era_transition: Option<EraBound>,
     /// Active slots coefficient as numerator/denominator
     pub active_slots_coeff_num: u64,
     pub active_slots_coeff_den: u64,
@@ -1476,6 +1577,7 @@ impl Default for NodeStateSnapshot {
             vote_delegatees: Vec::new(),
             drep_delegations: Vec::new(),
             era_summaries: Vec::new(),
+            known_era_transition: None,
             active_slots_coeff_num: 1,
             active_slots_coeff_den: 20,
             slots_per_kes_period: 129600,

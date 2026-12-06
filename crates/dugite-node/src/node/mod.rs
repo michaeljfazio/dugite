@@ -16005,6 +16005,367 @@ mod tests {
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
     }
 
+    /// `MsgQuery [3, [0, [0, [era, [27, cold, hot, statuses]]]]]`: `GetCommitteeMembersState`
+    /// with its three filter sets (`Set` = `tag(258) array`; a status is its enum `Word8`).
+    fn committee_members_state_query(
+        era: u8,
+        cold: &[(u8, [u8; 28])],
+        hot: &[(u8, [u8; 28])],
+        statuses: &[u8],
+    ) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let mut enc = minicbor::Encoder::new(&mut buf);
+        enc.array(2).unwrap();
+        enc.u8(era).unwrap();
+        enc.array(4).unwrap();
+        enc.u8(27).unwrap();
+        for creds in [cold, hot] {
+            enc.tag(minicbor::data::Tag::new(258)).unwrap();
+            enc.array(creds.len() as u64).unwrap();
+            for (kind, hash) in creds {
+                enc.array(2).unwrap();
+                enc.u8(*kind).unwrap();
+                enc.bytes(hash).unwrap();
+            }
+        }
+        enc.tag(minicbor::data::Tag::new(258)).unwrap();
+        enc.array(statuses.len() as u64).unwrap();
+        for status in statuses {
+            enc.u8(*status).unwrap();
+        }
+        query_if_current(&buf)
+    }
+
+    /// The cold credentials of a `GetCommitteeMembersState` reply, in wire order.
+    fn committee_reply_members(reply: &[u8]) -> Vec<(u8, u8)> {
+        let mut d = minicbor::Decoder::new(reply);
+        assert_eq!(d.array().unwrap(), Some(2));
+        assert_eq!(d.u32().unwrap(), 4);
+        assert_eq!(d.array().unwrap(), Some(1), "HFC success wrapper");
+        assert_eq!(d.array().unwrap(), Some(3), "CommitteeMembersState");
+        let mut keys = Vec::new();
+        match d.map().unwrap() {
+            Some(n) => {
+                for _ in 0..n {
+                    keys.push(read_member_key(&mut d));
+                    d.skip().unwrap();
+                }
+            }
+            None => {
+                while d.datatype().unwrap() != minicbor::data::Type::Break {
+                    keys.push(read_member_key(&mut d));
+                    d.skip().unwrap();
+                }
+            }
+        }
+        keys
+    }
+
+    /// `(credential discriminator, first hash byte)` of one `Credential` map key.
+    fn read_member_key(d: &mut minicbor::Decoder<'_>) -> (u8, u8) {
+        assert_eq!(d.array().unwrap(), Some(2));
+        let kind = d.u8().unwrap();
+        (kind, d.bytes().unwrap()[0])
+    }
+
+    /// `GetCommitteeMembersState` applies its three filters, through the real server and the
+    /// client's own framing. cardano-ledger 95b369053fd3 `Api/State/Query.hs` L303-368
+    /// (`queryCommitteeMembersState`): an empty set is no filter; `statuses` without
+    /// `Unrecognized` restricts the answer to the current committee; a non-empty hot filter
+    /// selects only members whose committee-state entry IS a hot credential in it; the status
+    /// of a member in the current committee is `Active`/`Expired` by `currentEpoch > expiry`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn committee_members_state_applies_its_three_filters_over_the_real_server() {
+        use crate::node::n2c_query::types::{
+            CommitteeMemberSnapshot, CommitteeSnapshot, NodeStateSnapshot,
+        };
+        let member = |kind: u8, cold: u8, hot_status: u8, hot: Option<u8>, member_status: u8| {
+            CommitteeMemberSnapshot {
+                cold_credential: vec![cold; 28],
+                cold_credential_type: kind,
+                hot_status,
+                hot_credential: hot.map(|h| vec![h; 28]),
+                hot_credential_type: 0,
+                member_status,
+                expiry_epoch: Some(if member_status == 1 { 40 } else { 100 }),
+            }
+        };
+        let state = NodeStateSnapshot {
+            era: 6,
+            committee: CommitteeSnapshot {
+                members: vec![
+                    // A: key, authorised hot key B1, Active.
+                    member(0, 0xa1, 0, Some(0xb1), 0),
+                    // B: key, no hot key authorised, Active.
+                    member(0, 0xa2, 1, None, 0),
+                    // C: SCRIPT credential, resigned, Expired.
+                    member(1, 0xa3, 2, None, 1),
+                ],
+                threshold: Some((2, 3)),
+                current_epoch: 50,
+            },
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (mut client, server) =
+            connect_to_lsq_state(dir.path(), "committee_filters", state).await;
+        let a = (0u8, [0xa1u8; 28]);
+        let b = (0u8, [0xa2u8; 28]);
+        let c = (1u8, [0xa3u8; 28]);
+        let h1 = (0u8, [0xb1u8; 28]);
+        let nobody = (0u8, [0xeeu8; 28]);
+        // `Credential`'s ledger order puts a script credential first.
+        let (ka, kb, kc) = ((0u8, 0xa1u8), (0u8, 0xa2u8), (1u8, 0xa3u8));
+        type Case = (&'static str, Vec<u8>, Vec<(u8, u8)>);
+        let cases: Vec<Case> = vec![
+            (
+                "no filter",
+                committee_members_state_query(6, &[], &[], &[]),
+                vec![kc, ka, kb],
+            ),
+            (
+                "cold = {A, nobody}",
+                committee_members_state_query(6, &[a, nobody], &[], &[]),
+                vec![ka],
+            ),
+            (
+                "cold = {C}",
+                committee_members_state_query(6, &[c], &[], &[]),
+                vec![kc],
+            ),
+            (
+                "hot = {B1}",
+                committee_members_state_query(6, &[], &[h1], &[]),
+                vec![ka],
+            ),
+            (
+                "hot = {nobody}",
+                committee_members_state_query(6, &[], &[nobody], &[]),
+                vec![],
+            ),
+            (
+                "status = {Active}",
+                committee_members_state_query(6, &[], &[], &[0]),
+                vec![ka, kb],
+            ),
+            (
+                "status = {Expired}",
+                committee_members_state_query(6, &[], &[], &[1]),
+                vec![kc],
+            ),
+            (
+                "status = {Unrecognized}",
+                committee_members_state_query(6, &[], &[], &[2]),
+                vec![],
+            ),
+            (
+                "cold = {B} and status = {Expired}",
+                committee_members_state_query(6, &[b], &[], &[1]),
+                vec![],
+            ),
+            (
+                "cold = {A, B} and hot = {B1}",
+                committee_members_state_query(6, &[a, b], &[h1], &[]),
+                vec![ka],
+            ),
+        ];
+        for (name, query, expected) in cases {
+            client.send_query(query).await.unwrap();
+            let reply = recv_within(&mut client).await.expect("answered").unwrap();
+            assert_eq!(committee_reply_members(&reply), expected, "{name}");
+        }
+        // `decodeEnumBounded`: a status past `Unrecognized` is a decoding failure, which ends
+        // the mini-protocol (it used to be ignored and every member returned).
+        client
+            .send_query(committee_members_state_query(6, &[], &[], &[3]))
+            .await
+            .unwrap();
+        match recv_within(&mut client).await {
+            Ok(Err(_)) => {}
+            other => panic!("an invalid MemberStatus must end the session, got {other:?}"),
+        }
+        drop(client);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+    }
+
+    /// The `Query` decoder accepts only `(2,0)` BlockQuery, `(1,1)`, `(1,2)`, `(1,3)`, `(1,4)`;
+    /// the `BlockQuery` decoder only `(2,0)` QueryIfCurrent, `(3,1)` QueryAnytime and `(2,2)`
+    /// QueryHardFork. ouroboros-consensus release-5.4.0.1 `Ledger/Query.hs` L478-489 and
+    /// `HardFork/Combinator/Serialisation/SerialiseNodeToClient.hs` L460-480: anything else
+    /// is a decoding failure, which ends the mini-protocol. Each shape here was once answered
+    /// (a Shelley query with no `QueryIfCurrent`, so no era check and no body validation, a
+    /// 2-element `QueryAnytime`, a bare `[0]` as `GetCurrentEra`); now the session ends.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn query_shapes_haskell_cannot_decode_end_the_session_over_the_real_server() {
+        let refused: &[(&str, &[u8])] = &[
+            // [3, [0, [1]]]: GetEpochNo with no QueryIfCurrent wrapper.
+            ("direct Shelley [1]", &[0x82, 0x03, 0x82, 0x00, 0x81, 0x01]),
+            // [3, [0, [17, []]]]: a filtered query with no wrapper (no body validation).
+            (
+                "direct Shelley [17, []]",
+                &[0x82, 0x03, 0x82, 0x00, 0x82, 0x11, 0x80],
+            ),
+            // [3, [0, [3, [0], 6]]]: a BlockQuery tag no constructor has.
+            (
+                "BlockQuery tag 3",
+                &[0x82, 0x03, 0x82, 0x00, 0x83, 0x03, 0x81, 0x00, 0x06],
+            ),
+            // [3, [0, [1, [0]]]]: QueryAnytime without its era index (size 2, not 3).
+            (
+                "QueryAnytime size 2",
+                &[0x82, 0x03, 0x82, 0x00, 0x82, 0x01, 0x81, 0x00],
+            ),
+            // [3, [0, [2, [1], 0]]]: QueryHardFork with a trailing element (size 3, not 2).
+            (
+                "QueryHardFork size 3",
+                &[0x82, 0x03, 0x82, 0x00, 0x83, 0x02, 0x81, 0x01, 0x00],
+            ),
+            // [3, [0, [2, [2]]]]: QueryHardFork sub-tag 2.
+            (
+                "QueryHardFork sub-tag 2",
+                &[0x82, 0x03, 0x82, 0x00, 0x82, 0x02, 0x81, 0x02],
+            ),
+            // [3, [0, [1, [1], 6]]]: QueryAnytime sub-tag 1.
+            (
+                "QueryAnytime sub-tag 1",
+                &[0x82, 0x03, 0x82, 0x00, 0x83, 0x01, 0x81, 0x01, 0x06],
+            ),
+            // [3, [0, [1, [0], 8]]]: an era index past the last era.
+            (
+                "QueryAnytime era 8",
+                &[0x82, 0x03, 0x82, 0x00, 0x83, 0x01, 0x81, 0x00, 0x08],
+            ),
+            // [3, [0]]: the old top-level GetCurrentEra.
+            ("top-level [0]", &[0x82, 0x03, 0x81, 0x00]),
+            // [3, 1]: a bare integer.
+            ("bare integer", &[0x82, 0x03, 0x01]),
+            // [3, [1, 0]]: GetSystemStart with a trailing element.
+            ("top-level [1, 0]", &[0x82, 0x03, 0x82, 0x01, 0x00]),
+            // [3, _[1, _]]: an indefinite-length array.
+            ("indefinite", &[0x82, 0x03, 0x9f, 0x01, 0xff]),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        for (i, (name, msg)) in refused.iter().enumerate() {
+            let (mut client, server) =
+                connect_to_lsq_node(dir.path(), &format!("shape{i}"), 6).await;
+            client.send_query(msg.to_vec()).await.unwrap();
+            match recv_within(&mut client).await {
+                Ok(Err(_)) => {}
+                Ok(Ok(reply)) => panic!("{name}: answered with {reply:02x?}"),
+                Err(_) => panic!("{name}: neither answered nor closed"),
+            }
+            drop(client);
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+        }
+    }
+
+    /// The three `BlockQuery` shapes and the top-level queries Haskell decodes are answered,
+    /// and `QueryAnytime GetEraStart` answers the era's start `Bound` (`Maybe Bound`), not the
+    /// system start it used to return: `Just` for the current and any earlier era, for the
+    /// next era only when the current era's end is known, `Nothing` beyond.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_query_shapes_haskell_decodes_are_answered_over_the_real_server() {
+        use crate::node::n2c_query::types::{EraBound, EraSummary, NodeStateSnapshot};
+        let summary = |i: u64, end: Option<u64>| EraSummary {
+            start_slot: i * 100,
+            start_epoch: i,
+            start_time_pico: u128::from(i) * 1_000_000_000_000,
+            end: end.map(|e| EraBound {
+                slot: e * 100,
+                epoch: e,
+                time_pico: u128::from(e) * 1_000_000_000_000,
+            }),
+            epoch_size: 100,
+            slot_length_ms: 1000,
+            safe_zone: 10,
+            genesis_window: 20,
+        };
+        let mut era_summaries: Vec<EraSummary> = (0..6).map(|i| summary(i, Some(i + 1))).collect();
+        era_summaries.push(summary(6, Some(7)));
+        let transition = EraBound {
+            slot: 700,
+            epoch: 7,
+            time_pico: 7_000_000_000_000,
+        };
+        let state = NodeStateSnapshot {
+            era: 6,
+            era_summaries: era_summaries.clone(),
+            known_era_transition: Some(transition),
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (mut client, server) = connect_to_lsq_state(dir.path(), "shapes_ok", state).await;
+        let anytime = |era: u8| vec![0x82, 0x03, 0x82, 0x00, 0x83, 0x01, 0x81, 0x00, era];
+        // MsgResult [4, Maybe Bound]: `Just [time_pico, slot, epoch]` for era 3.
+        //   82 04 | 81 | 83 | time (1e12 * 3 as a CBOR uint) | 19 012c (slot 300) | 03 (epoch)
+        // A `Bound` is array(4): `[time, slot, epoch, boundNextPerasRound = 0]`.
+        let mut expected_era3 = vec![0x82, 0x04, 0x81, 0x84, 0x1b];
+        expected_era3.extend(3_000_000_000_000u64.to_be_bytes());
+        expected_era3.extend([0x19, 0x01, 0x2c, 0x03, 0x00]);
+        let mut expected_era7 = vec![0x82, 0x04, 0x81, 0x84, 0x1b];
+        expected_era7.extend(7_000_000_000_000u64.to_be_bytes());
+        expected_era7.extend([0x19, 0x02, 0xbc, 0x07, 0x00]);
+        let cases: Vec<(&str, Vec<u8>, Vec<u8>)> = vec![
+            // GetEraStart, a past era, the current era, the next era (its start is the
+            // current era's known end), a later era (`Nothing`).
+            ("era 3", anytime(3), expected_era3),
+            ("era 7 (next, end known)", anytime(7), expected_era7),
+            // Top-level queries: [4, result], no HFC wrapper; `WithOrigin` is `[1, n]` for `At n`.
+            (
+                "GetChainBlockNo",
+                vec![0x82, 0x03, 0x81, 0x02],
+                vec![0x82, 0x04, 0x82, 0x01, 0x18, 0x63],
+            ),
+            // QueryHardFork GetCurrentEra: [4, era] (raw word8).
+            (
+                "GetCurrentEra",
+                vec![0x82, 0x03, 0x82, 0x00, 0x82, 0x02, 0x81, 0x01],
+                vec![0x82, 0x04, 0x06],
+            ),
+        ];
+        for (name, query, expected) in cases {
+            client.send_query(query).await.unwrap();
+            let reply = recv_within(&mut client).await.expect("answered").unwrap();
+            assert_eq!(reply, expected, "{name}");
+        }
+        drop(client);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+
+        // The final era's `GetInterpreter` summary may carry a safe-zone HORIZON as its end
+        // (it is not a transition): `GetEraStart` for the next era is still `Nothing`, because
+        // no hard fork is known (`SituatedNext` needs `singleEraTransition`).
+        let state = NodeStateSnapshot {
+            era: 6,
+            era_summaries,
+            known_era_transition: None,
+            ..Default::default()
+        };
+        let (mut client, server) = connect_to_lsq_state(dir.path(), "shapes_horizon", state).await;
+        client.send_query(anytime(7)).await.unwrap();
+        let reply = recv_within(&mut client).await.expect("answered").unwrap();
+        assert_eq!(
+            reply,
+            vec![0x82, 0x04, 0x80],
+            "a horizon is not a known transition"
+        );
+        drop(client);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+
+        // A node still in era 2 with only the first three summaries and no known end: era 3 is
+        // `Nothing` (`SituatedFuture`).
+        let state = NodeStateSnapshot {
+            era: 2,
+            era_summaries: (0..3).map(|i| summary(i, None)).collect(),
+            ..Default::default()
+        };
+        let (mut client, server) = connect_to_lsq_state(dir.path(), "shapes_future", state).await;
+        client.send_query(anytime(3)).await.unwrap();
+        let reply = recv_within(&mut client).await.expect("answered").unwrap();
+        assert_eq!(reply, vec![0x82, 0x04, 0x80], "a future era has no start");
+        drop(client);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+    }
+
     /// Every query `N2CClient` sends decodes under `decodeShelleyQuery`'s `(len, tag)` table
     /// (the node refuses what Haskell's decoder refuses, in the ledger's own era too): a
     /// client that sent `[17]`, `[25]`, `[27]`, `[34]`, tag 4 or tag 5 would be cut off.

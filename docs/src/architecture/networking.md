@@ -156,7 +156,7 @@ All BlockQuery messages are wrapped in the Hard Fork Combinator (HFC) envelope. 
 | 15 | GetUTxOByTxIn | UTxO set filtered by transaction inputs |
 | 16 | GetStakePools | Set of all registered pool key hashes |
 | 17 | GetStakePoolParams | Registered pool parameters (owner, cost, margin, pledge, relays, metadata) |
-| 18 | GetRewardInfoPools | Per-pool reward breakdown: relative stake, leader and member reward splits, pool margin, fixed cost, and performance metrics |
+| 18 | GetRewardInfoPools | `(RewardParams, Map pool RewardInfoPool)`: `nOpt`, `a0`, the reward pot and total stake, then per registered pool its stake, pledge, owner stake, cost, margin and a performance estimate (`Double`) |
 | 19 | GetPoolState | `QueryPoolStateResult` encoded as `array(4)`: `[poolParams, futurePoolParams, retiring, deposits]` |
 | 20 | GetStakeSnapshots | Mark/set/go stake snapshots used for leader schedule calculation |
 | 21 | GetPoolDistr | Pool stake distribution with VRF verification key hashes |
