@@ -17,7 +17,7 @@
 //! - Dispatching nonce evolution and block production tracking (`evolve_nonce`)
 
 use super::{BlockValidationMode, LedgerError, LedgerState};
-use crate::eras::byron::{apply_byron_block, ByronApplyMode, ByronFeePolicy};
+use crate::eras::byron::{apply_byron_block, ByronApplyMode, ByronTxEnv};
 use crate::eras::{EraRules, EraRulesImpl, RuleContext};
 use crate::ledger_seq::{BlockFieldsDelta, LedgerDelta};
 #[cfg(not(feature = "parallel-verification"))]
@@ -1331,10 +1331,12 @@ impl LedgerState {
                 block_epoch.0,
             );
 
-            // Byron fee policy is a network-wide genesis constant
-            // (a + ceiling(size*b), b an exact rational), not the Shelley integer
-            // params carried in `protocol_params`. See `ByronFeePolicy`.
-            let fee_policy = ByronFeePolicy::canonical();
+            // `validateTxAux`'s environment is the ADOPTED protocol parameters
+            // (`UTxO.Environment { protocolParameters = UPI.adoptedProtocolParameters
+            // updateState }`, `Block/Validation.hs` L428-433): the fee policy and
+            // `maxTxSize` as of this point of the block, i.e. after the epoch
+            // tick above and before this block's own update payload.
+            let tx_env = ByronTxEnv::from_adopted(&self.byron.update.adopted_protocol_parameters);
             let byron_mode = match mode {
                 BlockValidationMode::ValidateAll => ByronApplyMode::ValidateAll,
                 BlockValidationMode::ApplyOnly => ByronApplyMode::ApplyOnly,
@@ -1351,7 +1353,7 @@ impl LedgerState {
             for tx in &block.transactions {
                 let effect = apply_byron_block(
                     std::slice::from_ref(tx),
-                    fee_policy,
+                    tx_env,
                     block.slot().0,
                     byron_mode,
                     self.network_magic,
@@ -5941,8 +5943,14 @@ mod tests {
         let fee: u64 = state.epochs.protocol_params.min_fee_b;
         let output_value = 10_000_000u64 - fee;
         let out_output = TransactionOutput {
+            // A well-formed Byron address: `validateTxOutNM` decodes it.
             address: Address::Byron(ByronAddress {
-                payload: vec![1u8; 32],
+                payload: dugite_primitives::address::byron::ByronAddressPayload {
+                    addr_type: dugite_primitives::address::byron::ByronAddrType::PubKey,
+                    root: [1u8; 28],
+                    attributes: vec![0xa0],
+                }
+                .to_wire_bytes(),
             }),
             value: Value {
                 coin: Lovelace(output_value),
@@ -5958,6 +5966,8 @@ mod tests {
         tx.body.inputs = vec![genesis_input];
         tx.body.outputs = vec![out_output];
         tx.body.fee = Lovelace(fee);
+        // A decoded Byron transaction always carries its `TxAux` bytes.
+        tx.raw_cbor = Some(vec![0x82; 10]);
 
         let block = make_test_block(Era::Byron, 100, 1, 1, 0, vec![tx.clone(), tx]);
 
