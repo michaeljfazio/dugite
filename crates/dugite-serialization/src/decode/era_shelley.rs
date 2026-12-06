@@ -729,7 +729,7 @@ fn read_multiasset_map_u64(
 pub(crate) fn read_withdrawals(
     r: &mut Reader<'_>,
 ) -> Result<BTreeMap<Vec<u8>, Lovelace>, SerializationError> {
-    r.read_decode_map(|r| r.read_bytes_vec(), |r| r.read_uint().map(Lovelace))
+    r.read_decode_map(|r| r.read_reward_account(), |r| r.read_uint().map(Lovelace))
 }
 
 // ============================================================================
@@ -891,7 +891,7 @@ pub(crate) fn read_pool_params_inner(
     let cost = read_lovelace(r)?;
     // margin: unit_interval = tag(30)[numerator, denominator]
     let margin = r.read_unit_interval()?;
-    let reward_account = r.read_bytes_vec()?;
+    let reward_account = r.read_reward_account()?;
     // pool_owners: set of addr_keyhash (28 bytes each)
     let pool_owners: Vec<Hash28> = if strict_owners {
         r.read_set_strict(|r| read_hash28_cert(r))?
