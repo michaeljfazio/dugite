@@ -530,7 +530,7 @@ fn run(b: &Built) -> Result<(), Vec<ValidationError>> {
 
 fn is_missing(e: &ValidationError, purpose: Purpose) -> bool {
     match (purpose, e) {
-        (Purpose::Spend, ValidationError::MissingSpendRedeemer { index: 0 }) => true,
+        (Purpose::Spend, ValidationError::MissingSpendRedeemer { index: 0, .. }) => true,
         (p, ValidationError::MissingRedeemer { tag, index: 0, .. }) => tag == p.tag(),
         _ => false,
     }
@@ -851,13 +851,12 @@ fn attack_is_refused_by_mempool_admission() {
             ledger.mempool_validation_context(),
         );
         let errors = mempool.expect_err(&format!("{row:?} {provision:?}: mempool must refuse"));
-        assert_eq!(
-            format!("{:?}", errors),
-            format!(
-                "{:?}",
-                vec![ValidationError::MissingSpendRedeemer { index: 0 }]
+        assert!(
+            matches!(
+                errors.as_slice(),
+                [ValidationError::MissingSpendRedeemer { index: 0, .. }]
             ),
-            "{row:?} {provision:?}: exactly the missing Spend redeemer"
+            "{row:?} {provision:?}: exactly the missing Spend redeemer, got {errors:?}"
         );
     }
 }

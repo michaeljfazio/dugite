@@ -280,6 +280,32 @@ fn arity(constructor: &str) -> Option<usize> {
         .map(|(_, a)| *a)
 }
 
+/// A run whose rejection is dugite's generic `ConwayMempoolFailure`, built from the bytes the
+/// encoder emits for an error it has no typed arm for.  The red-proofs below must not name a
+/// fixture that falls back: every divergence fixed makes one fewer fall back, so a fixture named
+/// here would turn these proofs vacuous (or red) the day it is fixed.
+fn generic_fallback_run(base: &Run, ledger_variant: &str) -> Run {
+    use dugite_network::protocol::local_tx_submission::encode::encode_apply_tx_err;
+    use dugite_network::TxValidationError;
+    let bytes = encode_apply_tx_err(&TxValidationError::Other("unmapped".into()), 6);
+    let Wire::Failures(failures) = decode_apply_tx_err(&bytes) else {
+        panic!("not an ApplyTxErr");
+    };
+    assert!(failures.iter().all(|f| f.is_generic_fallback()));
+    let mut r = base.clone();
+    r.wire_hex = Some(hex::encode(&bytes));
+    r.ledger_errors = vec![ledger_variant.to_string()];
+    r.verdict = Verdict::Rejected(vec![Named {
+        path: "ConwayMempoolFailure".into(),
+        tags: vec![7],
+        haskell: "ConwayMempoolFailure".into(),
+        ndc: vec![],
+        generic: true,
+        detail: Some("text: \"transaction validation failed\"".into()),
+    }]);
+    r
+}
+
 /// The generic `ConwayMempoolFailure` bytes name nothing, even when the failure they stood in for
 /// is exactly what the fixture expects.
 #[test]
@@ -287,9 +313,10 @@ fn generic_fallback_bytes_are_never_a_match() {
     if !have_corpus("generic_fallback_bytes_are_never_a_match") {
         return;
     }
-    let (fixtures, runs, _) = live();
-    // Fixture 00076 expects InvalidWitnessesUTXOW and dugite answers with the generic fallback.
-    let r = runs.iter().find(|r| r.id == "00076").unwrap();
+    let (_, runs, _) = live();
+    // Any fixture's expectation, answered with the generic fallback.
+    let base = runs.iter().find(|r| r.id == "00076").unwrap();
+    let r = &generic_fallback_run(base, "SomeUnmappedFailure");
     let bytes = hex::decode(r.wire_hex.as_ref().expect("wire bytes recorded")).unwrap();
     let Wire::Failures(failures) = decode_apply_tx_err(&bytes) else {
         panic!("not an ApplyTxErr");
@@ -300,7 +327,6 @@ fn generic_fallback_bytes_are_never_a_match() {
 
     // Synthetic: the same bytes against an expectation of BadInputsUTxO (the name another
     // implementation maps the fallback text to) must not match either.
-    let fixture = fixtures.iter().find(|f| f.id == "00076").unwrap();
     let mut forged = r.clone();
     forged.expected =
         dugite_conformance::node_diversity::ledger_rules::fixture::Expected::Predicate {
@@ -310,7 +336,6 @@ fn generic_fallback_bytes_are_never_a_match() {
     assert!(!forged.matched());
     // The report still carries a schema-valid name that is not the expectation.
     assert_ne!(forged.report_result(), "BadInputsUTxO");
-    let _ = fixture;
     // A rejected run with only a generic failure never has a scenario name.
     let named = Named {
         path: "ConwayMempoolFailure".into(),
@@ -637,7 +662,8 @@ fn a_different_generic_failure_changes_observed_and_snapshot() {
         return;
     }
     let (_, runs, _) = live();
-    let a = runs.iter().find(|r| r.id == "00076").unwrap();
+    let base = runs.iter().find(|r| r.id == "00076").unwrap();
+    let a = &generic_fallback_run(base, "InvalidWitnessSignature");
     assert!(a
         .observed()
         .contains("text: \"transaction validation failed\""));

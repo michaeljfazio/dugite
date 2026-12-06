@@ -1437,7 +1437,6 @@ impl HasWitnessFields for dugite_primitives::transaction::VKeyWitness {
 fn verify_single_witness<W: HasWitnessFields>(
     witness: &W,
     tx_hash_bytes: &[u8],
-    prefix: &str,
 ) -> Option<ValidationError> {
     let vkey = witness.vkey();
     let sig = witness.signature();
@@ -1470,21 +1469,29 @@ fn verify_single_witness<W: HasWitnessFields>(
         "vkey must be exactly 32 bytes at crypto site"
     );
     debug_assert_eq!(sig.len(), 64, "sig must be exactly 64 bytes at crypto site");
-    match dugite_crypto::keys::PaymentVerificationKey::from_bytes(vkey) {
-        Ok(vk) => {
-            if vk.verify(tx_hash_bytes, sig).is_err() {
-                Some(ValidationError::InvalidWitnessSignature(format!(
-                    "{prefix}{:?}",
-                    &vkey[..8]
-                )))
-            } else {
-                None
-            }
-        }
-        Err(_) => Some(ValidationError::InvalidWitnessSignature(format!(
-            "{prefix}{:?}",
-            &vkey[..8.min(vkey.len())]
-        ))),
+    // A key that is not a valid curve point is not a DECODE failure in Haskell
+    // (`rawDeserialiseVerKeyDSIGN` only checks the length); the witness simply
+    // does not verify, so it is reported like a bad signature.
+    let verifies = dugite_crypto::keys::PaymentVerificationKey::from_bytes(vkey)
+        .is_ok_and(|vk| vk.verify(tx_hash_bytes, sig).is_ok());
+    if verifies {
+        None
+    } else {
+        Some(invalid_witness_key(vkey, sig))
+    }
+}
+
+/// The aggregation record for one vkey witness whose signature does not verify
+/// (see [`ValidationError::InvalidWitnessKey`]). `vkey` is exactly 32 bytes
+/// here (`expect_size` ran first).
+fn invalid_witness_key(vkey: &[u8], sig: &[u8]) -> ValidationError {
+    let mut key = [0u8; 32];
+    key.copy_from_slice(vkey);
+    ValidationError::InvalidWitnessKey {
+        vkey: key,
+        sort_key: *dugite_primitives::hash::blake2b_224(vkey).as_bytes(),
+        tiebreak: *dugite_primitives::hash::blake2b_256(sig).as_bytes(),
+        bootstrap: false,
     }
 }
 
@@ -1562,22 +1569,22 @@ fn verify_single_bootstrap_witness(
 
     // Ed25519 verify using the 32-byte public key directly (the chain code is
     // not part of signature verification — only address-root derivation).
-    match dugite_crypto::keys::PaymentVerificationKey::from_bytes(vkey) {
-        Ok(vk) => {
-            if vk.verify(tx_hash_bytes, sig).is_err() {
-                Some(ValidationError::InvalidWitnessSignature(format!(
-                    "bootstrap:sig_invalid:{:02x?}",
-                    &vkey[..4]
-                )))
-            } else {
-                None
-            }
-        }
-        Err(_) => Some(ValidationError::InvalidWitnessSignature(format!(
-            "bootstrap:invalid_scalar:{:02x?}",
-            &vkey[..4]
-        ))),
+    let verifies = dugite_crypto::keys::PaymentVerificationKey::from_bytes(vkey)
+        .is_ok_and(|vk| vk.verify(tx_hash_bytes, sig).is_ok());
+    if verifies {
+        return None;
     }
+    // `Ord BootstrapWitness = comparing bootstrapWitKeyHash`: the Byron address
+    // root the witness rebuilds, from the 64-byte XPub (key || chain code).
+    let xpub: Vec<u8> = vkey.iter().chain(chain_code.iter()).copied().collect();
+    let mut key = [0u8; 32];
+    key.copy_from_slice(vkey);
+    Some(ValidationError::InvalidWitnessKey {
+        vkey: key,
+        sort_key: compute_bootstrap_root(&xpub, &bw.attributes).unwrap_or([0u8; 28]),
+        tiebreak: [0u8; 32],
+        bootstrap: true,
+    })
 }
 
 /// Compute the Byron address root from bootstrap witness fields.
@@ -1795,12 +1802,11 @@ fn verify_bootstrap_witnesses(
 fn verify_witness_signatures<W: HasWitnessFields + Sync>(
     witnesses: &[W],
     tx_hash_bytes: &[u8],
-    prefix: &str,
 ) -> Vec<ValidationError> {
     use rayon::prelude::*;
     witnesses
         .par_iter()
-        .filter_map(|w| verify_single_witness(w, tx_hash_bytes, prefix))
+        .filter_map(|w| verify_single_witness(w, tx_hash_bytes))
         .collect()
 }
 
@@ -1808,11 +1814,10 @@ fn verify_witness_signatures<W: HasWitnessFields + Sync>(
 fn verify_witness_signatures<W: HasWitnessFields>(
     witnesses: &[W],
     tx_hash_bytes: &[u8],
-    prefix: &str,
 ) -> Vec<ValidationError> {
     witnesses
         .iter()
-        .filter_map(|w| verify_single_witness(w, tx_hash_bytes, prefix))
+        .filter_map(|w| verify_single_witness(w, tx_hash_bytes))
         .collect()
 }
 
@@ -3437,7 +3442,6 @@ pub(super) fn run_phase1_rules(
         errors.extend(verify_witness_signatures(
             &tx.witness_set.vkey_witnesses,
             tx_hash_bytes,
-            "",
         ));
         errors.extend(verify_bootstrap_witnesses(
             tx,
@@ -4599,9 +4603,11 @@ mod tests {
         let params = ProtocolParameters::mainnet_defaults();
         let errors = validate_transaction(&tx, &utxo_set, &params, 100, 300, None).unwrap_err();
         assert!(
-            errors
-                .iter()
-                .any(|e| matches!(e, ValidationError::InvalidWitnessSignature(_))),
+            errors.iter().any(|e| matches!(
+                e,
+                ValidationError::InvalidWitnessSignature(_)
+                    | ValidationError::InvalidWitnessKey { .. }
+            )),
             "expected InvalidWitnessSignature, got {errors:?}"
         );
     }
@@ -4646,9 +4652,11 @@ mod tests {
 
     fn assert_invalid_witness(errors: &[ValidationError]) {
         assert!(
-            errors
-                .iter()
-                .any(|e| matches!(e, ValidationError::InvalidWitnessSignature(_))),
+            errors.iter().any(|e| matches!(
+                e,
+                ValidationError::InvalidWitnessSignature(_)
+                    | ValidationError::InvalidWitnessKey { .. }
+            )),
             "expected InvalidWitnessSignature, got {errors:?}"
         );
     }
@@ -7022,9 +7030,11 @@ mod tests {
             .err()
             .unwrap_or_default();
         assert!(
-            errors
-                .iter()
-                .any(|e| matches!(e, ValidationError::InvalidWitnessSignature(_))),
+            errors.iter().any(|e| matches!(
+                e,
+                ValidationError::InvalidWitnessSignature(_)
+                    | ValidationError::InvalidWitnessKey { .. }
+            )),
             "expected InvalidWitnessSignature for bad sig on valid-struct witness, got {errors:?}"
         );
     }
@@ -7327,9 +7337,11 @@ mod tests {
             .err()
             .unwrap_or_default();
         assert!(
-            errors
-                .iter()
-                .any(|e| matches!(e, ValidationError::InvalidWitnessSignature(_))),
+            errors.iter().any(|e| matches!(
+                e,
+                ValidationError::InvalidWitnessSignature(_)
+                    | ValidationError::InvalidWitnessKey { .. }
+            )),
             "expected InvalidWitnessSignature for address-binding mismatch, got {errors:?}"
         );
     }
@@ -7492,9 +7504,11 @@ mod tests {
         tx.witness_set.vkey_witnesses = vec![w];
         let errors = byron_errors(&utxo_set, &tx);
         assert!(
-            errors
-                .iter()
-                .any(|e| matches!(e, ValidationError::InvalidWitnessSignature(_))),
+            errors.iter().any(|e| matches!(
+                e,
+                ValidationError::InvalidWitnessSignature(_)
+                    | ValidationError::InvalidWitnessKey { .. }
+            )),
             "got {errors:?}"
         );
         assert!(missing_input_witness(&errors).is_empty(), "got {errors:?}");

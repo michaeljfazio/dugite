@@ -2242,10 +2242,14 @@ mod tests {
         };
 
         let result = validator.validate_tx(6 /* Conway wire era index */, &tx_bytes);
+        // Haskell's `MissingRedeemers` (UTXOW tag 10) naming the spent input.
         assert!(
             matches!(
-                result,
-                Err(TxValidationError::MissingSpendRedeemer { index: 0 })
+                &result,
+                Err(TxValidationError::MissingRedeemersUTXOW { entries })
+                    if matches!(entries.as_slice(),
+                        [(dugite_network::PlutusPurposeItem::Spending { tx_in }, sh)]
+                            if *tx_in == locked.to_string() && *sh == script_hash.to_hex())
             ),
             "a reference-script-locked spend with no redeemer must be refused for the missing \
              Spend redeemer, got {result:?}"

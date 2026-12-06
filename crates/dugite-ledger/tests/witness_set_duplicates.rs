@@ -428,7 +428,10 @@ fn apply_single_tx_block(
 }
 
 fn is_bad_witness(e: &ValidationError) -> bool {
-    matches!(e, ValidationError::InvalidWitnessSignature(_))
+    matches!(
+        e,
+        ValidationError::InvalidWitnessSignature(_) | ValidationError::InvalidWitnessKey { .. }
+    )
 }
 
 /// `(good, bad)` signatures of `signer` over `hash`.
