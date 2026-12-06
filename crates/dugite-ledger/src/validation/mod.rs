@@ -194,10 +194,19 @@ pub fn reapply_tx_for_mempool(
 
 /// What a Phase-2 verdict depends on besides the transaction and its UTxO: the protocol
 /// version (script-context shapes, `ValidationTagMismatch` gating, language availability) and
-/// the cost models. A Phase-2 result computed under one basis says nothing under another.
+/// the cost models.
+///
+/// Haskell does NOT re-run Phase-2 on every sync. `reapplyValidatedTx`
+/// (`Shelley/API/Mempool.hs:420-438`, cardano-ledger 95b369053f) runs a full `ValidateAll` only
+/// when the major protocol version differs from the transaction's (:428), and otherwise
+/// `ValidateSuchThat (notElem lblStatic)`, which skips Phase-2 because it is `lblStatic`
+/// (`Alonzo/Rules/Utxos.hs:417-418`). A cost-model change is caught there by the NON-static
+/// `checkScriptIntegrityHash` (`Alonzo/Rules/Utxow.hs:382-384`). This basis (major protocol
+/// version AND cost models) is therefore a strict SUPERSET of Haskell's trigger: dugite
+/// re-runs Phase-2 on a cost-model change directly instead of through the integrity hash.
 ///
 /// The mempool keeps the basis it last validated under; when the ledger's changes (an epoch
-/// boundary that enacts a hard fork or a cost-model update), every remaining transaction's
+/// boundary that enacts a hard fork or a cost-model update) every remaining transaction's
 /// Phase-2 result is stale and [`reapply_tx_for_mempool_with_phase2`] must re-run it. An
 /// unknown previous basis counts as changed (see [`Phase2Basis::invalidates`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -220,9 +229,9 @@ impl Phase2Basis {
     /// FAIL CLOSED: with no recorded basis (a fresh process, before its first revalidation) the
     /// answer is "recompute". A transaction admitted before any basis was recorded may have
     /// been evaluated under a protocol version or cost models that have since changed, and
-    /// there is nothing to prove otherwise; Haskell revalidates the whole mempool against the
-    /// new ledger state on every sync. The price is one extra Phase-2 pass at the first
-    /// revalidation after start.
+    /// there is nothing to prove otherwise (Haskell keeps the protocol version with every
+    /// validated transaction, `vtProtocolVersion`; dugite records one basis for the pool).
+    /// The price is one extra Phase-2 pass at the first revalidation after start.
     pub fn invalidates(&self, previous: Option<&Phase2Basis>) -> bool {
         previous != Some(self)
     }
@@ -231,9 +240,9 @@ impl Phase2Basis {
 /// [`reapply_tx_for_mempool`], optionally re-running Phase-2 as well.
 ///
 /// `rerun_phase2` is `true` when [`Phase2Basis::invalidates`] says the protocol version or the
-/// cost models changed since the transaction was admitted: Haskell's `reapplyTx` skips only
-/// the static predicates, and a Phase-2 verdict is not static across a boundary that changes
-/// what a script is evaluated against. Without it a transaction admitted under the old basis
+/// cost models changed since the transaction was admitted. Haskell's `reapplyValidatedTx`
+/// skips the static predicates (Phase-2 among them) unless the major protocol version
+/// changed, where it validates in full again; see [`Phase2Basis`]. Without it a transaction admitted under the old basis
 /// could be forged into a block as `is_valid = true` with a script that now fails.
 #[allow(clippy::too_many_arguments)]
 pub fn reapply_tx_for_mempool_with_phase2(

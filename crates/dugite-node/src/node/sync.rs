@@ -1293,6 +1293,16 @@ impl Node {
                     );
                 }
             }
+            // Every transaction above was validated in FULL (Phase-2 included) against the
+            // rolled-back ledger, so that ledger's basis is the one the mempool now stands on.
+            // Leaving the pre-rollback basis recorded would make a forward block that returns
+            // to it look "unchanged" over transactions admitted under the other.
+            let mut recorded = self
+                .mempool_phase2_basis
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            super::record_phase2_basis(&mut recorded, &ledger.epochs.protocol_params);
+            drop(recorded);
             info!(
                 total = pending_count,
                 revalidated, evicted, "Re-validated mempool txs after rollback"
