@@ -165,6 +165,7 @@ pub(crate) fn check_collateral(
     let has_net_tokens = collateral_multi_asset
         .values()
         .any(|assets: &BTreeMap<AssetName, i128>| assets.values().any(|qty| *qty != 0));
+    let mut non_ada_failure: Option<ValidationError> = None;
     if has_net_tokens {
         // Haskell `validateCollateralContainsNonADA`'s payload,
         // `valueWithNonAda` (oracle-verified against
@@ -183,7 +184,7 @@ pub(crate) fn check_collateral(
                 }
             }
         };
-        errors.push(ValidationError::CollateralHasTokens(value_with_non_ada));
+        non_ada_failure = Some(ValidationError::CollateralHasTokens(value_with_non_ada));
     }
 
     // Effective collateral must be >= ceil(fee * collateral_percentage / 100),
@@ -195,13 +196,27 @@ pub(crate) fn check_collateral(
     // build (no overflow-checks profile) on an attacker-controlled fee
     // (#801), and naturally rejects any negative `effective_collateral`
     // (over-declared collateral_return) regardless of fee, matching Haskell.
-    if 100i128 * effective_collateral
-        < (params.collateral_percentage as i128) * (body.fee.0 as i128)
-    {
-        errors.push(ValidationError::InsufficientCollateral {
+    let insufficient_failure = (100i128 * effective_collateral
+        < (params.collateral_percentage as i128) * (body.fee.0 as i128))
+        .then(|| ValidationError::InsufficientCollateral {
             balance: effective_collateral,
             required: required_collateral(body.fee.0, params.collateral_percentage),
         });
+
+    // The ORDER the two failures are reported in is the era's:
+    //   Alonzo  `validateCollateral` (`Alonzo/Rules/Utxo.hs:325-337`, cardano-ledger
+    //           95b369053f): ScriptsNotPaid, InsufficientCollateral, CollateralContainsNonADA,
+    //           NoCollateralInputs.
+    //   Babbage and later `validateTotalCollateral` (`Babbage/Rules/Utxo.hs:235-253`):
+    //           ScriptsNotPaid, CollateralContainsNonADA, InsufficientCollateral,
+    //           IncorrectTotalCollateralField, NoCollateralInputs.
+    // The reported SET is the same; a client reading the list sees the node's order.
+    if tx.era <= dugite_primitives::era::Era::Alonzo {
+        errors.extend(insufficient_failure);
+        errors.extend(non_ada_failure);
+    } else {
+        errors.extend(non_ada_failure);
+        errors.extend(insufficient_failure);
     }
 
     // If total_collateral is declared, it must match the effective collateral.
@@ -1827,6 +1842,37 @@ mod tests {
                 .any(|e| matches!(e, ValidationError::CollateralHasTokens(_))),
             "expected CollateralHasTokens, got: {errors:?}"
         );
+    }
+
+    /// The collateral failures are reported in the ERA's order. One collateral input
+    /// that is both far too small for the fee and carries a token:
+    ///   Alonzo (`Alonzo/Rules/Utxo.hs:325-337`)   -> InsufficientCollateral, then CollateralHasTokens
+    ///   Babbage+ (`Babbage/Rules/Utxo.hs:235-253`) -> CollateralHasTokens, then InsufficientCollateral
+    #[test]
+    fn collateral_failures_follow_the_eras_order() {
+        use dugite_primitives::era::Era;
+        let col = input(0xC9);
+        let mut utxo = UtxoSet::new();
+        utxo.insert(col.clone(), multi_asset_output(100, [0xBD; 28], 5));
+
+        let order = |era: Era| -> Vec<&'static str> {
+            let mut tx = make_plutus_tx(10_000_000, vec![col.clone()]);
+            tx.era = era;
+            tx.body.fee = Lovelace(10_000_000);
+            let mut errors: Vec<ValidationError> = Vec::new();
+            check_collateral(&tx, &utxo, &default_params(), &mut errors);
+            errors
+                .iter()
+                .filter_map(|e| match e {
+                    ValidationError::InsufficientCollateral { .. } => Some("insufficient"),
+                    ValidationError::CollateralHasTokens(_) => Some("tokens"),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(order(Era::Alonzo), ["insufficient", "tokens"]);
+        assert_eq!(order(Era::Babbage), ["tokens", "insufficient"]);
+        assert_eq!(order(Era::Conway), ["tokens", "insufficient"]);
     }
 
     // -----------------------------------------------------------------------

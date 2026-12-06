@@ -831,6 +831,46 @@ mod tests {
         tx
     }
 
+    /// `feesOK` runs the collateral group only `unless (null redeemers)`
+    /// (`Alonzo/Rules/Utxo.hs:313-314`, `Babbage/Rules/Utxo.hs:208-209`, cardano-ledger
+    /// 95b369053f). A Plutus script in the witness set with NO redeemer therefore gets no
+    /// collateral failure (the transaction is refused for the script, not for collateral);
+    /// the same transaction WITH a redeemer and no collateral inputs does.
+    #[test]
+    fn collateral_group_runs_on_redeemers_not_on_a_plutus_script_alone() {
+        let (utxo_set, input) = make_simple_utxo_set();
+        let params = ProtocolParameters::mainnet_defaults();
+
+        let mut tx = make_simple_tx(input.clone(), 9_800_000, 200_000);
+        tx.witness_set.plutus_v2_scripts.push(vec![0x01]);
+        let errors = validate_transaction(&tx, &utxo_set, &params, 100, 300, None)
+            .expect_err("an unneeded Plutus script is refused");
+        assert!(
+            errors
+                .iter()
+                .any(|e| matches!(e, ValidationError::ExtraneousScriptWitness { .. })),
+            "refused for the extraneous script: {errors:?}"
+        );
+        assert!(
+            !errors.iter().any(|e| matches!(
+                e,
+                ValidationError::NoCollateralInputs
+                    | ValidationError::InsufficientCollateral { .. }
+            )),
+            "no collateral failure without a redeemer: {errors:?}"
+        );
+
+        let tx = make_plutus_tx_with_collateral(input, 9_800_000, 200_000, vec![]);
+        let errors = validate_transaction(&tx, &utxo_set, &params, 100, 300, None)
+            .expect_err("no collateral inputs");
+        assert!(
+            errors
+                .iter()
+                .any(|e| matches!(e, ValidationError::NoCollateralInputs)),
+            "a redeemer brings the collateral group: {errors:?}"
+        );
+    }
+
     #[test]
     fn test_plutus_collateral_valid() {
         let mut utxo_set = UtxoSet::new();
