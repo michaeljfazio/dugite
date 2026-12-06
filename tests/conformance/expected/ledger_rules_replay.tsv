@@ -40,31 +40,6 @@ NEWEPOCH/test_7437	STATE_MISMATCH post=dstate:acct/*,gov:committee/member/*,gov:
 NEWEPOCH/test_7678	STATE_MISMATCH post=dstate:acct/*,gov:committee/member/*,gov:committee/threshold,gov:proposal/*,gov:proposal/order/*,gov:root/committee,gov:vote/*/drep/*,gov:vote/*/pool/*,vstate:dormant_epochs pre=inputs:drep_pulsing_state,inputs:nes_ru #a14b6af483f2	#1132
 NEWEPOCH/test_7726	STATE_MISMATCH post=dstate:acct/*,gov:committee/member/*,gov:committee/threshold,gov:proposal/*,gov:proposal/order/*,gov:root/committee,gov:vote/*/drep/*,gov:vote/*/pool/*,vstate:dormant_epochs pre=inputs:drep_pulsing_state,inputs:nes_ru #a14b6af483f2	#1132
 
-# 23 vector(s), issue -: AGREED_REJECT validator=Phase2CollectError pre=none
-LEDGER/test_7853	AGREED_REJECT validator=Phase2CollectError pre=none #a9f58e4427db	-
-LEDGER/test_7880	AGREED_REJECT validator=Phase2CollectError pre=none #aa12d0520432	-
-LEDGER/test_7885	AGREED_REJECT validator=Phase2CollectError pre=none #aa12d0520432	-
-LEDGER/test_7892	AGREED_REJECT validator=Phase2CollectError pre=none #1e15e83dc1fe	-
-LEDGER/test_7899	AGREED_REJECT validator=Phase2CollectError pre=none #1e15e83dc1fe	-
-LEDGER/test_7903	AGREED_REJECT validator=Phase2CollectError pre=none #ba441afa9048	-
-LEDGER/test_7907	AGREED_REJECT validator=Phase2CollectError pre=none #ba441afa9048	-
-LEDGER/test_7910	AGREED_REJECT validator=Phase2CollectError pre=none #e0a35880f83f	-
-LEDGER/test_7913	AGREED_REJECT validator=Phase2CollectError pre=none #e0a35880f83f	-
-LEDGER/test_7939	AGREED_REJECT validator=Phase2CollectError pre=none #2f25583e10e2	-
-LEDGER/test_7945	AGREED_REJECT validator=Phase2CollectError pre=none #2f25583e10e2	-
-LEDGER/test_7951	AGREED_REJECT validator=Phase2CollectError pre=none #b8c6943afc34	-
-LEDGER/test_7957	AGREED_REJECT validator=Phase2CollectError pre=none #b8c6943afc34	-
-LEDGER/test_7960	AGREED_REJECT validator=Phase2CollectError pre=none #da25a3b1f1a8	-
-LEDGER/test_7963	AGREED_REJECT validator=Phase2CollectError pre=none #da25a3b1f1a8	-
-LEDGER/test_7966	AGREED_REJECT validator=Phase2CollectError pre=none #0ed2ecf7c6ae	-
-LEDGER/test_7969	AGREED_REJECT validator=Phase2CollectError pre=none #0ed2ecf7c6ae	-
-LEDGER/test_7972	AGREED_REJECT validator=Phase2CollectError pre=none #70aac6324438	-
-LEDGER/test_7975	AGREED_REJECT validator=Phase2CollectError pre=none #70aac6324438	-
-LEDGER/test_7981	AGREED_REJECT validator=Phase2CollectError pre=none #3f6ccef8137f	-
-LEDGER/test_7987	AGREED_REJECT validator=Phase2CollectError pre=none #3f6ccef8137f	-
-LEDGER/test_7993	AGREED_REJECT validator=Phase2CollectError pre=none #5803dc9b072a	-
-LEDGER/test_7999	AGREED_REJECT validator=Phase2CollectError pre=none #5803dc9b072a	-
-
 # 19 vector(s), issue #1132: STATE_MISMATCH post=dstate:acct/*,gov:proposal/*,gov:proposal/order/* pre=inputs:drep_pulsing_state,inputs:nes_ru
 NEWEPOCH/test_5000	STATE_MISMATCH post=dstate:acct/*,gov:proposal/*,gov:proposal/order/* pre=inputs:drep_pulsing_state,inputs:nes_ru #37458fa6dd7f	#1132
 NEWEPOCH/test_5008	STATE_MISMATCH post=dstate:acct/*,gov:proposal/*,gov:proposal/order/* pre=inputs:drep_pulsing_state,inputs:nes_ru #c54b600d0ffa	#1132
@@ -85,6 +60,22 @@ NEWEPOCH/test_6529	STATE_MISMATCH post=dstate:acct/*,gov:proposal/*,gov:proposal
 NEWEPOCH/test_6549	STATE_MISMATCH post=dstate:acct/*,gov:proposal/*,gov:proposal/order/* pre=inputs:drep_pulsing_state,inputs:nes_ru #449b8bb1bd78	#1132
 NEWEPOCH/test_6843	STATE_MISMATCH post=dstate:acct/*,gov:proposal/*,gov:proposal/order/* pre=inputs:drep_pulsing_state,inputs:nes_ru #96951f5139db	#1132
 NEWEPOCH/test_6854	STATE_MISMATCH post=dstate:acct/*,gov:proposal/*,gov:proposal/order/* pre=inputs:drep_pulsing_state,inputs:nes_ru #b4c8da482421	#1132
+
+# 14 vector(s), issue -: AGREED_REJECT validator=Phase2CollectError pre=none
+LEDGER/test_7939	AGREED_REJECT validator=Phase2CollectError pre=none #2f25583e10e2	-
+LEDGER/test_7945	AGREED_REJECT validator=Phase2CollectError pre=none #2f25583e10e2	-
+LEDGER/test_7951	AGREED_REJECT validator=Phase2CollectError pre=none #b8c6943afc34	-
+LEDGER/test_7957	AGREED_REJECT validator=Phase2CollectError pre=none #b8c6943afc34	-
+LEDGER/test_7960	AGREED_REJECT validator=Phase2CollectError pre=none #da25a3b1f1a8	-
+LEDGER/test_7963	AGREED_REJECT validator=Phase2CollectError pre=none #da25a3b1f1a8	-
+LEDGER/test_7966	AGREED_REJECT validator=Phase2CollectError pre=none #0ed2ecf7c6ae	-
+LEDGER/test_7969	AGREED_REJECT validator=Phase2CollectError pre=none #0ed2ecf7c6ae	-
+LEDGER/test_7972	AGREED_REJECT validator=Phase2CollectError pre=none #70aac6324438	-
+LEDGER/test_7975	AGREED_REJECT validator=Phase2CollectError pre=none #70aac6324438	-
+LEDGER/test_7981	AGREED_REJECT validator=Phase2CollectError pre=none #3f6ccef8137f	-
+LEDGER/test_7987	AGREED_REJECT validator=Phase2CollectError pre=none #3f6ccef8137f	-
+LEDGER/test_7993	AGREED_REJECT validator=Phase2CollectError pre=none #5803dc9b072a	-
+LEDGER/test_7999	AGREED_REJECT validator=Phase2CollectError pre=none #5803dc9b072a	-
 
 # 12 vector(s), issue #1132: STATE_MISMATCH post=dstate:acct/*,gov:constitution,gov:proposal/*,gov:proposal/order/*,gov:root/constitution,gov:vote/*/cc/*,gov:vote/*/drep/*,vstate:dormant_epochs pre=inputs:drep_pulsing_state,inputs:nes_ru
 NEWEPOCH/test_5385	STATE_MISMATCH post=dstate:acct/*,gov:constitution,gov:proposal/*,gov:proposal/order/*,gov:root/constitution,gov:vote/*/cc/*,gov:vote/*/drep/*,vstate:dormant_epochs pre=inputs:drep_pulsing_state,inputs:nes_ru #64afec336eb5	#1132
@@ -112,6 +103,17 @@ LEDGER/test_6032	AGREED_REJECT validator=MalformedProposal pre=none #03d5e2546cc
 LEDGER/test_6035	AGREED_REJECT validator=MalformedProposal pre=none #c37fced19f67	-
 LEDGER/test_6038	AGREED_REJECT validator=MalformedProposal pre=none #e2b29ee0f297	-
 LEDGER/test_6041	AGREED_REJECT validator=MalformedProposal pre=none #ade76d1b0914	-
+
+# 9 vector(s), issue -: AGREED_REJECT validator=Phase2ContextError pre=none
+LEDGER/test_7853	AGREED_REJECT validator=Phase2ContextError pre=none #29a071b06b09	-
+LEDGER/test_7880	AGREED_REJECT validator=Phase2ContextError pre=none #736cb5c9b6a0	-
+LEDGER/test_7885	AGREED_REJECT validator=Phase2ContextError pre=none #736cb5c9b6a0	-
+LEDGER/test_7892	AGREED_REJECT validator=Phase2ContextError pre=none #fc9e45871296	-
+LEDGER/test_7899	AGREED_REJECT validator=Phase2ContextError pre=none #fc9e45871296	-
+LEDGER/test_7903	AGREED_REJECT validator=Phase2ContextError pre=none #b445ce6a7f33	-
+LEDGER/test_7907	AGREED_REJECT validator=Phase2ContextError pre=none #b445ce6a7f33	-
+LEDGER/test_7910	AGREED_REJECT validator=Phase2ContextError pre=none #ac322af61f70	-
+LEDGER/test_7913	AGREED_REJECT validator=Phase2ContextError pre=none #ac322af61f70	-
 
 # 8 vector(s), issue #1132: STATE_MISMATCH post=dstate:acct/*,gov:constitution,gov:proposal/*,gov:proposal/order/*,gov:root/constitution,gov:vote/*/cc/*,gov:vote/*/drep/* pre=inputs:drep_pulsing_state,inputs:nes_ru
 NEWEPOCH/test_5804	STATE_MISMATCH post=dstate:acct/*,gov:constitution,gov:proposal/*,gov:proposal/order/*,gov:root/constitution,gov:vote/*/cc/*,gov:vote/*/drep/* pre=inputs:drep_pulsing_state,inputs:nes_ru #0e3d828c12c2	#1132

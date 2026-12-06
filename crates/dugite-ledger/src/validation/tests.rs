@@ -669,9 +669,27 @@ mod tests {
         let result = validate_transaction(&tx, &utxo_set, &params, 100, 300, None);
         assert!(result.is_err());
         let errors = result.unwrap_err();
-        assert!(errors
+        // ONE failure carrying both whole `Value`s, tokens included
+        // (`ValueNotConservedUTxO (Mismatch RelEQ Value)`): 100 tokens consumed, 200 produced.
+        let carried: Vec<_> = errors
             .iter()
-            .any(|e| matches!(e, ValidationError::MultiAssetNotConserved { .. })));
+            .filter_map(|e| match e {
+                ValidationError::ValueNotConserved {
+                    consumed, produced, ..
+                } => Some((consumed.clone(), produced.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(carried.len(), 1, "{errors:?}");
+        let qty = |v: &dugite_primitives::value::WideValue| {
+            v.multi_asset
+                .values()
+                .flat_map(|a| a.values())
+                .sum::<u128>()
+        };
+        assert_eq!((qty(&carried[0].0), qty(&carried[0].1)), (100, 200));
+        assert_eq!(carried[0].0.coin, 10_000_000);
+        assert_eq!(carried[0].1.coin, 10_000_000);
     }
 
     #[test]
@@ -987,7 +1005,7 @@ mod tests {
         assert!(
             errors
                 .iter()
-                .any(|e| matches!(e, ValidationError::MultiAssetNotConserved { .. })),
+                .any(|e| matches!(e, ValidationError::ValueNotConserved { .. })),
             "MultiAssetNotConserved must still be reported: {errors:?}"
         );
     }
@@ -1216,7 +1234,7 @@ mod tests {
         let errors = result.unwrap_err();
         assert!(errors
             .iter()
-            .any(|e| matches!(e, ValidationError::ExUnitsExceeded)));
+            .any(|e| matches!(e, ValidationError::ExUnitsExceeded { .. })));
     }
 
     // ---------------------------------------------------------------------------

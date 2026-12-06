@@ -37,6 +37,12 @@ pub enum PlutusError {
     /// Classified exactly like `CollectError` everywhere.
     #[error("Phase-2 collection error (UtxosFailure CollectErrors): ByronTxOutInContext: a Byron-address output ({0}) cannot be translated into a Plutus V1 script context")]
     ByronTxOutInContext(dugite_uplc::phase_two::TxOutSource),
+    /// The typed form of the other Conway context refusals (a V1/V2 context cannot hold
+    /// votes, proposals, a donation, a current-treasury value; a V1 context cannot hold
+    /// an inline datum). Classified exactly like [`Self::CollectError`] everywhere; kept
+    /// apart so the wire encoder can name the constructor.
+    #[error("Phase-2 collection error (UtxosFailure CollectErrors): {0}")]
+    ContextError(dugite_uplc::phase_two::ContextError),
     /// The dugite CEK **panicked** on this script (caught by
     /// `catch_unwind`). NOT a Haskell error class — a Haskell-validated
     /// chain CAN contain scripts that panic dugite's evaluator, so this
@@ -61,6 +67,7 @@ impl PlutusError {
         match self {
             PlutusError::CollectError(_)
             | PlutusError::ByronTxOutInContext(_)
+            | PlutusError::ContextError(_)
             | PlutusError::MissingTxCbor
             | PlutusError::MissingOutputCbor(_) => true,
             // A CEK panic is NOT a Haskell CollectError — it must be
@@ -772,6 +779,13 @@ fn run_single_phase2_eval(
         Err(dugite_uplc::phase_two::PhaseTwoError::ByronTxOutInContext(source)) => {
             Err(PlutusError::ByronTxOutInContext(source))
         }
+        Err(dugite_uplc::phase_two::PhaseTwoError::Context(c)) => Err(PlutusError::ContextError(c)),
+        Err(dugite_uplc::phase_two::PhaseTwoError::TimeTranslationPastHorizon {
+            slot,
+            horizon,
+        }) => Err(PlutusError::ContextError(
+            dugite_uplc::phase_two::ContextError::TimeTranslationPastHorizon { slot, horizon },
+        )),
         Err(e) => {
             let error_msg = match &e {
                 dugite_uplc::phase_two::PhaseTwoError::ScriptEvaluationFailedWithLogs {
@@ -1019,6 +1033,17 @@ pub fn evaluate_plutus_scripts_with_reports(
         Ok(Ok(r)) => r,
         Ok(Err(dugite_uplc::phase_two::PhaseTwoError::ByronTxOutInContext(source))) => {
             return Err(PlutusError::ByronTxOutInContext(source));
+        }
+        Ok(Err(dugite_uplc::phase_two::PhaseTwoError::Context(c))) => {
+            return Err(PlutusError::ContextError(c));
+        }
+        Ok(Err(dugite_uplc::phase_two::PhaseTwoError::TimeTranslationPastHorizon {
+            slot,
+            horizon,
+        })) => {
+            return Err(PlutusError::ContextError(
+                dugite_uplc::phase_two::ContextError::TimeTranslationPastHorizon { slot, horizon },
+            ));
         }
         Ok(Err(e)) => {
             // Same partition as `run_single_phase2_eval` (#733/#734).
@@ -2026,8 +2051,13 @@ pub(crate) mod tests {
             9,
         );
         assert!(
-            matches!(result, Err(PlutusError::CollectError(_))),
-            "past-horizon TTL must be CollectError, got: {result:?}"
+            matches!(
+                &result,
+                Err(PlutusError::ContextError(
+                    dugite_uplc::phase_two::ContextError::TimeTranslationPastHorizon { .. }
+                ))
+            ) && result.as_ref().is_err_and(|e| e.is_collect_error()),
+            "past-horizon TTL must be the typed collect-class context error, got: {result:?}"
         );
 
         // Same tx with the horizon left unbounded (legacy behavior) must
@@ -3937,12 +3967,17 @@ pub(crate) mod tests {
         });
         let result = eval_sequential(&tx, &utxo_set, 9);
         assert!(
-            matches!(&result, Err(PlutusError::CollectError(m)) if m.contains("nline")),
+            matches!(
+                &result,
+                Err(PlutusError::ContextError(
+                    dugite_uplc::phase_two::ContextError::InlineDatumsNotSupported(_)
+                ))
+            ),
             "{result:?}"
         );
         assert!(matches!(
             phase2_admission_error(false, &result),
-            Some(ValidationError::Phase2CollectError(_))
+            Some(ValidationError::Phase2ContextError(_))
         ));
     }
 

@@ -266,8 +266,7 @@
     "ConwayUtxowFailure/UtxoFailure/OutputTooBigUTxO [1, 0, 11] -> OutputTooBigUTxO"
   ],
   "00088": [
-    "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
-    "ledger failures: Phase2CollectError"
+    "ConwayUtxowFailure/UtxoFailure/UtxosFailure/CollectErrors/CollectErrors/BadTranslation/BabbageContextError/TimeTranslationPastHorizon [3, 8, 7] -> OutsideForecast"
   ],
   "00089": [
     "ConwayUtxowFailure/UtxoFailure/OutsideValidityIntervalUTxO [1, 0, 2] -> OutsideValidityIntervalUTxO"
@@ -370,8 +369,7 @@
     "ConwayUtxowFailure/UtxoFailure/ValueNotConservedUTxO [1, 0, 6] -> ValueNotConservedUTxO"
   ],
   "00121": [
-    "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
-    "ledger failures: MultiAssetNotConserved"
+    "ConwayUtxowFailure/UtxoFailure/ValueNotConservedUTxO [1, 0, 6] -> ValueNotConservedUTxO"
   ],
   "00122": [
     "ConwayUtxowFailure/UtxoFailure/ValueNotConservedUTxO [1, 0, 6] -> ValueNotConservedUTxO"
@@ -852,13 +850,11 @@
     "ConwayUtxowFailure/MalformedReferenceScripts [1, 17] -> MalformedReferenceScripts"
   ],
   "00284": [
-    "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
-    "ledger failures: ExUnitsExceeded"
+    "ConwayUtxowFailure/UtxoFailure/ExUnitsTooBigUTxO [1, 0, 14] -> ExUnitsTooBigUTxO"
   ],
   "00285": [
     "ConwayUtxowFailure/UtxoFailure/FeeTooSmallUTxO [1, 0, 5] -> FeeTooSmallUTxO",
-    "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
-    "ledger failures: FeeTooSmall, ExUnitsExceeded"
+    "ConwayUtxowFailure/UtxoFailure/ExUnitsTooBigUTxO [1, 0, 14] -> ExUnitsTooBigUTxO"
   ],
   "00286": [
     "ConwayCertsFailure/CertFailure/DelegFailure/StakeKeyNotRegisteredDELEG [2, 1, 1, 3] -> StakeCredentialInvalidPoolDelegation"
@@ -910,8 +906,7 @@
     "ConwayUtxowFailure/UtxoFailure/ValueNotConservedUTxO [1, 0, 6] -> ValueNotConservedUTxO"
   ],
   "00302": [
-    "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
-    "ledger failures: MultiAssetNotConserved"
+    "ConwayUtxowFailure/UtxoFailure/ValueNotConservedUTxO [1, 0, 6] -> ValueNotConservedUTxO"
   ],
   "00303": [
     "ConwayUtxowFailure/InvalidWitnessesUTXOW [1, 1] -> InvalidWitnessesUTXOW"
@@ -924,40 +919,31 @@
     "ConwayCertsFailure/CertFailure/GovCertFailure/ConwayDRepIncorrectRefund [2, 1, 3, 4] -> IncorrectDepositDRep"
   ],
   "00306": [
-    "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
-    "ledger failures: Phase2CollectError"
+    "ConwayUtxowFailure/UtxoFailure/UtxosFailure/CollectErrors/CollectErrors/BadTranslation/ProposalProceduresFieldNotSupported [3, 13] -> ProposalProceduresFieldNotSupported"
   ],
   "00307": [
-    "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
-    "ledger failures: Phase2CollectError"
+    "ConwayUtxowFailure/UtxoFailure/UtxosFailure/CollectErrors/CollectErrors/BadTranslation/ProposalProceduresFieldNotSupported [3, 13] -> ProposalProceduresFieldNotSupported"
   ],
   "00308": [
-    "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
-    "ledger failures: Phase2CollectError"
+    "ConwayUtxowFailure/UtxoFailure/UtxosFailure/CollectErrors/CollectErrors/BadTranslation/TreasuryDonationFieldNotSupported [3, 14] -> TreasuryDonationFieldNotSupported"
   ],
   "00309": [
-    "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
-    "ledger failures: Phase2CollectError"
+    "ConwayUtxowFailure/UtxoFailure/UtxosFailure/CollectErrors/CollectErrors/BadTranslation/TreasuryDonationFieldNotSupported [3, 14] -> TreasuryDonationFieldNotSupported"
   ],
   "00310": [
-    "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
-    "ledger failures: Phase2CollectError"
+    "ConwayUtxowFailure/UtxoFailure/UtxosFailure/CollectErrors/CollectErrors/BadTranslation/VotingProceduresFieldNotSupported [3, 12] -> VotingProceduresFieldNotSupported"
   ],
   "00311": [
-    "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
-    "ledger failures: Phase2CollectError"
+    "ConwayUtxowFailure/UtxoFailure/UtxosFailure/CollectErrors/CollectErrors/BadTranslation/VotingProceduresFieldNotSupported [3, 12] -> VotingProceduresFieldNotSupported"
   ],
   "00312": [
-    "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
-    "ledger failures: Phase2CollectError"
+    "ConwayUtxowFailure/UtxoFailure/UtxosFailure/CollectErrors/CollectErrors/BadTranslation/CurrentTreasuryFieldNotSupported [3, 11] -> CurrentTreasuryFieldNotSupported"
   ],
   "00313": [
-    "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
-    "ledger failures: Phase2CollectError"
+    "ConwayUtxowFailure/UtxoFailure/UtxosFailure/CollectErrors/CollectErrors/BadTranslation/CurrentTreasuryFieldNotSupported [3, 11] -> CurrentTreasuryFieldNotSupported"
   ],
   "00314": [
-    "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
-    "ledger failures: Phase2CollectError"
+    "ConwayUtxowFailure/UtxoFailure/UtxosFailure/CollectErrors/CollectErrors/BadTranslation/BabbageContextError/InlineDatumsNotSupported [3, 8, 4] -> InlineDatumsNotSupported"
   ],
   "00315": [
     "ConwayUtxowFailure/PPViewHashesDontMatch [1, 13] -> PPViewHashesDontMatch"
@@ -1043,8 +1029,7 @@
     "ConwayUtxowFailure/MalformedReferenceScripts [1, 17] -> MalformedReferenceScripts"
   ],
   "00350": [
-    "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
-    "ledger failures: ExUnitsExceeded"
+    "ConwayUtxowFailure/UtxoFailure/ExUnitsTooBigUTxO [1, 0, 14] -> ExUnitsTooBigUTxO"
   ],
   "00351": [
     "ConwayGovFailure/ConflictingCommitteeUpdate [3, 6] -> ConflictingCommitteeUpdate"
@@ -1053,12 +1038,10 @@
     "ConwayGovFailure/ProposalDepositIncorrect [3, 4] -> ProposalDepositIncorrect"
   ],
   "00353": [
-    "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
-    "ledger failures: Phase2CollectError"
+    "ConwayUtxowFailure/UtxoFailure/UtxosFailure/CollectErrors/CollectErrors/BadTranslation/BabbageContextError/InlineDatumsNotSupported [3, 8, 4] -> InlineDatumsNotSupported"
   ],
   "00354": [
-    "ConwayMempoolFailure [7] -> GENERIC-FALLBACK (text: \"transaction validation failed\")",
-    "ledger failures: Phase2CollectError"
+    "ConwayUtxowFailure/UtxoFailure/UtxosFailure/CollectErrors/CollectErrors/BadTranslation/BabbageContextError/InlineDatumsNotSupported [3, 8, 4] -> InlineDatumsNotSupported"
   ],
   "00355": [
     "ConwayGovFailure/MalformedProposal [3, 1] -> MalformedProposal"

@@ -95,6 +95,17 @@ pub struct Value {
     pub multi_asset: MultiAsset,
 }
 
+/// A `Value` whose quantities are not bounded to `u64`: the ADA and the tokens a
+/// transaction CONSUMES or PRODUCES, summed over many inputs and outputs. Haskell's
+/// quantities are `Integer`s, so a sum can exceed `u64::MAX` and must reach the wire as
+/// a CBOR bignum, not clamped. Only failure payloads use it; ledger state never does.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WideValue {
+    pub coin: u128,
+    /// `PolicyId -> AssetName -> quantity`, no zero quantities.
+    pub multi_asset: BTreeMap<PolicyId, BTreeMap<AssetName, u128>>,
+}
+
 /// Map from PolicyId -> AssetName -> quantity
 pub type MultiAsset = BTreeMap<PolicyId, BTreeMap<AssetName, u64>>;
 

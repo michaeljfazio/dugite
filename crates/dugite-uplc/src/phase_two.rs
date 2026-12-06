@@ -142,6 +142,65 @@ impl std::fmt::Display for TxOutSource {
     }
 }
 
+/// A Conway script-context translation refusal other than a Byron output: the typed
+/// payload of `CollectErrors [BadTranslation (ConwayContextError ..)]`.
+///
+/// The voting and proposal payloads are the transaction's own fields, so they are not
+/// carried here; the admission layer re-reads them from the transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContextError {
+    /// `BabbageContextError (InlineDatumsNotSupported source)`: a PlutusV1 context
+    /// cannot hold an inline datum.
+    InlineDatumsNotSupported(TxOutSource),
+    /// `VotingProceduresFieldNotSupported`: a V1/V2 context cannot hold votes.
+    VotingProceduresFieldNotSupported,
+    /// `ProposalProceduresFieldNotSupported`: a V1/V2 context cannot hold proposals.
+    ProposalProceduresFieldNotSupported,
+    /// `TreasuryDonationFieldNotSupported coin`.
+    TreasuryDonationFieldNotSupported(u64),
+    /// `CurrentTreasuryFieldNotSupported coin`.
+    CurrentTreasuryFieldNotSupported(u64),
+    /// `AlonzoContextError (TimeTranslationPastHorizon text)`: the validity interval
+    /// ends past the era's safe-zone horizon.
+    TimeTranslationPastHorizon { slot: u64, horizon: u64 },
+}
+
+impl std::fmt::Display for ContextError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ContextError::InlineDatumsNotSupported(src) => write!(
+                f,
+                "V1 ScriptContext: an input or output ({src}) carries an inline datum, which V1 \
+                 TxInfo cannot represent (InlineDatumsNotSupported)"
+            ),
+            ContextError::VotingProceduresFieldNotSupported => write!(
+                f,
+                "V1/V2 ScriptContext: tx body carries voting_procedures, which Conway's V1/V2 \
+                 TxInfo cannot represent (VotingProceduresFieldNotSupported)"
+            ),
+            ContextError::ProposalProceduresFieldNotSupported => write!(
+                f,
+                "V1/V2 ScriptContext: tx body carries proposal_procedures, which Conway's V1/V2 \
+                 TxInfo cannot represent (ProposalProceduresFieldNotSupported)"
+            ),
+            ContextError::TreasuryDonationFieldNotSupported(c) => write!(
+                f,
+                "V1/V2 ScriptContext: tx body carries a non-zero treasury donation ({c}), which \
+                 Conway's V1/V2 TxInfo cannot represent (TreasuryDonationFieldNotSupported)"
+            ),
+            ContextError::TimeTranslationPastHorizon { slot, horizon } => write!(
+                f,
+                "time translation past horizon: slot={slot} horizon={horizon}"
+            ),
+            ContextError::CurrentTreasuryFieldNotSupported(c) => write!(
+                f,
+                "V1/V2 ScriptContext: tx body carries a current_treasury_value ({c}), which \
+                 Conway's V1/V2 TxInfo cannot represent (CurrentTreasuryFieldNotSupported)"
+            ),
+        }
+    }
+}
+
 /// All failure modes the phase-2 evaluator can surface to the ledger.
 ///
 /// The taxonomy was inherited from the `aiken-lang/uplc` crate this one
@@ -207,6 +266,9 @@ pub enum PhaseTwoError {
     /// [BadTranslation ..]` failure: it rejects the tx whatever `is_valid` says.
     #[error("ByronTxOutInContext: a Byron-address output ({0}) cannot be translated into a Plutus V1 script context")]
     ByronTxOutInContext(TxOutSource),
+    /// A typed Conway context-translation refusal; see [`ContextError`].
+    #[error("{0}")]
+    Context(ContextError),
 }
 
 impl PhaseTwoError {
@@ -255,7 +317,8 @@ impl PhaseTwoError {
             | PhaseTwoError::MissingDatum { .. }
             | PhaseTwoError::Internal(_)
             | PhaseTwoError::TimeTranslationPastHorizon { .. }
-            | PhaseTwoError::ByronTxOutInContext(_) => false,
+            | PhaseTwoError::ByronTxOutInContext(_)
+            | PhaseTwoError::Context(_) => false,
         }
     }
 }

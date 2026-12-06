@@ -217,6 +217,7 @@ fn is_phase2_outcome_error(e: &ValidationError) -> bool {
             | ValidationError::IsValidTagMismatch { .. }
             | ValidationError::Phase2CollectError(_)
             | ValidationError::Phase2ByronTxOutInContext(_)
+            | ValidationError::Phase2ContextError(_)
             | ValidationError::Phase2NoCostModel { .. }
             | ValidationError::Phase2EvalPanic(_)
     )
@@ -393,6 +394,15 @@ fn reject_or_tolerate_confirmed_tx_errors_with(
             // (`NoCostModel` is fatal in every era that has Plutus, like its
             // string-carried predecessor).
             ValidationError::Phase2NoCostModel { .. } if phase2_collect_fatal_enabled() => {
+                return Err(LedgerError::Phase2CollectErrors {
+                    slot: block.slot().0,
+                    tx_hash: tx.hash.to_hex(),
+                    error: e.to_string(),
+                });
+            }
+            // The typed twin of `Phase2CollectError` for the Conway context refusals:
+            // the same fatality, decided by the same predicate.
+            ValidationError::Phase2ContextError(_) if collect_error_is_block_fatal(block.era) => {
                 return Err(LedgerError::Phase2CollectErrors {
                     slot: block.slot().0,
                     tx_hash: tx.hash.to_hex(),
@@ -2112,6 +2122,7 @@ impl LedgerState {
                                     || matches!(
                                         e,
                                         ValidationError::Phase2CollectError(_)
+                                            | ValidationError::Phase2ContextError(_)
                                             | ValidationError::Phase2NoCostModel { .. }
                                     )
                             });

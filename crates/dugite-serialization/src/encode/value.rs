@@ -32,6 +32,31 @@ pub fn encode_value(value: &Value) -> Vec<u8> {
     }
 }
 
+/// Encode a [`WideValue`] as Haskell encodes a `MaryValue` whose quantities are
+/// `Integer`s: a bare integer when ADA-only, else `[coin, {policy: {asset: qty}}]`, every
+/// quantity in `encodeInteger` form (a plain unsigned up to `u64::MAX`, a tag-2 bignum
+/// above it).
+pub fn encode_wide_value(value: &dugite_primitives::value::WideValue) -> Vec<u8> {
+    let int = |q: u128| encode_plutus_int(&num_bigint::BigInt::from(q));
+    if value.multi_asset.is_empty() {
+        return int(value.coin);
+    }
+    let mut buf = encode_array_header(2);
+    buf.extend(int(value.coin));
+    buf.extend(encode_map_open(value.multi_asset.len()));
+    for (policy_id, assets) in &value.multi_asset {
+        buf.extend(encode_hash28(policy_id));
+        buf.extend(encode_map_open(assets.len()));
+        for (asset_name, qty) in assets {
+            buf.extend(encode_bytes(&asset_name.0));
+            buf.extend(int(*qty));
+        }
+        encode_map_close(&mut buf, assets.len());
+    }
+    encode_map_close(&mut buf, value.multi_asset.len());
+    buf
+}
+
 /// Encode multi-asset map: {policy_id: {asset_name: quantity}}
 ///
 /// Both map levels follow Haskell cardano-ledger-binary `encodeMap`

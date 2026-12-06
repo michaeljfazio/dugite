@@ -83,6 +83,6 @@
   },
   "expected_output": {
     "type": "failure",
-    "errors": ["MultiAssetNotConserved"]
+    "errors": ["ValueNotConserved"]
   }
 }
