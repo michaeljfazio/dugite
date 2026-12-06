@@ -16,6 +16,8 @@ pub enum AddressError {
     Bech32Error(String),
     #[error("Invalid Byron address: {0}")]
     InvalidByronAddress(String),
+    #[error("Left over bytes after the address: {0}")]
+    LeftOverBytes(usize),
 }
 
 /// Cardano address (all types)
@@ -163,8 +165,34 @@ impl ByronAddress {
 }
 
 impl Address {
-    /// Decode an address from raw bytes (Shelley or Byron format)
+    /// Decode an address from raw bytes (Shelley or Byron format), tolerating bytes after a
+    /// Shelley-family address.
+    ///
+    /// This is cardano-ledger's pre-Babbage `fromCborBackwardsBothAddr`
+    /// (`decodeAddrStateLenientT _ True`, `Cardano/Ledger/Address.hs` `95b369053fd3`
+    /// L495-503): the bytes after the address are dropped. From Babbage on (decoder version
+    /// 7) the ledger refuses them; use [`Address::from_bytes_rigorous`] there. A Byron
+    /// address is always the WHOLE buffer, in either form.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, AddressError> {
+        Self::decode_prefix(bytes).map(|(addr, _)| addr)
+    }
+
+    /// Decode an address from raw bytes, refusing any byte after it.
+    ///
+    /// cardano-ledger `95b369053fd3`, `Cardano/Ledger/Address.hs` `fromCborRigorousBothAddr`
+    /// (L479-488) is `decodeAddrStateLenientT isPtrLenient False`, whose `unless isLenient $
+    /// ensureBufIsConsumed "Addr" buf` (L672-673, L678-692) fails with "Left over bytes".
+    /// `fromCborBothAddr` (L455-470) picks it at decoder version >= 7.
+    pub fn from_bytes_rigorous(bytes: &[u8]) -> Result<Self, AddressError> {
+        let (addr, consumed) = Self::decode_prefix(bytes)?;
+        if consumed != bytes.len() {
+            return Err(AddressError::LeftOverBytes(bytes.len() - consumed));
+        }
+        Ok(addr)
+    }
+
+    /// The address at the start of `bytes` and how many bytes it occupies.
+    fn decode_prefix(bytes: &[u8]) -> Result<(Self, usize), AddressError> {
         if bytes.is_empty() {
             return Err(AddressError::TooShort);
         }
@@ -179,7 +207,10 @@ impl Address {
         // header with bit 7 set fails `headerNonShelleyBits` (L555, L663), so
         // `0x83`, `0x80` and the `0b1000` nibble are NOT Byron addresses.
         if header == 0x82 {
-            return Ok(Address::Byron(ByronAddress::from_wire_bytes(bytes)?));
+            return Ok((
+                Address::Byron(ByronAddress::from_wire_bytes(bytes)?),
+                bytes.len(),
+            ));
         }
 
         let addr_type = (header >> 4) & 0x0F;
@@ -194,11 +225,14 @@ impl Address {
                 }
                 let payment = decode_credential(addr_type & 0b01, &bytes[1..29])?;
                 let stake = decode_credential((addr_type >> 1) & 0b01, &bytes[29..57])?;
-                Ok(Address::Base(BaseAddress {
-                    network: network_id,
-                    payment,
-                    stake,
-                }))
+                Ok((
+                    Address::Base(BaseAddress {
+                        network: network_id,
+                        payment,
+                        stake,
+                    }),
+                    57,
+                ))
             }
             // Pointer addresses (types 4-5)
             0b0100..=0b0101 => {
@@ -206,12 +240,15 @@ impl Address {
                     return Err(AddressError::TooShort);
                 }
                 let payment = decode_credential(addr_type & 0b01, &bytes[1..29])?;
-                let (pointer, _) = decode_pointer(&bytes[29..])?;
-                Ok(Address::Pointer(PointerAddress {
-                    network: network_id,
-                    payment,
-                    pointer,
-                }))
+                let (pointer, used) = decode_pointer(&bytes[29..])?;
+                Ok((
+                    Address::Pointer(PointerAddress {
+                        network: network_id,
+                        payment,
+                        pointer,
+                    }),
+                    29 + used,
+                ))
             }
             // Enterprise addresses (types 6-7)
             0b0110..=0b0111 => {
@@ -219,10 +256,13 @@ impl Address {
                     return Err(AddressError::TooShort);
                 }
                 let payment = decode_credential(addr_type & 0b01, &bytes[1..29])?;
-                Ok(Address::Enterprise(EnterpriseAddress {
-                    network: network_id,
-                    payment,
-                }))
+                Ok((
+                    Address::Enterprise(EnterpriseAddress {
+                        network: network_id,
+                        payment,
+                    }),
+                    29,
+                ))
             }
             // Reward addresses (types 14-15)
             0b1110 | 0b1111 => {
@@ -230,10 +270,13 @@ impl Address {
                     return Err(AddressError::TooShort);
                 }
                 let stake = decode_credential(addr_type & 0b01, &bytes[1..29])?;
-                Ok(Address::Reward(RewardAddress {
-                    network: network_id,
-                    stake,
-                }))
+                Ok((
+                    Address::Reward(RewardAddress {
+                        network: network_id,
+                        stake,
+                    }),
+                    29,
+                ))
             }
             _ => Err(AddressError::InvalidHeader(header)),
         }

@@ -601,7 +601,8 @@ fn read_babbage_legacy_output(r: &mut Reader<'_>) -> Result<TransactionOutput, S
     }
 
     let addr_bytes = r.read_bytes_vec()?;
-    let address = Address::from_bytes(&addr_bytes)
+    let address = r
+        .decode_address(&addr_bytes)
         .map_err(|e| SerializationError::InvalidData(format!("babbage output address: {e}")))?;
 
     let value = read_value(r)?;
@@ -673,7 +674,7 @@ fn read_babbage_map_output(r: &mut Reader<'_>) -> Result<TransactionOutput, Seri
         match key {
             0 => {
                 let addr_bytes = r.read_bytes_vec()?;
-                address = Some(Address::from_bytes(&addr_bytes).map_err(|e| {
+                address = Some(r.decode_address(&addr_bytes).map_err(|e| {
                     SerializationError::InvalidData(format!("babbage map output address: {e}"))
                 })?);
             }
@@ -1095,7 +1096,9 @@ pub(crate) fn decode_babbage_tx_standalone(cbor: &[u8]) -> Result<Transaction, S
 pub(crate) fn decode_babbage_tx_output_standalone(
     cbor: &[u8],
 ) -> Result<TransactionOutput, SerializationError> {
-    let mut r = Reader::new(cbor);
+    // Re-decoding an output the ledger already holds: lenient addresses, whatever era it
+    // was created in.
+    let mut r = Reader::new(cbor).with_lenient_addresses();
     let raw = KeepRaw::parse_with(&mut r, read_babbage_tx_output)?;
     let mut output = raw.value;
     output.raw_cbor = Some(raw.raw.to_vec());

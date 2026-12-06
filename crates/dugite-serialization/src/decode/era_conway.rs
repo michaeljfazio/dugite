@@ -62,7 +62,6 @@ use crate::decode::raw::KeepRaw;
 use crate::decode::reader::{decoder_version_for_era, Reader};
 use crate::decode::tree::{read_tree, Frame, Open};
 use crate::error::SerializationError;
-use dugite_primitives::address::Address;
 use dugite_primitives::block::{Block, BlockHeader, OperationalCert, ProtocolVersion, VrfOutput};
 use dugite_primitives::credentials::Credential;
 use dugite_primitives::era::Era;
@@ -1322,7 +1321,8 @@ pub(crate) fn read_legacy_tx_output(
         )));
     }
     let addr_bytes = r.read_bytes_vec()?;
-    let address = Address::from_bytes(&addr_bytes)
+    let address = r
+        .decode_address(&addr_bytes)
         .map_err(|e| SerializationError::InvalidData(format!("output address: {e}")))?;
     let value = read_value(r)?;
     let has_datum_hash = match arr_len {
@@ -1387,7 +1387,8 @@ pub(crate) fn read_map_tx_output(
     let addr_bytes = address_bytes.ok_or_else(|| {
         SerializationError::CborDecode("map tx_out: missing address (key 0)".into())
     })?;
-    let address = Address::from_bytes(&addr_bytes)
+    let address = r
+        .decode_address(&addr_bytes)
         .map_err(|e| SerializationError::InvalidData(format!("map output address: {e}")))?;
     // `requiredFields = [(0, "addr"), (1, "val")]` (`Babbage/TxOut.hs:672-675`).
     let value = value
@@ -3664,7 +3665,9 @@ pub(crate) fn decode_conway_tx_output_standalone(
     cbor: &[u8],
     era: Era,
 ) -> Result<TransactionOutput, SerializationError> {
-    let mut r = Reader::for_era(cbor, era);
+    // Re-decoding an output the ledger already holds: lenient addresses, whatever era it
+    // was created in.
+    let mut r = Reader::for_era(cbor, era).with_lenient_addresses();
     let raw = KeepRaw::parse_with(&mut r, |r| read_babbage_tx_output(r, era))?;
     let mut output = raw.value;
     output.raw_cbor = Some(raw.raw.to_vec());
