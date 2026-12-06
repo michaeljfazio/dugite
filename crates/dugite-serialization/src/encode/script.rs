@@ -327,7 +327,22 @@ pub fn compute_script_data_hash_from_cbor(
 /// Entries are sorted by short-lex order on key bytes:
 /// V2 (0x01, 1 byte) < V3 (0x02, 1 byte) < V1 (0x41 0x00, 2 bytes)
 ///
-/// Only includes cost models for languages actually used in the transaction.
+/// Only includes views for languages actually used in the transaction. A used
+/// language WITHOUT a cost model is still present, with a NULL cost model
+/// (#1518: it used to be skipped, so the hash differed from Haskell's).
+///
+/// cardano-ledger 95b369053fd3 `Alonzo/PParams.hs`:
+/// - L571-572: `costModel = Map.lookup lang (costModelsValid $ pp ^. ppCostModelsL)`,
+///   `costModelEncoding = serialize' version $ maybe encodeNull encodeCostModel costModel`.
+///   A missing model is therefore the single byte `0xf6`.
+/// - L561-564: PlutusV1 is `LangDepView (serialize' (serialize' lang))
+///   (serialize' costModelEncoding)`: the encoding is wrapped in a byte string
+///   once more, so a missing V1 model is `bstr(0xf6)` = `0x41 0xf6`.
+/// - L565-570: PlutusV2/V3 are `LangDepView (serialize' lang) costModelEncoding`,
+///   so a missing model is the bare `0xf6`.
+/// - `Alonzo/Tx.hs` L473 (`mkScriptIntegrity`): `Set.map (getLanguageView pp) langs`
+///   is built for EVERY used language, and L575-583 `encodeLangViews` writes
+///   every one of them. The view is never skipped.
 pub(crate) fn encode_language_views(
     cost_models: &CostModels,
     has_v1: bool,
@@ -337,43 +352,59 @@ pub(crate) fn encode_language_views(
     // Collect (key_bytes, value_bytes) pairs
     let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
 
+    /// `serialize' version encodeNull`.
+    const NULL_VIEW: u8 = 0xf6;
+
     if has_v1 {
-        if let Some(v1) = &cost_models.plutus_v1 {
-            // PlutusV1 key: "double-bagged" — serialize(serialize(0)) = bstr(0x00) = [0x41, 0x00]
-            let key = encode_bytes(&encode_uint(0));
-            // PlutusV1 value: bstr wrapping indefinite-length CBOR array
-            let mut indef_arr = vec![0x9Fu8]; // indefinite-length array start
-            for cost in v1 {
-                indef_arr.extend(encode_int(*cost as i128));
+        // PlutusV1 key: "double-bagged" — serialize(serialize(0)) = bstr(0x00) = [0x41, 0x00]
+        let key = encode_bytes(&encode_uint(0));
+        let value = match &cost_models.plutus_v1 {
+            Some(v1) => {
+                // PlutusV1 value: bstr wrapping indefinite-length CBOR array
+                let mut indef_arr = vec![0x9Fu8]; // indefinite-length array start
+                for cost in v1 {
+                    indef_arr.extend(encode_int(*cost as i128));
+                }
+                indef_arr.push(0xFF); // break
+                encode_bytes(&indef_arr)
             }
-            indef_arr.push(0xFF); // break
-            let value = encode_bytes(&indef_arr);
-            entries.push((key, value));
-        }
+            // Missing model: bstr(serialize' encodeNull) = [0x41, 0xf6].
+            None => encode_bytes(&[NULL_VIEW]),
+        };
+        entries.push((key, value));
     }
     if has_v2 {
-        if let Some(v2) = &cost_models.plutus_v2 {
-            // PlutusV2 key: raw CBOR uint 1
-            let key = encode_uint(1);
-            // PlutusV2 value: definite-length CBOR array (raw, not byte-wrapped)
-            let mut value = encode_array_header(v2.len());
-            for cost in v2 {
-                value.extend(encode_int(*cost as i128));
+        // PlutusV2 key: raw CBOR uint 1
+        let key = encode_uint(1);
+        let value = match &cost_models.plutus_v2 {
+            Some(v2) => {
+                // PlutusV2 value: definite-length CBOR array (raw, not byte-wrapped)
+                let mut value = encode_array_header(v2.len());
+                for cost in v2 {
+                    value.extend(encode_int(*cost as i128));
+                }
+                value
             }
-            entries.push((key, value));
-        }
+            // Missing model: the bare null, not byte-wrapped.
+            None => vec![NULL_VIEW],
+        };
+        entries.push((key, value));
     }
     if has_v3 {
-        if let Some(v3) = &cost_models.plutus_v3 {
-            // PlutusV3 key: raw CBOR uint 2
-            let key = encode_uint(2);
-            // PlutusV3 value: definite-length CBOR array (raw, not byte-wrapped)
-            let mut value = encode_array_header(v3.len());
-            for cost in v3 {
-                value.extend(encode_int(*cost as i128));
+        // PlutusV3 key: raw CBOR uint 2
+        let key = encode_uint(2);
+        let value = match &cost_models.plutus_v3 {
+            Some(v3) => {
+                // PlutusV3 value: definite-length CBOR array (raw, not byte-wrapped)
+                let mut value = encode_array_header(v3.len());
+                for cost in v3 {
+                    value.extend(encode_int(*cost as i128));
+                }
+                value
             }
-            entries.push((key, value));
-        }
+            None => vec![NULL_VIEW],
+        };
+        entries.push((key, value));
     }
 
     if entries.is_empty() {
@@ -984,9 +1015,11 @@ mod tests {
         assert_eq!(cbor[1], 0x01); // V2 first
     }
 
+    /// A used language with no cost model is hashed as a NULL view, never
+    /// skipped (`Alonzo/PParams.hs` L571-572, L561-570). V1 is wrapped in a
+    /// byte string a second time (`0x41 0xf6`); V2/V3 carry the bare `0xf6`.
     #[test]
-    fn language_views_has_flag_without_cost_model_is_noop() {
-        // `has_v1=true` but no cost model → entry is skipped.
+    fn language_views_used_language_without_cost_model_is_a_null_view() {
         let cm = CostModels {
             plutus_v1: None,
             plutus_v2: None,
@@ -994,8 +1027,40 @@ mod tests {
             plutus_v4: None,
             ..Default::default()
         };
-        let cbor = encode_language_views(&cm, true, true, true);
-        assert_eq!(cbor, vec![0xa0]);
+        assert_eq!(
+            encode_language_views(&cm, true, false, false),
+            vec![0xa1, 0x41, 0x00, 0x41, 0xf6]
+        );
+        assert_eq!(
+            encode_language_views(&cm, false, true, false),
+            vec![0xa1, 0x01, 0xf6]
+        );
+        assert_eq!(
+            encode_language_views(&cm, false, false, true),
+            vec![0xa1, 0x02, 0xf6]
+        );
+        // All three, short-lex ordered: V2 < V3 < V1.
+        assert_eq!(
+            encode_language_views(&cm, true, true, true),
+            vec![0xa3, 0x01, 0xf6, 0x02, 0xf6, 0x41, 0x00, 0x41, 0xf6]
+        );
+    }
+
+    /// Only the missing language degrades to null; a present model is encoded
+    /// as before.
+    #[test]
+    fn language_views_mixed_present_and_missing() {
+        let cm = CostModels {
+            plutus_v1: None,
+            plutus_v2: Some(vec![10]),
+            plutus_v3: None,
+            plutus_v4: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            encode_language_views(&cm, true, true, false),
+            vec![0xa2, 0x01, 0x81, 0x0a, 0x41, 0x00, 0x41, 0xf6]
+        );
     }
 
     // ── compute_script_data_hash (in-memory inputs) ─────────────────────────
