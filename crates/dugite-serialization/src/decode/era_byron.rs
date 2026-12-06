@@ -394,9 +394,18 @@ fn read_byron_tx_attributes(r: &mut Reader<'_>) -> Result<Vec<(u8, Vec<u8>)>, Se
 /// Byron Tx format: `[inputs, outputs, attributes]`
 /// `raw_witness_cbor` (the tx's witness vector, original bytes) is kept on the
 /// transaction: the Byron ledger verifies the witnesses from it.
+///
+/// `raw_tx_aux_cbor` is the original bytes of the whole `TxAux`
+/// (`[tx, witnesses]`, array head included). It becomes `Transaction::raw_cbor`:
+/// cardano-ledger rev 95b369053fd3 `Cardano/Chain/UTxO/TxAux.hs` L108-115
+/// annotates the `ATxAux` with exactly that span, and
+/// `UTxO/Validation.hs` L189/L224-225 sizes the transaction (`TxTooLarge`, the
+/// minimum fee) as `BS.length` of it. `raw_body_cbor` stays the `Tx` alone,
+/// which is what the transaction id and the witness signatures cover.
 fn decode_byron_tx(
     raw_tx_cbor: &[u8],
     raw_witness_cbor: &[u8],
+    raw_tx_aux_cbor: &[u8],
 ) -> Result<Transaction, SerializationError> {
     let mut r = Reader::new(raw_tx_cbor);
 
@@ -484,7 +493,7 @@ fn decode_byron_tx(
         },
         is_valid: true,
         auxiliary_data: None,
-        raw_cbor: Some(raw_tx_cbor.to_vec()),
+        raw_cbor: Some(raw_tx_aux_cbor.to_vec()),
         raw_body_cbor: Some(raw_tx_cbor.to_vec()),
         raw_witness_cbor: Some(raw_witness_cbor.to_vec()),
     })
@@ -1065,6 +1074,7 @@ pub fn decode_byron_main_block(
     let mut witnesses_buf: Vec<u8> = vec![0x9f];
     let transactions = read_byron_list(&mut r, "tx payload", |r| {
         // TxPayload = [tx, witness]
+        let tx_aux_start = r.position();
         let tp_arr = r.read_array_header()?;
         if !matches!(tp_arr, Some(2)) {
             return Err(SerializationError::CborDecode(format!(
@@ -1079,9 +1089,10 @@ pub fn decode_byron_main_block(
         let witness_start = r.position();
         r.skip()?;
         let raw_witness = r.slice_from(witness_start);
+        let raw_tx_aux = r.slice_from(tx_aux_start);
         merkle_leaves.push(byron_merkle_leaf(raw_tx));
         witnesses_buf.extend_from_slice(raw_witness);
-        decode_byron_tx(raw_tx, raw_witness)
+        decode_byron_tx(raw_tx, raw_witness, raw_tx_aux)
     })?;
     witnesses_buf.push(0xff);
     let tx_count = transactions.len() as u64;
@@ -1375,8 +1386,10 @@ pub(crate) fn decode_byron_tx_standalone(cbor: &[u8]) -> Result<Transaction, Ser
     // The nested payload is decoded with `decodeFull`: nothing may follow the
     // `[tx, witnesses]` array inside the byte string.
     inner_r.expect_full("byron transaction payload")?;
+    // The `ATxAux` annotation: from the array head to the end of the witnesses.
+    let raw_tx_aux = inner_bytes[..inner_r.position()].to_vec();
 
-    decode_byron_tx(&raw_tx, &raw_witness)
+    decode_byron_tx(&raw_tx, &raw_witness, &raw_tx_aux)
 }
 
 // ============================================================================
@@ -1902,7 +1915,7 @@ mod tests {
     fn decode_byron_tx_rejects_wrong_arity() {
         // array(2) instead of array(3)
         let tx_cbor = cbor_arr2(&cbor_indef_arr0(), &cbor_indef_arr0());
-        let err = decode_byron_tx(&tx_cbor, &[]).unwrap_err();
+        let err = decode_byron_tx(&tx_cbor, &[], &[]).unwrap_err();
         let SerializationError::CborDecode(msg) = err else {
             panic!("expected CborDecode");
         };
@@ -1913,7 +1926,7 @@ mod tests {
     fn decode_byron_tx_rejects_indefinite_outer() {
         // array(indef) for the tx body — must be definite array(3).
         let tx_cbor = vec![0x9f, 0xff];
-        assert!(decode_byron_tx(&tx_cbor, &[]).is_err());
+        assert!(decode_byron_tx(&tx_cbor, &[], &[]).is_err());
     }
 
     /// `decodeNonEmptyList`: `txInputs` and `txOutputs` are `NonEmpty`.
@@ -1921,7 +1934,7 @@ mod tests {
     fn decode_byron_tx_empty_inputs_or_outputs_is_refused() {
         // [[], [], {}] with indefinite empties
         let tx_cbor = cbor_arr3(&cbor_indef_arr0(), &cbor_indef_arr0(), &cbor_map0());
-        let err = decode_byron_tx(&tx_cbor, &[]).unwrap_err().to_string();
+        let err = decode_byron_tx(&tx_cbor, &[], &[]).unwrap_err().to_string();
         assert!(err.contains("decodeNonEmptyList"), "{err}");
     }
 
@@ -1929,7 +1942,7 @@ mod tests {
     #[test]
     fn decode_byron_tx_refuses_definite_input_and_output_lists() {
         let canon = byron_tx_paying(&hex::decode(REAL_ADDR_HEX).unwrap());
-        decode_byron_tx(&canon, &[]).expect("indefinite lists decode");
+        decode_byron_tx(&canon, &[], &[]).expect("indefinite lists decode");
         // `83 9f <input> ff 9f <output> ff a0`  ->  definite `81` heads.
         let definite_inputs = {
             let mut t = canon.clone();
@@ -1938,7 +1951,7 @@ mod tests {
             t[1] = 0x81;
             t
         };
-        let err = decode_byron_tx(&definite_inputs, &[])
+        let err = decode_byron_tx(&definite_inputs, &[], &[])
             .unwrap_err()
             .to_string();
         assert!(
@@ -1954,7 +1967,7 @@ mod tests {
             t[outs] = 0x81;
             t
         };
-        let err = decode_byron_tx(&definite_outputs, &[])
+        let err = decode_byron_tx(&definite_outputs, &[], &[])
             .unwrap_err()
             .to_string();
         assert!(
@@ -2155,9 +2168,9 @@ mod tests {
     #[test]
     fn byron_tx_with_wide_address_has_the_canonical_transactions_id() {
         let wide_bytes = byron_tx_paying(&wide_head_addr());
-        let wide = decode_byron_tx(&wide_bytes, &[]).unwrap();
+        let wide = decode_byron_tx(&wide_bytes, &[], &[]).unwrap();
         let canon_bytes = byron_tx_paying(&hex::decode(REAL_ADDR_HEX).unwrap());
-        let canon = decode_byron_tx(&canon_bytes, &[]).unwrap();
+        let canon = decode_byron_tx(&canon_bytes, &[], &[]).unwrap();
         assert_eq!(wide.hash, canon.hash);
         assert_eq!(
             canon.hash,
@@ -2166,7 +2179,7 @@ mod tests {
         );
         assert_ne!(wide.hash, blake2b_256(&wide_bytes));
         // The block's own bytes are what is sized and kept.
-        assert_eq!(wide.raw_cbor.as_deref(), Some(&wide_bytes[..]));
+        assert_eq!(wide.raw_body_cbor.as_deref(), Some(&wide_bytes[..]));
     }
 
     // ── decode_byron_tx_standalone ────────────────────────────────────────

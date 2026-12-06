@@ -71,6 +71,57 @@ pub enum ByronError {
     /// (upstream: the block fails to decode).
     #[error("Byron witness vector does not decode: {0}")]
     WitnessDecode(String),
+
+    /// `TxValidationTxTooLarge txSize maxTxSize`: the whole `TxAux` (body AND
+    /// witnesses) is longer than the adopted `maxTxSize`.
+    #[error("TxValidationTxTooLarge: TxAux is {size} bytes, adopted maxTxSize is {max}")]
+    TxTooLarge { size: u64, max: u64 },
+
+    /// A decoded Byron transaction always carries the bytes of its `TxAux`
+    /// (`Transaction::raw_cbor`); without them the size rules cannot be applied.
+    #[error("Byron transaction carries no TxAux bytes, so TxTooLarge and the minimum fee cannot be checked")]
+    MissingTxAuxBytes,
+
+    /// `txOutputs :: NonEmpty TxOut` (`UTxO/Tx.hs`): an empty output list does
+    /// not decode.
+    #[error("Byron transaction has no outputs")]
+    NoOutputs,
+
+    /// `LovelaceTooLarge`: an output value, or a balance, above `maxLovelaceVal`
+    /// (45e15) — `Lovelace`'s decoder and `integerToLovelace` both refuse it.
+    #[error("TxValidationLovelaceError {context}: {value} lovelace exceeds the maximum 45000000000000000")]
+    LovelaceTooLarge { context: &'static str, value: u128 },
+
+    /// `TxValidationUnknownAttributes`: the transaction's unknown attributes
+    /// total 128 bytes or more (`unknownAttributesLength (txAttributes tx) < 128`).
+    #[error("TxValidationUnknownAttributes: unknown transaction attributes total {len} bytes (limit 127)")]
+    TxAttributesTooLarge { len: usize },
+
+    /// The transaction attributes are not a `Map Word8 ByteString`
+    /// (`decCBORAttributes`), so upstream fails to decode the block.
+    #[error("Byron transaction attributes do not decode as a map of byte strings")]
+    TxAttributesUndecodable,
+
+    /// An output address that is not a well-formed Byron address. Upstream fails
+    /// to decode the block; the node's decoder refuses it too, so only an
+    /// in-memory transaction can reach this.
+    #[error("Byron output {index} carries an address that does not decode")]
+    OutputAddressUndecodable { index: usize },
+
+    /// `TxValidationUnknownAddressAttributes`: an output address's unknown
+    /// attributes total 128 bytes or more (`validateTxOutNM`).
+    #[error("TxValidationUnknownAddressAttributes: output {index} address has {len} bytes of unknown attributes (limit 127)")]
+    OutputAddressAttributesTooLarge { index: usize, len: usize },
+
+    /// `TxValidationNetworkMagicMismatch expected actual`: an output address is
+    /// not on this network (`NetworkMainOrStage` is `None`, `NetworkTestnet m`
+    /// is `Some(m)`).
+    #[error("TxValidationNetworkMagicMismatch: output {index} address network magic is {actual:?}, expected {expected:?}")]
+    OutputNetworkMagicMismatch {
+        index: usize,
+        expected: Option<u32>,
+        actual: Option<u32>,
+    },
 }
 
 /// Byron fee policy: `minFee = a + ceiling(size * b)`.
@@ -161,18 +212,109 @@ pub struct ByronTxEffect {
     pub fee: Lovelace,
 }
 
+/// The protocol magic of Cardano mainnet. Mainnet's `RequiresNetworkMagic` is
+/// `RequiresNoMagic`; every other network the node runs (preprod, the retired
+/// testnets) is `RequiresMagic`.
+pub const MAINNET_PROTOCOL_MAGIC: u64 = 764_824_073;
+
+/// `maxLovelaceVal` (`Cardano/Chain/Common/Lovelace.hs` L179-180).
+const MAX_LOVELACE: u128 = 45_000_000_000_000_000;
+
+/// Upper bound (exclusive) on `unknownAttributesLength`, for the transaction's
+/// own attributes and for each output address (`UTxO/Validation.hs` L248-251
+/// and L286-290).
+const MAX_UNKNOWN_ATTRIBUTES_LEN: usize = 128;
+
+/// `Cardano.Chain.UTxO.Validation.Environment`: what `validateTxAux` and
+/// `validateTx` read besides the UTxO.
+#[derive(Debug, Clone, Copy)]
+pub struct ByronTxEnv {
+    /// `ppTxFeePolicy` of the ADOPTED protocol parameters.
+    pub fee_policy: ByronFeePolicy,
+    /// `ppMaxTxSize` of the ADOPTED protocol parameters.
+    pub max_tx_size: u64,
+    /// The network's protocol magic. `Some` selects `makeNetworkMagic` for the
+    /// output-address check; `None` skips that one comparison (the `EraRules`
+    /// trait path, which no block application uses, has no genesis to read it
+    /// from). [`apply_byron_block`] sets it.
+    pub protocol_magic: Option<u64>,
+}
+
+impl ByronTxEnv {
+    /// The environment for a ledger whose adopted Byron parameters are `params`.
+    /// `protocol_magic` is filled in by [`apply_byron_block`].
+    pub fn from_adopted(params: &ByronProtocolParameters) -> Self {
+        let (summand, (mult_num, mult_den)) = params.tx_fee_policy;
+        ByronTxEnv {
+            fee_policy: ByronFeePolicy {
+                summand,
+                mult_num,
+                mult_den,
+            },
+            max_tx_size: params.max_tx_size,
+            protocol_magic: None,
+        }
+    }
+
+    /// `makeNetworkMagic` (`Cardano/Chain/Common/NetworkMagic.hs` L80-83):
+    /// `NetworkMainOrStage` (`None`) for `RequiresNoMagic`, `NetworkTestnet m`
+    /// (`Some(m)`) for `RequiresMagic`.
+    fn expected_network_magic(&self) -> Option<Option<u32>> {
+        let magic = self.protocol_magic?;
+        if magic == MAINNET_PROTOCOL_MAGIC {
+            Some(None)
+        } else {
+            Some(Some(magic as u32))
+        }
+    }
+}
+
+/// `unknownAttributesLength (txAttributes tx)` for a `Tx` (`Attributes ()`:
+/// no key is interpreted, so every entry of the `Map Word8 ByteString` is
+/// unparsed and counts by its byte-string content length), read from the
+/// transaction's original `[inputs, outputs, attributes]` bytes.
+fn tx_unknown_attributes_length(raw_tx: &[u8]) -> Option<usize> {
+    let mut d = minicbor::Decoder::new(raw_tx);
+    if d.array().ok()? != Some(3) {
+        return None;
+    }
+    d.skip().ok()?;
+    d.skip().ok()?;
+    let n = d.map().ok()??;
+    let mut entries: BTreeMap<u8, usize> = BTreeMap::new();
+    for _ in 0..n {
+        let key = d.u8().ok()?;
+        let value = d.bytes().ok()?;
+        entries.insert(key, value.len());
+    }
+    (d.position() == raw_tx.len()).then(|| entries.values().sum())
+}
+
 /// Validate a single Byron-era transaction against the current UTxO set.
 ///
 /// Returns a [`ByronTxEffect`] describing the state changes on success, or a
 /// [`ByronError`] describing the first violation found.
 ///
-/// # Byron UTxO rules validated here
+/// cardano-ledger rev 95b369053fd3, `Cardano/Chain/UTxO/Validation.hs`:
 ///
-/// 1. **At least one input** — structurally required by the Byron spec.
-/// 2. **All inputs exist** — every `TxIn` must resolve to a UTxO entry.
-/// 3. **No multi-asset outputs** — Byron outputs must be ADA-only.
-/// 4. **Value conservation** — `sum(input values) == sum(output values) + fee`.
-/// 5. **Minimum fee** — `fee >= fee_policy.min_fee(tx_size_bytes)`.
+/// * `validateTxAux` (L183-234), which sees the WHOLE `TxAux` (body and
+///   witnesses): `txSize <= maxTxSize` (`TxValidationTxTooLarge`), then
+///   `minFee <= fee` where `minFee` is `0` if every spent output is at a redeem
+///   address and `calculateTxSizeLinear feePolicy txSize` otherwise, and
+///   `fee = balance (spent outputs) - balance (created outputs)`.
+///   `txSize = BS.length txBytes` (L225), `txBytes` the `ATxAux` annotation
+///   (`TxAux.hs` L108-115): [`Transaction::raw_cbor`].
+///   The spent outputs are `S.fromList (txInputs tx) <| utxo` (L227): a
+///   repeated input counts ONCE.
+/// * `validateTx` (L241-260): the transaction's unknown attributes total under
+///   128 bytes, every output passes `validateTxOutNM` (L280-295: the address's
+///   unknown attributes total under 128 bytes and its network magic is the
+///   network's), and every input is in the UTxO.
+/// * `Tx`/`TxOut` decoders (`UTxO/Tx.hs` L110-113, L216-219; `Lovelace.hs`
+///   L107-112): inputs and outputs are `NonEmpty`, an output value is at most
+///   `maxLovelaceVal`.
+///
+/// Witness verification (`validateWitness`) is `byron_witness`'s.
 ///
 /// # Missing inputs during bootstrap
 ///
@@ -183,28 +325,35 @@ pub struct ByronTxEffect {
 pub fn validate_byron_tx<F>(
     tx: &Transaction,
     mut lookup_utxo: F,
-    fee_policy: ByronFeePolicy,
-    tx_size_bytes: u64,
+    env: ByronTxEnv,
 ) -> Result<ByronTxEffect, ByronError>
 where
     F: FnMut(&TransactionInput) -> Option<TransactionOutput>,
 {
-    // Rule 1: must have at least one input
+    // `txInputs :: NonEmpty TxIn`, `txOutputs :: NonEmpty TxOut`.
     if tx.body.inputs.is_empty() {
         return Err(ByronError::NoInputs);
     }
+    if tx.body.outputs.is_empty() {
+        return Err(ByronError::NoOutputs);
+    }
 
-    // Rule 2: resolve all inputs and accumulate their ADA value.
+    // Resolve the DISTINCT inputs (`S.fromList (txInputs tx) <| utxo`) and sum
+    // their ADA.
     //
     // Also track whether EVERY consumed UTxO is at a Byron redeem (AVVM)
     // address — Haskell `isRedeemUTxO`. When true, the minimum fee is 0
     // (validateTxAux: `if isRedeemUTxO inputUTxO then mkKnownLovelace @0`),
     // so AVVM voucher-redemption txs (which sweep the full balance with no
     // fee) validate with fee == 0.
-    let mut input_sum: u64 = 0;
+    let mut input_sum: u128 = 0;
     let mut all_inputs_redeem = true;
-    let mut consumed = Vec::with_capacity(tx.body.inputs.len());
+    let mut consumed: Vec<TransactionInput> = Vec::with_capacity(tx.body.inputs.len());
+    let mut seen_inputs = std::collections::HashSet::with_capacity(tx.body.inputs.len());
     for input in &tx.body.inputs {
+        if !seen_inputs.insert(input) {
+            continue;
+        }
         let output = lookup_utxo(input).ok_or_else(|| {
             ByronError::InputNotFound(format!("{}#{}", input.transaction_id.to_hex(), input.index))
         })?;
@@ -216,9 +365,7 @@ where
         // entries (theoretically impossible in Byron but we are defensive) are ignored
         // for the purposes of value conservation — the multi-asset check on outputs
         // (Rule 3) will reject such transactions before they can steal value.
-        input_sum = input_sum
-            .checked_add(output.value.coin.0)
-            .ok_or(ByronError::ValueOverflow)?;
+        input_sum += u128::from(output.value.coin.0);
         consumed.push(input.clone());
     }
 
@@ -227,21 +374,58 @@ where
         if !output.value.multi_asset.is_empty() {
             return Err(ByronError::MultiAssetInOutput);
         }
+        // `DecCBOR Lovelace` (`mkLovelace`): at most `maxLovelaceVal`.
+        if u128::from(output.value.coin.0) > MAX_LOVELACE {
+            return Err(ByronError::LovelaceTooLarge {
+                context: "Output",
+                value: u128::from(output.value.coin.0),
+            });
+        }
     }
 
     // Accumulate output value and build produced list
-    let mut output_sum: u64 = 0;
+    let mut output_sum: u128 = 0;
     let mut produced = Vec::with_capacity(tx.body.outputs.len());
     for (idx, output) in tx.body.outputs.iter().enumerate() {
-        output_sum = output_sum
-            .checked_add(output.value.coin.0)
-            .ok_or(ByronError::ValueOverflow)?;
+        output_sum += u128::from(output.value.coin.0);
         let out_input = TransactionInput {
             transaction_id: tx.hash,
             index: idx as u32,
         };
         produced.push((out_input, output.clone()));
     }
+
+    // `validateTxAux`: the size of the WHOLE `TxAux`, from its original bytes.
+    let tx_size_bytes = tx
+        .raw_cbor
+        .as_ref()
+        .map(|b| b.len() as u64)
+        .ok_or(ByronError::MissingTxAuxBytes)?;
+    if tx_size_bytes > env.max_tx_size {
+        tracing::warn!(
+            tx = %tx.hash.to_hex(),
+            tx_size_bytes,
+            max_tx_size = env.max_tx_size,
+            "Byron tx rejected: TxValidationTxTooLarge"
+        );
+        return Err(ByronError::TxTooLarge {
+            size: tx_size_bytes,
+            max: env.max_tx_size,
+        });
+    }
+
+    // Both balances are `Lovelace`s (`balance` -> `sumLovelace` ->
+    // `integerToLovelace`): above `maxLovelaceVal` is an error.
+    for (context, sum) in [("Output Balance", output_sum), ("Input Balance", input_sum)] {
+        if sum > MAX_LOVELACE {
+            return Err(ByronError::LovelaceTooLarge {
+                context,
+                value: sum,
+            });
+        }
+    }
+    // Only the sums' bounds above make these narrowing casts exact.
+    let (input_sum, output_sum) = (input_sum as u64, output_sum as u64);
 
     // Rule 4 + fee: the Byron fee is IMPLICIT — `inputs - outputs`. Byron
     // transactions carry NO explicit fee field on the wire, so `tx.body.fee`
@@ -262,7 +446,7 @@ where
     let min_fee = if all_inputs_redeem {
         0
     } else {
-        fee_policy
+        env.fee_policy
             .min_fee(tx_size_bytes)
             .ok_or(ByronError::ValueOverflow)?
     };
@@ -274,12 +458,66 @@ where
             fee,
             min_fee,
             tx_size_bytes,
-            "Byron min-fee check failed — diagnostic (input/output sums)"
+            "Byron tx rejected: TxValidationFeeTooSmall"
         );
         return Err(ByronError::FeeTooSmall {
             minimum: min_fee,
             actual: fee,
         });
+    }
+
+    // `validateTx`: the transaction's own attributes ...
+    if let Some(raw_tx) = tx.raw_body_cbor.as_deref() {
+        let len =
+            tx_unknown_attributes_length(raw_tx).ok_or(ByronError::TxAttributesUndecodable)?;
+        if len >= MAX_UNKNOWN_ATTRIBUTES_LEN {
+            tracing::warn!(
+                tx = %tx.hash.to_hex(),
+                len,
+                "Byron tx rejected: TxValidationUnknownAttributes"
+            );
+            return Err(ByronError::TxAttributesTooLarge { len });
+        }
+    }
+    // ... and each output's address (`validateTxOutNM`).
+    let expected_magic = env.expected_network_magic();
+    for (index, output) in tx.body.outputs.iter().enumerate() {
+        let payload = match &output.address {
+            dugite_primitives::address::Address::Byron(b) => b.decode(),
+            _ => None,
+        }
+        .ok_or(ByronError::OutputAddressUndecodable { index })?;
+        let len = payload
+            .unknown_attributes_length()
+            .ok_or(ByronError::OutputAddressUndecodable { index })?;
+        if len >= MAX_UNKNOWN_ATTRIBUTES_LEN {
+            tracing::warn!(
+                tx = %tx.hash.to_hex(),
+                index,
+                len,
+                "Byron tx rejected: TxValidationUnknownAddressAttributes"
+            );
+            return Err(ByronError::OutputAddressAttributesTooLarge { index, len });
+        }
+        if let Some(expected) = expected_magic {
+            let actual = payload
+                .network_magic()
+                .ok_or(ByronError::OutputAddressUndecodable { index })?;
+            if actual != expected {
+                tracing::warn!(
+                    tx = %tx.hash.to_hex(),
+                    index,
+                    ?expected,
+                    ?actual,
+                    "Byron tx rejected: TxValidationNetworkMagicMismatch"
+                );
+                return Err(ByronError::OutputNetworkMagicMismatch {
+                    index,
+                    expected,
+                    actual,
+                });
+            }
+        }
     }
 
     Ok(ByronTxEffect {
@@ -371,7 +609,7 @@ impl Default for ByronBlockEffect {
 /// iteration of the loop in the caller.
 pub fn apply_byron_block<FLookup>(
     transactions: &[Transaction],
-    fee_policy: ByronFeePolicy,
+    env: ByronTxEnv,
     slot: u64,
     mode: ByronApplyMode,
     protocol_magic: u64,
@@ -381,14 +619,14 @@ where
     FLookup: FnMut(&TransactionInput) -> Option<TransactionOutput>,
 {
     let mut effect = ByronBlockEffect::default();
+    // The network's protocol magic drives both the witness signatures and the
+    // output-address network check.
+    let env = ByronTxEnv {
+        protocol_magic: Some(protocol_magic),
+        ..env
+    };
 
     for tx in transactions {
-        // Derive serialized transaction size for fee calculation.
-        // We use raw_cbor bytes when available (exact on-wire size).
-        // Fall back to 0 when absent, making the minimum-fee check lenient —
-        // acceptable in ApplyOnly mode where the block is already confirmed.
-        let tx_size_bytes = tx.raw_cbor.as_ref().map_or(0, |b| b.len() as u64);
-
         match mode {
             ByronApplyMode::ValidateAll => {
                 // Strict mode: validate all Byron rules; reject on any violation.
@@ -408,12 +646,13 @@ where
                     tx_hash: tx.hash.to_hex(),
                     reason,
                 })?;
-                let tx_effect = validate_byron_tx(tx, &mut lookup_utxo, fee_policy, tx_size_bytes)
-                    .map_err(|reason| ByronBlockError {
+                let tx_effect = validate_byron_tx(tx, &mut lookup_utxo, env).map_err(|reason| {
+                    ByronBlockError {
                         slot,
                         tx_hash: tx.hash.to_hex(),
                         reason,
-                    })?;
+                    }
+                })?;
 
                 effect.spent.extend(tx_effect.consumed);
                 effect.created.extend(tx_effect.produced);
@@ -511,32 +750,27 @@ impl EraRules for ByronRules {
         _gov: &mut GovSubState,
         _epochs: &mut EpochSubState,
     ) -> Result<UtxoDiff, LedgerError> {
-        // Byron fee policy is a network-wide genesis constant (a + ceiling(size*b),
-        // b an exact rational). It is NOT the Shelley integer projection carried in
-        // `ctx.params.min_fee_a/b`. See `ByronFeePolicy` for the Haskell cross-ref.
-        let fee_policy = ByronFeePolicy::canonical();
-
-        // NOTE: Haskell sizes the full `ATxAux` (tx body + witnesses); dugite's
-        // `raw_cbor` is the tx body only, so this is a (lenient) lower bound on the
-        // true size. Real historical blocks always pay >= the true minimum, so this
-        // never falsely rejects; full-ATxAux sizing is tracked for byte-exact parity.
-        let tx_size_bytes = tx.raw_cbor.as_ref().map_or(0, |b| b.len() as u64);
+        // This trait path is not what block application runs (that is
+        // `apply_byron_block`, fed the ADOPTED parameters of the ledger's
+        // `ByronSubState`). It has no Byron parameter state, so it uses the
+        // genesis constants shared by mainnet, preprod and preview and leaves
+        // `maxTxSize` and the output network check to the real path.
+        let env = ByronTxEnv {
+            fee_policy: ByronFeePolicy::canonical(),
+            max_tx_size: u64::MAX,
+            protocol_magic: None,
+        };
         let mut diff = UtxoDiff::new();
 
         match mode {
             BlockValidationMode::ValidateAll => {
                 // Full validation: delegate to validate_byron_tx
-                let effect = validate_byron_tx(
-                    tx,
-                    |input| utxo.utxo_set.lookup(input),
-                    fee_policy,
-                    tx_size_bytes,
-                )
-                .map_err(|e| LedgerError::BlockTxValidationFailed {
-                    slot: ctx.current_slot,
-                    tx_hash: tx.hash.to_hex(),
-                    errors: e.to_string(),
-                })?;
+                let effect = validate_byron_tx(tx, |input| utxo.utxo_set.lookup(input), env)
+                    .map_err(|e| LedgerError::BlockTxValidationFailed {
+                        slot: ctx.current_slot,
+                        tx_hash: tx.hash.to_hex(),
+                        errors: e.to_string(),
+                    })?;
 
                 // Apply UTxO changes
                 for input in &effect.consumed {
@@ -685,6 +919,7 @@ impl EraRules for ByronRules {
     /// integer projection carried in `ctx.params`.
     fn min_fee(&self, tx: &Transaction, _ctx: &RuleContext, _utxo: &UtxoSubState) -> u64 {
         let policy = ByronFeePolicy::canonical();
+        // `raw_cbor` is the whole `TxAux`, what `validateTxAux` sizes.
         let tx_size = tx.raw_cbor.as_ref().map_or(0, |b| b.len() as u64);
         policy.min_fee(tx_size).unwrap_or(u64::MAX)
     }
@@ -2509,10 +2744,15 @@ mod tests {
     /// (`155381 + ceiling(size * 21973/500)`).
     const TEST_POLICY: ByronFeePolicy = ByronFeePolicy::canonical();
 
+    /// The mainnet environment: canonical fee policy, genesis `maxTxSize`.
+    const TEST_ENV: ByronTxEnv = ByronTxEnv {
+        fee_policy: TEST_POLICY,
+        max_tx_size: 4_096,
+        protocol_magic: Some(MAINNET_PROTOCOL_MAGIC),
+    };
+
     fn make_byron_address(byte: u8) -> Address {
-        Address::Byron(ByronAddress {
-            payload: vec![byte; 32],
-        })
+        make_byron_typed_address(byte, 0x00)
     }
 
     /// Build a VALID Byron address (correct CRC) with the given root byte.
@@ -2654,7 +2894,7 @@ mod tests {
             fee,
         );
 
-        let result = validate_byron_tx(&tx, |i| utxo.get(i).cloned(), TEST_POLICY, 200);
+        let result = validate_byron_tx(&tx, |i| utxo.get(i).cloned(), TEST_ENV);
 
         assert!(result.is_ok(), "expected Ok, got {:?}", result);
         let effect = result.unwrap();
@@ -2689,7 +2929,7 @@ mod tests {
             0,
         );
 
-        let result = validate_byron_tx(&tx, |i| utxo.get(i).cloned(), TEST_POLICY, 200);
+        let result = validate_byron_tx(&tx, |i| utxo.get(i).cloned(), TEST_ENV);
         assert!(
             result.is_ok(),
             "all-redeem tx with fee=0 must validate (minFee=0), got {result:?}"
@@ -2721,7 +2961,7 @@ mod tests {
             0,
         );
 
-        let result = validate_byron_tx(&tx, |i| utxo.get(i).cloned(), TEST_POLICY, 200);
+        let result = validate_byron_tx(&tx, |i| utxo.get(i).cloned(), TEST_ENV);
         assert!(
             matches!(result, Err(ByronError::FeeTooSmall { .. })),
             "mixed redeem/pubkey inputs with fee=0 must be rejected, got {result:?}"
@@ -2743,7 +2983,7 @@ mod tests {
             0,
         );
 
-        let result = validate_byron_tx(&tx, |i| utxo.get(i).cloned(), TEST_POLICY, 200);
+        let result = validate_byron_tx(&tx, |i| utxo.get(i).cloned(), TEST_ENV);
         assert!(
             matches!(result, Err(ByronError::FeeTooSmall { .. })),
             "pubkey inputs with fee=0 must be rejected, got {result:?}"
@@ -2764,7 +3004,7 @@ mod tests {
             155_381,
         );
 
-        let result = validate_byron_tx(&tx, |i| utxo.get(i).cloned(), TEST_POLICY, 200);
+        let result = validate_byron_tx(&tx, |i| utxo.get(i).cloned(), TEST_ENV);
 
         assert!(
             matches!(result, Err(ByronError::InputNotFound(_))),
@@ -2794,7 +3034,7 @@ mod tests {
             fee,
         );
 
-        let result = validate_byron_tx(&tx, |i| utxo.get(i).cloned(), TEST_POLICY, 200);
+        let result = validate_byron_tx(&tx, |i| utxo.get(i).cloned(), TEST_ENV);
 
         assert!(
             matches!(result, Err(ByronError::FeeTooSmall { .. })),
@@ -2825,7 +3065,7 @@ mod tests {
             0,
         );
 
-        let result = validate_byron_tx(&tx, |i| utxo.get(i).cloned(), TEST_POLICY, 200);
+        let result = validate_byron_tx(&tx, |i| utxo.get(i).cloned(), TEST_ENV);
 
         assert!(
             matches!(result, Err(ByronError::ValueNotConserved { .. })),
@@ -2844,7 +3084,7 @@ mod tests {
             155_381,
         );
 
-        let result = validate_byron_tx(&tx, |i| utxo.get(i).cloned(), TEST_POLICY, 200);
+        let result = validate_byron_tx(&tx, |i| utxo.get(i).cloned(), TEST_ENV);
 
         assert!(
             matches!(result, Err(ByronError::NoInputs)),
@@ -2896,7 +3136,7 @@ mod tests {
         // apply_byron_block takes only a lookup closure; mutation is done by the caller
         let result = apply_byron_block(
             &[tx],
-            TEST_POLICY,
+            TEST_ENV,
             1000,
             ByronApplyMode::ValidateAll,
             764824073,
@@ -2941,7 +3181,7 @@ mod tests {
 
         let result = apply_byron_block(
             &[tx],
-            TEST_POLICY,
+            TEST_ENV,
             1000,
             ByronApplyMode::ValidateAll,
             764824073,
@@ -2971,7 +3211,7 @@ mod tests {
 
         let result = apply_byron_block(
             &[tx],
-            TEST_POLICY,
+            TEST_ENV,
             1000,
             ByronApplyMode::ApplyOnly,
             764824073,
@@ -3030,7 +3270,7 @@ mod tests {
 
         let result = apply_byron_block(
             &[tx1, tx2],
-            TEST_POLICY,
+            TEST_ENV,
             2000,
             ByronApplyMode::ValidateAll,
             764824073,
@@ -3588,6 +3828,302 @@ mod tests {
         assert!(diff.inserts.is_empty());
         assert!(diff.deletes.is_empty());
         assert_eq!(utxo.epoch_fees, Lovelace(fee));
+    }
+
+    // -----------------------------------------------------------------------
+    // validateTxAux / validateTx rules beyond the fee (`UTxO/Validation.hs`)
+    // -----------------------------------------------------------------------
+
+    /// A valid Byron address whose attribute map is `entries` (key, byte-string
+    /// content).
+    fn address_with_attrs(entries: &[(u8, Vec<u8>)]) -> Address {
+        use dugite_primitives::address::byron::{ByronAddrType, ByronAddressPayload};
+        let mut attributes = Vec::new();
+        let mut e = minicbor::Encoder::new(&mut attributes);
+        e.map(entries.len() as u64).unwrap();
+        for (k, v) in entries {
+            e.u8(*k).unwrap();
+            e.bytes(v).unwrap();
+        }
+        let wire = ByronAddressPayload {
+            addr_type: ByronAddrType::PubKey,
+            root: [0x44; 28],
+            attributes,
+        }
+        .to_wire_bytes();
+        Address::from_bytes(&wire).expect("a strict Byron address")
+    }
+
+    /// `Word32` network magic as an attribute-2 value (a CBOR integer).
+    fn magic_attr(magic: u32) -> (u8, Vec<u8>) {
+        let mut v = Vec::new();
+        minicbor::Encoder::new(&mut v).u32(magic).unwrap();
+        (2, v)
+    }
+
+    /// One 10 ADA input, one output paying `address` the remainder, at exactly
+    /// the minimum fee for the 200 test bytes.
+    fn pay(address: Address, env: ByronTxEnv) -> Result<ByronTxEffect, ByronError> {
+        let input = make_input(0xAA, 0);
+        let fee = TEST_POLICY.min_fee(200).unwrap();
+        let utxo = utxo_map(vec![(
+            input.clone(),
+            make_output(make_byron_address(0x01), 10_000_000),
+        )]);
+        let tx = make_tx(
+            0xBB,
+            vec![input],
+            vec![make_output(address, 10_000_000 - fee)],
+            fee,
+        );
+        validate_byron_tx(&tx, |i| utxo.get(i).cloned(), env)
+    }
+
+    /// `validateTxOutNM`: unknown address attributes total under 128 bytes.
+    /// Keys 1 (HD payload) and 2 (network magic) are interpreted, so they do not
+    /// count.
+    #[test]
+    fn output_address_unknown_attributes_are_capped_at_127_bytes() {
+        let at = |n: usize| address_with_attrs(&[(3, vec![0xCC; n])]);
+        pay(at(127), TEST_ENV).expect("127 bytes of unknown attributes is valid");
+        let err = pay(at(128), TEST_ENV).expect_err("128 bytes");
+        assert!(
+            matches!(
+                err,
+                ByronError::OutputAddressAttributesTooLarge { index: 0, len: 128 }
+            ),
+            "{err:?}"
+        );
+        // Two unknown attributes add up.
+        let two = address_with_attrs(&[(3, vec![0xCC; 64]), (4, vec![0xDD; 64])]);
+        assert!(matches!(
+            pay(two, TEST_ENV).unwrap_err(),
+            ByronError::OutputAddressAttributesTooLarge { len: 128, .. }
+        ));
+        // An HD payload, however big, is interpreted: it is not unknown.
+        let mut hd = Vec::new();
+        minicbor::Encoder::new(&mut hd).bytes(&[0xAA; 200]).unwrap();
+        pay(address_with_attrs(&[(1, hd)]), TEST_ENV).expect("HD payload is not unknown");
+    }
+
+    /// `validateTxOutNM`: the address's network magic is `makeNetworkMagic`.
+    /// Mainnet is `RequiresNoMagic` (no attribute 2); every other network is
+    /// `RequiresMagic` (attribute 2 equals the protocol magic).
+    #[test]
+    fn output_address_network_magic_must_be_the_networks() {
+        let mainnet = TEST_ENV;
+        let preprod = ByronTxEnv {
+            protocol_magic: Some(1),
+            ..TEST_ENV
+        };
+        // Mainnet: no attribute 2.
+        pay(address_with_attrs(&[]), mainnet).expect("mainnet address on mainnet");
+        let err = pay(address_with_attrs(&[magic_attr(1)]), mainnet).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ByronError::OutputNetworkMagicMismatch {
+                    index: 0,
+                    expected: None,
+                    actual: Some(1)
+                }
+            ),
+            "{err:?}"
+        );
+        // Preprod: attribute 2 equal to 1, and nothing else.
+        pay(address_with_attrs(&[magic_attr(1)]), preprod).expect("preprod address on preprod");
+        let err = pay(address_with_attrs(&[]), preprod).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ByronError::OutputNetworkMagicMismatch {
+                    expected: Some(1),
+                    actual: None,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        let err = pay(address_with_attrs(&[magic_attr(2)]), preprod).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ByronError::OutputNetworkMagicMismatch {
+                    expected: Some(1),
+                    actual: Some(2),
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+    }
+
+    /// The offending output is named, not just the first.
+    #[test]
+    fn the_second_output_can_be_the_offender() {
+        let input = make_input(0xAA, 0);
+        let fee = TEST_POLICY.min_fee(200).unwrap();
+        let utxo = utxo_map(vec![(
+            input.clone(),
+            make_output(make_byron_address(0x01), 10_000_000),
+        )]);
+        let tx = make_tx(
+            0xBB,
+            vec![input],
+            vec![
+                make_output(make_byron_address(0x02), 1_000_000),
+                make_output(address_with_attrs(&[magic_attr(7)]), 9_000_000 - fee),
+            ],
+            fee,
+        );
+        let err = validate_byron_tx(&tx, |i| utxo.get(i).cloned(), TEST_ENV).unwrap_err();
+        assert!(
+            matches!(err, ByronError::OutputNetworkMagicMismatch { index: 1, .. }),
+            "{err:?}"
+        );
+    }
+
+    /// An output address that does not decode is a block Haskell cannot decode.
+    #[test]
+    fn an_undecodable_output_address_is_refused() {
+        let junk = Address::Byron(ByronAddress {
+            payload: vec![0x55; 32],
+        });
+        assert!(matches!(
+            pay(junk, TEST_ENV).unwrap_err(),
+            ByronError::OutputAddressUndecodable { index: 0 }
+        ));
+    }
+
+    /// `validateTx`: the transaction's own attributes total under 128 bytes.
+    /// Read from the original `[inputs, outputs, attributes]` bytes.
+    #[test]
+    fn transaction_attributes_are_capped_at_127_bytes() {
+        let with_attrs = |entries: &[(u8, usize)]| {
+            let mut raw = vec![0x83, 0x80, 0x80];
+            let mut e = minicbor::Encoder::new(&mut raw);
+            e.map(entries.len() as u64).unwrap();
+            for (k, n) in entries {
+                e.u8(*k).unwrap();
+                e.bytes(&vec![0x11; *n]).unwrap();
+            }
+            let input = make_input(0xAA, 0);
+            let fee = TEST_POLICY.min_fee(200).unwrap();
+            let utxo = utxo_map(vec![(
+                input.clone(),
+                make_output(make_byron_address(0x01), 10_000_000),
+            )]);
+            let mut tx = make_tx(
+                0xBB,
+                vec![input],
+                vec![make_output(make_byron_address(0x02), 10_000_000 - fee)],
+                fee,
+            );
+            tx.raw_body_cbor = Some(raw);
+            validate_byron_tx(&tx, |i| utxo.get(i).cloned(), TEST_ENV)
+        };
+        with_attrs(&[]).expect("no attributes");
+        with_attrs(&[(7, 127)]).expect("127 bytes");
+        assert!(matches!(
+            with_attrs(&[(7, 128)]).unwrap_err(),
+            ByronError::TxAttributesTooLarge { len: 128 }
+        ));
+        // Unlike an address, EVERY key counts, and the entries add up.
+        assert!(matches!(
+            with_attrs(&[(1, 100), (2, 28)]).unwrap_err(),
+            ByronError::TxAttributesTooLarge { len: 128 }
+        ));
+        // Not a map of byte strings: the block would not decode.
+        let mut tx = make_tx(0xBB, vec![make_input(0xAA, 0)], vec![], 0);
+        tx.raw_body_cbor = Some(vec![0x83, 0x80, 0x80, 0x01]);
+        assert!(tx_unknown_attributes_length(tx.raw_body_cbor.as_ref().unwrap()).is_none());
+    }
+
+    /// `validateTxAux` takes the balance of `S.fromList (txInputs tx) <| utxo`:
+    /// an input named twice is spent, and counted, once. Counting it twice would
+    /// turn a fee of 0 into a fee of 10 ADA.
+    #[test]
+    fn a_repeated_input_counts_once() {
+        let input = make_input(0xAA, 0);
+        let utxo = utxo_map(vec![(
+            input.clone(),
+            make_output(make_byron_address(0x01), 10_000_000),
+        )]);
+        let tx = make_tx(
+            0xBB,
+            vec![input.clone(), input],
+            vec![make_output(make_byron_address(0x02), 10_000_000)],
+            0,
+        );
+        let err = validate_byron_tx(&tx, |i| utxo.get(i).cloned(), TEST_ENV).unwrap_err();
+        assert!(
+            matches!(err, ByronError::FeeTooSmall { actual: 0, .. }),
+            "{err:?}"
+        );
+    }
+
+    /// `NonEmpty TxOut`, `Lovelace` <= 45e15, and the bytes the size rules need.
+    #[test]
+    fn structural_limits_the_haskell_decoders_enforce() {
+        let input = make_input(0xAA, 0);
+        let utxo = utxo_map(vec![(
+            input.clone(),
+            make_output(make_byron_address(0x01), 10_000_000),
+        )]);
+        let check = |tx: &Transaction| validate_byron_tx(tx, |i| utxo.get(i).cloned(), TEST_ENV);
+
+        let none = make_tx(0xBB, vec![input.clone()], vec![], 0);
+        assert!(matches!(check(&none).unwrap_err(), ByronError::NoOutputs));
+
+        let huge = make_tx(
+            0xBB,
+            vec![input.clone()],
+            vec![make_output(
+                make_byron_address(0x02),
+                45_000_000_000_000_001,
+            )],
+            0,
+        );
+        assert!(matches!(
+            check(&huge).unwrap_err(),
+            ByronError::LovelaceTooLarge {
+                context: "Output",
+                ..
+            }
+        ));
+
+        let mut unsized_tx = make_tx(
+            0xBB,
+            vec![input],
+            vec![make_output(make_byron_address(0x02), 1_000_000)],
+            0,
+        );
+        unsized_tx.raw_cbor = None;
+        assert!(matches!(
+            check(&unsized_tx).unwrap_err(),
+            ByronError::MissingTxAuxBytes
+        ));
+    }
+
+    /// `TxValidationTxTooLarge` is checked with the size of `raw_cbor`.
+    #[test]
+    fn tx_too_large_uses_the_txaux_size_and_the_adopted_limit() {
+        let env = |max| ByronTxEnv {
+            max_tx_size: max,
+            ..TEST_ENV
+        };
+        pay(make_byron_address(0x02), env(200)).expect("at the limit");
+        let err = pay(make_byron_address(0x02), env(199)).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                ByronError::TxTooLarge {
+                    size: 200,
+                    max: 199
+                }
+            ),
+            "{err:?}"
+        );
     }
 }
 

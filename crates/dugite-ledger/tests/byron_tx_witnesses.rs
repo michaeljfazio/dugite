@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 
 use dugite_ledger::eras::byron::{
-    apply_byron_block, ByronApplyMode, ByronBlockError, ByronError, ByronFeePolicy,
+    apply_byron_block, ByronApplyMode, ByronBlockError, ByronError, ByronFeePolicy, ByronTxEnv,
 };
 use dugite_ledger::eras::byron_witness::{decode_byron_witnesses, ByronInWitness};
 use dugite_primitives::address::Address;
@@ -108,7 +108,13 @@ fn apply_txs(
     for tx in txs {
         let effect = apply_byron_block(
             std::slice::from_ref(tx),
-            ByronFeePolicy::canonical(),
+            ByronTxEnv {
+                fee_policy: ByronFeePolicy::canonical(),
+                // This file is about witnesses: the size rule is `byron_tx_aux_rules.rs`'s
+                // (a real epoch-120 transaction is 4525 bytes, over the genesis 4096).
+                max_tx_size: u64::MAX,
+                protocol_magic: None,
+            },
             1,
             mode,
             magic,
