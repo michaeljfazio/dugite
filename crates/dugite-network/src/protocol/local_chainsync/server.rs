@@ -129,7 +129,9 @@ mod tests {
         ForkAwareMockProvider, MockBlockProvider, MutableMockBlockProvider,
     };
     use crate::protocol::chainsync::server::{BlockAnnouncement, RollbackAnnouncement};
-    use crate::protocol::chainsync::{decode_message, encode_message, ChainSyncMessage};
+    use crate::protocol::chainsync::{
+        decode_message_n2c as decode_message, encode_message, ChainSyncMessage,
+    };
     use crate::TipInfo;
     use bytes::Bytes;
     use minicbor::Encoder;

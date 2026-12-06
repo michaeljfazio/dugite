@@ -242,6 +242,16 @@ impl TxSubmissionServer {
                                 match on_tx(era_id, tx_id, tx_bytes) {
                                     TxAdmission::Accepted => stats.txs_accepted += 1,
                                     TxAdmission::Rejected => stats.txs_rejected += 1,
+                                    TxAdmission::ConvictUndecodable => {
+                                        return Err(ProtocolError::CborDecode {
+                                            protocol: "TxSubmission2",
+                                            reason: format!(
+                                                "GenTx of era {era_id} (txid {}) does not decode \
+                                                 in its tagged era",
+                                                hex::encode(tx_id)
+                                            ),
+                                        });
+                                    }
                                     TxAdmission::Convict => {
                                         return Err(ProtocolError::IntegrityViolation {
                                             protocol: "TxSubmission2",
@@ -622,6 +632,60 @@ mod tests {
                 })
             ),
             "txid mismatch must convict the peer with IntegrityViolation, got: {result:?}"
+        );
+    }
+
+    /// An undecodable `GenTx` is reported as a codec failure, not as an id mismatch.
+    #[tokio::test]
+    async fn server_convicts_peer_on_an_undecodable_tx_as_a_codec_failure() {
+        let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
+
+        let handle = tokio::spawn(async move {
+            // Callback simulates the node's blake2b(body) check failing.
+            TxSubmissionServer::run(&mut channel, |_era, _tx_id, _tx_bytes| {
+                TxAdmission::ConvictUndecodable
+            })
+            .await
+        });
+
+        ingress_tx
+            .send(Bytes::from(encode_message(&TxSubmissionMessage::MsgInit)))
+            .await
+            .unwrap();
+        let _ = egress_rx.recv().await.unwrap();
+
+        // Advertise one txid so the server requests the body.
+        let reply = encode_message(&TxSubmissionMessage::MsgReplyTxIds(vec![TxIdAndSize {
+            era_id: 6,
+            tx_id: [0xAB; 32],
+            size_in_bytes: 100,
+        }]));
+        ingress_tx.send(Bytes::from(reply)).await.unwrap();
+
+        // Read MsgRequestTxs.
+        let (_, _, req_txs) = egress_rx.recv().await.unwrap();
+        assert!(matches!(
+            decode_message(&req_txs).unwrap(),
+            TxSubmissionMessage::MsgRequestTxs(_)
+        ));
+
+        // Deliver a body — the callback will convict regardless of content.
+        let reply_txs = encode_message(&TxSubmissionMessage::MsgReplyTxs(vec![(
+            6u8,
+            vec![0x01, 0x02],
+        )]));
+        ingress_tx.send(Bytes::from(reply_txs)).await.unwrap();
+
+        let result = handle.await.unwrap();
+        assert!(
+            matches!(
+                result,
+                Err(ProtocolError::CborDecode {
+                    protocol: "TxSubmission2",
+                    ..
+                })
+            ),
+            "an undecodable tx is a codec failure, not an id mismatch, got: {result:?}"
         );
     }
 

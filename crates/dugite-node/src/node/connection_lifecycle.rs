@@ -244,7 +244,52 @@ pub(crate) fn admit_n2n_tx(
     // (#522).  Decode with the era the peer tagged the tx with.
     let size_bytes = tx_bytes.len();
     let era_id = u16::from(era_id);
-    if let Ok(tx) = dugite_serialization::decode_transaction(era_id, tx_bytes) {
+    // A Byron `GenTx` over N2N is decoded by `decodeByronGenTx` with no CBOR-in-CBOR
+    // (`Byron/Node/Serialisation.hs` L144-146): the `[0, #6.24(bstr)]` envelope is a codec
+    // failure whatever the bytes hold, so it never reaches `matchTx`.
+    if era_id == 0 {
+        debug!(%addr, "N2N Byron GenTx in a tag-24 envelope (codec failure) — convicting");
+        tx_metrics
+            .transactions_rejected
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return TxAdmission::ConvictUndecodable;
+    }
+    // `dispatchDecoder`, then `matchTx` (see [`super::serve::match_tx`]). A tx its tagged era's
+    // decoder refuses, or tagged for no era, is a codec failure: the TxSubmission2 codec fails
+    // and the connection to the peer ends, so the peer is convicted.
+    let matched = match validator.ledger_era_id() {
+        Some(ledger_era) => super::serve::match_tx(era_id, ledger_era, tx_bytes),
+        None => dugite_serialization::decode_transaction(era_id, tx_bytes)
+            .map(|tx| (era_id, tx))
+            .map_err(|e| super::serve::MatchTxError::Codec(e.to_string())),
+    };
+    let (tagged_era, tx) = match matched {
+        Ok(m) => m,
+        Err(super::serve::MatchTxError::Codec(reason)) => {
+            debug!(
+                %addr,
+                tagged_era = era_id,
+                %reason,
+                "N2N tx does not decode in its tagged era (codec failure) — convicting"
+            );
+            tx_metrics
+                .transactions_rejected
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return TxAdmission::ConvictUndecodable;
+        }
+        Err(super::serve::MatchTxError::WrongEra) => {
+            debug!(
+                %addr,
+                tagged_era = era_id,
+                "N2N tx rejected: wrong era (HardForkApplyTxErrWrongEra)"
+            );
+            tx_metrics
+                .transactions_rejected
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return TxAdmission::Rejected;
+        }
+    };
+    {
         // #864: reconcile the CANONICAL txid — the decoder
         // computes `tx.hash = blake2b_256(raw_body_cbor)`
         // over the body span — against the txid the peer
@@ -271,30 +316,7 @@ pub(crate) fn admit_n2n_tx(
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return TxAdmission::Convict;
         }
-
-        // `matchTx`: a tx tagged for another era is applied in the LEDGER era when the ledger
-        // era's decoder reads the same bytes; refused only when it does not.
-        let (era_id, tx) = match validator.ledger_era_id() {
-            Some(ledger_era) if ledger_era != era_id => {
-                match dugite_serialization::decode_transaction(ledger_era, tx_bytes) {
-                    Ok(ledger_tx) => (ledger_era, ledger_tx),
-                    Err(e) => {
-                        debug!(
-                            %addr,
-                            tagged_era = era_id,
-                            ledger_era,
-                            reason = %e,
-                            "N2N tx rejected: wrong era (HardForkApplyTxErrWrongEra)"
-                        );
-                        tx_metrics
-                            .transactions_rejected
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        return TxAdmission::Rejected;
-                    }
-                }
-            }
-            _ => (era_id, tx),
-        };
+        let era_id = tagged_era;
 
         // Phase-1 + Phase-2 validation via LedgerTxValidator.
         if let Err(e) = validator.validate_tx(era_id, tx_bytes) {
@@ -317,19 +339,14 @@ pub(crate) fn admit_n2n_tx(
             tx_metrics
                 .transactions_validated
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return TxAdmission::Accepted;
+            TxAdmission::Accepted
         } else {
             tx_metrics
                 .transactions_rejected
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return TxAdmission::Rejected;
+            TxAdmission::Rejected
         }
     }
-    // Failed to decode in the tagged era — count as rejected.
-    tx_metrics
-        .transactions_rejected
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    TxAdmission::Rejected
 }
 
 /// Decode one BlockFetch `MsgBlock` payload: the bytes inside its `#6.24` wrapper.
@@ -4222,9 +4239,19 @@ impl ConnectionLifecycleManager {
     /// and transaction bodies from our mempool via `TxSubmissionClient`.
     fn make_txsubmission_task(&self, addr: SocketAddr) -> ProtocolTaskFn {
         let mempool = self.mempool.clone();
+        let tx_validator = self.tx_validator.clone();
         Box::new(move |mut channel, cancel| {
             Box::pin(async move {
-                let source = MempoolTxSource::new(mempool);
+                let source = MempoolTxSource::new(
+                    mempool,
+                    // A validator with no ledger (tests) announces Conway.
+                    Box::new(move || {
+                        tx_validator
+                            .ledger_era_id()
+                            .and_then(|e| u8::try_from(e).ok())
+                            .unwrap_or(6)
+                    }),
+                );
                 // Pass cancel directly into run() so every inner await — including
                 // channel.recv() and the blocking-mode mempool poll loop — is cancel-
                 // aware.  run() returns Ok(()) on cancellation so we don't need the
@@ -4669,6 +4696,8 @@ impl MempoolQuerySource for Arc<Mempool> {
 /// uncontended — only the single TxSubmission2 client task accesses it.
 struct MempoolTxSource<Q = Arc<Mempool>> {
     mempool: Q,
+    /// The HFC era index announced for every tx (see [`MempoolTxSource::new`]).
+    ledger_era: Box<dyn Fn() -> u8 + Send + Sync>,
     /// Tx hashes yielded but not yet acknowledged by the peer.
     outstanding: std::sync::Mutex<std::collections::VecDeque<dugite_primitives::hash::Hash32>>,
     /// Per-peer dedup: hashes ever yielded to this peer that are still in the mempool.
@@ -4677,9 +4706,13 @@ struct MempoolTxSource<Q = Arc<Mempool>> {
 }
 
 impl MempoolTxSource {
-    fn new(mempool: Arc<Mempool>) -> Self {
+    /// `ledger_era` reads the HFC era index of the ledger at announcement time: a mempool tx is
+    /// a tx of the LEDGER era (`matchTx` applied it there), so that is the era its `GenTxId`
+    /// is announced under.
+    fn new(mempool: Arc<Mempool>, ledger_era: Box<dyn Fn() -> u8 + Send + Sync>) -> Self {
         Self {
             mempool,
+            ledger_era,
             outstanding: std::sync::Mutex::new(std::collections::VecDeque::new()),
             ever_yielded: std::sync::Mutex::new(std::collections::HashSet::new()),
         }
@@ -4690,6 +4723,7 @@ impl<Q: MempoolQuerySource> TxSource for MempoolTxSource<Q> {
     fn get_tx_ids(&self, ack_count: u16, max_count: u16) -> Vec<TxIdAndSize> {
         let mut outstanding = self.outstanding.lock().unwrap();
         let mut ever_yielded = self.ever_yielded.lock().unwrap();
+        let era_id = (self.ledger_era)();
 
         // Acknowledge previously yielded tx IDs.
         for _ in 0..ack_count {
@@ -4728,7 +4762,7 @@ impl<Q: MempoolQuerySource> TxSource for MempoolTxSource<Q> {
                 };
                 let wire_size = 1 + 1 + 2 + bytes_header_len + size;
                 result.push(TxIdAndSize {
-                    era_id: 6, // Conway
+                    era_id,
                     tx_id: *hash.as_bytes(),
                     size_in_bytes: wire_size as u32,
                 });
@@ -6139,6 +6173,30 @@ mod tests {
             .collect()
     }
 
+    /// Outbound TxSubmission2: a mempool tx is a tx of the LEDGER era, and its `GenTxId` is
+    /// announced under that era's index. It was always `6`, so a Dijkstra ledger tagged
+    /// everything it relayed as Conway.
+    #[test]
+    fn announced_tx_ids_carry_the_ledger_era() {
+        for era in [5u8, 6, 7] {
+            let pool = std::sync::Arc::new(MockMempool::new());
+            pool.insert(make_hash(0xAA), 100);
+            pool.insert(make_hash(0xBB), 100);
+            let source = MempoolTxSource {
+                mempool: pool,
+                ledger_era: Box::new(move || era),
+                outstanding: std::sync::Mutex::new(std::collections::VecDeque::new()),
+                ever_yielded: std::sync::Mutex::new(std::collections::HashSet::new()),
+            };
+            let ids = source.get_tx_ids(0, 10);
+            assert_eq!(ids.len(), 2);
+            assert!(
+                ids.iter().all(|t| t.era_id == era),
+                "ledger era {era}: {ids:?}"
+            );
+        }
+    }
+
     /// TxSubmission2 ever-yielded dedup: once a tx is acked, it must NOT be
     /// re-yielded to the same peer on the next request, even while it remains
     /// in the mempool. The tx is only re-yielded if it first leaves the mempool
@@ -6164,6 +6222,7 @@ mod tests {
 
         let source = MempoolTxSource {
             mempool: pool.clone(),
+            ledger_era: Box::new(|| 6),
             outstanding: std::sync::Mutex::new(std::collections::VecDeque::new()),
             ever_yielded: std::sync::Mutex::new(std::collections::HashSet::new()),
         };
@@ -7032,6 +7091,169 @@ mod tests {
             result.is_ok(),
             "chainsync task must exit within 1s of cancellation during intersection recv; \
              elapsed={elapsed:?} (pre-loop awaits were un-guarded before fix)"
+        );
+    }
+
+    /// A real, structurally valid Babbage header from the repository's fixture block, with its
+    /// slot lowered into the ledger's forecast window.
+    ///
+    /// `bad_signature`: the KES signature is one byte short. `decodeFixedSized` refuses that
+    /// (`Decoder.hs` L375-376), so the header does not decode, while its slot and block number
+    /// still read, which is what the ChainSync intake looks at first.
+    fn babbage_header_for_chainsync(bad_signature: bool) -> Vec<u8> {
+        real_babbage_header(0, 5, bad_signature)
+    }
+
+    /// The fixture's real Babbage header with its block number and slot replaced.
+    pub(super) fn real_babbage_header(block_no: u64, slot: u64, bad_signature: bool) -> Vec<u8> {
+        let path = format!(
+            "{}/../dugite-serialization/tests/test_vectors/babbage.hex",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let full = hex::decode(std::fs::read_to_string(path).unwrap().trim()).unwrap();
+        let mut d = minicbor::Decoder::new(&full);
+        d.array().unwrap();
+        d.u64().unwrap();
+        d.array().unwrap();
+        let hs = d.position();
+        d.skip().unwrap();
+        let header = &full[hs..d.position()];
+        // header = [body, signature]; body = array(n) [block_no, slot, ..]
+        let mut d = minicbor::Decoder::new(header);
+        d.array().unwrap();
+        let body_start = d.position();
+        let n = d.array().unwrap().unwrap();
+        let fields_start = d.position();
+        d.u64().unwrap(); // block number
+        let slot_start = d.position();
+        d.u64().unwrap();
+        let slot_end = d.position();
+        let body_end = {
+            let mut d = minicbor::Decoder::new(header);
+            d.array().unwrap();
+            d.skip().unwrap();
+            d.position()
+        };
+        let _ = n;
+        let mut out = header[..fields_start].to_vec();
+        {
+            let mut e = minicbor::Encoder::new(&mut out);
+            e.u64(block_no).unwrap();
+            e.u64(slot).unwrap();
+        }
+        debug_assert!(slot_start > fields_start);
+        out.extend_from_slice(&header[slot_end..body_end]);
+        let sig = &header[body_end..];
+        let mut sd = minicbor::Decoder::new(sig);
+        let sig_bytes = sd.bytes().unwrap();
+        let mut new_sig = Vec::new();
+        let mut e = minicbor::Encoder::new(&mut new_sig);
+        let keep = if bad_signature {
+            &sig_bytes[..sig_bytes.len() - 1]
+        } else {
+            sig_bytes
+        };
+        e.bytes(keep).unwrap();
+        out.extend_from_slice(&new_sig);
+        let _ = body_start;
+        out
+    }
+
+    /// Drive the node's real ChainSync client task (`make_chainsync_task` ->
+    /// `chainsync_client_task`) over a mux channel: answer its `MsgFindIntersect`, then send a
+    /// `MsgRollForward` and report whether the task reported the peer as failed.
+    async fn chainsync_peer_is_dropped_after(wire_era: u64, header: &[u8]) -> bool {
+        use dugite_network::mux::channel::MuxChannel;
+        use dugite_network::mux::Direction;
+        use dugite_network::protocol::chainsync::{encode_message, ChainSyncMessage};
+        use std::sync::{atomic::AtomicUsize, Arc};
+        use std::time::Duration;
+        use tokio::sync::mpsc;
+        use tokio_util::sync::CancellationToken;
+
+        let (mut lc, mut failure_rx) = ConnectionLifecycleManager::new_for_test_with_failure_rx();
+        let addr: std::net::SocketAddr = "10.0.0.9:3001".parse().unwrap();
+        let (egress_tx, mut egress_rx) =
+            mpsc::channel::<(u16, Direction, tokio_util::bytes::Bytes)>(64);
+        let (ingress_tx, ingress_rx) = mpsc::channel::<tokio_util::bytes::Bytes>(64);
+        let channel = MuxChannel::new(
+            2,
+            Direction::InitiatorDir,
+            egress_tx,
+            ingress_rx,
+            1 << 20,
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let cancel = CancellationToken::new();
+        let task = lc.make_chainsync_task(addr);
+        let handle = tokio::spawn(task(channel, cancel.clone()));
+
+        // MsgFindIntersect goes out; answer with an intersection at Origin.
+        let (_, _, find) = tokio::time::timeout(Duration::from_secs(5), egress_rx.recv())
+            .await
+            .expect("MsgFindIntersect")
+            .unwrap();
+        assert_eq!(find[1], 4, "MsgFindIntersect");
+        // The peer's tip is ahead of the header, whatever its block number.
+        let tip = ([0x11u8; 32], 1_000_000_000u64);
+        ingress_tx
+            .send(
+                encode_message(&ChainSyncMessage::MsgIntersectFound {
+                    point: dugite_network::codec::Point::Origin,
+                    tip_slot: 1_000,
+                    tip_hash: tip.0,
+                    tip_block_number: tip.1,
+                })
+                .into(),
+            )
+            .await
+            .unwrap();
+        // The client asks for headers; answer the first request with ours, as
+        // `[era, #6.24(bstr)]`.
+        let mut wrapped = Vec::new();
+        let mut e = minicbor::Encoder::new(&mut wrapped);
+        e.array(2).unwrap();
+        e.u64(wire_era).unwrap();
+        e.tag(minicbor::data::Tag::new(24)).unwrap();
+        e.bytes(header).unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(5), egress_rx.recv())
+            .await
+            .expect("MsgRequestNext");
+        ingress_tx
+            .send(
+                encode_message(&ChainSyncMessage::MsgRollForward {
+                    header: wrapped,
+                    tip_slot: 1_000,
+                    tip_hash: tip.0,
+                    tip_block_number: tip.1,
+                })
+                .into(),
+            )
+            .await
+            .unwrap();
+        let dropped = tokio::time::timeout(Duration::from_secs(3), failure_rx.recv())
+            .await
+            .map(|f| f.map(|(a, _)| a) == Some(addr))
+            .unwrap_or(false);
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+        dropped
+    }
+
+    /// #1473, through the node's real ChainSync client: a pre-Conway header that does not decode
+    /// is a codec error in cardano-node (`unwrapCBORinCBOR ((Right .) <$> decodeShelleyHeader)`,
+    /// ouroboros-consensus 5.4.0.1 `Shelley/Node/Serialisation.hs` L211-212), which ends the
+    /// ChainSync client and drops the peer. dugite kept the peer and queued the header for fetch.
+    /// A header that decodes is not a failure.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chainsync_drops_a_peer_whose_pre_conway_header_does_not_decode() {
+        assert!(
+            chainsync_peer_is_dropped_after(5, &babbage_header_for_chainsync(true)).await,
+            "an undecodable Babbage header must drop the peer"
+        );
+        assert!(
+            !chainsync_peer_is_dropped_after(5, &babbage_header_for_chainsync(false)).await,
+            "a decodable Babbage header keeps the peer"
         );
     }
 
@@ -8052,29 +8274,9 @@ mod forecast_horizon_intake_tests {
     /// An HFC-wrapped Babbage header (wire era tag 5, which the eager
     /// validation skips) at `slot`.
     fn header_at(block_no: u64, slot: u64) -> Vec<u8> {
-        let mut inner = Vec::new();
-        let mut e = minicbor::Encoder::new(&mut inner);
-        e.array(2).unwrap();
-        e.array(10).unwrap();
-        e.u64(block_no).unwrap();
-        e.u64(slot).unwrap();
-        e.bytes(&[0u8; 32]).unwrap(); // prev hash
-        e.bytes(&[1u8; 32]).unwrap(); // issuer vkey
-        e.bytes(&[2u8; 32]).unwrap(); // vrf vkey
-        e.array(2).unwrap();
-        e.bytes(&[3u8; 32]).unwrap();
-        e.bytes(&[4u8; 80]).unwrap();
-        e.u64(1000).unwrap(); // body size
-        e.bytes(&[5u8; 32]).unwrap(); // body hash
-        e.array(4).unwrap();
-        e.bytes(&[6u8; 32]).unwrap();
-        e.u64(0).unwrap();
-        e.u64(0).unwrap();
-        e.bytes(&[7u8; 64]).unwrap();
-        e.array(2).unwrap();
-        e.u64(8).unwrap();
-        e.u64(0).unwrap();
-        e.bytes(&[8u8; 448]).unwrap(); // body signature
+        // A real, decodable Babbage header: the ChainSync intake refuses one that does not
+        // decode, as cardano-node's codec does.
+        let inner = super::tests::real_babbage_header(block_no, slot, false);
         let mut out = Vec::new();
         let mut e = minicbor::Encoder::new(&mut out);
         e.array(2).unwrap();
@@ -8569,10 +8771,13 @@ mod blockfetch_leftover_tests {
                 let mut padded = exact.clone();
                 padded.extend_from_slice(junk);
                 let got = admit_n2n_tx(addr, era_id, hash, &padded, &mempool, &metrics, &AcceptAll);
+                // `unwrapCBORinCBOR`: "trailing bytes in CBOR-in-CBOR" is a codec failure, which
+                // ends the TxSubmission2 connection (the peer is convicted), not a mempool
+                // rejection.
                 assert_eq!(
                     got,
-                    TxAdmission::Rejected,
-                    "{name}: a tx followed by {junk:02x?} must be rejected"
+                    TxAdmission::ConvictUndecodable,
+                    "{name}: a tx followed by {junk:02x?} is a codec failure"
                 );
                 assert!(
                     !mempool.contains(&tx.hash),
@@ -8639,8 +8844,9 @@ mod blockfetch_leftover_tests {
         }
     }
 
-    /// A tx whose era tag selects a decoder that refuses it is refused, not retried as another
-    /// era (before, a Conway tx tagged era 0 or 200 was admitted by the trial loop).
+    /// A tx whose era tag selects a decoder that refuses it is a codec failure (the peer is
+    /// convicted), and is not retried as another era (before, a Conway tx tagged era 0 or 200
+    /// was admitted by the trial loop). An index no era has fails `decodeNS` the same way.
     #[test]
     fn an_n2n_tx_tagged_for_the_wrong_era_is_refused() {
         use dugite_network::TxAdmission;
@@ -8664,11 +8870,45 @@ mod blockfetch_leftover_tests {
                     &NodeMetrics::new(),
                     &validator
                 ),
-                TxAdmission::Rejected,
+                TxAdmission::ConvictUndecodable,
                 "a Conway tx tagged era {wrong}"
             );
             assert!(validator.0.lock().unwrap().is_empty());
             assert!(!mempool.contains(&tx.hash));
+        }
+    }
+
+    /// A Byron `GenTx` over N2N is a codec failure whatever it holds: `decodeByronGenTx` takes
+    /// no CBOR-in-CBOR (ouroboros-consensus 5.4.0.1 `Byron/Node/Serialisation.hs` L144-146),
+    /// so a `[0, #6.24(bstr)]` envelope fails to decode. A well-shaped Byron payload (the
+    /// N2C-only WrongEra verdict) must not turn that into a plain rejection.
+    #[test]
+    fn an_n2n_byron_gentx_is_a_codec_failure_even_when_well_shaped() {
+        use dugite_network::TxAdmission;
+        let addr: SocketAddr = "127.0.0.1:3001".parse().unwrap();
+        let golden = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../dugite-network/tests/fixtures/consensus-golden-n2n/GenTx_Byron"
+        ))
+        .unwrap();
+        // `[u8, any]` payloads: a tag-0 payload exactly as the golden carries it, and a bare one.
+        for payload in [golden[2..].to_vec(), vec![0x82, 0x00, 0xf6]] {
+            let mempool = Mempool::new(dugite_mempool::MempoolConfig::default());
+            let validator = RecordEra(Default::default(), Some(6));
+            assert_eq!(
+                admit_n2n_tx(
+                    addr,
+                    0,
+                    [0u8; 32],
+                    &payload,
+                    &mempool,
+                    &NodeMetrics::new(),
+                    &validator
+                ),
+                TxAdmission::ConvictUndecodable
+            );
+            assert!(validator.0.lock().unwrap().is_empty());
+            assert!(mempool.is_empty());
         }
     }
 
