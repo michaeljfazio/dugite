@@ -210,8 +210,10 @@ pub(crate) fn decode_babbage_block_spans(
     // `unwrapCBORinCBOR`, or a ChainDB slice via `parseBlock`), so a byte after it is a
     // leftover: "trailing bytes in CBOR-in-CBOR" / `TrailingDataError` in Haskell.
     r.expect_full("block")?;
-    let valid_flags =
-        crate::decode::helpers::aligned_valid_flags(parsed_bodies.len(), &invalid_tx_indices);
+    let valid_flags = crate::decode::helpers::valid_flags_from_ascending(
+        parsed_bodies.len(),
+        &invalid_tx_indices,
+    )?;
 
     // -------------------------------------------------------------------------
     // Build transactions

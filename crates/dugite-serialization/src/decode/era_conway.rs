@@ -276,8 +276,10 @@ pub(crate) fn decode_conway_block_spans(
         invalid_tx_indices.iter().copied(),
         parsed_bodies.len(),
     )?;
-    let valid_flags =
-        crate::decode::helpers::aligned_valid_flags(parsed_bodies.len(), &invalid_tx_indices);
+    let valid_flags = crate::decode::helpers::valid_flags_from_ascending(
+        parsed_bodies.len(),
+        &invalid_tx_indices,
+    )?;
     r.close_record(block_indef)?;
     // The block is decoded from an exact byte string (a BlockFetch tag-24 payload via
     // `unwrapCBORinCBOR`, or a ChainDB slice via `parseBlock`), so a byte after it is a

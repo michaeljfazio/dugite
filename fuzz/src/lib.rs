@@ -224,12 +224,12 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// The same, as the `Lovelace` newtype.
     /// A non-zero amount (`decodePositiveCoin`).
     pub fn positive_lovelace(&mut self) -> Lovelace {
         Lovelace(self.coin().max(1))
     }
 
+    /// The same as [`Gen::coin`], as the `Lovelace` newtype.
     pub fn lovelace(&mut self) -> Lovelace {
         Lovelace(self.coin())
     }

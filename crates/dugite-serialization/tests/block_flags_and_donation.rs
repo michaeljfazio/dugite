@@ -1,12 +1,10 @@
 //! Two Conway-family block/transaction rules.
 //!
 //! 1. `IsValid` flags of a block. cardano-ledger `95b369053fd3`,
-//!    `Alonzo/BlockBody/Internal.hs` L225-260: `invalid_transactions` is a plain `decodeList`
-//!    checked only for range; the per-transaction flags are `alignedValidFlags` (L282-290), a
-//!    recursion over the list, zipped with the bodies. A repeated or unsorted list is
-//!    ACCEPTED by cardano-node and gets the flags that recursion yields (`[0, 0]` over two
-//!    transactions flags both, `[1, 0]` flags only the second), not those of set membership
-//!    (`[0, 0]` -> only tx 0, `[1, 0]` -> both) that dugite computed.
+//!    `Alonzo/BlockBody/Internal.hs` L225-260 / L282-291: the flags come from
+//!    `alignedValidFlags`, whose `Seq.replicate (x - prev - 1)` is `Data.Sequence.replicate`,
+//!    an `error` for a negative count, i.e. for any repeated or descending index. The block
+//!    body is strict, so no Haskell node decodes such a list; it is refused here.
 //! 2. Treasury donation (body key 22): `decodePositiveCoin` (`Conway/TxBody.hs` L257-260,
 //!    `Dijkstra/TxBody.hs` L437, `Coin.hs` L226-231) refuses zero.
 
@@ -46,15 +44,12 @@ fn block(vector: &str, invalid: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-fn is_valid_flags_follow_aligned_valid_flags() {
+fn is_valid_flags_follow_the_ascending_list() {
     // (invalid list bytes, expected is_valid of tx 0 and tx 1)
-    let cases: [(&[u8], [bool; 2]); 6] = [
+    let cases: [(&[u8], [bool; 2]); 3] = [
         (&[0x80], [true, true]),
         (&[0x81, 0x01], [true, false]),
         (&[0x82, 0x00, 0x01], [false, false]),
-        (&[0x82, 0x00, 0x00], [false, false]), // set membership said [false, true]
-        (&[0x82, 0x01, 0x00], [true, false]),  // set membership said [false, false]
-        (&[0x82, 0x01, 0x01], [true, false]),
     ];
     for vector in ["alonzo", "babbage", "conway"] {
         for (list, expected) in cases {
@@ -66,6 +61,33 @@ fn is_valid_flags_follow_aligned_valid_flags() {
                 let b = r.unwrap_or_else(|e| panic!("{vector} {list:02x?} {path}: {e}"));
                 let got = [b.transactions[0].is_valid, b.transactions[1].is_valid];
                 assert_eq!(got, expected, "{vector} {list:02x?} {path}");
+            }
+        }
+    }
+}
+
+/// A repeated or descending `invalid_transactions` list makes `alignedValidFlags` call
+/// `Data.Sequence.replicate` with a negative count, an `error` (`x - prev - 1 < 0` exactly when
+/// `x <= prev`), and the block body is strict: no Haskell node decodes such a block.
+#[test]
+fn a_repeated_or_descending_invalid_list_is_refused() {
+    let cases: [&[u8]; 3] = [
+        &[0x82, 0x00, 0x00], // [0, 0]
+        &[0x82, 0x01, 0x00], // [1, 0]
+        &[0x82, 0x01, 0x01], // [1, 1]
+    ];
+    for vector in ["alonzo", "babbage", "conway"] {
+        for list in cases {
+            let blk = block(vector, list);
+            for (path, r) in [
+                ("decode_block", decode_block(&blk)),
+                ("decode_block_minimal", decode_block_minimal(&blk)),
+            ] {
+                let err = r.expect_err(&format!("{vector} {list:02x?} {path} must refuse"));
+                assert!(
+                    err.to_string().contains("not strictly ascending"),
+                    "{vector} {list:02x?} {path}: {err}"
+                );
             }
         }
     }
