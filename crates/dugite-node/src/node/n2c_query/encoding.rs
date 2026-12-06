@@ -371,20 +371,17 @@ pub(crate) fn encode_query_result_value(
             encode_era_history(enc, summaries);
         }
         QueryResult::EraStart(start) => {
-            // `encodeQueryAnytimeResult GetEraStart = encode`, i.e. `Serialise (Maybe
-            // Bound)`: `Nothing` = `array(0)`, `Just b` = `array(1) [b]`, and a
-            // `Bound` = `array(3) [time, slot, epoch]` (ouroboros-consensus
-            // release-5.4.0.1 `HardFork/Combinator/Ledger/Query.hs` L571-572).
+            // `encodeQueryAnytimeResult GetEraStart = encode`, i.e. `Serialise (Maybe Bound)`
+            // (ouroboros-consensus release-5.4.0.1 `HardFork/Combinator/Ledger/Query.hs`
+            // L571-572): `Nothing` = `array(0)`, `Just b` = `array(1) [b]`. Pinned to the golden
+            // `Result_AnytimeShelley` (`81 84 1b.. 1903e8 0a 00`).
             match start {
                 None => {
                     enc.array(0).ok();
                 }
                 Some(b) => {
                     enc.array(1).ok();
-                    enc.array(3).ok();
-                    encode_pico(enc, b.time_pico);
-                    enc.u64(b.slot).ok();
-                    enc.u64(b.epoch).ok();
+                    encode_bound(enc, b.time_pico, b.slot, b.epoch);
                 }
             }
         }
@@ -3756,6 +3753,17 @@ fn encode_pico(enc: &mut minicbor::Encoder<&mut Vec<u8>>, value: u128) {
     }
 }
 
+/// `Serialise Bound` (ouroboros-consensus release-5.4.0.1 `HardFork/History/Summary.hs`
+/// L573-581): `array(4) [boundTime, boundSlot, boundEpoch, boundNextPerasRound]`, the last
+/// written unconditionally (0 until Peras activates; the decoder accepts the legacy 3 too).
+fn encode_bound(enc: &mut minicbor::Encoder<&mut Vec<u8>>, time_pico: u128, slot: u64, epoch: u64) {
+    enc.array(4).ok();
+    encode_pico(enc, time_pico);
+    enc.u64(slot).ok();
+    enc.u64(epoch).ok();
+    enc.u64(0).ok();
+}
+
 fn encode_era_history(
     enc: &mut minicbor::Encoder<&mut Vec<u8>>,
     summaries: &[crate::node::n2c_query::types::EraSummary],
@@ -3763,34 +3771,31 @@ fn encode_era_history(
     // Wire format matching Haskell ouroboros-consensus Serialise instances:
     // Indefinite-length array of EraSummary entries.
     // Each EraSummary = array(3) [start_bound, era_end, era_params]
-    // Bound = array(3) [relative_time_pico, slot_no, epoch_no]
+    // Bound = array(4) [relative_time_pico, slot_no, epoch_no, next_peras_round = 0]
     // EraEnd: EraEnd(bound) = encode bound directly; EraUnbounded = null (0xf6)
     // EraParams = array(4) [epoch_size, slot_length_ms, safe_zone, genesis_window]
     // SafeZone: StandardSafeZone(n) = array(3) [0, n, array(1)[0]]
     //           UnsafeIndefiniteSafeZone = array(1) [1]
     //
-    // Peras (issue #459): Haskell ouroboros-consensus 1.0.0.0 extends `Bound`
-    // and the flat `EraParams` projection with an optional `peras_round` /
-    // `peras_round_length` field, encoded by varying the array length
-    // (3→4 and 4→5 respectively). dugite stays on the pre-Peras forms below
-    // until Peras activates on a network; see
-    // `dugite_consensus::peras_wire::{encode_bound, encode_era_params}` for
-    // the variable-length helpers and `decode_bound` / `decode_era_params`
-    // for the symmetric decoders.
+    // Peras: at the 5.4.0.1 pin `Bound` is ALREADY array(4), its last field written
+    // unconditionally (0 until Peras activates), as every bound of the golden
+    // `Result_HardFork` shows. The Peras extension that is still optional is `EraParams`
+    // (its flat projection grows from 4 to 5 fields), which dugite keeps in the pre-Peras
+    // form until Peras activates on a network; see
+    // `dugite_consensus::peras_wire::encode_era_params`.
     enc.begin_array().ok(); // indefinite-length array (0x9f)
     for (i, summary) in summaries.iter().enumerate() {
         enc.array(3).ok();
-        // Start bound: [time_pico, slot, epoch]
-        enc.array(3).ok();
-        encode_pico(enc, summary.start_time_pico);
-        enc.u64(summary.start_slot).ok();
-        enc.u64(summary.start_epoch).ok();
+        // Start bound: [time_pico, slot, epoch, nextPerasRound]
+        encode_bound(
+            enc,
+            summary.start_time_pico,
+            summary.start_slot,
+            summary.start_epoch,
+        );
         // Era end: EraEnd(bound) = Bound directly, EraUnbounded = null
         if let Some(end) = &summary.end {
-            enc.array(3).ok();
-            encode_pico(enc, end.time_pico);
-            enc.u64(end.slot).ok();
-            enc.u64(end.epoch).ok();
+            encode_bound(enc, end.time_pico, end.slot, end.epoch);
         } else {
             enc.null().ok();
         }
@@ -9350,6 +9355,98 @@ mod map_encoding_threshold_tests {
             e.f64(0.885).unwrap();
         }
         assert_eq!(hex::encode(reply), hex::encode(expected));
+    }
+
+    /// `Bound` is array(4) with a trailing `boundNextPerasRound = 0` at the 5.4.0.1 pin
+    /// (`HardFork/History/Summary.hs` L573-581), in `GetEraStart` and in every bound of the era
+    /// history. Byte-compared with ouroboros-consensus's own goldens
+    /// (`golden/cardano/QueryVersion3/CardanoNodeToClientVersion19/Result_AnytimeShelley` and
+    /// `Result_HardFork`, tag `release-ouroboros-consensus-5.4.0.1`).
+    #[test]
+    fn era_bounds_match_the_consensus_goldens() {
+        use crate::node::n2c_query::types::{EraBound, EraSummary};
+        // Result_AnytimeShelley: `Just (Bound 7_200_000_000_000_000 ps, slot 1000, epoch 10)`.
+        let golden_start = hex::decode("81841b0018de76816d80001903e80a00").unwrap();
+        let start = QueryResult::EraStart(Some(EraBound {
+            slot: 1000,
+            epoch: 10,
+            time_pico: 0x0018_de76_816d_8000,
+        }));
+        assert_eq!(
+            hex::encode(encode_query_result_payload(&start)),
+            hex::encode(&golden_start)
+        );
+
+        // Result_HardFork: two eras, every bound array(4).
+        let golden = hex::decode(concat!(
+            "9f838400000000841b0018de76816d80001903e80a00841864191b5883001481001483841b0018de76",
+            "816d80001903e80a00841b0019945ca262000019044c0b008418641907d08300182281001822ff"
+        ))
+        .unwrap();
+        let era =
+            |start: (u128, u64, u64), end: (u128, u64, u64), size, len, zone, window| EraSummary {
+                start_time_pico: start.0,
+                start_slot: start.1,
+                start_epoch: start.2,
+                end: Some(EraBound {
+                    time_pico: end.0,
+                    slot: end.1,
+                    epoch: end.2,
+                }),
+                epoch_size: size,
+                slot_length_ms: len,
+                safe_zone: zone,
+                genesis_window: window,
+            };
+        // Build the summaries from the golden's own bytes so the comparison cannot drift from it.
+        let mut d = minicbor::Decoder::new(&golden);
+        d.array().ok();
+        let mut rebuilt = Vec::new();
+        let read_bound = |d: &mut minicbor::Decoder<'_>| {
+            assert_eq!(
+                d.array().unwrap(),
+                Some(4),
+                "every golden bound is array(4)"
+            );
+            let time = d.u64().unwrap();
+            (
+                u128::from(time),
+                d.u64().unwrap(),
+                d.u64().unwrap(),
+                d.u64().unwrap(),
+            )
+        };
+        loop {
+            if d.datatype().unwrap() == minicbor::data::Type::Break {
+                break;
+            }
+            assert_eq!(d.array().unwrap(), Some(3));
+            let st = read_bound(&mut d);
+            let en = read_bound(&mut d);
+            assert_eq!(d.array().unwrap(), Some(4));
+            let size = d.u64().unwrap();
+            let len = d.u64().unwrap();
+            assert_eq!(d.array().unwrap(), Some(3));
+            assert_eq!(d.u8().unwrap(), 0);
+            let zone = d.u64().unwrap();
+            d.skip().unwrap();
+            let window = d.u64().unwrap();
+            rebuilt.push(era(
+                (st.0, st.1, st.2),
+                (en.0, en.1, en.2),
+                size,
+                len,
+                zone,
+                window,
+            ));
+        }
+        assert_eq!(rebuilt.len(), 2);
+        assert_eq!(
+            hex::encode(encode_query_result_payload(&QueryResult::EraHistory(
+                rebuilt
+            ))),
+            hex::encode(&golden)
+        );
     }
 
     #[test]

@@ -404,9 +404,15 @@ impl N2CClient {
         let mut enc = minicbor::Encoder::new(&mut inner);
         enc.array(2).map_err(cbor_err)?;
         enc.u32(2).map_err(cbor_err)?; // GetNonMyopicMemberRewards
+                                       // A `Set`: cardano-binary's `decodeSetSkel` refuses anything but strictly ascending
+                                       // elements, so the amounts are sorted and deduplicated (cardano-node rejects
+                                       // `--stake 2 --stake 1`).
+        let mut amounts = stake_amounts.to_vec();
+        amounts.sort_unstable();
+        amounts.dedup();
         enc.tag(minicbor::data::Tag::new(258)).map_err(cbor_err)?;
-        enc.array(stake_amounts.len() as u64).map_err(cbor_err)?;
-        for amount in stake_amounts {
+        enc.array(amounts.len() as u64).map_err(cbor_err)?;
+        for amount in &amounts {
             enc.array(2).map_err(cbor_err)?;
             enc.u8(0).map_err(cbor_err)?; // Left
             enc.u64(*amount).map_err(cbor_err)?;

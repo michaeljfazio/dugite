@@ -659,22 +659,33 @@ fn parse_era_history(raw: &[u8]) -> Result<Vec<EraSummaryView>> {
         if d.array().map_err(|_| bad("summary"))? != Some(3) {
             return Err(bad("summary is not array(3)"));
         }
-        if d.array().map_err(|_| bad("bound"))? != Some(3) {
-            return Err(bad("start bound is not array(3)"));
+        // `Serialise Bound` (ouroboros-consensus 5.4.0.1 `HardFork/History/Summary.hs`
+        // L573-595): array(4) `[time, slot, epoch, boundNextPerasRound]`; the decoder also
+        // accepts the legacy array(3), and so does this.
+        let bound_len = d.array().map_err(|_| bad("bound"))?;
+        if !matches!(bound_len, Some(3 | 4)) {
+            return Err(bad("start bound is not array(3) or array(4)"));
         }
         let start_time_pico = pico(d)?;
         let start_slot = d.u64().map_err(|_| bad("start slot"))?;
         let start_epoch = d.u64().map_err(|_| bad("start epoch"))?;
+        if bound_len == Some(4) {
+            d.u64().map_err(|_| bad("start nextPerasRound"))?;
+        }
         let end_slot = if d.datatype().map_err(|_| bad("end"))? == minicbor::data::Type::Null {
             d.null().map_err(|_| bad("null"))?;
             None
         } else {
-            if d.array().map_err(|_| bad("end bound"))? != Some(3) {
-                return Err(bad("end bound is not array(3)"));
+            let end_len = d.array().map_err(|_| bad("end bound"))?;
+            if !matches!(end_len, Some(3 | 4)) {
+                return Err(bad("end bound is not array(3) or array(4)"));
             }
             pico(d)?;
             let slot = d.u64().map_err(|_| bad("end slot"))?;
             d.skip().map_err(|_| bad("end epoch"))?;
+            if end_len == Some(4) {
+                d.u64().map_err(|_| bad("end nextPerasRound"))?;
+            }
             Some(slot)
         };
         let params = d.array().map_err(|_| bad("params"))?;

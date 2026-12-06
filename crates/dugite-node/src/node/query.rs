@@ -1384,6 +1384,13 @@ impl Node {
             vote_delegatees,
             drep_delegations,
             era_summaries: self.build_era_summaries(&ls, &eh),
+            known_era_transition: eh.to_era_summary_exports().last().and_then(|e| {
+                e.end.as_ref().map(|b| super::n2c_query::EraBound {
+                    slot: b.slot,
+                    epoch: b.epoch,
+                    time_pico: b.time_pico,
+                })
+            }),
             active_slots_coeff_num: self.shelley_genesis.as_ref().map_or(1, |g| {
                 let (n, _) = float_to_rational(g.active_slots_coeff);
                 n

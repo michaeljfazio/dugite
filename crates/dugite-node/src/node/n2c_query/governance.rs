@@ -216,13 +216,14 @@ pub(crate) fn handle_committee_state(
     decoder: &mut minicbor::Decoder<'_>,
 ) -> QueryResult {
     debug!("Query: GetCommitteeMembersState");
+    // `toCBOR` sets (cardano-binary `decodeSetSkel`): tag 258, definite, strictly ascending.
     let mut set_of_credentials = |name: &str| {
-        filter_arg(
+        filter::filter_arg_binary(
             decoder,
             name,
-            SetArgShape::Required,
             OnEmptySet::AllItems,
             read_credential,
+            |a, b| super::encoding::cmp_ledger_credential_parts(a.0, &a.1, b.0, &b.1),
         )
     };
     let cold = match set_of_credentials("GetCommitteeMembersState cold credentials") {

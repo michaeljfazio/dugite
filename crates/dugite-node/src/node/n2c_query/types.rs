@@ -1467,6 +1467,11 @@ pub struct NodeStateSnapshot {
     pub drep_delegations: Vec<DRepDelegationGroup>,
     /// Era summaries for GetEraHistory query
     pub era_summaries: Vec<EraSummary>,
+    /// The end of the CURRENT era when its transition is KNOWN (a hard fork confirmed in the
+    /// ledger), else `None`. `GetEraStart` for the next era answers from this alone
+    /// (`SituatedNext`: `Nothing` unless `singleEraTransition` is known); a horizon a
+    /// `GetInterpreter` summary may carry for the final era is not a transition.
+    pub known_era_transition: Option<EraBound>,
     /// Active slots coefficient as numerator/denominator
     pub active_slots_coeff_num: u64,
     pub active_slots_coeff_den: u64,
@@ -1572,6 +1577,7 @@ impl Default for NodeStateSnapshot {
             vote_delegatees: Vec::new(),
             drep_delegations: Vec::new(),
             era_summaries: Vec::new(),
+            known_era_transition: None,
             active_slots_coeff_num: 1,
             active_slots_coeff_den: 20,
             slots_per_kes_period: 129600,

@@ -3,7 +3,7 @@
 use num_bigint::BigInt;
 use tracing::{debug, warn};
 
-use super::filter::{err, filter_arg, FilterArgError, OnEmptySet, SetArgShape};
+use super::filter::{err, FilterArgError, OnEmptySet};
 use crate::node::n2c_query::types::{
     GenesisConfigSnapshot, NodeStateSnapshot, NonMyopicKey, NonMyopicRewardEntry, QueryResult,
     ShelleyPParamsSnapshot,
@@ -189,8 +189,12 @@ pub(crate) fn cmp_non_myopic_key(a: &NonMyopicKey, b: &NonMyopicKey) -> std::cmp
 
 /// Handle GetNonMyopicMemberRewards (tag 2).
 ///
-/// Implements the Haskell `getNonMyopicMemberRewards` formula from
-/// cardano-ledger-shelley.
+/// This is dugite's OWN approximation of cardano-ledger's `getNonMyopicMemberRewards`
+/// (`Shelley/API/Wallet.hs`), NOT its formula: it assumes ideal performance (no
+/// `percentile'` of the pool's likelihood history), takes the reward pot from the reserves
+/// rather than `rewardPotNM`, ranks no `getTopRankedPools` and applies no
+/// `spssPledge <= spssSelfDelegatedOwnersStake` gate. Only the wire shape (request and reply
+/// keys) is Haskell's; the values stay open.
 ///
 /// For each requested stake amount `t` and each registered pool:
 ///
@@ -226,20 +230,16 @@ pub fn handle_non_myopic_rewards(
     // client reads each answer back under the key it asked with. A request that
     // is not that shape is a decoding failure; the empty set is an empty answer
     // (`Map.fromSet` of nothing), not a default amount.
-    let keys = match filter_arg(
+    let keys = match super::filter::filter_arg_binary(
         decoder,
         "GetNonMyopicMemberRewards",
-        SetArgShape::Required,
         OnEmptySet::NoItems,
         read_non_myopic_key,
+        cmp_non_myopic_key,
     ) {
         Ok(keys) => keys.unwrap_or_default(),
         Err(e) => return *e,
     };
-    // A `Set`: ascending and without duplicates (`Either`'s derived order).
-    let mut keys = keys;
-    keys.sort_by(cmp_non_myopic_key);
-    keys.dedup();
     // The requested stake `t` per key: a `Left` amount as given, a `Right`
     // credential its stake in the current snapshot (0 when it is not delegated to a
     // registered pool). One pass over the accounts serves every requested credential.
@@ -1259,6 +1259,71 @@ mod tests {
         ));
     }
 
+    /// `decodeSetSkel` (cardano-base `FromCBOR.hs` L555-575): tag 258 required, a definite list,
+    /// strictly ascending elements. An unordered or duplicated set, an indefinite list and a set
+    /// with no tag are decoding failures.
+    #[test]
+    fn test_non_myopic_rewards_set_is_decoded_as_cardano_binary_does() {
+        let state = make_nm_state();
+        let left = |enc: &mut minicbor::Encoder<&mut Vec<u8>>, c: u64| {
+            enc.array(2).ok();
+            enc.u8(0).ok();
+            enc.u64(c).ok();
+        };
+        let tagged = |f: &dyn Fn(&mut minicbor::Encoder<&mut Vec<u8>>)| {
+            let mut b = Vec::new();
+            let mut e = minicbor::Encoder::new(&mut b);
+            f(&mut e);
+            b
+        };
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            (
+                "descending",
+                tagged(&|e| {
+                    e.tag(minicbor::data::Tag::new(258)).ok();
+                    e.array(2).ok();
+                    left(e, 2);
+                    left(e, 1);
+                }),
+            ),
+            (
+                "duplicate",
+                tagged(&|e| {
+                    e.tag(minicbor::data::Tag::new(258)).ok();
+                    e.array(2).ok();
+                    left(e, 1);
+                    left(e, 1);
+                }),
+            ),
+            (
+                "indefinite",
+                tagged(&|e| {
+                    e.tag(minicbor::data::Tag::new(258)).ok();
+                    e.begin_array().ok();
+                    left(e, 1);
+                    e.end().ok();
+                }),
+            ),
+            (
+                "no tag",
+                tagged(&|e| {
+                    e.array(1).ok();
+                    left(e, 1);
+                }),
+            ),
+        ];
+        for (name, buf) in cases {
+            let mut dec = minicbor::Decoder::new(&buf);
+            assert!(
+                matches!(
+                    handle_non_myopic_rewards(&state, &mut dec),
+                    QueryResult::Error(_)
+                ),
+                "{name} must be refused"
+            );
+        }
+    }
+
     /// A `Right credential` is answered under that credential, with the stake the credential
     /// holds in the current snapshot as `t` (`memShare (Right cred)`): the same pool rewards
     /// as a `Left` of that amount, and a credential that is not delegated has stake 0.
@@ -1282,16 +1347,17 @@ mod tests {
         let mut enc = minicbor::Encoder::new(&mut buf);
         enc.tag(minicbor::data::Tag::new(258)).ok();
         enc.array(3).ok();
-        for hash in [[0x77u8; 28], [0x88u8; 28]] {
-            enc.array(2).ok();
-            enc.u8(1).ok();
-            enc.array(2).ok();
-            enc.u8(if hash[0] == 0x77 { 1 } else { 0 }).ok();
-            enc.bytes(&hash).ok();
-        }
+        // A `toCBOR` set is ascending in `Either`'s order: Left, then script, then key.
         enc.array(2).ok();
         enc.u8(0).ok();
         enc.u64(30_000_000_000).ok();
+        for (kind, hash) in [(1u8, [0x77u8; 28]), (0u8, [0x88u8; 28])] {
+            enc.array(2).ok();
+            enc.u8(1).ok();
+            enc.array(2).ok();
+            enc.u8(kind).ok();
+            enc.bytes(&hash).ok();
+        }
         let mut dec = minicbor::Decoder::new(&buf);
         let entries = match handle_non_myopic_rewards(&state, &mut dec) {
             QueryResult::NonMyopicMemberRewards(e) => e,

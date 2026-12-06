@@ -435,7 +435,9 @@ impl QueryHandler {
                 time_pico: s.start_time_pico,
             })
         } else if era == current + 1 {
-            summaries.get(current as usize).and_then(|s| s.end.clone())
+            // Only a KNOWN transition (`SituatedNext`), never the safe-zone horizon the final
+            // era's `GetInterpreter` summary may carry as its end.
+            self.state.known_era_transition.clone()
         } else {
             None
         };

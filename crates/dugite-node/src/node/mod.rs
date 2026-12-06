@@ -15895,9 +15895,15 @@ mod tests {
         };
         let mut era_summaries: Vec<EraSummary> = (0..6).map(|i| summary(i, Some(i + 1))).collect();
         era_summaries.push(summary(6, Some(7)));
+        let transition = EraBound {
+            slot: 700,
+            epoch: 7,
+            time_pico: 7_000_000_000_000,
+        };
         let state = NodeStateSnapshot {
             era: 6,
-            era_summaries,
+            era_summaries: era_summaries.clone(),
+            known_era_transition: Some(transition),
             ..Default::default()
         };
         let dir = tempfile::tempdir().unwrap();
@@ -15905,12 +15911,13 @@ mod tests {
         let anytime = |era: u8| vec![0x82, 0x03, 0x82, 0x00, 0x83, 0x01, 0x81, 0x00, era];
         // MsgResult [4, Maybe Bound]: `Just [time_pico, slot, epoch]` for era 3.
         //   82 04 | 81 | 83 | time (1e12 * 3 as a CBOR uint) | 19 012c (slot 300) | 03 (epoch)
-        let mut expected_era3 = vec![0x82, 0x04, 0x81, 0x83, 0x1b];
+        // A `Bound` is array(4): `[time, slot, epoch, boundNextPerasRound = 0]`.
+        let mut expected_era3 = vec![0x82, 0x04, 0x81, 0x84, 0x1b];
         expected_era3.extend(3_000_000_000_000u64.to_be_bytes());
-        expected_era3.extend([0x19, 0x01, 0x2c, 0x03]);
-        let mut expected_era7 = vec![0x82, 0x04, 0x81, 0x83, 0x1b];
+        expected_era3.extend([0x19, 0x01, 0x2c, 0x03, 0x00]);
+        let mut expected_era7 = vec![0x82, 0x04, 0x81, 0x84, 0x1b];
         expected_era7.extend(7_000_000_000_000u64.to_be_bytes());
-        expected_era7.extend([0x19, 0x02, 0xbc, 0x07]);
+        expected_era7.extend([0x19, 0x02, 0xbc, 0x07, 0x00]);
         let cases: Vec<(&str, Vec<u8>, Vec<u8>)> = vec![
             // GetEraStart, a past era, the current era, the next era (its start is the
             // current era's known end), a later era (`Nothing`).
@@ -15934,6 +15941,26 @@ mod tests {
             let reply = recv_within(&mut client).await.expect("answered").unwrap();
             assert_eq!(reply, expected, "{name}");
         }
+        drop(client);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+
+        // The final era's `GetInterpreter` summary may carry a safe-zone HORIZON as its end
+        // (it is not a transition): `GetEraStart` for the next era is still `Nothing`, because
+        // no hard fork is known (`SituatedNext` needs `singleEraTransition`).
+        let state = NodeStateSnapshot {
+            era: 6,
+            era_summaries,
+            known_era_transition: None,
+            ..Default::default()
+        };
+        let (mut client, server) = connect_to_lsq_state(dir.path(), "shapes_horizon", state).await;
+        client.send_query(anytime(7)).await.unwrap();
+        let reply = recv_within(&mut client).await.expect("answered").unwrap();
+        assert_eq!(
+            reply,
+            vec![0x82, 0x04, 0x80],
+            "a horizon is not a known transition"
+        );
         drop(client);
         let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
 
