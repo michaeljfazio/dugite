@@ -351,7 +351,11 @@ fn read_byron_tx_attributes(r: &mut Reader<'_>) -> Result<Vec<(u8, Vec<u8>)>, Se
                 "byron tx attributes: keys are not strictly increasing".into(),
             ));
         }
-        out.push((key, r.read_bytes_owned()?));
+        // `DecCBOR BSL.ByteString = fromStrict <$> decodeBytes` (`DecCBOR.hs`
+        // L424-426), and `decodeBytes` below decoder version 12 is
+        // `decodeBytesDefinite` = cborg's `decodeBytes` (`Decoder.hs` L353-363):
+        // an indefinite (chunked) byte string is refused at Byron's version 1.
+        out.push((key, r.read_bytes()?.to_vec()));
     }
     Ok(out)
 }
