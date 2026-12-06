@@ -310,8 +310,8 @@ LEDGER/test_5895	AGREED_REJECT validator=GovActionsDoNotExist pre=none #0e3da85f
 # 1 vector(s), issue -: AGREED_REJECT validator=MissingCertificateWitness pre=none
 LEDGER/test_7795	AGREED_REJECT validator=MissingCertificateWitness pre=none #b04162314352	-
 
-# 1 vector(s), issue -: AGREED_REJECT validator=Phase2NoCostModel+ScriptDataHashMismatch pre=none
-LEDGER/test_7843	AGREED_REJECT validator=Phase2NoCostModel+ScriptDataHashMismatch pre=none #8b442a50cdba	-
+# 1 vector(s), issue -: AGREED_REJECT validator=Phase2NoCostModel pre=none
+LEDGER/test_7843	AGREED_REJECT validator=Phase2NoCostModel pre=none #e42756cf1e76	-
 
 # 1 vector(s), issue -: AGREED_REJECT validator=ProposalDepositIncorrect pre=none
 LEDGER/test_5949	AGREED_REJECT validator=ProposalDepositIncorrect pre=none #e83e5908115a	-
