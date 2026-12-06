@@ -559,10 +559,15 @@ impl LedgerContext for NodeRpcAdapter {
                 // live set.
                 let utxo_view = &ledger.utxo.utxo_set;
                 let protocol_major = ledger.epochs.protocol_params.protocol_version_major as u32;
+                // The LEDGER's cost models, exactly as admission hands them to the
+                // evaluator (`validation/mod.rs`: `params.cost_models.to_cbor()`): `None` here
+                // made the evaluator charge default models, so the reported ExUnits could
+                // differ from what admission charges.
+                let cost_models_cbor = eval_cost_models_cbor(&ledger.epochs.protocol_params);
                 let report_outcome = dugite_ledger::evaluate_plutus_scripts_with_reports(
                     tx,
                     utxo_view,
-                    None, // cost models — phase-2 evaluator falls back to per-step defaults
+                    cost_models_cbor.as_deref(),
                     max_units,
                     &self.slot_config,
                     protocol_major,
@@ -842,9 +847,32 @@ pub fn build_tip_feed() -> (TipFeed, TipPublisher) {
     (feed, publisher)
 }
 
+/// The cost models `eval_tx` hands the evaluator: the LEDGER's, as admission does
+/// (`validation/mod.rs`, Phase-2 branch: `params.cost_models.to_cbor()`). `None` would make the
+/// evaluator charge its built-in defaults.
+fn eval_cost_models_cbor(
+    params: &dugite_primitives::protocol_params::ProtocolParameters,
+) -> Option<Vec<u8>> {
+    params.cost_models.to_cbor()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `EvalTx` evaluates with the ledger's cost models, never with none. A ledger that
+    /// carries a V3 model reports it; a different model reports different bytes (so the value
+    /// really is read from the ledger and not a constant).
+    #[test]
+    fn eval_tx_uses_the_ledgers_cost_models() {
+        let mut params = dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults();
+        params.cost_models.plutus_v3 = Some(vec![7; 297]);
+        let a = eval_cost_models_cbor(&params).expect("the ledger's models are passed on");
+        assert_eq!(Some(a.clone()), params.cost_models.to_cbor());
+        params.cost_models.plutus_v3 = Some(vec![8; 297]);
+        let b = eval_cost_models_cbor(&params).expect("passed on");
+        assert_ne!(a, b, "the bytes follow the ledger's models");
+    }
 
     // ─── decimal_to_rational (issue #1009) ─────────────────────────────
 

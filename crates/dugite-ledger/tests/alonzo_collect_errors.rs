@@ -424,3 +424,46 @@ fn a_script_without_a_redeemer_refuses_the_block_in_every_era() {
         }
     }
 }
+
+/// Mempool REVALIDATION skips Phase-2 on an unchanged protocol version and cost models, and must
+/// run it again when either changed (`reapply_tx_for_mempool_with_phase2`): a transaction
+/// admitted under the old basis could otherwise be forged into a block as `is_valid = true`
+/// with a script that no longer evaluates the same. The transaction is Phase-1-clean and has a
+/// redeemer; with no slot configuration an EVALUATED Phase-2 reports `MissingSlotConfig`, a
+/// skipped one reports nothing, so the two modes are told apart by their verdict.
+#[test]
+fn mempool_revalidation_reruns_phase2_only_when_the_basis_changed() {
+    use dugite_ledger::validation::{reapply_tx_for_mempool_with_phase2, ValidationContext};
+    for row in ROWS {
+        let b = build(row, true, true, true);
+        let run = |rerun: bool| {
+            reapply_tx_for_mempool_with_phase2(
+                &b.tx,
+                &b.utxo_set(),
+                &b.params,
+                100,
+                600,
+                None,
+                ValidationContext::default(),
+                rerun,
+            )
+        };
+        run(false).unwrap_or_else(|e| panic!("{row:?}: skipped Phase-2 passes: {e:?}"));
+        // A transaction admitted before the node recorded any basis (a fresh process whose
+        // first block changes the protocol version or cost models): `None` must re-run it.
+        let rerun_for_unknown_basis =
+            dugite_ledger::validation::Phase2Basis::of(&b.params).invalidates(None);
+        assert!(
+            rerun_for_unknown_basis,
+            "{row:?}: unknown basis fails closed"
+        );
+        let errors = run(rerun_for_unknown_basis)
+            .expect_err(&format!("{row:?}: Phase-2 runs again for an unknown basis"));
+        assert!(
+            errors
+                .iter()
+                .any(|e| matches!(e, ValidationError::MissingSlotConfig)),
+            "{row:?}: the re-run reached the evaluator: {errors:?}"
+        );
+    }
+}
