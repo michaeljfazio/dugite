@@ -328,9 +328,23 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// Random text of at most `limit` UTF-8 BYTES (`text .size (0 .. limit)`, `textSizeN`):
+    /// lossy decoding turns each invalid byte into a 3-byte U+FFFD, so the byte count of the
+    /// source is not a bound on the text.
+    fn bounded_text(&mut self, limit: usize) -> String {
+        let mut text = String::from_utf8_lossy(&self.bytes(64)).into_owned();
+        while text.len() > limit {
+            text.pop();
+        }
+        text
+    }
+
     pub fn anchor(&mut self) -> Anchor {
+        // `url = text .size (0 .. 128)` (`textSizeN`): lossy UTF-8 turns each invalid byte
+        // into a 3-byte U+FFFD, so 64 random bytes can exceed 128 bytes of text.
+        let url = self.bounded_text(128);
         Anchor {
-            url: String::from_utf8_lossy(&self.bytes(64)).into_owned(),
+            url,
             data_hash: self.hash32(),
         }
     }
@@ -338,7 +352,8 @@ impl<'a> Gen<'a> {
     pub fn gov_action_id(&mut self) -> GovActionId {
         GovActionId {
             transaction_id: self.hash32(),
-            action_index: self.u32(),
+            // `GovActionIx` is a `Word16` (`decodeWord16`).
+            action_index: u32::from(self.u32() as u16),
         }
     }
 
@@ -435,8 +450,9 @@ impl<'a> Gen<'a> {
             }
         }
         // Both halves of key 14 together, or neither.
+        // The major version is `decodeVersion` (`mkVersion32`; the ledger decoder expects at most 12).
         let pv = if has_protocol_version && self.chance(230) {
-            Some(self.u64())
+            Some(self.u64() % 13)
         } else {
             None
         };
@@ -444,13 +460,13 @@ impl<'a> Gen<'a> {
         ProtocolParamUpdate {
             min_fee_a: opt!(self, self.u64()),
             min_fee_b: opt!(self, self.u64()),
-            max_block_body_size: opt!(self, self.u64()),
-            max_tx_size: opt!(self, self.u64()),
-            max_block_header_size: opt!(self, self.u64()),
+            max_block_body_size: opt!(self, self.word32()),
+            max_tx_size: opt!(self, self.word32()),
+            max_block_header_size: opt!(self, self.word16()),
             key_deposit: opt!(self, self.lovelace()),
             pool_deposit: opt!(self, self.lovelace()),
-            e_max: opt!(self, self.u64()),
-            n_opt: opt!(self, self.u64()),
+            e_max: opt!(self, self.word32()),
+            n_opt: opt!(self, self.word16()),
             a0: opt!(self, self.rational()),
             rho: opt!(self, self.rational()),
             tau: opt!(self, self.rational()),
@@ -464,7 +480,7 @@ impl<'a> Gen<'a> {
                 .then(|| opt!(self, self.lovelace()))
                 .flatten(),
             cost_models: has_plutus_params
-                .then(|| opt!(self, self.cost_models()))
+                .then(|| opt!(self, self.cost_models(matches!(shape, Alonzo | Babbage))))
                 .flatten(),
             execution_costs: has_plutus_params
                 .then(|| {
@@ -483,9 +499,15 @@ impl<'a> Gen<'a> {
             max_block_ex_units: has_plutus_params
                 .then(|| opt!(self, self.ex_units()))
                 .flatten(),
-            max_val_size: has_plutus_params.then(|| opt!(self, self.u64())).flatten(),
-            collateral_percentage: has_plutus_params.then(|| opt!(self, self.u64())).flatten(),
-            max_collateral_inputs: has_plutus_params.then(|| opt!(self, self.u64())).flatten(),
+            max_val_size: has_plutus_params
+                .then(|| opt!(self, self.word32()))
+                .flatten(),
+            collateral_percentage: has_plutus_params
+                .then(|| opt!(self, self.word16()))
+                .flatten(),
+            max_collateral_inputs: has_plutus_params
+                .then(|| opt!(self, self.word16()))
+                .flatten(),
             min_fee_ref_script_cost_per_byte: has_governance
                 .then(|| opt!(self, self.rational()))
                 .flatten(),
@@ -502,7 +524,7 @@ impl<'a> Gen<'a> {
             gov_action_deposit: has_governance
                 .then(|| opt!(self, self.lovelace()))
                 .flatten(),
-            gov_action_lifetime: has_governance.then(|| opt!(self, self.u64())).flatten(),
+            gov_action_lifetime: has_governance.then(|| opt!(self, self.word32())).flatten(),
             // Key 26 — the ten DRep voting thresholds, in the order Haskell's
             // `EncCBOR DRepVotingThresholds` writes them. All ten are drawn
             // independently so a permutation is observable.
@@ -523,9 +545,9 @@ impl<'a> Gen<'a> {
             pvt_committee_no_confidence: pool_group[2].clone(),
             pvt_hard_fork: pool_group[3].clone(),
             pvt_pp_security_group: pool_group[4].clone(),
-            min_committee_size: has_governance.then(|| opt!(self, self.u64())).flatten(),
-            committee_term_limit: has_governance.then(|| opt!(self, self.u64())).flatten(),
-            drep_activity: has_governance.then(|| opt!(self, self.u64())).flatten(),
+            min_committee_size: has_governance.then(|| opt!(self, self.word16())).flatten(),
+            committee_term_limit: has_governance.then(|| opt!(self, self.word32())).flatten(),
+            drep_activity: has_governance.then(|| opt!(self, self.word32())).flatten(),
             // Dijkstra keys 34-37.
             max_ref_script_size_per_block: has_dijkstra_refscript
                 .then(|| opt!(self, self.u32()))
@@ -543,14 +565,43 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// A `Word32` protocol-parameter value: the decoder range-checks these keys
+    /// (`decodeWord32`), so a wider draw is a value Haskell cannot decode.
+    fn word32(&mut self) -> u64 {
+        u64::from(self.u32())
+    }
+
+    /// A `Word16` protocol-parameter value (`decodeWord16`).
+    fn word16(&mut self) -> u64 {
+        u64::from(self.u32() as u16)
+    }
+
     pub fn ex_units(&mut self) -> ExUnits {
         ExUnits {
-            mem: self.coin(),
-            steps: self.coin(),
+            // `ExUnits` fields are range-checked to `Int64` (`ExUnits` `DecCBOR`): a larger draw
+            // is a value cardano-ledger cannot decode.
+            mem: self.coin() & (i64::MAX as u64),
+            steps: self.coin() & (i64::MAX as u64),
         }
     }
 
-    pub fn cost_models(&mut self) -> CostModels {
+    /// `legacy` is an Alonzo or Babbage update (decoder version < 9): cardano-ledger decodes
+    /// its cost models with `decodeCostModelsFailing` / `decodeCostModelLegacy`
+    /// (`CostModels.hs` L372-408, rev 95b369053fd3), which accepts only languages 0 and 1 with
+    /// EXACTLY 166 (PlutusV1) and 175 (PlutusV2) values. Any other shape is a value Haskell
+    /// cannot decode, so generating it made the target's P1 fail on every Alonzo input (#1551).
+    /// From Conway on the map is lenient: any length, any language.
+    pub fn cost_models(&mut self, legacy: bool) -> CostModels {
+        if legacy {
+            let exact = |g: &mut Self, n: usize| (0..n).map(|_| g.u64() as i64).collect();
+            return CostModels {
+                plutus_v1: self.chance(200).then(|| exact(self, 166)),
+                plutus_v2: self.chance(200).then(|| exact(self, 175)),
+                plutus_v3: None,
+                plutus_v4: None,
+                unknown_cost_models: BTreeMap::new(),
+            };
+        }
         let model = |g: &mut Self| {
             let len = g.collection_len(40);
             (0..len).map(|_| g.u64() as i64).collect::<Vec<i64>>()
@@ -598,10 +649,10 @@ impl<'a> Gen<'a> {
             },
             1 => Relay::SingleHostName {
                 port,
-                dns_name: String::from_utf8_lossy(&self.bytes(32)).into_owned(),
+                dns_name: self.bounded_text(64),
             },
             _ => Relay::MultiHostName {
-                dns_name: String::from_utf8_lossy(&self.bytes(32)).into_owned(),
+                dns_name: self.bounded_text(64),
             },
         }
     }
@@ -616,7 +667,7 @@ impl<'a> Gen<'a> {
             },
             1 => GovAction::HardForkInitiation {
                 prev_action_id: self.maybe_gov_action_id(),
-                protocol_version: (self.u64(), self.u64()),
+                protocol_version: (self.u64() % 13, u64::from(self.u32())),
             },
             2 => {
                 let len = self.collection_len(30);
@@ -699,7 +750,7 @@ impl<'a> Gen<'a> {
             pool_owners: dedup_preserving_order((0..owner_len).map(|_| self.hash28()).collect()),
             relays: (0..relay_len).map(|_| self.relay()).collect(),
             pool_metadata: self.chance(160).then(|| PoolMetadata {
-                url: String::from_utf8_lossy(&self.bytes(64)).into_owned(),
+                url: self.bounded_text(64),
                 hash: self.hash32(),
             }),
         }
@@ -1023,7 +1074,9 @@ impl Gen<'_> {
     pub fn tx_input(&mut self) -> TransactionInput {
         TransactionInput {
             transaction_id: self.hash32(),
-            index: self.u32(),
+            // `TxIx` is a `Word16` (`BaseTypes.hs` L925-928): a larger index is a value
+            // cardano-ledger cannot decode.
+            index: u32::from(self.u32() as u16),
         }
     }
 
@@ -1154,7 +1207,7 @@ impl Gen<'_> {
         let mut redeemer_set: Vec<Redeemer> = Vec::new();
         for _ in 0..redeemers {
             let redeemer = Redeemer {
-                tag: match self.choice(6) {
+                tag: match self.choice(if era >= Era::Conway { 6 } else { 4 }) {
                     0 => RedeemerTag::Spend,
                     1 => RedeemerTag::Mint,
                     2 => RedeemerTag::Cert,
@@ -1348,7 +1401,9 @@ impl Gen<'_> {
             BTreeMap::new();
         for _ in 0..voters {
             let voter = self.voter();
-            let n = self.collection_len(4);
+            // `VotingProcedures` requires every voter to carry at least one vote
+            // ("VotingProcedures require votes, but Voter: ... didn't have any").
+            let n = self.collection_len(4).max(1);
             let mut inner = BTreeMap::new();
             for _ in 0..n {
                 inner.insert(self.gov_action_id(), self.voting_procedure());
@@ -1947,7 +2002,7 @@ impl Gen<'_> {
             BTreeMap::new();
         for _ in 0..voters {
             let voter = self.voter();
-            let n = self.collection_len(3);
+            let n = self.collection_len(3).max(1);
             let mut inner = BTreeMap::new();
             for _ in 0..n {
                 inner.insert(self.gov_action_id(), self.voting_procedure());
