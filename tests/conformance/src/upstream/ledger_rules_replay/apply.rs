@@ -238,7 +238,13 @@ fn variant_name<T: std::fmt::Debug>(v: &T) -> String {
 
 /// Apply a NEWEPOCH signal (an `EpochNo`) to `state`.
 pub fn apply_newepoch(mut state: LedgerState, signal_epoch: u64) -> Applied {
-    run(&mut state, &block(signal_epoch * IMP_EPOCH_LENGTH, vec![]))
+    // The NEWEPOCH rule under test has no block, so the tick carries the era the
+    // ledger itself says the boundary adopts. A fixed Conway tag is rejected as
+    // `WrongBlockEra` once the imported pulser enacts a hard fork at this
+    // boundary, which is a verdict on the harness's block and not on the rule.
+    let mut b = block(signal_epoch * IMP_EPOCH_LENGTH, vec![]);
+    b.era = state.era_due_at_next_boundary();
+    run(&mut state, &b)
 }
 
 fn panic_message(p: &Box<dyn std::any::Any + Send>) -> String {
