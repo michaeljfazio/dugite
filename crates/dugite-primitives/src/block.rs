@@ -406,6 +406,11 @@ pub struct ByronUpdProposal {
     pub params_update: ByronParamsUpdate,
     /// `softwareVersion` — `(application name, version number)`.
     pub software_version: (String, u32),
+    /// The keys of `data`, the proposal's `metadata :: Map SystemTag _`
+    /// (`Update/Proposal.hs`): the system tags `registerSoftwareUpdate`
+    /// checks one by one (`checkSystemTag`). The values are not used by any
+    /// rule.
+    pub software_metadata_tags: Vec<String>,
     /// `from` — the proposer's 64-byte extended verification key.
     ///
     /// Not listed in the design doc's §3.1 struct sketch, but required by

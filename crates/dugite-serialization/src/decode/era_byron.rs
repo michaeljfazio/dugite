@@ -723,9 +723,26 @@ fn read_byron_upprop(r: &mut Reader<'_>) -> Result<ByronUpdProposal, Serializati
     let sv_number = u32::try_from(sv_number).map_err(|_| {
         SerializationError::CborDecode("byron softwareVersion number exceeds u32".into())
     })?;
-    // data: { * text => [hash,hash,hash,hash] } — opaque, feeds only the raw
-    // span the up_id hash is computed over.
-    r.skip()?;
+    // data: { * text => [hash,hash,hash,hash] } — the values feed only the raw
+    // span the up_id hash is computed over; the KEYS are the system tags
+    // `registerSoftwareUpdate` checks.
+    let mut software_metadata_tags: Vec<String> = Vec::new();
+    match r.read_map_header()? {
+        Some(n) => {
+            for _ in 0..n {
+                software_metadata_tags.push(r.read_str_owned()?);
+                r.skip()?;
+            }
+        }
+        // An indefinite map (previously skipped whole): read to its break.
+        None => {
+            while r.peek_byte() != Some(0xff) {
+                software_metadata_tags.push(r.read_str_owned()?);
+                r.skip()?;
+            }
+            r.expect_break()?;
+        }
+    }
     // attributes — opaque, same reason.
     r.skip()?;
     let body_span = r.slice_from(body_start).to_vec();
@@ -744,6 +761,7 @@ fn read_byron_upprop(r: &mut Reader<'_>) -> Result<ByronUpdProposal, Serializati
         protocol_version,
         params_update,
         software_version: (sv_name, sv_number),
+        software_metadata_tags,
         proposer_vk,
         body_span,
         signature,

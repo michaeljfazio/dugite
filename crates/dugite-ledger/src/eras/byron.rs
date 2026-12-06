@@ -1100,11 +1100,30 @@ pub enum ByronUpdateError {
     VersionCannotFollow,
     #[error("proposal fails canUpdate (size/maxBlockSize/maxTxSize/scriptVersion bounds)")]
     CannotUpdate,
-    #[error(
-        "proposal sets txFeePolicy, which this implementation captures raw and cannot apply \
-         (unreachable on every real network — mainnet/preprod/preview never change it on-chain)"
-    )]
-    UnsupportedTxFeePolicyOverride,
+    /// `txFeePolicy` in a proposal's parameter update does not decode as a
+    /// `TxFeePolicy`: upstream fails to decode the block.
+    #[error("proposal's txFeePolicy does not decode as a TxFeePolicy (TxSizeLinear)")]
+    MalformedTxFeePolicy,
+    /// `Registration.SystemTagError` (`checkSystemTag`): a metadata key longer
+    /// than 10 characters or not ASCII.
+    #[error("software update metadata system tag {0:?} is longer than 10 characters or not ASCII")]
+    InvalidSystemTag(String),
+    /// `DuplicateSoftwareVersion`: a software update for this application is
+    /// already registered.
+    #[error("a software update for application {0:?} is already registered")]
+    DuplicateSoftwareVersion(String),
+    /// `SoftwareVersionError` (`checkApplicationName`): an application name
+    /// longer than 12 characters or not ASCII.
+    #[error("application name {0:?} is longer than 12 characters or not ASCII")]
+    InvalidApplicationName(String),
+    /// `InvalidSoftwareVersion` (`svCanFollow`): not exactly the current
+    /// version plus one (0 or 1 for a new application).
+    #[error("software version {version} of {app:?} does not follow the registered version")]
+    InvalidSoftwareVersion { app: String, version: u32 },
+    /// `Endorsement.MultipleProposalsForProtocolVersion`: two registered
+    /// proposals propose the endorsed protocol version.
+    #[error("several registered proposals propose protocol version {0:?}")]
+    MultipleProposalsForProtocolVersion((u16, u16, u8)),
     #[error("proposal id is not registered")]
     ProposalNotRegistered,
     #[error("this genesis key has already voted on this proposal")]
@@ -1416,15 +1435,90 @@ fn up_adpt_thd(num_gen_keys: u64, pp: &ByronProtocolParameters) -> u64 {
     (min_thd * num_gen_keys as u128 / 1_000_000_000_000_000u128) as u64
 }
 
+/// Decode a `TxFeePolicy` (`Common/TxFeePolicy.hs` L93-99, `TxSizeLinear.hs`
+/// L70-75) into the adopted record's `(summand, (numerator, denominator))`.
+///
+/// `[0, #6.24(bytes(cbor [a, b]))]` with `a` and `b` `Nano`s, i.e. integers
+/// scaled by 10^9: `a` becomes `round (a / 10^9)` lovelace (`mkLovelace .
+/// round`, at most `maxLovelaceVal`) and `b` the exact rational `b / 10^9`,
+/// reduced as Haskell's `Rational` is. `None` if it does not decode.
+fn decode_tx_fee_policy(raw: &[u8]) -> Option<(u64, (u64, u64))> {
+    fn int(d: &mut minicbor::Decoder<'_>) -> Option<u128> {
+        // `Nano` is an `Integer`: an unsigned int, or a positive bignum.
+        match d.datatype().ok()? {
+            minicbor::data::Type::Tag => {
+                if d.tag().ok()?.as_u64() != 2 {
+                    return None;
+                }
+                let bytes = d.bytes().ok()?;
+                if bytes.len() > 16 {
+                    return None;
+                }
+                Some(
+                    bytes
+                        .iter()
+                        .fold(0u128, |acc, b| (acc << 8) | u128::from(*b)),
+                )
+            }
+            _ => Some(u128::from(d.u64().ok()?)),
+        }
+    }
+    let mut d = minicbor::Decoder::new(raw);
+    if d.array().ok()? != Some(2) || d.u8().ok()? != 0 {
+        return None;
+    }
+    if d.tag().ok()?.as_u64() != 24 {
+        return None;
+    }
+    let inner = d.bytes().ok()?;
+    if d.position() != raw.len() {
+        return None;
+    }
+    let mut i = minicbor::Decoder::new(inner);
+    if i.array().ok()? != Some(2) {
+        return None;
+    }
+    let (a, b) = (int(&mut i)?, int(&mut i)?);
+    if i.position() != inner.len() {
+        return None;
+    }
+    const NANO: u128 = 1_000_000_000;
+    // `round` of a / 10^9: to nearest, ties to even.
+    let (q, r) = (a / NANO, a % NANO);
+    let summand = if 2 * r > NANO || (2 * r == NANO && q % 2 == 1) {
+        q + 1
+    } else {
+        q
+    };
+    if summand > 45_000_000_000_000_000 {
+        return None;
+    }
+    fn gcd(a: u128, b: u128) -> u128 {
+        if b == 0 {
+            a
+        } else {
+            gcd(b, a % b)
+        }
+    }
+    let g = gcd(b, NANO);
+    let (num, den) = (b / g, NANO / g);
+    Some((
+        u64::try_from(summand).ok()?,
+        (u64::try_from(num).ok()?, u64::try_from(den).ok()?),
+    ))
+}
+
 /// `PPU.apply` — overlay a sparse `ByronParamsUpdate` onto a full adopted
-/// record. The caller must have already rejected a `Some` `tx_fee_policy`
-/// (see [`ByronUpdateError::UnsupportedTxFeePolicyOverride`]); this function
-/// therefore always carries `base.tx_fee_policy` through unchanged.
+/// record (`ppuTxFeePolicy` included: `Update/ProtocolParametersUpdate.hs`).
 fn apply_params_update(
     base: &ByronProtocolParameters,
     update: &ByronParamsUpdate,
-) -> ByronProtocolParameters {
-    ByronProtocolParameters {
+) -> Result<ByronProtocolParameters, ByronUpdateError> {
+    let tx_fee_policy = match &update.tx_fee_policy {
+        Some(raw) => decode_tx_fee_policy(raw).ok_or(ByronUpdateError::MalformedTxFeePolicy)?,
+        None => base.tx_fee_policy,
+    };
+    Ok(ByronProtocolParameters {
         script_version: update.script_version.unwrap_or(base.script_version),
         slot_duration: update.slot_duration.unwrap_or(base.slot_duration),
         max_block_size: update.max_block_size.unwrap_or(base.max_block_size),
@@ -1439,18 +1533,28 @@ fn apply_params_update(
             .unwrap_or(base.update_proposal_thd),
         update_implicit: update.update_implicit.unwrap_or(base.update_implicit),
         soft_fork_rule: update.soft_fork_rule.unwrap_or(base.soft_fork_rule),
-        tx_fee_policy: base.tx_fee_policy,
+        tx_fee_policy,
         unlock_stake_epoch: update.unlock_stake_epoch.unwrap_or(base.unlock_stake_epoch),
-    }
+    })
 }
 
-/// `pvCanFollow`: same major ⇒ minor+1; major+1 ⇒ minor 0.
+/// `pvCanFollow` (`Registration.hs` L489-497):
+/// `adoptedPV < newPV && isNextVersion`, where `isNextVersion` matches
+/// `newMajor - adoptedMajor` (`Word16`, so it wraps) against 0 (then
+/// `newMinor == adoptedMinor + 1`, also wrapping) or 1 (then `newMinor == 0`).
 fn pv_can_follow(new: (u16, u16, u8), old: (u16, u16, u8)) -> bool {
-    (new.0 == old.0 && new.1 == old.1 + 1) || (new.0 == old.0 + 1 && new.1 == 0)
+    old < new
+        && match new.0.wrapping_sub(old.0) {
+            0 => new.1 == old.1.wrapping_add(1),
+            1 => new.1 == 0,
+            _ => false,
+        }
 }
 
-/// `canUpdate` (`Registration.hs`): proposal size bound, block/tx size
-/// growth bounds, script-version step bound.
+/// `canUpdate` (`Registration.hs` L509-542): proposal size bound, block/tx size
+/// growth bounds, and the script version staying the same or going up by one
+/// (`0 <= scriptVersionDiff && scriptVersionDiff <= 1`, a `Word16` difference:
+/// a DEcrease wraps to a large number and is refused).
 fn can_update(
     base: &ByronProtocolParameters,
     applied: &ByronProtocolParameters,
@@ -1459,7 +1563,7 @@ fn can_update(
     proposal_size <= base.max_proposal_size
         && applied.max_block_size <= base.max_block_size.saturating_mul(2)
         && applied.max_tx_size < applied.max_block_size
-        && applied.script_version.abs_diff(base.script_version) <= 1
+        && applied.script_version.wrapping_sub(base.script_version) <= 1
 }
 
 /// `Delegation.Scheduling::scheduleCertificate` (Scheduling.hs:176+).
@@ -1728,9 +1832,7 @@ fn register_proposal(
     // Check 2 (design doc §4.1) — `verifySignatureDecoded ...
     // \`orThrowError\` InvalidSignature`, immediately after genesis-delegate
     // resolution and before every component check below (upstream's own
-    // order; `UnsupportedTxFeePolicyOverride` right after it is a
-    // dugite-only modelling guard with no direct upstream counterpart, so
-    // its position relative to this check carries no fidelity claim).
+    // order).
     if !verify_proposal_signature(
         &proposal.proposer_vk,
         &proposal.body_span,
@@ -1739,34 +1841,31 @@ fn register_proposal(
     ) {
         return Err(ByronUpdateError::InvalidSignature);
     }
-    if proposal.params_update.tx_fee_policy.is_some() {
-        return Err(ByronUpdateError::UnsupportedTxFeePolicyOverride);
-    }
-
+    // `registerProposalComponents` (Registration.hs L376-392). Every check is
+    // made BEFORE anything is written, so a refused proposal leaves the state
+    // untouched (upstream's `MonadError` aborts the whole block).
     let applied_params =
-        apply_params_update(&update.adopted_protocol_parameters, &proposal.params_update);
-    let protocol_version_changed = proposal.protocol_version != update.adopted_protocol_version
-        || applied_params != update.adopted_protocol_parameters;
-    // "New" relative to whatever `app_versions` currently records for this
-    // app name — `None` (nothing recorded yet) counts as new. Note
-    // `register_vote`'s confirmation branch does NOT promote into
-    // `app_versions` (design doc §4: nothing downstream of it is modelled,
-    // since none of #1084's five dump fields read it), so in the CURRENT
-    // implementation this is always `true` in practice and the null-update
-    // rejection below is reachable only via its PROTOCOL half. That is a
-    // deliberate scope limit, not a bug: a software-only null proposal that
-    // wrongly registers here touches no field this implementation reports.
-    let software_version_is_new = update
-        .app_versions
-        .get(&proposal.software_version.0)
-        .map(|(v, _)| *v != proposal.software_version.1)
-        .unwrap_or(true);
+        apply_params_update(&update.adopted_protocol_parameters, &proposal.params_update)?;
+    let (app_name, app_version) = (&proposal.software_version.0, proposal.software_version.1);
 
-    if !protocol_version_changed && !software_version_is_new {
+    // `softwareVersionChanged`, `protocolVersionChanged` (L402-407).
+    let software_version_changed = update
+        .app_versions
+        .get(app_name)
+        .map(|(v, _)| *v != app_version)
+        .unwrap_or(true);
+    let protocol_version_changed = !(proposal.protocol_version == update.adopted_protocol_version
+        && applied_params == update.adopted_protocol_parameters);
+
+    // L377-378. The `nullUpdateExemptions` of L442-449 are the legacy staging
+    // network (protocol magic 633343913, slots 969188 and 1915231); the node
+    // runs mainnet, preprod and preview only, so they are not modelled.
+    if !(protocol_version_changed || software_version_changed) {
         return Err(ByronUpdateError::NullUpdate);
     }
 
     if protocol_version_changed {
+        // `registerProtocolUpdate` (L467-486).
         let duplicate_version = update
             .registered_protocol_update_proposals
             .values()
@@ -1784,6 +1883,37 @@ fn register_proposal(
         ) {
             return Err(ByronUpdateError::CannotUpdate);
         }
+    }
+    if software_version_changed {
+        // `registerSoftwareUpdate` (L559-576), in upstream's order.
+        for tag in &proposal.software_metadata_tags {
+            if tag.chars().count() > 10 || !tag.is_ascii() {
+                return Err(ByronUpdateError::InvalidSystemTag(tag.clone()));
+            }
+        }
+        if update
+            .registered_software_update_proposals
+            .values()
+            .any(|(name, _)| name == app_name)
+        {
+            return Err(ByronUpdateError::DuplicateSoftwareVersion(app_name.clone()));
+        }
+        if app_name.chars().count() > 12 || !app_name.is_ascii() {
+            return Err(ByronUpdateError::InvalidApplicationName(app_name.clone()));
+        }
+        let can_follow = match update.app_versions.get(app_name) {
+            None => app_version == 0 || app_version == 1,
+            Some((current, _)) => u64::from(app_version) == u64::from(*current) + 1,
+        };
+        if !can_follow {
+            return Err(ByronUpdateError::InvalidSoftwareVersion {
+                app: app_name.clone(),
+                version: app_version,
+            });
+        }
+    }
+
+    if protocol_version_changed {
         tracing::debug!(
             slot = current_slot,
             up_id = %proposal.up_id.to_hex(),
@@ -1796,7 +1926,7 @@ fn register_proposal(
             .registered_protocol_update_proposals
             .insert(proposal.up_id, (proposal.protocol_version, applied_params));
     }
-    if software_version_is_new {
+    if software_version_changed {
         update
             .registered_software_update_proposals
             .insert(proposal.up_id, proposal.software_version.clone());
@@ -1885,13 +2015,33 @@ fn register_vote(
             update
                 .confirmed_proposals
                 .insert(vote.proposal_id, current_slot);
-            // Promotes the software half into `app_versions` upstream
-            // (`registerVotes`, Interface.hs:315-355). Not modelled: nothing
-            // downstream of `app_versions` exists in this implementation
-            // (design doc §4), and the five #1084 dump fields never read it.
+            // The software half is promoted into `app_versions` by
+            // [`promote_confirmed_software_updates`], once per block after
+            // all of its votes, as `registerVotes` does.
         }
     }
     Ok(())
+}
+
+/// The tail of `Interface.hs::registerVotes` (L322-356), run for EVERY main
+/// block after its votes: each registered software update whose proposal is now
+/// confirmed becomes the application's version (stamped with the current
+/// slot), and leaves `registeredSoftwareUpdateProposals`. Without it
+/// `app_versions` stays empty, and the null-update, duplicate and
+/// `svCanFollow` rules of `registerSoftwareUpdate` have nothing to check.
+fn promote_confirmed_software_updates(update: &mut ByronUpdateState, current_slot: u64) {
+    let confirmed: Vec<Hash32> = update
+        .registered_software_update_proposals
+        .keys()
+        .filter(|id| update.confirmed_proposals.contains_key(*id))
+        .copied()
+        .collect();
+    // `M.fromList` over the proposals in `UpId` order: the later one wins.
+    for id in confirmed {
+        if let Some((name, version)) = update.registered_software_update_proposals.remove(&id) {
+            update.app_versions.insert(name, (version, current_slot));
+        }
+    }
 }
 
 /// `Endorsement::register` + `Interface.hs::registerEndorsement`
@@ -1927,17 +2077,26 @@ fn register_endorsement(
     num_gen_keys: usize,
     endorsed_version: (u16, u16, u8),
     issuer_key_hash: Hash28,
-) {
+) -> Result<(), ByronUpdateError> {
     // `Endorsement.register`'s `case M.toList (M.filter ...) of` — a
     // registered protocol proposal that DOES propose `endorsed_version`.
     // `[] -> pure st`: no match means nothing below is even attempted
     // (Haskell never forces the `registeredEndorsements'` where-binding in
     // that branch, so the endorsement is not recorded either).
-    let matching = update
+    let mut matches = update
         .registered_protocol_update_proposals
         .iter()
-        .find(|(_, (pv, _))| *pv == endorsed_version)
+        .filter(|(_, (pv, _))| *pv == endorsed_version);
+    let matching = matches
+        .next()
         .map(|(upid, (pv, params))| (*upid, *pv, params.clone()));
+    // `_ -> throwError $ MultipleProposalsForProtocolVersion pv`
+    // (Endorsement.hs L183-184): the wrapper's prune below is not reached.
+    if matches.next().is_some() {
+        return Err(ByronUpdateError::MultipleProposalsForProtocolVersion(
+            endorsed_version,
+        ));
+    }
 
     if let Some((up_id, pv, params)) = matching {
         // `isConfirmedAndStable upId` (Endorsement.hs:194-197):
@@ -1997,6 +2156,7 @@ fn register_endorsement(
     // `Interface.hs::registerEndorsement`'s UNCONDITIONAL prune — always
     // runs, regardless of every branch above.
     prune_stale_proposals(update, current_slot);
+    Ok(())
 }
 
 /// Per-endorsement-registration pruning (`Interface.hs`): proposals older
@@ -2276,7 +2436,9 @@ pub fn apply_update_payload(
     // `issuer_pubkey` (the genesis key doing the delegating) read from
     // consensus-data field 1. See `ByronBlockAux::delegate_pubkey`'s doc.
     let delegate_key_hash = byron_key_hash(&aux.delegate_pubkey);
-    register_endorsement(
+    // `registerVotes`' tail: promote the software updates the votes confirmed.
+    promote_confirmed_software_updates(update, current_slot);
+    match register_endorsement(
         update,
         delegation_map_rev,
         current_slot,
@@ -2284,7 +2446,22 @@ pub fn apply_update_payload(
         num_gen_keys,
         aux.protocol_version,
         delegate_key_hash,
-    );
+    ) {
+        Ok(()) => {}
+        Err(e) if mode == ByronApplyMode::ValidateAll => {
+            return Err(LedgerError::ByronRuleViolation {
+                slot: current_slot,
+                rule: format!("update endorsement: {e}"),
+            });
+        }
+        Err(e) => {
+            tracing::warn!(
+                slot = current_slot,
+                error = %e,
+                "byron endorsement rejected by the endorsement rules — skipped"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -3525,6 +3702,7 @@ mod byron_update_state_tests {
             protocol_version,
             params_update,
             software_version,
+            software_metadata_tags: Vec::new(),
             proposer_vk: proposer.xpub.to_vec(),
             signature: proposer.sign(&msg),
             body_span,
@@ -3870,7 +4048,8 @@ mod byron_update_state_tests {
                 7,
                 proposal.protocol_version,
                 issuer_hash,
-            );
+            )
+            .unwrap();
         }
         assert!(
             sub.update.candidate_protocol_updates.is_empty(),
@@ -3886,7 +4065,8 @@ mod byron_update_state_tests {
                 7,
                 proposal.protocol_version,
                 issuer_hash,
-            );
+            )
+            .unwrap();
         }
         assert_eq!(
             sub.update.candidate_protocol_updates.len(),
@@ -3957,6 +4137,7 @@ mod byron_update_state_tests {
                 ..Default::default()
             },
             software_version: ("x".to_string(), 1),
+            software_metadata_tags: Vec::new(),
             proposer_vk: pk(99), // not a genesis delegate
             body_span: Vec::new(),
             signature: Vec::new(),
@@ -3969,16 +4150,13 @@ mod byron_update_state_tests {
         assert_eq!(err, ByronUpdateError::NotGenesisDelegate);
     }
 
-    #[test]
-    fn register_proposal_rejects_tx_fee_policy_override() {
-        // #1092: the signature check (check 2) now runs BEFORE
-        // `UnsupportedTxFeePolicyOverride` (check 3), so the proposer needs
-        // a REAL keypair to reach the check this test targets.
-        let g0_kp = TestKeypair::new(0);
-        let g0 = byron_key_hash(&g0_kp.xpub);
-        let mut delegation_map_rev = BTreeMap::new();
-        delegation_map_rev.insert(g0, g0);
-        let mut update = ByronUpdateState {
+    /// A signing proposer plus the state a proposal registers against.
+    fn proposal_fixture() -> (TestKeypair, BTreeMap<Hash28, Hash28>, ByronUpdateState) {
+        let kp = TestKeypair::new(0);
+        let g0 = byron_key_hash(&kp.xpub);
+        let mut rev = BTreeMap::new();
+        rev.insert(g0, g0);
+        let update = ByronUpdateState {
             current_epoch: 0,
             adopted_protocol_version: (1, 0, 0),
             adopted_protocol_parameters: mainnet_genesis_params(),
@@ -3991,26 +4169,351 @@ mod byron_update_state_tests {
             registered_endorsements: BTreeSet::new(),
             proposal_registration_slot: BTreeMap::new(),
         };
-        let proposal = signed_proposal(
-            &g0_kp,
-            Hash32::from_bytes([0xCC; 32]),
-            b"tx-fee-policy-override body span placeholder".to_vec(),
-            (1, 1, 0),
-            ByronParamsUpdate {
-                tx_fee_policy: Some(vec![0x00]),
-                ..Default::default()
-            },
-            ("x".to_string(), 1),
+        (kp, rev, update)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn register(
+        kp: &TestKeypair,
+        rev: &BTreeMap<Hash28, Hash28>,
+        update: &mut ByronUpdateState,
+        id: u8,
+        pv: (u16, u16, u8),
+        params: ByronParamsUpdate,
+        sw: (&str, u32),
+        tags: &[&str],
+    ) -> Result<(), ByronUpdateError> {
+        let mut proposal = signed_proposal(
+            kp,
+            Hash32::from_bytes([id; 32]),
+            format!("proposal {id} body span placeholder").into_bytes(),
+            pv,
+            params,
+            (sw.0.to_string(), sw.1),
         );
-        let err = register_proposal(
+        proposal.software_metadata_tags = tags.iter().map(|t| t.to_string()).collect();
+        register_proposal(update, rev, 100, &proposal, &test_magic_cbor())
+    }
+
+    /// `TxFeePolicy` wire form: `[0, #6.24(bytes(cbor [a_nano, b_nano]))]`.
+    fn fee_policy_cbor(a_nano: u64, b_nano: u64) -> Vec<u8> {
+        let mut inner = Vec::new();
+        let mut e = minicbor::Encoder::new(&mut inner);
+        e.array(2)
+            .unwrap()
+            .u64(a_nano)
+            .unwrap()
+            .u64(b_nano)
+            .unwrap();
+        let mut out = Vec::new();
+        let mut e = minicbor::Encoder::new(&mut out);
+        e.array(2).unwrap().u8(0).unwrap();
+        e.tag(minicbor::data::Tag::new(24))
+            .unwrap()
+            .bytes(&inner)
+            .unwrap();
+        out
+    }
+
+    /// `Registration.hs` L559-576 and L402-407: a software update is checked
+    /// (system tags, duplicate application, application name, `svCanFollow`),
+    /// and a proposal changing nothing is a null update.
+    #[test]
+    fn software_update_rules() {
+        let (kp, rev, base) = proposal_fixture();
+        let reg = |update: &mut ByronUpdateState, id, sw, tags: &[&str]| {
+            register(
+                &kp,
+                &rev,
+                update,
+                id,
+                (1, 0, 0),
+                ByronParamsUpdate::default(),
+                sw,
+                tags,
+            )
+        };
+        // A new application starts at 0 or 1 ...
+        reg(&mut base.clone(), 1, ("cardano-sl", 0), &[]).expect("version 0");
+        reg(&mut base.clone(), 1, ("cardano-sl", 1), &[]).expect("version 1");
+        // ... never at 2.
+        assert_eq!(
+            reg(&mut base.clone(), 1, ("cardano-sl", 2), &[]).unwrap_err(),
+            ByronUpdateError::InvalidSoftwareVersion {
+                app: "cardano-sl".into(),
+                version: 2
+            }
+        );
+        // An application name is at most 12 ASCII characters.
+        reg(&mut base.clone(), 1, ("123456789012", 1), &[]).expect("12 characters");
+        assert!(matches!(
+            reg(&mut base.clone(), 1, ("1234567890123", 1), &[]).unwrap_err(),
+            ByronUpdateError::InvalidApplicationName(_)
+        ));
+        assert!(matches!(
+            reg(&mut base.clone(), 1, ("caf\u{e9}", 1), &[]).unwrap_err(),
+            ByronUpdateError::InvalidApplicationName(_)
+        ));
+        // A system tag is at most 10 ASCII characters.
+        reg(&mut base.clone(), 1, ("a", 1), &["1234567890"]).expect("10 characters");
+        assert!(matches!(
+            reg(&mut base.clone(), 1, ("a", 1), &["12345678901"]).unwrap_err(),
+            ByronUpdateError::InvalidSystemTag(_)
+        ));
+        assert!(matches!(
+            reg(&mut base.clone(), 1, ("a", 1), &["ok", "w\u{ef}n"]).unwrap_err(),
+            ByronUpdateError::InvalidSystemTag(_)
+        ));
+        // A second registered update for the same application, whatever its
+        // version, is a duplicate.
+        let mut update = base.clone();
+        reg(&mut update, 1, ("cardano-sl", 1), &[]).unwrap();
+        assert_eq!(
+            reg(&mut update, 2, ("cardano-sl", 2), &[]).unwrap_err(),
+            ByronUpdateError::DuplicateSoftwareVersion("cardano-sl".into())
+        );
+        // Once confirmed (and promoted) the application is at version 1: the
+        // next must be exactly 2, and the same version again changes nothing.
+        update
+            .confirmed_proposals
+            .insert(Hash32::from_bytes([1; 32]), 100);
+        promote_confirmed_software_updates(&mut update, 101);
+        assert_eq!(update.app_versions["cardano-sl"], (1, 101));
+        assert!(update.registered_software_update_proposals.is_empty());
+        assert_eq!(
+            reg(&mut update, 3, ("cardano-sl", 3), &[]).unwrap_err(),
+            ByronUpdateError::InvalidSoftwareVersion {
+                app: "cardano-sl".into(),
+                version: 3
+            }
+        );
+        reg(&mut update.clone(), 3, ("cardano-sl", 2), &[]).expect("version + 1");
+        assert_eq!(
+            reg(&mut update, 3, ("cardano-sl", 1), &[]).unwrap_err(),
+            ByronUpdateError::NullUpdate,
+            "same protocol version, same parameters, same software version"
+        );
+    }
+
+    /// `canUpdate` (`Registration.hs` L525-528): the script version stays or
+    /// goes up by exactly one. A DEcrease is refused (it used to be allowed).
+    #[test]
+    fn script_version_may_only_stay_or_rise_by_one() {
+        let (kp, rev, mut base) = proposal_fixture();
+        base.adopted_protocol_parameters.script_version = 3;
+        let with_script = |v: u16| ByronParamsUpdate {
+            script_version: Some(v),
+            ..Default::default()
+        };
+        let reg = |v| {
+            register(
+                &kp,
+                &rev,
+                &mut base.clone(),
+                9,
+                (1, 1, 0),
+                with_script(v),
+                ("x", 1),
+                &[],
+            )
+        };
+        reg(3).expect("same");
+        reg(4).expect("+1");
+        assert_eq!(reg(5).unwrap_err(), ByronUpdateError::CannotUpdate, "+2");
+        assert_eq!(reg(2).unwrap_err(), ByronUpdateError::CannotUpdate, "-1");
+        assert_eq!(reg(0).unwrap_err(), ByronUpdateError::CannotUpdate, "-3");
+    }
+
+    /// `pvCanFollow` is `adoptedPV < newPV && isNextVersion` in `Word16`.
+    #[test]
+    fn pv_can_follow_wraps_like_word16() {
+        assert!(!pv_can_follow((1, 0, 0), (1, 65535, 0)), "wrapped minor");
+        assert!(!pv_can_follow((0, 0, 0), (65535, 3, 0)), "wrapped major");
+        assert!(pv_can_follow((1, 65535, 0), (1, 65534, 0)));
+        assert!(!pv_can_follow((1, 1, 0), (1, 1, 0)), "not greater");
+    }
+
+    /// A proposal that sets `txFeePolicy` is applied (`PPU.apply`), not refused:
+    /// the adopted record carries it.
+    #[test]
+    fn a_tx_fee_policy_update_is_applied() {
+        // genesis wire values: summand 155381e9, multiplier 43946e6.
+        assert_eq!(
+            decode_tx_fee_policy(&fee_policy_cbor(155_381_000_000_000, 43_946_000_000)),
+            Some((155_381, (21_973, 500)))
+        );
+        // round-half-even of a / 1e9: 2.5 -> 2, 3.5 -> 4, 2.6 -> 3
+        assert_eq!(
+            decode_tx_fee_policy(&fee_policy_cbor(2_500_000_000, 1_000_000_000)),
+            Some((2, (1, 1)))
+        );
+        assert_eq!(
+            decode_tx_fee_policy(&fee_policy_cbor(3_500_000_000, 1_000_000_000)),
+            Some((4, (1, 1)))
+        );
+        assert_eq!(
+            decode_tx_fee_policy(&fee_policy_cbor(2_600_000_000, 0)),
+            Some((3, (0, 1)))
+        );
+        // Malformed: wrong tag, wrong arity, trailing byte, > maxLovelaceVal.
+        let mut bad_tag = fee_policy_cbor(1, 1);
+        bad_tag[1] = 1;
+        assert_eq!(decode_tx_fee_policy(&bad_tag), None);
+        assert_eq!(decode_tx_fee_policy(&[0x00]), None);
+        let mut trailing = fee_policy_cbor(1, 1);
+        trailing.push(0);
+        assert_eq!(decode_tx_fee_policy(&trailing), None);
+        // A summand above maxLovelaceVal (45e15 lovelace = 45e24 nano, a bignum).
+        let big = |lovelace: u128| {
+            let nano = (lovelace * 1_000_000_000).to_be_bytes();
+            let nano = &nano[nano.iter().position(|b| *b != 0).unwrap()..];
+            let mut inner = Vec::new();
+            let mut e = minicbor::Encoder::new(&mut inner);
+            e.array(2).unwrap();
+            e.tag(minicbor::data::Tag::new(2))
+                .unwrap()
+                .bytes(nano)
+                .unwrap();
+            e.u64(1).unwrap();
+            let mut out = Vec::new();
+            let mut e = minicbor::Encoder::new(&mut out);
+            e.array(2).unwrap().u8(0).unwrap();
+            e.tag(minicbor::data::Tag::new(24))
+                .unwrap()
+                .bytes(&inner)
+                .unwrap();
+            out
+        };
+        assert_eq!(
+            decode_tx_fee_policy(&big(45_000_000_000_000_000)),
+            Some((45_000_000_000_000_000, (1, 1_000_000_000)))
+        );
+        assert_eq!(decode_tx_fee_policy(&big(45_000_000_000_000_001)), None);
+
+        let (kp, rev, mut update) = proposal_fixture();
+        let params = ByronParamsUpdate {
+            tx_fee_policy: Some(fee_policy_cbor(200_000_000_000_000, 44_000_000_000)),
+            ..Default::default()
+        };
+        register(&kp, &rev, &mut update, 7, (1, 1, 0), params, ("x", 1), &[])
+            .expect("a txFeePolicy update registers");
+        let (_, applied) =
+            &update.registered_protocol_update_proposals[&Hash32::from_bytes([7; 32])];
+        assert_eq!(applied.tx_fee_policy, (200_000, (44, 1)));
+        let (summand, (mult_num, mult_den)) = applied.tx_fee_policy;
+        let policy = ByronFeePolicy {
+            summand,
+            mult_num,
+            mult_den,
+        };
+        assert_eq!(policy.min_fee(100), Some(200_000 + 4_400));
+        // A txFeePolicy that does not decode is a block that does not decode.
+        let bad = ByronParamsUpdate {
+            tx_fee_policy: Some(vec![0x00]),
+            ..Default::default()
+        };
+        let (kp, rev, mut update) = proposal_fixture();
+        assert_eq!(
+            register(&kp, &rev, &mut update, 8, (1, 1, 0), bad, ("x", 1), &[]).unwrap_err(),
+            ByronUpdateError::MalformedTxFeePolicy
+        );
+        assert!(update.registered_protocol_update_proposals.is_empty());
+    }
+
+    /// REAL chain proposals through the new rules: the mainnet block (epoch 3,
+    /// slot 73486) and the two preprod blocks that carry an update proposal.
+    /// The state is the one such a proposal registers against: the genesis
+    /// parameters, version (0,0,0), no software versions, the proposer a
+    /// delegate. Every one must pass `registerProposal` exactly as Haskell
+    /// accepted it on chain (signature included, with the network's own magic).
+    #[test]
+    fn real_chain_proposals_pass_the_software_and_protocol_rules() {
+        let fixtures = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../dugite-serialization/tests/fixtures/byron_blocks"
+        );
+        let mut proposals = Vec::new();
+        let hexblock = std::fs::read_to_string(format!("{fixtures}/pallas_byron5.hex")).unwrap();
+        let b = dugite_serialization::decode_block(&hex::decode(hexblock.trim()).unwrap()).unwrap();
+        proposals.push(("mainnet", 764_824_073u64, b.byron.unwrap().upd_proposal));
+        let text = std::fs::read_to_string(format!("{fixtures}/preprod_byron_era.hex")).unwrap();
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            let b = dugite_serialization::decode_block_with_byron_epoch_length(
+                &hex::decode(line.trim()).unwrap(),
+                21_600,
+            )
+            .unwrap();
+            if let Some(aux) = b.byron {
+                if aux.upd_proposal.is_some() {
+                    proposals.push(("preprod", 1u64, aux.upd_proposal));
+                }
+            }
+        }
+        let mut checked = 0;
+        for (net, magic, proposal) in proposals {
+            let Some(p) = proposal else { continue };
+            let (_, mut rev, mut update) = proposal_fixture();
+            // The version that was adopted when the proposal was made.
+            update.adopted_protocol_version = (p.protocol_version.0.saturating_sub(1), 0, 0);
+            if p.protocol_version == (0, 0, 0) {
+                update.adopted_protocol_version = (0, 0, 0);
+            }
+            rev.insert(
+                byron_key_hash(&p.proposer_vk),
+                byron_key_hash(&p.proposer_vk),
+            );
+            eprintln!(
+                "REAL {net} proposal: pv {:?} software {:?} tags {:?} params {:?}",
+                p.protocol_version, p.software_version, p.software_metadata_tags, p.params_update
+            );
+            register_proposal(&mut update, &rev, 100, &p, &network_magic_cbor(magic))
+                .unwrap_or_else(|e| panic!("{net}: a real proposal was refused: {e}"));
+            checked += 1;
+        }
+        assert!(checked >= 2, "{checked} real proposals");
+    }
+
+    /// `Endorsement.register` (L183-184): two registered proposals for the
+    /// endorsed protocol version are an error, not "take the first".
+    #[test]
+    fn two_proposals_for_one_endorsed_version_are_an_error() {
+        let (_, rev, mut update) = proposal_fixture();
+        for id in [0x11u8, 0x12] {
+            update.registered_protocol_update_proposals.insert(
+                Hash32::from_bytes([id; 32]),
+                ((1, 1, 0), mainnet_genesis_params()),
+            );
+            update
+                .confirmed_proposals
+                .insert(Hash32::from_bytes([id; 32]), 0);
+        }
+        let before = update.clone();
+        let err = register_endorsement(
             &mut update,
-            &delegation_map_rev,
-            100,
-            &proposal,
-            &test_magic_cbor(),
+            &rev,
+            100_000,
+            MAINNET_K,
+            7,
+            (1, 1, 0),
+            byron_key_hash(&pk(0)),
         )
         .unwrap_err();
-        assert_eq!(err, ByronUpdateError::UnsupportedTxFeePolicyOverride);
+        assert_eq!(
+            err,
+            ByronUpdateError::MultipleProposalsForProtocolVersion((1, 1, 0))
+        );
+        assert_eq!(update, before, "an error leaves the state alone");
+        // One proposal for another version is no problem.
+        register_endorsement(
+            &mut update,
+            &rev,
+            100_000,
+            MAINNET_K,
+            7,
+            (1, 2, 0),
+            byron_key_hash(&pk(0)),
+        )
+        .expect("no proposal for (1,2,0)");
     }
 
     #[test]
@@ -4120,7 +4623,8 @@ mod byron_update_state_tests {
             7,
             (1, 1, 0),
             byron_key_hash(&pk(0)),
-        );
+        )
+        .unwrap();
         assert!(update.registered_endorsements.is_empty());
         assert!(update.candidate_protocol_updates.is_empty());
     }
