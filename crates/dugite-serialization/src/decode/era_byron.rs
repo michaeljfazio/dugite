@@ -206,16 +206,10 @@ fn read_byron_tx_input(r: &mut Reader<'_>) -> Result<TransactionInput, Serializa
 /// where `address = [addr_payload, crc32]` (a 2-element array).
 #[cfg(test)]
 fn read_byron_tx_output(r: &mut Reader<'_>) -> Result<TransactionOutput, SerializationError> {
-    read_byron_tx_output_spanned(r, &mut Vec::new())
+    read_byron_tx_output_spanned(r)
 }
 
-/// A Byron output address whose wire bytes differ from the canonical
-/// re-encoding Haskell stores: `(start, end)` of the original bytes within the
-/// transaction, and the canonical bytes that replace them.
-type AddressRewrite = (usize, usize, Vec<u8>);
-
-/// [`read_byron_tx_output`], recording in `rewrites` where the address is not
-/// already in canonical form.
+/// One Byron `TxOut`.
 ///
 /// The address is decoded the way the Byron era decodes it (any outer array
 /// head, see [`dugite_primitives::address::ByronAddress::from_byron_era_wire_bytes`]),
@@ -223,7 +217,6 @@ type AddressRewrite = (usize, usize, Vec<u8>);
 /// `0x82`. The output carries the canonical bytes Byron's UTxO stores.
 fn read_byron_tx_output_spanned(
     r: &mut Reader<'_>,
-    rewrites: &mut Vec<AddressRewrite>,
 ) -> Result<TransactionOutput, SerializationError> {
     // [address, coin]
     let arr_len = r.read_array_header()?;
@@ -238,17 +231,12 @@ fn read_byron_tx_output_spanned(
     // Capture the raw bytes of the address CBOR (a CRC-protected array(2)).
     let addr_start = r.position();
     r.skip()?;
-    let addr_end = r.position();
     let addr_raw = r.slice_from(addr_start).to_vec();
 
     let amount = r.read_uint()?;
 
     let byron = ByronAddress::from_byron_era_wire_bytes(&addr_raw)
         .map_err(|e| SerializationError::InvalidData(format!("byron output address: {e}")))?;
-    if byron.payload != addr_raw {
-        rewrites.push((addr_start, addr_end, byron.payload.clone()));
-    }
-
     Ok(TransactionOutput {
         address: Address::Byron(byron),
         value: Value::lovelace(amount),
@@ -259,30 +247,113 @@ fn read_byron_tx_output_spanned(
     })
 }
 
-/// The Byron transaction id.
+/// A CBOR head of `major` for `n`, in the shortest form (what `cborg` writes).
+fn cbor_head(major: u8, n: u64) -> Vec<u8> {
+    let m = major << 5;
+    match n {
+        0..=23 => vec![m | n as u8],
+        24..=0xff => vec![m | 24, n as u8],
+        0x100..=0xffff => {
+            let mut v = vec![m | 25];
+            v.extend((n as u16).to_be_bytes());
+            v
+        }
+        0x1_0000..=0xffff_ffff => {
+            let mut v = vec![m | 26];
+            v.extend((n as u32).to_be_bytes());
+            v
+        }
+        _ => {
+            let mut v = vec![m | 27];
+            v.extend(n.to_be_bytes());
+            v
+        }
+    }
+}
+
+/// The Byron transaction id, `serializeCborHash` of the DECODED `Tx`.
 ///
-/// cardano-ledger rev 95b369053fd3 `Cardano/Chain/UTxO/UTxO.hs` L187-188:
-/// `txOutputUTxO` keys a transaction's outputs by `txId = serializeCborHash`
-/// of the DECODED `Tx`, i.e. the hash of its re-encoding, not of the bytes in
-/// the block. (The block's `TxProof` and the witness signatures use the
-/// original bytes: `recoverTxProof` / `recoverSigData`.) The two coincide for
-/// every canonically encoded transaction. When an output address was not
-/// canonical, the id is the hash of the transaction with each such address
-/// replaced by its canonical form. This does not re-encode any other part of
-/// the transaction.
-fn byron_tx_id(raw_tx_cbor: &[u8], rewrites: &[AddressRewrite]) -> Hash32 {
-    if rewrites.is_empty() {
-        return blake2b_256(raw_tx_cbor);
+/// cardano-ledger rev 95b369053fd3 `Cardano/Chain/UTxO/UTxO.hs` L176-188:
+/// `txOutputUTxO` keys a transaction's outputs by `txId = serializeCborHash`,
+/// `Crypto/Hashing.hs` L212-213 / L264-265: the hash of `serialize
+/// byronProtVer` of the value, i.e. of the CANONICAL re-encoding of the `Tx`,
+/// not of the bytes in the block. (The block's `TxProof`, the witness signing
+/// data and the fee size use the original bytes: `recoverTxProof`,
+/// `recoverSigData`, the `ATxAux` annotation.) Byron's encoders (`UTxO/Tx.hs`
+/// L102-108, L164-169, L204-206):
+///
+/// * `Tx`: `array(3)` of inputs, outputs, attributes;
+/// * `NonEmpty a`: `encCBOR . toList`, a list, which below encoder version 2
+///   is INDEFINITE (`Encoding/Encoder.hs` L499-508);
+/// * `TxIn`: `[0, #6.24(bytes(cbor [txid, ix]))]` with `ix :: Word16`;
+/// * `TxOut`: `[address, lovelace]`, the address as `serialize'` writes it
+///   (`ByronAddressPayload::canonical_wire_bytes`, already what the decoded
+///   output holds) and the lovelace a minimal `Word64`;
+/// * attributes: a definite `Map Word8 ByteString` in ascending key order
+///   (`Encoder.hs` L397-408), every head minimal.
+///
+/// The decoder accepts wider heads wherever Haskell's `decodeListLen`,
+/// `decodeWord*` and `decodeBytes` do (a `98 03` Tx head, `1b 00..` lovelace, a
+/// wide `TxIn` array head, a wide `ix`), so a block can carry a transaction whose
+/// id is NOT the hash of its bytes. For every canonically encoded transaction
+/// (all of mainnet's) the two coincide.
+fn byron_tx_id(
+    inputs: &[TransactionInput],
+    outputs: &[TransactionOutput],
+    attributes: &[(u8, Vec<u8>)],
+) -> Hash32 {
+    let mut enc = vec![0x83, 0x9f];
+    for input in inputs {
+        let mut inner = vec![0x82, 0x58, 0x20];
+        inner.extend_from_slice(input.transaction_id.as_bytes());
+        inner.extend(cbor_head(0, u64::from(input.index)));
+        enc.extend([0x82, 0x00, 0xd8, 0x18]);
+        enc.extend(cbor_head(2, inner.len() as u64));
+        enc.extend(inner);
     }
-    let mut spliced = Vec::with_capacity(raw_tx_cbor.len());
-    let mut at = 0;
-    for (start, end, canonical) in rewrites {
-        spliced.extend_from_slice(&raw_tx_cbor[at..*start]);
-        spliced.extend_from_slice(canonical);
-        at = *end;
+    enc.extend([0xff, 0x9f]);
+    for output in outputs {
+        enc.push(0x82);
+        match &output.address {
+            Address::Byron(b) => enc.extend_from_slice(&b.payload),
+            // `read_byron_tx_output_spanned` only builds Byron addresses.
+            other => enc.extend(other.to_bytes()),
+        }
+        enc.extend(cbor_head(0, output.value.coin.0));
     }
-    spliced.extend_from_slice(&raw_tx_cbor[at..]);
-    blake2b_256(&spliced)
+    enc.push(0xff);
+    enc.extend(cbor_head(5, attributes.len() as u64));
+    for (key, value) in attributes {
+        enc.extend(cbor_head(0, u64::from(*key)));
+        enc.extend(cbor_head(2, value.len() as u64));
+        enc.extend_from_slice(value);
+    }
+    blake2b_256(&enc)
+}
+
+/// A Byron `TxAttributes` (`Attributes ()`, `Common/Attributes.hs` L129-130 +
+/// L213-221): `decCBOR @(Map Word8 ByteString)` at Byron's decoder version
+/// (< 2) is `decodeMapSkel`: a DEFINITE map whose keys are `Word8`, STRICTLY
+/// increasing (`Decoder.hs` L726-760, L805-813), the values definite byte
+/// strings.
+fn read_byron_tx_attributes(r: &mut Reader<'_>) -> Result<Vec<(u8, Vec<u8>)>, SerializationError> {
+    let n = r.read_map_header()?.ok_or_else(|| {
+        SerializationError::CborDecode("byron tx attributes: indefinite-length map".into())
+    })?;
+    let mut out: Vec<(u8, Vec<u8>)> = Vec::new();
+    for _ in 0..n {
+        let key = r.read_uint()?;
+        let key = u8::try_from(key).map_err(|_| {
+            SerializationError::CborDecode(format!("byron tx attributes: key {key} is not a Word8"))
+        })?;
+        if out.last().is_some_and(|(prev, _)| *prev >= key) {
+            return Err(SerializationError::CborDecode(
+                "byron tx attributes: keys are not strictly increasing".into(),
+            ));
+        }
+        out.push((key, r.read_bytes_owned()?));
+    }
+    Ok(out)
 }
 
 /// Decode a single Byron transaction from its raw CBOR bytes.
@@ -319,13 +390,11 @@ fn decode_byron_tx(
     let inputs = r.read_array(read_byron_tx_input)?;
 
     // Outputs: definite or indefinite array of tx_out
-    let mut rewrites: Vec<AddressRewrite> = Vec::new();
-    let outputs: Vec<TransactionOutput> =
-        r.read_array(|r| read_byron_tx_output_spanned(r, &mut rewrites))?;
-    let tx_hash = byron_tx_id(raw_tx_cbor, &rewrites);
+    let outputs: Vec<TransactionOutput> = r.read_array(read_byron_tx_output_spanned)?;
 
-    // Attributes: map (usually empty)
-    r.skip()?;
+    // Attributes: a map (usually empty)
+    let attributes = read_byron_tx_attributes(&mut r)?;
+    let tx_hash = byron_tx_id(&inputs, &outputs, &attributes);
 
     let body = TransactionBody {
         inputs,
@@ -1895,7 +1964,8 @@ mod tests {
     fn byron_tx_out_with_address(address_cbor: &[u8]) -> Vec<u8> {
         let mut data = vec![0x82];
         data.extend_from_slice(address_cbor);
-        data.extend(cbor_uint(1_000_000));
+        // 1_000_000 as a minimal `Word64` (`cbor_uint` writes the 8-byte form)
+        data.extend([0x1a, 0x00, 0x0f, 0x42, 0x40]);
         data
     }
 
@@ -1949,10 +2019,12 @@ mod tests {
         let mut inner = vec![0x82];
         inner.extend(cbor_bytes(&[0x11; 32]));
         inner.push(0x00);
-        let mut tx = vec![0x83, 0x81, 0x82, 0x00, 0xd8, 0x18];
+        let mut tx = vec![0x83, 0x9f, 0x82, 0x00, 0xd8, 0x18];
         tx.extend(cbor_bytes(&inner));
-        tx.push(0x81);
+        tx.push(0xff);
+        tx.push(0x9f);
         tx.extend(byron_tx_out_with_address(address_cbor));
+        tx.push(0xff);
         tx.push(0xa0);
         tx
     }

@@ -53,13 +53,12 @@ fn byron_tx_paying(address: &[u8]) -> Vec<u8> {
     let mut input_inner = vec![0x82];
     input_inner.extend(cbor_bytes(&[0x11; 32]));
     input_inner.push(0x00);
-    let mut tx = vec![0x83, 0x81, 0x82, 0x00, 0xd8, 0x18];
+    let mut tx = vec![0x83, 0x9f, 0x82, 0x00, 0xd8, 0x18];
     tx.extend(cbor_bytes(&input_inner));
-    tx.push(0x81);
-    tx.push(0x82);
+    tx.extend_from_slice(&[0xff, 0x9f, 0x82]);
     tx.extend_from_slice(address);
     tx.extend_from_slice(&[0x1a, 0x00, 0x0f, 0x42, 0x40]);
-    tx.push(0xa0);
+    tx.extend_from_slice(&[0xff, 0xa0]);
     let mut payload = vec![0x82];
     payload.extend(tx);
     payload.push(0x80);
