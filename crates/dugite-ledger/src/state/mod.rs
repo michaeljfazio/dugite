@@ -45,7 +45,10 @@ pub(crate) use governance::{
 pub use non_myopic::{
     leader_probability, performance_estimate, Likelihood, NonMyopic, DECAY_FACTOR, SAMPLE_SIZE,
 };
-pub use rewards::{compute_reward_update, forced_reward_update, ForcedRewardUpdate};
+pub use rewards::{
+    compute_reward_update, forced_reward_update, pulsing_wire_view, ForcedRewardUpdate,
+    PulsingWireView, WirePoolRewardInfo,
+};
 // Re-export for the RUPD-apply sites in `eras::shelley` / `eras::conway`,
 // which are not descendants of `state` and cannot otherwise reach the
 // private `rewards` submodule. See issue #796.

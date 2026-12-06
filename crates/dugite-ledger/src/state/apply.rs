@@ -1106,6 +1106,12 @@ impl LedgerState {
                     self.max_lovelace_supply,
                 );
                 self.epochs.rupd_monetary = Some(monetary);
+                // This process froze the pulser, so the fold built from it is
+                // the one cardano-node holds, credential for credential.
+                self.epochs.rupd_fold = crate::state::reward_pulser::InFlightFold {
+                    exact_from_mark: true,
+                    ..Default::default()
+                };
 
                 // #1071: `nesRu` becomes `SJust (Pulsing snap pulser)` — the
                 // WIRE mirror of the pair set above (see
@@ -1131,10 +1137,27 @@ impl LedgerState {
                             likelihoods: std::collections::HashMap::new(),
                             leaders: std::collections::HashMap::new(),
                             free_vars: crate::state::reward_pulser::FreeVars {
-                                // #11: the pv<=6 registration prefilter — `None`
-                                // above pv6, filled in by the same mechanism as
-                                // `rupd_addrs_rew` once captured.
-                                addrs_rew: None,
+                                // `fvAddrsRew`. Up to pv6 it is the member
+                                // prefilter's set, filled in below by the same
+                                // mechanism as `rupd_addrs_rew`. Above pv6 no
+                                // reward reads it, so `rupd_addrs_rew` stays
+                                // `None`; this wire-only copy is taken HERE, at
+                                // the freeze, before this block's certificates
+                                // apply — the instant `startStep` reads
+                                // `accounts` — because the `Pulsing` arm of
+                                // `nesRu` reports it and it cannot be rebuilt
+                                // from the live accounts later.
+                                addrs_rew: (self.epochs.prev_protocol_version_major > 6).then(
+                                    || {
+                                        std::sync::Arc::new(
+                                            self.certs
+                                                .reward_accounts
+                                                .keys()
+                                                .copied()
+                                                .collect::<std::collections::HashSet<_>>(),
+                                        )
+                                    },
+                                ),
                                 total_stake: monetary.total_stake,
                                 prot_ver: (
                                     self.epochs.prev_protocol_version_major,
@@ -1183,7 +1206,8 @@ impl LedgerState {
                 // move together by construction, at the one site that
                 // captures either.
                 if let Some(snap_state) = self.epochs.rupd_snapshot.as_mut() {
-                    snap_state.snapshot_mut().free_vars.addrs_rew = Some(frozen.clone());
+                    snap_state.snapshot_mut().free_vars.addrs_rew =
+                        Some(std::sync::Arc::new(frozen.clone()));
                 }
                 self.epochs.rupd_addrs_rew = Some(std::sync::Arc::new(frozen));
             }

@@ -144,6 +144,8 @@ pub enum QueryResult {
         gen_delegs: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)>,
         /// `EpochState.esNonMyopic` — real per-pool likelihoods + reward pot (#1067).
         non_myopic: Box<NonMyopicSnapshot>,
+        /// Accounts, pools, VRF registry, instant stake and the `UTxOState`/`VState` scalars.
+        ledger_detail: std::sync::Arc<LedgerStateDetail>,
     },
     /// DebugNewEpochState (tag 12): full Haskell-compatible NewEpochState.
     ///
@@ -188,6 +190,8 @@ pub enum QueryResult {
         non_myopic: Box<NonMyopicSnapshot>,
         /// `NewEpochState[4]` — `nesRu` (#1071). See [`PossibleRewardUpdateSnapshot`].
         possible_reward_update: Box<PossibleRewardUpdateSnapshot>,
+        /// See [`QueryResult::DebugEpochState::ledger_detail`].
+        ledger_detail: std::sync::Arc<LedgerStateDetail>,
     },
     /// DebugChainDepState (tag 13): consensus chain-dependent state.
     ///
@@ -520,25 +524,84 @@ pub struct NonMyopicSnapshot {
 /// `SNothing` -> `array(0)`; `SJust (Complete r)` -> `array(1)[array(2)[1, r]]`,
 /// pinned against `tests/fixtures/nesru/complete-nonzero.hex`.
 ///
-/// **`Pulsing` is deliberately NOT modeled.** Its payload (`Pulser =
-/// array(4)[pulseSize, FreeVars, balance, RewardAns]`) needs a per-pool
-/// `StakePoolSnapShot` (a DIFFERENT, 10-field record from `PoolParams`),
-/// `StakeWithDelegation`-keyed `balance`, and `Reward`-typed `RewardAns`
-/// entries — none of which dugite currently computes or stores anywhere,
-/// live or persisted. Fabricating plausible-looking bytes for it would be
-/// the #1057/#1067 mistake (a guessed shape reaching the wire) rather than
-/// the honest gap dugite reports today; reporting `SNothing` during the
-/// `Pulsing` sub-window is a smaller, explicit, and named simplification —
-/// see the doc on `encode_debug_new_epoch_state`'s `[4]` arm.
+/// `SJust (Pulsing s p)` -> `array(1)[array(3)[0, RewardSnapShot(8), Pulser(4)]]`, pinned
+/// against `tests/fixtures/nesru/pulsing.hex`. It is built from the ledger's own pulser
+/// (`dugite_ledger::pulsing_wire_view`), whose every term is frozen at the mark.
+///
+/// `SNothing` is also what is reported when the node cannot say what cardano-node holds:
+/// a pulser rebuilt after a restart or a rollback inside the window (the fold's position
+/// is then not cardano-node's), a snapshot restored from before the account set was kept
+/// above protocol version 6, or a pool the `go` snapshot does not carry. Emitting a
+/// guessed `Pulsing` there would be a confident wrong answer where `SNothing` is an honest
+/// one.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub enum PossibleRewardUpdateSnapshot {
-    /// `SNothing` — no pulser for the epoch in progress, OR the pulser is
-    /// still `Pulsing` (see the type doc for why that case is folded in here
-    /// rather than modeled).
+    /// `SNothing` — no pulser for the epoch in progress, or one this node cannot
+    /// report faithfully (see the type doc).
     #[default]
     SNothing,
     /// `SJust (Complete ru)` — the completed `RewardUpdate`.
     Complete(Box<CompletedRewardUpdateSnapshot>),
+    /// `SJust (Pulsing snap pulser)` — the pulser as it stands mid-fold.
+    Pulsing(Box<PulsingRewardUpdateSnapshot>),
+}
+
+/// One pool of `fvPoolRewardInfo` (cardano-ledger 95b369053fd3,
+/// `Shelley/Rewards.hs` L242-269): `array(5)[poolRelativeStake, poolPot, poolPs,
+/// poolBlocks, poolLeaderReward]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PulsingPoolRewardInfo {
+    pub pool_id: Vec<u8>,
+    /// `poolRelativeStake`, in lowest terms; the numerator is signed because
+    /// `totalStake` is.
+    pub relative_stake: (i64, i64),
+    /// `poolPot` — a `Coin`.
+    pub pot: i64,
+    /// `poolPs` — the pool's `StakePoolSnapShot` in the `go` snapshot.
+    pub pool_ps: PoolSnapshotEntry,
+    /// `poolBlocks`.
+    pub blocks: u64,
+    /// `LeaderOnlyReward`'s amount; its pool is `pool_id`.
+    pub leader_amount: i64,
+}
+
+/// The `Pulsing` arm of `nesRu`:
+/// `array(3)[0, RewardSnapShot, Pulser]` — one element more than `Complete`'s
+/// `array(2)`.
+///
+/// ```haskell
+/// RewardSnapShot = array(8)[rewFees, rewProtocolVersion, rewNonMyopic, rewDeltaR1,
+///                           rewR, rewDeltaT1, rewLikelihoods, rewLeaders]
+/// Pulser         = array(4)[pulseSize, FreeVars, balance, RewardAns]
+/// FreeVars       = array(4)[fvAddrsRew, fvTotalStake, fvProtVer, fvPoolRewardInfo]
+/// RewardAns      = array(2)[accumRewardAns, recentRewardAns]
+/// ```
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PulsingRewardUpdateSnapshot {
+    pub fees: u64,
+    pub rew_prot_ver: (u64, u64),
+    /// `rewNonMyopic` — `esNonMyopic` as it stood when the pulser started.
+    pub rew_non_myopic: NonMyopicSnapshot,
+    pub delta_r1: u64,
+    pub r: u64,
+    pub delta_t1: u64,
+    /// `rewLikelihoods`: `(pool_id, log-weights)`.
+    pub likelihoods: Vec<(Vec<u8>, Vec<f32>)>,
+    /// `rewLeaders`, keyed like [`CompletedRewardUpdateSnapshot::rs`].
+    pub leaders: Vec<(Vec<u8>, Vec<RewardWireEntry>)>,
+    pub pulse_size: u64,
+    /// `fvAddrsRew`: `(credential_type, credential_hash)`.
+    pub addrs_rew: Vec<(u8, Vec<u8>)>,
+    /// `fvTotalStake` — a `Coin`.
+    pub total_stake: i64,
+    pub fv_prot_ver: (u64, u64),
+    pub pool_reward_info: Vec<PulsingPoolRewardInfo>,
+    /// `balance`: `(credential_type, credential_hash, stake, pool_id)`.
+    pub balance: Vec<(u8, Vec<u8>, u64, Vec<u8>)>,
+    /// `accumRewardAns`: one member `Reward` per credential (typed hash key).
+    pub accum: Vec<(Vec<u8>, RewardWireEntry)>,
+    /// `recentRewardAns`: the last pulse's `Set Reward` per credential.
+    pub recent: Vec<(Vec<u8>, Vec<RewardWireEntry>)>,
 }
 
 /// Haskell `RewardUpdate` — the payload of `PossibleRewardUpdateSnapshot::Complete`.
@@ -612,7 +675,7 @@ pub struct RewardWireEntry {
 /// Field order and types were established by proxying the running cardano-node's own
 /// N2C socket and matching each CBOR position against the field NAMES in the JSON
 /// cardano-cli renders from the same reply — see `encode_snap_shot` for the table.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct PoolSnapshotEntry {
     /// Pool id (28B) — the map key.
     pub pool_id: Vec<u8>,
@@ -875,6 +938,62 @@ pub struct StakeDelegDepositEntry {
     pub credential_type: u8,
     /// Deposit amount in lovelace
     pub deposit: u64,
+}
+
+/// One registered stake credential, as `DState.dsAccounts` carries it.
+///
+/// `ConwayAccountState` (cardano-ledger `Conway/State/Account.hs`): balance,
+/// deposit, optional stake-pool delegation, optional DRep delegation.
+#[derive(Debug, Clone)]
+pub struct LedgerAccountEntry {
+    /// Credential type: 0 = KeyHashObj, 1 = ScriptHashObj.
+    pub credential_type: u8,
+    pub credential_hash: Vec<u8>,
+    /// `casBalance` — the reward account balance.
+    pub balance: u64,
+    /// `casDeposit` — the deposit paid at registration.
+    pub deposit: u64,
+    /// `casStakePoolDelegation` — 28-byte pool key hash.
+    pub pool: Option<Vec<u8>>,
+    /// `casDRepDelegation` — `(drep_type, hash)`: 0 key, 1 script, 2 abstain, 3 no confidence.
+    pub drep: Option<(u8, Option<Vec<u8>>)>,
+}
+
+/// One registered pool, as `PState.psStakePools` carries it (`StakePoolState`).
+#[derive(Debug, Clone)]
+pub struct LedgerStakePoolState {
+    pub params: PoolParamsSnapshot,
+    /// `spsDeposit` — the deposit paid at registration.
+    pub deposit: u64,
+    /// `spsDelegators` — `(credential_type, credential_hash)` of every account
+    /// delegating to this pool.
+    pub delegators: Vec<(u8, Vec<u8>)>,
+}
+
+/// The parts of `LedgerState` that `DebugEpochState`/`DebugNewEpochState`
+/// report and no other query needs: per-credential accounts, per-pool state,
+/// the VRF registry, the instant-stake index and the `UTxOState`/`VState`
+/// scalars. Shared behind an `Arc` because it is as large as the account set.
+#[derive(Debug, Clone, Default)]
+pub struct LedgerStateDetail {
+    /// `DState.dsAccounts`.
+    pub accounts: Vec<LedgerAccountEntry>,
+    /// `PState.psStakePools`.
+    pub stake_pools: Vec<LedgerStakePoolState>,
+    /// `PState.psVRFKeyHashes` — VRF key hash (32 bytes) to number of holders.
+    pub vrf_key_hashes: Vec<(Vec<u8>, u64)>,
+    /// `PState.psFutureStakePoolParams`.
+    pub future_pool_params: Vec<PoolParamsSnapshot>,
+    /// `utxosInstantStake` — `(credential_type, credential_hash, lovelace)`.
+    pub instant_stake: Vec<(u8, Vec<u8>, u64)>,
+    /// `utxosDeposited`.
+    pub deposited: u64,
+    /// `utxosFees`.
+    pub fees: u64,
+    /// `utxosDonation`.
+    pub donation: u64,
+    /// `vsNumDormantEpochs`.
+    pub num_dormant_epochs: u64,
 }
 
 /// DRep stake distribution entry for GetDRepStakeDistr (tag 26)
@@ -1460,6 +1579,8 @@ pub struct NodeStateSnapshot {
     pub drep_stake_distr: Vec<DRepStakeEntry>,
     /// Vote delegatees for GetFilteredVoteDelegatees (tag 28)
     pub vote_delegatees: Vec<VoteDelegateeEntry>,
+    /// What `DebugEpochState`/`DebugNewEpochState` report beyond the other fields.
+    pub ledger_detail: std::sync::Arc<LedgerStateDetail>,
     /// DRep delegations for GetDRepDelegations (tag 39, V23+).
     /// One group per DRep that currently has delegators (or, when accessed via
     /// the handler, one group per requested DRep — possibly with empty
@@ -1575,6 +1696,7 @@ impl Default for NodeStateSnapshot {
             stake_deleg_deposits: Vec::new(),
             drep_stake_distr: Vec::new(),
             vote_delegatees: Vec::new(),
+            ledger_detail: std::sync::Arc::default(),
             drep_delegations: Vec::new(),
             era_summaries: Vec::new(),
             known_era_transition: None,

@@ -16838,6 +16838,230 @@ mod tests {
         }
     }
 
+    /// `query ledger-state` (`DebugNewEpochState`) reports the accounts, stake pools,
+    /// VRF registry, instant stake, deposits, fees, donation and dormant-epoch counter
+    /// the ledger holds, through the real server and the client the CLI uses.
+    ///
+    /// Haskell (cardano-ledger 95b369053fd3): `DState` is `array(4)[dsAccounts, ..]` with
+    /// `ConwayAccountState = array(4)[balance, deposit, null | pool, null | drep]`
+    /// (`Conway/State/Account.hs` L127-134); `PState = array(4)[psVRFKeyHashes,
+    /// psStakePools, psFutureStakePoolParams, psRetiring]` with an eleven-field
+    /// `StakePoolState` (`State/StakePool.hs` L220-234); `UTxOState =
+    /// array(6)[utxo, deposited, fees, govState, instantStake, donation]`; `VState =
+    /// array(3)[dreps, committeeState, numDormantEpochs]`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ledger_state_reply_carries_accounts_pools_and_scalars_over_the_real_server() {
+        use crate::node::n2c_query::types::{
+            LedgerAccountEntry, LedgerStakePoolState, LedgerStateDetail, NodeStateSnapshot,
+            PoolParamsSnapshot,
+        };
+        let pool_id = vec![0x44u8; 28];
+        let mut reward_account = vec![0xe0u8];
+        reward_account.extend_from_slice(&[0x55u8; 28]);
+        let detail = LedgerStateDetail {
+            accounts: vec![
+                LedgerAccountEntry {
+                    credential_type: 0,
+                    credential_hash: vec![0x11; 28],
+                    balance: 7,
+                    deposit: 2_000_000,
+                    pool: Some(pool_id.clone()),
+                    drep: Some((2, None)),
+                },
+                LedgerAccountEntry {
+                    credential_type: 1,
+                    credential_hash: vec![0x10; 28],
+                    balance: 0,
+                    deposit: 2_000_000,
+                    pool: None,
+                    drep: None,
+                },
+            ],
+            stake_pools: vec![LedgerStakePoolState {
+                params: PoolParamsSnapshot {
+                    pool_id: pool_id.clone(),
+                    vrf_keyhash: vec![0x66; 32],
+                    pledge: 100,
+                    cost: 340_000_000,
+                    margin_num: 1,
+                    margin_den: 20,
+                    reward_account,
+                    owners: vec![vec![0x55; 28]],
+                    relays: vec![],
+                    metadata_url: None,
+                    metadata_hash: None,
+                },
+                deposit: 500_000_000,
+                delegators: vec![(0, vec![0x11; 28])],
+            }],
+            vrf_key_hashes: vec![(vec![0x66; 32], 1)],
+            future_pool_params: vec![],
+            instant_stake: vec![(0, vec![0x11; 28], 123_456)],
+            deposited: 1_040_000_000,
+            fees: 777,
+            donation: 5,
+            num_dormant_epochs: 2,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (mut client, server) = connect_to_lsq_state(
+            dir.path(),
+            "ledger_detail",
+            NodeStateSnapshot {
+                era: 6,
+                ledger_detail: std::sync::Arc::new(detail),
+                ..Default::default()
+            },
+        )
+        .await;
+        let reply = client.query_debug_new_epoch_state().await.unwrap();
+        drop(client);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+
+        // `MsgResult [4, [NewEpochState]]`, then down to `LedgerState`.
+        let mut d = minicbor::Decoder::new(&reply);
+        assert_eq!(d.array().unwrap(), Some(2));
+        assert_eq!(d.u8().unwrap(), 4);
+        assert_eq!(d.array().unwrap(), Some(1), "HFC success wrapper");
+        assert_eq!(d.array().unwrap(), Some(7), "NewEpochState");
+        for _ in 0..3 {
+            d.skip().unwrap(); // epoch, blocksBefore, blocksCurrent
+        }
+        assert_eq!(d.array().unwrap(), Some(4), "EpochState");
+        d.skip().unwrap(); // ChainAccountState
+        assert_eq!(d.array().unwrap(), Some(2), "LedgerState");
+        assert_eq!(d.array().unwrap(), Some(3), "CertState");
+        // VState
+        assert_eq!(d.array().unwrap(), Some(3));
+        d.skip().unwrap();
+        d.skip().unwrap();
+        assert_eq!(d.u64().unwrap(), 2, "vsNumDormantEpochs");
+        // PState
+        assert_eq!(d.array().unwrap(), Some(4));
+        assert_eq!(d.map().unwrap(), Some(1), "psVRFKeyHashes");
+        assert_eq!(d.bytes().unwrap(), &[0x66; 32][..]);
+        assert_eq!(d.u64().unwrap(), 1);
+        assert_eq!(d.map().unwrap(), Some(1), "psStakePools");
+        assert_eq!(d.bytes().unwrap(), &[0x44; 28][..]);
+        assert_eq!(d.array().unwrap(), Some(11), "StakePoolState");
+        assert_eq!(d.bytes().unwrap(), &[0x66; 32][..], "spsVrf");
+        assert_eq!(d.array().unwrap(), Some(0), "spsBlsKey SNothing");
+        assert_eq!(d.u64().unwrap(), 100, "spsPledge");
+        assert_eq!(d.u64().unwrap(), 340_000_000, "spsCost");
+        d.skip().unwrap(); // spsMargin
+        assert_eq!(d.array().unwrap(), Some(2), "spsAccountId");
+        assert_eq!(d.u8().unwrap(), 0);
+        assert_eq!(d.bytes().unwrap(), &[0x55; 28][..]);
+        d.skip().unwrap(); // spsOwners
+        d.skip().unwrap(); // spsRelays
+        d.skip().unwrap(); // spsMetadata
+        assert_eq!(d.u64().unwrap(), 500_000_000, "spsDeposit");
+        d.skip().unwrap(); // spsDelegators
+        assert_eq!(d.map().unwrap(), Some(0), "psFutureStakePoolParams");
+        d.skip().unwrap(); // psRetiring
+                           // DState
+        assert_eq!(d.array().unwrap(), Some(4));
+        assert_eq!(d.map().unwrap(), Some(2), "dsAccounts");
+        // A script credential sorts before a key credential.
+        assert_eq!(d.array().unwrap(), Some(2));
+        assert_eq!(d.u8().unwrap(), 1);
+        assert_eq!(d.bytes().unwrap(), &[0x10; 28][..]);
+        assert_eq!(d.array().unwrap(), Some(4), "ConwayAccountState");
+        assert_eq!(d.u64().unwrap(), 0);
+        assert_eq!(d.u64().unwrap(), 2_000_000);
+        d.null().unwrap();
+        d.null().unwrap();
+        assert_eq!(d.array().unwrap(), Some(2));
+        assert_eq!(d.u8().unwrap(), 0);
+        assert_eq!(d.bytes().unwrap(), &[0x11; 28][..]);
+        assert_eq!(d.array().unwrap(), Some(4));
+        assert_eq!(d.u64().unwrap(), 7, "casBalance");
+        assert_eq!(d.u64().unwrap(), 2_000_000, "casDeposit");
+        assert_eq!(
+            d.bytes().unwrap(),
+            &[0x44; 28][..],
+            "casStakePoolDelegation"
+        );
+        assert_eq!(d.array().unwrap(), Some(1), "DRepAlwaysAbstain");
+        assert_eq!(d.u8().unwrap(), 2);
+        d.skip().unwrap(); // dsFutureGenDelegs
+        d.skip().unwrap(); // dsGenDelegs
+        d.skip().unwrap(); // dsIRewards
+                           // UTxOState
+        assert_eq!(d.array().unwrap(), Some(6));
+        d.skip().unwrap(); // utxosUtxo
+        assert_eq!(d.u64().unwrap(), 1_040_000_000, "utxosDeposited");
+        assert_eq!(d.u64().unwrap(), 777, "utxosFees");
+        d.skip().unwrap(); // utxosGovState
+        assert_eq!(d.map().unwrap(), Some(1), "utxosInstantStake");
+        assert_eq!(d.array().unwrap(), Some(2));
+        assert_eq!(d.u8().unwrap(), 0);
+        assert_eq!(d.bytes().unwrap(), &[0x11; 28][..]);
+        assert_eq!(d.u64().unwrap(), 123_456);
+        assert_eq!(d.u64().unwrap(), 5, "utxosDonation");
+    }
+
+    /// `nesRu` reports `Pulsing` as `array(1)[array(3)[0, RewardSnapShot(8), Pulser(4)]]`, one
+    /// element longer than `Complete`'s `array(2)`, through the real server and client.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ledger_state_reply_reports_a_pulsing_reward_update_over_the_real_server() {
+        use crate::node::n2c_query::types::{
+            NodeStateSnapshot, PossibleRewardUpdateSnapshot, PulsingRewardUpdateSnapshot,
+            RewardWireEntry,
+        };
+        let model = PulsingRewardUpdateSnapshot {
+            pulse_size: 3,
+            accum: vec![(
+                {
+                    let mut c = vec![0x11u8; 28];
+                    c.resize(32, 0);
+                    c
+                },
+                RewardWireEntry {
+                    is_member: true,
+                    pool_id: vec![0x44; 28],
+                    amount: 9,
+                },
+            )],
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (mut client, server) = connect_to_lsq_state(
+            dir.path(),
+            "pulsing",
+            NodeStateSnapshot {
+                era: 6,
+                possible_reward_update: PossibleRewardUpdateSnapshot::Pulsing(Box::new(model)),
+                ..Default::default()
+            },
+        )
+        .await;
+        let reply = client.query_debug_new_epoch_state().await.unwrap();
+        drop(client);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+
+        let mut d = minicbor::Decoder::new(&reply);
+        assert_eq!(d.array().unwrap(), Some(2));
+        assert_eq!(d.u8().unwrap(), 4);
+        assert_eq!(d.array().unwrap(), Some(1));
+        assert_eq!(d.array().unwrap(), Some(7), "NewEpochState");
+        for _ in 0..4 {
+            d.skip().unwrap(); // epoch, blocksBefore, blocksCurrent, EpochState
+        }
+        assert_eq!(d.array().unwrap(), Some(1), "SJust");
+        assert_eq!(d.array().unwrap(), Some(3), "Pulsing is array(3)");
+        assert_eq!(d.u8().unwrap(), 0, "sum tag 0");
+        assert_eq!(d.array().unwrap(), Some(8), "RewardSnapShot");
+        for _ in 0..8 {
+            d.skip().unwrap();
+        }
+        assert_eq!(d.array().unwrap(), Some(4), "Pulser");
+        assert_eq!(d.u64().unwrap(), 3, "pulse size");
+        d.skip().unwrap(); // FreeVars
+        d.skip().unwrap(); // balance
+        assert_eq!(d.array().unwrap(), Some(2), "RewardAns");
+        assert_eq!(d.map().unwrap(), Some(1), "accumRewardAns");
+    }
+
     /// The UTxO replies `dugite-cli`'s tests decode are this node's own N2C output.
     ///
     /// Each reply is produced end to end: real `TransactionOutput`s, decoded from wire bytes,

@@ -20,11 +20,19 @@
 # `NonZero Coin` upstream and dugite encoded a literal 0 whenever the chain had
 # no active stake, which made the whole reply undecodable.
 #
-# Values are NOT compared. Two independently-forging nodes legitimately differ
-# in snapshot/pot detail at any given tip, and a value compare would be flaky.
-# What is compared is the SHAPE: the set of key paths each side emits. That is
-# what catches a missing sub-record (`dsGenDelegs` was hardcoded empty) or a
-# spurious one, which is the failure class this query has actually exhibited.
+# Most values are NOT compared. Two independently-forging nodes legitimately
+# differ in snapshot/pot detail at any given tip, and a full value compare would
+# be flaky. What is compared strictly is the SHAPE: the set of key paths each
+# side emits. That is what catches a missing sub-record (`dsGenDelegs` was
+# hardcoded empty) or a spurious one, which is the failure class this query has
+# actually exhibited.
+#
+# One group of values IS compared, because a shape-only check could not see it
+# fail (#1436): the accounts, stake pools, VRF registry, instant-stake index,
+# deposited pot and dormant-epoch counter were served EMPTY or ZERO and every
+# depth-4 path still matched. They are compared at the pinned tip, where both
+# nodes hold the same chain and so the same state, and the comparison refuses
+# to pass when the reference itself reports them empty (see Assertion 3).
 set -euo pipefail
 
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -43,25 +51,16 @@ QUERY_NAME="ledger-state"
 # log-weights for both pools plus `rewardPotNM`, is byte-identical to
 # cardano-node's.
 #
-# The `possibleRewardUpdate` clause below is the replacement scaffolding, for
-# #1071 — a DIFFERENT field. `nesRu` is hardcoded `SNothing` because dugite has
-# no RUPD pulser: it computes the reward update inline at the boundary, so there
-# is genuinely no pending update to report. cardano-node populates it from
-# `4k/f` into each epoch until the boundary — 80 of 400 slots on this devnet, so
-# a point sample diverges ~1 run in 5. Every previous gate sampled outside that
-# window and recorded `ledger-state` as EQUAL; this is #977's `futurePParams`
-# shape, where the interesting state is an epoch PHASE.
-#
-# DELIBERATELY NARROW, and it must stay that way:
-#   * the PARENT path is still required to exist, so dropping the field
-#     entirely still fails;
-#   * every other path in `NewEpochState` — `esNonMyopic` included — is still
-#     compared strictly;
-#   * `ledger-state` is NOT in KNOWN_DIVERGENCES, which would suppress the whole
-#     query and mask any future unrelated regression in it.
-# Remove this clause the moment #1071 lands. It is scaffolding around a known
-# gap, not a statement that the field does not matter.
-PATHS_JQ='[paths | select(length <= 4) | select(all(.[]; type == "string")) | select(.[0] != "possibleRewardUpdate" or length == 1) | join(".")] | unique'
+# `nesRu` (`possibleRewardUpdate`) is compared like every other subtree. It used
+# to be excluded below its own key because dugite reported `SNothing` for the
+# whole epoch while cardano-node populates it from `4k/f` into each epoch until
+# the boundary, so a point sample diverged about one run in five (#1071). dugite
+# now reports `SNothing`, `Pulsing` and `Complete` from its own pulser, and
+# cardano-cli renders `Pulsing` as JSON null exactly like `SNothing`, so this
+# path set sees the `Complete` window on both sides and any disagreement about
+# when it opens. What the JSON cannot show is `Pulsing` itself; that is pinned
+# byte for byte against a captured cardano-node reply in the node's own tests.
+PATHS_JQ='[paths | select(length <= 4) | select(all(.[]; type == "string")) | join(".")] | unique'
 
 if [ "${PARITY_MODE:-exact}" = "skip" ]; then
     parity_record "$QUERY_NAME" "SKIP" "skip" "skip" "skip-mode"
@@ -151,6 +150,42 @@ if [ "$dugite_paths" != "$cardano_paths" ]; then
     exit 1
 fi
 
+# ---- Assertion 3: the state the shape check cannot see (#1436) -------------
+# Key names are cardano-ledger's `ToKeyValuePairs` (rev 95b369053fd3):
+#   DState  "accounts"            (`State/CertState.hs`)
+#   PState  "stakePools", "vrfKeyHashes"
+#   VState  "numDormantEpochs"    (`Conway/State/VState.hs`)
+#   UTxOState "deposited", "stake" (`Shelley/LedgerState/Types.hs`; `stake` is the
+#             instant-stake index, `{"credentials": {..}}` in Conway)
+# Located by key rather than by absolute path so a re-nesting of the document
+# does not silently turn the comparison into `null == null`.
+SUMMARY_JQ='{
+  accounts:     ([.. | objects | select(has("accounts") and has("genDelegs")) | .accounts | length] | first),
+  stakePools:   ([.. | objects | select(has("stakePools") and has("vrfKeyHashes")) | .stakePools | length] | first),
+  vrfKeyHashes: ([.. | objects | select(has("stakePools") and has("vrfKeyHashes")) | .vrfKeyHashes | length] | first),
+  deposited:    ([.. | objects | select(has("deposited") and has("fees") and has("stake")) | .deposited] | first),
+  instantStake: ([.. | objects | select(has("deposited") and has("fees") and has("stake")) | (.stake.credentials // .stake) | length] | first),
+  numDormantEpochs: ([.. | objects | select(has("numDormantEpochs")) | .numDormantEpochs] | first)
+}'
+dugite_sum=$(printf '%s' "$dugite_out" | jq -c "$SUMMARY_JQ")
+cardano_sum=$(printf '%s' "$cardano_out" | jq -c "$SUMMARY_JQ")
+
+# Vacuity guard: every field must be FOUND (not null), and the reference must
+# actually hold accounts and pools. Comparing two empty states proves nothing.
+if printf '%s' "$cardano_sum" | jq -e 'any(.[]; . == null) or .accounts == 0 or .stakePools == 0' >/dev/null; then
+    parity_record "$QUERY_NAME" "SKIP" "vacuous" "vacuous" \
+        "INCONCLUSIVE: reference ledger-state state summary is missing or empty: ${cardano_sum}"
+    exit 0
+fi
+if [ "$dugite_sum" != "$cardano_sum" ]; then
+    mkdir -p "$diff_dir"
+    printf '%s\n' "$dugite_sum"  > "$diff_dir/ledger-state.dugite.state"
+    printf '%s\n' "$cardano_sum" > "$diff_dir/ledger-state.cardano.state"
+    parity_record "$QUERY_NAME" "DIVERGENT" "state" "state" \
+        "ledger-state values differ: dugite=${dugite_sum} cardano=${cardano_sum}"
+    exit 1
+fi
+
 parity_record "$QUERY_NAME" "COMPARED" "decoded" "decoded" \
-    "decodes as NewEpochState JSON on both sockets; ${n_paths} key paths identical (values not compared)"
+    "decodes as NewEpochState JSON on both sockets; ${n_paths} key paths identical; accounts/pools/VRF registry/instant stake/deposited/dormant epochs equal: ${cardano_sum}"
 exit 0
