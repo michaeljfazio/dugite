@@ -242,3 +242,90 @@ fn the_stored_address_is_the_re_encoding_of_the_normalised_pointer() {
         pointer_addr(&[0x00], &[0x00], &[0x00])
     );
 }
+
+/// Eleven varint bytes for the slot: the leading group `1` is shifted out of the `Word64`
+/// accumulator (`decodeVariableLengthWord64`, `shiftL` drops the high bits), leaving 5. Below
+/// Conway that is the pointer `(5, 1, 2)`; Conway's `decodeVariableLengthWord32` refuses a
+/// sixth byte.
+#[test]
+fn an_eleven_byte_slot_wraps_below_conway_and_is_refused_in_conway() {
+    let mut slot = vec![0x81];
+    slot.extend([0x80; 9]);
+    slot.push(0x05);
+    assert_eq!(slot.len(), 11);
+    check(
+        "11-byte slot wraps to 5",
+        &pointer_addr(&slot, &[0x01], &[0x02]),
+        Some((5, 1, 2)),
+        None,
+    );
+}
+
+/// Dijkstra (decoder version 12) reads the pointer strictly, like Conway.
+#[test]
+fn dijkstra_reads_the_pointer_strictly() {
+    let ok = body(&legacy_output(&pointer_addr(&[0x05], &[0x01], &[0x02])));
+    assert!(decode_transaction(7, &standalone(7, &ok)).is_ok());
+    for (label, addr) in [
+        (
+            "slot 2^32",
+            pointer_addr(&[0x90, 0x80, 0x80, 0x80, 0x00], &[0x01], &[0x02]),
+        ),
+        (
+            "six byte slot",
+            pointer_addr(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x05], &[0x01], &[0x02]),
+        ),
+        (
+            "tx index 65536",
+            pointer_addr(&[0x05], &[0x84, 0x80, 0x00], &[0x02]),
+        ),
+        (
+            "four byte cert index",
+            pointer_addr(&[0x05], &[0x01], &[0x80, 0x80, 0x80, 0x02]),
+        ),
+    ] {
+        let b = body(&legacy_output(&addr));
+        assert!(
+            decode_transaction(7, &standalone(7, &b)).is_err(),
+            "dijkstra: {label}"
+        );
+    }
+}
+
+/// The halt-capable path: a Conway or Dijkstra transaction SPENDS an output created before the
+/// pointer rule (its `raw_cbor` is re-read when phase 2 resolves the UTxO). That re-decode must
+/// not apply the strict pointer reader, or a mainnet UTxO holding an out-of-range pointer
+/// would refuse the spending transaction. It reads leniently and normalises to `(0,0,0)`, with
+/// or without junk after the address.
+#[test]
+fn re_decoding_a_stored_output_with_an_out_of_range_pointer_normalises_in_every_era() {
+    let mut cases = vec![
+        pointer_addr(&[0x90, 0x80, 0x80, 0x80, 0x00], &[0x01], &[0x02]),
+        pointer_addr(&[0x07], &[0x84, 0x80, 0x00], &[0x02]),
+        pointer_addr(&[0x80, 0x80, 0x80, 0x80, 0x80, 0x05], &[0x01], &[0x02]),
+    ];
+    let with_junk: Vec<Vec<u8>> = cases
+        .iter()
+        .map(|a| {
+            let mut a = a.clone();
+            a.extend([0xff, 0xee]);
+            a
+        })
+        .collect();
+    cases.extend(with_junk);
+    for (i, addr) in cases.iter().enumerate() {
+        for era_id in [2u16, 3, 4, 5, 6, 7] {
+            let o = dugite_serialization::decode_transaction_output(era_id, &legacy_output(addr))
+                .unwrap_or_else(|e| panic!("case {i}, era {era_id}: {e}"));
+            match &o.address {
+                Address::Pointer(p) => {
+                    let got = (p.pointer.slot, p.pointer.tx_index, p.pointer.cert_index);
+                    // the six-byte slot below 2^32 keeps its value (5); the others normalise
+                    let expected = if i % 3 == 2 { (5, 1, 2) } else { (0, 0, 0) };
+                    assert_eq!(got, expected, "case {i}, era {era_id}");
+                }
+                other => panic!("case {i}, era {era_id}: {other:?}"),
+            }
+        }
+    }
+}
