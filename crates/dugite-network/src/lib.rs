@@ -515,7 +515,7 @@ pub enum TxValidationError {
         credential: String,
     },
     ValueOverflow,
-    /// Conway PV >= 11 `ConwayWithdrawalsMissingAccounts` (Ledger tag 8).
+    /// `ConwayWithdrawalsMissingAccounts` (Ledger tag 8), at every protocol version.
     ///
     /// One or more withdrawals reference a reward account that is not
     /// registered (or is on the wrong network). Payload mirrors the Haskell
@@ -525,7 +525,7 @@ pub enum TxValidationError {
         /// `(reward_account_hex, supplied_coin)` per missing account.
         missing: Vec<(String, u64)>,
     },
-    /// Conway PV >= 11 `ConwayIncompleteWithdrawals` (Ledger tag 9).
+    /// `ConwayIncompleteWithdrawals` (Ledger tag 9), at every protocol version.
     ///
     /// Withdrawals exist but their supplied amount does not equal the
     /// registered reward-account balance. Payload mirrors the Haskell

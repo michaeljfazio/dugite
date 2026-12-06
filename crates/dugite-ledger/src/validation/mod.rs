@@ -5188,16 +5188,12 @@ fn validate_transaction_with_pools_impl(
     // ------------------------------------------------------------------
 
     // ------------------------------------------------------------------
-    // Conway `WithdrawalsNotInRewardsCERTS` (PV ≤ 10) — split into
-    // `ConwayWithdrawalsMissingAccounts` + `ConwayIncompleteWithdrawals`
-    // for PV ≥ 11.
+    // Reward withdrawals: `ConwayWithdrawalsMissingAccounts` (an account that is missing
+    // or on the wrong network) and `ConwayIncompleteWithdrawals` (an amount that is not
+    // the balance), at every protocol version.
     //
-    // Reference (PV ≤ 10): Haskell
-    //   `Cardano.Ledger.Conway.Rules.Certs.conwayCertsTransition` /
-    //   `withdrawalsThatDoNotDrainAccounts`.
-    // Reference (PV ≥ 11): Haskell
-    //   `Cardano.Ledger.Conway.Rules.Ledger.testIncompleteAndMissingWithdrawals`
-    //   after `hardforkConwayMoveWithdrawalsAndDRepChecksToLedgerRule`.
+    // Reference: Haskell `Shelley.testIncompleteAndMissingWithdrawals`
+    // (`Shelley/Rules/Ledger.hs:356-374`), run by `Conway/Rules/Ledger.hs:393-394`.
     //
     // Only enforced when both `node_network` and `reward_accounts` are
     // available (block-application context).
@@ -5212,8 +5208,7 @@ fn validate_transaction_with_pools_impl(
             // pinned ledger (cardano-ledger 95b369053f, `Conway/Rules/Ledger.hs:393-395`:
             // `Shelley.testIncompleteAndMissingWithdrawals`, no protocol-version gate;
             // `Certs.hs` has no withdrawal predicate any more). The PV <= 10 bundled
-            // `WithdrawalsNotInRewardsCERTS` (CERTS tag 0) is a 11.0.x shape that
-            // cardano-cli 11.7 cannot decode.
+            // cardano-cli 11.7 cannot decode a CERTS-tag-0 withdrawal failure.
             if !split.missing.is_empty() {
                 errors.push(ValidationError::ConwayWithdrawalsMissingAccounts {
                     missing: split.missing,

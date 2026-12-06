@@ -467,11 +467,10 @@ fn withdrawal_tx(era: Era, amount: u64, is_valid: bool) -> Transaction {
 // * `Alonzo/Rules/Ledger.hs` L123-126 and `Conway/Rules/Ledger.hs` L376-398:
 //   from Alonzo, only `if tx ^. isPhase2ValidTxL == Phase2Valid`.
 
-/// The pinned ledger (cardano-ledger 95b369053f, `Conway/Rules/Ledger.hs:393-395`) reports the
+/// The pinned ledger (cardano-ledger 95b369053f, `Conway/Rules/Ledger.hs:393-394`) reports the
 /// withdrawal failures through `testIncompleteAndMissingWithdrawals` at every protocol
-/// version: a missing account and a wrong amount are two different failures. There is no
-/// combined `WithdrawalsNotInRewardsCERTS` any more.
-const WDRL_RULE: &str = "WithdrawalsNotInRewardsCERTS";
+/// version: a missing account is `ConwayWithdrawalsMissingAccounts` (LEDGER tag 8) and a wrong
+/// amount `ConwayIncompleteWithdrawals` (tag 9), two different failures.
 const MISSING_RULE: &str = "ConwayWithdrawalsMissingAccounts";
 const INCOMPLETE_RULE: &str = "ConwayIncompleteWithdrawals";
 
@@ -517,15 +516,17 @@ fn withdrawal_of_the_whole_balance_is_accepted() {
 
 /// From Alonzo, LEDGER skips the withdrawal rule for an `is_valid = false`
 /// tx. The block is still refused here (no redeemers: tag mismatch), so the
-/// assertion is on the ABSENCE of the rule's error.
+/// assertion is on the ABSENCE of BOTH of the rule's errors.
 #[test]
 fn invalid_tagged_wrong_withdrawal_does_not_carry_the_rule() {
     for (era, pv) in ERAS {
         let l = preprod_with_reward_balance(pv, 7_000_000);
         let r = apply_tx(l, withdrawal_tx(era, 5_000_000, false), era, pv);
         assert!(
-            !r.as_ref().err().is_some_and(|e| e.contains(WDRL_RULE)),
-            "{era:?}/pv{pv}: is_valid=false must not raise {WDRL_RULE}, got {r:?}"
+            !r.as_ref()
+                .err()
+                .is_some_and(|e| e.contains(MISSING_RULE) || e.contains(INCOMPLETE_RULE)),
+            "{era:?}/pv{pv}: is_valid=false must not raise a withdrawal failure, got {r:?}"
         );
         assert!(
             r.is_err(),
@@ -534,10 +535,10 @@ fn invalid_tagged_wrong_withdrawal_does_not_carry_the_rule() {
     }
 }
 
-/// PV11 splits the failure (`Shelley/Rules/Ledger.hs` L366-374,
+/// The failure is split (`Shelley/Rules/Ledger.hs` L366-374,
 /// `testIncompleteAndMissingWithdrawals`): an unregistered account is
 /// `ConwayWithdrawalsMissingAccounts`, a partial one `ConwayIncompleteWithdrawals`,
-/// and neither is reported under the PV <= 10 name.
+/// at PV 11 exactly as at PV 10 (the pinned ledger has no protocol-version gate here).
 #[test]
 fn pv11_reports_missing_and_incomplete_withdrawals_separately() {
     let (era, pv) = (Era::Conway, 11);
@@ -546,8 +547,7 @@ fn pv11_reports_missing_and_incomplete_withdrawals_separately() {
         .expect_err("unregistered withdrawal at PV11 must be refused");
     assert!(
         err.contains("ConwayWithdrawalsMissingAccounts")
-            && !err.contains("ConwayIncompleteWithdrawals")
-            && !err.contains(WDRL_RULE),
+            && !err.contains("ConwayIncompleteWithdrawals"),
         "expected ConwayWithdrawalsMissingAccounts only, got: {err}"
     );
 
@@ -556,8 +556,7 @@ fn pv11_reports_missing_and_incomplete_withdrawals_separately() {
         .expect_err("partial withdrawal at PV11 must be refused");
     assert!(
         err.contains("ConwayIncompleteWithdrawals")
-            && !err.contains("ConwayWithdrawalsMissingAccounts")
-            && !err.contains(WDRL_RULE),
+            && !err.contains("ConwayWithdrawalsMissingAccounts"),
         "expected ConwayIncompleteWithdrawals only, got: {err}"
     );
 

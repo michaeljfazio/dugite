@@ -1,24 +1,17 @@
-//! `WithdrawalsNotInRewardsCERTS` validation.
+//! Reward-withdrawal validation (`testIncompleteAndMissingWithdrawals`).
 //!
-//! This module implements the Conway-era reward-withdrawal sanity check that
-//! ensures every withdrawal in a transaction:
+//! Every withdrawal in a transaction must:
 //!
-//! 1. Is on the right network (header byte network bit matches the node's network),
-//! 2. References a registered reward account, AND
-//! 3. Withdraws an amount equal to the registered balance EXACTLY.
+//! 1. be on the right network (header byte network bit matches the node's network),
+//! 2. reference a registered reward account, AND
+//! 3. withdraw an amount equal to the registered balance EXACTLY.
 //!
-//! Two regimes are encoded:
-//!
-//! - **PV ≤ 10**: Bundles missing accounts and incomplete withdrawals into a
-//!   single error variant. Reference: Haskell
-//!   `Cardano.Ledger.Conway.Rules.Certs.conwayCertsTransition` /
-//!   `withdrawalsThatDoNotDrainAccounts`.
-//!
-//! - **PV ≥ 11**: After
-//!   `hardforkConwayMoveWithdrawalsAndDRepChecksToLedgerRule`, the check moves
-//!   to the LEDGER rule and is split in two: missing accounts vs. incomplete
-//!   withdrawals. Reference: Haskell
-//!   `Cardano.Ledger.Conway.Rules.Ledger.testIncompleteAndMissingWithdrawals`.
+//! The LEDGER rule reports the failures at every protocol version as two separate
+//! predicates: missing accounts (`ConwayWithdrawalsMissingAccounts`, tag 8) and incomplete
+//! withdrawals (`ConwayIncompleteWithdrawals`, tag 9). Reference: cardano-ledger
+//! 95b369053f, `Shelley/Rules/Ledger.hs:356-374` (`testIncompleteAndMissingWithdrawals`),
+//! called from `Conway/Rules/Ledger.hs:393-394` with no protocol-version gate;
+//! `Conway/Rules/Certs.hs` has no withdrawal predicate.
 
 use std::collections::BTreeMap;
 

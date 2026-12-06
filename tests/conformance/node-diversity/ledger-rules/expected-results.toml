@@ -28,19 +28,19 @@ issue = 1153
 id = "00125"
 expected = "WithdrawalsNotInRewardsCERTS"
 observed = "ConwayWdrlNotDelegatedToDRep"
-class = "n2c: a wrong-amount withdrawal rejection is encoded as ConwayCertsPredFailure tag 0, which cardano-cli 11.7 cannot decode"
-issue = 1449
+class = "ndc ledger-rules: 00125/00126/00327 expect the 11.0.x WithdrawalsNotInRewardsCERTS; cardano-node 11.2.x reports LEDGER 8/9 (corpus behind the release bar)"
+issue = 1607
 
 [[entry]]
 id = "00126"
 expected = "WithdrawalsNotInRewardsCERTS"
 observed = "unmapped:ConwayIncompleteWithdrawals"
-class = "n2c: a wrong-amount withdrawal rejection is encoded as ConwayCertsPredFailure tag 0, which cardano-cli 11.7 cannot decode"
-issue = 1449
+class = "ndc ledger-rules: 00125/00126/00327 expect the 11.0.x WithdrawalsNotInRewardsCERTS; cardano-node 11.2.x reports LEDGER 8/9 (corpus behind the release bar)"
+issue = 1607
 
 [[entry]]
 id = "00327"
 expected = "WithdrawalsNotInRewardsCERTS"
 observed = "unmapped:ConwayWithdrawalsMissingAccounts"
-class = "n2c: a wrong-amount withdrawal rejection is encoded as ConwayCertsPredFailure tag 0, which cardano-cli 11.7 cannot decode"
-issue = 1449
+class = "ndc ledger-rules: 00125/00126/00327 expect the 11.0.x WithdrawalsNotInRewardsCERTS; cardano-node 11.2.x reports LEDGER 8/9 (corpus behind the release bar)"
+issue = 1607

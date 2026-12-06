@@ -3528,4 +3528,50 @@ mod tests {
                 if *key_hashes == vec!["11".repeat(28), "22".repeat(28)]
         ));
     }
+
+    /// `Ord WitVKey` is (key hash, THEN signature hash): two failing witnesses that share a
+    /// key hash are ordered by the signature-hash tie-break, whatever order they were found
+    /// in (`Keys/WitVKey.hs:71-80`, cardano-ledger 95b369053f).
+    #[test]
+    fn enrich_invalid_witnesses_orders_equal_key_hashes_by_signature_hash() {
+        let tx = minimal_tx(dugite_primitives::transaction::TransactionBody::default());
+        for order in [
+            [(0xa1u8, 0x09u8), (0xa2, 0x03)],
+            [(0xa2, 0x03), (0xa1, 0x09)],
+        ] {
+            let errors: Vec<VE> = order
+                .iter()
+                .map(|(vkey, tie)| bad_witness(*vkey, 0x05, *tie, false))
+                .collect();
+            let mapped = enrich_validation_errors(errors, &tx, &EmptyUtxo, 10);
+            let [TxValidationError::InvalidWitnessesUTXOW { vkeys }] = &mapped[..] else {
+                panic!("one InvalidWitnessesUTXOW, got {mapped:?}");
+            };
+            // tie-break 0x03 sorts before 0x09
+            assert_eq!(
+                vkeys,
+                &vec![hex::encode([0xa2u8; 32]), hex::encode([0xa1u8; 32])]
+            );
+        }
+    }
+
+    /// The script group is abandoned like the vkey group when a member does not parse as a
+    /// 28-byte hash: each member keeps its own typed arm, none is dropped.
+    #[test]
+    fn enrich_missing_script_witnesses_is_abandoned_when_a_member_is_unparseable() {
+        let tx = minimal_tx(dugite_primitives::transaction::TransactionBody::default());
+        let mapped = enrich_validation_errors(
+            vec![
+                VE::MissingScriptWitness("aa".repeat(28)),
+                VE::MissingCertificateScriptWitness("not-a-hash".to_string()),
+            ],
+            &tx,
+            &EmptyUtxo,
+            10,
+        );
+        assert_eq!(mapped.len(), 2, "{mapped:?}");
+        assert!(mapped
+            .iter()
+            .all(|m| !matches!(m, TxValidationError::MissingScriptWitnessesUTXOW { .. })));
+    }
 }
