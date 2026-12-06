@@ -16516,6 +16516,61 @@ mod tests {
         }
     }
 
+    /// The `GetStakeDistribution2` reply `dugite-cli query stake-distribution` is tested
+    /// against (`dugite-cli/tests/query_n2c_commands.rs`) is what the real server writes for
+    /// the client's own query, read back through `N2CClient` after an acquire.
+    /// `DUGITE_REGENERATE_N2C_STAKE_DISTR_REPLIES=1` rewrites the fixture.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn n2c_stake_distribution_reply_fixture_is_the_node_encoders_output() {
+        use crate::node::n2c_query::types::{NodeStateSnapshot, StakePoolSnapshot};
+        const FIXTURE: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../dugite-cli/tests/fixtures/n2c_stake_distr_replies/two_pools.hex"
+        );
+        let pool = |byte: u8, stake: u64| StakePoolSnapshot {
+            pool_id: vec![byte; 28],
+            stake,
+            vrf_keyhash: vec![0xa0 + (byte >> 4); 32],
+            total_circulation: 1_000_000_000,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (mut client, server) = connect_to_lsq_state(
+            dir.path(),
+            "stake_distr",
+            NodeStateSnapshot {
+                era: 6,
+                stake_pools: vec![pool(0x11, 250_000_000), pool(0x22, 750_000_000)],
+                total_active_stake: 1_000_000_000,
+                ..Default::default()
+            },
+        )
+        .await;
+        let reply = client
+            .query_stake_distribution()
+            .await
+            .expect("GetStakeDistribution2 after an acquire");
+        if std::env::var_os("DUGITE_REGENERATE_N2C_STAKE_DISTR_REPLIES").is_some() {
+            std::fs::write(FIXTURE, format!("{}\n", hex::encode(&reply))).unwrap();
+        }
+        let committed = std::fs::read_to_string(FIXTURE).expect("fixture");
+        assert_eq!(
+            committed.trim(),
+            hex::encode(&reply),
+            "the committed fixture is not the node's reply"
+        );
+        // Era history through the same real server: a query like any other, answered after
+        // the acquire the client made, and not before one (the client refuses to send it).
+        let history = client.query_era_history().await.expect("GetInterpreter");
+        assert_eq!(&history[..2], &[0x82, 0x04], "MsgResult");
+        client.release().await.unwrap();
+        assert!(
+            client.query_era_history().await.is_err(),
+            "no query after a release"
+        );
+        drop(client);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), server).await;
+    }
+
     /// `[era, body]`: an NS with `body` the era's already-encoded query.
     fn ns(era: u8, body: &[u8]) -> Vec<u8> {
         let mut v = vec![0x82, era];
