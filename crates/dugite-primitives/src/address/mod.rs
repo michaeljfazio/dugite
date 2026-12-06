@@ -16,6 +16,10 @@ pub enum AddressError {
     Bech32Error(String),
     #[error("Invalid Byron address: {0}")]
     InvalidByronAddress(String),
+    #[error(
+        "Pointer address component is out of range (too many bytes or more bits than its type)"
+    )]
+    PointerOutOfRange,
     #[error("Reward-account header {0:#04x} is not an output address")]
     RewardHeaderNotAnOutputAddress(u8),
     #[error("Left over bytes after the address: {0}")]
@@ -176,7 +180,7 @@ impl Address {
     /// 7) the ledger refuses them; use [`Address::from_bytes_rigorous`] there. A Byron
     /// address is always the WHOLE buffer, in either form.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, AddressError> {
-        Self::decode_prefix(bytes).map(|(addr, _)| addr)
+        Self::decode_prefix(bytes, false).map(|(addr, _)| addr)
     }
 
     /// Decode an address from raw bytes, refusing any byte after it.
@@ -185,16 +189,35 @@ impl Address {
     /// (L479-488) is `decodeAddrStateLenientT isPtrLenient False`, whose `unless isLenient $
     /// ensureBufIsConsumed "Addr" buf` (L672-673, L678-692) fails with "Left over bytes".
     /// `fromCborBothAddr` (L455-470) picks it at decoder version >= 7.
+    ///
+    /// A pointer is read the lenient, normalised way (decoder versions 7 and 8); see
+    /// [`Address::from_bytes_at_decoder_version`] for version 9 and above.
     pub fn from_bytes_rigorous(bytes: &[u8]) -> Result<Self, AddressError> {
-        let (addr, consumed) = Self::decode_prefix(bytes)?;
-        if consumed != bytes.len() {
+        Self::from_bytes_at_decoder_version(bytes, 7)
+    }
+
+    /// Decode an `Addr` the way `fromCborBothAddr` does at Haskell decoder `version`
+    /// (cardano-ledger `95b369053fd3`, `Cardano/Ledger/Address.hs` L455-470):
+    ///
+    /// * below 7: bytes after the address are dropped, the pointer is lenient;
+    /// * 7 and 8: no byte may follow, the pointer is lenient (`fromCborRigorousBothAddr True`);
+    /// * 9 and above: no byte may follow, the pointer is strict (`fromCborRigorousBothAddr
+    ///   False`: `decodePtr`, a `Word32` slot in at most 5 varint bytes, `Word16` indices in at
+    ///   most 3).
+    ///
+    /// A lenient pointer (`decodePtrLenient`) reads three unbounded 7-bit varints (the old
+    /// `Word64` accumulator, bits shifted out are lost) and `mkPtrNormalized` replaces the whole
+    /// pointer by `(0, 0, 0)` when the slot exceeds `Word32` or an index exceeds `Word16`.
+    pub fn from_bytes_at_decoder_version(bytes: &[u8], version: u8) -> Result<Self, AddressError> {
+        let (addr, consumed) = Self::decode_prefix(bytes, version >= 9)?;
+        if version >= 7 && consumed != bytes.len() {
             return Err(AddressError::LeftOverBytes(bytes.len() - consumed));
         }
         Ok(addr)
     }
 
     /// The address at the start of `bytes` and how many bytes it occupies.
-    fn decode_prefix(bytes: &[u8]) -> Result<(Self, usize), AddressError> {
+    fn decode_prefix(bytes: &[u8], strict_ptr: bool) -> Result<(Self, usize), AddressError> {
         if bytes.is_empty() {
             return Err(AddressError::TooShort);
         }
@@ -242,7 +265,7 @@ impl Address {
                     return Err(AddressError::TooShort);
                 }
                 let payment = decode_credential(addr_type & 0b01, &bytes[1..29])?;
-                let (pointer, used) = decode_pointer(&bytes[29..])?;
+                let (pointer, used) = decode_pointer(&bytes[29..], strict_ptr)?;
                 Ok((
                     Address::Pointer(PointerAddress {
                         network: network_id,
@@ -385,19 +408,69 @@ fn decode_credential(type_bit: u8, bytes: &[u8]) -> Result<Credential, AddressEr
     }
 }
 
-fn decode_pointer(bytes: &[u8]) -> Result<(Pointer, usize), AddressError> {
+fn decode_pointer(bytes: &[u8], strict: bool) -> Result<(Pointer, usize), AddressError> {
+    if strict {
+        // `decodePtr` (`Address.hs` L773-777): `Ptr <$> decodeVariableLengthWord32 <*>
+        // decodeVariableLengthWord16 <*> decodeVariableLengthWord16`.
+        let (slot, n1) = decode_bounded_varint(bytes, 5, 0xF0)?;
+        let (tx_index, n2) = decode_bounded_varint(&bytes[n1..], 3, 0xFC)?;
+        let (cert_index, n3) = decode_bounded_varint(&bytes[n1 + n2..], 3, 0xFC)?;
+        return Ok((
+            Pointer {
+                slot,
+                tx_index,
+                cert_index,
+            },
+            n1 + n2 + n3,
+        ));
+    }
+    // `decodePtrLenient` (L783-789) then `mkPtrNormalized` (`Credential.hs` L279-286).
     let (slot, n1) = decode_variable_length(bytes).ok_or(AddressError::TooShort)?;
     let (tx_index, n2) = decode_variable_length(&bytes[n1..]).ok_or(AddressError::TooShort)?;
     let (cert_index, n3) =
         decode_variable_length(&bytes[n1 + n2..]).ok_or(AddressError::TooShort)?;
-    Ok((
+    let pointer = if slot > u64::from(u32::MAX)
+        || tx_index > u64::from(u16::MAX)
+        || cert_index > u64::from(u16::MAX)
+    {
+        Pointer {
+            slot: 0,
+            tx_index: 0,
+            cert_index: 0,
+        }
+    } else {
         Pointer {
             slot,
             tx_index,
             cert_index,
-        },
-        n1 + n2 + n3,
-    ))
+        }
+    };
+    Ok((pointer, n1 + n2 + n3))
+}
+
+/// `decodeVariableLengthWord32` / `Word16` (`Address.hs` L832-870): 7-bit groups, most
+/// significant first, the high bit marking a continuation. At most `max_bytes` bytes (a
+/// continuation bit on the last one is "too many bytes"), and a `max_bytes`-byte encoding must
+/// start with `0b1000_xxxx` (`mask` 0xF0, 5 bytes) / `0b1000_00xx` (`mask` 0xFC, 3 bytes), the
+/// "More than 32/16bits was supplied" check, so no bit above the type's width is set. Shorter
+/// encodings carry no such check, and leading `0x80` groups are legal.
+fn decode_bounded_varint(
+    bytes: &[u8],
+    max_bytes: usize,
+    mask: u8,
+) -> Result<(u64, usize), AddressError> {
+    let mut result: u64 = 0;
+    for i in 0..max_bytes {
+        let byte = *bytes.get(i).ok_or(AddressError::TooShort)?;
+        result = (result << 7) | u64::from(byte & 0x7F);
+        if byte & 0x80 == 0 {
+            if i + 1 == max_bytes && bytes[0] & mask != 0x80 {
+                return Err(AddressError::PointerOutOfRange);
+            }
+            return Ok((result, i + 1));
+        }
+    }
+    Err(AddressError::PointerOutOfRange)
 }
 
 fn decode_variable_length(bytes: &[u8]) -> Option<(u64, usize)> {
