@@ -10406,6 +10406,27 @@ impl Node {
             let utxo_view =
                 dugite_ledger::utxo::CompositeUtxoView::new(&ls.utxo.utxo_set, virtual_utxos);
             let ctx = ls.mempool_validation_context();
+            // After a hard fork the pooled txs are re-decoded in the new era (a tx its decoder
+            // refuses is evicted), so the era every `GenTxId` is announced under is one each tx
+            // reads in. A re-decoded tx is judged by the FULL validation, Phase-2 included
+            // (consensus sends it through `applyTx`), not the cheap reapply below.
+            if let Ok(ledger_era) =
+                u16::try_from(self.era_history.read().await.current_era().to_era_index())
+            {
+                serve::rematch_mempool_to_ledger_era(&self.mempool, ledger_era, |tx| {
+                    let tx_size = tx.raw_cbor.as_ref().map(|b| b.len() as u64).unwrap_or(0);
+                    dugite_ledger::validation::validate_transaction_with_context(
+                        tx,
+                        &utxo_view,
+                        &ls.epochs.protocol_params,
+                        tip_slot.0,
+                        tx_size,
+                        Some(&slot_config),
+                        ctx.clone(),
+                    )
+                    .is_ok()
+                });
+            }
             // A protocol-version or cost-model change since the last block makes the
             // Phase-2 results of the transactions still here stale: re-run them (#1308).
             if rerun_phase2 {
@@ -10673,31 +10694,24 @@ impl Node {
             // after successful Phase-1/Phase-2 validation. This prevents the
             // protocol violation of sending MsgAcceptTx for an un-admitted tx.
             let on_accepted = |era_id: u16, tx_bytes: Vec<u8>| -> Result<(), String> {
-                // Decode the transaction and add it to the mempool.
-                let size_bytes = tx_bytes.len();
-                match dugite_serialization::decode_transaction(era_id, &tx_bytes) {
-                    Ok(tx) => {
-                        let tx_hash = tx.hash;
-                        debug!("N2C tx accepted, adding to mempool: {}", tx_hash);
-                        match lts_mempool.add_tx(tx_hash, tx, size_bytes) {
-                            Ok(_) => {
-                                // Update mempool metrics immediately
-                                lts_metrics.set_mempool_count(lts_mempool.len() as u64);
-                                lts_metrics.mempool_bytes.store(
-                                    lts_mempool.total_bytes() as u64,
-                                    std::sync::atomic::Ordering::Relaxed,
-                                );
-                                Ok(())
-                            }
-                            Err(e) => {
-                                debug!("N2C tx accepted but mempool add failed: {e}");
-                                Err(e.to_string())
-                            }
-                        }
+                // Admit EXACTLY the object the validator judged: the tx decoded in the era
+                // `matchTx` applies it in (see `serve::admit_n2c_tx`).
+                let admitted =
+                    serve::admit_n2c_tx(lts_validator.as_ref(), &lts_mempool, era_id, &tx_bytes);
+                match admitted {
+                    Ok(tx_hash) => {
+                        debug!("N2C tx accepted, added to mempool: {}", tx_hash);
+                        // Update mempool metrics immediately
+                        lts_metrics.set_mempool_count(lts_mempool.len() as u64);
+                        lts_metrics.mempool_bytes.store(
+                            lts_mempool.total_bytes() as u64,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                        Ok(())
                     }
                     Err(e) => {
-                        debug!("N2C tx decode for mempool failed: {e}");
-                        Err(e.to_string())
+                        debug!("N2C tx accepted but mempool admission failed: {e}");
+                        Err(e)
                     }
                 }
             };

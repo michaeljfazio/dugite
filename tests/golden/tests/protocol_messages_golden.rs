@@ -259,11 +259,12 @@ fn golden_blockfetch_msg_request_range() {
 
 #[test]
 fn golden_blockfetch_msg_block() {
-    // MsgBlock encodes a bstr of stored block CBOR.
+    // MsgBlock is `[4, #6.24(bstr)]`: the block is `Serialised` (`encode (Serialised bs) =
+    // encodeTag 24 <> encodeBytes bs`), as in ouroboros-consensus's `SerialisedBlock_*` goldens.
     let payload = vec![0xDE, 0xAD, 0xBE, 0xEF];
     let bytes = bf::encode_message(&BlockFetchMessage::MsgBlock(payload.clone()));
-    // [4, h'DEADBEEF']
-    assert_eq!(bytes, h("820444deadbeef"));
+    // [4, #6.24(h'DEADBEEF')]
+    assert_eq!(bytes, h("8204d81844deadbeef"));
 }
 
 // ---------------------------------------------------------------------------

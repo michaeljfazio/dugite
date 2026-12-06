@@ -74,6 +74,10 @@ pub enum TxAdmission {
     /// body's canonical id does not match the txid it attested). Convict the
     /// peer: the server returns a fatal error and the connection is dropped.
     Convict,
+    /// The delivered `GenTx` does not decode in the era its envelope names (or names no era):
+    /// a codec failure, which ends the connection in cardano-node. Convict the peer; the
+    /// reason reported is the decode failure, not an id mismatch.
+    ConvictUndecodable,
 }
 
 /// TxSubmission2 protocol messages.

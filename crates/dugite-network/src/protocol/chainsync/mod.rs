@@ -203,8 +203,70 @@ pub fn encode_message(msg: &ChainSyncMessage) -> Vec<u8> {
     buf
 }
 
-/// Decode a ChainSync message from CBOR bytes.
+/// Check, and consume, an N2N ChainSync header: the HFC `NS` envelope around a
+/// `#6.24(bstr)` payload.
+///
+/// `[era, #6.24(bstr)]` for every Shelley-based era, `[0, [[isEbb, size], #6.24(bstr)]]` for
+/// Byron (`SerialisedHeader` in ouroboros-consensus's HFC N2N codec). The era index is a
+/// `Word8`. What the payload decodes to is the caller's business; the envelope is checked here.
+fn decode_hfc_wrapped_header_shape(dec: &mut Decoder<'_>) -> Result<(), String> {
+    let bad =
+        |what: &str| format!("ChainSync RollForward: header is not [era, #6.24(bstr)]: {what}");
+    let tag24_bytes = |dec: &mut Decoder<'_>| -> Result<(), String> {
+        match dec.datatype().map_err(|e| bad(&e.to_string()))? {
+            Type::Tag => {
+                let tag = dec.tag().map_err(|e| bad(&e.to_string()))?;
+                if tag.as_u64() != 24 {
+                    return Err(bad(&format!("tag {} instead of 24", tag.as_u64())));
+                }
+                dec.bytes().map_err(|e| bad(&e.to_string()))?;
+                Ok(())
+            }
+            other => Err(bad(&format!("expected #6.24(bstr), got {other:?}"))),
+        }
+    };
+    match dec.array().map_err(|e| bad(&e.to_string()))? {
+        Some(2) => {}
+        other => return Err(bad(&format!("expected array(2), got {other:?}"))),
+    }
+    let era = dec.u8().map_err(|e| bad(&format!("era index: {e}")))?;
+    if era == 0 {
+        // Byron: `[[isEbb, size], #6.24(bstr)]`
+        match dec.array().map_err(|e| bad(&e.to_string()))? {
+            Some(2) => {}
+            other => return Err(bad(&format!("Byron: expected array(2), got {other:?}"))),
+        }
+        match dec.array().map_err(|e| bad(&e.to_string()))? {
+            Some(2) => {}
+            other => {
+                return Err(bad(&format!(
+                    "Byron: expected [isEbb, size], got {other:?}"
+                )))
+            }
+        }
+        let is_ebb = dec.u8().map_err(|e| bad(&format!("Byron isEbb: {e}")))?;
+        if is_ebb > 1 {
+            return Err(bad("Byron isEbb is not 0 or 1"));
+        }
+        dec.u64().map_err(|e| bad(&format!("Byron size: {e}")))?;
+    }
+    tag24_bytes(dec)
+}
+
+/// Decode a node-to-node ChainSync message: a `MsgRollForward` header must be the HFC-wrapped
+/// `[era, #6.24(bstr)]` (see [`decode_hfc_wrapped_header_shape`]).
 pub fn decode_message(data: &[u8]) -> Result<ChainSyncMessage, String> {
+    decode_message_with(data, true)
+}
+
+/// Decode a node-to-CLIENT (local) ChainSync message. The block a `MsgRollForward` carries is
+/// not an HFC-wrapped header there, and the local server's own tests read what it writes with
+/// this; the node-to-node path uses [`decode_message`].
+pub fn decode_message_n2c(data: &[u8]) -> Result<ChainSyncMessage, String> {
+    decode_message_with(data, false)
+}
+
+fn decode_message_with(data: &[u8], n2n: bool) -> Result<ChainSyncMessage, String> {
     let mut dec = Decoder::new(data);
     let arr_len = dec.array().map_err(|e| e.to_string())?;
     let tag = dec.u64().map_err(|e| e.to_string())?;
@@ -228,32 +290,26 @@ pub fn decode_message(data: &[u8]) -> Result<ChainSyncMessage, String> {
         TAG_REQUEST_NEXT => Ok(ChainSyncMessage::MsgRequestNext),
         TAG_AWAIT_REPLY => Ok(ChainSyncMessage::MsgAwaitReply),
         TAG_ROLL_FORWARD => {
-            // The header field is an HFC-wrapped header array: [era_id, #6.24(bstr(hdr))]
+            // The header field is an HFC-wrapped header: `[era_id, #6.24(bstr(hdr))]`, and for
+            // Byron `[0, [[isEbb, size], #6.24(bstr(hdr))]]`.
             // Haskell cardano-node sends: [2, [era_id, tag24(header_cbor)], tip]
+            //
+            // The inner header is `SerialisedHeader`, decoded by `unwrapCBORinCBOR`
+            // (ouroboros-network `Block.hs` L465-485): `decodeTag` (must be 24) then
+            // `decodeBytes`. Any other shape (a bare byte string, a tag-24-less value, a bare
+            // tag) is a codec failure that ends the connection. The node used to keep raw
+            // `Bytes` and `Tag` fallbacks "for Dugite-to-Dugite" and N2C traffic; the N2C
+            // local-chain-sync server is a different module and does not decode with this.
             //
             // We capture the raw CBOR bytes of the entire header sub-value so they can
             // be stored and inlined verbatim when re-encoding (no double-wrapping).
             // This is required because the encoder writes `header` bytes inline as a raw
             // CBOR value rather than as a bstr.
             let header_start = dec.position();
-            match dec.datatype().map_err(|e| e.to_string())? {
-                minicbor::data::Type::Array | minicbor::data::Type::ArrayIndef => {
-                    // HFC-wrapped: [era_id, tag24(header_cbor)] — skip the whole value.
-                    dec.skip().map_err(|e| e.to_string())?;
-                }
-                minicbor::data::Type::Bytes | minicbor::data::Type::BytesIndef => {
-                    // Legacy / Dugite-to-Dugite: raw bytes fallback.
-                    dec.skip().map_err(|e| e.to_string())?;
-                }
-                minicbor::data::Type::Tag => {
-                    // N2C Serialised encoding: tag(24)(bytes(block_cbor)).
-                    dec.skip().map_err(|e| e.to_string())?;
-                }
-                other => {
-                    return Err(format!(
-                        "ChainSync RollForward: unexpected header type {other:?}"
-                    ));
-                }
+            if n2n {
+                decode_hfc_wrapped_header_shape(&mut dec)?;
+            } else {
+                dec.skip().map_err(|e| e.to_string())?;
             }
             let header_end = dec.position();
             // Capture the raw CBOR bytes of the header sub-value for verbatim re-encoding.
