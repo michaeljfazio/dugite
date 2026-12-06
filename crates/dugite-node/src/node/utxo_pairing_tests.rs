@@ -1874,9 +1874,17 @@ async fn a_store_taken_after_the_start_up_check_is_not_wiped_for_a_genesis_repla
         .err()
         .expect("Node::new must refuse a store taken after the check");
     assert!(holder.borrow().is_some(), "control: the hook ran");
+    let msg = err.to_string();
+    assert!(msg.contains("locked by another process"), "{msg}");
+    // The wipe's own refusal is a lock refusal, not a disk failure: it must
+    // not tell the operator to delete a store a live process holds.
     assert!(
-        err.to_string().contains("locked by another process"),
-        "{err}"
+        !msg.contains("Failed to wipe") && !msg.contains("by hand"),
+        "{msg}"
+    );
+    assert!(
+        !msg.contains("Nothing was changed"),
+        "the start-up check did not refuse this one: {msg}"
     );
     holder.borrow_mut().take();
     assert_untouched(&before, &store_and_snapshots(&db), "the held store");

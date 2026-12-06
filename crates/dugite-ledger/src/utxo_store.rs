@@ -231,6 +231,14 @@ impl UtxoStore {
         Ok(dugite_lsm::check_unlocked(path.as_ref())?)
     }
 
+    /// Hold the store's session lock, if it has one, until the returned guard
+    /// is dropped: for a caller that moves or deletes the store and must keep
+    /// everyone else out meanwhile. `None` when no lock file exists (nothing
+    /// can hold it; none is created). Fails like [`Self::check_not_locked`].
+    pub fn hold_lock(path: impl AsRef<Path>) -> Result<Option<UtxoStoreLock>, UtxoStoreError> {
+        Ok(dugite_lsm::SessionLock::acquire_existing(path.as_ref())?.map(UtxoStoreLock))
+    }
+
     /// Open or create a UTxO store at the given path.
     ///
     /// Fails with [`UtxoStoreError::SchemaMismatch`] for a store written in an
@@ -1010,7 +1018,16 @@ pub enum UtxoStoreError {
     },
 }
 
+/// The store's session lock, held until dropped. See [`UtxoStore::hold_lock`].
+pub struct UtxoStoreLock(#[allow(dead_code)] dugite_lsm::SessionLock);
+
 impl UtxoStoreError {
+    /// The session lock could not be taken or read for a reason other than a
+    /// holder: whether anyone holds the store is unknown.
+    pub fn is_lock_failed(&self) -> bool {
+        matches!(self, UtxoStoreError::Lsm(dugite_lsm::Error::LockFailed(_)))
+    }
+
     /// Another live session holds the store.
     pub fn is_locked(&self) -> bool {
         matches!(

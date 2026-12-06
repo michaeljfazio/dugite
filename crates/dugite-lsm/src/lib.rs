@@ -52,6 +52,7 @@ pub(crate) mod wal;
 pub use config::LsmConfig;
 pub use error::Error;
 pub use key::Key;
+pub use session_lock::SessionLock;
 pub use tree::{LsmTree, RangeIter};
 pub use value::Value;
 

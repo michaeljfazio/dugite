@@ -426,18 +426,32 @@ pub(crate) const WIPE_TOMBSTONE: &str = "utxo-store.wiping";
 /// another device (`EXDEV`) is emptied in place instead, its labelled
 /// snapshots last. Anything else that stops the store from being gone is an
 /// error: the caller must not go on with the stale one.
-pub(crate) fn wipe_utxo_store(store: &Path) -> std::io::Result<()> {
-    // Checked here, immediately before the rename, not only at start-up: the
-    // ledger snapshot loads between the two take minutes, and a tool that
-    // takes the store in that time must not have it moved from under it.
-    // Anything but a free store fails closed.
-    dugite_ledger::utxo_store::UtxoStore::check_not_locked(store).map_err(|e| {
-        std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            format!("not wiping the UTxO store at {}: {e}", store.display()),
-        )
-    })?;
-    wipe_utxo_store_with(store, |from, to| std::fs::rename(from, to))
+pub(crate) fn wipe_utxo_store(store: &Path) -> Result<(), WipeError> {
+    // Taken here, immediately before the rename, and held until the store is
+    // gone, not only checked at start-up: the ledger snapshot loads between
+    // the two take minutes, and a tool that takes the store in that time must
+    // not have it moved or emptied from under it. Anything but a free store
+    // fails closed.
+    let _held = dugite_ledger::utxo_store::UtxoStore::hold_lock(store).map_err(WipeError::Lock)?;
+    wipe_utxo_store_with(store, |from, to| std::fs::rename(from, to)).map_err(WipeError::Io)
+}
+
+/// Why [`wipe_utxo_store`] did not wipe.
+#[derive(Debug)]
+pub(crate) enum WipeError {
+    /// Another process holds the store, or whether it does cannot be told.
+    /// Nothing was moved or deleted.
+    Lock(dugite_ledger::utxo_store::UtxoStoreError),
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for WipeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WipeError::Lock(e) => write!(f, "{e}"),
+            WipeError::Io(e) => write!(f, "{e}"),
+        }
+    }
 }
 
 fn wipe_utxo_store_with(

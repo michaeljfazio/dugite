@@ -2175,15 +2175,7 @@ impl Node {
             // the open below would fail on the same error, and nothing may
             // be moved or deleted on a guess that the store is free.
             if let Err(e) = dugite_ledger::utxo_store::UtxoStore::check_not_locked(&store_dir) {
-                return Err(if e.is_locked() {
-                    Self::utxo_store_locked_error(&store_dir, &e, true)
-                } else {
-                    anyhow::anyhow!(
-                        "Cannot tell whether another process holds the UTxO store at {}: {e}. \
-                         Nothing was changed. Check the disk and permissions and restart.",
-                        store_dir.display()
-                    )
-                });
+                return Err(Self::utxo_store_locked_error(&store_dir, &e, true));
             }
             #[cfg(test)]
             tests_store_probe::run_after_preflight();
@@ -2689,19 +2681,27 @@ impl Node {
                      the rebuilt set (at the Byron→Shelley boundary it inflates sumCoinUTxO and \
                      drives the reserves recompute to 0: MIR debit underflow panic)."
                 );
-                if let Err(e) = start_point::wipe_utxo_store(&utxo_path) {
-                    // Fatal (#1285). Continuing would layer the snapshot's UTxO
-                    // set, or the genesis set, over the stale store: phantom
-                    // outputs the node would accept spends of. The wipe is
-                    // idempotent, so the restart after the operator fixes the
-                    // disk or permissions finishes it.
-                    return Err(anyhow::anyhow!(
-                        "Failed to wipe the stale UTxO store at {}: {e}. The UTxO set is rebuilt \
-                         from an empty store, and starting over the stale one would merge two \
-                         UTxO sources. Check the disk and permissions and restart, or delete \
-                         `utxo-store` by hand.",
-                        utxo_path.display()
-                    ));
+                match start_point::wipe_utxo_store(&utxo_path) {
+                    Ok(()) => {}
+                    // Not the disk's fault and not the operator's to delete by
+                    // hand: someone else has the store.
+                    Err(start_point::WipeError::Lock(e)) => {
+                        return Err(Self::utxo_store_locked_error(&utxo_path, &e, false));
+                    }
+                    Err(start_point::WipeError::Io(e)) => {
+                        // Fatal (#1285). Continuing would layer the snapshot's UTxO
+                        // set, or the genesis set, over the stale store: phantom
+                        // outputs the node would accept spends of. The wipe is
+                        // idempotent, so the restart after the operator fixes the
+                        // disk or permissions finishes it.
+                        return Err(anyhow::anyhow!(
+                            "Failed to wipe the stale UTxO store at {}: {e}. The UTxO set is \
+                             rebuilt from an empty store, and starting over the stale one would \
+                             merge two UTxO sources. Check the disk and permissions and restart, \
+                             or delete `utxo-store` by hand.",
+                            utxo_path.display()
+                        ));
+                    }
                 }
             }
 
@@ -2835,7 +2835,8 @@ impl Node {
                                  can repair it ({why}). If the newest `ledger-snapshot*` \
                                  file's pair is the one that failed, delete that file (and \
                                  its `.meta.json`): the next start then picks an older \
-                                 snapshot with its own pair."
+                                 snapshot with its own pair; with no older snapshot the next start \
+                                 replays from genesis and wipes this store."
                             ))
                         ));
                     }
@@ -11304,17 +11305,25 @@ impl Node {
         e: &dugite_ledger::utxo_store::UtxoStoreError,
         nothing_changed: bool,
     ) -> anyhow::Error {
+        // Only the start-up check runs before anything else has moved.
+        let changed = if nothing_changed {
+            " Nothing was changed."
+        } else {
+            ""
+        };
+        if e.is_lock_failed() {
+            return anyhow::anyhow!(
+                "Cannot tell whether another process holds the UTxO store at {}: {e}. A store \
+                 that may be held is neither opened, moved, restored nor wiped. Check the disk \
+                 and permissions and restart.{changed}",
+                store_dir.display()
+            );
+        }
         anyhow::anyhow!(
             "The UTxO store at {} is locked by another process: {e}. A store a live process \
              holds is neither opened, moved, restored nor wiped. Stop the other process that \
-             uses this database, then restart.{}",
-            store_dir.display(),
-            // Only the start-up check runs before anything else has moved.
-            if nothing_changed {
-                " Nothing was changed."
-            } else {
-                ""
-            }
+             uses this database, then restart.{changed}",
+            store_dir.display()
         )
     }
 
@@ -16818,7 +16827,7 @@ pub(crate) enum StoreOpenFailure {
 pub(crate) fn classify_store_open_failure(
     e: &dugite_ledger::utxo_store::UtxoStoreError,
 ) -> StoreOpenFailure {
-    if e.is_locked() {
+    if e.is_locked() || e.is_lock_failed() {
         StoreOpenFailure::Locked
     } else if e.is_damaged() {
         StoreOpenFailure::Damaged
