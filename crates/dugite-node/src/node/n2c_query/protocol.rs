@@ -454,6 +454,7 @@ pub(crate) fn handle_debug_epoch_state(state: &NodeStateSnapshot) -> QueryResult
         committee: Box::new(state.committee.clone()),
         gen_delegs: state.gen_delegs.clone(),
         non_myopic: Box::new(state.non_myopic.clone()),
+        ledger_detail: state.ledger_detail.clone(),
     }
 }
 
@@ -505,6 +506,7 @@ pub(crate) fn handle_debug_new_epoch_state(state: &NodeStateSnapshot) -> QueryRe
         gen_delegs: state.gen_delegs.clone(),
         non_myopic: Box::new(state.non_myopic.clone()),
         possible_reward_update: Box::new(state.possible_reward_update.clone()),
+        ledger_detail: state.ledger_detail.clone(),
     }
 }
 

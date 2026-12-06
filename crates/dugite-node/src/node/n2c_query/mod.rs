@@ -33,11 +33,12 @@ use tracing::{debug, warn};
 pub use types::{
     CommitteeMemberSnapshot, CommitteeSnapshot, DRepDelegationGroup, DRepKey, DRepSnapshot,
     DRepStakeEntry, EraBound, EraSummary, GenesisConfigSnapshot, GovActionId, GovStateSnapshot,
-    LedgerPeerEntry, MultiAssetSnapshot, NodeStateSnapshot, NonMyopicRewardEntry,
-    PoolParamsSnapshot, PoolRewardInfo, PoolSnapshotEntry, PoolStakeSnapshotEntry,
-    ProposalSnapshot, ProtocolParamsSnapshot, QueryResult, RelaySnapshot, ShelleyPParamsSnapshot,
-    SnapshotStakeData, StakeAddressSnapshot, StakeDelegDepositEntry, StakePoolSnapshot,
-    StakeSnapshotsResult, UtxoQueryProvider, UtxoSnapshot, VoteDelegateeEntry,
+    LedgerAccountEntry, LedgerPeerEntry, LedgerStakePoolState, LedgerStateDetail,
+    MultiAssetSnapshot, NodeStateSnapshot, NonMyopicRewardEntry, PoolParamsSnapshot,
+    PoolRewardInfo, PoolSnapshotEntry, PoolStakeSnapshotEntry, ProposalSnapshot,
+    ProtocolParamsSnapshot, QueryResult, RelaySnapshot, ShelleyPParamsSnapshot, SnapshotStakeData,
+    StakeAddressSnapshot, StakeDelegDepositEntry, StakePoolSnapshot, StakeSnapshotsResult,
+    UtxoQueryProvider, UtxoSnapshot, VoteDelegateeEntry,
 };
 
 #[allow(unused_imports)]

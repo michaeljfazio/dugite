@@ -408,6 +408,163 @@ pub(crate) fn build_drep_snapshots(
         .collect()
 }
 
+/// A pool registration as the query layer carries it.
+fn pool_params_snapshot(
+    pool_id: &dugite_primitives::hash::Hash28,
+    reg: &dugite_ledger::state::PoolRegistration,
+) -> crate::node::n2c_query::PoolParamsSnapshot {
+    use crate::node::n2c_query::{PoolParamsSnapshot, RelaySnapshot};
+    let relays: Vec<RelaySnapshot> = reg
+        .relays
+        .iter()
+        .map(|r| match r {
+            dugite_primitives::transaction::Relay::SingleHostAddr { port, ipv4, ipv6 } => {
+                RelaySnapshot::SingleHostAddr {
+                    port: *port,
+                    ipv4: *ipv4,
+                    ipv6: *ipv6,
+                }
+            }
+            dugite_primitives::transaction::Relay::SingleHostName { port, dns_name } => {
+                RelaySnapshot::SingleHostName {
+                    port: *port,
+                    dns_name: dns_name.clone(),
+                }
+            }
+            dugite_primitives::transaction::Relay::MultiHostName { dns_name } => {
+                RelaySnapshot::MultiHostName {
+                    dns_name: dns_name.clone(),
+                }
+            }
+        })
+        .collect();
+    PoolParamsSnapshot {
+        pool_id: pool_id.as_ref().to_vec(),
+        vrf_keyhash: reg.vrf_keyhash.as_ref().to_vec(),
+        pledge: reg.pledge.0,
+        cost: reg.cost.0,
+        margin_num: reg.margin_numerator,
+        margin_den: reg.margin_denominator,
+        reward_account: reg.reward_account.clone(),
+        owners: reg.owners.iter().map(|o| o.as_ref().to_vec()).collect(),
+        relays,
+        metadata_url: reg.metadata_url.clone(),
+        metadata_hash: reg.metadata_hash.map(|h| h.as_ref().to_vec()),
+    }
+}
+
+/// What `DebugEpochState`/`DebugNewEpochState` report that no other query
+/// does: `DState.dsAccounts`, `PState.psStakePools`/`psVRFKeyHashes`/
+/// `psFutureStakePoolParams`, `utxosInstantStake`, `utxosDeposited`,
+/// `utxosFees`, `utxosDonation` and `vsNumDormantEpochs`.
+pub(crate) fn build_ledger_state_detail(
+    ls: &dugite_ledger::LedgerState,
+) -> crate::node::n2c_query::LedgerStateDetail {
+    use crate::node::n2c_query::{LedgerAccountEntry, LedgerStakePoolState, LedgerStateDetail};
+    use dugite_primitives::transaction::DRep;
+    use std::collections::HashMap;
+
+    let fallback_deposit = ls.epochs.protocol_params.key_deposit.0;
+    let accounts: Vec<LedgerAccountEntry> = ls
+        .certs
+        .reward_accounts
+        .iter()
+        .map(|(cred, balance)| {
+            let (credential_type, credential_hash) = typed_hash32_to_credential(cred);
+            LedgerAccountEntry {
+                credential_type,
+                credential_hash,
+                balance: balance.0,
+                deposit: ls
+                    .certs
+                    .stake_key_deposits
+                    .get(cred)
+                    .copied()
+                    .unwrap_or(fallback_deposit),
+                pool: ls.certs.delegations.get(cred).map(|p| p.as_ref().to_vec()),
+                drep: ls
+                    .gov
+                    .governance
+                    .vote_delegations
+                    .get(cred)
+                    .map(|d| match d {
+                        DRep::KeyHash(h) => (0u8, Some(h.as_ref()[..28].to_vec())),
+                        DRep::ScriptHash(h) => (1u8, Some(h.as_ref().to_vec())),
+                        DRep::Abstain => (2u8, None),
+                        DRep::NoConfidence => (3u8, None),
+                    }),
+            }
+        })
+        .collect();
+
+    // `spsDelegators`: every account delegating to the pool.
+    let mut delegators: HashMap<dugite_primitives::hash::Hash28, Vec<(u8, Vec<u8>)>> =
+        HashMap::new();
+    for (cred, pool) in ls.certs.delegations.iter() {
+        delegators
+            .entry(*pool)
+            .or_default()
+            .push(typed_hash32_to_credential(cred));
+    }
+    let stake_pools: Vec<LedgerStakePoolState> = ls
+        .certs
+        .pool_params
+        .iter()
+        .map(|(pool_id, reg)| LedgerStakePoolState {
+            params: pool_params_snapshot(pool_id, reg),
+            deposit: ls.certs.pool_deposits.get(pool_id).copied().unwrap_or(0),
+            delegators: delegators.remove(pool_id).unwrap_or_default(),
+        })
+        .collect();
+
+    let drep_deposits: u64 = ls.gov.governance.dreps.values().map(|d| d.deposit.0).sum();
+    let proposal_deposits: u64 = ls
+        .gov
+        .governance
+        .proposals
+        .values()
+        .map(|p| p.procedure.deposit.0)
+        .sum();
+
+    LedgerStateDetail {
+        accounts,
+        stake_pools,
+        vrf_key_hashes: ls
+            .certs
+            .vrf_key_hashes
+            .iter()
+            .map(|(vrf, count)| (vrf.as_ref().to_vec(), *count))
+            .collect(),
+        future_pool_params: ls
+            .certs
+            .future_pool_params
+            .iter()
+            .map(|(pool_id, reg)| pool_params_snapshot(pool_id, reg))
+            .collect(),
+        // The invariant on `InstantStake` is that stake is never zero.
+        instant_stake: ls
+            .certs
+            .stake_distribution
+            .stake_map
+            .iter()
+            .filter(|(_, stake)| stake.0 > 0)
+            .map(|(cred, stake)| {
+                let (credential_type, credential_hash) = typed_hash32_to_credential(cred);
+                (credential_type, credential_hash, stake.0)
+            })
+            .collect(),
+        deposited: ls
+            .certs
+            .total_stake_key_deposits
+            .saturating_add(ls.certs.pool_deposits.values().sum::<u64>())
+            .saturating_add(drep_deposits)
+            .saturating_add(proposal_deposits),
+        fees: ls.utxo.epoch_fees.0,
+        donation: ls.utxo.pending_donations.0,
+        num_dormant_epochs: ls.gov.governance.num_dormant_epochs,
+    }
+}
+
 /// `GetFilteredDelegationsAndRewardAccounts` rows: one per registered account,
 /// each with its credential type from the typed key.
 pub(crate) fn build_stake_addresses(
@@ -948,50 +1105,10 @@ impl Node {
             .certs
             .pool_params
             .iter()
-            .map(|(pool_id, reg)| {
-                use super::n2c_query::RelaySnapshot;
-                let relays: Vec<RelaySnapshot> = reg
-                    .relays
-                    .iter()
-                    .map(|r| match r {
-                        dugite_primitives::transaction::Relay::SingleHostAddr {
-                            port,
-                            ipv4,
-                            ipv6,
-                        } => RelaySnapshot::SingleHostAddr {
-                            port: *port,
-                            ipv4: *ipv4,
-                            ipv6: *ipv6,
-                        },
-                        dugite_primitives::transaction::Relay::SingleHostName {
-                            port,
-                            dns_name,
-                        } => RelaySnapshot::SingleHostName {
-                            port: *port,
-                            dns_name: dns_name.clone(),
-                        },
-                        dugite_primitives::transaction::Relay::MultiHostName { dns_name } => {
-                            RelaySnapshot::MultiHostName {
-                                dns_name: dns_name.clone(),
-                            }
-                        }
-                    })
-                    .collect();
-                PoolParamsSnapshot {
-                    pool_id: pool_id.as_ref().to_vec(),
-                    vrf_keyhash: reg.vrf_keyhash.as_ref().to_vec(),
-                    pledge: reg.pledge.0,
-                    cost: reg.cost.0,
-                    margin_num: reg.margin_numerator,
-                    margin_den: reg.margin_denominator,
-                    reward_account: reg.reward_account.clone(),
-                    owners: reg.owners.iter().map(|o| o.as_ref().to_vec()).collect(),
-                    relays,
-                    metadata_url: reg.metadata_url.clone(),
-                    metadata_hash: reg.metadata_hash.map(|h| h.as_ref().to_vec()),
-                }
-            })
+            .map(|(pool_id, reg)| pool_params_snapshot(pool_id, reg))
             .collect();
+
+        let ledger_detail = std::sync::Arc::new(build_ledger_state_detail(&ls));
 
         // Build protocol params snapshot for CBOR encoding
         let protocol_params = protocol_params_snapshot(&ls.epochs.protocol_params);
@@ -1366,6 +1483,7 @@ impl Node {
             stake_deleg_deposits,
             drep_stake_distr,
             vote_delegatees,
+            ledger_detail,
             drep_delegations,
             era_summaries: self.build_era_summaries(&ls, &eh),
             active_slots_coeff_num: self.shelley_genesis.as_ref().map_or(1, |g| {
@@ -2523,6 +2641,61 @@ mod tests {
             )),
             hex::encode(want)
         );
+    }
+
+    /// `build_ledger_state_detail` reads every field from the ledger rather than a
+    /// constant: an account's balance, deposit, pool and DRep delegation, a pool's
+    /// delegators and deposit, the VRF registry, the instant-stake index and the
+    /// `UTxOState`/`VState` scalars.
+    #[test]
+    fn ledger_state_detail_is_read_from_the_ledger() {
+        use dugite_primitives::transaction::DRep;
+        let mut ls = LedgerState::new(ProtocolParameters::mainnet_defaults());
+        let key_staker =
+            Credential::VerificationKey(Hash28::from_bytes([0x01; 28])).to_typed_hash32();
+        let script_staker = Credential::Script(Hash28::from_bytes([0x02; 28])).to_typed_hash32();
+        let pool = Hash28::from_bytes([0x77; 28]);
+        ls.certs.reward_accounts.insert(key_staker, Lovelace(9));
+        ls.certs.reward_accounts.insert(script_staker, Lovelace(0));
+        ls.certs.stake_key_deposits.insert(key_staker, 2_000_000);
+        ls.certs.stake_key_deposits.insert(script_staker, 2_000_000);
+        ls.certs.total_stake_key_deposits = 4_000_000;
+        ls.certs.delegations.insert(key_staker, pool);
+        ls.certs.pool_deposits.insert(pool, 500_000_000);
+        ls.certs
+            .vrf_key_hashes
+            .insert(Hash32::from_bytes([0x66; 32]), 1);
+        ls.certs
+            .stake_distribution
+            .stake_map
+            .insert(key_staker, Lovelace(1_000));
+        ls.certs
+            .stake_distribution
+            .stake_map
+            .insert(script_staker, Lovelace(0));
+        ls.utxo.epoch_fees = Lovelace(31);
+        ls.utxo.pending_donations = Lovelace(5);
+        {
+            let gov = Arc::make_mut(&mut ls.gov.governance);
+            gov.num_dormant_epochs = 3;
+            gov.vote_delegations.insert(key_staker, DRep::NoConfidence);
+        }
+
+        let d = build_ledger_state_detail(&ls);
+        assert_eq!(d.accounts.len(), 2);
+        let key = d.accounts.iter().find(|a| a.credential_type == 0).unwrap();
+        assert_eq!(key.credential_hash, vec![0x01; 28]);
+        assert_eq!((key.balance, key.deposit), (9, 2_000_000));
+        assert_eq!(key.pool.as_deref(), Some(&[0x77u8; 28][..]));
+        assert_eq!(key.drep, Some((3, None)));
+        let script = d.accounts.iter().find(|a| a.credential_type == 1).unwrap();
+        assert_eq!(script.credential_hash, vec![0x02; 28]);
+        assert_eq!((script.pool.clone(), script.drep.clone()), (None, None));
+        assert_eq!(d.vrf_key_hashes, vec![(vec![0x66; 32], 1)]);
+        // Zero stake is never in the instant-stake map.
+        assert_eq!(d.instant_stake, vec![(0, vec![0x01; 28], 1_000)]);
+        assert_eq!(d.deposited, 4_000_000 + 500_000_000);
+        assert_eq!((d.fees, d.donation, d.num_dormant_epochs), (31, 5, 3));
     }
 
     /// The key forms the ledger writes split back into the wire `Credential`

@@ -381,10 +381,24 @@ pub(crate) fn encode_query_result_value(
             committee,
             gen_delegs,
             non_myopic,
+            ledger_detail,
         } => {
             encode_debug_epoch_state(
-                enc, *epoch, *treasury, *reserves, snap_mark, snap_set, snap_go, *snap_fee, gov,
-                retiring, dreps, committee, gen_delegs, non_myopic,
+                enc,
+                *epoch,
+                *treasury,
+                *reserves,
+                snap_mark,
+                snap_set,
+                snap_go,
+                *snap_fee,
+                gov,
+                retiring,
+                dreps,
+                committee,
+                gen_delegs,
+                non_myopic,
+                ledger_detail,
             );
         }
         QueryResult::DebugNewEpochState {
@@ -406,6 +420,7 @@ pub(crate) fn encode_query_result_value(
             gen_delegs,
             non_myopic,
             possible_reward_update,
+            ledger_detail,
         } => {
             encode_debug_new_epoch_state(
                 enc,
@@ -427,6 +442,7 @@ pub(crate) fn encode_query_result_value(
                 gen_delegs,
                 non_myopic,
                 possible_reward_update,
+                ledger_detail,
             );
         }
         QueryResult::DebugChainDepState {
@@ -2910,6 +2926,7 @@ fn encode_ledger_state(
     dreps: &[crate::node::n2c_query::types::DRepSnapshot],
     committee: &crate::node::n2c_query::types::CommitteeSnapshot,
     gen_delegs: &[(Vec<u8>, Vec<u8>, Vec<u8>)],
+    detail: &crate::node::n2c_query::types::LedgerStateDetail,
 ) {
     enc.array(2).ok();
 
@@ -2922,19 +2939,20 @@ fn encode_ledger_state(
     // (tag 25) answers from, so this cannot drift from that query.
     encode_drep_state(enc, dreps);
     encode_vstate_committee_state(enc, committee);
-    enc.u64(0).ok(); // vsNumDormantEpochs — not tracked; 0 whenever governance activity exists
+    // vsNumDormantEpochs :: EpochNo
+    enc.u64(detail.num_dormant_epochs).ok();
 
     // PState = array(4)[psVRFKeyHashes, psStakePools, psFutureStakePoolParams, psRetiring]
     enc.array(4).ok();
-    enc.map(0).ok(); // psVRFKeyHashes — VRF-hash dedup registry, not tracked
-    enc.map(0).ok(); // psStakePools — StakePoolState (array(10) at 11.0.1, array(11) at 11.2.x with spsBlsKey; incl. per-pool deposit + delegator set) not tracked at this granularity
-    enc.map(0).ok(); // psFutureStakePoolParams — pending pool re-registrations, not tracked
-                     // psRetiring — REAL data, same source GetPoolState (tag 19) uses
+    encode_vrf_key_hashes(enc, &detail.vrf_key_hashes); // psVRFKeyHashes
+    encode_stake_pool_states(enc, &detail.stake_pools); // psStakePools
+    encode_pool_params_map(enc, &detail.future_pool_params); // psFutureStakePoolParams
+                                                             // psRetiring — REAL data, same source GetPoolState (tag 19) uses
     encode_pool_id_u64_map(enc, retiring);
 
     // DState = array(4)[dsAccounts, dsFutureGenDelegs, dsGenDelegs, dsIRewards]
     enc.array(4).ok();
-    enc.map(0).ok(); // dsAccounts (ConwayAccounts) — per-credential balance/deposit/pool-deleg/drep-deleg, not tracked here
+    encode_accounts(enc, &detail.accounts); // dsAccounts (ConwayAccounts)
     enc.map(0).ok(); // dsFutureGenDelegs — pending GenesisKeyDelegations; always empty on Conway (the cert is gone, #1023)
                      // dsGenDelegs — REAL data: Map<genesis_key_hash(28) -> GenDelegPair>,
                      // where `GenDelegPair = array(2)[delegate_key_hash(28), vrf_key_hash(32)]`.
@@ -2953,11 +2971,158 @@ fn encode_ledger_state(
     // ── [1] UTxOState = array(6)[utxosUtxo, utxosDeposited, utxosFees, utxosGovState, utxosInstantStake, utxosDonation] ──
     enc.array(6).ok();
     enc.map(0).ok(); // utxosUtxo — empty; matches the REAL cardano-node answer for these two debug queries (QFNoTables)
-    enc.u64(0).ok(); // utxosDeposited — aggregate deposit pot, not tracked at this layer
-    enc.u64(0).ok(); // utxosFees — accumulated fees, not tracked at this layer
+    enc.u64(detail.deposited).ok(); // utxosDeposited
+    enc.u64(detail.fees).ok(); // utxosFees
     encode_gov_state(enc, gov); // utxosGovState = ConwayGovState = array(7) — REAL data (#1027), shared with GetGovState (tag 24)
-    enc.map(0).ok(); // utxosInstantStake — ConwayInstantStake is a bare Map, not tracked
-    enc.u64(0).ok(); // utxosDonation
+    encode_instant_stake(enc, &detail.instant_stake); // utxosInstantStake
+    enc.u64(detail.donation).ok(); // utxosDonation
+}
+
+/// `DState.dsAccounts :: ConwayAccounts` — `Map (Credential Staking) ConwayAccountState`.
+///
+/// cardano-ledger rev 95b369053fd3, `Conway/State/Account.hs` L127-134:
+///
+/// ```haskell
+/// encCBOR ConwayAccountState {..} = encodeListLen 4
+///   <> encCBOR casBalance <> encCBOR casDeposit
+///   <> encodeNullMaybe encCBOR casStakePoolDelegation
+///   <> encodeNullMaybe encCBOR casDRepDelegation
+/// ```
+///
+/// and L164, `newtype ConwayAccounts = ConwayAccounts { caStates :: Map .. }`
+/// deriving `EncCBOR` — the bare map, `encodeMap`.
+fn encode_accounts(
+    enc: &mut minicbor::Encoder<&mut Vec<u8>>,
+    accounts: &[crate::node::n2c_query::types::LedgerAccountEntry],
+) {
+    write_ledger_map(
+        enc,
+        accounts,
+        |a, b| {
+            cmp_ledger_credential_parts(
+                a.credential_type,
+                &a.credential_hash,
+                b.credential_type,
+                &b.credential_hash,
+            )
+        },
+        |enc, a| {
+            enc.array(2).ok();
+            enc.u8(a.credential_type).ok();
+            enc.bytes(&a.credential_hash).ok();
+            enc.array(4).ok();
+            enc.u64(a.balance).ok();
+            enc.u64(a.deposit).ok();
+            match &a.pool {
+                Some(pool) => enc.bytes(pool).ok(),
+                None => enc.null().ok(),
+            };
+            match &a.drep {
+                None => {
+                    enc.null().ok();
+                }
+                Some((drep_type, Some(hash))) => {
+                    enc.array(2).ok();
+                    enc.u8(*drep_type).ok();
+                    enc.bytes(hash).ok();
+                }
+                Some((drep_type, None)) => {
+                    enc.array(1).ok();
+                    enc.u8(*drep_type).ok();
+                }
+            }
+        },
+    );
+}
+
+/// `PState.psVRFKeyHashes :: Map (VRFVerKeyHash StakePoolVRF) (NonZero Word64)`.
+fn encode_vrf_key_hashes(enc: &mut minicbor::Encoder<&mut Vec<u8>>, entries: &[(Vec<u8>, u64)]) {
+    write_ledger_map(
+        enc,
+        entries,
+        |a, b| a.0.cmp(&b.0),
+        |enc, (vrf, count)| {
+            enc.bytes(vrf).ok();
+            enc.u64(*count).ok();
+        },
+    );
+}
+
+/// `PState.psStakePools :: Map (KeyHash StakePool) StakePoolState`.
+///
+/// cardano-ledger rev 95b369053fd3, `State/StakePool.hs` L220-234: an
+/// eleven-field record, in this order: `spsVrf`, `spsBlsKey` (`StrictMaybe`),
+/// `spsPledge`, `spsCost`, `spsMargin`, `spsAccountId` (a `Credential Staking`),
+/// `spsOwners` (`Set`), `spsRelays` (`StrictSeq`), `spsMetadata` (`StrictMaybe`),
+/// `spsDeposit`, `spsDelegators` (`Set (Credential Staking)`).
+fn encode_stake_pool_states(
+    enc: &mut minicbor::Encoder<&mut Vec<u8>>,
+    pools: &[crate::node::n2c_query::types::LedgerStakePoolState],
+) {
+    write_ledger_map(
+        enc,
+        pools,
+        |a, b| cmp_key_hash(&a.params.pool_id, &b.params.pool_id),
+        |enc, pool| {
+            let p = &pool.params;
+            enc.bytes(&p.pool_id).ok();
+            enc.array(11).ok();
+            enc.bytes(&p.vrf_keyhash).ok(); // spsVrf
+            enc.array(0).ok(); // spsBlsKey: SNothing, the pool carries no BLS key
+            enc.u64(p.pledge).ok();
+            enc.u64(p.cost).ok();
+            encode_tagged_rational(enc, p.margin_num, p.margin_den);
+            // spsAccountId: the reward account's credential. The header byte's
+            // bit 4 is the credential type (`0xe0` key, `0xf0` script).
+            let script = p.reward_account.first().is_some_and(|h| h & 0x10 != 0);
+            enc.array(2).ok();
+            enc.u8(u8::from(script)).ok();
+            enc.bytes(p.reward_account.get(1..).unwrap_or(&[])).ok();
+            let mut owners = p.owners.clone();
+            owners.sort();
+            let owners_indef = open_tagged_set(enc, owners.len());
+            for owner in &owners {
+                enc.bytes(owner).ok();
+            }
+            close_if_indefinite(enc, owners_indef);
+            let relays_indef = open_variable_array(enc, p.relays.len());
+            for relay in &p.relays {
+                encode_relay_cbor(enc, relay);
+            }
+            close_if_indefinite(enc, relays_indef);
+            // spsMetadata: `StrictMaybe PoolMetadata`, `array(0)` / `array(1)[array(2)[url, hash]]`.
+            match &p.metadata_url {
+                Some(url) => {
+                    enc.array(1).ok();
+                    enc.array(2).ok();
+                    enc.str(url).ok();
+                    enc.bytes(p.metadata_hash.as_deref().unwrap_or(&[0u8; 32]))
+                        .ok();
+                }
+                None => {
+                    enc.array(0).ok();
+                }
+            }
+            enc.u64(pool.deposit).ok(); // spsDeposit
+            encode_credential_set(enc, &pool.delegators); // spsDelegators
+        },
+    );
+}
+
+/// `utxosInstantStake :: ConwayInstantStake` — a bare `Map (Credential Staking) (CompactForm Coin)`
+/// (`Conway/State/Stake.hs` L48-50, `newtype .. deriving EncCBOR`).
+fn encode_instant_stake(enc: &mut minicbor::Encoder<&mut Vec<u8>>, entries: &[(u8, Vec<u8>, u64)]) {
+    write_ledger_map(
+        enc,
+        entries,
+        |a, b| cmp_ledger_credential_parts(a.0, &a.1, b.0, &b.1),
+        |enc, (cred_type, hash, stake)| {
+            enc.array(2).ok();
+            enc.u8(*cred_type).ok();
+            enc.bytes(hash).ok();
+            enc.u64(*stake).ok();
+        },
+    );
 }
 
 /// `Map (KeyHash GenesisRole) GenDelegPair`: `encodeMap` (the genesis config is
@@ -3057,6 +3222,7 @@ fn encode_debug_epoch_state(
     committee: &crate::node::n2c_query::types::CommitteeSnapshot,
     gen_delegs: &[(Vec<u8>, Vec<u8>, Vec<u8>)],
     non_myopic: &crate::node::n2c_query::types::NonMyopicSnapshot,
+    ledger_detail: &crate::node::n2c_query::types::LedgerStateDetail,
 ) {
     // EpochState = array(4) [AccountState, LedgerState, SnapShots, NonMyopic]
     enc.array(4).ok();
@@ -3067,7 +3233,15 @@ fn encode_debug_epoch_state(
     enc.u64(reserves).ok();
 
     // [1] LedgerState — see `encode_ledger_state` (#1027).
-    encode_ledger_state(enc, gov, retiring, dreps, committee, gen_delegs);
+    encode_ledger_state(
+        enc,
+        gov,
+        retiring,
+        dreps,
+        committee,
+        gen_delegs,
+        ledger_detail,
+    );
 
     // [2] SnapShots
     encode_snapshots(enc, epoch, snap_mark, snap_set, snap_go, snap_fee);
@@ -3356,6 +3530,7 @@ fn encode_debug_new_epoch_state(
     gen_delegs: &[(Vec<u8>, Vec<u8>, Vec<u8>)],
     non_myopic: &crate::node::n2c_query::types::NonMyopicSnapshot,
     possible_reward_update: &crate::node::n2c_query::types::PossibleRewardUpdateSnapshot,
+    ledger_detail: &crate::node::n2c_query::types::LedgerStateDetail,
 ) {
     // Full Haskell-compatible NewEpochState (array(7)):
     //
@@ -3396,7 +3571,15 @@ fn encode_debug_new_epoch_state(
     enc.u64(reserves).ok();
 
     // [3][1] LedgerState — see `encode_ledger_state` (#1027).
-    encode_ledger_state(enc, gov, retiring, dreps, committee, gen_delegs);
+    encode_ledger_state(
+        enc,
+        gov,
+        retiring,
+        dreps,
+        committee,
+        gen_delegs,
+        ledger_detail,
+    );
 
     // [3][2] SnapShots
     encode_snapshots(enc, epoch, snap_mark, snap_set, snap_go, snap_fee);
@@ -4230,6 +4413,7 @@ mod tests {
         }];
 
         let result = QueryResult::DebugNewEpochState {
+            ledger_detail: Default::default(),
             epoch: 42,
             blocks_made_prev: vec![],
             blocks_made_cur: vec![],
@@ -5457,6 +5641,7 @@ mod tests {
                 pool_entries: vec![pool],
             };
             let result = QueryResult::DebugEpochState {
+                ledger_detail: Default::default(),
                 epoch: 7,
                 treasury: 0,
                 reserves: 0,
@@ -5569,6 +5754,7 @@ mod tests {
         // Through the query encoders (DebugNewEpochState, DebugEpochState).
         let gov = || Box::new(crate::node::n2c_query::types::GovStateSnapshot::default());
         let new_epoch_state = QueryResult::DebugNewEpochState {
+            ledger_detail: Default::default(),
             epoch,
             blocks_made_prev: vec![],
             blocks_made_cur: vec![],
@@ -5599,6 +5785,7 @@ mod tests {
             "DebugNewEpochState writes the 11.2.x SnapShots"
         );
         let epoch_state = QueryResult::DebugEpochState {
+            ledger_detail: Default::default(),
             epoch,
             treasury: 0,
             reserves: 0,
@@ -5626,6 +5813,7 @@ mod tests {
         use crate::node::n2c_query::types::GovStateSnapshot;
 
         let result = QueryResult::DebugNewEpochState {
+            ledger_detail: Default::default(),
             epoch: 0,
             blocks_made_prev: vec![],
             blocks_made_cur: vec![],
@@ -9212,6 +9400,7 @@ mod map_encoding_threshold_tests {
             }
             expected.push(0x00);
             let reply = encode_query_result(&QueryResult::DebugEpochState {
+                ledger_detail: Default::default(),
                 epoch: 7,
                 treasury: 0,
                 reserves: 0,

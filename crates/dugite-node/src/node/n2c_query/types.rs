@@ -141,6 +141,8 @@ pub enum QueryResult {
         gen_delegs: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)>,
         /// `EpochState.esNonMyopic` — real per-pool likelihoods + reward pot (#1067).
         non_myopic: Box<NonMyopicSnapshot>,
+        /// Accounts, pools, VRF registry, instant stake and the `UTxOState`/`VState` scalars.
+        ledger_detail: std::sync::Arc<LedgerStateDetail>,
     },
     /// DebugNewEpochState (tag 12): full Haskell-compatible NewEpochState.
     ///
@@ -185,6 +187,8 @@ pub enum QueryResult {
         non_myopic: Box<NonMyopicSnapshot>,
         /// `NewEpochState[4]` — `nesRu` (#1071). See [`PossibleRewardUpdateSnapshot`].
         possible_reward_update: Box<PossibleRewardUpdateSnapshot>,
+        /// See [`QueryResult::DebugEpochState::ledger_detail`].
+        ledger_detail: std::sync::Arc<LedgerStateDetail>,
     },
     /// DebugChainDepState (tag 13): consensus chain-dependent state.
     ///
@@ -840,6 +844,62 @@ pub struct StakeDelegDepositEntry {
     pub deposit: u64,
 }
 
+/// One registered stake credential, as `DState.dsAccounts` carries it.
+///
+/// `ConwayAccountState` (cardano-ledger `Conway/State/Account.hs`): balance,
+/// deposit, optional stake-pool delegation, optional DRep delegation.
+#[derive(Debug, Clone)]
+pub struct LedgerAccountEntry {
+    /// Credential type: 0 = KeyHashObj, 1 = ScriptHashObj.
+    pub credential_type: u8,
+    pub credential_hash: Vec<u8>,
+    /// `casBalance` — the reward account balance.
+    pub balance: u64,
+    /// `casDeposit` — the deposit paid at registration.
+    pub deposit: u64,
+    /// `casStakePoolDelegation` — 28-byte pool key hash.
+    pub pool: Option<Vec<u8>>,
+    /// `casDRepDelegation` — `(drep_type, hash)`: 0 key, 1 script, 2 abstain, 3 no confidence.
+    pub drep: Option<(u8, Option<Vec<u8>>)>,
+}
+
+/// One registered pool, as `PState.psStakePools` carries it (`StakePoolState`).
+#[derive(Debug, Clone)]
+pub struct LedgerStakePoolState {
+    pub params: PoolParamsSnapshot,
+    /// `spsDeposit` — the deposit paid at registration.
+    pub deposit: u64,
+    /// `spsDelegators` — `(credential_type, credential_hash)` of every account
+    /// delegating to this pool.
+    pub delegators: Vec<(u8, Vec<u8>)>,
+}
+
+/// The parts of `LedgerState` that `DebugEpochState`/`DebugNewEpochState`
+/// report and no other query needs: per-credential accounts, per-pool state,
+/// the VRF registry, the instant-stake index and the `UTxOState`/`VState`
+/// scalars. Shared behind an `Arc` because it is as large as the account set.
+#[derive(Debug, Clone, Default)]
+pub struct LedgerStateDetail {
+    /// `DState.dsAccounts`.
+    pub accounts: Vec<LedgerAccountEntry>,
+    /// `PState.psStakePools`.
+    pub stake_pools: Vec<LedgerStakePoolState>,
+    /// `PState.psVRFKeyHashes` — VRF key hash (32 bytes) to number of holders.
+    pub vrf_key_hashes: Vec<(Vec<u8>, u64)>,
+    /// `PState.psFutureStakePoolParams`.
+    pub future_pool_params: Vec<PoolParamsSnapshot>,
+    /// `utxosInstantStake` — `(credential_type, credential_hash, lovelace)`.
+    pub instant_stake: Vec<(u8, Vec<u8>, u64)>,
+    /// `utxosDeposited`.
+    pub deposited: u64,
+    /// `utxosFees`.
+    pub fees: u64,
+    /// `utxosDonation`.
+    pub donation: u64,
+    /// `vsNumDormantEpochs`.
+    pub num_dormant_epochs: u64,
+}
+
 /// DRep stake distribution entry for GetDRepStakeDistr (tag 26)
 #[derive(Debug, Clone)]
 pub struct DRepStakeEntry {
@@ -1364,6 +1424,8 @@ pub struct NodeStateSnapshot {
     pub drep_stake_distr: Vec<DRepStakeEntry>,
     /// Vote delegatees for GetFilteredVoteDelegatees (tag 28)
     pub vote_delegatees: Vec<VoteDelegateeEntry>,
+    /// What `DebugEpochState`/`DebugNewEpochState` report beyond the other fields.
+    pub ledger_detail: std::sync::Arc<LedgerStateDetail>,
     /// DRep delegations for GetDRepDelegations (tag 39, V23+).
     /// One group per DRep that currently has delegators (or, when accessed via
     /// the handler, one group per requested DRep — possibly with empty
@@ -1474,6 +1536,7 @@ impl Default for NodeStateSnapshot {
             stake_deleg_deposits: Vec::new(),
             drep_stake_distr: Vec::new(),
             vote_delegatees: Vec::new(),
+            ledger_detail: std::sync::Arc::default(),
             drep_delegations: Vec::new(),
             era_summaries: Vec::new(),
             active_slots_coeff_num: 1,
