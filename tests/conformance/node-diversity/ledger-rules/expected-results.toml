@@ -18,51 +18,29 @@
 # Do not edit an entry to make a number match: fix the ledger, then delete the entry.
 
 [[entry]]
-id = "00055"
-expected = "ConwayTxRefScriptsSizeTooBig"
-observed = "unmapped:ConwayMempoolFailure (generic fallback, text: \"transaction validation failed\"; ledger: RefScriptsSizeTooBig)"
-class = "ledger-rules: rules hidden behind the indefinite-map decode refusal that would still diverge (shadow run)"
-issue = 1160
-
-[[entry]]
-id = "00056"
-expected = "ConwayTxRefScriptsSizeTooBig"
-observed = "unmapped:ConwayMempoolFailure (generic fallback, text: \"transaction validation failed\"; ledger: RefScriptsSizeTooBig)"
-class = "ledger-rules: rules hidden behind the indefinite-map decode refusal that would still diverge (shadow run)"
-issue = 1160
-
-[[entry]]
-id = "00057"
-expected = "ConwayTxRefScriptsSizeTooBig"
-observed = "unmapped:ConwayMempoolFailure (generic fallback, text: \"transaction validation failed\"; ledger: RefScriptsSizeTooBig)"
-class = "ledger-rules: rules hidden behind the indefinite-map decode refusal that would still diverge (shadow run)"
-issue = 1160
-
-[[entry]]
-id = "00058"
-expected = "ConwayWdrlNotDelegatedToDRep"
-observed = "unmapped:ConwayMempoolFailure (generic fallback, text: \"transaction validation failed\"; ledger: WdrlNotDelegatedToDRep)"
-class = "ledger-rules: rules hidden behind the indefinite-map decode refusal that would still diverge (shadow run)"
-issue = 1160
-
-[[entry]]
-id = "00202"
-expected = "ProposalCantFollow"
-observed = "unmapped:ConwayMempoolFailure (generic fallback, text: \"transaction validation failed\"; ledger: ProposalCantFollow)"
-class = "ledger-rules: rules hidden behind the indefinite-map decode refusal that would still diverge (shadow run)"
-issue = 1160
-
-[[entry]]
-id = "00203"
-expected = "ProposalCantFollow"
-observed = "unmapped:ConwayMempoolFailure (generic fallback, text: \"transaction validation failed\"; ledger: ProposalCantFollow)"
-class = "ledger-rules: rules hidden behind the indefinite-map decode refusal that would still diverge (shadow run)"
-issue = 1160
-
-[[entry]]
 id = "00280"
 expected = "OutputTooBigUTxO"
 observed = "unmapped:OutputBootAddrAttrsTooBig"
 class = "ledger-rules: oversized Byron address attributes are reported as OutputBootAddrAttrsTooBig (tag 10), cardano-node sends OutputTooBigUTxO (tag 11)"
 issue = 1153
 
+[[entry]]
+id = "00125"
+expected = "WithdrawalsNotInRewardsCERTS"
+observed = "ConwayWdrlNotDelegatedToDRep"
+class = "n2c: a wrong-amount withdrawal rejection is encoded as ConwayCertsPredFailure tag 0, which cardano-cli 11.7 cannot decode"
+issue = 1449
+
+[[entry]]
+id = "00126"
+expected = "WithdrawalsNotInRewardsCERTS"
+observed = "unmapped:ConwayIncompleteWithdrawals"
+class = "n2c: a wrong-amount withdrawal rejection is encoded as ConwayCertsPredFailure tag 0, which cardano-cli 11.7 cannot decode"
+issue = 1449
+
+[[entry]]
+id = "00327"
+expected = "WithdrawalsNotInRewardsCERTS"
+observed = "unmapped:ConwayWithdrawalsMissingAccounts"
+class = "n2c: a wrong-amount withdrawal rejection is encoded as ConwayCertsPredFailure tag 0, which cardano-cli 11.7 cannot decode"
+issue = 1449

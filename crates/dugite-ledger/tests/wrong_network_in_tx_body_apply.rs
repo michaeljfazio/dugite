@@ -467,7 +467,13 @@ fn withdrawal_tx(era: Era, amount: u64, is_valid: bool) -> Transaction {
 // * `Alonzo/Rules/Ledger.hs` L123-126 and `Conway/Rules/Ledger.hs` L376-398:
 //   from Alonzo, only `if tx ^. isPhase2ValidTxL == Phase2Valid`.
 
+/// The pinned ledger (cardano-ledger 95b369053f, `Conway/Rules/Ledger.hs:393-395`) reports the
+/// withdrawal failures through `testIncompleteAndMissingWithdrawals` at every protocol
+/// version: a missing account and a wrong amount are two different failures. There is no
+/// combined `WithdrawalsNotInRewardsCERTS` any more.
 const WDRL_RULE: &str = "WithdrawalsNotInRewardsCERTS";
+const MISSING_RULE: &str = "ConwayWithdrawalsMissingAccounts";
+const INCOMPLETE_RULE: &str = "ConwayIncompleteWithdrawals";
 
 #[test]
 fn withdrawal_from_an_unregistered_account_is_refused() {
@@ -477,8 +483,8 @@ fn withdrawal_from_an_unregistered_account_is_refused() {
             "{era:?}/pv{pv}: unregistered withdrawal must be refused"
         ));
         assert!(
-            err.contains(WDRL_RULE),
-            "{era:?}/pv{pv}: expected {WDRL_RULE}, got: {err}"
+            err.contains(MISSING_RULE),
+            "{era:?}/pv{pv}: expected {MISSING_RULE}, got: {err}"
         );
     }
 }
@@ -491,8 +497,8 @@ fn withdrawal_of_the_wrong_amount_is_refused() {
             "{era:?}/pv{pv}: partial withdrawal must be refused"
         ));
         assert!(
-            err.contains(WDRL_RULE),
-            "{era:?}/pv{pv}: expected {WDRL_RULE}, got: {err}"
+            err.contains(INCOMPLETE_RULE),
+            "{era:?}/pv{pv}: expected {INCOMPLETE_RULE}, got: {err}"
         );
     }
 }
