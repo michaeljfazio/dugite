@@ -50,13 +50,17 @@ fn env(max_tx_size: u64) -> ByronTxEnv {
     }
 }
 
-/// Mainnet's adopted `maxTxSize` at `slot`: the genesis 4096 until the update
-/// adopted at the start of epoch 16, 65536 after it.
+/// Mainnet's adopted `maxTxSize` at `slot`. The history (from the staged
+/// mainnet chain's update payloads): the genesis 4096; block version 0.1.0
+/// (proposed in epoch 14, slot 20476) set it to 65536, adopted by epoch 16;
+/// block version 0.2.0 (proposed in epoch 82, slot 13695) set it to 8192 (and
+/// `maxBlockSize` to 32768), in force from epoch 83 on. The largest real TxAux
+/// is 62442 bytes in the 65536 era and 8182 after the 8192 one.
 fn adopted_max_tx_size(slot: u64) -> u64 {
-    if slot / 21_600 < 16 {
-        4_096
-    } else {
-        65_536
+    match slot / 21_600 {
+        0..=15 => 4_096,
+        16..=82 => 65_536,
+        _ => 8_192,
     }
 }
 
@@ -262,8 +266,8 @@ fn every_real_mainnet_tx_satisfies_the_txaux_rules() {
     // it), which is why the ledger hands `ByronTxEnv` the adopted record. The
     // largest real TxAux is the tightest limit the corpus can hold to.
     assert_eq!(max_size, 4_525, "the largest real TxAux in the corpus");
-    // Every real block applies under the ADOPTED parameters of its slot: 4096
-    // bytes before epoch 16, 65536 after, with the fee policy from the same record.
+    // Every real block applies under the ADOPTED parameters of its slot (4096,
+    // 65536, 8192 by epoch range), with the fee policy from the same record.
     let (mut early, mut late) = (0, 0);
     for (name, block) in &blocks {
         let slot = block.slot().0;
@@ -285,8 +289,8 @@ fn every_real_mainnet_tx_satisfies_the_txaux_rules() {
         early > 0 && late > 0,
         "both limits exercised: {early}/{late}"
     );
-    // The genesis limit is not enough after the update: the 4525-byte epoch-120
-    // transaction is refused under 4096 and accepted under the adopted 65536.
+    // The genesis limit is not enough after the updates: the 4525-byte epoch-120
+    // transaction is refused under 4096 and accepted under the adopted 8192.
     let (_, big) = blocks
         .iter()
         .find(|(_, b)| b.transactions.iter().any(|t| size_of(t) == max_size))
