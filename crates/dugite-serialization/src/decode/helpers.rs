@@ -79,6 +79,47 @@ pub(crate) fn check_block_indices_in_range(
     Ok(())
 }
 
+/// The `IsValid` flag of each of a block's `bodies` transactions, from its `invalid_transactions`
+/// list, refusing a list that is not strictly ascending.
+///
+/// cardano-ledger `95b369053fd3`, `Alonzo/BlockBody/Internal.hs` builds the flags with
+/// `alignedValidFlags` (L282-291):
+///
+/// ```haskell
+/// alignedValidFlags' prev n (x : xs) =
+///   Seq.replicate (x - prev - 1) Phase2Valid
+///     Seq.>< Phase2Invalid
+///     Seq.<| alignedValidFlags' x (n - (x - prev)) xs
+/// ```
+///
+/// That is `Data.Sequence.replicate`, which is `error "replicate takes a nonnegative integer
+/// argument"` for a negative count (containers `Data/Sequence/Internal.hs`, unlike
+/// `Data.List.replicate`). `x - prev - 1 < 0` exactly when `x <= prev`, so any repeated or
+/// descending index makes it fire, and `abbTxs` is strict, so it fires when the block body is
+/// decoded: no Haskell node can process such a block. Forgers write ascending lists. For a
+/// strictly ascending list the recursion is "invalid exactly at the listed indices".
+pub(crate) fn valid_flags_from_ascending(
+    bodies: usize,
+    invalid_indices: &[u64],
+) -> Result<Vec<bool>, SerializationError> {
+    let mut flags = vec![true; bodies];
+    let mut prev: Option<u64> = None;
+    for &x in invalid_indices {
+        if prev.is_some_and(|p| x <= p) {
+            return Err(SerializationError::CborDecode(format!(
+                "invalid_transactions is not strictly ascending (index {x} after {}): \
+                 alignedValidFlags: replicate takes a nonnegative integer argument",
+                prev.unwrap_or(0)
+            )));
+        }
+        prev = Some(x);
+        if let Some(f) = flags.get_mut(x as usize) {
+            *f = false;
+        }
+    }
+    Ok(flags)
+}
+
 /// The key of a block's auxiliary-data map: an `IntMap` key (`decodeInt`) that must index one of
 /// the block's transactions (`auxDataSeqDecoder`, "Some Auxiliarydata index is not in the
 /// range"). A transaction count is far below 2^32, so any key above `u32::MAX` is out of range
@@ -991,5 +1032,79 @@ mod tests {
             b.get(&674),
             Some(&M::Map(vec![(M::Text("msg".into()), M::Text("hi".into()))]))
         );
+    }
+}
+
+#[cfg(test)]
+mod aligned_flags_tests {
+    use super::valid_flags_from_ascending;
+
+    /// `alignedValidFlags'` with `Seq.replicate` erroring on a negative count: `None` is the
+    /// Haskell `error`.
+    fn haskell(bodies: i64, xs: &[i64]) -> Option<Vec<bool>> {
+        fn go(prev: i64, n: i64, xs: &[i64]) -> Option<Vec<bool>> {
+            match xs {
+                // `Seq.replicate n` errors for a negative `n` too
+                [] if n < 0 => None,
+                [] => Some(vec![true; n as usize]),
+                [x, rest @ ..] => {
+                    if x - prev - 1 < 0 {
+                        return None;
+                    }
+                    let mut v = vec![true; (x - prev - 1) as usize];
+                    v.push(false);
+                    v.extend(go(*x, n - (x - prev), rest)?);
+                    Some(v)
+                }
+            }
+        }
+        let mut v = go(-1, bodies, xs)?;
+        v.truncate(bodies as usize);
+        Some(v)
+    }
+
+    #[test]
+    fn matches_the_haskell_recursion_on_every_list_of_small_indices() {
+        for bodies in 1usize..=5 {
+            let mut lists: Vec<Vec<i64>> = vec![vec![]];
+            for _ in 0..4 {
+                let mut next = lists.clone();
+                for l in &lists {
+                    for x in 0..bodies as i64 {
+                        let mut m = l.clone();
+                        m.push(x);
+                        next.push(m);
+                    }
+                }
+                next.sort();
+                next.dedup();
+                lists = next;
+            }
+            for l in lists {
+                let idx: Vec<u64> = l.iter().map(|x| *x as u64).collect();
+                assert_eq!(
+                    valid_flags_from_ascending(bodies, &idx).ok(),
+                    haskell(bodies as i64, &l),
+                    "bodies {bodies}, invalid {l:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_strictly_ascending_list_flags_exactly_the_listed_indices() {
+        assert_eq!(
+            valid_flags_from_ascending(4, &[1, 3]).unwrap(),
+            vec![true, false, true, false]
+        );
+        assert_eq!(valid_flags_from_ascending(3, &[]).unwrap(), vec![true; 3]);
+    }
+
+    #[test]
+    fn repeated_and_descending_lists_are_refused() {
+        for l in [&[0u64, 0][..], &[1, 0], &[1, 1], &[0, 1, 1]] {
+            let e = valid_flags_from_ascending(2, l).unwrap_err().to_string();
+            assert!(e.contains("not strictly ascending"), "{l:?}: {e}");
+        }
     }
 }
