@@ -639,8 +639,6 @@ fn decode_credential_vote_map(
     })?;
     // The declared length is untrusted CBOR: refuse one larger than the bytes
     // left (each entry is at least one byte) before sizing the vector from it.
-    // The declared length is untrusted CBOR: refuse one larger than the bytes
-    // left (each entry is at least one byte) before sizing the vector from it.
     let cap = bounded_alloc_capacity(
         usize::try_from(len).unwrap_or(usize::MAX),
         usize::MAX,
@@ -681,8 +679,6 @@ fn decode_pool_vote_map(
             "pool→vote map: expected definite-length, got indefinite".into(),
         )
     })?;
-    // The declared length is untrusted CBOR: refuse one larger than the bytes
-    // left (each entry is at least one byte) before sizing the vector from it.
     // The declared length is untrusted CBOR: refuse one larger than the bytes
     // left (each entry is at least one byte) before sizing the vector from it.
     let cap = bounded_alloc_capacity(

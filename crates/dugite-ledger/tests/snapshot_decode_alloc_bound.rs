@@ -82,6 +82,24 @@ fn valid_minimal_seed_decodes_ok() {
     decode_snapshot_payload(&bytes).expect("valid minimal payload must decode");
 }
 
+/// Positive control for the test above: the same framing around the valid
+/// minimal payload must load, so a green `load_snapshot_refuses_crash_inputs`
+/// cannot come from the framing being wrong.
+#[test]
+fn load_snapshot_accepts_valid_minimal_seed() {
+    let payload = std::fs::read(fixture_dir().join("valid-minimal")).expect("valid-minimal");
+    let mut file = b"DUGT".to_vec();
+    file.push(LedgerState::snapshot_version());
+    file.extend_from_slice(dugite_primitives::hash::blake2b_256(&payload).as_bytes());
+    file.extend_from_slice(&payload);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("valid-minimal.snap");
+    std::fs::write(&path, &file).unwrap();
+    if let Err(e) = LedgerState::load_snapshot(&path) {
+        panic!("valid snapshot refused: {e}");
+    }
+}
+
 #[test]
 #[ignore = "fixture generator; run explicitly"]
 fn regenerate_valid_fixture() {
