@@ -637,7 +637,14 @@ fn decode_credential_vote_map(
             "credential→vote map: expected definite-length, got indefinite".into(),
         )
     })?;
-    let mut out = Vec::with_capacity(len as usize);
+    // The declared length is untrusted CBOR: refuse one larger than the bytes
+    // left (each entry is at least one byte) before sizing the vector from it.
+    let cap = bounded_alloc_capacity(
+        usize::try_from(len).unwrap_or(usize::MAX),
+        usize::MAX,
+        r.remaining(),
+    )?;
+    let mut out = Vec::with_capacity(cap);
     for _ in 0..len {
         // Credential = array(2) [tag(0=key,1=script), hash28]
         let arr_len = r.read_array_header()?;
@@ -672,7 +679,14 @@ fn decode_pool_vote_map(
             "pool→vote map: expected definite-length, got indefinite".into(),
         )
     })?;
-    let mut out = Vec::with_capacity(len as usize);
+    // The declared length is untrusted CBOR: refuse one larger than the bytes
+    // left (each entry is at least one byte) before sizing the vector from it.
+    let cap = bounded_alloc_capacity(
+        usize::try_from(len).unwrap_or(usize::MAX),
+        usize::MAX,
+        r.remaining(),
+    )?;
+    let mut out = Vec::with_capacity(cap);
     for _ in 0..len {
         // KeyHash 'StakePool = bytes(28) — direct bytestring, no wrapper.
         let hash_bytes = r.read_bytes()?;
@@ -978,6 +992,18 @@ fn decode_enact_state(data: &[u8]) -> Result<(HaskellEnactState, usize), Seriali
 #[cfg(test)]
 mod proposals_roots_tests {
     use super::*;
+
+    /// A vote map declaring 2^50 entries with nothing after the header must be
+    /// a decode error from the function holding each allocation site.
+    #[test]
+    fn vote_maps_with_lying_length_are_errors() {
+        // map(2^50 entries) header, then nothing.
+        let bytes = [0xbb, 0, 4, 0, 0, 0, 0, 0, 0];
+        let mut r = crate::decode::reader::Reader::new(&bytes);
+        assert!(decode_credential_vote_map(&mut r).is_err());
+        let mut r = crate::decode::reader::Reader::new(&bytes);
+        assert!(decode_pool_vote_map(&mut r).is_err());
+    }
 
     /// Build `array(1) [ array(2) [ bytes(32), uint ] ]` — a `SJust GovPurposeId`.
     fn sjust(fill: u8, index: u8) -> Vec<u8> {

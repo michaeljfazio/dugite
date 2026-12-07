@@ -257,6 +257,14 @@ impl<'b> Reader<'b> {
         self.inner.position()
     }
 
+    /// Number of input bytes not yet consumed. Every CBOR item is at least one
+    /// byte, so a declared element count above this is a lie; use it to bound
+    /// up-front allocations sized from an untrusted header.
+    #[inline]
+    pub fn remaining(&self) -> usize {
+        self.origin.len().saturating_sub(self.inner.position())
+    }
+
     /// Return the original input slice from `start` to the current position.
     ///
     /// Used by [`crate::decode::raw::KeepRaw::parse_with`] to capture the raw bytes
