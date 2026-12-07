@@ -260,6 +260,56 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// A `UnitInterval` (`[0, 1]`): the decoder refuses a value above 1, so the plain
+    /// [`rational`](Self::rational) (which draws `u64::MAX/1`) builds a value Haskell cannot decode
+    /// for rho, tau, `d` and the voting thresholds. Same boundary shapes, folded into `[0, 1]`.
+    pub fn unit_interval(&mut self) -> Rational {
+        let (numerator, denominator) = match self.choice(5) {
+            0 => (0, 1),
+            1 => (1, 1),
+            2 => (1, u64::MAX),
+            3 => (u64::MAX - 1, u64::MAX),
+            _ => {
+                let (a, b) = (self.u64(), self.u64().max(1));
+                (a.min(b), a.max(b).max(1))
+            }
+        };
+        let divisor = gcd(numerator, denominator).max(1);
+        Rational {
+            numerator: numerator / divisor,
+            denominator: denominator / divisor,
+        }
+    }
+
+    /// A `PositiveInterval` (`BaseTypes.hs` L489-510, rev 95b369053fd3): `minBound =
+    /// positiveIntervalEpsilon = 1 % 10^19`, `maxBound = maxBound % 1`. The decoder refuses
+    /// anything below `1 % 10^19`, zero included, so a draw below it is a value Haskell cannot
+    /// decode (the plain [`rational`](Self::rational) drew `0/1` and `1/u64::MAX` for key 37 and
+    /// failed the PPU round trip on the empty input).
+    ///
+    /// Boundary shapes like `rational`'s, plus both edges of the domain (`1 % 10^19` and
+    /// `maxBound % 1`); a random draw below the epsilon is lifted to the smallest numerator that
+    /// reaches it, so every other draw is still a free value of the valid domain.
+    pub fn positive_interval(&mut self) -> Rational {
+        const EPSILON_DEN: u64 = 10_000_000_000_000_000_000; // 10^19, < u64::MAX
+        let (numerator, denominator) = match self.choice(6) {
+            0 => (1, EPSILON_DEN), // minBound
+            1 => (1, 1),
+            2 => (u64::MAX, 1), // maxBound
+            3 => (3, EPSILON_DEN),
+            _ => {
+                let (n, d) = (self.u64(), self.u64().max(1));
+                // smallest n with n * 10^19 >= d
+                (n.max(d.div_ceil(EPSILON_DEN)), d)
+            }
+        };
+        let divisor = gcd(numerator, denominator).max(1);
+        Rational {
+            numerator: numerator / divisor,
+            denominator: denominator / divisor,
+        }
+    }
+
     /// An integer straddling the Word64 boundary that #952 turned on.
     ///
     /// `encode_plutus_int` gated the bignum path on `to_i128()` and then called
@@ -445,13 +495,13 @@ impl<'a> Gen<'a> {
         let mut drep_group: [Option<Rational>; 10] = Default::default();
         if has_governance && self.chance(230) {
             for slot in drep_group.iter_mut() {
-                *slot = Some(self.rational());
+                *slot = Some(self.unit_interval());
             }
         }
         let mut pool_group: [Option<Rational>; 5] = Default::default();
         if has_governance && self.chance(230) {
             for slot in pool_group.iter_mut() {
-                *slot = Some(self.rational());
+                *slot = Some(self.unit_interval());
             }
         }
         // Both halves of key 14 together, or neither.
@@ -473,8 +523,9 @@ impl<'a> Gen<'a> {
             e_max: opt!(self, self.word32()),
             n_opt: opt!(self, self.word16()),
             a0: opt!(self, self.rational()),
-            rho: opt!(self, self.rational()),
-            tau: opt!(self, self.rational()),
+            // `UnitInterval` upstream (`ppRho`/`ppTau`): the decoder refuses a value above 1.
+            rho: opt!(self, self.unit_interval()),
+            tau: opt!(self, self.unit_interval()),
             min_pool_cost: opt!(self, self.lovelace()),
             ada_per_utxo_byte: has_plutus_params
                 .then(|| opt!(self, self.lovelace()))
@@ -516,7 +567,9 @@ impl<'a> Gen<'a> {
             min_fee_ref_script_cost_per_byte: has_governance
                 .then(|| opt!(self, self.rational()))
                 .flatten(),
-            d: has_d_entropy.then(|| opt!(self, self.rational())).flatten(),
+            d: has_d_entropy
+                .then(|| opt!(self, self.unit_interval()))
+                .flatten(),
             extra_entropy: has_d_entropy.then(|| opt!(self, self.hash32())).flatten(),
             // protocol_version is ONE wire key carrying [major, minor], so the
             // two halves must be present or absent together — a lone major
@@ -564,8 +617,10 @@ impl<'a> Gen<'a> {
             ref_script_cost_stride: has_dijkstra_refscript
                 .then(|| opt!(self, self.u32().max(1)))
                 .flatten(),
+            // `PositiveInterval` upstream (`dppRefScriptCostMultiplier`,
+            // `Dijkstra/PParams.hs` L235): the domain is `[1 % 10^19, maxBound]`.
             ref_script_cost_multiplier: has_dijkstra_refscript
-                .then(|| opt!(self, self.rational()))
+                .then(|| opt!(self, self.positive_interval()))
                 .flatten(),
         }
     }
