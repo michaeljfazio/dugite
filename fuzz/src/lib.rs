@@ -366,9 +366,22 @@ impl<'a> Gen<'a> {
         self.chance(180).then(|| self.gov_action_id())
     }
 
-    /// A reward account — 29 bytes on the wire (1 header + 28 hash).
+    /// A reward account (`AccountAddress`) — 29 bytes on the wire: one header byte and a 28-byte
+    /// credential hash.
+    ///
+    /// The header is `0b111s_000n` in cardano-ledger `95b369053fd3`,
+    /// `Cardano/Ledger/Address.hs` `decodeAccountAddressT` (L938-955): `header .&. 0b11101110 ==
+    /// 0b11100000`, so exactly four headers are valid: bit 0 is the network (testnet `0`, mainnet
+    /// `1`) and bit 4 the credential kind (key `0`, script `1`), i.e. `0xe0`, `0xe1`, `0xf0`,
+    /// `0xf1`. Haskell's `AccountAddress` is a typed network plus credential and cannot hold any
+    /// other header, so the generator draws the two bits and builds the header from them, one
+    /// entropy byte as before. The earlier `0xe0 | (byte & 0x1f)` produced 32 headers, 28 of which
+    /// no `AccountAddress` can have (`0xf9`, the nightly crash).
     pub fn reward_account(&mut self) -> Vec<u8> {
-        let mut acct = vec![0xe0 | (self.byte() & 0x1f)];
+        let b = self.byte();
+        let network = b & 1;
+        let script_credential = (b >> 1) & 1;
+        let mut acct = vec![0xe0 | (script_credential << 4) | network];
         acct.extend(self.hash28().as_bytes());
         acct
     }
