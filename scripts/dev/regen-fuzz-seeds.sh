@@ -133,6 +133,22 @@ for f in crates/dugite-serialization/test_data/*.hex \
 done
 
 # ---------------------------------------------------------------------------
+# Ledger snapshot payloads (bincode, no DUGT header: the target frames them).
+#
+# crash-*: the nightly fuzz_ledger_snapshot crashes (an imbl collection whose
+# length prefix dwarfed the input aborted the allocator). Their home is the
+# ledger crate's test fixtures, where snapshot_decode_alloc_bound.rs asserts
+# they decode to an error; this copies them in so they also seed the fuzzer.
+# valid-minimal: a payload that decodes, so mutation starts from valid shape.
+# Re-run after any fixture change; `rm -rf "$SEEDS"` above would otherwise
+# delete them.
+# ---------------------------------------------------------------------------
+for f in crates/dugite-ledger/tests/fixtures/snapshot_alloc_bound/*; do
+    [ -f "$f" ] || continue
+    seed_raw "$f" "$(basename "$f")" ledger_snapshot
+done
+
+# ---------------------------------------------------------------------------
 # Genesis + topology JSON (#975).
 #
 # Every network's real genesis, so the fuzzer mutates from a document that

@@ -477,7 +477,7 @@ mod tests {
     fn big_probe() -> Probe {
         // Larger than MAX_PREALLOC_ELEMENTS so the clamp is genuinely active
         // on a valid input.
-        let n = (MAX_PREALLOC_ELEMENTS as u64) * 2 + 17;
+        let n = MAX_PREALLOC_ELEMENTS as u64 + 1;
         Probe {
             vector: (0..n).map(|i| (i, [i as u8; 28])).collect(),
             ord_map: (0..300u64)
