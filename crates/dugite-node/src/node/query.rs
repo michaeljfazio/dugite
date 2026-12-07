@@ -1727,9 +1727,9 @@ impl Node {
             genesis_config: self.shelley_genesis.as_ref().map(|g| {
                 let gp = &g.protocol_params;
                 // Convert a0 from f64 to rational
-                let (a0_num, a0_den) = float_to_rational(gp.a0);
-                let (rho_num, rho_den) = float_to_rational(gp.rho);
-                let (tau_num, tau_den) = float_to_rational(gp.tau);
+                let (a0_num, a0_den) = (gp.a0.numerator(), gp.a0.denominator());
+                let (rho_num, rho_den) = (gp.rho.numerator(), gp.rho.denominator());
+                let (tau_num, tau_den) = (gp.tau.numerator(), gp.tau.denominator());
                 let (asc_num, asc_den) = float_to_rational(g.active_slots_coeff);
                 GenesisConfigSnapshot {
                     system_start: g.system_start.clone(),
