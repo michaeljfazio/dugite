@@ -48,7 +48,7 @@
 pub mod node;
 
 use arbitrary::{Arbitrary, Unstructured};
-use dugite_primitives::address::{Address, BaseAddress, EnterpriseAddress, RewardAddress};
+use dugite_primitives::address::{Address, BaseAddress, EnterpriseAddress};
 use dugite_primitives::credentials::Credential;
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::{Hash, Hash28, Hash32, PolicyId};
@@ -204,6 +204,15 @@ impl<'a> Gen<'a> {
             *b = self.byte();
         }
         Hash::from_bytes(bytes)
+    }
+
+    /// Exactly `len` bytes. For fixed-width Haskell types: an Ed25519 verification key (32), a
+    /// signature (64), and from decoder version 12 (Dijkstra) a bootstrap chain code (32).
+    /// [`bytes`](Self::bytes) draws the LENGTH too, which for those types is a value no Haskell
+    /// term has. Below version 12 a chain code has no size check (`Keys/Bootstrap.hs` L79-86,
+    /// `whenDecoderVersionAtLeast (natVersion @12)`), so earlier eras keep drawing it variable.
+    pub fn fixed_bytes(&mut self, len: usize) -> Vec<u8> {
+        (0..len).map(|_| self.byte()).collect()
     }
 
     pub fn bytes(&mut self, cap: usize) -> Vec<u8> {
@@ -760,12 +769,16 @@ impl<'a> Gen<'a> {
             },
             4 => {
                 let remove_len = self.collection_len(24);
-                // `Set (Credential ColdCommitteeRole)` — duplicates rejected.
-                let members_to_remove = dedup_preserving_order(
+                // `Set (Credential ColdCommitteeRole)`: a set has no order and no duplicates,
+                // and the codec writes and returns ledger order (script credentials first).
+                let members_to_remove: Vec<Credential> = into_ledger_ordered_map(
                     (0..remove_len)
-                        .map(|_| self.credential())
+                        .map(|_| (self.credential(), ()))
                         .collect::<Vec<_>>(),
-                );
+                )
+                .into_iter()
+                .map(|(c, ())| c)
+                .collect();
                 let add_len = self.collection_len(24);
                 let mut members_to_add = BTreeMap::new();
                 for _ in 0..add_len {
@@ -777,7 +790,7 @@ impl<'a> Gen<'a> {
                     prev_action_id: self.maybe_gov_action_id(),
                     members_to_remove,
                     members_to_add,
-                    threshold: self.rational(),
+                    threshold: self.unit_interval(),
                 }
             }
             5 => GovAction::NewConstitution {
@@ -815,7 +828,7 @@ impl<'a> Gen<'a> {
             vrf_keyhash: self.hash32(),
             pledge: self.lovelace(),
             cost: self.lovelace(),
-            margin: self.rational(),
+            margin: self.unit_interval(),
             reward_account: self.reward_account(),
             // `pool_owners` is `Set (KeyHash Staking)` — duplicates are
             // rejected at decode, so dedup keeps a low-entropy input from
@@ -957,11 +970,12 @@ impl Gen<'_> {
                 };
                 let target = if self.bool() {
                     let len = self.collection_len(24);
-                    MIRTarget::StakeCredentials(
-                        (0..len)
-                            .map(|_| (self.credential(), self.u64() as i64))
-                            .collect(),
-                    )
+                    // `StakeAddressesMIR !(Map (Credential Staking) DeltaCoin)`
+                    // (`Shelley/TxCert.hs` L359-361): a map, so no key twice.
+                    let pairs: Vec<(Credential, i64)> = (0..len)
+                        .map(|_| (self.credential(), self.u64() as i64))
+                        .collect();
+                    MIRTarget::StakeCredentials(into_ledger_ordered_map(pairs))
                 } else {
                     MIRTarget::OtherAccountingPot(self.coin())
                 };
@@ -969,6 +983,46 @@ impl Gen<'_> {
             }
         }
     }
+}
+
+/// Bootstrap witnesses as the Haskell `Set BootstrapWitness`: `Ord BootstrapWitness = comparing
+/// bootstrapWitKeyHash` (`Keys/Bootstrap.hs` L115-116) keys an element by (vkey, chain code,
+/// attributes), the signature excluded, so of two witnesses differing only in signature one
+/// remains (the first here).
+///
+/// `bootstrapWitKeyHash` hashes the CONCATENATION `chain code ++ attributes` (L158-190), not the
+/// pair. With a 32-byte chain code (decoder version 12) that is the same thing; below it the chain
+/// code has any length, so `("ab", "c")` and `("a", "bc")` are the same element.
+pub fn unique_bootstrap_witnesses(items: Vec<BootstrapWitness>) -> Vec<BootstrapWitness> {
+    dedup_preserving_order_by_key(items, |b| (b.vkey.clone(), bootstrap_key_tail(b)))
+}
+
+/// The `chain code ++ attributes` bytes `bootstrapWitKeyHash` hashes after the verification key.
+pub fn bootstrap_key_tail(b: &BootstrapWitness) -> Vec<u8> {
+    [b.chain_code.as_slice(), b.attributes.as_slice()].concat()
+}
+
+/// A list of `(credential, value)` pairs as the Haskell `Map` it models: one entry per key (the
+/// first wins here, the decoder keeps the last, so the generator never produces a duplicate for the
+/// two to disagree on) in the order the encoder writes and the decoder returns, `Script` before
+/// `VerificationKey`, then by hash (`Credential`'s derived `Ord`, `Credential.hs` L98-101 with
+/// `ScriptHashObj` declared first).
+fn into_ledger_ordered_map<V>(pairs: Vec<(Credential, V)>) -> Vec<(Credential, V)> {
+    let rank = |c: &Credential| match c {
+        Credential::Script(h) => (0u8, h.as_ref().to_vec()),
+        Credential::VerificationKey(h) => (1u8, h.as_ref().to_vec()),
+    };
+    let mut seen: Vec<(u8, Vec<u8>)> = Vec::new();
+    let mut out: Vec<(Credential, V)> = Vec::new();
+    for (c, v) in pairs {
+        let k = rank(&c);
+        if !seen.contains(&k) {
+            seen.push(k);
+            out.push((c, v));
+        }
+    }
+    out.sort_by_key(|(c, _)| rank(c));
+    out
 }
 
 /// Binary GCD, matching the reduction `Reader::read_rational` applies.
@@ -992,19 +1046,22 @@ impl Gen<'_> {
         // Byron addresses are deliberately excluded: `encode_transaction` has
         // no Byron encoder (see FIRST_ENCODABLE_ERA in encode_roundtrip.rs), so
         // generating one would be a permanent false positive, not a finding.
-        match self.choice(3) {
+        //
+        // A reward (account) address is not an output address either: Haskell's
+        // `data Addr = Addr Network (Credential Payment) StakeReference | AddrBootstrap
+        // BootstrapAddress` (`Cardano/Ledger/Address.hs` L167-169) has no such constructor, and
+        // `decodeAddrStateLenientT` (L655-663) refuses the reward header bits in every era.
+        // `Address::Reward` exists in dugite for the places an account is carried as an address;
+        // an OUTPUT never holds one.
+        match self.choice(2) {
             0 => Address::Base(BaseAddress {
                 network,
                 payment: self.credential(),
                 stake: self.credential(),
             }),
-            1 => Address::Enterprise(EnterpriseAddress {
+            _ => Address::Enterprise(EnterpriseAddress {
                 network,
                 payment: self.credential(),
-            }),
-            _ => Address::Reward(RewardAddress {
-                network,
-                stake: self.credential(),
             }),
         }
     }
@@ -1116,13 +1173,30 @@ impl Gen<'_> {
     }
 
     pub fn metadatum(&mut self, depth: u8) -> TransactionMetadatum {
+        self.metadatum_bounded(depth, true)
+    }
+
+    /// A metadatum. `leaf_bound` is the 64-byte limit on a byte string or text leaf
+    /// (`bytes .size (0..64)`, `text .size (0..64)`): Haskell checks it only when the decoder
+    /// version is above 2 (`Metadata.hs` L154-185, `dv > natVersion @2`), i.e. from Allegra on,
+    /// and Shelley (version 2) accepts leaves of any size.
+    pub fn metadatum_bounded(&mut self, depth: u8, leaf_bound: bool) -> TransactionMetadatum {
+        // (cap on the byte string, text drawn from that many raw bytes)
+        let cap = if leaf_bound { 64 } else { 300 };
+        let text = |g: &mut Self| {
+            if leaf_bound {
+                // `text .size (0..64)` in UTF-8 bytes: lossy decoding turns each invalid byte
+                // into a 3-byte U+FFFD, so 64 source bytes can be 192.
+                g.bounded_text(64)
+            } else {
+                String::from_utf8_lossy(&g.bytes(cap)).into_owned()
+            }
+        };
         if depth == 0 {
             return match self.choice(3) {
                 0 => TransactionMetadatum::Int(self.u64() as i128),
-                1 => TransactionMetadatum::Bytes(self.bytes(64)),
-                _ => TransactionMetadatum::Text(
-                    String::from_utf8_lossy(&self.bytes(64)).into_owned(),
-                ),
+                1 => TransactionMetadatum::Bytes(self.bytes(cap)),
+                _ => TransactionMetadatum::Text(text(self)),
             };
         }
         match self.choice(5) {
@@ -1130,17 +1204,26 @@ impl Gen<'_> {
                 let n = self.collection_len(6);
                 TransactionMetadatum::Map(
                     (0..n)
-                        .map(|_| (self.metadatum(depth - 1), self.metadatum(depth - 1)))
+                        .map(|_| {
+                            (
+                                self.metadatum_bounded(depth - 1, leaf_bound),
+                                self.metadatum_bounded(depth - 1, leaf_bound),
+                            )
+                        })
                         .collect(),
                 )
             }
             1 => {
                 let n = self.collection_len(6);
-                TransactionMetadatum::List((0..n).map(|_| self.metadatum(depth - 1)).collect())
+                TransactionMetadatum::List(
+                    (0..n)
+                        .map(|_| self.metadatum_bounded(depth - 1, leaf_bound))
+                        .collect(),
+                )
             }
             2 => TransactionMetadatum::Int(self.u64() as i128),
-            3 => TransactionMetadatum::Bytes(self.bytes(64)),
-            _ => TransactionMetadatum::Text(String::from_utf8_lossy(&self.bytes(64)).into_owned()),
+            3 => TransactionMetadatum::Bytes(self.bytes(cap)),
+            _ => TransactionMetadatum::Text(text(self)),
         }
     }
 
@@ -1160,35 +1243,22 @@ impl Gen<'_> {
     /// `tx_output_for` directly with explicit flags. See that function's
     /// doc comment for why `allow_plutus_v4` cannot default to `true`.
     pub fn tx_output(&mut self) -> TransactionOutput {
-        self.tx_output_for(true, true)
+        self.tx_output_for(true, 4)
     }
 
     /// A transaction output. `allow_map_form` is false before Babbage, where
     /// the post-Alonzo map encoding (and therefore inline datums and script
     /// references) does not exist.
     ///
-    /// `allow_plutus_v4` gates `ScriptRef::PlutusV4` generation. Despite
-    /// V1/V2/V3 being decodable regardless of era (`era_babbage.rs`'s
-    /// standalone `read_script_ref`, used only for pure-Babbage-tagged
-    /// transactions, accepts tags 0-3 unconditionally), that decoder has
-    /// NO tag-4 arm — only `era_conway.rs`'s `read_script_ref` (used for
-    /// BOTH Conway- and Dijkstra-tagged bodies via the shared
-    /// `decode_conway_tx_body`) does. A Babbage-era output carrying a V4
-    /// script ref is therefore genuinely encoder/decoder-inconsistent
-    /// (the #948 shape) — found live by this generator once V4 generation
-    /// was added without era-gating it: `encode_transaction` happily
-    /// emits the bytes, `decode_transaction` for era Babbage rejects them
-    /// with "script_ref: unknown type 4". `allow_plutus_v4` must be
-    /// `false` whenever the output could land in a Babbage-tagged body —
-    /// i.e. `era >= Era::Conway`, not `era >= Era::Dijkstra`: Conway
-    /// itself round-trips a V4 script ref fine at the wire level (the
-    /// shared decoder does not language-gate it; that happens one layer
-    /// up, at Phase-1/Phase-2 validation), even though V4 has no meaning
-    /// there semantically.
+    /// `max_plutus_language` is the highest Plutus language a `script_ref` may carry in the
+    /// era the output belongs to (1, 2, 3 or 4), because the era's `mkPlutusScript` refuses the
+    /// rest and the decode of the whole output fails: Babbage `eraMaxLanguage = PlutusV2`
+    /// (`Babbage/Scripts.hs` L58-68), Conway `PlutusV3` (`Conway/Scripts.hs` L91-104), Dijkstra
+    /// `PlutusV4`. Native scripts and every language up to the maximum are generated.
     pub fn tx_output_for(
         &mut self,
         allow_map_form: bool,
-        allow_plutus_v4: bool,
+        max_plutus_language: u8,
     ) -> TransactionOutput {
         // The two output encodings are not interchangeable, and `is_legacy`
         // selects between them:
@@ -1220,16 +1290,12 @@ impl Gen<'_> {
         };
 
         let script_ref = (!is_legacy && self.chance(100)).then(|| {
-            let variants = if allow_plutus_v4 { 5 } else { 4 };
-            match self.choice(variants) {
+            // choice 0 is the native script, choice n is `PlutusV<n>`.
+            match self.choice(max_plutus_language.clamp(1, 4) + 1) {
                 0 => ScriptRef::native(self.native_script(2)),
                 1 => ScriptRef::PlutusV1(self.bytes(64)),
                 2 => ScriptRef::PlutusV2(self.bytes(64)),
                 3 => ScriptRef::PlutusV3(self.bytes(64)),
-                // PlutusV4 (Dijkstra, issue #1000) — wire tag 4. Only
-                // reachable when `allow_plutus_v4` is set; see the doc
-                // comment on `tx_output_for` for why it cannot be
-                // generated unconditionally like V1/V2/V3.
                 _ => ScriptRef::PlutusV4(self.bytes(64)),
             }
         });
@@ -1313,8 +1379,8 @@ impl Gen<'_> {
             vkey_witnesses: dedup_preserving_order(
                 (0..vkeys)
                     .map(|_| VKeyWitness {
-                        vkey: self.bytes(32),
-                        signature: self.bytes(64),
+                        vkey: self.fixed_bytes(32),
+                        signature: self.fixed_bytes(64),
                     })
                     .collect(),
             ),
@@ -1323,12 +1389,20 @@ impl Gen<'_> {
                     .map(|_| self.native_script_for(era, 2))
                     .collect(),
             ),
-            bootstrap_witnesses: dedup_preserving_order(
+            // `instance Ord BootstrapWitness where compare = comparing bootstrapWitKeyHash`
+            // (`Keys/Bootstrap.hs` L115-116): the set is keyed by the hash of (vkey, chain code,
+            // attributes), the signature excluded, so two witnesses differing only in signature
+            // are one element and the decoder keeps one of them.
+            bootstrap_witnesses: unique_bootstrap_witnesses(
                 (0..boots)
                     .map(|_| BootstrapWitness {
-                        vkey: self.bytes(32),
-                        signature: self.bytes(64),
-                        chain_code: self.bytes(32),
+                        vkey: self.fixed_bytes(32),
+                        signature: self.fixed_bytes(64),
+                        chain_code: if era >= Era::Dijkstra {
+                            self.fixed_bytes(32)
+                        } else {
+                            self.bytes(32)
+                        },
                         attributes: self.bytes(32),
                     })
                     .collect(),
@@ -1382,7 +1456,7 @@ impl Gen<'_> {
         let natives = if era == Era::Shelley { 0 } else { natives };
         let mut metadata = BTreeMap::new();
         for _ in 0..labels {
-            metadata.insert(self.u64(), self.metadatum(2));
+            metadata.insert(self.u64(), self.metadatum_bounded(2, era != Era::Shelley));
         }
         AuxiliaryData {
             metadata,
@@ -1427,12 +1501,13 @@ impl Gen<'_> {
         let has_alonzo_keys = era >= Era::Alonzo; // 11, 13, 14, 15
         let has_babbage_keys = era >= Era::Babbage; // 16, 17, 18
         let has_conway_gov = era >= Era::Conway; // 19-22
-                                                 // PlutusV4 script refs are wire-decodable from era_conway.rs's
-                                                 // shared `read_script_ref` (used for BOTH Conway and Dijkstra
-                                                 // bodies) but NOT from era_babbage.rs's standalone one (used only
-                                                 // for pure-Babbage-tagged transactions, which lacks a tag-4 arm)
-                                                 // — see the doc comment on `Gen::tx_output_for`.
-        let allow_plutus_v4 = era >= Era::Conway;
+
+        // The highest Plutus language a reference script may carry in this era's outputs.
+        let max_plutus_language: u8 = match era {
+            Era::Dijkstra => 4,
+            Era::Conway => 3,
+            _ => 2,
+        };
         let inputs = self.collection_len(30);
         let outputs = self.collection_len(24);
         let certs = self.collection_len(19);
@@ -1574,16 +1649,8 @@ impl Gen<'_> {
                 balance_intervals
                     .push((self.credential(), AccountBalanceInterval { lower, upper }));
             }
-            // Keyed by credential on the wire, so duplicates collapse.
-            let mut seen: Vec<Credential> = Vec::new();
-            balance_intervals.retain(|(cred, _)| {
-                if seen.contains(cred) {
-                    false
-                } else {
-                    seen.push(cred.clone());
-                    true
-                }
-            });
+            // A Haskell `Map`: unique keys, ledger order.
+            balance_intervals = into_ledger_ordered_map(balance_intervals);
 
             let n = self.collection_len(8);
             for _ in 0..n {
@@ -1598,10 +1665,16 @@ impl Gen<'_> {
         let body = TransactionBody {
             inputs: input_set,
             outputs: (0..outputs)
-                .map(|_| self.tx_output_for(has_babbage_keys, allow_plutus_v4))
+                .map(|_| self.tx_output_for(has_babbage_keys, max_plutus_language))
                 .collect(),
             fee: self.lovelace(),
-            ttl: self.chance(180).then(|| SlotNo(self.u64())),
+            // `stbrTtl :: !SlotNo` is mandatory in Shelley (`Shelley/TxBody.hs` L212-217); from
+            // Allegra the upper bound of the validity interval is optional.
+            ttl: {
+                let present = self.chance(180);
+                let slot = SlotNo(self.u64());
+                (present || era == Era::Shelley).then_some(slot)
+            },
             certificates: cert_set,
             withdrawals,
             auxiliary_data_hash: self.chance(180).then(|| self.hash32()),
@@ -1624,7 +1697,7 @@ impl Gen<'_> {
             },
             network_id: (has_alonzo_keys && self.chance(128)).then(|| self.byte() & 1),
             collateral_return: (has_babbage_keys && self.chance(128))
-                .then(|| self.tx_output_for(true, allow_plutus_v4)),
+                .then(|| self.tx_output_for(true, max_plutus_language)),
             total_collateral: (has_babbage_keys && self.chance(128)).then(|| self.lovelace()),
             reference_inputs: if has_babbage_keys {
                 ref_input_set
@@ -1689,6 +1762,68 @@ impl Gen<'_> {
             raw_witness_cbor: None,
         }
     }
+}
+
+/// Every era `encode_transaction` can emit, with its HFC id from `decode_transaction`'s dispatch
+/// table. Byron is excluded: its standalone form is `tag(30, bstr(...))` and there is no Byron
+/// encoder, so P1-P3 do not apply.
+pub const ENCODABLE_ERAS: [(Era, u16); 7] = [
+    (Era::Shelley, 1),
+    (Era::Allegra, 2),
+    (Era::Mary, 3),
+    (Era::Alonzo, 4),
+    (Era::Babbage, 5),
+    (Era::Conway, 6),
+    (Era::Dijkstra, 7),
+];
+
+/// The whole body of `fuzz_structured_tx_encode`, as a function the target and the regression
+/// tests both call, so a test drives exactly the prologue the target runs: the first entropy byte
+/// selects the era (`byte % 7`), the rest builds the transaction, and P1 (self-decodability), P3
+/// (idempotence) and P2 (structural fixpoint) are checked in that order. `Err` carries the message
+/// the target panics with.
+pub fn check_structured_tx(data: &[u8]) -> Result<Era, String> {
+    use dugite_serialization::{decode_transaction, encode_transaction};
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let mut gen = Gen::new(data);
+    let (era, era_id) = ENCODABLE_ERAS[(gen.byte() as usize) % ENCODABLE_ERAS.len()];
+    let tx = gen.transaction(era);
+
+    let encoded = encode_transaction(&tx);
+    let decoded = decode_transaction(era_id, &encoded).map_err(|e| {
+        format!(
+            "era {era:?}: encode_transaction emitted bytes its OWN decoder rejects: {e}\n\
+             This is the #948 shape (encoder and decoder disagreeing on a \
+             field's wire width or framing) and is always a bug.\n\
+             tx      = {tx:#?}\n\
+             encoded = {}",
+            hex(&encoded),
+        )
+    })?;
+
+    let re_encoded = encode_transaction(&decoded);
+    if encoded != re_encoded {
+        return Err(format!(
+            "era {era:?}: encoder is not idempotent \u{2014} E(D(E(tx))) != E(tx)\n\
+             first  = {}\n\
+             second = {}",
+            hex(&encoded),
+            hex(&re_encoded),
+        ));
+    }
+
+    let mut original = tx.clone();
+    let mut round_tripped = decoded;
+    normalise_for_comparison(&mut original);
+    normalise_for_comparison(&mut round_tripped);
+    if original != round_tripped {
+        return Err(format!(
+            "era {era:?}: generated transaction did not survive encode -> decode intact\n\
+             before = {original:#?}\n\
+             after  = {round_tripped:#?}",
+        ));
+    }
+    Ok(era)
 }
 
 /// Clear the "as received on the wire" caches, so P2 compares SEMANTICS
@@ -2095,16 +2230,8 @@ impl Gen<'_> {
             };
             balance_intervals.push((self.credential(), AccountBalanceInterval { lower, upper }));
         }
-        // Keyed by credential on the wire, so duplicates collapse.
-        let mut seen: Vec<Credential> = Vec::new();
-        balance_intervals.retain(|(cred, _)| {
-            if seen.contains(cred) {
-                false
-            } else {
-                seen.push(cred.clone());
-                true
-            }
-        });
+        // A Haskell `Map`: unique keys, ledger order.
+        balance_intervals = into_ledger_ordered_map(balance_intervals);
 
         let mut direct_deposits: BTreeMap<Vec<u8>, Lovelace> = BTreeMap::new();
         for _ in 0..direct_deposit_count {

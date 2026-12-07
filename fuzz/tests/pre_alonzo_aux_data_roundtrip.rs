@@ -16,13 +16,13 @@ use dugite_serialization::{decode_transaction, encode_transaction};
 
 /// `fuzz_structured_tx_encode` crash-89dc3fa0: first byte 0x01 selects Allegra.
 const STRUCTURED_ALLEGRA: &[u8] =
-    include_bytes!("../seeds/structured_tx_encode/crash-89dc3fa0-allegra-aux-tag259");
+    include_bytes!("fixtures/structured_tx_encode/crash-89dc3fa0-allegra-aux-tag259");
 /// `fuzz_structured_tx_encode` crash-8f01281c: first byte 0xf0 selects Mary.
 const STRUCTURED_MARY: &[u8] =
-    include_bytes!("../seeds/structured_tx_encode/crash-8f01281c-mary-aux-tag259");
+    include_bytes!("fixtures/structured_tx_encode/crash-8f01281c-mary-aux-tag259");
 /// `fuzz_encode_roundtrip` crash-e818547d: a standalone Allegra transaction.
 const DECODE_FIRST_LEGACY: &[u8] =
-    include_bytes!("../seeds/encode_roundtrip/crash-e818547d-allegra-aux-tag259");
+    include_bytes!("fixtures/encode_roundtrip/crash-e818547d-allegra-aux-tag259");
 
 const ERAS: [(Era, u16); 7] = [
     (Era::Shelley, 1),
@@ -34,16 +34,13 @@ const ERAS: [(Era, u16); 7] = [
     (Era::Dijkstra, 7),
 ];
 
-/// The `fuzz_structured_tx_encode` P1 body, on one input.
+/// The target's own prologue and P1 -> P3 -> P2 (`dugite_fuzz::check_structured_tx`), so the era
+/// byte is consumed exactly as the target consumes it.
 fn structured_p1(data: &[u8]) -> Era {
-    let mut gen = Gen::new(data);
-    let (era, era_id) = ERAS[(gen.byte() as usize) % ERAS.len()];
-    let tx = gen.transaction(era);
-    let encoded = encode_transaction(&tx);
-    if let Err(e) = decode_transaction(era_id, &encoded) {
-        panic!("era {era:?}: encode_transaction emitted bytes its own decoder rejects: {e}");
+    match dugite_fuzz::check_structured_tx(data) {
+        Ok(era) => era,
+        Err(message) => panic!("{message}"),
     }
-    era
 }
 
 #[test]
@@ -56,46 +53,67 @@ fn structured_mary_crash_input_round_trips() {
     assert_eq!(structured_p1(STRUCTURED_MARY), Era::Mary);
 }
 
-/// The decode-first shape of the same defect: a pre-Alonzo transaction whose auxiliary data was
-/// decoded, then edited (so its `raw_cbor` is cleared and the encoder writes the fields), must
-/// re-encode to bytes its decoder accepts. The `fuzz_encode_roundtrip` crash input (a legacy
-/// 4-element Allegra array, rejected by the decoder since the pre-Alonzo transaction became
-/// exactly `[body, witnesses, aux]`) no longer decodes at all, so the decode-first input here is
-/// the encoding of the structured crash transactions.
-#[test]
-fn decode_first_edited_aux_round_trips() {
-    let mut reached = 0;
-    for (data, era_id) in [(STRUCTURED_ALLEGRA, 2u16), (STRUCTURED_MARY, 3u16)] {
-        let mut gen = Gen::new(data);
-        let (era, _) = ERAS[(gen.byte() as usize) % ERAS.len()];
-        let encoded = encode_transaction(&gen.transaction(era));
-        let mut tx = decode_transaction(era_id, &encoded).expect("a generated tx decodes");
-        let aux = tx
-            .auxiliary_data
-            .as_mut()
-            .expect("crash input carries aux data");
-        assert!(
-            !aux.native_scripts.is_empty(),
-            "{era:?}: the crash input must carry aux native scripts"
-        );
-        reached += 1;
-        aux.raw_cbor = None;
-        let re_encoded = encode_transaction(&tx);
-        if let Err(e) = decode_transaction(era_id, &re_encoded) {
-            panic!("era {era:?}: encode_transaction emitted bytes its own decoder rejects: {e}");
-        }
-    }
-    assert_eq!(reached, 2);
+fn seed_bytes(seed: u64, len: usize) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            (x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 56) as u8
+        })
+        .collect()
 }
 
-/// The `fuzz_encode_roundtrip` crash input is kept as a seed; the decoder now refuses it in every
-/// era, and the encoder must not be reachable from it.
+/// The crash inputs above name the generator stream of the day; the generator has changed since,
+/// so they no longer all reach an auxiliary-data script. This test reaches it directly: every
+/// generated Allegra and Mary transaction that carries aux native scripts must survive the
+/// encoder both as generated and as a decoded-then-edited value (`raw_cbor` cleared, so the
+/// encoder writes the fields). It fails with the era-aware encoder disabled.
 #[test]
-fn legacy_four_element_crash_input_never_reaches_the_encoder() {
-    for (_, era_id) in ERAS {
-        if let Ok(tx) = decode_transaction(era_id, DECODE_FIRST_LEGACY) {
+fn generated_pre_alonzo_aux_scripts_round_trip_through_the_encoder() {
+    for (era, era_id) in [(Era::Allegra, 2u16), (Era::Mary, 3u16)] {
+        let mut reached = 0;
+        for seed in 0..4000u64 {
+            let data = seed_bytes(seed, 16384);
+            let tx = Gen::new(&data).transaction(era);
+            if tx
+                .auxiliary_data
+                .as_ref()
+                .is_none_or(|a| a.native_scripts.is_empty())
+            {
+                continue;
+            }
+            reached += 1;
             let encoded = encode_transaction(&tx);
-            decode_transaction(era_id, &encoded).expect("encoder output must decode");
+            let mut decoded = decode_transaction(era_id, &encoded).unwrap_or_else(|e| {
+                panic!("era {era:?} seed {seed}: encode_transaction emitted bytes its own decoder rejects: {e}")
+            });
+            decoded.auxiliary_data.as_mut().unwrap().raw_cbor = None;
+            let re_encoded = encode_transaction(&decoded);
+            decode_transaction(era_id, &re_encoded).unwrap_or_else(|e| {
+                panic!("era {era:?} seed {seed}: the re-encoded edited aux data is rejected: {e}")
+            });
         }
+        assert!(
+            reached > 10,
+            "{era:?}: only {reached} aux-script transactions reached"
+        );
+    }
+}
+
+/// The `fuzz_encode_roundtrip` crash input is a legacy 4-element Allegra array
+/// (`[body, witnesses, true, aux]`). A pre-Alonzo transaction is exactly `[body, witnesses, aux]`
+/// (cardano-ledger `95b369053fd3` `Shelley/Tx.hs` L185-194, `RecD ShelleyTx <! From <! From <!
+/// aux`), so every era from Shelley to Mary must REFUSE it; the later eras refuse it for the
+/// transaction shape too. The test states the rejection rather than skipping when decode fails.
+#[test]
+fn legacy_four_element_crash_input_is_refused_in_every_era() {
+    for (era, era_id) in ERAS {
+        let result = decode_transaction(era_id, DECODE_FIRST_LEGACY);
+        assert!(
+            result.is_err(),
+            "{era:?}: the legacy 4-element Allegra transaction must be refused, got {result:?}"
+        );
     }
 }
