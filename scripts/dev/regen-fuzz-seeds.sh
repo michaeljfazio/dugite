@@ -198,6 +198,19 @@ seed_cli_text "bech32-vkey.txt" \
     "ed25519_pk1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqz5sqce"
 
 # ---------------------------------------------------------------------------
+# Crash regressions for structured targets (Arbitrary-entropy input).
+#
+# fuzz_structured_pparam_update consumes the input as an entropy stream, so a
+# crash input is a byte string in THAT layout (no prefix). The EMPTY input is the
+# generator's all-default draw: it once built a Dijkstra key-37 PositiveInterval of
+# 0/1, which the decoder refuses (crash-da39a3ee5e6b4b0d3255bfef95601890afd80709).
+# ---------------------------------------------------------------------------
+if declared structured_pparam_update; then
+    mkdir -p "$SEEDS/structured_pparam_update"
+    : > "$SEEDS/structured_pparam_update/crash-da39a3ee5e6b4b0d3255bfef95601890afd80709-empty"
+fi
+
+# ---------------------------------------------------------------------------
 echo
 printf '%-34s %s\n' "TARGET" "SEEDS"
 for d in "$SEEDS"/*/; do
