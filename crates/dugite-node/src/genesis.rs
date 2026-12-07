@@ -1359,7 +1359,9 @@ ratio_field!(
 );
 
 /// serde `deserialize_with` for `activeSlotsCoeff` (`PositiveUnitInterval`), held as the `f64`
-/// every consumer reads; the exact ratio is validated first, so no refused value reaches it.
+/// every consumer reads. The exact ratio is validated here (Haskell's verdict) and then
+/// discarded, so only the `f64` survives; holding the exact ratio instead is the follow-up
+/// tracked in #1659.
 fn de_active_slots_coeff<'de, D>(d: D) -> std::result::Result<f64, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -1383,9 +1385,11 @@ impl TryFrom<Box<serde_json::value::RawValue>> for AlonzoRational {
     }
 }
 
-/// Haskell `FromJSON (BoundedRatio b Word64)` for `NonNegativeInterval`, on
-/// the exact JSON text of the value.
-fn parse_bounded_ratio_word64(
+/// Haskell `FromJSON (BoundedRatio b Word64)` on the exact JSON text of the value, for the
+/// interval type `bounds` names (`NonNegativeInterval`, `UnitInterval` or
+/// `PositiveUnitInterval`). `pub` so the genesis fuzz target, which compiles this file in,
+/// can compare it directly against an independent reference.
+pub fn parse_bounded_ratio_word64(
     text: &str,
     bounds: RatioBounds,
 ) -> std::result::Result<AlonzoRational, String> {

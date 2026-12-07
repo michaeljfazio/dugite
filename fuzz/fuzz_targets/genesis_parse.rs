@@ -233,7 +233,35 @@ fn check_ratio_fields(
         let Some(lit) = raw_literal(text, path) else {
             return;
         };
-        match reference_ratio(&lit, bounds) {
+        let verdict = reference_ratio(&lit, bounds);
+        // Both directions, on the parser itself: what the reference accepts must parse to the
+        // same ratio, and what it refuses must be refused, whatever else is in the document.
+        let direct = genesis::parse_bounded_ratio_word64(
+            &lit,
+            match bounds {
+                NonNegative => genesis::RatioBounds::NonNegative,
+                Unit => genesis::RatioBounds::Unit,
+                PositiveUnit => genesis::RatioBounds::PositiveUnit,
+            },
+        );
+        match (&verdict, &direct) {
+            (Verdict::Skip, _) => {}
+            (Verdict::Refuse, Ok(v)) => panic!(
+                "{path:?} = {lit}: Haskell refuses this, the parser accepted {}/{}",
+                v.numerator(),
+                v.denominator()
+            ),
+            (Verdict::Ratio(n, d), Err(e)) => {
+                panic!("{path:?} = {lit}: Haskell reads {n}/{d}, the parser refused it: {e}")
+            }
+            (Verdict::Ratio(n, d), Ok(v)) => assert_eq!(
+                (v.numerator(), v.denominator()),
+                (*n, *d),
+                "{path:?} = {lit}: parsed to a different ratio than Haskell's"
+            ),
+            (Verdict::Refuse, Err(_)) => {}
+        }
+        match verdict {
             Verdict::Skip => {}
             // Haskell refuses it, so the document must not parse
             Verdict::Refuse => assert!(
