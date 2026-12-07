@@ -10320,10 +10320,11 @@ mod ledger_state_golden_tests {
         LedgerAccountEntry, LedgerStakePoolState, PoolParamsSnapshot,
     };
 
-    const FIXTURE: &str = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../dugite-serialization/tests/fixtures/",
-        "cardano_node_11_2_2_devnet_epoch4_new_epoch_state.cbor"
+    // `include_bytes!` resolves against THIS file, not the crate being built:
+    // the fuzz crate compiles this module through `#[path]`, where a
+    // `CARGO_MANIFEST_DIR`-relative path would resolve against `fuzz/`.
+    const FIXTURE: &[u8] = include_bytes!(
+        "../../../../dugite-serialization/tests/fixtures/cardano_node_11_2_2_devnet_epoch4_new_epoch_state.cbor"
     );
 
     fn range(d: &mut minicbor::Decoder<'_>) -> std::ops::Range<usize> {
@@ -10479,7 +10480,7 @@ mod ledger_state_golden_tests {
 
     #[test]
     fn accounts_stake_pools_and_instant_stake_match_cardano_node_byte_for_byte() {
-        let bytes = std::fs::read(FIXTURE).unwrap();
+        let bytes = FIXTURE.to_vec();
         let s = locate(&bytes);
 
         let accounts = decode_accounts(&bytes[s.accounts.clone()]);
@@ -10530,10 +10531,8 @@ mod pulsing_golden_tests {
         PulsingRewardUpdateSnapshot, RewardWireEntry,
     };
 
-    const FIXTURE: &str = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../tests/fixtures/nesru/pulsing.hex"
-    );
+    // `include_str!` resolves against this file; see the other `FIXTURE`.
+    const FIXTURE: &str = include_str!("../../../../../tests/fixtures/nesru/pulsing.hex");
 
     /// The ledger's typed `Hash32` key: the hash, the credential type, zero padding.
     fn typed(t: u8, h: &[u8]) -> Vec<u8> {
@@ -10776,7 +10775,7 @@ mod pulsing_golden_tests {
     }
 
     fn fixture() -> Vec<u8> {
-        hex::decode(std::fs::read_to_string(FIXTURE).unwrap().trim()).unwrap()
+        hex::decode(FIXTURE.trim()).unwrap()
     }
 
     #[test]

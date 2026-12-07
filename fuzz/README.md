@@ -125,6 +125,8 @@ instead of resetting to empty every night.
    `scripts/dev/regen-fuzz-seeds.sh`, and a `matrix.include` entry raising
    `max_len` if any seed exceeds 4 KiB.
 
-`just fuzz-check` compile-guards every target and is part of `just check`.
+`just fuzz-check` compile-guards every target, runs the crate's lib and
+integration regression tests (`--lib --test '*'`, never the libFuzzer
+harness binaries), and is part of `just check`.
 The fuzz crate declares its own `[workspace]`, so a plain
 `cargo build --all-targets` at the repo root does **not** cover it.
