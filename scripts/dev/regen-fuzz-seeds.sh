@@ -198,17 +198,27 @@ seed_cli_text "bech32-vkey.txt" \
     "ed25519_pk1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqz5sqce"
 
 # ---------------------------------------------------------------------------
-# Crash regressions for structured targets (Arbitrary-entropy input).
+# Committed crash fixtures: fuzz/tests/fixtures/<target>/<file> -> fuzz/seeds/<target>/<file>.
 #
-# fuzz_structured_pparam_update consumes the input as an entropy stream, so a
-# crash input is a byte string in THAT layout (no prefix). The EMPTY input is the
-# generator's all-default draw: it once built a Dijkstra key-37 PositiveInterval of
-# 0/1, which the decoder refuses (crash-da39a3ee5e6b4b0d3255bfef95601890afd80709).
+# A crash input that once failed a target is a regression test AND a seed, and it is not derivable
+# from another fixture, so it must live somewhere this script does not delete. `rm -rf "$SEEDS"`
+# above would otherwise erase every crash seed on the next regen. The tests include_bytes! the
+# fixture; this loop copies the same bytes into the seed directory, in the layout the target reads
+# (structured targets consume the input as an Arbitrary entropy stream, so a fixture is that raw
+# stream with no prefix; an empty file is a valid input).
+#
+# Adding a crash seed = drop the file under fuzz/tests/fixtures/<target>/ and re-run this script.
 # ---------------------------------------------------------------------------
-if declared structured_pparam_update; then
-    mkdir -p "$SEEDS/structured_pparam_update"
-    : > "$SEEDS/structured_pparam_update/crash-da39a3ee5e6b4b0d3255bfef95601890afd80709-empty"
-fi
+for dir in fuzz/tests/fixtures/*/; do
+    [ -d "$dir" ] || continue
+    target="$(basename "$dir")"
+    declared "$target" || { echo "warning: fixtures for undeclared target $target" >&2; continue; }
+    mkdir -p "$SEEDS/$target"
+    for f in "$dir"*; do
+        [ -f "$f" ] || continue
+        cp "$f" "$SEEDS/$target/$(basename "$f")"
+    done
+done
 
 # ---------------------------------------------------------------------------
 echo

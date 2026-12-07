@@ -18,9 +18,9 @@ use dugite_primitives::transaction::Transaction;
 use dugite_primitives::value::Lovelace;
 use dugite_serialization::{decode_transaction, encode_transaction};
 
-/// `fuzz_structured_tx_encode` crash-9316fedd: first byte 0xad selects Conway (0xad % 7 == 6).
+/// `fuzz_structured_tx_encode` crash-9316fedd: first byte 0xad selects Conway (0xad % 7 == 5, index 5 of ENCODABLE_ERAS).
 const CRASH: &[u8] =
-    include_bytes!("../seeds/structured_tx_encode/crash-9316fedd-conway-reward-account-0xf9");
+    include_bytes!("fixtures/structured_tx_encode/crash-9316fedd-conway-reward-account-0xf9");
 
 const VALID_HEADERS: [u8; 4] = [0xe0, 0xe1, 0xf0, 0xf1];
 
@@ -43,14 +43,15 @@ fn conway_tx_with_withdrawals(accounts: &[Vec<u8>]) -> Transaction {
     tx
 }
 
-/// The target's P1 on the crash input: this panicked before the generator fix.
+/// The target's prologue on the crash input (era byte, generation, then P1 decode, P3
+/// idempotence and P2 survival, all through `check_structured_tx`). This panicked before the
+/// generator fix.
 #[test]
 fn crash_input_round_trips() {
-    let mut gen = Gen::new(CRASH);
-    let tx = gen.transaction(Era::Conway);
-    let encoded = encode_transaction(&tx);
-    if let Err(e) = decode_transaction(6, &encoded) {
-        panic!("era Conway: encode_transaction emitted bytes its own decoder rejects: {e}");
+    // 0xad % 7 == 5: Conway in `ENCODABLE_ERAS`.
+    match dugite_fuzz::check_structured_tx(CRASH) {
+        Ok(era) => assert_eq!(era, Era::Conway),
+        Err(message) => panic!("{message}"),
     }
 }
 
