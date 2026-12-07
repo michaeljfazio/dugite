@@ -52,6 +52,10 @@ fmt-check:
 fuzz-check:
     cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check
     RUSTFLAGS="-D warnings" cargo check --manifest-path fuzz/Cargo.toml --all-targets
+    # Execute the regression tests, not just compile them (#1650). `--lib --test '*'`
+    # on purpose: plain `--tests` would also run every [[bin]] libFuzzer harness,
+    # which fuzzes forever.
+    cargo test --manifest-path fuzz/Cargo.toml --lib --test '*'
 
 # Full CI gate: fmt-check, clippy, build, test, doc-test, fuzz compile guard.
 check: fmt-check clippy build test test-doc fuzz-check

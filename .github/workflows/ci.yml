@@ -83,6 +83,16 @@ jobs:
       - name: Guard — fuzz targets still compile
         run: cargo check --manifest-path fuzz/Cargo.toml --all-targets
 
+      # Run the fuzz crate's regression tests (fuzz/tests/*.rs and the lib's
+      # unit tests). `cargo check` above only COMPILES them (#1650).
+      #
+      # `--lib --test '*'` and NOT plain `--tests` / `--all-targets`: those also
+      # build and RUN every `[[bin]]` libFuzzer harness as a test target, and a
+      # harness run this way fuzzes until it finds a crash, i.e. forever (a local
+      # run went 34 hours). `--test '*'` selects only the integration tests.
+      - name: Fuzz crate regression tests
+        run: cargo test --manifest-path fuzz/Cargo.toml --lib --test '*'
+
       # `just fuzz-check` (part of `just check`) also runs fmt on the fuzz crate,
       # which the workspace `cargo fmt --all` does not reach.
       - name: Guard — fuzz targets are formatted
