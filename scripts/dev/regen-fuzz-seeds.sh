@@ -211,6 +211,18 @@ if declared structured_pparam_update; then
 fi
 
 # ---------------------------------------------------------------------------
+# Crash regressions (fuzz/regressions/<target>/ holds the exact bytes libFuzzer saved).
+#
+# fuzz_genesis_parse reads the input as the JSON text itself, so each crash input is
+# already in the target's layout. They are Alonzo execution prices that do not fit a
+# Word64 ratio (3.1e48, 1.7e56, 6.8e66, 3.3e31) which an earlier float conversion
+# saturated into a different number.
+# ---------------------------------------------------------------------------
+for src in fuzz/regressions/genesis_parse/*; do
+    [ -f "$src" ] && seed_raw "$src" "$(basename "$src")" genesis_parse
+done
+
+# ---------------------------------------------------------------------------
 echo
 printf '%-34s %s\n' "TARGET" "SEEDS"
 for d in "$SEEDS"/*/; do
