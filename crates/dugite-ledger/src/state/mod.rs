@@ -1,4 +1,5 @@
 mod apply;
+pub(crate) mod bounded_decode;
 pub(crate) mod certificates;
 mod epoch;
 #[cfg(feature = "epoch-state-debug")]

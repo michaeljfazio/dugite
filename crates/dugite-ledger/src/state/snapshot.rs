@@ -917,18 +917,12 @@ impl LedgerState {
         debug!(version, "Loading versioned snapshot");
         let data = payload;
 
-        // Use bincode options with size limit as defense-in-depth against
-        // malicious payloads that encode enormous internal allocations.
-        // Must use with_fixint_encoding() to match bincode::serialize() defaults.
-        use bincode::Options;
-        let snapshot: super::snapshot_format::LedgerStateSnapshot = bincode::options()
-            .with_fixint_encoding()
-            .allow_trailing_bytes()
-            .with_limit(MAX_SNAPSHOT_SIZE as u64)
-            .deserialize(data)
-            .map_err(|e| {
-                LedgerError::EpochTransition(format!("Failed to deserialize ledger state: {e}"))
-            })?;
+        // Defense-in-depth against malicious payloads that encode enormous
+        // internal allocations: a byte-count limit plus clamped collection
+        // pre-allocation (see `snapshot_format::decode_snapshot_payload`).
+        let snapshot = super::snapshot_format::decode_snapshot_payload(data).map_err(|e| {
+            LedgerError::EpochTransition(format!("Failed to deserialize ledger state: {e}"))
+        })?;
         let mut state = LedgerState::from(snapshot);
         // A Byron-era snapshot from before application versions were tracked
         // cannot be continued: see `SNAPSHOT_VERSION` 46.
