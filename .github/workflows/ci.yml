@@ -90,8 +90,9 @@ jobs:
       # build and RUN every `[[bin]]` libFuzzer harness as a test target, and a
       # harness run this way fuzzes until it finds a crash, i.e. forever (a local
       # run went 34 hours). `--test '*'` selects only the integration tests.
+      # `--no-fail-fast` so a red lib run does not hide the integration targets.
       - name: Fuzz crate regression tests
-        run: cargo test --manifest-path fuzz/Cargo.toml --lib --test '*'
+        run: cargo test --manifest-path fuzz/Cargo.toml --lib --test '*' --no-fail-fast
 
       # `just fuzz-check` (part of `just check`) also runs fmt on the fuzz crate,
       # which the workspace `cargo fmt --all` does not reach.
