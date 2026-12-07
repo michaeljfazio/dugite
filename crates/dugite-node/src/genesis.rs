@@ -574,6 +574,7 @@ pub struct ShelleyGenesis {
     #[serde(deserialize_with = "deserialize_network_id")]
     pub network_id: String,
     pub system_start: String,
+    #[serde(deserialize_with = "de_active_slots_coeff")]
     pub active_slots_coeff: f64,
     pub security_param: u64,
     pub epoch_length: u64,
@@ -664,7 +665,9 @@ pub struct ShelleyGenesisStaking {
 #[serde(rename_all = "camelCase")]
 pub struct ShelleyGenesisPool {
     pub cost: u64,
-    pub margin: f64,
+    /// `ppMargin :: UnitInterval`
+    #[serde(deserialize_with = "de_pool_margin")]
+    pub margin: AlonzoRational,
     #[serde(default)]
     #[allow(dead_code)] // deserialized but not used for ledger state
     pub metadata: Option<serde_json::Value>,
@@ -698,16 +701,24 @@ pub struct ShelleyGenesisProtocolParams {
     pub e_max: u64,
     #[serde(alias = "nOpt")]
     pub n_opt: u64,
-    pub a0: f64,
-    pub rho: f64,
-    pub tau: f64,
+    /// `NonNegativeInterval`
+    #[serde(deserialize_with = "de_a0")]
+    pub a0: AlonzoRational,
+    #[serde(deserialize_with = "de_rho")]
+    pub rho: AlonzoRational,
+    #[serde(deserialize_with = "de_tau")]
+    pub tau: AlonzoRational,
     pub min_pool_cost: u64,
     #[serde(default)]
     pub min_u_tx_o_value: u64,
     /// Decentralisation parameter (d). 1 = fully federated, 0 = fully decentralised.
     /// Deprecated since Babbage (always 0 in Conway).
-    #[serde(alias = "decentralisationParam", default)]
-    pub decentralisation_param: f64,
+    #[serde(
+        alias = "decentralisationParam",
+        default = "zero_ratio",
+        deserialize_with = "de_decentralisation_param"
+    )]
+    pub decentralisation_param: AlonzoRational,
     pub protocol_version: ProtocolVersion,
 }
 
@@ -898,9 +909,9 @@ impl ShelleyGenesis {
         params.pool_deposit = Lovelace(gp.pool_deposit);
         params.e_max = gp.e_max;
         params.n_opt = gp.n_opt;
-        params.a0 = float_to_rational(gp.a0);
-        params.rho = float_to_rational(gp.rho);
-        params.tau = float_to_rational(gp.tau);
+        params.a0 = gp.a0.to_rational();
+        params.rho = gp.rho.to_rational();
+        params.tau = gp.tau.to_rational();
         params.min_pool_cost = Lovelace(gp.min_pool_cost);
         // Flat Shelley/Allegra/Mary minimum UTxO value (issue #919). Haskell
         // `getMinCoinTxOut` returns this directly for Shelley/Allegra and
@@ -910,7 +921,7 @@ impl ShelleyGenesis {
         params.protocol_version_major = gp.protocol_version.major;
         params.protocol_version_minor = gp.protocol_version.minor;
         params.active_slots_coeff = self.active_slots_coeff;
-        params.d = float_to_rational(gp.decentralisation_param);
+        params.d = gp.decentralisation_param.to_rational();
     }
 
     /// Derive the SlotConfig for Plutus time conversion, anchored at the
@@ -1224,20 +1235,167 @@ pub struct AlonzoRational {
     denominator: u64,
 }
 
+/// The Haskell type a genesis ratio is parsed as; they share `FromJSON (BoundedRatio b Word64)`
+/// and differ only in `Bounded`:
+///
+/// * `NonNegativeInterval`: `[0, maxBound % 1]` (a0, Alonzo prices)
+/// * `UnitInterval`: `[0, 1]` (rho, tau, decentralisationParam, every voting threshold)
+/// * `PositiveUnitInterval`: `[1 % 10^19, 1]` (activeSlotsCoeff)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RatioBounds {
+    NonNegative,
+    Unit,
+    PositiveUnit,
+}
+
+fn de_ratio<'de, D>(
+    d: D,
+    label: &str,
+    bounds: RatioBounds,
+) -> std::result::Result<AlonzoRational, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Box::<serde_json::value::RawValue>::deserialize(d)?;
+    parse_bounded_ratio_word64(raw.get(), bounds)
+        .map_err(|e| serde::de::Error::custom(format!("{label}: {e}")))
+}
+
+/// One `deserialize_with` function per genesis field, so a refusal names the field.
+macro_rules! ratio_field {
+    ($name:ident, $label:literal, $bounds:expr) => {
+        fn $name<'de, D>(d: D) -> std::result::Result<AlonzoRational, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            de_ratio(d, $label, $bounds)
+        }
+    };
+}
+
+ratio_field!(de_pool_margin, "staking.pools.margin", RatioBounds::Unit);
+ratio_field!(de_a0, "protocolParams.a0", RatioBounds::NonNegative);
+ratio_field!(de_rho, "protocolParams.rho", RatioBounds::Unit);
+ratio_field!(de_tau, "protocolParams.tau", RatioBounds::Unit);
+ratio_field!(
+    de_decentralisation_param,
+    "protocolParams.decentralisationParam",
+    RatioBounds::Unit
+);
+ratio_field!(
+    de_dvt_motion_no_confidence,
+    "dRepVotingThresholds.motionNoConfidence",
+    RatioBounds::Unit
+);
+ratio_field!(
+    de_dvt_committee_normal,
+    "dRepVotingThresholds.committeeNormal",
+    RatioBounds::Unit
+);
+ratio_field!(
+    de_dvt_committee_no_confidence,
+    "dRepVotingThresholds.committeeNoConfidence",
+    RatioBounds::Unit
+);
+ratio_field!(
+    de_dvt_update_to_constitution,
+    "dRepVotingThresholds.updateToConstitution",
+    RatioBounds::Unit
+);
+ratio_field!(
+    de_dvt_hard_fork_initiation,
+    "dRepVotingThresholds.hardForkInitiation",
+    RatioBounds::Unit
+);
+ratio_field!(
+    de_dvt_pp_network_group,
+    "dRepVotingThresholds.ppNetworkGroup",
+    RatioBounds::Unit
+);
+ratio_field!(
+    de_dvt_pp_economic_group,
+    "dRepVotingThresholds.ppEconomicGroup",
+    RatioBounds::Unit
+);
+ratio_field!(
+    de_dvt_pp_technical_group,
+    "dRepVotingThresholds.ppTechnicalGroup",
+    RatioBounds::Unit
+);
+ratio_field!(
+    de_dvt_pp_gov_group,
+    "dRepVotingThresholds.ppGovGroup",
+    RatioBounds::Unit
+);
+ratio_field!(
+    de_dvt_treasury_withdrawal,
+    "dRepVotingThresholds.treasuryWithdrawal",
+    RatioBounds::Unit
+);
+ratio_field!(
+    de_pvt_motion_no_confidence,
+    "poolVotingThresholds.motionNoConfidence",
+    RatioBounds::Unit
+);
+ratio_field!(
+    de_pvt_committee_normal,
+    "poolVotingThresholds.committeeNormal",
+    RatioBounds::Unit
+);
+ratio_field!(
+    de_pvt_committee_no_confidence,
+    "poolVotingThresholds.committeeNoConfidence",
+    RatioBounds::Unit
+);
+ratio_field!(
+    de_pvt_hard_fork_initiation,
+    "poolVotingThresholds.hardForkInitiation",
+    RatioBounds::Unit
+);
+ratio_field!(
+    de_pvt_pp_security_group,
+    "poolVotingThresholds.ppSecurityGroup",
+    RatioBounds::Unit
+);
+
+/// serde `deserialize_with` for `activeSlotsCoeff` (`PositiveUnitInterval`), held as the `f64`
+/// every consumer reads. The exact ratio is validated here (Haskell's verdict) and then
+/// discarded, so only the `f64` survives; holding the exact ratio instead is the follow-up
+/// tracked in #1659.
+fn de_active_slots_coeff<'de, D>(d: D) -> std::result::Result<f64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let r = de_ratio(d, "activeSlotsCoeff", RatioBounds::PositiveUnit)?;
+    Ok(r.numerator as f64 / r.denominator as f64)
+}
+
+fn zero_ratio() -> AlonzoRational {
+    AlonzoRational {
+        numerator: 0,
+        denominator: 1,
+    }
+}
+
 impl TryFrom<Box<serde_json::value::RawValue>> for AlonzoRational {
     type Error = String;
 
     fn try_from(raw: Box<serde_json::value::RawValue>) -> std::result::Result<Self, Self::Error> {
-        parse_bounded_ratio_word64(raw.get())
+        parse_bounded_ratio_word64(raw.get(), RatioBounds::NonNegative)
     }
 }
 
-/// Haskell `FromJSON (BoundedRatio b Word64)` for `NonNegativeInterval`, on
-/// the exact JSON text of the value.
-fn parse_bounded_ratio_word64(text: &str) -> std::result::Result<AlonzoRational, String> {
+/// Haskell `FromJSON (BoundedRatio b Word64)` on the exact JSON text of the value, for the
+/// interval type `bounds` names (`NonNegativeInterval`, `UnitInterval` or
+/// `PositiveUnitInterval`). `pub` so the genesis fuzz target, which compiles this file in,
+/// can compare it directly against an independent reference.
+pub fn parse_bounded_ratio_word64(
+    text: &str,
+    bounds: RatioBounds,
+) -> std::result::Result<AlonzoRational, String> {
     let text = text.trim();
     if text.starts_with('{') {
-        return parse_bounded_ratio_object(text);
+        return parse_bounded_ratio_object(text, bounds);
     }
     let n = ExactDecimal::parse(text)
         .ok_or_else(|| format!("Value is not a number: {text}"))?
@@ -1253,7 +1411,7 @@ fn parse_bounded_ratio_word64(text: &str) -> std::result::Result<AlonzoRational,
     // with `maxDecimalsWord64 = 19` (BaseTypes.hs 209-210). A zero coefficient
     // normalises to 0e0, so -0 is 0.
     if n.coeff == BigUint::ZERO {
-        return bounded_ratio(BigInt::ZERO, BigInt::from(1u8), text);
+        return bounded_ratio(BigInt::ZERO, BigInt::from(1u8), text, bounds);
     }
     if n.negative {
         return Err(format!("Value is negative: {text}"));
@@ -1267,6 +1425,7 @@ fn parse_bounded_ratio_word64(text: &str) -> std::result::Result<AlonzoRational,
             coeff,
             BigInt::from(10u8).pow(n.exp10.unsigned_abs() as u32),
             text,
+            bounds,
         )
     } else {
         if n.exp10 > 19 {
@@ -1276,6 +1435,7 @@ fn parse_bounded_ratio_word64(text: &str) -> std::result::Result<AlonzoRational,
             coeff * BigInt::from(10u8).pow(n.exp10 as u32),
             BigInt::from(1u8),
             text,
+            bounds,
         )
     }
 }
@@ -1294,7 +1454,10 @@ fn parse_bounded_ratio_word64(text: &str) -> std::result::Result<AlonzoRational,
 /// then `fromRationalEither` on the reduced fraction. Each field is an aeson
 /// `Integer` (`parseIntegral`): any JSON number whose value is integral
 /// (`1e3`, `1.0`, negatives), with the parsed exponent bounded to +-1024.
-fn parse_bounded_ratio_object(text: &str) -> std::result::Result<AlonzoRational, String> {
+fn parse_bounded_ratio_object(
+    text: &str,
+    bounds: RatioBounds,
+) -> std::result::Result<AlonzoRational, String> {
     let fields: HashMap<String, Box<serde_json::value::RawValue>> =
         serde_json::from_str(text).map_err(|e| format!("Rational object: {e}"))?;
     let field = |name: &str| -> std::result::Result<BigInt, String> {
@@ -1325,7 +1488,7 @@ fn parse_bounded_ratio_object(text: &str) -> std::result::Result<AlonzoRational,
     if denominator == BigInt::ZERO {
         return Err(format!("Ratio denominator was 0: {text}"));
     }
-    bounded_ratio(numerator, denominator, text)
+    bounded_ratio(numerator, denominator, text, bounds)
 }
 
 /// `n % d` (reduced, denominator positive), then Haskell `fromRationalEither`:
@@ -1333,7 +1496,12 @@ fn parse_bounded_ratio_object(text: &str) -> std::result::Result<AlonzoRational,
 /// `Word64` (BaseTypes.hs 353-364), and `fromRatioBoundedRatio` a value outside
 /// `[0, maxBound % 1]`, which a `Word64` numerator over a positive `Word64`
 /// denominator already satisfies.
-fn bounded_ratio(n: BigInt, d: BigInt, text: &str) -> std::result::Result<AlonzoRational, String> {
+fn bounded_ratio(
+    n: BigInt,
+    d: BigInt,
+    text: &str,
+    bounds: RatioBounds,
+) -> std::result::Result<AlonzoRational, String> {
     let (mut n, mut d) = (n, d);
     if d < BigInt::ZERO {
         n = -n;
@@ -1348,6 +1516,19 @@ fn bounded_ratio(n: BigInt, d: BigInt, text: &str) -> std::result::Result<Alonzo
     let out_of_bounds = || format!("Value is outside of bounds: {text}");
     let numerator = u64::try_from(&n).map_err(|_| out_of_bounds())?;
     let denominator = u64::try_from(&d).map_err(|_| out_of_bounds())?;
+    // `fromRatioBoundedRatio`: `r < lowerBound || r > upperBound` is `Nothing`. The ratio is
+    // already reduced and both terms are Word64, so cross-multiplying in u128 is exact.
+    let (n128, d128) = (u128::from(numerator), u128::from(denominator));
+    let above_one = n128 > d128;
+    let below_epsilon = n128 * 10_000_000_000_000_000_000u128 < d128; // < 1 % 10^19
+    let outside = match bounds {
+        RatioBounds::NonNegative => false,
+        RatioBounds::Unit => above_one,
+        RatioBounds::PositiveUnit => above_one || below_epsilon,
+    };
+    if outside {
+        return Err(out_of_bounds());
+    }
     Ok(AlonzoRational {
         numerator,
         denominator,
@@ -1423,6 +1604,15 @@ impl ExactDecimal {
 }
 
 impl AlonzoRational {
+    /// Test fixtures only; real values arrive through the exact-text parser.
+    #[cfg(test)]
+    pub(crate) fn new(numerator: u64, denominator: u64) -> Self {
+        AlonzoRational {
+            numerator,
+            denominator,
+        }
+    }
+
     // Read by the unit tests and by the genesis fuzz target, which compiles
     // this file in directly; the node itself reads the two accessors below.
     #[allow(dead_code)]
@@ -1753,31 +1943,41 @@ pub struct ConwayGenesis {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PoolVotingThresholds {
-    pub committee_normal: f64,
-    pub committee_no_confidence: f64,
-    pub hard_fork_initiation: f64,
-    pub motion_no_confidence: f64,
-    #[serde(default)]
-    pub pp_security_group: f64,
+    #[serde(deserialize_with = "de_pvt_committee_normal")]
+    pub committee_normal: AlonzoRational,
+    #[serde(deserialize_with = "de_pvt_committee_no_confidence")]
+    pub committee_no_confidence: AlonzoRational,
+    #[serde(deserialize_with = "de_pvt_hard_fork_initiation")]
+    pub hard_fork_initiation: AlonzoRational,
+    #[serde(deserialize_with = "de_pvt_motion_no_confidence")]
+    pub motion_no_confidence: AlonzoRational,
+    #[serde(default = "zero_ratio", deserialize_with = "de_pvt_pp_security_group")]
+    pub pp_security_group: AlonzoRational,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DRepVotingThresholds {
-    pub motion_no_confidence: f64,
-    pub committee_normal: f64,
-    pub committee_no_confidence: f64,
-    pub update_to_constitution: f64,
-    pub hard_fork_initiation: f64,
-    #[serde(default)]
-    pub pp_network_group: f64,
-    #[serde(default)]
-    pub pp_economic_group: f64,
-    #[serde(default)]
-    pub pp_technical_group: f64,
-    #[serde(default)]
-    pub pp_gov_group: f64,
-    pub treasury_withdrawal: f64,
+    #[serde(deserialize_with = "de_dvt_motion_no_confidence")]
+    pub motion_no_confidence: AlonzoRational,
+    #[serde(deserialize_with = "de_dvt_committee_normal")]
+    pub committee_normal: AlonzoRational,
+    #[serde(deserialize_with = "de_dvt_committee_no_confidence")]
+    pub committee_no_confidence: AlonzoRational,
+    #[serde(deserialize_with = "de_dvt_update_to_constitution")]
+    pub update_to_constitution: AlonzoRational,
+    #[serde(deserialize_with = "de_dvt_hard_fork_initiation")]
+    pub hard_fork_initiation: AlonzoRational,
+    #[serde(default = "zero_ratio", deserialize_with = "de_dvt_pp_network_group")]
+    pub pp_network_group: AlonzoRational,
+    #[serde(default = "zero_ratio", deserialize_with = "de_dvt_pp_economic_group")]
+    pub pp_economic_group: AlonzoRational,
+    #[serde(default = "zero_ratio", deserialize_with = "de_dvt_pp_technical_group")]
+    pub pp_technical_group: AlonzoRational,
+    #[serde(default = "zero_ratio", deserialize_with = "de_dvt_pp_gov_group")]
+    pub pp_gov_group: AlonzoRational,
+    #[serde(deserialize_with = "de_dvt_treasury_withdrawal")]
+    pub treasury_withdrawal: AlonzoRational,
 }
 
 impl ConwayGenesis {
@@ -1826,16 +2026,16 @@ impl ConwayGenesis {
 
         // DRep voting thresholds
         let dvt = &self.d_rep_voting_thresholds;
-        params.dvt_no_confidence = float_to_rational(dvt.motion_no_confidence);
-        params.dvt_committee_normal = float_to_rational(dvt.committee_normal);
-        params.dvt_committee_no_confidence = float_to_rational(dvt.committee_no_confidence);
-        params.dvt_constitution = float_to_rational(dvt.update_to_constitution);
-        params.dvt_hard_fork = float_to_rational(dvt.hard_fork_initiation);
-        params.dvt_treasury_withdrawal = float_to_rational(dvt.treasury_withdrawal);
-        params.dvt_pp_network_group = float_to_rational(dvt.pp_network_group);
-        params.dvt_pp_economic_group = float_to_rational(dvt.pp_economic_group);
-        params.dvt_pp_technical_group = float_to_rational(dvt.pp_technical_group);
-        params.dvt_pp_gov_group = float_to_rational(dvt.pp_gov_group);
+        params.dvt_no_confidence = dvt.motion_no_confidence.to_rational();
+        params.dvt_committee_normal = dvt.committee_normal.to_rational();
+        params.dvt_committee_no_confidence = dvt.committee_no_confidence.to_rational();
+        params.dvt_constitution = dvt.update_to_constitution.to_rational();
+        params.dvt_hard_fork = dvt.hard_fork_initiation.to_rational();
+        params.dvt_treasury_withdrawal = dvt.treasury_withdrawal.to_rational();
+        params.dvt_pp_network_group = dvt.pp_network_group.to_rational();
+        params.dvt_pp_economic_group = dvt.pp_economic_group.to_rational();
+        params.dvt_pp_technical_group = dvt.pp_technical_group.to_rational();
+        params.dvt_pp_gov_group = dvt.pp_gov_group.to_rational();
 
         if let Some(cost) = self.min_fee_ref_script_cost_per_byte {
             // Conway genesis always specifies an integer (e.g. 15); store as the
@@ -1925,11 +2125,11 @@ impl ConwayGenesis {
 
         // Pool voting thresholds
         let pvt = &self.pool_voting_thresholds;
-        params.pvt_motion_no_confidence = float_to_rational(pvt.motion_no_confidence);
-        params.pvt_committee_normal = float_to_rational(pvt.committee_normal);
-        params.pvt_committee_no_confidence = float_to_rational(pvt.committee_no_confidence);
-        params.pvt_hard_fork = float_to_rational(pvt.hard_fork_initiation);
-        params.pvt_pp_security_group = float_to_rational(pvt.pp_security_group);
+        params.pvt_motion_no_confidence = pvt.motion_no_confidence.to_rational();
+        params.pvt_committee_normal = pvt.committee_normal.to_rational();
+        params.pvt_committee_no_confidence = pvt.committee_no_confidence.to_rational();
+        params.pvt_hard_fork = pvt.hard_fork_initiation.to_rational();
+        params.pvt_pp_security_group = pvt.pp_security_group.to_rational();
     }
 
     /// Extract the committee quorum threshold from Conway genesis.
@@ -2057,97 +2257,6 @@ pub fn load_dijkstra_genesis_with_hash(
     Ok((genesis, hash))
 }
 
-/// Convert a JSON genesis number to the EXACT rational it denotes.
-///
-/// Haskell parses these fields (`NonNegativeInterval`, `UnitInterval`) from
-/// JSON via `Scientific`, which is an exact decimal — `0.0000721` becomes
-/// `721 % 10000000`, not an approximation. dugite must match, because every
-/// one of these values is consensus-critical:
-///
-/// * `executionPrices.priceSteps` / `priceMemory` — Plutus script fees, so the
-///   min-fee of every script transaction
-/// * `rho`, `tau` — monetary expansion and treasury cut, i.e. the reward pot
-/// * `a0` — pool reward saturation
-/// * `decentralisationParam` — leader election
-/// * every `dvt_*` / `pvt_*` governance voting threshold
-///
-/// This used to force a denominator of 1_000_000 and round into it, which is
-/// exact only for values expressible in millionths. Mainnet's real
-/// `priceSteps` is `0.0000721`: `round(0.0000721 * 1e6) = 72`, giving
-/// `9/125000 = 0.000072` — a 0.14% error in the steps price, silently applied
-/// to every script fee dugite computed.
-///
-/// f64 Display in Rust emits the shortest decimal string that round-trips to
-/// the same f64, which reproduces the literal the genesis file contained, so
-/// parsing that string recovers the intended decimal exactly.
-fn float_to_rational(f: f64) -> Rational {
-    if f == 0.0 || !f.is_finite() {
-        return Rational {
-            numerator: 0,
-            denominator: 1,
-        };
-    }
-
-    let s = format!("{f}");
-    if let Some(r) = decimal_str_to_rational(&s) {
-        return r;
-    }
-
-    // Fallback for shapes the decimal parser cannot represent in u64 (absurd
-    // exponents). Previous behaviour, which is at least bounded.
-    let den = 1_000_000u64;
-    let num = (f * den as f64).round() as u64;
-    let g = gcd(num, den).max(1);
-    Rational {
-        numerator: num / g,
-        denominator: den / g,
-    }
-}
-
-/// Parse a plain or exponential decimal string into an exact reduced rational.
-///
-/// Returns `None` if the value cannot be represented in `u64/u64` (in which
-/// case the caller falls back), or if the string is not a number we recognise.
-fn decimal_str_to_rational(s: &str) -> Option<Rational> {
-    let s = s.trim();
-    // Negative values are not valid for any of these genesis fields.
-    if s.starts_with('-') {
-        return None;
-    }
-    let (mantissa, exp) = match s.split_once(['e', 'E']) {
-        Some((m, e)) => (m, e.parse::<i32>().ok()?),
-        None => (s, 0i32),
-    };
-    let (int_part, frac_part) = match mantissa.split_once('.') {
-        Some((i, f)) => (i, f),
-        None => (mantissa, ""),
-    };
-    if !int_part.chars().all(|c| c.is_ascii_digit())
-        || !frac_part.chars().all(|c| c.is_ascii_digit())
-    {
-        return None;
-    }
-
-    let digits = format!("{int_part}{frac_part}");
-    let mut numerator: u128 = digits.parse().ok()?;
-    // Scale of the mantissa, then apply the exponent.
-    let scale = frac_part.len() as i32 - exp;
-    let mut denominator: u128 = 1;
-    if scale >= 0 {
-        denominator = 10u128.checked_pow(u32::try_from(scale).ok()?)?;
-    } else {
-        numerator = numerator.checked_mul(10u128.checked_pow(u32::try_from(-scale).ok()?)?)?;
-    }
-
-    let g = gcd_u128(numerator, denominator).max(1);
-    let numerator = numerator / g;
-    let denominator = denominator / g;
-    Some(Rational {
-        numerator: u64::try_from(numerator).ok()?,
-        denominator: u64::try_from(denominator).ok()?,
-    })
-}
-
 fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
     while b != 0 {
         let t = b;
@@ -2157,96 +2266,395 @@ fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
     a
 }
 
-fn gcd(mut a: u64, mut b: u64) -> u64 {
-    while b != 0 {
-        let t = b;
-        b = a % b;
-        a = t;
-    }
-    a
-}
-
+/// Every genesis file the repository ships (`config/{mainnet,preprod,preview}`), loaded through
+/// the SAME entry points node startup uses (`*Genesis::load_with_hash`, then
+/// `apply_to_protocol_params`), with every value pinned. Written against the API that exists on
+/// both sides of the exact-ratio change, so the identical test runs on `origin/main`'s parser
+/// and on this one: the pinned values are what `origin/main` loads, and what this loads.
 #[cfg(test)]
-mod float_to_rational_tests {
+mod real_genesis_files_tests {
     use super::*;
 
-    /// Genesis intervals must convert to the EXACT rational the decimal
-    /// denotes, matching Haskell's `Scientific`-based JSON parsing.
-    ///
-    /// The regression: a hardcoded 1_000_000 denominator turned mainnet's real
-    /// `priceSteps = 0.0000721` into `9/125000 = 0.000072`, a 0.14% error
-    /// applied to every Plutus script fee dugite computed.
+    const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../config");
+
+    fn r(n: u64, d: u64) -> Rational {
+        Rational {
+            numerator: n,
+            denominator: d,
+        }
+    }
+
+    fn path(net: &str, file: &str) -> std::path::PathBuf {
+        std::path::PathBuf::from(format!("{ROOT}/{net}/{file}"))
+    }
+
+    /// `config.json` pins each genesis file's hash; startup refuses a mismatch.
+    fn config_hash(net: &str, key: &str) -> String {
+        let cfg: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path(net, "config.json")).unwrap())
+                .unwrap();
+        cfg[key].as_str().unwrap().to_string()
+    }
+
     #[test]
-    fn converts_genesis_decimals_exactly() {
-        let cases: &[(f64, u64, u64)] = &[
-            // The bug: 7 decimal places, not expressible in millionths.
-            (0.0000721, 721, 10_000_000),
-            // Mainnet / devnet values that were already correct.
-            (0.0577, 577, 10_000),
-            (0.003, 3, 1_000),
-            (0.2, 1, 5),
-            (0.3, 3, 10),
-            (0.05, 1, 20),
-            (0.51, 51, 100),
-            (0.67, 67, 100),
-            (0.75, 3, 4),
-            // Integers and unit bounds.
-            (1.0, 1, 1),
-            (0.0, 0, 1),
-            // Finer precision than millionths in a governance threshold.
-            (0.5100001, 5_100_001, 10_000_000),
-        ];
-        for &(input, num, den) in cases {
-            let r = float_to_rational(input);
+    fn every_shipped_genesis_file_loads_to_the_pinned_values() {
+        // (network, magic, epoch length, k, protocol major)
+        for (net, magic, epoch_len, k, major) in [
+            ("mainnet", 764_824_073, 432_000, 2160, 2),
+            ("preprod", 1, 432_000, 2160, 2),
+            ("preview", 2, 86_400, 432, 6),
+        ] {
+            // Byron
+            ByronGenesis::load_with_hash(&path(net, "byron-genesis.json"))
+                .unwrap_or_else(|e| panic!("{net} Byron genesis refused: {e:#}"));
+
+            // Shelley
+            let (shelley, shelley_hash) =
+                ShelleyGenesis::load_with_hash(&path(net, "shelley-genesis.json"))
+                    .unwrap_or_else(|e| panic!("{net} Shelley genesis refused: {e:#}"));
             assert_eq!(
-                (r.numerator, r.denominator),
-                (num, den),
-                "float_to_rational({input}) must be exactly {num}/{den}, got {}/{}",
-                r.numerator,
-                r.denominator
+                shelley_hash.to_hex(),
+                config_hash(net, "ShelleyGenesisHash")
             );
+            assert_eq!(shelley.network_magic, magic, "{net}");
+            assert_eq!(shelley.epoch_length, epoch_len, "{net}");
+            assert_eq!(shelley.security_param, k, "{net}");
+            assert_eq!(shelley.active_slots_coeff, 0.05, "{net}");
+            assert_eq!(shelley.max_lovelace_supply, 45_000_000_000_000_000, "{net}");
+            assert_eq!(shelley.slots_per_k_e_s_period, 129_600, "{net}");
+            assert_eq!(shelley.max_k_e_s_evolutions, 62, "{net}");
+            assert_eq!(shelley.update_quorum, 5, "{net}");
+
+            // Alonzo
+            let (alonzo, alonzo_hash) =
+                AlonzoGenesis::load_with_hash(&path(net, "alonzo-genesis.json"))
+                    .unwrap_or_else(|e| panic!("{net} Alonzo genesis refused: {e:#}"));
+            assert_eq!(alonzo_hash.to_hex(), config_hash(net, "AlonzoGenesisHash"));
+            assert_eq!(
+                alonzo.execution_prices.pr_steps.to_rational(),
+                r(721, 10_000_000),
+                "{net} priceSteps"
+            );
+            assert_eq!(
+                alonzo.execution_prices.pr_mem.to_rational(),
+                r(577, 10_000),
+                "{net} priceMem"
+            );
+
+            // Conway
+            let (conway, conway_hash) =
+                ConwayGenesis::load_with_hash(&path(net, "conway-genesis.json"))
+                    .unwrap_or_else(|e| panic!("{net} Conway genesis refused: {e:#}"));
+            assert_eq!(conway_hash.to_hex(), config_hash(net, "ConwayGenesisHash"));
+
+            // The whole protocol-parameter set startup derives from them.
+            let mut p = ProtocolParameters::mainnet_defaults();
+            shelley.apply_to_protocol_params(&mut p);
+            alonzo.apply_to_protocol_params(&mut p);
+            conway.apply_to_protocol_params(&mut p);
+
+            assert_eq!(p.min_fee_a, 44, "{net}");
+            assert_eq!(p.min_fee_b, 155_381, "{net}");
+            assert_eq!(p.max_block_body_size, 65_536, "{net}");
+            assert_eq!(p.max_tx_size, 16_384, "{net}");
+            assert_eq!(p.max_block_header_size, 1_100, "{net}");
+            assert_eq!(p.key_deposit, Lovelace(2_000_000), "{net}");
+            assert_eq!(p.pool_deposit, Lovelace(500_000_000), "{net}");
+            assert_eq!(p.e_max, 18, "{net}");
+            assert_eq!(p.n_opt, 150, "{net}");
+            assert_eq!(p.min_pool_cost, Lovelace(340_000_000), "{net}");
+            assert_eq!(p.protocol_version_major, major, "{net}");
+            assert_eq!(p.a0, r(3, 10), "{net} a0");
+            assert_eq!(p.rho, r(3, 1000), "{net} rho");
+            assert_eq!(p.tau, r(1, 5), "{net} tau");
+            assert_eq!(p.d, r(1, 1), "{net} d");
+            assert_eq!(p.active_slots_coeff, 0.05, "{net}");
+            assert_eq!(p.dvt_no_confidence, r(67, 100), "{net}");
+            assert_eq!(p.dvt_committee_normal, r(67, 100), "{net}");
+            assert_eq!(p.dvt_committee_no_confidence, r(3, 5), "{net}");
+            assert_eq!(p.dvt_constitution, r(3, 4), "{net}");
+            assert_eq!(p.dvt_hard_fork, r(3, 5), "{net}");
+            assert_eq!(p.dvt_pp_network_group, r(67, 100), "{net}");
+            assert_eq!(p.dvt_pp_economic_group, r(67, 100), "{net}");
+            assert_eq!(p.dvt_pp_technical_group, r(67, 100), "{net}");
+            assert_eq!(p.dvt_pp_gov_group, r(3, 4), "{net}");
+            assert_eq!(p.dvt_treasury_withdrawal, r(67, 100), "{net}");
+            for pvt in [
+                &p.pvt_motion_no_confidence,
+                &p.pvt_committee_normal,
+                &p.pvt_committee_no_confidence,
+                &p.pvt_hard_fork,
+                &p.pvt_pp_security_group,
+            ] {
+                assert_eq!(*pvt, r(51, 100), "{net} pvt");
+            }
+            assert_eq!(p.collateral_percentage, 150, "{net}");
+            assert_eq!(p.max_collateral_inputs, 3, "{net}");
+            assert_eq!(p.max_val_size, 5_000, "{net}");
+            assert_eq!(p.drep_deposit, Lovelace(500_000_000), "{net}");
+            assert_eq!(p.drep_activity, 20, "{net}");
+            assert_eq!(p.gov_action_deposit, Lovelace(100_000_000_000), "{net}");
         }
     }
 
-    /// Every converted value must round-trip to the original decimal.
+    /// A real shipped file with ONE value replaced by one the exact parser refuses must make the
+    /// startup loader fail, naming the field (cardano-node refuses the same genesis).
     #[test]
-    fn conversion_is_lossless_for_genesis_shaped_values() {
-        for input in [0.0000721_f64, 0.0577, 0.003, 0.2, 0.3, 0.05, 0.51, 0.67] {
-            let r = float_to_rational(input);
-            let back = r.numerator as f64 / r.denominator as f64;
+    fn a_real_genesis_file_with_one_non_exact_value_is_refused_by_the_loader() {
+        let dir = tempfile::tempdir().unwrap();
+        let shelley = std::fs::read_to_string(path("mainnet", "shelley-genesis.json")).unwrap();
+        let broken = shelley.replace("\"rho\": 0.003", "\"rho\": 6.777777777777778e66");
+        assert_ne!(shelley, broken, "the fixture edit must apply");
+        let file = dir.path().join("shelley-genesis.json");
+        std::fs::write(&file, broken).unwrap();
+        let err = match ShelleyGenesis::load_with_hash(&file) {
+            Ok(_) => panic!("a Shelley genesis with rho = 6.78e66 loaded"),
+            Err(e) => format!("{e:#}"),
+        };
+        eprintln!("loader refused: {err}");
+        assert!(
+            err.contains("rho"),
+            "the refusal must name the field: {err}"
+        );
+    }
+}
+
+/// Genesis ratios are parsed exactly, as Haskell parses them (cardano-ledger
+/// `95b369053fd32422695a81fb7d5289d6dd35eee2`).
+///
+/// `ShelleyGenesis` reads `activeSlotsCoeff :: PositiveUnitInterval` and, in `protocolParams`,
+/// `a0 :: NonNegativeInterval` and `rho`, `tau`, `decentralisationParam :: UnitInterval`
+/// (`Shelley/Genesis.hs` L311 and `Shelley/PParams.hs` L120-126); `ConwayGenesis` reads fifteen
+/// `UnitInterval` voting thresholds (`Conway/PParams.hs` L305-311, L348-356, L433-446). All go
+/// through `FromJSON (BoundedRatio b Word64)` (`BaseTypes.hs` L438-463): the number is a
+/// `Scientific`, `normalize`d (trailing zeros dropped), refused when negative, when it has more
+/// than 19 decimals ("too precise") or an exponent above 19 ("too big"), then `boundRational`
+/// refuses a reduced term outside `Word64` or a value outside the type's `Bounded` range
+/// (`UnitInterval` `[0, 1]`, `PositiveUnitInterval` `[1 % 10^19, 1]`); the object spelling
+/// `{"numerator", "denominator"}` is accepted too.
+#[cfg(test)]
+mod genesis_rational_exactness_tests {
+    use super::*;
+
+    const PREVIEW_SHELLEY: &str = include_str!("../../../config/preview/shelley-genesis.json");
+    const PREVIEW_CONWAY: &str = include_str!("../../../config/preview/conway-genesis.json");
+
+    fn r(n: u64, d: u64) -> Rational {
+        Rational {
+            numerator: n,
+            denominator: d,
+        }
+    }
+
+    /// Replace the JSON value of `field` (first occurrence at or after `section`) by `value`
+    /// text, verbatim: the file text is never routed through `serde_json::Value`/`f64`.
+    fn set(text: &str, section: &str, field: &str, value: &str) -> String {
+        let start = text.find(section).unwrap_or_else(|| panic!("no {section}"));
+        let key = format!("\"{field}\"");
+        let k = start
+            + text[start..]
+                .find(&key)
+                .unwrap_or_else(|| panic!("no {field}"));
+        let colon = k + text[k..].find(':').unwrap() + 1;
+        let end = colon + text[colon..].find([',', '\n', '}']).unwrap();
+        format!("{} {value}{}", &text[..colon], &text[end..])
+    }
+
+    fn shelley(field: &str, value: &str) -> std::result::Result<ShelleyGenesis, String> {
+        let (section, field) = match field {
+            "activeSlotsCoeff" => ("", field),
+            f => ("\"protocolParams\"", f),
+        };
+        serde_json::from_str(&set(PREVIEW_SHELLEY, section, field, value))
+            .map_err(|e| e.to_string())
+    }
+
+    fn conway(group: &str, field: &str, value: &str) -> std::result::Result<ConwayGenesis, String> {
+        serde_json::from_str(&set(PREVIEW_CONWAY, group, field, value)).map_err(|e| e.to_string())
+    }
+
+    fn applied(g: &ShelleyGenesis) -> ProtocolParameters {
+        let mut p = ProtocolParameters::mainnet_defaults();
+        g.apply_to_protocol_params(&mut p);
+        p
+    }
+
+    /// Values Haskell refuses; each must fail the parse, naming the field.
+    #[test]
+    fn a_value_haskell_refuses_is_refused_naming_the_field() {
+        for (field, value, why) in [
+            // the saturating inputs: 6.78e66 became u64::MAX/10^6 through `as u64`
+            ("rho", "6.777777777777778e66", "too big"),
+            ("rho", "3.33e31", "too big"),
+            ("tau", "1.0e300", "too big"),
+            ("a0", "3.111111111111111e48", "too big"),
+            ("decentralisationParam", "1.6666666666666667e56", "too big"),
+            // negative used to saturate to 0
+            ("a0", "-0.5", "negative"),
+            // more than 19 decimals that does not reduce
+            ("rho", "0.00000000000000000000001", "too precise"),
+            ("rho", "0.12345678901234567890123", "too precise"),
+            // above 1 for a UnitInterval (`fromRatioBoundedRatio`: r > upperBound)
+            ("rho", "1.5", "outside of bounds"),
+            ("tau", "2", "outside of bounds"),
+            (
+                "decentralisationParam",
+                "1.0000000000000000001",
+                "outside of bounds",
+            ),
+            // activeSlotsCoeff is a PositiveUnitInterval: (0, 1]
+            ("activeSlotsCoeff", "0", "outside of bounds"),
+            ("activeSlotsCoeff", "1.5", "outside of bounds"),
+            ("activeSlotsCoeff", "-0.05", "negative"),
+        ] {
+            let err = shelley(field, value)
+                .err()
+                .unwrap_or_else(|| panic!("{field} = {value} must be refused"));
+            assert!(err.contains(why), "{field} = {value}: {err}");
             assert!(
-                (back - input).abs() < f64::EPSILON * input.max(1.0),
-                "{input} round-tripped to {back} via {}/{}",
-                r.numerator,
-                r.denominator
+                err.contains(field),
+                "{field} = {value} must name the field: {err}"
             );
+        }
+        for (group, field) in [
+            ("dRepVotingThresholds", "motionNoConfidence"),
+            ("dRepVotingThresholds", "treasuryWithdrawal"),
+            ("poolVotingThresholds", "ppSecurityGroup"),
+            ("poolVotingThresholds", "hardForkInitiation"),
+        ] {
+            for (value, why) in [
+                ("6.777777777777778e66", "too big"),
+                ("1.01", "outside of bounds"),
+            ] {
+                let err = conway(group, field, value)
+                    .err()
+                    .unwrap_or_else(|| panic!("{group}.{field} = {value} must be refused"));
+                assert!(err.contains(why), "{group}.{field} = {value}: {err}");
+                assert!(err.contains(&format!("{group}.{field}")), "{err}");
+            }
         }
     }
 
+    /// Values Haskell accepts; each must load to exactly the ratio the decimal denotes.
     #[test]
-    fn handles_exponential_notation() {
-        // 7.21e-5 is the same value as 0.0000721.
+    fn a_value_haskell_accepts_loads_exactly() {
+        for (value, want) in [
+            // (a) more than 19 digits that still reduce: `normalize` drops the zeros first
+            ("0.50000000000000000000", r(1, 2)),
+            ("0.30000000000000000000000", r(3, 10)),
+            // (b) exponent notation
+            ("1e-2", r(1, 100)),
+            ("5E-1", r(1, 2)),
+            ("2.5e-1", r(1, 4)),
+            // (c) more than 17 significant digits: an f64 reads these as a different number
+            (
+                "0.1234567890123456789",
+                r(1_234_567_890_123_456_789, 10_000_000_000_000_000_000),
+            ),
+            (
+                "0.9999999999999999999",
+                r(9_999_999_999_999_999_999, 10_000_000_000_000_000_000),
+            ),
+            // the object spelling
+            (r#"{"numerator": 1, "denominator": 3}"#, r(1, 3)),
+            (r#"{"numerator": 2, "denominator": 6}"#, r(1, 3)),
+            // the edges of UnitInterval
+            ("0", r(0, 1)),
+            ("-0", r(0, 1)),
+            ("1", r(1, 1)),
+            ("1.0", r(1, 1)),
+        ] {
+            let g = shelley("rho", value).unwrap_or_else(|e| panic!("rho = {value}: {e}"));
+            assert_eq!(applied(&g).rho, want, "rho = {value}");
+        }
+        // NonNegativeInterval: a0 may exceed 1, up to maxBound
+        let g = shelley("a0", "18446744073709551615").unwrap();
+        assert_eq!(applied(&g).a0, r(u64::MAX, 1));
+        let g = shelley("a0", "1e19").unwrap();
+        assert_eq!(applied(&g).a0, r(10_000_000_000_000_000_000, 1));
+        // PositiveUnitInterval: (0, 1]
+        let g = shelley("activeSlotsCoeff", "1e-19").unwrap();
+        assert_eq!(g.active_slots_coeff, 1e-19);
+        let g = shelley("activeSlotsCoeff", "1").unwrap();
+        assert_eq!(g.active_slots_coeff, 1.0);
+        // Conway thresholds
+        let g = conway(
+            "dRepVotingThresholds",
+            "treasuryWithdrawal",
+            "0.1234567890123456789",
+        )
+        .unwrap();
+        let mut p = ProtocolParameters::mainnet_defaults();
+        g.apply_to_protocol_params(&mut p);
         assert_eq!(
-            decimal_str_to_rational("7.21e-5"),
-            Some(Rational {
-                numerator: 721,
-                denominator: 10_000_000
-            })
-        );
-        assert_eq!(
-            decimal_str_to_rational("5e-1"),
-            Some(Rational {
-                numerator: 1,
-                denominator: 2
-            })
+            p.dvt_treasury_withdrawal,
+            r(1_234_567_890_123_456_789, 10_000_000_000_000_000_000)
         );
     }
 
+    /// The Shelley and Conway fuzz regressions under `fuzz/regressions/genesis_parse` (the real
+    /// preview files with one value replaced), through the real deserialisers.
     #[test]
-    fn rejects_non_numeric_and_negative() {
-        assert_eq!(decimal_str_to_rational("-0.5"), None);
-        assert_eq!(decimal_str_to_rational("abc"), None);
-        assert_eq!(decimal_str_to_rational("0.1.2"), None);
+    fn the_shelley_and_conway_fuzz_regressions_have_haskells_verdicts() {
+        macro_rules! file {
+            ($n:literal) => {
+                include_str!(concat!("../../../fuzz/regressions/genesis_parse/", $n))
+            };
+        }
+        for text in [
+            file!("shelley-rho-saturating.json"),
+            file!("shelley-rho-above-one.json"),
+            file!("shelley-tau-too-precise.json"),
+        ] {
+            assert!(serde_json::from_str::<ShelleyGenesis>(text).is_err());
+        }
+        // `0.30000000000000001` is exact in Haskell (30000000000000001 % 10^17); an f64 reads it
+        // as 0.3. activeSlotsCoeff is consumed as an f64, so only the verdict is pinned here.
+        assert!(serde_json::from_str::<ShelleyGenesis>(file!(
+            "shelley-asc-17-digits-not-f64.json"
+        ))
+        .is_ok());
+        let g: ShelleyGenesis =
+            serde_json::from_str(file!("shelley-a0-19-digits-exact.json")).unwrap();
+        assert_eq!(
+            applied(&g).a0,
+            r(1_234_567_890_123_456_789, 10_000_000_000_000_000_000)
+        );
+        for text in [
+            file!("conway-dvt-saturating.json"),
+            file!("conway-pvt-above-one.json"),
+        ] {
+            assert!(serde_json::from_str::<ConwayGenesis>(text).is_err());
+        }
+        let g: ConwayGenesis =
+            serde_json::from_str(file!("conway-dvt-19-digits-exact.json")).unwrap();
+        let mut p = ProtocolParameters::mainnet_defaults();
+        g.apply_to_protocol_params(&mut p);
+        assert_eq!(p.dvt_committee_normal, r(1, 2));
+    }
+
+    /// The four minimised inputs the nightly `genesis_parse` job crashed on (runs 45984311743,
+    /// 46133283340, 46249387542, 46720873707): a bare number in an execution-price slot that
+    /// does not fit a `Word64` ratio. Haskell's parse fails ("too big"); dugite's must too, on
+    /// the real `AlonzoGenesis` deserialiser. (Fixed earlier by the exact Alonzo price parser;
+    /// pinned here as the regression.)
+    #[test]
+    fn the_nightly_crash_inputs_are_refused_by_the_alonzo_parser() {
+        // the exact bytes libFuzzer saved, as committed under `fuzz/regressions/genesis_parse`
+        let inputs = [
+            include_str!("../../../fuzz/regressions/genesis_parse/crash-ce9c93e4c99b572fe6541ef666a8c74572b94f1c"),
+            include_str!("../../../fuzz/regressions/genesis_parse/crash-73e78c26d07baad83e2a1f1efb961d41294a4977"),
+            include_str!("../../../fuzz/regressions/genesis_parse/crash-836e0b40d5da4e647cb1742b130a53313a5cc683"),
+            include_str!("../../../fuzz/regressions/genesis_parse/crash-60aa9c61ddb8fc5ab86ba94ff498040d496d24d1"),
+        ];
+        for text in inputs {
+            let parsed = serde_json::from_str::<AlonzoGenesis>(text);
+            assert!(
+                parsed.is_err(),
+                "{text:?} must be refused, parsed {:?}",
+                parsed.map(|g| g.execution_prices.pr_steps.to_rational())
+            );
+        }
     }
 }
 
@@ -2678,21 +3086,6 @@ mod tests {
                  will ever seed V3"
             );
         }
-    }
-
-    #[test]
-    fn test_float_to_rational() {
-        let r = float_to_rational(0.3);
-        assert_eq!(r.numerator, 3);
-        assert_eq!(r.denominator, 10);
-
-        let r = float_to_rational(0.05);
-        assert_eq!(r.numerator, 1);
-        assert_eq!(r.denominator, 20);
-
-        let r = float_to_rational(0.003);
-        assert_eq!(r.numerator, 3);
-        assert_eq!(r.denominator, 1000);
     }
 
     #[test]
@@ -3648,10 +4041,10 @@ mod tests {
                 pool_deposit: 500000000,
                 e_max: 18,
                 n_opt: 150,
-                a0: 0.3,
-                rho: 0.003,
-                tau: 0.2,
-                decentralisation_param: 0.5,
+                a0: AlonzoRational::new(3, 10),
+                rho: AlonzoRational::new(3, 1000),
+                tau: AlonzoRational::new(1, 5),
+                decentralisation_param: AlonzoRational::new(1, 2),
                 min_pool_cost: 340000000,
                 min_u_tx_o_value: 1000000,
                 protocol_version: ProtocolVersion { major: 2, minor: 0 },
@@ -3762,10 +4155,10 @@ mod tests {
                 pool_deposit: 500000000,
                 e_max: 18,
                 n_opt: 150,
-                a0: 0.3,
-                rho: 0.003,
-                tau: 0.2,
-                decentralisation_param: 0.0,
+                a0: AlonzoRational::new(3, 10),
+                rho: AlonzoRational::new(3, 1000),
+                tau: AlonzoRational::new(1, 5),
+                decentralisation_param: AlonzoRational::new(0, 1),
                 min_pool_cost: 340000000,
                 min_u_tx_o_value: 1000000,
                 protocol_version: ProtocolVersion { major: 8, minor: 0 },

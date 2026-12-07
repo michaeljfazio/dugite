@@ -11915,16 +11915,8 @@ fn parse_genesis_pool(
     let pool_id = Hash28::from_hex(pool_id_hex).ok()?;
     let vrf_keyhash = Hash32::from_hex(&pool.public_key).ok()?;
 
-    // Convert margin f64 to numerator/denominator
-    let (margin_num, margin_den) = {
-        // Use the same approach as genesis float_to_rational
-        let s = format!("{}", pool.margin);
-        let decimals = s.split('.').nth(1).map(|d| d.len()).unwrap_or(0);
-        let denom = 10u64.pow(decimals as u32);
-        let num = (pool.margin * denom as f64).round() as u64;
-        let g = gcd(num, denom);
-        (num / g, denom / g)
-    };
+    // `margin` is a `UnitInterval`, read exactly (or refused) when the genesis is parsed.
+    let (margin_num, margin_den) = (pool.margin.numerator(), pool.margin.denominator());
 
     let owners: Vec<Hash28> = pool
         .owners
@@ -12002,16 +11994,6 @@ fn parse_genesis_delegation(
     let mut padded = [0u8; 32];
     padded[..28].copy_from_slice(&cred_bytes);
     Some((Hash32::from_bytes(padded), pool_id))
-}
-
-/// Greatest common divisor (for margin rational conversion).
-fn gcd(mut a: u64, mut b: u64) -> u64 {
-    while b != 0 {
-        let t = b;
-        b = a % b;
-        a = t;
-    }
-    a
 }
 
 /// Compute the `BlockNo` of the block we are about to forge given the
@@ -13506,6 +13488,8 @@ mod fork_reselect_tests;
 mod gap_bridge_tests;
 #[cfg(test)]
 mod genesis_extra_config_tests;
+#[cfg(test)]
+mod genesis_pool_margin_tests;
 #[cfg(test)]
 mod genesis_ptr_stake_tests;
 #[cfg(test)]

@@ -1,0 +1,61 @@
+//! A genesis staking pool's `margin` is a `UnitInterval` (`ppMargin`), read exactly as Haskell
+//! reads it (`Scientific` -> `Rational` -> `boundRational`, cardano-ledger `95b369053fd3`
+//! `BaseTypes.hs` L438-463) and handed to pool registration through `parse_genesis_pool`.
+//!
+//! It used to be an `f64` converted with `10u64.pow(decimals)` and `(margin * denom).round() as
+//! u64`: the power wraps in release and panics in debug from 20 decimals, and the saturating
+//! cast turned a negative margin into 0 and a value above `u64::MAX / denom` into a wrong one.
+
+use super::parse_genesis_pool;
+use crate::genesis::ShelleyGenesisPool;
+
+const POOL: &str = "00000000000000000000000000000000000000000000000000000001";
+const VRF: &str = "62d546a35e1be66a2b06e29558ef33f4222f1c466adbb59b52d800964d4e60ec";
+
+fn pool(margin: &str) -> Result<ShelleyGenesisPool, String> {
+    serde_json::from_str(&format!(
+        r#"{{ "cost": 340000000, "margin": {margin}, "metadata": null, "owners": [],
+            "pledge": 1, "publicKey": "{VRF}", "relays": [],
+            "rewardAccount": {{ "credential": {{ "keyHash": "00000000000000000000000000000099" }},
+                                "network": "Testnet" }} }}"#
+    ))
+    .map_err(|e| e.to_string())
+}
+
+fn registered_margin(margin: &str) -> (u64, u64) {
+    let p = pool(margin).unwrap_or_else(|e| panic!("margin {margin}: {e}"));
+    let reg = parse_genesis_pool(POOL, &p).expect("pool registers");
+    (reg.margin_numerator, reg.margin_denominator)
+}
+
+#[test]
+fn a_margin_haskell_accepts_registers_exactly() {
+    assert_eq!(registered_margin("0.02"), (1, 50));
+    assert_eq!(registered_margin("0"), (0, 1));
+    assert_eq!(registered_margin("1"), (1, 1));
+    assert_eq!(registered_margin("1e-2"), (1, 100));
+    assert_eq!(registered_margin("0.50000000000000000000"), (1, 2));
+    // 19 decimals: an f64 cannot hold this and the old conversion wrapped `10^19` arithmetic
+    assert_eq!(
+        registered_margin("0.1234567890123456789"),
+        (1_234_567_890_123_456_789, 10_000_000_000_000_000_000)
+    );
+}
+
+#[test]
+fn a_margin_haskell_refuses_is_refused_when_the_genesis_is_parsed() {
+    for (value, why) in [
+        ("-0.5", "negative"),
+        ("1.5", "outside of bounds"),
+        ("6.777777777777778e66", "too big"),
+        // 20 decimals: `10u64.pow(20)` panics in debug and wraps in release
+        ("0.00000000000000000001", "too precise"),
+        ("0.12345678901234567890123", "too precise"),
+    ] {
+        let err = pool(value)
+            .err()
+            .unwrap_or_else(|| panic!("margin {value} must be refused"));
+        assert!(err.contains(why), "{value}: {err}");
+        assert!(err.contains("margin"), "{value} must name the field: {err}");
+    }
+}
