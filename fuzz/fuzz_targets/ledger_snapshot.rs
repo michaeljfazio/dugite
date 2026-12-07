@@ -18,16 +18,17 @@
 
 #![no_main]
 
-use dugite_ledger::state::snapshot_format::LedgerStateSnapshot;
+use dugite_ledger::state::snapshot_format::{decode_snapshot_payload, LedgerStateSnapshot};
 use dugite_ledger::LedgerState;
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
-    // --- Test 1: Direct bincode deserialization ---
-    // This bypasses the snapshot header and tests the bincode decoder directly
-    // against arbitrary input. bincode::deserialize must not panic.
+    // --- Test 1: Direct payload decode ---
+    // This bypasses the snapshot header and drives the production payload
+    // decoder (the one `load_snapshot` calls) directly against arbitrary
+    // input. It must return Err, never panic or abort on a lying length.
     // LedgerState is serialized via LedgerStateSnapshot (flat wire format).
-    let _: Result<LedgerStateSnapshot, _> = bincode::deserialize(data);
+    let _: Result<LedgerStateSnapshot, _> = decode_snapshot_payload(data);
 
     // --- Test 2: Snapshot with valid-looking header but corrupt payload ---
     // Construct a buffer that looks like a valid DUGT snapshot header

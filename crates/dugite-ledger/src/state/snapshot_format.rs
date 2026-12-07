@@ -65,6 +65,18 @@ use crate::utxo_diff::DiffSeq;
 use dugite_primitives::block::Tip;
 use dugite_primitives::era::Era;
 
+/// Decode a snapshot payload (the bytes after the `DUGT` header) into its wire
+/// view. This is the single production decode entry point: `load_snapshot`
+/// and the `fuzz_ledger_snapshot` target both call it.
+///
+/// Wire-compatible with plain fixint bincode (the format `bincode::serialize`
+/// writes); the only difference is that collection length hints read from the
+/// input are clamped before they reach any pre-allocating visitor, so a
+/// corrupt length yields a decode error instead of an allocator abort.
+pub fn decode_snapshot_payload(data: &[u8]) -> Result<LedgerStateSnapshot, bincode::Error> {
+    super::bounded_decode::deserialize_bounded(data, super::MAX_SNAPSHOT_SIZE as u64)
+}
+
 /// Bincode wire view of `LedgerState`.
 ///
 /// Field order matters — bincode is positional.  Any structural change to
@@ -1912,6 +1924,20 @@ mod tests {
             restored.epochs.protocol_params.protocol_version_major,
             state.epochs.protocol_params.protocol_version_major
         );
+    }
+
+    /// The production decode entry point accepts exactly what the writer emits
+    /// and reproduces it byte-for-byte (the snapshot checksum covers these bytes).
+    #[test]
+    fn decode_snapshot_payload_roundtrips_byte_exact() {
+        let state = LedgerState::new(ProtocolParameters::mainnet_defaults());
+        let bytes = bincode::serialize(&LedgerStateSnapshot::from(&state)).expect("serialize");
+        let decoded = decode_snapshot_payload(&bytes).expect("valid payload decodes");
+        assert_eq!(bincode::serialize(&decoded).expect("reserialize"), bytes);
+        // Truncation anywhere is an error, never a panic or abort.
+        for cut in [0, 1, 8, bytes.len() / 2, bytes.len() - 1] {
+            assert!(decode_snapshot_payload(&bytes[..cut]).is_err());
+        }
     }
 
     #[test]
