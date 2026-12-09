@@ -176,6 +176,87 @@ async fn live_substituted_body_is_removed_durably_and_the_honest_copy_applies() 
     assert_eq!(h.chain_db_tip_point().await, h.ledger_tip_point().await);
 }
 
+/// The diagnostic recorded for a rejected body tells the honest bytes from the
+/// substituted ones: same length class, four components, and a differing
+/// digest for the component that was swapped. This is what lets a recurrence be
+/// diffed against the honest copy of the block.
+#[tokio::test(flavor = "multi_thread")]
+async fn body_mismatch_diagnostic_distinguishes_honest_and_substituted_bytes() {
+    let mut h = Harness::new_with(PV, 40, dugite_storage::StorageConfig::default()).await;
+    let parent = h.bootstrap(Era::Conway, PV).await;
+    let (_, honest, bad) = honest_and_substituted(&mut h, parent, 2).await;
+
+    let good = super::BodyMismatchDiag::capture(&honest);
+    let bad_diag = super::BodyMismatchDiag::capture(&bad);
+    assert_eq!(good.components.split(',').count(), 4, "{}", good.components);
+    assert_eq!(bad_diag.components.split(',').count(), 4);
+    assert_ne!(good.raw_digest, bad_diag.raw_digest);
+    assert_ne!(good.components, bad_diag.components);
+    assert_eq!(good.raw_len, honest.len());
+    assert_eq!(
+        super::BodyMismatchDiag::capture(&[0xff, 0x00]).components,
+        "unsegmentable"
+    );
+}
+
+/// The rejected-body dump is fed by peers, so its disk use is bounded: a
+/// repeat of one block hash rewrites its file, at most
+/// `BODY_MISMATCH_MAX_DUMPS` distinct files are written, and a body over
+/// `BODY_MISMATCH_MAX_DUMP_BYTES` is not written at all.
+#[test]
+fn body_mismatch_dump_is_bounded_in_count_and_size() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = tempfile::tempdir().unwrap();
+    let written = AtomicUsize::new(0);
+    let max = super::BODY_MISMATCH_MAX_DUMPS;
+    let hash_of = |i: usize| {
+        let mut b = [0u8; 32];
+        b[..8].copy_from_slice(&(i as u64).to_be_bytes());
+        Hash32::from_bytes(b)
+    };
+    let dump = |i: usize, raw: &[u8]| {
+        super::BodyMismatchDiag::dump_bounded(dir.path(), raw, &hash_of(i), &written)
+    };
+    let files = || std::fs::read_dir(dir.path()).unwrap().count();
+
+    // A body over the size limit is refused and takes no slot.
+    let too_big = vec![0u8; super::BODY_MISMATCH_MAX_DUMP_BYTES + 1];
+    assert!(dump(0, &too_big).is_none());
+    assert_eq!(files(), 0);
+    assert_eq!(written.load(Ordering::Relaxed), 0);
+
+    // The first block hash, written twice, is one file and one slot.
+    assert!(dump(0, &[1, 2, 3]).is_some());
+    assert!(dump(0, &[4, 5, 6]).is_some());
+    assert_eq!(files(), 1);
+    assert_eq!(
+        std::fs::read(
+            dir.path()
+                .join(format!("body_mismatch_{}.cbor", hash_of(0).to_hex()))
+        )
+        .unwrap(),
+        vec![4, 5, 6]
+    );
+
+    // Distinct hashes fill the remaining slots, then every further one is refused.
+    for i in 1..max {
+        assert!(dump(i, &[0xab]).is_some(), "dump {i} of {max} refused");
+    }
+    assert_eq!(files(), max);
+    for i in max..max + 100 {
+        assert!(
+            dump(i, &[0xab]).is_none(),
+            "dump {i} past the limit {max} written"
+        );
+    }
+    assert_eq!(files(), max);
+    // The counter stays pinned at the limit, so it cannot wrap.
+    assert_eq!(written.load(Ordering::Relaxed), max);
+    // An already-dumped hash can still be refreshed after the limit is reached.
+    assert!(dump(0, &[7]).is_some());
+    assert_eq!(files(), max);
+}
+
 /// The call site that decides blacklisting: a BOUND body that fails the
 /// ledger is cached as invalid; the same block with no raw bytes (its body
 /// unchecked) is dropped without caching. Pins `body_bound_to_header` as the
