@@ -358,7 +358,7 @@ pub fn account_balance_interval(bytes: &[u8]) -> Res<AccountBalanceInterval> {
     whole(bytes, conway::decode_account_balance_interval)
 }
 
-pub fn account_balance_intervals(bytes: &[u8]) -> Res<Vec<(Credential, AccountBalanceInterval)>> {
+pub fn account_balance_intervals(bytes: &[u8]) -> Res<Vec<(Vec<u8>, AccountBalanceInterval)>> {
     whole(bytes, |r| {
         let v = conway::decode_account_balance_intervals(r)?;
         helpers::require_non_empty(v.is_empty(), "AccountBalanceIntervals")?;

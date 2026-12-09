@@ -1025,6 +1025,20 @@ fn into_ledger_ordered_map<V>(pairs: Vec<(Credential, V)>) -> Vec<(Credential, V
     out
 }
 
+/// A Haskell `Map AccountAddress v` as dugite holds it: each key once (the first value wins),
+/// in the order the encoder writes and the decoder returns, which is `Ord AccountAddress`
+/// (network, then credential with script before key, then hash).
+fn into_ledger_ordered_accounts<V>(pairs: Vec<(Vec<u8>, V)>) -> Vec<(Vec<u8>, V)> {
+    let mut out: Vec<(Vec<u8>, V)> = Vec::new();
+    for (k, v) in pairs {
+        if !out.iter().any(|(seen, _)| *seen == k) {
+            out.push((k, v));
+        }
+    }
+    out.sort_by(|a, b| dugite_primitives::redeemer_order::cmp_reward_account_ledger(&a.0, &b.0));
+    out
+}
+
 /// Binary GCD, matching the reduction `Reader::read_rational` applies.
 fn gcd(a: u64, b: u64) -> u64 {
     let (mut a, mut b) = (a, b);
@@ -1606,7 +1620,7 @@ impl Gen<'_> {
 
         // ── Dijkstra-only body fields (keys 23, 25, 26 and the key-14 guards)
         let mut sub_txs: Vec<SubTransaction> = Vec::new();
-        let mut balance_intervals: Vec<(Credential, AccountBalanceInterval)> = Vec::new();
+        let mut balance_intervals: Vec<(Vec<u8>, AccountBalanceInterval)> = Vec::new();
         let mut direct_deposits: BTreeMap<Vec<u8>, Lovelace> = BTreeMap::new();
         let mut guard_set: Vec<Credential> = Vec::new();
         if dijkstra {
@@ -1646,11 +1660,13 @@ impl Gen<'_> {
                     1 => (None, Some(self.lovelace())),
                     _ => (Some(self.lovelace()), Some(self.lovelace())),
                 };
-                balance_intervals
-                    .push((self.credential(), AccountBalanceInterval { lower, upper }));
+                balance_intervals.push((
+                    self.reward_account(),
+                    AccountBalanceInterval { lower, upper },
+                ));
             }
-            // A Haskell `Map`: unique keys, ledger order.
-            balance_intervals = into_ledger_ordered_map(balance_intervals);
+            // A Haskell `Map AccountAddress _`: unique keys, ledger order.
+            balance_intervals = into_ledger_ordered_accounts(balance_intervals);
 
             let n = self.collection_len(8);
             for _ in 0..n {
@@ -2219,7 +2235,7 @@ impl Gen<'_> {
             voting_procedures.insert(voter, inner);
         }
 
-        let mut balance_intervals: Vec<(Credential, AccountBalanceInterval)> = Vec::new();
+        let mut balance_intervals: Vec<(Vec<u8>, AccountBalanceInterval)> = Vec::new();
         for _ in 0..balance_interval_count {
             // At least one bound MUST be Some — the decoder rejects
             // `[null, null]`, so generating it would be a false positive.
@@ -2228,10 +2244,13 @@ impl Gen<'_> {
                 1 => (None, Some(self.lovelace())),
                 _ => (Some(self.lovelace()), Some(self.lovelace())),
             };
-            balance_intervals.push((self.credential(), AccountBalanceInterval { lower, upper }));
+            balance_intervals.push((
+                self.reward_account(),
+                AccountBalanceInterval { lower, upper },
+            ));
         }
-        // A Haskell `Map`: unique keys, ledger order.
-        balance_intervals = into_ledger_ordered_map(balance_intervals);
+        // A Haskell `Map AccountAddress _`: unique keys, ledger order.
+        balance_intervals = into_ledger_ordered_accounts(balance_intervals);
 
         let mut direct_deposits: BTreeMap<Vec<u8>, Lovelace> = BTreeMap::new();
         for _ in 0..direct_deposit_count {

@@ -2201,7 +2201,7 @@ fn check_guard_witnesses(
 /// Mirrors the Dijkstra UTXO rule predicate `AccountBalanceOutOfRange` in
 /// `Cardano.Ledger.Dijkstra.Rules.Utxo`:
 ///
-///   - **Lookup**: each entry is keyed by a stake [`Credential`]. The current
+///   - **Lookup**: each entry is keyed by an `AccountAddress` (raw bytes). The current
 ///     account balance is read from `CertSubState::reward_accounts`, which
 ///     is keyed by the typed `Hash32` form (`Credential::to_typed_hash32`).
 ///     Unregistered accounts (no entry in `reward_accounts`) are treated as
@@ -2225,8 +2225,17 @@ fn check_account_balance_intervals(
 ) -> Result<(), LedgerError> {
     use dugite_primitives::value::Lovelace;
 
-    for (cred, interval) in &tx.body.account_balance_intervals {
-        let key = cred.to_typed_hash32();
+    for (acct, interval) in &tx.body.account_balance_intervals {
+        // The key is the raw `AccountAddress` bytes, parsed by the one Dijkstra
+        // account reader (exactly 29 bytes, header E0/E1/F0/F1) like withdrawals
+        // and direct deposits. The decoder only admits such keys, so a failure
+        // here means an in-memory construction that Haskell cannot represent.
+        let key = reward_account_bytes_to_typed_hash32(acct).ok_or_else(|| {
+            LedgerError::InvalidTransaction(format!(
+                "account_balance_intervals: key is not an account address ({} bytes)",
+                acct.len()
+            ))
+        })?;
         // Unregistered accounts == 0 balance, mirroring upstream's
         // `validateBatchWithdrawals` ("Unregistered accounts are treated
         // as having 0 balance").
@@ -4619,7 +4628,12 @@ mod tests {
                 inputs: vec![make_input(0xE0, 0)],
                 outputs: vec![make_output(addr.clone(), 5_000_000)],
                 account_balance_intervals: vec![(
-                    bal_cred,
+                    {
+                        // Raw `AccountAddress`: testnet key-hash account.
+                        let mut a = vec![0xE0];
+                        a.extend_from_slice(&[0x60; 28]);
+                        a
+                    },
                     dugite_primitives::transaction::AccountBalanceInterval::closed_open(
                         Lovelace(100),
                         Lovelace(200),
@@ -5174,7 +5188,20 @@ mod tests {
                         treasury_value: None,
                         donation: None,
                         sub_transactions: vec![],
-                        account_balance_intervals: intervals,
+                        account_balance_intervals: intervals
+                            .into_iter()
+                            .map(|(c, i)| {
+                                // Raw `AccountAddress` bytes: testnet account header
+                                // 0xE0 (key) / 0xF0 (script) then the 28-byte hash.
+                                let (hdr, h) = match &c {
+                                    Credential::VerificationKey(h) => (0xE0u8, h),
+                                    Credential::Script(h) => (0xF0u8, h),
+                                };
+                                let mut a = vec![hdr];
+                                a.extend_from_slice(h.as_bytes());
+                                (a, i)
+                            })
+                            .collect(),
                         direct_deposits: BTreeMap::new(),
                         guards: Vec::new(),
                     },
