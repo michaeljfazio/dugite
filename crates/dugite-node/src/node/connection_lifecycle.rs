@@ -318,36 +318,45 @@ pub(crate) fn admit_n2n_tx(
         }
         let era_id = tagged_era;
 
-        // Phase-1 + Phase-2 validation via LedgerTxValidator. The mempool's Phase-2
-        // generation is read BEFORE the validator reads the ledger, so an insert after a
-        // basis change is refused (see `Mempool::add_tx_at_generation`).
-        let stamp = validator.admission_stamp();
-        if let Err(e) = validator.validate_tx(era_id, tx_bytes) {
-            debug!(
-                %addr,
-                tx_hash = %tx.hash.to_hex(),
-                reason = ?e,
-                "N2N tx rejected by validator"
-            );
-            tx_metrics
-                .transactions_rejected
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return TxAdmission::Rejected;
-        }
-
-        // Key the mempool on the verified canonical hash
-        // (== attested txid) rather than trusting the wire.
-        let hash = tx.hash;
-        if super::serve::admit_validated(tx_mempool, hash, tx, size_bytes, stamp).is_ok() {
-            tx_metrics
-                .transactions_validated
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            TxAdmission::Accepted
-        } else {
-            tx_metrics
-                .transactions_rejected
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            TxAdmission::Rejected
+        // Phase-1 + Phase-2 validation via LedgerTxValidator, then the insert, keyed on the
+        // verified canonical hash (== attested txid) rather than the wire. The mempool's
+        // Phase-2 generation is read BEFORE each validation, and a validation the basis
+        // overtook is run again (`serve::validate_then_admit`).
+        match super::serve::validate_then_admit(
+            validator, tx_mempool, era_id, tx_bytes, &tx, size_bytes,
+        ) {
+            Err(e) => {
+                debug!(
+                    %addr,
+                    tx_hash = %tx.hash.to_hex(),
+                    reason = ?e,
+                    "N2N tx rejected by validator"
+                );
+                tx_metrics
+                    .transactions_rejected
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                TxAdmission::Rejected
+            }
+            Ok(Ok(_)) => {
+                tx_metrics
+                    .transactions_validated
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                TxAdmission::Accepted
+            }
+            Ok(Err(e)) => {
+                if matches!(e, dugite_mempool::MempoolError::StaleBasis { .. }) {
+                    debug!(
+                        %addr,
+                        tx_hash = %tx.hash.to_hex(),
+                        "N2N tx not admitted: the Phase-2 basis kept changing under validation \
+                         — the peer may announce it again"
+                    );
+                }
+                tx_metrics
+                    .transactions_rejected
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                TxAdmission::Rejected
+            }
         }
     }
 }
@@ -8844,6 +8853,71 @@ mod blockfetch_leftover_tests {
                 vec![u16::from(era_id)],
                 "{vector}: the validator is asked about the wire era"
             );
+        }
+    }
+
+    /// A validator that advances the mempool's Phase-2 generation WHILE it validates (the
+    /// boundary block landing mid-validation) for its first `advance_first` calls.
+    struct AdvancesWhileValidating {
+        mempool: std::sync::Arc<Mempool>,
+        validations: std::sync::atomic::AtomicUsize,
+        advance_first: usize,
+    }
+    impl TxValidator for AdvancesWhileValidating {
+        fn admission_stamp(&self) -> Option<u64> {
+            Some(self.mempool.phase2_generation())
+        }
+        fn validate_tx(
+            &self,
+            _era_id: u16,
+            _tx_bytes: &[u8],
+        ) -> Result<(), dugite_network::TxValidationError> {
+            use std::sync::atomic::Ordering::SeqCst;
+            if self.validations.fetch_add(1, SeqCst) < self.advance_first {
+                self.mempool.advance_phase2_generation();
+            }
+            Ok(())
+        }
+    }
+
+    /// N2N admission reads the generation BEFORE it validates: a basis change that lands during
+    /// the validation makes the insert stale, and the tx is validated again, not refused.
+    /// Reading the stamp after `validate_tx` would see the new generation, insert at once, and
+    /// validate once. A basis that never settles is bounded.
+    #[test]
+    fn an_n2n_tx_overtaken_by_a_basis_change_is_validated_again() {
+        use dugite_network::TxAdmission;
+        let addr: SocketAddr = "127.0.0.1:3001".parse().unwrap();
+        let block = dugite_serialization::decode_block(&fixture("test_vectors/conway.hex"))
+            .expect("fixture");
+        let tx = block.transactions.first().expect("a tx");
+        let exact = tx.raw_cbor.clone().expect("tx bytes");
+        let hash = *tx.hash.as_bytes();
+        for (advance_first, want, validations) in [
+            (1, TxAdmission::Accepted, 2),
+            (
+                usize::MAX,
+                TxAdmission::Rejected,
+                1 + dugite_network::MAX_STALE_BASIS_RETRIES,
+            ),
+        ] {
+            let mempool =
+                std::sync::Arc::new(Mempool::new(dugite_mempool::MempoolConfig::default()));
+            let metrics = NodeMetrics::new();
+            let v = AdvancesWhileValidating {
+                mempool: mempool.clone(),
+                validations: Default::default(),
+                advance_first,
+            };
+            assert_eq!(
+                admit_n2n_tx(addr, 6, hash, &exact, &mempool, &metrics, &v),
+                want
+            );
+            assert_eq!(
+                v.validations.load(std::sync::atomic::Ordering::SeqCst),
+                validations
+            );
+            assert_eq!(mempool.contains(&tx.hash), want == TxAdmission::Accepted);
         }
     }
 

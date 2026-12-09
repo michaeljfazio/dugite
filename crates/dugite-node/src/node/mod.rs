@@ -10733,34 +10733,36 @@ impl Node {
             // can send MsgRejectTx if the mempool fails to admit the transaction
             // after successful Phase-1/Phase-2 validation. This prevents the
             // protocol violation of sending MsgAcceptTx for an un-admitted tx.
-            let on_accepted =
-                |era_id: u16, tx_bytes: Vec<u8>, stamp: Option<u64>| -> Result<(), String> {
-                    // Admit EXACTLY the object the validator judged: the tx decoded in the era
-                    // `matchTx` applies it in (see `serve::admit_n2c_tx`).
-                    let admitted = serve::admit_n2c_tx(
-                        lts_validator.as_ref(),
-                        &lts_mempool,
-                        era_id,
-                        &tx_bytes,
-                        stamp,
-                    );
-                    match admitted {
-                        Ok(tx_hash) => {
-                            debug!("N2C tx accepted, added to mempool: {}", tx_hash);
-                            // Update mempool metrics immediately
-                            lts_metrics.set_mempool_count(lts_mempool.len() as u64);
-                            lts_metrics.mempool_bytes.store(
-                                lts_mempool.total_bytes() as u64,
-                                std::sync::atomic::Ordering::Relaxed,
-                            );
-                            Ok(())
-                        }
-                        Err(e) => {
-                            debug!("N2C tx accepted but mempool admission failed: {e}");
-                            Err(e)
-                        }
+            let on_accepted = |era_id: u16,
+                               tx_bytes: Vec<u8>,
+                               stamp: Option<u64>|
+             -> Result<(), dugite_network::AdmitError> {
+                // Admit EXACTLY the object the validator judged: the tx decoded in the era
+                // `matchTx` applies it in (see `serve::admit_n2c_tx`).
+                let admitted = serve::admit_n2c_tx(
+                    lts_validator.as_ref(),
+                    &lts_mempool,
+                    era_id,
+                    &tx_bytes,
+                    stamp,
+                );
+                match admitted {
+                    Ok(tx_hash) => {
+                        debug!("N2C tx accepted, added to mempool: {}", tx_hash);
+                        // Update mempool metrics immediately
+                        lts_metrics.set_mempool_count(lts_mempool.len() as u64);
+                        lts_metrics.mempool_bytes.store(
+                            lts_mempool.total_bytes() as u64,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                        Ok(())
                     }
-                };
+                    Err(e) => {
+                        debug!("N2C tx accepted but mempool admission failed: {e}");
+                        Err(e)
+                    }
+                }
+            };
             match protocol::local_tx_submission::server::LocalTxSubmissionServer::run(
                 &mut tx_ch,
                 lts_validator.as_ref(),
@@ -17931,22 +17933,26 @@ mod phase2_basis_tests {
         assert!(record_phase2_basis(&mut recorded, &params(10, None)));
     }
 
-    /// After a rollback revalidation the recorded basis is the ROLLED-BACK ledger's: the next
-    /// forward block that crosses the boundary again is stale, and one that does not is not.
+    /// A rollback forgets the basis (it does NOT record the rolled-back ledger's): the next
+    /// block, whichever basis it stands on, is stale once, and then it settles.
     #[test]
-    fn a_rollback_across_a_boundary_records_the_rolled_back_basis() {
+    fn a_rollback_forgets_the_basis_whatever_the_next_block_stands_on() {
+        let pool = dugite_mempool::Mempool::new(dugite_mempool::MempoolConfig::default());
         let (old, new) = (params(9, None), params(10, None));
-        let mut recorded = None;
-        record_phase2_basis(&mut recorded, &new); // forward over the boundary
-        record_phase2_basis(&mut recorded, &old); // the rollback's revalidation records `old`
-        assert!(
-            record_phase2_basis(&mut recorded, &new),
-            "forward again: stale"
-        );
-        assert!(
-            !record_phase2_basis(&mut recorded, &new),
-            "and then settled"
-        );
+        for next in [&old, &new] {
+            let mut recorded = None;
+            super::observe_phase2_basis(&mut recorded, &pool, &new); // forward over the boundary
+            super::forget_phase2_basis(&mut recorded, &pool); // rolled back
+            assert!(recorded.is_none());
+            assert!(
+                super::observe_phase2_basis(&mut recorded, &pool, next),
+                "the next block re-runs Phase-2"
+            );
+            assert!(
+                !super::observe_phase2_basis(&mut recorded, &pool, next),
+                "settled"
+            );
+        }
     }
 
     /// The wiring, pinned at the source: the post-block revalidation records the basis BEFORE
