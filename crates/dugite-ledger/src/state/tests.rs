@@ -5283,6 +5283,57 @@ fn test_block_capacity_after_tick_ppup_quorum_met() {
 }
 
 #[test]
+fn protocol_params_after_tick_is_the_boundary_adopted_set() {
+    // Pre-Conway: the PPUP quorum fold, applied to the whole parameter set.
+    let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
+    state.era = Era::Babbage;
+    state.update_quorum = 1;
+    state.epoch = EpochNo(4);
+    let old_fee = state.epochs.protocol_params.min_fee_a;
+    let ppu = ProtocolParamUpdate {
+        min_fee_a: Some(old_fee + 7),
+        ..Default::default()
+    };
+    state
+        .epochs
+        .pending_pp_updates
+        .entry(EpochNo(4))
+        .or_default()
+        .push((Hash32::from_bytes([1u8; 32]), ppu));
+    let in_epoch = state.first_slot_of_epoch(4);
+    let next_epoch = state.first_slot_of_epoch(5);
+    assert_eq!(
+        state.protocol_params_after_tick(in_epoch).min_fee_a,
+        old_fee
+    );
+    assert_eq!(
+        state.protocol_params_after_tick(next_epoch).min_fee_a,
+        old_fee + 7
+    );
+
+    // Conway: the queued Definite update.
+    let mut conway = LedgerState::new(ProtocolParameters::mainnet_defaults());
+    conway.era = Era::Conway;
+    conway.epoch = EpochNo(4);
+    let mut queued = ProtocolParameters::mainnet_defaults();
+    queued.min_fee_a = old_fee + 9;
+    std::sync::Arc::make_mut(&mut conway.gov.governance).future_pparams =
+        crate::state::FuturePParams::DefinitePParamsUpdate(Box::new(queued));
+    assert_eq!(
+        conway
+            .protocol_params_after_tick(conway.first_slot_of_epoch(4))
+            .min_fee_a,
+        old_fee
+    );
+    assert_eq!(
+        conway
+            .protocol_params_after_tick(conway.first_slot_of_epoch(5))
+            .min_fee_a,
+        old_fee + 9
+    );
+}
+
+#[test]
 fn test_prev_action_as_expected_none_chain() {
     let governance = GovernanceState::default();
     // Proposals with prev_action_id=None should pass when no actions have been enacted

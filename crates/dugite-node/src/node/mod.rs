@@ -20,6 +20,7 @@
 #[allow(dead_code)]
 pub(crate) mod connection_lifecycle;
 pub(crate) mod epoch;
+pub(crate) mod forge_snapshot;
 // #1057: the on-disk marker that makes a restart recover a genesis-divergent node.
 pub(crate) mod ledger_view;
 pub(crate) mod n2c_query;
@@ -10473,37 +10474,28 @@ impl Node {
                         return false;
                     }
                 }
-                let tx_size = tx.raw_cbor.as_ref().map(|b| b.len() as u64).unwrap_or(0);
                 // The MEMPOOL rule is re-run on revalidation too (`Conway.hs:57`,
                 // `defaultReapplyValidatedTx @"MEMPOOL"`; its unelected-voter check is not
-                // `lblStatic`): a member dropped from the committee takes their waiting vote
-                // with them.
-                if dugite_tx_admission::mempool_only_refusal(
-                    tx,
-                    &ctx,
-                    ls.epochs.protocol_params.protocol_version_major,
-                    &utxo_view,
-                )
-                .is_some()
-                {
-                    tracing::info!(
-                        tx_hash = %tx.hash,
-                        "Mempool: vote by an unelected committee member — evicting"
-                    );
-                    return false;
-                }
-                match dugite_ledger::validation::reapply_tx_for_mempool_with_phase2(
+                // `lblStatic`), then every state-dependent predicate: the one verdict the
+                // forge-time snapshot uses as well (`forge_snapshot::pooled_tx_verdict`).
+                match forge_snapshot::pooled_tx_verdict(
                     tx,
                     &utxo_view,
                     &ls.epochs.protocol_params,
                     tip_slot.0,
-                    tx_size,
-                    Some(&slot_config),
-                    ctx.clone(),
+                    &slot_config,
+                    &ctx,
                     rerun_phase2,
                 ) {
                     Ok(()) => true,
-                    Err(errors) => {
+                    Err(forge_snapshot::PooledTxRefusal::UnelectedCommitteeVoter) => {
+                        tracing::info!(
+                            tx_hash = %tx.hash,
+                            "Mempool: vote by an unelected committee member — evicting"
+                        );
+                        false
+                    }
+                    Err(forge_snapshot::PooledTxRefusal::Invalid(errors)) => {
                         tracing::info!(
                             tx_hash = %tx.hash,
                             ?errors,
@@ -13007,19 +12999,42 @@ impl Node {
         let (max_block_body_size, max_block_ex_mem, max_block_ex_steps) =
             ls.block_capacity_after_tick(next_slot.0);
         let current_era = ls.era_at_slot_after_tick(next_slot.0);
+        // The pool as `implGetSnapshotFor` hands it to the forger: revalidated against the
+        // ledger ticked to the forging slot (#1623). The ledger read lock is held across the
+        // revalidation (as the post-block sweep holds it) and released before forging.
+        let slot_config = {
+            let mut sc = ls.slot_config;
+            let eh = self.era_history.read().await;
+            // Keyed on the LEDGER TIP, as the post-block sweep keys it on the block it applied.
+            let tip =
+                dugite_primitives::time::SlotNo(ls.tip.point.slot().map(|s| s.0).unwrap_or(0));
+            if let Some(h) = eh.safe_zone_horizon_slot(tip) {
+                sc.safe_zone_horizon_slot = Some(h);
+            }
+            sc
+        };
+        let recorded_basis = self
+            .mempool_phase2_basis
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let transactions = forge_snapshot::forge_snapshot(
+            &self.mempool,
+            &ls,
+            &slot_config,
+            next_slot,
+            recorded_basis.as_ref(),
+            500,
+            max_block_body_size as usize,
+            max_block_ex_mem,
+            max_block_ex_steps,
+        );
         drop(ls);
         // Pass `next_slot` so the mempool excludes TTL-expired txs from the
         // forged block. Including a tx with `ttl < forge_slot` produces a
         // block that fails Phase-1 validation on every conforming peer (this
         // was the proximate cause of forged block c777daed... being rejected
         // by the preview network on 2026-04-27).
-        let transactions = self.mempool.get_txs_for_block_with_ex_units_at(
-            500,
-            max_block_body_size as usize,
-            max_block_ex_mem,
-            max_block_ex_steps,
-            Some(next_slot),
-        );
         debug!(
             target: "forge",
             slot = next_slot.0,
