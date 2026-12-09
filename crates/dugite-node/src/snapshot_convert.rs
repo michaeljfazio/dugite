@@ -19,15 +19,15 @@
 //! dugite asserts it via the round-trip equivalence test
 //! `convert_roundtrip_mem_lsm_mem_preserves_utxo_set` (below).
 //!
-//! The source is read through `UtxoStore::open_from_snapshot(.., "slot-<S>")`
-//! (or the fixed-name `ledger` snapshot of an earlier build), which opens the
-//! consistent point-in-time LSM snapshot (hard-linked SSTs). That open takes
-//! the store's session lock, so it fails with a locked-database error while a
-//! node holds the source, and it REWRITES the source store: `active/` is
-//! replaced by the snapshot's runs, the WAL is cleared, and the manifest is
-//! saved to name them. The source's `ledger-snapshot.bin` and its store
-//! snapshots are not modified, but the source store is left at the snapshot's
-//! state, so convert a copy, not a database a node will resume from.
+//! The source is read through
+//! `UtxoStore::open_from_snapshot_read_only(.., "slot-<S>")` (or the fixed-name
+//! `ledger` snapshot of an earlier build), which reads the consistent
+//! point-in-time LSM snapshot (hard-linked SSTs) where it lies. The source is
+//! only READ: nothing under the source database is created, replaced, wiped or
+//! written (the writable `open_from_snapshot` replaces the live store's state
+//! with the snapshot's, which would leave a store a node resumes from at
+//! another state). The open still takes the store's session lock, so it fails
+//! with a locked-database error while a node holds the source.
 
 use std::path::Path;
 
@@ -89,7 +89,7 @@ fn stream_source_lsm<F: FnMut(TransactionInput, TransactionOutput)>(
         }
         None => dugite_ledger::state::LEGACY_UTXO_SNAPSHOT.to_string(),
     };
-    let store = UtxoStore::open_from_snapshot(&store_path, &name).map_err(|e| {
+    let store = UtxoStore::open_from_snapshot_read_only(&store_path, &name).map_err(|e| {
         anyhow!(
             "open source LSM store snapshot `{name}` at {}: {e} \
              (one is written with each ledger snapshot)",
@@ -106,9 +106,7 @@ fn stream_source_lsm<F: FnMut(TransactionInput, TransactionOutput)>(
 
 /// Convert `source_db`'s `ledger-snapshot.bin` to `target_backend`, writing the
 /// result (`ledger-snapshot.bin` + `.meta.json`, plus a `utxo-store/` for an
-/// LSM target) into `target_db`. The source's ledger snapshot and store
-/// snapshots are not modified; an LSM source's live store is reset to the
-/// snapshot's state (see the module doc).
+/// LSM target) into `target_db`. Nothing under `source_db` is modified.
 pub fn convert_snapshot(
     source_db: &Path,
     target_db: &Path,
@@ -367,5 +365,76 @@ mod tests {
         let err = convert_snapshot(&lsm, &tmp.path().join("mem2"), SnapshotBackend::DugiteMem)
             .unwrap_err();
         assert!(err.to_string().contains("another tip"), "{err}");
+    }
+
+    /// Every file and directory under `dir` with its bytes, by relative path.
+    fn dir_image(dir: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Option<Vec<u8>>> {
+        fn walk(
+            root: &Path,
+            dir: &Path,
+            out: &mut std::collections::BTreeMap<std::path::PathBuf, Option<Vec<u8>>>,
+        ) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let e = e.unwrap();
+                let rel = e.path().strip_prefix(root).unwrap().to_path_buf();
+                if e.file_type().unwrap().is_dir() {
+                    out.insert(rel, None);
+                    walk(root, &e.path(), out);
+                } else {
+                    out.insert(rel, Some(std::fs::read(e.path()).unwrap()));
+                }
+            }
+        }
+        let mut out = std::collections::BTreeMap::new();
+        walk(dir, dir, &mut out);
+        out
+    }
+
+    /// Converting an LSM source reads it only: the source database is
+    /// byte-identical afterwards, even when its live store has moved on past the
+    /// snapshot being read. Before, the source open replaced the live store's
+    /// state with the snapshot's (restore marker, `active/` wiped and relinked,
+    /// WAL cleared, manifest rewritten).
+    #[test]
+    fn converting_an_lsm_source_leaves_the_source_database_byte_identical() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
+        for i in 0..40u32 {
+            state
+                .utxo
+                .utxo_set
+                .insert(mk_input(3, i), mk_output(1_000_000 + i as u64));
+        }
+        state
+            .save_snapshot(&src.join("ledger-snapshot.bin"))
+            .unwrap();
+        let lsm = tmp.path().join("lsm");
+        convert_snapshot(&src, &lsm, SnapshotBackend::DugiteLsm).unwrap();
+
+        // The live store moves on past the `slot-0` snapshot the ledger
+        // snapshot is paired with, as a running node's does.
+        {
+            let mut st = UtxoStore::open(lsm.join("utxo-store")).unwrap();
+            for i in 100..130u32 {
+                st.insert(mk_input(4, i), mk_output(5_000_000));
+            }
+            st.flush().unwrap();
+            st.insert(mk_input(4, 999), mk_output(7_000_000));
+        }
+        let before = dir_image(&lsm);
+
+        let mem = tmp.path().join("mem");
+        let stats = convert_snapshot(&lsm, &mem, SnapshotBackend::DugiteMem).unwrap();
+        assert_eq!(
+            stats.utxo_count, 40,
+            "the snapshot's set is converted, not the live store's"
+        );
+        assert_eq!(
+            before,
+            dir_image(&lsm),
+            "converting must not change the source database"
+        );
     }
 }

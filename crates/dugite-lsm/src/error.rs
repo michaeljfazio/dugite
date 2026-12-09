@@ -49,6 +49,22 @@ pub enum Error {
         source: Box<Error>,
     },
 
+    /// The store has run files but no manifest. A manifest is written when a
+    /// store is created, so one that is gone is damage, not a new store:
+    /// opening it as empty would answer every read as absent and delete the
+    /// runs as orphans. The store is not opened; a snapshot restore
+    /// (`open_snapshot`) repairs it.
+    #[error(
+        "the manifest is missing from {dir} but {run_files} run file(s) exist in its active \
+         directory: the store is damaged and is not opened as an empty one"
+    )]
+    ManifestMissing { dir: String, run_files: usize },
+
+    /// A write was attempted on a tree opened read-only
+    /// ([`crate::LsmTree::open_snapshot_read_only`]).
+    #[error("the tree was opened read-only")]
+    ReadOnly,
+
     /// An `open_snapshot` restore began and did not finish: the store is
     /// neither the state it had before nor the snapshot's. Run
     /// `open_snapshot` again to complete it.
