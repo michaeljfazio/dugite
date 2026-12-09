@@ -5834,13 +5834,20 @@ mod tests {
 
     // ---- Phase-2 basis generation: validate -> add window ----
 
+    /// `make_dummy_tx` leaves the hash zero; key each tx by its (unique) input id.
+    fn unique_tx() -> Transaction {
+        let mut tx = make_dummy_tx();
+        tx.hash = tx.body.inputs[0].transaction_id;
+        tx
+    }
+
     /// A tx validated at generation g and added AFTER the generation advanced is refused: the
     /// revalidation sweep that follows an advance never saw it.
     #[test]
     fn a_tx_validated_before_a_basis_advance_is_refused_at_insert() {
         let mempool = Mempool::new(default_config());
         let stamp = mempool.phase2_generation();
-        let tx = make_dummy_tx();
+        let tx = unique_tx();
         let hash = tx.hash;
         // The boundary block lands (and its sweep runs) between validate and add.
         mempool.advance_phase2_generation();
@@ -5863,7 +5870,7 @@ mod tests {
     #[test]
     fn a_tx_validated_at_the_current_generation_is_admitted() {
         let mempool = Mempool::new(default_config());
-        let tx = make_dummy_tx();
+        let tx = unique_tx();
         let hash = tx.hash;
         let stamp = mempool.phase2_generation();
         mempool.add_tx_at_generation(hash, tx, 200, stamp).unwrap();
@@ -5873,7 +5880,7 @@ mod tests {
             "an advance does not evict by itself"
         );
         // A fresh validation at the new generation is admitted.
-        let tx2 = make_dummy_tx();
+        let tx2 = unique_tx();
         let h2 = tx2.hash;
         let stamp = mempool.phase2_generation();
         mempool.add_tx_at_generation(h2, tx2, 200, stamp).unwrap();
@@ -5885,7 +5892,7 @@ mod tests {
     fn unstamped_admission_ignores_the_generation() {
         let mempool = Mempool::new(default_config());
         mempool.advance_phase2_generation();
-        let tx = make_dummy_tx();
+        let tx = unique_tx();
         let hash = tx.hash;
         mempool.add_tx(hash, tx, 200).unwrap();
         assert!(mempool.contains(&hash));
