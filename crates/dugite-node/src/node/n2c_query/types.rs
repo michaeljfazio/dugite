@@ -1566,6 +1566,11 @@ pub struct NodeStateSnapshot {
     pub prev_epoch_blocks_by_pool: Vec<(Vec<u8>, u64)>,
     /// Pool parameters for pool-params queries
     pub pool_params_entries: Vec<PoolParamsSnapshot>,
+    /// `psFutureStakePoolParams`: re-registrations waiting for the next epoch boundary.
+    pub future_pool_params_entries: Vec<PoolParamsSnapshot>,
+    /// Each registered pool's OWN deposit (`spsDeposit`: what it paid when it registered), keyed
+    /// by pool id. A pool with no entry reports the current `pool_deposit`.
+    pub pool_deposit_entries: Vec<(Vec<u8>, u64)>,
     /// Pending pool retirements: Map<pool_hash, EpochNo> (matching Haskell's psRetiring)
     pub pending_retirements: Vec<(Vec<u8>, u64)>,
     /// Pool deposit amount (protocol parameter)
@@ -1693,6 +1698,8 @@ impl Default for NodeStateSnapshot {
             epoch_blocks_by_pool: Vec::new(),
             prev_epoch_blocks_by_pool: Vec::new(),
             pool_params_entries: Vec::new(),
+            future_pool_params_entries: Vec::new(),
+            pool_deposit_entries: Vec::new(),
             pending_retirements: Vec::new(),
             pool_deposit: 500_000_000,
             epoch_length: 432000,          // Mainnet default
