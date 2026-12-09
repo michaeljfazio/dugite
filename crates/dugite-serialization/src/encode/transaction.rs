@@ -3,7 +3,7 @@ use dugite_primitives::era::Era;
 use dugite_primitives::hash::{blake2b_256, Hash32};
 use dugite_primitives::transaction::*;
 
-use super::certificate::{encode_certificate, encode_credential};
+use super::certificate::encode_certificate;
 use super::governance::{encode_proposal_procedure, encode_voting_procedures};
 use super::script::{
     encode_bootstrap_witness, encode_metadata_map, encode_native_script, encode_redeemer_tag,
@@ -1094,7 +1094,7 @@ pub(super) fn encode_transaction_body_for_era(body: &TransactionBody, era: Era) 
 
     // 26: account_balance_intervals (Dijkstra+) — per-account balance
     // predicate gating apply on reward-account balances. Wire shape:
-    //   map { stake_credential => [ coin / null, coin / null ] }
+    //   map { reward_account (29-byte AccountAddress, bytes) => [ coin / null, coin / null ] }
     // The Haskell decoder rejects `[null, null]`; we mirror that in the
     // decoder, so a defaulted `AccountBalanceInterval { lower: None, upper: None }`
     // would round-trip to a decode failure. We don't proactively skip
@@ -1102,17 +1102,17 @@ pub(super) fn encode_transaction_body_for_era(body: &TransactionBody, era: Era) 
     // is via the public `AccountBalanceInterval::is_degenerate()` check,
     // which callers should run first.
     // Haskell `AccountBalanceIntervals` is `deriving newtype EncCBOR` over
-    // `Map AccountId (AccountBalanceInterval era)` — generic Map instance —
+    // `Map AccountAddress (AccountBalanceInterval era)` — generic Map instance —
     // so `encodeMap` semantics apply (#932).
     if emit_account_balance_intervals {
         buf.extend(encode_uint(26));
         buf.extend(encode_map_open(body.account_balance_intervals.len()));
-        for (cred, iv) in
-            super::ledger_order::credential_pairs_in_ledger_order(&body.account_balance_intervals)
+        for (acct, iv) in
+            super::ledger_order::account_pairs_in_ledger_order(&body.account_balance_intervals)
                 .into_iter()
                 .map(|p| (&p.0, &p.1))
         {
-            buf.extend(encode_credential(cred));
+            buf.extend(encode_bytes(acct));
             buf.extend(encode_account_balance_interval(iv));
         }
         encode_map_close(&mut buf, body.account_balance_intervals.len());
@@ -1321,12 +1321,12 @@ pub(crate) fn encode_sub_tx_body(sub: &dugite_primitives::transaction::SubTransa
     if !sub.account_balance_intervals.is_empty() {
         buf.extend(encode_uint(26));
         buf.extend(encode_map_open(sub.account_balance_intervals.len()));
-        for (cred, iv) in
-            super::ledger_order::credential_pairs_in_ledger_order(&sub.account_balance_intervals)
+        for (acct, iv) in
+            super::ledger_order::account_pairs_in_ledger_order(&sub.account_balance_intervals)
                 .into_iter()
                 .map(|p| (&p.0, &p.1))
         {
-            buf.extend(super::certificate::encode_credential(cred));
+            buf.extend(encode_bytes(acct));
             buf.extend(encode_account_balance_interval(iv));
         }
         encode_map_close(&mut buf, sub.account_balance_intervals.len());
@@ -2619,7 +2619,7 @@ mod tests {
     /// Per-account balance interval predicates round-trip through the
     /// Dijkstra encoder / decoder. Pins:
     ///
-    /// 1. Encoder emits a `map { stake_credential => [ coin/null, coin/null ] }`
+    /// 1. Encoder emits a `map { reward_account (bytes) => [ coin/null, coin/null ] }`
     ///    keyed under TxBody key 26 ONLY when era >= Dijkstra AND the list is
     ///    non-empty (matches Haskell `Omit null`).
     /// 2. Decoder recovers the same ordered list back into
@@ -2630,34 +2630,31 @@ mod tests {
     ///    `DecoderErrorCustom "AccountBalanceInterval" "Both interval bounds cannot be nil."`
     #[test]
     fn account_balance_intervals_roundtrip_dijkstra() {
-        use dugite_primitives::credentials::Credential;
         use dugite_primitives::era::Era;
         use dugite_primitives::transaction::AccountBalanceInterval;
 
-        let key_cred = Credential::VerificationKey(Hash28::from_bytes([0xAA; 28]));
-        let script_cred = Credential::Script(Hash28::from_bytes([0xBB; 28]));
+        // Raw `AccountAddress` keys (`reward_account = bytes`): header 0xE0 key / 0xF0 script
+        // (low nibble = network, 0 testnet / 1 mainnet) then the 28-byte hash.
+        let acct = |hdr: u8, fill: u8| -> Vec<u8> {
+            let mut a = vec![hdr];
+            a.extend_from_slice(&[fill; 28]);
+            a
+        };
 
         // Three interval shapes:
         //  - both bounds: [100, 200)
         //  - lower only:  >= 1_000_000
         //  - upper only:  < 5
-        //
-        // Listed in `Map AccountId` order (script credentials first, then by
-        // hash): the encoder writes a `Map` in that order whatever order the
-        // list was built in, so the decoded list comes back in it.
-        let intervals = vec![
+        let intervals: Vec<(Vec<u8>, AccountBalanceInterval)> = vec![
             (
-                script_cred.clone(),
+                acct(0xF1, 0xBB),
                 AccountBalanceInterval::at_least(Lovelace(1_000_000)),
             ),
             (
-                key_cred.clone(),
+                acct(0xE1, 0xAA),
                 AccountBalanceInterval::closed_open(Lovelace(100), Lovelace(200)),
             ),
-            (
-                Credential::VerificationKey(Hash28::from_bytes([0xCC; 28])),
-                AccountBalanceInterval::below(Lovelace(5)),
-            ),
+            (acct(0xE1, 0xCC), AccountBalanceInterval::below(Lovelace(5))),
         ];
 
         let mut body = minimal_body();
@@ -2725,7 +2722,7 @@ mod tests {
     fn account_balance_intervals_decoder_rejects_both_null() {
         use crate::cbor::*;
 
-        // Build: body = map { 0: inputs, 1: outputs, 2: fee, 26: { cred => [null, null] } }
+        // Build: body = map { 0: inputs, 1: outputs, 2: fee, 26: { account => [null, null] } }
         let mut buf = encode_map_header(4);
         // 0: inputs — empty set (tag 258)
         buf.extend(encode_uint(0));
@@ -2737,13 +2734,12 @@ mod tests {
         // 2: fee
         buf.extend(encode_uint(2));
         buf.extend(encode_uint(0));
-        // 26: map(1) { vkey-cred => [null, null] }
+        // 26: map(1) { account address (bytes) => [null, null] }
         buf.extend(encode_uint(26));
         buf.extend(encode_map_header(1));
-        // credential = [0, hash28]
-        buf.extend(encode_array_header(2));
-        buf.extend(encode_uint(0));
-        buf.extend(encode_bytes(&[0u8; 28]));
+        let mut account = vec![0xE0u8];
+        account.extend_from_slice(&[0u8; 28]);
+        buf.extend(encode_bytes(&account));
         // interval = [null, null]
         buf.extend(encode_array_header(2));
         buf.extend(encode_null());
@@ -3291,19 +3287,19 @@ mod tests {
 
     /// Dijkstra account_balance_intervals (key 26) follows `encodeMap` —
     /// Haskell `AccountBalanceIntervals` is `deriving newtype EncCBOR` over
-    /// `Map AccountId (AccountBalanceInterval era)`.
+    /// `Map AccountAddress (AccountBalanceInterval era)`.
     #[test]
     fn account_balance_intervals_23_vs_24_entries_header_switch() {
         use dugite_primitives::transaction::AccountBalanceInterval;
 
-        fn intervals_n(n: usize) -> Vec<(Credential, AccountBalanceInterval)> {
+        fn intervals_n(n: usize) -> Vec<(Vec<u8>, AccountBalanceInterval)> {
             (0..n)
                 .map(|i| {
-                    let mut b = [0u8; 28];
-                    b[0] = (i / 256) as u8;
-                    b[1] = (i % 256) as u8;
+                    let mut b = vec![0xE1u8; 29];
+                    b[1] = (i / 256) as u8;
+                    b[2] = (i % 256) as u8;
                     (
-                        Credential::VerificationKey(Hash28::from_bytes(b)),
+                        b,
                         AccountBalanceInterval {
                             lower: Some(Lovelace(1)),
                             upper: None,
@@ -3317,9 +3313,9 @@ mod tests {
         body23.account_balance_intervals = intervals_n(23);
         let enc23 = encode_transaction_body_for_era(&body23, Era::Dijkstra);
         // key 26 is the LAST field of this body; each entry is
-        // credential(32 bytes: 0x82 0x00 0x58 0x1c + 28) + [1, null](3 bytes:
-        // 0x82 0x01 0xf6) = 35 bytes. With 23 entries the map is definite: 0xb7.
-        let map_start = enc23.len() - 23 * 35 - 1;
+        // account address (31 bytes: 0x58 0x1d + 29) + [1, null](3 bytes:
+        // 0x82 0x01 0xf6) = 34 bytes. With 23 entries the map is definite: 0xb7.
+        let map_start = enc23.len() - 23 * 34 - 1;
         assert_eq!(
             enc23[map_start], 0xb7,
             "23-entry account_balance_intervals must stay definite"
@@ -3328,7 +3324,7 @@ mod tests {
         let mut body24 = minimal_body();
         body24.account_balance_intervals = intervals_n(24);
         let enc24 = encode_transaction_body_for_era(&body24, Era::Dijkstra);
-        let map_start24 = enc24.len() - 1 - 24 * 35 - 1;
+        let map_start24 = enc24.len() - 1 - 24 * 34 - 1;
         assert_eq!(
             enc24[map_start24], 0xbf,
             "24-entry account_balance_intervals must open indefinite"

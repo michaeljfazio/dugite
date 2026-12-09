@@ -268,7 +268,7 @@ fn c4_pre_dijkstra_variable_chain_code_round_trips() {
 
 // ── C5: `account_balance_intervals` is a Map ────────────────────────────────────────────────────
 // `Map.Map AccountAddress (AccountBalanceInterval era)` (`Dijkstra/Scripts.hs` L715-719): unique
-// keys, no insertion order. dugite writes and reads ledger order, script credentials first.
+// keys held as raw account-address bytes; dugite writes them in ledger order, script credentials first.
 
 fn is_ledger_ordered(keys: &[&Credential]) -> bool {
     let rank = |c: &Credential| match c {
@@ -287,7 +287,7 @@ fn c5_crash_input_through_the_target_prologue() {
 }
 
 #[test]
-fn c5_intervals_are_unique_ordered_and_still_cover_every_shape() {
+fn c5_intervals_are_keyed_by_account_address_and_still_cover_every_shape() {
     let mut shapes = BTreeSet::new();
     let mut kinds = BTreeSet::new();
     let mut multi = 0;
@@ -300,14 +300,18 @@ fn c5_intervals_are_unique_ordered_and_still_cover_every_shape() {
                 .map(|s| &s.account_balance_intervals),
         );
         for list in lists {
-            let keys: Vec<&Credential> = list.iter().map(|(c, _)| c).collect();
+            multi += usize::from(list.len() > 1);
+            let keys: Vec<&Vec<u8>> = list.iter().map(|(a, _)| a).collect();
             assert!(
-                is_ledger_ordered(&keys),
+                keys.windows(2).all(|w| {
+                    dugite_primitives::redeemer_order::cmp_reward_account_ledger(w[0], w[1])
+                        == std::cmp::Ordering::Less
+                }),
                 "intervals not unique/ordered: {keys:?}"
             );
-            multi += usize::from(list.len() > 1);
             for (c, i) in list.iter() {
-                kinds.insert(matches!(c, Credential::Script(_)));
+                // Bit 4 of the account header marks a script credential.
+                kinds.insert(c[0] & 0x10 != 0);
                 shapes.insert((i.lower.is_some(), i.upper.is_some()));
             }
         }
