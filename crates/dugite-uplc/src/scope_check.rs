@@ -18,7 +18,12 @@
 //! `Delay` — and NOTHING ELSE. `Constr` args and `Case` (scrutinee and
 //! branches) are *not* traversed; a free variable that only appears
 //! there is not statically rejected by Haskell, so this checker must
-//! not reject it either. A fully-recursive check would over-reject
+//! not reject it either. This holds at EVERY protocol version in plutus
+//! `1.71.0.0` (cardano-node 11.2.x): `checkScope` takes no protocol version
+//! (`Eval.hs` L131). Only plutus `1.72.0.0` adds a `Full` mode that traverses
+//! `Constr`/`Case`, from `dijkstraPV` (12), which 11.2.x does not run;
+//! `tests/decoder_bounds_by_protocol_version.rs` pins this. A
+//! fully-recursive check would over-reject
 //! mainnet-valid scripts — see the `constr_arg_free_var_not_rejected` /
 //! `case_scrutinee_and_branch_free_vars_not_rejected` tests below.
 
