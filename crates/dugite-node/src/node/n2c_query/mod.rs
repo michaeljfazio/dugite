@@ -14,7 +14,7 @@
 
 pub(crate) mod encoding;
 mod filter;
-mod governance;
+pub(crate) mod governance;
 pub(crate) mod protocol;
 mod stake;
 pub mod types;
@@ -1178,6 +1178,7 @@ mod tests {
             drep_count: 5,
             treasury: 1_000_000_000_000,
             committee: CommitteeSnapshot {
+                state_only: vec![],
                 members: vec![CommitteeMemberSnapshot {
                     cold_credential: vec![0x01; 28],
                     cold_credential_type: 0,
@@ -1257,6 +1258,7 @@ mod tests {
         let mut handler = QueryHandler::new(11);
         handler.update_state(NodeStateSnapshot {
             committee: CommitteeSnapshot {
+                state_only: vec![],
                 members: vec![
                     CommitteeMemberSnapshot {
                         cold_credential: vec![0x01; 28],

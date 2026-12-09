@@ -752,6 +752,7 @@ mod tests {
         use crate::node::n2c_query::types::{CommitteeMemberSnapshot, CommitteeSnapshot};
         let state = NodeStateSnapshot {
             committee: CommitteeSnapshot {
+                state_only: vec![],
                 members: vec![CommitteeMemberSnapshot {
                     cold_credential: vec![0xAA; 28],
                     cold_credential_type: 0,
@@ -793,6 +794,7 @@ mod tests {
         // Member 2: key cold + key hot (hot_credential_type = 0, unchanged)
         let state = NodeStateSnapshot {
             committee: CommitteeSnapshot {
+                state_only: vec![],
                 members: vec![
                     CommitteeMemberSnapshot {
                         cold_credential: vec![0xAA; 28],
@@ -853,6 +855,7 @@ mod tests {
 
         let state = NodeStateSnapshot {
             committee: CommitteeSnapshot {
+                state_only: vec![],
                 members: vec![CommitteeMemberSnapshot {
                     cold_credential: vec![0xAA; 28],
                     cold_credential_type: 0,
