@@ -1429,13 +1429,13 @@ impl NodeMetrics {
         &self,
         epoch_length_slots: u64,
         slot_length_ms: u64,
-        active_slots_coeff: f64,
+        active_slots_coeff: (u64, u64),
     ) {
         self.epoch_length_slots
             .store(epoch_length_slots, Ordering::Relaxed);
         self.slot_length_ms.store(slot_length_ms, Ordering::Relaxed);
         self.active_slots_coeff_x1000.store(
-            (active_slots_coeff * 1000.0).round() as u64,
+            (active_slots_coeff.0 as f64 * 1000.0 / active_slots_coeff.1 as f64).round() as u64,
             Ordering::Relaxed,
         );
     }

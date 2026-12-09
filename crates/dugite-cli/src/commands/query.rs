@@ -585,26 +585,58 @@ enum QuerySubcommand {
     },
 }
 
-/// Convert an f64 active-slot coefficient to the nearest exact rational p/q.
-///
-/// Tries common denominators first (1, 2, 4, 5, 10, 20, …) before falling
-/// back to 1 000 000.  The result is in lowest terms.  This matches the
-/// f64_to_rational helper inside dugite-crypto's leader_check module, so
-/// callers that pass `f = 0.05` will always get `(1, 20)` rather than some
-/// floating-point approximation.
-fn f64_to_rational_approx(value: f64) -> (u64, u64) {
-    for den in [1u64, 2, 4, 5, 10, 20, 25, 50, 100, 200, 1000, 10000] {
-        let num = (value * den as f64).round() as u64;
-        let reconstructed = num as f64 / den as f64;
-        if (reconstructed - value).abs() < 1e-15 {
-            let g = gcd_u64(num, den);
-            return (num / g, den / g);
+/// The exact reduced ratio of a genesis `activeSlotsCoeff`, read from the number's own JSON text
+/// (never through an `f64`): a decimal literal (`0.05`, `5e-2`) or the `{numerator, denominator}`
+/// object spelling. Haskell reads it as a `PositiveUnitInterval` from the exact `Scientific`
+/// (cardano-ledger 95b369053fd3 `BaseTypes.hs` L438-463), so the leader schedule this command
+/// prints must use the same ratio the node's leader check uses. `None` for a negative, zero or
+/// unparsable value, or one whose reduced terms do not fit a `u64`.
+fn exact_ratio_from_json_text(text: &str) -> Option<(u64, u64)> {
+    let text = text.trim();
+    if text.starts_with('{') {
+        #[derive(serde::Deserialize)]
+        struct Obj {
+            numerator: u64,
+            denominator: u64,
         }
+        let o: Obj = serde_json::from_str(text).ok()?;
+        if o.numerator == 0 || o.denominator == 0 {
+            return None;
+        }
+        let g = gcd_u64(o.numerator, o.denominator);
+        return Some((o.numerator / g, o.denominator / g));
     }
-    let den = 1_000_000u64;
-    let num = (value * den as f64).round() as u64;
-    let g = gcd_u64(num, den);
-    (num / g, den / g)
+    if text.starts_with('-') {
+        return None;
+    }
+    let (mantissa, exp) = match text.find(['e', 'E']) {
+        Some(i) => (&text[..i], text[i + 1..].parse::<i32>().ok()?),
+        None => (text, 0),
+    };
+    let (int_part, frac_part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = format!("{int_part}{frac_part}");
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let coeff: u128 = digits.parse().ok()?;
+    let scale = exp - i32::try_from(frac_part.len()).ok()?;
+    let (mut num, mut den) = (coeff, 1u128);
+    if scale >= 0 {
+        num = num.checked_mul(10u128.checked_pow(u32::try_from(scale).ok()?)?)?;
+    } else {
+        den = 10u128.checked_pow(u32::try_from(-scale).ok()?)?;
+    }
+    if num == 0 {
+        return None;
+    }
+    fn gcd128(mut a: u128, mut b: u128) -> u128 {
+        while b != 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    }
+    let g = gcd128(num, den);
+    Some((u64::try_from(num / g).ok()?, u64::try_from(den / g).ok()?))
 }
 
 fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
@@ -1693,7 +1725,8 @@ fn parse_stake_for_pool(raw: &[u8], pool_id_hex: &str, use_mark: bool) -> Result
 
 /// Parameters extracted from the Shelley genesis file needed for leadership schedule.
 struct ShelleyGenesisParams {
-    active_slots_coeff: f64,
+    /// The exact reduced `activeSlotsCoeff` ratio.
+    active_slots_coeff: (u64, u64),
     epoch_length: u64,
     slot_length: dugite_primitives::time::GenesisSlotLength,
     system_start_unix: u64,
@@ -1706,9 +1739,20 @@ fn read_shelley_genesis(path: &std::path::Path) -> Result<ShelleyGenesisParams> 
     let genesis: serde_json::Value =
         serde_json::from_str(&content).map_err(|e| anyhow::anyhow!("Invalid genesis JSON: {e}"))?;
 
-    let active_slots_coeff = genesis["activeSlotsCoeff"]
-        .as_f64()
-        .ok_or_else(|| anyhow::anyhow!("Missing activeSlotsCoeff in genesis"))?;
+    #[derive(serde::Deserialize)]
+    struct CoeffOnly {
+        #[serde(rename = "activeSlotsCoeff")]
+        active_slots_coeff: Option<Box<serde_json::value::RawValue>>,
+    }
+    let active_slots_coeff = serde_json::from_str::<CoeffOnly>(&content)
+        .map_err(|e| anyhow::anyhow!("Invalid activeSlotsCoeff in genesis: {e}"))?
+        .active_slots_coeff
+        .ok_or_else(|| anyhow::anyhow!("Missing activeSlotsCoeff in genesis"))
+        .and_then(|raw| {
+            exact_ratio_from_json_text(raw.get()).ok_or_else(|| {
+                anyhow::anyhow!("activeSlotsCoeff in genesis is not a positive exact ratio")
+            })
+        })?;
 
     let epoch_length = genesis["epochLength"]
         .as_u64()
@@ -3687,8 +3731,8 @@ impl QueryCmd {
                 // use_next=true → use the "mark" snapshot; false → "set" snapshot.
                 let stake = parse_stake_for_pool(&stake_raw, &pool_id_hex, use_next)?;
 
-                // Convert the floating-point active-slots coefficient to an exact rational.
-                let (f_num, f_den) = f64_to_rational_approx(gp.active_slots_coeff);
+                // The exact genesis ratio, read from the file text.
+                let (f_num, f_den) = gp.active_slots_coeff;
 
                 // Compute the full leadership schedule for the epoch.
                 let schedule = dugite_consensus::compute_leader_schedule(
@@ -4944,37 +4988,30 @@ mod tests {
         assert!(is_leap_year(1600)); // divisible by 400 → leap
     }
 
-    // ── f64_to_rational_approx ───────────────────────────────────────────────
+    // ── exact_ratio_from_json_text ───────────────────────────────────────────
 
     #[test]
-    fn test_f64_to_rational_0_05() {
-        let (num, den) = f64_to_rational_approx(0.05);
-        assert_eq!((num, den), (1, 20));
-    }
-
-    #[test]
-    fn test_f64_to_rational_0_5() {
-        let (num, den) = f64_to_rational_approx(0.5);
-        assert_eq!((num, den), (1, 2));
-    }
-
-    #[test]
-    fn test_f64_to_rational_1_0() {
-        let (num, den) = f64_to_rational_approx(1.0);
-        assert_eq!((num, den), (1, 1));
-    }
-
-    #[test]
-    fn test_f64_to_rational_lowest_terms() {
-        // Any result must be in lowest terms (gcd = 1)
-        for v in [0.25f64, 0.1, 0.2, 0.04, 0.05, 0.5] {
-            let (num, den) = f64_to_rational_approx(v);
-            assert_eq!(
-                gcd_u64(num, den),
-                1,
-                "{v} → ({num},{den}) is not lowest terms"
-            );
-        }
+    fn exact_ratio_reads_the_genesis_text() {
+        assert_eq!(exact_ratio_from_json_text("0.05"), Some((1, 20)));
+        assert_eq!(exact_ratio_from_json_text("5e-2"), Some((1, 20)));
+        assert_eq!(exact_ratio_from_json_text("1"), Some((1, 1)));
+        assert_eq!(exact_ratio_from_json_text("0.5"), Some((1, 2)));
+        assert_eq!(
+            exact_ratio_from_json_text(r#"{"numerator": 2, "denominator": 6}"#),
+            Some((1, 3))
+        );
+        // More than six significant decimals, and 17 digits an f64 cannot hold, are exact.
+        assert_eq!(
+            exact_ratio_from_json_text("0.0500001"),
+            Some((500_001, 10_000_000))
+        );
+        assert_eq!(
+            exact_ratio_from_json_text("0.30000000000000001"),
+            Some((30_000_000_000_000_001, 100_000_000_000_000_000))
+        );
+        assert_eq!(exact_ratio_from_json_text("0"), None);
+        assert_eq!(exact_ratio_from_json_text("-0.05"), None);
+        assert_eq!(exact_ratio_from_json_text("abc"), None);
     }
 
     // ── slot_to_utc (additional coverage) ────────────────────────────────────
@@ -5516,7 +5553,7 @@ mod tests {
         assert_eq!(dec.position(), 0);
     }
 
-    // ── gcd_u64 / f64_to_rational_approx fallback ────────────────────────────
+    // ── gcd_u64 ──────────────────────────────────────────────────────────────
 
     #[test]
     fn test_gcd_u64_basics() {
@@ -5525,14 +5562,6 @@ mod tests {
         assert_eq!(gcd_u64(12, 18), 6);
         assert_eq!(gcd_u64(7, 13), 1);
         assert_eq!(gcd_u64(100, 100), 100);
-    }
-
-    #[test]
-    fn test_f64_to_rational_millionths_fallback() {
-        // 1/3 matches none of the candidate denominators, so the helper must
-        // fall back to the 1e6 denominator, reduced to lowest terms.
-        let (num, den) = f64_to_rational_approx(1.0 / 3.0);
-        assert_eq!((num, den), (333_333, 1_000_000));
     }
 
     // ── enter_msg_result ─────────────────────────────────────────────────────
@@ -5984,7 +6013,7 @@ mod tests {
         .unwrap();
 
         let params = read_shelley_genesis(&path).unwrap();
-        assert_eq!(params.active_slots_coeff, 0.05);
+        assert_eq!(params.active_slots_coeff, (1, 20));
         assert_eq!(params.epoch_length, 432000);
         assert_eq!(params.slot_length.as_micros(), 1_000_000);
         // 2022-10-25T00:00:00Z (preview system start).

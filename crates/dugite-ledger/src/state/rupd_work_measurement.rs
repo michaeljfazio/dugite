@@ -136,7 +136,10 @@ fn time_fold_checked(creds: usize, pools: usize) -> (Duration, usize) {
     params.tau = rat(1, 5);
     params.a0 = rat(3, 10);
     params.n_opt = 500;
-    params.active_slots_coeff = 0.05;
+    params.active_slots_coeff = dugite_primitives::transaction::Rational {
+        numerator: 1,
+        denominator: 20,
+    };
 
     let accounts: HashMap<Hash32, Lovelace> = (0..creds).map(|c| (h32(c), Lovelace(0))).collect();
     let addrs: HashSet<Hash32> = accounts.keys().copied().collect();

@@ -3022,7 +3022,10 @@ impl Node {
 
         let mut consensus = if let Some(ref genesis) = shelley_genesis {
             OuroborosPraos::with_genesis_params(
-                genesis.active_slots_coeff,
+                (
+                    genesis.active_slots_coeff.numerator(),
+                    genesis.active_slots_coeff.denominator(),
+                ),
                 genesis.security_param,
                 dugite_primitives::time::EpochLength(genesis.epoch_length),
                 genesis.slots_per_k_e_s_period,
@@ -3037,7 +3040,7 @@ impl Node {
         info!(
             epoch_len = consensus.epoch_length.0,
             k = consensus.security_param,
-            f = consensus.active_slot_coeff,
+            f = %format!("{}/{}", consensus.active_slot_coeff_rational.0, consensus.active_slot_coeff_rational.1),
             kes_period = consensus.slots_per_kes_period,
             max_kes = consensus.max_kes_evolutions,
             "Consensus: Praos",
@@ -3080,7 +3083,7 @@ impl Node {
             use dugite_consensus::era_history::EraParams;
 
             let k = consensus.security_param;
-            let active_slots_coeff = consensus.active_slot_coeff;
+            let active_slots_coeff = consensus.active_slot_coeff_rational;
 
             let byron_params = EraParams {
                 epoch_size: if byron_epoch_length > 0 {
@@ -3350,7 +3353,7 @@ impl Node {
         // previously ran mainnet-hardcoded k/sgen on every network).
         let genesis_params = dugite_node::genesis_params::GenesisParams::from_network(
             consensus.security_param,
-            consensus.active_slot_coeff,
+            consensus.active_slot_coeff_rational,
             shelley_genesis
                 .as_ref()
                 .map(|g| g.slot_length)
@@ -3556,7 +3559,10 @@ impl Node {
                 m.set_shelley_chain_params(
                     sg.epoch_length,
                     sg.slot_length.as_millis(),
-                    sg.active_slots_coeff,
+                    (
+                        sg.active_slots_coeff.numerator(),
+                        sg.active_slots_coeff.denominator(),
+                    ),
                 );
             }
             Arc::new(m)
@@ -6113,8 +6119,13 @@ impl Node {
         let active_slots_coeff = self
             .shelley_genesis
             .as_ref()
-            .map(|g| g.active_slots_coeff)
-            .unwrap_or(0.05);
+            .map(|g| {
+                (
+                    g.active_slots_coeff.numerator(),
+                    g.active_slots_coeff.denominator(),
+                )
+            })
+            .unwrap_or((1, 20));
         // Build the tx validator for N2N TxSubmission2 admission.
         // Uses the same Phase-1 + Phase-2 pipeline as the N2C path so that
         // peers advertising invalid txs (is_valid tag mismatch, bad scripts,
@@ -9030,7 +9041,7 @@ impl Node {
         let local_tip = block_slot.0;
         let stability_window = dugite_consensus::stability_window_slots(
             self.consensus.security_param,
-            self.consensus.active_slot_coeff,
+            self.consensus.active_slot_coeff_rational,
         );
         let at_tip = peer_tip == 0 || local_tip.saturating_add(stability_window) >= peer_tip;
         let prev_at_tip = self
@@ -9596,7 +9607,7 @@ impl Node {
             let peer_tip = self.metrics.get_peer_tip();
             let sw = dugite_consensus::stability_window_slots(
                 self.consensus.security_param,
-                self.consensus.active_slot_coeff,
+                self.consensus.active_slot_coeff_rational,
             );
             peer_tip == 0 || block_slot.0.saturating_add(sw) >= peer_tip
         };
@@ -9698,7 +9709,7 @@ impl Node {
                     let local_tip = block_slot.0;
                     let stability_window = dugite_consensus::stability_window_slots(
                         self.consensus.security_param,
-                        self.consensus.active_slot_coeff,
+                        self.consensus.active_slot_coeff_rational,
                     );
                     let at_tip =
                         peer_tip == 0 || local_tip.saturating_add(stability_window) >= peer_tip;
@@ -11072,7 +11083,7 @@ impl Node {
 
         // Apply active_slots_coeff from genesis protocol params (not in
         // the CBOR PParams array(31) but needed for VRF leader check).
-        state.set_imported_active_slots_coeff(protocol_params.active_slots_coeff);
+        state.set_imported_active_slots_coeff(protocol_params.active_slots_coeff.clone());
 
         // #1072: `set_epoch_length` above ran BEFORE `active_slots_coeff` was
         // known (the decoded array(31) PParams carry no `f`, so it used the
@@ -12506,7 +12517,7 @@ impl Node {
         // the network tip we resume per-slot leadership checks.
         let stability_window = dugite_consensus::stability_window_slots(
             self.consensus.security_param,
-            self.consensus.active_slot_coeff,
+            self.consensus.active_slot_coeff_rational,
         );
         if should_skip_forge_for_catch_up(
             tip_slot,
@@ -12717,7 +12728,7 @@ impl Node {
         // matches Haskell TraceNoLedgerView
         let stability_window = dugite_consensus::stability_window_slots(
             self.consensus.security_param,
-            self.consensus.active_slot_coeff,
+            self.consensus.active_slot_coeff_rational,
         );
         let lag = current_slot.saturating_sub(tip_slot);
         if lag > stability_window {
@@ -14637,7 +14648,7 @@ mod tests {
     /// while resynchronising the chain".
     #[test]
     fn forge_catch_up_gate_skips_when_far_behind_peer_tip() {
-        let stability = dugite_consensus::stability_window_slots(2160, 0.05);
+        let stability = dugite_consensus::stability_window_slots(2160, (1, 20));
         // tip_slot 25M, peer_tip 122M → ~97M slot lag, far above 129 600.
         assert!(super::should_skip_forge_for_catch_up(
             25_000_000,
@@ -14657,7 +14668,7 @@ mod tests {
     /// that Praos's k-stability then refused to reconcile.
     #[test]
     fn forge_catch_up_gate_passes_when_within_short_catch_up_lag() {
-        let stability = dugite_consensus::stability_window_slots(2160, 0.05);
+        let stability = dugite_consensus::stability_window_slots(2160, (1, 20));
         let short_catch_up_lag = (stability / 30).max(5);
         let peer_tip = 1_000_000;
         // Tip exactly at the short-catch-up-lag boundary — should NOT skip.
@@ -14680,7 +14691,7 @@ mod tests {
     /// is now superseded by the tighter short-catch-up-lag check).
     #[test]
     fn forge_catch_up_gate_fires_one_slot_past_short_catch_up_lag() {
-        let stability = dugite_consensus::stability_window_slots(2160, 0.05);
+        let stability = dugite_consensus::stability_window_slots(2160, (1, 20));
         let short_catch_up_lag = (stability / 30).max(5);
         let peer_tip = 1_000_000;
         let tip_slot = peer_tip - short_catch_up_lag - 1;
@@ -14696,7 +14707,7 @@ mod tests {
     /// boundary is reached.
     #[test]
     fn forge_catch_up_gate_fires_at_stability_window_boundary() {
-        let stability = dugite_consensus::stability_window_slots(2160, 0.05);
+        let stability = dugite_consensus::stability_window_slots(2160, (1, 20));
         let peer_tip = 1_000_000;
         let tip_slot = peer_tip - stability - 1; // one slot beyond the window.
         assert!(super::should_skip_forge_for_catch_up(
@@ -14708,7 +14719,7 @@ mod tests {
     /// caught up and could be forging on top of the chain).
     #[test]
     fn forge_catch_up_gate_passes_at_or_past_peer_tip() {
-        let stability = dugite_consensus::stability_window_slots(2160, 0.05);
+        let stability = dugite_consensus::stability_window_slots(2160, (1, 20));
         assert!(!super::should_skip_forge_for_catch_up(
             100, 100, 100, stability,
         ));
@@ -14732,8 +14743,8 @@ mod tests {
     /// allowed the BP to fork from Origin at the very first slot.
     #[test]
     fn forge_catch_up_gate_skips_boot_when_peer_has_chain_and_we_have_origin() {
-        let stability = dugite_consensus::stability_window_slots(10, 0.2); // local-devnet
-                                                                           // dbp empty (tip_slot=0), peer (cbp via relay) at slot 5: must skip.
+        let stability = dugite_consensus::stability_window_slots(10, (1, 5)); // local-devnet
+                                                                              // dbp empty (tip_slot=0), peer (cbp via relay) at slot 5: must skip.
         assert!(super::should_skip_forge_for_catch_up(
             0, // tip_slot — our chain is at Origin
             5, // peer_tip — peer has 5 slots of chain
@@ -14752,7 +14763,7 @@ mod tests {
     /// from Origin and resolve via Praos VRF tiebreaker (slot battle).
     #[test]
     fn forge_catch_up_gate_does_not_skip_boot_when_both_empty() {
-        let stability = dugite_consensus::stability_window_slots(10, 0.2);
+        let stability = dugite_consensus::stability_window_slots(10, (1, 5));
         assert!(!super::should_skip_forge_for_catch_up(
             0, // tip_slot
             0, // peer_tip (no peer chain)
@@ -14767,7 +14778,7 @@ mod tests {
     /// attempts pass through during boot.
     #[test]
     fn forge_catch_up_gate_falls_back_to_wall_clock_when_no_peer_tip() {
-        let stability = dugite_consensus::stability_window_slots(2160, 0.05);
+        let stability = dugite_consensus::stability_window_slots(2160, (1, 20));
         // tip at origin, wall clock at preprod-tip — must skip.
         assert!(super::should_skip_forge_for_catch_up(
             0,
@@ -14792,7 +14803,7 @@ mod tests {
     #[test]
     fn stability_window_slots_preview() {
         assert_eq!(
-            dugite_consensus::stability_window_slots(2160, 0.05),
+            dugite_consensus::stability_window_slots(2160, (1, 20)),
             129_600,
             "stability window for k=2160, f=0.05 must be 129600 slots (36h)"
         );
@@ -15045,7 +15056,7 @@ mod tests {
     #[test]
     fn forge_gate_no_ledger_view_fires_when_lag_exceeds_stability_window() {
         let k: u64 = 2160;
-        let f: f64 = 0.05;
+        let f: (u64, u64) = (1, 20);
         let stability_window = dugite_consensus::stability_window_slots(k, f);
         assert_eq!(stability_window, 129_600);
 
@@ -15068,7 +15079,7 @@ mod tests {
     #[test]
     fn forge_gate_no_ledger_view_does_not_fire_for_small_lag() {
         let k: u64 = 2160;
-        let f: f64 = 0.05;
+        let f: (u64, u64) = (1, 20);
         let stability_window = dugite_consensus::stability_window_slots(k, f);
         assert_eq!(stability_window, 129_600);
 

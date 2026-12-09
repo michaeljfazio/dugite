@@ -8,42 +8,6 @@ use super::Node;
 
 // ─── Arithmetic helpers ───────────────────────────────────────────────────────
 
-/// Convert an f64 to a (numerator, denominator) rational approximation.
-///
-/// Handles common Cardano genesis values like 0.05 → (1, 20).
-pub(crate) fn float_to_rational(f: f64) -> (u64, u64) {
-    if f == 0.0 {
-        return (0, 1);
-    }
-    if f == 1.0 {
-        return (1, 1);
-    }
-    // Try to find exact fraction with small denominators first
-    for den in 1..=10000u64 {
-        let num = (f * den as f64).round() as u64;
-        let reconstructed = num as f64 / den as f64;
-        if (reconstructed - f).abs() < 1e-12 {
-            // Simplify by GCD
-            let g = gcd(num, den);
-            return (num / g, den / g);
-        }
-    }
-    // Fallback: use large denominator
-    let den = 1_000_000u64;
-    let num = (f * den as f64).round() as u64;
-    let g = gcd(num, den);
-    (num / g, den / g)
-}
-
-fn gcd(mut a: u64, mut b: u64) -> u64 {
-    while b != 0 {
-        let t = b;
-        b = a % b;
-        a = t;
-    }
-    a
-}
-
 /// Convert a Credential to (type, hash_bytes) for vote maps.
 /// Returns (0, hash_28) for VerificationKey, (1, hash_28) for Script.
 pub(crate) fn credential_to_bytes(
@@ -1641,14 +1605,14 @@ impl Node {
             drep_delegations,
             era_summaries: self.build_era_summaries(&ls, &eh),
             known_era_transition: known_era_transition(&eh),
-            active_slots_coeff_num: self.shelley_genesis.as_ref().map_or(1, |g| {
-                let (n, _) = float_to_rational(g.active_slots_coeff);
-                n
-            }),
-            active_slots_coeff_den: self.shelley_genesis.as_ref().map_or(20, |g| {
-                let (_, d) = float_to_rational(g.active_slots_coeff);
-                d
-            }),
+            active_slots_coeff_num: self
+                .shelley_genesis
+                .as_ref()
+                .map_or(1, |g| g.active_slots_coeff.numerator()),
+            active_slots_coeff_den: self
+                .shelley_genesis
+                .as_ref()
+                .map_or(20, |g| g.active_slots_coeff.denominator()),
             slots_per_kes_period: self
                 .shelley_genesis
                 .as_ref()
@@ -1730,7 +1694,10 @@ impl Node {
                 let (a0_num, a0_den) = (gp.a0.numerator(), gp.a0.denominator());
                 let (rho_num, rho_den) = (gp.rho.numerator(), gp.rho.denominator());
                 let (tau_num, tau_den) = (gp.tau.numerator(), gp.tau.denominator());
-                let (asc_num, asc_den) = float_to_rational(g.active_slots_coeff);
+                let (asc_num, asc_den) = (
+                    g.active_slots_coeff.numerator(),
+                    g.active_slots_coeff.denominator(),
+                );
                 GenesisConfigSnapshot {
                     system_start: g.system_start.clone(),
                     network_magic: g.network_magic as u32,
@@ -2519,13 +2486,6 @@ mod tests {
         assert_eq!(wire_hot_credential(&ls), (2, None));
     }
 
-    // ─── float_to_rational ───────────────────────────────────────────────────
-    //
-    // The genesis files store activeSlotsCoeff / a0 / rho / tau as decimals.
-    // The N2C genesis-config response and several pparam fields require these
-    // as `(num, den)` integer rationals — `float_to_rational` is the bridge.
-    // Getting the bridge wrong silently changes pparams clients see.
-
     // ─── sort_reward_wire_entries (#1071) ──────────────────────────────────
 
     /// Leader-before-member, then ascending pool id — matching
@@ -2659,38 +2619,6 @@ mod tests {
             "ascending hash within the same discriminator"
         );
         assert_eq!(rs[1].0, key_hi);
-    }
-
-    #[test]
-    fn float_to_rational_handles_common_genesis_values() {
-        // The exact values that ship in mainnet/preview shelley-genesis.json.
-        assert_eq!(float_to_rational(0.0), (0, 1));
-        assert_eq!(float_to_rational(1.0), (1, 1));
-        assert_eq!(float_to_rational(0.05), (1, 20)); // active_slots_coeff
-        assert_eq!(float_to_rational(0.3), (3, 10)); // a0
-        assert_eq!(float_to_rational(0.003), (3, 1000)); // rho
-        assert_eq!(float_to_rational(0.2), (1, 5)); // tau (simplified)
-        assert_eq!(float_to_rational(0.5), (1, 2));
-    }
-
-    #[test]
-    fn float_to_rational_simplifies_via_gcd() {
-        // 0.4 = 4/10 → simplified to 2/5 (gcd = 2).
-        assert_eq!(float_to_rational(0.4), (2, 5));
-        // 0.25 = 25/100 → 1/4 (the search loop hits den=4 first).
-        assert_eq!(float_to_rational(0.25), (1, 4));
-    }
-
-    #[test]
-    fn float_to_rational_falls_back_for_unrepresentable_floats() {
-        // A value with no exact small-denominator representation should still
-        // produce a valid rational (the 1e6-denominator fallback path).
-        // We don't assert exact (num, den) — the contract is: numeric value
-        // matches the input, and denominator is non-zero.
-        let (n, d) = float_to_rational(std::f64::consts::PI);
-        assert!(d > 0);
-        let approx = n as f64 / d as f64;
-        assert!((approx - std::f64::consts::PI).abs() < 1e-3);
     }
 
     // ─── query_drep_expiry ───────────────────────────────────────────────────
