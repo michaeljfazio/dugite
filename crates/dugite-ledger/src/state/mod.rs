@@ -3417,6 +3417,29 @@ impl LedgerState {
         debug!("Ledger: update quorum={quorum}");
     }
 
+    /// Seed the genesis delegates from the genesis file ONLY when the ledger holds none.
+    ///
+    /// Haskell keeps `dsGenDelegs` in the ledger state: it is seeded once, at the
+    /// Byron -> Shelley translation (cardano-ledger 95b369053fd3,
+    /// `Shelley/API/ByronTranslation.hs` L134-135 and L179, `fbtcGenDelegs = sgGenDelegs` in
+    /// `Shelley/Translation.hs` L99-104), and after that only an adopted `GenesisKeyDelegation`
+    /// (`adoptGenesisDelegs`, [`crate::eras::common::adopt_matured_genesis_delegs`]) changes it;
+    /// nothing re-reads the genesis file. So a snapshot load and a Haskell/Mithril import, whose
+    /// state already carries the map, must keep it. Returns `true` when it seeded.
+    ///
+    /// A fresh ledger, and a state with no map at all (a snapshot or import that predates the
+    /// field), have nothing to keep and take the genesis values.
+    pub fn seed_genesis_delegates_if_absent(
+        &mut self,
+        entries: &[(Vec<u8>, Vec<u8>, Vec<u8>)],
+    ) -> bool {
+        if !self.genesis_delegates.is_empty() {
+            return false;
+        }
+        self.set_genesis_delegates(entries);
+        true
+    }
+
     /// Load genesis delegates from Shelley genesis data.
     ///
     /// Each entry is (genesis_key_hash_28, delegate_key_hash_28, vrf_key_hash_32)
