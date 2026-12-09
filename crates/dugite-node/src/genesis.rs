@@ -1925,8 +1925,11 @@ pub struct ConwayGenesis {
     pub d_rep_deposit: u64,
     #[serde(alias = "dRepActivity")]
     pub d_rep_activity: u64,
-    #[serde(default)]
-    pub min_fee_ref_script_cost_per_byte: Option<u64>,
+    /// `ucppMinFeeRefScriptCostPerByte :: NonNegativeInterval` (cardano-ledger 95b369053fd3,
+    /// `Conway/PParams.hs` L756, read by `o .: "minFeeRefScriptCostPerByte"` L1095): any exact
+    /// decimal or `{numerator, denominator}` Word64 ratio, not only an integer.
+    #[serde(default, deserialize_with = "de_min_fee_ref_script_cost_per_byte")]
+    pub min_fee_ref_script_cost_per_byte: Option<AlonzoRational>,
     #[serde(default)]
     pub plutus_v3_cost_model: Option<Vec<i64>>,
     #[serde(default)]
@@ -1936,8 +1939,51 @@ pub struct ConwayGenesis {
     /// entries defensively.
     #[serde(default, rename = "initialDReps")]
     pub initial_dreps: serde_json::Value,
-    #[serde(default)]
-    pub committee: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "de_committee")]
+    pub committee: Option<GenesisCommittee>,
+}
+
+/// The genesis `committee` object. `members` stays a `serde_json::Value` (credential keys and
+/// epoch numbers, which are integers); `threshold` is `committeeThreshold :: UnitInterval`
+/// (cardano-ledger 95b369053fd3, `Conway/Governance/Procedures.hs` L613-618, read by
+/// `o .: "threshold"` L656-662), parsed from the exact JSON text.
+#[derive(Debug, Clone)]
+pub struct GenesisCommittee {
+    members: serde_json::Value,
+    threshold: Option<AlonzoRational>,
+}
+
+fn de_min_fee_ref_script_cost_per_byte<'de, D>(
+    d: D,
+) -> std::result::Result<Option<AlonzoRational>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    de_ratio(d, "minFeeRefScriptCostPerByte", RatioBounds::NonNegative).map(Some)
+}
+
+fn de_committee<'de, D>(d: D) -> std::result::Result<Option<GenesisCommittee>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<Box<serde_json::value::RawValue>>::deserialize(d)?;
+    let Some(raw) = raw else { return Ok(None) };
+    let fields: HashMap<String, Box<serde_json::value::RawValue>> = serde_json::from_str(raw.get())
+        .map_err(|e| serde::de::Error::custom(format!("committee: {e}")))?;
+    let threshold = match fields.get("threshold") {
+        Some(t) => Some(
+            parse_bounded_ratio_word64(t.get(), RatioBounds::Unit)
+                .map_err(|e| serde::de::Error::custom(format!("committee.threshold: {e}")))?,
+        ),
+        None => None,
+    };
+    let members = fields
+        .get("members")
+        .map(|m| serde_json::from_str(m.get()))
+        .transpose()
+        .map_err(|e| serde::de::Error::custom(format!("committee.members: {e}")))?
+        .unwrap_or(serde_json::Value::Null);
+    Ok(Some(GenesisCommittee { members, threshold }))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2037,13 +2083,8 @@ impl ConwayGenesis {
         params.dvt_pp_technical_group = dvt.pp_technical_group.to_rational();
         params.dvt_pp_gov_group = dvt.pp_gov_group.to_rational();
 
-        if let Some(cost) = self.min_fee_ref_script_cost_per_byte {
-            // Conway genesis always specifies an integer (e.g. 15); store as the
-            // NonNegativeInterval cost/1.
-            params.min_fee_ref_script_cost_per_byte = dugite_primitives::transaction::Rational {
-                numerator: cost,
-                denominator: 1,
-            };
+        if let Some(cost) = &self.min_fee_ref_script_cost_per_byte {
+            params.min_fee_ref_script_cost_per_byte = cost.to_rational();
         }
 
         // PlutusV3 cost model from Conway genesis — ONLY when genesis itself
@@ -2135,11 +2176,8 @@ impl ConwayGenesis {
     /// Extract the committee quorum threshold from Conway genesis.
     /// Returns (numerator, denominator) if the committee section has a threshold.
     pub fn committee_threshold(&self) -> Option<(u64, u64)> {
-        let committee = self.committee.as_ref()?;
-        let threshold = committee.get("threshold")?;
-        let num = threshold.get("numerator")?.as_u64()?;
-        let den = threshold.get("denominator")?.as_u64()?;
-        Some((num, den))
+        let t = self.committee.as_ref()?.threshold.as_ref()?;
+        Some((t.numerator(), t.denominator()))
     }
 
     /// Extract committee members from Conway genesis.
@@ -2151,7 +2189,7 @@ impl ConwayGenesis {
             Some(c) => c,
             None => return Vec::new(),
         };
-        let members = match committee.get("members").and_then(|m| m.as_object()) {
+        let members = match committee.members.as_object() {
             Some(m) => m,
             None => return Vec::new(),
         };
@@ -2654,6 +2692,78 @@ mod genesis_rational_exactness_tests {
                 "{text:?} must be refused, parsed {:?}",
                 parsed.map(|g| g.execution_prices.pr_steps.to_rational())
             );
+        }
+    }
+
+    /// `minFeeRefScriptCostPerByte :: NonNegativeInterval` and the committee
+    /// `threshold :: UnitInterval` go through the same `FromJSON (BoundedRatio b Word64)` as
+    /// every other genesis ratio: they load as the exact ratio, and are refused outside their
+    /// bounds. They used to be read as a `u64` / `as_u64` object pair, so `15.5` and `0.5` were
+    /// refused or dropped where Haskell loads them, and a threshold above 1 was kept.
+    #[test]
+    fn min_fee_ref_script_cost_and_committee_threshold_follow_haskell() {
+        let with_cost = |v: &str| set(PREVIEW_CONWAY, "", "minFeeRefScriptCostPerByte", v);
+        let load = |t: String| serde_json::from_str::<ConwayGenesis>(&t);
+        for (v, want) in [
+            ("15", r(15, 1)),
+            ("15.5", r(31, 2)),
+            ("1.5e1", r(15, 1)),
+            (r#"{"numerator": 31, "denominator": 2}"#, r(31, 2)),
+        ] {
+            let g = load(with_cost(v)).unwrap_or_else(|e| panic!("{v}: {e}"));
+            let mut p = ProtocolParameters::mainnet_defaults();
+            g.apply_to_protocol_params(&mut p);
+            assert_eq!(p.min_fee_ref_script_cost_per_byte, want, "{v}");
+        }
+        for (v, why) in [
+            ("-1", "negative"),
+            ("0.00000000000000000000001", "too precise"),
+            ("1e20", "too big"),
+            ("null", "not a number"),
+        ] {
+            let err = load(with_cost(v))
+                .err()
+                .unwrap_or_else(|| panic!("{v}"))
+                .to_string();
+            assert!(err.contains(why), "{v}: {err}");
+            assert!(err.contains("minFeeRefScriptCostPerByte"), "{err}");
+        }
+
+        let with_threshold = |v: &str| {
+            let t = PREVIEW_CONWAY.replace(
+                "\"threshold\": {\n      \"numerator\": 2,\n      \"denominator\": 3\n    }",
+                &format!("\"threshold\": {v}"),
+            );
+            assert_ne!(t, PREVIEW_CONWAY, "fixture layout changed");
+            t
+        };
+        assert_eq!(
+            load(with_threshold(r#"{"numerator": 2, "denominator": 3}"#))
+                .unwrap()
+                .committee_threshold(),
+            Some((2, 3))
+        );
+        // a plain decimal threshold was silently dropped (`None`) before
+        assert_eq!(
+            load(with_threshold("0.5")).unwrap().committee_threshold(),
+            Some((1, 2))
+        );
+        assert_eq!(
+            load(with_threshold("1")).unwrap().committee_threshold(),
+            Some((1, 1))
+        );
+        for (v, why) in [
+            ("1.5", "outside of bounds"),
+            (r#"{"numerator": 4, "denominator": 3}"#, "outside of bounds"),
+            ("-0.5", "negative"),
+            ("1e30", "too big"),
+        ] {
+            let err = load(with_threshold(v))
+                .err()
+                .unwrap_or_else(|| panic!("{v}"))
+                .to_string();
+            assert!(err.contains(why), "{v}: {err}");
+            assert!(err.contains("committee.threshold"), "{err}");
         }
     }
 }
