@@ -206,6 +206,14 @@ pub trait TxValidator: Send + Sync + 'static {
     fn ledger_era_id(&self) -> Option<u16> {
         None
     }
+
+    /// The mempool's Phase-2 basis generation, to be read BEFORE `validate_tx` and handed to
+    /// the admission that follows it. A mempool refuses a tx validated under a generation that
+    /// has since advanced (the protocol version or cost models may have changed between the
+    /// validation and the insert). A validator with no mempool returns `None`: no check.
+    fn admission_stamp(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// Transaction validation errors returned to N2C/N2N clients.

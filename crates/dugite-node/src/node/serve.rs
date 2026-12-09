@@ -711,17 +711,38 @@ pub(crate) fn admit_n2c_tx(
     mempool: &dugite_mempool::Mempool,
     tagged_era: u16,
     tx_bytes: &[u8],
+    stamp: Option<u64>,
 ) -> Result<dugite_primitives::hash::Hash32, String> {
     let ledger_era = validator.ledger_era_id().unwrap_or(tagged_era);
     let (_, tx) = match_tx(tagged_era, ledger_era, tx_bytes).map_err(|e| format!("{e:?}"))?;
     let tx_hash = tx.hash;
-    mempool
-        .add_tx(tx_hash, tx, tx_bytes.len())
+    admit_validated(mempool, tx_hash, tx, tx_bytes.len(), stamp)
         .map(|_| tx_hash)
         .map_err(|e| e.to_string())
 }
 
+/// Add a tx that was validated while the mempool's Phase-2 generation was `stamp`: refused
+/// (`StaleBasis`) when the generation moved since, because the protocol version or cost models
+/// the Phase-2 verdict stands on may have changed and the revalidation sweep that followed the
+/// change never saw this tx. `None` (a validator with no mempool) skips the check.
+pub(crate) fn admit_validated(
+    mempool: &dugite_mempool::Mempool,
+    tx_hash: dugite_primitives::hash::Hash32,
+    tx: dugite_primitives::transaction::Transaction,
+    size_bytes: usize,
+    stamp: Option<u64>,
+) -> Result<dugite_mempool::MempoolAddResult, dugite_mempool::MempoolError> {
+    match stamp {
+        Some(g) => mempool.add_tx_at_generation(tx_hash, tx, size_bytes, g),
+        None => mempool.add_tx(tx_hash, tx, size_bytes),
+    }
+}
+
 impl TxValidator for LedgerTxValidator {
+    fn admission_stamp(&self) -> Option<u64> {
+        self.mempool.as_ref().map(|m| m.phase2_generation())
+    }
+
     /// The era of the node's ledger (`EraHistory::current_era`), as an HFC era index.
     fn ledger_era_id(&self) -> Option<u16> {
         let era = tokio::task::block_in_place(|| self.era_history.blocking_read().current_era());

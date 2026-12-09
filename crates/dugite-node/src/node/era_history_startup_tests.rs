@@ -286,7 +286,7 @@ async fn get_era_start_for_the_next_era_is_not_the_safe_zone_horizon() {
 
 /// `[ {0: [[txid, 0]], 1: [[address, 1_000_000]], 2: fee [, 6: update]}, {}, true, null ]`.
 /// Babbage reads `update` (key 6); Conway has no such key and refuses the body.
-fn alonzo_family_tx(with_update: bool) -> Vec<u8> {
+pub(crate) fn alonzo_family_tx(with_update: bool) -> Vec<u8> {
     let mut tx = vec![
         0x84,
         if with_update { 0xa4 } else { 0xa3 },
@@ -345,7 +345,7 @@ async fn n2c_re_matches_an_era_mismatched_tx_into_the_ledger_era() {
     // under the tagged era: its `era` drives how it is re-encoded when relayed and forged.
     let mempool = dugite_mempool::Mempool::new(dugite_mempool::MempoolConfig::default());
     let hash =
-        crate::node::serve::admit_n2c_tx(&v, &mempool, babbage, &readable).expect("admitted");
+        crate::node::serve::admit_n2c_tx(&v, &mempool, babbage, &readable, None).expect("admitted");
     let admitted = mempool.get_tx(&hash).expect("in the mempool");
     let ledger_decode = dugite_serialization::decode_transaction(conway, &readable).unwrap();
     let tagged_decode = dugite_serialization::decode_transaction(babbage, &readable).unwrap();
