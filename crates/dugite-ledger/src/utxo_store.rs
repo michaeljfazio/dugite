@@ -288,6 +288,27 @@ impl UtxoStore {
         Ok(Self::from_tree(tree, path))
     }
 
+    /// Open a persistent snapshot of the store for READING ONLY.
+    ///
+    /// Unlike [`Self::open_from_snapshot`] this does not replace the store's
+    /// live state with the snapshot's: nothing under `path` is created,
+    /// linked, wiped or written, so the store a node will resume from is left
+    /// as it was. Every write on the returned store panics (the same policy as
+    /// a failed write on a writable one).
+    ///
+    /// The schema marker is checked as for a writable open. A store directory
+    /// that does not exist is refused (`SnapshotNotFound`), where
+    /// `open_from_snapshot` would create it.
+    pub fn open_from_snapshot_read_only(
+        path: impl AsRef<Path>,
+        snapshot_name: &str,
+    ) -> Result<Self, UtxoStoreError> {
+        let path = path.as_ref().to_path_buf();
+        Self::check_schema(&path)?;
+        let tree = LsmTree::open_snapshot_read_only(&path, snapshot_name)?;
+        Ok(Self::from_tree(tree, path))
+    }
+
     /// Create an in-memory UTxO store backed by a temporary directory.
     /// Useful for tests.
     ///
@@ -1037,14 +1058,15 @@ impl UtxoStoreError {
     }
 
     /// The tree on disk is damaged or half-restored: a run its manifest
-    /// names cannot be opened, the manifest or a checksum is bad, or a
-    /// snapshot restore was interrupted. A snapshot of the store can repair
+    /// names cannot be opened, the manifest is bad or gone while runs exist,
+    /// a checksum is bad, or a snapshot restore was interrupted. A snapshot of the store can repair
     /// it; the store as it is cannot be read.
     pub fn is_damaged(&self) -> bool {
         matches!(
             self,
             UtxoStoreError::Lsm(
                 dugite_lsm::Error::RunUnavailable { .. }
+                    | dugite_lsm::Error::ManifestMissing { .. }
                     | dugite_lsm::Error::RestoreInProgress
                     | dugite_lsm::Error::Manifest(_)
                     | dugite_lsm::Error::ChecksumMismatch { .. }
@@ -1934,5 +1956,106 @@ mod tests {
             "rebuild_address_index must keep the previously-maintained count on decode failure"
         );
         assert!(store.lookup(&healthy).is_some());
+    }
+
+    fn store_image(dir: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Option<Vec<u8>>> {
+        fn walk(
+            root: &Path,
+            dir: &Path,
+            out: &mut std::collections::BTreeMap<std::path::PathBuf, Option<Vec<u8>>>,
+        ) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let e = e.unwrap();
+                let rel = e.path().strip_prefix(root).unwrap().to_path_buf();
+                if e.file_type().unwrap().is_dir() {
+                    out.insert(rel, None);
+                    walk(root, &e.path(), out);
+                } else {
+                    out.insert(rel, Some(std::fs::read(e.path()).unwrap()));
+                }
+            }
+        }
+        let mut out = std::collections::BTreeMap::new();
+        walk(dir, dir, &mut out);
+        out
+    }
+
+    fn run_files(dir: &Path) -> Vec<std::path::PathBuf> {
+        let mut v: Vec<_> = std::fs::read_dir(dir.join("active"))
+            .map(|r| r.map(|e| e.unwrap().path()).collect())
+            .unwrap_or_default();
+        v.sort();
+        v
+    }
+
+    /// A store opened through `UtxoStore::open` has its manifest from creation.
+    #[test]
+    fn test_a_fresh_store_has_a_manifest_at_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("utxo-store");
+        let store = UtxoStore::open(&path).unwrap();
+        assert!(path.join("MANIFEST").exists());
+        drop(store);
+    }
+
+    /// A store with runs and no manifest is a damaged store through the real
+    /// `UtxoStore::open`: typed, `is_damaged`, and not one run is deleted.
+    #[test]
+    fn test_open_with_runs_and_no_manifest_is_damaged_and_deletes_no_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("utxo-store");
+        {
+            let mut store = UtxoStore::open(&path).unwrap();
+            store.insert(make_input(1, 0), make_output(5_000_000));
+            store.flush().unwrap();
+        }
+        let runs = run_files(&path);
+        assert!(!runs.is_empty(), "control: a flush wrote runs");
+        std::fs::remove_file(path.join("MANIFEST")).unwrap();
+        let before = store_image(&path);
+
+        let Err(err) = UtxoStore::open(&path) else {
+            panic!("must not open as an empty store");
+        };
+        assert!(err.is_damaged(), "{err}");
+        assert!(
+            matches!(
+                err,
+                UtxoStoreError::Lsm(dugite_lsm::Error::ManifestMissing { .. })
+            ),
+            "{err}"
+        );
+        assert_eq!(run_files(&path), runs, "no run was deleted");
+        let mut after = store_image(&path);
+        let mut before = before;
+        after.remove(Path::new("lock"));
+        before.remove(Path::new("lock"));
+        assert_eq!(before, after, "the refusal writes nothing");
+    }
+
+    /// The read-only snapshot open of a store with no lock file writes nothing
+    /// and creates no lock file.
+    #[test]
+    fn test_open_from_snapshot_read_only_writes_nothing_and_takes_no_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("utxo-store");
+        {
+            let mut store = UtxoStore::open(&path).unwrap();
+            store.insert(make_input(1, 0), make_output(5_000_000));
+            store.save_snapshot("slot-1").unwrap();
+            store.insert(make_input(2, 0), make_output(6_000_000));
+            store.flush().unwrap();
+        }
+        std::fs::remove_file(path.join("lock")).unwrap();
+        let before = store_image(&path);
+        let store = UtxoStore::open_from_snapshot_read_only(&path, "slot-1").unwrap();
+        assert!(store.lookup(&make_input(1, 0)).is_some());
+        assert!(
+            store.lookup(&make_input(2, 0)).is_none(),
+            "the live state is not read"
+        );
+        drop(store);
+        assert!(!path.join("lock").exists(), "no lock file was created");
+        assert_eq!(before, store_image(&path), "nothing was written");
     }
 }
