@@ -149,3 +149,31 @@ fn phase_1_does_not_leave_decoded_constants_resident() {
         live / MIB
     );
 }
+
+/// The path an oversize script takes in a transaction: phase 1 decodes it and
+/// does not keep it, phase 2 decodes it again and evaluates it. Both must
+/// give the answer a cached decode would, and nothing may stay resident.
+#[test]
+fn an_oversize_script_is_decoded_again_for_phase_2_and_still_evaluates() {
+    use dugite_uplc::cost_models::CostModels;
+    use dugite_uplc::eval_redeemer::eval_script_bytes_gated;
+    use dugite_uplc::machine::ExBudget;
+
+    let bytes = list_of_bool_pairs(100, 3000);
+    let (outcome, live, peak) = on_node_thread(move || {
+        validate_script_well_formed(&bytes, ScriptLanguage::PlutusV2, 10).expect("phase 1");
+        let models = CostModels {
+            plutus_v2: Some(vec![1; 332]),
+            ..CostModels::default()
+        };
+        let budget = ExBudget {
+            cpu: 10_000_000_000_000,
+            mem: 14_000_000_000,
+        };
+        let r = eval_script_bytes_gated(&bytes, ScriptLanguage::PlutusV2, 10, &models, budget);
+        r.map(|o| o.consumed.cpu > 0).map_err(|e| format!("{e:?}"))
+    });
+    assert_eq!(outcome, Ok(true), "phase 2 evaluates the script");
+    assert!(peak > 20 * MIB, "peak {} MiB", peak / MIB);
+    assert!(live < 2 * MIB, "{} MiB still live", live / MIB);
+}
