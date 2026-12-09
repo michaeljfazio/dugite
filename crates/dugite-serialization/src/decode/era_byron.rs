@@ -273,6 +273,43 @@ fn read_byron_list<T>(
     Ok(out)
 }
 
+/// A Byron `VerificationKey`: cardano-crypto-wrapper rev 95b369053fd3,
+/// `Cardano/Crypto/Signing/VerificationKey.hs` L88-97, `decCBOR = fmap VerificationKey
+/// decCBORXPub`, `decCBORXPub = toCborError . CC.xpub =<< decodeBytesCanonical`.
+/// cborg's `decodeBytesCanonical` (`Codec/CBOR/Read.hs`, `ConsumeBytesCanonical`) takes only
+/// the DEFINITE byte-string heads `0x40..=0x5b` (an indefinite `0x5f` is a failure, as it is for
+/// `decodeBytes`) and ALSO requires the length to be written in its shortest form
+/// (`isIntCanonical`, L1648-1661: a `0x58` head needs a length above 0x17, `0x59` above 0xff,
+/// `0x5a` above 0xffff, `0x5b` above 0xffffffff).
+fn read_byron_vk(r: &mut Reader<'_>) -> Result<Vec<u8>, SerializationError> {
+    let head = r.peek_byte();
+    let bytes = r.read_bytes()?;
+    let n = bytes.len() as u64;
+    let canonical = match head {
+        Some(0x58) => n > 0x17,
+        Some(0x59) => n > 0xff,
+        Some(0x5a) => n > 0xffff,
+        Some(0x5b) => n > 0xffff_ffff,
+        _ => true,
+    };
+    if !canonical {
+        return Err(SerializationError::CborDecode(format!(
+            "byron verification key: non-canonical length prefix for {n} bytes (decodeBytesCanonical)"
+        )));
+    }
+    Ok(bytes.to_vec())
+}
+
+/// A Byron `Signature a`: `Cardano/Crypto/Signing/Signature.hs` L129-143,
+/// `decCBORXSignature = toCborError . CC.xsignature =<< decCBOR` at `ByteString`, i.e.
+/// `decodeBytes` (cardano-ledger-binary `Decoding/Decoder.hs` L353-363,
+/// `ifDecoderVersionAtLeast 12 decodeBytesDefOrIndef decodeBytesDefinite`). Byron decodes at
+/// version 1 (`fromByronCBOR`, `Decoding/DecCBOR.hs` L134-135, `byronProtVer`), so a chunked
+/// (indefinite) string is refused; a non-shortest length is not.
+fn read_byron_signature(r: &mut Reader<'_>) -> Result<Vec<u8>, SerializationError> {
+    Ok(r.read_bytes()?.to_vec())
+}
+
 /// A CBOR head of `major` for `n`, in the shortest form (what `cborg` writes).
 fn cbor_head(major: u8, n: u64) -> Vec<u8> {
     let m = major << 5;
@@ -571,9 +608,9 @@ fn read_byron_dlg_cert(r: &mut Reader<'_>) -> Result<ByronDlgCert, Serialization
     let epoch_start = r.position();
     let epoch = r.read_uint()?;
     let epoch_raw = r.slice_from(epoch_start).to_vec();
-    let issuer_vk = r.read_bytes_owned()?;
-    let delegate_vk = r.read_bytes_owned()?;
-    let signature = r.read_bytes_owned()?;
+    let issuer_vk = read_byron_vk(r)?;
+    let delegate_vk = read_byron_vk(r)?;
+    let signature = read_byron_signature(r)?;
     Ok(ByronDlgCert {
         epoch,
         issuer_vk,
@@ -584,8 +621,13 @@ fn read_byron_dlg_cert(r: &mut Reader<'_>) -> Result<ByronDlgCert, Serialization
 }
 
 /// Read `dlgPayload = [* dlg]`.
+///
+/// `Delegation.Payload` is `[Certificate]` read with `decCBOR` (`Delegation/Payload.hs`
+/// L77-80, `annotatedDecoder decCBOR`), i.e. `DecCBOR [a]` = `decodeList` (cardano-ledger-binary
+/// `DecCBOR.hs` L446-448), which at Byron's decoder version 1 is `decodeListWith`: an
+/// INDEFINITE list only (`Decoder.hs` L537-543, L553-557). A definite list is refused.
 fn read_byron_dlg_payload(r: &mut Reader<'_>) -> Result<Vec<ByronDlgCert>, SerializationError> {
-    r.read_array(read_byron_dlg_cert)
+    read_byron_list(r, "delegation payload", read_byron_dlg_cert)
 }
 
 /// Read `blockSig = [2, [dlg, signature]]` (`Header.hs:648-701`,
@@ -629,7 +671,7 @@ fn read_byron_block_sig(r: &mut Reader<'_>) -> Result<(Vec<u8>, Vec<u8>), Serial
     }
     let cert = read_byron_dlg_cert(r)?;
     // signature :: Signature ToSign — the block's own signature, raw bytes.
-    let signature = r.read_bytes_owned()?;
+    let signature = read_byron_signature(r)?;
     Ok((cert.delegate_vk, signature))
 }
 
@@ -761,9 +803,9 @@ fn read_byron_upprop(r: &mut Reader<'_>) -> Result<ByronUpdProposal, Serializati
     r.skip()?;
     let body_span = r.slice_from(body_start).to_vec();
     // from: pubkey — the proposer's key (see doc comment above).
-    let proposer_vk = r.read_bytes_owned()?;
+    let proposer_vk = read_byron_vk(r)?;
     // signature — captured (issue #1092, design doc §4.1; previously discarded).
-    let signature = r.read_bytes_owned()?;
+    let signature = read_byron_signature(r)?;
 
     let raw = r.slice_from(start);
     let up_id = blake2b_256(raw);
@@ -794,7 +836,7 @@ fn read_byron_upvote(r: &mut Reader<'_>) -> Result<ByronUpdVote, SerializationEr
             "byron upvote: expected array(4), got {n:?}"
         )));
     }
-    let voter_vk = r.read_bytes_owned()?;
+    let voter_vk = read_byron_vk(r)?;
     // proposalId — span captured (issue #1092, design doc §4.2): the vote
     // signs the element's own raw wire bytes, header included, not a
     // re-encode of the decoded `Hash32`.
@@ -802,7 +844,7 @@ fn read_byron_upvote(r: &mut Reader<'_>) -> Result<ByronUpdVote, SerializationEr
     let proposal_id = read_hash32(r)?;
     let proposal_id_raw = r.slice_from(proposal_id_start).to_vec();
     let _vote = r.read_bool()?;
-    let signature = r.read_bytes_owned()?;
+    let signature = read_byron_signature(r)?;
     Ok(ByronUpdVote {
         voter_vk,
         proposal_id,
@@ -825,7 +867,9 @@ fn read_byron_upd_payload(
         )));
     }
     let proposal = read_byron_maybe(r, read_byron_upprop)?;
-    let votes = r.read_array(read_byron_upvote)?;
+    // `payloadVotes :: [AVote a]` is `decCBOR` (`Update/Payload.hs` L93-97): `decodeList` at
+    // version 1, an INDEFINITE list only, like the delegation payload.
+    let votes = read_byron_list(r, "update votes", read_byron_upvote)?;
     Ok((proposal, votes))
 }
 
@@ -994,7 +1038,7 @@ pub fn decode_byron_main_block(
     // is NOT wired into `BlockHeader.issuer_vkey`, which feeds the Shelley
     // `bprev` overlay-schedule read at the era seam and must stay empty for
     // Byron.
-    let issuer_pubkey = r.read_bytes_owned()?;
+    let issuer_pubkey = read_byron_vk(&mut r)?;
 
     // difficulty = [uint] — span captured (consensus-data element 2, part of
     // the block-signature message).
@@ -2329,9 +2373,11 @@ mod tests {
 
         let dlg_issuer = [0x22u8; 64];
         let dlg_delegate = [0x33u8; 64];
+        // `[Certificate]` is an INDEFINITE list at Byron's decoder version (`decodeListWith`).
         let dlg_payload = {
-            let mut v = vec![0x81u8]; // array(1)
+            let mut v = vec![0x9fu8];
             v.extend(cbor_dlg_cert(0, &dlg_issuer, &dlg_delegate, &[0u8; 64]));
+            v.push(0xff);
             v
         };
 
@@ -2341,10 +2387,12 @@ mod tests {
         let voter_a = [0x55u8; 64];
         let voter_b = [0x66u8; 64];
         let fake_proposal_id = [0xEEu8; 32];
+        // `[AVote]` is an INDEFINITE list at Byron's decoder version (`decodeListWith`).
         let votes = {
-            let mut v = vec![0x82u8]; // array(2)
+            let mut v = vec![0x9fu8];
             v.extend(cbor_upvote(&voter_a, &fake_proposal_id));
             v.extend(cbor_upvote(&voter_b, &fake_proposal_id));
+            v.push(0xff);
             v
         };
         let upd_payload = cbor_arr2(&cbor_arr1(&upprop), &votes);

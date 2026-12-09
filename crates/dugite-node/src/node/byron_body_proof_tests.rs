@@ -136,11 +136,12 @@ fn changed_delegation_payload_is_rejected_at_apply() {
     let tail = [0x9fu8, 0xff, 0x82, 0x80, 0x9f, 0xff, 0x81, 0xa0];
     assert_eq!(&honest[honest.len() - tail.len()..], &tail);
     let at = honest.len() - 6; // start of the update payload
-    let mut cert = vec![0x81, 0x84, 0x00]; // [ [epoch 0,
+    let mut cert = vec![0x9f, 0x84, 0x00]; // 9f [ [epoch 0,
     for _ in 0..3 {
         cert.extend([0x58, 0x40]); // bytes(64) x3: issuer, delegate, sig
         cert.extend([0x11u8; 64]);
     }
+    cert.push(0xff); // the payload list is indefinite (`decodeListWith`)
     let mut tampered = honest[..at - 2].to_vec();
     tampered.extend(cert);
     tampered.extend_from_slice(&honest[at..]);
