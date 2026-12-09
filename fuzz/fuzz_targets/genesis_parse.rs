@@ -353,6 +353,22 @@ fn check_ratio_fields(
             judge(&["poolVotingThresholds", key], Unit, c_ok, Some(r(v)));
         }
     }
+    // `ucppMinFeeRefScriptCostPerByte :: NonNegativeInterval` and the committee's
+    // `committeeThreshold :: UnitInterval` (cardano-ledger 95b369053fd3 `Conway/PParams.hs`
+    // L756 and `Conway/Governance/Procedures.hs` L616).
+    judge(
+        &["minFeeRefScriptCostPerByte"],
+        NonNegative,
+        c_ok,
+        c.and_then(|g| g.min_fee_ref_script_cost_per_byte.as_ref())
+            .map(r),
+    );
+    judge(
+        &["committee", "threshold"],
+        Unit,
+        c_ok,
+        c.and_then(|g| g.committee_threshold()),
+    );
     // genesis staking pools' `margin :: UnitInterval`
     if let Some(pools) = raw_literal(text, &["staking", "pools"]) {
         if let Ok(map) = serde_json::from_str::<HashMap<String, Box<RawValue>>>(&pools) {
@@ -395,6 +411,8 @@ fn check_ratio_fields(
         ] {
             judge(&["poolVotingThresholds", key], Unit, false, None);
         }
+        judge(&["minFeeRefScriptCostPerByte"], NonNegative, false, None);
+        judge(&["committee", "threshold"], Unit, false, None);
     }
     if !s_ok {
         judge(&["activeSlotsCoeff"], PositiveUnit, false, None);
