@@ -2,7 +2,7 @@
 //!
 //! Contains `Node::update_query_state()` which assembles the `NodeStateSnapshot`
 //! pushed into the `QueryHandler` on every block or periodically at tip, as well
-//! as `build_era_summaries()` for `GetEraHistory` responses.
+//! as `build_era_summaries_with()` for `GetEraHistory` responses.
 
 use super::Node;
 
@@ -986,6 +986,10 @@ impl Node {
             ShelleyPParamsSnapshot, StakePoolSnapshot, StakeSnapshotsResult,
         };
 
+        // Decided BEFORE the ledger guard below: counting the blocks takes the ChainDB lock,
+        // and the documented order is ChainDB, then ledger.
+        let known_fork_epoch = self.known_hard_fork_epoch().await;
+
         let ls = self.ledger_state.read().await;
         let eh = self.era_history.read().await;
 
@@ -1639,8 +1643,9 @@ impl Node {
             vote_delegatees,
             ledger_detail,
             drep_delegations,
-            era_summaries: self.build_era_summaries(&ls, &eh),
-            known_era_transition: known_era_transition(&eh),
+            era_summaries: self.build_era_summaries_with(&ls, &eh, known_fork_epoch),
+            known_era_transition: known_era_transition(&eh)
+                .or_else(|| known_fork_epoch.and_then(|e| known_era_end_bound(&eh, e))),
             active_slots_coeff_num: self.shelley_genesis.as_ref().map_or(1, |g| {
                 let (n, _) = float_to_rational(g.active_slots_coeff);
                 n
@@ -1783,10 +1788,14 @@ impl Node {
     ///
     /// Converts the HFC `EraHistory` state machine entries into the N2C wire
     /// format `EraSummary` types for the `GetInterpreter` query response.
-    pub fn build_era_summaries(
+    ///
+    /// `known_fork_epoch` is the epoch the ledger's next hard fork starts in when that is KNOWN
+    /// (`TransitionKnown`, see [`Self::known_hard_fork_epoch`]); `None` otherwise.
+    pub fn build_era_summaries_with(
         &self,
         ls: &dugite_ledger::LedgerState,
         eh: &dugite_consensus::era_history::EraHistory,
+        known_fork_epoch: Option<u64>,
     ) -> Vec<super::n2c_query::EraSummary> {
         use super::n2c_query::{EraBound, EraSummary};
         let tip_slot = match &ls.tip.point {
@@ -1811,8 +1820,132 @@ impl Node {
                 genesis_window: e.genesis_window,
             })
             .collect();
-        with_final_era_horizon(summaries, tip_slot)
+        match known_fork_epoch {
+            Some(epoch) => with_known_transition(summaries, epoch, tip_slot),
+            None => with_final_era_horizon(summaries, tip_slot),
+        }
     }
+
+    /// The epoch the ledger's next hard fork starts in, once it is KNOWN (`TransitionKnown`);
+    /// see [`dugite_ledger::LedgerState::known_hard_fork`].
+    ///
+    /// The `shelleyAfterVoting >= k` guard counts the selected-chain blocks at or after the
+    /// voting deadline, up to the ledger tip. The ledger lock is released before the ChainDB is
+    /// read, so the two are never held together in the reverse of the documented order.
+    pub(crate) async fn known_hard_fork_epoch(&self) -> Option<u64> {
+        let (known, deadline, k, tip_slot) = {
+            let ls = self.ledger_state.read().await;
+            (
+                ls.known_hard_fork()?,
+                ls.voting_deadline_slot(),
+                ls.security_param,
+                ls.tip.point.slot().map(|s| s.0),
+            )
+        };
+        if !known.needs_k_blocks_after_voting {
+            return Some(known.epoch);
+        }
+        // Bounded: this runs on the block-apply task and on the query refresh timer, so it must
+        // never wait on a ChainDB writer for long. A refresh that cannot read the ChainDB leaves
+        // the fork unannounced until the next one (1 Hz at tip), which is the pre-fork shape.
+        let db = tokio::time::timeout(std::time::Duration::from_millis(250), self.chain_db.read())
+            .await
+            .ok()?;
+        let counted = db.count_selected_blocks_in_slot_range(deadline, tip_slot?);
+        (counted as u64 >= k).then_some(known.epoch)
+    }
+}
+
+/// The bound at the start of `epoch`, for an era that starts at `start`
+/// (`mkUpperBound`: whole epochs from the start; the slot and the time follow).
+fn era_bound_at_epoch(
+    start_slot: u64,
+    start_epoch: u64,
+    start_time_pico: u128,
+    epoch_size: u64,
+    slot_length_ms: u64,
+    epoch: u64,
+) -> super::n2c_query::EraBound {
+    let slots = (epoch - start_epoch) * epoch_size;
+    super::n2c_query::EraBound {
+        slot: start_slot + slots,
+        epoch,
+        time_pico: start_time_pico + u128::from(slots) * u128::from(slot_length_ms) * 1_000_000_000,
+    }
+}
+
+/// `TransitionKnown epoch` for the final era of an `EraHistory` reply, as `reconstructSummary`
+/// builds it (ouroboros-consensus release-5.4.0.1 `HardFork/Combinator/State/Infra.hs`
+/// L212-240):
+///
+/// ```haskell
+/// TransitionKnown epoch ->
+///   let currentEnd = History.mkUpperBound params currentStart epoch
+///       nextStart = currentEnd
+///    in NonEmptyCons EraSummary { eraStart = currentStart, eraParams = params
+///                               , eraEnd = EraEnd currentEnd }
+///         $ NonEmptyOne EraSummary { eraStart = nextStart, eraParams = nextParams
+///                                  , eraEnd = applySafeZone nextParams nextStart (boundSlot nextStart) }
+/// ```
+///
+/// The current era ends AT the fork epoch (not at a safe-zone horizon, which can lie past it)
+/// and the next era is bounded from its own start. The Shelley-family parameters are the same
+/// in every era (`shelleyEraParams genesis`), so the next era copies the current one's. The
+/// final era's end is then bounded as `with_final_era_horizon` bounds any open final era, which
+/// for the appended era anchors at its start slot.
+pub(crate) fn with_known_transition(
+    mut summaries: Vec<super::n2c_query::EraSummary>,
+    fork_epoch: u64,
+    tip_slot: Option<u64>,
+) -> Vec<super::n2c_query::EraSummary> {
+    use super::n2c_query::EraSummary;
+    let Some(last) = summaries.last_mut() else {
+        return summaries;
+    };
+    if last.end.is_some() || last.epoch_size == 0 || fork_epoch <= last.start_epoch {
+        return with_final_era_horizon(summaries, tip_slot);
+    }
+    let end = era_bound_at_epoch(
+        last.start_slot,
+        last.start_epoch,
+        last.start_time_pico,
+        last.epoch_size,
+        last.slot_length_ms,
+        fork_epoch,
+    );
+    let next = EraSummary {
+        start_slot: end.slot,
+        start_epoch: end.epoch,
+        start_time_pico: end.time_pico,
+        end: None,
+        epoch_size: last.epoch_size,
+        slot_length_ms: last.slot_length_ms,
+        safe_zone: last.safe_zone,
+        genesis_window: last.genesis_window,
+    };
+    last.end = Some(end);
+    summaries.push(next);
+    with_final_era_horizon(summaries, tip_slot)
+}
+
+/// The end of the era history's open final era if it ended at `fork_epoch`: the bound
+/// `GetEraStart` answers for the next era when the transition is known.
+pub(crate) fn known_era_end_bound(
+    eh: &dugite_consensus::era_history::EraHistory,
+    fork_epoch: u64,
+) -> Option<super::n2c_query::EraBound> {
+    let last = eh.to_era_summary_exports().pop()?;
+    if last.end.is_some() || last.epoch_size == 0 || fork_epoch <= last.start_epoch {
+        return None;
+    }
+    Some(era_bound_at_epoch(
+        last.start_slot,
+        last.start_epoch,
+        last.start_time_pico,
+        last.epoch_size,
+        last.slot_length_ms,
+        fork_epoch,
+    ))
 }
 
 /// Bound the final era of an `EraHistory` reply by its safe zone, as `summarize` does.
@@ -1856,7 +1989,7 @@ pub(crate) fn with_final_era_horizon(
 
 /// The end of the CURRENT era when its transition is KNOWN, from the era history itself.
 ///
-/// Read from the raw exports, NOT from [`Node::build_era_summaries`]: the `GetInterpreter`
+/// Read from the raw exports, NOT from [`Node::build_era_summaries_with`]: the `GetInterpreter`
 /// summaries give the final era a safe-zone horizon as its end (`with_final_era_horizon`),
 /// which is not a transition. `GetEraStart` for the next era answers `Nothing` unless a
 /// transition is known (consensus `SituatedNext`).
@@ -3669,5 +3802,32 @@ mod tests {
         assert_eq!((end.slot, end.epoch), (172_800 + 86_400, 3));
         let again = with_final_era_horizon(h.clone(), Some(10_000_000));
         assert_eq!(again[0].end.as_ref().unwrap().slot, end.slot);
+    }
+
+    /// `TransitionKnown`: a preview-shaped Conway era (epoch 86,400 slots, safe zone 25,920)
+    /// that starts at epoch 2 and forks at epoch 5 ends at slot `172,800 + 3 * 86,400 =
+    /// 432,000`, epoch 5, and the next era starts there and is bounded by its own safe zone
+    /// from its start: one epoch later. Hand-derived from `reconstructSummary`.
+    #[test]
+    fn a_known_transition_splits_the_final_era_at_the_fork_epoch() {
+        let h = with_known_transition(final_era(172_800, 2), 5, Some(200_000));
+        assert_eq!(h.len(), 2);
+        let end = h[0].end.as_ref().expect("the current era ends at the fork");
+        assert_eq!((end.slot, end.epoch), (432_000, 5));
+        assert_eq!(end.time_pico, 432_000 * 1_000_000_000_000);
+        assert_eq!(
+            (h[1].start_slot, h[1].start_epoch, h[1].start_time_pico),
+            (432_000, 5, end.time_pico)
+        );
+        let next_end = h[1].end.as_ref().expect("bounded by its own safe zone");
+        assert_eq!((next_end.slot, next_end.epoch), (432_000 + 86_400, 6));
+        // The unknown-transition bound would have been the tip's horizon, epoch 3.
+        let unknown = with_final_era_horizon(final_era(172_800, 2), Some(200_000));
+        assert_eq!(unknown[0].end.as_ref().unwrap().epoch, 3);
+        // A fork epoch at or before the era's start is not a split.
+        assert_eq!(
+            with_known_transition(final_era(172_800, 2), 2, None).len(),
+            1
+        );
     }
 }

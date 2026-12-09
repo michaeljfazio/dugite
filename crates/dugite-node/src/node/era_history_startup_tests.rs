@@ -248,7 +248,7 @@ async fn get_era_start_for_the_next_era_is_not_the_safe_zone_horizon() {
         let ls = h.node.ledger_state.read().await;
         let eh = h.node.era_history.read().await;
         (
-            h.node.build_era_summaries(&ls, &eh),
+            h.node.build_era_summaries_with(&ls, &eh, None),
             crate::node::query::known_era_transition(&eh),
         )
     };
@@ -282,6 +282,215 @@ async fn get_era_start_for_the_next_era_is_not_the_safe_zone_horizon() {
         QueryResult::EraStart(None) => {}
         other => panic!("the next era has no known start, got {other:?}"),
     }
+}
+
+/// A hard fork the ledger KNOWS is coming (`TransitionKnown`) ends the current era at the fork
+/// epoch and starts the next era there, instead of ending the current era at its safe-zone
+/// horizon (which can lie past the fork) with no next era (#1609).
+///
+/// ouroboros-consensus release-5.4.0.1 `HardFork/Combinator/State/Infra.hs` L212-240
+/// (`reconstructSummary`, `TransitionKnown`); `Shelley/ShelleyHFC.hs` L244-246
+/// (`TriggerHardForkAtEpoch epoch -> Just epoch`). Driven through the node's own builders and
+/// the real query handler: `GetInterpreter` and `GetEraStart`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_known_hard_fork_ends_the_era_at_the_fork_epoch_and_starts_the_next() {
+    use crate::node::n2c_query::{NodeStateSnapshot, QueryHandler, QueryResult};
+    let mut h = Harness::new_with(10, 40, dugite_storage::StorageConfig::default()).await;
+    let _ = h.bootstrap(Era::Conway, 10).await;
+    let fork_epoch = {
+        let mut ls = h.node.ledger_state.write().await;
+        let fork_epoch = ls.epoch.0 + 3;
+        ls.set_hard_fork_triggers([(Era::Dijkstra, fork_epoch)].into_iter().collect());
+        fork_epoch
+    };
+    assert_eq!(h.node.known_hard_fork_epoch().await, Some(fork_epoch));
+
+    let (summaries, known) = {
+        let ls = h.node.ledger_state.read().await;
+        let eh = h.node.era_history.read().await;
+        (
+            h.node.build_era_summaries_with(&ls, &eh, Some(fork_epoch)),
+            crate::node::query::known_era_end_bound(&eh, fork_epoch),
+        )
+    };
+    let (conway, dijkstra) = (
+        &summaries[summaries.len() - 2],
+        &summaries[summaries.len() - 1],
+    );
+    let end = conway.end.as_ref().expect("Conway ends at the fork");
+    assert_eq!(end.epoch, fork_epoch);
+    assert_eq!(
+        end.slot,
+        conway.start_slot + (fork_epoch - conway.start_epoch) * conway.epoch_size
+    );
+    // The next era starts exactly where the current one ends, with the same parameters, and is
+    // bounded by its own safe zone from that start.
+    assert_eq!(
+        (
+            dijkstra.start_slot,
+            dijkstra.start_epoch,
+            dijkstra.start_time_pico
+        ),
+        (end.slot, end.epoch, end.time_pico)
+    );
+    assert_eq!(dijkstra.epoch_size, conway.epoch_size);
+    assert_eq!(dijkstra.safe_zone, conway.safe_zone);
+    let dijkstra_end = dijkstra
+        .end
+        .as_ref()
+        .expect("the next era is bounded by its safe zone");
+    let safe_epochs = dijkstra.safe_zone.div_ceil(dijkstra.epoch_size);
+    assert_eq!(dijkstra_end.epoch, dijkstra.start_epoch + safe_epochs);
+    assert_eq!(
+        known.as_ref().map(|b| (b.slot, b.epoch)),
+        Some((end.slot, end.epoch))
+    );
+
+    // The real handler: GetInterpreter reports both, GetEraStart(Dijkstra) the fork bound.
+    let mut handler = QueryHandler::new(11);
+    handler.update_state(NodeStateSnapshot {
+        era: Era::Conway.to_era_index(),
+        era_summaries: summaries.clone(),
+        known_era_transition: known,
+        ..Default::default()
+    });
+    // `[3, [0, [1, [0], era]]]`: `QueryAnytime GetEraStart` for the era after Conway.
+    let query = [
+        0x82,
+        0x03,
+        0x82,
+        0x00,
+        0x83,
+        0x01,
+        0x81,
+        0x00,
+        Era::Dijkstra.to_era_index() as u8,
+    ];
+    match handler.handle_query_cbor(&query) {
+        QueryResult::EraStart(Some(b)) => assert_eq!((b.slot, b.epoch), (end.slot, end.epoch)),
+        other => panic!("a known fork has a known start, got {other:?}"),
+    }
+    // `[3, [0, [2, [0]]]]`: `QueryHardFork GetInterpreter`.
+    match handler.handle_query_cbor(&[0x82, 0x03, 0x82, 0x00, 0x82, 0x02, 0x81, 0x00]) {
+        QueryResult::EraHistory(got) => assert_eq!(got.len(), summaries.len()),
+        other => panic!("GetInterpreter, got {other:?}"),
+    }
+}
+
+/// Without a known fork nothing changes: the final era is bounded by its safe zone, one entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_known_hard_fork_leaves_one_final_era() {
+    let mut h = Harness::new_with(10, 40, dugite_storage::StorageConfig::default()).await;
+    let _ = h.bootstrap(Era::Conway, 10).await;
+    assert_eq!(h.node.known_hard_fork_epoch().await, None);
+    let ls = h.node.ledger_state.read().await;
+    let eh = h.node.era_history.read().await;
+    let summaries = h.node.build_era_summaries_with(&ls, &eh, None);
+    assert_eq!(
+        summaries.len(),
+        eh.to_era_summary_exports().len(),
+        "no era is added without a known fork"
+    );
+    assert!(
+        summaries.iter().all(|s| s.end.is_some()),
+        "the final era is bounded by its safe zone"
+    );
+}
+
+/// The version trigger: `shelleyTransition` needs a DEFINITE update to the next era's first
+/// protocol-version major AND `shelleyAfterVoting >= k` (ShelleyHFC.hs L219-226). The count is
+/// the selected chain's blocks at or after the voting deadline, up to the ledger tip.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_version_trigger_is_known_only_after_k_blocks_past_the_voting_deadline() {
+    use dugite_ledger::state::FuturePParams;
+    use dugite_primitives::block::Point;
+    use dugite_primitives::hash::Hash32;
+    use dugite_primitives::time::{BlockNo, SlotNo};
+
+    let mut h = Harness::new_with(10, 40, dugite_storage::StorageConfig::default()).await;
+    let _ = h.bootstrap(Era::Conway, 10).await;
+
+    // A definite update to Dijkstra's first major (12), through the real governance state.
+    {
+        let mut ls = h.node.ledger_state.write().await;
+        let mut pp = ls.epochs.protocol_params.clone();
+        pp.protocol_version_major = 12;
+        std::sync::Arc::make_mut(&mut ls.gov.governance).future_pparams =
+            FuturePParams::DefinitePParamsUpdate(Box::new(pp));
+    }
+    let (k, deadline, epoch) = {
+        let ls = h.node.ledger_state.read().await;
+        (ls.security_param, ls.voting_deadline_slot(), ls.epoch.0)
+    };
+    let have = {
+        let tip_slot = h.node.ledger_state.read().await.tip.point.slot().unwrap().0;
+        h.node
+            .chain_db
+            .read()
+            .await
+            .count_selected_blocks_in_slot_range(deadline, tip_slot)
+    } as u64;
+    assert!(have < k, "the bootstrap chain is shorter than k");
+
+    // Extend the chain by blocks AFTER the deadline, moving the ledger tip with it.
+    let mut known_at = None;
+    let (mut slot, mut block_no, mut prev) = {
+        let ls = h.node.ledger_state.read().await;
+        let (s, hash) = match &ls.tip.point {
+            Point::Specific(s, hash) => (s.0, *hash),
+            Point::Origin => panic!("bootstrapped"),
+        };
+        (s, ls.tip.block_number.0, hash)
+    };
+    for n in have..=k {
+        if n > have {
+            slot += 1;
+            block_no += 1;
+            let mut hb = [0u8; 32];
+            hb[..8].copy_from_slice(&slot.to_be_bytes());
+            hb[8] = 0xEE;
+            let hash = Hash32::from_bytes(hb);
+            h.node
+                .chain_db
+                .write()
+                .await
+                .add_block(hash, SlotNo(slot), BlockNo(block_no), prev, vec![0u8; 8])
+                .unwrap();
+            let mut ls = h.node.ledger_state.write().await;
+            ls.tip.point = Point::Specific(SlotNo(slot), hash);
+            ls.tip.block_number = BlockNo(block_no);
+            prev = hash;
+        }
+        let got = h.node.known_hard_fork_epoch().await;
+        if n < k {
+            assert_eq!(got, None, "{n} of {k} blocks past the deadline");
+        } else {
+            known_at = got;
+        }
+    }
+    assert_eq!(known_at, Some(epoch + 1), "k blocks past the deadline");
+
+    // A merely POTENTIAL update, or a definite one to the current era's major, is not a fork.
+    {
+        let mut ls = h.node.ledger_state.write().await;
+        let mut pp = ls.epochs.protocol_params.clone();
+        pp.protocol_version_major = 11;
+        std::sync::Arc::make_mut(&mut ls.gov.governance).future_pparams =
+            FuturePParams::DefinitePParamsUpdate(Box::new(pp.clone()));
+    }
+    assert_eq!(h.node.known_hard_fork_epoch().await, None, "same era");
+    {
+        let mut ls = h.node.ledger_state.write().await;
+        let mut pp = ls.epochs.protocol_params.clone();
+        pp.protocol_version_major = 12;
+        std::sync::Arc::make_mut(&mut ls.gov.governance).future_pparams =
+            FuturePParams::PotentialPParamsUpdate(Some(Box::new(pp)));
+    }
+    assert_eq!(
+        h.node.known_hard_fork_epoch().await,
+        None,
+        "not yet definite"
+    );
 }
 
 /// `[ {0: [[txid, 0]], 1: [[address, 1_000_000]], 2: fee [, 6: update]}, {}, true, null ]`.
