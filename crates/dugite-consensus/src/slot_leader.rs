@@ -16,7 +16,11 @@ use dugite_primitives::time::SlotNo;
 /// Check if a pool is the slot leader for a given slot.
 ///
 /// Uses the domain-separated leader value: Blake2b-256("L" || vrf_output)
-pub fn is_slot_leader(vrf_output: &[u8], relative_stake: f64, active_slot_coeff: f64) -> bool {
+pub fn is_slot_leader(
+    vrf_output: &[u8],
+    relative_stake: f64,
+    active_slot_coeff: (u64, u64),
+) -> bool {
     let leader_value = vrf_leader_value(vrf_output);
     dugite_crypto::vrf::check_leader_value(&leader_value, relative_stake, active_slot_coeff)
 }
@@ -124,8 +128,8 @@ pub fn tpraos_nonce_vrf_input(epoch_nonce: &Hash32, slot: SlotNo) -> Vec<u8> {
 }
 
 /// Expected number of blocks per epoch
-pub fn expected_blocks_per_epoch(epoch_length: u64, active_slot_coeff: f64) -> f64 {
-    epoch_length as f64 * active_slot_coeff
+pub fn expected_blocks_per_epoch(epoch_length: u64, active_slot_coeff: (u64, u64)) -> f64 {
+    epoch_length as f64 * active_slot_coeff.0 as f64 / active_slot_coeff.1 as f64
 }
 
 /// A slot where the pool is elected as leader
@@ -498,7 +502,7 @@ mod tests {
         for byte_val in [0x00u8, 0x01, 0x10, 0x80, 0xFF] {
             let output = [byte_val; 64];
             assert!(
-                !is_slot_leader(&output, 0.0, 0.05),
+                !is_slot_leader(&output, 0.0, (1, 20)),
                 "Zero stake must never be elected (output[0]={byte_val:#04x})"
             );
         }
@@ -515,7 +519,7 @@ mod tests {
             let output = [i; 64];
             // The leader value is Blake2b-256("L" || output), which distributes
             // outputs uniformly — we expect ~5% to pass the threshold.
-            if is_slot_leader(&output, 1.0, 0.05) {
+            if is_slot_leader(&output, 1.0, (1, 20)) {
                 elected += 1;
             } else {
                 not_elected += 1;
@@ -540,14 +544,14 @@ mod tests {
         // Instead, use the internal check_leader_value with a hand-crafted leader value.
         let zero_leader_value = [0u8; 32]; // certNat = 0, guaranteed to pass
         assert!(
-            dugite_crypto::vrf::check_leader_value(&zero_leader_value, 0.01, 0.05),
+            dugite_crypto::vrf::check_leader_value(&zero_leader_value, 0.01, (1, 20)),
             "certNat=0 must always elect (phi_f(0.01) > 0)"
         );
 
         // Very high leader value: certNat ≈ 2^256 → ratio ≈ 1.0 >> phi_f(0.01)
         let max_leader_value = [0xFFu8; 32]; // certNat = 2^256 - 1
         assert!(
-            !dugite_crypto::vrf::check_leader_value(&max_leader_value, 0.01, 0.05),
+            !dugite_crypto::vrf::check_leader_value(&max_leader_value, 0.01, (1, 20)),
             "certNat near max must NOT elect for 1% stake"
         );
     }
@@ -558,13 +562,13 @@ mod tests {
     fn test_check_slot_leadership_50pct_stake() {
         let zero_lv = [0u8; 32];
         assert!(
-            dugite_crypto::vrf::check_leader_value(&zero_lv, 0.5, 0.05),
+            dugite_crypto::vrf::check_leader_value(&zero_lv, 0.5, (1, 20)),
             "certNat=0 must always elect for 50% stake"
         );
 
         let high_lv = [0xFFu8; 32];
         assert!(
-            !dugite_crypto::vrf::check_leader_value(&high_lv, 0.5, 0.05),
+            !dugite_crypto::vrf::check_leader_value(&high_lv, 0.5, (1, 20)),
             "certNat near max must NOT elect for 50% stake"
         );
     }
@@ -582,7 +586,7 @@ mod tests {
 
             let results: Vec<bool> = stakes
                 .iter()
-                .map(|&s| dugite_crypto::vrf::check_leader_value(&leader_value, s, 0.05))
+                .map(|&s| dugite_crypto::vrf::check_leader_value(&leader_value, s, (1, 20)))
                 .collect();
 
             // If elected at index i, must be elected at all j > i (larger stakes)
@@ -608,8 +612,8 @@ mod tests {
         let test_lv = [0x08u8; 32]; // certNat ratio ≈ 0.031
         let stake = 0.5;
 
-        let elected_f005 = dugite_crypto::vrf::check_leader_value(&test_lv, stake, 0.05);
-        let elected_f010 = dugite_crypto::vrf::check_leader_value(&test_lv, stake, 0.10);
+        let elected_f005 = dugite_crypto::vrf::check_leader_value(&test_lv, stake, (1, 20));
+        let elected_f010 = dugite_crypto::vrf::check_leader_value(&test_lv, stake, (1, 10));
 
         if elected_f005 {
             assert!(
@@ -626,11 +630,11 @@ mod tests {
     fn test_check_slot_leadership_tpraos_zero_elected() {
         let zero_output = [0u8; 64];
         assert!(
-            dugite_crypto::vrf::check_leader_value_tpraos(&zero_output, 1.0, 0.05),
+            dugite_crypto::vrf::check_leader_value_tpraos(&zero_output, 1.0, (1, 20)),
             "TPraos: certNat=0 must always be elected with non-zero stake"
         );
         assert!(
-            dugite_crypto::vrf::check_leader_value_tpraos(&zero_output, 0.01, 0.05),
+            dugite_crypto::vrf::check_leader_value_tpraos(&zero_output, 0.01, (1, 20)),
             "TPraos: certNat=0 must be elected for 1% stake"
         );
     }
@@ -640,7 +644,7 @@ mod tests {
     fn test_check_slot_leadership_tpraos_max_not_elected() {
         let max_output = [0xFFu8; 64]; // certNat = 2^512 - 1
         assert!(
-            !dugite_crypto::vrf::check_leader_value_tpraos(&max_output, 1.0, 0.05),
+            !dugite_crypto::vrf::check_leader_value_tpraos(&max_output, 1.0, (1, 20)),
             "TPraos: certNat near max must NOT be elected"
         );
     }
@@ -650,7 +654,7 @@ mod tests {
     fn test_check_slot_leadership_tpraos_zero_stake() {
         let zero_output = [0u8; 64];
         assert!(
-            !dugite_crypto::vrf::check_leader_value_tpraos(&zero_output, 0.0, 0.05),
+            !dugite_crypto::vrf::check_leader_value_tpraos(&zero_output, 0.0, (1, 20)),
             "TPraos: zero stake must never be elected"
         );
     }
@@ -929,7 +933,7 @@ mod tests {
             let mut lv = [0u8; 32];
             let high = (fraction * u64::MAX as f64) as u64;
             lv[..8].copy_from_slice(&high.to_be_bytes());
-            if dugite_crypto::vrf::check_leader_value(&lv, stake, f) {
+            if dugite_crypto::vrf::check_leader_value(&lv, stake, (1, 20)) {
                 elected += 1;
             }
         }
@@ -958,7 +962,7 @@ mod tests {
             let mut lv = [0u8; 32];
             let high = (fraction * u64::MAX as f64) as u64;
             lv[..8].copy_from_slice(&high.to_be_bytes());
-            if dugite_crypto::vrf::check_leader_value(&lv, stake, f) {
+            if dugite_crypto::vrf::check_leader_value(&lv, stake, (1, 20)) {
                 elected += 1;
             }
         }
@@ -988,7 +992,7 @@ mod tests {
             let mut lv = [0u8; 32];
             let high = (fraction * u64::MAX as f64) as u64;
             lv[..8].copy_from_slice(&high.to_be_bytes());
-            if dugite_crypto::vrf::check_leader_value(&lv, stake, f) {
+            if dugite_crypto::vrf::check_leader_value(&lv, stake, (1, 20)) {
                 elected += 1;
             }
         }
@@ -1009,7 +1013,7 @@ mod tests {
     /// Mainnet: 432000 slots/epoch * f=0.05 = 21600 expected blocks.
     #[test]
     fn test_expected_blocks_mainnet() {
-        let expected = expected_blocks_per_epoch(432_000, 0.05);
+        let expected = expected_blocks_per_epoch(432_000, (1, 20));
         assert!(
             (expected - 21_600.0).abs() < 0.01,
             "Mainnet should expect 21600 blocks/epoch, got {expected}"
@@ -1019,7 +1023,7 @@ mod tests {
     /// Preview testnet: 86400 slots/epoch * f=0.05 = 4320 expected blocks.
     #[test]
     fn test_expected_blocks_preview() {
-        let expected = expected_blocks_per_epoch(86_400, 0.05);
+        let expected = expected_blocks_per_epoch(86_400, (1, 20));
         assert!(
             (expected - 4_320.0).abs() < 0.01,
             "Preview should expect 4320 blocks/epoch, got {expected}"
@@ -1029,7 +1033,7 @@ mod tests {
     /// f=1.0: all slots should be filled (expected = epoch_length).
     #[test]
     fn test_expected_blocks_all_slots_filled() {
-        let expected = expected_blocks_per_epoch(432_000, 1.0);
+        let expected = expected_blocks_per_epoch(432_000, (1, 1));
         assert!(
             (expected - 432_000.0).abs() < 0.01,
             "With f=1.0, all slots should be expected to be filled"
@@ -1070,8 +1074,8 @@ mod tests {
 
         // Step 5: check election — the leader value must be consistent
         // with is_slot_leader (which also calls vrf_leader_value internally)
-        let from_is_leader = is_slot_leader(&raw_output, 1.0, 0.05);
-        let from_check_leader = dugite_crypto::vrf::check_leader_value(&leader_value, 1.0, 0.05);
+        let from_is_leader = is_slot_leader(&raw_output, 1.0, (1, 20));
+        let from_check_leader = dugite_crypto::vrf::check_leader_value(&leader_value, 1.0, (1, 20));
         assert_eq!(
             from_is_leader, from_check_leader,
             "is_slot_leader and check_leader_value must agree"
@@ -1185,7 +1189,7 @@ mod tests {
         // Stake > 1.0 is mathematically nonsensical but must not panic.
         // phi_f(2.0) = 1 - (1-f)^2 = 1 - 0.9025 = 0.0975.
         // certNat=0 → always elected for any positive phi.
-        let result = dugite_crypto::vrf::check_leader_value(&lv, 2.0, 0.05);
+        let result = dugite_crypto::vrf::check_leader_value(&lv, 2.0, (1, 20));
         assert!(result, "certNat=0 must always elect even with stake > 1.0");
     }
 

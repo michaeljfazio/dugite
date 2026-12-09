@@ -738,7 +738,7 @@ fn make_protocol_params(pp: &crate::schema::UtxoProtocolParams) -> ProtocolParam
         },
         protocol_version_major: 9,
         protocol_version_minor: 0,
-        active_slots_coeff: 0.05,
+        active_slots_coeff: dugite_primitives::protocol_params::MAINNET_ACTIVE_SLOTS_COEFF,
         d: Rational {
             numerator: 0,
             denominator: 1,

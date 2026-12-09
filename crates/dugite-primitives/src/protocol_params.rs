@@ -175,9 +175,14 @@ pub struct ProtocolParameters {
     pub protocol_version_minor: u64,
 
     // Consensus
-    /// Active slot coefficient (probability of a slot having a block)
+    /// Active slot coefficient (probability of a slot having a block), the exact genesis
+    /// `activeSlotsCoeff :: PositiveUnitInterval` as a reduced ratio. Never an `f64`: Haskell
+    /// derives the leader threshold, the stability window and the rewards expectation from
+    /// `unboundRational` of this value (cardano-ledger 95b369053fd3 `BaseTypes.hs` L742-756), so
+    /// a float approximation moves consensus for any network whose coefficient is not an exact
+    /// short decimal.
     #[serde(default = "default_active_slot_coeff")]
-    pub active_slots_coeff: f64,
+    pub active_slots_coeff: Rational,
 
     /// Decentralisation parameter (d): fraction of slots reserved for BFT
     /// overlay schedule. Range [0, 1] where 0 = fully decentralised (Praos),
@@ -227,9 +232,15 @@ pub struct ProtocolParameters {
     pub ref_script_cost_multiplier: Option<Rational>,
 }
 
-fn default_active_slot_coeff() -> f64 {
-    0.05
+fn default_active_slot_coeff() -> Rational {
+    MAINNET_ACTIVE_SLOTS_COEFF
 }
+
+/// Mainnet, preprod and preview `activeSlotsCoeff` (`0.05`), exactly `1 % 20`.
+pub const MAINNET_ACTIVE_SLOTS_COEFF: Rational = Rational {
+    numerator: 1,
+    denominator: 20,
+};
 
 /// Mainnet Shelley genesis `minUTxOValue` — never updated on-chain across the
 /// whole Shelley→Mary span (issue #919).
@@ -264,18 +275,19 @@ impl ProtocolParameters {
         self.min_fee_a = c.lovelace();
     }
 
-    /// Active slot coefficient (1/20 = 0.05 on mainnet)
-    pub fn active_slot_coeff(&self) -> f64 {
-        self.active_slots_coeff
+    /// Active slot coefficient as a float, for DISPLAY ONLY (metrics, query output). Consensus
+    /// and ledger code must use [`Self::active_slot_coeff_rational`].
+    pub fn active_slot_coeff_display_f64(&self) -> f64 {
+        self.active_slots_coeff.numerator as f64 / self.active_slots_coeff.denominator as f64
     }
 
-    /// Active slot coefficient as a rational (numerator, denominator).
-    ///
-    /// Converts the f64 `active_slots_coeff` to an exact rational by searching
-    /// for the smallest denominator that reconstructs the float exactly.
-    /// For mainnet (0.05) this returns (1, 20).
+    /// Active slot coefficient as the exact reduced ratio `(numerator, denominator)`
+    /// (mainnet: `(1, 20)`).
     pub fn active_slot_coeff_rational(&self) -> (u64, u64) {
-        f64_to_rational(self.active_slots_coeff)
+        (
+            self.active_slots_coeff.numerator,
+            self.active_slots_coeff.denominator,
+        )
     }
 
     /// Babbage/Conway minimum UTxO value for a simple ADA-only output (no
@@ -517,7 +529,7 @@ impl ProtocolParameters {
             },
             protocol_version_major: 9,
             protocol_version_minor: 0,
-            active_slots_coeff: 0.05,
+            active_slots_coeff: MAINNET_ACTIVE_SLOTS_COEFF,
             d: Rational {
                 numerator: 0,
                 denominator: 1,
@@ -530,43 +542,6 @@ impl ProtocolParameters {
             ref_script_cost_multiplier: None,
         }
     }
-}
-
-/// Convert an f64 to a rational numerator/denominator pair.
-///
-/// Searches for the smallest denominator (up to common Cardano denominators,
-/// then up to 1,000,000) that reconstructs the float exactly. For Cardano
-/// protocol parameters this always finds a clean fraction (e.g., 0.05 = 1/20).
-pub fn f64_to_rational(value: f64) -> (u64, u64) {
-    if value == 0.0 {
-        return (0, 1);
-    }
-    if value == 1.0 {
-        return (1, 1);
-    }
-    // Try common denominators first (covers all known Cardano active_slot_coeff values)
-    for den in [1, 2, 4, 5, 10, 20, 25, 50, 100, 200, 1000, 10000] {
-        let num = (value * den as f64).round() as u64;
-        let reconstructed = num as f64 / den as f64;
-        if (reconstructed - value).abs() < 1e-15 {
-            let g = gcd(num, den);
-            return (num / g, den / g);
-        }
-    }
-    // Fallback: use 1_000_000 as denominator
-    let den = 1_000_000u64;
-    let num = (value * den as f64).round() as u64;
-    let g = gcd(num, den);
-    (num / g, den / g)
-}
-
-fn gcd(mut a: u64, mut b: u64) -> u64 {
-    while b != 0 {
-        let t = b;
-        b = a % b;
-        a = t;
-    }
-    a
 }
 
 /// Compute `ceil(numerator * k / f)` using integer arithmetic, where `f = f_num / f_den`.
@@ -583,21 +558,6 @@ pub fn ceiling_div_by_rational(multiplier: u64, k: u64, f_num: u64, f_den: u64) 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_f64_to_rational_mainnet() {
-        // Mainnet: active_slot_coeff = 0.05 = 1/20
-        assert_eq!(f64_to_rational(0.05), (1, 20));
-    }
-
-    #[test]
-    fn test_f64_to_rational_common_values() {
-        assert_eq!(f64_to_rational(0.0), (0, 1));
-        assert_eq!(f64_to_rational(1.0), (1, 1));
-        assert_eq!(f64_to_rational(0.5), (1, 2));
-        assert_eq!(f64_to_rational(0.1), (1, 10));
-        assert_eq!(f64_to_rational(0.25), (1, 4));
-    }
 
     #[test]
     fn test_active_slot_coeff_rational() {
