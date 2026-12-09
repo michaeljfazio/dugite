@@ -815,7 +815,8 @@ struct DecodeCache {
 const SCRIPT_DECODE_CACHE_CAP: usize = 4096;
 
 /// A decode whose constants are estimated to hold more than this many heap
-/// bytes is not kept.
+/// bytes is not kept. The bound applies to one script, in one cache class
+/// (PV < 11 or PV >= 11), on one thread: the cache is per thread.
 ///
 /// Before PV11 plutus bounds neither the size of a constant's type nor how
 /// deeply its values nest, so a few KiB of script can decode to hundreds of
@@ -828,8 +829,9 @@ const SCRIPT_DECODE_CACHE_CAP: usize = 4096;
 /// script is simply decoded again where it is next needed.
 const SCRIPT_DECODE_CACHE_ENTRY_MAX_CONSTANT_BYTES: usize = 1024 * 1024;
 
-/// Bound on the estimated constant heap bytes one class of the cache holds.
-/// On overflow the class is cleared, as it is when the count cap is reached.
+/// Bound on the estimated constant heap bytes one class of the cache holds,
+/// per thread (every thread has its own cache, so the process-wide total is
+/// this times the classes times the threads). On overflow the class is cleared, as it is when the count cap is reached.
 const SCRIPT_DECODE_CACHE_MAX_CONSTANT_BYTES: usize = 64 * 1024 * 1024;
 
 /// Decode the script bytes the wire / reference-input provides.
@@ -1205,6 +1207,56 @@ mod tests {
         let mut out = Vec::new();
         minicbor::Encoder::new(&mut out).bytes(&flat).expect("cbor");
         out
+    }
+
+    /// `(program 1.0.0 (con <wrapper> unit [n elements]))` as CBOR-wrapped flat
+    /// where `wrapper` is the type atoms before `unit` (list: 7,5; array: 7,12).
+    /// Every element is the one shared unit value, but each element is still its
+    /// own `Constant` in the vector, one bit of script per element.
+    fn all_unit_sequence(wrapper: [u8; 2], n: usize) -> Vec<u8> {
+        use crate::flat::bits::BitWriter;
+        let mut w = BitWriter::new();
+        for v in [1u32, 0, 0] {
+            w.write_natural_biguint(&v.into()).expect("version");
+        }
+        w.write_bits8(4, 4).expect("term tag: constant");
+        for a in [wrapper[0], wrapper[1], 3] {
+            w.write_bit(true);
+            w.write_bits8(a, 4).expect("atom");
+        }
+        w.write_bit(false);
+        for _ in 0..n {
+            w.write_bit(true);
+        }
+        w.write_bit(false);
+        let flat = w.finish();
+        let mut out = Vec::new();
+        minicbor::Encoder::new(&mut out).bytes(&flat).expect("cbor");
+        out
+    }
+
+    /// A list or array of `unit` is the cheapest shape per bit: one bit per
+    /// element, a `Constant` in the vector for each. Only the per-element
+    /// weight in `decode_elements` accounts for it, so this pins that a large
+    /// one is not retained (at PV10 and PV11: `list unit` is within `mbHeader`).
+    #[test]
+    fn decode_cache_does_not_keep_a_large_all_unit_list_or_array() {
+        for (what, wrapper) in [("list", [7u8, 5]), ("array", [7u8, 12])] {
+            // 60,000 elements from about 7.5 KB of script.
+            let bytes = all_unit_sequence(wrapper, 60_000);
+            assert!(bytes.len() < 8_000, "{what}: {} bytes", bytes.len());
+            for (class, pv) in [(0usize, 10u32), (1, 11)] {
+                decode_script_bytes(&bytes, pv).unwrap_or_else(|e| panic!("{what} PV{pv}: {e:?}"));
+                assert!(
+                    !is_cached(class, &bytes),
+                    "{what} of 60,000 unit elements must not be retained at PV{pv}"
+                );
+            }
+        }
+        // and a short one is kept
+        let small = all_unit_sequence([7, 5], 100);
+        decode_script_bytes(&small, 10).expect("decodes");
+        assert!(is_cached(0, &small));
     }
 
     fn decode_cache_class(class: usize) -> (usize, usize) {
