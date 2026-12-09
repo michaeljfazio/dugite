@@ -381,7 +381,7 @@ pub(crate) fn encode_query_result_value(
                 }
                 Some(b) => {
                     enc.array(1).ok();
-                    encode_bound(enc, b.time_pico, b.slot, b.epoch);
+                    encode_bound(enc, b.time_pico, b.slot, b.epoch, b.next_peras_round);
                 }
             }
         }
@@ -4088,12 +4088,18 @@ fn encode_pico(enc: &mut minicbor::Encoder<&mut Vec<u8>>, value: u128) {
 /// `Serialise Bound` (ouroboros-consensus release-5.4.0.1 `HardFork/History/Summary.hs`
 /// L573-581): `array(4) [boundTime, boundSlot, boundEpoch, boundNextPerasRound]`, the last
 /// written unconditionally (0 until Peras activates; the decoder accepts the legacy 3 too).
-fn encode_bound(enc: &mut minicbor::Encoder<&mut Vec<u8>>, time_pico: u128, slot: u64, epoch: u64) {
+fn encode_bound(
+    enc: &mut minicbor::Encoder<&mut Vec<u8>>,
+    time_pico: u128,
+    slot: u64,
+    epoch: u64,
+    next_peras_round: u64,
+) {
     enc.array(4).ok();
     encode_pico(enc, time_pico);
     enc.u64(slot).ok();
     enc.u64(epoch).ok();
-    enc.u64(0).ok();
+    enc.u64(next_peras_round).ok();
 }
 
 fn encode_era_history(
@@ -4110,11 +4116,9 @@ fn encode_era_history(
     //           UnsafeIndefiniteSafeZone = array(1) [1]
     //
     // Peras: at the 5.4.0.1 pin `Bound` is ALREADY array(4), its last field written
-    // unconditionally (0 until Peras activates), as every bound of the golden
-    // `Result_HardFork` shows. The Peras extension that is still optional is `EraParams`
-    // (its flat projection grows from 4 to 5 fields), which dugite keeps in the pre-Peras
-    // form until Peras activates on a network; see
-    // `dugite_consensus::peras_wire::encode_era_params`.
+    // unconditionally (`boundNextPerasRound`, 0 until an era with Peras has run). `EraParams`
+    // is array(4), or array(5) for an era with `PerasEnabled`: Dijkstra, round length 90
+    // (`Peras/Params.hs` L241-242, `Shelley/Eras.hs` L232). Every earlier era is 4.
     enc.begin_array().ok(); // indefinite-length array (0x9f)
     for (i, summary) in summaries.iter().enumerate() {
         enc.array(3).ok();
@@ -4124,15 +4128,29 @@ fn encode_era_history(
             summary.start_time_pico,
             summary.start_slot,
             summary.start_epoch,
+            summary.start_next_peras_round,
         );
         // Era end: EraEnd(bound) = Bound directly, EraUnbounded = null
         if let Some(end) = &summary.end {
-            encode_bound(enc, end.time_pico, end.slot, end.epoch);
+            encode_bound(
+                enc,
+                end.time_pico,
+                end.slot,
+                end.epoch,
+                end.next_peras_round,
+            );
         } else {
             enc.null().ok();
         }
-        // Era params: [epoch_size, slot_length_ms, safe_zone, genesis_window]
-        enc.array(4).ok();
+        // Era params: [epoch_size, slot_length_ms, safe_zone, genesis_window], plus the Peras
+        // round length for an era with Peras enabled (`Serialise EraParams`, EraParams.hs
+        // L253-266: `NoPerasEnabled -> 4`, `PerasEnabled{} -> 5`).
+        enc.array(if summary.peras_round_length.is_some() {
+            5
+        } else {
+            4
+        })
+        .ok();
         enc.u64(summary.epoch_size).ok();
         enc.u64(summary.slot_length_ms).ok();
         // Safe zone encoding
@@ -4150,6 +4168,9 @@ fn encode_era_history(
             enc.u8(0).ok();
         }
         enc.u64(summary.genesis_window).ok();
+        if let Some(round_length) = summary.peras_round_length {
+            enc.u64(round_length).ok();
+        }
     }
     enc.end().ok(); // end indefinite-length array (0xff)
 }
@@ -9627,6 +9648,7 @@ mod map_encoding_threshold_tests {
         // Result_AnytimeShelley: `Just (Bound 7_200_000_000_000_000 ps, slot 1000, epoch 10)`.
         let golden_start = hex::decode("81841b0018de76816d80001903e80a00").unwrap();
         let start = QueryResult::EraStart(Some(EraBound {
+            next_peras_round: 0,
             slot: 1000,
             epoch: 10,
             time_pico: 0x0018_de76_816d_8000,
@@ -9644,10 +9666,13 @@ mod map_encoding_threshold_tests {
         .unwrap();
         let era =
             |start: (u128, u64, u64), end: (u128, u64, u64), size, len, zone, window| EraSummary {
+                start_next_peras_round: 0,
+                peras_round_length: None,
                 start_time_pico: start.0,
                 start_slot: start.1,
                 start_epoch: start.2,
                 end: Some(EraBound {
+                    next_peras_round: 0,
                     time_pico: end.0,
                     slot: end.1,
                     epoch: end.2,

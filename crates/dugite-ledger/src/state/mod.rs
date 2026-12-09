@@ -597,7 +597,7 @@ pub struct KnownHardFork {
     /// The epoch the next era starts in.
     pub epoch: u64,
     /// The fork is known only once `shelleyAfterVoting >= k`: at least `k` blocks of the
-    /// current epoch have a slot at or after [`LedgerState::voting_deadline_slot`].
+    /// current epoch have a slot at or after [`LedgerState::after_voting_window_start`].
     pub needs_k_blocks_after_voting: bool,
 }
 
@@ -2716,11 +2716,14 @@ impl LedgerState {
     /// * a `TestXHardForkAtEpoch` trigger is known from the start, at its epoch;
     /// * the version trigger needs a definite update to the next era's first protocol-version
     ///   major, and `shelleyAfterVoting >= k`, which this state does not carry: the caller
-    ///   counts the blocks at or after [`Self::voting_deadline_slot`] (see
+    ///   counts the blocks at or after [`Self::after_voting_window_start`] (see
     ///   [`KnownHardFork::needs_k_blocks_after_voting`]).
     ///
     /// `None` for Byron (its transition comes from the update system), for the last era, and
-    /// when nothing is known. The next era must exist in the era list (Dijkstra follows Conway).
+    /// when nothing is known. The version trigger is read from the Conway governance state's
+    /// `future_pparams`, which exists from Conway on: a Shelley..Babbage ledger (whose forks
+    /// ride the PPUP proposals) never announces a version-triggered fork here, only an epoch
+    /// trigger. The next era must exist in the era list (Dijkstra follows Conway).
     pub fn known_hard_fork(&self) -> Option<KnownHardFork> {
         const ERAS: [Era; 8] = [
             Era::Byron,
@@ -2756,12 +2759,19 @@ impl LedgerState {
         }
     }
 
-    /// The slot from which `shelleyAfterVoting` counts the epoch's blocks:
+    /// The slot from which `shelleyAfterVoting` counts the epoch's blocks.
+    ///
     /// `votingDeadline = subSlots (2 * swindow) startOfNextEpoch` (consensus
-    /// `Shelley/Ledger/Ledger.hs` L720-724), `swindow` being the stability window `3k/f`.
-    pub fn voting_deadline_slot(&self) -> u64 {
-        self.first_slot_of_epoch(self.epoch.0.saturating_add(1))
-            .saturating_sub(self.stability_window_3kf.saturating_mul(2))
+    /// `Shelley/Ledger/Ledger.hs` L720-724), `swindow` being the stability window `3k/f`; the
+    /// counter is reset at every epoch tick (L554-559), so only blocks of the CURRENT epoch
+    /// count, whatever the deadline says. With a short epoch (`2 * swindow` longer than the
+    /// epoch, as on a default devnet) the deadline lies before the epoch starts and the epoch
+    /// start is the bound.
+    pub fn after_voting_window_start(&self) -> u64 {
+        let deadline = self
+            .first_slot_of_epoch(self.epoch.0.saturating_add(1))
+            .saturating_sub(self.stability_window_3kf.saturating_mul(2));
+        deadline.max(self.first_slot_of_epoch(self.epoch.0))
     }
 
     /// The era of a block forged at `slot` on top of this ledger: the era of

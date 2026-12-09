@@ -397,89 +397,107 @@ async fn no_known_hard_fork_leaves_one_final_era() {
     );
 }
 
-/// The version trigger: `shelleyTransition` needs a DEFINITE update to the next era's first
-/// protocol-version major AND `shelleyAfterVoting >= k` (ShelleyHFC.hs L219-226). The count is
-/// the selected chain's blocks at or after the voting deadline, up to the ledger tip.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_version_trigger_is_known_only_after_k_blocks_past_the_voting_deadline() {
+/// A definite update to `major`, through the real governance state.
+async fn set_definite_future_pparams(h: &Harness, major: u64) {
     use dugite_ledger::state::FuturePParams;
+    let mut ls = h.node.ledger_state.write().await;
+    let mut pp = ls.epochs.protocol_params.clone();
+    pp.protocol_version_major = major;
+    std::sync::Arc::make_mut(&mut ls.gov.governance).future_pparams =
+        FuturePParams::DefinitePParamsUpdate(Box::new(pp));
+}
+
+/// Extend the selected chain by one block per slot in `slots` (ascending, above the tip) and move
+/// the ledger tip with it.
+async fn extend_chain_at(h: &Harness, slots: impl IntoIterator<Item = u64>) {
     use dugite_primitives::block::Point;
     use dugite_primitives::hash::Hash32;
     use dugite_primitives::time::{BlockNo, SlotNo};
-
-    let mut h = Harness::new_with(10, 40, dugite_storage::StorageConfig::default()).await;
-    let _ = h.bootstrap(Era::Conway, 10).await;
-
-    // A definite update to Dijkstra's first major (12), through the real governance state.
-    {
-        let mut ls = h.node.ledger_state.write().await;
-        let mut pp = ls.epochs.protocol_params.clone();
-        pp.protocol_version_major = 12;
-        std::sync::Arc::make_mut(&mut ls.gov.governance).future_pparams =
-            FuturePParams::DefinitePParamsUpdate(Box::new(pp));
-    }
-    let (k, deadline, epoch) = {
-        let ls = h.node.ledger_state.read().await;
-        (ls.security_param, ls.voting_deadline_slot(), ls.epoch.0)
-    };
-    let have = {
-        let tip_slot = h.node.ledger_state.read().await.tip.point.slot().unwrap().0;
+    for slot in slots {
+        let (tip_slot, mut block_no, prev) = {
+            let ls = h.node.ledger_state.read().await;
+            match &ls.tip.point {
+                Point::Specific(s, hash) => (s.0, ls.tip.block_number.0, *hash),
+                Point::Origin => panic!("bootstrapped"),
+            }
+        };
+        assert!(
+            slot > tip_slot,
+            "slot {slot} is not above the tip {tip_slot}"
+        );
+        block_no += 1;
+        let mut hb = [0u8; 32];
+        hb[..8].copy_from_slice(&slot.to_be_bytes());
+        hb[8] = 0xEE;
+        let hash = Hash32::from_bytes(hb);
         h.node
             .chain_db
-            .read()
+            .write()
             .await
-            .count_selected_blocks_in_slot_range(deadline, tip_slot)
-    } as u64;
-    assert!(have < k, "the bootstrap chain is shorter than k");
-
-    // Extend the chain by blocks AFTER the deadline, moving the ledger tip with it.
-    let mut known_at = None;
-    let (mut slot, mut block_no, mut prev) = {
-        let ls = h.node.ledger_state.read().await;
-        let (s, hash) = match &ls.tip.point {
-            Point::Specific(s, hash) => (s.0, *hash),
-            Point::Origin => panic!("bootstrapped"),
-        };
-        (s, ls.tip.block_number.0, hash)
-    };
-    for n in have..=k {
-        if n > have {
-            slot += 1;
-            block_no += 1;
-            let mut hb = [0u8; 32];
-            hb[..8].copy_from_slice(&slot.to_be_bytes());
-            hb[8] = 0xEE;
-            let hash = Hash32::from_bytes(hb);
-            h.node
-                .chain_db
-                .write()
-                .await
-                .add_block(hash, SlotNo(slot), BlockNo(block_no), prev, vec![0u8; 8])
-                .unwrap();
-            let mut ls = h.node.ledger_state.write().await;
-            ls.tip.point = Point::Specific(SlotNo(slot), hash);
-            ls.tip.block_number = BlockNo(block_no);
-            prev = hash;
-        }
-        let got = h.node.known_hard_fork_epoch().await;
-        if n < k {
-            assert_eq!(got, None, "{n} of {k} blocks past the deadline");
-        } else {
-            known_at = got;
-        }
-    }
-    assert_eq!(known_at, Some(epoch + 1), "k blocks past the deadline");
-
-    // A merely POTENTIAL update, or a definite one to the current era's major, is not a fork.
-    {
+            .add_block(hash, SlotNo(slot), BlockNo(block_no), prev, vec![0u8; 8])
+            .unwrap();
         let mut ls = h.node.ledger_state.write().await;
-        let mut pp = ls.epochs.protocol_params.clone();
-        pp.protocol_version_major = 11;
-        std::sync::Arc::make_mut(&mut ls.gov.governance).future_pparams =
-            FuturePParams::DefinitePParamsUpdate(Box::new(pp.clone()));
+        ls.tip.point = Point::Specific(SlotNo(slot), hash);
+        ls.tip.block_number = BlockNo(block_no);
     }
-    assert_eq!(h.node.known_hard_fork_epoch().await, None, "same era");
+}
+
+/// The version trigger: `shelleyTransition` needs a DEFINITE update to the next era's first
+/// protocol-version major AND `shelleyAfterVoting >= k` (ShelleyHFC.hs L219-226). The count is
+/// the selected chain's blocks at or after the voting deadline, up to the ledger tip.
+///
+/// k = 5 on the harness's 100-slot epoch and f = 0.5: the stability window is
+/// `ceil(3k/f) = 30`, so the deadline (`100 - 2 * 30`) is slot 40, well past the epoch start. The
+/// block AT the deadline counts, the ones before it do not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_version_trigger_is_known_only_after_k_blocks_past_the_voting_deadline() {
+    let mut h = Harness::new_with(10, 5, dugite_storage::StorageConfig::default()).await;
+    let _ = h.bootstrap(Era::Conway, 10).await;
+    set_definite_future_pparams(&h, 12).await;
+    let (k, deadline, epoch, tip_slot) = {
+        let ls = h.node.ledger_state.read().await;
+        (
+            ls.security_param,
+            ls.after_voting_window_start(),
+            ls.epoch.0,
+            ls.tip.point.slot().unwrap().0,
+        )
+    };
+    assert_eq!(
+        (k, deadline),
+        (5, 40),
+        "stability window 30, deadline 100 - 60"
+    );
+    assert!(
+        tip_slot + 2 < deadline,
+        "the bootstrap block is before the deadline"
+    );
+
+    // Two blocks BEFORE the deadline: they do not count.
+    extend_chain_at(&h, [deadline - 2, deadline - 1]).await;
+    assert_eq!(
+        h.node.known_hard_fork_epoch().await,
+        None,
+        "nothing past the deadline"
+    );
+    // The first block AT the deadline counts (`slot >= deadline`): k - 1 of them is not enough.
+    extend_chain_at(&h, deadline..deadline + k - 1).await;
+    assert_eq!(h.node.known_hard_fork_epoch().await, None, "k - 1 blocks");
+    extend_chain_at(&h, [deadline + k - 1]).await;
+    assert_eq!(
+        h.node.known_hard_fork_epoch().await,
+        Some(epoch + 1),
+        "k blocks"
+    );
+
+    // A merely POTENTIAL update, or one to a major that is not Dijkstra's FIRST (the same era's,
+    // or one past it), is not this fork.
+    for major in [11u64, 13] {
+        set_definite_future_pparams(&h, major).await;
+        assert_eq!(h.node.known_hard_fork_epoch().await, None, "major {major}");
+    }
     {
+        use dugite_ledger::state::FuturePParams;
         let mut ls = h.node.ledger_state.write().await;
         let mut pp = ls.epochs.protocol_params.clone();
         pp.protocol_version_major = 12;
@@ -491,6 +509,172 @@ async fn a_version_trigger_is_known_only_after_k_blocks_past_the_voting_deadline
         None,
         "not yet definite"
     );
+}
+
+/// `shelleyAfterVoting` is reset at every epoch tick (Ledger.hs L554-559), so blocks of the
+/// previous epoch never count, even when the deadline formula puts them after it. With k = 40 the
+/// harness's `2 * swindow = 480` exceeds its 100-slot epoch: the deadline is before the epoch
+/// starts and the epoch start is the bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_blocks_of_the_previous_epoch_do_not_count_towards_after_voting() {
+    use dugite_primitives::time::EpochNo;
+    let mut h = Harness::new_with(10, 40, dugite_storage::StorageConfig::default()).await;
+    let _ = h.bootstrap(Era::Conway, 10).await;
+    set_definite_future_pparams(&h, 12).await;
+    // Forty blocks in epoch 0, then the ledger is in epoch 1 (slots 100..199).
+    extend_chain_at(&h, 50..90).await;
+    h.node.ledger_state.write().await.epoch = EpochNo(1);
+    let (deadline, k) = {
+        let ls = h.node.ledger_state.read().await;
+        (ls.after_voting_window_start(), ls.security_param)
+    };
+    assert_eq!((deadline, k), (100, 40), "the epoch start bounds the count");
+    assert_eq!(
+        h.node.known_hard_fork_epoch().await,
+        None,
+        "epoch 0's blocks do not count"
+    );
+    extend_chain_at(&h, 100..139).await;
+    assert_eq!(
+        h.node.known_hard_fork_epoch().await,
+        None,
+        "39 blocks of epoch 1"
+    );
+    extend_chain_at(&h, [139]).await;
+    assert_eq!(
+        h.node.known_hard_fork_epoch().await,
+        Some(2),
+        "40 blocks of epoch 1"
+    );
+}
+
+/// The production wiring, end to end: `update_query_state` decides the known fork, builds the
+/// summaries and the snapshot, and the real `QueryHandler` answers `GetInterpreter` and
+/// `GetEraStart` from it. The BYTES of the Conway/Dijkstra tail are decoded and compared with
+/// `reconstructSummary` (`mkUpperBound` for Conway, then the next era from its start): Conway's
+/// end bound is `[time, slot, epoch, 0]`, and Dijkstra's `EraParams` is a 5-element list ending
+/// in the Peras round length 90, its end bound's `boundNextPerasRound` advanced by
+/// `inEraSlots div 90` (EraParams.hs L253-266, Summary.hs L139-146).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn update_query_state_serves_the_known_fork_as_get_interpreter_bytes() {
+    use crate::node::n2c_query::encoding::encode_query_result;
+    let mut h = Harness::new_with(10, 40, dugite_storage::StorageConfig::default()).await;
+    let _ = h.bootstrap(Era::Conway, 10).await;
+    let fork_epoch = {
+        let mut ls = h.node.ledger_state.write().await;
+        let fork_epoch = ls.epoch.0 + 3;
+        ls.set_hard_fork_triggers([(Era::Dijkstra, fork_epoch)].into_iter().collect());
+        fork_epoch
+    };
+    h.node.update_query_state().await;
+
+    // `[3, [0, [2, [0]]]]`: `QueryHardFork GetInterpreter`.
+    let result = h
+        .node
+        .query_handler
+        .read()
+        .await
+        .handle_query_cbor(&[0x82, 0x03, 0x82, 0x00, 0x82, 0x02, 0x81, 0x00]);
+    let bytes = encode_query_result(&result);
+    let mut dec = minicbor::Decoder::new(&bytes);
+    assert_eq!(dec.array().unwrap(), Some(2));
+    assert_eq!(dec.u32().unwrap(), 4, "MsgResult");
+    assert_eq!(
+        dec.array().unwrap(),
+        None,
+        "an indefinite list of EraSummary"
+    );
+
+    // Decode every summary: (start, end, params).
+    type Bound = (u128, u64, u64, u64);
+    let mut summaries: Vec<(Bound, Option<Bound>, Vec<u64>)> = Vec::new();
+    while dec.datatype().unwrap() != minicbor::data::Type::Break {
+        assert_eq!(dec.array().unwrap(), Some(3));
+        let bound = |dec: &mut minicbor::Decoder<'_>| -> Bound {
+            assert_eq!(
+                dec.array().unwrap(),
+                Some(4),
+                "Bound has boundNextPerasRound"
+            );
+            let time = match dec.datatype().unwrap() {
+                minicbor::data::Type::Tag => {
+                    dec.tag().unwrap();
+                    dec.bytes()
+                        .unwrap()
+                        .iter()
+                        .fold(0u128, |a, b| (a << 8) | u128::from(*b))
+                }
+                _ => u128::from(dec.u64().unwrap()),
+            };
+            (
+                time,
+                dec.u64().unwrap(),
+                dec.u64().unwrap(),
+                dec.u64().unwrap(),
+            )
+        };
+        let start = bound(&mut dec);
+        let end = match dec.datatype().unwrap() {
+            minicbor::data::Type::Null => {
+                dec.null().unwrap();
+                None
+            }
+            _ => Some(bound(&mut dec)),
+        };
+        let n = dec.array().unwrap().unwrap();
+        let mut params = vec![dec.u64().unwrap(), dec.u64().unwrap()];
+        dec.skip().unwrap(); // the safe zone
+        params.push(dec.u64().unwrap()); // genesisWindow
+        if n == 5 {
+            params.push(dec.u64().unwrap()); // the Peras round length
+        }
+        assert_eq!(params.len() as u64, n - 1, "EraParams has {n} elements");
+        summaries.push((start, end, params));
+    }
+    let (conway, dijkstra) = (
+        &summaries[summaries.len() - 2],
+        &summaries[summaries.len() - 1],
+    );
+
+    // Conway: pre-Peras params (4 elements), ends at the fork epoch, round unchanged (0).
+    assert_eq!(conway.2.len(), 3, "Conway EraParams is array(4)");
+    let (c_start, c_end) = (conway.0, conway.1.expect("Conway ends at the fork"));
+    let epoch_size = conway.2[0];
+    assert_eq!(c_end.2, fork_epoch);
+    assert_eq!(c_end.1, c_start.1 + (fork_epoch - c_start.2) * epoch_size);
+    assert_eq!(c_end.3, 0, "no Peras round has run");
+    // Dijkstra: starts at Conway's end, EraParams is array(5) ending in 90.
+    assert_eq!(dijkstra.0, c_end, "the next era starts where Conway ends");
+    assert_eq!(dijkstra.2.len(), 4, "Dijkstra EraParams is array(5)");
+    assert_eq!(dijkstra.2[3], 90, "eraPerasRoundLength");
+    let d_end = dijkstra.1.expect("bounded by its safe zone");
+    let in_era_slots = d_end.1 - c_end.1;
+    assert!(in_era_slots > 0 && in_era_slots % epoch_size == 0);
+    assert_eq!(
+        d_end.3,
+        in_era_slots / 90,
+        "boundNextPerasRound advances by inEraSlots div 90"
+    );
+
+    // `GetEraStart` for Dijkstra: the same bound, from the same snapshot.
+    let query = [
+        0x82,
+        0x03,
+        0x82,
+        0x00,
+        0x83,
+        0x01,
+        0x81,
+        0x00,
+        Era::Dijkstra.to_era_index() as u8,
+    ];
+    let result = h.node.query_handler.read().await.handle_query_cbor(&query);
+    match result {
+        crate::node::n2c_query::QueryResult::EraStart(Some(b)) => {
+            assert_eq!((b.slot, b.epoch, b.next_peras_round), (c_end.1, c_end.2, 0));
+        }
+        other => panic!("GetEraStart(Dijkstra), got {other:?}"),
+    }
 }
 
 /// `[ {0: [[txid, 0]], 1: [[address, 1_000_000]], 2: fee [, 6: update]}, {}, true, null ]`.

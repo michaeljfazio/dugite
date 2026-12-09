@@ -1797,31 +1797,18 @@ impl Node {
         eh: &dugite_consensus::era_history::EraHistory,
         known_fork_epoch: Option<u64>,
     ) -> Vec<super::n2c_query::EraSummary> {
-        use super::n2c_query::{EraBound, EraSummary};
         let tip_slot = match &ls.tip.point {
             dugite_primitives::block::Point::Origin => None,
             dugite_primitives::block::Point::Specific(slot, _) => Some(slot.0),
         };
-        let summaries = eh
-            .to_era_summary_exports()
-            .into_iter()
-            .map(|e| EraSummary {
-                start_slot: e.start_slot,
-                start_epoch: e.start_epoch,
-                start_time_pico: e.start_time_pico,
-                end: e.end.map(|b| EraBound {
-                    slot: b.slot,
-                    epoch: b.epoch,
-                    time_pico: b.time_pico,
-                }),
-                epoch_size: e.epoch_size,
-                slot_length_ms: e.slot_length_ms,
-                safe_zone: e.safe_zone,
-                genesis_window: e.genesis_window,
-            })
-            .collect();
+        let summaries = era_history_summaries(eh);
+        // The era after the ledger's: where a known fork leads. Only Dijkstra has Peras.
+        let next_peras_round_length =
+            (ls.era == dugite_primitives::era::Era::Conway).then_some(DIJKSTRA_PERAS_ROUND_LENGTH);
         match known_fork_epoch {
-            Some(epoch) => with_known_transition(summaries, epoch, tip_slot),
+            Some(epoch) => {
+                with_known_transition(summaries, epoch, tip_slot, next_peras_round_length)
+            }
             None => with_final_era_horizon(summaries, tip_slot),
         }
     }
@@ -1837,7 +1824,7 @@ impl Node {
             let ls = self.ledger_state.read().await;
             (
                 ls.known_hard_fork()?,
-                ls.voting_deadline_slot(),
+                ls.after_voting_window_start(),
                 ls.security_param,
                 ls.tip.point.slot().map(|s| s.0),
             )
@@ -1846,8 +1833,9 @@ impl Node {
             return Some(known.epoch);
         }
         // Bounded: this runs on the block-apply task and on the query refresh timer, so it must
-        // never wait on a ChainDB writer for long. A refresh that cannot read the ChainDB leaves
-        // the fork unannounced until the next one (1 Hz at tip), which is the pre-fork shape.
+        // never wait on a ChainDB writer for long. A refresh that cannot read the ChainDB drops
+        // back to the unannounced shape for that refresh only (the next one is 1 Hz at tip);
+        // the answer is not cached across refreshes.
         let db = tokio::time::timeout(std::time::Duration::from_millis(250), self.chain_db.read())
             .await
             .ok()?;
@@ -1856,21 +1844,76 @@ impl Node {
     }
 }
 
+/// `Peras/Params.hs` L241-242: `dijkstraPerasRoundLength = PerasEnabled (PerasRoundLength 90)`.
+const DIJKSTRA_PERAS_ROUND_LENGTH: u64 = 90;
+
+/// The era summaries of an `EraHistory`, one per recorded era, as the wire carries them before
+/// any horizon is applied. `boundNextPerasRound` is threaded through the eras as `mkUpperBound`
+/// does (`History/Summary.hs` L139-146): an era without Peras keeps the start bound's value, one
+/// with it advances by `inEraSlots div roundLength`. Only Dijkstra has Peras enabled
+/// (`Shelley/Eras.hs` L232; every other era defaults to `NoPerasEnabled`, L141-145).
+pub(crate) fn era_history_summaries(
+    eh: &dugite_consensus::era_history::EraHistory,
+) -> Vec<super::n2c_query::EraSummary> {
+    use super::n2c_query::{EraBound, EraSummary};
+    let mut round = 0u64;
+    eh.to_era_summary_exports()
+        .into_iter()
+        .map(|e| {
+            let peras_round_length = (e.era == dugite_primitives::era::Era::Dijkstra)
+                .then_some(DIJKSTRA_PERAS_ROUND_LENGTH);
+            let start_round = round;
+            let end = e.end.map(|b| {
+                round = peras_round_after(start_round, b.slot - e.start_slot, peras_round_length);
+                EraBound {
+                    slot: b.slot,
+                    epoch: b.epoch,
+                    time_pico: b.time_pico,
+                    next_peras_round: round,
+                }
+            });
+            EraSummary {
+                start_slot: e.start_slot,
+                start_epoch: e.start_epoch,
+                start_time_pico: e.start_time_pico,
+                start_next_peras_round: start_round,
+                peras_round_length,
+                end,
+                epoch_size: e.epoch_size,
+                slot_length_ms: e.slot_length_ms,
+                safe_zone: e.safe_zone,
+                genesis_window: e.genesis_window,
+            }
+        })
+        .collect()
+}
+
+/// `boundNextPerasRound` of an upper bound `in_era_slots` after a start bound whose value is
+/// `start_round` (`mkUpperBound`).
+fn peras_round_after(start_round: u64, in_era_slots: u64, round_length: Option<u64>) -> u64 {
+    match round_length {
+        Some(len) if len > 0 => start_round + in_era_slots / len,
+        _ => start_round,
+    }
+}
+
 /// The bound at the start of `epoch`, for an era that starts at `start`
-/// (`mkUpperBound`: whole epochs from the start; the slot and the time follow).
+/// (`mkUpperBound`: whole epochs from the start; the slot, the time and the Peras round follow).
 fn era_bound_at_epoch(
-    start_slot: u64,
-    start_epoch: u64,
-    start_time_pico: u128,
-    epoch_size: u64,
-    slot_length_ms: u64,
+    era: &super::n2c_query::EraSummary,
     epoch: u64,
 ) -> super::n2c_query::EraBound {
-    let slots = (epoch - start_epoch) * epoch_size;
+    let slots = (epoch - era.start_epoch) * era.epoch_size;
     super::n2c_query::EraBound {
-        slot: start_slot + slots,
+        slot: era.start_slot + slots,
         epoch,
-        time_pico: start_time_pico + u128::from(slots) * u128::from(slot_length_ms) * 1_000_000_000,
+        time_pico: era.start_time_pico
+            + u128::from(slots) * u128::from(era.slot_length_ms) * 1_000_000_000,
+        next_peras_round: peras_round_after(
+            era.start_next_peras_round,
+            slots,
+            era.peras_round_length,
+        ),
     }
 }
 
@@ -1897,6 +1940,7 @@ pub(crate) fn with_known_transition(
     mut summaries: Vec<super::n2c_query::EraSummary>,
     fork_epoch: u64,
     tip_slot: Option<u64>,
+    next_peras_round_length: Option<u64>,
 ) -> Vec<super::n2c_query::EraSummary> {
     use super::n2c_query::EraSummary;
     let Some(last) = summaries.last_mut() else {
@@ -1905,18 +1949,13 @@ pub(crate) fn with_known_transition(
     if last.end.is_some() || last.epoch_size == 0 || fork_epoch <= last.start_epoch {
         return with_final_era_horizon(summaries, tip_slot);
     }
-    let end = era_bound_at_epoch(
-        last.start_slot,
-        last.start_epoch,
-        last.start_time_pico,
-        last.epoch_size,
-        last.slot_length_ms,
-        fork_epoch,
-    );
+    let end = era_bound_at_epoch(last, fork_epoch);
     let next = EraSummary {
         start_slot: end.slot,
         start_epoch: end.epoch,
         start_time_pico: end.time_pico,
+        start_next_peras_round: end.next_peras_round,
+        peras_round_length: next_peras_round_length,
         end: None,
         epoch_size: last.epoch_size,
         slot_length_ms: last.slot_length_ms,
@@ -1934,18 +1973,11 @@ pub(crate) fn known_era_end_bound(
     eh: &dugite_consensus::era_history::EraHistory,
     fork_epoch: u64,
 ) -> Option<super::n2c_query::EraBound> {
-    let last = eh.to_era_summary_exports().pop()?;
+    let last = era_history_summaries(eh).pop()?;
     if last.end.is_some() || last.epoch_size == 0 || fork_epoch <= last.start_epoch {
         return None;
     }
-    Some(era_bound_at_epoch(
-        last.start_slot,
-        last.start_epoch,
-        last.start_time_pico,
-        last.epoch_size,
-        last.slot_length_ms,
-        fork_epoch,
-    ))
+    Some(era_bound_at_epoch(&last, fork_epoch))
 }
 
 /// Bound the final era of an `EraHistory` reply by its safe zone, as `summarize` does.
@@ -1964,7 +1996,6 @@ pub(crate) fn with_final_era_horizon(
     mut summaries: Vec<super::n2c_query::EraSummary>,
     tip_slot: Option<u64>,
 ) -> Vec<super::n2c_query::EraSummary> {
-    use super::n2c_query::EraBound;
     let Some(last) = summaries.last_mut() else {
         return summaries;
     };
@@ -1976,12 +2007,8 @@ pub(crate) fn with_final_era_horizon(
     let slots = hi_slot - last.start_slot;
     let epochs = slots / last.epoch_size + u64::from(slots % last.epoch_size != 0);
     let in_era_slots = epochs * last.epoch_size;
-    last.end = Some(EraBound {
-        slot: last.start_slot + in_era_slots,
-        epoch: last.start_epoch + epochs,
-        time_pico: last.start_time_pico
-            + u128::from(in_era_slots) * u128::from(last.slot_length_ms) * 1_000_000_000,
-    });
+    last.end = Some(era_bound_at_epoch(last, last.start_epoch + epochs));
+    let _ = in_era_slots;
     summaries
 }
 
@@ -1996,13 +2023,7 @@ pub(crate) fn with_final_era_horizon(
 pub(crate) fn known_era_transition(
     eh: &dugite_consensus::era_history::EraHistory,
 ) -> Option<super::n2c_query::EraBound> {
-    eh.to_era_summary_exports().last().and_then(|e| {
-        e.end.as_ref().map(|b| super::n2c_query::EraBound {
-            slot: b.slot,
-            epoch: b.epoch,
-            time_pico: b.time_pico,
-        })
-    })
+    era_history_summaries(eh).pop().and_then(|e| e.end)
 }
 
 /// Return the canonical action-type string for a `GovAction`.
@@ -3752,6 +3773,8 @@ mod tests {
 
     fn final_era(start_slot: u64, start_epoch: u64) -> Vec<crate::node::n2c_query::EraSummary> {
         vec![crate::node::n2c_query::EraSummary {
+            start_next_peras_round: 0,
+            peras_round_length: None,
             start_slot,
             start_epoch,
             start_time_pico: u128::from(start_slot) * 1_000_000_000_000,
@@ -3810,7 +3833,7 @@ mod tests {
     /// from its start: one epoch later. Hand-derived from `reconstructSummary`.
     #[test]
     fn a_known_transition_splits_the_final_era_at_the_fork_epoch() {
-        let h = with_known_transition(final_era(172_800, 2), 5, Some(200_000));
+        let h = with_known_transition(final_era(172_800, 2), 5, Some(200_000), Some(90));
         assert_eq!(h.len(), 2);
         let end = h[0].end.as_ref().expect("the current era ends at the fork");
         assert_eq!((end.slot, end.epoch), (432_000, 5));
@@ -3821,12 +3844,20 @@ mod tests {
         );
         let next_end = h[1].end.as_ref().expect("bounded by its own safe zone");
         assert_eq!((next_end.slot, next_end.epoch), (432_000 + 86_400, 6));
+        // Peras: Conway has none, so its end bound keeps round 0; the next era has round length
+        // 90 and advances by `inEraSlots div 90` = 86,400 / 90 = 960 (`mkUpperBound`).
+        assert_eq!((end.next_peras_round, h[0].peras_round_length), (0, None));
+        assert_eq!(
+            (h[1].start_next_peras_round, h[1].peras_round_length),
+            (0, Some(90))
+        );
+        assert_eq!(next_end.next_peras_round, 960);
         // The unknown-transition bound would have been the tip's horizon, epoch 3.
         let unknown = with_final_era_horizon(final_era(172_800, 2), Some(200_000));
         assert_eq!(unknown[0].end.as_ref().unwrap().epoch, 3);
         // A fork epoch at or before the era's start is not a split.
         assert_eq!(
-            with_known_transition(final_era(172_800, 2), 2, None).len(),
+            with_known_transition(final_era(172_800, 2), 2, None, Some(90)).len(),
             1
         );
     }
