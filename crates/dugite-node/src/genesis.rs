@@ -992,6 +992,31 @@ impl ShelleyGenesis {
         }
     }
 
+    /// Give a ledger loaded from a snapshot, or imported from a Haskell/Mithril state, the
+    /// genesis delegates it lacks. A ledger that already holds a map keeps it: it is the
+    /// ledger state's `dsGenDelegs`, which an adopted `GenesisKeyDelegation` may have changed
+    /// since the genesis file was written, and which Haskell never re-reads from the file
+    /// (cardano-ledger 95b369053fd3 `Shelley/API/ByronTranslation.hs` L134-135 and L179,
+    /// `Shelley/Translation.hs` L99-104). Reseeding from the file on every start would put the
+    /// retired keys back and change the MIR quorum and the overlay-schedule checks.
+    pub fn seed_loaded_ledger_genesis_delegates(&self, state: &mut dugite_ledger::LedgerState) {
+        let entries = self.gen_delegs_entries();
+        if entries.is_empty() {
+            return;
+        }
+        if state.seed_genesis_delegates_if_absent(&entries) {
+            tracing::debug!(
+                count = entries.len(),
+                "Loaded genesis delegates for overlay schedule validation"
+            );
+        } else {
+            tracing::debug!(
+                count = state.genesis_delegates.len(),
+                "Kept the ledger's genesis delegates (not reseeded from the genesis file)"
+            );
+        }
+    }
+
     /// Convert genesis delegations to wire-format triples for N2C encoding.
     ///
     /// Each entry is (genesis_key_hash_28, delegate_key_hash_28, vrf_hash_32)
@@ -2477,6 +2502,48 @@ mod genesis_rational_exactness_tests {
         let mut p = ProtocolParameters::mainnet_defaults();
         g.apply_to_protocol_params(&mut p);
         p
+    }
+
+    /// The genesis fixup every snapshot load and Haskell import runs
+    /// (`seed_loaded_ledger_genesis_delegates`) keeps the ledger's own genesis-delegate map: an
+    /// adopted `GenesisKeyDelegation` is ledger state, and Haskell never re-reads the genesis file
+    /// for it (cardano-ledger 95b369053fd3 `Shelley/API/ByronTranslation.hs` L134-135, L179).
+    /// A ledger with no map takes the file's delegates.
+    #[test]
+    fn the_load_fixup_keeps_an_adopted_genesis_delegate() {
+        use dugite_primitives::hash::{Hash28, Hash32};
+        let genesis: ShelleyGenesis = serde_json::from_str(PREVIEW_SHELLEY).unwrap();
+        let entries = genesis.gen_delegs_entries();
+        assert!(!entries.is_empty(), "the preview genesis lists delegates");
+
+        // A loaded ledger whose first genesis key was rotated by an adopted delegation.
+        let mut ledger = dugite_ledger::LedgerState::new(
+            dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults(),
+        );
+        let mut key = [0u8; 28];
+        key.copy_from_slice(&entries[0].0);
+        let gkey = Hash28::from_bytes(key);
+        let adopted = (
+            Hash28::from_bytes([0x22; 28]),
+            Hash32::from_bytes([0x33; 32]),
+        );
+        ledger.genesis_delegates.insert(gkey, adopted);
+
+        genesis.seed_loaded_ledger_genesis_delegates(&mut ledger);
+        assert_eq!(
+            ledger.genesis_delegates.len(),
+            1,
+            "not reseeded from the file"
+        );
+        assert_eq!(ledger.genesis_delegates.get(&gkey), Some(&adopted));
+
+        // No map: seeded from the file.
+        let mut fresh = dugite_ledger::LedgerState::new(
+            dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults(),
+        );
+        genesis.seed_loaded_ledger_genesis_delegates(&mut fresh);
+        assert_eq!(fresh.genesis_delegates.len(), entries.len());
+        assert_ne!(fresh.genesis_delegates.get(&gkey), Some(&adopted));
     }
 
     /// Values Haskell refuses; each must fail the parse, naming the field.

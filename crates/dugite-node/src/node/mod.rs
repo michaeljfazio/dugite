@@ -2432,14 +2432,7 @@ impl Node {
                     byron_slot_duration_ms,
                 ));
                 state.set_update_quorum(genesis.update_quorum);
-                let gen_deleg_entries = genesis.gen_delegs_entries();
-                if !gen_deleg_entries.is_empty() {
-                    tracing::debug!(
-                        count = gen_deleg_entries.len(),
-                        "Loaded genesis delegates for overlay schedule validation"
-                    );
-                    state.set_genesis_delegates(&gen_deleg_entries);
-                }
+                genesis.seed_loaded_ledger_genesis_delegates(state);
             }
             state.set_shelley_transition(ste, byron_epoch_length, network_magic);
             state.set_node_network(crate::genesis::ledger_network_id(
@@ -11052,14 +11045,7 @@ impl Node {
                 byron_slot_duration_ms,
             ));
             state.set_update_quorum(genesis.update_quorum);
-            let gen_deleg_entries = genesis.gen_delegs_entries();
-            if !gen_deleg_entries.is_empty() {
-                debug!(
-                    count = gen_deleg_entries.len(),
-                    "Loaded genesis delegates for overlay schedule validation"
-                );
-                state.set_genesis_delegates(&gen_deleg_entries);
-            }
+            genesis.seed_loaded_ledger_genesis_delegates(&mut state);
         }
 
         // Apply hard-fork boundary and genesis hash
