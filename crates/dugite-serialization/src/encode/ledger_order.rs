@@ -40,20 +40,20 @@ pub(crate) fn voters_in_ledger_order<V>(m: &BTreeMap<Voter, V>) -> Vec<(&Voter, 
     v
 }
 
+/// `(AccountAddress, v)` pairs (raw reward-account bytes), as a `Map` would order them. The sort
+/// is stable; a repeated key keeps its first position (a `Map` holds each key once).
+pub(crate) fn account_pairs_in_ledger_order<V>(m: &[(Vec<u8>, V)]) -> Vec<&(Vec<u8>, V)> {
+    let mut v: Vec<&(Vec<u8>, V)> = m.iter().collect();
+    v.sort_by(|a, b| cmp_reward_account_ledger(&a.0, &b.0));
+    v
+}
+
 /// `Map (Credential r) v` entries in ledger order.
 pub(crate) fn credential_map_in_ledger_order<V>(
     m: &BTreeMap<Credential, V>,
 ) -> Vec<(&Credential, &V)> {
     let mut v: Vec<(&Credential, &V)> = m.iter().collect();
     v.sort_by(|a, b| a.0.cmp_ledger(b.0));
-    v
-}
-
-/// `(Credential, v)` pairs, as a `Map` would order them. The sort is stable;
-/// a repeated key keeps its first position (a `Map` holds each key once).
-pub(crate) fn credential_pairs_in_ledger_order<V>(m: &[(Credential, V)]) -> Vec<&(Credential, V)> {
-    let mut v: Vec<&(Credential, V)> = m.iter().collect();
-    v.sort_by(|a, b| a.0.cmp_ledger(&b.0));
     v
 }
 

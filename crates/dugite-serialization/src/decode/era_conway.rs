@@ -565,12 +565,12 @@ pub(crate) fn decode_conway_tx_body(
     // emit key 23 so this stays empty for them.
     let mut sub_transactions: Vec<dugite_primitives::transaction::SubTransaction> = Vec::new();
     // Dijkstra TxBody key 26 — account_balance_intervals (issue #475 Phase 3.3).
-    // Map { stake_credential => AccountBalanceInterval }. Same nuance as
+    // Map { reward_account_bytes => AccountBalanceInterval } (`Map AccountAddress`). Same nuance as
     // sub_transactions: only Dijkstra bodies emit it, but the same decoder
     // covers both eras so the field is parsed here and dispatched to the
     // (currently empty for Conway) `account_balance_intervals` field.
     let mut account_balance_intervals: Vec<(
-        dugite_primitives::credentials::Credential,
+        Vec<u8>,
         dugite_primitives::transaction::AccountBalanceInterval,
     )> = Vec::new();
     // Dijkstra TxBody key 25 — direct_deposits (issue #475 Phase 3.4).
@@ -783,7 +783,7 @@ pub(crate) fn decode_conway_tx_body(
             }
             26 if era == Era::Dijkstra => {
                 // Dijkstra account_balance_intervals (issue #475 Phase 3.3):
-                //   { stake_credential => AccountBalanceInterval }
+                //   { reward_account (29-byte AccountAddress bytes) => AccountBalanceInterval }
                 // Wire shape per
                 // `Cardano.Ledger.Dijkstra.Scripts.AccountBalanceInterval`:
                 // each value is a CBOR `array(2)` of two `coin / null`
@@ -1149,7 +1149,7 @@ pub(crate) fn decode_sub_tx_body(
 /// Wire shape (mirrors `Cardano.Ledger.Dijkstra.Scripts.AccountBalanceIntervals`):
 ///
 /// ```text
-/// map { stake_credential => account_balance_interval }
+/// map { reward_account (bytes) => account_balance_interval }
 /// account_balance_interval = [ coin / null, coin / null ]
 /// ```
 ///
@@ -1162,46 +1162,21 @@ pub(crate) fn decode_account_balance_intervals(
     r: &mut Reader<'_>,
 ) -> Result<
     Vec<(
-        dugite_primitives::credentials::Credential,
+        Vec<u8>,
         dugite_primitives::transaction::AccountBalanceInterval,
     )>,
     SerializationError,
 > {
-    use dugite_primitives::transaction::AccountBalanceInterval;
-
-    // No repeated-key refusal here yet, deliberately. In Haskell this is
     // `Map AccountAddress (AccountBalanceInterval era)` (cardano-ledger 95b369053fd3
-    // `eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/Scripts.hs` L715-719), and an
-    // `AccountAddress` is decoded from a CBOR bytestring (network + account id;
-    // `libs/cardano-ledger-core/src/Cardano/Ledger/Address.hs` L183-186, L387-388, L913-916),
-    // not the `[tag, hash28]` credential record read below. A duplicate check on credentials
-    // would compare the wrong key, so `decodeMap`'s duplicate rule belongs with the fix that
-    // decodes the key as an `AccountAddress` (#1459).
-    let len = r.read_map_header()?;
-    let mut out: Vec<(_, AccountBalanceInterval)> = match len {
-        Some(n) => Vec::with_capacity(n.min(1024) as usize),
-        None => Vec::new(),
-    };
-    let total: i64 = len.map(|n| n as i64).unwrap_or(-1);
-    let mut i: i64 = 0;
-    loop {
-        if total >= 0 && i >= total {
-            break;
-        }
-        if total < 0 {
-            let ty = r.peek_major()?;
-            if ty == minicbor::data::Type::Break {
-                r.skip()?;
-                break;
-            }
-        }
-        i += 1;
-
-        let cred = read_stake_credential(r)?;
-        let interval = decode_account_balance_interval(r)?;
-        out.push((cred, interval));
-    }
-    Ok(out)
+    // `eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/Scripts.hs` L715-719, `DecCBOR` derived
+    // through the newtype), so: `decodeMap` (a repeated key is refused from decoder version 9)
+    // keyed by an `AccountAddress`, i.e. a CBOR byte string checked as an account address
+    // (`libs/cardano-ledger-core/src/Cardano/Ledger/Address.hs` L183-186, L387-388) and the
+    // same key reader as `Withdrawals` / `DirectDeposits`. CDDL: `reward_account = bytes`.
+    r.read_decode_pairs(
+        |r| r.read_reward_account(),
+        |r| decode_account_balance_interval(r),
+    )
 }
 
 /// Decode a single `AccountBalanceInterval` — a 2-element CBOR array
@@ -5604,9 +5579,10 @@ mod tests {
         data.extend(cbor_bytes(&account));
         data.extend(cbor_uint(5));
         data.extend(cbor_uint(26));
-        data.push(0xa1); // account_balance_intervals: { credential => [lower, upper] }
-        data.extend([0x82, 0x00]);
-        data.extend(cbor_bytes(&[0x11; 28]));
+        data.push(0xa1); // account_balance_intervals: { account address => [lower, upper] }
+        let mut acct = vec![0xE0u8];
+        acct.extend([0x11u8; 28]);
+        data.extend(cbor_bytes(&acct));
         data.extend([0x82, 0x01, 0xf6]);
 
         let mut r = Reader::new(&data);
@@ -5805,7 +5781,14 @@ mod tests {
                     data_hash: Hash32::from_bytes([0x99; 32]),
                 },
             }],
-            account_balance_intervals: vec![(cred, AccountBalanceInterval::at_least(Lovelace(1)))],
+            account_balance_intervals: vec![(
+                {
+                    let mut a = vec![0xE1u8];
+                    a.extend([0x22u8; 28]);
+                    a
+                },
+                AccountBalanceInterval::at_least(Lovelace(1)),
+            )],
             ..Default::default()
         };
 

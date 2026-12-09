@@ -1003,8 +1003,12 @@ pub struct TransactionBody {
     /// Dijkstra (PV12+) only: per-account balance interval predicates
     /// (TxBody key 26 — `account_balance_intervals`).
     ///
-    /// Each entry asserts that the reward-account balance of the listed
-    /// stake [`Credential`] lies within the declared interval at the moment
+    /// Keyed by the raw 29-byte `AccountAddress` (`reward_account = bytes`),
+    /// exactly like `withdrawals` and `direct_deposits`: Haskell holds
+    /// `Map AccountAddress (AccountBalanceInterval era)` (cardano-ledger
+    /// 95b369053fd3 `Dijkstra/Scripts.hs` L715-719), so the network is part of
+    /// the key. Each entry asserts that the reward-account balance of the listed
+    /// stake credential lies within the declared interval at the moment
     /// the tx is applied (UTXO predicate `AccountBalanceOutOfRange`). The
     /// interval is `[lower, upper)` — lower bound inclusive, upper bound
     /// exclusive — matching `Cardano.Ledger.Dijkstra.Scripts.AccountBalanceInterval`.
@@ -1015,7 +1019,7 @@ pub struct TransactionBody {
     /// See issue #475 Phase 3.3 / cardano-ledger
     /// `eras/dijkstra/impl/src/Cardano/Ledger/Dijkstra/TxBody.hs` (key 26).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub account_balance_intervals: Vec<(Credential, AccountBalanceInterval)>,
+    pub account_balance_intervals: Vec<(Vec<u8>, AccountBalanceInterval)>,
     /// Dijkstra (PV12+) only: direct ADA deposits into reward accounts
     /// (TxBody key 25 — `direct_deposits`).
     ///
@@ -1266,7 +1270,7 @@ pub struct SubTransaction {
     #[serde(default)]
     pub direct_deposits: BTreeMap<Vec<u8>, Lovelace>,
     #[serde(default)]
-    pub account_balance_intervals: Vec<(Credential, AccountBalanceInterval)>,
+    pub account_balance_intervals: Vec<(Vec<u8>, AccountBalanceInterval)>,
     pub auxiliary_data_hash: Option<AuxiliaryDataHash>,
     /// The sub-tx's OWN independent witness set (`dstWits`) — settles its
     /// OWN spend authorization, never the parent's. Same TYPE as the
