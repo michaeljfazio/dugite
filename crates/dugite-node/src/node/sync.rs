@@ -320,6 +320,15 @@ impl Node {
 
     async fn handle_ledger_rollback_boxed(&self, rollback_point: &Point) -> bool {
         let rolled_back = self.handle_rollback_inner(rollback_point).await;
+        // EVERY rollback path (the LedgerSeq fast path included) forgets the Phase-2 basis:
+        // the next applied block re-runs Phase-2 once for what is pooled.
+        {
+            let mut recorded = self
+                .mempool_phase2_basis
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            super::forget_phase2_basis(&mut recorded, &self.mempool);
+        }
         // The re-apply after a rollback can cross era transitions (#1238).
         self.reconcile_era_history_with_ledger().await;
         rolled_back
@@ -1410,16 +1419,8 @@ impl Node {
                     );
                 }
             }
-            // Every transaction above was validated in FULL (Phase-2 included) against the
-            // rolled-back ledger, so that ledger's basis is the one the mempool now stands on.
-            // Leaving the pre-rollback basis recorded would make a forward block that returns
-            // to it look "unchanged" over transactions admitted under the other.
-            let mut recorded = self
-                .mempool_phase2_basis
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            super::record_phase2_basis(&mut recorded, &ledger.epochs.protocol_params);
-            drop(recorded);
+            // The basis is NOT recorded here: `handle_ledger_rollback_boxed` forgets it after
+            // every rollback, this slow path included, so the next block re-runs Phase-2.
             info!(
                 total = pending_count,
                 revalidated, evicted, "Re-validated mempool txs after rollback"

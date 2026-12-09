@@ -32,7 +32,8 @@ pub struct LocalTxSubmissionServer;
 impl LocalTxSubmissionServer {
     /// Run the LocalTxSubmission server loop.
     ///
-    /// `on_accepted` is called with `(era_id, tx_bytes)` for each validated transaction.
+    /// `on_accepted` is called with `(era_id, tx_bytes, stamp)` (`stamp` is
+    /// [`TxValidator::admission_stamp`], read before validation) for each validated transaction.
     /// It must return `Ok(())` if the tx was successfully added to the mempool, or
     /// `Err(reason)` if the mempool rejected it (e.g. capacity exceeded). On error,
     /// the server sends `MsgRejectTx` rather than `MsgAcceptTx`, preventing the
@@ -44,7 +45,7 @@ impl LocalTxSubmissionServer {
     ) -> Result<LocalTxSubmissionStats, ProtocolError>
     where
         V: TxValidator,
-        F: FnMut(u16, Vec<u8>) -> Result<(), String> + Send,
+        F: FnMut(u16, Vec<u8>, Option<u64>) -> Result<(), String> + Send,
     {
         let mut stats = LocalTxSubmissionStats::default();
 
@@ -127,7 +128,10 @@ impl LocalTxSubmissionServer {
                         }
                     };
 
-                    // Validate via TxValidator
+                    // Validate via TxValidator. The admission stamp is read BEFORE the
+                    // validation reads the ledger, so an insert after a Phase-2 basis change
+                    // is refused rather than kept with a stale verdict.
+                    let stamp = validator.admission_stamp();
                     match validator.validate_tx(era_id, &tx_bytes) {
                         Ok(()) => {
                             // C12 fix: the `on_accepted` closure must return Ok(()) if the
@@ -135,7 +139,7 @@ impl LocalTxSubmissionServer {
                             // if the mempool rejected it (e.g. capacity exceeded). We MUST NOT
                             // send MsgAcceptTx if the tx was not actually admitted, as that is a
                             // protocol violation — the client believes the tx will be propagated.
-                            match on_accepted(era_id, tx_bytes) {
+                            match on_accepted(era_id, tx_bytes, stamp) {
                                 Ok(()) => {
                                     stats.accepted += 1;
 
@@ -280,7 +284,7 @@ mod tests {
         let accepted_clone = accepted.clone();
 
         let handle = tokio::spawn(async move {
-            LocalTxSubmissionServer::run(&mut channel, &validator, move |era, tx| {
+            LocalTxSubmissionServer::run(&mut channel, &validator, move |era, tx, _| {
                 accepted_clone.lock().unwrap().push((era, tx));
                 Ok(())
             })
@@ -317,7 +321,7 @@ mod tests {
         let validator = RejectAllValidator;
 
         let handle = tokio::spawn(async move {
-            LocalTxSubmissionServer::run(&mut channel, &validator, |_, _| Ok(())).await
+            LocalTxSubmissionServer::run(&mut channel, &validator, |_, _, _| Ok(())).await
         });
 
         let submit = encode_submit_tx(6, &[0xBA, 0xAD]);
@@ -379,7 +383,7 @@ mod tests {
         let validator = FeeTooSmallValidator;
 
         let handle = tokio::spawn(async move {
-            LocalTxSubmissionServer::run(&mut channel, &validator, |_, _| Ok(())).await
+            LocalTxSubmissionServer::run(&mut channel, &validator, |_, _, _| Ok(())).await
         });
 
         let submit = encode_submit_tx(6, &[0xDE, 0xAD]);
@@ -422,7 +426,7 @@ mod tests {
 
         // on_accepted returns Err to simulate a full mempool.
         let handle = tokio::spawn(async move {
-            LocalTxSubmissionServer::run(&mut channel, &validator, |_, _| {
+            LocalTxSubmissionServer::run(&mut channel, &validator, |_, _, _| {
                 Err("mempool full".to_string())
             })
             .await
@@ -455,7 +459,7 @@ mod tests {
         let validator = AcceptAllValidator;
 
         let handle = tokio::spawn(async move {
-            LocalTxSubmissionServer::run(&mut channel, &validator, |_, _| Ok(())).await
+            LocalTxSubmissionServer::run(&mut channel, &validator, |_, _, _| Ok(())).await
         });
 
         let submit = encode_submit_tx(6, &[0xDE, 0xAD]);
@@ -490,7 +494,7 @@ mod tests {
             let accepted = std::sync::Arc::new(std::sync::Mutex::new(0u32));
             let counter = accepted.clone();
             let handle = tokio::spawn(async move {
-                LocalTxSubmissionServer::run(&mut channel, &validator, move |_, _| {
+                LocalTxSubmissionServer::run(&mut channel, &validator, move |_, _, _| {
                     *counter.lock().unwrap() += 1;
                     Ok(())
                 })
@@ -533,7 +537,7 @@ mod tests {
         }
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
         let handle = tokio::spawn(async move {
-            LocalTxSubmissionServer::run(&mut channel, &Undecodable, |_, _| Ok(())).await
+            LocalTxSubmissionServer::run(&mut channel, &Undecodable, |_, _, _| Ok(())).await
         });
         ingress_tx
             .send(Bytes::from(encode_submit_tx(200, &[0xDE, 0xAD])))
@@ -555,7 +559,7 @@ mod tests {
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
         let validator = RejectAllValidator;
         let handle = tokio::spawn(async move {
-            LocalTxSubmissionServer::run(&mut channel, &validator, |_, _| Ok(())).await
+            LocalTxSubmissionServer::run(&mut channel, &validator, |_, _, _| Ok(())).await
         });
         // [0, [0, [0, [1, 2]]]]: MsgSubmitTx, GenTx = [era 0, [tag 0, payload]]
         let mut buf = Vec::new();

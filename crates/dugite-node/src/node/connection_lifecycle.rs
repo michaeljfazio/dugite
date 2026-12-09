@@ -318,7 +318,10 @@ pub(crate) fn admit_n2n_tx(
         }
         let era_id = tagged_era;
 
-        // Phase-1 + Phase-2 validation via LedgerTxValidator.
+        // Phase-1 + Phase-2 validation via LedgerTxValidator. The mempool's Phase-2
+        // generation is read BEFORE the validator reads the ledger, so an insert after a
+        // basis change is refused (see `Mempool::add_tx_at_generation`).
+        let stamp = validator.admission_stamp();
         if let Err(e) = validator.validate_tx(era_id, tx_bytes) {
             debug!(
                 %addr,
@@ -335,7 +338,7 @@ pub(crate) fn admit_n2n_tx(
         // Key the mempool on the verified canonical hash
         // (== attested txid) rather than trusting the wire.
         let hash = tx.hash;
-        if tx_mempool.add_tx(hash, tx, size_bytes).is_ok() {
+        if super::serve::admit_validated(tx_mempool, hash, tx, size_bytes, stamp).is_ok() {
             tx_metrics
                 .transactions_validated
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

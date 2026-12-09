@@ -469,7 +469,9 @@ impl LedgerContext for NodeRpcAdapter {
     }
 
     async fn submit_tx(&self, era: u16, raw_cbor: &[u8]) -> SubmitOutcome {
-        // 1. Phase-1 + Phase-2 validation (mirrors N2C LocalTxSubmission).
+        // 1. Phase-1 + Phase-2 validation (mirrors N2C LocalTxSubmission). The mempool's
+        //    Phase-2 generation is read first so an insert after a basis change is refused.
+        let stamp = self.tx_validator.admission_stamp();
         if let Err(e) = self.tx_validator.validate_tx(era, raw_cbor) {
             return SubmitOutcome::Rejected {
                 reason: format!("{e:?}"),
@@ -508,16 +510,29 @@ impl LedgerContext for NodeRpcAdapter {
             .sum();
 
         // 3. Admit to mempool.
-        let admit_result = self.mempool.add_tx_full(
-            tx_hash,
-            tx,
-            size_bytes,
-            fee,
-            ex_mem,
-            ex_steps,
-            ref_scripts_bytes,
-            dugite_mempool::TxOrigin::Local,
-        );
+        let admit_result = match stamp {
+            Some(validated_at) => self.mempool.add_tx_full_at_generation(
+                tx_hash,
+                tx,
+                size_bytes,
+                fee,
+                ex_mem,
+                ex_steps,
+                ref_scripts_bytes,
+                dugite_mempool::TxOrigin::Local,
+                validated_at,
+            ),
+            None => self.mempool.add_tx_full(
+                tx_hash,
+                tx,
+                size_bytes,
+                fee,
+                ex_mem,
+                ex_steps,
+                ref_scripts_bytes,
+                dugite_mempool::TxOrigin::Local,
+            ),
+        };
 
         match admit_result {
             Ok(_) => SubmitOutcome::Accepted { hash: tx_hash },

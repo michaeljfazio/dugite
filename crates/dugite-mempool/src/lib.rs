@@ -267,6 +267,15 @@ pub struct Mempool {
     /// [`MempoolEvent`] payloads suitable for external RPC consumers (the
     /// forthcoming `dugite-rpc` WatchService).
     tx_events: broadcast::Sender<MempoolEvent>,
+    /// Phase-2 basis generation: advanced every time the basis the pooled transactions'
+    /// Phase-2 verdicts stand on may have changed (a protocol-version or cost-model change,
+    /// or any rollback). A submitter reads it BEFORE validating and hands it back to
+    /// [`Mempool::add_tx_full_at_generation`]; an admission whose generation moved in between
+    /// is refused, because the revalidation sweep that follows an advance has already run (or
+    /// is running) and would never see that transaction. Haskell closes the same window by
+    /// keeping the protocol version with every validated tx (`vtProtocolVersion`) and by
+    /// serialising `doAddTx` with the sync commit on one TMVar.
+    phase2_generation: AtomicU64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -279,6 +288,11 @@ pub enum MempoolError {
     TooLarge { size: usize },
     #[error("Validation error: {0}")]
     ValidationFailed(String),
+    /// The transaction was validated before the Phase-2 basis (protocol version / cost
+    /// models) the mempool stands on changed, so its Phase-2 verdict may not hold: it is NOT
+    /// admitted, and the submitter can validate it again against the new ledger.
+    #[error("Validated under a Phase-2 basis that has since changed (generation {validated} != {current})")]
+    StaleBasis { validated: u64, current: u64 },
     #[error("Insufficient priority: new tx fee density too low to evict existing transactions")]
     InsufficientPriority,
     /// Rejected because another mempool tx already spends the same input.
@@ -330,7 +344,42 @@ impl Mempool {
             all_fifo: Mutex::new(()),
             tx_notify: Arc::new(tokio::sync::Notify::new()),
             tx_events: broadcast::channel(TX_EVENT_CHANNEL_CAP).0,
+            phase2_generation: AtomicU64::new(0),
         }
+    }
+
+    /// The current Phase-2 basis generation; read it BEFORE validating a transaction.
+    pub fn phase2_generation(&self) -> u64 {
+        self.phase2_generation.load(Ordering::SeqCst)
+    }
+
+    /// Record that the Phase-2 basis may have changed. Serialised with admission (it takes the
+    /// same lock `add_tx_full*` holds), so every admission either completed before this call
+    /// (its tx is in the pool for the revalidation that follows) or sees the new generation.
+    pub fn advance_phase2_generation(&self) -> u64 {
+        let _all_guard = self.all_fifo.lock();
+        self.phase2_generation.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// [`Self::add_tx`] for a tx validated while the generation was `validated_at`.
+    pub fn add_tx_at_generation(
+        &self,
+        tx_hash: TransactionHash,
+        tx: Transaction,
+        size_bytes: usize,
+        validated_at: u64,
+    ) -> Result<MempoolAddResult, MempoolError> {
+        self.add_tx_full_at_generation(
+            tx_hash,
+            tx,
+            size_bytes,
+            Lovelace(0),
+            0,
+            0,
+            0,
+            TxOrigin::Local,
+            validated_at,
+        )
     }
 
     /// Returns a handle to the tx arrival notification.
@@ -395,6 +444,60 @@ impl Mempool {
         ref_scripts_bytes: usize,
         origin: TxOrigin,
     ) -> Result<MempoolAddResult, MempoolError> {
+        self.add_tx_full_checked(
+            tx_hash,
+            tx,
+            size_bytes,
+            fee,
+            ex_units_mem,
+            ex_units_steps,
+            ref_scripts_bytes,
+            origin,
+            None,
+        )
+    }
+
+    /// [`Self::add_tx_full`] for a tx validated while the Phase-2 generation was
+    /// `validated_at`: refused with [`MempoolError::StaleBasis`] when it has moved since.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_tx_full_at_generation(
+        &self,
+        tx_hash: TransactionHash,
+        tx: Transaction,
+        size_bytes: usize,
+        fee: Lovelace,
+        ex_units_mem: u64,
+        ex_units_steps: u64,
+        ref_scripts_bytes: usize,
+        origin: TxOrigin,
+        validated_at: u64,
+    ) -> Result<MempoolAddResult, MempoolError> {
+        self.add_tx_full_checked(
+            tx_hash,
+            tx,
+            size_bytes,
+            fee,
+            ex_units_mem,
+            ex_units_steps,
+            ref_scripts_bytes,
+            origin,
+            Some(validated_at),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_tx_full_checked(
+        &self,
+        tx_hash: TransactionHash,
+        tx: Transaction,
+        size_bytes: usize,
+        fee: Lovelace,
+        ex_units_mem: u64,
+        ex_units_steps: u64,
+        ref_scripts_bytes: usize,
+        origin: TxOrigin,
+        validated_at: Option<u64>,
+    ) -> Result<MempoolAddResult, MempoolError> {
         // Dual-FIFO fairness: remote acquires remote_fifo then all_fifo,
         // local acquires only all_fifo. This gives local clients equal weight
         // to ALL remote peers combined.
@@ -404,6 +507,13 @@ impl Mempool {
             None
         };
         let _all_guard = self.all_fifo.lock();
+
+        if let Some(validated) = validated_at {
+            let current = self.phase2_generation.load(Ordering::SeqCst);
+            if validated != current {
+                return Err(MempoolError::StaleBasis { validated, current });
+            }
+        }
 
         self.add_tx_inner(
             tx_hash,
@@ -5720,5 +5830,64 @@ mod tests {
             1,
             "cert tx with no TTL must never be excluded by the TTL guard"
         );
+    }
+
+    // ---- Phase-2 basis generation: validate -> add window ----
+
+    /// A tx validated at generation g and added AFTER the generation advanced is refused: the
+    /// revalidation sweep that follows an advance never saw it.
+    #[test]
+    fn a_tx_validated_before_a_basis_advance_is_refused_at_insert() {
+        let mempool = Mempool::new(default_config());
+        let stamp = mempool.phase2_generation();
+        let tx = make_dummy_tx();
+        let hash = tx.hash;
+        // The boundary block lands (and its sweep runs) between validate and add.
+        mempool.advance_phase2_generation();
+        let r = mempool.add_tx_at_generation(hash, tx, 200, stamp);
+        assert!(
+            matches!(
+                r,
+                Err(MempoolError::StaleBasis {
+                    validated: 0,
+                    current: 1
+                })
+            ),
+            "{r:?}"
+        );
+        assert!(!mempool.contains(&hash));
+    }
+
+    /// Validated under the generation that is still current: admitted. A tx added BEFORE an
+    /// advance is in the pool for the sweep, so the advance does not remove it.
+    #[test]
+    fn a_tx_validated_at_the_current_generation_is_admitted() {
+        let mempool = Mempool::new(default_config());
+        let tx = make_dummy_tx();
+        let hash = tx.hash;
+        let stamp = mempool.phase2_generation();
+        mempool.add_tx_at_generation(hash, tx, 200, stamp).unwrap();
+        mempool.advance_phase2_generation();
+        assert!(
+            mempool.contains(&hash),
+            "an advance does not evict by itself"
+        );
+        // A fresh validation at the new generation is admitted.
+        let tx2 = make_dummy_tx();
+        let h2 = tx2.hash;
+        let stamp = mempool.phase2_generation();
+        mempool.add_tx_at_generation(h2, tx2, 200, stamp).unwrap();
+        assert!(mempool.contains(&h2));
+    }
+
+    /// The unchecked entry points (no validation stamp) keep their behaviour.
+    #[test]
+    fn unstamped_admission_ignores_the_generation() {
+        let mempool = Mempool::new(default_config());
+        mempool.advance_phase2_generation();
+        let tx = make_dummy_tx();
+        let hash = tx.hash;
+        mempool.add_tx(hash, tx, 200).unwrap();
+        assert!(mempool.contains(&hash));
     }
 }

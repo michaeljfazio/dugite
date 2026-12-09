@@ -1528,7 +1528,7 @@ pub struct Node {
 
     /// The protocol version and cost models the mempool's Phase-2 results were last
     /// validated under, recorded at EVERY applied block (whatever the mempool holds) and
-    /// after every rollback revalidation (`record_phase2_basis`).
+    /// FORGOTTEN (`None`) after every rollback (`forget_phase2_basis`).
     ///
     /// Mempool revalidation skips Phase-2 on an unchanged basis, as Haskell does: its
     /// `reapplyValidatedTx` (`Shelley/API/Mempool.hs:420-438`) runs a full `ValidateAll` only
@@ -10415,7 +10415,7 @@ impl Node {
                 .mempool_phase2_basis
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            record_phase2_basis(&mut recorded, &ls.epochs.protocol_params)
+            observe_phase2_basis(&mut recorded, &self.mempool, &ls.epochs.protocol_params)
         };
         if !self.mempool.is_empty() {
             let consumed_inputs: std::collections::HashSet<_> = block
@@ -10733,28 +10733,34 @@ impl Node {
             // can send MsgRejectTx if the mempool fails to admit the transaction
             // after successful Phase-1/Phase-2 validation. This prevents the
             // protocol violation of sending MsgAcceptTx for an un-admitted tx.
-            let on_accepted = |era_id: u16, tx_bytes: Vec<u8>| -> Result<(), String> {
-                // Admit EXACTLY the object the validator judged: the tx decoded in the era
-                // `matchTx` applies it in (see `serve::admit_n2c_tx`).
-                let admitted =
-                    serve::admit_n2c_tx(lts_validator.as_ref(), &lts_mempool, era_id, &tx_bytes);
-                match admitted {
-                    Ok(tx_hash) => {
-                        debug!("N2C tx accepted, added to mempool: {}", tx_hash);
-                        // Update mempool metrics immediately
-                        lts_metrics.set_mempool_count(lts_mempool.len() as u64);
-                        lts_metrics.mempool_bytes.store(
-                            lts_mempool.total_bytes() as u64,
-                            std::sync::atomic::Ordering::Relaxed,
-                        );
-                        Ok(())
+            let on_accepted =
+                |era_id: u16, tx_bytes: Vec<u8>, stamp: Option<u64>| -> Result<(), String> {
+                    // Admit EXACTLY the object the validator judged: the tx decoded in the era
+                    // `matchTx` applies it in (see `serve::admit_n2c_tx`).
+                    let admitted = serve::admit_n2c_tx(
+                        lts_validator.as_ref(),
+                        &lts_mempool,
+                        era_id,
+                        &tx_bytes,
+                        stamp,
+                    );
+                    match admitted {
+                        Ok(tx_hash) => {
+                            debug!("N2C tx accepted, added to mempool: {}", tx_hash);
+                            // Update mempool metrics immediately
+                            lts_metrics.set_mempool_count(lts_mempool.len() as u64);
+                            lts_metrics.mempool_bytes.store(
+                                lts_mempool.total_bytes() as u64,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                            Ok(())
+                        }
+                        Err(e) => {
+                            debug!("N2C tx accepted but mempool admission failed: {e}");
+                            Err(e)
+                        }
                     }
-                    Err(e) => {
-                        debug!("N2C tx accepted but mempool admission failed: {e}");
-                        Err(e)
-                    }
-                }
-            };
+                };
             match protocol::local_tx_submission::server::LocalTxSubmissionServer::run(
                 &mut tx_ch,
                 lts_validator.as_ref(),
@@ -12080,6 +12086,39 @@ pub(crate) fn record_phase2_basis(
     let stale = basis.invalidates(recorded.as_ref());
     *recorded = Some(basis);
     stale
+}
+
+/// [`record_phase2_basis`] for the node's mempool: when the basis changed, ADVANCE the
+/// mempool's Phase-2 generation too, before the revalidation sweep. A transaction validated
+/// before this point and inserted after it is refused (`StaleBasis`); one inserted before it is
+/// in the pool for the sweep. Together they leave no transaction in the pool whose Phase-2
+/// verdict predates a basis change and that no sweep re-ran (Haskell: `vtProtocolVersion` on
+/// every validated tx, `reapplyValidatedTx` Shelley/API/Mempool.hs:420-438).
+pub(crate) fn observe_phase2_basis(
+    recorded: &mut Option<dugite_ledger::validation::Phase2Basis>,
+    mempool: &dugite_mempool::Mempool,
+    params: &dugite_primitives::protocol_params::ProtocolParameters,
+) -> bool {
+    let stale = record_phase2_basis(recorded, params);
+    if stale {
+        mempool.advance_phase2_generation();
+    }
+    stale
+}
+
+/// Forget the recorded basis after a rollback, and advance the mempool's generation.
+///
+/// A rollback can cross an epoch boundary in either direction, and the blocks replayed after it
+/// reach `post_block_apply_updates` once, for the LAST block only, so the basis it records can
+/// equal the one recorded before the rollback while transactions admitted at the rolled-back
+/// ledger's basis are still inside. With nothing recorded the next block re-runs Phase-2 once
+/// (`Phase2Basis::invalidates(None)` fails closed), whatever basis it stands on.
+pub(crate) fn forget_phase2_basis(
+    recorded: &mut Option<dugite_ledger::validation::Phase2Basis>,
+    mempool: &dugite_mempool::Mempool,
+) {
+    *recorded = None;
+    mempool.advance_phase2_generation();
 }
 
 pub(crate) fn query_state_refresh_interval(at_tip: bool) -> std::time::Duration {
@@ -17855,6 +17894,10 @@ mod phase2_basis_tests {
     use super::record_phase2_basis;
     use dugite_primitives::protocol_params::ProtocolParameters;
 
+    fn alonzo_tx_cbor() -> Vec<u8> {
+        crate::node::era_history_startup_tests::alonzo_family_tx(false)
+    }
+
     fn params(pv: u64, v3: Option<Vec<i64>>) -> ProtocolParameters {
         let mut p = ProtocolParameters::mainnet_defaults();
         p.protocol_version_major = pv;
@@ -17907,14 +17950,15 @@ mod phase2_basis_tests {
     }
 
     /// The wiring, pinned at the source: the post-block revalidation records the basis BEFORE
-    /// its mempool-emptiness test (so an empty mempool still records), and the rollback
-    /// revalidation records it too. A `Node` cannot be built in a unit test, so this is a
-    /// guard on the two call sites, next to the behavioural tests above.
+    /// its mempool-emptiness test (so an empty mempool still records), and EVERY rollback path
+    /// (the wrapper `handle_ledger_rollback_boxed`, which the LedgerSeq fast path returns
+    /// through) forgets it. A `Node` cannot be built in a unit test, so this is a guard on the
+    /// call sites, next to the behavioural tests above and below.
     #[test]
     fn both_revalidation_paths_record_the_basis() {
         let apply = include_str!("mod.rs");
         let record = apply
-            .find("record_phase2_basis(&mut recorded, &ls.epochs.protocol_params)")
+            .find("observe_phase2_basis(&mut recorded, &self.mempool, &ls.epochs.protocol_params)")
             .expect("the post-block path records the basis");
         let sweep = apply[record..]
             .find("if !self.mempool.is_empty() {")
@@ -17923,11 +17967,104 @@ mod phase2_basis_tests {
             sweep > 0,
             "the record precedes the emptiness test that guards the sweep"
         );
+        let sync = include_str!("sync.rs");
+        let wrapper = sync
+            .find("async fn handle_ledger_rollback_boxed")
+            .expect("the rollback wrapper exists");
+        let inner_call = sync[wrapper..]
+            .find("self.handle_rollback_inner(rollback_point).await")
+            .expect("the wrapper calls the inner rollback");
+        let forget = sync[wrapper..]
+            .find("super::forget_phase2_basis(&mut recorded, &self.mempool)")
+            .expect("the wrapper forgets the basis");
         assert!(
-            include_str!("sync.rs").contains(
-                "super::record_phase2_basis(&mut recorded, &ledger.epochs.protocol_params)"
-            ),
-            "the rollback revalidation records the rolled-back basis"
+            forget > inner_call,
+            "the basis is forgotten after the rollback, on every path through the wrapper"
         );
+        assert!(
+            !sync.contains("record_phase2_basis(&mut recorded, &ledger.epochs.protocol_params)"),
+            "the slow path no longer records a basis the wrapper would then discard"
+        );
+    }
+
+    fn tx_for_pool() -> dugite_primitives::transaction::Transaction {
+        let bytes = alonzo_tx_cbor();
+        dugite_serialization::decode_transaction(
+            dugite_primitives::era::Era::Babbage.to_era_index() as u16,
+            &bytes,
+        )
+        .expect("decodes")
+    }
+
+    /// Gap 1, on a real mempool: after a rollback the basis recorded before it must not make
+    /// the replayed boundary block look "unchanged" over a tx admitted at the rolled-back
+    /// ledger's basis. Forgetting the basis makes that block's observation stale.
+    #[test]
+    fn a_rollback_makes_the_next_applied_block_rerun_phase2() {
+        let pool = dugite_mempool::Mempool::new(dugite_mempool::MempoolConfig::default());
+        let (b0, b1) = (params(9, None), params(10, None));
+        let mut recorded = None;
+        super::observe_phase2_basis(&mut recorded, &pool, &b1);
+        assert!(!super::observe_phase2_basis(&mut recorded, &pool, &b1));
+        // Fork switch: rolled back across the boundary to B0.
+        super::forget_phase2_basis(&mut recorded, &pool);
+        // A tx is admitted at B0 (validated against the rolled-back ledger).
+        let tx = tx_for_pool();
+        let hash = tx.hash;
+        let stamp = pool.phase2_generation();
+        pool.add_tx_at_generation(hash, tx, 200, stamp).unwrap();
+        // The fork replay applies its blocks; the last one is already at B1.
+        assert!(
+            super::observe_phase2_basis(&mut recorded, &pool, &b1),
+            "B1 == the pre-rollback B1, but nothing is recorded: Phase-2 re-runs"
+        );
+        let _ = b0;
+    }
+
+    /// Gap 2, on a real mempool: a tx validated before a boundary block's basis change and
+    /// added after it is refused; one validated after it is admitted.
+    #[test]
+    fn a_tx_validated_before_the_boundary_block_is_not_kept_after_it() {
+        let pool = dugite_mempool::Mempool::new(dugite_mempool::MempoolConfig::default());
+        let mut recorded = None;
+        super::observe_phase2_basis(&mut recorded, &pool, &params(9, None));
+        let stamp = pool.phase2_generation(); // read before validation
+        let tx = tx_for_pool();
+        let hash = tx.hash;
+        // ... validate_tx runs against the PV9 ledger; the boundary block lands and its sweep
+        // runs; only then does the caller add.
+        assert!(super::observe_phase2_basis(
+            &mut recorded,
+            &pool,
+            &params(10, None)
+        ));
+        let r = super::serve::admit_validated(&pool, hash, tx, 200, Some(stamp));
+        assert!(
+            matches!(r, Err(dugite_mempool::MempoolError::StaleBasis { .. })),
+            "{r:?}"
+        );
+        assert!(!pool.contains(&hash));
+        // Validated again after the change: admitted.
+        let tx = tx_for_pool();
+        let fresh = pool.phase2_generation();
+        super::serve::admit_validated(&pool, hash, tx, 200, Some(fresh)).unwrap();
+        assert!(pool.contains(&hash));
+    }
+
+    /// A basis that did not change does not advance the generation (no spurious refusals).
+    #[test]
+    fn an_unchanged_basis_does_not_refuse_admissions() {
+        let pool = dugite_mempool::Mempool::new(dugite_mempool::MempoolConfig::default());
+        let mut recorded = None;
+        super::observe_phase2_basis(&mut recorded, &pool, &params(10, None));
+        let stamp = pool.phase2_generation();
+        assert!(!super::observe_phase2_basis(
+            &mut recorded,
+            &pool,
+            &params(10, None)
+        ));
+        let tx = tx_for_pool();
+        let hash = tx.hash;
+        super::serve::admit_validated(&pool, hash, tx, 200, Some(stamp)).unwrap();
     }
 }
