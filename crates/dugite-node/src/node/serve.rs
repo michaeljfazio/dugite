@@ -712,13 +712,56 @@ pub(crate) fn admit_n2c_tx(
     tagged_era: u16,
     tx_bytes: &[u8],
     stamp: Option<u64>,
-) -> Result<dugite_primitives::hash::Hash32, String> {
+) -> Result<dugite_primitives::hash::Hash32, dugite_network::AdmitError> {
     let ledger_era = validator.ledger_era_id().unwrap_or(tagged_era);
-    let (_, tx) = match_tx(tagged_era, ledger_era, tx_bytes).map_err(|e| format!("{e:?}"))?;
+    let (_, tx) = match_tx(tagged_era, ledger_era, tx_bytes)
+        .map_err(|e| dugite_network::AdmitError::Other(format!("{e:?}")))?;
     let tx_hash = tx.hash;
     admit_validated(mempool, tx_hash, tx, tx_bytes.len(), stamp)
         .map(|_| tx_hash)
-        .map_err(|e| e.to_string())
+        .map_err(|e| match e {
+            dugite_mempool::MempoolError::StaleBasis { .. } => {
+                dugite_network::AdmitError::StaleBasis
+            }
+            other => dugite_network::AdmitError::Other(other.to_string()),
+        })
+}
+
+/// Validate a tx and admit it, validating it AGAIN (at most
+/// [`dugite_network::MAX_STALE_BASIS_RETRIES`] times) when the mempool's Phase-2 generation
+/// moved between the validation and the insert. `Err(StaleBasis)` only when it kept moving.
+/// The one loop N2N TxSubmission2 admission runs.
+// `TxValidationError` is the error type of every `TxValidator`; it is large by design.
+#[allow(clippy::result_large_err)]
+pub(crate) fn validate_then_admit(
+    validator: &dyn TxValidator,
+    mempool: &dugite_mempool::Mempool,
+    era_id: u16,
+    tx_bytes: &[u8],
+    tx: &dugite_primitives::transaction::Transaction,
+    size_bytes: usize,
+) -> Result<Result<dugite_mempool::MempoolAddResult, dugite_mempool::MempoolError>, TxValidationError>
+{
+    let mut retries = 0;
+    loop {
+        // The stamp is read BEFORE the validator reads the ledger.
+        let stamp = validator.admission_stamp();
+        validator.validate_tx(era_id, tx_bytes)?;
+        match admit_validated(mempool, tx.hash, tx.clone(), size_bytes, stamp) {
+            Err(dugite_mempool::MempoolError::StaleBasis { .. })
+                if retries < dugite_network::MAX_STALE_BASIS_RETRIES =>
+            {
+                retries += 1;
+                tracing::info!(
+                    tx_hash = %tx.hash,
+                    retries,
+                    "tx validated before a protocol-version or cost-model change was applied \
+                     — validating it again"
+                );
+            }
+            admitted => return Ok(admitted),
+        }
+    }
 }
 
 /// Add a tx that was validated while the mempool's Phase-2 generation was `stamp`: refused

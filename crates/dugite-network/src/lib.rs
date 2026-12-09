@@ -190,6 +190,33 @@ pub struct TipInfo {
     pub block_number: u64,
 }
 
+/// Why the mempool refused a transaction the validator accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AdmitError {
+    /// The mempool's Phase-2 basis changed between the validation and the insert, so the
+    /// verdict may not hold. Not a verdict on the transaction: the caller validates it again.
+    StaleBasis,
+    /// Any other refusal (duplicate, full, input conflict, ...).
+    Other(String),
+}
+
+impl std::fmt::Display for AdmitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AdmitError::StaleBasis => {
+                f.write_str("validated under a Phase-2 basis that changed before the insert")
+            }
+            AdmitError::Other(s) => f.write_str(s),
+        }
+    }
+}
+
+/// How many times a submission is validated AGAIN when the mempool's Phase-2 basis moved
+/// between its validation and its insert (`AdmitError::StaleBasis`) before the submitter is
+/// told. Haskell never refuses a valid tx for this: `doAddTx` and the sync commit serialise
+/// on one TMVar, so the tx is validated against the state it is added to.
+pub const MAX_STALE_BASIS_RETRIES: usize = 2;
+
 /// Validates transactions before mempool admission.
 ///
 /// The node crate implements this over its ledger state to perform Phase-1 and Phase-2

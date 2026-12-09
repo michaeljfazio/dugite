@@ -45,7 +45,7 @@ impl LocalTxSubmissionServer {
     ) -> Result<LocalTxSubmissionStats, ProtocolError>
     where
         V: TxValidator,
-        F: FnMut(u16, Vec<u8>, Option<u64>) -> Result<(), String> + Send,
+        F: FnMut(u16, Vec<u8>, Option<u64>) -> Result<(), crate::AdmitError> + Send,
     {
         let mut stats = LocalTxSubmissionStats::default();
 
@@ -131,15 +131,39 @@ impl LocalTxSubmissionServer {
                     // Validate via TxValidator. The admission stamp is read BEFORE the
                     // validation reads the ledger, so an insert after a Phase-2 basis change
                     // is refused rather than kept with a stale verdict.
-                    let stamp = validator.admission_stamp();
-                    match validator.validate_tx(era_id, &tx_bytes) {
-                        Ok(()) => {
+                    //
+                    // When the basis moved between the validation and the insert
+                    // (`StaleBasis`) the tx is validated again, a bounded number of times,
+                    // before the client hears anything: the verdict is not about the tx.
+                    let mut stale_retries = 0usize;
+                    let verdict = loop {
+                        let stamp = validator.admission_stamp();
+                        match validator.validate_tx(era_id, &tx_bytes) {
+                            Ok(()) => match on_accepted(era_id, tx_bytes.clone(), stamp) {
+                                Err(crate::AdmitError::StaleBasis)
+                                    if stale_retries < crate::MAX_STALE_BASIS_RETRIES =>
+                                {
+                                    stale_retries += 1;
+                                    tracing::info!(
+                                        era_id,
+                                        stale_retries,
+                                        "N2C tx validated before a protocol-version or cost-model \
+                                         change was applied — validating it again"
+                                    );
+                                }
+                                admitted => break Ok(admitted),
+                            },
+                            Err(e) => break Err(e),
+                        }
+                    };
+                    match verdict {
+                        Ok(admitted) => {
                             // C12 fix: the `on_accepted` closure must return Ok(()) if the
                             // transaction was successfully added to the mempool, or Err(reason)
                             // if the mempool rejected it (e.g. capacity exceeded). We MUST NOT
                             // send MsgAcceptTx if the tx was not actually admitted, as that is a
                             // protocol violation — the client believes the tx will be propagated.
-                            match on_accepted(era_id, tx_bytes, stamp) {
+                            match admitted {
                                 Ok(()) => {
                                     stats.accepted += 1;
 
@@ -154,11 +178,23 @@ impl LocalTxSubmissionServer {
                                     // Mempool admitted the tx failed after validator Ok.
                                     // Send MsgRejectTx with a generic mempool-full reason.
                                     stats.rejected += 1;
-                                    tracing::warn!(era_id, %reason, "N2C tx rejected: mempool add failed after validator Ok (duplicate or full)");
+                                    let text = match &reason {
+                                        crate::AdmitError::StaleBasis => {
+                                            tracing::warn!(
+                                                era_id,
+                                                "N2C tx NOT admitted: the protocol version or cost \
+                                                 models changed under every validation attempt \
+                                                 (stale Phase-2 basis) — client may resubmit"
+                                            );
+                                            "ledger changed during validation, resubmit"
+                                        }
+                                        crate::AdmitError::Other(_) => {
+                                            tracing::warn!(era_id, %reason, "N2C tx rejected: mempool add failed after validator Ok (duplicate or full)");
+                                            "mempool full or duplicate"
+                                        }
+                                    };
                                     let apply_tx_err = super::encode::encode_apply_tx_err(
-                                        &crate::TxValidationError::Other(
-                                            "mempool full or duplicate".to_string(),
-                                        ),
+                                        &crate::TxValidationError::Other(text.to_string()),
                                         era_id,
                                     );
                                     let mut buf = Vec::new();
@@ -427,7 +463,7 @@ mod tests {
         // on_accepted returns Err to simulate a full mempool.
         let handle = tokio::spawn(async move {
             LocalTxSubmissionServer::run(&mut channel, &validator, |_, _, _| {
-                Err("mempool full".to_string())
+                Err(crate::AdmitError::Other("mempool full".to_string()))
             })
             .await
         });
@@ -478,6 +514,88 @@ mod tests {
         let stats = handle.await.unwrap().unwrap();
         assert_eq!(stats.accepted, 1);
         assert_eq!(stats.rejected, 0);
+    }
+
+    /// A validator over a stand-in "mempool generation": `admission_stamp` reads it, and
+    /// `validate_tx` advances it for the first `advance_first` calls (the boundary block landing
+    /// while the validation runs). The admission closure refuses a stamp that is not current.
+    struct AdvancingValidator {
+        generation: std::sync::atomic::AtomicU64,
+        validations: std::sync::atomic::AtomicUsize,
+        advance_first: usize,
+    }
+    impl TxValidator for AdvancingValidator {
+        fn admission_stamp(&self) -> Option<u64> {
+            Some(self.generation.load(std::sync::atomic::Ordering::SeqCst))
+        }
+        fn validate_tx(&self, _era_id: u16, _tx_bytes: &[u8]) -> Result<(), TxValidationError> {
+            use std::sync::atomic::Ordering::SeqCst;
+            if self.validations.fetch_add(1, SeqCst) < self.advance_first {
+                self.generation.fetch_add(1, SeqCst);
+            }
+            Ok(())
+        }
+    }
+
+    async fn submit_through_advancing_validator(
+        advance_first: usize,
+    ) -> (u64, usize, LocalTxSubmissionStats) {
+        let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
+        let validator = std::sync::Arc::new(AdvancingValidator {
+            generation: Default::default(),
+            validations: Default::default(),
+            advance_first,
+        });
+        let v = validator.clone();
+        let handle = tokio::spawn(async move {
+            LocalTxSubmissionServer::run(&mut channel, v.as_ref(), |_, _, stamp| {
+                // The mempool's check: the stamp must still be the current generation.
+                if stamp == Some(v.generation.load(std::sync::atomic::Ordering::SeqCst)) {
+                    Ok(())
+                } else {
+                    Err(crate::AdmitError::StaleBasis)
+                }
+            })
+            .await
+        });
+        ingress_tx
+            .send(Bytes::from(encode_submit_tx(6, &[0xDE, 0xAD])))
+            .await
+            .unwrap();
+        let (_, _, resp) = egress_rx.recv().await.unwrap();
+        let mut dec = Decoder::new(&resp);
+        dec.array().unwrap();
+        let tag = dec.u64().unwrap();
+        ingress_tx.send(Bytes::from(encode_done())).await.unwrap();
+        let stats = handle.await.unwrap().unwrap();
+        (
+            tag,
+            validator
+                .validations
+                .load(std::sync::atomic::Ordering::SeqCst),
+            stats,
+        )
+    }
+
+    /// The generation moves WHILE the validator runs, so the stamp read before it is stale at
+    /// the insert: the server validates the tx again and then accepts it. Reading the stamp
+    /// after `validate_tx` would see the new generation, insert at once, and validate once.
+    #[tokio::test]
+    async fn a_basis_change_during_validation_revalidates_instead_of_rejecting() {
+        let (tag, validations, stats) = submit_through_advancing_validator(1).await;
+        assert_eq!(tag, TAG_ACCEPT_TX, "a valid tx is not refused for the race");
+        assert_eq!(validations, 2, "validated again after the stale insert");
+        assert_eq!((stats.accepted, stats.rejected), (1, 0));
+    }
+
+    /// A basis that keeps moving is bounded: the original attempt plus the retries, then a
+    /// rejection that says what happened.
+    #[tokio::test]
+    async fn a_basis_that_keeps_moving_is_bounded() {
+        let (tag, validations, stats) = submit_through_advancing_validator(usize::MAX).await;
+        assert_eq!(tag, TAG_REJECT_TX);
+        assert_eq!(validations, 1 + crate::MAX_STALE_BASIS_RETRIES);
+        assert_eq!((stats.accepted, stats.rejected), (0, 1));
     }
 
     // ── C9 test: non-24 CBOR tag in tx payload ────────────────────────────────

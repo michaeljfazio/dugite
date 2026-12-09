@@ -141,7 +141,85 @@ pub struct NodeRpcAdapter {
     pub(crate) era_history: Arc<RwLock<EraHistory>>,
 }
 
+/// `submit_tx_once`: the Phase-2 basis changed between validation and insert.
+struct StaleBasis;
+
 impl NodeRpcAdapter {
+    async fn submit_tx_once(&self, era: u16, raw_cbor: &[u8]) -> Result<SubmitOutcome, StaleBasis> {
+        // 1. Phase-1 + Phase-2 validation (mirrors N2C LocalTxSubmission). The mempool's
+        //    Phase-2 generation is read first so an insert after a basis change is refused.
+        let stamp = self.tx_validator.admission_stamp();
+        if let Err(e) = self.tx_validator.validate_tx(era, raw_cbor) {
+            return Ok(SubmitOutcome::Rejected {
+                reason: format!("{e:?}"),
+            });
+        }
+
+        // 2. Decode tx to extract hash + body for mempool admission.
+        let tx = match dugite_serialization::decode_transaction(era, raw_cbor) {
+            Ok(t) => t,
+            Err(e) => {
+                return Ok(SubmitOutcome::Rejected {
+                    reason: format!("decode failed: {e}"),
+                });
+            }
+        };
+
+        let size_bytes = raw_cbor.len();
+        let tx_hash = tx.hash;
+        let fee = tx.body.fee;
+        let (ex_mem, ex_steps) = {
+            let mut m: u64 = 0;
+            let mut s: u64 = 0;
+            for r in &tx.witness_set.redeemers {
+                m = m.saturating_add(r.ex_units.mem);
+                s = s.saturating_add(r.ex_units.steps);
+            }
+            (m, s)
+        };
+        let ref_scripts_bytes = tx
+            .witness_set
+            .plutus_v1_scripts
+            .iter()
+            .map(|s| s.len())
+            .chain(tx.witness_set.plutus_v2_scripts.iter().map(|s| s.len()))
+            .chain(tx.witness_set.plutus_v3_scripts.iter().map(|s| s.len()))
+            .sum();
+
+        // 3. Admit to mempool.
+        let admit_result = match stamp {
+            Some(validated_at) => self.mempool.add_tx_full_at_generation(
+                tx_hash,
+                tx,
+                size_bytes,
+                fee,
+                ex_mem,
+                ex_steps,
+                ref_scripts_bytes,
+                dugite_mempool::TxOrigin::Local,
+                validated_at,
+            ),
+            None => self.mempool.add_tx_full(
+                tx_hash,
+                tx,
+                size_bytes,
+                fee,
+                ex_mem,
+                ex_steps,
+                ref_scripts_bytes,
+                dugite_mempool::TxOrigin::Local,
+            ),
+        };
+
+        match admit_result {
+            Ok(_) => Ok(SubmitOutcome::Accepted { hash: tx_hash }),
+            Err(dugite_mempool::MempoolError::StaleBasis { .. }) => Err(StaleBasis),
+            Err(e) => Ok(SubmitOutcome::Rejected {
+                reason: format!("mempool admission failed: {e}"),
+            }),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         chain_db: Arc<RwLock<ChainDB>>,
@@ -469,76 +547,20 @@ impl LedgerContext for NodeRpcAdapter {
     }
 
     async fn submit_tx(&self, era: u16, raw_cbor: &[u8]) -> SubmitOutcome {
-        // 1. Phase-1 + Phase-2 validation (mirrors N2C LocalTxSubmission). The mempool's
-        //    Phase-2 generation is read first so an insert after a basis change is refused.
-        let stamp = self.tx_validator.admission_stamp();
-        if let Err(e) = self.tx_validator.validate_tx(era, raw_cbor) {
-            return SubmitOutcome::Rejected {
-                reason: format!("{e:?}"),
-            };
+        // Validate and admit; when the mempool's Phase-2 basis moved between the two, validate
+        // again (bounded) before telling the client anything.
+        for attempt in 0..=dugite_network::MAX_STALE_BASIS_RETRIES {
+            match self.submit_tx_once(era, raw_cbor).await {
+                Ok(outcome) => return outcome,
+                Err(StaleBasis) if attempt < dugite_network::MAX_STALE_BASIS_RETRIES => {
+                    tracing::info!(attempt, "RPC submit validated before a basis change was applied — validating it again");
+                }
+                Err(StaleBasis) => break,
+            }
         }
-
-        // 2. Decode tx to extract hash + body for mempool admission.
-        let tx = match dugite_serialization::decode_transaction(era, raw_cbor) {
-            Ok(t) => t,
-            Err(e) => {
-                return SubmitOutcome::Rejected {
-                    reason: format!("decode failed: {e}"),
-                };
-            }
-        };
-
-        let size_bytes = raw_cbor.len();
-        let tx_hash = tx.hash;
-        let fee = tx.body.fee;
-        let (ex_mem, ex_steps) = {
-            let mut m: u64 = 0;
-            let mut s: u64 = 0;
-            for r in &tx.witness_set.redeemers {
-                m = m.saturating_add(r.ex_units.mem);
-                s = s.saturating_add(r.ex_units.steps);
-            }
-            (m, s)
-        };
-        let ref_scripts_bytes = tx
-            .witness_set
-            .plutus_v1_scripts
-            .iter()
-            .map(|s| s.len())
-            .chain(tx.witness_set.plutus_v2_scripts.iter().map(|s| s.len()))
-            .chain(tx.witness_set.plutus_v3_scripts.iter().map(|s| s.len()))
-            .sum();
-
-        // 3. Admit to mempool.
-        let admit_result = match stamp {
-            Some(validated_at) => self.mempool.add_tx_full_at_generation(
-                tx_hash,
-                tx,
-                size_bytes,
-                fee,
-                ex_mem,
-                ex_steps,
-                ref_scripts_bytes,
-                dugite_mempool::TxOrigin::Local,
-                validated_at,
-            ),
-            None => self.mempool.add_tx_full(
-                tx_hash,
-                tx,
-                size_bytes,
-                fee,
-                ex_mem,
-                ex_steps,
-                ref_scripts_bytes,
-                dugite_mempool::TxOrigin::Local,
-            ),
-        };
-
-        match admit_result {
-            Ok(_) => SubmitOutcome::Accepted { hash: tx_hash },
-            Err(e) => SubmitOutcome::Rejected {
-                reason: format!("mempool admission failed: {e}"),
-            },
+        tracing::warn!("RPC submit NOT admitted: the Phase-2 basis kept changing under validation");
+        SubmitOutcome::Rejected {
+            reason: "ledger changed during validation, resubmit".to_string(),
         }
     }
 
@@ -971,5 +993,22 @@ mod tests {
         assert_eq!(view.time_ms, 1_666_656_000_000);
         assert_eq!(view.slot, 0);
         assert_eq!(view.epoch, 0);
+    }
+}
+
+#[cfg(test)]
+mod admission_stamp_tests {
+    /// `submit_tx_once` reads the admission stamp BEFORE it validates (an `NodeRpcAdapter`
+    /// needs a full node context, so the order is pinned at the source), and `submit_tx`
+    /// validates again, bounded, when the basis moved in between.
+    #[test]
+    fn rpc_submit_reads_the_stamp_before_validating_and_retries_a_stale_one() {
+        let src = include_str!("rpc_adapter.rs");
+        let once = src.find("async fn submit_tx_once").expect("submit_tx_once");
+        let tail = &src[once..];
+        let stamp = tail.find("admission_stamp()").expect("reads the stamp");
+        let validate = tail.find(".validate_tx(era, raw_cbor)").expect("validates");
+        assert!(stamp < validate, "the stamp is read first");
+        assert!(src.contains("MAX_STALE_BASIS_RETRIES"));
     }
 }
