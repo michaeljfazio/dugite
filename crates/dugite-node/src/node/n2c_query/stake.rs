@@ -138,15 +138,39 @@ pub(crate) fn handle_pool_state(
         ),
     };
 
-    // Build deposits map: each registered pool has pool_deposit
+    // `qpsrFutureStakePoolParams = f $ psFutureStakePoolParams ps` and `qpsrDeposits =
+    // Map.map (fromCompact . spsDeposit) restrictedStakePools` (cardano-ledger rev 95b369053fd3,
+    // `Api/State/Query.hs` L501-508): the same restriction as the current pools, and each pool's
+    // OWN deposit, the one it paid at registration, not today's `ppPoolDeposit`.
+    let future_pool_params = match &filter_pools {
+        None => state.future_pool_params_entries.clone(),
+        Some(ids) => restrict_keys(
+            &state.future_pool_params_entries,
+            ids.iter().map(|id| id.as_slice()),
+            |p| p.pool_id.as_slice(),
+        ),
+    };
+    let own_deposit: std::collections::HashMap<&[u8], u64> = state
+        .pool_deposit_entries
+        .iter()
+        .map(|(id, d)| (id.as_slice(), *d))
+        .collect();
     let deposits: Vec<(Vec<u8>, u64)> = pool_params
         .iter()
-        .map(|p| (p.pool_id.clone(), state.pool_deposit))
+        .map(|p| {
+            // A registered pool always has an entry once the ledger has repaired genesis pools;
+            // the current deposit is the fallback for one that has not.
+            let deposit = own_deposit
+                .get(p.pool_id.as_slice())
+                .copied()
+                .unwrap_or(state.pool_deposit);
+            (p.pool_id.clone(), deposit)
+        })
         .collect();
 
     QueryResult::PoolState {
         pool_params,
-        future_pool_params: Vec::new(), // No future params tracking yet
+        future_pool_params,
         retiring,
         deposits,
     }
