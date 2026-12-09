@@ -2542,48 +2542,6 @@ mod genesis_rational_exactness_tests {
         p
     }
 
-    /// The genesis fixup every snapshot load and Haskell import runs
-    /// (`seed_loaded_ledger_genesis_delegates`) keeps the ledger's own genesis-delegate map: an
-    /// adopted `GenesisKeyDelegation` is ledger state, and Haskell never re-reads the genesis file
-    /// for it (cardano-ledger 95b369053fd3 `Shelley/API/ByronTranslation.hs` L134-135, L179).
-    /// A ledger with no map takes the file's delegates.
-    #[test]
-    fn the_load_fixup_keeps_an_adopted_genesis_delegate() {
-        use dugite_primitives::hash::{Hash28, Hash32};
-        let genesis: ShelleyGenesis = serde_json::from_str(PREVIEW_SHELLEY).unwrap();
-        let entries = genesis.gen_delegs_entries();
-        assert!(!entries.is_empty(), "the preview genesis lists delegates");
-
-        // A loaded ledger whose first genesis key was rotated by an adopted delegation.
-        let mut ledger = dugite_ledger::LedgerState::new(
-            dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults(),
-        );
-        let mut key = [0u8; 28];
-        key.copy_from_slice(&entries[0].0);
-        let gkey = Hash28::from_bytes(key);
-        let adopted = (
-            Hash28::from_bytes([0x22; 28]),
-            Hash32::from_bytes([0x33; 32]),
-        );
-        ledger.genesis_delegates.insert(gkey, adopted);
-
-        genesis.seed_loaded_ledger_genesis_delegates(&mut ledger);
-        assert_eq!(
-            ledger.genesis_delegates.len(),
-            1,
-            "not reseeded from the file"
-        );
-        assert_eq!(ledger.genesis_delegates.get(&gkey), Some(&adopted));
-
-        // No map: seeded from the file.
-        let mut fresh = dugite_ledger::LedgerState::new(
-            dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults(),
-        );
-        genesis.seed_loaded_ledger_genesis_delegates(&mut fresh);
-        assert_eq!(fresh.genesis_delegates.len(), entries.len());
-        assert_ne!(fresh.genesis_delegates.get(&gkey), Some(&adopted));
-    }
-
     /// Values Haskell refuses; each must fail the parse, naming the field.
     #[test]
     fn a_value_haskell_refuses_is_refused_naming_the_field() {

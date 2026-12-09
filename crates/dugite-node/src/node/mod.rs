@@ -2422,46 +2422,14 @@ impl Node {
         let any_snapshot_file = !start_point::ledger_snapshot_files(&args.database_path).is_empty();
         let configured_backend = epoch::snapshot_backend_of(args.storage_config.utxo.backend);
         let fixup = |state: &mut LedgerState| {
-            // Re-apply genesis config in case it changed
-            let ste = epoch::shelley_transition_epoch_for_magic(network_magic);
-            if let Some(ref genesis) = shelley_genesis {
-                state.set_epoch_length(genesis.epoch_length, genesis.security_param);
-                state.set_slot_config(genesis.slot_config(
-                    ste,
-                    byron_epoch_length,
-                    byron_slot_duration_ms,
-                ));
-                state.set_update_quorum(genesis.update_quorum);
-                genesis.seed_loaded_ledger_genesis_delegates(state);
-            }
-            state.set_shelley_transition(ste, byron_epoch_length, network_magic);
-            state.set_node_network(crate::genesis::ledger_network_id(
+            Self::apply_genesis_config_to_loaded_snapshot(
+                state,
                 shelley_genesis.as_ref(),
+                shelley_genesis_hash,
                 network_magic,
-            ));
-            Self::repair_missing_pool_deposits(state, shelley_genesis.as_ref());
-            if let Some(hash) = shelley_genesis_hash {
-                state.genesis_hash = hash;
-            }
-            // Recalculate the epoch from the tip slot using the now-correct
-            // genesis parameters. Snapshots saved with a wrong epoch_length
-            // (e.g. mainnet default 432000 instead of preview 86400) have
-            // incorrect epoch numbers baked in; without this, apply_block
-            // would process hundreds of spurious epoch transitions and the
-            // stake snapshots would be at wrong epochs.
-            if state.tip.point != Point::Origin {
-                let tip_slot = state.tip.point.slot().map(|s| s.0).unwrap_or(0);
-                let correct_epoch = state.epoch_of_slot(tip_slot);
-                if correct_epoch != state.epoch.0 {
-                    warn!(
-                        snapshot_epoch = state.epoch.0,
-                        correct_epoch,
-                        tip_slot,
-                        "Snapshot epoch differs from computed epoch — correcting"
-                    );
-                    state.epoch = dugite_primitives::time::EpochNo(correct_epoch);
-                }
-            }
+                byron_epoch_length,
+                byron_slot_duration_ms,
+            );
         };
         let mut started: Option<LedgerState> = None;
         // Set once the store fails the size probe: every snapshot that reads
@@ -10947,6 +10915,122 @@ impl Node {
 
     // ─── import_haskell_ledger_snapshot() ──────────────────────────────────────
 
+    /// Build the ledger from a decoded Haskell `ExtLedgerState` and apply the genesis-derived
+    /// configuration. The imported genesis-delegate map is the ledger's own `dsGenDelegs`: it is
+    /// kept, and the genesis file seeds it only when the import carries none.
+    #[allow(clippy::too_many_arguments)]
+    fn ledger_state_from_decoded_haskell_snapshot(
+        hs: &dugite_serialization::haskell_snapshot::HaskellLedgerState,
+        protocol_params: &ProtocolParameters,
+        shelley_genesis: Option<&ShelleyGenesis>,
+        shelley_genesis_hash: Option<dugite_primitives::Hash32>,
+        network_magic: u64,
+        byron_epoch_length: u64,
+        byron_slot_duration_ms: u64,
+    ) -> anyhow::Result<LedgerState> {
+        use anyhow::Context;
+        // ── Build LedgerState ─────────────────────────────────────────��──
+        let mut state = LedgerState::try_from_haskell_snapshot(hs)
+            .map_err(|e| anyhow::anyhow!(e))
+            .context("Failed to build the ledger state from the Haskell snapshot")?;
+
+        // Apply genesis-derived configuration (epoch length, slot config, etc.)
+        let shelley_transition = epoch::shelley_transition_epoch_for_magic(network_magic);
+        if let Some(genesis) = shelley_genesis {
+            state.set_epoch_length(genesis.epoch_length, genesis.security_param);
+            state.set_slot_config(genesis.slot_config(
+                shelley_transition,
+                byron_epoch_length,
+                byron_slot_duration_ms,
+            ));
+            state.set_update_quorum(genesis.update_quorum);
+            genesis.seed_loaded_ledger_genesis_delegates(&mut state);
+        }
+
+        // Apply hard-fork boundary and genesis hash
+        state.set_shelley_transition(shelley_transition, byron_epoch_length, network_magic);
+        if let Some(hash) = shelley_genesis_hash {
+            // Unlike set_genesis_hash() on a fresh state, we do NOT overwrite the
+            // Praos nonces — they came from the real Haskell PraosState.
+            state.genesis_hash = hash;
+        }
+
+        // Apply active_slots_coeff from genesis protocol params (not in
+        // the CBOR PParams array(31) but needed for VRF leader check).
+        state.set_imported_active_slots_coeff(protocol_params.active_slots_coeff);
+
+        // #1072: `set_epoch_length` above ran BEFORE `active_slots_coeff` was
+        // known (the decoded array(31) PParams carry no `f`, so it used the
+        // 0.05 default). Re-derive the stability windows now that `f` is right,
+        // and with them the RUPD pulser flag — an imported ledger whose tip is
+        // already past `epoch_first + 4k/f` corresponds to a Haskell
+        // `nesRu = SJust`, and starting it at `false` would skip a reward
+        // update cardano-node applies.
+        state.finalise_genesis_derived_windows();
+
+        // Set network (Shelley genesis `networkId`, as cardano-node reads it).
+        state.set_node_network(crate::genesis::ledger_network_id(
+            shelley_genesis,
+            network_magic,
+        ));
+
+        Ok(state)
+    }
+
+    /// The genesis fixup every snapshot load applies: the genesis may have changed since the
+    /// snapshot was written, so its parameters are re-applied, EXCEPT the genesis delegates,
+    /// which are ledger state (an adopted `GenesisKeyDelegation`) and are only seeded when the
+    /// snapshot holds none.
+    fn apply_genesis_config_to_loaded_snapshot(
+        state: &mut LedgerState,
+        shelley_genesis: Option<&ShelleyGenesis>,
+        shelley_genesis_hash: Option<dugite_primitives::Hash32>,
+        network_magic: u64,
+        byron_epoch_length: u64,
+        byron_slot_duration_ms: u64,
+    ) {
+        // Re-apply genesis config in case it changed
+        let ste = epoch::shelley_transition_epoch_for_magic(network_magic);
+        if let Some(genesis) = shelley_genesis {
+            state.set_epoch_length(genesis.epoch_length, genesis.security_param);
+            state.set_slot_config(genesis.slot_config(
+                ste,
+                byron_epoch_length,
+                byron_slot_duration_ms,
+            ));
+            state.set_update_quorum(genesis.update_quorum);
+            genesis.seed_loaded_ledger_genesis_delegates(state);
+        }
+        state.set_shelley_transition(ste, byron_epoch_length, network_magic);
+        state.set_node_network(crate::genesis::ledger_network_id(
+            shelley_genesis,
+            network_magic,
+        ));
+        Self::repair_missing_pool_deposits(state, shelley_genesis);
+        if let Some(hash) = shelley_genesis_hash {
+            state.genesis_hash = hash;
+        }
+        // Recalculate the epoch from the tip slot using the now-correct
+        // genesis parameters. Snapshots saved with a wrong epoch_length
+        // (e.g. mainnet default 432000 instead of preview 86400) have
+        // incorrect epoch numbers baked in; without this, apply_block
+        // would process hundreds of spurious epoch transitions and the
+        // stake snapshots would be at wrong epochs.
+        if state.tip.point != Point::Origin {
+            let tip_slot = state.tip.point.slot().map(|s| s.0).unwrap_or(0);
+            let correct_epoch = state.epoch_of_slot(tip_slot);
+            if correct_epoch != state.epoch.0 {
+                warn!(
+                    snapshot_epoch = state.epoch.0,
+                    correct_epoch,
+                    tip_slot,
+                    "Snapshot epoch differs from computed epoch — correcting"
+                );
+                state.epoch = dugite_primitives::time::EpochNo(correct_epoch);
+            }
+        }
+    }
+
     /// Decode a Haskell ExtLedgerState snapshot and save it as a native dugite
     /// ledger snapshot. Called once during Mithril ancillary import; the resulting
     /// `ledger-snapshot.bin` is then loaded by the normal startup path.
@@ -11030,50 +11114,15 @@ impl Node {
             "Decoded Haskell ExtLedgerState"
         );
 
-        // ── Build LedgerState ─────────────────────────────────────────��──
-        let mut state = LedgerState::try_from_haskell_snapshot(&hs)
-            .map_err(|e| anyhow::anyhow!(e))
-            .context("Failed to build the ledger state from the Haskell snapshot")?;
-
-        // Apply genesis-derived configuration (epoch length, slot config, etc.)
-        let shelley_transition = epoch::shelley_transition_epoch_for_magic(network_magic);
-        if let Some(genesis) = shelley_genesis {
-            state.set_epoch_length(genesis.epoch_length, genesis.security_param);
-            state.set_slot_config(genesis.slot_config(
-                shelley_transition,
-                byron_epoch_length,
-                byron_slot_duration_ms,
-            ));
-            state.set_update_quorum(genesis.update_quorum);
-            genesis.seed_loaded_ledger_genesis_delegates(&mut state);
-        }
-
-        // Apply hard-fork boundary and genesis hash
-        state.set_shelley_transition(shelley_transition, byron_epoch_length, network_magic);
-        if let Some(hash) = shelley_genesis_hash {
-            // Unlike set_genesis_hash() on a fresh state, we do NOT overwrite the
-            // Praos nonces — they came from the real Haskell PraosState.
-            state.genesis_hash = hash;
-        }
-
-        // Apply active_slots_coeff from genesis protocol params (not in
-        // the CBOR PParams array(31) but needed for VRF leader check).
-        state.set_imported_active_slots_coeff(protocol_params.active_slots_coeff);
-
-        // #1072: `set_epoch_length` above ran BEFORE `active_slots_coeff` was
-        // known (the decoded array(31) PParams carry no `f`, so it used the
-        // 0.05 default). Re-derive the stability windows now that `f` is right,
-        // and with them the RUPD pulser flag — an imported ledger whose tip is
-        // already past `epoch_first + 4k/f` corresponds to a Haskell
-        // `nesRu = SJust`, and starting it at `false` would skip a reward
-        // update cardano-node applies.
-        state.finalise_genesis_derived_windows();
-
-        // Set network (Shelley genesis `networkId`, as cardano-node reads it).
-        state.set_node_network(crate::genesis::ledger_network_id(
+        let mut state = Self::ledger_state_from_decoded_haskell_snapshot(
+            &hs,
+            protocol_params,
             shelley_genesis,
+            shelley_genesis_hash,
             network_magic,
-        ));
+            byron_epoch_length,
+            byron_slot_duration_ms,
+        )?;
 
         // ── Load UTxOs from MemPack tables blob ──────────────────────────
         //
@@ -13472,6 +13521,8 @@ mod forge_fork_replay_tests;
 mod fork_reselect_tests;
 #[cfg(test)]
 mod gap_bridge_tests;
+#[cfg(test)]
+mod genesis_delegates_load_tests;
 #[cfg(test)]
 mod genesis_extra_config_tests;
 #[cfg(test)]
