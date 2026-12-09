@@ -1205,8 +1205,7 @@ impl<'b> Reader<'b> {
     /// **Not version-gated.** Haskell refuses a chunked byte string below decoder version 12, so
     /// a Shelley-family field read through this accepts what the reference refuses. Use
     /// [`read_bytes_vec`](Self::read_bytes_vec) for those. The only legitimate callers are the
-    /// ones whose Haskell decoder is NOT `decodeBytes`: Byron (cborg's plain decoder, own
-    /// rules), the transaction metadatum (`decodeMetadatum` accepts both forms at every
+    /// ones whose Haskell decoder is NOT `decodeBytes`: the transaction metadatum (`decodeMetadatum` accepts both forms at every
     /// version) and the bignum mantissa of `read_bigint`. The set is pinned by the
     /// `read_bytes_owned_is_not_used_for_a_gated_field` test.
     ///
@@ -3052,7 +3051,7 @@ mod tests {
     }
 
     /// The ungated `read_bytes_owned` is for the fields whose Haskell decoder is NOT
-    /// `decodeBytes` (Byron, the metadatum, the bignum mantissa). Every other caller in `src/`
+    /// `decodeBytes` (the metadatum, the bignum mantissa). Every other caller in `src/`
     /// must use the version-gated `read_bytes_vec`, so a new production call site fails here and
     /// has to be justified. The allowlist is EXACT call sites (file plus enclosing function), so
     /// a second use inside an allowed file is caught too.
@@ -3060,12 +3059,6 @@ mod tests {
     fn read_bytes_owned_is_not_used_for_a_gated_field() {
         // (file under src/, enclosing fn): why the ungated reader is right there.
         let allowed: &[(&str, &str)] = &[
-            // Byron: cborg's plain decoder with its own rules (definite only, untouched here).
-            ("decode/era_byron.rs", "read_byron_dlg_cert"),
-            ("decode/era_byron.rs", "read_byron_block_sig"),
-            ("decode/era_byron.rs", "read_byron_upprop"),
-            ("decode/era_byron.rs", "read_byron_upvote"),
-            ("decode/era_byron.rs", "decode_byron_main_block"),
             // `decodeMetadatum` takes a chunked byte string at every version.
             ("decode/helpers.rs", "read_metadatum"),
             // The auxiliary-data Plutus list, gated by its own era check.
