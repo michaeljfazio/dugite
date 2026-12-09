@@ -2070,9 +2070,7 @@ pub(crate) fn with_final_era_horizon(
     let hi_slot = next_tip.max(last.start_slot).saturating_add(last.safe_zone);
     let slots = hi_slot - last.start_slot;
     let epochs = slots / last.epoch_size + u64::from(slots % last.epoch_size != 0);
-    let in_era_slots = epochs * last.epoch_size;
     last.end = Some(era_bound_at_epoch(last, last.start_epoch + epochs));
-    let _ = in_era_slots;
     summaries
 }
 
@@ -4750,5 +4748,73 @@ mod tests {
             with_known_transition(final_era(172_800, 2), 2, None, Some(90)).len(),
             1
         );
+    }
+
+    /// An `EraHistory` that already holds a Dijkstra entry: its summary has Peras enabled
+    /// (round length 90, so a 5-element `EraParams`), Conway before it does not, and the
+    /// horizon's `boundNextPerasRound` advances by `inEraSlots div 90` from the round Conway
+    /// left (`mkUpperBound`, Summary.hs L139-146).
+    #[test]
+    fn a_dijkstra_entry_in_the_era_history_has_peras_enabled() {
+        use dugite_consensus::era_history::{EraHistory, EraParams};
+        use dugite_primitives::era::Era;
+        let params = EraParams {
+            epoch_size: 1_000,
+            slot_length_ms: 1_000,
+            safe_zone: 1_500,
+            genesis_window: 1_500,
+        };
+        let mut eh = EraHistory::from_genesis(params.clone(), params, 0);
+        eh.record_era_transition(Era::Conway, 2).unwrap();
+        eh.record_era_transition(Era::Dijkstra, 5).unwrap();
+
+        let summaries = era_history_summaries(&eh);
+        let (conway, dijkstra) = (
+            &summaries[summaries.len() - 2],
+            &summaries[summaries.len() - 1],
+        );
+        assert_eq!(conway.peras_round_length, None, "Conway has no Peras");
+        let conway_end = conway.end.as_ref().expect("Conway is closed");
+        assert_eq!((conway_end.epoch, conway_end.next_peras_round), (5, 0));
+        assert_eq!(dijkstra.peras_round_length, Some(90));
+        assert_eq!(
+            (dijkstra.start_epoch, dijkstra.start_next_peras_round),
+            (5, 0)
+        );
+
+        // Horizon: 1,500 safe-zone slots from the era start round up to 2 epochs, 2,000 slots,
+        // so the end is epoch 7 and `boundNextPerasRound` is 2,000 div 90 = 22.
+        let with_horizon = with_final_era_horizon(summaries, None);
+        let end = with_horizon.last().unwrap().end.as_ref().expect("bounded");
+        assert_eq!((end.epoch, end.next_peras_round), (7, 22));
+
+        // On the wire: array(5) ending in the round length, the end bound's last field 22.
+        use crate::node::n2c_query::encoding::encode_query_result;
+        use crate::node::n2c_query::QueryResult;
+        let bytes = encode_query_result(&QueryResult::EraHistory(with_horizon));
+        let mut dec = minicbor::Decoder::new(&bytes);
+        dec.array().unwrap();
+        dec.u32().unwrap();
+        assert_eq!(dec.array().unwrap(), None);
+        let mut last = None;
+        while dec.datatype().unwrap() != minicbor::data::Type::Break {
+            let start = dec.position();
+            dec.skip().unwrap();
+            last = Some(start..dec.position());
+        }
+        let tail = &bytes[last.unwrap()];
+        let mut d = minicbor::Decoder::new(tail);
+        assert_eq!(d.array().unwrap(), Some(3));
+        d.skip().unwrap(); // start bound
+        assert_eq!(d.array().unwrap(), Some(4));
+        d.skip().unwrap();
+        d.skip().unwrap();
+        assert_eq!(d.u64().unwrap(), 7);
+        assert_eq!(d.u64().unwrap(), 22, "end bound's boundNextPerasRound");
+        assert_eq!(d.array().unwrap(), Some(5), "Dijkstra EraParams");
+        assert_eq!((d.u64().unwrap(), d.u64().unwrap()), (1_000, 1_000));
+        d.skip().unwrap(); // safe zone
+        assert_eq!(d.u64().unwrap(), 1_500);
+        assert_eq!(d.u64().unwrap(), 90);
     }
 }
