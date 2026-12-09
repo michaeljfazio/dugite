@@ -12,7 +12,7 @@
 //! boundary lives in `crate::flat`.
 
 use crate::flat::bits::{BitReader, BitWriter};
-use crate::flat::term::{decode_term_for_pv, encode_term};
+use crate::flat::term::{decode_term_weighed, encode_term};
 use crate::term::Term;
 use crate::UplcError;
 
@@ -69,12 +69,22 @@ impl Program {
     /// type is larger than 32 is refused before its value is built
     /// ([`crate::flat::term::decode_term_for_pv`]). `None` applies none.
     pub fn from_cbor_for_pv(bytes: &[u8], major_pv: Option<u32>) -> Result<Self, UplcError> {
+        Self::from_cbor_weighed(bytes, major_pv).map(|(program, _)| program)
+    }
+
+    /// As [`Program::from_cbor_for_pv`], also returning the estimated heap
+    /// size of the decoded constants in bytes (see
+    /// [`crate::flat::term::decode_term_weighed`]).
+    pub fn from_cbor_weighed(
+        bytes: &[u8],
+        major_pv: Option<u32>,
+    ) -> Result<(Self, usize), UplcError> {
         use minicbor::Decoder;
         let mut d = Decoder::new(bytes);
         let inner = d
             .bytes()
             .map_err(|e| UplcError::FlatDecode(format!("CBOR-bytes wrapper: {e}")))?;
-        Self::from_flat_for_pv(inner, major_pv)
+        Self::from_flat_weighed(inner, major_pv)
     }
 
     /// Decode a raw flat-encoded UPLC program (no CBOR wrapper).
@@ -89,11 +99,20 @@ impl Program {
     /// As [`Program::from_flat`], with the per-protocol-version decoder checks
     /// of [`Program::from_cbor_for_pv`].
     pub fn from_flat_for_pv(bytes: &[u8], major_pv: Option<u32>) -> Result<Self, UplcError> {
+        Self::from_flat_weighed(bytes, major_pv).map(|(program, _)| program)
+    }
+
+    /// As [`Program::from_flat_for_pv`], also returning the estimated heap size
+    /// of the decoded constants in bytes.
+    pub fn from_flat_weighed(
+        bytes: &[u8],
+        major_pv: Option<u32>,
+    ) -> Result<(Self, usize), UplcError> {
         let mut r = BitReader::new(bytes);
         let major = r.read_natural_biguint()?;
         let minor = r.read_natural_biguint()?;
         let patch = r.read_natural_biguint()?;
-        let term = decode_term_for_pv(&mut r, major_pv)?;
+        let (term, weight) = decode_term_weighed(&mut r, major_pv)?;
         // The flat encoding pads to a byte boundary with a 1-bit prefix
         // followed by 0-bit fillers. `read_filler` enforces that the
         // trailing bits match this shape.
@@ -115,10 +134,13 @@ impl Program {
                  mandatory padding"
             )));
         }
-        Ok(Program {
-            version: (major, minor, patch),
-            term,
-        })
+        Ok((
+            Program {
+                version: (major, minor, patch),
+                term,
+            },
+            weight,
+        ))
     }
 
     /// Encode the program as `(major, minor, patch, flat-encoded term)`

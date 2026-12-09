@@ -797,14 +797,40 @@ thread_local! {
     /// Index 0: decoded with no constant-type bound (protocol versions below
     /// 11); index 1: decoded with `mbHeader = 32` (PV >= 11), which refuses
     /// some scripts the first accepts, so the two never share an entry.
-    static SCRIPT_DECODE_CACHE: std::cell::RefCell<[std::collections::HashMap<Vec<u8>, Program>; 2]> =
-        std::cell::RefCell::new([std::collections::HashMap::new(), std::collections::HashMap::new()]);
+    static SCRIPT_DECODE_CACHE: std::cell::RefCell<[DecodeCache; 2]> =
+        std::cell::RefCell::new([DecodeCache::default(), DecodeCache::default()]);
+}
+
+/// One class of [`SCRIPT_DECODE_CACHE`]: the decoded programs, and the
+/// estimated heap bytes of the constants they hold.
+#[derive(Default)]
+struct DecodeCache {
+    programs: std::collections::HashMap<Vec<u8>, Program>,
+    constant_bytes: usize,
 }
 
 /// Bound on distinct cached scripts per thread (popular mainnet validators
 /// number in the hundreds; the cap is a memory backstop, not a working-set
 /// limit). On overflow the cache is cleared and repopulated.
 const SCRIPT_DECODE_CACHE_CAP: usize = 4096;
+
+/// A decode whose constants are estimated to hold more than this many heap
+/// bytes is not kept.
+///
+/// Before PV11 plutus bounds neither the size of a constant's type nor how
+/// deeply its values nest, so a few KiB of script can decode to hundreds of
+/// MiB of constants (`list (pair^d bool)` builds `n * d` nodes from about
+/// `20 d + 2 n` bits). plutus drops such a value as soon as phase 1 has
+/// accepted the script (`isValidPlutus` is `isRight . deserialise`); a cache
+/// that kept it would hold the peak for the life of the thread. The real
+/// scripts the cache exists for carry constants of a few KiB, so this is
+/// two orders of magnitude above them. Not caching changes no verdict: the
+/// script is simply decoded again where it is next needed.
+const SCRIPT_DECODE_CACHE_ENTRY_MAX_CONSTANT_BYTES: usize = 1024 * 1024;
+
+/// Bound on the estimated constant heap bytes one class of the cache holds.
+/// On overflow the class is cleared, as it is when the count cap is reached.
+const SCRIPT_DECODE_CACHE_MAX_CONSTANT_BYTES: usize = 64 * 1024 * 1024;
 
 /// Decode the script bytes the wire / reference-input provides.
 ///
@@ -827,20 +853,33 @@ const SCRIPT_DECODE_CACHE_CAP: usize = 4096;
 /// `is_valid=false` (#734).
 ///
 /// The decode is memoized per thread (see [`SCRIPT_DECODE_CACHE`]) — a pure
-/// performance optimisation that does not change the decoded program.
+/// performance optimisation that does not change the decoded program. A decode
+/// whose constants are estimated at more than
+/// [`SCRIPT_DECODE_CACHE_ENTRY_MAX_CONSTANT_BYTES`] is returned but not kept,
+/// and each class of the cache holds at most
+/// [`SCRIPT_DECODE_CACHE_MAX_CONSTANT_BYTES`] of constants in total.
 fn decode_script_bytes(bytes: &[u8], major_pv: u32) -> Result<Program, PhaseTwoError> {
     let class = usize::from(major_pv >= crate::flat::term::VAN_ROSSEM_PV);
-    if let Some(prog) = SCRIPT_DECODE_CACHE.with(|c| c.borrow()[class].get(bytes).cloned()) {
+    if let Some(prog) = SCRIPT_DECODE_CACHE.with(|c| c.borrow()[class].programs.get(bytes).cloned())
+    {
         return Ok(prog);
     }
-    let prog = decode_script_bytes_uncached(bytes, major_pv)?;
+    let (prog, constant_bytes) = decode_script_bytes_uncached(bytes, major_pv)?;
+    if constant_bytes > SCRIPT_DECODE_CACHE_ENTRY_MAX_CONSTANT_BYTES {
+        return Ok(prog);
+    }
     SCRIPT_DECODE_CACHE.with(|c| {
         let mut c = c.borrow_mut();
-        let m = &mut c[class];
-        if m.len() >= SCRIPT_DECODE_CACHE_CAP {
-            m.clear();
+        let cache = &mut c[class];
+        if cache.programs.len() >= SCRIPT_DECODE_CACHE_CAP
+            || cache.constant_bytes.saturating_add(constant_bytes)
+                > SCRIPT_DECODE_CACHE_MAX_CONSTANT_BYTES
+        {
+            cache.programs.clear();
+            cache.constant_bytes = 0;
         }
-        m.insert(bytes.to_vec(), prog.clone());
+        cache.constant_bytes += constant_bytes;
+        cache.programs.insert(bytes.to_vec(), prog.clone());
     });
     Ok(prog)
 }
@@ -848,8 +887,13 @@ fn decode_script_bytes(bytes: &[u8], major_pv: u32) -> Result<Program, PhaseTwoE
 /// The uncached decode (the actual CBOR-then-flat deserialization). See
 /// [`decode_script_bytes`]'s doc comment for the on-chain-verified
 /// rationale for always requiring the CBOR-bytestring wrapper.
-fn decode_script_bytes_uncached(bytes: &[u8], major_pv: u32) -> Result<Program, PhaseTwoError> {
-    Program::from_cbor_for_pv(bytes, Some(major_pv)).map_err(PhaseTwoError::ScriptEvaluationFailed)
+///
+/// Also returns the estimated heap bytes of the decoded constants.
+fn decode_script_bytes_uncached(
+    bytes: &[u8],
+    major_pv: u32,
+) -> Result<(Program, usize), PhaseTwoError> {
+    Program::from_cbor_weighed(bytes, Some(major_pv)).map_err(PhaseTwoError::ScriptEvaluationFailed)
 }
 
 /// Phase-1 well-formedness of a Plutus script: is `bytes` accepted by
@@ -886,7 +930,8 @@ fn decode_script_bytes_uncached(bytes: &[u8], major_pv: u32) -> Result<Program, 
 /// builtin table mirrors V3's, as Haskell decodes V4 with `PV3.deserialiseScript`.
 ///
 /// The decoded program is memoised in [`SCRIPT_DECODE_CACHE`], so the phase-2
-/// evaluation of the same script does not decode it again.
+/// evaluation of the same script does not decode it again, unless its constants
+/// are too large to keep (see [`decode_script_bytes`]).
 pub fn validate_script_well_formed(
     bytes: &[u8],
     language: ScriptLanguage,
@@ -1128,6 +1173,96 @@ mod tests {
         let err = decode_script_bytes(&[0xfe, 0xfe, 0xfe], 10).unwrap_err();
         assert!(matches!(err, PhaseTwoError::ScriptEvaluationFailed(_)));
         assert!(err.is_script_evaluation_failure());
+    }
+
+    /// `(program 1.0.0 (con (list (pair^d bool)) [..n elements..]))` as
+    /// CBOR-wrapped flat. The innermost pair's other side, and the other side
+    /// of every pair above it, is `unit`, so only the bool leaf differs and
+    /// each element is `d + 1` nodes of its own (the plutus `list (pair^d
+    /// bool)` shape that cannot share). `n` doubles as a distinguisher.
+    fn list_of_bool_pairs(d: usize, n: usize) -> Vec<u8> {
+        use crate::flat::bits::BitWriter;
+        let mut atoms = vec![7u8, 5];
+        atoms.extend(std::iter::repeat_n([7u8, 7, 6], d).flatten());
+        atoms.push(4); // the bool leaf
+        atoms.extend(std::iter::repeat_n(3u8, d)); // unit on the other side
+        let mut w = BitWriter::new();
+        for v in [1u32, 0, 0] {
+            w.write_natural_biguint(&v.into()).expect("version");
+        }
+        w.write_bits8(4, 4).expect("term tag: constant");
+        for &a in &atoms {
+            w.write_bit(true);
+            w.write_bits8(a, 4).expect("atom");
+        }
+        w.write_bit(false);
+        for i in 0..n {
+            w.write_bit(true);
+            w.write_bit(i % 2 == 0);
+        }
+        w.write_bit(false);
+        let flat = w.finish();
+        let mut out = Vec::new();
+        minicbor::Encoder::new(&mut out).bytes(&flat).expect("cbor");
+        out
+    }
+
+    fn decode_cache_class(class: usize) -> (usize, usize) {
+        SCRIPT_DECODE_CACHE.with(|c| {
+            let c = c.borrow();
+            (c[class].programs.len(), c[class].constant_bytes)
+        })
+    }
+
+    fn is_cached(class: usize, bytes: &[u8]) -> bool {
+        SCRIPT_DECODE_CACHE.with(|c| c.borrow()[class].programs.contains_key(bytes))
+    }
+
+    /// An ordinary script (constants of a few bytes) is kept, so the next
+    /// decode of the same bytes is a lookup.
+    #[test]
+    fn decode_cache_keeps_an_ordinary_script() {
+        let bytes = list_of_bool_pairs(1, 8);
+        decode_script_bytes(&bytes, 10).expect("decodes");
+        assert!(is_cached(0, &bytes), "a small script must be retained");
+        assert!(!is_cached(1, &bytes), "classes do not share entries");
+    }
+
+    /// A script whose constants decode to far more than the script's own size
+    /// (`list (pair^d bool)`, `n * (d + 1)` nodes from `20 d + 2 n` bits) is
+    /// decoded and used but not retained: plutus drops the value as soon as
+    /// phase 1 has accepted the script.
+    #[test]
+    fn decode_cache_does_not_keep_a_script_that_decodes_to_far_more_than_its_size() {
+        // 21,000 nodes, about 2 MB of constants, from a script of about 600 bytes.
+        let bytes = list_of_bool_pairs(20, 1000);
+        assert!(bytes.len() < 1024, "{} bytes", bytes.len());
+        assert!(decode_script_bytes(&bytes, 10).is_ok(), "still decodes");
+        assert!(
+            !is_cached(0, &bytes),
+            "a decode this large must not be retained"
+        );
+        assert_eq!(decode_cache_class(0).0, 0);
+    }
+
+    /// The constants a class holds are bounded in total: many scripts that are
+    /// each below the per-entry bound cannot add up to more than the budget.
+    #[test]
+    fn decode_cache_bounds_the_constants_it_holds() {
+        for i in 0..160 {
+            // About 9,000 nodes, 860 KB: under the per-entry bound.
+            let bytes = list_of_bool_pairs(5, 1500 + i);
+            decode_script_bytes(&bytes, 10).expect("decodes");
+            let (len, held) = decode_cache_class(0);
+            assert!(len >= 1, "the script just decoded is retained");
+            assert!(
+                held <= SCRIPT_DECODE_CACHE_MAX_CONSTANT_BYTES,
+                "{held} bytes of constants held after {} scripts",
+                i + 1
+            );
+        }
+        let (len, _) = decode_cache_class(0);
+        assert!(len < 160, "the class was cleared at least once, {len} held");
     }
 
     #[test]

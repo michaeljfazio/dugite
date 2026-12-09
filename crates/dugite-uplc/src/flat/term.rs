@@ -180,9 +180,44 @@ pub fn decode_term(r: &mut BitReader<'_>) -> FlatResult<Term> {
 /// the bound has to stop the decode before the value is built, not after.
 /// `None` applies no bound (below PV11 `maxBoundsByPV` is `maxBound`).
 pub fn decode_term_for_pv(r: &mut BitReader<'_>, major_pv: Option<u32>) -> FlatResult<Term> {
+    decode_term_weighed(r, major_pv).map(|(term, _)| term)
+}
+
+/// As [`decode_term_for_pv`], also returning the decoded constants' estimated
+/// heap size in bytes ([`DECODED_NODE_BYTES`] per constructed constant, plus
+/// the payload bytes of strings, byte strings and `data`).
+///
+/// A constant of a repeated, nested type can occupy far more heap than its
+/// encoding (a list of `n` elements of a `d`-deep pair type that is not
+/// all-unit builds `n * d` nodes from about `20 d + 2 n` bits). The estimate
+/// lets a caller decide not to keep such a decode alive; it counts what the
+/// decode actually allocated, so a value shared across elements counts once.
+pub fn decode_term_weighed(
+    r: &mut BitReader<'_>,
+    major_pv: Option<u32>,
+) -> FlatResult<(Term, usize)> {
     let _intern = InternScope::open();
     let _pv = PvScope::set(major_pv);
-    decode_term_depth(r, 0)
+    DECODED_BYTES.with(|c| c.set(0));
+    let term = decode_term_depth(r, 0)?;
+    Ok((term, DECODED_BYTES.with(|c| c.replace(0))))
+}
+
+/// Estimated heap bytes of one constructed [`Constant`] node: the measured
+/// cost of a pair node is 77-80 bytes (`Constant` plus its box), rounded up.
+pub const DECODED_NODE_BYTES: usize = 96;
+
+/// Estimated heap bytes per byte of a `data` constant's CBOR (the decoded
+/// `Data` tree is several times the size of its encoding).
+const DECODED_DATA_EXPANSION: usize = 16;
+
+thread_local! {
+    /// Estimated heap bytes of the constants built by the decode in progress.
+    static DECODED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn add_decoded_bytes(n: usize) {
+    DECODED_BYTES.with(|c| c.set(c.get().saturating_add(n)));
 }
 
 /// Encode a [`Term`] into a [`BitWriter`].
@@ -1277,6 +1312,8 @@ fn decode_elements(r: &mut BitReader<'_>, elem_type: &Rc<TypeTag>) -> FlatResult
                 shared = Some(shared_unit_value(r, elem_type)?);
             }
             if let Some(v) = &shared {
+                // The element itself is a copy of the shared value.
+                add_decoded_bytes(DECODED_NODE_BYTES);
                 elements.push((**v).clone());
             }
         }
@@ -1289,6 +1326,7 @@ fn decode_elements(r: &mut BitReader<'_>, elem_type: &Rc<TypeTag>) -> FlatResult
 }
 
 fn decode_constant_value_inner(r: &mut BitReader<'_>, tag: &TypeTag) -> FlatResult<Constant> {
+    add_decoded_bytes(DECODED_NODE_BYTES);
     match tag {
         TypeTag::Integer => {
             // Haskell `Flat Integer` is zig-zag of a Natural with
@@ -1300,10 +1338,12 @@ fn decode_constant_value_inner(r: &mut BitReader<'_>, tag: &TypeTag) -> FlatResu
         }
         TypeTag::ByteString => {
             let bs = r.read_bytestring()?;
+            add_decoded_bytes(bs.len());
             Ok(Constant::ByteString(bs))
         }
         TypeTag::String => {
             let bs = r.read_bytestring()?;
+            add_decoded_bytes(bs.len());
             let s = String::from_utf8(bs).map_err(|e| {
                 UplcError::FlatDecode(format!("String constant not valid UTF-8: {e}"))
             })?;
@@ -1319,6 +1359,7 @@ fn decode_constant_value_inner(r: &mut BitReader<'_>, tag: &TypeTag) -> FlatResu
             // PlutusData value.  Read the raw bytes, then CBOR-decode them
             // into a `crate::data::Data` value.
             let raw = r.read_bytestring()?;
+            add_decoded_bytes(raw.len().saturating_mul(DECODED_DATA_EXPANSION));
             let d = Data::from_cbor(&raw).map_err(|e| {
                 UplcError::FlatDecode(format!("Data constant: CBOR decode failed: {e}"))
             })?;
@@ -1509,6 +1550,7 @@ fn decode_value_payload(r: &mut BitReader<'_>) -> FlatResult<Constant> {
                     "value constant: zero quantity".into(),
                 ));
             }
+            add_decoded_bytes(DECODED_NODE_BYTES + token.len());
             prev_token = Some(token.clone());
             inner.insert(token, qty);
         }
