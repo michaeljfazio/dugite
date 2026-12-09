@@ -156,7 +156,9 @@ impl LsmTree {
         }
 
         // Load manifest or start fresh
-        let manifest_absent = !db_path.join(MANIFEST_FILE).exists();
+        // `try_exists`: a stat that fails (permissions, I/O) is an error, not
+        // "no manifest", which would read a damaged store as a new one.
+        let manifest_absent = !db_path.join(MANIFEST_FILE).try_exists()?;
         let (mut levels, next_run_id, runs, named_run_ids) =
             load_manifest(&db_path, &active_dir, config.page_size)?;
 
@@ -359,6 +361,13 @@ impl LsmTree {
     /// node holds is refused (`DatabaseLocked`) exactly as for `open`; a store
     /// with no lock file is read without one, and none is created. Every write
     /// fails with [`Error::ReadOnly`].
+    ///
+    /// Without a lock file nothing is held, so a writer that opens the store
+    /// while this tree is alive can delete the snapshot's run files under it
+    /// (for example by saving a snapshot of the same name). Reads then fail
+    /// with an I/O error: loud, not corrupting, since the tree writes nothing
+    /// and never serves a half-read run as data. Do not read a store a node
+    /// may start on concurrently.
     pub fn open_snapshot_read_only(path: impl AsRef<Path>, name: &str) -> Result<Self> {
         let db_path = path.as_ref().to_path_buf();
         let snapshots_dir = snapshot::snapshot_dir(&db_path);
@@ -931,18 +940,24 @@ fn load_manifest(
 )> {
     let manifest_path = db_path.join(MANIFEST_FILE);
 
-    if !manifest_path.exists() {
+    if !manifest_path.try_exists()? {
         // A store writes its manifest when it is created, so a store with run
         // files and no manifest has lost it. Opening it as empty would answer
         // every read as absent, and `remove_orphan_runs` would then delete
         // every run as unnamed.
         let mut ids = std::collections::HashSet::new();
-        if let Ok(entries) = fs::read_dir(active_dir) {
-            for entry in entries.flatten() {
-                if let Some(id) = entry.file_name().to_str().and_then(run_file_id) {
-                    ids.insert(id);
+        // A listing that fails is an error: skipping it would count no runs
+        // and open the store as empty. A directory that does not exist has none.
+        match fs::read_dir(active_dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    if let Some(id) = entry?.file_name().to_str().and_then(run_file_id) {
+                        ids.insert(id);
+                    }
                 }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
         if !ids.is_empty() {
             return Err(Error::ManifestMissing {

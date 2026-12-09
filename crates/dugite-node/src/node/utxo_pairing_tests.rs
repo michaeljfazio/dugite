@@ -1570,7 +1570,7 @@ fn damage_live_run(image: &std::path::Path, truncate: bool) {
 /// Delete the live store's `MANIFEST` in `image` (a copy of the crashed
 /// database), and check that the store no longer opens and that no run file
 /// is deleted by the refusal.
-fn damage_live_manifest(image: &std::path::Path) {
+fn damage_live_manifest(image: &std::path::Path) -> super::StoreOpenFailure {
     let store = image.join("db").join("utxo-store");
     let runs_before = live_run_files(image);
     std::fs::remove_file(store.join("MANIFEST")).expect("delete manifest");
@@ -1585,6 +1585,9 @@ fn damage_live_manifest(image: &std::path::Path) {
         runs_before,
         "control: the refused open deletes no run"
     );
+    // The route the node takes for a damaged store: not a lock refusal, not
+    // an "other" failure that sets the snapshots aside and replays.
+    super::classify_store_open_failure(&err)
 }
 
 /// Every file under `dir` with its length, sorted.
@@ -1675,10 +1678,19 @@ async fn a_store_with_a_truncated_run_is_restored_from_its_paired_snapshot() {
 /// snapshot on disk: the node restores the snapshot, replays the blocks after
 /// it, and ends at the pre-damage tip with the pre-damage UTxO set. Before, the
 /// store opened as an empty one and every run was deleted as an orphan.
+///
+/// The damaged-store route is asserted directly (`StoreOpenFailure::Damaged`,
+/// the classification `Node::new` dispatches the paired restore on), and the
+/// recovery is asserted on the real replay: the helper's own control asserts
+/// are a second gate, not the only one.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_store_with_a_deleted_manifest_is_restored_from_its_paired_snapshot() {
     let c = crash_n_ahead(lsm(), 3, Variant::Paired).await;
-    damage_live_manifest(c.image.path());
+    assert_eq!(
+        damage_live_manifest(c.image.path()),
+        super::StoreOpenFailure::Damaged,
+        "a lost manifest must take the damaged-store route"
+    );
     let o = restart_and_replay(&c).await;
     assert_recovered(&c, &o);
     assert!(
