@@ -1081,8 +1081,47 @@ impl Mempool {
         max_block_ex_steps: u64,
         forge_slot: Option<dugite_primitives::time::SlotNo>,
     ) -> Vec<Transaction> {
-        let order = self.order.read();
-        let tombstones = self.order_tombstones.read();
+        self.get_txs_for_block_filtered(
+            max_count,
+            max_size,
+            max_block_ex_mem,
+            max_block_ex_steps,
+            forge_slot,
+            |_| true,
+        )
+    }
+
+    /// [`Self::get_txs_for_block_with_ex_units_at`] with a verdict per candidate: a tx for
+    /// which `accept` returns `false` is SKIPPED (it counts against no budget and is not
+    /// removed from the pool), and later candidates are still considered.
+    ///
+    /// This is the forge-time snapshot of Haskell's `implGetSnapshotFor` (ouroboros-consensus
+    /// 5.4.0.1 `Mempool/Query.hs:29-50`, `computeSnapshot` in `Impl/Common.hs:532-557`):
+    /// the pool revalidated against the ledger ticked to the forging slot, WITHOUT touching
+    /// the pool itself. `accept` runs on the candidates in FIFO order, once each, and not
+    /// under any mempool lock (a verdict may take a Plutus evaluation; admission goes on). It
+    /// is called only for a tx that passed the TTL guard, and a candidate is judged before the
+    /// size and ExUnit budgets are checked.
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_txs_for_block_filtered(
+        &self,
+        max_count: usize,
+        max_size: usize,
+        max_block_ex_mem: u64,
+        max_block_ex_steps: u64,
+        forge_slot: Option<dugite_primitives::time::SlotNo>,
+        mut accept: impl FnMut(&Transaction) -> bool,
+    ) -> Vec<Transaction> {
+        // The FIFO order, tombstones dropped, copied out so no lock is held across `accept`.
+        let order: Vec<TransactionHash> = {
+            let order = self.order.read();
+            let tombstones = self.order_tombstones.read();
+            order
+                .iter()
+                .filter(|h| !tombstones.contains(h))
+                .copied()
+                .collect()
+        };
         let mut result = Vec::new();
         let mut total_size = 0;
         let mut total_ex_mem: u64 = 0;
@@ -1096,10 +1135,12 @@ impl Mempool {
             if result.len() >= max_count {
                 break;
             }
-            if tombstones.contains(tx_hash) || !seen.insert(*tx_hash) {
+            if !seen.insert(*tx_hash) {
                 continue;
             }
-            if let Some(entry) = self.txs.get(tx_hash) {
+            // Clone the entry out so the map shard is not held across `accept`.
+            let entry = self.txs.get(tx_hash).map(|e| e.clone());
+            if let Some(entry) = entry {
                 // TTL guard at forge-slot. Haskell `inInterval`
                 // (`Cardano.Ledger.Shelley.Rules.Utxo`): the tx is valid only
                 // when `slot < invalidHereafter`.  Equality is OUT of the
@@ -1127,6 +1168,9 @@ impl Mempool {
                         );
                         continue;
                     }
+                }
+                if !accept(&entry.tx) {
+                    continue;
                 }
                 if total_size + entry.size_bytes > max_size {
                     // Block is full by size — stop (strict prefix, no skipping)
@@ -5720,5 +5764,30 @@ mod tests {
             1,
             "cert tx with no TTL must never be excluded by the TTL guard"
         );
+    }
+
+    // ---- forge-time snapshot: filtered selection ----
+
+    /// A candidate the filter refuses is skipped: it spends no budget, later candidates are
+    /// still taken, and it stays in the pool.
+    #[test]
+    fn filtered_selection_skips_refused_txs_without_removing_them() {
+        let mempool = Mempool::new(default_config());
+        let mut hashes = Vec::new();
+        for _ in 0..3 {
+            let mut tx = make_dummy_tx();
+            // `make_dummy_tx` leaves the hash zero; key each tx by its (unique) input id.
+            tx.hash = tx.body.inputs[0].transaction_id;
+            hashes.push(tx.hash);
+            mempool.add_tx(tx.hash, tx, 100).unwrap();
+        }
+        let refused = hashes[0];
+        // Budget for exactly two txs: the refused one must not eat into it.
+        let got = mempool
+            .get_txs_for_block_filtered(10, 200, u64::MAX, u64::MAX, None, |tx| tx.hash != refused);
+        let got: Vec<_> = got.iter().map(|t| t.hash).collect();
+        assert_eq!(got, vec![hashes[1], hashes[2]]);
+        assert!(mempool.contains(&refused), "the pool is not modified");
+        assert_eq!(mempool.len(), 3);
     }
 }

@@ -3329,49 +3329,55 @@ impl LedgerState {
         }
     }
 
-    /// `(maxBlockBodySize, maxBlockHeaderSize, maxBlockExUnits.mem,
-    /// maxBlockExUnits.steps)` of the ledger ticked to `slot`.
-    fn ticked_block_limits(&self, slot: u64) -> (u64, u64, u64, u64) {
+    /// The protocol parameters of the ledger ticked to `slot`: the current ones inside the
+    /// ledger's own epoch; in a later epoch the ones the boundary adopts (Conway and later:
+    /// `nextEpochPParams` of the governance state, [`FuturePParams`]; earlier eras: the PPUP
+    /// quorum fold applied to the current parameters). The same forecast, and the same note on
+    /// a gap of two or more epochs, as [`Self::block_capacity_after_tick`].
+    ///
+    /// Only the parameter change is modelled. Everything else a real tick does at a boundary
+    /// (enactment of other governance actions, committee changes, reward and pool updates)
+    /// is not, so a predicate that reads that state still sees the tip's.
+    pub fn protocol_params_after_tick(&self, slot: u64) -> ProtocolParameters {
         let current = &self.epochs.protocol_params;
-        let cur = (
-            current.max_block_body_size,
-            current.max_block_header_size,
-            current.max_block_ex_units.mem,
-            current.max_block_ex_units.steps,
-        );
-        let target_epoch = self.epoch_of_slot(slot);
-        if target_epoch <= self.epoch.0 {
-            return cur;
+        if self.epoch_of_slot(slot) <= self.epoch.0 {
+            return current.clone();
         }
         if self.era >= Era::Conway {
-            let next = self
+            return self
                 .gov
                 .governance
                 .future_pparams
-                .next_epoch_pparams(current);
-            return (
-                next.max_block_body_size,
-                next.max_block_header_size,
-                next.max_block_ex_units.mem,
-                next.max_block_ex_units.steps,
-            );
+                .next_epoch_pparams(current)
+                .clone();
         }
         let Some(proposals) = self.epochs.pending_pp_updates.get(&self.epoch) else {
-            return cur;
+            return current.clone();
         };
         let proposal_map = crate::validation::ppup::fold_pp_proposals(proposals);
-        let Some(winner) = crate::validation::ppup::voted_future_pparams(
+        match crate::validation::ppup::voted_future_pparams(
             &proposal_map,
             self.update_quorum,
             current,
-        ) else {
-            return cur;
-        };
+        ) {
+            Some(winner) => {
+                let mut next = current.clone();
+                crate::eras::shelley::apply_pp_update(&mut next, &winner);
+                next
+            }
+            None => current.clone(),
+        }
+    }
+
+    /// `(maxBlockBodySize, maxBlockHeaderSize, maxBlockExUnits.mem,
+    /// maxBlockExUnits.steps)` of the ledger ticked to `slot`.
+    fn ticked_block_limits(&self, slot: u64) -> (u64, u64, u64, u64) {
+        let p = self.protocol_params_after_tick(slot);
         (
-            winner.max_block_body_size.unwrap_or(cur.0),
-            winner.max_block_header_size.unwrap_or(cur.1),
-            winner.max_block_ex_units.map_or(cur.2, |u| u.mem),
-            winner.max_block_ex_units.map_or(cur.3, |u| u.steps),
+            p.max_block_body_size,
+            p.max_block_header_size,
+            p.max_block_ex_units.mem,
+            p.max_block_ex_units.steps,
         )
     }
 

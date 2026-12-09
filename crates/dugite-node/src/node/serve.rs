@@ -2486,7 +2486,11 @@ mod tests {
     /// test, so the two call sites are pinned at the source).
     #[test]
     fn revalidation_and_rollback_run_the_mempool_refusal() {
-        assert!(include_str!("mod.rs").contains("dugite_tx_admission::mempool_only_refusal("));
+        // The post-block sweep and the forge-time snapshot both go through
+        // `forge_snapshot::pooled_tx_verdict`, which runs the refusal.
+        assert!(include_str!("forge_snapshot.rs")
+            .contains("dugite_tx_admission::mempool_only_refusal("));
+        assert!(include_str!("mod.rs").contains("forge_snapshot::pooled_tx_verdict("));
         assert!(include_str!("sync.rs").contains("dugite_tx_admission::mempool_only_refusal("));
     }
 
