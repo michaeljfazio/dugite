@@ -4624,6 +4624,99 @@ fn test_804_genesis_key_delegation_adopted_after_stability_window() {
     );
 }
 
+/// An adopted `GenesisKeyDelegation` survives a restart: snapshot save, load, and the genesis
+/// fixup every start applies.
+///
+/// Haskell keeps `dsGenDelegs` in the ledger state, seeds it once at the Byron -> Shelley
+/// translation and changes it only by adoption (cardano-ledger 95b369053fd3,
+/// `Shelley/API/ByronTranslation.hs` L134-135 and L179; `Shelley/Translation.hs` L99-104);
+/// nothing re-reads the genesis file. The node used to `set_genesis_delegates` from the file
+/// after every load, which cleared the adopted delegate and put the retired key back.
+#[test]
+fn an_adopted_genesis_key_delegation_survives_a_snapshot_reload_and_the_genesis_fixup() {
+    let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
+    state.epochs.protocol_params.protocol_version_major = 8;
+    state.stability_window_3kf = 10;
+    let gkey = Hash28::from_bytes([0x11; 28]);
+    // The genesis file's delegate for `gkey`.
+    let genesis_entry = (vec![0x11u8; 28], vec![0xAAu8; 28], vec![0xBBu8; 32]);
+    state.set_genesis_delegates(std::slice::from_ref(&genesis_entry));
+    assert_eq!(
+        state.genesis_delegates.get(&gkey).unwrap().0,
+        Hash28::from_bytes([0xAA; 28])
+    );
+
+    // The chain rotates the delegate: enqueue, then adopt at maturity.
+    let vrf_keyhash = Hash32::from_bytes([0x33; 32]);
+    let b0 = make_certs_block(
+        5,
+        1,
+        Hash32::ZERO,
+        vec![Certificate::GenesisKeyDelegation {
+            genesis_hash: Hash32::from_bytes([0x11; 32]),
+            genesis_delegate_hash: Hash32::from_bytes([0x22; 32]),
+            vrf_keyhash,
+        }],
+    );
+    state
+        .apply_block(&b0, BlockValidationMode::ApplyOnly)
+        .unwrap();
+    let b1 = make_test_block(5 + state.stability_window_3kf, 2, *b0.hash(), vec![]);
+    state
+        .apply_block(&b1, BlockValidationMode::ApplyOnly)
+        .unwrap();
+    let adopted = (Hash28::from_bytes([0x22; 28]), vrf_keyhash);
+    assert_eq!(state.genesis_delegates.get(&gkey), Some(&adopted));
+
+    // Restart: the snapshot carries the adopted map, and the fixup that follows every load
+    // must not put the genesis file's delegate back.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("adopted.bin");
+    state.save_snapshot(&path).unwrap();
+    let mut loaded = LedgerState::load_snapshot(&path).unwrap();
+    assert_eq!(loaded.genesis_delegates.get(&gkey), Some(&adopted));
+    assert!(
+        !loaded.seed_genesis_delegates_if_absent(std::slice::from_ref(&genesis_entry)),
+        "a ledger that holds a map is not reseeded"
+    );
+    assert_eq!(
+        loaded.genesis_delegates.get(&gkey),
+        Some(&adopted),
+        "the adopted delegate, not the genesis file's"
+    );
+
+    // A ledger with no map takes the genesis values (fresh ledger, or a state that predates
+    // the field).
+    let mut empty = LedgerState::new(ProtocolParameters::mainnet_defaults());
+    assert!(empty.seed_genesis_delegates_if_absent(std::slice::from_ref(&genesis_entry)));
+    assert_eq!(
+        empty.genesis_delegates.get(&gkey).unwrap().0,
+        Hash28::from_bytes([0xAA; 28])
+    );
+}
+
+/// The same for a Haskell/Mithril import: the imported `dsGenDelegs` is the ledger's map, and
+/// the genesis fixup must keep it.
+#[test]
+fn a_haskell_import_keeps_its_own_genesis_delegates() {
+    let mut hs = gov_import::base_hs();
+    let gkey = Hash28::from_bytes([0x11; 28]);
+    let rotated = (
+        Hash28::from_bytes([0x22; 28]),
+        Hash32::from_bytes([0x33; 32]),
+    );
+    hs.new_epoch_state
+        .cert_state
+        .dstate
+        .genesis_delegates
+        .insert(gkey, rotated);
+    let mut state = LedgerState::from_haskell_snapshot(&hs);
+    assert_eq!(state.genesis_delegates.get(&gkey), Some(&rotated));
+    let genesis_entry = (vec![0x11u8; 28], vec![0xAAu8; 28], vec![0xBBu8; 32]);
+    assert!(!state.seed_genesis_delegates_if_absent(std::slice::from_ref(&genesis_entry)));
+    assert_eq!(state.genesis_delegates.get(&gkey), Some(&rotated));
+}
+
 /// A rollback across the adoption boundary must restore BOTH
 /// `future_gen_delegs` and `genesis_delegates` to their pre-adoption
 /// values -- exercises the #804 `LedgerDelta::future_gen_delegs_snapshot`
