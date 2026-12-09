@@ -1567,6 +1567,26 @@ fn damage_live_run(image: &std::path::Path, truncate: bool) {
     );
 }
 
+/// Delete the live store's `MANIFEST` in `image` (a copy of the crashed
+/// database), and check that the store no longer opens and that no run file
+/// is deleted by the refusal.
+fn damage_live_manifest(image: &std::path::Path) {
+    let store = image.join("db").join("utxo-store");
+    let runs_before = live_run_files(image);
+    std::fs::remove_file(store.join("MANIFEST")).expect("delete manifest");
+    let err = dugite_ledger::utxo_store::UtxoStore::open(&store)
+        .expect_err("control: a store with runs and no manifest must not open");
+    assert!(
+        err.is_damaged(),
+        "control: damage, not something else: {err}"
+    );
+    assert_eq!(
+        live_run_files(image),
+        runs_before,
+        "control: the refused open deletes no run"
+    );
+}
+
 /// Every file under `dir` with its length, sorted.
 fn tree_listing(dir: &std::path::Path) -> Vec<(std::path::PathBuf, u64)> {
     fn walk(dir: &std::path::Path, out: &mut Vec<(std::path::PathBuf, u64)>) {
@@ -1649,6 +1669,37 @@ async fn a_store_with_a_truncated_run_is_restored_from_its_paired_snapshot() {
         o.paired,
         "the replay after a repair is validated (store paired)"
     );
+}
+
+/// A deleted manifest next to the runs it named, with the paired store
+/// snapshot on disk: the node restores the snapshot, replays the blocks after
+/// it, and ends at the pre-damage tip with the pre-damage UTxO set. Before, the
+/// store opened as an empty one and every run was deleted as an orphan.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_with_a_deleted_manifest_is_restored_from_its_paired_snapshot() {
+    let c = crash_n_ahead(lsm(), 3, Variant::Paired).await;
+    damage_live_manifest(c.image.path());
+    let o = restart_and_replay(&c).await;
+    assert_recovered(&c, &o);
+    assert!(
+        o.paired,
+        "the replay after a repair is validated (store paired)"
+    );
+}
+
+/// With no store snapshot to restore, a store that lost its manifest is not
+/// opened as empty: the node refuses to start, and the runs are still there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_with_a_deleted_manifest_and_no_paired_snapshot_refuses_to_start() {
+    let c = crash_n_ahead(lsm(), 3, Variant::NoLsmSnapshot).await;
+    damage_live_manifest(c.image.path());
+    let runs = live_run_files(c.image.path());
+    let err = super::era_tag_tests::try_build_node(c.image.path(), c.storage.clone())
+        .err()
+        .expect("Node::new must refuse a store it cannot read");
+    let msg = err.to_string();
+    assert!(msg.contains("no paired store snapshot"), "{msg}");
+    assert_eq!(live_run_files(c.image.path()), runs, "no run was deleted");
 }
 
 /// A restore that began and never finished leaves a marker and a store in
