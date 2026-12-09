@@ -173,6 +173,29 @@ async fn live_substituted_body_is_removed_durably_and_the_honest_copy_applies() 
     assert_eq!(h.chain_db_tip_point().await, h.ledger_tip_point().await);
 }
 
+/// The diagnostic recorded for a rejected body tells the honest bytes from the
+/// substituted ones: same length class, four components, and a differing
+/// digest for the component that was swapped. This is what lets a recurrence be
+/// diffed against the honest copy of the block.
+#[tokio::test(flavor = "multi_thread")]
+async fn body_mismatch_diagnostic_distinguishes_honest_and_substituted_bytes() {
+    let mut h = Harness::new_with(PV, 40, dugite_storage::StorageConfig::default()).await;
+    let parent = h.bootstrap(Era::Conway, PV).await;
+    let (_, honest, bad) = honest_and_substituted(&mut h, parent, 2).await;
+
+    let good = super::BodyMismatchDiag::capture(&honest);
+    let bad_diag = super::BodyMismatchDiag::capture(&bad);
+    assert_eq!(good.components.split(',').count(), 4, "{}", good.components);
+    assert_eq!(bad_diag.components.split(',').count(), 4);
+    assert_ne!(good.raw_digest, bad_diag.raw_digest);
+    assert_ne!(good.components, bad_diag.components);
+    assert_eq!(good.raw_len, honest.len());
+    assert_eq!(
+        super::BodyMismatchDiag::capture(&[0xff, 0x00]).components,
+        "unsegmentable"
+    );
+}
+
 /// The call site that decides blacklisting: a BOUND body that fails the
 /// ledger is cached as invalid; the same block with no raw bytes (its body
 /// unchecked) is dropped without caching. Pins `body_bound_to_header` as the
