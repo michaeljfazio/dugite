@@ -515,6 +515,12 @@ impl ConstList {
         ConstList(Rc::new(v))
     }
 
+    /// The shared vector, for measuring what it holds
+    /// ([`crate::retained::retained_bytes`]).
+    pub(crate) fn as_rc(&self) -> &Rc<Vec<Constant>> {
+        &self.0
+    }
+
     /// The elements as an owned vector (a shallow copy if the list is shared).
     pub fn into_vec(mut self) -> Vec<Constant> {
         let rc = std::mem::replace(&mut self.0, Rc::new(Vec::new()));
@@ -617,6 +623,12 @@ pub struct ConstBox(Rc<Constant>);
 impl ConstBox {
     pub fn new(c: Constant) -> Self {
         ConstBox(Rc::new(c))
+    }
+
+    /// The shared constant, for measuring what it holds
+    /// ([`crate::retained::retained_bytes`]).
+    pub(crate) fn as_rc(&self) -> &Rc<Constant> {
+        &self.0
     }
 
     /// The component as an owned constant (a shallow copy if it is shared).
