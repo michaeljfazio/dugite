@@ -121,6 +121,130 @@ pub(crate) enum PairedSnapshot {
     Failed(String),
 }
 
+/// What the startup chunk replay did: [`Node::replay_from_chunk_files`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ChunkReplayCounts {
+    /// Blocks applied to the ledger. A block that failed to apply is not
+    /// counted.
+    pub applied: u64,
+    /// Blocks passed over because they are at or before the ledger tip.
+    pub skipped: u64,
+}
+
+/// Where the startup chunk replay starts: just after the ledger tip's POINT.
+///
+/// cardano-node streams the ImmutableDB from the snapshot's point,
+/// exclusive (`streamAfterPoint` with `StreamFromExclusive`,
+/// ouroboros-consensus `release-ouroboros-consensus-5.4.0.1`
+/// `Storage/ImmutableDB/API.hs` L542-576). Its iterator finds the start block
+/// by slot and hash (`Impl/Iterator.hs` `getSlotInfo` L296-345, which reads
+/// both the EBB and the regular block of a boundary slot and keeps the one
+/// with the hash) and steps past it (L189-195). The chunk files are read in
+/// chain order from a chunk at or before the tip's, so the same start is:
+/// pass over blocks until the tip's hash is seen, pass over that block too,
+/// and apply every block after it. Matching the slot alone is wrong both
+/// ways in Byron, where an EBB and the next main block share a slot.
+#[derive(Debug, Clone)]
+pub(crate) enum ChunkReplayStart {
+    /// Apply every block from here on. A ledger at `Origin` starts here.
+    Found,
+    /// Passing over blocks up to the ledger tip.
+    Seeking { tip: dugite_primitives::block::Tip },
+}
+
+impl ChunkReplayStart {
+    pub(crate) fn new(tip: &dugite_primitives::block::Tip) -> Self {
+        match tip.point {
+            Point::Origin => ChunkReplayStart::Found,
+            Point::Specific(..) => ChunkReplayStart::Seeking { tip: tip.clone() },
+        }
+    }
+
+    /// Whether `block` is applied (`true`) or passed over (`false`).
+    ///
+    /// The block whose PARENT is the ledger tip also starts the replay
+    /// (applied): an ImmutableDB written before EBBs were kept through the
+    /// flush lacks some EBBs, and a ledger tip at one of those is then not in
+    /// the chunk files though its successor names it. A block past the tip's
+    /// slot reached before the tip means the tip is not in the chunk files
+    /// at all: cardano-node treats a missing start block as a critical
+    /// invariant violation (`Storage/LedgerDB/API.hs` L689-693), and so does
+    /// this, rather than apply the rest to a ledger they do not extend.
+    pub(crate) fn admits(
+        &mut self,
+        block: &dugite_primitives::block::Block,
+    ) -> std::result::Result<bool, ChunkReplayHalt> {
+        let ChunkReplayStart::Seeking { tip } = self else {
+            return Ok(true);
+        };
+        let Point::Specific(tip_slot, tip_hash) = tip.point else {
+            *self = ChunkReplayStart::Found;
+            return Ok(true);
+        };
+        if *block.hash() == tip_hash {
+            *self = ChunkReplayStart::Found;
+            return Ok(false);
+        }
+        if *block.prev_hash() == tip_hash {
+            *self = ChunkReplayStart::Found;
+            return Ok(true);
+        }
+        if block.slot() > tip_slot {
+            return Err(ChunkReplayHalt::StartNotFound {
+                ledger_tip: tip.to_string(),
+                slot: block.slot().0,
+                hash: block.hash().to_hex(),
+            });
+        }
+        Ok(false)
+    }
+}
+
+/// Why the startup chunk replay stops the node.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum ChunkReplayHalt {
+    /// A stored block did not apply on top of the ledger.
+    #[error(
+        "the block at slot {slot} (hash {hash}, block number {block_no}) does not apply on top \
+         of the ledger tip {ledger_tip}: {error}"
+    )]
+    ApplyFailed {
+        slot: u64,
+        hash: String,
+        block_no: u64,
+        ledger_tip: String,
+        error: String,
+    },
+    /// The chunk files went past the ledger tip's slot without holding it.
+    #[error(
+        "the chunk files do not hold the ledger tip {ledger_tip}: the replay reached the block \
+         at slot {slot} (hash {hash}) without passing it"
+    )]
+    StartNotFound {
+        ledger_tip: String,
+        slot: u64,
+        hash: String,
+    },
+}
+
+impl ChunkReplayHalt {
+    /// What the operator should do about it.
+    pub(crate) fn remedy(&self) -> &'static str {
+        match self {
+            ChunkReplayHalt::ApplyFailed { .. } => {
+                "No ledger snapshot was written. The ledger snapshot and the stored chain \
+                 disagree, or a stored block is damaged: re-import the database with \
+                 `dugite-node mithril-import`, or restore it from a good copy."
+            }
+            ChunkReplayHalt::StartNotFound { .. } => {
+                "No ledger snapshot was written. The ledger snapshot is not on the chain the \
+                 ImmutableDB holds: re-import the database with `dugite-node mithril-import`, \
+                 or restore it from a good copy."
+            }
+        }
+    }
+}
+
 // ─── Node impl: sync loop ─────────────────────────────────────────────────────
 
 impl Node {
@@ -1495,21 +1619,18 @@ impl Node {
                 let ls = self.ledger_state.read().await;
                 ls.tip.point.slot().map(|s| s.0).unwrap_or(0)
             };
-            // Only replay if the ledger hasn't caught up to the immutable tip
-            let imm_tip_slot = self
-                .chain_db
-                .read()
-                .await
-                .get_tip()
-                .point
-                .slot()
-                .map(|s| s.0)
-                .unwrap_or(0);
-            if ledger_slot < imm_tip_slot {
+            // Only replay if the ledger hasn't caught up to the ChainDB's
+            // selected tip (the chunk files hold its immutable part).
+            let (chaindb_tip_slot, immutable_tip_slot) = {
+                let db = self.chain_db.read().await;
+                let slot_of =
+                    |tip: dugite_primitives::block::Tip| tip.point.slot().map(|s| s.0).unwrap_or(0);
+                (slot_of(db.get_tip()), slot_of(db.get_immutable_tip()))
+            };
+            if ledger_slot < chaindb_tip_slot {
                 info!(
                     ledger_slot,
-                    immutable_tip_slot = imm_tip_slot,
-                    "Replaying ledger from chunk files",
+                    chaindb_tip_slot, immutable_tip_slot, "Replaying ledger from chunk files",
                 );
                 self.replay_from_chunk_files(dir, shutdown_rx.clone()).await;
                 if self.ledger_halted().is_some() {
@@ -1600,23 +1721,39 @@ impl Node {
     ///
     /// Runs in a blocking thread since chunk file I/O and ledger application
     /// are CPU-bound synchronous work.
-    async fn replay_from_chunk_files(
+    ///
+    /// The replay starts AFTER the ledger tip's POINT, as cardano-node's
+    /// `replayStartingWith` streams the ImmutableDB from the snapshot's point
+    /// (`streamAfterPoint`, `StreamFromExclusive`): ouroboros-consensus
+    /// `release-ouroboros-consensus-5.4.0.1`, `Storage/LedgerDB/API.hs`
+    /// L678-693 and `Storage/ImmutableDB/API.hs` L542-576. The iterator opens
+    /// at the start block, found by slot AND hash so a same-slot Byron
+    /// EBB/main pair is told apart (`Impl/Iterator.hs` `getSlotInfo`
+    /// L296-345), and steps past it (L189-195). A slot alone cannot do that:
+    /// with the tip at an EBB at slot S, the main block at S must be applied,
+    /// and with the tip at the slot-0 genesis EBB, that EBB must not be.
+    /// See [`ChunkReplayStart`].
+    ///
+    /// A block that does not reapply halts the node: reapplying a block to
+    /// the state it was applied to "can't possibly fail"
+    /// (`Ledger/Abstract.hs` L128-137), and the LedgerDB has no recovery path
+    /// for one that does (`LedgerDB/API.hs` L689-693 makes a start block that
+    /// is gone a critical invariant violation). So does a start point that is
+    /// not in the chunk files. Neither saves a ledger snapshot: an `ApplyOnly`
+    /// apply that failed part-way leaves the ledger part-changed, with no
+    /// journal to undo it.
+    pub(crate) async fn replay_from_chunk_files(
         &self,
         replay_dir: &std::path::Path,
         shutdown_rx: watch::Receiver<bool>,
-    ) {
+    ) -> ChunkReplayCounts {
         let ledger_state = self.ledger_state.clone();
         let database_path = self.database_path.clone();
         let replay_dir = replay_dir.to_path_buf();
         let bel = self.byron_epoch_length;
         let metrics = self.metrics.clone();
 
-        let security_param = self
-            .shelley_genesis
-            .as_ref()
-            .map(|g| g.security_param)
-            .unwrap_or(2160);
-        let imm_tip_slot = self
+        let chaindb_tip_slot = self
             .chain_db
             .read()
             .await
@@ -1627,23 +1764,21 @@ impl Node {
             .unwrap_or(0);
         let result = tokio::task::spawn_blocking(move || {
             let start = std::time::Instant::now();
-            let mut replayed = 0u64;
-            let mut skipped = 0u64;
+            let mut counts = ChunkReplayCounts::default();
             let mut last_log = std::time::Instant::now();
-            // Issue #695: no mid-replay snapshot policy needed —
-            // chunk replay produces no intermediate snapshots; a
-            // single save fires after the loop exits.
-            let _ = security_param;
+            // Issue #695: chunk replay produces no intermediate snapshots;
+            // a single save fires after the loop exits.
 
-            // Get ledger tip slot so we can skip blocks already applied.
-            let ledger_tip_slot = {
+            // The ledger tip: the replay applies every block after it.
+            let (mut start_at, search_from_slot) = {
                 let ls = ledger_state.blocking_read();
                 info!(
-                    ledger_tip_slot = ls.tip.point.slot().map(|s| s.0).unwrap_or(0),
+                    ledger_tip = %ls.tip,
                     utxos = ls.utxo.utxo_set.len(),
                     "Chunk replay starting",
                 );
-                ls.tip.point.slot().map(|s| s.0).unwrap_or(0)
+                let start_at = ChunkReplayStart::new(&ls.tip);
+                (start_at, ls.tip.point.slot().map(|s| s.0).unwrap_or(0))
             };
 
             // Disable address index and full stake rebuild during replay.
@@ -1657,14 +1792,15 @@ impl Node {
                 ls.epochs.needs_stake_rebuild = false;
             }
 
-            // Pass ledger_tip_slot for #502 chunk-skip optimization.
-            // When the gap is small (typical after Mithril import), this
-            // binary-searches the chunk list rather than iterating every
-            // entry from genesis just to find ~20 blocks to apply.
-            let result = crate::mithril::replay_from_chunk_files(&replay_dir, ledger_tip_slot, bel, |cbor| {
+            // The tip slot starts the chunk search (#502): when the gap is
+            // small (typical after Mithril import), it binary-searches the
+            // chunk list rather than iterating every entry from genesis just
+            // to find ~20 blocks to apply.
+            let result = crate::mithril::replay_from_chunk_files(&replay_dir, search_from_slot, bel, |cbor| {
                 // Check shutdown every 1000 blocks
-                if replayed.is_multiple_of(1000) && *shutdown_rx.borrow() {
-                    info!("Shutdown requested during chunk replay at block {replayed}");
+                let seen = counts.applied + counts.skipped;
+                if seen.is_multiple_of(1000) && *shutdown_rx.borrow() {
+                    info!("Shutdown requested during chunk replay at block {seen}");
                     return Err(anyhow::anyhow!("shutdown requested"));
                 }
 
@@ -1677,29 +1813,35 @@ impl Node {
                     cbor, bel,
                 ) {
                     Ok(block) => {
-                        // Skip blocks already applied (at or before the ledger tip).
-                        // Use strict < so that genesis block (slot 0) is NOT skipped
-                        // when the ledger starts fresh (tip slot = 0).
-                        if ledger_tip_slot > 0 && block.slot().0 <= ledger_tip_slot {
-                            skipped += 1;
+                        // Skip the blocks up to and including the ledger tip.
+                        if !start_at.admits(&block)? {
+                            counts.skipped += 1;
                             return Ok(());
                         }
 
                         let mut ls_guard = ledger_state.blocking_write();
+                        let tip_before = ls_guard.tip.clone();
                         if let Err(e) =
                             ls_guard.apply_block(&block, BlockValidationMode::ApplyOnly)
                         {
-                            warn!(slot = block.slot().0, error = %e, "Ledger apply failed during replay");
+                            return Err(ChunkReplayHalt::ApplyFailed {
+                                slot: block.slot().0,
+                                hash: block.hash().to_hex(),
+                                block_no: block.block_number().0,
+                                ledger_tip: tip_before.to_string(),
+                                error: e.to_string(),
+                            }
+                            .into());
                         }
-                        replayed += 1;
+                        counts.applied += 1;
 
                         if last_log.elapsed().as_secs() >= 5 {
                             let elapsed = start.elapsed().as_secs_f64();
-                            let speed = replayed as f64 / elapsed;
+                            let speed = counts.applied as f64 / elapsed;
                             let slot = ls_guard.tip.point.slot().map(|s| s.0).unwrap_or(0);
                             let utxos = ls_guard.utxo.utxo_set.len();
-                            let pct = if imm_tip_slot > 0 {
-                                slot as f64 / imm_tip_slot as f64 * 100.0
+                            let pct = if chaindb_tip_slot > 0 {
+                                slot as f64 / chaindb_tip_slot as f64 * 100.0
                             } else {
                                 0.0
                             };
@@ -1710,7 +1852,7 @@ impl Node {
                             metrics.set_epoch(ls_guard.epoch.0);
                             info!(
                                 progress = format_args!("{pct:>6.2}%"),
-                                blocks = replayed,
+                                blocks = counts.applied,
                                 slot,
                                 speed = format_args!("{speed:.0} blk/s"),
                                 utxos,
@@ -1757,14 +1899,26 @@ impl Node {
                 Ok(total) => {
                     let elapsed = start.elapsed().as_secs_f64();
                     let speed = if elapsed > 0.0 {
-                        replayed as f64 / elapsed
+                        counts.applied as f64 / elapsed
                     } else {
                         0.0
                     };
                     info!(
                         "Replay       complete ({} blocks in {}s, {} applied, {} skipped, {} blk/s)",
-                        total, elapsed as u64, replayed, skipped, speed as u64,
+                        total, elapsed as u64, counts.applied, counts.skipped, speed as u64,
                     );
+                    if let ChunkReplayStart::Seeking { tip } = &start_at {
+                        // Every block in the chunk files is at or below the
+                        // ledger tip's slot: the tip is past them (in the
+                        // VolatileDB, or in a chunk not yet written), and
+                        // there is nothing to apply here.
+                        info!(
+                            ledger_tip = %tip,
+                            skipped = counts.skipped,
+                            "Chunk replay: the ledger tip is past the last block in the chunk \
+                             files; nothing to apply from them",
+                        );
+                    }
                     // Update metrics with final replay state — include all
                     // counters so governance/state metrics are available
                     // immediately without requiring a node restart (#329).
@@ -1784,8 +1938,25 @@ impl Node {
                     if msg.contains("shutdown") {
                         warn!("Chunk-file replay interrupted: {e}");
                     } else {
-                        error!("Chunk-file replay failed: {e}");
+                        error!(
+                            applied = counts.applied,
+                            skipped = counts.skipped,
+                            "Chunk-file replay failed: {e}"
+                        );
                     }
+                }
+            }
+
+            // A block that failed to apply may have changed part of the
+            // ledger (`ApplyOnly` keeps no journal), and a start point that
+            // is not in the chunk files leaves nothing worth keeping: the
+            // node halts, and nothing of this state may reach a snapshot.
+            if let Err(e) = &result {
+                if e.downcast_ref::<ChunkReplayHalt>().is_some() {
+                    let mut ls = ledger_state.blocking_write();
+                    ls.utxo.utxo_set.set_wal_enabled(true);
+                    ls.utxo.utxo_set.set_indexing_enabled(true);
+                    return (result, counts);
                 }
             }
 
@@ -1820,12 +1991,27 @@ impl Node {
             }
             info!("Post-replay: initialization complete");
 
-            result
+            (result, counts)
         })
         .await;
 
+        let (result, counts) = match result {
+            Ok((result, counts)) => (Ok(result), counts),
+            Err(e) => (Err(e), ChunkReplayCounts::default()),
+        };
         match result {
             Err(e) => error!("Chunk-file replay task panicked: {e}"),
+            // A block that does not reapply, or a ledger tip the chunk files
+            // do not hold: the ledger cannot be brought to the chain's tip.
+            Ok(Err(e)) if e.downcast_ref::<ChunkReplayHalt>().is_some() => {
+                let halt = e
+                    .downcast_ref::<ChunkReplayHalt>()
+                    .expect("checked by the guard");
+                self.halt_ledger(
+                    &format!("The startup chunk replay cannot continue: {e}."),
+                    halt.remedy(),
+                );
+            }
             // A chunk that does not hold the blocks it should: the ledger
             // stopped at the last block before it. Halt rather than let the
             // later replay and the live sync run on a ledger missing a block
@@ -1850,6 +2036,7 @@ impl Node {
         // Primary publish happens at the Node::run replay→live handover; this
         // ensures coverage for future callers that skip that step.
         self.publish_view_now().await;
+        counts
     }
 
     /// Fallback replay: read blocks from ChainDB using slot-based iteration.
