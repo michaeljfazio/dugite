@@ -274,8 +274,10 @@ pub fn encode_constant(w: &mut BitWriter, c: &Constant) -> FlatResult<()> {
 // See `crate::eval_redeemer::eval_resolved_redeemer`, the call site.
 //
 // A single generic `UplcError::FlatDecode` covers all three sub-gates,
-// matching Haskell's own granularity: builtin-unavailability, constr-tag-
-// bound, and the constant-universe-header bound (not yet wired) all
+// matching Haskell's own granularity: builtin-unavailability, the constr
+// field-count bound, and the constant-universe-header bound (both from
+// PV11, `maxBoundsByPV` in plutus 1.71.0.0; the header bound is checked
+// again at decode time, see [`decode_constant_in_scope`]) all
 // surface as the same generic `CBORDeserialiseError (OtherReason msg)`
 // there too — only ledger-language-unavailability gets a typed
 // constructor (`LedgerLanguageNotAvailableError`), which this crate has
