@@ -3610,7 +3610,7 @@ fn encode_reward_set_map(
 /// See [`encode_pulsing_reward_update`] for the `Pulsing` arm and
 /// [`crate::node::n2c_query::types::PossibleRewardUpdateSnapshot`] for when the node
 /// reports `SNothing` instead.
-fn encode_possible_reward_update(
+pub(crate) fn encode_possible_reward_update(
     enc: &mut minicbor::Encoder<&mut Vec<u8>>,
     ru: &crate::node::n2c_query::types::PossibleRewardUpdateSnapshot,
 ) {

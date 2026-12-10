@@ -426,6 +426,37 @@ pub(crate) fn pool_own_deposit(
     ls.certs.pool_deposits.get(pool_id).copied().unwrap_or(0)
 }
 
+/// The deposit a registered stake credential left when it registered: Haskell's
+/// `casDeposit`, held INSIDE the account entry. Every `ConwayAccountState` constructor
+/// carries it ("Deposit amount that was left when staking credential was registered",
+/// `eras/conway/impl/src/Cardano/Ledger/Conway/State/Account.hs` L60-88, cardano-ledger
+/// rev 95b369053fd3), `registerConwayAccount` takes it as an argument (L306-312), and the
+/// account encodes it as its second field (L127-134). So the reply serves the stored
+/// amount, never the current `ppKeyDeposit`.
+///
+/// dugite keeps the deposit beside the account, in `stake_key_deposits`. Every path that
+/// registers an account writes both: the registration certificates
+/// (`eras::common::apply_shelley_cert`, `eras::conway::apply_conway_cert`), genesis staking
+/// (`seed_genesis_delegation`), the Haskell-snapshot import (zero deposits included), and
+/// a snapshot load repairs a missing entry to the `0` the importer used to skip; rewards,
+/// refunds and withdrawals only ever credit an account already registered, and a rollback
+/// restores both maps from the same block. A registered account without an entry is
+/// therefore corrupt state that Haskell cannot represent. It reads as `0`, the amount the
+/// ledger itself counts for it (a deregistration refunds `0` and `utxosDeposited` in the
+/// same reply excludes it), and never as today's `ppKeyDeposit`, which would invent a
+/// deposit the ledger does not hold. `DebugNewEpochState` and `GetStakeDelegDeposits` both
+/// read deposits through here, so they cannot disagree.
+pub(crate) fn account_own_deposit(
+    ls: &dugite_ledger::state::LedgerState,
+    credential: &dugite_primitives::hash::Hash32,
+) -> u64 {
+    ls.certs
+        .stake_key_deposits
+        .get(credential)
+        .copied()
+        .unwrap_or(0)
+}
+
 /// A pool registration as the query layer carries it.
 fn pool_params_snapshot(
     pool_id: &dugite_primitives::hash::Hash28,
@@ -482,7 +513,6 @@ pub(crate) fn build_ledger_state_detail(
     use dugite_primitives::transaction::DRep;
     use std::collections::HashMap;
 
-    let fallback_deposit = ls.epochs.protocol_params.key_deposit.0;
     let accounts: Vec<LedgerAccountEntry> = ls
         .certs
         .reward_accounts
@@ -493,12 +523,7 @@ pub(crate) fn build_ledger_state_detail(
                 credential_type,
                 credential_hash,
                 balance: balance.0,
-                deposit: ls
-                    .certs
-                    .stake_key_deposits
-                    .get(cred)
-                    .copied()
-                    .unwrap_or(fallback_deposit),
+                deposit: account_own_deposit(ls, cred),
                 pool: ls.certs.delegations.get(cred).map(|p| p.as_ref().to_vec()),
                 drep: ls
                     .gov
@@ -600,14 +625,117 @@ fn non_myopic_snapshot(
     }
 }
 
+/// `NewEpochState[4]`, `nesRu`, as `DebugNewEpochState` reports it (#1071).
+///
+/// Query-time only: this reads the SAME frozen inputs the real boundary will use plus a
+/// CLONE of the in-flight fold, so it is pure and cannot affect what the boundary itself
+/// later computes. `compute_reward_update` is the ONE implementation of this arithmetic —
+/// reusing it here rather than re-deriving deltaT/deltaR/rs is what keeps this query from
+/// becoming a second, driftable copy (the #932/#938/#985 shape).
+pub(crate) fn build_possible_reward_update(
+    ls: &dugite_ledger::LedgerState,
+    snap_go: &crate::node::n2c_query::SnapshotStakeData,
+    security_param: u64,
+) -> crate::node::n2c_query::types::PossibleRewardUpdateSnapshot {
+    match &ls.epochs.rupd_snapshot {
+        Some(dugite_ledger::state::reward_pulser::PulsingRewUpdate::Complete(s)) => {
+            let reward_accounts_std: std::collections::HashMap<_, _> = ls
+                .certs
+                .reward_accounts
+                .iter()
+                .map(|(k, v)| (*k, *v))
+                .collect();
+            let rupd = dugite_ledger::compute_reward_update(
+                &ls.epochs.prev_protocol_params,
+                &ls.epochs.prev_d,
+                ls.epochs.prev_protocol_version_major,
+                ls.epochs.snapshots.go.as_ref(),
+                &ls.epochs.snapshots.bprev_blocks_by_pool,
+                ls.epochs.snapshots.ss_fee,
+                ls.epochs.reserves,
+                ls.epochs.treasury,
+                &reward_accounts_std,
+                ls.epochs.rupd_addrs_rew.as_deref(),
+                ls.epoch_length,
+                ls.shelley_transition_epoch,
+                ls.max_lovelace_supply,
+                &ls.epochs.non_myopic,
+                Some(s.monetary_step()),
+                // The REAL boundary consumes this via `.take()`;
+                // cloning here leaves it untouched for that consumer.
+                ls.epochs.rupd_fold.fold.clone(),
+            );
+
+            let mut rs: Vec<(Vec<u8>, Vec<crate::node::n2c_query::types::RewardWireEntry>)> = rupd
+                .raw_rewards
+                .iter()
+                .map(|(cred, entries)| {
+                    let mut wire_entries: Vec<crate::node::n2c_query::types::RewardWireEntry> =
+                        entries
+                            .iter()
+                            .map(|e| crate::node::n2c_query::types::RewardWireEntry {
+                                is_member: e.is_member,
+                                pool_id: e.pool_id.as_ref().to_vec(),
+                                amount: e.amount,
+                            })
+                            .collect();
+                    sort_reward_wire_entries(&mut wire_entries);
+                    (cred.as_ref().to_vec(), wire_entries)
+                })
+                .collect();
+            // The outer Map is also key-ordered upstream (a HashMap
+            // iterated above would otherwise vary across runs) — by
+            // Haskell's `Ord Credential`, NOT a flat byte compare.
+            // See `sort_reward_wire_credentials`.
+            sort_reward_wire_credentials(&mut rs);
+
+            crate::node::n2c_query::types::PossibleRewardUpdateSnapshot::Complete(Box::new(
+                crate::node::n2c_query::types::CompletedRewardUpdateSnapshot {
+                    delta_treasury: rupd.delta_treasury,
+                    delta_reserves: rupd.delta_reserves,
+                    // `deltaF = invert (toDeltaCoin feesSS)` —
+                    // `feesSS` is the FROZEN fee pot, i.e. `s.fees`,
+                    // not a live re-read of `snapshots.ss_fee` (the
+                    // two agree today, but only the frozen copy is
+                    // correct by construction).
+                    delta_fee: -(s.fees.0 as i128),
+                    rs,
+                    non_myopic: {
+                        let mut likelihoods: Vec<(Vec<u8>, Vec<f32>)> = rupd
+                            .non_myopic
+                            .likelihoods
+                            .iter()
+                            .map(|(pool_id, l)| (pool_id.as_ref().to_vec(), l.0.clone()))
+                            .collect();
+                        likelihoods.sort_by(|a, b| a.0.cmp(&b.0));
+                        crate::node::n2c_query::types::NonMyopicSnapshot {
+                            likelihoods,
+                            reward_pot: rupd.non_myopic.reward_pot.0,
+                        }
+                    },
+                },
+            ))
+        }
+        // The pulser mid-fold. `None` (no pulser yet) is `SNothing`, and
+        // so is a `Pulsing` whose inputs are missing
+        // (`build_pulsing_reward_update` says when).
+        Some(dugite_ledger::state::reward_pulser::PulsingRewUpdate::Pulsing(_)) => {
+            build_pulsing_reward_update(ls, snap_go, security_param).unwrap_or_default()
+        }
+        None => crate::node::n2c_query::types::PossibleRewardUpdateSnapshot::SNothing,
+    }
+}
+
 /// The `Pulsing` arm of `nesRu`, from the ledger's own pulser; `None` when the node cannot
 /// say what cardano-node would hold, in which case the caller falls back to `SNothing`.
 ///
 /// Every term of the record is frozen when the pulser starts, at the 4k/f mark, and read
 /// here from the same frozen inputs the reward computation uses (`pulsing_wire_view`).
-/// The arm is withheld rather than guessed when the fold is not the one cardano-node holds:
-/// after a restart or a rollback inside the window, or for a snapshot written before the
-/// account set was kept above protocol version 6.
+/// After a restart or a rollback inside the window the fold is rebuilt at the position the
+/// restored state records (`EpochSubState::rupd_pulses`), which is where cardano-node's
+/// restored `nesRu` holds it. The arm is withheld rather than guessed only where an input
+/// is genuinely missing: a frozen account set that was never kept (a pv<=6 epoch before its
+/// capture), or a pool the go snapshot does not carry.
 ///
 /// `poolPs` is the pool's `StakePoolSnapShot` in the `go` snapshot, which is the record
 /// `snap_go` already carries for `SnapShots`.
@@ -764,7 +892,6 @@ pub(crate) fn build_stake_deleg_deposits(
     ls: &dugite_ledger::LedgerState,
 ) -> Vec<crate::node::n2c_query::StakeDelegDepositEntry> {
     use crate::node::n2c_query::StakeDelegDepositEntry;
-    let fallback_deposit = ls.epochs.protocol_params.key_deposit.0;
     ls.certs
         .reward_accounts
         .keys()
@@ -773,12 +900,7 @@ pub(crate) fn build_stake_deleg_deposits(
             StakeDelegDepositEntry {
                 credential_hash,
                 credential_type,
-                deposit: ls
-                    .certs
-                    .stake_key_deposits
-                    .get(cred_hash)
-                    .copied()
-                    .unwrap_or(fallback_deposit),
+                deposit: account_own_deposit(ls, cred_hash),
             }
         })
         .collect()
@@ -1337,9 +1459,8 @@ impl Node {
             };
 
         // Build stake delegation deposits (registered stake credentials → per-credential deposit).
-        // Uses the stored deposit paid at registration time for correct values when
-        // key_deposit changes via governance. Falls back to current key_deposit for
-        // credentials registered before per-credential tracking was added.
+        // Uses the stored deposit paid at registration time (`account_own_deposit`), which is
+        // what Haskell's account holds when key_deposit has since changed.
         let stake_deleg_deposits = build_stake_deleg_deposits(&ls);
 
         // Build DRep stake distribution (DRep -> total delegated stake).
@@ -1547,105 +1668,12 @@ impl Node {
                     reward_pot: ls.epochs.non_myopic.reward_pot.0,
                 }
             },
-            // `NewEpochState[4]` — nesRu (#1071). Query-time only: this reads
-            // the SAME frozen inputs the real boundary will use plus a CLONE
-            // of the in-flight fold, so it is pure and cannot affect what the
-            // boundary itself later computes. `compute_reward_update` is the
-            // ONE implementation of this arithmetic — reusing it here rather
-            // than re-deriving deltaT/deltaR/rs is what keeps this query from
-            // becoming a second, driftable copy (the #932/#938/#985 shape).
-            possible_reward_update: match &ls.epochs.rupd_snapshot {
-                Some(dugite_ledger::state::reward_pulser::PulsingRewUpdate::Complete(s)) => {
-                    let reward_accounts_std: std::collections::HashMap<_, _> = ls
-                        .certs
-                        .reward_accounts
-                        .iter()
-                        .map(|(k, v)| (*k, *v))
-                        .collect();
-                    let rupd = dugite_ledger::compute_reward_update(
-                        &ls.epochs.prev_protocol_params,
-                        &ls.epochs.prev_d,
-                        ls.epochs.prev_protocol_version_major,
-                        ls.epochs.snapshots.go.as_ref(),
-                        &ls.epochs.snapshots.bprev_blocks_by_pool,
-                        ls.epochs.snapshots.ss_fee,
-                        ls.epochs.reserves,
-                        ls.epochs.treasury,
-                        &reward_accounts_std,
-                        ls.epochs.rupd_addrs_rew.as_deref(),
-                        ls.epoch_length,
-                        ls.shelley_transition_epoch,
-                        ls.max_lovelace_supply,
-                        &ls.epochs.non_myopic,
-                        Some(s.monetary_step()),
-                        // The REAL boundary consumes this via `.take()`;
-                        // cloning here leaves it untouched for that consumer.
-                        ls.epochs.rupd_fold.fold.clone(),
-                    );
-
-                    let mut rs: Vec<(
-                        Vec<u8>,
-                        Vec<crate::node::n2c_query::types::RewardWireEntry>,
-                    )> = rupd
-                        .raw_rewards
-                        .iter()
-                        .map(|(cred, entries)| {
-                            let mut wire_entries: Vec<
-                                crate::node::n2c_query::types::RewardWireEntry,
-                            > = entries
-                                .iter()
-                                .map(|e| crate::node::n2c_query::types::RewardWireEntry {
-                                    is_member: e.is_member,
-                                    pool_id: e.pool_id.as_ref().to_vec(),
-                                    amount: e.amount,
-                                })
-                                .collect();
-                            sort_reward_wire_entries(&mut wire_entries);
-                            (cred.as_ref().to_vec(), wire_entries)
-                        })
-                        .collect();
-                    // The outer Map is also key-ordered upstream (a HashMap
-                    // iterated above would otherwise vary across runs) — by
-                    // Haskell's `Ord Credential`, NOT a flat byte compare.
-                    // See `sort_reward_wire_credentials`.
-                    sort_reward_wire_credentials(&mut rs);
-
-                    crate::node::n2c_query::types::PossibleRewardUpdateSnapshot::Complete(Box::new(
-                        crate::node::n2c_query::types::CompletedRewardUpdateSnapshot {
-                            delta_treasury: rupd.delta_treasury,
-                            delta_reserves: rupd.delta_reserves,
-                            // `deltaF = invert (toDeltaCoin feesSS)` —
-                            // `feesSS` is the FROZEN fee pot, i.e. `s.fees`,
-                            // not a live re-read of `snapshots.ss_fee` (the
-                            // two agree today, but only the frozen copy is
-                            // correct by construction).
-                            delta_fee: -(s.fees.0 as i128),
-                            rs,
-                            non_myopic: {
-                                let mut likelihoods: Vec<(Vec<u8>, Vec<f32>)> = rupd
-                                    .non_myopic
-                                    .likelihoods
-                                    .iter()
-                                    .map(|(pool_id, l)| (pool_id.as_ref().to_vec(), l.0.clone()))
-                                    .collect();
-                                likelihoods.sort_by(|a, b| a.0.cmp(&b.0));
-                                crate::node::n2c_query::types::NonMyopicSnapshot {
-                                    likelihoods,
-                                    reward_pot: rupd.non_myopic.reward_pot.0,
-                                }
-                            },
-                        },
-                    ))
-                }
-                // The pulser mid-fold. `None` (no pulser yet) is `SNothing`, and
-                // so is a `Pulsing` this node cannot report faithfully
-                // (`build_pulsing_reward_update` says when).
-                Some(dugite_ledger::state::reward_pulser::PulsingRewUpdate::Pulsing(_)) => {
-                    build_pulsing_reward_update(&ls, &snap_go, self.consensus.security_param)
-                        .unwrap_or_default()
-                }
-                None => crate::node::n2c_query::types::PossibleRewardUpdateSnapshot::SNothing,
-            },
+            // `NewEpochState[4]` — nesRu (#1071).
+            possible_reward_update: build_possible_reward_update(
+                &ls,
+                &snap_go,
+                self.consensus.security_param,
+            ),
             constitution_url: ls
                 .gov
                 .governance
@@ -3809,6 +3837,12 @@ mod tests {
                 prot_ver: (11, 0),
             },
         })));
+        // The frozen monetary terms move with the wire mirror, as `apply.rs` sets them.
+        ls.epochs.rupd_monetary = ls
+            .epochs
+            .rupd_snapshot
+            .as_ref()
+            .map(|s| s.snapshot().monetary_step());
         ls
     }
 
@@ -3859,13 +3893,242 @@ mod tests {
         );
         assert!(p.accum.is_empty() && p.recent.is_empty());
 
-        // A fold this process did not freeze is not reported.
-        let mut rebuilt = pulsing_ledger();
-        rebuilt.epochs.rupd_fold.exact_from_mark = false;
-        assert_eq!(build_pulsing_reward_update(&rebuilt, &snap_go, 1), None);
+        // A restored state's dropped fold is rebuilt where the state records it: the
+        // same `nesRu` on the wire (the frozen account set is a set, sorted there).
+        let mut restored = pulsing_ledger();
+        restored.epochs.rupd_fold = Default::default();
+        let wire = |ls: &LedgerState| {
+            let ru = build_pulsing_reward_update(ls, &snap_go, 1).expect("reported");
+            let mut buf = Vec::new();
+            crate::node::n2c_query::encoding::encode_possible_reward_update(
+                &mut minicbor::Encoder::new(&mut buf),
+                &ru,
+            );
+            buf
+        };
+        assert_eq!(wire(&restored), wire(&ls));
         // Nor is a pool the go snapshot does not carry: the record would have to be invented.
         let empty_go = crate::node::n2c_query::SnapshotStakeData::default();
         assert_eq!(build_pulsing_reward_update(&ls, &empty_go, 1), None);
+    }
+
+    /// An empty Conway block at `slot`, chained to `prev`.
+    fn empty_block(slot: u64, block_no: u64, prev: Hash32) -> dugite_primitives::block::Block {
+        use dugite_primitives::block::{
+            Block, BlockHeader, HeaderProtocol, OperationalCert, ProtocolVersion, VrfOutput,
+        };
+        use dugite_primitives::time::{BlockNo, SlotNo};
+        Block {
+            header: BlockHeader {
+                header_hash: Hash32::from_bytes([block_no as u8; 32]),
+                prev_hash: prev,
+                issuer_vkey: vec![],
+                vrf_vkey: vec![],
+                vrf_result: VrfOutput {
+                    output: vec![],
+                    proof: vec![],
+                },
+                nonce_vrf_output: vec![],
+                nonce_vrf_proof: vec![],
+                header_protocol: HeaderProtocol::Praos,
+                prev_nonce: None,
+                block_number: BlockNo(block_no),
+                slot: SlotNo(slot),
+                epoch_nonce: Hash32::ZERO,
+                body_size: 0,
+                body_hash: Hash32::ZERO,
+                operational_cert: OperationalCert {
+                    hot_vkey: vec![],
+                    sequence_number: 0,
+                    kes_period: 0,
+                    sigma: vec![],
+                },
+                protocol_version: ProtocolVersion { major: 9, minor: 0 },
+                kes_signature: vec![],
+            },
+            transactions: vec![],
+            era: dugite_primitives::era::Era::Conway,
+            raw_cbor: None,
+            byron: None,
+        }
+    }
+
+    /// The `nesRu` bytes `DebugNewEpochState` carries for `ls`: built by the query layer's
+    /// own `build_possible_reward_update` from the go snapshot the reply reports, and
+    /// encoded by the reply's own `NewEpochState[4]` encoder.
+    fn nes_ru_bytes(ls: &LedgerState) -> String {
+        let snap_go = ls
+            .epochs
+            .snapshots
+            .go
+            .as_ref()
+            .map(build_snapshot_stake_data)
+            .unwrap_or_default();
+        let ru = build_possible_reward_update(ls, &snap_go, ls.security_param);
+        let mut buf = Vec::new();
+        crate::node::n2c_query::encoding::encode_possible_reward_update(
+            &mut minicbor::Encoder::new(&mut buf),
+            &ru,
+        );
+        hex::encode(buf)
+    }
+
+    /// #1610: after a rollback inside the reward-pulsing window, `DebugNewEpochState`'s
+    /// `nesRu` is the `Pulsing` record the chain held at the rollback target, byte for byte,
+    /// and stays equal block by block as the chain is re-applied. It was `SNothing` (`80`)
+    /// from the rollback to the boundary: the ledger dropped the fold, and the query withheld
+    /// the arm rather than report a fold restarted at its first credential.
+    ///
+    /// The rollback runs through `LedgerState::rollback_via_seq`, which the node's
+    /// `handle_rollback_inner` calls for every rollback inside the volatile window.
+    #[test]
+    fn debug_new_epoch_state_nes_ru_survives_a_rollback_inside_the_pulsing_window() {
+        use dugite_ledger::state::{BlockValidationMode, PoolRegistration, StakeSnapshot};
+        use dugite_primitives::block::Point;
+        use dugite_primitives::time::SlotNo;
+        use std::collections::HashMap;
+
+        let pool_id = Hash28::from_bytes([0x60; 28]);
+        let creds: Vec<Hash32> = (0..3u8)
+            .map(|i| {
+                Credential::VerificationKey(Hash28::from_bytes([0x61 + i; 28])).to_typed_hash32()
+            })
+            .collect();
+        let delegations: HashMap<Hash32, Hash28> = creds.iter().map(|c| (*c, pool_id)).collect();
+        let mut reward_account = vec![0xe0u8];
+        reward_account.extend_from_slice(&[0x70; 28]);
+        let reg = PoolRegistration {
+            pool_id,
+            vrf_keyhash: Hash32::from_bytes([0xee; 32]),
+            pledge: Lovelace(0),
+            cost: Lovelace(340_000_000),
+            margin_numerator: 1,
+            margin_denominator: 20,
+            reward_account,
+            owners: vec![],
+            relays: vec![],
+            metadata_url: None,
+            metadata_hash: None,
+        };
+        let go = StakeSnapshot {
+            delegations: Arc::new(delegations),
+            pool_stake: [(pool_id, Lovelace(3_000_000_000_000))]
+                .into_iter()
+                .collect(),
+            pool_params: Arc::new([(pool_id, reg)].into_iter().collect()),
+            stake_distribution: Arc::new(
+                creds
+                    .iter()
+                    .map(|c| (*c, Lovelace(1_000_000_000_000)))
+                    .collect(),
+            ),
+            ..StakeSnapshot::empty(EpochNo(0))
+        };
+        let params = ProtocolParameters::mainnet_defaults();
+        let mut ls = LedgerState::new(params.clone());
+        ls.epoch_length = 100;
+        ls.shelley_transition_epoch = 0;
+        ls.byron_epoch_length = 0;
+        ls.randomness_stabilisation_window = 40; // window (40, 80]; pulse size 1
+        ls.epochs.reserves = Lovelace(10_000_000_000_000_000);
+        ls.epochs.snapshots.go = Some(go);
+        ls.epochs.snapshots.bprev_blocks_by_pool =
+            Arc::new([(pool_id, 10u64)].into_iter().collect());
+        ls.epochs.prev_protocol_params = params;
+        ls.epochs.prev_protocol_version_major = 11;
+        for c in &creds {
+            ls.certs.reward_accounts.insert(*c, Lovelace(0));
+            ls.certs.stake_key_deposits.insert(*c, 2_000_000);
+        }
+
+        // 45 freezes the pulser; 50, 55, 60 pulse; 65 completes.
+        let slots = [10u64, 45, 50, 55, 60, 65];
+        let mut seq = None;
+        let mut forward = Vec::new();
+        let mut prev = Hash32::ZERO;
+        for (i, slot) in slots.iter().enumerate() {
+            let b = empty_block(*slot, i as u64 + 1, prev);
+            prev = *b.hash();
+            let d = ls
+                .apply_block_with_delta(&b, BlockValidationMode::ApplyOnly)
+                .unwrap();
+            match seq.as_mut() {
+                None => {
+                    seq = Some(dugite_ledger::ledger_seq::LedgerSeq::with_defaults(
+                        ls.clone_without_utxos(),
+                        1000,
+                    ))
+                }
+                Some(seq) => seq.push(d),
+            }
+            forward.push((b, nes_ru_bytes(&ls)));
+        }
+        let mut seq = seq.unwrap();
+        assert!(
+            forward[3].1.starts_with("818300"),
+            "control: SJust (Pulsing ..) at slot 55, got {}",
+            &forward[3].1[..16.min(forward[3].1.len())]
+        );
+        assert!(
+            forward[5].1.starts_with("818201"),
+            "control: SJust (Complete ..) at slot 65"
+        );
+
+        let target = Point::Specific(SlotNo(55), *forward[3].0.hash());
+        ls.rollback_via_seq(&mut seq, &target)
+            .expect("the target is in the window");
+        assert_eq!(
+            nes_ru_bytes(&ls),
+            forward[3].1,
+            "nesRu right after the rollback"
+        );
+        for (b, want) in &forward[4..] {
+            let d = ls
+                .apply_block_with_delta(b, BlockValidationMode::ApplyOnly)
+                .unwrap();
+            seq.push(d);
+            assert_eq!(&nes_ru_bytes(&ls), want, "slot {}", b.slot().0);
+        }
+    }
+
+    /// #1610: the account deposit `DebugNewEpochState` (and `GetStakeDelegDeposits`) report
+    /// is the one the ledger holds, never today's `ppKeyDeposit`. A registered account with
+    /// no deposit entry is a state Haskell cannot represent (`casDeposit` is a field of every
+    /// `ConwayAccountState`); it reads as the `0` the ledger counts for it in
+    /// `utxosDeposited`, so the reply's accounts and its deposit pot agree.
+    #[test]
+    fn account_deposit_is_the_ledgers_never_the_current_key_deposit() {
+        let mut ls = LedgerState::new(ProtocolParameters::mainnet_defaults());
+        ls.epochs.protocol_params.key_deposit = Lovelace(5_000_000);
+        let paid = Credential::VerificationKey(Hash28::from_bytes([0x01; 28])).to_typed_hash32();
+        let bare = Credential::VerificationKey(Hash28::from_bytes([0x02; 28])).to_typed_hash32();
+        ls.certs.reward_accounts.insert(paid, Lovelace(0));
+        ls.certs.reward_accounts.insert(bare, Lovelace(0));
+        ls.certs.stake_key_deposits.insert(paid, 2_000_000);
+        ls.certs.total_stake_key_deposits = 2_000_000;
+
+        let detail = build_ledger_state_detail(&ls);
+        let deposit_of = |hash: &Hash32| {
+            detail
+                .accounts
+                .iter()
+                .find(|a| a.credential_hash.as_slice() == &hash.as_ref()[..28])
+                .map(|a| a.deposit)
+        };
+        assert_eq!(deposit_of(&paid), Some(2_000_000), "the deposit it paid");
+        assert_eq!(deposit_of(&bare), Some(0), "the ledger holds none for it");
+        assert_eq!(
+            detail.accounts.iter().map(|a| a.deposit).sum::<u64>(),
+            ls.certs.total_stake_key_deposits,
+            "the accounts' deposits make up the stake-key part of utxosDeposited"
+        );
+        let rows = build_stake_deleg_deposits(&ls);
+        let row = |hash: &Hash32| {
+            rows.iter()
+                .find(|r| r.credential_hash.as_slice() == &hash.as_ref()[..28])
+                .map(|r| r.deposit)
+        };
+        assert_eq!((row(&paid), row(&bare)), (Some(2_000_000), Some(0)));
     }
 
     /// `build_ledger_state_detail` reads every field from the ledger rather than a

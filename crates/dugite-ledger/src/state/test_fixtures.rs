@@ -300,6 +300,7 @@ pub fn populated_ledger_state() -> LedgerState {
     };
     state.epochs.ptr_stake_excluded = true;
     state.epochs.pending_avvm_return = 555;
+    state.epochs.rupd_pulses = 6;
     state.epochs.ptr_stake.insert(
         dugite_primitives::credentials::Pointer {
             slot: 43,

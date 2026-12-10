@@ -446,9 +446,27 @@ pub struct EpochSubState {
 
     /// The RUPD member fold in flight (Phase 3). TRANSIENT — see
     /// [`super::reward_pulser::InFlightFold`]; it is deliberately absent from
-    /// `LedgerStateSnapshot`, so a restart mid-epoch rebuilds it and the
-    /// boundary completes it to the identical answer.
+    /// `LedgerStateSnapshot`. A state restored by a rollback, a failed-apply
+    /// undo or a snapshot load rebuilds it from the frozen inputs and
+    /// [`Self::rupd_pulses`] (`crate::state::rewards::restored_rupd_fold`).
     pub rupd_fold: super::reward_pulser::InFlightFold,
+
+    /// How many times the pulser has been pulsed since `startStep` built it:
+    /// the number of ticks that took Haskell's `pulseStep` advancing clause
+    /// (`Pulsing rewsnap pulser -> pulseM pulser`, `PulsingReward.hs` L222-225).
+    ///
+    /// This is the pulser's position, the one thing about `nesRu`'s `Pulsing`
+    /// arm that is not frozen at the mark. `balance`, `accumRewardAns` and
+    /// `recentRewardAns` are all functions of it and the frozen inputs, so
+    /// with it a restored state rebuilds the fold where cardano-node holds it
+    /// (Haskell restores `nesRu` with the rest of the ledger state on a
+    /// rollback or a restart). Without it the fold restarted at its first
+    /// credential and the arm had to be withheld until the next boundary.
+    ///
+    /// 0 with no pulser, and reset to 0 where the pulser is created and where
+    /// the boundary consumes it. Persisted, and restored per block on
+    /// rollback (`LedgerDelta::rupd_pulses_snapshot`).
+    pub rupd_pulses: u64,
 
     /// AVVM coin returned to reserves by `returnRedeemAddrsToReserves` at the
     /// Shelley→Allegra era boundary, captured so the SAME-boundary reward update
