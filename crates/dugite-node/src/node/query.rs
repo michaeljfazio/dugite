@@ -890,80 +890,97 @@ pub(crate) fn build_drep_delegations(
 
 /// Build the committee snapshot served by `GetCommitteeState`.
 ///
-/// Iterate committee_expiration (the canonical member list) rather than
+/// `members` iterates committee_expiration (the canonical member list) rather than
 /// committee_hot_keys, so that members without hot key authorization
-/// (MemberNotAuthorized) are included in the response.
+/// (MemberNotAuthorized) are included in the response. `state_only` carries the committee-state
+/// entries (hot key authorised, or resigned) of credentials that are not in that list.
 pub(crate) fn build_committee_snapshot(
     ls: &dugite_ledger::LedgerState,
 ) -> crate::node::n2c_query::CommitteeSnapshot {
     use super::n2c_query::{CommitteeMemberSnapshot, CommitteeSnapshot};
 
-    let resigned_set: std::collections::HashSet<_> =
-        ls.gov.governance.committee_resigned.keys().collect();
+    let gov = &ls.gov.governance;
+
+    // One committee-state row for `cold`. `expiry` is `Map.lookup cold comMembers`: `None` for a
+    // credential that is not in the live committee.
+    let member = |cold: &dugite_primitives::hash::Hash32,
+                  expiry: Option<dugite_primitives::time::EpochNo>|
+     -> CommitteeMemberSnapshot {
+        let is_resigned = gov.committee_resigned.contains_key(cold);
+        let hot_key = gov.committee_hot_keys.get(cold);
+
+        // Determine hot credential authorization status:
+        // 0 = MemberAuthorized (has hot key), 1 = MemberNotAuthorized, 2 = Resigned
+        let hot_status = if is_resigned {
+            2
+        } else if hot_key.is_some() {
+            0
+        } else {
+            1 // MemberNotAuthorized: no committee-state entry
+        };
+
+        CommitteeMemberSnapshot {
+            // Committee cold/hot credentials are stored as Hash32 (padded from
+            // 28-byte Blake2b-224 hashes). Truncate to 28 bytes for N2C wire format.
+            cold_credential: hash32_padded_to_28_bytes(cold),
+            // Use the script_committee_credentials set to correctly distinguish
+            // key credentials (0) from script credentials (1).
+            cold_credential_type: gov.script_committee_credentials.contains(cold) as u8,
+            hot_status,
+            hot_credential: match hot_key {
+                Some(hk) if !is_resigned => Some(hash32_padded_to_28_bytes(hk)),
+                _ => None,
+            },
+            // Hot credential type: 0=KeyHash, 1=ScriptHash.
+            // Resolved by probing script_committee_hot_credentials with the current
+            // hot key hash.  The set is keyed by hot credential hash so that
+            // re-authorization with a different hot key is handled naturally: the
+            // new hot key either is or is not in the script set independently of
+            // any prior authorization for the same cold key.
+            hot_credential_type: match hot_key {
+                Some(hk) if !is_resigned => gov.script_committee_hot_credentials.contains(hk) as u8,
+                _ => 0,
+            },
+            // MemberStatus: 0=Active, 1=Expired, 2=Unrecognized. Expiry is inclusive: a member
+            // is active through its expiry epoch (matches `expire_committee_members` and
+            // ratification's `currentEpoch > validUntil` rule). A credential that is not in the
+            // live committee is `Unrecognized`, as `mkMaybeMemberState` has it
+            // (`Nothing -> Unrecognized`).
+            member_status: match expiry {
+                Some(e) if ls.epoch.0 > e.0 => 1,
+                Some(_) => 0,
+                None => 2,
+            },
+            expiry_epoch: expiry.map(|e| e.0),
+        }
+    };
+
+    // The live committee is `committee_expiration` (`comMembers`), so members without a hot key
+    // (MemberNotAuthorized) are included.
+    let members: Vec<CommitteeMemberSnapshot> = gov
+        .committee_expiration
+        .iter()
+        .map(|(cold, expiry)| member(cold, Some(*expiry)))
+        .collect();
+
+    // `comStateMembers`: every credential `ConwayAuthCommitteeHotKey` /
+    // `ConwayResignCommitteeColdKey` recorded, current member or not. GOVCERT accepts a
+    // credential that is only a potential member of a pending `UpdateCommittee`, so the committee
+    // state can name credentials the live committee does not.
+    let state_only: Vec<CommitteeMemberSnapshot> = gov
+        .committee_hot_keys
+        .keys()
+        .chain(gov.committee_resigned.keys())
+        .filter(|cold| !gov.committee_expiration.contains_key(*cold))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .map(|cold| member(cold, None))
+        .collect();
+
     CommitteeSnapshot {
-        members: ls
-            .gov
-            .governance
-            .committee_expiration
-            .iter()
-            .map(|(cold, _expiry)| {
-                let is_resigned = resigned_set.contains(cold);
-                let hot_key = ls.gov.governance.committee_hot_keys.get(cold);
-
-                // Determine hot credential authorization status:
-                // 0 = MemberAuthorized (has hot key), 1 = MemberNotAuthorized, 2 = Resigned
-                let hot_status = if is_resigned {
-                    2
-                } else if hot_key.is_some() {
-                    0
-                } else {
-                    1 // MemberNotAuthorized: in expiration map but no hot key
-                };
-
-                CommitteeMemberSnapshot {
-                    // Committee cold/hot credentials are stored as Hash32 (padded from
-                    // 28-byte Blake2b-224 hashes). Truncate to 28 bytes for N2C wire format.
-                    cold_credential: hash32_padded_to_28_bytes(cold),
-                    // Use the script_committee_credentials set to correctly distinguish
-                    // key credentials (0) from script credentials (1).
-                    cold_credential_type: ls
-                        .gov
-                        .governance
-                        .script_committee_credentials
-                        .contains(cold) as u8,
-                    hot_status,
-                    hot_credential: match hot_key {
-                        Some(hk) if !is_resigned => Some(hash32_padded_to_28_bytes(hk)),
-                        _ => None,
-                    },
-                    // Hot credential type: 0=KeyHash, 1=ScriptHash.
-                    // Resolved by probing script_committee_hot_credentials with the current
-                    // hot key hash.  The set is keyed by hot credential hash so that
-                    // re-authorization with a different hot key is handled naturally: the
-                    // new hot key either is or is not in the script set independently of
-                    // any prior authorization for the same cold key.
-                    hot_credential_type: match hot_key {
-                        Some(hk) if !is_resigned => ls
-                            .gov
-                            .governance
-                            .script_committee_hot_credentials
-                            .contains(hk) as u8,
-                        _ => 0,
-                    },
-                    // MemberStatus: 0=Active, 1=Expired, 2=Unrecognized.
-                    // Expiry is inclusive — member is active through their
-                    // expiry epoch (matches `expire_committee_members` and
-                    // ratification's `currentEpoch > validUntil` rule).
-                    // Unrecognized doesn't apply here because we iterate the
-                    // canonical committee_expiration map.
-                    member_status: if ls.epoch.0 > _expiry.0 { 1 } else { 0 },
-                    expiry_epoch: Some(_expiry.0),
-                }
-            })
-            .collect(),
-        threshold: ls
-            .gov
-            .governance
+        members,
+        state_only,
+        threshold: gov
             .committee_threshold
             .as_ref()
             .map(|r| (r.numerator, r.denominator))
@@ -2517,6 +2534,232 @@ mod tests {
             ],
         );
         assert_eq!(wire_hot_credential(&ls), (2, None));
+    }
+
+    // ─── GetCommitteeMembersState: credentials only the committee state knows ───
+    //
+    // `queryCommitteeMembersState` (cardano-ledger rev 95b369053fd3,
+    // `Api/State/Query.hs` L315-347) takes `Set.unions [keysSet comMembers, keysSet
+    // comStateMembers, keysSet nextComMembers]` when the status filter is empty or names
+    // `Unrecognized`. GOVCERT (`Conway/Rules/GovCert.hs` L196-205) lets a credential that is only
+    // a potential member of a pending `UpdateCommittee` authorise a hot key, so the committee
+    // state can hold a credential the live committee does not.
+
+    /// One decoded row of a `GetCommitteeMembersState` reply.
+    #[derive(Debug, PartialEq)]
+    struct MemberRow {
+        cold: (u8, Vec<u8>),
+        hot_status: u32,
+        hot: Option<(u8, Vec<u8>)>,
+        member_status: u8,
+        expiry: Option<u64>,
+        next_change: u32,
+    }
+
+    /// Answer `GetCommitteeMembersState` for `ls` through the real handler and the real encoder.
+    /// `hot` and `statuses` are the request's filter sets; `next` is the post-ratification
+    /// committee.
+    fn committee_members_reply(
+        ls: &LedgerState,
+        hot: &[(u8, [u8; 28])],
+        statuses: &[u8],
+        next: crate::node::n2c_query::types::NextCommittee,
+    ) -> Vec<MemberRow> {
+        use crate::node::n2c_query::encoding::{encode_query_result, strip_wrappers_for_test};
+        use crate::node::n2c_query::governance::handle_committee_state;
+        use crate::node::n2c_query::{NodeStateSnapshot, QueryResult};
+
+        // The request body after `[27`: three `Set`s, each `tag(258)` + definite array.
+        let mut req = Vec::new();
+        let mut enc = minicbor::Encoder::new(&mut req);
+        enc.tag(minicbor::data::Tag::new(258)).unwrap();
+        enc.array(0).unwrap(); // cold credentials
+        enc.tag(minicbor::data::Tag::new(258)).unwrap();
+        enc.array(hot.len() as u64).unwrap();
+        for (ty, h) in hot {
+            enc.array(2).unwrap().u8(*ty).unwrap().bytes(h).unwrap();
+        }
+        enc.tag(minicbor::data::Tag::new(258)).unwrap();
+        enc.array(statuses.len() as u64).unwrap();
+        for st in statuses {
+            enc.u8(*st).unwrap();
+        }
+
+        let state = NodeStateSnapshot {
+            committee: build_committee_snapshot(ls),
+            ..NodeStateSnapshot::default()
+        };
+        let QueryResult::CommitteeState(committee, _, filter) =
+            handle_committee_state(&state, &mut minicbor::Decoder::new(&req))
+        else {
+            panic!("expected CommitteeState");
+        };
+        let encoded = encode_query_result(&QueryResult::CommitteeState(committee, next, filter));
+        let inner = strip_wrappers_for_test(&encoded);
+        let mut dec = minicbor::Decoder::new(&inner);
+        assert_eq!(dec.array().unwrap(), Some(3));
+        let mut rows = Vec::new();
+        let n = dec
+            .map()
+            .unwrap()
+            .expect("a map of 23 or fewer is definite");
+        for _ in 0..n {
+            assert_eq!(dec.array().unwrap(), Some(2));
+            let cold = (dec.u8().unwrap(), dec.bytes().unwrap().to_vec());
+            assert_eq!(dec.array().unwrap(), Some(4));
+            let len = dec.array().unwrap().unwrap();
+            let hot_status = dec.u32().unwrap();
+            let hot = if hot_status == 0 {
+                assert_eq!(len, 2);
+                dec.array().unwrap();
+                Some((dec.u8().unwrap(), dec.bytes().unwrap().to_vec()))
+            } else {
+                if hot_status == 2 {
+                    dec.skip().unwrap(); // Maybe Anchor
+                }
+                None
+            };
+            let member_status = dec.u8().unwrap();
+            let expiry = match dec.array().unwrap() {
+                Some(0) => None,
+                Some(1) => Some(dec.u64().unwrap()),
+                other => panic!("Maybe EpochNo: {other:?}"),
+            };
+            let nlen = dec.array().unwrap().unwrap();
+            let next_change = dec.u32().unwrap();
+            if next_change == 4 {
+                assert_eq!(nlen, 2);
+                dec.u64().unwrap();
+            }
+            rows.push(MemberRow {
+                cold,
+                hot_status,
+                hot,
+                member_status,
+                expiry,
+                next_change,
+            });
+        }
+        rows
+    }
+
+    /// A cold credential that is NOT in the live committee but authorised a hot key (a potential
+    /// member of a pending `UpdateCommittee`) is a row of the reply: `MemberAuthorized`,
+    /// `Unrecognized`, no expiration, and `ToBeRemoved` (it is in no next committee). Before, the
+    /// reply only had the live committee's rows.
+    #[test]
+    fn committee_members_state_reports_a_hot_key_authorised_non_member() {
+        use dugite_primitives::transaction::Certificate;
+        let member = Credential::VerificationKey(Hash28::from_bytes([0xC0; 28]));
+        let outsider = Credential::VerificationKey(Hash28::from_bytes([0xD0; 28]));
+        let hot = Credential::VerificationKey(Hash28::from_bytes([0xBB; 28]));
+        let mut ls = committee_ledger_with_member(&member);
+        apply_committee_certs(
+            &mut ls,
+            vec![Certificate::CommitteeHotAuth {
+                cold_credential: outsider,
+                hot_credential: hot,
+            }],
+        );
+        let rows = committee_members_reply(&ls, &[], &[], Some(next_with(&[(0, [0xC0; 28], 500)])));
+        assert_eq!(
+            rows,
+            vec![
+                MemberRow {
+                    cold: (0, vec![0xC0; 28]),
+                    hot_status: 1,
+                    hot: None,
+                    member_status: 0,
+                    expiry: Some(500),
+                    next_change: 2, // NoChangeExpected
+                },
+                MemberRow {
+                    cold: (0, vec![0xD0; 28]),
+                    hot_status: 0,
+                    hot: Some((0, vec![0xBB; 28])),
+                    member_status: 2, // Unrecognized
+                    expiry: None,
+                    next_change: 1, // ToBeRemoved
+                },
+            ]
+        );
+    }
+
+    /// The reported symptom: a hot-key filter naming the outsider's hot key returned no row.
+    #[test]
+    fn committee_members_state_hot_filter_finds_a_non_member() {
+        use dugite_primitives::transaction::Certificate;
+        let member = Credential::VerificationKey(Hash28::from_bytes([0xC0; 28]));
+        let outsider = Credential::VerificationKey(Hash28::from_bytes([0xD0; 28]));
+        let hot = Credential::VerificationKey(Hash28::from_bytes([0xBB; 28]));
+        let mut ls = committee_ledger_with_member(&member);
+        apply_committee_certs(
+            &mut ls,
+            vec![Certificate::CommitteeHotAuth {
+                cold_credential: outsider,
+                hot_credential: hot,
+            }],
+        );
+        let next = Some(next_with(&[(0, [0xC0; 28], 500)]));
+        let rows = committee_members_reply(&ls, &[(0, [0xBB; 28])], &[], next.clone());
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].cold, (0, vec![0xD0; 28]));
+
+        // `Unrecognized` in the status filter keeps the union; any other status set narrows the
+        // candidates to `comMembers` (L328-336), so the outsider drops out.
+        let rows = committee_members_reply(&ls, &[(0, [0xBB; 28])], &[2], next.clone());
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        let rows = committee_members_reply(&ls, &[], &[0, 1], next);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].cold, (0, vec![0xC0; 28]));
+    }
+
+    /// A resignation recorded for a non-member is a row too (`MemberResigned`), and one the
+    /// post-ratification committee seats is `ToBeEnacted` (`not inCurrent && inNext`).
+    #[test]
+    fn committee_members_state_reports_a_resigned_non_member_and_to_be_enacted() {
+        use dugite_primitives::transaction::Certificate;
+        let member = Credential::VerificationKey(Hash28::from_bytes([0xC0; 28]));
+        let outsider = Credential::VerificationKey(Hash28::from_bytes([0xD0; 28]));
+        let mut ls = committee_ledger_with_member(&member);
+        apply_committee_certs(
+            &mut ls,
+            vec![Certificate::CommitteeColdResign {
+                cold_credential: outsider,
+                anchor: None,
+            }],
+        );
+        let rows = committee_members_reply(&ls, &[], &[], None);
+        let outsider_row = rows.iter().find(|r| r.cold.1 == vec![0xD0; 28]).unwrap();
+        assert_eq!(outsider_row.hot_status, 2);
+        assert_eq!(outsider_row.member_status, 2);
+        assert_eq!(outsider_row.expiry, None);
+        assert_eq!(
+            outsider_row.next_change, 1,
+            "no next committee: ToBeRemoved"
+        );
+
+        let rows = committee_members_reply(
+            &ls,
+            &[],
+            &[],
+            Some(next_with(&[(0, [0xC0; 28], 500), (0, [0xD0; 28], 600)])),
+        );
+        assert_eq!(rows.len(), 2, "no row is listed twice: {rows:?}");
+        let outsider_row = rows.iter().find(|r| r.cold.1 == vec![0xD0; 28]).unwrap();
+        assert_eq!(outsider_row.next_change, 0, "ToBeEnacted");
+    }
+
+    fn next_with(
+        members: &[(u8, [u8; 28], u64)],
+    ) -> crate::node::n2c_query::types::NextCommitteeData {
+        crate::node::n2c_query::types::NextCommitteeData {
+            members: members
+                .iter()
+                .map(|(t, h, e)| ((*t, h.to_vec()), *e))
+                .collect(),
+            threshold: (2, 3),
+        }
     }
 
     // ─── float_to_rational ───────────────────────────────────────────────────

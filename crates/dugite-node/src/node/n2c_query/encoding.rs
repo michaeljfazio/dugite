@@ -1834,6 +1834,7 @@ fn encode_committee_state(
     let live_keys: std::collections::BTreeSet<(u8, Vec<u8>)> = committee
         .members
         .iter()
+        .chain(committee.state_only.iter())
         .map(|m| (m.cold_credential_type, m.cold_credential.clone()))
         .collect();
     let incoming: Vec<(u8, Vec<u8>)> = next_members
@@ -1852,18 +1853,31 @@ fn encode_committee_state(
     // indefinite above 23 members.
     // One `Map`, so one order: live and incoming members interleave by
     // `Credential`'s ledger order (script credentials first), not live-then-new.
-    let mut rows: Vec<(
+    //
+    // Three sources, `Set.unions [keysSet comMembers, keysSet comStateMembers, keysSet
+    // nextComMembers]`: the live committee, committee-state entries of credentials outside it
+    // (`state_only`), and credentials only the post-ratification committee names (`incoming`).
+    // The `bool` is `Map.member cold comMembers`.
+    /// `(cold type, cold hash, Some((member, Map.member cold comMembers)))`, `None` for a
+    /// credential only the post-ratification committee names.
+    type Row<'a> = (
         u8,
-        &[u8],
-        Option<&crate::node::n2c_query::types::CommitteeMemberSnapshot>,
-    )> = committee
+        &'a [u8],
+        Option<(
+            &'a crate::node::n2c_query::types::CommitteeMemberSnapshot,
+            bool,
+        )>,
+    );
+    let mut rows: Vec<Row<'_>> = committee
         .members
         .iter()
-        .map(|m| {
+        .map(|m| (true, m))
+        .chain(committee.state_only.iter().map(|m| (false, m)))
+        .map(|(in_committee, m)| {
             (
                 m.cold_credential_type,
                 m.cold_credential.as_slice(),
-                Some(m),
+                Some((m, in_committee)),
             )
         })
         .chain(incoming.iter().map(|k| (k.0, k.1.as_slice(), None)))
@@ -1871,7 +1885,7 @@ fn encode_committee_state(
     rows.sort_by(|a, b| cmp_ledger_credential_parts(a.0, a.1, b.0, b.1));
     // `queryCommitteeMembersState`'s three filters (an empty set selects all).
     rows.retain(|(row_type, row_hash, row_member)| match row_member {
-        Some(m) => filter.admits(
+        Some((m, in_committee)) => filter.admits(
             (*row_type, row_hash),
             // Only an authorised member has a hot credential
             // (`CommitteeHotCredential`); resigned / not-authorised do not.
@@ -1883,14 +1897,14 @@ fn encode_committee_state(
                 })
                 .flatten(),
             m.member_status,
-            true,
+            *in_committee,
         ),
         // In the post-ratification committee only: status `Unrecognized`, no hot key.
         None => filter.admits((*row_type, row_hash), None, 2, false),
     });
     let members_indef = open_variable_map(enc, rows.len());
     for (inc_type, inc_hash, row_member) in rows {
-        if let Some(member) = row_member {
+        if let Some((member, _)) = row_member {
             // Key: Credential [type, hash(28)]
             enc.array(2).ok();
             enc.u8(member.cold_credential_type).ok();
@@ -1953,6 +1967,12 @@ fn encode_committee_state(
                 let expiring_current = lookup_current == Some(current_epoch);
                 let expiring_next = lookup_next == Some(current_epoch);
                 match (lookup_current, lookup_next) {
+                    // `not inCurrent && inNext`: a committee-state entry for a credential the
+                    // ratification pass is about to seat.
+                    (None, Some(_)) => {
+                        enc.array(1).ok();
+                        enc.u32(0).ok(); // ToBeEnacted
+                    }
                     // `not inNext` — includes the SNothing case (NoConfidence),
                     // where every sitting member is on its way out.
                     (_, None) => {
@@ -4591,6 +4611,7 @@ mod tests {
             ..GovStateSnapshot::default()
         };
         let committee = CommitteeSnapshot {
+            state_only: vec![],
             members: vec![CommitteeMemberSnapshot {
                 cold_credential: vec![0xAAu8; 28],
                 cold_credential_type: 0,
@@ -6701,6 +6722,7 @@ mod tests {
     #[test]
     fn test_committee_state_cold_credential_is_28_bytes() {
         let snapshot = CommitteeSnapshot {
+            state_only: vec![],
             members: vec![CommitteeMemberSnapshot {
                 cold_credential: vec![0x44; 28],
                 cold_credential_type: 0,
@@ -6740,6 +6762,7 @@ mod tests {
     #[test]
     fn test_committee_state_hot_credential_is_28_bytes() {
         let snapshot = CommitteeSnapshot {
+            state_only: vec![],
             members: vec![CommitteeMemberSnapshot {
                 cold_credential: vec![0x66; 28],
                 cold_credential_type: 0,
@@ -6841,6 +6864,7 @@ mod tests {
         }
 
         let live = CommitteeSnapshot {
+            state_only: vec![],
             members: vec![
                 member(0xA1, 500),           // stays, untouched      -> NoChangeExpected
                 member(0xA2, 500),           // removed               -> ToBeRemoved
@@ -6942,6 +6966,7 @@ mod tests {
         use crate::node::n2c_query::types::CommitteeMemberSnapshot;
 
         let live = CommitteeSnapshot {
+            state_only: vec![],
             members: vec![CommitteeMemberSnapshot {
                 cold_credential: vec![0xC1; 28],
                 cold_credential_type: 0,
@@ -9264,6 +9289,7 @@ mod map_encoding_threshold_tests {
             };
             let reply = encode_query_result(&QueryResult::CommitteeState(
                 CommitteeSnapshot {
+                    state_only: vec![],
                     members: live,
                     threshold: Some((2, 3)),
                     current_epoch: 100,
@@ -9287,6 +9313,7 @@ mod map_encoding_threshold_tests {
         for n in SIZES {
             let reply = encode_query_result(&QueryResult::GovState(Box::new(GovStateSnapshot {
                 committee: CommitteeSnapshot {
+                    state_only: vec![],
                     members: descending(n).map(member).collect(),
                     threshold: Some((2, 3)),
                     current_epoch: 100,
@@ -10274,6 +10301,7 @@ mod ledger_order_tests {
         };
         // Live: key 0x01, key 0x03. Incoming: script 0x02, key 0x02.
         let committee = CommitteeSnapshot {
+            state_only: vec![],
             members: vec![member(0, 0x01), member(0, 0x03)],
             threshold: Some((2, 3)),
             current_epoch: 100,

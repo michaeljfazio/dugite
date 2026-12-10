@@ -1336,7 +1336,14 @@ pub struct StakeAddressSnapshot {
 ///   [2] EpochNo -- current epoch
 #[derive(Debug, Clone, Default)]
 pub struct CommitteeSnapshot {
+    /// The live committee (`comMembers`).
     pub members: Vec<CommitteeMemberSnapshot>,
+    /// Committee-state entries (`comStateMembers`) for credentials that are NOT in the live
+    /// committee: a hot key authorised, or a resignation recorded, by a potential member of a
+    /// pending `UpdateCommittee`. `queryCommitteeMembersState` reports them with status
+    /// `Unrecognized` and no expiration. Never part of the committee itself: nothing that
+    /// derives the committee (`committee_after_enacted`, `GetGovState`) reads this.
+    pub state_only: Vec<CommitteeMemberSnapshot>,
     /// Quorum threshold (numerator, denominator)
     pub threshold: Option<(u64, u64)>,
     /// Current epoch
