@@ -1113,8 +1113,8 @@ pub struct NodeArgs {
     pub liveness_threshold_secs: u64,
     /// Maximum number of transactions in the mempool
     pub mempool_max_tx: usize,
-    /// Maximum mempool size in bytes
-    pub mempool_max_bytes: usize,
+    /// `MempoolCapacityBytesOverride`: `None` is 2 blocks' worth (Haskell's default)
+    pub mempool_max_bytes: Option<u32>,
     /// Maximum snapshots to retain on disk
     pub snapshot_max_retained: usize,
     /// Minimum blocks between bulk-sync snapshots
@@ -3123,9 +3123,11 @@ impl Node {
 
         let mempool = Arc::new(Mempool::new(MempoolConfig {
             max_transactions: args.mempool_max_tx,
-            max_bytes: args.mempool_max_bytes,
             ..MempoolConfig::default()
         }));
+        // `--mempool-max-bytes` is cardano-node's `MempoolCapacityBytesOverride`; the capacity
+        // itself is set from the ledger's protocol parameters (`refresh_mempool_capacity`).
+        mempool.set_capacity_override(args.mempool_max_bytes);
 
         let socket_path = args.socket_path.clone();
         let listen_addr: std::net::SocketAddr =
@@ -4575,6 +4577,9 @@ impl Node {
                 // tx can be admitted yet.
                 safe_zone_horizon_slot: None,
             });
+        // The mempool's capacity follows the ledger the node starts from (snapshot, import and
+        // startup replay are behind us), before any client or peer can submit.
+        self.refresh_mempool_capacity().await;
         let n2c_tx_validator = Arc::new(serve::LedgerTxValidator {
             ledger: self.ledger_state.clone(),
             slot_config: n2c_slot_config,
@@ -10319,6 +10324,8 @@ impl Node {
         // era history up to the ledger, whether or not a transition was pending
         // (#1238).
         self.reconcile_era_history_with_ledger().await;
+        // ... and the mempool's capacity up to the ledger's protocol parameters.
+        self.refresh_mempool_capacity().await;
 
         // 1. Metrics — gauge updates that drive Prometheus + the tip_age timer.
         self.metrics.set_block_number(block_number.0);
@@ -10710,11 +10717,19 @@ impl Node {
             // can send MsgRejectTx if the mempool fails to admit the transaction
             // after successful Phase-1/Phase-2 validation. This prevents the
             // protocol violation of sending MsgAcceptTx for an un-admitted tx.
-            let on_accepted = |era_id: u16, tx_bytes: Vec<u8>| -> Result<(), String> {
+            let on_accepted = |era_id: u16,
+                               tx_bytes: Vec<u8>,
+                               charge: dugite_network::MempoolCharge|
+             -> Result<(), dugite_network::TxValidationError> {
                 // Admit EXACTLY the object the validator judged: the tx decoded in the era
                 // `matchTx` applies it in (see `serve::admit_n2c_tx`).
-                let admitted =
-                    serve::admit_n2c_tx(lts_validator.as_ref(), &lts_mempool, era_id, &tx_bytes);
+                let admitted = serve::admit_n2c_tx(
+                    lts_validator.as_ref(),
+                    &lts_mempool,
+                    era_id,
+                    &tx_bytes,
+                    charge,
+                );
                 match admitted {
                     Ok(tx_hash) => {
                         debug!("N2C tx accepted, added to mempool: {}", tx_hash);
@@ -10727,7 +10742,7 @@ impl Node {
                         Ok(())
                     }
                     Err(e) => {
-                        debug!("N2C tx accepted but mempool admission failed: {e}");
+                        debug!("N2C tx accepted but mempool admission failed: {e:?}");
                         Err(e)
                     }
                 }
@@ -13582,6 +13597,8 @@ mod ledger_anchor_tests;
 mod ledger_behind_watchdog_tests;
 #[cfg(test)]
 mod ledger_seq_undo_tests;
+#[cfg(test)]
+mod mempool_capacity_tests;
 #[cfg(test)]
 mod opcert_startup_tests;
 #[cfg(test)]

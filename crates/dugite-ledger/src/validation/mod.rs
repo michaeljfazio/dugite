@@ -52,8 +52,9 @@ pub(crate) use scripts::script_ref_byte_size;
 #[allow(unused_imports)]
 pub(crate) use scripts::MAX_REF_SCRIPT_SIZE_TIER_CAP;
 // Re-exported for use by the block-application layer (per-transaction 200 KiB
-// ref script size check — Haskell's `ppMaxRefScriptSizePerTxG` enforcement).
-pub(crate) use scripts::calculate_ref_script_size;
+// ref script size check — Haskell's `ppMaxRefScriptSizePerTxG` enforcement), and
+// by the mempool for its reference-script measure (`txMeasureRefScripts`).
+pub use scripts::calculate_ref_script_size;
 // Re-exported for use by plutus.rs (V3 non-Unit return value check): maps
 // script hashes to their language version so the evaluator can apply the
 // correct success predicate per-result.

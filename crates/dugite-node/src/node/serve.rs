@@ -7,8 +7,8 @@ use tokio::sync::RwLock;
 
 use dugite_ledger::LedgerState;
 use dugite_network::{
-    BlockProvider, TipInfo, TxValidationError, TxValidator, UtxoQueryProvider, UtxoSnapshot,
-    UtxoViewPoint,
+    BlockProvider, MempoolCharge, TipInfo, TxValidationError, TxValidator, UtxoQueryProvider,
+    UtxoSnapshot, UtxoViewPoint,
 };
 use dugite_storage::ChainDB;
 
@@ -705,20 +705,45 @@ pub(crate) fn rematch_mempool_to_ledger_era(
 /// tagged era's rules, which can differ (the `era` it records, which drives how it is
 /// re-encoded, and every field only one of the two decoders reads): it is what is relayed and
 /// forged. The tx id and the size both come from the same `tx_bytes` and the matched decode.
-/// Returns the tx id.
+/// The tx is charged its full mempool measure: its bytes and redeemers, and the `charge`
+/// [`TxValidator::validate_tx_for_mempool`] measured. Returns the tx id.
 pub(crate) fn admit_n2c_tx(
     validator: &dyn TxValidator,
     mempool: &dugite_mempool::Mempool,
     tagged_era: u16,
     tx_bytes: &[u8],
-) -> Result<dugite_primitives::hash::Hash32, String> {
+    charge: MempoolCharge,
+) -> Result<dugite_primitives::hash::Hash32, TxValidationError> {
     let ledger_era = validator.ledger_era_id().unwrap_or(tagged_era);
-    let (_, tx) = match_tx(tagged_era, ledger_era, tx_bytes).map_err(|e| format!("{e:?}"))?;
+    let (_, tx) = match_tx(tagged_era, ledger_era, tx_bytes)
+        .map_err(|e| TxValidationError::Other(format!("{e:?}")))?;
     let tx_hash = tx.hash;
     mempool
-        .add_tx(tx_hash, tx, tx_bytes.len())
+        .add_tx_measured(
+            tx_hash,
+            tx,
+            tx_bytes.len(),
+            charge.ref_scripts_bytes,
+            dugite_mempool::TxOrigin::Local,
+        )
         .map(|_| tx_hash)
-        .map_err(|e| e.to_string())
+        .map_err(|e| mempool_add_refusal(&e))
+}
+
+/// The rejection a local client gets when the mempool refuses a tx the ledger accepted.
+///
+/// No room: [`dugite_network::MEMPOOL_FULL_TEXT`] (see there; cardano-node would block). Any
+/// other refusal keeps the generic `ConwayMempoolFailure` it was sent with before.
+pub(crate) fn mempool_add_refusal(e: &dugite_mempool::MempoolError) -> TxValidationError {
+    use dugite_mempool::MempoolError;
+    match e {
+        MempoolError::Full { .. }
+        | MempoolError::TooLarge { .. }
+        | MempoolError::InsufficientPriority => TxValidationError::ConwayMempoolFailure {
+            text: dugite_network::MEMPOOL_FULL_TEXT.to_string(),
+        },
+        other => TxValidationError::Other(other.to_string()),
+    }
 }
 
 impl TxValidator for LedgerTxValidator {
@@ -729,6 +754,27 @@ impl TxValidator for LedgerTxValidator {
     }
 
     fn validate_tx(&self, era_id: u16, tx_bytes: &[u8]) -> Result<(), TxValidationError> {
+        self.validate(era_id, tx_bytes, false).map(|_| ())
+    }
+
+    fn validate_tx_for_mempool(
+        &self,
+        era_id: u16,
+        tx_bytes: &[u8],
+    ) -> Result<MempoolCharge, TxValidationError> {
+        self.validate(era_id, tx_bytes, true)
+    }
+}
+
+impl LedgerTxValidator {
+    /// `validate_tx`, and with `for_mempool` the mempool admission `validate_tx_for_mempool`:
+    /// the tx's measure and the mempool's capacity are judged first, in `pureTryAddTx`'s order.
+    fn validate(
+        &self,
+        era_id: u16,
+        tx_bytes: &[u8],
+        for_mempool: bool,
+    ) -> Result<MempoolCharge, TxValidationError> {
         // `matchTx` (ouroboros-consensus release-5.4.0.1 `HardFork/Combinator/Mempool.hs`
         // L497 `applyHelper`, `InjectTxs.hs` L215-247): the `GenTx` is first decoded by the era
         // its `[era, tag24(tx)]` envelope names (`dispatchDecoder`; a failure there, an unknown
@@ -849,6 +895,52 @@ impl TxValidator for LedgerTxValidator {
         });
 
         let pv_major = ledger.epochs.protocol_params.protocol_version_major;
+
+        // The mempool's own guards, before the ledger sees the tx (ouroboros-consensus
+        // release-5.4.0.1 `Mempool/Update.hs`): `txMeasurePhase1` (L209-226: a tx over
+        // `maxTxSize` or `maxTxExUnits` is rejected with that one error), the capacity for that
+        // measure (L227-236), `txMeasurePhase2` (L348-369: reference-script bytes over the
+        // per-tx limit, the one error), the capacity for the full measure (L383-425), and only
+        // then `validateNewTransaction` (L431). Where Haskell blocks for room, dugite refuses.
+        let mut charge = MempoolCharge::default();
+        if let (true, Some(mempool)) = (for_mempool, self.mempool.as_ref()) {
+            let pp = &ledger.epochs.protocol_params;
+            let reject_one = |e: dugite_ledger::validation::ValidationError| {
+                self.metrics
+                    .transactions_rejected
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                dugite_tx_admission::rejection_from_validation_errors(
+                    vec![e],
+                    &tx,
+                    &utxo_view,
+                    pv_major,
+                )
+            };
+            let no_room = |e: dugite_mempool::MempoolError| {
+                tracing::debug!(tx_hash = %tx.hash, reason = %e, "tx refused: mempool full");
+                self.metrics
+                    .transactions_rejected
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                mempool_add_refusal(&e)
+            };
+            let phase1 = dugite_mempool::capacity::measure_phase1(&tx, tx_size, pp, ledger_era)
+                .map_err(reject_one)?;
+            mempool
+                .check_capacity(&phase1, tx.body.fee, tx_bytes.len())
+                .map_err(no_room)?;
+            let ref_scripts_bytes =
+                dugite_mempool::capacity::measure_ref_scripts(&tx, &utxo_view, pp, ledger_era)
+                    .map_err(reject_one)?;
+            let full = dugite_mempool::TxMeasure {
+                ref_scripts_bytes,
+                ..phase1
+            };
+            mempool
+                .check_capacity(&full, tx.body.fee, tx_bytes.len())
+                .map_err(no_room)?;
+            charge.ref_scripts_bytes = ref_scripts_bytes;
+        }
+
         // The MEMPOOL rule's own refusal (below PV 11): submission and mempool
         // revalidation only, never block apply, which does not go through this function.
         let mempool_refusal =
@@ -875,7 +967,7 @@ impl TxValidator for LedgerTxValidator {
             dugite_tx_admission::rejection_from_validation_errors(errors, &tx, &utxo_view, pv_major)
         });
         match (mempool_refusal, verdict) {
-            (None, verdict) => verdict,
+            (None, verdict) => verdict.map(|()| charge),
             // `trans LEDGER` still runs after the MEMPOOL failure, so its failures follow.
             (Some(refusal), Ok(())) => {
                 self.metrics

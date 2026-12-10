@@ -446,7 +446,24 @@ impl Node {
         let rolled_back = self.handle_rollback_inner(rollback_point).await;
         // The re-apply after a rollback can cross era transitions (#1238).
         self.reconcile_era_history_with_ledger().await;
+        // A rollback across a protocol-parameter change changes the mempool's capacity.
+        self.refresh_mempool_capacity().await;
         rolled_back
+    }
+
+    /// Set the mempool's capacity from the ledger's protocol parameters and era
+    /// (`computeMempoolCapacity`, which Haskell evaluates on every ledger state the mempool
+    /// syncs with). Called at startup and after every block applied and every rollback. The
+    /// era history and the ledger are read one after the other, never nested.
+    ///
+    /// Haskell computes it on the ledger state TICKED to the next slot; dugite reads the
+    /// ledger at its tip, so a parameter change that takes effect at an epoch boundary is seen
+    /// at the first block of the new epoch, not from the last slot of the old one.
+    pub(crate) async fn refresh_mempool_capacity(&self) {
+        let era = self.era_history.read().await.current_era();
+        let ls = self.ledger_state.read().await;
+        self.mempool
+            .update_capacity_from_params(&ls.epochs.protocol_params, era);
     }
 
     /// Bring the HFC era history up to the ledger: record every era the ledger
@@ -1464,7 +1481,10 @@ impl Node {
         let pending_txs = self.mempool.drain_all();
         let pending_count = pending_txs.len();
         if pending_count > 0 {
+            // Re-admit against the rolled-back ledger's capacity.
+            self.refresh_mempool_capacity().await;
             let ledger = self.ledger_state.read().await;
+            let ledger_era = self.era_history.read().await.current_era();
             let current_slot = ledger.tip.point.slot().map(|s| s.0).unwrap_or(0);
             // Inject the live safe-zone horizon into the SlotConfig so the
             // post-rollback re-admission path also rejects past-horizon
@@ -1523,8 +1543,19 @@ impl Node {
                 {
                     let hash = tx.hash;
                     let size = tx.raw_cbor.as_ref().map(|b| b.len()).unwrap_or(0);
-                    let fee = tx.body.fee;
-                    let _ = self.mempool.add_tx_with_fee(hash, tx, size, fee);
+                    // Charged its full measure, as on submission.
+                    let ref_scripts_bytes = dugite_mempool::capacity::ref_scripts_bytes(
+                        &tx,
+                        &ledger.utxo.utxo_set,
+                        ledger_era,
+                    );
+                    let _ = self.mempool.add_tx_measured(
+                        hash,
+                        tx,
+                        size,
+                        ref_scripts_bytes,
+                        dugite_mempool::TxOrigin::Local,
+                    );
                     revalidated += 1;
                 } else {
                     evicted += 1;
