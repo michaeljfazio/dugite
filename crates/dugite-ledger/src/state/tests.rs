@@ -20569,6 +20569,113 @@ fn a_snapshot_inside_the_pulsing_window_restores_nes_ru() {
     }
 }
 
+/// #1610: `maxLovelaceSupply` is genesis config, not snapshot content (decoding
+/// leaves mainnet's). A rollback that adopts a snapshot taken before the mark
+/// must freeze the next pulser from the CONFIGURED supply: `startStep`'s
+/// `totalStake` is `maxSupply - reserves`, sigma's denominator, which is on the
+/// wire as every pool's `poolRelativeStake`.
+#[test]
+fn a_snapshot_adopted_before_the_mark_freezes_the_pulser_from_the_configured_supply() {
+    let fresh = || {
+        let mut s = ledger_with_a_pulser_to_run();
+        // Not mainnet's, so the decoded default is observably wrong.
+        s.max_lovelace_supply = 40_000_000_000_000_000;
+        s
+    };
+    let slots = [10u64, 45, 50];
+    let mut live = fresh();
+    let forward = run_through_the_pulsing_window(&mut live, &slots);
+
+    let mut node = fresh();
+    let _ = run_through_the_pulsing_window(&mut node, &slots[..1]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("before-the-mark.bin");
+    node.save_snapshot(&path).unwrap();
+    let loaded = LedgerState::load_snapshot(&path).unwrap();
+    assert_ne!(
+        loaded.max_lovelace_supply, node.max_lovelace_supply,
+        "control: the supply is config, not snapshot content"
+    );
+    assert!(node.adopt_snapshot_with_utxo_store(loaded).unwrap());
+    for (b, want) in &forward[1..] {
+        node.apply_block(b, BlockValidationMode::ApplyOnly).unwrap();
+        assert_eq!(
+            &nes_ru_of(&node),
+            want,
+            "block at slot {} after the snapshot",
+            b.slot().0
+        );
+    }
+    assert_eq!(node.epochs.rupd_monetary, live.epochs.rupd_monetary);
+}
+
+/// #1610: the pulser's position starts again at 0 for every epoch's pulser. A
+/// count carried over from epoch N would make a fold restored in epoch N+1
+/// replay epoch N's pulses on top of its own and report a pulser cardano-node
+/// never held. Epoch 0 drains its pulser (three pulses); epoch 1 rolls back
+/// after its first pulse.
+#[test]
+fn a_rollback_in_the_next_epochs_pulsing_window_restores_that_epochs_pulser() {
+    let mut state = ledger_with_a_pulser_to_run();
+    // Epoch 1's go snapshot is epoch 0's set: give it the same delegators.
+    state.epochs.snapshots.set = state.epochs.snapshots.go.clone();
+    // Epoch 0: 45 freezes, 50/55/60 pulse (drained), 65 completes.
+    // Epoch 1: 110 crosses the boundary, 145 freezes, 150 and 155 pulse.
+    let slots = [10u64, 45, 50, 55, 60, 65, 110, 145, 150, 155];
+    let mut seq = None;
+    let mut forward = Vec::new();
+    let mut prev = Hash32::ZERO;
+    for (i, slot) in slots.iter().enumerate() {
+        let b = make_test_block(*slot, i as u64 + 1, prev, vec![]);
+        prev = *b.hash();
+        let d = state
+            .apply_block_with_delta(&b, BlockValidationMode::ApplyOnly)
+            .unwrap();
+        match seq.as_mut() {
+            None => {
+                seq = Some(crate::ledger_seq::LedgerSeq::with_defaults(
+                    state.clone_without_utxos(),
+                    1000,
+                ))
+            }
+            Some(seq) => seq.push(d),
+        }
+        forward.push((b, nes_ru_of(&state)));
+    }
+    let mut seq = seq.unwrap();
+    assert_eq!(
+        state.epoch,
+        EpochNo(1),
+        "control: the chain crossed a boundary"
+    );
+    assert!(
+        forward[5].1.starts_with("Complete"),
+        "control: {}",
+        forward[5].1
+    );
+    assert!(
+        forward[8].1.starts_with("Pulsing Some"),
+        "control: {}",
+        forward[8].1
+    );
+    assert_ne!(forward[7].1, forward[8].1, "control: epoch 1 pulsed at 150");
+
+    let target = Point::Specific(SlotNo(150), *forward[8].0.hash());
+    state
+        .rollback_via_seq(&mut seq, &target)
+        .expect("the target is in the window");
+    assert_eq!(
+        nes_ru_of(&state),
+        forward[8].1,
+        "nesRu right after the rollback is epoch 1's pulser after one pulse"
+    );
+    let (b, want) = &forward[9];
+    state
+        .apply_block_with_delta(b, BlockValidationMode::ApplyOnly)
+        .unwrap();
+    assert_eq!(&nes_ru_of(&state), want, "re-applied block at slot 155");
+}
+
 /// Byron's PBFT window is not carried across the hard fork
 /// (`translateChainDepStateByronToShelley`): the first non-Byron block clears
 /// it, keeping `k`. The clear is part of that block's delta, so a rollback to

@@ -1039,7 +1039,10 @@ impl LedgerState {
                 self.epochs.rupd_monetary = None;
                 // #1071: the wire mirror moves with the pair above.
                 self.epochs.rupd_snapshot = None;
-                // The consumed pulser's position goes with it.
+                // The consumed pulser's position goes with it, so the next
+                // epoch's pulser starts at 0. This is the ONLY reset: a count
+                // left over from this epoch would make a fold restored in the
+                // next one replay this epoch's pulses on top of its own.
                 self.epochs.rupd_pulses = 0;
             }
         } else if self.era != Era::Byron && self.epochs.protocol_params.protocol_version_major >= 9
@@ -1114,8 +1117,10 @@ impl LedgerState {
                     exact_from_mark: true,
                     ..Default::default()
                 };
-                // `startStep` builds an unpulsed pulser.
-                self.epochs.rupd_pulses = 0;
+                // `startStep` builds an unpulsed pulser: `rupd_pulses` is
+                // already 0, reset with the previous pulser at the boundary
+                // (the only place it is reset; a pulser is only ever created
+                // after one, or on a ledger that has never pulsed).
 
                 // #1071: `nesRu` becomes `SJust (Pulsing snap pulser)` — the
                 // WIRE mirror of the pair set above (see
