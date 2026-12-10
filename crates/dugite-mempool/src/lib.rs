@@ -4645,6 +4645,39 @@ mod tests {
         }
     }
 
+    /// A child with two parents goes when one of them is evicted; the OTHER
+    /// parent, still in the pool and outside the cascade, keeps no edge to it.
+    #[test]
+    fn test_cascaded_child_is_unlinked_from_a_parent_outside_the_cascade() {
+        let mempool = Mempool::new(default_config());
+        let (tx_a, hash_a) = make_tx_with_outputs(&[1_000_000]);
+        mempool.add_tx(hash_a, tx_a, 200).unwrap();
+        let (tx_b, hash_b) = make_tx_with_outputs(&[1_000_000]);
+        mempool.add_tx(hash_b, tx_b, 200).unwrap();
+
+        // The child spends an output of each.
+        let mut child = make_tx_spending_virtual(hash_a, 0);
+        child.body.inputs.push(TransactionInput {
+            transaction_id: hash_b,
+            index: 0,
+        });
+        let child_hash = child.hash;
+        mempool.add_tx(child_hash, child, 200).unwrap();
+        assert!(mempool.dependents.read()[&hash_b].contains(&child_hash));
+
+        mempool.remove_tx_with_reason(&hash_a, MempoolRemoveReason::Evicted);
+        assert!(
+            !mempool.contains(&child_hash),
+            "the child survived parent A"
+        );
+        assert!(mempool.contains(&hash_b), "parent B is outside the cascade");
+        assert_edges_name_only_pooled_txs(&mempool);
+        assert!(
+            !mempool.dependents.read().contains_key(&hash_b),
+            "parent B keeps an entry for its only child, which is gone"
+        );
+    }
+
     /// Multiple outputs: only the unspent virtual outputs should remain after
     /// a child is added (child spends output 0; output 1 is still available).
     #[test]
