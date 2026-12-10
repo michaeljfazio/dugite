@@ -2812,4 +2812,99 @@ mod tests {
             "a network_id=0 body must not fail WrongNetworkInTxBody, got {testnet:?}"
         );
     }
+
+    /// A wrong-amount withdrawal submitted over LocalTxSubmission is rejected as
+    /// `ConwayIncompleteWithdrawals`, Ledger tag 9, never as a CERTS failure.
+    ///
+    /// cardano-ledger rev 95b369053fd3: `Conway/Rules/Certs.hs` L161-166 has ONE constructor,
+    /// `CertFailure` (CERTS tag 1), and `Conway/Rules/Ledger.hs` L254-255 / L397-398 raise
+    /// `ConwayWithdrawalsMissingAccounts` (8) and `ConwayIncompleteWithdrawals` (9) from
+    /// `testIncompleteAndMissingWithdrawals`. A reply that carried the withdrawal as CERTS tag 0
+    /// (`WithdrawalsNotInRewardsCERTS`, an 11.0 shape) is one cardano-cli 11.7 cannot decode
+    /// ("not a valid key: 0"). Drives the real `LedgerTxValidator`, the real conversion and the
+    /// real `ApplyTxErr` encoder.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn validate_tx_refuses_a_wrong_amount_withdrawal_as_ledger_tag_9() {
+        use dugite_primitives::network::NetworkId;
+
+        for pv_major in [10u64, 11] {
+            let mut params = ProtocolParameters::mainnet_defaults();
+            params.protocol_version_major = pv_major;
+            let mut ledger_state = LedgerState::new(params.clone());
+            ledger_state.epochs.protocol_params = params;
+            let input = txin(0x41);
+            ledger_state
+                .utxo
+                .utxo_set
+                .insert(input.clone(), txout(10_000_000));
+            // A registered account holding 100 lovelace, which the tx drains for 50.
+            let mut account = vec![0xe0u8];
+            account.extend([0x77u8; 28]);
+            ledger_state
+                .certs
+                .reward_accounts
+                .insert(LedgerState::reward_account_to_hash(&account), Lovelace(100));
+            let validator = LedgerTxValidator {
+                ledger: Arc::new(RwLock::new(ledger_state)),
+                slot_config: dugite_ledger::plutus::SlotConfig {
+                    zero_time: 0,
+                    zero_slot: 0,
+                    slot_length: 1000,
+                    safe_zone_horizon_slot: None,
+                },
+                metrics: Arc::new(crate::metrics::NodeMetrics::new()),
+                mempool: None,
+                network: NetworkId::Testnet,
+                era_history: Arc::new(RwLock::new(conway_era_history_for_test())),
+            };
+            let mut tx =
+                dugite_serialization::decode_transaction(6, &minimal_decodable_conway_tx_bytes())
+                    .expect("decode");
+            tx.body.inputs = vec![input];
+            tx.body.fee = Lovelace(200_000);
+            tx.body.withdrawals.insert(account.clone(), Lovelace(50));
+            let tx_bytes = dugite_serialization::encode_transaction(&tx);
+
+            let rejection = validator
+                .validate_tx(6, &tx_bytes)
+                .expect_err("a partial withdrawal must be refused");
+            let wire = dugite_network::protocol::local_tx_submission::encode::encode_apply_tx_err(
+                &rejection, 6,
+            );
+
+            // `[ [6, [failure, ..]] ]`: collect each `ConwayLedgerPredFailure` tag.
+            let mut dec = minicbor::Decoder::new(&wire);
+            assert_eq!(dec.array().unwrap(), Some(1), "HFC wrapper");
+            assert_eq!(dec.array().unwrap(), Some(2), "[era, failures]");
+            assert_eq!(dec.u16().unwrap(), 6);
+            let n = dec.array().unwrap().expect("definite failure list");
+            let mut tags = Vec::new();
+            let mut tag9_payload = None;
+            for _ in 0..n {
+                let mut probe = dec.clone();
+                probe.array().unwrap();
+                let tag = probe.u8().unwrap();
+                if tag == 9 {
+                    assert_eq!(probe.map().unwrap(), Some(1));
+                    assert_eq!(probe.bytes().unwrap(), account.as_slice());
+                    assert_eq!(probe.array().unwrap(), Some(2));
+                    tag9_payload = Some((probe.u64().unwrap(), probe.u64().unwrap()));
+                }
+                tags.push(tag);
+                dec.skip().unwrap();
+            }
+            assert!(
+                tags.contains(&9),
+                "PV {pv_major}: ConwayIncompleteWithdrawals (Ledger tag 9) missing from \
+                 {tags:?}: {rejection:?}"
+            );
+            assert!(
+                !tags.contains(&2),
+                "PV {pv_major}: the tx has no certificate, so no CERTS failure (Ledger tag 2): \
+                 {tags:?}"
+            );
+            // `Mismatch RelEQ Coin` is `[supplied, expected]`.
+            assert_eq!(tag9_payload, Some((50, 100)), "PV {pv_major}");
+        }
+    }
 }
