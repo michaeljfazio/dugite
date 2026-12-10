@@ -801,38 +801,105 @@ thread_local! {
         std::cell::RefCell::new([DecodeCache::default(), DecodeCache::default()]);
 }
 
-/// One class of [`SCRIPT_DECODE_CACHE`]: the decoded programs, and the
-/// estimated heap bytes of the constants they hold.
+/// One class of [`SCRIPT_DECODE_CACHE`]: the decoded programs, and the heap
+/// bytes they hold (everything [`crate::retained::program_retained_bytes`]
+/// finds in them, the script bytes that key them, and their map slots).
 #[derive(Default)]
 struct DecodeCache {
-    programs: std::collections::HashMap<Vec<u8>, Program>,
-    constant_bytes: usize,
+    /// Each program with the bytes it is weighed at (see [`DecodeCache::insert`]).
+    programs: std::collections::HashMap<Vec<u8>, (Program, usize)>,
+    /// The sum of the weights in `programs`.
+    decoded_bytes: usize,
+}
+
+impl DecodeCache {
+    /// Keep `program`, weighed at `weight` bytes. If that would take the class
+    /// past [`SCRIPT_DECODE_CACHE_CAP`] entries or
+    /// [`SCRIPT_DECODE_CACHE_MAX_DECODED_BYTES`], first drop entries until it
+    /// is an eighth below both bounds.
+    ///
+    /// Which entries are dropped is the map's iteration order, so arbitrary.
+    /// Dropping only some of them, rather than clearing the class, matters for
+    /// a working set larger than the class: then the scripts cycle, and after
+    /// a clear every one of them misses again. Measured with 200 distinct real
+    /// validators cycled five times, clearing gave 0.5% hits and dropping an
+    /// eighth gives about 66% (80% is the most five rounds allow).
+    ///
+    /// An entry heavier than the whole class budget is not kept at all, so the
+    /// bound holds whatever the largest script a transaction can carry.
+    fn insert(&mut self, bytes: &[u8], program: Program, weight: usize) {
+        if weight > SCRIPT_DECODE_CACHE_MAX_DECODED_BYTES {
+            return;
+        }
+        if self.programs.len() >= SCRIPT_DECODE_CACHE_CAP
+            || self.decoded_bytes.saturating_add(weight) > SCRIPT_DECODE_CACHE_MAX_DECODED_BYTES
+        {
+            let max_len = SCRIPT_DECODE_CACHE_CAP - SCRIPT_DECODE_CACHE_CAP / 8;
+            let max_bytes = (SCRIPT_DECODE_CACHE_MAX_DECODED_BYTES
+                - SCRIPT_DECODE_CACHE_MAX_DECODED_BYTES / 8)
+                .saturating_sub(weight);
+            let mut len = self.programs.len();
+            let mut held = self.decoded_bytes;
+            self.programs.retain(|_, (_, w)| {
+                if len > max_len || held > max_bytes {
+                    len -= 1;
+                    held -= *w;
+                    false
+                } else {
+                    true
+                }
+            });
+            self.decoded_bytes = held;
+        }
+        self.decoded_bytes += weight;
+        self.programs.insert(bytes.to_vec(), (program, weight));
+    }
 }
 
 /// Bound on distinct cached scripts per thread (popular mainnet validators
 /// number in the hundreds; the cap is a memory backstop, not a working-set
-/// limit). On overflow the cache is cleared and repopulated.
+/// limit). On overflow some entries are dropped (see [`DecodeCache::insert`]).
 const SCRIPT_DECODE_CACHE_CAP: usize = 4096;
 
-/// A decode whose constants are estimated to hold more than this many heap
-/// bytes is not kept. The bound applies to one script, in one cache class
+/// A decode whose constants hold more than this many heap bytes (as
+/// [`crate::retained::retained_bytes`] measures them) is not kept. The bound applies to one script, in one cache class
 /// (PV < 11 or PV >= 11), on one thread: the cache is per thread.
 ///
 /// Before PV11 plutus bounds neither the size of a constant's type nor how
 /// deeply its values nest, so a few KiB of script can decode to hundreds of
 /// MiB of constants (`list (pair^d bool)` builds `n * d` nodes from about
-/// `20 d + 2 n` bits). plutus drops such a value as soon as phase 1 has
-/// accepted the script (`isValidPlutus` is `isRight . deserialise`); a cache
-/// that kept it would hold the peak for the life of the thread. The real
+/// `20 d + 2 n` bits). The ledger keeps such a value no longer than the
+/// transaction (`isValidPlutus v = isValidPlutusRunnable .
+/// decodePlutusRunnable v`, memoised only in the per-transaction
+/// `plutusScriptsCache` of `validateScriptsWellFormedTxOuts`); a cache that
+/// kept it would hold the peak for the life of the thread. The real
 /// scripts the cache exists for carry constants of a few KiB, so this is
 /// two orders of magnitude above them. Not caching changes no verdict: the
 /// script is simply decoded again where it is next needed.
 const SCRIPT_DECODE_CACHE_ENTRY_MAX_CONSTANT_BYTES: usize = 1024 * 1024;
 
-/// Bound on the estimated constant heap bytes one class of the cache holds,
-/// per thread (every thread has its own cache, so the process-wide total is
-/// this times the classes times the threads). On overflow the class is cleared, as it is when the count cap is reached.
-const SCRIPT_DECODE_CACHE_MAX_CONSTANT_BYTES: usize = 64 * 1024 * 1024;
+/// Bound on the heap bytes one class of the cache holds, per thread: all that
+/// every entry's decoded program holds, measured by walking it
+/// ([`crate::retained::program_retained_bytes`]: term nodes, constants, types,
+/// `data` trees, integer digits, vector capacities), plus its key bytes and map
+/// slot (every thread has its own cache, so the process-wide total is this times
+/// the classes times the threads). On overflow some entries are dropped, as
+/// when the count cap is reached (see [`DecodeCache::insert`]).
+///
+/// Term nodes are counted here but not in the per-entry bound
+/// [`SCRIPT_DECODE_CACHE_ENTRY_MAX_CONSTANT_BYTES`]. A term node costs a fixed
+/// minimum of script bits, so the terms of a script are at most a fixed
+/// multiple of its size, and real validators already sit near that multiple:
+/// a per-entry limit on terms that let real validators through would refuse
+/// nothing. None is needed: this budget bounds what any number of entries
+/// keep, and an entry heavier than the whole budget is not kept at all.
+///
+/// The size: 64 MiB holds about 170 real validators of the fixtures' sizes.
+/// The bound is per thread and every thread that validates has its own cache
+/// (the tokio workers that admit transactions, the block-apply thread, the
+/// phase-2 pools), so the process can hold this many times over; doubling it
+/// doubles that worst case.
+const SCRIPT_DECODE_CACHE_MAX_DECODED_BYTES: usize = 64 * 1024 * 1024;
 
 /// Decode the script bytes the wire / reference-input provides.
 ///
@@ -856,33 +923,27 @@ const SCRIPT_DECODE_CACHE_MAX_CONSTANT_BYTES: usize = 64 * 1024 * 1024;
 ///
 /// The decode is memoized per thread (see [`SCRIPT_DECODE_CACHE`]) — a pure
 /// performance optimisation that does not change the decoded program. A decode
-/// whose constants are estimated at more than
+/// whose constants hold more than
 /// [`SCRIPT_DECODE_CACHE_ENTRY_MAX_CONSTANT_BYTES`] is returned but not kept,
 /// and each class of the cache holds at most
-/// [`SCRIPT_DECODE_CACHE_MAX_CONSTANT_BYTES`] of constants in total.
+/// [`SCRIPT_DECODE_CACHE_MAX_DECODED_BYTES`] of decoded programs in total.
 fn decode_script_bytes(bytes: &[u8], major_pv: u32) -> Result<Program, PhaseTwoError> {
     let class = usize::from(major_pv >= crate::flat::term::VAN_ROSSEM_PV);
-    if let Some(prog) = SCRIPT_DECODE_CACHE.with(|c| c.borrow()[class].programs.get(bytes).cloned())
+    if let Some(prog) =
+        SCRIPT_DECODE_CACHE.with(|c| c.borrow()[class].programs.get(bytes).map(|e| e.0.clone()))
     {
         return Ok(prog);
     }
-    let (prog, constant_bytes) = decode_script_bytes_uncached(bytes, major_pv)?;
-    if constant_bytes > SCRIPT_DECODE_CACHE_ENTRY_MAX_CONSTANT_BYTES {
+    let (prog, weight) = decode_script_bytes_uncached(bytes, major_pv)?;
+    if weight.constant_bytes > SCRIPT_DECODE_CACHE_ENTRY_MAX_CONSTANT_BYTES {
         return Ok(prog);
     }
-    SCRIPT_DECODE_CACHE.with(|c| {
-        let mut c = c.borrow_mut();
-        let cache = &mut c[class];
-        if cache.programs.len() >= SCRIPT_DECODE_CACHE_CAP
-            || cache.constant_bytes.saturating_add(constant_bytes)
-                > SCRIPT_DECODE_CACHE_MAX_CONSTANT_BYTES
-        {
-            cache.programs.clear();
-            cache.constant_bytes = 0;
-        }
-        cache.constant_bytes += constant_bytes;
-        cache.programs.insert(bytes.to_vec(), prog.clone());
-    });
+    // The entry also holds its key bytes and its slot in the map.
+    let entry_bytes = weight
+        .total()
+        .saturating_add(bytes.len())
+        .saturating_add(std::mem::size_of::<(Vec<u8>, (Program, usize))>());
+    SCRIPT_DECODE_CACHE.with(|c| c.borrow_mut()[class].insert(bytes, prog.clone(), entry_bytes));
     Ok(prog)
 }
 
@@ -890,12 +951,16 @@ fn decode_script_bytes(bytes: &[u8], major_pv: u32) -> Result<Program, PhaseTwoE
 /// [`decode_script_bytes`]'s doc comment for the on-chain-verified
 /// rationale for always requiring the CBOR-bytestring wrapper.
 ///
-/// Also returns the estimated heap bytes of the decoded constants.
+/// Also returns the heap the decoded program holds
+/// ([`crate::retained::retained_bytes`]).
 fn decode_script_bytes_uncached(
     bytes: &[u8],
     major_pv: u32,
-) -> Result<(Program, usize), PhaseTwoError> {
-    Program::from_cbor_weighed(bytes, Some(major_pv)).map_err(PhaseTwoError::ScriptEvaluationFailed)
+) -> Result<(Program, crate::retained::DecodeWeight), PhaseTwoError> {
+    let program = Program::from_cbor_for_pv(bytes, Some(major_pv))
+        .map_err(PhaseTwoError::ScriptEvaluationFailed)?;
+    let weight = crate::retained::program_retained_bytes(&program);
+    Ok((program, weight))
 }
 
 /// Phase-1 well-formedness of a Plutus script: is `bytes` accepted by
@@ -1262,7 +1327,7 @@ mod tests {
     fn decode_cache_class(class: usize) -> (usize, usize) {
         SCRIPT_DECODE_CACHE.with(|c| {
             let c = c.borrow();
-            (c[class].programs.len(), c[class].constant_bytes)
+            (c[class].programs.len(), c[class].decoded_bytes)
         })
     }
 
@@ -1308,13 +1373,133 @@ mod tests {
             let (len, held) = decode_cache_class(0);
             assert!(len >= 1, "the script just decoded is retained");
             assert!(
-                held <= SCRIPT_DECODE_CACHE_MAX_CONSTANT_BYTES,
+                held <= SCRIPT_DECODE_CACHE_MAX_DECODED_BYTES,
                 "{held} bytes of constants held after {} scripts",
                 i + 1
             );
         }
         let (len, _) = decode_cache_class(0);
-        assert!(len < 160, "the class was cleared at least once, {len} held");
+        assert!(
+            len < 160,
+            "the class dropped entries at least once, {len} held"
+        );
+    }
+
+    /// A balanced `app` tree of `leaves` `error` leaves (program 1.0.0): four
+    /// bits of script per node, nothing but terms. `leaves` doubles as a
+    /// distinguisher.
+    fn term_only_script(leaves: usize) -> Vec<u8> {
+        fn tree(n: usize) -> Term {
+            if n == 1 {
+                Term::Error
+            } else {
+                Term::App(Rc::new(tree(n / 2)), Rc::new(tree(n - n / 2)))
+            }
+        }
+        Program {
+            version: Program::version_triple(1, 0, 0),
+            term: tree(leaves),
+        }
+        .to_cbor()
+        .expect("encode")
+    }
+
+    /// A script of nothing but terms is weighed by its term nodes, not at
+    /// zero: 15.7 KB of `app`/`error` is about 31,000 nodes and over 2 MiB.
+    #[test]
+    fn a_term_only_script_is_weighed_by_its_term_nodes() {
+        let bytes = term_only_script(15_700);
+        let (program, weight) = decode_script_bytes_uncached(&bytes, 10).expect("decodes");
+        assert_eq!(weight.constant_bytes, 0, "no constants");
+        assert_eq!(
+            crate::retained::retained_bytes(&program.term).term_bytes,
+            (2 * 15_700 - 2) * (std::mem::size_of::<Term>() + 2 * std::mem::size_of::<usize>()),
+            "one Rc<Term> per node but the root"
+        );
+        assert!(weight.term_bytes > 2 * 1024 * 1024, "{weight:?}");
+        // It is still kept: term weight is not refused per entry.
+        decode_script_bytes(&bytes, 10).expect("decodes");
+        assert!(is_cached(0, &bytes));
+        let (_, held) = decode_cache_class(0);
+        assert!(held >= weight.total() + bytes.len(), "{held} held");
+    }
+
+    /// Distinct term-only scripts cannot add up past the class budget, in
+    /// either class.
+    #[test]
+    fn decode_cache_bounds_the_term_nodes_it_holds() {
+        for (class, pv) in [(0usize, 10u32), (1, 11)] {
+            for i in 0..80 {
+                let bytes = term_only_script(15_700 + i);
+                decode_script_bytes(&bytes, pv).expect("decodes");
+                let (len, held) = decode_cache_class(class);
+                assert!(len >= 1, "the script just decoded is retained");
+                assert!(
+                    held <= SCRIPT_DECODE_CACHE_MAX_DECODED_BYTES,
+                    "PV{pv}: {held} bytes held after {} scripts",
+                    i + 1
+                );
+            }
+            let (len, held) = decode_cache_class(class);
+            assert!(len < 80, "PV{pv}: the class dropped entries, {len} held");
+            // An overflow drops some entries, not all, and the running total is
+            // the sum of what is held.
+            assert!(len > 10, "PV{pv}: the class was not emptied, {len} held");
+            let sum: usize = SCRIPT_DECODE_CACHE
+                .with(|c| c.borrow()[class].programs.values().map(|e| e.1).sum());
+            assert_eq!(held, sum, "PV{pv}");
+        }
+    }
+
+    /// An entry heavier than the class budget is refused outright, and leaves
+    /// what the class already holds alone.
+    #[test]
+    fn decode_cache_refuses_an_entry_heavier_than_the_class_budget() {
+        let small = term_only_script(3);
+        let program = Program::from_cbor(&small).expect("decodes");
+        let mut cache = DecodeCache::default();
+        cache.insert(&small, program.clone(), 1_000);
+        cache.insert(b"heavy", program, SCRIPT_DECODE_CACHE_MAX_DECODED_BYTES + 1);
+        assert_eq!(cache.programs.len(), 1);
+        assert!(cache.programs.contains_key(&small));
+        assert!(!cache.programs.contains_key(b"heavy".as_slice()));
+        assert_eq!(cache.decoded_bytes, 1_000);
+    }
+
+    /// The program the cache returns is the program an uncached decode
+    /// returns, on a miss, on a hit, and after the class has overflowed and
+    /// dropped entries, at PV 9 to 12; and an error is the same error.
+    #[test]
+    fn a_cached_decode_is_the_uncached_decode_at_pv_9_to_12() {
+        let scripts = [
+            term_only_script(15_700),
+            term_only_script(3),
+            list_of_bool_pairs(2, 50),
+            list_of_bool_pairs(20, 1000), // too large to keep
+            all_unit_sequence([7, 5], 100),
+            vec![0xfe, 0xfe, 0xfe],
+        ];
+        for pv in 9u32..=12 {
+            for bytes in &scripts {
+                let uncached = Program::from_cbor_for_pv(bytes, Some(pv))
+                    .map(|p| p.to_flat().expect("encode"))
+                    .map_err(|e| format!("{e:?}"));
+                let via_cache = || {
+                    decode_script_bytes(bytes, pv)
+                        .map(|p| p.to_flat().expect("encode"))
+                        .map_err(|e| match e {
+                            PhaseTwoError::ScriptEvaluationFailed(inner) => format!("{inner:?}"),
+                            other => format!("{other:?}"),
+                        })
+                };
+                assert_eq!(via_cache(), uncached, "PV{pv} miss");
+                assert_eq!(via_cache(), uncached, "PV{pv} repeat");
+                for i in 0..40 {
+                    decode_script_bytes(&term_only_script(16_000 + i), pv).expect("filler");
+                }
+                assert_eq!(via_cache(), uncached, "PV{pv} after an overflow");
+            }
+        }
     }
 
     #[test]

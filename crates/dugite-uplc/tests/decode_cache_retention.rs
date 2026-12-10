@@ -4,9 +4,11 @@
 //! value nests, so a few KiB of script can decode to hundreds of MiB of
 //! constants (`list (pair^d bool)` is `n * d` nodes from `20 d + 2 n` bits;
 //! see `constant_decode_work_bound.rs`). plutus builds that value while it
-//! deserialises the script and drops it as soon as phase 1 has accepted it
-//! (`isValidPlutus = isRight . decodePlutusRunnable`, cardano-ledger
-//! `95b369053fd3`, `Plutus/Language.hs` L237-238, with `deserialiseScript` in
+//! deserialises the script and keeps it no longer than the transaction
+//! (`isValidPlutus v = isValidPlutusRunnable . decodePlutusRunnable v`,
+//! cardano-ledger `95b369053fd3`, `Plutus/Language.hs` L237-238; the
+//! per-transaction `plutusScriptsCache` of `validateScriptsWellFormedTxOuts`,
+//! `Babbage/Rules/Utxow.hs` L269-290; with `deserialiseScript` in
 //! plutus `1.71.0.0` `SerialisedScript.hs` L244-274). dugite memoises every
 //! decode per thread, so without a bound each distinct script of this shape
 //! seen on a thread stays resident for the life of the thread.
