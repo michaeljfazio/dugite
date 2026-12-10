@@ -125,7 +125,7 @@ async fn an_eight_tx_chain_is_admitted_through_the_n2c_path() {
         validator
             .validate_tx(conway, &bytes)
             .unwrap_or_else(|e| panic!("chained tx {n} must validate: {e:?}"));
-        let hash = admit_n2c_tx(&validator, &mempool, conway, &bytes)
+        let hash = admit_n2c_tx(&validator, &mempool, conway, &bytes, Default::default())
             .unwrap_or_else(|e| panic!("chained tx {n} must be admitted: {e}"));
         input = TransactionInput {
             transaction_id: hash,

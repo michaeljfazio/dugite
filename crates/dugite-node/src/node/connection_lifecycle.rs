@@ -318,24 +318,37 @@ pub(crate) fn admit_n2n_tx(
         }
         let era_id = tagged_era;
 
-        // Phase-1 + Phase-2 validation via LedgerTxValidator.
-        if let Err(e) = validator.validate_tx(era_id, tx_bytes) {
-            debug!(
-                %addr,
-                tx_hash = %tx.hash.to_hex(),
-                reason = ?e,
-                "N2N tx rejected by validator"
-            );
-            tx_metrics
-                .transactions_rejected
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return TxAdmission::Rejected;
-        }
+        // The mempool's capacity, then Phase-1 + Phase-2 validation, via LedgerTxValidator.
+        // A tx with no room is not admitted, and the peer is not blamed for it.
+        let charge = match validator.validate_tx_for_mempool(era_id, tx_bytes) {
+            Ok(charge) => charge,
+            Err(e) => {
+                debug!(
+                    %addr,
+                    tx_hash = %tx.hash.to_hex(),
+                    reason = ?e,
+                    "N2N tx rejected by validator"
+                );
+                tx_metrics
+                    .transactions_rejected
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return TxAdmission::Rejected;
+            }
+        };
 
         // Key the mempool on the verified canonical hash
         // (== attested txid) rather than trusting the wire.
         let hash = tx.hash;
-        if tx_mempool.add_tx(hash, tx, size_bytes).is_ok() {
+        if tx_mempool
+            .add_tx_measured(
+                hash,
+                tx,
+                size_bytes,
+                charge.ref_scripts_bytes,
+                dugite_mempool::TxOrigin::Remote,
+            )
+            .is_ok()
+        {
             tx_metrics
                 .transactions_validated
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

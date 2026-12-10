@@ -475,7 +475,7 @@ pub(crate) fn collect_available_script_hashes(
 /// `&self.utxo_set` which already contains UTxOs created by all prior transactions in
 /// the same block (applied sequentially by `apply_block`).  No separate overlay is
 /// needed for the per-transaction fee check path.
-pub(crate) fn calculate_ref_script_size(
+pub fn calculate_ref_script_size(
     inputs: &[TransactionInput],
     reference_inputs: &[TransactionInput],
     utxo_set: &dyn UtxoLookup,
