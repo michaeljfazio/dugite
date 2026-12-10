@@ -16231,6 +16231,7 @@ mod tests {
         let state = NodeStateSnapshot {
             era: 6,
             committee: CommitteeSnapshot {
+                state_only: vec![],
                 members: vec![
                     // A: key, authorised hot key B1, Active.
                     member(0, 0xa1, 0, Some(0xb1), 0),
