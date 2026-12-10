@@ -754,6 +754,60 @@ pub(crate) fn undo_failed_block_apply(
     }
 }
 
+/// What was on the wire when a fetched block failed the body-hash check.
+///
+/// The rejected copy is thrown away, so without this the only record of a
+/// mismatch is two hashes. With it, a recurrence can be diffed against the
+/// honest copy of the same block (length, whole-block digest, and the length
+/// and digest of each of the four `bbHash` components) to tell a peer that sent
+/// different bytes from a segmentation difference on this side.
+pub(crate) struct BodyMismatchDiag {
+    pub raw_len: usize,
+    pub raw_digest: String,
+    /// `len:digest-prefix` per body component, `,`-separated; `unsegmentable`
+    /// when the block CBOR cannot be split.
+    pub components: String,
+}
+
+impl BodyMismatchDiag {
+    pub(crate) fn capture(raw: &[u8]) -> Self {
+        let short =
+            |bytes: &[u8]| dugite_primitives::hash::blake2b_256(bytes).to_hex()[..16].to_string();
+        let components = match dugite_serialization::extract_block_body_components(raw) {
+            Some(cs) => cs
+                .iter()
+                .map(|c| format!("{}:{}", c.len(), short(c)))
+                .collect::<Vec<_>>()
+                .join(","),
+            None => "unsegmentable".to_string(),
+        };
+        Self {
+            raw_len: raw.len(),
+            raw_digest: dugite_primitives::hash::blake2b_256(raw).to_hex(),
+            components,
+        }
+    }
+
+    /// Write the rejected bytes to `$DUGITE_DECODE_FAIL_DUMP` (the existing
+    /// failure-dump directory) when it is set. Diagnostic only: a failure to
+    /// write is logged and otherwise ignored.
+    pub(crate) fn dump_if_requested(raw: &[u8], hash: &dugite_primitives::hash::Hash32) {
+        let Ok(dir) = std::env::var("DUGITE_DECODE_FAIL_DUMP") else {
+            return;
+        };
+        let path = PathBuf::from(dir).join(format!("body_mismatch_{}.cbor", hash.to_hex()));
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        match std::fs::write(&path, raw) {
+            Ok(()) => {
+                warn!(path = %path.display(), bytes = raw.len(), "dumped block with mismatched body")
+            }
+            Err(e) => warn!(error = %e, "failed to dump block with mismatched body"),
+        }
+    }
+}
+
 /// The Byron header <-> body binding for a Byron MAIN block:
 /// `Cardano.Chain.Block.Validation::validateHeaderMatchesBody`, as
 /// `Cardano.Chain.Byron.API.Common::abobMatchesBody` runs it at BlockFetch
@@ -9181,12 +9235,24 @@ impl Node {
                 if let Err(e) =
                     dugite_consensus::praos::validate_block_body_hash(&block.header, raw_cbor)
                 {
+                    // The bytes that failed the check decide whether the peer
+                    // sent a corrupt body or this node mis-segmented a valid
+                    // one: record their length, whole-block digest and each
+                    // component's length and digest so a recurrence can be
+                    // compared with the honest copy, and keep the bytes when
+                    // the operator opted in to failure dumps.
+                    let diag = BodyMismatchDiag::capture(raw_cbor);
+                    BodyMismatchDiag::dump_if_requested(raw_cbor, &block_hash);
                     warn!(
                         peer = %fetched.peer,
                         slot = block_slot.0,
                         block = block_number.0,
                         hash = %block_hash.to_hex(),
                         error = %e,
+                        raw_len = diag.raw_len,
+                        raw_blake2b = %diag.raw_digest,
+                        header_body_size = block.header.body_size,
+                        components = %diag.components,
                         "Block body does not match its header — rejecting the block \
                          before storage (substitution / corruption), block hash NOT \
                          marked invalid"
