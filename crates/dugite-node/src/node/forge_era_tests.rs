@@ -377,6 +377,137 @@ async fn forged_block_leaves_out_the_child_of_a_parent_whose_ttl_expired() {
     );
 }
 
+/// A signed Conway tx (real body hash) spending `fund` (10 ADA, fee 2 ADA) to `sk`, posting
+/// `collateral`, and minting one token under the PlutusV1 policy `\_ _ -> error`, whose
+/// evaluation always fails. Its script-integrity hash is over `cost_models`.
+fn signed_failing_mint(
+    sk: &dugite_crypto::keys::PaymentSigningKey,
+    fund: dugite_primitives::transaction::TransactionInput,
+    collateral: dugite_primitives::transaction::TransactionInput,
+    cost_models: &dugite_primitives::transaction::CostModels,
+) -> dugite_primitives::transaction::Transaction {
+    use dugite_primitives::transaction::{
+        ExUnits, PlutusData, Redeemer, RedeemerTag, Transaction, VKeyWitness,
+    };
+    use dugite_primitives::value::AssetName;
+    use dugite_uplc::term::Term;
+    use std::rc::Rc;
+    const FEE: u64 = 2_000_000;
+    let script = dugite_uplc::Program {
+        version: dugite_uplc::Program::version_triple(1, 0, 0),
+        term: Term::Lam(Rc::new(Term::Lam(Rc::new(Term::Error)))),
+    }
+    .to_cbor()
+    .expect("encode script");
+    let policy = dugite_primitives::hash::blake2b_224_tagged(1, &script);
+    let mut tx = Transaction::empty_with_hash(Hash32::ZERO);
+    tx.era = Era::Conway;
+    tx.body.inputs = vec![fund];
+    let mut out = super::startup_replay_tests::output_to(sk, 10_000_000 - FEE);
+    out.value
+        .multi_asset
+        .entry(policy)
+        .or_default()
+        .insert(AssetName(b"T".to_vec()), 1);
+    tx.body.outputs = vec![out];
+    tx.body.fee = dugite_primitives::value::Lovelace(FEE);
+    tx.body
+        .mint
+        .entry(policy)
+        .or_default()
+        .insert(AssetName(b"T".to_vec()), 1);
+    tx.body.collateral = vec![collateral];
+    tx.witness_set.plutus_v1_scripts = vec![script];
+    tx.witness_set.redeemers = vec![Redeemer {
+        tag: RedeemerTag::Mint,
+        index: 0,
+        data: PlutusData::Integer(0.into()),
+        ex_units: ExUnits {
+            mem: 1_000_000,
+            steps: 500_000_000,
+        },
+    }];
+    tx.body.script_data_hash = Some(dugite_serialization::compute_script_data_hash(
+        &tx.witness_set.redeemers,
+        &[],
+        cost_models,
+        true,
+        false,
+        false,
+        None,
+        None,
+        true,
+    ));
+    let raw = dugite_serialization::encode_transaction_body(&tx.body);
+    tx.hash = dugite_primitives::hash::blake2b_256(&raw);
+    tx.raw_body_cbor = Some(raw);
+    tx.witness_set.vkey_witnesses.push(VKeyWitness {
+        vkey: sk.verification_key().to_bytes().to_vec(),
+        signature: sk.sign(tx.hash.as_bytes()),
+    });
+    tx
+}
+
+/// The forger hands the snapshot the basis the pool's Phase-2 verdicts were RECORDED under
+/// (`mempool_phase2_basis`), not the ticked one. The pool holds a tx whose minting policy fails,
+/// admitted (its Phase-2 verdict recorded) under PV9, and the boundary's Definite update moves
+/// the protocol version to 10: the first block after it must re-run Phase-2 and leave the tx
+/// out. Passing the ticked basis as the recorded one skips Phase-2, selects the tx, and forges
+/// a block the node's own `ValidateAll` apply rejects; that evicts every tx of it, so the
+/// block that finally applies is empty.
+#[tokio::test(flavor = "multi_thread")]
+async fn forged_first_block_after_a_pv_change_reruns_phase2_and_leaves_out_a_failing_script() {
+    use super::startup_replay_tests::{output_to, signed_spend, spender};
+    use dugite_primitives::transaction::{CostModels, TransactionInput};
+    let mut h = Harness::new(9).await;
+    let _parent = h.bootstrap(Era::Conway, 9).await;
+    h.enable_forging().await;
+    let sk = spender();
+    let input = |tag: u8| TransactionInput {
+        transaction_id: Hash32::from_bytes([tag; 32]),
+        index: 0,
+    };
+    let cost_models = CostModels {
+        plutus_v1: Some(vec![100; 166]),
+        ..Default::default()
+    };
+    {
+        let mut ls = h.node.ledger_state.write().await;
+        for tag in [0x6a, 0x6b, 0x6c] {
+            ls.utxo
+                .utxo_set
+                .insert(input(tag), output_to(&sk, 10_000_000));
+        }
+        ls.epochs.protocol_params.cost_models = cost_models.clone();
+        let mut next = ls.epochs.protocol_params.clone();
+        next.protocol_version_major = 10;
+        next.protocol_version_minor = 0;
+        std::sync::Arc::make_mut(&mut ls.gov.governance).future_pparams =
+            FuturePParams::DefinitePParamsUpdate(Box::new(next));
+        // The pool's verdicts stand on the tip's basis (PV9, these cost models).
+        *h.node.mempool_phase2_basis.lock().unwrap() = Some(
+            dugite_ledger::validation::Phase2Basis::of(&ls.epochs.protocol_params),
+        );
+    }
+    let failing = signed_failing_mint(&sk, input(0x6a), input(0x6b), &cost_models);
+    let other = signed_spend(&sk, input(0x6c), 10_000_000);
+    let (failing_h, other_h) = (failing.hash, other.hash);
+    for tx in [failing, other] {
+        h.node.mempool.add_tx(tx.hash, tx, 600).expect("pooled");
+    }
+
+    let (_, block_hash) = h
+        .forge_first_block_in(EPOCH_LENGTH, EPOCH_LENGTH + 100)
+        .await
+        .expect("a block without the failing script applies");
+    let txs = h.stored_block(&block_hash).await.transactions;
+    assert_eq!(
+        txs.iter().map(|t| t.hash).collect::<Vec<_>>(),
+        vec![other_h],
+        "the tx whose policy fails ({failing_h:?}) is not in the block"
+    );
+}
+
 /// A slot inside the ledger's own epoch needs no tick: the era is the ledger's,
 /// even when a fork is due at the NEXT boundary.
 #[tokio::test(flavor = "multi_thread")]
