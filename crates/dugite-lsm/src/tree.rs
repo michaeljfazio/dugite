@@ -111,8 +111,12 @@ pub struct LsmTree {
     next_run_id: u64,
     /// Block cache for SSTable pages (interior mutability for reads).
     cache: Mutex<BlockCache>,
-    /// Exclusive session lock.
-    _lock: SessionLock,
+    /// Exclusive session lock. `None` only for a read-only tree of a store
+    /// that has no lock file (nothing can hold it).
+    _lock: Option<SessionLock>,
+    /// Opened with [`LsmTree::open_snapshot_read_only`]: every write is refused
+    /// and nothing under the store directory is created or changed.
+    read_only: bool,
     /// Test-only: simulate a process crash at this point of a compaction.
     #[cfg(test)]
     crash_at: Option<CrashPoint>,
@@ -152,6 +156,9 @@ impl LsmTree {
         }
 
         // Load manifest or start fresh
+        // `try_exists`: a stat that fails (permissions, I/O) is an error, not
+        // "no manifest", which would read a damaged store as a new one.
+        let manifest_absent = !db_path.join(MANIFEST_FILE).try_exists()?;
         let (mut levels, next_run_id, runs, named_run_ids) =
             load_manifest(&db_path, &active_dir, config.page_size)?;
 
@@ -180,7 +187,7 @@ impl LsmTree {
 
         let cache = Mutex::new(BlockCache::new(config.cache_capacity()));
 
-        Ok(LsmTree {
+        let tree = LsmTree {
             db_path,
             active_dir,
             config,
@@ -190,10 +197,18 @@ impl LsmTree {
             levels,
             next_run_id,
             cache,
-            _lock: lock,
+            _lock: Some(lock),
+            read_only: false,
             #[cfg(test)]
             crash_at: None,
-        })
+        };
+        if manifest_absent {
+            // Written now, so that a manifest which is gone LATER is
+            // recognisable as damage (see `load_manifest`). A first flush that
+            // dies before saving its manifest then still finds this one.
+            tree.save_manifest()?;
+        }
+        Ok(tree)
     }
 
     /// Open an LSM tree from a named snapshot.
@@ -231,33 +246,8 @@ impl LsmTree {
 
         // Validate the snapshot BEFORE anything is wiped: an unknown name or
         // a snapshot missing a run file must leave the store as it was.
-        if !snapshots_dir.join(name).exists() {
-            return Err(Error::SnapshotNotFound(name.to_string()));
-        }
-        let metadata = snapshot::load_snapshot_metadata(&snapshots_dir, name)?;
-        for &(_, run_id) in &metadata.runs {
-            for file in snapshot::run_file_paths(&snapshots_dir.join(name), run_id) {
-                if !file.exists() {
-                    return Err(Error::Manifest(format!(
-                        "snapshot {name} is missing {}",
-                        file.display()
-                    )));
-                }
-            }
-        }
-
-        // Every snapshot run must open (page count, fence index, file length)
-        // while the old state is still intact: a corrupt snapshot is refused
-        // here, not discovered after `active/` is gone.
         let config = LsmConfig::default();
-        for &(_, run_id) in &metadata.runs {
-            Run::open(&snapshots_dir.join(name), run_id, config.page_size).map_err(|e| {
-                Error::RunUnavailable {
-                    run_id,
-                    source: Box::new(e),
-                }
-            })?;
-        }
+        let metadata = validate_snapshot(&snapshots_dir, name, config.page_size)?;
 
         // The highest next_run_id the replaced state could have used: its
         // manifest's, and one past any run file still on disk.
@@ -333,7 +323,8 @@ impl LsmTree {
             levels,
             next_run_id,
             cache,
-            _lock: lock,
+            _lock: Some(lock),
+            read_only: false,
             #[cfg(test)]
             crash_at: None,
         };
@@ -354,6 +345,86 @@ impl LsmTree {
         // Only now is the restore complete.
         remove_restore_marker(&tree.db_path, tree.config.fsync)?;
         Ok(tree)
+    }
+
+    /// Open a named snapshot for reading only.
+    ///
+    /// The tree reads the snapshot's runs where they are, in
+    /// `snapshots/<name>/`: nothing is linked, wiped, created or written, so
+    /// the store directory is byte-identical afterwards (the file system's
+    /// access times aside). The live state of the store is not read at all.
+    /// Use it to read a snapshot without disturbing a store a node will resume
+    /// from, where [`LsmTree::open_snapshot`] REPLACES the live state with the
+    /// snapshot's.
+    ///
+    /// The session lock is taken when the store has a lock file, so a store a
+    /// node holds is refused (`DatabaseLocked`) exactly as for `open`; a store
+    /// with no lock file is read without one, and none is created. Every write
+    /// fails with [`Error::ReadOnly`].
+    ///
+    /// Without a lock file nothing is held, so a writer that opens the store
+    /// while this tree is alive can delete the snapshot's run files under it
+    /// (for example by saving a snapshot of the same name). Reads then fail
+    /// with an I/O error: loud, not corrupting, since the tree writes nothing
+    /// and never serves a half-read run as data. Do not read a store a node
+    /// may start on concurrently.
+    pub fn open_snapshot_read_only(path: impl AsRef<Path>, name: &str) -> Result<Self> {
+        let db_path = path.as_ref().to_path_buf();
+        let snapshots_dir = snapshot::snapshot_dir(&db_path);
+        let lock = SessionLock::acquire_existing(&db_path)?;
+
+        // WAL off: a disabled writer touches nothing on disk.
+        let config = LsmConfig {
+            wal_enabled: false,
+            ..LsmConfig::default()
+        };
+        let metadata = validate_snapshot(&snapshots_dir, name, config.page_size)?;
+        let snap_dir = snapshots_dir.join(name);
+
+        let mut levels: Vec<Level> = Vec::new();
+        let mut runs = HashMap::new();
+        for &(level_num, run_id) in &metadata.runs {
+            while levels.len() <= level_num {
+                levels.push(Level::new(levels.len()));
+            }
+            levels[level_num].add_run(run_id);
+            let run = Run::open(&snap_dir, run_id, config.page_size).map_err(|e| {
+                Error::RunUnavailable {
+                    run_id,
+                    source: Box::new(e),
+                }
+            })?;
+            runs.insert(run_id, run);
+        }
+        if levels.is_empty() {
+            levels.push(Level::new(0));
+        }
+
+        let wal = WalWriter::new(&db_path.join("wal"), config.wal_segment_size, false)?;
+        let cache = Mutex::new(BlockCache::new(config.cache_capacity()));
+        Ok(LsmTree {
+            active_dir: db_path.join("active"),
+            db_path,
+            config,
+            memtable: MemTable::new(),
+            wal,
+            runs,
+            levels,
+            next_run_id: metadata.next_run_id,
+            cache,
+            _lock: lock,
+            read_only: true,
+            #[cfg(test)]
+            crash_at: None,
+        })
+    }
+
+    fn check_writable(&self) -> Result<()> {
+        if self.read_only {
+            Err(Error::ReadOnly)
+        } else {
+            Ok(())
+        }
     }
 
     /// Look up a key. Returns `Some(value)` if found, `None` if not found.
@@ -390,6 +461,7 @@ impl LsmTree {
     /// The write is logged to the WAL first, then applied to the memtable.
     /// If the memtable exceeds the configured size, it is flushed to disk.
     pub fn insert(&mut self, key: &Key, value: &Value) -> Result<()> {
+        self.check_writable()?;
         // WAL first (crash safety)
         self.wal.log_insert(key, value)?;
 
@@ -409,6 +481,7 @@ impl LsmTree {
     /// The tombstone is logged to the WAL and applied to the memtable.
     /// Tombstones are cleaned up during compaction at the last level.
     pub fn delete(&mut self, key: &Key) -> Result<()> {
+        self.check_writable()?;
         self.wal.log_delete(key)?;
         self.memtable.delete(key.clone());
 
@@ -473,6 +546,7 @@ impl LsmTree {
 
     /// Save a persistent snapshot of the current tree state.
     pub fn save_snapshot(&mut self, name: &str, label: &str) -> Result<()> {
+        self.check_writable()?;
         // Flush memtable first to ensure all data is on disk
         if !self.memtable.is_empty() {
             self.flush_memtable()?;
@@ -499,12 +573,14 @@ impl LsmTree {
 
     /// Delete a named snapshot.
     pub fn delete_snapshot(&self, name: &str) -> Result<()> {
+        self.check_writable()?;
         let snapshots_dir = snapshot::snapshot_dir(&self.db_path);
         snapshot::delete_snapshot(&snapshots_dir, name)
     }
 
     /// Rename snapshot `from` to `to`, replacing any snapshot named `to`.
     pub fn rename_snapshot(&self, from: &str, to: &str) -> Result<()> {
+        self.check_writable()?;
         let snapshots_dir = snapshot::snapshot_dir(&self.db_path);
         snapshot::rename_snapshot(&snapshots_dir, from, to)
     }
@@ -537,6 +613,7 @@ impl LsmTree {
     /// `next_run_id` never moves back, so a run written later cannot reuse
     /// the id of a run file that still exists somewhere.
     pub fn restore_from_snapshot(&mut self, name: &str) -> Result<()> {
+        self.check_writable()?;
         let snapshots_dir = snapshot::snapshot_dir(&self.db_path);
 
         // Discard the memtable — snapshot state is authoritative.
@@ -617,6 +694,7 @@ impl LsmTree {
     /// of application order within the same "generation" — but inserts first
     /// is safer against any future optimisation that reorders within a batch.
     pub fn apply_batch(&mut self, inserts: &[(Key, Value)], deletes: &[Key]) -> Result<()> {
+        self.check_writable()?;
         // --- WAL logging ------------------------------------------------
         // Serialise all inserts + deletes into one contiguous buffer and
         // flush once (WAL::log_batch).  This eliminates the per-entry
@@ -660,6 +738,7 @@ impl LsmTree {
 
     /// Flush the memtable to disk as a new sorted run.
     pub fn flush(&mut self) -> Result<()> {
+        self.check_writable()?;
         if !self.memtable.is_empty() {
             self.flush_memtable()?;
         }
@@ -809,7 +888,42 @@ fn remove_orphan_runs(active_dir: &Path, named: &std::collections::HashSet<u64>)
     Ok(())
 }
 
-/// Load the manifest and reconstruct levels/runs, or return empty state if no manifest.
+/// Validate the snapshot `name` without changing anything, and return its
+/// metadata: it exists, every run file is present, and every run opens (page
+/// count, fence index, file length).
+fn validate_snapshot(
+    snapshots_dir: &Path,
+    name: &str,
+    page_size: usize,
+) -> Result<SnapshotMetadata> {
+    if !snapshots_dir.join(name).exists() {
+        return Err(Error::SnapshotNotFound(name.to_string()));
+    }
+    let metadata = snapshot::load_snapshot_metadata(snapshots_dir, name)?;
+    for &(_, run_id) in &metadata.runs {
+        for file in snapshot::run_file_paths(&snapshots_dir.join(name), run_id) {
+            if !file.exists() {
+                return Err(Error::Manifest(format!(
+                    "snapshot {name} is missing {}",
+                    file.display()
+                )));
+            }
+        }
+    }
+    for &(_, run_id) in &metadata.runs {
+        Run::open(&snapshots_dir.join(name), run_id, page_size).map_err(|e| {
+            Error::RunUnavailable {
+                run_id,
+                source: Box::new(e),
+            }
+        })?;
+    }
+    Ok(metadata)
+}
+
+/// Load the manifest and reconstruct levels/runs. With no manifest the state is
+/// empty only when the store has no run files; otherwise it fails with
+/// [`Error::ManifestMissing`].
 ///
 /// Fails with [`Error::RunUnavailable`] when a run the manifest names cannot be
 /// opened. The last element is every run id the manifest names.
@@ -826,7 +940,31 @@ fn load_manifest(
 )> {
     let manifest_path = db_path.join(MANIFEST_FILE);
 
-    if !manifest_path.exists() {
+    if !manifest_path.try_exists()? {
+        // A store writes its manifest when it is created, so a store with run
+        // files and no manifest has lost it. Opening it as empty would answer
+        // every read as absent, and `remove_orphan_runs` would then delete
+        // every run as unnamed.
+        let mut ids = std::collections::HashSet::new();
+        // A listing that fails is an error: skipping it would count no runs
+        // and open the store as empty. A directory that does not exist has none.
+        match fs::read_dir(active_dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    if let Some(id) = entry?.file_name().to_str().and_then(run_file_id) {
+                        ids.insert(id);
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        if !ids.is_empty() {
+            return Err(Error::ManifestMissing {
+                dir: db_path.display().to_string(),
+                run_files: ids.len(),
+            });
+        }
         return Ok((
             Vec::new(),
             0,
@@ -1256,6 +1394,247 @@ mod tests {
             Err(e) => panic!("wrong error: {e}"),
             Ok(_) => panic!("opened a tree whose named run {id} is missing"),
         }
+    }
+
+    /// Every file under `dir` with its bytes, by relative path (directories
+    /// by their own entry), to compare two states of a store exactly.
+    fn dir_image(dir: &Path) -> std::collections::BTreeMap<PathBuf, Option<Vec<u8>>> {
+        fn walk(
+            root: &Path,
+            dir: &Path,
+            out: &mut std::collections::BTreeMap<PathBuf, Option<Vec<u8>>>,
+        ) {
+            for e in fs::read_dir(dir).unwrap() {
+                let e = e.unwrap();
+                let rel = e.path().strip_prefix(root).unwrap().to_path_buf();
+                if e.file_type().unwrap().is_dir() {
+                    out.insert(rel, None);
+                    walk(root, &e.path(), out);
+                } else {
+                    out.insert(rel, Some(fs::read(e.path()).unwrap()));
+                }
+            }
+        }
+        let mut out = std::collections::BTreeMap::new();
+        walk(dir, dir, &mut out);
+        out
+    }
+
+    /// A store with runs and no `MANIFEST` is damage, not a new store. It fails
+    /// with the typed error and every run file is still on disk; before, it
+    /// opened empty and `remove_orphan_runs` deleted all of them. The test
+    /// damages a COPY, and the original still opens.
+    #[test]
+    fn test_open_with_a_deleted_manifest_is_a_typed_error_and_deletes_nothing() {
+        let base = tempfile::tempdir().unwrap();
+        let db = base.path().join("db");
+        {
+            let mut tree = LsmTree::open(&db, quiet_config()).unwrap();
+            flush_batches(&mut tree, 0..3);
+        }
+        let copy = base.path().join("copy");
+        copy_dir(&db, &copy);
+        fs::remove_file(copy.join(MANIFEST_FILE)).unwrap();
+        let before = dir_image(&copy);
+        assert!(
+            before.keys().any(|p| p.starts_with("active")
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(run_file_id)
+                    .is_some()),
+            "control: the copy has run files"
+        );
+
+        match LsmTree::open(&copy, quiet_config()) {
+            Err(Error::ManifestMissing { run_files, .. }) => assert_eq!(run_files, 3),
+            Err(e) => panic!("wrong error: {e}"),
+            Ok(_) => panic!("opened a store with runs and no manifest as an empty one"),
+        }
+        // The refusal changed nothing but the lock file, which `open` creates.
+        let mut after = dir_image(&copy);
+        after.remove(Path::new("lock"));
+        let mut before = before;
+        before.remove(Path::new("lock"));
+        assert_eq!(
+            before, after,
+            "no run file was deleted, nothing was written"
+        );
+
+        // The undamaged original is unaffected.
+        let tree = LsmTree::open(&db, quiet_config()).unwrap();
+        assert_all_keys_present(&tree, 3, "the original");
+    }
+
+    /// The same damaged copy is repaired by restoring a snapshot: the
+    /// restore does not need the manifest it replaces.
+    #[test]
+    fn test_a_snapshot_restore_repairs_a_store_whose_manifest_is_gone() {
+        let base = tempfile::tempdir().unwrap();
+        let db = base.path().join("db");
+        {
+            let mut tree = LsmTree::open(&db, quiet_config()).unwrap();
+            flush_batches(&mut tree, 0..3);
+            tree.save_snapshot("snap", "label").unwrap();
+        }
+        let copy = base.path().join("copy");
+        copy_dir(&db, &copy);
+        fs::remove_file(copy.join(MANIFEST_FILE)).unwrap();
+        assert!(matches!(
+            LsmTree::open(&copy, quiet_config()),
+            Err(Error::ManifestMissing { .. })
+        ));
+        drop(LsmTree::open_snapshot(&copy, "snap").unwrap());
+        let tree = LsmTree::open(&copy, quiet_config()).unwrap();
+        assert_all_keys_present(&tree, 3, "the repaired copy");
+    }
+
+    /// A new store, or one that never flushed, has no run files: it opens, and
+    /// writes its manifest so that losing it later is recognisable. A store
+    /// from before the manifest was written at creation, with no runs, gets one
+    /// too.
+    #[test]
+    fn test_a_store_without_runs_opens_and_gets_a_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        {
+            let mut tree = LsmTree::open(&db, quiet_config()).unwrap();
+            tree.insert(&Key::from([1u8]), &Value::from(vec![1u8]))
+                .unwrap();
+        }
+        assert!(db.join(MANIFEST_FILE).exists(), "created with a manifest");
+        fs::remove_file(db.join(MANIFEST_FILE)).unwrap();
+        let tree = LsmTree::open(&db, quiet_config()).unwrap();
+        assert!(db.join(MANIFEST_FILE).exists(), "legacy store: rewritten");
+        assert!(
+            tree.get(&Key::from([1u8])).unwrap().is_some(),
+            "the unflushed write is replayed from the WAL"
+        );
+    }
+
+    /// The first flush of a new store dies after writing its run and before
+    /// saving a manifest. The store never had a manifest on disk before that
+    /// flush if it is not written at creation, and the reopen would refuse it
+    /// as damaged: a false halt on a store that lost nothing. With the manifest
+    /// written at creation the reopen sweeps the unnamed run and replays the
+    /// WAL.
+    #[test]
+    fn test_a_crash_in_the_first_flush_reopens_and_loses_no_key() {
+        let base = tempfile::tempdir().unwrap();
+        let db = base.path().join("db");
+        let image = base.path().join("image");
+        let config = || LsmConfig {
+            memtable_size: 1024 * 1024,
+            wal_enabled: true,
+            ..LsmConfig::default()
+        };
+        {
+            let mut tree = LsmTree::open(&db, config()).unwrap();
+            for i in 0u8..20 {
+                tree.insert(&Key::from([0u8, i]), &Value::from(vec![0u8; 30]))
+                    .unwrap();
+            }
+            tree.crash_at = Some(CrashPoint::FlushBeforeManifest);
+            assert!(tree.flush().is_err(), "the crash must fire");
+            copy_dir(&db, &image);
+        }
+        assert!(
+            fs::read_dir(image.join("active"))
+                .unwrap()
+                .any(|e| run_file_id(e.unwrap().file_name().to_str().unwrap()).is_some()),
+            "control: the crash left a run no manifest names"
+        );
+        let tree = LsmTree::open(&image, config()).expect("a first-flush crash is not damage");
+        assert_all_keys_present(&tree, 1, "after a crash in the first flush");
+    }
+
+    /// A read-only open of a store that has no lock file creates no lock file
+    /// and writes nothing: the directory is byte-identical, lock file absent.
+    #[test]
+    fn test_open_snapshot_read_only_without_a_lock_file_takes_and_creates_none() {
+        let base = tempfile::tempdir().unwrap();
+        let db = base.path().join("db");
+        {
+            let mut tree = LsmTree::open(&db, quiet_config()).unwrap();
+            flush_batches(&mut tree, 0..2);
+            tree.save_snapshot("snap", "label").unwrap();
+        }
+        fs::remove_file(db.join("lock")).unwrap();
+        let before = dir_image(&db);
+        let tree = LsmTree::open_snapshot_read_only(&db, "snap").unwrap();
+        assert!(tree._lock.is_none(), "no lock file: no lock is held");
+        assert_all_keys_present(&tree, 2, "the snapshot");
+        drop(tree);
+        assert!(!db.join("lock").exists(), "no lock file was created");
+        assert_eq!(before, dir_image(&db), "nothing was written");
+    }
+
+    /// `open_snapshot_read_only` reads the snapshot's keys and leaves the store
+    /// directory byte-identical, though the live state differs from the
+    /// snapshot's (which `open_snapshot` would replace). Every write fails.
+    #[test]
+    fn test_open_snapshot_read_only_reads_and_changes_nothing() {
+        let base = tempfile::tempdir().unwrap();
+        let db = base.path().join("db");
+        {
+            let mut tree = LsmTree::open(&db, quiet_config()).unwrap();
+            flush_batches(&mut tree, 0..2);
+            tree.save_snapshot("snap", "label").unwrap();
+            // Live state moves on past the snapshot, and a WAL op is pending.
+            flush_batches(&mut tree, 2..4);
+            tree.insert(&Key::from([9u8, 9]), &Value::from(vec![9u8]))
+                .unwrap();
+        }
+        let before = dir_image(&db);
+
+        let mut tree = LsmTree::open_snapshot_read_only(&db, "snap").unwrap();
+        assert_all_keys_present(&tree, 2, "the snapshot");
+        assert!(
+            tree.get(&Key::from([3u8, 0])).unwrap().is_none(),
+            "the live state past the snapshot is not read"
+        );
+        assert!(matches!(
+            tree.insert(&Key::from([0u8]), &Value::from(vec![0u8])),
+            Err(Error::ReadOnly)
+        ));
+        assert!(matches!(
+            tree.delete(&Key::from([0u8])),
+            Err(Error::ReadOnly)
+        ));
+        assert!(matches!(tree.flush(), Err(Error::ReadOnly)));
+        assert!(matches!(tree.save_snapshot("x", "y"), Err(Error::ReadOnly)));
+        assert!(matches!(
+            tree.restore_from_snapshot("snap"),
+            Err(Error::ReadOnly)
+        ));
+        drop(tree);
+
+        assert_eq!(before, dir_image(&db), "the store is byte-identical");
+
+        // Unknown name, and a store directory that does not exist: refused, and
+        // nothing is created.
+        assert!(matches!(
+            LsmTree::open_snapshot_read_only(&db, "nope"),
+            Err(Error::SnapshotNotFound(_))
+        ));
+        let absent = base.path().join("absent");
+        assert!(LsmTree::open_snapshot_read_only(&absent, "snap").is_err());
+        assert!(!absent.exists(), "a read-only open creates no directory");
+        assert_eq!(before, dir_image(&db));
+    }
+
+    /// A store a live session holds is refused by the read-only open, as by
+    /// `open`.
+    #[test]
+    fn test_open_snapshot_read_only_refuses_a_held_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let mut held = LsmTree::open(&db, quiet_config()).unwrap();
+        flush_batches(&mut held, 0..1);
+        held.save_snapshot("snap", "label").unwrap();
+        assert!(matches!(
+            LsmTree::open_snapshot_read_only(&db, "snap"),
+            Err(Error::DatabaseLocked(_))
+        ));
     }
 
     /// A named run whose file is corrupt is the same typed error.
