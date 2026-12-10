@@ -162,6 +162,74 @@ pub(crate) fn candidates(
     pairing: &StorePairing,
     load_hash: &mut dyn FnMut(&Path) -> Option<Hash32>,
 ) -> Vec<Candidate> {
+    candidates_and_passed_over(
+        database_path,
+        chain_db,
+        k,
+        pairing,
+        load_hash,
+        &mut Vec::new(),
+    )
+}
+
+/// A ledger snapshot the node does not start from, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PassedOver {
+    pub path: PathBuf,
+    pub slot: u64,
+    pub reason: &'static str,
+}
+
+/// Why a candidate of this depth is not a start point; `None` when it is
+/// one. `immutable_db_is_empty`: only a k-deep snapshot is one then.
+pub(crate) fn not_a_start_point(depth: Depth, immutable_db_is_empty: bool) -> Option<&'static str> {
+    match depth {
+        Depth::Shallow => Some(
+            "its tip is on the selected chain but fewer than k blocks below the selected tip: \
+             a rollback target, not a start point",
+        ),
+        Depth::Immutable if immutable_db_is_empty => Some(
+            "the ImmutableDB is empty, so only a snapshot k blocks below the selected tip is a \
+             start point",
+        ),
+        Depth::KDeep | Depth::Immutable => None,
+    }
+}
+
+/// Log, at info, every passed-over snapshot newer than the start point the
+/// node used (`start_slot`; `None` for genesis), with the reason. Without it
+/// an operator cannot tell why an older snapshot was restored.
+pub(crate) fn log_passed_over(passed_over: &[PassedOver], start_slot: Option<u64>) {
+    for p in passed_over {
+        if start_slot.is_none_or(|s| p.slot > s) {
+            info!(
+                snapshot = %p.path.display(),
+                slot = p.slot,
+                start_slot = ?start_slot,
+                reason = p.reason,
+                "Ledger snapshot newer than the start point passed over",
+            );
+        }
+    }
+}
+
+/// [`candidates`], also recording in `passed_over` every snapshot file left
+/// out, and why.
+pub(crate) fn candidates_and_passed_over(
+    database_path: &Path,
+    chain_db: &dugite_storage::ChainDB,
+    k: u64,
+    pairing: &StorePairing,
+    load_hash: &mut dyn FnMut(&Path) -> Option<Hash32>,
+    passed_over: &mut Vec<PassedOver>,
+) -> Vec<Candidate> {
+    let mut pass = |path: &Path, slot: u64, reason: &'static str| {
+        passed_over.push(PassedOver {
+            path: path.to_path_buf(),
+            slot,
+            reason,
+        });
+    };
     let tip_block_no = chain_db.get_tip().block_number.0;
     let immutable_tip_block_no = chain_db.get_immutable_tip().block_number.0;
     let has_immutable = chain_db.get_immutable_tip_point().is_some();
@@ -185,12 +253,18 @@ pub(crate) fn candidates(
             .or_else(|| load_hash(&file.path))
         else {
             debug!(snapshot = %file.path.display(), "ledger snapshot tip unknown; not a candidate");
+            pass(&file.path, slot, "its tip hash is unknown");
             continue;
         };
         if needs_store && store_tip != Some(hash) {
             debug!(
                 snapshot = %file.path.display(),
                 "ledger snapshot has no UTxO store snapshot saved at its tip; not a candidate"
+            );
+            pass(
+                &file.path,
+                slot,
+                "it has no UTxO store snapshot saved at its tip",
             );
             continue;
         }
@@ -199,6 +273,7 @@ pub(crate) fn candidates(
                 snapshot = %file.path.display(),
                 "ledger snapshot tip is not on the selected chain"
             );
+            pass(&file.path, slot, "its tip is not on the selected chain");
             continue;
         }
         let depth = match chain_db.get_volatile_block_meta(&hash) {
