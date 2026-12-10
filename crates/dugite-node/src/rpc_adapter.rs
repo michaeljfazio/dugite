@@ -45,39 +45,6 @@ use dugite_storage::ChainDB;
 use tokio::sync::{watch, RwLock};
 use tracing::debug;
 
-/// Reconstruct a `(numerator, denominator)` rational from a genesis
-/// JSON decimal like `activeSlotsCoeff: 0.05`. Deliberately narrow to
-/// the genesis-file use case, NOT a general float-to-rational algorithm
-/// (those don't terminate for values without a short decimal
-/// expansion): every real Cardano genesis file (mainnet/preview/preprod
-/// = 0.05; devnets typically 0.1/0.2/1.0) has at most a few significant
-/// decimal digits, so scaling to 9 digits of precision and reducing by
-/// the GCD recovers the exact value rather than an approximation.
-fn decimal_to_rational(x: f64) -> Option<(i32, u32)> {
-    if !x.is_finite() || x < 0.0 || x > i32::MAX as f64 {
-        return None;
-    }
-    const SCALE: i64 = 1_000_000_000;
-    let scaled = (x * SCALE as f64).round() as i64;
-    if scaled <= 0 {
-        return None;
-    }
-    let divisor = gcd(scaled, SCALE);
-    let numerator = scaled / divisor;
-    let denominator = SCALE / divisor;
-    i32::try_from(numerator)
-        .ok()
-        .zip(u32::try_from(denominator).ok())
-}
-
-fn gcd(a: i64, b: i64) -> i64 {
-    if b == 0 {
-        a
-    } else {
-        gcd(b, a % b)
-    }
-}
-
 /// Convert an `EraHistory` `Bound` (slot/epoch + picoseconds RELATIVE to
 /// system start) into an absolute-wall-clock `EraBoundaryView`, as the
 /// `EraBoundary.time` proto field (ms since Unix epoch) requires. 1 ms =
@@ -542,7 +509,9 @@ impl LedgerContext for NodeRpcAdapter {
             max_kes_evolutions: sg.max_k_e_s_evolutions as u32,
             slots_per_kes_period: sg.slots_per_k_e_s_period as u32,
             update_quorum: sg.update_quorum as u32,
-            active_slots_coeff: decimal_to_rational(sg.active_slots_coeff),
+            active_slots_coeff: i32::try_from(sg.active_slots_coeff.numerator())
+                .ok()
+                .zip(u32::try_from(sg.active_slots_coeff.denominator()).ok()),
         })
     }
 
@@ -905,37 +874,6 @@ mod tests {
         params.cost_models.plutus_v3 = Some(vec![8; 297]);
         let b = eval_cost_models_cbor(&params).expect("passed on");
         assert_ne!(a, b, "the bytes follow the ledger's models");
-    }
-
-    // ─── decimal_to_rational (issue #1009) ─────────────────────────────
-
-    #[test]
-    fn decimal_to_rational_matches_real_genesis_values() {
-        // mainnet / preview / preprod all use exactly this value.
-        assert_eq!(decimal_to_rational(0.05), Some((1, 20)));
-        // Common devnet values.
-        assert_eq!(decimal_to_rational(0.1), Some((1, 10)));
-        assert_eq!(decimal_to_rational(0.2), Some((1, 5)));
-        assert_eq!(decimal_to_rational(1.0), Some((1, 1)));
-    }
-
-    #[test]
-    fn decimal_to_rational_rejects_invalid_input() {
-        assert_eq!(decimal_to_rational(-0.05), None, "negative is invalid");
-        assert_eq!(
-            decimal_to_rational(0.0),
-            None,
-            "zero has no meaningful rational form here"
-        );
-        assert_eq!(decimal_to_rational(f64::NAN), None);
-        assert_eq!(decimal_to_rational(f64::INFINITY), None);
-    }
-
-    #[test]
-    fn gcd_matches_expected_values() {
-        assert_eq!(gcd(50_000_000, 1_000_000_000), 50_000_000);
-        assert_eq!(gcd(6, 4), 2);
-        assert_eq!(gcd(7, 5), 1);
     }
 
     // ─── system_start_unix_seconds ─────────────────────────────────────

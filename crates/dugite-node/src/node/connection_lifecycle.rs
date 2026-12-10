@@ -1265,7 +1265,7 @@ pub struct ConnectionLifecycleManager {
     /// Used to scale the rollback depth threshold from blocks to slots:
     /// with coeff=0.05, ~20 slots per block on average, so k blocks ≈ k*20 slots.
     /// Default: 0.05 (mainnet/preview).
-    active_slots_coeff: f64,
+    active_slots_coeff: (u64, u64),
 
     /// Active BlockFetch peer flag.
     ///
@@ -1539,7 +1539,7 @@ impl ConnectionLifecycleManager {
         >,
         byron_epoch_length: u64,
         security_param: u64,
-        active_slots_coeff: f64,
+        active_slots_coeff: (u64, u64),
         metrics: Arc<NodeMetrics>,
         mempool: Arc<Mempool>,
         peer_failure_tx: mpsc::Sender<(SocketAddr, PeerFailureKind)>,
@@ -4886,7 +4886,7 @@ impl ConnectionLifecycleManager {
             Arc::new(parking_lot::Mutex::new(HashMap::new())),
             432_000,
             2160,
-            0.05,
+            (1, 20),
             Arc::new(crate::metrics::NodeMetrics::new()),
             Arc::new(dugite_mempool::Mempool::new(
                 dugite_mempool::MempoolConfig::default(),
@@ -4967,7 +4967,7 @@ impl ConnectionLifecycleManager {
             Arc::new(parking_lot::Mutex::new(HashMap::new())),
             432_000,
             2160,
-            0.05,
+            (1, 20),
             Arc::new(crate::metrics::NodeMetrics::new()),
             Arc::new(dugite_mempool::Mempool::new(
                 dugite_mempool::MempoolConfig::default(),

@@ -2395,13 +2395,13 @@ impl LedgerState {
     /// frozen pulser's `ensCurPParams`. Leaving them at the decoder's default
     /// would make them differ from the live parameters in one field the moment
     /// `predictFuturePParams` copies the pulser's value into `futurePParams`.
-    pub fn set_imported_active_slots_coeff(&mut self, f: f64) {
-        self.epochs.protocol_params.active_slots_coeff = f;
-        self.epochs.prev_protocol_params.active_slots_coeff = f;
+    pub fn set_imported_active_slots_coeff(&mut self, f: dugite_primitives::transaction::Rational) {
+        self.epochs.protocol_params.active_slots_coeff = f.clone();
+        self.epochs.prev_protocol_params.active_slots_coeff = f.clone();
         let g = Arc::make_mut(&mut self.gov.governance);
         match &mut g.future_pparams {
             FuturePParams::DefinitePParamsUpdate(pp)
-            | FuturePParams::PotentialPParamsUpdate(Some(pp)) => pp.active_slots_coeff = f,
+            | FuturePParams::PotentialPParamsUpdate(Some(pp)) => pp.active_slots_coeff = f.clone(),
             _ => {}
         }
         if let Some(p) = g.drep_pulsing_state.as_mut() {

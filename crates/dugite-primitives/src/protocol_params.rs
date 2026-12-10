@@ -175,9 +175,14 @@ pub struct ProtocolParameters {
     pub protocol_version_minor: u64,
 
     // Consensus
-    /// Active slot coefficient (probability of a slot having a block)
+    /// Active slot coefficient (probability of a slot having a block), the exact genesis
+    /// `activeSlotsCoeff :: PositiveUnitInterval` as a reduced ratio. Never an `f64`: Haskell
+    /// derives the leader threshold, the stability window and the rewards expectation from
+    /// `unboundRational` of this value (cardano-ledger 95b369053fd3 `BaseTypes.hs` L742-756), so
+    /// a float approximation moves consensus for any network whose coefficient is not an exact
+    /// short decimal.
     #[serde(default = "default_active_slot_coeff")]
-    pub active_slots_coeff: f64,
+    pub active_slots_coeff: Rational,
 
     /// Decentralisation parameter (d): fraction of slots reserved for BFT
     /// overlay schedule. Range [0, 1] where 0 = fully decentralised (Praos),
@@ -227,9 +232,15 @@ pub struct ProtocolParameters {
     pub ref_script_cost_multiplier: Option<Rational>,
 }
 
-fn default_active_slot_coeff() -> f64 {
-    0.05
+fn default_active_slot_coeff() -> Rational {
+    MAINNET_ACTIVE_SLOTS_COEFF
 }
+
+/// Mainnet, preprod and preview `activeSlotsCoeff` (`0.05`), exactly `1 % 20`.
+pub const MAINNET_ACTIVE_SLOTS_COEFF: Rational = Rational {
+    numerator: 1,
+    denominator: 20,
+};
 
 /// Mainnet Shelley genesis `minUTxOValue` — never updated on-chain across the
 /// whole Shelley→Mary span (issue #919).
@@ -264,18 +275,19 @@ impl ProtocolParameters {
         self.min_fee_a = c.lovelace();
     }
 
-    /// Active slot coefficient (1/20 = 0.05 on mainnet)
-    pub fn active_slot_coeff(&self) -> f64 {
-        self.active_slots_coeff
+    /// Active slot coefficient as a float, for DISPLAY ONLY (metrics, query output). Consensus
+    /// and ledger code must use [`Self::active_slot_coeff_rational`].
+    pub fn active_slot_coeff_display_f64(&self) -> f64 {
+        self.active_slots_coeff.numerator as f64 / self.active_slots_coeff.denominator as f64
     }
 
-    /// Active slot coefficient as a rational (numerator, denominator).
-    ///
-    /// Converts the f64 `active_slots_coeff` to an exact rational by searching
-    /// for the smallest denominator that reconstructs the float exactly.
-    /// For mainnet (0.05) this returns (1, 20).
+    /// Active slot coefficient as the exact reduced ratio `(numerator, denominator)`
+    /// (mainnet: `(1, 20)`).
     pub fn active_slot_coeff_rational(&self) -> (u64, u64) {
-        f64_to_rational(self.active_slots_coeff)
+        (
+            self.active_slots_coeff.numerator,
+            self.active_slots_coeff.denominator,
+        )
     }
 
     /// Babbage/Conway minimum UTxO value for a simple ADA-only output (no
@@ -517,7 +529,7 @@ impl ProtocolParameters {
             },
             protocol_version_major: 9,
             protocol_version_minor: 0,
-            active_slots_coeff: 0.05,
+            active_slots_coeff: MAINNET_ACTIVE_SLOTS_COEFF,
             d: Rational {
                 numerator: 0,
                 denominator: 1,
@@ -532,71 +544,88 @@ impl ProtocolParameters {
     }
 }
 
-/// Convert an f64 to a rational numerator/denominator pair.
+/// `ceiling (multiplier * k / f)` as a `Word64`, for `f = f_num / f_den`: the stability window
+/// (`3k/f`) and the randomness stabilisation window (`4k/f`).
 ///
-/// Searches for the smallest denominator (up to common Cardano denominators,
-/// then up to 1,000,000) that reconstructs the float exactly. For Cardano
-/// protocol parameters this always finds a clean fraction (e.g., 0.05 = 1/20).
-pub fn f64_to_rational(value: f64) -> (u64, u64) {
-    if value == 0.0 {
-        return (0, 1);
-    }
-    if value == 1.0 {
-        return (1, 1);
-    }
-    // Try common denominators first (covers all known Cardano active_slot_coeff values)
-    for den in [1, 2, 4, 5, 10, 20, 25, 50, 100, 200, 1000, 10000] {
-        let num = (value * den as f64).round() as u64;
-        let reconstructed = num as f64 / den as f64;
-        if (reconstructed - value).abs() < 1e-15 {
-            let g = gcd(num, den);
-            return (num / g, den / g);
-        }
-    }
-    // Fallback: use 1_000_000 as denominator
-    let den = 1_000_000u64;
-    let num = (value * den as f64).round() as u64;
-    let g = gcd(num, den);
-    (num / g, den / g)
-}
-
-fn gcd(mut a: u64, mut b: u64) -> u64 {
-    while b != 0 {
-        let t = b;
-        b = a % b;
-        a = t;
-    }
-    a
-}
-
-/// Compute `ceil(numerator * k / f)` using integer arithmetic, where `f = f_num / f_den`.
+/// Haskell computes these over `Rational` and converts with `ceiling :: Rational -> Word64`
+/// (cardano-ledger 95b369053fd3 `Shelley/StabilityWindow.hs` L14-35:
+/// `computeStabilityWindow k asc = ceiling $ (3 * fromIntegral k) /. f`), and `ceiling` into a
+/// `Word64` goes through `fromInteger`, which reduces modulo `2^64`. The result here is that
+/// exact ceiling reduced modulo `2^64` too, computed without overflow for every input: with
+/// `a = multiplier * k` (at most `(2^64 - 1)^2`, so it fits a `u128`), `a = q * f_num + r` and
 ///
-/// This computes `ceil(numerator * k * f_den / f_num)` without floating-point.
-/// Used for stability window (3k/f) and randomness stabilisation window (4k/f).
+/// ```text
+/// ceil(a * f_den / f_num) = q * f_den + ceil(r * f_den / f_num)
+/// ```
+///
+/// where `r * f_den < f_num * f_den < 2^128` is exact, and `q * f_den` and the sum are taken
+/// modulo `2^128` (then `2^64`), which is exact modulo `2^64`. A genesis can only reach the
+/// wrap with an absurd `k` (`4k/f >= 2^64` needs `k > 2^62 * f`), but the value is then the one
+/// the Haskell node holds, not a panic, a wrapped intermediate or a clamp.
+///
+/// `f_num == 0` (unrepresentable: `activeSlotsCoeff` is a `PositiveUnitInterval`, never zero)
+/// gives `u64::MAX`, a window nothing reaches.
 pub fn ceiling_div_by_rational(multiplier: u64, k: u64, f_num: u64, f_den: u64) -> u64 {
-    assert!(f_num > 0, "active_slot_coeff numerator must be > 0");
-    let numerator = multiplier as u128 * k as u128 * f_den as u128;
-    let denominator = f_num as u128;
-    numerator.div_ceil(denominator) as u64
+    if f_num == 0 {
+        return u64::MAX;
+    }
+    let a = u128::from(multiplier) * u128::from(k);
+    let (num, den) = (u128::from(f_num), u128::from(f_den));
+    let (q, r) = (a / num, a % num);
+    let exact_tail = (r * den).div_ceil(num);
+    q.wrapping_mul(den).wrapping_add(exact_tail) as u64
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_f64_to_rational_mainnet() {
-        // Mainnet: active_slot_coeff = 0.05 = 1/20
-        assert_eq!(f64_to_rational(0.05), (1, 20));
+    /// The exact `ceiling (m * k / f)` modulo `2^64`, as Haskell's `ceiling :: Rational ->
+    /// Word64` gives it, computed in big integers.
+    fn haskell_window(m: u64, k: u64, f_num: u64, f_den: u64) -> u64 {
+        use num_bigint::BigUint;
+        let a = BigUint::from(m) * BigUint::from(k) * BigUint::from(f_den);
+        let n = BigUint::from(f_num);
+        let ceil = (&a + &n - 1u8) / &n;
+        let low = ceil % (BigUint::from(1u8) << 64);
+        u64::try_from(low).unwrap()
     }
 
+    /// At the extremes (`k = u64::MAX`, `f` at the `PositiveUnitInterval` floor `1 % 10^19`,
+    /// a full-width `Word64` ratio) the products no longer fit a `u128`; the window is still
+    /// Haskell's exact ceiling modulo `2^64`, with no panic and no clamp.
     #[test]
-    fn test_f64_to_rational_common_values() {
-        assert_eq!(f64_to_rational(0.0), (0, 1));
-        assert_eq!(f64_to_rational(1.0), (1, 1));
-        assert_eq!(f64_to_rational(0.5), (1, 2));
-        assert_eq!(f64_to_rational(0.1), (1, 10));
-        assert_eq!(f64_to_rational(0.25), (1, 4));
+    fn ceiling_div_by_rational_is_exact_modulo_2_64_at_the_extremes() {
+        let eps = (1u64, 10_000_000_000_000_000_000u64);
+        let cases = [
+            (3, u64::MAX, eps.0, eps.1),
+            (4, u64::MAX, eps.0, eps.1),
+            (4, u64::MAX, 1, u64::MAX),
+            (u64::MAX, u64::MAX, 1, u64::MAX),
+            (4, u64::MAX, u64::MAX - 1, u64::MAX),
+            (
+                4,
+                u64::MAX,
+                9_999_999_999_999_999_999,
+                10_000_000_000_000_000_000,
+            ),
+            (4, 1u64 << 62, 1, 20),
+            (3, 2160, 1, 20),
+            (4, 2160, 1, 3),
+            (3, 0, 1, 20),
+        ];
+        for (m, k, n, d) in cases {
+            assert_eq!(
+                ceiling_div_by_rational(m, k, n, d),
+                haskell_window(m, k, n, d),
+                "ceiling({m} * {k} * {d} / {n}) mod 2^64"
+            );
+        }
+        // A window just past 2^64 wraps to its low bits, as `fromInteger` does.
+        assert_eq!(ceiling_div_by_rational(4, 1u64 << 62, 1, 1), 0);
+        assert_eq!(ceiling_div_by_rational(4, (1u64 << 62) + 1, 1, 1), 4);
+        // A zero numerator is unrepresentable; it gives a window nothing reaches.
+        assert_eq!(ceiling_div_by_rational(3, 2160, 0, 1), u64::MAX);
     }
 
     #[test]

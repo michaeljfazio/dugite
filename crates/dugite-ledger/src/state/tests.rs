@@ -835,7 +835,10 @@ fn test_expected_blocks_zero_clamped_to_one() {
     // division-by-zero (or silent reward skip) in the expansion calculation.
     let mut params = ProtocolParameters::mainnet_defaults();
     // Tiny coefficient: 1e-10 * 432000 ≈ 0.0000432 → floor = 0
-    params.active_slots_coeff = 1e-10;
+    params.active_slots_coeff = dugite_primitives::transaction::Rational {
+        numerator: 1,
+        denominator: 10_000_000_000,
+    };
     let mut state = LedgerState::new(params);
     state.epoch_length = 432000;
     state.epochs.reserves = Lovelace(10_000_000_000_000_000);
@@ -6784,17 +6787,74 @@ fn test_randomness_stabilisation_window_mainnet() {
 fn test_randomness_stabilisation_window_preview() {
     // Preview: k=432, f=0.05 → ceil(4*432/0.05) = 34560
     let mut params = ProtocolParameters::mainnet_defaults();
-    params.active_slots_coeff = 0.05;
+    params.active_slots_coeff = dugite_primitives::transaction::Rational {
+        numerator: 1,
+        denominator: 20,
+    };
     let mut state = LedgerState::new(params);
     state.set_epoch_length(86400, 432);
     assert_eq!(state.randomness_stabilisation_window, 34560);
+}
+
+/// A coefficient that is not an exact short decimal reaches the ledger's own consumers unchanged.
+///
+/// Haskell derives the windows and the reward expectation from `unboundRational` of the genesis
+/// `PositiveUnitInterval` (cardano-ledger 95b369053fd3: `Shelley/StabilityWindow.hs` L14-35,
+/// `LedgerState/PulsingReward.hs` L127-129). With f = 300007 / 10^7 the f64 round trip rounded
+/// to millionths (0.030001): the windows and the expected block count all moved. With
+/// f = 3 / 7 it moved the windows by a slot.
+#[test]
+fn an_exact_active_slots_coeff_reaches_the_windows_and_the_expected_blocks() {
+    use dugite_primitives::transaction::Rational;
+    let ceil_div = |m: u128, f: (u64, u64)| (m * f.1 as u128).div_ceil(f.0 as u128) as u64;
+    for f in [(300_007u64, 10_000_000u64), (3, 7), (1, 10_000_000)] {
+        let mut params = ProtocolParameters::mainnet_defaults();
+        params.active_slots_coeff = Rational {
+            numerator: f.0,
+            denominator: f.1,
+        };
+        let mut state = LedgerState::new(params);
+        state.set_epoch_length(10_000_000, 2160);
+        assert_eq!(
+            state.randomness_stabilisation_window,
+            ceil_div(4 * 2160, f),
+            "4k/f for f = {f:?}"
+        );
+        assert_eq!(
+            state.stability_window_3kf,
+            ceil_div(3 * 2160, f),
+            "3k/f for f = {f:?}"
+        );
+        // The reward expectation, through the same accessor the epoch boundary uses.
+        let asc = state.epochs.protocol_params.active_slot_coeff_rational();
+        assert_eq!(asc, f);
+        let step = crate::state::reward_pulser::start_step_monetary(
+            (3, 1000),
+            (1, 5),
+            (0, 1),
+            asc,
+            1_000_000_000_000_000,
+            0,
+            1,
+            10_000_000,
+            45_000_000_000_000_000,
+        );
+        assert_eq!(
+            step.expected_blocks,
+            (10_000_000u128 * f.0 as u128 / f.1 as u128).max(1) as u64,
+            "floor((1 - d) * f * slotsPerEpoch) for f = {f:?}"
+        );
+    }
 }
 
 #[test]
 fn test_randomness_stabilisation_window_exact_for_tenth() {
     // f=0.1 = 1/10, k=100 → ceil(4*100/(1/10)) = 4000
     let mut params = ProtocolParameters::mainnet_defaults();
-    params.active_slots_coeff = 0.1;
+    params.active_slots_coeff = dugite_primitives::transaction::Rational {
+        numerator: 1,
+        denominator: 10,
+    };
     let mut state = LedgerState::new(params);
     state.set_epoch_length(100000, 100);
     assert_eq!(state.randomness_stabilisation_window, 4000);
@@ -6804,7 +6864,10 @@ fn test_randomness_stabilisation_window_exact_for_tenth() {
 fn test_randomness_stabilisation_window_ceil_rounds_up() {
     // f=0.25 = 1/4, k=3 → ceil(4*3/(1/4)) = ceil(48) = 48
     let mut params = ProtocolParameters::mainnet_defaults();
-    params.active_slots_coeff = 0.25;
+    params.active_slots_coeff = dugite_primitives::transaction::Rational {
+        numerator: 1,
+        denominator: 4,
+    };
     let mut state = LedgerState::new(params);
     state.set_epoch_length(1000, 3);
     assert_eq!(state.randomness_stabilisation_window, 48);
@@ -14003,7 +14066,10 @@ fn test_reward_cross_validation_epoch_1239() {
         denominator: 10,
     };
     // Preview active_slot_coeff = 0.05 (same as mainnet)
-    params.active_slots_coeff = 0.05;
+    params.active_slots_coeff = dugite_primitives::transaction::Rational {
+        numerator: 1,
+        denominator: 20,
+    };
 
     // ---- Build the ledger state matching the start of epoch 1239 ----
     let mut state = LedgerState::new(params);
@@ -15814,7 +15880,10 @@ fn test_rupd_fires_at_first_epoch_canonical_treasury() {
         numerator: 2,
         denominator: 10,
     };
-    params.active_slots_coeff = 0.05;
+    params.active_slots_coeff = dugite_primitives::transaction::Rational {
+        numerator: 1,
+        denominator: 20,
+    };
     params.protocol_version_major = 9;
 
     let mut state = LedgerState::new(params);
@@ -15916,7 +15985,10 @@ fn test_rupd_compounding_treasury_over_three_epochs() {
         numerator: 2,
         denominator: 10,
     };
-    params.active_slots_coeff = 0.05;
+    params.active_slots_coeff = dugite_primitives::transaction::Rational {
+        numerator: 1,
+        denominator: 20,
+    };
     params.protocol_version_major = 9;
 
     let mut state = LedgerState::new(params);
@@ -19004,7 +19076,10 @@ fn over_120_credentials_keeps_the_rupd_fold_pulsing_across_the_window() {
     params.tau = rat(1, 5);
     params.a0 = rat(3, 10);
     params.n_opt = 500;
-    params.active_slots_coeff = 0.5;
+    params.active_slots_coeff = dugite_primitives::transaction::Rational {
+        numerator: 1,
+        denominator: 2,
+    };
 
     let mut state = LedgerState::new(params.clone());
     // The DEVNET's own shape, which is the configuration #1071 must be
@@ -19218,7 +19293,10 @@ fn first_pulse_applies_the_pv6_prefilter_to_the_queue_head() {
     params.tau = rat(1, 5);
     params.a0 = rat(3, 10);
     params.n_opt = 500;
-    params.active_slots_coeff = 0.05;
+    params.active_slots_coeff = dugite_primitives::transaction::Rational {
+        numerator: 1,
+        denominator: 20,
+    };
 
     let mut state = LedgerState::new(params.clone());
     state.epoch_length = 1000;
@@ -21541,9 +21619,16 @@ fn likelihood_uses_a_negative_circulation_when_reserves_exceed_the_supply() {
 
     let mut params = ProtocolParameters::mainnet_defaults();
     params.protocol_version_major = 9;
-    params.active_slots_coeff = 0.2;
+    params.active_slots_coeff = dugite_primitives::transaction::Rational {
+        numerator: 1,
+        denominator: 5,
+    };
     let mut state = LedgerState::new(params);
-    state.epochs.prev_protocol_params.active_slots_coeff = 0.2;
+    state.epochs.prev_protocol_params.active_slots_coeff =
+        dugite_primitives::transaction::Rational {
+            numerator: 1,
+            denominator: 5,
+        };
     state.epoch_length = 4320;
     state.shelley_transition_epoch = 0;
     state.byron_epoch_length = 0;
@@ -22372,7 +22457,10 @@ fn signed_circulation_boundary(
     params.tau = rat(1, 5);
     params.a0 = rat(3, 10);
     params.n_opt = 500;
-    params.active_slots_coeff = 0.05;
+    params.active_slots_coeff = dugite_primitives::transaction::Rational {
+        numerator: 1,
+        denominator: 20,
+    };
 
     let mut state = LedgerState::new(params.clone());
     state.epoch_length = 1000;
@@ -22801,9 +22889,16 @@ mod gov_import {
         hs.new_epoch_state.gov_state.future_pparams = Some(pv10());
         hs.new_epoch_state.gov_state.drep_pulsing = Some(pulser_enacting_param_change(5));
         let mut state = LedgerState::from_haskell_snapshot(&hs);
-        state.set_imported_active_slots_coeff(0.25);
-        assert_eq!(state.epochs.protocol_params.active_slots_coeff, 0.25);
-        assert_eq!(state.epochs.prev_protocol_params.active_slots_coeff, 0.25);
+        let quarter = dugite_primitives::transaction::Rational {
+            numerator: 1,
+            denominator: 4,
+        };
+        state.set_imported_active_slots_coeff(quarter.clone());
+        assert_eq!(state.epochs.protocol_params.active_slots_coeff, quarter);
+        assert_eq!(
+            state.epochs.prev_protocol_params.active_slots_coeff,
+            quarter
+        );
         assert_eq!(
             state
                 .gov
@@ -22812,7 +22907,7 @@ mod gov_import {
                 .known()
                 .unwrap()
                 .active_slots_coeff,
-            0.25
+            quarter
         );
         assert_eq!(
             state
@@ -22822,7 +22917,7 @@ mod gov_import {
                 .unwrap()
                 .cur_pparams
                 .active_slots_coeff,
-            0.25
+            quarter
         );
     }
 
