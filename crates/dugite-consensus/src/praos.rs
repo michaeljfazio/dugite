@@ -5419,15 +5419,40 @@ mod tests {
         let info = pool_issuer_info_for(&header);
         let mut praos = praos;
         praos.set_strict_verification(false);
-        // A header 50 slots past the tip is inside the (huge) exact horizon.
-        let _ = praos.validate_header_full(
-            &header,
-            SlotNo(200),
-            Some(&info),
-            None,
-            ValidationMode::Replay,
-            Some(9),
-            Some(SlotNo(150)),
+        // A header near the tip is inside the (huge) exact horizon.
+        praos
+            .validate_header_full(
+                &header,
+                SlotNo(200),
+                Some(&info),
+                None,
+                ValidationMode::Replay,
+                Some(9),
+                Some(SlotNo(150)),
+            )
+            .expect("a header inside the exact horizon is accepted");
+        // A header past the (exact, huge) horizon is refused by the forecast check, not by
+        // arithmetic that wrapped.
+        let far = make_valid_header(64_800_000_000 + 150 + 2);
+        let err = praos
+            .validate_header_full(
+                &far,
+                SlotNo(64_800_000_000 + 1000),
+                Some(&info),
+                None,
+                ValidationMode::Replay,
+                Some(9),
+                Some(SlotNo(150)),
+            )
+            .expect_err("beyond the forecast horizon");
+        // `max_for = succ(tip) + 3k/f`, the exact window: the old f64 path could not even
+        // represent this coefficient.
+        assert!(
+            matches!(
+                &err,
+                ConsensusError::OutsideForecast(e) if e.max_for == SlotNo(151 + 64_800_000_000)
+            ),
+            "refused by the exact horizon, got {err:?}"
         );
     }
 

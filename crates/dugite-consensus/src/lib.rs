@@ -45,23 +45,12 @@ pub use slot_leader::{compute_leader_schedule, LeaderSlot};
 /// `f = positiveUnitIntervalNonZeroRational . activeSlotVal $ asc` (cardano-ledger
 /// 95b369053fd3, `Shelley/StabilityWindow.hs` L14-21).
 ///
-/// Returns `u64::MAX` when `f` is zero or the window does not fit a `u64` (effectively
-/// disabling the gate, which is safe).
+/// One implementation with the ledger's windows:
+/// [`dugite_primitives::protocol_params::ceiling_div_by_rational`], exact for every input and
+/// reduced modulo `2^64` as Haskell's `ceiling :: Rational -> Word64` is. A zero `f`
+/// (unrepresentable) gives `u64::MAX`, a window nothing reaches.
 pub fn stability_window_slots(k: u64, f: (u64, u64)) -> u64 {
-    let (f_num, f_den) = f;
-    if f_num == 0 || f_den == 0 {
-        // Degenerate: disable the gate (caller treats u64::MAX as "no limit").
-        return u64::MAX;
-    }
-    // ceil(3k / (num/den)) = ceil(3k * den / num), in u128 (3 * 2^64 * 2^64 < 2^130 would
-    // overflow, so check the product).
-    match 3u128
-        .checked_mul(u128::from(k))
-        .and_then(|p| p.checked_mul(u128::from(f_den)))
-    {
-        Some(prod) => u64::try_from(prod.div_ceil(u128::from(f_num))).unwrap_or(u64::MAX),
-        None => u64::MAX,
-    }
+    dugite_primitives::protocol_params::ceiling_div_by_rational(3, k, f.0, f.1)
 }
 
 #[cfg(test)]

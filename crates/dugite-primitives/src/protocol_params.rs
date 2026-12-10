@@ -544,20 +544,89 @@ impl ProtocolParameters {
     }
 }
 
-/// Compute `ceil(numerator * k / f)` using integer arithmetic, where `f = f_num / f_den`.
+/// `ceiling (multiplier * k / f)` as a `Word64`, for `f = f_num / f_den`: the stability window
+/// (`3k/f`) and the randomness stabilisation window (`4k/f`).
 ///
-/// This computes `ceil(numerator * k * f_den / f_num)` without floating-point.
-/// Used for stability window (3k/f) and randomness stabilisation window (4k/f).
+/// Haskell computes these over `Rational` and converts with `ceiling :: Rational -> Word64`
+/// (cardano-ledger 95b369053fd3 `Shelley/StabilityWindow.hs` L14-35:
+/// `computeStabilityWindow k asc = ceiling $ (3 * fromIntegral k) /. f`), and `ceiling` into a
+/// `Word64` goes through `fromInteger`, which reduces modulo `2^64`. The result here is that
+/// exact ceiling reduced modulo `2^64` too, computed without overflow for every input: with
+/// `a = multiplier * k` (at most `(2^64 - 1)^2`, so it fits a `u128`), `a = q * f_num + r` and
+///
+/// ```text
+/// ceil(a * f_den / f_num) = q * f_den + ceil(r * f_den / f_num)
+/// ```
+///
+/// where `r * f_den < f_num * f_den < 2^128` is exact, and `q * f_den` and the sum are taken
+/// modulo `2^128` (then `2^64`), which is exact modulo `2^64`. A genesis can only reach the
+/// wrap with an absurd `k` (`4k/f >= 2^64` needs `k > 2^62 * f`), but the value is then the one
+/// the Haskell node holds, not a panic, a wrapped intermediate or a clamp.
+///
+/// `f_num == 0` (unrepresentable: `activeSlotsCoeff` is a `PositiveUnitInterval`, never zero)
+/// gives `u64::MAX`, a window nothing reaches.
 pub fn ceiling_div_by_rational(multiplier: u64, k: u64, f_num: u64, f_den: u64) -> u64 {
-    assert!(f_num > 0, "active_slot_coeff numerator must be > 0");
-    let numerator = multiplier as u128 * k as u128 * f_den as u128;
-    let denominator = f_num as u128;
-    numerator.div_ceil(denominator) as u64
+    if f_num == 0 {
+        return u64::MAX;
+    }
+    let a = u128::from(multiplier) * u128::from(k);
+    let (num, den) = (u128::from(f_num), u128::from(f_den));
+    let (q, r) = (a / num, a % num);
+    let exact_tail = (r * den).div_ceil(num);
+    q.wrapping_mul(den).wrapping_add(exact_tail) as u64
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The exact `ceiling (m * k / f)` modulo `2^64`, as Haskell's `ceiling :: Rational ->
+    /// Word64` gives it, computed in big integers.
+    fn haskell_window(m: u64, k: u64, f_num: u64, f_den: u64) -> u64 {
+        use num_bigint::BigUint;
+        let a = BigUint::from(m) * BigUint::from(k) * BigUint::from(f_den);
+        let n = BigUint::from(f_num);
+        let ceil = (&a + &n - 1u8) / &n;
+        let low = ceil % (BigUint::from(1u8) << 64);
+        u64::try_from(low).unwrap()
+    }
+
+    /// At the extremes (`k = u64::MAX`, `f` at the `PositiveUnitInterval` floor `1 % 10^19`,
+    /// a full-width `Word64` ratio) the products no longer fit a `u128`; the window is still
+    /// Haskell's exact ceiling modulo `2^64`, with no panic and no clamp.
+    #[test]
+    fn ceiling_div_by_rational_is_exact_modulo_2_64_at_the_extremes() {
+        let eps = (1u64, 10_000_000_000_000_000_000u64);
+        let cases = [
+            (3, u64::MAX, eps.0, eps.1),
+            (4, u64::MAX, eps.0, eps.1),
+            (4, u64::MAX, 1, u64::MAX),
+            (u64::MAX, u64::MAX, 1, u64::MAX),
+            (4, u64::MAX, u64::MAX - 1, u64::MAX),
+            (
+                4,
+                u64::MAX,
+                9_999_999_999_999_999_999,
+                10_000_000_000_000_000_000,
+            ),
+            (4, 1u64 << 62, 1, 20),
+            (3, 2160, 1, 20),
+            (4, 2160, 1, 3),
+            (3, 0, 1, 20),
+        ];
+        for (m, k, n, d) in cases {
+            assert_eq!(
+                ceiling_div_by_rational(m, k, n, d),
+                haskell_window(m, k, n, d),
+                "ceiling({m} * {k} * {d} / {n}) mod 2^64"
+            );
+        }
+        // A window just past 2^64 wraps to its low bits, as `fromInteger` does.
+        assert_eq!(ceiling_div_by_rational(4, 1u64 << 62, 1, 1), 0);
+        assert_eq!(ceiling_div_by_rational(4, (1u64 << 62) + 1, 1, 1), 4);
+        // A zero numerator is unrepresentable; it gives a window nothing reaches.
+        assert_eq!(ceiling_div_by_rational(3, 2160, 0, 1), u64::MAX);
+    }
 
     #[test]
     fn test_active_slot_coeff_rational() {
