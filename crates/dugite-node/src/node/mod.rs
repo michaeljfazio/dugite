@@ -13001,7 +13001,10 @@ impl Node {
         let current_era = ls.era_at_slot_after_tick(next_slot.0);
         // The pool as `implGetSnapshotFor` hands it to the forger: revalidated against the
         // ledger ticked to the forging slot (#1623). The ledger read lock is held across the
-        // revalidation (as the post-block sweep holds it) and released before forging.
+        // revalidation (as the post-block sweep holds it) and released before forging. The
+        // verdict runs at `next_slot`, so a tx whose TTL has expired there is left out, and so
+        // is every tx spending its outputs (an expired tx in a forged block was the proximate
+        // cause of forged block c777daed... being rejected by preview on 2026-04-27).
         let slot_config = {
             let mut sc = ls.slot_config;
             let eh = self.era_history.read().await;
@@ -13030,11 +13033,6 @@ impl Node {
             max_block_ex_steps,
         );
         drop(ls);
-        // Pass `next_slot` so the mempool excludes TTL-expired txs from the
-        // forged block. Including a tx with `ttl < forge_slot` produces a
-        // block that fails Phase-1 validation on every conforming peer (this
-        // was the proximate cause of forged block c777daed... being rejected
-        // by the preview network on 2026-04-27).
         debug!(
             target: "forge",
             slot = next_slot.0,

@@ -16,9 +16,8 @@
 use dugite_ledger::state::LedgerState;
 use dugite_ledger::utxo::UtxoLookup;
 use dugite_ledger::validation::{ValidationContext, ValidationError};
-use dugite_primitives::hash::Hash32;
 use dugite_primitives::time::SlotNo;
-use dugite_primitives::transaction::Transaction;
+use dugite_primitives::transaction::{Transaction, TransactionInput};
 
 /// The verdict on one pooled transaction at `slot` under `params`: the MEMPOOL rule's own
 /// refusals, then the ledger's mempool reapplication (every state-dependent predicate; Phase-2
@@ -69,18 +68,57 @@ impl<V: UtxoLookup> UtxoLookup for UtxoViewRef<'_, V> {
     }
 }
 
-/// Whether `tx` spends, reads or posts collateral from an output of a transaction in
-/// `excluded`: a child of a tx the snapshot dropped cannot be in it either, though the pool's
-/// virtual UTxO still lists the parent's outputs.
-fn depends_on_excluded(tx: &Transaction, excluded: &std::collections::HashSet<Hash32>) -> bool {
-    !excluded.is_empty()
-        && tx
-            .body
+/// The UTxO the block being assembled has produced and consumed so far, on top of the ledger's.
+///
+/// `computeSnapshot` threads the ledger state through `reapplyTxs`, so every tx is judged
+/// against the outputs of the txs ACCEPTED before it. The verdict here reads the pool's virtual
+/// UTxO instead, which still lists the outputs of a tx this snapshot left out (a TTL expired at
+/// the forging slot, a fee the new parameters refuse), and of a tx that left the pool after the
+/// view was taken. So every input, reference input and collateral input of a candidate must
+/// resolve against the ledger's UTxO or an output of an earlier accepted tx, and not be spent
+/// by one; a tx that fails this is left out, and with it everything that spends its outputs.
+///
+/// Stricter than the ledger only where it leaves a tx out: the outputs of a Dijkstra
+/// sub-transaction are not tracked, so a tx spending one is not selected (it stays in the pool).
+#[derive(Default)]
+struct BlockUtxoDelta {
+    produced: std::collections::HashSet<TransactionInput>,
+    consumed: std::collections::HashSet<TransactionInput>,
+}
+
+impl BlockUtxoDelta {
+    /// The first input of `tx` that the ledger's UTxO plus this block so far does not hold.
+    fn unresolved<'t>(
+        &self,
+        tx: &'t Transaction,
+        on_chain: &impl Fn(&TransactionInput) -> bool,
+    ) -> Option<&'t TransactionInput> {
+        tx.body
             .inputs
             .iter()
             .chain(tx.body.reference_inputs.iter())
             .chain(tx.body.collateral.iter())
-            .any(|i| excluded.contains(&i.transaction_id))
+            .find(|i| self.consumed.contains(i) || !(self.produced.contains(i) || on_chain(i)))
+    }
+
+    /// Record the UTxO effect of `tx` entering the block: a phase-2-valid tx spends its inputs
+    /// and produces its outputs; a phase-2-invalid one spends its collateral and produces only
+    /// the collateral return, at index `|outputs|`.
+    fn record(&mut self, tx: &Transaction) {
+        let out = |index: usize| TransactionInput {
+            transaction_id: tx.hash,
+            index: index as u32,
+        };
+        if tx.is_valid {
+            self.consumed.extend(tx.body.inputs.iter().cloned());
+            self.produced.extend((0..tx.body.outputs.len()).map(out));
+        } else {
+            self.consumed.extend(tx.body.collateral.iter().cloned());
+            if tx.body.collateral_return.is_some() {
+                self.produced.insert(out(tx.body.outputs.len()));
+            }
+        }
+    }
 }
 
 /// The transactions the forger may put in a block at `forge_slot`: the FIFO prefix of the pool
@@ -88,9 +126,11 @@ fn depends_on_excluded(tx: &Transaction, excluded: &std::collections::HashSet<Ha
 /// `forge_slot` (`implGetSnapshotFor`). The pool is NOT modified: a tx dropped here stays for
 /// the next sweep to judge, as in Haskell.
 ///
-/// The ticked parameters are [`LedgerState::protocol_params_after_tick`]; Phase-2 is re-run
-/// when their basis differs from `recorded_basis` (`None` counts as different: fail closed).
-/// A tx that fails, and every tx that spends its outputs, is left out.
+/// The ticked parameters are [`LedgerState::protocol_params_after_tick`] (a queued update that is
+/// only `PotentialPParamsUpdate`, `Just` or not, yields the CURRENT ones, as TICKF does);
+/// Phase-2 is re-run when their basis differs from `recorded_basis` (`None` counts as
+/// different: fail closed). A tx that fails, and every tx that spends its outputs, is left out
+/// ([`BlockUtxoDelta`]).
 ///
 /// Limits (shared with admission, see the module doc of `reapply_tx_for_mempool`): the tick is
 /// modelled for the PARAMETER change only; a governance enactment other than a parameter
@@ -111,54 +151,68 @@ pub(crate) fn forge_snapshot(
     if mempool.is_empty() {
         return Vec::new();
     }
-    let ticked = ls.protocol_params_after_tick(forge_slot.0);
-    let rerun_phase2 =
-        dugite_ledger::validation::Phase2Basis::of(&ticked).invalidates(recorded_basis);
     let ctx = ls.mempool_validation_context();
     let view = dugite_ledger::utxo::CompositeUtxoView::new(
         &ls.utxo.utxo_set,
         mempool.virtual_utxo_snapshot(),
     );
-    let mut excluded: std::collections::HashSet<Hash32> = std::collections::HashSet::new();
-    let mut dropped = 0usize;
-    let txs = mempool.get_txs_for_block_filtered(
-        max_count,
-        max_block_body_size,
-        max_block_ex_mem,
-        max_block_ex_steps,
-        Some(forge_slot),
-        |tx| {
-            if depends_on_excluded(tx, &excluded) {
-                excluded.insert(tx.hash);
-                dropped += 1;
-                return false;
-            }
-            match pooled_tx_verdict(
-                tx,
-                &view,
-                &ticked,
-                forge_slot.0,
-                slot_config,
-                &ctx,
-                rerun_phase2,
-            ) {
-                Ok(()) => true,
-                Err(why) => {
-                    tracing::warn!(
-                        target: "forge",
-                        tx = %tx.hash,
-                        slot = forge_slot.0,
-                        ?why,
-                        "TraceForgeDropInvalidAtTick: tx no longer applies to the ledger ticked \
-                         to the forging slot — left out of the block (kept in the pool)"
-                    );
-                    excluded.insert(tx.hash);
-                    dropped += 1;
-                    false
-                }
-            }
+    forge_snapshot_by(
+        mempool,
+        ls,
+        forge_slot,
+        recorded_basis,
+        (
+            max_count,
+            max_block_body_size,
+            max_block_ex_mem,
+            max_block_ex_steps,
+        ),
+        |tx, params, rerun| {
+            pooled_tx_verdict(tx, &view, params, forge_slot.0, slot_config, &ctx, rerun)
         },
+    )
+}
+
+/// The parameters of the ledger ticked to `forge_slot` and whether the Phase-2 results of
+/// the pooled txs are stale under them: the ticked basis differs from the recorded one, or
+/// none is recorded (fail closed).
+fn ticked_params_and_rerun(
+    ls: &LedgerState,
+    forge_slot: SlotNo,
+    recorded_basis: Option<&dugite_ledger::validation::Phase2Basis>,
+) -> (dugite_primitives::protocol_params::ProtocolParameters, bool) {
+    let ticked = ls.protocol_params_after_tick(forge_slot.0);
+    let rerun = dugite_ledger::validation::Phase2Basis::of(&ticked).invalidates(recorded_basis);
+    (ticked, rerun)
+}
+
+/// [`forge_snapshot`] with the per-tx verdict injected (`tx`, the TICKED parameters, whether
+/// to re-run Phase-2).
+fn forge_snapshot_by(
+    mempool: &dugite_mempool::Mempool,
+    ls: &LedgerState,
+    forge_slot: SlotNo,
+    recorded_basis: Option<&dugite_ledger::validation::Phase2Basis>,
+    limits: (usize, usize, u64, u64),
+    verdict: impl FnMut(
+        &Transaction,
+        &dugite_primitives::protocol_params::ProtocolParameters,
+        bool,
+    ) -> Result<(), PooledTxRefusal>,
+) -> Vec<Transaction> {
+    let started = std::time::Instant::now();
+    let (ticked, rerun_phase2) = ticked_params_and_rerun(ls, forge_slot, recorded_basis);
+    let on_chain = |i: &TransactionInput| ls.utxo.utxo_set.contains(i);
+    let (txs, dropped) = select(
+        mempool,
+        forge_slot,
+        &ticked,
+        rerun_phase2,
+        limits,
+        on_chain,
+        verdict,
     );
+    let elapsed_ms = started.elapsed().as_millis() as u64;
     if dropped > 0 || rerun_phase2 {
         tracing::info!(
             target: "forge",
@@ -166,10 +220,78 @@ pub(crate) fn forge_snapshot(
             selected = txs.len(),
             dropped,
             rerun_phase2,
+            elapsed_ms,
+            "TraceForgingMempoolSnapshot: pool revalidated against the ticked ledger"
+        );
+    } else {
+        tracing::debug!(
+            target: "forge",
+            slot = forge_slot.0,
+            selected = txs.len(),
+            elapsed_ms,
             "TraceForgingMempoolSnapshot: pool revalidated against the ticked ledger"
         );
     }
     txs
+}
+
+/// The selection loop of [`forge_snapshot`], with the verdict injected: the FIFO prefix that
+/// fits `limits` (count, body bytes, ExUnits mem, steps), restricted to the txs whose inputs
+/// resolve against `on_chain` plus the txs accepted before them ([`BlockUtxoDelta`]) and that
+/// `verdict` accepts. A refused tx (a TTL expiry included: the verdict at the forging slot
+/// judges it) produces nothing, so every tx spending its outputs is left out too. Returns the
+/// txs and the number left out.
+#[allow(clippy::too_many_arguments)]
+fn select(
+    mempool: &dugite_mempool::Mempool,
+    forge_slot: SlotNo,
+    ticked: &dugite_primitives::protocol_params::ProtocolParameters,
+    rerun_phase2: bool,
+    limits: (usize, usize, u64, u64),
+    on_chain: impl Fn(&TransactionInput) -> bool,
+    mut verdict: impl FnMut(
+        &Transaction,
+        &dugite_primitives::protocol_params::ProtocolParameters,
+        bool,
+    ) -> Result<(), PooledTxRefusal>,
+) -> (Vec<Transaction>, usize) {
+    let mut block = BlockUtxoDelta::default();
+    let mut dropped = 0usize;
+    let txs = mempool.get_txs_for_block_filtered(limits.0, limits.1, limits.2, limits.3, |tx| {
+        if let Some(input) = block.unresolved(tx, &on_chain) {
+            tracing::warn!(
+                target: "forge",
+                tx = %tx.hash,
+                slot = forge_slot.0,
+                input = %format!("{}#{}", input.transaction_id, input.index),
+                "TraceForgeDropUnresolvedInput: an input is neither on chain nor produced by an \
+                 earlier tx of the block — left out of the block (kept in the pool)"
+            );
+            dropped += 1;
+            return false;
+        }
+        match verdict(tx, ticked, rerun_phase2) {
+            Ok(()) => {
+                // Accepted before the budget check: a tx that does not fit ends the selection
+                // (a strict prefix), so nothing after it reads this record.
+                block.record(tx);
+                true
+            }
+            Err(why) => {
+                tracing::warn!(
+                    target: "forge",
+                    tx = %tx.hash,
+                    slot = forge_slot.0,
+                    ?why,
+                    "TraceForgeDropInvalidAtTick: tx no longer applies to the ledger ticked \
+                     to the forging slot — left out of the block (kept in the pool)"
+                );
+                dropped += 1;
+                false
+            }
+        }
+    });
+    (txs, dropped)
 }
 
 #[cfg(test)]
@@ -177,6 +299,7 @@ mod tests {
     use super::*;
     use dugite_ledger::byron_fixture;
     use dugite_primitives::era::Era;
+    use dugite_primitives::hash::Hash32;
     use dugite_primitives::protocol_params::ProtocolParameters;
     use dugite_primitives::transaction::*;
     use dugite_primitives::value::{Lovelace, Value};
@@ -380,5 +503,318 @@ mod tests {
             !tail[..forge_block].contains("get_txs_for_block_with_ex_units_at("),
             "no unfiltered pool selection between the tick and the forge"
         );
+    }
+
+    /// The Phase-2 re-run flag reaches the verdict, with the TICKED parameters: set when the
+    /// ticked protocol version differs from the recorded basis, set when none is recorded,
+    /// clear when they match. (Forcing the flag false in the selection fails this.)
+    #[test]
+    fn the_phase2_rerun_flag_follows_the_ticked_basis() {
+        let mut ls = ledger();
+        // The boundary also moves the protocol version 10 -> 11.
+        let mut next = ls.epochs.protocol_params.clone();
+        next.protocol_version_major = 11;
+        std::sync::Arc::make_mut(&mut ls.gov.governance).future_pparams =
+            dugite_ledger::state::FuturePParams::DefinitePParamsUpdate(Box::new(next));
+        let tx = tx(0x01, outpoint(0xA1, 0), 10_000_000, 600_000);
+        let hash = tx.hash;
+        let pool = pool(vec![tx]);
+        let tip_basis = dugite_ledger::validation::Phase2Basis::of(&ls.epochs.protocol_params);
+        let seen = |slot: u64, recorded: Option<&dugite_ledger::validation::Phase2Basis>| {
+            let mut calls = Vec::new();
+            let txs = forge_snapshot_by(
+                &pool,
+                &ls,
+                SlotNo(slot),
+                recorded,
+                (500, 90_000, u64::MAX, u64::MAX),
+                |_, params, rerun| {
+                    calls.push((params.protocol_version_major, rerun));
+                    Ok(())
+                },
+            );
+            assert_eq!(txs.len(), 1);
+            assert_eq!(txs[0].hash, hash);
+            calls
+        };
+        let this_epoch = ls.first_slot_of_epoch(4) + 10;
+        let next_epoch = ls.first_slot_of_epoch(5) + 10;
+        assert_eq!(
+            seen(next_epoch, Some(&tip_basis)),
+            vec![(11, true)],
+            "ticked PV differs from the recorded basis: re-run, under the ticked parameters"
+        );
+        assert_eq!(
+            seen(this_epoch, Some(&tip_basis)),
+            vec![(10, false)],
+            "same basis: Phase-2 is not re-run"
+        );
+        assert_eq!(
+            seen(this_epoch, None),
+            vec![(10, true)],
+            "nothing recorded: fail closed"
+        );
+    }
+
+    /// A child of a parent whose TTL has expired at the forging slot is left out with it: the
+    /// verdict at the forging slot judges the TTL, so the parent enters the exclusion set.
+    #[test]
+    fn a_child_of_a_ttl_expired_parent_is_left_out() {
+        let ls = ledger();
+        let slot = ls.first_slot_of_epoch(4) + 10;
+        let mut parent = tx(0x01, outpoint(0xA1, 0), 10_000_000, 600_000);
+        parent.body.ttl = Some(SlotNo(slot)); // ttl == forge slot: expired (half-open interval)
+                                              // The ttl is part of the body: the fixture witness covers the (fixed) hash only.
+        let child = tx(0x03, outpoint(0x01, 0), 9_400_000, 600_000);
+        let other = tx(0x02, outpoint(0xA2, 0), 10_000_000, 600_000);
+        let (child_h, other_h) = (child.hash, other.hash);
+        let pool = pool(vec![parent, child, other]);
+        let got = snapshot(&pool, &ls, slot);
+        assert_eq!(got, vec![other_h], "neither the parent nor {child_h:?}");
+    }
+    /// A tx queued AHEAD of the tx whose output it spends is left out, though the pool's virtual
+    /// UTxO (which the verdict reads) holds that output: in the block it would spend an output
+    /// that does not exist yet. The parent, behind it, is selected.
+    #[test]
+    fn a_child_ahead_of_its_parent_in_the_pool_is_left_out() {
+        let ls = ledger();
+        let parent = tx(0x01, outpoint(0xA1, 0), 10_000_000, 600_000);
+        let child = tx(0x03, outpoint(0x01, 0), 9_400_000, 600_000);
+        let (parent_h, child_h) = (parent.hash, child.hash);
+        // `add_tx` admits without an input check, so the child can be queued first.
+        let pool = pool(vec![child, parent]);
+        let got = snapshot(&pool, &ls, ls.first_slot_of_epoch(4) + 10);
+        assert_eq!(got, vec![parent_h], "not {child_h:?}");
+        assert!(pool.contains(&child_h), "the pool is not modified");
+    }
+
+    /// An input that neither the ledger nor an earlier accepted tx produced is left out even
+    /// when the verdict passes the tx (the verdict's view of the pool may be stale: a parent
+    /// that left the pool after the view was taken); the output of an accepted tx is spendable
+    /// by a later one.
+    #[test]
+    fn the_block_utxo_is_threaded_through_the_selection() {
+        let ls = ledger();
+        let orphan = tx(0x03, outpoint(0x01, 0), 9_400_000, 600_000);
+        let first = tx(0x04, outpoint(0xA1, 0), 10_000_000, 600_000);
+        let grandchild = tx(0x06, outpoint(0x04, 0), 9_400_000, 600_000);
+        let (first_h, grandchild_h) = (first.hash, grandchild.hash);
+        let pool = pool(vec![orphan, first, grandchild]);
+        let basis = dugite_ledger::validation::Phase2Basis::of(&ls.epochs.protocol_params);
+        let got: Vec<_> = forge_snapshot_by(
+            &pool,
+            &ls,
+            SlotNo(ls.first_slot_of_epoch(4) + 10),
+            Some(&basis),
+            (500, 90_000, u64::MAX, u64::MAX),
+            |_, _, _| Ok(()),
+        )
+        .iter()
+        .map(|t| t.hash)
+        .collect();
+        assert_eq!(got, vec![first_h, grandchild_h]);
+    }
+
+    /// The signing key of the fixture witness, as a Shelley payment credential (a Plutus
+    /// context cannot carry a Byron address).
+    fn key_output(lovelace: u64) -> TransactionOutput {
+        TransactionOutput {
+            address: dugite_primitives::address::Address::Enterprise(
+                dugite_primitives::address::EnterpriseAddress {
+                    network: dugite_primitives::network::NetworkId::Mainnet,
+                    payment: dugite_primitives::credentials::Credential::VerificationKey(
+                        dugite_primitives::hash::Hash28::from_bytes(byron_fixture::root()),
+                    ),
+                },
+            ),
+            value: Value::lovelace(lovelace),
+            datum: OutputDatum::None,
+            script_ref: None,
+            is_legacy: true,
+            raw_cbor: None,
+        }
+    }
+
+    /// A Conway tx with hash `[tag; 32]` that spends the key-locked `fund` (10 ADA), posts the
+    /// key-locked `collateral`, and mints one token under a PlutusV1 policy `\_ _ -> body`.
+    fn plutus_mint(
+        tag: u8,
+        fund: TransactionInput,
+        collateral: TransactionInput,
+        body: dugite_uplc::term::Term,
+        params: &ProtocolParameters,
+    ) -> Transaction {
+        use dugite_primitives::value::AssetName;
+        use std::rc::Rc;
+        const FEE: u64 = 2_000_000;
+        let script = dugite_uplc::Program {
+            version: dugite_uplc::Program::version_triple(1, 0, 0),
+            term: dugite_uplc::term::Term::Lam(Rc::new(dugite_uplc::term::Term::Lam(Rc::new(
+                body,
+            )))),
+        }
+        .to_cbor()
+        .expect("encode script");
+        let policy = dugite_primitives::hash::blake2b_224_tagged(1, &script);
+        let mut t = tx(tag, fund, 10_000_000, FEE);
+        t.body.outputs = vec![key_output(10_000_000 - FEE)];
+        t.body.outputs[0]
+            .value
+            .multi_asset
+            .entry(policy)
+            .or_default()
+            .insert(AssetName(b"T".to_vec()), 1);
+        t.body
+            .mint
+            .entry(policy)
+            .or_default()
+            .insert(AssetName(b"T".to_vec()), 1);
+        t.body.collateral = vec![collateral];
+        t.witness_set.plutus_v1_scripts = vec![script];
+        t.witness_set.redeemers = vec![Redeemer {
+            tag: RedeemerTag::Mint,
+            index: 0,
+            data: PlutusData::Integer(0.into()),
+            ex_units: ExUnits {
+                mem: 1_000_000,
+                steps: 500_000_000,
+            },
+        }];
+        t.body.script_data_hash = Some(dugite_serialization::compute_script_data_hash(
+            &t.witness_set.redeemers,
+            &[],
+            &params.cost_models,
+            true,
+            false,
+            false,
+            None,
+            None,
+            true,
+        ));
+        t
+    }
+
+    /// The REAL verdict re-runs Phase-2 when the ticked basis differs from the recorded one: a
+    /// pooled tx whose minting policy fails is in the snapshot while its recorded Phase-2
+    /// verdict still holds (same basis: Phase-2 is skipped, as `reapplyValidatedTx` skips the
+    /// static rules), and is left out for a slot after a boundary that moves the protocol
+    /// version (Phase-2 runs and the script fails) or when no basis is recorded (fail closed).
+    /// The same tx with a policy that succeeds is in every snapshot, so the exclusion is the
+    /// evaluation's and not a Phase-1 rule of the new protocol version.
+    #[test]
+    fn a_rerun_of_phase2_at_the_tick_leaves_out_a_tx_whose_script_fails() {
+        let mut ls = ledger();
+        ls.epochs.protocol_params.cost_models = CostModels {
+            plutus_v1: Some(vec![100; 166]),
+            ..Default::default()
+        };
+        let mut next = ls.epochs.protocol_params.clone();
+        next.protocol_version_major = 11;
+        std::sync::Arc::make_mut(&mut ls.gov.governance).future_pparams =
+            dugite_ledger::state::FuturePParams::DefinitePParamsUpdate(Box::new(next));
+        for tag in [0xB1u8, 0xB2, 0xC1, 0xC2] {
+            ls.utxo
+                .utxo_set
+                .insert(outpoint(tag, 0), key_output(10_000_000));
+        }
+        let params = ls.epochs.protocol_params.clone();
+        let fails = plutus_mint(
+            0x11,
+            outpoint(0xB1, 0),
+            outpoint(0xB2, 0),
+            dugite_uplc::term::Term::Error,
+            &params,
+        );
+        let passes = plutus_mint(
+            0x12,
+            outpoint(0xC1, 0),
+            outpoint(0xC2, 0),
+            dugite_uplc::term::Term::Const(dugite_uplc::term::Constant::Unit),
+            &params,
+        );
+        let (fails_h, passes_h) = (fails.hash, passes.hash);
+        let pool = pool(vec![fails, passes]);
+        let tip_basis = dugite_ledger::validation::Phase2Basis::of(&params);
+        let at = |slot: u64, recorded: Option<&dugite_ledger::validation::Phase2Basis>| {
+            forge_snapshot(
+                &pool,
+                &ls,
+                &slot_config(),
+                SlotNo(slot),
+                recorded,
+                500,
+                90_000,
+                u64::MAX,
+                u64::MAX,
+            )
+            .iter()
+            .map(|t| t.hash)
+            .collect::<Vec<_>>()
+        };
+        let this_epoch = ls.first_slot_of_epoch(4) + 10;
+        let next_epoch = ls.first_slot_of_epoch(5) + 10;
+        assert_eq!(
+            at(this_epoch, Some(&tip_basis)),
+            vec![fails_h, passes_h],
+            "same basis: Phase-2 is not re-run"
+        );
+        assert_eq!(
+            at(next_epoch, Some(&tip_basis)),
+            vec![passes_h],
+            "the boundary moves the protocol version: Phase-2 runs and the failing policy is left out"
+        );
+        assert_eq!(
+            at(this_epoch, None),
+            vec![passes_h],
+            "nothing recorded: fail closed"
+        );
+        assert!(pool.contains(&fails_h), "the pool is not modified");
+    }
+    /// The UTxO effect recorded for an accepted tx is the ledger's: a phase-2-valid tx spends
+    /// its inputs and produces its outputs; a phase-2-invalid one spends only its collateral
+    /// and produces only its collateral return, at index `|outputs|`.
+    #[test]
+    fn the_block_delta_records_the_ledger_effect_of_each_validity_tag() {
+        let on_chain = |i: &TransactionInput| i.transaction_id == Hash32::from_bytes([0xA1; 32]);
+        let spend = |tag: u8, input: TransactionInput| tx(tag, input, 10_000_000, 600_000);
+
+        let mut block = BlockUtxoDelta::default();
+        let valid = spend(0x01, outpoint(0xA1, 0));
+        assert!(block.unresolved(&valid, &on_chain).is_none());
+        block.record(&valid);
+        let again = spend(0x02, outpoint(0xA1, 0));
+        assert_eq!(
+            block.unresolved(&again, &on_chain),
+            Some(&outpoint(0xA1, 0)),
+            "spent by an earlier tx of the block"
+        );
+        assert!(block
+            .unresolved(&spend(0x03, outpoint(0x01, 0)), &on_chain)
+            .is_none());
+
+        let mut block = BlockUtxoDelta::default();
+        let mut invalid = spend(0x04, outpoint(0xA1, 1));
+        invalid.is_valid = false;
+        invalid.body.collateral = vec![outpoint(0xA1, 2)];
+        invalid.body.collateral_return = Some(output(1_000_000));
+        block.record(&invalid);
+        assert!(
+            block
+                .unresolved(&spend(0x05, outpoint(0xA1, 1)), &on_chain)
+                .is_none(),
+            "the inputs of a phase-2-invalid tx are not spent"
+        );
+        assert!(block
+            .unresolved(&spend(0x06, outpoint(0xA1, 2)), &on_chain)
+            .is_some());
+        assert!(
+            block
+                .unresolved(&spend(0x07, outpoint(0x04, 1)), &on_chain)
+                .is_none(),
+            "the collateral return is output |outputs|"
+        );
+        assert!(block
+            .unresolved(&spend(0x08, outpoint(0x04, 0)), &on_chain)
+            .is_some());
     }
 }
