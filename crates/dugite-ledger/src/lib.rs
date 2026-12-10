@@ -22,8 +22,8 @@ pub use state::Rat;
 pub use state::{
     check_snapshot_backend_match, compute_reward_update, forced_reward_update,
     infer_backend_from_snapshot, pulsing_wire_view, BackendCheckResult, BlockValidationMode,
-    CertSubState, ConsensusSubState, EpochSubState, ForcedRewardUpdate, GovSubState, LedgerState,
-    LedgerStateSnapshot, PulsingWireView, SnapshotBackend, SnapshotMeta, UtxoSubState,
+    CertSubState, ConsensusSubState, EpochSubState, ForcedRewardUpdate, GovSubState, KnownHardFork,
+    LedgerState, LedgerStateSnapshot, PulsingWireView, SnapshotBackend, SnapshotMeta, UtxoSubState,
     WirePoolRewardInfo,
 };
 pub use utxo::{CompositeUtxoView, UtxoLookup, UtxoSet};

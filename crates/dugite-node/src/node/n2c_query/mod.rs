@@ -434,6 +434,7 @@ impl QueryHandler {
                 slot: s.start_slot,
                 epoch: s.start_epoch,
                 time_pico: s.start_time_pico,
+                next_peras_round: s.start_next_peras_round,
             })
         } else if era == current + 1 {
             // Only a KNOWN transition (`SituatedNext`), never the safe-zone horizon the final
