@@ -246,6 +246,24 @@ impl Harness {
         edit: impl FnOnce(String) -> String,
         magic: u64,
     ) -> Self {
+        let config = NodeConfig {
+            shelley_genesis_file: Some("shelley-genesis.json".into()),
+            network_magic: Some(magic),
+            ..NodeConfig::default()
+        };
+        Self::new_with_config(pv_major, security_param, storage, edit, |_| config).await
+    }
+
+    /// As [`Self::new_with_genesis`], with the node configuration `config`
+    /// returns. It is given the node's directory, to write further files the
+    /// configuration names, and must name `shelley-genesis.json`.
+    pub(super) async fn new_with_config(
+        pv_major: u64,
+        security_param: u64,
+        storage: dugite_storage::StorageConfig,
+        edit: impl FnOnce(String) -> String,
+        config: impl FnOnce(&std::path::Path) -> NodeConfig,
+    ) -> Self {
         let _ = tracing_subscriber::fmt()
             .with_test_writer()
             .with_env_filter(
@@ -259,7 +277,8 @@ impl Harness {
             edit(shelley_genesis_json(pv_major, security_param)),
         )
         .expect("write genesis");
-        let node = try_build_node_for_magic(dir.path(), storage, magic)
+        let config = config(dir.path());
+        let node = try_build_node_with_config(dir.path(), storage, config)
             .expect("Node::new on a temp database");
 
         let (creds, vrf_keyhash) = pool_credentials();

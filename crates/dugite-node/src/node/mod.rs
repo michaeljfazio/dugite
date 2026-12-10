@@ -1817,12 +1817,12 @@ impl Node {
         let mut protocol_params = ProtocolParameters::mainnet_defaults();
 
         // Load Byron genesis if configured — done early so we can read the
-        // security parameter k before opening ChainDB.
+        // Byron k, which fixes the ImmutableDB chunk size, before opening ChainDB.
         let config_dir = args.config_dir.clone();
         let mut byron_epoch_length: u64 = 0; // 0 = use mainnet defaults (mainnet)
         let mut byron_slot_duration_ms: u64 = 20_000; // default 20s, overridden by genesis
         let mut byron_genesis_file_hash: Option<dugite_primitives::hash::Hash32> = None;
-        let mut security_param_k: usize = dugite_storage::chain_db::DEFAULT_SECURITY_PARAM_K;
+        let mut byron_k: usize = dugite_storage::chain_db::DEFAULT_SECURITY_PARAM_K;
         // #1084: keep the parsed genesis around (not just its derived UTxO
         // list) so `init_fresh_ledger` can seed Byron's UPI/DI state from it.
         let mut byron_genesis_loaded: Option<ByronGenesis> = None;
@@ -1833,7 +1833,7 @@ impl Node {
                     Ok((genesis, hash)) => {
                         let utxos = genesis.initial_utxos();
                         let k = genesis.security_param();
-                        security_param_k = k as usize;
+                        byron_k = k as usize;
                         byron_epoch_length = 10 * k;
                         byron_slot_duration_ms = genesis.slot_duration_ms();
                         info!(
@@ -1892,26 +1892,6 @@ impl Node {
             }
         }
 
-        // Open ChainDB with the security parameter k from Byron genesis, which
-        // is also what fixes the ImmutableDB chunk size (`10 * k`). No era
-        // information is needed or wanted here: cardano-node derives the chunk
-        // size from Byron genesis once and holds it for every era (#1081).
-        let opened_chain_db = ChainDB::open_with_config(
-            &args.database_path,
-            &args.storage_config.immutable,
-            security_param_k,
-        )?;
-
-        // Captured before the `Arc<RwLock<_>>` wrap below, because the ledger-snapshot
-        // decision further down needs it and cannot `blocking_read()` a tokio lock
-        // from inside the runtime.
-        //
-        // With nothing flushed to the ImmutableDB, only a k-deep snapshot is a
-        // start point (#1057); see the start-point choice below.
-        let immutable_db_is_empty = opened_chain_db.get_immutable_tip_point().is_none();
-
-        let chain_db = Arc::new(RwLock::new(opened_chain_db));
-
         // Load Shelley genesis if configured (with hash for nonce initialization)
         let (shelley_genesis, shelley_genesis_hash) =
             if let Some(ref genesis_path) = args.config.shelley_genesis_file {
@@ -1952,6 +1932,39 @@ impl Node {
             } else {
                 (None, None)
             };
+
+        // The ChainDB's rollback window (the k its flush keeps volatile and its
+        // fork switch may roll back) is consensus's k: the Shelley genesis
+        // `securityParam`, or Praos's default without one, exactly as
+        // `OuroborosPraos` is built below. Haskell's ChainDB has one k, the
+        // consensus config's (`configSecurityParam cdbTopLevelConfig`,
+        // ouroboros-consensus 5.4.0.1 `ChainDB/Impl/Query.hs` L185). Reading it
+        // from the Byron genesis kept the last Byron-k blocks volatile instead,
+        // and no Byron genesis meant 2160.
+        //
+        // The ImmutableDB chunk size is a different thing: it is fixed by the
+        // Byron genesis (`10 * k`) once, for every era, as cardano-node derives
+        // it (#1081), so it keeps the Byron k.
+        let chain_db_k = shelley_genesis
+            .as_ref()
+            .map(|g| g.security_param)
+            .unwrap_or(dugite_consensus::praos::SECURITY_PARAM);
+        let opened_chain_db = ChainDB::open_with_chunk_size(
+            &args.database_path,
+            &args.storage_config.immutable,
+            chain_db_k as usize,
+            dugite_storage::chain_db::immutable_chunk_size(byron_k),
+        )?;
+
+        // Captured before the `Arc<RwLock<_>>` wrap below, because the ledger-snapshot
+        // decision further down needs it and cannot `blocking_read()` a tokio lock
+        // from inside the runtime.
+        //
+        // With nothing flushed to the ImmutableDB, only a k-deep snapshot is a
+        // start point (#1057); see the start-point choice below.
+        let immutable_db_is_empty = opened_chain_db.get_immutable_tip_point().is_none();
+
+        let chain_db = Arc::new(RwLock::new(opened_chain_db));
 
         // Load Alonzo genesis if configured (with hash validation)
         let mut alonzo_genesis_file_hash: Option<dugite_primitives::hash::Hash32> = None;
@@ -2383,10 +2396,8 @@ impl Node {
             && store_schema_current
             && !store_missing
             && pairing == start_point::StorePairing::NotNeeded;
-        let start_k = shelley_genesis
-            .as_ref()
-            .map(|g| g.security_param)
-            .unwrap_or(security_param_k as u64);
+        // A start point is k deep below the ChainDB tip: the ChainDB's k.
+        let start_k = chain_db_k;
         // Snapshots that are not start points, logged once the start point is
         // known (`start_point::log_passed_over`).
         let mut passed_over: Vec<start_point::PassedOver> = Vec::new();
@@ -7865,10 +7876,11 @@ impl Node {
     pub(crate) async fn flush_chain_db_for_shutdown(&self) {
         let retain = self.flush_lag_retain().await;
         let mut db = self.chain_db.write().await;
-        // `flush_all_to_immutable` is the k-deep flush from the ChainDB tip; the
-        // retain form keeps k blocks under the ledger tip instead.
+        // `flush_k_deep_on_shutdown` is the k-deep flush from the ChainDB tip, on
+        // the ChainDB's k, which is consensus's k (see `Node::new`); the retain
+        // form keeps k blocks under the ledger tip instead.
         let flushed = if retain <= self.consensus.security_param {
-            db.flush_all_to_immutable()
+            db.flush_k_deep_on_shutdown()
         } else {
             db.flush_to_immutable_batch_retain(retain, u64::MAX)
         };
@@ -13584,6 +13596,8 @@ mod ledger_behind_watchdog_tests;
 mod ledger_seq_undo_tests;
 #[cfg(test)]
 mod opcert_startup_tests;
+#[cfg(test)]
+mod restart_rollback_tests;
 #[cfg(test)]
 mod rollback_window_tests;
 #[cfg(test)]
