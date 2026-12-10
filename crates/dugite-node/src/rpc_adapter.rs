@@ -403,6 +403,13 @@ impl LedgerContext for NodeRpcAdapter {
         })
     }
 
+    /// The ledger's era as the node's own tx admission reads it:
+    /// `EraHistory::current_era`, the source `serve.rs`'s `validate_tx` matches a
+    /// submitted tx's era against (never the protocol version; #985).
+    async fn current_era(&self) -> Result<dugite_primitives::Era, RpcError> {
+        Ok(self.era_history.read().await.current_era())
+    }
+
     async fn era_history(&self) -> Result<EraHistoryView, RpcError> {
         // Issue #1009: real per-era boundaries from the SAME EraHistory
         // `Node` maintains for the N2C GetEraHistory query

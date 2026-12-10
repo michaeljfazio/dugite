@@ -101,6 +101,9 @@ impl LedgerContext for DemoContext {
             slot_in_epoch: 12,
         })
     }
+    async fn current_era(&self) -> Result<Era, RpcError> {
+        Ok(Era::Conway)
+    }
     async fn params_at_tip(&self) -> Result<ParamsView, RpcError> {
         Ok(ParamsView {
             params: self.params.clone(),

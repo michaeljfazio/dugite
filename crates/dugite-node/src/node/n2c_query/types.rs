@@ -29,7 +29,9 @@ pub enum QueryResult {
         slot: u64,
         hash: Vec<u8>,
     },
-    ProtocolParams(Box<ProtocolParamsSnapshot>),
+    /// `GetCurrentPParams` (tag 3): the ledger's `PParams era`, written in the shape of the
+    /// era that answers it (`EncCBOR (PParams era)` is `array(length (eraPParams @era))`).
+    ProtocolParams(Box<ProtocolParamsSnapshot>, ShelleyBasedEra),
     StakeDistribution(Vec<StakePoolSnapshot>),
     GovState(Box<GovStateSnapshot>),
     DRepState(Vec<DRepSnapshot>),
@@ -43,7 +45,9 @@ pub enum QueryResult {
     /// (#1020).
     CommitteeState(CommitteeSnapshot, NextCommittee, CommitteeFilter),
     StakeAddressInfo(Vec<StakeAddressSnapshot>),
-    UtxoByAddress(Vec<UtxoSnapshot>),
+    /// `GetUTxOByAddress` / `GetUTxOWhole` / `GetUTxOByTxIn` (tags 6, 7, 15): `UTxO era`, each
+    /// output written as the answering era's `TxOut`.
+    UtxoByAddress(Vec<UtxoSnapshot>, ShelleyBasedEra),
     StakeSnapshots(StakeSnapshotsResult),
     /// Set of pool key hashes (GetStakePools tag 16)
     StakePools(Vec<Vec<u8>>),
@@ -742,6 +746,39 @@ pub struct PoolParamsSnapshot {
     pub metadata_hash: Option<Vec<u8>>,
 }
 
+/// A Shelley-based ledger era: the era whose types a `QueryIfCurrent` reply is written in.
+///
+/// Every `BlockQuery` result is encoded by the era that answers it
+/// (ouroboros-consensus release-5.4.0.1 `Shelley/Ledger/Query.hs` L898-935,
+/// `encodeShelleyResult`: `GetCurrentPParams -> toCBOR`, `GetUTxOByAddress{} -> toCBOR`, ...,
+/// and `toCBOR = toEraCBOR @era`). Byron answers no Shelley query, so it has no variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShelleyBasedEra {
+    Shelley,
+    Allegra,
+    Mary,
+    Alonzo,
+    Babbage,
+    Conway,
+    Dijkstra,
+}
+
+impl ShelleyBasedEra {
+    /// The era named by an HFC era index; `None` for Byron (0) and unknown indices.
+    pub fn from_hfc_index(index: u32) -> Option<Self> {
+        Some(match index {
+            1 => Self::Shelley,
+            2 => Self::Allegra,
+            3 => Self::Mary,
+            4 => Self::Alonzo,
+            5 => Self::Babbage,
+            6 => Self::Conway,
+            7 => Self::Dijkstra,
+            _ => return None,
+        })
+    }
+}
+
 /// Protocol parameters snapshot for CBOR encoding in N2C queries
 #[derive(Debug, Clone)]
 pub struct ProtocolParamsSnapshot {
@@ -825,6 +862,17 @@ pub struct ProtocolParamsSnapshot {
     pub pvt_hard_fork_den: u64,
     pub pvt_pp_security_group_num: u64,
     pub pvt_pp_security_group_den: u64,
+    // Pre-Babbage parameters, written only by the eras that have them.
+    /// `ppD` (decentralization, a `UnitInterval`): Shelley through Alonzo.
+    pub d_num: u64,
+    pub d_den: u64,
+    /// `ppExtraEntropy` (a `Nonce`): Shelley through Alonzo. `None` is `NeutralNonce`,
+    /// `Some(h)` is `Nonce h`.
+    pub extra_entropy: Option<Vec<u8>>,
+    /// `ppMinUTxOValue` (`Coin`): Shelley, Allegra and Mary.
+    pub min_utxo_value: u64,
+    /// `ppCoinsPerUTxOWord` (`CoinPerWord`): Alonzo only.
+    pub coins_per_utxo_word: u64,
 }
 
 impl Default for ProtocolParamsSnapshot {
@@ -903,6 +951,11 @@ impl Default for ProtocolParamsSnapshot {
             pvt_hard_fork_den: 100,
             pvt_pp_security_group_num: 51,
             pvt_pp_security_group_den: 100,
+            d_num: 0,
+            d_den: 1,
+            extra_entropy: None,
+            min_utxo_value: 1_000_000,
+            coins_per_utxo_word: 34_482,
         }
     }
 }

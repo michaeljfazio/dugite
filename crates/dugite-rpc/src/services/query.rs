@@ -426,9 +426,11 @@ async fn read_tx_response_beta(
             hex::encode(hash_bytes)
         )));
     };
-    // Decode with the Conway era id — same default the rest of the
-    // service uses. Falls back to native_bytes-only on decode failure.
-    let cardano_tx = match dugite_serialization::decode_transaction(6, &raw.cbor) {
+    // Decode in the node's current ledger era, the era the mempool admitted it
+    // in (the constant Conway id 6 decoded a pre-Conway ledger's transactions with
+    // the Conway decoder). Falls back to native_bytes-only on decode failure.
+    let era_id = super::submit::current_era_id(ctx).await?;
+    let cardano_tx = match dugite_serialization::decode_transaction(era_id, &raw.cbor) {
         Ok(tx) => Some(crate::map::tx::tx_to_proto(&tx)),
         Err(_) => None,
     };
