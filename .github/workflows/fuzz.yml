@@ -34,7 +34,7 @@ env:
 
 jobs:
   fuzz:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # Hard ceiling per target: build + fuzz + cmin. Well inside the 6-hour
     # GitHub Actions job limit even on a cold cache and a deep Sunday run.
     timeout-minutes: 180

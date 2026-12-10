@@ -12,7 +12,7 @@ env:
 
 jobs:
   build-and-test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       # fetch-tags: the workspace test suite includes version-seam guards
       # that read `git tag --list` (e.g. a SNAPSHOT_VERSION collision check)
@@ -126,7 +126,7 @@ jobs:
 
   upstream-conformance:
     name: Upstream conformance (UPLC + golden decode)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # The corpus is pinned via tests/conformance/upstream/manifest.toml.
     # Updating the pin: edit sources.toml, trigger regenerate-conformance-corpus
     # workflow, bump manifest.toml tag, and refresh conformance_skip.txt.
@@ -197,7 +197,7 @@ jobs:
   # REQUIRED status check is a branch-protection setting, not something a workflow can do.
   ledger-rules-gate:
     name: Node-diversity ledger-rules gate
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
 
@@ -247,7 +247,7 @@ jobs:
           cat "$DUGITE_NDC_REPORT.status.json"
 
   coverage:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       # fetch-depth: 0 — see build-and-test's checkout step for why
       # xtask/tests/qa_report_covers_shipped_code.rs needs full history.
@@ -320,7 +320,7 @@ jobs:
 
   cli-surface-parity:
     name: cardano-cli / dugite-cli subcommand surface parity (#1006)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
 
@@ -380,7 +380,7 @@ jobs:
           ./scripts/validation/cli-surface-parity.sh
 
   integration-offline:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs: build-and-test
     steps:
       - uses: actions/checkout@v7
@@ -415,7 +415,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             artifact: dugite-linux-x86_64
           # Use the native aarch64 runner instead of cross-compiling: the
