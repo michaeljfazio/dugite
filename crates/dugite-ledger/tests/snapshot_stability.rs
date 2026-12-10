@@ -202,7 +202,12 @@ fn snapshot_format_hash_stability() {
     // `StakePoolSnapShot` derives `spssNumDelegators` and `selfDelegatedOwners`
     // from the pool's unfiltered delegator set, which the non-zero ActiveStake
     // half (`delegations`) cannot supply. The fixture's snapshots populate both.
-    const EXPECTED_HASH: &str = "b5961bebb61c6b229fb950fe3c859a3f590ea3f094bdd9a7155cfb4397b22b2c";
+    //
+    // #1610 — SNAPSHOT_VERSION 46 -> 47. `LedgerStateSnapshot` gains
+    // `rupd_pulses` (after `rupd_snapshot`), the reward pulser's position: the
+    // number of pulses taken since the mark, which a restored state replays to
+    // rebuild the fold where `nesRu` held it. The fixture sets it non-zero.
+    const EXPECTED_HASH: &str = "bccb3b2918bcebc0f1a58f79f83ed8daa2d58ffab1fd19268876484bd3174469";
 
     if EXPECTED_HASH == "COMPUTE_ON_FIRST_RUN" {
         panic!(
@@ -253,7 +258,7 @@ fn snapshot_format_hash_stability() {
 /// code, so pinning a version number to it would have been pinning noise.
 #[test]
 fn snapshot_hash_is_pinned_to_the_current_snapshot_version() {
-    const EXPECTED_SNAPSHOT_VERSION: u8 = 46;
+    const EXPECTED_SNAPSHOT_VERSION: u8 = 47;
 
     assert_eq!(
         dugite_ledger::LedgerState::snapshot_version(),

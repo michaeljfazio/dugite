@@ -1039,6 +1039,8 @@ impl LedgerState {
                 self.epochs.rupd_monetary = None;
                 // #1071: the wire mirror moves with the pair above.
                 self.epochs.rupd_snapshot = None;
+                // The consumed pulser's position goes with it.
+                self.epochs.rupd_pulses = 0;
             }
         } else if self.era != Era::Byron && self.epochs.protocol_params.protocol_version_major >= 9
         {
@@ -1112,6 +1114,8 @@ impl LedgerState {
                     exact_from_mark: true,
                     ..Default::default()
                 };
+                // `startStep` builds an unpulsed pulser.
+                self.epochs.rupd_pulses = 0;
 
                 // #1071: `nesRu` becomes `SJust (Pulsing snap pulser)` — the
                 // WIRE mirror of the pair set above (see
@@ -2768,6 +2772,7 @@ impl LedgerState {
         // `RewardSnapShot`, bounded by pool/credential counts and far smaller
         // than the per-block fold pulse itself.
         let rupd_snapshot_before = self.epochs.rupd_snapshot.clone();
+        let rupd_pulses_before = self.epochs.rupd_pulses;
         // #1084: pre-block content clone of the Byron substate, mirroring
         // `genesis_delegates_before`. `None` for every non-Byron block in
         // effect (the substate is inert past the Byron era, so the
@@ -2918,6 +2923,11 @@ impl LedgerState {
         // detection without regressing to a stale arm across a rollback.
         if rupd_snapshot_before != self.epochs.rupd_snapshot {
             delta.rupd_snapshot_delta = Some(self.epochs.rupd_snapshot.clone());
+        }
+        // The pulser's position moves on its own blocks (every pulse), not
+        // only where the wire mirror above changes.
+        if rupd_pulses_before != self.epochs.rupd_pulses {
+            delta.rupd_pulses_snapshot = Some(self.epochs.rupd_pulses);
         }
 
         // Extract the UTxO diff from the DiffSeq entry that apply_block just pushed.
