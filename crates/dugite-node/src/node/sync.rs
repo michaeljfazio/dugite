@@ -334,6 +334,8 @@ impl Node {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             super::forget_phase2_basis(&mut recorded, &self.mempool);
+            self.phase2_basis_forgotten_by_rollback
+                .store(true, std::sync::atomic::Ordering::SeqCst);
         }
         // The re-apply after a rollback can cross era transitions (#1238).
         self.reconcile_era_history_with_ledger().await;

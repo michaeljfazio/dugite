@@ -322,13 +322,14 @@ pub(crate) fn admit_n2n_tx(
         // verified canonical hash (== attested txid) rather than the wire. The mempool's
         // Phase-2 generation is read BEFORE each validation, and a validation the basis
         // overtook is run again (`serve::validate_then_admit`).
+        let canonical_hash = tx.hash;
         match super::serve::validate_then_admit(
-            validator, tx_mempool, era_id, tx_bytes, &tx, size_bytes,
+            validator, tx_mempool, era_id, tx_bytes, tx, size_bytes,
         ) {
             Err(e) => {
                 debug!(
                     %addr,
-                    tx_hash = %tx.hash.to_hex(),
+                    tx_hash = %canonical_hash.to_hex(),
                     reason = ?e,
                     "N2N tx rejected by validator"
                 );
@@ -347,7 +348,7 @@ pub(crate) fn admit_n2n_tx(
                 if matches!(e, dugite_mempool::MempoolError::StaleBasis { .. }) {
                     debug!(
                         %addr,
-                        tx_hash = %tx.hash.to_hex(),
+                        tx_hash = %canonical_hash.to_hex(),
                         "N2N tx not admitted: the Phase-2 basis kept changing under validation \
                          — the peer may announce it again"
                     );

@@ -107,12 +107,19 @@ async fn only_a_rollback_that_moves_the_ledger_forgets_the_phase2_basis() {
     *h.node.mempool_phase2_basis.lock().unwrap() =
         Some(dugite_ledger::validation::Phase2Basis::of(&params));
     let generation = h.node.mempool.phase2_generation();
+    // The marker that makes the next block's Phase-2 re-run log as the rollback's.
+    let marked = |h: &super::era_tag_tests::Harness| {
+        h.node
+            .phase2_basis_forgotten_by_rollback
+            .load(std::sync::atomic::Ordering::SeqCst)
+    };
 
     // To the tip the ledger already has: nothing moved.
     assert!(h.node.handle_ledger_rollback(&point(tip)).await);
     assert_eq!(h.ledger_tip_point().await, point(tip));
     assert!(recorded(), "a rollback that moves nothing keeps the basis");
     assert_eq!(h.node.mempool.phase2_generation(), generation);
+    assert!(!marked(&h));
 
     // A rollback that moves the ledger (here the gap bridge applying a stored block).
     let b2 = store_unapplied(&mut h, tip, 2, vec![]).await;
@@ -123,10 +130,15 @@ async fn only_a_rollback_that_moves_the_ledger_forgets_the_phase2_basis() {
         "a rollback that moves the ledger forgets the basis"
     );
     assert!(h.node.mempool.phase2_generation() > generation);
+    assert!(
+        marked(&h),
+        "the next block's re-run is logged as the rollback's"
+    );
 
     // And a BACKWARD rollback inside the window (the LedgerSeq fast path): b3 and b4 are applied,
     // then the ledger returns to b3.
     let b3 = super::startup_replay_tests::extend(&mut h, b2.0 + 1, 3, b2.1).await;
+    assert!(!marked(&h), "the next applied block consumes the marker");
     let _b4 = super::startup_replay_tests::extend(&mut h, b3.0 + 1, 4, b3.1).await;
     *h.node.mempool_phase2_basis.lock().unwrap() =
         Some(dugite_ledger::validation::Phase2Basis::of(&params));
@@ -135,6 +147,7 @@ async fn only_a_rollback_that_moves_the_ledger_forgets_the_phase2_basis() {
     assert_eq!(h.ledger_tip_point().await, point(b3));
     assert!(h.node.mempool_phase2_basis.lock().unwrap().is_none());
     assert!(h.node.mempool.phase2_generation() > generation);
+    assert!(marked(&h));
 }
 
 /// A stored block the ledger rejects is not applied; as in
