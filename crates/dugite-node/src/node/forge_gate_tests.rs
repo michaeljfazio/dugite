@@ -222,3 +222,56 @@ async fn a_block_far_behind_the_wall_clock_applies_in_catch_up_mode() {
         "catch-up: no per-write fsync"
     );
 }
+
+/// An empty DB (Origin) inside the first 3k/f slots forges: Haskell's forecast
+/// from Origin covers `for < succWithOrigin Origin + 3k/f = 3k/f`
+/// (`Shelley/Ledger/SupportsProtocol.hs:105,127`). Nothing else gates it here:
+/// no peer tip is consulted.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_db_inside_the_first_stability_window_forges() {
+    let mut h = Harness::new(PV).await;
+    h.enable_forging().await;
+    assert_eq!(h.ledger_tip_point().await, Point::Origin);
+    h.node.metrics.record_advertised_peer_tip(10_000_000);
+
+    let forged = h.forge_first_block_in(1, 100).await;
+
+    assert!(
+        leader_checks(&h) > 0,
+        "Origin inside 3k/f: leadership is checked"
+    );
+    let (slot, _) = forged.expect("an empty DB inside the first 3k/f slots forges");
+    assert!(slot < STABILITY_WINDOW);
+}
+
+/// The Origin bound is exact: slot `3k/f - 1` is the last one with a ledger
+/// view from Origin, slot `3k/f` the first without (no leadership check, no
+/// block), and nothing past it forges either.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_db_past_the_first_stability_window_does_not_forge() {
+    let mut h = Harness::new(PV).await;
+    h.enable_forging().await;
+    assert_eq!(h.ledger_tip_point().await, Point::Origin);
+
+    h.node.try_forge_block_at(SlotNo(STABILITY_WINDOW)).await;
+    assert_eq!(
+        leader_checks(&h),
+        0,
+        "slot 3k/f from Origin: no ledger view"
+    );
+    let forged = h
+        .forge_first_block_in(STABILITY_WINDOW, STABILITY_WINDOW + 100)
+        .await;
+    assert_eq!(forged, None, "an empty DB past 3k/f does not forge");
+    assert_eq!(leader_checks(&h), 0);
+    assert_eq!(h.ledger_tip_point().await, Point::Origin);
+
+    h.node
+        .try_forge_block_at(SlotNo(STABILITY_WINDOW - 1))
+        .await;
+    assert_eq!(
+        leader_checks(&h),
+        1,
+        "slot 3k/f - 1 from Origin is forecastable"
+    );
+}
