@@ -17,7 +17,7 @@
 //! * `era_history` — issue #1009: real per-era `start`/`end` boundaries
 //!   from `dugite_consensus::EraHistory::entries()`, the same source of
 //!   truth the N2C `GetEraHistory` query uses
-//!   (`Node::build_era_summaries`). `protocol_params` per era stays
+//!   (`Node::build_era_summaries_with`). `protocol_params` per era stays
 //!   unset — see `dugite_rpc::EraHistoryView`'s doc comment for why.
 //! * `genesis` — issue #1009: the Shelley-genesis section of
 //!   `GenesisView` from the retained `ShelleyGenesis`. Byron/Alonzo/Conway
@@ -373,10 +373,10 @@ impl LedgerContext for NodeRpcAdapter {
     async fn era_history(&self) -> Result<EraHistoryView, RpcError> {
         // Issue #1009: real per-era boundaries from the SAME EraHistory
         // `Node` maintains for the N2C GetEraHistory query
-        // (`Node::build_era_summaries`) — one source of truth, not a
-        // second derivation. `entries()` carries the era tag directly
-        // (unlike `to_era_summary_exports()`, which drops it), so no
-        // separate protocol-version-to-era guess is needed.
+        // (`Node::build_era_summaries_with`) — one source of truth, not a
+        // second derivation. `entries()` carries the era tag directly, so no
+        // separate protocol-version-to-era guess is needed (the N2C exports
+        // carry it too).
         let eh = self.era_history.read().await;
         // System start (ms) needed to turn each boundary's
         // system-start-relative `time_pico` into an absolute wall-clock

@@ -10968,7 +10968,7 @@ impl Node {
 
         // Apply active_slots_coeff from genesis protocol params (not in
         // the CBOR PParams array(31) but needed for VRF leader check).
-        state.set_imported_active_slots_coeff(protocol_params.active_slots_coeff);
+        state.set_imported_active_slots_coeff(protocol_params.active_slots_coeff.clone());
 
         // #1072: `set_epoch_length` above ran BEFORE `active_slots_coeff` was
         // known (the decoded array(31) PParams carry no `f`, so it used the
@@ -16456,10 +16456,13 @@ mod tests {
     async fn the_query_shapes_haskell_decodes_are_answered_over_the_real_server() {
         use crate::node::n2c_query::types::{EraBound, EraSummary, NodeStateSnapshot};
         let summary = |i: u64, end: Option<u64>| EraSummary {
+            start_next_peras_round: 0,
+            peras_round_length: None,
             start_slot: i * 100,
             start_epoch: i,
             start_time_pico: u128::from(i) * 1_000_000_000_000,
             end: end.map(|e| EraBound {
+                next_peras_round: 0,
                 slot: e * 100,
                 epoch: e,
                 time_pico: u128::from(e) * 1_000_000_000_000,
@@ -16472,6 +16475,7 @@ mod tests {
         let mut era_summaries: Vec<EraSummary> = (0..6).map(|i| summary(i, Some(i + 1))).collect();
         era_summaries.push(summary(6, Some(7)));
         let transition = EraBound {
+            next_peras_round: 0,
             slot: 700,
             epoch: 7,
             time_pico: 7_000_000_000_000,
@@ -16613,10 +16617,13 @@ mod tests {
                        size,
                        len_ms| {
             EraSummary {
+                start_next_peras_round: 0,
+                peras_round_length: None,
                 start_slot,
                 start_epoch,
                 start_time_pico,
                 end: end.map(|(slot, epoch, time_pico)| EraBound {
+                    next_peras_round: 0,
                     slot,
                     epoch,
                     time_pico,

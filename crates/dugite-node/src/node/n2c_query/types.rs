@@ -420,6 +420,11 @@ pub struct EraSummary {
     /// Start time in picoseconds relative to system start.
     /// Uses u128 because mainnet Byron end time (~9e19 pico) exceeds u64::MAX.
     pub start_time_pico: u128,
+    /// `boundNextPerasRound` of the start bound.
+    pub start_next_peras_round: u64,
+    /// `eraPerasRoundLength`: `Some` only for an era with Peras enabled (Dijkstra, 90 slots),
+    /// which makes the `EraParams` a 5-element list.
+    pub peras_round_length: Option<u64>,
     /// End bound (None = current/unbounded era)
     pub end: Option<EraBound>,
     /// Epoch length in slots
@@ -439,6 +444,8 @@ pub struct EraBound {
     pub epoch: u64,
     /// Picoseconds from system start (u128 to avoid overflow for mainnet Byron).
     pub time_pico: u128,
+    /// `boundNextPerasRound`: 0 until an era with a Peras round length has run.
+    pub next_peras_round: u64,
 }
 
 /// Stake snapshot result (mark/set/go)

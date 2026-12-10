@@ -575,6 +575,7 @@ impl EraHistory {
         self.entries
             .iter()
             .map(|entry| EraSummaryExport {
+                era: entry.era,
                 start_slot: entry.start.slot,
                 start_epoch: entry.start.epoch,
                 start_time_pico: entry.start.time_pico,
@@ -660,6 +661,8 @@ impl EraHistory {
 /// These mirror the existing types in `dugite-node::n2c_query::types`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EraSummaryExport {
+    /// The era this entry is.
+    pub era: Era,
     pub start_slot: u64,
     pub start_epoch: u64,
     /// Picoseconds from system start (u128 to avoid overflow for mainnet Byron).

@@ -761,6 +761,28 @@ impl ChainDB {
             .collect()
     }
 
+    /// How many blocks of the selected chain have a slot in `[from_slot, to_slot]`.
+    ///
+    /// The volatile selected chain is read from its in-memory index and the immutable part from
+    /// the secondary indexes, so no block body is read. The immutable part is only consulted
+    /// when every volatile block is already at or after `from_slot`: slots ascend along the
+    /// chain, so a volatile block before `from_slot` puts every immutable block before it too.
+    pub fn count_selected_blocks_in_slot_range(&self, from_slot: u64, to_slot: u64) -> usize {
+        let points = self.volatile_selected_points();
+        let in_range = points
+            .iter()
+            .filter(|(slot, _)| *slot >= from_slot && *slot <= to_slot)
+            .count();
+        if points.iter().any(|(slot, _)| *slot < from_slot) {
+            return in_range;
+        }
+        // The immutable tip is the block just below the volatile window.
+        in_range
+            + self
+                .immutable
+                .count_blocks_in_slot_range(from_slot, to_slot)
+    }
+
     pub fn get_volatile_chain_headers(&self) -> Vec<dugite_primitives::block::BlockHeader> {
         // Walk the selected chain from oldest to newest, building header stubs
         // from the VolatileBlock metadata (no CBOR decode needed).
@@ -1777,6 +1799,50 @@ mod tests {
 
         let blocks = db.get_blocks_in_slot_range(SlotNo(2), SlotNo(4)).unwrap();
         assert_eq!(blocks.len(), 3);
+    }
+
+    /// The count spans the immutable/volatile split: from a slot inside the immutable part it
+    /// adds both halves, from one inside the volatile window only the volatile blocks.
+    #[test]
+    fn test_count_selected_blocks_in_slot_range_spans_the_flush_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = ChainDB::open(dir.path()).unwrap();
+        let k = DEFAULT_SECURITY_PARAM_K as u64;
+        for i in 1..=(k + 10) {
+            let mut hash_bytes = [0u8; 32];
+            hash_bytes[0..8].copy_from_slice(&i.to_be_bytes());
+            let mut prev_bytes = [0u8; 32];
+            prev_bytes[0..8].copy_from_slice(&(i - 1).to_be_bytes());
+            db.add_block(
+                Hash32::from_bytes(hash_bytes),
+                SlotNo(i * 10),
+                BlockNo(i),
+                Hash32::from_bytes(prev_bytes),
+                format!("block{i}").into_bytes(),
+            )
+            .unwrap();
+        }
+        assert_eq!(db.flush_to_immutable().unwrap(), 10);
+
+        let end = (k + 10) * 10;
+        // Everything, then from inside the immutable part (block 5 onwards: 5..=k+10).
+        assert_eq!(
+            db.count_selected_blocks_in_slot_range(0, end),
+            (k + 10) as usize
+        );
+        assert_eq!(
+            db.count_selected_blocks_in_slot_range(50, end),
+            (k + 6) as usize
+        );
+        // From the first volatile block (slot 110) and from inside the volatile window.
+        assert_eq!(db.count_selected_blocks_in_slot_range(110, end), k as usize);
+        assert_eq!(db.count_selected_blocks_in_slot_range(end - 90, end), 10);
+        // An upper bound below the tip drops the newer blocks.
+        assert_eq!(db.count_selected_blocks_in_slot_range(50, 200), 16);
+        assert_eq!(
+            db.count_selected_blocks_in_slot_range(end + 1, end + 100),
+            0
+        );
     }
 
     #[test]

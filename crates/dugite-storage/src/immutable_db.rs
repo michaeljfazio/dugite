@@ -1539,6 +1539,52 @@ impl ImmutableDB {
         result
     }
 
+    /// Count the blocks in slot range `[from_slot, to_slot]` inclusive, from the secondary
+    /// indexes alone: no block body is read. A chunk whose secondary index is unreadable counts
+    /// as empty, as [`Self::get_blocks_in_slot_range`] treats it. Unlike that method it also counts
+    /// the chunk still being written, whose entries are in memory.
+    pub fn count_blocks_in_slot_range(&self, from_slot: u64, to_slot: u64) -> usize {
+        let start_idx = self.chunks.partition_point(|c| c.last_slot < from_slot);
+        let mut count = 0usize;
+        // The chunk being written is counted from memory below. It may ALSO be in `chunks` (a
+        // reopened tail chunk, or one `flush()` wrote out), with the same entries on disk.
+        let active_chunk_num = self.active_chunk.as_ref().map(|a| a.chunk_num);
+        for chunk_meta in &self.chunks[start_idx..] {
+            if chunk_meta.first_slot > to_slot {
+                break;
+            }
+            if Some(chunk_meta.chunk_num) == active_chunk_num {
+                continue;
+            }
+            let secondary_path = self
+                .dir
+                .join(format!("{:05}.secondary", chunk_meta.chunk_num));
+            let Ok(secondary_data) = fs::read(&secondary_path) else {
+                continue;
+            };
+            let mut pos = 0;
+            while pos + SECONDARY_ENTRY_SIZE <= secondary_data.len() {
+                let data = &secondary_data[pos..];
+                if let Some(v) = read_be_u64(&data[48..56]) {
+                    let slot = self.entry_slot(chunk_meta.chunk_num, v, pos == 0);
+                    if slot >= from_slot && slot <= to_slot {
+                        count += 1;
+                    }
+                }
+                pos += SECONDARY_ENTRY_SIZE;
+            }
+        }
+        // The chunk being written: its entries are all in memory.
+        if let Some(active) = &self.active_chunk {
+            count += active
+                .secondary_entries
+                .iter()
+                .filter(|e| !e.is_ebb && e.slot >= from_slot && e.slot <= to_slot)
+                .count();
+        }
+        count
+    }
+
     /// Open an ImmutableDB for writing, appending to existing chunk files.
     ///
     /// Scans existing chunks read-only (like `open`), then enters write mode.
@@ -3251,6 +3297,69 @@ mod tests {
         let blocks = db.get_blocks_in_slot_range(25, 35);
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0], b"b3");
+    }
+
+    #[test]
+    fn test_count_blocks_in_slot_range_matches_the_blocks_it_would_read() {
+        let dir = tempfile::tempdir().unwrap();
+        create_test_chunk(
+            dir.path(),
+            0,
+            &[(b"b1", [1u8; 32], 10), (b"b2", [2u8; 32], 20)],
+        );
+        create_test_chunk(dir.path(), 1, &[(b"b3", [3u8; 32], 30)]);
+        let db = ImmutableDB::open(dir.path()).unwrap();
+        for (from, to) in [(0, 100), (10, 20), (11, 29), (20, 30), (31, 99), (25, 35)] {
+            assert_eq!(
+                db.count_blocks_in_slot_range(from, to),
+                db.get_blocks_in_slot_range(from, to).len(),
+                "[{from}, {to}]"
+            );
+        }
+    }
+
+    /// The tail chunk is counted once, however it came to be both on disk and active: before
+    /// and after `flush()`, after a reopen, and after appending to the reopened chunk.
+    #[test]
+    fn test_count_blocks_in_slot_range_counts_the_tail_chunk_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = ImmutableDB::open_for_writing(dir.path(), 432_000).unwrap();
+        let mut prev = [0u8; 32];
+        let mut append = |db: &mut ImmutableDB, slot: u64| {
+            let hash = [slot as u8; 32];
+            db.append_block(
+                slot,
+                slot,
+                &Hash32::from_bytes(hash),
+                &linked_payload(prev, slot as u8, 64),
+                false,
+            )
+            .unwrap();
+            prev = hash;
+        };
+        for slot in [100, 101, 102] {
+            append(&mut db, slot);
+        }
+        assert_eq!(db.count_blocks_in_slot_range(0, 1_000), 3, "unflushed");
+        db.flush().unwrap();
+        assert_eq!(db.count_blocks_in_slot_range(0, 1_000), 3, "after flush");
+        assert_eq!(db.count_blocks_in_slot_range(101, 1_000), 2);
+        drop(db);
+
+        let mut db = ImmutableDB::open_for_writing(dir.path(), 432_000).unwrap();
+        assert_eq!(db.count_blocks_in_slot_range(0, 1_000), 3, "after reopen");
+        append(&mut db, 103);
+        assert_eq!(db.count_blocks_in_slot_range(0, 1_000), 4, "reopened + 1");
+        db.flush().unwrap();
+        assert_eq!(
+            db.count_blocks_in_slot_range(0, 1_000),
+            4,
+            "reopened + 1, flushed"
+        );
+        // A block in the next chunk finalises the first; both are then counted once.
+        append(&mut db, 432_100);
+        assert_eq!(db.count_blocks_in_slot_range(0, 500_000), 5);
+        assert_eq!(db.count_blocks_in_slot_range(432_000, 500_000), 1);
     }
 
     #[test]

@@ -591,6 +591,16 @@ pub struct GovernanceState {
     pub future_pparams: FuturePParams,
 }
 
+/// A hard fork the ledger knows about (`TransitionKnown`); see [`LedgerState::known_hard_fork`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KnownHardFork {
+    /// The epoch the next era starts in.
+    pub epoch: u64,
+    /// The fork is known only once `shelleyAfterVoting >= k`: at least `k` blocks of the
+    /// current epoch have a slot at or after [`LedgerState::after_voting_window_start`].
+    pub needs_k_blocks_after_voting: bool,
+}
+
 /// Haskell `FuturePParams` — the protocol parameters that will be in force at
 /// the next epoch boundary, insofar as they are yet known (#977).
 ///
@@ -2672,6 +2682,96 @@ impl LedgerState {
     /// deadline, which no honest producer can create.
     pub fn era_due_at_next_boundary(&self) -> Era {
         self.era_due_at_epoch(self.epoch.0.saturating_add(1))
+    }
+
+    /// The hard fork out of the ledger's own era, when the ledger already knows it will happen:
+    /// the answer `singleEraTransition` gives `reconstructSummary` (ouroboros-consensus
+    /// release-5.4.0.1 `HardFork/Combinator/State/Infra.hs` L205-215, `TransitionKnown`).
+    ///
+    /// `Ouroboros/Consensus/Shelley/ShelleyHFC.hs` L236-251 (Shelley-based eras):
+    ///
+    /// ```haskell
+    /// singleEraTransition pcfg _eraParams _eraStart ledgerState =
+    ///   case shelleyTriggerHardFork pcfg of
+    ///     TriggerHardForkNotDuringThisExecution -> Nothing
+    ///     TriggerHardForkAtEpoch epoch -> Just epoch
+    ///     TriggerHardForkAtVersion shelleyMajorVersion ->
+    ///       shelleyTransition pcfg shelleyMajorVersion ledgerState
+    /// ```
+    ///
+    /// and L193-226, `shelleyTransition`:
+    ///
+    /// ```haskell
+    /// isTransition (ShelleyUpdatedPParams maybePParams newPParamsEpochNo) = do
+    ///   SL.SJust pp <- Just maybePParams
+    ///   transitionMajorVersion <- SL.mkVersion transitionMajorVersionRaw
+    ///   guard $ SL.pvMajor protVer == transitionMajorVersion
+    ///   guard $ shelleyAfterVoting >= fromIntegral k
+    ///   return newPParamsEpochNo
+    /// ```
+    ///
+    /// where `ShelleyUpdatedPParams` carries `nextEpochUpdatedPParams` (only a
+    /// `DefinitePParamsUpdate`, `Cardano/Ledger/State/Governance.hs` L131-134) and `succ nesEL`.
+    ///
+    /// * a `TestXHardForkAtEpoch` trigger is known from the start, at its epoch;
+    /// * the version trigger needs a definite update to the next era's first protocol-version
+    ///   major, and `shelleyAfterVoting >= k`, which this state does not carry: the caller
+    ///   counts the blocks at or after [`Self::after_voting_window_start`] (see
+    ///   [`KnownHardFork::needs_k_blocks_after_voting`]).
+    ///
+    /// `None` for Byron (its transition comes from the update system), for the last era, and
+    /// when nothing is known. The version trigger is read from the Conway governance state's
+    /// `future_pparams`, which exists from Conway on: a Shelley..Babbage ledger (whose forks
+    /// ride the PPUP proposals) never announces a version-triggered fork here, only an epoch
+    /// trigger. The next era must exist in the era list (Dijkstra follows Conway).
+    pub fn known_hard_fork(&self) -> Option<KnownHardFork> {
+        const ERAS: [Era; 8] = [
+            Era::Byron,
+            Era::Shelley,
+            Era::Allegra,
+            Era::Mary,
+            Era::Alonzo,
+            Era::Babbage,
+            Era::Conway,
+            Era::Dijkstra,
+        ];
+        if self.era < Era::Shelley {
+            return None;
+        }
+        let next = *ERAS.iter().find(|e| **e > self.era)?;
+        if let Some(&at) = self.hard_fork_triggers.get(&next) {
+            return Some(KnownHardFork {
+                epoch: at,
+                needs_k_blocks_after_voting: false,
+            });
+        }
+        let first_major = (0..=64u64).find(|m| Era::from_protocol_major(*m) == next)?;
+        match &self.gov.governance.future_pparams {
+            FuturePParams::DefinitePParamsUpdate(pp)
+                if pp.protocol_version_major == first_major =>
+            {
+                Some(KnownHardFork {
+                    epoch: self.epoch.0.saturating_add(1),
+                    needs_k_blocks_after_voting: true,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// The slot from which `shelleyAfterVoting` counts the epoch's blocks.
+    ///
+    /// `votingDeadline = subSlots (2 * swindow) startOfNextEpoch` (consensus
+    /// `Shelley/Ledger/Ledger.hs` L720-724), `swindow` being the stability window `3k/f`; the
+    /// counter is reset at every epoch tick (L554-559), so only blocks of the CURRENT epoch
+    /// count, whatever the deadline says. With a short epoch (`2 * swindow` longer than the
+    /// epoch, as on a default devnet) the deadline lies before the epoch starts and the epoch
+    /// start is the bound.
+    pub fn after_voting_window_start(&self) -> u64 {
+        let deadline = self
+            .first_slot_of_epoch(self.epoch.0.saturating_add(1))
+            .saturating_sub(self.stability_window_3kf.saturating_mul(2));
+        deadline.max(self.first_slot_of_epoch(self.epoch.0))
     }
 
     /// The era of a block forged at `slot` on top of this ledger: the era of
