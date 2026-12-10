@@ -16222,6 +16222,7 @@ mod tests {
                 cold_credential: vec![cold; 28],
                 cold_credential_type: kind,
                 hot_status,
+                resigned_anchor: None,
                 hot_credential: hot.map(|h| vec![h; 28]),
                 hot_credential_type: 0,
                 member_status,
