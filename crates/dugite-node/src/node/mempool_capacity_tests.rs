@@ -498,7 +498,7 @@ async fn a_full_pool_refuses_a_higher_fee_tx_and_evicts_nothing() {
     assert!(before.0.iter().all(Option::is_some));
 
     let dear = Shape {
-        fee: 50_000_000,
+        fee: 10_000_000, // collateral (150%) still covered
         ..cheap
     };
     let n2c = f.submit_n2c(&tx_bytes(4, dear, &p));
