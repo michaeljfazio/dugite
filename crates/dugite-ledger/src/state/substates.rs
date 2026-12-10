@@ -463,8 +463,8 @@ pub struct EpochSubState {
     /// rollback or a restart). Without it the fold restarted at its first
     /// credential and the arm had to be withheld until the next boundary.
     ///
-    /// 0 with no pulser, and reset to 0 where the pulser is created and where
-    /// the boundary consumes it. Persisted, and restored per block on
+    /// 0 with no pulser: reset where the boundary consumes the pulser, which
+    /// every pulser's creation follows. Persisted, and restored per block on
     /// rollback (`LedgerDelta::rupd_pulses_snapshot`).
     pub rupd_pulses: u64,
 
