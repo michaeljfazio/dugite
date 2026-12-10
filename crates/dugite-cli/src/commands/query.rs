@@ -1895,6 +1895,38 @@ where
     Ok(())
 }
 
+/// Read a `StrictMaybe Port` as `StakePoolRelay` writes it (`encodeNullStrictMaybe`, cardano-ledger
+/// rev 95b369053fd3, `State/StakePool.hs` L426-441): a `null`, or the value.
+///
+/// The `null` must be consumed by looking at the type FIRST. A failed `decoder.u16()` on a
+/// `null` has already moved past the token, so the old "try `u16`, then `skip` on failure"
+/// consumed the `null` and then also the NEXT value (the DNS name, the next relay, ...), and
+/// every later read in the reply ran off the end of the input ("end of input bytes").
+fn read_null_or_u16(decoder: &mut minicbor::Decoder<'_>) -> Option<u16> {
+    if is_cbor_null(decoder) {
+        return None;
+    }
+    decoder.u16().ok()
+}
+
+/// As [`read_null_or_u16`], for the `StrictMaybe IPv4` / `IPv6` byte strings.
+fn read_null_or_bytes<'b>(decoder: &mut minicbor::Decoder<'b>) -> Option<&'b [u8]> {
+    if is_cbor_null(decoder) {
+        return None;
+    }
+    decoder.bytes().ok()
+}
+
+/// Consume a CBOR `null` if one is next. Anything else is left in place.
+fn is_cbor_null(decoder: &mut minicbor::Decoder<'_>) -> bool {
+    if matches!(decoder.datatype(), Ok(minicbor::data::Type::Null)) {
+        decoder.null().ok();
+        true
+    } else {
+        false
+    }
+}
+
 /// Decode one `PoolParams` value (`array(9)`) at the decoder's current
 /// position into a JSON object. Shares the field-by-field layout the
 /// existing `PoolParams`/`pool-params` command already decodes (pledge,
@@ -1926,30 +1958,21 @@ fn decode_pool_params_json(decoder: &mut minicbor::Decoder) -> serde_json::Value
         let relay_tag = decoder.u32().unwrap_or(99);
         match relay_tag {
             0 => {
-                let port = decoder.u16().ok();
-                if port.is_none() {
-                    decoder.skip().ok();
-                }
-                let ipv4 = decoder.bytes().ok().map(|b| {
+                let port = read_null_or_u16(decoder);
+                let ipv4 = read_null_or_bytes(decoder).map(|b| {
                     if b.len() == 4 {
                         format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3])
                     } else {
                         hex::encode(b)
                     }
                 });
-                if ipv4.is_none() {
-                    decoder.skip().ok();
-                }
                 decoder.skip().ok(); // ipv6
                 relays.push(
                     serde_json::json!({"type": "single-host-addr", "port": port, "ipv4": ipv4}),
                 );
             }
             1 => {
-                let port = decoder.u16().ok();
-                if port.is_none() {
-                    decoder.skip().ok();
-                }
+                let port = read_null_or_u16(decoder);
                 let dns = decoder.str().unwrap_or("").to_string();
                 relays.push(
                     serde_json::json!({"type": "single-host-name", "port": port, "dnsName": dns}),
@@ -1998,6 +2021,52 @@ fn ref_scripts_size(raw: &[u8], output_era: u16) -> Result<u64> {
         .filter_map(|entry| entry.output.script_ref.as_ref())
         .map(super::utxo_reply::script_ref_size)
         .sum())
+}
+
+/// Render a `GetPoolState` reply (`QueryPoolStateResult`) as `query pool-state` prints it.
+fn render_pool_state(raw: &[u8]) -> Result<String> {
+    let mut decoder = enter_msg_result(raw)?;
+    // array(4)[poolParams, futurePoolParams, retiring, deposits]
+    let _ = decoder.array();
+
+    let mut pool_params = serde_json::Map::new();
+    decode_map_entries(&mut decoder, |dec| {
+        let pool_id = hex::encode(dec.bytes().unwrap_or(&[]));
+        let value = decode_pool_params_json(dec);
+        pool_params.insert(pool_id, value);
+        Ok(())
+    })?;
+
+    let mut future_pool_params = serde_json::Map::new();
+    decode_map_entries(&mut decoder, |dec| {
+        let pool_id = hex::encode(dec.bytes().unwrap_or(&[]));
+        let value = decode_pool_params_json(dec);
+        future_pool_params.insert(pool_id, value);
+        Ok(())
+    })?;
+
+    let mut retiring = serde_json::Map::new();
+    decode_map_entries(&mut decoder, |dec| {
+        let pool_id = hex::encode(dec.bytes().unwrap_or(&[]));
+        let epoch = dec.u64().unwrap_or(0);
+        retiring.insert(pool_id, serde_json::json!(epoch));
+        Ok(())
+    })?;
+
+    let mut deposits = serde_json::Map::new();
+    decode_map_entries(&mut decoder, |dec| {
+        let pool_id = hex::encode(dec.bytes().unwrap_or(&[]));
+        let deposit = dec.u64().unwrap_or(0);
+        deposits.insert(pool_id, serde_json::json!(deposit));
+        Ok(())
+    })?;
+
+    Ok(serde_json::to_string_pretty(&serde_json::json!({
+        "poolParams": pool_params,
+        "futurePoolParams": future_pool_params,
+        "retiring": retiring,
+        "deposits": deposits,
+    }))?)
 }
 
 fn print_utxo_result(raw: &[u8], output_era: u16) -> Result<()> {
@@ -3310,30 +3379,21 @@ impl QueryCmd {
                         match relay_tag {
                             0 => {
                                 // SingleHostAddr: port, ipv4, ipv6
-                                let port = decoder.u16().ok();
-                                if port.is_none() {
-                                    decoder.skip().ok();
-                                } // skip null
-                                let ipv4 = decoder.bytes().ok().map(|b| {
+                                let port = read_null_or_u16(decoder);
+                                let ipv4 = read_null_or_bytes(decoder).map(|b| {
                                     if b.len() == 4 {
                                         format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3])
                                     } else {
                                         hex::encode(b)
                                     }
                                 });
-                                if ipv4.is_none() {
-                                    decoder.skip().ok();
-                                } // skip null
                                 decoder.skip().ok(); // skip ipv6
                                 let addr = ipv4.unwrap_or_default();
                                 relays.push(format!("{}:{}", addr, port.unwrap_or(0)));
                             }
                             1 => {
                                 // SingleHostName: port, dns_name
-                                let port = decoder.u16().ok();
-                                if port.is_none() {
-                                    decoder.skip().ok();
-                                }
+                                let port = read_null_or_u16(decoder);
                                 let dns = decoder.str().unwrap_or("").to_string();
                                 relays.push(format!("{}:{}", dns, port.unwrap_or(0)));
                             }
@@ -4360,48 +4420,7 @@ impl QueryCmd {
                     .map_err(|e| anyhow::anyhow!("Failed to query pool state: {e}"))?;
                 release_and_done(&mut client).await;
 
-                let mut decoder = enter_msg_result(&raw)?;
-                // array(4)[poolParams, futurePoolParams, retiring, deposits]
-                let _ = decoder.array();
-
-                let mut pool_params = serde_json::Map::new();
-                decode_map_entries(&mut decoder, |dec| {
-                    let pool_id = hex::encode(dec.bytes().unwrap_or(&[]));
-                    let value = decode_pool_params_json(dec);
-                    pool_params.insert(pool_id, value);
-                    Ok(())
-                })?;
-
-                let mut future_pool_params = serde_json::Map::new();
-                decode_map_entries(&mut decoder, |dec| {
-                    let pool_id = hex::encode(dec.bytes().unwrap_or(&[]));
-                    let value = decode_pool_params_json(dec);
-                    future_pool_params.insert(pool_id, value);
-                    Ok(())
-                })?;
-
-                let mut retiring = serde_json::Map::new();
-                decode_map_entries(&mut decoder, |dec| {
-                    let pool_id = hex::encode(dec.bytes().unwrap_or(&[]));
-                    let epoch = dec.u64().unwrap_or(0);
-                    retiring.insert(pool_id, serde_json::json!(epoch));
-                    Ok(())
-                })?;
-
-                let mut deposits = serde_json::Map::new();
-                decode_map_entries(&mut decoder, |dec| {
-                    let pool_id = hex::encode(dec.bytes().unwrap_or(&[]));
-                    let deposit = dec.u64().unwrap_or(0);
-                    deposits.insert(pool_id, serde_json::json!(deposit));
-                    Ok(())
-                })?;
-
-                let rendered = serde_json::to_string_pretty(&serde_json::json!({
-                    "poolParams": pool_params,
-                    "futurePoolParams": future_pool_params,
-                    "retiring": retiring,
-                    "deposits": deposits,
-                }))?;
+                let rendered = render_pool_state(&raw)?;
                 match out_file {
                     Some(path) => std::fs::write(&path, &rendered)?,
                     None => println!("{rendered}"),
@@ -5222,6 +5241,112 @@ mod tests {
             assert_eq!(dec.position(), cbor.len(), "{n} relays: fully consumed");
             assert_eq!(json["metadata"], serde_json::Value::Null, "{n} relays");
         }
+    }
+
+    /// `MsgResult` for `GetPoolState`: the HFC `array(1)` success wrapper around
+    /// `QueryPoolStateResult = array(4)` of four `encodeMap` maps, each indefinite above 23.
+    fn pool_state_reply(pools: usize) -> Vec<u8> {
+        fn key(i: usize) -> Vec<u8> {
+            let mut k = vec![0x58, 0x1c];
+            k.extend([0u8; 26]);
+            k.extend((i as u16).to_be_bytes());
+            k
+        }
+        fn map_open(n: usize) -> Vec<u8> {
+            if n <= 23 {
+                vec![0xa0 | n as u8]
+            } else {
+                vec![0xbf]
+            }
+        }
+        fn map_close(n: usize, out: &mut Vec<u8>) {
+            if n > 23 {
+                out.push(0xff);
+            }
+        }
+        let mut v = vec![0x82, 0x04, 0x81, 0x84];
+        v.extend(map_open(pools));
+        for i in 0..pools {
+            v.extend(key(i));
+            v.extend(pool_params_cbor(1));
+        }
+        map_close(pools, &mut v);
+        v.push(0xa0); // futurePoolParams: empty
+        v.extend(map_open(pools)); // retiring
+        for i in 0..pools {
+            v.extend(key(i));
+            v.push(0x18);
+            v.push(0x20 + i as u8 % 8); // epoch
+        }
+        map_close(pools, &mut v);
+        v.extend(map_open(pools)); // deposits
+        for i in 0..pools {
+            v.extend(key(i));
+            v.extend([0x1a, 0x1d, 0xcd, 0x65, 0x00]); // 500_000_000
+        }
+        map_close(pools, &mut v);
+        v
+    }
+
+    #[test]
+    fn pool_state_reply_decodes_at_every_size() {
+        for n in SEQ_SIZES {
+            let json: serde_json::Value =
+                serde_json::from_str(&render_pool_state(&pool_state_reply(n)).unwrap()).unwrap();
+            for field in ["poolParams", "retiring", "deposits"] {
+                assert_eq!(
+                    json[field].as_object().map(|m| m.len()),
+                    Some(n),
+                    "{n} {field}"
+                );
+            }
+            assert_eq!(
+                json["futurePoolParams"].as_object().map(|m| m.len()),
+                Some(0)
+            );
+            for (_, p) in json["deposits"].as_object().unwrap() {
+                assert_eq!(*p, 500_000_000u64, "{n} deposit");
+            }
+        }
+    }
+
+    /// The bytes `dugite-node` answers `GetPoolState` (`Nothing`) with for two pools carrying every
+    /// relay form, `null` ports and addresses included (`dugite-node`'s
+    /// `test_pool_state_all_pools_reply_bytes` pins them). A relay with a `null` port used to make
+    /// the decoder swallow the DNS name after it and every later field, so the CLI failed on a
+    /// real preprod pool set with "end of input bytes".
+    const POOL_STATE_NODE_REPLY: &str = "82048184a2581c0101010101010101010101010101010101010101010101010101010189581c01010101010101010101010101010101010101010101010101010101582007070707070707070707070707070707070707070707070707070707070707071a000f42401a1443fd00d81e82031864581de005050505050505050505050505050505050505050505050505050505d9010281581c09090909090909090909090909090909090909090909090909090909848400190bb94401020304f68301f67172656c61792e6578616d706c652e636f6d82026d6d2e6578616d706c652e636f6d8400f6f6500909090909090909090909090909090982781868747470733a2f2f782e6578616d706c652f6d2e6a736f6e58200303030303030303030303030303030303030303030303030303030303030303581c0202020202020202020202020202020202020202020202020202020289581c02020202020202020202020202020202020202020202020202020202582007070707070707070707070707070707070707070707070707070707070707071a000f42401a1443fd00d81e82031864581de005050505050505050505050505050505050505050505050505050505d9010281581c09090909090909090909090909090909090909090909090909090909848400190bb94401020304f68301f67172656c61792e6578616d706c652e636f6d82026d6d2e6578616d706c652e636f6d8400f6f65009090909090909090909090909090909f6a0a0a2581c010101010101010101010101010101010101010101010101010101011a1dcd6500581c020202020202020202020202020202020202020202020202020202021a1dcd6500";
+
+    #[test]
+    fn pool_state_reply_from_the_node_decodes() {
+        let raw = hex::decode(POOL_STATE_NODE_REPLY).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_str(&render_pool_state(&raw).unwrap()).unwrap();
+        let pools = json["poolParams"].as_object().unwrap();
+        assert_eq!(pools.len(), 2);
+        for (id, pool) in pools {
+            assert_eq!(
+                pool["relays"],
+                serde_json::json!([
+                    {"type": "single-host-addr", "port": 3001, "ipv4": "1.2.3.4"},
+                    {"type": "single-host-name", "port": null, "dnsName": "relay.example.com"},
+                    {"type": "multi-host-name", "dnsName": "m.example.com"},
+                    {"type": "single-host-addr", "port": null, "ipv4": null},
+                ]),
+                "{id}"
+            );
+            assert_eq!(pool["owners"].as_array().map(Vec::len), Some(1), "{id}");
+            assert_eq!(pool["pledge"], 1_000_000, "{id}");
+        }
+        assert_eq!(
+            pools[&"01".repeat(28)]["metadata"],
+            serde_json::json!({"url": "https://x.example/m.json", "hash": "03".repeat(32)})
+        );
+        assert_eq!(pools[&"02".repeat(28)]["metadata"], serde_json::Value::Null);
+        assert_eq!(json["futurePoolParams"], serde_json::json!({}));
+        assert_eq!(json["retiring"], serde_json::json!({}));
+        assert_eq!(json["deposits"].as_object().map(|m| m.len()), Some(2));
+        assert_eq!(json["deposits"][&"01".repeat(28)], 500_000_000u64);
     }
 
     // ── stake-distribution / slot-number helpers ─────────────────────────────

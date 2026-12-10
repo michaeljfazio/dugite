@@ -600,6 +600,11 @@ pub(crate) fn handle_ledger_peer_snapshot_v23(state: &NodeStateSnapshot, big: bo
 
 #[cfg(test)]
 mod tests {
+    /// Reply bytes of `test_pool_state_all_pools_reply_bytes`: produced by dugite's encoder and
+    /// checked field by field against `StakePoolParams`/`StakePoolRelay` `EncCBOR` (cardano-ledger
+    /// rev 95b369053fd3). NOT a cardano-node capture.
+    const POOL_STATE_ALL_POOLS_REPLY: &str =
+        "82048184a2581c0101010101010101010101010101010101010101010101010101010189581c01010101010101010101010101010101010101010101010101010101582007070707070707070707070707070707070707070707070707070707070707071a000f42401a1443fd00d81e82031864581de005050505050505050505050505050505050505050505050505050505d9010281581c09090909090909090909090909090909090909090909090909090909848400190bb94401020304f68301f67172656c61792e6578616d706c652e636f6d82026d6d2e6578616d706c652e636f6d8400f6f6500909090909090909090909090909090982781868747470733a2f2f782e6578616d706c652f6d2e6a736f6e58200303030303030303030303030303030303030303030303030303030303030303581c0202020202020202020202020202020202020202020202020202020289581c02020202020202020202020202020202020202020202020202020202582007070707070707070707070707070707070707070707070707070707070707071a000f42401a1443fd00d81e82031864581de005050505050505050505050505050505050505050505050505050505d9010281581c09090909090909090909090909090909090909090909090909090909848400190bb94401020304f68301f67172656c61792e6578616d706c652e636f6d82026d6d2e6578616d706c652e636f6d8400f6f65009090909090909090909090909090909f6a0a0a2581c010101010101010101010101010101010101010101010101010101011a1dcd6500581c020202020202020202020202020202020202020202020202020202021a1dcd6500";
     use super::*;
     use crate::node::n2c_query::types::{
         NodeStateSnapshot, PoolDistrEntry, PoolParamsSnapshot, ProtocolParamsSnapshot,
@@ -686,6 +691,65 @@ mod tests {
             ],
             ..NodeStateSnapshot::default()
         }
+    }
+
+    /// Two registered pools carrying every relay form `StakePoolRelay` has, including the
+    /// `null` ports and addresses (`encodeNullStrictMaybe`) a real registration can carry.
+    fn pools_with_every_relay_form() -> NodeStateSnapshot {
+        use crate::node::n2c_query::types::RelaySnapshot;
+        let mut state = make_state_with_pools();
+        state.pool_deposit = 500_000_000;
+        state.pool_params_entries = (1..=2u8)
+            .map(|i| PoolParamsSnapshot {
+                pool_id: vec![i; 28],
+                vrf_keyhash: vec![7u8; 32],
+                pledge: 1_000_000,
+                cost: 340_000_000,
+                margin_num: 3,
+                margin_den: 100,
+                reward_account: {
+                    let mut v = vec![0xe0u8];
+                    v.extend([5u8; 28]);
+                    v
+                },
+                owners: vec![vec![9u8; 28]],
+                relays: vec![
+                    RelaySnapshot::SingleHostAddr {
+                        port: Some(3001),
+                        ipv4: Some([1, 2, 3, 4]),
+                        ipv6: None,
+                    },
+                    RelaySnapshot::SingleHostName {
+                        port: None,
+                        dns_name: "relay.example.com".into(),
+                    },
+                    RelaySnapshot::MultiHostName {
+                        dns_name: "m.example.com".into(),
+                    },
+                    RelaySnapshot::SingleHostAddr {
+                        port: None,
+                        ipv4: None,
+                        ipv6: Some([9; 16]),
+                    },
+                ],
+                metadata_url: (i == 1).then(|| "https://x.example/m.json".to_string()),
+                metadata_hash: (i == 1).then(|| vec![3u8; 32]),
+            })
+            .collect();
+        state
+    }
+
+    /// `GetPoolState` with `Nothing`, through the real handler and the real reply encoder.
+    /// `dugite-cli`'s `pool_state_reply_from_the_node_decodes` decodes these same bytes.
+    #[test]
+    fn test_pool_state_all_pools_reply_bytes() {
+        let state = pools_with_every_relay_form();
+        let cbor = make_nothing_filter_cbor();
+        let mut dec = minicbor::Decoder::new(&cbor);
+        let reply = crate::node::n2c_query::encoding::encode_query_result(&handle_pool_state(
+            &state, &mut dec,
+        ));
+        assert_eq!(hex::encode(&reply), POOL_STATE_ALL_POOLS_REPLY);
     }
 
     /// Every registered pool is reported, one `RewardInfoPool` each, with the fields of the
