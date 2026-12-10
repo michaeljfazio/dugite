@@ -757,6 +757,7 @@ mod tests {
                     cold_credential: vec![0xAA; 28],
                     cold_credential_type: 0,
                     hot_status: 0,
+                    resigned_anchor: None,
                     hot_credential: Some(vec![0xBB; 28]),
                     hot_credential_type: 0,
                     member_status: 0,
@@ -800,6 +801,7 @@ mod tests {
                         cold_credential: vec![0xAA; 28],
                         cold_credential_type: 0, // KeyHash cold
                         hot_status: 0,           // Authorized
+                        resigned_anchor: None,
                         hot_credential: Some(vec![0xCC; 28]),
                         hot_credential_type: 1, // ScriptHash hot — must survive round-trip
                         member_status: 0,
@@ -809,6 +811,7 @@ mod tests {
                         cold_credential: vec![0xBB; 28],
                         cold_credential_type: 0, // KeyHash cold
                         hot_status: 0,           // Authorized
+                        resigned_anchor: None,
                         hot_credential: Some(vec![0xDD; 28]),
                         hot_credential_type: 0, // KeyHash hot
                         member_status: 0,
@@ -860,6 +863,7 @@ mod tests {
                     cold_credential: vec![0xAA; 28],
                     cold_credential_type: 0,
                     hot_status: 2, // Resigned
+                    resigned_anchor: None,
                     hot_credential: None,
                     hot_credential_type: 0,
                     member_status: 0,

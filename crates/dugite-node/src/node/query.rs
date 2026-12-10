@@ -924,7 +924,10 @@ pub(crate) fn build_committee_snapshot(
     let member = |cold: &dugite_primitives::hash::Hash32,
                   expiry: Option<dugite_primitives::time::EpochNo>|
      -> CommitteeMemberSnapshot {
-        let is_resigned = gov.committee_resigned.contains_key(cold);
+        // `CommitteeMemberResigned (StrictMaybe Anchor)`: the outer `Option` is "resigned", the
+        // inner one the anchor the `ResignCommitteeColdKey` certificate carried.
+        let resignation = gov.committee_resigned.get(cold);
+        let is_resigned = resignation.is_some();
         let hot_key = gov.committee_hot_keys.get(cold);
 
         // Determine hot credential authorization status:
@@ -945,6 +948,11 @@ pub(crate) fn build_committee_snapshot(
             // key credentials (0) from script credentials (1).
             cold_credential_type: gov.script_committee_credentials.contains(cold) as u8,
             hot_status,
+            // `MemberResigned (strictMaybeToMaybe anchor)` (cardano-ledger rev 95b369053fd3,
+            // `Api/State/Query.hs` L366).
+            resigned_anchor: resignation
+                .and_then(Option::as_ref)
+                .map(|a| (a.url.clone(), a.data_hash.to_vec())),
             hot_credential: match hot_key {
                 Some(hk) if !is_resigned => Some(hash32_padded_to_28_bytes(hk)),
                 _ => None,
@@ -2585,6 +2593,8 @@ mod tests {
         cold: (u8, Vec<u8>),
         hot_status: u32,
         hot: Option<(u8, Vec<u8>)>,
+        /// `MemberResigned`'s `Maybe Anchor` as `(url, data_hash)`.
+        anchor: Option<(String, Vec<u8>)>,
         member_status: u8,
         expiry: Option<u64>,
         next_change: u32,
@@ -2643,13 +2653,26 @@ mod tests {
             assert_eq!(dec.array().unwrap(), Some(4));
             let len = dec.array().unwrap().unwrap();
             let hot_status = dec.u32().unwrap();
+            let mut anchor = None;
             let hot = if hot_status == 0 {
                 assert_eq!(len, 2);
                 dec.array().unwrap();
                 Some((dec.u8().unwrap(), dec.bytes().unwrap().to_vec()))
             } else {
                 if hot_status == 2 {
-                    dec.skip().unwrap(); // Maybe Anchor
+                    assert_eq!(len, 2, "MemberResigned is [2, Maybe Anchor]");
+                    // `Maybe Anchor`: `[]` or `[[url, hash]]`.
+                    anchor = match dec.array().unwrap() {
+                        Some(0) => None,
+                        Some(1) => {
+                            assert_eq!(dec.array().unwrap(), Some(2), "Anchor");
+                            Some((
+                                dec.str().unwrap().to_string(),
+                                dec.bytes().unwrap().to_vec(),
+                            ))
+                        }
+                        other => panic!("Maybe Anchor: {other:?}"),
+                    };
                 }
                 None
             };
@@ -2669,6 +2692,7 @@ mod tests {
                 cold,
                 hot_status,
                 hot,
+                anchor,
                 member_status,
                 expiry,
                 next_change,
@@ -2703,6 +2727,7 @@ mod tests {
                     cold: (0, vec![0xC0; 28]),
                     hot_status: 1,
                     hot: None,
+                    anchor: None,
                     member_status: 0,
                     expiry: Some(500),
                     next_change: 2, // NoChangeExpected
@@ -2711,6 +2736,7 @@ mod tests {
                     cold: (0, vec![0xD0; 28]),
                     hot_status: 0,
                     hot: Some((0, vec![0xBB; 28])),
+                    anchor: None,
                     member_status: 2, // Unrecognized
                     expiry: None,
                     next_change: 1, // ToBeRemoved
@@ -2782,6 +2808,333 @@ mod tests {
         assert_eq!(rows.len(), 2, "no row is listed twice: {rows:?}");
         let outsider_row = rows.iter().find(|r| r.cold.1 == vec![0xD0; 28]).unwrap();
         assert_eq!(outsider_row.next_change, 0, "ToBeEnacted");
+    }
+
+    // ─── GetCommitteeMembersState: a resignation's anchor ───────────────────────
+    //
+    // `queryCommitteeMembersState` (cardano-ledger rev 95b369053fd3, `Api/State/Query.hs`
+    // L362-367) maps the committee-state entry through
+    //
+    //   Just (CommitteeMemberResigned anchor) -> MemberResigned (strictMaybeToMaybe anchor)
+    //
+    // and `HotCredAuthStatus` encodes `MemberResigned anchor -> Sum MemberResigned 2 !> To anchor`
+    // (`Api/State/Query/Governance.hs` L57-62), so the reply carries the resignation's
+    // `Maybe Anchor`: `[2, []]` or `[2, [[url, hash]]]`.
+
+    fn resign_anchor() -> Anchor {
+        Anchor {
+            url: "https://example.com/resign.json".to_string(),
+            data_hash: Hash32::from_bytes([0xAB; 32]),
+        }
+    }
+
+    /// The raw bytes of the first member's `HotCredAuthStatus` in a `GetCommitteeMembersState`
+    /// reply, through the real handler and encoder.
+    fn raw_hot_cred_auth_status(ls: &LedgerState) -> Vec<u8> {
+        use crate::node::n2c_query::encoding::{encode_query_result, strip_wrappers_for_test};
+        use crate::node::n2c_query::governance::handle_committee_state;
+        use crate::node::n2c_query::{NodeStateSnapshot, QueryResult};
+
+        // Three empty `Set`s: no filter.
+        let req = [
+            0xd9, 0x01, 0x02, 0x80, 0xd9, 0x01, 0x02, 0x80, 0xd9, 0x01, 0x02, 0x80,
+        ];
+        let state = NodeStateSnapshot {
+            committee: build_committee_snapshot(ls),
+            ..NodeStateSnapshot::default()
+        };
+        let result = handle_committee_state(&state, &mut minicbor::Decoder::new(&req));
+        let QueryResult::CommitteeState(committee, _, filter) = result else {
+            panic!("expected CommitteeState");
+        };
+        let encoded = encode_query_result(&QueryResult::CommitteeState(committee, None, filter));
+        let inner = strip_wrappers_for_test(&encoded);
+        let mut dec = minicbor::Decoder::new(&inner);
+        dec.array().unwrap(); // CommitteeMembersState
+        dec.map().unwrap();
+        dec.skip().unwrap(); // cold credential
+        dec.array().unwrap(); // CommitteeMemberState
+        let start = dec.position();
+        dec.skip().unwrap();
+        inner[start..dec.position()].to_vec()
+    }
+
+    /// A member that resigned WITH an anchor is `MemberResigned (Just anchor)`: the anchor the
+    /// `ResignCommitteeColdKey` certificate carried, not `Nothing`.
+    #[test]
+    fn committee_members_state_reports_the_resignation_anchor() {
+        use dugite_primitives::transaction::Certificate;
+        let cold = Credential::VerificationKey(Hash28::from_bytes([0xC0; 28]));
+        let mut ls = committee_ledger_with_member(&cold);
+        apply_committee_certs(
+            &mut ls,
+            vec![Certificate::CommitteeColdResign {
+                cold_credential: cold,
+                anchor: Some(resign_anchor()),
+            }],
+        );
+        let rows = committee_members_reply(&ls, &[], &[], Some(next_with(&[(0, [0xC0; 28], 500)])));
+        assert_eq!(
+            rows,
+            vec![MemberRow {
+                cold: (0, vec![0xC0; 28]),
+                hot_status: 2,
+                hot: None,
+                anchor: Some((
+                    "https://example.com/resign.json".to_string(),
+                    vec![0xAB; 32]
+                )),
+                member_status: 0,
+                expiry: Some(500),
+                next_change: 2,
+            }]
+        );
+        // `[2, [[url, hash]]]`, byte for byte.
+        let mut want = vec![0x82, 0x02, 0x81, 0x82, 0x78, 31];
+        want.extend_from_slice(b"https://example.com/resign.json");
+        want.extend_from_slice(&[0x58, 0x20]);
+        want.extend_from_slice(&[0xAB; 32]);
+        assert_eq!(raw_hot_cred_auth_status(&ls), want);
+    }
+
+    /// A member that resigned WITHOUT an anchor is `MemberResigned Nothing`: `[2, []]`.
+    #[test]
+    fn committee_members_state_reports_no_anchor_for_a_resignation_without_one() {
+        use dugite_primitives::transaction::Certificate;
+        let cold = Credential::VerificationKey(Hash28::from_bytes([0xC0; 28]));
+        let mut ls = committee_ledger_with_member(&cold);
+        apply_committee_certs(
+            &mut ls,
+            vec![Certificate::CommitteeColdResign {
+                cold_credential: cold,
+                anchor: None,
+            }],
+        );
+        let rows = committee_members_reply(&ls, &[], &[], None);
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].hot_status, &rows[0].anchor), (2, &None));
+        assert_eq!(raw_hot_cred_auth_status(&ls), vec![0x82, 0x02, 0x80]);
+    }
+
+    /// Resign with an anchor, then authorise a hot key again. Upstream GOVCERT refuses the
+    /// second certificate (`checkAndOverwriteCommitteeMemberState` fails with
+    /// `ConwayCommitteeHasPreviouslyResigned`), so the committee state still holds
+    /// `CommitteeMemberResigned (SJust anchor)`. Applied without validation the resignation
+    /// still wins: the reply is `MemberResigned (Just anchor)`, the new hot key is not reported,
+    /// and a hot-key filter naming it selects nothing.
+    #[test]
+    fn committee_members_state_keeps_the_anchor_after_a_reauthorisation() {
+        use dugite_primitives::transaction::Certificate;
+        let cold = Credential::VerificationKey(Hash28::from_bytes([0xC0; 28]));
+        let hot = Credential::VerificationKey(Hash28::from_bytes([0xBB; 28]));
+        let mut ls = committee_ledger_with_member(&cold);
+        apply_committee_certs(
+            &mut ls,
+            vec![
+                Certificate::CommitteeHotAuth {
+                    cold_credential: cold.clone(),
+                    hot_credential: hot.clone(),
+                },
+                Certificate::CommitteeColdResign {
+                    cold_credential: cold.clone(),
+                    anchor: Some(resign_anchor()),
+                },
+                Certificate::CommitteeHotAuth {
+                    cold_credential: cold,
+                    hot_credential: hot,
+                },
+            ],
+        );
+        let next = Some(next_with(&[(0, [0xC0; 28], 500)]));
+        let rows = committee_members_reply(&ls, &[], &[], next.clone());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].hot_status, 2, "the resignation wins");
+        assert_eq!(rows[0].hot, None);
+        assert_eq!(
+            rows[0].anchor,
+            Some((
+                "https://example.com/resign.json".to_string(),
+                vec![0xAB; 32]
+            ))
+        );
+        assert!(committee_members_reply(&ls, &[(0, [0xBB; 28])], &[], next).is_empty());
+    }
+
+    fn hex_bytes(h: &str) -> Vec<u8> {
+        (0..h.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// The raw bytes of one member of a `Map ColdCredential CommitteeMemberState`: its key and
+    /// the first three fields of its value (`NextEpochChange` left out).
+    fn member_key_and_three_fields(map: &[u8], cold_hash: &[u8]) -> Vec<u8> {
+        let mut dec = minicbor::Decoder::new(map);
+        let n = dec.map().unwrap().unwrap();
+        for _ in 0..n {
+            let key_start = dec.position();
+            dec.skip().unwrap();
+            let key = &map[key_start..dec.position()];
+            dec.array().unwrap();
+            let val_start = dec.position();
+            for _ in 0..3 {
+                dec.skip().unwrap();
+            }
+            let val_end = dec.position();
+            dec.skip().unwrap();
+            if key.ends_with(cold_hash) {
+                let mut out = key.to_vec();
+                out.extend_from_slice(&map[val_start..val_end]);
+                return out;
+            }
+        }
+        panic!("member not found");
+    }
+
+    /// cardano-ledger's own golden (`HASKELL_COMMITTEE_MEMBERS_STATE_GOLDEN`) holds two resigned
+    /// members: a SCRIPT cold credential outside the committee that resigned with the anchor
+    /// `https://example.com`, and a key cold credential in the committee (expiry 300, epoch 150)
+    /// that resigned without one. dugite's bytes for both, reached through the live cert handler,
+    /// the snapshot builder and the real encoder, must equal Haskell's.
+    #[test]
+    fn committee_members_state_resigned_members_match_the_haskell_golden() {
+        use crate::node::n2c_query::encoding::{encode_query_result, strip_wrappers_for_test};
+        use crate::node::n2c_query::QueryResult;
+        use dugite_primitives::transaction::Certificate;
+
+        let golden = hex_bytes(HASKELL_COMMITTEE_MEMBERS_STATE_GOLDEN);
+        let mut gd = minicbor::Decoder::new(&golden);
+        assert_eq!(gd.array().unwrap(), Some(2));
+        gd.skip().unwrap(); // the first (empty) state
+        assert_eq!(gd.array().unwrap(), Some(3));
+        let golden_map = &golden[gd.position()..];
+
+        let with_anchor = hex_bytes("b16b56f5ec064be6ac3cab6035efae86b366cc3dc4a0d571603d70e5");
+        let without_anchor = hex_bytes("65fc709a5e019b8aba76f6977c1c8770e4b36fa76f434efc588747b7");
+        let mut anchor_hash = [0u8; 32];
+        anchor_hash.copy_from_slice(&hex_bytes(
+            "03170a2e7597b7b7e3d84c05391d139a62b157e78786d8c082f29dcf4c111314",
+        ));
+        let to28 = |v: &[u8]| {
+            let mut b = [0u8; 28];
+            b.copy_from_slice(v);
+            Hash28::from_bytes(b)
+        };
+        let script_cold = Credential::Script(to28(&with_anchor));
+        let key_cold = Credential::VerificationKey(to28(&without_anchor));
+
+        let mut ls = LedgerState::new(ProtocolParameters::mainnet_defaults());
+        ls.epoch = EpochNo(150);
+        Arc::make_mut(&mut ls.gov.governance)
+            .committee_expiration
+            .insert(key_cold.to_typed_hash32(), EpochNo(300));
+        apply_committee_certs(
+            &mut ls,
+            vec![
+                Certificate::CommitteeColdResign {
+                    cold_credential: script_cold,
+                    anchor: Some(Anchor {
+                        url: "https://example.com".to_string(),
+                        data_hash: Hash32::from_bytes(anchor_hash),
+                    }),
+                },
+                Certificate::CommitteeColdResign {
+                    cold_credential: key_cold,
+                    anchor: None,
+                },
+            ],
+        );
+        let snapshot = build_committee_snapshot(&ls);
+        let encoded = encode_query_result(&QueryResult::CommitteeState(
+            snapshot,
+            None,
+            Default::default(),
+        ));
+        let ours = strip_wrappers_for_test(&encoded);
+        let mut od = minicbor::Decoder::new(&ours);
+        assert_eq!(od.array().unwrap(), Some(3));
+        let our_map = &ours[od.position()..];
+
+        for cold in [&with_anchor, &without_anchor] {
+            assert_eq!(
+                hex::encode(member_key_and_three_fields(our_map, cold)),
+                hex::encode(member_key_and_three_fields(golden_map, cold)),
+                "member {}: dugite's bytes must equal Haskell's golden bytes",
+                hex::encode(cold)
+            );
+        }
+    }
+
+    /// `DebugEpochState`'s `vsCommitteeState` is `csCommitteeCreds` itself: every
+    /// `CommitteeAuthorization` the committee state holds, `CommitteeMemberResigned` with its
+    /// `StrictMaybe Anchor` (`[1, [[url, hash]]]`, cardano-ledger rev 95b369053fd3
+    /// `State/CertState.hs` L308-325), and entries of credentials outside the live committee.
+    #[test]
+    fn debug_epoch_state_committee_state_carries_the_anchor_and_every_entry() {
+        use crate::node::n2c_query::encoding::{encode_query_result, strip_wrappers_for_test};
+        use crate::node::n2c_query::QueryResult;
+        use dugite_primitives::transaction::Certificate;
+
+        let cold = Credential::VerificationKey(Hash28::from_bytes([0xC0; 28]));
+        let outsider = Credential::VerificationKey(Hash28::from_bytes([0xD0; 28]));
+        let mut ls = committee_ledger_with_member(&cold);
+        apply_committee_certs(
+            &mut ls,
+            vec![
+                Certificate::CommitteeColdResign {
+                    cold_credential: cold,
+                    anchor: Some(resign_anchor()),
+                },
+                Certificate::CommitteeHotAuth {
+                    cold_credential: outsider,
+                    hot_credential: Credential::VerificationKey(Hash28::from_bytes([0xBB; 28])),
+                },
+            ],
+        );
+        let result = QueryResult::DebugEpochState {
+            ledger_detail: Default::default(),
+            epoch: 5,
+            treasury: 0,
+            reserves: 0,
+            snap_mark: Box::default(),
+            snap_set: Box::default(),
+            snap_go: Box::default(),
+            snap_fee: 0,
+            gov: Box::default(),
+            retiring: vec![],
+            dreps: vec![],
+            committee: Box::new(build_committee_snapshot(&ls)),
+            gen_delegs: vec![],
+            non_myopic: Box::default(),
+        };
+        let encoded = encode_query_result(&result);
+        let inner = strip_wrappers_for_test(&encoded);
+        let mut dec = minicbor::Decoder::new(&inner);
+        assert_eq!(dec.array().unwrap(), Some(4)); // EpochState
+        dec.skip().unwrap(); // ChainAccountState
+        assert_eq!(dec.array().unwrap(), Some(2)); // LedgerState
+        assert_eq!(dec.array().unwrap(), Some(3)); // CertState
+        assert_eq!(dec.array().unwrap(), Some(3)); // VState
+        dec.skip().unwrap(); // vsDReps
+        let start = dec.position();
+        dec.skip().unwrap();
+        let got = &inner[start..dec.position()];
+
+        let mut want = vec![0xa2];
+        // [0, C0..] -> CommitteeMemberResigned (SJust anchor)
+        want.extend_from_slice(&[0x82, 0x00, 0x58, 0x1c]);
+        want.extend_from_slice(&[0xC0; 28]);
+        want.extend_from_slice(&[0x82, 0x01, 0x81, 0x82, 0x78, 31]);
+        want.extend_from_slice(b"https://example.com/resign.json");
+        want.extend_from_slice(&[0x58, 0x20]);
+        want.extend_from_slice(&[0xAB; 32]);
+        // [0, D0..] -> CommitteeHotCredential [0, BB..]
+        want.extend_from_slice(&[0x82, 0x00, 0x58, 0x1c]);
+        want.extend_from_slice(&[0xD0; 28]);
+        want.extend_from_slice(&[0x82, 0x00, 0x82, 0x00, 0x58, 0x1c]);
+        want.extend_from_slice(&[0xBB; 28]);
+        assert_eq!(hex::encode(got), hex::encode(&want));
     }
 
     fn next_with(
