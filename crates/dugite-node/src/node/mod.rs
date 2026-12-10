@@ -1721,6 +1721,42 @@ pub(crate) fn should_build_overlay_context(
 // ─── Node impl: new() ────────────────────────────────────────────────────────
 
 impl Node {
+    /// The node's transaction validator, the one N2C LocalTxSubmission, N2N TxSubmission2 and
+    /// the RPC submit share: Phase-1 + Phase-2 against the live ledger, with the live mempool,
+    /// whose Phase-2 generation is the validator's admission stamp (read before each
+    /// validation, so an insert after a basis change is refused rather than kept stale).
+    pub(crate) fn ledger_tx_validator(&self) -> serve::LedgerTxValidator {
+        let slot_config = self
+            .shelley_genesis
+            .as_ref()
+            .map(|g| {
+                let ste = epoch::shelley_transition_epoch_for_magic(self.network_magic);
+                g.slot_config(ste, self.byron_epoch_length, self.byron_slot_duration_ms)
+            })
+            .unwrap_or(dugite_ledger::plutus::SlotConfig {
+                zero_time: 0,
+                zero_slot: 0,
+                slot_length: 1000,
+                // Per-tx horizon is plumbed in `LedgerTxValidator::validate`
+                // before each `evaluate_plutus_scripts` call from the live
+                // EraHistory; this fallback SlotConfig is only used when
+                // shelley_genesis is None (very early boot) where no Plutus
+                // tx can be admitted yet.
+                safe_zone_horizon_slot: None,
+            });
+        serve::LedgerTxValidator {
+            ledger: self.ledger_state.clone(),
+            slot_config,
+            metrics: self.metrics.clone(),
+            mempool: Some(self.mempool.clone()),
+            network: crate::genesis::ledger_network_id(
+                self.shelley_genesis.as_ref(),
+                self.network_magic,
+            ),
+            era_history: self.era_history.clone(),
+        }
+    }
+
     /// Give a restored snapshot's registered pools that hold no deposit entry
     /// their true deposit, from the Shelley genesis (staking pools after the
     /// `extraConfig` fold, and `protocolParams.poolDeposit`).
@@ -4577,35 +4613,8 @@ impl Node {
         // exact same validator instance + slot config as N2C
         // LocalTxSubmission. SlotConfig is Copy and LedgerTxValidator is
         // Arc'd, so the N2C block captures by clone on the consume side.
-        let n2c_slot_config = self
-            .shelley_genesis
-            .as_ref()
-            .map(|g| {
-                let ste = epoch::shelley_transition_epoch_for_magic(self.network_magic);
-                g.slot_config(ste, self.byron_epoch_length, self.byron_slot_duration_ms)
-            })
-            .unwrap_or(dugite_ledger::plutus::SlotConfig {
-                zero_time: 0,
-                zero_slot: 0,
-                slot_length: 1000,
-                // Per-tx horizon is plumbed in `LedgerTxValidator::validate`
-                // before each `evaluate_plutus_scripts` call from the live
-                // EraHistory; this fallback SlotConfig is only used when
-                // shelley_genesis is None (very early boot) where no Plutus
-                // tx can be admitted yet.
-                safe_zone_horizon_slot: None,
-            });
-        let n2c_tx_validator = Arc::new(serve::LedgerTxValidator {
-            ledger: self.ledger_state.clone(),
-            slot_config: n2c_slot_config,
-            metrics: self.metrics.clone(),
-            mempool: Some(self.mempool.clone()),
-            network: crate::genesis::ledger_network_id(
-                self.shelley_genesis.as_ref(),
-                self.network_magic,
-            ),
-            era_history: self.era_history.clone(),
-        });
+        let n2c_tx_validator = Arc::new(self.ledger_tx_validator());
+        let n2c_slot_config = n2c_tx_validator.slot_config;
 
         // Start N2C server on Unix socket.
         //
@@ -6126,36 +6135,8 @@ impl Node {
         // peers advertising invalid txs (is_valid tag mismatch, bad scripts,
         // fee violations) are rejected before they ever reach the mempool.
         // Fix for DoS class issue #522.
-        let n2n_slot_config = self
-            .shelley_genesis
-            .as_ref()
-            .map(|g| {
-                let ste = epoch::shelley_transition_epoch_for_magic(self.network_magic);
-                g.slot_config(ste, self.byron_epoch_length, self.byron_slot_duration_ms)
-            })
-            .unwrap_or(dugite_ledger::plutus::SlotConfig {
-                zero_time: 0,
-                zero_slot: 0,
-                slot_length: 1000,
-                // Per-tx horizon is plumbed in `LedgerTxValidator::validate`
-                // before each `evaluate_plutus_scripts` call from the live
-                // EraHistory; this fallback SlotConfig is only used when
-                // shelley_genesis is None (very early boot) where no Plutus
-                // tx can be admitted yet.
-                safe_zone_horizon_slot: None,
-            });
         let n2n_tx_validator: Arc<dyn dugite_network::TxValidator> =
-            Arc::new(serve::LedgerTxValidator {
-                ledger: self.ledger_state.clone(),
-                slot_config: n2n_slot_config,
-                metrics: self.metrics.clone(),
-                mempool: Some(self.mempool.clone()),
-                era_history: self.era_history.clone(),
-                network: crate::genesis::ledger_network_id(
-                    self.shelley_genesis.as_ref(),
-                    self.network_magic,
-                ),
-            });
+            Arc::new(self.ledger_tx_validator());
 
         let mut lifecycle = ConnectionLifecycleManager::new(
             self.network_magic,

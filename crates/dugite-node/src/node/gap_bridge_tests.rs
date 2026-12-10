@@ -480,3 +480,24 @@ async fn bridge_never_rejects_a_block_that_does_not_extend_the_ledger_tip() {
     );
     assert_eq!(h.chain_db_tip_point().await, point(b2));
 }
+
+/// The node's OWN transaction validator (the one N2C, N2N and the RPC submit are built with,
+/// `Node::ledger_tx_validator`) stamps an admission with the generation of the node's mempool,
+/// and the stamp follows an advance of it. Every other admission test uses a stand-in
+/// validator or one with no mempool, so a production validator that stamps nothing (`None`
+/// skips the stale-basis check at insert) or another mempool's generation went unseen.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_node_validator_stamps_admissions_with_its_mempools_phase2_generation() {
+    use dugite_network::TxValidator;
+    let (h, _tip) = harness().await;
+    let validator = h.node.ledger_tx_validator();
+    let before = h.node.mempool.phase2_generation();
+    assert_eq!(validator.admission_stamp(), Some(before));
+    let after = h.node.mempool.advance_phase2_generation();
+    assert_ne!(after, before);
+    assert_eq!(
+        validator.admission_stamp(),
+        Some(after),
+        "the stamp is the node mempool's live generation"
+    );
+}
