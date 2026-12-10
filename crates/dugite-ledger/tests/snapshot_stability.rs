@@ -202,7 +202,12 @@ fn snapshot_format_hash_stability() {
     // `StakePoolSnapShot` derives `spssNumDelegators` and `selfDelegatedOwners`
     // from the pool's unfiltered delegator set, which the non-zero ActiveStake
     // half (`delegations`) cannot supply. The fixture's snapshots populate both.
-    const EXPECTED_HASH: &str = "b5961bebb61c6b229fb950fe3c859a3f590ea3f094bdd9a7155cfb4397b22b2c";
+    //
+    // #1659 — SNAPSHOT_VERSION 46 -> 47. `ProtocolParameters.active_slots_coeff` is the exact
+    // genesis ratio (`Rational`), not an `f64`: a positional change inside every embedded
+    // `ProtocolParameters`. Previous hash (SNAPSHOT 46):
+    //   b5961bebb61c6b229fb950fe3c859a3f590ea3f094bdd9a7155cfb4397b22b2c
+    const EXPECTED_HASH: &str = "1280794d78068919b045dd0f103cdc0552e32de5484855b56cf49ecc214c8270";
 
     if EXPECTED_HASH == "COMPUTE_ON_FIRST_RUN" {
         panic!(
@@ -253,7 +258,7 @@ fn snapshot_format_hash_stability() {
 /// code, so pinning a version number to it would have been pinning noise.
 #[test]
 fn snapshot_hash_is_pinned_to_the_current_snapshot_version() {
-    const EXPECTED_SNAPSHOT_VERSION: u8 = 46;
+    const EXPECTED_SNAPSHOT_VERSION: u8 = 47;
 
     assert_eq!(
         dugite_ledger::LedgerState::snapshot_version(),

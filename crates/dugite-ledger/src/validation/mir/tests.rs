@@ -23,7 +23,10 @@ use crate::validation::ValidationContext;
 fn params_with_pv(pv: u64) -> ProtocolParameters {
     let mut p = ProtocolParameters::mainnet_defaults();
     p.protocol_version_major = pv;
-    p.active_slots_coeff = 0.05; // f = 1/20 (mainnet)
+    p.active_slots_coeff = dugite_primitives::transaction::Rational {
+        numerator: 1,
+        denominator: 20,
+    }; // f = 1/20 (mainnet)
     p
 }
 
@@ -289,8 +292,11 @@ fn test_mir_conway_no_op() {
 #[test]
 fn test_stability_window_mainnet() {
     let mut params = ProtocolParameters::mainnet_defaults();
-    params.active_slots_coeff = 0.05; // f = 1/20
-                                      // k=2160 → ceil(3*2160*20/1) = 129_600.
+    params.active_slots_coeff = dugite_primitives::transaction::Rational {
+        numerator: 1,
+        denominator: 20,
+    }; // f = 1/20
+       // k=2160 → ceil(3*2160*20/1) = 129_600.
     let sw = compute_stability_window(&params, Some(2160)).expect("must compute");
     assert_eq!(sw, 129_600);
 }
@@ -298,7 +304,10 @@ fn test_stability_window_mainnet() {
 #[test]
 fn test_stability_window_preview_k_432() {
     let mut params = ProtocolParameters::mainnet_defaults();
-    params.active_slots_coeff = 0.05;
+    params.active_slots_coeff = dugite_primitives::transaction::Rational {
+        numerator: 1,
+        denominator: 20,
+    };
     let sw = compute_stability_window(&params, Some(432)).expect("must compute");
     assert_eq!(sw, 25_920);
 }

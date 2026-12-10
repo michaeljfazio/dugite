@@ -8,40 +8,59 @@ use super::Node;
 
 // ─── Arithmetic helpers ───────────────────────────────────────────────────────
 
-/// Convert an f64 to a (numerator, denominator) rational approximation.
-///
-/// Handles common Cardano genesis values like 0.05 → (1, 20).
-pub(crate) fn float_to_rational(f: f64) -> (u64, u64) {
-    if f == 0.0 {
-        return (0, 1);
+/// The N2C `GetGenesisConfig` snapshot of a Shelley genesis. The active slots coefficient is the
+/// genesis's own exact ratio (never a constant), as `sgActiveSlotsCoeff` is in Haskell.
+pub(crate) fn genesis_config_snapshot(
+    g: &crate::genesis::ShelleyGenesis,
+) -> super::n2c_query::GenesisConfigSnapshot {
+    use super::n2c_query::{GenesisConfigSnapshot, ShelleyPParamsSnapshot};
+    let gp = &g.protocol_params;
+    // Convert a0 from f64 to rational
+    let (a0_num, a0_den) = (gp.a0.numerator(), gp.a0.denominator());
+    let (rho_num, rho_den) = (gp.rho.numerator(), gp.rho.denominator());
+    let (tau_num, tau_den) = (gp.tau.numerator(), gp.tau.denominator());
+    let (asc_num, asc_den) = (
+        g.active_slots_coeff.numerator(),
+        g.active_slots_coeff.denominator(),
+    );
+    GenesisConfigSnapshot {
+        system_start: g.system_start.clone(),
+        network_magic: g.network_magic as u32,
+        network_id: if g.network_id == "Mainnet" { 1 } else { 0 },
+        active_slots_coeff_num: asc_num,
+        active_slots_coeff_den: asc_den,
+        security_param: g.security_param,
+        epoch_length: g.epoch_length,
+        slots_per_kes_period: g.slots_per_k_e_s_period,
+        max_kes_evolutions: g.max_k_e_s_evolutions,
+        slot_length_micros: g.slot_length.as_micros(),
+        update_quorum: g.update_quorum,
+        max_lovelace_supply: g.max_lovelace_supply,
+        protocol_params: ShelleyPParamsSnapshot {
+            min_fee_a: gp.min_fee_a,
+            min_fee_b: gp.min_fee_b,
+            max_block_body_size: gp.max_block_body_size as u32,
+            max_tx_size: gp.max_tx_size as u32,
+            max_block_header_size: gp.max_block_header_size as u16,
+            key_deposit: gp.key_deposit,
+            pool_deposit: gp.pool_deposit,
+            e_max: gp.e_max as u32,
+            n_opt: gp.n_opt as u16,
+            a0_num,
+            a0_den,
+            rho_num,
+            rho_den,
+            tau_num,
+            tau_den,
+            d_num: 0,
+            d_den: 1,
+            protocol_version_major: gp.protocol_version.major,
+            protocol_version_minor: gp.protocol_version.minor,
+            min_utxo_value: gp.min_u_tx_o_value,
+            min_pool_cost: gp.min_pool_cost,
+        },
+        gen_delegs: g.gen_delegs_entries(),
     }
-    if f == 1.0 {
-        return (1, 1);
-    }
-    // Try to find exact fraction with small denominators first
-    for den in 1..=10000u64 {
-        let num = (f * den as f64).round() as u64;
-        let reconstructed = num as f64 / den as f64;
-        if (reconstructed - f).abs() < 1e-12 {
-            // Simplify by GCD
-            let g = gcd(num, den);
-            return (num / g, den / g);
-        }
-    }
-    // Fallback: use large denominator
-    let den = 1_000_000u64;
-    let num = (f * den as f64).round() as u64;
-    let g = gcd(num, den);
-    (num / g, den / g)
-}
-
-fn gcd(mut a: u64, mut b: u64) -> u64 {
-    while b != 0 {
-        let t = b;
-        b = a % b;
-        a = t;
-    }
-    a
 }
 
 /// Convert a Credential to (type, hash_bytes) for vote maps.
@@ -999,8 +1018,8 @@ impl Node {
     /// on-chain state.
     pub async fn update_query_state(&self) {
         use super::n2c_query::{
-            GenesisConfigSnapshot, PoolParamsSnapshot, PoolStakeSnapshotEntry, ProposalSnapshot,
-            ShelleyPParamsSnapshot, StakePoolSnapshot, StakeSnapshotsResult,
+            PoolParamsSnapshot, PoolStakeSnapshotEntry, ProposalSnapshot, StakePoolSnapshot,
+            StakeSnapshotsResult,
         };
 
         let ls = self.ledger_state.read().await;
@@ -1658,14 +1677,14 @@ impl Node {
             drep_delegations,
             era_summaries: self.build_era_summaries(&ls, &eh),
             known_era_transition: known_era_transition(&eh),
-            active_slots_coeff_num: self.shelley_genesis.as_ref().map_or(1, |g| {
-                let (n, _) = float_to_rational(g.active_slots_coeff);
-                n
-            }),
-            active_slots_coeff_den: self.shelley_genesis.as_ref().map_or(20, |g| {
-                let (_, d) = float_to_rational(g.active_slots_coeff);
-                d
-            }),
+            active_slots_coeff_num: self
+                .shelley_genesis
+                .as_ref()
+                .map_or(1, |g| g.active_slots_coeff.numerator()),
+            active_slots_coeff_den: self
+                .shelley_genesis
+                .as_ref()
+                .map_or(20, |g| g.active_slots_coeff.denominator()),
             slots_per_kes_period: self
                 .shelley_genesis
                 .as_ref()
@@ -1741,52 +1760,7 @@ impl Node {
             active_delegations: ls.certs.delegations.len() as u64,
             protocol_version_major: ls.epochs.protocol_params.protocol_version_major,
             protocol_version_minor: ls.epochs.protocol_params.protocol_version_minor,
-            genesis_config: self.shelley_genesis.as_ref().map(|g| {
-                let gp = &g.protocol_params;
-                // Convert a0 from f64 to rational
-                let (a0_num, a0_den) = (gp.a0.numerator(), gp.a0.denominator());
-                let (rho_num, rho_den) = (gp.rho.numerator(), gp.rho.denominator());
-                let (tau_num, tau_den) = (gp.tau.numerator(), gp.tau.denominator());
-                let (asc_num, asc_den) = float_to_rational(g.active_slots_coeff);
-                GenesisConfigSnapshot {
-                    system_start: g.system_start.clone(),
-                    network_magic: g.network_magic as u32,
-                    network_id: if g.network_id == "Mainnet" { 1 } else { 0 },
-                    active_slots_coeff_num: asc_num,
-                    active_slots_coeff_den: asc_den,
-                    security_param: g.security_param,
-                    epoch_length: g.epoch_length,
-                    slots_per_kes_period: g.slots_per_k_e_s_period,
-                    max_kes_evolutions: g.max_k_e_s_evolutions,
-                    slot_length_micros: g.slot_length.as_micros(),
-                    update_quorum: g.update_quorum,
-                    max_lovelace_supply: g.max_lovelace_supply,
-                    protocol_params: ShelleyPParamsSnapshot {
-                        min_fee_a: gp.min_fee_a,
-                        min_fee_b: gp.min_fee_b,
-                        max_block_body_size: gp.max_block_body_size as u32,
-                        max_tx_size: gp.max_tx_size as u32,
-                        max_block_header_size: gp.max_block_header_size as u16,
-                        key_deposit: gp.key_deposit,
-                        pool_deposit: gp.pool_deposit,
-                        e_max: gp.e_max as u32,
-                        n_opt: gp.n_opt as u16,
-                        a0_num,
-                        a0_den,
-                        rho_num,
-                        rho_den,
-                        tau_num,
-                        tau_den,
-                        d_num: 0,
-                        d_den: 1,
-                        protocol_version_major: gp.protocol_version.major,
-                        protocol_version_minor: gp.protocol_version.minor,
-                        min_utxo_value: gp.min_u_tx_o_value,
-                        min_pool_cost: gp.min_pool_cost,
-                    },
-                    gen_delegs: g.gen_delegs_entries(),
-                }
-            }),
+            genesis_config: self.shelley_genesis.as_ref().map(genesis_config_snapshot),
         };
 
         // Drop the ledger read lock before acquiring the query handler write lock
@@ -2762,13 +2736,6 @@ mod tests {
         }
     }
 
-    // ─── float_to_rational ───────────────────────────────────────────────────
-    //
-    // The genesis files store activeSlotsCoeff / a0 / rho / tau as decimals.
-    // The N2C genesis-config response and several pparam fields require these
-    // as `(num, den)` integer rationals — `float_to_rational` is the bridge.
-    // Getting the bridge wrong silently changes pparams clients see.
-
     // ─── sort_reward_wire_entries (#1071) ──────────────────────────────────
 
     /// Leader-before-member, then ascending pool id — matching
@@ -2902,38 +2869,6 @@ mod tests {
             "ascending hash within the same discriminator"
         );
         assert_eq!(rs[1].0, key_hi);
-    }
-
-    #[test]
-    fn float_to_rational_handles_common_genesis_values() {
-        // The exact values that ship in mainnet/preview shelley-genesis.json.
-        assert_eq!(float_to_rational(0.0), (0, 1));
-        assert_eq!(float_to_rational(1.0), (1, 1));
-        assert_eq!(float_to_rational(0.05), (1, 20)); // active_slots_coeff
-        assert_eq!(float_to_rational(0.3), (3, 10)); // a0
-        assert_eq!(float_to_rational(0.003), (3, 1000)); // rho
-        assert_eq!(float_to_rational(0.2), (1, 5)); // tau (simplified)
-        assert_eq!(float_to_rational(0.5), (1, 2));
-    }
-
-    #[test]
-    fn float_to_rational_simplifies_via_gcd() {
-        // 0.4 = 4/10 → simplified to 2/5 (gcd = 2).
-        assert_eq!(float_to_rational(0.4), (2, 5));
-        // 0.25 = 25/100 → 1/4 (the search loop hits den=4 first).
-        assert_eq!(float_to_rational(0.25), (1, 4));
-    }
-
-    #[test]
-    fn float_to_rational_falls_back_for_unrepresentable_floats() {
-        // A value with no exact small-denominator representation should still
-        // produce a valid rational (the 1e6-denominator fallback path).
-        // We don't assert exact (num, den) — the contract is: numeric value
-        // matches the input, and denominator is non-zero.
-        let (n, d) = float_to_rational(std::f64::consts::PI);
-        assert!(d > 0);
-        let approx = n as f64 / d as f64;
-        assert!((approx - std::f64::consts::PI).abs() < 1e-3);
     }
 
     // ─── query_drep_expiry ───────────────────────────────────────────────────
