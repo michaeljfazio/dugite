@@ -166,6 +166,173 @@ fn a_child_of_a_tx_left_out_of_a_block_is_left_out_too() {
     );
 }
 
+/// A parent with a TTL, and two children that need its output 0 only as a
+/// reference input and only as collateral (each spends a confirmed input of
+/// its own). Returns (parent, reference child, collateral child).
+fn parent_with_reference_and_collateral_children(
+    mempool: &Mempool,
+    tag: u8,
+    ttl: u64,
+) -> (Hash32, Hash32, Hash32) {
+    let parent_id = hash(tag, 1);
+    let mut parent = tx_spending(parent_id, out0(hash(0xff, u32::from(tag))));
+    parent.body.ttl = Some(SlotNo(ttl));
+    mempool.add_tx(parent_id, parent, 300).unwrap();
+
+    let ref_id = hash(tag, 2);
+    let mut ref_child = tx_spending(ref_id, out0(hash(0xfd, u32::from(tag))));
+    ref_child.body.reference_inputs = vec![out0(parent_id)];
+    mempool.add_tx(ref_id, ref_child, 300).unwrap();
+
+    let coll_id = hash(tag, 3);
+    let mut coll_child = tx_spending(coll_id, out0(hash(0xfc, u32::from(tag))));
+    coll_child.body.collateral = vec![out0(parent_id)];
+    mempool.add_tx(coll_id, coll_child, 300).unwrap();
+
+    (parent_id, ref_id, coll_id)
+}
+
+/// The ledger needs a tx's reference and collateral inputs to exist too
+/// (Babbage `Rules/Utxo.hs` L388-390, `allInputs ⊆ dom utxo`). A child that
+/// needs a left-out parent's output only as a reference input or only as
+/// collateral is left out of the block with it.
+#[test]
+fn a_reference_or_collateral_child_of_a_left_out_tx_is_left_out_too() {
+    let mempool = Mempool::new(MempoolConfig::default());
+    let (parent, ref_child, coll_child) =
+        parent_with_reference_and_collateral_children(&mempool, 10, 100);
+    let unrelated_id = hash(10, 4);
+    mempool
+        .add_tx(
+            unrelated_id,
+            tx_spending(unrelated_id, out0(hash(0xfe, 10))),
+            300,
+        )
+        .unwrap();
+    assert_eq!(mempool.len(), 4);
+
+    let block: Vec<Hash32> = mempool
+        .get_txs_for_block_with_ex_units_at(100, 1_000_000, u64::MAX, u64::MAX, Some(SlotNo(100)))
+        .iter()
+        .map(|t| t.hash)
+        .collect();
+    for (name, id) in [
+        ("TTL-expired parent", parent),
+        ("reference-input child", ref_child),
+        ("collateral child", coll_child),
+    ] {
+        assert!(!block.contains(&id), "the {name} was put in the block");
+    }
+    assert_eq!(block, vec![unrelated_id]);
+}
+
+/// Evicting a parent evicts a child that needs its output only as a
+/// reference input or only as collateral: without the parent that input does
+/// not exist.
+#[test]
+fn a_reference_or_collateral_child_is_evicted_with_its_parent() {
+    let mempool = Mempool::new(MempoolConfig::default());
+    let (parent, ref_child, coll_child) =
+        parent_with_reference_and_collateral_children(&mempool, 11, 1_000);
+    mempool.remove_tx_with_reason(&parent, MempoolRemoveReason::Evicted);
+    assert!(
+        !mempool.contains(&ref_child),
+        "the reference-input child survived its parent"
+    );
+    assert!(
+        !mempool.contains(&coll_child),
+        "the collateral child survived its parent"
+    );
+    assert_eq!(mempool.len(), 0);
+    assert_eq!(mempool.virtual_utxo_count(), 0);
+    assert_eq!(mempool.claimed_inputs_count(), 0);
+
+    // Mined, they stay: the output now resolves on-chain.
+    let (parent, ref_child, coll_child) =
+        parent_with_reference_and_collateral_children(&mempool, 12, 1_000);
+    mempool.remove_tx_with_reason(&parent, MempoolRemoveReason::Mined);
+    assert!(mempool.contains(&ref_child) && mempool.contains(&coll_child));
+}
+
+/// Admit a layered DAG of `layers` x `width` txs: tx j of layer 0 spends a
+/// confirmed input; tx j of every later layer spends output j of EVERY tx of
+/// the layer before, so it has `width` parents in the pool. Each tx has
+/// `width` outputs. Returns the ids of layer 0.
+fn admit_dag(mempool: &Mempool, tag: u8, layers: u32, width: u32) -> Vec<Hash32> {
+    let mut prev: Vec<Hash32> = Vec::new();
+    let mut roots: Vec<Hash32> = Vec::new();
+    for layer in 0..layers {
+        let mut this = Vec::with_capacity(width as usize);
+        for j in 0..width {
+            let n = layer * width + j;
+            let id = hash(tag, n);
+            let mut tx = Transaction::empty_with_hash(id);
+            tx.body.inputs = if layer == 0 {
+                vec![out0(hash(0xfb, u32::from(tag) << 16 | j))]
+            } else {
+                prev.iter()
+                    .map(|p| TransactionInput {
+                        transaction_id: *p,
+                        index: j,
+                    })
+                    .collect()
+            };
+            tx.body.outputs = (0..width).map(|_| output()).collect();
+            tx.body.fee = Lovelace(200_000);
+            mempool
+                .add_tx(id, tx, 300)
+                .unwrap_or_else(|e| panic!("DAG tx {n} refused: {e}"));
+            this.push(id);
+        }
+        if layer == 0 {
+            roots = this.clone();
+        }
+        prev = this;
+    }
+    roots
+}
+
+/// Remove root 0 of a freshly admitted DAG and time the cascade. Every tx
+/// past layer 0 descends from root 0, so only the other roots stay.
+fn time_dag_cascade(tag: u8, layers: u32, width: u32) -> Duration {
+    let mempool = Mempool::new(MempoolConfig::default());
+    let roots = admit_dag(&mempool, tag, layers, width);
+    assert_eq!(mempool.len(), (layers * width) as usize);
+    let start = Instant::now();
+    mempool.remove_tx_with_reason(&roots[0], MempoolRemoveReason::Evicted);
+    let cascade = start.elapsed();
+    assert_eq!(mempool.len(), width as usize - 1);
+    assert!(roots[1..].iter().all(|r| mempool.contains(r)));
+    assert_eq!(mempool.virtual_utxo_count(), (width * (width - 1)) as usize);
+    assert_eq!(mempool.claimed_inputs_count(), width as usize - 1);
+    cascade
+}
+
+/// A layered DAG fills the pool: 64 txs per layer, each spending one output
+/// of every tx in the layer before, so every tx past the first layer has 64
+/// parents and the cascade reaches it along 64 edges (16 384 txs, ~1M edges,
+/// ~1M outputs: about the most a pool of `maxTxSize` txs can hold). Removing
+/// one root cascades the whole DAG below it. The cascade must visit each tx
+/// once and read each edge once: O(txs + edges). A quarter of the DAG is timed
+/// against the whole; linear is ~4x, quadratic ~16x.
+#[test]
+fn a_dag_filling_the_pool_cascades_in_linear_time() {
+    const WIDTH: u32 = 64;
+    let layers = MempoolConfig::default().max_transactions as u32 / WIDTH;
+    let quarter = time_dag_cascade(13, layers / 4, WIDTH);
+    let full = time_dag_cascade(14, layers, WIDTH);
+    eprintln!(
+        "DAG of {} txs x {WIDTH} parents: cascade on removing one root {full:?} \
+         (a quarter of it: {quarter:?})",
+        layers * WIDTH
+    );
+    assert!(
+        full <= quarter * 8 + Duration::from_millis(200),
+        "4x the DAG took {full:?}, against {quarter:?}: the cascade is not linear"
+    );
+    assert!(full < Duration::from_secs(20), "cascade took {full:?}");
+}
+
 /// One chain fills the whole pool (the default `max_transactions`, 16 384),
 /// and every path a chain touches stays linear in it:
 ///

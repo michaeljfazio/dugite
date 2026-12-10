@@ -10,6 +10,40 @@ use std::sync::Arc;
 use tokio::sync::broadcast;
 use tracing::{debug, info, trace, warn};
 
+/// Every input a tx needs to exist in the UTxO: its spending, collateral and
+/// reference inputs. From Babbage on the ledger requires all three to resolve
+/// (cardano-ledger `eras/babbage/impl/src/Cardano/Ledger/Babbage/Rules/Utxo.hs`
+/// L364 `allInputs = txBody ^. allInputsTxBodyF` and L388-390
+/// `(spendInputs txb ∪ collInputs txb ∪ refInputs txb) ⊆ dom utxo`; Conway
+/// runs the same check, `Conway/Rules/Utxo.hs` L253). So a tx depends on a
+/// pooled parent through any of them, and is invalid without that parent.
+fn all_inputs(tx: &Transaction) -> impl Iterator<Item = &TransactionInput> {
+    tx.body
+        .inputs
+        .iter()
+        .chain(&tx.body.collateral)
+        .chain(&tx.body.reference_inputs)
+}
+
+type DependentsMap = HashMap<TransactionHash, HashSet<TransactionHash>>;
+
+/// Drop the edge `parent -> child`, and `parent`'s entry once it has no child.
+fn unlink_edge(dep_map: &mut DependentsMap, parent: &TransactionHash, child: &TransactionHash) {
+    if let Some(children) = dep_map.get_mut(parent) {
+        children.remove(child);
+        if children.is_empty() {
+            dep_map.remove(parent);
+        }
+    }
+}
+
+/// Drop every edge from a parent of `tx` (through any input kind) to `tx`.
+fn unlink_from_parents(dep_map: &mut DependentsMap, tx_hash: &TransactionHash, tx: &Transaction) {
+    for input in all_inputs(tx) {
+        unlink_edge(dep_map, &input.transaction_id, tx_hash);
+    }
+}
+
 /// Maximum number of entries the `order` VecDeque may hold, including tombstoned
 /// slots that have not yet been compacted.  This is an absolute upper bound;
 /// compaction fires well before this point (when tombstones exceed 50% AND > 100).
@@ -218,17 +252,22 @@ pub struct Mempool {
     /// Entries are added when a tx is admitted and removed when it is evicted,
     /// confirmed, or cascaded away.
     virtual_utxo: DashMap<TransactionInput, TransactionOutput>,
-    /// Dependency graph: maps parent tx hash → list of child tx hashes.
+    /// Dependency graph: maps parent tx hash → the set of its child tx hashes.
     ///
-    /// When tx B spends an output of tx A (which is still unconfirmed), B is a
-    /// "child" of A in this graph.  If A is removed for any reason (confirmed,
-    /// evicted, expired), all its children are cascade-removed as well so that
-    /// no tx can reference a no-longer-available virtual UTxO output.
+    /// When tx B needs an output of tx A (which is still unconfirmed) as a
+    /// spending, collateral or reference input ([`all_inputs`]), B is a
+    /// "child" of A in this graph.  If A is evicted or expires, all its
+    /// descendants are cascade-removed as well so that no tx can reference a
+    /// no-longer-available virtual UTxO output.
+    ///
+    /// Invariant: every key and every child is a tx in the pool. A removed tx
+    /// is unlinked from its parents' sets and its own entry is dropped, on
+    /// every removal path.
     ///
     /// Stored under a single `RwLock` rather than a `DashMap<…, DashMap>` to
     /// keep the cascade walk atomic (no child can be re-added between the point
     /// we read the children list and the point we remove them).
-    dependents: RwLock<HashMap<TransactionHash, Vec<TransactionHash>>>,
+    dependents: RwLock<DependentsMap>,
     /// Current total size
     total_bytes: RwLock<usize>,
     /// Current total execution memory units
@@ -485,10 +524,11 @@ impl Mempool {
             self.claimed_inputs.insert(input.clone(), tx_hash);
         }
 
-        // Build the dependency graph: for each spending input, check whether it
-        // references an output of a currently-pending mempool tx via the virtual
-        // UTxO set.  If so, record this tx as a child of that parent so that
-        // cascading removal works correctly when the parent is removed.
+        // Build the dependency graph: for each spending, collateral or
+        // reference input, check whether it references an output of a
+        // currently-pending mempool tx via the virtual UTxO set.  If so,
+        // record this tx as a child of that parent so that cascading removal
+        // works correctly when the parent is removed.
         //
         // A chain of any depth is admitted. Haskell validates each new tx
         // against `isLedgerState`, the ledger with every mempool tx already
@@ -497,10 +537,11 @@ impl Mempool {
         // its capacity alone (`Mempool/Update.hs` L423-425); there is no depth
         // limit. A depth cap here refused valid txs Haskell admits.
         //
-        // Cost: recording the edge is O(1) here. Removing a parent walks its
-        // descendants once each (`remove_tx_inner`), so a cascade is
-        // O(descendants) <= O(pool size), and `max_transactions` bounds the
-        // pool. The post-block revalidation (`revalidate_all`) checks each tx
+        // Cost: recording an edge is O(1) here. Removing a parent visits each
+        // descendant once (`remove_tx_inner` keeps a visited set) and reads
+        // each of their edges once, so a cascade is O(descendants + their
+        // inputs) <= O(pool size + pool inputs); `max_transactions` and
+        // `maxTxSize` bound both. The post-block revalidation (`revalidate_all`) checks each tx
         // once, so it is O(pool) however the txs are chained. Haskell pays
         // more for the same events: `removeTxsEvenIfValid` and every sync
         // reapply the WHOLE pool (`revalidateTxsFor`). A chain filling the
@@ -514,21 +555,18 @@ impl Mempool {
         // virtual_utxo, the parent tx hash is `input.transaction_id`.
         {
             let mut dep_map = self.dependents.write();
-            for input in &tx.body.inputs {
+            for input in all_inputs(&tx) {
                 if self.virtual_utxo.contains_key(input) {
-                    // This spending input references an output from a pending
-                    // mempool tx.  Record the dependency so we can cascade
-                    // on removal.
+                    // This spending, collateral or reference input names an
+                    // output of a pending mempool tx.  Record the dependency
+                    // so we can cascade on removal.
                     let parent_hash = input.transaction_id;
                     // Guard against a tx referencing its own hash (impossible
                     // in practice but defensive).
                     if parent_hash != tx_hash {
-                        let children = dep_map.entry(parent_hash).or_default();
-                        // One edge per (parent, child), however many of the
-                        // parent's outputs the child spends.
-                        if children.last() != Some(&tx_hash) {
-                            children.push(tx_hash);
-                        }
+                        // A set: one edge per (parent, child), however many
+                        // of the parent's outputs the child needs.
+                        dep_map.entry(parent_hash).or_default().insert(tx_hash);
                     }
                 }
             }
@@ -769,6 +807,14 @@ impl Mempool {
         // O(1) tombstone instead of O(n) retain — compacted lazily
         self.order_tombstones.write().insert(*tx_hash);
 
+        // Unlink this tx from every parent still in the pool, so no parent
+        // keeps an edge to a tx that is gone (on every removal path, direct
+        // or not).
+        {
+            let mut dep_map = self.dependents.write();
+            unlink_from_parents(&mut dep_map, tx_hash, &entry.tx);
+        }
+
         // Release every spending input claimed by this tx so that
         // replacement or successor transactions can now be admitted.
         for input in &entry.tx.body.inputs {
@@ -839,23 +885,28 @@ impl Mempool {
                 self.dependents.write().remove(tx_hash);
                 return Some(removed_tx);
             }
+            // Each descendant is visited once: a tx with several parents in
+            // the cascade (a DAG, not a chain) is reached along every edge,
+            // and the visited set keeps it from being collected again. The
+            // walk is O(descendants + their edges).
             let mut all_children: Vec<TransactionHash> = Vec::new();
-            let mut bfs: Vec<TransactionHash> = {
+            {
                 let mut dep_map = self.dependents.write();
-                dep_map.remove(tx_hash).unwrap_or_default()
-            };
-
-            while !bfs.is_empty() {
-                let mut next: Vec<TransactionHash> = Vec::new();
-                for child_hash in &bfs {
-                    let grandchildren: Vec<TransactionHash> = {
-                        let mut dep_map = self.dependents.write();
-                        dep_map.remove(child_hash).unwrap_or_default()
-                    };
-                    next.extend(grandchildren);
+                let mut visited: HashSet<TransactionHash> = HashSet::new();
+                visited.insert(*tx_hash);
+                let mut bfs: VecDeque<TransactionHash> = dep_map
+                    .remove(tx_hash)
+                    .map(|children| children.into_iter().collect())
+                    .unwrap_or_default();
+                while let Some(child_hash) = bfs.pop_front() {
+                    if !visited.insert(child_hash) {
+                        continue;
+                    }
+                    if let Some(grandchildren) = dep_map.remove(&child_hash) {
+                        bfs.extend(grandchildren);
+                    }
+                    all_children.push(child_hash);
                 }
-                all_children.extend(bfs);
-                bfs = next;
             }
 
             if !all_children.is_empty() {
@@ -865,6 +916,7 @@ impl Mempool {
                 let mut child_ex_mem_total: u64 = 0;
                 let mut child_ex_steps_total: u64 = 0;
                 let mut child_ref_total: usize = 0;
+                let mut child_links: Vec<(TransactionHash, TransactionHash)> = Vec::new();
 
                 for child_hash in &all_children {
                     if let Some((_, child_entry)) = self.txs.remove(child_hash) {
@@ -874,6 +926,11 @@ impl Mempool {
                         for input in &child_entry.tx.body.inputs {
                             self.claimed_inputs.remove(input);
                         }
+                        // A descendant may also hang off a parent OUTSIDE the
+                        // cascade; that parent must not keep an edge to it.
+                        child_links.extend(
+                            all_inputs(&child_entry.tx).map(|i| (i.transaction_id, *child_hash)),
+                        );
                         for (index, _) in child_entry.tx.body.outputs.iter().enumerate() {
                             let virt_input = TransactionInput {
                                 transaction_id: *child_hash,
@@ -908,6 +965,13 @@ impl Mempool {
                             tx_hash: *child_hash,
                             reason: MempoolRemoveReason::Evicted,
                         });
+                    }
+                }
+
+                {
+                    let mut dep_map = self.dependents.write();
+                    for (parent, child) in &child_links {
+                        unlink_edge(&mut dep_map, parent, child);
                     }
                 }
 
@@ -1126,9 +1190,10 @@ impl Mempool {
         let mut total_ex_steps: u64 = 0;
         let mut seen = std::collections::HashSet::new();
         // Txs left out below (refused by `accept`, e.g. TTL expired at the
-        // forge slot). A tx spending one of their
-        // outputs is left out too: its input does not exist without its
-        // parent. Haskell's forge snapshot reapplies the pool at the forge
+        // forge slot). A tx needing one of their outputs as a spending,
+        // collateral or reference input ([`all_inputs`]) is left out too:
+        // that input does not exist without its parent. Haskell's forge
+        // snapshot reapplies the pool at the forge
         // slot in order (`computeSnapshot`, `Mempool/Impl/Common.hs` L532-551),
         // which drops such a descendant the same way.
         let mut left_out: HashSet<TransactionHash> = HashSet::new();
@@ -1146,13 +1211,7 @@ impl Mempool {
             // Clone the entry out so the map shard is not held across `accept`.
             let entry = self.txs.get(tx_hash).map(|e| e.clone());
             if let Some(entry) = entry {
-                if entry
-                    .tx
-                    .body
-                    .inputs
-                    .iter()
-                    .any(|i| left_out.contains(&i.transaction_id))
-                {
+                if all_inputs(&entry.tx).any(|i| left_out.contains(&i.transaction_id)) {
                     left_out.insert(*tx_hash);
                     continue;
                 }
@@ -4559,6 +4618,31 @@ mod tests {
         // Remove one child — the other child + parent should remain
         mempool.remove_tx(&child1_hash);
         assert_eq!(mempool.len(), 2);
+        // ... and the parent keeps no edge to the removed child.
+        assert_edges_name_only_pooled_txs(&mempool);
+        assert!(!mempool.dependents.read()[&hash_a].contains(&child1_hash));
+
+        // Each child removed on its own: no entry is left for the parent.
+        mempool.remove_tx_with_reason(&child2_hash, MempoolRemoveReason::Evicted);
+        assert_edges_name_only_pooled_txs(&mempool);
+        assert!(mempool.dependents.read().is_empty());
+    }
+
+    /// Every key of the edge map and every child it lists is a tx in the pool.
+    fn assert_edges_name_only_pooled_txs(mempool: &Mempool) {
+        let dep_map = mempool.dependents.read();
+        for (parent, children) in dep_map.iter() {
+            assert!(
+                mempool.contains(parent),
+                "edge map has a key for {parent:?}, which is not in the pool"
+            );
+            for child in children {
+                assert!(
+                    mempool.contains(child),
+                    "edge map lists {child:?} under {parent:?}, but it is not in the pool"
+                );
+            }
+        }
     }
 
     /// Multiple outputs: only the unspent virtual outputs should remain after
@@ -4684,6 +4768,7 @@ mod tests {
             !mempool.dependents.read().contains_key(&hash1),
             "dependents entry for mined tx1 must be removed"
         );
+        assert_edges_name_only_pooled_txs(&mempool);
     }
 
     /// 3-tx chain: tx1 mined → tx2 and tx3 both survive in the mempool.
