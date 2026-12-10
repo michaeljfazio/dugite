@@ -3345,20 +3345,28 @@ impl LedgerState {
     /// (enactment of other governance actions, committee changes, reward and pool updates)
     /// is not, so a predicate that reads that state still sees the tip's.
     pub fn protocol_params_after_tick(&self, slot: u64) -> ProtocolParameters {
+        self.ticked_protocol_params(slot).into_owned()
+    }
+
+    /// [`Self::protocol_params_after_tick`] without a copy where the answer is a set the ledger
+    /// already holds (the current one, or a queued Definite update): the envelope check reads
+    /// the ticked limits for every incoming block.
+    fn ticked_protocol_params(&self, slot: u64) -> std::borrow::Cow<'_, ProtocolParameters> {
+        use std::borrow::Cow;
         let current = &self.epochs.protocol_params;
         if self.epoch_of_slot(slot) <= self.epoch.0 {
-            return current.clone();
+            return Cow::Borrowed(current);
         }
         if self.era >= Era::Conway {
-            return self
-                .gov
-                .governance
-                .future_pparams
-                .next_epoch_pparams(current)
-                .clone();
+            return Cow::Borrowed(
+                self.gov
+                    .governance
+                    .future_pparams
+                    .next_epoch_pparams(current),
+            );
         }
         let Some(proposals) = self.epochs.pending_pp_updates.get(&self.epoch) else {
-            return current.clone();
+            return Cow::Borrowed(current);
         };
         let proposal_map = crate::validation::ppup::fold_pp_proposals(proposals);
         match crate::validation::ppup::voted_future_pparams(
@@ -3369,16 +3377,16 @@ impl LedgerState {
             Some(winner) => {
                 let mut next = current.clone();
                 crate::eras::shelley::apply_pp_update(&mut next, &winner);
-                next
+                Cow::Owned(next)
             }
-            None => current.clone(),
+            None => Cow::Borrowed(current),
         }
     }
 
     /// `(maxBlockBodySize, maxBlockHeaderSize, maxBlockExUnits.mem,
     /// maxBlockExUnits.steps)` of the ledger ticked to `slot`.
     fn ticked_block_limits(&self, slot: u64) -> (u64, u64, u64, u64) {
-        let p = self.protocol_params_after_tick(slot);
+        let p = self.ticked_protocol_params(slot);
         (
             p.max_block_body_size,
             p.max_block_header_size,
