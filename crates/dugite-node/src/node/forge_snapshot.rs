@@ -572,6 +572,46 @@ mod tests {
         let got = snapshot(&pool, &ls, slot);
         assert_eq!(got, vec![other_h], "neither the parent nor {child_h:?}");
     }
+
+    /// The snapshot at the forging slot of a pool holding a parent whose TTL expired at that
+    /// slot, then a tx that spends an on-chain output and uses an output of the parent in the
+    /// way `wire` sets up.
+    fn expired_parent_and(wire: impl FnOnce(&mut Transaction)) -> Vec<Hash32> {
+        let ls = ledger();
+        let slot = ls.first_slot_of_epoch(4) + 10;
+        let mut parent = tx(0x01, outpoint(0xA1, 0), 10_000_000, 600_000);
+        parent.body.ttl = Some(SlotNo(slot));
+        let mut user = tx(0x03, outpoint(0xA2, 0), 10_000_000, 600_000);
+        wire(&mut user);
+        let pool = pool(vec![parent, user]);
+        snapshot(&pool, &ls, slot)
+    }
+
+    /// A tx that READS an output of a parent the snapshot left out (TTL expired at the forging
+    /// slot) is left out too: the pool's virtual UTxO still lists the output, the block does
+    /// not.
+    #[test]
+    fn a_tx_referencing_an_output_of_an_expired_parent_is_left_out() {
+        let got = expired_parent_and(|t| t.body.reference_inputs = vec![outpoint(0x01, 0)]);
+        assert_eq!(
+            got,
+            Vec::<Hash32>::new(),
+            "neither the parent nor the reader"
+        );
+    }
+
+    /// A tx that posts an output of a parent the snapshot left out as COLLATERAL is left out
+    /// too.
+    #[test]
+    fn a_tx_posting_collateral_from_an_expired_parent_is_left_out() {
+        let got = expired_parent_and(|t| t.body.collateral = vec![outpoint(0x01, 0)]);
+        assert_eq!(
+            got,
+            Vec::<Hash32>::new(),
+            "neither the parent nor the tx posting its output as collateral"
+        );
+    }
+
     /// A tx queued AHEAD of the tx whose output it spends is left out, though the pool's virtual
     /// UTxO (which the verdict reads) holds that output: in the block it would spend an output
     /// that does not exist yet. The parent, behind it, is selected.
