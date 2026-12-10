@@ -135,6 +135,59 @@ pub fn immutable_chunk_size(k: usize) -> u64 {
     (k as u64) * 10
 }
 
+/// The offsets (blocks back from the tip) of the points a ChainSync client
+/// offers in `MsgFindIntersect`.
+///
+/// ouroboros-consensus 5.4.0.1,
+/// `Ouroboros/Consensus/MiniProtocol/ChainSync/Client.hs` L2045-2049:
+///
+/// ```haskell
+/// mkOffsets :: SecurityParam -> Word64 -> [Word64]
+/// mkOffsets (SecurityParam k) maxOffset =
+///   [0] ++ takeWhile (< l) [fib n | n <- [2 ..]] ++ [l]
+///  where
+///   l = unNonZero k `min` maxOffset
+/// ```
+///
+/// `fib 2 = 1`, `fib 3 = 2`, so for `k = 2160` this is
+/// `[0,1,2,3,5,8,13,21,34,55,89,144,233,377,610,987,1597,2160]` (the doc
+/// comment at L2034-2036). `maxOffset` is the length of the current chain
+/// fragment (L1059), so `l` is the oldest point we could roll back to.
+pub fn mk_offsets(k: u64, max_offset: u64) -> Vec<u64> {
+    let l = k.min(max_offset);
+    let mut out = vec![0];
+    // (fib n, fib (n + 1)) starting at n = 2.
+    let (mut fib_n, mut fib_n1) = (1u64, 2u64);
+    while fib_n < l {
+        out.push(fib_n);
+        let next = fib_n.saturating_add(fib_n1);
+        fib_n = fib_n1;
+        fib_n1 = next;
+    }
+    out.push(l);
+    out
+}
+
+/// The `MsgFindIntersect` offer for an intersection window (see
+/// [`ChainDB::intersection_window`]): `AF.selectPoints (mkOffsets k maxOffset)`
+/// (Client.hs L1059-1064).
+///
+/// `window[i]` is the point `i` blocks back from the tip and its last element
+/// is offset `l`, so `mk_offsets(k, window.len() - 1)` yields exactly the
+/// offsets Haskell computes (`min k (min k len) == min k len`). Offsets past
+/// the window are dropped, as `selectPointsSpec` drops offsets `>= len`.
+/// Haskell keeps duplicates (an empty fragment gives `[0, 0]`, the anchor
+/// twice); so does this.
+pub fn select_intersection_points(window: &[Point], k: u64) -> Vec<Point> {
+    let Some(max_offset) = window.len().checked_sub(1) else {
+        return Vec::new();
+    };
+    mk_offsets(k, max_offset as u64)
+        .into_iter()
+        .filter_map(|o| usize::try_from(o).ok().and_then(|o| window.get(o)).cloned())
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // ChainDB
 // ---------------------------------------------------------------------------
@@ -1147,6 +1200,65 @@ impl ChainDB {
         }
 
         points
+    }
+
+    /// The points of the current selection that a ChainSync intersection may
+    /// land on: newest first, from the selected tip (offset 0) down to offset
+    /// `l = min(k, fragment length)`, where the fragment is the volatile
+    /// selected chain anchored at the ImmutableDB tip (or Origin). The last
+    /// element is therefore the oldest rollback point — the anchor when the
+    /// fragment has at most `k` blocks, otherwise the block `k` back.
+    ///
+    /// This is the list `ps` of Haskell's `selectPointsSpec`
+    /// (`(blockPoint <$> toNewestFirst c) <> [anchorPoint c]`) cut at `l`, the
+    /// largest offset `mkOffsets` can produce. Feed it to
+    /// [`select_intersection_points`] to get the `MsgFindIntersect` offer.
+    ///
+    /// Reads at most `k + 1` volatile block metadata entries; no block is
+    /// loaded or decoded.
+    pub fn intersection_window(&self, k: u64) -> Vec<Point> {
+        let max = usize::try_from(k).unwrap_or(usize::MAX).saturating_add(1);
+        let (blocks, reached_anchor) = self.volatile.selected_chain_newest_first(max);
+        let mut window: Vec<Point> = blocks
+            .iter()
+            .map(|(hash, slot, _prev)| Point::Specific(SlotNo(*slot), *hash))
+            .collect();
+        if reached_anchor {
+            window.push(self.fragment_anchor(blocks.last().map(|(_, _, prev)| *prev)));
+        }
+        // `l = min(k, length)`: with more than `k` blocks the walk stopped at
+        // `k + 1` blocks, so the window is exactly offsets `0..=k`.
+        let l = usize::try_from(k).unwrap_or(usize::MAX);
+        window.truncate(l.saturating_add(1));
+        window
+    }
+
+    /// Anchor of the volatile selected fragment: the point below its oldest
+    /// block (`oldest_prev`), or the ImmutableDB tip when the fragment is
+    /// empty (Haskell's current chain is anchored at the immutable tip).
+    fn fragment_anchor(&self, oldest_prev: Option<Hash32>) -> Point {
+        let immutable_or_origin = || {
+            self.immutable_tip
+                .map(|(slot, hash, _)| Point::Specific(slot, hash))
+                .unwrap_or(Point::Origin)
+        };
+        let Some(prev) = oldest_prev else {
+            return immutable_or_origin();
+        };
+        if prev == Hash32::ZERO {
+            return Point::Origin;
+        }
+        if let Some((slot, hash, _)) = self.immutable_tip {
+            if hash == prev {
+                return Point::Specific(slot, hash);
+            }
+        }
+        match self.immutable.slot_of(&prev) {
+            Some(slot) => Point::Specific(SlotNo(slot), prev),
+            // The predecessor is in neither store: the oldest known rollback
+            // point is the immutable tip.
+            None => immutable_or_origin(),
+        }
     }
 
     // -- Rollback -----------------------------------------------------------
@@ -2761,6 +2873,115 @@ mod tests {
         assert_eq!(hash, make_hash(2));
         assert_eq!(block_no, BlockNo(2));
         assert!(db.has_immutable());
+    }
+
+    // -- mkOffsets / intersection window tests -----------------------------
+
+    /// Haskell's definition, transcribed literally and independently of
+    /// `mk_offsets`: `[0] ++ takeWhile (< l) [fib n | n <- [2 ..]] ++ [l]`,
+    /// with the textbook `fib 0 = 0, fib 1 = 1`.
+    fn haskell_mk_offsets(k: u64, max_offset: u64) -> Vec<u64> {
+        fn fib(n: u64) -> u64 {
+            (0..n).fold((0u64, 1u64), |(a, b), _| (b, a + b)).0
+        }
+        let l = k.min(max_offset);
+        let mut out = vec![0];
+        out.extend((2..).map(fib).take_while(|f| *f < l));
+        out.push(l);
+        out
+    }
+
+    #[test]
+    fn mk_offsets_matches_the_haskell_examples() {
+        // Client.hs L2034-2040 doc examples.
+        assert_eq!(
+            mk_offsets(2160, u64::MAX),
+            vec![0, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233, 377, 610, 987, 1597, 2160]
+        );
+        assert_eq!(mk_offsets(5, u64::MAX), vec![0, 1, 2, 3, 5]);
+        assert_eq!(mk_offsets(40, 100), vec![0, 1, 2, 3, 5, 8, 13, 21, 34, 40]);
+        // Fragment shorter than k: the anchor (offset = length) closes the list.
+        assert_eq!(mk_offsets(40, 20), vec![0, 1, 2, 3, 5, 8, 13, 20]);
+        // Empty fragment: the anchor twice, as Haskell sends it.
+        assert_eq!(mk_offsets(40, 0), vec![0, 0]);
+        for k in [1u64, 2, 3, 4, 5, 6, 40, 432, 2160] {
+            for max in [0u64, 1, 2, 3, 7, 20, 39, 40, 41, 500, 5000] {
+                assert_eq!(
+                    mk_offsets(k, max),
+                    haskell_mk_offsets(k, max),
+                    "k={k} max={max}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn intersection_window_covers_k_blocks_of_a_long_volatile_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = ChainDB::open(dir.path()).unwrap();
+        build_chain(&mut db, 100);
+        let window = db.intersection_window(40);
+        assert_eq!(window.len(), 41, "offsets 0..=k");
+        for (i, p) in window.iter().enumerate() {
+            let n = 100 - i as u8;
+            assert_eq!(*p, Point::Specific(SlotNo(n as u64), make_hash(n)));
+        }
+        let offered = select_intersection_points(&window, 40);
+        let expected: Vec<Point> = haskell_mk_offsets(40, 100)
+            .into_iter()
+            .map(|o| {
+                let n = 100 - o as u8;
+                Point::Specific(SlotNo(n as u64), make_hash(n))
+            })
+            .collect();
+        assert_eq!(offered, expected);
+    }
+
+    #[test]
+    fn intersection_window_ends_at_the_genesis_anchor_of_a_short_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = ChainDB::open(dir.path()).unwrap();
+        build_chain(&mut db, 20);
+        let window = db.intersection_window(40);
+        assert_eq!(window.len(), 21);
+        assert_eq!(window[20], Point::Origin, "offset = length is the anchor");
+        // Exactly k blocks: offset k is still the anchor.
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = ChainDB::open(dir.path()).unwrap();
+        build_chain(&mut db, 40);
+        let window = db.intersection_window(40);
+        assert_eq!(window.len(), 41);
+        assert_eq!(window[40], Point::Origin);
+    }
+
+    #[test]
+    fn intersection_window_is_anchored_at_the_immutable_tip() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = ChainDB::open(dir.path()).unwrap();
+        let imm = make_hash(1);
+        db.put_blocks_batch(&[(SlotNo(1), &imm, BlockNo(1), b"imm", false)])
+            .unwrap();
+        // Empty fragment: only the anchor, offered twice ([0, 0]).
+        let window = db.intersection_window(40);
+        assert_eq!(window, vec![Point::Specific(SlotNo(1), imm)]);
+        assert_eq!(
+            select_intersection_points(&window, 40),
+            vec![Point::Specific(SlotNo(1), imm); 2]
+        );
+        for i in 2..=6u8 {
+            db.add_block(
+                make_hash(i),
+                SlotNo(i as u64),
+                BlockNo(i as u64),
+                make_hash(i - 1),
+                vec![i],
+            )
+            .unwrap();
+        }
+        let window = db.intersection_window(40);
+        assert_eq!(window.len(), 6);
+        assert_eq!(window[0], Point::Specific(SlotNo(6), make_hash(6)));
+        assert_eq!(window[5], Point::Specific(SlotNo(1), imm));
     }
 
     // -- get_chain_points tests --------------------------------------------
