@@ -76,6 +76,10 @@ async fn chain(storage: &dugite_storage::StorageConfig) -> (Harness, Vec<(u64, H
         K,
         "the ChainDB runs on the network's k"
     );
+    // The production retention, set on the node: `DUGITE_VOLATILE_RETAIN` is
+    // shared by every test of the process under `cargo test`, and other
+    // tests set it to 2.
+    h.node.volatile_retain_override = Some(10_000);
     let mut blocks = vec![h.bootstrap(Era::Conway, PV).await];
     for block_no in 2..=TIP_BLOCK {
         let tip = *blocks.last().unwrap();
@@ -124,6 +128,7 @@ async fn reopen(image: tempfile::TempDir, storage: &dugite_storage::StorageConfi
     };
     h.node.fetched_blocks_rx = Some(rx);
     h.node.peer_failure_tx = Some(peer_tx);
+    h.node.volatile_retain_override = Some(10_000);
     let (_stx, srx) = watch::channel(false);
     if !h.node.replay_ledger_from_storage(srx).await {
         h.node.reanchor_ledger_seq("startup replay complete").await;
