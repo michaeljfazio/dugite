@@ -2386,6 +2386,9 @@ impl Node {
             .as_ref()
             .map(|g| g.security_param)
             .unwrap_or(security_param_k as u64);
+        // Snapshots that are not start points, logged once the start point is
+        // known (`start_point::log_passed_over`).
+        let mut passed_over: Vec<start_point::PassedOver> = Vec::new();
         let ordered: Vec<start_point::Candidate> = {
             let db = chain_db
                 .try_read()
@@ -2402,13 +2405,28 @@ impl Node {
                 }
                 Some(hash)
             };
-            let all = start_point::candidates(
+            let all = start_point::candidates_and_passed_over(
                 &args.database_path,
                 &db,
                 start_k,
                 &pairing,
                 &mut load_hash,
+                &mut passed_over,
             );
+            // An unlabelled store uses every candidate, newest first.
+            if !unlabelled_store || immutable_db_is_empty {
+                for c in &all {
+                    if let Some(reason) =
+                        start_point::not_a_start_point(c.depth, immutable_db_is_empty)
+                    {
+                        passed_over.push(start_point::PassedOver {
+                            path: c.path.clone(),
+                            slot: c.slot,
+                            reason,
+                        });
+                    }
+                }
+            }
             if immutable_db_is_empty {
                 all.into_iter()
                     .filter(|c| c.depth == start_point::Depth::KDeep)
@@ -2554,6 +2572,12 @@ impl Node {
                 ),
             }
         }
+        start_point::log_passed_over(
+            &passed_over,
+            started
+                .as_ref()
+                .map(|s| s.tip.point.slot().map(|s| s.0).unwrap_or(0)),
+        );
         let mut ledger = match started {
             Some(state) => state,
             None => {
@@ -13505,6 +13529,8 @@ mod body_size_tick_tests;
 mod byron_body_proof_tests;
 #[cfg(test)]
 mod byron_pbft_tests;
+#[cfg(test)]
+mod chunk_replay_start_tests;
 #[cfg(test)]
 mod config_envelope_startup_tests;
 #[cfg(test)]

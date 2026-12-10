@@ -182,6 +182,39 @@ async fn the_newest_k_deep_snapshot_is_the_start_point_in_memory() {
     newest_k_deep_snapshot_is_the_start_point(in_memory()).await;
 }
 
+/// The newer snapshot that is not k deep is passed over with a reason the
+/// startup logs, and the k-deep one is not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_snapshot_that_is_not_k_deep_is_passed_over_with_its_reason() {
+    use super::start_point::{candidates_and_passed_over, not_a_start_point, Depth, StorePairing};
+    let (mut c, _a, b) = two_deep_snapshots(&in_memory()).await;
+    let shallow = c.snapshot().await;
+    let db = c.h.node.chain_db.read().await;
+    let mut passed = Vec::new();
+    let all = candidates_and_passed_over(
+        &c.h.node.database_path,
+        &db,
+        2,
+        &StorePairing::NotNeeded,
+        &mut |_| None,
+        &mut passed,
+    );
+    assert!(passed.is_empty(), "every file is a candidate: {passed:?}");
+    let depth_of = |slot: u64| {
+        all.iter()
+            .find(|c| c.slot == slot)
+            .expect("candidate")
+            .depth
+    };
+    assert_eq!(depth_of(shallow.0), Depth::Shallow);
+    assert_eq!(depth_of(b.0), Depth::KDeep);
+    let reason = not_a_start_point(Depth::Shallow, true).expect("passed over");
+    assert!(reason.contains("fewer than k blocks"), "{reason}");
+    assert_eq!(not_a_start_point(Depth::KDeep, true), None);
+    assert!(not_a_start_point(Depth::Immutable, true).is_some());
+    assert_eq!(not_a_start_point(Depth::Immutable, false), None);
+}
+
 /// The VolatileDB is short of k blocks above the ImmutableDB tip (after a
 /// Mithril import, or with the VolatileDB lost), so no snapshot can be k
 /// deep: the newest one on the ImmutableDB is the start point. The node

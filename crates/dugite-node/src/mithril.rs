@@ -716,26 +716,27 @@ where
 /// Read the first block's slot for a chunk, used by [`find_replay_start_chunk_idx`]
 /// to binary-search for the gap-fill start chunk without iterating every block.
 ///
-/// The slot is taken directly from the secondary index entry 0's `block_or_ebb`
-/// field (bytes 48..56). cardano-node serialises `BlockOrEBB` as a raw u64 BE:
+/// The slot is taken from the secondary index entry 0's `block_or_ebb` field
+/// (bytes 48..56). cardano-node serialises `BlockOrEBB` as a raw u64 BE:
 ///
-///   * for Shelley+ blocks the value is the absolute `SlotNo`,
-///   * for Byron Main blocks the value is the absolute `SlotNo`,
-///   * for Byron EBBs the value is the `EpochNo` (epoch-relative).
+///   * for Shelley+ blocks and Byron main blocks the value is the absolute
+///     `SlotNo`,
+///   * for a Byron EBB the value is its `EpochNo`, which in the Byron layout
+///     (one chunk per epoch) is the chunk number. dugite writes the same.
 ///
-/// EBB-encoded epoch numbers are always far smaller than any post-Byron tip
-/// slot, so the binary search still places Byron chunks correctly to the left
-/// of any modern target slot. Using the index avoids invoking the block decoder
-/// on the first block of every probed chunk — that path was failing for several
-/// thousand Byron / edge-case chunks and tripping the binary search into
-/// returning `start_idx = 0` (full-chain replay from genesis).
+/// Read as a slot, an EBB's epoch number is far too small. The binary search
+/// then treats the chunk as starting before the target and moves right, past
+/// the chunk that holds the target. So an EBB-first chunk is recognised from
+/// its first block's envelope (`[0, ebb]`, CBOR `0x82 0x00`, the test
+/// `ImmutableDB::first_block_is_ebb_envelope` uses), and its slot is the
+/// first slot of its epoch: `epoch * byron_epoch_length`. An EBB entry whose
+/// value is not the chunk number was written by an older dugite that stored
+/// the absolute slot, and is taken as it is.
 ///
-/// The `byron_epoch_length` parameter is retained for the legacy fallback when
-/// the secondary index is missing.
-///
-/// Returns `None` on missing files, empty chunks, or missing/short secondary
-/// index — callers treat `None` as a hint to include the chunk in replay rather
-/// than risk dropping a block.
+/// Returns `None` on missing files, empty chunks, a missing/short secondary
+/// index, or an EBB-first chunk when `byron_epoch_length` is unknown (zero).
+/// Callers treat `None` as a hint to include the chunk in replay rather than
+/// risk dropping a block.
 fn read_chunk_first_block_slot(
     immutable_dir: &Path,
     chunk_num: u64,
@@ -745,11 +746,19 @@ fn read_chunk_first_block_slot(
     let secondary_path = immutable_dir.join(format!("{chunk_num:05}.secondary"));
 
     // Fast path: read slot directly from the on-disk secondary index entry 0.
-    // No decoder dependency, no block read.
+    // No decoder dependency; for an EBB-first chunk, two bytes of the block.
     if secondary_path.exists() {
         if let Ok(secondary_data) = fs::read(&secondary_path) {
             if secondary_data.len() >= 56 {
                 if let Some(entry) = SecondaryIndexEntry::from_bytes(&secondary_data) {
+                    if entry.block_or_ebb == chunk_num
+                        && block_is_ebb_envelope(&chunk_path, entry.block_offset)
+                    {
+                        if byron_epoch_length == 0 {
+                            return Ok(None);
+                        }
+                        return Ok(Some(chunk_num.saturating_mul(byron_epoch_length)));
+                    }
                     return Ok(Some(entry.block_or_ebb));
                 }
             }
@@ -794,6 +803,21 @@ fn probe_first_cbor_item(chunk_data: &[u8]) -> (usize, usize) {
         }
     }
     (chunk_data.len(), chunk_data.len())
+}
+
+/// Whether the block at `offset` of a chunk file is a Byron Epoch Boundary
+/// Block: its envelope is `[0, ebb]`, CBOR `0x82 0x00`, where a Byron main
+/// block is `0x82 0x01` and a Shelley+ block carries its own era tag.
+fn block_is_ebb_envelope(chunk_path: &Path, offset: u64) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut buf = [0u8; 2];
+    fs::File::open(chunk_path)
+        .and_then(|mut f| {
+            f.seek(SeekFrom::Start(offset))?;
+            f.read_exact(&mut buf)
+        })
+        .is_ok()
+        && buf == [0x82, 0x00]
 }
 
 /// Replay a single chunk file using secondary index for block boundaries.
@@ -1804,6 +1828,47 @@ mod tests {
         .unwrap();
         let slot = read_chunk_first_block_slot(dir.path(), chunk_num, 21600).unwrap();
         assert_eq!(slot, None);
+    }
+
+    /// An EBB-first chunk, the real mainnet epoch-1 EBB: cardano-node indexes
+    /// it by its epoch number (1), which is the chunk's first slot only once
+    /// multiplied by the Byron epoch length. An older dugite index that holds
+    /// the absolute slot is read as it is. Without the epoch length, the slot
+    /// is unknown.
+    #[test]
+    fn test_read_chunk_first_block_slot_ebb_first_chunk() {
+        let ebb = fs::read(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/mainnet_byron_epoch_boundary/2_epoch1_ebb.cbor"),
+        )
+        .unwrap();
+        assert_eq!(&ebb[..2], &[0x82, 0x00]);
+        for (indexed, bel, expected) in [
+            (1u64, 21_600u64, Some(21_600u64)),
+            (21_600, 21_600, Some(21_600)),
+            (1, 0, None),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            write_test_chunk(dir.path(), 1, &[(indexed, ebb.clone())], true);
+            assert_eq!(
+                read_chunk_first_block_slot(dir.path(), 1, bel).unwrap(),
+                expected,
+                "indexed {indexed}, epoch length {bel}"
+            );
+        }
+        // A main block indexed by a slot equal to its chunk number is a
+        // slot, not an epoch.
+        let main =
+            fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join(
+                "tests/fixtures/mainnet_byron_epoch_boundary/3_first_main_block_of_epoch1.cbor",
+            ))
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        write_test_chunk(dir.path(), 1, &[(1, main)], true);
+        assert_eq!(
+            read_chunk_first_block_slot(dir.path(), 1, 21_600).unwrap(),
+            Some(1)
+        );
     }
 
     // -----------------------------------------------------------------
