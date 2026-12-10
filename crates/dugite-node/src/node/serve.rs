@@ -737,11 +737,11 @@ pub(crate) fn admit_n2c_tx(
 pub(crate) fn mempool_add_refusal(e: &dugite_mempool::MempoolError) -> TxValidationError {
     use dugite_mempool::MempoolError;
     match e {
-        MempoolError::Full { .. }
-        | MempoolError::TooLarge { .. }
-        | MempoolError::InsufficientPriority => TxValidationError::ConwayMempoolFailure {
-            text: dugite_network::MEMPOOL_FULL_TEXT.to_string(),
-        },
+        MempoolError::Full { .. } | MempoolError::TooLarge { .. } => {
+            TxValidationError::ConwayMempoolFailure {
+                text: dugite_network::MEMPOOL_FULL_TEXT.to_string(),
+            }
+        }
         other => TxValidationError::Other(other.to_string()),
     }
 }
@@ -926,7 +926,7 @@ impl LedgerTxValidator {
             let phase1 = dugite_mempool::capacity::measure_phase1(&tx, tx_size, pp, ledger_era)
                 .map_err(reject_one)?;
             mempool
-                .check_capacity(&phase1, tx.body.fee, tx_bytes.len())
+                .check_capacity(&phase1, tx_bytes.len())
                 .map_err(no_room)?;
             let ref_scripts_bytes =
                 dugite_mempool::capacity::measure_ref_scripts(&tx, &utxo_view, pp, ledger_era)
@@ -936,7 +936,7 @@ impl LedgerTxValidator {
                 ..phase1
             };
             mempool
-                .check_capacity(&full, tx.body.fee, tx_bytes.len())
+                .check_capacity(&full, tx_bytes.len())
                 .map_err(no_room)?;
             charge.ref_scripts_bytes = ref_scripts_bytes;
         }

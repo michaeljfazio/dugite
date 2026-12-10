@@ -109,12 +109,19 @@ struct Shape {
     ex_units: Option<ExUnits>,
     /// Reference inputs (see [`ledger_with_funds`]: `txin(r, 0x30)` carries a reference script).
     reference_inputs: u32,
+    /// Length of an inline-datum byte string on the output (`0`: no datum). 23 and 24 differ by
+    /// two encoded bytes, any other step by one.
+    datum_len: usize,
 }
 
 /// The `i`-th tx of a run: spends `txin(i, 0x10)` (collateral `txin(i, 0x11)`), signed, its
 /// script-data hash computed over its own wire bytes. Returns the wire bytes.
 fn tx_bytes(i: u32, shape: Shape, p: &ProtocolParameters) -> Vec<u8> {
-    let script = always_succeeds();
+    tx_bytes_with_script(i, shape, p, always_succeeds())
+}
+
+/// As [`tx_bytes`], minting under `script`.
+fn tx_bytes_with_script(i: u32, shape: Shape, p: &ProtocolParameters, script: Vec<u8>) -> Vec<u8> {
     let policy = blake2b_224_tagged(3, &script);
     let mut value = Value::lovelace(FUND - shape.fee);
     let mut body = TransactionBody {
@@ -155,13 +162,20 @@ fn tx_bytes(i: u32, shape: Shape, p: &ProtocolParameters) -> Vec<u8> {
             ex_units,
         }];
     }
-    body.outputs = vec![output(
+    let mut out = output(
         Address::Enterprise(EnterpriseAddress {
             network: NetworkId::Testnet,
             payment: Credential::VerificationKey(Hash28::from_bytes([0xBB; 28])),
         }),
         value,
-    )];
+    );
+    if shape.datum_len > 0 {
+        out.datum = OutputDatum::InlineDatum {
+            data: PlutusData::Bytes(vec![0xD7; shape.datum_len]),
+            raw_cbor: None,
+        };
+    }
+    body.outputs = vec![out];
     let mut tx = Transaction {
         era: Era::Conway,
         hash: Hash32::ZERO,
@@ -345,6 +359,7 @@ async fn a_pool_of_max_ex_units_script_txs_is_refused_at_haskells_capacity() {
         fee: 3_000_000,
         ex_units: Some(MAX_TX_UNITS),
         reference_inputs: 0,
+        datum_len: 0,
     };
     for i in 0..4 {
         let bytes = tx_bytes(i, shape, &p);
@@ -368,8 +383,9 @@ async fn a_pool_of_max_ex_units_script_txs_is_refused_at_haskells_capacity() {
     assert_eq!(f.mempool.len(), 4, "the pool stays at Haskell's capacity");
 }
 
-/// The byte dimension: `2 x (maxBlockBodySize - 1024)`, each tx charged its size + 4. With room
-/// for two txs and the overhead, but for a third without it, the third is refused.
+/// The byte dimension, through N2C admission: `2 x (maxBlockBodySize - 1024)`, each tx charged
+/// `txInBlockSize` = its size + 4, counted once. With room left for exactly one more tx of size
+/// `s`, a tx of size `s + 1` is refused and one of size `s` fills the pool to the byte.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn byte_capacity_subtracts_the_block_framing_and_charges_four_bytes_per_tx() {
     let mut p = params();
@@ -377,20 +393,36 @@ async fn byte_capacity_subtracts_the_block_framing_and_charges_four_bytes_per_tx
         fee: 1_000_000,
         ex_units: None,
         reference_inputs: 0,
+        datum_len: 30,
+    };
+    let bigger = Shape {
+        datum_len: 31,
+        ..shape
     };
     let size = tx_bytes(0, shape, &p).len() as u64;
-    // Capacity 3 * size + 10 (even): 3 txs fit without the overhead, 2 with it (3 * 4 > 10).
-    let capacity = 3 * size + 10 + (3 * size + 10) % 2;
-    assert!(capacity < 3 * (size + 4));
-    p.max_block_body_size = 1024 + capacity / 2;
+    assert_eq!(tx_bytes(0, bigger, &p).len() as u64, size + 1);
+    // Room for exactly two txs of `size`.
+    p.max_block_body_size = 1024 + (size + 4);
     let f = fixture(ledger_with_funds(4, 0, 0, &p));
-    assert_eq!(f.mempool.capacity_measure().bytes, capacity);
+    assert_eq!(f.mempool.capacity_measure().bytes, 2 * (size + 4));
 
-    f.submit_n2c(&tx_bytes(0, shape, &p)).expect("first fits");
-    f.submit_n2c(&tx_bytes(1, shape, &p)).expect("second fits");
-    assert_eq!(f.mempool.measured_bytes() as u64, 2 * (size + 4));
-    let third = f.submit_n2c(&tx_bytes(2, shape, &p));
-    assert!(is_mempool_full(&third), "{third:?}");
+    f.submit_n2c(&tx_bytes(0, shape, &p))
+        .expect("the first fits");
+    assert_eq!(f.mempool.measured_bytes() as u64, size + 4);
+    let one_byte_over = f.submit_n2c(&tx_bytes(1, bigger, &p));
+    assert!(is_mempool_full(&one_byte_over), "{one_byte_over:?}");
+    assert_eq!(
+        f.submit_n2n(&tx_bytes(2, bigger, &p)),
+        TxAdmission::Rejected,
+        "N2N refuses it too"
+    );
+    f.submit_n2c(&tx_bytes(1, shape, &p))
+        .expect("a tx of exactly the room left fits");
+    assert_eq!(
+        f.mempool.measured_bytes() as u64,
+        2 * (size + 4),
+        "the pool is filled to the byte"
+    );
     assert_eq!(f.mempool.len(), 2);
 }
 
@@ -407,6 +439,7 @@ async fn reference_script_bytes_are_charged_against_the_conway_capacity() {
         fee: 10_000_000,
         ex_units: None,
         reference_inputs: 1,
+        datum_len: 0,
     };
     for i in 0..10 {
         f.submit_n2c(&tx_bytes(i, shape, &p)).expect("fits");
@@ -428,45 +461,60 @@ async fn reference_script_bytes_are_charged_against_the_conway_capacity() {
     }
 }
 
-/// Fee-density eviction runs on the real fee: a full pool admits a tx paying more per byte by
-/// evicting the lowest-density tx, and refuses one paying no more. With the fee charged as 0
-/// every density was 0, and a full pool refused everyone.
+/// Everything an observer can read of the pool: its txs in order, byte for byte, and its measure.
+fn pool_snapshot(mempool: &Mempool) -> (Vec<Option<Vec<u8>>>, TxMeasure, usize) {
+    let txs = mempool
+        .tx_hashes_ordered()
+        .iter()
+        .map(|h| mempool.get_tx(h).and_then(|tx| tx.raw_cbor))
+        .collect();
+    let measure = TxMeasure {
+        bytes: mempool.measured_bytes() as u64,
+        ex_mem: mempool.total_ex_mem(),
+        ex_steps: mempool.total_ex_steps(),
+        ref_scripts_bytes: mempool.total_ref_scripts_bytes() as u64,
+    };
+    (txs, measure, mempool.len())
+}
+
+/// Admission never evicts (`pureTryAddTx` has no eviction; the pool changes only when a block
+/// is applied, a tx expires or revalidation drops it): a full pool refuses a valid tx paying a
+/// far higher fee, from a local client and from a peer, and is left byte for byte as it was.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_higher_fee_density_tx_evicts_from_a_full_pool() {
+async fn a_full_pool_refuses_a_higher_fee_tx_and_evicts_nothing() {
     let p = params();
     let f = fixture(ledger_with_funds(6, 0, 0, &p));
     let cheap = Shape {
         fee: 3_000_000,
         ex_units: Some(MAX_TX_UNITS),
         reference_inputs: 0,
+        datum_len: 0,
     };
-    let mut pooled = Vec::new();
     for i in 0..4 {
-        pooled.push(f.submit_n2c(&tx_bytes(i, cheap, &p)).expect("fits"));
+        f.submit_n2c(&tx_bytes(i, cheap, &p)).expect("fits");
     }
-    let same = f.submit_n2c(&tx_bytes(4, cheap, &p));
-    assert!(
-        is_mempool_full(&same),
-        "an equal density does not evict: {same:?}"
-    );
+    let before = pool_snapshot(&f.mempool);
+    assert_eq!(before.2, 4);
+    assert!(before.0.iter().all(Option::is_some));
 
     let dear = Shape {
-        fee: 5_000_000,
+        fee: 50_000_000,
         ..cheap
     };
-    let bytes = tx_bytes(5, dear, &p);
+    let n2c = f.submit_n2c(&tx_bytes(4, dear, &p));
+    assert!(is_mempool_full(&n2c), "N2C: {n2c:?}");
     assert_eq!(
-        bytes.len(),
-        tx_bytes(0, cheap, &p).len(),
-        "same size, higher fee"
+        pool_snapshot(&f.mempool),
+        before,
+        "N2C refusal left the pool unchanged"
     );
-    let hash = f.submit_n2c(&bytes).expect("a higher density evicts");
-    assert!(f.mempool.contains(&hash));
-    assert_eq!(f.mempool.len(), 4);
+
+    let peer_tx = tx_bytes(5, dear, &p);
+    assert_eq!(f.submit_n2n(&peer_tx), TxAdmission::Rejected);
     assert_eq!(
-        pooled.iter().filter(|h| f.mempool.contains(h)).count(),
-        3,
-        "exactly one lower-density tx was evicted"
+        pool_snapshot(&f.mempool),
+        before,
+        "N2N refusal left the pool unchanged"
     );
 }
 
@@ -539,4 +587,177 @@ async fn capacity_follows_the_ledger_parameters_across_apply_and_rollback() {
         expected(&before),
         "a rollback across the change restores the capacity"
     );
+}
+
+// ── Per-block revalidation cost of a full pool ──────────────────────────────
+
+/// PlutusV3 `\ctx -> (\f -> f f n) (\f k -> if k <= 0 then () else f f (k - 1))`.
+fn looping_script(n: i64) -> Vec<u8> {
+    use dugite_uplc::term::BuiltinId;
+    let app = |f: Term, a: Term| Term::App(Rc::new(f), Rc::new(a));
+    let int = |k: i64| Term::Const(Constant::Integer(k.into()));
+    let ite = |c: Term, t: Term, e: Term| {
+        app(
+            app(
+                app(
+                    Term::Force(Rc::new(Term::Builtin(BuiltinId::IfThenElse))),
+                    c,
+                ),
+                t,
+            ),
+            e,
+        )
+    };
+    let recurse = app(
+        app(Term::Var(2), Term::Var(2)),
+        app(
+            app(Term::Builtin(BuiltinId::SubtractInteger), Term::Var(1)),
+            int(1),
+        ),
+    );
+    let body = Term::Force(Rc::new(ite(
+        app(
+            app(
+                Term::Builtin(BuiltinId::LessThanEqualsInteger),
+                Term::Var(1),
+            ),
+            int(0),
+        ),
+        Term::Delay(Rc::new(Term::Const(Constant::Unit))),
+        Term::Delay(Rc::new(recurse)),
+    )));
+    let lp = Term::Lam(Rc::new(Term::Lam(Rc::new(body))));
+    let main = app(
+        Term::Lam(Rc::new(app(app(Term::Var(1), Term::Var(1)), int(n)))),
+        lp,
+    );
+    Program {
+        version: Program::version_triple(1, 1, 0),
+        term: Term::Lam(Rc::new(main)),
+    }
+    .to_cbor()
+    .expect("encode script")
+}
+
+/// The node's per-block revalidation pass (`post_block_apply_updates`: `revalidate_all` over
+/// `reapply_tx_for_mempool_with_phase2`) over `mempool`; returns `(seconds, txs kept)`.
+fn revalidate_pass(mempool: &Mempool, ls: &LedgerState, rerun_phase2: bool) -> (f64, usize) {
+    let slot_config = dugite_ledger::plutus::SlotConfig {
+        zero_time: 0,
+        zero_slot: 0,
+        slot_length: 1000,
+        safe_zone_horizon_slot: None,
+    };
+    let ctx = ls.mempool_validation_context();
+    let start = std::time::Instant::now();
+    let evicted = mempool.revalidate_all(|tx| {
+        let tx_size = tx.raw_cbor.as_ref().map(|b| b.len() as u64).unwrap_or(0);
+        dugite_ledger::validation::reapply_tx_for_mempool_with_phase2(
+            tx,
+            &ls.utxo.utxo_set,
+            &ls.epochs.protocol_params,
+            0,
+            tx_size,
+            Some(&slot_config),
+            ctx.clone(),
+            rerun_phase2,
+        )
+        .is_ok()
+    });
+    assert!(evicted.is_empty(), "every pooled tx stays valid");
+    (start.elapsed().as_secs_f64(), mempool.len())
+}
+
+/// Before/after: one block's revalidation of a FULL pool of transactions that each declare
+/// `maxTxExUnits` and run a script that spends almost all of it. Before, admission charged no
+/// ExUnits, so such a pool filled to the 16 384-tx count bound; now it holds Haskell's
+/// capacity. Run in release:
+///
+/// `cargo test --release -p dugite-node mempool_capacity_tests::per_block_revalidation -- --ignored --nocapture`
+///
+/// `DUGITE_BENCH_UNBOUNDED_TXS` overrides the before pool size (default 16 384).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "benchmark: run in release with --ignored --nocapture"]
+async fn per_block_revalidation_of_a_full_pool_of_max_ex_units_txs() {
+    let p = params();
+    let shape = Shape {
+        fee: 3_000_000,
+        ex_units: Some(MAX_TX_UNITS),
+        reference_inputs: 0,
+        datum_len: 0,
+    };
+    // The longest loop whose tx is still admitted within maxTxExUnits.
+    let probe = fixture(ledger_with_funds(1, 0, 0, &p));
+    let admitted = |n: i64| {
+        probe
+            .validator
+            .validate_tx_for_mempool(
+                CONWAY,
+                &tx_bytes_with_script(0, shape, &p, looping_script(n)),
+            )
+            .is_ok()
+    };
+    assert!(admitted(1), "the base case is admitted");
+    let (mut lo, mut hi) = (1i64, 2i64);
+    while admitted(hi) {
+        lo = hi;
+        hi *= 2;
+    }
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        if admitted(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let script = looping_script(lo);
+    println!("loop iterations within maxTxExUnits: {lo}");
+
+    // After: fill through the real N2C admission path until the pool refuses.
+    let after = fixture(ledger_with_funds(16, 0, 0, &p));
+    let mut i = 0;
+    loop {
+        match after.submit_n2c(&tx_bytes_with_script(i, shape, &p, script.clone())) {
+            Ok(_) => i += 1,
+            Err(e) => {
+                assert!(is_mempool_full(&Err(e.clone())), "{e:?}");
+                break;
+            }
+        }
+    }
+    let after_ledger = after.validator.ledger.read().await;
+
+    // Before: the same txs, as many as the count bound held when they were charged no ExUnits.
+    let before_txs: u32 = std::env::var("DUGITE_BENCH_UNBOUNDED_TXS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(16_384);
+    let before_ledger = ledger_with_funds(before_txs, 0, 0, &p);
+    let before = Mempool::new(MempoolConfig {
+        max_transactions: before_txs as usize,
+        max_bytes: usize::MAX,
+        max_ex_mem: u64::MAX,
+        max_ex_steps: u64::MAX,
+        max_ref_scripts_bytes: usize::MAX,
+    });
+    for i in 0..before_txs {
+        let bytes = tx_bytes_with_script(i, shape, &p, script.clone());
+        let tx = dugite_serialization::decode_transaction(CONWAY, &bytes).unwrap();
+        before
+            .add_tx_measured(tx.hash, tx, bytes.len(), 0, dugite_mempool::TxOrigin::Local)
+            .expect("the unbounded pool takes it");
+    }
+    assert_eq!(before.len(), before_txs as usize);
+
+    for rerun in [false, true] {
+        let (a, a_n) = revalidate_pass(&after.mempool, &after_ledger, rerun);
+        let (b, b_n) = revalidate_pass(&before, &before_ledger, rerun);
+        println!(
+            "rerun_phase2={rerun}: before {b_n} txs {b:.3} s ({:.3} ms/tx) | after {a_n} txs \
+             {a:.4} s ({:.3} ms/tx)",
+            b * 1e3 / b_n as f64,
+            a * 1e3 / a_n as f64
+        );
+    }
 }
