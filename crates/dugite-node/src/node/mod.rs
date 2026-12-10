@@ -1544,6 +1544,11 @@ pub struct Node {
     /// under.
     mempool_phase2_basis: std::sync::Mutex<Option<dugite_ledger::validation::Phase2Basis>>,
 
+    /// Set when a rollback that moved the ledger forgot `mempool_phase2_basis`, cleared by the
+    /// next applied block: that block's Phase-2 re-run is the rollback's, not a protocol-version
+    /// or cost-model change, and is logged as such.
+    phase2_basis_forgotten_by_rollback: std::sync::atomic::AtomicBool,
+
     /// Wall-clock of the last `sync_volatile_wal()` call.  Used by
     /// `process_forward_blocks` to bound the in-catch-up WAL loss window by
     /// fsyncing every ~1 s when `volatile_wal_sync_at_tip == false`.  When
@@ -3742,6 +3747,7 @@ impl Node {
             },
             last_query_state_update: Instant::now(),
             mempool_phase2_basis: std::sync::Mutex::new(None),
+            phase2_basis_forgotten_by_rollback: std::sync::atomic::AtomicBool::new(false),
             last_volatile_wal_sync: Instant::now(),
             peer_intersection_established: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             ingestion_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -10409,13 +10415,19 @@ impl Node {
                 .remove_txs_with_reason(&confirmed, dugite_mempool::MempoolRemoveReason::Mined);
         }
         // The Phase-2 basis is recorded at every block, mempool empty or not.
-        let rerun_phase2 = {
+        let (rerun_phase2, after_rollback) = {
             let ls = self.ledger_state.read().await;
             let mut recorded = self
                 .mempool_phase2_basis
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            observe_phase2_basis(&mut recorded, &self.mempool, &ls.epochs.protocol_params)
+            let after_rollback = self
+                .phase2_basis_forgotten_by_rollback
+                .swap(false, std::sync::atomic::Ordering::SeqCst);
+            (
+                observe_phase2_basis(&mut recorded, &self.mempool, &ls.epochs.protocol_params),
+                after_rollback,
+            )
         };
         if !self.mempool.is_empty() {
             let consumed_inputs: std::collections::HashSet<_> = block
@@ -10469,7 +10481,13 @@ impl Node {
             }
             // A protocol-version or cost-model change since the last block makes the
             // Phase-2 results of the transactions still here stale: re-run them (#1308).
-            if rerun_phase2 {
+            if rerun_phase2 && after_rollback {
+                tracing::info!(
+                    protocol_version = ls.epochs.protocol_params.protocol_version_major,
+                    "Mempool: first block after a rollback — re-running Phase-2 for the \
+                     remaining transactions"
+                );
+            } else if rerun_phase2 {
                 tracing::info!(
                     protocol_version = ls.epochs.protocol_params.protocol_version_major,
                     "Mempool: protocol version or cost models changed — re-running Phase-2 \
@@ -10729,40 +10747,11 @@ impl Node {
         let lts_mempool = mempool.clone();
         let lts_metrics = metrics.clone();
         let lts_task = tokio::spawn(async move {
-            // C12 fix: on_accepted now returns Result<(), String> so the server
-            // can send MsgRejectTx if the mempool fails to admit the transaction
-            // after successful Phase-1/Phase-2 validation. This prevents the
-            // protocol violation of sending MsgAcceptTx for an un-admitted tx.
-            let on_accepted = |era_id: u16,
-                               tx_bytes: Vec<u8>,
-                               stamp: Option<u64>|
-             -> Result<(), dugite_network::AdmitError> {
-                // Admit EXACTLY the object the validator judged: the tx decoded in the era
-                // `matchTx` applies it in (see `serve::admit_n2c_tx`).
-                let admitted = serve::admit_n2c_tx(
-                    lts_validator.as_ref(),
-                    &lts_mempool,
-                    era_id,
-                    &tx_bytes,
-                    stamp,
-                );
-                match admitted {
-                    Ok(tx_hash) => {
-                        debug!("N2C tx accepted, added to mempool: {}", tx_hash);
-                        // Update mempool metrics immediately
-                        lts_metrics.set_mempool_count(lts_mempool.len() as u64);
-                        lts_metrics.mempool_bytes.store(
-                            lts_mempool.total_bytes() as u64,
-                            std::sync::atomic::Ordering::Relaxed,
-                        );
-                        Ok(())
-                    }
-                    Err(e) => {
-                        debug!("N2C tx accepted but mempool admission failed: {e}");
-                        Err(e)
-                    }
-                }
-            };
+            // C12 fix: `on_accepted` returns an error when the mempool does not admit the
+            // tx after a successful validation, so the server sends MsgRejectTx instead of
+            // claiming acceptance for an un-admitted transaction.
+            let on_accepted =
+                serve::n2c_on_accepted(lts_validator.as_ref(), &lts_mempool, &lts_metrics);
             match protocol::local_tx_submission::server::LocalTxSubmissionServer::run(
                 &mut tx_ch,
                 lts_validator.as_ref(),

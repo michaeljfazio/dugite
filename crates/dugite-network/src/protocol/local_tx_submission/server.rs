@@ -135,27 +135,20 @@ impl LocalTxSubmissionServer {
                     // When the basis moved between the validation and the insert
                     // (`StaleBasis`) the tx is validated again, a bounded number of times,
                     // before the client hears anything: the verdict is not about the tx.
-                    let mut stale_retries = 0usize;
-                    let verdict = loop {
+                    let verdict = crate::retry_on_stale_basis("n2c", || {
                         let stamp = validator.admission_stamp();
                         match validator.validate_tx(era_id, &tx_bytes) {
                             Ok(()) => match on_accepted(era_id, tx_bytes.clone(), stamp) {
-                                Err(crate::AdmitError::StaleBasis)
-                                    if stale_retries < crate::MAX_STALE_BASIS_RETRIES =>
-                                {
-                                    stale_retries += 1;
-                                    tracing::info!(
-                                        era_id,
-                                        stale_retries,
-                                        "N2C tx validated before a protocol-version or cost-model \
-                                         change was applied — validating it again"
-                                    );
+                                Err(crate::AdmitError::StaleBasis) => {
+                                    Err(crate::AdmitError::StaleBasis)
                                 }
-                                admitted => break Ok(admitted),
+                                admitted => Ok(Ok(admitted)),
                             },
-                            Err(e) => break Err(e),
+                            Err(e) => Ok(Err(e)),
                         }
-                    };
+                    })
+                    // The basis never settled: the client hears `StaleBasis`.
+                    .unwrap_or_else(|stale| Ok(Err(stale)));
                     match verdict {
                         Ok(admitted) => {
                             // C12 fix: the `on_accepted` closure must return Ok(()) if the

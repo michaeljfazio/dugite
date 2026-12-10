@@ -217,6 +217,34 @@ impl std::fmt::Display for AdmitError {
 /// on one TMVar, so the tx is validated against the state it is added to.
 pub const MAX_STALE_BASIS_RETRIES: usize = 2;
 
+/// Run one validate-then-insert `attempt` again while it reports that the Phase-2 basis moved
+/// between its validation and its insert (`Err`), at most [`MAX_STALE_BASIS_RETRIES`] more
+/// times. Returns the first `Ok`, or the last `Err` once the retries are spent.
+///
+/// The one retry loop of every admission path (N2N TxSubmission2, N2C LocalTxSubmission, RPC
+/// submit). Each `attempt` must read the admission stamp BEFORE it validates. `path` names
+/// the admission path in the log.
+pub fn retry_on_stale_basis<T, S>(
+    path: &'static str,
+    mut attempt: impl FnMut() -> Result<T, S>,
+) -> Result<T, S> {
+    let mut retries = 0usize;
+    loop {
+        match attempt() {
+            Err(_) if retries < MAX_STALE_BASIS_RETRIES => {
+                retries += 1;
+                tracing::info!(
+                    path,
+                    retries,
+                    "tx validated before a protocol-version or cost-model change was applied \
+                     — validating it again"
+                );
+            }
+            done => return done,
+        }
+    }
+}
+
 /// Validates transactions before mempool admission.
 ///
 /// The node crate implements this over its ledger state to perform Phase-1 and Phase-2
