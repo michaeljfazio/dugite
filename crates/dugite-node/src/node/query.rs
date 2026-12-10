@@ -427,6 +427,24 @@ pub(crate) fn build_drep_snapshots(
         .collect()
 }
 
+/// The deposit a registered pool paid when it registered: Haskell's `spsDeposit`, which a
+/// re-registration never changes (cardano-ledger rev 95b369053fd3, `Shelley/Rules/Pool.hs`
+/// L275 and L296-305).
+///
+/// Every registered pool has an entry in `pool_deposits`: POOL records it on first
+/// registration, `seed_genesis_pool` records it for genesis pools, and startup's
+/// `repair_missing_pool_deposits` fills any gap in a restored state (with `0` for a pool that
+/// is not a genesis pool). A missing entry is therefore corrupt state. It reads as `0`, the
+/// value that repair writes for such a pool, and never as today's `ppPoolDeposit`, which would
+/// invent a deposit the ledger does not hold. `GetPoolState` and the debug ledger-state dump
+/// both read deposits through here, so they cannot disagree.
+pub(crate) fn pool_own_deposit(
+    ls: &dugite_ledger::state::LedgerState,
+    pool_id: &dugite_primitives::hash::Hash28,
+) -> u64 {
+    ls.certs.pool_deposits.get(pool_id).copied().unwrap_or(0)
+}
+
 /// A pool registration as the query layer carries it.
 fn pool_params_snapshot(
     pool_id: &dugite_primitives::hash::Hash28,
@@ -531,7 +549,7 @@ pub(crate) fn build_ledger_state_detail(
         .iter()
         .map(|(pool_id, reg)| LedgerStakePoolState {
             params: pool_params_snapshot(pool_id, reg),
-            deposit: ls.certs.pool_deposits.get(pool_id).copied().unwrap_or(0),
+            deposit: pool_own_deposit(ls, pool_id),
             delegators: delegators.remove(pool_id).unwrap_or_default(),
         })
         .collect();
@@ -1298,6 +1316,20 @@ impl Node {
             .map(|(pool_id, reg)| pool_params_snapshot(pool_id, reg))
             .collect();
 
+        let future_pool_params_entries: Vec<PoolParamsSnapshot> = ls
+            .certs
+            .future_pool_params
+            .iter()
+            .map(|(pool_id, reg)| pool_params_snapshot(pool_id, reg))
+            .collect();
+        // One entry per registered pool, read the same way as the debug ledger-state dump.
+        let pool_deposit_entries: Vec<(Vec<u8>, u64)> = ls
+            .certs
+            .pool_params
+            .keys()
+            .map(|pool_id| (pool_id.as_ref().to_vec(), pool_own_deposit(&ls, pool_id)))
+            .collect();
+
         let ledger_detail = std::sync::Arc::new(build_ledger_state_detail(&ls));
 
         // Build protocol params snapshot for CBOR encoding
@@ -1660,6 +1692,8 @@ impl Node {
             epoch_blocks_by_pool,
             prev_epoch_blocks_by_pool,
             pool_params_entries,
+            future_pool_params_entries,
+            pool_deposit_entries,
             pending_retirements: ls
                 .certs
                 .pending_retirements
@@ -2886,6 +2920,254 @@ mod tests {
                 .collect(),
             threshold: (2, 3),
         }
+    }
+
+    // ─── GetPoolState: future pool params and each pool's own deposit ───────────
+    //
+    // `mkQueryPoolStateResult` (cardano-ledger rev 95b369053fd3 `Api/State/Query.hs` L501-508):
+    // `qpsrFutureStakePoolParams = f $ psFutureStakePoolParams ps` and `qpsrDeposits =
+    // Map.map (fromCompact . spsDeposit) restrictedStakePools`.
+
+    fn pool_registration_cert(
+        operator: Hash28,
+        pledge: u64,
+    ) -> dugite_primitives::transaction::Certificate {
+        use dugite_primitives::transaction::{Certificate, PoolParams, Rational};
+        use dugite_primitives::value::Lovelace;
+        Certificate::PoolRegistration(PoolParams {
+            operator,
+            vrf_keyhash: dugite_primitives::hash::Hash32::from_bytes([0x77; 32]),
+            pledge: Lovelace(pledge),
+            cost: Lovelace(340_000_000),
+            margin: Rational {
+                numerator: 1,
+                denominator: 100,
+            },
+            reward_account: [vec![0xe0u8], vec![0x55; 28]].concat(),
+            pool_owners: vec![],
+            relays: vec![],
+            pool_metadata: None,
+        })
+    }
+
+    /// `GetPoolState` through the real handler and the real encoder:
+    /// `(pool id -> pledge)` of the current and the future params, and the deposits.
+    async fn pool_state_reply(
+        h: &crate::node::era_tag_tests::Harness,
+        filter: Option<&[u8; 28]>,
+    ) -> (
+        Vec<(Vec<u8>, u64)>,
+        Vec<(Vec<u8>, u64)>,
+        Vec<(Vec<u8>, u64)>,
+    ) {
+        use crate::node::n2c_query::encoding::{encode_query_result, strip_wrappers_for_test};
+        h.node.update_query_state().await;
+        // `[3, [0, [0, [6, [19, <Maybe (Set pool)>]]]]]`: Conway `GetPoolState`.
+        let mut q = vec![0x82, 0x03, 0x82, 0x00, 0x82, 0x00, 0x82, 0x06, 0x82, 0x13];
+        match filter {
+            None => q.push(0x80),
+            Some(id) => q.extend(
+                [0x81, 0xd9, 0x01, 0x02, 0x81, 0x58, 0x1c]
+                    .into_iter()
+                    .chain(id.iter().copied()),
+            ),
+        }
+        let result = h.node.query_handler.read().await.handle_query_cbor(&q);
+        let inner = strip_wrappers_for_test(&encode_query_result(&result));
+        let mut dec = minicbor::Decoder::new(&inner);
+        assert_eq!(dec.array().unwrap(), Some(4));
+        let pledges = |dec: &mut minicbor::Decoder<'_>| {
+            let n = dec.map().unwrap().expect("definite");
+            (0..n)
+                .map(|_| {
+                    let id = dec.bytes().unwrap().to_vec();
+                    assert_eq!(dec.array().unwrap(), Some(9));
+                    dec.skip().unwrap(); // operator
+                    dec.skip().unwrap(); // vrf
+                    let pledge = dec.u64().unwrap();
+                    for _ in 0..6 {
+                        dec.skip().unwrap();
+                    }
+                    (id, pledge)
+                })
+                .collect::<Vec<_>>()
+        };
+        let current = pledges(&mut dec);
+        let future = pledges(&mut dec);
+        dec.skip().unwrap(); // retiring
+        let n = dec.map().unwrap().expect("definite");
+        let deposits = (0..n)
+            .map(|_| (dec.bytes().unwrap().to_vec(), dec.u64().unwrap()))
+            .collect();
+        (current, future, deposits)
+    }
+
+    /// A pool re-registered this epoch is in `futurePoolParams` (its new pledge) while
+    /// `poolParams` still shows the old one; a pool that registered before a `poolDeposit`
+    /// change reports the deposit it paid, not the new one. Real certificate handler, real
+    /// `update_query_state`, real query handler.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pool_state_reports_future_params_and_each_pools_own_deposit() {
+        let mut h = crate::node::era_tag_tests::Harness::new_with(
+            10,
+            40,
+            dugite_storage::StorageConfig::default(),
+        )
+        .await;
+        let _ = h.bootstrap(dugite_primitives::era::Era::Conway, 10).await;
+        let (a, b) = (
+            Hash28::from_bytes([0xA1; 28]),
+            Hash28::from_bytes([0xB2; 28]),
+        );
+        {
+            let mut ls = h.node.ledger_state.write().await;
+            ls.epochs.protocol_params.pool_deposit =
+                dugite_primitives::value::Lovelace(500_000_000);
+            apply_committee_certs(&mut ls, vec![pool_registration_cert(a, 1_000)]);
+            // The deposit changes by governance; a second pool registers at the new one.
+            ls.epochs.protocol_params.pool_deposit =
+                dugite_primitives::value::Lovelace(600_000_000);
+            apply_committee_certs(&mut ls, vec![pool_registration_cert(b, 2_000)]);
+            // Pool A re-registers (a new pledge): staged for the next epoch boundary.
+            apply_committee_certs(&mut ls, vec![pool_registration_cert(a, 9_000)]);
+        }
+        let (current, future, deposits) = pool_state_reply(&h, None).await;
+        let a_id = a.as_ref().to_vec();
+        let b_id = b.as_ref().to_vec();
+        assert!(
+            current.contains(&(a_id.clone(), 1_000)),
+            "A is still on its old params: {current:?}"
+        );
+        assert!(current.contains(&(b_id.clone(), 2_000)));
+        assert_eq!(
+            future,
+            vec![(a_id.clone(), 9_000)],
+            "A's re-registration is staged"
+        );
+        assert!(
+            deposits.contains(&(a_id.clone(), 500_000_000)),
+            "A paid the old deposit: {deposits:?}"
+        );
+        assert!(
+            deposits.contains(&(b_id.clone(), 600_000_000)),
+            "B paid the new one: {deposits:?}"
+        );
+
+        // The filter restricts every map (`f`): asking for B alone leaves no future params.
+        let (current, future, deposits) = pool_state_reply(&h, Some(&[0xB2; 28])).await;
+        assert_eq!(current, vec![(b_id.clone(), 2_000)]);
+        assert!(future.is_empty());
+        assert_eq!(deposits, vec![(b_id, 600_000_000)]);
+    }
+
+    /// A bootstrapped Conway harness whose `poolDeposit` is `deposit`.
+    async fn pool_state_harness(deposit: u64) -> crate::node::era_tag_tests::Harness {
+        let mut h = crate::node::era_tag_tests::Harness::new_with(
+            10,
+            40,
+            dugite_storage::StorageConfig::default(),
+        )
+        .await;
+        let _ = h.bootstrap(dugite_primitives::era::Era::Conway, 10).await;
+        h.node
+            .ledger_state
+            .write()
+            .await
+            .epochs
+            .protocol_params
+            .pool_deposit = dugite_primitives::value::Lovelace(deposit);
+        h
+    }
+
+    /// After the epoch boundary the staged re-registration is the current params, the future map
+    /// is empty, and the deposit is still the one paid at the first registration: POOLREAP
+    /// activates the future params with `mkStakePoolState e (currentState ^. spsDepositL) …`
+    /// (cardano-ledger rev 95b369053fd3, `Shelley/Rules/PoolReap.hs` L152-166). Real certificate
+    /// handler, real epoch transition, real query handler.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pool_state_after_the_boundary_activates_future_params_and_keeps_the_deposit() {
+        let h = pool_state_harness(500_000_000).await;
+        let a = Hash28::from_bytes([0xA1; 28]);
+        {
+            let mut ls = h.node.ledger_state.write().await;
+            apply_committee_certs(&mut ls, vec![pool_registration_cert(a, 1_000)]);
+            ls.epochs.protocol_params.pool_deposit =
+                dugite_primitives::value::Lovelace(600_000_000);
+            apply_committee_certs(&mut ls, vec![pool_registration_cert(a, 9_000)]);
+        }
+        let a_id = a.as_ref().to_vec();
+        let (_, future, _) = pool_state_reply(&h, None).await;
+        assert_eq!(
+            future,
+            vec![(a_id.clone(), 9_000)],
+            "staged before the boundary"
+        );
+
+        {
+            let mut ls = h.node.ledger_state.write().await;
+            let next = EpochNo(ls.epoch.0 + 1);
+            ls.process_epoch_transition(next);
+        }
+        let (current, future, deposits) = pool_state_reply(&h, None).await;
+        assert_eq!(
+            current,
+            vec![(a_id.clone(), 9_000)],
+            "the new params are current"
+        );
+        assert!(future.is_empty(), "nothing is staged any more: {future:?}");
+        assert_eq!(
+            deposits,
+            vec![(a_id, 500_000_000)],
+            "the deposit paid at the first registration survives the boundary"
+        );
+    }
+
+    /// A pool that retires and later registers again pays the `poolDeposit` in force at the new
+    /// registration: POOLREAP removes the pool and its deposit, and the next registration is a
+    /// new one, `mkStakePoolState cEpoch (pp ^. ppPoolDepositCompactL) …`
+    /// (cardano-ledger rev 95b369053fd3, `Shelley/Rules/Pool.hs` L275).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pool_state_a_retired_pool_that_registers_again_pays_the_current_deposit() {
+        use dugite_primitives::transaction::Certificate;
+        let h = pool_state_harness(500_000_000).await;
+        let a = Hash28::from_bytes([0xA1; 28]);
+        {
+            let mut ls = h.node.ledger_state.write().await;
+            apply_committee_certs(&mut ls, vec![pool_registration_cert(a, 1_000)]);
+            let next = EpochNo(ls.epoch.0 + 1);
+            apply_committee_certs(
+                &mut ls,
+                vec![Certificate::PoolRetirement {
+                    pool_hash: a,
+                    epoch: next.0,
+                }],
+            );
+            ls.process_epoch_transition(next);
+        }
+        let (current, future, deposits) = pool_state_reply(&h, None).await;
+        assert!(
+            current.is_empty() && future.is_empty() && deposits.is_empty(),
+            "A is reaped: {current:?} {future:?} {deposits:?}"
+        );
+
+        let a_id = a.as_ref().to_vec();
+        {
+            let mut ls = h.node.ledger_state.write().await;
+            ls.epochs.protocol_params.pool_deposit =
+                dugite_primitives::value::Lovelace(600_000_000);
+            apply_committee_certs(&mut ls, vec![pool_registration_cert(a, 3_000)]);
+        }
+        let (current, future, deposits) = pool_state_reply(&h, None).await;
+        assert_eq!(current, vec![(a_id.clone(), 3_000)]);
+        assert!(
+            future.is_empty(),
+            "a registration after reaping is not staged"
+        );
+        assert_eq!(
+            deposits,
+            vec![(a_id, 600_000_000)],
+            "the new registration pays the current poolDeposit"
+        );
     }
 
     // ─── sort_reward_wire_entries (#1071) ──────────────────────────────────

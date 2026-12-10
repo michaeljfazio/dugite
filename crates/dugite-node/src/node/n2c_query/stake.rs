@@ -138,15 +138,37 @@ pub(crate) fn handle_pool_state(
         ),
     };
 
-    // Build deposits map: each registered pool has pool_deposit
+    // `qpsrFutureStakePoolParams = f $ psFutureStakePoolParams ps` and `qpsrDeposits =
+    // Map.map (fromCompact . spsDeposit) restrictedStakePools` (cardano-ledger rev 95b369053fd3,
+    // `Api/State/Query.hs` L501-508): the same restriction as the current pools, and each pool's
+    // OWN deposit, the one it paid at registration, not today's `ppPoolDeposit`.
+    let future_pool_params = match &filter_pools {
+        None => state.future_pool_params_entries.clone(),
+        Some(ids) => restrict_keys(
+            &state.future_pool_params_entries,
+            ids.iter().map(|id| id.as_slice()),
+            |p| p.pool_id.as_slice(),
+        ),
+    };
+    let own_deposit: std::collections::HashMap<&[u8], u64> = state
+        .pool_deposit_entries
+        .iter()
+        .map(|(id, d)| (id.as_slice(), *d))
+        .collect();
     let deposits: Vec<(Vec<u8>, u64)> = pool_params
         .iter()
-        .map(|p| (p.pool_id.clone(), state.pool_deposit))
+        .map(|p| {
+            // The snapshot carries an entry for every registered pool (`pool_own_deposit` in
+            // `node/query.rs`). A missing one reads as 0, the same rule that function applies,
+            // never as today's `ppPoolDeposit`.
+            let deposit = own_deposit.get(p.pool_id.as_slice()).copied().unwrap_or(0);
+            (p.pool_id.clone(), deposit)
+        })
         .collect();
 
     QueryResult::PoolState {
         pool_params,
-        future_pool_params: Vec::new(), // No future params tracking yet
+        future_pool_params,
         retiring,
         deposits,
     }
@@ -698,7 +720,9 @@ mod tests {
     fn pools_with_every_relay_form() -> NodeStateSnapshot {
         use crate::node::n2c_query::types::RelaySnapshot;
         let mut state = make_state_with_pools();
-        state.pool_deposit = 500_000_000;
+        // Each pool's own deposit; the handler reads it from here, not from `pool_deposit`.
+        state.pool_deposit_entries =
+            vec![(vec![1u8; 28], 500_000_000), (vec![2u8; 28], 500_000_000)];
         state.pool_params_entries = (1..=2u8)
             .map(|i| PoolParamsSnapshot {
                 pool_id: vec![i; 28],
@@ -1381,7 +1405,9 @@ mod tests {
     fn test_pool_state_just_single_pool_filters_to_that_pool() {
         let mut state = make_state_with_pools();
         state.pending_retirements = vec![(vec![2u8; 28], 150)];
-        state.pool_deposit = 500_000_000;
+        // Each pool's own deposit; the handler reads it from here, not from `pool_deposit`.
+        state.pool_deposit_entries =
+            vec![(vec![1u8; 28], 500_000_000), (vec![2u8; 28], 500_000_000)];
         let cbor = make_just_pools_filter_cbor(&[&[1u8; 28]]);
         let mut dec = minicbor::Decoder::new(&cbor);
         match handle_pool_state(&state, &mut dec) {
@@ -1641,7 +1667,9 @@ mod tests {
     fn test_pool_state_no_filter() {
         let mut state = make_state_with_pools();
         state.pending_retirements = vec![(vec![2u8; 28], 150)];
-        state.pool_deposit = 500_000_000;
+        // Each pool's own deposit; the handler reads it from here, not from `pool_deposit`.
+        state.pool_deposit_entries =
+            vec![(vec![1u8; 28], 500_000_000), (vec![2u8; 28], 500_000_000)];
         let cbor = make_nothing_filter_cbor();
         let mut dec = minicbor::Decoder::new(&cbor);
         let result = handle_pool_state(&state, &mut dec);
@@ -1662,6 +1690,27 @@ mod tests {
             }
             _ => panic!("Expected PoolState"),
         }
+    }
+
+    /// A registered pool with no stored deposit is corrupt state. It reads as 0, the value the
+    /// debug ledger-state dump and startup's deposit repair use, never as today's
+    /// `ppPoolDeposit`, which would invent a deposit the ledger does not hold.
+    #[test]
+    fn test_pool_state_missing_own_deposit_reads_zero_not_the_current_parameter() {
+        let mut state = make_state_with_pools();
+        state.pool_deposit = 500_000_000;
+        state.pool_deposit_entries = vec![(vec![1u8; 28], 400_000_000)];
+        let cbor = make_nothing_filter_cbor();
+        let mut dec = minicbor::Decoder::new(&cbor);
+        let QueryResult::PoolState { mut deposits, .. } = handle_pool_state(&state, &mut dec)
+        else {
+            panic!("Expected PoolState");
+        };
+        deposits.sort();
+        assert_eq!(
+            deposits,
+            vec![(vec![1u8; 28], 400_000_000), (vec![2u8; 28], 0)]
+        );
     }
 
     #[test]
