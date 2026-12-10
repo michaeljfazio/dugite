@@ -26,7 +26,7 @@ impl Harness {
     /// one hot peer, a recorded ChainSync intersection, and the pool in the
     /// `mark` snapshot too (a slot in the NEXT epoch reads `mark`, the
     /// forecast of the next `set`).
-    async fn enable_forging(&mut self) {
+    pub(super) async fn enable_forging(&mut self) {
         self.node.block_producer = Some(pool_credentials().0);
         {
             let mut pm = self.node.peer_manager.write().await;
@@ -47,7 +47,11 @@ impl Harness {
     /// Call the real forge at each slot of `[from, to)` until the ledger tip
     /// moves; return the new tip's `(slot, hash)`, or `None` if the forge never
     /// produced an applied block.
-    async fn forge_first_block_in(&mut self, from: u64, to: u64) -> Option<(u64, Hash32)> {
+    pub(super) async fn forge_first_block_in(
+        &mut self,
+        from: u64,
+        to: u64,
+    ) -> Option<(u64, Hash32)> {
         let before = self.ledger_tip_point().await;
         for slot in from..to {
             self.node.try_forge_block_at(SlotNo(slot)).await;

@@ -1372,6 +1372,10 @@ pub struct Node {
     /// header validation only.
     #[cfg(test)]
     skip_block_no_check_for_test: bool,
+    /// Test hook: the wall-clock slot the node sees (`current_wall_clock_slot`
+    /// and the block-apply "at tip" judgement), instead of the real clock.
+    #[cfg(test)]
+    pub(crate) wall_clock_slot_for_test: Option<u64>,
     /// Receiver for KeepAlive RTT measurements from connected peers.
     /// The main run loop uses these to update PeerManager EWMA and RTT gauges.
     keepalive_rtt_rx: Option<mpsc::Receiver<(SocketAddr, f64)>>,
@@ -3648,6 +3652,8 @@ impl Node {
             stop_run_after_replay_for_test: false,
             #[cfg(test)]
             skip_block_no_check_for_test: false,
+            #[cfg(test)]
+            wall_clock_slot_for_test: None,
             keepalive_rtt_rx: None,
             query_handler,
             peer_manager: Arc::new(RwLock::new({
@@ -4131,12 +4137,10 @@ impl Node {
             self.metrics.set_mempool_max(self.mempool.capacity() as u64);
             self.metrics
                 .set_governance_snapshot(&governance_snapshot_from_ledger(&ls));
-            // Set slot/block from tip.  Do NOT pre-set sync_progress to 100%
-            // here — we have not heard from a peer yet, so the network tip
-            // is unknown.  `refresh_sync_progress` will produce 0% until
-            // the first `MsgRollForward`/`MsgRollBackward` populates
-            // `max_peer_tip_slot`; thereafter every block-apply path
-            // recomputes progress as `applied / peer_tip`.
+            // Set slot/block from tip.  Do NOT pre-set sync_progress to 100%:
+            // `update_sync_progress` computes it from the tip's wall-clock
+            // time against now (no peer tip takes part), here and on every
+            // block-apply path.
             if let Some(slot) = tip.point.slot() {
                 self.metrics.set_slot(slot.0);
                 self.metrics.set_block_number(tip.block_number.0);
@@ -9010,15 +9014,28 @@ impl Node {
         // tip, every write must be durable before the next so the producer
         // can adopt the chain head safely.
         //
-        // Same at-tip definition as `publish_ledger_view`: peer_tip == 0
-        // (no peer yet) OR local_tip + stability_window ≥ peer_tip.
-        let peer_tip = self.metrics.get_peer_tip();
+        // "At tip" is judged from this block's slot against the WALL CLOCK
+        // (`own_tip_is_current`): the wall-clock slot is inside the block's
+        // forecast range. It is computed once here and reused by the Phase-2
+        // deferral and ledger-view publish gates below, so all three switch
+        // together. It used to be judged against the highest tip slot any peer
+        // had advertised, an unvalidated and never-decreasing value through
+        // which one peer could hold a node in catch-up mode at the tip (no
+        // per-write fsync, Phase-2 deferred, ledger view unpublished).
         let local_tip = block_slot.0;
         let stability_window = dugite_consensus::stability_window_slots(
             self.consensus.security_param,
             self.consensus.active_slot_coeff,
         );
-        let at_tip = peer_tip == 0 || local_tip.saturating_add(stability_window) >= peer_tip;
+        let wall_clock_slot = self.wall_clock_slot_for_tip_judgement().await;
+        let own_tip_current = match wall_clock_slot {
+            WallClockSlot::At(wall) => own_tip_is_current(local_tip, Some(wall), stability_window),
+            WallClockSlot::PastHorizon => own_tip_is_current(local_tip, None, stability_window),
+            // No system start configured: nothing to judge the tip by. Keep the
+            // at-tip behaviour (durable writes, live ledger view).
+            WallClockSlot::NoSystemStart => true,
+        };
+        let at_tip = own_tip_current;
         let prev_at_tip = self
             .volatile_wal_sync_at_tip
             .load(std::sync::atomic::Ordering::Relaxed);
@@ -9034,7 +9051,7 @@ impl Node {
             info!(
                 at_tip,
                 local_tip,
-                peer_tip,
+                wall_clock_slot = ?wall_clock_slot,
                 stability_window,
                 "VolatileDB WAL mode switched (per-write fsync = at_tip)"
             );
@@ -9565,27 +9582,21 @@ impl Node {
         // Cross-block Phase-2 pooling gate (DUGITE_DEFER_PHASE2_WINDOW, default
         // OFF). Defer the Plutus drain ONLY during catch-up (`!at_tip`) under
         // ValidateAll: at-tip we keep the exact synchronous path so served/forged
-        // tips carry zero deferral. `at_tip` here uses the same predicate as the
-        // publish gate below (peer_tip==0 ⇒ no peer yet ⇒ treat as at-tip).
+        // tips carry zero deferral. `at_tip` here is the same wall-clock
+        // judgement of the block's slot as the WAL switch above and the publish
+        // gate below (`own_tip_current`); no peer-advertised tip can move it.
         //
         // **Fork-in-window is structurally impossible under this gate.** Deferral
-        // engages only when `peer_tip − block_slot > stability_window = ⌈3k/f⌉`
-        // slots (≈129 600 = 36 h on mainnet/preview). Ouroboros k-finality bounds
-        // ANY fork rollback to ≤ k blocks ≈ k/f slots. A deferred block therefore
-        // sits ~3k blocks deep — 3× beyond the deepest reachable fork — so no fork
-        // can ever roll back a block whose Plutus is still pending. The window is
+        // engages only when `wall_clock_slot − block_slot > stability_window =
+        // ⌈3k/f⌉` slots (≈129 600 = 36 h on mainnet/preview). The chain-growth
+        // property puts at least k blocks of the honest chain in any 3k/f slots,
+        // and Ouroboros k-finality bounds ANY fork rollback to ≤ k blocks, so no
+        // fork can roll back a block whose Plutus is still pending. The window is
         // flushed the moment `at_tip` flips (well before blocks enter the
         // fork-reachable k window), so a deferred block is always settled/final.
         // (This is why the deferral needs no fork-in-window handling: the gate
         // keeps the un-confirmed prefix strictly below the finality horizon.)
-        let defer_pre_at_tip = {
-            let peer_tip = self.metrics.get_peer_tip();
-            let sw = dugite_consensus::stability_window_slots(
-                self.consensus.security_param,
-                self.consensus.active_slot_coeff,
-            );
-            peer_tip == 0 || block_slot.0.saturating_add(sw) >= peer_tip
-        };
+        let defer_pre_at_tip = own_tip_current;
         let should_defer_phase2 = self.defer_phase2_window > 0
             && matches!(validation_mode, BlockValidationMode::ValidateAll)
             && !defer_pre_at_tip;
@@ -9675,19 +9686,14 @@ impl Node {
                     //
                     // No external reader is querying us while we're
                     // catching up (we're behind tip, our view is stale
-                    // anyway), so we skip the publish until we're inside
-                    // the stability window of the peer-reported tip.  When
-                    // we *are* at tip, every block publishes — the same
-                    // behaviour as before — so latency-sensitive callers
-                    // (forging, RPC) see the live view.
-                    let peer_tip = self.metrics.get_peer_tip();
+                    // anyway), so we skip the publish until the block is
+                    // inside its own forecast range of the wall clock
+                    // (`own_tip_current`, judged once above; no peer can
+                    // move it).  When we *are* at tip, every block
+                    // publishes, so latency-sensitive callers (forging,
+                    // RPC) see the live view.
                     let local_tip = block_slot.0;
-                    let stability_window = dugite_consensus::stability_window_slots(
-                        self.consensus.security_param,
-                        self.consensus.active_slot_coeff,
-                    );
-                    let at_tip =
-                        peer_tip == 0 || local_tip.saturating_add(stability_window) >= peer_tip;
+                    let at_tip = own_tip_current;
                     // Always publish on era / epoch transitions even during
                     // catch-up so consumers that key off those (epoch
                     // metrics, era history watchers) get a current view at
@@ -12141,81 +12147,85 @@ pub(crate) fn query_state_refresh_interval(at_tip: bool) -> std::time::Duration 
     }
 }
 
-/// Catch-up gate for the forge loop.
+/// Catch-up gate for the forge loop: `true` when the wall-clock slot is outside
+/// the forecast range of the node's OWN tip, so no ledger view exists for it.
 ///
-/// Returns `true` when the per-slot leadership check should be skipped
-/// silently because we are still catching up to the network.  Suppresses
-/// the `TraceStartLeadershipCheck` + `TraceNoLedgerView` log pair that
-/// would otherwise spam at 2 lines per second during a multi-day bulk
-/// sync (the existing `TraceNoLedgerView` gate also short-circuits the
-/// actual forge, but this one runs earlier and silently).
+/// This is the one stale-chain exit of Haskell's forge loop, run early and
+/// silently. `Ouroboros.Consensus.NodeKernel.Forge.forge`
+/// (ouroboros-consensus-diffusion 5.4.0.1, `NodeKernel/Forge.hs:79,327-355`)
+/// traces `TraceStartLeadershipCheck` unconditionally and leaves early only for
+/// `TraceNoLedgerState`, `TraceSlotIsImmutable`, `TraceBlockFromFuture`,
+/// `TraceNoLedgerView`, `TraceForgeStateUpdateError`, `TraceNodeCannotForge` and
+/// `TraceNodeNotLeader`. `TraceNoLedgerView` is the stale-chain one: `forecastFor
+/// (ledgerViewForecastAt cfg tipLedger) currentSlot` fails ("we are most likely
+/// missing blocks on our chain", `Forge.hs:344-349`) when `currentSlot >=
+/// succWithOrigin tip + stabilityWindow` (`Shelley/Ledger/SupportsProtocol.hs:
+/// 100-127`). The forge loop takes no Genesis State Machine input
+/// (`NodeKernel.hs:533-556`: `forkBlockForging` passes `cfg`, `chainDB`,
+/// `mempool`, the credentials and the slot) and reads no peer's tip.
 ///
-/// `peer_tip` is the maximum tip slot reported by any peer via ChainSync
-/// (monotonic, 0 before the first intersection).  When available it is
-/// the accurate "caught up?" signal.  Before any peer has reported
-/// (`peer_tip == 0`) we fall back to `wall_clock_slot`, matching the
-/// behaviour of the spec gate from a fresh-boot perspective.
+/// The gate exists so a node many epochs behind (bulk sync) does not log
+/// `TraceStartLeadershipCheck` + `TraceNoLedgerView` every slot; its verdict is
+/// the same as the `TraceNoLedgerView` step in `try_forge_block_at`.
 ///
-/// `stability_window` is `ceil(3 * k / f)` — once `tip_slot` is within
-/// that window of the reference tip we resume per-slot checks.
+/// No peer input, by design. An earlier version also skipped whenever the
+/// highest tip slot any peer had ever ADVERTISED led the own tip by
+/// `max(stability_window / 30, 5)` slots, and whenever any peer advertised a
+/// tip while the own tip was Origin. That tip is the unvalidated `Tip` field of
+/// a ChainSync reply and the recorded maximum never decreases, so one peer on a
+/// shorter fork (or one dishonest peer) silenced a block producer for the rest
+/// of the process's life.
 pub(crate) fn should_skip_forge_for_catch_up(
-    tip_slot: u64,
-    peer_tip: u64,
+    tip_slot: Option<u64>,
     wall_clock_slot: u64,
     stability_window: u64,
 ) -> bool {
-    // Boot-time anchor check (Bug G fix, 2026-05-16): if a peer reports a
-    // non-Origin tip and our local chain is still at Origin, the BlockFetch
-    // pipeline has not yet adopted any of that peer's blocks.  Forging now
-    // would create a self-forged block_no=0 on Origin that diverges from
-    // every peer's chain at the very first block — a fork that, because
-    // both chains anchor at genesis (the only common ancestor), cannot be
-    // reconciled by `VolatileDB::switch_chain` once either chain grows past
-    // `k`.  Skip until BlockFetch adopts at least one peer block.
-    //
-    // Compared to the original `reference_tip - tip_slot > stability_window`
-    // check below: that test allows the boot scenario through (gap of, say,
-    // 5 < 150), letting the BP forge before BlockFetch has caught up.
-    // Cardano-node naturally avoids this because its first ChainSync round
-    // populates the chain BEFORE the slot-leader timer fires; dugite's slot
-    // timer fires on the wall clock, often before the (asynchronous)
-    // BlockFetch worker has had a chance to download anything.
-    //
-    // This check is a no-op on a network where the BP genuinely is the
-    // first node to produce a block (peer_tip == 0).
-    if peer_tip > 0 && tip_slot == 0 {
-        return true;
-    }
+    dugite_consensus::forecast::forecast_for(
+        tip_slot.map(dugite_primitives::time::SlotNo),
+        stability_window,
+        dugite_primitives::time::SlotNo(wall_clock_slot),
+    )
+    .is_err()
+}
 
-    // Tight catch-up check (Bug H, 2026-05-16): always skip if the peer's
-    // tip is more than `short_catch_up_lag` slots ahead of ours.  Without
-    // this, a BP that briefly falls behind during a slot-battle resolution
-    // (e.g., its forge raced and lost) would forge its next block on its
-    // own (stale) tip, creating a sibling fork on every subsequent leader
-    // slot.  Praos's k-stability prevents the BP from later switching back
-    // to the canonical chain (intersection beyond `k` is unreachable in
-    // `VolatileDB::switch_chain`), so each such miss is permanent.
-    //
-    // The threshold scales with the security parameter: derived as
-    // `stability_window / 30` (and floored at 5 slots) which yields:
-    //   * k=10, f=0.2     → stability_window=150       → 5 slots
-    //   * k=2160, f=0.05  → stability_window=129_600   → 4320 slots (~72 min)
-    // both reasonable for their respective scales.
-    //
-    // The original `> stability_window` rule below is preserved as a final
-    // fallback (relevant when no peer tip is reported yet — cold boot
-    // before the first ChainSync round).
-    let short_catch_up_lag = (stability_window / 30).max(5);
-    if peer_tip > 0 && peer_tip.saturating_sub(tip_slot) > short_catch_up_lag {
-        return true;
-    }
+/// The wall-clock slot as the node's "at tip" judgement sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WallClockSlot {
+    /// The wall clock is at this slot.
+    At(u64),
+    /// The wall clock is past the era history's horizon, or before system
+    /// start: there is no slot for it.
+    PastHorizon,
+    /// No Shelley genesis (system start) is configured.
+    NoSystemStart,
+}
 
-    let reference_tip = if peer_tip > 0 {
-        peer_tip
-    } else {
-        wall_clock_slot
-    };
-    reference_tip.saturating_sub(tip_slot) > stability_window
+/// Whether the node's OWN tip is current by the wall clock: the wall-clock slot
+/// lies inside the tip's forecast range, the range in which the node can forge
+/// on it (see [`should_skip_forge_for_catch_up`]).
+///
+/// This is the "at tip" switch of the block-apply path (per-write WAL fsync,
+/// snapshot cadence, Phase-2 deferral, ledger-view publication). It used to
+/// compare the tip against the highest tip slot any peer had advertised, which
+/// let one peer flip it; the wall clock is local and a peer cannot move it.
+///
+/// `wall_clock_slot` is `None` when the wall clock is past the era history's
+/// horizon (or before system start). That tip is not current: Haskell's
+/// `realDurationUntilTooOld` returns `Already` on `PastHorizon`
+/// (`Ouroboros/Consensus/Node/GSM.hs:484-502`).
+///
+/// The window is the forecast range (3k/f), not the GSM's 20-minute
+/// `maxCaughtUpAge`: these switches trade durability and freshness for
+/// catch-up throughput, their threshold was already the stability window, and
+/// on a live network the wall clock leads the peers' tips by a few slots, so
+/// honest-network behaviour is unchanged.
+pub(crate) fn own_tip_is_current(
+    tip_slot: u64,
+    wall_clock_slot: Option<u64>,
+    stability_window: u64,
+) -> bool {
+    wall_clock_slot
+        .is_some_and(|wall| !should_skip_forge_for_catch_up(Some(tip_slot), wall, stability_window))
 }
 
 /// Selects whether the forge attempt is extending the current tip or
@@ -12543,28 +12553,19 @@ impl Node {
         let prev_point = ls.tip.point.clone();
 
         // ── Catch-up gate (silent) ────────────────────────────────────────────
-        // Skip the leadership check entirely while we are still catching up
-        // to the network.  The TraceNoLedgerView gate at step 5 below would
-        // also short-circuit the forge, but logging
-        // TraceStartLeadershipCheck + TraceNoLedgerView every second during
-        // a multi-day bulk sync is noisy and wastes lock acquisitions.
-        //
-        // Use the peer-reported network tip when available (the accurate
-        // "caught up?" signal); fall back to wall clock before the first
-        // ChainSync intersection populates `max_peer_tip_slot`.  The
-        // threshold is the same `stability_window` Haskell's
-        // `forecastFor` uses — once `tip_slot` is within that window of
-        // the network tip we resume per-slot leadership checks.
+        // Skip the leadership check entirely while the wall-clock slot is
+        // outside the forecast range of our OWN tip. Haskell's forge loop leaves
+        // at `TraceNoLedgerView` there (step 5 below); logging
+        // TraceStartLeadershipCheck + TraceNoLedgerView every second during a
+        // multi-day bulk sync is noise. No peer-reported tip takes part: a
+        // peer's ChainSync `Tip` is unvalidated, and Haskell's forge loop reads
+        // none (see `should_skip_forge_for_catch_up`).
         let stability_window = dugite_consensus::stability_window_slots(
             self.consensus.security_param,
             self.consensus.active_slot_coeff,
         );
-        if should_skip_forge_for_catch_up(
-            tip_slot,
-            self.metrics.get_peer_tip(),
-            current_slot,
-            stability_window,
-        ) {
+        let own_tip_slot = ls.tip.point.slot().map(|s| s.0);
+        if should_skip_forge_for_catch_up(own_tip_slot, current_slot, stability_window) {
             drop(ls);
             return;
         }
@@ -12761,23 +12762,19 @@ impl Node {
         );
 
         // ── Step 5: TraceNoLedgerView / TraceLedgerView ───────────────────────
-        // Haskell: `forecastFor` fails when currentSlot >= tipSlot + 1 + stabilityWindow.
-        // stabilityWindow = ceil(3 * k / f).
-        // For preview/mainnet (k=2160, f=0.05) this is 129 600 slots = 36 hours.
-        // This is the ONLY stale-tip gate in the Haskell forge loop.
+        // Haskell: `forecastFor` fails when currentSlot >= succWithOrigin(tip) +
+        // stabilityWindow, stabilityWindow = ceil(3 * k / f) (129 600 slots,
+        // 36 hours, on preview/mainnet). This is the ONLY stale-tip gate in the
+        // Haskell forge loop. The silent catch-up gate above applies the same
+        // predicate to the same snapshot, so this arm is kept for the trace.
         // matches Haskell TraceNoLedgerView
-        let stability_window = dugite_consensus::stability_window_slots(
-            self.consensus.security_param,
-            self.consensus.active_slot_coeff,
-        );
-        let lag = current_slot.saturating_sub(tip_slot);
-        if lag > stability_window {
+        if should_skip_forge_for_catch_up(own_tip_slot, current_slot, stability_window) {
             drop(ls);
             error!(
                 target: "forge",
                 current_slot,
                 tip_slot,
-                lag_slots = lag,
+                lag_slots = current_slot.saturating_sub(tip_slot),
                 stability_window,
                 "TraceNoLedgerView: chain tip too far behind for ledger view forecast — skipping forge",
             );
@@ -13558,6 +13555,8 @@ mod era_tag_tests;
 mod forge_era_tests;
 #[cfg(test)]
 mod forge_fork_replay_tests;
+#[cfg(test)]
+mod forge_gate_tests;
 #[cfg(test)]
 mod fork_reselect_tests;
 #[cfg(test)]
@@ -14704,163 +14703,94 @@ mod tests {
 
     // ─── Forge-loop gate tests (Haskell-aligned) ─────────────────────────────
     //
-    // These tests exercise the gate predicates extracted from `try_forge_block_at`
-    // without requiring a full Node.  They verify the logic that replaces the
-    // old `MAX_FORGE_LAG_SLOTS = 60` guard.
+    // The pure predicates behind `try_forge_block_at`'s catch-up gate and the
+    // block-apply "at tip" switch. The real forge path is driven in
+    // `forge_gate_tests.rs`.
 
-    /// Catch-up gate: during bulk sync, far behind the peer-reported network
-    /// tip → silently skip the leadership check (no TraceStartLeadershipCheck
-    /// log, no lock acquisition past the gate).  Reported on preprod
-    /// 2026-05-11 as "BP performing leadership checks every 1s unnecessarily
-    /// while resynchronising the chain".
+    /// Catch-up gate: during bulk sync, far behind the wall clock → silently
+    /// skip the leadership check (no TraceStartLeadershipCheck log). Reported on
+    /// preprod 2026-05-11 as "BP performing leadership checks every 1s
+    /// unnecessarily while resynchronising the chain".
     #[test]
-    fn forge_catch_up_gate_skips_when_far_behind_peer_tip() {
+    fn forge_catch_up_gate_skips_when_far_behind_the_wall_clock() {
         let stability = dugite_consensus::stability_window_slots(2160, 0.05);
-        // tip_slot 25M, peer_tip 122M → ~97M slot lag, far above 129 600.
         assert!(super::should_skip_forge_for_catch_up(
-            25_000_000,
-            122_000_000,
+            Some(25_000_000),
             122_000_000,
             stability,
         ));
-    }
-
-    /// Catch-up gate: within the **short** catch-up lag (Bug H) of the
-    /// network tip → run the leadership check normally.  Updated 2026-05-16
-    /// from the prior `within stability_window` semantics: the gate now
-    /// requires being within `max(5, stability_window / 30)` slots of the
-    /// peer tip, not just within the full stability window.  This tighter
-    /// rule prevents a BP that briefly fell behind from forging on a stale
-    /// tip — under the old loose rule the BP could create a sibling fork
-    /// that Praos's k-stability then refused to reconcile.
-    #[test]
-    fn forge_catch_up_gate_passes_when_within_short_catch_up_lag() {
-        let stability = dugite_consensus::stability_window_slots(2160, 0.05);
-        let short_catch_up_lag = (stability / 30).max(5);
-        let peer_tip = 1_000_000;
-        // Tip exactly at the short-catch-up-lag boundary — should NOT skip.
-        let tip_slot = peer_tip - short_catch_up_lag;
-        assert!(!super::should_skip_forge_for_catch_up(
-            tip_slot, peer_tip, peer_tip, stability,
-        ));
-        // Tip one slot inside the lag — should NOT skip.
-        assert!(!super::should_skip_forge_for_catch_up(
-            tip_slot + 1,
-            peer_tip,
-            peer_tip,
-            stability,
-        ));
-    }
-
-    /// Catch-up gate: one slot past the **short** catch-up lag → skip.
-    /// Replaces the old `forge_catch_up_gate_fires_one_slot_past_window`
-    /// (which tested the full `stability_window` boundary; that boundary
-    /// is now superseded by the tighter short-catch-up-lag check).
-    #[test]
-    fn forge_catch_up_gate_fires_one_slot_past_short_catch_up_lag() {
-        let stability = dugite_consensus::stability_window_slots(2160, 0.05);
-        let short_catch_up_lag = (stability / 30).max(5);
-        let peer_tip = 1_000_000;
-        let tip_slot = peer_tip - short_catch_up_lag - 1;
+        // Origin, the wall clock at preprod's tip.
         assert!(super::should_skip_forge_for_catch_up(
-            tip_slot, peer_tip, peer_tip, stability,
+            None,
+            122_000_000,
+            stability
         ));
     }
 
-    /// Catch-up gate: at the stability_window boundary (way past the
-    /// short-catch-up-lag) → skip.  Originally
-    /// `forge_catch_up_gate_fires_one_slot_past_window` — the new
-    /// short-catch-up-lag check fires long before the stability_window
-    /// boundary is reached.
+    /// Catch-up gate boundary = Haskell's forecast range,
+    /// `maxFor = succWithOrigin tip + stabilityWindow` (exclusive)
+    /// (`Shelley/Ledger/SupportsProtocol.hs:105,127`).
     #[test]
-    fn forge_catch_up_gate_fires_at_stability_window_boundary() {
+    fn forge_catch_up_gate_is_the_forecast_range_of_the_own_tip() {
         let stability = dugite_consensus::stability_window_slots(2160, 0.05);
-        let peer_tip = 1_000_000;
-        let tip_slot = peer_tip - stability - 1; // one slot beyond the window.
-        assert!(super::should_skip_forge_for_catch_up(
-            tip_slot, peer_tip, peer_tip, stability,
-        ));
-    }
-
-    /// Catch-up gate: at or past the network tip → never skip (we are
-    /// caught up and could be forging on top of the chain).
-    #[test]
-    fn forge_catch_up_gate_passes_at_or_past_peer_tip() {
-        let stability = dugite_consensus::stability_window_slots(2160, 0.05);
+        let tip = 1_000_000;
         assert!(!super::should_skip_forge_for_catch_up(
-            100, 100, 100, stability,
+            Some(tip),
+            tip,
+            stability
         ));
-        // Forged ahead — peer_tip lags our tip until the next ChainSync update.
         assert!(!super::should_skip_forge_for_catch_up(
-            105, 100, 105, stability,
+            Some(tip),
+            tip + stability,
+            stability
+        ));
+        assert!(super::should_skip_forge_for_catch_up(
+            Some(tip),
+            tip + stability + 1,
+            stability
+        ));
+        // Origin: succWithOrigin Origin = 0, so maxFor = stabilityWindow.
+        assert!(!super::should_skip_forge_for_catch_up(
+            None,
+            stability - 1,
+            stability
+        ));
+        assert!(super::should_skip_forge_for_catch_up(
+            None, stability, stability
         ));
     }
 
-    /// Bug G regression (2026-05-16): when our chain is still at Origin
-    /// (tip_slot=0) but a peer has any non-Origin chain (peer_tip>0), the
-    /// gate MUST skip the forge regardless of stability_window.  Otherwise
-    /// the BP would forge block_no=0 on top of Origin, creating a fork that
-    /// can never reconcile with the peer's chain because the only common
-    /// ancestor is genesis — beyond the volatile + ledger-seq window
-    /// (`VolatileDB::switch_chain` returns `None` with "fork unreachable"
-    /// for any subsequent attempt to adopt the peer's chain).
-    ///
-    /// Before this guard:
-    ///   reference_tip(5) - tip_slot(0) > stability_window(150) → false → DON'T SKIP
-    /// allowed the BP to fork from Origin at the very first slot.
+    /// The gate never fires because the node is ahead of the wall clock or at
+    /// it; a block from the future is `TraceBlockFromFuture`'s business.
     #[test]
-    fn forge_catch_up_gate_skips_boot_when_peer_has_chain_and_we_have_origin() {
-        let stability = dugite_consensus::stability_window_slots(10, 0.2); // local-devnet
-                                                                           // dbp empty (tip_slot=0), peer (cbp via relay) at slot 5: must skip.
-        assert!(super::should_skip_forge_for_catch_up(
-            0, // tip_slot — our chain is at Origin
-            5, // peer_tip — peer has 5 slots of chain
-            7, // wall_clock_slot — we're at slot 7
-            stability,
-        ));
-        // Even a 1-slot peer chain must trigger skip.
-        assert!(super::should_skip_forge_for_catch_up(
-            0, 1, // bare minimum peer chain
-            10, stability,
-        ));
-    }
-
-    /// Bug G regression (2026-05-16): the boot guard does NOT fire on a
-    /// genuinely empty network where peer_tip is also 0.  Both BPs start
-    /// from Origin and resolve via Praos VRF tiebreaker (slot battle).
-    #[test]
-    fn forge_catch_up_gate_does_not_skip_boot_when_both_empty() {
+    fn forge_catch_up_gate_passes_at_or_past_the_wall_clock() {
         let stability = dugite_consensus::stability_window_slots(10, 0.2);
         assert!(!super::should_skip_forge_for_catch_up(
-            0, // tip_slot
-            0, // peer_tip (no peer chain)
-            3, // wall_clock_slot small
-            stability,
+            Some(100),
+            100,
+            stability
         ));
+        assert!(!super::should_skip_forge_for_catch_up(
+            Some(105),
+            100,
+            stability
+        ));
+        // A fresh devnet: Origin, a few slots after system start.
+        assert!(!super::should_skip_forge_for_catch_up(None, 3, stability));
     }
 
-    /// Catch-up gate: before any ChainSync intersection (`peer_tip == 0`)
-    /// fall back to wall clock so a fresh-boot, behind-tip BP still skips.
-    /// Without this fallback, the gate would let the first second of forge
-    /// attempts pass through during boot.
+    /// "At tip" for the block-apply switches: the block's slot is in its own
+    /// forecast range of the wall clock. No wall-clock slot (past the era
+    /// history's horizon) is NOT at tip, as Haskell's `realDurationUntilTooOld`
+    /// answers `Already` on `PastHorizon` (`Node/GSM.hs:496`).
     #[test]
-    fn forge_catch_up_gate_falls_back_to_wall_clock_when_no_peer_tip() {
-        let stability = dugite_consensus::stability_window_slots(2160, 0.05);
-        // tip at origin, wall clock at preprod-tip — must skip.
-        assert!(super::should_skip_forge_for_catch_up(
-            0,
-            0, // no peer tip yet
-            122_000_000,
-            stability,
-        ));
-        // tip near wall clock, no peer info — must pass (rare but valid:
-        // e.g. running on an isolated/offline relay).
-        assert!(!super::should_skip_forge_for_catch_up(
-            122_000_000 - 100,
-            0,
-            122_000_000,
-            stability,
-        ));
+    fn own_tip_is_current_is_judged_against_the_wall_clock() {
+        let stability = dugite_consensus::stability_window_slots(40, 0.5);
+        assert_eq!(stability, 240);
+        assert!(super::own_tip_is_current(807, Some(816), stability));
+        assert!(super::own_tip_is_current(807, Some(807 + 240), stability));
+        assert!(!super::own_tip_is_current(807, Some(807 + 241), stability));
+        assert!(!super::own_tip_is_current(807, None, stability));
     }
 
     /// stability_window_slots(k=2160, f=0.05) must equal 129 600.
