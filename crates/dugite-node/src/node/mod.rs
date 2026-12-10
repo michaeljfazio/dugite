@@ -13617,6 +13617,8 @@ mod ledger_behind_watchdog_tests;
 #[cfg(test)]
 mod ledger_seq_undo_tests;
 #[cfg(test)]
+mod mempool_chain_tests;
+#[cfg(test)]
 mod opcert_startup_tests;
 #[cfg(test)]
 mod restart_rollback_tests;

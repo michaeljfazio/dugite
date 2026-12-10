@@ -19,15 +19,6 @@ use tracing::{debug, info, trace, warn};
 /// An adversary cycling add/evict at full mempool rate cannot push past this cap.
 const ORDER_DEQUE_MAX: usize = 4 * 16_384; // 65 536 entries
 
-/// Maximum chain depth for dependent transactions admitted via the virtual UTxO
-/// set.  Admitting a tx whose parent chain already reaches this depth is
-/// rejected at admission time, preventing adversarial O(N²) cascade eviction.
-///
-/// Haskell cardano-node does not admit chained (dependent) txs at all; we allow
-/// a small fixed depth to support wallet workflows while bounding worst-case
-/// cascade cost to `VIRTUAL_CHAIN_MAX_DEPTH * O(log N)`.
-const VIRTUAL_CHAIN_MAX_DEPTH: usize = 5;
-
 /// Configuration for the mempool
 #[derive(Debug, Clone)]
 pub struct MempoolConfig {
@@ -285,10 +276,6 @@ pub enum MempoolError {
     /// `claimed_by` is the hash of the tx that holds the conflicting input.
     #[error("Input conflict: input already claimed by mempool tx {claimed_by}")]
     InputConflict { claimed_by: TransactionHash },
-    /// Rejected because the virtual (chained) dependency chain exceeds the
-    /// admission depth limit.  Prevents adversarial O(N²) cascade eviction.
-    #[error("Virtual chain too deep: depth {depth} exceeds max {max}")]
-    VirtualChainTooDeep { depth: usize, max: usize },
 }
 
 /// Result of adding a transaction
@@ -503,10 +490,22 @@ impl Mempool {
         // UTxO set.  If so, record this tx as a child of that parent so that
         // cascading removal works correctly when the parent is removed.
         //
-        // G7: also enforce VIRTUAL_CHAIN_MAX_DEPTH — reject txs that would
-        // extend a virtual chain beyond the cap so that cascade eviction cost
-        // stays bounded at O(VIRTUAL_CHAIN_MAX_DEPTH * log N).  Haskell does
-        // not admit chained txs at all; our cap is a safe middle ground.
+        // A chain of any depth is admitted. Haskell validates each new tx
+        // against `isLedgerState`, the ledger with every mempool tx already
+        // applied (ouroboros-consensus 5.4.0.1 `Mempool/Impl/Common.hs`
+        // L137-143, `validateNewTransaction` L383-399), and bounds the pool by
+        // its capacity alone (`Mempool/Update.hs` L423-425); there is no depth
+        // limit. A depth cap here refused valid txs Haskell admits.
+        //
+        // Cost: recording the edge is O(1) here. Removing a parent walks its
+        // descendants once each (`remove_tx_inner`), so a cascade is
+        // O(descendants) <= O(pool size), and `max_transactions` bounds the
+        // pool. The post-block revalidation (`revalidate_all`) checks each tx
+        // once, so it is O(pool) however the txs are chained. Haskell pays
+        // more for the same events: `removeTxsEvenIfValid` and every sync
+        // reapply the WHOLE pool (`revalidateTxsFor`). A chain filling the
+        // pool is timed on every one of these paths in
+        // `tests/chain_admission.rs`.
         //
         // Note: `claimed_inputs` was populated just above for this tx's own
         // inputs.  We use `virtual_utxo` as the authoritative lookup because
@@ -524,35 +523,12 @@ impl Mempool {
                     // Guard against a tx referencing its own hash (impossible
                     // in practice but defensive).
                     if parent_hash != tx_hash {
-                        // Walk up the dependency chain to measure depth.
-                        let mut depth = 1usize;
-                        let mut ancestor = parent_hash;
-                        while let Some(grandparents) = dep_map
-                            .iter()
-                            .find_map(|(k, v)| if v.contains(&ancestor) { Some(k) } else { None })
-                            .copied()
-                        {
-                            depth += 1;
-                            if depth >= VIRTUAL_CHAIN_MAX_DEPTH {
-                                // Release inputs we already claimed before returning
-                                for inp in &tx.body.inputs {
-                                    self.claimed_inputs.remove(inp);
-                                }
-                                self.tx_count.fetch_sub(1, Ordering::Relaxed);
-                                warn!(
-                                    hash = %tx_hash.to_hex(),
-                                    depth,
-                                    max = VIRTUAL_CHAIN_MAX_DEPTH,
-                                    "Mempool: rejecting tx — virtual chain depth limit exceeded"
-                                );
-                                return Err(MempoolError::VirtualChainTooDeep {
-                                    depth,
-                                    max: VIRTUAL_CHAIN_MAX_DEPTH,
-                                });
-                            }
-                            ancestor = grandparents;
+                        let children = dep_map.entry(parent_hash).or_default();
+                        // One edge per (parent, child), however many of the
+                        // parent's outputs the child spends.
+                        if children.last() != Some(&tx_hash) {
+                            children.push(tx_hash);
                         }
-                        dep_map.entry(parent_hash).or_default().push(tx_hash);
                     }
                 }
             }
@@ -1149,6 +1125,13 @@ impl Mempool {
         let mut total_ex_mem: u64 = 0;
         let mut total_ex_steps: u64 = 0;
         let mut seen = std::collections::HashSet::new();
+        // Txs left out below (refused by `accept`, e.g. TTL expired at the
+        // forge slot). A tx spending one of their
+        // outputs is left out too: its input does not exist without its
+        // parent. Haskell's forge snapshot reapplies the pool at the forge
+        // slot in order (`computeSnapshot`, `Mempool/Impl/Common.hs` L532-551),
+        // which drops such a descendant the same way.
+        let mut left_out: HashSet<TransactionHash> = HashSet::new();
 
         // Take FIFO prefix (oldest first) that fits within block capacity.
         // Skip tombstoned entries and deduplicate (a hash can appear twice
@@ -1163,7 +1146,18 @@ impl Mempool {
             // Clone the entry out so the map shard is not held across `accept`.
             let entry = self.txs.get(tx_hash).map(|e| e.clone());
             if let Some(entry) = entry {
+                if entry
+                    .tx
+                    .body
+                    .inputs
+                    .iter()
+                    .any(|i| left_out.contains(&i.transaction_id))
+                {
+                    left_out.insert(*tx_hash);
+                    continue;
+                }
                 if !accept(&entry.tx) {
+                    left_out.insert(*tx_hash);
                     continue;
                 }
                 if total_size + entry.size_bytes > max_size {
@@ -5214,50 +5208,13 @@ mod tests {
         (tx, hash)
     }
 
-    // ── G7: virtual chain depth cap ─────────────────────────────────────────
+    // ── G7: chained txs, no depth cap (see tests/chain_admission.rs) ───────
 
-    /// Admitting a virtual chain of exactly VIRTUAL_CHAIN_MAX_DEPTH must succeed;
-    /// the (depth+1)th tx in the chain must be rejected.
+    /// Removing the root of a chain cascade-removes every descendant in a
+    /// single remove_tx call, however deep the chain.
     #[test]
-    fn test_virtual_chain_depth_cap() {
-        let mempool = Mempool::new(default_config());
-
-        // Build a chain of VIRTUAL_CHAIN_MAX_DEPTH - 1 txs (all should succeed).
-        let (root_tx, root_hash) = make_tx_with_outputs(&[1_000_000]);
-        mempool.add_tx(root_hash, root_tx, 300).unwrap();
-
-        let mut prev_hash = root_hash;
-        for depth in 1..VIRTUAL_CHAIN_MAX_DEPTH {
-            let child = make_tx_spending_virtual(prev_hash, 0);
-            let child_hash = child.hash;
-            let result = mempool.add_tx(child_hash, child, 300);
-            assert!(
-                result.is_ok(),
-                "depth {depth} should be accepted (max={VIRTUAL_CHAIN_MAX_DEPTH})"
-            );
-            prev_hash = child_hash;
-        }
-
-        // One more should be rejected
-        let too_deep = make_tx_spending_virtual(prev_hash, 0);
-        let too_deep_hash = too_deep.hash;
-        let result = mempool.add_tx(too_deep_hash, too_deep, 300);
-        assert!(
-            matches!(result, Err(MempoolError::VirtualChainTooDeep { .. })),
-            "tx at depth VIRTUAL_CHAIN_MAX_DEPTH should be rejected"
-        );
-        assert!(
-            !mempool.contains(&too_deep_hash),
-            "rejected tx should not appear in the mempool"
-        );
-    }
-
-    /// G7: cascade eviction of a depth-5 chain must complete in bounded time.
-    ///
-    /// Builds the maximum-depth chain and removes the root, verifying all
-    /// descendants are cascade-removed in a single remove_tx call.
-    #[test]
-    fn test_cascade_bounded_depth() {
+    fn test_cascade_removes_a_deep_chain() {
+        const DEPTH: usize = 12;
         let mempool = Mempool::new(default_config());
 
         let (root_tx, root_hash) = make_tx_with_outputs(&[1_000_000]);
@@ -5265,7 +5222,7 @@ mod tests {
 
         let mut prev_hash = root_hash;
         let mut chain_hashes = vec![root_hash];
-        for _ in 1..VIRTUAL_CHAIN_MAX_DEPTH {
+        for _ in 1..DEPTH {
             let child = make_tx_spending_virtual(prev_hash, 0);
             let child_hash = child.hash;
             mempool.add_tx(child_hash, child, 300).unwrap();
@@ -5273,14 +5230,14 @@ mod tests {
             chain_hashes.push(child_hash);
         }
 
-        assert_eq!(mempool.len(), VIRTUAL_CHAIN_MAX_DEPTH);
+        assert_eq!(mempool.len(), DEPTH);
 
         mempool.remove_tx(&root_hash);
 
         assert_eq!(
             mempool.len(),
             0,
-            "all {VIRTUAL_CHAIN_MAX_DEPTH} descendants should be cascade-removed"
+            "all {DEPTH} chained txs should be cascade-removed"
         );
         for h in &chain_hashes {
             assert!(
