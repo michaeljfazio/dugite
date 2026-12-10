@@ -3,7 +3,9 @@
 use std::sync::Arc;
 use tracing::debug;
 
-use super::types::{NodeStateSnapshot, QueryResult, UtxoQueryProvider};
+use super::types::{
+    NodeStateSnapshot, QueryResult, ShelleyBasedEra, UtxoQueryProvider, UtxoSnapshot,
+};
 use dugite_network::UtxoViewPoint;
 
 /// Handle GetUTxOByAddress (tag 6).
@@ -81,9 +83,56 @@ pub(crate) fn handle_utxo_by_address(
                  entries); narrow the set of addresses"
             ));
         }
-        QueryResult::UtxoByAddress(all_utxos)
+        utxo_reply(state, all_utxos, "GetUTxOByAddress")
     } else {
-        QueryResult::UtxoByAddress(vec![])
+        utxo_reply(state, vec![], "GetUTxOByAddress")
+    }
+}
+
+/// A UTxO reply, `UTxO era`, in the era of the ledger that answers it.
+///
+/// Each output is written as that era's `TxOut` (see `encoding::encode_utxo_output`), so an
+/// output carrying something its era's `TxOut` has no field for cannot be written at all.
+/// Such an output can only come from a corrupt or mis-tagged ledger; it is refused, neither
+/// written without the field nor written in a later era's shape.
+fn utxo_reply(state: &NodeStateSnapshot, utxos: Vec<UtxoSnapshot>, query: &str) -> QueryResult {
+    let Some(era) = ShelleyBasedEra::from_hfc_index(state.era) else {
+        return QueryResult::Error(format!("{query}: no Shelley-based era {}", state.era));
+    };
+    for utxo in &utxos {
+        if let Some(field) = field_outside_era(era, utxo) {
+            return QueryResult::Error(format!(
+                "{query}: output {}#{} carries {field}, which a {era:?} TxOut cannot hold",
+                hex::encode(&utxo.tx_hash),
+                utxo.output_index
+            ));
+        }
+    }
+    QueryResult::UtxoByAddress(utxos, era)
+}
+
+/// The first field of `utxo` that `era`'s `TxOut` does not have, if any.
+///
+/// cardano-ledger rev 95b369053fd3: `ShelleyTxOut` (Shelley, Allegra, Mary) is
+/// `TxOutCompact addr value` (`Shelley/TxOut.hs` L153-157), and Shelley's and Allegra's
+/// `Value` is `Coin`; `AlonzoTxOut` adds only a datum hash (`Alonzo/TxOut.hs` L378-388);
+/// the inline datum and the reference script arrive with `BabbageTxOut`
+/// (`Babbage/TxOut.hs` L514-519).
+pub(crate) fn field_outside_era(era: ShelleyBasedEra, utxo: &UtxoSnapshot) -> Option<&'static str> {
+    use ShelleyBasedEra::*;
+    let coin_only = matches!(era, Shelley | Allegra);
+    let no_datum_hash = matches!(era, Shelley | Allegra | Mary);
+    let pre_babbage = matches!(era, Shelley | Allegra | Mary | Alonzo);
+    if coin_only && !utxo.multi_asset.is_empty() {
+        Some("a multi-asset value")
+    } else if no_datum_hash && utxo.datum_hash.is_some() {
+        Some("a datum hash")
+    } else if pre_babbage && utxo.inline_datum.is_some() {
+        Some("an inline datum")
+    } else if pre_babbage && utxo.script_ref.is_some() {
+        Some("a reference script")
+    } else {
+        None
     }
 }
 
@@ -164,9 +213,9 @@ pub(crate) fn handle_utxo_whole(
                 MAX_UTXO_QUERY_ENTRIES,
             ));
         }
-        QueryResult::UtxoByAddress(entries)
+        utxo_reply(state, entries, "GetUTxOWhole")
     } else {
-        QueryResult::UtxoByAddress(vec![])
+        utxo_reply(state, vec![], "GetUTxOWhole")
     }
 }
 
@@ -204,11 +253,11 @@ pub(crate) fn handle_utxo_by_txin(
     if let Some(provider) = utxo_provider {
         let at = acquired_point(state);
         match provider.utxos_by_tx_inputs(&inputs, &at) {
-            Some(found) => QueryResult::UtxoByAddress(found),
+            Some(found) => utxo_reply(state, found, "GetUTxOByTxIn"),
             None => unpinnable("GetUTxOByTxIn", &at),
         }
     } else {
-        QueryResult::UtxoByAddress(vec![])
+        utxo_reply(state, vec![], "GetUTxOByTxIn")
     }
 }
 
@@ -357,13 +406,15 @@ mod tests {
 
         let mut dec = minicbor::Decoder::new(&encoded);
         match handle_utxo_by_address(&old, &provider, &mut dec) {
-            QueryResult::UtxoByAddress(u) => assert_eq!(u.len(), 1, "unspent at the older point"),
+            QueryResult::UtxoByAddress(u, _) => {
+                assert_eq!(u.len(), 1, "unspent at the older point")
+            }
             other => panic!("expected UtxoByAddress, got {other:?}"),
         }
 
         let mut dec = minicbor::Decoder::new(&encoded);
         match handle_utxo_by_address(&new, &provider, &mut dec) {
-            QueryResult::UtxoByAddress(u) => assert!(u.is_empty(), "spent by the newer point"),
+            QueryResult::UtxoByAddress(u, _) => assert!(u.is_empty(), "spent by the newer point"),
             other => panic!("expected UtxoByAddress, got {other:?}"),
         }
     }
@@ -411,7 +462,7 @@ mod tests {
         let state = super::super::types::NodeStateSnapshot::default();
         let result = handle_utxo_by_address(&state, &provider, &mut dec);
         match result {
-            QueryResult::UtxoByAddress(utxos) => {
+            QueryResult::UtxoByAddress(utxos, _) => {
                 assert_eq!(utxos.len(), 1);
                 assert_eq!(utxos[0].lovelace, 5_000_000);
             }
@@ -438,7 +489,7 @@ mod tests {
         let state = super::super::types::NodeStateSnapshot::default();
         let result = handle_utxo_by_address(&state, &provider, &mut minicbor::Decoder::new(&buf));
         match result {
-            QueryResult::UtxoByAddress(utxos) => assert_eq!(utxos.len(), 2),
+            QueryResult::UtxoByAddress(utxos, _) => assert_eq!(utxos.len(), 2),
             _ => panic!("Expected UtxoByAddress"),
         }
     }
@@ -525,7 +576,7 @@ mod tests {
             _ => panic!("over the bound must be refused"),
         }
         match ask(MAX_UTXO_QUERY_ENTRIES) {
-            QueryResult::UtxoByAddress(u) => assert_eq!(u.len(), MAX_UTXO_QUERY_ENTRIES),
+            QueryResult::UtxoByAddress(u, _) => assert_eq!(u.len(), MAX_UTXO_QUERY_ENTRIES),
             _ => panic!("exactly the bound is answered"),
         }
     }
@@ -550,7 +601,7 @@ mod tests {
         let state = super::super::types::NodeStateSnapshot::default();
         let result = handle_utxo_by_address(&state, &provider, &mut dec);
         match result {
-            QueryResult::UtxoByAddress(utxos) => {
+            QueryResult::UtxoByAddress(utxos, _) => {
                 assert_eq!(utxos.len(), 2);
             }
             _ => panic!("Expected UtxoByAddress"),
@@ -567,7 +618,7 @@ mod tests {
         let state = super::super::types::NodeStateSnapshot::default();
         let result = handle_utxo_by_address(&state, &None, &mut dec);
         match result {
-            QueryResult::UtxoByAddress(utxos) => assert!(utxos.is_empty()),
+            QueryResult::UtxoByAddress(utxos, _) => assert!(utxos.is_empty()),
             _ => panic!("Expected UtxoByAddress"),
         }
     }
@@ -583,7 +634,7 @@ mod tests {
         let state = super::super::types::NodeStateSnapshot::default();
         let result = handle_utxo_by_address(&state, &provider, &mut dec);
         match result {
-            QueryResult::UtxoByAddress(utxos) => assert!(utxos.is_empty()),
+            QueryResult::UtxoByAddress(utxos, _) => assert!(utxos.is_empty()),
             _ => panic!("Expected UtxoByAddress"),
         }
     }
@@ -592,7 +643,7 @@ mod tests {
     fn test_utxo_whole_no_provider() {
         let result = handle_utxo_whole(&super::super::types::NodeStateSnapshot::default(), &None);
         match result {
-            QueryResult::UtxoByAddress(utxos) => assert!(utxos.is_empty()),
+            QueryResult::UtxoByAddress(utxos, _) => assert!(utxos.is_empty()),
             _ => panic!("Expected UtxoByAddress"),
         }
     }
@@ -608,7 +659,7 @@ mod tests {
             &provider,
         );
         match result {
-            QueryResult::UtxoByAddress(utxos) => {
+            QueryResult::UtxoByAddress(utxos, _) => {
                 assert_eq!(utxos.len(), 2);
             }
             _ => panic!("Expected UtxoByAddress"),
@@ -623,7 +674,7 @@ mod tests {
             &provider,
         );
         match result {
-            QueryResult::UtxoByAddress(utxos) => assert!(utxos.is_empty()),
+            QueryResult::UtxoByAddress(utxos, _) => assert!(utxos.is_empty()),
             _ => panic!("Expected UtxoByAddress"),
         }
     }
@@ -646,7 +697,7 @@ mod tests {
             &provider,
         );
         match result {
-            QueryResult::UtxoByAddress(entries) => {
+            QueryResult::UtxoByAddress(entries, _) => {
                 assert_eq!(entries.len(), MAX_UTXO_QUERY_ENTRIES);
             }
             QueryResult::Error(msg) => panic!("Expected success at limit, got error: {msg}"),
@@ -680,7 +731,7 @@ mod tests {
                     "Error must not expose internal formatting: {msg}"
                 );
             }
-            QueryResult::UtxoByAddress(_) => {
+            QueryResult::UtxoByAddress(_, _) => {
                 panic!("Expected Error for oversized UTxO set, got UtxoByAddress")
             }
             _ => panic!("Expected Error variant"),
@@ -709,7 +760,7 @@ mod tests {
             &mut dec,
         );
         match result {
-            QueryResult::UtxoByAddress(utxos) => {
+            QueryResult::UtxoByAddress(utxos, _) => {
                 assert_eq!(utxos.len(), 1);
                 assert_eq!(utxos[0].tx_hash, tx_hash);
             }
@@ -729,7 +780,7 @@ mod tests {
             &mut dec,
         );
         match result {
-            QueryResult::UtxoByAddress(utxos) => assert!(utxos.is_empty()),
+            QueryResult::UtxoByAddress(utxos, _) => assert!(utxos.is_empty()),
             _ => panic!("Expected UtxoByAddress"),
         }
     }
@@ -757,7 +808,7 @@ mod tests {
             &mut dec,
         );
         match result {
-            QueryResult::UtxoByAddress(utxos) => assert!(utxos.is_empty()),
+            QueryResult::UtxoByAddress(utxos, _) => assert!(utxos.is_empty()),
             _ => panic!("Expected UtxoByAddress"),
         }
     }
@@ -788,7 +839,7 @@ mod tests {
             &mut dec,
         );
         match result {
-            QueryResult::UtxoByAddress(utxos) => {
+            QueryResult::UtxoByAddress(utxos, _) => {
                 assert_eq!(utxos.len(), 2);
             }
             _ => panic!("Expected UtxoByAddress"),

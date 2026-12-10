@@ -201,6 +201,8 @@ struct SubmitMock {
     resident: HashSet<[u8; 32]>,
     /// `Some(items)` → `mempool_snapshot` succeeds; `None` → `Internal`.
     snapshot: Option<Vec<RawTx>>,
+    /// The ledger era `current_era` reports.
+    era: Era,
     recorded: Mutex<Recorded>,
 }
 
@@ -216,6 +218,7 @@ impl SubmitMock {
             },
             resident: HashSet::new(),
             snapshot: Some(Vec::new()),
+            era: Era::Conway,
             recorded: Mutex::new(Recorded::default()),
         }
     }
@@ -270,6 +273,9 @@ impl LedgerContext for SubmitMock {
         _: Option<&[u8]>,
     ) -> Result<Vec<UtxoSnapshot>, RpcError> {
         Err(RpcError::Unimplemented(""))
+    }
+    async fn current_era(&self) -> Result<Era, RpcError> {
+        Ok(self.era)
     }
     async fn params_at_tip(&self) -> Result<ParamsView, RpcError> {
         Err(RpcError::Unimplemented(""))
@@ -431,11 +437,15 @@ async fn submit_tx_accepted_returns_hash_and_forwards_conway_era_and_bytes() {
         .into_inner();
     assert_eq!(resp.r#ref, vec![0x5A; 32], "ref must be the accepted hash");
 
-    // The service must forward the raw bytes verbatim under the Conway
-    // era id (6) — the documented default until explicit era hints land.
+    // The service must forward the raw bytes verbatim under the ledger's
+    // era id — Conway (6) for this mock; other eras are covered by
+    // `submit_and_eval_follow_the_ledger_era_not_conway`.
     let submits = mock.submits();
     assert_eq!(submits.len(), 1);
-    assert_eq!(submits[0].0, 6, "SubmitTx must claim Conway era id 6");
+    assert_eq!(
+        submits[0].0, 6,
+        "SubmitTx must claim the Conway ledger's era id 6"
+    );
     assert_eq!(submits[0].1, tx_bytes, "raw tx bytes must pass unmodified");
     server.stop().await;
 }
@@ -1292,4 +1302,63 @@ async fn wait_for_tx_alpha_streams_mempool_stage() {
     assert_eq!(msg.stage, Stage::Mempool as i32);
     drop(stream);
     server.stop().await;
+}
+
+// ─── Era of an untagged tx ───────────────────────────────────────────────
+
+/// `SubmitTx` / `EvalTx` (v1alpha and v1beta) hand the node the ledger's era, not
+/// Conway's: utxorpc's raw tx bytes carry no era tag, so the service tags them with the
+/// era the node's mempool validates in, as an N2C client tags its `GenTx` with the era
+/// `GetCurrentEra` reports. A Babbage ledger used to be handed Conway (6) for every tx.
+#[tokio::test]
+async fn submit_and_eval_follow_the_ledger_era_not_conway() {
+    use dugite_rpc::proto::v1alpha::submit::submit_service_client::SubmitServiceClient as AlphaClient;
+    use dugite_rpc::proto::v1beta::submit::submit_service_client::SubmitServiceClient as BetaClient;
+
+    for era in [Era::Shelley, Era::Mary, Era::Alonzo, Era::Babbage] {
+        let mut mock = SubmitMock::accepting([0x5B; 32]);
+        mock.era = era;
+        let mock = Arc::new(mock);
+        let server = TestServer::start(mock.clone()).await;
+
+        let mut beta = BetaClient::new(server.channel().await);
+        beta.submit_tx(dugite_rpc::proto::v1beta::submit::SubmitTxRequest {
+            tx: Some(beta_raw_tx(vec![0x01])),
+        })
+        .await
+        .unwrap();
+        beta.eval_tx(dugite_rpc::proto::v1beta::submit::EvalTxRequest {
+            tx: Some(beta_raw_tx(vec![0x02])),
+        })
+        .await
+        .unwrap();
+        let mut alpha = AlphaClient::new(server.channel().await);
+        alpha
+            .submit_tx(dugite_rpc::proto::v1alpha::submit::SubmitTxRequest {
+                tx: Some(alpha_raw_tx(vec![0x03])),
+            })
+            .await
+            .unwrap();
+        alpha
+            .eval_tx(dugite_rpc::proto::v1alpha::submit::EvalTxRequest {
+                tx: Some(alpha_raw_tx(vec![0x04])),
+            })
+            .await
+            .unwrap();
+
+        let id = era.to_era_index() as u16;
+        let submits: Vec<u16> = mock.submits().iter().map(|(e, _)| *e).collect();
+        let evals: Vec<u16> = mock.evals().iter().map(|(e, _)| *e).collect();
+        assert_eq!(
+            submits,
+            vec![id, id],
+            "{era}: SubmitTx must claim the ledger era"
+        );
+        assert_eq!(
+            evals,
+            vec![id, id],
+            "{era}: EvalTx must claim the ledger era"
+        );
+        server.stop().await;
+    }
 }

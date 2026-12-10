@@ -36,7 +36,7 @@ pub use types::{
     LedgerAccountEntry, LedgerPeerEntry, LedgerStakePoolState, LedgerStateDetail,
     MultiAssetSnapshot, NodeStateSnapshot, NonMyopicKey, NonMyopicRewardEntry, PoolParamsSnapshot,
     PoolRewardInfo, PoolSnapshotEntry, PoolStakeSnapshotEntry, ProposalSnapshot,
-    ProtocolParamsSnapshot, QueryResult, RelaySnapshot, RewardParamsSnapshot,
+    ProtocolParamsSnapshot, QueryResult, RelaySnapshot, RewardParamsSnapshot, ShelleyBasedEra,
     ShelleyPParamsSnapshot, SnapshotStakeData, StakeAddressSnapshot, StakeDelegDepositEntry,
     StakePoolSnapshot, StakeSnapshotsResult, UtxoQueryProvider, UtxoSnapshot, VoteDelegateeEntry,
 };
@@ -445,24 +445,42 @@ impl QueryHandler {
         QueryResult::EraStart(start)
     }
 
-    /// Handle GetCBOR (tag 9) — wraps an inner query and returns its result as raw CBOR bytes.
-    /// Wire format: tag(24) <cbor_bytes>
+    /// Handle GetCBOR (tag 9): answer the inner query and return its result as
+    /// CBOR-in-CBOR, `tag(24) bstr(result)`.
+    ///
+    /// The inner query is a whole Shelley query, decoded by `decodeShelleyQuery` itself
+    /// (ouroboros-consensus release-5.4.0.1 `Shelley/Ledger/Query.hs` L846,
+    /// `(2, 9) -> (\(SomeBlockQuery q) -> SomeBlockQuery (GetCBOR q)) <$> decodeShelleyQuery`),
+    /// which starts with `decodeListLen` and `decodeWord8` (L816-817). An inner query that
+    /// is not a definite array, or whose tag is not a `Word8`, is a decoding failure and
+    /// ends the mini-protocol; it is not answered as query 999. A failed inner query is a
+    /// failure of the whole query, not a successful reply wrapping an error.
     fn handle_get_cbor(&self, decoder: &mut minicbor::Decoder<'_>) -> QueryResult {
         debug!("Query: GetCBOR");
-        // The argument is the inner query to execute
-        // Parse inner query tag
-        let inner_result = match decoder.array() {
-            Ok(_) => {
-                let inner_tag = decoder.u32().unwrap_or(999);
-                self.handle_shelley_query(inner_tag, decoder)
+        match decoder.array() {
+            Ok(Some(len)) if len >= 1 => {}
+            Ok(Some(_)) => return QueryResult::Error("GetCBOR: empty inner query array".into()),
+            Ok(None) => {
+                return QueryResult::Error(
+                    "GetCBOR: indefinite-length inner query (decodeListLen needs a definite one)"
+                        .into(),
+                )
             }
-            Err(_) => {
-                let inner_tag = decoder.u32().unwrap_or(999);
-                self.handle_shelley_query(inner_tag, decoder)
+            Err(e) => {
+                return QueryResult::Error(format!("GetCBOR: inner query is not an array: {e}"))
+            }
+        }
+        let inner_tag = match decoder.u8() {
+            Ok(tag) => tag,
+            Err(e) => {
+                return QueryResult::Error(format!("GetCBOR: inner query tag is not a word8: {e}"))
             }
         };
-        // Wrap the result to be encoded as CBOR-in-CBOR (tag 24)
-        QueryResult::WrappedCbor(Box::new(inner_result))
+        match self.handle_shelley_query(u32::from(inner_tag), decoder) {
+            QueryResult::Error(reason) => QueryResult::Error(format!("GetCBOR: {reason}")),
+            // Wrapped as CBOR-in-CBOR (tag 24) by the encoder.
+            inner => QueryResult::WrappedCbor(Box::new(inner)),
+        }
     }
 
     /// Answer a `QueryHardFork`: `[2, [sub]]` after the `array(2)` header.
@@ -1163,7 +1181,7 @@ mod tests {
         });
 
         match query(&handler, 3) {
-            QueryResult::ProtocolParams(params) => {
+            QueryResult::ProtocolParams(params, _) => {
                 assert_eq!(params.min_fee_a, 44);
                 assert_eq!(params.min_fee_b, 155381);
             }
@@ -1338,7 +1356,7 @@ mod tests {
         let addr_bytes = vec![0x01; 57]; // fake address bytes
         let mut decoder = minicbor::Decoder::new(&addr_bytes);
         match handler.handle_shelley_query(6, &mut decoder) {
-            QueryResult::UtxoByAddress(utxos) => {
+            QueryResult::UtxoByAddress(utxos, _) => {
                 assert!(utxos.is_empty());
             }
             other => panic!("Expected UtxoByAddress, got {other:?}"),
@@ -1373,7 +1391,7 @@ mod tests {
         let addr_bytes = vec![0x01; 57];
         let mut decoder = minicbor::Decoder::new(&addr_bytes);
         match handler.handle_shelley_query(6, &mut decoder) {
-            QueryResult::UtxoByAddress(utxos) => {
+            QueryResult::UtxoByAddress(utxos, _) => {
                 assert_eq!(utxos.len(), 1);
                 assert_eq!(utxos[0].lovelace, 5_000_000);
                 assert_eq!(utxos[0].tx_hash, vec![0xaa; 32]);

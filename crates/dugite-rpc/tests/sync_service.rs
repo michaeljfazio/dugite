@@ -163,6 +163,9 @@ impl LedgerContext for SyncMock {
     ) -> Result<Vec<UtxoSnapshot>, RpcError> {
         Err(RpcError::Unimplemented(""))
     }
+    async fn current_era(&self) -> Result<Era, RpcError> {
+        Ok(Era::Conway)
+    }
     async fn params_at_tip(&self) -> Result<ParamsView, RpcError> {
         Err(RpcError::Unimplemented(""))
     }

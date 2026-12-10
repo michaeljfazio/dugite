@@ -7,7 +7,8 @@
 
 use crate::node::n2c_query::types::{
     DRepDelegationGroup, DRepKey, GovActionId, ProposalSnapshot, ProtocolParamsSnapshot,
-    QueryResult, RelaySnapshot, ShelleyPParamsSnapshot, SnapshotStakeData, UtxoSnapshot,
+    QueryResult, RelaySnapshot, ShelleyBasedEra, ShelleyPParamsSnapshot, SnapshotStakeData,
+    UtxoSnapshot,
 };
 use dugite_primitives::transaction::GovAction;
 
@@ -208,8 +209,8 @@ pub(crate) fn encode_query_result_value(
                 enc.bytes(hash).ok();
             }
         }
-        QueryResult::ProtocolParams(pp) => {
-            encode_protocol_params_cbor(enc, pp);
+        QueryResult::ProtocolParams(pp, era) => {
+            encode_era_pparams(enc, *era, pp);
         }
         QueryResult::StakeDistribution(pools) => {
             // Wire format: Map<pool_hash(28), IndividualPoolStake>
@@ -244,8 +245,8 @@ pub(crate) fn encode_query_result_value(
         QueryResult::CommitteeState(committee, next_committee, filter) => {
             encode_committee_state(enc, committee, next_committee, filter);
         }
-        QueryResult::UtxoByAddress(utxos) => {
-            encode_utxo_by_address(enc, utxos);
+        QueryResult::UtxoByAddress(utxos, era) => {
+            encode_utxo_by_address(enc, *era, utxos);
         }
         QueryResult::StakeAddressInfo(addrs) => {
             encode_stake_address_info(enc, addrs);
@@ -604,8 +605,24 @@ pub(crate) fn encode_query_result_value(
 
 // ─── UTxO encoding ───────────────────────────────────────────────────────────
 
-/// Encode a UTxO output the way Haskell's `EncCBOR (BabbageTxOut era)` does
-/// (cardano-ledger f649f975 `eras/babbage/impl/src/Cardano/Ledger/Babbage/TxOut.hs:501-506`):
+/// Encode a UTxO output as the `TxOut` of `era`, the era of the ledger answering the query
+/// (`GetUTxOByAddress{} -> toCBOR`, ouroboros-consensus release-5.4.0.1
+/// `Shelley/Ledger/Query.hs` L903-904, L912). cardano-ledger rev 95b369053fd3:
+///
+/// * Shelley, Allegra, Mary, `EncCBOR (ShelleyTxOut era)` (`Shelley/TxOut.hs` L153-157):
+///   `encodeListLen 2 <> encCBOR addr <> encCBOR coin`, always `[address, value]`; the
+///   value is a bare `Coin` in Shelley and Allegra and a `MaryValue` in Mary.
+/// * Alonzo, `EncCBOR (AlonzoTxOut era)` (`Alonzo/TxOut.hs` L378-388): `TxOutCompact` is
+///   `[address, value]` and `TxOutCompactDH` is `[address, value, datum_hash]`; Alonzo has
+///   no map form.
+/// * Babbage and later, as below.
+///
+/// An output with a field its era's `TxOut` lacks never reaches here: `utxo::utxo_reply`
+/// refuses the whole reply first.
+///
+/// Babbage and later, Haskell's `EncCBOR (BabbageTxOut era)`
+/// (cardano-ledger rev 95b369053fd3 `eras/babbage/impl/src/Cardano/Ledger/Babbage/TxOut.hs`
+/// L514-519):
 ///
 /// * no datum and no reference script: `[address, value]`;
 /// * a datum hash and no reference script: `[address, value, datum_hash]`;
@@ -620,7 +637,38 @@ pub(crate) fn encode_query_result_value(
 /// Value: `coin` (integer) or `[coin, {policy_id -> {asset_name -> quantity}}]`.
 /// Key 3 is `tag(24) bstr(encode_script_ref(sr))`, the Babbage/Conway CDDL
 /// `3 => #6.24(bytes .cbor script)`.
-pub(crate) fn encode_utxo_output(enc: &mut minicbor::Encoder<&mut Vec<u8>>, utxo: &UtxoSnapshot) {
+pub(crate) fn encode_utxo_output(
+    enc: &mut minicbor::Encoder<&mut Vec<u8>>,
+    era: ShelleyBasedEra,
+    utxo: &UtxoSnapshot,
+) {
+    match era {
+        ShelleyBasedEra::Shelley | ShelleyBasedEra::Allegra => {
+            // `TxOutCompact addr coin`: the value is a `Coin`.
+            enc.array(2).ok();
+            enc.bytes(&utxo.address_bytes).ok();
+            enc.u64(utxo.lovelace).ok();
+            return;
+        }
+        ShelleyBasedEra::Mary => {
+            // `TxOutCompact addr value`: the value is a `MaryValue`.
+            enc.array(2).ok();
+            enc.bytes(&utxo.address_bytes).ok();
+            encode_utxo_value(enc, utxo);
+            return;
+        }
+        ShelleyBasedEra::Alonzo => {
+            // `TxOutCompact` / `TxOutCompactDH`.
+            enc.array(2 + utxo.datum_hash.is_some() as u64).ok();
+            enc.bytes(&utxo.address_bytes).ok();
+            encode_utxo_value(enc, utxo);
+            if let Some(ref datum_hash) = utxo.datum_hash {
+                enc.bytes(datum_hash).ok();
+            }
+            return;
+        }
+        ShelleyBasedEra::Babbage | ShelleyBasedEra::Conway | ShelleyBasedEra::Dijkstra => {}
+    }
     let has_script_ref = utxo.script_ref.is_some();
     if !has_script_ref && utxo.inline_datum.is_none() {
         // `TxOutCompact` / `TxOutCompactDH`: a definite array.
@@ -722,7 +770,15 @@ const ENCODE_MAP_DEFINITE_MAX: usize = 23;
 /// `libs/cardano-ledger-binary/src/Cardano/Ledger/Binary/Encoding/EncCBOR.hs:315-316`):
 /// entries in ascending `TxIn` order (`TxId`, then `TxIx`; `TxIn.hs:77-78`), and the
 /// indefinite form above 23 entries.
-fn encode_utxo_by_address(enc: &mut minicbor::Encoder<&mut Vec<u8>>, utxos: &[UtxoSnapshot]) {
+///
+/// `encodeMap` writes the indefinite form above 23 entries from protocol version 2 on
+/// (`Encoder.hs` L391-407), so the map's framing is the same in every Shelley-based era;
+/// only the outputs differ (`encode_utxo_output`).
+fn encode_utxo_by_address(
+    enc: &mut minicbor::Encoder<&mut Vec<u8>>,
+    era: ShelleyBasedEra,
+    utxos: &[UtxoSnapshot],
+) {
     let mut sorted: Vec<&UtxoSnapshot> = utxos.iter().collect();
     sorted.sort_by(|a, b| {
         (a.tx_hash.as_slice(), a.output_index).cmp(&(b.tx_hash.as_slice(), b.output_index))
@@ -741,7 +797,7 @@ fn encode_utxo_by_address(enc: &mut minicbor::Encoder<&mut Vec<u8>>, utxos: &[Ut
 
         // Value: re-encoded, as Haskell re-encodes the stored output; the wire
         // bytes the output arrived in are not what cardano-node answers with.
-        encode_utxo_output(enc, utxo);
+        encode_utxo_output(enc, era, utxo);
     }
     if indefinite {
         enc.end().ok();
@@ -750,35 +806,123 @@ fn encode_utxo_by_address(enc: &mut minicbor::Encoder<&mut Vec<u8>>, utxos: &[Ut
 
 // ─── Protocol parameters encoding ────────────────────────────────────────────
 
-/// Encode protocol parameters as a positional CBOR array(31) per Haskell ConwayPParams.
+/// `GetCurrentPParams`: `PParams era` in the shape of the era that answers.
 ///
-/// The Haskell reference uses `encCBOR` derived from `eraPParams @ConwayEra`
-/// (cardano-ledger eras/conway/impl/src/Cardano/Ledger/Conway/PParams.hs), which
-/// emits one entry per `PParam` lens in the order they are declared in the
-/// `cppHKDLensMap`. The protocolVersion is appended LAST via
-/// `ppGovProtocolVersion` since Conway moved it out of the updatable map.
+/// cardano-ledger rev 95b369053fd3 `libs/cardano-ledger-core/src/Cardano/Ledger/Core/PParams.hs`
+/// L204-209: every era writes its parameters the same way, one positional field per entry of
+/// its own `eraPParams` list,
 ///
-/// V21+ field order (matches cardano-cli 10.15 decoder, see issue #336):
-///   [0] txFeePerByte,    [1] txFeeFixed,      [2] maxBBSize,
-///   [3] maxTxSize,       [4] maxBHSize,       [5] keyDeposit,
-///   [6] poolDeposit,     [7] eMax,            [8] nOpt,
-///   [9] a0,              [10] rho,            [11] tau,
-///   [12] minPoolCost,    [13] coinsPerUTxOByte, [14] costModels,
-///   [15] prices,         [16] maxTxExUnits,   [17] maxBlockExUnits,
-///   [18] maxValSize,     [19] collateralPct,  [20] maxCollateralInputs,
-///   [21] poolVotingThresholds(5),
-///   [22] drepVotingThresholds(10),
-///   [23] committeeMinSize, [24] committeeMaxTermLength,
-///   [25] govActionLifetime, [26] govActionDeposit,
-///   [27] drepDeposit,    [28] drepActivity,
-///   [29] minFeeRefScriptCostPerByte,
-///   [30] protocolVersion = array(2)[major, minor]   (LAST — see oracle)
-pub(crate) fn encode_protocol_params_cbor(
+/// ```haskell
+/// instance EraPParams era => EncCBOR (PParams era) where
+///   encCBOR pp =
+///     encodeListLen (fromIntegral (length (eraPParams @era)))
+///       <> F.foldMap' toEnc (eraPParams @era)
+///     where
+///       toEnc PParam {ppLens} = encCBOR $ pp ^. ppLens
+/// ```
+///
+/// so the arity and the order are the era's `eraPParams`: Shelley, Allegra and Mary share
+/// `shelleyPParams` (17 fields), Alonzo has 24, Babbage 22 and Conway 31. Writing Conway's 31
+/// fields for a pre-Conway ledger made every pre-Conway reply undecodable.
+///
+/// Dijkstra keeps the Conway shape it was written in before; its own `eraPParams` is not
+/// reachable at the protocol versions this node accepts.
+pub(crate) fn encode_era_pparams(
+    enc: &mut minicbor::Encoder<&mut Vec<u8>>,
+    era: ShelleyBasedEra,
+    pp: &ProtocolParamsSnapshot,
+) {
+    match era {
+        ShelleyBasedEra::Shelley | ShelleyBasedEra::Allegra | ShelleyBasedEra::Mary => {
+            encode_shelley_era_pparams(enc, pp)
+        }
+        ShelleyBasedEra::Alonzo => encode_alonzo_pparams(enc, pp),
+        ShelleyBasedEra::Babbage => encode_babbage_pparams(enc, pp),
+        ShelleyBasedEra::Conway | ShelleyBasedEra::Dijkstra => encode_protocol_params_cbor(enc, pp),
+    }
+}
+
+/// Shelley, Allegra and Mary `PParams`: `array(17)`.
+///
+/// cardano-ledger rev 95b369053fd3 `eras/shelley/impl/src/Cardano/Ledger/Shelley/PParams.hs`
+/// L533-551 (`shelleyPParams`, the `eraPParams` of ShelleyEra at L203, of AllegraEra at
+/// `eras/allegra/impl/src/Cardano/Ledger/Allegra/PParams.hs` L43 and of MaryEra at
+/// `eras/mary/impl/src/Cardano/Ledger/Mary/PParams.hs` L50):
+///
+/// ```haskell
+/// shelleyPParams =
+///   [ ppTxFeePerByte, ppTxFeeFixed, ppMaxBBSize, ppMaxTxSize, ppMaxBHSize
+///   , ppKeyDeposit, ppPoolDeposit, ppEMax, ppNOpt, ppA0, ppRho, ppTau
+///   , ppD, ppExtraEntropy, ppProtocolVersion, ppMinUTxOValue, ppMinPoolCost ]
+/// ```
+///
+/// `ProtVer` is one `array(2)` field (`deriving (EncCBOR) via (CBORGroup ProtVer)`,
+/// `BaseTypes.hs` L212-214), not the two flat fields the pre-`eraPParams` encoder wrote.
+fn encode_shelley_era_pparams(
     enc: &mut minicbor::Encoder<&mut Vec<u8>>,
     pp: &ProtocolParamsSnapshot,
 ) {
-    enc.array(31).ok();
+    enc.array(17).ok();
+    encode_pparams_head(enc, pp); // [0]..[11]
+    encode_tagged_rational(enc, pp.d_num, pp.d_den); // [12] d
+    encode_nonce(enc, pp.extra_entropy.as_deref()); // [13] extraEntropy
+    encode_pparams_protocol_version(enc, pp); // [14]
+    enc.u64(pp.min_utxo_value).ok(); // [15] minUTxOValue
+    enc.u64(pp.min_pool_cost).ok(); // [16] minPoolCost
+}
 
+/// Alonzo `PParams`: `array(24)`.
+///
+/// cardano-ledger rev 95b369053fd3 `eras/alonzo/impl/src/Cardano/Ledger/Alonzo/PParams.hs`
+/// L343-368:
+///
+/// ```haskell
+/// eraPParams =
+///   [ ppTxFeePerByte, ppTxFeeFixed, ppMaxBBSize, ppMaxTxSize, ppMaxBHSize
+///   , ppKeyDeposit, ppPoolDeposit, ppEMax, ppNOpt, ppA0, ppRho, ppTau
+///   , ppD, ppExtraEntropy, ppProtocolVersion, ppMinPoolCost, ppCoinsPerUTxOWord
+///   , ppCostModels, ppPrices, ppMaxTxExUnits, ppMaxBlockExUnits, ppMaxValSize
+///   , ppCollateralPercentage, ppMaxCollateralInputs ]
+/// ```
+fn encode_alonzo_pparams(enc: &mut minicbor::Encoder<&mut Vec<u8>>, pp: &ProtocolParamsSnapshot) {
+    enc.array(24).ok();
+    encode_pparams_head(enc, pp); // [0]..[11]
+    encode_tagged_rational(enc, pp.d_num, pp.d_den); // [12] d
+    encode_nonce(enc, pp.extra_entropy.as_deref()); // [13] extraEntropy
+    encode_pparams_protocol_version(enc, pp); // [14]
+    enc.u64(pp.min_pool_cost).ok(); // [15] minPoolCost
+    enc.u64(pp.coins_per_utxo_word).ok(); // [16] coinsPerUTxOWord
+    encode_pparams_plutus(enc, pp); // [17]..[23]
+}
+
+/// Babbage `PParams`: `array(22)`.
+///
+/// cardano-ledger rev 95b369053fd3 `eras/babbage/impl/src/Cardano/Ledger/Babbage/PParams.hs`
+/// L204-227:
+///
+/// ```haskell
+/// eraPParams =
+///   [ ppTxFeePerByte, ppTxFeeFixed, ppMaxBBSize, ppMaxTxSize, ppMaxBHSize
+///   , ppKeyDeposit, ppPoolDeposit, ppEMax, ppNOpt, ppA0, ppRho, ppTau
+///   , ppProtocolVersion, ppMinPoolCost, ppCoinsPerUTxOByte, ppCostModels, ppPrices
+///   , ppMaxTxExUnits, ppMaxBlockExUnits, ppMaxValSize, ppCollateralPercentage
+///   , ppMaxCollateralInputs ]
+/// ```
+///
+/// The first 22 fields of Conway's `eraPParams`, in the same order.
+fn encode_babbage_pparams(enc: &mut minicbor::Encoder<&mut Vec<u8>>, pp: &ProtocolParamsSnapshot) {
+    enc.array(22).ok();
+    encode_pparams_head(enc, pp); // [0]..[11]
+    encode_pparams_protocol_version(enc, pp); // [12]
+    enc.u64(pp.min_pool_cost).ok(); // [13] minPoolCost
+    enc.u64(pp.ada_per_utxo_byte).ok(); // [14] coinsPerUTxOByte
+    encode_pparams_plutus(enc, pp); // [15]..[21]
+}
+
+/// Fields [0]..[11], common to every Shelley-based era's `eraPParams`: `ppTxFeePerByte`,
+/// `ppTxFeeFixed`, `ppMaxBBSize`, `ppMaxTxSize`, `ppMaxBHSize`, `ppKeyDeposit`,
+/// `ppPoolDeposit`, `ppEMax`, `ppNOpt`, `ppA0`, `ppRho`, `ppTau`.
+fn encode_pparams_head(enc: &mut minicbor::Encoder<&mut Vec<u8>>, pp: &ProtocolParamsSnapshot) {
     // [0] txFeePerByte (min_fee_a)
     enc.u64(pp.min_fee_a).ok();
     // [1] txFeeFixed (min_fee_b)
@@ -797,29 +941,46 @@ pub(crate) fn encode_protocol_params_cbor(
     enc.u64(pp.e_max).ok();
     // [8] nOpt
     enc.u64(pp.n_opt).ok();
-
-    // [9] a0 (rational as tag 30)
+    // [9] a0, [10] rho, [11] tau: `BoundedRatio`, `toCBOR (BoundedRatio u) =
+    // Plain.encodeRatioWithTag toCBOR u` (`BaseTypes.hs` L381-385), i.e. tag(30)[n, d].
     encode_tagged_rational(enc, pp.a0_num, pp.a0_den);
-    // [10] rho
     encode_tagged_rational(enc, pp.rho_num, pp.rho_den);
-    // [11] tau
     encode_tagged_rational(enc, pp.tau_num, pp.tau_den);
+}
 
-    // [12] protocolVersion = array(2)[major, minor]
-    // Per Haskell's `eraPParams @ConwayEra`, `ppGovProtocolVersion` sits at
-    // position 12 (between tau and minPoolCost). It is a `HKDNoUpdate`
-    // field — present in PParams but not in PParamsUpdate.
+/// `ppProtocolVersion` / `ppGovProtocolVersion`: `array(2)[major, minor]`
+/// (`deriving (EncCBOR) via (CBORGroup ProtVer)`, `BaseTypes.hs` L212-214, L239-240).
+fn encode_pparams_protocol_version(
+    enc: &mut minicbor::Encoder<&mut Vec<u8>>,
+    pp: &ProtocolParamsSnapshot,
+) {
     enc.array(2).ok();
     enc.u64(pp.protocol_version_major).ok();
     enc.u64(pp.protocol_version_minor).ok();
+}
 
-    // [13] minPoolCost
-    enc.u64(pp.min_pool_cost).ok();
-    // [14] coinsPerUTxOByte (utxoCostPerByte)
-    enc.u64(pp.ada_per_utxo_byte).ok();
+/// `EncCBOR Nonce` (`BaseTypes.hs` L575-577): `NeutralNonce` is `[0]`, `Nonce h` is
+/// `[1, h]`.
+fn encode_nonce(enc: &mut minicbor::Encoder<&mut Vec<u8>>, nonce: Option<&[u8]>) {
+    match nonce {
+        None => {
+            enc.array(1).ok();
+            enc.u8(0).ok();
+        }
+        Some(hash) => {
+            enc.array(2).ok();
+            enc.u8(1).ok();
+            enc.bytes(hash).ok();
+        }
+    }
+}
 
-    // [15] costModels — Haskell `EncCBOR CostModels` = `encCBOR .
-    // flattenCostModels`, a CBOR map keyed by ascending Word8 language:
+/// The seven Plutus fields Alonzo introduced, in the order every later era keeps them:
+/// `ppCostModels`, `ppPrices`, `ppMaxTxExUnits`, `ppMaxBlockExUnits`, `ppMaxValSize`,
+/// `ppCollateralPercentage`, `ppMaxCollateralInputs`.
+fn encode_pparams_plutus(enc: &mut minicbor::Encoder<&mut Vec<u8>>, pp: &ProtocolParamsSnapshot) {
+    // costModels — Haskell `EncCBOR CostModels` = `encCBOR . flattenCostModels`
+    // (`Plutus/CostModels.hs` L548-549), a CBOR map keyed by ascending Word8 language:
     // {0: [v1], 1: [v2], 2: [v3], 3: [v4], <unknown keys ≥ 4>}.
     {
         let cm_count = pp.cost_models_v1.is_some() as u64
@@ -855,7 +1016,8 @@ pub(crate) fn encode_protocol_params_cbor(
         close_if_indefinite(enc, cm_indef);
     }
 
-    // [16] prices [mem_price, step_price] as tagged rationals
+    // prices [mem_price, step_price] as tagged rationals
+    // (`EncCBOR Prices`, `Plutus/ExUnits.hs` L232-233).
     enc.array(2).ok();
     encode_tagged_rational(enc, pp.execution_costs_mem_num, pp.execution_costs_mem_den);
     encode_tagged_rational(
@@ -864,22 +1026,52 @@ pub(crate) fn encode_protocol_params_cbor(
         pp.execution_costs_step_den,
     );
 
-    // [17] maxTxExUnits [mem, steps]
+    // maxTxExUnits [mem, steps] (`EncCBOR ExUnits`, `Plutus/ExUnits.hs` L205-206)
     enc.array(2).ok();
     enc.u64(pp.max_tx_ex_mem).ok();
     enc.u64(pp.max_tx_ex_steps).ok();
 
-    // [18] maxBlockExUnits [mem, steps]
+    // maxBlockExUnits [mem, steps]
     enc.array(2).ok();
     enc.u64(pp.max_block_ex_mem).ok();
     enc.u64(pp.max_block_ex_steps).ok();
 
-    // [19] maxValSize
+    // maxValSize
     enc.u64(pp.max_val_size).ok();
-    // [20] collateralPercentage
+    // collateralPercentage
     enc.u64(pp.collateral_percentage).ok();
-    // [21] maxCollateralInputs
+    // maxCollateralInputs
     enc.u64(pp.max_collateral_inputs).ok();
+}
+
+/// Conway `PParams`: `array(31)`.
+///
+/// cardano-ledger rev 95b369053fd3 `eras/conway/impl/src/Cardano/Ledger/Conway/PParams.hs`
+/// L863-895 (`eraPParams` of ConwayEra), one entry per `PParam` in this order:
+///   [0] txFeePerByte,    [1] txFeeFixed,      [2] maxBBSize,
+///   [3] maxTxSize,       [4] maxBHSize,       [5] keyDeposit,
+///   [6] poolDeposit,     [7] eMax,            [8] nOpt,
+///   [9] a0,              [10] rho,            [11] tau,
+///   [12] protocolVersion = array(2)[major, minor] (`ppGovProtocolVersion`),
+///   [13] minPoolCost,    [14] coinsPerUTxOByte, [15] costModels,
+///   [16] prices,         [17] maxTxExUnits,   [18] maxBlockExUnits,
+///   [19] maxValSize,     [20] collateralPct,  [21] maxCollateralInputs,
+///   [22] poolVotingThresholds(5),
+///   [23] drepVotingThresholds(10),
+///   [24] committeeMinSize, [25] committeeMaxTermLength,
+///   [26] govActionLifetime, [27] govActionDeposit,
+///   [28] drepDeposit,    [29] drepActivity,
+///   [30] minFeeRefScriptCostPerByte
+pub(crate) fn encode_protocol_params_cbor(
+    enc: &mut minicbor::Encoder<&mut Vec<u8>>,
+    pp: &ProtocolParamsSnapshot,
+) {
+    enc.array(31).ok();
+    encode_pparams_head(enc, pp); // [0]..[11]
+    encode_pparams_protocol_version(enc, pp); // [12]
+    enc.u64(pp.min_pool_cost).ok(); // [13] minPoolCost
+    enc.u64(pp.ada_per_utxo_byte).ok(); // [14] coinsPerUTxOByte
+    encode_pparams_plutus(enc, pp); // [15]..[21]
 
     // [22] poolVotingThresholds (5 tagged rationals)
     enc.array(5).ok();
@@ -7756,7 +7948,7 @@ mod tests {
     ///   82 = array(2), 04 = MsgResult tag, 81 = array(1), a0 = map(0)
     #[test]
     fn test_utxo_empty_wire_format() {
-        let result = QueryResult::UtxoByAddress(vec![]);
+        let result = QueryResult::UtxoByAddress(vec![], ShelleyBasedEra::Conway);
         let encoded = encode_query_result(&result);
 
         // Verify exact bytes: 82 04 81 a0
@@ -7987,7 +8179,7 @@ mod tests {
         pp.cost_models_v1 = None;
         pp.cost_models_v2 = None;
 
-        let result = QueryResult::ProtocolParams(Box::new(pp));
+        let result = QueryResult::ProtocolParams(Box::new(pp), ShelleyBasedEra::Conway);
         let encoded = encode_query_result(&result);
         let payload = strip_wrappers(&encoded);
 
@@ -8112,7 +8304,7 @@ mod tests {
             inline_datum: None,
             script_ref,
         };
-        let result = QueryResult::UtxoByAddress(vec![utxo]);
+        let result = QueryResult::UtxoByAddress(vec![utxo], ShelleyBasedEra::Conway);
         let encoded = encode_query_result(&result);
         // Strip [4, [ map(1) [ [tx_hash, 0] -> output_cbor ] ]]
         // Strip MsgResult + HFC wrapper:
@@ -8143,6 +8335,7 @@ mod tests {
                 let mut enc = minicbor::Encoder::new(&mut buf);
                 encode_utxo_output(
                     &mut enc,
+                    ShelleyBasedEra::Conway,
                     &UtxoSnapshot {
                         tx_hash: vec![0xAA; 32],
                         output_index: 0,
@@ -8360,7 +8553,7 @@ mod tests {
             inline_datum: None,
             script_ref: Some(ScriptRef::PlutusV2(script_bytes)),
         };
-        let result = QueryResult::UtxoByAddress(vec![utxo]);
+        let result = QueryResult::UtxoByAddress(vec![utxo], ShelleyBasedEra::Conway);
         let encoded = encode_query_result(&result);
         let inner = strip_wrappers(&encoded);
 

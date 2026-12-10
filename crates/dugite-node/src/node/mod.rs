@@ -13512,6 +13512,8 @@ mod deferred_phase2_tests;
 #[cfg(test)]
 mod era_history_startup_tests;
 #[cfg(test)]
+mod era_shape_tests;
+#[cfg(test)]
 mod era_tag_tests;
 #[cfg(test)]
 mod forge_era_tests;

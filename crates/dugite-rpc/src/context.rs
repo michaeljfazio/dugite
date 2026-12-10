@@ -321,6 +321,16 @@ pub trait LedgerContext: Send + Sync + 'static {
 
     async fn params_at_tip(&self) -> Result<ParamsView, RpcError>;
 
+    /// The era of the node's ledger: the era its mempool validates a submitted
+    /// transaction in (`EraHistory::current_era` in `dugite-node`, the era an N2C
+    /// client learns through `GetCurrentEra` and tags its `GenTx` with).
+    ///
+    /// utxorpc's `SubmitTx` / `EvalTx` / `ReadTx` carry untagged transaction bytes,
+    /// so the services decode and submit them as this era's transactions. It is not
+    /// the tip BLOCK's era: across a hard fork the ledger is in the new era before
+    /// any block of it exists.
+    async fn current_era(&self) -> Result<Era, RpcError>;
+
     async fn era_history(&self) -> Result<EraHistoryView, RpcError>;
 
     async fn genesis(&self) -> Result<GenesisView, RpcError>;

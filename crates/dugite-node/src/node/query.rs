@@ -1310,7 +1310,12 @@ impl Node {
         let ledger_detail = std::sync::Arc::new(build_ledger_state_detail(&ls));
 
         // Build protocol params snapshot for CBOR encoding
-        let protocol_params = protocol_params_snapshot(&ls.epochs.protocol_params);
+        let mut protocol_params = protocol_params_snapshot(&ls.epochs.protocol_params);
+        // The current `ppExtraEntropy` (Shelley through Alonzo) lives with the nonces:
+        // `ConsensusSubState::extra_entropy`, where `Hash32::ZERO` is `NeutralNonce`.
+        protocol_params.extra_entropy = (ls.consensus.extra_entropy
+            != dugite_primitives::hash::Hash32::ZERO)
+            .then(|| ls.consensus.extra_entropy.as_ref().to_vec());
         // `previousPParams`: the params in force before the last enactment.
         let prev_protocol_params = protocol_params_snapshot(&ls.epochs.prev_protocol_params);
         // #994: `nextRatifyState.nextEnactState.ensCurPParams` is the params
@@ -2253,6 +2258,13 @@ fn protocol_params_snapshot(
         pvt_hard_fork_den: pp.pvt_hard_fork.denominator,
         pvt_pp_security_group_num: pp.pvt_pp_security_group.numerator,
         pvt_pp_security_group_den: pp.pvt_pp_security_group.denominator,
+        d_num: pp.d.numerator,
+        d_den: pp.d.denominator,
+        // `ppExtraEntropy` is not kept in `ProtocolParameters`; the current params'
+        // snapshot fills it from the consensus state (`update_query_state`).
+        extra_entropy: None,
+        min_utxo_value: pp.min_utxo_value.0,
+        coins_per_utxo_word: pp.coins_per_utxo_word.0,
     }
 }
 
