@@ -3329,49 +3329,69 @@ impl LedgerState {
         }
     }
 
-    /// `(maxBlockBodySize, maxBlockHeaderSize, maxBlockExUnits.mem,
-    /// maxBlockExUnits.steps)` of the ledger ticked to `slot`.
-    fn ticked_block_limits(&self, slot: u64) -> (u64, u64, u64, u64) {
+    /// The protocol parameters of the ledger ticked to `slot`: the current ones inside the
+    /// ledger's own epoch; in a later epoch the ones the boundary adopts (Conway and later:
+    /// `nextEpochPParams` of the governance state, [`FuturePParams`]; earlier eras: the PPUP
+    /// quorum fold applied to the current parameters). The same forecast, and the same note on
+    /// a gap of two or more epochs, as [`Self::block_capacity_after_tick`].
+    ///
+    /// This is the FORECAST of the boundary (`knownFuturePParams`, the term TICKF reads,
+    /// [`FuturePParams::next_epoch_pparams`]): only a `DefinitePParamsUpdate` is adopted, and a
+    /// queued `PotentialPParamsUpdate` (with or without parameters) yields the CURRENT ones.
+    /// A full tick also adopts the parameters a `PotentialPParamsUpdate (Just pp)` carries (the
+    /// ratification result the boundary enacts); that case is not modelled here.
+    ///
+    /// Only the parameter change is modelled. Everything else a real tick does at a boundary
+    /// (enactment of other governance actions, committee changes, reward and pool updates)
+    /// is not, so a predicate that reads that state still sees the tip's.
+    pub fn protocol_params_after_tick(&self, slot: u64) -> ProtocolParameters {
+        self.ticked_protocol_params(slot).into_owned()
+    }
+
+    /// [`Self::protocol_params_after_tick`] without a copy where the answer is a set the ledger
+    /// already holds (the current one, or a queued Definite update): the envelope check reads
+    /// the ticked limits for every incoming block.
+    fn ticked_protocol_params(&self, slot: u64) -> std::borrow::Cow<'_, ProtocolParameters> {
+        use std::borrow::Cow;
         let current = &self.epochs.protocol_params;
-        let cur = (
-            current.max_block_body_size,
-            current.max_block_header_size,
-            current.max_block_ex_units.mem,
-            current.max_block_ex_units.steps,
-        );
-        let target_epoch = self.epoch_of_slot(slot);
-        if target_epoch <= self.epoch.0 {
-            return cur;
+        if self.epoch_of_slot(slot) <= self.epoch.0 {
+            return Cow::Borrowed(current);
         }
         if self.era >= Era::Conway {
-            let next = self
-                .gov
-                .governance
-                .future_pparams
-                .next_epoch_pparams(current);
-            return (
-                next.max_block_body_size,
-                next.max_block_header_size,
-                next.max_block_ex_units.mem,
-                next.max_block_ex_units.steps,
+            return Cow::Borrowed(
+                self.gov
+                    .governance
+                    .future_pparams
+                    .next_epoch_pparams(current),
             );
         }
         let Some(proposals) = self.epochs.pending_pp_updates.get(&self.epoch) else {
-            return cur;
+            return Cow::Borrowed(current);
         };
         let proposal_map = crate::validation::ppup::fold_pp_proposals(proposals);
-        let Some(winner) = crate::validation::ppup::voted_future_pparams(
+        match crate::validation::ppup::voted_future_pparams(
             &proposal_map,
             self.update_quorum,
             current,
-        ) else {
-            return cur;
-        };
+        ) {
+            Some(winner) => {
+                let mut next = current.clone();
+                crate::eras::shelley::apply_pp_update(&mut next, &winner);
+                Cow::Owned(next)
+            }
+            None => Cow::Borrowed(current),
+        }
+    }
+
+    /// `(maxBlockBodySize, maxBlockHeaderSize, maxBlockExUnits.mem,
+    /// maxBlockExUnits.steps)` of the ledger ticked to `slot`.
+    fn ticked_block_limits(&self, slot: u64) -> (u64, u64, u64, u64) {
+        let p = self.ticked_protocol_params(slot);
         (
-            winner.max_block_body_size.unwrap_or(cur.0),
-            winner.max_block_header_size.unwrap_or(cur.1),
-            winner.max_block_ex_units.map_or(cur.2, |u| u.mem),
-            winner.max_block_ex_units.map_or(cur.3, |u| u.steps),
+            p.max_block_body_size,
+            p.max_block_header_size,
+            p.max_block_ex_units.mem,
+            p.max_block_ex_units.steps,
         )
     }
 

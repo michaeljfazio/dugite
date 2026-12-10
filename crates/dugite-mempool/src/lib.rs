@@ -1191,8 +1191,69 @@ impl Mempool {
         max_block_ex_steps: u64,
         forge_slot: Option<dugite_primitives::time::SlotNo>,
     ) -> Vec<Transaction> {
-        let order = self.order.read();
-        let tombstones = self.order_tombstones.read();
+        self.get_txs_for_block_filtered(
+            max_count,
+            max_size,
+            max_block_ex_mem,
+            max_block_ex_steps,
+            |tx| {
+                // TTL guard at forge-slot. Haskell `inInterval`
+                // (`Cardano.Ledger.Shelley.Rules.Utxo`): the tx is valid only
+                // when `slot < invalidHereafter`.  Equality is OUT of the
+                // interval, so a tx with `ttl == forge_slot` would produce a
+                // block that fails Phase-1 with `OutsideValidityIntervalUTxO`.
+                // We do NOT stop at it: later txs in the FIFO may have larger
+                // TTLs (TTL is set client-side, not monotonic with arrival order).
+                match (forge_slot, tx.body.ttl) {
+                    (Some(slot), Some(tx_ttl)) if tx_ttl.0 <= slot.0 => {
+                        // WARN: tx will be skipped from every block going
+                        // forward until evicted by the TTL-sweep task, so
+                        // operators can detect accumulation of stale txs.
+                        warn!(
+                            target: "forge",
+                            tx   = %tx.hash,
+                            ttl  = tx_ttl.0,
+                            slot = slot.0,
+                            "TraceForgeDropTtlExpired: tx dropped from block (TTL expired at forge slot)",
+                        );
+                        false
+                    }
+                    _ => true,
+                }
+            },
+        )
+    }
+
+    /// [`Self::get_txs_for_block_with_ex_units_at`] with a verdict per candidate: a tx for
+    /// which `accept` returns `false` is SKIPPED (it counts against no budget and is not
+    /// removed from the pool), and later candidates are still considered.
+    ///
+    /// This is the forge-time snapshot of Haskell's `implGetSnapshotFor` (ouroboros-consensus
+    /// 5.4.0.1 `Mempool/Query.hs:29-50`, `computeSnapshot` in `Impl/Common.hs:532-557`):
+    /// the pool revalidated against the ledger ticked to the forging slot, WITHOUT touching
+    /// the pool itself. `accept` runs on the candidates in FIFO order, once each, and not
+    /// under any mempool lock (a verdict may take a Plutus evaluation; admission goes on). It
+    /// judges every candidate before the size and ExUnit budgets are checked, so a verdict that
+    /// refuses a tx (an expired TTL included) lets the caller exclude its dependents.
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_txs_for_block_filtered(
+        &self,
+        max_count: usize,
+        max_size: usize,
+        max_block_ex_mem: u64,
+        max_block_ex_steps: u64,
+        mut accept: impl FnMut(&Transaction) -> bool,
+    ) -> Vec<Transaction> {
+        // The FIFO order, tombstones dropped, copied out so no lock is held across `accept`.
+        let order: Vec<TransactionHash> = {
+            let order = self.order.read();
+            let tombstones = self.order_tombstones.read();
+            order
+                .iter()
+                .filter(|h| !tombstones.contains(h))
+                .copied()
+                .collect()
+        };
         let mut result = Vec::new();
         let mut total_size = 0;
         let mut total_ex_mem: u64 = 0;
@@ -1206,37 +1267,14 @@ impl Mempool {
             if result.len() >= max_count {
                 break;
             }
-            if tombstones.contains(tx_hash) || !seen.insert(*tx_hash) {
+            if !seen.insert(*tx_hash) {
                 continue;
             }
-            if let Some(entry) = self.txs.get(tx_hash) {
-                // TTL guard at forge-slot. Haskell `inInterval`
-                // (`Cardano.Ledger.Shelley.Rules.Utxo`): the tx is valid only
-                // when `slot < invalidHereafter`.  Equality is OUT of the
-                // interval, so a tx with `ttl == forge_slot` would produce a
-                // block that fails Phase-1 with
-                // `OutsideValidityIntervalUTxO`.  Use `tx_ttl <= slot` to
-                // skip the tx when it has already expired AT the forge slot,
-                // matching the corrected phase1 check `current_slot >= ttl`.
-                // We do NOT `break` because later txs in the FIFO may have
-                // larger TTLs (TTL is set client-side, not monotonic with
-                // arrival order).
-                if let (Some(slot), Some(tx_ttl)) = (forge_slot, entry.tx.body.ttl) {
-                    if tx_ttl.0 <= slot.0 {
-                        // WARN: tx will be skipped from every block going
-                        // forward until evicted by the TTL-sweep task.
-                        // Logged at WARN so operators can detect mempool
-                        // accumulation of stale txs (e.g. submitted against
-                        // a slot that has already passed).
-                        warn!(
-                            target: "forge",
-                            tx   = %tx_hash,
-                            ttl  = tx_ttl.0,
-                            slot = slot.0,
-                            "TraceForgeDropTtlExpired: tx dropped from block (TTL expired at forge slot)",
-                        );
-                        continue;
-                    }
+            // Clone the entry out so the map shard is not held across `accept`.
+            let entry = self.txs.get(tx_hash).map(|e| e.clone());
+            if let Some(entry) = entry {
+                if !accept(&entry.tx) {
+                    continue;
                 }
                 if total_size + entry.size_bytes > max_size {
                     // Block is full by size — stop (strict prefix, no skipping)
