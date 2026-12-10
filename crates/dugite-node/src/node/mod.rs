@@ -13584,6 +13584,8 @@ mod ledger_seq_undo_tests;
 #[cfg(test)]
 mod opcert_startup_tests;
 #[cfg(test)]
+mod restart_rollback_tests;
+#[cfg(test)]
 mod rollback_window_tests;
 #[cfg(test)]
 mod start_point_tests;
