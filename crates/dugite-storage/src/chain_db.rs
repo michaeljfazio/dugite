@@ -153,7 +153,9 @@ pub struct ChainDB {
     /// Avoids re-scanning from block 1 on every `flush_to_immutable` call.
     last_flushed_block_no: u64,
     /// Security parameter k — blocks deeper than k from the tip are flushed
-    /// to immutable storage. Read from Byron genesis `protocolConsts.k`.
+    /// to immutable storage, and a fork switch rolls back at most k. It is
+    /// consensus's k (the node passes the Shelley genesis `securityParam`),
+    /// NOT the Byron k that fixes the ImmutableDB chunk size.
     security_param_k: usize,
     /// The Limit on Eagerness published by the Genesis governor (None /
     /// `LoeState::Disabled` ⇒ praos behaviour — selection unconstrained).
@@ -1133,10 +1135,12 @@ impl ChainDB {
         }
 
         // Also sample older finalized chunks' last entries in reverse
-        // order. This is critical when the immutable tip itself is an
-        // orphaned block (e.g. a forged block flushed via
-        // flush_all_to_immutable on graceful shutdown): older canonical
-        // blocks from earlier chunks give the peer a valid ancestor.
+        // order. This matters when the immutable tip itself is an orphaned
+        // block: a database written by an early version whose shutdown flush
+        // moved the WHOLE VolatileDB, forged losers included (the shutdown
+        // flush is k-deep now), or one that does not share our chain's recent
+        // history. Older canonical blocks from earlier chunks give the peer a
+        // valid ancestor.
         let remaining = max_count.saturating_sub(points.len());
         if remaining > 0 {
             for (slot, hash) in self.immutable.get_historical_points(remaining) {
@@ -1487,18 +1491,17 @@ impl ChainDB {
         self.volatile.compact_wal();
     }
 
-    /// Flush volatile blocks to ImmutableDB during graceful shutdown.
+    /// The graceful-shutdown flush: [`Self::flush_to_immutable`], i.e. ONLY the
+    /// selected-chain blocks more than k deep move to the ImmutableDB.
     ///
-    /// Unlike the old implementation that flushed ALL volatile blocks (violating
-    /// the k-depth invariant), this now respects the same k-depth rule as
-    /// `flush_to_immutable`.  Only blocks that are k-deep on the canonical
-    /// chain are moved to ImmutableDB.  The last k blocks remain in volatile
-    /// and will be re-fetched from peers on restart.
-    ///
-    /// This prevents fork blocks within the rollback window from being
-    /// permanently committed to the append-only ImmutableDB, which would make
-    /// the node unable to recover from forks after restart.
-    pub fn flush_all_to_immutable(&mut self) -> Result<u64, ChainDBError> {
+    /// It does NOT flush the whole VolatileDB (an early version did; this was
+    /// called `flush_all_to_immutable` then). The last k selected blocks and
+    /// every fork block stay in the VolatileDB, whose WAL is reopened at the
+    /// next start: the selection is rebuilt from it anchored at the ImmutableDB
+    /// tip, so a restarted node can still roll back up to k. Haskell's `closeDB`
+    /// copies nothing; its background `copyToImmutableDB` keeps the same k
+    /// (ouroboros-consensus 5.4.0.1 `ChainDB/Impl/Background.hs` L171-180).
+    pub fn flush_k_deep_on_shutdown(&mut self) -> Result<u64, ChainDBError> {
         // Delegate to the k-depth-safe flush — same behavior as normal operation.
         // This may leave some volatile blocks behind, but that's correct: those
         // blocks are within the rollback window and should be re-validated.
@@ -2274,7 +2277,7 @@ mod tests {
     }
 
     #[test]
-    fn test_flush_all_to_immutable() {
+    fn test_flush_k_deep_on_shutdown() {
         let dir = tempfile::tempdir().unwrap();
         let mut db = ChainDB::open(dir.path()).unwrap();
 
@@ -2303,7 +2306,7 @@ mod tests {
         // flush_all now delegates to flush_to_immutable which respects k-depth.
         // With only 20 blocks (well under k=2160), nothing should be flushed.
         // This matches Haskell behavior: shutdown never flushes beyond k.
-        let flushed = db.flush_all_to_immutable().unwrap();
+        let flushed = db.flush_k_deep_on_shutdown().unwrap();
         assert_eq!(flushed, 0);
         assert_eq!(db.volatile.len(), 20);
 
@@ -3267,7 +3270,7 @@ mod tests {
                 ChainDB::open_with_config(dir.path(), &ImmutableConfig::default(), k).unwrap();
             build_chain(&mut db, 10);
             // Exactly what the node's SIGTERM path does.
-            let flushed = db.flush_all_to_immutable().unwrap();
+            let flushed = db.flush_k_deep_on_shutdown().unwrap();
             assert_eq!(flushed, 7, "blocks 1..=7 are k-deep and flushed");
             db.persist().unwrap();
         }
@@ -3324,7 +3327,7 @@ mod tests {
                 b"orphan".to_vec(),
             )
             .unwrap();
-            db.flush_all_to_immutable().unwrap();
+            db.flush_k_deep_on_shutdown().unwrap();
             db.persist().unwrap();
         }
 

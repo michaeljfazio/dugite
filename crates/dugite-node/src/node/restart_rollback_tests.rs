@@ -41,41 +41,56 @@ fn point(t: (u64, Hash32)) -> Point {
     Point::Specific(SlotNo(t.0), t.1)
 }
 
-/// The node configuration: a Byron genesis carrying the same k as the Shelley
-/// genesis, as every real network has. The ChainDB reads its k from the Byron
-/// genesis (`protocolConsts.k`), consensus from the Shelley one; without the
-/// Byron file the ChainDB would run on the 2160 default.
-fn node_config(dir: &std::path::Path) -> crate::config::NodeConfig {
-    // Preprod's Byron genesis (for a well-formed `blockVersionData`) with this
-    // network's k and magic and no initial balances.
-    let preprod = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../config/preprod/byron-genesis.json");
-    let mut g: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(preprod).expect("read")).expect("json");
-    g["protocolConsts"]["k"] = K.into();
-    g["protocolConsts"]["protocolMagic"] = 42.into();
-    g["avvmDistr"] = serde_json::json!({});
-    g["nonAvvmBalances"] = serde_json::json!({});
-    std::fs::write(dir.join("byron-genesis.json"), g.to_string()).expect("write byron genesis");
-    crate::config::NodeConfig {
-        byron_genesis_file: Some("byron-genesis.json".into()),
+/// The node configuration, with a Byron genesis whose `protocolConsts.k` is
+/// `byron_k` (`None`: no Byron genesis). The Shelley genesis carries k = `K`.
+/// Real networks have both, with the same k; the ChainDB must run on the
+/// Shelley k (consensus's) whatever the Byron one says.
+fn node_config_with(dir: &std::path::Path, byron_k: Option<u64>) -> crate::config::NodeConfig {
+    let mut config = crate::config::NodeConfig {
         shelley_genesis_file: Some("shelley-genesis.json".into()),
         network_magic: Some(42),
         ..crate::config::NodeConfig::default()
+    };
+    if let Some(byron_k) = byron_k {
+        // Preprod's Byron genesis (for a well-formed `blockVersionData`) with
+        // this k and magic and no initial balances.
+        let preprod = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../config/preprod/byron-genesis.json");
+        let mut g: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(preprod).expect("read")).expect("json");
+        g["protocolConsts"]["k"] = byron_k.into();
+        g["protocolConsts"]["protocolMagic"] = 42.into();
+        g["avvmDistr"] = serde_json::json!({});
+        g["nonAvvmBalances"] = serde_json::json!({});
+        std::fs::write(dir.join("byron-genesis.json"), g.to_string()).expect("write byron genesis");
+        config.byron_genesis_file = Some("byron-genesis.json".into());
     }
+    config
 }
 
 /// A node with k = 3 whose chain is B1..=B10, with a ledger snapshot at B2 (k
 /// deep after the restart, so the startup replay starts there). The runtime
 /// retention is the production default (10 000 blocks), so before shutdown
-/// every block is still volatile. `blocks[i]` is B(i+1).
+/// every block is still volatile. `blocks[i]` is B(i+1). The Byron genesis
+/// has the same k.
 async fn chain(storage: &dugite_storage::StorageConfig) -> (Harness, Vec<(u64, Hash32)>) {
-    let mut h = Harness::new_with_config(PV, K, storage.clone(), |g| g, node_config).await;
-    assert_eq!(
-        h.node.chain_db.read().await.security_param_k() as u64,
+    chain_with(storage, Some(K)).await
+}
+
+/// As [`chain`], with a Byron genesis of k = `byron_k` (`None`: none).
+async fn chain_with(
+    storage: &dugite_storage::StorageConfig,
+    byron_k: Option<u64>,
+) -> (Harness, Vec<(u64, Hash32)>) {
+    let mut h = Harness::new_with_config(
+        PV,
         K,
-        "the ChainDB runs on the network's k"
-    );
+        storage.clone(),
+        |g| g,
+        |dir| node_config_with(dir, byron_k),
+    )
+    .await;
+    assert_eq!(h.node.consensus.security_param, K, "consensus runs on k");
     // The production retention, set on the node: `DUGITE_VOLATILE_RETAIN` is
     // shared by every test of the process under `cargo test`, and other
     // tests set it to 2.
@@ -114,7 +129,7 @@ async fn restart(h: Harness, storage: &dugite_storage::StorageConfig) -> Harness
 }
 
 async fn reopen(image: tempfile::TempDir, storage: &dugite_storage::StorageConfig) -> Harness {
-    let config = node_config(image.path());
+    let config = node_config_with(image.path(), Some(K));
     let node = try_build_node_with_config(image.path(), storage.clone(), config)
         .expect("Node::new on the stopped node's database");
     let (tx, rx) = mpsc::channel(16);
@@ -345,4 +360,111 @@ async fn kill_after_the_whole_shutdown_flush_before_persist_loses_no_block() {
 #[tokio::test(flavor = "multi_thread")]
 async fn kill_part_way_through_the_shutdown_flush_loses_no_block() {
     kill_mid_shutdown(2).await;
+}
+
+/// The ChainDB's window is consensus's k (the Shelley genesis `securityParam`)
+/// whatever the Byron genesis says: after the shutdown flush the ImmutableDB
+/// ends exactly Shelley-k blocks below the tip. Haskell's ChainDB has the one
+/// k of its consensus config (`configSecurityParam cdbTopLevelConfig`,
+/// `ChainDB/Impl/Query.hs` L185). The Byron k fixes only the chunk size.
+async fn shutdown_keeps_shelley_k(byron_k: Option<u64>) {
+    let storage = in_memory();
+    let (h, blocks) = chain_with(&storage, byron_k).await;
+    graceful_stop(&h).await;
+    assert_eq!(
+        immutable_tip(&h).await,
+        Some(point(blocks[(TIP_BLOCK - K) as usize - 1])),
+        "the shutdown flush ends the ImmutableDB exactly Shelley-k (B7) below the tip"
+    );
+    assert_eq!(
+        h.node.chain_db.read().await.security_param_k() as u64,
+        h.node.consensus.security_param,
+        "the ChainDB runs on consensus's k"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_keeps_shelley_k_when_the_byron_k_is_larger() {
+    shutdown_keeps_shelley_k(Some(K + 2)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_keeps_shelley_k_when_the_byron_k_is_smaller() {
+    shutdown_keeps_shelley_k(Some(K - 1)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_keeps_shelley_k_without_a_byron_genesis() {
+    shutdown_keeps_shelley_k(None).await;
+}
+
+/// The fork-switch rollback bound is consensus's k too, whatever the Byron
+/// genesis says (`switch_to_fork` passes the ChainDB's k to the VolatileDB).
+/// On a running node, every block still volatile: a longer fork rolling back
+/// exactly Shelley-k blocks is adopted, and one rolling back Shelley-k + 1 is
+/// refused. Each case on its own node, so the first switch cannot move the
+/// second's baseline.
+async fn rollback_bound_is_shelley_k(byron_k: Option<u64>) {
+    let storage = in_memory();
+
+    // k deep: fork off B7, rolls back B8..B10.
+    let (mut h, blocks) = chain_with(&storage, byron_k).await;
+    let tip_slot = blocks[TIP_BLOCK as usize - 1].0;
+    let fork = deliver_fork(
+        &mut h,
+        &blocks,
+        (TIP_BLOCK - K) as usize - 1,
+        K + 1,
+        tip_slot,
+    )
+    .await;
+    let want = point(*fork.last().unwrap());
+    assert_eq!(
+        h.chain_db_tip_point().await,
+        want,
+        "a longer fork Shelley-k deep is adopted"
+    );
+    assert_eq!(
+        h.ledger_tip_point().await,
+        want,
+        "and the ledger follows it"
+    );
+    drop(h);
+
+    // k + 1 deep: fork off B6, would roll back B7..B10.
+    let (mut h, blocks) = chain_with(&storage, byron_k).await;
+    let tip = point(blocks[TIP_BLOCK as usize - 1]);
+    deliver_fork(
+        &mut h,
+        &blocks,
+        (TIP_BLOCK - K) as usize - 2,
+        K + 3,
+        tip.slot().unwrap().0,
+    )
+    .await;
+    assert_eq!(
+        h.chain_db_tip_point().await,
+        tip,
+        "a fork more than Shelley-k deep is never adopted"
+    );
+    assert_eq!(
+        h.ledger_tip_point().await,
+        tip,
+        "the ledger stays on the chain"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rollback_bound_is_shelley_k_when_the_byron_k_is_larger() {
+    rollback_bound_is_shelley_k(Some(K + 2)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rollback_bound_is_shelley_k_when_the_byron_k_is_smaller() {
+    rollback_bound_is_shelley_k(Some(K - 1)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rollback_bound_is_shelley_k_without_a_byron_genesis() {
+    rollback_bound_is_shelley_k(None).await;
 }
