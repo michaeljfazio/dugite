@@ -225,6 +225,158 @@ async fn forged_first_block_of_a_pv9_to_pv10_conway_fork_applies() {
     );
 }
 
+/// A pool holding one signed spend (fee 400_000, valid under the tip's parameters) on a ledger
+/// whose queued next-epoch parameters raise `min_fee_b` to 5_000_000: valid now, refused by the
+/// ledger the next boundary produces.
+async fn pool_with_a_tx_the_next_boundary_refuses(h: &mut Harness) -> Hash32 {
+    use super::startup_replay_tests::{output_to, signed_spend, spender};
+    use dugite_primitives::transaction::TransactionInput;
+    let sk = spender();
+    let input = TransactionInput {
+        transaction_id: Hash32::from_bytes([0x4b; 32]),
+        index: 0,
+    };
+    {
+        let mut ls = h.node.ledger_state.write().await;
+        ls.utxo
+            .utxo_set
+            .insert(input.clone(), output_to(&sk, 10_000_000));
+        let mut next = ls.epochs.protocol_params.clone();
+        next.min_fee_b = 5_000_000;
+        std::sync::Arc::make_mut(&mut ls.gov.governance).future_pparams =
+            FuturePParams::DefinitePParamsUpdate(Box::new(next));
+    }
+    let tx = signed_spend(&sk, input, 10_000_000);
+    let hash = tx.hash;
+    h.node.mempool.add_tx(hash, tx, 200).expect("pooled");
+    hash
+}
+
+/// The forger asks for the pool as the ledger TICKED to the forging slot sees it: a tx that the
+/// parameters of the boundary refuse is left out of the first block after it (and stays in the
+/// pool), where the pool as it stood would have put it in a block the node's own apply rejects.
+/// Passing the tip's slot instead of the forging slot to the snapshot fails this.
+#[tokio::test(flavor = "multi_thread")]
+async fn forged_first_block_after_a_boundary_leaves_out_a_tx_the_new_parameters_refuse() {
+    let mut h = Harness::new(10).await;
+    let _parent = h.bootstrap(Era::Conway, 10).await;
+    h.enable_forging().await;
+    let hash = pool_with_a_tx_the_next_boundary_refuses(&mut h).await;
+
+    let (_, block_hash) = h
+        .forge_first_block_in(EPOCH_LENGTH, EPOCH_LENGTH + 100)
+        .await
+        .expect("a block without the refused tx applies");
+    assert!(
+        h.stored_block(&block_hash).await.transactions.is_empty(),
+        "the tx the new minimum fee refuses is not in the block"
+    );
+    assert!(h.node.mempool.contains(&hash), "the pool is not touched");
+}
+
+/// Control: the same pool and the same tx, forged INSIDE the ledger's epoch (no tick), where the
+/// tip's parameters apply: the tx is in the block.
+#[tokio::test(flavor = "multi_thread")]
+async fn forged_block_inside_the_epoch_keeps_a_tx_the_next_boundary_would_refuse() {
+    let mut h = Harness::new(10).await;
+    let parent = h.bootstrap(Era::Conway, 10).await;
+    h.enable_forging().await;
+    let hash = pool_with_a_tx_the_next_boundary_refuses(&mut h).await;
+    let (_, block_hash) = h
+        .forge_first_block_in(parent.0 + 1, EPOCH_LENGTH - 1)
+        .await
+        .expect("a block inside epoch 0 applies");
+    let txs = h.stored_block(&block_hash).await.transactions;
+    assert_eq!(txs.iter().map(|t| t.hash).collect::<Vec<_>>(), vec![hash]);
+}
+
+/// A signed Conway spend of `input` (worth `coin`, fee 400_000) to `sk`, with `ttl`.
+fn signed_spend_with_ttl(
+    sk: &dugite_crypto::keys::PaymentSigningKey,
+    input: dugite_primitives::transaction::TransactionInput,
+    coin: u64,
+    ttl: Option<SlotNo>,
+) -> dugite_primitives::transaction::Transaction {
+    use dugite_primitives::transaction::{Transaction, VKeyWitness};
+    const FEE: u64 = 400_000;
+    let mut tx = Transaction::empty_with_hash(Hash32::ZERO);
+    tx.era = Era::Conway;
+    tx.body.inputs = vec![input];
+    tx.body.outputs = vec![super::startup_replay_tests::output_to(sk, coin - FEE)];
+    tx.body.fee = dugite_primitives::value::Lovelace(FEE);
+    tx.body.ttl = ttl;
+    let raw = dugite_serialization::encode_transaction_body(&tx.body);
+    tx.hash = dugite_primitives::hash::blake2b_256(&raw);
+    tx.raw_body_cbor = Some(raw);
+    tx.witness_set.vkey_witnesses.push(VKeyWitness {
+        vkey: sk.verification_key().to_bytes().to_vec(),
+        signature: sk.sign(tx.hash.as_bytes()),
+    });
+    tx
+}
+
+/// A dependent chain whose parent's TTL has expired at the forging slot: the forger leaves out
+/// the parent AND the child that spends its output (the pool's virtual UTxO still lists that
+/// output), and keeps an independent tx. Haskell's `computeSnapshot` reapplies the pool in
+/// order against the ticked state, so the child finds no input. Selecting the child forges a
+/// block the node's own apply rejects (`BadInputsUTxO`); that evicts every tx of it, the
+/// independent one included, so the block that finally applies is empty.
+#[tokio::test(flavor = "multi_thread")]
+async fn forged_block_leaves_out_the_child_of_a_parent_whose_ttl_expired() {
+    use super::startup_replay_tests::{output_to, signed_spend, spender};
+    use dugite_primitives::transaction::TransactionInput;
+    let mut h = Harness::new(10).await;
+    let parent_point = h.bootstrap(Era::Conway, 10).await;
+    h.enable_forging().await;
+    let sk = spender();
+    let (a, b) = (
+        TransactionInput {
+            transaction_id: Hash32::from_bytes([0x5a; 32]),
+            index: 0,
+        },
+        TransactionInput {
+            transaction_id: Hash32::from_bytes([0x5b; 32]),
+            index: 0,
+        },
+    );
+    {
+        let mut ls = h.node.ledger_state.write().await;
+        ls.utxo
+            .utxo_set
+            .insert(a.clone(), output_to(&sk, 10_000_000));
+        ls.utxo
+            .utxo_set
+            .insert(b.clone(), output_to(&sk, 10_000_000));
+    }
+    let first_forge_slot = parent_point.0 + 1;
+    // Valid until (excluding) the first slot the forger tries: expired at every forging slot.
+    let parent = signed_spend_with_ttl(&sk, a, 10_000_000, Some(SlotNo(first_forge_slot)));
+    let child = signed_spend(
+        &sk,
+        TransactionInput {
+            transaction_id: parent.hash,
+            index: 0,
+        },
+        9_600_000,
+    );
+    let other = signed_spend(&sk, b, 10_000_000);
+    let (parent_h, child_h, other_h) = (parent.hash, child.hash, other.hash);
+    for tx in [parent, child, other] {
+        h.node.mempool.add_tx(tx.hash, tx, 200).expect("pooled");
+    }
+
+    let (_, block_hash) = h
+        .forge_first_block_in(first_forge_slot, EPOCH_LENGTH - 1)
+        .await
+        .expect("a block without the expired chain applies");
+    let txs = h.stored_block(&block_hash).await.transactions;
+    assert_eq!(
+        txs.iter().map(|t| t.hash).collect::<Vec<_>>(),
+        vec![other_h],
+        "neither the expired parent {parent_h:?} nor its child {child_h:?} is in the block"
+    );
+}
+
 /// A slot inside the ledger's own epoch needs no tick: the era is the ledger's,
 /// even when a fork is due at the NEXT boundary.
 #[tokio::test(flavor = "multi_thread")]
