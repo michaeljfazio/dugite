@@ -7457,6 +7457,97 @@ mod chainsync_task_tests {
         "127.0.0.1:3001".parse().unwrap()
     }
 
+    /// The CSJ promoted-peer re-intersection offers the selected tip, then
+    /// Haskell's `mkOffsets` points over the k window, then the immutable tip.
+    /// The expected offsets are built from the quoted formula
+    /// (`[0] ++ takeWhile (< l) [fib n | n <- [2 ..]] ++ [l]`, ouroboros-consensus
+    /// 5.4.0.1 `MiniProtocol/ChainSync/Client.hs` L2045-2049), not from
+    /// `mk_offsets`.
+    #[tokio::test]
+    async fn csj_reintersect_offers_the_mkoffsets_window() {
+        use dugite_network::{Direction, MuxChannel};
+        use dugite_primitives::hash::Hash32;
+        use dugite_primitives::time::{BlockNo, SlotNo};
+        type Bytes = tokio_util::bytes::Bytes;
+        let h = |n: u64| {
+            let mut b = [0u8; 32];
+            b[24..].copy_from_slice(&n.to_be_bytes());
+            Hash32::from_bytes(b)
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = dugite_storage::ChainDB::open(dir.path()).unwrap();
+        let imm: Vec<Hash32> = (1..=10).map(h).collect();
+        let batch: Vec<(SlotNo, &Hash32, BlockNo, &[u8], bool)> = imm
+            .iter()
+            .enumerate()
+            .map(|(i, hh)| {
+                let n = i as u64 + 1;
+                (SlotNo(n), hh, BlockNo(n), b"imm".as_ref(), false)
+            })
+            .collect();
+        db.put_blocks_batch(&batch).unwrap();
+        for n in 11..=100u64 {
+            db.add_block(h(n), SlotNo(n), BlockNo(n), h(n - 1), vec![0])
+                .unwrap();
+        }
+        let chain_db = Arc::new(RwLock::new(db));
+
+        let (egress_tx, mut egress_rx) = tokio::sync::mpsc::channel::<(u16, Direction, Bytes)>(8);
+        let (ingress_tx, ingress_rx) = tokio::sync::mpsc::channel::<Bytes>(8);
+        ingress_tx
+            .try_send(Bytes::from(cs_encode(
+                &ChainSyncMessage::MsgIntersectFound {
+                    point: CodecPoint::Specific(60, *h(60).as_bytes()),
+                    tip_slot: 120,
+                    tip_hash: [9; 32],
+                    tip_block_number: 120,
+                },
+            )))
+            .unwrap();
+        let mut channel = MuxChannel::new(
+            2,
+            Direction::InitiatorDir,
+            egress_tx,
+            ingress_rx,
+            65_536,
+            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        );
+        let peer_state = crate::genesis_peer_state::PeerStateRegistry::new()
+            .register(test_addr(), crate::genesis_peer_state::FragAnchor::Origin);
+        let found = reintersect_promoted_peer(
+            &mut channel,
+            test_addr(),
+            &chain_db,
+            &peer_state,
+            40,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(found, Some(CodecPoint::Specific(60, *h(60).as_bytes())));
+
+        let (_, _, frame) = egress_rx.recv().await.unwrap();
+        let ChainSyncMessage::MsgFindIntersect(offered) = cs_decode(&frame).unwrap() else {
+            panic!("expected MsgFindIntersect");
+        };
+        // 90 volatile blocks (> k = 40), so l = 40.
+        let l = 40u64;
+        let mut fibs = vec![0u64, 1];
+        while *fibs.last().unwrap() < l {
+            let n = fibs.len();
+            fibs.push(fibs[n - 1] + fibs[n - 2]);
+        }
+        let mut offsets = vec![0u64];
+        offsets.extend(fibs.iter().skip(2).copied().take_while(|f| *f < l));
+        offsets.push(l);
+        let mut expected: Vec<CodecPoint> = offsets
+            .iter()
+            .map(|o| CodecPoint::Specific(100 - o, *h(100 - o).as_bytes()))
+            .collect();
+        expected.push(CodecPoint::Specific(10, *h(10).as_bytes()));
+        assert_eq!(offered, expected);
+    }
+
     fn enc(msg: &ChainSyncMessage) -> Vec<u8> {
         cs_encode(msg)
     }

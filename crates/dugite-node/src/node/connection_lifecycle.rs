@@ -7292,6 +7292,70 @@ mod tests {
         shared: u64,
         peer_extra: u64,
     ) -> (Vec<dugite_network::codec::Point>, IntersectionOutcome) {
+        run_intersection_scenario(k, our_len, immutable_len, shared, peer_extra, None, false).await
+    }
+
+    /// A volatile block whose bytes decode (`decode_block_minimal`), so the
+    /// client's fork-divergence probe can read its `prev_hash`.
+    fn decodable_test_block(
+        slot: u64,
+        block_no: u64,
+        prev: dugite_primitives::hash::Hash32,
+    ) -> Vec<u8> {
+        use dugite_primitives::block::*;
+        use dugite_primitives::hash::Hash32;
+        let header = BlockHeader {
+            header_hash: Hash32::ZERO,
+            prev_hash: prev,
+            issuer_vkey: vec![1; 32],
+            vrf_vkey: vec![2; 32],
+            vrf_result: VrfOutput {
+                output: vec![3; 64],
+                proof: vec![4; 80],
+            },
+            block_number: dugite_primitives::time::BlockNo(block_no),
+            slot: dugite_primitives::time::SlotNo(slot),
+            epoch_nonce: Hash32::ZERO,
+            body_size: 0,
+            body_hash: Hash32::ZERO,
+            operational_cert: OperationalCert {
+                hot_vkey: vec![5; 32],
+                sequence_number: 0,
+                kes_period: 0,
+                sigma: vec![6; 64],
+            },
+            protocol_version: ProtocolVersion {
+                major: 10,
+                minor: 0,
+            },
+            kes_signature: Vec::new(),
+            nonce_vrf_output: Vec::new(),
+            nonce_vrf_proof: Vec::new(),
+            header_protocol: HeaderProtocol::Praos,
+            prev_nonce: None,
+        };
+        let block = Block {
+            header,
+            transactions: Vec::new(),
+            era: dugite_primitives::era::Era::Conway,
+            raw_cbor: None,
+            byron: None,
+        };
+        dugite_serialization::encode_block(&block, &[7u8; 448])
+    }
+
+    /// [`run_intersection_against_peer`] with the ledger tip set explicitly
+    /// (`ledger = Some((slot, hash, block_no))`; default: our tip) and, with
+    /// `decodable`, volatile blocks whose bytes decode.
+    async fn run_intersection_scenario(
+        k: u64,
+        our_len: u64,
+        immutable_len: u64,
+        shared: u64,
+        peer_extra: u64,
+        ledger: Option<(u64, dugite_primitives::hash::Hash32, u64)>,
+        decodable: bool,
+    ) -> (Vec<dugite_network::codec::Point>, IntersectionOutcome) {
         use dugite_network::codec::Point as CP;
         use dugite_network::mux::channel::MuxChannel;
         use dugite_network::mux::Direction;
@@ -7328,13 +7392,20 @@ mod tests {
                 } else {
                     fork_test_hash(0, n - 1)
                 };
-                db.add_block(fork_test_hash(0, n), SlotNo(n), BlockNo(n), prev, vec![0])
+                let cbor = if decodable {
+                    decodable_test_block(n, n, prev)
+                } else {
+                    vec![0]
+                };
+                db.add_block(fork_test_hash(0, n), SlotNo(n), BlockNo(n), prev, cbor)
                     .unwrap();
             }
         }
+        let (l_slot, l_hash, l_no) =
+            ledger.unwrap_or((our_len, fork_test_hash(0, our_len), our_len));
         lc.ledger_state.write().await.tip = Tip {
-            point: Point::Specific(SlotNo(our_len), fork_test_hash(0, our_len)),
-            block_number: BlockNo(our_len),
+            point: Point::Specific(SlotNo(l_slot), l_hash),
+            block_number: BlockNo(l_no),
         };
 
         let peer_has = |p: &CP| match p {
@@ -7536,6 +7607,97 @@ mod tests {
         assert_eq!(
             outcome,
             IntersectionOutcome::Streaming(CP::Specific(10, *fork_test_hash(0, 10).as_bytes()))
+        );
+    }
+
+    /// A peer behind us whose tip is in the ImmutableDB (not the VolatileDB)
+    /// intersects at our immutable tip and is followed: its tip is on our chain.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chainsync_peer_behind_with_tip_in_immutable_db_is_followed() {
+        use dugite_network::codec::Point as CP;
+        // Blocks 1..=50 immutable, 51..=100 volatile; the peer's chain ends
+        // at our immutable tip, block 50.
+        let (_, outcome) = run_intersection_against_peer(40, 100, 50, 50, 0).await;
+        assert_eq!(
+            outcome,
+            IntersectionOutcome::Streaming(CP::Specific(50, *fork_test_hash(0, 50).as_bytes()))
+        );
+    }
+
+    /// #927 state: the ledger (block 30) is behind the immutable tip (block 50)
+    /// and is recovering. An up-to-date peer that shares our immutable tip but
+    /// not the volatile blocks above it must not be demoted, although the
+    /// intersection is below the k window and the peer's tip is not on our
+    /// chain: the ledger has to follow it from the immutable tip.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chainsync_ledger_behind_immutable_does_not_demote_a_peer_below_the_window() {
+        use dugite_network::codec::Point as CP;
+        let (_, outcome) = run_intersection_scenario(
+            40,
+            100,
+            50,
+            50,
+            70,
+            Some((30, fork_test_hash(0, 30), 30)),
+            false,
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            IntersectionOutcome::Streaming(CP::Specific(50, *fork_test_hash(0, 50).as_bytes()))
+        );
+    }
+
+    /// `chain_diverged` state: the ledger tip is not on our stored chain, so
+    /// the volatile window is not offered at all. A peer that intersects at
+    /// our immutable tip must not be demoted by the k-window check.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chainsync_chain_diverged_does_not_demote_a_peer_below_the_window() {
+        use dugite_network::codec::Point as CP;
+        let (offered, outcome) = run_intersection_scenario(
+            40,
+            100,
+            10,
+            10,
+            110,
+            Some((50, fork_test_hash(9, 50), 50)),
+            true,
+        )
+        .await;
+        assert!(
+            !offered.contains(&CP::Specific(100, *fork_test_hash(0, 100).as_bytes())),
+            "test setup: the client must have detected the divergence: {offered:?}"
+        );
+        assert_eq!(
+            outcome,
+            IntersectionOutcome::Streaming(CP::Specific(10, *fork_test_hash(0, 10).as_bytes()))
+        );
+    }
+
+    /// The ledger tip is behind the chain tip by more than k (ledger catching
+    /// up from ChainDB), so it is not in the k window. A peer that intersects
+    /// at the ledger tip can be followed from there and must not be demoted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chainsync_intersection_at_a_lagging_ledger_tip_is_kept() {
+        use dugite_network::codec::Point as CP;
+        let (offered, outcome) = run_intersection_scenario(
+            40,
+            100,
+            0,
+            55,
+            70,
+            Some((50, fork_test_hash(0, 50), 50)),
+            false,
+        )
+        .await;
+        assert_eq!(
+            offered.first(),
+            Some(&CP::Specific(50, *fork_test_hash(0, 50).as_bytes())),
+            "the ledger tip leads the offer"
+        );
+        assert_eq!(
+            outcome,
+            IntersectionOutcome::Streaming(CP::Specific(50, *fork_test_hash(0, 50).as_bytes()))
         );
     }
 
