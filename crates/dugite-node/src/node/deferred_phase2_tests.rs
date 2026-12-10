@@ -43,8 +43,8 @@ fn utxo(n: u8) -> TransactionInput {
     }
 }
 
-/// A node on a chain with one block (`A`), deferral on, and a peer tip far
-/// enough ahead that every later block is deferred.
+/// A node on a chain with one block (`A`), deferral on, and the wall clock far
+/// enough ahead of the chain that every later block is deferred.
 async fn deferring_harness() -> (Harness, (u64, Hash32)) {
     let mut h = Harness::new_with(PV, 40, dugite_storage::StorageConfig::default()).await;
     let a = h.bootstrap(Era::Conway, PV).await;
@@ -58,7 +58,7 @@ async fn deferring_harness() -> (Harness, (u64, Hash32)) {
             .insert(utxo(n), output_to(&spender(), 10_000_000));
     }
     h.node.defer_phase2_window = 8;
-    h.node.metrics.update_peer_tip(10_000_000);
+    h.node.wall_clock_slot_for_test = Some(10_000_000);
     (h, a)
 }
 
