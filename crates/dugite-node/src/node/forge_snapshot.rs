@@ -88,8 +88,9 @@ fn depends_on_excluded(tx: &Transaction, excluded: &std::collections::HashSet<Ha
 /// `forge_slot` (`implGetSnapshotFor`). The pool is NOT modified: a tx dropped here stays for
 /// the next sweep to judge, as in Haskell.
 ///
-/// The ticked parameters are [`LedgerState::protocol_params_after_tick`]; Phase-2 is re-run
-/// when their basis differs from `recorded_basis` (`None` counts as different: fail closed).
+/// The ticked parameters are [`LedgerState::protocol_params_after_tick`] (a queued update that is
+/// only `PotentialPParamsUpdate`, `Just` or not, yields the CURRENT ones, as TICKF does);
+/// Phase-2 is re-run when their basis differs from `recorded_basis` (`None` counts as different: fail closed).
 /// A tx that fails, and every tx that spends its outputs, is left out.
 ///
 /// Limits (shared with admission, see the module doc of `reapply_tx_for_mempool`): the tick is
@@ -111,54 +112,59 @@ pub(crate) fn forge_snapshot(
     if mempool.is_empty() {
         return Vec::new();
     }
-    let ticked = ls.protocol_params_after_tick(forge_slot.0);
-    let rerun_phase2 =
-        dugite_ledger::validation::Phase2Basis::of(&ticked).invalidates(recorded_basis);
     let ctx = ls.mempool_validation_context();
     let view = dugite_ledger::utxo::CompositeUtxoView::new(
         &ls.utxo.utxo_set,
         mempool.virtual_utxo_snapshot(),
     );
-    let mut excluded: std::collections::HashSet<Hash32> = std::collections::HashSet::new();
-    let mut dropped = 0usize;
-    let txs = mempool.get_txs_for_block_filtered(
-        max_count,
-        max_block_body_size,
-        max_block_ex_mem,
-        max_block_ex_steps,
-        Some(forge_slot),
-        |tx| {
-            if depends_on_excluded(tx, &excluded) {
-                excluded.insert(tx.hash);
-                dropped += 1;
-                return false;
-            }
-            match pooled_tx_verdict(
-                tx,
-                &view,
-                &ticked,
-                forge_slot.0,
-                slot_config,
-                &ctx,
-                rerun_phase2,
-            ) {
-                Ok(()) => true,
-                Err(why) => {
-                    tracing::warn!(
-                        target: "forge",
-                        tx = %tx.hash,
-                        slot = forge_slot.0,
-                        ?why,
-                        "TraceForgeDropInvalidAtTick: tx no longer applies to the ledger ticked \
-                         to the forging slot — left out of the block (kept in the pool)"
-                    );
-                    excluded.insert(tx.hash);
-                    dropped += 1;
-                    false
-                }
-            }
+    forge_snapshot_by(
+        mempool,
+        ls,
+        forge_slot,
+        recorded_basis,
+        (
+            max_count,
+            max_block_body_size,
+            max_block_ex_mem,
+            max_block_ex_steps,
+        ),
+        |tx, params, rerun| {
+            pooled_tx_verdict(tx, &view, params, forge_slot.0, slot_config, &ctx, rerun)
         },
-    );
+    )
+}
+
+/// The parameters of the ledger ticked to `forge_slot` and whether the Phase-2 results of
+/// the pooled txs are stale under them: the ticked basis differs from the recorded one, or
+/// none is recorded (fail closed).
+fn ticked_params_and_rerun(
+    ls: &LedgerState,
+    forge_slot: SlotNo,
+    recorded_basis: Option<&dugite_ledger::validation::Phase2Basis>,
+) -> (dugite_primitives::protocol_params::ProtocolParameters, bool) {
+    let ticked = ls.protocol_params_after_tick(forge_slot.0);
+    let rerun = dugite_ledger::validation::Phase2Basis::of(&ticked).invalidates(recorded_basis);
+    (ticked, rerun)
+}
+
+/// [`forge_snapshot`] with the per-tx verdict injected (`tx`, the TICKED parameters, whether
+/// to re-run Phase-2).
+fn forge_snapshot_by(
+    mempool: &dugite_mempool::Mempool,
+    ls: &LedgerState,
+    forge_slot: SlotNo,
+    recorded_basis: Option<&dugite_ledger::validation::Phase2Basis>,
+    limits: (usize, usize, u64, u64),
+    verdict: impl FnMut(
+        &Transaction,
+        &dugite_primitives::protocol_params::ProtocolParameters,
+        bool,
+    ) -> Result<(), PooledTxRefusal>,
+) -> Vec<Transaction> {
+    let started = std::time::Instant::now();
+    let (ticked, rerun_phase2) = ticked_params_and_rerun(ls, forge_slot, recorded_basis);
+    let (txs, dropped) = select(mempool, forge_slot, &ticked, rerun_phase2, limits, verdict);
+    let elapsed_ms = started.elapsed().as_millis() as u64;
     if dropped > 0 || rerun_phase2 {
         tracing::info!(
             target: "forge",
@@ -166,10 +172,63 @@ pub(crate) fn forge_snapshot(
             selected = txs.len(),
             dropped,
             rerun_phase2,
+            elapsed_ms,
+            "TraceForgingMempoolSnapshot: pool revalidated against the ticked ledger"
+        );
+    } else {
+        tracing::debug!(
+            target: "forge",
+            slot = forge_slot.0,
+            selected = txs.len(),
+            elapsed_ms,
             "TraceForgingMempoolSnapshot: pool revalidated against the ticked ledger"
         );
     }
     txs
+}
+
+/// The selection loop of [`forge_snapshot`], with the verdict injected: the FIFO prefix that
+/// fits `limits` (count, body bytes, ExUnits mem, steps), restricted to the txs `verdict`
+/// accepts, where a refused tx (a TTL expiry included: the verdict at the forging slot judges
+/// it) and every tx spending its outputs is left out. Returns the txs and the number dropped.
+fn select(
+    mempool: &dugite_mempool::Mempool,
+    forge_slot: SlotNo,
+    ticked: &dugite_primitives::protocol_params::ProtocolParameters,
+    rerun_phase2: bool,
+    limits: (usize, usize, u64, u64),
+    mut verdict: impl FnMut(
+        &Transaction,
+        &dugite_primitives::protocol_params::ProtocolParameters,
+        bool,
+    ) -> Result<(), PooledTxRefusal>,
+) -> (Vec<Transaction>, usize) {
+    let mut excluded: std::collections::HashSet<Hash32> = std::collections::HashSet::new();
+    let mut dropped = 0usize;
+    let txs = mempool.get_txs_for_block_filtered(limits.0, limits.1, limits.2, limits.3, |tx| {
+        if depends_on_excluded(tx, &excluded) {
+            excluded.insert(tx.hash);
+            dropped += 1;
+            return false;
+        }
+        match verdict(tx, ticked, rerun_phase2) {
+            Ok(()) => true,
+            Err(why) => {
+                tracing::warn!(
+                    target: "forge",
+                    tx = %tx.hash,
+                    slot = forge_slot.0,
+                    ?why,
+                    "TraceForgeDropInvalidAtTick: tx no longer applies to the ledger ticked \
+                     to the forging slot — left out of the block (kept in the pool)"
+                );
+                excluded.insert(tx.hash);
+                dropped += 1;
+                false
+            }
+        }
+    });
+    (txs, dropped)
 }
 
 #[cfg(test)]
@@ -380,5 +439,73 @@ mod tests {
             !tail[..forge_block].contains("get_txs_for_block_with_ex_units_at("),
             "no unfiltered pool selection between the tick and the forge"
         );
+    }
+
+    /// The Phase-2 re-run flag reaches the verdict, with the TICKED parameters: set when the
+    /// ticked protocol version differs from the recorded basis, set when none is recorded,
+    /// clear when they match. (Forcing the flag false in the selection fails this.)
+    #[test]
+    fn the_phase2_rerun_flag_follows_the_ticked_basis() {
+        let mut ls = ledger();
+        // The boundary also moves the protocol version 10 -> 11.
+        let mut next = ls.epochs.protocol_params.clone();
+        next.protocol_version_major = 11;
+        std::sync::Arc::make_mut(&mut ls.gov.governance).future_pparams =
+            dugite_ledger::state::FuturePParams::DefinitePParamsUpdate(Box::new(next));
+        let tx = tx(0x01, outpoint(0xA1, 0), 10_000_000, 600_000);
+        let hash = tx.hash;
+        let pool = pool(vec![tx]);
+        let tip_basis = dugite_ledger::validation::Phase2Basis::of(&ls.epochs.protocol_params);
+        let seen = |slot: u64, recorded: Option<&dugite_ledger::validation::Phase2Basis>| {
+            let mut calls = Vec::new();
+            let txs = forge_snapshot_by(
+                &pool,
+                &ls,
+                SlotNo(slot),
+                recorded,
+                (500, 90_000, u64::MAX, u64::MAX),
+                |_, params, rerun| {
+                    calls.push((params.protocol_version_major, rerun));
+                    Ok(())
+                },
+            );
+            assert_eq!(txs.len(), 1);
+            assert_eq!(txs[0].hash, hash);
+            calls
+        };
+        let this_epoch = ls.first_slot_of_epoch(4) + 10;
+        let next_epoch = ls.first_slot_of_epoch(5) + 10;
+        assert_eq!(
+            seen(next_epoch, Some(&tip_basis)),
+            vec![(11, true)],
+            "ticked PV differs from the recorded basis: re-run, under the ticked parameters"
+        );
+        assert_eq!(
+            seen(this_epoch, Some(&tip_basis)),
+            vec![(10, false)],
+            "same basis: Phase-2 is not re-run"
+        );
+        assert_eq!(
+            seen(this_epoch, None),
+            vec![(10, true)],
+            "nothing recorded: fail closed"
+        );
+    }
+
+    /// A child of a parent whose TTL has expired at the forging slot is left out with it: the
+    /// verdict at the forging slot judges the TTL, so the parent enters the exclusion set.
+    #[test]
+    fn a_child_of_a_ttl_expired_parent_is_left_out() {
+        let ls = ledger();
+        let slot = ls.first_slot_of_epoch(4) + 10;
+        let mut parent = tx(0x01, outpoint(0xA1, 0), 10_000_000, 600_000);
+        parent.body.ttl = Some(SlotNo(slot)); // ttl == forge slot: expired (half-open interval)
+                                              // The ttl is part of the body: the fixture witness covers the (fixed) hash only.
+        let child = tx(0x03, outpoint(0x01, 0), 9_400_000, 600_000);
+        let other = tx(0x02, outpoint(0xA2, 0), 10_000_000, 600_000);
+        let (child_h, other_h) = (child.hash, other.hash);
+        let pool = pool(vec![parent, child, other]);
+        let got = snapshot(&pool, &ls, slot);
+        assert_eq!(got, vec![other_h], "neither the parent nor {child_h:?}");
     }
 }

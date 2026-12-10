@@ -225,6 +225,71 @@ async fn forged_first_block_of_a_pv9_to_pv10_conway_fork_applies() {
     );
 }
 
+/// A pool holding one signed spend (fee 400_000, valid under the tip's parameters) on a ledger
+/// whose queued next-epoch parameters raise `min_fee_b` to 5_000_000: valid now, refused by the
+/// ledger the next boundary produces.
+async fn pool_with_a_tx_the_next_boundary_refuses(h: &mut Harness) -> Hash32 {
+    use super::startup_replay_tests::{output_to, signed_spend, spender};
+    use dugite_primitives::transaction::TransactionInput;
+    let sk = spender();
+    let input = TransactionInput {
+        transaction_id: Hash32::from_bytes([0x4b; 32]),
+        index: 0,
+    };
+    {
+        let mut ls = h.node.ledger_state.write().await;
+        ls.utxo
+            .utxo_set
+            .insert(input.clone(), output_to(&sk, 10_000_000));
+        let mut next = ls.epochs.protocol_params.clone();
+        next.min_fee_b = 5_000_000;
+        std::sync::Arc::make_mut(&mut ls.gov.governance).future_pparams =
+            FuturePParams::DefinitePParamsUpdate(Box::new(next));
+    }
+    let tx = signed_spend(&sk, input, 10_000_000);
+    let hash = tx.hash;
+    h.node.mempool.add_tx(hash, tx, 200).expect("pooled");
+    hash
+}
+
+/// The forger asks for the pool as the ledger TICKED to the forging slot sees it: a tx that the
+/// parameters of the boundary refuse is left out of the first block after it (and stays in the
+/// pool), where the pool as it stood would have put it in a block the node's own apply rejects.
+/// Passing the tip's slot instead of the forging slot to the snapshot fails this.
+#[tokio::test(flavor = "multi_thread")]
+async fn forged_first_block_after_a_boundary_leaves_out_a_tx_the_new_parameters_refuse() {
+    let mut h = Harness::new(10).await;
+    let _parent = h.bootstrap(Era::Conway, 10).await;
+    h.enable_forging().await;
+    let hash = pool_with_a_tx_the_next_boundary_refuses(&mut h).await;
+
+    let (_, block_hash) = h
+        .forge_first_block_in(EPOCH_LENGTH, EPOCH_LENGTH + 100)
+        .await
+        .expect("a block without the refused tx applies");
+    assert!(
+        h.stored_block(&block_hash).await.transactions.is_empty(),
+        "the tx the new minimum fee refuses is not in the block"
+    );
+    assert!(h.node.mempool.contains(&hash), "the pool is not touched");
+}
+
+/// Control: the same pool and the same tx, forged INSIDE the ledger's epoch (no tick), where the
+/// tip's parameters apply: the tx is in the block.
+#[tokio::test(flavor = "multi_thread")]
+async fn forged_block_inside_the_epoch_keeps_a_tx_the_next_boundary_would_refuse() {
+    let mut h = Harness::new(10).await;
+    let parent = h.bootstrap(Era::Conway, 10).await;
+    h.enable_forging().await;
+    let hash = pool_with_a_tx_the_next_boundary_refuses(&mut h).await;
+    let (_, block_hash) = h
+        .forge_first_block_in(parent.0 + 1, EPOCH_LENGTH - 1)
+        .await
+        .expect("a block inside epoch 0 applies");
+    let txs = h.stored_block(&block_hash).await.transactions;
+    assert_eq!(txs.iter().map(|t| t.hash).collect::<Vec<_>>(), vec![hash]);
+}
+
 /// A slot inside the ledger's own epoch needs no tick: the era is the ledger's,
 /// even when a fork is due at the NEXT boundary.
 #[tokio::test(flavor = "multi_thread")]

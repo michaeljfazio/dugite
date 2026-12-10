@@ -1086,8 +1086,31 @@ impl Mempool {
             max_size,
             max_block_ex_mem,
             max_block_ex_steps,
-            forge_slot,
-            |_| true,
+            |tx| {
+                // TTL guard at forge-slot. Haskell `inInterval`
+                // (`Cardano.Ledger.Shelley.Rules.Utxo`): the tx is valid only
+                // when `slot < invalidHereafter`.  Equality is OUT of the
+                // interval, so a tx with `ttl == forge_slot` would produce a
+                // block that fails Phase-1 with `OutsideValidityIntervalUTxO`.
+                // We do NOT stop at it: later txs in the FIFO may have larger
+                // TTLs (TTL is set client-side, not monotonic with arrival order).
+                match (forge_slot, tx.body.ttl) {
+                    (Some(slot), Some(tx_ttl)) if tx_ttl.0 <= slot.0 => {
+                        // WARN: tx will be skipped from every block going
+                        // forward until evicted by the TTL-sweep task, so
+                        // operators can detect accumulation of stale txs.
+                        warn!(
+                            target: "forge",
+                            tx   = %tx.hash,
+                            ttl  = tx_ttl.0,
+                            slot = slot.0,
+                            "TraceForgeDropTtlExpired: tx dropped from block (TTL expired at forge slot)",
+                        );
+                        false
+                    }
+                    _ => true,
+                }
+            },
         )
     }
 
@@ -1100,8 +1123,8 @@ impl Mempool {
     /// the pool revalidated against the ledger ticked to the forging slot, WITHOUT touching
     /// the pool itself. `accept` runs on the candidates in FIFO order, once each, and not
     /// under any mempool lock (a verdict may take a Plutus evaluation; admission goes on). It
-    /// is called only for a tx that passed the TTL guard, and a candidate is judged before the
-    /// size and ExUnit budgets are checked.
+    /// judges every candidate before the size and ExUnit budgets are checked, so a verdict that
+    /// refuses a tx (an expired TTL included) lets the caller exclude its dependents.
     #[allow(clippy::too_many_arguments)]
     pub fn get_txs_for_block_filtered(
         &self,
@@ -1109,7 +1132,6 @@ impl Mempool {
         max_size: usize,
         max_block_ex_mem: u64,
         max_block_ex_steps: u64,
-        forge_slot: Option<dugite_primitives::time::SlotNo>,
         mut accept: impl FnMut(&Transaction) -> bool,
     ) -> Vec<Transaction> {
         // The FIFO order, tombstones dropped, copied out so no lock is held across `accept`.
@@ -1141,34 +1163,6 @@ impl Mempool {
             // Clone the entry out so the map shard is not held across `accept`.
             let entry = self.txs.get(tx_hash).map(|e| e.clone());
             if let Some(entry) = entry {
-                // TTL guard at forge-slot. Haskell `inInterval`
-                // (`Cardano.Ledger.Shelley.Rules.Utxo`): the tx is valid only
-                // when `slot < invalidHereafter`.  Equality is OUT of the
-                // interval, so a tx with `ttl == forge_slot` would produce a
-                // block that fails Phase-1 with
-                // `OutsideValidityIntervalUTxO`.  Use `tx_ttl <= slot` to
-                // skip the tx when it has already expired AT the forge slot,
-                // matching the corrected phase1 check `current_slot >= ttl`.
-                // We do NOT `break` because later txs in the FIFO may have
-                // larger TTLs (TTL is set client-side, not monotonic with
-                // arrival order).
-                if let (Some(slot), Some(tx_ttl)) = (forge_slot, entry.tx.body.ttl) {
-                    if tx_ttl.0 <= slot.0 {
-                        // WARN: tx will be skipped from every block going
-                        // forward until evicted by the TTL-sweep task.
-                        // Logged at WARN so operators can detect mempool
-                        // accumulation of stale txs (e.g. submitted against
-                        // a slot that has already passed).
-                        warn!(
-                            target: "forge",
-                            tx   = %tx_hash,
-                            ttl  = tx_ttl.0,
-                            slot = slot.0,
-                            "TraceForgeDropTtlExpired: tx dropped from block (TTL expired at forge slot)",
-                        );
-                        continue;
-                    }
-                }
                 if !accept(&entry.tx) {
                     continue;
                 }
@@ -5764,30 +5758,5 @@ mod tests {
             1,
             "cert tx with no TTL must never be excluded by the TTL guard"
         );
-    }
-
-    // ---- forge-time snapshot: filtered selection ----
-
-    /// A candidate the filter refuses is skipped: it spends no budget, later candidates are
-    /// still taken, and it stays in the pool.
-    #[test]
-    fn filtered_selection_skips_refused_txs_without_removing_them() {
-        let mempool = Mempool::new(default_config());
-        let mut hashes = Vec::new();
-        for _ in 0..3 {
-            let mut tx = make_dummy_tx();
-            // `make_dummy_tx` leaves the hash zero; key each tx by its (unique) input id.
-            tx.hash = tx.body.inputs[0].transaction_id;
-            hashes.push(tx.hash);
-            mempool.add_tx(tx.hash, tx, 100).unwrap();
-        }
-        let refused = hashes[0];
-        // Budget for exactly two txs: the refused one must not eat into it.
-        let got = mempool
-            .get_txs_for_block_filtered(10, 200, u64::MAX, u64::MAX, None, |tx| tx.hash != refused);
-        let got: Vec<_> = got.iter().map(|t| t.hash).collect();
-        assert_eq!(got, vec![hashes[1], hashes[2]]);
-        assert!(mempool.contains(&refused), "the pool is not modified");
-        assert_eq!(mempool.len(), 3);
     }
 }

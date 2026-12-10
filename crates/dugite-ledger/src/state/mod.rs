@@ -3335,6 +3335,10 @@ impl LedgerState {
     /// quorum fold applied to the current parameters). The same forecast, and the same note on
     /// a gap of two or more epochs, as [`Self::block_capacity_after_tick`].
     ///
+    /// A queued `PotentialPParamsUpdate` (with or without parameters) is NOT known to the tick
+    /// and yields the CURRENT parameters, as `knownFuturePParams` / TICKF do
+    /// ([`FuturePParams::next_epoch_pparams`]); only a `DefinitePParamsUpdate` is adopted.
+    ///
     /// Only the parameter change is modelled. Everything else a real tick does at a boundary
     /// (enactment of other governance actions, committee changes, reward and pool updates)
     /// is not, so a predicate that reads that state still sees the tip's.
