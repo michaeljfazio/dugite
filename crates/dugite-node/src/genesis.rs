@@ -992,6 +992,31 @@ impl ShelleyGenesis {
         }
     }
 
+    /// Give a ledger loaded from a snapshot, or imported from a Haskell/Mithril state, the
+    /// genesis delegates it lacks. A ledger that already holds a map keeps it: it is the
+    /// ledger state's `dsGenDelegs`, which an adopted `GenesisKeyDelegation` may have changed
+    /// since the genesis file was written, and which Haskell never re-reads from the file
+    /// (cardano-ledger 95b369053fd3 `Shelley/API/ByronTranslation.hs` L134-135 and L179,
+    /// `Shelley/Translation.hs` L99-104). Reseeding from the file on every start would put the
+    /// retired keys back and change the MIR quorum and the overlay-schedule checks.
+    pub fn seed_loaded_ledger_genesis_delegates(&self, state: &mut dugite_ledger::LedgerState) {
+        let entries = self.gen_delegs_entries();
+        if entries.is_empty() {
+            return;
+        }
+        if state.seed_genesis_delegates_if_absent(&entries) {
+            tracing::debug!(
+                count = entries.len(),
+                "Loaded genesis delegates for overlay schedule validation"
+            );
+        } else {
+            tracing::debug!(
+                count = state.genesis_delegates.len(),
+                "Kept the ledger's genesis delegates (not reseeded from the genesis file)"
+            );
+        }
+    }
+
     /// Convert genesis delegations to wire-format triples for N2C encoding.
     ///
     /// Each entry is (genesis_key_hash_28, delegate_key_hash_28, vrf_hash_32)
