@@ -225,8 +225,11 @@ struct MempoolEntry {
 ///
 /// Capacity is enforced across multiple dimensions: transaction count,
 /// total bytes, execution units (mem + steps), and reference script bytes.
-/// When full, lowest-fee-density transactions are evicted to make room
-/// for higher-density newcomers.
+/// A transaction that does not fit is refused and nothing is evicted: as in
+/// Haskell (`pureTryAddTx`, ouroboros-consensus release-5.4.0.1 `Mempool/Update.hs`
+/// L423-425), the pool's content changes only when a block is applied, a tx expires
+/// or revalidation drops it. (Haskell blocks the submitter until there is room; that
+/// is not implemented here, so the submitter is refused.)
 ///
 /// Input-conflict checking is enforced at admission: a new transaction whose
 /// inputs overlap with any existing mempool transaction is rejected immediately
@@ -321,8 +324,6 @@ pub enum MempoolError {
     TooLarge { size: usize },
     #[error("Validation error: {0}")]
     ValidationFailed(String),
-    #[error("Insufficient priority: new tx fee density too low to evict existing transactions")]
-    InsufficientPriority,
     /// Rejected because another mempool tx already spends the same input.
     /// `claimed_by` is the hash of the tx that holds the conflicting input.
     #[error("Input conflict: input already claimed by mempool tx {claimed_by}")]
@@ -429,8 +430,8 @@ impl Mempool {
 
     /// Add a transaction charged its full Haskell measure: `size_bytes` (plus
     /// [`capacity::PER_TX_OVERHEAD`]), its redeemers' ExUnits and `ref_scripts_bytes`
-    /// (`txNonDistinctRefScriptsSize`, see [`capacity::measure_ref_scripts`]), with its body's
-    /// fee as its eviction priority.
+    /// (`txNonDistinctRefScriptsSize`, see [`capacity::measure_ref_scripts`]), and its body's
+    /// fee (which orders block building).
     pub fn add_tx_measured(
         &self,
         tx_hash: TransactionHash,
@@ -457,42 +458,30 @@ impl Mempool {
     /// (ouroboros-consensus release-5.4.0.1 `Mempool/Update.hs` L227-236 and L423-425): does
     /// `measure` fit what the mempool holds now?
     ///
-    /// Haskell blocks the submitter while it does not. dugite refuses with
-    /// [`MempoolError::Full`] instead, except that a tx whose fee density beats the
-    /// lowest-density tx in the pool passes: admission may evict for it
-    /// ([`add_tx_full`](Self::add_tx_full)), and that decision is made only after it has been
-    /// validated. This check never admits anything; the insert re-checks under its lock.
-    /// `measure.bytes` is not read: the bytes charged are `size_bytes` plus the overhead.
+    /// Haskell blocks the submitter while it does not; dugite refuses with
+    /// [`MempoolError::Full`]. Nothing is evicted, whatever the tx's fee. The insert
+    /// re-checks under its lock.
     pub fn check_capacity(
         &self,
         measure: &TxMeasure,
-        fee: Lovelace,
         size_bytes: usize,
     ) -> Result<(), MempoolError> {
         let ref_scripts = usize::try_from(measure.ref_scripts_bytes).unwrap_or(usize::MAX);
-        if !self.needs_eviction(size_bytes, measure.ex_mem, measure.ex_steps, ref_scripts) {
-            return Ok(());
-        }
-        let worst = self.fee_index.read().iter().next_back().copied();
-        let outbids_worst = worst.is_some_and(|w| {
-            let new_size = size_bytes.max(1) as u128;
-            (fee.0 as u128) * (w.size as u128) > (w.fee as u128) * new_size
-        });
-        if outbids_worst {
-            Ok(())
-        } else {
+        if self.exceeds_capacity(size_bytes, measure.ex_mem, measure.ex_steps, ref_scripts) {
             Err(MempoolError::Full {
                 max: self.config.read().max_transactions,
             })
+        } else {
+            Ok(())
         }
     }
 
     /// Add a transaction with full multi-dimensional capacity tracking and fairness.
     ///
     /// This is the primary admission method. All dimensions (count, bytes, ExUnits,
-    /// reference scripts) are checked. If any dimension is exceeded, the mempool
-    /// attempts to evict lowest-fee-density transactions to make room — but only
-    /// if the new tx has higher fee density than the worst existing tx.
+    /// reference scripts) are checked. If any dimension would be exceeded the tx is
+    /// refused with [`MempoolError::Full`] and the pool is left as it was: admission
+    /// never evicts (Haskell's `pureTryAddTx` has no eviction).
     ///
     /// The `origin` parameter controls dual-FIFO fairness: remote submissions are
     /// serialized through an additional mutex so local clients get equal weight.
@@ -568,15 +557,19 @@ impl Mempool {
             }
         }
 
-        // Try eviction if any capacity dimension would be exceeded
-        if !self.ensure_capacity(
-            size_bytes,
-            fee.0,
-            ex_units_mem,
-            ex_units_steps,
-            ref_scripts_bytes,
-        )? {
-            return Err(MempoolError::InsufficientPriority);
+        // A tx that does not fit is refused; admission never evicts (`pureTryAddTx`,
+        // ouroboros-consensus release-5.4.0.1 `Mempool/Update.hs` L423-425).
+        if self.exceeds_capacity(size_bytes, ex_units_mem, ex_units_steps, ref_scripts_bytes) {
+            let max = self.config.read().max_transactions;
+            debug!(
+                hash = %tx_hash.to_hex(),
+                size_bytes,
+                ex_mem = ex_units_mem,
+                ex_steps = ex_units_steps,
+                ref_scripts = ref_scripts_bytes,
+                "Mempool: full, refusing tx"
+            );
+            return Err(MempoolError::Full { max });
         }
 
         // Atomically reserve a slot: increment tx_count first, then check capacity.
@@ -592,7 +585,11 @@ impl Mempool {
             return Err(MempoolError::Full { max: cfg_max_txs });
         }
 
-        let total = self.measured_bytes();
+        // `count` is the number of txs pooled BEFORE this one (the value `fetch_add`
+        // returned), so this is `msNumBytes` of the pool before it plus this tx's
+        // `txInBlockSize`, the same sum `exceeds_capacity` checks.
+        let total = (*self.total_bytes.read())
+            .saturating_add(count.saturating_mul(capacity::PER_TX_OVERHEAD as usize));
         if total + size_bytes + capacity::PER_TX_OVERHEAD as usize > cfg_max_bytes {
             self.tx_count.fetch_sub(1, Ordering::Relaxed);
             warn!(
@@ -697,7 +694,7 @@ impl Mempool {
             let mut order = self.order.write();
             if order.len() >= ORDER_DEQUE_MAX {
                 // Hard cap hit — this should be unreachable in practice because
-                // ensure_capacity evicts before we get here, but treat it as a
+                // the count bound refuses before we get here, but treat it as a
                 // safety net against tombstone accumulation races.
                 warn!(
                     cap = ORDER_DEQUE_MAX,
@@ -739,60 +736,8 @@ impl Mempool {
         Ok(MempoolAddResult::Added)
     }
 
-    /// Ensure capacity across all dimensions by evicting lowest-fee-density txs.
-    /// Returns Ok(true) if capacity is available, Ok(false) if eviction wasn't
-    /// possible (new tx has insufficient priority), or Err on other failures.
-    fn ensure_capacity(
-        &self,
-        new_size: usize,
-        new_fee: u64,
-        new_ex_mem: u64,
-        new_ex_steps: u64,
-        new_ref_scripts: usize,
-    ) -> Result<bool, MempoolError> {
-        loop {
-            let needs_eviction =
-                self.needs_eviction(new_size, new_ex_mem, new_ex_steps, new_ref_scripts);
-            if !needs_eviction {
-                return Ok(true);
-            }
-
-            // Find the worst (lowest fee density) tx
-            let worst = {
-                let fee_index = self.fee_index.read();
-                fee_index.iter().next_back().copied()
-            };
-
-            let worst = match worst {
-                Some(w) => w,
-                None => return Ok(true), // Empty mempool, capacity must be available
-            };
-
-            // Check if new tx has better fee density than the worst existing tx
-            let new_size_cmp = if new_size == 0 {
-                1u128
-            } else {
-                new_size as u128
-            };
-            let new_density = (new_fee as u128) * (worst.size as u128);
-            let worst_density = (worst.fee as u128) * new_size_cmp;
-            if new_density <= worst_density {
-                return Ok(false);
-            }
-
-            // Evict the worst tx
-            debug!(
-                evicted_hash = %worst.tx_hash.to_hex(),
-                evicted_fee = worst.fee,
-                evicted_size = worst.size,
-                "Mempool: evicting lowest-density tx for capacity"
-            );
-            self.remove_tx(&worst.tx_hash);
-        }
-    }
-
     /// Check if any capacity dimension would be exceeded by adding a tx with the given resources.
-    fn needs_eviction(
+    fn exceeds_capacity(
         &self,
         new_size: usize,
         new_ex_mem: u64,
@@ -2463,14 +2408,8 @@ mod tests {
             .unwrap();
         assert_eq!(mempool.tx_count.load(Ordering::Relaxed), 1);
 
-        // This tx should be rejected for exceeding max_bytes, counter must stay at 1. It bids
-        // no fee, so it cannot evict the first (`add_tx` charges the body's fee).
-        let result = mempool.add_tx_with_fee(
-            Hash32::from_bytes([2u8; 32]),
-            make_dummy_tx(),
-            100,
-            Lovelace(0),
-        );
+        // This tx should be rejected for exceeding max_bytes, counter must stay at 1
+        let result = mempool.add_tx(Hash32::from_bytes([2u8; 32]), make_dummy_tx(), 100);
         assert!(result.is_err());
         assert_eq!(mempool.tx_count.load(Ordering::Relaxed), 1);
     }
@@ -3127,7 +3066,6 @@ mod tests {
         assert_eq!(mempool.total_ex_steps(), 4000);
 
         // Add tx with 200 mem — would exceed max_ex_mem (900+200=1100 > 1000)
-        // New tx has same fee density as existing, so eviction should fail
         let result = mempool.add_tx_full(
             Hash32::from_bytes([3u8; 32]),
             make_dummy_tx(),
@@ -3177,113 +3115,168 @@ mod tests {
         assert!(result.is_err());
     }
 
-    #[test]
-    fn test_eviction_frees_all_dimensions() {
-        let config = MempoolConfig {
-            max_transactions: 2,
-            max_ex_mem: 1000,
-            ..default_config()
-        };
-        let mempool = Mempool::new(config);
-
-        // tx1: low fee density, high ex_mem
-        mempool
-            .add_tx_full(
-                Hash32::from_bytes([1u8; 32]),
-                make_dummy_tx(),
-                100,
-                Lovelace(100),
-                800,
-                0,
-                0,
-                TxOrigin::Local,
-            )
-            .unwrap();
-
-        // tx2: medium fee density
-        mempool
-            .add_tx_full(
-                Hash32::from_bytes([2u8; 32]),
-                make_dummy_tx(),
-                100,
-                Lovelace(200),
-                100,
-                0,
-                0,
-                TxOrigin::Local,
-            )
-            .unwrap();
-
-        assert_eq!(mempool.len(), 2);
-        assert_eq!(mempool.total_ex_mem(), 900);
-
-        // tx3: highest fee density — should evict tx1 (lowest density)
-        let result = mempool.add_tx_full(
-            Hash32::from_bytes([3u8; 32]),
-            make_dummy_tx(),
-            100,
-            Lovelace(500),
-            50,
-            0,
-            0,
-            TxOrigin::Local,
-        );
-        assert!(result.is_ok());
-        assert_eq!(mempool.len(), 2);
-        assert!(!mempool.contains(&Hash32::from_bytes([1u8; 32]))); // evicted
-        assert!(mempool.contains(&Hash32::from_bytes([2u8; 32])));
-        assert!(mempool.contains(&Hash32::from_bytes([3u8; 32])));
-        // ex_mem should be 100 (tx2) + 50 (tx3) = 150
-        assert_eq!(mempool.total_ex_mem(), 150);
+    /// Everything an observer can read of the pool's content and measure.
+    fn pool_fingerprint(mempool: &Mempool) -> (Vec<TransactionHash>, usize, u64, u64, usize) {
+        (
+            mempool.tx_hashes_ordered(),
+            mempool.measured_bytes(),
+            mempool.total_ex_mem(),
+            mempool.total_ex_steps(),
+            mempool.total_ref_scripts_bytes(),
+        )
     }
 
+    /// Admission never evicts (`pureTryAddTx`, ouroboros-consensus release-5.4.0.1
+    /// `Mempool/Update.hs` L423-425): a full pool refuses a tx paying any fee, from either
+    /// origin, in every dimension, and is left exactly as it was.
     #[test]
-    fn test_eviction_insufficient_priority() {
-        let config = MempoolConfig {
+    fn a_full_pool_refuses_a_higher_fee_tx_and_evicts_nothing() {
+        // (count, bytes, ex_mem, ex_steps, ref) of the tx that no longer fits; each fills one
+        // dimension of the config below on top of the two pooled txs.
+        let overflow: [(usize, u64, u64, usize); 4] = [
+            (100, 0, 0, 0), // bytes: 2 * 104 + 104 > 300
+            (1, 300, 0, 0), // ex_mem: 800 + 300 > 1000
+            (1, 0, 300, 0), // ex_steps
+            (1, 0, 0, 300), // ref scripts
+        ];
+        for (size, mem, steps, refs) in overflow {
+            for origin in [TxOrigin::Local, TxOrigin::Remote] {
+                let mempool = Mempool::new(MempoolConfig {
+                    max_transactions: 16,
+                    max_bytes: 300,
+                    max_ex_mem: 1000,
+                    max_ex_steps: 1000,
+                    max_ref_scripts_bytes: 1000,
+                });
+                for (i, fee) in [(1u8, 100u64), (2, 200)] {
+                    mempool
+                        .add_tx_full(
+                            Hash32::from_bytes([i; 32]),
+                            make_dummy_tx(),
+                            100,
+                            Lovelace(fee),
+                            400,
+                            400,
+                            400,
+                            TxOrigin::Local,
+                        )
+                        .unwrap();
+                }
+                let before = pool_fingerprint(&mempool);
+                let measure = TxMeasure {
+                    bytes: size as u64 + capacity::PER_TX_OVERHEAD,
+                    ex_mem: mem,
+                    ex_steps: steps,
+                    ref_scripts_bytes: refs as u64,
+                };
+                assert!(
+                    matches!(
+                        mempool.check_capacity(&measure, size),
+                        Err(MempoolError::Full { .. })
+                    ),
+                    "the pre-validation check refuses"
+                );
+                let result = mempool.add_tx_full(
+                    Hash32::from_bytes([3u8; 32]),
+                    make_dummy_tx(),
+                    size,
+                    Lovelace(u64::MAX / 2), // outbids every pooled tx by any measure
+                    mem,
+                    steps,
+                    refs,
+                    origin,
+                );
+                assert!(
+                    matches!(result, Err(MempoolError::Full { .. })),
+                    "{origin:?} {size}/{mem}/{steps}/{refs}: {result:?}"
+                );
+                assert_eq!(pool_fingerprint(&mempool), before, "the pool is unchanged");
+                assert!(!mempool.contains(&Hash32::from_bytes([3u8; 32])));
+            }
+        }
+    }
+
+    /// The count bound refuses the same way: no eviction, whatever the fee.
+    #[test]
+    fn a_pool_at_its_count_bound_refuses_and_evicts_nothing() {
+        let mempool = Mempool::new(MempoolConfig {
             max_transactions: 2,
             ..default_config()
-        };
-        let mempool = Mempool::new(config);
-
-        // Fill with high-fee txs
-        mempool
-            .add_tx_full(
-                Hash32::from_bytes([1u8; 32]),
-                make_dummy_tx(),
-                100,
-                Lovelace(1000),
-                0,
-                0,
-                0,
-                TxOrigin::Local,
-            )
-            .unwrap();
-        mempool
-            .add_tx_full(
-                Hash32::from_bytes([2u8; 32]),
-                make_dummy_tx(),
-                100,
-                Lovelace(900),
-                0,
-                0,
-                0,
-                TxOrigin::Local,
-            )
-            .unwrap();
-
-        // Try to add low-fee tx — should fail with InsufficientPriority
+        });
+        for (i, fee) in [(1u8, 1u64), (2, 1)] {
+            mempool
+                .add_tx_full(
+                    Hash32::from_bytes([i; 32]),
+                    make_dummy_tx(),
+                    100,
+                    Lovelace(fee),
+                    0,
+                    0,
+                    0,
+                    TxOrigin::Local,
+                )
+                .unwrap();
+        }
+        let before = pool_fingerprint(&mempool);
         let result = mempool.add_tx_full(
             Hash32::from_bytes([3u8; 32]),
             make_dummy_tx(),
             100,
-            Lovelace(50),
+            Lovelace(1_000_000),
             0,
             0,
             0,
-            TxOrigin::Local,
+            TxOrigin::Remote,
         );
-        assert!(matches!(result, Err(MempoolError::InsufficientPriority)));
-        assert_eq!(mempool.len(), 2);
+        assert!(
+            matches!(result, Err(MempoolError::Full { max: 2 })),
+            "{result:?}"
+        );
+        assert_eq!(pool_fingerprint(&mempool), before);
+    }
+
+    /// One byte accounting, Haskell's `txInBlockSize` (size + 4 per tx): a pool filled to
+    /// exactly its byte capacity holds it, and a tx one byte too large for the room left is
+    /// refused, both by the pre-validation check and by the insert.
+    #[test]
+    fn byte_capacity_is_filled_exactly_with_four_bytes_per_tx() {
+        let mempool = Mempool::new(MempoolConfig {
+            max_bytes: 2 * (100 + 4) + (50 + 4),
+            ..default_config()
+        });
+        let add = |i: u8, size: usize| {
+            mempool.add_tx_full(
+                Hash32::from_bytes([i; 32]),
+                make_dummy_tx(),
+                size,
+                Lovelace(1),
+                0,
+                0,
+                0,
+                TxOrigin::Local,
+            )
+        };
+        add(1, 100).unwrap();
+        add(2, 100).unwrap();
+        assert_eq!(mempool.measured_bytes(), 208);
+        // 54 bytes of room: a 51-byte tx (measure 55) is refused, a 50-byte one fits exactly.
+        let too_big = TxMeasure {
+            bytes: 51 + capacity::PER_TX_OVERHEAD,
+            ..TxMeasure::default()
+        };
+        assert!(mempool.check_capacity(&too_big, 51).is_err());
+        assert!(matches!(add(3, 51), Err(MempoolError::Full { .. })));
+        let fits = TxMeasure {
+            bytes: 50 + capacity::PER_TX_OVERHEAD,
+            ..TxMeasure::default()
+        };
+        assert!(mempool.check_capacity(&fits, 50).is_ok());
+        add(4, 50).expect("fills the byte capacity exactly");
+        assert_eq!(mempool.measured_bytes(), 2 * (100 + 4) + (50 + 4));
+        assert!(
+            matches!(add(5, 0), Err(MempoolError::Full { .. })),
+            "a full pool takes nothing"
+        );
     }
 
     #[test]
@@ -3602,7 +3595,7 @@ mod tests {
     // ===== Capacity limit tests =====
 
     #[test]
-    fn test_max_transactions_evicts_lowest_density() {
+    fn test_max_transactions_refuses_without_evicting() {
         let config = MempoolConfig {
             max_transactions: 3,
             max_bytes: 1_000_000,
@@ -3629,7 +3622,8 @@ mod tests {
         }
         assert_eq!(mempool.len(), 3);
 
-        // Add tx with higher fee density than the lowest - should evict tx [1]
+        // A tx with a higher fee density than any pooled tx is refused: admission never
+        // evicts (`pureTryAddTx`).
         let result = mempool.add_tx_full(
             Hash32::from_bytes([4u8; 32]),
             make_tx_with_fee(5000),
@@ -3640,11 +3634,13 @@ mod tests {
             0,
             TxOrigin::Local,
         );
-        assert!(result.is_ok());
+        assert!(
+            matches!(result, Err(MempoolError::Full { max: 3 })),
+            "{result:?}"
+        );
         assert_eq!(mempool.len(), 3);
-        // Lowest fee density (tx [1], fee=1000) should have been evicted
-        assert!(!mempool.contains(&Hash32::from_bytes([1u8; 32])));
-        assert!(mempool.contains(&Hash32::from_bytes([4u8; 32])));
+        assert!(mempool.contains(&Hash32::from_bytes([1u8; 32])));
+        assert!(!mempool.contains(&Hash32::from_bytes([4u8; 32])));
     }
 
     #[test]
@@ -3686,7 +3682,8 @@ mod tests {
             )
             .unwrap();
 
-        // Add tx of 200 bytes with higher fee density - should evict lowest to make room
+        // A third 200-byte tx (measure 204, 408 + 204 > 500) is refused whatever its fee;
+        // nothing is evicted.
         let result = mempool.add_tx_full(
             Hash32::from_bytes([3u8; 32]),
             make_tx_with_fee(300),
@@ -3697,10 +3694,13 @@ mod tests {
             0,
             TxOrigin::Local,
         );
-        assert!(result.is_ok());
+        assert!(
+            matches!(result, Err(MempoolError::Full { .. })),
+            "{result:?}"
+        );
         assert_eq!(mempool.len(), 2);
-        // Lowest density tx should have been evicted
-        assert!(!mempool.contains(&Hash32::from_bytes([1u8; 32])));
+        assert!(mempool.contains(&Hash32::from_bytes([1u8; 32])));
+        assert_eq!(mempool.measured_bytes(), 408);
     }
 
     #[test]
@@ -3728,7 +3728,7 @@ mod tests {
             )
             .unwrap();
 
-        // Add tx consuming 600 ex_mem with higher density - should evict first
+        // A second 600-ex_mem tx does not fit; it is refused, whatever its fee.
         let result = mempool.add_tx_full(
             Hash32::from_bytes([2u8; 32]),
             make_tx_with_fee(200),
@@ -3739,10 +3739,13 @@ mod tests {
             0,
             TxOrigin::Local,
         );
-        assert!(result.is_ok());
+        assert!(
+            matches!(result, Err(MempoolError::Full { .. })),
+            "{result:?}"
+        );
         assert_eq!(mempool.len(), 1);
-        assert!(mempool.contains(&Hash32::from_bytes([2u8; 32])));
-        assert!(!mempool.contains(&Hash32::from_bytes([1u8; 32])));
+        assert!(mempool.contains(&Hash32::from_bytes([1u8; 32])));
+        assert_eq!(mempool.total_ex_mem(), 600);
     }
 
     #[test]
@@ -3770,7 +3773,7 @@ mod tests {
             )
             .unwrap();
 
-        // Add tx consuming 3000 ex_steps with higher density - should evict first
+        // A second 3000-ex_steps tx does not fit; it is refused, whatever its fee.
         let result = mempool.add_tx_full(
             Hash32::from_bytes([2u8; 32]),
             make_tx_with_fee(200),
@@ -3781,13 +3784,17 @@ mod tests {
             0,
             TxOrigin::Local,
         );
-        assert!(result.is_ok());
+        assert!(
+            matches!(result, Err(MempoolError::Full { .. })),
+            "{result:?}"
+        );
         assert_eq!(mempool.len(), 1);
-        assert!(mempool.contains(&Hash32::from_bytes([2u8; 32])));
+        assert!(mempool.contains(&Hash32::from_bytes([1u8; 32])));
+        assert_eq!(mempool.total_ex_steps(), 3000);
     }
 
     #[test]
-    fn test_fee_density_ordering_after_eviction() {
+    fn test_fee_density_ordering_after_removal() {
         let config = MempoolConfig {
             max_transactions: 3,
             max_bytes: 1_000_000,
@@ -3820,7 +3827,8 @@ mod tests {
         assert_eq!(txs[1].body.fee, Lovelace(200));
         assert_eq!(txs[2].body.fee, Lovelace(100)); // lowest
 
-        // Evict lowest by adding a higher-fee tx
+        // Remove the lowest (as a block including it would), then add a higher-fee tx
+        mempool.remove_tx(&Hash32::from_bytes([1u8; 32]));
         mempool
             .add_tx_full(
                 Hash32::from_bytes([4u8; 32]),
