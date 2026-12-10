@@ -30,6 +30,10 @@ struct QueryMock {
     tip_slot: u64,
     tip_hash: [u8; 32],
     tip_block_no: u64,
+    /// The ledger era `current_era` reports.
+    era: Era,
+    /// The transaction `tx_by_hash` finds, whatever hash is asked for.
+    tx: Option<RawTx>,
 }
 
 #[async_trait]
@@ -84,6 +88,9 @@ impl LedgerContext for QueryMock {
         _: Option<&[u8]>,
     ) -> Result<Vec<UtxoSnapshot>, RpcError> {
         Ok(Vec::new())
+    }
+    async fn current_era(&self) -> Result<Era, RpcError> {
+        Ok(self.era)
     }
     async fn params_at_tip(&self) -> Result<ParamsView, RpcError> {
         Ok(ParamsView {
@@ -179,7 +186,7 @@ impl LedgerContext for QueryMock {
         Ok(None)
     }
     async fn tx_by_hash(&self, _: &TransactionHash) -> Result<Option<RawTx>, RpcError> {
-        Ok(None)
+        Ok(self.tx.clone())
     }
     async fn ledger_state(&self) -> Result<dugite_rpc::LedgerStateView, RpcError> {
         Ok(dugite_rpc::LedgerStateView {
@@ -278,6 +285,8 @@ fn make_mock() -> QueryMock {
         tip_slot: 12_345,
         tip_hash: [0xAB; 32],
         tip_block_no: 99,
+        era: Era::Conway,
+        tx: None,
     }
 }
 
@@ -874,5 +883,53 @@ async fn search_utxos_native_bytes_are_the_reencoded_output_not_its_wire_bytes()
     );
     assert_eq!(resp.items[0].native_bytes, haskell_reencode());
     assert_ne!(resp.items[0].native_bytes, wire);
+    server.stop().await;
+}
+
+// ─── ReadTx: decoded in the ledger's era ─────────────────────────────────
+
+/// A minimal Shelley transaction, `[body, witnesses, metadata]`, whose body carries an
+/// `update` (key 6, `[{}, 0]`): a field of every body before Conway, which Conway removed,
+/// so Conway's decoder refuses the body as an unknown key.
+fn shelley_tx_bytes() -> Vec<u8> {
+    vec![
+        0x83, // [body, witnesses, metadata]
+        0xa5, 0x00, 0x80, 0x01, 0x80, 0x02, 0x00, 0x03, 0x00, // {0: [], 1: [], 2: 0, 3: 0,
+        0x06, 0x82, 0xa0, 0x00, //  6: [{}, 0]}
+        0xa0, // {}
+        0xf6, // null
+    ]
+}
+
+/// `ReadTx` decodes the found transaction in the ledger's era. With the constant Conway id
+/// it decoded a Shelley ledger's transaction with the Conway decoder, failed, and returned
+/// the bytes with no parsed `chain`.
+#[tokio::test]
+async fn read_tx_decodes_in_the_ledger_era() {
+    use dugite_rpc::proto::v1beta::query::query_service_client::QueryServiceClient;
+    use dugite_rpc::proto::v1beta::query::ReadTxRequest;
+
+    let mut mock = make_mock();
+    mock.era = Era::Shelley;
+    mock.tx = Some(RawTx {
+        hash: Hash32::from_bytes([0x42; 32]),
+        cbor: shelley_tx_bytes(),
+    });
+    let server = TestServer::start(mock).await;
+    let mut client = QueryServiceClient::new(server.channel().await);
+    let resp = client
+        .read_tx(ReadTxRequest {
+            hash: vec![0x42; 32],
+            field_mask: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let tx = resp.tx.expect("tx found");
+    assert_eq!(tx.native_bytes, shelley_tx_bytes());
+    assert!(
+        tx.chain.is_some(),
+        "a Shelley ledger's transaction must decode as Shelley's"
+    );
     server.stop().await;
 }

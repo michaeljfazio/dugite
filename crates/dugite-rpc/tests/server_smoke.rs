@@ -72,6 +72,9 @@ impl LedgerContext for MockLedgerContext {
     ) -> Result<Vec<UtxoSnapshot>, RpcError> {
         Err(RpcError::Unimplemented("mock::utxos_by_asset"))
     }
+    async fn current_era(&self) -> Result<dugite_primitives::Era, RpcError> {
+        Ok(dugite_primitives::Era::Conway)
+    }
     async fn params_at_tip(&self) -> Result<ParamsView, RpcError> {
         Err(RpcError::Unimplemented("mock::params_at_tip"))
     }

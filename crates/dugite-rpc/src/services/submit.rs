@@ -21,10 +21,12 @@
 //! is rejected with `Status::unimplemented` before subscribing, rather
 //! than silently accepted and under-filtered.
 //!
-//! Tx era inference: SubmitTx infers the era from the SubmitTxRequest's
-//! oneof variant — only `raw` is defined at v1beta v0.19.2, so we
-//! default to Conway era id (6). A future spec revision adding explicit
-//! era hints would replace this.
+//! Tx era: a `SubmitTxRequest` / `EvalTxRequest` carries untagged raw bytes
+//! (only `raw` is defined at v1beta v0.19.2), so the transaction is decoded and
+//! submitted in the node's current ledger era (`LedgerContext::current_era`), as
+//! an N2C client tags its `GenTx` with the era `GetCurrentEra` reports. It used
+//! to be the constant Conway id 6, which decoded a pre-Conway ledger's
+//! transactions with the Conway decoder and submitted them tagged as Conway.
 //!
 //! Every emitted response is run through `masking::apply` (issue #1004)
 //! using the request's `FieldMask`.
@@ -33,12 +35,14 @@ use dugite_mempool::{MempoolEvent, MempoolRemoveReason};
 use dugite_primitives::hash::TransactionHash;
 use dugite_serialization::decode_transaction;
 use std::collections::HashSet;
+use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 use tracing::warn;
 
 use super::{mask_paths, send_masked, ServiceState};
+use crate::context::LedgerContext;
 use crate::map::message_names;
 use crate::map::patterns::{matches_tx_predicate, tx_predicate_has_unsupported_leaf};
 use crate::map::tx::tx_to_proto;
@@ -48,8 +52,13 @@ use crate::{EvalOutcome, SubmitOutcome};
 
 const SERVICE_LABEL: &str = "submit";
 
-/// Conway-era CBOR tag the spec uses for txs at PV9+ today.
-const DEFAULT_ERA_ID: u16 = 6;
+/// The HFC era id an untagged utxorpc transaction is decoded and submitted in: the
+/// node's current ledger era.
+pub(crate) async fn current_era_id(ctx: &Arc<dyn LedgerContext>) -> Result<u16, Status> {
+    let era = ctx.current_era().await.map_err(Status::from)?;
+    u16::try_from(era.to_era_index())
+        .map_err(|_| Status::internal(format!("era index of {era} does not fit a u16")))
+}
 
 /// Decide whether a `WatchMempool` event should reach the client, and
 /// what to emit if so — shared by the `v1alpha` and `v1beta` streams.
@@ -65,7 +74,8 @@ const DEFAULT_ERA_ID: u16 = 6;
 ///   is populated from the same decode (already paid for).
 ///
 /// Returns `None` when the event must not be emitted.
-fn filter_and_decode_beta(
+async fn filter_and_decode_beta(
+    ctx: &Arc<dyn LedgerContext>,
     predicate: Option<&v1beta::watch::TxPredicate>,
     tx_hash: &TransactionHash,
     raw_cbor: Option<Vec<u8>>,
@@ -74,7 +84,21 @@ fn filter_and_decode_beta(
         None => Some((raw_cbor.unwrap_or_default(), None)),
         Some(pred) => {
             let cbor = raw_cbor?;
-            let decoded = match decode_transaction(DEFAULT_ERA_ID, &cbor) {
+            // The era the mempool admitted it in: the ledger's. Without it the
+            // predicate cannot be evaluated, so the event is dropped like an
+            // undecodable one.
+            let era_id = match current_era_id(ctx).await {
+                Ok(era_id) => era_id,
+                Err(e) => {
+                    warn!(
+                        hash = %hex::encode(tx_hash.as_ref()),
+                        error = %e,
+                        "WatchMempool: ledger era unavailable; skipping event"
+                    );
+                    return None;
+                }
+            };
+            let decoded = match decode_transaction(era_id, &cbor) {
                 Ok(t) => t,
                 Err(e) => {
                     warn!(
@@ -99,12 +123,14 @@ fn filter_and_decode_beta(
 
 /// `v1alpha` wrapper over [`filter_and_decode_beta`] — recodes the
 /// parsed `Tx` into the `v1alpha` shape when present.
-fn filter_and_decode_alpha(
+async fn filter_and_decode_alpha(
+    ctx: &Arc<dyn LedgerContext>,
     predicate: Option<&v1beta::watch::TxPredicate>,
     tx_hash: &TransactionHash,
     raw_cbor: Option<Vec<u8>>,
 ) -> Option<(Vec<u8>, Option<v1alpha::submit::tx_in_mempool::ParsedState>)> {
-    let (native_bytes, parsed_beta) = filter_and_decode_beta(predicate, tx_hash, raw_cbor)?;
+    let (native_bytes, parsed_beta) =
+        filter_and_decode_beta(ctx, predicate, tx_hash, raw_cbor).await?;
     let parsed_alpha = parsed_beta.map(|p| {
         use prost::Message;
         let v1beta::submit::tx_in_mempool::ParsedState::Cardano(beta_tx) = p;
@@ -240,7 +266,8 @@ impl v1alpha::submit::submit_service_server::SubmitService for SubmitSvcAlpha {
         let req = request.into_inner();
         let raw = extract_raw_tx_alpha(&req.tx)
             .ok_or_else(|| Status::invalid_argument("EvalTxRequest.tx.raw is required"))?;
-        let outcome = self.state.context.eval_tx(DEFAULT_ERA_ID, raw).await;
+        let era_id = current_era_id(&self.state.context).await?;
+        let outcome = self.state.context.eval_tx(era_id, raw).await;
         let beta = eval_outcome_to_proto_beta(outcome);
         use prost::Message;
         let alpha = v1alpha::cardano::TxEval::decode(beta.encode_to_vec().as_slice())
@@ -259,7 +286,8 @@ impl v1alpha::submit::submit_service_server::SubmitService for SubmitSvcAlpha {
         let req = request.into_inner();
         let raw = extract_raw_tx_alpha(&req.tx)
             .ok_or_else(|| Status::invalid_argument("SubmitTxRequest.tx.raw is required"))?;
-        match self.state.context.submit_tx(DEFAULT_ERA_ID, raw).await {
+        let era_id = current_era_id(&self.state.context).await?;
+        match self.state.context.submit_tx(era_id, raw).await {
             SubmitOutcome::Accepted { hash } => {
                 Ok(Response::new(v1alpha::submit::SubmitTxResponse {
                     r#ref: hash.as_ref().to_vec(),
@@ -403,12 +431,18 @@ impl v1alpha::submit::submit_service_server::SubmitService for SubmitSvcAlpha {
         }
         let mut events = self.state.mempool_feed.subscribe();
         let (tx, rx) = mpsc::channel(self.state.config.stream_buffer);
+        let ctx = self.state.context.clone();
         tokio::spawn(async move {
             loop {
                 match events.recv().await {
                     Ok(MempoolEvent::Added { tx_hash, raw_cbor }) => {
-                        let Some((native_bytes, parsed_state)) =
-                            filter_and_decode_alpha(predicate_beta.as_ref(), &tx_hash, raw_cbor)
+                        let Some((native_bytes, parsed_state)) = filter_and_decode_alpha(
+                            &ctx,
+                            predicate_beta.as_ref(),
+                            &tx_hash,
+                            raw_cbor,
+                        )
+                        .await
                         else {
                             continue;
                         };
@@ -460,7 +494,8 @@ impl v1beta::submit::submit_service_server::SubmitService for SubmitSvcBeta {
         let req = request.into_inner();
         let raw = extract_raw_tx_beta(&req.tx)
             .ok_or_else(|| Status::invalid_argument("EvalTxRequest.tx.raw is required"))?;
-        let outcome = self.state.context.eval_tx(DEFAULT_ERA_ID, raw).await;
+        let era_id = current_era_id(&self.state.context).await?;
+        let outcome = self.state.context.eval_tx(era_id, raw).await;
         let beta = eval_outcome_to_proto_beta(outcome);
         Ok(Response::new(v1beta::submit::EvalTxResponse {
             report: Some(v1beta::submit::AnyChainEval {
@@ -476,7 +511,8 @@ impl v1beta::submit::submit_service_server::SubmitService for SubmitSvcBeta {
         let req = request.into_inner();
         let raw = extract_raw_tx_beta(&req.tx)
             .ok_or_else(|| Status::invalid_argument("SubmitTxRequest.tx.raw is required"))?;
-        match self.state.context.submit_tx(DEFAULT_ERA_ID, raw).await {
+        let era_id = current_era_id(&self.state.context).await?;
+        match self.state.context.submit_tx(era_id, raw).await {
             SubmitOutcome::Accepted { hash } => {
                 Ok(Response::new(v1beta::submit::SubmitTxResponse {
                     r#ref: hash.as_ref().to_vec(),
@@ -610,12 +646,14 @@ impl v1beta::submit::submit_service_server::SubmitService for SubmitSvcBeta {
         }
         let mut events = self.state.mempool_feed.subscribe();
         let (tx, rx) = mpsc::channel(self.state.config.stream_buffer);
+        let ctx = self.state.context.clone();
         tokio::spawn(async move {
             loop {
                 match events.recv().await {
                     Ok(MempoolEvent::Added { tx_hash, raw_cbor }) => {
                         let Some((native_bytes, parsed_state)) =
-                            filter_and_decode_beta(predicate.as_ref(), &tx_hash, raw_cbor)
+                            filter_and_decode_beta(&ctx, predicate.as_ref(), &tx_hash, raw_cbor)
+                                .await
                         else {
                             continue;
                         };

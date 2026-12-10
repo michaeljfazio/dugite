@@ -7,7 +7,7 @@ use super::encoding::cmp_non_myopic_key;
 use super::filter::{err, FilterArgError, OnEmptySet};
 use crate::node::n2c_query::types::{
     GenesisConfigSnapshot, NodeStateSnapshot, NonMyopicKey, NonMyopicRewardEntry, QueryResult,
-    ShelleyPParamsSnapshot,
+    ShelleyBasedEra, ShelleyPParamsSnapshot,
 };
 
 // ---------------------------------------------------------------------------
@@ -369,10 +369,21 @@ pub fn handle_non_myopic_rewards(
     QueryResult::NonMyopicMemberRewards(result)
 }
 
-/// Handle GetCurrentPParams (tag 3).
+/// Handle GetCurrentPParams (tag 3): the ledger's `PParams era`, in the ledger's era.
+///
+/// `GetCurrentPParams -> toCBOR` (ouroboros-consensus release-5.4.0.1
+/// `Shelley/Ledger/Query.hs` L902), and `ToCBOR (PParams era)` is `toEraCBOR @era`
+/// (cardano-ledger rev 95b369053fd3 `Core/PParams.hs` L221-222): a Shelley ledger answers
+/// with Shelley's `PParams`, not Conway's.
 pub(crate) fn handle_current_pparams(state: &NodeStateSnapshot) -> QueryResult {
     debug!("Query: GetCurrentPParams");
-    QueryResult::ProtocolParams(Box::new(state.protocol_params.clone()))
+    match ShelleyBasedEra::from_hfc_index(state.era) {
+        Some(era) => QueryResult::ProtocolParams(Box::new(state.protocol_params.clone()), era),
+        None => QueryResult::Error(format!(
+            "GetCurrentPParams: no Shelley-based era {}",
+            state.era
+        )),
+    }
 }
 
 /// Handle GetProposedPParamsUpdates (tag 4) -- deprecated in Conway.
@@ -823,7 +834,7 @@ mod tests {
         let state = make_state();
         let result = handle_current_pparams(&state);
         match result {
-            QueryResult::ProtocolParams(pp) => {
+            QueryResult::ProtocolParams(pp, _) => {
                 assert_eq!(pp.rho_num, 3);
                 assert_eq!(pp.rho_den, 1000);
             }
