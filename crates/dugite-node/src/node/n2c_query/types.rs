@@ -1569,7 +1569,7 @@ pub struct NodeStateSnapshot {
     /// `psFutureStakePoolParams`: re-registrations waiting for the next epoch boundary.
     pub future_pool_params_entries: Vec<PoolParamsSnapshot>,
     /// Each registered pool's OWN deposit (`spsDeposit`: what it paid when it registered), keyed
-    /// by pool id. A pool with no entry reports the current `pool_deposit`.
+    /// by pool id: one entry per registered pool (see `pool_own_deposit`).
     pub pool_deposit_entries: Vec<(Vec<u8>, u64)>,
     /// Pending pool retirements: Map<pool_hash, EpochNo> (matching Haskell's psRetiring)
     pub pending_retirements: Vec<(Vec<u8>, u64)>,
