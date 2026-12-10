@@ -1183,6 +1183,7 @@ mod tests {
                     cold_credential: vec![0x01; 28],
                     cold_credential_type: 0,
                     hot_status: 0,
+                    resigned_anchor: None,
                     hot_credential: Some(vec![0x02; 28]),
                     hot_credential_type: 0,
                     member_status: 0,
@@ -1264,6 +1265,7 @@ mod tests {
                         cold_credential: vec![0x01; 28],
                         cold_credential_type: 0,
                         hot_status: 0,
+                        resigned_anchor: None,
                         hot_credential: Some(vec![0x02; 28]),
                         hot_credential_type: 0,
                         member_status: 0,
@@ -1273,6 +1275,7 @@ mod tests {
                         cold_credential: vec![0x03; 28],
                         cold_credential_type: 0,
                         hot_status: 2, // Resigned
+                        resigned_anchor: None,
                         hot_credential: None,
                         hot_credential_type: 0,
                         member_status: 0,

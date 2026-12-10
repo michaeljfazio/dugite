@@ -1929,10 +1929,10 @@ fn encode_committee_state(
                     enc.u32(1).ok();
                 }
                 _ => {
-                    // MemberResigned: [2, maybe_anchor]
+                    // MemberResigned: [2, Maybe Anchor]
                     enc.array(2).ok();
                     enc.u32(2).ok();
-                    enc.array(0).ok(); // SNothing anchor
+                    encode_resignation_anchor(enc, member);
                 }
             }
             // [1] MemberStatus enum (0=Active, 1=Expired, 2=Unrecognized)
@@ -3267,6 +3267,11 @@ fn encode_gen_delegs(
 /// map to and are simply ABSENT from this map — an absent entry is
 /// indistinguishable on the wire from "never seen", so this is a value
 /// simplification, not a decode hazard.
+///
+/// The map is the whole committee state, so it also holds the entries of
+/// credentials outside the live committee (`state_only`): GOVCERT records a
+/// hot key or a resignation for a potential member of a pending
+/// `UpdateCommittee` too.
 fn encode_vstate_committee_state(
     enc: &mut minicbor::Encoder<&mut Vec<u8>>,
     committee: &crate::node::n2c_query::types::CommitteeSnapshot,
@@ -3274,6 +3279,7 @@ fn encode_vstate_committee_state(
     let entries: Vec<_> = committee
         .members
         .iter()
+        .chain(committee.state_only.iter())
         .filter(|m| m.hot_status == 0 || m.hot_status == 2)
         .collect();
     // `csCommitteeCreds :: Map (Credential ColdCommitteeRole) CommitteeAuthorization`,
@@ -3304,13 +3310,35 @@ fn encode_vstate_committee_state(
                     None => enc.bytes(&[0u8; 28]).ok(),
                 };
             } else {
-                // CommitteeMemberResigned — no anchor data tracked, SNothing.
+                // CommitteeMemberResigned: [1, StrictMaybe Anchor]
                 enc.array(2).ok();
                 enc.u32(1).ok();
-                enc.array(0).ok();
+                encode_resignation_anchor(enc, m);
             }
         },
     );
+}
+
+/// A resignation's anchor: `MemberResigned (Maybe Anchor)` in `GetCommitteeMembersState`,
+/// `CommitteeMemberResigned (StrictMaybe Anchor)` in `vsCommitteeState`. Both encode as a list
+/// of zero or one (`encodeMaybe` / `encodeStrictMaybe`), and `Anchor` as `[url, hash]`
+/// (cardano-ledger rev 95b369053fd3: `Api/State/Query/Governance.hs` L57-62,
+/// `State/CertState.hs` L321-325).
+fn encode_resignation_anchor(
+    enc: &mut minicbor::Encoder<&mut Vec<u8>>,
+    member: &crate::node::n2c_query::types::CommitteeMemberSnapshot,
+) {
+    match &member.resigned_anchor {
+        Some((url, data_hash)) => {
+            enc.array(1).ok();
+            enc.array(2).ok();
+            enc.str(url).ok();
+            enc.bytes(data_hash).ok();
+        }
+        None => {
+            enc.array(0).ok();
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4616,6 +4644,7 @@ mod tests {
                 cold_credential: vec![0xAAu8; 28],
                 cold_credential_type: 0,
                 hot_status: 0,
+                resigned_anchor: None,
                 hot_credential: Some(vec![0xBBu8; 28]),
                 hot_credential_type: 0,
                 member_status: 0,
@@ -6727,6 +6756,7 @@ mod tests {
                 cold_credential: vec![0x44; 28],
                 cold_credential_type: 0,
                 hot_status: 0,
+                resigned_anchor: None,
                 hot_credential: Some(vec![0x55; 28]),
                 hot_credential_type: 0,
                 member_status: 0,
@@ -6767,6 +6797,7 @@ mod tests {
                 cold_credential: vec![0x66; 28],
                 cold_credential_type: 0,
                 hot_status: 0, // Authorized
+                resigned_anchor: None,
                 hot_credential: Some(vec![0x77; 28]),
                 hot_credential_type: 0,
                 member_status: 0,
@@ -6853,6 +6884,7 @@ mod tests {
                 cold_credential: vec![tag; 28],
                 cold_credential_type: 0,
                 hot_status: 1,
+                resigned_anchor: None,
                 hot_credential: None,
                 hot_credential_type: 0,
                 member_status: 0,
@@ -6971,6 +7003,7 @@ mod tests {
                 cold_credential: vec![0xC1; 28],
                 cold_credential_type: 0,
                 hot_status: 1,
+                resigned_anchor: None,
                 hot_credential: None,
                 hot_credential_type: 0,
                 member_status: 0,
@@ -9260,6 +9293,7 @@ mod map_encoding_threshold_tests {
             cold_credential: h28(i),
             cold_credential_type: ctype(i),
             hot_status: 1,
+            resigned_anchor: None,
             hot_credential: None,
             hot_credential_type: 0,
             member_status: 0,
@@ -10294,6 +10328,7 @@ mod ledger_order_tests {
             cold_credential: vec![h; 28],
             cold_credential_type: t,
             hot_status: 1,
+            resigned_anchor: None,
             hot_credential: None,
             hot_credential_type: 0,
             member_status: 0,
