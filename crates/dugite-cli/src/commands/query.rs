@@ -585,27 +585,10 @@ enum QuerySubcommand {
     },
 }
 
-/// The exact reduced ratio of a genesis `activeSlotsCoeff`, read from the number's own JSON text
-/// (never through an `f64`): a decimal literal (`0.05`, `5e-2`) or the `{numerator, denominator}`
-/// object spelling. Haskell reads it as a `PositiveUnitInterval` from the exact `Scientific`
-/// (cardano-ledger 95b369053fd3 `BaseTypes.hs` L438-463), so the leader schedule this command
-/// prints must use the same ratio the node's leader check uses. `None` for a negative, zero or
-/// unparsable value, or one whose reduced terms do not fit a `u64`.
-fn exact_ratio_from_json_text(text: &str) -> Option<(u64, u64)> {
+/// The exact reduced ratio of a decimal JSON literal (`0.05`, `5e-2`, `1.0`), as `(num, den)`.
+/// `None` for a negative or unparsable literal, or one beyond `u128`.
+fn decimal_text_to_ratio(text: &str) -> Option<(u128, u128)> {
     let text = text.trim();
-    if text.starts_with('{') {
-        #[derive(serde::Deserialize)]
-        struct Obj {
-            numerator: u64,
-            denominator: u64,
-        }
-        let o: Obj = serde_json::from_str(text).ok()?;
-        if o.numerator == 0 || o.denominator == 0 {
-            return None;
-        }
-        let g = gcd_u64(o.numerator, o.denominator);
-        return Some((o.numerator / g, o.denominator / g));
-    }
     if text.starts_with('-') {
         return None;
     }
@@ -626,17 +609,52 @@ fn exact_ratio_from_json_text(text: &str) -> Option<(u64, u64)> {
     } else {
         den = 10u128.checked_pow(u32::try_from(-scale).ok()?)?;
     }
-    if num == 0 {
-        return None;
-    }
     fn gcd128(mut a: u128, mut b: u128) -> u128 {
         while b != 0 {
             (a, b) = (b, a % b);
         }
         a
     }
-    let g = gcd128(num, den);
-    Some((u64::try_from(num / g).ok()?, u64::try_from(den / g).ok()?))
+    let g = gcd128(num, den).max(1);
+    Some((num / g, den / g))
+}
+
+/// The exact reduced ratio of a genesis `activeSlotsCoeff`, read from the number's own JSON text
+/// (never through an `f64`): a decimal literal (`0.05`, `5e-2`) or the `{numerator, denominator}`
+/// object spelling (whose fields may be any integral number, `2`, `2.0`, `2e0`, as aeson reads an
+/// `Integer`). Haskell reads it as a `PositiveUnitInterval` from the exact `Scientific`
+/// (cardano-ledger 95b369053fd3 `BaseTypes.hs` L438-463), so the leader schedule this command
+/// prints must use the same ratio the node's leader check uses, and the same bounds apply: both
+/// terms fit a `Word64` once reduced and the value lies in `[1 % 10^19, 1]`. `None` otherwise.
+fn exact_ratio_from_json_text(text: &str) -> Option<(u64, u64)> {
+    let text = text.trim();
+    let (num, den) = if text.starts_with('{') {
+        let obj: std::collections::HashMap<String, Box<serde_json::value::RawValue>> =
+            serde_json::from_str(text).ok()?;
+        let integral = |key: &str| -> Option<u128> {
+            let (n, d) = decimal_text_to_ratio(obj.get(key)?.get())?;
+            (d == 1).then_some(n)
+        };
+        let (n, d) = (integral("numerator")?, integral("denominator")?);
+        if d == 0 {
+            return None;
+        }
+        let g = {
+            let (mut a, mut b) = (n, d);
+            while b != 0 {
+                (a, b) = (b, a % b);
+            }
+            a.max(1)
+        };
+        (n / g, d / g)
+    } else {
+        decimal_text_to_ratio(text)?
+    };
+    let (num, den) = (u64::try_from(num).ok()?, u64::try_from(den).ok()?);
+    // PositiveUnitInterval: `[1 % 10^19, 1]`.
+    let in_bounds = u128::from(num) <= u128::from(den)
+        && u128::from(num) * 10_000_000_000_000_000_000u128 >= u128::from(den);
+    in_bounds.then_some((num, den))
 }
 
 fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
@@ -5009,6 +5027,26 @@ mod tests {
             exact_ratio_from_json_text("0.30000000000000001"),
             Some((30_000_000_000_000_001, 100_000_000_000_000_000))
         );
+        // Integral-float object fields are Integers to aeson.
+        assert_eq!(
+            exact_ratio_from_json_text(r#"{"numerator": 1.0, "denominator": 2e1}"#),
+            Some((1, 20))
+        );
+        assert_eq!(
+            exact_ratio_from_json_text(r#"{"numerator": 1, "denominator": 0}"#),
+            None
+        );
+        // PositiveUnitInterval bounds: (0, 1].
+        assert_eq!(exact_ratio_from_json_text("1.5"), None);
+        assert_eq!(
+            exact_ratio_from_json_text(r#"{"numerator": 4, "denominator": 3}"#),
+            None
+        );
+        assert_eq!(
+            exact_ratio_from_json_text("0.0000000000000000001"),
+            Some((1, 10_000_000_000_000_000_000))
+        );
+        assert_eq!(exact_ratio_from_json_text("0.00000000000000000001"), None);
         assert_eq!(exact_ratio_from_json_text("0"), None);
         assert_eq!(exact_ratio_from_json_text("-0.05"), None);
         assert_eq!(exact_ratio_from_json_text("abc"), None);

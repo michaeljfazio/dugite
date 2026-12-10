@@ -5420,14 +5420,34 @@ mod tests {
         let mut praos = praos;
         praos.set_strict_verification(false);
         // A header 50 slots past the tip is inside the (huge) exact horizon.
-        let _ = praos.validate_header_full(
-            &header,
-            SlotNo(200),
-            Some(&info),
-            None,
-            ValidationMode::Replay,
-            Some(9),
-            Some(SlotNo(150)),
+        praos
+            .validate_header_full(
+                &header,
+                SlotNo(200),
+                Some(&info),
+                None,
+                ValidationMode::Replay,
+                Some(9),
+                Some(SlotNo(150)),
+            )
+            .expect("a header inside the exact horizon is accepted");
+        // A header past the (exact, huge) horizon is refused by the forecast check, not by
+        // arithmetic that wrapped.
+        let far = make_valid_header(64_800_000_000 + 150 + 2);
+        let err = praos
+            .validate_header_full(
+                &far,
+                SlotNo(64_800_000_000 + 1000),
+                Some(&info),
+                None,
+                ValidationMode::Replay,
+                Some(9),
+                Some(SlotNo(150)),
+            )
+            .expect_err("beyond the forecast horizon");
+        assert!(
+            !matches!(err, ConsensusError::NotSlotLeader),
+            "refused by the horizon, got {err:?}"
         );
     }
 
