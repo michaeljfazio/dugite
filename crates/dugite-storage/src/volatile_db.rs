@@ -630,6 +630,9 @@ pub struct VolatileDB {
     /// never run on every append even when the live set exceeds a fixed cap.
     /// 0 until the first compaction.
     wal_size_floor: u64,
+    /// Reclaimable slack tolerated above `wal_size_floor` before an append
+    /// compacts the WAL. [`WAL_COMPACTION_SLACK_BYTES`] unless a test lowers it.
+    wal_compaction_slack: u64,
     /// Currently-selected chain fragment, ordered oldest to newest.
     selected_chain: Vec<Hash32>,
     /// Blocks scheduled for garbage collection (orphaned fork blocks).
@@ -657,6 +660,7 @@ impl VolatileDB {
             tip: None,
             wal: None,
             wal_size_floor: 0,
+            wal_compaction_slack: WAL_COMPACTION_SLACK_BYTES,
             selected_chain: Vec::new(),
             gc_schedule: HashMap::new(),
             headers: HashMap::new(),
@@ -688,6 +692,7 @@ impl VolatileDB {
             tip: None,
             wal: None,
             wal_size_floor: 0,
+            wal_compaction_slack: WAL_COMPACTION_SLACK_BYTES,
             selected_chain: Vec::new(),
             gc_schedule: HashMap::new(),
             headers: HashMap::new(),
@@ -806,13 +811,13 @@ impl VolatileDB {
         if let Some(ref wal) = self.wal {
             let threshold = self
                 .wal_size_floor
-                .saturating_add(WAL_COMPACTION_SLACK_BYTES);
+                .saturating_add(self.wal_compaction_slack);
             match std::fs::metadata(&wal.path) {
                 Ok(meta) if meta.len() > threshold => {
                     debug!(
                         wal_bytes = meta.len(),
                         floor_bytes = self.wal_size_floor,
-                        slack_bytes = WAL_COMPACTION_SLACK_BYTES,
+                        slack_bytes = self.wal_compaction_slack,
                         "WAL reclaimable-slack exceeded — compacting before next append"
                     );
                     self.compact_wal();
@@ -820,6 +825,25 @@ impl VolatileDB {
                 _ => {}
             }
         }
+    }
+
+    /// Backdate every scheduled GC entry past `GC_DELAY`, so a test can run GC
+    /// without waiting a minute.
+    #[cfg(test)]
+    pub(crate) fn expire_gc_schedule_for_test(&mut self) {
+        let past = Instant::now()
+            .checked_sub(GC_DELAY + Duration::from_secs(1))
+            .expect("monotonic clock far enough from its origin");
+        for at in self.gc_schedule.values_mut() {
+            *at = past;
+        }
+    }
+
+    /// Lower the slack that triggers WAL compaction on append, so a test can
+    /// cross it with a few blocks instead of 400 MiB.
+    #[doc(hidden)]
+    pub fn set_wal_compaction_slack(&mut self, bytes: u64) {
+        self.wal_compaction_slack = bytes;
     }
 
     /// Whether blocks removed by [`remove_flushed_blocks`] are still waiting for
@@ -843,7 +867,7 @@ impl VolatileDB {
         self.wal.as_ref().is_some_and(|wal| {
             let threshold = self
                 .wal_size_floor
-                .saturating_add(WAL_COMPACTION_SLACK_BYTES);
+                .saturating_add(self.wal_compaction_slack);
             std::fs::metadata(&wal.path).is_ok_and(|m| m.len() > threshold)
         })
     }
@@ -852,9 +876,26 @@ impl VolatileDB {
     /// [`gc_orphaned_blocks`] would rewrite the WAL.
     pub fn gc_would_rewrite_wal(&self) -> bool {
         let now = Instant::now();
+        // Same count as `gc_orphaned_blocks`, which rewrites whenever any
+        // scheduled entry has expired (a re-adopted block included).
         self.gc_schedule
-            .iter()
-            .any(|(h, at)| now.duration_since(*at) >= GC_DELAY && !self.selected_chain.contains(h))
+            .values()
+            .any(|at| now.duration_since(*at) >= GC_DELAY)
+    }
+
+    /// Refuse a WAL-rewriting operation while flushed blocks are unsynced in
+    /// the ImmutableDB. Checked BEFORE the operation mutates memory, so memory
+    /// and the WAL never diverge (a removed block would otherwise reappear after
+    /// a restart). Returns `true` when the operation must not run.
+    fn refuse_while_flush_unsynced(&self, operation: &str) -> bool {
+        if self.flushed_pending_durability() {
+            warn!(
+                operation,
+                "WAL: refused, blocks flushed to the ImmutableDB are not yet durable there"
+            );
+            return true;
+        }
+        false
     }
 
     pub fn add_block(
@@ -1259,6 +1300,9 @@ impl VolatileDB {
     /// the WAL must be made durable immediately.  For the hot volatile→immutable
     /// flush path use [`remove_flushed_blocks`], which defers the rewrite.
     pub fn remove_blocks_by_hashes(&mut self, hashes: &[Hash32]) {
+        if self.refuse_while_flush_unsynced("remove_blocks_by_hashes") {
+            return;
+        }
         self.remove_blocks_in_memory(hashes);
 
         // Rewrite WAL with remaining entries (upgrades legacy format)
@@ -1361,6 +1405,9 @@ impl VolatileDB {
     /// The rewritten WAL uses the current 88-byte format, so this operation
     /// also upgrades any legacy 56-byte WAL to the new format.
     pub fn remove_blocks_up_to_slot(&mut self, slot: u64) -> Vec<Hash32> {
+        if self.refuse_while_flush_unsynced("remove_blocks_up_to_slot") {
+            return Vec::new();
+        }
         let slots_to_remove: Vec<u64> = self.slot_index.range(..=slot).map(|(&s, _)| s).collect();
 
         let mut removed_set = HashSet::new();
@@ -1492,6 +1539,9 @@ impl VolatileDB {
         target_slot: u64,
         target_hash: Option<&Hash32>,
     ) -> Vec<Hash32> {
+        if self.refuse_while_flush_unsynced("rollback_and_prune") {
+            return Vec::new();
+        }
         let mut removed = Vec::new();
         let slots_to_remove: Vec<u64> = self
             .slot_index
@@ -1551,6 +1601,9 @@ impl VolatileDB {
     ///
     /// If WAL is enabled, truncates the WAL file to zero.
     pub fn clear(&mut self) {
+        if self.refuse_while_flush_unsynced("clear") {
+            return;
+        }
         self.blocks.clear();
         self.slot_index.clear();
         self.block_no_index.clear();
@@ -2245,6 +2298,9 @@ impl VolatileDB {
 
     /// GC orphaned fork blocks whose delay has expired. Returns count removed.
     pub fn gc_orphaned_blocks(&mut self) -> usize {
+        if self.gc_would_rewrite_wal() && self.refuse_while_flush_unsynced("gc_orphaned_blocks") {
+            return 0;
+        }
         let now = Instant::now();
         let expired: Vec<Hash32> = self
             .gc_schedule
@@ -4375,6 +4431,66 @@ mod tests {
             db2.has_block(&hash),
             "block must survive compact + close + reopen"
         );
+    }
+
+    /// While flushed blocks are unsynced in the ImmutableDB the WAL is held:
+    /// a refused rewrite leaves memory AND the WAL untouched (a removed block
+    /// must not reappear after a restart), and releasing the hold lets the same
+    /// operation through.
+    #[test]
+    fn held_wal_refuses_rewrites_without_mutating_memory() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let wal_path = tmp.path().join("volatile-wal.bin");
+        let mk = |i: u64| {
+            let mut hb = [0u8; 32];
+            hb[0..8].copy_from_slice(&i.to_be_bytes());
+            let mut pb = [0u8; 32];
+            if i > 1 {
+                pb[0..8].copy_from_slice(&(i - 1).to_be_bytes());
+            }
+            (Hash32::from_bytes(hb), i * 100, i, Hash32::from_bytes(pb))
+        };
+        let mut db = VolatileDB::open(tmp.path()).expect("open");
+        for i in 1..=4u64 {
+            let (h, slot, bn, prev) = mk(i);
+            db.add_block(h, slot, bn, prev, vec![i as u8; 8]);
+        }
+        db.remove_flushed_blocks(&[mk(1).0]);
+        assert!(db.flushed_pending_durability());
+        let wal_before = std::fs::read(&wal_path).unwrap();
+
+        // Each rewriting operation is refused before it touches memory.
+        db.remove_blocks_by_hashes(&[mk(4).0]);
+        assert!(db.has_block(&mk(4).0), "refused removal kept the block");
+        assert!(db.rollback_and_prune(0, None).is_empty());
+        assert!(db.remove_blocks_up_to_slot(1000).is_empty());
+        db.clear();
+        assert_eq!(db.len(), 3, "refused clear kept every block");
+        db.compact_wal();
+        assert_eq!(
+            std::fs::read(&wal_path).unwrap(),
+            wal_before,
+            "WAL untouched"
+        );
+
+        db.flushed_blocks_durable();
+        db.remove_blocks_by_hashes(&[mk(4).0]);
+        assert!(!db.has_block(&mk(4).0));
+        assert!(std::fs::read(&wal_path).unwrap().len() < wal_before.len());
+    }
+
+    /// The GC predicate counts every expired entry, as `gc_orphaned_blocks`
+    /// does (which rewrites on any expired entry, a re-adopted block included).
+    #[test]
+    fn gc_would_rewrite_wal_counts_any_expired_entry() {
+        let mut db = VolatileDB::new();
+        let h = Hash32::from_bytes([7; 32]);
+        db.gc_schedule.insert(h, Instant::now());
+        assert!(!db.gc_would_rewrite_wal(), "not expired yet");
+        db.expire_gc_schedule_for_test();
+        // On the selected chain (re-adopted): still counted.
+        db.selected_chain.push(h);
+        assert!(db.gc_would_rewrite_wal());
     }
 
     /// Fix 1 (incremental WAL): the hot flush path (`remove_flushed_blocks`)
