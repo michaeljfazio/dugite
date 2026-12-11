@@ -1483,11 +1483,13 @@ impl Node {
 
         // 3. Re-validate mempool transactions against the rolled-back ledger state.
         //
-        // `drain_all` clears the mempool completely (virtual UTxO set, dependency
-        // graph, claimed inputs) before we re-examine each pending tx against the
-        // rolled-back ledger.  After a rollback the UTxO set has changed, so a
-        // clean slate avoids stale virtual-UTxO entries from rolled-back txs
-        // corrupting the dependency graph.
+        // ATOMIC with respect to admission (`Mempool::revalidate_atomically`, which follows
+        // ouroboros-consensus release-5.4.0.1 `implSyncWithLedger`, `Mempool/Update.hs`
+        // L529-692, committing under the state lock at L651-681): the pool goes straight from
+        // its old set to the revalidated one. Draining it first and re-adding afterwards left
+        // it empty and open to submissions in between; those filled it to capacity and the
+        // re-add, which keeps every valid tx whatever the capacity, then took it past it, again
+        // on every slow-path rollback.
         //
         // GOVERNANCE INVARIANT: use `validate_transaction_with_context` (not
         // `validate_transaction`) so that vote transactions whose referenced
@@ -1501,11 +1503,8 @@ impl Node {
         // Mirrors the governance check in `apply_fetched_block` (below) and
         // `post_block_apply_updates` (mod.rs), which already build `active_proposals`
         // from the live ledger state for the same purpose.
-        let pending_txs = self.mempool.drain_all();
-        let pending_count = pending_txs.len();
+        let pending_count = self.mempool.len();
         if pending_count > 0 {
-            // Re-admit against the rolled-back ledger's capacity.
-            self.refresh_mempool_capacity().await;
             let ledger = self.ledger_state.read().await;
             let ledger_era = self.era_history.read().await.current_era();
             let current_slot = ledger.tip.point.slot().map(|s| s.0).unwrap_or(0);
@@ -1526,79 +1525,57 @@ impl Node {
                 sc
             };
             let node_network = ledger.node_network;
-            let mut revalidated = 0usize;
-            let mut evicted = 0usize;
 
-            for tx in pending_txs {
-                let tx_size = tx.raw_cbor.as_ref().map(|b| b.len() as u64).unwrap_or(0);
-                // #996: the ONE shared ledger-derived context, identical to
-                // the one N2C admission and post-block revalidation use. This
-                // was a third hand-inlined copy ("to avoid a cross-module
-                // dependency on that private fn"), and copies drift: it was
-                // missing the VRF/deposit/treasury/epoch terms block-apply
-                // enforces. Roots come from the ROLLED-BACK ledger, so a
-                // proposal whose parent was undone is re-rejected rather than
-                // silently re-admitted; likewise a shrunken reward-account map
-                // re-evicts a now-oversized withdrawal.
-                let mut ctx = ledger.mempool_validation_context();
-                if let Some(net) = node_network {
-                    ctx = ctx.with_network(net);
-                }
-                // The MEMPOOL rule's own refusals, as on submission and on revalidation.
-                let refused = dugite_tx_admission::mempool_only_refusal(
-                    &tx,
-                    &ctx,
-                    ledger.epochs.protocol_params.protocol_version_major,
-                    &ledger.utxo.utxo_set,
-                )
-                .is_some();
-                if !refused
-                    && dugite_ledger::validation::validate_transaction_with_context(
-                        &tx,
-                        &ledger.utxo.utxo_set,
-                        &ledger.epochs.protocol_params,
-                        current_slot,
-                        tx_size,
-                        Some(&slot_config),
-                        ctx,
-                    )
-                    .is_ok()
-                {
-                    let hash = tx.hash;
-                    let size = tx.raw_cbor.as_ref().map(|b| b.len()).unwrap_or(0);
-                    // Charged its full measure, as on submission: its reference scripts are
-                    // read from the ledger plus the outputs of the txs already re-added.
-                    let ref_scripts_bytes = {
-                        let view = dugite_ledger::utxo::CompositeUtxoView::new(
-                            &ledger.utxo.utxo_set,
-                            self.mempool.virtual_utxo_snapshot(),
-                        );
-                        dugite_mempool::capacity::ref_scripts_bytes(&tx, &view, ledger_era)
-                    };
-                    // Revalidation keeps every valid tx, whatever the (possibly shrunken)
-                    // capacity (`Mempool/Impl/Common.hs` L108-115).
-                    match self
-                        .mempool
-                        .readd_revalidated_tx(hash, tx, size, ref_scripts_bytes)
-                    {
-                        Ok(_) => revalidated += 1,
-                        Err(e) => {
-                            evicted += 1;
-                            info!(
-                                tx_hash = %hash.to_hex(),
-                                reason = %e,
-                                "Rollback re-validation: mempool tx not re-added"
-                            );
-                        }
+            // The capacity is recomputed from the rolled-back ledger in the same critical
+            // section. Every valid tx is kept whatever it is (`Mempool/Impl/Common.hs`
+            // L108-115); a tx rejected here leaves with its in-pool descendants.
+            self.mempool.revalidate_atomically(
+                Some((&ledger.epochs.protocol_params, ledger_era)),
+                |tx| {
+                    let tx_size = tx.raw_cbor.as_ref().map(|b| b.len() as u64).unwrap_or(0);
+                    // #996: the ONE shared ledger-derived context, identical to
+                    // the one N2C admission and post-block revalidation use. This
+                    // was a third hand-inlined copy ("to avoid a cross-module
+                    // dependency on that private fn"), and copies drift: it was
+                    // missing the VRF/deposit/treasury/epoch terms block-apply
+                    // enforces. Roots come from the ROLLED-BACK ledger, so a
+                    // proposal whose parent was undone is re-rejected rather than
+                    // silently re-admitted; likewise a shrunken reward-account map
+                    // re-evicts a now-oversized withdrawal.
+                    let mut ctx = ledger.mempool_validation_context();
+                    if let Some(net) = node_network {
+                        ctx = ctx.with_network(net);
                     }
-                } else {
-                    evicted += 1;
-                    info!(
-                        tx_hash = %tx.hash.to_hex(),
-                        "Rollback re-validation: mempool tx dropped, invalid on the rolled-back ledger"
-                    );
-                }
-            }
+                    // The MEMPOOL rule's own refusals, as on submission and on revalidation.
+                    let refused = dugite_tx_admission::mempool_only_refusal(
+                        tx,
+                        &ctx,
+                        ledger.epochs.protocol_params.protocol_version_major,
+                        &ledger.utxo.utxo_set,
+                    )
+                    .is_some();
+                    let valid = !refused
+                        && dugite_ledger::validation::validate_transaction_with_context(
+                            tx,
+                            &ledger.utxo.utxo_set,
+                            &ledger.epochs.protocol_params,
+                            current_slot,
+                            tx_size,
+                            Some(&slot_config),
+                            ctx,
+                        )
+                        .is_ok();
+                    if !valid {
+                        info!(
+                            tx_hash = %tx.hash.to_hex(),
+                            "Rollback re-validation: mempool tx dropped, invalid on the rolled-back ledger"
+                        );
+                    }
+                    valid
+                },
+            );
+            let revalidated = self.mempool.len();
+            let evicted = pending_count.saturating_sub(revalidated);
             // Every transaction above was validated in FULL (Phase-2 included) against the
             // rolled-back ledger, so that ledger's basis is the one the mempool now stands on.
             // Leaving the pre-rollback basis recorded would make a forward block that returns
