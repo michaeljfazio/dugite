@@ -983,6 +983,13 @@ mod admission_stamp_tests {
         advance_first: usize,
     }
     impl TxValidator for AdvancesWhileValidating {
+        // No mempool, so no queue of submitters: an explicit empty turn.
+        fn admission_turn(
+            &self,
+            _remote: bool,
+        ) -> dugite_network::BoxFuture<'_, dugite_network::AdmissionTurn> {
+            Box::pin(std::future::ready(dugite_network::AdmissionTurn::default()))
+        }
         // No mempool, so no room that changes: a test double never reports "no room".
         fn room_version(&self) -> u64 {
             0

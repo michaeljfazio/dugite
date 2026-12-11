@@ -371,10 +371,10 @@ pub trait TxValidator: Send + Sync + 'static {
     }
 
     /// Queue behind the other submitters (see [`admit_when_room`]); the place is kept until the
-    /// result drops. A validator with no mempool has no queue.
-    fn admission_turn(&self, _remote: bool) -> BoxFuture<'_, AdmissionTurn> {
-        Box::pin(std::future::ready(AdmissionTurn::default()))
-    }
+    /// result drops. Required, like `room_changed`: an implementor that forgot the queue would
+    /// silently lose the FIFO the waiting relies on. A validator over no mempool returns
+    /// `AdmissionTurn::default()` explicitly.
+    fn admission_turn(&self, remote: bool) -> BoxFuture<'_, AdmissionTurn>;
 
     /// A counter that moves whenever the mempool's room can have grown. Read BEFORE a tx is
     /// judged for admission and handed to [`room_changed`](Self::room_changed). Required, with
@@ -396,15 +396,15 @@ pub trait TxValidator: Send + Sync + 'static {
     }
 }
 
-/// What [`TxValidator::validate_tx_for_mempool`] measured for a tx that needs the ledger to
+/// What [`TxValidator::validate_tx_for_admission`] measured for a tx that needs the ledger to
 /// measure: its reference-script bytes (`txNonDistinctRefScriptsSize`, Conway on).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MempoolCharge {
     pub ref_scripts_bytes: u64,
 }
 
-/// The text of the `ConwayMempoolFailure` that [`TxValidator::validate_tx_for_mempool`] (the
-/// non-waiting judgement) refuses a tx with when the mempool has no room for it. No submission
+/// The text of the `ConwayMempoolFailure` that the node's non-waiting, test-only judgement
+/// (`LedgerTxValidator::validate_tx_for_mempool`) refuses a tx with when the mempool has no room. No submission
 /// path sends it: cardano-node has no such rejection, it blocks the submitter until the tx fits
 /// (`Mempool/Update.hs` L60-64), and the node's paths do the same ([`admit_when_room`]). Haskell
 /// refuses a local client's tx with a `ConwayMempoolFailure` only for its own soft timeout

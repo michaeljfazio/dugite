@@ -14,7 +14,7 @@ use dugite_network::protocol::local_tx_submission::server::LocalTxSubmissionServ
 use dugite_network::protocol::txsubmission::{
     decode_message, encode_message, TxIdAndSize, TxSubmissionMessage,
 };
-use dugite_network::{Direction, TxAdmission, TxSubmissionServer};
+use dugite_network::{Direction, TxAdmission, TxSubmissionServer, TxValidator};
 use tokio_util::bytes::Bytes;
 
 use super::mempool_capacity_tests::{
@@ -342,22 +342,43 @@ async fn a_tx_that_becomes_invalid_while_waiting_is_rejected_with_its_ledger_err
                 TxAdmission::Rejected,
                 "N2N: rejected by the ledger, the peer is not convicted"
             );
+            // And the ledger's reason is the same typed error, not a full pool.
+            match f.validator.validate_tx_for_admission(CONWAY, &waiting_tx) {
+                Err(dugite_network::AdmissionBlock::Rejected(
+                    dugite_network::TxValidationError::BadInputsUTxO { inputs },
+                )) => assert_eq!(inputs.len(), 1),
+                other => panic!("N2N: expected BadInputsUTxO, got {other:?}"),
+            }
         } else {
             let (_, _, reply) = tokio::time::timeout(Duration::from_secs(30), egress.recv())
                 .await
                 .expect("a reply once there is room")
                 .expect("open");
             assert_eq!(reply_tag(&reply), TAG_REJECT_TX, "N2C: MsgRejectTx");
-            let mentions = |needle: &str| {
-                reply
-                    .windows(needle.len())
-                    .any(|window| window == needle.as_bytes())
+            // The exact rejection: `[2, ApplyTxErr]` carrying the ledger's one failure, the
+            // funding input the block spent as `BadInputsUTxO`.
+            let spent = txin(4, 0x10);
+            let expected_error = dugite_network::TxValidationError::BadInputsUTxO {
+                inputs: vec![format!(
+                    "{}#{}",
+                    hex::encode(spent.transaction_id.as_bytes()),
+                    spent.index
+                )],
             };
-            assert!(
-                !mentions("MempoolFull"),
-                "the rejection is the ledger's typed error, not a full pool"
+            let mut expected = Vec::new();
+            let mut enc = minicbor::Encoder::new(&mut expected);
+            enc.array(2).unwrap().u64(TAG_REJECT_TX).unwrap();
+            expected.extend_from_slice(
+                &dugite_network::protocol::local_tx_submission::encode::encode_apply_tx_err(
+                    &expected_error,
+                    CONWAY,
+                ),
             );
-            assert_ne!(reply_tag(&reply), TAG_ACCEPT_TX);
+            assert_eq!(
+                hex::encode(&reply),
+                hex::encode(&expected),
+                "N2C: the ledger's BadInputsUTxO for the spent funding input, byte for byte"
+            );
         }
         assert!(!f.mempool.contains(&id), "never admitted");
         assert_eq!(

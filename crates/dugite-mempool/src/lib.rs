@@ -2243,43 +2243,144 @@ fn lock_admission(lock: &Mutex<()>) -> parking_lot::MutexGuard<'_, ()> {
 mod tests {
     use super::*;
 
-    /// Room is signalled by the chokepoints and nowhere else: no function but those below
-    /// takes a count, a byte total or a limit down or up, so a removal path added later cannot
-    /// free room without waking the submitters parked for it. (`add_tx_inner` only undoes the
-    /// count slot it reserved a few lines earlier: no room is freed.)
-    #[test]
-    fn the_totals_change_only_in_the_chokepoints() {
-        let source = include_str!("lib.rs");
-        let production = &source[..source.find("#[cfg(test)]\nmod tests {").unwrap()];
+    /// Every place `source` changes what the pool holds or may hold (a count, a total, a limit)
+    /// outside the chokepoints, as `(function, statement)`. Reads the text, so a statement is
+    /// matched however rustfmt wrapped it, and the enclosing function is found whatever its
+    /// qualifiers (`pub`, `pub(super)`, `async`, ...).
+    fn room_changes_outside_the_chokepoints(source: &str) -> Vec<(String, String)> {
+        // `add_tx_inner` takes room (a reservation it may undo); the rest give it back or move it.
         let allowed = [
             "release_totals",
             "reset_totals",
             "set_limits",
             "add_tx_inner",
         ];
-        let mut current = "";
-        for line in production.lines() {
-            let t = line.trim_start();
-            if let Some(rest) = t
-                .strip_prefix("fn ")
-                .or_else(|| t.strip_prefix("pub fn "))
-                .or_else(|| t.strip_prefix("pub(crate) fn "))
-            {
-                current = rest.split(['(', '<']).next().unwrap();
+        let production = &source[..source
+            .find("#[cfg(test)]\nmod tests {")
+            .unwrap_or(source.len())];
+        let bytes = production.as_bytes();
+        let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        let skip_ws = |mut i: usize| {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
             }
-            let moves_totals = t.contains(".fetch_sub(")
-                || t.contains(".swap(0")
-                || t.contains("total_bytes.write() -=")
-                || t.contains("total_bytes.write() = ")
-                || t.contains("config.write()");
-            if moves_totals && !t.starts_with("//") {
-                assert!(
-                    allowed.contains(&current),
-                    "`{t}` in `{current}` changes the pool's room outside a chokepoint"
-                );
+            i
+        };
+        let ident_at = |i: usize| {
+            let mut j = i;
+            while j < bytes.len() && is_ident(bytes[j]) {
+                j += 1;
             }
+            (&production[i..j], j)
+        };
+        // The function a position is in: the last `fn name` before it, whatever its qualifiers.
+        let enclosing = |pos: usize| {
+            let before = &production[..pos];
+            let mut at = before.len();
+            while let Some(i) = before[..at].rfind("fn ") {
+                let word_start = i == 0 || !is_ident(before.as_bytes()[i - 1]);
+                if word_start {
+                    return ident_at(skip_ws(i + 3)).0.to_string();
+                }
+                at = i;
+            }
+            String::new()
+        };
+        let mut found = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            let starts_word =
+                !is_ident(bytes[i]) && (i + 1 < bytes.len() && is_ident(bytes[i + 1]));
+            if !starts_word {
+                i += 1;
+                continue;
+            }
+            let (name, end) = ident_at(i + 1);
+            let is_account = name.starts_with("total_") || name == "tx_count" || name == "config";
+            if is_account {
+                let dot = skip_ws(end);
+                if bytes.get(dot) == Some(&b'.') {
+                    let (method, _) = ident_at(skip_ws(dot + 1));
+                    let mutates = method.starts_with("fetch_")
+                        || method.starts_with("compare_exchange")
+                        || matches!(method, "store" | "swap" | "write");
+                    let line_start = production[..i].rfind('\n').map_or(0, |l| l + 1);
+                    let in_comment = production[line_start..i].trim_start().starts_with("//");
+                    let func = enclosing(i);
+                    if mutates && !in_comment && !allowed.contains(&func.as_str()) {
+                        found.push((func, format!("{name}.{method}")));
+                    }
+                }
+            }
+            i = end.max(i + 1);
         }
+        found
     }
+
+    /// Room is signalled by the chokepoints and nowhere else: no function but those allowed
+    /// changes a count, a total or a limit, so a removal path added later cannot free room
+    /// without waking the submitters parked for it. (`add_tx_inner` only takes room, or undoes
+    /// the count slot it reserved a few lines earlier.)
+    #[test]
+    fn the_totals_change_only_in_the_chokepoints() {
+        let outside = room_changes_outside_the_chokepoints(include_str!("lib.rs"));
+        assert!(
+            outside.is_empty(),
+            "these change the pool's room outside a chokepoint: {outside:?}"
+        );
+    }
+
+    /// The guard sees what it is meant to: stray stores, fetches, swaps and writes on the
+    /// accounts, wherever they sit and however the function is qualified or the statement wrapped.
+    #[test]
+    fn the_chokepoint_guard_catches_a_stray_change() {
+        let stray = |body: &str, header: &str| {
+            let source = format!("impl X {{\n    {header} {{\n        {body}\n    }}\n}}\n");
+            room_changes_outside_the_chokepoints(&source)
+        };
+        for (header, body) in [
+            (
+                "fn sneaky(&self)",
+                "self.total_x.store(0, Ordering::Relaxed);",
+            ),
+            (
+                "pub(super) async fn sneaky(&self)",
+                "self.total_ex_mem\n.store(1, Ordering::Relaxed);",
+            ),
+            (
+                "pub fn sneaky(&self)",
+                "self.total_bytes.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| Some(v));",
+            ),
+            (
+                "pub(crate) fn sneaky(&self)",
+                "self.total_ref_scripts_bytes.fetch_sub(1, Ordering::Relaxed);",
+            ),
+            (
+                "async fn sneaky(&self)",
+                "self.tx_count.fetch_add(1, Ordering::Relaxed);",
+            ),
+            ("fn sneaky(&self)", "*self.total_bytes.write() -= 1;"),
+            ("fn sneaky(&self)", "self.config.write().max_bytes = 1;"),
+        ] {
+            assert_eq!(
+                stray(body, header).len(),
+                1,
+                "`{body}` in `{header}` goes unnoticed"
+            );
+        }
+        // Inside a chokepoint it is allowed, and a comment is not code.
+        assert!(stray(
+            "self.total_x.store(0, Ordering::Relaxed);",
+            "fn release_totals(&self)"
+        )
+        .is_empty());
+        assert!(stray(
+            "// self.total_x.store(0, Ordering::Relaxed);",
+            "fn sneaky(&self)"
+        )
+        .is_empty());
+    }
+
     use dugite_primitives::address::{Address, ByronAddress};
     use dugite_primitives::hash::Hash32;
     use dugite_primitives::transaction::*;
@@ -6543,6 +6644,52 @@ mod tests {
             );
         })
         .await;
+    }
+
+    /// A submitter parked for room holds its place in both queues. Dropping it there (its
+    /// connection closed, its task aborted) gives the place up, and the submitter queued behind
+    /// it proceeds: a cancelled waiter cannot wedge the queue.
+    #[tokio::test]
+    async fn dropping_the_submitter_parked_for_room_lets_the_next_one_proceed() {
+        let mempool = Arc::new(Mempool::new(MempoolConfig::default()));
+        let seen = mempool.room_version();
+        let (parked_tx, parked_rx) = tokio::sync::oneshot::channel();
+        let first = {
+            let mempool = mempool.clone();
+            tokio::spawn(async move {
+                let _turn = mempool.enter_admission_queue(TxOrigin::Remote).await;
+                let _ = parked_tx.send(());
+                // Nothing makes room: parked here for good, holding both turns.
+                mempool.room_changed(seen).await;
+            })
+        };
+        parked_rx.await.expect("the first submitter holds its turn");
+
+        let second = {
+            let mempool = mempool.clone();
+            tokio::spawn(async move {
+                let _turn = mempool.enter_admission_queue(TxOrigin::Remote).await;
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            !second.is_finished(),
+            "the second submitter queues behind the first"
+        );
+
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(std::time::Duration::from_secs(5), second)
+            .await
+            .expect("the dropped submitter gave its place up")
+            .unwrap();
+        // A local client is not held up either.
+        let _turn = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            mempool.enter_admission_queue(TxOrigin::Local),
+        )
+        .await
+        .expect("both queues are free");
     }
 
     /// The queue of submitters is FIFO and a local client skips the peers' half: the place is

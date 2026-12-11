@@ -258,6 +258,10 @@ mod tests {
 
     struct AcceptAllValidator;
     impl TxValidator for AcceptAllValidator {
+        // No mempool, so no queue of submitters: an explicit empty turn.
+        fn admission_turn(&self, _remote: bool) -> crate::BoxFuture<'_, crate::AdmissionTurn> {
+            Box::pin(std::future::ready(crate::AdmissionTurn::default()))
+        }
         // No mempool, so no room that changes: a test double never reports "no room".
         fn room_version(&self) -> u64 {
             0
@@ -272,6 +276,10 @@ mod tests {
 
     struct RejectAllValidator;
     impl TxValidator for RejectAllValidator {
+        // No mempool, so no queue of submitters: an explicit empty turn.
+        fn admission_turn(&self, _remote: bool) -> crate::BoxFuture<'_, crate::AdmissionTurn> {
+            Box::pin(std::future::ready(crate::AdmissionTurn::default()))
+        }
         // No mempool, so no room that changes: a test double never reports "no room".
         fn room_version(&self) -> u64 {
             0
@@ -420,6 +428,10 @@ mod tests {
         // Test that a specific validation error produces correct structured CBOR
         struct FeeTooSmallValidator;
         impl TxValidator for FeeTooSmallValidator {
+            // No mempool, so no queue of submitters: an explicit empty turn.
+            fn admission_turn(&self, _remote: bool) -> crate::BoxFuture<'_, crate::AdmissionTurn> {
+                Box::pin(std::future::ready(crate::AdmissionTurn::default()))
+            }
             // No mempool, so no room that changes: a test double never reports "no room".
             fn room_version(&self) -> u64 {
                 0
@@ -548,6 +560,10 @@ mod tests {
         advance_first: usize,
     }
     impl TxValidator for AdvancingValidator {
+        // No mempool, so no queue of submitters: an explicit empty turn.
+        fn admission_turn(&self, _remote: bool) -> crate::BoxFuture<'_, crate::AdmissionTurn> {
+            Box::pin(std::future::ready(crate::AdmissionTurn::default()))
+        }
         // No mempool, so no room that changes: a test double never reports "no room".
         fn room_version(&self) -> u64 {
             0
@@ -677,6 +693,10 @@ mod tests {
     async fn a_tx_that_does_not_decode_in_its_tagged_era_ends_the_session() {
         struct Undecodable;
         impl TxValidator for Undecodable {
+            // No mempool, so no queue of submitters: an explicit empty turn.
+            fn admission_turn(&self, _remote: bool) -> crate::BoxFuture<'_, crate::AdmissionTurn> {
+                Box::pin(std::future::ready(crate::AdmissionTurn::default()))
+            }
             // No mempool, so no room that changes: a test double never reports "no room".
             fn room_version(&self) -> u64 {
                 0

@@ -1437,6 +1437,13 @@ async fn a_slow_path_switch_advances_the_generation_twice_and_an_honest_tx_is_ad
         left: std::sync::atomic::AtomicU64,
     }
     impl dugite_network::TxValidator for Overtaken {
+        // A single submitter: an explicit empty turn.
+        fn admission_turn(
+            &self,
+            _remote: bool,
+        ) -> dugite_network::BoxFuture<'_, dugite_network::AdmissionTurn> {
+            Box::pin(std::future::ready(dugite_network::AdmissionTurn::default()))
+        }
         fn room_version(&self) -> u64 {
             self.mempool.room_version()
         }

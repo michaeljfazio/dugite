@@ -3286,6 +3286,21 @@ mod n2c_admission_stamp_tests {
             }
             Ok(())
         }
+        fn admission_turn(
+            &self,
+            remote: bool,
+        ) -> dugite_network::BoxFuture<'_, dugite_network::AdmissionTurn> {
+            Box::pin(async move {
+                let origin = if remote {
+                    dugite_mempool::TxOrigin::Remote
+                } else {
+                    dugite_mempool::TxOrigin::Local
+                };
+                dugite_network::AdmissionTurn::holding(
+                    self.mempool.enter_admission_queue(origin).await,
+                )
+            })
+        }
         fn room_version(&self) -> u64 {
             self.mempool.room_version()
         }
