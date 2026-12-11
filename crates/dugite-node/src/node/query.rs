@@ -693,12 +693,15 @@ pub(crate) fn build_possible_reward_update(
                 crate::node::n2c_query::types::CompletedRewardUpdateSnapshot {
                     delta_treasury: rupd.delta_treasury,
                     delta_reserves: rupd.delta_reserves,
-                    // `deltaF = invert (toDeltaCoin feesSS)` —
-                    // `feesSS` is the FROZEN fee pot, i.e. `s.fees`,
-                    // not a live re-read of `snapshots.ss_fee` (the
-                    // two agree today, but only the frozen copy is
-                    // correct by construction).
-                    delta_fee: -(s.fees.0 as i128),
+                    // Wire `deltaF`: Haskell's `deltaF = invert
+                    // (toDeltaCoin feesSS)` goes through
+                    // `encCBOR (invert df)`, so `+feesSS`. `feesSS`
+                    // is the FROZEN fee pot, i.e. `s.fees`, not a
+                    // live re-read of `snapshots.ss_fee`.
+                    delta_fee:
+                        crate::node::n2c_query::types::CompletedRewardUpdateSnapshot::wire_delta_fee(
+                            s.fees.0,
+                        ),
                     rs,
                     non_myopic: {
                         let mut likelihoods: Vec<(Vec<u8>, Vec<f32>)> = rupd
