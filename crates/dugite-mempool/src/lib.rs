@@ -260,9 +260,6 @@ pub struct Mempool {
     /// The byte dimension of the mempool's measure, Haskell's `msNumBytes`: the sum of every
     /// pooled tx's `measure_bytes`.
     total_measure_bytes: AtomicUsize,
-    /// The ledger's `maxTxSize`, set with the capacity from the same protocol parameters
-    /// (`update_capacity_from_params`), 0 until then. Read lock-free by N2N's pre-decode size
-    /// bound, so that bound never depends on whether the ledger lock is free.
     /// Current total execution memory units
     total_ex_mem: AtomicU64,
     /// Current total execution step units
@@ -332,8 +329,6 @@ pub enum MempoolError {
         dimension: CapacityDimension,
         max: u64,
     },
-    #[error("Transaction too large: {size} bytes")]
-    TooLarge { size: usize },
     #[error("Validation error: {0}")]
     ValidationFailed(String),
     /// Rejected because another mempool tx already spends the same input.
@@ -565,11 +560,19 @@ impl Mempool {
         )
     }
 
-    /// Revalidate the whole pool against a new ledger state, atomically with respect to
-    /// admission: no submission can be admitted while it runs, and the pool goes straight from
-    /// its old set to the revalidated one, never through an empty state.
+    /// Revalidate the whole pool against a new ledger state, excluding every INSERT while it
+    /// runs: no submission is admitted into the pool during the pass, and the pool goes
+    /// straight from its old set to the revalidated one, never through an empty state.
     ///
-    /// This is ouroboros-consensus release-5.4.0.1 `implSyncWithLedger`
+    /// The scope is the insert only. A submission validates against the ledger view BEFORE it
+    /// takes the admission locks, so one validated against the pre-pass ledger and waiting on
+    /// the locks is inserted after the pass without being judged against the new ledger; the
+    /// next revalidation (the per-block sweep) catches it. Nothing here stops the ledger from
+    /// advancing during the pass, and the pass runs only where a caller invokes it: the
+    /// snapshot slow path of a rollback does, the LedgerSeq fast path of a rollback revalidates
+    /// nothing, and the per-block sweep (`revalidate_all`) takes no admission lock at all.
+    ///
+    /// This follows ouroboros-consensus release-5.4.0.1 `implSyncWithLedger`
     /// (`Mempool/Update.hs` L529-692): the revalidated state is committed under the mempool
     /// state lock (`withTMVarAnd istate`, L651-681), so no `addTx` interleaves with the
     /// revalidation it commits, and the capacity is recomputed from the new ledger state in
@@ -3348,31 +3351,40 @@ mod tests {
         );
     }
 
-    /// A submission racing a revalidation is never admitted into an emptied pool. The pool is
-    /// over its shrunken capacity (3 txs, room for 2); a local and a remote submission arrive
-    /// while the revalidation runs. They wait for it, then are refused: the pool never passes
-    /// max(revalidated set, capacity) and is never observed empty. Non-atomically (drain, then
-    /// re-add) both are admitted into the empty pool and the re-add takes it to 5.
+    /// Admission is excluded while a revalidation pass runs, and the outcome depends on it.
+    ///
+    /// The pool holds 2 txs with room for exactly 2: it is full. The pass removes the first one,
+    /// so from then on there is ROOM for one tx. A local and a remote submission arrive while
+    /// the pass is under way, with the pass held open for a while after the removal. If
+    /// admission were not excluded, one of them would take the free slot DURING the pass; with
+    /// the exclusion neither returns until the pass is over, and then exactly one is admitted
+    /// into the room the pass left and the other is refused as full. (Deleting the two
+    /// `lock_admission` lines of `revalidate_atomically` makes the first assertion fail.)
     #[test]
-    fn a_submission_racing_revalidation_is_refused_and_never_sees_an_empty_pool() {
+    fn a_submission_racing_revalidation_waits_for_the_pass_and_then_takes_the_room_it_left() {
         use std::sync::mpsc;
         use std::time::Duration;
 
         let mempool = Arc::new(Mempool::new(MempoolConfig {
-            max_bytes: 400,
+            max_bytes: 210, // two txs of 104 measured bytes
             ..default_config()
         }));
-        let old: Vec<TransactionHash> = (1..=3u8)
+        let old: Vec<TransactionHash> = (1..=2u8)
             .map(|i| {
                 let hash = Hash32::from_bytes([i; 32]);
                 mempool.add_tx(hash, make_dummy_tx(), 100).expect("fits");
                 hash
             })
             .collect();
-        mempool.config.write().max_bytes = 210;
-        let capacity_txs = 2usize;
+        assert!(
+            matches!(
+                mempool.add_tx(Hash32::from_bytes([9u8; 32]), make_dummy_tx(), 100),
+                Err(MempoolError::Full { .. })
+            ),
+            "full before the pass"
+        );
 
-        // The racers submit only once the revalidation is under way.
+        // The racers submit only once the pass is under way.
         let go = Arc::new(std::sync::Barrier::new(3));
         let (done_tx, done_rx) =
             mpsc::channel::<(TxOrigin, Result<MempoolAddResult, MempoolError>)>();
@@ -3384,65 +3396,63 @@ mod tests {
                 let done = done_tx.clone();
                 std::thread::spawn(move || {
                     go.wait();
-                    let tx = make_dummy_tx();
-                    let result =
-                        mempool.add_tx_measured(Hash32::from_bytes([n; 32]), tx, 100, 0, origin);
+                    let result = mempool.add_tx_measured(
+                        Hash32::from_bytes([n; 32]),
+                        make_dummy_tx(),
+                        100,
+                        0,
+                        origin,
+                    );
                     done.send((origin, result)).unwrap();
                 })
             })
             .collect();
 
-        let mut seen_during_revalidation = Vec::new();
+        let mut judged = 0;
         let mut finished_during_revalidation = Vec::new();
         let removed = mempool.revalidate_atomically(None, |_| {
             |_tx: &Transaction| {
-                if seen_during_revalidation.is_empty() {
-                    go.wait();
-                    // Give the racers every chance to be admitted: wait for both to finish, or
-                    // for long enough that they are evidently blocked.
-                    for _ in 0..2 {
-                        if let Ok(r) = done_rx.recv_timeout(Duration::from_millis(500)) {
-                            finished_during_revalidation.push(r);
-                        }
+                judged += 1;
+                if judged == 1 {
+                    return false; // the first tx is invalid: a slot is free from here on
+                }
+                // The second tx is judged with a slot free. Release the racers and give them
+                // every chance to take it: wait for each to finish, or until they are
+                // evidently blocked.
+                go.wait();
+                for _ in 0..2 {
+                    if let Ok(r) = done_rx.recv_timeout(Duration::from_millis(500)) {
+                        finished_during_revalidation.push(r);
                     }
                 }
-                seen_during_revalidation.push(mempool.len());
                 true
             }
         });
         for r in racers {
             r.join().unwrap();
         }
-        let mut results = finished_during_revalidation;
-        while let Ok(r) = done_rx.try_recv() {
-            results.push(r);
-        }
+        let results: Vec<_> = std::iter::from_fn(|| done_rx.try_recv().ok()).collect();
 
-        assert!(removed.is_empty());
         assert!(
-            seen_during_revalidation.iter().all(|&n| n >= old.len()),
-            "the pool was observed below its old set mid-revalidation: {seen_during_revalidation:?}"
+            finished_during_revalidation.is_empty(),
+            "a submission returned while the pass ran: {finished_during_revalidation:?}"
         );
+        assert_eq!(removed, vec![old[0]]);
         assert_eq!(results.len(), 2);
-        for (origin, result) in &results {
-            assert!(
-                matches!(result, Err(MempoolError::Full { .. })),
-                "{origin:?} was admitted during revalidation: {result:?}"
-            );
-        }
-        assert!(
-            mempool.len() <= old.len().max(capacity_txs),
-            "{}",
-            mempool.len()
-        );
-        assert_eq!(mempool.tx_hashes_ordered(), old);
+        let admitted = results.iter().filter(|(_, r)| r.is_ok()).count();
+        let full = results
+            .iter()
+            .filter(|(_, r)| matches!(r, Err(MempoolError::Full { .. })))
+            .count();
+        assert_eq!((admitted, full), (1, 1), "{results:?}");
+        assert_eq!(mempool.len(), 2, "the room the pass left is taken, no more");
     }
 
     /// A long revalidation does not starve the runtime: it runs on the blocking pool, and
     /// submitters that meet its locks on runtime workers wait without parking those workers.
     /// On a 2-worker runtime, 4 submitter tasks hit the locks during a 0.6 s pass while a
-    /// 10 ms ticker on the same runtime must keep firing; every submission is still refused
-    /// (the pool is at its capacity) and none is admitted mid-pass.
+    /// 10 ms ticker on the same runtime must keep firing. (The pool is at its count bound, so
+    /// every submission is refused whatever the locks do: exclusion is proved by the racing test.)
     #[test]
     fn a_long_revalidation_does_not_starve_the_runtime() {
         use std::sync::atomic::AtomicBool;

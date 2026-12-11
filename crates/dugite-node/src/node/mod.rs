@@ -10438,50 +10438,15 @@ impl Node {
                      for the remaining transactions"
                 );
             }
-            self.mempool.revalidate_all(|tx| {
-                // Cheap first pass: an input consumed by the block just applied
-                // is gone even though the virtual-UTxO overlay may still list
-                // it.
-                if tx.body.inputs.iter().any(|i| consumed_inputs.contains(i)) {
-                    return false;
-                }
-                if let Some(ttl) = tx.body.ttl {
-                    if tip_slot.0 >= ttl.0 {
-                        return false;
-                    }
-                }
-                // The MEMPOOL rule is re-run on revalidation too (`Conway.hs:57`,
-                // `defaultReapplyValidatedTx @"MEMPOOL"`; its unelected-voter check is not
-                // `lblStatic`), then every state-dependent predicate: the one verdict the
-                // forge-time snapshot uses as well (`forge_snapshot::pooled_tx_verdict`).
-                match forge_snapshot::pooled_tx_verdict(
-                    tx,
-                    &utxo_view,
-                    &ls.epochs.protocol_params,
-                    tip_slot.0,
-                    &slot_config,
-                    &ctx,
-                    rerun_phase2,
-                ) {
-                    Ok(()) => true,
-                    Err(forge_snapshot::PooledTxRefusal::UnelectedCommitteeVoter) => {
-                        tracing::info!(
-                            tx_hash = %tx.hash,
-                            "Mempool: vote by an unelected committee member — evicting"
-                        );
-                        false
-                    }
-                    Err(forge_snapshot::PooledTxRefusal::Invalid(errors)) => {
-                        tracing::info!(
-                            tx_hash = %tx.hash,
-                            ?errors,
-                            "Mempool: tx became invalid at the new tip — evicting \
-                             before it can be forged (#996)"
-                        );
-                        false
-                    }
-                }
-            });
+            forge_snapshot::sweep_pool_after_block(
+                &self.mempool,
+                &ls,
+                tip_slot.0,
+                &consumed_inputs,
+                &slot_config,
+                &ctx,
+                rerun_phase2,
+            );
             drop(ls); // Release before update_query_state re-acquires.
         }
         self.metrics.set_mempool_count(self.mempool.len() as u64);
@@ -12478,7 +12443,7 @@ impl Node {
             }
         }
         // The prefix may cross a protocol-parameter change, and the forged block after it may
-        // still fail: bring the capacity and `maxTxSize` up to the ledger now.
+        // still fail: bring the capacity up to the ledger now.
         self.refresh_mempool_capacity().await;
         !replay_failed
     }

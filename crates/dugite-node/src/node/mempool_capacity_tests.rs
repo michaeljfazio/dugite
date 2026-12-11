@@ -745,20 +745,129 @@ async fn startup_sets_the_capacity_from_the_ledger_before_admitting() {
     assert_eq!(h.node.mempool.capacity_measure(), expected);
 }
 
-/// The rollback revalidation holds the mempool's admission locks for its whole pass, so it runs
-/// on the blocking pool, never on a runtime worker (a `Node` slow-path rollback with a full
-/// pool cannot be staged here, so the call site is pinned at the source; the mempool's
-/// `a_long_revalidation_does_not_starve_the_runtime` covers the behaviour).
-#[test]
-fn the_rollback_revalidation_runs_off_the_runtime() {
-    let src = include_str!("sync.rs");
-    let call = src
-        .find("forge_snapshot::revalidate_pool_after_rollback(")
-        .expect("the slow path revalidates the pool");
-    let before = &src[call.saturating_sub(1200)..call];
+/// Records the thread each event is emitted on.
+struct ThreadOfEvents(Arc<std::sync::Mutex<Vec<(std::thread::ThreadId, String)>>>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ThreadOfEvents {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        struct Message(String);
+        impl tracing::field::Visit for Message {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.0 = format!("{value:?}");
+                }
+            }
+        }
+        let mut message = Message(String::new());
+        event.record(&mut message);
+        self.0
+            .lock()
+            .unwrap()
+            .push((std::thread::current().id(), message.0));
+    }
+}
+
+/// The node's slow-path rollback (`handle_ledger_rollback`, the `pending_count > 0` branch) with a
+/// NON-empty pool, through the real path: a tx the rolled-back ledger does not support leaves
+/// the pool, the eviction is counted from the pass's own result, the mempool gauges are
+/// refreshed at once and the capacity is the rolled-back ledger's.
+/// (Only the slow path revalidates the pool: the LedgerSeq fast path does not, so an
+/// eviction here proves the branch ran.)
+///
+/// The pass holds the pool's admission locks for its whole length, so it must run on the
+/// blocking pool, never on the thread that drives the rollback (a runtime thread). The pass's
+/// own log line records the thread it ran on, which must differ from the caller's. (Run inline
+/// it would be the same thread.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_slow_path_rollback_with_a_pooled_tx_revalidates_it_off_the_runtime() {
+    use tracing_subscriber::layer::SubscriberExt;
+
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    // Process-wide: the pass runs on another thread. (Each test runs in its own process under
+    // nextest.)
+    tracing::subscriber::set_global_default(
+        tracing_subscriber::registry().with(ThreadOfEvents(events.clone())),
+    )
+    .expect("no other subscriber in this test's process");
+
+    let mut h =
+        super::era_tag_tests::Harness::new_with(10, 40, dugite_storage::StorageConfig::default())
+            .await;
+    let a = h.bootstrap(Era::Conway, 10).await;
+    h.node.save_ledger_snapshot().await;
+    let x1 = super::startup_replay_tests::extend(&mut h, a.0 + 1, 2, a.1).await;
+    let _x2 = super::startup_replay_tests::extend(&mut h, x1.0 + 1, 3, x1.1).await;
+    // Anchor the seq on a point of no chain here, so the LedgerSeq fast path cannot serve the
+    // rollback and the snapshot slow path (the one that revalidates the pool) runs.
+    {
+        let mut anchor = h.node.ledger_state.read().await.clone_without_utxos();
+        anchor.tip.point = super::body_binding_tests::point((
+            a.0 + 500,
+            dugite_primitives::hash::Hash32::from_bytes([0x77; 32]),
+        ));
+        h.node.ledger_seq.write().await.reset_anchor(anchor);
+    }
+
+    // A pooled tx whose input no ledger of the harness holds: invalid on the rolled-back one.
+    let p = params();
+    let shape = Shape {
+        fee: 1_000_000,
+        ex_units: None,
+        reference_inputs: 0,
+        datum_len: 30,
+    };
+    let bytes = tx_bytes(0, shape, &p);
+    let tx = dugite_serialization::decode_transaction(CONWAY, &bytes).unwrap();
+    let hash = tx.hash;
+    h.node
+        .mempool
+        .add_tx_measured(hash, tx, bytes.len(), 0, dugite_mempool::TxOrigin::Local)
+        .expect("fits");
+    h.node
+        .metrics
+        .set_mempool_count(h.node.mempool.len() as u64);
+    assert_eq!(h.node.mempool.len(), 1);
+    events.lock().unwrap().clear();
+    // The thread this future runs on, which the awaits below do not leave.
+    let caller = std::thread::current().id();
+
     assert!(
-        before.contains("tokio::task::spawn_blocking(move ||"),
-        "the revalidation pass must run inside spawn_blocking"
+        h.node
+            .handle_ledger_rollback(&super::body_binding_tests::point(x1))
+            .await
+    );
+
+    assert!(h.node.mempool.is_empty(), "the unsupported tx was evicted");
+    assert!(!h.node.mempool.contains(&hash));
+    assert_eq!(
+        h.node
+            .metrics
+            .mempool_tx_count
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "the gauges are refreshed after the pass"
+    );
+    let ls = h.node.ledger_state.read().await;
+    assert_eq!(
+        h.node.mempool.capacity_measure(),
+        dugite_mempool::capacity::compute_mempool_capacity(
+            dugite_mempool::capacity::block_capacity(&ls.epochs.protocol_params, Era::Conway),
+            None,
+        )
+    );
+    let seen = events.lock().unwrap();
+    let dropped: Vec<_> = seen
+        .iter()
+        .filter(|(_, m)| m.contains("mempool tx dropped"))
+        .collect();
+    assert_eq!(dropped.len(), 1, "the pass judged and dropped it: {seen:?}");
+    assert_ne!(
+        dropped[0].0, caller,
+        "the revalidation pass ran on the thread that drives the rollback"
     );
 }
 

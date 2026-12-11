@@ -737,11 +737,9 @@ pub(crate) fn admit_n2c_tx(
 pub(crate) fn mempool_add_refusal(e: &dugite_mempool::MempoolError) -> TxValidationError {
     use dugite_mempool::MempoolError;
     match e {
-        MempoolError::Full { .. } | MempoolError::TooLarge { .. } => {
-            TxValidationError::ConwayMempoolFailure {
-                text: dugite_network::MEMPOOL_FULL_TEXT.to_string(),
-            }
-        }
+        MempoolError::Full { .. } => TxValidationError::ConwayMempoolFailure {
+            text: dugite_network::MEMPOOL_FULL_TEXT.to_string(),
+        },
         other => TxValidationError::Other(other.to_string()),
     }
 }
@@ -2568,19 +2566,6 @@ mod tests {
             ),
             "dropped: revalidation evicts the vote, got {refused:?}"
         );
-    }
-
-    /// The revalidation sites really call the shared refusal (a `Node` cannot be built in a unit
-    /// test, so the two call sites are pinned at the source).
-    #[test]
-    fn revalidation_and_rollback_run_the_mempool_refusal() {
-        // The post-block sweep, the rollback revalidation and the forge-time snapshot all go
-        // through `forge_snapshot::pooled_tx_verdict`, which runs the refusal.
-        assert!(include_str!("forge_snapshot.rs")
-            .contains("dugite_tx_admission::mempool_only_refusal("));
-        assert!(include_str!("mod.rs").contains("forge_snapshot::pooled_tx_verdict("));
-        assert!(include_str!("sync.rs").contains("forge_snapshot::revalidate_pool_after_rollback("));
-        assert!(include_str!("forge_snapshot.rs").contains("move |tx| match pooled_tx_verdict("));
     }
 
     /// The same vote by an ELECTED member, and the same vote at PV 11 (where the GOV rule owns

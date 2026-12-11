@@ -1460,10 +1460,13 @@ impl Node {
 
         // 3. Re-validate mempool transactions against the rolled-back ledger state.
         //
-        // ATOMIC with respect to admission (`Mempool::revalidate_atomically`, which follows
+        // Every INSERT is excluded for the pass (`Mempool::revalidate_atomically`, which follows
         // ouroboros-consensus release-5.4.0.1 `implSyncWithLedger`, `Mempool/Update.hs`
         // L529-692, committing under the state lock at L651-681): the pool goes straight from
-        // its old set to the revalidated one. Draining it first and re-adding afterwards left
+        // its old set to the revalidated one. Only the insert is excluded, so a submission
+        // validated before the pass and inserted after it is not judged against this ledger
+        // (the per-block sweep catches it), and the LedgerSeq fast path above returns without
+        // revalidating at all. Draining it first and re-adding afterwards left
         // it empty and open to submissions in between; those filled it to capacity and the
         // re-add, which keeps every valid tx whatever the capacity, then took it past it, again
         // on every slow-path rollback.
@@ -1521,15 +1524,22 @@ impl Node {
                 )
             });
             match pass.await {
-                Ok(_) => {
-                    let revalidated = self.mempool.len();
-                    let evicted = pending_count.saturating_sub(revalidated);
+                Ok(removed) => {
+                    // The pass's own count: a submission admitted after it must not be
+                    // counted as a tx it replaced.
+                    let evicted = removed.len();
                     info!(
                         total = pending_count,
-                        revalidated,
+                        revalidated = pending_count.saturating_sub(evicted),
                         evicted,
                         rerun_phase2,
                         "Re-validated mempool txs after rollback"
+                    );
+                    // The pool changed: the gauges follow now, not at the next block.
+                    self.metrics.set_mempool_count(self.mempool.len() as u64);
+                    self.metrics.mempool_bytes.store(
+                        self.mempool.total_bytes() as u64,
+                        std::sync::atomic::Ordering::Relaxed,
                     );
                 }
                 Err(e) => match e.try_into_panic() {
