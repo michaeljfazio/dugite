@@ -290,6 +290,10 @@ pub struct Mempool {
     /// The byte dimension of the mempool's measure, Haskell's `msNumBytes`: the sum of every
     /// pooled tx's `measure_bytes`.
     total_measure_bytes: AtomicUsize,
+    /// The ledger's `maxTxSize`, set with the capacity from the same protocol parameters
+    /// (`update_capacity_from_params`), 0 until then. Read lock-free by N2N's pre-decode size
+    /// bound, so that bound never depends on whether the ledger lock is free.
+    max_tx_size: AtomicU64,
     /// Current total execution memory units
     total_ex_mem: AtomicU64,
     /// Current total execution step units
@@ -400,6 +404,7 @@ impl Mempool {
             dependents: RwLock::new(HashMap::new()),
             total_bytes: RwLock::new(0),
             total_measure_bytes: AtomicUsize::new(0),
+            max_tx_size: AtomicU64::new(0),
             total_ex_mem: AtomicU64::new(0),
             total_ex_steps: AtomicU64::new(0),
             total_ref_scripts_bytes: AtomicUsize::new(0),
@@ -1508,6 +1513,17 @@ impl Mempool {
 
     /// Set `MempoolCapacityBytesOverride` (`None`: no override). It takes effect at the next
     /// [`update_capacity_from_params`](Self::update_capacity_from_params).
+    /// The ledger's `maxTxSize` as of the last [`update_capacity_from_params`]
+    /// (`None` before the first), without touching the ledger lock.
+    ///
+    /// [`update_capacity_from_params`]: Self::update_capacity_from_params
+    pub fn max_tx_size(&self) -> Option<u64> {
+        match self.max_tx_size.load(Ordering::Acquire) {
+            0 => None,
+            max => Some(max),
+        }
+    }
+
     pub fn set_capacity_override(&self, override_bytes: Option<u32>) {
         *self.capacity_override.write() = override_bytes;
     }
@@ -1524,6 +1540,7 @@ impl Mempool {
         pp: &dugite_primitives::protocol_params::ProtocolParameters,
         era: dugite_primitives::era::Era,
     ) {
+        self.max_tx_size.store(pp.max_tx_size, Ordering::Release);
         let override_bytes = *self.capacity_override.read();
         let cap =
             capacity::compute_mempool_capacity(capacity::block_capacity(pp, era), override_bytes);

@@ -754,12 +754,10 @@ impl TxValidator for LedgerTxValidator {
     }
 
     fn max_tx_size(&self) -> Option<u64> {
-        // Never waits: under a block apply the bound is skipped, and `validate` (which refuses
-        // a tx it cannot read the ledger for) still runs before any Plutus evaluation.
-        self.ledger
-            .try_read()
-            .ok()
-            .map(|ls| ls.epochs.protocol_params.max_tx_size)
+        // The mempool's copy, set with its capacity wherever the ledger's protocol parameters
+        // can change (startup, every block applied, every rollback): never the ledger lock, so
+        // the bound is applied whether or not a block apply holds it.
+        self.mempool.as_ref().and_then(|m| m.max_tx_size())
     }
 
     fn validate_tx(&self, era_id: u16, tx_bytes: &[u8]) -> Result<(), TxValidationError> {

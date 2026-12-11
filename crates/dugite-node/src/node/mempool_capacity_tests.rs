@@ -807,6 +807,83 @@ async fn n2n_admits_a_tx_of_exactly_max_tx_size_and_refuses_one_over() {
     assert_eq!(f.mempool.len(), 1);
 }
 
+/// N2N's pre-decode size bound does not depend on lock timing: with the ledger's WRITE lock
+/// held (as during a block apply), an oversized tx is still refused before it is decoded. It
+/// is garbage, so a decode would convict the peer instead of refusing the tx.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_n2n_size_bound_holds_while_a_block_apply_holds_the_ledger() {
+    let p = params();
+    let f = fixture(ledger_with_funds(1, 0, 0, &p));
+    let oversized = vec![0u8; usize::try_from(p.max_tx_size).unwrap() + 2];
+    let _apply = f.validator.ledger.write().await;
+    assert_eq!(
+        super::connection_lifecycle::admit_n2n_tx(
+            "127.0.0.1:3001".parse().unwrap(),
+            CONWAY as u8,
+            [0x55; 32],
+            &oversized,
+            &f.mempool,
+            &f.metrics,
+            &f.validator,
+        ),
+        TxAdmission::Rejected,
+        "refused by the size bound, before any decode"
+    );
+}
+
+/// The N2N size bound follows the ledger's `maxTxSize`: set at startup, changed by the next
+/// block applied after the ledger adopts a new value, and restored by a rollback across it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_n2n_size_bound_follows_max_tx_size_across_apply_and_rollback() {
+    use dugite_network::TxValidator;
+    use dugite_primitives::block::Point;
+    use dugite_primitives::time::SlotNo;
+
+    let mut h =
+        super::era_tag_tests::Harness::new_with(10, 40, dugite_storage::StorageConfig::default())
+            .await;
+    let (slot1, hash1) = h.bootstrap(Era::Conway, 10).await;
+    let (_, validator) = h.node.start_tx_admission().await;
+    let before = h
+        .node
+        .ledger_state
+        .read()
+        .await
+        .epochs
+        .protocol_params
+        .max_tx_size;
+    assert_eq!(validator.max_tx_size(), Some(before));
+
+    let after = before + 1000;
+    h.node
+        .ledger_state
+        .write()
+        .await
+        .epochs
+        .protocol_params
+        .max_tx_size = after;
+    let (_, cbor) = h
+        .honest_leader_block(Era::Conway, 10, slot1 + 1, slot1 + 300, 2, hash1)
+        .await;
+    h.deliver(&cbor).await;
+    assert_eq!(
+        validator.max_tx_size(),
+        Some(after),
+        "the next block applied updates the bound"
+    );
+
+    assert!(
+        h.node
+            .handle_ledger_rollback(&Point::Specific(SlotNo(slot1), hash1))
+            .await
+    );
+    assert_eq!(
+        validator.max_tx_size(),
+        Some(before),
+        "a rollback across the change restores the bound"
+    );
+}
+
 // ── Per-block revalidation cost of a full pool ──────────────────────────────
 
 /// PlutusV3 `\ctx -> (\f -> f f n) (\f k -> if k <= 0 then () else f f (k - 1))`.

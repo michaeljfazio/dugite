@@ -12522,6 +12522,9 @@ impl Node {
                 }
             }
         }
+        // The prefix may cross a protocol-parameter change, and the forged block after it may
+        // still fail: bring the capacity and `maxTxSize` up to the ledger now.
+        self.refresh_mempool_capacity().await;
         !replay_failed
     }
 

@@ -207,9 +207,10 @@ pub trait TxValidator: Send + Sync + 'static {
         None
     }
 
-    /// The ledger's `maxTxSize`, when the validator knows it (and can read it without
-    /// waiting). N2N TxSubmission2 bounds a tx's wire length by it before decoding; a
-    /// validator with no ledger returns `None` and no bound is applied there.
+    /// The ledger's `maxTxSize`, when the validator knows it. It must not depend on lock
+    /// timing (read a cached copy, not the ledger). N2N TxSubmission2 bounds a tx's wire
+    /// length by it before decoding; a validator with no ledger returns `None` and no bound is
+    /// applied there.
     fn max_tx_size(&self) -> Option<u64> {
         None
     }
