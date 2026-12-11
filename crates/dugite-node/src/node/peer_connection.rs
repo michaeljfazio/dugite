@@ -86,8 +86,10 @@ const CHAINSYNC_INGRESS_LIMIT: usize = 512 * 1024;
 /// drift.
 pub(crate) const BLOCKFETCH_INGRESS_LIMIT: usize = 48 * 1024 * 1024;
 
-/// TxSubmission ingress queue limit — matches Haskell
-/// `txSubmissionProtocolLimits = addSafetyMargin (100 * 65540)` ≈ 7.2 MB.
+/// TxSubmission ingress queue limit. Haskell's, at ouroboros-network 2.0.0.0
+/// (`Cardano/Network/NodeToNode.hs` L434-435), is `txSubmissionProtocolLimits =
+/// addSafetyMargin (maxUnacknowledgedTxIds * (44 + max_TX_SIZE))` = `addSafetyMargin (10 *
+/// (44 + 65_540))` = 721_424 bytes. This 8 MiB value does not match it; it is left as is.
 const TXSUBMISSION_INGRESS_LIMIT: usize = 8 * 1024 * 1024;
 
 /// Timeout for graceful protocol task shutdown (seconds).

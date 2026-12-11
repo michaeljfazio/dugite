@@ -476,12 +476,16 @@ impl LedgerContext for NodeRpcAdapter {
     }
 
     async fn submit_tx(&self, era: u16, raw_cbor: &[u8]) -> SubmitOutcome {
-        // 1. Phase-1 + Phase-2 validation (mirrors N2C LocalTxSubmission).
-        if let Err(e) = self.tx_validator.validate_tx(era, raw_cbor) {
-            return SubmitOutcome::Rejected {
-                reason: format!("{e:?}"),
-            };
-        }
+        // 1. The mempool's capacity, then Phase-1 + Phase-2 validation (mirrors N2C
+        //    LocalTxSubmission).
+        let charge = match self.tx_validator.validate_tx_for_mempool(era, raw_cbor) {
+            Ok(charge) => charge,
+            Err(e) => {
+                return SubmitOutcome::Rejected {
+                    reason: format!("{e:?}"),
+                };
+            }
+        };
 
         // 2. Decode tx to extract hash + body for mempool admission.
         let tx = match dugite_serialization::decode_transaction(era, raw_cbor) {
@@ -495,34 +499,15 @@ impl LedgerContext for NodeRpcAdapter {
 
         let size_bytes = raw_cbor.len();
         let tx_hash = tx.hash;
-        let fee = tx.body.fee;
-        let (ex_mem, ex_steps) = {
-            let mut m: u64 = 0;
-            let mut s: u64 = 0;
-            for r in &tx.witness_set.redeemers {
-                m = m.saturating_add(r.ex_units.mem);
-                s = s.saturating_add(r.ex_units.steps);
-            }
-            (m, s)
-        };
-        let ref_scripts_bytes = tx
-            .witness_set
-            .plutus_v1_scripts
-            .iter()
-            .map(|s| s.len())
-            .chain(tx.witness_set.plutus_v2_scripts.iter().map(|s| s.len()))
-            .chain(tx.witness_set.plutus_v3_scripts.iter().map(|s| s.len()))
-            .sum();
 
-        // 3. Admit to mempool.
-        let admit_result = self.mempool.add_tx_full(
+        // 3. Admit to mempool, charged the tx's full measure: its bytes, its redeemers'
+        //    ExUnits and the reference-script bytes its inputs carry (not the scripts in its
+        //    witness set, which are not part of Haskell's measure).
+        let admit_result = self.mempool.add_tx_measured(
             tx_hash,
             tx,
             size_bytes,
-            fee,
-            ex_mem,
-            ex_steps,
-            ref_scripts_bytes,
+            charge.ref_scripts_bytes,
             dugite_mempool::TxOrigin::Local,
         );
 

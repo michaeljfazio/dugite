@@ -221,21 +221,25 @@ pub(crate) fn admit_n2n_tx(
         .transactions_received
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-    // B7: Hard cap on tx body size before any decoding or
-    // Plutus evaluation.  A malicious peer can send a tx at
-    // the maximum protocol size (16,384 bytes) that passes
-    // Phase-1 but triggers worst-case Plutus V3 execution.
-    // Without this pre-flight check, 100 such txs in rapid
-    // succession can saturate the tokio runtime for seconds.
-    // The Cardano protocol max tx size is 16,384 bytes per
-    // protocol parameter `maxTxSize` (Conway value).
-    const MAX_TX_BODY_BYTES: usize = 16_384;
-    if tx_bytes.len() > MAX_TX_BODY_BYTES {
-        tx_metrics
-            .transactions_rejected
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        return TxAdmission::Rejected;
-    }
+    // No tx-size bound is applied to the wire bytes here. Haskell has none on this path:
+    // TxSubmission2 V1 hands the received txs straight to `mempoolAddTxs`
+    // (ouroboros-network-2.0.0.0 `TxSubmission/Inbound/V1.hs` L314); V2 only compares each tx
+    // with the size its peer advertised for it, within `const_MAX_TX_SIZE_DISCREPANCY`
+    // (`Inbound/V2.hs` L385-392). The only byte bound on the wire is the per-message limit,
+    // `largeByteLimit = 2_500_000` on `MsgReplyTxs` (`TxSubmission2/Codec.hs` L54-57,
+    // `Protocol/Limits.hs` L105-106), whose breach ends the connection; dugite applies it
+    // before this function is reached (`protocol::txsubmission::check_message_size`).
+    //
+    // A tx over `maxTxSize` is caught only by the mempool's measure: `MaxTxSizeUTxO` from
+    // `txInBlockSize`, comparing `sizeTxF` = 1 + |body| + |wits| + |aux or 1|, which does not
+    // see the outer framing (ouroboros-consensus-cardano `Shelley/Ledger/Mempool.hs`
+    // L431-439; cardano-ledger `Alonzo/Tx.hs` L378-384). The ledger decodes the outer tx
+    // array with `decodeListLenOrIndef` (`Decoder.hs` L689-697, L1495-1496), so an
+    // indefinite-length (`9f .. ff`) or non-minimal-head (`98 04`, `99 00 04`, ...) framing of
+    // a tx whose `sizeTxF` is exactly `maxTxSize` is up to `maxTxSize + 9` wire bytes and is
+    // admitted. A wire-length bound here refused those on N2N while N2C admitted them. So
+    // N2N relies on the same post-decode `MaxTxSizeUTxO` check as N2C: `measure_phase1`, run
+    // by `validate_tx_for_mempool` below, ahead of `add_tx_measured`.
 
     // Run full Phase-1 + Phase-2 validation (including IsValid
     // tag check) before mempool admission.  This mirrors
@@ -318,24 +322,37 @@ pub(crate) fn admit_n2n_tx(
         }
         let era_id = tagged_era;
 
-        // Phase-1 + Phase-2 validation via LedgerTxValidator.
-        if let Err(e) = validator.validate_tx(era_id, tx_bytes) {
-            debug!(
-                %addr,
-                tx_hash = %tx.hash.to_hex(),
-                reason = ?e,
-                "N2N tx rejected by validator"
-            );
-            tx_metrics
-                .transactions_rejected
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return TxAdmission::Rejected;
-        }
+        // The mempool's capacity, then Phase-1 + Phase-2 validation, via LedgerTxValidator.
+        // A tx with no room is not admitted, and the peer is not blamed for it.
+        let charge = match validator.validate_tx_for_mempool(era_id, tx_bytes) {
+            Ok(charge) => charge,
+            Err(e) => {
+                debug!(
+                    %addr,
+                    tx_hash = %tx.hash.to_hex(),
+                    reason = ?e,
+                    "N2N tx rejected by validator"
+                );
+                tx_metrics
+                    .transactions_rejected
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return TxAdmission::Rejected;
+            }
+        };
 
         // Key the mempool on the verified canonical hash
         // (== attested txid) rather than trusting the wire.
         let hash = tx.hash;
-        if tx_mempool.add_tx(hash, tx, size_bytes).is_ok() {
+        if tx_mempool
+            .add_tx_measured(
+                hash,
+                tx,
+                size_bytes,
+                charge.ref_scripts_bytes,
+                dugite_mempool::TxOrigin::Remote,
+            )
+            .is_ok()
+        {
             tx_metrics
                 .transactions_validated
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -347,6 +364,38 @@ pub(crate) fn admit_n2n_tx(
             TxAdmission::Rejected
         }
     }
+}
+
+/// Run the N2N TxSubmission2 server on `channel`: the txids a peer announces that the mempool
+/// already holds are acknowledged and not requested, and every tx delivered goes through
+/// [`admit_n2n_tx`].
+pub(crate) async fn run_n2n_txsubmission_server(
+    addr: SocketAddr,
+    channel: &mut dugite_network::MuxChannel,
+    mempool: Arc<Mempool>,
+    metrics: Arc<NodeMetrics>,
+    validator: Arc<dyn TxValidator>,
+) -> Result<
+    dugite_network::protocol::txsubmission::server::TxSubmissionStats,
+    dugite_network::ProtocolError,
+> {
+    let known = {
+        let mempool = mempool.clone();
+        move |txid: &[u8; 32]| mempool.contains(&dugite_primitives::hash::Hash32::from_bytes(*txid))
+    };
+    let on_tx =
+        move |era_id: u8, tx_hash: [u8; 32], tx_bytes: Vec<u8>| -> dugite_network::TxAdmission {
+            admit_n2n_tx(
+                addr,
+                era_id,
+                tx_hash,
+                &tx_bytes,
+                &mempool,
+                &metrics,
+                validator.as_ref(),
+            )
+        };
+    dugite_network::TxSubmissionServer::run(channel, known, on_tx).await
 }
 
 /// Decode one BlockFetch `MsgBlock` payload: the bytes inside its `#6.24` wrapper.
@@ -4367,28 +4416,14 @@ impl ConnectionLifecycleManager {
             let metrics = metrics.clone();
             let tx_validator = tx_validator.clone();
             Box::pin(async move {
-                let on_tx = {
-                    let tx_mempool = mempool;
-                    let tx_metrics = metrics;
-                    let validator = tx_validator;
-                    move |era_id: u8,
-                          tx_hash: [u8; 32],
-                          tx_bytes: Vec<u8>|
-                          -> dugite_network::TxAdmission {
-                        admit_n2n_tx(
-                            addr,
-                            era_id,
-                            tx_hash,
-                            &tx_bytes,
-                            &tx_mempool,
-                            &tx_metrics,
-                            validator.as_ref(),
-                        )
-                    }
-                };
-
                 tokio::select! {
-                    result = dugite_network::TxSubmissionServer::run(&mut channel, on_tx) => {
+                    result = run_n2n_txsubmission_server(
+                        addr,
+                        &mut channel,
+                        mempool,
+                        metrics,
+                        tx_validator,
+                    ) => {
                         match result {
                             Ok(stats) => {
                                 debug!(

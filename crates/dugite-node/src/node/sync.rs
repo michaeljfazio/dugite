@@ -446,7 +446,24 @@ impl Node {
         let rolled_back = self.handle_rollback_inner(rollback_point).await;
         // The re-apply after a rollback can cross era transitions (#1238).
         self.reconcile_era_history_with_ledger().await;
+        // A rollback across a protocol-parameter change changes the mempool's capacity.
+        self.refresh_mempool_capacity().await;
         rolled_back
+    }
+
+    /// Set the mempool's capacity from the ledger's protocol parameters and era
+    /// (`computeMempoolCapacity`, which Haskell evaluates on every ledger state the mempool
+    /// syncs with). Called at startup and after every block applied and every rollback. The
+    /// era history and the ledger are read one after the other, never nested.
+    ///
+    /// Haskell computes it on the ledger state TICKED to the next slot; dugite reads the
+    /// ledger at its tip, so a parameter change that takes effect at an epoch boundary is seen
+    /// at the first block of the new epoch, not from the last slot of the old one.
+    pub(crate) async fn refresh_mempool_capacity(&self) {
+        let era = self.era_history.read().await.current_era();
+        let ls = self.ledger_state.read().await;
+        self.mempool
+            .update_capacity_from_params(&ls.epochs.protocol_params, era);
     }
 
     /// Bring the HFC era history up to the ledger: record every era the ledger
@@ -1443,28 +1460,21 @@ impl Node {
 
         // 3. Re-validate mempool transactions against the rolled-back ledger state.
         //
-        // `drain_all` clears the mempool completely (virtual UTxO set, dependency
-        // graph, claimed inputs) before we re-examine each pending tx against the
-        // rolled-back ledger.  After a rollback the UTxO set has changed, so a
-        // clean slate avoids stale virtual-UTxO entries from rolled-back txs
-        // corrupting the dependency graph.
-        //
-        // GOVERNANCE INVARIANT: use `validate_transaction_with_context` (not
-        // `validate_transaction`) so that vote transactions whose referenced
-        // `GovActionId` was rolled back (the proposal block was orphaned) are
-        // correctly evicted rather than re-admitted.  The previous bare
-        // `validate_transaction` call omitted the governance context, allowing
-        // stale votes to re-enter the mempool.  dugite-bp then forged those votes
-        // into the next block, which cardano-node correctly rejected with
-        // `ConwayGovFailure (GovActionsDoNotExist …)`.
-        //
-        // Mirrors the governance check in `apply_fetched_block` (below) and
-        // `post_block_apply_updates` (mod.rs), which already build `active_proposals`
-        // from the live ledger state for the same purpose.
-        let pending_txs = self.mempool.drain_all();
-        let pending_count = pending_txs.len();
+        // Every INSERT is excluded for the pass (`Mempool::revalidate_atomically`, which follows
+        // ouroboros-consensus release-5.4.0.1 `implSyncWithLedger`, `Mempool/Update.hs`
+        // L529-692, committing under the state lock at L651-681): the pool goes straight from
+        // its old set to the revalidated one. Only the insert is excluded, so a submission
+        // validated before the pass and inserted after it is not judged against this ledger
+        // (the per-block sweep catches it), and the LedgerSeq fast path above returns without
+        // revalidating at all. Draining it first and re-adding afterwards left
+        // it empty and open to submissions in between; those filled it to capacity and the
+        // re-add, which keeps every valid tx whatever the capacity, then took it past it, again
+        // on every slow-path rollback.
+        let pending_count = self.mempool.len();
         if pending_count > 0 {
-            let ledger = self.ledger_state.read().await;
+            // Owned, so the pass can run on the blocking pool.
+            let ledger = self.ledger_state.clone().read_owned().await;
+            let ledger_era = self.era_history.read().await.current_era();
             let current_slot = ledger.tip.point.slot().map(|s| s.0).unwrap_or(0);
             // Inject the live safe-zone horizon into the SlotConfig so the
             // post-rollback re-admission path also rejects past-horizon
@@ -1482,72 +1492,66 @@ impl Node {
                 }
                 sc
             };
-            let node_network = ledger.node_network;
-            let mut revalidated = 0usize;
-            let mut evicted = 0usize;
+            // A REAPPLY, as Haskell's revalidation is (`revalidateTxsFor'` calls `reapplyTxs`,
+            // ouroboros-consensus 5.4.0.1 `Mempool/Impl/Common.hs` L494; the ledger reapplies
+            // with `ValidateSuchThat (notElem lblStatic)`, cardano-ledger `Shelley/API/
+            // Mempool.hs` L313-318, and Plutus evaluation is `lblStatic`, `Alonzo/Rules/
+            // Utxos.hs` L180-182, L418): every state-dependent predicate, Phase-2 only when the
+            // Phase-2 basis changed across the rollback (the same rule the post-block sweep
+            // follows). The rolled-back ledger's basis is the one the pool stands on from here.
+            let rerun_phase2 = {
+                let mut recorded = self
+                    .mempool_phase2_basis
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                super::record_phase2_basis(&mut recorded, &ledger.epochs.protocol_params)
+            };
+            let pool = self.mempool.clone();
 
-            for tx in pending_txs {
-                let tx_size = tx.raw_cbor.as_ref().map(|b| b.len() as u64).unwrap_or(0);
-                // #996: the ONE shared ledger-derived context, identical to
-                // the one N2C admission and post-block revalidation use. This
-                // was a third hand-inlined copy ("to avoid a cross-module
-                // dependency on that private fn"), and copies drift: it was
-                // missing the VRF/deposit/treasury/epoch terms block-apply
-                // enforces. Roots come from the ROLLED-BACK ledger, so a
-                // proposal whose parent was undone is re-rejected rather than
-                // silently re-admitted; likewise a shrunken reward-account map
-                // re-evicts a now-oversized withdrawal.
-                let mut ctx = ledger.mempool_validation_context();
-                if let Some(net) = node_network {
-                    ctx = ctx.with_network(net);
-                }
-                // The MEMPOOL rule's own refusals, as on submission and on revalidation.
-                let refused = dugite_tx_admission::mempool_only_refusal(
-                    &tx,
-                    &ctx,
-                    ledger.epochs.protocol_params.protocol_version_major,
-                    &ledger.utxo.utxo_set,
+            // The capacity is recomputed from the rolled-back ledger in the same critical
+            // section. Every valid tx is kept whatever it is (`Mempool/Impl/Common.hs`
+            // L108-115); a tx rejected here leaves with its in-pool descendants. The pass runs
+            // on the blocking pool, so the admission locks it holds never occupy a runtime
+            // worker.
+            let pass = tokio::task::spawn_blocking(move || {
+                super::forge_snapshot::revalidate_pool_after_rollback(
+                    &pool,
+                    &ledger,
+                    ledger_era,
+                    current_slot,
+                    &slot_config,
+                    rerun_phase2,
                 )
-                .is_some();
-                if !refused
-                    && dugite_ledger::validation::validate_transaction_with_context(
-                        &tx,
-                        &ledger.utxo.utxo_set,
-                        &ledger.epochs.protocol_params,
-                        current_slot,
-                        tx_size,
-                        Some(&slot_config),
-                        ctx,
-                    )
-                    .is_ok()
-                {
-                    let hash = tx.hash;
-                    let size = tx.raw_cbor.as_ref().map(|b| b.len()).unwrap_or(0);
-                    let fee = tx.body.fee;
-                    let _ = self.mempool.add_tx_with_fee(hash, tx, size, fee);
-                    revalidated += 1;
-                } else {
-                    evicted += 1;
-                    debug!(
-                        tx_hash = %tx.hash.to_hex(),
-                        "Rollback re-validation: evicted mempool tx (failed gov/phase1 check)"
+            });
+            match pass.await {
+                Ok(removed) => {
+                    // The pass's own list, cascaded descendants included: a submission
+                    // admitted after it must not be counted as a tx it replaced, and a
+                    // spending chain that falls with its first tx counts in full.
+                    let evicted = removed.len();
+                    info!(
+                        total = pending_count,
+                        revalidated = pending_count.saturating_sub(evicted),
+                        evicted,
+                        rerun_phase2,
+                        "Re-validated mempool txs after rollback"
+                    );
+                    // The pool changed: the gauges follow now, not at the next block.
+                    self.metrics.set_mempool_count(self.mempool.len() as u64);
+                    self.metrics.mempool_bytes.store(
+                        self.mempool.total_bytes() as u64,
+                        std::sync::atomic::Ordering::Relaxed,
                     );
                 }
+                Err(e) => match e.try_into_panic() {
+                    Ok(panic) => std::panic::resume_unwind(panic),
+                    // Only a runtime shutting down cancels a blocking task.
+                    Err(_) => warn!(
+                        total = pending_count,
+                        "Rollback re-validation of the mempool cancelled (shutdown)"
+                    ),
+                },
             }
-            // Every transaction above was validated in FULL (Phase-2 included) against the
-            // rolled-back ledger, so that ledger's basis is the one the mempool now stands on.
-            // Leaving the pre-rollback basis recorded would make a forward block that returns
-            // to it look "unchanged" over transactions admitted under the other.
-            let mut recorded = self
-                .mempool_phase2_basis
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            super::record_phase2_basis(&mut recorded, &ledger.epochs.protocol_params);
-            drop(recorded);
-            info!(
-                total = pending_count,
-                revalidated, evicted, "Re-validated mempool txs after rollback"
-            );
         }
 
         // 4. Notify peers

@@ -1113,8 +1113,8 @@ pub struct NodeArgs {
     pub liveness_threshold_secs: u64,
     /// Maximum number of transactions in the mempool
     pub mempool_max_tx: usize,
-    /// Maximum mempool size in bytes
-    pub mempool_max_bytes: usize,
+    /// `MempoolCapacityBytesOverride`: `None` is 2 blocks' worth (Haskell's default)
+    pub mempool_max_bytes: Option<u32>,
     /// Maximum snapshots to retain on disk
     pub snapshot_max_retained: usize,
     /// Minimum blocks between bulk-sync snapshots
@@ -3123,9 +3123,11 @@ impl Node {
 
         let mempool = Arc::new(Mempool::new(MempoolConfig {
             max_transactions: args.mempool_max_tx,
-            max_bytes: args.mempool_max_bytes,
             ..MempoolConfig::default()
         }));
+        // `--mempool-max-bytes` is cardano-node's `MempoolCapacityBytesOverride`; the capacity
+        // itself is set from the ledger's protocol parameters (`refresh_mempool_capacity`).
+        mempool.set_capacity_override(args.mempool_max_bytes);
 
         let socket_path = args.socket_path.clone();
         let listen_addr: std::net::SocketAddr =
@@ -4557,35 +4559,7 @@ impl Node {
         // exact same validator instance + slot config as N2C
         // LocalTxSubmission. SlotConfig is Copy and LedgerTxValidator is
         // Arc'd, so the N2C block captures by clone on the consume side.
-        let n2c_slot_config = self
-            .shelley_genesis
-            .as_ref()
-            .map(|g| {
-                let ste = epoch::shelley_transition_epoch_for_magic(self.network_magic);
-                g.slot_config(ste, self.byron_epoch_length, self.byron_slot_duration_ms)
-            })
-            .unwrap_or(dugite_ledger::plutus::SlotConfig {
-                zero_time: 0,
-                zero_slot: 0,
-                slot_length: 1000,
-                // Per-tx horizon is plumbed in `LedgerTxValidator::validate`
-                // before each `evaluate_plutus_scripts` call from the live
-                // EraHistory; this fallback SlotConfig is only used when
-                // shelley_genesis is None (very early boot) where no Plutus
-                // tx can be admitted yet.
-                safe_zone_horizon_slot: None,
-            });
-        let n2c_tx_validator = Arc::new(serve::LedgerTxValidator {
-            ledger: self.ledger_state.clone(),
-            slot_config: n2c_slot_config,
-            metrics: self.metrics.clone(),
-            mempool: Some(self.mempool.clone()),
-            network: crate::genesis::ledger_network_id(
-                self.shelley_genesis.as_ref(),
-                self.network_magic,
-            ),
-            era_history: self.era_history.clone(),
-        });
+        let (n2c_slot_config, n2c_tx_validator) = self.start_tx_admission().await;
 
         // Start N2C server on Unix socket.
         //
@@ -10319,6 +10293,8 @@ impl Node {
         // era history up to the ledger, whether or not a transition was pending
         // (#1238).
         self.reconcile_era_history_with_ledger().await;
+        // ... and the mempool's capacity up to the ledger's protocol parameters.
+        self.refresh_mempool_capacity().await;
 
         // 1. Metrics — gauge updates that drive Prometheus + the tip_age timer.
         self.metrics.set_block_number(block_number.0);
@@ -10462,50 +10438,15 @@ impl Node {
                      for the remaining transactions"
                 );
             }
-            self.mempool.revalidate_all(|tx| {
-                // Cheap first pass: an input consumed by the block just applied
-                // is gone even though the virtual-UTxO overlay may still list
-                // it.
-                if tx.body.inputs.iter().any(|i| consumed_inputs.contains(i)) {
-                    return false;
-                }
-                if let Some(ttl) = tx.body.ttl {
-                    if tip_slot.0 >= ttl.0 {
-                        return false;
-                    }
-                }
-                // The MEMPOOL rule is re-run on revalidation too (`Conway.hs:57`,
-                // `defaultReapplyValidatedTx @"MEMPOOL"`; its unelected-voter check is not
-                // `lblStatic`), then every state-dependent predicate: the one verdict the
-                // forge-time snapshot uses as well (`forge_snapshot::pooled_tx_verdict`).
-                match forge_snapshot::pooled_tx_verdict(
-                    tx,
-                    &utxo_view,
-                    &ls.epochs.protocol_params,
-                    tip_slot.0,
-                    &slot_config,
-                    &ctx,
-                    rerun_phase2,
-                ) {
-                    Ok(()) => true,
-                    Err(forge_snapshot::PooledTxRefusal::UnelectedCommitteeVoter) => {
-                        tracing::info!(
-                            tx_hash = %tx.hash,
-                            "Mempool: vote by an unelected committee member — evicting"
-                        );
-                        false
-                    }
-                    Err(forge_snapshot::PooledTxRefusal::Invalid(errors)) => {
-                        tracing::info!(
-                            tx_hash = %tx.hash,
-                            ?errors,
-                            "Mempool: tx became invalid at the new tip — evicting \
-                             before it can be forged (#996)"
-                        );
-                        false
-                    }
-                }
-            });
+            forge_snapshot::sweep_pool_after_block(
+                &self.mempool,
+                &ls,
+                tip_slot.0,
+                &consumed_inputs,
+                &slot_config,
+                &ctx,
+                rerun_phase2,
+            );
             drop(ls); // Release before update_query_state re-acquires.
         }
         self.metrics.set_mempool_count(self.mempool.len() as u64);
@@ -10710,11 +10651,19 @@ impl Node {
             // can send MsgRejectTx if the mempool fails to admit the transaction
             // after successful Phase-1/Phase-2 validation. This prevents the
             // protocol violation of sending MsgAcceptTx for an un-admitted tx.
-            let on_accepted = |era_id: u16, tx_bytes: Vec<u8>| -> Result<(), String> {
+            let on_accepted = |era_id: u16,
+                               tx_bytes: Vec<u8>,
+                               charge: dugite_network::MempoolCharge|
+             -> Result<(), Box<dugite_network::TxValidationError>> {
                 // Admit EXACTLY the object the validator judged: the tx decoded in the era
                 // `matchTx` applies it in (see `serve::admit_n2c_tx`).
-                let admitted =
-                    serve::admit_n2c_tx(lts_validator.as_ref(), &lts_mempool, era_id, &tx_bytes);
+                let admitted = serve::admit_n2c_tx(
+                    lts_validator.as_ref(),
+                    &lts_mempool,
+                    era_id,
+                    &tx_bytes,
+                    charge,
+                );
                 match admitted {
                     Ok(tx_hash) => {
                         debug!("N2C tx accepted, added to mempool: {}", tx_hash);
@@ -10727,7 +10676,7 @@ impl Node {
                         Ok(())
                     }
                     Err(e) => {
-                        debug!("N2C tx accepted but mempool admission failed: {e}");
+                        debug!("N2C tx accepted but mempool admission failed: {e:?}");
                         Err(e)
                     }
                 }
@@ -12493,6 +12442,9 @@ impl Node {
                 }
             }
         }
+        // The prefix may cross a protocol-parameter change, and the forged block after it may
+        // still fail: bring the capacity up to the ledger now.
+        self.refresh_mempool_capacity().await;
         !replay_failed
     }
 
@@ -13532,6 +13484,53 @@ impl Node {
 
 // ─── Tests ───────────────────────────────────────────────────────────────────
 
+impl Node {
+    /// Make the node ready to admit transactions, once the ledger it starts from is in place
+    /// (snapshot, import and startup replay are behind it), before any client or peer can
+    /// submit: the mempool's capacity is set from that ledger, and the one validator N2C, N2N
+    /// and UTxO-RPC share is built. Returns the slot config and the validator.
+    pub(crate) async fn start_tx_admission(
+        &self,
+    ) -> (
+        dugite_ledger::plutus::SlotConfig,
+        Arc<serve::LedgerTxValidator>,
+    ) {
+        let n2c_slot_config = self
+            .shelley_genesis
+            .as_ref()
+            .map(|g| {
+                let ste = epoch::shelley_transition_epoch_for_magic(self.network_magic);
+                g.slot_config(ste, self.byron_epoch_length, self.byron_slot_duration_ms)
+            })
+            .unwrap_or(dugite_ledger::plutus::SlotConfig {
+                zero_time: 0,
+                zero_slot: 0,
+                slot_length: 1000,
+                // Per-tx horizon is plumbed in `LedgerTxValidator::validate`
+                // before each `evaluate_plutus_scripts` call from the live
+                // EraHistory; this fallback SlotConfig is only used when
+                // shelley_genesis is None (very early boot) where no Plutus
+                // tx can be admitted yet.
+                safe_zone_horizon_slot: None,
+            });
+        // The mempool's capacity follows the ledger the node starts from (snapshot, import and
+        // startup replay are behind us), before any client or peer can submit.
+        self.refresh_mempool_capacity().await;
+        let n2c_tx_validator = Arc::new(serve::LedgerTxValidator {
+            ledger: self.ledger_state.clone(),
+            slot_config: n2c_slot_config,
+            metrics: self.metrics.clone(),
+            mempool: Some(self.mempool.clone()),
+            network: crate::genesis::ledger_network_id(
+                self.shelley_genesis.as_ref(),
+                self.network_magic,
+            ),
+            era_history: self.era_history.clone(),
+        });
+        (n2c_slot_config, n2c_tx_validator)
+    }
+}
+
 #[cfg(test)]
 mod block_no_tests;
 #[cfg(test)]
@@ -13582,6 +13581,8 @@ mod ledger_anchor_tests;
 mod ledger_behind_watchdog_tests;
 #[cfg(test)]
 mod ledger_seq_undo_tests;
+#[cfg(test)]
+mod mempool_capacity_tests;
 #[cfg(test)]
 mod opcert_startup_tests;
 #[cfg(test)]
