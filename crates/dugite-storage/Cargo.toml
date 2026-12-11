@@ -12,6 +12,7 @@ io-uring = ["dep:io-uring"]
 io-uring = { version = "0.7", optional = true }
 
 [dependencies]
+libc = { workspace = true }
 dugite-primitives = { workspace = true }
 dugite-serialization = { workspace = true }
 dugite-crypto = { workspace = true }

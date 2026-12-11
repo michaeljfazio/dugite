@@ -51,6 +51,66 @@ pub(crate) fn pooled_tx_verdict(
     .map_err(PooledTxRefusal::Invalid)
 }
 
+/// Revalidate the pool against the ledger a rollback restored, atomically with respect to
+/// admission ([`dugite_mempool::Mempool::revalidate_atomically`]): the capacity is recomputed
+/// from `ledger` in the same critical section, every tx [`pooled_tx_verdict`] refuses leaves
+/// (with its in-pool descendants), and every other tx stays, whatever the capacity. Returns the
+/// hashes refused.
+///
+/// Each tx is judged against the ledger's UTxO plus the outputs of the pooled txs, as
+/// `reapplyTxs` threads the state through the pool, so a tx chained on an earlier pooled tx
+/// stays. It blocks for the whole pass: call it off the runtime's workers.
+///
+/// `_window` is the proof that the pass runs inside a sync window ([`dugite_mempool::
+/// Mempool::begin_sync`]): no submitter judges or inserts while it prunes the pool, and the
+/// waiters are woken when the window closes, not at the first eviction.
+pub(crate) fn revalidate_pool_after_rollback(
+    pool: &dugite_mempool::Mempool,
+    _window: &dugite_mempool::SyncWindow,
+    ledger: &LedgerState,
+    ledger_era: dugite_primitives::era::Era,
+    slot: u64,
+    slot_config: &dugite_ledger::plutus::SlotConfig,
+    rerun_phase2: bool,
+) -> Vec<dugite_primitives::hash::TransactionHash> {
+    pool.revalidate_atomically(Some((&ledger.epochs.protocol_params, ledger_era)), |pool| {
+        let utxo_view = dugite_ledger::utxo::CompositeUtxoView::new(
+            &ledger.utxo.utxo_set,
+            pool.virtual_utxo_snapshot(),
+        );
+        // #996: the ONE shared ledger-derived context, identical to the one N2C admission
+        // and post-block revalidation use. Roots come from the ROLLED-BACK ledger, so a
+        // proposal whose parent was undone is re-rejected rather than silently re-admitted;
+        // likewise a shrunken reward-account map re-evicts a now-oversized withdrawal.
+        // GOVERNANCE INVARIANT: the context carries the live proposals, so a vote whose
+        // `GovActionId` was rolled back is evicted (cardano-node rejects it with
+        // `GovActionsDoNotExist`).
+        let mut ctx = ledger.mempool_validation_context();
+        if let Some(net) = ledger.node_network {
+            ctx = ctx.with_network(net);
+        }
+        move |tx| match pooled_tx_verdict(
+            tx,
+            &utxo_view,
+            &ledger.epochs.protocol_params,
+            slot,
+            slot_config,
+            &ctx,
+            rerun_phase2,
+        ) {
+            Ok(()) => true,
+            Err(refusal) => {
+                tracing::info!(
+                    tx_hash = %tx.hash.to_hex(),
+                    ?refusal,
+                    "Rollback re-validation: mempool tx dropped, invalid on the rolled-back ledger"
+                );
+                false
+            }
+        }
+    })
+}
+
 #[derive(Debug)]
 pub(crate) enum PooledTxRefusal {
     UnelectedCommitteeVoter,
@@ -304,6 +364,7 @@ mod tests {
     use dugite_primitives::transaction::*;
     use dugite_primitives::value::{Lovelace, Value};
     use std::collections::BTreeMap;
+    use std::sync::Arc;
 
     fn output(lovelace: u64) -> TransactionOutput {
         TransactionOutput {
@@ -460,6 +521,103 @@ mod tests {
         assert!(
             pool.contains(&cheap_h),
             "the snapshot does not evict (Haskell's getSnapshotFor leaves the pool alone)"
+        );
+    }
+
+    /// How long the rollback's revalidation pass holds the sync window (which admission waits
+    /// for) over a pool filled to its byte capacity with valid txs on a real ledger, through the
+    /// real pass. This is longer than Haskell's hold: in ouroboros-consensus 5.4.0.1
+    /// `implSyncWithLedger` revalidates the pool OFF the state lock (`revalidateTxsFor` on a
+    /// `readTMVar` snapshot, `Update.hs` L549-590) and under it reapplies only the residual
+    /// (at most `syncDeltaCap` = 256 txs, L519-520, L651-683), so a submitter waits O(256)
+    /// reapplies there. dugite holds the state for the whole pass, O(pool): the interleavings a
+    /// submitter can see are the same (none inside the commit), the hold time is not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_rollback_pass_over_a_full_pool_is_timed() {
+        let mut ls = ledger();
+        let pool = Arc::new(dugite_mempool::Mempool::new(
+            dugite_mempool::MempoolConfig::default(),
+        ));
+        let mut n = 0u32;
+        loop {
+            let mut id = [0xE0u8; 32];
+            id[..4].copy_from_slice(&n.to_be_bytes());
+            let input = TransactionInput {
+                transaction_id: Hash32::from_bytes(id),
+                index: 0,
+            };
+            ls.utxo.utxo_set.insert(input.clone(), output(10_000_000));
+            let mut t = tx(0, input, 10_000_000, 400_000);
+            let mut h = [0xF0u8; 32];
+            h[..4].copy_from_slice(&n.to_be_bytes());
+            t.hash = Hash32::from_bytes(h);
+            t.witness_set.vkey_witnesses = vec![byron_fixture::witness(&t.hash)];
+            if pool.add_tx(t.hash, t, 300).is_err() {
+                break;
+            }
+            n += 1;
+        }
+        assert!(n > 100, "the pool filled to its byte capacity: {n} txs");
+        let slot = ls.first_slot_of_epoch(4) + 10;
+        for rerun_phase2 in [false, true] {
+            let began = std::time::Instant::now();
+            let window = pool.begin_sync().await;
+            let removed = revalidate_pool_after_rollback(
+                &pool,
+                &window,
+                &ls,
+                Era::Conway,
+                slot,
+                &slot_config(),
+                rerun_phase2,
+            );
+            drop(window);
+            eprintln!(
+                "MEASURED rollback pass over a full pool: {n} txs, rerun_phase2={rerun_phase2}, \
+                 {} evicted, window held {:?}",
+                removed.len(),
+                began.elapsed()
+            );
+            assert!(
+                removed.is_empty(),
+                "every tx is valid on this ledger, so none leaves"
+            );
+        }
+    }
+
+    /// The rollback revalidation on a real ledger and pool: a tx whose input the ledger holds
+    /// stays, a tx whose input the rolled-back ledger no longer holds leaves, and a child
+    /// spending the output of the kept tx stays (it resolves against the pool's outputs).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_rollback_revalidation_keeps_valid_and_chained_txs_and_drops_a_vanished_input() {
+        let ls = ledger();
+        let valid = tx(0x01, outpoint(0xA1, 0), 10_000_000, 400_000);
+        let vanished = tx(0x02, outpoint(0xA9, 0), 10_000_000, 400_000);
+        let child = tx(0x03, outpoint(0x01, 0), 9_600_000, 400_000);
+        let (valid_h, vanished_h, child_h) = (valid.hash, vanished.hash, child.hash);
+        let pool = Arc::new(pool(vec![valid, vanished, child]));
+
+        let slot = ls.first_slot_of_epoch(4) + 10;
+        let window = pool.begin_sync().await;
+        let removed = revalidate_pool_after_rollback(
+            &pool,
+            &window,
+            &ls,
+            Era::Conway,
+            slot,
+            &slot_config(),
+            false,
+        );
+        drop(window);
+        assert_eq!(removed, vec![vanished_h]);
+        assert_eq!(pool.tx_hashes_ordered(), vec![valid_h, child_h]);
+        assert_eq!(
+            pool.capacity_measure(),
+            dugite_mempool::capacity::compute_mempool_capacity(
+                dugite_mempool::capacity::block_capacity(&ls.epochs.protocol_params, Era::Conway),
+                None,
+            ),
+            "the capacity is recomputed from the rolled-back ledger"
         );
     }
 

@@ -190,6 +190,243 @@ pub struct TipInfo {
     pub block_number: u64,
 }
 
+/// Why the mempool refused a transaction the validator accepted.
+#[derive(Debug, Clone)]
+pub enum AdmitError {
+    /// The mempool's Phase-2 basis changed between the validation and the insert (a rollback
+    /// the fast path handled moved the ledger back under it), so the verdict may not hold. Not a verdict on the transaction: the caller validates it again.
+    StaleBasis,
+    /// The pool has no room for the tx now. Not a verdict on the transaction: the submitter
+    /// waits until the pool's room changes and then validates it again against the ledger as
+    /// it is then (Haskell's `doAddTx` loop, ouroboros-consensus release-5.4.0.1
+    /// `Mempool/Update.hs` L196-205, L317-318).
+    NoRoom,
+    /// Any other refusal (duplicate, input conflict, ...), as the error the submitter
+    /// is told (boxed: `TxValidationError` is large).
+    Other(Box<TxValidationError>),
+}
+
+impl std::fmt::Display for AdmitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AdmitError::StaleBasis => {
+                f.write_str("validated under a Phase-2 basis that changed before the insert")
+            }
+            AdmitError::NoRoom => f.write_str("the mempool has no room for the transaction yet"),
+            AdmitError::Other(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+/// How many times a submission is validated AGAIN when the mempool's Phase-2 basis moved
+/// between its validation and its insert (`AdmitError::StaleBasis`) before the submitter is
+/// told. Haskell never refuses a valid tx for this: `doAddTx` and the sync commit serialise
+/// on one TMVar, so the tx is validated against the state it is added to.
+pub const MAX_STALE_BASIS_RETRIES: usize = 2;
+
+/// Why a tx judged for admission is not admitted yet.
+#[derive(Debug, Clone)]
+pub enum AdmissionBlock {
+    /// The tx does not fit the pool's capacity now. The submitter waits for room and judges it
+    /// again.
+    NoRoom,
+    /// The tx is refused, with the error the submitter is told.
+    Rejected(TxValidationError),
+}
+
+impl From<TxValidationError> for AdmissionBlock {
+    fn from(e: TxValidationError) -> Self {
+        AdmissionBlock::Rejected(e)
+    }
+}
+
+/// A submitter's place in the mempool's queue of submitters, kept for as long as it lives. A
+/// validator with no queue hands out an empty one.
+#[derive(Default)]
+pub struct AdmissionTurn(
+    // Kept only to be dropped with the turn.
+    #[allow(dead_code)] Option<Box<dyn std::any::Any + Send>>,
+);
+
+impl AdmissionTurn {
+    /// Wrap whatever keeps the place (a guard).
+    pub fn holding(place: impl std::any::Any + Send) -> Self {
+        AdmissionTurn(Some(Box::new(place)))
+    }
+}
+
+/// The mempool's state exclusion, held for one judgement-and-insert of a submitter (Haskell's
+/// state `TMVar` held by `doAddTx`, `Mempool/Update.hs` L207, L431) and never while it waits for
+/// room. A validator with no pool hands out an empty one.
+#[derive(Default)]
+pub struct AdmissionState(
+    // Kept only to be dropped with the guard.
+    #[allow(dead_code)] Option<Box<dyn std::any::Any + Send>>,
+);
+
+impl AdmissionState {
+    /// Wrap whatever holds the exclusion (a guard).
+    pub fn holding(guard: impl std::any::Any + Send) -> Self {
+        AdmissionState(Some(Box::new(guard)))
+    }
+}
+
+/// A boxed future, the shape of an async [`TxValidator`] method.
+pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// Submitters inside [`admit_when_room`] (queued for their turn, judging, or parked), and those
+/// of them parked for room. Process-wide, for the node's metrics.
+static SUBMITTERS_QUEUED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SUBMITTERS_PARKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How many submissions are in [`admit_when_room`] now: waiting for their turn in the queues,
+/// being judged, or parked for room.
+pub fn submitters_queued() -> usize {
+    SUBMITTERS_QUEUED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// How many of those are parked for room (at most one holds the head of the queue: the rest
+/// wait behind it).
+pub fn submitters_parked() -> usize {
+    SUBMITTERS_PARKED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Counts a submitter in one of the gauges for as long as it lives, on every exit (a return, a
+/// cancelled future).
+struct Counted(&'static std::sync::atomic::AtomicUsize);
+
+impl Counted {
+    fn new(gauge: &'static std::sync::atomic::AtomicUsize) -> Self {
+        gauge.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Counted(gauge)
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// A submitter parked for room this long is logged (and again every such interval): it holds
+/// the head of the queue, so every submission behind it waits too.
+pub const PARKED_LONG: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Admit a tx the way Haskell's `addTx` does: queue behind the other submitters, then judge the
+/// tx and insert it, and when the pool has no room wait until it changes and judge the tx AGAIN,
+/// against the ledger as it is then (`implAddTx`, `doAddTx`, ouroboros-consensus
+/// release-5.4.0.1 `Mempool/Update.hs` L81-132, L196-205, L317-318). Never refuses a tx for
+/// lack of room.
+///
+/// `remote` is a peer's submitter (it queues on both fairness queues), otherwise a local
+/// client's. `admit` is the insert: it receives what [`TxValidator::validate_tx_for_admission`]
+/// measured and the stamp read before it, and reports [`AdmitError::StaleBasis`] (judge again)
+/// or [`AdmitError::NoRoom`] (wait) as well as its result. The outer `Err` is the validator's
+/// rejection, typed.
+///
+/// Two things are held, as in Haskell. The submitter's PLACE in the queues
+/// ([`TxValidator::admission_turn`]) for the whole call, the wait for room included. The pool's
+/// STATE ([`TxValidator::admission_state`]) only from before it reads the ledger and the pool
+/// to judge the tx until the insert, and never while it waits: a ledger sync takes the state
+/// and is what frees the room the submitter waits for, so a sync that finds the submitter
+/// judging waits for it, and one that is running is waited for. The judgement is therefore
+/// always of the pool as it stands before a sync or after it, never in the middle of one.
+///
+/// Waiting holds nothing the ledger's writers or the revalidation pass need, only the
+/// submitter's place in the queue, and dropping the returned future (a closed connection)
+/// gives the place up.
+pub async fn admit_when_room<V, T>(
+    path: &'static str,
+    validator: &V,
+    remote: bool,
+    era_id: u16,
+    tx_bytes: &[u8],
+    mut admit: impl FnMut(MempoolCharge, Option<u64>) -> Result<T, AdmitError>,
+) -> Result<Result<T, AdmitError>, TxValidationError>
+where
+    V: TxValidator + ?Sized,
+{
+    let _queued = Counted::new(&SUBMITTERS_QUEUED);
+    let _turn = validator.admission_turn(remote).await;
+    // Judgements of this attempt that found the Phase-2 basis moved before the insert. Haskell
+    // has no budget (it judges again, however often the state moved), so a submitter that
+    // waited does not carry the count of the attempt before its wait into the next.
+    let mut stale = 0usize;
+    let mut waited = false;
+    loop {
+        // The state is held from before the pool and the ledger are read for the judgement
+        // to the insert (or the verdict that the tx does not fit), and no longer.
+        let state = validator.admission_state().await;
+        // Read BEFORE the attempt: a change after this wakes the wait below at once.
+        let seen = validator.room_version();
+        let parked_size = validator.room_size();
+        // The stamp is read before the validator reads the ledger.
+        let stamp = validator.admission_stamp();
+        let outcome = match validator.validate_tx_for_admission(era_id, tx_bytes) {
+            Err(AdmissionBlock::Rejected(e)) => return Err(e),
+            Err(AdmissionBlock::NoRoom) => Err(AdmitError::NoRoom),
+            Ok(charge) => admit(charge, stamp),
+        };
+        // The wait is Haskell's `retry`: it gives the state up.
+        drop(state);
+        match outcome {
+            Err(AdmitError::NoRoom) => {
+                if !waited {
+                    waited = true;
+                    tracing::debug!(
+                        path,
+                        "tx does not fit the mempool: waiting for room, then judging it again"
+                    );
+                }
+                let _parked = Counted::new(&SUBMITTERS_PARKED);
+                let parked_at = std::time::Instant::now();
+                // Haskell's STM retry (`Update.hs` L202-205): the adder re-checks only when
+                // the pool's (count, bytes) differs from what it parked on. A wake that
+                // leaves the pair as it was (a capacity change, a stray notify) parks it
+                // again WITHOUT judging the tx, so a tx that fits only a grown capacity
+                // stays parked until the pool's size moves. A wake from the middle of a
+                // ledger sync cannot happen (the signal is sent when the sync ends), and the
+                // pair is compared under the state, so it is the pool after the sync.
+                let mut seen = seen;
+                loop {
+                    let mut changed = std::pin::pin!(validator.room_changed(seen));
+                    loop {
+                        match tokio::time::timeout(PARKED_LONG, &mut changed).await {
+                            Ok(()) => break,
+                            Err(_) => tracing::info!(
+                                path,
+                                parked_secs = parked_at.elapsed().as_secs(),
+                                "a submitter has been waiting for mempool room for a long time; \
+                                 the submissions queued behind it wait too"
+                            ),
+                        }
+                    }
+                    let state = validator.admission_state().await;
+                    seen = validator.room_version();
+                    if validator.room_size() != parked_size {
+                        drop(state);
+                        break;
+                    }
+                }
+                stale = 0;
+            }
+            Err(AdmitError::StaleBasis) if stale < MAX_STALE_BASIS_RETRIES => {
+                stale += 1;
+                // A ledger sync (a block's, a slow-path rollback's) runs inside a window the
+                // submitter's state excludes, so the basis can only move under a validation
+                // for a rollback the fast path handled without one: the ledger moved back
+                // while the tx was being judged.
+                tracing::info!(
+                    path,
+                    retries = stale,
+                    "the ledger was rolled back while the tx was validated — validating it again"
+                );
+            }
+            done => return Ok(done),
+        }
+    }
+}
+
 /// Validates transactions before mempool admission.
 ///
 /// The node crate implements this over its ledger state to perform Phase-1 and Phase-2
@@ -206,7 +443,108 @@ pub trait TxValidator: Send + Sync + 'static {
     fn ledger_era_id(&self) -> Option<u16> {
         None
     }
+
+    /// The ledger's `maxTxSize`, when the validator knows it. It must not depend on lock
+    /// timing (read a cached copy, not the ledger). N2N TxSubmission2 bounds a tx's wire
+    /// length by it before decoding; a validator with no ledger returns `None` and no bound is
+    /// applied there.
+    fn max_tx_size(&self) -> Option<u64> {
+        None
+    }
+
+    /// Judge a transaction for admission to the mempool, for the submission paths that wait for
+    /// room: Haskell's `doAddTx`/`pureTryAddTx` (ouroboros-consensus release-5.4.0.1
+    /// `Mempool/Update.hs` L196-236, L338-431), i.e. the tx's mempool measure and the mempool's
+    /// capacity BEFORE [`validate_tx`]. A tx that does not fit is [`AdmissionBlock::NoRoom`]
+    /// (the submitter waits, see [`admit_when_room`]); any other refusal is
+    /// [`AdmissionBlock::Rejected`]. There is no judgement that refuses a tx for want of room.
+    ///
+    /// On success returns what the tx is charged beyond its own bytes and redeemers, for the
+    /// insert that follows. The default is [`validate_tx`] with no capacity check and no charge.
+    ///
+    /// [`validate_tx`]: Self::validate_tx
+    // `TxValidationError` is returned unboxed across the whole trait (see `validate_tx`).
+    #[allow(clippy::result_large_err)]
+    fn validate_tx_for_admission(
+        &self,
+        era_id: u16,
+        tx_bytes: &[u8],
+    ) -> Result<MempoolCharge, AdmissionBlock> {
+        self.validate_tx(era_id, tx_bytes)
+            .map(|()| MempoolCharge::default())
+            .map_err(AdmissionBlock::Rejected)
+    }
+
+    /// Queue behind the other submitters (see [`admit_when_room`]); the place is kept until the
+    /// result drops. Required, like `room_changed`: an implementor that forgot the queue would
+    /// silently lose the FIFO the waiting relies on. A validator over no mempool returns
+    /// `AdmissionTurn::default()` explicitly.
+    fn admission_turn(&self, remote: bool) -> BoxFuture<'_, AdmissionTurn>;
+
+    /// The pool's state exclusion (see [`AdmissionState`], [`admit_when_room`]): taken for one
+    /// judgement-and-insert, after the place in the queue and before the ledger and the pool
+    /// are read, and given up before the submitter waits for room. Required, like
+    /// `admission_turn`: an implementor that forgot it would let a submitter judge a tx against
+    /// a pool a ledger sync is half-way through. A validator over no pool returns
+    /// `AdmissionState::default()` explicitly.
+    fn admission_state(&self) -> BoxFuture<'_, AdmissionState>;
+
+    /// A counter that moves whenever the mempool's (count, bytes) can have changed by a removal.
+    /// A capacity change alone does not move it. Read BEFORE a tx is
+    /// judged for admission and handed to [`room_changed`](Self::room_changed). Required, with
+    /// `room_changed`: a submitter parked for room is woken only by the mempool's signal, so
+    /// every implementor says where its signal comes from (a validator over no mempool never
+    /// reports no room and returns `0` and `std::future::pending()`).
+    fn room_version(&self) -> u64;
+
+    /// The pool's (tx count, total bytes), read with [`room_version`](Self::room_version): a
+    /// parked submitter judges its tx again only when this differs from what it parked on.
+    /// Required, with `room_changed`: a validator over a real pool must return the pool's own
+    /// pair, since a constant would park a submitter for good.
+    fn room_size(&self) -> (usize, usize);
+
+    /// Resolves once the mempool's room has changed since `seen`. See
+    /// [`room_version`](Self::room_version).
+    fn room_changed(&self, seen: u64) -> BoxFuture<'_, ()>;
+
+    /// The mempool's Phase-2 basis generation, to be read BEFORE `validate_tx` and handed to
+    /// the admission that follows it. A mempool refuses a tx validated under a generation that
+    /// has since advanced (the protocol version or cost models may have changed between the
+    /// validation and the insert). A validator with no mempool returns `None`: no check.
+    fn admission_stamp(&self) -> Option<u64> {
+        None
+    }
 }
+
+/// What [`TxValidator::validate_tx_for_admission`] measured for a tx that needs the ledger to
+/// measure: its reference-script bytes (`txNonDistinctRefScriptsSize`, Conway on).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MempoolCharge {
+    pub ref_scripts_bytes: u64,
+    /// The mempool capacity of the ledger parameters the tx was judged under (`bytes`, ex-mem,
+    /// ex-steps, reference-script bytes), when the validator checked room. The insert checks
+    /// the pool against it, so the tx is admitted or refused against the snapshot it was
+    /// measured under and never against a capacity from other parameters.
+    pub capacity: Option<JudgedCapacity>,
+}
+
+/// A mempool capacity, as [`MempoolCharge::capacity`] carries it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct JudgedCapacity {
+    pub bytes: u64,
+    pub ex_mem: u64,
+    pub ex_steps: u64,
+    pub ref_scripts_bytes: u64,
+}
+
+/// The text of the `ConwayMempoolFailure` that the node's non-waiting, test-only judgement
+/// (`LedgerTxValidator::validate_tx_for_mempool`) refuses a tx with when the mempool has no room. No submission
+/// path sends it: cardano-node has no such rejection, it blocks the submitter until the tx fits
+/// (`Mempool/Update.hs` L60-64), and the node's paths do the same ([`admit_when_room`]). Haskell
+/// refuses a local client's tx with a `ConwayMempoolFailure` only for its own soft timeout
+/// (L267-297, `mkMempoolApplyTxError`); that carrier, LEDGER tag 7, is the one Haskell itself
+/// uses for a mempool-level refusal.
+pub const MEMPOOL_FULL_TEXT: &str = "MempoolFull: the transaction does not fit in the mempool";
 
 /// Transaction validation errors returned to N2C/N2N clients.
 ///

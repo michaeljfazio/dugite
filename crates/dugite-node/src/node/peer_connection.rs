@@ -280,6 +280,16 @@ pub struct PeerConnection {
     /// Top-level cancellation token for the entire connection.
     cancel: CancellationToken,
 
+    /// Parent of every responder (server) task's token, a child of `cancel`. The mux task
+    /// cancels it when the bearer dies, so a responder parked inside a handler (a tx waiting
+    /// for mempool room, holding its places in the admission queues) is torn down at once, as
+    /// Haskell's mux job pool cancels the mini-protocol threads. The CLIENT tasks hang off
+    /// `cancel` itself, which a mux exit does not cancel, so their teardown is exactly what
+    /// it was before: a client's channel does NOT see the bearer close (the `MuxHandle` keeps
+    /// the ingress senders alive), so the connection is found dead by the sweep
+    /// (`cleanup_dead_connections`, which sees the mux task finished), which shuts it down.
+    server_cancel: CancellationToken,
+
     // ── Running protocol task handles ──
     //
     // Each entry carries a `&'static str` protocol name alongside the handle
@@ -298,6 +308,17 @@ pub struct PeerConnection {
     /// Server protocol tasks (ChainSync, BlockFetch, TxSubmission2, KeepAlive, PeerSharing responders).
     /// Always populated — server protocols run on all connections so remote peers can pull blocks.
     server_tasks: Vec<(&'static str, JoinHandle<()>, CancellationToken)>,
+}
+
+impl Drop for PeerConnection {
+    /// A connection dropped without [`PeerConnection::shutdown`] must not leave its protocol
+    /// tasks running: a responder parked on a full mempool holds its place in both admission
+    /// queues, and nothing else would ever release it. Cancelling the connection token reaches
+    /// every task's child token; aborting the mux closes the socket.
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        self.mux_handle.abort();
+    }
 }
 
 /// Direction of a peer connection at the TCP level.
@@ -516,15 +537,10 @@ impl PeerConnection {
         // and reported generic "send failed" errors, making root-cause analysis
         // very difficult).
         let cancel = CancellationToken::new();
+        let server_cancel = cancel.child_token();
         let mux_addr_for_log = addr;
-        let mux_handle = tokio::spawn(async move {
-            let result = mux.run().await;
-            match &result {
-                Ok(()) => debug!(%mux_addr_for_log, "mux exited cleanly"),
-                Err(e) => warn!(%mux_addr_for_log, error = %e, "mux exited with error"),
-            }
-            result
-        });
+        let mux_cancel = server_cancel.clone();
+        let mux_handle = supervise_mux(mux_addr_for_log, mux.run(), mux_cancel);
 
         // Abort the mux task (and so close the socket) if the handshake below
         // fails — see `MuxAbortGuard` (#924).
@@ -563,6 +579,7 @@ impl PeerConnection {
             mux_handle,
             mux_resubscribe,
             cancel,
+            server_cancel,
             warm_tasks: Vec::new(),
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
@@ -685,15 +702,10 @@ impl PeerConnection {
         // Spawn mux task.
         // Issue #747: log WARN on unexpected mux exit (same as outbound path).
         let cancel = CancellationToken::new();
+        let server_cancel = cancel.child_token();
         let mux_addr_for_log = addr;
-        let mux_handle = tokio::spawn(async move {
-            let result = mux.run().await;
-            match &result {
-                Ok(()) => debug!(%mux_addr_for_log, "mux exited cleanly"),
-                Err(e) => warn!(%mux_addr_for_log, error = %e, "mux exited with error"),
-            }
-            result
-        });
+        let mux_cancel = server_cancel.clone();
+        let mux_handle = supervise_mux(mux_addr_for_log, mux.run(), mux_cancel);
 
         // Abort the mux task (and so close the socket) on any early return
         // below — see `MuxAbortGuard` (#924). This is the inbound path, so a
@@ -752,6 +764,7 @@ impl PeerConnection {
             mux_handle,
             mux_resubscribe,
             cancel,
+            server_cancel,
             warm_tasks: Vec::new(),
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
@@ -1058,7 +1071,7 @@ impl PeerConnection {
 
         for (label, protocol_id, factory, channel) in specs {
             let channel = channel.ok_or(PeerConnectionError::ChannelUnavailable(label))?;
-            let task_token = self.cancel.child_token();
+            let task_token = self.server_cancel.child_token();
             let handle = Self::spawn_server_supervisor(
                 label,
                 protocol_id,
@@ -1391,6 +1404,8 @@ impl PeerConnection {
         direction: PeerConnectionDirection,
     ) -> Self {
         let mux_handle = tokio::spawn(async { Ok::<(), MuxError>(()) });
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let server_cancel = cancel.child_token();
         Self {
             addr,
             local_addr,
@@ -1414,7 +1429,8 @@ impl PeerConnection {
             peersharing_server_channel: None,
             mux_handle,
             mux_resubscribe: MuxHandle::empty(),
-            cancel: tokio_util::sync::CancellationToken::new(),
+            cancel,
+            server_cancel,
             warm_tasks: Vec::new(),
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
@@ -1457,6 +1473,8 @@ impl PeerConnection {
             PROTOCOL_N2N_TXSUBMISSION,
         };
 
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let server_cancel = cancel.child_token();
         Self {
             addr,
             local_addr,
@@ -1478,7 +1496,8 @@ impl PeerConnection {
             peersharing_server_channel: None,
             mux_handle,
             mux_resubscribe: MuxHandle::empty(),
-            cancel: tokio_util::sync::CancellationToken::new(),
+            cancel,
+            server_cancel,
             warm_tasks: Vec::new(),
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
@@ -1505,6 +1524,26 @@ impl PeerConnection {
         mux_task: JoinHandle<Result<(), MuxError>>,
         mux_resubscribe: MuxHandle,
     ) -> Self {
+        // As in the real accept path, the end of the mux cancels the connection's tokens. The
+        // caller's task is aborted if this wrapper is, so aborting the connection still closes
+        // the bearer.
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let server_cancel = cancel.child_token();
+        let mux_cancel = server_cancel.clone();
+        let mux_task = supervise_mux(
+            addr,
+            async move {
+                struct AbortOnDrop(JoinHandle<Result<(), MuxError>>);
+                impl Drop for AbortOnDrop {
+                    fn drop(&mut self) {
+                        self.0.abort();
+                    }
+                }
+                let mut inner = AbortOnDrop(mux_task);
+                (&mut inner.0).await.unwrap_or(Ok(()))
+            },
+            mux_cancel,
+        );
         Self {
             addr,
             local_addr,
@@ -1526,7 +1565,8 @@ impl PeerConnection {
             peersharing_server_channel: Some(ps_ch),
             mux_handle: mux_task,
             mux_resubscribe,
-            cancel: tokio_util::sync::CancellationToken::new(),
+            cancel,
+            server_cancel,
             warm_tasks: Vec::new(),
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
@@ -1595,6 +1635,8 @@ impl PeerConnection {
         mux_task: tokio::task::JoinHandle<Result<(), MuxError>>,
         mux_resubscribe: MuxHandle,
     ) -> Self {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let server_cancel = cancel.child_token();
         Self {
             addr,
             local_addr,
@@ -1617,12 +1659,43 @@ impl PeerConnection {
             peersharing_server_channel: None,
             mux_handle: mux_task,
             mux_resubscribe,
-            cancel: tokio_util::sync::CancellationToken::new(),
+            cancel,
+            server_cancel,
             warm_tasks: Vec::new(),
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
         }
     }
+}
+
+/// Spawn the task that runs a connection's mux, for the outbound and the inbound path alike,
+/// and the one place the end of the mux is turned into the end of the connection's responders.
+///
+/// When the mux ends (the bearer is gone, or it failed: the failure is logged) the responder
+/// tasks are cancelled at once, as Haskell's mux job pool cancels the mini-protocol threads when
+/// the mux ends. A responder parked in a handler (a tx waiting for mempool room) holds the
+/// submitters' admission turns, and so would block every other submitter until the periodic
+/// dead-connection sweep. The client tasks are not cancelled here: they do not see the bearer
+/// close, and their teardown is the sweep's, as before.
+///
+/// `mux_cancel` is the token the responder tasks are children of (`server_cancel`).
+fn supervise_mux<F>(
+    addr: SocketAddr,
+    mux_run: F,
+    mux_cancel: CancellationToken,
+) -> JoinHandle<Result<(), MuxError>>
+where
+    F: Future<Output = Result<(), MuxError>> + Send + 'static,
+{
+    tokio::spawn(async move {
+        let result = mux_run.await;
+        match &result {
+            Ok(()) => debug!(%addr, "mux exited cleanly"),
+            Err(e) => warn!(%addr, error = %e, "mux exited with error"),
+        }
+        mux_cancel.cancel();
+        result
+    })
 }
 
 #[cfg(test)]

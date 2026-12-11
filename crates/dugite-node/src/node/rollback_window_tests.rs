@@ -53,7 +53,7 @@ async fn forge_with(
     .1
 }
 
-async fn block_on(
+pub(super) async fn block_on(
     h: &mut Harness,
     from: u64,
     block_no: u64,
@@ -115,7 +115,10 @@ async fn assert_starts_from_genesis(h: Harness, storage: &dugite_storage::Storag
     }
 }
 
-async fn restart(h: Harness, storage: &dugite_storage::StorageConfig) -> (Harness, bool) {
+pub(super) async fn restart(
+    h: Harness,
+    storage: &dugite_storage::StorageConfig,
+) -> (Harness, bool) {
     let crash = crash_image(h).await;
     list_snaps(crash.path(), "at restart");
     let node = build_node(crash.path(), storage.clone());
@@ -1331,4 +1334,176 @@ async fn e1_an_in_memory_database_reopened_with_lsm_migrates_and_replays() {
     }
     let want = Point::Specific(SlotNo(pts[2].0), pts[2].1);
     assert_eq!(h.ledger_tip_point().await, want);
+}
+
+/// F1: a slow-path fork switch must cost a submitter at most `MAX_STALE_BASIS_RETRIES`
+/// attempts. A rollback BELOW the in-memory window (here: after a restart, whose window is
+/// empty) takes the snapshot slow path, whose atomic revalidation advances the mempool's
+/// generation once; the wrapper then forgets the basis WITHOUT a second advance, and the next
+/// applied block's re-run advances it once more. Two advances in all, so a submitter overtaken
+/// by each of them is still admitted on its third attempt. Through the real wrapper
+/// (`handle_ledger_rollback`) on a real node, with a pooled tx so the pass runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_path_switch_advances_the_generation_twice_and_an_honest_tx_is_admitted() {
+    std::env::set_var("DUGITE_VOLATILE_RETAIN", "2");
+    let storage = lsm_storage();
+    let mut h = Harness::new_with(PV, 2, storage.clone()).await;
+    let mut tip = h.bootstrap(Era::Conway, PV).await;
+    let mut block_no = 1;
+    while h
+        .node
+        .chain_db
+        .read()
+        .await
+        .get_immutable_tip_point()
+        .is_none()
+    {
+        block_no += 1;
+        tip = extend(&mut h, tip.0 + 1, block_no, tip.1).await;
+        h.node.run_background_maintenance().await;
+    }
+    h.node.save_ledger_snapshot().await;
+    let saved = Point::Specific(SlotNo(tip.0), tip.1);
+    for _ in 0..4 {
+        block_no += 1;
+        tip = extend(&mut h, tip.0 + 1, block_no, tip.1).await;
+    }
+    let (h, _) = restart(h, &storage).await;
+    assert_eq!(
+        h.ledger_tip_point().await,
+        Point::Specific(SlotNo(tip.0), tip.1)
+    );
+
+    // A pooled tx, so the rollback's revalidation pass runs (it may evict it; it advances
+    // the generation either way).
+    let pooled = dugite_serialization::decode_transaction(
+        Era::Babbage.to_era_index() as u16,
+        &super::era_history_startup_tests::alonzo_family_tx(false),
+    )
+    .expect("decodes");
+    let pooled_hash = pooled.hash;
+    let stamp = h.node.mempool.phase2_generation();
+    h.node
+        .mempool
+        .add_tx_at_generation(pooled_hash, pooled, 200, stamp)
+        .expect("pooled");
+
+    let before = h.node.mempool.phase2_generation();
+    assert!(h.node.handle_ledger_rollback(&saved).await);
+    assert_eq!(h.ledger_tip_point().await, saved);
+    // The SLOW path and its revalidation pass ran (an in-window rollback revalidates nothing):
+    // the pooled tx spends an input the rolled-back ledger does not have, so only the pass
+    // can have dropped it.
+    assert!(
+        !h.node.mempool.contains(&pooled_hash),
+        "the revalidation pass ran and evicted the tx that is invalid on the rolled-back ledger"
+    );
+    assert!(
+        h.node.mempool_phase2_basis.lock().unwrap().is_none(),
+        "the basis is forgotten"
+    );
+    let after_rollback = h.node.mempool.phase2_generation();
+
+    // The next applied block re-runs Phase-2 once: one more advance.
+    let params = h
+        .node
+        .ledger_state
+        .read()
+        .await
+        .epochs
+        .protocol_params
+        .clone();
+    let rerun = {
+        let mut recorded = h.node.mempool_phase2_basis.lock().unwrap();
+        super::observe_phase2_basis(&mut recorded, &h.node.mempool, &params)
+    };
+    assert!(rerun, "the next block re-runs Phase-2");
+    let events = h.node.mempool.phase2_generation() - before;
+
+    // A submitter overtaken by each of them is still admitted: `events` stale attempts, then
+    // one that stands.
+    // (The pooled tx leaves first: both spend the one input the fixture has.)
+    h.node.mempool.remove_tx(&pooled_hash);
+    let honest = dugite_serialization::decode_transaction(
+        Era::Babbage.to_era_index() as u16,
+        &super::era_history_startup_tests::alonzo_family_tx(true),
+    )
+    .expect("decodes");
+    let hash = honest.hash;
+    // The validator advances the generation while it validates, as a block applied meanwhile
+    // does, for the first `events` attempts.
+    struct Overtaken {
+        mempool: std::sync::Arc<dugite_mempool::Mempool>,
+        left: std::sync::atomic::AtomicU64,
+    }
+    impl dugite_network::TxValidator for Overtaken {
+        // A single submitter: an explicit empty turn.
+        fn admission_state(&self) -> dugite_network::BoxFuture<'_, dugite_network::AdmissionState> {
+            Box::pin(std::future::ready(dugite_network::AdmissionState::default()))
+        }
+        fn admission_turn(
+            &self,
+            _remote: bool,
+        ) -> dugite_network::BoxFuture<'_, dugite_network::AdmissionTurn> {
+            Box::pin(std::future::ready(dugite_network::AdmissionTurn::default()))
+        }
+        fn room_version(&self) -> u64 {
+            self.mempool.room_version()
+        }
+        fn room_size(&self) -> (usize, usize) {
+            self.mempool.room_size()
+        }
+        fn room_changed(&self, seen: u64) -> dugite_network::BoxFuture<'_, ()> {
+            Box::pin(async move { self.mempool.room_changed(seen).await })
+        }
+        fn validate_tx(
+            &self,
+            _era_id: u16,
+            _tx_bytes: &[u8],
+        ) -> Result<(), dugite_network::TxValidationError> {
+            use std::sync::atomic::Ordering::SeqCst;
+            if self.left.load(SeqCst) > 0 {
+                self.left.fetch_sub(1, SeqCst);
+                self.mempool.advance_phase2_generation();
+            }
+            Ok(())
+        }
+        fn admission_stamp(&self) -> Option<u64> {
+            Some(self.mempool.phase2_generation())
+        }
+    }
+    let validator = Overtaken {
+        mempool: h.node.mempool.clone(),
+        left: std::sync::atomic::AtomicU64::new(events),
+    };
+    let admitted = dugite_network::admit_when_room(
+        "f1",
+        &validator,
+        false,
+        Era::Babbage.to_era_index() as u16,
+        b"",
+        |_charge, stamp| {
+            h.node
+                .mempool
+                .add_tx_at_generation(
+                    hash,
+                    honest.clone(),
+                    200,
+                    stamp.expect("the validator reads a stamp"),
+                )
+                .map_err(|e| super::serve::admit_error_of(&e))
+        },
+    )
+    .await
+    .expect("not rejected");
+    assert!(
+        admitted.is_ok(),
+        "an honest tx survives a slow-path switch: {admitted:?}"
+    );
+    assert_eq!(
+        after_rollback - before,
+        1,
+        "the rollback advances once (its pass), not once more for the forgotten basis"
+    );
+    assert_eq!(events, 2, "a slow-path switch is two advances in all");
 }

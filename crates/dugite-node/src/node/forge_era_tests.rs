@@ -26,7 +26,7 @@ impl Harness {
     /// one hot peer, a recorded ChainSync intersection, and the pool in the
     /// `mark` snapshot too (a slot in the NEXT epoch reads `mark`, the
     /// forecast of the next `set`).
-    async fn enable_forging(&mut self) {
+    pub(super) async fn enable_forging(&mut self) {
         self.node.block_producer = Some(pool_credentials().0);
         {
             let mut pm = self.node.peer_manager.write().await;
@@ -47,7 +47,11 @@ impl Harness {
     /// Call the real forge at each slot of `[from, to)` until the ledger tip
     /// moves; return the new tip's `(slot, hash)`, or `None` if the forge never
     /// produced an applied block.
-    async fn forge_first_block_in(&mut self, from: u64, to: u64) -> Option<(u64, Hash32)> {
+    pub(super) async fn forge_first_block_in(
+        &mut self,
+        from: u64,
+        to: u64,
+    ) -> Option<(u64, Hash32)> {
         let before = self.ledger_tip_point().await;
         for slot in from..to {
             self.node.try_forge_block_at(SlotNo(slot)).await;
@@ -380,7 +384,7 @@ async fn forged_block_leaves_out_the_child_of_a_parent_whose_ttl_expired() {
 /// A signed Conway tx (real body hash) spending `fund` (10 ADA, fee 2 ADA) to `sk`, posting
 /// `collateral`, and minting one token under the PlutusV1 policy `\_ _ -> error`, whose
 /// evaluation always fails. Its script-integrity hash is over `cost_models`.
-fn signed_failing_mint(
+pub(super) fn signed_failing_mint(
     sk: &dugite_crypto::keys::PaymentSigningKey,
     fund: dugite_primitives::transaction::TransactionInput,
     collateral: dugite_primitives::transaction::TransactionInput,

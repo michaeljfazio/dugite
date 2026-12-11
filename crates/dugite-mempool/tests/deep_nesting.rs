@@ -73,7 +73,12 @@ fn deep_native_script_tx(depth: usize) -> Transaction {
 #[test]
 fn deep_transactions_are_admitted_cloned_and_removed() {
     on_small_stack(|| {
-        let mempool = Mempool::new(MempoolConfig::default());
+        // The txs are far larger than a block; this test is about their depth, so the byte
+        // capacity (2 x mainnet's block by default) is lifted out of the way.
+        let mempool = Mempool::new(MempoolConfig {
+            max_bytes: 64 * 1024 * 1024,
+            ..MempoolConfig::default()
+        });
         for (build, salt) in [
             (deep_metadata_tx as fn(usize) -> Transaction, 0u8),
             (deep_datum_tx as fn(usize) -> Transaction, 1u8),
