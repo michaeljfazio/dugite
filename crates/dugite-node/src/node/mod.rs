@@ -13473,10 +13473,10 @@ impl Node {
                             // tx whose scripts pass at admission time but fail at block-apply
                             // time due to ledger-state differences).
                             //
-                            // Recovery: evict all txs in the bad block from the mempool so
-                            // the next forge attempt does not re-include them.  Then remove
-                            // the bad block from the VolatileDB so it does not occupy the
-                            // current height and block future forges at the same slot.
+                            // Recovery: remove the bad block from the VolatileDB so it does
+                            // not occupy the current height and block future forges at the same
+                            // slot, then evict all txs in the bad block from the mempool (in a
+                            // sync window) so the next forge attempt does not re-include them.
                             //
                             // A `WrongBlockEra` failure is the block's TAG, not
                             // its transactions (#1240): nothing in the mempool
@@ -13499,9 +13499,12 @@ impl Node {
                             // deadlock against the submitter that holds the state and waits for
                             // the ledger.
                             drop(ls);
-                            // The refused block leaves the chain store BEFORE the window wait: the
-                            // eviction does not depend on it, and until it is gone the ledger
-                            // reads at the parent while the store still serves the refused block.
+                            // The refused block leaves the chain store BEFORE the window wait:
+                            // the eviction does not depend on it, and until it is gone the
+                            // ledger reads at the parent while the store still holds the
+                            // refused block. The block is no longer stored after this; the
+                            // store's tip still names it until #1785 (`remove_block` does not
+                            // recompute the tip) is fixed.
                             {
                                 let mut db = self.chain_db.write().await;
                                 db.remove_volatile_block(&block.header.header_hash);

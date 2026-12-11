@@ -214,6 +214,7 @@ async fn a_forged_block_the_ledger_refuses_is_not_announced_and_evicts_outside_t
     let mut rx = subscribe(&mut h);
     let ledger = h.node.ledger_state.clone();
     let h_chain_db = h.node.chain_db.clone();
+    let stored_before = h_chain_db.read().await.volatile_block_count();
 
     // Hold the state: the forge that reaches the eviction waits at the window.
     let state = pool.lock_state().await;
@@ -234,16 +235,15 @@ async fn a_forged_block_the_ledger_refuses_is_not_announced_and_evicts_outside_t
         pool.contains(&failing_h) && pool.contains(&other_h),
         "the eviction waits for the state"
     );
-    // The refused block is out of the chain store already, though the eviction still waits: the
-    // ledger reads at the parent, and the store must not serve a block the ledger refused.
-    let refused = match h_chain_db.read().await.get_tip().point {
-        Point::Specific(_, hash) => hash,
-        Point::Origin => panic!("a tip"),
-    };
-    assert_ne!(refused, parent.1, "the tip read is the refused block's");
-    assert!(
-        !h_chain_db.read().await.has_block(&refused),
-        "the chain store no longer serves the refused block while the eviction waits"
+    // The refused block is no longer stored, though the eviction still waits: the ledger reads at
+    // the parent, and the store holds no block the ledger refused. (The store's TIP still names
+    // the refused block until #1785, `remove_block` not recomputing it, is fixed, so the check
+    // is on what is stored: the block count is what it was before the forge, and the hash is not
+    // read from the tip.)
+    assert_eq!(
+        h_chain_db.read().await.volatile_block_count(),
+        stored_before,
+        "the refused block is no longer stored while the eviction waits"
     );
     drop(state);
     forge.as_mut().await;
