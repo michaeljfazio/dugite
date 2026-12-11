@@ -365,6 +365,12 @@ impl ChainDB {
         // VolatileDB GCs them by slot) and are logged at debug only. The WARN
         // is reserved for blocks above the immutable tip that do not connect
         // to it: those really were dropped and must be re-fetched.
+        //
+        // Opening does not fsync a pristine tail chunk, so blocks flushed into
+        // it before a crash may be in the page cache only, and the prune
+        // durably drops their stale WAL entries. Make the tail durable FIRST; if
+        // that fails the open fails (and the prune does not run).
+        immutable.sync_tail()?;
         let mut open_prune = UnreachablePrune::default();
         if let Some((anchor_slot, anchor_hash, _)) = immutable_tip {
             open_prune = volatile.prune_unreachable_from(&anchor_hash, anchor_slot.0);
@@ -1404,8 +1410,17 @@ impl ChainDB {
     /// Remove blocks from the VolatileDB DURABLY: the WAL is rewritten, so a
     /// reopen does not bring them back. [`Self::remove_volatile_block`] is
     /// memory-only (it suits GC of blocks the WAL will drop on its own).
-    pub fn remove_volatile_blocks_durable(&mut self, hashes: &[Hash32]) {
-        self.volatile.remove_blocks_by_hashes(hashes);
+    ///
+    /// Errors, with memory and the WAL untouched, when the WAL rewrite is
+    /// refused because the flushed blocks cannot be made durable in the
+    /// ImmutableDB first. A caller that must keep the blocks from being selected
+    /// anyway uses [`Self::remove_volatile_block`].
+    pub fn remove_volatile_blocks_durable(
+        &mut self,
+        hashes: &[Hash32],
+    ) -> Result<(), ChainDBError> {
+        self.volatile.remove_blocks_by_hashes(hashes)?;
+        Ok(())
     }
 
     /// Flush finalized blocks from VolatileDB to ImmutableDB.
@@ -3604,6 +3619,96 @@ mod tests {
         let mut bytes = [0u8; 32];
         bytes[0..8].copy_from_slice(&n.to_be_bytes());
         BlockHeaderHash::from_bytes(bytes)
+    }
+
+    fn flushed_chain_db(path: &std::path::Path) -> ChainDB {
+        let mut db = ChainDB::open_with_config(path, &ImmutableConfig::default(), 3).unwrap();
+        for i in 1..=10u64 {
+            db.add_block(
+                crash_hash(i),
+                SlotNo(i * 10),
+                BlockNo(i),
+                crash_hash(i - 1),
+                format!("block-{i}").into_bytes(),
+            )
+            .unwrap();
+        }
+        assert_eq!(db.flush_to_immutable().unwrap(), 7);
+        db
+    }
+
+    /// The open-time prune durably rewrites the WAL, dropping the stale
+    /// entries of blocks flushed before the stop. The tail chunk they sit in may
+    /// be in the page cache only after a crash, so the open syncs it BEFORE the
+    /// prune rewrites (a directory copy cannot model fsync: the order of events
+    /// is the proof).
+    #[test]
+    fn open_syncs_the_tail_chunk_before_the_prune_rewrites_the_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = flushed_chain_db(dir.path());
+        drop(db);
+        crate::immutable_db::test_events::take();
+        let reopened =
+            ChainDB::open_with_config(dir.path(), &ImmutableConfig::default(), 3).unwrap();
+        let events = crate::immutable_db::test_events::take();
+        drop(reopened);
+        let sync = events.iter().position(|e| *e == "tail_sync");
+        let rewrite = events.iter().position(|e| *e == "wal_rewrite");
+        assert!(
+            rewrite.is_some(),
+            "the prune must rewrite the WAL: {events:?}"
+        );
+        assert!(
+            sync.is_some() && sync < rewrite,
+            "the tail must be synced before the prune: {events:?}"
+        );
+    }
+
+    /// A real handle whose sync fails: every WAL rewrite refuses, through the
+    /// ChainDB API, and nothing is mutated; once the sync works again the same
+    /// calls go through.
+    #[test]
+    fn failing_immutable_sync_refuses_every_wal_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = flushed_chain_db(dir.path());
+        db.immutable
+            .durability_handle()
+            .fail_sync
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let before = std::fs::read(dir.path().join("volatile").join("volatile-wal.bin")).unwrap();
+        let blocks = db.volatile_block_count();
+
+        db.compact_volatile_wal();
+        assert!(db
+            .remove_volatile_blocks_durable(&[crash_hash(10)])
+            .is_err());
+        db.clear_volatile();
+        db.set_volatile_wal_compaction_slack(0);
+        db.add_block(
+            crash_hash(11),
+            SlotNo(110),
+            BlockNo(11),
+            crash_hash(10),
+            b"block-11".to_vec(),
+        )
+        .unwrap();
+
+        let after = std::fs::read(dir.path().join("volatile").join("volatile-wal.bin")).unwrap();
+        assert_eq!(
+            &after[..before.len()],
+            &before[..],
+            "no rewrite while the sync fails"
+        );
+        assert_eq!(db.volatile_block_count(), blocks + 1, "memory untouched");
+
+        db.immutable
+            .durability_handle()
+            .fail_sync
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        db.remove_volatile_blocks_durable(&[crash_hash(10)])
+            .unwrap();
+        let healed = std::fs::read(dir.path().join("volatile").join("volatile-wal.bin")).unwrap();
+        assert!(healed.len() < after.len(), "the rewrite goes through");
     }
 
     /// Fork GC rewrites the WAL once its delay expires. The flushed blocks
