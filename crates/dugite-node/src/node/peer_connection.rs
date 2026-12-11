@@ -300,6 +300,17 @@ pub struct PeerConnection {
     server_tasks: Vec<(&'static str, JoinHandle<()>, CancellationToken)>,
 }
 
+impl Drop for PeerConnection {
+    /// A connection dropped without [`PeerConnection::shutdown`] must not leave its protocol
+    /// tasks running: a responder parked on a full mempool holds its place in both admission
+    /// queues, and nothing else would ever release it. Cancelling the connection token reaches
+    /// every task's child token; aborting the mux closes the socket.
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        self.mux_handle.abort();
+    }
+}
+
 /// Direction of a peer connection at the TCP level.
 ///
 /// Mirrors `Ouroboros.Network.ConnectionManager.Types.Provenance` and is used
@@ -517,12 +528,19 @@ impl PeerConnection {
         // very difficult).
         let cancel = CancellationToken::new();
         let mux_addr_for_log = addr;
+        let mux_cancel = cancel.clone();
         let mux_handle = tokio::spawn(async move {
             let result = mux.run().await;
             match &result {
                 Ok(()) => debug!(%mux_addr_for_log, "mux exited cleanly"),
                 Err(e) => warn!(%mux_addr_for_log, error = %e, "mux exited with error"),
             }
+            // The bearer is gone: stop every protocol task of the connection now, as
+            // Haskell's mux job pool cancels the mini-protocol threads when the mux
+            // ends. A responder parked inside a handler (a tx waiting for mempool room,
+            // holding its place in the admission queues) must not wait for the periodic
+            // dead-connection sweep to be torn down.
+            mux_cancel.cancel();
             result
         });
 
@@ -686,12 +704,19 @@ impl PeerConnection {
         // Issue #747: log WARN on unexpected mux exit (same as outbound path).
         let cancel = CancellationToken::new();
         let mux_addr_for_log = addr;
+        let mux_cancel = cancel.clone();
         let mux_handle = tokio::spawn(async move {
             let result = mux.run().await;
             match &result {
                 Ok(()) => debug!(%mux_addr_for_log, "mux exited cleanly"),
                 Err(e) => warn!(%mux_addr_for_log, error = %e, "mux exited with error"),
             }
+            // The bearer is gone: stop every protocol task of the connection now, as
+            // Haskell's mux job pool cancels the mini-protocol threads when the mux
+            // ends. A responder parked inside a handler (a tx waiting for mempool room,
+            // holding its place in the admission queues) must not wait for the periodic
+            // dead-connection sweep to be torn down.
+            mux_cancel.cancel();
             result
         });
 
@@ -1505,6 +1530,23 @@ impl PeerConnection {
         mux_task: JoinHandle<Result<(), MuxError>>,
         mux_resubscribe: MuxHandle,
     ) -> Self {
+        // As in the real accept path, the end of the mux cancels the connection's tokens. The
+        // caller's task is aborted if this wrapper is, so aborting the connection still closes
+        // the bearer.
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let mux_cancel = cancel.clone();
+        let mux_task = tokio::spawn(async move {
+            struct AbortOnDrop(JoinHandle<Result<(), MuxError>>);
+            impl Drop for AbortOnDrop {
+                fn drop(&mut self) {
+                    self.0.abort();
+                }
+            }
+            let mut inner = AbortOnDrop(mux_task);
+            let result = (&mut inner.0).await;
+            mux_cancel.cancel();
+            result.unwrap_or(Ok(()))
+        });
         Self {
             addr,
             local_addr,
@@ -1526,7 +1568,7 @@ impl PeerConnection {
             peersharing_server_channel: Some(ps_ch),
             mux_handle: mux_task,
             mux_resubscribe,
-            cancel: tokio_util::sync::CancellationToken::new(),
+            cancel,
             warm_tasks: Vec::new(),
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),

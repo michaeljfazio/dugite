@@ -347,10 +347,13 @@ pub struct Mempool {
     /// L101, L106); a local client takes this one only, so it is served before the remote
     /// submitters queued on `remote_turn`.
     all_turn: Arc<tokio::sync::Mutex<()>>,
-    /// Advanced whenever the pool's room can have grown: a tx leaves it (a block, an expiry,
-    /// a revalidation, a rollback drain) or its capacity changes. A submitter waiting for room
-    /// parks until it moves (Haskell's `check $ isMempoolSize is /= prevSize`, `Update.hs`
-    /// L200-205, which retries once the size has changed).
+    /// Advanced whenever the pool's (tx count, total bytes) can have changed by a removal: a tx
+    /// leaves it (a block, an expiry, a revalidation, a rollback drain). A submitter waiting
+    /// for room parks until it moves (Haskell's `check $ isMempoolSize is /= prevSize`,
+    /// ouroboros-consensus 5.4.0.1 `Mempool/Update.hs` L202-205, where `isMempoolSize` is the
+    /// (count, bytes) pair). A capacity change alone does NOT advance it: Haskell's sync
+    /// recomputes `isCapacity` but a parked adder only re-checks when the size changes, so a tx
+    /// parked on an empty pool stays parked even once the capacity would admit it.
     room: tokio::sync::watch::Sender<u64>,
     /// Notifies waiting TxSubmission2 clients when new transactions arrive.
     /// Uses `notify_waiters()` so all blocked peers wake simultaneously.
@@ -541,15 +544,33 @@ impl Mempool {
         let _ = rx.wait_for(|version| *version != seen).await;
     }
 
+    /// The pool's (tx count, total bytes): Haskell's `isMempoolSize` (`msNumTxs`, `msNumBytes`),
+    /// the pair a parked adder compares against the one it parked on (`Update.hs` L202-205).
+    pub fn room_size(&self) -> (usize, usize) {
+        (
+            self.tx_count.load(Ordering::Relaxed),
+            self.total_measure_bytes.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Notify the waiters without the pool's size having changed, to prove a stray wake
+    /// does not re-judge a parked tx.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn signal_room_for_test(&self) {
+        self.signal_room();
+    }
+
     fn signal_room(&self) {
         self.room.send_modify(|version| *version += 1);
     }
 
-    // The mutation chokepoints. Everything that can make room for a tx the pool refused for
-    // want of it (what the pool holds going down, or what it may hold going up) is done in
-    // exactly one of the three functions below, and each signals the waiters itself, so no
-    // removal path (block inclusion, expiry, revalidation, a cascade, a drain) can free room
-    // without waking them, and a future one cannot forget to. `the_totals_change_only_in_the_
+    // The mutation chokepoints. Everything that changes what the pool holds going down is done
+    // in exactly one of `release_totals` / `reset_totals`, and each signals the waiters itself
+    // (Haskell wakes a parked adder only when (count, bytes) changes, `Update.hs` L202-205), so
+    // no removal path (block inclusion, expiry, revalidation, a cascade, a drain) can free room
+    // without waking them, and a future one cannot forget to. `set_limits` does not signal:
+    // a capacity change is not a size change. `the_totals_change_only_in_the_
     // chokepoints` (tests) reads this file to keep it so.
 
     /// What a removal gives back to the pool.
@@ -564,18 +585,24 @@ impl Mempool {
             .fetch_sub(released.ex_steps, Ordering::Relaxed);
         self.total_ref_scripts_bytes
             .fetch_sub(released.ref_scripts_bytes, Ordering::Relaxed);
-        self.signal_room();
+        // Haskell wakes a parked adder when (count, bytes) changes, in either component.
+        if released.count != 0 || released.measure_bytes != 0 {
+            self.signal_room();
+        }
     }
 
     /// Empty the pool's accounts; returns how many txs it held.
     fn reset_totals(&self) -> usize {
         let count = self.tx_count.swap(0, Ordering::Relaxed);
         *self.total_bytes.write() = 0;
-        self.total_measure_bytes.store(0, Ordering::Relaxed);
+        let measure_bytes = self.total_measure_bytes.swap(0, Ordering::Relaxed);
         self.total_ex_mem.store(0, Ordering::Relaxed);
         self.total_ex_steps.store(0, Ordering::Relaxed);
         self.total_ref_scripts_bytes.store(0, Ordering::Relaxed);
-        self.signal_room();
+        // Haskell wakes only on a (count, bytes) change: emptying an empty pool is none.
+        if count > 0 || measure_bytes > 0 {
+            self.signal_room();
+        }
         count
     }
 
@@ -597,8 +624,6 @@ impl Mempool {
             cfg.max_ex_mem = ex_mem;
             cfg.max_ex_steps = ex_steps;
             cfg.max_ref_scripts_bytes = ref_scripts_bytes;
-            drop(cfg);
-            self.signal_room();
         }
         changed
     }
@@ -6628,22 +6653,52 @@ mod tests {
         free_wakes_the_waiter(|m, _| m.clear()).await;
     }
 
-    /// A larger capacity is room too.
+    /// A larger capacity alone is NOT a wake: Haskell's parked adder re-checks only when the
+    /// pool's (count, bytes) changes (`Update.hs` L202-205), and a sync that recomputes the
+    /// capacity but removes nothing leaves it parked. The next removal wakes it.
     #[tokio::test]
-    async fn a_capacity_increase_wakes_the_waiters() {
-        free_wakes_the_waiter(|m, _| {
-            let pp = dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults();
-            m.update_capacity_from_params(&pp, dugite_primitives::era::Era::Conway);
-            let before = m.room_version();
-            m.set_capacity_override(Some(u32::MAX / 2));
-            m.update_capacity_from_params(&pp, dugite_primitives::era::Era::Conway);
-            assert_ne!(
-                m.room_version(),
-                before,
-                "the larger capacity was signalled"
-            );
-        })
-        .await;
+    async fn a_capacity_increase_alone_does_not_wake_the_waiters() {
+        let mempool = Arc::new(Mempool::new(MempoolConfig::default()));
+        let mut hashes = Vec::new();
+        for i in 0..2u8 {
+            let mut tx = make_dummy_tx_with_ttl(100);
+            tx.hash = Hash32::from_bytes([0xB0 + i; 32]);
+            hashes.push(tx.hash);
+            mempool.add_tx(tx.hash, tx, 200).expect("admit");
+        }
+        let pp = dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults();
+        mempool.update_capacity_from_params(&pp, dugite_primitives::era::Era::Conway);
+        let seen = mempool.room_version();
+        let waiter = {
+            let mempool = mempool.clone();
+            tokio::spawn(async move { mempool.room_changed(seen).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        mempool.set_capacity_override(Some(u32::MAX / 2));
+        mempool.update_capacity_from_params(&pp, dugite_primitives::era::Era::Conway);
+        assert_eq!(
+            mempool.room_version(),
+            seen,
+            "a capacity change is no signal"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!waiter.is_finished(), "the larger capacity left it parked");
+        assert_eq!(mempool.len(), 2);
+        mempool.remove_tx_with_reason(&hashes[0], MempoolRemoveReason::Mined);
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+            .await
+            .expect("the next removal woke it")
+            .unwrap();
+    }
+
+    /// Emptying an empty pool changes neither the count nor the bytes: no wake.
+    #[tokio::test]
+    async fn emptying_an_empty_pool_does_not_signal() {
+        let mempool = Mempool::new(MempoolConfig::default());
+        let seen = mempool.room_version();
+        mempool.clear();
+        assert_eq!(mempool.room_version(), seen);
+        assert_eq!(mempool.room_size(), (0, 0));
     }
 
     /// A submitter parked for room holds its place in both queues. Dropping it there (its

@@ -838,6 +838,9 @@ impl dugite_network::TxValidator for CountingValidator {
     fn room_version(&self) -> u64 {
         self.inner.room_version()
     }
+    fn room_size(&self) -> (usize, usize) {
+        self.inner.room_size()
+    }
     fn room_changed(&self, seen: u64) -> dugite_network::BoxFuture<'_, ()> {
         self.inner.room_changed(seen)
     }

@@ -717,6 +717,274 @@ async fn a_parked_tx_handler_leaves_the_rest_of_the_connection_running() {
 }
 
 // -----------------------------------------------------------------------------
+// A submitter whose connection goes away gives up both of its places in the queues
+// -----------------------------------------------------------------------------
+//
+// Haskell cancels the mini-protocol thread when the mux ends or the connection is torn down,
+// and the `withMVar` turns release on that exception. The submitter parked on a full pool must
+// release its places the same way, at once, not when something else eventually sweeps.
+
+/// What a test needs of an accepted N2N connection with one tx parked on a full pool.
+struct ParkedPeer {
+    conn: super::peer_connection::PeerConnection,
+    /// The peer's end of the bearer: aborting it closes the socket.
+    peer_mux: tokio::task::JoinHandle<Result<(), dugite_network::MuxError>>,
+    _peer_tx: dugite_network::mux::channel::MuxChannel,
+    id: dugite_primitives::hash::Hash32,
+}
+
+/// Accept a connection over a real socket whose peer delivers `tx` to the full pool in `f`.
+async fn peer_with_a_parked_tx(f: &Arc<Fixture>, tx: &[u8]) -> ParkedPeer {
+    use dugite_network::mux::Mux;
+    use dugite_network::protocol::{
+        PROTOCOL_N2N_BLOCKFETCH, PROTOCOL_N2N_CHAINSYNC, PROTOCOL_N2N_KEEPALIVE,
+        PROTOCOL_N2N_PEERSHARING, PROTOCOL_N2N_TXSUBMISSION,
+    };
+    use dugite_network::TcpBearer;
+
+    let id = tx_id(tx);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listen_addr = listener.local_addr().unwrap();
+    let accept = tokio::spawn(async move { listener.accept().await });
+    let client_stream = tokio::net::TcpStream::connect(listen_addr).await.unwrap();
+    let (server_stream, _) = accept.await.unwrap().unwrap();
+
+    let mut srv_mux = Mux::new(TcpBearer::new(server_stream).unwrap(), false);
+    let cs = srv_mux.subscribe(PROTOCOL_N2N_CHAINSYNC, Direction::ResponderDir, 512 * 1024);
+    let bf = srv_mux.subscribe(
+        PROTOCOL_N2N_BLOCKFETCH,
+        Direction::ResponderDir,
+        24 * 1024 * 1024,
+    );
+    let txch = srv_mux.subscribe(
+        PROTOCOL_N2N_TXSUBMISSION,
+        Direction::ResponderDir,
+        8 * 1024 * 1024,
+    );
+    let ka = srv_mux.subscribe(PROTOCOL_N2N_KEEPALIVE, Direction::ResponderDir, 65536);
+    let ps = srv_mux.subscribe(PROTOCOL_N2N_PEERSHARING, Direction::ResponderDir, 65536);
+    let srv_handle = srv_mux.take_handle();
+    let srv_task = tokio::spawn(async move { srv_mux.run().await });
+    let mut conn = super::peer_connection::PeerConnection::fake_with_server_channels(
+        listen_addr,
+        "127.0.0.1:1".parse().unwrap(),
+        cs,
+        bf,
+        txch,
+        ka,
+        ps,
+        srv_task,
+        srv_handle,
+    );
+    let validator: Arc<dyn dugite_network::TxValidator> =
+        Arc::new(super::serve::LedgerTxValidator {
+            ledger: f.validator.ledger.clone(),
+            slot_config: f.validator.slot_config,
+            metrics: f.metrics.clone(),
+            mempool: Some(f.mempool.clone()),
+            network: f.validator.network,
+            era_history: f.validator.era_history.clone(),
+        });
+    conn.start_server_protocols(
+        echo_responder(),
+        echo_responder(),
+        super::connection_lifecycle::txsubmission_server_task(
+            listen_addr,
+            f.mempool.clone(),
+            f.metrics.clone(),
+            validator,
+        ),
+        super::connection_lifecycle::keepalive_server_task(listen_addr),
+        idle_responder(),
+    )
+    .expect("start server protocols");
+
+    let mut cli_mux = Mux::new(TcpBearer::new(client_stream).unwrap(), true);
+    let mut cli_tx = cli_mux.subscribe(
+        PROTOCOL_N2N_TXSUBMISSION,
+        Direction::InitiatorDir,
+        8 * 1024 * 1024,
+    );
+    let peer_mux = tokio::spawn(async move { cli_mux.run().await });
+
+    cli_tx
+        .send(encode_message(&TxSubmissionMessage::MsgInit))
+        .await
+        .unwrap();
+    assert!(matches!(
+        next_on(&mut cli_tx).await,
+        TxSubmissionMessage::MsgRequestTxIds { .. }
+    ));
+    cli_tx
+        .send(encode_message(&TxSubmissionMessage::MsgReplyTxIds(vec![
+            TxIdAndSize {
+                era_id: CONWAY as u8,
+                tx_id: *id.as_bytes(),
+                size_in_bytes: tx.len() as u32 + 8,
+            },
+        ])))
+        .await
+        .unwrap();
+    assert!(matches!(
+        next_on(&mut cli_tx).await,
+        TxSubmissionMessage::MsgRequestTxs(_)
+    ));
+    cli_tx
+        .send(encode_message(&TxSubmissionMessage::MsgReplyTxs(vec![(
+            CONWAY as u8,
+            tx.to_vec(),
+        )])))
+        .await
+        .unwrap();
+    ParkedPeer {
+        conn,
+        peer_mux,
+        _peer_tx: cli_tx,
+        id,
+    }
+}
+
+/// The submitter holds its turn: it is parked, not decided, and a local client queues behind it.
+async fn assert_turn_is_held(f: &Fixture, id: &dugite_primitives::hash::Hash32) {
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!f.mempool.contains(id), "the tx is parked, not admitted");
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(300),
+            f.mempool
+                .enter_admission_queue(dugite_mempool::TxOrigin::Local)
+        )
+        .await
+        .is_err(),
+        "the parked submitter holds the global turn"
+    );
+}
+
+/// Both queues are free: the remote turn and then the global one are taken within `within`.
+/// Returns how long that took.
+async fn assert_both_queues_free(f: &Fixture, within: Duration) -> Duration {
+    let start = std::time::Instant::now();
+    for origin in [
+        dugite_mempool::TxOrigin::Remote,
+        dugite_mempool::TxOrigin::Local,
+    ] {
+        let turn = tokio::time::timeout(within, f.mempool.enter_admission_queue(origin))
+            .await
+            .unwrap_or_else(|_| panic!("a queue is still held ({within:?})"));
+        drop(turn);
+    }
+    start.elapsed()
+}
+
+/// After the release, a new peer tx is admitted by one removal, and the dropped tx never is.
+async fn a_new_peer_tx_is_admitted_and_the_old_one_never_was(
+    f: &Arc<Fixture>,
+    dropped: &dugite_primitives::hash::Hash32,
+) {
+    let p = params();
+    let b = tx_bytes(5, dear(), &p);
+    let b_id = tx_id(&b);
+    let (f2, bb) = (f.clone(), b.clone());
+    let submission = tokio::spawn(async move { f2.submit_n2n(&bb).await });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!submission.is_finished(), "B waits for room");
+    a_block_takes_the_oldest(f);
+    let verdict = tokio::time::timeout(Duration::from_secs(30), submission)
+        .await
+        .expect("B is admitted by one removal")
+        .unwrap();
+    assert_eq!(verdict, TxAdmission::Accepted);
+    assert!(f.mempool.contains(&b_id));
+    assert!(
+        !f.mempool.contains(dropped),
+        "the dropped tx was never admitted"
+    );
+}
+
+/// The peer's socket closes while its tx is parked. The mux ends and the connection's tasks are
+/// cancelled at once, with no sweep and no `shutdown()`: the release is prompt, as it is in
+/// Haskell where the mux job pool cancels the mini-protocol threads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_socket_closed_while_its_tx_is_parked_frees_both_queues_at_once() {
+    let p = params();
+    let f = full_pool();
+    let a = tx_bytes(4, dear(), &p);
+    let peer = peer_with_a_parked_tx(&f, &a).await;
+    assert_turn_is_held(&f, &peer.id).await;
+
+    peer.peer_mux.abort();
+    let _ = peer.peer_mux.await;
+    let took = assert_both_queues_free(&f, Duration::from_secs(1)).await;
+    eprintln!("MEASURED socket close -> both queues free: {took:?}");
+    a_new_peer_tx_is_admitted_and_the_old_one_never_was(&f, &peer.id).await;
+    drop(peer.conn);
+}
+
+/// The connection is shut down (the dead-connection sweep's path) while its tx is parked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_connection_shut_down_while_its_tx_is_parked_frees_both_queues() {
+    let p = params();
+    let f = full_pool();
+    let a = tx_bytes(4, dear(), &p);
+    let mut peer = peer_with_a_parked_tx(&f, &a).await;
+    assert_turn_is_held(&f, &peer.id).await;
+
+    peer.conn.shutdown().await;
+    assert_both_queues_free(&f, Duration::from_secs(5)).await;
+    a_new_peer_tx_is_admitted_and_the_old_one_never_was(&f, &peer.id).await;
+    peer.peer_mux.abort();
+}
+
+/// A connection dropped WITHOUT `shutdown()` does not leave a parked submitter holding both
+/// turns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_connection_dropped_without_shutdown_frees_both_queues() {
+    let p = params();
+    let f = full_pool();
+    let a = tx_bytes(4, dear(), &p);
+    let peer = peer_with_a_parked_tx(&f, &a).await;
+    assert_turn_is_held(&f, &peer.id).await;
+
+    let ParkedPeer {
+        conn,
+        peer_mux,
+        _peer_tx,
+        id,
+    } = peer;
+    drop(conn);
+    assert_both_queues_free(&f, Duration::from_secs(5)).await;
+    a_new_peer_tx_is_admitted_and_the_old_one_never_was(&f, &id).await;
+    peer_mux.abort();
+}
+
+/// A local client that goes away (its task aborted) while its tx is parked frees both queues.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_local_client_aborted_while_parked_frees_the_queue() {
+    let p = params();
+    let f = full_pool();
+    let local_tx = tx_bytes(4, dear(), &p);
+    let id = tx_id(&local_tx);
+
+    let (mut ch, mut egress, ingress) = channel(6);
+    let f2 = f.clone();
+    let task = tokio::spawn(async move {
+        let on_accepted = super::serve::n2c_on_accepted(&f2.validator, &f2.mempool, &f2.metrics);
+        LocalTxSubmissionServer::run(&mut ch, &f2.validator, on_accepted).await
+    });
+    ingress
+        .send(Bytes::from(submit_msg(CONWAY, &local_tx)))
+        .await
+        .unwrap();
+    assert_turn_is_held(&f, &id).await;
+    assert!(egress.try_recv().is_err(), "the client was told nothing");
+
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert_both_queues_free(&f, Duration::from_secs(5)).await;
+    a_new_peer_tx_is_admitted_and_the_old_one_never_was(&f, &id).await;
+}
+
+// -----------------------------------------------------------------------------
 // A submitter parked on a full pool is woken by every path that frees room
 // -----------------------------------------------------------------------------
 //
@@ -771,6 +1039,9 @@ mod wake {
         }
         fn room_version(&self) -> u64 {
             self.0.room_version()
+        }
+        fn room_size(&self) -> (usize, usize) {
+            self.0.room_size()
         }
         fn room_changed(&self, seen: u64) -> dugite_network::BoxFuture<'_, ()> {
             Box::pin(async move { self.0.room_changed(seen).await })
@@ -911,9 +1182,12 @@ mod wake {
         admitted(&pool, id, parked).await;
     }
 
-    /// A larger capacity is room.
+    /// A larger capacity from the new parameters is NOT a wake: Haskell's parked adder
+    /// re-checks only when the pool's (count, bytes) changes (`Update.hs` L202-205), and the sync
+    /// that recomputes `isCapacity` removes nothing. The submitter stays parked, with the pool
+    /// as it was, and is admitted by the next single removal.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_capacity_increase_from_the_new_parameters_wakes_the_parked_submitter() {
+    async fn a_capacity_increase_from_the_new_parameters_leaves_the_parked_submitter_parked() {
         let h = Harness::new_with(PV, 40, lsm_storage()).await;
         let pool = h.node.mempool.clone();
         let half = half(&pool);
@@ -927,8 +1201,49 @@ mod wake {
         let one_block = u32::try_from(half + 1000).unwrap() * 2 / 2;
         pool.set_capacity_override(Some(one_block * 3));
         h.node.refresh_mempool_capacity().await;
-        assert_eq!(pool.len(), 2, "no tx left: the capacity alone made room");
+        assert!(
+            pool.capacity_measure().bytes > 3 * half as u64,
+            "the capacity grew: the tx would now fit"
+        );
+        assert_eq!(pool.len(), 2, "no tx left");
+        still_parked(&parked).await;
+        assert!(!pool.contains(&id), "and it was not admitted");
+        assert_eq!(pool.len(), 2, "the pool is unchanged");
+
+        let first = pool.tx_hashes_ordered()[0];
+        pool.remove_tx(&first).expect("pooled");
         admitted(&pool, id, parked).await;
+    }
+
+    /// A tx whose size exceeds the whole capacity of an EMPTY pool never fits. Growing the
+    /// capacity so that it would fit does not wake it, as in Haskell (parked forever): the
+    /// pool's size has not moved. Not even a spurious room notification does: the waiter
+    /// compares the pool's (count, bytes) with the pair it parked on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_never_fitting_tx_on_an_empty_pool_stays_parked_after_capacity_grows() {
+        let h = Harness::new_with(PV, 40, lsm_storage()).await;
+        let pool = h.node.mempool.clone();
+        assert_eq!(pool.len(), 0);
+        let cap = usize::try_from(pool.capacity_measure().bytes).unwrap();
+        let (id, parked) = park(&pool, cap + 1000);
+        still_parked(&parked).await;
+
+        pool.set_capacity_override(Some(u32::try_from(cap * 4).unwrap()));
+        h.node.refresh_mempool_capacity().await;
+        assert!(
+            pool.capacity_measure().bytes > (cap + 1000) as u64,
+            "the tx would now fit"
+        );
+        still_parked(&parked).await;
+
+        // A stray notification with the size unchanged is no wake either.
+        let before = pool.room_size();
+        pool.signal_room_for_test();
+        still_parked(&parked).await;
+        assert_eq!(pool.room_size(), before);
+        assert!(!pool.contains(&id));
+        assert_eq!(pool.len(), 0);
+        parked.abort();
     }
 
     /// A rollback's revalidation (the slow path rebuilds the ledger and re-checks the pool)

@@ -290,6 +290,7 @@ where
     loop {
         // Read BEFORE the attempt: a change after this wakes the wait below at once.
         let seen = validator.room_version();
+        let parked_size = validator.room_size();
         // The stamp is read before the validator reads the ledger.
         let stamp = validator.admission_stamp();
         let outcome = match validator.validate_tx_for_admission(era_id, tx_bytes) {
@@ -306,7 +307,19 @@ where
                         "tx does not fit the mempool: waiting for room, then judging it again"
                     );
                 }
-                validator.room_changed(seen).await;
+                // Haskell's STM retry (`Update.hs` L202-205): the adder re-checks only when
+                // the pool's (count, bytes) differs from what it parked on. A wake that
+                // leaves the pair as it was (a capacity change, a stray notify) parks it
+                // again WITHOUT judging the tx, so a tx that fits only a grown capacity
+                // stays parked until the pool's size moves.
+                let mut seen = seen;
+                loop {
+                    validator.room_changed(seen).await;
+                    seen = validator.room_version();
+                    if validator.room_size() != parked_size {
+                        break;
+                    }
+                }
             }
             Err(AdmitError::StaleBasis) if stale < MAX_STALE_BASIS_RETRIES => {
                 stale += 1;
@@ -382,6 +395,13 @@ pub trait TxValidator: Send + Sync + 'static {
     /// every implementor says where its signal comes from (a validator over no mempool never
     /// reports no room and returns `0` and `std::future::pending()`).
     fn room_version(&self) -> u64;
+
+    /// The pool's (tx count, total bytes), read with [`room_version`](Self::room_version): a
+    /// parked submitter judges its tx again only when this differs from what it parked on.
+    /// The default suits a validator with no pool.
+    fn room_size(&self) -> (usize, usize) {
+        (0, 0)
+    }
 
     /// Resolves once the mempool's room has changed since `seen`. See
     /// [`room_version`](Self::room_version).

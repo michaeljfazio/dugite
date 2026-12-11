@@ -965,6 +965,10 @@ impl TxValidator for LedgerTxValidator {
         self.mempool.as_ref().map_or(0, |m| m.room_version())
     }
 
+    fn room_size(&self) -> (usize, usize) {
+        self.mempool.as_ref().map_or((0, 0), |m| m.room_size())
+    }
+
     fn room_changed(&self, seen: u64) -> dugite_network::BoxFuture<'_, ()> {
         Box::pin(async move {
             match self.mempool.as_ref() {
@@ -3303,6 +3307,9 @@ mod n2c_admission_stamp_tests {
         }
         fn room_version(&self) -> u64 {
             self.mempool.room_version()
+        }
+        fn room_size(&self) -> (usize, usize) {
+            self.mempool.room_size()
         }
         fn room_changed(&self, seen: u64) -> dugite_network::BoxFuture<'_, ()> {
             Box::pin(async move { self.mempool.room_changed(seen).await })
