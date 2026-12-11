@@ -89,6 +89,67 @@ async fn bridge_applies_an_honest_volatile_block() {
     assert!(h.peer_rx.try_recv().is_err(), "no one is punished");
 }
 
+/// The Phase-2 basis is forgotten, and the mempool's generation advanced, by a rollback that
+/// MOVES the ledger, and by no other: a rollback to the tip the ledger already has (what a
+/// future-block rejection does) changes nothing the verdicts stand on.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_rollback_that_moves_the_ledger_forgets_the_phase2_basis() {
+    let (mut h, tip) = harness().await;
+    let params = h
+        .node
+        .ledger_state
+        .read()
+        .await
+        .epochs
+        .protocol_params
+        .clone();
+    let recorded = || h.node.mempool_phase2_basis.lock().unwrap().is_some();
+    *h.node.mempool_phase2_basis.lock().unwrap() =
+        Some(dugite_ledger::validation::Phase2Basis::of(&params));
+    let generation = h.node.mempool.phase2_generation();
+    // The marker that makes the next block's Phase-2 re-run log as the rollback's.
+    let marked = |h: &super::era_tag_tests::Harness| {
+        h.node
+            .phase2_basis_forgotten_by_rollback
+            .load(std::sync::atomic::Ordering::SeqCst)
+    };
+
+    // To the tip the ledger already has: nothing moved.
+    assert!(h.node.handle_ledger_rollback(&point(tip)).await);
+    assert_eq!(h.ledger_tip_point().await, point(tip));
+    assert!(recorded(), "a rollback that moves nothing keeps the basis");
+    assert_eq!(h.node.mempool.phase2_generation(), generation);
+    assert!(!marked(&h));
+
+    // A rollback that moves the ledger (here the gap bridge applying a stored block).
+    let b2 = store_unapplied(&mut h, tip, 2, vec![]).await;
+    assert!(h.node.handle_ledger_rollback(&point(b2)).await);
+    assert_ne!(h.ledger_tip_point().await, point(tip));
+    assert!(
+        h.node.mempool_phase2_basis.lock().unwrap().is_none(),
+        "a rollback that moves the ledger forgets the basis"
+    );
+    assert!(h.node.mempool.phase2_generation() > generation);
+    assert!(
+        marked(&h),
+        "the next block's re-run is logged as the rollback's"
+    );
+
+    // And a BACKWARD rollback inside the window (the LedgerSeq fast path): b3 and b4 are applied,
+    // then the ledger returns to b3.
+    let b3 = super::startup_replay_tests::extend(&mut h, b2.0 + 1, 3, b2.1).await;
+    assert!(!marked(&h), "the next applied block consumes the marker");
+    let _b4 = super::startup_replay_tests::extend(&mut h, b3.0 + 1, 4, b3.1).await;
+    *h.node.mempool_phase2_basis.lock().unwrap() =
+        Some(dugite_ledger::validation::Phase2Basis::of(&params));
+    let generation = h.node.mempool.phase2_generation();
+    assert!(h.node.handle_ledger_rollback(&point(b3)).await);
+    assert_eq!(h.ledger_tip_point().await, point(b3));
+    assert!(h.node.mempool_phase2_basis.lock().unwrap().is_none());
+    assert!(h.node.mempool.phase2_generation() > generation);
+    assert!(marked(&h));
+}
+
 /// A stored block the ledger rejects is not applied; as in
 /// `ChainSel.validateCandidate` it is cached invalid, the selected chain is
 /// truncated to its parent and the peer that served it is reported.
@@ -418,4 +479,52 @@ async fn bridge_never_rejects_a_block_that_does_not_extend_the_ledger_tip() {
         "an honest peer must not be punished"
     );
     assert_eq!(h.chain_db_tip_point().await, point(b2));
+}
+
+/// The node's OWN transaction validator (the one N2C, N2N and the RPC submit are built with,
+/// `Node::ledger_tx_validator`) stamps an admission with the generation of the node's mempool,
+/// and the stamp follows an advance of it. Every other admission test uses a stand-in
+/// validator or one with no mempool, so a production validator that stamps nothing (`None`
+/// skips the stale-basis check at insert) or another mempool's generation went unseen.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_node_validator_stamps_admissions_with_its_mempools_phase2_generation() {
+    use dugite_network::TxValidator;
+    let (h, _tip) = harness().await;
+    let validator = h.node.ledger_tx_validator();
+    let before = h.node.mempool.phase2_generation();
+    assert_eq!(validator.admission_stamp(), Some(before));
+    let after = h.node.mempool.advance_phase2_generation();
+    assert_ne!(after, before);
+    assert_eq!(
+        validator.admission_stamp(),
+        Some(after),
+        "the stamp is the node mempool's live generation"
+    );
+}
+
+/// Both production admission paths (N2C and N2N) must build their validator
+/// through [`Node::ledger_tx_validator`], the one constructor that wires the
+/// node's mempool in. An inline literal at either site could set
+/// `mempool: None`, and its admissions would carry no stamp, so a basis
+/// change during validation would go unnoticed there.
+#[test]
+fn both_admission_paths_build_their_validator_through_the_node_constructor() {
+    let src = include_str!("mod.rs");
+    let ctor = src
+        .find("pub(crate) fn ledger_tx_validator(&self)")
+        .expect("the node constructor exists");
+    let ctor_end = ctor
+        + src[ctor..]
+            .find("\n    }\n")
+            .expect("constructor body ends");
+    let outside = format!("{}{}", &src[..ctor], &src[ctor_end..]);
+    assert!(
+        !outside.contains("LedgerTxValidator {"),
+        "a validator is built inline outside the node constructor"
+    );
+    assert_eq!(
+        outside.matches("self.ledger_tx_validator()").count(),
+        2,
+        "the N2C and N2N paths each build their validator through the node constructor"
+    );
 }

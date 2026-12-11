@@ -3802,7 +3802,7 @@ fn encode_reward_set_map(
 /// See [`encode_pulsing_reward_update`] for the `Pulsing` arm and
 /// [`crate::node::n2c_query::types::PossibleRewardUpdateSnapshot`] for when the node
 /// reports `SNothing` instead.
-fn encode_possible_reward_update(
+pub(crate) fn encode_possible_reward_update(
     enc: &mut minicbor::Encoder<&mut Vec<u8>>,
     ru: &crate::node::n2c_query::types::PossibleRewardUpdateSnapshot,
 ) {
@@ -5221,6 +5221,63 @@ mod tests {
         assert!(buf.windows(3).any(|w| w == [0x19, 0x30, 0x39]));
     }
 
+    /// `EncCBOR RewardUpdate` (cardano-ledger rev 95b369053f,
+    /// `Shelley/RewardUpdate.hs` L125-132) writes `encCBOR dt`,
+    /// `encCBOR (invert dr)`, `encCBOR rw`, `encCBOR (invert df)`, `encCBOR nm`.
+    /// `completeRupd` (`LedgerState/PulsingReward.hs` L273-276) builds the
+    /// in-memory `deltaR = invert (toDeltaCoin deltaR1) <> toDeltaCoin deltaR2`
+    /// and `deltaF = invert (toDeltaCoin feesSS)`. So on the wire deltaR is
+    /// `deltaR1 - deltaR2` and deltaF is `+feesSS`. The expected bytes are
+    /// derived here from the Haskell rule, independently of the node's
+    /// own construction.
+    #[test]
+    fn complete_reward_update_deltas_follow_the_haskell_invert_rule() {
+        use crate::node::n2c_query::types::{
+            CompletedRewardUpdateSnapshot, NonMyopicSnapshot, PossibleRewardUpdateSnapshot,
+        };
+        let delta_t1: i128 = 3_597_944_403_489;
+        let delta_r1: i128 = 17_989_722_017_445;
+        let delta_r2: i128 = 4_321;
+        let fees_ss: u64 = 28_399_205_434;
+
+        // Haskell's in-memory values (`completeRupd`) ...
+        let hs_delta_r = -delta_r1 + delta_r2;
+        let hs_delta_f = -i128::from(fees_ss);
+        // ... and what `EncCBOR` puts on the wire (`invert`).
+        let wire_dr = i64::try_from(-hs_delta_r).unwrap();
+        let wire_df = i64::try_from(-hs_delta_f).unwrap();
+        assert!(wire_dr > 0 && wire_df > 0);
+
+        let ru = PossibleRewardUpdateSnapshot::Complete(Box::new(CompletedRewardUpdateSnapshot {
+            delta_treasury: delta_t1 as u64,
+            // dugite's `compute_reward_update` convention: positive debits.
+            delta_reserves: delta_r1 - delta_r2,
+            delta_fee: CompletedRewardUpdateSnapshot::wire_delta_fee(fees_ss),
+            rs: vec![],
+            non_myopic: NonMyopicSnapshot::default(),
+        }));
+        let mut got = Vec::new();
+        super::encode_possible_reward_update(&mut minicbor::Encoder::new(&mut got), &ru);
+
+        let mut want = Vec::new();
+        {
+            let mut e = minicbor::Encoder::new(&mut want);
+            e.array(1).unwrap(); // SJust
+            e.array(2).unwrap();
+            e.u8(1).unwrap(); // Complete
+            e.array(5).unwrap();
+            e.u64(delta_t1 as u64).unwrap();
+            e.i64(wire_dr).unwrap();
+            e.map(0).unwrap(); // rs
+            e.i64(wire_df).unwrap();
+            super::encode_non_myopic(&mut e, &NonMyopicSnapshot::default());
+        }
+        assert_eq!(
+            got, want,
+            "deltaR/deltaF must be the inverted Haskell values"
+        );
+    }
+
     #[test]
     fn complete_reward_update_matches_the_pinned_outer_shape() {
         use crate::node::n2c_query::types::{
@@ -5242,7 +5299,7 @@ mod tests {
         let ru = PossibleRewardUpdateSnapshot::Complete(Box::new(CompletedRewardUpdateSnapshot {
             delta_treasury: 3_597_944_403_489,
             delta_reserves: 17_989_722_017_445,
-            delta_fee: -555_555,
+            delta_fee: 555_555,
             rs: vec![
                 (
                     key_hash.clone(),
@@ -5328,7 +5385,7 @@ mod tests {
         assert_eq!(dec.u8().unwrap(), 0, "MemberReward = 0, sorts second");
         dec.bytes().unwrap();
         dec.u64().unwrap();
-        assert_eq!(dec.i64().unwrap(), -555_555, "deltaF");
+        assert_eq!(dec.i64().unwrap(), 555_555, "deltaF");
         // nonMyopic — shared encoder, already covered elsewhere; just check
         // the shape lands.
         assert_eq!(dec.array().unwrap(), Some(2));

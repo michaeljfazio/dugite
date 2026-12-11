@@ -51,6 +51,61 @@ pub(crate) fn pooled_tx_verdict(
     .map_err(PooledTxRefusal::Invalid)
 }
 
+/// Revalidate the pool against the ledger a rollback restored, atomically with respect to
+/// admission ([`dugite_mempool::Mempool::revalidate_atomically`]): the capacity is recomputed
+/// from `ledger` in the same critical section, every tx [`pooled_tx_verdict`] refuses leaves
+/// (with its in-pool descendants), and every other tx stays, whatever the capacity. Returns the
+/// hashes refused.
+///
+/// Each tx is judged against the ledger's UTxO plus the outputs of the pooled txs, as
+/// `reapplyTxs` threads the state through the pool, so a tx chained on an earlier pooled tx
+/// stays. It blocks for the whole pass: call it off the runtime's workers.
+pub(crate) fn revalidate_pool_after_rollback(
+    pool: &dugite_mempool::Mempool,
+    ledger: &LedgerState,
+    ledger_era: dugite_primitives::era::Era,
+    slot: u64,
+    slot_config: &dugite_ledger::plutus::SlotConfig,
+    rerun_phase2: bool,
+) -> Vec<dugite_primitives::hash::TransactionHash> {
+    pool.revalidate_atomically(Some((&ledger.epochs.protocol_params, ledger_era)), |pool| {
+        let utxo_view = dugite_ledger::utxo::CompositeUtxoView::new(
+            &ledger.utxo.utxo_set,
+            pool.virtual_utxo_snapshot(),
+        );
+        // #996: the ONE shared ledger-derived context, identical to the one N2C admission
+        // and post-block revalidation use. Roots come from the ROLLED-BACK ledger, so a
+        // proposal whose parent was undone is re-rejected rather than silently re-admitted;
+        // likewise a shrunken reward-account map re-evicts a now-oversized withdrawal.
+        // GOVERNANCE INVARIANT: the context carries the live proposals, so a vote whose
+        // `GovActionId` was rolled back is evicted (cardano-node rejects it with
+        // `GovActionsDoNotExist`).
+        let mut ctx = ledger.mempool_validation_context();
+        if let Some(net) = ledger.node_network {
+            ctx = ctx.with_network(net);
+        }
+        move |tx| match pooled_tx_verdict(
+            tx,
+            &utxo_view,
+            &ledger.epochs.protocol_params,
+            slot,
+            slot_config,
+            &ctx,
+            rerun_phase2,
+        ) {
+            Ok(()) => true,
+            Err(refusal) => {
+                tracing::info!(
+                    tx_hash = %tx.hash.to_hex(),
+                    ?refusal,
+                    "Rollback re-validation: mempool tx dropped, invalid on the rolled-back ledger"
+                );
+                false
+            }
+        }
+    })
+}
+
 #[derive(Debug)]
 pub(crate) enum PooledTxRefusal {
     UnelectedCommitteeVoter,
@@ -460,6 +515,33 @@ mod tests {
         assert!(
             pool.contains(&cheap_h),
             "the snapshot does not evict (Haskell's getSnapshotFor leaves the pool alone)"
+        );
+    }
+
+    /// The rollback revalidation on a real ledger and pool: a tx whose input the ledger holds
+    /// stays, a tx whose input the rolled-back ledger no longer holds leaves, and a child
+    /// spending the output of the kept tx stays (it resolves against the pool's outputs).
+    #[test]
+    fn the_rollback_revalidation_keeps_valid_and_chained_txs_and_drops_a_vanished_input() {
+        let ls = ledger();
+        let valid = tx(0x01, outpoint(0xA1, 0), 10_000_000, 400_000);
+        let vanished = tx(0x02, outpoint(0xA9, 0), 10_000_000, 400_000);
+        let child = tx(0x03, outpoint(0x01, 0), 9_600_000, 400_000);
+        let (valid_h, vanished_h, child_h) = (valid.hash, vanished.hash, child.hash);
+        let pool = pool(vec![valid, vanished, child]);
+
+        let slot = ls.first_slot_of_epoch(4) + 10;
+        let removed =
+            revalidate_pool_after_rollback(&pool, &ls, Era::Conway, slot, &slot_config(), false);
+        assert_eq!(removed, vec![vanished_h]);
+        assert_eq!(pool.tx_hashes_ordered(), vec![valid_h, child_h]);
+        assert_eq!(
+            pool.capacity_measure(),
+            dugite_mempool::capacity::compute_mempool_capacity(
+                dugite_mempool::capacity::block_capacity(&ls.epochs.protocol_params, Era::Conway),
+                None,
+            ),
+            "the capacity is recomputed from the rolled-back ledger"
         );
     }
 

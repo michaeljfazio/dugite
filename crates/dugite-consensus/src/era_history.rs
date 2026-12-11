@@ -376,15 +376,18 @@ impl EraHistory {
         system_start: &SystemStart,
     ) -> Result<SlotNo, PastHorizonError> {
         let elapsed = time.signed_duration_since(system_start.utc_time);
-        if elapsed.num_milliseconds() < 0 {
+        if elapsed < chrono::Duration::zero() {
             return Err(PastHorizonError {
                 msg: "time is before system start".into(),
             });
         }
 
-        // Convert elapsed time to picoseconds relative to system start.
-        let elapsed_ms = elapsed.num_milliseconds() as u128;
-        let elapsed_pico = elapsed_ms * 1_000_000_000;
+        // Elapsed picoseconds since system start, EXACTLY: whole seconds plus
+        // the nanosecond part. The system start may carry a sub-second part and
+        // a slot boundary lies on it, so a millisecond floor here would place a
+        // time up to a millisecond short of a boundary in the slot before it.
+        let elapsed_pico = elapsed.num_seconds() as u128 * 1_000_000_000_000
+            + elapsed.subsec_nanos() as u128 * 1_000;
 
         let entry = self.find_era_for_time_pico(elapsed_pico)?;
         let time_into_era_pico = elapsed_pico - entry.start.time_pico;

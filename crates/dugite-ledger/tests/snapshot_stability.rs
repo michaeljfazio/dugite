@@ -202,7 +202,12 @@ fn snapshot_format_hash_stability() {
     // `StakePoolSnapShot` derives `spssNumDelegators` and `selfDelegatedOwners`
     // from the pool's unfiltered delegator set, which the non-zero ActiveStake
     // half (`delegations`) cannot supply. The fixture's snapshots populate both.
-    const EXPECTED_HASH: &str = "b5961bebb61c6b229fb950fe3c859a3f590ea3f094bdd9a7155cfb4397b22b2c";
+    //
+    // #1610 — SNAPSHOT_VERSION 46 -> 47. `LedgerStateSnapshot` gains
+    // `rupd_pulses` (after `rupd_snapshot`), the reward pulser's position: the
+    // number of pulses taken since the mark, which a restored state replays to
+    // rebuild the fold where `nesRu` held it. The fixture sets it non-zero.
+    const EXPECTED_HASH: &str = "bccb3b2918bcebc0f1a58f79f83ed8daa2d58ffab1fd19268876484bd3174469";
 
     if EXPECTED_HASH == "COMPUTE_ON_FIRST_RUN" {
         panic!(
@@ -253,7 +258,7 @@ fn snapshot_format_hash_stability() {
 /// code, so pinning a version number to it would have been pinning noise.
 #[test]
 fn snapshot_hash_is_pinned_to_the_current_snapshot_version() {
-    const EXPECTED_SNAPSHOT_VERSION: u8 = 46;
+    const EXPECTED_SNAPSHOT_VERSION: u8 = 47;
 
     assert_eq!(
         dugite_ledger::LedgerState::snapshot_version(),
@@ -267,6 +272,110 @@ fn snapshot_hash_is_pinned_to_the_current_snapshot_version() {
          and this test's EXPECTED_SNAPSHOT_VERSION together, in the same commit as the \
          SNAPSHOT_VERSION bump.",
         dugite_ledger::LedgerState::snapshot_version(),
+    );
+}
+
+/// blake2b-256 of the canonical fixture's serialized `LedgerStateSnapshot`: the
+/// layout hash `snapshot_format_hash_stability` pins.
+fn layout_hash_hex() -> String {
+    let snap = LedgerStateSnapshot::from(&canonical_ledger_state());
+    let bytes = bincode::serialize(&snap).expect("serialize");
+    dugite_primitives::hash::blake2b_256(&bytes)
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Every `(SNAPSHOT_VERSION, layout hash)` pair that has merged to main, in
+/// merge order. APPEND ONLY: never edit or remove an entry.
+///
+/// The pair above (`EXPECTED_HASH` + `EXPECTED_SNAPSHOT_VERSION`) pins one
+/// version to one layout, but only within one commit. Two branches that each
+/// take version N with different layouts both pass that check: whichever
+/// rebases second just rewrites the pair, and N then names two layouts on
+/// main, so a node reads the other branch's N snapshot as its own. This
+/// registry remembers every pair main has published, so the second branch
+/// finds its version already taken and must move to N+1.
+///
+/// Seeded from the baselines recorded in `snapshot_format_hash_stability`'s
+/// comments where one hash maps to one version (32, 33, 37; 38 was extended
+/// in place under several hashes and is left out), then 46 as on main before
+/// 47.
+///
+/// The hash covers the fixture as well as the layout. A fixture-only change
+/// (`test_fixtures::populated_ledger_state` gained a value, the on-disk format
+/// unchanged) therefore also moves it, and this guard cannot tell the two
+/// apart. Such a change fails here like a layout change. The rule in
+/// `snapshot_format_hash_stability` ("do not bump for a fixture-only move")
+/// does not override this guard; a fixture-only change needs a reviewed
+/// decision.
+const PUBLISHED_LAYOUTS: &[(u8, &str)] = &[
+    (
+        32,
+        "4f914e63503247701e098638d7b2948ed3a1d8d7d0478c7da3e91b1cb706d099",
+    ),
+    (
+        33,
+        "4f5f06fba4d024e4c0370f52a3d7f92418dafad8391baf8b04a96126e1e46aaa",
+    ),
+    (
+        37,
+        "474c7869c31088f4310932825ca44657df5be7bfebd1da93abf57732b1f72f2e",
+    ),
+    (
+        46,
+        "b5961bebb61c6b229fb950fe3c859a3f590ea3f094bdd9a7155cfb4397b22b2c",
+    ),
+    // #1610: `rupd_pulses`.
+    (
+        47,
+        "bccb3b2918bcebc0f1a58f79f83ed8daa2d58ffab1fd19268876484bd3174469",
+    ),
+];
+
+/// The current `SNAPSHOT_VERSION` must not be one that main already published
+/// with a different layout.
+#[test]
+fn the_current_snapshot_version_never_names_a_second_layout() {
+    let version = dugite_ledger::LedgerState::snapshot_version();
+    let hash = layout_hash_hex();
+    for (published, published_hash) in PUBLISHED_LAYOUTS {
+        assert!(
+            *published != version || *published_hash == hash,
+            "SNAPSHOT_VERSION {version}: this version already shipped with another layout \
+             ({published_hash}); bump to {} and append ({}, \"{hash}\") to PUBLISHED_LAYOUTS.",
+            version + 1,
+            version + 1,
+        );
+    }
+}
+
+/// The current pair is the registry's last entry, and the registry's versions
+/// strictly increase, so a new layout can only be appended at a new version.
+#[test]
+fn the_current_layout_is_the_last_published_entry() {
+    for pair in PUBLISHED_LAYOUTS.windows(2) {
+        assert!(
+            pair[0].0 < pair[1].0,
+            "PUBLISHED_LAYOUTS versions must strictly increase: {} then {}",
+            pair[0].0,
+            pair[1].0
+        );
+    }
+    let current = (
+        dugite_ledger::LedgerState::snapshot_version(),
+        layout_hash_hex(),
+    );
+    let last = PUBLISHED_LAYOUTS
+        .last()
+        .map(|(v, h)| (*v, h.to_string()))
+        .expect("the registry is never empty");
+    assert_eq!(
+        last, current,
+        "the current (SNAPSHOT_VERSION, layout hash) is not the last entry of \
+         PUBLISHED_LAYOUTS. A layout change takes the next unused version and appends \
+         its pair; earlier entries are never edited."
     );
 }
 

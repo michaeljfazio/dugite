@@ -17,7 +17,7 @@ use tracing::{debug, trace, warn};
 
 use crate::config::ImmutableConfig;
 use crate::immutable_db::ImmutableDB;
-use crate::volatile_db::{UnreachablePrune, VolatileDB};
+use crate::volatile_db::{Durability, UnreachablePrune, VolatileDB};
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -135,6 +135,59 @@ pub fn immutable_chunk_size(k: usize) -> u64 {
     (k as u64) * 10
 }
 
+/// The offsets (blocks back from the tip) of the points a ChainSync client
+/// offers in `MsgFindIntersect`.
+///
+/// ouroboros-consensus 5.4.0.1,
+/// `Ouroboros/Consensus/MiniProtocol/ChainSync/Client.hs` L2045-2049:
+///
+/// ```haskell
+/// mkOffsets :: SecurityParam -> Word64 -> [Word64]
+/// mkOffsets (SecurityParam k) maxOffset =
+///   [0] ++ takeWhile (< l) [fib n | n <- [2 ..]] ++ [l]
+///  where
+///   l = unNonZero k `min` maxOffset
+/// ```
+///
+/// `fib 2 = 1`, `fib 3 = 2`, so for `k = 2160` this is
+/// `[0,1,2,3,5,8,13,21,34,55,89,144,233,377,610,987,1597,2160]` (the doc
+/// comment at L2034-2036). `maxOffset` is the length of the current chain
+/// fragment (L1059), so `l` is the oldest point we could roll back to.
+pub fn mk_offsets(k: u64, max_offset: u64) -> Vec<u64> {
+    let l = k.min(max_offset);
+    let mut out = vec![0];
+    // (fib n, fib (n + 1)) starting at n = 2.
+    let (mut fib_n, mut fib_n1) = (1u64, 2u64);
+    while fib_n < l {
+        out.push(fib_n);
+        let next = fib_n.saturating_add(fib_n1);
+        fib_n = fib_n1;
+        fib_n1 = next;
+    }
+    out.push(l);
+    out
+}
+
+/// The `MsgFindIntersect` offer for an intersection window (see
+/// [`ChainDB::intersection_window`]): `AF.selectPoints (mkOffsets k maxOffset)`
+/// (Client.hs L1059-1064).
+///
+/// `window[i]` is the point `i` blocks back from the tip and its last element
+/// is offset `l`, so `mk_offsets(k, window.len() - 1)` yields exactly the
+/// offsets Haskell computes (`min k (min k len) == min k len`). Offsets past
+/// the window are dropped, as `selectPointsSpec` drops offsets `>= len`.
+/// Haskell keeps duplicates (an empty fragment gives `[0, 0]`, the anchor
+/// twice); so does this.
+pub fn select_intersection_points(window: &[Point], k: u64) -> Vec<Point> {
+    let Some(max_offset) = window.len().checked_sub(1) else {
+        return Vec::new();
+    };
+    mk_offsets(k, max_offset as u64)
+        .into_iter()
+        .filter_map(|o| usize::try_from(o).ok().and_then(|o| window.get(o)).cloned())
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // ChainDB
 // ---------------------------------------------------------------------------
@@ -153,7 +206,9 @@ pub struct ChainDB {
     /// Avoids re-scanning from block 1 on every `flush_to_immutable` call.
     last_flushed_block_no: u64,
     /// Security parameter k — blocks deeper than k from the tip are flushed
-    /// to immutable storage. Read from Byron genesis `protocolConsts.k`.
+    /// to immutable storage, and a fork switch rolls back at most k. It is
+    /// consensus's k (the node passes the Shelley genesis `securityParam`),
+    /// NOT the Byron k that fixes the ImmutableDB chunk size.
     security_param_k: usize,
     /// The Limit on Eagerness published by the Genesis governor (None /
     /// `LoeState::Disabled` ⇒ praos behaviour — selection unconstrained).
@@ -224,7 +279,7 @@ impl ChainDB {
         Ok(Self {
             _path: db_path.to_path_buf(),
             immutable,
-            volatile: VolatileDB::new(),
+            volatile: VolatileDB::new(Durability::NoImmutableStore),
             immutable_tip,
             last_flushed_block_no,
             security_param_k: DEFAULT_SECURITY_PARAM_K,
@@ -244,6 +299,21 @@ impl ChainDB {
         config: &ImmutableConfig,
         k: usize,
         chunk_size: u64,
+    ) -> Result<Self, ChainDBError> {
+        Self::open_with_genesis_parents(db_path, config, k, chunk_size, &[])
+    }
+
+    /// As [`Self::open_with_chunk_size`], naming the parent hashes (besides the
+    /// Shelley null prev hash, `Hash32::ZERO`) that mean "follows genesis": the
+    /// Byron genesis hash a Byron chain's epoch-0 EBB carries. With an empty
+    /// ImmutableDB, only blocks descending from a genesis parent are candidates
+    /// of the restart selection.
+    pub fn open_with_genesis_parents(
+        db_path: &Path,
+        config: &ImmutableConfig,
+        k: usize,
+        chunk_size: u64,
+        genesis_parents: &[Hash32],
     ) -> Result<Self, ChainDBError> {
         debug!(path = %db_path.display(), k, index_type = ?config.index_type, "Opening ChainDB");
         std::fs::create_dir_all(db_path)?;
@@ -279,11 +349,14 @@ impl ChainDB {
 
         // Open VolatileDB with WAL for crash recovery
         let volatile_dir = db_path.join("volatile");
-        let mut volatile = match VolatileDB::open(&volatile_dir) {
+        let mut volatile = match VolatileDB::open(
+            &volatile_dir,
+            Durability::Store(immutable.durability_handle()),
+        ) {
             Ok(v) => v,
             Err(e) => {
                 warn!(error = %e, "Failed to open VolatileDB with WAL, falling back to in-memory");
-                VolatileDB::new()
+                VolatileDB::new(Durability::Store(immutable.durability_handle()))
             }
         };
 
@@ -307,7 +380,13 @@ impl ChainDB {
         // VolatileDB GCs them by slot) and are logged at debug only. The WARN
         // is reserved for blocks above the immutable tip that do not connect
         // to it: those really were dropped and must be re-fetched.
-        let mut open_prune = UnreachablePrune::default();
+        //
+        // Opening does not fsync a pristine tail chunk, so blocks flushed into
+        // it before a crash may be in the page cache only, and the prune
+        // durably drops their stale WAL entries. Make the tail durable FIRST; if
+        // that fails the open fails (and the prune does not run).
+        immutable.sync_tail()?;
+        let open_prune: UnreachablePrune;
         if let Some((anchor_slot, anchor_hash, _)) = immutable_tip {
             open_prune = volatile.prune_unreachable_from(&anchor_hash, anchor_slot.0);
             if open_prune.at_or_below_anchor > 0 {
@@ -325,6 +404,29 @@ impl ChainDB {
                     anchor_slot = anchor_slot.0,
                     "VolatileDB: pruned blocks unreachable from the immutable tip \
                      (crash-recovery validation); they will be re-fetched from peers"
+                );
+            }
+            // The WAL replay selected among ALL stored blocks, before this prune.
+            // Haskell's initial chain selection considers only blocks reachable
+            // from the immutable tip (`ChainSel.initialChainSelection`), so select
+            // again over what is left; the prune alone only dropped the unreachable
+            // blocks from the selection, leaving a tip chosen among them.
+            if open_prune.at_or_below_anchor + open_prune.above_anchor > 0 {
+                volatile.reselect_selected_chain();
+            }
+        } else {
+            // An empty ImmutableDB: Haskell's anchor is genesis, so only blocks
+            // that descend from the genesis point are candidates
+            // (`initialChainSelection`, `ChainSel.hs` L158-166, L206). It only
+            // SELECTS: nothing is deleted, and a subtree a crash left unconnected
+            // to genesis stays stored (Haskell's VolatileDB drops blocks only by
+            // slot, `garbageCollect`, once the ImmutableDB has passed them).
+            open_prune = UnreachablePrune::default();
+            volatile.set_genesis_anchor(genesis_parents.to_vec(), true);
+            if volatile.genesis_anchor_has_no_root() {
+                warn!(
+                    "VolatileDB holds blocks but none follows genesis: no genesis \
+                     parent is configured for this chain, so none can be selected"
                 );
             }
         }
@@ -593,6 +695,7 @@ impl ChainDB {
             self.immutable
                 .append_block(slot.0, block_no.0, hash, cbor, is_ebb)?;
             self.immutable_tip = Some((slot, *hash, block_no));
+            self.volatile.clear_genesis_anchor();
         }
         Ok(())
     }
@@ -646,6 +749,12 @@ impl ChainDB {
         self.volatile.clear();
     }
 
+    /// Lower the WAL compaction slack so a test can cross it with a few blocks.
+    #[doc(hidden)]
+    pub fn set_volatile_wal_compaction_slack(&mut self, bytes: u64) {
+        self.volatile.set_wal_compaction_slack(bytes);
+    }
+
     /// Control whether every VolatileDB WAL append issues an `fsync`.
     ///
     /// See [`VolatileDB::set_wal_sync_per_write`].  Wired into the at-tip
@@ -685,6 +794,11 @@ impl ChainDB {
             (Some(t), None) | (None, Some(t)) => t,
             (None, None) => Tip::origin(),
         }
+    }
+
+    /// The genesis parents this ChainDB was opened with (besides `ZERO`).
+    pub fn genesis_parents(&self) -> &[Hash32] {
+        self.volatile.genesis_parents()
     }
 
     /// Get the tip info (slot, hash, block_no) if available.
@@ -1133,10 +1247,12 @@ impl ChainDB {
         }
 
         // Also sample older finalized chunks' last entries in reverse
-        // order. This is critical when the immutable tip itself is an
-        // orphaned block (e.g. a forged block flushed via
-        // flush_all_to_immutable on graceful shutdown): older canonical
-        // blocks from earlier chunks give the peer a valid ancestor.
+        // order. This matters when the immutable tip itself is an orphaned
+        // block: a database written by an early version whose shutdown flush
+        // moved the WHOLE VolatileDB, forged losers included (the shutdown
+        // flush is k-deep now), or one that does not share our chain's recent
+        // history. Older canonical blocks from earlier chunks give the peer a
+        // valid ancestor.
         let remaining = max_count.saturating_sub(points.len());
         if remaining > 0 {
             for (slot, hash) in self.immutable.get_historical_points(remaining) {
@@ -1147,6 +1263,65 @@ impl ChainDB {
         }
 
         points
+    }
+
+    /// The points of the current selection that a ChainSync intersection may
+    /// land on: newest first, from the selected tip (offset 0) down to offset
+    /// `l = min(k, fragment length)`, where the fragment is the volatile
+    /// selected chain anchored at the ImmutableDB tip (or Origin). The last
+    /// element is therefore the oldest rollback point — the anchor when the
+    /// fragment has at most `k` blocks, otherwise the block `k` back.
+    ///
+    /// This is the list `ps` of Haskell's `selectPointsSpec`
+    /// (`(blockPoint <$> toNewestFirst c) <> [anchorPoint c]`) cut at `l`, the
+    /// largest offset `mkOffsets` can produce. Feed it to
+    /// [`select_intersection_points`] to get the `MsgFindIntersect` offer.
+    ///
+    /// Reads at most `k + 1` volatile block metadata entries; no block is
+    /// loaded or decoded.
+    pub fn intersection_window(&self, k: u64) -> Vec<Point> {
+        let max = usize::try_from(k).unwrap_or(usize::MAX).saturating_add(1);
+        let (blocks, reached_anchor) = self.volatile.selected_chain_newest_first(max);
+        let mut window: Vec<Point> = blocks
+            .iter()
+            .map(|(hash, slot, _prev)| Point::Specific(SlotNo(*slot), *hash))
+            .collect();
+        if reached_anchor {
+            window.push(self.fragment_anchor(blocks.last().map(|(_, _, prev)| *prev)));
+        }
+        // `l = min(k, length)`: with more than `k` blocks the walk stopped at
+        // `k + 1` blocks, so the window is exactly offsets `0..=k`.
+        let l = usize::try_from(k).unwrap_or(usize::MAX);
+        window.truncate(l.saturating_add(1));
+        window
+    }
+
+    /// Anchor of the volatile selected fragment: the point below its oldest
+    /// block (`oldest_prev`), or the ImmutableDB tip when the fragment is
+    /// empty (Haskell's current chain is anchored at the immutable tip).
+    fn fragment_anchor(&self, oldest_prev: Option<Hash32>) -> Point {
+        let immutable_or_origin = || {
+            self.immutable_tip
+                .map(|(slot, hash, _)| Point::Specific(slot, hash))
+                .unwrap_or(Point::Origin)
+        };
+        let Some(prev) = oldest_prev else {
+            return immutable_or_origin();
+        };
+        if prev == Hash32::ZERO {
+            return Point::Origin;
+        }
+        if let Some((slot, hash, _)) = self.immutable_tip {
+            if hash == prev {
+                return Point::Specific(slot, hash);
+            }
+        }
+        match self.immutable.slot_of(&prev) {
+            Some(slot) => Point::Specific(SlotNo(slot), prev),
+            // The predecessor is in neither store: the oldest known rollback
+            // point is the immutable tip.
+            None => immutable_or_origin(),
+        }
     }
 
     // -- Rollback -----------------------------------------------------------
@@ -1279,8 +1454,17 @@ impl ChainDB {
     /// Remove blocks from the VolatileDB DURABLY: the WAL is rewritten, so a
     /// reopen does not bring them back. [`Self::remove_volatile_block`] is
     /// memory-only (it suits GC of blocks the WAL will drop on its own).
-    pub fn remove_volatile_blocks_durable(&mut self, hashes: &[Hash32]) {
-        self.volatile.remove_blocks_by_hashes(hashes);
+    ///
+    /// Errors, with memory and the WAL untouched, when the WAL rewrite is
+    /// refused because the flushed blocks cannot be made durable in the
+    /// ImmutableDB first. A caller that must keep the blocks from being selected
+    /// anyway uses [`Self::remove_volatile_block`].
+    pub fn remove_volatile_blocks_durable(
+        &mut self,
+        hashes: &[Hash32],
+    ) -> Result<(), ChainDBError> {
+        self.volatile.remove_blocks_by_hashes(hashes)?;
+        Ok(())
     }
 
     /// Flush finalized blocks from VolatileDB to ImmutableDB.
@@ -1358,6 +1542,7 @@ impl ChainDB {
         // Update immutable tip and last-flushed tracking.
         if let Some((slot, hash, block_no, _)) = to_finalize.last() {
             self.immutable_tip = Some((SlotNo(*slot), *hash, BlockNo(*block_no)));
+            self.volatile.clear_genesis_anchor();
             self.last_flushed_block_no = *block_no;
         }
 
@@ -1459,6 +1644,7 @@ impl ChainDB {
 
         if let Some((slot, hash, block_no, _)) = to_finalize.last() {
             self.immutable_tip = Some((SlotNo(*slot), *hash, BlockNo(*block_no)));
+            self.volatile.clear_genesis_anchor();
             self.last_flushed_block_no = *block_no;
         }
 
@@ -1478,27 +1664,27 @@ impl ChainDB {
     /// Compact the volatile WAL after flushing blocks to immutable storage.
     ///
     /// Rewrites the volatile WAL to contain only the blocks that remain in
-    /// the VolatileDB. This is called automatically by `remove_blocks_by_hashes`
-    /// inside `flush_to_immutable`, but can also be called explicitly (e.g.
-    /// after rollback) to reclaim disk space.
+    /// the VolatileDB. The flush path does not rewrite it (it leaves the stale
+    /// entries to slack-gated compaction on append), so this reclaims the space
+    /// on demand. The ImmutableDB is synced first, so the dropped entries are
+    /// durable there.
     ///
     /// This is a no-op when the VolatileDB has no WAL configured.
     pub fn compact_volatile_wal(&mut self) {
         self.volatile.compact_wal();
     }
 
-    /// Flush volatile blocks to ImmutableDB during graceful shutdown.
+    /// The graceful-shutdown flush: [`Self::flush_to_immutable`], i.e. ONLY the
+    /// selected-chain blocks more than k deep move to the ImmutableDB.
     ///
-    /// Unlike the old implementation that flushed ALL volatile blocks (violating
-    /// the k-depth invariant), this now respects the same k-depth rule as
-    /// `flush_to_immutable`.  Only blocks that are k-deep on the canonical
-    /// chain are moved to ImmutableDB.  The last k blocks remain in volatile
-    /// and will be re-fetched from peers on restart.
-    ///
-    /// This prevents fork blocks within the rollback window from being
-    /// permanently committed to the append-only ImmutableDB, which would make
-    /// the node unable to recover from forks after restart.
-    pub fn flush_all_to_immutable(&mut self) -> Result<u64, ChainDBError> {
+    /// It does NOT flush the whole VolatileDB (an early version did; this was
+    /// called `flush_all_to_immutable` then). The last k selected blocks and
+    /// every fork block stay in the VolatileDB, whose WAL is reopened at the
+    /// next start: the selection is rebuilt from it anchored at the ImmutableDB
+    /// tip, so a restarted node can still roll back up to k. Haskell's `closeDB`
+    /// copies nothing; its background `copyToImmutableDB` keeps the same k
+    /// (ouroboros-consensus 5.4.0.1 `ChainDB/Impl/Background.hs` L171-180).
+    pub fn flush_k_deep_on_shutdown(&mut self) -> Result<u64, ChainDBError> {
         // Delegate to the k-depth-safe flush — same behavior as normal operation.
         // This may leave some volatile blocks behind, but that's correct: those
         // blocks are within the rollback window and should be re-validated.
@@ -2274,7 +2460,7 @@ mod tests {
     }
 
     #[test]
-    fn test_flush_all_to_immutable() {
+    fn test_flush_k_deep_on_shutdown() {
         let dir = tempfile::tempdir().unwrap();
         let mut db = ChainDB::open(dir.path()).unwrap();
 
@@ -2303,7 +2489,7 @@ mod tests {
         // flush_all now delegates to flush_to_immutable which respects k-depth.
         // With only 20 blocks (well under k=2160), nothing should be flushed.
         // This matches Haskell behavior: shutdown never flushes beyond k.
-        let flushed = db.flush_all_to_immutable().unwrap();
+        let flushed = db.flush_k_deep_on_shutdown().unwrap();
         assert_eq!(flushed, 0);
         assert_eq!(db.volatile.len(), 20);
 
@@ -2761,6 +2947,115 @@ mod tests {
         assert_eq!(hash, make_hash(2));
         assert_eq!(block_no, BlockNo(2));
         assert!(db.has_immutable());
+    }
+
+    // -- mkOffsets / intersection window tests -----------------------------
+
+    /// Haskell's definition, transcribed literally and independently of
+    /// `mk_offsets`: `[0] ++ takeWhile (< l) [fib n | n <- [2 ..]] ++ [l]`,
+    /// with the textbook `fib 0 = 0, fib 1 = 1`.
+    fn haskell_mk_offsets(k: u64, max_offset: u64) -> Vec<u64> {
+        fn fib(n: u64) -> u64 {
+            (0..n).fold((0u64, 1u64), |(a, b), _| (b, a + b)).0
+        }
+        let l = k.min(max_offset);
+        let mut out = vec![0];
+        out.extend((2..).map(fib).take_while(|f| *f < l));
+        out.push(l);
+        out
+    }
+
+    #[test]
+    fn mk_offsets_matches_the_haskell_examples() {
+        // Client.hs L2034-2040 doc examples.
+        assert_eq!(
+            mk_offsets(2160, u64::MAX),
+            vec![0, 1, 2, 3, 5, 8, 13, 21, 34, 55, 89, 144, 233, 377, 610, 987, 1597, 2160]
+        );
+        assert_eq!(mk_offsets(5, u64::MAX), vec![0, 1, 2, 3, 5]);
+        assert_eq!(mk_offsets(40, 100), vec![0, 1, 2, 3, 5, 8, 13, 21, 34, 40]);
+        // Fragment shorter than k: the anchor (offset = length) closes the list.
+        assert_eq!(mk_offsets(40, 20), vec![0, 1, 2, 3, 5, 8, 13, 20]);
+        // Empty fragment: the anchor twice, as Haskell sends it.
+        assert_eq!(mk_offsets(40, 0), vec![0, 0]);
+        for k in [1u64, 2, 3, 4, 5, 6, 40, 432, 2160] {
+            for max in [0u64, 1, 2, 3, 7, 20, 39, 40, 41, 500, 5000] {
+                assert_eq!(
+                    mk_offsets(k, max),
+                    haskell_mk_offsets(k, max),
+                    "k={k} max={max}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn intersection_window_covers_k_blocks_of_a_long_volatile_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = ChainDB::open(dir.path()).unwrap();
+        build_chain(&mut db, 100);
+        let window = db.intersection_window(40);
+        assert_eq!(window.len(), 41, "offsets 0..=k");
+        for (i, p) in window.iter().enumerate() {
+            let n = 100 - i as u8;
+            assert_eq!(*p, Point::Specific(SlotNo(n as u64), make_hash(n)));
+        }
+        let offered = select_intersection_points(&window, 40);
+        let expected: Vec<Point> = haskell_mk_offsets(40, 100)
+            .into_iter()
+            .map(|o| {
+                let n = 100 - o as u8;
+                Point::Specific(SlotNo(n as u64), make_hash(n))
+            })
+            .collect();
+        assert_eq!(offered, expected);
+    }
+
+    #[test]
+    fn intersection_window_ends_at_the_genesis_anchor_of_a_short_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = ChainDB::open(dir.path()).unwrap();
+        build_chain(&mut db, 20);
+        let window = db.intersection_window(40);
+        assert_eq!(window.len(), 21);
+        assert_eq!(window[20], Point::Origin, "offset = length is the anchor");
+        // Exactly k blocks: offset k is still the anchor.
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = ChainDB::open(dir.path()).unwrap();
+        build_chain(&mut db, 40);
+        let window = db.intersection_window(40);
+        assert_eq!(window.len(), 41);
+        assert_eq!(window[40], Point::Origin);
+    }
+
+    #[test]
+    fn intersection_window_is_anchored_at_the_immutable_tip() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = ChainDB::open(dir.path()).unwrap();
+        let imm = make_hash(1);
+        db.put_blocks_batch(&[(SlotNo(1), &imm, BlockNo(1), b"imm", false)])
+            .unwrap();
+        // Empty fragment: only the anchor, offered twice ([0, 0]).
+        let window = db.intersection_window(40);
+        assert_eq!(window, vec![Point::Specific(SlotNo(1), imm)]);
+        assert_eq!(
+            select_intersection_points(&window, 40),
+            vec![Point::Specific(SlotNo(1), imm); 2]
+        );
+        for i in 2..=6u8 {
+            db.add_block(
+                make_hash(i),
+                SlotNo(i as u64),
+                BlockNo(i as u64),
+                make_hash(i - 1),
+                vec![i],
+            )
+            .unwrap();
+        }
+        let window = db.intersection_window(40);
+        assert_eq!(window.len(), 6);
+        assert_eq!(window[0], Point::Specific(SlotNo(6), make_hash(6)));
+        assert_eq!(window[5], Point::Specific(SlotNo(1), imm));
     }
 
     // -- get_chain_points tests --------------------------------------------
@@ -3267,7 +3562,7 @@ mod tests {
                 ChainDB::open_with_config(dir.path(), &ImmutableConfig::default(), k).unwrap();
             build_chain(&mut db, 10);
             // Exactly what the node's SIGTERM path does.
-            let flushed = db.flush_all_to_immutable().unwrap();
+            let flushed = db.flush_k_deep_on_shutdown().unwrap();
             assert_eq!(flushed, 7, "blocks 1..=7 are k-deep and flushed");
             db.persist().unwrap();
         }
@@ -3302,6 +3597,195 @@ mod tests {
         );
     }
 
+    /// Restart selection ranges over what is REACHABLE from the immutable tip
+    /// (Haskell `ChainSel.initialChainSelection`). The WAL replay selects among
+    /// everything stored, before the open-time prune; a stored tip whose ancestry
+    /// does not reach the immutable tip is dropped by the prune and must not have
+    /// decided the selection. Real, decodable blocks: the unreachable tip has the
+    /// LOWER VRF output at the same height, so the Praos order would pick it were
+    /// it a candidate; the reachable tip must be selected.
+    #[test]
+    fn restart_selects_only_among_blocks_reachable_from_the_immutable_tip() {
+        use crate::praos_fixtures::variant;
+        let dir = tempfile::tempdir().unwrap();
+        let k = 3;
+        let reachable = variant(make_hash(9), 1, 0xF0, 0);
+        let unreachable = variant(make_hash(0x77), 2, 0x05, 0);
+        assert!(unreachable.vrf < reachable.vrf);
+        {
+            let mut db =
+                ChainDB::open_with_config(dir.path(), &ImmutableConfig::default(), k).unwrap();
+            build_chain(&mut db, 9);
+            db.add_block(
+                reachable.hash,
+                SlotNo(10),
+                BlockNo(10),
+                make_hash(9),
+                reachable.cbor.clone(),
+            )
+            .unwrap();
+            // Its parent was never stored: a crash-left gap, at the same height.
+            db.add_block(
+                unreachable.hash,
+                SlotNo(10),
+                BlockNo(10),
+                make_hash(0x77),
+                unreachable.cbor.clone(),
+            )
+            .unwrap();
+            db.flush_k_deep_on_shutdown().unwrap();
+            db.persist().unwrap();
+        }
+        let (db, _warns) = reopen_capturing_unreachable_warns(dir.path(), k);
+        assert_eq!(
+            db.open_prune().above_anchor,
+            1,
+            "the unreachable tip is pruned"
+        );
+        assert_eq!(
+            db.get_tip_info(),
+            Some((SlotNo(10), reachable.hash, BlockNo(10))),
+            "the selection is the reachable tip, not the pruned lower-VRF one"
+        );
+        assert!(!db.has_block(&unreachable.hash));
+    }
+
+    /// The first five blocks of preprod's ImmutableDB chunk 00000 (the epoch-0
+    /// EBB and four main blocks), as `(hash, cbor)`. See
+    /// `tests/fixtures/preprod_chunk0/README.md`.
+    fn preprod_chunk0() -> Vec<(Hash32, Vec<u8>)> {
+        let text = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/preprod_chunk0/blocks.txt"
+        ))
+        .expect("preprod chunk 0 fixture");
+        text.lines()
+            .map(|l| {
+                let (h, c) = l.split_once(' ').expect("hash and cbor");
+                let cbor: Vec<u8> = (0..c.len())
+                    .step_by(2)
+                    .map(|i| u8::from_str_radix(&c[i..i + 2], 16).expect("hex"))
+                    .collect();
+                (Hash32::from_hex(h).expect("hash"), cbor)
+            })
+            .collect()
+    }
+
+    /// Store `blocks` (decoded through the real decoder for their parent, slot
+    /// and height) in a fresh ChainDB, with `k` large enough that none is
+    /// flushed, and close it.
+    fn store_decoded(dir: &Path, k: usize, blocks: &[(Hash32, Vec<u8>)]) -> Vec<(Hash32, Hash32)> {
+        let mut db = ChainDB::open_with_config(dir, &ImmutableConfig::default(), k).unwrap();
+        let mut out = Vec::new();
+        for (hash, cbor) in blocks {
+            let b = dugite_serialization::decode_block_minimal(cbor).expect("real block decodes");
+            assert_eq!(b.header.header_hash, *hash, "the decoder derives the hash");
+            db.add_block(
+                *hash,
+                b.header.slot,
+                b.header.block_number,
+                b.header.prev_hash,
+                cbor.clone(),
+            )
+            .unwrap();
+            out.push((*hash, b.header.prev_hash));
+        }
+        db.persist().unwrap();
+        out
+    }
+
+    /// Preprod's Byron genesis hash, the parent of its epoch-0 EBB.
+    const PREPROD_BYRON_GENESIS_HASH: &str =
+        "d4b8de7a11d929a323373cbab6c1a9bdc931beffff11db111cf9d57356ee1937";
+
+    /// A real Byron chain start. The first stored block is the epoch-0 EBB, whose
+    /// parent is the BYRON GENESIS HASH (Haskell: `GenesisHash`,
+    /// `byronHeaderPrevHash`), not `Hash32::ZERO`; the first main block's parent
+    /// is the EBB. With an empty ImmutableDB the chain roots at the configured
+    /// genesis parent, is selected whole, and nothing is deleted.
+    #[test]
+    fn a_real_byron_chain_start_is_selected_from_an_empty_immutable_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocks = preprod_chunk0();
+        let links = store_decoded(dir.path(), 10, &blocks);
+        let genesis = Hash32::from_hex(PREPROD_BYRON_GENESIS_HASH).unwrap();
+        assert_eq!(
+            links[0].1, genesis,
+            "the EBB's parent is the Byron genesis hash"
+        );
+        assert_eq!(
+            links[1].1, links[0].0,
+            "the first main block's parent is the EBB"
+        );
+
+        let db = ChainDB::open_with_genesis_parents(
+            dir.path(),
+            &ImmutableConfig::default(),
+            10,
+            immutable_chunk_size(10),
+            &[genesis],
+        )
+        .unwrap();
+        let (tip_hash, _) = *links.last().unwrap();
+        assert_eq!(db.get_tip_info().map(|t| t.1), Some(tip_hash));
+        for (h, _) in &links {
+            assert!(db.has_block(h), "nothing is deleted");
+        }
+        assert_eq!(
+            db.open_prune().above_anchor + db.open_prune().at_or_below_anchor,
+            0
+        );
+    }
+
+    /// The same chain with no genesis parent configured: it cannot be rooted, so
+    /// nothing is selected, but nothing is deleted either (Haskell's initial
+    /// chain selection only selects).
+    #[test]
+    fn a_byron_chain_without_a_configured_genesis_parent_is_kept_but_not_selected() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocks = preprod_chunk0();
+        let links = store_decoded(dir.path(), 10, &blocks);
+        let db = ChainDB::open_with_config(dir.path(), &ImmutableConfig::default(), 10).unwrap();
+        assert_eq!(db.get_tip_info(), None);
+        for (h, _) in &links {
+            assert!(db.has_block(h), "nothing is deleted");
+        }
+    }
+
+    /// An EMPTY ImmutableDB: Haskell's anchor is genesis
+    /// (`initialChainSelection`, `ChainSel.hs` L158-166, L206), so only the
+    /// successors of the genesis point start a candidate. A higher subtree whose
+    /// ancestry never reaches genesis (a crash-left gap) must not be selected
+    /// over a shorter genesis-rooted chain, and it is not deleted.
+    #[test]
+    fn restart_with_an_empty_immutable_db_selects_only_genesis_rooted_chains() {
+        let dir = tempfile::tempdir().unwrap();
+        let k = 10;
+        let (o1, o2) = (make_hash(0x71), make_hash(0x72));
+        {
+            let mut db =
+                ChainDB::open_with_config(dir.path(), &ImmutableConfig::default(), k).unwrap();
+            build_chain(&mut db, 5); // block 1's parent is the genesis parent
+                                     // Higher subtree, its root's parent never stored.
+            db.add_block(o1, SlotNo(20), BlockNo(20), make_hash(0x70), b"o1".to_vec())
+                .unwrap();
+            db.add_block(o2, SlotNo(21), BlockNo(21), o1, b"o2".to_vec())
+                .unwrap();
+            db.persist().unwrap();
+        }
+        let (db, _warns) = reopen_capturing_unreachable_warns(dir.path(), k);
+        assert_eq!(
+            db.get_tip_info(),
+            Some((SlotNo(5), make_hash(5), BlockNo(5))),
+            "the genesis-rooted chain is selected, not the higher orphan subtree"
+        );
+        assert!(
+            db.has_block(&o1) && db.has_block(&o2),
+            "initial chain selection only selects: the orphan subtree stays stored"
+        );
+        assert_eq!(db.open_prune().above_anchor, 0, "no prune ran");
+    }
+
     /// Control: a persisted volatile block ABOVE the immutable tip whose
     /// parent is missing really is disconnected. It is still dropped and
     /// still reported with the WARN, alongside the silent drop of the
@@ -3324,7 +3808,7 @@ mod tests {
                 b"orphan".to_vec(),
             )
             .unwrap();
-            db.flush_all_to_immutable().unwrap();
+            db.flush_k_deep_on_shutdown().unwrap();
             db.persist().unwrap();
         }
 
@@ -3344,6 +3828,199 @@ mod tests {
         assert!(!db.has_block(&orphan), "the disconnected block is dropped");
         for i in 1..=10u8 {
             assert!(db.has_block(&make_hash(i)), "block {i} must survive");
+        }
+    }
+
+    fn wal_len(root: &std::path::Path) -> u64 {
+        std::fs::metadata(root.join("volatile").join("volatile-wal.bin"))
+            .map(|m| m.len())
+            .unwrap_or(0)
+    }
+
+    fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let dest = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir(&entry.path(), &dest);
+            } else {
+                std::fs::copy(entry.path(), dest).unwrap();
+            }
+        }
+    }
+
+    fn crash_hash(n: u64) -> BlockHeaderHash {
+        let mut bytes = [0u8; 32];
+        bytes[0..8].copy_from_slice(&n.to_be_bytes());
+        BlockHeaderHash::from_bytes(bytes)
+    }
+
+    fn flushed_chain_db(path: &std::path::Path) -> ChainDB {
+        let mut db = ChainDB::open_with_config(path, &ImmutableConfig::default(), 3).unwrap();
+        for i in 1..=10u64 {
+            db.add_block(
+                crash_hash(i),
+                SlotNo(i * 10),
+                BlockNo(i),
+                crash_hash(i - 1),
+                format!("block-{i}").into_bytes(),
+            )
+            .unwrap();
+        }
+        assert_eq!(db.flush_to_immutable().unwrap(), 7);
+        db
+    }
+
+    /// The open-time prune durably rewrites the WAL, dropping the stale
+    /// entries of blocks flushed before the stop. The tail chunk they sit in may
+    /// be in the page cache only after a crash, so the open syncs it BEFORE the
+    /// prune rewrites (a directory copy cannot model fsync: the order of events
+    /// is the proof).
+    #[test]
+    fn open_syncs_the_tail_chunk_before_the_prune_rewrites_the_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = flushed_chain_db(dir.path());
+        drop(db);
+        crate::immutable_db::test_events::take();
+        let reopened =
+            ChainDB::open_with_config(dir.path(), &ImmutableConfig::default(), 3).unwrap();
+        let events = crate::immutable_db::test_events::take();
+        drop(reopened);
+        let sync = events.iter().position(|e| *e == "tail_sync");
+        let rewrite = events.iter().position(|e| *e == "wal_rewrite");
+        assert!(
+            rewrite.is_some(),
+            "the prune must rewrite the WAL: {events:?}"
+        );
+        assert!(
+            sync.is_some() && sync < rewrite,
+            "the tail must be synced before the prune: {events:?}"
+        );
+    }
+
+    /// A real handle whose sync fails: every WAL rewrite refuses, through the
+    /// ChainDB API, and nothing is mutated; once the sync works again the same
+    /// calls go through.
+    #[test]
+    fn failing_immutable_sync_refuses_every_wal_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = flushed_chain_db(dir.path());
+        db.immutable
+            .durability_handle()
+            .fail_sync
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let before = std::fs::read(dir.path().join("volatile").join("volatile-wal.bin")).unwrap();
+        let blocks = db.volatile_block_count();
+
+        db.compact_volatile_wal();
+        assert!(db
+            .remove_volatile_blocks_durable(&[crash_hash(10)])
+            .is_err());
+        db.clear_volatile();
+        db.set_volatile_wal_compaction_slack(0);
+        db.add_block(
+            crash_hash(11),
+            SlotNo(110),
+            BlockNo(11),
+            crash_hash(10),
+            b"block-11".to_vec(),
+        )
+        .unwrap();
+
+        let after = std::fs::read(dir.path().join("volatile").join("volatile-wal.bin")).unwrap();
+        assert_eq!(
+            &after[..before.len()],
+            &before[..],
+            "no rewrite while the sync fails"
+        );
+        assert_eq!(db.volatile_block_count(), blocks + 1, "memory untouched");
+
+        db.immutable
+            .durability_handle()
+            .fail_sync
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        db.remove_volatile_blocks_durable(&[crash_hash(10)])
+            .unwrap();
+        let healed = std::fs::read(dir.path().join("volatile").join("volatile-wal.bin")).unwrap();
+        assert!(healed.len() < after.len(), "the rewrite goes through");
+    }
+
+    /// Fork GC rewrites the WAL once its delay expires. The flushed blocks
+    /// must be durable in the ImmutableDB first, and the rewrite must happen
+    /// (the hold is released), not be refused.
+    #[test]
+    fn gc_volatile_syncs_flushed_blocks_before_rewriting_the_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = tempfile::tempdir().unwrap();
+        let mut db = ChainDB::open_with_config(dir.path(), &ImmutableConfig::default(), 3).unwrap();
+        for i in 1..=10u64 {
+            db.add_block(
+                crash_hash(i),
+                SlotNo(i * 10),
+                BlockNo(i),
+                crash_hash(i - 1),
+                format!("block-{i}").into_bytes(),
+            )
+            .unwrap();
+        }
+        assert_eq!(db.flush_to_immutable().unwrap(), 7);
+        // Unselect block 10: it is scheduled for fork GC.
+        db.rollback_to_point(&Point::Specific(SlotNo(90), crash_hash(9)))
+            .unwrap();
+        db.volatile.expire_gc_schedule_for_test();
+        let before = wal_len(dir.path());
+        assert_eq!(db.gc_volatile(), 1);
+        assert!(
+            wal_len(dir.path()) < before,
+            "the GC rewrite must have run (hold released)"
+        );
+        copy_dir(dir.path(), &image.path().join("db"));
+        drop(db);
+        let reopened =
+            ChainDB::open_with_config(&image.path().join("db"), &ImmutableConfig::default(), 3)
+                .unwrap();
+        for i in 1..=9u64 {
+            assert!(
+                reopened.get_block(&crash_hash(i)).unwrap().is_some(),
+                "block {i} lost across the crash"
+            );
+        }
+    }
+
+    /// `clear_volatile` truncates the WAL: the flushed blocks must be durable
+    /// in the ImmutableDB first, and the truncation must happen.
+    #[test]
+    fn clear_volatile_syncs_flushed_blocks_before_truncating_the_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = tempfile::tempdir().unwrap();
+        let mut db = ChainDB::open_with_config(dir.path(), &ImmutableConfig::default(), 3).unwrap();
+        for i in 1..=10u64 {
+            db.add_block(
+                crash_hash(i),
+                SlotNo(i * 10),
+                BlockNo(i),
+                crash_hash(i - 1),
+                format!("block-{i}").into_bytes(),
+            )
+            .unwrap();
+        }
+        assert_eq!(db.flush_to_immutable().unwrap(), 7);
+        assert!(wal_len(dir.path()) > 0);
+        db.clear_volatile();
+        assert_eq!(wal_len(dir.path()), 0, "the WAL must have been truncated");
+        copy_dir(dir.path(), &image.path().join("db"));
+        drop(db);
+        let reopened =
+            ChainDB::open_with_config(&image.path().join("db"), &ImmutableConfig::default(), 3)
+                .unwrap();
+        // The volatile blocks (8..=10) were cleared by request; the flushed
+        // ones must survive.
+        for i in 1..=7u64 {
+            assert!(
+                reopened.get_block(&crash_hash(i)).unwrap().is_some(),
+                "block {i} lost across the crash"
+            );
         }
     }
 }

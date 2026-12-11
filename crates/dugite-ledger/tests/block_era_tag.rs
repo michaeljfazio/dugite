@@ -787,3 +787,47 @@ fn the_transition_epoch_is_the_first_skipped_boundary_that_adopts_the_era() {
         "the start is kept for the snapshot"
     );
 }
+
+/// The Conway genesis is node config, not snapshot content: decoding a snapshot
+/// leaves `conway_genesis_init` at `None`. A rollback that adopts a snapshot
+/// taken before the Babbage -> Conway hard fork must still seed the genesis
+/// constitution (Haskell `TranslateEra` builds `ConwayGovState` from
+/// `ConwayGenesis`), so `adopt_snapshot_state` keeps the live ledger's.
+#[test]
+fn the_conway_genesis_survives_a_snapshot_rollback_into_the_hard_fork() {
+    use dugite_ledger::eras::ConwayGenesisInit;
+    use dugite_primitives::transaction::{Anchor, Constitution};
+
+    let constitution = Constitution {
+        anchor: Anchor {
+            url: "https://constitution.example.com".to_string(),
+            data_hash: Hash32::from_bytes([0xab; 32]),
+        },
+        script_hash: None,
+    };
+    let mut ls = ledger_at(Era::Babbage, 8);
+    ls.conway_genesis_init = Some(ConwayGenesisInit {
+        constitution: Some(constitution.clone()),
+        ..Default::default()
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("before-the-fork.snapshot");
+    ls.save_snapshot(&path).expect("save snapshot");
+    let loaded = LedgerState::load_snapshot(&path).expect("load snapshot");
+    assert!(
+        loaded.conway_genesis_init.is_none(),
+        "control: the Conway genesis is config, not snapshot content"
+    );
+    ls.adopt_snapshot_state(loaded);
+
+    let fork = block(Era::Conway, EPOCH + 100, 2, tip_hash(&ls));
+    ls.apply_block(&fork, BlockValidationMode::ApplyOnly)
+        .expect("the Conway block applies");
+    assert_eq!(ls.era, Era::Conway);
+    assert_eq!(
+        ls.gov.governance.constitution,
+        Some(constitution),
+        "the hard fork after the rollback seeds the genesis constitution"
+    );
+}
