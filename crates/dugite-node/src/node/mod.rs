@@ -164,6 +164,15 @@ fn new_forge_ticker(
     ticker
 }
 
+/// The least time between two clock-rewind errors from the forge entry.
+const CLOCK_REWIND_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Whether a clock-rewind error is due: none yet, or the last one is at least
+/// [`CLOCK_REWIND_LOG_INTERVAL`] old.
+fn clock_rewind_log_due(last_logged: Option<Instant>, now: Instant) -> bool {
+    last_logged.is_none_or(|t| now.saturating_duration_since(t) >= CLOCK_REWIND_LOG_INTERVAL)
+}
+
 /// Whether `current_slot` is a slot the forger has not yet checked: strictly
 /// after `last_checked`. See [`Node::last_leadership_slot`].
 fn is_new_leadership_slot(last_checked: Option<u64>, current_slot: u64) -> bool {
@@ -1593,6 +1602,10 @@ pub struct Node {
     /// same slot dozens of times and sign several distinct blocks for it with
     /// one key.
     last_leadership_slot: Option<u64>,
+
+    /// When the clock-rewind error was last logged (see
+    /// [`CLOCK_REWIND_LOG_INTERVAL`]).
+    last_clock_rewind_log: Option<Instant>,
 
     /// Forge gate: true once any peer has returned a non-Origin MsgIntersectFound.
     ///
@@ -3824,6 +3837,7 @@ impl Node {
             phase2_basis_forgotten_by_rollback: std::sync::atomic::AtomicBool::new(false),
             last_volatile_wal_sync: Instant::now(),
             last_leadership_slot: None,
+            last_clock_rewind_log: None,
             peer_intersection_established: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             ingestion_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             volatile_wal_sync_at_tip: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -12703,10 +12717,34 @@ impl Node {
         // CHANGE of a slot variable that never goes backwards; this is that
         // rule for a caller that can arrive more than once in a slot (a tick
         // timer after a stall, two ticks inside one slot) or with an older one
-        // (a wall clock stepped back). The slot is recorded before any check
-        // runs, so a slot that exits early below is still spent, as in Haskell.
+        // (a wall clock stepped back). The slot is recorded before the leadership
+        // check runs, so a slot that exits at one of the steps below is spent, as
+        // in Haskell (`exitEarly` ends that slot's forge). The silent gates ABOVE
+        // (catch-up, peer connectivity) do not spend it, deliberately: no check
+        // ran, and they are dugite preconditions with no Haskell counterpart.
         if !is_new_leadership_slot(self.last_leadership_slot, current_slot) {
             drop(ls);
+            // A slot BEHIND the last checked one is a wall clock stepped back.
+            // Haskell tolerates a small rewind and stops the node on a large one
+            // (`SystemClockMovedBack`); here the forger stops forging until the
+            // clock passes the last checked slot, silently unless said. Say it,
+            // at most once per interval: a producer that has stopped forging must
+            // be visible to the operator.
+            if let Some(last) = self.last_leadership_slot.filter(|&l| current_slot < l) {
+                let now = Instant::now();
+                if clock_rewind_log_due(self.last_clock_rewind_log, now) {
+                    self.last_clock_rewind_log = Some(now);
+                    error!(
+                        target: "forge",
+                        current_slot,
+                        last_checked_slot = last,
+                        slots_behind = last - current_slot,
+                        "Forge: the wall-clock slot is BEHIND the last slot checked \
+                         (system clock moved back) — no block will be forged until the \
+                         clock passes the last checked slot",
+                    );
+                }
+            }
             debug!(
                 target: "forge",
                 current_slot,
