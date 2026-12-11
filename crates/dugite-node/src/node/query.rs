@@ -600,6 +600,92 @@ fn non_myopic_snapshot(
     }
 }
 
+/// The `Complete` arm of `NewEpochState[4]`: the reward update the real boundary will
+/// apply, recomputed from the same frozen inputs and sent as the wire sends it.
+///
+/// `deltaR` and `deltaF` are wire values (`EncCBOR RewardUpdate` writes `invert dr` and
+/// `invert df`); see [`crate::node::n2c_query::types::CompletedRewardUpdateSnapshot`].
+fn build_completed_reward_update(
+    ls: &dugite_ledger::LedgerState,
+    s: &dugite_ledger::state::reward_pulser::RewardSnapShot,
+) -> crate::node::n2c_query::types::CompletedRewardUpdateSnapshot {
+    let reward_accounts_std: std::collections::HashMap<_, _> = ls
+        .certs
+        .reward_accounts
+        .iter()
+        .map(|(k, v)| (*k, *v))
+        .collect();
+    let rupd = dugite_ledger::compute_reward_update(
+        &ls.epochs.prev_protocol_params,
+        &ls.epochs.prev_d,
+        ls.epochs.prev_protocol_version_major,
+        ls.epochs.snapshots.go.as_ref(),
+        &ls.epochs.snapshots.bprev_blocks_by_pool,
+        ls.epochs.snapshots.ss_fee,
+        ls.epochs.reserves,
+        ls.epochs.treasury,
+        &reward_accounts_std,
+        ls.epochs.rupd_addrs_rew.as_deref(),
+        ls.epoch_length,
+        ls.shelley_transition_epoch,
+        ls.max_lovelace_supply,
+        &ls.epochs.non_myopic,
+        Some(s.monetary_step()),
+        // The REAL boundary consumes this via `.take()`;
+        // cloning here leaves it untouched for that consumer.
+        ls.epochs.rupd_fold.fold.clone(),
+    );
+
+    let mut rs: Vec<(Vec<u8>, Vec<crate::node::n2c_query::types::RewardWireEntry>)> = rupd
+        .raw_rewards
+        .iter()
+        .map(|(cred, entries)| {
+            let mut wire_entries: Vec<crate::node::n2c_query::types::RewardWireEntry> = entries
+                .iter()
+                .map(|e| crate::node::n2c_query::types::RewardWireEntry {
+                    is_member: e.is_member,
+                    pool_id: e.pool_id.as_ref().to_vec(),
+                    amount: e.amount,
+                })
+                .collect();
+            sort_reward_wire_entries(&mut wire_entries);
+            (cred.as_ref().to_vec(), wire_entries)
+        })
+        .collect();
+    // The outer Map is also key-ordered upstream (a HashMap
+    // iterated above would otherwise vary across runs) — by
+    // Haskell's `Ord Credential`, NOT a flat byte compare.
+    // See `sort_reward_wire_credentials`.
+    sort_reward_wire_credentials(&mut rs);
+
+    crate::node::n2c_query::types::CompletedRewardUpdateSnapshot {
+        delta_treasury: rupd.delta_treasury,
+        delta_reserves: rupd.delta_reserves,
+        // Wire `deltaF`: Haskell's `deltaF = invert
+        // (toDeltaCoin feesSS)` goes through
+        // `encCBOR (invert df)`, so `+feesSS`. `feesSS`
+        // is the FROZEN fee pot, i.e. `s.fees`, not a
+        // live re-read of `snapshots.ss_fee`.
+        delta_fee: crate::node::n2c_query::types::CompletedRewardUpdateSnapshot::wire_delta_fee(
+            s.fees.0,
+        ),
+        rs,
+        non_myopic: {
+            let mut likelihoods: Vec<(Vec<u8>, Vec<f32>)> = rupd
+                .non_myopic
+                .likelihoods
+                .iter()
+                .map(|(pool_id, l)| (pool_id.as_ref().to_vec(), l.0.clone()))
+                .collect();
+            likelihoods.sort_by(|a, b| a.0.cmp(&b.0));
+            crate::node::n2c_query::types::NonMyopicSnapshot {
+                likelihoods,
+                reward_pot: rupd.non_myopic.reward_pot.0,
+            }
+        },
+    }
+}
+
 /// The `Pulsing` arm of `nesRu`, from the ledger's own pulser; `None` when the node cannot
 /// say what cardano-node would hold, in which case the caller falls back to `SNothing`.
 ///
@@ -1565,88 +1651,8 @@ impl Node {
             // becoming a second, driftable copy (the #932/#938/#985 shape).
             possible_reward_update: match &ls.epochs.rupd_snapshot {
                 Some(dugite_ledger::state::reward_pulser::PulsingRewUpdate::Complete(s)) => {
-                    let reward_accounts_std: std::collections::HashMap<_, _> = ls
-                        .certs
-                        .reward_accounts
-                        .iter()
-                        .map(|(k, v)| (*k, *v))
-                        .collect();
-                    let rupd = dugite_ledger::compute_reward_update(
-                        &ls.epochs.prev_protocol_params,
-                        &ls.epochs.prev_d,
-                        ls.epochs.prev_protocol_version_major,
-                        ls.epochs.snapshots.go.as_ref(),
-                        &ls.epochs.snapshots.bprev_blocks_by_pool,
-                        ls.epochs.snapshots.ss_fee,
-                        ls.epochs.reserves,
-                        ls.epochs.treasury,
-                        &reward_accounts_std,
-                        ls.epochs.rupd_addrs_rew.as_deref(),
-                        ls.epoch_length,
-                        ls.shelley_transition_epoch,
-                        ls.max_lovelace_supply,
-                        &ls.epochs.non_myopic,
-                        Some(s.monetary_step()),
-                        // The REAL boundary consumes this via `.take()`;
-                        // cloning here leaves it untouched for that consumer.
-                        ls.epochs.rupd_fold.fold.clone(),
-                    );
-
-                    let mut rs: Vec<(
-                        Vec<u8>,
-                        Vec<crate::node::n2c_query::types::RewardWireEntry>,
-                    )> = rupd
-                        .raw_rewards
-                        .iter()
-                        .map(|(cred, entries)| {
-                            let mut wire_entries: Vec<
-                                crate::node::n2c_query::types::RewardWireEntry,
-                            > = entries
-                                .iter()
-                                .map(|e| crate::node::n2c_query::types::RewardWireEntry {
-                                    is_member: e.is_member,
-                                    pool_id: e.pool_id.as_ref().to_vec(),
-                                    amount: e.amount,
-                                })
-                                .collect();
-                            sort_reward_wire_entries(&mut wire_entries);
-                            (cred.as_ref().to_vec(), wire_entries)
-                        })
-                        .collect();
-                    // The outer Map is also key-ordered upstream (a HashMap
-                    // iterated above would otherwise vary across runs) — by
-                    // Haskell's `Ord Credential`, NOT a flat byte compare.
-                    // See `sort_reward_wire_credentials`.
-                    sort_reward_wire_credentials(&mut rs);
-
                     crate::node::n2c_query::types::PossibleRewardUpdateSnapshot::Complete(Box::new(
-                        crate::node::n2c_query::types::CompletedRewardUpdateSnapshot {
-                            delta_treasury: rupd.delta_treasury,
-                            delta_reserves: rupd.delta_reserves,
-                            // Wire `deltaF`: Haskell's `deltaF = invert
-                            // (toDeltaCoin feesSS)` goes through
-                            // `encCBOR (invert df)`, so `+feesSS`. `feesSS`
-                            // is the FROZEN fee pot, i.e. `s.fees`, not a
-                            // live re-read of `snapshots.ss_fee`.
-                            delta_fee:
-                                crate::node::n2c_query::types::CompletedRewardUpdateSnapshot::wire_delta_fee(
-                                    s.fees.0,
-                                ),
-                            rs,
-                            non_myopic: {
-                                let mut likelihoods: Vec<(Vec<u8>, Vec<f32>)> = rupd
-                                    .non_myopic
-                                    .likelihoods
-                                    .iter()
-                                    .map(|(pool_id, l)| (pool_id.as_ref().to_vec(), l.0.clone()))
-                                    .collect();
-                                likelihoods.sort_by(|a, b| a.0.cmp(&b.0));
-                                crate::node::n2c_query::types::NonMyopicSnapshot {
-                                    likelihoods,
-                                    reward_pot: rupd.non_myopic.reward_pot.0,
-                                }
-                            },
-                        },
+                        build_completed_reward_update(&ls, s),
                     ))
                 }
                 // The pulser mid-fold. `None` (no pulser yet) is `SNothing`, and
@@ -4033,6 +4039,63 @@ mod tests {
         // Nor is a pool the go snapshot does not carry: the record would have to be invented.
         let empty_go = crate::node::n2c_query::SnapshotStakeData::default();
         assert_eq!(build_pulsing_reward_update(&ls, &empty_go, 1), None);
+    }
+
+    /// The `Complete` arm is built by `build_completed_reward_update` from the ledger's
+    /// frozen snapshot. Whatever the encoder does, deltaF on the wire is `+feesSS`
+    /// (`EncCBOR RewardUpdate` writes `invert df`, `deltaF = invert (toDeltaCoin feesSS)`),
+    /// and `feesSS` is the snapshot's own frozen fee pot, not a live re-read.
+    #[test]
+    fn complete_reward_update_delta_f_is_plus_the_frozen_fee_pot_on_the_wire() {
+        use crate::node::n2c_query::types::PossibleRewardUpdateSnapshot;
+        use dugite_ledger::state::reward_pulser::PulsingRewUpdate;
+
+        const FEES_SS: u64 = 28_399_205_434;
+        let mut ls = pulsing_ledger();
+        let Some(PulsingRewUpdate::Pulsing(mut snap)) = ls.epochs.rupd_snapshot.take() else {
+            panic!("pulsing_ledger freezes a pulser");
+        };
+        // The frozen monetary step must agree with the boundary's own recomputation
+        // (tau = 0.2): rPot = ssFee + deltaR1, deltaT1 = floor(tau * rPot), R = rPot - deltaT1.
+        let delta_r1: u64 = 135_000_000_000_000;
+        let r_pot = delta_r1 + FEES_SS;
+        snap.fees = Lovelace(FEES_SS);
+        snap.delta_r1 = Lovelace(delta_r1);
+        snap.delta_t1 = Lovelace(r_pot / 5);
+        snap.r = Lovelace(r_pot - r_pot / 5);
+        ls.epochs.rupd_snapshot = Some(PulsingRewUpdate::Complete(snap));
+        ls.epochs.snapshots.ss_fee = Lovelace(FEES_SS);
+
+        let Some(PulsingRewUpdate::Complete(s)) = ls.epochs.rupd_snapshot.as_ref() else {
+            unreachable!()
+        };
+        let complete = build_completed_reward_update(&ls, s);
+        let ru = PossibleRewardUpdateSnapshot::Complete(Box::new(complete));
+
+        let mut buf = Vec::new();
+        crate::node::n2c_query::encoding::encode_possible_reward_update(
+            &mut minicbor::Encoder::new(&mut buf),
+            &ru,
+        );
+
+        let mut dec = minicbor::Decoder::new(&buf);
+        dec.array().unwrap(); // SJust
+        dec.array().unwrap(); // sum
+        assert_eq!(dec.u8().unwrap(), 1, "Complete");
+        assert_eq!(dec.array().unwrap(), Some(5));
+        dec.u64().unwrap(); // deltaT
+        dec.i64().unwrap(); // deltaR
+        dec.skip().unwrap(); // rs
+        let at = dec.position();
+        // deltaF: unsigned (major 0), 8-byte argument, value +feesSS.
+        let mut want = vec![0x1b];
+        want.extend_from_slice(&FEES_SS.to_be_bytes());
+        assert_eq!(
+            &buf[at..at + 9],
+            want.as_slice(),
+            "deltaF must be +feesSS: {:02x?}",
+            &buf[at..at + 9]
+        );
     }
 
     /// `build_ledger_state_detail` reads every field from the ledger rather than a
