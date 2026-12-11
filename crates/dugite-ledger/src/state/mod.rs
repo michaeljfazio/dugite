@@ -2689,6 +2689,14 @@ impl LedgerState {
         match self.genesis_config.clone() {
             Some(config) => snapshot_state.apply_genesis_config(&config),
             None => {
+                // Production never gets here: every path that builds the node's ledger applies a
+                // config. Hand-built unit-test states do (the `adopt_*` tests in `state/tests.rs`,
+                // `state/apply.rs`, `tests/block_era_tag.rs` and
+                // `tests/wrong_network_in_tx_body_apply.rs`), so this is a `warn!`, not an assert.
+                tracing::warn!(
+                    "adopting a snapshot into a ledger that never had a genesis configuration \
+                     applied: carrying over only the narrow set of config terms"
+                );
                 snapshot_state.hard_fork_triggers = std::mem::take(&mut self.hard_fork_triggers);
                 snapshot_state.node_network = self.node_network;
                 snapshot_state.network_magic = self.network_magic;

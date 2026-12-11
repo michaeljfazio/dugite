@@ -13,17 +13,17 @@
 //! # What Haskell does, and so what this does
 //!
 //! * The supply is configuration, rebuilt from the genesis file on every start
-//!   (cardano-ledger `cardano-ledger-shelley-1.17.0.0`,
-//!   `Shelley/Genesis.hs`: `mkShelleyGlobals genesis epochInfoAc = Globals { .. , maxLovelaceSupply =
-//!   sgMaxLovelaceSupply genesis`; ouroboros-consensus-cardano `0.26.0.3`
+//!   (cardano-ledger `cardano-ledger-shelley-1.20.0.1`, the version at the pinned `95b369053f`;
+//!   `Shelley/Genesis.hs` L774: `maxLovelaceSupply = sgMaxLovelaceSupply genesis` in
+//!   `mkShelleyGlobals`; ouroboros-consensus-cardano `0.26.0.3`
 //!   `Shelley/Ledger/Ledger.hs`: `shelleyLedgerGlobals :: !SL.Globals -- ^ Derived from
 //!   'shelleyLedgerGenesis'`). Every consumer reads it from there: `Rules/Rupd.hs`
-//!   `maxLL <- asks maxLovelaceSupply`, then `startStep .. maxsupply`, whose
-//!   `totalStake = circulation es maxSupply`. The ledger state a snapshot stores
+//!   L116 `maxLL <- asks maxLovelaceSupply`, L130 `startStep slotsPerEpoch b es maxsupply asc k`,
+//!   whose `PulsingReward.hs` L144 is `totalStake = circulation es maxSupply`. The ledger state a snapshot stores
 //!   (`ShelleyLedgerState`: tip, `NewEpochState`, transition) has no such field, and the
 //!   `ShelleyLedgerConfig` holding `Globals` is not part of it.
-//! * The reserves, by contrast, are ledger state: `circulation (EpochState acnt _ _ _) supply =
-//!   supply <-> casReserves acnt`. A snapshot restore decodes them as written
+//! * The reserves, by contrast, are ledger state (`PulsingReward.hs` L304-306):
+//!   `circulation (EpochState acnt _ _ _) supply = supply <-> casReserves acnt`. A snapshot restore decodes them as written
 //!   (ouroboros-consensus `5.4.0.1` `LedgerDB/V2.hs`: `initFromSnapshot` takes only the codec
 //!   config), so applying the configuration never resets them.
 //! * The Conway genesis (constitution, committee, DReps) enters the ledger only at the

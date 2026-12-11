@@ -153,9 +153,13 @@ fn a_haskell_import_runs_on_the_genesis_max_lovelace_supply() {
 /// The stronger form. A never-restarted twin and a ledger restarted from its snapshot run on
 /// through the reward pulser's freeze, its pulses and the boundary that completes and applies the
 /// reward update, and agree on everything the supply feeds: `rupd_monetary.total_stake`, `nesRu`,
-/// NonMyopic and the completed reward update. Restarted before the freeze (the restored ledger
-/// freezes the pulser itself) and in the middle of the pulses (the persisted freeze is right, the
-/// completion reads the supply again).
+/// NonMyopic and the completed reward update.
+///
+/// Restarted before the freeze (slot 240) the restored ledger freezes the pulser itself, so this
+/// case is the behavioural RED for the supply defect. Restarted in the middle of the pulses
+/// (slot 290) the persisted freeze, the pulser's position and the fold come from the snapshot,
+/// not from the supply: that case is a regression guard for the persisted pulser and its
+/// restore, which must keep agreeing with the twin once the supply is right.
 #[test]
 fn a_restarted_ledger_and_a_never_restarted_twin_agree_through_the_reward_update() {
     for supply in [SUPPLY_ABOVE_MAINNET, SUPPLY_BELOW_MAINNET] {
@@ -201,6 +205,15 @@ fn a_restarted_ledger_and_a_never_restarted_twin_agree_through_the_reward_update
                 twin.epochs.non_myopic,
                 NonMyopic::default(),
                 "{ctx}: control: NonMyopic recorded the pool"
+            );
+            // So that `None == None` cannot pass: both ledgers applied a reward update.
+            assert!(
+                twin.epochs.last_applied_rupd.is_some(),
+                "{ctx}: control: the twin applied a reward update"
+            );
+            assert!(
+                restored.epochs.last_applied_rupd.is_some(),
+                "{ctx}: the restored ledger applied a reward update"
             );
             assert_eq!(
                 restored.epochs.last_applied_rupd, twin.epochs.last_applied_rupd,
