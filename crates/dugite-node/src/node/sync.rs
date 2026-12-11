@@ -267,14 +267,37 @@ impl Node {
     /// era transitions (Byron→Shelley→...→Conway) with their respective
     /// slot durations.
     pub async fn current_wall_clock_slot(&self) -> Option<dugite_primitives::time::SlotNo> {
-        let genesis = self.shelley_genesis.as_ref()?;
+        match self.wall_clock_slot_for_tip_judgement().await {
+            super::WallClockSlot::At(slot) => Some(dugite_primitives::time::SlotNo(slot)),
+            super::WallClockSlot::PastHorizon | super::WallClockSlot::NoSystemStart => None,
+        }
+    }
+
+    /// The wall-clock slot, saying WHY there is none: no system start is
+    /// configured, or the wall clock is past the era history's horizon (or
+    /// before system start). The "at tip" judgement treats the two
+    /// differently: past the horizon the tip is too old (Haskell
+    /// `realDurationUntilTooOld` returns `Already` on `PastHorizon`), while
+    /// with no system start there is nothing to judge by.
+    pub(crate) async fn wall_clock_slot_for_tip_judgement(&self) -> super::WallClockSlot {
+        #[cfg(test)]
+        if let Some(slot) = self.wall_clock_slot_for_test {
+            return super::WallClockSlot::At(slot);
+        }
+        let Some(genesis) = self.shelley_genesis.as_ref() else {
+            return super::WallClockSlot::NoSystemStart;
+        };
+        let Ok(start) = chrono::DateTime::parse_from_rfc3339(&genesis.system_start) else {
+            return super::WallClockSlot::NoSystemStart;
+        };
         let system_start = dugite_primitives::time::SystemStart {
-            utc_time: chrono::DateTime::parse_from_rfc3339(&genesis.system_start)
-                .ok()?
-                .with_timezone(&chrono::Utc),
+            utc_time: start.with_timezone(&chrono::Utc),
         };
         let eh = self.era_history.read().await;
-        eh.wallclock_to_slot(chrono::Utc::now(), &system_start).ok()
+        match eh.wallclock_to_slot(chrono::Utc::now(), &system_start) {
+            Ok(slot) => super::WallClockSlot::At(slot.0),
+            Err(_) => super::WallClockSlot::PastHorizon,
+        }
     }
 
     /// Compute the POSIX wall-clock time (in ms) of an absolute slot.
@@ -443,10 +466,75 @@ impl Node {
     }
 
     async fn handle_ledger_rollback_boxed(&self, rollback_point: &Point) -> bool {
+        let tip_before = self.ledger_state.read().await.tip.point.clone();
+        // The generation before the rollback. The inner rollback's slow path runs the atomic
+        // revalidation (`Mempool::revalidate_atomically`), which ADVANCES the generation under
+        // the admission locks it holds (a submitter parked on them must not insert a tx the
+        // pass never saw). Between this read and the inner rollback's return the generation is
+        // advanced by that pass and by nothing else that runs:
+        //  * block apply (`observe_phase2_basis`) cannot run concurrently: it is reached only
+        //    through `post_block_apply_updates` and `Node::run`, which take `&mut self`, so
+        //    the borrow checker excludes it while this `&self` rollback runs. (The ledger
+        //    lock does NOT give this: the rollback drops it several times.)
+        //  * a NESTED rollback through the gap-bridge (`reject_stored*` ->
+        //    `rollback_ledger_logged`) is the one other advancer; it advances at most once,
+        //    after its own ledger move.
+        //  * the submit paths only read the generation.
+        // A future `&self` apply path would break this invariant in release builds, where the
+        // `debug_assert!` below is compiled out.
+        let generation_before = self.mempool.phase2_generation();
         let rolled_back = self.handle_rollback_inner(rollback_point).await;
+        let generation_after = self.mempool.phase2_generation();
+        // At most the one pass advance (the fast path runs no pass: none).
+        debug_assert!(
+            generation_after.wrapping_sub(generation_before) <= 1,
+            "only the rollback's own revalidation pass advances the generation during a rollback"
+        );
+        // EVERY rollback path that MOVES the ledger (the LedgerSeq fast path included)
+        // forgets the Phase-2 basis: the next applied block re-runs Phase-2 once for what is
+        // pooled. A rollback to the tip the ledger already has (a future-block rejection
+        // rolls back to the current tip, with no penalty for the peer) changes nothing the
+        // Phase-2 verdicts stand on, and must not cost a whole-pool re-run or refuse the
+        // validations in flight.
+        let tip_after = self.ledger_state.read().await.tip.point.clone();
+        if tip_after != tip_before {
+            let mut recorded = self
+                .mempool_phase2_basis
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            // The pass above already advanced the generation for this switch. Advancing again
+            // would spend a second of a submitter's `MAX_STALE_BASIS_RETRIES` on one event: a
+            // slow-path switch would then cost three advances (pass, forget, the next block's
+            // re-run) against three attempts, and an honest tx would be refused. The fast path
+            // ran no pass, so it advances here.
+            super::forget_phase2_basis(
+                &mut recorded,
+                &self.mempool,
+                generation_after == generation_before,
+            );
+            self.phase2_basis_forgotten_by_rollback
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         // The re-apply after a rollback can cross era transitions (#1238).
         self.reconcile_era_history_with_ledger().await;
+        // A rollback across a protocol-parameter change changes the mempool's capacity.
+        self.refresh_mempool_capacity().await;
         rolled_back
+    }
+
+    /// Set the mempool's capacity from the ledger's protocol parameters and era
+    /// (`computeMempoolCapacity`, which Haskell evaluates on every ledger state the mempool
+    /// syncs with). Called at startup and after every block applied and every rollback. The
+    /// era history and the ledger are read one after the other, never nested.
+    ///
+    /// Haskell computes it on the ledger state TICKED to the next slot; dugite reads the
+    /// ledger at its tip, so a parameter change that takes effect at an epoch boundary is seen
+    /// at the first block of the new epoch, not from the last slot of the old one.
+    pub(crate) async fn refresh_mempool_capacity(&self) {
+        let era = self.era_history.read().await.current_era();
+        let ls = self.ledger_state.read().await;
+        self.mempool
+            .update_capacity_from_params(&ls.epochs.protocol_params, era);
     }
 
     /// Bring the HFC era history up to the ledger: record every era the ledger
@@ -1443,28 +1531,18 @@ impl Node {
 
         // 3. Re-validate mempool transactions against the rolled-back ledger state.
         //
-        // `drain_all` clears the mempool completely (virtual UTxO set, dependency
-        // graph, claimed inputs) before we re-examine each pending tx against the
-        // rolled-back ledger.  After a rollback the UTxO set has changed, so a
-        // clean slate avoids stale virtual-UTxO entries from rolled-back txs
-        // corrupting the dependency graph.
-        //
-        // GOVERNANCE INVARIANT: use `validate_transaction_with_context` (not
-        // `validate_transaction`) so that vote transactions whose referenced
-        // `GovActionId` was rolled back (the proposal block was orphaned) are
-        // correctly evicted rather than re-admitted.  The previous bare
-        // `validate_transaction` call omitted the governance context, allowing
-        // stale votes to re-enter the mempool.  dugite-bp then forged those votes
-        // into the next block, which cardano-node correctly rejected with
-        // `ConwayGovFailure (GovActionsDoNotExist …)`.
-        //
-        // Mirrors the governance check in `apply_fetched_block` (below) and
-        // `post_block_apply_updates` (mod.rs), which already build `active_proposals`
-        // from the live ledger state for the same purpose.
-        let pending_txs = self.mempool.drain_all();
-        let pending_count = pending_txs.len();
+        // ATOMIC with respect to admission (`Mempool::revalidate_atomically`, which follows
+        // ouroboros-consensus release-5.4.0.1 `implSyncWithLedger`, `Mempool/Update.hs`
+        // L529-692, committing under the state lock at L651-681): the pool goes straight from
+        // its old set to the revalidated one. Draining it first and re-adding afterwards left
+        // it empty and open to submissions in between; those filled it to capacity and the
+        // re-add, which keeps every valid tx whatever the capacity, then took it past it, again
+        // on every slow-path rollback.
+        let pending_count = self.mempool.len();
         if pending_count > 0 {
-            let ledger = self.ledger_state.read().await;
+            // Owned, so the pass can run on the blocking pool.
+            let ledger = self.ledger_state.clone().read_owned().await;
+            let ledger_era = self.era_history.read().await.current_era();
             let current_slot = ledger.tip.point.slot().map(|s| s.0).unwrap_or(0);
             // Inject the live safe-zone horizon into the SlotConfig so the
             // post-rollback re-admission path also rejects past-horizon
@@ -1482,72 +1560,61 @@ impl Node {
                 }
                 sc
             };
-            let node_network = ledger.node_network;
-            let mut revalidated = 0usize;
-            let mut evicted = 0usize;
+            // A REAPPLY, as Haskell's revalidation is (`revalidateTxsFor'` calls `reapplyTxs`,
+            // ouroboros-consensus 5.4.0.1 `Mempool/Impl/Common.hs` L494; the ledger reapplies
+            // with `ValidateSuchThat (notElem lblStatic)`, cardano-ledger `Shelley/API/
+            // Mempool.hs` L313-318, and Plutus evaluation is `lblStatic`, `Alonzo/Rules/
+            // Utxos.hs` L180-182, L418): every state-dependent predicate, Phase-2 only when the
+            // Phase-2 basis changed across the rollback (the same rule the post-block sweep
+            // follows). The rolled-back ledger's basis is the one the pool stands on from here.
+            let rerun_phase2 = {
+                let mut recorded = self
+                    .mempool_phase2_basis
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                super::record_phase2_basis(&mut recorded, &ledger.epochs.protocol_params)
+            };
+            let pool = self.mempool.clone();
 
-            for tx in pending_txs {
-                let tx_size = tx.raw_cbor.as_ref().map(|b| b.len() as u64).unwrap_or(0);
-                // #996: the ONE shared ledger-derived context, identical to
-                // the one N2C admission and post-block revalidation use. This
-                // was a third hand-inlined copy ("to avoid a cross-module
-                // dependency on that private fn"), and copies drift: it was
-                // missing the VRF/deposit/treasury/epoch terms block-apply
-                // enforces. Roots come from the ROLLED-BACK ledger, so a
-                // proposal whose parent was undone is re-rejected rather than
-                // silently re-admitted; likewise a shrunken reward-account map
-                // re-evicts a now-oversized withdrawal.
-                let mut ctx = ledger.mempool_validation_context();
-                if let Some(net) = node_network {
-                    ctx = ctx.with_network(net);
-                }
-                // The MEMPOOL rule's own refusals, as on submission and on revalidation.
-                let refused = dugite_tx_admission::mempool_only_refusal(
-                    &tx,
-                    &ctx,
-                    ledger.epochs.protocol_params.protocol_version_major,
-                    &ledger.utxo.utxo_set,
+            // The capacity is recomputed from the rolled-back ledger in the same critical
+            // section. Every valid tx is kept whatever it is (`Mempool/Impl/Common.hs`
+            // L108-115); a tx rejected here leaves with its in-pool descendants. The pass runs
+            // on the blocking pool, so the admission locks it holds never occupy a runtime
+            // worker.
+            let pass = tokio::task::spawn_blocking(move || {
+                super::forge_snapshot::revalidate_pool_after_rollback(
+                    &pool,
+                    &ledger,
+                    ledger_era,
+                    current_slot,
+                    &slot_config,
+                    rerun_phase2,
                 )
-                .is_some();
-                if !refused
-                    && dugite_ledger::validation::validate_transaction_with_context(
-                        &tx,
-                        &ledger.utxo.utxo_set,
-                        &ledger.epochs.protocol_params,
-                        current_slot,
-                        tx_size,
-                        Some(&slot_config),
-                        ctx,
-                    )
-                    .is_ok()
-                {
-                    let hash = tx.hash;
-                    let size = tx.raw_cbor.as_ref().map(|b| b.len()).unwrap_or(0);
-                    let fee = tx.body.fee;
-                    let _ = self.mempool.add_tx_with_fee(hash, tx, size, fee);
-                    revalidated += 1;
-                } else {
-                    evicted += 1;
-                    debug!(
-                        tx_hash = %tx.hash.to_hex(),
-                        "Rollback re-validation: evicted mempool tx (failed gov/phase1 check)"
+            });
+            match pass.await {
+                Ok(_) => {
+                    let revalidated = self.mempool.len();
+                    let evicted = pending_count.saturating_sub(revalidated);
+                    info!(
+                        total = pending_count,
+                        revalidated,
+                        evicted,
+                        rerun_phase2,
+                        "Re-validated mempool txs after rollback"
                     );
                 }
+                Err(e) => match e.try_into_panic() {
+                    Ok(panic) => std::panic::resume_unwind(panic),
+                    // Only a runtime shutting down cancels a blocking task.
+                    Err(_) => warn!(
+                        total = pending_count,
+                        "Rollback re-validation of the mempool cancelled (shutdown)"
+                    ),
+                },
             }
-            // Every transaction above was validated in FULL (Phase-2 included) against the
-            // rolled-back ledger, so that ledger's basis is the one the mempool now stands on.
-            // Leaving the pre-rollback basis recorded would make a forward block that returns
-            // to it look "unchanged" over transactions admitted under the other.
-            let mut recorded = self
-                .mempool_phase2_basis
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            super::record_phase2_basis(&mut recorded, &ledger.epochs.protocol_params);
-            drop(recorded);
-            info!(
-                total = pending_count,
-                revalidated, evicted, "Re-validated mempool txs after rollback"
-            );
+            // The basis stays RECORDED above (its return value is `rerun_phase2` of this pass):
+            // `handle_ledger_rollback_boxed` forgets it AFTER this returns, this slow path
+            // included, so the next applied block's sweep re-runs Phase-2 once.
         }
 
         // 4. Notify peers
@@ -3116,7 +3183,7 @@ pub(crate) const FORECAST_PARK_TIMEOUT_BULK: std::time::Duration =
 /// Select the forecast-park no-progress timeout.
 ///
 /// `network_tip_slot` is the highest tip any peer has reported
-/// (`metrics.get_peer_tip()`, a monotonic max). When it leads our
+/// (`metrics.max_advertised_peer_tip_untrusted()`, a monotonic max). When it leads our
 /// `local_tip_slot` by more than a (per-era) `stability_window`, the local
 /// ledger is legitimately behind the network — bulk catch-up — and a header
 /// beyond the forecast horizon is normal apply lag, so we wait patiently
@@ -3530,7 +3597,7 @@ pub(crate) async fn forecast_park_with_window(
     // at the immutable tip, deadlocking the sync). Park and wait instead.
     gsm_snapshot_rx: Option<&watch::Receiver<crate::gsm::GsmSnapshot>>,
     // Highest tip slot reported by any peer (global monotonic max,
-    // `metrics.get_peer_tip()`). In **Praos** mode the GSM is always
+    // `metrics.max_advertised_peer_tip_untrusted()`). In **Praos** mode the GSM is always
     // `CaughtUp`, so `gsm_snapshot_rx` never marks bulk sync — yet a Praos
     // from-genesis resync IS bulk sync and legitimately lags the header tip by
     // far more than a stability window. We compare this against our local tip
@@ -3873,7 +3940,8 @@ impl Default for KnownPointsInputs {
 ///    LedgerDB immutable tip.
 /// 2. **Ledger tip** — current applied tip (if non-Origin and not already
 ///    covered by the immutable tip).
-/// 3. **Volatile recent points** — last `~k/2` blocks of the selected chain
+/// 3. **Volatile recent points** — Haskell's `mkOffsets` selection over the
+///    k window of the selected chain, down to the oldest rollback point
 ///    (skipped when `chain_diverged` to avoid offering orphan fork blocks).
 /// 4. **Deep historical anchors** — one point per older ImmutableDB chunk,
 ///    giving exponential-ish coverage back to genesis. Lets a peer recover
@@ -3902,7 +3970,8 @@ impl Default for KnownPointsInputs {
 /// Capped at `MAX_KNOWN_POINTS` to keep `MsgFindIntersect` under the Haskell
 /// peer's payload limit. Inputs beyond the cap are silently truncated; the
 /// caller is expected to size `volatile_chain_points` / `deep_historical`
-/// sensibly (typical: 10 + 8).
+/// sensibly (typical: at most 18 `mkOffsets` points for k = 2160, plus 8;
+/// the window points precede the deep anchors, so the anchors are cut first).
 pub(crate) fn build_known_points(inp: &KnownPointsInputs) -> Vec<Point> {
     let mut out: Vec<Point> = Vec::with_capacity(MAX_KNOWN_POINTS);
 
@@ -4036,10 +4105,6 @@ pub(crate) fn is_exempt_initial_agreed_rollback(
 /// Haskell ouroboros-network accepts up to ~32 points in the request payload;
 /// we cap conservatively below that.
 pub(crate) const MAX_KNOWN_POINTS: usize = 24;
-
-/// Default count of recent VolatileDB points requested for the known_points
-/// list (passed to `ChainDB::get_chain_points`).
-pub(crate) const VOLATILE_POINTS_DEPTH: usize = 10;
 
 /// Default count of deep historical anchors requested from older ImmutableDB
 /// chunks (passed to `ChainDB::get_immutable_historical_points`).
@@ -4263,12 +4328,37 @@ pub(crate) fn intersection_is_genesis_only(intersection: Option<&CodecPoint>) ->
 /// back to the pre-existing teardown+reconnect. Mirrors Haskell, whose
 /// typed-protocols codec rejects a next-phase message in StIntersect as a
 /// wire-state violation.
+///
+/// The client itself uses `read_intersect_reply_with_tip`; this form keeps
+/// the reply-classification tests short.
+#[cfg(test)]
 pub(crate) async fn read_intersect_reply(
     channel: &mut MuxChannel,
     peer_addr: SocketAddr,
     max_stale_discard: u32,
     metrics: &crate::metrics::NodeMetrics,
 ) -> Result<Option<CodecPoint>, anyhow::Error> {
+    read_intersect_reply_with_tip(channel, peer_addr, max_stale_discard, metrics)
+        .await
+        .map(|(point, _tip)| point)
+}
+
+/// The peer's tip as carried by `MsgIntersectFound` / `MsgIntersectNotFound`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IntersectReplyTip {
+    pub(crate) slot: u64,
+    pub(crate) hash: [u8; 32],
+    pub(crate) block_number: u64,
+}
+
+/// Read the reply to a `MsgFindIntersect` (see `read_intersect_reply` for the
+/// stale next-phase residue handling), also returning the peer's tip.
+pub(crate) async fn read_intersect_reply_with_tip(
+    channel: &mut MuxChannel,
+    peer_addr: SocketAddr,
+    max_stale_discard: u32,
+    metrics: &crate::metrics::NodeMetrics,
+) -> Result<(Option<CodecPoint>, IntersectReplyTip), anyhow::Error> {
     let mut discarded: u32 = 0;
     loop {
         let response = channel
@@ -4282,8 +4372,8 @@ pub(crate) async fn read_intersect_reply(
             ChainSyncMessage::MsgIntersectFound {
                 point,
                 tip_slot,
+                tip_hash,
                 tip_block_number,
-                ..
             } => {
                 let prim_point = from_codec_point(&point);
                 if discarded > 0 {
@@ -4294,15 +4384,11 @@ pub(crate) async fn read_intersect_reply(
                          residue (reused-mux)",
                     );
                 }
-                // Issue #904: record the peer's tip HERE, not only on
-                // RollForward. `should_skip_forge_for_catch_up` falls back to
-                // the wall clock while `peer_tip == 0`, which wedges a block
-                // producer restarted onto a stalled chain: it intersects fine
-                // but never receives a RollForward, because it is itself the
-                // node that would produce the next block. The intersection
-                // reply already carries the peer's tip, so there is no reason
-                // to keep guessing from the wall clock past this point.
-                metrics.update_peer_tip(tip_slot);
+                // The advertised tip feeds the `dugite_max_peer_tip_slot`
+                // gauge (display only; untrusted). It once also fed the forge
+                // gate (#904, then #1728); no forging or "at tip" decision
+                // reads it now.
+                metrics.record_advertised_peer_tip(tip_slot);
                 info!(
                     %peer_addr,
                     point = %prim_point,
@@ -4310,12 +4396,19 @@ pub(crate) async fn read_intersect_reply(
                     tip_block_number,
                     "ChainSync intersection found",
                 );
-                return Ok(Some(point));
+                return Ok((
+                    Some(point),
+                    IntersectReplyTip {
+                        slot: tip_slot,
+                        hash: tip_hash,
+                        block_number: tip_block_number,
+                    },
+                ));
             }
             ChainSyncMessage::MsgIntersectNotFound {
                 tip_slot,
+                tip_hash,
                 tip_block_number,
-                ..
             } => {
                 if discarded > 0 {
                     warn!(
@@ -4331,11 +4424,16 @@ pub(crate) async fn read_intersect_reply(
                     tip_block_number,
                     "ChainSync MsgIntersectNotFound",
                 );
-                // #904: NotFound carries the peer's tip too. We have no
-                // intersection yet, but we do now know where the peer is, and
-                // that beats the wall-clock fallback in the forge gate.
-                metrics.update_peer_tip(tip_slot);
-                return Ok(None);
+                // NotFound carries the peer's tip too (display only).
+                metrics.record_advertised_peer_tip(tip_slot);
+                return Ok((
+                    None,
+                    IntersectReplyTip {
+                        slot: tip_slot,
+                        hash: tip_hash,
+                        block_number: tip_block_number,
+                    },
+                ));
             }
             other => match classify_intersect_response(&other) {
                 IntersectOutcome::StaleNextPhase => {
@@ -4623,7 +4721,8 @@ async fn run_csj_jumper_loop(
 /// equivalent of Haskell's inherited `jTheirFragment` candidate (see
 /// [`JumperExit::StreamReintersect`]).
 ///
-/// Known points: selected tip → recent volatile points → immutable tip.
+/// Known points: selected tip → Haskell `mkOffsets` points over the k window
+/// (see `dugite_storage::chain_db::mk_offsets`) → immutable tip.
 /// A promoted peer served (or agreed to) our chain's headers, so a
 /// `MsgIntersectNotFound` here means it rolled back off our chain —
 /// disconnect.
@@ -4632,6 +4731,7 @@ async fn reintersect_promoted_peer(
     peer_addr: SocketAddr,
     chain_db: &Arc<RwLock<dugite_storage::ChainDB>>,
     peer_state: &crate::genesis_peer_state::PeerChainState,
+    security_param: u64,
     cancel: &CancellationToken,
 ) -> Result<Option<CodecPoint>> {
     let mut points: Vec<CodecPoint> = Vec::new();
@@ -4640,7 +4740,8 @@ async fn reintersect_promoted_peer(
         if let Some((slot, hash, _bn)) = db.get_tip_info() {
             points.push(CodecPoint::Specific(slot.0, *hash.as_bytes()));
         }
-        for p in db.get_chain_points(VOLATILE_POINTS_DEPTH) {
+        let window = db.intersection_window(security_param);
+        for p in dugite_storage::chain_db::select_intersection_points(&window, security_param) {
             if let Point::Specific(slot, hash) = p {
                 let cp = CodecPoint::Specific(slot.0, *hash.as_bytes());
                 if !points.contains(&cp) {
@@ -4850,17 +4951,23 @@ pub async fn chainsync_client_task(
     // (our local tip may be a freshly-forged block the peer hasn't seen).
 
     // Snapshot the storage layer in one read-lock acquisition.
-    let (chain_tip, volatile_chain_points, immutable_tip, deep_historical) = {
+    //
+    // The recent points are Haskell's `mkOffsets` selection over the current
+    // selection's k window (see `dugite_storage::chain_db::mk_offsets`), not a
+    // run of consecutive newest blocks: an intersection must be findable for
+    // any fork up to k deep (Client.hs L1056-1064).
+    let (chain_tip, intersection_window, volatile_chain_points, immutable_tip, deep_historical) = {
         let db = chain_db.read().await;
         let tip = db.get_tip().point;
-        let recent = db.get_chain_points(VOLATILE_POINTS_DEPTH);
+        let window = db.intersection_window(security_param);
+        let recent = dugite_storage::chain_db::select_intersection_points(&window, security_param);
         let imm = db.get_immutable_tip_point();
         let deep: Vec<Point> = db
             .get_immutable_historical_points(DEEP_HISTORICAL_DEPTH)
             .into_iter()
             .map(|(slot, hash)| Point::Specific(dugite_primitives::time::SlotNo(slot), hash))
             .collect();
-        (tip, recent, imm, deep)
+        (tip, window, recent, imm, deep)
     };
 
     let ledger_tip = ledger_state.read().await.tip.point.clone();
@@ -4904,6 +5011,12 @@ pub async fn chainsync_client_task(
     // always anchor on the ImmutableDB tip + deep historical samples so that a
     // peer behind our ledger tip but ahead of our immutable tip can still find
     // an intersection without us having to disconnect and retry.
+    // `build_known_points` orders the offer differently in this state (#927);
+    // the k-window check after the intersection applies only to the normal one.
+    let ledger_behind_immutable = immutable_tip
+        .as_ref()
+        .and_then(|p| p.slot())
+        .is_some_and(|s| s.0 > ledger_slot);
     let known_points = build_known_points(&KnownPointsInputs {
         ledger_tip: ledger_tip.clone(),
         volatile_chain_points,
@@ -4939,7 +5052,7 @@ pub async fn chainsync_client_task(
         peer_addr: SocketAddr,
         points: &[CodecPoint],
         metrics: &crate::metrics::NodeMetrics,
-    ) -> Result<Option<CodecPoint>, anyhow::Error> {
+    ) -> Result<(Option<CodecPoint>, IntersectReplyTip), anyhow::Error> {
         let find_msg = cs_encode(&ChainSyncMessage::MsgFindIntersect(
             points
                 .iter()
@@ -4976,12 +5089,13 @@ pub async fn chainsync_client_task(
         // residue at all is a bug or a misbehaving peer, and both are better
         // surfaced as a reconnect than absorbed silently.
         const MAX_STALE_INTERSECT_RESIDUE: u32 = 8;
-        read_intersect_reply(channel, peer_addr, MAX_STALE_INTERSECT_RESIDUE, metrics).await
+        read_intersect_reply_with_tip(channel, peer_addr, MAX_STALE_INTERSECT_RESIDUE, metrics)
+            .await
     }
 
     // Attempt 1: use the known_points we built above.
     let codec_points: Vec<CodecPoint> = known_points.iter().map(to_codec_point).collect();
-    let mut intersection =
+    let (mut intersection, mut peer_tip) =
         try_find_intersect(&mut channel, peer_addr, &codec_points, &metrics).await?;
 
     // Retry with progressively deeper ImmutableDB points if not found.
@@ -5013,9 +5127,10 @@ pub async fn chainsync_client_task(
             let mut retry_points = deep_points;
             retry_points.push(CodecPoint::Origin);
 
-            if let Some(found) =
-                try_find_intersect(&mut channel, peer_addr, &retry_points, &metrics).await?
-            {
+            let (found, tip) =
+                try_find_intersect(&mut channel, peer_addr, &retry_points, &metrics).await?;
+            peer_tip = tip;
+            if let Some(found) = found {
                 intersection = Some(found);
                 break;
             }
@@ -5027,6 +5142,63 @@ pub async fn chainsync_client_task(
                 "ChainSync no intersection after retries — peer shares no history \
                  above genesis with any offered point",
             );
+        }
+    }
+
+    // Fork deeper than our k window, found through one of dugite's deeper
+    // anchors.
+    //
+    // Haskell offers only the k window (Client.hs L1056-1064: "if an
+    // intersection is found for one of these points, it was an intersection
+    // within the last @k@ blocks of our current chain. If not, we could never
+    // switch to this candidate chain anyway"). A peer that shares none of those
+    // points answers `MsgIntersectNotFound`, and the client terminates with
+    // `ForkTooDeep` (L1079-1081, L2205-2211). dugite also offers the immutable
+    // tip and older ImmutableDB anchors (#552), so such a peer can intersect
+    // below the window instead. That is one of two cases:
+    //   * the peer's chain is a prefix of ours (its tip is on our chain): it is
+    //     behind us, and the #552 behaviour keeps following it;
+    //   * otherwise its chain forked below our oldest rollback point, which no
+    //     chain switch can reach: Haskell's `ForkTooDeep`, so end ChainSync the
+    //     same way as the genesis-only case below.
+    // The check applies only when the window was offered in the normal order
+    // (not in the `chain_diverged` / #927 states, which offer other anchors).
+    if let Some(CodecPoint::Specific(slot, hash)) = intersection.as_ref() {
+        let found = Point::Specific(
+            dugite_primitives::time::SlotNo(*slot),
+            dugite_primitives::hash::Hash32::from_bytes(*hash),
+        );
+        let in_window = intersection_window.contains(&found) || found == ledger_tip;
+        if !in_window && !chain_diverged && !ledger_behind_immutable {
+            let peer_tip_on_our_chain = chain_db
+                .read()
+                .await
+                .is_on_chain(&dugite_primitives::hash::Hash32::from_bytes(peer_tip.hash));
+            if !peer_tip_on_our_chain {
+                let oldest_rollback_point =
+                    intersection_window.last().cloned().unwrap_or(Point::Origin);
+                info!(
+                    %peer_addr,
+                    intersection = %found,
+                    %oldest_rollback_point,
+                    local_tip = %chain_tip,
+                    peer_tip_slot = peer_tip.slot,
+                    peer_tip_block_number = peer_tip.block_number,
+                    security_param,
+                    "ChainSync intersection is below our k window and the peer's tip is \
+                     not on our chain — fork deeper than k, ending ChainSync, demoting \
+                     for backoff (Haskell ForkTooDeep)"
+                );
+                return Err(anyhow::Error::new(
+                    super::connection_lifecycle::PeerUnsuitable {
+                        reason: format!(
+                            "peer {peer_addr} ChainSync fork deeper than k={security_param} \
+                             (intersection {found} below oldest rollback point \
+                             {oldest_rollback_point})"
+                        ),
+                    },
+                ));
+            }
         }
     }
 
@@ -5249,6 +5421,7 @@ pub async fn chainsync_client_task(
                     peer_addr,
                     &chain_db,
                     &peer_state,
+                    security_param,
                     &cancel,
                 )
                 .await?;
@@ -5702,7 +5875,7 @@ pub async fn chainsync_client_task(
                                 // detect Praos bulk sync (behind the network) and
                                 // use the patient timeout, so a transient apply
                                 // stall does not churn the whole peer set.
-                                metrics.get_peer_tip(),
+                                metrics.max_advertised_peer_tip_untrusted(),
                                 // Byron headers are bounded by 2k slots (Haskell's Byron
                                 // forecast); every other era by 3k/f.
                                 is_byron_wrapped_header(&header).then_some(security_param),
@@ -5831,7 +6004,7 @@ pub async fn chainsync_client_task(
                             entry.tip_slot = tip_slot;
                             entry.tip_hash = tip_hash;
                             entry.tip_block_number = tip_block_number;
-                            metrics.update_peer_tip(tip_slot);
+                            metrics.record_advertised_peer_tip(tip_slot);
                             if let Some(ph) = new_pending {
                                 entry.pending_headers.push(ph);
                             }
@@ -6324,7 +6497,7 @@ pub async fn chainsync_client_task(
 
                         // Remove headers after the rollback point and read the
                         // post-trim length so refill can be hysteresis-gated.
-                        metrics.update_peer_tip(tip_slot);
+                        metrics.record_advertised_peer_tip(tip_slot);
                         let pending_count = {
                             let mut chains = candidate_chains.write().await;
                             if let Some(entry) = chains.get_mut(&peer_addr) {
@@ -7345,6 +7518,97 @@ mod chainsync_task_tests {
         "127.0.0.1:3001".parse().unwrap()
     }
 
+    /// The CSJ promoted-peer re-intersection offers the selected tip, then
+    /// Haskell's `mkOffsets` points over the k window, then the immutable tip.
+    /// The expected offsets are built from the quoted formula
+    /// (`[0] ++ takeWhile (< l) [fib n | n <- [2 ..]] ++ [l]`, ouroboros-consensus
+    /// 5.4.0.1 `MiniProtocol/ChainSync/Client.hs` L2045-2049), not from
+    /// `mk_offsets`.
+    #[tokio::test]
+    async fn csj_reintersect_offers_the_mkoffsets_window() {
+        use dugite_network::{Direction, MuxChannel};
+        use dugite_primitives::hash::Hash32;
+        use dugite_primitives::time::{BlockNo, SlotNo};
+        type Bytes = tokio_util::bytes::Bytes;
+        let h = |n: u64| {
+            let mut b = [0u8; 32];
+            b[24..].copy_from_slice(&n.to_be_bytes());
+            Hash32::from_bytes(b)
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = dugite_storage::ChainDB::open(dir.path()).unwrap();
+        let imm: Vec<Hash32> = (1..=10).map(h).collect();
+        let batch: Vec<(SlotNo, &Hash32, BlockNo, &[u8], bool)> = imm
+            .iter()
+            .enumerate()
+            .map(|(i, hh)| {
+                let n = i as u64 + 1;
+                (SlotNo(n), hh, BlockNo(n), b"imm".as_ref(), false)
+            })
+            .collect();
+        db.put_blocks_batch(&batch).unwrap();
+        for n in 11..=100u64 {
+            db.add_block(h(n), SlotNo(n), BlockNo(n), h(n - 1), vec![0])
+                .unwrap();
+        }
+        let chain_db = Arc::new(RwLock::new(db));
+
+        let (egress_tx, mut egress_rx) = tokio::sync::mpsc::channel::<(u16, Direction, Bytes)>(8);
+        let (ingress_tx, ingress_rx) = tokio::sync::mpsc::channel::<Bytes>(8);
+        ingress_tx
+            .try_send(Bytes::from(cs_encode(
+                &ChainSyncMessage::MsgIntersectFound {
+                    point: CodecPoint::Specific(60, *h(60).as_bytes()),
+                    tip_slot: 120,
+                    tip_hash: [9; 32],
+                    tip_block_number: 120,
+                },
+            )))
+            .unwrap();
+        let mut channel = MuxChannel::new(
+            2,
+            Direction::InitiatorDir,
+            egress_tx,
+            ingress_rx,
+            65_536,
+            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        );
+        let peer_state = crate::genesis_peer_state::PeerStateRegistry::new()
+            .register(test_addr(), crate::genesis_peer_state::FragAnchor::Origin);
+        let found = reintersect_promoted_peer(
+            &mut channel,
+            test_addr(),
+            &chain_db,
+            &peer_state,
+            40,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(found, Some(CodecPoint::Specific(60, *h(60).as_bytes())));
+
+        let (_, _, frame) = egress_rx.recv().await.unwrap();
+        let ChainSyncMessage::MsgFindIntersect(offered) = cs_decode(&frame).unwrap() else {
+            panic!("expected MsgFindIntersect");
+        };
+        // 90 volatile blocks (> k = 40), so l = 40.
+        let l = 40u64;
+        let mut fibs = vec![0u64, 1];
+        while *fibs.last().unwrap() < l {
+            let n = fibs.len();
+            fibs.push(fibs[n - 1] + fibs[n - 2]);
+        }
+        let mut offsets = vec![0u64];
+        offsets.extend(fibs.iter().skip(2).copied().take_while(|f| *f < l));
+        offsets.push(l);
+        let mut expected: Vec<CodecPoint> = offsets
+            .iter()
+            .map(|o| CodecPoint::Specific(100 - o, *h(100 - o).as_bytes()))
+            .collect();
+        expected.push(CodecPoint::Specific(10, *h(10).as_bytes()));
+        assert_eq!(offered, expected);
+    }
+
     fn enc(msg: &ChainSyncMessage) -> Vec<u8> {
         cs_encode(msg)
     }
@@ -7589,26 +7853,17 @@ mod chainsync_task_tests {
         );
     }
 
-    /// Issue #904 — the intersection reply must seed `max_peer_tip_slot`.
-    ///
-    /// `should_skip_forge_for_catch_up` treats `peer_tip == 0` as "no peer has
-    /// reported yet" and falls back to comparing our tip against the WALL
-    /// CLOCK. That fallback is only sound before the first ChainSync round.
-    ///
-    /// A block producer restarted onto a stalled chain (devnet, or any network
-    /// whose forgers are all down) reaches an intersection but then receives no
-    /// RollForward — nothing is producing blocks, because this node is what
-    /// would produce them. Pre-fix, `peer_tip` stayed 0, the gate compared
-    /// wall-clock against a static tip, concluded it was hundreds of slots
-    /// behind, and silently skipped every leadership check forever. The chain
-    /// never recovered.
-    ///
-    /// `MsgIntersectFound` carries the peer's tip. Once we have it, it is
-    /// strictly better information than the wall clock and must be recorded.
+    /// The intersection reply records the peer's advertised tip in
+    /// `max_peer_tip_slot` (the `dugite_max_peer_tip_slot` gauge, display
+    /// only: no forging or "at tip" decision reads it).
     #[tokio::test]
     async fn read_intersect_reply_seeds_peer_tip_from_intersection() {
         let metrics = crate::metrics::NodeMetrics::new();
-        assert_eq!(metrics.get_peer_tip(), 0, "precondition: no peer tip yet");
+        assert_eq!(
+            metrics.max_advertised_peer_tip_untrusted(),
+            0,
+            "precondition: no peer tip yet"
+        );
 
         let found = enc(&ChainSyncMessage::MsgIntersectFound {
             point: CodecPoint::Origin,
@@ -7623,9 +7878,9 @@ mod chainsync_task_tests {
             "expected IntersectFound, got {res:?}"
         );
         assert_eq!(
-            metrics.get_peer_tip(),
+            metrics.max_advertised_peer_tip_untrusted(),
             65,
-            "IntersectFound.tip_slot must seed max_peer_tip_slot (#904)"
+            "IntersectFound.tip_slot must seed max_peer_tip_slot"
         );
 
         // IntersectNotFound also carries the peer's tip — record it too, and
@@ -7641,7 +7896,7 @@ mod chainsync_task_tests {
             Ok(None)
         ));
         assert_eq!(
-            metrics.get_peer_tip(),
+            metrics.max_advertised_peer_tip_untrusted(),
             90,
             "IntersectNotFound must seed it too"
         );
@@ -7655,32 +7910,53 @@ mod chainsync_task_tests {
         });
         let mut ch = preload_chainsync_channel(vec![older]);
         let _ = read_intersect_reply(&mut ch, test_addr(), 16, &metrics).await;
-        assert_eq!(metrics.get_peer_tip(), 90, "peer tip must stay monotonic");
+        assert_eq!(
+            metrics.max_advertised_peer_tip_untrusted(),
+            90,
+            "peer tip must stay monotonic"
+        );
     }
 
-    /// Issue #904 — the wedge itself, at the pure-gate level.
+    /// Issue #904 — a block producer restarted onto a stalled chain, at the
+    /// pure-gate level, now judged as Haskell judges it: by its OWN tip
+    /// against the wall clock, with no peer tip.
     ///
-    /// Restarted BP: our tip is slot 65, the peer's tip is ALSO 65 (the chain
-    /// is stalled and we are exactly at it), but the wall clock has run on to
-    /// 817 because ~12 minutes of real time passed while we were down.
+    /// Our tip is slot 65 and nothing else forges. Inside the forecast range
+    /// (`wall < 65 + 1 + 3k/f`) the node must check leadership: it is what
+    /// would produce the next block. Past it, Haskell's forge loop leaves at
+    /// `TraceNoLedgerView` (`NodeKernel/Forge.hs:343-351`), and so does ours;
+    /// #904's own numbers (wall clock 817, 752 slots on) are past it, where
+    /// `try_forge_block_at`'s `TraceNoLedgerView` step refused them before this
+    /// gate changed too.
     #[test]
     fn forge_gate_does_not_wedge_when_at_a_stalled_chain_tip() {
         use crate::node::should_skip_forge_for_catch_up;
         let stability_window = 240; // ceil(3k/f) for devnet k=40 f=0.5
-        let tip_slot = 65;
-        let wall_clock = 817;
+        let tip_slot = Some(65);
 
-        // Pre-fix: peer_tip never populated -> wall-clock fallback -> wedge.
-        assert!(
-            should_skip_forge_for_catch_up(tip_slot, 0, wall_clock, stability_window),
-            "documents the pre-fix behaviour: with no peer tip the gate skips"
-        );
-
-        // Post-fix: the intersection told us the peer is at 65, same as us.
-        assert!(
-            !should_skip_forge_for_catch_up(tip_slot, 65, wall_clock, stability_window),
-            "with the peer tip known and equal to ours we are AT the tip and must forge (#904)"
-        );
+        // The devnet round's 90 s stop: well inside the range.
+        assert!(!should_skip_forge_for_catch_up(
+            tip_slot,
+            65 + 150,
+            stability_window
+        ));
+        // Last forecastable slot: 65 + 240 (maxFor = 65 + 1 + 240, exclusive).
+        assert!(!should_skip_forge_for_catch_up(
+            tip_slot,
+            65 + 240,
+            stability_window
+        ));
+        // First slot without a ledger view.
+        assert!(should_skip_forge_for_catch_up(
+            tip_slot,
+            65 + 241,
+            stability_window
+        ));
+        assert!(should_skip_forge_for_catch_up(
+            tip_slot,
+            817,
+            stability_window
+        ));
     }
 
     /// A clean connection (only the intersect reply) is byte-identical behavior.
@@ -8472,7 +8748,10 @@ mod chainsync_task_tests {
         let ledger_tip = Point::Specific(SlotNo(200 + 14 * 200), ledger_tip_hash);
 
         // Snapshot the same fields chainsync_client_task uses.
-        let volatile_chain_points = chain_db.get_chain_points(VOLATILE_POINTS_DEPTH);
+        let volatile_chain_points = dugite_storage::chain_db::select_intersection_points(
+            &chain_db.intersection_window(2160),
+            2160,
+        );
         let immutable_tip = chain_db.get_immutable_tip_point();
         assert!(
             immutable_tip.is_some(),

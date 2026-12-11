@@ -1113,8 +1113,8 @@ pub struct NodeArgs {
     pub liveness_threshold_secs: u64,
     /// Maximum number of transactions in the mempool
     pub mempool_max_tx: usize,
-    /// Maximum mempool size in bytes
-    pub mempool_max_bytes: usize,
+    /// `MempoolCapacityBytesOverride`: `None` is 2 blocks' worth (Haskell's default)
+    pub mempool_max_bytes: Option<u32>,
     /// Maximum snapshots to retain on disk
     pub snapshot_max_retained: usize,
     /// Minimum blocks between bulk-sync snapshots
@@ -1372,6 +1372,10 @@ pub struct Node {
     /// header validation only.
     #[cfg(test)]
     skip_block_no_check_for_test: bool,
+    /// Test hook: the wall-clock slot the node sees (`current_wall_clock_slot`
+    /// and the block-apply "at tip" judgement), instead of the real clock.
+    #[cfg(test)]
+    pub(crate) wall_clock_slot_for_test: Option<u64>,
     /// Receiver for KeepAlive RTT measurements from connected peers.
     /// The main run loop uses these to update PeerManager EWMA and RTT gauges.
     keepalive_rtt_rx: Option<mpsc::Receiver<(SocketAddr, f64)>>,
@@ -1529,7 +1533,7 @@ pub struct Node {
 
     /// The protocol version and cost models the mempool's Phase-2 results were last
     /// validated under, recorded at EVERY applied block (whatever the mempool holds) and
-    /// after every rollback revalidation (`record_phase2_basis`).
+    /// FORGOTTEN (`None`) after every rollback (`forget_phase2_basis`).
     ///
     /// Mempool revalidation skips Phase-2 on an unchanged basis, as Haskell does: its
     /// `reapplyValidatedTx` (`Shelley/API/Mempool.hs:420-438`) runs a full `ValidateAll` only
@@ -1544,6 +1548,11 @@ pub struct Node {
     /// admitted before any basis was recorded carry no proof of what they were evaluated
     /// under.
     mempool_phase2_basis: std::sync::Mutex<Option<dugite_ledger::validation::Phase2Basis>>,
+
+    /// Set when a rollback that moved the ledger forgot `mempool_phase2_basis`, cleared by the
+    /// next applied block: that block's Phase-2 re-run is the rollback's, not a protocol-version
+    /// or cost-model change, and is logged as such.
+    phase2_basis_forgotten_by_rollback: std::sync::atomic::AtomicBool,
 
     /// Wall-clock of the last `sync_volatile_wal()` call.  Used by
     /// `process_forward_blocks` to bound the in-catch-up WAL loss window by
@@ -1717,6 +1726,42 @@ pub(crate) fn should_build_overlay_context(
 // ─── Node impl: new() ────────────────────────────────────────────────────────
 
 impl Node {
+    /// The node's transaction validator, the one N2C LocalTxSubmission, N2N TxSubmission2 and
+    /// the RPC submit share: Phase-1 + Phase-2 against the live ledger, with the live mempool,
+    /// whose Phase-2 generation is the validator's admission stamp (read before each
+    /// validation, so an insert after a basis change is refused rather than kept stale).
+    pub(crate) fn ledger_tx_validator(&self) -> serve::LedgerTxValidator {
+        let slot_config = self
+            .shelley_genesis
+            .as_ref()
+            .map(|g| {
+                let ste = epoch::shelley_transition_epoch_for_magic(self.network_magic);
+                g.slot_config(ste, self.byron_epoch_length, self.byron_slot_duration_ms)
+            })
+            .unwrap_or(dugite_ledger::plutus::SlotConfig {
+                zero_time: 0,
+                zero_slot: 0,
+                slot_length: 1000,
+                // Per-tx horizon is plumbed in `LedgerTxValidator::validate`
+                // before each `evaluate_plutus_scripts` call from the live
+                // EraHistory; this fallback SlotConfig is only used when
+                // shelley_genesis is None (very early boot) where no Plutus
+                // tx can be admitted yet.
+                safe_zone_horizon_slot: None,
+            });
+        serve::LedgerTxValidator {
+            ledger: self.ledger_state.clone(),
+            slot_config,
+            metrics: self.metrics.clone(),
+            mempool: Some(self.mempool.clone()),
+            network: crate::genesis::ledger_network_id(
+                self.shelley_genesis.as_ref(),
+                self.network_magic,
+            ),
+            era_history: self.era_history.clone(),
+        }
+    }
+
     /// Give a restored snapshot's registered pools that hold no deposit entry
     /// their true deposit, from the Shelley genesis (staking pools after the
     /// `extraConfig` fold, and `protocolParams.poolDeposit`).
@@ -1817,12 +1862,12 @@ impl Node {
         let mut protocol_params = ProtocolParameters::mainnet_defaults();
 
         // Load Byron genesis if configured — done early so we can read the
-        // security parameter k before opening ChainDB.
+        // Byron k, which fixes the ImmutableDB chunk size, before opening ChainDB.
         let config_dir = args.config_dir.clone();
         let mut byron_epoch_length: u64 = 0; // 0 = use mainnet defaults (mainnet)
         let mut byron_slot_duration_ms: u64 = 20_000; // default 20s, overridden by genesis
         let mut byron_genesis_file_hash: Option<dugite_primitives::hash::Hash32> = None;
-        let mut security_param_k: usize = dugite_storage::chain_db::DEFAULT_SECURITY_PARAM_K;
+        let mut byron_k: usize = dugite_storage::chain_db::DEFAULT_SECURITY_PARAM_K;
         // #1084: keep the parsed genesis around (not just its derived UTxO
         // list) so `init_fresh_ledger` can seed Byron's UPI/DI state from it.
         let mut byron_genesis_loaded: Option<ByronGenesis> = None;
@@ -1833,7 +1878,7 @@ impl Node {
                     Ok((genesis, hash)) => {
                         let utxos = genesis.initial_utxos();
                         let k = genesis.security_param();
-                        security_param_k = k as usize;
+                        byron_k = k as usize;
                         byron_epoch_length = 10 * k;
                         byron_slot_duration_ms = genesis.slot_duration_ms();
                         info!(
@@ -1892,26 +1937,6 @@ impl Node {
             }
         }
 
-        // Open ChainDB with the security parameter k from Byron genesis, which
-        // is also what fixes the ImmutableDB chunk size (`10 * k`). No era
-        // information is needed or wanted here: cardano-node derives the chunk
-        // size from Byron genesis once and holds it for every era (#1081).
-        let opened_chain_db = ChainDB::open_with_config(
-            &args.database_path,
-            &args.storage_config.immutable,
-            security_param_k,
-        )?;
-
-        // Captured before the `Arc<RwLock<_>>` wrap below, because the ledger-snapshot
-        // decision further down needs it and cannot `blocking_read()` a tokio lock
-        // from inside the runtime.
-        //
-        // With nothing flushed to the ImmutableDB, only a k-deep snapshot is a
-        // start point (#1057); see the start-point choice below.
-        let immutable_db_is_empty = opened_chain_db.get_immutable_tip_point().is_none();
-
-        let chain_db = Arc::new(RwLock::new(opened_chain_db));
-
         // Load Shelley genesis if configured (with hash for nonce initialization)
         let (shelley_genesis, shelley_genesis_hash) =
             if let Some(ref genesis_path) = args.config.shelley_genesis_file {
@@ -1952,6 +1977,39 @@ impl Node {
             } else {
                 (None, None)
             };
+
+        // The ChainDB's rollback window (the k its flush keeps volatile and its
+        // fork switch may roll back) is consensus's k: the Shelley genesis
+        // `securityParam`, or Praos's default without one, exactly as
+        // `OuroborosPraos` is built below. Haskell's ChainDB has one k, the
+        // consensus config's (`configSecurityParam cdbTopLevelConfig`,
+        // ouroboros-consensus 5.4.0.1 `ChainDB/Impl/Query.hs` L185). Reading it
+        // from the Byron genesis kept the last Byron-k blocks volatile instead,
+        // and no Byron genesis meant 2160.
+        //
+        // The ImmutableDB chunk size is a different thing: it is fixed by the
+        // Byron genesis (`10 * k`) once, for every era, as cardano-node derives
+        // it (#1081), so it keeps the Byron k.
+        let chain_db_k = shelley_genesis
+            .as_ref()
+            .map(|g| g.security_param)
+            .unwrap_or(dugite_consensus::praos::SECURITY_PARAM);
+        let opened_chain_db = ChainDB::open_with_chunk_size(
+            &args.database_path,
+            &args.storage_config.immutable,
+            chain_db_k as usize,
+            dugite_storage::chain_db::immutable_chunk_size(byron_k),
+        )?;
+
+        // Captured before the `Arc<RwLock<_>>` wrap below, because the ledger-snapshot
+        // decision further down needs it and cannot `blocking_read()` a tokio lock
+        // from inside the runtime.
+        //
+        // With nothing flushed to the ImmutableDB, only a k-deep snapshot is a
+        // start point (#1057); see the start-point choice below.
+        let immutable_db_is_empty = opened_chain_db.get_immutable_tip_point().is_none();
+
+        let chain_db = Arc::new(RwLock::new(opened_chain_db));
 
         // Load Alonzo genesis if configured (with hash validation)
         let mut alonzo_genesis_file_hash: Option<dugite_primitives::hash::Hash32> = None;
@@ -2189,6 +2247,33 @@ impl Node {
             warn!(error = %e, "Failed to write the database marker");
         }
 
+        // The Conway genesis the ledger keeps for its era-transition rules.
+        let conway_genesis_init = {
+            let has_data = conway_committee_threshold.is_some()
+                || !conway_committee_members.is_empty()
+                || !conway_initial_dreps.is_empty()
+                || conway_v3_cost_model.is_some();
+            has_data.then(|| dugite_ledger::eras::ConwayGenesisInit {
+                initial_dreps: conway_initial_dreps.clone(),
+                committee_members: conway_committee_members.clone(),
+                committee_threshold: conway_committee_threshold,
+                constitution: conway_constitution.clone(),
+                plutus_v3_cost_model: conway_v3_cost_model.clone(),
+            })
+        };
+        // Every genesis- and config-derived term the ledger keeps outside its snapshot, built
+        // once and applied by `LedgerState::apply_genesis_config` on every path that produces
+        // a running ledger: the Haskell import, the snapshot restore and the genesis start.
+        let genesis_config = Self::build_genesis_config(
+            shelley_genesis.as_ref(),
+            shelley_genesis_hash,
+            network_magic,
+            byron_epoch_length,
+            byron_slot_duration_ms,
+            conway_genesis_init,
+            args.config.hard_fork_triggers(),
+        );
+
         // ── Haskell ledger snapshot import (from Mithril ancillary) ─��──────
         //
         // After `mithril-import --ancillary`, the decoded Haskell ExtLedgerState
@@ -2222,11 +2307,7 @@ impl Node {
                     &snapshot_dir,
                     &snapshot_path,
                     &protocol_params,
-                    shelley_genesis.as_ref(),
-                    shelley_genesis_hash,
-                    network_magic,
-                    byron_epoch_length,
-                    byron_slot_duration_ms,
+                    &genesis_config,
                 ) {
                     Ok(()) => {
                         info!("Haskell ledger import complete; native snapshot saved");
@@ -2383,10 +2464,8 @@ impl Node {
             && store_schema_current
             && !store_missing
             && pairing == start_point::StorePairing::NotNeeded;
-        let start_k = shelley_genesis
-            .as_ref()
-            .map(|g| g.security_param)
-            .unwrap_or(security_param_k as u64);
+        // A start point is k deep below the ChainDB tip: the ChainDB's k.
+        let start_k = chain_db_k;
         // Snapshots that are not start points, logged once the start point is
         // known (`start_point::log_passed_over`).
         let mut passed_over: Vec<start_point::PassedOver> = Vec::new();
@@ -2444,10 +2523,7 @@ impl Node {
             Self::apply_genesis_config_to_loaded_snapshot(
                 state,
                 shelley_genesis.as_ref(),
-                shelley_genesis_hash,
-                network_magic,
-                byron_epoch_length,
-                byron_slot_duration_ms,
+                &genesis_config,
             );
         };
         let mut started: Option<LedgerState> = None;
@@ -2593,13 +2669,9 @@ impl Node {
                     &protocol_params,
                     &genesis_prev_protocol_params,
                     shelley_genesis.as_ref(),
-                    shelley_genesis_hash,
+                    &genesis_config,
                     &byron_genesis_utxos,
                     byron_genesis_loaded.as_ref(),
-                    network_magic,
-                    byron_epoch_length,
-                    byron_slot_duration_ms,
-                    &args.config.hard_fork_triggers(),
                 )
             }
         };
@@ -2622,22 +2694,10 @@ impl Node {
 
         seed_conway_genesis_dreps(&mut ledger, &conway_initial_dreps);
 
-        // Store Conway genesis init data on ledger for era-transition rules.
-        {
-            let has_data = conway_committee_threshold.is_some()
-                || !conway_committee_members.is_empty()
-                || !conway_initial_dreps.is_empty()
-                || conway_v3_cost_model.is_some();
-            if has_data {
-                ledger.conway_genesis_init = Some(dugite_ledger::eras::ConwayGenesisInit {
-                    initial_dreps: conway_initial_dreps,
-                    committee_members: conway_committee_members,
-                    committee_threshold: conway_committee_threshold,
-                    constitution: ledger.gov.governance.constitution.clone(),
-                    plutus_v3_cost_model: conway_v3_cost_model.clone(),
-                });
-            }
-        }
+        // The Conway genesis init data for the era-transition rules (and the
+        // `TestXHardForkAtEpoch` triggers, which are config too) were applied with the rest of
+        // the genesis configuration, on whichever path built this ledger.
+        debug_assert!(ledger.genesis_config().is_some());
 
         // Safety net: a Conway-era ledger snapshot taken before the V3 cost-model
         // seeding fix (or any Conway snapshot whose `cost_models.plutus_v3` is
@@ -2965,9 +3025,6 @@ impl Node {
         let snapshot_has_tip = ledger.tip.point != dugite_primitives::block::Point::Origin;
         let snapshot_era_starts = ledger.era_starts.clone();
         let snapshot_epoch = ledger.epoch.0;
-        // `TestXHardForkAtEpoch` triggers are config: re-applied on every start,
-        // never part of a snapshot.
-        ledger.set_hard_fork_triggers(args.config.hard_fork_triggers());
         let snapshot_opcert_counters = if ledger.consensus.opcert_counters.is_empty() {
             None
         } else {
@@ -3123,9 +3180,11 @@ impl Node {
 
         let mempool = Arc::new(Mempool::new(MempoolConfig {
             max_transactions: args.mempool_max_tx,
-            max_bytes: args.mempool_max_bytes,
             ..MempoolConfig::default()
         }));
+        // `--mempool-max-bytes` is cardano-node's `MempoolCapacityBytesOverride`; the capacity
+        // itself is set from the ledger's protocol parameters (`refresh_mempool_capacity`).
+        mempool.set_capacity_override(args.mempool_max_bytes);
 
         let socket_path = args.socket_path.clone();
         let listen_addr: std::net::SocketAddr =
@@ -3648,6 +3707,8 @@ impl Node {
             stop_run_after_replay_for_test: false,
             #[cfg(test)]
             skip_block_no_check_for_test: false,
+            #[cfg(test)]
+            wall_clock_slot_for_test: None,
             keepalive_rtt_rx: None,
             query_handler,
             peer_manager: Arc::new(RwLock::new({
@@ -3728,6 +3789,7 @@ impl Node {
             },
             last_query_state_update: Instant::now(),
             mempool_phase2_basis: std::sync::Mutex::new(None),
+            phase2_basis_forgotten_by_rollback: std::sync::atomic::AtomicBool::new(false),
             last_volatile_wal_sync: Instant::now(),
             peer_intersection_established: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             ingestion_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -4072,7 +4134,19 @@ impl Node {
                              truncating it to the ledger tip and dropping the stored copies, \
                              which are fetched and validated again"
                         );
-                        db.remove_volatile_blocks_durable(&removed);
+                        if let Err(e) = db.remove_volatile_blocks_durable(&removed) {
+                            // Refused: the stored copies stay in the WAL. Take them
+                            // out of memory so they are not selected again; the
+                            // ledger replay validates anything that comes back.
+                            warn!(
+                                error = %e,
+                                "Could not durably drop the stored copies past the ledger tip; \
+                                 dropped from memory only"
+                            );
+                            for hash in &removed {
+                                db.remove_volatile_block(hash);
+                            }
+                        }
                     }
                     Err(e) => error!(
                         error = %e,
@@ -4131,12 +4205,10 @@ impl Node {
             self.metrics.set_mempool_max(self.mempool.capacity() as u64);
             self.metrics
                 .set_governance_snapshot(&governance_snapshot_from_ledger(&ls));
-            // Set slot/block from tip.  Do NOT pre-set sync_progress to 100%
-            // here — we have not heard from a peer yet, so the network tip
-            // is unknown.  `refresh_sync_progress` will produce 0% until
-            // the first `MsgRollForward`/`MsgRollBackward` populates
-            // `max_peer_tip_slot`; thereafter every block-apply path
-            // recomputes progress as `applied / peer_tip`.
+            // Set slot/block from tip.  Do NOT pre-set sync_progress to 100%:
+            // `update_sync_progress` computes it from the tip's wall-clock
+            // time against now (no peer tip takes part), here and on every
+            // block-apply path.
             if let Some(slot) = tip.point.slot() {
                 self.metrics.set_slot(slot.0);
                 self.metrics.set_block_number(tip.block_number.0);
@@ -4557,35 +4629,7 @@ impl Node {
         // exact same validator instance + slot config as N2C
         // LocalTxSubmission. SlotConfig is Copy and LedgerTxValidator is
         // Arc'd, so the N2C block captures by clone on the consume side.
-        let n2c_slot_config = self
-            .shelley_genesis
-            .as_ref()
-            .map(|g| {
-                let ste = epoch::shelley_transition_epoch_for_magic(self.network_magic);
-                g.slot_config(ste, self.byron_epoch_length, self.byron_slot_duration_ms)
-            })
-            .unwrap_or(dugite_ledger::plutus::SlotConfig {
-                zero_time: 0,
-                zero_slot: 0,
-                slot_length: 1000,
-                // Per-tx horizon is plumbed in `LedgerTxValidator::validate`
-                // before each `evaluate_plutus_scripts` call from the live
-                // EraHistory; this fallback SlotConfig is only used when
-                // shelley_genesis is None (very early boot) where no Plutus
-                // tx can be admitted yet.
-                safe_zone_horizon_slot: None,
-            });
-        let n2c_tx_validator = Arc::new(serve::LedgerTxValidator {
-            ledger: self.ledger_state.clone(),
-            slot_config: n2c_slot_config,
-            metrics: self.metrics.clone(),
-            mempool: Some(self.mempool.clone()),
-            network: crate::genesis::ledger_network_id(
-                self.shelley_genesis.as_ref(),
-                self.network_magic,
-            ),
-            era_history: self.era_history.clone(),
-        });
+        let (n2c_slot_config, n2c_tx_validator) = self.start_tx_admission().await;
 
         // Start N2C server on Unix socket.
         //
@@ -6106,36 +6150,8 @@ impl Node {
         // peers advertising invalid txs (is_valid tag mismatch, bad scripts,
         // fee violations) are rejected before they ever reach the mempool.
         // Fix for DoS class issue #522.
-        let n2n_slot_config = self
-            .shelley_genesis
-            .as_ref()
-            .map(|g| {
-                let ste = epoch::shelley_transition_epoch_for_magic(self.network_magic);
-                g.slot_config(ste, self.byron_epoch_length, self.byron_slot_duration_ms)
-            })
-            .unwrap_or(dugite_ledger::plutus::SlotConfig {
-                zero_time: 0,
-                zero_slot: 0,
-                slot_length: 1000,
-                // Per-tx horizon is plumbed in `LedgerTxValidator::validate`
-                // before each `evaluate_plutus_scripts` call from the live
-                // EraHistory; this fallback SlotConfig is only used when
-                // shelley_genesis is None (very early boot) where no Plutus
-                // tx can be admitted yet.
-                safe_zone_horizon_slot: None,
-            });
         let n2n_tx_validator: Arc<dyn dugite_network::TxValidator> =
-            Arc::new(serve::LedgerTxValidator {
-                ledger: self.ledger_state.clone(),
-                slot_config: n2n_slot_config,
-                metrics: self.metrics.clone(),
-                mempool: Some(self.mempool.clone()),
-                era_history: self.era_history.clone(),
-                network: crate::genesis::ledger_network_id(
-                    self.shelley_genesis.as_ref(),
-                    self.network_magic,
-                ),
-            });
+            Arc::new(self.ledger_tx_validator());
 
         let mut lifecycle = ConnectionLifecycleManager::new(
             self.network_magic,
@@ -7865,10 +7881,11 @@ impl Node {
     pub(crate) async fn flush_chain_db_for_shutdown(&self) {
         let retain = self.flush_lag_retain().await;
         let mut db = self.chain_db.write().await;
-        // `flush_all_to_immutable` is the k-deep flush from the ChainDB tip; the
-        // retain form keeps k blocks under the ledger tip instead.
+        // `flush_k_deep_on_shutdown` is the k-deep flush from the ChainDB tip, on
+        // the ChainDB's k, which is consensus's k (see `Node::new`); the retain
+        // form keeps k blocks under the ledger tip instead.
         let flushed = if retain <= self.consensus.security_param {
-            db.flush_all_to_immutable()
+            db.flush_k_deep_on_shutdown()
         } else {
             db.flush_to_immutable_batch_retain(retain, u64::MAX)
         };
@@ -7998,9 +8015,20 @@ impl Node {
             if let Err(e) = db.rollback_to_point(parent) {
                 error!(error = %e, "Discarding a stored block copy: volatile rollback to parent failed");
             }
-            // DURABLE removal: the WAL is rewritten, so the bad bytes do not
-            // come back under the honest hash after a restart.
-            db.remove_volatile_blocks_durable(&[bad_hash]);
+            // Durable removal: the WAL is rewritten, so the bad bytes do not
+            // come back under the honest hash after a restart. The rewrite can
+            // be refused (the flushed blocks could not be made durable in the
+            // ImmutableDB first); then the block is removed from memory only, so
+            // it is not selected again now, and may return after a restart.
+            if let Err(e) = db.remove_volatile_blocks_durable(&[bad_hash]) {
+                warn!(
+                    error = %e,
+                    hash = %bad_hash.to_hex(),
+                    "Discarding a stored block copy: the WAL rewrite was refused; the bad \
+                     bytes are removed from memory only and may return after a restart"
+                );
+                db.remove_volatile_block(&bad_hash);
+            }
         }
         self.rollback_ledger_logged(parent, "caller").await;
         let peer = match culprit {
@@ -9010,15 +9038,28 @@ impl Node {
         // tip, every write must be durable before the next so the producer
         // can adopt the chain head safely.
         //
-        // Same at-tip definition as `publish_ledger_view`: peer_tip == 0
-        // (no peer yet) OR local_tip + stability_window ≥ peer_tip.
-        let peer_tip = self.metrics.get_peer_tip();
+        // "At tip" is judged from this block's slot against the WALL CLOCK
+        // (`own_tip_is_current`): the wall-clock slot is inside the block's
+        // forecast range. It is computed once here and reused by the Phase-2
+        // deferral and ledger-view publish gates below, so all three switch
+        // together. It used to be judged against the highest tip slot any peer
+        // had advertised, an unvalidated and never-decreasing value through
+        // which one peer could hold a node in catch-up mode at the tip (no
+        // per-write fsync, Phase-2 deferred, ledger view unpublished).
         let local_tip = block_slot.0;
         let stability_window = dugite_consensus::stability_window_slots(
             self.consensus.security_param,
             self.consensus.active_slot_coeff,
         );
-        let at_tip = peer_tip == 0 || local_tip.saturating_add(stability_window) >= peer_tip;
+        let wall_clock_slot = self.wall_clock_slot_for_tip_judgement().await;
+        let own_tip_current = match wall_clock_slot {
+            WallClockSlot::At(wall) => own_tip_is_current(local_tip, Some(wall), stability_window),
+            WallClockSlot::PastHorizon => own_tip_is_current(local_tip, None, stability_window),
+            // No system start configured: nothing to judge the tip by. Keep the
+            // at-tip behaviour (durable writes, live ledger view).
+            WallClockSlot::NoSystemStart => true,
+        };
+        let at_tip = own_tip_current;
         let prev_at_tip = self
             .volatile_wal_sync_at_tip
             .load(std::sync::atomic::Ordering::Relaxed);
@@ -9034,7 +9075,7 @@ impl Node {
             info!(
                 at_tip,
                 local_tip,
-                peer_tip,
+                wall_clock_slot = ?wall_clock_slot,
                 stability_window,
                 "VolatileDB WAL mode switched (per-write fsync = at_tip)"
             );
@@ -9565,27 +9606,21 @@ impl Node {
         // Cross-block Phase-2 pooling gate (DUGITE_DEFER_PHASE2_WINDOW, default
         // OFF). Defer the Plutus drain ONLY during catch-up (`!at_tip`) under
         // ValidateAll: at-tip we keep the exact synchronous path so served/forged
-        // tips carry zero deferral. `at_tip` here uses the same predicate as the
-        // publish gate below (peer_tip==0 ⇒ no peer yet ⇒ treat as at-tip).
+        // tips carry zero deferral. `at_tip` here is the same wall-clock
+        // judgement of the block's slot as the WAL switch above and the publish
+        // gate below (`own_tip_current`); no peer-advertised tip can move it.
         //
         // **Fork-in-window is structurally impossible under this gate.** Deferral
-        // engages only when `peer_tip − block_slot > stability_window = ⌈3k/f⌉`
-        // slots (≈129 600 = 36 h on mainnet/preview). Ouroboros k-finality bounds
-        // ANY fork rollback to ≤ k blocks ≈ k/f slots. A deferred block therefore
-        // sits ~3k blocks deep — 3× beyond the deepest reachable fork — so no fork
-        // can ever roll back a block whose Plutus is still pending. The window is
+        // engages only when `wall_clock_slot − block_slot > stability_window =
+        // ⌈3k/f⌉` slots (≈129 600 = 36 h on mainnet/preview). The chain-growth
+        // property puts at least k blocks of the honest chain in any 3k/f slots,
+        // and Ouroboros k-finality bounds ANY fork rollback to ≤ k blocks, so no
+        // fork can roll back a block whose Plutus is still pending. The window is
         // flushed the moment `at_tip` flips (well before blocks enter the
         // fork-reachable k window), so a deferred block is always settled/final.
         // (This is why the deferral needs no fork-in-window handling: the gate
         // keeps the un-confirmed prefix strictly below the finality horizon.)
-        let defer_pre_at_tip = {
-            let peer_tip = self.metrics.get_peer_tip();
-            let sw = dugite_consensus::stability_window_slots(
-                self.consensus.security_param,
-                self.consensus.active_slot_coeff,
-            );
-            peer_tip == 0 || block_slot.0.saturating_add(sw) >= peer_tip
-        };
+        let defer_pre_at_tip = own_tip_current;
         let should_defer_phase2 = self.defer_phase2_window > 0
             && matches!(validation_mode, BlockValidationMode::ValidateAll)
             && !defer_pre_at_tip;
@@ -9675,19 +9710,14 @@ impl Node {
                     //
                     // No external reader is querying us while we're
                     // catching up (we're behind tip, our view is stale
-                    // anyway), so we skip the publish until we're inside
-                    // the stability window of the peer-reported tip.  When
-                    // we *are* at tip, every block publishes — the same
-                    // behaviour as before — so latency-sensitive callers
-                    // (forging, RPC) see the live view.
-                    let peer_tip = self.metrics.get_peer_tip();
+                    // anyway), so we skip the publish until the block is
+                    // inside its own forecast range of the wall clock
+                    // (`own_tip_current`, judged once above; no peer can
+                    // move it).  When we *are* at tip, every block
+                    // publishes, so latency-sensitive callers (forging,
+                    // RPC) see the live view.
                     let local_tip = block_slot.0;
-                    let stability_window = dugite_consensus::stability_window_slots(
-                        self.consensus.security_param,
-                        self.consensus.active_slot_coeff,
-                    );
-                    let at_tip =
-                        peer_tip == 0 || local_tip.saturating_add(stability_window) >= peer_tip;
+                    let at_tip = own_tip_current;
                     // Always publish on era / epoch transitions even during
                     // catch-up so consumers that key off those (epoch
                     // metrics, era history watchers) get a current view at
@@ -10319,6 +10349,8 @@ impl Node {
         // era history up to the ledger, whether or not a transition was pending
         // (#1238).
         self.reconcile_era_history_with_ledger().await;
+        // ... and the mempool's capacity up to the ledger's protocol parameters.
+        self.refresh_mempool_capacity().await;
 
         // 1. Metrics — gauge updates that drive Prometheus + the tip_age timer.
         self.metrics.set_block_number(block_number.0);
@@ -10395,13 +10427,19 @@ impl Node {
                 .remove_txs_with_reason(&confirmed, dugite_mempool::MempoolRemoveReason::Mined);
         }
         // The Phase-2 basis is recorded at every block, mempool empty or not.
-        let rerun_phase2 = {
+        let (rerun_phase2, after_rollback) = {
             let ls = self.ledger_state.read().await;
             let mut recorded = self
                 .mempool_phase2_basis
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            record_phase2_basis(&mut recorded, &ls.epochs.protocol_params)
+            let after_rollback = self
+                .phase2_basis_forgotten_by_rollback
+                .swap(false, std::sync::atomic::Ordering::SeqCst);
+            (
+                observe_phase2_basis(&mut recorded, &self.mempool, &ls.epochs.protocol_params),
+                after_rollback,
+            )
         };
         if !self.mempool.is_empty() {
             let consumed_inputs: std::collections::HashSet<_> = block
@@ -10455,7 +10493,13 @@ impl Node {
             }
             // A protocol-version or cost-model change since the last block makes the
             // Phase-2 results of the transactions still here stale: re-run them (#1308).
-            if rerun_phase2 {
+            if rerun_phase2 && after_rollback {
+                tracing::info!(
+                    protocol_version = ls.epochs.protocol_params.protocol_version_major,
+                    "Mempool: first block after a rollback — re-running Phase-2 for the \
+                     remaining transactions"
+                );
+            } else if rerun_phase2 {
                 tracing::info!(
                     protocol_version = ls.epochs.protocol_params.protocol_version_major,
                     "Mempool: protocol version or cost models changed — re-running Phase-2 \
@@ -10706,32 +10750,11 @@ impl Node {
         let lts_mempool = mempool.clone();
         let lts_metrics = metrics.clone();
         let lts_task = tokio::spawn(async move {
-            // C12 fix: on_accepted now returns Result<(), String> so the server
-            // can send MsgRejectTx if the mempool fails to admit the transaction
-            // after successful Phase-1/Phase-2 validation. This prevents the
-            // protocol violation of sending MsgAcceptTx for an un-admitted tx.
-            let on_accepted = |era_id: u16, tx_bytes: Vec<u8>| -> Result<(), String> {
-                // Admit EXACTLY the object the validator judged: the tx decoded in the era
-                // `matchTx` applies it in (see `serve::admit_n2c_tx`).
-                let admitted =
-                    serve::admit_n2c_tx(lts_validator.as_ref(), &lts_mempool, era_id, &tx_bytes);
-                match admitted {
-                    Ok(tx_hash) => {
-                        debug!("N2C tx accepted, added to mempool: {}", tx_hash);
-                        // Update mempool metrics immediately
-                        lts_metrics.set_mempool_count(lts_mempool.len() as u64);
-                        lts_metrics.mempool_bytes.store(
-                            lts_mempool.total_bytes() as u64,
-                            std::sync::atomic::Ordering::Relaxed,
-                        );
-                        Ok(())
-                    }
-                    Err(e) => {
-                        debug!("N2C tx accepted but mempool admission failed: {e}");
-                        Err(e)
-                    }
-                }
-            };
+            // C12 fix: `on_accepted` returns an error when the mempool does not admit the
+            // tx after a successful validation, so the server sends MsgRejectTx instead of
+            // claiming acceptance for an un-admitted transaction.
+            let on_accepted =
+                serve::n2c_on_accepted(lts_validator.as_ref(), &lts_mempool, &lts_metrics);
             match protocol::local_tx_submission::server::LocalTxSubmissionServer::run(
                 &mut tx_ch,
                 lts_validator.as_ref(),
@@ -10934,42 +10957,22 @@ impl Node {
     /// Build the ledger from a decoded Haskell `ExtLedgerState` and apply the genesis-derived
     /// configuration. The imported genesis-delegate map is the ledger's own `dsGenDelegs`: it is
     /// kept, and the genesis file seeds it only when the import carries none.
-    #[allow(clippy::too_many_arguments)]
     fn ledger_state_from_decoded_haskell_snapshot(
         hs: &dugite_serialization::haskell_snapshot::HaskellLedgerState,
         protocol_params: &ProtocolParameters,
-        shelley_genesis: Option<&ShelleyGenesis>,
-        shelley_genesis_hash: Option<dugite_primitives::Hash32>,
-        network_magic: u64,
-        byron_epoch_length: u64,
-        byron_slot_duration_ms: u64,
+        genesis_config: &dugite_ledger::GenesisConfig,
     ) -> anyhow::Result<LedgerState> {
         use anyhow::Context;
-        // ── Build LedgerState ─────────────────────────────────────────��──
+        // ── Build LedgerState ──────────────────────────────────────────────
         let mut state = LedgerState::try_from_haskell_snapshot(hs)
             .map_err(|e| anyhow::anyhow!(e))
             .context("Failed to build the ledger state from the Haskell snapshot")?;
 
-        // Apply genesis-derived configuration (epoch length, slot config, etc.)
-        let shelley_transition = epoch::shelley_transition_epoch_for_magic(network_magic);
-        if let Some(genesis) = shelley_genesis {
-            state.set_epoch_length(genesis.epoch_length, genesis.security_param);
-            state.set_slot_config(genesis.slot_config(
-                shelley_transition,
-                byron_epoch_length,
-                byron_slot_duration_ms,
-            ));
-            state.set_update_quorum(genesis.update_quorum);
-            genesis.seed_loaded_ledger_genesis_delegates(&mut state);
-        }
-
-        // Apply hard-fork boundary and genesis hash
-        state.set_shelley_transition(shelley_transition, byron_epoch_length, network_magic);
-        if let Some(hash) = shelley_genesis_hash {
-            // Unlike set_genesis_hash() on a fresh state, we do NOT overwrite the
-            // Praos nonces — they came from the real Haskell PraosState.
-            state.genesis_hash = hash;
-        }
+        // Every genesis-derived term (supply, k, epoch length, slot config, quorum, magic,
+        // network, genesis hash, ...) goes in through the one function. Unlike a fresh ledger
+        // it does NOT overwrite the Praos nonces from the genesis hash: they came from the real
+        // Haskell PraosState.
+        state.apply_genesis_config(genesis_config);
 
         // Apply active_slots_coeff from genesis protocol params (not in
         // the CBOR PParams array(31) but needed for VRF leader check).
@@ -10984,48 +10987,58 @@ impl Node {
         // update cardano-node applies.
         state.finalise_genesis_derived_windows();
 
-        // Set network (Shelley genesis `networkId`, as cardano-node reads it).
-        state.set_node_network(crate::genesis::ledger_network_id(
-            shelley_genesis,
-            network_magic,
-        ));
-
         Ok(state)
     }
 
-    /// The genesis fixup every snapshot load applies: the genesis may have changed since the
-    /// snapshot was written, so its parameters are re-applied, EXCEPT the genesis delegates,
-    /// which are ledger state (an adopted `GenesisKeyDelegation`) and are only seeded when the
-    /// snapshot holds none.
-    fn apply_genesis_config_to_loaded_snapshot(
-        state: &mut LedgerState,
+    /// The genesis configuration every path that builds a running ledger applies, from the
+    /// parsed genesis files and node config. The Conway genesis is `None` when it carries no
+    /// data.
+    pub(crate) fn build_genesis_config(
         shelley_genesis: Option<&ShelleyGenesis>,
         shelley_genesis_hash: Option<dugite_primitives::Hash32>,
         network_magic: u64,
         byron_epoch_length: u64,
         byron_slot_duration_ms: u64,
+        conway_genesis_init: Option<dugite_ledger::eras::ConwayGenesisInit>,
+        hard_fork_triggers: std::collections::BTreeMap<dugite_primitives::era::Era, u64>,
+    ) -> dugite_ledger::GenesisConfig {
+        let shelley_transition_epoch = epoch::shelley_transition_epoch_for_magic(network_magic);
+        dugite_ledger::GenesisConfig {
+            shelley: shelley_genesis.map(|g| dugite_ledger::ShelleyGenesisTerms {
+                max_lovelace_supply: g.max_lovelace_supply,
+                epoch_length: g.epoch_length,
+                security_param: g.security_param,
+                slot_config: g.slot_config(
+                    shelley_transition_epoch,
+                    byron_epoch_length,
+                    byron_slot_duration_ms,
+                ),
+                update_quorum: g.update_quorum,
+                genesis_delegates: g.gen_delegs_entries(),
+            }),
+            genesis_hash: shelley_genesis_hash,
+            shelley_transition_epoch,
+            byron_epoch_length,
+            network_magic,
+            node_network: crate::genesis::ledger_network_id(shelley_genesis, network_magic),
+            conway_genesis_init,
+            hard_fork_triggers,
+        }
+    }
+
+    /// The genesis fixup every snapshot load applies: the genesis may have changed since the
+    /// snapshot was written, so its parameters are re-applied, EXCEPT the genesis delegates,
+    /// which are ledger state (an adopted `GenesisKeyDelegation`) and are only seeded when the
+    /// snapshot holds none. The supply is applied field-only: the restored reserves are chain
+    /// state.
+    fn apply_genesis_config_to_loaded_snapshot(
+        state: &mut LedgerState,
+        shelley_genesis: Option<&ShelleyGenesis>,
+        genesis_config: &dugite_ledger::GenesisConfig,
     ) {
         // Re-apply genesis config in case it changed
-        let ste = epoch::shelley_transition_epoch_for_magic(network_magic);
-        if let Some(genesis) = shelley_genesis {
-            state.set_epoch_length(genesis.epoch_length, genesis.security_param);
-            state.set_slot_config(genesis.slot_config(
-                ste,
-                byron_epoch_length,
-                byron_slot_duration_ms,
-            ));
-            state.set_update_quorum(genesis.update_quorum);
-            genesis.seed_loaded_ledger_genesis_delegates(state);
-        }
-        state.set_shelley_transition(ste, byron_epoch_length, network_magic);
-        state.set_node_network(crate::genesis::ledger_network_id(
-            shelley_genesis,
-            network_magic,
-        ));
+        state.apply_genesis_config(genesis_config);
         Self::repair_missing_pool_deposits(state, shelley_genesis);
-        if let Some(hash) = shelley_genesis_hash {
-            state.genesis_hash = hash;
-        }
         // Recalculate the epoch from the tip slot using the now-correct
         // genesis parameters. Snapshots saved with a wrong epoch_length
         // (e.g. mainnet default 432000 instead of preview 86400) have
@@ -11059,11 +11072,7 @@ impl Node {
         snapshot_dir: &std::path::Path,
         native_snapshot_path: &std::path::Path,
         protocol_params: &ProtocolParameters,
-        shelley_genesis: Option<&ShelleyGenesis>,
-        shelley_genesis_hash: Option<dugite_primitives::Hash32>,
-        network_magic: u64,
-        byron_epoch_length: u64,
-        byron_slot_duration_ms: u64,
+        genesis_config: &dugite_ledger::GenesisConfig,
     ) -> anyhow::Result<()> {
         use anyhow::Context;
         use dugite_primitives::address::Address;
@@ -11130,15 +11139,8 @@ impl Node {
             "Decoded Haskell ExtLedgerState"
         );
 
-        let mut state = Self::ledger_state_from_decoded_haskell_snapshot(
-            &hs,
-            protocol_params,
-            shelley_genesis,
-            shelley_genesis_hash,
-            network_magic,
-            byron_epoch_length,
-            byron_slot_duration_ms,
-        )?;
+        let mut state =
+            Self::ledger_state_from_decoded_haskell_snapshot(&hs, protocol_params, genesis_config)?;
 
         // ── Load UTxOs from MemPack tables blob ──────────────────────────
         //
@@ -11740,14 +11742,11 @@ impl Node {
         protocol_params: &ProtocolParameters,
         genesis_prev_protocol_params: &ProtocolParameters,
         shelley_genesis: Option<&ShelleyGenesis>,
-        shelley_genesis_hash: Option<dugite_primitives::Hash32>,
+        genesis_config: &dugite_ledger::GenesisConfig,
         byron_genesis_utxos: &[(Vec<u8>, u64)],
         byron_genesis: Option<&ByronGenesis>,
-        network_magic: u64,
-        byron_epoch_length: u64,
-        byron_slot_duration_ms: u64,
-        hard_fork_triggers: &std::collections::BTreeMap<dugite_primitives::era::Era, u64>,
     ) -> LedgerState {
+        let network_magic = genesis_config.network_magic;
         let mut ledger = LedgerState::new(protocol_params.clone());
         // #994: `LedgerState::new` seeds prev = cur. At genesis `cgsPrevPParams`
         // carries only the cost models the genesis FILES supplied, never the
@@ -11766,37 +11765,21 @@ impl Node {
         // 2 starts in Babbage and keeps counting pointer stake until its own
         // transition. An existing database written before this fix keeps
         // flag=false and has to be wiped.
-        if chain_starts_in_conway(protocol_params.protocol_version_major, hard_fork_triggers) {
+        if chain_starts_in_conway(
+            protocol_params.protocol_version_major,
+            &genesis_config.hard_fork_triggers,
+        ) {
             ledger.epochs.ptr_stake_excluded = true;
         }
-        let shelley_transition_epoch = epoch::shelley_transition_epoch_for_magic(network_magic);
-        if let Some(genesis) = shelley_genesis {
-            // Must run BEFORE seed_genesis_utxos so reserves init from the
-            // genesis cap (devnets use 60B, mainnet/preview/preprod 45B).
-            ledger.set_max_lovelace_supply(genesis.max_lovelace_supply);
-            ledger.set_epoch_length(genesis.epoch_length, genesis.security_param);
-            ledger.set_slot_config(genesis.slot_config(
-                shelley_transition_epoch,
-                byron_epoch_length,
-                byron_slot_duration_ms,
-            ));
-            ledger.set_update_quorum(genesis.update_quorum);
-            let gen_deleg_entries = genesis.gen_delegs_entries();
-            if !gen_deleg_entries.is_empty() {
-                tracing::debug!(
-                    count = gen_deleg_entries.len(),
-                    "Loaded genesis delegates for overlay schedule validation"
-                );
-                ledger.set_genesis_delegates(&gen_deleg_entries);
-            }
-        }
-        // Set Byron→Shelley transition boundary for correct HFC epoch numbering
-        ledger.set_shelley_transition(shelley_transition_epoch, byron_epoch_length, network_magic);
-        ledger.set_node_network(crate::genesis::ledger_network_id(
-            shelley_genesis,
-            network_magic,
-        ));
-        if let Some(hash) = shelley_genesis_hash {
+        let shelley_transition_epoch = genesis_config.shelley_transition_epoch;
+        // Every genesis-derived term goes in through the one function (the same one a
+        // snapshot restore and a Haskell import use), BEFORE the genesis funds are seeded.
+        ledger.apply_genesis_config(genesis_config);
+        // What only a FRESH ledger does: every lovelace starts in the reserves (the funds
+        // seeded below are deducted from them; devnets use 60B, mainnet/preview/preprod 45B),
+        // and the Praos nonces start from the genesis file's hash.
+        ledger.reset_reserves_to_max_supply();
+        if let Some(hash) = genesis_config.genesis_hash {
             ledger.set_genesis_hash(hash);
         }
         if !byron_genesis_utxos.is_empty() {
@@ -12133,6 +12116,43 @@ pub(crate) fn record_phase2_basis(
     stale
 }
 
+/// [`record_phase2_basis`] for the node's mempool: when the basis changed, ADVANCE the
+/// mempool's Phase-2 generation too, before the revalidation sweep. A transaction validated
+/// before this point and inserted after it is refused (`StaleBasis`); one inserted before it is
+/// in the pool for the sweep. Together they leave no transaction in the pool whose Phase-2
+/// verdict predates a basis change and that no sweep re-ran (Haskell: `vtProtocolVersion` on
+/// every validated tx, `reapplyValidatedTx` Shelley/API/Mempool.hs:420-438).
+pub(crate) fn observe_phase2_basis(
+    recorded: &mut Option<dugite_ledger::validation::Phase2Basis>,
+    mempool: &dugite_mempool::Mempool,
+    params: &dugite_primitives::protocol_params::ProtocolParameters,
+) -> bool {
+    let stale = record_phase2_basis(recorded, params);
+    if stale {
+        mempool.advance_phase2_generation();
+    }
+    stale
+}
+
+/// Forget the recorded basis after a rollback, and advance the mempool's generation unless
+/// `advance` is false (the rollback's own revalidation pass already advanced it for this switch).
+///
+/// A rollback can cross an epoch boundary in either direction, and the blocks replayed after it
+/// reach `post_block_apply_updates` once, for the LAST block only, so the basis it records can
+/// equal the one recorded before the rollback while transactions admitted at the rolled-back
+/// ledger's basis are still inside. With nothing recorded the next block re-runs Phase-2 once
+/// (`Phase2Basis::invalidates(None)` fails closed), whatever basis it stands on.
+pub(crate) fn forget_phase2_basis(
+    recorded: &mut Option<dugite_ledger::validation::Phase2Basis>,
+    mempool: &dugite_mempool::Mempool,
+    advance: bool,
+) {
+    *recorded = None;
+    if advance {
+        mempool.advance_phase2_generation();
+    }
+}
+
 pub(crate) fn query_state_refresh_interval(at_tip: bool) -> std::time::Duration {
     if at_tip {
         std::time::Duration::ZERO
@@ -12141,81 +12161,85 @@ pub(crate) fn query_state_refresh_interval(at_tip: bool) -> std::time::Duration 
     }
 }
 
-/// Catch-up gate for the forge loop.
+/// Catch-up gate for the forge loop: `true` when the wall-clock slot is outside
+/// the forecast range of the node's OWN tip, so no ledger view exists for it.
 ///
-/// Returns `true` when the per-slot leadership check should be skipped
-/// silently because we are still catching up to the network.  Suppresses
-/// the `TraceStartLeadershipCheck` + `TraceNoLedgerView` log pair that
-/// would otherwise spam at 2 lines per second during a multi-day bulk
-/// sync (the existing `TraceNoLedgerView` gate also short-circuits the
-/// actual forge, but this one runs earlier and silently).
+/// This is the one stale-chain exit of Haskell's forge loop, run early and
+/// silently. `Ouroboros.Consensus.NodeKernel.Forge.forge`
+/// (ouroboros-consensus-diffusion 5.4.0.1, `NodeKernel/Forge.hs:79,327-355`)
+/// traces `TraceStartLeadershipCheck` unconditionally and leaves early only for
+/// `TraceNoLedgerState`, `TraceSlotIsImmutable`, `TraceBlockFromFuture`,
+/// `TraceNoLedgerView`, `TraceForgeStateUpdateError`, `TraceNodeCannotForge` and
+/// `TraceNodeNotLeader`. `TraceNoLedgerView` is the stale-chain one: `forecastFor
+/// (ledgerViewForecastAt cfg tipLedger) currentSlot` fails ("we are most likely
+/// missing blocks on our chain", `Forge.hs:344-349`) when `currentSlot >=
+/// succWithOrigin tip + stabilityWindow` (`Shelley/Ledger/SupportsProtocol.hs:
+/// 100-127`). The forge loop takes no Genesis State Machine input
+/// (`NodeKernel.hs:533-556`: `forkBlockForging` passes `cfg`, `chainDB`,
+/// `mempool`, the credentials and the slot) and reads no peer's tip.
 ///
-/// `peer_tip` is the maximum tip slot reported by any peer via ChainSync
-/// (monotonic, 0 before the first intersection).  When available it is
-/// the accurate "caught up?" signal.  Before any peer has reported
-/// (`peer_tip == 0`) we fall back to `wall_clock_slot`, matching the
-/// behaviour of the spec gate from a fresh-boot perspective.
+/// The gate exists so a node many epochs behind (bulk sync) does not log
+/// `TraceStartLeadershipCheck` + `TraceNoLedgerView` every slot; its verdict is
+/// the same as the `TraceNoLedgerView` step in `try_forge_block_at`.
 ///
-/// `stability_window` is `ceil(3 * k / f)` — once `tip_slot` is within
-/// that window of the reference tip we resume per-slot checks.
+/// No peer input, by design. An earlier version also skipped whenever the
+/// highest tip slot any peer had ever ADVERTISED led the own tip by
+/// `max(stability_window / 30, 5)` slots, and whenever any peer advertised a
+/// tip while the own tip was Origin. That tip is the unvalidated `Tip` field of
+/// a ChainSync reply and the recorded maximum never decreases, so one peer on a
+/// shorter fork (or one dishonest peer) silenced a block producer for the rest
+/// of the process's life.
 pub(crate) fn should_skip_forge_for_catch_up(
-    tip_slot: u64,
-    peer_tip: u64,
+    tip_slot: Option<u64>,
     wall_clock_slot: u64,
     stability_window: u64,
 ) -> bool {
-    // Boot-time anchor check (Bug G fix, 2026-05-16): if a peer reports a
-    // non-Origin tip and our local chain is still at Origin, the BlockFetch
-    // pipeline has not yet adopted any of that peer's blocks.  Forging now
-    // would create a self-forged block_no=0 on Origin that diverges from
-    // every peer's chain at the very first block — a fork that, because
-    // both chains anchor at genesis (the only common ancestor), cannot be
-    // reconciled by `VolatileDB::switch_chain` once either chain grows past
-    // `k`.  Skip until BlockFetch adopts at least one peer block.
-    //
-    // Compared to the original `reference_tip - tip_slot > stability_window`
-    // check below: that test allows the boot scenario through (gap of, say,
-    // 5 < 150), letting the BP forge before BlockFetch has caught up.
-    // Cardano-node naturally avoids this because its first ChainSync round
-    // populates the chain BEFORE the slot-leader timer fires; dugite's slot
-    // timer fires on the wall clock, often before the (asynchronous)
-    // BlockFetch worker has had a chance to download anything.
-    //
-    // This check is a no-op on a network where the BP genuinely is the
-    // first node to produce a block (peer_tip == 0).
-    if peer_tip > 0 && tip_slot == 0 {
-        return true;
-    }
+    dugite_consensus::forecast::forecast_for(
+        tip_slot.map(dugite_primitives::time::SlotNo),
+        stability_window,
+        dugite_primitives::time::SlotNo(wall_clock_slot),
+    )
+    .is_err()
+}
 
-    // Tight catch-up check (Bug H, 2026-05-16): always skip if the peer's
-    // tip is more than `short_catch_up_lag` slots ahead of ours.  Without
-    // this, a BP that briefly falls behind during a slot-battle resolution
-    // (e.g., its forge raced and lost) would forge its next block on its
-    // own (stale) tip, creating a sibling fork on every subsequent leader
-    // slot.  Praos's k-stability prevents the BP from later switching back
-    // to the canonical chain (intersection beyond `k` is unreachable in
-    // `VolatileDB::switch_chain`), so each such miss is permanent.
-    //
-    // The threshold scales with the security parameter: derived as
-    // `stability_window / 30` (and floored at 5 slots) which yields:
-    //   * k=10, f=0.2     → stability_window=150       → 5 slots
-    //   * k=2160, f=0.05  → stability_window=129_600   → 4320 slots (~72 min)
-    // both reasonable for their respective scales.
-    //
-    // The original `> stability_window` rule below is preserved as a final
-    // fallback (relevant when no peer tip is reported yet — cold boot
-    // before the first ChainSync round).
-    let short_catch_up_lag = (stability_window / 30).max(5);
-    if peer_tip > 0 && peer_tip.saturating_sub(tip_slot) > short_catch_up_lag {
-        return true;
-    }
+/// The wall-clock slot as the node's "at tip" judgement sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WallClockSlot {
+    /// The wall clock is at this slot.
+    At(u64),
+    /// The wall clock is past the era history's horizon, or before system
+    /// start: there is no slot for it.
+    PastHorizon,
+    /// No Shelley genesis (system start) is configured.
+    NoSystemStart,
+}
 
-    let reference_tip = if peer_tip > 0 {
-        peer_tip
-    } else {
-        wall_clock_slot
-    };
-    reference_tip.saturating_sub(tip_slot) > stability_window
+/// Whether the node's OWN tip is current by the wall clock: the wall-clock slot
+/// lies inside the tip's forecast range, the range in which the node can forge
+/// on it (see [`should_skip_forge_for_catch_up`]).
+///
+/// This is the "at tip" switch of the block-apply path (per-write WAL fsync,
+/// snapshot cadence, Phase-2 deferral, ledger-view publication). It used to
+/// compare the tip against the highest tip slot any peer had advertised, which
+/// let one peer flip it; the wall clock is local and a peer cannot move it.
+///
+/// `wall_clock_slot` is `None` when the wall clock is past the era history's
+/// horizon (or before system start). That tip is not current: Haskell's
+/// `realDurationUntilTooOld` returns `Already` on `PastHorizon`
+/// (`Ouroboros/Consensus/Node/GSM.hs:484-502`).
+///
+/// The window is the forecast range (3k/f), not the GSM's 20-minute
+/// `maxCaughtUpAge`: these switches trade durability and freshness for
+/// catch-up throughput, their threshold was already the stability window, and
+/// on a live network the wall clock leads the peers' tips by a few slots, so
+/// honest-network behaviour is unchanged.
+pub(crate) fn own_tip_is_current(
+    tip_slot: u64,
+    wall_clock_slot: Option<u64>,
+    stability_window: u64,
+) -> bool {
+    wall_clock_slot
+        .is_some_and(|wall| !should_skip_forge_for_catch_up(Some(tip_slot), wall, stability_window))
 }
 
 /// Selects whether the forge attempt is extending the current tip or
@@ -12493,6 +12517,9 @@ impl Node {
                 }
             }
         }
+        // The prefix may cross a protocol-parameter change, and the forged block after it may
+        // still fail: bring the capacity and `maxTxSize` up to the ledger now.
+        self.refresh_mempool_capacity().await;
         !replay_failed
     }
 
@@ -12543,28 +12570,19 @@ impl Node {
         let prev_point = ls.tip.point.clone();
 
         // ── Catch-up gate (silent) ────────────────────────────────────────────
-        // Skip the leadership check entirely while we are still catching up
-        // to the network.  The TraceNoLedgerView gate at step 5 below would
-        // also short-circuit the forge, but logging
-        // TraceStartLeadershipCheck + TraceNoLedgerView every second during
-        // a multi-day bulk sync is noisy and wastes lock acquisitions.
-        //
-        // Use the peer-reported network tip when available (the accurate
-        // "caught up?" signal); fall back to wall clock before the first
-        // ChainSync intersection populates `max_peer_tip_slot`.  The
-        // threshold is the same `stability_window` Haskell's
-        // `forecastFor` uses — once `tip_slot` is within that window of
-        // the network tip we resume per-slot leadership checks.
+        // Skip the leadership check entirely while the wall-clock slot is
+        // outside the forecast range of our OWN tip. Haskell's forge loop leaves
+        // at `TraceNoLedgerView` there (step 5 below); logging
+        // TraceStartLeadershipCheck + TraceNoLedgerView every second during a
+        // multi-day bulk sync is noise. No peer-reported tip takes part: a
+        // peer's ChainSync `Tip` is unvalidated, and Haskell's forge loop reads
+        // none (see `should_skip_forge_for_catch_up`).
         let stability_window = dugite_consensus::stability_window_slots(
             self.consensus.security_param,
             self.consensus.active_slot_coeff,
         );
-        if should_skip_forge_for_catch_up(
-            tip_slot,
-            self.metrics.get_peer_tip(),
-            current_slot,
-            stability_window,
-        ) {
+        let own_tip_slot = ls.tip.point.slot().map(|s| s.0);
+        if should_skip_forge_for_catch_up(own_tip_slot, current_slot, stability_window) {
             drop(ls);
             return;
         }
@@ -12761,23 +12779,19 @@ impl Node {
         );
 
         // ── Step 5: TraceNoLedgerView / TraceLedgerView ───────────────────────
-        // Haskell: `forecastFor` fails when currentSlot >= tipSlot + 1 + stabilityWindow.
-        // stabilityWindow = ceil(3 * k / f).
-        // For preview/mainnet (k=2160, f=0.05) this is 129 600 slots = 36 hours.
-        // This is the ONLY stale-tip gate in the Haskell forge loop.
+        // Haskell: `forecastFor` fails when currentSlot >= succWithOrigin(tip) +
+        // stabilityWindow, stabilityWindow = ceil(3 * k / f) (129 600 slots,
+        // 36 hours, on preview/mainnet). This is the ONLY stale-tip gate in the
+        // Haskell forge loop. The silent catch-up gate above applies the same
+        // predicate to the same snapshot, so this arm is kept for the trace.
         // matches Haskell TraceNoLedgerView
-        let stability_window = dugite_consensus::stability_window_slots(
-            self.consensus.security_param,
-            self.consensus.active_slot_coeff,
-        );
-        let lag = current_slot.saturating_sub(tip_slot);
-        if lag > stability_window {
+        if should_skip_forge_for_catch_up(own_tip_slot, current_slot, stability_window) {
             drop(ls);
             error!(
                 target: "forge",
                 current_slot,
                 tip_slot,
-                lag_slots = lag,
+                lag_slots = current_slot.saturating_sub(tip_slot),
                 stability_window,
                 "TraceNoLedgerView: chain tip too far behind for ledger view forecast — skipping forge",
             );
@@ -13532,6 +13546,28 @@ impl Node {
 
 // ─── Tests ───────────────────────────────────────────────────────────────────
 
+impl Node {
+    /// Make the node ready to admit transactions, once the ledger it starts from is in place
+    /// (snapshot, import and startup replay are behind it), before any client or peer can
+    /// submit: the mempool's capacity is set from that ledger, and the one validator N2C, N2N
+    /// and UTxO-RPC share is built. Returns the slot config and the validator.
+    pub(crate) async fn start_tx_admission(
+        &self,
+    ) -> (
+        dugite_ledger::plutus::SlotConfig,
+        Arc<serve::LedgerTxValidator>,
+    ) {
+        // The mempool's capacity follows the ledger the node starts from (snapshot, import and
+        // startup replay are behind us), before any client or peer can submit.
+        self.refresh_mempool_capacity().await;
+        // Through the node constructor, which wires the mempool in: its Phase-2 generation is
+        // the validator's admission stamp.
+        let n2c_tx_validator = Arc::new(self.ledger_tx_validator());
+        let n2c_slot_config = n2c_tx_validator.slot_config;
+        (n2c_slot_config, n2c_tx_validator)
+    }
+}
+
 #[cfg(test)]
 mod block_no_tests;
 #[cfg(test)]
@@ -13559,6 +13595,8 @@ mod forge_era_tests;
 #[cfg(test)]
 mod forge_fork_replay_tests;
 #[cfg(test)]
+mod forge_gate_tests;
+#[cfg(test)]
 mod fork_reselect_tests;
 #[cfg(test)]
 mod gap_bridge_tests;
@@ -13575,6 +13613,8 @@ mod genesis_stake_seed_tests;
 #[cfg(test)]
 mod genesis_startup_tests;
 #[cfg(test)]
+mod genesis_supply_restore_tests;
+#[cfg(test)]
 mod header_envelope_tests;
 #[cfg(test)]
 mod ledger_anchor_tests;
@@ -13583,7 +13623,13 @@ mod ledger_behind_watchdog_tests;
 #[cfg(test)]
 mod ledger_seq_undo_tests;
 #[cfg(test)]
+mod mempool_capacity_tests;
+#[cfg(test)]
+mod mempool_chain_tests;
+#[cfg(test)]
 mod opcert_startup_tests;
+#[cfg(test)]
+mod restart_rollback_tests;
 #[cfg(test)]
 mod rollback_window_tests;
 #[cfg(test)]
@@ -14704,163 +14750,94 @@ mod tests {
 
     // ─── Forge-loop gate tests (Haskell-aligned) ─────────────────────────────
     //
-    // These tests exercise the gate predicates extracted from `try_forge_block_at`
-    // without requiring a full Node.  They verify the logic that replaces the
-    // old `MAX_FORGE_LAG_SLOTS = 60` guard.
+    // The pure predicates behind `try_forge_block_at`'s catch-up gate and the
+    // block-apply "at tip" switch. The real forge path is driven in
+    // `forge_gate_tests.rs`.
 
-    /// Catch-up gate: during bulk sync, far behind the peer-reported network
-    /// tip → silently skip the leadership check (no TraceStartLeadershipCheck
-    /// log, no lock acquisition past the gate).  Reported on preprod
-    /// 2026-05-11 as "BP performing leadership checks every 1s unnecessarily
-    /// while resynchronising the chain".
+    /// Catch-up gate: during bulk sync, far behind the wall clock → silently
+    /// skip the leadership check (no TraceStartLeadershipCheck log). Reported on
+    /// preprod 2026-05-11 as "BP performing leadership checks every 1s
+    /// unnecessarily while resynchronising the chain".
     #[test]
-    fn forge_catch_up_gate_skips_when_far_behind_peer_tip() {
+    fn forge_catch_up_gate_skips_when_far_behind_the_wall_clock() {
         let stability = dugite_consensus::stability_window_slots(2160, 0.05);
-        // tip_slot 25M, peer_tip 122M → ~97M slot lag, far above 129 600.
         assert!(super::should_skip_forge_for_catch_up(
-            25_000_000,
-            122_000_000,
+            Some(25_000_000),
             122_000_000,
             stability,
         ));
-    }
-
-    /// Catch-up gate: within the **short** catch-up lag (Bug H) of the
-    /// network tip → run the leadership check normally.  Updated 2026-05-16
-    /// from the prior `within stability_window` semantics: the gate now
-    /// requires being within `max(5, stability_window / 30)` slots of the
-    /// peer tip, not just within the full stability window.  This tighter
-    /// rule prevents a BP that briefly fell behind from forging on a stale
-    /// tip — under the old loose rule the BP could create a sibling fork
-    /// that Praos's k-stability then refused to reconcile.
-    #[test]
-    fn forge_catch_up_gate_passes_when_within_short_catch_up_lag() {
-        let stability = dugite_consensus::stability_window_slots(2160, 0.05);
-        let short_catch_up_lag = (stability / 30).max(5);
-        let peer_tip = 1_000_000;
-        // Tip exactly at the short-catch-up-lag boundary — should NOT skip.
-        let tip_slot = peer_tip - short_catch_up_lag;
-        assert!(!super::should_skip_forge_for_catch_up(
-            tip_slot, peer_tip, peer_tip, stability,
-        ));
-        // Tip one slot inside the lag — should NOT skip.
-        assert!(!super::should_skip_forge_for_catch_up(
-            tip_slot + 1,
-            peer_tip,
-            peer_tip,
-            stability,
-        ));
-    }
-
-    /// Catch-up gate: one slot past the **short** catch-up lag → skip.
-    /// Replaces the old `forge_catch_up_gate_fires_one_slot_past_window`
-    /// (which tested the full `stability_window` boundary; that boundary
-    /// is now superseded by the tighter short-catch-up-lag check).
-    #[test]
-    fn forge_catch_up_gate_fires_one_slot_past_short_catch_up_lag() {
-        let stability = dugite_consensus::stability_window_slots(2160, 0.05);
-        let short_catch_up_lag = (stability / 30).max(5);
-        let peer_tip = 1_000_000;
-        let tip_slot = peer_tip - short_catch_up_lag - 1;
+        // Origin, the wall clock at preprod's tip.
         assert!(super::should_skip_forge_for_catch_up(
-            tip_slot, peer_tip, peer_tip, stability,
+            None,
+            122_000_000,
+            stability
         ));
     }
 
-    /// Catch-up gate: at the stability_window boundary (way past the
-    /// short-catch-up-lag) → skip.  Originally
-    /// `forge_catch_up_gate_fires_one_slot_past_window` — the new
-    /// short-catch-up-lag check fires long before the stability_window
-    /// boundary is reached.
+    /// Catch-up gate boundary = Haskell's forecast range,
+    /// `maxFor = succWithOrigin tip + stabilityWindow` (exclusive)
+    /// (`Shelley/Ledger/SupportsProtocol.hs:105,127`).
     #[test]
-    fn forge_catch_up_gate_fires_at_stability_window_boundary() {
+    fn forge_catch_up_gate_is_the_forecast_range_of_the_own_tip() {
         let stability = dugite_consensus::stability_window_slots(2160, 0.05);
-        let peer_tip = 1_000_000;
-        let tip_slot = peer_tip - stability - 1; // one slot beyond the window.
-        assert!(super::should_skip_forge_for_catch_up(
-            tip_slot, peer_tip, peer_tip, stability,
-        ));
-    }
-
-    /// Catch-up gate: at or past the network tip → never skip (we are
-    /// caught up and could be forging on top of the chain).
-    #[test]
-    fn forge_catch_up_gate_passes_at_or_past_peer_tip() {
-        let stability = dugite_consensus::stability_window_slots(2160, 0.05);
+        let tip = 1_000_000;
         assert!(!super::should_skip_forge_for_catch_up(
-            100, 100, 100, stability,
+            Some(tip),
+            tip,
+            stability
         ));
-        // Forged ahead — peer_tip lags our tip until the next ChainSync update.
         assert!(!super::should_skip_forge_for_catch_up(
-            105, 100, 105, stability,
+            Some(tip),
+            tip + stability,
+            stability
+        ));
+        assert!(super::should_skip_forge_for_catch_up(
+            Some(tip),
+            tip + stability + 1,
+            stability
+        ));
+        // Origin: succWithOrigin Origin = 0, so maxFor = stabilityWindow.
+        assert!(!super::should_skip_forge_for_catch_up(
+            None,
+            stability - 1,
+            stability
+        ));
+        assert!(super::should_skip_forge_for_catch_up(
+            None, stability, stability
         ));
     }
 
-    /// Bug G regression (2026-05-16): when our chain is still at Origin
-    /// (tip_slot=0) but a peer has any non-Origin chain (peer_tip>0), the
-    /// gate MUST skip the forge regardless of stability_window.  Otherwise
-    /// the BP would forge block_no=0 on top of Origin, creating a fork that
-    /// can never reconcile with the peer's chain because the only common
-    /// ancestor is genesis — beyond the volatile + ledger-seq window
-    /// (`VolatileDB::switch_chain` returns `None` with "fork unreachable"
-    /// for any subsequent attempt to adopt the peer's chain).
-    ///
-    /// Before this guard:
-    ///   reference_tip(5) - tip_slot(0) > stability_window(150) → false → DON'T SKIP
-    /// allowed the BP to fork from Origin at the very first slot.
+    /// The gate never fires because the node is ahead of the wall clock or at
+    /// it; a block from the future is `TraceBlockFromFuture`'s business.
     #[test]
-    fn forge_catch_up_gate_skips_boot_when_peer_has_chain_and_we_have_origin() {
-        let stability = dugite_consensus::stability_window_slots(10, 0.2); // local-devnet
-                                                                           // dbp empty (tip_slot=0), peer (cbp via relay) at slot 5: must skip.
-        assert!(super::should_skip_forge_for_catch_up(
-            0, // tip_slot — our chain is at Origin
-            5, // peer_tip — peer has 5 slots of chain
-            7, // wall_clock_slot — we're at slot 7
-            stability,
-        ));
-        // Even a 1-slot peer chain must trigger skip.
-        assert!(super::should_skip_forge_for_catch_up(
-            0, 1, // bare minimum peer chain
-            10, stability,
-        ));
-    }
-
-    /// Bug G regression (2026-05-16): the boot guard does NOT fire on a
-    /// genuinely empty network where peer_tip is also 0.  Both BPs start
-    /// from Origin and resolve via Praos VRF tiebreaker (slot battle).
-    #[test]
-    fn forge_catch_up_gate_does_not_skip_boot_when_both_empty() {
+    fn forge_catch_up_gate_passes_at_or_past_the_wall_clock() {
         let stability = dugite_consensus::stability_window_slots(10, 0.2);
         assert!(!super::should_skip_forge_for_catch_up(
-            0, // tip_slot
-            0, // peer_tip (no peer chain)
-            3, // wall_clock_slot small
-            stability,
+            Some(100),
+            100,
+            stability
         ));
+        assert!(!super::should_skip_forge_for_catch_up(
+            Some(105),
+            100,
+            stability
+        ));
+        // A fresh devnet: Origin, a few slots after system start.
+        assert!(!super::should_skip_forge_for_catch_up(None, 3, stability));
     }
 
-    /// Catch-up gate: before any ChainSync intersection (`peer_tip == 0`)
-    /// fall back to wall clock so a fresh-boot, behind-tip BP still skips.
-    /// Without this fallback, the gate would let the first second of forge
-    /// attempts pass through during boot.
+    /// "At tip" for the block-apply switches: the block's slot is in its own
+    /// forecast range of the wall clock. No wall-clock slot (past the era
+    /// history's horizon) is NOT at tip, as Haskell's `realDurationUntilTooOld`
+    /// answers `Already` on `PastHorizon` (`Node/GSM.hs:496`).
     #[test]
-    fn forge_catch_up_gate_falls_back_to_wall_clock_when_no_peer_tip() {
-        let stability = dugite_consensus::stability_window_slots(2160, 0.05);
-        // tip at origin, wall clock at preprod-tip — must skip.
-        assert!(super::should_skip_forge_for_catch_up(
-            0,
-            0, // no peer tip yet
-            122_000_000,
-            stability,
-        ));
-        // tip near wall clock, no peer info — must pass (rare but valid:
-        // e.g. running on an isolated/offline relay).
-        assert!(!super::should_skip_forge_for_catch_up(
-            122_000_000 - 100,
-            0,
-            122_000_000,
-            stability,
-        ));
+    fn own_tip_is_current_is_judged_against_the_wall_clock() {
+        let stability = dugite_consensus::stability_window_slots(40, 0.5);
+        assert_eq!(stability, 240);
+        assert!(super::own_tip_is_current(807, Some(816), stability));
+        assert!(super::own_tip_is_current(807, Some(807 + 240), stability));
+        assert!(!super::own_tip_is_current(807, Some(807 + 241), stability));
+        assert!(!super::own_tip_is_current(807, None, stability));
     }
 
     /// stability_window_slots(k=2160, f=0.05) must equal 129 600.
@@ -17807,18 +17784,16 @@ mod tests {
         let mut params = ProtocolParameters::mainnet_defaults();
         params.protocol_version_major = 10;
         params.key_deposit = dugite_primitives::value::Lovelace(2_000_000);
-        let ledger = Node::init_fresh_ledger(
-            &params,
-            &params,
+        let config = Node::build_genesis_config(
             Some(&genesis),
-            None,
-            &[],
             None,
             42,
             21_600,
             20_000,
-            &std::collections::BTreeMap::new(),
+            None,
+            std::collections::BTreeMap::new(),
         );
+        let ledger = Node::init_fresh_ledger(&params, &params, Some(&genesis), &config, &[], None);
 
         let key = |hex: &str| {
             Credential::VerificationKey(Hash28::from_hex(hex).unwrap()).to_typed_hash32()
@@ -17941,6 +17916,10 @@ mod phase2_basis_tests {
     use super::record_phase2_basis;
     use dugite_primitives::protocol_params::ProtocolParameters;
 
+    fn alonzo_tx_cbor() -> Vec<u8> {
+        crate::node::era_history_startup_tests::alonzo_family_tx(false)
+    }
+
     fn params(pv: u64, v3: Option<Vec<i64>>) -> ProtocolParameters {
         let mut p = ProtocolParameters::mainnet_defaults();
         p.protocol_version_major = pv;
@@ -17974,33 +17953,38 @@ mod phase2_basis_tests {
         assert!(record_phase2_basis(&mut recorded, &params(10, None)));
     }
 
-    /// After a rollback revalidation the recorded basis is the ROLLED-BACK ledger's: the next
-    /// forward block that crosses the boundary again is stale, and one that does not is not.
+    /// A rollback forgets the basis (it does NOT record the rolled-back ledger's): the next
+    /// block, whichever basis it stands on, is stale once, and then it settles.
     #[test]
-    fn a_rollback_across_a_boundary_records_the_rolled_back_basis() {
+    fn a_rollback_forgets_the_basis_whatever_the_next_block_stands_on() {
+        let pool = dugite_mempool::Mempool::new(dugite_mempool::MempoolConfig::default());
         let (old, new) = (params(9, None), params(10, None));
-        let mut recorded = None;
-        record_phase2_basis(&mut recorded, &new); // forward over the boundary
-        record_phase2_basis(&mut recorded, &old); // the rollback's revalidation records `old`
-        assert!(
-            record_phase2_basis(&mut recorded, &new),
-            "forward again: stale"
-        );
-        assert!(
-            !record_phase2_basis(&mut recorded, &new),
-            "and then settled"
-        );
+        for next in [&old, &new] {
+            let mut recorded = None;
+            super::observe_phase2_basis(&mut recorded, &pool, &new); // forward over the boundary
+            super::forget_phase2_basis(&mut recorded, &pool, true); // rolled back
+            assert!(recorded.is_none());
+            assert!(
+                super::observe_phase2_basis(&mut recorded, &pool, next),
+                "the next block re-runs Phase-2"
+            );
+            assert!(
+                !super::observe_phase2_basis(&mut recorded, &pool, next),
+                "settled"
+            );
+        }
     }
 
     /// The wiring, pinned at the source: the post-block revalidation records the basis BEFORE
-    /// its mempool-emptiness test (so an empty mempool still records), and the rollback
-    /// revalidation records it too. A `Node` cannot be built in a unit test, so this is a
-    /// guard on the two call sites, next to the behavioural tests above.
+    /// its mempool-emptiness test (so an empty mempool still records), and EVERY rollback path
+    /// (the wrapper `handle_ledger_rollback_boxed`, which the LedgerSeq fast path returns
+    /// through) forgets it. A `Node` cannot be built in a unit test, so this is a guard on the
+    /// call sites, next to the behavioural tests above and below.
     #[test]
     fn both_revalidation_paths_record_the_basis() {
         let apply = include_str!("mod.rs");
         let record = apply
-            .find("record_phase2_basis(&mut recorded, &ls.epochs.protocol_params)")
+            .find("observe_phase2_basis(&mut recorded, &self.mempool, &ls.epochs.protocol_params)")
             .expect("the post-block path records the basis");
         let sweep = apply[record..]
             .find("if !self.mempool.is_empty() {")
@@ -18009,11 +17993,139 @@ mod phase2_basis_tests {
             sweep > 0,
             "the record precedes the emptiness test that guards the sweep"
         );
+        let sync = include_str!("sync.rs");
+        let wrapper = sync
+            .find("async fn handle_ledger_rollback_boxed")
+            .expect("the rollback wrapper exists");
+        let inner_call = sync[wrapper..]
+            .find("self.handle_rollback_inner(rollback_point).await")
+            .expect("the wrapper calls the inner rollback");
+        let forget = sync[wrapper..]
+            .find("super::forget_phase2_basis(")
+            .expect("the wrapper forgets the basis");
         assert!(
-            include_str!("sync.rs").contains(
-                "super::record_phase2_basis(&mut recorded, &ledger.epochs.protocol_params)"
-            ),
-            "the rollback revalidation records the rolled-back basis"
+            forget > inner_call,
+            "the basis is forgotten after the rollback, on every path through the wrapper"
         );
+        // The slow path's atomic revalidation USES the record's return value as its
+        // `rerun_phase2` (it re-runs Phase-2 only when the basis changed across the rollback),
+        // so the call stays; the wrapper forgets what it recorded AFTER the pass, which makes
+        // the next applied block's sweep re-run Phase-2 once. It records WITHOUT advancing the
+        // generation (`observe_` would advance it a second time, before the pass).
+        assert!(
+            sync.contains("record_phase2_basis(&mut recorded, &ledger.epochs.protocol_params)"),
+            "the slow path's revalidation takes its `rerun_phase2` from the recorded basis"
+        );
+        assert!(
+            !sync.contains("observe_phase2_basis(&mut recorded, &self.mempool, &ledger.epochs"),
+            "the slow path records without advancing the generation; the wrapper does that"
+        );
+    }
+
+    fn tx_for_pool() -> dugite_primitives::transaction::Transaction {
+        let bytes = alonzo_tx_cbor();
+        dugite_serialization::decode_transaction(
+            dugite_primitives::era::Era::Babbage.to_era_index() as u16,
+            &bytes,
+        )
+        .expect("decodes")
+    }
+
+    /// Gap 1, on a real mempool: after a rollback the basis recorded before it must not make
+    /// the replayed boundary block look "unchanged" over a tx admitted at the rolled-back
+    /// ledger's basis. Forgetting the basis makes that block's observation stale.
+    #[test]
+    fn a_rollback_makes_the_next_applied_block_rerun_phase2() {
+        let pool = dugite_mempool::Mempool::new(dugite_mempool::MempoolConfig::default());
+        let (b0, b1) = (params(9, None), params(10, None));
+        let mut recorded = None;
+        super::observe_phase2_basis(&mut recorded, &pool, &b1);
+        assert!(!super::observe_phase2_basis(&mut recorded, &pool, &b1));
+        // Fork switch: rolled back across the boundary to B0.
+        super::forget_phase2_basis(&mut recorded, &pool, true);
+        // A tx is admitted at B0 (validated against the rolled-back ledger).
+        let tx = tx_for_pool();
+        let hash = tx.hash;
+        let stamp = pool.phase2_generation();
+        pool.add_tx_at_generation(hash, tx, 200, stamp).unwrap();
+        // The fork replay applies its blocks; the last one is already at B1.
+        assert!(
+            super::observe_phase2_basis(&mut recorded, &pool, &b1),
+            "B1 == the pre-rollback B1, but nothing is recorded: Phase-2 re-runs"
+        );
+        let _ = b0;
+    }
+
+    /// Gap 2, on a real mempool: a tx validated before a boundary block's basis change and
+    /// added after it is refused; one validated after it is admitted.
+    #[test]
+    fn a_tx_validated_before_the_boundary_block_is_not_kept_after_it() {
+        let pool = dugite_mempool::Mempool::new(dugite_mempool::MempoolConfig::default());
+        let mut recorded = None;
+        super::observe_phase2_basis(&mut recorded, &pool, &params(9, None));
+        let stamp = pool.phase2_generation(); // read before validation
+        let tx = tx_for_pool();
+        let hash = tx.hash;
+        // ... validate_tx runs against the PV9 ledger; the boundary block lands and its sweep
+        // runs; only then does the caller add.
+        assert!(super::observe_phase2_basis(
+            &mut recorded,
+            &pool,
+            &params(10, None)
+        ));
+        let r = super::serve::admit_validated(
+            &pool,
+            hash,
+            tx,
+            200,
+            Default::default(),
+            dugite_mempool::TxOrigin::Local,
+            Some(stamp),
+        );
+        assert!(
+            matches!(r, Err(dugite_mempool::MempoolError::StaleBasis { .. })),
+            "{r:?}"
+        );
+        assert!(!pool.contains(&hash));
+        // Validated again after the change: admitted.
+        let tx = tx_for_pool();
+        let fresh = pool.phase2_generation();
+        super::serve::admit_validated(
+            &pool,
+            hash,
+            tx,
+            200,
+            Default::default(),
+            dugite_mempool::TxOrigin::Local,
+            Some(fresh),
+        )
+        .unwrap();
+        assert!(pool.contains(&hash));
+    }
+
+    /// A basis that did not change does not advance the generation (no spurious refusals).
+    #[test]
+    fn an_unchanged_basis_does_not_refuse_admissions() {
+        let pool = dugite_mempool::Mempool::new(dugite_mempool::MempoolConfig::default());
+        let mut recorded = None;
+        super::observe_phase2_basis(&mut recorded, &pool, &params(10, None));
+        let stamp = pool.phase2_generation();
+        assert!(!super::observe_phase2_basis(
+            &mut recorded,
+            &pool,
+            &params(10, None)
+        ));
+        let tx = tx_for_pool();
+        let hash = tx.hash;
+        super::serve::admit_validated(
+            &pool,
+            hash,
+            tx,
+            200,
+            Default::default(),
+            dugite_mempool::TxOrigin::Local,
+            Some(stamp),
+        )
+        .unwrap();
     }
 }

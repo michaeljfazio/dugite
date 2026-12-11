@@ -221,16 +221,22 @@ pub(crate) fn admit_n2n_tx(
         .transactions_received
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-    // B7: Hard cap on tx body size before any decoding or
-    // Plutus evaluation.  A malicious peer can send a tx at
-    // the maximum protocol size (16,384 bytes) that passes
-    // Phase-1 but triggers worst-case Plutus V3 execution.
-    // Without this pre-flight check, 100 such txs in rapid
-    // succession can saturate the tokio runtime for seconds.
-    // The Cardano protocol max tx size is 16,384 bytes per
-    // protocol parameter `maxTxSize` (Conway value).
-    const MAX_TX_BODY_BYTES: usize = 16_384;
-    if tx_bytes.len() > MAX_TX_BODY_BYTES {
+    // B7: a cheap bound on the tx's size before any decoding or Plutus evaluation.
+    //
+    // TxSubmission2's inbound side applies no tx-size limit of its own: V1 hands the received
+    // txs straight to `mempoolAddTxs` (ouroboros-network-2.0.0.0 `TxSubmission/Inbound/V1.hs`
+    // L314), and V2 only checks each tx against the size its peer advertised for it
+    // (`Inbound/V2.hs` L384-431, within `const_MAX_TX_SIZE_DISCREPANCY`). The bound is the
+    // ledger's, in the mempool's `txMeasure`: `MaxTxSizeUTxO` when `sizeTxF > maxTxSize`
+    // (ouroboros-consensus-cardano `Shelley/Ledger/Mempool.hs` L426-436). `sizeTxF` is the
+    // wire length less the `isValid` flag from Alonzo (one byte), the wire length before, so a
+    // tx whose wire length exceeds `maxTxSize + 1` cannot pass it in any era; the exact check
+    // is the validator's. A fixed 16 384 on the WIRE length refused, on N2N only, a tx whose
+    // `sizeTxF` is exactly `maxTxSize`.
+    let over_max_size = validator
+        .max_tx_size()
+        .is_some_and(|max| tx_bytes.len() as u64 > max.saturating_add(1));
+    if over_max_size {
         tx_metrics
             .transactions_rejected
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -318,33 +324,53 @@ pub(crate) fn admit_n2n_tx(
         }
         let era_id = tagged_era;
 
-        // Phase-1 + Phase-2 validation via LedgerTxValidator.
-        if let Err(e) = validator.validate_tx(era_id, tx_bytes) {
-            debug!(
-                %addr,
-                tx_hash = %tx.hash.to_hex(),
-                reason = ?e,
-                "N2N tx rejected by validator"
-            );
-            tx_metrics
-                .transactions_rejected
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return TxAdmission::Rejected;
-        }
-
-        // Key the mempool on the verified canonical hash
-        // (== attested txid) rather than trusting the wire.
-        let hash = tx.hash;
-        if tx_mempool.add_tx(hash, tx, size_bytes).is_ok() {
-            tx_metrics
-                .transactions_validated
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            TxAdmission::Accepted
-        } else {
-            tx_metrics
-                .transactions_rejected
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            TxAdmission::Rejected
+        // The mempool's capacity, then Phase-1 + Phase-2 validation via LedgerTxValidator, then
+        // the insert (charged its full measure, under the remote fairness lock), keyed on the
+        // verified canonical hash (== attested txid) rather than the wire. The mempool's
+        // Phase-2 generation is read BEFORE each validation, and a validation the basis
+        // overtook is run again (`serve::validate_then_admit`).
+        let canonical_hash = tx.hash;
+        match super::serve::validate_then_admit(
+            validator,
+            tx_mempool,
+            era_id,
+            tx_bytes,
+            tx,
+            size_bytes,
+            dugite_mempool::TxOrigin::Remote,
+        ) {
+            Err(e) => {
+                debug!(
+                    %addr,
+                    tx_hash = %canonical_hash.to_hex(),
+                    reason = ?e,
+                    "N2N tx rejected by validator"
+                );
+                tx_metrics
+                    .transactions_rejected
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                TxAdmission::Rejected
+            }
+            Ok(Ok(_)) => {
+                tx_metrics
+                    .transactions_validated
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                TxAdmission::Accepted
+            }
+            Ok(Err(e)) => {
+                if matches!(e, dugite_mempool::MempoolError::StaleBasis { .. }) {
+                    debug!(
+                        %addr,
+                        tx_hash = %canonical_hash.to_hex(),
+                        "N2N tx not admitted: the Phase-2 basis kept changing under validation \
+                         — the peer may announce it again"
+                    );
+                }
+                tx_metrics
+                    .transactions_rejected
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                TxAdmission::Rejected
+            }
         }
     }
 }
@@ -7257,6 +7283,450 @@ mod tests {
         );
     }
 
+    // ── ChainSync intersection offer: Haskell mkOffsets over the k window ─────
+
+    fn fork_test_hash(chain: u8, n: u64) -> dugite_primitives::hash::Hash32 {
+        let mut b = [0u8; 32];
+        b[0] = chain;
+        b[24..].copy_from_slice(&n.to_be_bytes());
+        dugite_primitives::hash::Hash32::from_bytes(b)
+    }
+
+    /// How the real ChainSync client ended its intersection phase.
+    #[derive(Debug, PartialEq, Eq)]
+    enum IntersectionOutcome {
+        /// The client accepted the intersection and asked for headers.
+        Streaming(dugite_network::codec::Point),
+        /// The client ended ChainSync and reported the peer unsuitable
+        /// (dugite's `ForkTooDeep`).
+        Unsuitable,
+    }
+
+    /// Our chain is blocks `1..=our_len` (chain 0, slot = block number); blocks
+    /// `1..=immutable_len` are in the ImmutableDB, the rest volatile, and the
+    /// ledger is at our tip. The peer's chain shares our blocks `1..=shared`
+    /// and then has `peer_extra` blocks of its own (chain 1). Drive the node's
+    /// real ChainSync client (`make_chainsync_task` -> `chainsync_client_task`)
+    /// with k = `k`; the fake peer answers `MsgFindIntersect` the way the
+    /// Haskell server does, with the FIRST offered point on its chain.
+    ///
+    /// Returns the points the client offered and the outcome.
+    async fn run_intersection_against_peer(
+        k: u64,
+        our_len: u64,
+        immutable_len: u64,
+        shared: u64,
+        peer_extra: u64,
+    ) -> (Vec<dugite_network::codec::Point>, IntersectionOutcome) {
+        run_intersection_scenario(k, our_len, immutable_len, shared, peer_extra, None, false).await
+    }
+
+    /// A volatile block whose bytes decode (`decode_block_minimal`), so the
+    /// client's fork-divergence probe can read its `prev_hash`.
+    fn decodable_test_block(
+        slot: u64,
+        block_no: u64,
+        prev: dugite_primitives::hash::Hash32,
+    ) -> Vec<u8> {
+        use dugite_primitives::block::*;
+        use dugite_primitives::hash::Hash32;
+        let header = BlockHeader {
+            header_hash: Hash32::ZERO,
+            prev_hash: prev,
+            issuer_vkey: vec![1; 32],
+            vrf_vkey: vec![2; 32],
+            vrf_result: VrfOutput {
+                output: vec![3; 64],
+                proof: vec![4; 80],
+            },
+            block_number: dugite_primitives::time::BlockNo(block_no),
+            slot: dugite_primitives::time::SlotNo(slot),
+            epoch_nonce: Hash32::ZERO,
+            body_size: 0,
+            body_hash: Hash32::ZERO,
+            operational_cert: OperationalCert {
+                hot_vkey: vec![5; 32],
+                sequence_number: 0,
+                kes_period: 0,
+                sigma: vec![6; 64],
+            },
+            protocol_version: ProtocolVersion {
+                major: 10,
+                minor: 0,
+            },
+            kes_signature: Vec::new(),
+            nonce_vrf_output: Vec::new(),
+            nonce_vrf_proof: Vec::new(),
+            header_protocol: HeaderProtocol::Praos,
+            prev_nonce: None,
+        };
+        let block = Block {
+            header,
+            transactions: Vec::new(),
+            era: dugite_primitives::era::Era::Conway,
+            raw_cbor: None,
+            byron: None,
+        };
+        dugite_serialization::encode_block(&block, &[7u8; 448])
+    }
+
+    /// [`run_intersection_against_peer`] with the ledger tip set explicitly
+    /// (`ledger = Some((slot, hash, block_no))`; default: our tip) and, with
+    /// `decodable`, volatile blocks whose bytes decode.
+    async fn run_intersection_scenario(
+        k: u64,
+        our_len: u64,
+        immutable_len: u64,
+        shared: u64,
+        peer_extra: u64,
+        ledger: Option<(u64, dugite_primitives::hash::Hash32, u64)>,
+        decodable: bool,
+    ) -> (Vec<dugite_network::codec::Point>, IntersectionOutcome) {
+        use dugite_network::codec::Point as CP;
+        use dugite_network::mux::channel::MuxChannel;
+        use dugite_network::mux::Direction;
+        use dugite_network::protocol::chainsync::{
+            decode_message, encode_message, ChainSyncMessage,
+        };
+        use dugite_primitives::block::{Point, Tip};
+        use dugite_primitives::hash::Hash32;
+        use dugite_primitives::time::{BlockNo, SlotNo};
+        use std::sync::{atomic::AtomicUsize, Arc};
+        use std::time::Duration;
+        use tokio::sync::mpsc;
+        use tokio_util::sync::CancellationToken;
+
+        let (mut lc, mut failure_rx) = ConnectionLifecycleManager::new_for_test_with_failure_rx();
+        lc.security_param = k;
+        // The test manager's own ChainDB directory is already gone; give the
+        // client one whose directory outlives the run.
+        let db_dir = tempfile::tempdir().unwrap();
+        *lc.chain_db.write().await = dugite_storage::ChainDB::open(db_dir.path()).unwrap();
+        {
+            let mut db = lc.chain_db.write().await;
+            let imm: Vec<(SlotNo, Hash32, BlockNo)> = (1..=immutable_len)
+                .map(|n| (SlotNo(n), fork_test_hash(0, n), BlockNo(n)))
+                .collect();
+            let batch: Vec<(SlotNo, &Hash32, BlockNo, &[u8], bool)> = imm
+                .iter()
+                .map(|(s, h, b)| (*s, h, *b, b"imm".as_ref(), false))
+                .collect();
+            db.put_blocks_batch(&batch).unwrap();
+            for n in (immutable_len + 1)..=our_len {
+                let prev = if n == 1 {
+                    Hash32::ZERO
+                } else {
+                    fork_test_hash(0, n - 1)
+                };
+                let cbor = if decodable {
+                    decodable_test_block(n, n, prev)
+                } else {
+                    vec![0]
+                };
+                db.add_block(fork_test_hash(0, n), SlotNo(n), BlockNo(n), prev, cbor)
+                    .unwrap();
+            }
+        }
+        let (l_slot, l_hash, l_no) =
+            ledger.unwrap_or((our_len, fork_test_hash(0, our_len), our_len));
+        lc.ledger_state.write().await.tip = Tip {
+            point: Point::Specific(SlotNo(l_slot), l_hash),
+            block_number: BlockNo(l_no),
+        };
+
+        let peer_has = |p: &CP| match p {
+            CP::Origin => true,
+            CP::Specific(s, h) => {
+                (*s <= shared && *h == *fork_test_hash(0, *s).as_bytes())
+                    || (*s > shared
+                        && *s <= shared + peer_extra
+                        && *h == *fork_test_hash(1, *s).as_bytes())
+            }
+        };
+        let peer_tip_no = shared + peer_extra;
+        let peer_tip_hash = if peer_extra > 0 {
+            fork_test_hash(1, peer_tip_no)
+        } else {
+            fork_test_hash(0, peer_tip_no)
+        };
+
+        let addr: std::net::SocketAddr = "10.0.0.17:3001".parse().unwrap();
+        let (egress_tx, mut egress_rx) =
+            mpsc::channel::<(u16, Direction, tokio_util::bytes::Bytes)>(64);
+        let (ingress_tx, ingress_rx) = mpsc::channel::<tokio_util::bytes::Bytes>(64);
+        let channel = MuxChannel::new(
+            2,
+            Direction::InitiatorDir,
+            egress_tx,
+            ingress_rx,
+            1 << 20,
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let cancel = CancellationToken::new();
+        let task = lc.make_chainsync_task(addr);
+        let handle = tokio::spawn(task(channel, cancel.clone()));
+
+        let (_, _, find) = tokio::time::timeout(Duration::from_secs(5), egress_rx.recv())
+            .await
+            .expect("MsgFindIntersect")
+            .unwrap();
+        let ChainSyncMessage::MsgFindIntersect(offered) = decode_message(&find).unwrap() else {
+            panic!("expected MsgFindIntersect");
+        };
+        let reply = match offered.iter().find(|p| peer_has(p)) {
+            Some(point) => ChainSyncMessage::MsgIntersectFound {
+                point: point.clone(),
+                tip_slot: peer_tip_no,
+                tip_hash: *peer_tip_hash.as_bytes(),
+                tip_block_number: peer_tip_no,
+            },
+            None => ChainSyncMessage::MsgIntersectNotFound {
+                tip_slot: peer_tip_no,
+                tip_hash: *peer_tip_hash.as_bytes(),
+                tip_block_number: peer_tip_no,
+            },
+        };
+        let found = match &reply {
+            ChainSyncMessage::MsgIntersectFound { point, .. } => Some(point.clone()),
+            _ => None,
+        };
+        ingress_tx
+            .send(encode_message(&reply).into())
+            .await
+            .unwrap();
+
+        let outcome = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut egress_open = true;
+            loop {
+                tokio::select! {
+                    f = failure_rx.recv() => {
+                        let (a, kind) = f.expect("failure channel open");
+                        assert_eq!(a, addr);
+                        assert_eq!(kind, PeerFailureKind::Unsuitable, "unexpected failure kind");
+                        return IntersectionOutcome::Unsuitable;
+                    }
+                    m = egress_rx.recv(), if egress_open => {
+                        // The channel closes when the task ends; its failure
+                        // report follows on `failure_rx`.
+                        let Some((_, _, bytes)) = m else {
+                            egress_open = false;
+                            continue;
+                        };
+                        if matches!(decode_message(&bytes), Ok(ChainSyncMessage::MsgRequestNext)) {
+                            return IntersectionOutcome::Streaming(
+                                found.clone().expect("streaming implies an intersection"),
+                            );
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the client neither streamed nor reported the peer");
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+        drop(ingress_tx);
+        (offered, outcome)
+    }
+
+    /// Haskell's offsets for a chain of `len` blocks above an Origin anchor,
+    /// built from the quoted formula (ouroboros-consensus 5.4.0.1
+    /// `MiniProtocol/ChainSync/Client.hs` L2045-2049), independently of
+    /// `dugite_storage::chain_db::mk_offsets`:
+    /// `[0] ++ takeWhile (< l) [fib n | n <- [2 ..]] ++ [l]`, `l = min k len`.
+    fn haskell_offer_points(k: u64, len: u64) -> Vec<dugite_network::codec::Point> {
+        use dugite_network::codec::Point as CP;
+        let l = k.min(len);
+        let mut fibs = vec![0u64, 1];
+        while *fibs.last().unwrap() < l {
+            let n = fibs.len();
+            fibs.push(fibs[n - 1] + fibs[n - 2]);
+        }
+        let mut offsets = vec![0u64];
+        offsets.extend(fibs.iter().skip(2).copied().take_while(|f| *f < l));
+        offsets.push(l);
+        // `selectPointsSpec`: offset i is block `len - i`; offset `len` is the
+        // anchor (Origin here).
+        offsets
+            .into_iter()
+            .map(|o| {
+                if o == len {
+                    CP::Origin
+                } else {
+                    CP::Specific(len - o, *fork_test_hash(0, len - o).as_bytes())
+                }
+            })
+            .collect()
+    }
+
+    /// #1729: the offer is Haskell's `mkOffsets` selection of the current
+    /// chain, k = 40. dugite offered the 10 newest blocks and Origin.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chainsync_offers_haskell_mkoffsets_points() {
+        use dugite_network::codec::Point as CP;
+        // 100 blocks: [0,1,2,3,5,8,13,21,34,40] back from the tip, then Origin
+        // (dugite's final fallback; not in Haskell's list, as the anchor of a
+        // longer-than-k fragment is not genesis).
+        let (offered, _) = run_intersection_against_peer(40, 100, 0, 100, 1).await;
+        let mut expected = haskell_offer_points(40, 100);
+        expected.push(CP::Origin);
+        assert_eq!(offered, expected);
+        // 20 blocks, shorter than k: the list ends at the anchor, Origin.
+        let (offered, _) = run_intersection_against_peer(40, 20, 0, 20, 1).await;
+        assert_eq!(offered, haskell_offer_points(40, 20));
+    }
+
+    /// #1729 / #1723: a fork 15 deep with k = 40 intersects (at offset 21) and
+    /// the client streams. dugite found only Origin and dropped the peer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chainsync_intersects_a_fork_15_deep_within_k() {
+        use dugite_network::codec::Point as CP;
+        // Our tip is block 316, the fork point 301: 15 deep, as in #1723.
+        let (_, outcome) = run_intersection_against_peer(40, 316, 0, 301, 22).await;
+        assert_eq!(
+            outcome,
+            IntersectionOutcome::Streaming(CP::Specific(295, *fork_test_hash(0, 295).as_bytes())),
+            "offset 21 (block 295) is the newest offered point on the peer's chain"
+        );
+    }
+
+    /// A fork k - 1 deep intersects at the oldest offered point, k back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chainsync_intersects_a_fork_k_minus_1_deep() {
+        use dugite_network::codec::Point as CP;
+        let (_, outcome) = run_intersection_against_peer(40, 100, 0, 61, 50).await;
+        assert_eq!(
+            outcome,
+            IntersectionOutcome::Streaming(CP::Specific(60, *fork_test_hash(0, 60).as_bytes()))
+        );
+    }
+
+    /// A fork deeper than k fails as Haskell's does: no offered point within k
+    /// is on the peer's chain (Haskell: `MsgIntersectNotFound` -> `ForkTooDeep`),
+    /// so the client ends ChainSync and reports the peer unsuitable — both when
+    /// the only shared offered point is Origin and when it is one of dugite's
+    /// deeper ImmutableDB anchors.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chainsync_fork_deeper_than_k_is_fork_too_deep() {
+        // No ImmutableDB: the peer shares only Origin.
+        let (_, outcome) = run_intersection_against_peer(40, 100, 0, 59, 60).await;
+        assert_eq!(outcome, IntersectionOutcome::Unsuitable);
+        // Blocks 1..=10 immutable: the peer shares our immutable tip, below the
+        // k window. Its chain cannot be switched to.
+        let (offered, outcome) = run_intersection_against_peer(40, 100, 10, 59, 60).await;
+        assert!(
+            offered.contains(&dugite_network::codec::Point::Specific(
+                10,
+                *fork_test_hash(0, 10).as_bytes()
+            )),
+            "the immutable tip is still offered: {offered:?}"
+        );
+        assert_eq!(outcome, IntersectionOutcome::Unsuitable);
+    }
+
+    /// #552 is kept: a peer BEHIND our k window, whose tip is on our chain,
+    /// still intersects at our immutable tip and is followed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chainsync_peer_behind_the_k_window_is_still_followed() {
+        use dugite_network::codec::Point as CP;
+        let (_, outcome) = run_intersection_against_peer(40, 100, 10, 30, 0).await;
+        assert_eq!(
+            outcome,
+            IntersectionOutcome::Streaming(CP::Specific(10, *fork_test_hash(0, 10).as_bytes()))
+        );
+    }
+
+    /// A peer behind us whose tip is in the ImmutableDB (not the VolatileDB)
+    /// intersects at our immutable tip and is followed: its tip is on our chain.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chainsync_peer_behind_with_tip_in_immutable_db_is_followed() {
+        use dugite_network::codec::Point as CP;
+        // Blocks 1..=50 immutable, 51..=100 volatile; the peer's chain ends
+        // at our immutable tip, block 50.
+        let (_, outcome) = run_intersection_against_peer(40, 100, 50, 50, 0).await;
+        assert_eq!(
+            outcome,
+            IntersectionOutcome::Streaming(CP::Specific(50, *fork_test_hash(0, 50).as_bytes()))
+        );
+    }
+
+    /// #927 state: the ledger (block 30) is behind the immutable tip (block 50)
+    /// and is recovering. An up-to-date peer that shares our immutable tip but
+    /// not the volatile blocks above it must not be demoted, although the
+    /// intersection is below the k window and the peer's tip is not on our
+    /// chain: the ledger has to follow it from the immutable tip.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chainsync_ledger_behind_immutable_does_not_demote_a_peer_below_the_window() {
+        use dugite_network::codec::Point as CP;
+        let (_, outcome) = run_intersection_scenario(
+            40,
+            100,
+            50,
+            50,
+            70,
+            Some((30, fork_test_hash(0, 30), 30)),
+            false,
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            IntersectionOutcome::Streaming(CP::Specific(50, *fork_test_hash(0, 50).as_bytes()))
+        );
+    }
+
+    /// `chain_diverged` state: the ledger tip is not on our stored chain, so
+    /// the volatile window is not offered at all. A peer that intersects at
+    /// our immutable tip must not be demoted by the k-window check.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chainsync_chain_diverged_does_not_demote_a_peer_below_the_window() {
+        use dugite_network::codec::Point as CP;
+        let (offered, outcome) = run_intersection_scenario(
+            40,
+            100,
+            10,
+            10,
+            110,
+            Some((50, fork_test_hash(9, 50), 50)),
+            true,
+        )
+        .await;
+        assert!(
+            !offered.contains(&CP::Specific(100, *fork_test_hash(0, 100).as_bytes())),
+            "test setup: the client must have detected the divergence: {offered:?}"
+        );
+        assert_eq!(
+            outcome,
+            IntersectionOutcome::Streaming(CP::Specific(10, *fork_test_hash(0, 10).as_bytes()))
+        );
+    }
+
+    /// The ledger tip is behind the chain tip by more than k (ledger catching
+    /// up from ChainDB), so it is not in the k window. A peer that intersects
+    /// at the ledger tip can be followed from there and must not be demoted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chainsync_intersection_at_a_lagging_ledger_tip_is_kept() {
+        use dugite_network::codec::Point as CP;
+        let (offered, outcome) = run_intersection_scenario(
+            40,
+            100,
+            0,
+            55,
+            70,
+            Some((50, fork_test_hash(0, 50), 50)),
+            false,
+        )
+        .await;
+        assert_eq!(
+            offered.first(),
+            Some(&CP::Specific(50, *fork_test_hash(0, 50).as_bytes())),
+            "the ledger tip leads the offer"
+        );
+        assert_eq!(
+            outcome,
+            IntersectionOutcome::Streaming(CP::Specific(50, *fork_test_hash(0, 50).as_bytes()))
+        );
+    }
+
     // ── TxSubmission2 task prompt-cancellation tests ──────────────────────────
     //
     // The outer `tokio::select!` in `make_txsubmission_task` already provided
@@ -8841,6 +9311,71 @@ mod blockfetch_leftover_tests {
                 vec![u16::from(era_id)],
                 "{vector}: the validator is asked about the wire era"
             );
+        }
+    }
+
+    /// A validator that advances the mempool's Phase-2 generation WHILE it validates (the
+    /// boundary block landing mid-validation) for its first `advance_first` calls.
+    struct AdvancesWhileValidating {
+        mempool: std::sync::Arc<Mempool>,
+        validations: std::sync::atomic::AtomicUsize,
+        advance_first: usize,
+    }
+    impl TxValidator for AdvancesWhileValidating {
+        fn admission_stamp(&self) -> Option<u64> {
+            Some(self.mempool.phase2_generation())
+        }
+        fn validate_tx(
+            &self,
+            _era_id: u16,
+            _tx_bytes: &[u8],
+        ) -> Result<(), dugite_network::TxValidationError> {
+            use std::sync::atomic::Ordering::SeqCst;
+            if self.validations.fetch_add(1, SeqCst) < self.advance_first {
+                self.mempool.advance_phase2_generation();
+            }
+            Ok(())
+        }
+    }
+
+    /// N2N admission reads the generation BEFORE it validates: a basis change that lands during
+    /// the validation makes the insert stale, and the tx is validated again, not refused.
+    /// Reading the stamp after `validate_tx` would see the new generation, insert at once, and
+    /// validate once. A basis that never settles is bounded.
+    #[test]
+    fn an_n2n_tx_overtaken_by_a_basis_change_is_validated_again() {
+        use dugite_network::TxAdmission;
+        let addr: SocketAddr = "127.0.0.1:3001".parse().unwrap();
+        let block = dugite_serialization::decode_block(&fixture("test_vectors/conway.hex"))
+            .expect("fixture");
+        let tx = block.transactions.first().expect("a tx");
+        let exact = tx.raw_cbor.clone().expect("tx bytes");
+        let hash = *tx.hash.as_bytes();
+        for (advance_first, want, validations) in [
+            (1, TxAdmission::Accepted, 2),
+            (
+                usize::MAX,
+                TxAdmission::Rejected,
+                1 + dugite_network::MAX_STALE_BASIS_RETRIES,
+            ),
+        ] {
+            let mempool =
+                std::sync::Arc::new(Mempool::new(dugite_mempool::MempoolConfig::default()));
+            let metrics = NodeMetrics::new();
+            let v = AdvancesWhileValidating {
+                mempool: mempool.clone(),
+                validations: Default::default(),
+                advance_first,
+            };
+            assert_eq!(
+                admit_n2n_tx(addr, 6, hash, &exact, &mempool, &metrics, &v),
+                want
+            );
+            assert_eq!(
+                v.validations.load(std::sync::atomic::Ordering::SeqCst),
+                validations
+            );
+            assert_eq!(mempool.contains(&tx.hash), want == TxAdmission::Accepted);
         }
     }
 

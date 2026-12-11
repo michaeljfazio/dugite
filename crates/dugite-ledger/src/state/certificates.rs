@@ -427,7 +427,7 @@ impl LedgerState {
                 anchor,
             } => {
                 let key = credential_to_hash(credential);
-                let expiry = self.compute_drep_expiry();
+                let expiry = self.compute_drep_expiry_on_registration();
                 Arc::make_mut(&mut self.gov.governance).dreps.insert(
                     key,
                     DRepRegistration {
