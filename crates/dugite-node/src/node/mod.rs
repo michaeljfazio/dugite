@@ -13660,6 +13660,8 @@ mod ledger_behind_watchdog_tests;
 #[cfg(test)]
 mod ledger_seq_undo_tests;
 #[cfg(test)]
+mod mempool_backpressure_tests;
+#[cfg(test)]
 mod mempool_capacity_tests;
 #[cfg(test)]
 mod mempool_chain_tests;

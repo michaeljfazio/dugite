@@ -44,12 +44,21 @@ impl TxSubmissionServer {
     /// the connection open, while `Convict` (e.g. the delivered body's canonical
     /// id does not match the attested txid, #864) is a fatal integrity violation
     /// that disconnects the peer.
-    pub async fn run<F>(
+    ///
+    /// `on_tx` may wait (a mempool with no room makes the submitter wait for it). The server
+    /// does nothing else for that peer meanwhile, exactly as the Haskell inbound does while
+    /// `mempoolAddTxs` blocks (ouroboros-network-2.0.0.0 `TxSubmission/Inbound/V1.hs` L314,
+    /// V2 `Inbound/V2.hs` L233): it sends no further request, and the txs and tx ids of the
+    /// batch stay unacknowledged until every tx of the reply has been handled, so the peer
+    /// stays in the idle state, which has no time limit (`timeLimitsTxSubmission2`,
+    /// `TxSubmission2/Codec.hs` L83-87), and offers nothing again.
+    pub async fn run<F, Fut>(
         channel: &mut MuxChannel,
         mut on_tx: F,
     ) -> Result<TxSubmissionStats, ProtocolError>
     where
-        F: FnMut(u8, [u8; 32], Vec<u8>) -> TxAdmission + Send,
+        F: FnMut(u8, [u8; 32], Vec<u8>) -> Fut + Send,
+        Fut: std::future::Future<Output = TxAdmission> + Send,
     {
         let mut stats = TxSubmissionStats::default();
 
@@ -239,7 +248,7 @@ impl TxSubmissionServer {
                                 // callback along with the txid the PEER ATTESTED.
                                 // The callback recomputes blake2b_256(body) and
                                 // convicts the peer on mismatch (#864).
-                                match on_tx(era_id, tx_id, tx_bytes) {
+                                match on_tx(era_id, tx_id, tx_bytes).await {
                                     TxAdmission::Accepted => stats.txs_accepted += 1,
                                     TxAdmission::Rejected => stats.txs_rejected += 1,
                                     TxAdmission::ConvictUndecodable => {
@@ -337,7 +346,7 @@ mod tests {
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
 
         let handle = tokio::spawn(async move {
-            TxSubmissionServer::run(&mut channel, |_era, _tx_id, _tx_bytes| {
+            TxSubmissionServer::run(&mut channel, |_era, _tx_id, _tx_bytes| async {
                 TxAdmission::Accepted
             })
             .await
@@ -399,7 +408,7 @@ mod tests {
         let handle = tokio::spawn(async move {
             TxSubmissionServer::run(&mut channel, move |era, tx_id, tx_bytes| {
                 accepted_clone.lock().unwrap().push((tx_id, tx_bytes, era));
-                TxAdmission::Accepted // accept all
+                async { TxAdmission::Accepted } // accept all
             })
             .await
         });
@@ -486,7 +495,7 @@ mod tests {
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
 
         let handle = tokio::spawn(async move {
-            TxSubmissionServer::run(&mut channel, |_era, _tx_id, _tx_bytes| {
+            TxSubmissionServer::run(&mut channel, |_era, _tx_id, _tx_bytes| async {
                 TxAdmission::Accepted
             })
             .await
@@ -526,7 +535,7 @@ mod tests {
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
 
         let handle = tokio::spawn(async move {
-            TxSubmissionServer::run(&mut channel, |_era, _tx_id, _tx_bytes| {
+            TxSubmissionServer::run(&mut channel, |_era, _tx_id, _tx_bytes| async {
                 TxAdmission::Accepted
             })
             .await
@@ -590,8 +599,10 @@ mod tests {
 
         let handle = tokio::spawn(async move {
             // Callback simulates the node's blake2b(body) check failing.
-            TxSubmissionServer::run(&mut channel, |_era, _tx_id, _tx_bytes| TxAdmission::Convict)
-                .await
+            TxSubmissionServer::run(&mut channel, |_era, _tx_id, _tx_bytes| async {
+                TxAdmission::Convict
+            })
+            .await
         });
 
         ingress_tx
@@ -642,7 +653,7 @@ mod tests {
 
         let handle = tokio::spawn(async move {
             // Callback simulates the node's blake2b(body) check failing.
-            TxSubmissionServer::run(&mut channel, |_era, _tx_id, _tx_bytes| {
+            TxSubmissionServer::run(&mut channel, |_era, _tx_id, _tx_bytes| async {
                 TxAdmission::ConvictUndecodable
             })
             .await
@@ -695,7 +706,7 @@ mod tests {
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
 
         let handle = tokio::spawn(async move {
-            TxSubmissionServer::run(&mut channel, |_era, _tx_id, _tx_bytes| {
+            TxSubmissionServer::run(&mut channel, |_era, _tx_id, _tx_bytes| async {
                 TxAdmission::Accepted
             })
             .await

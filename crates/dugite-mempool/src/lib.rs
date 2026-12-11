@@ -227,13 +227,22 @@ struct MempoolEntry {
 /// efficient block production. The index uses cross-multiplication
 /// comparison to avoid precision loss from integer division.
 ///
+/// A submitter's place in the queue [`Mempool::enter_admission_queue`] hands out; it is held
+/// for as long as this lives.
+#[must_use = "the place in the queue is given up when this drops"]
+pub struct AdmissionTurn {
+    _remote: Option<tokio::sync::OwnedMutexGuard<()>>,
+    _all: tokio::sync::OwnedMutexGuard<()>,
+}
+
 /// Capacity is enforced across multiple dimensions: transaction count,
 /// total bytes, execution units (mem + steps), and reference script bytes.
 /// A transaction that does not fit is refused and nothing is evicted: as in
 /// Haskell (`pureTryAddTx`, ouroboros-consensus release-5.4.0.1 `Mempool/Update.hs`
 /// L423-425), the pool's content changes only when a block is applied, a tx expires
-/// or revalidation drops it. (Haskell blocks the submitter until there is room; that
-/// is not implemented here, so the submitter is refused.)
+/// or revalidation drops it. Haskell blocks the submitter until there is room: the node's
+/// submission paths do the same, through [`Mempool::enter_admission_queue`] and
+/// [`Mempool::room_changed`]; [`MempoolError::Full`] is what the insert itself says.
 ///
 /// Input-conflict checking is enforced at admission: a new transaction whose
 /// inputs overlap with any existing mempool transaction is rejected immediately
@@ -313,6 +322,26 @@ pub struct Mempool {
     remote_fifo: Mutex<()>,
     /// Fairness mutex for all submissions — local acquires only this, remote acquires both
     all_fifo: Mutex<()>,
+    /// The submitters' turn queue, remote half: one submitter at a time may wait for room, and
+    /// the rest queue behind it in arrival order (a fair `tokio` mutex is a FIFO). Haskell's
+    /// `mpEnvAddTxsRemoteFifo` (ouroboros-consensus release-5.4.0.1 `Mempool/Update.hs`
+    /// L98-104): a remote peer's submitter waits on it and then on `all_turn`.
+    ///
+    /// These are NOT `remote_fifo` / `all_fifo`, which serialise only the instant of an insert
+    /// and the revalidation pass. A submitter holds its turn across the validation and across
+    /// the wait for room, and the validation reads the ledger; holding an insert lock there
+    /// would take the ledger read behind a queued block-apply writer while the rollback pass
+    /// holds that read and waits for the insert lock.
+    remote_turn: Arc<tokio::sync::Mutex<()>>,
+    /// The submitters' turn queue, global half: every submitter waits on it (`mpEnvAddTxsAllFifo`,
+    /// L101, L106); a local client takes this one only, so it is served before the remote
+    /// submitters queued on `remote_turn`.
+    all_turn: Arc<tokio::sync::Mutex<()>>,
+    /// Advanced whenever the pool's room can have grown: a tx leaves it (a block, an expiry,
+    /// a revalidation, a rollback drain) or its capacity changes. A submitter waiting for room
+    /// parks until it moves (Haskell's `check $ isMempoolSize is /= prevSize`, `Update.hs`
+    /// L200-205, which retries once the size has changed).
+    room: tokio::sync::watch::Sender<u64>,
     /// Notifies waiting TxSubmission2 clients when new transactions arrive.
     /// Uses `notify_waiters()` so all blocked peers wake simultaneously.
     tx_notify: Arc<tokio::sync::Notify>,
@@ -427,6 +456,9 @@ impl Mempool {
             capacity_override: RwLock::new(None),
             remote_fifo: Mutex::new(()),
             all_fifo: Mutex::new(()),
+            remote_turn: Arc::new(tokio::sync::Mutex::new(())),
+            all_turn: Arc::new(tokio::sync::Mutex::new(())),
+            room: tokio::sync::watch::channel(0).0,
             tx_notify: Arc::new(tokio::sync::Notify::new()),
             tx_events: broadcast::channel(TX_EVENT_CHANNEL_CAP).0,
             phase2_generation: AtomicU64::new(0),
@@ -463,6 +495,44 @@ impl Mempool {
             TxOrigin::Local,
             validated_at,
         )
+    }
+
+    /// Take a place in the submitters' queue, and keep it until the returned [`AdmissionTurn`]
+    /// drops. A remote peer's submitter waits for the remote turn and then the global one, a
+    /// local client's for the global one only: Haskell's `implAddTx` (ouroboros-consensus
+    /// release-5.4.0.1 `Mempool/Update.hs` L82-110). The holder is the one submitter that may
+    /// wait for room (see [`Self::room_changed`]); the others wait their turn, in order, so a
+    /// small tx cannot repeatedly overtake a large one that is waiting for room.
+    ///
+    /// Dropping the future before it completes, or the turn after it, gives the place up.
+    pub async fn enter_admission_queue(&self, origin: TxOrigin) -> AdmissionTurn {
+        let remote = match origin {
+            TxOrigin::Remote => Some(self.remote_turn.clone().lock_owned().await),
+            TxOrigin::Local => None,
+        };
+        let all = self.all_turn.clone().lock_owned().await;
+        AdmissionTurn {
+            _remote: remote,
+            _all: all,
+        }
+    }
+
+    /// A counter that moves whenever the pool's room can have grown. Read it BEFORE trying to
+    /// admit a tx, and hand it to [`Self::room_changed`] if the tx did not fit.
+    pub fn room_version(&self) -> u64 {
+        *self.room.borrow()
+    }
+
+    /// Resolves once the pool's room has changed since `seen` was read (immediately if it
+    /// already has): the point to try a tx that did not fit again.
+    pub async fn room_changed(&self, seen: u64) {
+        let mut rx = self.room.subscribe();
+        // The sender lives in `self`, so the channel cannot close while this runs.
+        let _ = rx.wait_for(|version| *version != seen).await;
+    }
+
+    fn signal_room(&self) {
+        self.room.send_modify(|version| *version += 1);
     }
 
     /// Hold one of the admission locks, so a test can observe which an admission path takes:
@@ -573,9 +643,9 @@ impl Mempool {
     /// (ouroboros-consensus release-5.4.0.1 `Mempool/Update.hs` L227-236 and L423-425): does
     /// `measure` fit what the mempool holds now?
     ///
-    /// Haskell blocks the submitter while it does not; dugite refuses with
-    /// [`MempoolError::Full`]. Nothing is evicted, whatever the tx's fee. The insert
-    /// re-checks under its lock.
+    /// Haskell blocks the submitter while it does not; this reports the refusal
+    /// ([`MempoolError::Full`]) and the caller waits ([`Self::room_changed`]). Nothing is
+    /// evicted, whatever the tx's fee. The insert re-checks under its lock.
     pub fn check_capacity(&self, measure: &TxMeasure) -> Result<(), MempoolError> {
         match self.exceeds_capacity(
             usize::try_from(measure.bytes).unwrap_or(usize::MAX),
@@ -1334,6 +1404,7 @@ impl Mempool {
         // growth under adversarial churn (not just from evict_expired).
         self.maybe_compact_order();
 
+        self.signal_room();
         Some(removed_tx)
     }
 
@@ -1705,6 +1776,8 @@ impl Mempool {
                 ?override_bytes,
                 "Mempool capacity set from the protocol parameters",
             );
+            drop(cfg);
+            self.signal_room();
         }
     }
 
@@ -1944,6 +2017,7 @@ impl Mempool {
         if !txs.is_empty() {
             info!(drained = txs.len(), "Mempool: drained all transactions");
         }
+        self.signal_room();
         txs
     }
 
@@ -1966,6 +2040,7 @@ impl Mempool {
         if count > 0 {
             info!(removed = count, "Mempool: cleared all transactions");
         }
+        self.signal_room();
     }
 
     // -------------------------------------------------------------------------
@@ -6208,6 +6283,121 @@ mod tests {
         mempool.add_tx(hash, tx, 200).expect("admit");
         mempool.remove_tx_with_reason(&hash, MempoolRemoveReason::Manual);
         assert!(!mempool.contains(&hash));
+    }
+
+    // ─── Submitters' queue and the room signal ───────────────────────────────
+
+    /// `room_changed(seen)` resolves at once when the room has already changed since `seen`,
+    /// and parks until a tx leaves the pool (or the capacity changes) when it has not.
+    #[tokio::test]
+    async fn room_changed_parks_until_a_tx_leaves() {
+        let mempool = Arc::new(Mempool::new(MempoolConfig::default()));
+        let hash = Hash32::from_bytes([77u8; 32]);
+        let mut tx = make_dummy_tx();
+        tx.hash = hash;
+        mempool.add_tx(hash, tx, 200).expect("admit");
+
+        let seen = mempool.room_version();
+        let waiter = {
+            let mempool = mempool.clone();
+            tokio::spawn(async move { mempool.room_changed(seen).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!waiter.is_finished(), "an insert does not make room");
+        mempool.remove_tx(&hash);
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+            .await
+            .expect("woken by the removal")
+            .unwrap();
+        // The version was read before the removal: a later wait on it does not park.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            mempool.room_changed(seen),
+        )
+        .await
+        .expect("already changed since `seen`");
+    }
+
+    /// The queue of submitters is FIFO and a local client skips the peers' half: the place is
+    /// held until the turn drops, and a dropped (cancelled) wait gives its place up.
+    #[tokio::test]
+    async fn the_submitters_queue_is_fifo_and_local_clients_skip_the_peers_half() {
+        let mempool = Arc::new(Mempool::new(MempoolConfig::default()));
+        let order = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let first = mempool.enter_admission_queue(TxOrigin::Remote).await;
+
+        let spawn = |name: &'static str, origin: TxOrigin| {
+            let (mempool, order) = (mempool.clone(), order.clone());
+            tokio::spawn(async move {
+                let _turn = mempool.enter_admission_queue(origin).await;
+                order.lock().push(name);
+            })
+        };
+        let peer_b = spawn("peer B", TxOrigin::Remote);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let peer_c = spawn("peer C", TxOrigin::Remote);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let local = spawn("local", TxOrigin::Local);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            order.lock().is_empty(),
+            "the first submitter holds its turn"
+        );
+
+        // A cancelled wait (a closed connection) gives its place up.
+        let cancelled = spawn("cancelled", TxOrigin::Remote);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        cancelled.abort();
+
+        drop(first);
+        for task in [peer_b, peer_c, local] {
+            tokio::time::timeout(std::time::Duration::from_secs(5), task)
+                .await
+                .expect("served in turn")
+                .unwrap();
+        }
+        let order = order.lock().clone();
+        assert!(
+            !order.contains(&"cancelled"),
+            "a cancelled wait is not served: {order:?}"
+        );
+        // The first submitter let go of the peers' half and then the global one. The local
+        // client was already queued on the global half; B had only just been woken for the
+        // peers' half and queues on the global one behind it; C is behind B on the peers'.
+        assert_eq!(order, vec!["local", "peer B", "peer C"]);
+    }
+
+    /// A submitter parked for room holds no lock the revalidation pass needs: only its place in
+    /// the queue. A pass over the pool runs while it waits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_submitter_waiting_for_room_does_not_block_the_revalidation_pass() {
+        let mempool = Arc::new(Mempool::new(MempoolConfig::default()));
+        let hash = Hash32::from_bytes([78u8; 32]);
+        let mut tx = make_dummy_tx();
+        tx.hash = hash;
+        mempool.add_tx(hash, tx, 200).expect("admit");
+
+        let (m, seen) = (mempool.clone(), mempool.room_version());
+        let waiter = tokio::spawn(async move {
+            let _turn = m.enter_admission_queue(TxOrigin::Remote).await;
+            m.room_changed(seen).await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!waiter.is_finished());
+
+        let m = mempool.clone();
+        let removed = tokio::task::spawn_blocking(move || {
+            m.revalidate_atomically(None, |_| |_tx: &Transaction| false)
+        });
+        let removed = tokio::time::timeout(std::time::Duration::from_secs(10), removed)
+            .await
+            .expect("the pass runs while a submitter waits for room")
+            .unwrap();
+        assert_eq!(removed, vec![hash]);
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+            .await
+            .expect("the removal made room")
+            .unwrap();
     }
 
     // ─── Certificate-bearing tx: mempool admit → forge include ───────────────
