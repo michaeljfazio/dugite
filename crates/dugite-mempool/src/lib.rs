@@ -618,33 +618,22 @@ impl Mempool {
 
     /// Set what the pool may hold; returns whether any limit changed.
     ///
-    /// Deliberately no signal to the waiters: Haskell's parked adder re-checks only when the
-    /// pool's (count, bytes) changes (`Mempool/Update.hs` L202-205), and a sync that
-    /// recomputes `isCapacity` (`Impl/Common.hs` L512) but removes nothing does not wake it.
-    /// A capacity change IS a change of the admission basis, though: the generation advances,
-    /// so a submitter that judged a tx before it and inserts after it is made to judge again
-    /// (`StaleBasis`) instead of being refused by a capacity its measure was not checked
-    /// against. `advance_generation` is false only inside the revalidation pass, which has
-    /// advanced it already under the admission locks.
+    /// This is the SHARED copy of the capacity, written only by the node task (startup, every
+    /// block applied, every rollback, the forge prefix) and by the rollback's revalidation
+    /// pass, and used for the pool's metrics and its bounds. No admission decision reads it: a
+    /// submitter is judged against the capacity of the parameters it was judged under, which
+    /// travels with it to the insert (see [`Self::add_tx_measured_judged`]).
+    ///
+    /// No signal to the waiters: Haskell's parked adder re-checks only when the pool's (count,
+    /// bytes) changes (`Mempool/Update.hs` L202-205), and a sync that recomputes `isCapacity`
+    /// (`Impl/Common.hs` L512) but removes nothing does not wake it.
     fn set_limits(
         &self,
         bytes: usize,
         ex_mem: u64,
         ex_steps: u64,
         ref_scripts_bytes: usize,
-        advance_generation: bool,
     ) -> bool {
-        {
-            // The common case (a refresh that changes nothing) takes only the read lock.
-            let cfg = self.config.read();
-            if cfg.max_bytes == bytes
-                && cfg.max_ex_mem == ex_mem
-                && cfg.max_ex_steps == ex_steps
-                && cfg.max_ref_scripts_bytes == ref_scripts_bytes
-            {
-                return false;
-            }
-        }
         let mut cfg = self.config.write();
         let changed = cfg.max_bytes != bytes
             || cfg.max_ex_mem != ex_mem
@@ -655,10 +644,6 @@ impl Mempool {
             cfg.max_ex_mem = ex_mem;
             cfg.max_ex_steps = ex_steps;
             cfg.max_ref_scripts_bytes = ref_scripts_bytes;
-            drop(cfg);
-            if advance_generation {
-                self.phase2_generation.fetch_add(1, Ordering::SeqCst);
-            }
         }
         changed
     }
@@ -735,6 +720,7 @@ impl Mempool {
             0,
             TxOrigin::Local,
             None,
+            None,
         )
     }
 
@@ -764,6 +750,7 @@ impl Mempool {
             usize::try_from(ref_scripts_bytes).unwrap_or(usize::MAX),
             origin,
             None,
+            None,
         )
     }
 
@@ -774,16 +761,55 @@ impl Mempool {
     /// Haskell blocks the submitter while it does not; this reports the refusal
     /// ([`MempoolError::Full`]) and the caller waits ([`Self::room_changed`]). Nothing is
     /// evicted, whatever the tx's fee. The insert re-checks under its lock.
+    ///
+    /// Against the SHARED copy of the capacity, so no admission decision uses it: the node's
+    /// validator checks with [`Self::check_capacity_within`] against the capacity of the
+    /// parameters it judges under. Kept for the pool's own tests.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn check_capacity(&self, measure: &TxMeasure) -> Result<(), MempoolError> {
+        self.check_capacity_in(measure, None)
+    }
+
+    /// [`Self::check_capacity`] against `capacity`, the capacity of the parameters the tx is
+    /// being judged under ([`Self::capacity_for`]).
+    pub fn check_capacity_within(
+        &self,
+        measure: &TxMeasure,
+        capacity: &TxMeasure,
+    ) -> Result<(), MempoolError> {
+        self.check_capacity_in(measure, Some(capacity))
+    }
+
+    fn check_capacity_in(
+        &self,
+        measure: &TxMeasure,
+        capacity: Option<&TxMeasure>,
+    ) -> Result<(), MempoolError> {
         match self.exceeds_capacity(
             usize::try_from(measure.bytes).unwrap_or(usize::MAX),
             measure.ex_mem,
             measure.ex_steps,
             usize::try_from(measure.ref_scripts_bytes).unwrap_or(usize::MAX),
+            capacity,
         ) {
             Some((dimension, max)) => Err(MempoolError::Full { dimension, max }),
             None => Ok(()),
         }
+    }
+
+    /// `computeMempoolCapacity` for the ledger parameters `pp` in `era`, with this pool's bytes
+    /// override: a pure function of its arguments and of the override, so a judgement made
+    /// under one snapshot of the parameters computes the capacity of that snapshot, whatever
+    /// the shared copy holds.
+    pub fn capacity_for(
+        &self,
+        pp: &dugite_primitives::protocol_params::ProtocolParameters,
+        era: dugite_primitives::era::Era,
+    ) -> TxMeasure {
+        capacity::compute_mempool_capacity(
+            capacity::block_capacity(pp, era),
+            *self.capacity_override.read(),
+        )
     }
 
     /// Add a transaction with full multi-dimensional capacity tracking and fairness.
@@ -818,6 +844,7 @@ impl Mempool {
             ref_scripts_bytes,
             origin,
             None,
+            None,
         )
     }
 
@@ -847,6 +874,58 @@ impl Mempool {
             ref_scripts_bytes,
             origin,
             Some(validated_at),
+            None,
+        )
+    }
+
+    /// [`Self::add_tx_measured_at_generation`] for a tx judged against `judged`, the capacity
+    /// of the parameters it was judged under ([`Self::capacity_for`]): the insert checks the
+    /// pool's totals against THAT capacity, not the shared copy.
+    ///
+    /// While a submitter holds the turn, no other insert runs, so the pool between its
+    /// judgement and its insert only shrinks. A tx that fit capacity C(pp) at judgement fits it
+    /// at insert. Admitting it is Haskell's `tryAddTx` against the snapshot (pp, C(pp))
+    /// followed by a sync (`Mempool/Update.hs` L209, L423-425; `Impl/Common.hs` L512): the
+    /// node task's refresh to the newer parameters, if one ran in between, is that sync. The
+    /// outcome is one Haskell can produce, never a refusal by a capacity the tx was not
+    /// measured against.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_tx_measured_judged(
+        &self,
+        tx_hash: TransactionHash,
+        tx: Transaction,
+        size_bytes: usize,
+        ref_scripts_bytes: u64,
+        origin: TxOrigin,
+        validated_at: Option<u64>,
+        judged: Option<TxMeasure>,
+    ) -> Result<MempoolAddResult, MempoolError> {
+        let fee = tx.body.fee;
+        let (ex_mem, ex_steps) = capacity::tx_total_ex_units(&tx);
+        let measure_bytes = capacity::tx_in_block_size(&tx, size_bytes as u64);
+        self.add_tx_admit(
+            tx_hash,
+            tx,
+            size_bytes,
+            usize::try_from(measure_bytes).unwrap_or(usize::MAX),
+            fee,
+            ex_mem,
+            ex_steps,
+            usize::try_from(ref_scripts_bytes).unwrap_or(usize::MAX),
+            origin,
+            validated_at,
+            judged,
+        )
+    }
+
+    /// Whether the remote and the global admission turns are held, as `(remote, all)`: a probe
+    /// of each queue on its own, for tests.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn turns_held_for_test(&self) -> (bool, bool) {
+        (
+            self.remote_turn.try_lock().is_err(),
+            self.all_turn.try_lock().is_err(),
         )
     }
 
@@ -876,6 +955,7 @@ impl Mempool {
             usize::try_from(ref_scripts_bytes).unwrap_or(usize::MAX),
             origin,
             Some(validated_at),
+            None,
         )
     }
 
@@ -897,6 +977,7 @@ impl Mempool {
         ref_scripts_bytes: usize,
         origin: TxOrigin,
         validated_at: Option<u64>,
+        judged: Option<TxMeasure>,
     ) -> Result<MempoolAddResult, MempoolError> {
         // Dual-FIFO fairness: remote acquires remote_fifo then all_fifo,
         // local acquires only all_fifo. This gives local clients equal weight
@@ -924,6 +1005,7 @@ impl Mempool {
             ex_units_mem,
             ex_units_steps,
             ref_scripts_bytes,
+            judged,
         )
     }
 
@@ -985,7 +1067,7 @@ impl Mempool {
         // its stamp stale (`StaleBasis`), so it validates again against the new ledger.
         self.phase2_generation.fetch_add(1, Ordering::SeqCst);
         if let Some((pp, era)) = capacity_from {
-            self.sync_capacity(pp, era, false);
+            self.update_capacity_from_params(pp, era);
         }
         let mut is_valid = make_check(self);
         let mut removed = Vec::new();
@@ -1014,6 +1096,7 @@ impl Mempool {
         ex_units_mem: u64,
         ex_units_steps: u64,
         ref_scripts_bytes: usize,
+        judged: Option<TxMeasure>,
     ) -> Result<MempoolAddResult, MempoolError> {
         // Check if already exists (idempotent re-submission is silently accepted)
         if self.txs.contains_key(&tx_hash) {
@@ -1049,6 +1132,7 @@ impl Mempool {
             ex_units_mem,
             ex_units_steps,
             ref_scripts_bytes,
+            judged.as_ref(),
         ) {
             debug!(
                 hash = %tx_hash.to_hex(),
@@ -1067,7 +1151,11 @@ impl Mempool {
         // This eliminates the TOCTOU race between checking txs.len() and inserting.
         let (cfg_max_txs, cfg_max_bytes) = {
             let cfg = self.config.read();
-            (cfg.max_transactions, cfg.max_bytes)
+            let bytes = match judged.as_ref() {
+                Some(c) => usize::try_from(c.bytes).unwrap_or(usize::MAX),
+                None => cfg.max_bytes,
+            };
+            (cfg.max_transactions, bytes)
         };
         let count = self.tx_count.fetch_add(1, Ordering::Relaxed);
         if count >= cfg_max_txs {
@@ -1242,16 +1330,28 @@ impl Mempool {
         new_ex_mem: u64,
         new_ex_steps: u64,
         new_ref_scripts: usize,
+        judged: Option<&TxMeasure>,
     ) -> Option<(CapacityDimension, u64)> {
+        let to_usize = |v: u64| usize::try_from(v).unwrap_or(usize::MAX);
         let (cfg_max_txs, cfg_max_bytes, cfg_max_ex_mem, cfg_max_ex_steps, cfg_max_ref) = {
             let cfg = self.config.read();
-            (
-                cfg.max_transactions,
-                cfg.max_bytes,
-                cfg.max_ex_mem,
-                cfg.max_ex_steps,
-                cfg.max_ref_scripts_bytes,
-            )
+            match judged {
+                // The capacity of the parameters the tx was judged under, not the shared copy.
+                Some(c) => (
+                    cfg.max_transactions,
+                    to_usize(c.bytes),
+                    c.ex_mem,
+                    c.ex_steps,
+                    to_usize(c.ref_scripts_bytes),
+                ),
+                None => (
+                    cfg.max_transactions,
+                    cfg.max_bytes,
+                    cfg.max_ex_mem,
+                    cfg.max_ex_steps,
+                    cfg.max_ref_scripts_bytes,
+                ),
+            }
         };
 
         let count = self.tx_count.load(Ordering::Relaxed);
@@ -1877,15 +1977,6 @@ impl Mempool {
         pp: &dugite_primitives::protocol_params::ProtocolParameters,
         era: dugite_primitives::era::Era,
     ) {
-        self.sync_capacity(pp, era, true);
-    }
-
-    fn sync_capacity(
-        &self,
-        pp: &dugite_primitives::protocol_params::ProtocolParameters,
-        era: dugite_primitives::era::Era,
-        advance_generation: bool,
-    ) {
         self.max_tx_size.store(pp.max_tx_size, Ordering::Release);
         let override_bytes = *self.capacity_override.read();
         let cap =
@@ -1896,7 +1987,6 @@ impl Mempool {
             cap.ex_mem,
             cap.ex_steps,
             to_usize(cap.ref_scripts_bytes),
-            advance_generation,
         );
         if changed {
             info!(

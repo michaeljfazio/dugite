@@ -284,8 +284,10 @@ pub struct PeerConnection {
     /// cancels it when the bearer dies, so a responder parked inside a handler (a tx waiting
     /// for mempool room, holding its places in the admission queues) is torn down at once, as
     /// Haskell's mux job pool cancels the mini-protocol threads. The CLIENT tasks hang off
-    /// `cancel` itself, which a mux exit does not cancel: they see their channel close and
-    /// report the failure with its error, as they always did.
+    /// `cancel` itself, which a mux exit does not cancel, so their teardown is exactly what
+    /// it was before: a client's channel does NOT see the bearer close (the `MuxHandle` keeps
+    /// the ingress senders alive), so the connection is found dead by the sweep
+    /// (`cleanup_dead_connections`, which sees the mux task finished), which shuts it down.
     server_cancel: CancellationToken,
 
     // ── Running protocol task handles ──
@@ -547,8 +549,8 @@ impl PeerConnection {
             // The bearer is gone: stop the responder tasks now (Haskell's mux job pool
             // cancels the mini-protocol threads when the mux ends), so one parked in a
             // handler does not hold its admission turns until the periodic dead-connection
-            // sweep. The error was reported above and the client tasks, which are not
-            // cancelled here, report their own failure.
+            // sweep. The error was reported above; the client tasks are not cancelled here
+            // and are torn down by the sweep, as before.
             mux_cancel.cancel();
             result
         });
@@ -725,8 +727,8 @@ impl PeerConnection {
             // The bearer is gone: stop the responder tasks now (Haskell's mux job pool
             // cancels the mini-protocol threads when the mux ends), so one parked in a
             // handler does not hold its admission turns until the periodic dead-connection
-            // sweep. The error was reported above and the client tasks, which are not
-            // cancelled here, report their own failure.
+            // sweep. The error was reported above; the client tasks are not cancelled here
+            // and are torn down by the sweep, as before.
             mux_cancel.cancel();
             result
         });

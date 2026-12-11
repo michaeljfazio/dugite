@@ -894,17 +894,21 @@ pub(crate) fn admit_validated(
     origin: dugite_mempool::TxOrigin,
     stamp: Option<u64>,
 ) -> Result<dugite_mempool::MempoolAddResult, dugite_mempool::MempoolError> {
-    match stamp {
-        Some(g) => mempool.add_tx_measured_at_generation(
-            tx_hash,
-            tx,
-            size_bytes,
-            charge.ref_scripts_bytes,
-            origin,
-            g,
-        ),
-        None => mempool.add_tx_measured(tx_hash, tx, size_bytes, charge.ref_scripts_bytes, origin),
-    }
+    let judged = charge.capacity.map(|c| dugite_mempool::TxMeasure {
+        bytes: c.bytes,
+        ex_mem: c.ex_mem,
+        ex_steps: c.ex_steps,
+        ref_scripts_bytes: c.ref_scripts_bytes,
+    });
+    mempool.add_tx_measured_judged(
+        tx_hash,
+        tx,
+        size_bytes,
+        charge.ref_scripts_bytes,
+        origin,
+        stamp,
+        judged,
+    )
 }
 
 impl TxValidator for LedgerTxValidator {
@@ -1165,19 +1169,22 @@ impl LedgerTxValidator {
         let mut charge = MempoolCharge::default();
         if let (true, Some(mempool)) = (for_mempool, self.mempool.as_ref()) {
             let pp = &ledger.epochs.protocol_params;
-            // The capacity this tx is checked against comes from the SAME parameters its
-            // measure is judged under, the ones this read guard holds. Haskell writes
-            // `isLedgerState` and `isCapacity` together at sync (`Mempool/Impl/Common.hs`
-            // L512) and `tryAddTx` reads both from one state snapshot (`Update.hs` L209,
-            // L423-425), so a tx within the per-tx limits can never meet a capacity from
-            // other parameters. Here the node refreshes the mempool's copy only after the
-            // apply or rollback that changed the parameters has released the ledger's write
-            // lock; refreshing from inside this read guard closes that window. (Refreshing
-            // under the apply's write lock instead would still leave the insert, which runs
-            // after this guard drops, free to see a copy from other parameters; the change
-            // also advances the admission generation, so such an insert judges again.)
-            // Not a wake: a capacity change signals no parked submitter.
-            mempool.update_capacity_from_params(pp, ledger_era);
+            // The measure and the capacity come from ONE snapshot: the parameters this read
+            // guard holds, and the era derived under it (the lock order is ledger, then era
+            // history, as sync.rs takes them). Haskell writes `isLedgerState` and `isCapacity`
+            // together at sync (`Mempool/Impl/Common.hs` L512) and `tryAddTx` reads both from
+            // one state (`Update.hs` L209, L423-425), so a tx within the per-tx limits never
+            // meets a capacity from other parameters. Here the node refreshes the mempool's
+            // shared copy only after the apply or rollback that changed the parameters has
+            // released the ledger lock, so this judgement never reads that copy: it computes
+            // the capacity from `pp` itself (`computeMempoolCapacity`, the operator's bytes
+            // override included), checks against it, and hands it to the insert in the charge.
+            // This function is a pure reader: it writes nothing shared and advances no
+            // generation. (The insert's side of the argument is on
+            // `Mempool::add_tx_measured_judged`.)
+            let snapshot_era =
+                tokio::task::block_in_place(|| self.era_history.blocking_read().current_era());
+            let capacity = mempool.capacity_for(pp, snapshot_era);
             let reject_measure = |errors: Vec<dugite_ledger::validation::ValidationError>| {
                 self.metrics
                     .transactions_rejected
@@ -1190,18 +1197,28 @@ impl LedgerTxValidator {
                 tracing::debug!(tx_hash = %tx.hash, reason = %e, "tx does not fit the mempool");
                 dugite_network::AdmissionBlock::NoRoom
             };
-            let phase1 = dugite_mempool::capacity::measure_phase1(&tx, tx_size, pp, ledger_era)
+            let phase1 = dugite_mempool::capacity::measure_phase1(&tx, tx_size, pp, snapshot_era)
                 .map_err(reject_measure)?;
-            mempool.check_capacity(&phase1).map_err(no_room)?;
+            mempool
+                .check_capacity_within(&phase1, &capacity)
+                .map_err(no_room)?;
             let ref_scripts_bytes =
-                dugite_mempool::capacity::measure_ref_scripts(&tx, &utxo_view, pp, ledger_era)
+                dugite_mempool::capacity::measure_ref_scripts(&tx, &utxo_view, pp, snapshot_era)
                     .map_err(|e| reject_measure(vec![*e]))?;
             let full = dugite_mempool::TxMeasure {
                 ref_scripts_bytes,
                 ..phase1
             };
-            mempool.check_capacity(&full).map_err(no_room)?;
+            mempool
+                .check_capacity_within(&full, &capacity)
+                .map_err(no_room)?;
             charge.ref_scripts_bytes = ref_scripts_bytes;
+            charge.capacity = Some(dugite_network::JudgedCapacity {
+                bytes: capacity.bytes,
+                ex_mem: capacity.ex_mem,
+                ex_steps: capacity.ex_steps,
+                ref_scripts_bytes: capacity.ref_scripts_bytes,
+            });
         }
 
         // The MEMPOOL rule's own refusal (below PV 11): submission and mempool

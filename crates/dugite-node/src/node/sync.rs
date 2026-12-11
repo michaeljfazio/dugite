@@ -531,8 +531,11 @@ impl Node {
     /// ledger at its tip, so a parameter change that takes effect at an epoch boundary is seen
     /// at the first block of the new epoch, not from the last slot of the old one.
     pub(crate) async fn refresh_mempool_capacity(&self) {
-        let era = self.era_history.read().await.current_era();
+        // One snapshot: the era is read under the ledger guard (the lock order is ledger, then
+        // era history), so the parameters and the era the capacity is computed from belong
+        // together.
         let ls = self.ledger_state.read().await;
+        let era = self.era_history.read().await.current_era();
         self.mempool
             .update_capacity_from_params(&ls.epochs.protocol_params, era);
     }

@@ -174,9 +174,10 @@ impl LocalTxSubmissionServer {
                                         crate::AdmitError::StaleBasis => {
                                             tracing::warn!(
                                                 era_id,
-                                                "N2C tx NOT admitted: the protocol version or cost \
-                                                 models changed under every validation attempt \
-                                                 (stale Phase-2 basis) — client may resubmit"
+                                                "N2C tx NOT admitted: the admission basis (protocol \
+                                                 version, cost models, or a rollback's \
+                                                 revalidation of the pool) changed under every \
+                                                 validation attempt — client may resubmit"
                                             );
                                             crate::TxValidationError::Other(
                                                 "ledger changed during validation, resubmit"

@@ -326,8 +326,9 @@ where
                 tracing::info!(
                     path,
                     retries = stale,
-                    "tx validated before a protocol-version or cost-model change was applied \
-                     — validating it again"
+                    "tx validated before a change of the admission basis (a protocol-version \
+                     or cost-model change, or a rollback's revalidation of the pool) — \
+                     validating it again"
                 );
             }
             done => return Ok(done),
@@ -420,6 +421,20 @@ pub trait TxValidator: Send + Sync + 'static {
 /// measure: its reference-script bytes (`txNonDistinctRefScriptsSize`, Conway on).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MempoolCharge {
+    pub ref_scripts_bytes: u64,
+    /// The mempool capacity of the ledger parameters the tx was judged under (`bytes`, ex-mem,
+    /// ex-steps, reference-script bytes), when the validator checked room. The insert checks
+    /// the pool against it, so the tx is admitted or refused against the snapshot it was
+    /// measured under and never against a capacity from other parameters.
+    pub capacity: Option<JudgedCapacity>,
+}
+
+/// A mempool capacity, as [`MempoolCharge::capacity`] carries it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct JudgedCapacity {
+    pub bytes: u64,
+    pub ex_mem: u64,
+    pub ex_steps: u64,
     pub ref_scripts_bytes: u64,
 }
 
