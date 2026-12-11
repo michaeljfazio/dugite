@@ -717,6 +717,106 @@ async fn a_parked_tx_handler_leaves_the_rest_of_the_connection_running() {
 }
 
 // -----------------------------------------------------------------------------
+// The measure and the capacity come from one snapshot of the ledger's parameters
+// -----------------------------------------------------------------------------
+
+use dugite_primitives::transaction::ExUnits;
+
+/// Haskell writes the ledger state and the capacity together when the mempool syncs and judges a
+/// tx against both from one snapshot (`Impl/Common.hs` L512, `Update.hs` L209, L423-425), so a
+/// tx within the per-tx limits never meets a capacity from other parameters. The node refreshes
+/// its copy of the capacity only after the block apply that changed the parameters has released
+/// the ledger lock: a tx judged in between, legal under the new per-tx limit but over the old
+/// capacity, was refused for room on an EMPTY pool, and (nothing leaving the pool ever waking
+/// it) parked for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tx_judged_between_a_parameter_change_and_the_capacity_refresh_is_not_parked_forever() {
+    let p_old = params();
+    let mut p_new = params();
+    // The per-tx limit rises above twice the OLD block capacity (2 x 62M = 124M).
+    p_new.max_tx_ex_units = ExUnits {
+        mem: 140_000_000,
+        steps: 10_000_000_000,
+    };
+    p_new.max_block_ex_units = ExUnits {
+        mem: 150_000_000,
+        steps: 20_000_000_000,
+    };
+    let f = Arc::new(fixture(ledger_with_funds(4, 0, 0, &p_old)));
+    assert_eq!(f.mempool.capacity_measure().ex_mem, 124_000_000);
+
+    // The block apply wrote the new parameters; the capacity refresh has not run yet.
+    f.validator.ledger.write().await.epochs.protocol_params = p_new.clone();
+    let tx = tx_bytes(
+        0,
+        Shape {
+            fee: 12_000_000,
+            ex_units: Some(ExUnits {
+                mem: 140_000_000,
+                steps: 10_000_000_000,
+            }),
+            reference_inputs: 0,
+            datum_len: 0,
+        },
+        &p_new,
+    );
+    let id = tx_id(&tx);
+    let f2 = f.clone();
+    let submission = tokio::spawn(async move { f2.submit_n2n(&tx).await });
+    let verdict = tokio::time::timeout(Duration::from_secs(5), submission)
+        .await
+        .expect("judged against the new parameters' capacity, not parked for the late refresh")
+        .unwrap();
+    assert_eq!(verdict, TxAdmission::Accepted);
+    assert!(f.mempool.contains(&id));
+}
+
+/// A tx over the capacity but within the per-tx limits, reached through a CONSISTENT snapshot
+/// (the real validator and measure: the per-tx limit is above twice the block capacity at park
+/// time), parks on an empty pool. A later epoch's parameters raise the block limit, so the
+/// capacity grows; Haskell's adder stays parked, because the pool's (count, bytes) has not
+/// changed (`Update.hs` L202-205). A stray room notification does not move it either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_never_fitting_tx_on_an_empty_pool_stays_parked_after_capacity_grows() {
+    let mut p_a = params();
+    // Twice the block's steps is 4B, the per-tx limit 10B: the tx is legal but never fits.
+    p_a.max_block_ex_units = ExUnits {
+        mem: 62_000_000,
+        steps: 2_000_000_000,
+    };
+    let p_b = params();
+    let f = Arc::new(fixture(ledger_with_funds(4, 0, 0, &p_a)));
+    assert_eq!(f.mempool.capacity_measure().ex_steps, 4_000_000_000);
+    let tx = tx_bytes(0, cheap(), &p_a);
+    let id = tx_id(&tx);
+
+    let f2 = f.clone();
+    let submission = tokio::spawn(async move { f2.submit_n2n(&tx).await });
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert!(!submission.is_finished(), "it does not fit: parked");
+    assert_eq!(f.mempool.room_size(), (0, 0), "on an empty pool");
+
+    // The next epoch's parameters, and the sync that recomputes the capacity.
+    f.validator.ledger.write().await.epochs.protocol_params = p_b.clone();
+    f.mempool
+        .update_capacity_from_params(&p_b, dugite_primitives::era::Era::Conway);
+    assert_eq!(f.mempool.capacity_measure().ex_steps, 40_000_000_000);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!submission.is_finished(), "the larger capacity woke nobody");
+
+    // Nor does a stray notification with the pool's size unchanged.
+    f.mempool.signal_room_for_test();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !submission.is_finished(),
+        "a spurious wake re-judges nothing"
+    );
+    assert!(!f.mempool.contains(&id));
+    assert_eq!(f.mempool.room_size(), (0, 0));
+    submission.abort();
+}
+
+// -----------------------------------------------------------------------------
 // A submitter whose connection goes away gives up both of its places in the queues
 // -----------------------------------------------------------------------------
 //
@@ -845,19 +945,29 @@ async fn peer_with_a_parked_tx(f: &Arc<Fixture>, tx: &[u8]) -> ParkedPeer {
 }
 
 /// The submitter holds its turn: it is parked, not decided, and a local client queues behind it.
-async fn assert_turn_is_held(f: &Fixture, id: &dugite_primitives::hash::Hash32) {
+/// For a remote (peer) submitter the remote queue is probed as well.
+async fn assert_turn_is_held(f: &Fixture, id: &dugite_primitives::hash::Hash32, remote: bool) {
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(!f.mempool.contains(id), "the tx is parked, not admitted");
-    assert!(
-        tokio::time::timeout(
-            Duration::from_millis(300),
-            f.mempool
-                .enter_admission_queue(dugite_mempool::TxOrigin::Local)
-        )
-        .await
-        .is_err(),
-        "the parked submitter holds the global turn"
-    );
+    let origins: &[dugite_mempool::TxOrigin] = if remote {
+        &[
+            dugite_mempool::TxOrigin::Local,
+            dugite_mempool::TxOrigin::Remote,
+        ]
+    } else {
+        &[dugite_mempool::TxOrigin::Local]
+    };
+    for origin in origins {
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(300),
+                f.mempool.enter_admission_queue(*origin)
+            )
+            .await
+            .is_err(),
+            "the parked submitter holds the {origin:?} queue"
+        );
+    }
 }
 
 /// Both queues are free: the remote turn and then the global one are taken within `within`.
@@ -910,12 +1020,19 @@ async fn a_peer_socket_closed_while_its_tx_is_parked_frees_both_queues_at_once()
     let f = full_pool();
     let a = tx_bytes(4, dear(), &p);
     let peer = peer_with_a_parked_tx(&f, &a).await;
-    assert_turn_is_held(&f, &peer.id).await;
+    assert_turn_is_held(&f, &peer.id, true).await;
 
     peer.peer_mux.abort();
     let _ = peer.peer_mux.await;
     let took = assert_both_queues_free(&f, Duration::from_secs(1)).await;
     eprintln!("MEASURED socket close -> both queues free: {took:?}");
+    // Only the responders are cancelled. The connection's own token, which the CLIENT tasks
+    // hang off, is not: they see their channel close and report the failure with its error,
+    // and the peer-failure handling starts at once, as before.
+    assert!(
+        !peer.conn.cancel_token_for_test().is_cancelled(),
+        "a bearer death does not cancel the client tasks' token"
+    );
     a_new_peer_tx_is_admitted_and_the_old_one_never_was(&f, &peer.id).await;
     drop(peer.conn);
 }
@@ -927,7 +1044,7 @@ async fn a_peer_connection_shut_down_while_its_tx_is_parked_frees_both_queues() 
     let f = full_pool();
     let a = tx_bytes(4, dear(), &p);
     let mut peer = peer_with_a_parked_tx(&f, &a).await;
-    assert_turn_is_held(&f, &peer.id).await;
+    assert_turn_is_held(&f, &peer.id, true).await;
 
     peer.conn.shutdown().await;
     assert_both_queues_free(&f, Duration::from_secs(5)).await;
@@ -943,7 +1060,7 @@ async fn a_peer_connection_dropped_without_shutdown_frees_both_queues() {
     let f = full_pool();
     let a = tx_bytes(4, dear(), &p);
     let peer = peer_with_a_parked_tx(&f, &a).await;
-    assert_turn_is_held(&f, &peer.id).await;
+    assert_turn_is_held(&f, &peer.id, true).await;
 
     let ParkedPeer {
         conn,
@@ -975,7 +1092,7 @@ async fn a_local_client_aborted_while_parked_frees_the_queue() {
         .send(Bytes::from(submit_msg(CONWAY, &local_tx)))
         .await
         .unwrap();
-    assert_turn_is_held(&f, &id).await;
+    assert_turn_is_held(&f, &id, false).await;
     assert!(egress.try_recv().is_err(), "the client was told nothing");
 
     task.abort();
@@ -1213,37 +1330,6 @@ mod wake {
         let first = pool.tx_hashes_ordered()[0];
         pool.remove_tx(&first).expect("pooled");
         admitted(&pool, id, parked).await;
-    }
-
-    /// A tx whose size exceeds the whole capacity of an EMPTY pool never fits. Growing the
-    /// capacity so that it would fit does not wake it, as in Haskell (parked forever): the
-    /// pool's size has not moved. Not even a spurious room notification does: the waiter
-    /// compares the pool's (count, bytes) with the pair it parked on.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_never_fitting_tx_on_an_empty_pool_stays_parked_after_capacity_grows() {
-        let h = Harness::new_with(PV, 40, lsm_storage()).await;
-        let pool = h.node.mempool.clone();
-        assert_eq!(pool.len(), 0);
-        let cap = usize::try_from(pool.capacity_measure().bytes).unwrap();
-        let (id, parked) = park(&pool, cap + 1000);
-        still_parked(&parked).await;
-
-        pool.set_capacity_override(Some(u32::try_from(cap * 4).unwrap()));
-        h.node.refresh_mempool_capacity().await;
-        assert!(
-            pool.capacity_measure().bytes > (cap + 1000) as u64,
-            "the tx would now fit"
-        );
-        still_parked(&parked).await;
-
-        // A stray notification with the size unchanged is no wake either.
-        let before = pool.room_size();
-        pool.signal_room_for_test();
-        still_parked(&parked).await;
-        assert_eq!(pool.room_size(), before);
-        assert!(!pool.contains(&id));
-        assert_eq!(pool.len(), 0);
-        parked.abort();
     }
 
     /// A rollback's revalidation (the slow path rebuilds the ledger and re-checks the pool)

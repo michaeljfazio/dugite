@@ -530,14 +530,16 @@ impl Mempool {
         }
     }
 
-    /// A counter that moves whenever the pool's room can have grown. Read it BEFORE trying to
-    /// admit a tx, and hand it to [`Self::room_changed`] if the tx did not fit.
+    /// A counter that moves whenever the pool's (count, bytes) can have changed by a removal.
+    /// Read it BEFORE trying to admit a tx, and hand it to [`Self::room_changed`] if the tx
+    /// did not fit. A capacity change does not move it.
     pub fn room_version(&self) -> u64 {
         *self.room.borrow()
     }
 
-    /// Resolves once the pool's room has changed since `seen` was read (immediately if it
-    /// already has): the point to try a tx that did not fit again.
+    /// Resolves once the counter has moved since `seen` was read (immediately if it already
+    /// has). The caller then compares [`Self::room_size`] with the pair it parked on, and
+    /// judges the tx again only if that differs.
     pub async fn room_changed(&self, seen: u64) {
         let mut rx = self.room.subscribe();
         // The sender lives in `self`, so the channel cannot close while this runs.
@@ -591,29 +593,58 @@ impl Mempool {
         }
     }
 
-    /// Empty the pool's accounts; returns how many txs it held.
-    fn reset_totals(&self) -> usize {
+    /// Empty the pool's accounts; returns how many txs it held and whether the (count, bytes)
+    /// pair changed. The CALLER signals ([`Self::signal_emptied`]) once it has emptied the
+    /// pool's contents too, so a woken submitter never sees the accounts at zero over a pool
+    /// that still holds txs and claimed inputs.
+    fn reset_totals(&self) -> (usize, bool) {
         let count = self.tx_count.swap(0, Ordering::Relaxed);
         *self.total_bytes.write() = 0;
         let measure_bytes = self.total_measure_bytes.swap(0, Ordering::Relaxed);
         self.total_ex_mem.store(0, Ordering::Relaxed);
         self.total_ex_steps.store(0, Ordering::Relaxed);
         self.total_ref_scripts_bytes.store(0, Ordering::Relaxed);
-        // Haskell wakes only on a (count, bytes) change: emptying an empty pool is none.
-        if count > 0 || measure_bytes > 0 {
+        (count, count > 0 || measure_bytes > 0)
+    }
+
+    /// Wake the waiters after [`Self::reset_totals`] and the emptying of the contents, if the
+    /// (count, bytes) pair changed: Haskell wakes only on such a change, so emptying an empty
+    /// pool is none.
+    fn signal_emptied(&self, changed: bool) {
+        if changed {
             self.signal_room();
         }
-        count
     }
 
     /// Set what the pool may hold; returns whether any limit changed.
+    ///
+    /// Deliberately no signal to the waiters: Haskell's parked adder re-checks only when the
+    /// pool's (count, bytes) changes (`Mempool/Update.hs` L202-205), and a sync that
+    /// recomputes `isCapacity` (`Impl/Common.hs` L512) but removes nothing does not wake it.
+    /// A capacity change IS a change of the admission basis, though: the generation advances,
+    /// so a submitter that judged a tx before it and inserts after it is made to judge again
+    /// (`StaleBasis`) instead of being refused by a capacity its measure was not checked
+    /// against. `advance_generation` is false only inside the revalidation pass, which has
+    /// advanced it already under the admission locks.
     fn set_limits(
         &self,
         bytes: usize,
         ex_mem: u64,
         ex_steps: u64,
         ref_scripts_bytes: usize,
+        advance_generation: bool,
     ) -> bool {
+        {
+            // The common case (a refresh that changes nothing) takes only the read lock.
+            let cfg = self.config.read();
+            if cfg.max_bytes == bytes
+                && cfg.max_ex_mem == ex_mem
+                && cfg.max_ex_steps == ex_steps
+                && cfg.max_ref_scripts_bytes == ref_scripts_bytes
+            {
+                return false;
+            }
+        }
         let mut cfg = self.config.write();
         let changed = cfg.max_bytes != bytes
             || cfg.max_ex_mem != ex_mem
@@ -624,6 +655,10 @@ impl Mempool {
             cfg.max_ex_mem = ex_mem;
             cfg.max_ex_steps = ex_steps;
             cfg.max_ref_scripts_bytes = ref_scripts_bytes;
+            drop(cfg);
+            if advance_generation {
+                self.phase2_generation.fetch_add(1, Ordering::SeqCst);
+            }
         }
         changed
     }
@@ -950,7 +985,7 @@ impl Mempool {
         // its stamp stale (`StaleBasis`), so it validates again against the new ledger.
         self.phase2_generation.fetch_add(1, Ordering::SeqCst);
         if let Some((pp, era)) = capacity_from {
-            self.update_capacity_from_params(pp, era);
+            self.sync_capacity(pp, era, false);
         }
         let mut is_valid = make_check(self);
         let mut removed = Vec::new();
@@ -1842,6 +1877,15 @@ impl Mempool {
         pp: &dugite_primitives::protocol_params::ProtocolParameters,
         era: dugite_primitives::era::Era,
     ) {
+        self.sync_capacity(pp, era, true);
+    }
+
+    fn sync_capacity(
+        &self,
+        pp: &dugite_primitives::protocol_params::ProtocolParameters,
+        era: dugite_primitives::era::Era,
+        advance_generation: bool,
+    ) {
         self.max_tx_size.store(pp.max_tx_size, Ordering::Release);
         let override_bytes = *self.capacity_override.read();
         let cap =
@@ -1852,6 +1896,7 @@ impl Mempool {
             cap.ex_mem,
             cap.ex_steps,
             to_usize(cap.ref_scripts_bytes),
+            advance_generation,
         );
         if changed {
             info!(
@@ -2071,7 +2116,7 @@ impl Mempool {
     /// This is used during chain rollback to save pending transactions before
     /// the UTxO set changes, allowing them to be re-validated and re-added.
     pub fn drain_all(&self) -> Vec<Transaction> {
-        let count = self.reset_totals();
+        let (count, changed) = self.reset_totals();
         let mut txs = Vec::with_capacity(count);
         // Collect transactions in FIFO order (skip tombstoned entries)
         let order: Vec<TransactionHash> = self.order.write().drain(..).collect();
@@ -2094,6 +2139,7 @@ impl Mempool {
         // entries that could corrupt the next round of re-admission after rollback.
         self.virtual_utxo.clear();
         self.dependents.write().clear();
+        self.signal_emptied(changed);
         if !txs.is_empty() {
             info!(drained = txs.len(), "Mempool: drained all transactions");
         }
@@ -2102,7 +2148,7 @@ impl Mempool {
 
     /// Clear all transactions
     pub fn clear(&self) {
-        let count = self.reset_totals();
+        let (count, changed) = self.reset_totals();
         self.txs.clear();
         self.order.write().clear();
         self.order_tombstones.write().clear();
@@ -2111,6 +2157,7 @@ impl Mempool {
         // Clear virtual UTxO and dependency graph so no stale entries remain.
         self.virtual_utxo.clear();
         self.dependents.write().clear();
+        self.signal_emptied(changed);
         if count > 0 {
             info!(removed = count, "Mempool: cleared all transactions");
         }

@@ -1165,6 +1165,19 @@ impl LedgerTxValidator {
         let mut charge = MempoolCharge::default();
         if let (true, Some(mempool)) = (for_mempool, self.mempool.as_ref()) {
             let pp = &ledger.epochs.protocol_params;
+            // The capacity this tx is checked against comes from the SAME parameters its
+            // measure is judged under, the ones this read guard holds. Haskell writes
+            // `isLedgerState` and `isCapacity` together at sync (`Mempool/Impl/Common.hs`
+            // L512) and `tryAddTx` reads both from one state snapshot (`Update.hs` L209,
+            // L423-425), so a tx within the per-tx limits can never meet a capacity from
+            // other parameters. Here the node refreshes the mempool's copy only after the
+            // apply or rollback that changed the parameters has released the ledger's write
+            // lock; refreshing from inside this read guard closes that window. (Refreshing
+            // under the apply's write lock instead would still leave the insert, which runs
+            // after this guard drops, free to see a copy from other parameters; the change
+            // also advances the admission generation, so such an insert judges again.)
+            // Not a wake: a capacity change signals no parked submitter.
+            mempool.update_capacity_from_params(pp, ledger_era);
             let reject_measure = |errors: Vec<dugite_ledger::validation::ValidationError>| {
                 self.metrics
                     .transactions_rejected

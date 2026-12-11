@@ -389,7 +389,8 @@ pub trait TxValidator: Send + Sync + 'static {
     /// `AdmissionTurn::default()` explicitly.
     fn admission_turn(&self, remote: bool) -> BoxFuture<'_, AdmissionTurn>;
 
-    /// A counter that moves whenever the mempool's room can have grown. Read BEFORE a tx is
+    /// A counter that moves whenever the mempool's (count, bytes) can have changed by a removal.
+    /// A capacity change alone does not move it. Read BEFORE a tx is
     /// judged for admission and handed to [`room_changed`](Self::room_changed). Required, with
     /// `room_changed`: a submitter parked for room is woken only by the mempool's signal, so
     /// every implementor says where its signal comes from (a validator over no mempool never
