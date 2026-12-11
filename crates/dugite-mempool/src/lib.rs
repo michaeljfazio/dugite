@@ -182,6 +182,10 @@ struct MempoolEntry {
     tx: Transaction,
     tx_hash: TransactionHash,
     size_bytes: usize,
+    /// The byte dimension of the tx's measure, `txInBlockSize` = `sizeTxF + 4`
+    /// ([`capacity::tx_in_block_size`]). `size_bytes` is the wire length, which is what
+    /// block building and the wire protocols use.
+    measure_bytes: usize,
     fee: Lovelace,
     ex_units_mem: u64,
     ex_units_steps: u64,
@@ -253,6 +257,9 @@ pub struct Mempool {
     dependents: RwLock<HashMap<TransactionHash, Vec<TransactionHash>>>,
     /// Current total size
     total_bytes: RwLock<usize>,
+    /// The byte dimension of the mempool's measure, Haskell's `msNumBytes`: the sum of every
+    /// pooled tx's `measure_bytes`.
+    total_measure_bytes: AtomicUsize,
     /// Current total execution memory units
     total_ex_mem: AtomicU64,
     /// Current total execution step units
@@ -284,12 +291,44 @@ pub struct Mempool {
     tx_events: broadcast::Sender<MempoolEvent>,
 }
 
+/// A dimension of the mempool's capacity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapacityDimension {
+    /// The count of transactions (a dugite-only bound).
+    Transactions,
+    /// `msNumBytes`: each tx's `sizeTxF + 4`.
+    Bytes,
+    /// Execution-unit memory.
+    ExUnitsMem,
+    /// Execution-unit steps.
+    ExUnitsSteps,
+    /// Reference-script bytes (`txNonDistinctRefScriptsSize`).
+    RefScriptBytes,
+}
+
+impl std::fmt::Display for CapacityDimension {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            CapacityDimension::Transactions => "transaction count",
+            CapacityDimension::Bytes => "bytes",
+            CapacityDimension::ExUnitsMem => "ExUnits memory",
+            CapacityDimension::ExUnitsSteps => "ExUnits steps",
+            CapacityDimension::RefScriptBytes => "reference-script bytes",
+        })
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum MempoolError {
     #[error("Transaction already in mempool: {0}")]
     AlreadyExists(TransactionHash),
-    #[error("Mempool is full (max {max} transactions)")]
-    Full { max: usize },
+    /// The tx does not fit: adding it would take `dimension` of the mempool's measure past
+    /// its capacity `max`.
+    #[error("Mempool is full: {dimension} would exceed the capacity of {max}")]
+    Full {
+        dimension: CapacityDimension,
+        max: u64,
+    },
     #[error("Transaction too large: {size} bytes")]
     TooLarge { size: usize },
     #[error("Validation error: {0}")]
@@ -334,6 +373,7 @@ impl Mempool {
             virtual_utxo: DashMap::new(),
             dependents: RwLock::new(HashMap::new()),
             total_bytes: RwLock::new(0),
+            total_measure_bytes: AtomicUsize::new(0),
             total_ex_mem: AtomicU64::new(0),
             total_ex_steps: AtomicU64::new(0),
             total_ref_scripts_bytes: AtomicUsize::new(0),
@@ -390,10 +430,12 @@ impl Mempool {
         fee: Lovelace,
     ) -> Result<MempoolAddResult, MempoolError> {
         let (ex_mem, ex_steps) = capacity::tx_total_ex_units(&tx);
-        self.add_tx_full(
+        let measure_bytes = capacity::tx_in_block_size(&tx, size_bytes as u64);
+        self.add_tx_admit(
             tx_hash,
             tx,
             size_bytes,
+            usize::try_from(measure_bytes).unwrap_or(usize::MAX),
             fee,
             ex_mem,
             ex_steps,
@@ -402,10 +444,10 @@ impl Mempool {
         )
     }
 
-    /// Add a transaction charged its full Haskell measure: `size_bytes` (plus
-    /// [`capacity::PER_TX_OVERHEAD`]), its redeemers' ExUnits and `ref_scripts_bytes`
-    /// (`txNonDistinctRefScriptsSize`, see [`capacity::measure_ref_scripts`]), and its body's
-    /// fee (which orders block building).
+    /// Add a transaction charged its full Haskell measure: `txInBlockSize` (`sizeTxF + 4`,
+    /// [`capacity::tx_in_block_size`] of its `size_bytes`-byte wire encoding), its redeemers'
+    /// ExUnits and `ref_scripts_bytes` (`txNonDistinctRefScriptsSize`, see
+    /// [`capacity::measure_ref_scripts`]). Its body's fee is recorded with it.
     pub fn add_tx_measured(
         &self,
         tx_hash: TransactionHash,
@@ -416,10 +458,12 @@ impl Mempool {
     ) -> Result<MempoolAddResult, MempoolError> {
         let fee = tx.body.fee;
         let (ex_mem, ex_steps) = capacity::tx_total_ex_units(&tx);
-        self.add_tx_full(
+        let measure_bytes = capacity::tx_in_block_size(&tx, size_bytes as u64);
+        self.add_tx_admit(
             tx_hash,
             tx,
             size_bytes,
+            usize::try_from(measure_bytes).unwrap_or(usize::MAX),
             fee,
             ex_mem,
             ex_steps,
@@ -435,18 +479,15 @@ impl Mempool {
     /// Haskell blocks the submitter while it does not; dugite refuses with
     /// [`MempoolError::Full`]. Nothing is evicted, whatever the tx's fee. The insert
     /// re-checks under its lock.
-    pub fn check_capacity(
-        &self,
-        measure: &TxMeasure,
-        size_bytes: usize,
-    ) -> Result<(), MempoolError> {
-        let ref_scripts = usize::try_from(measure.ref_scripts_bytes).unwrap_or(usize::MAX);
-        if self.exceeds_capacity(size_bytes, measure.ex_mem, measure.ex_steps, ref_scripts) {
-            Err(MempoolError::Full {
-                max: self.config.read().max_transactions,
-            })
-        } else {
-            Ok(())
+    pub fn check_capacity(&self, measure: &TxMeasure) -> Result<(), MempoolError> {
+        match self.exceeds_capacity(
+            usize::try_from(measure.bytes).unwrap_or(usize::MAX),
+            measure.ex_mem,
+            measure.ex_steps,
+            usize::try_from(measure.ref_scripts_bytes).unwrap_or(usize::MAX),
+        ) {
+            Some((dimension, max)) => Err(MempoolError::Full { dimension, max }),
+            None => Ok(()),
         }
     }
 
@@ -471,6 +512,34 @@ impl Mempool {
         ref_scripts_bytes: usize,
         origin: TxOrigin,
     ) -> Result<MempoolAddResult, MempoolError> {
+        self.add_tx_admit(
+            tx_hash,
+            tx,
+            size_bytes,
+            size_bytes.saturating_add(capacity::PER_TX_OVERHEAD as usize),
+            fee,
+            ex_units_mem,
+            ex_units_steps,
+            ref_scripts_bytes,
+            origin,
+        )
+    }
+
+    /// [`add_tx_full`](Self::add_tx_full) with the byte dimension of the tx's measure given
+    /// (`measure_bytes`, its `txInBlockSize`).
+    #[allow(clippy::too_many_arguments)]
+    fn add_tx_admit(
+        &self,
+        tx_hash: TransactionHash,
+        tx: Transaction,
+        size_bytes: usize,
+        measure_bytes: usize,
+        fee: Lovelace,
+        ex_units_mem: u64,
+        ex_units_steps: u64,
+        ref_scripts_bytes: usize,
+        origin: TxOrigin,
+    ) -> Result<MempoolAddResult, MempoolError> {
         // Dual-FIFO fairness: remote acquires remote_fifo then all_fifo,
         // local acquires only all_fifo. This gives local clients equal weight
         // to ALL remote peers combined.
@@ -485,10 +554,42 @@ impl Mempool {
             tx_hash,
             tx,
             size_bytes,
+            measure_bytes,
             fee,
             ex_units_mem,
             ex_units_steps,
             ref_scripts_bytes,
+            true,
+        )
+    }
+
+    /// Re-add a transaction that was in the pool and has just been revalidated (after a
+    /// rollback), charged its full measure as [`add_tx_measured`](Self::add_tx_measured) does
+    /// but WITHOUT the capacity check: revalidation keeps every valid tx, even past a capacity
+    /// that has shrunk (ouroboros-consensus release-5.4.0.1 `Mempool/Impl/Common.hs`
+    /// L108-115); the pool is then simply full until blocks drain it. Every other admission
+    /// rule (duplicates, input conflicts, chain depth) still applies.
+    pub fn readd_revalidated_tx(
+        &self,
+        tx_hash: TransactionHash,
+        tx: Transaction,
+        size_bytes: usize,
+        ref_scripts_bytes: u64,
+    ) -> Result<MempoolAddResult, MempoolError> {
+        let fee = tx.body.fee;
+        let (ex_mem, ex_steps) = capacity::tx_total_ex_units(&tx);
+        let measure_bytes = capacity::tx_in_block_size(&tx, size_bytes as u64);
+        let _all_guard = self.all_fifo.lock();
+        self.add_tx_inner(
+            tx_hash,
+            tx,
+            size_bytes,
+            usize::try_from(measure_bytes).unwrap_or(usize::MAX),
+            fee,
+            ex_mem,
+            ex_steps,
+            usize::try_from(ref_scripts_bytes).unwrap_or(usize::MAX),
+            false,
         )
     }
 
@@ -499,10 +600,12 @@ impl Mempool {
         tx_hash: TransactionHash,
         tx: Transaction,
         size_bytes: usize,
+        measure_bytes: usize,
         fee: Lovelace,
         ex_units_mem: u64,
         ex_units_steps: u64,
         ref_scripts_bytes: usize,
+        check_capacity: bool,
     ) -> Result<MempoolAddResult, MempoolError> {
         // Check if already exists (idempotent re-submission is silently accepted)
         if self.txs.contains_key(&tx_hash) {
@@ -533,17 +636,28 @@ impl Mempool {
 
         // A tx that does not fit is refused; admission never evicts (`pureTryAddTx`,
         // ouroboros-consensus release-5.4.0.1 `Mempool/Update.hs` L423-425).
-        if self.exceeds_capacity(size_bytes, ex_units_mem, ex_units_steps, ref_scripts_bytes) {
-            let max = self.config.read().max_transactions;
+        if let Some((dimension, max)) = check_capacity
+            .then(|| {
+                self.exceeds_capacity(
+                    measure_bytes,
+                    ex_units_mem,
+                    ex_units_steps,
+                    ref_scripts_bytes,
+                )
+            })
+            .flatten()
+        {
             debug!(
                 hash = %tx_hash.to_hex(),
-                size_bytes,
+                %dimension,
+                max,
+                measure_bytes,
                 ex_mem = ex_units_mem,
                 ex_steps = ex_units_steps,
                 ref_scripts = ref_scripts_bytes,
                 "Mempool: full, refusing tx"
             );
-            return Err(MempoolError::Full { max });
+            return Err(MempoolError::Full { dimension, max });
         }
 
         // Atomically reserve a slot: increment tx_count first, then check capacity.
@@ -553,26 +667,30 @@ impl Mempool {
             (cfg.max_transactions, cfg.max_bytes)
         };
         let count = self.tx_count.fetch_add(1, Ordering::Relaxed);
-        if count >= cfg_max_txs {
+        if check_capacity && count >= cfg_max_txs {
             self.tx_count.fetch_sub(1, Ordering::Relaxed);
             warn!(max = cfg_max_txs, "Mempool: full, rejecting tx");
-            return Err(MempoolError::Full { max: cfg_max_txs });
+            return Err(MempoolError::Full {
+                dimension: CapacityDimension::Transactions,
+                max: cfg_max_txs as u64,
+            });
         }
 
-        // `count` is the number of txs pooled BEFORE this one (the value `fetch_add`
-        // returned), so this is `msNumBytes` of the pool before it plus this tx's
-        // `txInBlockSize`, the same sum `exceeds_capacity` checks.
-        let total = (*self.total_bytes.read())
-            .saturating_add(count.saturating_mul(capacity::PER_TX_OVERHEAD as usize));
-        if total + size_bytes + capacity::PER_TX_OVERHEAD as usize > cfg_max_bytes {
+        // `msNumBytes` of the pool before this tx plus its `txInBlockSize`: the same sum
+        // `exceeds_capacity` checks, re-checked with the count slot reserved.
+        let total = self.total_measure_bytes.load(Ordering::Relaxed);
+        if check_capacity && total.saturating_add(measure_bytes) > cfg_max_bytes {
             self.tx_count.fetch_sub(1, Ordering::Relaxed);
             warn!(
-                size_bytes,
+                measure_bytes,
                 total,
                 max = cfg_max_bytes,
-                "Mempool: tx too large, rejecting"
+                "Mempool: full (bytes), rejecting tx"
             );
-            return Err(MempoolError::TooLarge { size: size_bytes });
+            return Err(MempoolError::Full {
+                dimension: CapacityDimension::Bytes,
+                max: cfg_max_bytes as u64,
+            });
         }
 
         // Populate claimed-inputs index before inserting the entry so that any
@@ -657,6 +775,7 @@ impl Mempool {
             tx: tx.clone(),
             tx_hash,
             size_bytes,
+            measure_bytes,
             fee,
             ex_units_mem,
             ex_units_steps,
@@ -691,6 +810,8 @@ impl Mempool {
             order.push_back(tx_hash);
         }
         *self.total_bytes.write() += size_bytes;
+        self.total_measure_bytes
+            .fetch_add(measure_bytes, Ordering::Relaxed);
         self.total_ex_mem.fetch_add(ex_units_mem, Ordering::Relaxed);
         self.total_ex_steps
             .fetch_add(ex_units_steps, Ordering::Relaxed);
@@ -722,14 +843,15 @@ impl Mempool {
         Ok(MempoolAddResult::Added)
     }
 
-    /// Check if any capacity dimension would be exceeded by adding a tx with the given resources.
+    /// The first capacity dimension (and its capacity) that adding a tx of this measure would
+    /// exceed, or `None` if it fits. `new_measure_bytes` is the tx's `txInBlockSize`.
     fn exceeds_capacity(
         &self,
-        new_size: usize,
+        new_measure_bytes: usize,
         new_ex_mem: u64,
         new_ex_steps: u64,
         new_ref_scripts: usize,
-    ) -> bool {
+    ) -> Option<(CapacityDimension, u64)> {
         let (cfg_max_txs, cfg_max_bytes, cfg_max_ex_mem, cfg_max_ex_steps, cfg_max_ref) = {
             let cfg = self.config.read();
             (
@@ -743,31 +865,29 @@ impl Mempool {
 
         let count = self.tx_count.load(Ordering::Relaxed);
         if count >= cfg_max_txs {
-            return true;
+            return Some((CapacityDimension::Transactions, cfg_max_txs as u64));
         }
 
-        // Each tx is charged its size plus `perTxOverhead` (`txInBlockSize`).
-        let total_bytes = self.measured_bytes();
-        if total_bytes + new_size + capacity::PER_TX_OVERHEAD as usize > cfg_max_bytes {
-            return true;
+        if self.measured_bytes().saturating_add(new_measure_bytes) > cfg_max_bytes {
+            return Some((CapacityDimension::Bytes, cfg_max_bytes as u64));
         }
 
         let total_ex_mem = self.total_ex_mem.load(Ordering::Relaxed);
         if total_ex_mem.saturating_add(new_ex_mem) > cfg_max_ex_mem {
-            return true;
+            return Some((CapacityDimension::ExUnitsMem, cfg_max_ex_mem));
         }
 
         let total_ex_steps = self.total_ex_steps.load(Ordering::Relaxed);
         if total_ex_steps.saturating_add(new_ex_steps) > cfg_max_ex_steps {
-            return true;
+            return Some((CapacityDimension::ExUnitsSteps, cfg_max_ex_steps));
         }
 
         let total_ref = self.total_ref_scripts_bytes.load(Ordering::Relaxed);
         if total_ref.saturating_add(new_ref_scripts) > cfg_max_ref {
-            return true;
+            return Some((CapacityDimension::RefScriptBytes, cfg_max_ref as u64));
         }
 
-        false
+        None
     }
 
     /// Remove a transaction (when included in a block, evicted, or expired).
@@ -849,6 +969,8 @@ impl Mempool {
         self.fee_index.write().remove(&key);
 
         *self.total_bytes.write() -= entry.size_bytes;
+        self.total_measure_bytes
+            .fetch_sub(entry.measure_bytes, Ordering::Relaxed);
         self.total_ex_mem
             .fetch_sub(entry.ex_units_mem, Ordering::Relaxed);
         self.total_ex_steps
@@ -919,6 +1041,7 @@ impl Mempool {
                 // Batch: collect all keys before acquiring fee_index write lock once.
                 let mut child_keys: Vec<FeeDensityKey> = Vec::with_capacity(all_children.len());
                 let mut child_byte_total: usize = 0;
+                let mut child_measure_total: usize = 0;
                 let mut child_ex_mem_total: u64 = 0;
                 let mut child_ex_steps_total: u64 = 0;
                 let mut child_ref_total: usize = 0;
@@ -945,6 +1068,7 @@ impl Mempool {
                             *child_hash,
                         ));
                         child_byte_total += child_entry.size_bytes;
+                        child_measure_total += child_entry.measure_bytes;
                         child_ex_mem_total += child_entry.ex_units_mem;
                         child_ex_steps_total += child_entry.ex_units_steps;
                         child_ref_total += child_entry.ref_scripts_bytes;
@@ -976,6 +1100,8 @@ impl Mempool {
                     }
                 }
                 *self.total_bytes.write() -= child_byte_total;
+                self.total_measure_bytes
+                    .fetch_sub(child_measure_total, Ordering::Relaxed);
                 self.total_ex_mem
                     .fetch_sub(child_ex_mem_total, Ordering::Relaxed);
                 self.total_ex_steps
@@ -1257,12 +1383,10 @@ impl Mempool {
         *self.total_bytes.read()
     }
 
-    /// The byte dimension of the mempool's measure: every tx's size plus
-    /// [`capacity::PER_TX_OVERHEAD`] (Haskell's `msNumBytes`).
+    /// The byte dimension of the mempool's measure, Haskell's `msNumBytes`: every pooled tx's
+    /// `txInBlockSize` (`sizeTxF` plus [`capacity::PER_TX_OVERHEAD`]).
     pub fn measured_bytes(&self) -> usize {
-        let count = self.tx_count.load(Ordering::Relaxed);
-        (*self.total_bytes.read())
-            .saturating_add(count.saturating_mul(capacity::PER_TX_OVERHEAD as usize))
+        self.total_measure_bytes.load(Ordering::Relaxed)
     }
 
     /// The capacity the mempool enforces, as a [`TxMeasure`].
@@ -1569,6 +1693,7 @@ impl Mempool {
         self.virtual_utxo.clear();
         self.dependents.write().clear();
         *self.total_bytes.write() = 0;
+        self.total_measure_bytes.store(0, Ordering::Relaxed);
         self.total_ex_mem.store(0, Ordering::Relaxed);
         self.total_ex_steps.store(0, Ordering::Relaxed);
         self.total_ref_scripts_bytes.store(0, Ordering::Relaxed);
@@ -1590,6 +1715,7 @@ impl Mempool {
         self.virtual_utxo.clear();
         self.dependents.write().clear();
         *self.total_bytes.write() = 0;
+        self.total_measure_bytes.store(0, Ordering::Relaxed);
         self.total_ex_mem.store(0, Ordering::Relaxed);
         self.total_ex_steps.store(0, Ordering::Relaxed);
         self.total_ref_scripts_bytes.store(0, Ordering::Relaxed);
@@ -3118,7 +3244,7 @@ mod tests {
                 };
                 assert!(
                     matches!(
-                        mempool.check_capacity(&measure, size),
+                        mempool.check_capacity(&measure),
                         Err(MempoolError::Full { .. })
                     ),
                     "the pre-validation check refuses"
@@ -3141,6 +3267,30 @@ mod tests {
                 assert!(!mempool.contains(&Hash32::from_bytes([3u8; 32])));
             }
         }
+    }
+
+    /// Revalidation keeps every valid tx past a capacity that has shrunk (ouroboros-consensus
+    /// release-5.4.0.1 `Mempool/Impl/Common.hs` L108-115): the rollback re-add takes all of them,
+    /// and the pool is then full for ordinary admission.
+    #[test]
+    fn a_revalidated_tx_is_re_added_past_the_capacity() {
+        let mempool = Mempool::new(MempoolConfig {
+            max_transactions: 2,
+            max_bytes: 300,
+            ..default_config()
+        });
+        for i in 1..=3u8 {
+            mempool
+                .readd_revalidated_tx(Hash32::from_bytes([i; 32]), make_dummy_tx(), 100, 0)
+                .expect("a revalidated tx is kept whatever the capacity");
+        }
+        assert_eq!(mempool.len(), 3);
+        assert_eq!(mempool.measured_bytes(), 3 * 104);
+        let result = mempool.add_tx(Hash32::from_bytes([4u8; 32]), make_dummy_tx(), 1);
+        assert!(
+            matches!(result, Err(MempoolError::Full { .. })),
+            "{result:?}"
+        );
     }
 
     /// The count bound refuses the same way: no eviction, whatever the fee.
@@ -3176,7 +3326,13 @@ mod tests {
             TxOrigin::Remote,
         );
         assert!(
-            matches!(result, Err(MempoolError::Full { max: 2 })),
+            matches!(
+                result,
+                Err(MempoolError::Full {
+                    dimension: CapacityDimension::Transactions,
+                    max: 2
+                })
+            ),
             "{result:?}"
         );
         assert_eq!(pool_fingerprint(&mempool), before);
@@ -3211,13 +3367,19 @@ mod tests {
             bytes: 51 + capacity::PER_TX_OVERHEAD,
             ..TxMeasure::default()
         };
-        assert!(mempool.check_capacity(&too_big, 51).is_err());
+        assert!(matches!(
+            mempool.check_capacity(&too_big),
+            Err(MempoolError::Full {
+                dimension: CapacityDimension::Bytes,
+                max: 262
+            })
+        ));
         assert!(matches!(add(3, 51), Err(MempoolError::Full { .. })));
         let fits = TxMeasure {
             bytes: 50 + capacity::PER_TX_OVERHEAD,
             ..TxMeasure::default()
         };
-        assert!(mempool.check_capacity(&fits, 50).is_ok());
+        assert!(mempool.check_capacity(&fits).is_ok());
         add(4, 50).expect("fills the byte capacity exactly");
         assert_eq!(mempool.measured_bytes(), 2 * (100 + 4) + (50 + 4));
         assert!(
@@ -3582,7 +3744,13 @@ mod tests {
             TxOrigin::Local,
         );
         assert!(
-            matches!(result, Err(MempoolError::Full { max: 3 })),
+            matches!(
+                result,
+                Err(MempoolError::Full {
+                    dimension: CapacityDimension::Transactions,
+                    max: 3
+                })
+            ),
             "{result:?}"
         );
         assert_eq!(mempool.len(), 3);

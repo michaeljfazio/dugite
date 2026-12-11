@@ -1543,25 +1543,36 @@ impl Node {
                 {
                     let hash = tx.hash;
                     let size = tx.raw_cbor.as_ref().map(|b| b.len()).unwrap_or(0);
-                    // Charged its full measure, as on submission.
-                    let ref_scripts_bytes = dugite_mempool::capacity::ref_scripts_bytes(
-                        &tx,
-                        &ledger.utxo.utxo_set,
-                        ledger_era,
-                    );
-                    let _ = self.mempool.add_tx_measured(
-                        hash,
-                        tx,
-                        size,
-                        ref_scripts_bytes,
-                        dugite_mempool::TxOrigin::Local,
-                    );
-                    revalidated += 1;
+                    // Charged its full measure, as on submission: its reference scripts are
+                    // read from the ledger plus the outputs of the txs already re-added.
+                    let ref_scripts_bytes = {
+                        let view = dugite_ledger::utxo::CompositeUtxoView::new(
+                            &ledger.utxo.utxo_set,
+                            self.mempool.virtual_utxo_snapshot(),
+                        );
+                        dugite_mempool::capacity::ref_scripts_bytes(&tx, &view, ledger_era)
+                    };
+                    // Revalidation keeps every valid tx, whatever the (possibly shrunken)
+                    // capacity (`Mempool/Impl/Common.hs` L108-115).
+                    match self
+                        .mempool
+                        .readd_revalidated_tx(hash, tx, size, ref_scripts_bytes)
+                    {
+                        Ok(_) => revalidated += 1,
+                        Err(e) => {
+                            evicted += 1;
+                            info!(
+                                tx_hash = %hash.to_hex(),
+                                reason = %e,
+                                "Rollback re-validation: mempool tx not re-added"
+                            );
+                        }
+                    }
                 } else {
                     evicted += 1;
-                    debug!(
+                    info!(
                         tx_hash = %tx.hash.to_hex(),
-                        "Rollback re-validation: evicted mempool tx (failed gov/phase1 check)"
+                        "Rollback re-validation: mempool tx dropped, invalid on the rolled-back ledger"
                     );
                 }
             }

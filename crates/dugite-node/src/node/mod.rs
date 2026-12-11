@@ -4559,38 +4559,7 @@ impl Node {
         // exact same validator instance + slot config as N2C
         // LocalTxSubmission. SlotConfig is Copy and LedgerTxValidator is
         // Arc'd, so the N2C block captures by clone on the consume side.
-        let n2c_slot_config = self
-            .shelley_genesis
-            .as_ref()
-            .map(|g| {
-                let ste = epoch::shelley_transition_epoch_for_magic(self.network_magic);
-                g.slot_config(ste, self.byron_epoch_length, self.byron_slot_duration_ms)
-            })
-            .unwrap_or(dugite_ledger::plutus::SlotConfig {
-                zero_time: 0,
-                zero_slot: 0,
-                slot_length: 1000,
-                // Per-tx horizon is plumbed in `LedgerTxValidator::validate`
-                // before each `evaluate_plutus_scripts` call from the live
-                // EraHistory; this fallback SlotConfig is only used when
-                // shelley_genesis is None (very early boot) where no Plutus
-                // tx can be admitted yet.
-                safe_zone_horizon_slot: None,
-            });
-        // The mempool's capacity follows the ledger the node starts from (snapshot, import and
-        // startup replay are behind us), before any client or peer can submit.
-        self.refresh_mempool_capacity().await;
-        let n2c_tx_validator = Arc::new(serve::LedgerTxValidator {
-            ledger: self.ledger_state.clone(),
-            slot_config: n2c_slot_config,
-            metrics: self.metrics.clone(),
-            mempool: Some(self.mempool.clone()),
-            network: crate::genesis::ledger_network_id(
-                self.shelley_genesis.as_ref(),
-                self.network_magic,
-            ),
-            era_history: self.era_history.clone(),
-        });
+        let (n2c_slot_config, n2c_tx_validator) = self.start_tx_admission().await;
 
         // Start N2C server on Unix socket.
         //
@@ -13546,6 +13515,53 @@ impl Node {
 }
 
 // ─── Tests ───────────────────────────────────────────────────────────────────
+
+impl Node {
+    /// Make the node ready to admit transactions, once the ledger it starts from is in place
+    /// (snapshot, import and startup replay are behind it), before any client or peer can
+    /// submit: the mempool's capacity is set from that ledger, and the one validator N2C, N2N
+    /// and UTxO-RPC share is built. Returns the slot config and the validator.
+    pub(crate) async fn start_tx_admission(
+        &self,
+    ) -> (
+        dugite_ledger::plutus::SlotConfig,
+        Arc<serve::LedgerTxValidator>,
+    ) {
+        let n2c_slot_config = self
+            .shelley_genesis
+            .as_ref()
+            .map(|g| {
+                let ste = epoch::shelley_transition_epoch_for_magic(self.network_magic);
+                g.slot_config(ste, self.byron_epoch_length, self.byron_slot_duration_ms)
+            })
+            .unwrap_or(dugite_ledger::plutus::SlotConfig {
+                zero_time: 0,
+                zero_slot: 0,
+                slot_length: 1000,
+                // Per-tx horizon is plumbed in `LedgerTxValidator::validate`
+                // before each `evaluate_plutus_scripts` call from the live
+                // EraHistory; this fallback SlotConfig is only used when
+                // shelley_genesis is None (very early boot) where no Plutus
+                // tx can be admitted yet.
+                safe_zone_horizon_slot: None,
+            });
+        // The mempool's capacity follows the ledger the node starts from (snapshot, import and
+        // startup replay are behind us), before any client or peer can submit.
+        self.refresh_mempool_capacity().await;
+        let n2c_tx_validator = Arc::new(serve::LedgerTxValidator {
+            ledger: self.ledger_state.clone(),
+            slot_config: n2c_slot_config,
+            metrics: self.metrics.clone(),
+            mempool: Some(self.mempool.clone()),
+            network: crate::genesis::ledger_network_id(
+                self.shelley_genesis.as_ref(),
+                self.network_magic,
+            ),
+            era_history: self.era_history.clone(),
+        });
+        (n2c_slot_config, n2c_tx_validator)
+    }
+}
 
 #[cfg(test)]
 mod block_no_tests;

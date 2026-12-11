@@ -172,39 +172,60 @@ pub fn tx_total_ex_units(tx: &Transaction) -> (u64, u64) {
         })
 }
 
+/// Haskell's `sizeTxF` of a tx whose wire encoding is `wire_size` bytes: from Alonzo,
+/// `toCBORForSizeComputation`, the 3-element `[body, wits, aux]` without the `isValid` flag
+/// (cardano-ledger `Alonzo/Tx.hs` L377-385, L492-496), i.e. one byte less than the 4-element
+/// wire form. The same measure the LEDGER rule checks against `maxTxSize`
+/// ([`dugite_ledger::validation::fee_tx_size`]).
+pub fn size_tx_f(tx: &Transaction, wire_size: u64) -> u64 {
+    dugite_ledger::validation::fee_tx_size(tx, wire_size)
+}
+
+/// `txInBlockSize`: the byte dimension of a tx's measure, `sizeTxF + perTxOverhead`.
+pub fn tx_in_block_size(tx: &Transaction, wire_size: u64) -> u64 {
+    size_tx_f(tx, wire_size).saturating_add(PER_TX_OVERHEAD)
+}
+
 /// `txMeasurePhase1`: the tx's bytes (`txInBlockSize`) and, from Alonzo, its `ExUnits`
-/// (`txMeasureAlonzo`). `tx_size` is the tx's serialised size (`sizeTxF`).
+/// (`txMeasureAlonzo`). `wire_size` is the length of the tx's wire encoding; the size judged
+/// and charged is `sizeTxF` ([`size_tx_f`]).
 ///
-/// The size is judged before the `ExUnits`, and only the first failure is returned, as
-/// Haskell's `Validation` does not reach the mempool with more than this one error.
+/// The failures accumulate as Haskell's applicative `Validation` does (`txMeasureAlonzo`,
+/// ouroboros-consensus release-5.4.0.1 `Shelley/Ledger/Mempool.hs` L635-656): a tx both over
+/// `maxTxSize` and over `maxTxExUnits` reports both, size first.
 pub fn measure_phase1(
     tx: &Transaction,
-    tx_size: u64,
+    wire_size: u64,
     pp: &ProtocolParameters,
     era: Era,
-) -> Result<TxMeasure, Box<ValidationError>> {
-    if tx_size > pp.max_tx_size {
-        return Err(Box::new(ValidationError::TxTooLarge {
+) -> Result<TxMeasure, Vec<ValidationError>> {
+    let size = size_tx_f(tx, wire_size);
+    let mut errors = Vec::new();
+    if size > pp.max_tx_size {
+        errors.push(ValidationError::TxTooLarge {
             maximum: pp.max_tx_size,
-            actual: tx_size,
-        }));
+            actual: size,
+        });
     }
     let (ex_mem, ex_steps) = if era >= Era::Alonzo {
         let (mem, steps) = tx_total_ex_units(tx);
         if mem > pp.max_tx_ex_units.mem || steps > pp.max_tx_ex_units.steps {
-            return Err(Box::new(ValidationError::ExUnitsExceeded {
+            errors.push(ValidationError::ExUnitsExceeded {
                 total_mem: mem,
                 total_steps: steps,
                 max_mem: pp.max_tx_ex_units.mem,
                 max_steps: pp.max_tx_ex_units.steps,
-            }));
+            });
         }
         (mem, steps)
     } else {
         (0, 0)
     };
+    if !errors.is_empty() {
+        return Err(errors);
+    }
     Ok(TxMeasure {
-        bytes: tx_size.saturating_add(PER_TX_OVERHEAD),
+        bytes: size.saturating_add(PER_TX_OVERHEAD),
         ex_mem,
         ex_steps,
         ref_scripts_bytes: 0,

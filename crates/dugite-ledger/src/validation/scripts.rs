@@ -1553,7 +1553,7 @@ pub(super) fn ex_unit_fee(tx: &Transaction, params: &ProtocolParameters) -> u64 
 /// Reference:
 /// - `Cardano.Ledger.Alonzo.Tx.toCBORForSizeComputation` (cardano-ledger)
 /// - Conway tiered reference script fee is based on script bytes, not tx size.
-pub(super) fn fee_tx_size(tx: &Transaction, tx_size: u64) -> u64 {
+pub fn fee_tx_size(tx: &Transaction, tx_size: u64) -> u64 {
     // Alonzo+ (`sizeAlonzoTxF`): `encodeListLen 3 <> body <> wits <> aux`, where every
     // component re-uses its ORIGINAL bytes and the head is the 1-byte definite
     // `array(3)`; the wire head (definite or indefinite) and the optional `is_valid` flag
