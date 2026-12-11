@@ -694,3 +694,266 @@ async fn a_parked_tx_handler_leaves_the_rest_of_the_connection_running() {
     conn.shutdown().await;
     cli_task.abort();
 }
+
+// -----------------------------------------------------------------------------
+// A submitter parked on a full pool is woken by every path that frees room
+// -----------------------------------------------------------------------------
+//
+// The room signal lives in the mempool's mutation chokepoints; these tests drive the paths of a
+// running Node that free room (block inclusion, the forward revalidation, a rollback's
+// revalidation, a capacity change) and assert that a submitter parked on a full pool, holding
+// its place in the queues, is admitted by each.
+
+mod wake {
+    use super::*;
+    use crate::node::era_tag_tests::Harness;
+    use crate::node::rollback_window_tests::block_on;
+    use crate::node::startup_replay_tests::{
+        extend, lsm_storage, output_to, signed_spend, spender,
+    };
+    use dugite_mempool::Mempool;
+    use dugite_primitives::block::Point;
+    use dugite_primitives::era::Era;
+    use dugite_primitives::hash::Hash32;
+    use dugite_primitives::time::SlotNo;
+    use dugite_primitives::transaction::{Transaction, TransactionInput};
+
+    const PV: u64 = 10;
+
+    /// What a submission path needs of the node's validator for the wait: the pool's queues
+    /// and its room (the ledger judgement is not under test here).
+    struct PoolOnly(Arc<Mempool>);
+
+    impl dugite_network::TxValidator for PoolOnly {
+        fn validate_tx(
+            &self,
+            _era_id: u16,
+            _tx_bytes: &[u8],
+        ) -> Result<(), dugite_network::TxValidationError> {
+            Ok(())
+        }
+        fn admission_stamp(&self) -> Option<u64> {
+            Some(self.0.phase2_generation())
+        }
+        fn admission_turn(
+            &self,
+            remote: bool,
+        ) -> dugite_network::BoxFuture<'_, dugite_network::AdmissionTurn> {
+            Box::pin(async move {
+                let origin = if remote {
+                    dugite_mempool::TxOrigin::Remote
+                } else {
+                    dugite_mempool::TxOrigin::Local
+                };
+                dugite_network::AdmissionTurn::holding(self.0.enter_admission_queue(origin).await)
+            })
+        }
+        fn room_version(&self) -> u64 {
+            self.0.room_version()
+        }
+        fn room_changed(&self, seen: u64) -> dugite_network::BoxFuture<'_, ()> {
+            Box::pin(async move { self.0.room_changed(seen).await })
+        }
+    }
+
+    fn filler(n: u8) -> Transaction {
+        let mut tx = Transaction::empty_with_hash(Hash32::from_bytes([0xE0 + n; 32]));
+        tx.era = Era::Conway;
+        tx.body.inputs = vec![TransactionInput {
+            transaction_id: Hash32::from_bytes([0xD0 + n; 32]),
+            index: 0,
+        }];
+        tx
+    }
+
+    /// Half the pool's byte capacity: two txs of this size fill it, one more does not fit.
+    fn half(pool: &Mempool) -> usize {
+        usize::try_from(pool.capacity_measure().bytes / 2).unwrap() - 1000
+    }
+
+    /// A peer-style submitter (the remote queue, then the global one) of a tx of `half` bytes
+    /// that waits for room; the tx is the one it ends up admitting.
+    fn park(pool: &Arc<Mempool>, half: usize) -> (Hash32, tokio::task::JoinHandle<bool>) {
+        let tx = filler(9);
+        let id = tx.hash;
+        let (pool, validator) = (pool.clone(), PoolOnly(pool.clone()));
+        let handle = tokio::spawn(async move {
+            dugite_network::admit_when_room(
+                "test",
+                &validator,
+                true,
+                Era::Conway.to_era_index() as u16,
+                b"",
+                |_charge, stamp| {
+                    pool.add_tx_at_generation(tx.hash, tx.clone(), half, stamp.expect("a stamp"))
+                        .map(|_| ())
+                        .map_err(|e| crate::node::serve::admit_error_of(&e))
+                },
+            )
+            .await
+            .map(|admitted| admitted.is_ok())
+            .unwrap_or(false)
+        });
+        (id, handle)
+    }
+
+    async fn still_parked(handle: &tokio::task::JoinHandle<bool>) {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            !handle.is_finished(),
+            "the submitter waits: the pool is full"
+        );
+    }
+
+    async fn admitted(_pool: &Mempool, _id: Hash32, handle: tokio::task::JoinHandle<bool>) {
+        let admitted = tokio::time::timeout(Duration::from_secs(20), handle)
+            .await
+            .expect("the path that freed room woke the parked submitter")
+            .unwrap();
+        // (The parked tx is a stand-in the ledger knows nothing of, so a revalidation that runs
+        // after its admission may drop it again: the admission is what is asserted.)
+        assert!(admitted, "and it was admitted");
+    }
+
+    /// Block inclusion, through the node's real block-apply path: the block carries a pooled
+    /// tx, `post_block_apply_updates` removes it as `Mined` (the removal that skips the
+    /// cascade), and nothing else frees room: the other pooled tx is still valid.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_block_that_includes_a_pooled_tx_wakes_the_parked_submitter() {
+        let mut h = Harness::new_with(PV, 40, lsm_storage()).await;
+        let mut tip = h.bootstrap(Era::Conway, PV).await;
+        let mut block_no = 1;
+        for _ in 0..2 {
+            block_no += 1;
+            tip = extend(&mut h, tip.0 + 1, block_no, tip.1).await;
+        }
+        let sk = spender();
+        let (a, b) = (
+            TransactionInput {
+                transaction_id: Hash32::from_bytes([0x51; 32]),
+                index: 0,
+            },
+            TransactionInput {
+                transaction_id: Hash32::from_bytes([0x52; 32]),
+                index: 0,
+            },
+        );
+        {
+            let mut ls = h.node.ledger_state.write().await;
+            ls.utxo
+                .utxo_set
+                .insert(a.clone(), output_to(&sk, 10_000_000));
+            ls.utxo
+                .utxo_set
+                .insert(b.clone(), output_to(&sk, 10_000_000));
+        }
+        let (tx_a, tx_b) = (
+            signed_spend(&sk, a, 10_000_000),
+            signed_spend(&sk, b, 10_000_000),
+        );
+        let pool = h.node.mempool.clone();
+        let half = half(&pool);
+        pool.add_tx(tx_a.hash, tx_a.clone(), half).expect("pooled");
+        pool.add_tx(tx_b.hash, tx_b.clone(), half).expect("pooled");
+
+        let (id, parked) = park(&pool, half);
+        still_parked(&parked).await;
+
+        block_no += 1;
+        let (_, cbor) = block_on(&mut h, tip.0 + 1, block_no, tip.1, vec![tx_a.clone()]).await;
+        h.deliver(&cbor).await;
+        assert!(!pool.contains(&tx_a.hash), "the block swept its tx");
+        assert!(
+            pool.contains(&tx_b.hash),
+            "the other pooled tx is still valid: only the inclusion freed room"
+        );
+        admitted(&pool, id, parked).await;
+    }
+
+    /// The forward revalidation after a block drops pooled txs that are no longer valid.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_block_that_invalidates_pooled_txs_wakes_the_parked_submitter() {
+        let mut h = Harness::new_with(PV, 40, lsm_storage()).await;
+        let mut tip = h.bootstrap(Era::Conway, PV).await;
+        let pool = h.node.mempool.clone();
+        let half = half(&pool);
+        for n in 0..2 {
+            let tx = filler(n);
+            pool.add_tx(tx.hash, tx, half).expect("pooled");
+        }
+        let (id, parked) = park(&pool, half);
+        still_parked(&parked).await;
+
+        // Their inputs are not in the ledger: the next block's revalidation drops both.
+        tip = extend(&mut h, tip.0 + 1, 2, tip.1).await;
+        let _ = tip;
+        admitted(&pool, id, parked).await;
+    }
+
+    /// A larger capacity is room.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_capacity_increase_from_the_new_parameters_wakes_the_parked_submitter() {
+        let h = Harness::new_with(PV, 40, lsm_storage()).await;
+        let pool = h.node.mempool.clone();
+        let half = half(&pool);
+        for n in 0..2 {
+            let tx = filler(n);
+            pool.add_tx(tx.hash, tx, half).expect("pooled");
+        }
+        let (id, parked) = park(&pool, half);
+        still_parked(&parked).await;
+
+        let one_block = u32::try_from(half + 1000).unwrap() * 2 / 2;
+        pool.set_capacity_override(Some(one_block * 3));
+        h.node.refresh_mempool_capacity().await;
+        assert_eq!(pool.len(), 2, "no tx left: the capacity alone made room");
+        admitted(&pool, id, parked).await;
+    }
+
+    /// A rollback's revalidation (the slow path rebuilds the ledger and re-checks the pool)
+    /// drops pooled txs that are not valid on the rolled-back ledger.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_rollbacks_revalidation_wakes_the_parked_submitter() {
+        std::env::set_var("DUGITE_VOLATILE_RETAIN", "2");
+        let storage = lsm_storage();
+        let mut h = Harness::new_with(PV, 2, storage.clone()).await;
+        let mut tip = h.bootstrap(Era::Conway, PV).await;
+        let mut block_no = 1;
+        while h
+            .node
+            .chain_db
+            .read()
+            .await
+            .get_immutable_tip_point()
+            .is_none()
+        {
+            block_no += 1;
+            tip = extend(&mut h, tip.0 + 1, block_no, tip.1).await;
+            h.node.run_background_maintenance().await;
+        }
+        h.node.save_ledger_snapshot().await;
+        let saved = Point::Specific(SlotNo(tip.0), tip.1);
+        for _ in 0..4 {
+            block_no += 1;
+            tip = extend(&mut h, tip.0 + 1, block_no, tip.1).await;
+        }
+        let (h, _) = crate::node::rollback_window_tests::restart(h, &storage).await;
+
+        // Two pooled txs whose inputs the rolled-back ledger does not have, filling the pool.
+        let pool = h.node.mempool.clone();
+        let half = half(&pool);
+        for n in 0..2 {
+            let tx = filler(n);
+            pool.add_tx(tx.hash, tx, half).expect("pooled");
+        }
+        let (id, parked) = park(&pool, half);
+        still_parked(&parked).await;
+
+        assert!(h.node.handle_ledger_rollback(&saved).await);
+        assert!(
+            !pool.contains(&filler(0).hash) && !pool.contains(&filler(1).hash),
+            "the revalidation pass evicted both"
+        );
+        admitted(&pool, id, parked).await;
+    }
+}

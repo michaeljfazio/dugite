@@ -235,6 +235,16 @@ pub struct AdmissionTurn {
     _all: tokio::sync::OwnedMutexGuard<()>,
 }
 
+/// What one removal gives back to the pool's accounts.
+struct Released {
+    count: usize,
+    bytes: usize,
+    measure_bytes: usize,
+    ex_mem: u64,
+    ex_steps: u64,
+    ref_scripts_bytes: usize,
+}
+
 /// Capacity is enforced across multiple dimensions: transaction count,
 /// total bytes, execution units (mem + steps), and reference script bytes.
 /// A transaction that does not fit is refused and nothing is evicted: as in
@@ -533,6 +543,64 @@ impl Mempool {
 
     fn signal_room(&self) {
         self.room.send_modify(|version| *version += 1);
+    }
+
+    // The mutation chokepoints. Everything that can make room for a tx the pool refused for
+    // want of it (what the pool holds going down, or what it may hold going up) is done in
+    // exactly one of the three functions below, and each signals the waiters itself, so no
+    // removal path (block inclusion, expiry, revalidation, a cascade, a drain) can free room
+    // without waking them, and a future one cannot forget to. `the_totals_change_only_in_the_
+    // chokepoints` (tests) reads this file to keep it so.
+
+    /// What a removal gives back to the pool.
+    fn release_totals(&self, released: Released) {
+        self.tx_count.fetch_sub(released.count, Ordering::Relaxed);
+        *self.total_bytes.write() -= released.bytes;
+        self.total_measure_bytes
+            .fetch_sub(released.measure_bytes, Ordering::Relaxed);
+        self.total_ex_mem
+            .fetch_sub(released.ex_mem, Ordering::Relaxed);
+        self.total_ex_steps
+            .fetch_sub(released.ex_steps, Ordering::Relaxed);
+        self.total_ref_scripts_bytes
+            .fetch_sub(released.ref_scripts_bytes, Ordering::Relaxed);
+        self.signal_room();
+    }
+
+    /// Empty the pool's accounts; returns how many txs it held.
+    fn reset_totals(&self) -> usize {
+        let count = self.tx_count.swap(0, Ordering::Relaxed);
+        *self.total_bytes.write() = 0;
+        self.total_measure_bytes.store(0, Ordering::Relaxed);
+        self.total_ex_mem.store(0, Ordering::Relaxed);
+        self.total_ex_steps.store(0, Ordering::Relaxed);
+        self.total_ref_scripts_bytes.store(0, Ordering::Relaxed);
+        self.signal_room();
+        count
+    }
+
+    /// Set what the pool may hold; returns whether any limit changed.
+    fn set_limits(
+        &self,
+        bytes: usize,
+        ex_mem: u64,
+        ex_steps: u64,
+        ref_scripts_bytes: usize,
+    ) -> bool {
+        let mut cfg = self.config.write();
+        let changed = cfg.max_bytes != bytes
+            || cfg.max_ex_mem != ex_mem
+            || cfg.max_ex_steps != ex_steps
+            || cfg.max_ref_scripts_bytes != ref_scripts_bytes;
+        if changed {
+            cfg.max_bytes = bytes;
+            cfg.max_ex_mem = ex_mem;
+            cfg.max_ex_steps = ex_steps;
+            cfg.max_ref_scripts_bytes = ref_scripts_bytes;
+            drop(cfg);
+            self.signal_room();
+        }
+        changed
     }
 
     /// Hold one of the admission locks, so a test can observe which an admission path takes:
@@ -1205,7 +1273,6 @@ impl Mempool {
             }
         };
 
-        self.tx_count.fetch_sub(1, Ordering::Relaxed);
         // O(1) tombstone instead of O(n) retain — compacted lazily
         self.order_tombstones.write().insert(*tx_hash);
 
@@ -1239,15 +1306,14 @@ impl Mempool {
         let key = FeeDensityKey::new(entry.fee.0, entry.size_bytes, *tx_hash);
         self.fee_index.write().remove(&key);
 
-        *self.total_bytes.write() -= entry.size_bytes;
-        self.total_measure_bytes
-            .fetch_sub(entry.measure_bytes, Ordering::Relaxed);
-        self.total_ex_mem
-            .fetch_sub(entry.ex_units_mem, Ordering::Relaxed);
-        self.total_ex_steps
-            .fetch_sub(entry.ex_units_steps, Ordering::Relaxed);
-        self.total_ref_scripts_bytes
-            .fetch_sub(entry.ref_scripts_bytes, Ordering::Relaxed);
+        self.release_totals(Released {
+            count: 1,
+            bytes: entry.size_bytes,
+            measure_bytes: entry.measure_bytes,
+            ex_mem: entry.ex_units_mem,
+            ex_steps: entry.ex_units_steps,
+            ref_scripts_bytes: entry.ref_scripts_bytes,
+        });
 
         debug!(
             hash = %tx_hash.to_hex(),
@@ -1316,6 +1382,7 @@ impl Mempool {
             if !all_children.is_empty() {
                 // Batch: collect all keys before acquiring fee_index write lock once.
                 let mut child_keys: Vec<FeeDensityKey> = Vec::with_capacity(all_children.len());
+                let mut child_count: usize = 0;
                 let mut child_byte_total: usize = 0;
                 let mut child_measure_total: usize = 0;
                 let mut child_ex_mem_total: u64 = 0;
@@ -1325,7 +1392,7 @@ impl Mempool {
 
                 for child_hash in &all_children {
                     if let Some((_, child_entry)) = self.txs.remove(child_hash) {
-                        self.tx_count.fetch_sub(1, Ordering::Relaxed);
+                        child_count += 1;
                         self.order_tombstones.write().insert(*child_hash);
 
                         for input in &child_entry.tx.body.inputs {
@@ -1388,15 +1455,14 @@ impl Mempool {
                         fi.remove(&key);
                     }
                 }
-                *self.total_bytes.write() -= child_byte_total;
-                self.total_measure_bytes
-                    .fetch_sub(child_measure_total, Ordering::Relaxed);
-                self.total_ex_mem
-                    .fetch_sub(child_ex_mem_total, Ordering::Relaxed);
-                self.total_ex_steps
-                    .fetch_sub(child_ex_steps_total, Ordering::Relaxed);
-                self.total_ref_scripts_bytes
-                    .fetch_sub(child_ref_total, Ordering::Relaxed);
+                self.release_totals(Released {
+                    count: child_count,
+                    bytes: child_byte_total,
+                    measure_bytes: child_measure_total,
+                    ex_mem: child_ex_mem_total,
+                    ex_steps: child_ex_steps_total,
+                    ref_scripts_bytes: child_ref_total,
+                });
             }
         }
 
@@ -1404,7 +1470,6 @@ impl Mempool {
         // growth under adversarial churn (not just from evict_expired).
         self.maybe_compact_order();
 
-        self.signal_room();
         Some(removed_tx)
     }
 
@@ -1757,27 +1822,22 @@ impl Mempool {
         let cap =
             capacity::compute_mempool_capacity(capacity::block_capacity(pp, era), override_bytes);
         let to_usize = |v: u64| usize::try_from(v).unwrap_or(usize::MAX);
-        let mut cfg = self.config.write();
-        let changed = cfg.max_bytes != to_usize(cap.bytes)
-            || cfg.max_ex_mem != cap.ex_mem
-            || cfg.max_ex_steps != cap.ex_steps
-            || cfg.max_ref_scripts_bytes != to_usize(cap.ref_scripts_bytes);
+        let changed = self.set_limits(
+            to_usize(cap.bytes),
+            cap.ex_mem,
+            cap.ex_steps,
+            to_usize(cap.ref_scripts_bytes),
+        );
         if changed {
-            cfg.max_bytes = to_usize(cap.bytes);
-            cfg.max_ex_mem = cap.ex_mem;
-            cfg.max_ex_steps = cap.ex_steps;
-            cfg.max_ref_scripts_bytes = to_usize(cap.ref_scripts_bytes);
             info!(
                 %era,
-                max_bytes = cfg.max_bytes,
-                max_ex_mem = cfg.max_ex_mem,
-                max_ex_steps = cfg.max_ex_steps,
-                max_ref_scripts_bytes = cfg.max_ref_scripts_bytes,
+                max_bytes = to_usize(cap.bytes),
+                max_ex_mem = cap.ex_mem,
+                max_ex_steps = cap.ex_steps,
+                max_ref_scripts_bytes = to_usize(cap.ref_scripts_bytes),
                 ?override_bytes,
                 "Mempool capacity set from the protocol parameters",
             );
-            drop(cfg);
-            self.signal_room();
         }
     }
 
@@ -1986,7 +2046,7 @@ impl Mempool {
     /// This is used during chain rollback to save pending transactions before
     /// the UTxO set changes, allowing them to be re-validated and re-added.
     pub fn drain_all(&self) -> Vec<Transaction> {
-        let count = self.tx_count.swap(0, Ordering::Relaxed);
+        let count = self.reset_totals();
         let mut txs = Vec::with_capacity(count);
         // Collect transactions in FIFO order (skip tombstoned entries)
         let order: Vec<TransactionHash> = self.order.write().drain(..).collect();
@@ -2009,21 +2069,15 @@ impl Mempool {
         // entries that could corrupt the next round of re-admission after rollback.
         self.virtual_utxo.clear();
         self.dependents.write().clear();
-        *self.total_bytes.write() = 0;
-        self.total_measure_bytes.store(0, Ordering::Relaxed);
-        self.total_ex_mem.store(0, Ordering::Relaxed);
-        self.total_ex_steps.store(0, Ordering::Relaxed);
-        self.total_ref_scripts_bytes.store(0, Ordering::Relaxed);
         if !txs.is_empty() {
             info!(drained = txs.len(), "Mempool: drained all transactions");
         }
-        self.signal_room();
         txs
     }
 
     /// Clear all transactions
     pub fn clear(&self) {
-        let count = self.tx_count.swap(0, Ordering::Relaxed);
+        let count = self.reset_totals();
         self.txs.clear();
         self.order.write().clear();
         self.order_tombstones.write().clear();
@@ -2032,15 +2086,9 @@ impl Mempool {
         // Clear virtual UTxO and dependency graph so no stale entries remain.
         self.virtual_utxo.clear();
         self.dependents.write().clear();
-        *self.total_bytes.write() = 0;
-        self.total_measure_bytes.store(0, Ordering::Relaxed);
-        self.total_ex_mem.store(0, Ordering::Relaxed);
-        self.total_ex_steps.store(0, Ordering::Relaxed);
-        self.total_ref_scripts_bytes.store(0, Ordering::Relaxed);
         if count > 0 {
             info!(removed = count, "Mempool: cleared all transactions");
         }
-        self.signal_room();
     }
 
     // -------------------------------------------------------------------------
@@ -2194,6 +2242,44 @@ fn lock_admission(lock: &Mutex<()>) -> parking_lot::MutexGuard<'_, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Room is signalled by the chokepoints and nowhere else: no function but those below
+    /// takes a count, a byte total or a limit down or up, so a removal path added later cannot
+    /// free room without waking the submitters parked for it. (`add_tx_inner` only undoes the
+    /// count slot it reserved a few lines earlier: no room is freed.)
+    #[test]
+    fn the_totals_change_only_in_the_chokepoints() {
+        let source = include_str!("lib.rs");
+        let production = &source[..source.find("#[cfg(test)]\nmod tests {").unwrap()];
+        let allowed = [
+            "release_totals",
+            "reset_totals",
+            "set_limits",
+            "add_tx_inner",
+        ];
+        let mut current = "";
+        for line in production.lines() {
+            let t = line.trim_start();
+            if let Some(rest) = t
+                .strip_prefix("fn ")
+                .or_else(|| t.strip_prefix("pub fn "))
+                .or_else(|| t.strip_prefix("pub(crate) fn "))
+            {
+                current = rest.split(['(', '<']).next().unwrap();
+            }
+            let moves_totals = t.contains(".fetch_sub(")
+                || t.contains(".swap(0")
+                || t.contains("total_bytes.write() -=")
+                || t.contains("total_bytes.write() = ")
+                || t.contains("config.write()");
+            if moves_totals && !t.starts_with("//") {
+                assert!(
+                    allowed.contains(&current),
+                    "`{t}` in `{current}` changes the pool's room outside a chokepoint"
+                );
+            }
+        }
+    }
     use dugite_primitives::address::{Address, ByronAddress};
     use dugite_primitives::hash::Hash32;
     use dugite_primitives::transaction::*;
@@ -6316,6 +6402,147 @@ mod tests {
         )
         .await
         .expect("already changed since `seen`");
+    }
+
+    /// A pool of two txs, a waiter parked on its room, and `free` run on the pool: the waiter
+    /// must be woken, whichever path freed the room.
+    async fn free_wakes_the_waiter(free: impl FnOnce(&Arc<Mempool>, &[Hash32])) {
+        let mempool = Arc::new(Mempool::new(MempoolConfig::default()));
+        let mut hashes = Vec::new();
+        for i in 0..2u8 {
+            let mut tx = make_dummy_tx_with_ttl(100);
+            tx.hash = Hash32::from_bytes([0xB0 + i; 32]);
+            hashes.push(tx.hash);
+            mempool.add_tx(tx.hash, tx, 200).expect("admit");
+        }
+        let seen = mempool.room_version();
+        let waiter = {
+            let mempool = mempool.clone();
+            tokio::spawn(async move { mempool.room_changed(seen).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!waiter.is_finished(), "nothing has made room yet");
+        free(&mempool, &hashes);
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+            .await
+            .expect("the path that freed room woke the waiter")
+            .unwrap();
+    }
+
+    /// Block inclusion is how room normally appears; its removal skips the cascade and used to
+    /// skip the wake with it.
+    #[tokio::test]
+    async fn a_mined_removal_wakes_the_waiters() {
+        free_wakes_the_waiter(|m, h| {
+            m.remove_tx_with_reason(&h[0], MempoolRemoveReason::Mined);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_batch_of_mined_removals_wakes_the_waiters() {
+        free_wakes_the_waiter(|m, h| m.remove_txs_with_reason(h, MempoolRemoveReason::Mined)).await;
+    }
+
+    #[tokio::test]
+    async fn an_explicit_removal_wakes_the_waiters() {
+        free_wakes_the_waiter(|m, h| {
+            m.remove_tx(&h[0]);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_cascade_wakes_the_waiters() {
+        let mempool = Arc::new(Mempool::new(MempoolConfig::default()));
+        let (parent, parent_hash) = make_tx_with_outputs(&[5_000_000]);
+        mempool.add_tx(parent_hash, parent, 200).expect("parent");
+        let child = make_tx_spending_virtual(parent_hash, 0);
+        mempool.add_tx(child.hash, child, 200).expect("child");
+        let seen = mempool.room_version();
+        let waiter = {
+            let mempool = mempool.clone();
+            tokio::spawn(async move { mempool.room_changed(seen).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!waiter.is_finished());
+        mempool.remove_tx_with_reason(&parent_hash, MempoolRemoveReason::Evicted);
+        assert_eq!(mempool.len(), 0, "the child went with its parent");
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+            .await
+            .expect("woken")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_expiry_sweep_wakes_the_waiters() {
+        free_wakes_the_waiter(|m, _| {
+            assert_eq!(m.evict_expired(SlotNo(100)), 2);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_revalidation_drop_wakes_the_waiters() {
+        free_wakes_the_waiter(|m, _| {
+            assert_eq!(m.revalidate_all(|_| false).len(), 2);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_input_conflict_drop_wakes_the_waiters() {
+        free_wakes_the_waiter(|m, h| {
+            let inputs: std::collections::HashSet<_> = h
+                .iter()
+                .flat_map(|x| m.get_tx(x).unwrap().body.inputs)
+                .collect();
+            assert_eq!(m.revalidate_against_inputs(&inputs).len(), 2);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn the_rollback_revalidation_wakes_the_waiters() {
+        free_wakes_the_waiter(|m, _| {
+            assert_eq!(
+                m.revalidate_atomically(None, |_| |_: &Transaction| false)
+                    .len(),
+                2
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_drain_wakes_the_waiters() {
+        free_wakes_the_waiter(|m, _| {
+            assert_eq!(m.drain_all().len(), 2);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_clear_wakes_the_waiters() {
+        free_wakes_the_waiter(|m, _| m.clear()).await;
+    }
+
+    /// A larger capacity is room too.
+    #[tokio::test]
+    async fn a_capacity_increase_wakes_the_waiters() {
+        free_wakes_the_waiter(|m, _| {
+            let pp = dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults();
+            m.update_capacity_from_params(&pp, dugite_primitives::era::Era::Conway);
+            let before = m.room_version();
+            m.set_capacity_override(Some(u32::MAX / 2));
+            m.update_capacity_from_params(&pp, dugite_primitives::era::Era::Conway);
+            assert_ne!(
+                m.room_version(),
+                before,
+                "the larger capacity was signalled"
+            );
+        })
+        .await;
     }
 
     /// The queue of submitters is FIFO and a local client skips the peers' half: the place is

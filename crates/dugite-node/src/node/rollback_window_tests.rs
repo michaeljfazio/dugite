@@ -53,7 +53,7 @@ async fn forge_with(
     .1
 }
 
-async fn block_on(
+pub(super) async fn block_on(
     h: &mut Harness,
     from: u64,
     block_no: u64,
