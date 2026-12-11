@@ -1738,6 +1738,7 @@ impl LedgerState {
                 rupd_monetary: None,
                 rupd_snapshot: None,
                 rupd_fold: Default::default(),
+                rupd_pulses: 0,
                 pending_avvm_return: 0,
             },
             tip: Tip::origin(),
@@ -2346,6 +2347,7 @@ impl LedgerState {
                 rupd_monetary: None,
                 rupd_snapshot: None,
                 rupd_fold: Default::default(),
+                rupd_pulses: 0,
                 pending_avvm_return: 0,
             },
             tip,
@@ -2617,10 +2619,22 @@ impl LedgerState {
     /// with no network, skipping `WrongNetwork`, `WrongNetworkWithdrawal`,
     /// `WrongNetworkInTxBody`, `WrongNetworkPOOL` and the withdrawal-balance
     /// rule for the rest of the process.
+    ///
+    /// So are the genesis terms a snapshot does not carry and startup sets after
+    /// loading one: `k` (`security_param`, the reward pulser's pulse size among
+    /// other things), `maxLovelaceSupply` and the Conway genesis. Decoding leaves
+    /// `k` at 0, the supply at mainnet's and no Conway genesis, so a rollback that
+    /// adopted a snapshot without them would pulse the reward fold at the wrong
+    /// size (`nesRu`'s pulser would not be cardano-node's), freeze the next
+    /// pulser's `totalStake` from the wrong supply on a network whose supply is
+    /// not mainnet's, and enter Conway without its genesis.
     pub fn adopt_snapshot_state(&mut self, mut snapshot_state: LedgerState) {
         snapshot_state.hard_fork_triggers = std::mem::take(&mut self.hard_fork_triggers);
         snapshot_state.node_network = self.node_network;
         snapshot_state.network_magic = self.network_magic;
+        snapshot_state.security_param = self.security_param;
+        snapshot_state.max_lovelace_supply = self.max_lovelace_supply;
+        snapshot_state.conway_genesis_init = self.conway_genesis_init.take();
         *self = snapshot_state;
     }
 
