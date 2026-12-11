@@ -55,7 +55,7 @@ dugite-node run [OPTIONS]
 | `--log-retention-days` | `7` | Number of days to retain log files |
 | `--stdout-overflow` | `drop` | Channel-full policy for the non-blocking stdout writer: `drop` (keep going, count dropped lines) or `block` (lossless, but re-introduces blocking on the hot path) |
 | `--mempool-max-tx` | `16384` | Maximum number of transactions in the mempool |
-| `--mempool-max-bytes` | `536870912` | Maximum mempool size in bytes (default 512 MB) |
+| `--mempool-max-bytes` | unset | Mempool capacity override in bytes (cardano-node's `MempoolCapacityBytesOverride`): the least whole number of blocks' worth, at least one, holding this many bytes, in every dimension. Unset: two blocks' worth (bytes, execution units and reference scripts), recomputed from the live protocol parameters |
 | `--snapshot-max-retained` | `2` | Newest ledger snapshots always kept. Also kept: the snapshot a restart would start from (the newest one k blocks deep on the selected chain, or on the immutable chain) and every snapshot newer than it. This is a minimum, not a cap: the count follows k (about 11 ledger snapshots on mainnet at nominal density; restarts, epoch-boundary and shutdown snapshots and low density add to it), not this flag |
 | `--snapshot-bulk-min-blocks` | `50000` | Minimum blocks between bulk-sync snapshots |
 | `--snapshot-bulk-min-secs` | `360` | Minimum seconds between bulk-sync snapshots |

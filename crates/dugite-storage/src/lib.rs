@@ -7,6 +7,8 @@ pub mod config;
 pub mod db_lock;
 pub mod immutable_db;
 pub mod loe_trim;
+#[cfg(test)]
+mod praos_fixtures;
 pub mod volatile_db;
 
 pub use chain_db::ChainDB;
@@ -16,4 +18,4 @@ pub use config::{
     UtxoConfig,
 };
 pub use immutable_db::ImmutableDB;
-pub use volatile_db::{SwitchPlan, UnreachablePrune, VolatileDB};
+pub use volatile_db::{Durability, SwitchPlan, UnreachablePrune, VolatileDB};

@@ -20402,6 +20402,456 @@ fn a_rollback_mid_pulse_then_replay_reaches_the_same_boundary() {
     assert_eq!(replayed, live);
 }
 
+/// A ledger whose epoch 0 has a reward pulser to run: the go snapshot holds
+/// one block-producing pool and three delegators, all registered. With three
+/// credentials the pulse size is 1 (`max 1 (ceiling (3 % (4 * k)))`), so the
+/// fold takes one credential per block. The window is `(40, 80]` (`sr = 40`).
+fn ledger_with_a_pulser_to_run() -> LedgerState {
+    let pool_id = Hash28::from_bytes([0x60; 28]);
+    let creds: Vec<Hash32> = (0..3u8)
+        .map(|i| Credential::VerificationKey(Hash28::from_bytes([0x61 + i; 28])).to_typed_hash32())
+        .collect();
+    let delegations: HashMap<Hash32, Hash28> = creds.iter().map(|c| (*c, pool_id)).collect();
+    let stake: HashMap<Hash32, Lovelace> = creds
+        .iter()
+        .map(|c| (*c, Lovelace(1_000_000_000_000)))
+        .collect();
+    let mut reward_account = vec![0xe0u8];
+    reward_account.extend_from_slice(&[0x70; 28]);
+    let reg = PoolRegistration {
+        pool_id,
+        vrf_keyhash: Hash32::from_bytes([0xee; 32]),
+        pledge: Lovelace(0),
+        cost: Lovelace(340_000_000),
+        margin_numerator: 1,
+        margin_denominator: 20,
+        reward_account,
+        owners: vec![],
+        relays: vec![],
+        metadata_url: None,
+        metadata_hash: None,
+    };
+    let go = StakeSnapshot {
+        delegations: Arc::new(delegations),
+        pool_stake: [(pool_id, Lovelace(3_000_000_000_000))]
+            .into_iter()
+            .collect(),
+        pool_params: Arc::new([(pool_id, reg)].into_iter().collect()),
+        stake_distribution: Arc::new(stake),
+        ..StakeSnapshot::empty(EpochNo(0))
+    };
+    let params = ProtocolParameters::mainnet_defaults();
+    let mut state = LedgerState::new(params.clone());
+    state.epoch_length = 100;
+    state.shelley_transition_epoch = 0;
+    state.byron_epoch_length = 0;
+    state.randomness_stabilisation_window = 40;
+    state.epochs.reserves = Lovelace(10_000_000_000_000_000);
+    state.epochs.snapshots.go = Some(go);
+    state.epochs.snapshots.bprev_blocks_by_pool =
+        Arc::new([(pool_id, 10u64)].into_iter().collect());
+    state.epochs.prev_protocol_params = params;
+    state.epochs.prev_protocol_version_major = 11;
+    for c in &creds {
+        state.certs.reward_accounts.insert(*c, Lovelace(0));
+        state.certs.stake_key_deposits.insert(*c, 2_000_000);
+    }
+    state
+}
+
+/// What `nesRu` reports: the arm, and for `Pulsing` the pulser's position
+/// (`balance`, `accumRewardAns`, `recentRewardAns`) and its frozen per-pool
+/// terms, all in their key order.
+fn nes_ru_of(state: &LedgerState) -> String {
+    use crate::state::reward_pulser::PulsingRewUpdate;
+    let arm = match &state.epochs.rupd_snapshot {
+        None => "SNothing",
+        Some(PulsingRewUpdate::Pulsing(_)) => "Pulsing",
+        Some(PulsingRewUpdate::Complete(_)) => "Complete",
+    };
+    let view = crate::pulsing_wire_view(&state.epochs, &state.epochs.prev_d, state.security_param)
+        .map(|v| {
+            format!(
+                "{:?}",
+                (v.pulse_size, v.pools, v.balance, v.accum, v.recent)
+            )
+        });
+    format!("{arm} {view:?}")
+}
+
+/// A chain through the pulsing window, block by block: `(block, nesRu after it)`.
+fn run_through_the_pulsing_window(state: &mut LedgerState, slots: &[u64]) -> Vec<(Block, String)> {
+    let mut out = Vec::new();
+    let mut prev = Hash32::ZERO;
+    for (i, slot) in slots.iter().enumerate() {
+        let b = make_test_block(*slot, i as u64 + 1, prev, vec![]);
+        prev = *b.hash();
+        state
+            .apply_block_with_delta(&b, BlockValidationMode::ApplyOnly)
+            .unwrap();
+        out.push((b, nes_ru_of(state)));
+    }
+    out
+}
+
+/// #1610: a rollback inside the pulsing window restores `nesRu` as it was at
+/// the target, pulser position included, and the chain from there pulses and
+/// completes on the same blocks as the first time.
+///
+/// Haskell keeps `nesRu` in the ledger state, so a rollback restores the
+/// pulser where it stood (`Pulsing rewsnap pulser`, `PulsingReward.hs`
+/// L212-225, one `pulseM` per tick in the `RewardsJustRight` arm of `Rupd.hs`
+/// L131-135). dugite dropped the fold on rollback and rebuilt it at its first
+/// credential: the arm was withheld (`SNothing` on the wire) until the
+/// boundary, and the rebuilt fold lagged, so `Complete` came late.
+#[test]
+fn a_rollback_inside_the_pulsing_window_restores_nes_ru() {
+    // 45 freezes the pulser; 50, 55, 60 pulse one credential each; 65 promotes
+    // to `Complete`. All inside the window, which ends at 80.
+    let slots = [10u64, 45, 50, 55, 60, 65, 70];
+    let mut state = ledger_with_a_pulser_to_run();
+    let mut seq = None;
+    let mut forward = Vec::new();
+    let mut prev = Hash32::ZERO;
+    for (i, slot) in slots.iter().enumerate() {
+        let b = make_test_block(*slot, i as u64 + 1, prev, vec![]);
+        prev = *b.hash();
+        let d = state
+            .apply_block_with_delta(&b, BlockValidationMode::ApplyOnly)
+            .unwrap();
+        match seq.as_mut() {
+            // Anchor the window before the mark, so the target is rebuilt
+            // from deltas.
+            None => {
+                seq = Some(crate::ledger_seq::LedgerSeq::with_defaults(
+                    state.clone_without_utxos(),
+                    1000,
+                ))
+            }
+            Some(seq) => seq.push(d),
+        }
+        forward.push((b, nes_ru_of(&state)));
+    }
+    let mut seq = seq.unwrap();
+    assert!(
+        forward[3].1.starts_with("Pulsing Some"),
+        "control: {}",
+        forward[3].1
+    );
+    assert!(
+        forward[4].1.starts_with("Pulsing Some"),
+        "control: {}",
+        forward[4].1
+    );
+    assert!(
+        forward[5].1.starts_with("Complete"),
+        "control: {}",
+        forward[5].1
+    );
+    assert_ne!(
+        forward[2].1, forward[3].1,
+        "control: each pulse moves the pulser"
+    );
+
+    // Back to slot 55: two pulses taken, one credential left.
+    let target = Point::Specific(SlotNo(55), *forward[3].0.hash());
+    state
+        .rollback_via_seq(&mut seq, &target)
+        .expect("the target is in the window");
+    assert_eq!(state.tip.point, target);
+    assert_eq!(
+        nes_ru_of(&state),
+        forward[3].1,
+        "nesRu right after the rollback is the one the chain held at the target"
+    );
+    for (b, want) in &forward[4..] {
+        let d = state
+            .apply_block_with_delta(b, BlockValidationMode::ApplyOnly)
+            .unwrap();
+        seq.push(d);
+        assert_eq!(
+            &nes_ru_of(&state),
+            want,
+            "re-applied block at slot {}",
+            b.slot().0
+        );
+    }
+}
+
+/// #1610: a snapshot taken inside the pulsing window restores the pulser's
+/// position. The node adopts it the way its rollback slow path does
+/// (`adopt_snapshot_with_utxo_store`, then the stored blocks re-applied), and
+/// reports the `nesRu` it held when it wrote the snapshot, then pulses on from
+/// there as the uninterrupted chain did.
+///
+/// `k` is not in a snapshot (startup sets it from the genesis); adopting one
+/// keeps the live ledger's, or the fold would be pulsed at another size.
+#[test]
+fn a_snapshot_inside_the_pulsing_window_restores_nes_ru() {
+    let slots = [10u64, 45, 50, 55, 60, 65];
+    let mut live = ledger_with_a_pulser_to_run();
+    let forward = run_through_the_pulsing_window(&mut live, &slots);
+
+    let mut at_snapshot = ledger_with_a_pulser_to_run();
+    let _ = run_through_the_pulsing_window(&mut at_snapshot, &slots[..4]);
+    assert_eq!(
+        at_snapshot.epochs.rupd_pulses, 2,
+        "control: two pulses taken"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger-snapshot.bin");
+    at_snapshot.save_snapshot(&path).unwrap();
+    let loaded = LedgerState::load_snapshot(&path).unwrap();
+    assert!(live.adopt_snapshot_with_utxo_store(loaded).unwrap());
+    assert_eq!(live.security_param, at_snapshot.security_param);
+    assert_eq!(
+        nes_ru_of(&live),
+        forward[3].1,
+        "nesRu after adopting the snapshot is the one the node held when it wrote it"
+    );
+    for (b, want) in &forward[4..] {
+        live.apply_block(b, BlockValidationMode::ApplyOnly).unwrap();
+        assert_eq!(
+            &nes_ru_of(&live),
+            want,
+            "block at slot {} after the snapshot",
+            b.slot().0
+        );
+    }
+}
+
+/// The genesis configuration a node started on `supply` carries, matching the pulser fixture's
+/// own epoch geometry (`epoch_length` 100, window `sr = 40` from `k = 1`, `f = 0.1`).
+fn genesis_config_with_supply(supply: u64) -> crate::state::GenesisConfig {
+    crate::state::GenesisConfig {
+        shelley: Some(crate::state::ShelleyGenesisTerms {
+            max_lovelace_supply: supply,
+            epoch_length: 100,
+            security_param: 1,
+            slot_config: SlotConfig::default(),
+            update_quorum: 5,
+            genesis_delegates: Vec::new(),
+        }),
+        genesis_hash: None,
+        shelley_transition_epoch: 0,
+        byron_epoch_length: 0,
+        network_magic: 42,
+        node_network: dugite_primitives::network::NetworkId::Testnet,
+        conway_genesis_init: None,
+        hard_fork_triggers: BTreeMap::new(),
+    }
+}
+
+/// The pulser fixture, started the way a node starts: the genesis configuration applied.
+fn started_on_supply(supply: u64) -> LedgerState {
+    let mut s = ledger_with_a_pulser_to_run();
+    s.epochs.protocol_params.active_slots_coeff = 0.1;
+    s.epochs.prev_protocol_params.active_slots_coeff = 0.1;
+    s.apply_genesis_config(&genesis_config_with_supply(supply));
+    assert_eq!(s.randomness_stabilisation_window, 40, "control: sr = 4k/f");
+    s
+}
+
+/// #1610 / #1759: `maxLovelaceSupply` is genesis config, not snapshot content (decoding leaves
+/// mainnet's). Both ways a snapshot becomes the running ledger must put it back: the startup
+/// restore (the snapshot loaded, then the genesis configuration applied) and a rollback that
+/// adopts a snapshot taken before the mark, which must freeze the next pulser from the
+/// CONFIGURED supply: `startStep`'s `totalStake` is `maxSupply - reserves`, sigma's denominator,
+/// which is on the wire as every pool's `poolRelativeStake`.
+///
+/// Nothing here sets the field by hand: the supply comes in through `apply_genesis_config`
+/// only. (This test used to set `max_lovelace_supply` on the live ledger directly, which never
+/// ran the startup fixup, so it passed while a restarted node ran on the decoder's constant.)
+#[test]
+fn a_snapshot_before_the_mark_freezes_the_pulser_from_the_configured_supply() {
+    // Not mainnet's, so the decoded default is observably wrong.
+    let supply = 40_000_000_000_000_000;
+    let slots = [10u64, 45, 50];
+    let mut live = started_on_supply(supply);
+    let forward = run_through_the_pulsing_window(&mut live, &slots);
+
+    let mut node = started_on_supply(supply);
+    let _ = run_through_the_pulsing_window(&mut node, &slots[..1]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("before-the-mark.bin");
+    node.save_snapshot(&path).unwrap();
+
+    // The startup restore.
+    let mut restarted = LedgerState::load_snapshot(&path).unwrap();
+    assert_ne!(
+        restarted.max_lovelace_supply, supply,
+        "control: the supply is config, not snapshot content"
+    );
+    restarted.apply_genesis_config(&genesis_config_with_supply(supply));
+    assert_eq!(restarted.max_lovelace_supply, supply);
+    assert_eq!(
+        restarted.epochs.reserves, node.epochs.reserves,
+        "the restored reserves are chain state"
+    );
+
+    // The rollback that adopts the snapshot.
+    let loaded = LedgerState::load_snapshot(&path).unwrap();
+    assert!(node.adopt_snapshot_with_utxo_store(loaded).unwrap());
+    assert_eq!(node.max_lovelace_supply, supply);
+    for (b, want) in &forward[1..] {
+        node.apply_block(b, BlockValidationMode::ApplyOnly).unwrap();
+        assert_eq!(
+            &nes_ru_of(&node),
+            want,
+            "block at slot {} after the snapshot",
+            b.slot().0
+        );
+    }
+    assert_eq!(node.epochs.rupd_monetary, live.epochs.rupd_monetary);
+}
+
+/// #1759: adopting a snapshot re-applies the configuration the node started with, every term of
+/// it, and not a hand-picked few. Each term is given a value the snapshot decoder's default is not.
+#[test]
+fn adopting_a_snapshot_applies_the_whole_genesis_configuration() {
+    use dugite_primitives::era::Era;
+    let mut config = genesis_config_with_supply(40_000_000_000_000_000);
+    config.network_magic = 7;
+    config.hard_fork_triggers = [(Era::Conway, 3)].into_iter().collect();
+    config.conway_genesis_init = Some(crate::eras::ConwayGenesisInit {
+        initial_dreps: vec![(Hash28::from_bytes([0x09; 28]), 5)],
+        ..Default::default()
+    });
+    config.genesis_hash = Some(Hash32::from_bytes([0x0a; 32]));
+    let mut node = ledger_with_a_pulser_to_run();
+    node.epochs.protocol_params.active_slots_coeff = 0.1;
+    node.apply_genesis_config(&config);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("snapshot.bin");
+    node.save_snapshot(&path).unwrap();
+    let loaded = LedgerState::load_snapshot(&path).unwrap();
+    assert_eq!(loaded.security_param, 0, "control: k is not in a snapshot");
+    assert!(loaded.conway_genesis_init.is_none(), "control");
+    assert!(loaded.hard_fork_triggers.is_empty(), "control");
+
+    assert!(node.adopt_snapshot_with_utxo_store(loaded).unwrap());
+    assert_eq!(node.max_lovelace_supply, 40_000_000_000_000_000);
+    assert_eq!(node.security_param, 1);
+    assert_eq!(node.epoch_length, 100);
+    assert_eq!(node.network_magic, 7);
+    assert_eq!(
+        node.node_network,
+        Some(dugite_primitives::network::NetworkId::Testnet)
+    );
+    assert_eq!(node.update_quorum, 5);
+    assert_eq!(node.genesis_hash, Hash32::from_bytes([0x0a; 32]));
+    assert_eq!(node.hard_fork_triggers.get(&Era::Conway), Some(&3));
+    assert_eq!(
+        node.conway_genesis_init
+            .as_ref()
+            .map(|c| c.initial_dreps.len()),
+        Some(1)
+    );
+    assert!(
+        node.genesis_config().is_some(),
+        "the config is kept for the next adoption"
+    );
+}
+
+/// #1759: applying the genesis configuration sets fields only. Chain state, the reserves and the
+/// Praos nonces among it, is what the snapshot carried: a fresh genesis ledger resets the one and
+/// seeds the other with its own explicit calls.
+#[test]
+fn applying_the_genesis_configuration_leaves_chain_state_alone() {
+    let mut state = ledger_with_a_pulser_to_run();
+    let reserves = state.epochs.reserves;
+    state.consensus.epoch_nonce = Hash32::from_bytes([0x33; 32]);
+    state.consensus.evolving_nonce = Hash32::from_bytes([0x44; 32]);
+    let mut config = genesis_config_with_supply(40_000_000_000_000_000);
+    config.genesis_hash = Some(Hash32::from_bytes([0x55; 32]));
+
+    state.apply_genesis_config(&config);
+
+    assert_eq!(state.max_lovelace_supply, 40_000_000_000_000_000);
+    assert_eq!(state.genesis_hash, Hash32::from_bytes([0x55; 32]));
+    assert_eq!(state.epochs.reserves, reserves, "reserves are chain state");
+    assert_eq!(state.consensus.epoch_nonce, Hash32::from_bytes([0x33; 32]));
+    assert_eq!(
+        state.consensus.evolving_nonce,
+        Hash32::from_bytes([0x44; 32])
+    );
+
+    state.reset_reserves_to_max_supply();
+    assert_eq!(
+        state.epochs.reserves,
+        Lovelace(40_000_000_000_000_000),
+        "the explicit genesis-only reset"
+    );
+}
+
+/// #1610: the pulser's position starts again at 0 for every epoch's pulser. A
+/// count carried over from epoch N would make a fold restored in epoch N+1
+/// replay epoch N's pulses on top of its own and report a pulser cardano-node
+/// never held. Epoch 0 drains its pulser (three pulses); epoch 1 rolls back
+/// after its first pulse.
+#[test]
+fn a_rollback_in_the_next_epochs_pulsing_window_restores_that_epochs_pulser() {
+    let mut state = ledger_with_a_pulser_to_run();
+    // Epoch 1's go snapshot is epoch 0's set: give it the same delegators.
+    state.epochs.snapshots.set = state.epochs.snapshots.go.clone();
+    // Epoch 0: 45 freezes, 50/55/60 pulse (drained), 65 completes.
+    // Epoch 1: 110 crosses the boundary, 145 freezes, 150 and 155 pulse.
+    let slots = [10u64, 45, 50, 55, 60, 65, 110, 145, 150, 155];
+    let mut seq = None;
+    let mut forward = Vec::new();
+    let mut prev = Hash32::ZERO;
+    for (i, slot) in slots.iter().enumerate() {
+        let b = make_test_block(*slot, i as u64 + 1, prev, vec![]);
+        prev = *b.hash();
+        let d = state
+            .apply_block_with_delta(&b, BlockValidationMode::ApplyOnly)
+            .unwrap();
+        match seq.as_mut() {
+            None => {
+                seq = Some(crate::ledger_seq::LedgerSeq::with_defaults(
+                    state.clone_without_utxos(),
+                    1000,
+                ))
+            }
+            Some(seq) => seq.push(d),
+        }
+        forward.push((b, nes_ru_of(&state)));
+    }
+    let mut seq = seq.unwrap();
+    assert_eq!(
+        state.epoch,
+        EpochNo(1),
+        "control: the chain crossed a boundary"
+    );
+    assert!(
+        forward[5].1.starts_with("Complete"),
+        "control: {}",
+        forward[5].1
+    );
+    assert!(
+        forward[8].1.starts_with("Pulsing Some"),
+        "control: {}",
+        forward[8].1
+    );
+    assert_ne!(forward[7].1, forward[8].1, "control: epoch 1 pulsed at 150");
+
+    let target = Point::Specific(SlotNo(150), *forward[8].0.hash());
+    state
+        .rollback_via_seq(&mut seq, &target)
+        .expect("the target is in the window");
+    assert_eq!(
+        nes_ru_of(&state),
+        forward[8].1,
+        "nesRu right after the rollback is epoch 1's pulser after one pulse"
+    );
+    let (b, want) = &forward[9];
+    state
+        .apply_block_with_delta(b, BlockValidationMode::ApplyOnly)
+        .unwrap();
+    assert_eq!(&nes_ru_of(&state), want, "re-applied block at slot 155");
+}
+
 /// Byron's PBFT window is not carried across the hard fork
 /// (`translateChainDepStateByronToShelley`): the first non-Byron block clears
 /// it, keeping `k`. The clear is part of that block's delta, so a rollback to

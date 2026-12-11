@@ -627,13 +627,17 @@ pub struct PulsingRewardUpdateSnapshot {
 pub struct CompletedRewardUpdateSnapshot {
     /// `deltaT` — treasury increase (tau cut + undistributed).
     pub delta_treasury: u64,
-    /// `deltaR` — signed reserves adjustment (Haskell `DeltaCoin`/`Integer`;
-    /// positive DEBITS reserves, matching dugite's own `PendingRewardUpdate`
-    /// sign convention, #796).
+    /// `deltaR` AS SENT ON THE WIRE. Haskell's in-memory `deltaR` is
+    /// `invert deltaR1 <> deltaR2` (negative when reserves are debited), but
+    /// `EncCBOR RewardUpdate` writes `encCBOR (invert dr)`, so the wire value
+    /// is positive when reserves are DEBITED. That is dugite's own
+    /// `PendingRewardUpdate` sign convention (#796), so the value is stored
+    /// unchanged and the encoder writes it as is.
     pub delta_reserves: i128,
-    /// `deltaF` — signed fee-pot drain. `-ssFee` at the freeze, matching what
-    /// `apply_pending_reward_update`'s sibling boundary code actually drains
-    /// from `utxosFees`.
+    /// `deltaF` AS SENT ON THE WIRE. Haskell's in-memory `deltaF` is
+    /// `invert (toDeltaCoin feesSS)` (negative), but `EncCBOR RewardUpdate`
+    /// writes `encCBOR (invert df)`, so the wire value is `+feesSS`. Build it
+    /// with [`CompletedRewardUpdateSnapshot::wire_delta_fee`].
     pub delta_fee: i128,
     /// `rs` — the UNAGGREGATED per-source reward entries, one `Vec` per
     /// credential (Haskell's `Set Reward`).
@@ -662,6 +666,15 @@ pub struct CompletedRewardUpdateSnapshot {
     pub rs: Vec<(Vec<u8>, Vec<RewardWireEntry>)>,
     /// `nonMyopic` — the SAME shape `EpochState.esNonMyopic` uses.
     pub non_myopic: NonMyopicSnapshot,
+}
+
+impl CompletedRewardUpdateSnapshot {
+    /// The wire `deltaF` for a frozen fee pot: Haskell's in-memory
+    /// `deltaF = invert (toDeltaCoin feesSS)` passed through
+    /// `EncCBOR RewardUpdate`'s `invert df`, i.e. `+feesSS`.
+    pub fn wire_delta_fee(fees_ss: u64) -> i128 {
+        i128::from(fees_ss)
+    }
 }
 
 /// One element of `rs`'s `Set Reward` — Haskell `Reward`:
