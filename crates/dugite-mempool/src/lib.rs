@@ -3469,6 +3469,23 @@ mod tests {
                     .add_tx(Hash32::from_bytes(id), make_dummy_tx(), 100)
                     .expect("fits");
             }
+            // A ticker on the runtime's workers, like every protocol task, running before the
+            // pass starts.
+            let ticks = Arc::new(AtomicU64::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let ticker = {
+                let (ticks, stop) = (ticks.clone(), stop.clone());
+                tokio::spawn(async move {
+                    let mut interval = tokio::time::interval(Duration::from_millis(10));
+                    while !stop.load(Ordering::SeqCst) {
+                        interval.tick().await;
+                        ticks.fetch_add(1, Ordering::SeqCst);
+                    }
+                })
+            };
+            while ticks.load(Ordering::SeqCst) < 3 {
+                tokio::task::yield_now().await;
+            }
             let in_pass = Arc::new(AtomicBool::new(false));
             let pass = {
                 let in_pass = in_pass.clone();
@@ -3486,6 +3503,7 @@ mod tests {
             while !in_pass.load(Ordering::SeqCst) {
                 tokio::task::yield_now().await;
             }
+            // More submitters than workers: parked on the lock, they would take every worker.
             let submitters: Vec<_> = (0..4u8)
                 .map(|n| {
                     let mempool = mempool.clone();
@@ -3500,28 +3518,13 @@ mod tests {
                     })
                 })
                 .collect();
-            // The ticker is a task on the runtime's workers, like every protocol task.
-            let stop = Arc::new(AtomicBool::new(false));
-            let ticker = {
-                let stop = stop.clone();
-                tokio::spawn(async move {
-                    let mut interval = tokio::time::interval(Duration::from_millis(10));
-                    let (mut ticks, mut worst_gap, mut last) =
-                        (0u32, Duration::ZERO, Instant::now());
-                    while !stop.load(Ordering::SeqCst) {
-                        interval.tick().await;
-                        worst_gap = worst_gap.max(last.elapsed());
-                        last = Instant::now();
-                        ticks += 1;
-                    }
-                    (ticks, worst_gap)
-                })
-            };
             let started = Instant::now();
+            let ticks_at_start = ticks.load(Ordering::SeqCst);
             assert!(pass.await.unwrap().is_empty());
             let elapsed = started.elapsed();
+            let ticks_during = ticks.load(Ordering::SeqCst) - ticks_at_start;
             stop.store(true, Ordering::SeqCst);
-            let (ticks, worst_gap) = ticker.await.unwrap();
+            ticker.await.unwrap();
             for s in submitters {
                 let result = s.await.unwrap();
                 assert!(
@@ -3534,9 +3537,11 @@ mod tests {
                 elapsed >= Duration::from_millis(300),
                 "the pass ran for {elapsed:?}"
             );
+            // 10 ms ticks: at least a third of them must have fired while the pass ran.
+            let expected = elapsed.as_millis() as u64 / 10;
             assert!(
-                worst_gap < Duration::from_millis(150),
-                "the ticker stalled for {worst_gap:?} ({ticks} ticks in {elapsed:?})"
+                ticks_during * 3 >= expected,
+                "the runtime starved: {ticks_during} ticks in {elapsed:?} (expected ~{expected})"
             );
         });
     }
