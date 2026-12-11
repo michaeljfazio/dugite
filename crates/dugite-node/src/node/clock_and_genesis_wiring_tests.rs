@@ -123,7 +123,12 @@ fn the_slot_arm_routes_a_dead_clock_task_to_a_stop() {
     let arm = src
         .find("slot_clock.slot_rx.changed() =>")
         .expect("the slot clock arm");
-    let body = &src[arm..arm + 400];
+    // The arm's body: up to the next arm's marker comment, char-boundary safe.
+    let rest = src.get(arm..).expect("the arm starts on a char boundary");
+    let body = rest
+        .find("// ── Process fetched blocks")
+        .and_then(|end| rest.get(..end))
+        .expect("the fetched-block arm follows the slot arm");
     assert!(
         body.contains("self.on_slot_clock_change(changed, &mut slot_clock)"),
         "the arm passes the whole changed() result, not only Ok: {body}"

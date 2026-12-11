@@ -7555,17 +7555,6 @@ impl Node {
         clock_stop_exit(clock_fatal)
     }
 
-    /// What the run loop does with one result of the slot clock.
-    ///
-    /// A slot: a block producer runs its leadership check for it; any other
-    /// node does nothing more (the clock still ran, so a rewind is seen).
-    /// `SystemClockMovedBack`: Haskell throws it from the blockchain-time
-    /// thread (`HardFork.hs` L150-151) and the rethrow policy shuts the node
-    /// down (`RethrowPolicy.hs` L83-84), for every node, producer or not.
-    /// Shutdown is the orderly one: the deferred Phase-2 window is confirmed
-    /// first, exactly as the shutdown arm does, so the snapshot that follows
-    /// holds only Plutus-confirmed blocks. `Some(fatal)` tells the loop to stop
-    /// and return the error.
     /// The run loop's slot arm: the slot clock published a change, or its task is
     /// gone. A gone task is fatal (Phase-2 confirmed first, as for every stop).
     async fn on_slot_clock_change(
@@ -7585,6 +7574,17 @@ impl Node {
             .map(forge_clock::ClockStop::MovedBack)
     }
 
+    /// What the run loop does with one result of the slot clock.
+    ///
+    /// A slot: a block producer runs its leadership check for it; any other
+    /// node does nothing more (the clock still ran, so a rewind is seen).
+    /// `SystemClockMovedBack`: Haskell throws it from the blockchain-time
+    /// thread (`HardFork.hs` L150-151) and the rethrow policy shuts the node
+    /// down (`RethrowPolicy.hs` L83-84), for every node, producer or not.
+    /// Shutdown is the orderly one: the deferred Phase-2 window is confirmed
+    /// first, exactly as the shutdown arm does, so the snapshot that follows
+    /// holds only Plutus-confirmed blocks. `Some(fatal)` tells the loop to stop
+    /// and return the error.
     async fn on_clock_wake(
         &mut self,
         wake: std::result::Result<
