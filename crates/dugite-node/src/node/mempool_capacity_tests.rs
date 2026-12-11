@@ -807,28 +807,87 @@ async fn n2n_admits_a_tx_of_exactly_max_tx_size_and_refuses_one_over() {
     assert_eq!(f.mempool.len(), 1);
 }
 
+/// The production validator, counting the calls that reach decode-era matching or
+/// validation: a tx the pre-decode bound refuses reaches neither.
+struct CountingValidator {
+    inner: LedgerTxValidator,
+    past_the_bound: std::sync::atomic::AtomicUsize,
+}
+
+impl dugite_network::TxValidator for CountingValidator {
+    fn validate_tx(
+        &self,
+        era_id: u16,
+        tx_bytes: &[u8],
+    ) -> Result<(), dugite_network::TxValidationError> {
+        self.past_the_bound
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.validate_tx(era_id, tx_bytes)
+    }
+    fn ledger_era_id(&self) -> Option<u16> {
+        self.past_the_bound
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.ledger_era_id()
+    }
+    fn max_tx_size(&self) -> Option<u64> {
+        self.inner.max_tx_size()
+    }
+    fn validate_tx_for_mempool(
+        &self,
+        era_id: u16,
+        tx_bytes: &[u8],
+    ) -> Result<dugite_network::MempoolCharge, dugite_network::TxValidationError> {
+        self.past_the_bound
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.validate_tx_for_mempool(era_id, tx_bytes)
+    }
+}
+
 /// N2N's pre-decode size bound does not depend on lock timing: with the ledger's WRITE lock
-/// held (as during a block apply), an oversized tx is still refused before it is decoded. It
-/// is garbage, so a decode would convict the peer instead of refusing the tx.
+/// held (as during a block apply, when the validator cannot read the ledger), an oversized tx
+/// is refused by the bound itself, before it is decoded or validated: the validator is never
+/// consulted past `max_tx_size`, and the tx (garbage) would otherwise convict the peer as
+/// undecodable. Without the bound, or with it skipped under the lock, both change.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_n2n_size_bound_holds_while_a_block_apply_holds_the_ledger() {
+    use dugite_network::TxValidator;
     let p = params();
     let f = fixture(ledger_with_funds(1, 0, 0, &p));
+    let counting = CountingValidator {
+        inner: LedgerTxValidator {
+            ledger: f.validator.ledger.clone(),
+            slot_config: f.validator.slot_config,
+            metrics: f.metrics.clone(),
+            mempool: Some(f.mempool.clone()),
+            network: NetworkId::Testnet,
+            era_history: f.validator.era_history.clone(),
+        },
+        past_the_bound: Default::default(),
+    };
     let oversized = vec![0u8; usize::try_from(p.max_tx_size).unwrap() + 2];
     let _apply = f.validator.ledger.write().await;
     assert_eq!(
-        super::connection_lifecycle::admit_n2n_tx(
-            "127.0.0.1:3001".parse().unwrap(),
-            CONWAY as u8,
-            [0x55; 32],
-            &oversized,
-            &f.mempool,
-            &f.metrics,
-            &f.validator,
-        ),
-        TxAdmission::Rejected,
-        "refused by the size bound, before any decode"
+        counting.max_tx_size(),
+        Some(p.max_tx_size),
+        "read without the lock"
     );
+    let verdict = super::connection_lifecycle::admit_n2n_tx(
+        "127.0.0.1:3001".parse().unwrap(),
+        CONWAY as u8,
+        [0x55; 32],
+        &oversized,
+        &f.mempool,
+        &f.metrics,
+        &counting,
+    );
+    assert_eq!(
+        counting
+            .past_the_bound
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "nothing past the size bound ran (verdict {verdict:?})"
+    );
+    assert_eq!(verdict, TxAdmission::Rejected);
 }
 
 /// The N2N size bound follows the ledger's `maxTxSize`: set at startup, changed by the next

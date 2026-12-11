@@ -1521,21 +1521,26 @@ impl Node {
                 )
             });
             match pass.await {
-                Ok(_) => {}
+                Ok(_) => {
+                    let revalidated = self.mempool.len();
+                    let evicted = pending_count.saturating_sub(revalidated);
+                    info!(
+                        total = pending_count,
+                        revalidated,
+                        evicted,
+                        rerun_phase2,
+                        "Re-validated mempool txs after rollback"
+                    );
+                }
                 Err(e) => match e.try_into_panic() {
                     Ok(panic) => std::panic::resume_unwind(panic),
                     // Only a runtime shutting down cancels a blocking task.
-                    Err(_) => {
-                        warn!("Rollback re-validation of the mempool cancelled (shutdown)")
-                    }
+                    Err(_) => warn!(
+                        total = pending_count,
+                        "Rollback re-validation of the mempool cancelled (shutdown)"
+                    ),
                 },
             }
-            let revalidated = self.mempool.len();
-            let evicted = pending_count.saturating_sub(revalidated);
-            info!(
-                total = pending_count,
-                revalidated, evicted, rerun_phase2, "Re-validated mempool txs after rollback"
-            );
         }
 
         // 4. Notify peers
