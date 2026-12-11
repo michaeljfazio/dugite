@@ -113,6 +113,9 @@ struct ActiveChunk {
     /// In-memory block data for the active chunk (not yet readable via memmap).
     /// Keyed by block hash for O(1) lookup.
     pending_blocks: HashMap<Hash32, Vec<u8>>,
+    /// Whether the chunk's directory entries (the chunk and secondary files)
+    /// have been fsynced since the files were created.
+    dir_synced: bool,
 }
 
 /// A buffered secondary index entry (written on finalize or flush).
@@ -1823,6 +1826,7 @@ impl ImmutableDB {
             secondary_entries: Vec::new(),
             current_offset: 0,
             pending_blocks: HashMap::new(),
+            dir_synced: false,
         });
         self.last_chunk_on_disk = Some(target);
         Ok(())
@@ -1909,6 +1913,7 @@ impl ImmutableDB {
             secondary_entries,
             current_offset,
             pending_blocks: HashMap::new(),
+            dir_synced: false,
         });
         Ok(())
     }
@@ -2113,6 +2118,12 @@ impl ImmutableDB {
             active.chunk_file.flush()?;
             active.chunk_file.get_ref().sync_data()?;
             active.secondary_file.sync_data()?;
+            // A file's data is not durable until its directory entry is: sync
+            // the directory once after the chunk's files were created.
+            if !active.dir_synced {
+                std::fs::File::open(&self.dir)?.sync_all()?;
+                active.dir_synced = true;
+            }
         }
         Ok(())
     }

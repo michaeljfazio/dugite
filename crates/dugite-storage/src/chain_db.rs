@@ -404,6 +404,7 @@ impl ChainDB {
 
         self.refresh_loe_view();
         let allow_extend = self.loe_allows_extension(&hash, &prev_hash);
+        self.before_volatile_append();
         let extended_tip =
             self.volatile
                 .add_block_gated(hash, slot.0, block_no.0, prev_hash, cbor, allow_extend);
@@ -426,11 +427,7 @@ impl ChainDB {
         }
         self.refresh_loe_view();
         let allow_extend = self.loe_allows_extension(&hash, &prev_hash);
-        // The append may compact the WAL, which drops the entries of blocks
-        // already copied to the ImmutableDB: they must be durable there first.
-        if self.volatile.wal_compaction_due() {
-            self.make_flushed_blocks_durable();
-        }
+        self.before_volatile_append();
         let extended = self.volatile.add_block_with_header_gated(
             hash,
             slot.0,
@@ -574,6 +571,7 @@ impl ChainDB {
                 trace!(hash = %hash.to_hex(), slot = slot.0, "ChainDB: block already exists, skipping");
                 continue;
             }
+            self.before_volatile_append();
             self.volatile
                 .add_block(hash, slot.0, block_no.0, prev_hash, cbor);
         }
@@ -671,6 +669,22 @@ impl ChainDB {
                 error = %e,
                 "ChainDB: could not sync the ImmutableDB; the VolatileDB WAL keeps the flushed blocks"
             ),
+        }
+    }
+
+    /// Lower the WAL compaction slack so a test can cross it with a few blocks.
+    #[doc(hidden)]
+    pub fn set_volatile_wal_compaction_slack(&mut self, bytes: u64) {
+        self.volatile.set_wal_compaction_slack(bytes);
+    }
+
+    /// Run before every VolatileDB append: the append compacts the WAL once it
+    /// is due, which drops the entries of blocks already copied to the
+    /// ImmutableDB, so those must be durable there first. Every append entry
+    /// point calls this.
+    fn before_volatile_append(&mut self) {
+        if self.volatile.flushed_pending_durability() && self.volatile.wal_compaction_due() {
+            self.make_flushed_blocks_durable();
         }
     }
 
@@ -1510,9 +1524,10 @@ impl ChainDB {
     /// Compact the volatile WAL after flushing blocks to immutable storage.
     ///
     /// Rewrites the volatile WAL to contain only the blocks that remain in
-    /// the VolatileDB. This is called automatically by `remove_blocks_by_hashes`
-    /// inside `flush_to_immutable`, but can also be called explicitly (e.g.
-    /// after rollback) to reclaim disk space.
+    /// the VolatileDB. The flush path does not rewrite it (it leaves the stale
+    /// entries to slack-gated compaction on append), so this reclaims the space
+    /// on demand. The ImmutableDB is synced first, so the dropped entries are
+    /// durable there.
     ///
     /// This is a no-op when the VolatileDB has no WAL configured.
     pub fn compact_volatile_wal(&mut self) {
@@ -3377,6 +3392,109 @@ mod tests {
         assert!(!db.has_block(&orphan), "the disconnected block is dropped");
         for i in 1..=10u8 {
             assert!(db.has_block(&make_hash(i)), "block {i} must survive");
+        }
+    }
+
+    fn wal_len(root: &std::path::Path) -> u64 {
+        std::fs::metadata(root.join("volatile").join("volatile-wal.bin"))
+            .map(|m| m.len())
+            .unwrap_or(0)
+    }
+
+    fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let dest = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir(&entry.path(), &dest);
+            } else {
+                std::fs::copy(entry.path(), dest).unwrap();
+            }
+        }
+    }
+
+    fn crash_hash(n: u64) -> BlockHeaderHash {
+        let mut bytes = [0u8; 32];
+        bytes[0..8].copy_from_slice(&n.to_be_bytes());
+        BlockHeaderHash::from_bytes(bytes)
+    }
+
+    /// Fork GC rewrites the WAL once its delay expires. The flushed blocks
+    /// must be durable in the ImmutableDB first, and the rewrite must happen
+    /// (the hold is released), not be refused.
+    #[test]
+    fn gc_volatile_syncs_flushed_blocks_before_rewriting_the_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = tempfile::tempdir().unwrap();
+        let mut db = ChainDB::open_with_config(dir.path(), &ImmutableConfig::default(), 3).unwrap();
+        for i in 1..=10u64 {
+            db.add_block(
+                crash_hash(i),
+                SlotNo(i * 10),
+                BlockNo(i),
+                crash_hash(i - 1),
+                format!("block-{i}").into_bytes(),
+            )
+            .unwrap();
+        }
+        assert_eq!(db.flush_to_immutable().unwrap(), 7);
+        // Unselect block 10: it is scheduled for fork GC.
+        db.rollback_to_point(&Point::Specific(SlotNo(90), crash_hash(9)))
+            .unwrap();
+        db.volatile.expire_gc_schedule_for_test();
+        let before = wal_len(dir.path());
+        assert_eq!(db.gc_volatile(), 1);
+        assert!(
+            wal_len(dir.path()) < before,
+            "the GC rewrite must have run (hold released)"
+        );
+        copy_dir(dir.path(), &image.path().join("db"));
+        drop(db);
+        let reopened =
+            ChainDB::open_with_config(&image.path().join("db"), &ImmutableConfig::default(), 3)
+                .unwrap();
+        for i in 1..=9u64 {
+            assert!(
+                reopened.get_block(&crash_hash(i)).unwrap().is_some(),
+                "block {i} lost across the crash"
+            );
+        }
+    }
+
+    /// `clear_volatile` truncates the WAL: the flushed blocks must be durable
+    /// in the ImmutableDB first, and the truncation must happen.
+    #[test]
+    fn clear_volatile_syncs_flushed_blocks_before_truncating_the_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = tempfile::tempdir().unwrap();
+        let mut db = ChainDB::open_with_config(dir.path(), &ImmutableConfig::default(), 3).unwrap();
+        for i in 1..=10u64 {
+            db.add_block(
+                crash_hash(i),
+                SlotNo(i * 10),
+                BlockNo(i),
+                crash_hash(i - 1),
+                format!("block-{i}").into_bytes(),
+            )
+            .unwrap();
+        }
+        assert_eq!(db.flush_to_immutable().unwrap(), 7);
+        assert!(wal_len(dir.path()) > 0);
+        db.clear_volatile();
+        assert_eq!(wal_len(dir.path()), 0, "the WAL must have been truncated");
+        copy_dir(dir.path(), &image.path().join("db"));
+        drop(db);
+        let reopened =
+            ChainDB::open_with_config(&image.path().join("db"), &ImmutableConfig::default(), 3)
+                .unwrap();
+        // The volatile blocks (8..=10) were cleared by request; the flushed
+        // ones must survive.
+        for i in 1..=7u64 {
+            assert!(
+                reopened.get_block(&crash_hash(i)).unwrap().is_some(),
+                "block {i} lost across the crash"
+            );
         }
     }
 }
