@@ -1909,6 +1909,8 @@ fn _assert_ledger_state_fields_audited(state: LedgerState) {
         security_param: _,
         conway_genesis_init: _,
         max_lovelace_supply: _,
+        // Config: re-applied on every start and on every snapshot adoption.
+        genesis_config: _,
         phase2_apply_horizon: _,
         cached_validation_registry: _,
     } = state;
