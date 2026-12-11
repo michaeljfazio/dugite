@@ -258,6 +258,13 @@ mod tests {
 
     struct AcceptAllValidator;
     impl TxValidator for AcceptAllValidator {
+        // No mempool, so no room that changes: a test double never reports "no room".
+        fn room_version(&self) -> u64 {
+            0
+        }
+        fn room_changed(&self, _seen: u64) -> crate::BoxFuture<'_, ()> {
+            Box::pin(std::future::pending())
+        }
         fn validate_tx(&self, _era_id: u16, _tx_bytes: &[u8]) -> Result<(), TxValidationError> {
             Ok(())
         }
@@ -265,6 +272,13 @@ mod tests {
 
     struct RejectAllValidator;
     impl TxValidator for RejectAllValidator {
+        // No mempool, so no room that changes: a test double never reports "no room".
+        fn room_version(&self) -> u64 {
+            0
+        }
+        fn room_changed(&self, _seen: u64) -> crate::BoxFuture<'_, ()> {
+            Box::pin(std::future::pending())
+        }
         fn validate_tx(&self, _era_id: u16, _tx_bytes: &[u8]) -> Result<(), TxValidationError> {
             Err(TxValidationError::Other("test rejection".to_string()))
         }
@@ -406,6 +420,13 @@ mod tests {
         // Test that a specific validation error produces correct structured CBOR
         struct FeeTooSmallValidator;
         impl TxValidator for FeeTooSmallValidator {
+            // No mempool, so no room that changes: a test double never reports "no room".
+            fn room_version(&self) -> u64 {
+                0
+            }
+            fn room_changed(&self, _seen: u64) -> crate::BoxFuture<'_, ()> {
+                Box::pin(std::future::pending())
+            }
             fn validate_tx(&self, _era_id: u16, _tx_bytes: &[u8]) -> Result<(), TxValidationError> {
                 Err(TxValidationError::FeeTooSmall {
                     minimum: 200_000,
@@ -527,6 +548,13 @@ mod tests {
         advance_first: usize,
     }
     impl TxValidator for AdvancingValidator {
+        // No mempool, so no room that changes: a test double never reports "no room".
+        fn room_version(&self) -> u64 {
+            0
+        }
+        fn room_changed(&self, _seen: u64) -> crate::BoxFuture<'_, ()> {
+            Box::pin(std::future::pending())
+        }
         fn admission_stamp(&self) -> Option<u64> {
             Some(self.generation.load(std::sync::atomic::Ordering::SeqCst))
         }
@@ -649,6 +677,13 @@ mod tests {
     async fn a_tx_that_does_not_decode_in_its_tagged_era_ends_the_session() {
         struct Undecodable;
         impl TxValidator for Undecodable {
+            // No mempool, so no room that changes: a test double never reports "no room".
+            fn room_version(&self) -> u64 {
+                0
+            }
+            fn room_changed(&self, _seen: u64) -> crate::BoxFuture<'_, ()> {
+                Box::pin(std::future::pending())
+            }
             fn validate_tx(&self, _era_id: u16, _tx: &[u8]) -> Result<(), TxValidationError> {
                 Err(TxValidationError::DecodeFailed {
                     reason: "unknown era id".into(),

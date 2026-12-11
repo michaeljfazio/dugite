@@ -967,8 +967,10 @@ impl TxValidator for LedgerTxValidator {
 
     fn room_changed(&self, seen: u64) -> dugite_network::BoxFuture<'_, ()> {
         Box::pin(async move {
-            if let Some(mempool) = self.mempool.as_ref() {
-                mempool.room_changed(seen).await;
+            match self.mempool.as_ref() {
+                Some(mempool) => mempool.room_changed(seen).await,
+                // No mempool (only a test validator): no room ever changes.
+                None => std::future::pending().await,
             }
         })
     }
@@ -3284,6 +3286,12 @@ mod n2c_admission_stamp_tests {
             }
             Ok(())
         }
+        fn room_version(&self) -> u64 {
+            self.mempool.room_version()
+        }
+        fn room_changed(&self, seen: u64) -> dugite_network::BoxFuture<'_, ()> {
+            Box::pin(async move { self.mempool.room_changed(seen).await })
+        }
     }
 
     fn conway_fixture_tx() -> (Vec<u8>, dugite_primitives::hash::Hash32) {
@@ -3366,15 +3374,23 @@ mod n2c_admission_stamp_tests {
         assert!(pooled);
     }
 
-    /// A pool with no room answers over the real LocalTxSubmission server with `MsgRejectTx`
-    /// carrying [`dugite_network::MEMPOOL_FULL_TEXT`] (the validator accepts the tx; the
-    /// refusal is the mempool's), and the tx is not pooled.
+    /// A pool with no room makes the real LocalTxSubmission server WAIT (Haskell blocks the
+    /// submitter): no reply while the pool is full, nothing pooled, and then, once a tx leaves,
+    /// `MsgAcceptTx` and the tx is pooled. Before, the client was sent `MsgRejectTx` at once.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_full_pool_rejects_over_the_wire_with_the_mempool_full_text() {
+    async fn a_full_pool_makes_the_submitter_wait_over_the_wire() {
         let mempool = Arc::new(Mempool::new(dugite_mempool::MempoolConfig {
-            max_transactions: 0,
+            max_transactions: 1,
             ..Default::default()
         }));
+        let resident = dugite_primitives::hash::Hash32::from_bytes([0xCC; 32]);
+        mempool
+            .add_tx(
+                resident,
+                dugite_primitives::transaction::Transaction::empty_with_hash(resident),
+                200,
+            )
+            .expect("fills the pool");
         let validator = Arc::new(AdvancesWhileValidating {
             mempool: mempool.clone(),
             validations: AtomicUsize::new(0),
@@ -3401,19 +3417,27 @@ mod n2c_admission_stamp_tests {
             .send(Bytes::from(submit(6, &bytes)))
             .await
             .unwrap();
-        let (_, _, reply) = egress_rx.recv().await.expect("a reply");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), egress_rx.recv())
+                .await
+                .is_err(),
+            "no reply while the pool is full: the client waits"
+        );
+        assert!(!mempool.contains(&hash));
+        assert!(mempool.contains(&resident), "waiting evicts nothing");
+
+        mempool.remove_tx(&resident);
+        let (_, _, reply) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), egress_rx.recv())
+                .await
+                .expect("answered once there is room")
+                .expect("a reply");
         let mut d = minicbor::Decoder::new(&reply);
         d.array().unwrap();
-        assert_eq!(d.u64().unwrap(), TAG_REJECT_TX, "MsgRejectTx");
-        let text = dugite_network::MEMPOOL_FULL_TEXT.as_bytes();
-        assert!(
-            reply.windows(text.len()).any(|w| w == text),
-            "the rejection names the full mempool: {}",
-            hex::encode(&reply)
-        );
+        assert_eq!(d.u64().unwrap(), TAG_ACCEPT_TX, "MsgAcceptTx");
+        assert!(mempool.contains(&hash));
         drop(ingress_tx);
         server.await.unwrap().expect("server ends cleanly");
-        assert!(!mempool.contains(&hash));
     }
 
     /// A basis that keeps moving is bounded: the original attempt plus the retries, then

@@ -983,6 +983,13 @@ mod admission_stamp_tests {
         advance_first: usize,
     }
     impl TxValidator for AdvancesWhileValidating {
+        // No mempool, so no room that changes: a test double never reports "no room".
+        fn room_version(&self) -> u64 {
+            0
+        }
+        fn room_changed(&self, _seen: u64) -> dugite_network::BoxFuture<'_, ()> {
+            Box::pin(std::future::pending())
+        }
         fn admission_stamp(&self) -> Option<u64> {
             Some(self.mempool.phase2_generation())
         }

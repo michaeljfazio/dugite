@@ -377,16 +377,15 @@ pub trait TxValidator: Send + Sync + 'static {
     }
 
     /// A counter that moves whenever the mempool's room can have grown. Read BEFORE a tx is
-    /// judged for admission and handed to [`room_changed`](Self::room_changed).
-    fn room_version(&self) -> u64 {
-        0
-    }
+    /// judged for admission and handed to [`room_changed`](Self::room_changed). Required, with
+    /// `room_changed`: a submitter parked for room is woken only by the mempool's signal, so
+    /// every implementor says where its signal comes from (a validator over no mempool never
+    /// reports no room and returns `0` and `std::future::pending()`).
+    fn room_version(&self) -> u64;
 
-    /// Resolves once the mempool's room has changed since `seen`. A validator with no mempool
-    /// never reports [`AdmissionBlock::NoRoom`], so never waits.
-    fn room_changed(&self, _seen: u64) -> BoxFuture<'_, ()> {
-        Box::pin(std::future::ready(()))
-    }
+    /// Resolves once the mempool's room has changed since `seen`. See
+    /// [`room_version`](Self::room_version).
+    fn room_changed(&self, seen: u64) -> BoxFuture<'_, ()>;
 
     /// The mempool's Phase-2 basis generation, to be read BEFORE `validate_tx` and handed to
     /// the admission that follows it. A mempool refuses a tx validated under a generation that

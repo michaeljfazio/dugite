@@ -1437,6 +1437,12 @@ async fn a_slow_path_switch_advances_the_generation_twice_and_an_honest_tx_is_ad
         left: std::sync::atomic::AtomicU64,
     }
     impl dugite_network::TxValidator for Overtaken {
+        fn room_version(&self) -> u64 {
+            self.mempool.room_version()
+        }
+        fn room_changed(&self, seen: u64) -> dugite_network::BoxFuture<'_, ()> {
+            Box::pin(async move { self.mempool.room_changed(seen).await })
+        }
         fn validate_tx(
             &self,
             _era_id: u16,
