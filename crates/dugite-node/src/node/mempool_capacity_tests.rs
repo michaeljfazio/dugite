@@ -841,7 +841,7 @@ fn exact_max_size_tx() -> (Fixture, Vec<u8>, u64) {
 /// `Decoder.hs` L689-697, L1495-1496), so an indefinite-length `0x9f .. 0xff` framing of a tx
 /// whose `sizeTxF` is exactly `maxTxSize` is admitted by Haskell: `sizeTxF` does not see the
 /// outer framing. N2N has no wire-length bound ahead of the mempool measure, so it admits it
-/// too, as N2C does, and charges the bytes the tx occupies on the wire.
+/// too, as N2C does, and charges `sizeTxF + 4` against the capacity.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn n2n_admits_an_indefinite_length_tx_whose_size_tx_f_is_exactly_max_tx_size() {
     let (f, exact, max) = exact_max_size_tx();
@@ -854,9 +854,14 @@ async fn n2n_admits_an_indefinite_length_tx_whose_size_tx_f_is_exactly_max_tx_si
     assert_eq!(f.submit_n2n(&indefinite), TxAdmission::Accepted);
     assert_eq!(f.mempool.len(), 1);
     assert_eq!(
+        f.mempool.measured_bytes() as u64,
+        max + 4,
+        "the capacity charge is sizeTxF + 4, whatever the framing"
+    );
+    assert_eq!(
         f.mempool.total_bytes() as u64,
         max + 2,
-        "the charge is the wire length of the tx"
+        "the wire sum is the wire length of the tx"
     );
 }
 
@@ -889,9 +894,14 @@ async fn n2n_admits_a_non_minimal_outer_head_whose_size_tx_f_is_exactly_max_tx_s
             "outer head {name}"
         );
         assert_eq!(
+            f2.mempool.measured_bytes() as u64,
+            max + 4,
+            "outer head {name}: the capacity charge is sizeTxF + 4, whatever the framing"
+        );
+        assert_eq!(
             f2.mempool.total_bytes() as u64,
             max + head_len as u64,
-            "outer head {name}"
+            "outer head {name}: the wire sum"
         );
     }
     drop(f);
