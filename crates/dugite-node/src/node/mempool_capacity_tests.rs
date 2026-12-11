@@ -763,9 +763,8 @@ fn the_rollback_revalidation_runs_off_the_runtime() {
 }
 
 /// N2N admits a tx whose `sizeTxF` is exactly `maxTxSize` (its wire length is one more) and
-/// refuses one over it: its pre-decode size bound is derived from the ledger's `maxTxSize` and
-/// `sizeTxF`, not a fixed wire length. Mainnet's `maxTxSize` (16 384), so the tx is a real
-/// full-size one.
+/// refuses one over it: the bound is the mempool measure's `MaxTxSizeUTxO` on `sizeTxF`, not a
+/// wire length. Mainnet's `maxTxSize` (16 384), so the tx is a real full-size one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn n2n_admits_a_tx_of_exactly_max_tx_size_and_refuses_one_over() {
     let mut p = params();
@@ -807,140 +806,115 @@ async fn n2n_admits_a_tx_of_exactly_max_tx_size_and_refuses_one_over() {
     assert_eq!(f.mempool.len(), 1);
 }
 
-/// The production validator, counting the calls that reach decode-era matching or
-/// validation: a tx the pre-decode bound refuses reaches neither.
-struct CountingValidator {
-    inner: LedgerTxValidator,
-    past_the_bound: std::sync::atomic::AtomicUsize,
+/// Re-frame an array(4) Conway tx (`0x84 body wits isValid aux`) with another outer array
+/// head: the inner items are unchanged, so the tx's `sizeTxF` is too.
+fn reframe(exact: &[u8], head: &[u8], tail: &[u8]) -> Vec<u8> {
+    assert_eq!(exact[0], 0x84, "a definite array(4) outer head");
+    let mut out = head.to_vec();
+    out.extend_from_slice(&exact[1..]);
+    out.extend_from_slice(tail);
+    out
 }
 
-impl dugite_network::TxValidator for CountingValidator {
-    fn validate_tx(
-        &self,
-        era_id: u16,
-        tx_bytes: &[u8],
-    ) -> Result<(), dugite_network::TxValidationError> {
-        self.past_the_bound
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.inner.validate_tx(era_id, tx_bytes)
-    }
-    fn ledger_era_id(&self) -> Option<u16> {
-        self.past_the_bound
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.inner.ledger_era_id()
-    }
-    fn max_tx_size(&self) -> Option<u64> {
-        self.inner.max_tx_size()
-    }
-    fn validate_tx_for_mempool(
-        &self,
-        era_id: u16,
-        tx_bytes: &[u8],
-    ) -> Result<dugite_network::MempoolCharge, dugite_network::TxValidationError> {
-        self.past_the_bound
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.inner.validate_tx_for_mempool(era_id, tx_bytes)
-    }
-}
-
-/// N2N's pre-decode size bound does not depend on lock timing: with the ledger's WRITE lock
-/// held (as during a block apply, when the validator cannot read the ledger), an oversized tx
-/// is refused by the bound itself, before it is decoded or validated: the validator is never
-/// consulted past `max_tx_size`, and the tx (garbage) would otherwise convict the peer as
-/// undecodable. Without the bound, or with it skipped under the lock, both change.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_n2n_size_bound_holds_while_a_block_apply_holds_the_ledger() {
-    use dugite_network::TxValidator;
-    let p = params();
-    let f = fixture(ledger_with_funds(1, 0, 0, &p));
-    let counting = CountingValidator {
-        inner: LedgerTxValidator {
-            ledger: f.validator.ledger.clone(),
-            slot_config: f.validator.slot_config,
-            metrics: f.metrics.clone(),
-            mempool: Some(f.mempool.clone()),
-            network: NetworkId::Testnet,
-            era_history: f.validator.era_history.clone(),
-        },
-        past_the_bound: Default::default(),
+/// The fixture for the exact-`maxTxSize` framing tests: a ledger whose `maxTxSize` is the
+/// `sizeTxF` of the returned tx, and that tx as the definite-length `0x84 ..` form.
+fn exact_max_size_tx() -> (Fixture, Vec<u8>, u64) {
+    let mut p = params();
+    let shape = |datum_len| Shape {
+        fee: 2_000_000,
+        ex_units: None,
+        reference_inputs: 0,
+        datum_len,
     };
-    let oversized = vec![0u8; usize::try_from(p.max_tx_size).unwrap() + 2];
-    let _apply = f.validator.ledger.write().await;
-    assert_eq!(
-        counting.max_tx_size(),
-        Some(p.max_tx_size),
-        "read without the lock"
-    );
-    let verdict = super::connection_lifecycle::admit_n2n_tx(
-        "127.0.0.1:3001".parse().unwrap(),
-        CONWAY as u8,
-        [0x55; 32],
-        &oversized,
-        &f.mempool,
-        &f.metrics,
-        &counting,
-    );
-    assert_eq!(
-        counting
-            .past_the_bound
-            .load(std::sync::atomic::Ordering::SeqCst),
-        0,
-        "nothing past the size bound ran (verdict {verdict:?})"
-    );
-    assert_eq!(verdict, TxAdmission::Rejected);
+    let (at, at_size) = (15_800..16_500)
+        .map(|d| (d, size_tx_f_from_components(&tx_bytes(0, shape(d), &p))))
+        .find(|(_, s)| *s >= 16_384)
+        .expect("a padding reaches 16 384");
+    p.max_tx_size = at_size;
+    let f = fixture(ledger_with_funds(2, 0, 0, &p));
+    let exact = tx_bytes(0, shape(at), &p);
+    assert_eq!(exact.len() as u64, at_size + 1);
+    (f, exact, at_size)
 }
 
-/// The N2N size bound follows the ledger's `maxTxSize`: set at startup, changed by the next
-/// block applied after the ledger adopts a new value, and restored by a rollback across it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_n2n_size_bound_follows_max_tx_size_across_apply_and_rollback() {
-    use dugite_network::TxValidator;
-    use dugite_primitives::block::Point;
-    use dugite_primitives::time::SlotNo;
-
-    let mut h =
-        super::era_tag_tests::Harness::new_with(10, 40, dugite_storage::StorageConfig::default())
-            .await;
-    let (slot1, hash1) = h.bootstrap(Era::Conway, 10).await;
-    let (_, validator) = h.node.start_tx_admission().await;
-    let before = h
-        .node
-        .ledger_state
-        .read()
-        .await
-        .epochs
-        .protocol_params
-        .max_tx_size;
-    assert_eq!(validator.max_tx_size(), Some(before));
-
-    let after = before + 1000;
-    h.node
-        .ledger_state
-        .write()
-        .await
-        .epochs
-        .protocol_params
-        .max_tx_size = after;
-    let (_, cbor) = h
-        .honest_leader_block(Era::Conway, 10, slot1 + 1, slot1 + 300, 2, hash1)
-        .await;
-    h.deliver(&cbor).await;
+/// The ledger decodes the outer tx array with `decodeListLenOrIndef` (cardano-ledger
+/// `Decoder.hs` L689-697, L1495-1496), so an indefinite-length `0x9f .. 0xff` framing of a tx
+/// whose `sizeTxF` is exactly `maxTxSize` is admitted by Haskell: `sizeTxF` does not see the
+/// outer framing. N2N has no wire-length bound ahead of the mempool measure, so it admits it
+/// too, as N2C does, and charges the bytes the tx occupies on the wire.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn n2n_admits_an_indefinite_length_tx_whose_size_tx_f_is_exactly_max_tx_size() {
+    let (f, exact, max) = exact_max_size_tx();
+    let indefinite = reframe(&exact, &[0x9f], &[0xff]);
     assert_eq!(
-        validator.max_tx_size(),
-        Some(after),
-        "the next block applied updates the bound"
+        indefinite.len() as u64,
+        max + 2,
+        "one byte more on the wire"
     );
-
-    assert!(
-        h.node
-            .handle_ledger_rollback(&Point::Specific(SlotNo(slot1), hash1))
-            .await
-    );
+    assert_eq!(f.submit_n2n(&indefinite), TxAdmission::Accepted);
+    assert_eq!(f.mempool.len(), 1);
     assert_eq!(
-        validator.max_tx_size(),
-        Some(before),
-        "a rollback across the change restores the bound"
+        f.mempool.total_bytes() as u64,
+        max + 2,
+        "the charge is the wire length of the tx"
     );
+}
+
+/// Every outer-array head the ledger's decoder takes for the same tx (`decodeListLenOrIndef`
+/// takes any head width) is admitted over N2N when its `sizeTxF` is exactly `maxTxSize`, if
+/// dugite's decoder takes it; a form dugite's decoder refuses is reported, not admitted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn n2n_admits_a_non_minimal_outer_head_whose_size_tx_f_is_exactly_max_tx_size() {
+    let (f, exact, max) = exact_max_size_tx();
+    let forms: [(&str, Vec<u8>, usize); 4] = [
+        ("98 04", vec![0x98, 0x04], 2),
+        ("99 00 04", vec![0x99, 0x00, 0x04], 3),
+        ("9a 00 00 00 04", vec![0x9a, 0x00, 0x00, 0x00, 0x04], 5),
+        ("9b 00..04", vec![0x9b, 0, 0, 0, 0, 0, 0, 0, 0x04], 9),
+    ];
+    for (name, head, head_len) in forms {
+        let tx = reframe(&exact, &head, &[]);
+        let decodes = dugite_serialization::decode_transaction(CONWAY, &tx).is_ok();
+        eprintln!("outer head {name}: dugite decoder accepts = {decodes}");
+        if !decodes {
+            continue;
+        }
+        let f2 = {
+            let (f2, _, _) = exact_max_size_tx();
+            f2
+        };
+        assert_eq!(
+            f2.submit_n2n(&tx),
+            TxAdmission::Accepted,
+            "outer head {name}"
+        );
+        assert_eq!(
+            f2.mempool.total_bytes() as u64,
+            max + head_len as u64,
+            "outer head {name}"
+        );
+    }
+    drop(f);
+}
+
+/// A tx whose `sizeTxF` is `maxTxSize + 1` is refused by the mempool measure, in every
+/// framing: `MaxTxSizeUTxO` (`TxTooLarge`), with no wire-length gate ahead of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn n2n_refuses_a_tx_one_over_max_tx_size_by_the_measure_in_any_framing() {
+    let (f, exact, max) = exact_max_size_tx();
+    // The same ledger, one byte smaller `maxTxSize`: the exact tx now has sizeTxF = max + 1.
+    let mut p = params();
+    p.max_tx_size = max - 1;
+    let f_small = fixture(ledger_with_funds(2, 0, 0, &p));
+    drop(f);
+    for tx in [exact.clone(), reframe(&exact, &[0x9f], &[0xff])] {
+        match f_small.validator.validate_tx_for_mempool(CONWAY, &tx) {
+            Err(TxValidationError::TxTooLarge { .. }) => {}
+            other => panic!("expected MaxTxSizeUTxO, got {other:?}"),
+        }
+        assert_eq!(f_small.submit_n2n(&tx), TxAdmission::Rejected);
+    }
+    assert!(f_small.mempool.is_empty());
 }
 
 // ── Per-block revalidation cost of a full pool ──────────────────────────────

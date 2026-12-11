@@ -753,13 +753,6 @@ impl TxValidator for LedgerTxValidator {
         u16::try_from(era.to_era_index()).ok()
     }
 
-    fn max_tx_size(&self) -> Option<u64> {
-        // The mempool's copy, set with its capacity wherever the ledger's protocol parameters
-        // can change (startup, every block applied, every rollback): never the ledger lock, so
-        // the bound is applied whether or not a block apply holds it.
-        self.mempool.as_ref().and_then(|m| m.max_tx_size())
-    }
-
     fn validate_tx(&self, era_id: u16, tx_bytes: &[u8]) -> Result<(), TxValidationError> {
         self.validate(era_id, tx_bytes, false).map(|_| ())
     }

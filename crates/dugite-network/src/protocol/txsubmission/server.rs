@@ -16,7 +16,10 @@ use std::collections::{HashSet, VecDeque};
 use crate::error::ProtocolError;
 use crate::mux::channel::MuxChannel;
 
-use super::{decode_message, encode_message, TxAdmission, TxIdAndSize, TxSubmissionMessage};
+use super::{
+    check_message_size, decode_message, encode_message, TxAdmission, TxIdAndSize,
+    TxSubmissionMessage, TxSubmissionState,
+};
 
 /// Maximum number of tx IDs to request in a single MsgRequestTxIds.
 const MAX_TX_IDS_PER_REQUEST: u16 = 10;
@@ -55,6 +58,7 @@ impl TxSubmissionServer {
 
         // Wait for MsgInit
         let init_bytes = channel.recv().await.map_err(ProtocolError::from)?;
+        check_message_size(TxSubmissionState::StInit, init_bytes.len())?;
         let init_msg = decode_message(&init_bytes).map_err(|e| ProtocolError::CborDecode {
             protocol: "TxSubmission2",
             reason: e,
@@ -114,6 +118,7 @@ impl TxSubmissionServer {
 
             // Receive reply
             let reply_bytes = channel.recv().await.map_err(ProtocolError::from)?;
+            check_message_size(TxSubmissionState::StTxIds { blocking }, reply_bytes.len())?;
             let reply = decode_message(&reply_bytes).map_err(|e| ProtocolError::CborDecode {
                 protocol: "TxSubmission2",
                 reason: e,
@@ -192,6 +197,7 @@ impl TxSubmissionServer {
                     channel.send(req_txs).await.map_err(ProtocolError::from)?;
 
                     let txs_bytes = channel.recv().await.map_err(ProtocolError::from)?;
+                    check_message_size(TxSubmissionState::StTxs, txs_bytes.len())?;
                     let txs_reply =
                         decode_message(&txs_bytes).map_err(|e| ProtocolError::CborDecode {
                             protocol: "TxSubmission2",
@@ -752,5 +758,107 @@ mod tests {
         assert_eq!(stats.tx_ids_received, MAX_TX_IDS_PER_REQUEST as u64);
         assert_eq!(stats.txs_received, MAX_TX_IDS_PER_REQUEST as u64);
         assert_eq!(stats.txs_accepted, MAX_TX_IDS_PER_REQUEST as u64);
+    }
+
+    /// One server session in which the peer answers a `MsgRequestTxs` with a `MsgReplyTxs`
+    /// whose encoding is exactly `message_len` bytes (one tx, advertised at that size). Returns
+    /// the session result and how many txs reached the admission callback.
+    async fn reply_txs_of_message_len(
+        message_len: usize,
+    ) -> (Result<TxSubmissionStats, ProtocolError>, usize) {
+        let (egress_tx, mut egress_rx) = mpsc::channel(64);
+        let (ingress_tx, ingress_rx) = mpsc::channel(64);
+        // The mux ingress limit sits above the message limit, so the message limit decides.
+        let mut channel = MuxChannel::new(
+            4,
+            crate::mux::Direction::ResponderDir,
+            egress_tx,
+            ingress_rx,
+            8 * 1024 * 1024,
+            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        );
+        let admitted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let admitted_cb = admitted.clone();
+        let handle = tokio::spawn(async move {
+            TxSubmissionServer::run(&mut channel, move |_era, _id, _bytes| {
+                admitted_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                TxAdmission::Accepted
+            })
+            .await
+        });
+
+        ingress_tx
+            .send(Bytes::from(encode_message(&TxSubmissionMessage::MsgInit)))
+            .await
+            .unwrap();
+        let _ = egress_rx.recv().await.unwrap();
+        let reply = encode_message(&TxSubmissionMessage::MsgReplyTxIds(vec![TxIdAndSize {
+            era_id: 6,
+            tx_id: [0xCD; 32],
+            size_in_bytes: u32::try_from(message_len).unwrap(),
+        }]));
+        ingress_tx.send(Bytes::from(reply)).await.unwrap();
+        let (_, _, req_txs) = egress_rx.recv().await.unwrap();
+        assert!(matches!(
+            decode_message(&req_txs).unwrap(),
+            TxSubmissionMessage::MsgRequestTxs(_)
+        ));
+
+        let encode = |n: usize| {
+            encode_message(&TxSubmissionMessage::MsgReplyTxs(vec![(
+                6u8,
+                vec![0x5A; n],
+            )]))
+        };
+        let overhead = encode(message_len - 100).len() - (message_len - 100);
+        let reply_txs = encode(message_len - overhead);
+        assert_eq!(
+            reply_txs.len(),
+            message_len,
+            "the message has the length asked"
+        );
+        ingress_tx.send(Bytes::from(reply_txs)).await.unwrap();
+
+        // An honest session goes on to ask for more ids; end it with MsgDone.
+        if let Some((_, _, next)) = egress_rx.recv().await {
+            assert!(matches!(
+                decode_message(&next).unwrap(),
+                TxSubmissionMessage::MsgRequestTxIds { .. }
+            ));
+            ingress_tx
+                .send(Bytes::from(encode_message(&TxSubmissionMessage::MsgDone)))
+                .await
+                .unwrap();
+        }
+        let result = handle.await.unwrap();
+        (result, admitted.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// `MsgReplyTxs` above `largeByteLimit` (2 500 000 bytes) ends the session with a protocol
+    /// error, and nothing is decoded or admitted: Haskell's driver throws `ExceededSizeLimit`.
+    #[tokio::test]
+    async fn a_reply_txs_over_the_large_byte_limit_ends_the_session_unadmitted() {
+        let (result, admitted) = reply_txs_of_message_len(2_500_001).await;
+        assert!(
+            matches!(
+                &result,
+                Err(ProtocolError::BoundsExceeded {
+                    protocol: "TxSubmission2",
+                    reason
+                }) if reason.contains("ExceededSizeLimit")
+            ),
+            "expected the size-limit protocol error, got {result:?}"
+        );
+        assert_eq!(admitted, 0, "nothing reached admission");
+    }
+
+    /// A `MsgReplyTxs` of exactly `largeByteLimit` bytes is accepted (the limit is exceeded
+    /// only by more bytes than it).
+    #[tokio::test]
+    async fn a_reply_txs_of_exactly_the_large_byte_limit_is_accepted() {
+        let (result, admitted) = reply_txs_of_message_len(2_500_000).await;
+        let stats = result.expect("a message at the limit is accepted");
+        assert_eq!(stats.txs_accepted, 1);
+        assert_eq!(admitted, 1);
     }
 }

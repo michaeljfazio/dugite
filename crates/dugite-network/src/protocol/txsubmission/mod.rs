@@ -42,6 +42,57 @@ pub enum TxSubmissionState {
     StDone,
 }
 
+/// `smallByteLimit` (65 535 bytes): the largest message ouroboros-network accepts in a state
+/// that carries only small messages (`StInit`, `StIdle`). `Ouroboros/Network/Protocol/Limits.hs`
+/// L108-109 at ouroboros-network-2.0.0.0: `smallByteLimit = 0xffff -- 65535`.
+pub const SMALL_BYTE_LIMIT: usize = 0xffff;
+
+/// `largeByteLimit` (2 500 000 bytes): the largest message ouroboros-network accepts in a state
+/// that carries tx ids or txs (`StTxIds`, `StTxs`). `Limits.hs` L105-106 at
+/// ouroboros-network-2.0.0.0: `largeByteLimit = 2500000`.
+pub const LARGE_BYTE_LIMIT: usize = 2_500_000;
+
+impl TxSubmissionState {
+    /// The per-state byte limit of `byteLimitsTxSubmission2` (`Ouroboros/Network/Protocol/
+    /// TxSubmission2/Codec.hs` L46-59 at ouroboros-network-2.0.0.0): `StInit` and `StIdle` are
+    /// `smallByteLimit`, both `StTxIds` modes and `StTxs` are `largeByteLimit`, and `StDone`
+    /// has none (`notActiveState`: no message is received in it).
+    pub fn byte_limit(self) -> Option<usize> {
+        match self {
+            Self::StInit | Self::StIdle => Some(SMALL_BYTE_LIMIT),
+            Self::StTxIds { .. } | Self::StTxs => Some(LARGE_BYTE_LIMIT),
+            Self::StDone => None,
+        }
+    }
+}
+
+/// Refuse a received message longer than the limit of the state it arrives in, before it is
+/// decoded.
+///
+/// Haskell's driver (`Ouroboros/Network/Driver/Limits.hs` L129-140 and `runDecoderWithLimit`,
+/// L281-330, at ouroboros-network-2.0.0.0) counts the bytes the decoder consumes for one message
+/// and throws `ExceededSizeLimit` when they exceed the state's limit (a message of exactly the
+/// limit is accepted). The exception ends the mini-protocol and with it the connection: a
+/// protocol error, never a silent drop. A tx over `maxTxSize` has no wire bound of its own on
+/// TxSubmission2 (V1 `Inbound/V1.hs` L314 hands txs to `mempoolAddTxs`; V2 `Inbound/V2.hs`
+/// L385-392 compares each tx with the size its peer advertised): this per-message limit is the
+/// only byte bound ahead of decoding, and the mempool's `MaxTxSizeUTxO` is the tx-size check.
+pub(crate) fn check_message_size(
+    state: TxSubmissionState,
+    len: usize,
+) -> Result<(), crate::error::ProtocolError> {
+    match state.byte_limit() {
+        Some(limit) if len > limit => Err(crate::error::ProtocolError::BoundsExceeded {
+            protocol: "TxSubmission2",
+            reason: format!(
+                "a {len}-byte message in {state:?} exceeds the {limit}-byte protocol limit \
+                 (ExceededSizeLimit)"
+            ),
+        }),
+        _ => Ok(()),
+    }
+}
+
 /// A transaction ID with its size (for flow control).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TxIdAndSize {
@@ -987,5 +1038,25 @@ mod tests {
         }
         let result = decode_message(&buf);
         assert!(result.is_err(), "tag(999) must be rejected");
+    }
+
+    /// The per-state limits are `byteLimitsTxSubmission2`'s: small in `StInit`/`StIdle`, large
+    /// in both `StTxIds` modes and `StTxs`, none in `StDone`; the limit itself is accepted.
+    #[test]
+    fn per_state_byte_limits_match_byte_limits_tx_submission2() {
+        assert_eq!(SMALL_BYTE_LIMIT, 65_535);
+        assert_eq!(LARGE_BYTE_LIMIT, 2_500_000);
+        for (state, limit) in [
+            (TxSubmissionState::StInit, 65_535),
+            (TxSubmissionState::StIdle, 65_535),
+            (TxSubmissionState::StTxIds { blocking: true }, 2_500_000),
+            (TxSubmissionState::StTxIds { blocking: false }, 2_500_000),
+            (TxSubmissionState::StTxs, 2_500_000),
+        ] {
+            assert_eq!(state.byte_limit(), Some(limit), "{state:?}");
+            assert!(check_message_size(state, limit).is_ok(), "{state:?}");
+            assert!(check_message_size(state, limit + 1).is_err(), "{state:?}");
+        }
+        assert_eq!(TxSubmissionState::StDone.byte_limit(), None);
     }
 }

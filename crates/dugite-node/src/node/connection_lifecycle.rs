@@ -221,27 +221,25 @@ pub(crate) fn admit_n2n_tx(
         .transactions_received
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-    // B7: a cheap bound on the tx's size before any decoding or Plutus evaluation.
+    // No tx-size bound is applied to the wire bytes here. Haskell has none on this path:
+    // TxSubmission2 V1 hands the received txs straight to `mempoolAddTxs`
+    // (ouroboros-network-2.0.0.0 `TxSubmission/Inbound/V1.hs` L314); V2 only compares each tx
+    // with the size its peer advertised for it, within `const_MAX_TX_SIZE_DISCREPANCY`
+    // (`Inbound/V2.hs` L385-392). The only byte bound on the wire is the per-message limit,
+    // `largeByteLimit = 2_500_000` on `MsgReplyTxs` (`TxSubmission2/Codec.hs` L54-57,
+    // `Protocol/Limits.hs` L105-106), whose breach ends the connection; dugite applies it
+    // before this function is reached (`protocol::txsubmission::check_message_size`).
     //
-    // TxSubmission2's inbound side applies no tx-size limit of its own: V1 hands the received
-    // txs straight to `mempoolAddTxs` (ouroboros-network-2.0.0.0 `TxSubmission/Inbound/V1.hs`
-    // L314), and V2 only checks each tx against the size its peer advertised for it
-    // (`Inbound/V2.hs` L384-431, within `const_MAX_TX_SIZE_DISCREPANCY`). The bound is the
-    // ledger's, in the mempool's `txMeasure`: `MaxTxSizeUTxO` when `sizeTxF > maxTxSize`
-    // (ouroboros-consensus-cardano `Shelley/Ledger/Mempool.hs` L426-436). `sizeTxF` is the
-    // wire length less the `isValid` flag from Alonzo (one byte), the wire length before, so a
-    // tx whose wire length exceeds `maxTxSize + 1` cannot pass it in any era; the exact check
-    // is the validator's. A fixed 16 384 on the WIRE length refused, on N2N only, a tx whose
-    // `sizeTxF` is exactly `maxTxSize`.
-    let over_max_size = validator
-        .max_tx_size()
-        .is_some_and(|max| tx_bytes.len() as u64 > max.saturating_add(1));
-    if over_max_size {
-        tx_metrics
-            .transactions_rejected
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        return TxAdmission::Rejected;
-    }
+    // A tx over `maxTxSize` is caught only by the mempool's measure: `MaxTxSizeUTxO` from
+    // `txInBlockSize`, comparing `sizeTxF` = 1 + |body| + |wits| + |aux or 1|, which does not
+    // see the outer framing (ouroboros-consensus-cardano `Shelley/Ledger/Mempool.hs`
+    // L431-439; cardano-ledger `Alonzo/Tx.hs` L378-384). The ledger decodes the outer tx
+    // array with `decodeListLenOrIndef` (`Decoder.hs` L689-697, L1495-1496), so an
+    // indefinite-length (`9f .. ff`) or non-minimal-head (`98 04`, `99 00 04`, ...) framing of
+    // a tx whose `sizeTxF` is exactly `maxTxSize` is up to `maxTxSize + 9` wire bytes and is
+    // admitted. A wire-length bound here refused those on N2N while N2C admitted them. So
+    // N2N relies on the same post-decode `MaxTxSizeUTxO` check, inside the admission turn,
+    // as N2C does.
 
     // Run full Phase-1 + Phase-2 validation (including IsValid
     // tag check) before mempool admission.  This mirrors
