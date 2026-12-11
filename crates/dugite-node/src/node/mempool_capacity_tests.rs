@@ -806,6 +806,110 @@ async fn n2n_admits_a_tx_of_exactly_max_tx_size_and_refuses_one_over() {
     assert_eq!(f.mempool.len(), 1);
 }
 
+/// A peer announces, over the real N2N TxSubmission2 server, a txid the FULL pool already
+/// holds. Haskell's inbound side (`Inbound/V1.hs` `acknowledgeTxIds`) acknowledges it without
+/// requesting it, so the tx is never fetched and never judged: nothing is received, and no
+/// admission work is started that could hold the admission turn on a full pool. A local
+/// submission of a tx that is too big, made meanwhile, is refused at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_announcing_a_pooled_txid_on_a_full_pool_starts_no_admission() {
+    use dugite_network::protocol::txsubmission::{
+        decode_message, encode_message, TxIdAndSize, TxSubmissionMessage,
+    };
+    use tokio_util::bytes::Bytes;
+
+    let mut p = params();
+    let shape = Shape {
+        fee: 1_000_000,
+        ex_units: None,
+        reference_inputs: 0,
+        datum_len: 30,
+    };
+    let size = size_tx_f_from_components(&tx_bytes(0, shape, &p));
+    p.max_block_body_size = 1024 + (size + 4); // room for exactly two
+    let f = fixture(ledger_with_funds(4, 0, 0, &p));
+    let pooled = f.submit_n2c(&tx_bytes(0, shape, &p)).expect("first fits");
+    f.submit_n2c(&tx_bytes(1, shape, &p)).expect("second fits");
+    assert!(is_mempool_full(&f.submit_n2c(&tx_bytes(2, shape, &p))));
+
+    let (egress_tx, mut egress_rx) = tokio::sync::mpsc::channel(64);
+    let (ingress_tx, ingress_rx) = tokio::sync::mpsc::channel(64);
+    let mut channel = dugite_network::MuxChannel::new(
+        4,
+        dugite_network::Direction::ResponderDir,
+        egress_tx,
+        ingress_rx,
+        8 * 1024 * 1024,
+        Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    );
+    let validator: Arc<dyn TxValidator> = Arc::new(LedgerTxValidator {
+        ledger: f.validator.ledger.clone(),
+        slot_config: f.validator.slot_config,
+        metrics: f.metrics.clone(),
+        mempool: Some(f.mempool.clone()),
+        network: NetworkId::Testnet,
+        era_history: f.validator.era_history.clone(),
+    });
+    let (mempool, metrics) = (f.mempool.clone(), f.metrics.clone());
+    let server = tokio::spawn(async move {
+        super::connection_lifecycle::run_n2n_txsubmission_server(
+            "127.0.0.1:3001".parse().unwrap(),
+            &mut channel,
+            mempool,
+            metrics,
+            validator,
+        )
+        .await
+    });
+
+    ingress_tx
+        .send(Bytes::from(encode_message(&TxSubmissionMessage::MsgInit)))
+        .await
+        .unwrap();
+    let _ = egress_rx.recv().await.unwrap();
+    let reply = encode_message(&TxSubmissionMessage::MsgReplyTxIds(vec![TxIdAndSize {
+        era_id: CONWAY as u8,
+        tx_id: *pooled.as_bytes(),
+        size_in_bytes: 300,
+    }]));
+    ingress_tx.send(Bytes::from(reply)).await.unwrap();
+
+    // Meanwhile a local tx over `maxTxSize` is refused at once, never parked behind the peer.
+    let too_big = tx_bytes(
+        3,
+        Shape {
+            datum_len: 17_000,
+            ..shape
+        },
+        &p,
+    );
+    let started = std::time::Instant::now();
+    match f.validator.validate_tx_for_mempool(CONWAY, &too_big) {
+        Err(TxValidationError::TxTooLarge { .. }) => {}
+        other => panic!("expected MaxTxSizeUTxO, got {other:?}"),
+    }
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+
+    let (_, _, next) = tokio::time::timeout(std::time::Duration::from_secs(10), egress_rx.recv())
+        .await
+        .expect("the server answers")
+        .unwrap();
+    match decode_message(&next).unwrap() {
+        TxSubmissionMessage::MsgRequestTxIds { ack_count, .. } => assert_eq!(ack_count, 1),
+        other => panic!("the pooled txid is acknowledged, not requested: {other:?}"),
+    }
+    assert_eq!(
+        f.metrics
+            .transactions_received
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "no tx was received, so none was judged"
+    );
+    assert_eq!(f.mempool.len(), 2);
+    drop(ingress_tx);
+    let _ = server.await;
+}
+
 /// Re-frame an array(4) Conway tx (`0x84 body wits isValid aux`) with another outer array
 /// head: the inner items are unchanged, so the tx's `sizeTxF` is too.
 fn reframe(exact: &[u8], head: &[u8], tail: &[u8]) -> Vec<u8> {

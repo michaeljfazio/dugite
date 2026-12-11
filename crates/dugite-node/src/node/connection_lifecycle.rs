@@ -366,6 +366,38 @@ pub(crate) fn admit_n2n_tx(
     }
 }
 
+/// Run the N2N TxSubmission2 server on `channel`: the txids a peer announces that the mempool
+/// already holds are acknowledged and not requested, and every tx delivered goes through
+/// [`admit_n2n_tx`].
+pub(crate) async fn run_n2n_txsubmission_server(
+    addr: SocketAddr,
+    channel: &mut dugite_network::MuxChannel,
+    mempool: Arc<Mempool>,
+    metrics: Arc<NodeMetrics>,
+    validator: Arc<dyn TxValidator>,
+) -> Result<
+    dugite_network::protocol::txsubmission::server::TxSubmissionStats,
+    dugite_network::ProtocolError,
+> {
+    let known = {
+        let mempool = mempool.clone();
+        move |txid: &[u8; 32]| mempool.contains(&dugite_primitives::hash::Hash32::from_bytes(*txid))
+    };
+    let on_tx =
+        move |era_id: u8, tx_hash: [u8; 32], tx_bytes: Vec<u8>| -> dugite_network::TxAdmission {
+            admit_n2n_tx(
+                addr,
+                era_id,
+                tx_hash,
+                &tx_bytes,
+                &mempool,
+                &metrics,
+                validator.as_ref(),
+            )
+        };
+    dugite_network::TxSubmissionServer::run(channel, known, on_tx).await
+}
+
 /// Decode one BlockFetch `MsgBlock` payload: the bytes inside its `#6.24` wrapper.
 ///
 /// Haskell decodes the payload with `unwrapCBORinCBOR (decodeDiskHfcBlock ccfg)`
@@ -4384,28 +4416,14 @@ impl ConnectionLifecycleManager {
             let metrics = metrics.clone();
             let tx_validator = tx_validator.clone();
             Box::pin(async move {
-                let on_tx = {
-                    let tx_mempool = mempool;
-                    let tx_metrics = metrics;
-                    let validator = tx_validator;
-                    move |era_id: u8,
-                          tx_hash: [u8; 32],
-                          tx_bytes: Vec<u8>|
-                          -> dugite_network::TxAdmission {
-                        admit_n2n_tx(
-                            addr,
-                            era_id,
-                            tx_hash,
-                            &tx_bytes,
-                            &tx_mempool,
-                            &tx_metrics,
-                            validator.as_ref(),
-                        )
-                    }
-                };
-
                 tokio::select! {
-                    result = dugite_network::TxSubmissionServer::run(&mut channel, on_tx) => {
+                    result = run_n2n_txsubmission_server(
+                        addr,
+                        &mut channel,
+                        mempool,
+                        metrics,
+                        tx_validator,
+                    ) => {
                         match result {
                             Ok(stats) => {
                                 debug!(

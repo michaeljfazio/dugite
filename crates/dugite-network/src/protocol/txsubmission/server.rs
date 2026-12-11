@@ -47,11 +47,16 @@ impl TxSubmissionServer {
     /// the connection open, while `Convict` (e.g. the delivered body's canonical
     /// id does not match the attested txid, #864) is a fatal integrity violation
     /// that disconnects the peer.
-    pub async fn run<F>(
+    ///
+    /// `known` says whether the mempool already holds a txid. An announced txid it knows is
+    /// acknowledged and its tx is not requested (see the comment where it is read).
+    pub async fn run<K, F>(
         channel: &mut MuxChannel,
+        known: K,
         mut on_tx: F,
     ) -> Result<TxSubmissionStats, ProtocolError>
     where
+        K: Fn(&[u8; 32]) -> bool + Send,
         F: FnMut(u8, [u8; 32], Vec<u8>) -> TxAdmission + Send,
     {
         let mut stats = TxSubmissionStats::default();
@@ -158,13 +163,30 @@ impl TxSubmissionServer {
                         });
                     }
 
+                    // Read the mempool once the ids have ARRIVED and passed the count check,
+                    // as the Haskell inbound side does: `handleReply` (`CollectTxIds`) checks
+                    // `length txidsSeq <= reqNo`, then `mpSnapshot <- atomically
+                    // mempoolGetSnapshot` (ouroboros-network-2.0.0.0 `TxSubmission/Inbound/
+                    // V1.hs` L238-252) and calls `acknowledgeTxIds`, which partitions the ids
+                    // by `mempoolHasTx` (L365-368): the known ones are "pre-emptively
+                    // acknowledged" (`bufferedTxs' = bufferedTxs st <> Map.map (const Nothing)
+                    // ignoredTxids`, L383) and never join `availableTxids`, so their txs are
+                    // never requested. Every id joins `unacknowledgedTxIds` either way
+                    // (L385). Here every announced id is acknowledged in the next
+                    // `MsgRequestTxIds` once its tx, if any, has been handled, and a known id
+                    // simply has no tx to handle. (Each id is looked up in turn; Haskell's
+                    // snapshot is one atomic view. A tx that enters the pool in between is
+                    // then fetched or not by a race that is harmless: the mempool refuses a
+                    // duplicate.)
+                    let known_ids: Vec<bool> = ids.iter().map(|id| known(&id.tx_id)).collect();
+
                     // Track new tx IDs, dedup against inflight.
                     // to_fetch carries (era_id, tx_hash, advertised_size) triples
                     // for MsgRequestTxs; the advertised size lets us reject a peer
                     // that later delivers a body larger than it declared (#880).
                     let mut to_fetch: Vec<(u8, [u8; 32], u32)> = Vec::new();
-                    for id in &ids {
-                        if !inflight.contains(&id.tx_id) {
+                    for (id, is_known) in ids.iter().zip(known_ids) {
+                        if !is_known && !inflight.contains(&id.tx_id) {
                             inflight.insert(id.tx_id);
                             to_fetch.push((id.era_id, id.tx_id, id.size_in_bytes));
                         }
@@ -343,9 +365,11 @@ mod tests {
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
 
         let handle = tokio::spawn(async move {
-            TxSubmissionServer::run(&mut channel, |_era, _tx_id, _tx_bytes| {
-                TxAdmission::Accepted
-            })
+            TxSubmissionServer::run(
+                &mut channel,
+                |_| false,
+                |_era, _tx_id, _tx_bytes| TxAdmission::Accepted,
+            )
             .await
         });
 
@@ -403,10 +427,14 @@ mod tests {
         let accepted_clone = accepted.clone();
 
         let handle = tokio::spawn(async move {
-            TxSubmissionServer::run(&mut channel, move |era, tx_id, tx_bytes| {
-                accepted_clone.lock().unwrap().push((tx_id, tx_bytes, era));
-                TxAdmission::Accepted // accept all
-            })
+            TxSubmissionServer::run(
+                &mut channel,
+                |_| false,
+                move |era, tx_id, tx_bytes| {
+                    accepted_clone.lock().unwrap().push((tx_id, tx_bytes, era));
+                    TxAdmission::Accepted // accept all
+                },
+            )
             .await
         });
 
@@ -492,9 +520,11 @@ mod tests {
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
 
         let handle = tokio::spawn(async move {
-            TxSubmissionServer::run(&mut channel, |_era, _tx_id, _tx_bytes| {
-                TxAdmission::Accepted
-            })
+            TxSubmissionServer::run(
+                &mut channel,
+                |_| false,
+                |_era, _tx_id, _tx_bytes| TxAdmission::Accepted,
+            )
             .await
         });
 
@@ -532,9 +562,11 @@ mod tests {
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
 
         let handle = tokio::spawn(async move {
-            TxSubmissionServer::run(&mut channel, |_era, _tx_id, _tx_bytes| {
-                TxAdmission::Accepted
-            })
+            TxSubmissionServer::run(
+                &mut channel,
+                |_| false,
+                |_era, _tx_id, _tx_bytes| TxAdmission::Accepted,
+            )
             .await
         });
 
@@ -596,8 +628,12 @@ mod tests {
 
         let handle = tokio::spawn(async move {
             // Callback simulates the node's blake2b(body) check failing.
-            TxSubmissionServer::run(&mut channel, |_era, _tx_id, _tx_bytes| TxAdmission::Convict)
-                .await
+            TxSubmissionServer::run(
+                &mut channel,
+                |_| false,
+                |_era, _tx_id, _tx_bytes| TxAdmission::Convict,
+            )
+            .await
         });
 
         ingress_tx
@@ -648,9 +684,11 @@ mod tests {
 
         let handle = tokio::spawn(async move {
             // Callback simulates the node's blake2b(body) check failing.
-            TxSubmissionServer::run(&mut channel, |_era, _tx_id, _tx_bytes| {
-                TxAdmission::ConvictUndecodable
-            })
+            TxSubmissionServer::run(
+                &mut channel,
+                |_| false,
+                |_era, _tx_id, _tx_bytes| TxAdmission::ConvictUndecodable,
+            )
             .await
         });
 
@@ -701,9 +739,11 @@ mod tests {
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
 
         let handle = tokio::spawn(async move {
-            TxSubmissionServer::run(&mut channel, |_era, _tx_id, _tx_bytes| {
-                TxAdmission::Accepted
-            })
+            TxSubmissionServer::run(
+                &mut channel,
+                |_| false,
+                |_era, _tx_id, _tx_bytes| TxAdmission::Accepted,
+            )
             .await
         });
 
@@ -780,10 +820,14 @@ mod tests {
         let admitted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let admitted_cb = admitted.clone();
         let handle = tokio::spawn(async move {
-            TxSubmissionServer::run(&mut channel, move |_era, _id, _bytes| {
-                admitted_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                TxAdmission::Accepted
-            })
+            TxSubmissionServer::run(
+                &mut channel,
+                |_| false,
+                move |_era, _id, _bytes| {
+                    admitted_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    TxAdmission::Accepted
+                },
+            )
             .await
         });
 
@@ -860,5 +904,150 @@ mod tests {
         let stats = result.expect("a message at the limit is accepted");
         assert_eq!(stats.txs_accepted, 1);
         assert_eq!(admitted, 1);
+    }
+
+    /// A peer announces a txid the mempool already holds: the next message we send is a
+    /// `MsgRequestTxIds` acknowledging it, never a `MsgRequestTxs` for it, and nothing reaches
+    /// admission. (ouroboros-network-2.0.0.0 `Inbound/V1.hs` `acknowledgeTxIds`.)
+    #[tokio::test]
+    async fn a_txid_already_in_the_mempool_is_acknowledged_not_requested() {
+        let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
+        let admitted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let admitted_cb = admitted.clone();
+        let handle = tokio::spawn(async move {
+            TxSubmissionServer::run(
+                &mut channel,
+                |id| id == &[0xAA; 32],
+                move |_era, _id, _bytes| {
+                    admitted_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    TxAdmission::Accepted
+                },
+            )
+            .await
+        });
+        ingress_tx
+            .send(Bytes::from(encode_message(&TxSubmissionMessage::MsgInit)))
+            .await
+            .unwrap();
+        let _ = egress_rx.recv().await.unwrap();
+        let reply = encode_message(&TxSubmissionMessage::MsgReplyTxIds(vec![TxIdAndSize {
+            era_id: 6,
+            tx_id: [0xAA; 32],
+            size_in_bytes: 100,
+        }]));
+        ingress_tx.send(Bytes::from(reply)).await.unwrap();
+
+        let (_, _, next) = egress_rx.recv().await.unwrap();
+        match decode_message(&next).unwrap() {
+            TxSubmissionMessage::MsgRequestTxIds { ack_count, .. } => assert_eq!(ack_count, 1),
+            other => panic!("expected MsgRequestTxIds acknowledging 1, got {other:?}"),
+        }
+        ingress_tx
+            .send(Bytes::from(encode_message(&TxSubmissionMessage::MsgDone)))
+            .await
+            .unwrap();
+        let stats = handle.await.unwrap().unwrap();
+        assert_eq!(stats.tx_ids_received, 1);
+        assert_eq!(stats.txs_received, 0);
+        assert_eq!(admitted.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// Of a batch, only the txids the mempool lacks are requested; every announced txid is
+    /// acknowledged afterwards.
+    #[tokio::test]
+    async fn only_the_unknown_txids_of_a_batch_are_requested() {
+        let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
+        let handle = tokio::spawn(async move {
+            TxSubmissionServer::run(
+                &mut channel,
+                |id| id == &[0xAA; 32],
+                |_, _, _| TxAdmission::Accepted,
+            )
+            .await
+        });
+        ingress_tx
+            .send(Bytes::from(encode_message(&TxSubmissionMessage::MsgInit)))
+            .await
+            .unwrap();
+        let _ = egress_rx.recv().await.unwrap();
+        let ids = vec![
+            TxIdAndSize {
+                era_id: 6,
+                tx_id: [0xAA; 32],
+                size_in_bytes: 100,
+            },
+            TxIdAndSize {
+                era_id: 6,
+                tx_id: [0xBB; 32],
+                size_in_bytes: 100,
+            },
+        ];
+        ingress_tx
+            .send(Bytes::from(encode_message(
+                &TxSubmissionMessage::MsgReplyTxIds(ids),
+            )))
+            .await
+            .unwrap();
+        let (_, _, req) = egress_rx.recv().await.unwrap();
+        match decode_message(&req).unwrap() {
+            TxSubmissionMessage::MsgRequestTxs(pairs) => {
+                assert_eq!(pairs, vec![(6u8, [0xBB; 32])])
+            }
+            other => panic!("expected MsgRequestTxs for the unknown id only, got {other:?}"),
+        }
+        ingress_tx
+            .send(Bytes::from(encode_message(
+                &TxSubmissionMessage::MsgReplyTxs(vec![(6u8, vec![0x01])]),
+            )))
+            .await
+            .unwrap();
+        let (_, _, next) = egress_rx.recv().await.unwrap();
+        match decode_message(&next).unwrap() {
+            TxSubmissionMessage::MsgRequestTxIds { ack_count, .. } => assert_eq!(ack_count, 2),
+            other => panic!("expected MsgRequestTxIds acknowledging 2, got {other:?}"),
+        }
+        drop(ingress_tx);
+        let _ = handle.await;
+    }
+
+    /// The mempool is read when the ids ARRIVE (V1 reads `mempoolGetSnapshot` after receiving
+    /// `MsgReplyTxIds`), not when they were requested: a tx that enters the pool in between is
+    /// known.
+    #[tokio::test]
+    async fn the_mempool_is_read_when_the_ids_arrive() {
+        let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
+        let in_pool = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let in_pool_k = in_pool.clone();
+        let handle = tokio::spawn(async move {
+            TxSubmissionServer::run(
+                &mut channel,
+                move |_| in_pool_k.load(std::sync::atomic::Ordering::SeqCst),
+                |_, _, _| TxAdmission::Accepted,
+            )
+            .await
+        });
+        ingress_tx
+            .send(Bytes::from(encode_message(&TxSubmissionMessage::MsgInit)))
+            .await
+            .unwrap();
+        // The request for ids is out; only now does the tx enter the pool.
+        let _ = egress_rx.recv().await.unwrap();
+        in_pool.store(true, std::sync::atomic::Ordering::SeqCst);
+        let reply = encode_message(&TxSubmissionMessage::MsgReplyTxIds(vec![TxIdAndSize {
+            era_id: 6,
+            tx_id: [0xCC; 32],
+            size_in_bytes: 100,
+        }]));
+        ingress_tx.send(Bytes::from(reply)).await.unwrap();
+        let (_, _, next) = egress_rx.recv().await.unwrap();
+        assert!(
+            matches!(
+                decode_message(&next).unwrap(),
+                TxSubmissionMessage::MsgRequestTxIds { ack_count: 1, .. }
+            ),
+            "known at arrival, so acknowledged and not requested"
+        );
+        drop(ingress_tx);
+        let _ = handle.await;
     }
 }
