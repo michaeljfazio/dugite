@@ -670,6 +670,13 @@ impl LedgerState {
     //     or older snapshot is rejected by the version byte, and the special
     //     case that let version 45 load (version 46 changed no layout) goes
     //     with it, since this version does change the layout.
+    //
+    //     Version 47 also rejects every snapshot that carries DRep expiries
+    //     computed without the dormant-epoch subtraction at protocol version 9
+    //     for UpdateDRep and the vote-driven refresh (#1744; Haskell skips that
+    //     subtraction only at registration). Those expiries are not
+    //     recomputable from a snapshot, so no older version may ever be
+    //     re-admitted, unlike the version 45/46 special case.
     pub(crate) const SNAPSHOT_VERSION: u8 = 47;
 
     /// The current on-disk snapshot layout version.
