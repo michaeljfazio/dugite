@@ -625,7 +625,14 @@ impl Mempool {
         if let Some((pp, era)) = capacity_from {
             self.update_capacity_from_params(pp, era);
         }
-        let before = self.tx_hashes_ordered();
+        // The order can list a hash twice (a removed tx that was re-admitted leaves its old
+        // entry), so each hash is judged and reported once, at its first place.
+        let before = {
+            let mut seen = std::collections::HashSet::new();
+            let mut order = self.tx_hashes_ordered();
+            order.retain(|hash| seen.insert(*hash));
+            order
+        };
         for hash in &before {
             // Cloned so no map shard stays locked while the check runs.
             let Some(tx) = self.txs.get(hash).map(|entry| entry.tx.clone()) else {
@@ -635,9 +642,10 @@ impl Mempool {
                 self.remove_tx_with_reason(hash, MempoolRemoveReason::Evicted);
             }
         }
-        // Everything that left: the rejected txs and the descendants removed with them. (Block
-        // application, the only other remover, runs on the same task as a rollback and never
-        // during a pass.)
+        // Everything that left: the rejected txs and the descendants removed with them. (The
+        // other removers, block application, the eviction of a forged-invalid block's txs and
+        // the era re-decode, run on the node's block-processing path, which is also what runs
+        // a rollback, so none runs during a pass.)
         before
             .into_iter()
             .filter(|hash| !self.txs.contains_key(hash))
@@ -1682,7 +1690,9 @@ impl Mempool {
     /// piecemeal post-block cleanup (remove_txs + revalidate_against_inputs +
     /// evict_expired) with a single pass that catches all invalidity reasons.
     ///
-    /// Returns the hashes of removed transactions.
+    /// Returns the hashes the closure rejected. A rejected tx's in-pool descendants leave with
+    /// it (the removal cascades along spending edges) but are NOT listed; use
+    /// [`revalidate_atomically`](Self::revalidate_atomically) for the full list.
     pub fn revalidate_all<F>(&self, mut is_valid: F) -> Vec<TransactionHash>
     where
         F: FnMut(&Transaction) -> bool,
@@ -3382,6 +3392,27 @@ mod tests {
         assert_eq!(mempool.tx_hashes_ordered(), vec![d_h]);
     }
 
+    /// A tx removed and re-admitted leaves its old entry in the FIFO order next to the new one,
+    /// so the order lists it twice. The pass still reports it once: remove -> re-admit -> reject
+    /// reports `[T]`, not `[T, T]` (the rollback log's eviction count is the list's length).
+    #[test]
+    fn a_readmitted_tx_rejected_by_a_revalidation_is_reported_once() {
+        let mempool = Mempool::new(default_config());
+        let (t, t_h) = make_tx_with_outputs(&[1_000_000]);
+        mempool.add_tx(t_h, t.clone(), 100).unwrap();
+        mempool.remove_tx(&t_h).expect("removed");
+        mempool.add_tx(t_h, t, 100).unwrap();
+        assert_eq!(
+            mempool.tx_hashes_ordered(),
+            vec![t_h, t_h],
+            "the stale order entry is still listed next to the new one"
+        );
+
+        let removed = mempool.revalidate_atomically(None, |_: &Transaction| false);
+        assert_eq!(removed, vec![t_h]);
+        assert!(mempool.is_empty());
+    }
+
     /// Admission is excluded while a revalidation pass runs, and the outcome depends on it.
     ///
     /// The pool holds 2 txs with room for exactly 2: it is full. The pass removes the first one,
@@ -3442,22 +3473,20 @@ mod tests {
         let mut judged = 0;
         let mut finished_during_revalidation = Vec::new();
         let removed = mempool.revalidate_atomically(None, |_tx: &Transaction| {
-            {
-                judged += 1;
-                if judged == 1 {
-                    return false; // the first tx is invalid: a slot is free from here on
-                }
-                // The second tx is judged with a slot free. Release the racers and give them
-                // every chance to take it: wait for each to finish, or until they are
-                // evidently blocked.
-                go.wait();
-                for _ in 0..2 {
-                    if let Ok(r) = done_rx.recv_timeout(Duration::from_millis(500)) {
-                        finished_during_revalidation.push(r);
-                    }
-                }
-                true
+            judged += 1;
+            if judged == 1 {
+                return false; // the first tx is invalid: a slot is free from here on
             }
+            // The second tx is judged with a slot free. Release the racers and give them
+            // every chance to take it: wait for each to finish, or until they are
+            // evidently blocked.
+            go.wait();
+            for _ in 0..2 {
+                if let Ok(r) = done_rx.recv_timeout(Duration::from_millis(500)) {
+                    finished_during_revalidation.push(r);
+                }
+            }
+            true
         });
         for r in racers {
             r.join().unwrap();

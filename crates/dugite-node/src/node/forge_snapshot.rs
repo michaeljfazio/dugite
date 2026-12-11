@@ -80,7 +80,8 @@ impl UtxoLookup for LivePoolView<'_> {
 /// insert excluded for the pass ([`dugite_mempool::Mempool::revalidate_atomically`], whose doc
 /// gives the exact scope: a submission validated before the pass is inserted after it
 /// unjudged, and the LedgerSeq fast-path rollback does not call this at all): the capacity is
-/// recomputed from `ledger` in the same critical section, every tx [`pooled_tx_verdict`] refuses leaves
+/// recomputed from `ledger` in the same critical section, every tx [`pooled_tx_verdict`]
+/// refuses leaves
 /// (with its in-pool descendants), and every other tx stays, whatever the capacity. Returns
 /// every hash that left the pool, cascaded descendants included (its length is the eviction
 /// count).
@@ -138,7 +139,9 @@ pub(crate) fn revalidate_pool_after_rollback(
 
 /// The per-block sweep (`post_block_apply_updates`): after a block is applied, every pooled tx
 /// that the new tip invalidates leaves the pool, in FIFO order. `consumed` is the set of
-/// inputs the block spent. Returns the hashes removed.
+/// inputs the block spent. Returns the hashes the sweep refused; their in-pool descendants
+/// leave with them but are NOT listed (unlike [`revalidate_pool_after_rollback`], which lists
+/// every hash that left).
 pub(crate) fn sweep_pool_after_block(
     pool: &dugite_mempool::Mempool,
     ls: &LedgerState,
@@ -655,7 +658,8 @@ mod tests {
     }
 
     /// `reapplyTxs` (`Mempool/Impl/Common.hs` L493-495) reapplies each tx to the state the
-    /// earlier ones left: once A fails, its outputs are not in the state C is reapplied to, so a C that
+    /// earlier ones left: once A fails, its outputs are not in the state C is reapplied to, so
+    /// a C that
     /// READS A's output (reference input, or collateral) is removed too, though it does not
     /// spend it. The rollback pass must remove exactly that set.
     fn rollback_removes_a_reader_of_a_dropped_tx(as_collateral: bool) {
@@ -800,7 +804,8 @@ mod tests {
         ls
     }
 
-    /// A tx on an on-chain input that votes as the committee member whose hot key is the fixture key (so its own witness covers the vote).
+    /// A tx on an on-chain input that votes as the committee member whose hot key is the
+    /// fixture key (so its own witness covers the vote).
     fn committee_vote_tx(tag: u8, input: TransactionInput) -> Transaction {
         use dugite_primitives::credentials::Credential;
         use dugite_primitives::hash::Hash28;
@@ -914,7 +919,8 @@ mod tests {
     ///
     /// Pool, in FIFO order: a valid chain A -> B -> C, with D reading B's output as a reference
     /// input and E naming it as collateral BEFORE C spends it (a reader after the spender would
-    /// fail the real ledger, and the forge leaves it out); and a dropped family whose parent P has an
+    /// fail the real ledger, and the forge leaves it out); and a dropped family whose parent P
+    /// has an
     /// input the ledger does not hold, with Q spending P's output, R reading it as a reference
     /// input and S naming it as collateral. The pass (`by_sweep`: the post-block sweep, else
     /// the rollback pass) must remove P, Q, R and S and leave the rest; the forged body must be
