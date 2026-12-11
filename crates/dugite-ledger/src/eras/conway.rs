@@ -4713,6 +4713,120 @@ mod tests {
         assert_eq!(gov.governance.dreps[&key].drep_expiry, EpochNo(195));
     }
 
+    /// The real tx pipeline (`apply_valid_tx`) against an inline model of
+    /// Haskell's LEDGER order: dormant bump (`updateDormantDRepExpiry`), then
+    /// vote refresh (`updateVotingDRepExpiries`), then certs. dugite runs the
+    /// vote refresh BEFORE the bump; the grid shows the two orders agree.
+    /// Covers the vote+proposal-at-PV9 case (the old PV>=10 gate gave
+    /// `cur + act + nd` there) and registration (no subtraction only at PV9).
+    #[test]
+    fn test_drep_expiry_pipeline_matches_haskell_order_grid() {
+        let rules = ConwayRules::new();
+        let params = ProtocolParameters::mainnet_defaults();
+        let mut n = 0u64;
+        for pv in [9u64, 10, 11] {
+            for act in [0u64, 1, 20] {
+                for cur in [30u64, 175, 197] {
+                    for nd in 0u64..=6 {
+                        for e0 in (cur - 9)..=(cur + 23) {
+                            for flags in 0u8..16 {
+                                let (vote, prop, upd, reg) = (
+                                    flags & 1 != 0,
+                                    flags & 2 != 0,
+                                    flags & 4 != 0,
+                                    flags & 8 != 0,
+                                );
+                                let (mut gov, epochs, mut certs, cred, key) =
+                                    drep_expiry_fixture(pv, act, nd);
+                                // voter/updater A at e0, bystander B at e0.
+                                let b = Credential::VerificationKey(Hash28::from_bytes([0xB2; 28]));
+                                let bkey = b.to_typed_hash32();
+                                {
+                                    let g = Arc::make_mut(&mut gov.governance);
+                                    g.dreps.get_mut(&key).unwrap().drep_expiry = EpochNo(e0);
+                                    let mut d = g.dreps[&key].clone();
+                                    d.credential = b.clone();
+                                    g.dreps.insert(bkey, d);
+                                }
+                                let newc =
+                                    Credential::VerificationKey(Hash28::from_bytes([0xE5; 28]));
+                                let newkey = newc.to_typed_hash32();
+                                let mut tx = if vote {
+                                    drep_vote_tx(&cred)
+                                } else {
+                                    make_tx(0x01, vec![], vec![], 0)
+                                };
+                                if prop {
+                                    tx.body.proposal_procedures =
+                                        proposal_tx().body.proposal_procedures;
+                                }
+                                if upd {
+                                    tx.body.certificates.push(update_drep_cert(&cred));
+                                }
+                                if reg {
+                                    tx.body.certificates.push(Certificate::RegDRep {
+                                        credential: newc.clone(),
+                                        deposit: Lovelace(500_000_000),
+                                        anchor: None,
+                                    });
+                                }
+                                let mut ctx = make_conway_ctx(&params);
+                                ctx.current_epoch = EpochNo(cur);
+                                let mut utxo = make_utxo_sub(vec![]);
+                                let mut epochs = epochs;
+                                let r = rules.apply_valid_tx(
+                                    &tx,
+                                    BlockValidationMode::ApplyOnly,
+                                    &ctx,
+                                    &mut utxo,
+                                    &mut certs,
+                                    &mut gov,
+                                    &mut epochs,
+                                );
+                                assert!(r.is_ok(), "apply failed: {:?}", r.err());
+
+                                // Haskell model.
+                                let (mut ha, mut hb, mut hnd) = (e0, e0, nd);
+                                if prop && hnd != 0 {
+                                    let bump = |e: u64| if e + hnd < cur { e } else { e + hnd };
+                                    ha = bump(ha);
+                                    hb = bump(hb);
+                                    hnd = 0;
+                                }
+                                if vote {
+                                    ha = cur + act - hnd;
+                                }
+                                if upd {
+                                    ha = cur + act - hnd;
+                                }
+                                let hreg = if pv == 9 { cur + act } else { cur + act - hnd };
+
+                                let label = format!("pv{pv} act{act} cur{cur} nd{nd} e0={e0} vote={vote} prop={prop} upd={upd} reg={reg}");
+                                assert_eq!(
+                                    gov.governance.dreps[&key].drep_expiry.0, ha,
+                                    "A {label}"
+                                );
+                                assert_eq!(
+                                    gov.governance.dreps[&bkey].drep_expiry.0, hb,
+                                    "B {label}"
+                                );
+                                assert_eq!(gov.governance.num_dormant_epochs, hnd, "nd {label}");
+                                if reg {
+                                    assert_eq!(
+                                        gov.governance.dreps[&newkey].drep_expiry.0, hreg,
+                                        "reg {label}"
+                                    );
+                                }
+                                n += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(n, 3 * 3 * 3 * 7 * 33 * 16);
+    }
+
     /// Conway DRep deregistration removes the DRep.
     #[test]
     fn test_conway_drep_deregistration() {

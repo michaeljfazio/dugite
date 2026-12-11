@@ -1029,9 +1029,12 @@ pub struct DRepRegistration {
     pub registered_epoch: EpochNo,
     /// Absolute expiry epoch for this DRep, matching Haskell's `drepExpiry`.
     ///
-    /// Computed at registration/vote/update time as:
-    ///   PV >= 10: `(current_epoch + drep_activity) - num_dormant_epochs`
-    ///   PV <  10: `current_epoch + drep_activity` (bootstrap, dormant ignored)
+    /// Computed at registration/vote/update time as
+    /// `(current_epoch + drep_activity) - num_dormant_epochs`, with ONE
+    /// exception: registration at protocol version major 9 (the Conway
+    /// bootstrap phase) skips the subtraction (Haskell
+    /// `computeDRepExpiryVersioned`). UpdateDRep and the vote-driven refresh
+    /// always subtract (`computeDRepExpiry`), at every protocol version.
     ///
     /// A DRep is expired (inactive) when `current_epoch > drep_expiry`.
     pub drep_expiry: EpochNo,
