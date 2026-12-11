@@ -462,3 +462,75 @@ async fn the_clock_waits_for_the_system_start() {
     assert_eq!(sc.next_wake().await, Ok(Some(SlotNo(0))));
     assert!(before.elapsed() >= Duration::from_secs(5));
 }
+
+/// The run loop's select is `biased`, and the block arm is ready for as long as
+/// the fetched-block queue is not empty. This runs the real clock against a
+/// queue that never empties (every block costs 1 ms), in both arm orders.
+async fn clock_beside_a_never_empty_queue(
+    clock_first: bool,
+    seconds: u64,
+) -> Vec<(u64, DateTime<Utc>)> {
+    let origin = at(&system_start(), 10.9);
+    let (mut sc, _eh) = clock_for(shelley_only(), origin);
+    let clock = mock_clock(origin);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    for _ in 0..200_000 {
+        tx.send(()).unwrap();
+    }
+    let mut checks = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
+    while tokio::time::Instant::now() < deadline {
+        if clock_first {
+            tokio::select! {
+                biased;
+                wake = sc.next_wake() => {
+                    checks.push((wake.unwrap().expect("a slot").0, clock()));
+                }
+                Some(()) = rx.recv() => tokio::time::sleep(Duration::from_millis(1)).await,
+            }
+        } else {
+            tokio::select! {
+                biased;
+                Some(()) = rx.recv() => tokio::time::sleep(Duration::from_millis(1)).await,
+                wake = sc.next_wake() => {
+                    checks.push((wake.unwrap().expect("a slot").0, clock()));
+                }
+            }
+        }
+    }
+    checks
+}
+
+/// With the clock arm ahead of the block arm (the run loop's order) every slot is
+/// checked, once, at most one block-body (1 ms here) after its start, however
+/// busy the block arm is.
+#[tokio::test(start_paused = true)]
+async fn a_never_empty_block_queue_does_not_delay_a_slots_check() {
+    let checks = clock_beside_a_never_empty_queue(true, 8).await;
+    let eh = shelley_only();
+    let slots: Vec<u64> = checks.iter().map(|(s, _)| *s).collect();
+    // 8 s from 0.9 s into slot 10 reaches 0.9 s into slot 18.
+    assert_eq!(slots, (10..19).collect::<Vec<u64>>(), "{slots:?}");
+    for (slot, when) in &checks {
+        assert_in_slot(&eh, *slot, *when);
+        if *slot > 10 {
+            let start = eh
+                .slot_to_wallclock(SlotNo(*slot), &system_start())
+                .unwrap();
+            assert!(
+                *when - start <= chrono::Duration::milliseconds(2),
+                "slot {slot} checked {} after its start",
+                *when - start
+            );
+        }
+    }
+}
+
+/// The control, and the defect: with the clock arm AFTER the block arm in a
+/// `biased` select it is never polled while the queue has a block, so no slot is
+/// checked at all.
+#[tokio::test(start_paused = true)]
+async fn the_clock_arm_after_a_never_empty_block_arm_is_starved() {
+    let checks = clock_beside_a_never_empty_queue(false, 8).await;
+    assert!(checks.is_empty(), "starved: {checks:?}");
+}

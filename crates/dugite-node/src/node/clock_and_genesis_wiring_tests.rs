@@ -66,3 +66,34 @@ fn the_slot_clock_arm_of_the_run_loop_is_not_gated() {
         rest[..arrow].trim()
     );
 }
+
+/// The slot clock arm is second in the `biased` select, ahead of every block
+/// arm: anything before it would starve it while the fetched-block queue is not
+/// empty (`forge_clock_tests::the_clock_arm_after_a_never_empty_block_arm_is_starved`).
+#[test]
+fn the_slot_clock_arm_precedes_every_block_arm_in_the_run_loop() {
+    let src = include_str!("mod.rs");
+    let clock = src
+        .find("wake = forge_clock.next_wake()")
+        .expect("the slot clock arm");
+    let biased = src[..clock].rfind("biased;").expect("the biased select");
+    let before = &src[biased..clock];
+    assert!(
+        before.contains("shutdown_rx.changed()"),
+        "the shutdown arm comes first"
+    );
+    for later in [
+        "fetched_blocks_rx.recv()",
+        "maintenance_ticker.tick()",
+        "governor_ticker.tick()",
+        "connect_result_rx.recv()",
+        "inbound_accept_rx.recv()",
+        "peer_failure_rx.recv()",
+        "keepalive_rtt_rx.recv()",
+    ] {
+        assert!(
+            !before.contains(later),
+            "{later} is polled before the slot clock arm"
+        );
+    }
+}

@@ -6653,6 +6653,26 @@ impl Node {
                     break;
                 }
 
+                // ── Slot clock (rewind detection and block production) ──
+                // Second, ahead of every block arm. In Haskell the clock
+                // (`hardForkBlockchainTime`) and the forger (`forkBlockForging`)
+                // each run in their own thread, independent of chain-selection
+                // work. This select is `biased`, so an arm placed after the
+                // fetched-block arm is never polled while that channel always
+                // has a block (catch-up, a busy relay): the slot's leadership
+                // check and the clock-rewind detection would wait for the queue
+                // to drain. Up front, a due wake is taken on the next iteration,
+                // at most one arm body late.
+                //
+                // It runs on EVERY node (Haskell starts it for relays too); only
+                // the forging it drives is producer-only.
+                wake = forge_clock.next_wake() => {
+                    if let Some(fatal) = self.on_clock_wake(wake).await {
+                        clock_fatal = Some(fatal);
+                        break;
+                    }
+                }
+
                 // ── Process fetched blocks from BlockFetch workers ───────
                 //
                 // Every fetched block is unconditionally routed to
@@ -7422,17 +7442,8 @@ impl Node {
                     self.metrics.update_peer_rtt_gauges(&latencies);
                 }
 
-                // ── Forge ticker (block production) ─────────────────────
-                // The slot clock runs on EVERY node (Haskell starts
-                // `hardForkBlockchainTime` for relays too); only the forging
-                // it drives is producer-only.
-                wake = forge_clock.next_wake() => {
-                    if let Some(fatal) = self.on_clock_wake(wake).await {
-                        clock_fatal = Some(fatal);
-                        break;
-                    }
-                }
                 // (Shutdown arm moved to the top of the select — see `biased;` above, #760.)
+                // (The slot clock arm is second, right after it.)
             }
         }
 
