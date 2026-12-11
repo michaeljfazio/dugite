@@ -159,8 +159,11 @@ async fn live_substituted_body_is_removed_durably_and_the_honest_copy_applies() 
         !h.node.chain_db.read().await.has_block(b.hash()),
         "the substituted bytes are gone"
     );
-    let reopened =
-        dugite_storage::VolatileDB::open(&h.dir.path().join("db").join("volatile")).unwrap();
+    let reopened = dugite_storage::VolatileDB::open(
+        &h.dir.path().join("db").join("volatile"),
+        dugite_storage::Durability::NoImmutableStore,
+    )
+    .unwrap();
     assert!(
         !reopened.has_block(b.hash()),
         "and do not come back from the WAL"

@@ -22,6 +22,7 @@ use dugite_primitives::hash::Hash32;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use tracing::{debug, warn};
 
@@ -98,7 +99,7 @@ struct ActiveChunk {
     /// chunk's first slot is therefore `chunk_num * chunk_size` — derived, not
     /// carried, so the two can never drift (issue #1081).
     chunk_num: u64,
-    chunk_file: std::io::BufWriter<std::fs::File>,
+    chunk_file: Arc<Mutex<std::io::BufWriter<std::fs::File>>>,
     /// Incrementally-appended on-disk secondary index (issue #926).
     ///
     /// Every `append_block` writes the 56-byte entry here immediately
@@ -107,15 +108,68 @@ struct ActiveChunk {
     /// same way; keeping the index memory-only until flush() is what lost
     /// ten hours of index in the 2026-07-28 incident. A crash now loses at
     /// most the OS-buffered tail, which open-time reconciliation truncates.
-    secondary_file: std::fs::File,
+    secondary_file: Arc<std::fs::File>,
     secondary_entries: Vec<SecondaryEntry>,
     current_offset: u64,
     /// In-memory block data for the active chunk (not yet readable via memmap).
     /// Keyed by block hash for O(1) lookup.
     pending_blocks: HashMap<Hash32, Vec<u8>>,
-    /// Whether the chunk's directory entries (the chunk and secondary files)
-    /// have been fsynced since the files were created.
+}
+
+/// What a [`DurabilityHandle`] syncs: the active chunk's write buffer, its
+/// data file, its secondary index and (once, after the files were created) the
+/// directory holding them.
+struct SyncTarget {
+    chunk: Arc<Mutex<std::io::BufWriter<std::fs::File>>>,
+    secondary: Arc<std::fs::File>,
+    dir: PathBuf,
     dir_synced: bool,
+}
+
+/// A handle that makes every block appended to the ImmutableDB so far durable
+/// (flush the active chunk's write buffer, `sync_data` the chunk file and its
+/// secondary index, fsync the directory once after the files were created).
+///
+/// The VolatileDB holds one, so it can make the blocks flushed from it durable
+/// in the ImmutableDB before its WAL drops them, whichever code path triggers
+/// the rewrite. Unlike [`ImmutableDB::flush`] it writes no primary index and no
+/// clean-shutdown marker, so it is safe to call mid-run.
+#[derive(Clone, Default)]
+pub struct DurabilityHandle {
+    target: Arc<Mutex<Option<SyncTarget>>>,
+}
+
+impl DurabilityHandle {
+    fn publish(&self, active: &ActiveChunk, dir: &Path) {
+        *self.target.lock().unwrap_or_else(|e| e.into_inner()) = Some(SyncTarget {
+            chunk: active.chunk_file.clone(),
+            secondary: active.secondary_file.clone(),
+            dir: dir.to_path_buf(),
+            dir_synced: false,
+        });
+    }
+
+    fn clear(&self) {
+        *self.target.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Make every appended block durable. A no-op while no chunk is active.
+    pub fn make_durable(&self) -> std::io::Result<()> {
+        use std::io::Write;
+        let mut guard = self.target.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(target) = guard.as_mut() {
+            let mut chunk = target.chunk.lock().unwrap_or_else(|e| e.into_inner());
+            chunk.flush()?;
+            chunk.get_ref().sync_data()?;
+            target.secondary.sync_data()?;
+            // A file's data is not durable until its directory entry is.
+            if !target.dir_synced {
+                std::fs::File::open(&target.dir)?.sync_all()?;
+                target.dir_synced = true;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A buffered secondary index entry (written on finalize or flush).
@@ -213,6 +267,8 @@ pub struct ImmutableDB {
     /// there is nothing to open before one arrives. Use [`Self::is_writable`]
     /// rather than this field to ask whether the DB accepts writes.
     active_chunk: Option<ActiveChunk>,
+    /// See [`DurabilityHandle`]; points at the active chunk.
+    durability: DurabilityHandle,
     /// Slots per chunk, fixed for the lifetime of the database.
     ///
     /// `None` in read-only mode. cardano-node derives this once from the Byron
@@ -284,6 +340,7 @@ impl ImmutableDB {
                 tip_hash: Hash32::ZERO,
                 tip_block_no: 0,
                 active_chunk: None,
+                durability: DurabilityHandle::default(),
                 chunk_size: None,
                 last_chunk_on_disk: None,
                 checksums: HashMap::new(),
@@ -544,6 +601,7 @@ impl ImmutableDB {
             tip_hash,
             tip_block_no,
             active_chunk: None,
+            durability: DurabilityHandle::default(),
             chunk_size: None,
             // `chunk_nums` is the filename scan, so this counts gap-filling
             // chunks whose secondary index is empty and which are therefore
@@ -1819,15 +1877,16 @@ impl ImmutableDB {
         let secondary_path = self.dir.join(format!("{target:05}.secondary"));
         let secondary_file = std::fs::File::create(&secondary_path)?;
 
-        self.active_chunk = Some(ActiveChunk {
+        let active = ActiveChunk {
             chunk_num: target,
-            chunk_file: std::io::BufWriter::new(file),
-            secondary_file,
+            chunk_file: Arc::new(Mutex::new(std::io::BufWriter::new(file))),
+            secondary_file: Arc::new(secondary_file),
             secondary_entries: Vec::new(),
             current_offset: 0,
             pending_blocks: HashMap::new(),
-            dir_synced: false,
-        });
+        };
+        self.durability.publish(&active, &self.dir);
+        self.active_chunk = Some(active);
         self.last_chunk_on_disk = Some(target);
         Ok(())
     }
@@ -1906,15 +1965,16 @@ impl ImmutableDB {
             "ImmutableDB: continuing the tail chunk"
         );
 
-        self.active_chunk = Some(ActiveChunk {
+        let active = ActiveChunk {
             chunk_num,
-            chunk_file: std::io::BufWriter::new(chunk_file),
-            secondary_file,
+            chunk_file: Arc::new(Mutex::new(std::io::BufWriter::new(chunk_file))),
+            secondary_file: Arc::new(secondary_file),
             secondary_entries,
             current_offset,
             pending_blocks: HashMap::new(),
-            dir_synced: false,
-        });
+        };
+        self.durability.publish(&active, &self.dir);
+        self.active_chunk = Some(active);
         Ok(())
     }
 
@@ -1963,9 +2023,12 @@ impl ImmutableDB {
         // syncing the secondary index. Without this, a crash could leave the
         // chunk file with missing tail data while the secondary index already
         // references those blocks.
-        let mut chunk_file = active.chunk_file;
-        chunk_file.flush()?;
-        chunk_file.get_ref().sync_data()?;
+        {
+            let mut chunk_file = active.chunk_file.lock().unwrap_or_else(|e| e.into_inner());
+            chunk_file.flush()?;
+            chunk_file.get_ref().sync_data()?;
+        }
+        self.durability.clear();
 
         // The secondary entries were appended incrementally on every
         // append_block (issue #926); fsync so the chunk is fully recoverable
@@ -2058,7 +2121,11 @@ impl ImmutableDB {
             .expect("roll_to_chunk installs an active chunk");
 
         let block_offset = active.current_offset;
-        active.chunk_file.write_all(cbor)?;
+        active
+            .chunk_file
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .write_all(cbor)?;
         active.current_offset += cbor.len() as u64;
 
         // Compute CRC32 of the block CBOR for integrity verification
@@ -2078,9 +2145,7 @@ impl ImmutableDB {
             header_size,
             is_ebb,
         };
-        active
-            .secondary_file
-            .write_all(&entry.encode(active.chunk_num))?;
+        (&*active.secondary_file).write_all(&entry.encode(active.chunk_num))?;
         active.secondary_entries.push(entry);
         active.pending_blocks.insert(*hash, cbor.to_vec());
 
@@ -2108,24 +2173,10 @@ impl ImmutableDB {
         Ok(())
     }
 
-    /// Make every block appended so far durable: flush the active chunk's write
-    /// buffer and `sync_data` the chunk file and its secondary index. Unlike
-    /// [`Self::flush`] it writes no primary index and no clean-shutdown marker,
-    /// so it is safe to call mid-run.
-    pub fn sync_active(&mut self) -> Result<(), ImmutableDBError> {
-        use std::io::Write;
-        if let Some(active) = self.active_chunk.as_mut() {
-            active.chunk_file.flush()?;
-            active.chunk_file.get_ref().sync_data()?;
-            active.secondary_file.sync_data()?;
-            // A file's data is not durable until its directory entry is: sync
-            // the directory once after the chunk's files were created.
-            if !active.dir_synced {
-                std::fs::File::open(&self.dir)?.sync_all()?;
-                active.dir_synced = true;
-            }
-        }
-        Ok(())
+    /// A handle that makes the blocks appended so far durable; see
+    /// [`DurabilityHandle`].
+    pub fn durability_handle(&self) -> DurabilityHandle {
+        self.durability.clone()
     }
 
     /// Flush the active chunk's data and secondary index to disk without
@@ -2162,8 +2213,11 @@ impl ImmutableDB {
         // Flush and fsync chunk data to guarantee durability. Without
         // sync_data(), the OS may buffer writes indefinitely and a crash
         // could lose the tail of the active chunk.
-        active.chunk_file.flush()?;
-        active.chunk_file.get_ref().sync_data()?;
+        {
+            let mut chunk_file = active.chunk_file.lock().unwrap_or_else(|e| e.into_inner());
+            chunk_file.flush()?;
+            chunk_file.get_ref().sync_data()?;
+        }
 
         // The secondary entries were appended incrementally on every
         // append_block (issue #926); fsync them.

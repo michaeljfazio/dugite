@@ -954,7 +954,9 @@ async fn ledger_site_rejection_is_discarded_durably_and_not_blacklisted() {
     // Durable: a fresh open of the volatile directory (WAL replay) must not
     // contain the re-tagged bytes.
     let volatile = h.dir.path().join("db").join("volatile");
-    let reopened = dugite_storage::VolatileDB::open(&volatile).expect("reopen volatile");
+    let reopened =
+        dugite_storage::VolatileDB::open(&volatile, dugite_storage::Durability::NoImmutableStore)
+            .expect("reopen volatile");
     assert!(
         !reopened.has_block(bad.hash()),
         "the re-tagged bytes must not come back from the WAL"

@@ -155,67 +155,79 @@ fn praos_header(n: u64) -> dugite_primitives::block::BlockHeader {
     }
 }
 
+/// EVERY public `ChainDB` method that appends a block to the volatile store
+/// (`grep -n "pub fn add_" crates/dugite-storage/src/chain_db.rs`: add_block,
+/// add_block_with_header, add_self_forged_block,
+/// add_self_forged_block_with_header, add_blocks_batch; `put_blocks_batch`
+/// writes the ImmutableDB directly and never touches the WAL). A method added
+/// there must be added here.
+const APPEND_ENTRY_POINTS: [&str; 5] = [
+    "add_block",
+    "add_block_with_header",
+    "add_self_forged_block",
+    "add_self_forged_block_with_header",
+    "add_blocks_batch",
+];
+
+/// Append block 11 (on top of block 10) through the named entry point.
+fn append_block_11(db: &mut ChainDB, entry_point: &str) {
+    let hash = make_hash(BLOCKS + 1);
+    let slot = SlotNo((BLOCKS + 1) * 10);
+    let number = BlockNo(BLOCKS + 1);
+    let prev = make_hash(BLOCKS);
+    let cbor = b"block-11".to_vec();
+    let header = praos_header(BLOCKS + 1);
+    match entry_point {
+        "add_block" => {
+            db.add_block(hash, slot, number, prev, cbor).unwrap();
+        }
+        "add_block_with_header" => {
+            db.add_block_with_header(hash, slot, number, prev, cbor, header)
+                .unwrap();
+        }
+        "add_self_forged_block" => {
+            db.add_self_forged_block(hash, slot, number, prev, cbor)
+                .unwrap();
+        }
+        "add_self_forged_block_with_header" => {
+            db.add_self_forged_block_with_header(hash, slot, number, prev, cbor, header)
+                .unwrap();
+        }
+        "add_blocks_batch" => {
+            db.add_blocks_batch(vec![(hash, slot, number, prev, cbor)])
+                .unwrap();
+        }
+        other => panic!("unknown append entry point {other}"),
+    }
+}
+
 /// An append that crosses the compaction slack compacts the WAL, and only after
-/// the flushed blocks are durable in the ImmutableDB. `append` is the entry
-/// point under test; it appends block 11.
-fn append_triggered_compaction_loses_nothing(append: impl FnOnce(&mut ChainDB, Hash32, Vec<u8>)) {
-    let dir = tempfile::tempdir().unwrap();
-    let image = tempfile::tempdir().unwrap();
-    let mut db = flushed_store(dir.path());
-    // Any WAL growth now crosses the slack.
-    db.set_volatile_wal_compaction_slack(0);
-    let before = wal_len(dir.path());
-    append(&mut db, make_hash(BLOCKS + 1), b"block-11".to_vec());
-    // Compaction dropped the 7 flushed entries (and appended block 11).
-    assert!(
-        wal_len(dir.path()) < before,
-        "the append must have compacted the WAL: {} !< {before}",
-        wal_len(dir.path())
-    );
-    copy_dir(dir.path(), &image.path().join("db"));
-    drop(db);
-    assert_no_block_lost(&image.path().join("db"), BLOCKS + 1);
-}
-
+/// the flushed blocks are durable in the ImmutableDB: for each entry point,
+/// compaction happens (the WAL shrinks) and a crash image loses nothing.
 #[test]
-fn append_compaction_via_add_block_loses_nothing() {
-    append_triggered_compaction_loses_nothing(|db, hash, cbor| {
-        db.add_block(
-            hash,
-            SlotNo((BLOCKS + 1) * 10),
-            BlockNo(BLOCKS + 1),
-            make_hash(BLOCKS),
-            cbor,
-        )
-        .unwrap();
-    });
-}
-
-#[test]
-fn append_compaction_via_add_block_with_header_loses_nothing() {
-    append_triggered_compaction_loses_nothing(|db, hash, cbor| {
-        db.add_block_with_header(
-            hash,
-            SlotNo((BLOCKS + 1) * 10),
-            BlockNo(BLOCKS + 1),
-            make_hash(BLOCKS),
-            cbor,
-            praos_header(BLOCKS + 1),
-        )
-        .unwrap();
-    });
-}
-
-#[test]
-fn append_compaction_via_add_blocks_batch_loses_nothing() {
-    append_triggered_compaction_loses_nothing(|db, hash, cbor| {
-        db.add_blocks_batch(vec![(
-            hash,
-            SlotNo((BLOCKS + 1) * 10),
-            BlockNo(BLOCKS + 1),
-            make_hash(BLOCKS),
-            cbor,
-        )])
-        .unwrap();
-    });
+fn every_append_entry_point_compacts_without_losing_blocks() {
+    for name in APPEND_ENTRY_POINTS {
+        let dir = tempfile::tempdir().unwrap();
+        let image = tempfile::tempdir().unwrap();
+        let mut db = flushed_store(dir.path());
+        // Any WAL growth now crosses the slack.
+        db.set_volatile_wal_compaction_slack(0);
+        let before = wal_len(dir.path());
+        append_block_11(&mut db, name);
+        // Compaction dropped the 7 flushed entries (and appended block 11).
+        assert!(
+            wal_len(dir.path()) < before,
+            "{name}: the append must have compacted the WAL: {} !< {before}",
+            wal_len(dir.path())
+        );
+        copy_dir(dir.path(), &image.path().join("db"));
+        drop(db);
+        let reopened =
+            ChainDB::open_with_config(&image.path().join("db"), &ImmutableConfig::default(), K)
+                .unwrap();
+        let missing: Vec<u64> = (1..=BLOCKS + 1)
+            .filter(|i| reopened.get_block(&make_hash(*i)).unwrap().is_none())
+            .collect();
+        assert!(missing.is_empty(), "{name}: blocks lost: {missing:?}");
+    }
 }
