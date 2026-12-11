@@ -140,10 +140,20 @@ fn trusted_catchup_enabled() -> bool {
     })
 }
 
-/// How long the forge clock waits when it has no slot to wait for: the era
-/// history cannot place the wall clock (Haskell's `BackoffDelay` after
-/// `CurrentSlotUnknown`), or no system start is configured. One Shelley slot, at
-/// most one second.
+/// The run loop's result once it has stopped: the fatal clock error, if that is
+/// what stopped it, becomes the process's error (non-zero exit).
+fn clock_fatal_exit(fatal: Option<forge_clock::SystemClockMovedBack>) -> Result<()> {
+    match fatal {
+        Some(fatal) => Err(anyhow::anyhow!("{fatal}")),
+        None => Ok(()),
+    }
+}
+
+/// How long the slot clock waits when no system start is configured, so there is
+/// no slot to read: one Shelley slot, at most one second, after which the caller
+/// reads its own clock. This is NOT Haskell's `BackoffDelay`, which applies when
+/// the era history cannot place a known clock (`CurrentSlotUnknown`) and is 60 s
+/// in cardano-node (`forge_clock::BACKOFF_DELAY`).
 fn forge_tick_period(slot_length: Option<dugite_primitives::time::GenesisSlotLength>) -> Duration {
     Duration::from_micros(slot_length.map_or(1_000_000, |s| s.as_micros().min(1_000_000)))
 }
@@ -6526,10 +6536,9 @@ impl Node {
             .take()
             .expect("keepalive_rtt_rx was just set");
 
-        // Forge clock — wakes at each slot boundary (era-aware, exact) to
-        // check for block production opportunities.  Only active when the
-        // node is configured as a block producer.
-        let has_block_producer = self.block_producer.is_some();
+        // Slot clock — wakes at each slot boundary (era-aware, exact). Runs on
+        // every node, as Haskell's `hardForkBlockchainTime` does; a block
+        // producer also checks for a leadership opportunity at each wake.
         let mut clock_fatal: Option<forge_clock::SystemClockMovedBack> = None;
         let mut forge_clock = forge_clock::ForgeClock::new(
             self.era_history.clone(),
@@ -7406,22 +7415,13 @@ impl Node {
                 }
 
                 // ── Forge ticker (block production) ─────────────────────
-                wake = forge_clock.next_wake(), if has_block_producer => {
-                    match wake {
-                        Ok(Some(slot)) => self.try_forge_block_at(slot).await,
-                        Ok(None) => self.try_forge_block().await,
-                        Err(fatal) => {
-                            // Haskell: `throwIO (SystemClockMovedBack m n)` from the
-                            // blockchain-time thread, and the rethrow policy shuts
-                            // the node down (`RethrowPolicy.hs`).
-                            error!(
-                                error = %fatal,
-                                "The system clock moved back beyond the tolerance: \
-                                 terminating the node"
-                            );
-                            clock_fatal = Some(fatal);
-                            break;
-                        }
+                // The slot clock runs on EVERY node (Haskell starts
+                // `hardForkBlockchainTime` for relays too); only the forging
+                // it drives is producer-only.
+                wake = forge_clock.next_wake() => {
+                    if let Some(fatal) = self.on_clock_wake(wake).await {
+                        clock_fatal = Some(fatal);
+                        break;
                     }
                 }
                 // (Shutdown arm moved to the top of the select — see `biased;` above, #760.)
@@ -7519,10 +7519,51 @@ impl Node {
                 std::process::exit(1);
             }
         }
-        if let Some(fatal) = clock_fatal {
-            return Err(anyhow::anyhow!("{fatal}"));
+        clock_fatal_exit(clock_fatal)
+    }
+
+    /// What the run loop does with one result of the slot clock.
+    ///
+    /// A slot: a block producer runs its leadership check for it; any other
+    /// node does nothing more (the clock still ran, so a rewind is seen).
+    /// `SystemClockMovedBack`: Haskell throws it from the blockchain-time
+    /// thread (`HardFork.hs` L150-151) and the rethrow policy shuts the node
+    /// down (`RethrowPolicy.hs` L83-84), for every node, producer or not.
+    /// Shutdown is the orderly one: the deferred Phase-2 window is confirmed
+    /// first, exactly as the shutdown arm does, so the snapshot that follows
+    /// holds only Plutus-confirmed blocks. `Some(fatal)` tells the loop to stop
+    /// and return the error.
+    async fn on_clock_wake(
+        &mut self,
+        wake: std::result::Result<
+            Option<dugite_primitives::time::SlotNo>,
+            forge_clock::SystemClockMovedBack,
+        >,
+    ) -> Option<forge_clock::SystemClockMovedBack> {
+        match wake {
+            Ok(Some(slot)) => {
+                if self.block_producer.is_some() {
+                    self.try_forge_block_at(slot).await;
+                }
+                None
+            }
+            Ok(None) => {
+                if self.block_producer.is_some() {
+                    self.try_forge_block().await;
+                }
+                None
+            }
+            Err(fatal) => {
+                error!(
+                    error = %fatal,
+                    "The system clock moved back beyond the tolerance: terminating the node"
+                );
+                // allow_cancel = false: the flush must complete before the
+                // snapshot (as in the shutdown arm).
+                self.flush_pending_phase2(false, None).await;
+                Some(fatal)
+            }
         }
-        Ok(())
     }
 
     /// Whether the sync-time trusted-only establishment clamp should be

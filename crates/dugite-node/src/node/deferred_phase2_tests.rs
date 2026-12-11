@@ -539,3 +539,69 @@ async fn a_failed_ledger_rollback_on_the_abandoned_fork_halts_and_aborts_the_swi
         "the switch must not complete over a ledger at an unknown point"
     );
 }
+
+// ── The slot clock on a node that does not forge ────────────────────────────
+//
+// Haskell starts `hardForkBlockchainTime` for every node (`Node.hs` L549-564):
+// `SystemClockMovedBack` is thrown from it (`HardFork.hs` L150-151) and the
+// rethrow policy shuts the node down (`RethrowPolicy.hs` L83-84), relay or
+// producer. The shutdown is the orderly one: the deferred Phase-2 window is
+// confirmed before the snapshot.
+
+/// A relay (no block-producer credentials) whose window holds one deferred block.
+async fn relay_with_deferred_block() -> Harness {
+    let (mut h, a) = deferring_harness().await;
+    deliver_deferred(&mut h, a, 2, Some(utxo(0x46))).await;
+    assert_eq!(
+        h.node.pending_phase2.len(),
+        1,
+        "control: a block is deferred"
+    );
+    assert!(h.node.block_producer.is_none(), "control: a relay");
+    h
+}
+
+/// The fatal clock error on a relay confirms the Phase-2 window first, then
+/// hands the error back to the run loop, whose result is a non-zero exit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_confirms_phase2_then_stops_on_a_fatal_clock_error() {
+    let mut h = relay_with_deferred_block().await;
+    let fatal = super::forge_clock::SystemClockMovedBack {
+        previous: 50,
+        now: 20,
+    };
+
+    let stop = h.node.on_clock_wake(Err(fatal.clone())).await;
+
+    assert_eq!(stop, Some(fatal.clone()), "the loop is told to stop");
+    assert!(
+        h.node.pending_phase2.is_empty(),
+        "the Phase-2 window was flushed before the stop"
+    );
+    let exit = super::clock_fatal_exit(stop).expect_err("a non-zero exit");
+    assert_eq!(exit.to_string(), "SystemClockMovedBack 50 20");
+    assert!(super::clock_fatal_exit(None).is_ok());
+}
+
+/// A relay on a slot (the clock held a rewind of 20 s or less, or just ticked)
+/// keeps running: no stop, no leadership check, and its window is left alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relay_keeps_running_on_a_held_clock_and_forges_nothing() {
+    let mut h = relay_with_deferred_block().await;
+    let before = h
+        .node
+        .metrics
+        .leader_checks_total
+        .load(std::sync::atomic::Ordering::Relaxed);
+
+    assert_eq!(h.node.on_clock_wake(Ok(Some(SlotNo(51)))).await, None);
+    assert_eq!(h.node.on_clock_wake(Ok(None)).await, None);
+
+    let after = h
+        .node
+        .metrics
+        .leader_checks_total
+        .load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(after, before, "a relay runs no leadership check");
+    assert_eq!(h.node.pending_phase2.len(), 1, "the window is untouched");
+}

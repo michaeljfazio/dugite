@@ -390,10 +390,43 @@ async fn the_tolerance_is_twenty_seconds() {
         Duration::from_secs(20)
     );
     assert_eq!(super::forge_clock::BACKOFF_DELAY, Duration::from_secs(60));
+}
+
+/// The boundary of `prevTime diffRelTime newTime <= maxClockRewind`. The first
+/// reading is at 50.5 s after the system start and the next is taken at the
+/// boundary of slot 51, true time 51.0 s, plus the step; so the distance
+/// between the readings is `0.5 s - step`. A step of -20.5 s makes it exactly
+/// 20.000 s (held: `<=`), and one millisecond more makes it 20.001 s (fatal).
+#[tokio::test(start_paused = true)]
+async fn a_rewind_of_exactly_the_tolerance_is_held_and_a_millisecond_more_is_fatal() {
     let (mut sc, step) = steppable_forge_clock(at(&system_start(), 50.5));
     assert_eq!(sc.next_wake().await, Ok(Some(SlotNo(50))));
-    step_clock(&step, -20);
-    assert_eq!(sc.next_wake().await, Ok(Some(SlotNo(51))));
+    step.fetch_add(-20_500, std::sync::atomic::Ordering::SeqCst);
+    let held = sc.next_wake().await;
+    assert!(
+        matches!(held, Ok(Some(SlotNo(n))) if n > 50),
+        "exactly 20.000 s is held: {held:?}"
+    );
+
+    let (mut sc, step) = steppable_forge_clock(at(&system_start(), 50.5));
+    assert_eq!(sc.next_wake().await, Ok(Some(SlotNo(50))));
+    step.fetch_add(-20_501, std::sync::atomic::Ordering::SeqCst);
+    let fatal = sc.next_wake().await;
+    assert!(fatal.is_err(), "20.001 s is fatal: {fatal:?}");
+}
+
+/// Haskell traces `TraceStartTimeInTheFuture` once, before it waits. The select
+/// loop cancels and restarts the wait; the trace must not repeat.
+#[tokio::test(start_paused = true)]
+async fn the_wait_for_the_system_start_is_traced_once_across_cancellations() {
+    let (logs, _guard) = capture_logs();
+    let (mut sc, _step) = steppable_forge_clock(at(&system_start(), -5.0));
+    for _ in 0..3 {
+        let r = tokio::time::timeout(Duration::from_secs(1), sc.next_wake()).await;
+        assert!(r.is_err(), "still waiting for the start");
+    }
+    assert_eq!(sc.next_wake().await, Ok(Some(SlotNo(0))));
+    assert_eq!(logs.lines_with("until genesis start time").len(), 1);
 }
 
 /// A forward excursion is taken as the slot jumping (a larger slot is accepted);

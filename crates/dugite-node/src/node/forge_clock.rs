@@ -112,6 +112,8 @@ pub(crate) struct ForgeClock {
     running: Option<Running>,
     /// The slot the watcher last ran for.
     last_notified: Option<u64>,
+    /// The "start time in the future" trace has been emitted.
+    start_wait_traced: bool,
 }
 
 impl ForgeClock {
@@ -130,6 +132,7 @@ impl ForgeClock {
             no_start_period,
             running: None,
             last_notified: None,
+            start_wait_traced: false,
         }
     }
 
@@ -207,10 +210,15 @@ impl ForgeClock {
                     let now = (self.clock)();
                     if start.utc_time > now {
                         let to_wait = (start.utc_time - now).to_std().unwrap_or(Duration::ZERO);
-                        warn!(
-                            "Waiting {:?} until genesis start time at {}",
-                            to_wait, start.utc_time
-                        );
+                        // Haskell traces this once, before it waits; a cancelled
+                        // wait that restarts here must not trace it again.
+                        if !self.start_wait_traced {
+                            self.start_wait_traced = true;
+                            warn!(
+                                "Waiting {:?} until genesis start time at {}",
+                                to_wait, start.utc_time
+                            );
+                        }
                         tokio::time::sleep(to_wait).await;
                     }
                     let (slot, time, delay) = self.current_slot(&start).await;

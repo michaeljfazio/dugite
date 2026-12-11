@@ -371,7 +371,7 @@ impl ChainDB {
         // durably drops their stale WAL entries. Make the tail durable FIRST; if
         // that fails the open fails (and the prune does not run).
         immutable.sync_tail()?;
-        let mut open_prune = UnreachablePrune::default();
+        let open_prune: UnreachablePrune;
         if let Some((anchor_slot, anchor_hash, _)) = immutable_tip {
             open_prune = volatile.prune_unreachable_from(&anchor_hash, anchor_slot.0);
             if open_prune.at_or_below_anchor > 0 {
@@ -397,6 +397,20 @@ impl ChainDB {
             // again over what is left; the prune alone only dropped the unreachable
             // blocks from the selection, leaving a tip chosen among them.
             if open_prune.at_or_below_anchor + open_prune.above_anchor > 0 {
+                volatile.reselect_selected_chain();
+            }
+        } else {
+            // An empty ImmutableDB: Haskell's anchor is genesis, so only blocks
+            // that descend from the genesis point are candidates
+            // (`initialChainSelection`, `ChainSel.hs` L158-166, L206). A subtree
+            // a crash left unconnected to genesis is never selected.
+            open_prune = volatile.prune_unreachable_from_genesis();
+            if open_prune.at_or_below_anchor + open_prune.above_anchor > 0 {
+                warn!(
+                    pruned = open_prune.at_or_below_anchor + open_prune.above_anchor,
+                    "VolatileDB: pruned blocks unreachable from genesis \
+                     (crash-recovery validation); they will be re-fetched from peers"
+                );
                 volatile.reselect_selected_chain();
             }
         }
@@ -3610,6 +3624,37 @@ mod tests {
             "the selection is the reachable tip, not the pruned lower-VRF one"
         );
         assert!(!db.has_block(&unreachable.hash));
+    }
+
+    /// An EMPTY ImmutableDB: Haskell's anchor is genesis
+    /// (`initialChainSelection`, `ChainSel.hs` L158-166, L206), so only the
+    /// successors of the genesis point start a candidate. A higher subtree whose
+    /// ancestry never reaches genesis (a crash-left gap) must not be selected
+    /// over a shorter genesis-rooted chain.
+    #[test]
+    fn restart_with_an_empty_immutable_db_selects_only_genesis_rooted_chains() {
+        let dir = tempfile::tempdir().unwrap();
+        let k = 10;
+        let (o1, o2) = (make_hash(0x71), make_hash(0x72));
+        {
+            let mut db =
+                ChainDB::open_with_config(dir.path(), &ImmutableConfig::default(), k).unwrap();
+            build_chain(&mut db, 5); // block 1's parent is the genesis parent
+                                     // Higher subtree, its root's parent never stored.
+            db.add_block(o1, SlotNo(20), BlockNo(20), make_hash(0x70), b"o1".to_vec())
+                .unwrap();
+            db.add_block(o2, SlotNo(21), BlockNo(21), o1, b"o2".to_vec())
+                .unwrap();
+            db.persist().unwrap();
+        }
+        let (db, _warns) = reopen_capturing_unreachable_warns(dir.path(), k);
+        assert_eq!(
+            db.get_tip_info(),
+            Some((SlotNo(5), make_hash(5), BlockNo(5))),
+            "the genesis-rooted chain is selected, not the higher orphan subtree"
+        );
+        assert!(!db.has_block(&o1) && !db.has_block(&o2));
+        assert_eq!(db.open_prune().above_anchor, 2);
     }
 
     /// Control: a persisted volatile block ABOVE the immutable tip whose

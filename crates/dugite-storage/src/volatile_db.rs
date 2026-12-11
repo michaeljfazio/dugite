@@ -1276,10 +1276,39 @@ impl VolatileDB {
         anchor: &Hash32,
         anchor_slot: u64,
     ) -> UnreachablePrune {
+        let reachable = self.descendants_of(&[*anchor]);
+        self.prune_all_but(&reachable, anchor_slot)
+    }
+
+    /// The same prune for an EMPTY ImmutableDB, where Haskell's anchor is genesis
+    /// (`initialChainSelection` takes `AF.anchorToPoint` of
+    /// `ImmutableDB.getTipAnchor`, `ChainSel.hs` L158-166, so only successors of
+    /// the genesis point start a candidate). In dugite the genesis parent is
+    /// `Hash32::ZERO` on a block whose parent is KNOWN: a legacy WAL entry also
+    /// carries ZERO, but only as a stand-in for a parent it never stored
+    /// (`unknown_prev`), and is not a genesis root.
+    pub fn prune_unreachable_from_genesis(&mut self) -> UnreachablePrune {
+        let roots: Vec<Hash32> = self
+            .successors
+            .get(&Hash32::ZERO)
+            .map(|s| {
+                s.iter()
+                    .filter(|h| !self.unknown_prev.contains(*h))
+                    .copied()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut reachable = self.descendants_of(&roots);
+        reachable.extend(roots);
+        // Origin has no slot: nothing is "at or below the anchor".
+        self.prune_all_but(&reachable, 0)
+    }
+
+    /// Every block that descends from one of `seeds` (the seeds excluded).
+    fn descendants_of(&self, seeds: &[Hash32]) -> HashSet<Hash32> {
         use std::collections::VecDeque;
         let mut reachable: HashSet<Hash32> = HashSet::new();
-        let mut queue: VecDeque<Hash32> = VecDeque::new();
-        queue.push_back(*anchor);
+        let mut queue: VecDeque<Hash32> = seeds.iter().copied().collect();
         while let Some(h) = queue.pop_front() {
             if let Some(succs) = self.successors.get(&h) {
                 for s in succs {
@@ -1289,6 +1318,11 @@ impl VolatileDB {
                 }
             }
         }
+        reachable
+    }
+
+    /// Remove every stored block outside `reachable`, counting by `anchor_slot`.
+    fn prune_all_but(&mut self, reachable: &HashSet<Hash32>, anchor_slot: u64) -> UnreachablePrune {
         let mut outcome = UnreachablePrune::default();
         let unreachable: Vec<Hash32> = self
             .blocks
@@ -2310,7 +2344,10 @@ impl VolatileDB {
         };
         let (best_h, cand_h) = (header_of(best)?, header_of(cand)?);
         let era = best_h.protocol_version.era();
-        if era == dugite_primitives::era::Era::Byron {
+        // Neither side may be Byron: a Byron header has no VRF output.
+        if era == dugite_primitives::era::Era::Byron
+            || cand_h.protocol_version.era() == dugite_primitives::era::Era::Byron
+        {
             return None;
         }
         let mut sel = ChainSelection::new();
@@ -4796,6 +4833,29 @@ mod tests {
     }
 
     // ── Restart recovery: the tip among equal-length chains ───────────────────
+
+    /// A Byron header has no VRF output, so the order cannot rank it against a
+    /// Praos one whichever side it is on: the first enumerated candidate stays.
+    /// The Byron side here is the LATER candidate with the lower "VRF" bytes,
+    /// which a check of the incumbent alone would have let win.
+    #[test]
+    fn a_byron_candidate_is_not_ranked_by_vrf() {
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
+        db.add_block(h(0x01), 10, 1, Hash32::ZERO, vec![1]);
+        db.add_block_with_header(
+            h(0x20),
+            20,
+            2,
+            h(0x01),
+            vec![2],
+            praos_hdr(0x20, 0x01, 20, 2, 7, 0, 0x90),
+        );
+        let mut byron = praos_hdr(0x30, 0x01, 21, 2, 8, 0, 0x10);
+        byron.protocol_version = dugite_primitives::block::ProtocolVersion { major: 1, minor: 0 };
+        db.add_block_with_header(h(0x30), 21, 2, h(0x01), vec![3], byron);
+        db.reselect_selected_chain();
+        assert_eq!(db.get_tip(), Some((20, h(0x20), 2)));
+    }
 
     /// A Praos header for the recovery tiebreak. Only the fields `comparePraos`
     /// reads are meaningful.
