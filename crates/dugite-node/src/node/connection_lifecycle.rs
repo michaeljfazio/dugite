@@ -4861,6 +4861,10 @@ impl TxValidator for NoOpTxValidator {
     fn room_version(&self) -> u64 {
         0
     }
+    // No pool, and `room_changed` never resolves: the pair is never consulted.
+    fn room_size(&self) -> (usize, usize) {
+        (0, 0)
+    }
     fn room_changed(&self, _seen: u64) -> dugite_network::BoxFuture<'_, ()> {
         Box::pin(std::future::pending())
     }
@@ -9258,6 +9262,10 @@ mod blockfetch_leftover_tests {
         fn room_version(&self) -> u64 {
             0
         }
+        // No pool, and `room_changed` never resolves: the pair is never consulted.
+        fn room_size(&self) -> (usize, usize) {
+            (0, 0)
+        }
         fn room_changed(&self, _seen: u64) -> dugite_network::BoxFuture<'_, ()> {
             Box::pin(std::future::pending())
         }
@@ -9347,6 +9355,10 @@ mod blockfetch_leftover_tests {
         fn room_version(&self) -> u64 {
             0
         }
+        // No pool, and `room_changed` never resolves: the pair is never consulted.
+        fn room_size(&self) -> (usize, usize) {
+            (0, 0)
+        }
         fn room_changed(&self, _seen: u64) -> dugite_network::BoxFuture<'_, ()> {
             Box::pin(std::future::pending())
         }
@@ -9417,6 +9429,10 @@ mod blockfetch_leftover_tests {
         // No mempool, so no room that changes: a test double never reports "no room".
         fn room_version(&self) -> u64 {
             0
+        }
+        // No pool, and `room_changed` never resolves: the pair is never consulted.
+        fn room_size(&self) -> (usize, usize) {
+            (0, 0)
         }
         fn room_changed(&self, _seen: u64) -> dugite_network::BoxFuture<'_, ()> {
             Box::pin(std::future::pending())

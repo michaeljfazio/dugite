@@ -994,6 +994,10 @@ mod admission_stamp_tests {
         fn room_version(&self) -> u64 {
             0
         }
+        // No pool, and `room_changed` never resolves: the pair is never consulted.
+        fn room_size(&self) -> (usize, usize) {
+            (0, 0)
+        }
         fn room_changed(&self, _seen: u64) -> dugite_network::BoxFuture<'_, ()> {
             Box::pin(std::future::pending())
         }

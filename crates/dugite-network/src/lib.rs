@@ -398,10 +398,9 @@ pub trait TxValidator: Send + Sync + 'static {
 
     /// The pool's (tx count, total bytes), read with [`room_version`](Self::room_version): a
     /// parked submitter judges its tx again only when this differs from what it parked on.
-    /// The default suits a validator with no pool.
-    fn room_size(&self) -> (usize, usize) {
-        (0, 0)
-    }
+    /// Required, with `room_changed`: a validator over a real pool must return the pool's own
+    /// pair, since a constant would park a submitter for good.
+    fn room_size(&self) -> (usize, usize);
 
     /// Resolves once the mempool's room has changed since `seen`. See
     /// [`room_version`](Self::room_version).
