@@ -2250,7 +2250,7 @@ impl VolatileDB {
                                 // genesis" from "the root IS genesis but the ledger
                                 // could not roll back to it", and three live runs
                                 // were spent guessing between exactly those.
-                                root_is_genesis = new_root_prev == Some(Hash32::ZERO),
+                                root_is_genesis = root_prev_is_known_genesis,
                                 allow_genesis_anchor,
                                 "VolatileDB: fork unreachable — no common anchor (Haskell: isReachable = Nothing)"
                             );
