@@ -20,6 +20,7 @@
 #[allow(dead_code)]
 pub(crate) mod connection_lifecycle;
 pub(crate) mod epoch;
+pub(crate) mod forge_clock;
 pub(crate) mod forge_snapshot;
 // #1057: the on-disk marker that makes a restart recover a genesis-divergent node.
 pub(crate) mod ledger_view;
@@ -139,14 +140,39 @@ fn trusted_catchup_enabled() -> bool {
     })
 }
 
-/// The forge ticker's period: one Shelley slot, at most one second. Haskell's
-/// `BlockchainTime` ticks once per slot, from the era's `SlotLength`. It was a
-/// fixed second, which with a sub-second genesis `slotLength` checked only one
-/// slot in several. The ticker is not aligned to slot boundaries, so for a slot
-/// longer than a second a once-per-slot tick could fire up to a whole slot late;
-/// the one-second cap bounds that delay as before.
+/// The run loop's result once it has stopped: the fatal clock error, if that is
+/// what stopped it, becomes the process's error (non-zero exit).
+fn clock_fatal_exit(fatal: Option<forge_clock::SystemClockMovedBack>) -> Result<()> {
+    match fatal {
+        Some(fatal) => Err(anyhow::anyhow!("{fatal}")),
+        None => Ok(()),
+    }
+}
+
+/// The run loop's result when the slot clock stopped it (non-zero exit).
+fn clock_stop_exit(stop: Option<forge_clock::ClockStop>) -> Result<()> {
+    match stop {
+        Some(forge_clock::ClockStop::MovedBack(fatal)) => clock_fatal_exit(Some(fatal)),
+        Some(forge_clock::ClockStop::TaskDied) => Err(anyhow::anyhow!(
+            "the slot clock task ended without a result (it panicked): terminating the node"
+        )),
+        None => Ok(()),
+    }
+}
+
+/// How long the slot clock waits when no system start is configured, so there is
+/// no slot to read: one Shelley slot, at most one second, after which the caller
+/// reads its own clock. This is NOT Haskell's `BackoffDelay`, which applies when
+/// the era history cannot place a known clock (`CurrentSlotUnknown`) and is 60 s
+/// in cardano-node (`forge_clock::BACKOFF_DELAY`).
 fn forge_tick_period(slot_length: Option<dugite_primitives::time::GenesisSlotLength>) -> Duration {
     Duration::from_micros(slot_length.map_or(1_000_000, |s| s.as_micros().min(1_000_000)))
+}
+
+/// Whether `current_slot` is a slot the forger has not yet checked: strictly
+/// after `last_checked`. See [`Node::last_leadership_slot`].
+fn is_new_leadership_slot(last_checked: Option<u64>, current_slot: u64) -> bool {
+    last_checked.is_none_or(|last| current_slot > last)
 }
 
 /// The start-up rule for the Phase-1 survey switch
@@ -1561,6 +1587,18 @@ pub struct Node {
     /// timestamp is unused.
     last_volatile_wal_sync: Instant,
 
+    /// The last slot the forger ran a leadership check for.
+    ///
+    /// Haskell's forging loop (`NodeKernel.forkBlockForging`) is a `Watcher`
+    /// on the current-slot variable (`knownSlotWatcher`, `blockUntilChanged`):
+    /// it runs once per slot CHANGE, and that variable never decreases. A tick
+    /// timer has neither property, so [`Node::try_forge_block_at`] enforces it
+    /// here: at most one leadership check per slot, and none for a slot at or
+    /// before this one. Without it a process stall let the forger re-enter the
+    /// same slot dozens of times and sign several distinct blocks for it with
+    /// one key.
+    last_leadership_slot: Option<u64>,
+
     /// Forge gate: true once any peer has returned a non-Origin MsgIntersectFound.
     ///
     /// Prevents the block producer from forging before ChainSync has established
@@ -1994,11 +2032,26 @@ impl Node {
             .as_ref()
             .map(|g| g.security_param)
             .unwrap_or(dugite_consensus::praos::SECURITY_PARAM);
-        let opened_chain_db = ChainDB::open_with_chunk_size(
+        // Expected genesis hashes for genesis block validation. Config hash
+        // fields take priority (ByronGenesisHash, ShelleyGenesisHash); fall back
+        // to hashes computed from the genesis files themselves.
+        let expected_byron_genesis_hash = args
+            .config
+            .byron_genesis_hash
+            .as_deref()
+            .and_then(|h| dugite_primitives::hash::Hash32::from_hex(h).ok())
+            .or(byron_genesis_file_hash);
+        // The Byron genesis hash is the parent of a Byron chain's epoch-0 EBB, so
+        // with an empty ImmutableDB it is where restart selection roots (Haskell's
+        // anchor is genesis). A Shelley-only chain's null prev hash needs no entry.
+        let genesis_parents: Vec<dugite_primitives::hash::Hash32> =
+            expected_byron_genesis_hash.into_iter().collect();
+        let opened_chain_db = ChainDB::open_with_genesis_parents(
             &args.database_path,
             &args.storage_config.immutable,
             chain_db_k as usize,
             dugite_storage::chain_db::immutable_chunk_size(byron_k),
+            &genesis_parents,
         )?;
 
         // Captured before the `Arc<RwLock<_>>` wrap below, because the ledger-snapshot
@@ -3359,15 +3412,8 @@ impl Node {
             other => other,
         };
 
-        // Determine expected genesis hashes for genesis block validation.
-        // Config hash fields take priority (ByronGenesisHash, ShelleyGenesisHash);
-        // fall back to hashes computed from the genesis files themselves.
-        let expected_byron_genesis_hash = args
-            .config
-            .byron_genesis_hash
-            .as_deref()
-            .and_then(|h| dugite_primitives::hash::Hash32::from_hex(h).ok())
-            .or(byron_genesis_file_hash);
+        // The expected Byron genesis hash is determined above, before the
+        // ChainDB opens (it is the genesis parent of a Byron chain's first block).
         let expected_shelley_genesis_hash = args
             .config
             .shelley_genesis_hash
@@ -3791,6 +3837,7 @@ impl Node {
             mempool_phase2_basis: std::sync::Mutex::new(None),
             phase2_basis_forgotten_by_rollback: std::sync::atomic::AtomicBool::new(false),
             last_volatile_wal_sync: Instant::now(),
+            last_leadership_slot: None,
             peer_intersection_established: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             ingestion_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             volatile_wal_sync_at_tip: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -6509,14 +6556,24 @@ impl Node {
             .take()
             .expect("keepalive_rtt_rx was just set");
 
-        // Forge ticker — fires once per Shelley slot (slot granularity) to
-        // check for block production opportunities.  Only active when the
-        // node is configured as a block producer.
-        let has_block_producer = self.block_producer.is_some();
-        let mut forge_ticker = tokio::time::interval(forge_tick_period(
-            self.shelley_genesis.as_ref().map(|g| g.slot_length),
+        // Slot clock — wakes at each slot boundary (era-aware, exact). Runs on
+        // every node, as Haskell's `hardForkBlockchainTime` does; a block
+        // producer also checks for a leadership opportunity at each wake.
+        let mut clock_fatal: Option<forge_clock::ClockStop> = None;
+        // It is its own task (see `forge_clock::spawn_slot_clock`), so nothing
+        // this loop does can delay it.
+        let mut slot_clock = forge_clock::spawn_slot_clock(forge_clock::ForgeClock::new(
+            self.era_history.clone(),
+            self.shelley_genesis.as_ref().and_then(|g| {
+                chrono::DateTime::parse_from_rfc3339(&g.system_start)
+                    .ok()
+                    .map(|t| dugite_primitives::time::SystemStart {
+                        utc_time: t.with_timezone(&chrono::Utc),
+                    })
+            }),
+            forge_tick_period(self.shelley_genesis.as_ref().map(|g| g.slot_length)),
+            Box::new(chrono::Utc::now),
         ));
-        forge_ticker.tick().await; // skip first immediate tick
 
         // ChainDB maintenance ticker — drives the volatile→immutable copy and
         // chain-fragment anchor advance during live sync (issue: from-genesis
@@ -6608,6 +6665,27 @@ impl Node {
                     // signal and bail before persisting confirmed state.
                     self.flush_pending_phase2(false, None).await;
                     break;
+                }
+
+                // ── Slot clock ──────────────────────────────────────────
+                // The clock itself is its own task (`forge_clock::spawn_slot_clock`,
+                // Haskell's `hardForkBlockchainTime` thread, `forkLinkedThread`):
+                // it wakes, holds a small rewind and detects a large one whatever
+                // this loop is doing, and publishes the slot on a watch channel.
+                // This arm is Haskell's `knownSlotWatcher` (`blockUntilChanged`):
+                // once per CHANGE, with the latest value. A fatal
+                // `SystemClockMovedBack` arrives on the same channel and the node
+                // stops in order (Phase-2 flush, then the snapshot).
+                // Runs on EVERY node; only the leadership check it drives is
+                // producer-only. Second in this `biased` select: an arm placed
+                // after the fetched-block arm is never polled while that queue
+                // always has a block, so a block-apply burst delays the check by
+                // at most the one arm body in progress.
+                changed = slot_clock.slot_rx.changed() => {
+                    if let Some(stop) = self.on_slot_clock_change(changed, &mut slot_clock).await {
+                        clock_fatal = Some(stop);
+                        break;
+                    }
                 }
 
                 // ── Process fetched blocks from BlockFetch workers ───────
@@ -7379,11 +7457,8 @@ impl Node {
                     self.metrics.update_peer_rtt_gauges(&latencies);
                 }
 
-                // ── Forge ticker (block production) ─────────────────────
-                _ = forge_ticker.tick(), if has_block_producer => {
-                    self.try_forge_block().await;
-                }
                 // (Shutdown arm moved to the top of the select — see `biased;` above, #760.)
+                // (The slot clock arm is second, right after it.)
             }
         }
 
@@ -7478,7 +7553,70 @@ impl Node {
                 std::process::exit(1);
             }
         }
-        Ok(())
+        clock_stop_exit(clock_fatal)
+    }
+
+    /// The run loop's slot arm: the slot clock published a change, or its task is
+    /// gone. A gone task is fatal (Phase-2 confirmed first, as for every stop).
+    async fn on_slot_clock_change(
+        &mut self,
+        changed: std::result::Result<(), tokio::sync::watch::error::RecvError>,
+        slot_clock: &mut forge_clock::SlotClock,
+    ) -> Option<forge_clock::ClockStop> {
+        if changed.is_err() {
+            error!("The slot clock task ended without a result: terminating the node");
+            self.flush_pending_phase2(false, None).await;
+            return Some(forge_clock::ClockStop::TaskDied);
+        }
+        let signal = slot_clock.slot_rx.borrow_and_update().clone();
+        let wake = signal.as_wake()?;
+        self.on_clock_wake(wake)
+            .await
+            .map(forge_clock::ClockStop::MovedBack)
+    }
+
+    /// What the run loop does with one result of the slot clock.
+    ///
+    /// A slot: a block producer runs its leadership check for it; any other
+    /// node does nothing more (the clock still ran, so a rewind is seen).
+    /// `SystemClockMovedBack`: Haskell throws it from the blockchain-time
+    /// thread (`HardFork.hs` L150-151) and the rethrow policy shuts the node
+    /// down (`RethrowPolicy.hs` L83-84), for every node, producer or not.
+    /// Shutdown is the orderly one: the deferred Phase-2 window is confirmed
+    /// first, exactly as the shutdown arm does, so the snapshot that follows
+    /// holds only Plutus-confirmed blocks. `Some(fatal)` tells the loop to stop
+    /// and return the error.
+    async fn on_clock_wake(
+        &mut self,
+        wake: std::result::Result<
+            Option<dugite_primitives::time::SlotNo>,
+            forge_clock::SystemClockMovedBack,
+        >,
+    ) -> Option<forge_clock::SystemClockMovedBack> {
+        match wake {
+            Ok(Some(slot)) => {
+                if self.block_producer.is_some() {
+                    self.try_forge_block_at(slot).await;
+                }
+                None
+            }
+            Ok(None) => {
+                if self.block_producer.is_some() {
+                    self.try_forge_block().await;
+                }
+                None
+            }
+            Err(fatal) => {
+                error!(
+                    error = %fatal,
+                    "The system clock moved back beyond the tolerance: terminating the node"
+                );
+                // allow_cancel = false: the flush must complete before the
+                // snapshot (as in the shutdown arm).
+                self.flush_pending_phase2(false, None).await;
+                Some(fatal)
+            }
+        }
     }
 
     /// Whether the sync-time trusted-only establishment clamp should be
@@ -12626,6 +12764,31 @@ impl Node {
             }
         }
 
+        // ── Once per slot ────────────────────────────────────────────────────
+        // Every forge entry passes here. Haskell runs the forge once per slot
+        // CHANGE of a slot variable that never goes backwards; this is that
+        // rule for a caller that can arrive more than once in a slot (a tick
+        // timer after a stall, two ticks inside one slot) or with an older one
+        // (a wall clock stepped back). The slot is recorded before the leadership
+        // check runs, so a slot that exits at one of the steps below is spent, as
+        // in Haskell (`exitEarly` ends that slot's forge). The silent gates ABOVE
+        // (catch-up, peer connectivity) do not spend it, deliberately: no check
+        // ran, and they are dugite preconditions with no Haskell counterpart.
+        if !is_new_leadership_slot(self.last_leadership_slot, current_slot) {
+            drop(ls);
+            // A slot at or before the last checked one: the strict-increase rule that
+            // realises Haskell's "the current slot never decreases". The rewind itself
+            // is reported (and a large one made fatal) by the forge clock.
+            debug!(
+                target: "forge",
+                current_slot,
+                last_checked = ?self.last_leadership_slot,
+                "Forge: slot already checked — skipping",
+            );
+            return;
+        }
+        self.last_leadership_slot = Some(current_slot);
+
         // ── Step 1: TraceStartLeadershipCheck ────────────────────────────────
         // Haskell emits this Info trace at the start of every slot tick,
         // before any early-exit checks (we only suppress it during catch-up
@@ -13581,6 +13744,8 @@ mod byron_pbft_tests;
 #[cfg(test)]
 mod chunk_replay_start_tests;
 #[cfg(test)]
+mod clock_and_genesis_wiring_tests;
+#[cfg(test)]
 mod config_envelope_startup_tests;
 #[cfg(test)]
 mod deferred_phase2_tests;
@@ -13591,11 +13756,15 @@ mod era_shape_tests;
 #[cfg(test)]
 mod era_tag_tests;
 #[cfg(test)]
+mod forge_clock_tests;
+#[cfg(test)]
 mod forge_era_tests;
 #[cfg(test)]
 mod forge_fork_replay_tests;
 #[cfg(test)]
 mod forge_gate_tests;
+#[cfg(test)]
+mod forge_once_per_slot_tests;
 #[cfg(test)]
 mod fork_reselect_tests;
 #[cfg(test)]
