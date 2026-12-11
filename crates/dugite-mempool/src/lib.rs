@@ -563,34 +563,57 @@ impl Mempool {
         )
     }
 
-    /// Re-add a transaction that was in the pool and has just been revalidated (after a
-    /// rollback), charged its full measure as [`add_tx_measured`](Self::add_tx_measured) does
-    /// but WITHOUT the capacity check: revalidation keeps every valid tx, even past a capacity
-    /// that has shrunk (ouroboros-consensus release-5.4.0.1 `Mempool/Impl/Common.hs`
-    /// L108-115); the pool is then simply full until blocks drain it. Every other admission
-    /// rule (duplicates, input conflicts, chain depth) still applies.
-    pub fn readd_revalidated_tx(
+    /// Revalidate the whole pool against a new ledger state, atomically with respect to
+    /// admission: no submission can be admitted while it runs, and the pool goes straight from
+    /// its old set to the revalidated one, never through an empty state.
+    ///
+    /// This is ouroboros-consensus release-5.4.0.1 `implSyncWithLedger`
+    /// (`Mempool/Update.hs` L529-692): the revalidated state is committed under the mempool
+    /// state lock (`withTMVarAnd istate`, L651-681), so no `addTx` interleaves with the
+    /// revalidation it commits, and the capacity is recomputed from the new ledger state in
+    /// the same step (`revalidateTxsFor'`, `Mempool/Impl/Common.hs` L485-515, `isCapacity` at
+    /// L512). Haskell revalidates off the lock first and re-applies under it only the txs
+    /// added meanwhile; dugite holds both admission locks for the whole pass, which admits the
+    /// same interleavings (none) at the cost of a longer hold.
+    ///
+    /// Every valid tx is kept, whatever the capacity: a shrunken capacity evicts nothing, the
+    /// pool is then over it and treated as full until blocks drain it
+    /// (`Mempool/Impl/Common.hs` L108-115). The capacity is therefore never exceeded by a NEW
+    /// admission, only by what the revalidated old set itself brings. Invalid txs are removed
+    /// in FIFO order (with their in-pool descendants), and kept txs keep their place and their
+    /// measure: a valid tx resolves the same reference inputs to the same outputs.
+    ///
+    /// `capacity_from` recomputes the capacity from these parameters inside the same critical
+    /// section. Returns the hashes `is_valid` rejected.
+    pub fn revalidate_atomically<F>(
         &self,
-        tx_hash: TransactionHash,
-        tx: Transaction,
-        size_bytes: usize,
-        ref_scripts_bytes: u64,
-    ) -> Result<MempoolAddResult, MempoolError> {
-        let fee = tx.body.fee;
-        let (ex_mem, ex_steps) = capacity::tx_total_ex_units(&tx);
-        let measure_bytes = capacity::tx_in_block_size(&tx, size_bytes as u64);
+        capacity_from: Option<(
+            &dugite_primitives::protocol_params::ProtocolParameters,
+            dugite_primitives::era::Era,
+        )>,
+        mut is_valid: F,
+    ) -> Vec<TransactionHash>
+    where
+        F: FnMut(&Transaction) -> bool,
+    {
+        // The order every remote admission takes them in (`add_tx_admit`), so no deadlock.
+        let _remote_guard = self.remote_fifo.lock();
         let _all_guard = self.all_fifo.lock();
-        self.add_tx_inner(
-            tx_hash,
-            tx,
-            size_bytes,
-            usize::try_from(measure_bytes).unwrap_or(usize::MAX),
-            fee,
-            ex_mem,
-            ex_steps,
-            usize::try_from(ref_scripts_bytes).unwrap_or(usize::MAX),
-            false,
-        )
+        if let Some((pp, era)) = capacity_from {
+            self.update_capacity_from_params(pp, era);
+        }
+        let mut removed = Vec::new();
+        for hash in self.tx_hashes_ordered() {
+            // Cloned so no map shard stays locked while the (expensive) check runs.
+            let Some(tx) = self.txs.get(&hash).map(|entry| entry.tx.clone()) else {
+                continue; // removed already, as the descendant of an invalid tx
+            };
+            if !is_valid(&tx) {
+                self.remove_tx_with_reason(&hash, MempoolRemoveReason::Evicted);
+                removed.push(hash);
+            }
+        }
+        removed
     }
 
     /// Inner admission logic (called under fairness locks)
@@ -3270,20 +3293,22 @@ mod tests {
     }
 
     /// Revalidation keeps every valid tx past a capacity that has shrunk (ouroboros-consensus
-    /// release-5.4.0.1 `Mempool/Impl/Common.hs` L108-115): the rollback re-add takes all of them,
-    /// and the pool is then full for ordinary admission.
+    /// release-5.4.0.1 `Mempool/Impl/Common.hs` L108-115), and the pool is then full for
+    /// ordinary admission.
     #[test]
-    fn a_revalidated_tx_is_re_added_past_the_capacity() {
+    fn revalidation_keeps_every_valid_tx_past_a_shrunken_capacity() {
         let mempool = Mempool::new(MempoolConfig {
-            max_transactions: 2,
-            max_bytes: 300,
+            max_bytes: 400,
             ..default_config()
         });
         for i in 1..=3u8 {
             mempool
-                .readd_revalidated_tx(Hash32::from_bytes([i; 32]), make_dummy_tx(), 100, 0)
-                .expect("a revalidated tx is kept whatever the capacity");
+                .add_tx(Hash32::from_bytes([i; 32]), make_dummy_tx(), 100)
+                .expect("fits");
         }
+        mempool.config.write().max_bytes = 210;
+        let removed = mempool.revalidate_atomically(None, |_| true);
+        assert!(removed.is_empty());
         assert_eq!(mempool.len(), 3);
         assert_eq!(mempool.measured_bytes(), 3 * 104);
         let result = mempool.add_tx(Hash32::from_bytes([4u8; 32]), make_dummy_tx(), 1);
@@ -3291,6 +3316,94 @@ mod tests {
             matches!(result, Err(MempoolError::Full { .. })),
             "{result:?}"
         );
+    }
+
+    /// A submission racing a revalidation is never admitted into an emptied pool. The pool is
+    /// over its shrunken capacity (3 txs, room for 2); a local and a remote submission arrive
+    /// while the revalidation runs. They wait for it, then are refused: the pool never passes
+    /// max(revalidated set, capacity) and is never observed empty. Non-atomically (drain, then
+    /// re-add) both are admitted into the empty pool and the re-add takes it to 5.
+    #[test]
+    fn a_submission_racing_revalidation_is_refused_and_never_sees_an_empty_pool() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let mempool = Arc::new(Mempool::new(MempoolConfig {
+            max_bytes: 400,
+            ..default_config()
+        }));
+        let old: Vec<TransactionHash> = (1..=3u8)
+            .map(|i| {
+                let hash = Hash32::from_bytes([i; 32]);
+                mempool.add_tx(hash, make_dummy_tx(), 100).expect("fits");
+                hash
+            })
+            .collect();
+        mempool.config.write().max_bytes = 210;
+        let capacity_txs = 2usize;
+
+        // The racers submit only once the revalidation is under way.
+        let go = Arc::new(std::sync::Barrier::new(3));
+        let (done_tx, done_rx) =
+            mpsc::channel::<(TxOrigin, Result<MempoolAddResult, MempoolError>)>();
+        let racers: Vec<_> = [(TxOrigin::Local, 7u8), (TxOrigin::Remote, 8u8)]
+            .into_iter()
+            .map(|(origin, n)| {
+                let mempool = mempool.clone();
+                let go = go.clone();
+                let done = done_tx.clone();
+                std::thread::spawn(move || {
+                    go.wait();
+                    let tx = make_dummy_tx();
+                    let result =
+                        mempool.add_tx_measured(Hash32::from_bytes([n; 32]), tx, 100, 0, origin);
+                    done.send((origin, result)).unwrap();
+                })
+            })
+            .collect();
+
+        let mut seen_during_revalidation = Vec::new();
+        let mut finished_during_revalidation = Vec::new();
+        let removed = mempool.revalidate_atomically(None, |_tx| {
+            if seen_during_revalidation.is_empty() {
+                go.wait();
+                // Give the racers every chance to be admitted: wait for both to finish, or
+                // for long enough that they are evidently blocked.
+                for _ in 0..2 {
+                    if let Ok(r) = done_rx.recv_timeout(Duration::from_millis(500)) {
+                        finished_during_revalidation.push(r);
+                    }
+                }
+            }
+            seen_during_revalidation.push(mempool.len());
+            true
+        });
+        for r in racers {
+            r.join().unwrap();
+        }
+        let mut results = finished_during_revalidation;
+        while let Ok(r) = done_rx.try_recv() {
+            results.push(r);
+        }
+
+        assert!(removed.is_empty());
+        assert!(
+            seen_during_revalidation.iter().all(|&n| n >= old.len()),
+            "the pool was observed below its old set mid-revalidation: {seen_during_revalidation:?}"
+        );
+        assert_eq!(results.len(), 2);
+        for (origin, result) in &results {
+            assert!(
+                matches!(result, Err(MempoolError::Full { .. })),
+                "{origin:?} was admitted during revalidation: {result:?}"
+            );
+        }
+        assert!(
+            mempool.len() <= old.len().max(capacity_txs),
+            "{}",
+            mempool.len()
+        );
+        assert_eq!(mempool.tx_hashes_ordered(), old);
     }
 
     /// The count bound refuses the same way: no eviction, whatever the fee.
