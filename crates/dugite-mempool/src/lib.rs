@@ -585,7 +585,6 @@ impl Mempool {
             ex_units_mem,
             ex_units_steps,
             ref_scripts_bytes,
-            true,
         )
     }
 
@@ -671,7 +670,6 @@ impl Mempool {
         ex_units_mem: u64,
         ex_units_steps: u64,
         ref_scripts_bytes: usize,
-        check_capacity: bool,
     ) -> Result<MempoolAddResult, MempoolError> {
         // Check if already exists (idempotent re-submission is silently accepted)
         if self.txs.contains_key(&tx_hash) {
@@ -702,17 +700,12 @@ impl Mempool {
 
         // A tx that does not fit is refused; admission never evicts (`pureTryAddTx`,
         // ouroboros-consensus release-5.4.0.1 `Mempool/Update.hs` L423-425).
-        if let Some((dimension, max)) = check_capacity
-            .then(|| {
-                self.exceeds_capacity(
-                    measure_bytes,
-                    ex_units_mem,
-                    ex_units_steps,
-                    ref_scripts_bytes,
-                )
-            })
-            .flatten()
-        {
+        if let Some((dimension, max)) = self.exceeds_capacity(
+            measure_bytes,
+            ex_units_mem,
+            ex_units_steps,
+            ref_scripts_bytes,
+        ) {
             debug!(
                 hash = %tx_hash.to_hex(),
                 %dimension,
@@ -733,7 +726,7 @@ impl Mempool {
             (cfg.max_transactions, cfg.max_bytes)
         };
         let count = self.tx_count.fetch_add(1, Ordering::Relaxed);
-        if check_capacity && count >= cfg_max_txs {
+        if count >= cfg_max_txs {
             self.tx_count.fetch_sub(1, Ordering::Relaxed);
             warn!(max = cfg_max_txs, "Mempool: full, rejecting tx");
             return Err(MempoolError::Full {
@@ -745,7 +738,7 @@ impl Mempool {
         // `msNumBytes` of the pool before this tx plus its `txInBlockSize`: the same sum
         // `exceeds_capacity` checks, re-checked with the count slot reserved.
         let total = self.total_measure_bytes.load(Ordering::Relaxed);
-        if check_capacity && total.saturating_add(measure_bytes) > cfg_max_bytes {
+        if total.saturating_add(measure_bytes) > cfg_max_bytes {
             self.tx_count.fetch_sub(1, Ordering::Relaxed);
             warn!(
                 measure_bytes,
