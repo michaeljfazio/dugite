@@ -238,8 +238,8 @@ pub(crate) fn admit_n2n_tx(
     // indefinite-length (`9f .. ff`) or non-minimal-head (`98 04`, `99 00 04`, ...) framing of
     // a tx whose `sizeTxF` is exactly `maxTxSize` is up to `maxTxSize + 9` wire bytes and is
     // admitted. A wire-length bound here refused those on N2N while N2C admitted them. So
-    // N2N relies on the same post-decode `MaxTxSizeUTxO` check, inside the admission turn,
-    // as N2C does.
+    // N2N relies on the same post-decode `MaxTxSizeUTxO` check as N2C: `measure_phase1`, run
+    // by `validate_tx_for_mempool` below, ahead of `add_tx_measured`.
 
     // Run full Phase-1 + Phase-2 validation (including IsValid
     // tag check) before mempool admission.  This mirrors

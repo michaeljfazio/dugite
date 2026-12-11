@@ -72,8 +72,12 @@ impl TxSubmissionState {
 /// Haskell's driver (`Ouroboros/Network/Driver/Limits.hs` L129-140 and `runDecoderWithLimit`,
 /// L281-330, at ouroboros-network-2.0.0.0) counts the bytes the decoder consumes for one message
 /// and throws `ExceededSizeLimit` when they exceed the state's limit (a message of exactly the
-/// limit is accepted). The exception ends the mini-protocol and with it the connection: a
-/// protocol error, never a silent drop. A tx over `maxTxSize` has no wire bound of its own on
+/// limit is accepted). The exception is a protocol error, never a silent drop. Here the
+/// refusal is `ProtocolError::BoundsExceeded`: on the SERVER (inbound) side the node's
+/// supervisor cancels the connection and aborts the mux, as `ExceededSizeLimit` does in
+/// Haskell. On the CLIENT (outbound) side it currently only ends the TxSubmission2 client
+/// task, which logs it and stops; ChainSync and BlockFetch carry on (that supervision gap
+/// covers every client error and is outside this check). A tx over `maxTxSize` has no wire bound of its own on
 /// TxSubmission2 (V1 `Inbound/V1.hs` L314 hands txs to `mempoolAddTxs`; V2 `Inbound/V2.hs`
 /// L385-392 compares each tx with the size its peer advertised): this per-message limit is the
 /// only byte bound ahead of decoding, and the mempool's `MaxTxSizeUTxO` is the tx-size check.

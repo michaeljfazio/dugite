@@ -866,8 +866,8 @@ async fn n2n_admits_an_indefinite_length_tx_whose_size_tx_f_is_exactly_max_tx_si
 }
 
 /// Every outer-array head the ledger's decoder takes for the same tx (`decodeListLenOrIndef`
-/// takes any head width) is admitted over N2N when its `sizeTxF` is exactly `maxTxSize`, if
-/// dugite's decoder takes it; a form dugite's decoder refuses is reported, not admitted.
+/// takes any head width) is admitted over N2N when its `sizeTxF` is exactly `maxTxSize`;
+/// dugite's decoder takes every one of them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn n2n_admits_a_non_minimal_outer_head_whose_size_tx_f_is_exactly_max_tx_size() {
     let (f, exact, max) = exact_max_size_tx();
@@ -879,11 +879,10 @@ async fn n2n_admits_a_non_minimal_outer_head_whose_size_tx_f_is_exactly_max_tx_s
     ];
     for (name, head, head_len) in forms {
         let tx = reframe(&exact, &head, &[]);
-        let decodes = dugite_serialization::decode_transaction(CONWAY, &tx).is_ok();
-        eprintln!("outer head {name}: dugite decoder accepts = {decodes}");
-        if !decodes {
-            continue;
-        }
+        assert!(
+            dugite_serialization::decode_transaction(CONWAY, &tx).is_ok(),
+            "outer head {name}: Haskell's decodeListLenOrIndef accepts it, so dugite's decoder must"
+        );
         let f2 = {
             let (f2, _, _) = exact_max_size_tx();
             f2
