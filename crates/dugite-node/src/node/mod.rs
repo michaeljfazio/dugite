@@ -2021,11 +2021,26 @@ impl Node {
             .as_ref()
             .map(|g| g.security_param)
             .unwrap_or(dugite_consensus::praos::SECURITY_PARAM);
-        let opened_chain_db = ChainDB::open_with_chunk_size(
+        // Expected genesis hashes for genesis block validation. Config hash
+        // fields take priority (ByronGenesisHash, ShelleyGenesisHash); fall back
+        // to hashes computed from the genesis files themselves.
+        let expected_byron_genesis_hash = args
+            .config
+            .byron_genesis_hash
+            .as_deref()
+            .and_then(|h| dugite_primitives::hash::Hash32::from_hex(h).ok())
+            .or(byron_genesis_file_hash);
+        // The Byron genesis hash is the parent of a Byron chain's epoch-0 EBB, so
+        // with an empty ImmutableDB it is where restart selection roots (Haskell's
+        // anchor is genesis). A Shelley-only chain's null prev hash needs no entry.
+        let genesis_parents: Vec<dugite_primitives::hash::Hash32> =
+            expected_byron_genesis_hash.into_iter().collect();
+        let opened_chain_db = ChainDB::open_with_genesis_parents(
             &args.database_path,
             &args.storage_config.immutable,
             chain_db_k as usize,
             dugite_storage::chain_db::immutable_chunk_size(byron_k),
+            &genesis_parents,
         )?;
 
         // Captured before the `Arc<RwLock<_>>` wrap below, because the ledger-snapshot
@@ -3385,15 +3400,8 @@ impl Node {
             other => other,
         };
 
-        // Determine expected genesis hashes for genesis block validation.
-        // Config hash fields take priority (ByronGenesisHash, ShelleyGenesisHash);
-        // fall back to hashes computed from the genesis files themselves.
-        let expected_byron_genesis_hash = args
-            .config
-            .byron_genesis_hash
-            .as_deref()
-            .and_then(|h| dugite_primitives::hash::Hash32::from_hex(h).ok())
-            .or(byron_genesis_file_hash);
+        // The expected Byron genesis hash is determined above, before the
+        // ChainDB opens (it is the genesis parent of a Byron chain's first block).
         let expected_shelley_genesis_hash = args
             .config
             .shelley_genesis_hash

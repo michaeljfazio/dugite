@@ -300,6 +300,21 @@ impl ChainDB {
         k: usize,
         chunk_size: u64,
     ) -> Result<Self, ChainDBError> {
+        Self::open_with_genesis_parents(db_path, config, k, chunk_size, &[])
+    }
+
+    /// As [`Self::open_with_chunk_size`], naming the parent hashes (besides the
+    /// Shelley null prev hash, `Hash32::ZERO`) that mean "follows genesis": the
+    /// Byron genesis hash a Byron chain's epoch-0 EBB carries. With an empty
+    /// ImmutableDB, only blocks descending from a genesis parent are candidates
+    /// of the restart selection.
+    pub fn open_with_genesis_parents(
+        db_path: &Path,
+        config: &ImmutableConfig,
+        k: usize,
+        chunk_size: u64,
+        genesis_parents: &[Hash32],
+    ) -> Result<Self, ChainDBError> {
         debug!(path = %db_path.display(), k, index_type = ?config.index_type, "Opening ChainDB");
         std::fs::create_dir_all(db_path)?;
 
@@ -402,16 +417,17 @@ impl ChainDB {
         } else {
             // An empty ImmutableDB: Haskell's anchor is genesis, so only blocks
             // that descend from the genesis point are candidates
-            // (`initialChainSelection`, `ChainSel.hs` L158-166, L206). A subtree
-            // a crash left unconnected to genesis is never selected.
-            open_prune = volatile.prune_unreachable_from_genesis();
-            if open_prune.at_or_below_anchor + open_prune.above_anchor > 0 {
+            // (`initialChainSelection`, `ChainSel.hs` L158-166, L206). It only
+            // SELECTS: nothing is deleted, and a subtree a crash left unconnected
+            // to genesis stays stored (Haskell's VolatileDB drops blocks only by
+            // slot, `garbageCollect`, once the ImmutableDB has passed them).
+            open_prune = UnreachablePrune::default();
+            volatile.set_genesis_anchor(genesis_parents.to_vec(), true);
+            if volatile.genesis_anchor_has_no_root() {
                 warn!(
-                    pruned = open_prune.at_or_below_anchor + open_prune.above_anchor,
-                    "VolatileDB: pruned blocks unreachable from genesis \
-                     (crash-recovery validation); they will be re-fetched from peers"
+                    "VolatileDB holds blocks but none follows genesis: no genesis \
+                     parent is configured for this chain, so none can be selected"
                 );
-                volatile.reselect_selected_chain();
             }
         }
 
@@ -679,6 +695,7 @@ impl ChainDB {
             self.immutable
                 .append_block(slot.0, block_no.0, hash, cbor, is_ebb)?;
             self.immutable_tip = Some((slot, *hash, block_no));
+            self.volatile.clear_genesis_anchor();
         }
         Ok(())
     }
@@ -1520,6 +1537,7 @@ impl ChainDB {
         // Update immutable tip and last-flushed tracking.
         if let Some((slot, hash, block_no, _)) = to_finalize.last() {
             self.immutable_tip = Some((SlotNo(*slot), *hash, BlockNo(*block_no)));
+            self.volatile.clear_genesis_anchor();
             self.last_flushed_block_no = *block_no;
         }
 
@@ -1621,6 +1639,7 @@ impl ChainDB {
 
         if let Some((slot, hash, block_no, _)) = to_finalize.last() {
             self.immutable_tip = Some((SlotNo(*slot), *hash, BlockNo(*block_no)));
+            self.volatile.clear_genesis_anchor();
             self.last_flushed_block_no = *block_no;
         }
 
@@ -3626,11 +3645,113 @@ mod tests {
         assert!(!db.has_block(&unreachable.hash));
     }
 
+    /// The first five blocks of preprod's ImmutableDB chunk 00000 (the epoch-0
+    /// EBB and four main blocks), as `(hash, cbor)`. See
+    /// `tests/fixtures/preprod_chunk0/README.md`.
+    fn preprod_chunk0() -> Vec<(Hash32, Vec<u8>)> {
+        let text = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/preprod_chunk0/blocks.txt"
+        ))
+        .expect("preprod chunk 0 fixture");
+        text.lines()
+            .map(|l| {
+                let (h, c) = l.split_once(' ').expect("hash and cbor");
+                let cbor: Vec<u8> = (0..c.len())
+                    .step_by(2)
+                    .map(|i| u8::from_str_radix(&c[i..i + 2], 16).expect("hex"))
+                    .collect();
+                (Hash32::from_hex(h).expect("hash"), cbor)
+            })
+            .collect()
+    }
+
+    /// Store `blocks` (decoded through the real decoder for their parent, slot
+    /// and height) in a fresh ChainDB, with `k` large enough that none is
+    /// flushed, and close it.
+    fn store_decoded(dir: &Path, k: usize, blocks: &[(Hash32, Vec<u8>)]) -> Vec<(Hash32, Hash32)> {
+        let mut db = ChainDB::open_with_config(dir, &ImmutableConfig::default(), k).unwrap();
+        let mut out = Vec::new();
+        for (hash, cbor) in blocks {
+            let b = dugite_serialization::decode_block_minimal(cbor).expect("real block decodes");
+            assert_eq!(b.header.header_hash, *hash, "the decoder derives the hash");
+            db.add_block(
+                *hash,
+                b.header.slot,
+                b.header.block_number,
+                b.header.prev_hash,
+                cbor.clone(),
+            )
+            .unwrap();
+            out.push((*hash, b.header.prev_hash));
+        }
+        db.persist().unwrap();
+        out
+    }
+
+    /// Preprod's Byron genesis hash, the parent of its epoch-0 EBB.
+    const PREPROD_BYRON_GENESIS_HASH: &str =
+        "d4b8de7a11d929a323373cbab6c1a9bdc931beffff11db111cf9d57356ee1937";
+
+    /// A real Byron chain start. The first stored block is the epoch-0 EBB, whose
+    /// parent is the BYRON GENESIS HASH (Haskell: `GenesisHash`,
+    /// `byronHeaderPrevHash`), not `Hash32::ZERO`; the first main block's parent
+    /// is the EBB. With an empty ImmutableDB the chain roots at the configured
+    /// genesis parent, is selected whole, and nothing is deleted.
+    #[test]
+    fn a_real_byron_chain_start_is_selected_from_an_empty_immutable_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocks = preprod_chunk0();
+        let links = store_decoded(dir.path(), 10, &blocks);
+        let genesis = Hash32::from_hex(PREPROD_BYRON_GENESIS_HASH).unwrap();
+        assert_eq!(
+            links[0].1, genesis,
+            "the EBB's parent is the Byron genesis hash"
+        );
+        assert_eq!(
+            links[1].1, links[0].0,
+            "the first main block's parent is the EBB"
+        );
+
+        let db = ChainDB::open_with_genesis_parents(
+            dir.path(),
+            &ImmutableConfig::default(),
+            10,
+            immutable_chunk_size(10),
+            &[genesis],
+        )
+        .unwrap();
+        let (tip_hash, _) = *links.last().unwrap();
+        assert_eq!(db.get_tip_info().map(|t| t.1), Some(tip_hash));
+        for (h, _) in &links {
+            assert!(db.has_block(h), "nothing is deleted");
+        }
+        assert_eq!(
+            db.open_prune().above_anchor + db.open_prune().at_or_below_anchor,
+            0
+        );
+    }
+
+    /// The same chain with no genesis parent configured: it cannot be rooted, so
+    /// nothing is selected, but nothing is deleted either (Haskell's initial
+    /// chain selection only selects).
+    #[test]
+    fn a_byron_chain_without_a_configured_genesis_parent_is_kept_but_not_selected() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocks = preprod_chunk0();
+        let links = store_decoded(dir.path(), 10, &blocks);
+        let db = ChainDB::open_with_config(dir.path(), &ImmutableConfig::default(), 10).unwrap();
+        assert_eq!(db.get_tip_info(), None);
+        for (h, _) in &links {
+            assert!(db.has_block(h), "nothing is deleted");
+        }
+    }
+
     /// An EMPTY ImmutableDB: Haskell's anchor is genesis
     /// (`initialChainSelection`, `ChainSel.hs` L158-166, L206), so only the
     /// successors of the genesis point start a candidate. A higher subtree whose
     /// ancestry never reaches genesis (a crash-left gap) must not be selected
-    /// over a shorter genesis-rooted chain.
+    /// over a shorter genesis-rooted chain, and it is not deleted.
     #[test]
     fn restart_with_an_empty_immutable_db_selects_only_genesis_rooted_chains() {
         let dir = tempfile::tempdir().unwrap();
@@ -3653,8 +3774,11 @@ mod tests {
             Some((SlotNo(5), make_hash(5), BlockNo(5))),
             "the genesis-rooted chain is selected, not the higher orphan subtree"
         );
-        assert!(!db.has_block(&o1) && !db.has_block(&o2));
-        assert_eq!(db.open_prune().above_anchor, 2);
+        assert!(
+            db.has_block(&o1) && db.has_block(&o2),
+            "initial chain selection only selects: the orphan subtree stays stored"
+        );
+        assert_eq!(db.open_prune().above_anchor, 0, "no prune ran");
     }
 
     /// Control: a persisted volatile block ABOVE the immutable tip whose

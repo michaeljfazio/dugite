@@ -642,6 +642,21 @@ pub struct VolatileDB {
     /// authorise a full-volatile rollback for a fork that does not root at genesis.
     /// Empty on any database written by this version.
     unknown_prev: HashSet<Hash32>,
+    /// Parent hashes, besides `Hash32::ZERO`, that mean "this block follows
+    /// genesis": a Byron chain's first block (the epoch-0 EBB) carries the BYRON
+    /// GENESIS HASH as its `prev_hash`. Haskell maps that to `GenesisHash`
+    /// (`byronHeaderPrevHash`: `fromByronPrevHash`, `Byron/Ledger/Block.hs`
+    /// L241-246, where the abstract header has no previous block); a Shelley-only
+    /// chain's null prev hash reads as `ZERO`. Set once at open from the node's
+    /// configuration; see [`Self::is_genesis_parent`].
+    genesis_parents: Vec<Hash32>,
+    /// The ImmutableDB is empty, so Haskell's anchor is genesis and only blocks
+    /// that descend from the genesis point are chain-selection candidates
+    /// (`initialChainSelection`: `Paths.maximalCandidates succsOf .. (anchorToPoint
+    /// i)` with `i = ImmutableDB.getTipAnchor`, `ChainSel.hs` L158-166, L206).
+    /// Nothing is deleted: a block that does not descend from genesis stays
+    /// stored, as Haskell's VolatileDB keeps it until garbage collection by slot.
+    genesis_anchored: bool,
     /// Tip of the selected chain: (slot, hash, block_no).
     tip: Option<(u64, Hash32, u64)>,
     wal: Option<WalWriter>,
@@ -681,6 +696,8 @@ impl VolatileDB {
             successors: HashMap::new(),
             leaves: HashSet::new(),
             unknown_prev: HashSet::new(),
+            genesis_parents: Vec::new(),
+            genesis_anchored: false,
             tip: None,
             wal: None,
             wal_size_floor: 0,
@@ -714,6 +731,8 @@ impl VolatileDB {
             successors: HashMap::new(),
             leaves: HashSet::new(),
             unknown_prev: HashSet::new(),
+            genesis_parents: Vec::new(),
+            genesis_anchored: false,
             tip: None,
             wal: None,
             wal_size_floor: 0,
@@ -1278,30 +1297,6 @@ impl VolatileDB {
     ) -> UnreachablePrune {
         let reachable = self.descendants_of(&[*anchor]);
         self.prune_all_but(&reachable, anchor_slot)
-    }
-
-    /// The same prune for an EMPTY ImmutableDB, where Haskell's anchor is genesis
-    /// (`initialChainSelection` takes `AF.anchorToPoint` of
-    /// `ImmutableDB.getTipAnchor`, `ChainSel.hs` L158-166, so only successors of
-    /// the genesis point start a candidate). In dugite the genesis parent is
-    /// `Hash32::ZERO` on a block whose parent is KNOWN: a legacy WAL entry also
-    /// carries ZERO, but only as a stand-in for a parent it never stored
-    /// (`unknown_prev`), and is not a genesis root.
-    pub fn prune_unreachable_from_genesis(&mut self) -> UnreachablePrune {
-        let roots: Vec<Hash32> = self
-            .successors
-            .get(&Hash32::ZERO)
-            .map(|s| {
-                s.iter()
-                    .filter(|h| !self.unknown_prev.contains(*h))
-                    .copied()
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut reachable = self.descendants_of(&roots);
-        reachable.extend(roots);
-        // Origin has no slot: nothing is "at or below the anchor".
-        self.prune_all_but(&reachable, 0)
     }
 
     /// Every block that descends from one of `seeds` (the seeds excluded).
@@ -2185,8 +2180,8 @@ impl VolatileDB {
                 // authorising a full-volatile rollback for a fork that does not.
                 let root_prev_is_known_genesis = new_chain
                     .first()
-                    .is_some_and(|h| !self.unknown_prev.contains(h))
-                    && new_root_prev == Some(Hash32::ZERO);
+                    .zip(new_root_prev)
+                    .is_some_and(|(root, prev)| self.is_genesis_parent(root, &prev));
                 if allow_genesis_anchor && root_prev_is_known_genesis {
                     let rollback: Vec<Hash32> = self.selected_chain.iter().rev().copied().collect();
                     let apply: Vec<Hash32> = new_chain.clone();
@@ -2362,6 +2357,48 @@ impl VolatileDB {
         Some(sel.prefer_chain_with_headers(&cand_tip, &best_h, &cand_h, era, u64::MAX))
     }
 
+    /// Whether a block whose recorded parent is `prev` follows GENESIS: the one
+    /// place that decides it, for restart selection and for `switch_chain`'s
+    /// genesis anchor.
+    ///
+    /// True for a KNOWN parent that is `Hash32::ZERO` (a Shelley-only chain: the
+    /// null previous hash) or one of the configured genesis parents (a Byron
+    /// chain: the Byron genesis hash on the epoch-0 EBB). A legacy WAL entry
+    /// carries `ZERO` only as a stand-in for a parent it never stored
+    /// (`unknown_prev`), and is never a genesis root.
+    pub fn is_genesis_parent(&self, block: &Hash32, prev: &Hash32) -> bool {
+        !self.unknown_prev.contains(block)
+            && (*prev == Hash32::ZERO || self.genesis_parents.contains(prev))
+    }
+
+    /// Declare the genesis parents of this chain (see [`Self::is_genesis_parent`])
+    /// and whether the ImmutableDB is empty, which anchors selection at genesis.
+    /// Re-selects, so the declaration takes effect on what is already stored.
+    pub fn set_genesis_anchor(&mut self, genesis_parents: Vec<Hash32>, immutable_is_empty: bool) {
+        self.genesis_parents = genesis_parents;
+        self.genesis_anchored = immutable_is_empty;
+        if !self.blocks.is_empty() {
+            self.rebuild_selected_chain();
+        }
+    }
+
+    /// The ImmutableDB now holds blocks: the anchor is no longer genesis.
+    pub fn clear_genesis_anchor(&mut self) {
+        self.genesis_anchored = false;
+    }
+
+    /// Whether stored blocks exist but none is a candidate root under the
+    /// genesis anchor (a configuration that names no genesis parent for a chain
+    /// that starts with one).
+    pub fn genesis_anchor_has_no_root(&self) -> bool {
+        self.genesis_anchored
+            && !self.blocks.is_empty()
+            && !self
+                .blocks
+                .iter()
+                .any(|(h, b)| self.is_genesis_parent(h, &b.prev_hash))
+    }
+
     /// Re-derive the selected chain from the blocks now stored.
     ///
     /// `VolatileDB::open` selects before `ChainDB::open` prunes the blocks that
@@ -2392,10 +2429,20 @@ impl VolatileDB {
     /// Scanning in enumeration order and replacing only for a strictly better
     /// candidate is the head of that stable sort.
     fn rebuild_selected_chain(&mut self) {
+        // Roots: the successors of the anchor. With an empty ImmutableDB the
+        // anchor is genesis, so only genesis-parented blocks start a candidate;
+        // otherwise a root is a block whose parent is not stored (after the
+        // open-time prune, the children of the immutable tip).
         let mut roots: Vec<Hash32> = self
             .blocks
             .iter()
-            .filter(|(_, b)| !self.blocks.contains_key(&b.prev_hash))
+            .filter(|(h, b)| {
+                if self.genesis_anchored {
+                    self.is_genesis_parent(h, &b.prev_hash)
+                } else {
+                    !self.blocks.contains_key(&b.prev_hash)
+                }
+            })
             .map(|(h, _)| *h)
             .collect();
         roots.sort();
@@ -3959,6 +4006,63 @@ mod tests {
             "apply the peer's entire chain, oldest first"
         );
         assert_eq!(db.get_tip(), Some((350, h(12), 22)));
+    }
+
+    /// A Byron chain starts with the epoch-0 EBB, whose parent is the BYRON
+    /// GENESIS HASH (Haskell `GenesisHash`), and the first main block's parent is
+    /// the EBB. With that hash configured as a genesis parent the fork anchors at
+    /// genesis exactly as a Shelley null-prev fork does.
+    #[test]
+    fn switch_chain_genesis_anchor_accepts_a_byron_ebb_first_chain() {
+        let byron_genesis = h(0xB0);
+        let build = |configured: bool| {
+            let mut db = VolatileDB::new(Durability::NoImmutableStore);
+            if configured {
+                db.set_genesis_anchor(vec![byron_genesis], false);
+            }
+            // Ours: EBB then one main block.
+            db.add_block(h(1), 100, 0, byron_genesis, b"ebb".to_vec());
+            db.add_block(h(2), 120, 1, h(1), b"main1".to_vec());
+            // A competing chain from its own EBB, longer.
+            db.add_block(h(10), 100, 0, byron_genesis, b"ebb2".to_vec());
+            db.add_block(h(11), 130, 1, h(10), b"t1".to_vec());
+            db.add_block(h(12), 150, 2, h(11), b"t2".to_vec());
+            db
+        };
+        let mut db = build(true);
+        let plan = db
+            .switch_chain(&h(12), None, u64::MAX, true)
+            .expect("a Byron chain rooted at the configured genesis hash anchors at genesis");
+        assert_eq!(plan.intersection, Hash32::ZERO);
+        assert_eq!(plan.apply, vec![h(10), h(11), h(12)]);
+
+        // Not configured: the Byron genesis hash is an unknown parent, as before.
+        let mut db = build(false);
+        assert!(db.switch_chain(&h(12), None, u64::MAX, true).is_none());
+    }
+
+    /// The one genesis-parent rule: a KNOWN `ZERO` or a configured genesis hash;
+    /// never a legacy placeholder `ZERO`, never any other hash.
+    #[test]
+    fn is_genesis_parent_truth_table() {
+        let byron_genesis = h(0xB0);
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
+        db.set_genesis_anchor(vec![byron_genesis], false);
+        db.unknown_prev.insert(h(7));
+        assert!(
+            db.is_genesis_parent(&h(1), &Hash32::ZERO),
+            "Shelley null prev"
+        );
+        assert!(
+            db.is_genesis_parent(&h(1), &byron_genesis),
+            "Byron genesis hash"
+        );
+        assert!(!db.is_genesis_parent(&h(1), &h(0xB1)), "any other hash");
+        assert!(
+            !db.is_genesis_parent(&h(7), &Hash32::ZERO),
+            "a legacy WAL placeholder ZERO is not genesis"
+        );
+        assert!(!db.is_genesis_parent(&h(7), &byron_genesis));
     }
 
     /// The genesis clause must not become a general escape hatch: a fork whose
