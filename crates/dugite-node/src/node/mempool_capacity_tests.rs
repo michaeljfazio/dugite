@@ -745,6 +745,23 @@ async fn startup_sets_the_capacity_from_the_ledger_before_admitting() {
     assert_eq!(h.node.mempool.capacity_measure(), expected);
 }
 
+/// The rollback revalidation holds the mempool's admission locks for its whole pass, so it runs
+/// on the blocking pool, never on a runtime worker (a `Node` slow-path rollback with a full
+/// pool cannot be staged here, so the call site is pinned at the source; the mempool's
+/// `a_long_revalidation_does_not_starve_the_runtime` covers the behaviour).
+#[test]
+fn the_rollback_revalidation_runs_off_the_runtime() {
+    let src = include_str!("sync.rs");
+    let call = src
+        .find("pool.revalidate_atomically(")
+        .expect("the slow path revalidates the pool");
+    let before = &src[call.saturating_sub(1200)..call];
+    assert!(
+        before.contains("tokio::task::spawn_blocking(move ||"),
+        "the revalidation pass must run inside spawn_blocking"
+    );
+}
+
 // ── Per-block revalidation cost of a full pool ──────────────────────────────
 
 /// PlutusV3 `\ctx -> (\f -> f f n) (\f k -> if k <= 0 then () else f f (k - 1))`.

@@ -2574,12 +2574,12 @@ mod tests {
     /// test, so the two call sites are pinned at the source).
     #[test]
     fn revalidation_and_rollback_run_the_mempool_refusal() {
-        // The post-block sweep and the forge-time snapshot both go through
-        // `forge_snapshot::pooled_tx_verdict`, which runs the refusal.
+        // The post-block sweep, the rollback revalidation and the forge-time snapshot all go
+        // through `forge_snapshot::pooled_tx_verdict`, which runs the refusal.
         assert!(include_str!("forge_snapshot.rs")
             .contains("dugite_tx_admission::mempool_only_refusal("));
         assert!(include_str!("mod.rs").contains("forge_snapshot::pooled_tx_verdict("));
-        assert!(include_str!("sync.rs").contains("dugite_tx_admission::mempool_only_refusal("));
+        assert!(include_str!("sync.rs").contains("forge_snapshot::pooled_tx_verdict("));
     }
 
     /// The same vote by an ELECTED member, and the same vote at PV 11 (where the GOV rule owns
