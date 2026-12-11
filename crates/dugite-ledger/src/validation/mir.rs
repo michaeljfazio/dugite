@@ -385,9 +385,9 @@ pub(crate) fn compute_stability_window(
     if f_num == 0 {
         return None;
     }
-    let numerator = 3u128 * k as u128 * f_den as u128;
-    let denominator = f_num as u128;
-    Some(numerator.div_ceil(denominator) as u64)
+    Some(dugite_primitives::protocol_params::ceiling_div_by_rational(
+        3, k, f_num, f_den,
+    ))
 }
 
 #[cfg(test)]

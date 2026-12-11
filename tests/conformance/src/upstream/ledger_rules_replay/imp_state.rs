@@ -52,7 +52,11 @@ pub const IMP_EPOCH_LENGTH: u64 = 4320;
 /// `sgSecurityParam` of the ImpSpec genesis.
 pub const IMP_SECURITY_PARAM: u64 = 108;
 /// `sgActiveSlotsCoeff` of the ImpSpec genesis (20/100).
-pub const IMP_ACTIVE_SLOTS_COEFF: f64 = 0.2;
+pub const IMP_ACTIVE_SLOTS_COEFF: dugite_primitives::transaction::Rational =
+    dugite_primitives::transaction::Rational {
+        numerator: 1,
+        denominator: 5,
+    };
 /// `sgSystemStart` (2017-09-23T21:44:51Z) as POSIX milliseconds.
 pub const IMP_SYSTEM_START_MS: u64 = 1_506_203_091_000;
 /// `sgSlotLength` of the ImpSpec genesis, in milliseconds.

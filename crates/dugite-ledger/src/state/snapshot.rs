@@ -677,7 +677,20 @@ impl LedgerState {
     //     subtraction only at registration). Those expiries are not
     //     recomputable from a snapshot, so no older version may ever be
     //     re-admitted, unlike the version 45/46 special case.
-    pub(crate) const SNAPSHOT_VERSION: u8 = 47;
+    //
+    // 48 (#1659; #1717 took 47 first): LAYOUT CHANGE.
+    //     `ProtocolParameters.active_slots_coeff` is the exact genesis
+    //     `PositiveUnitInterval` as a `Rational` (two `u64`), not an `f64`: the
+    //     leader check, the stability windows and the rewards expectation read
+    //     the exact ratio, where the float was re-approximated (12 fixed
+    //     denominators, then millionths) on every use. It is a positional bincode
+    //     change inside EVERY embedded `ProtocolParameters` (live, previous,
+    //     future, the pulser's), so a version-47 snapshot, written by a build that
+    //     still stores the `f64`, cannot be decoded as one. It is REFUSED and
+    //     quarantined (the ledger is rebuilt by replay), like every older version:
+    //     the 47 rule above stands, with no special case re-admitting an older
+    //     snapshot, the DRep-expiry rejection (#1744, #1749) included.
+    pub(crate) const SNAPSHOT_VERSION: u8 = 48;
 
     /// The current on-disk snapshot layout version.
     ///
@@ -1662,10 +1675,10 @@ mod tests {
     //     `.bin` suffix-based enumerator in `dugite_node::startup` does not
     //     pick it back up on the next restart.
 
-    /// Version 47 inserts the reward pulser's position into the layout, so a
-    /// version-45 or version-46 snapshot cannot be decoded as one: each is
-    /// refused and quarantined, and the ledger is rebuilt by replay. See
-    /// `SNAPSHOT_VERSION` 47.
+    /// Version 47 inserted the reward pulser's position into the layout, and 48 changed
+    /// `active_slots_coeff`, so a version-45 or version-46 snapshot cannot be decoded as one:
+    /// each is refused and quarantined, and the ledger is rebuilt by replay. See
+    /// `SNAPSHOT_VERSION` 47 and 48.
     #[test]
     fn pre_pulser_position_snapshots_are_replayed() {
         use dugite_primitives::era::Era;
@@ -1691,8 +1704,47 @@ mod tests {
                 .join(format!("{name}.v{version}-unreadable"))
                 .exists());
         }
-        let now = write("byron-v47.bin", Era::Byron, LedgerState::SNAPSHOT_VERSION);
+        let now = write(
+            "byron-current.bin",
+            Era::Byron,
+            LedgerState::SNAPSHOT_VERSION,
+        );
         assert_eq!(LedgerState::load_snapshot(&now).unwrap().era, Era::Byron);
+    }
+
+    /// Version 48 changes `ProtocolParameters.active_slots_coeff` from an `f64` to an exact
+    /// ratio, inside every embedded `ProtocolParameters`, so a version-47 snapshot (written by
+    /// the build that stored the `f64`) cannot be decoded: it is REFUSED and quarantined, and
+    /// the ledger is rebuilt by replay, whatever its tip era. The same holds for every older
+    /// version. See `SNAPSHOT_VERSION` 48.
+    #[test]
+    fn pre_exact_active_slots_coeff_snapshots_are_replayed() {
+        use dugite_primitives::era::Era;
+        let dir = tempfile::tempdir().unwrap();
+        for (version, era) in [
+            (45u8, Era::Conway),
+            (45, Era::Byron),
+            (46, Era::Conway),
+            (47, Era::Conway),
+            (47, Era::Byron),
+        ] {
+            let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
+            state.era = era;
+            let path = dir.path().join(format!("{era:?}-v{version}.bin"));
+            state.save_snapshot(&path).unwrap();
+            let mut raw = std::fs::read(&path).unwrap();
+            raw[4] = version; // the checksum covers the payload only
+            std::fs::write(&path, raw).unwrap();
+            let err = LedgerState::load_snapshot(&path).unwrap_err().to_string();
+            assert!(err.contains("replaying"), "{version} {era:?}: {err}");
+            assert!(!path.exists(), "quarantined, not retried on the next start");
+        }
+        // The current version loads.
+        let now = dir.path().join("now.bin");
+        LedgerState::new(ProtocolParameters::mainnet_defaults())
+            .save_snapshot(&now)
+            .unwrap();
+        assert!(LedgerState::load_snapshot(&now).is_ok());
     }
 
     /// Build a synthetic snapshot file whose header advertises `version`

@@ -762,11 +762,11 @@ impl GenesisDensityComparator {
     ///
     /// The result is truncated to `u64`. Callers should pass the values
     /// directly from the Shelley genesis.
-    pub fn window_size_from_params(security_param_k: u64, active_slot_coeff_f: f64) -> u64 {
-        if active_slot_coeff_f <= 0.0 {
+    pub fn window_size_from_params(security_param_k: u64, active_slot_coeff: (u64, u64)) -> u64 {
+        if active_slot_coeff.0 == 0 || active_slot_coeff.1 == 0 {
             return 0;
         }
-        ((3.0 * security_param_k as f64) / active_slot_coeff_f) as u64
+        crate::stability_window_slots(security_param_k, active_slot_coeff)
     }
 }
 
@@ -2550,14 +2550,14 @@ mod tests {
     #[test]
     fn test_genesis_window_size_from_params_mainnet() {
         // Mainnet: k=2160, f=0.05 → 3*2160/0.05 = 129_600
-        let s = GenesisDensityComparator::window_size_from_params(2160, 0.05);
+        let s = GenesisDensityComparator::window_size_from_params(2160, (1, 20));
         assert_eq!(s, 129_600, "Mainnet genesis window should be 129_600 slots");
     }
 
     #[test]
     fn test_genesis_window_size_zero_f() {
         // Zero active slot coefficient should not panic
-        let s = GenesisDensityComparator::window_size_from_params(2160, 0.0);
+        let s = GenesisDensityComparator::window_size_from_params(2160, (0, 1));
         assert_eq!(s, 0);
     }
 

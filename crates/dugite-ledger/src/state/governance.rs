@@ -1399,7 +1399,7 @@ pub(crate) fn check_imported_plan_outcome(
     }
     // `f` is not on the wire; the importer patches it from genesis.
     let mut expected = plan.cur_pparams.clone();
-    expected.active_slots_coeff = epochs.protocol_params.active_slots_coeff;
+    expected.active_slots_coeff = epochs.protocol_params.active_slots_coeff.clone();
     if epochs.protocol_params != expected {
         // Name the fields that differ, so a failure is actionable.
         let live = format!("{:?}", epochs.protocol_params);

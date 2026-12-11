@@ -585,35 +585,150 @@ enum QuerySubcommand {
     },
 }
 
-/// Convert an f64 active-slot coefficient to the nearest exact rational p/q.
-///
-/// Tries common denominators first (1, 2, 4, 5, 10, 20, …) before falling
-/// back to 1 000 000.  The result is in lowest terms.  This matches the
-/// f64_to_rational helper inside dugite-crypto's leader_check module, so
-/// callers that pass `f = 0.05` will always get `(1, 20)` rather than some
-/// floating-point approximation.
-fn f64_to_rational_approx(value: f64) -> (u64, u64) {
-    for den in [1u64, 2, 4, 5, 10, 20, 25, 50, 100, 200, 1000, 10000] {
-        let num = (value * den as f64).round() as u64;
-        let reconstructed = num as f64 / den as f64;
-        if (reconstructed - value).abs() < 1e-15 {
-            let g = gcd_u64(num, den);
-            return (num / g, den / g);
-        }
-    }
-    let den = 1_000_000u64;
-    let num = (value * den as f64).round() as u64;
-    let g = gcd_u64(num, den);
-    (num / g, den / g)
+/// `maxDecimalsWord64` (cardano-ledger 95b369053fd3 `BaseTypes.hs` L210): the decimal places
+/// a `Word64`-backed bounded ratio may be written with, and the `PositiveUnitInterval` floor
+/// `1 % 10^19` (`positiveIntervalEpsilon`, L509-510).
+const MAX_DECIMALS_WORD64: i64 = 19;
+
+/// A JSON number's text as aeson builds its `Scientific`: `(-1)^negative * coeff * 10^exp10`.
+/// `raw_exp10` is the exponent as parsed (`exp - len(frac)`); `coeff` and `exp10` are
+/// `Data.Scientific.normalize`d (no leading or trailing zeros in the digit string; zero is the
+/// empty string with exponent 0). The normalisation is done on the text, so the cost is linear
+/// in the input and no big number is built here.
+struct JsonScientific {
+    negative: bool,
+    coeff: String,
+    raw_exp10: i64,
+    exp10: i64,
 }
 
-fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
-    while b != 0 {
-        let t = b;
-        b = a % b;
-        a = t;
+impl JsonScientific {
+    /// `-? int (. frac)? ([eE] [+-]? digits)?`; `None` for anything else or an exponent beyond
+    /// `i64`.
+    fn parse(text: &str) -> Option<Self> {
+        let text = text.trim();
+        let (negative, rest) = match text.strip_prefix('-') {
+            Some(r) => (true, r),
+            None => (false, text),
+        };
+        let (mantissa, exp) = match rest.split_once(['e', 'E']) {
+            Some((m, e)) => (m, e.strip_prefix('+').unwrap_or(e).parse::<i64>().ok()?),
+            None => (rest, 0),
+        };
+        let (int_part, frac_part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+        if int_part.is_empty()
+            || !int_part.bytes().all(|c| c.is_ascii_digit())
+            || !frac_part.bytes().all(|c| c.is_ascii_digit())
+            || (mantissa.contains('.') && frac_part.is_empty())
+        {
+            return None;
+        }
+        let raw_exp10 = exp.checked_sub(i64::try_from(frac_part.len()).ok()?)?;
+        let digits = format!("{int_part}{frac_part}");
+        let significant = digits.trim_start_matches('0');
+        if significant.is_empty() {
+            return Some(JsonScientific {
+                negative: false,
+                coeff: String::new(),
+                raw_exp10,
+                exp10: 0,
+            });
+        }
+        let coeff = significant.trim_end_matches('0');
+        let trailing = i64::try_from(significant.len() - coeff.len()).ok()?;
+        Some(JsonScientific {
+            negative,
+            coeff: coeff.to_owned(),
+            raw_exp10,
+            exp10: raw_exp10.checked_add(trailing)?,
+        })
     }
-    a
+}
+
+/// The exact reduced ratio of a genesis `activeSlotsCoeff`, read from the number's own JSON text
+/// (never through an `f64`), with the bounds the Haskell node applies, so the leader schedule
+/// this command prints uses the ratio the node's leader check uses and a genesis the node refuses
+/// is refused here too. `None` for any value Haskell refuses.
+///
+/// `FromJSON (BoundedRatio b Word64)` (cardano-ledger 95b369053fd3 `BaseTypes.hs` L438-463):
+///
+/// * a number goes through `fromScientificBoundedRatioWord64`: after `normalize`, a negative
+///   coefficient is refused, more than 19 decimal places is "too precise", an exponent above 19
+///   is "too big";
+/// * the `{numerator, denominator}` object is aeson's `Ratio Integer`: each field an integral
+///   number with its parsed exponent within +-1024, a zero denominator refused;
+///
+/// and both end in `fromRationalEither`: the reduced terms must fit a `Word64`
+/// (`fromRationalBoundedRatio`, L353-364) and the value must lie in the `PositiveUnitInterval`
+/// range `[1 % 10^19, 1]` (L505-532). Every intermediate is bounded: the decimal path never
+/// holds more than 20 significant digits and the object path's exponents are capped at 1024.
+fn exact_ratio_from_json_text(text: &str) -> Option<(u64, u64)> {
+    use num_bigint::{BigInt, BigUint};
+    let text = text.trim();
+    let (num, den): (BigUint, BigUint) = if text.starts_with('{') {
+        let obj: std::collections::HashMap<String, Box<serde_json::value::RawValue>> =
+            serde_json::from_str(text).ok()?;
+        // aeson `parseIntegral` under `withBoundedScientific_`: the exponent as parsed is
+        // bounded, then the normalised value must be integral.
+        let integral = |key: &str| -> Option<BigInt> {
+            let sci = JsonScientific::parse(obj.get(key)?.get())?;
+            if sci.raw_exp10.abs() > 1024 || sci.exp10 < 0 {
+                return None;
+            }
+            if sci.coeff.is_empty() {
+                return Some(BigInt::ZERO);
+            }
+            let magnitude = BigUint::parse_bytes(sci.coeff.as_bytes(), 10)?
+                * BigUint::from(10u8).pow(u32::try_from(sci.exp10).ok()?);
+            let magnitude = BigInt::from(magnitude);
+            Some(if sci.negative { -magnitude } else { magnitude })
+        };
+        let (mut n, mut d) = (integral("numerator")?, integral("denominator")?);
+        if d == BigInt::ZERO {
+            return None;
+        }
+        if d < BigInt::ZERO {
+            (n, d) = (-n, -d);
+        }
+        // A negative value is outside every bound; `to_biguint` refuses it.
+        (n.to_biguint()?, d.to_biguint()?)
+    } else {
+        let sci = JsonScientific::parse(text)?;
+        if sci.coeff.is_empty() || sci.negative {
+            return None; // zero is below the floor; a negative coefficient is refused
+        }
+        // `exp10 > 0`: "too big" past 19, and outside `(0, 1]` below it (a normalised
+        // coefficient is at least 1). `exp10 < -19`: "too precise".
+        if sci.exp10 > 0 || sci.exp10 < -MAX_DECIMALS_WORD64 {
+            return None;
+        }
+        // With `-19 <= exp10 <= 0`, a coefficient of more than 20 digits is at least 10 > 1.
+        if sci.coeff.len() > 20 {
+            return None;
+        }
+        (
+            BigUint::parse_bytes(sci.coeff.as_bytes(), 10)?,
+            BigUint::from(10u8).pow(u32::try_from(-sci.exp10).ok()?),
+        )
+    };
+    let g = {
+        let (mut a, mut b) = (num.clone(), den.clone());
+        while b != BigUint::ZERO {
+            let t = &a % &b;
+            a = b;
+            b = t;
+        }
+        a
+    };
+    if g == BigUint::ZERO {
+        return None;
+    }
+    let num = u64::try_from(&num / &g).ok()?;
+    let den = u64::try_from(&den / &g).ok()?;
+    // `[1 % 10^19, 1]`: reduced Word64 terms, so cross-multiplying in u128 is exact.
+    let in_bounds = u128::from(num) <= u128::from(den)
+        && u128::from(num) * 10_000_000_000_000_000_000u128 >= u128::from(den);
+    in_bounds.then_some((num, den))
 }
 
 /// One era of the node's `EraHistory` (`GetInterpreter`): the part `query tip` needs.
@@ -1693,7 +1808,8 @@ fn parse_stake_for_pool(raw: &[u8], pool_id_hex: &str, use_mark: bool) -> Result
 
 /// Parameters extracted from the Shelley genesis file needed for leadership schedule.
 struct ShelleyGenesisParams {
-    active_slots_coeff: f64,
+    /// The exact reduced `activeSlotsCoeff` ratio.
+    active_slots_coeff: (u64, u64),
     epoch_length: u64,
     slot_length: dugite_primitives::time::GenesisSlotLength,
     system_start_unix: u64,
@@ -1706,9 +1822,20 @@ fn read_shelley_genesis(path: &std::path::Path) -> Result<ShelleyGenesisParams> 
     let genesis: serde_json::Value =
         serde_json::from_str(&content).map_err(|e| anyhow::anyhow!("Invalid genesis JSON: {e}"))?;
 
-    let active_slots_coeff = genesis["activeSlotsCoeff"]
-        .as_f64()
-        .ok_or_else(|| anyhow::anyhow!("Missing activeSlotsCoeff in genesis"))?;
+    #[derive(serde::Deserialize)]
+    struct CoeffOnly {
+        #[serde(rename = "activeSlotsCoeff")]
+        active_slots_coeff: Option<Box<serde_json::value::RawValue>>,
+    }
+    let active_slots_coeff = serde_json::from_str::<CoeffOnly>(&content)
+        .map_err(|e| anyhow::anyhow!("Invalid activeSlotsCoeff in genesis: {e}"))?
+        .active_slots_coeff
+        .ok_or_else(|| anyhow::anyhow!("Missing activeSlotsCoeff in genesis"))
+        .and_then(|raw| {
+            exact_ratio_from_json_text(raw.get()).ok_or_else(|| {
+                anyhow::anyhow!("activeSlotsCoeff in genesis is not a positive exact ratio")
+            })
+        })?;
 
     let epoch_length = genesis["epochLength"]
         .as_u64()
@@ -3747,8 +3874,8 @@ impl QueryCmd {
                 // use_next=true → use the "mark" snapshot; false → "set" snapshot.
                 let stake = parse_stake_for_pool(&stake_raw, &pool_id_hex, use_next)?;
 
-                // Convert the floating-point active-slots coefficient to an exact rational.
-                let (f_num, f_den) = f64_to_rational_approx(gp.active_slots_coeff);
+                // The exact genesis ratio, read from the file text.
+                let (f_num, f_den) = gp.active_slots_coeff;
 
                 // Compute the full leadership schedule for the epoch.
                 let schedule = dugite_consensus::compute_leader_schedule(
@@ -4963,37 +5090,117 @@ mod tests {
         assert!(is_leap_year(1600)); // divisible by 400 → leap
     }
 
-    // ── f64_to_rational_approx ───────────────────────────────────────────────
+    // ── exact_ratio_from_json_text ───────────────────────────────────────────
 
     #[test]
-    fn test_f64_to_rational_0_05() {
-        let (num, den) = f64_to_rational_approx(0.05);
-        assert_eq!((num, den), (1, 20));
+    fn exact_ratio_reads_the_genesis_text() {
+        assert_eq!(exact_ratio_from_json_text("0.05"), Some((1, 20)));
+        assert_eq!(exact_ratio_from_json_text("5e-2"), Some((1, 20)));
+        assert_eq!(exact_ratio_from_json_text("1"), Some((1, 1)));
+        assert_eq!(exact_ratio_from_json_text("0.5"), Some((1, 2)));
+        assert_eq!(
+            exact_ratio_from_json_text(r#"{"numerator": 2, "denominator": 6}"#),
+            Some((1, 3))
+        );
+        // More than six significant decimals, and 17 digits an f64 cannot hold, are exact.
+        assert_eq!(
+            exact_ratio_from_json_text("0.0500001"),
+            Some((500_001, 10_000_000))
+        );
+        assert_eq!(
+            exact_ratio_from_json_text("0.30000000000000001"),
+            Some((30_000_000_000_000_001, 100_000_000_000_000_000))
+        );
+        // Integral-float object fields are Integers to aeson.
+        assert_eq!(
+            exact_ratio_from_json_text(r#"{"numerator": 1.0, "denominator": 2e1}"#),
+            Some((1, 20))
+        );
+        assert_eq!(
+            exact_ratio_from_json_text(r#"{"numerator": 1, "denominator": 0}"#),
+            None
+        );
+        // PositiveUnitInterval bounds: (0, 1].
+        assert_eq!(exact_ratio_from_json_text("1.5"), None);
+        assert_eq!(
+            exact_ratio_from_json_text(r#"{"numerator": 4, "denominator": 3}"#),
+            None
+        );
+        assert_eq!(
+            exact_ratio_from_json_text("0.0000000000000000001"),
+            Some((1, 10_000_000_000_000_000_000))
+        );
+        assert_eq!(exact_ratio_from_json_text("0.00000000000000000001"), None);
+        assert_eq!(exact_ratio_from_json_text("0"), None);
+        assert_eq!(exact_ratio_from_json_text("-0.05"), None);
+        assert_eq!(exact_ratio_from_json_text("abc"), None);
     }
 
+    /// The parser holds the bounds Haskell's `FromJSON (BoundedRatio b Word64)` holds
+    /// (cardano-ledger 95b369053fd3 `BaseTypes.hs` L438-463): it agrees with the node on spellings
+    /// whose text is far longer than the value, and refuses huge exponents and digit strings
+    /// without building a number of that size.
     #[test]
-    fn test_f64_to_rational_0_5() {
-        let (num, den) = f64_to_rational_approx(0.5);
-        assert_eq!((num, den), (1, 2));
-    }
-
-    #[test]
-    fn test_f64_to_rational_1_0() {
-        let (num, den) = f64_to_rational_approx(1.0);
-        assert_eq!((num, den), (1, 1));
-    }
-
-    #[test]
-    fn test_f64_to_rational_lowest_terms() {
-        // Any result must be in lowest terms (gcd = 1)
-        for v in [0.25f64, 0.1, 0.2, 0.04, 0.05, 0.5] {
-            let (num, den) = f64_to_rational_approx(v);
-            assert_eq!(
-                gcd_u64(num, den),
-                1,
-                "{v} → ({num},{den}) is not lowest terms"
-            );
-        }
+    fn exact_ratio_is_bounded_like_the_haskell_parser() {
+        // `normalize` first: trailing zeros of any length are not precision.
+        let long_zeros = format!("0.05{}", "0".repeat(10_000));
+        assert_eq!(exact_ratio_from_json_text(&long_zeros), Some((1, 20)));
+        assert_eq!(
+            exact_ratio_from_json_text(&format!("5{}e-10002", "0".repeat(10_000))),
+            Some((1, 20))
+        );
+        assert_eq!(
+            exact_ratio_from_json_text("0.0500000000000000000000"),
+            Some((1, 20))
+        );
+        // "too precise": 20 decimal places after normalising.
+        assert_eq!(exact_ratio_from_json_text("1e-20"), None);
+        assert_eq!(
+            exact_ratio_from_json_text("1e-19"),
+            Some((1, 10_000_000_000_000_000_000))
+        );
+        // Huge exponents: refused, not computed.
+        assert_eq!(exact_ratio_from_json_text("5e-9223372036854775807"), None);
+        assert_eq!(exact_ratio_from_json_text("5e9223372036854775807"), None);
+        assert_eq!(exact_ratio_from_json_text("5e-99999999999999999999"), None);
+        assert_eq!(exact_ratio_from_json_text("1e19"), None);
+        // A long significant digit string is above 1.
+        assert_eq!(
+            exact_ratio_from_json_text(&format!("0.{}", "1".repeat(10_000))),
+            None
+        );
+        assert_eq!(exact_ratio_from_json_text(&"9".repeat(10_000)), None);
+        // Object spelling: integral fields beyond u128 that reduce into Word64 are accepted, as
+        // aeson reads `Integer`s; an exponent past +-1024 is refused.
+        assert_eq!(
+            exact_ratio_from_json_text(r#"{"numerator": 1e40, "denominator": 2e40}"#),
+            Some((1, 2))
+        );
+        assert_eq!(
+            exact_ratio_from_json_text(r#"{"numerator": 1e1024, "denominator": 2e1024}"#),
+            Some((1, 2))
+        );
+        assert_eq!(
+            exact_ratio_from_json_text(r#"{"numerator": 1e1025, "denominator": 2e1025}"#),
+            None
+        );
+        assert_eq!(
+            exact_ratio_from_json_text(r#"{"numerator": -1, "denominator": -20}"#),
+            Some((1, 20))
+        );
+        assert_eq!(
+            exact_ratio_from_json_text(r#"{"numerator": -1, "denominator": 20}"#),
+            None
+        );
+        assert_eq!(
+            exact_ratio_from_json_text(r#"{"numerator": 0.5, "denominator": 1}"#),
+            None
+        );
+        // Reduced terms beyond Word64 are "outside of bounds".
+        assert_eq!(
+            exact_ratio_from_json_text(r#"{"numerator": 1, "denominator": 18446744073709551617}"#),
+            None
+        );
     }
 
     // ── slot_to_utc (additional coverage) ────────────────────────────────────
@@ -5641,25 +5848,6 @@ mod tests {
         assert_eq!(dec.position(), 0);
     }
 
-    // ── gcd_u64 / f64_to_rational_approx fallback ────────────────────────────
-
-    #[test]
-    fn test_gcd_u64_basics() {
-        assert_eq!(gcd_u64(0, 5), 5);
-        assert_eq!(gcd_u64(5, 0), 5);
-        assert_eq!(gcd_u64(12, 18), 6);
-        assert_eq!(gcd_u64(7, 13), 1);
-        assert_eq!(gcd_u64(100, 100), 100);
-    }
-
-    #[test]
-    fn test_f64_to_rational_millionths_fallback() {
-        // 1/3 matches none of the candidate denominators, so the helper must
-        // fall back to the 1e6 denominator, reduced to lowest terms.
-        let (num, den) = f64_to_rational_approx(1.0 / 3.0);
-        assert_eq!((num, den), (333_333, 1_000_000));
-    }
-
     // ── enter_msg_result ─────────────────────────────────────────────────────
 
     #[test]
@@ -6109,7 +6297,7 @@ mod tests {
         .unwrap();
 
         let params = read_shelley_genesis(&path).unwrap();
-        assert_eq!(params.active_slots_coeff, 0.05);
+        assert_eq!(params.active_slots_coeff, (1, 20));
         assert_eq!(params.epoch_length, 432000);
         assert_eq!(params.slot_length.as_micros(), 1_000_000);
         // 2022-10-25T00:00:00Z (preview system start).
