@@ -17,7 +17,6 @@ pub(crate) struct Fixture {
     pub hash: Hash32,
     pub slot: u64,
     pub block_no: u64,
-    pub prev: Hash32,
     pub cbor: Vec<u8>,
     pub vrf: Vec<u8>,
 }
@@ -84,7 +83,6 @@ pub(crate) fn variant(parent: Hash32, pool: u8, vrf_first: u8, body_tweak: u8) -
         hash: d.header.header_hash,
         slot: d.header.slot.0,
         block_no: d.header.block_number.0,
-        prev: parent,
         cbor,
         vrf,
     }
