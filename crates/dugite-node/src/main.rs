@@ -266,9 +266,12 @@ struct RunArgs {
     #[arg(long, default_value = "16384")]
     mempool_max_tx: usize,
 
-    /// Maximum mempool size in bytes
-    #[arg(long, default_value = "536870912")]
-    mempool_max_bytes: usize,
+    /// Mempool capacity override in bytes (cardano-node's `MempoolCapacityBytesOverride`):
+    /// the capacity becomes the least whole number of blocks' worth, at least one, holding
+    /// this many bytes, in every dimension (bytes, execution units, reference scripts).
+    /// Unset: two blocks' worth, from the live protocol parameters
+    #[arg(long)]
+    mempool_max_bytes: Option<u32>,
 
     /// Newest ledger snapshots always kept. Also kept: the snapshot a restart
     /// would start from (k blocks deep on the selected chain, or on the

@@ -324,6 +324,11 @@ pub struct LedgerStateSnapshot {
     /// `rupd_pulser_started`) exists — a wire regression, not a consensus one,
     /// but still the #979 "confidently wrong" shape.
     pub rupd_snapshot: Option<PulsingRewUpdateWire>,
+    /// The pulser's position, `EpochSubState::rupd_pulses` (SNAPSHOT_VERSION
+    /// 47). PERSISTED so a restart inside the pulsing window rebuilds the fold
+    /// where cardano-node's persisted `nesRu` holds it; without it the
+    /// `Pulsing` arm cannot be reported until the next boundary.
+    pub rupd_pulses: u64,
     /// #736 (same class): AVVM return amount pending at the next epoch
     /// boundary (Shelley→Allegra transition). Set once at the era
     /// transition and consumed at the following boundary; a mid-epoch
@@ -503,6 +508,7 @@ impl From<&super::LedgerState> for LedgerStateSnapshot {
                 .rupd_snapshot
                 .as_ref()
                 .map(PulsingRewUpdateWire::from),
+            rupd_pulses: s.epochs.rupd_pulses,
             pending_avvm_return: s.epochs.pending_avvm_return,
         }
     }
@@ -591,8 +597,10 @@ impl From<LedgerStateSnapshot> for super::LedgerState {
                 rupd_pulser_started: s.rupd_pulser_started,
                 rupd_monetary: s.rupd_monetary,
                 rupd_snapshot: s.rupd_snapshot.map(Into::into),
-                // Transient: rebuilt at the next block, completed at the boundary.
+                // Transient: rebuilt at `rupd_pulses` by the next pulse (and by
+                // the `Pulsing` arm of `nesRu` before it).
                 rupd_fold: Default::default(),
+                rupd_pulses: s.rupd_pulses,
                 pending_avvm_return: s.pending_avvm_return,
             },
             tip: s.tip,
@@ -1475,6 +1483,7 @@ mod tests {
             rupd_pulser_started,
             rupd_monetary,
             rupd_snapshot,
+            rupd_pulses,
             pending_avvm_return,
             byron,
         } = &snap;
@@ -1847,6 +1856,7 @@ mod tests {
             *pending_mir_delta_reserves, "pending_mir_delta_reserves";
             *pending_mir_delta_treasury, "pending_mir_delta_treasury";
             *pending_avvm_return, "pending_avvm_return";
+            *rupd_pulses, "rupd_pulses";
             prev_d.numerator, "prev_d";
         );
         macro_rules! nonzero_hash {

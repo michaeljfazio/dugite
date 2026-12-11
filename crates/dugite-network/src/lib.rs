@@ -190,6 +190,62 @@ pub struct TipInfo {
     pub block_number: u64,
 }
 
+/// Why the mempool refused a transaction the validator accepted.
+#[derive(Debug, Clone)]
+pub enum AdmitError {
+    /// The mempool's Phase-2 basis changed between the validation and the insert, so the
+    /// verdict may not hold. Not a verdict on the transaction: the caller validates it again.
+    StaleBasis,
+    /// Any other refusal (duplicate, full, input conflict, ...), as the error the submitter
+    /// is told (boxed: `TxValidationError` is large).
+    Other(Box<TxValidationError>),
+}
+
+impl std::fmt::Display for AdmitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AdmitError::StaleBasis => {
+                f.write_str("validated under a Phase-2 basis that changed before the insert")
+            }
+            AdmitError::Other(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+/// How many times a submission is validated AGAIN when the mempool's Phase-2 basis moved
+/// between its validation and its insert (`AdmitError::StaleBasis`) before the submitter is
+/// told. Haskell never refuses a valid tx for this: `doAddTx` and the sync commit serialise
+/// on one TMVar, so the tx is validated against the state it is added to.
+pub const MAX_STALE_BASIS_RETRIES: usize = 2;
+
+/// Run one validate-then-insert `attempt` again while it reports that the Phase-2 basis moved
+/// between its validation and its insert (`Err`), at most [`MAX_STALE_BASIS_RETRIES`] more
+/// times. Returns the first `Ok`, or the last `Err` once the retries are spent.
+///
+/// The one retry loop of every admission path (N2N TxSubmission2, N2C LocalTxSubmission, RPC
+/// submit). Each `attempt` must read the admission stamp BEFORE it validates. `path` names
+/// the admission path in the log.
+pub fn retry_on_stale_basis<T, S>(
+    path: &'static str,
+    mut attempt: impl FnMut() -> Result<T, S>,
+) -> Result<T, S> {
+    let mut retries = 0usize;
+    loop {
+        match attempt() {
+            Err(_) if retries < MAX_STALE_BASIS_RETRIES => {
+                retries += 1;
+                tracing::info!(
+                    path,
+                    retries,
+                    "tx validated before a protocol-version or cost-model change was applied \
+                     — validating it again"
+                );
+            }
+            done => return done,
+        }
+    }
+}
+
 /// Validates transactions before mempool admission.
 ///
 /// The node crate implements this over its ledger state to perform Phase-1 and Phase-2
@@ -206,7 +262,56 @@ pub trait TxValidator: Send + Sync + 'static {
     fn ledger_era_id(&self) -> Option<u16> {
         None
     }
+
+    /// The ledger's `maxTxSize`, when the validator knows it. It must not depend on lock
+    /// timing (read a cached copy, not the ledger). N2N TxSubmission2 bounds a tx's wire
+    /// length by it before decoding; a validator with no ledger returns `None` and no bound is
+    /// applied there.
+    fn max_tx_size(&self) -> Option<u64> {
+        None
+    }
+
+    /// Judge a transaction for admission to the mempool: Haskell's `doAddTx`/`pureTryAddTx`
+    /// (ouroboros-consensus release-5.4.0.1 `Mempool/Update.hs` L207-236, L338-431), i.e. the
+    /// tx's mempool measure and the mempool's capacity BEFORE [`validate_tx`]. A tx that does
+    /// not fit is refused (Haskell would block the submitter) with
+    /// [`TxValidationError::ConwayMempoolFailure`].
+    ///
+    /// On success returns what the tx is charged beyond its own bytes and redeemers, for the
+    /// insert that follows. The default is [`validate_tx`] with no capacity check and no charge.
+    ///
+    /// [`validate_tx`]: Self::validate_tx
+    fn validate_tx_for_mempool(
+        &self,
+        era_id: u16,
+        tx_bytes: &[u8],
+    ) -> Result<MempoolCharge, TxValidationError> {
+        self.validate_tx(era_id, tx_bytes)
+            .map(|()| MempoolCharge::default())
+    }
+
+    /// The mempool's Phase-2 basis generation, to be read BEFORE `validate_tx` and handed to
+    /// the admission that follows it. A mempool refuses a tx validated under a generation that
+    /// has since advanced (the protocol version or cost models may have changed between the
+    /// validation and the insert). A validator with no mempool returns `None`: no check.
+    fn admission_stamp(&self) -> Option<u64> {
+        None
+    }
 }
+
+/// What [`TxValidator::validate_tx_for_mempool`] measured for a tx that needs the ledger to
+/// measure: its reference-script bytes (`txNonDistinctRefScriptsSize`, Conway on).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MempoolCharge {
+    pub ref_scripts_bytes: u64,
+}
+
+/// The text of the `ConwayMempoolFailure` a submission is refused with when the mempool has no
+/// room for it. cardano-node has no such rejection: it blocks the submitter until the tx fits
+/// (`Mempool/Update.hs` L60-64), and refuses a local client's tx with a `ConwayMempoolFailure`
+/// only for its own soft timeout (L267-297, `mkMempoolApplyTxError`). That carrier, LEDGER
+/// tag 7, is the one Haskell itself uses for a mempool-level refusal.
+pub const MEMPOOL_FULL_TEXT: &str = "MempoolFull: the transaction does not fit in the mempool";
 
 /// Transaction validation errors returned to N2C/N2N clients.
 ///

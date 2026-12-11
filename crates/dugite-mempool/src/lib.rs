@@ -10,6 +10,43 @@ use std::sync::Arc;
 use tokio::sync::broadcast;
 use tracing::{debug, info, trace, warn};
 
+pub mod capacity;
+pub use capacity::TxMeasure;
+
+/// Every input a tx needs to exist in the UTxO: its spending, collateral and
+/// reference inputs. From Babbage on the ledger requires all three to resolve
+/// (cardano-ledger `eras/babbage/impl/src/Cardano/Ledger/Babbage/Rules/Utxo.hs`
+/// L364 `allInputs = txBody ^. allInputsTxBodyF` and L388-390
+/// `(spendInputs txb ∪ collInputs txb ∪ refInputs txb) ⊆ dom utxo`; Conway
+/// runs the same check, `Conway/Rules/Utxo.hs` L253). So a tx depends on a
+/// pooled parent through any of them, and is invalid without that parent.
+fn all_inputs(tx: &Transaction) -> impl Iterator<Item = &TransactionInput> {
+    tx.body
+        .inputs
+        .iter()
+        .chain(&tx.body.collateral)
+        .chain(&tx.body.reference_inputs)
+}
+
+type DependentsMap = HashMap<TransactionHash, HashSet<TransactionHash>>;
+
+/// Drop the edge `parent -> child`, and `parent`'s entry once it has no child.
+fn unlink_edge(dep_map: &mut DependentsMap, parent: &TransactionHash, child: &TransactionHash) {
+    if let Some(children) = dep_map.get_mut(parent) {
+        children.remove(child);
+        if children.is_empty() {
+            dep_map.remove(parent);
+        }
+    }
+}
+
+/// Drop every edge from a parent of `tx` (through any input kind) to `tx`.
+fn unlink_from_parents(dep_map: &mut DependentsMap, tx_hash: &TransactionHash, tx: &Transaction) {
+    for input in all_inputs(tx) {
+        unlink_edge(dep_map, &input.transaction_id, tx_hash);
+    }
+}
+
 /// Maximum number of entries the `order` VecDeque may hold, including tombstoned
 /// slots that have not yet been compacted.  This is an absolute upper bound;
 /// compaction fires well before this point (when tombstones exceed 50% AND > 100).
@@ -19,39 +56,37 @@ use tracing::{debug, info, trace, warn};
 /// An adversary cycling add/evict at full mempool rate cannot push past this cap.
 const ORDER_DEQUE_MAX: usize = 4 * 16_384; // 65 536 entries
 
-/// Maximum chain depth for dependent transactions admitted via the virtual UTxO
-/// set.  Admitting a tx whose parent chain already reaches this depth is
-/// rejected at admission time, preventing adversarial O(N²) cascade eviction.
-///
-/// Haskell cardano-node does not admit chained (dependent) txs at all; we allow
-/// a small fixed depth to support wallet workflows while bounding worst-case
-/// cascade cost to `VIRTUAL_CHAIN_MAX_DEPTH * O(log N)`.
-const VIRTUAL_CHAIN_MAX_DEPTH: usize = 5;
-
 /// Configuration for the mempool
+///
+/// The byte, ExUnits and reference-script limits are Haskell's mempool capacity
+/// (`computeMempoolCapacity`, see [`capacity`]); a running node sets them from the live
+/// protocol parameters with [`Mempool::update_capacity_from_params`]. The defaults are that
+/// capacity under mainnet's Conway parameters, for a mempool no ledger has configured yet.
 #[derive(Debug, Clone)]
 pub struct MempoolConfig {
-    /// Maximum number of transactions in the mempool
+    /// Maximum number of transactions in the mempool (dugite's own bound; Haskell has none)
     pub max_transactions: usize,
-    /// Maximum total size in bytes
+    /// Capacity in bytes: each transaction is charged its size plus
+    /// [`capacity::PER_TX_OVERHEAD`]
     pub max_bytes: usize,
     /// Maximum total execution memory units (sum of all tx redeemers)
     pub max_ex_mem: u64,
     /// Maximum total execution step units (sum of all tx redeemers)
     pub max_ex_steps: u64,
-    /// Maximum total reference script bytes
+    /// Maximum total reference script bytes (`txNonDistinctRefScriptsSize` per tx)
     pub max_ref_scripts_bytes: usize,
 }
 
 impl Default for MempoolConfig {
     fn default() -> Self {
+        // 2 x mainnet's Conway block: maxBlockBodySize 90 112 (less the 1024-byte framing),
+        // maxBlockExUnits 62 000 000 mem / 20 000 000 000 steps, 1 MiB of reference scripts.
         MempoolConfig {
             max_transactions: 16_384,
-            max_bytes: 512 * 1024 * 1024, // 512 MB
-            // 2x block limits (matching Haskell cardano-node defaults)
-            max_ex_mem: 28_000_000_000,       // 2 * 14B mem
-            max_ex_steps: 20_000_000_000_000, // 2 * 10T steps
-            max_ref_scripts_bytes: 1_048_576, // 1 MB
+            max_bytes: 2 * (90_112 - 1024),
+            max_ex_mem: 2 * 62_000_000,
+            max_ex_steps: 2 * 20_000_000_000,
+            max_ref_scripts_bytes: 2 * 1024 * 1024,
         }
     }
 }
@@ -172,6 +207,10 @@ struct MempoolEntry {
     tx: Transaction,
     tx_hash: TransactionHash,
     size_bytes: usize,
+    /// The byte dimension of the tx's measure, `txInBlockSize` = `sizeTxF + 4`
+    /// ([`capacity::tx_in_block_size`]). `size_bytes` is the wire length, which is what
+    /// block building and the wire protocols use.
+    measure_bytes: usize,
     fee: Lovelace,
     ex_units_mem: u64,
     ex_units_steps: u64,
@@ -190,8 +229,11 @@ struct MempoolEntry {
 ///
 /// Capacity is enforced across multiple dimensions: transaction count,
 /// total bytes, execution units (mem + steps), and reference script bytes.
-/// When full, lowest-fee-density transactions are evicted to make room
-/// for higher-density newcomers.
+/// A transaction that does not fit is refused and nothing is evicted: as in
+/// Haskell (`pureTryAddTx`, ouroboros-consensus release-5.4.0.1 `Mempool/Update.hs`
+/// L423-425), the pool's content changes only when a block is applied, a tx expires
+/// or revalidation drops it. (Haskell blocks the submitter until there is room; that
+/// is not implemented here, so the submitter is refused.)
 ///
 /// Input-conflict checking is enforced at admission: a new transaction whose
 /// inputs overlap with any existing mempool transaction is rejected immediately
@@ -227,19 +269,31 @@ pub struct Mempool {
     /// Entries are added when a tx is admitted and removed when it is evicted,
     /// confirmed, or cascaded away.
     virtual_utxo: DashMap<TransactionInput, TransactionOutput>,
-    /// Dependency graph: maps parent tx hash → list of child tx hashes.
+    /// Dependency graph: maps parent tx hash → the set of its child tx hashes.
     ///
-    /// When tx B spends an output of tx A (which is still unconfirmed), B is a
-    /// "child" of A in this graph.  If A is removed for any reason (confirmed,
-    /// evicted, expired), all its children are cascade-removed as well so that
-    /// no tx can reference a no-longer-available virtual UTxO output.
+    /// When tx B needs an output of tx A (which is still unconfirmed) as a
+    /// spending, collateral or reference input ([`all_inputs`]), B is a
+    /// "child" of A in this graph.  If A is evicted or expires, all its
+    /// descendants are cascade-removed as well so that no tx can reference a
+    /// no-longer-available virtual UTxO output.
+    ///
+    /// Invariant: every key and every child is a tx in the pool. A removed tx
+    /// is unlinked from its parents' sets and its own entry is dropped, on
+    /// every removal path.
     ///
     /// Stored under a single `RwLock` rather than a `DashMap<…, DashMap>` to
     /// keep the cascade walk atomic (no child can be re-added between the point
     /// we read the children list and the point we remove them).
-    dependents: RwLock<HashMap<TransactionHash, Vec<TransactionHash>>>,
+    dependents: RwLock<DependentsMap>,
     /// Current total size
     total_bytes: RwLock<usize>,
+    /// The byte dimension of the mempool's measure, Haskell's `msNumBytes`: the sum of every
+    /// pooled tx's `measure_bytes`.
+    total_measure_bytes: AtomicUsize,
+    /// The ledger's `maxTxSize`, set with the capacity from the same protocol parameters
+    /// (`update_capacity_from_params`), 0 until then. Read lock-free by N2N's pre-decode size
+    /// bound, so that bound never depends on whether the ledger lock is free.
+    max_tx_size: AtomicU64,
     /// Current total execution memory units
     total_ex_mem: AtomicU64,
     /// Current total execution step units
@@ -253,6 +307,8 @@ pub struct Mempool {
     /// Configuration (behind a RwLock so capacity can be updated dynamically
     /// from live protocol params without requiring `&mut self`).
     config: RwLock<MempoolConfig>,
+    /// `MempoolCapacityBytesOverride`: `None` is Haskell's `NoMempoolCapacityBytesOverride`.
+    capacity_override: RwLock<Option<u32>>,
     /// Fairness mutex for remote submissions — all remote peers compete for this first
     remote_fifo: Mutex<()>,
     /// Fairness mutex for all submissions — local acquires only this, remote acquires both
@@ -267,28 +323,68 @@ pub struct Mempool {
     /// [`MempoolEvent`] payloads suitable for external RPC consumers (the
     /// forthcoming `dugite-rpc` WatchService).
     tx_events: broadcast::Sender<MempoolEvent>,
+    /// Phase-2 basis generation: advanced every time the basis the pooled transactions'
+    /// Phase-2 verdicts stand on may have changed (a protocol-version or cost-model change,
+    /// or any rollback). A submitter reads it BEFORE validating and hands it back to
+    /// [`Mempool::add_tx_full_at_generation`]; an admission whose generation moved in between
+    /// is refused, because the revalidation sweep that follows an advance has already run (or
+    /// is running) and would never see that transaction. Haskell closes the same window by
+    /// keeping the protocol version with every validated tx (`vtProtocolVersion`) and by
+    /// serialising `doAddTx` with the sync commit on one TMVar.
+    phase2_generation: AtomicU64,
+}
+
+/// A dimension of the mempool's capacity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapacityDimension {
+    /// The count of transactions (a dugite-only bound).
+    Transactions,
+    /// `msNumBytes`: each tx's `sizeTxF + 4`.
+    Bytes,
+    /// Execution-unit memory.
+    ExUnitsMem,
+    /// Execution-unit steps.
+    ExUnitsSteps,
+    /// Reference-script bytes (`txNonDistinctRefScriptsSize`).
+    RefScriptBytes,
+}
+
+impl std::fmt::Display for CapacityDimension {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            CapacityDimension::Transactions => "transaction count",
+            CapacityDimension::Bytes => "bytes",
+            CapacityDimension::ExUnitsMem => "ExUnits memory",
+            CapacityDimension::ExUnitsSteps => "ExUnits steps",
+            CapacityDimension::RefScriptBytes => "reference-script bytes",
+        })
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum MempoolError {
     #[error("Transaction already in mempool: {0}")]
     AlreadyExists(TransactionHash),
-    #[error("Mempool is full (max {max} transactions)")]
-    Full { max: usize },
+    /// The tx does not fit: adding it would take `dimension` of the mempool's measure past
+    /// its capacity `max`.
+    #[error("Mempool is full: {dimension} would exceed the capacity of {max}")]
+    Full {
+        dimension: CapacityDimension,
+        max: u64,
+    },
     #[error("Transaction too large: {size} bytes")]
     TooLarge { size: usize },
     #[error("Validation error: {0}")]
     ValidationFailed(String),
-    #[error("Insufficient priority: new tx fee density too low to evict existing transactions")]
-    InsufficientPriority,
+    /// The transaction was validated before the Phase-2 basis (protocol version / cost
+    /// models) the mempool stands on changed, so its Phase-2 verdict may not hold: it is NOT
+    /// admitted, and the submitter can validate it again against the new ledger.
+    #[error("Validated under a Phase-2 basis that has since changed (generation {validated} != {current})")]
+    StaleBasis { validated: u64, current: u64 },
     /// Rejected because another mempool tx already spends the same input.
     /// `claimed_by` is the hash of the tx that holds the conflicting input.
     #[error("Input conflict: input already claimed by mempool tx {claimed_by}")]
     InputConflict { claimed_by: TransactionHash },
-    /// Rejected because the virtual (chained) dependency chain exceeds the
-    /// admission depth limit.  Prevents adversarial O(N²) cascade eviction.
-    #[error("Virtual chain too deep: depth {depth} exceeds max {max}")]
-    VirtualChainTooDeep { depth: usize, max: usize },
 }
 
 /// Result of adding a transaction
@@ -321,16 +417,69 @@ impl Mempool {
             virtual_utxo: DashMap::new(),
             dependents: RwLock::new(HashMap::new()),
             total_bytes: RwLock::new(0),
+            total_measure_bytes: AtomicUsize::new(0),
+            max_tx_size: AtomicU64::new(0),
             total_ex_mem: AtomicU64::new(0),
             total_ex_steps: AtomicU64::new(0),
             total_ref_scripts_bytes: AtomicUsize::new(0),
             tx_count: AtomicUsize::new(0),
             config: RwLock::new(config),
+            capacity_override: RwLock::new(None),
             remote_fifo: Mutex::new(()),
             all_fifo: Mutex::new(()),
             tx_notify: Arc::new(tokio::sync::Notify::new()),
             tx_events: broadcast::channel(TX_EVENT_CHANNEL_CAP).0,
+            phase2_generation: AtomicU64::new(0),
         }
+    }
+
+    /// The current Phase-2 basis generation; read it BEFORE validating a transaction.
+    pub fn phase2_generation(&self) -> u64 {
+        self.phase2_generation.load(Ordering::SeqCst)
+    }
+
+    /// Record that the Phase-2 basis may have changed. Serialised with admission (it takes the
+    /// same lock `add_tx_full*` holds), so every admission either completed before this call
+    /// (its tx is in the pool for the revalidation that follows) or sees the new generation.
+    pub fn advance_phase2_generation(&self) -> u64 {
+        let _all_guard = lock_admission(&self.all_fifo);
+        self.phase2_generation.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// [`Self::add_tx`] for a tx validated while the generation was `validated_at`: charged
+    /// its `txInBlockSize` and its redeemers' ExUnits, no reference-script bytes.
+    pub fn add_tx_at_generation(
+        &self,
+        tx_hash: TransactionHash,
+        tx: Transaction,
+        size_bytes: usize,
+        validated_at: u64,
+    ) -> Result<MempoolAddResult, MempoolError> {
+        self.add_tx_measured_at_generation(
+            tx_hash,
+            tx,
+            size_bytes,
+            0,
+            TxOrigin::Local,
+            validated_at,
+        )
+    }
+
+    /// Hold one of the admission locks, so a test can observe which an admission path takes:
+    /// `remote` is the remote fairness lock (`remote_fifo`), otherwise `all_fifo`. An
+    /// admission that needs the held lock waits until the guard drops.
+    ///
+    /// Compiled only for this crate's own tests and under the `test-support` feature, which
+    /// dugite-node enables from its `[dev-dependencies]` alone: a release build of the node
+    /// has no way to take an admission lock from outside the crate.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn hold_admission_lock_for_test(&self, remote: bool) -> parking_lot::MutexGuard<'_, ()> {
+        lock_admission(if remote {
+            &self.remote_fifo
+        } else {
+            &self.all_fifo
+        })
     }
 
     /// Returns a handle to the tx arrival notification.
@@ -352,18 +501,22 @@ impl Mempool {
         self.tx_events.clone()
     }
 
-    /// Add a transaction to the mempool.
-    /// `fee` is the transaction fee (from tx body) used for priority ordering.
+    /// Add a transaction to the mempool, charged its body's fee and its redeemers' ExUnits.
+    ///
+    /// No reference-script bytes are charged (they need the UTxO): the node's admission paths
+    /// use [`add_tx_measured`](Self::add_tx_measured).
     pub fn add_tx(
         &self,
         tx_hash: TransactionHash,
         tx: Transaction,
         size_bytes: usize,
     ) -> Result<MempoolAddResult, MempoolError> {
-        self.add_tx_with_fee(tx_hash, tx, size_bytes, Lovelace(0))
+        let fee = tx.body.fee;
+        self.add_tx_with_fee(tx_hash, tx, size_bytes, fee)
     }
 
-    /// Add a transaction with explicit fee for priority ordering
+    /// Add a transaction with explicit fee for priority ordering, charged its redeemers'
+    /// ExUnits and no reference-script bytes.
     pub fn add_tx_with_fee(
         &self,
         tx_hash: TransactionHash,
@@ -371,15 +524,76 @@ impl Mempool {
         size_bytes: usize,
         fee: Lovelace,
     ) -> Result<MempoolAddResult, MempoolError> {
-        self.add_tx_full(tx_hash, tx, size_bytes, fee, 0, 0, 0, TxOrigin::Local)
+        let (ex_mem, ex_steps) = capacity::tx_total_ex_units(&tx);
+        let measure_bytes = capacity::tx_in_block_size(&tx, size_bytes as u64);
+        self.add_tx_admit(
+            tx_hash,
+            tx,
+            size_bytes,
+            usize::try_from(measure_bytes).unwrap_or(usize::MAX),
+            fee,
+            ex_mem,
+            ex_steps,
+            0,
+            TxOrigin::Local,
+            None,
+        )
+    }
+
+    /// Add a transaction charged its full Haskell measure: `txInBlockSize` (`sizeTxF + 4`,
+    /// [`capacity::tx_in_block_size`] of its `size_bytes`-byte wire encoding), its redeemers'
+    /// ExUnits and `ref_scripts_bytes` (`txNonDistinctRefScriptsSize`, see
+    /// [`capacity::measure_ref_scripts`]). Its body's fee is recorded with it.
+    pub fn add_tx_measured(
+        &self,
+        tx_hash: TransactionHash,
+        tx: Transaction,
+        size_bytes: usize,
+        ref_scripts_bytes: u64,
+        origin: TxOrigin,
+    ) -> Result<MempoolAddResult, MempoolError> {
+        let fee = tx.body.fee;
+        let (ex_mem, ex_steps) = capacity::tx_total_ex_units(&tx);
+        let measure_bytes = capacity::tx_in_block_size(&tx, size_bytes as u64);
+        self.add_tx_admit(
+            tx_hash,
+            tx,
+            size_bytes,
+            usize::try_from(measure_bytes).unwrap_or(usize::MAX),
+            fee,
+            ex_mem,
+            ex_steps,
+            usize::try_from(ref_scripts_bytes).unwrap_or(usize::MAX),
+            origin,
+            None,
+        )
+    }
+
+    /// The capacity check `pureTryAddTx` makes BEFORE it validates a tx
+    /// (ouroboros-consensus release-5.4.0.1 `Mempool/Update.hs` L227-236 and L423-425): does
+    /// `measure` fit what the mempool holds now?
+    ///
+    /// Haskell blocks the submitter while it does not; dugite refuses with
+    /// [`MempoolError::Full`]. Nothing is evicted, whatever the tx's fee. The insert
+    /// re-checks under its lock.
+    pub fn check_capacity(&self, measure: &TxMeasure) -> Result<(), MempoolError> {
+        match self.exceeds_capacity(
+            usize::try_from(measure.bytes).unwrap_or(usize::MAX),
+            measure.ex_mem,
+            measure.ex_steps,
+            usize::try_from(measure.ref_scripts_bytes).unwrap_or(usize::MAX),
+        ) {
+            Some((dimension, max)) => Err(MempoolError::Full { dimension, max }),
+            None => Ok(()),
+        }
     }
 
     /// Add a transaction with full multi-dimensional capacity tracking and fairness.
     ///
     /// This is the primary admission method. All dimensions (count, bytes, ExUnits,
-    /// reference scripts) are checked. If any dimension is exceeded, the mempool
-    /// attempts to evict lowest-fee-density transactions to make room — but only
-    /// if the new tx has higher fee density than the worst existing tx.
+    /// reference scripts) are checked. If any dimension would be exceeded the tx is
+    /// refused with [`MempoolError::Full`] and the pool is left as it was: admission
+    /// never evicts (Haskell's `pureTryAddTx` has no eviction).
     ///
     /// The `origin` parameter controls dual-FIFO fairness: remote submissions are
     /// serialized through an additional mutex so local clients get equal weight.
@@ -395,25 +609,199 @@ impl Mempool {
         ref_scripts_bytes: usize,
         origin: TxOrigin,
     ) -> Result<MempoolAddResult, MempoolError> {
+        self.add_tx_admit(
+            tx_hash,
+            tx,
+            size_bytes,
+            size_bytes.saturating_add(capacity::PER_TX_OVERHEAD as usize),
+            fee,
+            ex_units_mem,
+            ex_units_steps,
+            ref_scripts_bytes,
+            origin,
+            None,
+        )
+    }
+
+    /// [`Self::add_tx_full`] for a tx validated while the Phase-2 generation was
+    /// `validated_at`: refused with [`MempoolError::StaleBasis`] when it has moved since.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_tx_full_at_generation(
+        &self,
+        tx_hash: TransactionHash,
+        tx: Transaction,
+        size_bytes: usize,
+        fee: Lovelace,
+        ex_units_mem: u64,
+        ex_units_steps: u64,
+        ref_scripts_bytes: usize,
+        origin: TxOrigin,
+        validated_at: u64,
+    ) -> Result<MempoolAddResult, MempoolError> {
+        self.add_tx_admit(
+            tx_hash,
+            tx,
+            size_bytes,
+            size_bytes.saturating_add(capacity::PER_TX_OVERHEAD as usize),
+            fee,
+            ex_units_mem,
+            ex_units_steps,
+            ref_scripts_bytes,
+            origin,
+            Some(validated_at),
+        )
+    }
+
+    /// [`Self::add_tx_measured`] for a tx validated while the Phase-2 generation was
+    /// `validated_at`: the same full charge (`txInBlockSize`, ExUnits, reference-script bytes),
+    /// refused with [`MempoolError::StaleBasis`] when the generation has moved since.
+    pub fn add_tx_measured_at_generation(
+        &self,
+        tx_hash: TransactionHash,
+        tx: Transaction,
+        size_bytes: usize,
+        ref_scripts_bytes: u64,
+        origin: TxOrigin,
+        validated_at: u64,
+    ) -> Result<MempoolAddResult, MempoolError> {
+        let fee = tx.body.fee;
+        let (ex_mem, ex_steps) = capacity::tx_total_ex_units(&tx);
+        let measure_bytes = capacity::tx_in_block_size(&tx, size_bytes as u64);
+        self.add_tx_admit(
+            tx_hash,
+            tx,
+            size_bytes,
+            usize::try_from(measure_bytes).unwrap_or(usize::MAX),
+            fee,
+            ex_mem,
+            ex_steps,
+            usize::try_from(ref_scripts_bytes).unwrap_or(usize::MAX),
+            origin,
+            Some(validated_at),
+        )
+    }
+
+    /// The one insert every admission goes through. `measure_bytes` is the tx's
+    /// `txInBlockSize`. `validated_at` is the Phase-2 generation the tx was validated under
+    /// (`None` for an unstamped admission): when it is `Some` and the generation has moved,
+    /// the tx is refused with [`MempoolError::StaleBasis`], decided under the admission locks
+    /// so it serialises with [`Self::advance_phase2_generation`].
+    #[allow(clippy::too_many_arguments)]
+    fn add_tx_admit(
+        &self,
+        tx_hash: TransactionHash,
+        tx: Transaction,
+        size_bytes: usize,
+        measure_bytes: usize,
+        fee: Lovelace,
+        ex_units_mem: u64,
+        ex_units_steps: u64,
+        ref_scripts_bytes: usize,
+        origin: TxOrigin,
+        validated_at: Option<u64>,
+    ) -> Result<MempoolAddResult, MempoolError> {
         // Dual-FIFO fairness: remote acquires remote_fifo then all_fifo,
         // local acquires only all_fifo. This gives local clients equal weight
         // to ALL remote peers combined.
         let _remote_guard = if origin == TxOrigin::Remote {
-            Some(self.remote_fifo.lock())
+            Some(lock_admission(&self.remote_fifo))
         } else {
             None
         };
-        let _all_guard = self.all_fifo.lock();
+        let _all_guard = lock_admission(&self.all_fifo);
+
+        if let Some(validated) = validated_at {
+            let current = self.phase2_generation.load(Ordering::SeqCst);
+            if validated != current {
+                return Err(MempoolError::StaleBasis { validated, current });
+            }
+        }
 
         self.add_tx_inner(
             tx_hash,
             tx,
             size_bytes,
+            measure_bytes,
             fee,
             ex_units_mem,
             ex_units_steps,
             ref_scripts_bytes,
         )
+    }
+
+    /// Revalidate the whole pool against a new ledger state, atomically with respect to
+    /// admission: no submission can be admitted while it runs, and the pool goes straight from
+    /// its old set to the revalidated one, never through an empty state.
+    ///
+    /// This is ouroboros-consensus release-5.4.0.1 `implSyncWithLedger`
+    /// (`Mempool/Update.hs` L529-692): the revalidated state is committed under the mempool
+    /// state lock (`withTMVarAnd istate`, L651-681), so no `addTx` interleaves with the
+    /// revalidation it commits, and the capacity is recomputed from the new ledger state in
+    /// the same step (`revalidateTxsFor'`, `Mempool/Impl/Common.hs` L485-515, `isCapacity` at
+    /// L512). Haskell revalidates off the lock first and re-applies under it only the txs
+    /// added meanwhile; dugite holds both admission locks for the whole pass, which admits the
+    /// same interleavings (none) at the cost of a longer hold. The check is the ledger's
+    /// REAPPLY, not a full validation: `revalidateTxsFor'` calls `reapplyTxs` (L494), which
+    /// skips every `lblStatic` predicate, Plutus evaluation included (see
+    /// below).
+    ///
+    /// Every valid tx is kept, whatever the capacity: a shrunken capacity evicts nothing, the
+    /// pool is then over it and treated as full until blocks drain it
+    /// (`Mempool/Impl/Common.hs` L108-115). The capacity is therefore never exceeded by a NEW
+    /// admission, only by what the revalidated old set itself brings. Invalid txs are removed
+    /// in FIFO order (with their in-pool descendants), and kept txs keep their place and their
+    /// measure: a valid tx resolves the same reference inputs to the same outputs.
+    ///
+    /// `capacity_from` recomputes the capacity from these parameters inside the same critical
+    /// section. `make_check` builds the per-tx check once the locks are held, so it can read
+    /// the pool as it stands (its virtual UTxO). Returns the hashes the check rejected.
+    ///
+    /// This blocks for the whole pass, so async code must run it off the runtime's workers
+    /// (`tokio::task::spawn_blocking`). A submitter that meets the held locks on a worker
+    /// waits through `block_in_place` (see `lock_admission`), so the runtime keeps serving its
+    /// other tasks for the whole pass.
+    ///
+    /// The check must be cheap per tx, as the ledger's reapply is: cardano-ledger rev
+    /// 95b369053f `reapplyValidatedTx` (`Shelley/API/Mempool.hs` L420-439) reapplies with
+    /// `ValidateSuchThat (notElem lblStatic)` (L313-318) and falls back to `ValidateAll` only
+    /// when the protocol version's MAJOR changed; Plutus evaluation is `lblStatic`
+    /// (`when2Phase`, `Alonzo/Rules/Utxos.hs` L180-182, L418), so it is not re-run.
+    pub fn revalidate_atomically<G, F>(
+        &self,
+        capacity_from: Option<(
+            &dugite_primitives::protocol_params::ProtocolParameters,
+            dugite_primitives::era::Era,
+        )>,
+        make_check: G,
+    ) -> Vec<TransactionHash>
+    where
+        G: FnOnce(&Self) -> F,
+        F: FnMut(&Transaction) -> bool,
+    {
+        // The order every remote admission takes them in (`add_tx_admit`), so no deadlock.
+        let _remote_guard = lock_admission(&self.remote_fifo);
+        let _all_guard = lock_admission(&self.all_fifo);
+        // A revalidation is a basis event (it runs after a rollback): a submitter that
+        // validated before it and is parked on the locks we hold must not insert once they
+        // are released, because this pass never saw its tx. Advancing under the locks makes
+        // its stamp stale (`StaleBasis`), so it validates again against the new ledger.
+        self.phase2_generation.fetch_add(1, Ordering::SeqCst);
+        if let Some((pp, era)) = capacity_from {
+            self.update_capacity_from_params(pp, era);
+        }
+        let mut is_valid = make_check(self);
+        let mut removed = Vec::new();
+        for hash in self.tx_hashes_ordered() {
+            // Cloned so no map shard stays locked while the check runs.
+            let Some(tx) = self.txs.get(&hash).map(|entry| entry.tx.clone()) else {
+                continue; // removed already, as the descendant of an invalid tx
+            };
+            if !is_valid(&tx) {
+                self.remove_tx_with_reason(&hash, MempoolRemoveReason::Evicted);
+                removed.push(hash);
+            }
+        }
+        removed
     }
 
     /// Inner admission logic (called under fairness locks)
@@ -423,6 +811,7 @@ impl Mempool {
         tx_hash: TransactionHash,
         tx: Transaction,
         size_bytes: usize,
+        measure_bytes: usize,
         fee: Lovelace,
         ex_units_mem: u64,
         ex_units_steps: u64,
@@ -455,15 +844,25 @@ impl Mempool {
             }
         }
 
-        // Try eviction if any capacity dimension would be exceeded
-        if !self.ensure_capacity(
-            size_bytes,
-            fee.0,
+        // A tx that does not fit is refused; admission never evicts (`pureTryAddTx`,
+        // ouroboros-consensus release-5.4.0.1 `Mempool/Update.hs` L423-425).
+        if let Some((dimension, max)) = self.exceeds_capacity(
+            measure_bytes,
             ex_units_mem,
             ex_units_steps,
             ref_scripts_bytes,
-        )? {
-            return Err(MempoolError::InsufficientPriority);
+        ) {
+            debug!(
+                hash = %tx_hash.to_hex(),
+                %dimension,
+                max,
+                measure_bytes,
+                ex_mem = ex_units_mem,
+                ex_steps = ex_units_steps,
+                ref_scripts = ref_scripts_bytes,
+                "Mempool: full, refusing tx"
+            );
+            return Err(MempoolError::Full { dimension, max });
         }
 
         // Atomically reserve a slot: increment tx_count first, then check capacity.
@@ -476,19 +875,27 @@ impl Mempool {
         if count >= cfg_max_txs {
             self.tx_count.fetch_sub(1, Ordering::Relaxed);
             warn!(max = cfg_max_txs, "Mempool: full, rejecting tx");
-            return Err(MempoolError::Full { max: cfg_max_txs });
+            return Err(MempoolError::Full {
+                dimension: CapacityDimension::Transactions,
+                max: cfg_max_txs as u64,
+            });
         }
 
-        let total = *self.total_bytes.read();
-        if total + size_bytes > cfg_max_bytes {
+        // `msNumBytes` of the pool before this tx plus its `txInBlockSize`: the same sum
+        // `exceeds_capacity` checks, re-checked with the count slot reserved.
+        let total = self.total_measure_bytes.load(Ordering::Relaxed);
+        if total.saturating_add(measure_bytes) > cfg_max_bytes {
             self.tx_count.fetch_sub(1, Ordering::Relaxed);
             warn!(
-                size_bytes,
+                measure_bytes,
                 total,
                 max = cfg_max_bytes,
-                "Mempool: tx too large, rejecting"
+                "Mempool: full (bytes), rejecting tx"
             );
-            return Err(MempoolError::TooLarge { size: size_bytes });
+            return Err(MempoolError::Full {
+                dimension: CapacityDimension::Bytes,
+                max: cfg_max_bytes as u64,
+            });
         }
 
         // Populate claimed-inputs index before inserting the entry so that any
@@ -498,15 +905,29 @@ impl Mempool {
             self.claimed_inputs.insert(input.clone(), tx_hash);
         }
 
-        // Build the dependency graph: for each spending input, check whether it
-        // references an output of a currently-pending mempool tx via the virtual
-        // UTxO set.  If so, record this tx as a child of that parent so that
-        // cascading removal works correctly when the parent is removed.
+        // Build the dependency graph: for each spending, collateral or
+        // reference input, check whether it references an output of a
+        // currently-pending mempool tx via the virtual UTxO set.  If so,
+        // record this tx as a child of that parent so that cascading removal
+        // works correctly when the parent is removed.
         //
-        // G7: also enforce VIRTUAL_CHAIN_MAX_DEPTH — reject txs that would
-        // extend a virtual chain beyond the cap so that cascade eviction cost
-        // stays bounded at O(VIRTUAL_CHAIN_MAX_DEPTH * log N).  Haskell does
-        // not admit chained txs at all; our cap is a safe middle ground.
+        // A chain of any depth is admitted. Haskell validates each new tx
+        // against `isLedgerState`, the ledger with every mempool tx already
+        // applied (ouroboros-consensus 5.4.0.1 `Mempool/Impl/Common.hs`
+        // L137-143, `validateNewTransaction` L383-399), and bounds the pool by
+        // its capacity alone (`Mempool/Update.hs` L423-425); there is no depth
+        // limit. A depth cap here refused valid txs Haskell admits.
+        //
+        // Cost: recording an edge is O(1) here. Removing a parent visits each
+        // descendant once (`remove_tx_inner` keeps a visited set) and reads
+        // each of their edges once, so a cascade is O(descendants + their
+        // inputs) <= O(pool size + pool inputs); `max_transactions` and
+        // `maxTxSize` bound both. The post-block revalidation (`revalidate_all`) checks each tx
+        // once, so it is O(pool) however the txs are chained. Haskell pays
+        // more for the same events: `removeTxsEvenIfValid` and every sync
+        // reapply the WHOLE pool (`revalidateTxsFor`). A chain filling the
+        // pool is timed on every one of these paths in
+        // `tests/chain_admission.rs`.
         //
         // Note: `claimed_inputs` was populated just above for this tx's own
         // inputs.  We use `virtual_utxo` as the authoritative lookup because
@@ -515,44 +936,18 @@ impl Mempool {
         // virtual_utxo, the parent tx hash is `input.transaction_id`.
         {
             let mut dep_map = self.dependents.write();
-            for input in &tx.body.inputs {
+            for input in all_inputs(&tx) {
                 if self.virtual_utxo.contains_key(input) {
-                    // This spending input references an output from a pending
-                    // mempool tx.  Record the dependency so we can cascade
-                    // on removal.
+                    // This spending, collateral or reference input names an
+                    // output of a pending mempool tx.  Record the dependency
+                    // so we can cascade on removal.
                     let parent_hash = input.transaction_id;
                     // Guard against a tx referencing its own hash (impossible
                     // in practice but defensive).
                     if parent_hash != tx_hash {
-                        // Walk up the dependency chain to measure depth.
-                        let mut depth = 1usize;
-                        let mut ancestor = parent_hash;
-                        while let Some(grandparents) = dep_map
-                            .iter()
-                            .find_map(|(k, v)| if v.contains(&ancestor) { Some(k) } else { None })
-                            .copied()
-                        {
-                            depth += 1;
-                            if depth >= VIRTUAL_CHAIN_MAX_DEPTH {
-                                // Release inputs we already claimed before returning
-                                for inp in &tx.body.inputs {
-                                    self.claimed_inputs.remove(inp);
-                                }
-                                self.tx_count.fetch_sub(1, Ordering::Relaxed);
-                                warn!(
-                                    hash = %tx_hash.to_hex(),
-                                    depth,
-                                    max = VIRTUAL_CHAIN_MAX_DEPTH,
-                                    "Mempool: rejecting tx — virtual chain depth limit exceeded"
-                                );
-                                return Err(MempoolError::VirtualChainTooDeep {
-                                    depth,
-                                    max: VIRTUAL_CHAIN_MAX_DEPTH,
-                                });
-                            }
-                            ancestor = grandparents;
-                        }
-                        dep_map.entry(parent_hash).or_default().push(tx_hash);
+                        // A set: one edge per (parent, child), however many
+                        // of the parent's outputs the child needs.
+                        dep_map.entry(parent_hash).or_default().insert(tx_hash);
                     }
                 }
             }
@@ -573,6 +968,7 @@ impl Mempool {
             tx: tx.clone(),
             tx_hash,
             size_bytes,
+            measure_bytes,
             fee,
             ex_units_mem,
             ex_units_steps,
@@ -596,7 +992,7 @@ impl Mempool {
             let mut order = self.order.write();
             if order.len() >= ORDER_DEQUE_MAX {
                 // Hard cap hit — this should be unreachable in practice because
-                // ensure_capacity evicts before we get here, but treat it as a
+                // the count bound refuses before we get here, but treat it as a
                 // safety net against tombstone accumulation races.
                 warn!(
                     cap = ORDER_DEQUE_MAX,
@@ -607,6 +1003,8 @@ impl Mempool {
             order.push_back(tx_hash);
         }
         *self.total_bytes.write() += size_bytes;
+        self.total_measure_bytes
+            .fetch_add(measure_bytes, Ordering::Relaxed);
         self.total_ex_mem.fetch_add(ex_units_mem, Ordering::Relaxed);
         self.total_ex_steps
             .fetch_add(ex_units_steps, Ordering::Relaxed);
@@ -638,66 +1036,15 @@ impl Mempool {
         Ok(MempoolAddResult::Added)
     }
 
-    /// Ensure capacity across all dimensions by evicting lowest-fee-density txs.
-    /// Returns Ok(true) if capacity is available, Ok(false) if eviction wasn't
-    /// possible (new tx has insufficient priority), or Err on other failures.
-    fn ensure_capacity(
+    /// The first capacity dimension (and its capacity) that adding a tx of this measure would
+    /// exceed, or `None` if it fits. `new_measure_bytes` is the tx's `txInBlockSize`.
+    fn exceeds_capacity(
         &self,
-        new_size: usize,
-        new_fee: u64,
+        new_measure_bytes: usize,
         new_ex_mem: u64,
         new_ex_steps: u64,
         new_ref_scripts: usize,
-    ) -> Result<bool, MempoolError> {
-        loop {
-            let needs_eviction =
-                self.needs_eviction(new_size, new_ex_mem, new_ex_steps, new_ref_scripts);
-            if !needs_eviction {
-                return Ok(true);
-            }
-
-            // Find the worst (lowest fee density) tx
-            let worst = {
-                let fee_index = self.fee_index.read();
-                fee_index.iter().next_back().copied()
-            };
-
-            let worst = match worst {
-                Some(w) => w,
-                None => return Ok(true), // Empty mempool, capacity must be available
-            };
-
-            // Check if new tx has better fee density than the worst existing tx
-            let new_size_cmp = if new_size == 0 {
-                1u128
-            } else {
-                new_size as u128
-            };
-            let new_density = (new_fee as u128) * (worst.size as u128);
-            let worst_density = (worst.fee as u128) * new_size_cmp;
-            if new_density <= worst_density {
-                return Ok(false);
-            }
-
-            // Evict the worst tx
-            debug!(
-                evicted_hash = %worst.tx_hash.to_hex(),
-                evicted_fee = worst.fee,
-                evicted_size = worst.size,
-                "Mempool: evicting lowest-density tx for capacity"
-            );
-            self.remove_tx(&worst.tx_hash);
-        }
-    }
-
-    /// Check if any capacity dimension would be exceeded by adding a tx with the given resources.
-    fn needs_eviction(
-        &self,
-        new_size: usize,
-        new_ex_mem: u64,
-        new_ex_steps: u64,
-        new_ref_scripts: usize,
-    ) -> bool {
+    ) -> Option<(CapacityDimension, u64)> {
         let (cfg_max_txs, cfg_max_bytes, cfg_max_ex_mem, cfg_max_ex_steps, cfg_max_ref) = {
             let cfg = self.config.read();
             (
@@ -711,30 +1058,29 @@ impl Mempool {
 
         let count = self.tx_count.load(Ordering::Relaxed);
         if count >= cfg_max_txs {
-            return true;
+            return Some((CapacityDimension::Transactions, cfg_max_txs as u64));
         }
 
-        let total_bytes = *self.total_bytes.read();
-        if total_bytes + new_size > cfg_max_bytes {
-            return true;
+        if self.measured_bytes().saturating_add(new_measure_bytes) > cfg_max_bytes {
+            return Some((CapacityDimension::Bytes, cfg_max_bytes as u64));
         }
 
         let total_ex_mem = self.total_ex_mem.load(Ordering::Relaxed);
-        if total_ex_mem + new_ex_mem > cfg_max_ex_mem {
-            return true;
+        if total_ex_mem.saturating_add(new_ex_mem) > cfg_max_ex_mem {
+            return Some((CapacityDimension::ExUnitsMem, cfg_max_ex_mem));
         }
 
         let total_ex_steps = self.total_ex_steps.load(Ordering::Relaxed);
-        if total_ex_steps + new_ex_steps > cfg_max_ex_steps {
-            return true;
+        if total_ex_steps.saturating_add(new_ex_steps) > cfg_max_ex_steps {
+            return Some((CapacityDimension::ExUnitsSteps, cfg_max_ex_steps));
         }
 
         let total_ref = self.total_ref_scripts_bytes.load(Ordering::Relaxed);
-        if total_ref + new_ref_scripts > cfg_max_ref {
-            return true;
+        if total_ref.saturating_add(new_ref_scripts) > cfg_max_ref {
+            return Some((CapacityDimension::RefScriptBytes, cfg_max_ref as u64));
         }
 
-        false
+        None
     }
 
     /// Remove a transaction (when included in a block, evicted, or expired).
@@ -793,6 +1139,14 @@ impl Mempool {
         // O(1) tombstone instead of O(n) retain — compacted lazily
         self.order_tombstones.write().insert(*tx_hash);
 
+        // Unlink this tx from every parent still in the pool, so no parent
+        // keeps an edge to a tx that is gone (on every removal path, direct
+        // or not).
+        {
+            let mut dep_map = self.dependents.write();
+            unlink_from_parents(&mut dep_map, tx_hash, &entry.tx);
+        }
+
         // Release every spending input claimed by this tx so that
         // replacement or successor transactions can now be admitted.
         for input in &entry.tx.body.inputs {
@@ -816,6 +1170,8 @@ impl Mempool {
         self.fee_index.write().remove(&key);
 
         *self.total_bytes.write() -= entry.size_bytes;
+        self.total_measure_bytes
+            .fetch_sub(entry.measure_bytes, Ordering::Relaxed);
         self.total_ex_mem
             .fetch_sub(entry.ex_units_mem, Ordering::Relaxed);
         self.total_ex_steps
@@ -863,32 +1219,39 @@ impl Mempool {
                 self.dependents.write().remove(tx_hash);
                 return Some(removed_tx);
             }
+            // Each descendant is visited once: a tx with several parents in
+            // the cascade (a DAG, not a chain) is reached along every edge,
+            // and the visited set keeps it from being collected again. The
+            // walk is O(descendants + their edges).
             let mut all_children: Vec<TransactionHash> = Vec::new();
-            let mut bfs: Vec<TransactionHash> = {
+            {
                 let mut dep_map = self.dependents.write();
-                dep_map.remove(tx_hash).unwrap_or_default()
-            };
-
-            while !bfs.is_empty() {
-                let mut next: Vec<TransactionHash> = Vec::new();
-                for child_hash in &bfs {
-                    let grandchildren: Vec<TransactionHash> = {
-                        let mut dep_map = self.dependents.write();
-                        dep_map.remove(child_hash).unwrap_or_default()
-                    };
-                    next.extend(grandchildren);
+                let mut visited: HashSet<TransactionHash> = HashSet::new();
+                visited.insert(*tx_hash);
+                let mut bfs: VecDeque<TransactionHash> = dep_map
+                    .remove(tx_hash)
+                    .map(|children| children.into_iter().collect())
+                    .unwrap_or_default();
+                while let Some(child_hash) = bfs.pop_front() {
+                    if !visited.insert(child_hash) {
+                        continue;
+                    }
+                    if let Some(grandchildren) = dep_map.remove(&child_hash) {
+                        bfs.extend(grandchildren);
+                    }
+                    all_children.push(child_hash);
                 }
-                all_children.extend(bfs);
-                bfs = next;
             }
 
             if !all_children.is_empty() {
                 // Batch: collect all keys before acquiring fee_index write lock once.
                 let mut child_keys: Vec<FeeDensityKey> = Vec::with_capacity(all_children.len());
                 let mut child_byte_total: usize = 0;
+                let mut child_measure_total: usize = 0;
                 let mut child_ex_mem_total: u64 = 0;
                 let mut child_ex_steps_total: u64 = 0;
                 let mut child_ref_total: usize = 0;
+                let mut child_links: Vec<(TransactionHash, TransactionHash)> = Vec::new();
 
                 for child_hash in &all_children {
                     if let Some((_, child_entry)) = self.txs.remove(child_hash) {
@@ -898,6 +1261,11 @@ impl Mempool {
                         for input in &child_entry.tx.body.inputs {
                             self.claimed_inputs.remove(input);
                         }
+                        // A descendant may also hang off a parent OUTSIDE the
+                        // cascade; that parent must not keep an edge to it.
+                        child_links.extend(
+                            all_inputs(&child_entry.tx).map(|i| (i.transaction_id, *child_hash)),
+                        );
                         for (index, _) in child_entry.tx.body.outputs.iter().enumerate() {
                             let virt_input = TransactionInput {
                                 transaction_id: *child_hash,
@@ -912,6 +1280,7 @@ impl Mempool {
                             *child_hash,
                         ));
                         child_byte_total += child_entry.size_bytes;
+                        child_measure_total += child_entry.measure_bytes;
                         child_ex_mem_total += child_entry.ex_units_mem;
                         child_ex_steps_total += child_entry.ex_units_steps;
                         child_ref_total += child_entry.ref_scripts_bytes;
@@ -935,6 +1304,13 @@ impl Mempool {
                     }
                 }
 
+                {
+                    let mut dep_map = self.dependents.write();
+                    for (parent, child) in &child_links {
+                        unlink_edge(&mut dep_map, parent, child);
+                    }
+                }
+
                 // Single write lock for the entire batch
                 {
                     let mut fi = self.fee_index.write();
@@ -943,6 +1319,8 @@ impl Mempool {
                     }
                 }
                 *self.total_bytes.write() -= child_byte_total;
+                self.total_measure_bytes
+                    .fetch_sub(child_measure_total, Ordering::Relaxed);
                 self.total_ex_mem
                     .fetch_sub(child_ex_mem_total, Ordering::Relaxed);
                 self.total_ex_steps
@@ -1149,6 +1527,14 @@ impl Mempool {
         let mut total_ex_mem: u64 = 0;
         let mut total_ex_steps: u64 = 0;
         let mut seen = std::collections::HashSet::new();
+        // Txs left out below (refused by `accept`, e.g. TTL expired at the
+        // forge slot). A tx needing one of their outputs as a spending,
+        // collateral or reference input ([`all_inputs`]) is left out too:
+        // that input does not exist without its parent. Haskell's forge
+        // snapshot reapplies the pool at the forge
+        // slot in order (`computeSnapshot`, `Mempool/Impl/Common.hs` L532-551),
+        // which drops such a descendant the same way.
+        let mut left_out: HashSet<TransactionHash> = HashSet::new();
 
         // Take FIFO prefix (oldest first) that fits within block capacity.
         // Skip tombstoned entries and deduplicate (a hash can appear twice
@@ -1163,7 +1549,12 @@ impl Mempool {
             // Clone the entry out so the map shard is not held across `accept`.
             let entry = self.txs.get(tx_hash).map(|e| e.clone());
             if let Some(entry) = entry {
+                if all_inputs(&entry.tx).any(|i| left_out.contains(&i.transaction_id)) {
+                    left_out.insert(*tx_hash);
+                    continue;
+                }
                 if !accept(&entry.tx) {
+                    left_out.insert(*tx_hash);
                     continue;
                 }
                 if total_size + entry.size_bytes > max_size {
@@ -1224,6 +1615,23 @@ impl Mempool {
         *self.total_bytes.read()
     }
 
+    /// The byte dimension of the mempool's measure, Haskell's `msNumBytes`: every pooled tx's
+    /// `txInBlockSize` (`sizeTxF` plus [`capacity::PER_TX_OVERHEAD`]).
+    pub fn measured_bytes(&self) -> usize {
+        self.total_measure_bytes.load(Ordering::Relaxed)
+    }
+
+    /// The capacity the mempool enforces, as a [`TxMeasure`].
+    pub fn capacity_measure(&self) -> TxMeasure {
+        let cfg = self.config.read();
+        TxMeasure {
+            bytes: cfg.max_bytes as u64,
+            ex_mem: cfg.max_ex_mem,
+            ex_steps: cfg.max_ex_steps,
+            ref_scripts_bytes: cfg.max_ref_scripts_bytes as u64,
+        }
+    }
+
     /// Total execution memory units across all mempool transactions
     pub fn total_ex_mem(&self) -> u64 {
         self.total_ex_mem.load(Ordering::Relaxed)
@@ -1244,40 +1652,58 @@ impl Mempool {
         self.config.read().max_transactions
     }
 
-    /// Update mempool capacity limits from live protocol parameters.
+    /// Set `MempoolCapacityBytesOverride` (`None`: no override). It takes effect at the next
+    /// [`update_capacity_from_params`](Self::update_capacity_from_params).
+    /// The ledger's `maxTxSize` as of the last [`update_capacity_from_params`]
+    /// (`None` before the first), without touching the ledger lock.
     ///
-    /// Haskell cardano-node sets mempool capacity to `2 * blockCapacityTxMeasure`
-    /// (i.e., 2x the block's byte limit, execution-unit limits, and reference script
-    /// limit) and re-evaluates this at every epoch transition when protocol params
-    /// may have changed via governance actions.
+    /// [`update_capacity_from_params`]: Self::update_capacity_from_params
+    pub fn max_tx_size(&self) -> Option<u64> {
+        match self.max_tx_size.load(Ordering::Acquire) {
+            0 => None,
+            max => Some(max),
+        }
+    }
+
+    pub fn set_capacity_override(&self, override_bytes: Option<u32>) {
+        *self.capacity_override.write() = override_bytes;
+    }
+
+    /// Recompute the capacity from the ledger's protocol parameters and era
+    /// (`computeMempoolCapacity`, see [`capacity`]). Haskell recomputes it whenever the mempool
+    /// syncs with a new ledger state (`Mempool/Impl/Common.hs` L224, L512); a running node
+    /// calls this at startup and after every block applied and every rollback.
     ///
-    /// `max_block_body_size`  — from `ProtocolParameters::max_block_body_size`
-    /// `max_block_ex_mem`     — from `ProtocolParameters::max_block_ex_units.mem`
-    /// `max_block_ex_steps`   — from `ProtocolParameters::max_block_ex_units.steps`
+    /// A shrunken capacity evicts nothing: as in Haskell (`Impl/Common.hs` L108-115), a pool
+    /// over its capacity is treated as full until transactions leave it.
     pub fn update_capacity_from_params(
         &self,
-        max_block_body_size: u64,
-        max_block_ex_mem: u64,
-        max_block_ex_steps: u64,
+        pp: &dugite_primitives::protocol_params::ProtocolParameters,
+        era: dugite_primitives::era::Era,
     ) {
+        self.max_tx_size.store(pp.max_tx_size, Ordering::Release);
+        let override_bytes = *self.capacity_override.read();
+        let cap =
+            capacity::compute_mempool_capacity(capacity::block_capacity(pp, era), override_bytes);
+        let to_usize = |v: u64| usize::try_from(v).unwrap_or(usize::MAX);
         let mut cfg = self.config.write();
-        let old_bytes = cfg.max_bytes;
-        let old_ex_mem = cfg.max_ex_mem;
-        let old_ex_steps = cfg.max_ex_steps;
-
-        cfg.max_bytes = (max_block_body_size as usize).saturating_mul(2);
-        cfg.max_ex_mem = max_block_ex_mem.saturating_mul(2);
-        cfg.max_ex_steps = max_block_ex_steps.saturating_mul(2);
-
-        if cfg.max_bytes != old_bytes
-            || cfg.max_ex_mem != old_ex_mem
-            || cfg.max_ex_steps != old_ex_steps
-        {
+        let changed = cfg.max_bytes != to_usize(cap.bytes)
+            || cfg.max_ex_mem != cap.ex_mem
+            || cfg.max_ex_steps != cap.ex_steps
+            || cfg.max_ref_scripts_bytes != to_usize(cap.ref_scripts_bytes);
+        if changed {
+            cfg.max_bytes = to_usize(cap.bytes);
+            cfg.max_ex_mem = cap.ex_mem;
+            cfg.max_ex_steps = cap.ex_steps;
+            cfg.max_ref_scripts_bytes = to_usize(cap.ref_scripts_bytes);
             info!(
+                %era,
                 max_bytes = cfg.max_bytes,
                 max_ex_mem = cfg.max_ex_mem,
                 max_ex_steps = cfg.max_ex_steps,
-                "Mempool capacity updated from protocol params",
+                max_ref_scripts_bytes = cfg.max_ref_scripts_bytes,
+                ?override_bytes,
+                "Mempool capacity set from the protocol parameters",
             );
         }
     }
@@ -1511,6 +1937,7 @@ impl Mempool {
         self.virtual_utxo.clear();
         self.dependents.write().clear();
         *self.total_bytes.write() = 0;
+        self.total_measure_bytes.store(0, Ordering::Relaxed);
         self.total_ex_mem.store(0, Ordering::Relaxed);
         self.total_ex_steps.store(0, Ordering::Relaxed);
         self.total_ref_scripts_bytes.store(0, Ordering::Relaxed);
@@ -1532,6 +1959,7 @@ impl Mempool {
         self.virtual_utxo.clear();
         self.dependents.write().clear();
         *self.total_bytes.write() = 0;
+        self.total_measure_bytes.store(0, Ordering::Relaxed);
         self.total_ex_mem.store(0, Ordering::Relaxed);
         self.total_ex_steps.store(0, Ordering::Relaxed);
         self.total_ref_scripts_bytes.store(0, Ordering::Relaxed);
@@ -1668,6 +2096,23 @@ impl dugite_primitives::mempool::MempoolProvider for Mempool {
             total_bytes: snap.total_bytes,
             tx_hashes: snap.tx_hashes,
         }
+    }
+}
+
+/// Take an admission lock. Held for a whole revalidation pass, so a submitter can meet it
+/// for long: on a multi-threaded tokio runtime the wait goes through `block_in_place`, which
+/// hands this worker's other tasks to another thread instead of parking them behind the lock.
+/// Off a runtime (or on a current-thread one, where `block_in_place` is not allowed) it is a
+/// plain blocking lock.
+fn lock_admission(lock: &Mutex<()>) -> parking_lot::MutexGuard<'_, ()> {
+    if let Some(guard) = lock.try_lock() {
+        return guard;
+    }
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| lock.lock())
+        }
+        _ => lock.lock(),
     }
 }
 
@@ -2955,7 +3400,6 @@ mod tests {
         assert_eq!(mempool.total_ex_steps(), 4000);
 
         // Add tx with 200 mem — would exceed max_ex_mem (900+200=1100 > 1000)
-        // New tx has same fee density as existing, so eviction should fail
         let result = mempool.add_tx_full(
             Hash32::from_bytes([3u8; 32]),
             make_dummy_tx(),
@@ -3005,113 +3449,400 @@ mod tests {
         assert!(result.is_err());
     }
 
-    #[test]
-    fn test_eviction_frees_all_dimensions() {
-        let config = MempoolConfig {
-            max_transactions: 2,
-            max_ex_mem: 1000,
-            ..default_config()
-        };
-        let mempool = Mempool::new(config);
-
-        // tx1: low fee density, high ex_mem
-        mempool
-            .add_tx_full(
-                Hash32::from_bytes([1u8; 32]),
-                make_dummy_tx(),
-                100,
-                Lovelace(100),
-                800,
-                0,
-                0,
-                TxOrigin::Local,
-            )
-            .unwrap();
-
-        // tx2: medium fee density
-        mempool
-            .add_tx_full(
-                Hash32::from_bytes([2u8; 32]),
-                make_dummy_tx(),
-                100,
-                Lovelace(200),
-                100,
-                0,
-                0,
-                TxOrigin::Local,
-            )
-            .unwrap();
-
-        assert_eq!(mempool.len(), 2);
-        assert_eq!(mempool.total_ex_mem(), 900);
-
-        // tx3: highest fee density — should evict tx1 (lowest density)
-        let result = mempool.add_tx_full(
-            Hash32::from_bytes([3u8; 32]),
-            make_dummy_tx(),
-            100,
-            Lovelace(500),
-            50,
-            0,
-            0,
-            TxOrigin::Local,
-        );
-        assert!(result.is_ok());
-        assert_eq!(mempool.len(), 2);
-        assert!(!mempool.contains(&Hash32::from_bytes([1u8; 32]))); // evicted
-        assert!(mempool.contains(&Hash32::from_bytes([2u8; 32])));
-        assert!(mempool.contains(&Hash32::from_bytes([3u8; 32])));
-        // ex_mem should be 100 (tx2) + 50 (tx3) = 150
-        assert_eq!(mempool.total_ex_mem(), 150);
+    /// Everything an observer can read of the pool's content and measure.
+    fn pool_fingerprint(mempool: &Mempool) -> (Vec<TransactionHash>, usize, u64, u64, usize) {
+        (
+            mempool.tx_hashes_ordered(),
+            mempool.measured_bytes(),
+            mempool.total_ex_mem(),
+            mempool.total_ex_steps(),
+            mempool.total_ref_scripts_bytes(),
+        )
     }
 
+    /// Admission never evicts (`pureTryAddTx`, ouroboros-consensus release-5.4.0.1
+    /// `Mempool/Update.hs` L423-425): a full pool refuses a tx paying any fee, from either
+    /// origin, in every dimension, and is left exactly as it was.
     #[test]
-    fn test_eviction_insufficient_priority() {
-        let config = MempoolConfig {
+    fn a_full_pool_refuses_a_higher_fee_tx_and_evicts_nothing() {
+        // (count, bytes, ex_mem, ex_steps, ref) of the tx that no longer fits; each fills one
+        // dimension of the config below on top of the two pooled txs.
+        let overflow: [(usize, u64, u64, usize); 4] = [
+            (100, 0, 0, 0), // bytes: 2 * 104 + 104 > 300
+            (1, 300, 0, 0), // ex_mem: 800 + 300 > 1000
+            (1, 0, 300, 0), // ex_steps
+            (1, 0, 0, 300), // ref scripts
+        ];
+        for (size, mem, steps, refs) in overflow {
+            for origin in [TxOrigin::Local, TxOrigin::Remote] {
+                let mempool = Mempool::new(MempoolConfig {
+                    max_transactions: 16,
+                    max_bytes: 300,
+                    max_ex_mem: 1000,
+                    max_ex_steps: 1000,
+                    max_ref_scripts_bytes: 1000,
+                });
+                for (i, fee) in [(1u8, 100u64), (2, 200)] {
+                    mempool
+                        .add_tx_full(
+                            Hash32::from_bytes([i; 32]),
+                            make_dummy_tx(),
+                            100,
+                            Lovelace(fee),
+                            400,
+                            400,
+                            400,
+                            TxOrigin::Local,
+                        )
+                        .unwrap();
+                }
+                let before = pool_fingerprint(&mempool);
+                let measure = TxMeasure {
+                    bytes: size as u64 + capacity::PER_TX_OVERHEAD,
+                    ex_mem: mem,
+                    ex_steps: steps,
+                    ref_scripts_bytes: refs as u64,
+                };
+                assert!(
+                    matches!(
+                        mempool.check_capacity(&measure),
+                        Err(MempoolError::Full { .. })
+                    ),
+                    "the pre-validation check refuses"
+                );
+                let result = mempool.add_tx_full(
+                    Hash32::from_bytes([3u8; 32]),
+                    make_dummy_tx(),
+                    size,
+                    Lovelace(u64::MAX / 2), // outbids every pooled tx by any measure
+                    mem,
+                    steps,
+                    refs,
+                    origin,
+                );
+                assert!(
+                    matches!(result, Err(MempoolError::Full { .. })),
+                    "{origin:?} {size}/{mem}/{steps}/{refs}: {result:?}"
+                );
+                assert_eq!(pool_fingerprint(&mempool), before, "the pool is unchanged");
+                assert!(!mempool.contains(&Hash32::from_bytes([3u8; 32])));
+            }
+        }
+    }
+
+    /// Revalidation keeps every valid tx past a capacity that has shrunk (ouroboros-consensus
+    /// release-5.4.0.1 `Mempool/Impl/Common.hs` L108-115), and the pool is then full for
+    /// ordinary admission.
+    #[test]
+    fn revalidation_keeps_every_valid_tx_past_a_shrunken_capacity() {
+        let mempool = Mempool::new(MempoolConfig {
+            max_bytes: 400,
+            ..default_config()
+        });
+        for i in 1..=3u8 {
+            mempool
+                .add_tx(Hash32::from_bytes([i; 32]), make_dummy_tx(), 100)
+                .expect("fits");
+        }
+        mempool.config.write().max_bytes = 210;
+        let removed = mempool.revalidate_atomically(None, |_| |_: &Transaction| true);
+        assert!(removed.is_empty());
+        assert_eq!(mempool.len(), 3);
+        assert_eq!(mempool.measured_bytes(), 3 * 104);
+        let result = mempool.add_tx(Hash32::from_bytes([4u8; 32]), make_dummy_tx(), 1);
+        assert!(
+            matches!(result, Err(MempoolError::Full { .. })),
+            "{result:?}"
+        );
+    }
+
+    /// A submission racing a revalidation is never admitted into an emptied pool. The pool is
+    /// over its shrunken capacity (3 txs, room for 2); a local and a remote submission arrive
+    /// while the revalidation runs. They wait for it, then are refused: the pool never passes
+    /// max(revalidated set, capacity) and is never observed empty. Non-atomically (drain, then
+    /// re-add) both are admitted into the empty pool and the re-add takes it to 5.
+    #[test]
+    fn a_submission_racing_revalidation_is_refused_and_never_sees_an_empty_pool() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let mempool = Arc::new(Mempool::new(MempoolConfig {
+            max_bytes: 400,
+            ..default_config()
+        }));
+        let old: Vec<TransactionHash> = (1..=3u8)
+            .map(|i| {
+                let hash = Hash32::from_bytes([i; 32]);
+                mempool.add_tx(hash, make_dummy_tx(), 100).expect("fits");
+                hash
+            })
+            .collect();
+        mempool.config.write().max_bytes = 210;
+        let capacity_txs = 2usize;
+
+        // The racers submit only once the revalidation is under way.
+        let go = Arc::new(std::sync::Barrier::new(3));
+        let (done_tx, done_rx) =
+            mpsc::channel::<(TxOrigin, Result<MempoolAddResult, MempoolError>)>();
+        let racers: Vec<_> = [(TxOrigin::Local, 7u8), (TxOrigin::Remote, 8u8)]
+            .into_iter()
+            .map(|(origin, n)| {
+                let mempool = mempool.clone();
+                let go = go.clone();
+                let done = done_tx.clone();
+                std::thread::spawn(move || {
+                    go.wait();
+                    let tx = make_dummy_tx();
+                    let result =
+                        mempool.add_tx_measured(Hash32::from_bytes([n; 32]), tx, 100, 0, origin);
+                    done.send((origin, result)).unwrap();
+                })
+            })
+            .collect();
+
+        let mut seen_during_revalidation = Vec::new();
+        let mut finished_during_revalidation = Vec::new();
+        let removed = mempool.revalidate_atomically(None, |_| {
+            |_tx: &Transaction| {
+                if seen_during_revalidation.is_empty() {
+                    go.wait();
+                    // Give the racers every chance to be admitted: wait for both to finish, or
+                    // for long enough that they are evidently blocked.
+                    for _ in 0..2 {
+                        if let Ok(r) = done_rx.recv_timeout(Duration::from_millis(500)) {
+                            finished_during_revalidation.push(r);
+                        }
+                    }
+                }
+                seen_during_revalidation.push(mempool.len());
+                true
+            }
+        });
+        for r in racers {
+            r.join().unwrap();
+        }
+        let mut results = finished_during_revalidation;
+        while let Ok(r) = done_rx.try_recv() {
+            results.push(r);
+        }
+
+        assert!(removed.is_empty());
+        assert!(
+            seen_during_revalidation.iter().all(|&n| n >= old.len()),
+            "the pool was observed below its old set mid-revalidation: {seen_during_revalidation:?}"
+        );
+        assert_eq!(results.len(), 2);
+        for (origin, result) in &results {
+            assert!(
+                matches!(result, Err(MempoolError::Full { .. })),
+                "{origin:?} was admitted during revalidation: {result:?}"
+            );
+        }
+        assert!(
+            mempool.len() <= old.len().max(capacity_txs),
+            "{}",
+            mempool.len()
+        );
+        assert_eq!(mempool.tx_hashes_ordered(), old);
+    }
+
+    /// A long revalidation does not starve the runtime: it runs on the blocking pool, and
+    /// submitters that meet its locks on runtime workers wait without parking those workers.
+    /// On a 2-worker runtime, 4 submitter tasks hit the locks during a 0.6 s pass while a
+    /// 10 ms ticker on the same runtime must keep firing; every submission is still refused
+    /// (the pool is at its capacity) and none is admitted mid-pass.
+    #[test]
+    fn a_long_revalidation_does_not_starve_the_runtime() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mempool = Arc::new(Mempool::new(MempoolConfig {
+                max_transactions: 60,
+                ..default_config()
+            }));
+            for i in 0..60u32 {
+                let mut id = [0u8; 32];
+                id[..4].copy_from_slice(&i.to_be_bytes());
+                mempool
+                    .add_tx(Hash32::from_bytes(id), make_dummy_tx(), 100)
+                    .expect("fits");
+            }
+            // A ticker on the runtime's workers, like every protocol task, running before the
+            // pass starts.
+            let ticks = Arc::new(AtomicU64::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let ticker = {
+                let (ticks, stop) = (ticks.clone(), stop.clone());
+                tokio::spawn(async move {
+                    let mut interval = tokio::time::interval(Duration::from_millis(10));
+                    while !stop.load(Ordering::SeqCst) {
+                        interval.tick().await;
+                        ticks.fetch_add(1, Ordering::SeqCst);
+                    }
+                })
+            };
+            while ticks.load(Ordering::SeqCst) < 3 {
+                tokio::task::yield_now().await;
+            }
+            let in_pass = Arc::new(AtomicBool::new(false));
+            let pass = {
+                let in_pass = in_pass.clone();
+                let mempool = mempool.clone();
+                tokio::task::spawn_blocking(move || {
+                    mempool.revalidate_atomically(None, move |_| {
+                        move |_tx: &Transaction| {
+                            in_pass.store(true, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(10));
+                            true
+                        }
+                    })
+                })
+            };
+            while !in_pass.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+            // More submitters than workers: parked on the lock, they would take every worker.
+            let submitters: Vec<_> = (0..4u8)
+                .map(|n| {
+                    let mempool = mempool.clone();
+                    tokio::spawn(async move {
+                        mempool.add_tx_measured(
+                            Hash32::from_bytes([0xF0 | n; 32]),
+                            make_dummy_tx(),
+                            100,
+                            0,
+                            TxOrigin::Remote,
+                        )
+                    })
+                })
+                .collect();
+            let started = Instant::now();
+            let ticks_at_start = ticks.load(Ordering::SeqCst);
+            assert!(pass.await.unwrap().is_empty());
+            let elapsed = started.elapsed();
+            let ticks_during = ticks.load(Ordering::SeqCst) - ticks_at_start;
+            stop.store(true, Ordering::SeqCst);
+            ticker.await.unwrap();
+            for s in submitters {
+                let result = s.await.unwrap();
+                assert!(
+                    matches!(result, Err(MempoolError::Full { .. })),
+                    "{result:?}"
+                );
+            }
+            assert_eq!(mempool.len(), 60);
+            assert!(
+                elapsed >= Duration::from_millis(300),
+                "the pass ran for {elapsed:?}"
+            );
+            // 10 ms ticks: at least a third of them must have fired while the pass ran.
+            let expected = elapsed.as_millis() as u64 / 10;
+            assert!(
+                ticks_during * 3 >= expected,
+                "the runtime starved: {ticks_during} ticks in {elapsed:?} (expected ~{expected})"
+            );
+        });
+    }
+
+    /// The count bound refuses the same way: no eviction, whatever the fee.
+    #[test]
+    fn a_pool_at_its_count_bound_refuses_and_evicts_nothing() {
+        let mempool = Mempool::new(MempoolConfig {
             max_transactions: 2,
             ..default_config()
-        };
-        let mempool = Mempool::new(config);
-
-        // Fill with high-fee txs
-        mempool
-            .add_tx_full(
-                Hash32::from_bytes([1u8; 32]),
-                make_dummy_tx(),
-                100,
-                Lovelace(1000),
-                0,
-                0,
-                0,
-                TxOrigin::Local,
-            )
-            .unwrap();
-        mempool
-            .add_tx_full(
-                Hash32::from_bytes([2u8; 32]),
-                make_dummy_tx(),
-                100,
-                Lovelace(900),
-                0,
-                0,
-                0,
-                TxOrigin::Local,
-            )
-            .unwrap();
-
-        // Try to add low-fee tx — should fail with InsufficientPriority
+        });
+        for (i, fee) in [(1u8, 1u64), (2, 1)] {
+            mempool
+                .add_tx_full(
+                    Hash32::from_bytes([i; 32]),
+                    make_dummy_tx(),
+                    100,
+                    Lovelace(fee),
+                    0,
+                    0,
+                    0,
+                    TxOrigin::Local,
+                )
+                .unwrap();
+        }
+        let before = pool_fingerprint(&mempool);
         let result = mempool.add_tx_full(
             Hash32::from_bytes([3u8; 32]),
             make_dummy_tx(),
             100,
-            Lovelace(50),
+            Lovelace(1_000_000),
             0,
             0,
             0,
-            TxOrigin::Local,
+            TxOrigin::Remote,
         );
-        assert!(matches!(result, Err(MempoolError::InsufficientPriority)));
-        assert_eq!(mempool.len(), 2);
+        assert!(
+            matches!(
+                result,
+                Err(MempoolError::Full {
+                    dimension: CapacityDimension::Transactions,
+                    max: 2
+                })
+            ),
+            "{result:?}"
+        );
+        assert_eq!(pool_fingerprint(&mempool), before);
+    }
+
+    /// One byte accounting, Haskell's `txInBlockSize` (size + 4 per tx): a pool filled to
+    /// exactly its byte capacity holds it, and a tx one byte too large for the room left is
+    /// refused, both by the pre-validation check and by the insert.
+    #[test]
+    fn byte_capacity_is_filled_exactly_with_four_bytes_per_tx() {
+        let mempool = Mempool::new(MempoolConfig {
+            max_bytes: 2 * (100 + 4) + (50 + 4),
+            ..default_config()
+        });
+        let add = |i: u8, size: usize| {
+            mempool.add_tx_full(
+                Hash32::from_bytes([i; 32]),
+                make_dummy_tx(),
+                size,
+                Lovelace(1),
+                0,
+                0,
+                0,
+                TxOrigin::Local,
+            )
+        };
+        add(1, 100).unwrap();
+        add(2, 100).unwrap();
+        assert_eq!(mempool.measured_bytes(), 208);
+        // 54 bytes of room: a 51-byte tx (measure 55) is refused, a 50-byte one fits exactly.
+        let too_big = TxMeasure {
+            bytes: 51 + capacity::PER_TX_OVERHEAD,
+            ..TxMeasure::default()
+        };
+        assert!(matches!(
+            mempool.check_capacity(&too_big),
+            Err(MempoolError::Full {
+                dimension: CapacityDimension::Bytes,
+                max: 262
+            })
+        ));
+        assert!(matches!(add(3, 51), Err(MempoolError::Full { .. })));
+        let fits = TxMeasure {
+            bytes: 50 + capacity::PER_TX_OVERHEAD,
+            ..TxMeasure::default()
+        };
+        assert!(mempool.check_capacity(&fits).is_ok());
+        add(4, 50).expect("fills the byte capacity exactly");
+        assert_eq!(mempool.measured_bytes(), 2 * (100 + 4) + (50 + 4));
+        assert!(
+            matches!(add(5, 0), Err(MempoolError::Full { .. })),
+            "a full pool takes nothing"
+        );
     }
 
     #[test]
@@ -3430,7 +4161,7 @@ mod tests {
     // ===== Capacity limit tests =====
 
     #[test]
-    fn test_max_transactions_evicts_lowest_density() {
+    fn test_max_transactions_refuses_without_evicting() {
         let config = MempoolConfig {
             max_transactions: 3,
             max_bytes: 1_000_000,
@@ -3457,7 +4188,8 @@ mod tests {
         }
         assert_eq!(mempool.len(), 3);
 
-        // Add tx with higher fee density than the lowest - should evict tx [1]
+        // A tx with a higher fee density than any pooled tx is refused: admission never
+        // evicts (`pureTryAddTx`).
         let result = mempool.add_tx_full(
             Hash32::from_bytes([4u8; 32]),
             make_tx_with_fee(5000),
@@ -3468,11 +4200,19 @@ mod tests {
             0,
             TxOrigin::Local,
         );
-        assert!(result.is_ok());
+        assert!(
+            matches!(
+                result,
+                Err(MempoolError::Full {
+                    dimension: CapacityDimension::Transactions,
+                    max: 3
+                })
+            ),
+            "{result:?}"
+        );
         assert_eq!(mempool.len(), 3);
-        // Lowest fee density (tx [1], fee=1000) should have been evicted
-        assert!(!mempool.contains(&Hash32::from_bytes([1u8; 32])));
-        assert!(mempool.contains(&Hash32::from_bytes([4u8; 32])));
+        assert!(mempool.contains(&Hash32::from_bytes([1u8; 32])));
+        assert!(!mempool.contains(&Hash32::from_bytes([4u8; 32])));
     }
 
     #[test]
@@ -3514,7 +4254,8 @@ mod tests {
             )
             .unwrap();
 
-        // Add tx of 200 bytes with higher fee density - should evict lowest to make room
+        // A third 200-byte tx (measure 204, 408 + 204 > 500) is refused whatever its fee;
+        // nothing is evicted.
         let result = mempool.add_tx_full(
             Hash32::from_bytes([3u8; 32]),
             make_tx_with_fee(300),
@@ -3525,10 +4266,13 @@ mod tests {
             0,
             TxOrigin::Local,
         );
-        assert!(result.is_ok());
+        assert!(
+            matches!(result, Err(MempoolError::Full { .. })),
+            "{result:?}"
+        );
         assert_eq!(mempool.len(), 2);
-        // Lowest density tx should have been evicted
-        assert!(!mempool.contains(&Hash32::from_bytes([1u8; 32])));
+        assert!(mempool.contains(&Hash32::from_bytes([1u8; 32])));
+        assert_eq!(mempool.measured_bytes(), 408);
     }
 
     #[test]
@@ -3556,7 +4300,7 @@ mod tests {
             )
             .unwrap();
 
-        // Add tx consuming 600 ex_mem with higher density - should evict first
+        // A second 600-ex_mem tx does not fit; it is refused, whatever its fee.
         let result = mempool.add_tx_full(
             Hash32::from_bytes([2u8; 32]),
             make_tx_with_fee(200),
@@ -3567,10 +4311,13 @@ mod tests {
             0,
             TxOrigin::Local,
         );
-        assert!(result.is_ok());
+        assert!(
+            matches!(result, Err(MempoolError::Full { .. })),
+            "{result:?}"
+        );
         assert_eq!(mempool.len(), 1);
-        assert!(mempool.contains(&Hash32::from_bytes([2u8; 32])));
-        assert!(!mempool.contains(&Hash32::from_bytes([1u8; 32])));
+        assert!(mempool.contains(&Hash32::from_bytes([1u8; 32])));
+        assert_eq!(mempool.total_ex_mem(), 600);
     }
 
     #[test]
@@ -3598,7 +4345,7 @@ mod tests {
             )
             .unwrap();
 
-        // Add tx consuming 3000 ex_steps with higher density - should evict first
+        // A second 3000-ex_steps tx does not fit; it is refused, whatever its fee.
         let result = mempool.add_tx_full(
             Hash32::from_bytes([2u8; 32]),
             make_tx_with_fee(200),
@@ -3609,13 +4356,17 @@ mod tests {
             0,
             TxOrigin::Local,
         );
-        assert!(result.is_ok());
+        assert!(
+            matches!(result, Err(MempoolError::Full { .. })),
+            "{result:?}"
+        );
         assert_eq!(mempool.len(), 1);
-        assert!(mempool.contains(&Hash32::from_bytes([2u8; 32])));
+        assert!(mempool.contains(&Hash32::from_bytes([1u8; 32])));
+        assert_eq!(mempool.total_ex_steps(), 3000);
     }
 
     #[test]
-    fn test_fee_density_ordering_after_eviction() {
+    fn test_fee_density_ordering_after_removal() {
         let config = MempoolConfig {
             max_transactions: 3,
             max_bytes: 1_000_000,
@@ -3648,7 +4399,8 @@ mod tests {
         assert_eq!(txs[1].body.fee, Lovelace(200));
         assert_eq!(txs[2].body.fee, Lovelace(100)); // lowest
 
-        // Evict lowest by adding a higher-fee tx
+        // Remove the lowest (as a block including it would), then add a higher-fee tx
+        mempool.remove_tx(&Hash32::from_bytes([1u8; 32]));
         mempool
             .add_tx_full(
                 Hash32::from_bytes([4u8; 32]),
@@ -4565,6 +5317,64 @@ mod tests {
         // Remove one child — the other child + parent should remain
         mempool.remove_tx(&child1_hash);
         assert_eq!(mempool.len(), 2);
+        // ... and the parent keeps no edge to the removed child.
+        assert_edges_name_only_pooled_txs(&mempool);
+        assert!(!mempool.dependents.read()[&hash_a].contains(&child1_hash));
+
+        // Each child removed on its own: no entry is left for the parent.
+        mempool.remove_tx_with_reason(&child2_hash, MempoolRemoveReason::Evicted);
+        assert_edges_name_only_pooled_txs(&mempool);
+        assert!(mempool.dependents.read().is_empty());
+    }
+
+    /// Every key of the edge map and every child it lists is a tx in the pool.
+    fn assert_edges_name_only_pooled_txs(mempool: &Mempool) {
+        let dep_map = mempool.dependents.read();
+        for (parent, children) in dep_map.iter() {
+            assert!(
+                mempool.contains(parent),
+                "edge map has a key for {parent:?}, which is not in the pool"
+            );
+            for child in children {
+                assert!(
+                    mempool.contains(child),
+                    "edge map lists {child:?} under {parent:?}, but it is not in the pool"
+                );
+            }
+        }
+    }
+
+    /// A child with two parents goes when one of them is evicted; the OTHER
+    /// parent, still in the pool and outside the cascade, keeps no edge to it.
+    #[test]
+    fn test_cascaded_child_is_unlinked_from_a_parent_outside_the_cascade() {
+        let mempool = Mempool::new(default_config());
+        let (tx_a, hash_a) = make_tx_with_outputs(&[1_000_000]);
+        mempool.add_tx(hash_a, tx_a, 200).unwrap();
+        let (tx_b, hash_b) = make_tx_with_outputs(&[1_000_000]);
+        mempool.add_tx(hash_b, tx_b, 200).unwrap();
+
+        // The child spends an output of each.
+        let mut child = make_tx_spending_virtual(hash_a, 0);
+        child.body.inputs.push(TransactionInput {
+            transaction_id: hash_b,
+            index: 0,
+        });
+        let child_hash = child.hash;
+        mempool.add_tx(child_hash, child, 200).unwrap();
+        assert!(mempool.dependents.read()[&hash_b].contains(&child_hash));
+
+        mempool.remove_tx_with_reason(&hash_a, MempoolRemoveReason::Evicted);
+        assert!(
+            !mempool.contains(&child_hash),
+            "the child survived parent A"
+        );
+        assert!(mempool.contains(&hash_b), "parent B is outside the cascade");
+        assert_edges_name_only_pooled_txs(&mempool);
+        assert!(
+            !mempool.dependents.read().contains_key(&hash_b),
+            "parent B keeps an entry for its only child, which is gone"
+        );
     }
 
     /// Multiple outputs: only the unspent virtual outputs should remain after
@@ -4690,6 +5500,7 @@ mod tests {
             !mempool.dependents.read().contains_key(&hash1),
             "dependents entry for mined tx1 must be removed"
         );
+        assert_edges_name_only_pooled_txs(&mempool);
     }
 
     /// 3-tx chain: tx1 mined → tx2 and tx3 both survive in the mempool.
@@ -5214,50 +6025,13 @@ mod tests {
         (tx, hash)
     }
 
-    // ── G7: virtual chain depth cap ─────────────────────────────────────────
+    // ── G7: chained txs, no depth cap (see tests/chain_admission.rs) ───────
 
-    /// Admitting a virtual chain of exactly VIRTUAL_CHAIN_MAX_DEPTH must succeed;
-    /// the (depth+1)th tx in the chain must be rejected.
+    /// Removing the root of a chain cascade-removes every descendant in a
+    /// single remove_tx call, however deep the chain.
     #[test]
-    fn test_virtual_chain_depth_cap() {
-        let mempool = Mempool::new(default_config());
-
-        // Build a chain of VIRTUAL_CHAIN_MAX_DEPTH - 1 txs (all should succeed).
-        let (root_tx, root_hash) = make_tx_with_outputs(&[1_000_000]);
-        mempool.add_tx(root_hash, root_tx, 300).unwrap();
-
-        let mut prev_hash = root_hash;
-        for depth in 1..VIRTUAL_CHAIN_MAX_DEPTH {
-            let child = make_tx_spending_virtual(prev_hash, 0);
-            let child_hash = child.hash;
-            let result = mempool.add_tx(child_hash, child, 300);
-            assert!(
-                result.is_ok(),
-                "depth {depth} should be accepted (max={VIRTUAL_CHAIN_MAX_DEPTH})"
-            );
-            prev_hash = child_hash;
-        }
-
-        // One more should be rejected
-        let too_deep = make_tx_spending_virtual(prev_hash, 0);
-        let too_deep_hash = too_deep.hash;
-        let result = mempool.add_tx(too_deep_hash, too_deep, 300);
-        assert!(
-            matches!(result, Err(MempoolError::VirtualChainTooDeep { .. })),
-            "tx at depth VIRTUAL_CHAIN_MAX_DEPTH should be rejected"
-        );
-        assert!(
-            !mempool.contains(&too_deep_hash),
-            "rejected tx should not appear in the mempool"
-        );
-    }
-
-    /// G7: cascade eviction of a depth-5 chain must complete in bounded time.
-    ///
-    /// Builds the maximum-depth chain and removes the root, verifying all
-    /// descendants are cascade-removed in a single remove_tx call.
-    #[test]
-    fn test_cascade_bounded_depth() {
+    fn test_cascade_removes_a_deep_chain() {
+        const DEPTH: usize = 12;
         let mempool = Mempool::new(default_config());
 
         let (root_tx, root_hash) = make_tx_with_outputs(&[1_000_000]);
@@ -5265,7 +6039,7 @@ mod tests {
 
         let mut prev_hash = root_hash;
         let mut chain_hashes = vec![root_hash];
-        for _ in 1..VIRTUAL_CHAIN_MAX_DEPTH {
+        for _ in 1..DEPTH {
             let child = make_tx_spending_virtual(prev_hash, 0);
             let child_hash = child.hash;
             mempool.add_tx(child_hash, child, 300).unwrap();
@@ -5273,14 +6047,14 @@ mod tests {
             chain_hashes.push(child_hash);
         }
 
-        assert_eq!(mempool.len(), VIRTUAL_CHAIN_MAX_DEPTH);
+        assert_eq!(mempool.len(), DEPTH);
 
         mempool.remove_tx(&root_hash);
 
         assert_eq!(
             mempool.len(),
             0,
-            "all {VIRTUAL_CHAIN_MAX_DEPTH} descendants should be cascade-removed"
+            "all {DEPTH} chained txs should be cascade-removed"
         );
         for h in &chain_hashes {
             assert!(
@@ -5758,5 +6532,92 @@ mod tests {
             1,
             "cert tx with no TTL must never be excluded by the TTL guard"
         );
+    }
+
+    // ---- Phase-2 basis generation: validate -> add window ----
+
+    /// `make_dummy_tx` leaves the hash zero; key each tx by its (unique) input id.
+    fn unique_tx() -> Transaction {
+        let mut tx = make_dummy_tx();
+        tx.hash = tx.body.inputs[0].transaction_id;
+        tx
+    }
+
+    /// A tx validated at generation g and added AFTER the generation advanced is refused: the
+    /// revalidation sweep that follows an advance never saw it.
+    #[test]
+    fn a_tx_validated_before_a_basis_advance_is_refused_at_insert() {
+        let mempool = Mempool::new(default_config());
+        let stamp = mempool.phase2_generation();
+        let tx = unique_tx();
+        let hash = tx.hash;
+        // The boundary block lands (and its sweep runs) between validate and add.
+        mempool.advance_phase2_generation();
+        let r = mempool.add_tx_at_generation(hash, tx, 200, stamp);
+        assert!(
+            matches!(
+                r,
+                Err(MempoolError::StaleBasis {
+                    validated: 0,
+                    current: 1
+                })
+            ),
+            "{r:?}"
+        );
+        assert!(!mempool.contains(&hash));
+    }
+
+    /// Validated under the generation that is still current: admitted. A tx added BEFORE an
+    /// advance is in the pool for the sweep, so the advance does not remove it.
+    #[test]
+    fn a_tx_validated_at_the_current_generation_is_admitted() {
+        let mempool = Mempool::new(default_config());
+        let tx = unique_tx();
+        let hash = tx.hash;
+        let stamp = mempool.phase2_generation();
+        mempool.add_tx_at_generation(hash, tx, 200, stamp).unwrap();
+        mempool.advance_phase2_generation();
+        assert!(
+            mempool.contains(&hash),
+            "an advance does not evict by itself"
+        );
+        // A fresh validation at the new generation is admitted.
+        let tx2 = unique_tx();
+        let h2 = tx2.hash;
+        let stamp = mempool.phase2_generation();
+        mempool.add_tx_at_generation(h2, tx2, 200, stamp).unwrap();
+        assert!(mempool.contains(&h2));
+    }
+
+    /// The unchecked entry points (no validation stamp) keep their behaviour.
+    #[test]
+    fn unstamped_admission_ignores_the_generation() {
+        let mempool = Mempool::new(default_config());
+        mempool.advance_phase2_generation();
+        let tx = unique_tx();
+        let hash = tx.hash;
+        mempool.add_tx(hash, tx, 200).unwrap();
+        assert!(mempool.contains(&hash));
+    }
+    /// A revalidation pass is a basis event: a tx validated before it and inserted after it was
+    /// never seen by the pass, so it is refused (`StaleBasis`), whichever entry point inserts it.
+    #[test]
+    fn a_tx_validated_before_a_revalidation_pass_is_refused_after_it() {
+        let mempool = Mempool::new(default_config());
+        let stamp = mempool.phase2_generation();
+        let removed = mempool.revalidate_atomically(None, |_| |_: &Transaction| true);
+        assert!(removed.is_empty());
+        let tx = unique_tx();
+        let hash = tx.hash;
+        let r = mempool.add_tx_measured_at_generation(hash, tx, 200, 1024, TxOrigin::Remote, stamp);
+        assert!(matches!(r, Err(MempoolError::StaleBasis { .. })), "{r:?}");
+        assert!(!mempool.contains(&hash));
+        let tx = unique_tx();
+        let hash = tx.hash;
+        let fresh = mempool.phase2_generation();
+        mempool
+            .add_tx_measured_at_generation(hash, tx, 200, 1024, TxOrigin::Remote, fresh)
+            .unwrap();
+        assert_eq!(mempool.total_ref_scripts_bytes(), 1024, "the full charge");
     }
 }
