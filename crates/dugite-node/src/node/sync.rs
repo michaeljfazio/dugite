@@ -473,7 +473,7 @@ impl Node {
         // pass never saw). Between this read and the inner rollback's return the generation is
         // advanced by that pass and by nothing else that runs:
         //  * block apply (`observe_phase2_basis`) cannot run concurrently: it is reached only
-        //    through `post_block_apply_updates` and `Node::run`, which take `&mut self`, so
+        //    through `sync_mempool_with_ledger` and `Node::run`, which take `&mut self`, so
         //    the borrow checker excludes it while this `&self` rollback runs. (The ledger
         //    lock does NOT give this: the rollback drops it several times.)
         //  * a NESTED rollback through the gap-bridge (`reject_stored*` ->

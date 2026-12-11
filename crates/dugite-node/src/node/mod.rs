@@ -10529,8 +10529,10 @@ impl Node {
     ///
     /// The announcement carries only the block's point and era; nothing it announces depends on
     /// the sweep. The one reader that could is the N2C state snapshot, which
-    /// `post_block_apply_updates` refreshes BEFORE the announcement, so a client that learns the
-    /// tip from ChainSync finds it in the snapshot.
+    /// `post_block_apply_updates` refreshes BEFORE the announcement (rate-limited to once a
+    /// second at tip, so it can already be up to a second behind: the refresh is not per block),
+    /// so a client that learns the tip from ChainSync finds it in the snapshot as recent as
+    /// that cadence allows.
     async fn sync_mempool_with_ledger(
         &mut self,
         block: &dugite_primitives::block::Block,
@@ -10687,7 +10689,7 @@ impl Node {
                     }
                 }
             });
-            drop(ls); // Release before update_query_state re-acquires.
+            drop(ls);
         }
         // The sweep is done: submitters judge the pool as it now is, and the parked ones wake.
         drop(sync);
@@ -12227,7 +12229,7 @@ pub(crate) fn observe_phase2_basis(
 /// `advance` is false (the rollback's own revalidation pass already advanced it for this switch).
 ///
 /// A rollback can cross an epoch boundary in either direction, and the blocks replayed after it
-/// reach `post_block_apply_updates` once, for the LAST block only, so the basis it records can
+/// reach `sync_mempool_with_ledger` once, for the LAST block only, so the basis it records can
 /// equal the one recorded before the rollback while transactions admitted at the rolled-back
 /// ledger's basis are still inside. With nothing recorded the next block re-runs Phase-2 once
 /// (`Phase2Basis::invalidates(None)` fails closed), whatever basis it stands on.
@@ -13497,6 +13499,13 @@ impl Node {
                             // deadlock against the submitter that holds the state and waits for
                             // the ledger.
                             drop(ls);
+                            // The refused block leaves the chain store BEFORE the window wait: the
+                            // eviction does not depend on it, and until it is gone the ledger
+                            // reads at the parent while the store still serves the refused block.
+                            {
+                                let mut db = self.chain_db.write().await;
+                                db.remove_volatile_block(&block.header.header_hash);
+                            }
                             if !bad_tx_hashes.is_empty() {
                                 let window = self.mempool.begin_sync().await;
                                 self.mempool.remove_txs_with_reason(
@@ -13509,13 +13518,6 @@ impl Node {
                                     count = bad_tx_hashes.len(),
                                     "TraceForgedInvalidBlock: evicted bad txs from mempool",
                                 );
-                            }
-
-                            // Remove the bad block from VolatileDB so subsequent
-                            // forges at the same slot can succeed.
-                            {
-                                let mut db = self.chain_db.write().await;
-                                db.remove_volatile_block(&block.header.header_hash);
                             }
 
                             return;

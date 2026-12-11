@@ -1392,7 +1392,7 @@ mod wake {
     }
 
     /// Block inclusion, through the node's real block-apply path: the block carries a pooled
-    /// tx, `post_block_apply_updates` removes it as `Mined` (the removal that skips the
+    /// tx, `sync_mempool_with_ledger` removes it as `Mined` (the removal that skips the
     /// cascade), and nothing else frees room: the other pooled tx is still valid.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_block_that_includes_a_pooled_tx_wakes_the_parked_submitter() {
