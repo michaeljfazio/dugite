@@ -20620,34 +20620,79 @@ fn a_snapshot_inside_the_pulsing_window_restores_nes_ru() {
     }
 }
 
-/// #1610: `maxLovelaceSupply` is genesis config, not snapshot content (decoding
-/// leaves mainnet's). A rollback that adopts a snapshot taken before the mark
-/// must freeze the next pulser from the CONFIGURED supply: `startStep`'s
-/// `totalStake` is `maxSupply - reserves`, sigma's denominator, which is on the
-/// wire as every pool's `poolRelativeStake`.
+/// The genesis configuration a node started on `supply` carries, matching the pulser fixture's
+/// own epoch geometry (`epoch_length` 100, window `sr = 40` from `k = 1`, `f = 0.1`).
+fn genesis_config_with_supply(supply: u64) -> crate::state::GenesisConfig {
+    crate::state::GenesisConfig {
+        shelley: Some(crate::state::ShelleyGenesisTerms {
+            max_lovelace_supply: supply,
+            epoch_length: 100,
+            security_param: 1,
+            slot_config: SlotConfig::default(),
+            update_quorum: 5,
+            genesis_delegates: Vec::new(),
+        }),
+        genesis_hash: None,
+        shelley_transition_epoch: 0,
+        byron_epoch_length: 0,
+        network_magic: 42,
+        node_network: dugite_primitives::network::NetworkId::Testnet,
+        conway_genesis_init: None,
+        hard_fork_triggers: BTreeMap::new(),
+    }
+}
+
+/// The pulser fixture, started the way a node starts: the genesis configuration applied.
+fn started_on_supply(supply: u64) -> LedgerState {
+    let mut s = ledger_with_a_pulser_to_run();
+    s.epochs.protocol_params.active_slots_coeff = 0.1;
+    s.epochs.prev_protocol_params.active_slots_coeff = 0.1;
+    s.apply_genesis_config(&genesis_config_with_supply(supply));
+    assert_eq!(s.randomness_stabilisation_window, 40, "control: sr = 4k/f");
+    s
+}
+
+/// #1610 / #1759: `maxLovelaceSupply` is genesis config, not snapshot content (decoding leaves
+/// mainnet's). Both ways a snapshot becomes the running ledger must put it back: the startup
+/// restore (the snapshot loaded, then the genesis configuration applied) and a rollback that
+/// adopts a snapshot taken before the mark, which must freeze the next pulser from the
+/// CONFIGURED supply: `startStep`'s `totalStake` is `maxSupply - reserves`, sigma's denominator,
+/// which is on the wire as every pool's `poolRelativeStake`.
+///
+/// Nothing here sets the field by hand: the supply comes in through `apply_genesis_config`
+/// only. (This test used to set `max_lovelace_supply` on the live ledger directly, which never
+/// ran the startup fixup, so it passed while a restarted node ran on the decoder's constant.)
 #[test]
-fn a_snapshot_adopted_before_the_mark_freezes_the_pulser_from_the_configured_supply() {
-    let fresh = || {
-        let mut s = ledger_with_a_pulser_to_run();
-        // Not mainnet's, so the decoded default is observably wrong.
-        s.max_lovelace_supply = 40_000_000_000_000_000;
-        s
-    };
+fn a_snapshot_before_the_mark_freezes_the_pulser_from_the_configured_supply() {
+    // Not mainnet's, so the decoded default is observably wrong.
+    let supply = 40_000_000_000_000_000;
     let slots = [10u64, 45, 50];
-    let mut live = fresh();
+    let mut live = started_on_supply(supply);
     let forward = run_through_the_pulsing_window(&mut live, &slots);
 
-    let mut node = fresh();
+    let mut node = started_on_supply(supply);
     let _ = run_through_the_pulsing_window(&mut node, &slots[..1]);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("before-the-mark.bin");
     node.save_snapshot(&path).unwrap();
-    let loaded = LedgerState::load_snapshot(&path).unwrap();
+
+    // The startup restore.
+    let mut restarted = LedgerState::load_snapshot(&path).unwrap();
     assert_ne!(
-        loaded.max_lovelace_supply, node.max_lovelace_supply,
+        restarted.max_lovelace_supply, supply,
         "control: the supply is config, not snapshot content"
     );
+    restarted.apply_genesis_config(&genesis_config_with_supply(supply));
+    assert_eq!(restarted.max_lovelace_supply, supply);
+    assert_eq!(
+        restarted.epochs.reserves, node.epochs.reserves,
+        "the restored reserves are chain state"
+    );
+
+    // The rollback that adopts the snapshot.
+    let loaded = LedgerState::load_snapshot(&path).unwrap();
     assert!(node.adopt_snapshot_with_utxo_store(loaded).unwrap());
+    assert_eq!(node.max_lovelace_supply, supply);
     for (b, want) in &forward[1..] {
         node.apply_block(b, BlockValidationMode::ApplyOnly).unwrap();
         assert_eq!(
@@ -20658,6 +20703,86 @@ fn a_snapshot_adopted_before_the_mark_freezes_the_pulser_from_the_configured_sup
         );
     }
     assert_eq!(node.epochs.rupd_monetary, live.epochs.rupd_monetary);
+}
+
+/// #1759: adopting a snapshot re-applies the configuration the node started with, every term of
+/// it, and not a hand-picked few. Each term is given a value the snapshot decoder's default is not.
+#[test]
+fn adopting_a_snapshot_applies_the_whole_genesis_configuration() {
+    use dugite_primitives::era::Era;
+    let mut config = genesis_config_with_supply(40_000_000_000_000_000);
+    config.network_magic = 7;
+    config.hard_fork_triggers = [(Era::Conway, 3)].into_iter().collect();
+    config.conway_genesis_init = Some(crate::eras::ConwayGenesisInit {
+        initial_dreps: vec![(Hash28::from_bytes([0x09; 28]), 5)],
+        ..Default::default()
+    });
+    config.genesis_hash = Some(Hash32::from_bytes([0x0a; 32]));
+    let mut node = ledger_with_a_pulser_to_run();
+    node.epochs.protocol_params.active_slots_coeff = 0.1;
+    node.apply_genesis_config(&config);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("snapshot.bin");
+    node.save_snapshot(&path).unwrap();
+    let loaded = LedgerState::load_snapshot(&path).unwrap();
+    assert_eq!(loaded.security_param, 0, "control: k is not in a snapshot");
+    assert!(loaded.conway_genesis_init.is_none(), "control");
+    assert!(loaded.hard_fork_triggers.is_empty(), "control");
+
+    assert!(node.adopt_snapshot_with_utxo_store(loaded).unwrap());
+    assert_eq!(node.max_lovelace_supply, 40_000_000_000_000_000);
+    assert_eq!(node.security_param, 1);
+    assert_eq!(node.epoch_length, 100);
+    assert_eq!(node.network_magic, 7);
+    assert_eq!(
+        node.node_network,
+        Some(dugite_primitives::network::NetworkId::Testnet)
+    );
+    assert_eq!(node.update_quorum, 5);
+    assert_eq!(node.genesis_hash, Hash32::from_bytes([0x0a; 32]));
+    assert_eq!(node.hard_fork_triggers.get(&Era::Conway), Some(&3));
+    assert_eq!(
+        node.conway_genesis_init
+            .as_ref()
+            .map(|c| c.initial_dreps.len()),
+        Some(1)
+    );
+    assert!(
+        node.genesis_config().is_some(),
+        "the config is kept for the next adoption"
+    );
+}
+
+/// #1759: applying the genesis configuration sets fields only. Chain state, the reserves and the
+/// Praos nonces among it, is what the snapshot carried: a fresh genesis ledger resets the one and
+/// seeds the other with its own explicit calls.
+#[test]
+fn applying_the_genesis_configuration_leaves_chain_state_alone() {
+    let mut state = ledger_with_a_pulser_to_run();
+    let reserves = state.epochs.reserves;
+    state.consensus.epoch_nonce = Hash32::from_bytes([0x33; 32]);
+    state.consensus.evolving_nonce = Hash32::from_bytes([0x44; 32]);
+    let mut config = genesis_config_with_supply(40_000_000_000_000_000);
+    config.genesis_hash = Some(Hash32::from_bytes([0x55; 32]));
+
+    state.apply_genesis_config(&config);
+
+    assert_eq!(state.max_lovelace_supply, 40_000_000_000_000_000);
+    assert_eq!(state.genesis_hash, Hash32::from_bytes([0x55; 32]));
+    assert_eq!(state.epochs.reserves, reserves, "reserves are chain state");
+    assert_eq!(state.consensus.epoch_nonce, Hash32::from_bytes([0x33; 32]));
+    assert_eq!(
+        state.consensus.evolving_nonce,
+        Hash32::from_bytes([0x44; 32])
+    );
+
+    state.reset_reserves_to_max_supply();
+    assert_eq!(
+        state.epochs.reserves,
+        Lovelace(40_000_000_000_000_000),
+        "the explicit genesis-only reset"
+    );
 }
 
 /// #1610: the pulser's position starts again at 0 for every epoch's pulser. A

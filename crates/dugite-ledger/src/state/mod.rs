@@ -4,6 +4,7 @@ pub(crate) mod certificates;
 mod epoch;
 #[cfg(feature = "epoch-state-debug")]
 pub mod epoch_state_debug;
+pub(crate) mod genesis_config;
 pub(crate) mod governance;
 mod haskell_gov_import;
 pub mod non_myopic;
@@ -38,6 +39,7 @@ pub use apply::{
 };
 
 // Re-export governance free functions and types for use by tests
+pub use genesis_config::{GenesisConfig, ShelleyGenesisTerms};
 #[cfg(test)]
 pub(crate) use governance::{
     check_cc_approval, check_threshold, gov_action_priority, is_delaying_action,
@@ -288,6 +290,11 @@ pub struct LedgerState {
     /// reserves at genesis and (b) derive `total_stake = max_lovelace_supply − reserves`
     /// in the reward calculation.
     pub max_lovelace_supply: u64,
+    /// The genesis configuration last applied by [`Self::apply_genesis_config`].
+    /// Not persisted and not part of the fingerprint: it is what
+    /// [`Self::adopt_snapshot_state`] re-applies to the snapshot it adopts, so a
+    /// rollback gets exactly the configuration the node started with.
+    pub genesis_config: Option<Arc<genesis_config::GenesisConfig>>,
     /// One-shot phase-2 time-translation horizon for the NEXT `apply_block`
     /// call (#733 corrections 5/6): the conservative apply-time horizon
     /// (`EraHistory::phase2_apply_horizon_slot`) computed by the async
@@ -1804,6 +1811,7 @@ impl LedgerState {
             security_param: 2160,
             conway_genesis_init: None,
             max_lovelace_supply: MAX_LOVELACE_SUPPLY,
+            genesis_config: None,
             phase2_apply_horizon: None,
             cached_validation_registry: None,
         }
@@ -1812,12 +1820,12 @@ impl LedgerState {
     /// Override the maximum lovelace supply (genesis `sgMaxLovelaceSupply`).
     ///
     /// Resets reserves to `max` so a subsequent `seed_genesis_utxos()` can
-    /// safely deduct the initial-fund distribution. MUST be called before
-    /// any UTxO seeding when the network uses a non-mainnet cap (devnets).
-    /// No-op semantics for mainnet/preview/preprod (all use 45B).
+    /// safely deduct the initial-fund distribution. For a FRESH genesis ledger
+    /// only: a restored ledger's reserves are chain state, and it takes its
+    /// supply from [`Self::apply_genesis_config`].
     pub fn set_max_lovelace_supply(&mut self, max: u64) {
-        self.max_lovelace_supply = max;
-        self.epochs.reserves = Lovelace(max);
+        self.apply_max_lovelace_supply(max);
+        self.reset_reserves_to_max_supply();
     }
 
     /// Create a `LedgerState` from a decoded Haskell `ExtLedgerState` snapshot.
@@ -2421,7 +2429,8 @@ impl LedgerState {
             stability_window_3kf: 0,
             security_param: 0,         // Will be set by set_epoch_length()
             conway_genesis_init: None, // Will be set by caller
-            max_lovelace_supply: MAX_LOVELACE_SUPPLY,
+            max_lovelace_supply: MAX_LOVELACE_SUPPLY, // Set by `apply_genesis_config`
+            genesis_config: None,
             phase2_apply_horizon: None,
             cached_validation_registry: None,
         };
@@ -2511,6 +2520,7 @@ impl LedgerState {
             security_param: self.security_param,
             conway_genesis_init: self.conway_genesis_init.clone(),
             max_lovelace_supply: self.max_lovelace_supply,
+            genesis_config: self.genesis_config.clone(),
             phase2_apply_horizon: None,
             cached_validation_registry: None,
         }
@@ -2669,13 +2679,24 @@ impl LedgerState {
     /// size (`nesRu`'s pulser would not be cardano-node's), freeze the next
     /// pulser's `totalStake` from the wrong supply on a network whose supply is
     /// not mainnet's, and enter Conway without its genesis.
+    ///
+    /// The node's ledger always holds the [`GenesisConfig`] it started with
+    /// ([`Self::apply_genesis_config`] runs on every path that builds it), and that same
+    /// configuration is applied to the adopted state, so no genesis term is carried over
+    /// field by field. A ledger that never had one applied (a hand-built unit-test state) keeps
+    /// the narrower carry-over of the terms listed above.
     pub fn adopt_snapshot_state(&mut self, mut snapshot_state: LedgerState) {
-        snapshot_state.hard_fork_triggers = std::mem::take(&mut self.hard_fork_triggers);
-        snapshot_state.node_network = self.node_network;
-        snapshot_state.network_magic = self.network_magic;
-        snapshot_state.security_param = self.security_param;
-        snapshot_state.max_lovelace_supply = self.max_lovelace_supply;
-        snapshot_state.conway_genesis_init = self.conway_genesis_init.take();
+        match self.genesis_config.clone() {
+            Some(config) => snapshot_state.apply_genesis_config(&config),
+            None => {
+                snapshot_state.hard_fork_triggers = std::mem::take(&mut self.hard_fork_triggers);
+                snapshot_state.node_network = self.node_network;
+                snapshot_state.network_magic = self.network_magic;
+                snapshot_state.security_param = self.security_param;
+                snapshot_state.max_lovelace_supply = self.max_lovelace_supply;
+                snapshot_state.conway_genesis_init = self.conway_genesis_init.take();
+            }
+        }
         *self = snapshot_state;
     }
 

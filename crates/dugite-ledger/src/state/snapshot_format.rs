@@ -632,7 +632,10 @@ impl From<LedgerStateSnapshot> for super::LedgerState {
             stability_window_3kf: s.stability_window_3kf,
             security_param: 0, // Set from genesis config at startup via set_epoch_length()
             conway_genesis_init: None, // Set from genesis config at startup
+            // Genesis config, not snapshot content: `apply_genesis_config` sets it on
+            // every load path (the node's startup fixup, the Haskell import).
             max_lovelace_supply: super::MAX_LOVELACE_SUPPLY,
+            genesis_config: None,
             phase2_apply_horizon: None,
             cached_validation_registry: None,
         }

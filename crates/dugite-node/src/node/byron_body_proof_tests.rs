@@ -56,18 +56,16 @@ pub(super) fn genesis_ledger(network: &str, magic: u64) -> LedgerState {
         .collect();
     let k = genesis.security_param();
     let params = ProtocolParameters::mainnet_defaults();
-    super::Node::init_fresh_ledger(
-        &params,
-        &params,
+    let config = super::Node::build_genesis_config(
         None,
         None,
-        &utxos,
-        Some(&genesis),
         magic,
         10 * k,
         genesis.slot_duration_ms(),
-        &std::collections::BTreeMap::new(),
-    )
+        None,
+        std::collections::BTreeMap::new(),
+    );
+    super::Node::init_fresh_ledger(&params, &params, None, &config, &utxos, Some(&genesis))
 }
 
 pub(super) fn decode(raw: &[u8]) -> Block {

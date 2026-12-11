@@ -2247,6 +2247,33 @@ impl Node {
             warn!(error = %e, "Failed to write the database marker");
         }
 
+        // The Conway genesis the ledger keeps for its era-transition rules.
+        let conway_genesis_init = {
+            let has_data = conway_committee_threshold.is_some()
+                || !conway_committee_members.is_empty()
+                || !conway_initial_dreps.is_empty()
+                || conway_v3_cost_model.is_some();
+            has_data.then(|| dugite_ledger::eras::ConwayGenesisInit {
+                initial_dreps: conway_initial_dreps.clone(),
+                committee_members: conway_committee_members.clone(),
+                committee_threshold: conway_committee_threshold,
+                constitution: conway_constitution.clone(),
+                plutus_v3_cost_model: conway_v3_cost_model.clone(),
+            })
+        };
+        // Every genesis- and config-derived term the ledger keeps outside its snapshot, built
+        // once and applied by `LedgerState::apply_genesis_config` on every path that produces
+        // a running ledger: the Haskell import, the snapshot restore and the genesis start.
+        let genesis_config = Self::build_genesis_config(
+            shelley_genesis.as_ref(),
+            shelley_genesis_hash,
+            network_magic,
+            byron_epoch_length,
+            byron_slot_duration_ms,
+            conway_genesis_init,
+            args.config.hard_fork_triggers(),
+        );
+
         // ── Haskell ledger snapshot import (from Mithril ancillary) ─��──────
         //
         // After `mithril-import --ancillary`, the decoded Haskell ExtLedgerState
@@ -2280,11 +2307,7 @@ impl Node {
                     &snapshot_dir,
                     &snapshot_path,
                     &protocol_params,
-                    shelley_genesis.as_ref(),
-                    shelley_genesis_hash,
-                    network_magic,
-                    byron_epoch_length,
-                    byron_slot_duration_ms,
+                    &genesis_config,
                 ) {
                     Ok(()) => {
                         info!("Haskell ledger import complete; native snapshot saved");
@@ -2500,10 +2523,7 @@ impl Node {
             Self::apply_genesis_config_to_loaded_snapshot(
                 state,
                 shelley_genesis.as_ref(),
-                shelley_genesis_hash,
-                network_magic,
-                byron_epoch_length,
-                byron_slot_duration_ms,
+                &genesis_config,
             );
         };
         let mut started: Option<LedgerState> = None;
@@ -2649,13 +2669,9 @@ impl Node {
                     &protocol_params,
                     &genesis_prev_protocol_params,
                     shelley_genesis.as_ref(),
-                    shelley_genesis_hash,
+                    &genesis_config,
                     &byron_genesis_utxos,
                     byron_genesis_loaded.as_ref(),
-                    network_magic,
-                    byron_epoch_length,
-                    byron_slot_duration_ms,
-                    &args.config.hard_fork_triggers(),
                 )
             }
         };
@@ -2678,22 +2694,10 @@ impl Node {
 
         seed_conway_genesis_dreps(&mut ledger, &conway_initial_dreps);
 
-        // Store Conway genesis init data on ledger for era-transition rules.
-        {
-            let has_data = conway_committee_threshold.is_some()
-                || !conway_committee_members.is_empty()
-                || !conway_initial_dreps.is_empty()
-                || conway_v3_cost_model.is_some();
-            if has_data {
-                ledger.conway_genesis_init = Some(dugite_ledger::eras::ConwayGenesisInit {
-                    initial_dreps: conway_initial_dreps,
-                    committee_members: conway_committee_members,
-                    committee_threshold: conway_committee_threshold,
-                    constitution: ledger.gov.governance.constitution.clone(),
-                    plutus_v3_cost_model: conway_v3_cost_model.clone(),
-                });
-            }
-        }
+        // The Conway genesis init data for the era-transition rules (and the
+        // `TestXHardForkAtEpoch` triggers, which are config too) were applied with the rest of
+        // the genesis configuration, on whichever path built this ledger.
+        debug_assert!(ledger.genesis_config().is_some());
 
         // Safety net: a Conway-era ledger snapshot taken before the V3 cost-model
         // seeding fix (or any Conway snapshot whose `cost_models.plutus_v3` is
@@ -3021,9 +3025,6 @@ impl Node {
         let snapshot_has_tip = ledger.tip.point != dugite_primitives::block::Point::Origin;
         let snapshot_era_starts = ledger.era_starts.clone();
         let snapshot_epoch = ledger.epoch.0;
-        // `TestXHardForkAtEpoch` triggers are config: re-applied on every start,
-        // never part of a snapshot.
-        ledger.set_hard_fork_triggers(args.config.hard_fork_triggers());
         let snapshot_opcert_counters = if ledger.consensus.opcert_counters.is_empty() {
             None
         } else {
@@ -10956,42 +10957,22 @@ impl Node {
     /// Build the ledger from a decoded Haskell `ExtLedgerState` and apply the genesis-derived
     /// configuration. The imported genesis-delegate map is the ledger's own `dsGenDelegs`: it is
     /// kept, and the genesis file seeds it only when the import carries none.
-    #[allow(clippy::too_many_arguments)]
     fn ledger_state_from_decoded_haskell_snapshot(
         hs: &dugite_serialization::haskell_snapshot::HaskellLedgerState,
         protocol_params: &ProtocolParameters,
-        shelley_genesis: Option<&ShelleyGenesis>,
-        shelley_genesis_hash: Option<dugite_primitives::Hash32>,
-        network_magic: u64,
-        byron_epoch_length: u64,
-        byron_slot_duration_ms: u64,
+        genesis_config: &dugite_ledger::GenesisConfig,
     ) -> anyhow::Result<LedgerState> {
         use anyhow::Context;
-        // ── Build LedgerState ─────────────────────────────────────────��──
+        // ── Build LedgerState ──────────────────────────────────────────────
         let mut state = LedgerState::try_from_haskell_snapshot(hs)
             .map_err(|e| anyhow::anyhow!(e))
             .context("Failed to build the ledger state from the Haskell snapshot")?;
 
-        // Apply genesis-derived configuration (epoch length, slot config, etc.)
-        let shelley_transition = epoch::shelley_transition_epoch_for_magic(network_magic);
-        if let Some(genesis) = shelley_genesis {
-            state.set_epoch_length(genesis.epoch_length, genesis.security_param);
-            state.set_slot_config(genesis.slot_config(
-                shelley_transition,
-                byron_epoch_length,
-                byron_slot_duration_ms,
-            ));
-            state.set_update_quorum(genesis.update_quorum);
-            genesis.seed_loaded_ledger_genesis_delegates(&mut state);
-        }
-
-        // Apply hard-fork boundary and genesis hash
-        state.set_shelley_transition(shelley_transition, byron_epoch_length, network_magic);
-        if let Some(hash) = shelley_genesis_hash {
-            // Unlike set_genesis_hash() on a fresh state, we do NOT overwrite the
-            // Praos nonces — they came from the real Haskell PraosState.
-            state.genesis_hash = hash;
-        }
+        // Every genesis-derived term (supply, k, epoch length, slot config, quorum, magic,
+        // network, genesis hash, ...) goes in through the one function. Unlike a fresh ledger
+        // it does NOT overwrite the Praos nonces from the genesis hash: they came from the real
+        // Haskell PraosState.
+        state.apply_genesis_config(genesis_config);
 
         // Apply active_slots_coeff from genesis protocol params (not in
         // the CBOR PParams array(31) but needed for VRF leader check).
@@ -11006,48 +10987,58 @@ impl Node {
         // update cardano-node applies.
         state.finalise_genesis_derived_windows();
 
-        // Set network (Shelley genesis `networkId`, as cardano-node reads it).
-        state.set_node_network(crate::genesis::ledger_network_id(
-            shelley_genesis,
-            network_magic,
-        ));
-
         Ok(state)
     }
 
-    /// The genesis fixup every snapshot load applies: the genesis may have changed since the
-    /// snapshot was written, so its parameters are re-applied, EXCEPT the genesis delegates,
-    /// which are ledger state (an adopted `GenesisKeyDelegation`) and are only seeded when the
-    /// snapshot holds none.
-    fn apply_genesis_config_to_loaded_snapshot(
-        state: &mut LedgerState,
+    /// The genesis configuration every path that builds a running ledger applies, from the
+    /// parsed genesis files and node config. The Conway genesis is `None` when it carries no
+    /// data.
+    pub(crate) fn build_genesis_config(
         shelley_genesis: Option<&ShelleyGenesis>,
         shelley_genesis_hash: Option<dugite_primitives::Hash32>,
         network_magic: u64,
         byron_epoch_length: u64,
         byron_slot_duration_ms: u64,
+        conway_genesis_init: Option<dugite_ledger::eras::ConwayGenesisInit>,
+        hard_fork_triggers: std::collections::BTreeMap<dugite_primitives::era::Era, u64>,
+    ) -> dugite_ledger::GenesisConfig {
+        let shelley_transition_epoch = epoch::shelley_transition_epoch_for_magic(network_magic);
+        dugite_ledger::GenesisConfig {
+            shelley: shelley_genesis.map(|g| dugite_ledger::ShelleyGenesisTerms {
+                max_lovelace_supply: g.max_lovelace_supply,
+                epoch_length: g.epoch_length,
+                security_param: g.security_param,
+                slot_config: g.slot_config(
+                    shelley_transition_epoch,
+                    byron_epoch_length,
+                    byron_slot_duration_ms,
+                ),
+                update_quorum: g.update_quorum,
+                genesis_delegates: g.gen_delegs_entries(),
+            }),
+            genesis_hash: shelley_genesis_hash,
+            shelley_transition_epoch,
+            byron_epoch_length,
+            network_magic,
+            node_network: crate::genesis::ledger_network_id(shelley_genesis, network_magic),
+            conway_genesis_init,
+            hard_fork_triggers,
+        }
+    }
+
+    /// The genesis fixup every snapshot load applies: the genesis may have changed since the
+    /// snapshot was written, so its parameters are re-applied, EXCEPT the genesis delegates,
+    /// which are ledger state (an adopted `GenesisKeyDelegation`) and are only seeded when the
+    /// snapshot holds none. The supply is applied field-only: the restored reserves are chain
+    /// state.
+    fn apply_genesis_config_to_loaded_snapshot(
+        state: &mut LedgerState,
+        shelley_genesis: Option<&ShelleyGenesis>,
+        genesis_config: &dugite_ledger::GenesisConfig,
     ) {
         // Re-apply genesis config in case it changed
-        let ste = epoch::shelley_transition_epoch_for_magic(network_magic);
-        if let Some(genesis) = shelley_genesis {
-            state.set_epoch_length(genesis.epoch_length, genesis.security_param);
-            state.set_slot_config(genesis.slot_config(
-                ste,
-                byron_epoch_length,
-                byron_slot_duration_ms,
-            ));
-            state.set_update_quorum(genesis.update_quorum);
-            genesis.seed_loaded_ledger_genesis_delegates(state);
-        }
-        state.set_shelley_transition(ste, byron_epoch_length, network_magic);
-        state.set_node_network(crate::genesis::ledger_network_id(
-            shelley_genesis,
-            network_magic,
-        ));
+        state.apply_genesis_config(genesis_config);
         Self::repair_missing_pool_deposits(state, shelley_genesis);
-        if let Some(hash) = shelley_genesis_hash {
-            state.genesis_hash = hash;
-        }
         // Recalculate the epoch from the tip slot using the now-correct
         // genesis parameters. Snapshots saved with a wrong epoch_length
         // (e.g. mainnet default 432000 instead of preview 86400) have
@@ -11081,11 +11072,7 @@ impl Node {
         snapshot_dir: &std::path::Path,
         native_snapshot_path: &std::path::Path,
         protocol_params: &ProtocolParameters,
-        shelley_genesis: Option<&ShelleyGenesis>,
-        shelley_genesis_hash: Option<dugite_primitives::Hash32>,
-        network_magic: u64,
-        byron_epoch_length: u64,
-        byron_slot_duration_ms: u64,
+        genesis_config: &dugite_ledger::GenesisConfig,
     ) -> anyhow::Result<()> {
         use anyhow::Context;
         use dugite_primitives::address::Address;
@@ -11152,15 +11139,8 @@ impl Node {
             "Decoded Haskell ExtLedgerState"
         );
 
-        let mut state = Self::ledger_state_from_decoded_haskell_snapshot(
-            &hs,
-            protocol_params,
-            shelley_genesis,
-            shelley_genesis_hash,
-            network_magic,
-            byron_epoch_length,
-            byron_slot_duration_ms,
-        )?;
+        let mut state =
+            Self::ledger_state_from_decoded_haskell_snapshot(&hs, protocol_params, genesis_config)?;
 
         // ── Load UTxOs from MemPack tables blob ──────────────────────────
         //
@@ -11762,14 +11742,11 @@ impl Node {
         protocol_params: &ProtocolParameters,
         genesis_prev_protocol_params: &ProtocolParameters,
         shelley_genesis: Option<&ShelleyGenesis>,
-        shelley_genesis_hash: Option<dugite_primitives::Hash32>,
+        genesis_config: &dugite_ledger::GenesisConfig,
         byron_genesis_utxos: &[(Vec<u8>, u64)],
         byron_genesis: Option<&ByronGenesis>,
-        network_magic: u64,
-        byron_epoch_length: u64,
-        byron_slot_duration_ms: u64,
-        hard_fork_triggers: &std::collections::BTreeMap<dugite_primitives::era::Era, u64>,
     ) -> LedgerState {
+        let network_magic = genesis_config.network_magic;
         let mut ledger = LedgerState::new(protocol_params.clone());
         // #994: `LedgerState::new` seeds prev = cur. At genesis `cgsPrevPParams`
         // carries only the cost models the genesis FILES supplied, never the
@@ -11788,37 +11765,21 @@ impl Node {
         // 2 starts in Babbage and keeps counting pointer stake until its own
         // transition. An existing database written before this fix keeps
         // flag=false and has to be wiped.
-        if chain_starts_in_conway(protocol_params.protocol_version_major, hard_fork_triggers) {
+        if chain_starts_in_conway(
+            protocol_params.protocol_version_major,
+            &genesis_config.hard_fork_triggers,
+        ) {
             ledger.epochs.ptr_stake_excluded = true;
         }
-        let shelley_transition_epoch = epoch::shelley_transition_epoch_for_magic(network_magic);
-        if let Some(genesis) = shelley_genesis {
-            // Must run BEFORE seed_genesis_utxos so reserves init from the
-            // genesis cap (devnets use 60B, mainnet/preview/preprod 45B).
-            ledger.set_max_lovelace_supply(genesis.max_lovelace_supply);
-            ledger.set_epoch_length(genesis.epoch_length, genesis.security_param);
-            ledger.set_slot_config(genesis.slot_config(
-                shelley_transition_epoch,
-                byron_epoch_length,
-                byron_slot_duration_ms,
-            ));
-            ledger.set_update_quorum(genesis.update_quorum);
-            let gen_deleg_entries = genesis.gen_delegs_entries();
-            if !gen_deleg_entries.is_empty() {
-                tracing::debug!(
-                    count = gen_deleg_entries.len(),
-                    "Loaded genesis delegates for overlay schedule validation"
-                );
-                ledger.set_genesis_delegates(&gen_deleg_entries);
-            }
-        }
-        // Set Byron→Shelley transition boundary for correct HFC epoch numbering
-        ledger.set_shelley_transition(shelley_transition_epoch, byron_epoch_length, network_magic);
-        ledger.set_node_network(crate::genesis::ledger_network_id(
-            shelley_genesis,
-            network_magic,
-        ));
-        if let Some(hash) = shelley_genesis_hash {
+        let shelley_transition_epoch = genesis_config.shelley_transition_epoch;
+        // Every genesis-derived term goes in through the one function (the same one a
+        // snapshot restore and a Haskell import use), BEFORE the genesis funds are seeded.
+        ledger.apply_genesis_config(genesis_config);
+        // What only a FRESH ledger does: every lovelace starts in the reserves (the funds
+        // seeded below are deducted from them; devnets use 60B, mainnet/preview/preprod 45B),
+        // and the Praos nonces start from the genesis file's hash.
+        ledger.reset_reserves_to_max_supply();
+        if let Some(hash) = genesis_config.genesis_hash {
             ledger.set_genesis_hash(hash);
         }
         if !byron_genesis_utxos.is_empty() {
@@ -13651,6 +13612,8 @@ mod genesis_ptr_stake_tests;
 mod genesis_stake_seed_tests;
 #[cfg(test)]
 mod genesis_startup_tests;
+#[cfg(test)]
+mod genesis_supply_restore_tests;
 #[cfg(test)]
 mod header_envelope_tests;
 #[cfg(test)]
@@ -17821,18 +17784,16 @@ mod tests {
         let mut params = ProtocolParameters::mainnet_defaults();
         params.protocol_version_major = 10;
         params.key_deposit = dugite_primitives::value::Lovelace(2_000_000);
-        let ledger = Node::init_fresh_ledger(
-            &params,
-            &params,
+        let config = Node::build_genesis_config(
             Some(&genesis),
-            None,
-            &[],
             None,
             42,
             21_600,
             20_000,
-            &std::collections::BTreeMap::new(),
+            None,
+            std::collections::BTreeMap::new(),
         );
+        let ledger = Node::init_fresh_ledger(&params, &params, Some(&genesis), &config, &[], None);
 
         let key = |hex: &str| {
             Credential::VerificationKey(Hash28::from_hex(hex).unwrap()).to_typed_hash32()
