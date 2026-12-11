@@ -50,7 +50,7 @@ async fn the_node_opens_its_chain_db_with_the_configured_byron_genesis_hash() {
 #[test]
 fn the_slot_clock_arm_of_the_run_loop_is_not_gated() {
     let src = include_str!("mod.rs");
-    let marker = "wake = forge_clock.next_wake()";
+    let marker = "slot_clock.slot_rx.changed()";
     let at = src.find(marker).expect("the slot clock arm");
     assert_eq!(
         src.matches(marker).count(),
@@ -74,7 +74,7 @@ fn the_slot_clock_arm_of_the_run_loop_is_not_gated() {
 fn the_slot_clock_arm_precedes_every_block_arm_in_the_run_loop() {
     let src = include_str!("mod.rs");
     let clock = src
-        .find("wake = forge_clock.next_wake()")
+        .find("slot_clock.slot_rx.changed()")
         .expect("the slot clock arm");
     let biased = src[..clock].rfind("biased;").expect("the biased select");
     let before = &src[biased..clock];
@@ -96,4 +96,19 @@ fn the_slot_clock_arm_precedes_every_block_arm_in_the_run_loop() {
             "{later} is polled before the slot clock arm"
         );
     }
+}
+
+/// The clock is its own task: the run loop never awaits `ForgeClock::next_wake`
+/// itself, it only reads the slot the clock task publishes.
+#[test]
+fn the_run_loop_does_not_drive_the_clock_itself() {
+    let src = include_str!("mod.rs");
+    assert!(
+        src.contains("forge_clock::spawn_slot_clock("),
+        "the clock runs as its own task"
+    );
+    assert!(
+        !src.contains(".next_wake()"),
+        "the run loop awaits the clock's next_wake itself"
+    );
 }

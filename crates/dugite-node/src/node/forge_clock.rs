@@ -52,6 +52,78 @@ pub(crate) const MAX_CLOCK_REWIND: Duration = Duration::from_secs(20);
 /// `hfbtBackoffDelay` as cardano-node sets it.
 pub(crate) const BACKOFF_DELAY: Duration = Duration::from_secs(60);
 
+/// What the slot clock task has published: Haskell's current-slot variable as
+/// the forger sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SlotSignal {
+    /// Nothing yet.
+    None,
+    /// A new known slot (the slot variable changed).
+    Slot(SlotNo),
+    /// No system start is configured: there is no slot to read, one tick per
+    /// period, and the reader consults its own clock.
+    Tick(u64),
+    /// The clock moved back past the tolerance. Fatal, and final: the task ends
+    /// after publishing it, so no later value can replace it.
+    Fatal(SystemClockMovedBack),
+}
+
+/// The slot clock as its own task, the shape of Haskell's
+/// `hardForkBlockchainTime` (a thread of its own, `forkLinkedThread`, writing the
+/// slot variable). The forger waits on the variable (`knownSlotWatcher`,
+/// `blockUntilChanged`) and reads its LATEST value: slots it did not get to are
+/// not replayed. Nothing in the node's run loop (block apply, mempool sweeps,
+/// peer management) can delay the clock, its rewind hold, or its fatal check.
+/// The fatal `SystemClockMovedBack` is published on the same variable
+/// (Haskell throws it from the clock thread and the node shuts down).
+pub(crate) struct SlotClock {
+    pub(crate) slot_rx: tokio::sync::watch::Receiver<SlotSignal>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for SlotClock {
+    /// A dropped `JoinHandle` detaches; the clock must stop with its owner.
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Run `clock` as its own task.
+pub(crate) fn spawn_slot_clock(mut clock: ForgeClock) -> SlotClock {
+    let (slot_tx, slot_rx) = tokio::sync::watch::channel(SlotSignal::None);
+    let task = tokio::spawn(async move {
+        let mut ticks = 0u64;
+        loop {
+            let signal = match clock.next_wake().await {
+                Ok(Some(slot)) => SlotSignal::Slot(slot),
+                Ok(None) => {
+                    ticks += 1;
+                    SlotSignal::Tick(ticks)
+                }
+                Err(fatal) => SlotSignal::Fatal(fatal),
+            };
+            let last = matches!(signal, SlotSignal::Fatal(_));
+            if slot_tx.send(signal).is_err() || last {
+                return;
+            }
+        }
+    });
+    SlotClock { slot_rx, task }
+}
+
+impl SlotSignal {
+    /// The `next_wake` result this signal stands for, as `Node::on_clock_wake`
+    /// takes it.
+    pub(crate) fn as_wake(&self) -> Option<Result<Option<SlotNo>, SystemClockMovedBack>> {
+        match self {
+            SlotSignal::None => None,
+            SlotSignal::Slot(s) => Some(Ok(Some(*s))),
+            SlotSignal::Tick(_) => Some(Ok(None)),
+            SlotSignal::Fatal(f) => Some(Err(f.clone())),
+        }
+    }
+}
+
 /// The slot the era history places `now` in and the instant it ends (the next
 /// slot's start), from the era the slot is in. `None` when the era history cannot
 /// answer: `now` is before the system start or past the horizon.

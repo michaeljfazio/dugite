@@ -6548,7 +6548,9 @@ impl Node {
         // every node, as Haskell's `hardForkBlockchainTime` does; a block
         // producer also checks for a leadership opportunity at each wake.
         let mut clock_fatal: Option<forge_clock::SystemClockMovedBack> = None;
-        let mut forge_clock = forge_clock::ForgeClock::new(
+        // It is its own task (see `forge_clock::spawn_slot_clock`), so nothing
+        // this loop does can delay it.
+        let mut slot_clock = forge_clock::spawn_slot_clock(forge_clock::ForgeClock::new(
             self.era_history.clone(),
             self.shelley_genesis.as_ref().and_then(|g| {
                 chrono::DateTime::parse_from_rfc3339(&g.system_start)
@@ -6559,7 +6561,7 @@ impl Node {
             }),
             forge_tick_period(self.shelley_genesis.as_ref().map(|g| g.slot_length)),
             Box::new(chrono::Utc::now),
-        );
+        ));
 
         // ChainDB maintenance ticker — drives the volatile→immutable copy and
         // chain-fragment anchor advance during live sync (issue: from-genesis
@@ -6653,23 +6655,27 @@ impl Node {
                     break;
                 }
 
-                // ── Slot clock (rewind detection and block production) ──
-                // Second, ahead of every block arm. In Haskell the clock
-                // (`hardForkBlockchainTime`) and the forger (`forkBlockForging`)
-                // each run in their own thread, independent of chain-selection
-                // work. This select is `biased`, so an arm placed after the
-                // fetched-block arm is never polled while that channel always
-                // has a block (catch-up, a busy relay): the slot's leadership
-                // check and the clock-rewind detection would wait for the queue
-                // to drain. Up front, a due wake is taken on the next iteration,
-                // at most one arm body late.
-                //
-                // It runs on EVERY node (Haskell starts it for relays too); only
-                // the forging it drives is producer-only.
-                wake = forge_clock.next_wake() => {
-                    if let Some(fatal) = self.on_clock_wake(wake).await {
-                        clock_fatal = Some(fatal);
-                        break;
+                // ── Slot clock ──────────────────────────────────────────
+                // The clock itself is its own task (`forge_clock::spawn_slot_clock`,
+                // Haskell's `hardForkBlockchainTime` thread, `forkLinkedThread`):
+                // it wakes, holds a small rewind and detects a large one whatever
+                // this loop is doing, and publishes the slot on a watch channel.
+                // This arm is Haskell's `knownSlotWatcher` (`blockUntilChanged`):
+                // once per CHANGE, with the latest value. A fatal
+                // `SystemClockMovedBack` arrives on the same channel and the node
+                // stops in order (Phase-2 flush, then the snapshot).
+                // Runs on EVERY node; only the leadership check it drives is
+                // producer-only. Second in this `biased` select: an arm placed
+                // after the fetched-block arm is never polled while that queue
+                // always has a block, so a block-apply burst delays the check by
+                // at most the one arm body in progress.
+                Ok(()) = slot_clock.slot_rx.changed() => {
+                    let signal = slot_clock.slot_rx.borrow_and_update().clone();
+                    if let Some(wake) = signal.as_wake() {
+                        if let Some(fatal) = self.on_clock_wake(wake).await {
+                            clock_fatal = Some(fatal);
+                            break;
+                        }
                     }
                 }
 

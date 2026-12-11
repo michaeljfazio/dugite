@@ -14,7 +14,7 @@ use dugite_consensus::era_history::{EraHistory, EraParams};
 use dugite_primitives::time::{SlotNo, SystemStart};
 use tokio::sync::RwLock;
 
-use super::forge_clock::{slot_and_next_start, ForgeClock};
+use super::forge_clock::{slot_and_next_start, spawn_slot_clock, ForgeClock, SlotSignal};
 
 fn system_start() -> SystemStart {
     SystemStart {
@@ -316,6 +316,14 @@ impl Capture {
     }
 }
 
+/// Tests that hit the clock's rewind warning (captured or not) run one at a time:
+/// a callsite first reached on a thread with no subscriber caches "never", and a
+/// parallel test's captured subscriber would then miss the line.
+fn one_log_test_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    static LOG_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOG_TESTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn capture_logs() -> (Capture, tracing::subscriber::DefaultGuard) {
     let capture = Capture::default();
     let subscriber = tracing_subscriber::fmt()
@@ -347,6 +355,7 @@ fn steppable_forge_clock(origin: DateTime<Utc>) -> (ForgeClock, StepClock) {
 /// (`TraceSystemClockMovedBack`).
 #[tokio::test(start_paused = true)]
 async fn a_small_rewind_holds_the_slot_and_checks_none_twice() {
+    let _serial = one_log_test_at_a_time();
     let (logs, _guard) = capture_logs();
     let (mut sc, step) = steppable_forge_clock(at(&system_start(), 50.5));
     assert_eq!(sc.next_wake().await, Ok(Some(SlotNo(50))));
@@ -399,6 +408,7 @@ async fn the_tolerance_is_twenty_seconds() {
 /// 20.000 s (held: `<=`), and one millisecond more makes it 20.001 s (fatal).
 #[tokio::test(start_paused = true)]
 async fn a_rewind_of_exactly_the_tolerance_is_held_and_a_millisecond_more_is_fatal() {
+    let _serial = one_log_test_at_a_time();
     let (mut sc, step) = steppable_forge_clock(at(&system_start(), 50.5));
     assert_eq!(sc.next_wake().await, Ok(Some(SlotNo(50))));
     step.fetch_add(-20_500, std::sync::atomic::Ordering::SeqCst);
@@ -419,6 +429,7 @@ async fn a_rewind_of_exactly_the_tolerance_is_held_and_a_millisecond_more_is_fat
 /// loop cancels and restarts the wait; the trace must not repeat.
 #[tokio::test(start_paused = true)]
 async fn the_wait_for_the_system_start_is_traced_once_across_cancellations() {
+    let _serial = one_log_test_at_a_time();
     let (logs, _guard) = capture_logs();
     let (mut sc, _step) = steppable_forge_clock(at(&system_start(), -5.0));
     for _ in 0..3 {
@@ -434,6 +445,7 @@ async fn the_wait_for_the_system_start_is_traced_once_across_cancellations() {
 /// the tolerance, fatal beyond it.
 #[tokio::test(start_paused = true)]
 async fn a_forward_excursion_jumps_and_its_correction_is_a_rewind() {
+    let _serial = one_log_test_at_a_time();
     let (mut sc, step) = steppable_forge_clock(at(&system_start(), 50.5));
     assert_eq!(sc.next_wake().await, Ok(Some(SlotNo(50))));
     step_clock(&step, 10);
@@ -463,55 +475,83 @@ async fn the_clock_waits_for_the_system_start() {
     assert!(before.elapsed() >= Duration::from_secs(5));
 }
 
-/// The run loop's select is `biased`, and the block arm is ready for as long as
-/// the fetched-block queue is not empty. This runs the real clock against a
-/// queue that never empties (every block costs 1 ms), in both arm orders.
-async fn clock_beside_a_never_empty_queue(
-    clock_first: bool,
+/// What the run loop does with the slot clock: the clock is its own task
+/// (`spawn_slot_clock`) and the loop's `biased` select has the slot arm and a
+/// block arm. A block costs 1 ms of apply here and the queue is never empty (a
+/// long, continuously fed sync burst). Returns every slot check as
+/// `(slot, time of the check)`, and the fatal rewind if one arrived with the
+/// time it was acted on and whether blocks were still queued then.
+struct Burst {
+    checks: Vec<(u64, DateTime<Utc>)>,
+    fatal: Option<(
+        super::forge_clock::SystemClockMovedBack,
+        tokio::time::Instant,
+        bool,
+    )>,
+}
+
+async fn burst_beside_the_slot_clock(
+    slot_arm_first: bool,
     seconds: u64,
-) -> Vec<(u64, DateTime<Utc>)> {
-    let origin = at(&system_start(), 10.9);
-    let (mut sc, _eh) = clock_for(shelley_only(), origin);
-    let clock = mock_clock(origin);
+    clock: Box<dyn Fn() -> DateTime<Utc> + Send + Sync>,
+    sc: ForgeClock,
+    on_tick: impl Fn(tokio::time::Instant),
+) -> Burst {
+    let mut slot_clock = spawn_slot_clock(sc);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
     for _ in 0..200_000 {
         tx.send(()).unwrap();
     }
-    let mut checks = Vec::new();
+    let mut out = Burst {
+        checks: Vec::new(),
+        fatal: None,
+    };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
     while tokio::time::Instant::now() < deadline {
-        if clock_first {
+        on_tick(tokio::time::Instant::now());
+        // The slot arm of the run loop, as a macro-free closure over both orders.
+        macro_rules! slot_arm {
+            () => {{
+                let signal = slot_clock.slot_rx.borrow_and_update().clone();
+                match signal {
+                    SlotSignal::Slot(s) => out.checks.push((s.0, clock())),
+                    SlotSignal::Fatal(f) => {
+                        out.fatal = Some((f, tokio::time::Instant::now(), !rx.is_empty()));
+                        break;
+                    }
+                    _ => {}
+                }
+            }};
+        }
+        if slot_arm_first {
             tokio::select! {
                 biased;
-                wake = sc.next_wake() => {
-                    checks.push((wake.unwrap().expect("a slot").0, clock()));
-                }
+                Ok(()) = slot_clock.slot_rx.changed() => slot_arm!(),
                 Some(()) = rx.recv() => tokio::time::sleep(Duration::from_millis(1)).await,
             }
         } else {
             tokio::select! {
                 biased;
                 Some(()) = rx.recv() => tokio::time::sleep(Duration::from_millis(1)).await,
-                wake = sc.next_wake() => {
-                    checks.push((wake.unwrap().expect("a slot").0, clock()));
-                }
+                Ok(()) = slot_clock.slot_rx.changed() => slot_arm!(),
             }
         }
     }
-    checks
+    out
 }
 
-/// With the clock arm ahead of the block arm (the run loop's order) every slot is
-/// checked, once, at most one block-body (1 ms here) after its start, however
-/// busy the block arm is.
+/// With the clock as its own task and its arm ahead of the block arm (the run
+/// loop's shape) every slot of a saturated burst is checked exactly once, at most
+/// one block body (1 ms here) after its start.
 #[tokio::test(start_paused = true)]
 async fn a_never_empty_block_queue_does_not_delay_a_slots_check() {
-    let checks = clock_beside_a_never_empty_queue(true, 8).await;
-    let eh = shelley_only();
-    let slots: Vec<u64> = checks.iter().map(|(s, _)| *s).collect();
+    let origin = at(&system_start(), 10.9);
+    let (sc, eh) = clock_for(shelley_only(), origin);
+    let burst = burst_beside_the_slot_clock(true, 8, mock_clock(origin), sc, |_| {}).await;
+    let slots: Vec<u64> = burst.checks.iter().map(|(s, _)| *s).collect();
     // 8 s from 0.9 s into slot 10 reaches 0.9 s into slot 18.
     assert_eq!(slots, (10..19).collect::<Vec<u64>>(), "{slots:?}");
-    for (slot, when) in &checks {
+    for (slot, when) in &burst.checks {
         assert_in_slot(&eh, *slot, *when);
         if *slot > 10 {
             let start = eh
@@ -526,11 +566,51 @@ async fn a_never_empty_block_queue_does_not_delay_a_slots_check() {
     }
 }
 
-/// The control, and the defect: with the clock arm AFTER the block arm in a
-/// `biased` select it is never polled while the queue has a block, so no slot is
-/// checked at all.
+/// A rewind beyond the tolerance in the middle of the burst is fatal and acted on
+/// within one slot of the reading that finds it (the clock reads at each slot
+/// boundary, as Haskell's does), while blocks are still queued.
 #[tokio::test(start_paused = true)]
-async fn the_clock_arm_after_a_never_empty_block_arm_is_starved() {
-    let checks = clock_beside_a_never_empty_queue(false, 8).await;
-    assert!(checks.is_empty(), "starved: {checks:?}");
+async fn a_rewind_beyond_the_tolerance_during_a_burst_is_fatal_promptly() {
+    let origin = at(&system_start(), 100.9);
+    let (clock, step) = steppable_clock(origin);
+    let sc = ForgeClock::new(
+        Arc::new(RwLock::new(shelley_only())),
+        Some(system_start()),
+        Duration::from_secs(1),
+        clock,
+    );
+    let started = tokio::time::Instant::now();
+    let stepped_at = std::cell::Cell::new(None::<tokio::time::Instant>);
+    let burst = burst_beside_the_slot_clock(true, 30, mock_clock(origin), sc, |now| {
+        if stepped_at.get().is_none() && now - started >= Duration::from_secs(3) {
+            step_clock(&step, -30);
+            stepped_at.set(Some(now));
+        }
+    })
+    .await;
+    let stepped = stepped_at.get().expect("the rewind was applied");
+    let (fatal, acted, queued) = burst
+        .fatal
+        .expect("a 30 s rewind during the burst is fatal");
+    assert!(fatal.now < fatal.previous, "{fatal}");
+    assert!(
+        queued,
+        "the burst was still running when the fatal was acted on"
+    );
+    assert!(
+        acted - stepped <= Duration::from_millis(1_005),
+        "acted on {:?} after the rewind (one slot plus one block body allowed)",
+        acted - stepped
+    );
+}
+
+/// The control, and the defect: with the slot arm AFTER the block arm in a
+/// `biased` select it is never polled while the queue has a block, so the loop
+/// acts on no slot at all.
+#[tokio::test(start_paused = true)]
+async fn the_slot_arm_after_a_never_empty_block_arm_is_starved() {
+    let origin = at(&system_start(), 10.9);
+    let (sc, _eh) = clock_for(shelley_only(), origin);
+    let burst = burst_beside_the_slot_clock(false, 8, mock_clock(origin), sc, |_| {}).await;
+    assert!(burst.checks.is_empty(), "starved: {:?}", burst.checks);
 }
